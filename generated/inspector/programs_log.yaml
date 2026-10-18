@@ -1,0 +1,45 @@
+- program_created:
+    id: 6
+    timestamp_ns: 1792350780517851410
+- program_compile_started:
+    id: 6
+    timestamp_ns: 1792350780518121757
+- program_kernel_compile_finished:
+    id: 6
+    timestamp_ns: 1792350780518208172
+    duration_ns: 86415
+    watcher_kernel_id: 3
+    name: cq_dispatch_subordinate
+    path: /home/rlew/.cache/tt-metal-cache/10931811594613591564/kernels/cq_dispatch_subordinate/10674199789536098353/
+    source: tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate.cpp
+- program_kernel_compile_finished:
+    id: 6
+    timestamp_ns: 1792350780518216248
+    duration_ns: 94491
+    watcher_kernel_id: 4
+    name: cq_dispatch_subordinate_compute
+    path: /home/rlew/.cache/tt-metal-cache/10931811594613591564/kernels/cq_dispatch_subordinate_compute/2174060876106109223/
+    source: tt_metal/impl/dispatch/kernels/cq_dispatch_subordinate_compute.cpp
+- program_kernel_compile_finished:
+    id: 6
+    timestamp_ns: 1792350780518220546
+    duration_ns: 98789
+    watcher_kernel_id: 2
+    name: cq_dispatch
+    path: /home/rlew/.cache/tt-metal-cache/10931811594613591564/kernels/cq_dispatch/8103996022629279689/
+    source: tt_metal/impl/dispatch/kernels/cq_dispatch.cpp
+- program_kernel_compile_finished:
+    id: 6
+    timestamp_ns: 1792350780518229874
+    duration_ns: 108117
+    watcher_kernel_id: 1
+    name: cq_prefetch
+    path: /home/rlew/.cache/tt-metal-cache/10931811594613591564/kernels/cq_prefetch/13835256206074780331/
+    source: tt_metal/impl/dispatch/kernels/cq_prefetch.cpp
+- program_compile_finished:
+    id: 6
+    timestamp_ns: 1792350780518238841
+    duration_ns: 117084
+- program_destroyed:
+    id: 6
+    timestamp_ns: 1792350780613497717

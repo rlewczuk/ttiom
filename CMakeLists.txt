@@ -1,0 +1,61 @@
+cmake_minimum_required(VERSION 3.22)
+
+project(ttiom
+    VERSION 0.0.1
+    DESCRIPTION "TTNN stub project: elementwise tensor addition"
+    LANGUAGES CXX
+)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+find_package(tt-nn CONFIG REQUIRED)
+if(NOT TARGET TT::Metalium OR NOT TARGET TTNN::TTNN)
+    message(FATAL_ERROR
+            "TTNN SDK is missing required TT::Metalium or TTNN::TTNN targets")
+endif()
+
+add_library(libttiom STATIC
+        src/ttiom.cpp
+        include/ttiom/ttiom.hpp
+)
+
+set_target_properties(libttiom PROPERTIES
+    OUTPUT_NAME ttiom
+)
+
+target_include_directories(libttiom
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/include
+)
+
+target_link_libraries(libttiom
+    PUBLIC
+        TT::Metalium
+        TTNN::TTNN
+)
+
+add_executable(ttiom
+        app/main.cpp
+)
+
+target_link_libraries(ttiom
+    PRIVATE
+        libttiom
+)
+
+include(CTest)
+if(BUILD_TESTING)
+  find_package(doctest CONFIG QUIET)
+  if(NOT doctest_FOUND)
+    message(FATAL_ERROR
+            "doctest was not found. On Ubuntu, install it with:\n"
+            "  sudo apt update && sudo apt install doctest-dev\n"
+            "Then rerun CMake."
+        )
+  endif()
+
+  add_subdirectory(test)
+endif()

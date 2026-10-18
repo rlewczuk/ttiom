@@ -1,0 +1,5 @@
+0: blank
+3: /home/rlew/.cache/tt-metal-cache/10931811594613591564/kernels/cq_dispatch_subordinate/10674199789536098353//ncrisc/ncrisc.elf
+4: /home/rlew/.cache/tt-metal-cache/10931811594613591564/kernels/cq_dispatch_subordinate_compute/2174060876106109223//trisc0/trisc0.elf:/home/rlew/.cache/tt-metal-cache/10931811594613591564/kernels/cq_dispatch_subordinate_compute/2174060876106109223//trisc1/trisc1.elf:/home/rlew/.cache/tt-metal-cache/10931811594613591564/kernels/cq_dispatch_subordinate_compute/2174060876106109223//trisc2/trisc2.elf
+2: /home/rlew/.cache/tt-metal-cache/10931811594613591564/kernels/cq_dispatch/8103996022629279689//brisc/brisc.elf
+1: /home/rlew/.cache/tt-metal-cache/10931811594613591564/kernels/cq_prefetch/13835256206074780331//brisc/brisc.elf

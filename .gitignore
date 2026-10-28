@@ -3,6 +3,6 @@ cmake-build-*/
 .idea/
 .cache/
 .agents
-.cswd/
+.cswd
 .claude
-.csw/
+.csw

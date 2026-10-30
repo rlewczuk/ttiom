@@ -1,0 +1,21 @@
+# SPDX-License-Identifier: Apache-2.0
+# tt-metal calls MPI_Init_thread (distributed/multihost) even on one host;
+# OpenMPI/PMIx leak their init-time state. Not ours.
+{
+   openmpi-libmpi-leak
+   Memcheck:Leak
+   ...
+   obj:*/libmpi.so*
+}
+{
+   openmpi-libpmix-leak
+   Memcheck:Leak
+   ...
+   obj:*/libpmix.so*
+}
+{
+   openmpi-libopen-pal-leak
+   Memcheck:Leak
+   ...
+   obj:*/libopen-pal.so*
+}

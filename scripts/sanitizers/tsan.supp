@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: Apache-2.0
+# tt-metal / ttnn / UMD are not TSan-instrumented: their internal synchronisation
+# (worker threads, spin-waits, atomics) is invisible, so races touching them are noise.
+called_from_lib:libtt_metal.so
+called_from_lib:_ttnncpp.so
+called_from_lib:libtt-umd.so
+race:libtt_metal.so
+race:_ttnncpp.so
+race:libtt-umd.so
+race:libtracy.so

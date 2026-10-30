@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+# OpenMPI (pulled in by tt-metal's distributed layer) leaks its init-time state.
+leak:libmpi.so
+leak:libpmix.so
+leak:libopen-pal.so

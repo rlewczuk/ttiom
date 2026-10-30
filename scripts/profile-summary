@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Summarise a device profiler log: per (RISC, zone) count, mean and max duration in us.
+
+Usage: scripts/profile-summary <profiler dir>/.logs/profile_log_device.csv
+"""
+import csv, sys, re, collections
+path = sys.argv[1]
+with open(path) as f:
+    mhz = float(re.search(r"CHIP_FREQ\[MHz\]:\s*(\d+)", f.readline()).group(1))
+    rows = csv.DictReader(f, skipinitialspace=True)
+    open_, durs = {}, collections.defaultdict(list)
+    for r in rows:
+        key = (r["core_x"], r["core_y"], r["RISC processor type"], r["zone name"], r["run host ID"])
+        t = int(r["time[cycles since reset]"])
+        if r["type"] == "ZONE_START":
+            open_[key] = t
+        elif r["type"] == "ZONE_END" and key in open_:
+            durs[(key[2], key[3])].append(t - open_.pop(key))
+print(f"{'RISC':8} {'zone':28} {'n':>5} {'mean_us':>9} {'max_us':>9}")
+for (risc, zone), d in sorted(durs.items(), key=lambda kv: -max(kv[1])):
+    print(f"{risc:8} {zone:28} {len(d):5} {sum(d)/len(d)/mhz:9.2f} {max(d)/mhz:9.2f}")

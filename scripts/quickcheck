@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Quickcheck: configure (first time only), build, and run every test except
+# label `model` while holding the device lock. Target: under 5 minutes.
+#
+#   scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]
+#
+# Exit: 0 pass, 1 tests failed, 2 configure/build failed, 64 usage or
+# environment, 70 device reset failed, 75 device lock busy, 124 timeout.
+# Full log: <build>/quickcheck.log. See AGENTS.md.
+
+set -uo pipefail
+. "$(dirname "$(realpath "$0")")/lib/machine.sh"
+
+usage() { die "usage: scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]"; }
+build=$top/build regex= limit=600
+while [ $# -gt 0 ]; do
+    case $1 in
+        --build-dir) [ $# -ge 2 ] || usage; build=$(realpath -m "$2"); shift 2 ;;
+        -R) [ $# -ge 2 ] || usage; regex=$2; shift 2 ;;
+        --timeout) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || usage; limit=$2; shift 2 ;;
+        *) usage ;;
+    esac
+done
+mkdir -p "$build" || die "cannot create $build"
+export TT_METAL_LOGS_PATH=${TT_METAL_LOGS_PATH:-$build}
+
+log=$build/quickcheck.log test_log=$build/quickcheck-tests.log
+: > "$log"
+start=$SECONDS
+show_tail() { echo "--- last $1 lines of $log ---"; tail -n "$1" "$log"; }
+
+t0=$SECONDS
+if ! configure_build "$build" "$log"; then
+    show_tail 40; echo "quickcheck: FAIL build"; exit 2
+fi
+t_build=$((SECONDS - t0))
+
+t0=$SECONDS
+if ! take_lock device 9; then
+    echo "quickcheck: device lock busy for 10 minutes ($lock_dir/device.lock)"; exit 75
+fi
+t_lock=$((SECONDS - t0))
+t0=$SECONDS
+ctest_args=(--test-dir "$build" -LE model --output-on-failure --no-tests=error)
+[ -n "$regex" ] && ctest_args+=(-R "$regex")
+timeout -k 30 "$limit" ctest "${ctest_args[@]}" > "$test_log" 2>&1 9>&-
+rc=$?
+cat "$test_log" >> "$log"
+t_tests=$((SECONDS - t0))
+
+# A hung device stays hung for the next user: reset it while still holding the lock.
+if [ $rc -eq 124 ] || [ $rc -eq 137 ] || grep -q '\*\*\*Timeout' "$test_log"; then
+    echo "quickcheck: a test timed out; resetting the device" >&2
+    reset_device >> "$log" 2>&1 || { echo "quickcheck: FAIL device reset ($TTIOM_DEVICE_RESET)"; exit 70; }
+fi
+exec 9>&-
+
+times="build ${t_build}s, lock wait ${t_lock}s, tests ${t_tests}s, total $((SECONDS - start))s"
+if [ $rc -eq 0 ]; then
+    echo "quickcheck: PASS ($times)"
+    exit 0
+fi
+show_tail 60
+if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+    echo "quickcheck: FAIL timeout after ${limit}s ($times)"; exit 124
+fi
+failed=$(sed -n '/tests FAILED:/,$p' "$test_log" | grep -E '^[[:space:]]+[0-9]+ - ' | sed -E 's/^[[:space:]]+[0-9]+ - //' | paste -sd ';' -)
+echo "quickcheck: FAIL tests: ${failed:-see log} ($times)"
+exit 1

@@ -6,3 +6,4 @@ cmake-build-*/
 .cswd
 .claude
 .csw
+generated/

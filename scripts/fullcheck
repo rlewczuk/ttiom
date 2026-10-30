@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Fullcheck: the slow checks that are run by hand, not by every Verification.
+#
+#   scripts/fullcheck [--list] [STEP...]      (no STEP: all of them, in this order)
+#
+# Steps: static asan tsan memcheck watcher clang full. Each step builds in its own
+# directory under build-fullcheck/ (full uses build/) and logs to
+# build-fullcheck/<step>.log. Ends with a table; exits non-zero if any step failed.
+# What each step catches and how to read it: docs/TESTING_MANUAL.md.
+
+set -uo pipefail
+here=$(dirname "$(realpath "$0")")
+. "$here/lib/machine.sh"
+
+all_steps=(static asan tsan memcheck watcher clang full)
+declare -A about=(
+    [static]="cppcheck + clang-tidy-20 on src, app, test (~15 s)"
+    [asan]="ASan + UBSan build, tests except model (~20 s)"
+    [tsan]="TSan build, tests except model (~10 s)"
+    [memcheck]="valgrind memcheck on the test executables except model (~3 min)"
+    [watcher]="tests except model with the tt-metal watcher on (~5 s)"
+    [clang]="clang-20 build with -Wall -Wextra, tests except model (~10 s)"
+    [full]="every test including label model, device and ram locks (up to 2 h)"
+)
+if [ "${1:-}" = --list ]; then
+    for s in "${all_steps[@]}"; do printf '%-9s %s\n' "$s" "${about[$s]}"; done
+    exit 0
+fi
+steps=("$@"); [ ${#steps[@]} -gt 0 ] || steps=("${all_steps[@]}")
+for s in "${steps[@]}"; do [ -n "${about[$s]:-}" ] || die "unknown step '$s' (see --list)"; done
+
+out=$top/build-fullcheck
+supp=$here/sanitizers
+mkdir -p "$out"
+export TT_METAL_LOGS_PATH=$out/tt-logs
+unset TT_METAL_WATCHER TT_METAL_DPRINT_CORES TT_METAL_DEVICE_PROFILER
+
+# tests BUILD LOG [ctest args...]: run ctest under the device lock with a timeout.
+tests() {
+    local build=$1 log=$2; shift 2
+    take_lock device 9 || { echo "device lock busy" >> "$log"; return 75; }
+    timeout -k 30 "${limit:-1800}" ctest --test-dir "$build" --output-on-failure --no-tests=error "$@" >> "$log" 2>&1 9>&-
+    local rc=$?
+    if [ $rc -eq 124 ] || [ $rc -eq 137 ] || grep -q '\*\*\*Timeout' "$log"; then reset_device >> "$log" 2>&1; fi
+    exec 9>&-
+    return $rc
+}
+
+step_static() {
+    local log=$1
+    configure_build "$top/build" "$log" || return 2
+    cppcheck --project="$top/build/compile_commands.json" --enable=warning,performance,portability \
+        --suppress=missingIncludeSystem --suppress='*:/usr/*' --error-exitcode=1 --quiet >> "$log" 2>&1
+    local rc=$?
+    run-clang-tidy-20 -p "$top/build" -quiet -warnings-as-errors='*' \
+        -checks='-*,bugprone-*,performance-*,clang-analyzer-*,-bugprone-easily-swappable-parameters' \
+        -header-filter="^$top/(src|include|app|test)/" "^$top/(src|app|test)/" >> "$log" 2>&1 || rc=1
+    return $rc
+}
+
+step_asan() {
+    local log=$1 b=$out/asan
+    configure_build "$b" "$log" "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
+        -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined || return 2
+    LSAN_OPTIONS=suppressions=$supp/lsan.supp UBSAN_OPTIONS=print_stacktrace=1 tests "$b" "$log" -LE model
+}
+
+step_tsan() {
+    local log=$1 b=$out/tsan
+    configure_build "$b" "$log" "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer" \
+        -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread || return 2
+    TSAN_OPTIONS="suppressions=$supp/tsan.supp halt_on_error=0" tests "$b" "$log" -LE model
+}
+
+step_memcheck() {
+    local log=$1 b=$out/memcheck
+    configure_build "$b" "$log" || return 2
+    rm -f "$b"/valgrind.*.log
+    # Each test executable runs under valgrind directly: ctest's per-test timeouts are too short for it.
+    local list
+    list=$(ctest --test-dir "$b" -LE model --show-only=json-v1 | python3 -c '
+import json, shlex, sys
+for t in json.load(sys.stdin)["tests"]:
+    wd = next((p["value"] for p in t.get("properties", []) if p["name"] == "WORKING_DIRECTORY"), ".")
+    print(wd + "\t" + shlex.join(t["command"]))') || return 2
+    take_lock device 9 || { echo "device lock busy" >> "$log"; return 75; }
+    local rc=0 wd cmd one
+    while IFS=$'\t' read -r wd cmd; do
+        echo "== valgrind $cmd" >> "$log"
+        (cd "$wd" && eval "timeout -k 30 1800 valgrind --tool=memcheck --leak-check=full --errors-for-leak-kinds=definite \
+            --track-origins=yes --error-exitcode=99 --suppressions=$supp/valgrind.supp \
+            --log-file=$b/valgrind.%p.log -- $cmd") >> "$log" 2>&1 9>&-
+        one=$?
+        [ $one -eq 0 ] || { echo "== exit $one" >> "$log"; rc=1; }
+        if [ $one -eq 124 ] || [ $one -eq 137 ]; then reset_device >> "$log" 2>&1; fi
+    done <<< "$list"
+    exec 9>&-
+    grep -l 'ERROR SUMMARY: [1-9]' "$b"/valgrind.*.log >> "$log" 2>/dev/null && rc=1
+    return $rc
+}
+
+step_watcher() {
+    local log=$1
+    configure_build "$top/build" "$log" || return 2
+    rm -rf "$TT_METAL_LOGS_PATH/generated/watcher"
+    TT_METAL_WATCHER=1 TT_METAL_WATCHER_APPEND=1 tests "$top/build" "$log" -LE model
+    local rc=$?
+    grep -q 'Watcher detected' "$log" && rc=1
+    return $rc
+}
+
+step_clang() {
+    local log=$1 b=$out/clang
+    configure_build "$b" "$log" -DCMAKE_CXX_COMPILER=clang++-20 "-DCMAKE_CXX_FLAGS=-Wall -Wextra -Werror" || return 2
+    tests "$b" "$log" -LE model
+}
+
+step_full() {
+    local log=$1
+    configure_build "$top/build" "$log" || return 2
+    take_lock ram 8 || { echo "ram lock busy" >> "$log"; return 75; }
+    limit=7200 tests "$top/build" "$log" 8>&-
+    local rc=$?
+    exec 8>&-
+    return $rc
+}
+
+failed=0 rows=()
+for s in "${steps[@]}"; do
+    log=$out/$s.log
+    : > "$log"
+    echo "fullcheck: $s: ${about[$s]}"
+    t0=$SECONDS
+    "step_$s" "$log"
+    rc=$?
+    result=PASS; [ $rc -eq 0 ] || { result="FAIL ($rc)"; failed=1; }
+    rows+=("$(printf '%-9s %-10s %6ss  %s' "$s" "$result" $((SECONDS - t0)) "$log")")
+done
+printf '%-9s %-10s %7s  %s\n' step result time log
+printf '%s\n' "${rows[@]}"
+exit $failed

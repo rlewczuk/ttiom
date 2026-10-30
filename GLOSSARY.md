@@ -1,0 +1,77 @@
+# ttiom
+
+ttiom runs large Mixture-of-Experts language models on a Tenstorrent Blackhole card together with the host CPU.
+
+## Language
+
+### Experts
+
+**Routed Expert**:
+One of the per-layer experts that the router chooses from for each token.
+_Avoid_: dynamic expert
+
+**Shared Expert**:
+The expert in each layer that every token passes through.
+
+**Hot Expert**:
+A Routed Expert currently held in device memory.
+_Avoid_: cached expert, VRAM expert
+
+**Cold Expert**:
+A Routed Expert not in device memory.
+_Avoid_: CPU expert
+
+**Expert Cache**:
+The device memory reserved for Hot Experts.
+
+**Promotion**:
+A Cold Expert becoming a Hot Expert.
+
+**Eviction**:
+A Hot Expert becoming a Cold Expert.
+
+**Placement Policy**:
+The component that decides Promotions and Evictions.
+
+**Usage Profile**:
+The saved per-expert usage counts that the engine starts from.
+_Avoid_: heat profile
+
+**Calibration Set**:
+The texts whose routing builds the shipped Usage Profile; it never overlaps the Teacher's texts.
+
+### Weights and files
+
+**Backbone**:
+All model weights except Engram and the Drafter.
+
+**Engram**:
+The model's hashed n-gram lookup tables.
+
+**Drafter**:
+The model's DSpark speculative-decoding module.
+
+**Host Variant**:
+A Routed Expert's low-bit copy held in host RAM and computed by the CPU.
+_Avoid_: CPU expert
+
+**Device Variant**:
+A weight converted to a Tensix number format and stored frozen in the Device Pack.
+_Avoid_: tensix expert
+
+**Device Pack**:
+The frozen file holding every Device Variant of a model.
+
+**Engram File**:
+The Engram tables repacked so that one lookup reads one row.
+
+**Model Directory**:
+The flat directory holding every file the engine loads for one model.
+
+### Quality
+
+**Teacher**:
+The original checkpoint's reference outputs that quality is measured against.
+
+**Reproducible Mode**:
+A run with fixed placement and sampling whose output repeats exactly.

@@ -8,7 +8,7 @@ import torch
 from ttiom.ref import Model, Rounding, points, weights
 from ttiom.ref.weights import CheckpointSource
 
-from .conftest import CONFIG
+from .conftest import CONFIG, CachedSource
 
 
 def _ids(b, t, seed=1):
@@ -183,32 +183,9 @@ def test_engram_layers_are_refused_before_any_weight_is_read(config_checkpoint):
 # --- hooks, on the config: a B = 2 prefill of 40 tokens and 2 decode steps
 
 
-class _CachedSource:
-    """A WeightSource that reads each tensor of `source` once and keeps it, so tests can build many Models fast."""
-
-    def __init__(self, source):
-        self.source, self._tensors, self._experts = source, {}, {}
-
-    def config(self):
-        return self.source.config()
-
-    def tensor(self, name):
-        if name not in self._tensors:
-            self._tensors[name] = self.source.tensor(name)
-        return self._tensors[name]
-
-    def expert(self, layer, e):
-        if (layer, e) not in self._experts:
-            self._experts[layer, e] = self.source.expert(layer, e)
-        return self._experts[layer, e]
-
-    def engram_rows(self, layer, rows):
-        return self.source.engram_rows(layer, rows)
-
-
 @pytest.fixture(scope="module")
 def source(config_checkpoint):
-    return _CachedSource(CheckpointSource(config_checkpoint))
+    return CachedSource(CheckpointSource(config_checkpoint))
 
 
 HOOK_IDS = _ids(2, 40)

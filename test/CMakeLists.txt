@@ -16,6 +16,22 @@ target_link_libraries(test_add
 
 ttiom_add_test(NAME device_add COMMAND test_add LABEL device)
 
+add_executable(test_ref_dump
+        test_ref_dump.cpp
+)
+
+target_link_libraries(test_ref_dump
+    PRIVATE
+        ttiom_test_main
+)
+
+target_compile_definitions(test_ref_dump
+    PRIVATE
+        TTIOM_REF_DUMP_SAMPLE="${PROJECT_SOURCE_DIR}/test/data/ref_dump_sample.safetensors"
+)
+
+ttiom_add_test(NAME host_ref_dump COMMAND test_ref_dump LABEL host)
+
 # pytest over python/tests, one test per label. An empty selection passes.
 find_program(UV_EXECUTABLE uv)
 if(UV_EXECUTABLE)

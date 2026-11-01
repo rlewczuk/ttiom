@@ -21,3 +21,26 @@ CONFIG = ModelArgs(
 def config_checkpoint(tmp_path_factory):
     """The config's checkpoint from write_checkpoint(seed=0), written once per session."""
     return write_checkpoint(tmp_path_factory.mktemp("config"), CONFIG, seed=0)
+
+
+class CachedSource:
+    """A WeightSource that reads each tensor of `source` once and keeps it, so tests can build many Models fast."""
+
+    def __init__(self, source):
+        self.source, self._tensors, self._experts = source, {}, {}
+
+    def config(self):
+        return self.source.config()
+
+    def tensor(self, name):
+        if name not in self._tensors:
+            self._tensors[name] = self.source.tensor(name)
+        return self._tensors[name]
+
+    def expert(self, layer, e):
+        if (layer, e) not in self._experts:
+            self._experts[layer, e] = self.source.expert(layer, e)
+        return self._experts[layer, e]
+
+    def engram_rows(self, layer, rows):
+        return self.source.engram_rows(layer, rows)

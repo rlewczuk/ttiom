@@ -12,9 +12,16 @@ https://github.com/tenstorrent/tt-metal
 - `.clang-format` is copied from tt-metal's `.clang-format` at commit
   `962a1f71e69d4c9a67947f5932b4158a9bc6c134`. Its content is unchanged; only a
   comment line naming the source and the commit is added at the top.
+- `test/support/ref_dump.hpp` adapts tt-train's
+  `tt-train/sources/ttml/serialization/safetensors.cpp` at the same commit:
+  the safetensors header parse and range checks of `visit_safetensors_file`,
+  `le64`, and the BF16 widening of `bytes_to_float_vec`. They are turned into a
+  class that keeps the file mapped, with `fmt` and `ttsl::make_cleanup`
+  replaced by the standard library and RAII, and with size, dtype, alignment
+  and metadata checks added.
 - TT-Metalium and TTNN, the libraries ttiom builds against, are linked, not
-  vendored: ttiom uses the installed tt-metal packages, and no tt-metal source
-  is committed to this repository.
+  vendored: ttiom uses the installed tt-metal packages, and no other tt-metal
+  source is committed to this repository.
 
 tt-metal is licensed under the Apache License 2.0. This repository's `LICENSE`
 contains the applicable Apache 2.0 text. tt-metal's `NOTICE` carries this

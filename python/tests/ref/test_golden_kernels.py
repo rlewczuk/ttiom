@@ -115,10 +115,10 @@ def test_hc_split_sinkhorn_is_within_1e_6(case):
 
 
 @pytest.mark.parametrize("case", SPARSE_ATTN)
-def test_sparse_attn_rel_l2_is_below_3e_3(case):
+def test_sparse_attn_is_99_percent_identical_and_rel_l2_below_2e_4(case):
     g = _golden("sparse_attn", case)
 
     o = kernels.sparse_attn(g["q"], g["kv"], g["attn_sink"], g["topk_idxs"], 512**-0.5)
 
     m = _measure(f"sparse_attn/{case}", "o", o, g["o"])
-    assert m["rel_l2"] <= 3e-3, m
+    assert m["identical"] >= 0.99 and m["rel_l2"] <= 2e-4, m

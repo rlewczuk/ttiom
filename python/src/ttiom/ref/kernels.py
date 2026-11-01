@@ -3,8 +3,9 @@
 #   sha256 1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455.
 # Adapts TileKernels tile_kernels/torch/cast.py and mhc.py (c1cf914a82e6901c679445f872051ce44ac2cc63), MIT.
 # Adapts miles miles_plugins/models/deepseek_v4/ops/attention_core.py sparse_attn_torch
-#   (e561465d0b9bbf06188b7a5e2020dc7fd691f732), Apache-2.0; changed: a -1e30 floor on the row max, P rounded to
-#   bf16 before P.V, IndexError for an index outside [-1, n), a bf16 output, an fp32 scale.
+#   (e561465d0b9bbf06188b7a5e2020dc7fd691f732), Apache-2.0; changed: the online softmax over kernel.py's 64-wide
+#   tiles, a -1e30 floor on the row max, P rounded to bf16 before P.V, IndexError for an index outside [-1, n), a bf16
+#   output, an fp32 scale.
 # See THIRD_PARTY_NOTICES.md.
 """Plain-torch CPU drop-in for kernel.py: the same names, parameters and defaults.
 
@@ -127,30 +128,43 @@ def sparse_attn(
 ) -> torch.Tensor:
     """Attention of each query over its top-k KV positions, with a sink in the softmax denominator (kernel.py
     L310-403). q bf16 [b, m, h, d], kv bf16 [b, n, d], attn_sink fp32 [h], topk_idxs int32 [b, m, k] where -1 skips.
-    Returns bf16 [b, m, h, d]; a row with no valid index gives zeros. Query rows are independent."""
+    Returns bf16 [b, m, h, d]; a row with no valid index gives zeros. Query rows are independent. Follows the
+    kernel's online softmax over tiles of 64 indices, with P rounded to bf16 against the running maximum."""
     b, m, h, d = q.shape
     n = kv.shape[1]
     if ((topk_idxs < -1) | (topk_idxs >= n)).any():
         raise IndexError(f"topk_idxs must lie in [-1, {n})")
+    block = 64
+    # kernel.py L359-360: every tile is 64 wide, the slots past top-k are -1.
+    topk_idxs = torch.cat([topk_idxs, topk_idxs.new_full((b, m, -topk_idxs.shape[-1] % block), -1)], dim=-1)
     q = q.float()
     kv = kv.float()
 
     mask = topk_idxs != -1
     safe_idxs = topk_idxs.masked_fill(~mask, 0).long()
     batch_idx = torch.arange(b, device=q.device).view(b, 1, 1)
-    kv_gathered = kv[batch_idx, safe_idxs]  # [b, m, k, d]
+    # kernel.py L361-362: a -1 slot reads zeros (masked_fill, so a non-finite kv[0] cannot leak in).
+    kv_gathered = kv[batch_idx, safe_idxs].masked_fill(~mask.unsqueeze(-1), 0)  # [b, m, K, d]
 
-    # One batched matmul per (b, m) of a fixed shape, so a row's result does not depend on m.
-    scores = torch.einsum("bmhd,bmkd->bmhk", q, kv_gathered)
-    scores = scores * torch.tensor(softmax_scale, dtype=torch.float32)
-    scores = scores.masked_fill(~mask.unsqueeze(2), float("-inf"))
-    # kernel.py L355: a finite floor on the row max, so a row of only -1 gives exp(-inf) = 0, not NaN.
-    scores_max = scores.amax(dim=-1).clamp(min=-1e30)
-    p = torch.exp(scores - scores_max.unsqueeze(-1))
-    denominator = p.sum(dim=-1) + torch.exp(attn_sink.float().view(1, 1, h) - scores_max)
-    # kernel.py L377: P is rounded to bf16 before P.V; the denominator sums the fp32 P.
-    numerator = torch.einsum("bmhk,bmkd->bmhd", p.bfloat16().float(), kv_gathered)
-    return (numerator / denominator.unsqueeze(-1)).bfloat16()
+    scale = torch.tensor(softmax_scale, dtype=torch.float32)
+    # kernel.py L355: a finite floor on the max, so a row of only -1 gives exp(-inf) = 0, not NaN.
+    scores_max = torch.full((b, m, h), -1e30, device=q.device)
+    sum_exp = torch.zeros((b, m, h), device=q.device)
+    acc = torch.zeros((b, m, h, d), device=q.device)
+    for t in range(0, topk_idxs.shape[-1], block):
+        kv_tile = kv_gathered[:, :, t : t + block]
+        # One batched matmul per (b, m) of a fixed shape, so a row's result does not depend on m.
+        scores = torch.einsum("bmhd,bmkd->bmhk", q, kv_tile)
+        scores = scores.masked_fill(~mask[:, :, None, t : t + block], float("-inf")) * scale
+        scores_max_prev = scores_max
+        scores_max = torch.maximum(scores_max_prev, scores.amax(dim=-1))
+        alpha = torch.exp(scores_max_prev - scores_max)
+        p = torch.exp(scores - scores_max.unsqueeze(-1))
+        sum_exp = sum_exp * alpha + p.sum(dim=-1)
+        # kernel.py L377: P is rounded to bf16 before P.V; sum_exp sums the fp32 P.
+        acc = acc * alpha.unsqueeze(-1) + torch.einsum("bmhk,bmkd->bmhd", p.bfloat16().float(), kv_tile)
+    sum_exp = sum_exp + torch.exp(attn_sink.float().view(1, 1, h) - scores_max)
+    return (acc / sum_exp.unsqueeze(-1)).bfloat16()
 
 
 def _sinkhorn_normalize(x: torch.Tensor, repeat: int, eps: float) -> torch.Tensor:

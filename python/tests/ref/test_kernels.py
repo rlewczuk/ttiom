@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+import functools
 import inspect
 
 import numpy as np
 import pytest
 import torch
 
-from ttiom.ref import kernels, quant, rounding
+from ttiom.ref import golden, kernels, quant, rounding
 
 from . import numpy_ref as ref
 from .deepseek_src import kernel_signature
@@ -299,9 +300,20 @@ class AttnCase:
         idx = self.idx if idx is None else idx
         return kernels.sparse_attn(q, self.kv, self.sink, idx, self.scale)
 
-    def reference(self) -> np.ndarray:
-        args = (_bf16_numpy(self.q), _bf16_numpy(self.kv), self.sink.numpy(), self.idx.numpy(), self.scale)
-        return ref.sparse_attn(*args)
+    def _args(self):
+        return _bf16_numpy(self.q), _bf16_numpy(self.kv), self.sink.numpy(), self.idx.numpy(), self.scale
+
+    def reference(self, round_p: bool = False) -> np.ndarray:
+        return ref.sparse_attn(*self._args(), round_p=round_p)
+
+    @functools.cached_property
+    def tiled_reference(self) -> torch.Tensor:
+        """The float64 tiled reference, rounded fp64 -> fp32 -> bf16 like the kernel's output."""
+        return _as_bf16(ref.sparse_attn_online(*self._args()))
+
+
+def _as_bf16(x: np.ndarray) -> torch.Tensor:
+    return torch.from_numpy(x.astype(np.float32)).bfloat16()
 
 
 @pytest.fixture(scope="module")
@@ -316,6 +328,22 @@ def test_sparse_attn_matches_a_float64_softmax_with_the_sink(attn):
     expected = attn.reference()
     rel_l2 = np.linalg.norm(o.double().numpy() - expected) / np.linalg.norm(expected)
     assert rel_l2 <= 3e-3
+
+
+def test_sparse_attn_matches_the_tiled_float64_reference(attn):
+    o = attn.run()
+
+    want = attn.tiled_reference
+    assert golden.identical_fraction(o, want) >= 0.99
+    assert golden.rel_l2(o, want) <= 1e-4
+
+
+@pytest.mark.parametrize("round_p", [False, True], ids=["p_not_rounded", "p_rounded_against_the_row_max"])
+def test_the_tiled_reference_tells_apart_where_p_is_rounded(attn, round_p):
+    # A plain softmax differs from the kernel only in where P is rounded; the 1e-4 bound above must see it.
+    wrong = _as_bf16(attn.reference(round_p=round_p))
+
+    assert golden.rel_l2(wrong, attn.tiled_reference) > 5e-4
 
 
 def test_sparse_attn_gives_exact_zeros_for_a_row_of_only_minus_one(attn):

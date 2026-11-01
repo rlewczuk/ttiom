@@ -139,10 +139,11 @@ https://github.com/yueming-yuan/miles
 
 - `miles_plugins/models/deepseek_v4/ops/attention_core.py` `sparse_attn_torch`,
   branch `deepseek-v4` at commit `e561465d0b9bbf06188b7a5e2020dc7fd691f732` →
-  `sparse_attn` in `python/src/ttiom/ref/kernels.py`. Changed: a −1e30 floor
-  on the row maximum (a row with no valid index gives zeros), P rounded to bf16
-  before P·V, `IndexError` for an index outside [−1, n) instead of an assert, a
-  bf16 output, and the softmax scale as an fp32 tensor.
+  `sparse_attn` in `python/src/ttiom/ref/kernels.py`. Changed: the online
+  softmax over kernel.py's 64-wide tiles, a −1e30 floor on the row maximum (a
+  row with no valid index gives zeros), P rounded to bf16 before P·V,
+  `IndexError` for an index outside [−1, n) instead of an assert, a bf16
+  output, and the softmax scale as an fp32 tensor.
 
 miles is licensed under the Apache License 2.0, "Copyright 2025 Zhipu AI". This
 repository's `LICENSE` contains the applicable Apache 2.0 text. miles has no

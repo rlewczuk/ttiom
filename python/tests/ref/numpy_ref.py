@@ -110,9 +110,16 @@ def block_gemm(a: np.ndarray, a_scale: np.ndarray, b: np.ndarray, b_scale: np.nd
     return c.astype(np.float32).astype(ml_dtypes.bfloat16)
 
 
-def sparse_attn(q: np.ndarray, kv: np.ndarray, sink: np.ndarray, idx: np.ndarray, scale: float) -> np.ndarray:
+def _bf16(x: np.ndarray) -> np.ndarray:
+    return x.astype(ml_dtypes.bfloat16).astype(np.float64)
+
+
+def sparse_attn(
+    q: np.ndarray, kv: np.ndarray, sink: np.ndarray, idx: np.ndarray, scale: float, round_p: bool = False
+) -> np.ndarray:
     """kernel.py L310-403 in float64, row by row: softmax over the valid indices (-1 skips one) with exp(sink - max)
-    in the denominator. q [b, m, h, d], kv [b, n, d], sink [h], idx [b, m, k]; a row with no valid index gives 0."""
+    in the denominator. q [b, m, h, d], kv [b, n, d], sink [h], idx [b, m, k]; a row with no valid index gives 0.
+    round_p rounds P, taken against the row maximum, to bf16 before P.V; the denominator sums the unrounded P."""
     b, m, h, d = q.shape
     out = np.zeros((b, m, h, d))
     for i in range(b):
@@ -123,7 +130,36 @@ def sparse_attn(q: np.ndarray, kv: np.ndarray, sink: np.ndarray, idx: np.ndarray
             s = q[i, j].astype(np.float64) @ keys.T * scale  # [h, k]
             top = s.max(axis=-1, keepdims=True)
             p = np.exp(s - top)
-            out[i, j] = (p @ keys) / (p.sum(axis=-1, keepdims=True) + np.exp(sink.astype(np.float64)[:, None] - top))
+            numerator = (_bf16(p) if round_p else p) @ keys
+            out[i, j] = numerator / (p.sum(axis=-1, keepdims=True) + np.exp(sink.astype(np.float64)[:, None] - top))
+    return out
+
+
+def sparse_attn_online(
+    q: np.ndarray, kv: np.ndarray, sink: np.ndarray, idx: np.ndarray, scale: float, block: int = 64
+) -> np.ndarray:
+    """kernel.py L350-388 in float64, row by row: the online softmax over tiles of `block` indices (top-k padded
+    with -1), with a running maximum from -1e30, and P rounded to bf16 against the running maximum before P.V.
+    Arguments and the zero row as sparse_attn."""
+    b, m, h, d = q.shape
+    k = idx.shape[-1]
+    idx = np.concatenate([idx, np.full((b, m, -k % block), -1, dtype=idx.dtype)], axis=-1)
+    out = np.zeros((b, m, h, d))
+    for i in range(b):
+        for j in range(m):
+            if (idx[i, j] == -1).all():
+                continue
+            top, total, acc = np.full(h, -1e30), np.zeros(h), np.zeros((h, d))
+            for t in range(0, idx.shape[-1], block):
+                tile = idx[i, j, t : t + block]
+                keys = np.where((tile != -1)[:, None], kv[i, tile].astype(np.float64), 0.0)  # [block, d]
+                s = np.where(tile != -1, q[i, j].astype(np.float64) @ keys.T, -np.inf) * scale  # [h, block]
+                prev, top = top, np.maximum(top, s.max(axis=-1))
+                alpha = np.exp(prev - top)
+                p = np.exp(s - top[:, None])
+                total = total * alpha + p.sum(axis=-1)
+                acc = acc * alpha[:, None] + _bf16(p) @ keys
+            out[i, j] = acc / (total + np.exp(sink.astype(np.float64) - top))[:, None]
     return out
 
 

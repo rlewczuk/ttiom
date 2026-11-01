@@ -13,6 +13,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - `include/ttiom/`, `src/`: the library. `app/`: the executable. `test/`: doctest tests, run by ctest; `test/support/`: `ttiom_test_main` (doctest's main and `require_path`) and `ref_dump.hpp`, the reader of REF's dump files; `test/data/`: committed test data.
 - `cmake/`: the path options (`TtiomOptions.cmake`), `ttiom_add_test()` (`TtiomTest.cmake`) and its test guard. `CMakePresets.json`: the `default` presets and the test presets `host`, `device`, `model`.
 - `python/`: the uv project (package `ttiom`, tests in `python/tests/`).
+- `tools/golden/`: the golden capture tool, its own uv project with CUDA torch, run through `scripts/golden` (`docs/REFDATA.md`).
 - `scripts/`: `quickcheck`, `fullcheck`, `device-run` (locks, timeout and reset for the shared machine), `check-style`; `lib/machine.sh` is shared by quickcheck and fullcheck. `docs/`: the docs listed at the end.
 - Work is tracked as CSW Issues in `.cswd/` (git-ignored); the workflows are in `.csw/docs/WORKFLOWS.md`.
 
@@ -58,3 +59,4 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - `docs/DEBUGGING.md`: debugging, tracing and profiling tools for host and device, how to read their output, and the index of Tenstorrent skills.
 - `docs/TESTING_MANUAL.md`: the manual slow checks behind `scripts/fullcheck`.
 - `docs/REVIEW.md`: the project's review checklist.
+- `docs/REFDATA.md`: the golden data from DeepSeek's code on the RTX 5090: layout, provenance, reading, recapture, the sets.

@@ -1,0 +1,49 @@
+# SPDX-License-Identifier: Apache-2.0
+# The golden capture tool: DeepSeek's inference/ on CUDA (docs/REFDATA.md). Its own project, because CUDA torch
+# and python/'s CPU torch cannot share a lock. Run it through scripts/golden, which keeps the venv out of the tree.
+[project]
+name = "ttiom-golden"
+version = "0.0.1"
+description = "Captures golden data from DeepSeek's inference code on the RTX 5090"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy",
+    "safetensors>=0.7",
+    "sympy",
+    "tilelang==0.1.12",
+    "tokenizers",
+    "torch==2.11.0",
+]
+
+[project.scripts]
+ttiom-golden = "ttiom_golden.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.9.26,<0.10.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pytest>=9.2.0"]
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+# torch comes from the PyTorch CUDA 13.0 index (sm_120 kernels).
+[[tool.uv.index]]
+name = "pytorch-cu130"
+url = "https://download.pytorch.org/whl/cu130"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cu130" }]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--strict-markers --import-mode=importlib"

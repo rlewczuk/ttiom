@@ -1,0 +1,230 @@
+# SPDX-License-Identifier: Apache-2.0
+"""The refdata layout: write-once sets, SHA256SUMS, provenance (docs/REFDATA.md).
+
+A set is a directory with manifest.json and one safetensors file per case. It is written as <dir>.tmp/, renamed,
+and made read-only (files 0444, directories 0555). SHA256SUMS lists every file under refdata/ except itself,
+sorted, in sha256sum's format, so `sha256sum -c SHA256SUMS` also checks it.
+"""
+
+import datetime
+import hashlib
+import importlib.metadata
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import torch
+from safetensors.torch import save_file
+from ttiom import paths
+
+from ttiom_golden import REPO
+
+SUMS = "SHA256SUMS"
+README = "README.md"
+MANIFEST = "manifest.json"
+# Stored as raw U8 bytes with the metadata key dtype.<name> (ttiom.ref.golden.read restores them).
+RAW_DTYPES = (torch.float8_e4m3fn, torch.float8_e8m0fnu, torch.float4_e2m1fn_x2)
+SM120 = (12, 0)
+
+
+class IntegrityError(RuntimeError):
+    pass
+
+
+def root_dir() -> Path:
+    return paths.data_dir() / "refdata"
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 24), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _read_sums(root: Path) -> dict[str, str]:
+    sums = root / SUMS
+    if not sums.exists():
+        return {}
+    entries = {}
+    for line in sums.read_text().splitlines():
+        digest, name = line.split("  ", 1)
+        entries[name] = digest
+    return entries
+
+
+def _write_sums(root: Path, entries: dict[str, str]):
+    tmp = root / f"{SUMS}.tmp"
+    tmp.write_text("".join(f"{entries[name]}  {name}\n" for name in sorted(entries)))
+    os.replace(tmp, root / SUMS)
+
+
+def _walk(path: Path):
+    """Every directory and file under path, path included."""
+    yield path
+    for dirpath, dirnames, filenames in os.walk(path):
+        for name in dirnames + filenames:
+            yield Path(dirpath) / name
+
+
+def _make_writable(path: Path):
+    for p in _walk(path):
+        os.chmod(p, 0o755 if p.is_dir() else 0o644)
+
+
+def _encode(tensors: dict[str, torch.Tensor], metadata: dict[str, str]):
+    out, meta = {}, {**metadata, "source": "golden"}
+    for name, t in tensors.items():
+        t = t.detach().cpu().contiguous()
+        if t.dtype in RAW_DTYPES:
+            meta[f"dtype.{name}"] = str(t.dtype).removeprefix("torch.")
+            t = t.view(torch.uint8)
+        out[name] = t
+    return out, meta
+
+
+def write_set(
+    rel_dir: str,
+    files: dict[str, tuple[dict[str, torch.Tensor], dict[str, str]]],
+    manifest: dict,
+    *,
+    force: bool = False,
+    root: Path | None = None,
+):
+    """Write the set rel_dir (e.g. "kernels/gemm"): files maps a case name to (tensors, metadata), stored as
+    <name>.safetensors with source=golden. An existing set raises FileExistsError unless force replaces it."""
+    root = root or root_dir()
+    final = root / rel_dir
+    tmp = final.with_name(final.name + ".tmp")
+    if final.exists():
+        if not force:
+            raise FileExistsError(f"{final} exists; --force replaces it")
+        _make_writable(final)
+        shutil.rmtree(final)
+    entries = {k: v for k, v in _read_sums(root).items() if not k.startswith(f"{rel_dir}/")}
+    if (root / SUMS).exists():
+        _write_sums(root, entries)
+    if tmp.exists():  # left over from a crash
+        _make_writable(tmp)
+        shutil.rmtree(tmp)
+    tmp.mkdir(parents=True)
+    for name, (tensors, metadata) in files.items():
+        encoded, meta = _encode(tensors, metadata)
+        save_file(encoded, tmp / f"{name}.safetensors", metadata=meta)
+    (tmp / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
+    os.rename(tmp, final)
+    for p in sorted(final.iterdir()):
+        os.chmod(p, 0o444)
+        entries[p.relative_to(root).as_posix()] = _sha256(p)
+    os.chmod(final, 0o555)
+    _write_sums(root, entries)
+
+
+def write_readme(text: str, *, root: Path | None = None):
+    """refdata/README.md (docs/REFDATA.md as of the capture), with its SHA256SUMS line replaced."""
+    root = root or root_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    (root / README).write_text(text)
+    entries = _read_sums(root)
+    entries[README] = _sha256(root / README)
+    _write_sums(root, entries)
+
+
+def verify(root: Path | None = None) -> int:
+    """Check SHA256SUMS against the files under root, and that sets are read-only. Raises IntegrityError naming
+    every bad path: a hash mismatch, a missing or unlisted file (a leftover *.tmp/ too), or a write bit on a set's
+    file or directory. Returns the number of files checked."""
+    root = Path(root) if root is not None else root_dir()
+    if not (root / SUMS).is_file():
+        raise IntegrityError(f"{root / SUMS} is missing")
+    entries = _read_sums(root)
+    problems = []
+    present = set()
+    for p in _walk(root):
+        rel = p.relative_to(root).as_posix()
+        if p.is_dir():
+            if p.name.endswith(".tmp"):
+                problems.append(f"{rel}/: leftover of an interrupted write")
+        elif rel != SUMS:
+            present.add(rel)
+    for rel in sorted(present - entries.keys()):
+        problems.append(f"{rel}: not listed in {SUMS}")
+    for rel in sorted(entries):
+        if rel not in present:
+            problems.append(f"{rel}: missing")
+        elif _sha256(root / rel) != entries[rel]:
+            problems.append(f"{rel}: sha256 differs from {SUMS}")
+    for manifest in sorted(root.rglob(MANIFEST)):
+        for p in _walk(manifest.parent):
+            if p.stat().st_mode & 0o222:
+                problems.append(f"{p.relative_to(root).as_posix()}: writable")
+    if problems:
+        raise IntegrityError(f"{root}:\n  " + "\n  ".join(problems))
+    return len(entries)
+
+
+def _run(*cmd: str, cwd: Path | None = None) -> str:
+    return subprocess.run(cmd, cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def commit(repo: Path = REPO) -> str:
+    """git HEAD of repo, with -dirty when the working tree has changes."""
+    head = _run("git", "-C", str(repo), "rev-parse", "HEAD")
+    dirty = _run("git", "-C", str(repo), "status", "--porcelain", "--untracked-files=no")
+    return head + ("-dirty" if dirty else "")
+
+
+def golden_tree_dirty(repo: Path = REPO) -> bool:
+    """tools/golden/ has uncommitted changes (untracked files included)."""
+    return bool(_run("git", "-C", str(repo), "status", "--porcelain", "--", "tools/golden"))
+
+
+def _libcuda() -> str:
+    """The realpath of the libcuda.so.1 this process mapped (CUDA must be initialised)."""
+    for line in Path("/proc/self/maps").read_text().splitlines():
+        if "libcuda.so" in line:
+            return os.path.realpath(line.split(maxsplit=5)[-1])
+    raise RuntimeError("libcuda is not mapped; initialise CUDA first")
+
+
+def provenance(deviations: list[str] | None = None) -> dict:
+    """Epic § Golden data's provenance fields. Needs CUDA."""
+    from ttiom_golden import upstream
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available")
+    torch.zeros(1, device="cuda")
+    nvcc = _run(os.path.join(os.environ.get("CUDA_HOME", "/usr/local/cuda"), "bin", "nvcc"), "--version")
+    module = Path("/proc/driver/nvidia/version").read_text().splitlines()[0]
+    return {
+        "upstream_sha256": upstream.check(),
+        "tilelang": importlib.metadata.version("tilelang"),
+        "torch": torch.__version__,
+        "cuda_runtime": torch.version.cuda,
+        "nvcc": re.search(r"release [^\n]*", nvcc).group(0),
+        "gpu": torch.cuda.get_device_name(0),
+        "compute_capability": list(torch.cuda.get_device_capability(0)),
+        "nvidia_kernel_module": re.search(r"Kernel Module.*?(\d+\.\d+\.\d+)", module).group(1),
+        "nvidia_kernel_module_line": module,
+        "libcuda": (libcuda := _libcuda()),
+        "libcuda_version": libcuda.rpartition(".so.")[2],
+        "uv_lock_sha256": _sha256(REPO / "tools" / "golden" / "uv.lock"),
+        "ttiom_commit": commit(),
+        "tools_golden_tree": _run("git", "-C", str(REPO), "rev-parse", "HEAD:tools/golden"),
+        "command": " ".join(["ttiom-golden", *sys.argv[1:]]),
+        "utc": datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "deviations": deviations or [],
+    }
+
+
+def require_sm120():
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available")
+    cap = torch.cuda.get_device_capability(0)
+    if cap != SM120:
+        raise RuntimeError(f"needs an sm_120 GPU (RTX 5090), found {torch.cuda.get_device_name(0)} {cap}")

@@ -22,3 +22,107 @@ attribution:
 
 > tt-metal
 > Copyright 2026 Tenstorrent USA, Inc.
+
+## DeepSeek
+
+https://huggingface.co/deepseek-ai
+
+DeepSeek-V4.1-Flash-1017's `inference/` code ships with the checkpoint and has
+no git commit, so each file is named by its sha256. ttiom ports these files to
+plain CPU torch; none is copied unchanged.
+
+- `inference/kernel.py` (sha256
+  `1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455`) →
+  `python/src/ttiom/ref/rounding.py` and `python/src/ttiom/ref/kernels.py`: the
+  activation rounding (the scale bit tricks, floors and clamps of `act_quant`
+  and `fp4_act_quant`) and the host wrappers of its kernels (names, parameters,
+  asserts and shapes), with the tilelang kernels replaced by torch code.
+- `inference/convert.py` (sha256
+  `035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76`) →
+  `python/src/ttiom/ref/quant.py`: the FP4 table and the low-nibble-first
+  unpacking.
+
+The checkpoint's `LICENSE`:
+
+```text
+MIT License
+
+Copyright (c) 2023 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## TileKernels
+
+https://github.com/deepseek-ai/TileKernels
+
+Pure-torch references of DeepSeek's tilelang kernels, at commit
+`c1cf914a82e6901c679445f872051ce44ac2cc63`. Pieces are adapted, not copied as
+files:
+
+- `tile_kernels/torch/cast.py` → `python/src/ttiom/ref/rounding.py`:
+  `convert_to_e2m1_bits` unchanged; the clamp before the E4M3 cast and the E8M0
+  byte as the fp32 exponent field, applied to `kernel.py`'s scales.
+- `tile_kernels/torch/cast.py` → `python/src/ttiom/ref/quant.py`: the FP4
+  nibble packing, and `cast_back`'s block dequantization extended to any
+  leading dimensions, with E8M0 scales decoded as 2^(e − 127).
+- `tile_kernels/torch/mhc.py` → `python/src/ttiom/ref/kernels.py`:
+  `sinkhorn_normalize_ref` and `mhc_pre_split_mixes_ref`, composed into
+  `hc_split_sinkhorn` with pre and post as `[b, s, hc]`.
+
+TileKernels' `LICENSE`:
+
+```text
+MIT License
+
+Copyright (c) 2026 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## miles
+
+https://github.com/yueming-yuan/miles
+
+- `miles_plugins/models/deepseek_v4/ops/attention_core.py` `sparse_attn_torch`,
+  branch `deepseek-v4` at commit `e561465d0b9bbf06188b7a5e2020dc7fd691f732` →
+  `sparse_attn` in `python/src/ttiom/ref/kernels.py`. Changed: a −1e30 floor
+  on the row maximum (a row with no valid index gives zeros), P rounded to bf16
+  before P·V, `IndexError` for an index outside [−1, n) instead of an assert, a
+  bf16 output, and the softmax scale as an fp32 tensor.
+
+miles is licensed under the Apache License 2.0, "Copyright 2025 Zhipu AI". This
+repository's `LICENSE` contains the applicable Apache 2.0 text. miles has no
+`NOTICE` file at that commit.

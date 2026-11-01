@@ -4,7 +4,11 @@ name = "ttiom"
 version = "0.0.1"
 description = "ttiom's Python tools: reference model, quality, conversion and evaluation"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = [
+    "numpy",
+    "safetensors>=0.7",
+    "torch>=2.10",
+]
 
 [project.scripts]
 ttiom-ref = "ttiom.ref.cli:main"
@@ -26,6 +30,16 @@ select = ["E", "F", "W", "I", "B", "UP"]
 [dependency-groups]
 dev = [
     "clang-format==19.1.4",
+    "ml-dtypes>=0.6",
     "pytest>=9.2.0",
     "ruff>=0.17.3",
 ]
+
+# torch comes from the PyTorch CPU index: no CUDA wheels on this machine.
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]

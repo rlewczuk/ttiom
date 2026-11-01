@@ -8,3 +8,7 @@ race:libtt_metal.so
 race:_ttnncpp.so
 race:libtt-umd.so
 race:libtracy.so
+
+# OpenMPI's PMIx (loaded by libtt_metal.so, which starts its thread when the device
+# opens) is not TSan-instrumented either: its races with the main thread's stack are noise.
+race:libpmix.so

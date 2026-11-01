@@ -12,8 +12,8 @@ namespace {
 
 // Small integers are exact in BFLOAT16, so results can be compared exactly.
 void check_add(ttiom::Device& device, std::uint32_t rows, std::uint32_t cols) {
-    std::vector<float> a(rows * cols);
-    std::vector<float> b(rows * cols);
+    std::vector<float> a(std::size_t{rows} * cols);
+    std::vector<float> b(std::size_t{rows} * cols);
     for (std::size_t i = 0; i < a.size(); ++i) {
         a[i] = static_cast<float>(i % 17);
         b[i] = static_cast<float>(i % 5) - 2.0f;

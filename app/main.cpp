@@ -12,8 +12,8 @@ int main() {
         constexpr std::uint32_t rows = 32;
         constexpr std::uint32_t cols = 64;
 
-        std::vector<float> a(rows * cols);
-        std::vector<float> b(rows * cols, 1.0f);
+        std::vector<float> a(std::size_t{rows} * cols);
+        std::vector<float> b(std::size_t{rows} * cols, 1.0f);
         for (std::size_t i = 0; i < a.size(); ++i) {
             a[i] = static_cast<float>(i % 16);
         }

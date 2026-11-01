@@ -16,7 +16,7 @@ One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are gi
 
 ## Reading the results
 
-- **`static`:** `file:line: error: … [check-name]`. Fix the code; if the check is wrong for that line, silence it there with `// NOLINT(check-name)` and the reason. Known at the time of writing: four `bugprone-implicit-widening-of-multiplication-result` findings in `app/main.cpp` and `test/test_add.cpp`.
+- **`static`:** `file:line: error: … [check-name]`. Fix the code; if the check is wrong for that line, silence it there with `// NOLINT(check-name)` and the reason.
 - **`asan`:** the report names the error kind, the access stack, and the allocation and free stacks; fix at the first frame in our code. UBSan errors stop the test (`-fno-sanitize-recover=all`).
 - **`tsan`:** `WARNING: ThreadSanitizer: data race` with both stacks. tt-metal's internals are suppressed, so a report that names our code is real.
 - **`memcheck`:** each process writes `build-fullcheck/memcheck/valgrind.<pid>.log`; look at its `ERROR SUMMARY`, and for uninitialised values at "Uninitialised value was created by".

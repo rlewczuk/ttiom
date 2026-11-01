@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Sourced by scripts/quickcheck and scripts/fullcheck: finds the checkout, loads
-# the machine values and provides the build and device-lock helpers.
-# Sets: top (this checkout), main (the main checkout), lock_dir.
+# the machine values and provides the build helpers. Locks and resets are
+# scripts/device-run's.
+# Sets: top (this checkout), main (the main checkout).
 
 die() { echo "${0##*/}: $*" >&2; exit 64; }
 
@@ -16,31 +17,26 @@ if [ -f "$env_file" ]; then
     set -a; . "$env_file"; set +a
     eval "$saved_env" 2>/dev/null
 fi
-lock_dir=${TTIOM_LOCK_DIR:-$main/.cswd/locks}
-[ -n "${TTIOM_DEVICE_RESET:-}" ] || die "TTIOM_DEVICE_RESET is not set (see AGENTS.md, Environment)"
-mkdir -p "$lock_dir" || die "cannot create $lock_dir"
 export CCACHE_BASEDIR=$main CCACHE_NOHASHDIR=1
 
-# configure_build BUILD_DIR LOG [CMAKE_ARGS...]: configure on first use, then build.
+# log_step LOG NAME [CMD...]: a step's header line in LOG, for reading the order and times.
+log_step() {
+    local log=$1 name=$2; shift 2
+    echo "== $(date +%T) $name:$(printf ' %q' "$@")" >> "$log"
+}
+
+# configure_build BUILD_DIR LOG [CMAKE_ARGS...]: configure from the default preset on
+# first use, then build.
 configure_build() {
     local build=$1 log=$2; shift 2
     if [ ! -f "$build/CMakeCache.txt" ]; then
-        local args=(-S "$top" -B "$build" -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=ON "$@")
-        command -v ninja >/dev/null && args+=(-G Ninja)
-        command -v ccache >/dev/null && args+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
-        cmake "${args[@]}" >> "$log" 2>&1 || return 1
+        local cmd=(cmake -S "$top" --preset default -B "$build")
+        command -v ccache >/dev/null && cmd+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+        cmd+=("$@")
+        log_step "$log" configure "${cmd[@]}"
+        "${cmd[@]}" >> "$log" 2>&1 || return 1
     fi
+    log_step "$log" build cmake --build "$build" --parallel
     cmake --build "$build" --parallel >> "$log" 2>&1
 }
 
-# take_lock NAME FD: wait up to 10 minutes for <lock_dir>/NAME.lock on file descriptor FD.
-# Commands run while holding it must close FD (FD>&-) so children do not keep the lock.
-take_lock() {
-    eval "exec $2>\"\$lock_dir/$1.lock\""
-    flock -E 75 -w 600 "$2"
-}
-
-# reset_device: run the reset command (call while holding the device lock).
-reset_device() {
-    timeout 300 "$TTIOM_DEVICE_RESET" 9>&- 8>&-
-}

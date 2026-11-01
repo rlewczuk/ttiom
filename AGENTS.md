@@ -5,32 +5,39 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 ## Never
 
 - Never run `claude` or any other agent CLI from the shell. Use your harness's sub-agents.
-- Never open the device without the device lock and a timeout (below), and never leave it hung.
+- Never open the device except through `scripts/device-run --device` (below): it takes the device lock, applies a timeout and resets the device after a failure. Never leave the device hung.
+- Never build or install the tt-metal packages; ask the user (README § tt-metal changes).
 
 ## Layout
 
-- `include/ttiom/`, `src/`: the library. `app/`: the executable. `test/`: doctest tests, run by ctest.
-- `scripts/`: `quickcheck`, `fullcheck`. `docs/`: the docs listed at the end.
+- `include/ttiom/`, `src/`: the library. `app/`: the executable. `test/`: doctest tests, run by ctest; `test/support/`: `ttiom_test_main` (doctest's main and `require_path`).
+- `cmake/`: the path options (`TtiomOptions.cmake`), `ttiom_add_test()` (`TtiomTest.cmake`) and its test guard. `CMakePresets.json`: the `default` presets and the test presets `host`, `device`, `model`.
+- `python/`: the uv project (package `ttiom`, tests in `python/tests/`).
+- `scripts/`: `quickcheck`, `fullcheck`, `device-run` (locks, timeout and reset for the shared machine), `check-style`; `lib/machine.sh` is shared by quickcheck and fullcheck. `docs/`: the docs listed at the end.
 - Work is tracked as CSW Issues in `.cswd/` (git-ignored); the workflows are in `.csw/docs/WORKFLOWS.md`.
 
 ## Environment
 
 - Machine values are in `.cswd/machine.env` (git-ignored, also reachable from every Worktree through its `.cswd` link). The scripts read it. Load it into your own shell with `set -a; . .cswd/machine.env; set +a`. Variables already set in the environment win.
 - Machine facts (locks, reset, hardware, tool locations) are in `.cswd/machine.md`.
-- tt-metal (TT-Metalium, TTNN) is installed system-wide from `.deb` packages; CMake finds it without a prefix path. Its source checkout is `$TT_METAL_HOME`.
+- tt-metal (TT-Metalium, TTNN): the installed Debug `.deb` packages, built from the branch `ttiom/main`, are what ttiom builds against; CMake finds them without a prefix path. `TT_METAL_HOME` is the installed root (`/usr/libexec/tt-metalium`). The source checkout `$TT_METAL_SRC` is the reference for how tt-metal behaves; never build ttiom against it.
 
 ## Build and test
 
+- **Labels:** every ctest test has one: `host` (no device, under ~16 GB of RAM, no model files), `device` (opens the device, fixture-sized) or `model` (the full model). Register tests with `ttiom_add_test()`; see its header.
 - **Quickcheck** (one command, under 5 minutes; Verification and Recheck run it): `scripts/quickcheck`.
-  - It configures `build/` on first use (Ninja, RelWithDebInfo, ccache), builds, and runs every ctest test except label `model` under the device lock.
+  - It runs `scripts/check-style`, configures `build/` from the `default` preset on first use (with ccache), builds, then runs the `host` tests and the `device` tests through `scripts/device-run`; only the device tests take the device lock.
   - It prints one summary line; the full log is `build/quickcheck.log`. Exit codes are listed in the script header.
+- **Device jobs:** `scripts/device-run --device --timeout <s> -- <cmd>`; add `--ram` for jobs over ~16 GB of RAM. `scripts/device-run --help` lists its options and exit codes; 75 means a lock stayed busy, so touch your Claim and retry.
 - **Focused tests** while developing (one per TDD cycle, never the whole Quickcheck):
   - `scripts/quickcheck -R '<ctest regex>'`;
-  - or one doctest case: `cmake --build build && flock -w 600 "$TTIOM_LOCK_DIR/device.lock" timeout 300 build/test/test_add --test-case='<name>'`.
+  - one doctest case: `cmake --build build && scripts/device-run --device --timeout 300 -- build/test/<exe> --test-case='<name>'`;
+  - Python tests: `uv run --project python pytest python/tests/<file>`; tests marked `device` are skipped unless run under `scripts/device-run --device`.
 
   Tests that never open the device need no lock.
+- **Style:** `scripts/check-style` (clang-format and ruff); `scripts/check-style --fix` rewrites the files.
 - **Slow manual checks** (full suite, sanitizers, valgrind, watcher, static analysis): `scripts/fullcheck`; see `docs/TESTING_MANUAL.md`.
-- **The device can hang.** Always use a timeout. After a hang, run `$TTIOM_DEVICE_RESET` while holding the device lock; `scripts/quickcheck` does this itself.
+- **The device can hang.** device-run resets the device after any failed `--device` job, so a hung job is ended by its timeout (or by killing it) and the device is reset. A reset by hand: `scripts/device-run --device --timeout 300 -- "$TTIOM_DEVICE_RESET"`.
 - **Log location.** Set `TT_METAL_LOGS_PATH` (the scripts set it to the build directory); otherwise tt-metal writes `generated/` into the current directory.
 
 ## Conventions
@@ -44,7 +51,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - Keep docs essential: the main components, key decisions and conventions, the things an agent cannot quickly get from the code.
 - Never add changelog-style text, per-symbol documentation, or sections that only describe what a change did. Update the docs a change makes wrong.
 - Comment only what the code cannot say (why, invariants, units); most code should explain itself.
-- Terms are in `GLOSSARY.md` and decisions in `docs/adr/`, once Issue `002-ENGINE/DOCS` creates them.
+- Terms are in `GLOSSARY.md` and decisions in `docs/adr/`.
 
 ## Docs
 

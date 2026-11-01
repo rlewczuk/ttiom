@@ -7,7 +7,7 @@ Setup assumed below:
 ```sh
 set -a; . .cswd/machine.env; set +a            # machine values (AGENTS.md § Environment)
 export TT_METAL_LOGS_PATH=$PWD/build/tt-logs    # otherwise tt-metal writes generated/ into the current directory
-DEV="flock -w 600 $TTIOM_LOCK_DIR/device.lock timeout 300"   # prefix for anything that opens the device
+DEV="scripts/device-run --device --timeout 300 --"   # prefix for anything that opens the device
 ```
 
 ## Which tool
@@ -27,7 +27,7 @@ DEV="flock -w 600 $TTIOM_LOCK_DIR/device.lock timeout 300"   # prefix for anythi
 
 ### gdb and lldb
 
-- Backtrace of a crash: `gdb -q -batch -iex 'set debuginfod enabled off' -ex run -ex bt --args build/test/ttiom_tests` (prefix `$DEV` for device tests).
+- Backtrace of a crash: `gdb -q -batch -iex 'set debuginfod enabled off' -ex run -ex bt --args build/test/test_add` (prefix `$DEV` for device tests).
 - Core dumps are kept by systemd-coredump: `coredumpctl list`, then `coredumpctl debug <pid> --debugger-arguments="-batch -ex bt"`.
 - A hung process: `gdb -p <pid> -batch -ex 'thread apply all bt'` (allowed: `ptrace_scope=0`).
 - lldb: `lldb-20 -b -o run -o bt -- <program>`.
@@ -74,7 +74,7 @@ Rules for every device tool:
 - one device job at a time, under the device lock;
 - never enable the watcher, DPRINT and the device profiler together: they share on-chip memory and corrupt each other's data silently;
 - the first run of each debug mode recompiles kernels (a few seconds; cache in `~/.cache/tt-metal-cache`);
-- a hung device: triage first, then reset with `$TTIOM_DEVICE_RESET` while holding the device lock.
+- a hung device: triage first, while the hung job still runs. device-run resets the device after any failed `--device` job, so once the job ends (its timeout, or killing it) the device is reset. A reset by hand: `scripts/device-run --device --timeout 300 -- "$TTIOM_DEVICE_RESET"`.
 
 ### Watcher
 
@@ -90,7 +90,7 @@ Rules for every device tool:
 
 ### Device profiler
 
-- `TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_DIR=<dir> $DEV <program>`. Without `TT_METAL_PROFILER_DIR` it writes into `$TT_METAL_HOME/generated/`.
+- `TT_METAL_DEVICE_PROFILER=1 TT_METAL_PROFILER_DIR=<dir> $DEV <program>`. Always set `TT_METAL_PROFILER_DIR`: the default is `generated/` under the package root (`TT_METAL_HOME`), which is not writable.
 - `scripts/profile-summary <dir>/.logs/profile_log_device.csv`: count, mean and max duration in µs per RISC and zone. `TT_METAL_PROFILER_CPP_POST_PROCESS=1` also prints per-op device durations.
 - Zones in our own kernels: `DeviceZoneScopedN("name")` after `#include "tools/profiler/kernel_profiler.hpp"`.
 - Compare device durations of warm runs, not wall time; first runs include kernel compilation.
@@ -101,13 +101,13 @@ Rules for every device tool:
 
 ### tt-triage
 
-- Run it while the hung process is still alive, without the device lock (the hung process holds it): `$TT_METAL_PYTHON $TT_METAL_HOME/tools/tt-triage.py --triage-summary-path=triage.txt`. It shows the op that was running, each RISC's call stack, and NoC and ARC health.
-- Afterwards the inspected process may hang while closing the device: kill it, then reset.
+- Run it while the hung process is still alive, without the device lock (the hung process holds it): `$TT_METAL_PYTHON $TT_METAL_SRC/tools/tt-triage.py --triage-summary-path=triage.txt`. It shows the op that was running, each RISC's call stack, and NoC and ARC health.
+- Afterwards the inspected process may hang while closing the device: kill it, and device-run resets the device.
 - On an idle device it exits 0 even when its checks cannot run: read the summary file. `--dev=all` checks DRAM, ARC, telemetry and firmware.
 
 ### tt-exalens, tt-smi, Inspector
 
-- tt-exalens: `$TT_METAL_HOME/python_env/bin/tt-exalens --commands="device; exit" --test`; `brxy 0,0 0x0 8` reads 8 words at address 0 of core 0,0.
+- tt-exalens: `$TT_METAL_SRC/python_env/bin/tt-exalens --commands="device; exit" --test`; `brxy 0,0 0x0 8` reads 8 words at address 0 of core 0,0.
 - `COLUMNS=160 $TT_SMI -ls` lists the board; `$TT_SMI -s --snapshot_no_tty` prints telemetry (temperatures, clocks, power) as JSON.
 - Inspector is always on: `$TT_METAL_LOGS_PATH/generated/inspector/*.yaml` lists the kernels with their source files and compile times, which maps a kernel seen in triage back to its source.
 

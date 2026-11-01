@@ -42,8 +42,11 @@ plain CPU torch; none is copied unchanged.
   `python/src/ttiom/ref/quant.py`: the FP4 table and the low-nibble-first
   unpacking.
 - `inference/model.py` (sha256
-  `e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d`) →
-  `python/src/ttiom/ref/weights.py`: `ModelArgs`, copied whole.
+  `e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d`):
+  - → `python/src/ttiom/ref/weights.py`: `ModelArgs`, copied whole;
+  - → `python/src/ttiom/ref/model.py`: the port of its classes and functions
+    (the attention with its compressor and indexer, the MoE, the blocks and the
+    head).
 
 The checkpoint's `LICENSE`:
 

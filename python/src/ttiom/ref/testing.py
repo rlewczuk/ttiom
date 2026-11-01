@@ -1,15 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Test helpers shared by REF's tests: a small checkpoint in the original checkpoint's layout."""
+"""Test helpers shared by REF's tests: a small checkpoint in the original checkpoint's layout, and DeepSeek's own
+model.py run on it as the port's oracle."""
 
+import contextlib
 import dataclasses
+import functools
+import importlib
+import importlib.util
 import json
 import math
+import sys
+import types
 from pathlib import Path
 
 import numpy as np
 import torch
+from safetensors import safe_open
 from safetensors.torch import save_file
 
+from ttiom import paths
+from ttiom.ref import kernels, quant
 from ttiom.ref.weights import ModelArgs, checkpoint_layout
 
 _TORCH = {
@@ -116,3 +126,93 @@ def write_checkpoint(dir: Path | str, args: ModelArgs, seed: int) -> Path:
     (root / "inference").mkdir(exist_ok=True)
     (root / "inference" / "config.json").write_text(json.dumps(dataclasses.asdict(args), indent=2))
     return root
+
+
+_MODEL_PY: types.ModuleType | None = None
+
+
+def _model_py() -> types.ModuleType:
+    """$TTIOM_CHECKPOINT_DIR/inference/model.py, imported once per process with ttiom.ref.kernels as `kernel` and a
+    stub PIL when Pillow is missing."""
+    global _MODEL_PY
+    if _MODEL_PY is None:
+        sys.modules["kernel"] = kernels
+        if importlib.util.find_spec("PIL") is None:
+            pil = types.ModuleType("PIL")
+            for sub in ("Image", "ImageOps"):
+                module = types.ModuleType(f"PIL.{sub}")
+                setattr(pil, sub, module)
+                sys.modules[f"PIL.{sub}"] = module
+            sys.modules["PIL"] = pil
+        inference = str(paths.checkpoint_dir() / "inference")
+        if inference not in sys.path:
+            sys.path.insert(0, inference)
+        _MODEL_PY = importlib.import_module("model")
+    return _MODEL_PY
+
+
+@contextlib.contextmanager
+def _bf16_default():
+    """generate.py L118's default dtype, restored afterwards."""
+    before = torch.get_default_dtype()
+    torch.set_default_dtype(torch.bfloat16)
+    try:
+        yield
+    finally:
+        torch.set_default_dtype(before)
+
+
+def _state_dict(checkpoint_dir: Path, wanted: set[str]) -> dict[str, torch.Tensor]:
+    """write_checkpoint's tensors mapped to model.py's state dict as convert.py does: wo_a dequantized to bf16
+    (L157-173), Routed Expert I8 viewed as float4_e2m1fn_x2 (L181), keys model.py lacks dropped."""
+    index = json.loads((checkpoint_dir / "model.safetensors.index.json").read_text())["weight_map"]
+    stored: dict[str, torch.Tensor] = {}
+    for shard in sorted(set(index.values())):
+        with safe_open(checkpoint_dir / shard, "pt") as f:
+            stored |= {name: f.get_tensor(name) for name in f.keys()}
+    out = {}
+    for name, t in stored.items():
+        if name.endswith("wo_a.weight"):
+            scale = stored[name.removesuffix("weight") + "scale"]
+            block = (t.size(0) // scale.size(0), t.size(1) // scale.size(1))
+            t = quant.dequant_fp8(t, scale, block)
+        elif ".experts." in name and t.dtype == torch.int8:
+            t = t.view(torch.float4_e2m1fn_x2)
+        if name in wanted:
+            out[name] = t
+    return out
+
+
+class DeepSeekReference:
+    """DeepSeek's model.py Transformer on a write_checkpoint directory, with full logits and each block's output
+    stream. model.py keeps module globals, so at most one instance may live per process: drop it before building
+    the next."""
+
+    def __init__(self, checkpoint_dir: Path | str, args: ModelArgs, tokenizer=None):
+        model_py = _model_py()
+        fields = dataclasses.asdict(args) | {"temperature": 0}
+        with _bf16_default():
+            self.model = model_py.Transformer(model_py.ModelArgs(**fields), tokenizer)
+        wanted = set(self.model.state_dict())
+        # strict, and copied in: Linear.weight.scale aliases Linear.scale, so assign=True would break it. The copy
+        # also upcasts the head and the ratio-2 compressor to fp32.
+        self.model.load_state_dict(_state_dict(Path(checkpoint_dir), wanted), strict=True)
+        head = self.model.head
+        head.forward = functools.partial(type(head).forward, head, full_logits=True)
+        self._outs: list[torch.Tensor] = []
+        for layer in self.model.layers:
+            layer.register_forward_hook(lambda module, inputs, output: self._outs.append(output[0]))
+
+    def _run(self, ids: torch.Tensor, start_pos: int) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        self._outs.clear()
+        with _bf16_default():
+            _, logits, _ = self.model(ids, start_pos)
+        return logits, list(self._outs)
+
+    def prefill(self, ids: torch.Tensor) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """(fp32 logits [B, T, V], each block's output stream [B, T, hc_mult, dim])."""
+        return self._run(ids, 0)
+
+    def decode(self, ids: torch.Tensor, start_pos: int) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        """(fp32 logits [B, 1, V], each block's output stream [B, 1, hc_mult, dim])."""
+        return self._run(ids, start_pos)

@@ -45,7 +45,7 @@ t_lock=$((SECONDS - t0))
 t0=$SECONDS
 ctest_args=(--test-dir "$build" -LE model --output-on-failure --no-tests=error)
 [ -n "$regex" ] && ctest_args+=(-R "$regex")
-timeout -k 30 "$limit" ctest "${ctest_args[@]}" > "$test_log" 2>&1 9>&-
+TTIOM_LOCKS_HELD=device timeout -k 30 "$limit" ctest "${ctest_args[@]}" > "$test_log" 2>&1 9>&-
 rc=$?
 cat "$test_log" >> "$log"
 t_tests=$((SECONDS - t0))

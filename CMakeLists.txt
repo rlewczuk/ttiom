@@ -4,7 +4,7 @@ cmake_minimum_required(VERSION 3.22)
 
 project(ttiom
     VERSION 0.0.1
-    DESCRIPTION "TTNN stub project: elementwise tensor addition"
+    DESCRIPTION "Inference engine for DeepSeek-V4.1-Flash on a Tenstorrent Blackhole card and a Zen 5 CPU"
     LANGUAGES CXX
 )
 
@@ -12,6 +12,9 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+include(${PROJECT_SOURCE_DIR}/cmake/TtiomOptions.cmake)
+include(${PROJECT_SOURCE_DIR}/cmake/TtiomTest.cmake)
 
 find_package(tt-nn CONFIG REQUIRED)
 if(NOT TARGET TT::Metalium OR NOT TARGET TTNN::TTNN)
@@ -59,5 +62,6 @@ if(BUILD_TESTING)
         )
   endif()
 
+  add_subdirectory(test/support)
   add_subdirectory(test)
 endif()

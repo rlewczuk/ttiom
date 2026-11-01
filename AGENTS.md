@@ -26,7 +26,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
   - It prints one summary line; the full log is `build/quickcheck.log`. Exit codes are listed in the script header.
 - **Focused tests** while developing (one per TDD cycle, never the whole Quickcheck):
   - `scripts/quickcheck -R '<ctest regex>'`;
-  - or one doctest case: `cmake --build build && flock -w 600 "$TTIOM_LOCK_DIR/device.lock" timeout 300 build/test/ttiom_tests --test-case='<name>'`.
+  - or one doctest case: `cmake --build build && flock -w 600 "$TTIOM_LOCK_DIR/device.lock" timeout 300 build/test/test_add --test-case='<name>'`.
 
   Tests that never open the device need no lock.
 - **Slow manual checks** (full suite, sanitizers, valgrind, watcher, static analysis): `scripts/fullcheck`; see `docs/TESTING_MANUAL.md`.

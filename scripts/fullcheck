@@ -37,11 +37,13 @@ mkdir -p "$out"
 export TT_METAL_LOGS_PATH=$out/tt-logs
 unset TT_METAL_WATCHER TT_METAL_DPRINT_CORES TT_METAL_DEVICE_PROFILER
 
-# tests BUILD LOG [ctest args...]: run ctest under the device lock with a timeout.
+# tests BUILD LOG [ctest args...]: run ctest under the device lock with a timeout,
+# telling the test guard which locks are held ($held, default device).
 tests() {
     local build=$1 log=$2; shift 2
     take_lock device 9 || { echo "device lock busy" >> "$log"; return 75; }
-    timeout -k 30 "${limit:-1800}" ctest --test-dir "$build" --output-on-failure --no-tests=error "$@" >> "$log" 2>&1 9>&-
+    TTIOM_LOCKS_HELD=${held:-device} timeout -k 30 "${limit:-1800}" ctest --test-dir "$build" --output-on-failure \
+        --no-tests=error "$@" >> "$log" 2>&1 9>&-
     local rc=$?
     if [ $rc -eq 124 ] || [ $rc -eq 137 ] || grep -q '\*\*\*Timeout' "$log"; then reset_device >> "$log" 2>&1; fi
     exec 9>&-
@@ -121,7 +123,7 @@ step_full() {
     local log=$1
     configure_build "$top/build" "$log" || return 2
     take_lock ram 8 || { echo "ram lock busy" >> "$log"; return 75; }
-    limit=7200 tests "$top/build" "$log" 8>&-
+    held=device,ram limit=7200 tests "$top/build" "$log" 8>&-
     local rc=$?
     exec 8>&-
     return $rc

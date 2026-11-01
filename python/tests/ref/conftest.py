@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
+import dataclasses
+
 import pytest
 
+from ttiom.ref.engram import EngramLayout
 from ttiom.ref.testing import write_checkpoint
 from ttiom.ref.weights import ModelArgs
 
@@ -44,3 +47,30 @@ class CachedSource:
 
     def engram_rows(self, layer, rows):
         return self.source.engram_rows(layer, rows)
+
+
+def _with_engram(args: ModelArgs) -> ModelArgs:
+    """args with acceptance.md's Engram fields; each layer's table holds its primes' rows, from REF's copy of
+    EngramLayout so that collection imports no checkpoint code."""
+    args = dataclasses.replace(
+        args,
+        engram_layer_ids=(1, 3),
+        engram_max_ngram_size=4,
+        engram_n_heads=8,
+        engram_head_dim=64,
+        engram_vocab_size=1000,
+        engram_compressed_vocab_size=99092,
+        engram_pad_id=2,
+    )
+    primes = EngramLayout.from_args(args).primes
+    return dataclasses.replace(args, engram_num_embeddings=tuple(sum(map(sum, layer)) for layer in primes))
+
+
+# The Engram config: CONFIG with Engram before blocks 1 and 3.
+ENGRAM_CONFIG = _with_engram(CONFIG)
+
+
+@pytest.fixture(scope="session")
+def engram_checkpoint(tmp_path_factory):
+    """The Engram config's checkpoint from write_checkpoint(seed=0), written once per session."""
+    return write_checkpoint(tmp_path_factory.mktemp("engram"), ENGRAM_CONFIG, seed=0)

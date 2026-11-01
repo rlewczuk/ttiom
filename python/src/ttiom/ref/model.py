@@ -18,12 +18,12 @@ from typing import Literal
 import torch
 import torch.nn.functional as F
 
-from ttiom.ref import kernels, rounding
+from ttiom.ref import engram, kernels, rounding
 from ttiom.ref import points as _points
+from ttiom.ref import tokenizer as _tokenizer
 from ttiom.ref.weights import ModelArgs, WeightSource, checkpoint_dtype, checkpoint_layout
 
 _QUANTIZED = ("F8_E4M3", "I8")  # checkpoint dtypes whose linear() call site rounds its input (L181-207)
-_ENGRAM_ISSUE = "002-ENGINE/REF/ENGRAM-PORT"
 
 
 @dataclass(frozen=True)
@@ -212,6 +212,7 @@ class _Call:
         self.index_k: torch.Tensor | None = None
         self.topk_idxs: torch.Tensor | None = None
         self.candidates: torch.Tensor | None = None
+        self.engram_hash: torch.Tensor | None = None  # [B, T, n_engram_layers, n_hash_cols]
 
 
 class _Layer:
@@ -227,10 +228,7 @@ class _Layer:
             names = [
                 n
                 for n in self.model._layout
-                if n.startswith(self.prefix)
-                and ".experts." not in n
-                and not n.endswith((".scale", "bias_vl"))
-                and ".engram." not in n
+                if n.startswith(self.prefix) and ".experts." not in n and not n.endswith((".scale", "bias_vl"))
             ]
             self.w = {n.removeprefix(self.prefix): self.model._read(n) for n in names}
 
@@ -663,24 +661,32 @@ class Model:
         n_layers: int | None = None,
         rounding: Rounding = _OFFICIAL,
         query_chunk: int = 1024,
+        tokenizer: _tokenizer.Tokenizer | None = None,
     ):
         args = source.config()
         n = args.n_layers if n_layers is None else n_layers
         if not 1 <= n <= args.n_layers:
             raise ValueError(f"n_layers must be in 1..{args.n_layers}, not {n}")
-        engram = [layer for layer in args.engram_layer_ids if layer < n]
-        if engram:
-            raise NotImplementedError(f"Engram of layer {engram[0]} is not ported yet: {_ENGRAM_ISSUE}")
         if query_chunk < 1:
             raise ValueError(f"query_chunk must be positive, not {query_chunk}")
         self.source, self._args, self._rounding, self.query_chunk = source, args, rounding, query_chunk
         self.n_layers = n
-        # dense tensor names; Engram's tensors are ENGRAM-PORT's
+        # the blocks' dense tensor names; each Engram reads its own
         self._layout = checkpoint_layout(dataclasses.replace(args, engram_layer_ids=(), engram_num_embeddings=()))
         self._hooks = _Hooks()
         self._top: dict[str, torch.Tensor] = {}
         self._rope: dict[tuple[int, float], torch.Tensor] = {}
         self._blocks = [Block(self, layer) for layer in range(n)]
+        # the hash covers every Engram layer, since the primes are drawn across layers; it runs only when n_layers
+        # covers one, and only then is the tokenizer needed
+        self._ngram: engram.NgramHash | None = None
+        self._engrams: dict[int, engram.Engram] = {}
+        if any(layer < n for layer in args.engram_layer_ids):
+            layout = engram.EngramLayout.from_args(args)
+            self._ngram = engram.NgramHash(args, layout, tokenizer if tokenizer is not None else _tokenizer.load())
+            self._engrams = {
+                layer: engram.Engram(self._blocks[layer].L, layout) for layer in args.engram_layer_ids if layer < n
+            }
         self.reset()
 
     @property
@@ -701,6 +707,8 @@ class Model:
         """Drops caches and state; keeps the weights."""
         for b in self._blocks:
             b.reset()
+        if self._ngram is not None:
+            self._ngram.reset()
         self._bsz: int | None = None
         self._pos = 0
 
@@ -755,11 +763,14 @@ class Model:
         return self._hooks.fire(HookContext(None, call.phase, call.start_pos), name, value)
 
     def _engram_hash(self, call: _Call, ids: torch.Tensor) -> None:
-        """The slot of the Engram hash step; ENGRAM-PORT fills it."""
+        """The Engram hash step, L1257."""
+        if self._ngram is not None:
+            call.engram_hash = self._ngram(ids, call.start_pos)
 
     def _engram(self, call: _Call, layer: int, h: torch.Tensor) -> torch.Tensor:
-        """The slot of the Engram step before block `layer`; ENGRAM-PORT fills it."""
-        return h
+        """The Engram step before block `layer`, L1265-1266."""
+        step = self._engrams.get(layer)
+        return h if step is None else step.forward(call, h, call.engram_hash)
 
     def _forward(self, call: _Call, ids: torch.Tensor, logits: str | int) -> torch.Tensor | None:
         """Transformer.forward, L1245-1275."""

@@ -36,7 +36,7 @@ https://huggingface.co/deepseek-ai
 
 DeepSeek-V4.1-Flash-1017's `inference/` code ships with the checkpoint and has
 no git commit, so each file is named by its sha256. ttiom ports these files to
-plain CPU torch; none is copied unchanged.
+plain CPU torch; the parts copied unchanged are named below.
 
 - `inference/kernel.py` (sha256
   `1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455`) →
@@ -48,12 +48,20 @@ plain CPU torch; none is copied unchanged.
   `035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76`) →
   `python/src/ttiom/ref/quant.py`: the FP4 table and the low-nibble-first
   unpacking.
+- `inference/engram.py` (sha256
+  `11f35ecbead8150c35aa002b3d180ef290b05a25afe883a11884f94d476d3897`) →
+  `python/src/ttiom/ref/engram.py`: `find_next_prime`,
+  `build_compressed_token_map`, `compute_hash_multipliers` and `EngramLayout`,
+  copied unchanged; `NgramHashState`, ported over a growing call history and
+  without the token mask.
 - `inference/model.py` (sha256
   `e5decd76fe70fd56ef2f10124d245c6f64fb6a0003cc9068a1d3182a168b8d2d`):
   - → `python/src/ttiom/ref/weights.py`: `ModelArgs`, copied whole;
   - → `python/src/ttiom/ref/model.py`: the port of its classes and functions
     (the attention with its compressor and indexer, the MoE, the blocks and the
-    head).
+    head);
+  - → `python/src/ttiom/ref/engram.py`: `Engram` and `ParallelEngramEmbedding`
+    (L296-365).
 
 The checkpoint's `LICENSE`:
 
@@ -139,3 +147,19 @@ https://github.com/yueming-yuan/miles
 miles is licensed under the Apache License 2.0, "Copyright 2025 Zhipu AI". This
 repository's `LICENSE` contains the applicable Apache 2.0 text. miles has no
 `NOTICE` file at that commit.
+
+## colibri
+
+https://github.com/JustVugg/colibri
+
+- `c/tools/qwenimage_ref.py` `rss_gb`, at commit
+  `e0db083cdc9e563e0766cc6fc661ef23c32298e0` → `_PeakRssAnon` in
+  `python/tests/ref/test_engram.py`: `RssAnon` read from `/proc/self/status`,
+  changed to a thread that keeps the peak, sampled every 0.1 s.
+
+colibri is licensed under the Apache License 2.0. This repository's `LICENSE`
+contains the applicable Apache 2.0 text. colibri's `NOTICE` carries this
+attribution:
+
+> colibri
+> Copyright 2026 Vincenzo Fornaro

@@ -4,11 +4,11 @@ import gc
 import pytest
 import torch
 
-from ttiom.ref import Model
+from ttiom.ref import Model, tokenizer
 from ttiom.ref.testing import DeepSeekReference
 from ttiom.ref.weights import CheckpointSource
 
-from .conftest import CONFIG
+from .conftest import CONFIG, ENGRAM_CONFIG
 
 pytestmark = pytest.mark.needs("TTIOM_CHECKPOINT_DIR")
 
@@ -36,13 +36,62 @@ def test_reference_runs_model_py_with_full_logits_and_block_outputs(config_check
     assert torch.equal(again, logits)
 
 
-def _reference_run(checkpoint, args, ids, steps):
-    """[(logits, block outputs)] of model.py for the prefill of ids and `steps` decode steps of fixed ids."""
-    ref = DeepSeekReference(checkpoint, args)
+ENGRAM_SITES = ("engram.in", "engram.hash", "engram.rows", "engram.kv", "engram.gate", "in")
+
+
+def _record_engram_sites(ref, record):
+    """Calls record(layer, point, value) at the sites of model.py's Engram modules (L296-365), under REF's names:
+    engram.in is Engram's input x; engram.hash the indices engram.embed gets (offsets included, as REF's); engram.rows
+    embed's output; engram.kv wkv's output; `in` Engram's output, which its block takes in. The gate has no module
+    site (L360 computes it inline), so torch.sigmoid is wrapped while Engram.forward runs, where its one call is the
+    gate."""
+    sigmoid = torch.sigmoid
+    for block in ref.model.layers:
+        engram = block.engram
+        if engram is None:
+            continue
+        layer = engram.layer_id
+
+        def gate(*args, layer=layer, **kwargs):
+            out = sigmoid(*args, **kwargs)
+            record(layer, "engram.gate", out)
+            return out
+
+        def forward(x, *args, layer=layer, gate=gate, original=engram.forward, **kwargs):
+            record(layer, "engram.in", x)
+            torch.sigmoid = gate
+            try:
+                out = original(x, *args, **kwargs)
+            finally:
+                torch.sigmoid = sigmoid
+            record(layer, "in", out)
+            return out
+
+        def rows(module, args, out, layer=layer):
+            record(layer, "engram.hash", args[0])
+            record(layer, "engram.rows", out)
+
+        engram.forward = forward
+        engram.embed.register_forward_hook(rows)
+        engram.wkv.register_forward_hook(lambda module, args, out, layer=layer: record(layer, "engram.kv", out))
+
+
+def _reference_run(checkpoint, args, ids, steps, sites=None):
+    """[(logits, block outputs)] of model.py for the prefill of ids and `steps` decode steps of fixed ids. `sites`, if
+    given, gets the values of the Engram sites by (start_pos, layer, point)."""
+    ref = DeepSeekReference(checkpoint, args, tokenizer=tokenizer.load())
     t = ids.size(1)
+    start_pos = 0
+    if sites is not None:
+
+        def record(layer, point, value):
+            sites[start_pos, layer, point] = value.clone()
+
+        _record_engram_sites(ref, record)
     calls = [ref.prefill(ids)]
     for i in range(steps):
-        calls.append(ref.decode(_ids(ids.size(0), 1, seed=100 + i), t + i))
+        start_pos = t + i
+        calls.append(ref.decode(_ids(ids.size(0), 1, seed=100 + i), start_pos))
     del ref
     gc.collect()
     return calls
@@ -73,21 +122,31 @@ def _assert_bit_identical(got, expected):
         assert torch.equal(logits, ref_logits), f"call {call}, logits"
 
 
-# --- the config: compress ratios 0, 1 and 2, KV and index sources, candidate filtering, T > window_size
+# --- the Engram config: compress ratios 0, 1 and 2, KV and index sources, candidate filtering, T > window_size,
+# Engram before blocks 1 and 3
 
 PREFILL_IDS = _ids(2, 300)
 DECODE_STEPS = 8
 
 
-@pytest.fixture(scope="module")
-def reference_calls(config_checkpoint):
-    return _reference_run(config_checkpoint, CONFIG, PREFILL_IDS, DECODE_STEPS)
+def test_port_is_bit_identical_to_model_py(engram_checkpoint):
+    expected_sites = {}
+    expected = _reference_run(engram_checkpoint, ENGRAM_CONFIG, PREFILL_IDS, DECODE_STEPS, expected_sites)
+    model = Model(CheckpointSource(engram_checkpoint))
+    sites = {}
 
+    def record(ctx, point, value):
+        if ctx.layer in ENGRAM_CONFIG.engram_layer_ids:
+            sites[ctx.start_pos, ctx.layer, point] = value
 
-def test_port_is_bit_identical_to_model_py(config_checkpoint, reference_calls):
-    got = _model_run(Model(CheckpointSource(config_checkpoint)), PREFILL_IDS, DECODE_STEPS)
+    model.add_hook(record, ENGRAM_SITES)
+    got = _model_run(model, PREFILL_IDS, DECODE_STEPS)
 
-    _assert_bit_identical(got, reference_calls)
+    assert len(expected_sites) == (DECODE_STEPS + 1) * 2 * len(ENGRAM_SITES)
+    assert sites.keys() == expected_sites.keys()
+    for key, value in sorted(expected_sites.items(), key=lambda kv: (kv[0][0], kv[0][1], ENGRAM_SITES.index(kv[0][2]))):
+        assert torch.equal(sites[key], value), key
+    _assert_bit_identical(got, expected)
 
 
 def test_query_chunks_give_the_bits_of_the_unchunked_run(config_checkpoint):

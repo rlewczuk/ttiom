@@ -143,7 +143,7 @@ def test_shape_needs_the_call_sizes_of_the_point():
         points.shape("indexer.score", weights.ModelArgs(), 1, T=3)
 
 
-# --- Engram refusal
+# --- sources that count and cache reads
 
 
 class _CountingSource:
@@ -167,17 +167,6 @@ class _CountingSource:
 
     def engram_rows(self, layer, rows):
         return self.source.engram_rows(layer, rows)
-
-
-def test_engram_layers_are_refused_before_any_weight_is_read(config_checkpoint):
-    source = _CountingSource(CheckpointSource(config_checkpoint), engram_layer_ids=(1, 3))
-
-    with pytest.raises(NotImplementedError, match=r"layer 1\b.*002-ENGINE/REF/ENGRAM-PORT"):
-        Model(source, n_layers=2)
-    assert source.tensors == []
-
-    logits = Model(source, n_layers=1).prefill(_ids(1, 5))
-    assert logits.shape == (1, 5, CONFIG.vocab_size)
 
 
 # --- hooks, on the config: a B = 2 prefill of 40 tokens and 2 decode steps
@@ -224,7 +213,7 @@ def test_every_point_fires_once_per_call_at_its_layers_with_its_shape_and_dtype(
         assert all(ctx.phase == phase for ctx, *_ in seen if ctx.start_pos == start_pos)
         expected = []
         for name, p in points.POINTS.items():
-            if name.startswith("engram.") or (name.startswith("cache.") and phase == "decode"):
+            if name.startswith("cache.") and phase == "decode":
                 continue
             for layer in sorted(points.layers(name, CONFIG)) if name not in points.TOP else [None]:
                 shape = points.shape(name, CONFIG, layer, **_sizes(name, layer, phase, start_pos, t))
@@ -410,7 +399,7 @@ def test_calls_out_of_contract_are_refused(source):
         Model(source, n_layers=6)
 
 
-# --- the real checkpoint: one layer, since layer 1 has Engram
+# --- the real checkpoint: one layer
 
 
 @pytest.mark.model
@@ -428,9 +417,6 @@ def test_one_layer_of_the_real_checkpoint_prefills_and_decodes_to_finite_logits(
         step = model.decode(logits[:, -1:].argmax(-1))
         assert step.shape == (1, 1, 129280) and step.isfinite().all()
         logits = step
-
-    with pytest.raises(NotImplementedError, match=r"layer 1\b.*002-ENGINE/REF/ENGRAM-PORT"):
-        Model(source, n_layers=2)
 
 
 # --- failures and edge cases of hooks

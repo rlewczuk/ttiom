@@ -144,11 +144,21 @@ def _model_py() -> types.ModuleType:
                 setattr(pil, sub, module)
                 sys.modules[f"PIL.{sub}"] = module
             sys.modules["PIL"] = pil
-        inference = str(paths.checkpoint_dir() / "inference")
-        if inference not in sys.path:
-            sys.path.insert(0, inference)
-        _MODEL_PY = importlib.import_module("model")
+        _MODEL_PY = _import_inference("model")
     return _MODEL_PY
+
+
+def _import_inference(name: str) -> types.ModuleType:
+    """A module of $TTIOM_CHECKPOINT_DIR/inference/, with that directory on sys.path."""
+    inference = str(paths.checkpoint_dir() / "inference")
+    if inference not in sys.path:
+        sys.path.insert(0, inference)
+    return importlib.import_module(name)
+
+
+def deepseek_engram() -> types.ModuleType:
+    """$TTIOM_CHECKPOINT_DIR/inference/engram.py, which needs only numpy, sympy and tokenizers."""
+    return _import_inference("engram")
 
 
 @contextlib.contextmanager

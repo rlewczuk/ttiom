@@ -3,6 +3,7 @@ import dataclasses
 
 import pytest
 
+from ttiom import paths
 from ttiom.ref.engram import EngramLayout
 from ttiom.ref.testing import write_checkpoint
 from ttiom.ref.weights import ModelArgs
@@ -24,6 +25,25 @@ CONFIG = ModelArgs(
 def config_checkpoint(tmp_path_factory):
     """The config's checkpoint from write_checkpoint(seed=0), written once per session."""
     return write_checkpoint(tmp_path_factory.mktemp("config"), CONFIG, seed=0)
+
+
+@pytest.fixture(scope="session")
+def tools_checkpoint(config_checkpoint, tmp_path_factory):
+    """config_checkpoint with the real checkpoint's tokenizer.json and encoding/, all linked into a new directory,
+    so that the CLI and the prompts run on it; tests using it need TTIOM_CHECKPOINT_DIR."""
+    real, root = paths.checkpoint_dir(), tmp_path_factory.mktemp("tools")
+    for entry in config_checkpoint.iterdir():
+        (root / entry.name).symlink_to(entry)
+    for entry in ("tokenizer.json", "encoding"):
+        (root / entry).symlink_to(real / entry)
+    return root
+
+
+@pytest.fixture
+def at_tools_checkpoint(tools_checkpoint, monkeypatch):
+    """TTIOM_CHECKPOINT_DIR set to tools_checkpoint for one test."""
+    monkeypatch.setenv("TTIOM_CHECKPOINT_DIR", str(tools_checkpoint))
+    return tools_checkpoint
 
 
 class CachedSource:

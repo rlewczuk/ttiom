@@ -1,0 +1,206 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# device-run: run a job under the shared machine's locks (.cswd/machine.md,
+# rule 12 of .csw/docs/WORKFLOWS.md) with a time limit. Works from any directory;
+# the job runs in the caller's.
+#
+# usage: scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [ARGS...]
+#
+#   --device     take $TTIOM_LOCK_DIR/device.lock; after any non-zero status, run
+#                $TTIOM_DEVICE_RESET (limit 300 s) while still holding it
+#   --ram        take $TTIOM_LOCK_DIR/ram.lock (after device.lock)
+#   --timeout S  stop the job after S seconds: SIGTERM to its process group, then
+#                SIGKILL 30 s later (default 3600); SIGTERM, SIGINT or SIGHUP to
+#                device-run stops it the same way
+#   --wait S     wait up to S seconds for each lock (default 600)
+#   -h, --help   print this text
+#
+# Machine values come from $TTIOM_ENV, or else this checkout's .cswd/machine.env;
+# the environment wins. The job sees TTIOM_LOCKS_HELD (e.g. device,ram). A lock
+# listed there is not taken again, so a device-run inside a job does not wait for
+# its outer one, and only the run that took device.lock resets.
+#
+# Exit: the job's status, or 124 after a timeout, 137 if the job had to be
+# killed, 128+N after signal N to device-run; 64 usage or environment,
+# 70 device reset failed, 75 a lock busy for --wait seconds (the job did not run),
+# 127 the command cannot be run (no lock taken, no reset).
+#
+# stdout is the job's alone; device-run's messages go to stderr, prefixed
+# "device-run:". Limits: a job stuck in the driver survives SIGKILL, and then
+# device-run keeps waiting and keeps the locks. A nested job has its own session,
+# so an outer stop reaches it only through the inner device-run; an outer SIGKILL
+# that lands first leaves it orphaned.
+
+set -u
+# A stderr reader that has gone (... 2>&1 | head) must not end device-run while the job
+# runs without the locks: a lost message fails quietly. The job gets the default back.
+trap '' PIPE
+
+# Machine values first, so that the file cannot clobber this script's variables. The
+# environment wins over the file; set -a exports the file's values to the job.
+env_file=${TTIOM_ENV:-$(dirname "$(realpath "$0")")/../.cswd/machine.env}
+if [ -f "$env_file" ]; then
+    saved_env=$(export -p)
+    set -a
+    # shellcheck source=/dev/null
+    . "$env_file"
+    set +a
+    eval "$saved_env" 2>/dev/null
+fi
+
+# fd 7: the real stderr, for messages, while the shell's own fd 2 is /dev/null (below).
+exec 7>&2
+say() { echo "device-run: $*" >&7; }
+die() { say "$*"; exit 64; }
+usage_line='usage: scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [ARGS...]'
+usage_error() { printf 'device-run: %s\n%s\n' "$1" "$usage_line" >&2; exit 64; }
+
+device='' ram='' limit=3600 wait=600
+while :; do
+    [ $# -gt 0 ] || usage_error "missing -- before the command"
+    case $1 in
+        --device) device=1; shift ;;
+        --ram) ram=1; shift ;;
+        --timeout | --wait)
+            [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || usage_error "$1 needs a positive integer of seconds"
+            if [ "$1" = --timeout ]; then limit=$2; else wait=$2; fi
+            shift 2 ;;
+        -h | --help) sed -n '4,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        --) shift; break ;;
+        -*) usage_error "unknown option $1" ;;
+        *) usage_error "missing -- before the command" ;;
+    esac
+done
+[ $# -gt 0 ] || usage_error "no command after --"
+# A job that cannot start has not touched the device: no lock wait, no reset.
+type -P -- "$1" >/dev/null || { say "cannot run $1: no such executable"; exit 127; }
+
+need() { [ -n "${!1:-}" ] || die "$1 is not set (.cswd/machine.env or the environment)"; }
+if [ -n "$device$ram" ]; then
+    need TTIOM_LOCK_DIR
+    [ -z "$device" ] || need TTIOM_DEVICE_RESET
+    mkdir -p "$TTIOM_LOCK_DIR" 2>/dev/null || die "cannot create the lock directory $TTIOM_LOCK_DIR"
+fi
+
+# Locks, in machine.md's order: device on fd 9, ram on fd 8. A lock listed in
+# TTIOM_LOCKS_HELD belongs to an outer device-run and is neither taken nor released.
+IFS=, read -ra inherited <<< "${TTIOM_LOCKS_HELD:-}"
+held=" ${inherited[*]//[[:space:]]/} "
+is_held() { [[ $held == *" $1 "* ]]; }
+lock() {  # lock NAME FD, with FD open on NAME's lock file
+    local t0=$SECONDS st
+    if ! flock -n "$2"; then
+        say "waiting for $1.lock (up to $wait s)"
+        flock -E 75 -w "$wait" "$2"; st=$?
+        [ $st -ne 75 ] || { say "$1.lock busy for $wait s; job not run"; exit 75; }
+        [ $st -eq 0 ] || die "cannot lock $TTIOM_LOCK_DIR/$1.lock"
+    fi
+    say "acquired $1.lock after $((SECONDS - t0)) s"
+    held+="$1 "
+}
+took_device=
+if [ -n "$device" ] && ! is_held device; then
+    ! is_held ram || die "cannot take device.lock while ram.lock is held (TTIOM_LOCKS_HELD=$TTIOM_LOCKS_HELD)"
+    { exec 9>"$TTIOM_LOCK_DIR/device.lock"; } 2>/dev/null || die "cannot open $TTIOM_LOCK_DIR/device.lock"
+    lock device 9
+    took_device=1
+fi
+if [ -n "$ram" ] && ! is_held ram; then
+    { exec 8>"$TTIOM_LOCK_DIR/ram.lock"; } 2>/dev/null || die "cannot open $TTIOM_LOCK_DIR/ram.lock"
+    lock ram 8
+fi
+if [ -n "$device$ram" ]; then
+    list=
+    for name in device ram; do is_held $name && list+=${list:+,}$name; done
+    export TTIOM_LOCKS_HELD=$list
+fi
+
+# Traps only now: during a lock wait the default dispositions end device-run at once,
+# before anything has run. The first signal received sets the exit status (128+N).
+caught=
+trap 'caught=${caught:-15}' TERM
+trap 'caught=${caught:-2}' INT
+trap 'caught=${caught:-1}' HUP
+signame() { local name; name=$(kill -l "$1" 2>/dev/null) && echo "SIG$name"; }
+
+# Until the job is reaped, the shell's own stderr is /dev/null: that hides bash's "Killed"
+# reports. The job writes to the real stderr, the timer to /dev/null.
+exec 2>/dev/null
+sleep "$limit" >/dev/null 2>&1 7>&- 8>&- 9>&- &
+timer=$!
+# In its own session, $job is the job's pid, process group and session id. The subshell
+# undoes bash's ignoring of SIGINT and SIGQUIT in async jobs, and device-run's of SIGPIPE;
+# <&0 keeps the caller's stdin.
+( trap - INT QUIT PIPE; exec setsid "$@" ) <&0 2>&7 7>&- 8>&- 9>&- &
+job=$!
+
+# group SIG: signal the job's group, or the job alone before its setsid() has run.
+group() { kill "-$1" -- "-$job" || kill "-$1" "$job"; }
+# stop: SIGTERM to the group, SIGKILL after 30 s, then wait without limit for the group to
+# be empty, so nobody opens a device still in use. Returns the job's status.
+killed=
+stop() {
+    local i
+    group TERM
+    for ((i = 0; i < 300; i++)); do
+        group 0 || break
+        sleep 0.1
+    done
+    if group 0; then
+        say "job ignored SIGTERM for 30 s; sending SIGKILL"
+        killed=1
+        group KILL
+        while group 0; do sleep 0.1; done
+    fi
+    wait "$job"
+}
+
+timed_out=
+while :; do
+    if [ -n "$caught" ]; then
+        say "got $(signame "$caught"); stopping the job"
+        stop; status=$?; break
+    fi
+    # A trapped signal ends the wait with id unset.
+    wait -n -p id "$job" ${timer:+"$timer"}
+    status=$?
+    [ "${id:-}" != "$job" ] || break
+    if [ -n "$timer" ] && [ "${id:-}" = "$timer" ]; then
+        timer='' timed_out=1
+        say "timeout after $limit s; stopping the job"
+        stop; status=$?; break
+    fi
+done
+[ -z "$timer" ] || { kill "$timer"; wait "$timer"; }
+exec 2>&7
+
+if [ "$status" -ne 0 ]; then
+    name=
+    [ "$status" -le 128 ] || name=$(signame $((status - 128)))
+    say "job ended with status $status${name:+ ($name)}"
+fi
+# The run's status, which the reset rule uses: a stopped --device job always gets a reset.
+if [ -n "$caught" ]; then
+    status=$((128 + caught))
+elif [ -n "$killed" ]; then
+    status=137
+elif [ -n "$timed_out" ]; then
+    status=124
+fi
+
+# Any failure may have left the device hung; only the run that took device.lock resets.
+if [ -n "$took_device" ] && [ "$status" -ne 0 ]; then
+    say "resetting the device: $TTIOM_DEVICE_RESET"
+    t0=$SECONDS
+    timeout 300 "$TTIOM_DEVICE_RESET" </dev/null >&2 7>&- 8>&- 9>&-
+    st=$?
+    if [ $st -ne 0 ]; then
+        say "reset failed with status $st after $((SECONDS - t0)) s"
+        exit 70
+    fi
+    say "reset done in $((SECONDS - t0)) s"
+fi
+# A signal during the reset is handled once it ends (bash defers traps), so check again.
+[ -z "$caught" ] || exit $((128 + caught))
+exit "$status"

@@ -37,3 +37,16 @@ def kernel_signature(name: str) -> list[tuple[str, object]]:
             defaults = [None] * (len(args) - len(node.args.defaults)) + node.args.defaults
             return [(a.arg, _default(d)) for a, d in zip(args, defaults, strict=True)]
     raise LookupError(f"{name} not found in kernel.py")
+
+
+def model_args_fields() -> list[tuple[str, object]]:
+    """model.py's ModelArgs fields in order: [(name, default)]. Defaults are evaluated, since 544 * 544 is not a
+    literal."""
+    for node in _module("model.py").body:
+        if isinstance(node, ast.ClassDef) and node.name == "ModelArgs":
+            return [
+                (f.target.id, eval(compile(ast.Expression(f.value), "model.py", "eval"), {"__builtins__": {}}))
+                for f in node.body
+                if isinstance(f, ast.AnnAssign)
+            ]
+    raise LookupError("ModelArgs not found in model.py")

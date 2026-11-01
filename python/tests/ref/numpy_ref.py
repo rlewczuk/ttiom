@@ -142,3 +142,17 @@ def hc_split_sinkhorn(mixes: np.ndarray, hc_scale: np.ndarray, hc_base: np.ndarr
         comb = comb / (comb.sum(axis=-1, keepdims=True) + eps)
         comb = comb / (comb.sum(axis=-2, keepdims=True) + eps)
     return pre, post, comb
+
+
+def dequant_fp8(codes: np.ndarray, scale_bytes: np.ndarray, block: tuple[int, int]) -> np.ndarray:
+    """E4M3 bytes [r, c] times E8M0 scale bytes per block [ceil(r/br), ceil(c/bc)], as float64 [r, c]."""
+    (br, bc), (r, c) = block, codes.shape
+    scale = np.repeat(np.repeat(e8m0(scale_bytes), br, axis=0), bc, axis=1)[:r, :c]
+    return e4m3(codes) * scale
+
+
+def dequant_fp4(packed: np.ndarray, scale_bytes: np.ndarray, table) -> np.ndarray:
+    """Packed E2M1 bytes [r, c/2], low nibble first, through `table` (16 floats), times E8M0 scale bytes per 32 along
+    c [r, c/32], as float64 [r, c]."""
+    nibbles = np.stack([packed & 0x0F, packed >> 4], axis=-1).reshape(packed.shape[0], -1)
+    return np.asarray(table, dtype=np.float64)[nibbles] * np.repeat(e8m0(scale_bytes), 32, axis=1)

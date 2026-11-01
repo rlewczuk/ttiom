@@ -4,13 +4,16 @@ import gc
 import pytest
 import torch
 
-from ttiom.ref import Model, tokenizer
-from ttiom.ref.testing import DeepSeekReference
+from ttiom.ref import Model, testing, tokenizer
+from ttiom.ref.points import POINTS
+from ttiom.ref.testing import NO_SITE, SITES, DeepSeekReference
 from ttiom.ref.weights import CheckpointSource
 
 from .conftest import CONFIG, ENGRAM_CONFIG
 
 pytestmark = pytest.mark.needs("TTIOM_CHECKPOINT_DIR")
+
+_SIGMOID = torch.sigmoid
 
 
 def _ids(b, t, seed=1):
@@ -20,6 +23,10 @@ def _ids(b, t, seed=1):
 def test_reference_runs_model_py_with_full_logits_and_block_outputs(config_checkpoint):
     before = torch.get_default_dtype()
     ref = DeepSeekReference(config_checkpoint, CONFIG)
+    with pytest.raises(ValueError, match="attn.stream has no model.py site: hc_post"):
+        ref.points(["attn.stream"])
+    with pytest.raises(ValueError, match="unknown point"):
+        ref.points(["attn.nothing"])
     logits, outs = ref.prefill(_ids(2, 20))
     step, step_outs = ref.decode(_ids(2, 1, seed=2), 20)
 
@@ -36,69 +43,49 @@ def test_reference_runs_model_py_with_full_logits_and_block_outputs(config_check
     assert torch.equal(again, logits)
 
 
-ENGRAM_SITES = ("engram.in", "engram.hash", "engram.rows", "engram.kv", "engram.gate", "in")
-
-
-def _record_engram_sites(ref, record):
-    """Calls record(layer, point, value) at the sites of model.py's Engram modules (L296-365), under REF's names:
-    engram.in is Engram's input x; engram.hash the indices engram.embed gets (offsets included, as REF's); engram.rows
-    embed's output; engram.kv wkv's output; `in` Engram's output, which its block takes in. The gate has no module
-    site (L360 computes it inline), so torch.sigmoid is wrapped while Engram.forward runs, where its one call is the
-    gate."""
-    sigmoid = torch.sigmoid
-    for block in ref.model.layers:
-        engram = block.engram
-        if engram is None:
-            continue
-        layer = engram.layer_id
-
-        def gate(*args, layer=layer, **kwargs):
-            out = sigmoid(*args, **kwargs)
-            record(layer, "engram.gate", out)
-            return out
-
-        def forward(x, *args, layer=layer, gate=gate, original=engram.forward, **kwargs):
-            record(layer, "engram.in", x)
-            torch.sigmoid = gate
-            try:
-                out = original(x, *args, **kwargs)
-            finally:
-                torch.sigmoid = sigmoid
-            record(layer, "in", out)
-            return out
-
-        def rows(module, args, out, layer=layer):
-            record(layer, "engram.hash", args[0])
-            record(layer, "engram.rows", out)
-
-        engram.forward = forward
-        engram.embed.register_forward_hook(rows)
-        engram.wkv.register_forward_hook(lambda module, args, out, layer=layer: record(layer, "engram.kv", out))
-
-
-def _reference_run(checkpoint, args, ids, steps, sites=None):
-    """[(logits, block outputs)] of model.py for the prefill of ids and `steps` decode steps of fixed ids. `sites`, if
-    given, gets the values of the Engram sites by (start_pos, layer, point)."""
+def _reference_points(checkpoint, args, ids, steps, names):
+    """model.py's logits of the prefill of ids and `steps` decode steps of fixed ids, and its values of `names` by
+    (start_pos, layer, point)."""
     ref = DeepSeekReference(checkpoint, args, tokenizer=tokenizer.load())
+    points = ref.points(names)
     t = ids.size(1)
-    start_pos = 0
-    if sites is not None:
-
-        def record(layer, point, value):
-            sites[start_pos, layer, point] = value.clone()
-
-        _record_engram_sites(ref, record)
-    calls = [ref.prefill(ids)]
-    for i in range(steps):
-        start_pos = t + i
-        calls.append(ref.decode(_ids(ids.size(0), 1, seed=100 + i), start_pos))
+    logits = [ref.prefill(ids)[0]]
+    logits += [ref.decode(_ids(ids.size(0), 1, seed=100 + i), t + i)[0] for i in range(steps)]
     del ref
     gc.collect()
-    return calls
+    return logits, points
+
+
+def _model_points(model, ids, steps, names, before=None):
+    """REF's logits and values of `names` by (start_pos, layer, point) in firing order, for the calls of
+    _reference_points. `before`, if given, is a hook registered ahead of the recording one."""
+    points = {}
+
+    def record(ctx, point, value):
+        # model.py's indexer.score site is select_candidate_blocks's input, which only the candidate source calls
+        if point != "indexer.score" or ctx.layer == model.args.candidate_source_layer:
+            points[ctx.start_pos, ctx.layer, point] = value.clone()
+
+    handles = [] if before is None else [model.add_hook(before, names)]
+    handles.append(model.add_hook(record, names))
+    logits = [model.prefill(ids)] + [model.decode(_ids(ids.size(0), 1, seed=100 + i)) for i in range(steps)]
+    for h in handles:
+        h.remove()
+    return logits, points
+
+
+def _first_mismatch(got, expected):
+    """The first key of got, in firing order, that expected lacks or holds other bits for, else the first key of
+    expected that got lacks; None when they agree."""
+    for key, value in got.items():
+        other = expected.get(key)
+        if other is None or other.dtype != value.dtype or other.shape != value.shape or not torch.equal(other, value):
+            return key
+    return next((key for key in expected if key not in got), None)
 
 
 def _model_run(model, ids, steps, points=("out",)):
-    """[(logits, values of `points` in firing order)] of REF for the same calls as _reference_run."""
+    """[(logits, values of `points` in firing order)] of REF for the same calls as _reference_points."""
     outs = []
     handle = model.add_hook(lambda ctx, point, value: outs.append(value), points=points)
     calls = []
@@ -129,24 +116,55 @@ PREFILL_IDS = _ids(2, 300)
 DECODE_STEPS = 8
 
 
-def test_port_is_bit_identical_to_model_py(engram_checkpoint):
-    expected_sites = {}
-    expected = _reference_run(engram_checkpoint, ENGRAM_CONFIG, PREFILL_IDS, DECODE_STEPS, expected_sites)
+@pytest.fixture(scope="module")
+def reference(engram_checkpoint):
+    """model.py's logits and SITES points for the port-equivalence calls, shared by the tests that compare with it."""
+    return _reference_points(engram_checkpoint, ENGRAM_CONFIG, PREFILL_IDS, DECODE_STEPS, SITES)
+
+
+def test_port_is_bit_identical_to_model_py(engram_checkpoint, reference):
+    ref_logits, expected = reference
+    logits, got = _model_points(Model(CheckpointSource(engram_checkpoint)), PREFILL_IDS, DECODE_STEPS, SITES)
+
+    assert {name for _, _, name in got} == SITES.keys()
+    assert _first_mismatch(got, expected) is None
+    for call, (a, b) in enumerate(zip(logits, ref_logits, strict=True)):
+        assert torch.equal(a, b), f"call {call}, logits"
+
+
+def test_mutation_guard_a_one_ulp_change_of_attn_out_is_the_first_mismatch(engram_checkpoint, reference):
+    def perturb(ctx, point, value):
+        if (ctx.start_pos, ctx.layer, point) != (0, 2, "attn.out"):
+            return None
+        value = value.clone()
+        value.view(torch.int16)[0, 0, 0] += 1  # one bf16 ulp
+        return value
+
     model = Model(CheckpointSource(engram_checkpoint))
-    sites = {}
+    _, got = _model_points(model, PREFILL_IDS, DECODE_STEPS, SITES, before=perturb)
 
-    def record(ctx, point, value):
-        if ctx.layer in ENGRAM_CONFIG.engram_layer_ids:
-            sites[ctx.start_pos, ctx.layer, point] = value
+    assert _first_mismatch(got, reference[1]) == (0, 2, "attn.out")
 
-    model.add_hook(record, ENGRAM_SITES)
-    got = _model_run(model, PREFILL_IDS, DECODE_STEPS)
 
-    assert len(expected_sites) == (DECODE_STEPS + 1) * 2 * len(ENGRAM_SITES)
-    assert sites.keys() == expected_sites.keys()
-    for key, value in sorted(expected_sites.items(), key=lambda kv: (kv[0][0], kv[0][1], ENGRAM_SITES.index(kv[0][2]))):
-        assert torch.equal(sites[key], value), key
-    _assert_bit_identical(got, expected)
+def test_every_point_has_a_site_or_a_reason():
+    assert SITES.keys().isdisjoint(NO_SITE)
+    assert SITES.keys() | NO_SITE.keys() == POINTS.keys()
+    assert NO_SITE.keys() == {
+        "attn.stream",  # hc_post's result inside Block.forward: no module, kernel or module-level function boundary
+        "router.scores",  # inside Gate.forward: no boundary
+        "routed.out",  # inside MoE.forward, before the shared expert is added: no boundary
+        "indexer.weights",  # weights_proj's output lacks the scale model.py L556 applies inline
+    }
+    # and indexer.score at the index sources other than the candidate source: model.py's site is
+    # select_candidate_blocks's input, which only the candidate source calls (_model_points drops REF's others)
+    assert "candidate source only" in SITES["indexer.score"]
+
+
+def test_recording_leaves_model_py_unwrapped(reference):
+    model_py = testing._model_py()
+    for name in ("act_quant", "fp4_act_quant", "sparse_attn", "hc_split_sinkhorn", "select_candidate_blocks"):
+        assert getattr(model_py, name).__module__ != testing.__name__, name
+    assert torch.sigmoid is _SIGMOID
 
 
 def test_query_chunks_give_the_bits_of_the_unchunked_run(config_checkpoint):

@@ -7,9 +7,11 @@ import inspect
 import torch
 
 from ttiom import paths
+from ttiom.ref import upstream
 
 
 def _module(name: str) -> ast.Module:
+    upstream.verify(f"inference/{name}")
     return ast.parse((paths.checkpoint_dir() / "inference" / name).read_text())
 
 

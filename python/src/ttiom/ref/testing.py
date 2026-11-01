@@ -7,10 +7,12 @@ import dataclasses
 import functools
 import importlib
 import importlib.util
+import inspect
 import json
 import math
 import sys
 import types
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
@@ -19,7 +21,8 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 from ttiom import paths
-from ttiom.ref import kernels, quant
+from ttiom.ref import kernels, quant, upstream
+from ttiom.ref import points as _points
 from ttiom.ref.weights import ModelArgs, checkpoint_layout
 
 _TORCH = {
@@ -128,6 +131,8 @@ def write_checkpoint(dir: Path | str, args: ModelArgs, seed: int) -> Path:
     return root
 
 
+_MIX = ("pre", "post", "comb")
+
 _MODEL_PY: types.ModuleType | None = None
 
 
@@ -158,7 +163,68 @@ def _import_inference(name: str) -> types.ModuleType:
 
 def deepseek_engram() -> types.ModuleType:
     """$TTIOM_CHECKPOINT_DIR/inference/engram.py, which needs only numpy, sympy and tokenizers."""
+    upstream.verify("inference/engram.py")
     return _import_inference("engram")
+
+
+# The points of ttiom.ref.points that DeepSeekReference.points records, with their model.py site (CK
+# inference/model.py lines): a module boundary, a `kernel` call or a call of a module-level function. GOLDEN-MODEL's
+# capture.POINT_MAP copies this table, and a test there compares the two.
+SITES: dict[str, str] = {
+    "engram.in": "Engram.forward's x (L350)",
+    "engram.hash": "engram.embed's input (L353)",
+    "engram.rows": "engram.embed's output (L353)",
+    "engram.kv": "engram.wkv's output (L353)",
+    "engram.gate": "torch.sigmoid's output while Engram.forward runs, its one call (L362)",
+    "in": "Block's input x (L1270)",
+    "attn.pre_mix": "Block's input pre_mix (L1270)",
+    **{f"attn.mix.{k}": f"output {i} of the Block's first hc_split_sinkhorn call (L957)" for i, k in enumerate(_MIX)},
+    "attn.x": "Attention's input (L987)",
+    "attn.qr": "attn.q_norm's output (L771)",
+    "attn.q": "sparse_attn's q (L781)",
+    "attn.kv": "act_quant's in-place 3-D tensor, after the call (L708)",
+    "attn.latent": "attn.compressor's output (L748); None as [B, 0, head_dim]",
+    "attn.compress_kv": "fp4_act_quant's in-place tensor of block 16 with E4M3 scales, after the call (L761); "
+    "[B, 0, head_dim] when the compressor returned None and the call is skipped",
+    "indexer.k": "fp4_act_quant's in-place 3-D tensor of block 32 in Indexer, after the call (L546); "
+    "[B, 0, index_head_dim] when the compressor returned None and the call is skipped",
+    "indexer.q": "fp4_act_quant's in-place 4-D tensor, after the call (L553)",
+    "indexer.score": "select_candidate_blocks's logits as f32 (L571): at the candidate source only, since the other "
+    "index sources have no call there",
+    "indexer.candidates": "select_candidate_blocks's output (L571)",
+    "attn.topk": "sparse_attn's topk_idxs (L781)",
+    "attn.o": "act_quant's in-place 4-D tensor before the call, as [B, T, n_heads, head_dim] (L787)",
+    "attn.o_a": "attn.wo_b's input, as [B, T, o_groups, o_lora_rank] (L790)",
+    "attn.out": "Attention's output (L987)",
+    **{f"ffn.mix.{k}": f"output {i} of the Block's second hc_split_sinkhorn call (L957)" for i, k in enumerate(_MIX)},
+    "ffn.x": "MoE's input (L994)",
+    "router.picks": "ffn.gate's indices, as [B, T, k] (L894)",
+    "router.weights": "ffn.gate's weights, as [B, T, k] (L894)",
+    "shared.out": "ffn.shared_experts's output, as [B, T, dim] (L905)",
+    "routed.h": "each routed Expert's w2 input, at [row, slot] of its picks (L853)",
+    "routed.each": "each routed Expert's output, at [row, slot] of its picks (L902)",
+    "ffn.out": "MoE's output (L994)",
+    "out": "Block's output[0] (L1270)",
+    "cache.window": "attn.window_kv_cache[:B] after the Block, in the prefill (L711-715)",
+    "cache.compress_kv": "attn.compress_kv_cache[:B, :T // ratio] after the Block, in the prefill (L762)",
+    "cache.index_k": "attn.indexer.k_cache[:B, :T // ratio] after the Block, in the prefill (L547)",
+    "cache.kv_state": "attn.compressor.kv_state[:B] after the Block, in the prefill (L471)",
+    "cache.score_state": "attn.compressor.score_state[:B] after the Block, in the prefill (L472)",
+    "ids": "Transformer's input_ids (L1245)",
+    "embed": "embed's output (L1256)",
+    "final.x": "norm's input (L1272)",
+    "final.norm": "norm's output (L1272)",
+    "logits": "head's output (L1272)",
+    "argmax": "argmax(-1) of head's output, the first maximum (L1272)",
+}
+
+# The points without a site, with the reason.
+NO_SITE: dict[str, str] = {
+    "attn.stream": "hc_post's result inside Block.forward (L988): no module, kernel or module-level function boundary",
+    "router.scores": "the scores inside Gate.forward (L813-818): no boundary",
+    "routed.out": "y inside MoE.forward before the shared expert is added (L902-905): no boundary",
+    "indexer.weights": "weights_proj's output lacks the scale L556 applies inline",
+}
 
 
 @contextlib.contextmanager
@@ -193,13 +259,247 @@ def _state_dict(checkpoint_dir: Path, wanted: set[str]) -> dict[str, torch.Tenso
     return out
 
 
+Key = tuple[int, int | None, str]  # (start_pos, layer or None for top points, point)
+
+
+class _Recorder:
+    """Clones the values of `names` at their model.py sites (SITES) into `out`, keyed (start_pos, layer, point). The
+    module hooks are the reference's own; the function wrappers go onto the shared model module only while a call
+    runs (`wrapped`)."""
+
+    _WRAPPED = ("act_quant", "fp4_act_quant", "sparse_attn", "hc_split_sinkhorn", "select_candidate_blocks")
+
+    def __init__(self, model, args: ModelArgs, names: frozenset[str]):
+        self.args, self.names = args, names
+        self.out: dict[Key, torch.Tensor] = {}
+        self.start_pos, self.layer, self.mixes = 0, None, 0
+        self.bt: tuple[int, int] = (0, 0)  # the MoE's [B, T]
+        self.picks: torch.Tensor | None = None
+        self.rows: dict[str, torch.Tensor] = {}  # routed.h and routed.each, [B*T, k, ...]
+
+        model.register_forward_pre_hook(self._call)
+        model.embed.register_forward_hook(lambda m, a, out: self.put("embed", out, top=True))
+        model.norm.register_forward_pre_hook(lambda m, a: self.put("final.x", a[0], top=True))
+        model.norm.register_forward_hook(lambda m, a, out: self.put("final.norm", out, top=True))
+        model.head.register_forward_hook(self._head)
+        for block in model.layers:
+            self._block(block)
+
+    def put(self, name: str, value: torch.Tensor, top: bool = False) -> None:
+        if name in self.names:
+            self.out[self.start_pos, None if top else self.layer, name] = value.clone()
+
+    def _call(self, module, args):
+        ids, self.start_pos = args[0], args[1] if len(args) > 1 else 0
+        self.put("ids", ids, top=True)
+
+    def _head(self, module, args, logits):
+        self.put("logits", logits, top=True)
+        self.put("argmax", logits.argmax(dim=-1), top=True)
+
+    def _block(self, block) -> None:
+        def pre(module, args):
+            self.layer, self.mixes = block.layer_id, 0
+            self.put("in", args[0])
+            self.put("attn.pre_mix", args[2])
+
+        def post(module, args, out):
+            self.put("out", out[0])
+            if self.start_pos == 0:
+                self._caches(block.attn, *out[0].shape[:2])
+
+        block.register_forward_pre_hook(pre)
+        block.register_forward_hook(post)
+        if block.engram is not None:
+            self._engram(block.engram)
+        self._attention(block.attn)
+        self._moe(block.ffn)
+
+    def _engram(self, engram) -> None:
+        """L350-365. The gate has no module site (L362 computes it inline), so torch.sigmoid is wrapped while
+        Engram.forward runs, where its one call is the gate."""
+        sigmoid = torch.sigmoid
+
+        def gate(*args, **kwargs):
+            out = sigmoid(*args, **kwargs)
+            self.put("engram.gate", out)
+            return out
+
+        def forward(x, *args, original=engram.forward, **kwargs):
+            self.layer = engram.layer_id  # Engram runs before its block's pre-hook
+            self.put("engram.in", x)
+            torch.sigmoid = gate
+            try:
+                return original(x, *args, **kwargs)
+            finally:
+                torch.sigmoid = sigmoid
+
+        def rows(module, args, out):
+            self.put("engram.hash", args[0])
+            self.put("engram.rows", out)
+
+        engram.forward = forward
+        engram.embed.register_forward_hook(rows)
+        engram.wkv.register_forward_hook(lambda m, a, out: self.put("engram.kv", out))
+
+    def _attention(self, attn) -> None:
+        args = self.args
+
+        def latent(module, inputs, out):
+            if out is not None:
+                self.put("attn.latent", out)
+                return
+            # no group completed: model.py skips L546 and L761, where REF fires zero rows
+            x = inputs[0]
+            self.put("attn.latent", x.new_zeros(x.size(0), 0, args.head_dim))
+            self.put("attn.compress_kv", x.new_zeros(x.size(0), 0, args.head_dim))
+            if attn.indexer is not None and attn.indexer.owns_k:
+                self.put("indexer.k", x.new_zeros(x.size(0), 0, args.index_head_dim))
+
+        attn.register_forward_pre_hook(lambda m, a: self.put("attn.x", a[0]))
+        attn.register_forward_hook(lambda m, a, out: self.put("attn.out", out))
+        attn.q_norm.register_forward_hook(lambda m, a, out: self.put("attn.qr", out))
+        attn.wo_b.register_forward_pre_hook(
+            lambda m, a: self.put("attn.o_a", a[0].unflatten(-1, (args.o_groups, args.o_lora_rank)))
+        )
+        if attn.compressor is not None:
+            attn.compressor.register_forward_hook(latent)
+
+    def _moe(self, moe) -> None:
+        def pre(module, args):
+            self.bt = tuple(args[0].shape[:2])
+            self.rows.clear()
+            self.put("ffn.x", args[0])
+
+        def gate(module, args, out):
+            weights, self.picks = out
+            self.put("router.weights", weights.view(*self.bt, -1))
+            self.put("router.picks", self.picks.view(*self.bt, -1))
+
+        def post(module, args, out):
+            for name, value in self.rows.items():
+                self.put(name, value.view(*self.bt, *value.shape[1:]))
+            self.put("ffn.out", out)
+
+        moe.register_forward_pre_hook(pre)
+        moe.gate.register_forward_hook(gate)
+        moe.register_forward_hook(post)
+        moe.shared_experts.register_forward_hook(lambda m, a, out: self.put("shared.out", out.view(*self.bt, -1)))
+        for e, expert in enumerate(moe.experts):
+            if expert is not None:
+                expert.w2.register_forward_pre_hook(lambda m, a, e=e: self._place("routed.h", e, a[0]))
+                expert.register_forward_hook(lambda m, a, out, e=e: self._place("routed.each", e, out))
+
+    def _place(self, name: str, expert: int, value: torch.Tensor) -> None:
+        """An expert's rows of `name`, at [row, slot] of its picks: REF's pick order."""
+        if name not in self.names:
+            return
+        if name not in self.rows:
+            self.rows[name] = value.new_zeros(*self.picks.shape, *value.shape[1:])
+        self.rows[name][torch.where(self.picks == expert)] = value
+
+    def _caches(self, attn, bsz: int, seqlen: int) -> None:
+        """The caches REF fires after the prefill's block: the slots it defines."""
+        self.put("cache.window", attn.window_kv_cache[:bsz])
+        if attn.is_kv_source:
+            ctot = seqlen // attn.compress_ratio
+            self.put("cache.compress_kv", attn.compress_kv_cache[:bsz, :ctot])
+            if attn.indexer is not None and attn.indexer.owns_k:
+                self.put("cache.index_k", attn.indexer.k_cache[:bsz, :ctot])
+            if attn.compress_ratio > 1:
+                self.put("cache.kv_state", attn.compressor.kv_state[:bsz])
+                self.put("cache.score_state", attn.compressor.score_state[:bsz])
+
+    @contextlib.contextmanager
+    def wrapped(self, model_py: types.ModuleType):
+        """The kernel and module-level function sites, wrapped on model_py and restored afterwards."""
+        originals = {name: getattr(model_py, name) for name in self._WRAPPED}
+        for name, fn in originals.items():
+            setattr(model_py, name, getattr(self, f"_wrap_{name}")(fn))
+        try:
+            yield
+        finally:
+            for name, fn in originals.items():
+                setattr(model_py, name, fn)
+
+    def _wrap_act_quant(self, fn):
+        """In place, 3-D is L708 (attn.kv), 4-D is L787 (attn.o); linear()'s calls are not in place."""
+        signature = inspect.signature(fn)
+
+        def act_quant(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            x, inplace = bound.arguments["x"], bound.arguments.get("inplace", False)
+            if inplace and x.ndim == 4:
+                self.put("attn.o", x.flatten(2).unflatten(-1, (-1, self.args.head_dim)))
+            out = fn(*args, **kwargs)
+            if inplace and x.ndim == 3:
+                self.put("attn.kv", x)
+            return out
+
+        return act_quant
+
+    def _wrap_fp4_act_quant(self, fn):
+        """E4M3 scales is L761 (attn.compress_kv); otherwise 3-D is L546 (indexer.k), 4-D is L553 (indexer.q)."""
+        signature = inspect.signature(fn)
+
+        def fp4_act_quant(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            bound.apply_defaults()
+            out = fn(*args, **kwargs)
+            x = bound.arguments["x"]
+            if bound.arguments["scale_dtype"] == torch.float8_e4m3fn:
+                self.put("attn.compress_kv", x)
+            else:
+                self.put("indexer.k" if x.ndim == 3 else "indexer.q", x)
+            return out
+
+        return fp4_act_quant
+
+    def _wrap_sparse_attn(self, fn):
+        signature = inspect.signature(fn)
+
+        def sparse_attn(*args, **kwargs):
+            bound = signature.bind(*args, **kwargs)
+            self.put("attn.q", bound.arguments["q"])
+            self.put("attn.topk", bound.arguments["topk_idxs"])
+            return fn(*args, **kwargs)
+
+        return sparse_attn
+
+    def _wrap_hc_split_sinkhorn(self, fn):
+        """The Block's first call mixes for attention, its second for the FFN."""
+
+        def hc_split_sinkhorn(*args, **kwargs):
+            out = fn(*args, **kwargs)
+            part = "attn" if self.mixes == 0 else "ffn"
+            self.mixes += 1
+            for k, value in zip(_MIX, out, strict=True):
+                self.put(f"{part}.mix.{k}", value)
+            return out
+
+        return hc_split_sinkhorn
+
+    def _wrap_select_candidate_blocks(self, fn):
+        def select_candidate_blocks(logits, *args, **kwargs):
+            out = fn(logits, *args, **kwargs)
+            self.put("indexer.score", logits.float())
+            self.put("indexer.candidates", out)
+            return out
+
+        return select_candidate_blocks
+
+
 class DeepSeekReference:
     """DeepSeek's model.py Transformer on a write_checkpoint directory, with full logits and each block's output
     stream. model.py keeps module globals, so at most one instance may live per process: drop it before building
     the next."""
 
     def __init__(self, checkpoint_dir: Path | str, args: ModelArgs, tokenizer=None):
+        # every time, not only at the first import: _model_py() caches the module per process
+        upstream.verify("inference/model.py", "inference/engram.py", "inference/kernel.py")
         model_py = _model_py()
+        self.args = args
+        self._recorder: _Recorder | None = None
         fields = dataclasses.asdict(args) | {"temperature": 0}
         with _bf16_default():
             self.model = model_py.Transformer(model_py.ModelArgs(**fields), tokenizer)
@@ -213,9 +513,22 @@ class DeepSeekReference:
         for layer in self.model.layers:
             layer.register_forward_hook(lambda module, inputs, output: self._outs.append(output[0]))
 
+    def points(self, names: Iterable[str]) -> dict[Key, torch.Tensor]:
+        """A dict that each later prefill and decode fills, in firing order, with clones of the named points (and
+        groups) at their model.py sites, keyed (start_pos, layer or None, point). ValueError for a point without a
+        site (NO_SITE) or an unknown name; RuntimeError on a second call."""
+        wanted = _points.expand(names)
+        for name in sorted(wanted & NO_SITE.keys()):
+            raise ValueError(f"{name} has no model.py site: {NO_SITE[name]}")
+        if self._recorder is not None:
+            raise RuntimeError("points() records once per reference")
+        self._recorder = _Recorder(self.model, self.args, wanted)
+        return self._recorder.out
+
     def _run(self, ids: torch.Tensor, start_pos: int) -> tuple[torch.Tensor, list[torch.Tensor]]:
         self._outs.clear()
-        with _bf16_default():
+        recording = contextlib.nullcontext() if self._recorder is None else self._recorder.wrapped(_model_py())
+        with _bf16_default(), recording:
             _, logits, _ = self.model(ids, start_pos)
         return logits, list(self._outs)
 

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 add_executable(ttiom_tests
         test_add.cpp
 )

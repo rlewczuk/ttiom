@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Style check: the dev group's clang-format (with .clang-format) on the tracked
+# C++ files, then ruff check and ruff format on python/. Runs every check and
+# names each failing tool on stderr. Works from any directory.
+#
+#   scripts/check-style [--fix]      (--fix rewrites the files instead)
+#
+# Exit: 0 clean, 1 a violation (with --fix: one that could not be fixed) or a
+# tool that could not run, 64 usage.
+
+set -uo pipefail
+
+usage() { echo "usage: scripts/check-style [--fix]"; }
+fix=
+case "$#:${1:-}" in
+    0:) ;;
+    1:--fix) fix=1 ;;
+    1:-h | 1:--help) usage; exit 0 ;;
+    *) usage >&2; exit 64 ;;
+esac
+
+cd "$(dirname "$(realpath "$0")")/.." || exit 1
+
+failed=0
+fail() { echo "check-style: FAIL $1" >&2; failed=1; }
+tool() { uv run --project python --frozen "$@"; }
+
+mapfile -d '' listed < <(git ls-files -z -- '*.cpp' '*.cc' '*.hpp' '*.h')
+wait $! || fail clang-format
+cpp=()
+for f in "${listed[@]}"; do
+    [ -e "$f" ] && cpp+=("$f")    # tracked but deleted in the working tree
+done
+if [ ${#cpp[@]} -gt 0 ]; then
+    if [ -n "$fix" ]; then
+        tool clang-format -i -- "${cpp[@]}" || fail clang-format
+    else
+        tool clang-format --dry-run --Werror -- "${cpp[@]}" || fail clang-format
+    fi
+fi
+
+if [ -n "$fix" ]; then
+    tool ruff check --fix python || fail "ruff check"
+    tool ruff format python || fail "ruff format"
+else
+    tool ruff check python || fail "ruff check"
+    tool ruff format --check python || fail "ruff format"
+fi
+
+exit $failed

@@ -197,6 +197,19 @@ def test_cases_are_reproducible_by_seed():
     assert not torch.equal(rounding.cases("fp8_e8m0", 1024, seed=1), rounding.cases("fp8_e8m0", 1024, seed=2))
 
 
+@pytest.mark.parametrize("default", [torch.bfloat16, torch.float64])
+@pytest.mark.parametrize("name", FUNCTIONS)
+def test_cases_do_not_depend_on_the_default_dtype(name, default):
+    expected = rounding.cases(name, 512)
+    saved = torch.get_default_dtype()
+    torch.set_default_dtype(default)  # DeepSeek's generate.py runs under a bf16 default
+    try:
+        got = rounding.cases(name, 512)
+    finally:
+        torch.set_default_dtype(saved)
+    assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
+
+
 def test_cases_reject_an_unknown_name_or_a_partial_row():
     with pytest.raises(ValueError):
         rounding.cases("fp8_e4m3", 512)

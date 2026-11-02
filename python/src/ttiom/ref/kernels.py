@@ -143,8 +143,9 @@ def sparse_attn(
     mask = topk_idxs != -1
     safe_idxs = topk_idxs.masked_fill(~mask, 0).long()
     batch_idx = torch.arange(b, device=q.device).view(b, 1, 1)
-    # kernel.py L361-362: a -1 slot reads zeros (masked_fill, so a non-finite kv[0] cannot leak in).
-    kv_gathered = kv[batch_idx, safe_idxs].masked_fill(~mask.unsqueeze(-1), 0)  # [b, m, K, d]
+    # kernel.py L361-362: a -1 slot reads zeros (masked_fill, so a non-finite kv[0] cannot leak in). In place on the
+    # gather's own copy: a second [b, m, K, d] fp32 copy is ~1.3 GB at a query chunk of 1024.
+    kv_gathered = kv[batch_idx, safe_idxs].masked_fill_(~mask.unsqueeze(-1), 0)  # [b, m, K, d]
 
     scale = torch.tensor(softmax_scale, dtype=torch.float32)
     # kernel.py L355: a finite floor on the max, so a row of only -1 gives exp(-inf) = 0, not NaN.

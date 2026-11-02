@@ -5,6 +5,7 @@ Later Issues add their subcommands to COMMANDS."""
 
 import argparse
 import dataclasses
+import importlib
 import json
 import math
 import sys
@@ -14,7 +15,7 @@ from pathlib import Path
 import torch
 
 from ttiom import paths
-from ttiom.ref import prompts, resources
+from ttiom.ref import dump, fixtures, prompts, resources
 from ttiom.ref.model import Model, Rounding
 from ttiom.ref.weights import CheckpointSource
 
@@ -72,11 +73,19 @@ def _run_arguments(parser: argparse.ArgumentParser) -> None:
     add_prompt_arguments(parser)
     parser.add_argument("--decode", metavar="N", type=_count(0), default=4, help="greedy decode steps (default 4)")
     parser.add_argument("--layers", metavar="N", type=_count(1), help="run blocks 0..N-1 only (default: all)")
+    parser.add_argument("--dump", metavar="DIR", type=Path, help="write the dump files of every layer and top here")
+    parser.add_argument("--points", choices=sorted(dump.POINT_SETS), help="the point set of --dump (default all)")
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.points is not None and args.dump is None:
+        print("ttiom-ref run: error: --points needs --dump", file=sys.stderr)
+        return 2
     ids = prompt_ids(args)
-    decode = make_model(args).greedy(torch.tensor([ids]), args.decode + 1)
+    if args.dump is not None:
+        decode = dump.dump_prompt(make_model(args), ids, args.dump, n_decode=args.decode, points=args.points or "all")
+    else:
+        decode = make_model(args).greedy(torch.tensor([ids]), args.decode + 1)
     print(json.dumps({"prompt": ids, "decode": decode, "text": prompts.decode(decode)}))
     return 0
 
@@ -133,10 +142,34 @@ def _ppl(args: argparse.Namespace) -> int:
     return 0
 
 
+# fixtures
+
+
+def _fixtures_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--only", metavar="A,B", type=lambda s: [n for n in s.split(",") if n], help="these fixtures only"
+    )
+    parser.add_argument("--force", action="store_true", help="build the selected fixtures even when up to date")
+    parser.add_argument("--list", action="store_true", help="print name, up-to-date|stale|missing and out")
+
+
+def _fixtures(args: argparse.Namespace) -> int:
+    for name in ("TTIOM_DATA_DIR", "TTIOM_CHECKPOINT_DIR"):
+        if paths.get(name) is None:
+            print(f"ttiom-ref: error: {name} is not set", file=sys.stderr)
+            return 2
+    for module in fixtures.MODULES:
+        importlib.import_module(module)
+    return fixtures.REGISTRY.run(only=args.only, force=args.force, list_=args.list)
+
+
 COMMANDS: dict[str, Command] = {
     "run": Command("a prefill, then greedy decode steps; prints JSON", _run_arguments, _run),
     "generate": Command("greedy chat reply until EOS or --max-new; prints its text", _generate_arguments, _generate),
     "ppl": Command("perplexity of each file and of all, from one batch prefill; prints TSV", _ppl_arguments, _ppl),
+    "fixtures": Command(
+        "build the registered fixtures whose inputs changed, into $TTIOM_DATA_DIR", _fixtures_arguments, _fixtures
+    ),
 }
 
 

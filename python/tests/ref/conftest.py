@@ -94,3 +94,23 @@ ENGRAM_CONFIG = _with_engram(CONFIG)
 def engram_checkpoint(tmp_path_factory):
     """The Engram config's checkpoint from write_checkpoint(seed=0), written once per session."""
     return write_checkpoint(tmp_path_factory.mktemp("engram"), ENGRAM_CONFIG, seed=0)
+
+
+def scratch_checkpoint(tmp_path, monkeypatch, changed: str, old: bytes, new: bytes):
+    """A checkpoint dir whose entries link to the real checkpoint's, except `changed`: a copy with `old` → `new`."""
+    real = paths.checkpoint_dir()
+    for entry in ("inference", "encoding", "tokenizer.json", "model.safetensors.index.json"):
+        if entry == changed.split("/")[0]:
+            continue
+        (tmp_path / entry).symlink_to(real / entry)
+    target = tmp_path / changed
+    target.parent.mkdir(parents=True, exist_ok=True)
+    data = (real / changed).read_bytes()
+    assert len(old) == len(new) and old in data
+    target.write_bytes(data.replace(old, new, 1))
+    if "/" in changed:  # the changed file's siblings
+        for sibling in (real / changed).parent.iterdir():
+            if sibling.name != target.name:
+                (target.parent / sibling.name).symlink_to(sibling)
+    monkeypatch.setenv("TTIOM_CHECKPOINT_DIR", str(tmp_path))
+    return real / changed, target

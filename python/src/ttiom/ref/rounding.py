@@ -112,6 +112,8 @@ _ROW = 512
 _E4M3_GRID = torch.arange(0x7F, dtype=torch.uint8).view(torch.float8_e4m3fn).float()  # 0 ... 448, ascending
 _E2M1_GRID = _E2M1_VALUES[:8]
 _BF16_MAX = torch.finfo(torch.bfloat16).max
+# The edge blocks name their dtype: torch's default dtype (bf16 under DeepSeek's generate.py) must not change them.
+_F32 = torch.float32
 
 
 def _midpoints(grid: torch.Tensor) -> torch.Tensor:
@@ -132,51 +134,56 @@ def _amax_blocks(amax: torch.Tensor, block: int) -> torch.Tensor:
     """One block per amax value a: +-a (alternating), then a times fixed fractions in [-1, 1], in bf16."""
     a = amax.float().unsqueeze(-1)
     sign = 1 - 2 * (torch.arange(len(amax)) % 2).unsqueeze(-1)
-    fill = (a * torch.linspace(-1, 1, block - 1)).bfloat16().float()  # |fill| <= a
+    fill = (a * torch.linspace(-1, 1, block - 1, dtype=_F32)).bfloat16().float()  # |fill| <= a
     return torch.cat([a * sign, fill], dim=-1)
 
 
 def _value_blocks(amax: float, values: torch.Tensor, block: int) -> torch.Tensor:
     """Blocks of amax followed by block - 1 of the values each (|values| < amax), zero-padded."""
     n = -(-len(values) // (block - 1))
-    padded = torch.zeros(n * (block - 1))
+    padded = torch.zeros(n * (block - 1), dtype=_F32)
     padded[: len(values)] = values
-    return torch.cat([torch.full((n, 1), amax), padded.view(n, block - 1)], dim=-1)
+    return torch.cat([torch.full((n, 1), amax, dtype=_F32), padded.view(n, block - 1)], dim=-1)
 
 
 def _edge_blocks(name: str) -> torch.Tensor:
     """fp32 [blocks, block] of exact bf16 values."""
     block = _BLOCK[name]
-    blocks = [torch.zeros(1, block), torch.full((1, block), -0.0)]
+    blocks = [torch.zeros(1, block, dtype=_F32), torch.full((1, block), -0.0, dtype=_F32)]
     pow2 = torch.exp2
     if name == "fp8_e8m0":
         # amax * fp32(1/448) is exactly 2^k for amax = 448 * 2^k; amax >= 1e-4 from k = -22.
-        products = 448 * pow2(torch.arange(-22.0, 120.0))
+        products = 448 * pow2(torch.arange(-22.0, 120.0, dtype=_F32))
         # fp32(1e-4) is not a bf16 value: its bf16 neighbours 0x38D1 (below) and 0x38D2 (above) stand for it.
         floor = torch.tensor([0x38D1, 0x38D2], dtype=torch.int16).view(torch.bfloat16).float()
-        below = torch.tensor([2**-20, 3 * 2**-130, 2**-133])
+        below = torch.tensor([2**-20, 3 * 2**-130, 2**-133], dtype=_F32)
         for s in (1.0, 2.0**-20, 2.0**60):  # E4M3 ties at s * midpoint, both directions, both signs
             blocks.append(_value_blocks(448 * s, _signed(_midpoints(_E4M3_GRID)) * s, block))
         # s = 1: E4M3 subnormal results, and negative values that round to -0.
-        small = torch.cat([_signed(torch.arange(1.0, 17.0) * 2**-10), torch.tensor([-(2**-11), -(2**-12), -(2**-20)])])
+        negative = torch.tensor([-(2**-11), -(2**-12), -(2**-20)], dtype=_F32)
+        small = torch.cat([_signed(torch.arange(1.0, 17.0, dtype=_F32) * 2**-10), negative])
         blocks.append(_value_blocks(448.0, small, block))
         others = torch.cat([floor, below])
     elif name == "fp4_e8m0":
-        products = 6 * pow2(torch.arange(-126.0, 126.0))  # amax * fp32(1/6) = 2^k; 6 * 2^-126 is the floor
+        # amax * fp32(1/6) = 2^k; 6 * 2^-126 is the floor
+        products = 6 * pow2(torch.arange(-126.0, 126.0, dtype=_F32))
         for s in (1.0, 2.0**-100, 2.0**100):  # E2M1 ties
             blocks.append(_value_blocks(6 * s, _signed(_midpoints(_E2M1_GRID)) * s, block))
-        blocks.append(_value_blocks(6.0, torch.tensor([-0.1, -0.25, -(2**-20)]), block))  # negative to -0
-        others = torch.tensor([6 * 2**-126, 3 * 2**-126, 2**-130, 2**-133])  # the floor and below it
+        blocks.append(_value_blocks(6.0, torch.tensor([-0.1, -0.25, -(2**-20)], dtype=_F32), block))  # negative to -0
+        # the floor and below it
+        others = torch.tensor([6 * 2**-126, 3 * 2**-126, 2**-130, 2**-133], dtype=_F32)
     else:
-        products = 6 * pow2(torch.arange(-9.0, 9.0))  # amax / 6 = 2^k up to 256; 6 * 2^-9 is the floor
+        # amax / 6 = 2^k up to 256; 6 * 2^-9 is the floor
+        products = 6 * pow2(torch.arange(-9.0, 9.0, dtype=_F32))
         # E2M1 ties at s * midpoint, for power-of-two and other E4M3 scales s = amax / 6.
         for s in (1.0, 1.125, 0.8125, 104.0):
             blocks.append(_value_blocks(6 * s, _signed(_midpoints(_E2M1_GRID)) * s, block))
-        blocks.append(_value_blocks(6.0, torch.tensor([-0.1, -0.25]), block))  # negative to -0
+        blocks.append(_value_blocks(6.0, torch.tensor([-0.1, -0.25], dtype=_F32), block))  # negative to -0
         others = torch.cat(
             [
-                torch.tensor([6 * 2**-9, 3 * 2**-9, 2**-20, 2**-133]),  # the floor and below it
-                torch.tensor([2688.0, 2704.0, 4096.0, 1e4, 1e20, _BF16_MAX]),  # amax / 6 >= 448: the scale saturates
+                torch.tensor([6 * 2**-9, 3 * 2**-9, 2**-20, 2**-133], dtype=_F32),  # the floor and below it
+                # amax / 6 >= 448: the scale saturates
+                torch.tensor([2688.0, 2704.0, 4096.0, 1e4, 1e20, _BF16_MAX], dtype=_F32),
                 6 * _midpoints(_E4M3_GRID)[1:],  # amax / 6 on an E4M3 tie, from 1.5 * 2^-9 up
             ]
         )
@@ -193,7 +200,7 @@ def cases(name: str, n_random: int, seed: int = 0) -> torch.Tensor:
     if n_random < 0 or n_random % _ROW != 0:
         raise ValueError(f"n_random must be a non-negative multiple of {_ROW}, got {n_random}")
     edge = _edge_blocks(name).flatten()
-    edge = torch.cat([edge, torch.zeros(-len(edge) % _ROW)])
+    edge = torch.cat([edge, torch.zeros(-len(edge) % _ROW, dtype=_F32)])
     gen = torch.Generator().manual_seed(seed)
     sign = torch.randint(0, 2, (n_random,), generator=gen, dtype=torch.float64) * 2 - 1
     magnitude = torch.exp2(torch.rand(n_random, generator=gen, dtype=torch.float64) * 80 - 40)

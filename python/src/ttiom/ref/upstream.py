@@ -26,7 +26,8 @@ class UpstreamMismatch(ValueError):
 _hashes: dict[tuple[str, int, int], str] = {}  # (path, size, mtime_ns) -> sha256
 
 
-def _sha256(path: Path) -> str:
+def sha256(path: Path) -> str:
+    """The sha256 of a file, cached by (path, size, mtime)."""
     st = path.stat()
     key = (str(path), st.st_size, st.st_mtime_ns)
     if key not in _hashes:
@@ -44,6 +45,6 @@ def verify(*relpaths: str) -> None:
     for rel in relpaths:
         if rel not in PINS:
             raise ValueError(f"{rel} is not pinned in ttiom.ref.upstream.PINS")
-        actual = _sha256(root / rel)
+        actual = sha256(root / rel)
         if actual != PINS[rel]:
             raise UpstreamMismatch(f"{root / rel}: {rel} has sha256 {actual}, expected {PINS[rel]}")

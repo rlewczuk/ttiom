@@ -1,6 +1,6 @@
 # Golden reference data (refdata)
 
-`$TTIOM_DATA_DIR/refdata/` holds the inputs and outputs of DeepSeek's own inference code (`inference/kernel.py`, later `model.py`) run on the RTX 5090. It anchors REF, the CPU reference `ttiom.ref`: REF's kernels and model are measured against it (the REF Epic's tier 2 of "identical").
+`$TTIOM_DATA_DIR/refdata/` holds the inputs and outputs of DeepSeek's own inference code (`inference/kernel.py` and `model.py`) run on the RTX 5090. It anchors REF, the CPU reference `ttiom.ref`: REF's kernels and model are measured against it (the REF Epic's tier 2 of "identical").
 
 The RTX card leaves this machine after v1. From then on the data **cannot be regenerated**, and CPU REF plus these files stay the reference. The data is written once and made read-only; backing it up is the user's job.
 
@@ -12,14 +12,14 @@ refdata/
   SHA256SUMS         every file under refdata/ except itself, by relative path
   kernels/<set>/     manifest.json and <case>.safetensors: one kernel.py call per case
   model/prompts.json the golden prompts' ids (§ Prompts)
+  model/small/<cfg>/ manifest.json, checkpoint/ and the prompts r0/, r1/ (§ Model sets)
+  model/real/<p>/    manifest.json, ids.json, prefill/, decode/{kk}/, calls/ (§ Model sets)
 ```
-
-GOLDEN-MODEL adds the model sets under `model/`.
 
 - One safetensors file per case. Metadata (strings): `set`, `case`, `kernel`, `args` (JSON of the non-tensor arguments), `source` = `golden`, plus per-set keys.
 - FP8 (E4M3), FP4 (packed `float4_e2m1fn_x2`, two values per byte, low nibble first, as torch stores them) and E8M0 tensors are stored as their raw bytes in U8; the metadata key `dtype.<tensor>` names the torch dtype. Other tensors keep their dtype.
 - Inputs come from a CPU `torch.Generator` with one seed per case (from the case's name), then move to the GPU.
-- Each set is written to `<set>.tmp/`, renamed, then made read-only (files 0444, directories 0555).
+- Each set is written to `<set>.tmp/`, renamed, then made read-only (files 0444, directories 0555, nested ones too).
 - `manifest.json`: `set`, `inputs` (the input tensor names; the rest are outputs), `cases` (name, kernel, args, tensor shapes and dtypes), `runs_bitwise_equal`, `provenance`, and for `sparse_attn` the `adaptations` and grouping `checks`.
 
 ### Provenance
@@ -64,15 +64,21 @@ scripts/golden env                     # provenance JSON; checks CUDA and sm_120
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 3600 scripts/golden kernels
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 3600 scripts/golden kernels --check
 scripts/golden prompts                 # model/prompts.json, CPU only, no locks (§ Prompts)
+flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 86400 scripts/golden small
+flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 86400 scripts/golden model --prompts s1
 scripts/golden verify
 ```
 
-- Take the `ram`, then the `gpu` lock (`.cswd/machine.md`), from a commit: a capture refuses uncommitted changes in `tools/golden/`.
-- `kernels` skips sets that exist; `--force` replaces them. `prompts` refuses to replace `model/prompts.json` (exit 1) unless given `--force`. Each run copies this document to `refdata/README.md`.
+- Take the `ram`, then the `gpu` lock (`.cswd/machine.md`), from a commit: a capture refuses uncommitted changes in `tools/golden/` and `python/src/ttiom/` (whose `ttiom.ref` gives the sites, shapes and weight loading).
+- `kernels`, `small` and `model` skip sets that exist; `--force` replaces them (the old set stays until the new one is complete). `prompts` refuses to replace `model/prompts.json` (exit 1) unless given `--force`. Each run copies this document to `refdata/README.md`.
 - `kernels` runs every case twice and fails on a rerun mismatch or a NaN output. `--check` reruns the stored inputs in a new process and compares bitwise with the stored outputs; it writes nothing.
 - A tilelang failure or a kernel race is never patched or worked around by switching versions: it is the user's decision.
-- The `tools/golden` unit tests need no GPU but need the CUDA venv, so they are not in the Quickcheck:
-  `set -a; . .cswd/machine.env; set +a; UV_PROJECT_ENVIRONMENT=$PWD/.cswd/venv/golden uv run --project tools/golden --locked pytest tools/golden/tests`
+- `scripts/golden` exports `TTIOM_GOLDEN_TREE`: the shared venv's editable install follows the last `uv run --project <tree>/tools/golden`, and `ttiom_golden` refuses to import from another tree than the one named. Run every capture of a Worktree through that Worktree's `scripts/golden`.
+- The `tools/golden` unit tests need no GPU but need the CUDA venv, so they are not in the Quickcheck (`G` is the prefix below):
+  `set -a; . .cswd/machine.env; set +a; G="env TTIOM_GOLDEN_TREE=$PWD UV_PROJECT_ENVIRONMENT=$PWD/.cswd/venv/golden TILELANG_CACHE_DIR=$PWD/.cswd/venv/golden-cache uv run --project tools/golden --locked"; $G pytest tools/golden/tests`
+- The model tests run `model.py` in `python -I` subprocesses (`tools/golden/tests/runner.py`), with REF's CPU kernel shim, so the pytest process never mixes the shim with `kernel.py`.
+- The GPU self-checks (§ Model sets) are marked `gpu` and deselected by default:
+  `flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 14400 $G pytest -m gpu tools/golden/tests/test_gpu_selfchecks.py -v`
 
 ## Kernel sets
 
@@ -140,3 +146,74 @@ from ttiom_golden import prompts
 prompts.load()          # {name: ids}, after checking the file's sha256 against SHA256SUMS
 prompts.logits_only()   # the names flagged logits_only
 ```
+
+## Model sets
+
+DeepSeek's unmodified `model.py`, `engram.py` and `kernel.py` on the RTX 5090: the logits, the dump points `model.py` exposes, and kernel-call records. They are REF's model-level golden standard (GOLDEN-CHECK compares REF against them).
+
+### Layout
+
+Each prompt directory uses REF's dump layout (the REF Epic's § Dumps, `ttiom.ref.dump`): `prefill/L{ll}.safetensors`, `prefill/top.safetensors`, `decode/{kk}/L{ll}.safetensors`, `decode/{kk}/top.safetensors` and `ids.json` (`{"prompt": [...], "decode": [...]}`, `n_decode` + 1 greedy ids, ties to the lowest id). `ttiom.ref.golden.read`, `ttiom.ref.dump.read` and `RefDump` read the files.
+
+- Tensors drop B (B = 1) and keep `model.py`'s dtypes and the shapes of `ttiom.ref.points`.
+- Metadata: DUMP's nine keys (`fixture` = the set path, `prompt`, `phase`, `step`, `start_pos`, `first_pos`, `layer`, `rounding` = `official`, `commit`) plus `source` = `golden`.
+- With `last_n` = N, the prefill keeps the last N rows of the positional points (`first_pos` = T − N) and the head computes only those N rows; `C`/`Ctot`/window/state points stay whole.
+- `calls/prefill/L{ll}/NNNN-<kernel>.safetensors` and `calls/decode/{kk}/L{ll}/...`: one file per `kernel.py` call, numbered in call order per layer. Tensors: the arguments by parameter name (`a`, `a_s`, `x`, `q`, `kv`, `topk_idxs`, `mixes`, ...), the outputs `out` or `out.0`, `out.1`, ...; an in-place call (`inplace=True`) has `before.x` and `after.x`. Weight operands are not copied: the metadata `weights` (JSON) names their checkpoint tensors (`b` = `layers.2.attn.wq_a.weight`, `b_s` = `...scale`). More metadata: `kernel`, `call`, `module` (the running submodule, e.g. `layers.2.attn.wq_a`) and `args` (JSON of the other arguments). The `sparse_attn` record is the grouped call (below).
+- `manifest.json`: the prompt (`name`, `n_tokens`, `n_decode`, `logits_only`, `cut`), `points`, `layers`, `last_n`, `logits_rows`, `absent` (requested points without a site, with the reason), `calls`, `max_seq_len`, `adaptations`, `deviations` (none), `allocator`, `prompts_sha256`, `wall_seconds`, `peak_gpu_bytes` and `provenance`. A small config's manifest holds its `config` and one such entry per prompt.
+
+### Prompts and points
+
+`ttiom_golden.sets.PLAN`, the REF Epic's § Golden data; every layer, all 40:
+
+| Prompt | Points | `last_n` | Decode | Call records |
+|---|---|---|---|---|
+| `s1` | `all` | | 4 | |
+| `s2` | `all` | | 4 | layers 0, 2, 14, 20, 39; prefill and decode step 0 |
+| `m1` | `core` | | 4 | |
+| `l1` | `core` + `indexer.candidates` (layer 20 only) | 64 | 4 | |
+| `c1` | `all` | | 32 | |
+| `c2` | `core` | | 32 | |
+| `cs1` | `all` | | 32 | as `s2` |
+| `cs2` | `core` | 256 | 32 | |
+| `teacher-*` (the `logits_only` entries) | `logits` only, no layer file | | 0 | |
+
+- The teacher sets hold only `manifest.json`, `ids.json` (`decode` = the argmax at the last position) and `prefill/top.safetensors` with `logits` [1000, 129280] f32: TEACHER's golden cross-check.
+- `model/small/{noengram,engram}/`: `checkpoint/` (`ttiom.ref.testing.write_checkpoint(dir, config, seed=0)`; `noengram` is MODEL's acceptance config, `engram` adds Engram before layers 1 and 3), and prompts `r0`, `r1`: 300 ids, `torch.randint(0, vocab, (300,), generator=torch.Generator().manual_seed(i))`. Each is a prefill and 8 greedy decode steps, points `all`, every layer, call records in every layer and call.
+- `ttiom-golden model` refuses to run unless `PLAN` and the `logits_only` entries cover `prompts.json` exactly.
+
+**Point map.** The sites are PORT-CHECKS's `ttiom.ref.testing.SITES` (module hooks, wrappers on the `kernel` functions `model.py` imported, a wrapper on `select_candidate_blocks`, and `torch.sigmoid` while `Engram.forward` runs). `ttiom_golden.capture.Capture` subclasses its `Recorder`, so the golden capture and REF's port-equivalence test record the same sites; a CPU test checks that the two give bitwise equal values.
+
+**Absent points** (`testing.NO_SITE`), with no module, kernel or module-level-function boundary in `model.py`:
+
+| Point | Why |
+|---|---|
+| `attn.stream` | `hc_post`'s result inside `Block.forward` (L988) |
+| `router.scores` | the scores inside `Gate.forward` (L813-818) |
+| `routed.out` | `y` inside `MoE.forward` before the shared expert is added (L902-905) |
+| `indexer.weights` | `weights_proj`'s output lacks the scale L556 applies inline |
+
+Absent by layer: `indexer.score` and `indexer.candidates` exist only at the candidate source, layer 20, where `select_candidate_blocks` runs. The other index sources never call it, and layers 21–24 reuse layer 20's candidates, so the Epic's "`indexer.candidates` in layers 20–24" for `l1` is layer 20's file. A manifest's `absent` lists only the points with no site at all; its `points` and `layers` do not say which layers a point exists in (`ttiom.ref.points.layers` and the files do).
+
+### Adaptations
+
+Each manifest lists those it used. Only the head's can change a value, in the last bits; any other change to upstream code would be a deviation (none).
+
+- `sparse_attn` runs in groups of 16 heads (`ttiom_golden.sparse_attn_grouped`, § Kernel sets), installed as `model.sparse_attn`.
+- The head runs with `full_logits=True`, on the last `logits_rows` positions when `last_n` is set: model.py's `full_logits` path, one fp32 `F.linear` over those rows. generate.py's head computes only the last row (M = 1), and cuBLAS's result for a row depends on M, so the prefill's last row of `logits` can differ from generate.py's in the last bits (about 95 % of the elements, by up to ~1e-5, in a probe at T = 16 to 1,000). `decode[0]` in `ids.json` is the argmax of this path, and the decode steps continue from it.
+- The real model is layer-streamed (`ttiom_golden.stream.Streamed`): `Transformer.forward`'s loop, one `Block` at a time. All 40 Blocks and their caches live on the GPU; their parameters are placeholders until a call loads that layer's tensors (through convert.py's mapping with MP = 1, which renames nothing: `wo_a` dequantized as convert.py does, experts viewed as FP4) and frees them after it. Every call passes all layers in order (`shared_attn` hands data down).
+- Routed Experts are loaded in a `Gate` hook, the picked ones only; `MoE.forward` skips the others.
+- Engram rows are gathered on the host by byte range and dequantized by `ParallelEngramEmbedding.forward` itself, on a table of just those rows.
+- `max_seq_len` = max(4,096, T + `n_decode` rounded up to 1,024): only cache sizes change. `temperature` = 0 (greedy).
+- `NgramHashState` gets `ttiom.ref.tokenizer`'s adapter of HF `tokenizers` in place of transformers' `AutoTokenizer`.
+- `--managed-memory`: torch allocates through `cudaMallocManaged` (`ttiom_golden.managed`, a pluggable allocator built with `nvcc`), so a prompt over the card's 32 GB spills to host RAM. Used only for the prompts whose manifests name it. `--cut` (the fallback) keeps the first 1,024·k ids that fit and records `cut`.
+
+### Self-checks
+
+`tools/golden/tests/test_gpu_selfchecks.py` (marked `gpu`, command in § Capturing), each model run in its own process:
+- `small/engram`: the streamed driver equals `Transformer.forward` bitwise in every point and the logits, in the prefill and 2 decode steps; the gathered Engram rows equal the full table;
+- determinism: `s1` with 4 decode steps, captured twice, gives identical files: every tensor's bytes and every metadata entry (safetensors writes metadata keys in a per-process hash order, so the files' bytes differ);
+- managed memory: the `s2` prefill (with its call records) is identical in the same sense under both allocators.
+
+The GPU-free tests check the same driver and capture on the CPU with REF's kernel shim, against `ttiom.ref.testing.DeepSeekReference.points(SITES)`.
+
+`python/tests/ref/test_golden_model_format.py` checks the captured sets from their headers: metadata, required points, shapes, the teacher layout, `s2`'s argmax chain and stream continuity.

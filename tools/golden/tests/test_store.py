@@ -5,6 +5,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 
 import pytest
 import torch
@@ -177,6 +178,28 @@ def test_commit_marks_a_dirty_tree(tmp_path):
     assert store.commit(tmp_path) == head.strip() + "-dirty"
 
 
+def test_the_capture_sources_are_tools_golden_and_python_src_ttiom(tmp_path):
+    def git(*args):
+        subprocess.run(["git", "-C", str(tmp_path), *args], check=True, capture_output=True)
+
+    files = [tmp_path / "tools/golden/a.py", tmp_path / "python/src/ttiom/ref/b.py", tmp_path / "docs/c.md"]
+    for f in files:
+        f.parent.mkdir(parents=True)
+        f.write_text("1")
+    git("init", "-q")
+    git("add", ".")
+    git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "x")
+
+    assert not store.golden_tree_dirty(tmp_path)
+    files[2].write_text("2")
+    assert not store.golden_tree_dirty(tmp_path)
+    files[1].write_text("2")
+    assert store.golden_tree_dirty(tmp_path)
+    git("checkout", "--", ".")
+    (tmp_path / "tools/golden/new.py").write_text("")
+    assert store.golden_tree_dirty(tmp_path)
+
+
 def test_a_written_file_reads_back_read_only_and_verifies(root):
     store.write_file("model/prompts.json", b'{"a": 1}\n')
 
@@ -212,3 +235,106 @@ def test_read_file_refuses_a_changed_or_unlisted_file(root):
     (root / "model" / "other.json").write_bytes(b"x")
     with pytest.raises(store.IntegrityError, match="model/other.json"):
         store.read_file("model/other.json")
+
+
+def test_a_set_writer_writes_nested_files_read_only_with_sums(root):
+    writer = store.SetWriter("model/real/p", root=root)
+    tensors, metadata = _case(0)
+    writer.add("prefill/L00.safetensors", tensors, metadata)
+    writer.add("decode/00/top.safetensors", *_case(1))
+    writer.add_json("ids.json", {"prompt": [1, 2], "decode": [3]})
+    assert not (root / "model" / "real" / "p").exists()  # nothing final before finish
+    writer.finish({"prompt": "p"})
+
+    set_dir = root / "model" / "real" / "p"
+    got, meta = golden.read(set_dir / "prefill" / "L00.safetensors")
+    assert torch.equal(got["b"].view(torch.uint8), tensors["b"].view(torch.uint8)) and meta["source"] == "golden"
+    assert json.loads((set_dir / "ids.json").read_text()) == {"prompt": [1, 2], "decode": [3]}
+    assert golden.manifest("model/real/p") == {"prompt": "p"}
+    for p in [set_dir, *set_dir.rglob("*")]:
+        assert _modes(p) == (0o555 if p.is_dir() else 0o444), p
+    names = [line.split("  ", 1)[1] for line in (root / "SHA256SUMS").read_text().splitlines()]
+    assert names == [
+        "model/real/p/decode/00/top.safetensors",
+        "model/real/p/ids.json",
+        "model/real/p/manifest.json",
+        "model/real/p/prefill/L00.safetensors",
+    ]
+    assert not (root / "model" / "real" / "p.tmp").exists()
+    assert store.verify() == 4
+
+
+def test_a_set_writer_refuses_an_existing_set_unless_forced_and_keeps_it_until_finish(root):
+    first = store.SetWriter("model/real/p", root=root)
+    first.add_json("a.json", 1)
+    first.finish({})
+
+    with pytest.raises(FileExistsError):
+        store.SetWriter("model/real/p", root=root)
+    second = store.SetWriter("model/real/p", force=True, root=root)
+    second.add_json("b.json", 2)
+    assert (root / "model" / "real" / "p" / "a.json").exists()
+    second.finish({})
+
+    assert sorted(p.name for p in (root / "model" / "real" / "p").iterdir()) == ["b.json", "manifest.json"]
+    assert "a.json" not in (root / "SHA256SUMS").read_text()
+    store.verify()
+
+
+def test_a_set_writer_replaces_a_leftover_tmp_and_abort_removes_its_own(root):
+    leftover = root / "model" / "real" / "p.tmp" / "prefill"
+    leftover.mkdir(parents=True)
+    (leftover / "half.safetensors").write_bytes(b"x")
+    os.chmod(leftover, 0o555)
+
+    writer = store.SetWriter("model/real/p", root=root)
+    assert not leftover.exists()
+    writer.add("prefill/L00.safetensors", *_case(0))
+    writer.abort()
+
+    assert not (root / "model" / "real" / "p.tmp").exists() and not (root / "model" / "real" / "p").exists()
+
+
+def test_write_set_still_writes_flat_sets_through_the_set_writer(root):
+    _write_demo("kernels/demo")
+
+    assert sorted(p.name for p in (root / "kernels" / "demo").iterdir()) == [
+        "c0.safetensors",
+        "c1.safetensors",
+        "manifest.json",
+    ]
+    store.verify()
+
+
+def test_verify_catches_a_writable_nested_file(root):
+    writer = store.SetWriter("model/real/p", root=root)
+    writer.add("prefill/L00.safetensors", *_case(0))
+    writer.finish({})
+    os.chmod(root / "model" / "real" / "p" / "prefill", 0o755)
+
+    with pytest.raises(store.IntegrityError, match="model/real/p/prefill: writable"):
+        store.verify()
+
+
+def test_importing_from_another_tree_than_ttiom_golden_tree_raises(tmp_path):
+    src = str(store.REPO / "tools" / "golden" / "src")
+    code = f"import sys; sys.path.insert(0, {src!r}); import ttiom_golden; print(ttiom_golden.REPO)"
+    env = {k: v for k, v in os.environ.items() if k != "TTIOM_GOLDEN_TREE"}
+
+    ok = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        env=env | {"TTIOM_GOLDEN_TREE": str(store.REPO)},
+        capture_output=True,
+        text=True,
+    )
+    bad = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        env=env | {"TTIOM_GOLDEN_TREE": str(tmp_path)},
+        capture_output=True,
+        text=True,
+    )
+    unset = subprocess.run([sys.executable, "-I", "-c", code], env=env, capture_output=True, text=True)
+
+    assert ok.returncode == 0 and ok.stdout.strip() == str(store.REPO), ok.stderr
+    assert bad.returncode != 0 and f"TTIOM_GOLDEN_TREE={tmp_path}" in bad.stderr
+    assert unset.returncode == 0, unset.stderr

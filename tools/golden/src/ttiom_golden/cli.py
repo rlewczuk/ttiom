@@ -1,13 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ttiom-golden env | kernels [--force] [--check] | prompts [--force] | verify.
+"""ttiom-golden env | kernels [--force] [--check] | prompts [--force] | small [--force]
+| model [--prompts a,b] [--force] [--managed-memory] [--cut] | verify.
 
 Run it through scripts/golden (docs/REFDATA.md)."""
 
 import argparse
+import dataclasses
 import json
 import sys
 
 from ttiom_golden import REPO, store
+
+OOM_EXIT = 3
+
+
+def _dirty() -> bool:
+    """A capture runs from a commit: True, with the message, when its sources have uncommitted changes."""
+    if store.golden_tree_dirty():
+        print(
+            "ttiom-golden: tools/golden or python/src/ttiom has uncommitted changes; commit before a capture",
+            file=sys.stderr,
+        )
+        return True
+    return False
 
 
 def _kernel_py():
@@ -37,8 +52,7 @@ def _kernels(args) -> int:
             n += kernels.check(K, set_name, lambda case, d=set_dir: golden.read(d / f"{case}.safetensors")[0])
         print(f"kernels --check: {n} cases rerun bitwise equal, no NaN")
         return 0
-    if store.golden_tree_dirty():
-        print("ttiom-golden: tools/golden has uncommitted changes; commit before a capture", file=sys.stderr)
+    if _dirty():
         return 1
     K = _kernel_py()
     provenance = store.provenance()
@@ -57,8 +71,7 @@ def _kernels(args) -> int:
 def _prompts(args) -> int:
     from ttiom_golden import prompts
 
-    if store.golden_tree_dirty():
-        print("ttiom-golden: tools/golden has uncommitted changes; commit before a capture", file=sys.stderr)
+    if _dirty():
         return 1
     try:
         prompts.write(force=args.force)
@@ -67,6 +80,182 @@ def _prompts(args) -> int:
         return 1
     print(f"{prompts.REL}: written, {len(prompts.NAMES)} prompts")
     store.write_readme((REPO / "docs" / "REFDATA.md").read_text())
+    return 0
+
+
+def _gpu(managed_memory: bool) -> str:
+    """Sets up CUDA before its first use and returns the allocator's name for the manifests."""
+    import torch
+
+    from ttiom_golden import managed
+
+    if managed_memory:
+        managed.install()
+        allocator = "cudaMallocManaged (ttiom_golden.managed)"
+    else:
+        torch.cuda.memory._set_allocator_settings("expandable_segments:True")  # generate.py L117
+        allocator = "torch's caching allocator, expandable_segments (generate.py L117)"
+    store.require_sm120()
+    return allocator
+
+
+def _model_py():
+    """model.py with kernel.py, and sparse_attn in 16-head groups (the one call-site adaptation)."""
+    from ttiom_golden import stream, upstream
+
+    mp = stream.model_py()
+    mp.sparse_attn = upstream.sparse_attn_grouped
+    return mp
+
+
+def _small(args) -> int:
+    from ttiom.ref import testing, tokenizer
+
+    from ttiom_golden import sets, stream
+
+    allocator = _gpu(False)
+    if _dirty():
+        return 1
+    mp, commit, provenance = _model_py(), store.commit(), store.provenance()
+    for name, config in stream.SMALL.items():
+        rel = f"model/small/{name}"
+        if (store.root_dir() / rel).exists() and not args.force:
+            print(f"{rel}: exists, skipped (--force replaces it)")
+            continue
+        plan = dataclasses.replace(sets.SMALL_PLAN, calls=tuple(range(config.n_layers)))
+        writer = store.SetWriter(rel, force=args.force)
+        try:
+            checkpoint = testing.write_checkpoint(writer.dir / "checkpoint", config, seed=0)
+            tok = tokenizer.load() if config.engram_layer_ids else None
+            driver = stream.whole_driver(mp, checkpoint, config, tok)
+            entries = {}
+            for i, prompt in enumerate(sets.SMALL_PROMPTS):
+                ids = sets.small_ids(i, config.vocab_size)
+                got = sets.capture_into(
+                    writer,
+                    mp,
+                    driver,
+                    ids,
+                    plan,
+                    fixture=rel,
+                    prompt=prompt,
+                    commit=commit,
+                    prefix=prompt,
+                    call_steps=None,
+                )
+                entry = sets.manifest(
+                    rel=f"{rel}/{prompt}",
+                    name=prompt,
+                    ids=ids,
+                    plan=plan,
+                    args=got.args,
+                    result=got.result,
+                    adaptations=[sets.ADAPT_GROUPED, sets.ADAPT_FULL_LOGITS],
+                    allocator=allocator,
+                    wall_seconds=got.wall_seconds,
+                    peak_gpu_bytes=got.peak_gpu_bytes,
+                    provenance={},
+                    call_steps=None,
+                )
+                del entry["provenance"]
+                entries[prompt] = entry
+                print(f"{rel}/{prompt}: {entry['wall_seconds']} s, peak {entry['peak_gpu_bytes'] / 1e9:.2f} GB")
+            config_json = {k: list(v) if isinstance(v, tuple) else v for k, v in dataclasses.asdict(config).items()}
+            writer.finish(
+                {
+                    "set": rel,
+                    "config": config_json,
+                    "checkpoint": "checkpoint/: ttiom.ref.testing.write_checkpoint(dir, config, seed=0)",
+                    "prompts": entries,
+                    "provenance": provenance,
+                }
+            )
+        except BaseException:
+            writer.abort()
+            raise
+        print(f"{rel}: written")
+    store.write_readme((REPO / "docs" / "REFDATA.md").read_text())
+    return 0
+
+
+def _model(args) -> int:
+    import torch
+    from ttiom import paths
+    from ttiom.ref import tokenizer
+
+    from ttiom_golden import prompts, sets, stream
+
+    allocator = _gpu(args.managed_memory)
+    entries, flagged = prompts.load(), prompts.logits_only()
+    try:
+        plans = sets.plans(entries, flagged)
+    except sets.PlanError as e:
+        print(f"ttiom-golden: {e}", file=sys.stderr)
+        return 1
+    if _dirty():
+        return 1
+    names = args.prompts.split(",") if args.prompts else list(entries)
+    unknown = [n for n in names if n not in entries]
+    if unknown:
+        print(f"ttiom-golden: unknown prompts {unknown}; prompts.json has {list(entries)}", file=sys.stderr)
+        return 1
+    mp, commit, provenance = _model_py(), store.commit(), store.provenance()
+    checkpoint = paths.checkpoint_dir()
+    config = json.loads((checkpoint / "inference" / "config.json").read_text())
+    tok, digest = tokenizer.load(), sets.prompts_sha256()
+    driver = stream.streamed_driver(mp, checkpoint, config, tok)
+    for name in names:
+        rel = f"model/real/{name}"
+        if (store.root_dir() / rel).exists() and not args.force:
+            print(f"{rel}: exists, skipped (--force replaces it)")
+            continue
+        plan = plans[name]
+
+        def attempt(ids, plan=plan, rel=rel, name=name):
+            writer = store.SetWriter(rel, force=args.force)
+            try:
+                return writer, sets.capture_into(writer, mp, driver, ids, plan, fixture=rel, prompt=name, commit=commit)
+            except BaseException:
+                writer.abort()
+                raise
+
+        try:
+            (writer, got), cut = sets.with_cut(entries[name], attempt, cut=args.cut)
+        except torch.OutOfMemoryError as e:
+            print(
+                f"{rel}: out of GPU memory, nothing written; rerun with --managed-memory, or --cut ({e})",
+                file=sys.stderr,
+            )
+            return OOM_EXIT
+        ids = entries[name] if cut is None else entries[name][: cut["to"]]
+        adaptations = [
+            sets.ADAPT_GROUPED,
+            sets.ADAPT_FULL_LOGITS,
+            *sets.ADAPT_STREAMED,
+            f"max_seq_len {got.args.max_seq_len} (model.py's default 4,096; config.json sets none): cache sizes only",
+        ]
+        if args.managed_memory:
+            adaptations.append(sets.ADAPT_MANAGED)
+        if cut is not None:
+            adaptations.append(f"cut to the first {cut['to']} of {cut['from']} ids: the full prompt ran out of memory")
+        manifest = sets.manifest(
+            rel=rel,
+            name=name,
+            ids=ids,
+            plan=plan,
+            args=got.args,
+            result=got.result,
+            adaptations=adaptations,
+            allocator=allocator,
+            wall_seconds=got.wall_seconds,
+            peak_gpu_bytes=got.peak_gpu_bytes,
+            provenance=provenance,
+            cut=cut,
+            prompts_digest=digest,
+        )
+        writer.finish(manifest)
+        print(f"{rel}: written, {manifest['wall_seconds']} s, peak {got.peak_gpu_bytes / 1e9:.2f} GB", flush=True)
+        store.write_readme((REPO / "docs" / "REFDATA.md").read_text())
     return 0
 
 
@@ -91,6 +280,15 @@ def main(argv: list[str] | None = None) -> int:
     prompts = sub.add_parser("prompts", help="build the golden prompts' ids into refdata/model/prompts.json (CPU)")
     prompts.add_argument("--force", action="store_true", help="replace the file if it exists")
     prompts.set_defaults(run=_prompts)
+    small = sub.add_parser("small", help="capture refdata/model/small/ from model.py whole on the GPU")
+    small.add_argument("--force", action="store_true", help="replace sets that exist")
+    small.set_defaults(run=_small)
+    model = sub.add_parser("model", help="capture refdata/model/real/<prompt>/ from model.py layer-streamed on the GPU")
+    model.add_argument("--prompts", help="comma-separated prompt names (default: every prompt of prompts.json)")
+    model.add_argument("--force", action="store_true", help="replace sets that exist")
+    model.add_argument("--managed-memory", action="store_true", help="allocate through cudaMallocManaged")
+    model.add_argument("--cut", action="store_true", help="on out of memory, keep the first 1024*k ids that fit")
+    model.set_defaults(run=_model)
     sub.add_parser("verify", help="check refdata/SHA256SUMS and the read-only bits").set_defaults(run=_verify)
     args = parser.parse_args(argv)
     return args.run(args)

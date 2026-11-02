@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The refdata layout: write-once sets, SHA256SUMS, provenance (docs/REFDATA.md).
 
-A set is a directory with manifest.json and one safetensors file per case. It is written as <dir>.tmp/, renamed,
+A set is a directory with manifest.json and safetensors files, nested or not. It is written as <dir>.tmp/, renamed,
 and made read-only (files 0444, directories 0555). SHA256SUMS lists every file under refdata/ except itself,
 sorted, in sha256sum's format, so `sha256sum -c SHA256SUMS` also checks it.
 """
@@ -88,6 +88,60 @@ def _encode(tensors: dict[str, torch.Tensor], metadata: dict[str, str]):
     return out, meta
 
 
+class SetWriter:
+    """Writes the set rel_dir (e.g. "model/real/s2") file by file into <dir>.tmp/; finish() renames it, makes it
+    read-only (files 0444, directories 0555) and lists every file in SHA256SUMS. An existing set raises
+    FileExistsError unless force, and is replaced only by finish(). A leftover <dir>.tmp/ is removed."""
+
+    def __init__(self, rel_dir: str, *, force: bool = False, root: Path | None = None):
+        self.root = root or root_dir()
+        self.rel_dir, self.force = rel_dir, force
+        self.final = self.root / rel_dir
+        if self.final.exists() and not force:
+            raise FileExistsError(f"{self.final} exists; --force replaces it")
+        self.dir = self.final.with_name(self.final.name + ".tmp")
+        if self.dir.exists():  # left over from a crash
+            _make_writable(self.dir)
+            shutil.rmtree(self.dir)
+        self.dir.mkdir(parents=True)
+
+    def add(self, relpath: str, tensors: dict[str, torch.Tensor], metadata: dict[str, str]):
+        """One safetensors file at relpath, with source=golden and raw FP8/FP4/E8M0 bytes (RAW_DTYPES)."""
+        path = self.dir / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        encoded, meta = _encode(tensors, metadata)
+        save_file(encoded, path, metadata=meta)
+
+    def add_json(self, relpath: str, obj):
+        path = self.dir / relpath
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(obj, indent=2) + "\n")
+
+    def finish(self, manifest: dict):
+        self.add_json(MANIFEST, manifest)
+        entries = {k: v for k, v in _read_sums(self.root).items() if not k.startswith(f"{self.rel_dir}/")}
+        if self.final.exists():
+            if not self.force:
+                raise FileExistsError(f"{self.final} exists; --force replaces it")
+            _write_sums(self.root, entries)
+            _make_writable(self.final)
+            shutil.rmtree(self.final)
+        os.rename(self.dir, self.final)
+        for p in sorted(_walk(self.final), reverse=True):  # a directory after its contents
+            if p.is_dir():
+                os.chmod(p, 0o555)
+            else:
+                os.chmod(p, 0o444)
+                entries[p.relative_to(self.root).as_posix()] = _sha256(p)
+        _write_sums(self.root, entries)
+
+    def abort(self):
+        """Removes <dir>.tmp/: a failed capture writes nothing."""
+        if self.dir.exists():
+            _make_writable(self.dir)
+            shutil.rmtree(self.dir)
+
+
 def write_set(
     rel_dir: str,
     files: dict[str, tuple[dict[str, torch.Tensor], dict[str, str]]],
@@ -98,31 +152,10 @@ def write_set(
 ):
     """Write the set rel_dir (e.g. "kernels/gemm"): files maps a case name to (tensors, metadata), stored as
     <name>.safetensors with source=golden. An existing set raises FileExistsError unless force replaces it."""
-    root = root or root_dir()
-    final = root / rel_dir
-    tmp = final.with_name(final.name + ".tmp")
-    if final.exists():
-        if not force:
-            raise FileExistsError(f"{final} exists; --force replaces it")
-        _make_writable(final)
-        shutil.rmtree(final)
-    entries = {k: v for k, v in _read_sums(root).items() if not k.startswith(f"{rel_dir}/")}
-    if (root / SUMS).exists():
-        _write_sums(root, entries)
-    if tmp.exists():  # left over from a crash
-        _make_writable(tmp)
-        shutil.rmtree(tmp)
-    tmp.mkdir(parents=True)
+    writer = SetWriter(rel_dir, force=force, root=root)
     for name, (tensors, metadata) in files.items():
-        encoded, meta = _encode(tensors, metadata)
-        save_file(encoded, tmp / f"{name}.safetensors", metadata=meta)
-    (tmp / MANIFEST).write_text(json.dumps(manifest, indent=2) + "\n")
-    os.rename(tmp, final)
-    for p in sorted(final.iterdir()):
-        os.chmod(p, 0o444)
-        entries[p.relative_to(root).as_posix()] = _sha256(p)
-    os.chmod(final, 0o555)
-    _write_sums(root, entries)
+        writer.add(f"{name}.safetensors", tensors, metadata)
+    writer.finish(manifest)
 
 
 def write_file(rel: str, data: bytes, *, force: bool = False, root: Path | None = None):
@@ -209,8 +242,9 @@ def commit(repo: Path = REPO) -> str:
 
 
 def golden_tree_dirty(repo: Path = REPO) -> bool:
-    """tools/golden/ has uncommitted changes (untracked files included)."""
-    return bool(_run("git", "-C", str(repo), "status", "--porcelain", "--", "tools/golden"))
+    """The capture's sources have uncommitted changes (untracked files included): tools/golden/, and
+    python/src/ttiom/, whose ttiom.ref decides the sites, the shapes and the weights a capture reads."""
+    return bool(_run("git", "-C", str(repo), "status", "--porcelain", "--", "tools/golden", "python/src/ttiom"))
 
 
 def _libcuda() -> str:

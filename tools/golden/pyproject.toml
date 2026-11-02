@@ -46,4 +46,5 @@ select = ["E", "F", "W", "I", "B", "UP"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--strict-markers --import-mode=importlib"
+addopts = "--strict-markers --import-mode=importlib -m 'not gpu'"
+markers = ["gpu: runs model.py on the RTX 5090 (the self-checks); select with -m gpu, under the ram and gpu locks"]

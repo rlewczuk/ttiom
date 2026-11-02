@@ -6,13 +6,15 @@
 # stale uv.lock fails instead of being rewritten. GPU capture runs take the ram, then
 # the gpu lock (docs/REFDATA.md).
 #
-#   scripts/golden env | kernels [--force] [--check] | prompts [--force] | verify | --help
+#   scripts/golden env | kernels [--force] [--check] | prompts [--force] | small [--force]
+#                  | model [--prompts a,b] [--force] [--managed-memory] [--cut] | verify | --help
 
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")
 . "$here/lib/machine.sh"
 
 export UV_PROJECT_ENVIRONMENT=$main/.cswd/venv/golden
+export TTIOM_GOLDEN_TREE=$top           # ttiom_golden refuses to import from another tree
 export TILELANG_CACHE_DIR=$main/.cswd/venv/golden-cache
 export CUDA_HOME=${CUDA_HOME:-/usr/local/cuda}    # tilelang compiles with this nvcc
 exec uv run --project "$top/tools/golden" --locked ttiom-golden "$@"

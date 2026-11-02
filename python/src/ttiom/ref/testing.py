@@ -169,7 +169,7 @@ def deepseek_engram() -> types.ModuleType:
 
 # The points of ttiom.ref.points that DeepSeekReference.points records, with their model.py site (CK
 # inference/model.py lines): a module boundary, a `kernel` call or a call of a module-level function. GOLDEN-MODEL's
-# capture.POINT_MAP copies this table, and a test there compares the two.
+# ttiom_golden.capture records the same sites through Recorder, so there is one table.
 SITES: dict[str, str] = {
     "engram.in": "Engram.forward's x (L350)",
     "engram.hash": "engram.embed's input (L353)",
@@ -262,10 +262,14 @@ def _state_dict(checkpoint_dir: Path, wanted: set[str]) -> dict[str, torch.Tenso
 Key = tuple[int, int | None, str]  # (start_pos, layer or None for top points, point)
 
 
-class _Recorder:
+class Recorder:
     """Clones the values of `names` at their model.py sites (SITES) into `out`, keyed (start_pos, layer, point). The
     module hooks are the reference's own; the function wrappers go onto the shared model module only while a call
-    runs (`wrapped`)."""
+    runs (`wrapped`).
+
+    Shared with GOLDEN-MODEL's ttiom_golden.capture, which subclasses it on the GPU: `put` is the override point, and
+    `model` is anything with model.py's Transformer attributes (`embed`, `layers`, `norm`, `head`) whose forward takes
+    (input_ids, start_pos)."""
 
     _WRAPPED = ("act_quant", "fp4_act_quant", "sparse_attn", "hc_split_sinkhorn", "select_candidate_blocks")
 
@@ -499,7 +503,7 @@ class DeepSeekReference:
         upstream.verify("inference/model.py", "inference/engram.py", "inference/kernel.py")
         model_py = _model_py()
         self.args = args
-        self._recorder: _Recorder | None = None
+        self._recorder: Recorder | None = None
         fields = dataclasses.asdict(args) | {"temperature": 0}
         with _bf16_default():
             self.model = model_py.Transformer(model_py.ModelArgs(**fields), tokenizer)
@@ -522,7 +526,7 @@ class DeepSeekReference:
             raise ValueError(f"{name} has no model.py site: {NO_SITE[name]}")
         if self._recorder is not None:
             raise RuntimeError("points() records once per reference")
-        self._recorder = _Recorder(self.model, self.args, wanted)
+        self._recorder = Recorder(self.model, self.args, wanted)
         return self._recorder.out
 
     def _run(self, ids: torch.Tensor, start_pos: int) -> tuple[torch.Tensor, list[torch.Tensor]]:

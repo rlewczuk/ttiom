@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import mmap
 import time
 
 from ttiom.ref import resources
@@ -10,11 +11,14 @@ def _rss_anon() -> int:
 
 
 def test_peak_sees_a_fresh_256_mb_buffer():
-    start = _rss_anon()
-    with resources.sample(interval=0.05) as usage:
-        buf = bytearray(b"\x01") * 256_000_000
-        assert buf[-1] == 1  # alive to the end of the block, so the exit reading sees it
-    del buf
+    n = 256_000_000
+    # A fresh private mapping always faults new pages; a bytearray can reuse freed, still
+    # resident malloc heap and leave RssAnon unchanged. MAP_SHARED would count in RssShmem.
+    with mmap.mmap(-1, n, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) as buf:
+        start = _rss_anon()
+        with resources.sample(interval=0.05) as usage:
+            for i in range(0, n, mmap.PAGESIZE):
+                buf[i] = 1
     assert usage.peak_rss_anon >= start + 200_000_000
 
 

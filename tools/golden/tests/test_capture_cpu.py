@@ -8,6 +8,7 @@ import pytest
 import torch
 
 from ttiom.ref import golden, points  # isort: skip  (python/src: ttiom_golden puts it on sys.path)
+from ttiom.ref.dump import POINT_SETS  # isort: skip
 from ttiom.ref.testing import NO_SITE, SITES  # isort: skip
 
 pytestmark = pytest.mark.skipif(not os.environ.get("TTIOM_CHECKPOINT_DIR"), reason="needs TTIOM_CHECKPOINT_DIR")
@@ -90,6 +91,98 @@ def test_last_n_and_the_layer_filter_follow_dump_writer(captured, read_set):
             assert torch.equal(value, whole[-8:]) and meta["first_pos"] == str(PROMPT - 8), key
         else:  # C, Ctot, window, r: kept whole
             assert torch.equal(value, whole), key
+
+
+# runner.py's mixed plan, written out: (rule points, layers or None, prefill rows or None)
+EVERY = {"routed.out", "router.picks", "router.weights", "attn.topk"}
+ENGRAM_1 = {"in", "engram.in", "engram.gate"}
+WIDE_3 = POINT_SETS["all"] - points.TOP - {"attn.q", "attn.o", "routed.h", "routed.each"}
+CORE_LAYER = POINT_SETS["core"] - points.TOP
+
+
+def _mixed_rows(layer, name) -> int | None:
+    """The prefill rows the mixed plan keeps of a layer point (KeyError: not selected)."""
+    if name in EVERY or (layer == 1 and name in ENGRAM_1) or (layer == 3 and name in WIDE_3):
+        return PROMPT
+    if name in CORE_LAYER:
+        return 8
+    raise KeyError(name)
+
+
+def test_a_mixed_plan_keeps_each_layers_points_with_their_rows_and_equal_values(captured, read_set):
+    from ttiom_golden import capture
+
+    full, mixed = read_set(captured / "full"), read_set(captured / "mixed")
+    expected = {}
+    for start_pos, layer, name in full:
+        if start_pos != 0:
+            expected[start_pos, layer, name] = None
+        elif layer is None and name in {"ids", "embed"}:
+            expected[0, None, name] = PROMPT
+        elif layer is None and name in POINT_SETS["core"]:
+            expected[0, None, name] = 8
+        elif layer is not None:
+            try:
+                expected[0, layer, name] = _mixed_rows(layer, name)
+            except KeyError:
+                pass
+    expected |= {(sp, layer, "routed.out"): PROMPT if sp == 0 else None for sp, layer, n in full if n == "ffn.out"}
+
+    assert mixed.keys() == expected.keys()
+    assert {name for sp, layer, name in mixed if sp == 0 and layer == 0} == EVERY | {"in", "out", "attn.out", "ffn.out"}
+    for key, (value, _) in mixed.items():
+        if key[2] == "routed.out":
+            each, picks = full[key[:2] + ("routed.each",)][0], full[key[:2] + ("router.picks",)][0]
+            whole = capture.routed_out(each, picks)
+        else:
+            whole = full[key][0]
+        rows = expected[key]
+        if rows is not None and points.POINTS[key[2]].shape[0] in ("T", "Tp"):
+            assert value.dtype == whole.dtype and torch.equal(value, whole[-rows:]), key
+        else:
+            assert torch.equal(value, whole), key
+
+
+def test_a_mixed_plan_records_first_pos_per_file_and_per_later_point(captured, read_set):
+    mixed = read_set(captured / "mixed")
+    files = {}
+    for (start_pos, _, name), (value, meta) in mixed.items():
+        files.setdefault(meta["file"], (start_pos, meta, {}))[2][name] = value
+
+    for path, (start_pos, meta, values) in files.items():
+        later = {k.removeprefix("first_pos."): int(v) for k, v in meta.items() if k.startswith("first_pos.")}
+        if start_pos != 0:
+            assert meta["first_pos"] == meta["start_pos"] and later == {}, path
+            continue
+        firsts = {n: PROMPT - v.shape[0] for n, v in values.items() if points.POINTS[n].shape[0] in ("T", "Tp")}
+        assert int(meta["first_pos"]) == min(firsts.values()) == 0, path
+        assert later == {n: f for n, f in firsts.items() if f > 0}, path
+    top = json.loads((captured / "mixed.json").read_text())["prefill"]["top"]
+    assert top == {"embed": 0, "ids": 0} | dict.fromkeys(["argmax", "final.norm", "final.x", "logits"], PROMPT - 8)
+
+
+def test_a_mixed_plans_selection_lists_every_written_file_and_point(captured, read_set):
+    selected = json.loads((captured / "mixed.json").read_text())
+    mixed = read_set(captured / "mixed")
+
+    for phase, step_start in (("prefill", 0), ("decode", PROMPT)):
+        got = {}
+        for (start_pos, layer, name), (value, _) in mixed.items():
+            if start_pos == step_start:
+                stem = "top" if layer is None else f"L{layer:02d}"
+                positional = points.POINTS[name].shape[0] in ("T", "Tp")
+                got.setdefault(stem, {})[name] = (
+                    start_pos + (PROMPT if phase == "prefill" else 1) - value.shape[0] if positional else None
+                )
+        assert selected[phase] == got, phase
+    assert selected["prefill"]["L03"]["attn.latent"] is None and selected["prefill"]["L03"]["in"] == 0
+
+
+def test_the_capture_derives_routed_out_and_refuses_a_file_where_it_and_shared_out_miss_ffn_out(captured):
+    corrupt = json.loads((captured / "corrupt.json").read_text())
+
+    assert "routed.out" in corrupt["error"] and "layer 3" in corrupt["error"]
+    assert corrupt["written"] == [f"prefill/L{ll:02d}.safetensors" for ll in range(3)]
 
 
 @pytest.fixture(scope="module")

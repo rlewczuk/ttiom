@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttiom-golden env | kernels [--force] [--check] | prompts [--force] | small [--force]
-| model [--prompts a,b] [--force] [--managed-memory] [--cut] | verify.
+| model [--prompts set,set] [--force] [--managed-memory] [--cut] | verify.
 
 Run it through scripts/golden (docs/REFDATA.md)."""
 
@@ -181,7 +181,7 @@ def _small(args) -> int:
 def _model(args) -> int:
     import torch
     from ttiom import paths
-    from ttiom.ref import tokenizer
+    from ttiom.ref import tokenizer, weights
 
     from ttiom_golden import prompts, sets, stream
 
@@ -192,12 +192,32 @@ def _model(args) -> int:
     except sets.PlanError as e:
         print(f"ttiom-golden: {e}", file=sys.stderr)
         return 1
+    names = args.prompts.split(",") if args.prompts else list(plans)
+    unknown = [n for n in names if n not in plans]
+    if unknown:
+        print(f"ttiom-golden: unknown sets {unknown}; the sets are {list(plans)}", file=sys.stderr)
+        return 1
+    skipped = [n for n in names if not args.force and (store.root_dir() / f"model/real/{n}").exists()]
+    for name in skipped:
+        print(f"model/real/{name}: exists, skipped (--force replaces it)")
+    names = [n for n in names if n not in skipped]
     if _dirty():
         return 1
-    names = args.prompts.split(",") if args.prompts else list(entries)
-    unknown = [n for n in names if n not in entries]
-    if unknown:
-        print(f"ttiom-golden: unknown prompts {unknown}; prompts.json has {list(entries)}", file=sys.stderr)
+    ref_args = weights.config()
+    over = False
+    for name in names:
+        plan = plans[name]
+        if plan.budget is None:
+            continue
+        estimate = sets.estimate_bytes(plan, ref_args, len(entries[plan.prompt or name]))
+        if estimate > plan.budget:
+            print(
+                f"model/real/{name}: estimated {estimate / 1e9:.1f} GB, over its budget of {plan.budget / 1e9:.0f} GB",
+                file=sys.stderr,
+            )
+            over = True
+    if over:
+        print("ttiom-golden: nothing captured; trim the plan (layer list first)", file=sys.stderr)
         return 1
     mp, commit, provenance = _model_py(), store.commit(), store.provenance()
     checkpoint = paths.checkpoint_dir()
@@ -206,28 +226,28 @@ def _model(args) -> int:
     driver = stream.streamed_driver(mp, checkpoint, config, tok)
     for name in names:
         rel = f"model/real/{name}"
-        if (store.root_dir() / rel).exists() and not args.force:
-            print(f"{rel}: exists, skipped (--force replaces it)")
-            continue
         plan = plans[name]
+        prompt = plan.prompt or name
 
-        def attempt(ids, plan=plan, rel=rel, name=name):
+        def attempt(ids, plan=plan, rel=rel, prompt=prompt):
             writer = store.SetWriter(rel, force=args.force)
             try:
-                return writer, sets.capture_into(writer, mp, driver, ids, plan, fixture=rel, prompt=name, commit=commit)
+                return writer, sets.capture_into(
+                    writer, mp, driver, ids, plan, fixture=rel, prompt=prompt, commit=commit
+                )
             except BaseException:
                 writer.abort()
                 raise
 
         try:
-            (writer, got), cut = sets.with_cut(entries[name], attempt, cut=args.cut)
+            (writer, got), cut = sets.with_cut(entries[prompt], attempt, cut=args.cut)
         except torch.OutOfMemoryError as e:
             print(
                 f"{rel}: out of GPU memory, nothing written; rerun with --managed-memory, or --cut ({e})",
                 file=sys.stderr,
             )
             return OOM_EXIT
-        ids = entries[name] if cut is None else entries[name][: cut["to"]]
+        ids = entries[prompt] if cut is None else entries[prompt][: cut["to"]]
         adaptations = [
             sets.ADAPT_GROUPED,
             sets.ADAPT_FULL_LOGITS,
@@ -238,9 +258,11 @@ def _model(args) -> int:
             adaptations.append(sets.ADAPT_MANAGED)
         if cut is not None:
             adaptations.append(f"cut to the first {cut['to']} of {cut['from']} ids: the full prompt ran out of memory")
+        if plan.head_rows is not None:
+            adaptations.append(sets.ADAPT_HEAD_ROWS.format(rows=plan.head_rows))
         manifest = sets.manifest(
             rel=rel,
-            name=name,
+            name=prompt,
             ids=ids,
             plan=plan,
             args=got.args,
@@ -283,8 +305,8 @@ def main(argv: list[str] | None = None) -> int:
     small = sub.add_parser("small", help="capture refdata/model/small/ from model.py whole on the GPU")
     small.add_argument("--force", action="store_true", help="replace sets that exist")
     small.set_defaults(run=_small)
-    model = sub.add_parser("model", help="capture refdata/model/real/<prompt>/ from model.py layer-streamed on the GPU")
-    model.add_argument("--prompts", help="comma-separated prompt names (default: every prompt of prompts.json)")
+    model = sub.add_parser("model", help="capture refdata/model/real/<set>/ from model.py layer-streamed on the GPU")
+    model.add_argument("--prompts", help="comma-separated set names (default: every set, sets.plans)")
     model.add_argument("--force", action="store_true", help="replace sets that exist")
     model.add_argument("--managed-memory", action="store_true", help="allocate through cudaMallocManaged")
     model.add_argument("--cut", action="store_true", help="on out of memory, keep the first 1024*k ids that fit")

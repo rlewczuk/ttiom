@@ -49,17 +49,43 @@ def _calls(run, ids: torch.Tensor) -> list[torch.Tensor]:
     return logits
 
 
-def _capture(mp, model, args, out: Path, name: str, **kwargs):
+def _capture(mp, model, args, out: Path, name: str, plan):
     writer = store.SetWriter(name, root=out)
     fixed = {"fixture": f"test/{name}", "prompt": name, "rounding": "official", "commit": "c0ffee"}
     shim = sys.modules["kernel"].__name__ != "kernel"  # REF's shim is ttiom.ref.kernels
-    cap = capture.Capture(model, args, sink=writer.add, fixed=fixed, allow_shim=shim, **kwargs)
+    cap = capture.Capture(model, args, select=plan.select, sink=writer.add, fixed=fixed, allow_shim=shim)
     return writer, cap
+
+
+def _mixed():
+    """l1-inject's table on the small config, prefill rows 40 or the last 8: every layer's routed.out (derived),
+    router and attn.topk; layer 1's Engram points; most of `all` at layer 3; `core` at the last 8; all in decode."""
+    from ttiom_golden import sets
+
+    from ttiom.ref.dump import POINT_SETS  # isort: skip
+    from ttiom.ref.points import TOP  # isort: skip
+
+    all_, core, prefill = POINT_SETS["all"], POINT_SETS["core"], ("prefill",)
+    return sets.Plan.from_rules(
+        len(DECODE),
+        [
+            sets.Rule(frozenset({"routed.out", "router.picks", "router.weights", "attn.topk"}), phases=prefill),
+            sets.Rule(frozenset({"in", "engram.in", "engram.gate"}), layers=(1,), phases=prefill),
+            sets.Rule(all_ - TOP - {"attn.q", "attn.o", "routed.h", "routed.each"}, layers=(3,), phases=prefill),
+            sets.Rule(core, last_n=8, phases=prefill),
+            sets.Rule(frozenset({"ids", "embed"}), phases=prefill),
+            sets.Rule(all_, phases=("decode",)),
+        ],
+        derive={"routed.out"},
+    )
 
 
 def capture_cpu(out: Path):
     """DeepSeekReference.points(SITES) and Capture on Whole, on the same calls; then Capture with last_n and a layer
-    filter."""
+    filter, with the mixed plan (its file selection saved as mixed.json), and with the mixed plan and layer 3's
+    shared expert output changed after the capture saw it (the exception saved as corrupt.json)."""
+    from ttiom_golden import sets
+
     mp, ckpt, tok = stream.model_py(shim=True), _checkpoint(out), tokenizer.load()
     ids = _ids(PROMPT, 1)
     ref = testing.DeepSeekReference(ckpt, CONFIG, tokenizer=tok)
@@ -69,21 +95,41 @@ def capture_cpu(out: Path):
     del ref, points
     gc.collect()
 
-    for name, kwargs in (("full", {"points": SITES}), ("trim", {"points": SITES, "last_n": 8, "layers": [1, 3]})):
+    plans = {
+        "full": sets.Plan(frozenset(SITES), len(DECODE)),
+        "trim": sets.Plan(frozenset(SITES), len(DECODE), last_n=8, layers=(1, 3)),
+        "mixed": _mixed(),
+        "corrupt": _mixed(),
+    }
+    for name, plan in plans.items():
         args = stream.model_args(mp, CONFIG)
         whole = stream.Whole(mp, ckpt, args, tok)
-        writer, cap = _capture(mp, whole.model, args, out, name, **kwargs)
+        writer, cap = _capture(mp, whole.model, args, out, name, plan)
+        if name == "corrupt":
+            shared = whole.model.layers[3].ffn.shared_experts
+            shared.register_forward_hook(lambda m, a, o: o + 1)  # after the Capture's hook: ffn.out changes
+            try:
+                with cap.wrapped(mp):
+                    _calls(whole, ids)
+            except AssertionError as e:
+                written = sorted(p.relative_to(writer.dir).as_posix() for p in writer.dir.rglob("*.safetensors"))
+                (out / "corrupt.json").write_text(json.dumps({"error": str(e), "written": written}))
+            writer.abort()
+            continue
         with cap.wrapped(mp):
             logits = _calls(whole, ids)
         writer.finish({})
         torch.save({"logits": logits, "reference_logits": ref_logits}, out / f"{name}.pt")
+        (out / f"{name}.json").write_text(json.dumps(cap.selected))
         del whole, cap
         gc.collect()
 
 
 def _driven(mp, model, args, out: Path, name: str, run, ids: torch.Tensor):
     """Captures SITES of the prefill of ids and DECODE into the set `name`; saves the logits as <name>.pt."""
-    writer, cap = _capture(mp, model, args, out, name, points=SITES)
+    from ttiom_golden import sets
+
+    writer, cap = _capture(mp, model, args, out, name, sets.Plan(frozenset(SITES), len(DECODE)))
     with cap.wrapped(mp):
         logits = _calls(run, ids)
     writer.finish({})

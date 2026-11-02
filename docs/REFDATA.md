@@ -13,7 +13,7 @@ refdata/
   kernels/<set>/     manifest.json and <case>.safetensors: one kernel.py call per case
   model/prompts.json the golden prompts' ids (§ Prompts)
   model/small/<cfg>/ manifest.json, checkpoint/ and the prompts r0/, r1/ (§ Model sets)
-  model/real/<p>/    manifest.json, ids.json, prefill/, decode/{kk}/, calls/ (§ Model sets)
+  model/real/<set>/  manifest.json, ids.json, prefill/, decode/{kk}/, calls/ (§ Model sets)
 ```
 
 - One safetensors file per case. Metadata (strings): `set`, `case`, `kernel`, `args` (JSON of the non-tensor arguments), `source` = `golden`, plus per-set keys.
@@ -66,6 +66,7 @@ flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 3600
 scripts/golden prompts                 # model/prompts.json, CPU only, no locks (§ Prompts)
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 86400 scripts/golden small
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 86400 scripts/golden model --prompts s1
+flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 86400 scripts/golden model --prompts l1-inject --managed-memory
 scripts/golden verify
 ```
 
@@ -153,17 +154,19 @@ DeepSeek's unmodified `model.py`, `engram.py` and `kernel.py` on the RTX 5090: t
 
 ### Layout
 
-Each prompt directory uses REF's dump layout (the REF Epic's § Dumps, `ttiom.ref.dump`): `prefill/L{ll}.safetensors`, `prefill/top.safetensors`, `decode/{kk}/L{ll}.safetensors`, `decode/{kk}/top.safetensors` and `ids.json` (`{"prompt": [...], "decode": [...]}`, `n_decode` + 1 greedy ids, ties to the lowest id). `ttiom.ref.golden.read`, `ttiom.ref.dump.read` and `RefDump` read the files.
+Each set directory uses REF's dump layout (the REF Epic's § Dumps, `ttiom.ref.dump`): `prefill/L{ll}.safetensors`, `prefill/top.safetensors`, `decode/{kk}/L{ll}.safetensors`, `decode/{kk}/top.safetensors` and `ids.json` (`{"prompt": [...], "decode": [...]}`, `n_decode` + 1 greedy ids, ties to the lowest id). `ttiom.ref.golden.read`, `ttiom.ref.dump.read` and `RefDump` read the files.
 
 - Tensors drop B (B = 1) and keep `model.py`'s dtypes and the shapes of `ttiom.ref.points`.
 - Metadata: DUMP's nine keys (`fixture` = the set path, `prompt`, `phase`, `step`, `start_pos`, `first_pos`, `layer`, `rounding` = `official`, `commit`) plus `source` = `golden`.
 - With `last_n` = N, the prefill keeps the last N rows of the positional points (`first_pos` = T − N) and the head computes only those N rows; `C`/`Ctot`/window/state points stay whole.
+- Where a file's positional points keep different rows (a rule plan, below), `first_pos` is the earliest first row of the file, and each point that starts later adds `first_pos.<point>`. Rows are always the last ones of the call.
 - `calls/prefill/L{ll}/NNNN-<kernel>.safetensors` and `calls/decode/{kk}/L{ll}/...`: one file per `kernel.py` call, numbered in call order per layer. Tensors: the arguments by parameter name (`a`, `a_s`, `x`, `q`, `kv`, `topk_idxs`, `mixes`, ...), the outputs `out` or `out.0`, `out.1`, ...; an in-place call (`inplace=True`) has `before.x` and `after.x`. Weight operands are not copied: the metadata `weights` (JSON) names their checkpoint tensors (`b` = `layers.2.attn.wq_a.weight`, `b_s` = `...scale`). More metadata: `kernel`, `call`, `module` (the running submodule, e.g. `layers.2.attn.wq_a`) and `args` (JSON of the other arguments). The `sparse_attn` record is the grouped call (below).
-- `manifest.json`: the prompt (`name`, `n_tokens`, `n_decode`, `logits_only`, `cut`), `points`, `layers`, `last_n`, `logits_rows`, `absent` (requested points without a site, with the reason), `calls`, `max_seq_len`, `adaptations`, `deviations` (none), `allocator`, `prompts_sha256`, `wall_seconds`, `peak_gpu_bytes` and `provenance`. A small config's manifest holds its `config` and one such entry per prompt.
+- `manifest.json`: `set` (its path), the prompt (`name`, `n_tokens`, `n_decode`, `logits_only`, `cut`), `points` (every point some file holds), `layers`, `last_n` (null for a rule plan), `logits_rows`, `absent` (requested points without a site, with the reason), `derived` (derived points and how), `calls`, `max_seq_len`, `adaptations`, `deviations` (none), `allocator`, `prompts_sha256`, `wall_seconds`, `peak_gpu_bytes` and `provenance`. A small config's manifest holds its `config` and one such entry per prompt.
+- `select` in the manifest (`l1-inject`'s; the other sets' manifests lack it): `{"prefill" | "decode": {"L00" … "L39" | "top": {point: first_pos, or null for C, Ctot, window and state points}}}`, from the files written. `decode` is step 0's; every step holds the same points. A point a layer lacks is not listed.
 
 ### Prompts and points
 
-`ttiom_golden.sets.PLAN`, the REF Epic's § Golden data; every layer, all 40:
+`ttiom_golden.sets.PLAN`, keyed by set name, the REF Epic's § Golden data. A set's `Plan` is uniform (its points at every layer, all 40, with one `last_n`) or made of `Rule`s: points at given layers (top points take none) with the last N prefill rows or every position, in given phases; where rules overlap, the most rows win. `Plan.prompt` names the prompts.json entry when it differs from the set's name. `ttiom-golden model --prompts` takes set names.
 
 | Prompt | Points | `last_n` | Decode | Call records |
 |---|---|---|---|---|
@@ -175,11 +178,23 @@ Each prompt directory uses REF's dump layout (the REF Epic's § Dumps, `ttiom.re
 | `c2` | `core` | | 32 | |
 | `cs1` | `all` | | 32 | as `s2` |
 | `cs2` | `core` | 256 | 32 | |
+| `l1-inject` (prompt `l1`) | rules, below | | 32 | |
 | `teacher-*` (the `logits_only` entries) | `logits` only, no layer file | | 0 | |
 
+- `l1-inject`: `l1`'s 17,000 ids again with points at every position for long-context per-layer and injected tests (GOLDEN-EXTRA), captured with `--managed-memory` as `l1` was, ≈ 45 GB. Its prefill:
+
+  | Layers | Rows | Points |
+  |---|---|---|
+  | all 40 | every position | `routed.out` (derived), `router.picks`, `router.weights`, `attn.topk` |
+  | 1, 14 | every position | `in`, `engram.in`, `engram.hash`, `engram.rows`, `engram.kv`, `engram.gate` |
+  | 2, 3, 8, 14, 20, 21, 24, 39 | every position | every `all` point except `attn.q`, `attn.o`, `attn.o_a`, `routed.h`, `routed.each`; C-row and `cache.*` points whole |
+  | all 40 | last 1,024 | `core` |
+  | top | last 1,024 | `logits`, `argmax`, `final.x`, `final.norm`; `ids` and `embed` at every position |
+
+  Each decode step holds `all` at every layer, with `routed.out` derived. The last 64 prefill rows, the logits and the first 4 decode steps equal `l1`'s bitwise (same ids, kernels, allocator and `max_seq_len`).
 - The teacher sets hold only `manifest.json`, `ids.json` (`decode` = the argmax at the last position) and `prefill/top.safetensors` with `logits` [1000, 129280] f32: TEACHER's golden cross-check.
 - `model/small/{noengram,engram}/`: `checkpoint/` (`ttiom.ref.testing.write_checkpoint(dir, config, seed=0)`; `noengram` is MODEL's acceptance config, `engram` adds Engram before layers 1 and 3), and prompts `r0`, `r1`: 300 ids, `torch.randint(0, vocab, (300,), generator=torch.Generator().manual_seed(i))`. Each is a prefill and 8 greedy decode steps, points `all`, every layer, call records in every layer and call.
-- `ttiom-golden model` refuses to run unless `PLAN` and the `logits_only` entries cover `prompts.json` exactly.
+- `ttiom-golden model` refuses to run unless every prompts.json entry is a set's prompt or flagged `logits_only`, and every set's prompt is in prompts.json. It also refuses, before it builds the model, a set whose estimated size (`sets.estimate_bytes`, from `ttiom.ref.points`) is over its plan's `budget`; only `l1-inject` has one, 60·10^9 bytes.
 
 **Point map.** The sites are PORT-CHECKS's `ttiom.ref.testing.SITES` (module hooks, wrappers on the `kernel` functions `model.py` imported, a wrapper on `select_candidate_blocks`, and `torch.sigmoid` while `Engram.forward` runs). `ttiom_golden.capture.Capture` subclasses its `Recorder`, so the golden capture and REF's port-equivalence test record the same sites; a CPU test checks that the two give bitwise equal values.
 
@@ -189,8 +204,10 @@ Each prompt directory uses REF's dump layout (the REF Epic's § Dumps, `ttiom.re
 |---|---|
 | `attn.stream` | `hc_post`'s result inside `Block.forward` (L988) |
 | `router.scores` | the scores inside `Gate.forward` (L813-818) |
-| `routed.out` | `y` inside `MoE.forward` before the shared expert is added (L902-905) |
+| `routed.out` | `y` inside `MoE.forward` before the shared expert is added (L902-905); derived in `l1-inject` (below) |
 | `indexer.weights` | `weights_proj`'s output lacks the scale L556 applies inline |
+
+**Derived `routed.out`** (`l1-inject` only, listed under `derived`): the fp32 sum of `routed.each` in ascending expert id of `router.picks`, from +0, as `MoE.forward`'s `y[idx] += …` (L896-901) adds them: the same IEEE adds, so it is exact on any device (`ttiom_golden.capture.routed_out`). The capture checks bf16(`routed.out` + `shared.out`) = `ffn.out` bitwise in every file that holds all three, before writing it; a test checks the derivation on all of `s2`.
 
 Absent by layer: `indexer.score` and `indexer.candidates` exist only at the candidate source, layer 20, where `select_candidate_blocks` runs. The other index sources never call it, and layers 21–24 reuse layer 20's candidates, so the Epic's "`indexer.candidates` in layers 20–24" for `l1` is layer 20's file. A manifest's `absent` lists only the points with no site at all; its `points` and `layers` do not say which layers a point exists in (`ttiom.ref.points.layers` and the files do).
 
@@ -199,6 +216,7 @@ Absent by layer: `indexer.score` and `indexer.candidates` exist only at the cand
 Each manifest lists those it used. Only the head's can change a value, in the last bits; any other change to upstream code would be a deviation (none).
 
 - `sparse_attn` runs in groups of 16 heads (`ttiom_golden.sparse_attn_grouped`, § Kernel sets), installed as `model.sparse_attn`.
+- `l1-inject`'s head runs on its last 1,024 rows in 64-row chunks aligned to the end, so its last chunk is `l1`'s exact call (one 1,024-row call matched `l1`'s 64-row call in only ~7 % of the logits, GOLDEN-EXTRA's probe).
 - The head runs with `full_logits=True`, on the last `logits_rows` positions when `last_n` is set: model.py's `full_logits` path, one fp32 `F.linear` over those rows. generate.py's head computes only the last row (M = 1), and cuBLAS's result for a row depends on M, so the prefill's last row of `logits` can differ from generate.py's in the last bits (about 95 % of the elements, by up to ~1e-5, in a probe at T = 16 to 1,000). `decode[0]` in `ids.json` is the argmax of this path, and the decode steps continue from it.
 - The real model is layer-streamed (`ttiom_golden.stream.Streamed`): `Transformer.forward`'s loop, one `Block` at a time. All 40 Blocks and their caches live on the GPU; their parameters are placeholders until a call loads that layer's tensors (through convert.py's mapping with MP = 1, which renames nothing: `wo_a` dequantized as convert.py does, experts viewed as FP4) and frees them after it. Every call passes all layers in order (`shared_attn` hands data down).
 - Routed Experts are loaded in a `Gate` hook, the picked ones only; `MoE.forward` skips the others.
@@ -216,4 +234,4 @@ Each manifest lists those it used. Only the head's can change a value, in the la
 
 The GPU-free tests check the same driver and capture on the CPU with REF's kernel shim, against `ttiom.ref.testing.DeepSeekReference.points(SITES)`.
 
-`python/tests/ref/test_golden_model_format.py` checks the captured sets from their headers: metadata, required points, shapes, the teacher layout, `s2`'s argmax chain and stream continuity.
+`python/tests/ref/test_golden_model_format.py` checks the captured sets from their headers: metadata, required points, shapes, the teacher layout, `s2`'s argmax chain and stream continuity, and `l1-inject`'s table, rows and `first_pos`. Its tests marked `model` read `l1-inject`'s values (GBs): the derived `routed.out`, the equality with `l1`, the candidate filter beyond 16,384 positions and stream continuity at every position.

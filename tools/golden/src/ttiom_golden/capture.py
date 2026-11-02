@@ -42,13 +42,48 @@ def _call_dir(phase: str, step: int | None) -> str:
     return "prefill" if phase == "prefill" else f"decode/{step:02d}"
 
 
-class Capture(Recorder):
-    """Records `points` of every model call (a prefill, then decode steps 0, 1, ...) at the layers `layers` (None:
-    all) and hands each layer's file to `sink` when its Block returns, and the top file when the head returns.
+def routed_out(each: torch.Tensor, picks: torch.Tensor) -> torch.Tensor:
+    """The derived point routed.out, f32 [..., dim], from routed.each [..., k, dim] (pick order) and router.picks
+    [..., k]: MoE.forward's sum (model.py L896-901), y = +0, then y[idx] += each expert's output in ascending expert
+    id; the same IEEE f32 adds on any device."""
+    order = picks.argsort(dim=-1)
+    each = each.gather(-2, order.unsqueeze(-1).expand_as(each))
+    out = torch.zeros(*each.shape[:-2], each.size(-1), dtype=torch.float32, device=each.device)
+    for j in range(each.size(-2)):
+        out += each[..., j, :]
+    return out
 
-    Values drop B (B = 1), keep their dtype and are checked against ttiom.ref.points; with last_n = N, the prefill
-    keeps the last N rows of the positional points (DUMP § Writer). Metadata: `fixed` (fixture, prompt, rounding,
-    commit) plus phase, step, start_pos, first_pos and layer. Call model(ids, start_pos) inside `wrapped(model_py)`.
+
+def check_routed_out(routed: torch.Tensor, shared: torch.Tensor, ffn: torch.Tensor, where: str):
+    """AssertionError unless bf16(routed.out + shared.out) is ffn.out bitwise (MoE.forward L905-906) on the last
+    rows all three hold."""
+    n = min(routed.size(0), shared.size(0), ffn.size(0))
+    got = (routed[-n:] + shared[-n:]).to(ffn.dtype)
+    differ = int((got.view(torch.int16) != ffn[-n:].view(torch.int16)).sum())
+    if differ:
+        raise AssertionError(f"bf16(routed.out + shared.out) != ffn.out at {where}: {differ} of {got.numel()} differ")
+
+
+PHASES = ("prefill", "decode")
+# the NO_SITE points a plan may derive from captured ones, and how
+DERIVATIONS = {
+    "routed.out": "the fp32 sum of routed.each (pick order) in ascending expert id of router.picks, from +0: "
+    "MoE.forward's y[idx] += expert(...) (model.py L896-901), the same IEEE adds",
+}
+DERIVED = frozenset(DERIVATIONS)
+
+
+class Capture(Recorder):
+    """Records the points `select(phase, layer or "top")` gives of every model call (a prefill, then decode steps 0,
+    1, ...) and hands each layer's file to `sink` when its Block returns, and the top file when the head returns.
+
+    select gives {point: rows}: the prefill keeps the last `rows` rows of a positional point, all when None (DUMP §
+    Writer); C, Ctot, window and state points stay whole. routed.out is derived from routed.each (`routed_out`) and
+    checked against shared.out and ffn.out in each file that holds all three. Values drop B (B = 1), keep their dtype
+    and are checked against ttiom.ref.points. Metadata: `fixed` (fixture, prompt, rounding, commit) plus phase, step,
+    start_pos, layer, and first_pos, the first row of the file's positional points; a point starting later adds
+    first_pos.<point>. `selected` lists each file's points with their first rows (None: not positional), for the
+    prefill and decode step 0; later steps must hold the same. Call model(ids, start_pos) inside `wrapped(model_py)`.
     """
 
     def __init__(
@@ -56,30 +91,31 @@ class Capture(Recorder):
         model,
         args,
         *,
-        points: Iterable[str],
+        select: Callable[[str, int | str], dict[str, int | None]],
         sink: Sink,
         fixed: dict[str, str],
-        layers: Iterable[int] | None = None,
-        last_n: int | None = None,
         allow_shim: bool = False,
     ):
         if not allow_shim:
             check_kernel()
-        names = frozenset(points)
-        for name in sorted(names - SITES.keys()):
+        names: set[str] = set()
+        for phase in PHASES:
+            for key in [*range(args.n_layers), "top"]:
+                names |= select(phase, key).keys()
+        for name in sorted(names - SITES.keys() - DERIVED):
             raise ValueError(f"{name}: " + (f"no model.py site: {NO_SITE[name]}" if name in NO_SITE else "unknown"))
-        if last_n is not None and last_n < 1:
-            raise ValueError(f"last_n must be positive, not {last_n}")
-        self.sink, self.fixed = sink, dict(fixed)
-        self.layers = None if layers is None else frozenset(layers)
-        self.last_n = last_n
+        if "routed.out" in names:
+            names.add("routed.each")
+        self.select, self.sink, self.fixed = select, sink, dict(fixed)
         self.phase: str | None = None
         self.step: int | None = None
+        self.selected: dict[str, dict[str, dict[str, int | None]]] = {}
         self._next_step = 0
-        self._rows = 0  # T of the call's positional points as written
+        self._t = 0  # the call's positions
+        self._selection: dict[int | str, dict[str, int | None]] = {}
         self._call_meta: dict[str, str] = {}
         self._buffer: dict[int | str, dict[str, torch.Tensor]] = {}
-        super().__init__(model, args, names)
+        super().__init__(model, args, frozenset(names))
         for block in model.layers:
             block.register_forward_hook(lambda m, a, out, layer=block.layer_id: self._flush(layer))
         model.head.register_forward_hook(lambda m, a, out: self._flush("top"))
@@ -88,38 +124,48 @@ class Capture(Recorder):
         ids, start_pos = args[0], args[1] if len(args) > 1 else 0
         if self._buffer:
             raise RuntimeError(f"a call started with unwritten values of {sorted(self._buffer, key=str)}")
-        t = ids.size(1)
         if start_pos == 0:
             self.phase, self.step, self._next_step = "prefill", None, 0
-            self._rows = t if self.last_n is None else min(self.last_n, t)
-            first = t - self._rows
         else:
             self.phase, self.step = "decode", self._next_step
             self._next_step += 1
-            self._rows, first = t, start_pos
+        self._t = ids.size(1)
+        self._selection = {}
         step = "" if self.step is None else str(self.step)
-        self._call_meta = {"phase": self.phase, "step": step, "start_pos": str(start_pos), "first_pos": str(first)}
+        self._call_meta = {"phase": self.phase, "step": step, "start_pos": str(start_pos)}
         super()._call(module, args)
 
+    def _selected(self, key: int | str) -> dict[str, int | None]:
+        if key not in self._selection:
+            self._selection[key] = self.select(self.phase, key)
+        return self._selection[key]
+
     def put(self, name: str, value: torch.Tensor, top: bool = False) -> None:
-        if name not in self.names:
-            return
         layer = None if top else self.layer
-        if layer is not None and self.layers is not None and layer not in self.layers:
+        selected = self._selected("top" if layer is None else layer)
+        derive = name == "routed.each" and "routed.out" in selected
+        if name not in selected and not derive:
             return
         if value.size(0) != 1:
             raise ValueError(f"captures need B = 1, but {name} has B = {value.size(0)}")
         v = value.detach()[0]
-        if self.phase == "prefill" and self.last_n is not None and _positional(name):
-            v = v[-self.last_n :]
+        if derive:
+            self._keep("routed.out", routed_out(v, self.picks.view(*self.bt, -1)[0]), selected["routed.out"], layer)
+        if name in selected:
+            self._keep(name, v, selected[name], layer)
+
+    def _keep(self, name: str, v: torch.Tensor, rows: int | None, layer: int | None):
+        if self.phase == "prefill" and rows is not None and _positional(name):
+            v = v[-rows:]
         v = v.to("cpu", copy=True)
-        self._check(name, v, layer)
+        self._check(name, v, layer, rows)
         self._buffer.setdefault("top" if layer is None else layer, {})[name] = v
 
-    def _check(self, name: str, v: torch.Tensor, layer: int | None):
+    def _check(self, name: str, v: torch.Tensor, layer: int | None, rows: int | None):
         point = _points.POINTS[name]
+        t = self._t if self.phase == "decode" or rows is None else min(rows, self._t)
         sizes = {d: n for d, n in zip(point.shape, v.shape, strict=False) if d in ("Tp", "C", "Ctot", "WK")}
-        expected = _points.shape(name, self.args, layer, **({"T": self._rows} | sizes))
+        expected = _points.shape(name, self.args, layer, **({"T": t} | sizes))
         if v.dtype != point.dtype or tuple(v.shape) != expected:
             raise AssertionError(
                 f"{name} at layer {layer}: {v.dtype} {tuple(v.shape)}, ttiom.ref.points says {point.dtype} {expected}"
@@ -129,9 +175,26 @@ class Capture(Recorder):
         tensors = self._buffer.pop(key, None)
         if not tensors:
             return
+        if DERIVED | {"shared.out", "ffn.out"} <= tensors.keys():
+            where = f"{self.phase} {'' if self.step is None else f'step {self.step} '}layer {key}"
+            check_routed_out(tensors["routed.out"], tensors["shared.out"], tensors["ffn.out"], where)
+        start = int(self._call_meta["start_pos"])
+        firsts = {n: start + self._t - v.size(0) if _positional(n) else None for n, v in sorted(tensors.items())}
+        first = min((f for f in firsts.values() if f is not None), default=start)
         stem = "top" if key == "top" else f"L{key:02d}"
-        meta = {**self.fixed, **self._call_meta, "layer": str(key)}
+        meta = {**self.fixed, **self._call_meta, "first_pos": str(first), "layer": str(key)}
+        meta |= {f"first_pos.{n}": str(f) for n, f in firsts.items() if f is not None and f > first}
+        self._record(stem, firsts)
         self.sink(f"{_call_dir(self.phase, self.step)}/{stem}.safetensors", tensors, meta)
+
+    def _record(self, stem: str, firsts: dict[str, int | None]):
+        if self.phase == "prefill" or self.step == 0:
+            self.selected.setdefault(self.phase, {})[stem] = firsts
+            return
+        step0 = self.selected.get("decode", {}).get(stem)
+        shifted = None if step0 is None else {n: None if f is None else f + self.step for n, f in step0.items()}
+        if firsts != shifted:
+            raise RuntimeError(f"decode step {self.step} {stem} holds {firsts}, decode step 0 held {step0}")
 
 
 class CallRecorder:

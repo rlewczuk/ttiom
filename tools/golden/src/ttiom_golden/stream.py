@@ -162,9 +162,21 @@ def _dequant_wo_a(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     return weight.flatten(2, 3).flatten(0, 1).bfloat16()
 
 
-def _full_logits(head):
-    """testing.DeepSeekReference's patch: the head returns every position's logits, not the last one's."""
-    head.forward = functools.partial(type(head).forward, head, full_logits=True)
+def full_logits(head, chunk: int | None = None):
+    """testing.DeepSeekReference's patch: the head returns every position's logits, not the last one's. With chunk,
+    it runs on chunks of that many rows aligned to the end (the first one shorter) and concatenates them: cuBLAS
+    picks its kernel by M, so a chunk's rows equal a head call on just those rows."""
+    forward = functools.partial(type(head).forward, head, full_logits=True)
+    if chunk is None:
+        head.forward = forward
+        return
+
+    def chunked(x):
+        t = x.size(1)
+        bounds = [0, *range(t % chunk or chunk, t + 1, chunk)] if t > chunk else [0, t]
+        return torch.cat([forward(x[:, a:b]) for a, b in zip(bounds, bounds[1:], strict=False)], dim=1)
+
+    head.forward = chunked
 
 
 class Whole:
@@ -177,7 +189,7 @@ class Whole:
             self.model = mp.Transformer(args, tokenizer)
         ckpt = Checkpoint(checkpoint_dir)
         self.model.load_state_dict({n: ckpt.tensor(n) for n in self.model.state_dict()}, strict=True)
-        _full_logits(self.model.head)
+        full_logits(self.model.head)
 
     def __call__(self, ids: torch.Tensor, start_pos: int = 0, logits_rows: int | None = None) -> torch.Tensor:
         """fp32 logits [B, T, V] of one call; every position (logits_rows must be None)."""
@@ -204,7 +216,7 @@ def streamed_driver(mp, checkpoint_dir: Path | str, config: dict, tokenizer=None
 
     def build(n_tokens: int, plan):
         args = model_args(mp, config, max_seq_len=max_seq_len(n_tokens, plan.n_decode))
-        model = Streamed(mp, checkpoint_dir, args, tokenizer, device)
+        model = Streamed(mp, checkpoint_dir, args, tokenizer, device, head_rows=plan.head_rows)
         return model, model, args
 
     return build
@@ -287,9 +299,18 @@ class Streamed(nn.Module):
     the rest, L898) and frees them after it. Parameters keep their objects (only `.data` changes), so
     `Linear.weight.scale` keeps aliasing `Linear.scale` and hooks keyed by id see checkpoint names. The Engram tables
     are gathered (GatheredEngramEmbedding). Not built: vision, DSpark/MTP. Call it as model(ids, start_pos); the
-    head gives the logits of the last `logits_rows` positions (all when None)."""
+    head gives the logits of the last `logits_rows` positions (all when None), in chunks of `head_rows` when given."""
 
-    def __init__(self, mp, checkpoint_dir: Path | str, args, tokenizer=None, device: str | torch.device = "cpu"):
+    def __init__(
+        self,
+        mp,
+        checkpoint_dir: Path | str,
+        args,
+        tokenizer=None,
+        device: str | torch.device = "cpu",
+        *,
+        head_rows: int | None = None,
+    ):
         super().__init__()
         self.mp, self.args, self.device = mp, args, torch.device(device)
         self.checkpoint = Checkpoint(checkpoint_dir)
@@ -311,7 +332,7 @@ class Streamed(nn.Module):
                 n = block.engram.embed.num_embeddings
                 block.engram.embed = GatheredEngramEmbedding(mp, rows, block.layer_id, n)
             block.ffn.gate.register_forward_hook(lambda m, a, out, block=block: self._load_experts(block, out[1]))
-        _full_logits(self.head)
+        full_logits(self.head, head_rows)
         self._free(self)
 
     def checkpoint_names(self) -> set[str]:

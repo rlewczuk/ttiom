@@ -93,7 +93,7 @@ def read(path: Path | str) -> tuple[dict[str, torch.Tensor], dict[str, str]]:
         return {k: f.get_tensor(k) for k in f.keys()}, f.metadata() or {}
 
 
-def _positional(name: str) -> bool:
+def positional(name: str) -> bool:
     """Whether the point's rows are the call's positions (T or Tp); the others (C, Ctot, window, r) are kept whole
     under last_n."""
     return _points.POINTS[name].shape[0] in ("T", "Tp")
@@ -160,7 +160,7 @@ class Writer:
                 return
             key = ctx.layer
         v = value.detach()[0]
-        if ctx.phase == "prefill" and self._last_n is not None and _positional(name):
+        if ctx.phase == "prefill" and self._last_n is not None and positional(name):
             v = v[-self._last_n :]
         self._buffer.setdefault(key, {})[name] = v.clone()  # model code rounds some values in place later
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttiom-golden env | kernels [--force] [--check] | prompts [--force] | small [--force]
-| model [--prompts set,set] [--force] [--managed-memory] [--cut] | verify.
+| model [--prompts set,set] [--force] [--managed-memory] [--cut] | verify | reports DIR [--force] | readme.
 
 Run it through scripts/golden (docs/REFDATA.md)."""
 
@@ -8,6 +8,7 @@ import argparse
 import dataclasses
 import json
 import sys
+from pathlib import Path
 
 from ttiom_golden import REPO, store
 
@@ -291,6 +292,60 @@ def _verify(args) -> int:
     return 0
 
 
+def _reports(args) -> int:
+    """GOLDEN-CHECK's comparison reports (ttiom.ref.golden.compare's JSON, one file per run) as the set
+    reports/ref-<commit>/, all from one clean commit; CPU only. A report re-evaluated under later bounds names the
+    tree of python/src/ttiom/ref whose bounds produced its `bound` and `failures` in `bounds_tree`; by default that
+    is the run's own ref_tree."""
+    files = sorted(Path(args.dir).glob("*.json"))
+    if not files:
+        print(f"ttiom-golden: no *.json in {args.dir}", file=sys.stderr)
+        return 1
+    reports = {f.name: json.loads(f.read_text()) for f in files}
+    commits = sorted({r["commit"] for r in reports.values()})
+    if len(commits) != 1 or not all(c in "0123456789abcdef" for c in commits[0]):
+        print(f"ttiom-golden: the reports must come from one clean commit, not {commits}", file=sys.stderr)
+        return 1
+    commit = commits[0]
+    torch_versions = sorted({r["torch"] for r in reports.values()})
+    ref_tree = store._run("git", "-C", str(REPO), "rev-parse", f"{commit}:python/src/ttiom/ref")
+    bounds_trees = sorted({r.get("bounds_tree", ref_tree) for r in reports.values()})
+    if len(bounds_trees) != 1:
+        print(f"ttiom-golden: the reports were evaluated under different bounds: {bounds_trees}", file=sys.stderr)
+        return 1
+    rel = f"reports/ref-{commit}"
+    try:
+        writer = store.SetWriter(rel, force=args.force)
+    except FileExistsError as e:
+        print(f"ttiom-golden: {e}", file=sys.stderr)
+        return 1
+    try:
+        runs = []
+        for name, r in reports.items():
+            writer.add_json(name, r)
+            bound = r["bound"]  # None: the run is reported only, so it neither passes nor fails
+            runs.append(
+                {"file": name, "prompt": r["run"]["prompt"], "mode": r["run"]["mode"], "wall_s": r["wall_s"]}
+                | {"peak_rss_anon": r["peak_rss_anon"], "bound": bound}
+                | {"pass": None if bound is None else not r["failures"], "failures": len(r["failures"])}
+            )
+        manifest = {"set": rel, "commit": commit, "torch": ", ".join(torch_versions), "ref_tree": ref_tree}
+        manifest["bounds_tree"] = bounds_trees[0]
+        writer.finish(manifest | {"runs": runs})
+    except BaseException:
+        writer.abort()
+        raise
+    print(f"{rel}: written, {len(runs)} reports")
+    store.write_readme((REPO / "docs" / "REFDATA.md").read_text())
+    return 0
+
+
+def _readme(args) -> int:
+    store.write_readme((REPO / "docs" / "REFDATA.md").read_text())
+    print(f"{store.root_dir() / store.README}: refreshed")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ttiom-golden", description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -312,6 +367,11 @@ def main(argv: list[str] | None = None) -> int:
     model.add_argument("--cut", action="store_true", help="on out of memory, keep the first 1024*k ids that fit")
     model.set_defaults(run=_model)
     sub.add_parser("verify", help="check refdata/SHA256SUMS and the read-only bits").set_defaults(run=_verify)
+    reports = sub.add_parser("reports", help="publish DIR/*.json (GOLDEN-CHECK's reports) as reports/ref-<commit>/")
+    reports.add_argument("dir", metavar="DIR")
+    reports.add_argument("--force", action="store_true", help="replace the set if it exists")
+    reports.set_defaults(run=_reports)
+    sub.add_parser("readme", help="copy docs/REFDATA.md to refdata/README.md").set_defaults(run=_readme)
     args = parser.parse_args(argv)
     return args.run(args)
 

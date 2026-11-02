@@ -11,7 +11,7 @@ import torch
 import torch.nn.functional as F
 
 from ttiom import paths
-from ttiom.ref import Model, cli, prompts, tokenizer
+from ttiom.ref import Model, cli, golden, prompts, tokenizer
 from ttiom.ref.weights import CheckpointSource
 
 from .conftest import CachedSource
@@ -167,3 +167,33 @@ def test_ppl_of_a_short_file_fails_naming_it(capsys, tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "make_model", lambda args: pytest.fail("built a model for a short file"))
     code, out, err = _main(capsys, "ppl", files[0], str(short), "--tokens", "64")
     assert code == 1 and out == "" and str(short) in err and SUMMARY.search(err)
+
+
+@pytest.mark.needs("TTIOM_DATA_DIR")
+def test_golden_compare_runs_a_small_set_on_its_own_checkpoint(capsys, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "CheckpointSource", CheckpointSource)
+    out = tmp_path / "r" / "free.json"
+
+    code, stdout, stderr = _main(
+        capsys, "golden-compare", "--prompt", "small/noengram/r0", "--mode", "free", "--decode", "1", "--json", str(out)
+    )
+
+    assert code == 0, stderr
+    report = json.loads(out.read_text())
+    assert report["run"]["prompt"] == "small/noengram/r0" and report["run"]["mode"] == "free"
+    assert report["summary"]["positions"] == 301
+    assert "small/noengram/r0 free: 301 positions, mean KL" in stdout and "reported only" in stdout
+    assert SUMMARY.search(stderr)
+
+
+@pytest.mark.needs("TTIOM_DATA_DIR")
+def test_golden_compare_exits_1_and_names_the_first_failure(capsys, monkeypatch):
+    monkeypatch.setattr(cli, "CheckpointSource", CheckpointSource)
+    monkeypatch.setitem(golden.BOUNDS, ("small", "free"), golden.Bound(rel_l2=0.0))
+
+    code, stdout, _ = _main(
+        capsys, "golden-compare", "--prompt", "small/noengram/r0", "--mode", "free", "--decode", "0"
+    )
+
+    assert code == 1
+    assert re.search(r"^FAIL: \d+ over the bounds; first: prefill step None layer 0 \S+ rel_l2", stdout, re.M), stdout

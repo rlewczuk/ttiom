@@ -15,7 +15,7 @@ from pathlib import Path
 import torch
 
 from ttiom import paths
-from ttiom.ref import dump, fixtures, prompts, resources
+from ttiom.ref import dump, fixtures, golden, prompts, resources
 from ttiom.ref.model import Model, Rounding
 from ttiom.ref.weights import CheckpointSource
 
@@ -163,12 +163,72 @@ def _fixtures(args: argparse.Namespace) -> int:
     return fixtures.REGISTRY.run(only=args.only, force=args.force, list_=args.list)
 
 
+# golden-compare
+
+
+def _golden_compare_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--prompt", metavar="P", required=True, help="a golden prompt: s2, ... or small/<cfg>/<p>")
+    parser.add_argument("--mode", choices=golden.MODES, default="forced", help="teacher forcing (default forced)")
+    parser.add_argument("--decode", metavar="N", type=_count(0), help="decode steps (default: all of the set's)")
+    parser.add_argument("--json", metavar="OUT", type=Path, help="write the JSON report here")
+
+
+def _where(phase: str, layer: str) -> str:
+    return f"{phase} {'top' if layer == 'top' else f'L{int(layer):02d}'}"
+
+
+def _golden_compare(args: argparse.Namespace) -> int:
+    info = golden.golden_prompt(args.prompt)
+    if info["checkpoint"] is not None:  # a small set brings its own checkpoint
+        model = Model(CheckpointSource(info["checkpoint"]), rounding=Rounding.official())
+    else:
+        model = make_model(args)
+    report = golden.compare(model, info, args.mode, n_decode=args.decode)
+    if args.json is not None:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
+        args.json.write_text(json.dumps(report) + "\n")
+    s = report["summary"]
+    logits = (
+        f"mean KL {s['mean_kl']:.3e}, max KL {s['max_kl']:.3e}, top-1 {s['top1']:.2%}"
+        if s["positions"]
+        else "no logits"
+    )
+    print(f"{info['name']} {args.mode}: {s['positions']} positions, {logits}")
+    worst: dict[str, tuple[float, str]] = {}
+    for phase, layers in report["points"].items():
+        for layer, pts in layers.items():
+            for name, m in pts.items():
+                if "rel_l2" in m and m["rel_l2"] > worst.get(name, (-1.0, ""))[0]:
+                    worst[name] = (m["rel_l2"], _where(phase, layer))
+    print(
+        "max rel. L2: " + ", ".join(f"{n} {v:.1e} ({w})" for n, (v, w) in sorted(worst.items(), key=lambda x: -x[1][0]))
+    )
+    for name, layers in report["sets"].items():
+        rows, unequal, untied = (sum(v[k] for v in layers.values()) for k in ("rows", "unequal", "untied"))
+        print(f"{name}: {unequal} of {rows} rows differ as sets, {untied} not by ties")
+    failures = report["failures"]
+    if report["missing"]:
+        print(f"golden points REF never fired: {len(report['missing'])}")
+    if failures:
+        f = failures[0]
+        where = "" if "point" not in f else f"{f['phase']} step {f['step']} layer {f['layer']} {f['point']} "
+        print(f"FAIL: {len(failures)} over the bounds; first: {where}{f['metric']} {f['value']} (bound {f['bound']})")
+        return 1
+    print("within the bounds" if golden.bound(report["run"]) else "reported only: no bounds for this run")
+    return 0
+
+
 COMMANDS: dict[str, Command] = {
     "run": Command("a prefill, then greedy decode steps; prints JSON", _run_arguments, _run),
     "generate": Command("greedy chat reply until EOS or --max-new; prints its text", _generate_arguments, _generate),
     "ppl": Command("perplexity of each file and of all, from one batch prefill; prints TSV", _ppl_arguments, _ppl),
     "fixtures": Command(
         "build the registered fixtures whose inputs changed, into $TTIOM_DATA_DIR", _fixtures_arguments, _fixtures
+    ),
+    "golden-compare": Command(
+        "run REF on a golden prompt against its model golden set; prints the metrics",
+        _golden_compare_arguments,
+        _golden_compare,
     ),
 }
 

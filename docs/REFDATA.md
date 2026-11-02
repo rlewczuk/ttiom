@@ -14,6 +14,7 @@ refdata/
   model/prompts.json the golden prompts' ids (§ Prompts)
   model/small/<cfg>/ manifest.json, checkpoint/ and the prompts r0/, r1/ (§ Model sets)
   model/real/<set>/  manifest.json, ids.json, prefill/, decode/{kk}/, calls/ (§ Model sets)
+  reports/ref-<c>/   manifest.json and <mode>-<prompt>.json: REF against the model sets at commit c (§ Accuracy assessment)
 ```
 
 - One safetensors file per case. Metadata (strings): `set`, `case`, `kernel`, `args` (JSON of the non-tensor arguments), `source` = `golden`, plus per-set keys.
@@ -68,6 +69,8 @@ flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 8640
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 86400 scripts/golden model --prompts s1
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 86400 scripts/golden model --prompts l1-inject --managed-memory
 scripts/golden verify
+scripts/golden reports DIR             # DIR/*.json (REF's comparison reports) as reports/ref-<commit>/, CPU only
+scripts/golden readme                  # refdata/README.md from docs/REFDATA.md, CPU only
 ```
 
 - Take the `ram`, then the `gpu` lock (`.cswd/machine.md`), from a commit: a capture refuses uncommitted changes in `tools/golden/` and `python/src/ttiom/` (whose `ttiom.ref` gives the sites, shapes and weight loading).
@@ -209,7 +212,7 @@ Each set directory uses REF's dump layout (the REF Epic's § Dumps, `ttiom.ref.d
 
 **Derived `routed.out`** (`l1-inject` only, listed under `derived`): the fp32 sum of `routed.each` in ascending expert id of `router.picks`, from +0, as `MoE.forward`'s `y[idx] += …` (L896-901) adds them: the same IEEE adds, so it is exact on any device (`ttiom_golden.capture.routed_out`). The capture checks bf16(`routed.out` + `shared.out`) = `ffn.out` bitwise in every file that holds all three, before writing it; a test checks the derivation on all of `s2`.
 
-Absent by layer: `indexer.score` and `indexer.candidates` exist only at the candidate source, layer 20, where `select_candidate_blocks` runs. The other index sources never call it, and layers 21–24 reuse layer 20's candidates, so the Epic's "`indexer.candidates` in layers 20–24" for `l1` is layer 20's file. A manifest's `absent` lists only the points with no site at all; its `points` and `layers` do not say which layers a point exists in (`ttiom.ref.points.layers` and the files do).
+Absent by layer: `indexer.score` and `indexer.candidates` exist only at the candidate source, layer 20, where `select_candidate_blocks` runs. The other index sources never call it, and layers 21–24 reuse layer 20's candidates, so the Epic's "`indexer.candidates` in layers 20–24" for `l1` is layer 20's file. A manifest's `absent` lists only the points with no site at all; its `points` and `layers` do not say which layers a point exists in (the files do; `ttiom.ref.points.layers` does too, except for `indexer.score`, which exists only at layer 20).
 
 ### Adaptations
 
@@ -235,3 +238,123 @@ Each manifest lists those it used. Only the head's can change a value, in the la
 The GPU-free tests check the same driver and capture on the CPU with REF's kernel shim, against `ttiom.ref.testing.DeepSeekReference.points(SITES)`.
 
 `python/tests/ref/test_golden_model_format.py` checks the captured sets from their headers: metadata, required points, shapes, the teacher layout, `s2`'s argmax chain and stream continuity, and `l1-inject`'s table, rows and `first_pos`. Its tests marked `model` read `l1-inject`'s values (GBs): the derived `routed.out`, the equality with `l1`, the candidate filter beyond 16,384 positions and stream continuity at every position.
+
+## Accuracy assessment
+
+How a later Issue judges an implementation (a device path, a quantized format, a C++ port) against `refdata`. REF, CPU `ttiom.ref`, is itself measured against the same sets (§ Noise floor): an implementation is judged against REF's own gap to the GPU, not against zero.
+
+### Which set answers which question
+
+| Question | Set | How |
+|---|---|---|
+| Is one kernel right? | `kernels/*` | the case's inputs through the kernel; bitwise for the roundings, the bounds of `python/tests/ref/test_golden_kernels.py` for the others |
+| Is one layer right? | `model/real/s2`, `cs1` (every point, every layer), `small/*` | `per-layer` (each layer on the golden input) or `chain` (each point on the golden value of the previous one) |
+| Is a kernel inside a layer right? | the call records of `s2`, `cs1` (layers 0, 2, 14, 20, 39; prefill and decode step 0) and `small/*` (every call) | `replay_calls` |
+| Is the model right end to end? | `s1`, `s2`, `c1`, `c2`, `cs1`, `cs2` | `forced`: KL and top-1 of the logits with the golden top-k choices; `free` for the drift |
+| Long-context coding | `cs1` (3,800 ids), `cs2` (15,217 ids, `core` points of the last 256 rows), `c1`, `c2` (code, 2,000 ids, 32 decode steps) | `forced` |
+| Long prompts | `m1`, `l1` (`core`, `l1`: last 64 rows), `l1-inject` (17,000 ids, every position at layers 2, 3, 8, 14, 20, 21, 24 and 39) | device runs; `per-layer` and injected tests on `l1-inject` (GOLDEN-EXTRA). REF needs hours of CPU for them |
+| The Teacher's quality segments | `teacher-*` (prefill logits only) | TEACHER's comparison |
+
+### The modes
+
+The comparison hook is registered before any forcing, so every mode measures the implementation's own value at each point, then hands on what the mode says. Decode always feeds the golden ids (`ids.json`'s `decode`).
+
+| Mode | Replaced by the golden value | Measures |
+|---|---|---|
+| `free` | nothing | the drift of a free run |
+| `forced` | `attn.topk`, `router.picks` | the arithmetic of the whole model on the GPU's discrete choices |
+| `per-layer` | `forced` plus each layer's input: `in` (at Engram layers `engram.in`, the Engram step's input), `attn.pre_mix` (the previous Block's ffn pre mix, half of a layer's input), and at each KV source `cache.compress_kv` and `cache.index_k`, after that layer: the source runs on its own compressor, the later layers on the golden shared KV | one layer on the golden input |
+| `chain` | every captured point, after its comparison | the ops between two captured points |
+
+Why `forced` and `free` cannot have tight bounds: every FP8/FP4 activation rounding turns a last-bit difference into a whole code step near a rounding boundary, and the differences grow layer by layer. REF against REF with one fp32 summation-order change in its GEMM gives the same size of gap as REF against the GPU (planning probes of GOLDEN-CHECK). Only `chain` and `per-layer` isolate an implementation's error from this amplification.
+
+### The tools
+
+```python
+from ttiom.ref import golden
+
+info = golden.golden_prompt("cs1")                 # or "small/engram/r0": ids, decode, n_tokens, last_n, points, path
+golden.load("cs1", "decode", 20, step=3)           # one dump file as {point: tensor}; layer "top" for the head
+golden.kl(golden_logits, other_logits)             # per position, float64, KL(golden || other)
+golden.top1_agreement(a, b)
+golden.topk_sets_equal_modulo_ties(golden_idx, other_idx, other_scores)
+forcing = golden.TeacherForcing(model, "cs1", points=("attn.topk", "router.picks"), inputs=False); ...; forcing.close()
+report = golden.compare(model, "cs1", "forced")    # the JSON report; golden.failures(report), golden.BOUNDS
+golden.replay_calls("s2", "prefill", 14)           # the layer's kernel-call records rerun through ttiom.ref.kernels
+```
+
+- `ttiom-ref golden-compare --prompt P --mode M [--decode N] [--json OUT]` runs `compare` on REF and prints the summary and the first failure (exit 1). A small prompt runs on its set's own `checkpoint/`.
+- `compare` takes any object with REF's `Model` hook interface (`add_hook`, `prefill`, `decode`, `args`, `source`). A device path that cannot run hooks compares through its own dumps: C++ reads the same files with `ttiom::test::RefDump`, and the metrics are the ones above.
+- A report holds per position the KL and top-1; per (phase/step, layer, point) the rel. L2, max abs and identical fraction of float points (over the entries finite in both, with `nonfinite_equal`), the equality of `ids`, `engram.hash` and `argmax`, and for the set points `rows`, `unequal`, `untied` and the `gaps` of the untied rows; `sets` sums them per layer; `missing` lists golden points the model never fired.
+- Under `last_n` (`cs2`, `l1`) only the stored rows are compared and forced; the logits are compared on `logits_rows` and the decode steps.
+
+### Top-k choices: sets modulo ties
+
+`attn.topk`, `router.picks` and `indexer.candidates` are choices, compared as sets of valid indices (−1 dropped): two rows agree when the sets are equal, or have the same size k and every index in their symmetric difference scores exactly the k-th largest score. The order inside a row is not compared, but forcing hands on the golden order, since `sparse_attn`'s online softmax depends on it.
+
+The scores are the model's own, as the choice saw them: `router.scores` + `ffn.gate.bias` for `router.picks` (golden has no `router.scores`); for `attn.topk`, the window columns must be equal and the compressed ones, minus the window offset (T in the prefill, `window_size` in decode), are judged on the `indexer.score` of the layer's index source; for `indexer.candidates`, the block maxima of `indexer.score` with the query's newest block pinned, as `select_candidate_blocks` ranks them. `gaps` tells how far from a tie an untied row is: the largest |score − k-th score| of a differing index, relative to the row's largest |score|.
+
+Ties are exact for `router.picks` and `indexer.candidates`, and for `attn.topk` where its index source's scores are the forced golden ones (layer 20, the only layer with a golden `indexer.score`, in `chain`). Elsewhere (layers 2, 8, 14, 24, 28, 32, 36 and the layers that reuse them, and layer 20 when not forced) the model's own bf16 scores decide, and they differ from the GPU's by about 3e-3 (rel. L2): there a differing `attn.topk` index ties when its score is within `golden.TIE_TOL` = 1e-2 of the row's largest |score| from the k-th score (`tie_tol` in the report; user's decision of 2026-11-02). Measured on the small sets in `chain`, the gaps of the rows exact ties do not explain are at most 4.4e-3.
+
+### Noise floor
+
+REF's measured gap to the GPU, `reports/ref-0ebe2be93af7ceb32af461234dfa48ce35aa7a24/` (REF's `python/src/ttiom/ref` tree `721551cd`, the manifest's `ref_tree`; CPU torch 2.15.0, official rounding; one JSON per run, with every point, layer and position). Bounds are the user's decisions of 2026-11-02 (`golden.bound`: `BOUNDS`, less `REPORTED_ONLY`); runs without a bound are measurements only. The coding sessions' `forced` runs are reported only: their gap is far over the short prompts' bound with every layer within its own (below). The run commit is kept by the git tag `refdata/reports-0ebe2be`. Each report's `bound` and `failures`, and the manifest's per-run `bound` and `pass` (null for a run that is reported only), come from `ttiom.ref.golden` at the manifest's `bounds_tree` (`4aec6757`), which re-evaluated the stored reports without a rerun; where the run commit's own bounds judged otherwise (`per-layer` `cs1`, L14 `out` over 5e-3, with that layer's call replay; `forced` `cs1` and `cs2`), the report keeps that verdict as `failures_at_run`.
+
+End to end, real model (KL(golden‖REF) and top-1 over every position with golden logits; the decode steps are fed the golden ids):
+
+| Mode | Prompt | Positions | Mean KL, prefill / decode | Max KL | Top-1, prefill / decode | Bound: mean KL ≤ 0.05, top-1 ≥ 85 % | Wall | Peak RssAnon |
+|---|---|---|---|---|---|---|---|---|
+| `forced` | `s1` | 16 + 4 | 1.3e-2 / 2.8e-2 | 0.10 | 93.8 % / 100 % | met | 316 s | 18.8 GB |
+| `forced` | `s2` | 200 + 4 | 6.2e-3 / 1.9e-2 | 0.12 | 97.0 % / 100 % | met | 935 s | 30.9 GB |
+| `forced` | `c1` | 2,000 + 32 | 4.2e-3 / 8.4e-5 | 0.60 | 98.8 % / 100 % | met | 2,475 s | 35.6 GB |
+| `forced` | `c2` | 2,000 + 32 | 6.7e-3 / 6.9e-6 | 0.95 | 98.6 % / 100 % | met | 2,349 s | 28.0 GB |
+| `forced` | `cs1` | 3,800 + 32 | 0.32 / 5.3e-3 | 17 | 83.4 % / 96.9 % | reported only (0.32, 83.5 %) | 3,055 s | 35.9 GB |
+| `forced` | `cs2` | 256 + 32 | 1.3 / 4.1e-3 | 13 | 58.2 % / 96.9 % | reported only (1.18, 62.5 %) | 3,003 s | 34.5 GB |
+| `free` | `s2` | 200 + 4 | 1.8e-2 / 7.5e-3 | 0.45 | 96.0 % / 100 % | — | 930 s | 25.7 GB |
+| `free` | `cs1` | 3,800 + 32 | 0.81 / 1.1e-2 | 20 | 73.9 % / 96.9 % | — | 3,073 s | 37.0 GB |
+| self-gap: REF against REF′ (GEMM K summed in two fp32 halves), both `forced` | `cs1` | 3,800 | 0.32 (median 2.2e-2) | 11.5 | 82.9 % | reported only: noise | 1,890 s + 1,887 s | 23.1 GB |
+
+- The coding sessions' prefills are far from the GPU although every layer is close (below). The gap is spread over the whole prefill (`cs1`: median KL 2.4e-2, 332 of 3,800 positions over 1), not at a few positions, and the hidden states are no further from golden than in decode, where KL stays at 5e-3 (`out` rel. L2 about 0.1 from layer 12 on, in both). The self-gap row settles it: a last-bit change in REF's own GEMMs moves `cs1`'s forced logits as far from REF (mean KL 0.317, median 2.2e-2, 330 positions over 1, top-1 82.9 %) as REF is from the GPU (0.319, 2.4e-2, 332, 83.4 %), so the gap is noise that this prompt amplifies, not a defect (GOLDEN-CHECK `research/cs1-self-gap.md`). `cs2` also keeps REF's own top-k in its first 14,961 rows (only the last 256 have golden choices), so the attention of the compared rows sees a drifted cache.
+- `forced` `out` grows from 2–6e-3 at layer 0 to 0.3 at layer 39 on every real prompt (0.5 for `cs2`).
+
+One layer at a time, prefill (`per-layer`: bound `out` ≤ 1e-2, other points ≤ 5e-2; `chain`: every point ≤ 5e-3, sets modulo ties):
+
+| Mode | Prompt | `out`, max (layer) | Worst other points | Logits | Bound |
+|---|---|---|---|---|---|
+| `per-layer` | `s2` | 2.0e-3 (L0) | `shared.out` 3.7e-2, `attn.out` 3.6e-2 (L20) | mean KL 1.2e-5, top-1 99.5 % | met |
+| `per-layer` | `cs1` | 5.6e-3 (L14); L0–L13 2.4–5.0e-3, L15–L39 ≤ 2.4e-3 | `shared.out` 4.2e-2, `attn.out` 3.9e-2 (L20) | mean KL 2.9e-4, top-1 99.4 % | met |
+| `chain` | `s2` | 0 | `attn.latent` 2.3e-3 (L20), `indexer.score` 2.1e-3 (L20) | mean KL 1e-11 | met |
+| `chain` | `cs1` | 0 | `attn.latent` 2.3e-3 (L20), `indexer.k` 1.1e-3 (L2) | mean KL 4e-12 | met |
+
+- Within a layer the gap grows at each activation rounding: `cs1` L14, from inputs 3e-6 away, `attn.o` 5.8e-4, FP8, `attn.o_a` 4.4e-3, FP8, `attn.out` 1.0e-2, and `shared.out` 2.6e-2. The kernel-call records of L14 (and of L20 and L39 of `s2`) replay within the kernel sets' bounds (worst rel. L2 9.2e-5, `act_quant` bitwise): the gap is not inside a kernel.
+- Layer 20 is the noisiest point source: its compressor (ratio 1) is a bf16 `F.linear`, `attn.latent` differs by 2.3e-3, and FP4 rounding makes `attn.compress_kv` 2.0e-2. Layers 21–39 attend over it, which is why `per-layer` forces the shared KV.
+
+Top-k choices, REF's own against golden (rows whose sets differ / of those, not explained by ties):
+
+| Run | `attn.topk` | `router.picks` | `indexer.candidates` |
+|---|---|---|---|
+| `chain` `s2` / `cs1` | 0 / 0; 70,402 / 0 of 152,000 (all within `TIE_TOL`) | 7 / 0; 14 / 0 | 0 |
+| `per-layer` `s2` / `cs1` | 0; 77,038 / 7,020 of 152,000 | 39 / 33 of 8,000; 1,521 / 1,509 of 152,000 | 0 |
+| `forced` `s1`, `s2` | 0 | 21 %, 22 % of the rows | 0 |
+| `forced` `c1`, `c2`, `cs1` | 59 %, 59 %, 76 % of the rows | 30 %, 29 %, 45 % | 0 |
+
+Small configs (`model/small`, 5 layers with random weights, prefill of 300 and 8 decode steps; each run takes 3–6 s):
+
+| Prompt | `chain`: worst point | `chain`: sets | `forced`: mean KL, top-1 | `free`: mean KL, top-1 |
+|---|---|---|---|---|
+| `noengram/r0` | `indexer.score` 3.3e-3 | `attn.topk` 59 differing rows, all ties | 2.9e-3, 79.2 % | 3.7e-2, 66.2 % |
+| `noengram/r1` | `indexer.score` 3.4e-3 | 52, all ties | 2.4e-3, 85.1 % | 2.8e-2, 73.7 % |
+| `engram/r0` | `indexer.score` 3.4e-3 | 59, all ties | 2.9e-3, 78.6 % | 3.3e-2, 70.8 % |
+| `engram/r1` | `indexer.score` 3.4e-3 | 61, all ties | 2.3e-3, 84.4 % | 3.3e-2, 68.8 % |
+
+The random-weight configs amplify a last-bit difference about ×10 per layer, so their `forced` and `free` numbers say little about the real model; their `chain` runs (in the Quickcheck, `python/tests/ref/test_golden_small.py`) are exact except for the bf16 score points.
+
+### Adding a golden set (while the RTX 5090 exists)
+
+- Add the prompt to `model/prompts.json` (`tools/golden/src/ttiom_golden/prompts.py`, `scripts/golden prompts --force`) and its plan to `ttiom_golden.sets.PLAN`, commit, then `scripts/golden model --prompts <name>` under the `ram` and `gpu` locks (§ Capturing). Existing sets are skipped; the capture writes `<set>.tmp/`, renames it, makes it read-only and adds its files to `SHA256SUMS`. `scripts/golden verify` checks the whole tree.
+- Budget: 500 GB for `refdata/`; 184 GB are in use with `l1-inject` and the reports. `du -sb $TTIOM_DATA_DIR/refdata` is the current use. An `all`-points set costs 15–20 MB per prompt id over 40 layers (`cs1`: 74 GB for 3,800 ids and 32 decode steps), a `core` set about a third of that (`c2`: 9 GB for 2,000 ids).
+- A new REF comparison: run `compare` (or `python/tests/ref/test_golden_real.py`) from a clean commit, then `scripts/golden reports <dir>` publishes it as a new `reports/ref-<commit>/`; earlier reports stay.
+
+### After v1, when the RTX card is gone
+
+Everything here keeps working on the CPU: reading the sets, the metrics, `compare`, `replay_calls`, the reports and `verify`. Only new captures (`kernels`, `small`, `model`, `--check`, the GPU self-checks) need the card. The sets cannot be regenerated: back them up.

@@ -3,10 +3,10 @@
 #
 # Runs ttiom-golden (tools/golden: DeepSeek's inference/ on the RTX 5090) in its own
 # venv, <main checkout>/.cswd/venv/golden, outside the versioned tree. --locked: a
-# stale uv.lock fails instead of being rewritten. Capture runs take the ram, then
+# stale uv.lock fails instead of being rewritten. GPU capture runs take the ram, then
 # the gpu lock (docs/REFDATA.md).
 #
-#   scripts/golden env | kernels [--force] [--check] | verify | --help
+#   scripts/golden env | kernels [--force] [--check] | prompts [--force] | verify | --help
 
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ttiom-golden env | kernels [--force] [--check] | verify. Run it through scripts/golden (docs/REFDATA.md)."""
+"""ttiom-golden env | kernels [--force] [--check] | prompts [--force] | verify.
+
+Run it through scripts/golden (docs/REFDATA.md)."""
 
 import argparse
 import json
@@ -52,6 +54,22 @@ def _kernels(args) -> int:
     return 0
 
 
+def _prompts(args) -> int:
+    from ttiom_golden import prompts
+
+    if store.golden_tree_dirty():
+        print("ttiom-golden: tools/golden has uncommitted changes; commit before a capture", file=sys.stderr)
+        return 1
+    try:
+        prompts.write(force=args.force)
+    except FileExistsError as e:
+        print(e)
+        return 1
+    print(f"{prompts.REL}: written, {len(prompts.NAMES)} prompts")
+    store.write_readme((REPO / "docs" / "REFDATA.md").read_text())
+    return 0
+
+
 def _verify(args) -> int:
     try:
         n = store.verify()
@@ -70,6 +88,9 @@ def main(argv: list[str] | None = None) -> int:
     kernels.add_argument("--force", action="store_true", help="replace sets that exist")
     kernels.add_argument("--check", action="store_true", help="rerun the stored inputs, compare bitwise; write nothing")
     kernels.set_defaults(run=_kernels)
+    prompts = sub.add_parser("prompts", help="build the golden prompts' ids into refdata/model/prompts.json (CPU)")
+    prompts.add_argument("--force", action="store_true", help="replace the file if it exists")
+    prompts.set_defaults(run=_prompts)
     sub.add_parser("verify", help="check refdata/SHA256SUMS and the read-only bits").set_defaults(run=_verify)
     args = parser.parse_args(argv)
     return args.run(args)

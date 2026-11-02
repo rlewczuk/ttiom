@@ -175,3 +175,40 @@ def test_commit_marks_a_dirty_tree(tmp_path):
     assert store.commit(tmp_path) == head.strip()
     (tmp_path / "f").write_text("2")
     assert store.commit(tmp_path) == head.strip() + "-dirty"
+
+
+def test_a_written_file_reads_back_read_only_and_verifies(root):
+    store.write_file("model/prompts.json", b'{"a": 1}\n')
+
+    assert store.read_file("model/prompts.json") == b'{"a": 1}\n'
+    assert _modes(root / "model" / "prompts.json") == 0o444
+    assert _modes(root / "model") & 0o200  # GOLDEN-MODEL adds sets next to it
+    assert not (root / "model" / "prompts.json.tmp").exists()
+    store.verify()
+
+
+def test_an_existing_file_is_kept_unless_forced(root):
+    store.write_file("model/prompts.json", b"one\n")
+
+    with pytest.raises(FileExistsError):
+        store.write_file("model/prompts.json", b"two\n")
+    assert store.read_file("model/prompts.json") == b"one\n"
+
+    store.write_file("model/prompts.json", b"two\n", force=True)
+    assert store.read_file("model/prompts.json") == b"two\n"
+    lines = [line for line in (root / "SHA256SUMS").read_text().splitlines() if "prompts.json" in line]
+    assert lines == [f"{hashlib.sha256(b'two\n').hexdigest()}  model/prompts.json"]
+    store.verify()
+
+
+def test_read_file_refuses_a_changed_or_unlisted_file(root):
+    store.write_file("model/prompts.json", b"one\n")
+    target = root / "model" / "prompts.json"
+    os.chmod(target, 0o644)
+    target.write_bytes(b"onf\n")
+
+    with pytest.raises(store.IntegrityError, match="model/prompts.json"):
+        store.read_file("model/prompts.json")
+    (root / "model" / "other.json").write_bytes(b"x")
+    with pytest.raises(store.IntegrityError, match="model/other.json"):
+        store.read_file("model/other.json")

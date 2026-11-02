@@ -125,6 +125,35 @@ def write_set(
     _write_sums(root, entries)
 
 
+def write_file(rel: str, data: bytes, *, force: bool = False, root: Path | None = None):
+    """Write the single file rel (e.g. "model/prompts.json") read-only (0444) and list it in SHA256SUMS. An
+    existing file raises FileExistsError unless force replaces it. Its directory stays writable."""
+    root = root or root_dir()
+    final = root / rel
+    if final.exists() and not force:
+        raise FileExistsError(f"{rel}: exists; --force replaces it")
+    final.parent.mkdir(parents=True, exist_ok=True)
+    tmp = final.with_name(final.name + ".tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, final)
+    os.chmod(final, 0o444)
+    entries = _read_sums(root)
+    entries[rel] = _sha256(final)
+    _write_sums(root, entries)
+
+
+def read_file(rel: str, root: Path | None = None) -> bytes:
+    """The bytes of rel, after checking them against its SHA256SUMS line (IntegrityError otherwise)."""
+    root = root or root_dir()
+    expected = _read_sums(root).get(rel)
+    if expected is None:
+        raise IntegrityError(f"{rel}: not listed in {root / SUMS}")
+    data = (root / rel).read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise IntegrityError(f"{rel}: sha256 differs from {root / SUMS}")
+    return data
+
+
 def write_readme(text: str, *, root: Path | None = None):
     """refdata/README.md (docs/REFDATA.md as of the capture), with its SHA256SUMS line replaced."""
     root = root or root_dir()

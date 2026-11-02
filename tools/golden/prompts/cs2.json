@@ -1,0 +1,246 @@
+{
+  "source": {
+    "repo": "ttiom",
+    "commit": "90b2e336b02f43b3502ba6ab9cfa11cc4c8f6ddd",
+    "modified": {}
+  },
+  "thinking_mode": "thinking",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "description": "Read a text file from the repository and return its contents verbatim. Use start_line and end_line to read part of a large file.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "Path relative to the repository root"
+            },
+            "start_line": {
+              "type": "integer",
+              "description": "First line to return, 1-based (default 1)"
+            },
+            "end_line": {
+              "type": "integer",
+              "description": "Last line to return, inclusive (default: the end)"
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "run_command",
+        "description": "Run a shell command (bash) in the repository root and return its combined stdout and stderr, followed by the exit status. The command is killed after timeout seconds.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "The command line, run with bash -c"
+            },
+            "timeout": {
+              "type": "integer",
+              "description": "Seconds before the command is killed (default 300)"
+            }
+          },
+          "required": [
+            "command"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "apply_patch",
+        "description": "Apply a unified diff to the working tree. Paths are relative to the repository root, with a/ and b/ prefixes as git diff writes them. The whole patch is rejected if any hunk does not apply.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "patch": {
+              "type": "string",
+              "description": "The unified diff"
+            }
+          },
+          "required": [
+            "patch"
+          ]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a coding agent working in the ttiom repository: a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Blackhole card, with a plain-torch CPU reference of the model (REF) in python/src/ttiom/ref/ and its tests in python/tests/ref/. The repository is checked out at /tmp/ttiom-cs2/ttiom; tool paths are relative to it.\n\n- Read the code before you change it. Keep changes small and in the style of the surrounding code.\n- Run focused tests with `uv run --project python --frozen pytest <file>`. TTIOM_CHECKPOINT_DIR (the original checkpoint) and TTIOM_DATA_DIR are already set; tests that need a missing path are skipped.\n- Never open the Tenstorrent device directly: device jobs go through scripts/device-run.\n- Change files only with apply_patch. Do not commit; the user reviews the diff.\n- When you are done, say what you changed and how you checked it, in a few sentences."
+    },
+    {
+      "role": "user",
+      "content": "I'm reviewing the FP4 path in REF before we write the device dequant kernel. Please read quant.py and its tests and tell me: does dequant_fp4 handle a row length that is not a multiple of 32 (the last scale block only partly used), and is that case covered by a test?"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "The user wants to know how dequant_fp4 treats a partial last scale block, and whether a test covers it. Both answers are in python/src/ttiom/ref/quant.py and python/tests/ref/test_quant.py, and the two reads are independent, so I'll request both at once.",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "arguments": "{\"path\": \"python/src/ttiom/ref/quant.py\"}"
+          }
+        },
+        {
+          "id": "call_2",
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "arguments": "{\"path\": \"python/tests/ref/test_quant.py\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "# SPDX-License-Identifier: Apache-2.0\n# Port of DeepSeek-V4.1-Flash-1017 inference/convert.py, MIT,\n#   sha256 035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76.\n# Adapts TileKernels tile_kernels/torch/cast.py (c1cf914a82e6901c679445f872051ce44ac2cc63), MIT.\n# See THIRD_PARTY_NOTICES.md.\n\"\"\"Exact decoding of the checkpoint's FP8 (E4M3), FP4 (E2M1) and E8M0 formats.\"\"\"\n\nimport torch\n\n# convert.py L13-15: E2M1 codes 0-15; code 8 decodes to +0.\nFP4_TABLE = torch.tensor(\n    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, 0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=torch.float32\n)\n\n\ndef _bytes(x: torch.Tensor, allowed: tuple[torch.dtype, ...]) -> torch.Tensor:\n    if x.dtype not in allowed:\n        raise TypeError(f\"expected one of {allowed}, got {x.dtype}\")\n    return x.view(torch.uint8)\n\n\ndef unpack_fp4(p: torch.Tensor) -> torch.Tensor:\n    \"\"\"[..., K/2] packed E2M1 (int8, u8 or float4_e2m1fn_x2) -> fp32 [..., K], low nibble first (convert.py L31-34).\"\"\"\n    b = _bytes(p, (torch.uint8, torch.int8, torch.float4_e2m1fn_x2))\n    codes = torch.stack([b & 0x0F, b >> 4], dim=-1).flatten(-2)\n    return FP4_TABLE[codes.long()]\n\n\ndef pack_fp4(codes: torch.Tensor) -> torch.Tensor:\n    \"\"\"u8 E2M1 codes [..., K] -> u8 [..., K/2], the inverse of unpack_fp4: low nibble first.\"\"\"\n    if codes.dtype != torch.uint8:\n        raise TypeError(f\"expected uint8 codes, got {codes.dtype}\")\n    if (codes > 0x0F).any():\n        raise ValueError(\"E2M1 codes must be below 16\")\n    pairs = codes.unflatten(-1, (-1, 2))\n    return pairs[..., 0] | (pairs[..., 1] << 4)\n\n\ndef e8m0_to_float(s: torch.Tensor) -> torch.Tensor:\n    \"\"\"E8M0 (float8_e8m0fnu or u8) -> fp32, exact: byte e -> 2^(e - 127), 255 -> NaN.\"\"\"\n    return _bytes(s, (torch.uint8, torch.float8_e8m0fnu)).view(torch.float8_e8m0fnu).float()\n\n\ndef e4m3_to_float(x: torch.Tensor) -> torch.Tensor:\n    \"\"\"E4M3 (float8_e4m3fn, u8 or int8) -> fp32, exact.\"\"\"\n    return _bytes(x, (torch.uint8, torch.int8, torch.float8_e4m3fn)).view(torch.float8_e4m3fn).float()\n\n\ndef _scale_to_float(s: torch.Tensor) -> torch.Tensor:\n    \"\"\"A block scale as fp32: E8M0 (float8_e8m0fnu or u8) decoded, fp32 as is.\"\"\"\n    return s if s.dtype == torch.float32 else e8m0_to_float(s)\n\n\ndef _expand_scale(s: torch.Tensor, shape: torch.Size, block: tuple[int, int]) -> torch.Tensor:\n    \"\"\"Block scales [..., ceil(R/br), ceil(C/bc)] as fp32 [..., R, C], the partial last blocks cropped.\"\"\"\n    (br, bc), (r, c) = block, shape[-2:]\n    if s.shape != (*shape[:-2], -(-r // br), -(-c // bc)):\n        raise ValueError(f\"scale shape {tuple(s.shape)} does not match {tuple(shape)} in blocks of {block}\")\n    s = _scale_to_float(s)\n    return s.repeat_interleave(br, dim=-2).repeat_interleave(bc, dim=-1)[..., :r, :c]\n\n\ndef _dequant_fp8_float(w: torch.Tensor, scale: torch.Tensor, block: tuple[int, int] = (32, 32)) -> torch.Tensor:\n    v = e4m3_to_float(w)\n    return v * _expand_scale(scale, v.shape, block)\n\n\ndef _dequant_fp4_float(w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:\n    v = unpack_fp4(w)\n    return v * _expand_scale(scale.unsqueeze(-2), v.unsqueeze(-2).shape, (1, 32)).squeeze(-2)\n\n\ndef dequant_fp8(w: torch.Tensor, scale: torch.Tensor, block: tuple[int, int] = (32, 32)) -> torch.Tensor:\n    \"\"\"w [..., R, C] E4M3 times its E8M0 scale per block [..., ceil(R/br), ceil(C/bc)] -> bf16, exact.\"\"\"\n    return _dequant_fp8_float(w, scale, block).bfloat16()\n\n\ndef dequant_fp4(w: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:\n    \"\"\"w [..., R, C/2] packed E2M1 times its E8M0 scale per 32 along C [..., R, ceil(C/32)] -> bf16 [..., R, C].\n\n    Exact, like dequant_fp8.\n    \"\"\"\n    return _dequant_fp4_float(w, scale).bfloat16()\n"
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_2",
+      "content": "# SPDX-License-Identifier: Apache-2.0\nimport numpy as np\nimport pytest\nimport torch\n\nfrom ttiom.ref import quant\n\nfrom . import numpy_ref as ref\nfrom .deepseek_src import fp4_table\n\nALL_BYTES = torch.arange(256, dtype=torch.uint8)\n\n\n@pytest.mark.needs(\"TTIOM_CHECKPOINT_DIR\")\ndef test_fp4_table_is_convert_py_table():\n    assert quant.FP4_TABLE.dtype == torch.float32\n    assert quant.FP4_TABLE.tolist() == fp4_table()\n\n\n@pytest.mark.needs(\"TTIOM_CHECKPOINT_DIR\")\ndef test_unpack_fp4_decodes_every_byte_through_the_table_low_nibble_first():\n    table = fp4_table()\n    expected = [v for byte in range(256) for v in (table[byte & 0xF], table[byte >> 4])]\n\n    got = quant.unpack_fp4(ALL_BYTES.view(2, 128))\n\n    assert got.dtype == torch.float32\n    assert got.shape == (2, 256)\n    assert got.flatten().tolist() == expected\n\n\ndef test_pack_fp4_puts_the_first_code_in_the_low_nibble_for_every_byte():\n    codes = torch.stack([ALL_BYTES & 0xF, ALL_BYTES >> 4], dim=-1).view(2, 256)\n\n    packed = quant.pack_fp4(codes)\n\n    assert packed.dtype == torch.uint8\n    assert torch.equal(packed.flatten(), ALL_BYTES)\n\n\ndef test_pack_fp4_rejects_codes_that_are_not_nibbles():\n    with pytest.raises(ValueError):\n        quant.pack_fp4(torch.tensor([3, 16], dtype=torch.uint8))\n    with pytest.raises(TypeError):\n        quant.pack_fp4(torch.tensor([3, 1], dtype=torch.int32))\n\n\ndef test_unpack_fp4_reads_int8_u8_and_float4_x2_alike():\n    expected = quant.unpack_fp4(ALL_BYTES)\n\n    assert torch.equal(quant.unpack_fp4(ALL_BYTES.view(torch.int8)), expected)\n    assert torch.equal(quant.unpack_fp4(ALL_BYTES.view(torch.float4_e2m1fn_x2)), expected)\n\n\ndef test_e8m0_to_float_maps_exponent_bytes_to_powers_of_two():\n    got = quant.e8m0_to_float(torch.tensor([0, 127, 255], dtype=torch.uint8))\n\n    assert got.dtype == torch.float32\n    assert got[0].item() == 2.0**-127\n    assert got[1].item() == 1.0\n    assert got[2].isnan()\n\n\ndef test_e8m0_to_float_decodes_every_byte_as_ml_dtypes_does():\n    expected = ref.e8m0(ALL_BYTES.numpy())\n\n    for x in (ALL_BYTES, ALL_BYTES.view(torch.float8_e8m0fnu)):\n        np.testing.assert_array_equal(quant.e8m0_to_float(x).double().numpy(), expected)\n\n\ndef test_e4m3_to_float_decodes_every_byte_as_ml_dtypes_does():\n    expected = ref.e4m3(ALL_BYTES.numpy())\n\n    for x in (ALL_BYTES, ALL_BYTES.view(torch.int8), ALL_BYTES.view(torch.float8_e4m3fn)):\n        got = quant.e4m3_to_float(x)\n        assert got.dtype == torch.float32\n        np.testing.assert_array_equal(got.double().numpy(), expected)\n        assert torch.equal(got.signbit(), torch.from_numpy(np.signbit(expected)))\n\n\ndef test_decoders_reject_other_dtypes():\n    with pytest.raises(TypeError):\n        quant.e8m0_to_float(torch.ones(2))\n    with pytest.raises(TypeError):\n        quant.e4m3_to_float(torch.ones(2, dtype=torch.bfloat16))\n    with pytest.raises(TypeError):\n        quant.unpack_fp4(torch.ones(2, dtype=torch.int32))\n\n\ndef _finite_e4m3_bytes(gen: np.random.Generator, shape) -> np.ndarray:\n    codes = gen.integers(0, 256, size=shape, dtype=np.uint8)\n    return np.where((codes & 0x7F) == 0x7F, codes & 0xFE, codes).astype(np.uint8)  # no NaN codes\n\n\ndef _exponents(gen: np.random.Generator, shape) -> np.ndarray:\n    return gen.integers(107, 148, size=shape, dtype=np.uint8)\n\n\ndef _expected_blocks(values: np.ndarray, exponents: np.ndarray, br: int, bc: int) -> np.ndarray:\n    \"\"\"values[..., i, j] * 2^(e[..., i // br, j // bc] - 127) in float64.\"\"\"\n    rows = np.arange(values.shape[-2])[:, None] // br\n    cols = np.arange(values.shape[-1])[None, :] // bc\n    return values * np.exp2(exponents[..., rows, cols].astype(np.float64) - 127)\n\n\n@pytest.mark.parametrize(\n    (\"shape\", \"block\"),\n    [((70, 100), (32, 32)), ((2, 64, 96), (32, 32)), ((5, 100), (1, 32)), ((3, 4, 64), (1, 32))],\n)\ndef test_dequant_fp8_is_code_times_block_scale_exactly_in_bf16(shape, block):\n    gen = np.random.default_rng(1)\n    br, bc = block\n    codes = _finite_e4m3_bytes(gen, shape)\n    exps = _exponents(gen, (*shape[:-2], -(-shape[-2] // br), -(-shape[-1] // bc)))\n    expected = _expected_blocks(ref.e4m3(codes), exps, br, bc)\n\n    w, s = torch.from_numpy(codes), torch.from_numpy(exps)\n    for w_in, s_in in ((w, s), (w.view(torch.float8_e4m3fn), s.view(torch.float8_e8m0fnu))):\n        got = quant.dequant_fp8(w_in, s_in, block)\n        assert got.dtype == torch.bfloat16\n        assert got.shape == shape\n        np.testing.assert_array_equal(got.double().numpy(), expected)\n\n\n@pytest.mark.parametrize(\"shape\", [(6, 96), (3, 80), (2, 4, 64)])\ndef test_dequant_fp4_is_code_times_per_32_scale_exactly_in_bf16(shape):\n    gen = np.random.default_rng(2)\n    packed = gen.integers(0, 256, size=(*shape[:-1], shape[-1] // 2), dtype=np.uint8)\n    exps = _exponents(gen, (*shape[:-1], -(-shape[-1] // 32)))\n    nibbles = np.stack([packed & 0xF, packed >> 4], axis=-1).reshape(shape)\n    expected = ref.e2m1(nibbles) * np.exp2(exps[..., np.arange(shape[-1]) // 32].astype(np.float64) - 127)\n\n    w, s = torch.from_numpy(packed), torch.from_numpy(exps)\n    for w_in, s_in in ((w.view(torch.int8), s), (w.view(torch.float4_e2m1fn_x2), s.view(torch.float8_e8m0fnu))):\n        got = quant.dequant_fp4(w_in, s_in)\n        assert got.dtype == torch.bfloat16\n        assert got.shape == shape\n        np.testing.assert_array_equal(got.double().numpy(), expected)\n\n\ndef test_dequant_rejects_a_scale_of_the_wrong_shape():\n    with pytest.raises(ValueError):\n        quant.dequant_fp8(torch.zeros(64, 64, dtype=torch.uint8), torch.zeros(2, 3, dtype=torch.uint8))\n    with pytest.raises(ValueError):\n        quant.dequant_fp4(torch.zeros(4, 32, dtype=torch.int8), torch.zeros(4, 1, dtype=torch.uint8))\n"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "dequant_fp4 unpacks the bytes to fp32 [..., R, C] with unpack_fp4, then multiplies by _expand_scale(scale.unsqueeze(-2), ..., (1, 32)). _expand_scale checks that the scale has ceil(C / 32) columns, repeat_interleaves each scale 32 times and crops to [..., :r, :c]. So a partial last block is handled: C = 80 needs 3 scales, the third covering columns 64-79 only.\n\nTests: test_dequant_fp4_is_code_times_per_32_scale_exactly_in_bf16 is parametrized with (6, 96), (3, 80) and (2, 4, 64). (3, 80) is exactly the partial case, and the expected values come from numpy with exps[..., arange(80) // 32], an independent formula. test_dequant_rejects_a_scale_of_the_wrong_shape covers a wrong scale count.\n\nOne thing I noticed while reading: C itself must be even, because two codes share a byte. dequant_fp4 takes packed bytes, so an odd C cannot occur there, but pack_fp4 takes codes [..., K] and calls unflatten(-1, (-1, 2)) without checking K. The nibble and dtype checks raise ValueError and TypeError with clear messages; an odd K probably gives a raw torch error. Let me check rather than guess.",
+      "tool_calls": [
+        {
+          "id": "call_3",
+          "type": "function",
+          "function": {
+            "name": "run_command",
+            "arguments": "{\"command\": \"uv run --project python --frozen python -c \\\"import torch; from ttiom.ref import quant; print(quant.pack_fp4(torch.zeros(3, 5, dtype=torch.uint8)))\\\"\", \"timeout\": 120}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_3",
+      "content": "Traceback (most recent call last):\n  File \"<string>\", line 1, in <module>\n  File \"/tmp/ttiom-cs2/ttiom/python/src/ttiom/ref/quant.py\", line 35, in pack_fp4\n    pairs = codes.unflatten(-1, (-1, 2))\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/tmp/ttiom-cs2/venv/lib/python3.12/site-packages/torch/_tensor.py\", line 1368, in unflatten\n    return super().unflatten(dim, sizes)\n           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nRuntimeError: unflatten: Provided sizes [-1, 2] don't multiply up to the size of dim 1 (5) in the input tensor\n[exit status 1]"
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "Confirmed: an odd K reaches unflatten and fails with torch's RuntimeError about sizes [-1, 2], which does not say what went wrong in FP4 terms. Answer the question first, then mention this as a possible fix and let the user decide.",
+      "content": "Yes, a partial last block is handled. `dequant_fp4` expands the per-32 scales with `_expand_scale`, which requires `ceil(C / 32)` scale columns, repeats each scale 32 times and crops the result to `C` columns, so the last scale covers only the columns that exist.\n\nIt is covered: `test_dequant_fp4_is_code_times_per_32_scale_exactly_in_bf16` runs shape `(3, 80)`, where the third scale covers columns 64-79, and compares with a numpy formula (`exps[..., arange(C) // 32]`). A wrong number of scales is rejected, see `test_dequant_rejects_a_scale_of_the_wrong_shape`.\n\nOne gap nearby: `pack_fp4` doesn't check that the number of codes is even. With 5 codes per row it fails inside `unflatten` with `RuntimeError: unflatten: Provided sizes [-1, 2] don't multiply up to the size of dim 1 (5)`, unlike its dtype and nibble checks, which raise `TypeError` and `ValueError` with clear messages. I can add an explicit check and a test if you like."
+    },
+    {
+      "role": "user",
+      "content": "Yes, please. Make pack_fp4 raise a ValueError that names the length, like the nibble check, and add a test next to the other pack_fp4 tests. Run the quant tests and ruff afterwards."
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "The check belongs after the dtype check, so a wrong dtype still raises TypeError first, and before the nibble check, so it runs on the shape alone. The message should name the length: \"E2M1 codes pack in pairs; the last dim has 5\". The test goes after test_pack_fp4_rejects_codes_that_are_not_nibbles and matches the message, so it fails if the error comes from torch instead.",
+      "tool_calls": [
+        {
+          "id": "call_4",
+          "type": "function",
+          "function": {
+            "name": "apply_patch",
+            "arguments": "{\"patch\": \"diff --git a/python/src/ttiom/ref/quant.py b/python/src/ttiom/ref/quant.py\\nindex e2bac20..c252a8a 100644\\n--- a/python/src/ttiom/ref/quant.py\\n+++ b/python/src/ttiom/ref/quant.py\\n@@ -30,6 +30,8 @@ def pack_fp4(codes: torch.Tensor) -> torch.Tensor:\\n     \\\"\\\"\\\"u8 E2M1 codes [..., K] -> u8 [..., K/2], the inverse of unpack_fp4: low nibble first.\\\"\\\"\\\"\\n     if codes.dtype != torch.uint8:\\n         raise TypeError(f\\\"expected uint8 codes, got {codes.dtype}\\\")\\n+    if codes.shape[-1] % 2:\\n+        raise ValueError(f\\\"E2M1 codes pack in pairs; the last dim has {codes.shape[-1]}\\\")\\n     if (codes > 0x0F).any():\\n         raise ValueError(\\\"E2M1 codes must be below 16\\\")\\n     pairs = codes.unflatten(-1, (-1, 2))\\ndiff --git a/python/tests/ref/test_quant.py b/python/tests/ref/test_quant.py\\nindex 2fc4031..6cb4845 100644\\n--- a/python/tests/ref/test_quant.py\\n+++ b/python/tests/ref/test_quant.py\\n@@ -45,6 +45,11 @@ def test_pack_fp4_rejects_codes_that_are_not_nibbles():\\n         quant.pack_fp4(torch.tensor([3, 1], dtype=torch.int32))\\n \\n \\n+def test_pack_fp4_rejects_an_odd_number_of_codes():\\n+    with pytest.raises(ValueError, match=\\\"the last dim has 5\\\"):\\n+        quant.pack_fp4(torch.zeros(3, 5, dtype=torch.uint8))\\n+\\n+\\n def test_unpack_fp4_reads_int8_u8_and_float4_x2_alike():\\n     expected = quant.unpack_fp4(ALL_BYTES)\\n \\n\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_4",
+      "content": "Applied cleanly.\n python/src/ttiom/ref/quant.py  |    2 ++\n python/tests/ref/test_quant.py |    5 +++++\n 2 files changed, 7 insertions(+)"
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "The patch applied. Now the quant tests and ruff on the two files, as the user asked.",
+      "tool_calls": [
+        {
+          "id": "call_5",
+          "type": "function",
+          "function": {
+            "name": "run_command",
+            "arguments": "{\"command\": \"uv run --project python --frozen pytest python/tests/ref/test_quant.py -v && uv run --project python --frozen ruff check python/src/ttiom/ref/quant.py python/tests/ref/test_quant.py\", \"timeout\": 600}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_5",
+      "content": "============================= test session starts ==============================\nplatform linux -- Python 3.12.12, pytest-9.2.0, pluggy-1.7.0 -- /tmp/ttiom-cs2/venv/bin/python\ncachedir: .pytest_cache\nrootdir: /tmp/ttiom-cs2/ttiom\nconfigfile: pytest.ini\nplugins: anyio-4.16.0\ncollecting ... collected 18 items\n\npython/tests/ref/test_quant.py::test_fp4_table_is_convert_py_table PASSED [  5%]\npython/tests/ref/test_quant.py::test_unpack_fp4_decodes_every_byte_through_the_table_low_nibble_first PASSED [ 11%]\npython/tests/ref/test_quant.py::test_pack_fp4_puts_the_first_code_in_the_low_nibble_for_every_byte PASSED [ 16%]\npython/tests/ref/test_quant.py::test_pack_fp4_rejects_codes_that_are_not_nibbles PASSED [ 22%]\npython/tests/ref/test_quant.py::test_pack_fp4_rejects_an_odd_number_of_codes PASSED [ 27%]\npython/tests/ref/test_quant.py::test_unpack_fp4_reads_int8_u8_and_float4_x2_alike PASSED [ 33%]\npython/tests/ref/test_quant.py::test_e8m0_to_float_maps_exponent_bytes_to_powers_of_two PASSED [ 38%]\npython/tests/ref/test_quant.py::test_e8m0_to_float_decodes_every_byte_as_ml_dtypes_does PASSED [ 44%]\npython/tests/ref/test_quant.py::test_e4m3_to_float_decodes_every_byte_as_ml_dtypes_does PASSED [ 50%]\npython/tests/ref/test_quant.py::test_decoders_reject_other_dtypes PASSED [ 55%]\npython/tests/ref/test_quant.py::test_dequant_fp8_is_code_times_block_scale_exactly_in_bf16[shape0-block0] PASSED [ 61%]\npython/tests/ref/test_quant.py::test_dequant_fp8_is_code_times_block_scale_exactly_in_bf16[shape1-block1] PASSED [ 66%]\npython/tests/ref/test_quant.py::test_dequant_fp8_is_code_times_block_scale_exactly_in_bf16[shape2-block2] PASSED [ 72%]\npython/tests/ref/test_quant.py::test_dequant_fp8_is_code_times_block_scale_exactly_in_bf16[shape3-block3] PASSED [ 77%]\npython/tests/ref/test_quant.py::test_dequant_fp4_is_code_times_per_32_scale_exactly_in_bf16[shape0] PASSED [ 83%]\npython/tests/ref/test_quant.py::test_dequant_fp4_is_code_times_per_32_scale_exactly_in_bf16[shape1] PASSED [ 88%]\npython/tests/ref/test_quant.py::test_dequant_fp4_is_code_times_per_32_scale_exactly_in_bf16[shape2] PASSED [ 94%]\npython/tests/ref/test_quant.py::test_dequant_rejects_a_scale_of_the_wrong_shape PASSED [100%]\n\n============================== 18 passed in 0.03s ==============================\nAll checks passed!\n[exit status 0]"
+    },
+    {
+      "role": "assistant",
+      "reasoning_content": "18 tests pass (17 before plus the new one) and ruff is clean. Summarize.",
+      "content": "Done. `pack_fp4` now checks the last dimension after the dtype check and raises `ValueError(\"E2M1 codes pack in pairs; the last dim has 5\")` for an odd count. The new test `test_pack_fp4_rejects_an_odd_number_of_codes` sits next to the other `pack_fp4` tests and matches the message, so it would fail on torch's own error. `test_quant.py` passes (18 tests) and ruff is clean on both files. Nothing is committed."
+    },
+    {
+      "role": "user",
+      "content": "Thanks. Now the other direction. rounding.fp4_e8m0 is REF's FP4 activation rounding, and I'd like a round-trip test: round x, pack the codes with pack_fp4, unpack and dequantize them with quant.py, and get y back exactly. Before writing it, read rounding.py and test_rounding.py and check that the code and scale layouts actually line up with what quant.py expects."
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "For the round trip I need rounding.py's output contract: the shape and dtype of code (one nibble per byte, or already packed?), how the sign is encoded, and whether scale is fp32 or E8M0 bytes, because dequant_fp4 wants E8M0 scales [..., R, ceil(C/32)]. test_rounding.py shows how the existing tests build inputs (the edge-case blocks from cases()) that the round trip could reuse. I also want to know whether anything in REF already packs rounding codes with pack_fp4: a grep over python/ answers that. All three are independent.",
+      "tool_calls": [
+        {
+          "id": "call_6",
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "arguments": "{\"path\": \"python/src/ttiom/ref/rounding.py\"}"
+          }
+        },
+        {
+          "id": "call_7",
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "arguments": "{\"path\": \"python/tests/ref/test_rounding.py\"}"
+          }
+        },
+        {
+          "id": "call_8",
+          "type": "function",
+          "function": {
+            "name": "run_command",
+            "arguments": "{\"command\": \"git grep -n -e pack_fp4 -e unpack_fp4 -- python\", \"timeout\": 60}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_6",
+      "content": "# SPDX-License-Identifier: Apache-2.0\n# Port of DeepSeek-V4.1-Flash-1017 inference/kernel.py, MIT,\n#   sha256 1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455.\n# Adapts TileKernels tile_kernels/torch/cast.py (c1cf914a82e6901c679445f872051ce44ac2cc63), MIT.\n# See THIRD_PARTY_NOTICES.md.\n\"\"\"The official activation rounding of kernel.py's act_quant and fp4_act_quant, in IEEE fp32.\n\nEach function takes bf16 x [..., N] and returns (y, scale, code): the rounded values y = code * scale in bf16\n(exact), the fp32 scale per block [..., N / block], and the u8 code [..., N] (E4M3 byte, or E2M1 nibble in the\nlow 4 bits). This is the definition that 002-ENGINE/ROUNDING matches bit for bit. NaN and Inf inputs are undefined.\n\"\"\"\n\nimport torch\n\n# kernel.py's Python float constants become fp32 in tilelang.\n_INV448 = torch.tensor(1 / 448, dtype=torch.float32)\n_INV6 = torch.tensor(1 / 6, dtype=torch.float32)\n_FLOOR_FP8_E8M0 = torch.tensor(1e-4, dtype=torch.float32)\n_FLOOR_FP4_E8M0 = torch.tensor(6 * 2**-126, dtype=torch.float32)\n_FLOOR_FP4_E4M3 = torch.tensor(6 * 2**-9, dtype=torch.float32)\n_SIX = torch.tensor(6.0, dtype=torch.float32)\n_E4M3_MAX = 448.0\n_E2M1_MAX = 6.0\n# E2M1 code -> value; code 8 is -0 (convert.py's table has +0 there), so y keeps the sign of zero.\n_E2M1_VALUES = torch.tensor(\n    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0], dtype=torch.float32\n)\n\n\ndef _blocks(x: torch.Tensor, block: int) -> torch.Tensor:\n    \"\"\"bf16 [..., N] -> fp32 [..., N / block, block].\"\"\"\n    if x.dtype != torch.bfloat16:\n        raise TypeError(f\"expected a bfloat16 input, got {x.dtype}\")\n    if x.shape[-1] % block != 0:\n        raise ValueError(f\"last dimension {x.shape[-1]} is not a multiple of the block {block}\")\n    return x.float().unflatten(-1, (-1, block))\n\n\ndef _amax(xb: torch.Tensor, floor: torch.Tensor) -> torch.Tensor:\n    return torch.maximum(xb.abs().amax(dim=-1), floor)\n\n\ndef _pow2_ceil(p: torch.Tensor) -> torch.Tensor:\n    \"\"\"fast_pow2(fast_log2_ceil(p)) of kernel.py L22-33 on fp32 bits: a subnormal p gives 2^-126.\"\"\"\n    bits = p.view(torch.int32)\n    k = ((bits >> 23) & 0xFF) - 127 + ((bits & 0x7FFFFF) != 0).int()\n    return ((k + 127) << 23).view(torch.float32)\n\n\ndef _e4m3_codes(q: torch.Tensor) -> torch.Tensor:\n    \"\"\"E4M3 bytes of clamped fp32 q, rounded to nearest even with the sign of zero kept (TileKernels cast.py\n    L268-270). The clamp keeps torch's cast away from overflow, whose result has changed across versions.\"\"\"\n    return q.clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn).view(torch.uint8)\n\n\ndef _e2m1_codes(q: torch.Tensor) -> torch.Tensor:\n    \"\"\"E2M1 nibbles of fp32 q, round to nearest even, sign bit 8 (TileKernels cast.py L316-325\n    convert_to_e2m1_bits, which also clamps at 6).\"\"\"\n    # Assumption (unverifiable without CUDA): tilelang's FP4 cast rounds to nearest even. TileKernels' tests\n    # match their tilelang FP4 casts bit for bit against this function.\n    magnitude = torch.nan_to_num(q.abs(), nan=_E2M1_MAX, posinf=_E2M1_MAX).clamp(max=_E2M1_MAX)\n    code = torch.where(\n        magnitude < 2,\n        (magnitude * 2).round(),\n        torch.where(magnitude < 4, magnitude.round() + 2, (magnitude * 0.5).round() + 4),\n    ).to(torch.uint8)\n    return code | (torch.signbit(q).to(torch.uint8) * 8)\n\n\ndef _quotient(xb: torch.Tensor, s: torch.Tensor) -> torch.Tensor:\n    # Assumption (unverifiable without CUDA): x / s is IEEE fp32 division. Exact for power-of-two scales.\n    return xb / s.unsqueeze(-1)\n\n\ndef _result(xshape: torch.Size, values: torch.Tensor, s: torch.Tensor, code: torch.Tensor):\n    y = (values * s.unsqueeze(-1)).bfloat16()  # exact: a code times its scale fits bf16\n    return y.reshape(xshape), s, code.reshape(xshape)\n\n\ndef fp8_e8m0(x: torch.Tensor, block: int = 32) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:\n    \"\"\"act_quant with scale_fmt (kernel.py L40-124): amax >= 1e-4, s = 2^ceil(log2(amax * fp32(1/448))),\n    code = E4M3(clamp(x / s, +-448)).\"\"\"\n    xb = _blocks(x, block)\n    s = _pow2_ceil(_amax(xb, _FLOOR_FP8_E8M0) * _INV448)\n    code = _e4m3_codes(_quotient(xb, s))\n    return _result(x.shape, code.view(torch.float8_e4m3fn).float(), s, code)\n\n\ndef fp4_e8m0(x: torch.Tensor, block: int = 32) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:\n    \"\"\"fp4_act_quant with E8M0 scales (kernel.py L127-204): amax >= 6 * 2^-126,\n    s = 2^ceil(log2(amax * fp32(1/6))), code = E2M1(clamp(x / s, +-6)).\"\"\"\n    xb = _blocks(x, block)\n    s = _pow2_ceil(_amax(xb, _FLOOR_FP4_E8M0) * _INV6)\n    code = _e2m1_codes(_quotient(xb, s))\n    return _result(x.shape, _E2M1_VALUES[code.long()], s, code)\n\n\ndef fp4_e4m3(x: torch.Tensor, block: int = 16) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:\n    \"\"\"fp4_act_quant with E4M3 scales (kernel.py L127-204): amax >= 6 * 2^-9, s = E4M3(amax / 6),\n    code = E2M1(clamp(x / s, +-6)).\"\"\"\n    xb = _blocks(x, block)\n    # Assumption (unverifiable without CUDA): the E4M3 conversion of the scale saturates at 448, as CUDA's\n    # __nv_fp8_e4m3 does (satfinite). TileKernels' tests state that tilelang's FP8 cast saturates.\n    s = _e4m3_codes(_amax(xb, _FLOOR_FP4_E4M3) / _SIX).view(torch.float8_e4m3fn).float()\n    code = _e2m1_codes(_quotient(xb, s))\n    return _result(x.shape, _E2M1_VALUES[code.long()], s, code)\n\n\n# rounding.cases: the edge cases of the Issue's acceptance.md, then random values. No source builds such cases.\n_BLOCK = {\"fp8_e8m0\": 32, \"fp4_e8m0\": 32, \"fp4_e4m3\": 16}\n_ROW = 512\n_E4M3_GRID = torch.arange(0x7F, dtype=torch.uint8).view(torch.float8_e4m3fn).float()  # 0 ... 448, ascending\n_E2M1_GRID = _E2M1_VALUES[:8]\n_BF16_MAX = torch.finfo(torch.bfloat16).max\n\n\ndef _midpoints(grid: torch.Tensor) -> torch.Tensor:\n    return (grid[:-1] + grid[1:]) / 2\n\n\ndef _signed(v: torch.Tensor) -> torch.Tensor:\n    return torch.cat([v, -v])\n\n\ndef _ulp_neighbours(v: torch.Tensor) -> torch.Tensor:\n    \"\"\"The bf16 values one ulp below and one ulp above the positive bf16 values v.\"\"\"\n    bits = v.bfloat16().view(torch.int16)\n    return torch.cat([(bits - 1).view(torch.bfloat16), (bits + 1).view(torch.bfloat16)]).float()\n\n\ndef _amax_blocks(amax: torch.Tensor, block: int) -> torch.Tensor:\n    \"\"\"One block per amax value a: +-a (alternating), then a times fixed fractions in [-1, 1], in bf16.\"\"\"\n    a = amax.float().unsqueeze(-1)\n    sign = 1 - 2 * (torch.arange(len(amax)) % 2).unsqueeze(-1)\n    fill = (a * torch.linspace(-1, 1, block - 1)).bfloat16().float()  # |fill| <= a\n    return torch.cat([a * sign, fill], dim=-1)\n\n\ndef _value_blocks(amax: float, values: torch.Tensor, block: int) -> torch.Tensor:\n    \"\"\"Blocks of amax followed by block - 1 of the values each (|values| < amax), zero-padded.\"\"\"\n    n = -(-len(values) // (block - 1))\n    padded = torch.zeros(n * (block - 1))\n    padded[: len(values)] = values\n    return torch.cat([torch.full((n, 1), amax), padded.view(n, block - 1)], dim=-1)\n\n\ndef _edge_blocks(name: str) -> torch.Tensor:\n    \"\"\"fp32 [blocks, block] of exact bf16 values.\"\"\"\n    block = _BLOCK[name]\n    blocks = [torch.zeros(1, block), torch.full((1, block), -0.0)]\n    pow2 = torch.exp2\n    if name == \"fp8_e8m0\":\n        # amax * fp32(1/448) is exactly 2^k for amax = 448 * 2^k; amax >= 1e-4 from k = -22.\n        products = 448 * pow2(torch.arange(-22.0, 120.0))\n        # fp32(1e-4) is not a bf16 value: its bf16 neighbours 0x38D1 (below) and 0x38D2 (above) stand for it.\n        floor = torch.tensor([0x38D1, 0x38D2], dtype=torch.int16).view(torch.bfloat16).float()\n        below = torch.tensor([2**-20, 3 * 2**-130, 2**-133])\n        for s in (1.0, 2.0**-20, 2.0**60):  # E4M3 ties at s * midpoint, both directions, both signs\n            blocks.append(_value_blocks(448 * s, _signed(_midpoints(_E4M3_GRID)) * s, block))\n        # s = 1: E4M3 subnormal results, and negative values that round to -0.\n        small = torch.cat([_signed(torch.arange(1.0, 17.0) * 2**-10), torch.tensor([-(2**-11), -(2**-12), -(2**-20)])])\n        blocks.append(_value_blocks(448.0, small, block))\n        others = torch.cat([floor, below])\n    elif name == \"fp4_e8m0\":\n        products = 6 * pow2(torch.arange(-126.0, 126.0))  # amax * fp32(1/6) = 2^k; 6 * 2^-126 is the floor\n        for s in (1.0, 2.0**-100, 2.0**100):  # E2M1 ties\n            blocks.append(_value_blocks(6 * s, _signed(_midpoints(_E2M1_GRID)) * s, block))\n        blocks.append(_value_blocks(6.0, torch.tensor([-0.1, -0.25, -(2**-20)]), block))  # negative to -0\n        others = torch.tensor([6 * 2**-126, 3 * 2**-126, 2**-130, 2**-133])  # the floor and below it\n    else:\n        products = 6 * pow2(torch.arange(-9.0, 9.0))  # amax / 6 = 2^k up to 256; 6 * 2^-9 is the floor\n        # E2M1 ties at s * midpoint, for power-of-two and other E4M3 scales s = amax / 6.\n        for s in (1.0, 1.125, 0.8125, 104.0):\n            blocks.append(_value_blocks(6 * s, _signed(_midpoints(_E2M1_GRID)) * s, block))\n        blocks.append(_value_blocks(6.0, torch.tensor([-0.1, -0.25]), block))  # negative to -0\n        others = torch.cat(\n            [\n                torch.tensor([6 * 2**-9, 3 * 2**-9, 2**-20, 2**-133]),  # the floor and below it\n                torch.tensor([2688.0, 2704.0, 4096.0, 1e4, 1e20, _BF16_MAX]),  # amax / 6 >= 448: the scale saturates\n                6 * _midpoints(_E4M3_GRID)[1:],  # amax / 6 on an E4M3 tie, from 1.5 * 2^-9 up\n            ]\n        )\n    amax = torch.cat([products, _ulp_neighbours(products), others]).bfloat16()\n    return torch.cat([_amax_blocks(amax, block), *blocks]).bfloat16().float()\n\n\ndef cases(name: str, n_random: int, seed: int = 0) -> torch.Tensor:\n    \"\"\"bf16 [rows, 512] inputs for the rounding function name: the edge-case blocks first (whole blocks of its\n    size, the last edge row padded with zeros), then n_random random values with random sign and magnitude\n    log-uniform in [2^-40, 2^40].\"\"\"\n    if name not in _BLOCK:\n        raise ValueError(f\"unknown rounding function {name!r}; known: {', '.join(_BLOCK)}\")\n    if n_random < 0 or n_random % _ROW != 0:\n        raise ValueError(f\"n_random must be a non-negative multiple of {_ROW}, got {n_random}\")\n    edge = _edge_blocks(name).flatten()\n    edge = torch.cat([edge, torch.zeros(-len(edge) % _ROW)])\n    gen = torch.Generator().manual_seed(seed)\n    sign = torch.randint(0, 2, (n_random,), generator=gen, dtype=torch.float64) * 2 - 1\n    magnitude = torch.exp2(torch.rand(n_random, generator=gen, dtype=torch.float64) * 80 - 40)\n    return torch.cat([edge.bfloat16(), (sign * magnitude).bfloat16()]).view(-1, _ROW).contiguous()\n"
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_7",
+      "content": "# SPDX-License-Identifier: Apache-2.0\nimport numpy as np\nimport pytest\nimport torch\n\nfrom ttiom.ref import rounding\n\nfrom . import numpy_ref as ref\n\nFUNCTIONS = {\"fp8_e8m0\": 32, \"fp4_e8m0\": 32, \"fp4_e4m3\": 16}\n\n\ndef _run(name: str, x: torch.Tensor):\n    \"\"\"(y, scale, code) of rounding.<name> and of the reference, as numpy arrays of bits.\"\"\"\n    y, scale, code = getattr(rounding, name)(x)\n    assert (y.dtype, scale.dtype, code.dtype) == (torch.bfloat16, torch.float32, torch.uint8)\n    assert y.shape == code.shape == x.shape\n    assert scale.shape == (*x.shape[:-1], x.shape[-1] // FUNCTIONS[name])\n    ry, rscale, rcode = getattr(ref, name)(x.float().numpy())\n    got = (y.view(torch.int16).numpy(), scale.numpy().view(np.uint32), code.numpy())\n    expected = (ry.view(np.int16), rscale.view(np.uint32), rcode)\n    return got, expected\n\n\ndef assert_matches_reference(name: str, x: torch.Tensor):\n    \"\"\"Values (sign of zero included), scales and codes all match bit for bit.\"\"\"\n    got, expected = _run(name, x)\n    for part, g, e in zip((\"y\", \"scale\", \"code\"), got, expected, strict=True):\n        bad = np.flatnonzero(g != e)\n        assert bad.size == 0, f\"{name}: {bad.size} {part} differ, first at flat index {bad[:5]}\"\n\n\ndef _block(block: int, *values: float) -> torch.Tensor:\n    \"\"\"One block of bf16: the given values, then zeros.\"\"\"\n    x = torch.zeros(block, dtype=torch.bfloat16)\n    x[: len(values)] = torch.tensor(values, dtype=torch.float32)\n    return x\n\n\n# Worked by hand from kernel.py's formulas: (function, block values, scale, code of the first value, its y).\nHAND = [\n    # amax 448: p = 448 * fp32(1/448) = 1 exactly, so s = 1; 448 is E4M3 0x7E.\n    (\"fp8_e8m0\", (448.0,), 1.0, 0x7E, 448.0),\n    # s = 1; 1.5 * 2^-9 lies halfway between the E4M3 subnormals 1 * 2^-9 and 2 * 2^-9: even mantissa 2.\n    (\"fp8_e8m0\", (1.5 * 2**-9, 448.0), 1.0, 0x02, 2**-8),\n    # amax 6: p = 6 * fp32(1/6) = 1, s = 1; 2.5 lies halfway between E2M1 2 (code 4) and 3 (code 5): even code 4.\n    (\"fp4_e8m0\", (2.5, 6.0), 1.0, 0x4, 2.0),\n    # amax 6.375: amax / 6 = 1.0625 lies halfway between E4M3 1 and 1.125: even, s = 1; 6.375 clamps to 6 (code 7).\n    (\"fp4_e4m3\", (6.375,), 1.0, 0x7, 6.0),\n    # A negative value that rounds to zero keeps its sign in the code: amax 448, s = 1, -2^-11 -> E4M3 -0 (0x80).\n    (\"fp8_e8m0\", (-(2**-11), 448.0), 1.0, 0x80, -0.0),\n    # All zeros: amax floors at 6 * 2^-9, s = E4M3(2^-9) = 2^-9; codes 0.\n    (\"fp4_e4m3\", (0.0,), 2**-9, 0x0, 0.0),\n]\n\n\n@pytest.mark.parametrize((\"name\", \"values\", \"scale\", \"code\", \"y\"), HAND)\ndef test_hand_worked_blocks(name, values, scale, code, y):\n    x = _block(FUNCTIONS[name], *values)\n    for impl in (rounding, ref):\n        gy, gscale, gcode = getattr(impl, name)(x if impl is rounding else x.float().numpy())\n        assert float(gscale[0]) == scale, impl.__name__\n        assert int(gcode[0]) == code, impl.__name__\n        assert float(gy[0]) == y and np.signbit(float(gy[0])) == np.signbit(y), impl.__name__\n\n\n@pytest.mark.parametrize(\"name\", FUNCTIONS)\ndef test_random_values_match_the_reference(name):\n    gen = torch.Generator().manual_seed(7)\n    magnitude = torch.exp2(torch.rand(64, 512, generator=gen) * 40 - 20)\n    sign = torch.randint(0, 2, (64, 512), generator=gen) * 2 - 1\n    assert_matches_reference(name, (magnitude * sign).bfloat16())\n\n\n@pytest.mark.parametrize(\"name\", FUNCTIONS)\ndef test_leading_dims_and_block_size_are_kept(name):\n    x = torch.randn(2, 3, 128, generator=torch.Generator().manual_seed(3)).bfloat16()\n    y, scale, code = getattr(rounding, name)(x, 64)\n    assert y.shape == code.shape == (2, 3, 128)\n    assert scale.shape == (2, 3, 2)\n    ry, rscale, rcode = getattr(ref, name)(x.float().numpy(), 64)\n    np.testing.assert_array_equal(scale.numpy(), rscale)\n    np.testing.assert_array_equal(code.numpy(), rcode)\n\n\n@pytest.mark.parametrize(\"name\", FUNCTIONS)\ndef test_input_must_be_bf16(name):\n    with pytest.raises(TypeError):\n        getattr(rounding, name)(torch.zeros(4, 64))\n\n\n@pytest.mark.parametrize(\"name\", FUNCTIONS)\ndef test_last_dim_must_be_a_multiple_of_the_block(name):\n    with pytest.raises(ValueError):\n        getattr(rounding, name)(torch.zeros(4, FUNCTIONS[name] + 8, dtype=torch.bfloat16))\n\n\n@pytest.mark.parametrize(\"name\", FUNCTIONS)\ndef test_cases_with_2_to_the_22_random_values_match_the_reference(name):\n    x = rounding.cases(name, 2**22)\n    assert x.dtype == torch.bfloat16 and x.is_contiguous() and x.shape[1] == 512\n    assert_matches_reference(name, x)\n\n\n_E4M3_GRID = ref.e4m3(np.arange(0x7F))  # the 127 non-negative finite values, ascending\n_E2M1_GRID = ref.e2m1(np.arange(8))\n\n\ndef _at_midpoint(v: np.ndarray, grid: np.ndarray) -> np.ndarray:\n    \"\"\"|v| lies exactly halfway between two neighbours of the grid.\"\"\"\n    a = np.abs(v.astype(np.float64))\n    i = np.clip(np.searchsorted(grid, a), 1, len(grid) - 1)\n    return (a > grid[0]) & (a < grid[-1]) & (a == (grid[i - 1] + grid[i]) / 2)\n\n\ndef _is_pow2(p: np.ndarray) -> np.ndarray:\n    return (p.view(np.uint32) & 0x7FFFFF) == 0\n\n\ndef _bf16_neighbour(v: np.ndarray, step: int) -> np.ndarray:\n    \"\"\"The bf16 value one ulp away from the positive bf16 value v (as fp32).\"\"\"\n    bits = (v.view(np.uint32) >> 16).astype(np.int64) + step\n    return (bits.astype(np.uint32) << 16).view(np.float32)\n\n\n_INV = {\"fp8_e8m0\": np.float32(1 / 448), \"fp4_e8m0\": np.float32(1 / 6)}\n\n\ndef _product(name: str, amax: np.ndarray) -> np.ndarray:\n    return amax * _INV[name] if name in _INV else amax / np.float32(6)\n\n\ndef edge_kinds(name: str, x: torch.Tensor) -> dict[str, bool]:\n    \"\"\"Which edge-case kinds of acceptance.md occur in x, judged on the reference's intermediate values.\"\"\"\n    xs = x.float().numpy()\n    st = ref.steps(name, xs)\n    xb = xs.reshape(st.q.shape)\n    floor = ref.FLOOR[name]\n    unfloored = st.amax >= floor\n    zero = (xb == 0).all(axis=-1)\n    grid = _E4M3_GRID if name == \"fp8_e8m0\" else _E2M1_GRID\n    decoded = np.abs(st.code.astype(np.float64))\n    tie = _at_midpoint(st.q, grid)\n    codes = st.code.view(np.uint8)\n    negative_zero_code = 0x80 if name == \"fp8_e8m0\" else 0x8\n    kinds = {\n        \"all-zero block\": (zero & ~np.signbit(xb).any(axis=-1)).any(),\n        \"all -0 block\": (zero & np.signbit(xb).all(axis=-1)).any(),\n        \"power-of-two product\": (unfloored & _is_pow2(st.p)).any(),\n        \"amax one ulp above\": (unfloored & _is_pow2(_product(name, _bf16_neighbour(st.amax, -1)))).any(),\n        \"amax one ulp below\": (unfloored & _is_pow2(_product(name, _bf16_neighbour(st.amax, +1)))).any(),\n        \"amax below the floor\": ((st.amax > 0) & (st.amax < floor)).any(),\n        \"tie rounding up\": (tie & (decoded > np.abs(st.q))).any(),\n        \"tie rounding down\": (tie & (decoded < np.abs(st.q))).any(),\n        \"negative value to -0\": ((xb < 0) & (codes == negative_zero_code)).any(),\n    }\n    if name == \"fp8_e8m0\":\n        # fp32(1e-4) is not a bf16 value: its bf16 neighbours stand for it.\n        kinds[\"amax at the floor\"] = np.isin((0x38D1, 0x38D2), st.amax.view(np.uint32) >> 16).all()\n        kinds[\"E4M3 subnormal result\"] = (((codes & 0x78) == 0) & ((codes & 0x07) != 0)).any()\n    else:\n        kinds[\"amax at the floor\"] = (st.amax == floor).any()\n    if name == \"fp4_e4m3\":\n        kinds[\"scale saturates at 448\"] = (st.p >= 448).any()\n        kinds[\"amax / 6 on an E4M3 tie\"] = _at_midpoint(st.p, _E4M3_GRID).any()\n    return kinds\n\n\n@pytest.mark.parametrize(\"name\", FUNCTIONS)\ndef test_cases_cover_every_edge_kind(name):\n    kinds = edge_kinds(name, rounding.cases(name, 0))\n    assert [kind for kind, present in kinds.items() if not present] == []\n\n\n@pytest.mark.parametrize(\"name\", FUNCTIONS)\ndef test_edge_kinds_are_absent_from_blocks_of_ones(name):\n    # The predicates are not vacuous. Worked by hand: s = 2^-8 (fp8_e8m0), 2^-2 (fp4_e8m0) or E4M3(1/6) = 0.171875\n    # (fp4_e4m3), so x / s = 256, 4 or 5.82: no tie, no floor, no power-of-two product, no saturation.\n    kinds = edge_kinds(name, torch.ones(1, 512, dtype=torch.bfloat16))\n    assert [kind for kind, present in kinds.items() if present] == []\n\n\n@pytest.mark.parametrize(\"name\", FUNCTIONS)\ndef test_cases_put_edge_blocks_first_then_random_values(name):\n    edge_rows = rounding.cases(name, 0).shape[0]\n    x = rounding.cases(name, 3 * 512, seed=5)\n\n    assert x.shape == (edge_rows + 3, 512)\n    assert torch.equal(x[:edge_rows], rounding.cases(name, 0))\n    magnitude = x[edge_rows:].float().abs()\n    assert (magnitude >= 2.0**-40).all() and (magnitude <= 2.0**40).all()\n    assert (x[edge_rows:] < 0).any() and (x[edge_rows:] > 0).any()\n\n\ndef test_cases_are_reproducible_by_seed():\n    assert torch.equal(rounding.cases(\"fp8_e8m0\", 1024, seed=1), rounding.cases(\"fp8_e8m0\", 1024, seed=1))\n    assert not torch.equal(rounding.cases(\"fp8_e8m0\", 1024, seed=1), rounding.cases(\"fp8_e8m0\", 1024, seed=2))\n\n\ndef test_cases_reject_an_unknown_name_or_a_partial_row():\n    with pytest.raises(ValueError):\n        rounding.cases(\"fp8_e4m3\", 512)\n    with pytest.raises(ValueError):\n        rounding.cases(\"fp8_e8m0\", 100)\n"
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_8",
+      "content": "python/src/ttiom/ref/kernels.py:66:    return quant.pack_fp4(code).view(torch.float4_e2m1fn_x2), _scale_as(scale, scale_dtype)\npython/src/ttiom/ref/quant.py:22:def unpack_fp4(p: torch.Tensor) -> torch.Tensor:\npython/src/ttiom/ref/quant.py:29:def pack_fp4(codes: torch.Tensor) -> torch.Tensor:\npython/src/ttiom/ref/quant.py:30:    \"\"\"u8 E2M1 codes [..., K] -> u8 [..., K/2], the inverse of unpack_fp4: low nibble first.\"\"\"\npython/src/ttiom/ref/quant.py:71:    v = unpack_fp4(w)\npython/tests/ref/test_quant.py:21:def test_unpack_fp4_decodes_every_byte_through_the_table_low_nibble_first():\npython/tests/ref/test_quant.py:25:    got = quant.unpack_fp4(ALL_BYTES.view(2, 128))\npython/tests/ref/test_quant.py:32:def test_pack_fp4_puts_the_first_code_in_the_low_nibble_for_every_byte():\npython/tests/ref/test_quant.py:35:    packed = quant.pack_fp4(codes)\npython/tests/ref/test_quant.py:41:def test_pack_fp4_rejects_codes_that_are_not_nibbles():\npython/tests/ref/test_quant.py:43:        quant.pack_fp4(torch.tensor([3, 16], dtype=torch.uint8))\npython/tests/ref/test_quant.py:45:        quant.pack_fp4(torch.tensor([3, 1], dtype=torch.int32))\npython/tests/ref/test_quant.py:48:def test_pack_fp4_rejects_an_odd_number_of_codes():\npython/tests/ref/test_quant.py:50:        quant.pack_fp4(torch.zeros(3, 5, dtype=torch.uint8))\npython/tests/ref/test_quant.py:53:def test_unpack_fp4_reads_int8_u8_and_float4_x2_alike():\npython/tests/ref/test_quant.py:54:    expected = quant.unpack_fp4(ALL_BYTES)\npython/tests/ref/test_quant.py:56:    assert torch.equal(quant.unpack_fp4(ALL_BYTES.view(torch.int8)), expected)\npython/tests/ref/test_quant.py:57:    assert torch.equal(quant.unpack_fp4(ALL_BYTES.view(torch.float4_e2m1fn_x2)), expected)\npython/tests/ref/test_quant.py:92:        quant.unpack_fp4(torch.ones(2, dtype=torch.int32))\n[exit status 0]"
+    }
+  ]
+}

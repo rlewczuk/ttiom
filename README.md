@@ -60,7 +60,7 @@ Machine-specific paths are CMake cache options and environment variables of the 
 | Name | Holds | CMake type |
 |---|---|---|
 | `TTIOM_MODEL_DIR` | the Model Directory | PATH |
-| `TTIOM_DATA_DIR` | large fixtures and outputs; their owners make the subdirectories (`ref/`, `teacher/`, `traces/`) | PATH |
+| `TTIOM_DATA_DIR` | large fixtures and outputs; their owners make the subdirectories (`ref/`, `refdata/` (the golden data, write-once), `teacher/`, `traces/`) | PATH |
 | `TTIOM_LOCK_DIR` | `device.lock` and `ram.lock` (§ Shared machine) | PATH |
 | `TTIOM_DEVICE_RESET` | the device reset command | FILEPATH |
 | `TTIOM_CHECKPOINT_DIR` | the original checkpoint; development only | PATH |

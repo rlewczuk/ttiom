@@ -59,4 +59,4 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - `docs/DEBUGGING.md`: debugging, tracing and profiling tools for host and device, how to read their output, and the index of Tenstorrent skills.
 - `docs/TESTING_MANUAL.md`: the manual slow checks behind `scripts/fullcheck`.
 - `docs/REVIEW.md`: the project's review checklist.
-- `docs/REFDATA.md`: the golden data from DeepSeek's code on the RTX 5090: layout, provenance, reading, recapture, the sets.
+- `docs/REFDATA.md`: the golden data from DeepSeek's code on the RTX 5090: layout, provenance, reading, recapture, the sets, the golden-first testing policy and device bounds.

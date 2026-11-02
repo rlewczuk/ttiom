@@ -1,6 +1,6 @@
 # Golden reference data (refdata)
 
-`$TTIOM_DATA_DIR/refdata/` holds the inputs and outputs of DeepSeek's own inference code (`inference/kernel.py` and `model.py`) run on the RTX 5090. It anchors REF, the CPU reference `ttiom.ref`: REF's kernels and model are measured against it (the REF Epic's tier 2 of "identical").
+`$TTIOM_DATA_DIR/refdata/` holds the inputs and outputs of DeepSeek's own inference code (`inference/kernel.py` and `model.py`) run on the RTX 5090. It anchors REF, the CPU reference `ttiom.ref`: REF's kernels and model are measured against it (the REF Epic's tier 2 of "identical"). Normal testing compares against this data, not against CPU REF (§ Golden first).
 
 The RTX card leaves this machine after v1. From then on the data **cannot be regenerated**, and CPU REF plus these files stay the reference. The data is written once and made read-only; backing it up is the user's job.
 
@@ -358,3 +358,53 @@ The random-weight configs amplify a last-bit difference about ×10 per layer, so
 ### After v1, when the RTX card is gone
 
 Everything here keeps working on the CPU: reading the sets, the metrics, `compare`, `replay_calls`, the reports and `verify`. Only new captures (`kernels`, `small`, `model`, `--check`, the GPU self-checks) need the card. The sets cannot be regenerated: back them up.
+
+## Golden first
+
+A CPU REF run of the real model takes hours, and this data cannot change, so tests compare against the golden sets:
+
+- Device and host tests read the golden sets: `ttiom.ref.golden` in Python, `ttiom::test::RefDump` in C++.
+- A test runs CPU REF only for what the data cannot hold: other weights (REF-ISTA's ISTA weights), PRECISION's format emulation, and work after v1.
+- CPU REF's fixtures `fast`, `full` and `long` are not rebuilt for v1; `ttiom-ref fixtures` stays as the path for v2. `rounding` is rebuilt alone, in seconds, when ROUNDING extends it.
+
+### Which set tests which part
+
+| Part | Golden source |
+|---|---|
+| rounding | `kernels/rounding` and the `calls/` records |
+| GEMMs | `kernels/gemm` and `calls/` |
+| `sparse_attn` | `kernels/sparse_attn` and `calls/` |
+| Sinkhorn and mixes | `kernels/sinkhorn` and the mix points |
+| attention, compressor, indexer, router, Shared and Routed Experts, Engram, caches, head | the `all` sets `s1`, `s2`, `c1`, `cs1` |
+| chained end-to-end runs | every prompt |
+| long context | `l1-inject`, `l1`, `cs2` |
+| Teacher | `teacher-*` |
+
+The sets are described in § Kernel sets and § Model sets.
+
+### Points the sets lack
+
+- `routed.out`: the fp32 sum of `routed.each` in ascending expert id, from +0, bitwise on any device (§ Model sets, "Derived `routed.out`").
+- `attn.stream`: `hc_post(attn.out, in, attn.mix.post, attn.mix.comb)` in bf16 (`ttiom.ref.model.hc_post`, `Block.hc_post` L971-975); `in` is the stream after the Engram step at Engram layers.
+- `router.scores`, and `indexer.score` outside layer 20: the tie rule takes the scores of the implementation under test (§ Top-k choices).
+
+The full list of absent points is § Model sets, "Absent points".
+
+### Device bounds
+
+A device bound is set by REF's measured gap to the GPU, never against zero. REF's number for the same prompt, mode and phase comes from `refdata/reports/` (§ Noise floor), and a device test prints it beside the device's.
+
+- Per layer, with the golden inputs fed (`per-layer`'s forcing, § The modes): block `out` rel. L2 ≤ 1e-2, the bound REF itself meets (REF's worst: 5.6e-3, `cs1` L14).
+- Chained end to end (`forced`), on the same prompt and phase as REF's number:
+  - mean KL ≤ max(0.05, 2 × REF's mean KL);
+  - top-1 disagreement ≤ max(15 %, 2 × REF's disagreement), i.e. top-1 ≥ min(85 %, 1 − 2 × (1 − REF's top-1)).
+
+The top-1 floors this gives for the prefill (§ Noise floor):
+
+| Prompt | REF's top-1 | Device floor |
+|---|---|---|
+| `s1`, `s2`, `c1`, `c2` | 93.8–98.8 % | 85 % |
+| `cs1` | 83.4 % | 66.8 % |
+| `cs2` | 58.2 % | 16.4 % |
+
+In decode every prompt's REF top-1 is ≥ 96.9 %, so the floor is 85 %. On the coding sessions the chained bounds catch only gross bugs; the per-layer bound is the precise check.

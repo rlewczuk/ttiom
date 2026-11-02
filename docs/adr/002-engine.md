@@ -47,3 +47,9 @@ ttiom builds against tt-metal's integration branch `ttiom/main` (upstream plus o
 _Issue: 002-ENGINE_
 
 The Teacher and the device both repeat the activation rounding of DeepSeek's reference code: FP8 before FP8/FP4-weight matmuls, FP8 and FP4 KV, FP4 indexer q/k, FP8 attention output. Matching the original numerics comes before cleaner math, and inputs on the FP8 grid let FP8/FP4 matmuls run in LoFi.
+
+## Device tests compare against the golden data; CPU REF is retained
+
+_Issue: 002-ENGINE/REF/DOCS_
+
+The golden data from DeepSeek's code on the RTX 5090 cannot change and cannot be regenerated after v1, while a CPU REF run takes hours, so device and host tests compare against the golden data and keep running without the GPU. CPU REF stays for what the data cannot hold: the ISTA weights, PRECISION's format emulation, and v2.

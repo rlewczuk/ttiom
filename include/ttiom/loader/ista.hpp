@@ -15,11 +15,11 @@
 
 namespace ttiom {
 
-enum class Matrix { gate, up, down };
+enum class Matrix : std::uint8_t { gate, up, down };
 
 // How IstaGguf holds the shards in RAM: not at all, mmapped, or mmapped with the
 // expert tensors mlocked at open.
-enum class MapMode { none, map, map_locked };
+enum class MapMode : std::uint8_t { none, map, map_locked };
 
 // One stacked expert tensor of the ISTA shards: X experts, each an [N, K] slab of
 // slice_size bytes, expert e at bytes.offset + e * slice_size.

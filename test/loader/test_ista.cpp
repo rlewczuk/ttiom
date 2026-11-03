@@ -356,7 +356,7 @@ TEST_SUITE("host") {
         const auto [sizes, needed] = expert_bytes(IstaGguf(model_dir()));
         const rlimit before = memlock_limit();
         {
-            const SoftLimit soft(64 * 1024);
+            const SoftLimit soft(rlim_t{64} * 1024);
             const std::uint64_t locked = vm_lck();
             const std::string what = [&] {
                 try {
@@ -542,8 +542,10 @@ TEST_SUITE("model") {
         const IstaGguf ista_gguf(real_dir());
         const auto& metadata = ista_gguf.metadata();
         CHECK(metadata.get<std::string>("tokenizer.ggml.pre") == "joyai-llm");
+        // NOLINTBEGIN(bugprone-unchecked-optional-access): value() throws on a missing key, failing the test
         CHECK(metadata.value_info("tokenizer.ggml.tokens").value().count == 129'280);
         CHECK(metadata.value_info("tokenizer.ggml.merges").value().count == 127'741);
+        // NOLINTEND(bugprone-unchecked-optional-access)
     }
 
     TEST_CASE("ista: real shards open a second time within 2 s") {

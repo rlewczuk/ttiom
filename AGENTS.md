@@ -22,7 +22,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 
 - Machine values are in `.cswd/machine.env` (git-ignored, also reachable from every Worktree through its `.cswd` link). The scripts read it. Load it into your own shell with `set -a; . .cswd/machine.env; set +a`. Variables already set in the environment win.
 - Machine facts (locks, reset, hardware, tool locations) are in `.cswd/machine.md`.
-- tt-metal (TT-Metalium, TTNN): the installed Debug `.deb` packages, built from the branch `ttiom/main`, are what ttiom builds against; CMake finds them without a prefix path. `TT_METAL_HOME` is the installed root (`/usr/libexec/tt-metalium`). The source checkout `$TT_METAL_SRC` is the reference for how tt-metal behaves; never build ttiom against it.
+- tt-metal (TT-Metalium, TTNN): the installed Debug `.deb` packages, built from the branch `ttiom/main`, are what ttiom builds against; CMake finds them without a prefix path. `TT_METAL_HOME` is the installed root (`/usr/libexec/tt-metalium`). The source checkout `$TT_METAL_SRC` is the reference for how tt-metal behaves; never build ttiom against it. Each tt-metal fix is on its own branch `ttiom/<slug>`, cut from upstream and kept after its merge, so it can be submitted upstream alone; `ttiom/main` groups them (README § tt-metal changes).
 
 ## Build and test
 

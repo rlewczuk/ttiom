@@ -162,11 +162,25 @@ Their markers (`python/tests/conftest.py`; `--strict-markers` is on):
 
 ## tt-metal changes
 
-Every tt-metal change is an Issue of its own: an upstream update, a fix, or adding a missing op or header to the packages.
+Every tt-metal change is an Issue of its own: an upstream update, a fix, or adding a missing op or header to the packages. Adding an op or header goes the way of a fix below.
 
-1. The agent makes the change on a branch `ttiom/<slug>` of the source checkout. For an update, that branch is cut from `ttiom/main` and upstream is merged into it.
-2. The agent asks the user to build and install the packages from that branch (§ Installing tt-metal), then runs the full test set: `scripts/fullcheck full`. Agents never build or install the packages themselves.
-3. On a pass, the branch is merged into `ttiom/main` and the record line below is updated. On a failure, the user reinstalls the packages from `ttiom/main`.
+Branches of the source checkout `$TT_METAL_SRC`:
+- `ttiom/main`, the integration branch: upstream plus every fix, each merged in. The packages are built from it, and ttiom is used with it.
+- `ttiom/<slug>`, one per fix: only that fix (its tests, the change, its comments) and nothing from other fixes, so it can be submitted upstream on its own. It is kept after its merge into `ttiom/main`, until upstream has merged the fix.
+- `candidate/<slug>`: short-lived, `ttiom/main` plus one change, to test it. `ttiom/*` holds nothing but `ttiom/main` and the fix branches.
+
+Agents work in worktrees `$TT_METAL_SRC/../tt-metal.worktrees/<name>` and never switch the checkout of `$TT_METAL_SRC`, which other Workers read as the reference. Agents never build or install the packages, and never push.
+
+A fix:
+1. **Branch.** Cut `ttiom/<slug>` from the upstream commit `ttiom/main` was last updated to, `git -C $TT_METAL_SRC merge-base ttiom/main origin/main`, never from `ttiom/main` itself, and work in the worktree `tt-metal.worktrees/<slug>`. A fix that needs another fix not yet upstream is cut from that fix's branch instead; its Issue says so, and it is submitted after that one.
+2. **Test.** Make `candidate/<slug>` at `ttiom/main` in a worktree `tt-metal.worktrees/candidate-<slug>` and merge `ttiom/<slug>` into it with `--no-ff`; a conflict with other fixes is resolved there, never on the fix branch. Remove that worktree, keeping the branch, and ask the user to build and install the packages from `candidate/<slug>` and then check out `ttiom/main` again (§ Installing tt-metal). Then run the full test set: `scripts/fullcheck full`.
+3. **Merge.** On a pass, fast-forward `ttiom/main` to the candidate (`git -C $TT_METAL_SRC merge --ff-only candidate/<slug>`) and update the record line below. On a failure, `ttiom/main` stays as it was and the user reinstalls the packages from it. Delete the candidate either way.
+
+The fix branch is never squashed, rebased or cherry-picked into `ttiom/main`, and is not rebased when upstream moves, only for its submission (below); `git log --first-parent ttiom/main` lists one merge per fix and per update.
+
+**Upstream update:** steps 2 and 3 with `candidate/update-<date>`, `ttiom/main` with `origin/main` merged in (after `git fetch origin`). The fix branches are not touched.
+
+**Upstream submission**, later and by the user, one fix at a time: `ttiom/<slug>` is rebased onto upstream of that time and submitted from there. `ttiom/main` keeps the commits it merged; upstream's version arrives with the next update. The branch is deleted once upstream has merged the fix.
 
 ## Last passing tt-metal commit
 

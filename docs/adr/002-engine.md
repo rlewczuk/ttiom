@@ -53,3 +53,9 @@ The Teacher and the device both repeat the activation rounding of DeepSeek's ref
 _Issue: 002-ENGINE/REF/DOCS_
 
 The golden data from DeepSeek's code on the RTX 5090 cannot change and cannot be regenerated after v1, while a CPU REF run takes hours, so device and host tests compare against the golden data and keep running without the GPU. CPU REF stays for what the data cannot hold: the ISTA weights, PRECISION's format emulation, and v2.
+
+## tt-metal fixes stay on their own branches for upstream
+
+_Issue: 002-ENGINE/TTMETAL-BRANCHES_
+
+Each tt-metal fix is on its own `ttiom/<slug>` branch, cut from the upstream commit `ttiom/main` was last updated to, tested and merged into `ttiom/main` through a candidate branch, and kept until upstream merges it, so each fix can be submitted upstream on its own. Rejected: cutting from `ttiom/main` (drags the other fixes in), squashing or cherry-picking into `ttiom/main` (loses the link to the branch), and testing the fix branch alone (it lacks the other fixes ttiom relies on).

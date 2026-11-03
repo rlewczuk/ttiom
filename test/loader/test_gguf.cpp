@@ -114,9 +114,11 @@ void check_against_record(const std::string& name) {
         CHECK(reader.has(key));
         const auto info = reader.value_info(key);
         REQUIRE(info.has_value());
+        // NOLINTBEGIN(bugprone-unchecked-optional-access): the REQUIRE above checks it
         CHECK(info->type == value_types.at(kv["type"].get<std::string>()));
         CHECK(info->array == kv["array"].get<bool>());
         CHECK(info->count == (info->array ? kv["value"].size() : 1));
+        // NOLINTEND(bugprone-unchecked-optional-access)
         check_value(reader, kv);
     }
     CHECK_FALSE(reader.has("no.such.key"));
@@ -452,7 +454,7 @@ TEST_SUITE("host") {
                     CHECK(t.offset % reader.alignment() == 0);
                     CHECK(t.offset + t.size <= reader.file_size());
                 }
-            } catch (const ttiom::gguf::Error&) {
+            } catch (const ttiom::gguf::Error&) {  // NOLINT(bugprone-empty-catch): rejecting it is correct
             } catch (const std::exception& e) {
                 FAIL("not a gguf::Error: " << e.what());
             }

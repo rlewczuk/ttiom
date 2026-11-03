@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cctype>
 #include <cerrno>
 #include <cstring>
@@ -466,9 +467,9 @@ T Reader::get(std::string_view key) const {
     } else if constexpr (std::is_same_v<T, bool>) {
         return v.raw[0] != std::byte{0};
     } else {
-        T out;
-        std::memcpy(&out, v.raw.data(), sizeof out);
-        return out;
+        std::array<std::byte, sizeof(T)> bytes{};
+        std::copy_n(v.raw.begin(), sizeof(T), bytes.begin());
+        return std::bit_cast<T>(bytes);
     }
 }
 

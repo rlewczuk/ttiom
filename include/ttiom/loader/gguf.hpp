@@ -18,7 +18,7 @@
 namespace ttiom::gguf {
 
 // The ggml tensor types the readers know, by their ggml ids.
-enum class Type : std::uint32_t {
+enum class Type : std::uint32_t {  // NOLINT(performance-enum-size): u32 ids as stored in the file
     F32 = 0,
     F16 = 1,
     Q8_0 = 8,
@@ -53,7 +53,7 @@ struct TensorInfo {
 };
 
 // GGUF value types, by their ids in the file.
-enum class ValueType : std::uint32_t {
+enum class ValueType : std::uint32_t {  // NOLINT(performance-enum-size): u32 ids as stored in the file
     UINT8,
     INT8,
     UINT16,

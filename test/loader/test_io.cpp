@@ -192,12 +192,12 @@ TEST_SUITE("host") {
         AlignedBuffer b(std::move(a));
         CHECK(b.data() == storage);
         CHECK(b.size() == 5000);
-        CHECK(a.size() == 0);  // NOLINT(bugprone-use-after-move)
+        CHECK(a.size() == 0);  // NOLINT(bugprone-use-after-move,clang-analyzer-cplusplus.Move): under test
         CHECK(a.data() == nullptr);
         AlignedBuffer c(10);
         c = std::move(b);
         CHECK(c.data() == storage);
-        CHECK(b.size() == 0);  // NOLINT(bugprone-use-after-move)
+        CHECK(b.size() == 0);  // NOLINT(bugprone-use-after-move,clang-analyzer-cplusplus.Move): under test
         CHECK(b.data() == nullptr);
     }
 
@@ -283,6 +283,7 @@ TEST_SUITE("host") {
         const std::uint64_t size = reader.size();
         std::atomic<int> wrong{0};
         std::vector<std::thread> threads;
+        threads.reserve(16);
         for (int t = 0; t < 16; ++t) {
             threads.emplace_back([&, t] {
                 std::mt19937_64 rng(1000 + t);

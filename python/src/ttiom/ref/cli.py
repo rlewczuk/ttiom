@@ -301,6 +301,9 @@ def _profile(args: argparse.Namespace) -> int:
 
 def _crosscheck_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--llama-perplexity", metavar="PATH", type=Path, required=True, help="a CPU llama-perplexity")
+    parser.add_argument(
+        "--model", metavar="PATH", type=Path, required=True, help="shard 1 of ISTA's llama.cpp-layout GGUF (-m)"
+    )
     parser.add_argument("--threads", metavar="N", type=_count(1), help="llama-perplexity's -t")
     parser.add_argument(
         "--rounding", choices=tuple(dump.ROUNDINGS), default="none", help="REF-ISTA's rows to compare (default none)"
@@ -310,7 +313,7 @@ def _crosscheck_arguments(parser: argparse.ArgumentParser) -> None:
 def _crosscheck(args: argparse.Namespace) -> int:
     from ttiom.ref import ista_fixtures
 
-    return ista_fixtures.crosscheck(args.llama_perplexity, args.threads, args.rounding)
+    return ista_fixtures.crosscheck(args.llama_perplexity, args.model, args.threads, args.rounding)
 
 
 COMMANDS: dict[str, Command] = {

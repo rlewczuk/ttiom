@@ -391,7 +391,7 @@ A CPU REF run of the real model takes hours, and this data cannot change, so tes
 - Device and host tests read the golden sets: `ttiom.ref.golden` in Python, `ttiom::test::RefDump` in C++.
 - A test runs CPU REF only for what the data cannot hold: other weights (REF-ISTA's ISTA weights), PRECISION's format emulation, and work after v1.
 - CPU REF's fixtures `fast`, `full` and `long` are not rebuilt for v1; `ttiom-ref fixtures` stays as the path for v2. `rounding` is rebuilt alone, in seconds, when ROUNDING extends it.
-- REF on ISTA's IQ2_XS GGUF (`--source ista`, `ttiom.ref.ista`) builds `$TTIOM_DATA_DIR/ref/ista/`: `ista-rows` (REF-ISTA's Teacher rows in both roundings, their KL to the Teacher, and llama.cpp KL base files; `ttiom-ref ista-crosscheck` adds `crosscheck.json`, llama-perplexity on the same weights, once a llama.cpp loads ISTA's files: none does today, so the run is `002-ENGINE/REF-ISTA-XCHECK`'s) and `ista-experts` (the Host Variant expert FFNs on the golden `ffn.x` and router picks, plain and with Q8_K activations, for HOSTEXP and MOE). Both take hours; any change under `python/src/ttiom/ref/` makes them stale.
+- REF on ISTA's IQ2_XS GGUF (`--source ista`, `ttiom.ref.ista`) builds `$TTIOM_DATA_DIR/ref/ista/`: `ista-rows` (REF-ISTA's Teacher rows in both roundings, their KL to the Teacher, and llama.cpp KL base files; `ttiom-ref ista-crosscheck` adds `crosscheck.json`, llama-perplexity on the same weights, on ISTA's llama.cpp-layout copy, given as `--model`) and `ista-experts` (the Host Variant expert FFNs on the golden `ffn.x` and router picks, plain and with Q8_K activations, for HOSTEXP and MOE). Both take hours; any change under `python/src/ttiom/ref/` makes them stale.
 
 ### Which set tests which part
 

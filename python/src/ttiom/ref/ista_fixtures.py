@@ -369,9 +369,10 @@ def _base_header(path) -> tuple[int, int]:
     return int(np.frombuffer(head, np.uint32, 1, 8)[0]), int(np.frombuffer(head, np.int32, 1, 16)[0])
 
 
-def crosscheck(llama: Path, threads: int | None, rounding: str) -> int:
-    """Runs llama-perplexity on the IQ2_XS shards against ista-rows' KL base file of `rounding`, CPU only under
-    scripts/device-run --ram, and writes its entry of ista-rows' crosscheck.json. Exit 0, or 1 on any failure."""
+def crosscheck(llama: Path, model: Path, threads: int | None, rounding: str) -> int:
+    """Runs llama-perplexity on `model` (shard 1 of ISTA's IQ2_XS in llama.cpp's layout, not TTIOM_ISTA_DIR's)
+    against ista-rows' KL base file of `rounding`, CPU only under scripts/device-run --ram, and writes its entry of
+    ista-rows' crosscheck.json. Exit 0, or 1 on any failure."""
     state = fixtures.REGISTRY.status("ista-rows")
     if state != "up-to-date":
         print(
@@ -382,8 +383,7 @@ def crosscheck(llama: Path, threads: int | None, rounding: str) -> int:
     rows = paths.data_dir() / fixtures.REGISTRY.fixtures["ista-rows"].out
     base = rows / f"kld-base-{rounding}.bin"
     n_ctx, n_chunk = _base_header(base)
-    shard = paths.ista_dir() / ista.shard_files("IQ2_XS")[0]
-    llama_cmd = [str(llama), "-m", str(shard), "--kl-divergence-base", str(base), "--kl-divergence"]
+    llama_cmd = [str(llama), "-m", str(model), "--kl-divergence-base", str(base), "--kl-divergence"]
     llama_cmd += ["-c", str(n_ctx), "-b", str(n_ctx), "-ngl", "0"] + ([] if threads is None else ["-t", str(threads)])
     command = [str(DEVICE_RUN), "--ram", "--timeout", str(LLAMA_TIMEOUT), "--", *llama_cmd]
     lines = []

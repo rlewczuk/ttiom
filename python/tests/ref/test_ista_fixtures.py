@@ -221,15 +221,17 @@ Same top p: 96.543 ± 0.123 %
 
 @pytest.fixture
 def crosscheck_world(tmp_path, monkeypatch):
-    """A data dir with an up-to-date ista-rows holding small KL base files, an ISTA dir with an empty shard 1, and a
-    fake llama-perplexity that records its arguments and prints _SUMMARY (or fails with FAKE_EXIT)."""
+    """A data dir with an up-to-date ista-rows holding small KL base files, an empty shard 1 of the llama.cpp layout
+    (the --model), and a fake llama-perplexity that records its arguments and prints _SUMMARY (or fails with
+    FAKE_EXIT)."""
     from ttiom.ref import fixtures
 
-    data, ista_dir = tmp_path / "data", tmp_path / "ista"
+    data, upstream = tmp_path / "data", tmp_path / "upstream"
     rows = data / "ref" / "ista" / "rows"
     rows.mkdir(parents=True)
-    ista_dir.mkdir()
-    (ista_dir / fx.ista.shard_files("IQ2_XS")[0]).write_bytes(b"")
+    upstream.mkdir()
+    model = upstream / "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00006.gguf"
+    model.write_bytes(b"")
     (rows / "manifest.json").write_text(json.dumps({"inputs_hash": "abc123"}))
     for mode in ("none", "official"):
         fx.write_kld_base(rows / f"kld-base-{mode}.bin", [list(range(12))] * 3, torch.zeros(3, 12, 5))
@@ -244,11 +246,10 @@ def crosscheck_world(tmp_path, monkeypatch):
     fake.chmod(0o755)
     (tmp_path / "summary").write_text(_SUMMARY)
     monkeypatch.setenv("TTIOM_DATA_DIR", str(data))
-    monkeypatch.setenv("TTIOM_ISTA_DIR", str(ista_dir))
     monkeypatch.setenv("TTIOM_LOCKS_HELD", "ram")  # device-run takes no lock
     status = {"ista-rows": "up-to-date"}
     monkeypatch.setattr(fixtures.REGISTRY, "status", lambda name: status[name])
-    return tmp_path, rows, fake, status
+    return tmp_path, rows, fake, model, status
 
 
 def _crosscheck(capsys, *argv):
@@ -260,15 +261,14 @@ def _crosscheck(capsys, *argv):
 
 
 def test_crosscheck_runs_llama_perplexity_and_writes_the_rounding_entry(crosscheck_world, capsys):
-    tmp, rows, fake, _ = crosscheck_world
+    tmp, rows, fake, model, _ = crosscheck_world
 
-    code, out, err = _crosscheck(capsys, "--llama-perplexity", str(fake), "--threads", "8")
+    code, out, err = _crosscheck(capsys, "--llama-perplexity", str(fake), "--model", str(model), "--threads", "8")
 
     assert code == 0, err
     argv = (tmp / "argv").read_text().split()
-    shard = str(tmp / "ista" / fx.ista.shard_files("IQ2_XS")[0])
     assert argv == [
-        "-m", shard, "--kl-divergence-base", str(rows / "kld-base-none.bin"), "--kl-divergence",
+        "-m", str(model), "--kl-divergence-base", str(rows / "kld-base-none.bin"), "--kl-divergence",
         "-c", "12", "-b", "12", "-ngl", "0", "-t", "8",
     ]  # fmt: skip
     entry = json.loads((rows / "crosscheck.json").read_text())["none"]
@@ -278,23 +278,24 @@ def test_crosscheck_runs_llama_perplexity_and_writes_the_rounding_entry(crossche
     assert entry["llama_version"] == "version: 0.8.0-dev (build 11960, commit 8642541b2)"
     assert entry["command"][-len(argv) - 1 :] == [str(fake), *argv]
     assert "device-run" in entry["command"][0] and "--ram" in entry["command"]
+    assert entry["command"][entry["command"].index("-m") + 1] == str(model)
     assert entry["ista_rows_inputs_hash"] == "abc123"
     assert "mean KLD 0.012345" in out
 
 
 def test_crosscheck_keeps_the_other_roundings_entry(crosscheck_world, capsys):
-    _, rows, fake, _ = crosscheck_world
-    assert _crosscheck(capsys, "--llama-perplexity", str(fake))[0] == 0
-    assert _crosscheck(capsys, "--llama-perplexity", str(fake), "--rounding", "official")[0] == 0
+    _, rows, fake, model, _ = crosscheck_world
+    assert _crosscheck(capsys, "--llama-perplexity", str(fake), "--model", str(model))[0] == 0
+    assert _crosscheck(capsys, "--llama-perplexity", str(fake), "--model", str(model), "--rounding", "official")[0] == 0
 
     assert set(json.loads((rows / "crosscheck.json").read_text())) == {"none", "official"}
 
 
 def test_crosscheck_refuses_a_stale_ista_rows(crosscheck_world, capsys):
-    tmp, rows, fake, status = crosscheck_world
+    tmp, rows, fake, model, status = crosscheck_world
     status["ista-rows"] = "stale"
 
-    code, _, err = _crosscheck(capsys, "--llama-perplexity", str(fake))
+    code, _, err = _crosscheck(capsys, "--llama-perplexity", str(fake), "--model", str(model))
 
     assert code == 1 and "ista-rows is stale" in err
     assert not (tmp / "argv").exists() and not (rows / "crosscheck.json").exists()
@@ -304,27 +305,36 @@ def test_crosscheck_refuses_a_stale_ista_rows(crosscheck_world, capsys):
 def test_crosscheck_fails_without_writing_when_llama_fails_or_prints_no_summary(
     crosscheck_world, capsys, monkeypatch, broken
 ):
-    tmp, rows, fake, _ = crosscheck_world
+    tmp, rows, fake, model, _ = crosscheck_world
     if broken == "exit":
         monkeypatch.setenv("FAKE_EXIT", "3")
     else:
         (tmp / "summary").write_text("llama_perplexity: something else\n")
 
-    code, _, err = _crosscheck(capsys, "--llama-perplexity", str(fake))
+    code, _, err = _crosscheck(capsys, "--llama-perplexity", str(fake), "--model", str(model))
 
     assert code == 1 and "llama-perplexity" in err
     assert not (rows / "crosscheck.json").exists()
 
 
 def test_crosscheck_fails_with_1_for_a_binary_that_cannot_run(crosscheck_world, capsys):
-    tmp, rows, _, _ = crosscheck_world
+    tmp, rows, _, model, _ = crosscheck_world
     not_executable = tmp / "plain-file"
     not_executable.write_text("")
 
     for path in (tmp / "missing", not_executable):
-        code, _, err = _crosscheck(capsys, "--llama-perplexity", str(path))
+        code, _, err = _crosscheck(capsys, "--llama-perplexity", str(path), "--model", str(model))
         assert code == 1 and "ttiom-ref: error:" in err and "Traceback" not in err, path
     assert not (rows / "crosscheck.json").exists()
+
+
+def test_crosscheck_requires_the_model(crosscheck_world, capsys):
+    tmp, rows, fake, _, _ = crosscheck_world
+
+    code, _, err = _crosscheck(capsys, "--llama-perplexity", str(fake))
+
+    assert code == 2 and "--model" in err
+    assert not (tmp / "argv").exists() and not (rows / "crosscheck.json").exists()
 
 
 # inputs with an input missing
@@ -467,11 +477,10 @@ def test_built_crosscheck_is_within_the_bounds():
 
     path = paths.data_dir() / "ref" / "ista" / "rows" / "crosscheck.json"
     if not path.is_file():
-        pytest.skip(
-            "no crosscheck.json: the real run is 002-ENGINE/REF-ISTA-XCHECK's, once a llama.cpp loads ISTA's files"
-        )
+        pytest.skip("no crosscheck.json: run ttiom-ref ista-crosscheck (002-ENGINE/REF-ISTA-XCHECK)")
     entry = json.loads(path.read_text())["none"]
     assert entry["positions"] == 2495
     assert entry["mean_kld"] <= 0.02 and entry["same_top_p"] >= 0.95 and abs(entry["ln_ppl_ratio"]) <= 0.02
     assert "commit" in entry["llama_version"] and entry["command"]
+    assert entry["command"][entry["command"].index("-m") + 1].endswith("-00001-of-00006.gguf")  # the llama.cpp layout
     assert math.isfinite(entry["ppl"])

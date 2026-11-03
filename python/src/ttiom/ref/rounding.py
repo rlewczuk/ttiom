@@ -205,3 +205,47 @@ def cases(name: str, n_random: int, seed: int = 0) -> torch.Tensor:
     sign = torch.randint(0, 2, (n_random,), generator=gen, dtype=torch.float64) * 2 - 1
     magnitude = torch.exp2(torch.rand(n_random, generator=gen, dtype=torch.float64) * 80 - 40)
     return torch.cat([edge.bfloat16(), (sign * magnitude).bfloat16()]).view(-1, _ROW).contiguous()
+
+
+def _zero_blocks(block: int) -> torch.Tensor:
+    """Blocks of +0 and -0 mixed: alternating, +0 first then -0, -0 first then +0."""
+    i = torch.arange(block)
+    sign = torch.stack([i % 2 == 1, i > 0, i == 0])  # True: -0
+    return torch.where(sign, torch.tensor(-0.0, dtype=_F32), torch.tensor(0.0, dtype=_F32))
+
+
+def extra_cases(name: str, n_random: int, seed: int = 0) -> torch.Tensor:
+    """bf16 [rows, 512] inputs that cases() lacks, for the rounding function name: edge blocks (blocks mixing +0
+    and -0; for fp4_e4m3, amax one bf16 ulp either side of each E4M3 scale boundary), padded with +0 to whole
+    rows, then three runs of n_random values each: blocks mixing magnitudes 2^21 to 2^40 apart, standard normal
+    values, and magnitudes log-uniform over the bf16 normal range, with random signs."""
+    if name not in _BLOCK:
+        raise ValueError(f"unknown rounding function {name!r}; known: {', '.join(_BLOCK)}")
+    if n_random < 0 or n_random % _ROW != 0:
+        raise ValueError(f"n_random must be a non-negative multiple of {_ROW}, got {n_random}")
+    block = _BLOCK[name]
+    edge = [_zero_blocks(block)]
+    if name == "fp4_e4m3":
+        # The scale E4M3(amax / 6) changes where amax / 6 is an E4M3 midpoint; those above the floor 6 * 2^-9.
+        edge.append(_amax_blocks(_ulp_neighbours(6 * _midpoints(_E4M3_GRID)[1:]), block))
+    edge = torch.cat(edge).bfloat16().float().flatten()
+    edge = torch.cat([edge, torch.zeros(-len(edge) % _ROW, dtype=_F32)])
+    gen = torch.Generator().manual_seed(seed)
+    f64 = torch.float64
+
+    def sign(n: int) -> torch.Tensor:
+        return torch.randint(0, 2, (n,), generator=gen, dtype=f64) * 2 - 1
+
+    # Mixed: per block a top exponent a and a gap d; element 0 near 2^a, element 1 near 2^(a - d), the rest either.
+    blocks = n_random // block
+    top = torch.randint(-80, 100, (blocks, 1), generator=gen, dtype=f64)
+    gap = torch.randint(21, 41, (blocks, 1), generator=gen, dtype=f64)
+    low = torch.randint(0, 2, (blocks, block), generator=gen, dtype=torch.bool)
+    low[:, 0], low[:, 1] = False, True
+    fraction = torch.rand(blocks, block, generator=gen, dtype=f64)
+    mixed = torch.exp2(top - torch.where(low, gap, 0) + fraction).flatten() * sign(n_random)
+    normal = torch.randn(n_random, generator=gen, dtype=f64)
+    exponent = torch.rand(n_random, generator=gen, dtype=f64) * 254 - 126  # [2^-126, 2^128), capped below
+    wide = torch.exp2(exponent).clamp(max=_BF16_MAX) * sign(n_random)
+    random = torch.cat([mixed, normal, wide]).bfloat16()
+    return torch.cat([edge.bfloat16(), random]).view(-1, _ROW).contiguous()

@@ -54,6 +54,7 @@ target_link_libraries(libttiom
 add_subdirectory(src/loader)
 add_subdirectory(src/placement)
 add_subdirectory(src/tokenizer)
+add_subdirectory(src/ops/rounding)
 
 add_executable(ttiom
         app/main.cpp

@@ -483,16 +483,25 @@ def _bits(t: torch.Tensor) -> np.ndarray:
     return t.contiguous().view(torch.int16).numpy()
 
 
-def test_rounding_holds_x_y_scale_and_code_of_each_variant(tmp_path):
-    inputs = {"variants": list(_ROUNDING), "n_random": 4096, "seed": 0}
-    assert not fixtures.build_rounding(fixtures.Context("rounding", tmp_path, inputs))
-    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(f"{n}_{b}.safetensors" for n, b in _ROUNDING.items())
+_ROUNDING_INPUTS = {"variants": list(_ROUNDING), "n_random": 4096, "n_extra": 1024, "seed": 0}
+
+
+@pytest.mark.parametrize("extra", [False, True])
+def test_rounding_holds_x_y_scale_and_code_of_each_variant(tmp_path, extra):
+    assert not fixtures.build_rounding(fixtures.Context("rounding", tmp_path, _ROUNDING_INPUTS))
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(
+        f"{n}_{b}{suffix}.safetensors" for n, b in _ROUNDING.items() for suffix in ("", "_extra")
+    )
     for name, block in _ROUNDING.items():
-        t, meta = dump.read(tmp_path / f"{name}_{block}.safetensors")
-        assert meta == {"variant": name, "block": str(block), "n_random": "4096", "seed": "0"}
-        x = rounding.cases(name, 4096)
+        t, meta = dump.read(tmp_path / f"{name}_{block}{'_extra' if extra else ''}.safetensors")
+        if extra:
+            assert meta == {"variant": name, "block": str(block), "n_random": "1024", "seed": "0", "source": "extra"}
+            x = rounding.extra_cases(name, 1024)
+        else:
+            assert meta == {"variant": name, "block": str(block), "n_random": "4096", "seed": "0"}
+            x = rounding.cases(name, 4096)
         n = x.shape[0]
-        assert n > 8  # the edge-case rows, then 8 random rows
+        assert n > 6  # the edge-case rows, then 8 random rows; or the zero row, then 3 x 2 random rows
         assert {k: (v.dtype, tuple(v.shape)) for k, v in t.items()} == {
             "x": (torch.bfloat16, (n, 512)),
             "y": (torch.bfloat16, (n, 512)),
@@ -507,6 +516,16 @@ def test_rounding_holds_x_y_scale_and_code_of_each_variant(tmp_path):
         assert np.array_equal(_bits(torch.from_numpy(y).bfloat16()), _bits(t["y"]))
 
 
+def test_two_rounding_builds_give_byte_identical_files(tmp_path):
+    for out in ("a", "b"):
+        (tmp_path / out).mkdir()
+        assert not fixtures.build_rounding(fixtures.Context("rounding", tmp_path / out, _ROUNDING_INPUTS))
+    names = sorted(p.name for p in (tmp_path / "a").iterdir())
+    assert names == sorted(p.name for p in (tmp_path / "b").iterdir()) and len(names) == 6
+    for name in names:
+        assert (tmp_path / "a" / name).read_bytes() == (tmp_path / "b" / name).read_bytes(), name
+
+
 def test_ref_registers_its_four_fixtures():
     assert {n: f.out for n, f in fixtures.REGISTRY.fixtures.items()} == {
         "fast": "ref/fast",
@@ -517,6 +536,7 @@ def test_ref_registers_its_four_fixtures():
     assert fixtures.REGISTRY.fixtures["rounding"].inputs() == {
         "variants": ["fp8_e8m0", "fp4_e8m0", "fp4_e4m3"],
         "n_random": 2**20,
+        "n_extra": 2**19,
         "seed": 0,
     }
     assert fixtures.REGISTRY.fixtures["rounding"].build is fixtures.build_rounding

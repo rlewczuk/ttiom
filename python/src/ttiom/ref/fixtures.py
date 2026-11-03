@@ -332,17 +332,24 @@ register(
 
 
 def build_rounding(ctx: Context) -> None:
-    """rounding: per variant, KERNELS's cases and their rounding as <variant>_<block>.safetensors with x, y, scale
-    and code."""
-    n_random, seed = ctx.inputs["n_random"], ctx.inputs["seed"]
+    """rounding: per variant, KERNELS's cases and their rounding as <variant>_<block>.safetensors, and ROUNDING's
+    extra cases as <variant>_<block>_extra.safetensors, each with x, y, scale and code."""
+    seed = ctx.inputs["seed"]
     for name in ctx.inputs["variants"]:
-        x = rounding.cases(name, n_random, seed)
-        y, scale, code = getattr(rounding, name)(x)
-        block = x.shape[-1] // scale.shape[-1]
-        metadata = {"variant": name, "block": str(block), "n_random": str(n_random), "seed": str(seed)}
-        dump.write(ctx.out / f"{name}_{block}.safetensors", {"x": x, "y": y, "scale": scale, "code": code}, metadata)
+        for cases, n_random, suffix, more in (
+            (rounding.cases, ctx.inputs["n_random"], "", {}),
+            (rounding.extra_cases, ctx.inputs["n_extra"], "_extra", {"source": "extra"}),
+        ):
+            x = cases(name, n_random, seed)
+            y, scale, code = getattr(rounding, name)(x)
+            block = x.shape[-1] // scale.shape[-1]
+            metadata = {"variant": name, "block": str(block), "n_random": str(n_random), "seed": str(seed), **more}
+            tensors = {"x": x, "y": y, "scale": scale, "code": code}
+            dump.write(ctx.out / f"{name}_{block}{suffix}.safetensors", tensors, metadata)
 
 
 register(
-    "rounding", build_rounding, lambda: {"variants": ["fp8_e8m0", "fp4_e8m0", "fp4_e4m3"], "n_random": 2**20, "seed": 0}
+    "rounding",
+    build_rounding,
+    lambda: {"variants": ["fp8_e8m0", "fp4_e8m0", "fp4_e4m3"], "n_random": 2**20, "n_extra": 2**19, "seed": 0},
 )

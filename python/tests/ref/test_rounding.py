@@ -143,17 +143,28 @@ def edge_kinds(name: str, x: torch.Tensor) -> dict[str, bool]:
     tie = _at_midpoint(st.q, grid)
     codes = st.code.view(np.uint8)
     negative_zero_code = 0x80 if name == "fp8_e8m0" else 0x8
+    # Where the scale changes: amax / 6 on an E4M3 midpoint for the E4M3 scale, a power-of-two product otherwise.
+    boundary = (lambda p: _at_midpoint(p, _E4M3_GRID)) if name == "fp4_e4m3" else _is_pow2
     kinds = {
         "all-zero block": (zero & ~np.signbit(xb).any(axis=-1)).any(),
         "all -0 block": (zero & np.signbit(xb).all(axis=-1)).any(),
         "power-of-two product": (unfloored & _is_pow2(st.p)).any(),
-        "amax one ulp above": (unfloored & _is_pow2(_product(name, _bf16_neighbour(st.amax, -1)))).any(),
-        "amax one ulp below": (unfloored & _is_pow2(_product(name, _bf16_neighbour(st.amax, +1)))).any(),
+        "amax one ulp above": (unfloored & boundary(_product(name, _bf16_neighbour(st.amax, -1)))).any(),
+        "amax one ulp below": (unfloored & boundary(_product(name, _bf16_neighbour(st.amax, +1)))).any(),
         "amax below the floor": ((st.amax > 0) & (st.amax < floor)).any(),
         "tie rounding up": (tie & (decoded > np.abs(st.q))).any(),
         "tie rounding down": (tie & (decoded < np.abs(st.q))).any(),
         "negative value to -0": ((xb < 0) & (codes == negative_zero_code)).any(),
     }
+    nonzero = np.where(xb != 0, np.abs(xb), np.inf).min(axis=-1)
+    kinds["mixed zero block"] = (zero & np.signbit(xb).any(axis=-1) & ~np.signbit(xb).all(axis=-1)).any()
+    kinds["magnitudes >= 2^20 apart"] = (np.abs(xb).max(axis=-1) >= nonzero * 2.0**20).any()
+    # The unclamped x / s. With a power-of-two scale it never passes the grid maximum (plan.md § Decisions), so the
+    # blocks that reach it stand for the kind there.
+    over = np.abs(xb.astype(np.float64)) / st.s[..., None]
+    kinds["value saturates after scaling"] = (over > grid[-1] if name == "fp4_e4m3" else over >= grid[-1]).any()
+    midpoints = (grid[:-1] + grid[1:]) / 2
+    kinds["tie at every grid midpoint"] = np.isin(midpoints, np.abs(st.q[tie].astype(np.float64))).all()
     if name == "fp8_e8m0":
         # fp32(1e-4) is not a bf16 value: its bf16 neighbours stand for it.
         kinds["amax at the floor"] = np.isin((0x38D1, 0x38D2), st.amax.view(np.uint32) >> 16).all()
@@ -163,12 +174,18 @@ def edge_kinds(name: str, x: torch.Tensor) -> dict[str, bool]:
     if name == "fp4_e4m3":
         kinds["scale saturates at 448"] = (st.p >= 448).any()
         kinds["amax / 6 on an E4M3 tie"] = _at_midpoint(st.p, _E4M3_GRID).any()
+        kinds["E4M3 subnormal scale"] = (st.s < 2.0**-6).any()
     return kinds
 
 
+def all_cases(name: str) -> torch.Tensor:
+    """The edge blocks of cases() and extra_cases(), with a few random rows of each."""
+    return torch.cat([rounding.cases(name, 0), rounding.extra_cases(name, 512)])
+
+
 @pytest.mark.parametrize("name", FUNCTIONS)
-def test_cases_cover_every_edge_kind(name):
-    kinds = edge_kinds(name, rounding.cases(name, 0))
+def test_cases_and_extra_cases_cover_every_edge_kind(name):
+    kinds = edge_kinds(name, all_cases(name))
     assert [kind for kind, present in kinds.items() if not present] == []
 
 
@@ -215,3 +232,67 @@ def test_cases_reject_an_unknown_name_or_a_partial_row():
         rounding.cases("fp8_e4m3", 512)
     with pytest.raises(ValueError):
         rounding.cases("fp8_e8m0", 100)
+
+
+@pytest.mark.parametrize("name", FUNCTIONS)
+def test_extra_cases_hold_zero_blocks_then_mixed_blocks_then_normal_and_log_uniform_values(name):
+    n = 4 * 512
+    x = rounding.extra_cases(name, n, seed=3)
+    zero_rows = rounding.extra_cases(name, 0).shape[0]
+    assert x.dtype == torch.bfloat16 and x.is_contiguous() and x.shape == (zero_rows + 3 * n // 512, 512)
+    assert torch.equal(x[:zero_rows], rounding.extra_cases(name, 0))
+    block = FUNCTIONS[name]
+    mixed, normal, wide = (x[zero_rows:].float().flatten()[i * n : (i + 1) * n] for i in range(3))
+    # every block mixes magnitudes 2^20 to 2^40 apart, inside the bf16 normal range
+    m = mixed.abs().view(-1, block)
+    assert (m.max(dim=-1).values >= m.min(dim=-1).values * 2.0**20).all()
+    assert (m.max(dim=-1).values < m.min(dim=-1).values * 2.0**42).all()
+    assert (m >= 2.0**-126).all() and (mixed < 0).any() and (mixed > 0).any()
+    # standard normal values
+    assert abs(normal.mean()) < 0.1 and 0.9 < normal.std() < 1.1
+    # log-uniform magnitudes over the bf16 normal range, finite
+    magnitude = wide.abs()
+    assert (magnitude >= 2.0**-126).all() and torch.isfinite(wide).all()
+    assert (magnitude < 2.0**-100).any() and (magnitude > 2.0**100).any() and (wide < 0).any()
+
+
+def test_extra_cases_put_amax_one_ulp_either_side_of_every_e4m3_scale_boundary():
+    # The E4M3 scale RNE(amax / 6) changes where amax / 6 is an E4M3 midpoint; the 125 midpoints from 1.5 * 2^-9
+    # up lie above the floor 6 * 2^-9, and 6 times each is a bf16 value.
+    st = ref.steps("fp4_e4m3", rounding.extra_cases("fp4_e4m3", 0).float().numpy())
+    amax = set((st.amax.view(np.uint32) >> 16).ravel().tolist())
+    boundaries = (6 * ((_E4M3_GRID[:-1] + _E4M3_GRID[1:]) / 2)[1:]).astype(np.float32)
+    assert len(boundaries) == 125 and not (boundaries.view(np.uint32) & 0xFFFF).any()
+    bits = (boundaries.view(np.uint32) >> 16).tolist()
+    assert [b for b in bits if b - 1 not in amax or b + 1 not in amax] == []
+
+
+def test_extra_cases_are_reproducible_by_seed():
+    assert torch.equal(rounding.extra_cases("fp4_e4m3", 1024, 1), rounding.extra_cases("fp4_e4m3", 1024, 1))
+    assert not torch.equal(rounding.extra_cases("fp4_e4m3", 1024, 1), rounding.extra_cases("fp4_e4m3", 1024, 2))
+
+
+@pytest.mark.parametrize("default", [torch.bfloat16, torch.float64])
+def test_extra_cases_do_not_depend_on_the_default_dtype(default):
+    expected = rounding.extra_cases("fp8_e8m0", 1024)
+    saved = torch.get_default_dtype()
+    torch.set_default_dtype(default)
+    try:
+        got = rounding.extra_cases("fp8_e8m0", 1024)
+    finally:
+        torch.set_default_dtype(saved)
+    assert torch.equal(got.view(torch.int16), expected.view(torch.int16))
+
+
+# Blocks near the bf16 maximum round to Inf, in REF as in kernel.py.
+@pytest.mark.filterwarnings("ignore:overflow encountered in cast")
+@pytest.mark.parametrize("name", FUNCTIONS)
+def test_extra_cases_with_2_to_the_18_random_values_match_the_reference(name):
+    assert_matches_reference(name, rounding.extra_cases(name, 2**18))
+
+
+def test_extra_cases_reject_an_unknown_name_or_a_partial_row():
+    with pytest.raises(ValueError):
+        rounding.extra_cases("fp8_e4m3", 512)
+    with pytest.raises(ValueError):
+        rounding.extra_cases("fp8_e8m0", 100)

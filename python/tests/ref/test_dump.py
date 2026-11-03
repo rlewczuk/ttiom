@@ -79,6 +79,20 @@ def test_the_committed_sample_holds_the_sample_and_main_reproduces_it(tmp_path):
     assert _header(tmp_path / "s.safetensors") == _header(SAMPLE)
 
 
+def test_write_gives_the_same_bytes_for_the_same_tensors_and_metadata(tmp_path):
+    # safetensors writes __metadata__ in hash order, which changes between processes and calls; write sorts it
+    tensors = {"x": torch.arange(6, dtype=torch.float32), "c": torch.zeros(2, 3, dtype=torch.uint8)}
+    metadata = {k: f"value {k}" for k in ("variant", "block", "seed", "source", "n_random", "a", "z")}
+    for name in ("a", "b", "c"):
+        dump.write(tmp_path / f"{name}.safetensors", tensors, metadata)
+    raw = (tmp_path / "a.safetensors").read_bytes()
+    assert raw == (tmp_path / "b.safetensors").read_bytes() == (tmp_path / "c.safetensors").read_bytes()
+    header, _ = _header(tmp_path / "a.safetensors")
+    assert list(header["__metadata__"]) == sorted(metadata)
+    got, meta = dump.read(tmp_path / "a.safetensors")
+    assert meta == metadata and all(torch.equal(got[k], v) for k, v in tensors.items())
+
+
 # --- dump_prompt on the config: a prefill of 16 ids and 2 decode steps
 
 T = 16

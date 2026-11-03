@@ -14,7 +14,7 @@ from pathlib import Path
 
 import torch
 from safetensors import safe_open
-from safetensors.torch import save_file
+from safetensors.torch import save
 
 from ttiom import paths
 from ttiom.ref import points as _points
@@ -81,10 +81,22 @@ def commit() -> str:
 
 
 def write(path: Path | str, tensors: dict[str, torch.Tensor], metadata: dict[str, str]) -> None:
-    """One safetensors file; creates the parent directories."""
+    """One safetensors file; creates the parent directories. The same tensors and metadata give the same bytes:
+    safetensors writes __metadata__ in hash order, so the header is rewritten with the keys sorted."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    save_file({k: v.contiguous() for k, v in tensors.items()}, path, metadata=metadata)
+    raw = save({k: v.contiguous() for k, v in tensors.items()}, metadata=metadata)
+    n = int.from_bytes(raw[:8], "little")
+    header = json.loads(raw[8 : 8 + n])
+    if "__metadata__" in header:
+        header["__metadata__"] = dict(sorted(header["__metadata__"].items()))
+    text = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode()
+    if len(text) > n:  # json escaped something differently from safetensors
+        raise ValueError(f"{path}: the sorted header has {len(text)} bytes, safetensors' has {n}")
+    with path.open("wb") as f:  # without copying the tensor bytes
+        f.write(raw[:8])
+        f.write(text.ljust(n))  # safetensors pads its header with spaces
+        f.write(memoryview(raw)[8 + n :])
 
 
 def read(path: Path | str) -> tuple[dict[str, torch.Tensor], dict[str, str]]:

@@ -195,7 +195,7 @@ Each set directory uses REF's dump layout (the REF Epic's § Dumps, `ttiom.ref.d
   | top | last 1,024 | `logits`, `argmax`, `final.x`, `final.norm`; `ids` and `embed` at every position |
 
   Each decode step holds `all` at every layer, with `routed.out` derived. The last 64 prefill rows, the logits and the first 4 decode steps equal `l1`'s bitwise (same ids, kernels, allocator and `max_seq_len`).
-- The teacher sets hold only `manifest.json`, `ids.json` (`decode` = the argmax at the last position) and `prefill/top.safetensors` with `logits` [1000, 129280] f32: TEACHER's golden cross-check.
+- The teacher sets hold only `manifest.json`, `ids.json` (`decode` = the argmax at the last position) and `prefill/top.safetensors` with `logits` [1000, 129280] f32: the source of the Teacher rows (`ttiom-quality teacher`).
 - `model/small/{noengram,engram}/`: `checkpoint/` (`ttiom.ref.testing.write_checkpoint(dir, config, seed=0)`; `noengram` is MODEL's acceptance config, `engram` adds Engram before layers 1 and 3), and prompts `r0`, `r1`: 300 ids, `torch.randint(0, vocab, (300,), generator=torch.Generator().manual_seed(i))`. Each is a prefill and 8 greedy decode steps, points `all`, every layer, call records in every layer and call.
 - `ttiom-golden model` refuses to run unless every prompts.json entry is a set's prompt or flagged `logits_only`, and every set's prompt is in prompts.json. It also refuses, before it builds the model, a set whose estimated size (`sets.estimate_bytes`, from `ttiom.ref.points`) is over its plan's `budget`; only `l1-inject` has one, 60·10^9 bytes.
 
@@ -253,7 +253,7 @@ How a later Issue judges an implementation (a device path, a quantized format, a
 | Is the model right end to end? | `s1`, `s2`, `c1`, `c2`, `cs1`, `cs2` | `forced`: KL and top-1 of the logits with the golden top-k choices; `free` for the drift |
 | Long-context coding | `cs1` (3,800 ids), `cs2` (15,217 ids, `core` points of the last 256 rows), `c1`, `c2` (code, 2,000 ids, 32 decode steps) | `forced` |
 | Long prompts | `m1`, `l1` (`core`, `l1`: last 64 rows), `l1-inject` (17,000 ids, every position at layers 2, 3, 8, 14, 20, 21, 24 and 39) | device runs; `per-layer` and injected tests on `l1-inject` (GOLDEN-EXTRA). REF needs hours of CPU for them |
-| The Teacher's quality segments | `teacher-*` (prefill logits only) | TEACHER's comparison |
+| The Teacher's quality segments | `teacher-*` (prefill logits only) | `ttiom-quality teacher` writes the Teacher rows from them into `$TTIOM_DATA_DIR/teacher/` |
 
 ### The modes
 

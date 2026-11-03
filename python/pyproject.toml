@@ -25,6 +25,8 @@ build-backend = "uv_build"
 [tool.ruff]
 line-length = 120
 target-version = "py312"
+# Strata's compare, vendored verbatim as the test oracle of ttiom.quality: neither reformatted nor linted
+extend-exclude = ["tests/oracle/strata_quant_quality.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

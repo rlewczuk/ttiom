@@ -12,6 +12,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 
 - `include/ttiom/`, `src/`: the library. `app/`: the executable. `test/`: doctest tests, run by ctest; `test/support/`: `ttiom_test_main` (doctest's main and `require_path`) and `ref_dump.hpp`, the reader of REF's dump files; `test/support/dense/`: `ttiom_dense_testkit` (namespace `ttiom::test::dense`), the dense tests' host support: REF's metrics and tie rule, the golden readers by position, the `dense-*` selections and REF's report numbers; `test/data/`: committed test data.
 - `cmake/`: the path options (`TtiomOptions.cmake`), `ttiom_add_test()` (`TtiomTest.cmake`) and its test guard. `CMakePresets.json`: the `default` presets and the test presets `host`, `device`, `model`.
+- `third_party/`: vendored single-file libraries, unchanged but for a source line on top (`THIRD_PARTY_NOTICES.md`), outside the style checks.
 - `python/`: the uv project (package `ttiom`, tests in `python/tests/`).
 - `tools/golden/`: the golden capture tool, its own uv project with CUDA torch, run through `scripts/golden` (`docs/REFDATA.md`).
 - `scripts/`: `quickcheck`, `fullcheck`, `device-run` (locks, timeout and reset for the shared machine), `check-style`; `lib/machine.sh` is shared by quickcheck and fullcheck. `docs/`: the docs listed at the end.

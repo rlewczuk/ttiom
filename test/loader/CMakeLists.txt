@@ -38,6 +38,8 @@ add_executable(test_loader
         test_engram_file.cpp
         test_gguf.cpp
         test_io.cpp
+        test_checksum.cpp
+        test_device_pack.cpp
 )
 
 target_link_libraries(test_loader

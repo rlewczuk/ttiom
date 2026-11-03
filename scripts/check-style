@@ -28,7 +28,7 @@ failed=0
 fail() { echo "check-style: FAIL $1" >&2; failed=1; }
 tool() { uv run --project python --frozen "$@"; }
 
-mapfile -d '' listed < <(git ls-files -z -- '*.cpp' '*.cc' '*.hpp' '*.h')
+mapfile -d '' listed < <(git ls-files -z -- '*.cpp' '*.cc' '*.hpp' '*.h' ':!:third_party/**')
 wait $! || fail clang-format
 cpp=()
 for f in "${listed[@]}"; do

@@ -14,11 +14,13 @@ from fixtures import (
     common,
     engram,
     generic,
+    pack,
 )
 
 PARTS = [
     generic,
     engram,
+    pack,
 ]
 
 

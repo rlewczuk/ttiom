@@ -65,7 +65,7 @@ New device ops are out-of-tree TTNN device operations in ttiom, built by ttiom's
 - **Form.** A device operation struct in the descriptor style of tt-metal's `ttnn/cpp/ttnn/operations/examples/example`: `operation_attributes_t` (at least one member), `tensor_args_t`, a program factory returning a `ProgramDescriptor`, launched with `ttnn::device_operation::launch<Op>`. Buffer addresses are runtime args bound with `KernelDescriptor::emplace_runtime_args`, so a program-cache hit patches new addresses and a trace replays it. Preallocated outputs travel in `tensor_args_t` as `std::optional<Tensor>` (a `Tensor&` member breaks tt-metal's reflection-based hashing, E7).
 - **Kernel sources** are embedded in the library at build time as `KernelDescriptor::SourceType::SOURCE_CODE` (CMake reads `src/ops/<op>/kernels/*.cpp` into string literals). The engine then needs no source path, CWD or `TT_METAL_KERNEL_PATH`, and the kernels always match the binary. Rejected: absolute `FILE_PATH`s into the source tree (break when the build moves; allowed in tests), installing kernels next to tt-metal's (a second install step), `TT_METAL_KERNEL_PATH` (an environment dependency). The JIT build cache keys on the source text.
 - **Layouts at the rounding points.** Activations are DRAM- or L1-interleaved TILE tensors at every rounding point; ROUNDING's ops take interleaved inputs only. Sharded activations are left to PERF, since they would multiply the program variants of the first custom op without a measured need.
-- ROUNDING's two ops are the first such ops (`ttiom::ops`, `src/ops/rounding/`); DENSE and DEVEXP add theirs under `src/ops/<op>/` when § 7 marks a gap.
+- ROUNDING's two ops are the first such ops (`ttiom::ops`, `src/ops/rounding/`). Every later op is an Issue of its own, `OP-<NAME>` under the Epic that needs it (`AGENTS.md` § Planning); § 7 names it where it marks a gap.
 
 ### 1.5 Hook phases and the call order
 
@@ -588,7 +588,7 @@ One row per function on `model.py`'s decode and prefill paths (`Transformer.forw
 | 11 | `get_window_topk_idxs` 409–426 | host | host | window index rows written per step (P), ring base added per layer | fits | DENSE |
 | 12 | `Compressor` 429–485 | device | device | ratio 1: `linear` + `rms_norm`; ratio 2: `linear` (`wkv`, `wgate`) and the 2-position softmax pooling in fp32 with `kv_state`/`score_state` as composite TTNN ops. `experimental::deepseek_prefill::csa_compressor` takes bf16 only, so it does not repeat REF's fp32 pooling | gap: composite ops (no fp32 op); `csa_compressor` only if PRECISION finds bf16 free | DENSE |
 | 13 | `Indexer` 488–581 | device | device | q: `linear`, `round_fp4_e2m1(E8M0_per32)`, RoPE; keys (source layers): `wk`, `rms_norm`, RoPE, FP4 rounding, row write; scores Σ_h relu(q·k)·w: `experimental::indexer_score_dsa`; top-512: `experimental::topk_large_indices` with `valid_length_tensor` (Blackhole only) | `topk_large_indices` fits *(E6)*; `indexer_score_dsa` check at the 32-row shape against 131,072 positions (written for prefill on a mesh) | DENSE |
-| 14 | `Attention._window_kv` 701–721 and the compressed-row writes of `_compress_kv` | device | device | `round_fp8_e4m3` (window) or `round_fp4_e2m1(E4M3_per16)` (compressed), then a row write into the row-major KV group tensor at a row given by a device tensor | gap: `paged_update_cache`, `update_cache`, `indexed_page_cache` work on TILE caches and `update_padded_kv_cache` requires a 2D mesh; DENSE checks `update_padded_kv_cache` on a 1×1 mesh, else writes a ttiom row-write op (§ 1.4) | DENSE |
+| 14 | `Attention._window_kv` 701–721 and the compressed-row writes of `_compress_kv` | device | device | `round_fp8_e4m3` (window) or `round_fp4_e2m1(E4M3_per16)` (compressed), then a row write into the row-major KV group tensor at a row given by a device tensor | gap: `paged_update_cache`, `update_cache`, `indexed_page_cache` work on TILE caches, and `update_padded_kv_cache` copies 32-row-aligned slabs on a 2D mesh; the ttiom op `ttiom::ops::write_rows` (`002-ENGINE/DENSE/OP-ROW-WRITE`, § 1.4) | DENSE |
 | 15 | `Attention._compress_topk_idxs` 723–738 | device | device | index list = window rows + ring base, top-512 + group base, sentinel tail (`add`, `concat`, `where`) | fits | DENSE |
 | 16 | `select_candidate_blocks` 584–611 | device | device | max over blocks of 8 (reshape + `max`), `topk_large_indices(k = 2048)`, mask applied at later index sources | check (DENSE/INDEXER, `dense-long`) | DENSE |
 | 17 | `Attention.forward` 766–791: sparse attention with sinks | device | device | `ttnn::transformer::sparse_sdpa`, 64 heads, `v_dim` 512, `attention_sink`, ROW_MAJOR q and KV | fits *(E1)* | DENSE |
@@ -623,7 +623,7 @@ One row per function on `model.py`'s decode and prefill paths (`Transformer.forw
 | `mhc_split_sinkhorn` | no mesh requirement found | n = 4: needs mixes width ≥ 24 and n² ≤ 32 | TILE fp32, any row count: check (row 24) |
 | `indexer_score_dsa` | validation mentions mesh transports; single-device path to confirm | 32 index heads × 128 | written for prefill: check (row 13) |
 | `csa_compressor` | — | bf16 only, `[1,1,S,2·512]` | not used (row 12) |
-| `rotary_embedding_indexed`, `update_padded_kv_cache` | require a 2D mesh (a 1×1 MeshDevice may qualify) | TILE / row-major caches per layer | check (rows 10, 14) |
+| `rotary_embedding_indexed` | requires a 2D mesh (a 1×1 MeshDevice may qualify) | TILE caches per layer | check (row 10) |
 
 `models/demos/deepseek_v3_d_p` is Python, prefill-only, built for an 8×4 mesh and a different V4 config (hidden 4096, 256 experts), so it is a reference for call patterns, not code to reuse; `models/demos/deepseek_v3_b1` shows fused decode kernels (`micro_ops/flash_mla`, `dram_streaming_experts_matmul`) that PERF may draw on.
 
@@ -757,7 +757,7 @@ E1–E7 and E9–E11 ran on this machine's p150a on 2026-11-01; E8 was settled b
 
 - **POLICY's leftover rule** gives layer 0 all leftover slots (38 against 14 elsewhere, § 5.1), as Strata does. A round-robin leftover would spread them, and would shrink the 32-row scan outputs, which follow the largest layer (42 MB at 38 slots, 16 MB at 15); whether that is better is POLICY's (or PLACEMENT's) question. ARCH keeps the copy of Strata.
 - **Face-row orientation** (PRECISION question 5): if face rows run along K, DEVEXP needs a `sparse_matmul` reading in1 transposed (a ttiom op or a `TTMETAL-<SLUG>`) (§ 5.2).
-- **`update_padded_kv_cache`, `rotary_embedding_indexed`, `indexer_score_dsa`** need a 1×1-mesh check, and the ROW_MAJOR KV row write may need a ttiom op (§ 7 rows 10, 13, 14): DENSE's parts.
+- **`rotary_embedding_indexed`, `indexer_score_dsa`** need a 1×1-mesh check (§ 7 rows 10, 13): DENSE's parts.
 - **Glossary:** the terms below await a Docs follow-up (`002-ENGINE/DOCS` is done); this Issue changes only this document.
 
 ## Proposed glossary terms

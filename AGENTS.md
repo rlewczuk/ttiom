@@ -47,6 +47,12 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - Test through public interfaces at agreed seams, with expected values from an independent source (skill `tdd`).
 - Keep host logic separable from device calls, so that most behaviour is testable on the host.
 
+## Planning
+
+- Every ttiom custom TTNN device op (a device operation with its own kernels, `docs/architecture.md` § 1.4) is an Issue of its own, named `OP-<NAME>`. It delivers `src/ops/<name>/` and `ttiom::ops::<function>`, with its own tests. Planning gives each op it needs such an Issue, and the Issues that call the op depend on it.
+- A Worker that finds it needs an op no Issue plans captures `OP-<NAME>` under its nearest Epic (`.csw/docs/workflows/capture-issue.md`) and does not write the op in its own Issue.
+- Composite TTNN ops (sequences of existing TTNN ops) are not custom ops.
+
 ## Documentation
 
 - Keep docs essential: the main components, key decisions and conventions, the things an agent cannot quickly get from the code.

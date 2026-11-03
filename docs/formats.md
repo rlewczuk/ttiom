@@ -126,7 +126,7 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIO
 | `manifest.json` | about 10 KB |
 | **Model Directory** | **787,149,690,816 + the manifest ≈ 787.15 GB (733.1 GiB)** |
 
-The engine adds `usage-profile.learned` (123,008 B). The Device Pack and Engram File sizes are derived in their sections; the Pack's dense part uses the Epic's starting format table and changes if PRECISION changes a dense format.
+The engine adds `usage-profile.learned` (123,008 B). The Device Pack and Engram File sizes are derived in their sections; the Pack's dense part uses the Epic's starting format table, which stands after PRECISION.
 
 ## Device Pack
 
@@ -227,16 +227,16 @@ Rules:
   - F32 → fp32;
   - Routed Experts: by the type of ISTA's stacked tensor `blk.L.ffn_{gate,up,down}_exps.weight`. IQ2_XXS → bfp4_b; IQ2_XS, IQ2_S and IQ3_XXS → bfp8_b.
 
-  PRECISION may change any class. The per-tensor keys record what was written, so a change needs no format change.
-- Orientation: the Routed Experts' comes from PRECISION's face-row finding, the dense matrices' from CONVERT (`kn`), and tensors that are no matmul weight keep the checkpoint's (`nk`).
+  Every class stands after PRECISION (`PRECISION/findings.md` § Final table; the Routed Experts by the user's decision, `docs/adr/002-engine.md`, "IQ2_XXS Device Variants stay bfp4_b"). The per-tensor keys record what was written, so a later change needs no format change.
+- Orientation: the Routed Experts' is `nk` (PRECISION: face rows along K, `PRECISION/findings.md` § Device Variant rule), the dense matrices' from CONVERT (`kn`), and tensors that are no matmul weight keep the checkpoint's (`nk`).
 - Shapes below are the stored matrix `[R, C]`, or `[B, R, C]` when B > 1. "Bytes each" is the payload rounded up to 4096; in v1 every payload already is a multiple of 4096.
 - Every Pack tensor is GGUF type `I8`. Its shape, in gguf-py's order, is `[tiles, tile bytes]`, or `[rows, row bytes]` for row-major `embed.weight`.
 
 | Checkpoint tensor | Checkpoint dtype and shape | Layers | Format | Layout | Stored shape | Padded | Bytes each | GGUF I8 shape |
 |---|---|---|---|---|---|---|---|---|
-| `layers.L.ffn.experts.E.w1.weight` + `.scale` (gate) | I8 [2304, 2560] = FP4 [2304, 5120], E8M0 [2304, 160] | 0–39, E 0–383 | bfp4_b or bfp8_b, per ISTA's type | tile, PRECISION's | [5120, 2304] (`kn`) or [2304, 5120] (`nk`) | same | 6,635,520 or 12,533,760 | [11,520, 576] or [11,520, 1088] |
-| `layers.L.ffn.experts.E.w3.weight` + `.scale` (up) | as w1 | 0–39, E 0–383 | as w1 | tile, PRECISION's | as w1 | same | as w1 | as w1 |
-| `layers.L.ffn.experts.E.w2.weight` + `.scale` (down) | I8 [5120, 1152] = FP4 [5120, 2304], E8M0 [5120, 72] | 0–39, E 0–383 | bfp4_b or bfp8_b, per ISTA's type | tile, PRECISION's | [2304, 5120] (`kn`) or [5120, 2304] (`nk`) | same | 6,635,520 or 12,533,760 | [11,520, 576] or [11,520, 1088] |
+| `layers.L.ffn.experts.E.w1.weight` + `.scale` (gate) | I8 [2304, 2560] = FP4 [2304, 5120], E8M0 [2304, 160] | 0–39, E 0–383 | bfp4_b or bfp8_b, per ISTA's type | tile, nk | [2304, 5120] | same | 6,635,520 or 12,533,760 | [11,520, 576] or [11,520, 1088] |
+| `layers.L.ffn.experts.E.w3.weight` + `.scale` (up) | as w1 | 0–39, E 0–383 | as w1 | tile, nk | as w1 | same | as w1 | as w1 |
+| `layers.L.ffn.experts.E.w2.weight` + `.scale` (down) | I8 [5120, 1152] = FP4 [5120, 2304], E8M0 [5120, 72] | 0–39, E 0–383 | bfp4_b or bfp8_b, per ISTA's type | tile, nk | [5120, 2304] | same | 6,635,520 or 12,533,760 | [11,520, 576] or [11,520, 1088] |
 | `layers.L.attn.attn_sink` | F32 [64] | 0–39 | fp32 | tile, nk | [1, 64] | [32, 64] | 8,192 | [2, 4096] |
 | `layers.L.attn.kv_norm.weight` | BF16 [512] | 0–39 | bf16 | tile, nk | [1, 512] | [32, 512] | 32,768 | [16, 2048] |
 | `layers.L.attn.q_norm.weight` | BF16 [1280] | 0–39 | bf16 | tile, nk | [1, 1280] | [32, 1280] | 81,920 | [40, 2048] |
@@ -329,9 +329,9 @@ This is tt-metal's `TILED_NFACES` order: row-major tiles, row-major faces inside
   - The exponent byte is the largest fp32 exponent of the face row's 16 values. Rounding is to nearest even, saturating at the largest magnitude.
   - CONVERT reproduces `convert_u32_to_bfp` (L239-334) bit for bit (`plan.md` decision 10).
 - **Sizes**: `Tile::get_tile_size` (`tile.cpp` L136): 64 exponent bytes (already a multiple of Blackhole's 16-byte L1 alignment) + 1024 or 512 mantissa bytes.
-- **Example**: element (40, 50) of the gate matrix of example 1 (bfp4_b, `kn` [5120, 2304], Ct = 72).
-  - t = 1·72 + 1 = 73, i = 8, j = 18, f = 1, fr = 8, fc = 2, m = 386.
-  - Exponent at byte 73·576 + 24 = 42,072 of the matrix; mantissa in the low nibble of byte 73·576 + 64 + 193 = 42,305.
+- **Example**: element (40, 50) of the gate matrix of example 1 (bfp4_b, `nk` [2304, 5120], Ct = 160).
+  - t = 1·160 + 1 = 161, i = 8, j = 18, f = 1, fr = 8, fc = 2, m = 386.
+  - Exponent at byte 161·576 + 24 = 92,760 of the matrix; mantissa in the low nibble of byte 161·576 + 64 + 193 = 92,993.
 - **−0 is stored as +0** in every format.
   - bfp: the packer clears the sign of a zero mantissa (`blockfloat_common.cpp` L328-331), which also covers values that round to 0.
   - bf16 and fp32: the writer turns `0x8000` into `0x0000` and `0x80000000` into `0`.
@@ -398,7 +398,7 @@ Its gate is at off(L, E), its up at off + size(gate), its down at off + size(gat
 
 - The region ends at D + 405,421,424,640 = 405,438,201,856, where the dense tensors begin: it is the last region.
 - Every boundary is a multiple of 4096.
-- The example assumes `kn` (gate and up [5120, 2304], down [2304, 5120]), since PRECISION has not chosen yet. `nk` gives the same 11,520 tiles per matrix, so the byte ranges are the same.
+- The byte ranges hold in either orientation: each matrix is 11,520 tiles.
 
 ### Sizes
 
@@ -703,7 +703,7 @@ At engine startup (`ModelDir::open`). It reads about 22 MB of headers (16 MiB of
    - Every shard: `split.count` (UINT16) = 4, `split.no` (UINT16) matching its name (0 for `-00001-of-00004` … 3 for `-00004-of-00004`), `split.tensors.count` (INT32) = 1,008.
    - Shard 1 only: `general.architecture` = `deepseek41`. Shards 2–4 have no `general.architecture` and no `deepseek41.*` key.
    - The tensor counts of the 4 shards sum to 1,008. The 120 stacked expert tensors exist, each with the `ne` of § Host Variants and one of the four types of its slice-formula table.
-   - The check does not compare these types with the Pack's formats. PRECISION may change that rule, and the Pack records what was written (§ Mapping from the checkpoint).
+   - The check does not compare these types with the Pack's formats. A later change of that rule needs no change here, since the Pack records what was written (§ Mapping from the checkpoint).
 5. The shipped Usage Profile's header is valid: magic, major version, 40 layers, 384 experts, count type 1, and the size matches.
 
 ### Full check

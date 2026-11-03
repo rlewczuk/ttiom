@@ -1,0 +1,323 @@
+{
+  "name": "ttiom-calibration-1",
+  "seed": "ttiom-calibration-1",
+  "limits": {
+    "max_tokens": 8192,
+    "long_tokens": [
+      8193,
+      24576
+    ],
+    "total_tokens": [
+      1750000,
+      1850000
+    ],
+    "share_tolerance": 0.03,
+    "language_share": [
+      0.09,
+      0.11
+    ],
+    "min_languages": 8,
+    "required_languages": [
+      "zh"
+    ]
+  },
+  "categories": {
+    "code": 450000,
+    "chat": 450000,
+    "agent": 270000,
+    "multilingual": 270000,
+    "math": 180000,
+    "long": 180000
+  },
+  "datasets": [
+    {
+      "key": "github-code-clean",
+      "category": "code",
+      "repo": "codeparrot/github-code-clean",
+      "revision": "c48d40f9e70f0196f8236901ee35807f7d6c44c0",
+      "license": [
+        "MIT",
+        "Apache-2.0"
+      ],
+      "url": "https://huggingface.co/datasets/codeparrot/github-code-clean",
+      "provenance": "Human-written GitHub source files (2022), filtered by codeparrot; each row keeps its repository's licence.",
+      "filters": {
+        "licenses": [
+          "mit",
+          "apache-2.0"
+        ],
+        "rules": [
+          "text: the code column, raw"
+        ]
+      },
+      "target": 450000,
+      "stop_gap": 4500,
+      "files": [
+        {
+          "path": "data/train-00000-of-00880.parquet",
+          "size": 355122552,
+          "sha256": "c05e4cad93aac3f978a2385f8c055a10d247b107afd8bf9cb8c762f8403bdc0f",
+          "url": "https://huggingface.co/datasets/codeparrot/github-code-clean/resolve/c48d40f9e70f0196f8236901ee35807f7d6c44c0/data/train-00000-of-00880.parquet"
+        }
+      ]
+    },
+    {
+      "key": "oasst2",
+      "category": "chat",
+      "repo": "OpenAssistant/oasst2",
+      "revision": "179dd21fc55192153d94adb0e0ce8f69e222bf75",
+      "license": [
+        "Apache-2.0"
+      ],
+      "url": "https://huggingface.co/datasets/OpenAssistant/oasst2",
+      "provenance": "Human-written prompts and replies (OpenAssistant volunteers); every message of the file has synthetic false and no model_name.",
+      "filters": {
+        "rules": [
+          "from the root prompt, the reply with the lowest rank at each level, down to a leaf",
+          "ties at the lowest rank go to the lowest message_id; unranked replies come after ranked ones",
+          "prompter -> user; the conversation ends at its last assistant message",
+          "all languages"
+        ]
+      },
+      "thinking_mode": "chat",
+      "target": 450000,
+      "stop_gap": 4500,
+      "files": [
+        {
+          "path": "2023-11-05_oasst2_ready.trees.jsonl.gz",
+          "size": 54370156,
+          "sha256": "7a886a16ccfc1173c4f00a6897523e3c95b2785a86ee44a18a98f4f2807ee29b",
+          "url": "https://huggingface.co/datasets/OpenAssistant/oasst2/resolve/179dd21fc55192153d94adb0e0ce8f69e222bf75/2023-11-05_oasst2_ready.trees.jsonl.gz"
+        }
+      ]
+    },
+    {
+      "key": "toucan",
+      "category": "agent",
+      "repo": "Agent-Ark/Toucan-1.5M",
+      "revision": "0df3cf37f2abefb380370cfb02eabea2a35ae782",
+      "license": [
+        "Apache-2.0"
+      ],
+      "url": "https://huggingface.co/datasets/Agent-Ark/Toucan-1.5M",
+      "provenance": "Config OSS. Trajectories, follow-up user turns and question diversification by openai/gpt-oss-120b (Apache-2.0); first questions by gpt-oss-120b, Qwen3-32B, Mistral-Small-3.2-24B-2506 or Devstral-Small-2507 (Apache-2.0) or Kimi-K2 (modified MIT, filtered out), per row in metadata.synthetic_data_gen_configs; Kimi-K2 also judges every question (step 3.2), a score that is not in the documents. Tool results are real MCP server responses.",
+      "filters": {
+        "error_pattern": "(?i)^\\s*(\\{\\s*\"error\"\\s*:|(error|failed|failure|exception|traceback)\\b)",
+        "generator_models": [
+          "oss120b",
+          "q332b",
+          "ms322506",
+          "devss2507"
+        ],
+        "judge_steps": [
+          "3.2",
+          "5.2"
+        ],
+        "rules": [
+          "the Hermes system prompt is replaced by a system message with empty content and tools = available_tools",
+          "consecutive assistant messages are one turn: reasoning_content parts, function_call -> tool_calls (call_id -> id) and content parts, each joined with \\n\\n",
+          "function messages -> tool messages; the k-th after a turn answers its k-th call",
+          "the conversation ends at its last assistant message",
+          "kept with >= 1 tool result, unless every tool result is an error: error_pattern matches its text, MCP text blocks unwrapped",
+          "kept only when every step of synthetic_data_gen_configs outside judge_steps used a model of generator_models"
+        ]
+      },
+      "thinking_mode": "thinking",
+      "target": 270000,
+      "stop_gap": 2700,
+      "changes": "File OSS/train-00029-of-00047.parquet instead of the research pick 00027: 00027 is all subset 'irrelevant', with no tool calls; 00029 is the first shard that is all 'multi-turn'.",
+      "files": [
+        {
+          "path": "OSS/train-00029-of-00047.parquet",
+          "size": 230520474,
+          "sha256": "20bd575e36e7d53c650d3e99e9bad0dd8a9c0b9142d4b043a9ebe73846b90993",
+          "url": "https://huggingface.co/datasets/Agent-Ark/Toucan-1.5M/resolve/0df3cf37f2abefb380370cfb02eabea2a35ae782/OSS/train-00029-of-00047.parquet"
+        }
+      ]
+    },
+    {
+      "key": "wikipedia",
+      "category": "multilingual",
+      "repo": "wikimedia/wikipedia",
+      "revision": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
+      "license": [
+        "CC-BY-SA"
+      ],
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia",
+      "provenance": "Human-written Wikipedia articles, dump 20231101, CC-BY-SA-3.0 and GFDL (the CC-BY-SA half is used).",
+      "filters": {
+        "languages": [
+          "zh",
+          "es",
+          "fr",
+          "de",
+          "ru",
+          "ja",
+          "ar",
+          "hi",
+          "ko",
+          "pt"
+        ],
+        "rules": [
+          "text: title + \\n\\n + text"
+        ]
+      },
+      "target": 270000,
+      "stop_gap": 270,
+      "files": [
+        {
+          "path": "20231101.zh/train-00002-of-00006.parquet",
+          "size": 126796358,
+          "sha256": "ec8f6c0dd1418b8fcd454278fb4f2bc7cd0ce8312f29c80b672533942601338f",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.zh/train-00002-of-00006.parquet",
+          "language": "zh",
+          "target": 27000,
+          "stop_gap": 270
+        },
+        {
+          "path": "20231101.es/train-00010-of-00013.parquet",
+          "size": 166744631,
+          "sha256": "48f8b81fdbab9008c0634b52abb0818f6732bfdbd1b289f526075bd935aa8c38",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.es/train-00010-of-00013.parquet",
+          "language": "es",
+          "target": 27000,
+          "stop_gap": 270
+        },
+        {
+          "path": "20231101.fr/train-00011-of-00017.parquet",
+          "size": 168714731,
+          "sha256": "9f22117719b41a8b4fbf08ba02112fb5395335822904850619a7bbbeedf16512",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.fr/train-00011-of-00017.parquet",
+          "language": "fr",
+          "target": 27000,
+          "stop_gap": 270
+        },
+        {
+          "path": "20231101.de/train-00014-of-00020.parquet",
+          "size": 220167348,
+          "sha256": "5bc699c4870a406c678350a3969981764e75b9fc37b550ef82e84dcc6345c58a",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.de/train-00014-of-00020.parquet",
+          "language": "de",
+          "target": 27000,
+          "stop_gap": 270
+        },
+        {
+          "path": "20231101.ru/train-00007-of-00021.parquet",
+          "size": 170922988,
+          "sha256": "39b59952cd92a148b301f4d2b3ae1fb71e4caab987c6abe278f0dbdf0b01bb88",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.ru/train-00007-of-00021.parquet",
+          "language": "ru",
+          "target": 27000,
+          "stop_gap": 270
+        },
+        {
+          "path": "20231101.ja/train-00014-of-00015.parquet",
+          "size": 176347554,
+          "sha256": "f4b59ae7c4519ec8b1c2aae6ba892f6b406e70e23685123acdc2b34bcf4c84ed",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.ja/train-00014-of-00015.parquet",
+          "language": "ja",
+          "target": 27000,
+          "stop_gap": 270
+        },
+        {
+          "path": "20231101.ar/train-00004-of-00007.parquet",
+          "size": 65094867,
+          "sha256": "f035e9118745d465529d48b0b1893824a4f266af2474694dcd35823e767aad17",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.ar/train-00004-of-00007.parquet",
+          "language": "ar",
+          "target": 27000,
+          "stop_gap": 270
+        },
+        {
+          "path": "20231101.hi/train-00001-of-00002.parquet",
+          "size": 102950659,
+          "sha256": "6ea66949ce2be6be06059370816f778d97f31b263f8b235d805a445dc0584d20",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.hi/train-00001-of-00002.parquet",
+          "language": "hi",
+          "target": 27000,
+          "stop_gap": 270
+        },
+        {
+          "path": "20231101.ko/train-00002-of-00003.parquet",
+          "size": 177388905,
+          "sha256": "5e16f59e25871042fcd2bb1ca8540085e02a4a88177df95447aefe9420e2be64",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.ko/train-00002-of-00003.parquet",
+          "language": "ko",
+          "target": 27000,
+          "stop_gap": 270
+        },
+        {
+          "path": "20231101.pt/train-00002-of-00006.parquet",
+          "size": 202884385,
+          "sha256": "d136dc9359e96408ed739bedc3c7da0bb4ee4481597299eb5d4170b36d1fca9c",
+          "url": "https://huggingface.co/datasets/wikimedia/wikipedia/resolve/b04c8d1ceb2f5cd4588862100d08de323dccfbaa/20231101.pt/train-00002-of-00006.parquet",
+          "language": "pt",
+          "target": 27000,
+          "stop_gap": 270
+        }
+      ]
+    },
+    {
+      "key": "openr1-math",
+      "category": "math",
+      "repo": "open-r1/OpenR1-Math-220k",
+      "revision": "e4e141ec9dea9f8326f4d347be56105859b2bd68",
+      "license": [
+        "Apache-2.0"
+      ],
+      "url": "https://huggingface.co/datasets/open-r1/OpenR1-Math-220k",
+      "provenance": "Config default. Problems from NuminaMath-1.5's competition sources in this file (olympiads, cn_contest, aops_forum, amc_aime, inequalities, olympiads_ref, number_theory: exam papers and forums, no synthetic sources); generations by DeepSeek-R1 (MIT).",
+      "filters": {
+        "rules": [
+          "user: problem; assistant: the first generation with correctness_math_verify and is_reasoning_complete true",
+          "reasoning_content: the text between <think> and </think>, stripped; content: the rest, stripped"
+        ]
+      },
+      "thinking_mode": "thinking",
+      "target": 180000,
+      "stop_gap": 1800,
+      "files": [
+        {
+          "path": "data/train-00000-of-00010.parquet",
+          "size": 213636225,
+          "sha256": "ccc3a95e4875dc4cff9bec2f0fb1c93e4c9cbb24fb24853fd0b96c416e1a263c",
+          "url": "https://huggingface.co/datasets/open-r1/OpenR1-Math-220k/resolve/e4e141ec9dea9f8326f4d347be56105859b2bd68/data/train-00000-of-00010.parquet"
+        }
+      ]
+    },
+    {
+      "key": "arxiv",
+      "category": "long",
+      "repo": "common-pile/arxiv_papers_filtered",
+      "revision": "033cf7f53f9b348deec868c1a5a48484f3ee9e52",
+      "license": [
+        "CC-BY",
+        "CC-BY-SA",
+        "CC0"
+      ],
+      "url": "https://huggingface.co/datasets/common-pile/arxiv_papers_filtered",
+      "provenance": "Human-written arXiv papers (Common Pile v0.1), each with its own licence in metadata.license.",
+      "filters": {
+        "licenses": [
+          "Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/",
+          "Creative Commons - Attribution - https://creativecommons.org/licenses/by/3.0/",
+          "Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/",
+          "Creative Commons Zero - Public Domain - https://creativecommons.org/publicdomain/zero/1.0/"
+        ],
+        "rules": [
+          "text: the text column, raw; whole documents of long_tokens only"
+        ]
+      },
+      "target": 180000,
+      "stop_gap": 8193,
+      "files": [
+        {
+          "path": "arxiv-papers-0007.json.gz",
+          "size": 210893770,
+          "sha256": "3c930859c88959b37519b77f597da9ccbb5bb2825bba1458d216f9ec5c94a90c",
+          "url": "https://huggingface.co/datasets/common-pile/arxiv_papers_filtered/resolve/033cf7f53f9b348deec868c1a5a48484f3ee9e52/arxiv-papers-0007.json.gz"
+        }
+      ]
+    }
+  ]
+}

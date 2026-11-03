@@ -15,7 +15,9 @@ from pathlib import Path
 import torch
 
 from ttiom import paths
-from ttiom.ref import dump, fixtures, golden, prompts, resources
+from ttiom.quality.ids import TEXTS_DIR
+from ttiom.ref import calibration, dump, fixtures, golden, prompts, resources
+from ttiom.ref.calibration import sources
 from ttiom.ref.model import Model, Rounding
 from ttiom.ref.weights import CheckpointSource
 
@@ -218,6 +220,60 @@ def _golden_compare(args: argparse.Namespace) -> int:
     return 0
 
 
+# profile
+
+
+def _profile_fetch_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--sources", metavar="FILE", type=Path, default=sources.COMMITTED, help="the sources file")
+    parser.add_argument("--dir", metavar="DIR", type=Path, help="the set (default $TTIOM_DATA_DIR/calibration)")
+
+
+def _profile_fetch(args: argparse.Namespace) -> int:
+    fetched = calibration.fetch(args.sources, args.dir)
+    cal = fetched.calibration
+    documents = sum(ds["documents"] for ds in cal["datasets"].values())
+    print(f"downloaded {fetched.downloaded} bytes; {documents} documents, {cal['tokens']} tokens")
+    for name, c in cal["categories"].items():
+        print(f"{name}\t{c['tokens']}\t{c['share']:.4f}\t(target {c['target_share']:.4f})")
+    return 0
+
+
+def _profile_check_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--dir", metavar="DIR", type=Path, help="the set (default $TTIOM_DATA_DIR/calibration)")
+    parser.add_argument("--teacher-texts", metavar="DIR", type=Path, default=TEXTS_DIR, help="default data/teacher")
+
+
+def _profile_check(args: argparse.Namespace) -> int:
+    found = calibration.check(args.dir, args.teacher_texts)
+    print(f"{found.shared} token 13-grams shared with the Teacher texts; {found.dropped} dropped by fetch")
+    for problem in found.problems:
+        print(f"FAIL: {problem}")
+    print(f"FAIL: {len(found.problems)} violations" if found.problems else "the set passes")
+    return 1 if found.problems else 0
+
+
+PROFILE_COMMANDS: dict[str, Command] = {
+    "fetch": Command(
+        "download the pinned sources and write the Calibration Set", _profile_fetch_arguments, _profile_fetch
+    ),
+    "check": Command(
+        "check the Calibration Set: ids, documents, span rules, shares, Teacher overlap",
+        _profile_check_arguments,
+        _profile_check,
+    ),
+}
+
+
+def _profile_arguments(parser: argparse.ArgumentParser) -> None:
+    sub = parser.add_subparsers(dest="profile_command", required=True, metavar="COMMAND")
+    for name, command in PROFILE_COMMANDS.items():
+        command.add_arguments(sub.add_parser(name, help=command.help, description=command.help))
+
+
+def _profile(args: argparse.Namespace) -> int:
+    return PROFILE_COMMANDS[args.profile_command].run(args)
+
+
 COMMANDS: dict[str, Command] = {
     "run": Command("a prefill, then greedy decode steps; prints JSON", _run_arguments, _run),
     "generate": Command("greedy chat reply until EOS or --max-new; prints its text", _generate_arguments, _generate),
@@ -230,6 +286,7 @@ COMMANDS: dict[str, Command] = {
         _golden_compare_arguments,
         _golden_compare,
     ),
+    "profile": Command("the Calibration Set and the Usage Profile", _profile_arguments, _profile),
 }
 
 

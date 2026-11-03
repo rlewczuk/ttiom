@@ -241,11 +241,13 @@ def test_read_trace_reads_engine_records_and_skips_unknown_types_as_the_doc_does
     assert promotions.tolist() == [(42, 1, 17, -1)]
 
 
-def test_read_trace_stops_at_a_known_record_too_small_for_its_fixed_part(tmp_path):
-    for record_type in (1, 2):
-        path = tmp_path / f"short{record_type}.rt"
-        path.write_bytes(_file_header() + _hand_built()[0] + struct.pack("<IH10x", 16, record_type))
-        assert [r[0] for r in traces.read_trace(path)] == ["step"]
+@pytest.mark.parametrize("tail", [b"", bytes(64)], ids=["at-end", "zeros-after"])
+@pytest.mark.parametrize("record_type", [1, 2])
+def test_read_trace_stops_at_a_known_record_too_small_for_its_fixed_part(tmp_path, record_type, tail):
+    path = tmp_path / f"short{record_type}-{len(tail)}.rt"
+    path.write_bytes(_file_header() + _hand_built()[0] + struct.pack("<IH10x", 16, record_type) + tail)
+    records = _assert_same_records(path, count=1)
+    assert [r[0] for r in records] == ["step"]
 
 
 @pytest.mark.parametrize(("data", "match"), [(b"TTIOM-RX" + bytes(120), "magic"), (_file_header(major=2), "major")])

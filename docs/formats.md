@@ -871,6 +871,7 @@ def read_trace(path):
     assert b[:8] == b"TTIOM-RT" and u(b, 8, 2) == 1, "not a v1 routing trace"
     off = u(b, 12, 4)
     while off + 8 <= len(b) and 8 <= (size := u(b, off, 4)) <= len(b) - off and size % 8 == 0:
+        if u(b, off + 4, 2) in (1, 2) and size < 40: break  # fixed part past the record: corrupt
         if u(b, off + 4, 2) == 1:
             h = fixed(b, STEP, off)
             n, k = h["tokens"] * h["k"], h["k"]

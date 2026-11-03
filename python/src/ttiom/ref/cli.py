@@ -16,7 +16,7 @@ import torch
 
 from ttiom import paths
 from ttiom.quality.ids import TEXTS_DIR
-from ttiom.ref import calibration, dump, fixtures, golden, prompts, resources
+from ttiom.ref import calibration, dump, fixtures, golden, ista, prompts, resources
 from ttiom.ref.calibration import sources
 from ttiom.ref.model import Model, Rounding
 from ttiom.ref.weights import CheckpointSource
@@ -32,9 +32,28 @@ class Command:
 
 
 def make_model(args: argparse.Namespace) -> Model:
-    """The one place where the CLI builds a Model; n_layers None runs every layer of the config."""
-    return Model(
-        CheckpointSource(paths.checkpoint_dir()), n_layers=getattr(args, "layers", None), rounding=Rounding.official()
+    """The one place where the CLI builds a Model; n_layers None runs every layer of the config. --source and
+    --rounding default to the original checkpoint and the official rounding."""
+    if getattr(args, "source", "original") == "ista":
+        source = ista.IstaSource()
+    else:
+        source = CheckpointSource(paths.checkpoint_dir())
+    rounding = dump.ROUNDINGS[getattr(args, "rounding", "official")]
+    return Model(source, n_layers=getattr(args, "layers", None), rounding=rounding)
+
+
+def add_model_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--source",
+        choices=("original", "ista"),
+        default="original",
+        help="the weights: the original checkpoint, or ISTA's IQ2_XS GGUF in $TTIOM_ISTA_DIR (default original)",
+    )
+    parser.add_argument(
+        "--rounding",
+        choices=tuple(dump.ROUNDINGS),
+        default="official",
+        help="model.py's activation rounding, or none (default official)",
     )
 
 
@@ -77,6 +96,7 @@ def _run_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--layers", metavar="N", type=_count(1), help="run blocks 0..N-1 only (default: all)")
     parser.add_argument("--dump", metavar="DIR", type=Path, help="write the dump files of every layer and top here")
     parser.add_argument("--points", choices=sorted(dump.POINT_SETS), help="the point set of --dump (default all)")
+    add_model_arguments(parser)
 
 
 def _run(args: argparse.Namespace) -> int:
@@ -98,6 +118,7 @@ def _run(args: argparse.Namespace) -> int:
 def _generate_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--chat", metavar="S", required=True, help="S as one user turn of the chat template")
     parser.add_argument("--max-new", metavar="N", type=_count(1), default=32, help="new ids at most (default 32)")
+    add_model_arguments(parser)
 
 
 def _generate(args: argparse.Namespace) -> int:
@@ -120,6 +141,7 @@ def _generate(args: argparse.Namespace) -> int:
 def _ppl_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("files", metavar="FILE", nargs="+", type=Path)
     parser.add_argument("--tokens", metavar="N", type=_count(2), default=1000, help="tokens per file (default 1000)")
+    add_model_arguments(parser)
 
 
 def _ppl(args: argparse.Namespace) -> int:
@@ -274,6 +296,23 @@ def _profile(args: argparse.Namespace) -> int:
     return PROFILE_COMMANDS[args.profile_command].run(args)
 
 
+# ista-crosscheck
+
+
+def _crosscheck_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--llama-perplexity", metavar="PATH", type=Path, required=True, help="a CPU llama-perplexity")
+    parser.add_argument("--threads", metavar="N", type=_count(1), help="llama-perplexity's -t")
+    parser.add_argument(
+        "--rounding", choices=tuple(dump.ROUNDINGS), default="none", help="REF-ISTA's rows to compare (default none)"
+    )
+
+
+def _crosscheck(args: argparse.Namespace) -> int:
+    from ttiom.ref import ista_fixtures
+
+    return ista_fixtures.crosscheck(args.llama_perplexity, args.threads, args.rounding)
+
+
 COMMANDS: dict[str, Command] = {
     "run": Command("a prefill, then greedy decode steps; prints JSON", _run_arguments, _run),
     "generate": Command("greedy chat reply until EOS or --max-new; prints its text", _generate_arguments, _generate),
@@ -287,6 +326,11 @@ COMMANDS: dict[str, Command] = {
         _golden_compare,
     ),
     "profile": Command("the Calibration Set and the Usage Profile", _profile_arguments, _profile),
+    "ista-crosscheck": Command(
+        "llama-perplexity on ISTA's IQ2_XS against ista-rows' KL base file; writes crosscheck.json",
+        _crosscheck_arguments,
+        _crosscheck,
+    ),
 }
 
 

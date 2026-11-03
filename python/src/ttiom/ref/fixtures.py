@@ -32,7 +32,7 @@ _REF = "python/src/ttiom/ref"
 _PREFIX = "ttiom-ref fixtures:"
 
 # Modules that `ttiom-ref fixtures` imports before it runs, so that their register() calls happen.
-MODULES: tuple[str, ...] = ()
+MODULES: tuple[str, ...] = ("ttiom.ref.ista_fixtures",)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -190,6 +190,13 @@ class Registry:
             print(f"{_PREFIX} failed: {', '.join(failed)}; skipped: {', '.join(skipped) or '-'}", file=sys.stderr)
             return 1
         return 0
+
+    def status(self, name: str) -> str:
+        """up-to-date, stale or missing, as --list prints it; evaluates every fixture's inputs. KeyError for an
+        unknown name."""
+        f = self.fixtures[name]
+        hashes, _ = self._hashes(self._order())
+        return self._status(f, hashes[name])
 
     def _dir(self, f: Fixture) -> Path:
         return paths.data_dir() / f.out

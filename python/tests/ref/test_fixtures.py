@@ -402,6 +402,19 @@ def test_list_prints_up_to_date_stale_and_missing(world, capsys):
     ]
 
 
+def test_status_is_the_list_status_of_one_fixture(world, capsys):
+    state = {"b": 1}
+    world.fake("a")
+    world.fake("b", inputs=lambda: {"v": state["b"]}, after=["a"])
+    assert fixtures.REGISTRY.status("b") == "missing"
+    assert _fixtures(capsys)[0] == 0
+    assert fixtures.REGISTRY.status("b") == "up-to-date"
+    state["b"] = 2
+    assert fixtures.REGISTRY.status("b") == "stale"
+    with pytest.raises(KeyError):
+        fixtures.REGISTRY.status("nope")
+
+
 def test_only_builds_the_named_fixtures_and_refuses_unknown_names(world, capsys):
     world.fake("a")
     world.fake("b")
@@ -527,7 +540,9 @@ def test_two_rounding_builds_give_byte_identical_files(tmp_path):
 
 
 def test_ref_registers_its_four_fixtures():
-    assert {n: f.out for n, f in fixtures.REGISTRY.fixtures.items()} == {
+    # REF-ISTA's fixtures register too once ttiom.ref.ista_fixtures is imported
+    own = {n: f.out for n, f in fixtures.REGISTRY.fixtures.items() if not f.out.startswith("ref/ista/")}
+    assert own == {
         "fast": "ref/fast",
         "full": "ref/full",
         "long": "ref/long",

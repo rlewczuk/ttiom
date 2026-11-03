@@ -131,6 +131,67 @@ def write_checkpoint(dir: Path | str, args: ModelArgs, seed: int) -> Path:
     return root
 
 
+def _gguf_array(t: torch.Tensor, qtype) -> np.ndarray:
+    """t in GGUF type qtype, as the array GGUFWriter.add_tensor takes with raw_dtype=qtype: model order, outer
+    first; quantized types as their bytes."""
+    from gguf import GGMLQuantizationType as Q
+    from gguf import quants
+
+    if qtype == Q.BF16:
+        return t.bfloat16().view(torch.int16).numpy().view(np.uint8).reshape(*t.shape[:-1], -1)
+    x = t.float().numpy()
+    return x if qtype == Q.F32 else quants.quantize(x, qtype)
+
+
+def write_ista_gguf(dir: Path | str, source, types, build: str = "IQ2_XS") -> Path:
+    """A small GGUF set in ISTA's layout from `source` (a CheckpointSource): the 4 shards of `build` and the Engram
+    file, through the inverse of ista.NAME_MAP. types(name, checkpoint dtype) gives each tensor's GGUF type (F32, BF16
+    or Q8_0: gguf-py cannot quantize the IQ types). Routed Experts are stacked per layer and go into shards 1-3 by
+    layer, the dense tensors into shard 4. Returns `dir`."""
+    from gguf import GGUFWriter
+
+    from ttiom.ref import ista
+    from ttiom.ref.weights import checkpoint_dtype
+
+    root = Path(dir)
+    root.mkdir(parents=True, exist_ok=True)
+    args = source.config()
+    files = [*ista.shard_files(build), ista.ENGRAM_FILE]
+    tensors: list[list[tuple[str, np.ndarray, object]]] = [[] for _ in files]
+
+    def add(slot: int, name: str, t: torch.Tensor, gguf_shape: tuple[int, ...] | None = None):
+        qtype = types(name, checkpoint_dtype(name))
+        if gguf_shape is not None:
+            t = t.reshape(gguf_shape)
+        tensors[slot].append((ista.gguf_name(name)[0], _gguf_array(t, qtype), qtype))
+
+    for name in checkpoint_layout(dataclasses.replace(args, engram_layer_ids=(), engram_num_embeddings=())):
+        if name.endswith((".scale", "bias_vl")) or ".experts." in name:
+            continue
+        t = source.tensor(name)
+        shape = None
+        if name.endswith("attn.wo_a.weight"):
+            shape = (args.o_groups, t.shape[0] // args.o_groups, t.shape[1])
+        add(3, name, t, shape)
+    for layer in range(args.n_layers):
+        experts = [source.expert(layer, e) for e in range(args.n_routed_experts)]
+        for i, w in enumerate(("w1", "w2", "w3")):
+            add(layer % 3, f"layers.{layer}.ffn.experts.0.{w}.weight", torch.stack([x[i] for x in experts]))
+    for layer, n_rows in zip(args.engram_layer_ids, args.engram_num_embeddings, strict=True):
+        for k in ("wkv.weight", "q_weight", "k_weight"):
+            add(3, f"layers.{layer}.engram.{k}", source.tensor(f"layers.{layer}.engram.{k}"))
+        add(4, f"layers.{layer}.engram.embed.weight", source.engram_rows(layer, torch.arange(n_rows)))
+    for f, entries in zip(files, tensors, strict=True):
+        writer = GGUFWriter(root / f, "deepseek41")
+        for gname, array, qtype in entries:
+            writer.add_tensor(gname, array, raw_dtype=qtype)
+        writer.write_header_to_file()
+        writer.write_kv_data_to_file()
+        writer.write_tensors_to_file()
+        writer.close()
+    return root
+
+
 _MIX = ("pre", "post", "comb")
 
 _MODEL_PY: types.ModuleType | None = None

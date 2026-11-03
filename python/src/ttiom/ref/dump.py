@@ -55,6 +55,10 @@ def point_names(points: str | Iterable[str]) -> frozenset[str]:
     return frozenset(out)
 
 
+# The roundings the CLI and the fixtures select by name.
+ROUNDINGS: dict[str, Rounding] = {"official": Rounding.official(), "none": Rounding.none()}
+
+
 def rounding_name(r: Rounding) -> str:
     """`official` (every field on), `none` (every field off), or the enabled fields joined by `+`, in field order."""
     on = [f.name for f in dataclasses.fields(r) if getattr(r, f.name)]

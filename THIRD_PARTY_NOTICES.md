@@ -255,6 +255,18 @@ https://github.com/ggml-org/llama.cpp
     (L3632-3749), over a small `Vocab` struct instead of `llama_vocab`, for the
     JoyAI pre-tokenizer only, without LSTRIP/RSTRIP, and with the partition's
     quadratic `std::next` replaced by tracking the previous fragment.
+- `ggml/src/ggml-quants.c` `quantize_row_q8_K_ref` and `nearest_int`, at the
+  same commit → `quantize_q8_k` in `python/src/ttiom/ref/ista.py`: ported to
+  torch over blocks of 256 values in float32, without `bsums`.
+- `conversion/deepseek.py` `_map_dsv4_tensor_name`, at the same commit →
+  `NAME_MAP` in `python/src/ttiom/ref/ista.py`: the tensor names, inverted into
+  a table from GGUF name to checkpoint name.
+- `tools/perplexity/perplexity.cpp`, at the same commit: the `log_softmax`
+  encoding and the `--kl-divergence-base` file layout → `write_kld_base` in
+  `python/src/ttiom/ref/ista_fixtures.py`, ported to torch; the format of its
+  KL summary → `parse_kld` there. `ttiom-ref ista-crosscheck` calls a
+  `llama-perplexity` binary given on its command line; no llama.cpp binary or
+  build is committed.
 - gguf-py at the same commit (`gguf-py/`, package `gguf` 0.19.0) is a Python
   dependency pinned in `python/pyproject.toml`, not vendored.
 

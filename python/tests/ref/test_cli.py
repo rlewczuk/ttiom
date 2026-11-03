@@ -11,7 +11,8 @@ import torch
 import torch.nn.functional as F
 
 from ttiom import paths
-from ttiom.ref import Model, cli, golden, prompts, tokenizer
+from ttiom.ref import Model, Rounding, cli, golden, ista, prompts, tokenizer
+from ttiom.ref.testing import write_ista_gguf
 from ttiom.ref.weights import CheckpointSource
 
 from .conftest import CachedSource
@@ -81,6 +82,53 @@ def test_run_text_and_chat_prompts(capsys):
     assert got["prompt"] == [0, *prompts.tokenize("Hello world")] and len(got["decode"]) == 1
     _, out, _ = _main(capsys, "run", "--chat", "Hi", "--decode", "0", "--layers", "1")
     assert json.loads(out)["prompt"] == prompts.chat("Hi")
+
+
+@pytest.fixture(scope="module")
+def ista_gguf(source, tmp_path_factory):
+    """The tools checkpoint as an ISTA GGUF: every quantized weight stored as F32, which holds it exactly."""
+    return write_ista_gguf(
+        tmp_path_factory.mktemp("ista"), source, lambda name, stored: ista.Q.BF16 if stored == "BF16" else ista.Q.F32
+    )
+
+
+def test_run_source_ista_gives_the_ids_of_the_original(capsys, tmp_path, monkeypatch, ista_gguf):
+    monkeypatch.setenv("TTIOM_ISTA_DIR", str(ista_gguf))
+    f = tmp_path / "ids.json"
+    f.write_text(json.dumps([0, 523, 9081, 33, 1200, 77, 4096]))
+
+    outs = [_main(capsys, "run", "--ids", str(f), "--decode", "3", "--source", s)[1] for s in ("original", "ista")]
+
+    assert json.loads(outs[0]) == json.loads(outs[1])
+
+
+def test_make_model_takes_source_and_rounding(monkeypatch, ista_gguf):
+    monkeypatch.setenv("TTIOM_ISTA_DIR", str(ista_gguf))
+    for command in ("run --text a", "generate --chat a", "ppl f"):
+        argv = command.split()
+        default = cli.make_model(_parse([*argv]))
+        assert default.rounding == Rounding.official() and default.source is not None
+        assert not isinstance(default.source, ista.IstaSource)
+        model = cli.make_model(_parse([*argv, "--source", "ista", "--rounding", "none"]))
+        assert isinstance(model.source, ista.IstaSource) and model.source.dir == ista_gguf
+        assert model.rounding == Rounding.none()
+
+
+def test_rounding_none_changes_the_logits(capsys, source):
+    ids = torch.tensor([[0, 523, 9081, 33, 1200, 77, 4096]])
+    official = Model(source).prefill(ids)
+    none = cli.make_model(_parse(["run", "--text", "a", "--rounding", "none"])).prefill(ids)
+
+    assert torch.equal(none, Model(source, rounding=Rounding.none()).prefill(ids))
+    assert not torch.equal(none, official)
+
+
+def _parse(argv):
+    parser = cli.argparse.ArgumentParser()
+    sub = parser.add_subparsers(dest="command")
+    for name, command in cli.COMMANDS.items():
+        command.add_arguments(sub.add_parser(name))
+    return parser.parse_args(argv)
 
 
 @pytest.mark.parametrize(

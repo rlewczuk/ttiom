@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# Quickcheck: scripts/check-style, configure (first time only) and build, then the
+# `host` tests and the `device` tests, each through scripts/device-run; only the
+# device tests take the device lock. Stops at the first failing step. Target:
+# under 5 minutes.
+#
+#   scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]
+#
+# --timeout: the limit of each test step (default 600). -R applies to both labels:
+# a label with no matching test is skipped, but no match in either fails.
+#
+# Exit: 0 pass, 1 tests failed (or none matched), 2 configure/build failed,
+# 3 style, 64 usage or environment, 70 device reset failed, 75 device lock busy,
+# 124 timeout. Full log: <build>/quickcheck.log. See AGENTS.md.
+
+set -uo pipefail
+here=$(dirname "$(realpath "$0")")
+. "$here/lib/machine.sh"
+
+usage() { die "usage: scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]"; }
+build=$top/build regex= limit=600
+while [ $# -gt 0 ]; do
+    case $1 in
+        --build-dir) [ $# -ge 2 ] || usage; build=$(realpath -m "$2"); shift 2 ;;
+        -R) [ $# -ge 2 ] || usage; regex=$2; shift 2 ;;
+        --timeout) [[ ${2:-} =~ ^[1-9][0-9]*$ ]] || usage; limit=$2; shift 2 ;;
+        *) usage ;;
+    esac
+done
+mkdir -p "$build" || die "cannot create $build"
+export TT_METAL_LOGS_PATH=${TT_METAL_LOGS_PATH:-$build}
+
+log=$build/quickcheck.log
+: > "$log"
+rm -f "$build"/quickcheck-{host,device}.log
+start=$SECONDS
+show_tail() { echo "--- last $1 lines of $log ---"; tail -n "$1" "$log"; }
+
+log_step "$log" style "$here/check-style"
+if ! "$here/check-style" >> "$log" 2>&1; then
+    show_tail 40; echo "quickcheck: FAIL style"; exit 3
+fi
+
+t0=$SECONDS
+if ! configure_build "$build" "$log"; then
+    show_tail 40; echo "quickcheck: FAIL build"; exit 2
+fi
+t_build=$((SECONDS - t0))
+
+filter=()
+[ -z "$regex" ] || filter=(-R "$regex")
+# A label without matching tests is skipped, so the device lock is never taken for nothing.
+count() { ctest --test-dir "$build" -N -L "$1" "${filter[@]}" | sed -n 's/^Total Tests: //p'; }
+n_host=$(count host) n_device=$(count device)
+if ! [[ $n_host =~ ^[0-9]+$ && $n_device =~ ^[0-9]+$ ]]; then
+    echo "quickcheck: FAIL cannot list the tests of $build"; exit 2
+fi
+if [ $((n_host + n_device)) -eq 0 ]; then
+    echo "quickcheck: FAIL no tests match -L host or -L device${regex:+ with -R $regex}"; exit 1
+fi
+
+t_host=0 t_wait=0 t_device=0
+times() { echo "build ${t_build}s, host tests ${t_host}s, device lock wait ${t_wait}s, device tests ${t_device}s, total $((SECONDS - start))s"; }
+
+# run_tests LABEL [DEVICE_RUN_OPTION...]: one test step through device-run. Its log holds
+# device-run's messages too: on a pipe whose reader has gone, a reset reports failure.
+run_tests() {
+    local label=$1; shift
+    local cmd=("$here/device-run" "$@" --timeout "$limit" --
+        ctest --test-dir "$build" -L "$label" --output-on-failure --no-tests=error "${filter[@]}")
+    log_step "$log" "$label" "${cmd[@]}"
+    "${cmd[@]}" > "$build/quickcheck-$label.log" 2>&1
+    local st=$?
+    cat "$build/quickcheck-$label.log" >> "$log"
+    return $st
+}
+
+# fail LABEL STATUS: exit with quickcheck's code for device-run's STATUS. device-run
+# has already reset the device after a failed --device step.
+fail() {
+    local label=$1 st=$2 failed
+    show_tail 60
+    case $st in
+        124 | 137) echo "quickcheck: FAIL timeout after ${limit}s in the $label tests ($(times))"; exit 124 ;;
+        75) echo "quickcheck: FAIL device lock busy ($TTIOM_LOCK_DIR/device.lock; $(times))"; exit 75 ;;
+        70) echo "quickcheck: FAIL device reset ($TTIOM_DEVICE_RESET)"; exit 70 ;;
+        64) echo "quickcheck: FAIL $label tests: usage or environment (see the device-run: line)"; exit 64 ;;
+        127) echo "quickcheck: FAIL $label tests: cannot run ctest"; exit 64 ;;
+    esac
+    # "  5 - device_x (Failed)    device": the name and status, without ctest's label column.
+    failed=$(sed -n '/tests FAILED:/,$p' "$build/quickcheck-$label.log" |
+        sed -nE 's/^[[:space:]]+[0-9]+ - ([^[:space:]]+ \([^)]*\)).*/\1/p' | paste -sd ';' -)
+    echo "quickcheck: FAIL tests: ${failed:-see log} ($(times))"
+    exit 1
+}
+
+if [ "$n_host" -gt 0 ]; then
+    t0=$SECONDS
+    run_tests host; st=$?
+    t_host=$((SECONDS - t0))
+    [ $st -eq 0 ] || fail host $st
+else
+    echo "== $(date +%T) host: skipped, no matching test" >> "$log"
+fi
+
+if [ "$n_device" -gt 0 ]; then
+    t0=$SECONDS
+    run_tests device --device; st=$?
+    # No "acquired" line: the lock was inherited from an outer device-run, or never came.
+    t_wait=$(sed -n 's/^device-run: acquired device\.lock after \([0-9]*\) s$/\1/p' "$build/quickcheck-device.log")
+    [ $st -ne 75 ] || t_wait=$((SECONDS - t0))
+    t_wait=${t_wait:-0} t_device=$((SECONDS - t0 - ${t_wait:-0}))
+    [ $st -eq 0 ] || fail device $st
+else
+    echo "== $(date +%T) device: skipped, no matching test" >> "$log"
+fi
+
+echo "quickcheck: PASS ($((n_host + n_device)) tests; $(times))"

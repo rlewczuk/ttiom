@@ -1,0 +1,155 @@
+// Package queue serves one request at a time and streams token events.
+package queue
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"sync"
+	"time"
+)
+
+// Request is one line of the engine's stdin.
+type Request struct {
+	ID          string   `json:"id"`
+	Text        string   `json:"text,omitempty"`
+	Tokens      []int32  `json:"tokens,omitempty"`
+	Temperature float64  `json:"temperature"`
+	TopP        float64  `json:"top_p"`
+	TopK        int      `json:"top_k"`
+	Seed        uint64   `json:"seed"`
+	MaxTokens   int      `json:"max_tokens"`
+	Stop        []string `json:"stop,omitempty"`
+}
+
+// Event is one line of the engine's stdout.
+type Event struct {
+	ID     string  `json:"id"`
+	Token  int32   `json:"token,omitempty"`
+	Piece  string  `json:"piece,omitempty"`
+	Finish string  `json:"finish,omitempty"`
+	Millis float64 `json:"ms,omitempty"`
+}
+
+var ErrClosed = errors.New("queue: closed")
+
+type Queue struct {
+	mu      sync.Mutex
+	pending []Request
+	cancel  map[string]context.CancelFunc
+	wake    chan struct{}
+	closed  bool
+}
+
+func New() *Queue {
+	return &Queue{cancel: make(map[string]context.CancelFunc), wake: make(chan struct{}, 1)}
+}
+
+// Push appends a request; it never blocks.
+func (q *Queue) Push(r Request) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.closed {
+		return ErrClosed
+	}
+	q.pending = append(q.pending, r)
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+// Cancel stops a running request or drops a pending one.
+func (q *Queue) Cancel(id string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if c, ok := q.cancel[id]; ok {
+		c()
+		return true
+	}
+	for i, r := range q.pending {
+		if r.ID == id {
+			q.pending = append(q.pending[:i], q.pending[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (q *Queue) next(ctx context.Context) (Request, error) {
+	for {
+		q.mu.Lock()
+		if len(q.pending) > 0 {
+			r := q.pending[0]
+			q.pending = q.pending[1:]
+			q.mu.Unlock()
+			return r, nil
+		}
+		closed := q.closed
+		q.mu.Unlock()
+		if closed {
+			return Request{}, ErrClosed
+		}
+		select {
+		case <-ctx.Done():
+			return Request{}, ctx.Err()
+		case <-q.wake:
+		}
+	}
+}
+
+// Generate is what the engine does with one request.
+type Generate func(ctx context.Context, r Request, emit func(Event)) (string, error)
+
+// Run serves requests until the context ends or the queue closes.
+func (q *Queue) Run(ctx context.Context, gen Generate, out io.Writer) error {
+	w := bufio.NewWriter(out)
+	enc := json.NewEncoder(w)
+	for {
+		r, err := q.next(ctx)
+		if err != nil {
+			return err
+		}
+		rctx, cancel := context.WithCancel(ctx)
+		q.mu.Lock()
+		q.cancel[r.ID] = cancel
+		q.mu.Unlock()
+
+		start := time.Now()
+		finish, gerr := gen(rctx, r, func(e Event) {
+			e.ID = r.ID
+			_ = enc.Encode(e)
+			_ = w.Flush()
+		})
+		switch {
+		case errors.Is(gerr, context.Canceled):
+			finish = "cancelled"
+		case gerr != nil:
+			finish = "error"
+			fmt.Fprintf(io.Discard, "request %s: %v\n", r.ID, gerr)
+		}
+		_ = enc.Encode(Event{ID: r.ID, Finish: finish, Millis: float64(time.Since(start).Microseconds()) / 1e3})
+		_ = w.Flush()
+
+		q.mu.Lock()
+		delete(q.cancel, r.ID)
+		q.mu.Unlock()
+		cancel()
+	}
+}
+
+// Close wakes Run; pending requests are dropped.
+func (q *Queue) Close() {
+	q.mu.Lock()
+	q.closed = true
+	q.pending = nil
+	q.mu.Unlock()
+	select {
+	case q.wake <- struct{}{}:
+	default:
+	}
+}

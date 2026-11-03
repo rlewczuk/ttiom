@@ -3,8 +3,8 @@
 #
 # Style check: the dev group's clang-format (with .clang-format) on the tracked
 # C++ files, then ruff check and ruff format on python/, tools/golden/,
-# test/loader/ and test/placement/. Runs every check and names each failing
-# tool on stderr. Works from any directory.
+# test/loader/, test/placement/ and test/tokenizer/. Runs every check and names
+# each failing tool on stderr. Works from any directory.
 #
 #   scripts/check-style [--fix]      (--fix rewrites the files instead)
 #
@@ -43,11 +43,11 @@ if [ ${#cpp[@]} -gt 0 ]; then
 fi
 
 if [ -n "$fix" ]; then
-    tool ruff check --fix python tools/golden test/loader test/placement || fail "ruff check"
-    tool ruff format python tools/golden test/loader test/placement || fail "ruff format"
+    tool ruff check --fix python tools/golden test/loader test/placement test/tokenizer || fail "ruff check"
+    tool ruff format python tools/golden test/loader test/placement test/tokenizer || fail "ruff format"
 else
-    tool ruff check python tools/golden test/loader test/placement || fail "ruff check"
-    tool ruff format --check python tools/golden test/loader test/placement || fail "ruff format"
+    tool ruff check python tools/golden test/loader test/placement test/tokenizer || fail "ruff check"
+    tool ruff format --check python tools/golden test/loader test/placement test/tokenizer || fail "ruff format"
 fi
 
 exit $failed

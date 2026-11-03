@@ -1,0 +1,129 @@
+//! Heat scores for expert placement: decayed pick counts per (layer, expert).
+
+use std::collections::BinaryHeap;
+use std::cmp::Reverse;
+use std::fmt;
+
+/// Multiplier applied every `DECAY_PERIOD` tokens.
+pub const DECAY: f32 = 0.9;
+pub const DECAY_PERIOD: u32 = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ExpertId {
+    pub layer: u16,
+    pub expert: u16,
+}
+
+impl fmt::Display for ExpertId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "L{:02}/E{:03}", self.layer, self.expert)
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct Heat {
+    experts: usize,
+    score: Vec<f32>,
+    tokens: u32,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum HeatError {
+    LayerOutOfRange { layer: u16, layers: usize },
+    ExpertOutOfRange(ExpertId),
+}
+
+impl Heat {
+    /// Scores start from the profile counts, scaled to about `target` per layer.
+    pub fn from_profile(counts: &[Vec<u64>], target: f32) -> Self {
+        let experts = counts.first().map_or(0, |l| l.len());
+        let mut score = Vec::with_capacity(counts.len() * experts);
+        for layer in counts {
+            let total: u64 = layer.iter().sum();
+            let scale = if total == 0 { 0.0 } else { target / total as f32 };
+            score.extend(layer.iter().map(|&c| c as f32 * scale));
+        }
+        Heat { experts, score, tokens: 0 }
+    }
+
+    fn index(&self, id: ExpertId) -> Result<usize, HeatError> {
+        let layers = self.score.len() / self.experts.max(1);
+        if usize::from(id.layer) >= layers {
+            return Err(HeatError::LayerOutOfRange { layer: id.layer, layers });
+        }
+        if usize::from(id.expert) >= self.experts {
+            return Err(HeatError::ExpertOutOfRange(id));
+        }
+        Ok(usize::from(id.layer) * self.experts + usize::from(id.expert))
+    }
+
+    /// A decode pick adds 1; a prompt pick adds its count.
+    pub fn add(&mut self, id: ExpertId, picks: u32) -> Result<(), HeatError> {
+        let i = self.index(id)?;
+        self.score[i] += picks as f32;
+        Ok(())
+    }
+
+    pub fn advance(&mut self, tokens: u32) {
+        let before = self.tokens / DECAY_PERIOD;
+        self.tokens = self.tokens.saturating_add(tokens);
+        let periods = self.tokens / DECAY_PERIOD - before;
+        if periods > 0 {
+            let f = DECAY.powi(periods as i32);
+            self.score.iter_mut().for_each(|s| *s *= f);
+        }
+    }
+
+    pub fn get(&self, id: ExpertId) -> Option<f32> {
+        self.index(id).ok().map(|i| self.score[i])
+    }
+
+    /// The `n` coldest experts of a layer, coldest first.
+    pub fn coldest(&self, layer: u16, n: usize) -> Vec<ExpertId> {
+        let start = usize::from(layer) * self.experts;
+        let Some(row) = self.score.get(start..start + self.experts) else {
+            return Vec::new();
+        };
+        let mut heap = BinaryHeap::new();
+        for (e, &s) in row.iter().enumerate() {
+            heap.push((Reverse((s * 1e6) as i64), Reverse(e)));
+        }
+        heap.into_iter()
+            .take(n)
+            .map(|(_, Reverse(e))| ExpertId { layer, expert: e as u16 })
+            .collect()
+    }
+
+    /// Swap rule: a cold expert replaces a hot one when heat_in > 1.25 * heat_out + 1.
+    pub fn should_swap(&self, incoming: ExpertId, outgoing: ExpertId) -> bool {
+        match (self.get(incoming), self.get(outgoing)) {
+            (Some(i), Some(o)) => i > 1.25 * o + 1.0,
+            _ => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decays_once_per_period() {
+        let mut h = Heat::from_profile(&[vec![1, 1]], 512.0);
+        let id = ExpertId { layer: 0, expert: 1 };
+        assert_eq!(h.get(id), Some(256.0));
+        h.advance(255);
+        assert_eq!(h.get(id), Some(256.0));
+        h.advance(1);
+        assert!((h.get(id).unwrap() - 230.4).abs() < 1e-3);
+    }
+
+    #[test]
+    fn rejects_bad_ids() {
+        let mut h = Heat::from_profile(&[vec![0; 4]], 512.0);
+        assert_eq!(
+            h.add(ExpertId { layer: 3, expert: 0 }, 1),
+            Err(HeatError::LayerOutOfRange { layer: 3, layers: 1 })
+        );
+    }
+}

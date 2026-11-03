@@ -1,0 +1,36 @@
+# Builds the engine and runs the quick checks.
+BUILD   ?= build
+PRESET  ?= default
+JOBS    ?= $(shell nproc)
+CTEST   := ctest --test-dir $(BUILD) --output-on-failure
+
+.PHONY: all configure build test host style clean help
+
+all: build
+
+configure: $(BUILD)/CMakeCache.txt
+
+$(BUILD)/CMakeCache.txt: CMakeLists.txt CMakePresets.json
+	cmake -S . --preset $(PRESET) -B $(BUILD) \
+		-DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+build: configure
+	cmake --build $(BUILD) --parallel $(JOBS)
+
+host: build
+	$(CTEST) -L '^host$$' -j $(JOBS)
+
+test: host
+	@echo "device tests: scripts/device-run --device --timeout 600 -- $(CTEST) -L device"
+
+style:
+	scripts/check-style
+
+%.json: %.json.in
+	sed -e 's|@ROOT@|$(CURDIR)|g' $< > $@
+
+clean:
+	rm -rf $(BUILD)
+
+help:
+	@printf '%-12s %s\n' all 'build everything' host 'run host tests' style 'clang-format and ruff'

@@ -52,3 +52,4 @@ endif()
 
 add_subdirectory(loader)
 add_subdirectory(placement)
+add_subdirectory(tokenizer)

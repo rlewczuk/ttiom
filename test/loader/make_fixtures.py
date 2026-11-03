@@ -10,9 +10,16 @@ Each part (fixtures/<part>.py) writes its files and sets record["<part>"]; see t
 import json
 import sys
 
-from fixtures import common, generic
+from fixtures import (
+    common,
+    engram,
+    generic,
+)
 
-PARTS = [generic]
+PARTS = [
+    generic,
+    engram,
+]
 
 
 def main(argv: list[str] | None = None) -> None:

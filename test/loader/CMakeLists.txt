@@ -35,6 +35,7 @@ set_tests_properties(loader_fixtures_rejects_hidden PROPERTIES PASS_REGULAR_EXPR
 
 add_executable(test_loader
         loader_test.hpp
+        test_engram_file.cpp
         test_gguf.cpp
         test_io.cpp
 )

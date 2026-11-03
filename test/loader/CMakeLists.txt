@@ -40,6 +40,7 @@ add_executable(test_loader
         test_io.cpp
         test_checksum.cpp
         test_device_pack.cpp
+        test_ista.cpp
 )
 
 target_link_libraries(test_loader
@@ -55,3 +56,11 @@ target_compile_definitions(test_loader
 
 ttiom_add_test(NAME host_loader COMMAND test_loader --test-suite=host LABEL host)
 set_tests_properties(host_loader PROPERTIES FIXTURES_REQUIRED loader_fixtures)
+
+# The model cases on $TTIOM_ISTA_DIR; the [ram] case locks ≈148 GB.
+ttiom_add_test(NAME model_loader_ista
+               COMMAND test_loader --test-suite=model --test-case=ista:* --test-case-exclude=*]
+               LABEL model NEEDS TTIOM_ISTA_DIR)
+ttiom_add_test(NAME model_loader_ista_lock
+               COMMAND test_loader --test-suite=model --test-case=ista:*[ram]
+               LABEL model LOCKS ram NEEDS TTIOM_ISTA_DIR)

@@ -14,6 +14,7 @@ from fixtures import (
     common,
     engram,
     generic,
+    ista,
     pack,
 )
 
@@ -21,6 +22,7 @@ PARTS = [
     generic,
     engram,
     pack,
+    ista,
 ]
 
 

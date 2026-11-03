@@ -25,6 +25,10 @@ endif()
 add_library(libttiom STATIC
         src/ttiom.cpp
         include/ttiom/ttiom.hpp
+        src/dense/cpu_mask.cpp
+        src/dense/cpu_mask.hpp
+        src/dense/device.cpp
+        include/ttiom/dense/device.hpp
 )
 
 set_target_properties(libttiom PROPERTIES
@@ -34,6 +38,8 @@ set_target_properties(libttiom PROPERTIES
 target_include_directories(libttiom
     PUBLIC
         ${PROJECT_SOURCE_DIR}/include
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
 )
 
 target_link_libraries(libttiom

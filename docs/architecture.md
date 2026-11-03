@@ -49,7 +49,7 @@ One component per Sub-issue. "Calls" lists the components whose code it calls; e
 
 ### 1.3 Device open
 
-`ttiom::dense::open_device(const DeviceConfig&) -> std::shared_ptr<ttnn::MeshDevice>` (DENSE, part RUNTIME), with `DeviceConfig { int device_id = 0; std::size_t trace_region_bytes = 128 MiB; int command_queues = 2; std::size_t l1_small_bytes = 0; std::vector<int> metal_thread_cpus = {16, …, 31}; }`. ENGINE maps `device.id`, `device.trace_region_mib` and `threads.aux_cpus` onto it (§ 2) and passes the device to `LayerStack::open(ttnn::MeshDevice&, const ModelDir&, const Config&, MoeHook&, EngramHook*)`.
+`ttiom::dense::open_device(const DeviceConfig&) -> std::shared_ptr<ttnn::MeshDevice>` (DENSE, part DEVICE), with `DeviceConfig { int device_id = 0; std::size_t trace_region_bytes = 128 MiB; int command_queues = 2; std::size_t l1_small_bytes = 0; std::vector<int> metal_thread_cpus; }`. An empty `metal_thread_cpus` leaves the caller's mask for the open. ENGINE maps `device.id`, `device.trace_region_mib` and `threads.aux_cpus` onto it, passing `threads.aux_cpus` as `metal_thread_cpus` (§ 2), and passes the device to `LayerStack::open(ttnn::MeshDevice&, const ModelDir&, const Config&, MoeHook&, EngramHook*)`.
 
 - **Why DENSE opens and ENGINE holds.** The open parameters (trace region, two command queues) follow from DENSE's traces and CACHE's queue, so one function in DENSE owns them; ENGINE holds the handle because it outlives every component that allocates on the device. Rejected: `LayerStack` owning the device (DENSE's Spec today), because MOE's slot tensors would outlive it at shutdown; ENGINE calling `ttnn::open_mesh_device` itself, because ENGINE would then encode DENSE's trace needs. This changes DENSE's `LayerStack::open` signature (Open issues).
 - **Two command queues.** CQ0 computes, CQ1 carries Promotion writes (§ 5.3, E3). The second queue costs no DRAM and no worker cores *(E4)*.
@@ -161,7 +161,7 @@ The Ryzen 9 9950X has one NUMA node and two CCDs of 8 cores with 32 MiB of L3 ea
   - At that point the only other threads are the ones the libraries started at load, whatever their number or name. E11 moved the 4 Tracy threads to 16–31 this way. They block but wake on timers, so on CPU 0 or 2–15 they would preempt the step thread or a pool worker.
   - The function lives in DENSE, beside `open_device`, so that DENSE's test below runs the same code as ENGINE.
   - Rejected: finding them by name, which breaks when a library adds or renames a thread; and requiring packages built without Tracy, which ttiom does not build.
-- **A test guards it.** That tt-metal creates its threads inside the open, so that none starts later from the step thread pinned to CPU 0, is what E10 observed with this build. DENSE/RUNTIME's first device test first calls `move_other_threads` as ENGINE does. It then lists the process's threads after the open and after the warm-up, and fails if any thread that ttiom did not start may run on `threads.step_cpu` or on a CPU of `host.cpus`.
+- **A test guards it.** That tt-metal creates its threads inside the open, so that none starts later from the step thread pinned to CPU 0, is what E10 observed with this build. DENSE's device test `dense_device_threads` first calls `move_other_threads` as ENGINE does. It then lists the process's threads after the open and after the warm-up, and fails if any thread that ttiom did not start may run on `threads.step_cpu` or on a CPU of `host.cpus`.
 - **Spinning.** Three kinds of threads spin, each on logical CPUs where no other thread spins:
   - the step thread on CPU 0, while it waits for the Cold Expert pool and, at a gate close, for the I/O thread's current write call (it waits for readbacks on a condition variable, `wait_for_outstanding_reads`);
   - the Cold Expert pool on CPUs 2–15, one worker per CPU;
@@ -722,9 +722,9 @@ E1–E7 and E9–E11 ran on this machine's p150a on 2026-11-01; E8 was settled b
 | Round trip ≈ 0.06 ms per layer: readback ≈ 30 µs, valid-row write and tilize ≈ 29 µs (Debug packages, E9) | § 3.8 | PERF, on a release build if one is used |
 | The Cold rate on 14 cores equals Strata's 16-thread figure (at 14/16 of it, 10 tok/s needs h ≥ 0.35) | § 3.8 | HOSTEXP (`hostexp_bench`), PERF |
 | A stale scan output of a loaded expert is finite (no output is computed from an unloaded slot) | § 5.2 | DEVEXP |
-| tt-metal creates all its threads inside the open, so none starts later from the step thread pinned to CPU 0 (E10, installed build) | § 2 | DENSE (RUNTIME), its first device test |
+| tt-metal creates all its threads inside the open, so none starts later from the step thread pinned to CPU 0 (E10, installed build) | § 2 | DENSE (DEVICE), `dense_device_threads` |
 | Back-to-back Promotions cost ≈ 1% of a decode step with the write gate, and the Cold Experts' time per layer leaves the I/O thread enough open gate to keep the SSD's pace (E11, stand-in segments on the Debug packages) | §§ 2, 3.8, 5.3 | CACHE (its Promotion throughput test, run beside a decode-like CQ0 loop) and PERF (Breakdown) |
-| The only threads before ENGINE's first thread are the libraries' load-time threads (Tracy's 4 with these packages) | § 2 | DENSE (RUNTIME), its first device test |
+| The only threads before ENGINE's first thread are the libraries' load-time threads (Tracy's 4 with these packages) | § 2 | DENSE (DEVICE), `dense_device_threads` |
 
 ## Open issues
 

@@ -49,8 +49,8 @@ namespace {
 const std::string pack_name = "device-pack.gguf";
 const std::string engram_name = "engram.gguf";
 const std::string profile_name = "usage-profile.shipped";
-constexpr std::uint64_t pack_d = 16 * 1024 * 1024;
-constexpr std::uint64_t engram_d = 64 * 1024;
+constexpr std::uint64_t pack_d = std::uint64_t{16} * 1024 * 1024;
+constexpr std::uint64_t engram_d = std::uint64_t{64} * 1024;
 
 const json& modeldir_record() { return record()["modeldir"]; }
 
@@ -66,13 +66,16 @@ ModelShape shape_from_record() {
         .ista_tensors = s["ista_tensors"].get<std::uint32_t>()};
 }
 
+std::filesystem::path next_copy_dir() {
+    static std::atomic<int> next{0};
+    return scratch_dir() / ("modeldir-" + std::to_string(next++));
+}
+
 // A full copy of the synthetic Model Directory under scratch_dir(), removed at
 // construction and destruction; the shared fixture is never written.
 struct ModelCopy {
     std::filesystem::path dir;
-    ModelCopy() {
-        static std::atomic<int> next{0};
-        dir = scratch_dir() / ("modeldir-" + std::to_string(next++));
+    ModelCopy() : dir(next_copy_dir()) {
         std::filesystem::remove_all(dir);
         std::filesystem::copy(fixture("model"), dir, std::filesystem::copy_options::recursive);
     }

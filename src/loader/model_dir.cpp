@@ -10,6 +10,7 @@
 #include <cstring>
 #include <exception>
 #include <fstream>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -33,7 +34,7 @@ using json = nlohmann::json;
 constexpr std::string_view manifest_name = "manifest.json";
 constexpr std::string_view profile_name = "usage-profile.shipped";
 constexpr std::string_view learned_name = "usage-profile.learned";
-constexpr std::uint64_t pack_d = 16 * 1024 * 1024;  // docs/formats.md § Byte order and GGUF rules
+constexpr std::uint64_t pack_d = std::uint64_t{16} * 1024 * 1024;  // docs/formats.md § Byte order and GGUF rules
 
 // One files[] entry of the manifest; unknown fields and sources are not read.
 struct Entry {
@@ -446,9 +447,10 @@ struct ModelDir::State {
     std::filesystem::path dir;
     std::vector<Entry> entries;
     std::vector<std::size_t> fixed;  // index into entries of each fixed_files() entry
-    std::optional<DevicePack> pack;
-    std::optional<IstaGguf> ista;
-    std::optional<EngramFile> engram;
+    // Set by open(), so never null in a ModelDir.
+    std::unique_ptr<DevicePack> pack;
+    std::unique_ptr<IstaGguf> ista;
+    std::unique_ptr<EngramFile> engram;
     const PackTensor* embedding = nullptr;
 
     const Entry& fixed_entry(std::size_t k) const { return entries[fixed[k]]; }
@@ -473,14 +475,14 @@ ModelDir ModelDir::open(const std::filesystem::path& dir, MapMode host_variants,
 
     const Entry& pack = s->fixed_entry(fixed_pack);
     check_header_checksum(dir / pack.name, pack);
-    s->pack.emplace(DevicePack::open(dir / pack.name));
+    s->pack = std::make_unique<DevicePack>(DevicePack::open(dir / pack.name));
     check_version_major(s->pack->metadata(), "ttiom-pack", pack);
     const Entry& engram = s->fixed_entry(fixed_engram);
     check_header_checksum(dir / engram.name, engram);
-    s->engram.emplace(EngramFile::open(dir / engram.name));
+    s->engram = std::make_unique<EngramFile>(EngramFile::open(dir / engram.name));
     check_version_major(s->engram->metadata(), "ttiom-engram", engram);
 
-    s->ista.emplace(dir, host_variants);
+    s->ista = std::make_unique<IstaGguf>(dir, host_variants);
 
     s->embedding = &check_pack_shape(*s->pack, shape);
     check_ista_shape(*s->ista, shape);

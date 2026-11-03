@@ -10,9 +10,9 @@
 #   --device     take $TTIOM_LOCK_DIR/device.lock; after any non-zero status, run
 #                $TTIOM_DEVICE_RESET (limit 300 s) while still holding it
 #   --ram        take $TTIOM_LOCK_DIR/ram.lock (after device.lock)
-#   --timeout S  stop the job after S seconds: SIGTERM to its process group, then
-#                SIGKILL 30 s later (default 3600); SIGTERM, SIGINT or SIGHUP to
-#                device-run stops it the same way
+#   --timeout S  stop the job after S seconds (default 3600): SIGTERM to its process
+#                group, then SIGKILL after the grace ($TTIOM_KILL_GRACE, default 30 s);
+#                SIGTERM, SIGINT or SIGHUP to device-run stops it the same way
 #   --wait S     wait up to S seconds for each lock (default 600)
 #   -h, --help   print this text
 #
@@ -77,6 +77,8 @@ done
 type -P -- "$1" >/dev/null || { say "cannot run $1: no such executable"; exit 127; }
 
 need() { [ -n "${!1:-}" ] || die "$1 is not set (.cswd/machine.env or the environment)"; }
+grace=${TTIOM_KILL_GRACE:-30}
+[[ $grace =~ ^[1-9][0-9]*$ ]] || die "TTIOM_KILL_GRACE=$grace: needs a positive integer of seconds"
 if [ -n "$device$ram" ]; then
     need TTIOM_LOCK_DIR
     [ -z "$device" ] || need TTIOM_DEVICE_RESET
@@ -137,18 +139,18 @@ job=$!
 
 # group SIG: signal the job's group, or the job alone before its setsid() has run.
 group() { kill "-$1" -- "-$job" || kill "-$1" "$job"; }
-# stop: SIGTERM to the group, SIGKILL after 30 s, then wait without limit for the group to
+# stop: SIGTERM to the group, SIGKILL after the grace, then wait without limit for the group to
 # be empty, so nobody opens a device still in use. Returns the job's status.
 killed=
 stop() {
     local i
     group TERM
-    for ((i = 0; i < 300; i++)); do
+    for ((i = 0; i < grace * 10; i++)); do
         group 0 || break
         sleep 0.1
     done
     if group 0; then
-        say "job ignored SIGTERM for 30 s; sending SIGKILL"
+        say "job ignored SIGTERM for $grace s; sending SIGKILL"
         killed=1
         group KILL
         while group 0; do sleep 0.1; done

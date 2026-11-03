@@ -138,6 +138,8 @@ def test_usage_help_exits_0_with_the_usage_on_stdout(machine, option):
     assert "usage: scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [ARGS...]" in result.stdout
     for text in ("--device", "--ram", "--timeout", "--wait", "3600", "600", "64", "70", "75", "124", "137"):
         assert text in result.stdout
+    for text in ("TTIOM_KILL_GRACE", "default 30 s"):
+        assert text in result.stdout
 
 
 # Machine values and environment
@@ -439,12 +441,23 @@ def test_timeout_of_a_device_job_resets_once_holding_the_lock(machine):
 def test_timeout_of_a_job_ignoring_sigterm_kills_it_with_137(machine):
     pid_file = machine.tmp / "pid"
     job = f'trap "" TERM; sleep 60 >/dev/null 2>&1 & echo $! >{pid_file}; wait'
-    result, elapsed = timed(machine, "--timeout", "1", "--", "sh", "-c", job, timeout=60)
+    env = machine.env | {"TTIOM_KILL_GRACE": "1"}
+    result, elapsed = timed(machine, "--timeout", "1", "--", "sh", "-c", job, env=env)
     assert result.returncode == 137
-    assert elapsed < 35
+    assert elapsed < 10
     assert not running(int(pid_file.read_text()))
-    assert "device-run: job ignored SIGTERM for 30 s; sending SIGKILL" in result.stderr
+    assert "device-run: job ignored SIGTERM for 1 s; sending SIGKILL" in result.stderr
     assert only_device_run_lines(result.stderr)
+
+
+@pytest.mark.parametrize("grace", ["x", "0", "1.5"])
+def test_timeout_kill_grace_that_is_not_a_positive_integer_exits_64_without_running_the_job(machine, grace):
+    marker = machine.tmp / "ran"
+    result = machine.run("--", "touch", str(marker), env=machine.env | {"TTIOM_KILL_GRACE": grace})
+    assert result.returncode == 64
+    assert result.stderr.startswith("device-run: ")
+    assert "TTIOM_KILL_GRACE" in result.stderr
+    assert not marker.exists()
 
 
 def test_timeout_job_killed_by_sigkill_leaves_no_shell_report(machine):

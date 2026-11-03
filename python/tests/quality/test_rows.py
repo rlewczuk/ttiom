@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 
-from ttiom.quality.rows import Row, read_rows, rows_from_logits, write_rows
+from ttiom.quality.rows import CHUNK, Row, read_rows, rows_from_logits, write_rows
 
 from .conftest import check_rows
 
@@ -73,6 +73,30 @@ def test_ties_at_the_cut_keep_the_lower_id():
     rows = rows_from_logits(_ids(_logits()), _logits())
     top = [i for i, _ in rows[2].top64]
     assert 20 in top and 100 not in top
+
+
+def test_top64_is_the_stable_descending_order_over_chunks():
+    """Rows over three chunks against numpy's lexsort (logit descending, ties to the lower id): ties inside the top 64,
+    ties at the cut (also at the chunk boundary), ±inf, fewer than 64 finite logits, coarse logits full of ties."""
+    n, v = 2 * CHUNK + 44, 500
+    g = np.random.default_rng(7)
+    x = g.normal(0, 3, (n, v)).astype(np.float32)
+    for r in range(n):
+        top = np.lexsort((np.arange(v), -x[r]))[:64]
+        if r % 3 == 0:  # ties inside the top 64: three other ids take the value of a top-10 id
+            x[r, g.choice(v, 3, replace=False)] = x[r, top[g.integers(10)]]
+        if r % 5 == 0 or r in (CHUNK - 1, CHUNK):  # a tie at the cut: ids outside the top 64 take the 64th value
+            x[r, g.choice(np.setdiff1d(np.arange(v), top), 2, replace=False)] = x[r, top[63]]
+    x[1, [4, 90, 91]] = np.inf
+    x[1, :40] = -np.inf
+    x[2, 10:] = -np.inf  # 10 finite logits
+    x[4] = np.round(x[4])
+    logits = torch.from_numpy(x)
+    rows = rows_from_logits(list(g.integers(2, v, n + 1)), logits)
+    for r, row in enumerate(rows):
+        want = [int(i) for i in np.lexsort((np.arange(v), -x[r]))[:64]]
+        assert [i for i, _ in row.top64] == want, f"row {r}"
+        assert row.argmax == want[0]
 
 
 def test_eos_out_of_range_is_none():

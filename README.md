@@ -110,7 +110,7 @@ scripts/device-run --device --timeout 300 -- build/ttiom
 Usage: `scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [ARGS...]` (`--help` for the details).
 
 - **Locks:** `--device` takes `$TTIOM_LOCK_DIR/device.lock`; `--ram`, for jobs using more than ~16 GB of RAM, takes `$TTIOM_LOCK_DIR/ram.lock`. Both are exclusive `flock` locks, taken in that order, each waited for at most `--wait` seconds (default 600). The job sees the held locks in `TTIOM_LOCKS_HELD` (e.g. `device,ram`), and a device-run inside it does not take them again. The locks are free once device-run exits.
-- **Timeout:** after `--timeout` seconds (default 3600) the job's process group gets SIGTERM, then SIGKILL 30 s later. SIGTERM, SIGINT or SIGHUP to device-run stops the job the same way.
+- **Timeout:** after `--timeout` seconds (default 3600) the job's process group gets SIGTERM, then SIGKILL after `$TTIOM_KILL_GRACE` seconds (default 30). SIGTERM, SIGINT or SIGHUP to device-run stops the job the same way.
 - **Reset:** after a `--device` job ends with any non-zero status, device-run runs `$TTIOM_DEVICE_RESET` (limit 300 s; a reset takes ~41 s) while still holding `device.lock`. It cannot tell a hang from other failures, so every failure gets a reset; it never resets otherwise. Only the device-run that took the lock resets. A reset by hand, after a hung job outside device-run has been killed: `scripts/device-run --device --timeout 300 -- "$TTIOM_DEVICE_RESET"`.
 - **Output:** stdout is the job's alone. device-run's own messages go to stderr, prefixed `device-run:`.
 

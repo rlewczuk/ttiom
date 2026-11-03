@@ -16,7 +16,7 @@ import torch
 TOPK = 64
 FIELDS = 8 + TOPK
 NO_EOS = -1e30  # the logp(eos) field when eos is outside the vocabulary
-CHUNK = 128  # positions per float64 log-softmax and sort, ~130 MB each at the real vocabulary
+CHUNK = 128  # positions per float64 log-softmax, ~130 MB at the real vocabulary
 
 
 @dataclasses.dataclass(frozen=True)
@@ -28,6 +28,19 @@ class Row:
     logp_argmax: float
     logp_eos: float | None  # None: eos is outside the vocabulary
     top64: tuple[tuple[int, float], ...]  # (id, logp) by logit, descending; ties to the lower id
+
+
+def _top_ids(x: torch.Tensor) -> torch.Tensor:
+    """The first TOPK ids of each row of x in the order of a stable descending sort (logit descending, ties to the
+    lower id), without sorting the whole vocabulary: topk picks the candidates; a row where more ids than TOPK reach
+    the TOPK-th value (a tie at the cut) takes the full sort."""
+    k = min(TOPK, x.size(-1))
+    cand = torch.topk(x, k, dim=-1).indices.sort(dim=-1).values  # ids ascending, so the stable sort keeps lower first
+    order = cand.gather(-1, torch.sort(x.gather(-1, cand), dim=-1, descending=True, stable=True).indices)
+    tied = (x >= x.gather(-1, order[:, -1:])).sum(-1) > k
+    if tied.any():
+        order[tied] = torch.sort(x[tied], dim=-1, descending=True, stable=True).indices[:, :k]
+    return order
 
 
 def rows_from_logits(ids: Sequence[int], logits: torch.Tensor, eos: int = 1) -> list[Row]:
@@ -42,7 +55,7 @@ def rows_from_logits(ids: Sequence[int], logits: torch.Tensor, eos: int = 1) -> 
         x = logits[start : min(start + CHUNK, n)]
         lp = x.double()
         lp = lp - lp.logsumexp(-1, keepdim=True)
-        order = torch.sort(x, dim=-1, descending=True, stable=True).indices[:, :TOPK]
+        order = _top_ids(x)
         top_lp = lp.gather(-1, order).tolist()
         targets = torch.tensor(ids[start + 1 : start + 1 + x.size(0)])
         lt = lp.gather(-1, targets[:, None]).squeeze(-1).tolist()

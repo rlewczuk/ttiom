@@ -40,6 +40,8 @@ if(UV_EXECUTABLE)
   set(pytest ${UV_EXECUTABLE} run --project python --frozen pytest)
   ttiom_add_test(NAME pytest_host COMMAND ${pytest} -m "not device and not model"
                  LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # Small tensors: torch's all-core threads triple the CPU time and starve under parallel agents.
+  set_property(TEST pytest_host APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4)
   ttiom_add_test(NAME pytest_device COMMAND ${pytest} -m "device and not model"
                  LABEL device WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   ttiom_add_test(NAME pytest_model COMMAND ${pytest} -m model

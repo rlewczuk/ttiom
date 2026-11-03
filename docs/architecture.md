@@ -774,17 +774,5 @@ The point after a decode step, a score window or a whole prompt where the Placem
 **Commit**:
 The point between steps where finished Promotions become Hot Experts and their Evictions take effect.
 
-**Step Thread**:
-The engine thread that runs requests and is the only one to enqueue work on the compute command queue.
-
-**Traced Segment**:
-A part of a step's device work captured once as a Metal trace and replayed every step, between host round trips.
-
-**Hook Phase**:
-One part of a hook's per-layer work: a host phase runs between Traced Segments, a device phase only enqueues device work and is captured inside one.
-
-**KV Group**:
-The layers that read one KV source's compressed KV, together with their window rings, held in one device tensor.
-
 **Write Gate**:
 The switch through which the Step Thread lets the Promotion I/O thread call tt-metal only while the step makes no device call that the device waits for.

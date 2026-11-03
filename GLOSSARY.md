@@ -68,6 +68,24 @@ The Engram tables repacked so that one lookup reads one row.
 **Model Directory**:
 The flat directory holding every file the engine loads for one model.
 
+### Running a step
+
+**Step Thread**:
+The engine thread that runs requests and is the only one to enqueue work on the compute command queue.
+
+**Traced Segment**:
+A part of a step's device work captured once as a Metal trace and replayed every step, between host round trips.
+
+**Hook Phase**:
+One part of a hook's per-layer work: a host phase runs between Traced Segments, a device phase only enqueues device work and is captured inside one.
+
+**KV Group**:
+A KV source layer together with the later layers that read its compressed KV; layers 0 and 1, which read none, form their own.
+
+**Score Window**:
+Up to 16 teacher-forced rows run in the decode shape, with logits for every row.
+_Avoid_: window (alone; the attention window is another thing)
+
 ### Quality
 
 **Teacher**:

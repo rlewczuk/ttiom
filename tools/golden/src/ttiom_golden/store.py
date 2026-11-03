@@ -142,6 +142,48 @@ class SetWriter:
             shutil.rmtree(self.dir)
 
 
+def interrupted_adopt(rel_dir: str, *, root: Path | None = None) -> bool:
+    """Whether root/rel_dir is a set whose adopt was interrupted after the rename: its directory is still
+    writable and holds its own manifest.json (set == rel_dir), which adopt's src carries. A writable directory
+    without it, such as refdata/model/ or refdata/traces/, is not one."""
+    final = (root or root_dir()) / rel_dir
+    if not (final.is_dir() and final.stat().st_mode & 0o200 and (final / MANIFEST).is_file()):
+        return False
+    try:
+        return json.loads((final / MANIFEST).read_text()).get("set") == rel_dir
+    except (ValueError, AttributeError):
+        return False
+
+
+def adopt(src: Path, rel_dir: str, *, root: Path | None = None):
+    """Make the finished directory src (on root's filesystem, outside it, with its manifest.json naming
+    rel_dir) the set rel_dir: rename it to root/rel_dir, make its files 0444 and subdirectories 0555, list them in
+    SHA256SUMS, copy the README, then make the set's own directory 0555. That last chmod marks it complete: a
+    rerun with src gone resumes after the rename when interrupted_adopt(rel_dir). FileExistsError for an existing
+    set, FileNotFoundError when src is gone and nothing is to resume."""
+    root = root or root_dir()
+    final = root / rel_dir
+    if Path(src).exists():
+        if final.exists():
+            raise FileExistsError(f"{final} exists")
+        final.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(src, final)
+    elif not interrupted_adopt(rel_dir, root=root):
+        raise FileNotFoundError(f"{src} is missing and {final} is not an interrupted adopt")
+    entries = {k: v for k, v in _read_sums(root).items() if not k.startswith(f"{rel_dir}/")}
+    for p in sorted(_walk(final), reverse=True):  # a directory after its contents
+        if p == final:
+            continue
+        if p.is_dir():
+            os.chmod(p, 0o555)
+        else:
+            os.chmod(p, 0o444)
+            entries[p.relative_to(root).as_posix()] = _sha256(p)
+    _write_sums(root, entries)
+    write_readme((REPO / "docs" / "REFDATA.md").read_text(), root=root)
+    os.chmod(final, 0o555)
+
+
 def write_set(
     rel_dir: str,
     files: dict[str, tuple[dict[str, torch.Tensor], dict[str, str]]],

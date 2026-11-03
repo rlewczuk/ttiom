@@ -15,6 +15,7 @@ refdata/
   model/small/<cfg>/ manifest.json, checkpoint/ and the prompts r0/, r1/ (§ Model sets)
   model/real/<set>/  manifest.json, ids.json, prefill/, decode/{kk}/, calls/ (§ Model sets)
   reports/ref-<c>/   manifest.json and <mode>-<prompt>.json: REF against the model sets at commit c (§ Accuracy assessment)
+  traces/calibration/ NNNN.trace, NNNN.json, batches/, index.json, manifest.json: the Calibration Set's routing traces (§ Routing traces)
 ```
 
 - One safetensors file per case. Metadata (strings): `set`, `case`, `kernel`, `args` (JSON of the non-tensor arguments), `source` = `golden`, plus per-set keys.
@@ -68,6 +69,9 @@ scripts/golden prompts                 # model/prompts.json, CPU only, no locks 
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 86400 scripts/golden small
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 86400 scripts/golden model --prompts s1
 flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 86400 scripts/golden model --prompts l1-inject --managed-memory
+flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 900 scripts/golden trace --batch FILE --out OUT.trace
+flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 3600 scripts/golden trace --prompt c1 --out OUT.trace
+scripts/golden trace --finish STAGING --set traces/calibration   # CPU only, no locks (§ Routing traces)
 scripts/golden verify
 scripts/golden reports DIR             # DIR/*.json (REF's comparison reports) as reports/ref-<commit>/, CPU only
 scripts/golden readme                  # refdata/README.md from docs/REFDATA.md, CPU only
@@ -81,8 +85,9 @@ scripts/golden readme                  # refdata/README.md from docs/REFDATA.md,
 - The `tools/golden` unit tests need no GPU but need the CUDA venv, so they are not in the Quickcheck (`G` is the prefix below):
   `set -a; . .cswd/machine.env; set +a; G="env TTIOM_GOLDEN_TREE=$PWD UV_PROJECT_ENVIRONMENT=$PWD/.cswd/venv/golden TILELANG_CACHE_DIR=$PWD/.cswd/venv/golden-cache uv run --project tools/golden --locked"; $G pytest tools/golden/tests`
 - The model tests run `model.py` in `python -I` subprocesses (`tools/golden/tests/runner.py`), with REF's CPU kernel shim, so the pytest process never mixes the shim with `kernel.py`.
-- The GPU self-checks (§ Model sets) are marked `gpu` and deselected by default:
+- The GPU self-checks (§ Model sets, § Routing traces) are marked `gpu` and deselected by default:
   `flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 14400 $G pytest -m gpu tools/golden/tests/test_gpu_selfchecks.py -v`
+  `flock -w 600 .cswd/locks/ram.lock flock -w 600 .cswd/locks/gpu.lock timeout 3600 $G pytest -m gpu tools/golden/tests/test_gpu_trace.py -v -s`
 
 ## Kernel sets
 
@@ -237,7 +242,27 @@ Each manifest lists those it used. Only the head's can change a value, in the la
 
 The GPU-free tests check the same driver and capture on the CPU with REF's kernel shim, against `ttiom.ref.testing.DeepSeekReference.points(SITES)`.
 
+`tools/golden/tests/test_gpu_trace.py` (marked `gpu`, through `scripts/golden`, from a clean commit) checks the trace driver against these sets (§ Routing traces).
+
 `python/tests/ref/test_golden_model_format.py` checks the captured sets from their headers: metadata, required points, shapes, the teacher layout, `s2`'s argmax chain and stream continuity, and `l1-inject`'s table, rows and `first_pos`. Its tests marked `model` read `l1-inject`'s values (GBs): the derived `routed.out`, the equality with `l1`, the candidate filter beyond 16,384 positions and stream continuity at every position.
+
+## Routing traces
+
+`ttiom-golden trace` records only the Gate's `router.picks` and `router.weights` of `model.py` layer-streamed, into routing traces (`docs/formats.md` § Routing trace), for the Usage Profile. `ttiom-ref profile trace --source golden` (PROFILE/PIPELINE) runs it once per batch, each under its own `ram` and `gpu` locks, and stages the run in `$TTIOM_DATA_DIR/staging/traces/calibration/`.
+
+- `trace --batch FILE --out NNNN.trace [--layers N] [--managed-memory]`: the batch file is `{"batch", "layers", "documents": [{"session", "ids", "decode"}]}`. Its documents (several B = 1 prefills, teacher-forced; the `decode` spans only label records) run in one pass over the checkpoint. `layers`, when given, must equal `--layers` (default 40). Managed memory is used when the longest document has more than 12,288 tokens, or with `--managed-memory`.
+- `trace --prompt NAME --out OUT.trace`: one golden prompt as session 0, prefill only.
+- Writes `OUT.trace.tmp` (`ttiom.ref.traces.TraceWriter`, writer `ttiom-golden trace`), then the sidecar `OUT.json` (through `.tmp`), then renames the trace. A batch is complete when `OUT.trace` exists: an existing one is refused before CUDA is touched, and a leftover `.tmp` or a sidecar without its trace is replaced. Exit 1 on a refusal (also for a malformed batch or uncommitted changes, before any GPU work), 3 when the GPU runs out of memory, with nothing written.
+- The sidecar: `batch` (null for `--prompt`), `layers`, `documents` (`session`, `tokens`), `tokens`, `wall_s` (from the process start to the trace written and hashed), `build_s` (to the model built), `load_s` (reading weights), `tokens_per_s`, `peak_gpu_bytes`, `allocator`, `max_seq_len`, `adaptations`, `trace_sha256`, `provenance`.
+- `trace --finish STAGING --set traces/calibration` (CPU only) checks, before anything moves, that every `batches/NNNN.json` has its `NNNN.trace` and `NNNN.json` and nothing else is a trace or `*.tmp`; each `trace_sha256`; `layers` 40 (fast runs are never finished); one clean `ttiom_commit`, `uv_lock_sha256` and `upstream_sha256` for all; `index.json`; no existing set; STAGING outside `refdata/` on its filesystem. It writes `manifest.json` (`set`, the shared `provenance` with `utc_first` and `utc_last`, `layers`, per batch its file, sessions, tokens, `wall_s`, `build_s`, `peak_gpu_bytes` and `allocator`, total `tokens` and `wall_s`, `adaptations`, `index`), renames STAGING to `refdata/traces/calibration/` and makes it read-only (`store.adopt`). An interrupted finish completes on a rerun.
+
+**Adaptations** of the trace driver (`ttiom_golden.trace`), on top of the model sets' (§ Model sets › Adaptations), none of which changes a value:
+- layer-major: layer i runs for every document of the batch, then layer i + 1. Between layers each document keeps its `h`, `pre_mix`, Engram hashes and `model.py`'s `shared_attn` fields (`topk_idxs`, `candidates`, and copies of the source caches' rows that `compress_kv` and `index_k` alias), restored before its next layer;
+- a layer's Routed Experts are loaded once per batch, the union of its documents' picks;
+- the pass stops after the last layer's Gate: that layer's Routed Experts, the final norm and the head never run;
+- `max_seq_len` from the longest document (cache sizes only).
+
+`test_gpu_trace.py` checks `c1` alone, and one batch of `s2`, `c1`, the first 6,000 ids of `l1` and `m1` (`max_seq_len` 6,144), bitwise against their sets' `router.picks` and `router.weights`, and prints the sidecar's timings. It skips when `tools/golden/uv.lock` differs from the sets'. The GPU-free tests (`test_trace.py`) check the driver against `Streamed.forward` on the CPU with REF's kernel shim.
 
 ## Accuracy assessment
 

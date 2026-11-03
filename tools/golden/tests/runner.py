@@ -221,7 +221,81 @@ def managed_peak(out: Path):
     (out / "peaks.json").write_text(json.dumps({"first": first, "after_reset": sets.peak(), "held": small.numel()}))
 
 
+# (tokens, session, decode spans): above and below the 128-token window, odd lengths, a long one after a short one
+TRACE_DOCS = ((300, 5, [[100, 150], [200, 260]]), (7, 9, []), (129, 2, [[120, 129]]), (40, 0, []), (200, 11, []))
+
+
+def trace_cpu(out: Path):
+    """trace.route on one batch of TRACE_DOCS, on each document alone and with 3 layers, on one Streamed whose
+    checkpoint reads and Engram table lookups are logged; the Gate's values in Streamed.forward on each document
+    alone (a fresh Streamed each); then trace.run's files. Arrays in routes.npz as <run>/<doc>/<layer>/<picks or
+    weights>, the logs in logs.json."""
+    import numpy as np
+
+    from ttiom_golden import trace
+
+    mp, ckpt, tok = _model_py(True), _checkpoint(out), tokenizer.load()
+    docs = [_ids(n, 20 + i)[0].tolist() for i, (n, _, _) in enumerate(TRACE_DOCS)]
+    arrays, logs = {}, {}
+
+    def keep(run: str, routes, first: int = 0):
+        for d, (picks, weights) in enumerate(routes, start=first):
+            for layer, (p, w) in enumerate(zip(picks, weights, strict=True)):
+                arrays[f"{run}/{d}/{layer}/picks"], arrays[f"{run}/{d}/{layer}/weights"] = p, w
+
+    def build(max_seq_len: int):
+        return stream.Streamed(mp, ckpt, stream.model_args(mp, CONFIG, max_seq_len=max_seq_len), tok, "cpu")
+
+    model = build(stream.max_seq_len(max(map(len, docs)), 0))
+    names, tables = [], []
+    tensor, rows = model.checkpoint.tensor, model.layers[1].engram.embed.rows
+    table = rows.table
+    model.checkpoint.tensor = lambda name: (names.append(name), tensor(name))[1]
+    rows.table = lambda layer: (tables.append(layer), table(layer))[1]
+
+    def logged(run: str, docs, layers: int, first: int = 0, model=model):
+        names.clear(), tables.clear()
+        keep(run, trace.route(model, docs, layers), first)
+        logs[run] = {"names": list(names), "tables": list(tables)}
+
+    logged("batch", docs, CONFIG.n_layers)
+    for d, ids in enumerate(docs):
+        logged(f"alone{d}", [ids], CONFIG.n_layers, d)
+    logged("layers3", docs, 3)
+    for key in [k for k in arrays if k.startswith("alone")]:
+        arrays["alone/" + key.split("/", 1)[1]] = arrays.pop(key)
+    del model
+    gc.collect()
+
+    for d, ids in enumerate(docs):
+        ref, got = build(stream.max_seq_len(len(ids), 0)), {}
+        for i, block in enumerate(ref.layers):
+            block.ffn.gate.register_forward_hook(
+                lambda m, a, o, i=i, got=got: got.__setitem__(i, (o[1].to(torch.int16).numpy(), o[0].clone().numpy()))
+            )
+        ref(torch.tensor([ids]), 0)
+        keep("forward", [([got[i][0] for i in sorted(got)], [got[i][1] for i in sorted(got)])], d)
+        del ref
+        gc.collect()
+
+    batch = [
+        trace.Document(s, ids, [tuple(x) for x in spans]) for ids, (_, s, spans) in zip(docs, TRACE_DOCS, strict=True)
+    ]
+    trace.run(
+        out / "b.trace",
+        batch,
+        layers=CONFIG.n_layers,
+        build=build,
+        provenance={"synthetic": True},
+        allocator="cpu",
+        batch=3,
+    )
+    np.savez(out / "routes.npz", **arrays)
+    (out / "logs.json").write_text(json.dumps(logs))
+
+
 SCENARIOS = {
+    "trace_cpu": trace_cpu,
     "real": real,
     "managed_peak": managed_peak,
     "sets_cpu": sets_cpu,

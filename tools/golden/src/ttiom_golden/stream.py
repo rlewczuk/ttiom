@@ -333,6 +333,7 @@ class Streamed(nn.Module):
                 block.engram.embed = GatheredEngramEmbedding(mp, rows, block.layer_id, n)
             block.ffn.gate.register_forward_hook(lambda m, a, out, block=block: self._load_experts(block, out[1]))
         full_logits(self.head, head_rows)
+        self._routed: dict[int, set[int]] = {}  # layer id -> the Routed Experts loaded since the layer was
         self._free(self)
 
     def checkpoint_names(self) -> set[str]:
@@ -360,8 +361,13 @@ class Streamed(nn.Module):
             p.data = torch.empty(1, dtype=p.dtype, device=self.device).expand(p.shape)
 
     def _load_experts(self, block, indices: torch.Tensor):
+        """The picked experts not loaded since the layer was (the same bytes in a fresh allocation, so a reload
+        changes no value): a trace batch reads each (layer, expert) once for all its documents."""
+        loaded = self._routed.setdefault(block.layer_id, set())
         for e in torch.unique(indices).tolist():
-            self._load(block.ffn.experts[e], f"layers.{block.layer_id}.ffn.experts.{e}.", routed=True)
+            if e not in loaded:
+                self._load(block.ffn.experts[e], f"layers.{block.layer_id}.ffn.experts.{e}.", routed=True)
+                loaded.add(e)
 
     @contextlib.contextmanager
     def _loaded(self, module: nn.Module, prefix: str):
@@ -370,6 +376,8 @@ class Streamed(nn.Module):
             yield
         finally:
             self._free(module)
+            if isinstance(module, self.mp.Block):
+                self._routed.pop(module.layer_id, None)
 
     @torch.inference_mode()
     def forward(self, input_ids: torch.Tensor, start_pos: int = 0, logits_rows: int | None = None) -> torch.Tensor:

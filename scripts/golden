@@ -7,7 +7,10 @@
 # the gpu lock (docs/REFDATA.md).
 #
 #   scripts/golden env | kernels [--force] [--check] | prompts [--force] | small [--force]
-#                  | model [--prompts set,set] [--force] [--managed-memory] [--cut] | verify | --help
+#                  | model [--prompts set,set] [--force] [--managed-memory] [--cut]
+#                  | trace --batch FILE --out OUT.trace [--layers N] [--managed-memory]
+#                  | trace --prompt NAME --out OUT.trace | trace --finish STAGING --set traces/calibration
+#                  | verify | --help
 
 set -euo pipefail
 here=$(dirname "$(realpath "$0")")

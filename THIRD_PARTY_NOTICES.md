@@ -179,7 +179,14 @@ https://github.com/Niko1221/Strata
   oracle of `ttiom.quality`.
 - `ttiom.quality` reimplements Strata's quality row format (the row writer of
   `src/dsv41/ds4_main.cpp` and its `.seg.json`), the ids file format and
-  `compare` (`tools/quant_quality.py`); no other Strata code is copied.
+  `compare` (`tools/quant_quality.py`).
+- `src/placement/strata_policy.cpp` ports Strata's DeepSeek-V4.1 Expert Cache
+  policy from `src/dsv41/ds4_model.cu` at the same commit: the initial
+  placement of `place_experts` (L4452-4538) and the Expert Cache part of
+  `cache_tick_swaps` (L7000-7107), with the heat updates of L7264-7281,
+  L8176-8184 and L10196-10204 and the constants of L1108-1114.
+  `test/placement/strata_oracle.py` transcribes the same lines in numpy as the
+  port's test oracle. No other Strata code is copied.
 
 Strata is licensed under the MIT License:
 

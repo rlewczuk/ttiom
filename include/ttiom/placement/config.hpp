@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <nlohmann/json_fwd.hpp>
+#include <string>
+
+namespace ttiom::placement {
+
+struct StrataConfig {  // placement.strata.*: Strata's constants (ds4_model.cu L1108-1114, L4536, L7080)
+    double heat_scale = 512.0;
+    float decay = 0.9f;
+    std::uint32_t decay_tokens = 256;
+    float margin = 1.25f;
+    float bonus = 1.0f;
+    std::uint32_t max_inflight = 8;
+    bool operator==(const StrataConfig&) const = default;
+};
+
+struct ProfileConfig {              // placement.profile.*
+    std::filesystem::path shipped;  // empty: the Model Directory manifest's (ENGINE resolves it)
+    std::filesystem::path learned;  // empty: <model-dir>/usage-profile.learned (learned_profile_path)
+    bool read_only = false;
+    bool shipped_only = false;
+    bool operator==(const ProfileConfig&) const = default;
+};
+
+struct Config {                     // ENGINE's `placement` object
+    std::string policy = "strata";  // strata or static
+    StrataConfig strata;
+    ProfileConfig profile;
+    std::filesystem::path trace;  // empty: off
+    bool operator==(const Config&) const = default;
+};
+
+// Reads the content of the `placement` object. An unknown key, a wrong JSON type
+// or a value out of range throws std::invalid_argument naming the dotted key
+// (e.g. placement.strata.margin).
+Config parse_config(const nlohmann::json& placement);
+
+// The same shape parse_config reads; parse_config(to_json(c)) == c.
+nlohmann::json to_json(const Config&);
+
+// placement.profile.learned, or <model_dir>/usage-profile.learned when it is empty.
+std::filesystem::path learned_profile_path(const Config&, const std::filesystem::path& model_dir);
+
+}  // namespace ttiom::placement

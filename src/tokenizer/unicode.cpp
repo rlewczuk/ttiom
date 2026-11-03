@@ -120,8 +120,7 @@ static std::unordered_map<uint8_t, std::string> unicode_byte_to_utf8_map() {
     }
     auto n = 0;
     for (int ch = 0; ch < 256; ++ch) {
-        if (map.find(ch) == map.end()) {
-            map[ch] = unicode_cpt_to_utf8(256 + n);
+        if (map.try_emplace(ch, unicode_cpt_to_utf8(256 + n)).second) {
             ++n;
         }
     }
@@ -226,7 +225,7 @@ constexpr ClassOverride class_overrides[] = {
 #include "tokenizer/unicode-overrides.inc"
 };
 
-uint8_t joyai_class(const unicode_cpt_flags flags) {
+uint8_t joyai_class(const unicode_cpt_flags& flags) {
     uint8_t c = 0;
     c |= flags.is_number ? NUMBER : 0;
     c |= flags.is_letter ? LETTER | LETTER_MARK : 0;

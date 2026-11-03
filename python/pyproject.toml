@@ -5,11 +5,13 @@ version = "0.0.1"
 description = "ttiom's Python tools: reference model, quality, conversion and evaluation"
 requires-python = ">=3.12"
 dependencies = [
+    "gguf",
     "numpy",
     "safetensors>=0.7",
     "sympy>=1.14.0",
     "tokenizers>=0.23.3",
     "torch>=2.10",
+    "xxhash==4.0.2",
 ]
 
 [project.scripts]
@@ -45,5 +47,7 @@ name = "pytorch-cpu"
 url = "https://download.pytorch.org/whl/cpu"
 explicit = true
 
+# gguf-py at the llama.cpp commit whose gguf.cpp src/loader/gguf.cpp ports.
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu" }]
+gguf = { git = "https://github.com/ggml-org/llama.cpp", rev = "8642541b255bfb5dc39cd351a178be09013a55d6", subdirectory = "gguf-py" }

@@ -48,6 +48,8 @@ target_link_libraries(libttiom
         TTNN::TTNN
 )
 
+add_subdirectory(src/loader)
+
 add_executable(ttiom
         app/main.cpp
 )

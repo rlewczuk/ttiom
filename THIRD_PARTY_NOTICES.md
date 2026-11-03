@@ -206,3 +206,88 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## llama.cpp
+
+https://github.com/ggml-org/llama.cpp
+
+- `src/loader/gguf.cpp` ports `ggml/src/gguf.cpp` at commit
+  `8642541b255bfb5dc39cd351a178be09013a55d6`: the GGUF type sizes (L94) and
+  `gguf_reader` with `gguf_init_from_file_impl` (L232-800). Changed: it
+  throws `gguf::Error` instead of logging and returning null, reads the header
+  through a 1 MiB `pread` window, checks every count and string length
+  against the bytes left before allocating, accepts only GGUF version 3 and the
+  tensor types of `gguf::Type`, checks that every tensor lies inside the file,
+  and keeps the key-value pairs and tensor infos but no payloads.
+- gguf-py at the same commit (`gguf-py/`, package `gguf` 0.19.0) is a Python
+  dependency pinned in `python/pyproject.toml`, not vendored.
+
+llama.cpp's `LICENSE`:
+
+```text
+MIT License
+
+Copyright (c) 2023-2026 The ggml authors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## ds4
+
+https://github.com/antirez/ds4
+
+- `src/loader/io.cpp` (`io::DirectReader`) follows `ds4_cuda.cu` at commit
+  `ee7e8405232c8971000cc7ba2b945b00bf6d20d3`: the second, `O_DIRECT` fd opened
+  through `/proc/self/fd` with the alignment from `st_blksize` (at least 512)
+  (L4675-4700), and `cuda_pread_full` with `cuda_model_stage_read_from`
+  (L2265-2290): reads rounded out to the alignment, partial and `EINTR` reads
+  retried, a range reaching past the file end read buffered, and a fallback to
+  buffered reads on `EINVAL`, `EFAULT`, `ENOTSUP` or `EOPNOTSUPP`. Changed:
+  C++ with exceptions; reads go into a caller's `AlignedBuffer` or any span
+  instead of a CUDA staging buffer; the fallback clears an atomic flag and
+  leaves the direct fd open until the reader is destroyed, so concurrent reads
+  never see a reused fd.
+
+ds4's `LICENSE`:
+
+```text
+MIT License
+
+Copyright (c) 2026 The ds4.c authors
+Copyright (c) 2023-2026 The ggml authors
+Copyright (c) 2023 DeepSeek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

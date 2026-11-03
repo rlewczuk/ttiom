@@ -47,3 +47,5 @@ if(UV_EXECUTABLE)
 else()
   message(STATUS "uv not found: pytest_host, pytest_device and pytest_model are not registered")
 endif()
+
+add_subdirectory(loader)

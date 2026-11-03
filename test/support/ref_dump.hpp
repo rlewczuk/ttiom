@@ -94,7 +94,7 @@ public:
         return out;
     }
 
-    // BF16, F32, I64, I32, U8 or BOOL.
+    // BF16, F32, I64, I32, U8, BOOL, F8_E4M3 or F8_E8M0.
     const std::string& dtype(const std::string& name) const { return tensor(name).dtype; }
     const std::vector<std::int64_t>& shape(const std::string& name) const { return tensor(name).shape; }
 
@@ -107,7 +107,7 @@ public:
     }
 
     // T: std::uint16_t for BF16 (raw bits), float for F32, std::int64_t for I64,
-    // std::int32_t for I32, std::uint8_t for U8 and BOOL.
+    // std::int32_t for I32, std::uint8_t for U8, BOOL, F8_E4M3 and F8_E8M0 (raw bits).
     template <class T>
     std::span<const T> data(const std::string& name) const {
         const Tensor& t = tensor(name);
@@ -163,7 +163,7 @@ private:
         if (dtype == "BF16") {
             return 2;
         }
-        if (dtype == "U8" || dtype == "BOOL") {
+        if (dtype == "U8" || dtype == "BOOL" || dtype == "F8_E4M3" || dtype == "F8_E8M0") {
             return 1;
         }
         return 0;
@@ -180,7 +180,7 @@ private:
         } else if constexpr (std::is_same_v<T, std::int32_t>) {
             return dtype == "I32";
         } else if constexpr (std::is_same_v<T, std::uint8_t>) {
-            return dtype == "U8" || dtype == "BOOL";
+            return dtype == "U8" || dtype == "BOOL" || dtype == "F8_E4M3" || dtype == "F8_E8M0";
         } else {
             static_assert(!sizeof(T), "RefDump::data<T>: T is not a dump element type");
         }

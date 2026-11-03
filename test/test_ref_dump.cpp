@@ -218,3 +218,20 @@ TEST_CASE("RefDump moves") {
     a = std::move(b);
     CHECK(a.data<float>("f32").size() == 15);
 }
+
+TEST_CASE("the reader gives F8_E4M3 and F8_E8M0 tensors as raw bytes") {
+    TempDir dir;
+    const std::vector<char> data{'\x01', '\x7e', '\x80', '\xff', '\x05', '\x7f'};
+    auto path = write_file(
+        dir.path / "f8.safetensors",
+        R"({"e":{"dtype":"F8_E4M3","shape":[2,2],"data_offsets":[0,4]},)"
+        R"("s":{"dtype":"F8_E8M0","shape":[2,1],"data_offsets":[4,6]}})",
+        data);
+    const auto dump = RefDump::open(path);
+    CHECK(dump.dtype("e") == "F8_E4M3");
+    CHECK(dump.dtype("s") == "F8_E8M0");
+    const auto e = dump.data<std::uint8_t>("e");
+    const auto s = dump.data<std::uint8_t>("s");
+    CHECK(std::vector<std::uint8_t>(e.begin(), e.end()) == std::vector<std::uint8_t>{0x01, 0x7e, 0x80, 0xff});
+    CHECK(std::vector<std::uint8_t>(s.begin(), s.end()) == std::vector<std::uint8_t>{0x05, 0x7f});
+}

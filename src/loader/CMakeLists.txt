@@ -9,6 +9,7 @@ target_sources(libttiom
         checksum.cpp
         device_pack.cpp
         ista.cpp
+        model_dir.cpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/engram_file.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/error.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/gguf.hpp
@@ -16,6 +17,7 @@ target_sources(libttiom
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/checksum.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/device_pack.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/ista.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/loader/model_dir.hpp
 )
 # xxhash.h, included by checksum.cpp only; SYSTEM hides its warnings.
 target_include_directories(libttiom SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/xxhash)

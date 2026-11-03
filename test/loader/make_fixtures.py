@@ -15,6 +15,7 @@ from fixtures import (
     engram,
     generic,
     ista,
+    modeldir,
     pack,
 )
 
@@ -23,6 +24,7 @@ PARTS = [
     engram,
     pack,
     ista,
+    modeldir,
 ]
 
 

@@ -41,6 +41,7 @@ add_executable(test_loader
         test_checksum.cpp
         test_device_pack.cpp
         test_ista.cpp
+        test_model_dir.cpp
 )
 
 target_link_libraries(test_loader
@@ -64,3 +65,12 @@ ttiom_add_test(NAME model_loader_ista
 ttiom_add_test(NAME model_loader_ista_lock
                COMMAND test_loader --test-suite=model --test-case=ista:*[ram]
                LABEL model LOCKS ram NEEDS TTIOM_ISTA_DIR)
+
+# The model cases on $TTIOM_MODEL_DIR; each exits 77 while it has no manifest.json
+# (002-ENGINE/CONVERT builds it). The [full] case reads all 787 GB.
+ttiom_add_test(NAME model_loader_modeldir
+               COMMAND test_loader --test-suite=model --test-case=modeldir:* --test-case-exclude=*]
+               LABEL model NEEDS TTIOM_MODEL_DIR TTIOM_ISTA_DIR TTIOM_CHECKPOINT_DIR)
+ttiom_add_test(NAME model_loader_modeldir_full
+               COMMAND test_loader --test-suite=model --test-case=modeldir:*[full]
+               LABEL model TIMEOUT 7200 NEEDS TTIOM_MODEL_DIR)

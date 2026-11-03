@@ -22,6 +22,8 @@ if(NOT TARGET TT::Metalium OR NOT TARGET TTNN::TTNN)
             "TTNN SDK is missing required TT::Metalium or TTNN::TTNN targets")
 endif()
 
+find_package(nlohmann_json 3 CONFIG REQUIRED)
+
 add_library(libttiom STATIC
         src/ttiom.cpp
         include/ttiom/ttiom.hpp
@@ -46,6 +48,7 @@ target_link_libraries(libttiom
     PUBLIC
         TT::Metalium
         TTNN::TTNN
+        nlohmann_json::nlohmann_json
 )
 
 add_subdirectory(src/loader)

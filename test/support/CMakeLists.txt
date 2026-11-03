@@ -21,3 +21,5 @@ target_link_libraries(ttiom_test_main
         doctest::doctest
         nlohmann_json::nlohmann_json
 )
+
+add_subdirectory(dense)

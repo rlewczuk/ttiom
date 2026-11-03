@@ -50,7 +50,7 @@ golden.ulp_distance(a, b)         # bf16 only, elementwise int64 steps on ordere
 golden.rel_l2(a, b), golden.max_abs(a, b)   # b is the golden tensor; float64
 ```
 
-C++: `ttiom::test::RefDump` reads the model sets, which use the REF dump layout.
+C++: `ttiom::test::RefDump` reads the model sets, which use the REF dump layout. `ttiom::test::dense` (`test/support/dense/`) reads them by absolute position, derives the points they lack and holds the metrics, the tie rule and REF's report numbers.
 
 Integrity: `scripts/golden verify` (or `cd $TTIOM_DATA_DIR/refdata && sha256sum -c SHA256SUMS`) fails on a changed, missing or unlisted file, a leftover `*.tmp/`, or a writable set.
 

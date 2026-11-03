@@ -43,3 +43,21 @@ target_link_libraries(test_dense_device_threads
 )
 
 ttiom_add_test(NAME dense_device_threads COMMAND test_dense_device_threads LABEL device)
+
+# TESTKIT: the host support library's own tests; the golden half reads the real sets.
+foreach(area dense_testkit dense_testkit_golden)
+  add_executable(test_${area}
+          test_${area}.cpp
+  )
+  target_link_libraries(test_${area}
+      PRIVATE
+          ttiom_dense_testkit
+  )
+  target_compile_definitions(test_${area}
+      PRIVATE
+          TTIOM_DENSE_TESTKIT_EXPECTED="${PROJECT_SOURCE_DIR}/test/data/dense_testkit_expected.safetensors"
+  )
+endforeach()
+
+ttiom_add_test(NAME host_dense_testkit COMMAND test_dense_testkit LABEL host)
+ttiom_add_test(NAME host_dense_testkit_golden COMMAND test_dense_testkit_golden LABEL host NEEDS TTIOM_DATA_DIR)

@@ -32,9 +32,9 @@ target_compile_definitions(test_ref_dump
 
 ttiom_add_test(NAME host_ref_dump COMMAND test_ref_dump LABEL host)
 
-# pytest over python/tests, one test per label. An empty selection passes.
 add_subdirectory(dense)
 
+# pytest over python/tests, one test per label. An empty selection passes.
 find_program(UV_EXECUTABLE uv)
 if(UV_EXECUTABLE)
   set(pytest ${UV_EXECUTABLE} run --project python --frozen pytest)

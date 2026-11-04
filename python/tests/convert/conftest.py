@@ -15,3 +15,12 @@ def mini_checkpoint(tmp_path_factory):
 @pytest.fixture(scope="session")
 def mini_ista(mini_checkpoint, tmp_path_factory):
     return testing.write_mini_ista(tmp_path_factory.mktemp("mini_ista"), mini_checkpoint)
+
+
+@pytest.fixture(scope="session")
+def mini_plan(mini_checkpoint, mini_ista):
+    """The plan of the default mini sources, with the committed Usage Profile."""
+    from ttiom.convert.plan import make_plan
+    from ttiom.convert.sources import Checkpoint, Ista
+
+    return make_plan(Checkpoint(mini_checkpoint), Ista(mini_ista))

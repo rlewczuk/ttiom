@@ -183,6 +183,14 @@ https://github.com/Niko1221/Strata
   `46c152a1310f77cd2f0ce2c7cd213962df14fe83`, unchanged: the Teacher's
   quality texts. Strata's `set.ids.json` (Qwen ids) is not copied.
   `test/data/tokenizer/cases.jsonl` holds them again, as tokenizer test texts.
+- `data/usage-profile/usage-profile.shipped` is converted by
+  `ttiom-convert strata-profile` from Strata's `data/dsv41/profile-2.25.bin`
+  (sha256
+  `c8de062c5f3c71725ecf5328bd4ee02c71dca88478bf7f6b0f2ec258567ac6b6`) at the
+  same commit, where it was last changed in `81dd215`: rows 0–39 kept and
+  widened to u64, the all-zero Drafter rows 40–42 dropped, and the header of
+  `docs/formats.md` § Usage Profile added. It is the stand-in shipped Usage
+  Profile.
 - `python/tests/oracle/strata_quant_quality.py` is `TOPK`, `read_run` and
   `compare` of `tools/quant_quality.py` at the same commit, unchanged apart
   from a header naming the source and the imports they need. It is the test

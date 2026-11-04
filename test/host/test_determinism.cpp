@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include <doctest/doctest.h>
+
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "ffn_fixture.hpp"
+#include "host_test.hpp"
+#include "synthetic.hpp"
+#include "ttiom/host/cold_expert_ffn.hpp"
+
+using ttiom::host::ColdExpertFfn;
+using ttiom::host::ColdPick;
+using ttiom::host::ThreadPool;
+using ttiom::host::ThreadPoolOptions;
+namespace th = ttiom::test::host;
+
+namespace {
+
+std::vector<float> run_ffn(ThreadPool& pool, int layer, const th::Batch& b, const std::vector<ColdPick>& picks) {
+    ColdExpertFfn ffn(th::SyntheticModel::get().source(), pool, 512);
+    std::vector<float> y(static_cast<std::size_t>(b.n_rows) * th::hidden);
+    ffn.run(layer, b.x, b.n_rows, picks, y);
+    return y;
+}
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+struct Named {
+    const char* name;
+    th::Batch batch;
+};
+
+std::vector<Named> batches() {
+    return {{"decode", th::decode_batch(500, 0.4)}, {"512 rows", th::prefill_batch(501, 0.4)}};
+}
+
+}  // namespace
+
+TEST_SUITE("determinism") {
+    TEST_CASE("y is identical bit for bit at pool sizes 1, 2, 5, 15 and 16") {
+        const auto cpus = th::allowed_cpus();
+        for (const auto& [name, b] : batches()) {
+            for (const int layer : {0, 2}) {  // the shuffle case takes 1 and 3
+                CAPTURE(name);
+                CAPTURE(layer);
+                ThreadPool one(ThreadPoolOptions{th::first_cpus(1)});
+                const auto want = run_ffn(one, layer, b, b.picks);
+                for (const std::size_t size : {2U, 5U, 15U, 16U}) {
+                    CAPTURE(size);
+                    if (size > cpus.size()) {
+                        WARN_MESSAGE(
+                            false, "skipped pool size " << size << ": the affinity has " << cpus.size() << " CPUs");
+                        continue;
+                    }
+                    ThreadPool pool(ThreadPoolOptions{th::first_cpus(size)});
+                    CHECK(same_bits(run_ffn(pool, layer, b, b.picks), want));
+                }
+            }
+        }
+    }
+
+    TEST_CASE("y is identical bit for bit over 20 runs with jittered task timing") {
+        ThreadPool pool(ThreadPoolOptions{th::first_cpus(16), 2000, 200});
+        for (const auto& [name, b] : batches()) {
+            CAPTURE(name);
+            ColdExpertFfn ffn(th::SyntheticModel::get().source(), pool, 512);
+            std::vector<float> want(static_cast<std::size_t>(b.n_rows) * th::hidden);
+            ffn.run(1, b.x, b.n_rows, b.picks, want);
+            std::vector<float> y(want.size());
+            int same = 0;
+            for (int i = 0; i < 20; ++i) {
+                ffn.run(1, b.x, b.n_rows, b.picks, y);
+                same += same_bits(y, want) ? 1 : 0;
+            }
+            CHECK(same == 20);
+        }
+    }
+
+    TEST_CASE("y is identical bit for bit with the picks shuffled") {
+        ThreadPool pool(ThreadPoolOptions{th::first_cpus(8)});
+        for (const auto& [name, b] : batches()) {
+            CAPTURE(name);
+            for (const int layer : {1, 3}) {
+                CAPTURE(layer);
+                const auto want = run_ffn(pool, layer, b, b.picks);
+                th::Rng rng(600 + static_cast<std::uint64_t>(layer));
+                for (int round = 0; round < 3; ++round) {
+                    auto picks = b.picks;
+                    for (std::size_t i = picks.size(); i > 1; --i) {
+                        std::swap(picks[i - 1], picks[rng.below(i)]);
+                    }
+                    CHECK(same_bits(run_ffn(pool, layer, b, picks), want));
+                }
+            }
+        }
+    }
+}

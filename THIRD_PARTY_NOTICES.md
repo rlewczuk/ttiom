@@ -255,6 +255,34 @@ https://github.com/ggml-org/llama.cpp
     (L3632-3749), over a small `Vocab` struct instead of `llama_vocab`, for the
     JoyAI pre-tokenizer only, without LSTRIP/RSTRIP, and with the partition's
     quadratic `std::next` replaced by tracking the previous fragment.
+- `src/host/ggml/` copies ggml's IQ CPU kernels at the same commit, for the
+  Host Variants; each file has a header naming its source lines and changes,
+  and the code keeps its upstream form (formatting disabled, and each file
+  wrapped in `NOLINTBEGIN`/`NOLINTEND` for clang-tidy):
+  - `ggml-common.h` from `ggml/src/ggml-common.h`, and `tiled-kernel.h` and
+    `tiled-kernel.cpp` from `ggml/src/ggml-cpu/tiled/`, whole; `tiled-kernel.cpp`
+    includes `ggml-shim.h` instead of `ggml.h`.
+  - `iq_vec_dot.c`: `ggml_vec_dot_{iq2_xxs,iq2_xs,iq2_s,iq3_xxs}_q8_K` with
+    `keven_signs_q2xs` and the helpers they use, from
+    `ggml/src/ggml-cpu/arch/x86/quants.c`, and `nearest_int` with
+    `quantize_row_q8_K_ref` from `ggml/src/ggml-quants.c`, unchanged; only the
+    includes and the helpers' `#if` guards differ. `iq_vec_dot.h` declares them
+    for C++.
+  - `tiled.cpp` and `tiled.h` from `ggml/src/ggml-cpu/tiled/tiled.{cpp,h}`: the
+    four IQ unpackers (IQ3_XXS reading its unaligned scale word with `memcpy`),
+    the Q8_K activation unpack, the narrow K extent and the scatter store; the
+    MoE gemm window rewritten over a weights pointer, row stride, output
+    column range and row pointers, with an accumulating store, behind a new
+    entry `tiled_mmid_window`. The other types,
+    the `MUL_MAT` driver, the environment switches and the ggml tensor glue are
+    removed.
+  - `ggml-shim.h`: `GGML_RESTRICT`, `GGML_UNUSED`, `GGML_ASSERT`, `MIN` and the
+    FP16 to FP32 conversion of `ggml.h`, `ggml-impl.h` and
+    `ggml-cpu/simd-mappings.h`, rewritten.
+- `test/host/ggml/ref_dequant.c` copies `dequantize_row_{iq2_xxs,iq2_xs,iq2_s,iq3_xxs}`
+  from `ggml/src/ggml-quants.c` at the same commit, unchanged, as the test
+  oracle's weights; `test/host/ggml/ref_dequant.h` declares them from
+  `ggml/src/ggml-quants.h`, with C linkage and void pointers for the blocks.
 - `ggml/src/ggml-quants.c` `quantize_row_q8_K_ref` and `nearest_int`, at the
   same commit → `quantize_q8_k` in `python/src/ttiom/ref/ista.py`: ported to
   torch over blocks of 256 values in float32, without `bsums`.

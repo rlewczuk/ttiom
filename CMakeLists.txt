@@ -5,12 +5,14 @@ cmake_minimum_required(VERSION 3.22)
 project(ttiom
     VERSION 0.0.1
     DESCRIPTION "Inference engine for DeepSeek-V4.1-Flash on a Tenstorrent Blackhole card and a Zen 5 CPU"
-    LANGUAGES CXX
+    LANGUAGES CXX C
 )
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(${PROJECT_SOURCE_DIR}/cmake/TtiomOptions.cmake)
@@ -52,6 +54,7 @@ target_link_libraries(libttiom
         nlohmann_json::nlohmann_json
 )
 
+add_subdirectory(src/host)
 add_subdirectory(src/loader)
 add_subdirectory(src/placement)
 add_subdirectory(src/tokenizer)

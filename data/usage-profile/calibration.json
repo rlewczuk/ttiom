@@ -1,0 +1,707 @@
+{
+  "name": "ttiom-calibration-1",
+  "seed": "ttiom-calibration-1",
+  "sources_sha256": "f77ef38977471ac1482552192ef78618e80d648409c8c32808c0950b5599b765",
+  "ids_sha256": "bb72433a23dfd5208f04e11e23af22637c2f1b53e510cc87c3ba857591d881d0",
+  "tokenizer_sha256": "c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b",
+  "tokenizers_version": "0.23.3",
+  "commit": "bd277625eba2c2d22b702a468887a30e03a24076",
+  "dirty": false,
+  "tokens": 1787338,
+  "limits": {
+    "max_tokens": 8192,
+    "long_tokens": [
+      8193,
+      24576
+    ],
+    "total_tokens": [
+      1750000,
+      1850000
+    ],
+    "share_tolerance": 0.03,
+    "language_share": [
+      0.09,
+      0.11
+    ],
+    "min_languages": 8,
+    "required_languages": [
+      "zh"
+    ]
+  },
+  "categories": {
+    "code": {
+      "target_share": 0.25,
+      "target": 450000,
+      "tokens": 445840,
+      "share": 0.24944358593617996
+    },
+    "chat": {
+      "target_share": 0.25,
+      "target": 450000,
+      "tokens": 447071,
+      "share": 0.2501323196843574
+    },
+    "agent": {
+      "target_share": 0.15,
+      "target": 270000,
+      "tokens": 269854,
+      "share": 0.15098095603629533
+    },
+    "multilingual": {
+      "target_share": 0.15,
+      "target": 270000,
+      "tokens": 268319,
+      "share": 0.1501221369433202
+    },
+    "math": {
+      "target_share": 0.1,
+      "target": 180000,
+      "tokens": 179699,
+      "share": 0.10054002096973264
+    },
+    "long": {
+      "target_share": 0.1,
+      "target": 180000,
+      "tokens": 176555,
+      "share": 0.0987809804301145
+    }
+  },
+  "languages": {
+    "zh": 26754,
+    "es": 26793,
+    "fr": 26996,
+    "de": 26746,
+    "ru": 26890,
+    "ja": 26831,
+    "ar": 26733,
+    "hi": 26812,
+    "ko": 26828,
+    "pt": 26936
+  },
+  "datasets": {
+    "github-code-clean": {
+      "category": "code",
+      "repo": "codeparrot/github-code-clean",
+      "revision": "c48d40f9e70f0196f8236901ee35807f7d6c44c0",
+      "license": [
+        "MIT",
+        "Apache-2.0"
+      ],
+      "url": "https://huggingface.co/datasets/codeparrot/github-code-clean",
+      "provenance": "Human-written GitHub source files (2022), filtered by codeparrot; each row keeps its repository's licence.",
+      "filters": {
+        "licenses": [
+          "mit",
+          "apache-2.0"
+        ],
+        "rules": [
+          "text: the code column, raw"
+        ]
+      },
+      "thinking_mode": null,
+      "files": [
+        {
+          "path": "data/train-00000-of-00880.parquet",
+          "size": 355122552,
+          "sha256": "c05e4cad93aac3f978a2385f8c055a10d247b107afd8bf9cb8c762f8403bdc0f"
+        }
+      ],
+      "documents": 386,
+      "tokens": 445840,
+      "drops": {
+        "filter": 327,
+        "special token": 0,
+        "no line boundary": 0,
+        "duplicate": 0,
+        "overlap": 0
+      }
+    },
+    "oasst2": {
+      "category": "chat",
+      "repo": "OpenAssistant/oasst2",
+      "revision": "179dd21fc55192153d94adb0e0ce8f69e222bf75",
+      "license": [
+        "Apache-2.0"
+      ],
+      "url": "https://huggingface.co/datasets/OpenAssistant/oasst2",
+      "provenance": "Human-written prompts and replies (OpenAssistant volunteers); every message of the file has synthetic false and no model_name.",
+      "filters": {
+        "rules": [
+          "from the root prompt, the reply with the lowest rank at each level, down to a leaf",
+          "ties at the lowest rank go to the lowest message_id; unranked replies come after ranked ones",
+          "prompter -> user; the conversation ends at its last assistant message",
+          "all languages"
+        ]
+      },
+      "thinking_mode": "chat",
+      "files": [
+        {
+          "path": "2023-11-05_oasst2_ready.trees.jsonl.gz",
+          "size": 54370156,
+          "sha256": "7a886a16ccfc1173c4f00a6897523e3c95b2785a86ee44a18a98f4f2807ee29b"
+        }
+      ],
+      "documents": 1150,
+      "tokens": 447071,
+      "drops": {
+        "filter": 0,
+        "special token": 0,
+        "no line boundary": 0,
+        "duplicate": 0,
+        "overlap": 0
+      }
+    },
+    "toucan": {
+      "category": "agent",
+      "repo": "Agent-Ark/Toucan-1.5M",
+      "revision": "0df3cf37f2abefb380370cfb02eabea2a35ae782",
+      "license": [
+        "Apache-2.0"
+      ],
+      "url": "https://huggingface.co/datasets/Agent-Ark/Toucan-1.5M",
+      "provenance": "Config OSS. Trajectories, follow-up user turns and question diversification by openai/gpt-oss-120b (Apache-2.0); first questions by gpt-oss-120b, Qwen3-32B, Mistral-Small-3.2-24B-2506 or Devstral-Small-2507 (Apache-2.0) or Kimi-K2 (modified MIT, filtered out), per row in metadata.synthetic_data_gen_configs; Kimi-K2 also judges every question (step 3.2), a score that is not in the documents. Tool results are real MCP server responses.",
+      "filters": {
+        "error_pattern": "(?i)^\\s*(\\{\\s*\"error\"\\s*:|(error|failed|failure|exception|traceback)\\b)",
+        "generator_models": [
+          "oss120b",
+          "q332b",
+          "ms322506",
+          "devss2507"
+        ],
+        "judge_steps": [
+          "3.2",
+          "5.2"
+        ],
+        "rules": [
+          "the Hermes system prompt is replaced by a system message with empty content and tools = available_tools",
+          "consecutive assistant messages are one turn: reasoning_content parts, function_call -> tool_calls (call_id -> id) and content parts, each joined with \\n\\n",
+          "function messages -> tool messages; the k-th after a turn answers its k-th call",
+          "the conversation ends at its last assistant message",
+          "kept with >= 1 tool result, unless every tool result is an error: error_pattern matches its text, MCP text blocks unwrapped",
+          "kept only when every step of synthetic_data_gen_configs outside judge_steps used a model of generator_models"
+        ]
+      },
+      "thinking_mode": "thinking",
+      "files": [
+        {
+          "path": "OSS/train-00029-of-00047.parquet",
+          "size": 230520474,
+          "sha256": "20bd575e36e7d53c650d3e99e9bad0dd8a9c0b9142d4b043a9ebe73846b90993"
+        }
+      ],
+      "documents": 56,
+      "tokens": 269854,
+      "drops": {
+        "filter": 35,
+        "special token": 0,
+        "no line boundary": 0,
+        "duplicate": 0,
+        "overlap": 0
+      }
+    },
+    "wikipedia": {
+      "category": "multilingual",
+      "repo": "wikimedia/wikipedia",
+      "revision": "b04c8d1ceb2f5cd4588862100d08de323dccfbaa",
+      "license": [
+        "CC-BY-SA"
+      ],
+      "url": "https://huggingface.co/datasets/wikimedia/wikipedia",
+      "provenance": "Human-written Wikipedia articles, dump 20231101, CC-BY-SA-3.0 and GFDL (the CC-BY-SA half is used).",
+      "filters": {
+        "languages": [
+          "zh",
+          "es",
+          "fr",
+          "de",
+          "ru",
+          "ja",
+          "ar",
+          "hi",
+          "ko",
+          "pt"
+        ],
+        "rules": [
+          "text: title + \\n\\n + text"
+        ]
+      },
+      "thinking_mode": null,
+      "files": [
+        {
+          "path": "20231101.zh/train-00002-of-00006.parquet",
+          "size": 126796358,
+          "sha256": "ec8f6c0dd1418b8fcd454278fb4f2bc7cd0ce8312f29c80b672533942601338f",
+          "language": "zh"
+        },
+        {
+          "path": "20231101.es/train-00010-of-00013.parquet",
+          "size": 166744631,
+          "sha256": "48f8b81fdbab9008c0634b52abb0818f6732bfdbd1b289f526075bd935aa8c38",
+          "language": "es"
+        },
+        {
+          "path": "20231101.fr/train-00011-of-00017.parquet",
+          "size": 168714731,
+          "sha256": "9f22117719b41a8b4fbf08ba02112fb5395335822904850619a7bbbeedf16512",
+          "language": "fr"
+        },
+        {
+          "path": "20231101.de/train-00014-of-00020.parquet",
+          "size": 220167348,
+          "sha256": "5bc699c4870a406c678350a3969981764e75b9fc37b550ef82e84dcc6345c58a",
+          "language": "de"
+        },
+        {
+          "path": "20231101.ru/train-00007-of-00021.parquet",
+          "size": 170922988,
+          "sha256": "39b59952cd92a148b301f4d2b3ae1fb71e4caab987c6abe278f0dbdf0b01bb88",
+          "language": "ru"
+        },
+        {
+          "path": "20231101.ja/train-00014-of-00015.parquet",
+          "size": 176347554,
+          "sha256": "f4b59ae7c4519ec8b1c2aae6ba892f6b406e70e23685123acdc2b34bcf4c84ed",
+          "language": "ja"
+        },
+        {
+          "path": "20231101.ar/train-00004-of-00007.parquet",
+          "size": 65094867,
+          "sha256": "f035e9118745d465529d48b0b1893824a4f266af2474694dcd35823e767aad17",
+          "language": "ar"
+        },
+        {
+          "path": "20231101.hi/train-00001-of-00002.parquet",
+          "size": 102950659,
+          "sha256": "6ea66949ce2be6be06059370816f778d97f31b263f8b235d805a445dc0584d20",
+          "language": "hi"
+        },
+        {
+          "path": "20231101.ko/train-00002-of-00003.parquet",
+          "size": 177388905,
+          "sha256": "5e16f59e25871042fcd2bb1ca8540085e02a4a88177df95447aefe9420e2be64",
+          "language": "ko"
+        },
+        {
+          "path": "20231101.pt/train-00002-of-00006.parquet",
+          "size": 202884385,
+          "sha256": "d136dc9359e96408ed739bedc3c7da0bb4ee4481597299eb5d4170b36d1fca9c",
+          "language": "pt"
+        }
+      ],
+      "documents": 584,
+      "tokens": 268319,
+      "drops": {
+        "filter": 0,
+        "special token": 0,
+        "no line boundary": 0,
+        "duplicate": 0,
+        "overlap": 0
+      }
+    },
+    "openr1-math": {
+      "category": "math",
+      "repo": "open-r1/OpenR1-Math-220k",
+      "revision": "e4e141ec9dea9f8326f4d347be56105859b2bd68",
+      "license": [
+        "Apache-2.0"
+      ],
+      "url": "https://huggingface.co/datasets/open-r1/OpenR1-Math-220k",
+      "provenance": "Config default. Problems from NuminaMath-1.5's competition sources in this file (olympiads, cn_contest, aops_forum, amc_aime, inequalities, olympiads_ref, number_theory: exam papers and forums, no synthetic sources); generations by DeepSeek-R1 (MIT).",
+      "filters": {
+        "rules": [
+          "user: problem; assistant: the first generation with correctness_math_verify and is_reasoning_complete true",
+          "reasoning_content: the text between <think> and </think>, stripped; content: the rest, stripped"
+        ]
+      },
+      "thinking_mode": "thinking",
+      "files": [
+        {
+          "path": "data/train-00000-of-00010.parquet",
+          "size": 213636225,
+          "sha256": "ccc3a95e4875dc4cff9bec2f0fb1c93e4c9cbb24fb24853fd0b96c416e1a263c"
+        }
+      ],
+      "documents": 35,
+      "tokens": 179699,
+      "drops": {
+        "filter": 19,
+        "special token": 0,
+        "no line boundary": 0,
+        "duplicate": 0,
+        "overlap": 0
+      }
+    },
+    "arxiv": {
+      "category": "long",
+      "repo": "common-pile/arxiv_papers_filtered",
+      "revision": "033cf7f53f9b348deec868c1a5a48484f3ee9e52",
+      "license": [
+        "CC-BY",
+        "CC-BY-SA",
+        "CC0"
+      ],
+      "url": "https://huggingface.co/datasets/common-pile/arxiv_papers_filtered",
+      "provenance": "Human-written arXiv papers (Common Pile v0.1), each with its own licence in metadata.license.",
+      "filters": {
+        "licenses": [
+          "Creative Commons - Attribution - https://creativecommons.org/licenses/by/4.0/",
+          "Creative Commons - Attribution - https://creativecommons.org/licenses/by/3.0/",
+          "Creative Commons - Attribution Share-Alike - https://creativecommons.org/licenses/by-sa/4.0/",
+          "Creative Commons Zero - Public Domain - https://creativecommons.org/publicdomain/zero/1.0/"
+        ],
+        "rules": [
+          "text: the text column, raw; whole documents of long_tokens only"
+        ]
+      },
+      "thinking_mode": null,
+      "files": [
+        {
+          "path": "arxiv-papers-0007.json.gz",
+          "size": 210893770,
+          "sha256": "3c930859c88959b37519b77f597da9ccbb5bb2825bba1458d216f9ec5c94a90c"
+        }
+      ],
+      "documents": 13,
+      "tokens": 176555,
+      "drops": {
+        "filter": 12,
+        "special token": 0,
+        "no line boundary": 0,
+        "duplicate": 0,
+        "overlap": 0
+      }
+    }
+  },
+  "overlap": {
+    "method": "token 13-grams vs the 5 Teacher texts, tokenized raw",
+    "teacher": [
+      {
+        "file": "agent.txt",
+        "sha256": "6fca56b41ecf5ef3b2ddec29b3d19633e2b9df18f1a21795911a00b8c7fa0206"
+      },
+      {
+        "file": "code.txt",
+        "sha256": "771c273db1143780056f5fe02083114d305380578407095acf9ee08cacf3a10c"
+      },
+      {
+        "file": "docs.txt",
+        "sha256": "ccc3b5154a1e42d5f7b0722cf115cc517ff00d5694c093795f9f63e9119a47e1"
+      },
+      {
+        "file": "english.txt",
+        "sha256": "4672c132cf32da85dcfccf366517b56e8b1383884650e35da3a336a2a10419ef"
+      },
+      {
+        "file": "multilingual.txt",
+        "sha256": "36d84363d86cebed04412309d94b696d6cffb1c56af1b25411e7fb6d7dbb0e69"
+      }
+    ],
+    "dropped": 0
+  },
+  "profile": {
+    "sha256": "56e68516c6060b7b7f9b4ac9f17988b09bcc24077067a688d6d890af13dc7b06",
+    "layers": 40,
+    "k": 6,
+    "tokens": 1787338,
+    "source": "ttiom-calibration-1",
+    "traces": "/v/data1/ttiom/refdata/traces/calibration",
+    "manifest_sha256": "fcdf8a92d075aa6ab3dbb6fefebef09732ddf4a37e17b92108ebe505d719e51c",
+    "per_layer": [
+      {
+        "layer": 0,
+        "cv": 0.6245340318983114,
+        "top32_share": 0.20222671928868519
+      },
+      {
+        "layer": 1,
+        "cv": 0.6387448702534666,
+        "top32_share": 0.2035237132913118
+      },
+      {
+        "layer": 2,
+        "cv": 0.7557963527736828,
+        "top32_share": 0.23800478700727004
+      },
+      {
+        "layer": 3,
+        "cv": 0.7658338426064771,
+        "top32_share": 0.23654153085016189
+      },
+      {
+        "layer": 4,
+        "cv": 0.8849639748584186,
+        "top32_share": 0.23864876145418493
+      },
+      {
+        "layer": 5,
+        "cv": 0.6947070161922912,
+        "top32_share": 0.22252385018017484
+      },
+      {
+        "layer": 6,
+        "cv": 0.7426293514112737,
+        "top32_share": 0.2344818570037303
+      },
+      {
+        "layer": 7,
+        "cv": 0.7673534472399403,
+        "top32_share": 0.2415599810071365
+      },
+      {
+        "layer": 8,
+        "cv": 0.7511985497571517,
+        "top32_share": 0.23537107512214628
+      },
+      {
+        "layer": 9,
+        "cv": 0.800749073586674,
+        "top32_share": 0.225773748446013
+      },
+      {
+        "layer": 10,
+        "cv": 0.7404976713529188,
+        "top32_share": 0.23167582180874574
+      },
+      {
+        "layer": 11,
+        "cv": 0.6650096543776088,
+        "top32_share": 0.21483140476694018
+      },
+      {
+        "layer": 12,
+        "cv": 0.8926951292670053,
+        "top32_share": 0.2539061815206003
+      },
+      {
+        "layer": 13,
+        "cv": 0.7955656751794293,
+        "top32_share": 0.2360734231577911
+      },
+      {
+        "layer": 14,
+        "cv": 0.9700071485955234,
+        "top32_share": 0.2735463764175177
+      },
+      {
+        "layer": 15,
+        "cv": 0.7825907785962982,
+        "top32_share": 0.24038784680532352
+      },
+      {
+        "layer": 16,
+        "cv": 0.9043033673786385,
+        "top32_share": 0.25242483514589853
+      },
+      {
+        "layer": 17,
+        "cv": 0.7556273043971224,
+        "top32_share": 0.241294502401523
+      },
+      {
+        "layer": 18,
+        "cv": 1.002730791520125,
+        "top32_share": 0.2442700634500395
+      },
+      {
+        "layer": 19,
+        "cv": 0.6114578647369094,
+        "top32_share": 0.20255392843062328
+      },
+      {
+        "layer": 20,
+        "cv": 0.9228298297021778,
+        "top32_share": 0.26941826336149066
+      },
+      {
+        "layer": 21,
+        "cv": 0.7111263390818686,
+        "top32_share": 0.22983705376375368
+      },
+      {
+        "layer": 22,
+        "cv": 0.9219908383590026,
+        "top32_share": 0.2552587516556279
+      },
+      {
+        "layer": 23,
+        "cv": 0.7933591275600461,
+        "top32_share": 0.23867179384462628
+      },
+      {
+        "layer": 24,
+        "cv": 0.737767199841951,
+        "top32_share": 0.23072347442584074
+      },
+      {
+        "layer": 25,
+        "cv": 0.6984766985336819,
+        "top32_share": 0.2291404871378553
+      },
+      {
+        "layer": 26,
+        "cv": 0.6739344901471661,
+        "top32_share": 0.21353105381671886
+      },
+      {
+        "layer": 27,
+        "cv": 0.6671751306271668,
+        "top32_share": 0.21746791410839286
+      },
+      {
+        "layer": 28,
+        "cv": 0.8192706426928938,
+        "top32_share": 0.25466802212750655
+      },
+      {
+        "layer": 29,
+        "cv": 0.7595684984960899,
+        "top32_share": 0.23609794752494118
+      },
+      {
+        "layer": 30,
+        "cv": 0.7141624232068602,
+        "top32_share": 0.22543628196420226
+      },
+      {
+        "layer": 31,
+        "cv": 0.7941795996297704,
+        "top32_share": 0.2479847124606538
+      },
+      {
+        "layer": 32,
+        "cv": 0.8183502435968988,
+        "top32_share": 0.2595477184505673
+      },
+      {
+        "layer": 33,
+        "cv": 0.7974505389460554,
+        "top32_share": 0.25413464045412787
+      },
+      {
+        "layer": 34,
+        "cv": 0.8095765063668104,
+        "top32_share": 0.25451406878087224
+      },
+      {
+        "layer": 35,
+        "cv": 0.9617901556858529,
+        "top32_share": 0.2858263704645307
+      },
+      {
+        "layer": 36,
+        "cv": 1.0047501835221322,
+        "top32_share": 0.30377084058340764
+      },
+      {
+        "layer": 37,
+        "cv": 0.915361499460055,
+        "top32_share": 0.2667333580255479
+      },
+      {
+        "layer": 38,
+        "cv": 0.9162265787297654,
+        "top32_share": 0.2605767161368844
+      },
+      {
+        "layer": 39,
+        "cv": 0.7760552097913188,
+        "top32_share": 0.23677987412938498
+      }
+    ]
+  },
+  "compare": {
+    "spearman": {
+      "median": 0.696157733277502,
+      "minimum": 0.6001103726677601,
+      "layers": [
+        0.8199228397947965,
+        0.7962345925576136,
+        0.7214090444340058,
+        0.7421529812223454,
+        0.6941405896301936,
+        0.7385338013928815,
+        0.693242222188911,
+        0.7141314071802125,
+        0.6297503173505441,
+        0.6322771087382243,
+        0.6406722519176178,
+        0.6190972710100829,
+        0.6405856788678153,
+        0.6212922609114074,
+        0.6438461062028635,
+        0.6021272596146409,
+        0.6001103726677601,
+        0.6981748769248104,
+        0.6533361505773108,
+        0.6767763910138546,
+        0.6495647294014973,
+        0.6847981192564244,
+        0.662301881416253,
+        0.685081398791453,
+        0.6714188234470096,
+        0.7111069973318667,
+        0.7175500277150302,
+        0.7734190261571996,
+        0.7042896248314805,
+        0.7754972439679191,
+        0.7296631238477679,
+        0.7350935844353788,
+        0.7043391102729551,
+        0.7450869399475009,
+        0.7261287146207526,
+        0.6706369465762784,
+        0.6316417453060496,
+        0.699226178072664,
+        0.716215404298706,
+        0.7174556213801523
+      ]
+    },
+    "top32_overlap": {
+      "median": 0.5,
+      "minimum": 0.40625,
+      "layers": [
+        0.46875,
+        0.53125,
+        0.4375,
+        0.4375,
+        0.53125,
+        0.46875,
+        0.5625,
+        0.46875,
+        0.46875,
+        0.46875,
+        0.5,
+        0.59375,
+        0.4375,
+        0.4375,
+        0.5625,
+        0.40625,
+        0.5,
+        0.6875,
+        0.53125,
+        0.4375,
+        0.5,
+        0.5,
+        0.5,
+        0.5,
+        0.53125,
+        0.5625,
+        0.59375,
+        0.5625,
+        0.625,
+        0.5625,
+        0.46875,
+        0.4375,
+        0.59375,
+        0.65625,
+        0.5625,
+        0.4375,
+        0.65625,
+        0.46875,
+        0.5625,
+        0.46875
+      ]
+    },
+    "constant_layers": []
+  }
+}

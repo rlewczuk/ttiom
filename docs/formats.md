@@ -15,7 +15,7 @@ The byte-level formats of everything in a Model Directory, and of the routing tr
 | Device Pack | CONVERT | LOADER, CONVERT (`verify`) |
 | Engram File | CONVERT | LOADER, CONVERT (`verify`) |
 | ISTA shards (copied unchanged) | CONVERT (byte copy) | LOADER, CONVERT (`verify`) |
-| Usage Profile, shipped | PROFILE (the real one), CONVERT (`strata-profile`, the stand-in; and the copy into the Model Directory) | POLICY, PROFILE (`compare`); LOADER (`ModelDir::open`) and CONVERT (`verify`) for the checks of § Manifest |
+| Usage Profile, shipped | PROFILE; CONVERT (`strata-profile` converts Strata's profile, for comparison; and the copy into the Model Directory) | POLICY, PROFILE (`compare`); LOADER (`ModelDir::open`) and CONVERT (`verify`) for the checks of § Manifest |
 | Usage Profile, `usage-profile.learned` | POLICY (`UsageProfile::save`, run by the engine) | POLICY |
 | Manifest | CONVERT | LOADER, CONVERT (`verify`) |
 | Routing trace | PROFILE (REF traces), POLICY (`TraceRecorder`, run by the engine) | POLICY (`TraceReader`), PROFILE (`ttiom.ref.traces`), PLACEMENT |
@@ -97,7 +97,7 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIO
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00002-of-00004.gguf` | ISTA shard 2: Host Variants of layers 11–20, layer 21's gate and down | CONVERT (byte copy) | yes; whole file |
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00003-of-00004.gguf` | ISTA shard 3: layer 21's up, layers 22–30, layer 31's gate and down | CONVERT (byte copy) | yes; whole file |
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00004-of-00004.gguf` | ISTA shard 4: layer 31's up, layers 32–39, ISTA's dense tensors | CONVERT (byte copy) | yes; whole file |
-| `usage-profile.shipped` | the shipped Usage Profile | CONVERT (copy of PROFILE's file, or of the Strata stand-in) | yes; whole file |
+| `usage-profile.shipped` | the shipped Usage Profile | CONVERT (copy of PROFILE's committed file) | yes; whole file |
 | `usage-profile.learned` | the engine's learned counts (`plan.md` decision 6) | the engine (POLICY) | no |
 | `usage-profile.learned.tmp` | the temporary of an atomic save | the engine (POLICY) | no |
 | `.ttiom-*` | tool state, e.g. `.ttiom-convert.journal` | tools | no |

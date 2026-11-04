@@ -19,6 +19,11 @@ from ttiom.quality.ids import TEXTS_DIR
 from ttiom.ref import calibration, dump, fixtures, golden, ista, prompts, resources
 from ttiom.ref.calibration import sources
 from ttiom.ref.model import Model, Rounding
+from ttiom.ref.profile import build as profile_build
+from ttiom.ref.profile import compare as profile_compare
+from ttiom.ref.profile import golden as profile_golden
+from ttiom.ref.profile import plan as profile_plan
+from ttiom.ref.profile import tracing
 from ttiom.ref.weights import CheckpointSource
 
 EOS = 1
@@ -274,6 +279,122 @@ def _profile_check(args: argparse.Namespace) -> int:
     return 1 if found.problems else 0
 
 
+def _trace_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--source", choices=("golden", "ref"), default="golden", help="the RTX 5090 or CPU REF")
+    parser.add_argument("--layers", metavar="N", type=_count(1), help="trace layers 0..N-1 (default 40)")
+    parser.add_argument("--limit-tokens", metavar="N", type=_count(1), help="the first N tokens of the set only")
+    parser.add_argument(
+        "--batch-tokens",
+        metavar="N",
+        type=_count(1),
+        help=f"tokens per batch at most (default {profile_plan.DEFAULT_BATCH_TOKENS})",
+    )
+    parser.add_argument("--traces", metavar="DIR", type=Path, help="the traces of a run other than a full golden one")
+    parser.add_argument("--threads", metavar="N", type=_count(1), help="--source ref: torch threads")
+
+
+def _calibration_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--calibration", metavar="DIR", type=Path, help="default $TTIOM_DATA_DIR/calibration")
+
+
+def _profile_trace_arguments(parser: argparse.ArgumentParser) -> None:
+    _trace_arguments(parser)
+    _calibration_argument(parser)
+
+
+def _run_trace(args: argparse.Namespace) -> Path:
+    return tracing.trace(
+        source=args.source,
+        layers=args.layers,
+        limit_tokens=args.limit_tokens,
+        batch_tokens=args.batch_tokens,
+        traces=args.traces,
+        calibration_dir=args.calibration,
+        threads=args.threads,
+    )
+
+
+def _stopped(run: Callable[[argparse.Namespace], int]) -> Callable[[argparse.Namespace], int]:
+    """Exit 128 + N after signal N stopped a trace run (its batch's processes are gone by then)."""
+
+    def wrapped(args: argparse.Namespace) -> int:
+        try:
+            return run(args)
+        except profile_golden.Signalled as e:
+            print(f"ttiom-ref profile: {e}", file=sys.stderr)
+            return 128 + e.signum
+
+    return wrapped
+
+
+def _profile_trace(args: argparse.Namespace) -> int:
+    print(f"traces in {_run_trace(args)}")
+    return 0
+
+
+def _out_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--out", metavar="DIR", type=Path, help="the profile's directory (default data/usage-profile)")
+
+
+def _profile_build_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--traces", metavar="DIR", type=Path, help="default $TTIOM_DATA_DIR/refdata/traces/calibration")
+    _out_argument(parser)
+    _calibration_argument(parser)
+
+
+def _run_build(traces: Path | None, args: argparse.Namespace) -> int:
+    traces = traces if traces is not None else paths.data_dir() / tracing.FINAL
+    p = profile_build.build(traces, args.out, args.calibration)
+    print(f"profile: {p['layers']} layers, {p['tokens']} tokens, sha256 {p['sha256']}")
+    return 0
+
+
+def _profile_build(args: argparse.Namespace) -> int:
+    return _run_build(args.traces, args)
+
+
+def _strata_argument(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--strata-profile", metavar="PATH", type=Path, default=Path(profile_compare.STRATA_PROFILE))
+
+
+def _profile_compare_arguments(parser: argparse.ArgumentParser) -> None:
+    _strata_argument(parser)
+    _out_argument(parser)
+    _calibration_argument(parser)
+
+
+def _profile_compare(args: argparse.Namespace) -> int:
+    out = args.out if args.out is not None else profile_build.DEFAULT_OUT
+    s = profile_compare.compare(out, args.strata_profile, args.calibration)
+    sp, ov = s["spearman"], s["top32_overlap"]
+    constant = f"; constant layers {s['constant_layers']}" if s["constant_layers"] else ""
+    print(f"Spearman median {sp['median']}, minimum {sp['minimum']}; top-32 overlap median {ov['median']}, ", end="")
+    print(f"minimum {ov['minimum']}{constant}")
+    return 0
+
+
+def _profile_all_arguments(parser: argparse.ArgumentParser) -> None:
+    _trace_arguments(parser)
+    _calibration_argument(parser)
+    _out_argument(parser)
+    _strata_argument(parser)
+    parser.add_argument("--sources", metavar="FILE", type=Path, default=sources.COMMITTED, help="fetch's sources file")
+    parser.add_argument("--teacher-texts", metavar="DIR", type=Path, default=TEXTS_DIR, help="default data/teacher")
+
+
+def _profile_all(args: argparse.Namespace) -> int:
+    """fetch (unless the set's calibration.json exists: fetch writes it last), check, trace, build, compare."""
+    cal_dir = args.calibration if args.calibration is not None else calibration.reader.default_dir()
+    args.dir = cal_dir
+    if not (cal_dir / "calibration.json").is_file():
+        _profile_fetch(args)
+    if _profile_check(args) != 0:
+        return 1
+    traces = _run_trace(args)
+    _run_build(traces, args)
+    return _profile_compare(args)
+
+
 PROFILE_COMMANDS: dict[str, Command] = {
     "fetch": Command(
         "download the pinned sources and write the Calibration Set", _profile_fetch_arguments, _profile_fetch
@@ -283,6 +404,18 @@ PROFILE_COMMANDS: dict[str, Command] = {
         _profile_check_arguments,
         _profile_check,
     ),
+    "trace": Command(
+        "routing traces of the set, batch by batch, on the RTX 5090 or CPU REF; resumable",
+        _profile_trace_arguments,
+        _stopped(_profile_trace),
+    ),
+    "build": Command(
+        "check the traces and count them into the Usage Profile", _profile_build_arguments, _profile_build
+    ),
+    "compare": Command(
+        "compare the Usage Profile with Strata's, per layer", _profile_compare_arguments, _profile_compare
+    ),
+    "all": Command("fetch, check, trace, build and compare; resumable", _profile_all_arguments, _stopped(_profile_all)),
 }
 
 

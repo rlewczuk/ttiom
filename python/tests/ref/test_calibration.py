@@ -648,7 +648,7 @@ def test_check_finds_a_broken_tiling_and_a_span_outside_its_document(fetched, to
 
 
 def test_cli_profile_help_lists_fetch_and_check(capsys):
-    assert set(cli.PROFILE_COMMANDS) == {"fetch", "check"}
+    assert {"fetch", "check"} <= set(cli.PROFILE_COMMANDS)
     assert cli.main(["profile", "--help"]) == 0
     out = capsys.readouterr().out
     assert "fetch" in out and "check" in out

@@ -66,6 +66,7 @@ Machine-specific paths are CMake cache options and environment variables of the 
 | `TTIOM_CHECKPOINT_DIR` | the original checkpoint; development only | PATH |
 | `TTIOM_ISTA_DIR` | the ISTA GSQ-RCO GGUF; development only | PATH |
 | `TTIOM_TMP_DIR` | temp files of the tests and tools; when set, the scripts create `$TTIOM_TMP_DIR/<checkout dir name>` and export it as `TMPDIR` (and as OpenMPI's `OMPI_MCA_btl_sm_backing_directory`), and the pytest conftests apply it, so pytest's `tmp_path` lands there; `scripts/clean-tmp` removes it (`docs/TESTING_MANUAL.md` § Test temp files) | none (environment only) |
+| `TTIOM_TEST_TMP_DIR` | tmpfs temp files of the ctest `pytest_host` entry only (it sets `TTIOM_TMP_FAST=1`): `$TTIOM_TEST_TMP_DIR/<checkout dir name>` instead of `TTIOM_TMP_DIR`'s; it takes RAM, and `scripts/clean-tmp` removes it too | none (environment only) |
 
 The machine's values live in `.cswd/machine.env` (git-ignored), as `NAME=value` lines; `TTIOM_ENV=<file>` names another file. `scripts/quickcheck`, `scripts/fullcheck` and `scripts/device-run` load it, and variables already in the environment win. For your own shell, load the file or export the values:
 

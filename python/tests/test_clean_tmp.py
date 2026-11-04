@@ -142,3 +142,51 @@ def test_tmp_dir_unset_removes_nothing_and_exits_0(repo):
     assert result.returncode == 0
     assert "TTIOM_TMP_DIR" in result.stderr
     assert left(repo) == ["gone", "main", "wt-a"]
+
+
+# TTIOM_TEST_TMP_DIR (tmpfs, the ctest pytest entries' base): the checkout's directory there goes too, under the
+# same rules, and nothing else under that base.
+@pytest.fixture
+def fast(repo):
+    fast = repo.tmp.parent / "shm" / "ttiom-tests"
+    for name in ("main", "wt-a", "gone"):
+        (fast / name / "pytest-of-u" / "pytest-0").mkdir(parents=True)
+    env_file = repo.tmp.parent / "fast.env"
+    env_file.write_text(f"TTIOM_TMP_DIR={repo.tmp}\nTTIOM_TEST_TMP_DIR={fast}\n")
+    repo.env["TTIOM_ENV"] = str(env_file)
+    return fast
+
+
+def test_removes_its_own_directory_under_the_test_tmp_dir_too(repo, fast):
+    result = repo.run(repo.worktree)
+    assert result.returncode == 0, result.stderr
+    assert left(repo) == ["gone", "main"]
+    assert sorted(p.name for p in fast.iterdir()) == ["gone", "main"]
+    assert sorted(p.name for p in fast.parent.iterdir()) == ["ttiom-tests"]
+
+
+def test_a_user_under_the_test_tmp_dir_keeps_both_and_exits_75(repo, fast):
+    inside = fast / "wt-a" / "pytest-of-u"
+    with subprocess.Popen(["sleep", "30"], cwd=inside) as sleeper:
+        try:
+            result = repo.run(repo.worktree)
+        finally:
+            sleeper.kill()
+    assert result.returncode == 75, result.stderr
+    assert f"{sleeper.pid} sleep 30" in result.stderr
+    assert inside.is_dir()
+    assert left(repo) == ["gone", "main", "wt-a"]
+
+
+def test_only_the_test_tmp_dir_set_removes_that_one(repo, fast):
+    env_file = repo.tmp.parent / "only-fast.env"
+    env_file.write_text(f"TTIOM_TEST_TMP_DIR={fast}\n")
+    result = repo.run(repo.worktree, env=repo.env | {"TTIOM_ENV": str(env_file)})
+    assert result.returncode == 0, result.stderr
+    assert sorted(p.name for p in fast.iterdir()) == ["gone", "main"]
+    assert left(repo) == ["gone", "main", "wt-a"]
+
+
+def test_refuses_the_main_checkout_under_the_test_tmp_dir_too(repo, fast):
+    assert repo.run(repo.main).returncode == 64
+    assert sorted(p.name for p in fast.iterdir()) == ["gone", "main", "wt-a"]

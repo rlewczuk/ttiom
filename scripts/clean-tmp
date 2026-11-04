@@ -3,24 +3,26 @@
 #
 # clean-tmp: remove a checkout's test temp files, $TTIOM_TMP_DIR/<checkout dir name>,
 # which scripts/lib/machine.sh, scripts/device-run and the pytest conftests make
-# TMPDIR for its runs (docs/TESTING_MANUAL.md § Test temp files). A Worker runs it
+# TMPDIR for its runs, and $TTIOM_TEST_TMP_DIR/<checkout dir name> (tmpfs), the ctest
+# pytest_host entry's one (docs/TESTING_MANUAL.md § Test temp files). A Worker runs it
 # in its Worktree once its Issue is merged, canceled or failed for good, and in any
 # scratch worktree it made, before the worktree is removed. Works from any directory.
 #
 # usage: scripts/clean-tmp
 #
-#   (none)       this checkout's directory; refused in the main checkout and in any
-#                checkout with the main checkout's directory name (that directory is
-#                the user's). No form names another directory: TTIOM_TMP_DIR's other
-#                entries may be the user's.
+#   (none)       this checkout's directories; refused in the main checkout and in any
+#                checkout with the main checkout's directory name (those directories
+#                are the user's). No form names another directory: the other entries
+#                of TTIOM_TMP_DIR and TTIOM_TEST_TMP_DIR may be the user's, and nothing
+#                else in /dev/shm is touched.
 #   -h, --help   print this text
 #
 # Nothing is removed while a process of the user has its working directory, root, an
-# open file or a mapping under the directory: they are listed on stderr instead
+# open file or a mapping under either directory: they are listed on stderr instead
 # ("<pid> <command>"), and none is killed. Machine values come from $TTIOM_ENV, or
 # else the main checkout's .cswd/machine.env; the environment wins.
 #
-# Exit: 0 removed, nothing to remove, or TTIOM_TMP_DIR unset; 1 the removal failed;
+# Exit: 0 removed, nothing to remove, or both keys unset; 1 the removal failed;
 # 64 usage or refused; 75 in use (nothing removed).
 
 set -u
@@ -55,25 +57,33 @@ if [ -f "$env_file" ]; then
     set +a
     eval "$saved_env" 2>/dev/null
 fi
-[ -n "${TTIOM_TMP_DIR:-}" ] || { say "TTIOM_TMP_DIR is not set: no test temp files of ours"; exit 0; }
-# /proc shows canonical paths: resolve TTIOM_TMP_DIR (trailing slash, symlinks), but not
-# the entry itself, so a symlinked entry is removed as a link, never followed.
-dir=$(realpath -m -- "$TTIOM_TMP_DIR")/$name
-[ -e "$dir" ] || [ -L "$dir" ] || exit 0
+[ -n "${TTIOM_TMP_DIR:-}${TTIOM_TEST_TMP_DIR:-}" ] ||
+    { say "TTIOM_TMP_DIR and TTIOM_TEST_TMP_DIR are not set: no test temp files of ours"; exit 0; }
+# /proc shows canonical paths: resolve each base (trailing slash, symlinks), but not the
+# entry itself, so a symlinked entry is removed as a link, never followed.
+dirs=()
+for base in "${TTIOM_TMP_DIR:-}" "${TTIOM_TEST_TMP_DIR:-}"; do
+    [ -n "$base" ] || continue
+    dir=$(realpath -m -- "$base")/$name
+    if [ -e "$dir" ] || [ -L "$dir" ]; then dirs+=("$dir"); fi
+done
+[ ${#dirs[@]} -gt 0 ] || exit 0
 
-# Users: links (cwd, root, open files) and mappings under the directory, of the processes
-# whose /proc entries we can read (our own). A process may start using it after the scan.
-users=$( {
+# Users: links (cwd, root, open files) and mappings under the directories, of the processes
+# whose /proc entries we can read (our own). A process may start using one after the scan.
+users=$( for dir in "${dirs[@]}"; do
     find /proc/[0-9]*/cwd /proc/[0-9]*/root /proc/[0-9]*/fd -maxdepth 1 \( -lname "$dir" -o -lname "$dir/*" \) 2>/dev/null
     grep -lF -e " $dir/" /proc/[0-9]*/maps 2>/dev/null
-} | cut -d/ -f3 | sort -un)
+done | cut -d/ -f3 | sort -un)
 if [ -n "$users" ]; then
-    say "$dir is in use; nothing removed:"
+    say "${dirs[*]} in use; nothing removed:"
     for pid in $users; do
         cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null) || continue
         echo "  $pid ${cmd% }" >&2
     done
     exit 75
 fi
-rm -rf -- "$dir" || { say "cannot remove $dir"; exit 1; }
-say "removed $dir"
+for dir in "${dirs[@]}"; do
+    rm -rf -- "$dir" || { say "cannot remove $dir"; exit 1; }
+    say "removed $dir"
+done

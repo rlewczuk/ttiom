@@ -39,11 +39,28 @@ add_subdirectory(dense)
 find_program(UV_EXECUTABLE uv)
 if(UV_EXECUTABLE)
   set(pytest ${UV_EXECUTABLE} run --project python --frozen pytest)
-  # TIMEOUT 300: the sum of ~860 items, ~70 s at load ~8 and ~120 s under parallel agents (load ~22).
-  ttiom_add_test(NAME pytest_host COMMAND ${pytest} -m "not device and not model and not long"
+  # eatmydata: the convert tests' fsync/fdatasync would wait behind any big writer on TTIOM_TMP_DIR's disk
+  # (TIMEOUT at load ~15 while a Model Directory build wrote; 002-ENGINE/QUICKCHECK-OVER-BUDGET). Host-only
+  # entries only: pytest_device runs tt-metal under device-run, pytest_model builds nothing into the temp disk.
+  find_program(EATMYDATA_EXECUTABLE eatmydata)
+  set(pytest_nosync ${pytest})
+  if(EATMYDATA_EXECUTABLE)
+    set(pytest_nosync ${EATMYDATA_EXECUTABLE} ${pytest})
+  else()
+    message(STATUS "eatmydata not found: pytest_host and pytest_long run with real syncs")
+  endif()
+  # pytest_host on tmpfs (TTIOM_TMP_FAST=1 -> TTIOM_TEST_TMP_DIR, ttiom.paths.apply_tmp_dir): the convert tests'
+  # O_DIRECT reads and syncs would wait behind a Model Directory job on the temp disk
+  # (002-ENGINE/QUICKCHECK-OVER-BUDGET); a passing session removes its dir, and apply_tmp_dir removes dead (failed,
+  # killed) ones when the next starts. RAM: ~1.3 GB while it runs; at rest at most the last failed or killed session.
+  # pytest_long stays on the disk: its fixtures would take ~4.5 GB of RAM there (the user's choice).
+  set(pytest_fast ${pytest_nosync} -o tmp_path_retention_policy=failed -o tmp_path_retention_count=1)
+  # TIMEOUT 300: the sum of ~860 items, ~70 s at load ~8 and ~120 s under parallel agents (load ~22); on tmpfs
+  # 88.5 s at load ~8 and 82.8 s at load ~56 under a 1 GB/s reader on the disk (002-ENGINE/QUICKCHECK-OVER-BUDGET).
+  ttiom_add_test(NAME pytest_host COMMAND ${pytest_fast} -m "not device and not model and not long"
                  LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # Small tensors: torch's all-core threads triple the CPU time and starve under parallel agents.
-  set_property(TEST pytest_host APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4)
+  set_property(TEST pytest_host APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4 TTIOM_TMP_FAST=set:1)
   ttiom_add_test(NAME pytest_device COMMAND ${pytest} -m "device and not model and not long"
                  LABEL device WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # -rs, --durations=0: the summary lists the skipped pytests and why, and each pytest's time.
@@ -64,7 +81,7 @@ if(UV_EXECUTABLE)
   ttiom_add_test(NAME pytest_model_profile_ref COMMAND ${pytest} -rs -s --durations=0
                  ${profile}::test_source_ref_equals_the_hook
                  LABEL model TIMEOUT 10800 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  ttiom_add_test(NAME pytest_long COMMAND ${pytest} -m "long and not model"
+  ttiom_add_test(NAME pytest_long COMMAND ${pytest_nosync} -m "long and not model"
                  LABEL long WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_property(TEST pytest_long APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4)
 else()

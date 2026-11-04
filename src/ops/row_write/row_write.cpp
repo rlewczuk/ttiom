@@ -29,7 +29,7 @@ using ttnn::Tensor;
 // Rows in flight per core (kernels/row_write.cpp).
 constexpr std::uint32_t slots = 8;
 // The CB bytes per core the op allows itself, leaving most of L1 to L1 tensors.
-constexpr std::size_t l1_scratch_budget = 512 * 1024;
+constexpr std::size_t l1_scratch_budget = std::size_t{512} * 1024;
 
 // The NoC alignment the kernel aligns its L1 scratch and its row-id reads to: the larger of DRAM's and L1's.
 std::uint32_t noc_alignment() { return std::max(hal::get_dram_alignment(), hal::get_l1_alignment()); }

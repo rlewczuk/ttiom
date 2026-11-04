@@ -3,16 +3,24 @@
 
 import argparse
 import shutil
-import struct
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import gguf
 import numpy as np
-import xxhash
+from ttiom.convert import gguf as tg
+from ttiom.convert.gguf import (  # noqa: F401 (re-exported to the fixture parts as common.<name>)
+    PIECE,
+    Writer,
+    add_kvs,
+    cs,
+    cs_file,
+    cs_hex,
+    cs_lohi,
+    lohi,
+)
 
-PIECE = 1 << 28  # docs/formats.md § Checksum
 MARKER = ".ttiom-fixtures"
 
 
@@ -45,55 +53,6 @@ def prepare_out(out: Path) -> None:
     (out / MARKER).write_text("written by test/loader/make_fixtures.py; emptied by its next run\n")
 
 
-# Pieced XXH3-128 (docs/formats.md § Checksum).
-
-
-def _combine(digests: list[bytes]) -> bytes:
-    return digests[0] if len(digests) == 1 else xxhash.xxh3_128_digest(b"".join(digests))
-
-
-def cs(data: bytes | bytearray | memoryview) -> bytes:
-    """The 16-byte canonical digest."""
-    view = memoryview(data).cast("B")
-    pieces = [view[i : i + PIECE] for i in range(0, len(view), PIECE)] or [view]
-    return _combine([xxhash.xxh3_128_digest(p) for p in pieces])
-
-
-def cs_hex(data: bytes | bytearray | memoryview) -> str:
-    return cs(data).hex()
-
-
-def lohi(digest: bytes) -> tuple[int, int]:
-    """The GGUF array pair of a canonical digest: low 64 bits first."""
-    return int.from_bytes(digest[8:], "big"), int.from_bytes(digest[:8], "big")
-
-
-def cs_lohi(data: bytes | bytearray | memoryview) -> tuple[int, int]:
-    return lohi(cs(data))
-
-
-def cs_file(path: Path, offset: int, size: int) -> bytes:
-    """cs of a file range, read piece by piece."""
-    digests = []
-    with open(path, "rb") as f:
-        f.seek(offset)
-        done = 0
-        while True:
-            piece = min(PIECE, size - done)
-            h = xxhash.xxh3_128()
-            left = piece
-            while left:
-                chunk = f.read(min(left, 1 << 24))
-                if not chunk:
-                    raise ValueError(f"{path}: range [{offset}, +{size}) ends past the file end")
-                h.update(chunk)
-                left -= len(chunk)
-            digests.append(h.digest())
-            done += piece
-            if done >= size:
-                return _combine(digests)
-
-
 def check_cs() -> None:
     """Fails the setup unless cs() gives the test vectors of docs/formats.md § Checksum."""
     vectors = [
@@ -109,23 +68,6 @@ def check_cs() -> None:
 
 
 # GGUF writing.
-
-
-class Writer(gguf.GGUFWriter):
-    """GGUFWriter that also writes an empty ARRAY, with its explicit sub_type and count 0."""
-
-    def _pack_val(self, val: Any, vtype: gguf.GGUFValueType, add_vtype: bool, sub_type: Any = None) -> bytes:
-        if vtype == gguf.GGUFValueType.ARRAY and len(val) == 0:
-            if sub_type is None:
-                raise ValueError("an empty array needs its sub_type")
-            return (self._pack("I", vtype) if add_vtype else b"") + self._pack("I", sub_type) + self._pack("Q", 0)
-        return super()._pack_val(val, vtype, add_vtype, sub_type)
-
-
-def add_kvs(writer: Writer, kvs: Sequence[tuple]) -> None:
-    """kvs: (key, GGUFValueType, value[, sub_type]) in file order."""
-    for key, vtype, value, *sub in kvs:
-        writer.add_key_value(key, value, vtype, sub[0] if sub else None)
 
 
 def add_raw_tensor(writer: Writer, name: str, raw_dtype: gguf.GGMLQuantizationType, ne: Sequence[int], payload: bytes):
@@ -152,16 +94,6 @@ def write_gguf(path: Path, arch: str, kvs: Sequence[tuple], tensors: Sequence[tu
     writer.close()
 
 
-def _header_size(writer: Writer) -> int:
-    size = 4 + 4 + 8 + 8
-    for key, value in writer.kv_data[0].items():
-        size += len(writer._pack_val(key, gguf.GGUFValueType.STRING, add_vtype=False))
-        size += len(writer._pack_val(value.value, value.type, add_vtype=True, sub_type=value.sub_type))
-    for name, info in writer.tensors[0].items():
-        size += 8 + len(name.encode()) + 4 + 8 * len(info.shape) + 4 + 8
-    return size
-
-
 def write_fixed_d(
     path: Path, arch: str, d: int, kvs: Sequence[tuple], tensors: Sequence[tuple], checksum_key: str, *, out: Path
 ) -> dict:
@@ -170,32 +102,7 @@ def write_fixed_d(
     kvs as add_kvs, including checksum_key as ARRAY[UINT64] of 2 * len(tensors) zeros; tensors as write_gguf.
     The checksums are patched in place after the payloads. Returns describe_gguf(path, out).
     """
-    writer = Writer(path, arch)
-    writer.add_custom_alignment(4096)
-    add_kvs(writer, kvs)
-    pad_key = f"{arch}.header_pad"
-    writer.add_key_value(pad_key, "", gguf.GGUFValueType.STRING)
-    for name, raw_dtype, ne, payload in tensors:
-        add_raw_tensor(writer, name, raw_dtype, ne, payload)
-    pad = d - _header_size(writer)
-    if pad < 0:
-        raise ValueError(f"{path}: the header needs {d - pad} bytes, more than D = {d}")
-    writer.kv_data[0][pad_key] = gguf.GGUFValue(" " * pad, gguf.GGUFValueType.STRING)  # same place, no warning
-    writer.write_header_to_file()
-    writer.write_kv_data_to_file()
-    writer.write_tensors_to_file()
-    writer.close()
-
-    field = gguf.GGUFReader(path).get_field(checksum_key)
-    if field is None or field.types != [gguf.GGUFValueType.ARRAY, gguf.GGUFValueType.UINT64]:
-        raise ValueError(f"{path}: {checksum_key} is not an ARRAY[UINT64]")
-    if len(field.data) != 2 * len(tensors):
-        raise ValueError(f"{path}: {checksum_key} has {len(field.data)} entries, not 2 per tensor")
-    values = [v for *_, payload in tensors for v in cs_lohi(payload)]
-    first = field.offset + 8 + len(checksum_key.encode()) + 4 + 4 + 8
-    with open(path, "r+b") as f:
-        f.seek(first)
-        f.write(struct.pack(f"<{len(values)}Q", *values))
+    tg.write_fixed_d(path, arch, d, kvs, tensors, checksum_key)
     return describe_gguf(path, out)
 
 

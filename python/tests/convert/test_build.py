@@ -3,9 +3,11 @@
 directory is built once; every scenario works on a copy of it (or of the sources) and compares its bytes with it.
 Expected values come from gguf-py's reader, docs/formats.md § Manifest and VERIFY's full check."""
 
+import _multiprocessing
 import contextlib
 import errno
 import json
+import multiprocessing.synchronize
 import os
 import re
 import shutil
@@ -469,6 +471,20 @@ def _item_lines(path: Path) -> int:
     return sum(1 for line in lines if line.startswith((b"tensor ", b"copy ")))
 
 
+# The killed build's resource tracker dies in its process group, so nobody unlinks the named semaphores of its
+# spawn-context pool: they would stay in the shared /dev/shm (sem.mp-<random>). The child names them
+# mp-ttiomtest-<its pid>-..., and the parent unlinks them after the kill.
+SEM_PREFIX = "mp-ttiomtest-"
+
+
+def _unlink_semaphores(pid: int) -> list[str]:
+    names = [path.name.removeprefix("sem.") for path in Path("/dev/shm").glob(f"sem.{SEM_PREFIX}{pid}-*")]
+    for name in names:
+        with contextlib.suppress(FileNotFoundError):
+            _multiprocessing.sem_unlink(f"/{name}")
+    return names
+
+
 def _forked_build(sources: Path, model: Path, delay: float) -> int:
     """cli.main build --jobs 2 in a child forked from this process (no second import of torch), in a process group of
     its own with its output dropped, as DRIVER does but sleeping `delay` s before the full check (the window for a
@@ -489,6 +505,8 @@ def _forked_build(sources: Path, model: Path, delay: float) -> int:
         os.dup2(null, 1)
         os.dup2(null, 2)
         sys.stdout = sys.stderr = open(os.devnull, "w")
+        prefix, semlock = f"/{SEM_PREFIX}{os.getpid()}", multiprocessing.synchronize.SemLock
+        semlock._make_name = staticmethod(lambda: f"{prefix}-{next(semlock._rand)}")
         plan._default_profile = lambda: sources / "profile" / PROFILE_FILE
         full_check = verify.full_check
 
@@ -502,11 +520,11 @@ def _forked_build(sources: Path, model: Path, delay: float) -> int:
         os._exit(code)  # never back into pytest
 
 
-def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float) -> bool:
+def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float, semaphores: list[str]) -> bool:
     """Starts the build and SIGKILLs its process group once the journal holds `at` item lines (plus `extra`
     seconds). A point before the end that the last run already overshot moves to one item past what this run found,
     so every kill lands after the run made progress. False, so the caller draws again, if the build exited, or
-    renamed its manifest, before the kill."""
+    renamed its manifest, before the kill. Unlinks the build's semaphores, adding their names to `semaphores`."""
     before = _item_lines(model / journal.NAME)
     target = max(at, before + 1) if at < n else at
     pid = _forked_build(sources, model, delay=0.4)
@@ -529,23 +547,26 @@ def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float) -> bo
             os.killpg(pid, signal.SIGKILL)
         with contextlib.suppress(ChildProcessError):
             os.waitpid(pid, 0)
+        semaphores += _unlink_semaphores(pid)
 
 
 def test_two_sigkills_and_a_rerun_give_the_reference_bytes_redoing_nothing(sources, ref_bytes, mini_plan_, tmp_path):
     n = len(mini_plan_.pack) + len(mini_plan_.engram) + len(mini_plan_.copies)
     rng = np.random.default_rng(20261104)
+    semaphores = []
     for attempt in range(3):
         model = tmp_path / f"model-{attempt}"
         # One kill per window only this test reaches: mid-conversion (workers in flight) and after the last item line
         # before the manifest. Each build pays ~1.3 s of worker spawn; the torn-line and re-hash tests cover the split.
         points = [*sorted(int(p) for p in rng.choice(n, size=1, replace=False)), n]
         extra = float(rng.uniform(0, 0.3))
-        if all(_killed_run(sources, model, p, n, extra if p == n else 0.0) for p in points):
+        if all(_killed_run(sources, model, p, n, extra if p == n else 0.0, semaphores) for p in points):
             break
     else:
         pytest.fail("a build exited before its kill in 3 attempts")
     held = _item_lines(model / journal.NAME)
     assert not (model / MANIFEST).exists()  # every kill landed before the manifest's rename
+    assert semaphores  # the prefix reaches the pool's semaphores, so none of the killed builds' is left
     summary = _build(sources, model)
     # The last kill comes after the last item line, so held is n here; the split of a resume mid-conversion into
     # skipped and converted items is checked by the torn-line and re-hash tests (converted 1).

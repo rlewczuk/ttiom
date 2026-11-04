@@ -58,14 +58,16 @@ def ista_dir() -> Path:
 
 
 def apply_tmp_dir() -> None:
-    """Make TTIOM_TMP_DIR, when set and non-empty, this process's temp directory (TMPDIR, tempfile), creating it.
+    """Make this checkout's directory under TTIOM_TMP_DIR (when set and non-empty) this process's temp directory
+    (TMPDIR, tempfile), creating it: TTIOM_TMP_DIR/<checkout dir name>, as the scripts do, so that scripts/clean-tmp
+    can remove it. The checkout is this file's own (the package is installed editable).
 
     Not a path option in NAMES: environment only, and the scripts export it as TMPDIR themselves.
     """
     value = os.environ.get("TTIOM_TMP_DIR")
     if not value:
         return
-    path = Path(value).expanduser()
+    path = Path(value).expanduser() / Path(__file__).resolve().parents[3].name
     path.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(path)
     tempfile.tempdir = str(path)

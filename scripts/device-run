@@ -20,7 +20,10 @@
 # the environment wins. The job sees TTIOM_LOCKS_HELD (e.g. device,ram). A lock
 # listed there is not taken again, so a device-run inside a job does not wait for
 # its outer one, and only the run that took device.lock resets. When TTIOM_TMP_DIR
-# is set, device-run creates it and the job gets TMPDIR=$TTIOM_TMP_DIR.
+# is set, the job's temp files go to this checkout's own directory: device-run
+# creates $TTIOM_TMP_DIR/<checkout dir name> and the job gets it as TMPDIR and as
+# OpenMPI's OMPI_MCA_btl_sm_backing_directory (unless set); scripts/clean-tmp
+# removes it.
 #
 # Exit: the job's status, or 124 after a timeout, 137 if the job had to be
 # killed, 128+N after signal N to device-run; 64 usage or environment,
@@ -86,8 +89,10 @@ if [ -n "$device$ram" ]; then
     mkdir -p "$TTIOM_LOCK_DIR" 2>/dev/null || die "cannot create the lock directory $TTIOM_LOCK_DIR"
 fi
 if [ -n "${TTIOM_TMP_DIR:-}" ]; then
-    mkdir -p "$TTIOM_TMP_DIR" 2>/dev/null || die "cannot create the temp directory TTIOM_TMP_DIR=$TTIOM_TMP_DIR"
-    export TMPDIR=$TTIOM_TMP_DIR
+    tmp_dir=$TTIOM_TMP_DIR/$(basename "$(dirname "$(dirname "$(realpath "$0")")")")
+    mkdir -p "$tmp_dir" 2>/dev/null || die "cannot create the temp directory $tmp_dir (TTIOM_TMP_DIR)"
+    export TMPDIR=$tmp_dir
+    export OMPI_MCA_btl_sm_backing_directory=${OMPI_MCA_btl_sm_backing_directory:-$TMPDIR}
 fi
 
 # Locks, in machine.md's order: device on fd 9, ram on fd 8. A lock listed in

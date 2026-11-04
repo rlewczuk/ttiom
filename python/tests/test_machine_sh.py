@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""scripts/lib/machine.sh's TTIOM_TMP_DIR, sourced by bash in a clean environment with a scratch env file."""
+"""scripts/lib/machine.sh's TTIOM_TMP_DIR, sourced by bash in a clean environment with a scratch env file.
+
+TMPDIR is the checkout's own directory, $TTIOM_TMP_DIR/<checkout dir name>, which scripts/clean-tmp removes."""
 
 import os
 import subprocess
@@ -10,15 +12,19 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def source(tmp_path, env_line, tmpdir=None):
+def source(tmp_path, env_line, tmpdir=None, then='printf %s "${TMPDIR-unset}"'):
     env_file = tmp_path / "machine.env"
     env_file.write_text(env_line)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("TTIOM_") and k != "TMPDIR"}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("TTIOM_") and k not in ("TMPDIR", "OMPI_MCA_btl_sm_backing_directory")
+    }
     env["TTIOM_ENV"] = str(env_file)
     if tmpdir is not None:
         env["TMPDIR"] = str(tmpdir)
     return subprocess.run(
-        ["bash", "-c", '. scripts/lib/machine.sh; printf %s "${TMPDIR-unset}"'],
+        ["bash", "-c", f". scripts/lib/machine.sh; {then}"],
         cwd=ROOT,
         env=env,
         capture_output=True,
@@ -28,12 +34,25 @@ def source(tmp_path, env_line, tmpdir=None):
 
 
 @pytest.mark.parametrize("inherited", [None, "/inherited/tmp"])
-def test_tmp_dir_is_created_and_exported_as_tmpdir_over_an_inherited_one(tmp_path, inherited):
+def test_tmp_dir_of_the_checkout_is_created_and_exported_as_tmpdir_over_an_inherited_one(tmp_path, inherited):
     tmp_dir = tmp_path / "big" / "tmp"
     result = source(tmp_path, f"TTIOM_TMP_DIR={tmp_dir}\n", inherited)
     assert result.returncode == 0, result.stderr
-    assert result.stdout == str(tmp_dir)
-    assert tmp_dir.is_dir()
+    assert result.stdout == str(tmp_dir / ROOT.name)
+    assert (tmp_dir / ROOT.name).is_dir()
+
+
+def test_tmp_dir_of_the_checkout_holds_openmpis_shared_memory_segments(tmp_path):
+    tmp_dir = tmp_path / "big"
+    result = source(tmp_path, f"TTIOM_TMP_DIR={tmp_dir}\n", then='printf %s "$OMPI_MCA_btl_sm_backing_directory"')
+    assert result.stdout == str(tmp_dir / ROOT.name)
+
+
+def test_device_run_under_machine_sh_keeps_the_checkouts_tmpdir(tmp_path):
+    tmp_dir = tmp_path / "big"
+    result = source(tmp_path, f"TTIOM_TMP_DIR={tmp_dir}\n", then="scripts/device-run -- sh -c 'printf %s \"$TMPDIR\"'")
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == str(tmp_dir / ROOT.name)
 
 
 @pytest.mark.parametrize("inherited", [None, "/inherited/tmp"])

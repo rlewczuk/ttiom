@@ -50,12 +50,19 @@ def assert_numbered_under(path, root):
     assert relative.parts[0].startswith("pytest-") and relative.parts[0][len("pytest-") :].isdigit(), path
 
 
-def test_tmp_dir_holds_tmp_path_over_an_inherited_tmpdir(tmp_path):
+def test_tmp_dir_of_the_checkout_holds_tmp_path_over_an_inherited_tmpdir(tmp_path):
+    # The checkout is ttiom.paths' own (this one's), not the session directory's.
     tmp_dir = tmp_path / "big" / "tmp"
     inherited = tmp_path / "inherited"
     inherited.mkdir()
     path = inner_tmp_path(tmp_path / "session", TTIOM_TMP_DIR=str(tmp_dir), TMPDIR=str(inherited))
-    assert_numbered_under(path, tmp_dir)
+    assert_numbered_under(path, tmp_dir / ROOT.name)
+
+
+def test_tmp_dir_of_the_checkout_stays_for_a_session_under_the_scripts(tmp_path):
+    tmp_dir = tmp_path / "big"
+    path = inner_tmp_path(tmp_path / "session", TTIOM_TMP_DIR=str(tmp_dir), TMPDIR=str(tmp_dir / ROOT.name))
+    assert_numbered_under(path, tmp_dir / ROOT.name)
 
 
 def test_tmp_dir_unset_leaves_tmp_path_under_tmpdir(tmp_path):

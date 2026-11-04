@@ -1,4 +1,4 @@
-# Testing: duration rules and manual checks
+# Testing: duration rules, temp files and manual checks
 
 ## Test duration
 
@@ -68,6 +68,15 @@ Planners budget the test time a change adds (`plan.md` § Verification), verifie
 - Tests of the C++ engine are C++ doctest tests, run by ctest, against the golden data where they need reference values (`docs/REFDATA.md` § Golden first). A Python test never stands in for an engine test.
 - A Python oracle may write a committed C++ fixture or expected values; a fast default `--check` entry proves the committed file still matches it (`placement_oracle`, `host_tokenizer_*`, `loader_fixtures*`, `convert_bfp_cases`).
 - A Python test runs by default only if it checks code a typical engine change can break, or code whose output the engine reads, and within the thresholds above: the converter (`python/tests/convert/`, which writes the Device Pack, the Engram File and the Model Directory), the data the engine or placement reads (the REF dump format, the shipped Usage Profile and routing traces), the clients that read the engine's output (quality's CLI, compare, ids, rows and texts), which an engine change to that output breaks, the scripts and the test infrastructure (device-run's locks and reset, `ttiom_add_test()`, the markers, the paths), and the fixture checks. Every other Python test is `long`: REF's and quality's oracle tests (CPU REF, the Teacher), which a typical engine change cannot break, since normal testing is golden-first. The Issues that change that code run them as focused tests and in `plan.md` § Verification.
+
+## Test temp files
+
+Every checkout's test runs keep their temp files in a directory of its own, `$TTIOM_TMP_DIR/<checkout dir name>/` (e.g. `/v/data1/tmp/002-ENGINE.TEST-TMP-CLEANUP/` for that Issue's Worktree), so that one command removes them all and nothing else:
+
+- `scripts/lib/machine.sh` (quickcheck, fullcheck), `scripts/device-run` and the pytest conftests (`ttiom.paths.apply_tmp_dir()`) create it and make it `TMPDIR`. Everything that follows `TMPDIR` lands there: pytest's numbered base temp directories (`pytest-of-<user>/pytest-N`, the last 3 kept), Python's `tempfile`, `mktemp`, the C++ tests' `temp_directory_path()`, uv's locks, and OpenMPI's session directory. The scripts also set `OMPI_MCA_btl_sm_backing_directory` to it, so OpenMPI's shared-memory segments (`sm_segment.*`, one per device test process) go there instead of `/dev/shm`.
+- **Cleanup:** a Worker removes its checkout's directory with `scripts/clean-tmp`, run in its Worktree, after its Issue is merged (after `cswctl status <id> done`), canceled or failed for good, before `cswctl cleanup`. A failed Issue kept for investigation keeps its files with its Worktree. A Worker runs it in any scratch worktree it made (the verifier's tip worktree, the Epic closer's), before removing it.
+- **Never in use, never another's:** the script removes only its own checkout's directory (it takes no name), and nothing while a process has its working directory, an open file or a mapping there: it lists those processes and exits 75, and never kills them. It refuses the main checkout's directory, also from a checkout elsewhere with the main checkout's directory name. That directory, the old shared `$TTIOM_TMP_DIR/pytest-of-<user>/`, the rest of `TTIOM_TMP_DIR` and `/dev/shm` are the user's.
+- **Semaphores:** `multiprocessing`'s named semaphores (`/dev/shm/sem.mp-<random>`) have random names in the shared `/dev/shm`, so nobody can tell whose they are; the resource tracker unlinks them when the program exits. A test that kills a process using a spawn or forkserver pool (and so its tracker) gives its semaphores a prefix of its own and unlinks them itself, as `python/tests/convert/test_build.py` § SIGKILL does.
 
 ## Manual checks
 

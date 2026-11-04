@@ -223,19 +223,37 @@ def with_tmp_dir(machine, value):
     env_file.write_text(env_file.read_text() + f"TTIOM_TMP_DIR={value}\n")
 
 
-def test_env_tmp_dir_is_created_and_becomes_the_jobs_tmpdir(machine):
+def test_env_tmp_dir_of_the_checkout_is_created_and_becomes_the_jobs_tmpdir(machine):
+    # The checkout's own directory, $TTIOM_TMP_DIR/<checkout dir name>, which scripts/clean-tmp removes.
     tmp_dir = machine.tmp / "big" / "tmp"
     with_tmp_dir(machine, tmp_dir)
     result = machine.run(*PRINT_TMPDIR)
     assert result.returncode == 0
-    assert result.stdout == str(tmp_dir)
-    assert tmp_dir.is_dir()
+    assert result.stdout == str(tmp_dir / ROOT.name)
+    assert (tmp_dir / ROOT.name).is_dir()
 
 
 def test_env_tmp_dir_wins_over_an_inherited_tmpdir(machine):
     with_tmp_dir(machine, machine.tmp / "big")
     result = machine.run(*PRINT_TMPDIR, env=machine.env | {"TMPDIR": str(machine.tmp / "inherited")})
-    assert result.stdout == str(machine.tmp / "big")
+    assert result.stdout == str(machine.tmp / "big" / ROOT.name)
+
+
+def test_env_tmp_dir_is_the_same_for_a_nested_device_run(machine):
+    with_tmp_dir(machine, machine.tmp / "big")
+    result = machine.run("--", str(SCRIPT), *PRINT_TMPDIR)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout == str(machine.tmp / "big" / ROOT.name)
+
+
+@pytest.mark.parametrize("inherited", [None, "/elsewhere"])
+def test_env_tmp_dir_holds_openmpis_shared_memory_segments_unless_set(machine, inherited):
+    with_tmp_dir(machine, machine.tmp / "big")
+    env = {k: v for k, v in machine.env.items() if k != "OMPI_MCA_btl_sm_backing_directory"}
+    if inherited:
+        env["OMPI_MCA_btl_sm_backing_directory"] = inherited
+    result = machine.run("--", "sh", "-c", 'printf %s "$OMPI_MCA_btl_sm_backing_directory"', env=env)
+    assert result.stdout == (inherited or str(machine.tmp / "big" / ROOT.name))
 
 
 def test_env_tmp_dir_unset_leaves_an_inherited_tmpdir(machine):

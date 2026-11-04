@@ -65,7 +65,7 @@ Machine-specific paths are CMake cache options and environment variables of the 
 | `TTIOM_DEVICE_RESET` | the device reset command | FILEPATH |
 | `TTIOM_CHECKPOINT_DIR` | the original checkpoint; development only | PATH |
 | `TTIOM_ISTA_DIR` | the ISTA GSQ-RCO GGUF; development only | PATH |
-| `TTIOM_TMP_DIR` | temp files of the tests and tools; when set, the scripts create it and export it as `TMPDIR`, and the pytest conftests apply it, so pytest's `tmp_path` lands there | none (environment only) |
+| `TTIOM_TMP_DIR` | temp files of the tests and tools; when set, the scripts create `$TTIOM_TMP_DIR/<checkout dir name>` and export it as `TMPDIR` (and as OpenMPI's `OMPI_MCA_btl_sm_backing_directory`), and the pytest conftests apply it, so pytest's `tmp_path` lands there; `scripts/clean-tmp` removes it (`docs/TESTING_MANUAL.md` § Test temp files) | none (environment only) |
 
 The machine's values live in `.cswd/machine.env` (git-ignored), as `NAME=value` lines; `TTIOM_ENV=<file>` names another file. `scripts/quickcheck`, `scripts/fullcheck` and `scripts/device-run` load it, and variables already in the environment win. For your own shell, load the file or export the values:
 
@@ -97,7 +97,7 @@ Which value wins:
 - The cache options default to empty and are never filled from the environment; only a preset or `-D` sets them.
 - A non-empty cache value reaches every ctest test and wins over ctest's environment. An empty one adds nothing, so the test sees the environment.
 - The Python tools (`ttiom.paths`) read only the environment. No value is compiled into a binary.
-- `TTIOM_TMP_DIR`, when non-empty, wins over an inherited `TMPDIR`; set it empty in the environment to keep `TMPDIR` as it is.
+- `TTIOM_TMP_DIR`, when non-empty, wins over an inherited `TMPDIR` (as `$TTIOM_TMP_DIR/<checkout dir name>`); set it empty in the environment to keep `TMPDIR` as it is.
 
 A test that needs an unset option is skipped with a message naming it, never failed: `NEEDS` in `ttiom_add_test()`, the marker `needs` in pytest. Code that requires a value (`ttiom.paths.require()`, `ttiom::test::require_path()`) fails with `<NAME> is not set; see README "Path options"`.
 

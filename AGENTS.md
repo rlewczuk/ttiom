@@ -15,13 +15,13 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - `third_party/`: vendored single-file libraries, unchanged but for a source line on top (`THIRD_PARTY_NOTICES.md`), outside the style checks.
 - `python/`: the uv project (package `ttiom`, tests in `python/tests/`).
 - `tools/golden/`: the golden capture tool, its own uv project with CUDA torch, run through `scripts/golden` (`docs/REFDATA.md`).
-- `scripts/`: `quickcheck`, `fullcheck`, `device-run` (locks, timeout and reset for the shared machine), `check-style`; `lib/machine.sh` is shared by quickcheck and fullcheck. `docs/`: the docs listed at the end.
+- `scripts/`: `quickcheck`, `fullcheck`, `device-run` (locks, timeout and reset for the shared machine), `clean-tmp` (a checkout's test temp files), `check-style`; `lib/machine.sh` is shared by quickcheck and fullcheck. `docs/`: the docs listed at the end.
 - Work is tracked as CSW Issues in `.cswd/` (git-ignored); the workflows are in `.csw/docs/WORKFLOWS.md`.
 
 ## Environment
 
 - Machine values are in `.cswd/machine.env` (git-ignored, also reachable from every Worktree through its `.cswd` link). The scripts read it. Load it into your own shell with `set -a; . .cswd/machine.env; set +a`. Variables already set in the environment win.
-- Temp files: `TTIOM_TMP_DIR` (machine.env) is the large-disk temp directory; the scripts export it as `TMPDIR` and the pytest conftests apply it, so test temp files stay off `/`.
+- Temp files: `TTIOM_TMP_DIR` (machine.env) is the large-disk temp directory; the scripts and the pytest conftests make `$TTIOM_TMP_DIR/<checkout dir name>` the `TMPDIR`, so test temp files stay off `/` and each checkout's are in one directory.
 - Machine facts (locks, reset, hardware, tool locations) are in `.cswd/machine.md`.
 - tt-metal (TT-Metalium, TTNN): the installed Debug `.deb` packages, built from the branch `ttiom/main`, are what ttiom builds against; CMake finds them without a prefix path. `TT_METAL_HOME` is the installed root (`/usr/libexec/tt-metalium`). The source checkout `$TT_METAL_SRC` is the reference for how tt-metal behaves; never build ttiom against it. Each tt-metal fix is on its own branch `ttiom/<slug>`, cut from upstream and kept after its merge, so it can be submitted upstream alone; `ttiom/main` groups them (README § tt-metal changes).
 
@@ -43,6 +43,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
   - Python tests: `set -a; . .cswd/machine.env; set +a; uv run --project python pytest python/tests/<file>` (machine.env puts the temp files on the large disk); tests marked `device` are skipped unless run under `scripts/device-run --device`.
 
   Tests that never open the device need no lock.
+- **Test temp files** (`docs/TESTING_MANUAL.md` § Test temp files): after your Issue is merged (`status done`), canceled or failed for good, run `scripts/clean-tmp` in its Worktree before `cswctl cleanup`; run it also in any scratch worktree you made (the verifier's tip worktree, the Epic closer's), before removing it. It removes only this checkout's temp directory, and nothing while a process uses it (exit 75: report it, never kill). Never remove another checkout's temp files, or the main checkout's, or anything in `/dev/shm`.
 - **Style:** `scripts/check-style` (clang-format and ruff); `scripts/check-style --fix` rewrites the files.
 - **Slow manual checks** (full suite, sanitizers, valgrind, watcher, static analysis): `scripts/fullcheck`; see `docs/TESTING_MANUAL.md`.
 - **The device can hang.** device-run resets the device after any failed `--device` job, so a hung job is ended by its timeout (or by killing it) and the device is reset. A reset by hand: `scripts/device-run --device --timeout 300 -- "$TTIOM_DEVICE_RESET"`.
@@ -71,6 +72,6 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 ## Docs
 
 - `docs/DEBUGGING.md`: debugging, tracing and profiling tools for host and device, how to read their output, and the index of Tenstorrent skills.
-- `docs/TESTING_MANUAL.md`: the test-duration rules (thresholds, budgets, opt-in tests, which language) and the manual slow checks behind `scripts/fullcheck`.
+- `docs/TESTING_MANUAL.md`: the test-duration rules (thresholds, budgets, opt-in tests, which language), the test temp files and their cleanup, and the manual slow checks behind `scripts/fullcheck`.
 - `docs/REVIEW.md`: the project's review checklist.
 - `docs/REFDATA.md`: the golden data from DeepSeek's code on the RTX 5090: layout, provenance, reading, recapture, the sets, the golden-first testing policy and device bounds.

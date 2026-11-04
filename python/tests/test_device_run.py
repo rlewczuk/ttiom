@@ -1,5 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""scripts/device-run, run as a subprocess in a clean environment with a temporary lock directory and a fake reset."""
+"""scripts/device-run, run as a subprocess in a clean environment with a temporary lock directory and a fake reset.
+
+The environment shortens device-run's second to SECOND_MS ms (its test hook TTIOM_DEVICE_RUN_SECOND_MS), so
+`--timeout 1`, `--wait 1` and TTIOM_KILL_GRACE=1 last 0.2 s while the arguments and messages stay whole seconds.
+test_timeout_stops_the_job_with_124 runs without it, so the real second stays checked end to end.
+"""
 
 import fcntl
 import os
@@ -14,6 +19,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "device-run"
+SECOND_MS = 200
 
 FAKE_RESET = """#!/bin/sh
 if flock -n {locks}/device.lock true; then echo free; else echo locked; fi >> {tmp}/resets
@@ -64,6 +70,7 @@ def machine(tmp_path):
     env_file.write_text(f"TTIOM_LOCK_DIR={locks}\nTTIOM_DEVICE_RESET={reset}\n")
     env = {k: v for k, v in os.environ.items() if not k.startswith("TTIOM_")}
     env["TTIOM_ENV"] = str(env_file)
+    env["TTIOM_DEVICE_RUN_SECOND_MS"] = str(SECOND_MS)
     return Machine(tmp_path, locks, env)
 
 
@@ -289,7 +296,7 @@ def test_lock_busy_exits_75_without_running_the_job(machine):
         result = machine.run("--device", "--wait", "1", "--", "touch", str(marker))
         elapsed = time.monotonic() - start
     assert result.returncode == 75
-    assert elapsed < 3
+    assert elapsed < 1.5
     assert not marker.exists()
     assert "device-run: waiting for device.lock" in result.stderr
     assert "device-run: device.lock busy" in result.stderr
@@ -299,17 +306,19 @@ def test_lock_device_is_held_while_waiting_for_ram(machine):
     marker = machine.tmp / "ran"
     with hold(machine.locks / "ram.lock"):
         proc = subprocess.Popen(
-            [SCRIPT, "--device", "--ram", "--wait", "2", "--", "touch", marker],
+            [SCRIPT, "--device", "--ram", "--wait", "3", "--", "touch", marker],
             env=machine.env,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
         )
-        deadline = time.monotonic() + 1.5
-        while machine.free("device") and time.monotonic() < deadline:
-            time.sleep(0.05)
+        stderr = ""
+        while "device-run: waiting for ram.lock" not in stderr and (line := proc.stderr.readline()):
+            stderr += line
         device_held = not machine.free("device")
-        _, stderr = proc.communicate(timeout=10)
+        stderr += proc.stderr.read()
+        proc.wait(timeout=10)
+    assert "device-run: waiting for ram.lock" in stderr
     assert device_held
     assert proc.returncode == 75
     assert "device-run: ram.lock busy" in stderr
@@ -318,14 +327,18 @@ def test_lock_device_is_held_while_waiting_for_ram(machine):
 
 
 def test_lock_two_device_jobs_run_one_after_the_other(machine):
+    # Jobs that overlapped would log start start end end.
+    log = machine.tmp / "log"
+    job = f"echo start >>{log}; sleep 0.3; echo end >>{log}"
     start = time.monotonic()
     procs = [
-        subprocess.Popen([SCRIPT, "--device", "--wait", "10", "--", "sleep", "2"], env=machine.env, text=True)
+        subprocess.Popen([SCRIPT, "--device", "--wait", "10", "--", "sh", "-c", job], env=machine.env, text=True)
         for _ in range(2)
     ]
     statuses = [proc.wait(timeout=20) for proc in procs]
     assert statuses == [0, 0]
-    assert time.monotonic() - start >= 4
+    assert log.read_text().split() == ["start", "end", "start", "end"]
+    assert time.monotonic() - start >= 0.6
 
 
 @pytest.mark.parametrize(
@@ -475,9 +488,10 @@ def test_status_message_names_the_signal_only_for_a_signal(machine, code, messag
 
 
 def test_timeout_stops_the_job_with_124(machine):
-    result, elapsed = timed(machine, "--timeout", "1", "--", "sleep", "30")
+    env = {k: v for k, v in machine.env.items() if k != "TTIOM_DEVICE_RUN_SECOND_MS"}  # the real second
+    result, elapsed = timed(machine, "--timeout", "1", "--", "sleep", "30", env=env)
     assert result.returncode == 124
-    assert elapsed < 3
+    assert 1 <= elapsed < 3
     assert "device-run: timeout after 1 s" in result.stderr
     assert only_device_run_lines(result.stderr)
 
@@ -487,7 +501,7 @@ def test_timeout_stops_the_whole_process_group(machine):
     job = f"sleep 60 >/dev/null 2>&1 & echo $! >{pid_file}; wait"
     result, elapsed = timed(machine, "--timeout", "1", "--", "sh", "-c", job)
     assert result.returncode == 124
-    assert elapsed < 3
+    assert elapsed < 1.5
     assert not running(int(pid_file.read_text()))
 
 
@@ -503,7 +517,7 @@ def test_timeout_of_a_job_ignoring_sigterm_kills_it_with_137(machine):
     env = machine.env | {"TTIOM_KILL_GRACE": "1"}
     result, elapsed = timed(machine, "--timeout", "1", "--", "sh", "-c", job, env=env)
     assert result.returncode == 137
-    assert elapsed < 10
+    assert elapsed < 2
     assert not running(int(pid_file.read_text()))
     assert "device-run: job ignored SIGTERM for 1 s; sending SIGKILL" in result.stderr
     assert only_device_run_lines(result.stderr)
@@ -516,6 +530,16 @@ def test_timeout_kill_grace_that_is_not_a_positive_integer_exits_64_without_runn
     assert result.returncode == 64
     assert result.stderr.startswith("device-run: ")
     assert "TTIOM_KILL_GRACE" in result.stderr
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("second_ms", ["x", "0"])
+def test_timeout_test_second_that_is_not_a_positive_integer_exits_64_without_running_the_job(machine, second_ms):
+    marker = machine.tmp / "ran"
+    result = machine.run("--", "touch", str(marker), env=machine.env | {"TTIOM_DEVICE_RUN_SECOND_MS": second_ms})
+    assert result.returncode == 64
+    assert result.stderr.startswith("device-run: ")
+    assert "TTIOM_DEVICE_RUN_SECOND_MS" in result.stderr
     assert not marker.exists()
 
 

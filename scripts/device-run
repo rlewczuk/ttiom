@@ -83,6 +83,11 @@ type -P -- "$1" >/dev/null || { say "cannot run $1: no such executable"; exit 12
 need() { [ -n "${!1:-}" ] || die "$1 is not set (.cswd/machine.env or the environment)"; }
 grace=${TTIOM_KILL_GRACE:-30}
 [[ $grace =~ ^[1-9][0-9]*$ ]] || die "TTIOM_KILL_GRACE=$grace: needs a positive integer of seconds"
+# Test hook only (python/tests/test_device_run.py): how many ms one of the seconds of --timeout,
+# --wait and the grace lasts. Messages still give the seconds as written.
+second_ms=${TTIOM_DEVICE_RUN_SECOND_MS:-1000}
+[[ $second_ms =~ ^[1-9][0-9]*$ ]] || die "TTIOM_DEVICE_RUN_SECOND_MS=$second_ms: needs a positive integer of ms"
+secs() { local ms=$(($1 * second_ms)); printf '%d.%03d' $((ms / 1000)) $((ms % 1000)); }
 if [ -n "$device$ram" ]; then
     need TTIOM_LOCK_DIR
     [ -z "$device" ] || need TTIOM_DEVICE_RESET
@@ -104,7 +109,7 @@ lock() {  # lock NAME FD, with FD open on NAME's lock file
     local t0=$SECONDS st
     if ! flock -n "$2"; then
         say "waiting for $1.lock (up to $wait s)"
-        flock -E 75 -w "$wait" "$2"; st=$?
+        flock -E 75 -w "$(secs "$wait")" "$2"; st=$?
         [ $st -ne 75 ] || { say "$1.lock busy for $wait s; job not run"; exit 75; }
         [ $st -eq 0 ] || die "cannot lock $TTIOM_LOCK_DIR/$1.lock"
     fi
@@ -139,7 +144,7 @@ signame() { local name; name=$(kill -l "$1" 2>/dev/null) && echo "SIG$name"; }
 # Until the job is reaped, the shell's own stderr is /dev/null: that hides bash's "Killed"
 # reports. The job writes to the real stderr, the timer to /dev/null.
 exec 2>/dev/null
-sleep "$limit" >/dev/null 2>&1 7>&- 8>&- 9>&- &
+sleep "$(secs "$limit")" >/dev/null 2>&1 7>&- 8>&- 9>&- &
 timer=$!
 # In its own session, $job is the job's pid, process group and session id. The subshell
 # undoes bash's ignoring of SIGINT and SIGQUIT in async jobs, and device-run's of SIGPIPE;
@@ -155,7 +160,7 @@ killed=
 stop() {
     local i
     group TERM
-    for ((i = 0; i < grace * 10; i++)); do
+    for ((i = 0; i < (grace * second_ms + 99) / 100; i++)); do
         group 0 || break
         sleep 0.1
     done

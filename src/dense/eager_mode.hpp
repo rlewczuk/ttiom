@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include <ttnn/tensor/tensor.hpp>
+
+#include "dense/points.hpp"
+#include "ttiom/dense/layer_stack.hpp"
+
+// The test-only eager mode: probes and overrides at the points RUNTIME and the stages publish, and direct
+// access to the cache.* state. Values are a step's valid rows, row-major; a width flattens the point's
+// trailing dims. All device traffic is on CQ0 and finishes before the call returns.
+namespace ttiom::dense {
+
+struct PointMap {      // int32 points whose device form differs from the golden form (index lists)
+    int golden_width;  // 640 for attn.topk
+    std::function<void(std::span<const std::int32_t> device_row, std::span<std::int32_t> golden_row)> to_golden;
+    std::function<void(std::span<const std::int32_t> golden_row, std::span<std::int32_t> device_row)> from_golden;
+};
+
+class EagerMode : public PointSink {
+public:
+    void probe(std::string name, int layer);  // kept until clear()
+    void override(std::string name, int layer, std::vector<float> values, bool required = true);
+    void override(std::string name, int layer, std::vector<std::int32_t> values, bool required = true);
+    void only_layer(std::optional<int> layer);                              // runs_layer(L) = !layer || L == *layer
+    std::span<const float> probed(std::string_view name, int layer) const;  // std::out_of_range if not read
+    std::span<const std::int32_t> probed_indices(std::string_view name, int layer) const;
+    void clear();  // probes, overrides, results, only_layer
+
+    // Takes the overrides set since the last step_begin, dropping the previous run's (a run that threw);
+    // std::invalid_argument for an override that is empty or not a multiple of the step's rows.
+    void step_begin(const Step&) override;
+    bool runs_layer(int layer) const override;
+    // std::invalid_argument for an override of the wrong size or value kind, or a dtype it cannot convert.
+    void at_point(std::string_view name, int layer, ttnn::Tensor&, int rows, const PointMap*) override;
+    // Drops the overrides; then std::logic_error naming the required ones no point reached.
+    void step_end() override;
+
+private:
+    using Key = std::pair<std::string, int>;
+    using Values = std::variant<std::vector<float>, std::vector<std::int32_t>>;
+    struct Override {
+        Values values;
+        bool required = true;
+        bool reached = false;
+    };
+
+    std::set<Key> probes_;
+    std::map<Key, Override> pending_;  // set for the next run
+    std::map<Key, Override> active_;   // the current run's
+    std::map<Key, Values> results_;    // the step's first reads
+    std::optional<int> only_layer_;
+};
+
+namespace testing {
+
+void set_eager(LayerStack&, EagerMode*);  // null: normal path
+
+// The cache.* state by layer (PROBES spec § State access); between steps, blocking on CQ0, fp32 on the host.
+// window: positions q in [max(0, position() - S), position()), at row ring_base + q mod S, width 512;
+// compressed (512) and index_key (128): the rows of the layer's KV source; compressor: slots 0-1 of a ratio-2
+// KV source, width 1024 (kv ‖ score). std::invalid_argument for a layer without the state or a size that is
+// not a multiple of the width; std::out_of_range for rows or positions outside it.
+// NOLINTNEXTLINE(performance-enum-size): the Spec's declaration
+enum class State { window, compressed, index_key, compressor };
+std::vector<float> read_state(LayerStack&, State, int layer, std::int64_t first, std::int64_t count);
+void write_state(LayerStack&, State, int layer, std::int64_t first, std::span<const float> rows);
+
+}  // namespace testing
+
+}  // namespace ttiom::dense

@@ -4,16 +4,24 @@
 # (test/data/tokenizer/cases.jsonl) and gen_class_overrides.py the splitter's
 # class overrides (src/tokenizer/unicode-overrides.inc), both from HF
 # tokenizers; their --check runs make sure a fresh run gives the same bytes.
+# host_tokenizer_cases checks the codepoint sweep (the last line) on a sample;
+# tokenizer_cases_full regenerates it too.
 if(UV_EXECUTABLE)
   set(python ${UV_EXECUTABLE} run --project python --frozen python -B)
   ttiom_add_test(NAME host_tokenizer_cases
                  COMMAND ${python} test/tokenizer/gen_cases.py --check
-                 LABEL host TIMEOUT 300 NEEDS TTIOM_CHECKPOINT_DIR WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+                 LABEL host NEEDS TTIOM_CHECKPOINT_DIR WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # The full sweep, 4.45M pre-tokenizer calls (~10 s of CPU), opt-in: it changes only with the tokenizers
+  # version or tokenizer.json (pinned by the meta line, so host_tokenizer_cases fails), PROBES or the sweep
+  # code. Run it after editing either: ctest --test-dir build -R '^tokenizer_cases_full$'
+  ttiom_add_test(NAME tokenizer_cases_full
+                 COMMAND ${python} test/tokenizer/gen_cases.py --check --full
+                 LABEL long NEEDS TTIOM_CHECKPOINT_DIR WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   ttiom_add_test(NAME host_tokenizer_overrides
                  COMMAND ${python} test/tokenizer/gen_class_overrides.py --check
                  LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 else()
-  message(STATUS "uv not found: host_tokenizer_cases and host_tokenizer_overrides are not registered")
+  message(STATUS "uv not found: host_tokenizer_cases, tokenizer_cases_full and host_tokenizer_overrides are not registered")
 endif()
 
 add_executable(test_tokenizer

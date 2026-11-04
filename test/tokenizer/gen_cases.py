@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 """Writes the C++ tokenizer's expected values, test/data/tokenizer/cases.jsonl, from HF `tokenizers`.
 
-    uv run --project python python test/tokenizer/gen_cases.py [--out PATH] [--check]
+    uv run --project python python test/tokenizer/gen_cases.py [--out PATH] [--check [--full]]
 
 Reads $TTIOM_CHECKPOINT_DIR/tokenizer.json and the chat-format examples beside it, the corpus in
-test/data/tokenizer/corpus/ and the Teacher texts in data/teacher/. --check regenerates in memory and
-exits 1 unless the committed file is identical. The output is deterministic (fixed seed).
+test/data/tokenizer/corpus/ and the Teacher texts in data/teacher/. The output is deterministic (fixed seed).
+
+--check regenerates every line but the sweep in memory and exits 1 unless the committed file is identical; of
+the committed sweep it checks the form, the tiling and the lengths at a sample (Generator.check_sweep), since
+the full sweep takes ~10 s. The sweep depends only on the tokenizers version and tokenizer.json, which the meta
+line pins, on PROBES and on the sweep code: after an edit of PROBES or the sweep code, run --check --full, which
+regenerates the sweep too (ctest tokenizer_cases_full). Writing always runs the full sweep.
 
 Lines, compact JSON:
 - first: {"meta": {"tokenizers", "seed", "tokenizer_json_sha256"}};
@@ -45,6 +50,7 @@ RUN = 65536
 FUZZ_CASES = 6000
 DECODE_CASES = 2400
 PROBES = [["a", "a", 1], [" ", "!", 1], ["1", "\n", 1], ["", "", 2]]
+SWEEP_STRIDE = 64  # check_sweep's sample: every range's ends and every 64th codepoint
 
 CODE_LANGUAGES = {
     ".cpp": "C++",
@@ -333,12 +339,15 @@ class Generator:
             self.emit({"name": f"decode/{i}", "ids": ids, "decoded": self.tok.decode(ids, skip_special_tokens=False)})
         check(DECODE_CASES >= 2000, ">= 2,000 decode-only sequences")
 
+    def sweep_lengths(self, cp: int) -> list[list[int]]:
+        c = chr(cp)
+        return [[b - a for _, (a, b) in self.pre.pre_tokenize_str(p + c * n + s)] for p, s, n in PROBES]
+
     def sweep(self) -> None:
         ranges = []
         prev = None
         for cp in scalar_values():
-            c = chr(cp)
-            lengths = [[b - a for _, (a, b) in self.pre.pre_tokenize_str(p + c * n + s)] for p, s, n in PROBES]
+            lengths = self.sweep_lengths(cp)
             if prev is not None and prev[2] == lengths and prev[1] + 1 == cp:
                 prev[1] = cp
             else:
@@ -348,7 +357,35 @@ class Generator:
         check(covered == 1_112_064, f"the sweep covers 1,112,064 scalar values, has {covered}")
         self.emit({"sweep": {"probes": PROBES, "ranges": ranges}})
 
-    def run(self) -> bytes:
+    def check_sweep(self, line: str) -> None:
+        """Checks a committed sweep line without the full sweep: its form, that its ranges are the maximal runs
+        tiling every scalar value, and sweep_lengths at every range's first and last codepoint and at every
+        SWEEP_STRIDE-th one."""
+        record = json.loads(line)
+        check(list(record) == ["sweep"] and isinstance(record["sweep"], dict), "the last line is the sweep")
+        sweep = record["sweep"]
+        check(list(sweep) == ["probes", "ranges"], "the sweep holds probes and ranges")
+        check(sweep["probes"] == PROBES, f"the sweep's probes are {PROBES}")
+        check(json.dumps(record, ensure_ascii=False, separators=(",", ":")) == line, "the sweep line is compact JSON")
+        ranges = sweep["ranges"]
+        expected = 0
+        prev = None
+        for first, last, lengths in ranges:
+            check(first == expected and first <= last, f"the sweep's ranges tile the scalar values at {first:#x}")
+            check(last < 0xD800 or first > 0xDFFF, f"the sweep's range {first:#x}..{last:#x} skips the surrogates")
+            if prev is not None and prev[1] != 0xD7FF:
+                check(prev[2] != lengths, f"the sweep's ranges are maximal at {first:#x}")
+            stride = range(first + -first % SWEEP_STRIDE, last + 1, SWEEP_STRIDE)
+            for cp in {first, last, *stride}:
+                check(self.sweep_lengths(cp) == lengths, f"the sweep's lengths at {cp:#x}")
+            expected = 0xE000 if last == 0xD7FF else last + 1
+            prev = (first, last, lengths)
+        check(expected == 0x110000, f"the sweep's ranges end at U+10FFFF, not {expected - 1:#x}")
+        covered = sum(last - first + 1 for first, last, _ in ranges)
+        check(covered == 1_112_064, f"the sweep covers 1,112,064 scalar values, has {covered}")
+
+    def run(self, full: bool = True) -> bytes:
+        """The file's bytes; without `full`, all but the last line, the sweep."""
         self.emit({"meta": {"tokenizers": tokenizers.__version__, "seed": SEED, "tokenizer_json_sha256": self.sha256}})
         self.corpus()
         self.added_tokens()
@@ -356,7 +393,8 @@ class Generator:
         self.runs()
         self.fuzz()
         self.decode_only()
-        self.sweep()
+        if full:
+            self.sweep()
         return ("\n".join(self.lines) + "\n").encode("utf-8")
 
 
@@ -364,12 +402,24 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", type=Path, default=DATA / "cases.jsonl")
     parser.add_argument("--check", action="store_true", help="compare with --out instead of writing it")
+    parser.add_argument("--full", action="store_true", help="with --check: regenerate the sweep too")
     args = parser.parse_args(argv)
+    if args.full and not args.check:
+        parser.error("--full needs --check")
     checkpoint = os.environ.get("TTIOM_CHECKPOINT_DIR")
     if not checkpoint:
         parser.error("TTIOM_CHECKPOINT_DIR is not set")
     checkpoint = Path(checkpoint)
-    data = Generator(checkpoint / "tokenizer.json", checkpoint).run()
+    generator = Generator(checkpoint / "tokenizer.json", checkpoint)
+    fast = args.check and not args.full
+    data = generator.run(full=not fast)
+    if fast:
+        if not args.out.is_file():
+            print(f"gen_cases: {args.out} is missing", file=sys.stderr)
+            return 1
+        sweep = args.out.read_bytes().removesuffix(b"\n").rsplit(b"\n", 1)[-1]
+        generator.check_sweep(sweep.decode("utf-8"))
+        data += sweep + b"\n"
     corpus = sum(p.stat().st_size for p in CORPUS.rglob("*") if p.is_file())
     check(len(data) + corpus <= MAX_BYTES, f"cases.jsonl and the corpus <= 5 MB, have {len(data) + corpus}")
     if args.check:

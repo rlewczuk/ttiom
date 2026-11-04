@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttiom-quality teacher from the golden teacher-* logits, run twice into tmp, checked against refdata (DeepSeek's own
-run on the RTX 5090) and, through compare, against the vendored oracle."""
+run on the RTX 5090) and, through compare, against the vendored oracle.
+Long (docs/TESTING_MANUAL.md § Which language). Default coverage: quality/test_teacher.py, test_rows.py,
+test_compare.py."""
 
 import json
 import math
@@ -17,7 +19,7 @@ from ttiom.ref import golden, resources
 
 from .conftest import assert_matches_oracle, check_rows
 
-pytestmark = pytest.mark.needs("TTIOM_DATA_DIR")
+pytestmark = [pytest.mark.long, pytest.mark.needs("TTIOM_DATA_DIR")]
 
 IDS = TEXTS_DIR / "set.ids.json"
 

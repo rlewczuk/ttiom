@@ -39,7 +39,7 @@ add_subdirectory(dense)
 find_program(UV_EXECUTABLE uv)
 if(UV_EXECUTABLE)
   set(pytest ${UV_EXECUTABLE} run --project python --frozen pytest)
-  # TIMEOUT 300: the sum of ~1200 items, ~140 s on a quiet machine and up to ~200 s under parallel agents.
+  # TIMEOUT 300: the sum of ~860 items, ~70 s at load ~8 and ~120 s under parallel agents (load ~22).
   ttiom_add_test(NAME pytest_host COMMAND ${pytest} -m "not device and not model and not long"
                  LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # Small tensors: torch's all-core threads triple the CPU time and starve under parallel agents.

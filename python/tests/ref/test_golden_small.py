@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """REF against the small model golden sets (refdata/model/small, docs/REFDATA.md § Accuracy assessment): `chain`
-runs within the bounds, prompt parity with the real sets, and the kernel-call replay."""
+runs within the bounds, prompt parity with the real sets, and the kernel-call replay.
+Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ref/test_golden.py's default metric and bounds
+tests; ref/test_dense_testkit_expected.py."""
 
 import pytest
 import torch
@@ -10,7 +12,7 @@ from ttiom.ref.weights import CheckpointSource
 
 from .conftest import CachedSource
 
-pytestmark = pytest.mark.needs("TTIOM_DATA_DIR", "TTIOM_CHECKPOINT_DIR")
+pytestmark = [pytest.mark.long, pytest.mark.needs("TTIOM_DATA_DIR", "TTIOM_CHECKPOINT_DIR")]
 
 CONFIGS = ("noengram", "engram")
 PROMPTS = [f"small/{cfg}/{p}" for cfg in CONFIGS for p in ("r0", "r1")]

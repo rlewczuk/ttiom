@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Mixed (docs/TESTING_MANUAL.md § Which language): the Model-backed items are long. Default coverage of the readers
+# on real sets: ref/test_dense_testkit_expected.py, quality/test_ids.py.
 import dataclasses
 import json
 
@@ -294,6 +296,7 @@ def _run(model, info):
 # --- readers
 
 
+@pytest.mark.long
 def test_golden_prompt_reads_the_ids_and_the_manifest(at_data_dir):
     info = golden.golden_prompt("fake-last")
     ids = json.loads((at_data_dir / "refdata/model/real/fake-last/ids.json").read_text())
@@ -306,6 +309,7 @@ def test_golden_prompt_reads_the_ids_and_the_manifest(at_data_dir):
     assert info["points"] == GOLDEN_POINTS
 
 
+@pytest.mark.long
 def test_golden_prompt_names_a_small_prompt_by_path_or_by_set(at_data_dir):
     by_path, by_set = golden.golden_prompt("small/cfg/r0"), golden.golden_prompt("r0", set="small/cfg")
 
@@ -315,6 +319,7 @@ def test_golden_prompt_names_a_small_prompt_by_path_or_by_set(at_data_dir):
     assert by_path["checkpoint"] == at_data_dir / "refdata/model/small/cfg/checkpoint"
 
 
+@pytest.mark.long
 def test_load_reads_one_dump_file_by_phase_step_and_layer(at_data_dir):
     root = at_data_dir / "refdata/model"
 
@@ -343,6 +348,7 @@ def _golden(prompt, phase, pos, layer, name):
     ]
 
 
+@pytest.mark.long
 def test_teacher_forcing_hands_on_the_golden_values_of_the_named_points_only(model, edited):
     _edit(edited / "prefill/L02.safetensors", "router.picks", _other_experts)
     _edit(edited / "decode/01/L02.safetensors", "router.picks", _other_experts)
@@ -362,6 +368,7 @@ def test_teacher_forcing_hands_on_the_golden_values_of_the_named_points_only(mod
     assert not torch.equal(after.values["prefill", 0, 1, "attn.topk"][0], _golden("fake", "prefill", 0, 1, "attn.topk"))
 
 
+@pytest.mark.long
 def test_teacher_forcing_with_inputs_also_hands_on_in_pre_mix_and_the_shared_kv(model, edited):
     # layer 3 is a KV source of the test config (kv_source_layers 1 and 3): its caches reach layer 4
     for name, fn in (("in", lambda t: t * 2), ("attn.pre_mix", lambda t: t / 2)):
@@ -384,6 +391,7 @@ def test_teacher_forcing_with_inputs_also_hands_on_in_pre_mix_and_the_shared_kv(
         assert not torch.equal(after.values["prefill", 0, 3, name][0], _golden("fake", "prefill", 0, 3, name)), name
 
 
+@pytest.mark.long
 def test_teacher_forcing_under_last_n_hands_on_the_golden_rows_only(model, edited):
     last = edited.parent / "fake-last"
     _edit(last / "prefill/L02.safetensors", "router.picks", _other_experts)
@@ -400,6 +408,7 @@ def test_teacher_forcing_under_last_n_hands_on_the_golden_rows_only(model, edite
     assert torch.equal(got[:-LAST_N], _golden("fake", "prefill", 0, 2, "router.picks")[:-LAST_N])
 
 
+@pytest.mark.long
 def test_teacher_forcing_close_restores_the_free_run(model, edited):
     _edit(edited / "prefill/L02.safetensors", "router.picks", _other_experts)
     info = golden.golden_prompt("fake")
@@ -415,6 +424,7 @@ def test_teacher_forcing_close_restores_the_free_run(model, edited):
         assert torch.equal(a, b)
 
 
+@pytest.mark.long
 def test_teacher_forcing_refuses_points_the_set_lacks(model, at_data_dir):
     with pytest.raises(ValueError, match="router.scores"):
         golden.TeacherForcing(model, "fake", points=("router.scores",))
@@ -431,6 +441,7 @@ def _float_points(report):
                     yield phase, layer, name, m
 
 
+@pytest.mark.long
 def test_chain_against_refs_own_dump_is_exact_everywhere(model, at_data_dir):
     report = golden.compare(model, "fake", "chain")
 
@@ -463,6 +474,7 @@ def test_chain_against_refs_own_dump_is_exact_everywhere(model, at_data_dir):
     assert report["bound"] == dataclasses.asdict(golden.BOUNDS[("real", "chain")])
 
 
+@pytest.mark.long
 def test_an_error_at_one_point_is_the_first_failure_with_its_layers_numbers(model, edited):
     _edit(edited / "prefill/L02.safetensors", "attn.out", lambda t: (t.double() * 1.01).to(t.dtype))
 
@@ -475,6 +487,7 @@ def test_an_error_at_one_point_is_the_first_failure_with_its_layers_numbers(mode
     assert report["failures"] == golden.failures(report)
 
 
+@pytest.mark.long
 def test_set_mismatches_are_counted_on_refs_own_values_and_fail_chain(model, edited):
     _edit(edited / "prefill/L02.safetensors", "router.picks", _other_experts)
 
@@ -486,6 +499,7 @@ def test_set_mismatches_are_counted_on_refs_own_values_and_fail_chain(model, edi
     assert (first["layer"], first["point"], first["metric"]) == (2, "router.picks", "untied")
 
 
+@pytest.mark.long
 def test_a_reordered_topk_row_is_an_equal_set(model, edited):
     def reorder(t):
         t[:, 128:] = t[:, 128:].flip(-1)  # the compressed columns, after the window's min(T, 128)
@@ -499,6 +513,7 @@ def test_a_reordered_topk_row_is_an_equal_set(model, edited):
     assert topk == {"rows": T, "unequal": 0, "untied": 0, "gap": 0.0, "gaps": [], "tie_tol": golden.TIE_TOL}
 
 
+@pytest.mark.long
 def test_a_golden_point_ref_never_fires_is_missing(model, edited):
     tensors, meta = dump.read(edited / "prefill/L01.safetensors")
     tensors["indexer.candidates"] = torch.zeros(T, T // 2, dtype=torch.bool)  # REF fires it at layer 3 only
@@ -510,6 +525,7 @@ def test_a_golden_point_ref_never_fires_is_missing(model, edited):
     assert report["failures"][0]["metric"] == "missing"
 
 
+@pytest.mark.long
 def test_compare_runs_a_set_without_layer_points(model, at_data_dir):
     report = golden.compare(model, "fake-logits", "free", set="real")
 
@@ -518,6 +534,7 @@ def test_compare_runs_a_set_without_layer_points(model, at_data_dir):
     assert report["sets"] == {} and report["failures"] == [] and report["bound"] is None
 
 
+@pytest.mark.long
 def test_a_differing_window_row_counts_once(model, edited):
     def window_and_compressed(t):
         t[150, 0] = t[150, 1]  # a window column (the first min(T, 128))
@@ -552,6 +569,7 @@ def test_float_metrics_are_the_public_functions():
         }, (a, b)
 
 
+@pytest.mark.long
 def test_forced_under_last_n_compares_the_golden_rows(model, at_data_dir):
     report = golden.compare(model, "fake-last", "forced", n_decode=1)
 

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ctest rounding_device (reads
+# $TTIOM_DATA_DIR/ref/rounding and the golden rounding set).
 import numpy as np
 import pytest
 import torch
@@ -6,6 +8,8 @@ import torch
 from ttiom.ref import rounding
 
 from . import numpy_ref as ref
+
+pytestmark = pytest.mark.long
 
 FUNCTIONS = {"fp8_e8m0": 32, "fp4_e8m0": 32, "fp4_e4m3": 16}
 

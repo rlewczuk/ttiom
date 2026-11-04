@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Long (docs/TESTING_MANUAL.md § Which language). Default coverage: convert/test_quant.py (ttiom.convert.quant, built
+# independently from the bit layouts, equals it on every byte).
 import numpy as np
 import pytest
 import torch
@@ -7,6 +9,8 @@ from ttiom.ref import quant
 
 from . import numpy_ref as ref
 from .deepseek_src import fp4_table
+
+pytestmark = pytest.mark.long
 
 ALL_BYTES = torch.arange(256, dtype=torch.uint8)
 

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ref/test_dump.py (Model's points and dumps on the
+# config checkpoint), ref/test_dense_testkit_expected.py (model.hc_post and the routed sum on golden inputs).
 import dataclasses
 import weakref
 
@@ -9,6 +11,8 @@ from ttiom.ref import Model, Rounding, points, weights
 from ttiom.ref.weights import CheckpointSource
 
 from .conftest import CONFIG, CachedSource
+
+pytestmark = pytest.mark.long
 
 
 def _ids(b, t, seed=1):

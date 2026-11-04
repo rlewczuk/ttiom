@@ -3,6 +3,8 @@
 
 Fails, rather than skips, when a set or case is missing. Run with -s for the per-case table: identical %, max ulp
 (bf16 outputs), rel. L2 and max abs, REF against the golden output.
+Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ctest rounding_device (reads
+$TTIOM_DATA_DIR/ref/rounding and the golden rounding set).
 """
 
 import functools
@@ -12,7 +14,7 @@ import torch
 
 from ttiom.ref import golden, kernels, rounding
 
-pytestmark = pytest.mark.needs("TTIOM_DATA_DIR")
+pytestmark = [pytest.mark.long, pytest.mark.needs("TTIOM_DATA_DIR")]
 
 E8M0 = torch.float8_e8m0fnu
 ROUNDING = {"fp8_e8m0_32": ("fp8_e8m0", 32), "fp4_e8m0_32": ("fp4_e8m0", 32), "fp4_e4m3_16": ("fp4_e4m3", 16)}

@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ref/test_dump.py (Model's points and dumps on the
+# config checkpoint), ref/test_dense_testkit_expected.py (model.hc_post and the routed sum on golden inputs).
 import gc
 
 import pytest
@@ -11,7 +13,7 @@ from ttiom.ref.weights import CheckpointSource
 
 from .conftest import CONFIG, ENGRAM_CONFIG
 
-pytestmark = pytest.mark.needs("TTIOM_CHECKPOINT_DIR")
+pytestmark = [pytest.mark.long, pytest.mark.needs("TTIOM_CHECKPOINT_DIR")]
 
 _SIGMOID = torch.sigmoid
 

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ttiom-ref's subcommands on the small test checkpoint with the real tokenizer, run in-process."""
+"""ttiom-ref's subcommands on the small test checkpoint with the real tokenizer, run in-process.
+Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ref/test_calibration.py, ref/test_profile.py
+(ttiom-ref's subcommands through cli.main)."""
 
 import json
 import math
@@ -17,7 +19,11 @@ from ttiom.ref.weights import CheckpointSource
 
 from .conftest import CachedSource
 
-pytestmark = [pytest.mark.needs("TTIOM_CHECKPOINT_DIR"), pytest.mark.usefixtures("at_tools_checkpoint")]
+pytestmark = [
+    pytest.mark.long,
+    pytest.mark.needs("TTIOM_CHECKPOINT_DIR"),
+    pytest.mark.usefixtures("at_tools_checkpoint"),
+]
 
 SUMMARY = re.compile(r"^ttiom-ref: wall \d+\.\d s, peak RssAnon \d+\.\d\d GB$", re.M)
 

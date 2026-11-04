@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The fixture registry on fake fixtures, in a temporary git repository with a fake checkpoint."""
+"""The fixture registry on fake fixtures, in a temporary git repository with a fake checkpoint.
+Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ctest rounding_device (reads
+$TTIOM_DATA_DIR/ref/rounding and the golden rounding set)."""
 
 import dataclasses
 import hashlib
@@ -19,6 +21,8 @@ from ttiom.ref.weights import CheckpointSource
 
 from . import numpy_ref
 from .conftest import CachedSource, scratch_checkpoint
+
+pytestmark = pytest.mark.long
 
 _REAL_PINS = dict(upstream.PINS)
 _REAL_CHECKPOINT = paths.get("TTIOM_CHECKPOINT_DIR")

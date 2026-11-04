@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Long (docs/TESTING_MANUAL.md § Which language). Default coverage: convert/test_plan.py, convert/test_pack.py (config,
+# checkpoint_dtype, write_checkpoint through the converter, values against safetensors).
 import dataclasses
 import json
 import struct
@@ -16,6 +18,8 @@ from ttiom.ref.weights import ModelArgs
 
 from . import numpy_ref as ref
 from .deepseek_src import fp4_table, model_args_fields
+
+pytestmark = pytest.mark.long
 
 # acceptance.md's tiny config: model.py's defaults with these changes.
 TINY = ModelArgs(

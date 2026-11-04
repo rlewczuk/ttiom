@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttiom-quality teacher --source ref on the small golden config's checkpoint, with the five segments cut to 33 ids:
-the rows are in the Teacher's format, and the manifest records the REF run."""
+the rows are in the Teacher's format, and the manifest records the REF run.
+Long (docs/TESTING_MANUAL.md § Which language). Default coverage: quality/test_rows.py (rows_from_logits),
+ref/test_dump.py (Model on the config checkpoint)."""
 
 import json
 
@@ -12,7 +14,7 @@ from ttiom.ref import golden
 
 from .conftest import check_rows
 
-pytestmark = pytest.mark.needs("TTIOM_DATA_DIR")
+pytestmark = [pytest.mark.long, pytest.mark.needs("TTIOM_DATA_DIR")]
 
 N_IDS = 33
 

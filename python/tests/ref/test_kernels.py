@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ref/test_dump.py (Model runs the kernels); device
+# ops are tested against the golden kernel sets.
 import functools
 import inspect
 
@@ -10,6 +12,8 @@ from ttiom.ref import golden, kernels, quant, rounding
 
 from . import numpy_ref as ref
 from .deepseek_src import kernel_signature
+
+pytestmark = pytest.mark.long
 
 
 def _x(*shape: int, seed: int = 0) -> torch.Tensor:

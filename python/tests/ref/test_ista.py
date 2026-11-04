@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """IstaSource against CheckpointSource on a small GGUF written from the small checkpoint; the name map, dequantization
-and hash tables on the real ISTA files; Q8_K."""
+and hash tables on the real ISTA files; Q8_K.
+Long (docs/TESTING_MANUAL.md § Which language). Default coverage: convert/test_sources.py, convert/test_testing.py
+(shard_files, N_SHARDS as the converter uses them)."""
 
 import numpy as np
 import pytest
@@ -13,6 +15,8 @@ from ttiom.ref.testing import write_ista_gguf
 from ttiom.ref.weights import CheckpointSource, checkpoint_dtype, checkpoint_layout
 
 from .conftest import ENGRAM_CONFIG
+
+pytestmark = pytest.mark.long
 
 
 def _dense_names(args) -> list[str]:

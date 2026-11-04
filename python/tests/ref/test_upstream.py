@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ref/test_engram.py's real_hash tests
+# (ttiom.ref.testing verifies engram.py before use).
 import ast
 import hashlib
 import sys
@@ -10,6 +12,8 @@ from ttiom.ref import prompts, testing, upstream
 
 from . import deepseek_src
 from .conftest import CONFIG, scratch_checkpoint
+
+pytestmark = pytest.mark.long
 
 needs_checkpoint = pytest.mark.needs("TTIOM_CHECKPOINT_DIR")
 

@@ -372,7 +372,7 @@ Small configs (`model/small`, 5 layers with random weights, prefill of 300 and 8
 | `engram/r0` | `indexer.score` 3.4e-3 | 59, all ties | 2.9e-3, 78.6 % | 3.3e-2, 70.8 % |
 | `engram/r1` | `indexer.score` 3.4e-3 | 61, all ties | 2.3e-3, 84.4 % | 3.3e-2, 68.8 % |
 
-The random-weight configs amplify a last-bit difference about ×10 per layer, so their `forced` and `free` numbers say little about the real model; their `chain` runs (in the Quickcheck, `python/tests/ref/test_golden_small.py`) are exact except for the bf16 score points.
+The random-weight configs amplify a last-bit difference about ×10 per layer, so their `forced` and `free` numbers say little about the real model; their `chain` runs (`python/tests/ref/test_golden_small.py`, `long`: `ctest --test-dir build -R '^pytest_long$'`) are exact except for the bf16 score points.
 
 ### Adding a golden set (while the RTX 5090 exists)
 

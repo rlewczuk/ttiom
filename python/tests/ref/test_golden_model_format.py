@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The model golden sets in $TTIOM_DATA_DIR/refdata/model (docs/REFDATA.md § Model sets), checked from the safetensors
-headers (a little-endian u64, then JSON) and a few small tensors, so the whole check stays within seconds."""
+headers (a little-endian u64, then JSON) and a few small tensors, so the whole check stays within seconds.
+Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ref/test_dense_testkit_expected.py (slices of s2,
+c1, l1-inject, bitwise), ctest host_dense_testkit_golden; integrity: scripts/golden verify."""
 
 import dataclasses
 import json
@@ -18,7 +20,7 @@ from ttiom.ref.weights import config
 
 from .conftest import CONFIG, ENGRAM_CONFIG
 
-pytestmark = pytest.mark.needs("TTIOM_DATA_DIR", "TTIOM_CHECKPOINT_DIR")
+pytestmark = [pytest.mark.long, pytest.mark.needs("TTIOM_DATA_DIR", "TTIOM_CHECKPOINT_DIR")]
 
 NINE = {"fixture", "prompt", "phase", "step", "start_pos", "first_pos", "layer", "rounding", "commit"}
 DTYPES = {"BF16": "bfloat16", "F32": "float32", "I64": "int64", "I32": "int32", "BOOL": "bool", "U8": "uint8"}

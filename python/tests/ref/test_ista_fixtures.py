@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """REF-ISTA's fixtures: the Host Variant expert FFNs against a float64 numpy oracle, the llama.cpp KL base file
 against a reader that follows perplexity.cpp's, the rows pass on the small model, and ista-crosscheck with a fake
-llama-perplexity."""
+llama-perplexity.
+Long (docs/TESTING_MANUAL.md § Which language). Default coverage: none needed, only `model` tests (hostexp_ista_*)
+read its fixtures."""
 
 import json
 import re
@@ -11,6 +13,8 @@ import pytest
 import torch
 
 from ttiom.ref import ista_fixtures as fx
+
+pytestmark = pytest.mark.long
 
 LIMIT = 10.0
 

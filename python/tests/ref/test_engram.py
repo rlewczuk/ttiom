@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+# Mixed (docs/TESTING_MANUAL.md § Which language): the Model-backed items are long. Default coverage: the tokenizer
+# and real_hash tests here (ttiom.convert.engram imports NgramHash, compressed_token_map and tokenizer).
 import dataclasses
 import threading
 
@@ -117,6 +119,7 @@ def _run(model):
 ENGRAM_POINTS = ("engram.in", "engram.hash", "engram.rows", "engram.kv", "engram.gate")
 
 
+@pytest.mark.long
 def test_engram_points_fire_once_per_call_at_the_engram_layers_with_their_shape_and_dtype(engram_model):
     seen = []
     handle = engram_model.add_hook(
@@ -145,6 +148,7 @@ def test_engram_points_fire_once_per_call_at_the_engram_layers_with_their_shape_
         assert points.layers(name, ENGRAM_CONFIG) == {1, 3}
 
 
+@pytest.mark.long
 def test_a_zero_gate_at_layer_1_passes_its_stream_through(engram_model):
     values = {}
 
@@ -181,6 +185,7 @@ class _ConfigOnlySource:
         raise AssertionError(f"read Engram rows of layer {layer}")
 
 
+@pytest.mark.long
 def test_the_checkpoints_40_layers_construct_without_reading_a_weight():
     model = Model(_ConfigOnlySource())
 

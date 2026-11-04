@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
+# Long (docs/TESTING_MANUAL.md § Which language). Default coverage: ref/test_calibration.py (prompts through the
+# calibration renderer).
 import pytest
 
 from ttiom import paths
 from ttiom.ref import prompts, tokenizer
 
-pytestmark = pytest.mark.needs("TTIOM_CHECKPOINT_DIR")
+pytestmark = [pytest.mark.long, pytest.mark.needs("TTIOM_CHECKPOINT_DIR")]
 
 
 @pytest.fixture(scope="module")

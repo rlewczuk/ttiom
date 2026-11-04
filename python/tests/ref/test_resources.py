@@ -1,10 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
+# Long (docs/TESTING_MANUAL.md § Which language). Default coverage: convert/test_build.py (the build's peak RSS through
+# resources.sample with child pids).
 import mmap
 import subprocess
 import sys
 import time
 
+import pytest
+
 from ttiom.ref import resources
+
+pytestmark = pytest.mark.long
 
 
 def _rss_anon() -> int:

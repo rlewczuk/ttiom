@@ -5,10 +5,10 @@ import argparse
 import sys
 
 from ttiom import paths
-from ttiom.convert import strata
+from ttiom.convert import strata, verify
 
 # Each module has add_parser(subparsers) -> ArgumentParser and run(args) -> int.
-COMMANDS = (strata,)
+COMMANDS = (strata, verify)
 
 
 def main(argv: list[str] | None = None) -> int:

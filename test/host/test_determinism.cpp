@@ -34,12 +34,23 @@ std::vector<Named> batches() {
     return {{"decode", th::decode_batch(500, 0.4)}, {"512 rows", th::prefill_batch(501, 0.4)}};
 }
 
+// Keeps the picks of every 3rd expert (715 of prefill_batch's 2080): it still has vec_dots
+// experts (1, 4, 7 rows), tiled ones at 10 to 64 rows (every row tail mod 16), rows with
+// no pick and rows with 2 to 4, and more tasks than workers at every pool size.
+th::Batch every_third_expert(th::Batch b) {
+    std::erase_if(b.picks, [](const ColdPick& p) { return p.expert % 3 != 0; });
+    return b;
+}
+
 }  // namespace
 
 TEST_SUITE("determinism") {
     TEST_CASE("y is identical bit for bit at pool sizes 1, 2, 5, 15 and 16") {
         const auto cpus = th::allowed_cpus();
-        for (const auto& [name, b] : batches()) {
+        const std::vector<Named> inputs = {
+            {"decode", th::decode_batch(500, 0.4)},
+            {"512 rows, every 3rd expert", every_third_expert(th::prefill_batch(501, 0.4))}};
+        for (const auto& [name, b] : inputs) {
             for (const int layer : {0, 2}) {  // the shuffle case takes 1 and 3
                 CAPTURE(name);
                 CAPTURE(layer);

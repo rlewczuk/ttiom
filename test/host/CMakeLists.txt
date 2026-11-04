@@ -42,7 +42,8 @@ target_link_libraries(test_hostexp
 
 ttiom_add_test(NAME host_hostexp_pool COMMAND test_hostexp --test-suite=pool LABEL host)
 ttiom_add_test(NAME host_hostexp_kernels COMMAND test_hostexp --test-suite=kernels LABEL host)
-# ffn and determinism take ~10 and ~20 s, but ~10x that under TSan (fullcheck tsan).
+# ffn and determinism take ~10 and ~8 s, ~10x that under TSan (fullcheck tsan, which has no
+# TIMEOUT factor): the TIMEOUT is for that build.
 ttiom_add_test(NAME host_hostexp_ffn COMMAND test_hostexp --test-suite=ffn LABEL host TIMEOUT 600)
 ttiom_add_test(NAME host_hostexp_determinism COMMAND test_hostexp --test-suite=determinism LABEL host TIMEOUT 600)
 

@@ -6,6 +6,10 @@
 
 #include <sched.h>
 
+#include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <span>
 #include <vector>
 
 namespace ttiom::test::host {
@@ -31,6 +35,12 @@ inline std::vector<int> first_cpus(std::size_t n) {
         cpus.resize(n);
     }
     return cpus;
+}
+
+// Whether a and b hold the same floats bit for bit: -0.0 differs from 0.0, a NaN equals the same NaN.
+inline bool same_bits(std::span<const float> a, std::span<const float> b) {
+    constexpr auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
+    return std::ranges::equal(a, b, {}, bits, bits);
 }
 
 }  // namespace ttiom::test::host

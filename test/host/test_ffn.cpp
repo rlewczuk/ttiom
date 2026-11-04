@@ -3,7 +3,6 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
-#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -99,7 +98,7 @@ TEST_SUITE("ffn") {
         // rounding of h, hence several seeds.
         ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 512);
         constexpr int rows = 263;
-        constexpr int first = rows - 8;
+        constexpr std::size_t first = rows - 8;
         int differing = 0;
         for (int layer = 0; layer < 4; ++layer) {
             for (std::uint64_t seed = 0; seed < 3; ++seed) {
@@ -109,17 +108,15 @@ TEST_SUITE("ffn") {
                 small.n_rows = 8;
                 small.x.assign(big.x.begin() + static_cast<std::ptrdiff_t>(first * row_values), big.x.end());
                 for (int i = 0; i < small.n_rows; ++i) {
-                    small.picks.push_back({i, 9, big.picks[static_cast<std::size_t>(first + i)].weight});
+                    small.picks.push_back({i, 9, big.picks[first + static_cast<std::size_t>(i)].weight});
                 }
                 const auto y_big = run_ffn(ffn, layer, big);
                 const auto y_small = run_ffn(ffn, layer, small);
                 for (int i = 0; i < small.n_rows; ++i) {
-                    differing += std::memcmp(
-                                     y_big.data() + static_cast<std::size_t>(first + i) * row_values,
-                                     y_small.data() + static_cast<std::size_t>(i) * row_values,
-                                     row_values * sizeof(float)) != 0
-                                     ? 1
-                                     : 0;
+                    const std::size_t row = first + static_cast<std::size_t>(i);
+                    const auto got = std::span(y_big).subspan(row * row_values, row_values);
+                    const auto want = std::span(y_small).subspan(static_cast<std::size_t>(i) * row_values, row_values);
+                    differing += th::same_bits(got, want) ? 0 : 1;
                 }
             }
         }

@@ -2,7 +2,6 @@
 
 #include <doctest/doctest.h>
 
-#include <cstring>
 #include <string>
 #include <vector>
 
@@ -24,10 +23,6 @@ std::vector<float> run_ffn(ThreadPool& pool, int layer, const th::Batch& b, cons
     std::vector<float> y(static_cast<std::size_t>(b.n_rows) * th::hidden);
     ffn.run(layer, b.x, b.n_rows, picks, y);
     return y;
-}
-
-bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
-    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
 }
 
 struct Named {
@@ -58,7 +53,7 @@ TEST_SUITE("determinism") {
                         continue;
                     }
                     ThreadPool pool(ThreadPoolOptions{th::first_cpus(size)});
-                    CHECK(same_bits(run_ffn(pool, layer, b, b.picks), want));
+                    CHECK(th::same_bits(run_ffn(pool, layer, b, b.picks), want));
                 }
             }
         }
@@ -75,7 +70,7 @@ TEST_SUITE("determinism") {
             int same = 0;
             for (int i = 0; i < 20; ++i) {
                 ffn.run(1, b.x, b.n_rows, b.picks, y);
-                same += same_bits(y, want) ? 1 : 0;
+                same += th::same_bits(y, want) ? 1 : 0;
             }
             CHECK(same == 20);
         }
@@ -94,7 +89,7 @@ TEST_SUITE("determinism") {
                     for (std::size_t i = picks.size(); i > 1; --i) {
                         std::swap(picks[i - 1], picks[rng.below(i)]);
                     }
-                    CHECK(same_bits(run_ffn(pool, layer, b, picks), want));
+                    CHECK(th::same_bits(run_ffn(pool, layer, b, picks), want));
                 }
             }
         }

@@ -4,11 +4,13 @@
 
 #include <cstddef>
 #include <cstdlib>
-#include <cstring>
+#include <limits>
+#include <span>
 #include <string>
 #include <vector>
 
 #include "host/kernels.hpp"
+#include "host_test.hpp"
 #include "oracle.hpp"
 #include "synthetic.hpp"
 
@@ -19,6 +21,7 @@ using ttiom::test::host::oracle_matmul;
 using ttiom::test::host::random_q8k_rows;
 using ttiom::test::host::rel_l2;
 using ttiom::test::host::Rng;
+using ttiom::test::host::same_bits;
 using ttiom::test::host::type_name;
 
 namespace {
@@ -121,6 +124,18 @@ void check_against_oracle(Case c) {
 }  // namespace
 
 TEST_SUITE("kernels") {
+    TEST_CASE("same_bits compares bit patterns: -0 differs from 0, a NaN equals itself") {
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const std::vector<float> zero{0.0F};
+        const std::vector<float> minus_zero{-0.0F};
+        const std::vector<float> row{1.0F, -0.0F};
+        const std::vector<float> nans{nan};
+        CHECK_FALSE(same_bits(zero, minus_zero));
+        CHECK(same_bits(row, row));
+        CHECK(same_bits(nans, std::vector<float>{nan}));
+        CHECK_FALSE(same_bits(row, std::vector<float>{1.0F}));
+    }
+
     TEST_CASE("the single-row path (vec_dot) matches the fp64 oracle") {
         for (const int type : all_types) {
             for (const int k : {2304, 5120}) {
@@ -170,13 +185,11 @@ TEST_SUITE("kernels") {
             bool same_as_alone = true;
             bool same_as_dots = true;
             for (int i = 0; i < tail; ++i) {
-                const float* got = f.y[static_cast<std::size_t>(hd::tiled_max_rows + i)].data();
-                same_as_alone =
-                    same_as_alone &&
-                    std::memcmp(got, alone_rows[static_cast<std::size_t>(i)], Fixture::width * sizeof(float)) == 0;
-                same_as_dots =
-                    same_as_dots &&
-                    std::memcmp(got, dot_rows[static_cast<std::size_t>(i)], Fixture::width * sizeof(float)) == 0;
+                const std::size_t row = static_cast<std::size_t>(hd::tiled_max_rows) + static_cast<std::size_t>(i);
+                // f.y's rows have a gap behind the window's columns.
+                const auto got = std::span<const float>(f.y[row]).first(Fixture::width);
+                same_as_alone = same_as_alone && same_bits(got, alone[static_cast<std::size_t>(i)]);
+                same_as_dots = same_as_dots && same_bits(got, dots[static_cast<std::size_t>(i)]);
             }
             CHECK(same_as_alone);
             CHECK_FALSE(same_as_dots);

@@ -11,9 +11,13 @@ target_link_libraries(test_rounding
         ttiom_dense_test_support
 )
 
-# rounding_device: generated cases, the golden rounding set and s2's call records; rounding_model: cs1's.
-ttiom_add_test(NAME rounding_device COMMAND test_rounding --test-case-exclude=*cs1*
-               LABEL device TIMEOUT 600 NEEDS TTIOM_DATA_DIR)
+# rounding_device: generated cases, the golden rounding set and a sample of s2's call records (one per phase,
+# site, in-place and tile class); rounding_long: every s2 record; rounding_model: every cs1 record.
+ttiom_add_test(NAME rounding_device COMMAND test_rounding --test-case-exclude=*cs1*,*s2?all*
+               LABEL device NEEDS TTIOM_DATA_DIR)
+# scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^rounding_long$'
+ttiom_add_test(NAME rounding_long COMMAND test_rounding --test-case=*s2?all*
+               LABEL long LOCKS device NEEDS TTIOM_DATA_DIR)
 ttiom_add_test(NAME rounding_model COMMAND test_rounding --test-case=*cs1*
                LABEL model LOCKS device NEEDS TTIOM_DATA_DIR)
 

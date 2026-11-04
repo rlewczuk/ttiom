@@ -11,6 +11,7 @@
 #include <cmath>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <nlohmann/json.hpp>
 #include <cstdint>
 #include <cstdio>
@@ -496,7 +497,22 @@ const char* const required_sites[] = {
     "fp4_e4m3 layers.N.attn 512",  // compressed KV latent
 };
 
-void check_call_records(const std::string& set) {
+// The padding and looping paths a shape reaches: rank; rows (dim -2) as 1, fewer than a tile, whole tiles or
+// more than a tile with a partial one; and whether leading dims add more rows.
+std::string tile_class(const std::vector<std::int64_t>& shape) {
+    const std::int64_t rows = shape.size() >= 2 ? shape[shape.size() - 2] : 1;
+    std::int64_t lead = 1;
+    for (std::size_t i = 0; i + 2 < shape.size(); ++i) {
+        lead *= shape[i];
+    }
+    const char* r = rows == 1 ? "1" : rows < 32 ? "<32" : rows % 32 == 0 ? "32k" : ">32";
+    return "rank " + std::to_string(shape.size()) + " rows " + r + (lead > 1 ? " lead" : "");
+}
+
+// Which call records run: every one, or the first (in path order) of each phase, site, in-place and tile class.
+enum class Records { every, sample };
+
+void check_call_records(const std::string& set, Records which) {
     const auto root = ttiom::test::require_path("TTIOM_DATA_DIR") / "refdata" / "model" / "real" / set / "calls";
     REQUIRE(std::filesystem::is_directory(root));
     std::vector<std::filesystem::path> files;
@@ -507,7 +523,8 @@ void check_call_records(const std::string& set) {
         }
     }
     std::sort(files.begin(), files.end());
-    std::map<std::string, std::size_t> sites;  // "<phase> <site>" -> records
+    std::map<std::string, std::size_t> sites;  // "<phase> <site>" -> records run
+    std::set<std::string> groups;
     std::size_t records = 0;
     std::size_t values = 0;
     std::size_t skipped = 0;
@@ -521,6 +538,12 @@ void check_call_records(const std::string& set) {
         const bool in_place = args.value("inplace", false);
         const std::string x_name = in_place ? "before.x" : "x";
         const auto& shape = d.shape(x_name);
+        const std::string phase = path.string().find("/prefill/") != std::string::npos ? "prefill" : "decode";
+        const std::string site = phase + " " + site_of(*op, d.metadata("module"), shape);
+        if (which == Records::sample &&
+            !groups.insert(site + (in_place ? " in place " : " ") + tile_class(shape)).second) {
+            continue;
+        }
         const Bits x = copy_bf16(d, x_name);
         Bits expected;
         if (in_place) {
@@ -544,8 +567,7 @@ void check_call_records(const std::string& set) {
         values += c.values;
         skipped += c.skipped_blocks;
         wrong += c.wrong_blocks;
-        const std::string phase = path.string().find("/prefill/") != std::string::npos ? "prefill" : "decode";
-        ++sites[phase + " " + site_of(*op, d.metadata("module"), shape)];
+        ++sites[site];
     }
     for (const auto& [site, n] : sites) {
         MESSAGE(set, " ", site, ": ", n, " records");
@@ -554,6 +576,8 @@ void check_call_records(const std::string& set) {
         set,
         ": ",
         records,
+        " of ",
+        files.size(),
         " records, ",
         values,
         " values compared, ",
@@ -576,9 +600,12 @@ void check_call_records(const std::string& set) {
 
 }  // namespace
 
-TEST_CASE("golden call records s2") { check_call_records("s2"); }
+// A sample: s2's ~3150 records are mostly routed experts, each a ~3 ms round trip; rounding_long runs them all.
+TEST_CASE("golden call records s2") { check_call_records("s2", Records::sample); }
 
-TEST_CASE("golden call records cs1") { check_call_records("cs1"); }
+TEST_CASE("golden call records s2 all") { check_call_records("s2", Records::every); }
+
+TEST_CASE("golden call records cs1") { check_call_records("cs1", Records::every); }
 
 TEST_CASE("one trace holds the three ops and replays with new inputs") {
     ttnn::MeshDevice* mesh = &device();

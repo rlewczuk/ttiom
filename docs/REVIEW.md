@@ -43,7 +43,7 @@ Their severities map to ours: MUST-FIX → `high` (`critical` for silent corrupt
 
 ## Tests
 
-The rules are `docs/TESTING_MANUAL.md` § Test duration; take the times from the Verification Report, or from the Quickcheck's per-case times and per-entry logs (§ Measuring there: `build/quickcheck-times.tsv`, `build/quickcheck-{host,device}.log`).
+The rules are `docs/TESTING_MANUAL.md` § Test duration; take the times from the Verification Report, or from the Quickcheck's per-case times and per-entry logs (§ Measuring there: `build/quickcheck-times.tsv`, `build/quickcheck-{host,device}.log`). Times come with their load, and a time over a threshold counts at any load (§ Too slow means fixed now there).
 
 - A default-enabled test case over 5 s without a recorded reason, or with one that does not show why it cannot be faster and why every Quickcheck needs it; a ctest entry or a label that the change puts over its budget, or, while it is already over, one to which the change adds a case over 5 s or more than ~5 s in all (the time already over belongs to its captured `test:slow:` Issue): `medium`.
 - A change that pushes the Quickcheck over 5 minutes or a device job over 15 minutes, or adds a test over 15 minutes that is not opt-in: `high`.

@@ -7,6 +7,7 @@ import _multiprocessing
 import contextlib
 import errno
 import json
+import multiprocessing.forkserver
 import multiprocessing.synchronize
 import os
 import re
@@ -14,8 +15,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
+import traceback
 import warnings
+from collections.abc import Callable
 from pathlib import Path
 
 import gguf
@@ -31,6 +35,22 @@ from ttiom.ref import usage_profile
 SHARDS = [verify.shard_name(i) for i in range(4)]
 FILES = [PACK_FILE, ENGRAM_FILE, *SHARDS, PROFILE_FILE]
 MANIFEST = "manifest.json"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def forkserver_workers():
+    """The in-process builds take their workers from a forkserver that imports the converter (and torch) once for
+    the module, instead of spawning interpreters that import it again for every build (~0.75 s each, quiet, plus
+    their teardown). The reference build and the killed runs still spawn, in processes of their own."""
+    preload = multiprocessing.forkserver._forkserver._preload_modules
+    multiprocessing.set_forkserver_preload(["ttiom.convert.build"])  # not pytest's __main__
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(build, "START_METHOD", "forkserver")
+        yield
+    # Private in 3.12; otherwise the idle server, with torch, stays a child of the session and counts in the RSS of
+    # later builds' _children().
+    multiprocessing.forkserver._forkserver._stop()
+    multiprocessing.set_forkserver_preload(preload)
 
 
 @pytest.fixture(scope="module")
@@ -49,19 +69,6 @@ def mini_plan_(sources):
     return make_plan(Checkpoint(sources / "checkpoint"), Ista(sources / "ista"), sources / "profile" / PROFILE_FILE)
 
 
-# cli.main in a process of its own. The console script would copy the committed 40 × 384 profile, which the full
-# check of the mini shape refuses, so the driver points PLAN's default profile at the mini one first (the build's
-# profile= hook is never a CLI flag).
-DRIVER = """
-import sys
-from pathlib import Path
-from ttiom.convert import cli, plan
-profile, *argv = sys.argv[1:]
-plan._default_profile = lambda: Path(profile)
-sys.exit(cli.main(argv))
-"""
-
-
 def _build_argv(sources: Path, model: Path, *args: str) -> list[str]:
     return [
         "build",
@@ -75,17 +82,120 @@ def _build_argv(sources: Path, model: Path, *args: str) -> list[str]:
     ]
 
 
-def _cli_argv(sources: Path, model: Path, *args: str) -> list[str]:
-    return [sys.executable, "-c", DRIVER, str(sources / "profile" / PROFILE_FILE), *_build_argv(sources, model, *args)]
+# The killed builds' resource tracker dies in their process group, so nobody unlinks the named semaphores of their
+# spawn-context pool: they would stay in the shared /dev/shm (sem.mp-<random>). A forked child names them
+# mp-ttiomtest-<its pid>-..., and the parent unlinks them once the child is gone.
+SEM_PREFIX = "mp-ttiomtest-"
+
+
+def _unlink_semaphores(pid: int) -> list[str]:
+    names = [path.name.removeprefix("sem.") for path in Path("/dev/shm").glob(f"sem.{SEM_PREFIX}{pid}-*")]
+    for name in names:
+        with contextlib.suppress(FileNotFoundError):
+            _multiprocessing.sem_unlink(f"/{name}")
+    return names
+
+
+def _fork_cli(
+    sources: Path, argv: list[str], out: Path | None = None, before: Callable[[], None] = lambda: None
+) -> int:
+    """cli.main(argv) in a child forked from this process (no second import of torch), in a process group of its own,
+    with spawned workers as the console script has. Its stdout and stderr go to out/stdout and out/stderr, or are
+    dropped; `before` runs in the child just before cli.main. Returns the child's PID.
+
+    The console script would copy the committed 40 × 384 profile, which the full check of the mini shape refuses, so
+    the child points PLAN's default profile at the mini one first (the build's profile= hook is never a CLI flag)."""
+    # The idle BLAS and OpenMP pools of this process make Python warn; the child never enters them: its own side
+    # of the build runs numpy, xxhash and Python threads, and its workers are spawned afresh.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "This process .* is multi-threaded", DeprecationWarning)
+        pid = os.fork()
+    if pid:
+        with contextlib.suppress(ProcessLookupError):
+            os.setpgid(pid, pid)  # also in the child: the group exists before either side goes on
+        return pid
+    code = 70
+    try:
+        os.setpgid(0, 0)
+        for fd, name in ((1, "stdout"), (2, "stderr")):
+            target = os.open(out / name if out else os.devnull, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            os.dup2(target, fd)
+            os.close(target)
+        sys.stdout, sys.stderr = open(1, "w", closefd=False), open(2, "w", closefd=False)
+        prefix, semlock = f"/{SEM_PREFIX}{os.getpid()}", multiprocessing.synchronize.SemLock
+        semlock._make_name = staticmethod(lambda: f"{prefix}-{next(semlock._rand)}")
+        # Spawned: a forkserver's workers would sit outside this process group, where a kill misses them, and
+        # outside _children(), so the peak RSS would miss their memory.
+        build.START_METHOD = "spawn"
+        plan._default_profile = lambda: sources / "profile" / PROFILE_FILE
+        before()
+        code = cli.main(argv)
+    except BaseException:
+        with contextlib.suppress(BaseException):
+            traceback.print_exc()
+    finally:
+        with contextlib.suppress(BaseException):
+            sys.stdout.flush()
+            sys.stderr.flush()
+        os._exit(code)  # never back into pytest
+
+
+def _reaper(pid: int, start: float) -> Callable[[float | None], tuple[int, float] | None]:
+    """Reaps the child `pid` in a thread the moment it exits. Returns a function that waits up to `timeout` s (None:
+    without end) and gives (its exit code, seconds from `start` to its exit), or None while it still runs. The time
+    is taken at the exit, not at the first wait, so a slow first waiter doesn't count in the child's seconds."""
+    reaped = []
+
+    def reap() -> None:
+        status = os.waitpid(pid, 0)[1]
+        reaped.append((os.waitstatus_to_exitcode(status), time.monotonic() - start))
+
+    thread = threading.Thread(target=reap, name=f"reap-{pid}", daemon=True)
+    thread.start()
+
+    def result(timeout: float | None) -> tuple[int, float] | None:
+        thread.join(timeout)
+        return reaped[0] if reaped else None
+
+    return result
 
 
 @pytest.fixture(scope="module")
-def cli_run(sources, tmp_path_factory):
-    """The reference build: ttiom-convert build --jobs 2 in its own process, timed, with its output."""
-    model = tmp_path_factory.mktemp("build-reference") / "model"
+def reference_build(sources, tmp_path_factory):
+    """Starts the reference build: ttiom-convert build --jobs 2 in its own process. Returns a function that waits for
+    it and returns (model, its CompletedProcess, seconds), so a test can run while it builds."""
+    root = tmp_path_factory.mktemp("build-reference")
+    model = root / "model"
+    argv = _build_argv(sources, model, "--jobs", "2")
     start = time.monotonic()
-    run = subprocess.run(_cli_argv(sources, model, "--jobs", "2"), capture_output=True, text=True, timeout=120)
-    return model, run, time.monotonic() - start
+    pid = _fork_cli(sources, argv, out=root)
+    reaped = _reaper(pid, start)
+    multiprocessing.forkserver.ensure_running()  # the in-process builds' server starts during the reference build
+    done = []
+
+    def wait() -> tuple[Path, subprocess.CompletedProcess, float]:
+        if not done:
+            if (exit := reaped(max(0.0, start + 120 - time.monotonic()))) is None:
+                pytest.fail("the reference build ran over 120 s")
+            code, seconds = exit
+            out, err = (root / "stdout").read_text(), (root / "stderr").read_text()
+            done.append((model, subprocess.CompletedProcess(argv, code, out, err), seconds))
+        return done[0]
+
+    try:
+        yield wait
+    finally:
+        if reaped(0) is None:  # a failure, or no test waited for it
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(pid, signal.SIGKILL)
+            reaped(None)
+        _unlink_semaphores(pid)
+
+
+@pytest.fixture(scope="module")
+def cli_run(reference_build):
+    """The reference build, finished, timed, with its output."""
+    return reference_build()
 
 
 @pytest.fixture(scope="module")
@@ -98,7 +208,7 @@ def reference(cli_run):
 
 @pytest.fixture
 def mini_profile(sources, monkeypatch):
-    """In-process cli.main copies the mini profile, as DRIVER does."""
+    """In-process cli.main copies the mini profile, as _fork_cli's child does."""
     monkeypatch.setattr(plan, "_default_profile", lambda: sources / "profile" / PROFILE_FILE)
 
 
@@ -114,6 +224,118 @@ def test_write_mini_profile_is_a_valid_profile_of_the_mini_shape(tmp_path):
     assert (p.counts.sum(axis=1) == p.k * p.tokens).all()
     testing.write_mini_profile(tmp_path / "q", shape, seed=3)
     assert (tmp_path / "p").read_bytes() == (tmp_path / "q").read_bytes()
+
+
+def _exited(pid: int) -> bool:
+    """The child is a zombie or gone (reaped). The reaper may reap it between the open and the read: ESRCH."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z"
+    except (FileNotFoundError, ProcessLookupError):
+        return True
+
+
+def test_a_forked_child_is_timed_to_its_exit_not_to_the_first_wait(tmp_path):
+    # Regression (002-ENGINE/CONVERT-BUILD-TESTS-FAST R1-1): the reference build's seconds ran until its first waiter,
+    # the SIGKILL test's end, so the 10 s bound timed that test.
+    start = time.monotonic()
+    pid = _fork_cli(tmp_path, ["-h"])
+    reaped = _reaper(pid, start)
+    deadline = start + 10
+    while not _exited(pid) and time.monotonic() < deadline:
+        time.sleep(0.001)
+    time.sleep(0.05)  # a slow first waiter
+    waited = time.monotonic() - start
+    code, seconds = reaped(10)
+    assert code == 0
+    assert seconds < waited  # a time taken at the wait comes after `waited`
+
+
+# --- SIGKILL: first, while the reference builds; it needs the reference's bytes only at its end.
+
+
+def _item_lines(path: Path) -> int:
+    try:
+        text = path.read_bytes()
+    except FileNotFoundError:
+        return -1
+    lines = text.split(b"\n")[:-1]  # complete lines only
+    return sum(1 for line in lines if line.startswith((b"tensor ", b"copy ")))
+
+
+def _forked_build(sources: Path, model: Path, delay: float) -> int:
+    """cli.main build --jobs 2 in a forked child (_fork_cli) with its output dropped, sleeping `delay` s before the
+    full check (the window for a kill after the last item line). Returns the child's PID."""
+    full_check = verify.full_check
+
+    def slow(*args, **kwargs):
+        time.sleep(delay)
+        return full_check(*args, **kwargs)
+
+    return _fork_cli(
+        sources, _build_argv(sources, model, "--jobs", "2"), before=lambda: setattr(verify, "full_check", slow)
+    )
+
+
+def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float, semaphores: list[str]) -> bool:
+    """Starts the build and SIGKILLs its process group once the journal holds `at` item lines (plus `extra`
+    seconds). A point before the end that the last run already overshot moves to one item past what this run found,
+    so every kill lands after the run made progress. False, so the caller draws again, if the build exited, or
+    renamed its manifest, before the kill. Unlinks the build's semaphores, adding their names to `semaphores`."""
+    before = _item_lines(model / journal.NAME)
+    target = max(at, before + 1) if at < n else at
+    pid = _forked_build(sources, model, delay=0.4)
+
+    def exited() -> bool:
+        return os.waitpid(pid, os.WNOHANG) != (0, 0)
+
+    try:
+        while _item_lines(model / journal.NAME) < target:
+            if exited():
+                return False
+            time.sleep(0.002)
+        time.sleep(extra)
+        if exited():
+            return False
+        os.killpg(pid, signal.SIGKILL)
+        return not (model / MANIFEST).exists()
+    finally:
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
+        with contextlib.suppress(ChildProcessError):
+            os.waitpid(pid, 0)
+        semaphores += _unlink_semaphores(pid)
+
+
+# Quiet (load < 16), /v/data1 idle: 2.8-3.2 s at load 4-8, 3.4-4.9 s at load 9-15, once 5.2 s at load 12-15.
+# 14-29 s while other jobs write to /v/data1 (the builds' fdatasync). Both killed builds spawn their workers in
+# their own process group (a torch import each), so no faster version keeps its coverage
+# (002-ENGINE/CONVERT-BUILD-TESTS-FAST).
+@pytest.mark.usefixtures("reference_build")  # started, not waited for
+def test_two_sigkills_and_a_rerun_give_the_reference_bytes_redoing_nothing(sources, mini_plan_, tmp_path, request):
+    n = len(mini_plan_.pack) + len(mini_plan_.engram) + len(mini_plan_.copies)
+    rng = np.random.default_rng(20261104)
+    semaphores = []
+    for attempt in range(3):
+        model = tmp_path / f"model-{attempt}"
+        # One kill per window only this test reaches: mid-conversion (workers in flight) and after the last item line
+        # before the manifest. Each build pays ~1.3 s of worker spawn; the torn-line and re-hash tests cover the split.
+        points = [*sorted(int(p) for p in rng.choice(n, size=1, replace=False)), n]
+        extra = float(rng.uniform(0, 0.3))
+        if all(_killed_run(sources, model, p, n, extra if p == n else 0.0, semaphores) for p in points):
+            break
+    else:
+        pytest.fail("a build exited before its kill in 3 attempts")
+    held = _item_lines(model / journal.NAME)
+    assert not (model / MANIFEST).exists()  # every kill landed before the manifest's rename
+    assert semaphores  # the prefix reaches the pool's semaphores, so none of the killed builds' is left
+    summary = _build(sources, model)
+    # The last kill comes after the last item line, so held is n here; the split of a resume mid-conversion into
+    # skipped and converted items is checked by the torn-line and re-hash tests (converted 1).
+    assert (summary.skipped, summary.mismatches, summary.converted) == (held, 0, n - held)
+    lines = journal.read(model / journal.NAME).lines
+    items = [line.key for line in lines if not isinstance(line, journal.Header)]
+    assert len(items) == len(set(items)) == n
+    _assert_reference(model, request.getfixturevalue("ref_bytes"))
 
 
 def test_the_directory_holds_the_seven_files_the_manifest_and_the_journal(reference):
@@ -457,121 +679,3 @@ def test_help_and_the_other_subcommands_still_parse(capsys, monkeypatch):
     assert cli.main() == 0
     assert "build" in capsys.readouterr().out
     assert cli.main(["build", "--jobs", "0"]) == 2
-
-
-# --- SIGKILL
-
-
-def _item_lines(path: Path) -> int:
-    try:
-        text = path.read_bytes()
-    except FileNotFoundError:
-        return -1
-    lines = text.split(b"\n")[:-1]  # complete lines only
-    return sum(1 for line in lines if line.startswith((b"tensor ", b"copy ")))
-
-
-# The killed build's resource tracker dies in its process group, so nobody unlinks the named semaphores of its
-# spawn-context pool: they would stay in the shared /dev/shm (sem.mp-<random>). The child names them
-# mp-ttiomtest-<its pid>-..., and the parent unlinks them after the kill.
-SEM_PREFIX = "mp-ttiomtest-"
-
-
-def _unlink_semaphores(pid: int) -> list[str]:
-    names = [path.name.removeprefix("sem.") for path in Path("/dev/shm").glob(f"sem.{SEM_PREFIX}{pid}-*")]
-    for name in names:
-        with contextlib.suppress(FileNotFoundError):
-            _multiprocessing.sem_unlink(f"/{name}")
-    return names
-
-
-def _forked_build(sources: Path, model: Path, delay: float) -> int:
-    """cli.main build --jobs 2 in a child forked from this process (no second import of torch), in a process group of
-    its own with its output dropped, as DRIVER does but sleeping `delay` s before the full check (the window for a
-    kill after the last item line). Returns the child's PID."""
-    # The idle BLAS and OpenMP pools of this process make Python warn; the child never enters them: its own side
-    # of the build runs numpy, xxhash and Python threads, and its workers are spawned afresh.
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "This process .* is multi-threaded", DeprecationWarning)
-        pid = os.fork()
-    if pid:
-        with contextlib.suppress(ProcessLookupError):
-            os.setpgid(pid, pid)  # also in the child: the group exists before either side goes on
-        return pid
-    code = 70
-    try:
-        os.setpgid(0, 0)
-        null = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(null, 1)
-        os.dup2(null, 2)
-        sys.stdout = sys.stderr = open(os.devnull, "w")
-        prefix, semlock = f"/{SEM_PREFIX}{os.getpid()}", multiprocessing.synchronize.SemLock
-        semlock._make_name = staticmethod(lambda: f"{prefix}-{next(semlock._rand)}")
-        plan._default_profile = lambda: sources / "profile" / PROFILE_FILE
-        full_check = verify.full_check
-
-        def slow(*args, **kwargs):
-            time.sleep(delay)
-            return full_check(*args, **kwargs)
-
-        verify.full_check = slow
-        code = cli.main(_build_argv(sources, model, "--jobs", "2"))
-    finally:
-        os._exit(code)  # never back into pytest
-
-
-def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float, semaphores: list[str]) -> bool:
-    """Starts the build and SIGKILLs its process group once the journal holds `at` item lines (plus `extra`
-    seconds). A point before the end that the last run already overshot moves to one item past what this run found,
-    so every kill lands after the run made progress. False, so the caller draws again, if the build exited, or
-    renamed its manifest, before the kill. Unlinks the build's semaphores, adding their names to `semaphores`."""
-    before = _item_lines(model / journal.NAME)
-    target = max(at, before + 1) if at < n else at
-    pid = _forked_build(sources, model, delay=0.4)
-
-    def exited() -> bool:
-        return os.waitpid(pid, os.WNOHANG) != (0, 0)
-
-    try:
-        while _item_lines(model / journal.NAME) < target:
-            if exited():
-                return False
-            time.sleep(0.002)
-        time.sleep(extra)
-        if exited():
-            return False
-        os.killpg(pid, signal.SIGKILL)
-        return not (model / MANIFEST).exists()
-    finally:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(pid, signal.SIGKILL)
-        with contextlib.suppress(ChildProcessError):
-            os.waitpid(pid, 0)
-        semaphores += _unlink_semaphores(pid)
-
-
-def test_two_sigkills_and_a_rerun_give_the_reference_bytes_redoing_nothing(sources, ref_bytes, mini_plan_, tmp_path):
-    n = len(mini_plan_.pack) + len(mini_plan_.engram) + len(mini_plan_.copies)
-    rng = np.random.default_rng(20261104)
-    semaphores = []
-    for attempt in range(3):
-        model = tmp_path / f"model-{attempt}"
-        # One kill per window only this test reaches: mid-conversion (workers in flight) and after the last item line
-        # before the manifest. Each build pays ~1.3 s of worker spawn; the torn-line and re-hash tests cover the split.
-        points = [*sorted(int(p) for p in rng.choice(n, size=1, replace=False)), n]
-        extra = float(rng.uniform(0, 0.3))
-        if all(_killed_run(sources, model, p, n, extra if p == n else 0.0, semaphores) for p in points):
-            break
-    else:
-        pytest.fail("a build exited before its kill in 3 attempts")
-    held = _item_lines(model / journal.NAME)
-    assert not (model / MANIFEST).exists()  # every kill landed before the manifest's rename
-    assert semaphores  # the prefix reaches the pool's semaphores, so none of the killed builds' is left
-    summary = _build(sources, model)
-    # The last kill comes after the last item line, so held is n here; the split of a resume mid-conversion into
-    # skipped and converted items is checked by the torn-line and re-hash tests (converted 1).
-    assert (summary.skipped, summary.mismatches, summary.converted) == (held, 0, n - held)
-    lines = journal.read(model / journal.NAME).lines
-    items = [line.key for line in lines if not isinstance(line, journal.Header)]
-    assert len(items) == len(set(items)) == n
-    _assert_reference(model, ref_bytes)

@@ -306,6 +306,9 @@ def _write_synced(path: Path, data: bytes) -> None:
 
 # The build.
 
+# The CLI always spawns its workers (BUILD's spec § Run order 4); tests of the build's logic may set "forkserver".
+START_METHOD = "spawn"
+
 
 class _Pool:
     """The worker pool of `workers` processes, started by the first run() that has tasks."""
@@ -321,7 +324,7 @@ class _Pool:
         if self.executor is None:
             self.executor = ProcessPoolExecutor(
                 max_workers=self.workers,
-                mp_context=get_context("spawn"),
+                mp_context=get_context(START_METHOD),
                 initializer=_init,
                 initargs=self.initargs,
             )

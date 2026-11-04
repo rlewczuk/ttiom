@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttiom-ref profile trace, build, compare and all (002-ENGINE/PROFILE/PIPELINE)."""
 
+import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import signal
@@ -990,36 +992,225 @@ def _stat(traces, names):
     return {n: (os.stat(traces / n).st_ino, os.stat(traces / n).st_mtime_ns, (traces / n).read_bytes()) for n in names}
 
 
+# Past this many seconds of waiting for other jobs' locks, a profile pytest stops its job and skips with a note: the
+# user's choice, Spec § Re-plan answers of 002-ENGINE/PYTEST-MODEL-TIMEOUT. Nothing limits how long another job
+# holds ram, so without it these tests' run time would be unbounded.
+LOCK_WAIT_BUDGET_S = 3600
+STOP_S = 120  # for a job to end after SIGTERM: device-run and profile trace stop their sessions within ~30 s
+
+
+def _lock_waits(logs, now):
+    """(seconds waited, lock names, lines showing it) from the device-run and profile trace lines in logs/*.log,
+    as they are at now (time.time()), before the job is stopped.
+
+    - A trace batch's "lock wait N s" is cumulative: it includes the batch's 600 s retries ("a lock stayed busy"),
+      so it replaces them. Under 10 s it is the batch's start-up (quiet: ~1 s), not a wait.
+    - A wait still running counts until now, from the log's mtime: nothing is written during a wait. That is a
+      device-run log ending in "waiting for", or a trace log ending in a batch's "started" or "a lock stayed busy"
+      (once it has its locks, scripts/golden writes uv's and torch's warnings to the log)."""
+    waits = []  # [seconds, lock, shown line], or None for a retry that a later "lock wait" line includes
+    for log in sorted(logs.glob("*.log"), key=lambda p: p.stat().st_mtime):
+        lines = [line.strip() for line in log.read_text(errors="replace").splitlines() if line.strip()]
+        waiting, retries = None, {}
+        for line in lines:
+            if m := re.search(r"device-run: waiting for (\w+)\.lock", line):
+                waiting = (m[1], line)
+                continue
+            if m := re.search(r"device-run: (?:(\w+)\.lock busy for|acquired (\w+)\.lock after) (\d+) s", line):
+                waiting, s, lock = None, float(m[3]), f"{m[1] or m[2]}.lock"
+            elif m := re.search(r"batch (\S+): \d+ tokens, lock wait ([\d.]+) s", line):
+                for i in retries.pop(m[1], []):
+                    waits[i] = None
+                s, lock = float(m[2]), "ram.lock or gpu.lock"
+                if s < 10:
+                    continue
+            elif m := re.search(r"batch (\S+): a lock stayed busy \(exit 75\)", line):
+                retries.setdefault(m[1], []).append(len(waits))
+                s, lock = golden.LOCK_WAIT_S, "ram.lock or gpu.lock"
+            else:
+                continue
+            if s > 0:
+                waits.append((s, lock, f"{log.name}: {line}"))
+        s = now - log.stat().st_mtime
+        if waiting:
+            waits.append((s, f"{waiting[0]}.lock", f"{log.name}: {waiting[1]}, still waiting after {s:.0f} s"))
+        elif lines and (m := re.search(r"profile trace: batch (\S+): (?:started|a lock stayed busy)", lines[-1])):
+            lock = "ram.lock or gpu.lock"
+            waits.append((s, lock, f"{log.name}: batch {m[1]}: waiting for {lock}, {s:.0f} s so far"))
+    waits = [w for w in waits if w]
+    return sum(s for s, _, _ in waits), sorted({lock for _, lock, _ in waits}), [line for _, _, line in waits]
+
+
+class _Deadline:
+    """A test's wall-clock deadline: its quiet time plus budget_s of lock waits. Past it, the job waited for is
+    stopped (SIGTERM, then SIGKILL after STOP_S). The test skips with a note when logs/*.log show waits for other
+    jobs' locks that make up its time past the quiet time, and fails otherwise: a slow run of its own must not hide
+    behind a skip."""
+
+    def __init__(self, quiet_s, logs, budget_s=LOCK_WAIT_BUDGET_S):
+        self.quiet_s, self.budget_s, self.logs = quiet_s, budget_s, logs
+        self.start = time.monotonic()
+        self.end = self.start + quiet_s + budget_s
+
+    def wait(self, proc, what):
+        """proc's exit code, if it ends by the deadline."""
+        try:
+            return proc.wait(max(0.0, self.end - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            self._expire(proc, what)
+
+    def poll_until(self, cond, proc, what):
+        """Return once cond() holds; fail if proc ends first."""
+        while not cond():
+            assert proc.poll() is None, f"{what}: exited {proc.returncode}\n{self._tail()}"
+            if time.monotonic() > self.end:
+                self._expire(proc, what)
+            time.sleep(0.05)
+
+    def _tail(self):
+        logs = sorted(self.logs.glob("*.log"), key=lambda p: p.stat().st_mtime)
+        return f"{logs[-1].name}:\n{logs[-1].read_text(errors='replace')[-2000:]}" if logs else "(no log)"
+
+    def _expire(self, proc, what):
+        elapsed = time.monotonic() - self.start
+        # before the stop: profile trace writes "stopped by signal 15" to its log, after a wait that is still running
+        total, locks, shown = _lock_waits(self.logs, time.time())
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(STOP_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+        head = (
+            f"{what} not done after {elapsed:.0f} s (deadline {self.quiet_s + self.budget_s} s = {self.quiet_s} s"
+            f" + {self.budget_s} s of lock waits)"
+        )
+        if shown and total >= elapsed - self.quiet_s:
+            pytest.skip(
+                f"profile pytest timed out: {head}; it waited {total:.0f} s for {', '.join(locks)}, which other jobs"
+                f" held: {' | '.join(shown[-3:])}"
+            )
+        waits = "no wait for another job's lock"
+        if shown:
+            waits = f"only {total:.0f} s of waits for other jobs' locks ({' | '.join(shown[-3:])})"
+        pytest.fail(f"{head}, and its logs show {waits}: the run itself is slow\n{self._tail()}")
+
+
+def _running(marker):
+    """The pids whose command line has marker."""
+    pids = []
+    for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            if marker in cmdline.read_bytes().decode(errors="replace").split("\0"):
+                pids.append(int(cmdline.parent.name))
+        except OSError:
+            continue
+    return pids
+
+
+def test_a_profile_deadline_stops_its_job_and_skips_naming_the_lock_wait(tmp_path, monkeypatch):
+    monkeypatch.setenv("TTIOM_LOCK_DIR", str(tmp_path))
+    monkeypatch.delenv("TTIOM_LOCKS_HELD", raising=False)
+    marker = str(tmp_path / "job")
+    with open(tmp_path / "ram.lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        with pytest.raises(pytest.skip.Exception) as skipped:
+            _run_ram(
+                [str(DEVICE_RUN), "--ram", "--wait", "600", "--", "true", marker],
+                tmp_path / "job.log",
+                _Deadline(1, tmp_path, budget_s=0.5),  # 1 s quiet: device-run's start-up comes before its wait
+                "the job",
+            )
+    note = str(skipped.value)
+    assert note.startswith("profile pytest timed out: the job not done after ")
+    assert "(deadline 1.5 s = 1 s + 0.5 s of lock waits)" in note
+    assert re.search(
+        r"it waited \d+ s for ram\.lock, which other jobs held: job\.log: device-run: waiting for ram", note
+    )
+    assert not _running(marker)
+
+
+def test_a_profile_deadline_fails_when_its_lock_waits_do_not_make_up_the_overrun(tmp_path):
+    # 1 s of waiting, under the 1.5 s overrun; a batch's 0.6 s "lock wait" is its start-up, not a wait
+    (tmp_path / "job.log").write_text(
+        "device-run: acquired ram.lock after 1 s\n"
+        "ttiom-ref profile trace: batch 0000: 10 tokens, lock wait 0.6 s (elapsed - the sidecar's wall_s), wall 1.0 s\n"
+    )
+    proc = subprocess.Popen(["sleep", "30"])
+    with pytest.raises(pytest.fail.Exception, match=r"show only 1 s of waits for other jobs' locks \(job\.log: dev"):
+        _Deadline(0, tmp_path, budget_s=1.5).wait(proc, "the job")
+    assert proc.poll() == -signal.SIGTERM
+
+
+def test_the_skip_note_counts_a_retried_golden_wait_once_and_a_running_one_up_to_now(tmp_path):
+    t = "ttiom-ref profile trace:"
+    (tmp_path / "a1.log").write_text(
+        f"{t} batch 0000: started, 1980 tokens\n"
+        f"{t} batch 0000: a lock stayed busy (exit 75); retrying\n"
+        f"{t} batch 0000: 1980 tokens, lock wait 900.0 s (elapsed - the sidecar's wall_s), wall 8.8 s\n"
+        f"{t} batch 0001: started, 1820 tokens\n"
+        f"{t} batch 0001: a lock stayed busy (exit 75); retrying\n"
+    )
+    # batch 0000 of a2 has its locks and runs: its scripts/golden has written to the log
+    (tmp_path / "a2.log").write_text(f"{t} batch 0000: started, 1980 tokens\nwarning: `VIRTUAL_ENV=...`\n")
+    for name in ("a1.log", "a2.log"):
+        os.utime(tmp_path / name, (1000.0, 1000.0))
+    total, locks, shown = _lock_waits(tmp_path, now=1100.0)
+    # batch 0000's 900 s include its 600 s retry; batch 0001: one 600 s retry, then 100 s since its last line
+    assert total == 900 + 600 + 100
+    assert locks == ["ram.lock or gpu.lock"]
+    assert shown == [
+        f"a1.log: {t} batch 0000: 1980 tokens, lock wait 900.0 s (elapsed - the sidecar's wall_s), wall 8.8 s",
+        f"a1.log: {t} batch 0001: a lock stayed busy (exit 75); retrying",
+        "a1.log: batch 0001: waiting for ram.lock or gpu.lock, 100 s so far",
+    ]
+
+
+def test_a_profile_deadline_reads_a_running_golden_wait_before_the_stop_writes_to_the_log(tmp_path):
+    # like profile trace: a batch waits for its locks (nothing written), and SIGTERM writes a last line
+    job = (
+        "echo 'ttiom-ref profile trace: batch 0000: started, 10 tokens' >&2; sleep 30 &"
+        " trap 'echo ttiom-ref profile: stopped by signal 15 >&2; kill $!; exit 143' TERM; wait"
+    )
+    proc = _run_logged(["bash", "-c", job], tmp_path / "a1.log")
+    with pytest.raises(pytest.skip.Exception, match=r"a1\.log: batch 0000: waiting for ram\.lock or gpu\.lock, "):
+        _Deadline(0.3, tmp_path, budget_s=0.3).wait(proc, "run a1")
+    assert proc.poll() == 143
+
+
+RESUME_QUIET_S = 600  # quiet runs took 64 s and 300 s
+
+
 @pytest.mark.model
 @REAL
 def test_resume_on_the_gpu(tmp_path):
     _no_outer_lock()
-    fast = [str(TTIOM_REF), "profile", "trace", "--layers", "4", "--limit-tokens", "20000", "--batch-tokens", "7000"]
+    # 2 batches (1980 and 1820 tokens): resuming past a later batch is the same code, covered by
+    # test_a_signal_during_batch_1_of_3_... on the fake golden; each batch here waits for the ram and gpu locks
+    fast = [str(TTIOM_REF), "profile", "trace", "--layers", "4", "--limit-tokens", "3800", "--batch-tokens", "2000"]
     a, b = tmp_path / "a", tmp_path / "b"
+    d = _Deadline(RESUME_QUIET_S, tmp_path)
     proc = _run_logged([*fast, "--traces", str(a)], tmp_path / "a1.log")
-    deadline = time.monotonic() + 3600
     batch_1 = a / "batches" / "0001.json"
     # signal as soon as batch 1's ttiom-golden runs: it builds and loads the model for seconds before it can write
     # 0001.json, so the kill lands inside batch 1 however long a batch takes
-    while not _golden_pids(batch_1):
-        assert proc.poll() is None and time.monotonic() < deadline, (tmp_path / "a1.log").read_text()
-        time.sleep(0.05)
+    d.poll_until(lambda: _golden_pids(batch_1), proc, "run a1, before batch 1")
     assert not (a / "0001.json").exists()
     proc.send_signal(signal.SIGTERM)
-    assert proc.wait(120) == 128 + signal.SIGTERM
+    assert proc.wait(STOP_S) == 128 + signal.SIGTERM  # outside the deadline: its TIMEOUT counts 2 x STOP_S
     assert not _golden_pids(batch_1)
     batches = len(list((a / "batches").glob("*.json")))
-    assert batches >= 3 and not (a / "0001.trace").exists()
+    assert batches == 2 and not (a / "0001.trace").exists()
     done = sorted(p.name for p in a.glob("0000.*"))
     assert done == ["0000.json", "0000.trace"]
     before = _stat(a, done)
 
-    assert _run_logged([*fast, "--traces", str(a)], tmp_path / "a2.log").wait() == 0
+    assert d.wait(_run_logged([*fast, "--traces", str(a)], tmp_path / "a2.log"), "run a2") == 0
     resumed = (tmp_path / "a2.log").read_text()
     assert "batch 0000: started" not in resumed and "batch 0001: started" in resumed
     assert _stat(a, done) == before
 
-    assert _run_logged([*fast, "--traces", str(b)], tmp_path / "b.log").wait() == 0
+    assert d.wait(_run_logged([*fast, "--traces", str(b)], tmp_path / "b.log"), "run b") == 0
     first = (tmp_path / "b.log").read_text()
     assert re.search(r"batch 0000: \d+ tokens, lock wait [\d.]+ s", first)
     assert re.search(rf"[\d.]+ tok/s; {batches - 1} batches left, projected [\d.]+ s", first)
@@ -1048,7 +1239,7 @@ np.save(out, np.stack([picks[i] for i in range(40)]))
 """
 
 
-def _one_document_set(root, tokens=2048):
+def _one_document_set(root, tokens):
     """The first real document with >= tokens ids and a decode span inside them, cut to tokens, as a set."""
     d = next(d for d in calibration.load() if d.tokens >= tokens and any(s < tokens for s, _ in d.decode))
     root.mkdir()
@@ -1062,33 +1253,71 @@ def _one_document_set(root, tokens=2048):
     return d.index
 
 
+def _run_ram(argv, log, deadline, what):
+    """Run a device-run --ram job until deadline, again while the ram lock stays busy (exit 75); its stderr goes to
+    log."""
+    while True:
+        with open(log, "a") as f:
+            proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=f)
+        if (code := deadline.wait(proc, what)) != 75:
+            return code
+
+
+# Past the 128-token sliding window, with a decode span. A REF job then holds the ram lock ~750 s, not ~30 min:
+# ~600 s of it is the first prefill's weight load, whatever the length
+REF_TOKENS = 256
+# A REF or hook job: 746-793 s at load <= 15, over 1200 s at load ~40 on 32 cores (16 threads each, CPU-bound)
+REF_JOB_S = 2400
+# Both jobs up to their limit, then the golden trace (~30 s): a run without lock waits never reaches the deadline
+REF_QUIET_S = 2 * REF_JOB_S + 100
+
+
 @pytest.mark.model
 @REAL
 def test_source_ref_equals_the_hook(tmp_path):
     _no_outer_lock()
     cal = tmp_path / "cal"
-    index = _one_document_set(cal)
-    ram = [str(DEVICE_RUN), "--ram", "--timeout", "5400", "--"]
+    index = _one_document_set(cal, REF_TOKENS)
+    d = _Deadline(REF_QUIET_S, tmp_path)
+    ram = [str(DEVICE_RUN), "--ram", "--timeout", str(REF_JOB_S), "--"]
     trace = [str(TTIOM_REF), "profile", "trace", "--calibration", str(cal)]
     ref = [*ram, *trace, "--source", "ref", "--threads", "16", "--traces", str(tmp_path / "ref")]
-    assert _run_logged(ref, tmp_path / "ref.log").wait() == 0, (tmp_path / "ref.log").read_text()[-2000:]
+    assert _run_ram(ref, tmp_path / "ref.log", d, "REF trace") == 0, (tmp_path / "ref.log").read_text()[-2000:]
     hook = [*ram, sys.executable, "-c", HOOK, str(cal), str(tmp_path / "hook.npy"), "16"]
-    assert _run_logged(hook, tmp_path / "hook.log").wait() == 0, (tmp_path / "hook.log").read_text()[-2000:]
+    assert _run_ram(hook, tmp_path / "hook.log", d, "hook") == 0, (tmp_path / "hook.log").read_text()[-2000:]
     traced = _picks(tmp_path / "ref/0000.trace")
     want = np.load(tmp_path / "hook.npy")
-    assert want.shape == (40, 2048, 6)
+    assert want.shape == (40, REF_TOKENS, 6)
     for layer in range(40):
         assert np.array_equal(traced[(0, layer)], want[layer]), f"layer {layer}"
     assert json.loads((tmp_path / "ref/0000.json").read_text())["threads"] == 16
 
     gold = [*trace, "--layers", "40", "--traces", str(tmp_path / "golden")]
-    assert _run_logged(gold, tmp_path / "golden.log").wait() == 0, (tmp_path / "golden.log").read_text()[-2000:]
+    assert d.wait(_run_logged(gold, tmp_path / "golden.log"), "golden trace") == 0, (
+        tmp_path / "golden.log"
+    ).read_text()[-2000:]
     golden_picks = _picks(tmp_path / "golden/0000.trace")
     differ = [
         int((np.sort(traced[(0, layer)], axis=1) != np.sort(golden_picks[(0, layer)], axis=1)).any(axis=1).sum())
         for layer in range(40)
     ]
-    print(f"document {index}, 2048 tokens: rows whose picks differ as sets, REF vs golden, per layer: {differ}")
+    print(f"document {index}, {REF_TOKENS} tokens: rows whose picks differ as sets, REF vs golden, per layer: {differ}")
+
+
+def test_the_profile_entries_timeouts_follow_from_their_deadlines():
+    """TIMEOUT = (deadline + the stops after it) / 0.8, rounded up to 100 s: a run that skips at its deadline still
+    ends within 80 % of its TIMEOUT. Resume has two stops after its deadline: a1's after the test's own SIGTERM,
+    then a2's."""
+    cmake = (golden.CHECKOUT / "test" / "CMakeLists.txt").read_text()
+
+    def timeout(name):
+        return int(re.search(rf"NAME {name} .*?TIMEOUT (\d+)", cmake, re.S)[1])
+
+    def rounded(s):
+        return math.ceil(s / 0.8 / 100) * 100
+
+    assert timeout("pytest_model_profile_resume") == rounded(RESUME_QUIET_S + LOCK_WAIT_BUDGET_S + 2 * STOP_S)
+    assert timeout("pytest_model_profile_ref") == rounded(REF_QUIET_S + LOCK_WAIT_BUDGET_S + STOP_S)
 
 
 @pytest.mark.model

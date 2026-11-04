@@ -47,13 +47,29 @@ if(UV_EXECUTABLE)
   ttiom_add_test(NAME pytest_device COMMAND ${pytest} -m "device and not model and not long"
                  LABEL device WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # -rs, --durations=0: the summary lists the skipped pytests and why, and each pytest's time.
+  set(profile python/tests/ref/test_profile.py)
   ttiom_add_test(NAME pytest_model COMMAND ${pytest} -m model -rs --durations=0
+                 --deselect ${profile}::test_resume_on_the_gpu --deselect ${profile}::test_source_ref_equals_the_hook
                  LABEL model WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # The two profile pytests take the ram and gpu locks per job, so each has its own entry. Deadline = quiet time
+  # + 3600 s of lock waits, then the test stops its job and skips with a note (-rs lists it);
+  # TIMEOUT = (deadline + 120 s per stop after it) / 0.8, rounded up to 100 s; test_profile.py checks these
+  # against its constants. Resume: (600 + 3600 + 2 x 120) / 0.8 = 5550 (a1's stop after the test's own SIGTERM
+  # runs outside the deadline).
+  # Run without an outer lock: ctest --test-dir build -R '^pytest_model_profile_resume$'
+  ttiom_add_test(NAME pytest_model_profile_resume COMMAND ${pytest} -rs --durations=0 ${profile}::test_resume_on_the_gpu
+                 LABEL model TIMEOUT 5600 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # REF = hook: (4900 + 3600 + 120) / 0.8 = 10775, rounded up; -s: its REF-vs-golden line reaches the log.
+  # Run without an outer lock: ctest --test-dir build -R '^pytest_model_profile_ref$'
+  ttiom_add_test(NAME pytest_model_profile_ref COMMAND ${pytest} -rs -s --durations=0
+                 ${profile}::test_source_ref_equals_the_hook
+                 LABEL model TIMEOUT 10800 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   ttiom_add_test(NAME pytest_long COMMAND ${pytest} -m "long and not model"
                  LABEL long WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_property(TEST pytest_long APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4)
 else()
-  message(STATUS "uv not found: pytest_host, pytest_device, pytest_model and pytest_long are not registered")
+  message(STATUS "uv not found: pytest_host, pytest_device, pytest_model, pytest_model_profile_resume, "
+                 "pytest_model_profile_ref and pytest_long are not registered")
 endif()
 
 add_subdirectory(convert)

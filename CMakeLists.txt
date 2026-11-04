@@ -34,6 +34,9 @@ add_library(libttiom STATIC
         src/dense/cpu_mask.hpp
         src/dense/device.cpp
         include/ttiom/dense/device.hpp
+        include/ttiom/dense/layer_stack.hpp
+        src/dense/embedding.cpp
+        src/dense/embedding.hpp
         include/ttiom/dense/step.hpp
         src/dense/kv_state.cpp
         src/dense/kv_state.hpp
@@ -45,6 +48,24 @@ add_library(libttiom STATIC
         src/dense/model_args.hpp
         src/dense/step_tables.cpp
         src/dense/step_tables.hpp
+        src/dense/weights.cpp
+        src/dense/weights.hpp
+        src/dense/buffers.cpp
+        src/dense/buffers.hpp
+        src/dense/layer_stack.cpp
+        src/dense/memory_report.cpp
+        src/dense/memory_report.hpp
+        src/dense/points.hpp
+        src/dense/testing.hpp
+        src/dense/stages/stage.hpp
+        src/dense/stages/ffn_add.cpp
+        src/dense/stages/ffn_hc_post.cpp
+        src/dense/stages/hc_attn.cpp
+        src/dense/stages/attention.cpp
+        src/dense/stages/hc_ffn.cpp
+        src/dense/stages/router.cpp
+        src/dense/stages/shared_expert.cpp
+        src/dense/stages/head.cpp
 )
 
 set_target_properties(libttiom PROPERTIES

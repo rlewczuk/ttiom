@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string_view>
+
+#include <tt-metalium/bfloat16.hpp>
+#include <ttnn/device.hpp>
+#include <ttnn/tensor/tensor.hpp>
+
+#include "ttiom/dense/device.hpp"
+#include "ttiom/dense/step.hpp"
+#include "ttiom/loader/model_dir.hpp"
+
+namespace ttiom::dense {
+
+struct Context {  // given to hooks once, after the dense weights are uploaded
+    ttnn::MeshDevice& device;
+    const ttiom::ModelDir& model_dir;
+    int decode_rows;                                            // 32
+    int chunk_tokens;                                           // Config::chunk_tokens
+    std::function<ttnn::Tensor(std::string_view name)> upload;  // a Device Pack tensor, pages unchanged
+};
+
+class Hook {
+public:
+    virtual ~Hook() = default;
+    virtual void prepare(const Context&) {}  // allocate every device buffer here
+    virtual void begin(const Step&) {}       // before the embedding upload
+    virtual void end(const Step&) {}         // after segment H is enqueued
+};
+
+struct MoeInput {  // host phases: one layer of one step
+    const Step& step;
+    int layer;                       // 0..39
+    int rows;                        // valid rows
+    int k;                           // experts per row, from the model (6)
+    std::span<const int32_t> picks;  // rows×k expert ids, biased score descending, ties to the lower id
+    std::span<const float> weights;  // rows×k gate weights (unbiased, normalized, ×1.5)
+    std::function<std::span<const bfloat16>()> x_host;  // rows×5120, from the staging readback
+};
+
+struct MoeDeviceInput {  // device phases: device tensors only
+    int layer;
+    const ttnn::Tensor& x_fp8;  // [1,1,R,5120] bf16 TILE: ffn_norm output after FP8 rounding
+};
+
+class MoeHook : public Hook {
+public:
+    virtual void route(const MoeInput&) = 0;      // host: Hot/Cold split, write the Hot pick tables
+    virtual void hot(const MoeDeviceInput&) = 0;  // device: the Hot Experts into the hook's Hot sum
+    virtual void cold(const MoeInput&) = 0;       // host: the Cold Experts, write their sum
+    // device: out = Hot + Cold ([1,1,R,5120] fp32 TILE, DENSE's buffer); padding rows ignored
+    virtual void combine(const MoeDeviceInput&, ttnn::Tensor& out) = 0;
+};
+
+class EngramHook : public Hook {
+public:
+    virtual void upload(const Step&, int layer) = 0;  // host: wait for the layer's rows, write them
+    // device, before block `layer` (1 or 14): streams += gate · value, in place.
+    // `streams` is [1,1,R,4*5120] fp32 TILE, stream s in columns s*5120 .. s*5120+5119.
+    virtual void add(int layer, ttnn::Tensor& streams) = 0;
+};
+
+struct Sampling {  // temperature 0: greedy; top_k 0: off
+    float temperature = 1.0f;
+    float top_p = 1.0f;
+    int top_k = 0;
+    uint64_t seed = 0;
+};
+
+namespace detail {
+struct Runtime;
+struct Access;  // src/dense/testing.hpp
+}  // namespace detail
+
+class LayerStack {
+public:
+    static std::unique_ptr<LayerStack> open(
+        ttnn::MeshDevice&, const ttiom::ModelDir&, const Config&, MoeHook&, EngramHook*);
+    ~LayerStack();
+    LayerStack(const LayerStack&) = delete;
+    LayerStack& operator=(const LayerStack&) = delete;
+
+    void run(const Step&);            // embedding, blocks 0..39, head
+    std::span<const float> logits();  // host fp32, 1 or rows × 129280, as Step::logits asked
+    int32_t sample(const Sampling&);  // from the last row (§ Sampling)
+    void reset();                     // empty sequence: KV, compressor and indexer state
+    int64_t position() const;         // the next step's start_pos
+    ttnn::MeshDevice& device();
+
+private:
+    explicit LayerStack(std::unique_ptr<detail::Runtime>);
+    friend struct detail::Access;
+    std::unique_ptr<detail::Runtime> runtime_;
+};
+
+}  // namespace ttiom::dense

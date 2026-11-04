@@ -19,6 +19,9 @@ struct ModelArgs {
     std::vector<int> kv_source_layers;
     std::vector<int> index_source_layers;
     int candidate_source_layer = -1;
+    int n_activated_experts = 0;  // k
+    double route_scale = 0;       // the gate weights' factor
+    std::vector<int> engram_layer_ids;
 
     // A missing key, or one of the wrong type: std::invalid_argument naming it.
     static ModelArgs parse(std::string_view json);

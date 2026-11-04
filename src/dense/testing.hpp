@@ -1,0 +1,40 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <memory>
+#include <optional>
+#include <vector>
+
+#include <ttnn/device.hpp>
+
+#include "dense/buffers.hpp"
+#include "dense/kv_state.hpp"
+#include "dense/layer_table.hpp"
+#include "dense/memory_report.hpp"
+#include "dense/model_args.hpp"
+#include "dense/points.hpp"
+#include "dense/weights.hpp"
+#include "ttiom/dense/layer_stack.hpp"
+
+// The LayerStack's internals for DENSE's tests and test-only modes; defined in layer_stack.cpp.
+namespace ttiom::dense::testing {
+
+struct OpenOptions {
+    std::optional<std::vector<int>> weight_layers;  // default: all
+    bool top_weights = true;                        // head.weight, norm.weight
+};
+
+std::unique_ptr<LayerStack> open(
+    ttnn::MeshDevice&, const ModelDir&, const Config&, MoeHook&, EngramHook*, const OpenOptions&);
+Buffers& buffers(LayerStack&, int R);  // std::out_of_range for a shape the stack lacks
+const LayerTable& layer_table(const LayerStack&);
+KvState& kv_state(LayerStack&);  // session 0
+const MemoryReport& memory_report(const LayerStack&);
+void set_point_sink(LayerStack&, PointSink*);  // null: no points
+const Weights& weights(const LayerStack&);
+
+// open's first check: std::invalid_argument for a Config or model DENSE does not run.
+void check_open(const Config&, const ModelArgs&);
+
+}  // namespace ttiom::dense::testing

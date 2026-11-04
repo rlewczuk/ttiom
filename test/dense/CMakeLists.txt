@@ -78,6 +78,48 @@ target_link_libraries(test_dense_tables
 
 ttiom_add_test(NAME device_dense_tables COMMAND test_dense_tables LABEL device)
 
+# RUNTIME: the LayerStack with identity stages; the host half on the synthetic Pack (loader_fixtures).
+add_executable(test_dense_runtime_host
+        test_dense_runtime_host.cpp
+)
+
+target_include_directories(test_dense_runtime_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/loader
+)
+
+target_link_libraries(test_dense_runtime_host
+    PRIVATE
+        libttiom
+        ttiom_test_main
+)
+
+target_compile_definitions(test_dense_runtime_host
+    PRIVATE
+        TTIOM_LOADER_FIXTURES="${PROJECT_BINARY_DIR}/test/loader/fixtures"
+)
+
+ttiom_add_test(NAME host_dense_runtime COMMAND test_dense_runtime_host LABEL host)
+set_tests_properties(host_dense_runtime PROPERTIES FIXTURES_REQUIRED loader_fixtures)
+
+# The device half on the real Model Directory; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
+add_executable(test_dense_runtime
+        test_dense_runtime.cpp
+)
+
+target_include_directories(test_dense_runtime
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_runtime
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME device_dense_runtime COMMAND test_dense_runtime LABEL device NEEDS TTIOM_MODEL_DIR)
+
 # TESTKIT: the host support library's own tests; the golden half reads the real sets.
 foreach(area dense_testkit dense_testkit_golden)
   add_executable(test_${area}

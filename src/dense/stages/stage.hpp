@@ -1,0 +1,80 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string_view>
+
+#include <ttnn/device.hpp>
+#include <ttnn/tensor/tensor.hpp>
+
+#include "dense/buffers.hpp"
+#include "dense/kv_write.hpp"
+#include "dense/layer_table.hpp"
+#include "dense/model_args.hpp"
+#include "dense/points.hpp"
+#include "dense/step_tables.hpp"
+#include "dense/weights.hpp"
+#include "ttiom/dense/layer_stack.hpp"
+
+namespace ttiom::dense {
+
+// What a shape's stages see: one per shape, living as long as the LayerStack.
+struct StageEnv {
+    ttnn::MeshDevice& device;
+    const ModelArgs& args;
+    const Weights& weights;
+    const LayerTable& layers;
+    Buffers& buffers;
+    const StepTables& tables;  // this shape's
+    KvWrite kv;                // the session's state through this shape's tables
+    int R;
+    int rows = 0;                 // the current step's valid rows
+    PointSink* points = nullptr;  // null in normal runs
+
+    void point(std::string_view name, int layer, ttnn::Tensor& t, const PointMap* map = nullptr) const {
+        if (points != nullptr) {
+            points->at_point(name, layer, t, rows, map);
+        }
+    }
+};
+
+// Device work on CQ0 only: no host read or write and no allocation. At R = 32, the same ops on the same buffers
+// at every call. Each factory allocates the stage's own scratch.
+class Stage {
+public:
+    virtual ~Stage() = default;
+    virtual void run(int layer) = 0;
+};
+
+class RouterStage : public Stage {
+public:
+    // Host: from staging_rows (rows × (dim + 384) fp32, the readback), picks and weights, rows × k each.
+    virtual void pick(
+        int layer,
+        std::span<const float> staging_rows,
+        int rows,
+        std::span<std::int32_t> picks,
+        std::span<float> weights) = 0;
+};
+
+class HeadStage : public Stage {
+public:
+    // Host, after segment H finished: rows × vocab for Logits::All, vocab for Last, none for None.
+    virtual std::span<const float> logits(const Step&) = 0;
+    virtual std::int32_t sample(const Sampling&, std::int64_t position) = 0;
+};
+
+// In ARCH § 3.2's order; ffn_add and ffn_hc_post of layer L run in segment A_{L+1} (H for layer 39).
+std::unique_ptr<Stage> make_ffn_add(StageEnv&);
+std::unique_ptr<Stage> make_ffn_hc_post(StageEnv&);
+std::unique_ptr<Stage> make_hc_attn(StageEnv&);
+std::unique_ptr<Stage> make_attention(StageEnv&);
+std::unique_ptr<Stage> make_hc_ffn(StageEnv&);
+std::unique_ptr<RouterStage> make_router(StageEnv&);
+std::unique_ptr<Stage> make_shared_expert(StageEnv&);
+std::unique_ptr<HeadStage> make_head(StageEnv&);
+
+}  // namespace ttiom::dense

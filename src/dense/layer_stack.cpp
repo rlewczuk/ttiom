@@ -1,0 +1,456 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include "ttiom/dense/layer_stack.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh_device.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
+
+#include "dense/buffers.hpp"
+#include "dense/embedding.hpp"
+#include "dense/kv_state.hpp"
+#include "dense/layer_table.hpp"
+#include "dense/memory_report.hpp"
+#include "dense/model_args.hpp"
+#include "dense/points.hpp"
+#include "dense/stages/stage.hpp"
+#include "dense/step_tables.hpp"
+#include "dense/testing.hpp"
+#include "dense/weights.hpp"
+
+namespace ttiom::dense {
+
+namespace {
+
+constexpr int kDecodeRows = 32;
+constexpr std::int64_t kMaxContext = 131'072;
+
+}  // namespace
+
+namespace detail {
+
+// One shape's buffers, tables, stages and host staging; the StageEnv refers into it, so it never moves.
+struct Shape {
+    Shape(
+        ttnn::MeshDevice& device,
+        const ModelArgs& args,
+        const Weights& weights,
+        const LayerTable& layers,
+        KvState& kv,
+        int R) :
+        R(R),
+        buffers(device, R, args.dim, kv),
+        tables(device, R),
+        env{.device = device,
+            .args = args,
+            .weights = weights,
+            .layers = layers,
+            .buffers = buffers,
+            .tables = tables,
+            .kv = KvWrite{.layers = layers, .state = kv, .tables = tables},
+            .R = R},
+        ffn_add(make_ffn_add(env)),
+        ffn_hc_post(make_ffn_hc_post(env)),
+        hc_attn(make_hc_attn(env)),
+        attention(make_attention(env)),
+        hc_ffn(make_hc_ffn(env)),
+        router(make_router(env)),
+        shared_expert(make_shared_expert(env)),
+        head(make_head(env)),
+        row_bytes(static_cast<std::size_t>(args.dim) * 2),
+        staging_width(static_cast<std::size_t>(args.dim) + kRouterScores),
+        e0_host(R * row_bytes),
+        zero_host(R * row_bytes),
+        staging_host(R * staging_width),
+        x_host(static_cast<std::size_t>(R) * args.dim),
+        picks(static_cast<std::size_t>(R) * args.n_activated_experts),
+        weights(picks.size()) {}
+    Shape(const Shape&) = delete;
+    Shape& operator=(const Shape&) = delete;
+
+    int R;
+    Buffers buffers;
+    StepTables tables;
+    StageEnv env;
+    std::unique_ptr<Stage> ffn_add, ffn_hc_post, hc_attn, attention, hc_ffn;
+    std::unique_ptr<RouterStage> router;
+    std::unique_ptr<Stage> shared_expert;
+    std::unique_ptr<HeadStage> head;
+
+    // Host buffers that non-blocking writes read: rewritten only after the next step's blocking readbacks.
+    std::size_t row_bytes, staging_width;
+    HostStepTables host_tables;
+    std::vector<std::byte> e0_host, zero_host;
+    int e0_rows = 0;  // valid rows of the shape's last step
+    std::vector<float> staging_host;
+    std::vector<bfloat16> x_host;
+    bool x_host_ready = false;
+    std::vector<std::int32_t> picks;
+    std::vector<float> weights;
+};
+
+struct Runtime {
+    Runtime(
+        ttnn::MeshDevice& device,
+        const ModelDir& model_dir,
+        const Config& config,
+        MoeHook& moe,
+        EngramHook* engram,
+        const testing::OpenOptions& options);
+
+    ttnn::MeshDevice& device;
+    const ModelDir& model_dir;
+    Config config;
+    MoeHook& moe;
+    EngramHook* engram;
+    ModelArgs args;
+    LayerTable layers;
+    std::unique_ptr<EmbeddingTable> embedding;
+    std::unique_ptr<Weights> weights;
+    std::vector<KvState> kv;  // per session index; v1 has session 0
+    std::vector<std::unique_ptr<Shape>> shapes;
+    std::optional<Context> context;
+    MemoryReport report;
+    PointSink* sink = nullptr;
+    std::int64_t position = 0;
+    std::vector<std::int32_t> last_tokens;
+    Step last_step{};  // tokens in last_tokens
+    Shape* last_shape = nullptr;
+
+    Shape& shape(int R);
+    bool runs(int layer) const { return sink == nullptr || sink->runs_layer(layer); }
+    bool engram_layer(int layer) const {
+        return engram != nullptr && std::find(args.engram_layer_ids.begin(), args.engram_layer_ids.end(), layer) !=
+                                        args.engram_layer_ids.end();
+    }
+
+    void run(const Step&);
+    void reset();
+    void write_e0(Shape&, std::span<const std::int32_t> tokens);
+    void read_staging(Shape&, int rows);
+    // Device work only, hook device phases included, so TRACE can wrap them in capture and replay.
+    void segment_a(Shape&, int layer);
+    void segment_b(Shape&, int layer);
+    void segment_h(Shape&);
+    void ffn_post(Shape&, int layer);
+};
+
+struct Access {
+    static Runtime& runtime(LayerStack& stack) { return *stack.runtime_; }
+    static const Runtime& runtime(const LayerStack& stack) { return *stack.runtime_; }
+    static std::unique_ptr<LayerStack> make(std::unique_ptr<Runtime> r) {
+        return std::unique_ptr<LayerStack>(new LayerStack(std::move(r)));
+    }
+};
+
+namespace {
+
+// The allocator bytes `f` adds.
+template <typename F>
+std::size_t measure(ttnn::MeshDevice& device, F&& f) {
+    const std::size_t before = allocated_bytes(device);
+    f();
+    return allocated_bytes(device) - before;
+}
+
+}  // namespace
+
+Runtime::Runtime(
+    ttnn::MeshDevice& device_,
+    const ModelDir& model_dir_,
+    const Config& config_,
+    MoeHook& moe_,
+    EngramHook* engram_,
+    const testing::OpenOptions& options) :
+    device(device_), model_dir(model_dir_), config(config_), moe(moe_), engram(engram_) {
+    const DevicePack& pack = model_dir.device_pack();
+    args = ModelArgs::parse(pack.metadata().get<std::string>("ttiom-pack.config.inference"));
+    testing::check_open(config, args);
+    layers = LayerTable::build(args, config.context_length, config.chunk_tokens);
+    embedding = std::make_unique<EmbeddingTable>(pack, model_dir.embedding());
+
+    report.weights = measure(
+        device, [&] { weights = std::make_unique<Weights>(device, pack, options.weight_layers, options.top_weights); });
+    report.kv = measure(device, [&] { kv.push_back(allocate_kv_state(device, layers, ttnn::DataType::BFLOAT16)); });
+    report.activations = measure(device, [&] {
+        for (int R : {kDecodeRows, config.chunk_tokens}) {
+            if (shapes.empty() || shapes.back()->R != R) {
+                shapes.push_back(std::make_unique<Shape>(device, args, *weights, layers, kv.front(), R));
+            }
+        }
+    });
+
+    context.emplace(Context{
+        .device = device,
+        .model_dir = model_dir,
+        .decode_rows = kDecodeRows,
+        .chunk_tokens = config.chunk_tokens,
+        .upload = [&device = device, &pack](std::string_view name) {
+            const PackTensor* t = pack.find(name);
+            if (t == nullptr) {
+                throw std::out_of_range("upload: the Device Pack has no tensor " + std::string(name));
+            }
+            return upload_pack_tensor(device, pack, *t);
+        }});
+    if (engram != nullptr) {
+        report.hooks.emplace_back("engram", measure(device, [&] { engram->prepare(*context); }));
+    }
+    report.hooks.emplace_back("moe", measure(device, [&] { moe.prepare(*context); }));
+    report.trace_region = trace_region_bytes(device);
+    report.free_dram = free_dram_bytes(device);
+    report.print(std::clog);
+}
+
+Shape& Runtime::shape(int R) {
+    for (auto& s : shapes) {
+        if (s->R == R) {
+            return *s;
+        }
+    }
+    throw std::out_of_range("LayerStack: no shape of " + std::to_string(R) + " rows");
+}
+
+void Runtime::reset() {
+    position = 0;
+    for (KvState& state : kv) {
+        reset_compressor_state(state);
+    }
+}
+
+void Runtime::write_e0(Shape& s, std::span<const std::int32_t> tokens) {
+    const int rows = static_cast<int>(tokens.size());
+    embedding->gather(tokens, std::span(s.e0_host).first(tokens.size() * s.row_bytes));
+    auto& queue = device.mesh_command_queue(0);
+    for (const E0Region& r : e0_regions(s.e0_rows, rows)) {
+        const std::byte* src = r.zero ? s.zero_host.data() : s.e0_host.data();
+        ttnn::copy_to_device(
+            queue,
+            src,
+            s.buffers.embed_rows,
+            tt::tt_metal::BufferRegion(r.first_row * s.row_bytes, r.rows * s.row_bytes));
+    }
+    s.e0_rows = rows;
+}
+
+void Runtime::read_staging(Shape& s, int rows) {
+    const std::size_t bytes = static_cast<std::size_t>(rows) * s.staging_width * sizeof(float);
+    ttnn::copy_to_host(
+        device.mesh_command_queue(0),
+        s.buffers.staging,
+        reinterpret_cast<std::byte*>(s.staging_host.data()),
+        tt::tt_metal::BufferRegion(0, bytes));
+    s.x_host_ready = false;
+}
+
+void Runtime::ffn_post(Shape& s, int layer) {
+    Buffers& b = s.buffers;
+    moe.combine(MoeDeviceInput{.layer = layer, .x_fp8 = b.x_fp8}, b.moe_out);
+    s.env.point("routed.out", layer, b.moe_out);
+    if (runs(layer)) {
+        s.ffn_add->run(layer);
+        s.ffn_hc_post->run(layer);
+    }
+    s.env.point("out", layer, b.streams);
+}
+
+void Runtime::segment_a(Shape& s, int layer) {
+    Buffers& b = s.buffers;
+    if (layer == 0) {
+        expand_embedding(b.embed_rows, b.streams);
+    } else {
+        ffn_post(s, layer - 1);
+    }
+    if (engram_layer(layer)) {
+        s.env.point("engram.in", layer, b.streams);
+        engram->add(layer, b.streams);
+    }
+    s.env.point("in", layer, b.streams);
+    if (runs(layer)) {
+        s.hc_attn->run(layer);
+        s.attention->run(layer);
+        s.hc_ffn->run(layer);
+        s.router->run(layer);
+    }
+}
+
+void Runtime::segment_b(Shape& s, int layer) {
+    if (runs(layer)) {
+        s.shared_expert->run(layer);
+    }
+    moe.hot(MoeDeviceInput{.layer = layer, .x_fp8 = s.buffers.x_fp8});
+}
+
+void Runtime::segment_h(Shape& s) {
+    const int last = args.n_layers - 1;
+    ffn_post(s, last);
+    if (runs(last)) {
+        s.head->run(last);
+    }
+}
+
+void Runtime::run(const Step& step) {
+    const int R = check_step(step, position, config, args.vocab_size);
+    if (step.start_pos == 0) {
+        reset();
+    }
+    Shape& s = shape(R);
+    const int rows = static_cast<int>(step.tokens.size());
+    s.env.rows = rows;
+    s.env.points = sink;
+    last_shape = nullptr;
+    if (sink != nullptr) {
+        sink->step_begin(step);
+    }
+    if (engram != nullptr) {
+        engram->begin(step);
+    }
+    moe.begin(step);
+
+    s.host_tables = compute_step_tables(layers, step.start_pos, rows, R);
+    s.tables.write(s.host_tables);
+    write_e0(s, step.tokens);
+    s.env.point("embed", -1, s.buffers.embed_rows);
+
+    const int k = args.n_activated_experts;
+    const auto picks = std::span<const std::int32_t>(s.picks).first(static_cast<std::size_t>(rows) * k);
+    const auto weights_ = std::span<const float>(s.weights).first(picks.size());
+    const auto x_host = [&s, rows, dim = static_cast<std::size_t>(args.dim)] {
+        const std::size_t n = rows * dim;
+        if (!s.x_host_ready) {
+            // x is bf16 widened to fp32, so its upper 16 bits are the bf16 exactly.
+            for (std::size_t i = 0; i < static_cast<std::size_t>(rows); ++i) {
+                const float* src = &s.staging_host[i * s.staging_width];
+                for (std::size_t c = 0; c < dim; ++c) {
+                    s.x_host[(i * dim) + c] =
+                        std::bit_cast<bfloat16>(static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(src[c]) >> 16));
+                }
+            }
+            s.x_host_ready = true;
+        }
+        return std::span<const bfloat16>(s.x_host).first(n);
+    };
+    for (int layer = 0; layer < args.n_layers; ++layer) {
+        if (engram_layer(layer)) {
+            engram->upload(step, layer);
+        }
+        segment_a(s, layer);
+        read_staging(s, rows);
+        s.router->pick(
+            layer,
+            std::span<const float>(s.staging_host).first(rows * s.staging_width),
+            rows,
+            std::span(s.picks).first(picks.size()),
+            std::span(s.weights).first(picks.size()));
+        const MoeInput in{
+            .step = step, .layer = layer, .rows = rows, .k = k, .picks = picks, .weights = weights_, .x_host = x_host};
+        moe.route(in);
+        segment_b(s, layer);
+        moe.cold(in);
+    }
+    segment_h(s);
+    if (engram != nullptr) {
+        engram->end(step);
+    }
+    moe.end(step);
+    if (sink != nullptr) {
+        sink->step_end();
+    }
+    position = step.start_pos + rows;
+    last_tokens.assign(step.tokens.begin(), step.tokens.end());
+    last_step = Step{.mode = step.mode, .tokens = last_tokens, .start_pos = step.start_pos, .logits = step.logits};
+    last_shape = &s;
+}
+
+}  // namespace detail
+
+LayerStack::LayerStack(std::unique_ptr<detail::Runtime> runtime) : runtime_(std::move(runtime)) {}
+LayerStack::~LayerStack() = default;
+
+std::unique_ptr<LayerStack> LayerStack::open(
+    ttnn::MeshDevice& device, const ModelDir& model_dir, const Config& config, MoeHook& moe, EngramHook* engram) {
+    return testing::open(device, model_dir, config, moe, engram, testing::OpenOptions{});
+}
+
+void LayerStack::run(const Step& step) { runtime_->run(step); }
+
+std::span<const float> LayerStack::logits() {
+    tt::tt_metal::distributed::Finish(runtime_->device.mesh_command_queue(0));
+    if (runtime_->last_shape == nullptr) {
+        return {};
+    }
+    return runtime_->last_shape->head->logits(runtime_->last_step);
+}
+
+int32_t LayerStack::sample(const Sampling& sampling) {
+    if (runtime_->last_shape == nullptr) {
+        throw std::logic_error("LayerStack::sample: no step has run");
+    }
+    tt::tt_metal::distributed::Finish(runtime_->device.mesh_command_queue(0));
+    return runtime_->last_shape->head->sample(sampling, runtime_->position);
+}
+
+void LayerStack::reset() { runtime_->reset(); }
+
+int64_t LayerStack::position() const { return runtime_->position; }
+
+ttnn::MeshDevice& LayerStack::device() { return runtime_->device; }
+
+namespace testing {
+
+using detail::Access;
+
+void check_open(const Config& config, const ModelArgs& args) {
+    if (config.chunk_tokens < kDecodeRows || config.chunk_tokens % kDecodeRows != 0) {
+        throw std::invalid_argument(
+            "LayerStack: chunk_tokens " + std::to_string(config.chunk_tokens) +
+            " is not a multiple of 32 of at least 32");
+    }
+    if (config.context_length < 1 || config.context_length > kMaxContext) {
+        throw std::invalid_argument(
+            "LayerStack: context_length " + std::to_string(config.context_length) + " is outside [1, 131072]");
+    }
+    if (args.n_layers != 40 || args.dim != 5120) {
+        throw std::invalid_argument(
+            "LayerStack: the model has " + std::to_string(args.n_layers) + " layers of dim " +
+            std::to_string(args.dim) + ", not 40 of 5120");
+    }
+}
+
+std::unique_ptr<LayerStack> open(
+    ttnn::MeshDevice& device,
+    const ModelDir& model_dir,
+    const Config& config,
+    MoeHook& moe,
+    EngramHook* engram,
+    const OpenOptions& options) {
+    return Access::make(std::make_unique<detail::Runtime>(device, model_dir, config, moe, engram, options));
+}
+
+Buffers& buffers(LayerStack& stack, int R) { return Access::runtime(stack).shape(R).buffers; }
+
+const LayerTable& layer_table(const LayerStack& stack) { return Access::runtime(stack).layers; }
+
+KvState& kv_state(LayerStack& stack) { return Access::runtime(stack).kv.front(); }
+
+const MemoryReport& memory_report(const LayerStack& stack) { return Access::runtime(stack).report; }
+
+void set_point_sink(LayerStack& stack, PointSink* sink) { Access::runtime(stack).sink = sink; }
+
+const Weights& weights(const LayerStack& stack) { return *Access::runtime(stack).weights; }
+
+}  // namespace testing
+
+}  // namespace ttiom::dense

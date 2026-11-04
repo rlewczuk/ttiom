@@ -47,6 +47,9 @@ ModelArgs ModelArgs::parse(std::string_view json) {
         .kv_source_layers = get<std::vector<int>>(config, "kv_source_layers"),
         .index_source_layers = get<std::vector<int>>(config, "index_source_layers"),
         .candidate_source_layer = get<int>(config, "candidate_source_layer"),
+        .n_activated_experts = get<int>(config, "n_activated_experts"),
+        .route_scale = get<double>(config, "route_scale"),
+        .engram_layer_ids = get<std::vector<int>>(config, "engram_layer_ids"),
     };
     if (args.n_layers < 1 || args.compress_ratios.size() < static_cast<std::size_t>(args.n_layers)) {
         throw std::invalid_argument("model config: compress_ratios has fewer than n_layers entries");

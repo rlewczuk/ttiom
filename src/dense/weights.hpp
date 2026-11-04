@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstddef>
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <ttnn/device.hpp>
+#include <ttnn/tensor/tensor.hpp>
+
+#include "ttiom/loader/device_pack.hpp"
+
+namespace ttiom::dense {
+
+// A DRAM-interleaved TILE tensor of the Pack's dtype and logical shape [R, C] ([B, R, C] when B > 1), its
+// payload written as raw pages (the Pack's tile order is the device page order, docs/formats.md § Layout).
+// Throws std::invalid_argument for a row-major tensor or one whose device buffer differs from its payload.
+ttnn::Tensor upload_pack_tensor(ttnn::MeshDevice&, const DevicePack&, const PackTensor&);
+
+// Dense device tensors by checkpoint name: every Pack tensor layers.L.* but ffn.experts.* and engram.*, plus
+// head.weight and norm.weight.
+class Weights {
+public:
+    // layers: only these layers' tensors (default all); top: head and norm.
+    Weights(ttnn::MeshDevice&, const DevicePack&, const std::optional<std::vector<int>>& layers, bool top);
+
+    const ttnn::Tensor& at(int layer, std::string_view name) const;  // "attn.wq_a.weight"; std::out_of_range if absent
+    const ttnn::Tensor& top(std::string_view name) const;            // "head.weight", "norm.weight"
+    std::size_t size() const { return tensors_.size(); }
+
+    // The Pack names open uploads by default; the layer of a layers.L.* name, -1 for head and norm.
+    static std::optional<int> uploaded_layer(std::string_view name);
+
+private:
+    const ttnn::Tensor& find(const std::string& name) const;
+    std::map<std::string, ttnn::Tensor, std::less<>> tensors_;
+};
+
+}  // namespace ttiom::dense

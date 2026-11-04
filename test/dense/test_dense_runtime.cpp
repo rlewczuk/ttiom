@@ -1,0 +1,692 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// RUNTIME on the device, on the real Model Directory, with identity stages: the uploads, the memory report,
+// the hook contract, padding, rejected steps and reset, the point sink and no allocation inside a step.
+// Expected values come from the Pack (bytes, checksums, sizes), docs/architecture.md § 4.2 and the Spec's
+// call order, never from the code under test. The cases share one LayerStack (context 4,096, chunk 2,048,
+// the weights of layers 0, 2, 20 and 24, head and norm); the last case replaces it with a 131,072 one.
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/buffer_types.hpp>
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh_device.hpp>
+#include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/tensor/tensor.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
+#include <ttnn/types.hpp>
+
+#include "dense/kv_write.hpp"
+#include "dense/memory_report.hpp"
+#include "dense/step_tables.hpp"
+#include "dense/testing.hpp"
+#include "dense/weights.hpp"
+#include "device_fixture.hpp"
+#include "test_paths.hpp"
+#include "ttiom/dense/layer_stack.hpp"
+#include "ttiom/loader/device_pack.hpp"
+#include "ttiom/loader/io.hpp"
+#include "ttiom/loader/model_dir.hpp"
+
+using ttiom::DevicePack;
+using ttiom::ModelDir;
+using ttiom::PackTensor;
+using ttiom::dense::Config;
+using ttiom::dense::Context;
+using ttiom::dense::EngramHook;
+using ttiom::dense::LayerStack;
+using ttiom::dense::Logits;
+using ttiom::dense::Mode;
+using ttiom::dense::MoeDeviceInput;
+using ttiom::dense::MoeHook;
+using ttiom::dense::MoeInput;
+using ttiom::dense::PointMap;
+using ttiom::dense::PointSink;
+using ttiom::dense::Step;
+using ttiom::test::dense::device;
+namespace testing = ttiom::dense::testing;
+
+namespace {
+
+constexpr int kLayers = 40;
+constexpr int kDim = 5120;
+constexpr int kVocab = 129'280;
+constexpr std::uint32_t kStreamsWidth = 4 * kDim;
+const std::vector<int> kWeightLayers{0, 2, 20, 24};
+const std::set<int> kEngramLayers{1, 14};  // the config's engram_layer_ids
+
+// $TTIOM_MODEL_DIR, opened once, or exit 77 (ctest's skip) while it holds no manifest.json.
+const ModelDir& model_dir() {
+    static const ModelDir dir = [] {
+        const auto path = ttiom::test::require_path("TTIOM_MODEL_DIR");
+        if (!std::filesystem::exists(path / "manifest.json")) {
+            std::cerr << "skipped: no " << (path / "manifest.json").string()
+                      << "; the Model Directory is built by 002-ENGINE/CONVERT\n";
+            std::exit(77);
+        }
+        return ModelDir::open(path);
+    }();
+    return dir;
+}
+
+const DevicePack& pack() { return model_dir().device_pack(); }
+
+const PackTensor& pack_tensor(const std::string& name) {
+    const PackTensor* t = pack().find(name);
+    REQUIRE_MESSAGE(t != nullptr, name);
+    return *t;
+}
+
+// The device buffer's pages, read back raw.
+std::vector<std::byte> raw(const ttnn::Tensor& t) {
+    std::vector<std::byte> bytes(t.tensor_spec().compute_packed_buffer_size_bytes());
+    ttnn::copy_to_host(t.device()->mesh_command_queue(0), t, bytes.data());
+    return bytes;
+}
+
+// The logical shape a stored {B, R, C} uploads as: [R, C], or [B, R, C] when B > 1 (spec § Open).
+ttnn::Shape stored_shape(const PackTensor& t) {
+    return t.shape[0] == 1 ? ttnn::Shape({t.shape[1], t.shape[2]}) : ttnn::Shape({t.shape[0], t.shape[1], t.shape[2]});
+}
+
+void check_upload(const PackTensor& t, const ttnn::Tensor& d) {
+    CAPTURE(t.name);
+    CHECK(d.dtype() == ttiom::to_data_type(t.format));
+    CHECK(d.layout() == ttnn::Layout::TILE);
+    CHECK(d.logical_shape() == stored_shape(t));
+    CHECK(d.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM);
+    CHECK(d.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED);
+    CHECK(pack().verify(t, raw(d)));
+}
+
+// The Pack tensors open uploads (spec § Open): layers.L.* but ffn.experts.* and engram.*, plus head and norm.
+// `layers` empty: every layer.
+bool uploaded(const std::string& name, const std::vector<int>& layers) {
+    if (name == "head.weight" || name == "norm.weight") {
+        return true;
+    }
+    if (!name.starts_with("layers.") || name.find(".ffn.experts.") != std::string::npos ||
+        name.find(".engram.") != std::string::npos) {
+        return false;
+    }
+    if (layers.empty()) {
+        return true;
+    }
+    return std::any_of(
+        layers.begin(), layers.end(), [&](int L) { return name.starts_with("layers." + std::to_string(L) + "."); });
+}
+
+// The step's rows of embed.weight, read from the Pack by offset: rows × 5120 bf16.
+std::vector<std::byte> embedding_rows(std::span<const std::int32_t> tokens) {
+    const PackTensor& embed = model_dir().embedding();
+    const std::size_t row = std::size_t{kDim} * 2;
+    std::vector<std::byte> out(tokens.size() * row);
+    ttiom::io::AlignedBuffer buf;
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const auto bytes =
+            pack().read({.file = embed.bytes.file, .offset = embed.bytes.offset + (tokens[i] * row), .size = row}, buf);
+        std::memcpy(out.data() + (i * row), bytes.data(), row);
+    }
+    return out;
+}
+
+std::vector<std::int32_t> tokens(int rows, std::uint32_t seed) {
+    std::vector<std::int32_t> t(rows);
+    std::uint32_t s = seed;
+    for (auto& v : t) {
+        s = (s * 1'664'525U) + 1'013'904'223U;
+        v = static_cast<std::int32_t>(s % kVocab);
+    }
+    return t;
+}
+
+void check_role(const ttnn::Tensor& t, int R, std::uint32_t width, ttnn::DataType dtype, ttnn::Layout layout) {
+    CHECK(t.logical_shape() == ttnn::Shape({1, 1, static_cast<std::uint32_t>(R), width}));
+    CHECK(t.dtype() == dtype);
+    CHECK(t.layout() == layout);
+}
+
+// Both hooks write into one call list, so the order across them shows.
+struct Recorder {
+    std::vector<std::string> calls;
+    // What the next step's hook calls must see.
+    int R = 0, rows = 0;
+    std::vector<std::byte> x;  // the bf16 rows x_host() must equal; empty: all zeros
+    void add(const std::string& name, int layer = -1) {
+        calls.push_back(layer < 0 ? name : name + " " + std::to_string(layer));
+    }
+};
+
+class RecordingMoeHook : public MoeHook {
+public:
+    explicit RecordingMoeHook(Recorder& r) : r_(r) {}
+
+    void prepare(const Context&) override { r_.add("moe.prepare"); }
+    void begin(const Step&) override { r_.add("moe.begin"); }
+    void end(const Step&) override { r_.add("moe.end"); }
+
+    void route(const MoeInput& in) override {
+        r_.add("moe.route", in.layer);
+        CAPTURE(in.layer);
+        CHECK(in.rows == r_.rows);
+        CHECK(in.step.tokens.size() == static_cast<std::size_t>(r_.rows));
+        CHECK(in.k == 6);
+        REQUIRE(in.picks.size() == static_cast<std::size_t>(in.rows) * 6);
+        REQUIRE(in.weights.size() == in.picks.size());
+        bool picks = true, weights = true;
+        for (std::size_t i = 0; i < in.picks.size(); ++i) {
+            picks = picks && in.picks[i] == static_cast<std::int32_t>(i % 6);
+            weights = weights && in.weights[i] == 0.25f;
+        }
+        CHECK(picks);
+        CHECK(weights);
+        check_x(in);
+    }
+
+    void hot(const MoeDeviceInput& in) override {
+        r_.add("moe.hot", in.layer);
+        check_role(in.x_fp8, r_.R, kDim, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
+    }
+
+    void cold(const MoeInput& in) override {
+        r_.add("moe.cold", in.layer);
+        check_x(in);
+    }
+
+    void combine(const MoeDeviceInput& in, ttnn::Tensor& out) override {
+        r_.add("moe.combine", in.layer);
+        check_role(in.x_fp8, r_.R, kDim, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
+        check_role(out, r_.R, kDim, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
+    }
+
+private:
+    void check_x(const MoeInput& in) {
+        const auto x = in.x_host();
+        REQUIRE(x.size() == static_cast<std::size_t>(in.rows) * kDim);
+        const auto* bytes = reinterpret_cast<const std::byte*>(x.data());
+        if (r_.x.empty()) {
+            CHECK(std::all_of(bytes, bytes + x.size_bytes(), [](std::byte b) { return b == std::byte{0}; }));
+        } else {
+            REQUIRE(r_.x.size() == x.size_bytes());
+            CHECK(std::memcmp(bytes, r_.x.data(), x.size_bytes()) == 0);
+        }
+    }
+
+    Recorder& r_;
+};
+
+constexpr std::size_t kEngramPrepareBytes = std::size_t{4} << 20;
+
+class RecordingEngramHook : public EngramHook {
+public:
+    explicit RecordingEngramHook(Recorder& r) : r_(r) {}
+
+    void prepare(const Context& ctx) override {
+        r_.add("engram.prepare");
+        context = std::make_unique<Context>(ctx);
+        allocated_at_prepare = ttiom::dense::allocated_bytes(ctx.device);
+        buffer = ttnn::zeros(  // 1,024 × 1,024 fp32: 4 MiB
+            ttnn::Shape({1024, 1024}),
+            ttnn::DataType::FLOAT32,
+            ttnn::Layout::TILE,
+            std::ref(ctx.device),
+            tt::tt_metal::MemoryConfig{});
+    }
+    void begin(const Step&) override { r_.add("engram.begin"); }
+    void end(const Step&) override { r_.add("engram.end"); }
+    void upload(const Step&, int layer) override { r_.add("engram.upload", layer); }
+    void add(int layer, ttnn::Tensor& streams) override {
+        r_.add("engram.add", layer);
+        check_role(streams, r_.R, kStreamsWidth, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
+    }
+
+    std::unique_ptr<Context> context;
+    std::size_t allocated_at_prepare = 0;
+    ttnn::Tensor buffer;
+
+private:
+    Recorder& r_;
+};
+
+// The calls spec § Run makes for one step.
+std::vector<std::string> expected_calls(bool engram) {
+    std::vector<std::string> c;
+    const auto add = [&](const std::string& name, int layer = -1) {
+        c.push_back(layer < 0 ? name : name + " " + std::to_string(layer));
+    };
+    if (engram) {
+        add("engram.begin");
+    }
+    add("moe.begin");
+    for (int L = 0; L < kLayers; ++L) {
+        const bool at_engram = engram && kEngramLayers.contains(L);
+        if (at_engram) {
+            add("engram.upload", L);
+        }
+        if (L > 0) {
+            add("moe.combine", L - 1);
+        }
+        if (at_engram) {
+            add("engram.add", L);
+        }
+        add("moe.route", L);
+        add("moe.hot", L);
+        add("moe.cold", L);
+    }
+    add("moe.combine", kLayers - 1);
+    if (engram) {
+        add("engram.end");
+    }
+    add("moe.end");
+    return c;
+}
+
+// The shared stack, its hooks and the memory report open printed.
+struct Shared {
+    Recorder recorder;
+    RecordingMoeHook moe{recorder};
+    RecordingEngramHook engram{recorder};
+    std::string open_log;
+    std::size_t allocated_after_open = 0;
+    std::unique_ptr<LayerStack> stack;
+};
+
+std::unique_ptr<Shared> shared_state;
+
+Shared& shared() {
+    if (!shared_state) {
+        const DevicePack& p = pack();  // opens the Model Directory (or skips) before the device
+        (void)p;
+        auto s = std::make_unique<Shared>();
+        std::ostringstream log;
+        std::streambuf* old = std::clog.rdbuf(log.rdbuf());
+        try {
+            s->stack = testing::open(
+                device(),
+                model_dir(),
+                Config{.context_length = 4'096, .chunk_tokens = 2'048},
+                s->moe,
+                &s->engram,
+                testing::OpenOptions{.weight_layers = kWeightLayers, .top_weights = true});
+        } catch (...) {
+            std::clog.rdbuf(old);
+            throw;
+        }
+        std::clog.rdbuf(old);
+        s->open_log = log.str();
+        std::clog << s->open_log;
+        s->allocated_after_open = ttiom::dense::allocated_bytes(device());
+        shared_state = std::move(s);
+    }
+    return *shared_state;
+}
+
+// Frees the shared stack before the device fixture (priority 1) closes the device.
+struct FreeStackAtRunEnd : doctest::IReporter {
+    explicit FreeStackAtRunEnd(const doctest::ContextOptions&) {}
+    void report_query(const doctest::QueryData&) override {}
+    void test_run_start() override {}
+    void test_run_end(const doctest::TestRunStats&) override { shared_state.reset(); }
+    void test_case_start(const doctest::TestCaseData&) override {}
+    void test_case_reenter(const doctest::TestCaseData&) override {}
+    void test_case_end(const doctest::CurrentTestCaseStats&) override {}
+    void test_case_exception(const doctest::TestCaseException&) override {}
+    void subcase_start(const doctest::SubcaseSignature&) override {}
+    void subcase_end() override {}
+    void log_assert(const doctest::AssertData&) override {}
+    void log_message(const doctest::MessageData&) override {}
+    void test_case_skipped(const doctest::TestCaseData&) override {}
+};
+
+DOCTEST_REGISTER_LISTENER("ttiom_free_layer_stack", 0, FreeStackAtRunEnd);
+
+// Runs one step of `rows` tokens on the shared stack, the hooks checking R, the rows and x_host().
+void run_step(Shared& s, Mode mode, int rows, std::int64_t start_pos, Logits logits, std::uint32_t seed) {
+    const auto t = tokens(rows, seed);
+    s.recorder.R = rows <= 32 ? 32 : 2'048;
+    s.recorder.rows = rows;
+    s.recorder.x = embedding_rows(t);
+    s.stack->run(Step{.mode = mode, .tokens = t, .start_pos = start_pos, .logits = logits});
+    CHECK(s.stack->position() == start_pos + rows);
+}
+
+std::size_t allocated(tt::tt_metal::BufferType type) {
+    return device().allocator()->get_statistics(type).total_allocated_bytes;
+}
+
+// The first row and the zero rows [zero_from, R) of a shape's embed_rows.
+void check_embed_rows(Shared& s, int R, std::span<const std::int32_t> first, int zero_from) {
+    const auto bytes = raw(testing::buffers(*s.stack, R).embed_rows);
+    const std::size_t row = std::size_t{kDim} * 2;
+    REQUIRE(bytes.size() == R * row);
+    const auto expected = embedding_rows(first);
+    CHECK(std::memcmp(bytes.data(), expected.data(), expected.size()) == 0);
+    CHECK(std::all_of(bytes.begin() + static_cast<std::ptrdiff_t>(zero_from * row), bytes.end(), [](std::byte b) {
+        return b == std::byte{0};
+    }));
+}
+
+}  // namespace
+
+TEST_CASE("upload_pack_tensor writes the payload's pages unchanged: bf16 2-D, wo_a 3-D, a [1, n] fp32 row") {
+    for (const char* name : {"layers.0.attn.wq_a.weight", "layers.0.attn.wo_a.weight", "layers.0.hc_attn_scale"}) {
+        const PackTensor& t = pack_tensor(name);
+        check_upload(t, ttiom::dense::upload_pack_tensor(device(), pack(), t));
+    }
+}
+
+TEST_CASE("open refuses a Config DENSE does not run") {
+    Recorder recorder;
+    RecordingMoeHook moe(recorder);
+    for (const Config& c : {Config{.context_length = 4'096, .chunk_tokens = 48}, Config{.context_length = 0}}) {
+        CHECK_THROWS_AS(
+            testing::open(device(), model_dir(), c, moe, nullptr, testing::OpenOptions{}), std::invalid_argument);
+    }
+}
+
+// About 4 s, the shared open included (6.7 s with a cold page cache): reads back every uploaded page (2.7 GB);
+// the smallest set covering every tensor class.
+TEST_CASE("open uploads exactly the dense tensors of the chosen layers, pages unchanged") {
+    Shared& s = shared();
+    const auto& weights = testing::weights(*s.stack);
+    std::size_t expected = 0;
+    for (const PackTensor& t : pack().tensors()) {
+        if (!uploaded(t.name, kWeightLayers)) {
+            continue;
+        }
+        ++expected;
+        const bool top = !t.name.starts_with("layers.");
+        if (top) {
+            check_upload(t, weights.top(t.name));
+        } else {
+            const auto dot = t.name.find('.', 7);
+            check_upload(t, weights.at(std::stoi(t.name.substr(7, dot - 7)), t.name.substr(dot + 1)));
+        }
+    }
+    CHECK(weights.size() == expected);
+    CHECK_THROWS_AS(weights.at(1, "attn.wq_a.weight"), std::out_of_range);
+
+    // Context::upload, saved by the Engram hook, after open.
+    REQUIRE(s.engram.context != nullptr);
+    const PackTensor& q = pack_tensor("layers.1.engram.q_weight");
+    check_upload(q, s.engram.context->upload(q.name));
+    CHECK_THROWS_AS(s.engram.context->upload("layers.1.no_such_tensor"), std::out_of_range);
+}
+
+TEST_CASE("The memory report at open: every class, weights, the default uploads' bound, the hook lines") {
+    Shared& s = shared();
+    const auto& report = testing::memory_report(*s.stack);
+    for (const char* line : {"weights", "kv", "activations", "hook engram", "hook moe", "trace_region", "free_dram"}) {
+        CAPTURE(line);
+        CHECK(s.open_log.find(std::string("dense memory: ") + line + " ") != std::string::npos);
+    }
+    std::size_t chosen = 0, all = 0;
+    for (const PackTensor& t : pack().tensors()) {
+        chosen += uploaded(t.name, kWeightLayers) ? t.bytes.size : 0;
+        all += uploaded(t.name, {}) ? t.bytes.size : 0;
+    }
+    CHECK(std::abs(static_cast<double>(report.weights) - static_cast<double>(chosen)) <= chosen * 0.001);
+    CHECK(all <= std::size_t{14'809'202'688});  // docs/architecture.md § 4.2's dense weights + tile padding
+    REQUIRE(report.hooks.size() == 2);
+    CHECK(report.hooks[0].first == "engram");
+    CHECK(report.hooks[1].first == "moe");
+    const auto engram = static_cast<std::int64_t>(report.hooks[0].second);
+    CHECK(std::abs(engram - static_cast<std::int64_t>(kEngramPrepareBytes)) <= 64 * 1024);
+    CHECK(report.trace_region == ttiom::dense::DeviceConfig{}.trace_region_bytes);
+    CHECK(report.free_dram > 0);
+
+    // The hooks' prepare ran once each, Engram first, after every DENSE allocation.
+    std::vector<std::string> prepares;
+    std::copy_if(s.recorder.calls.begin(), s.recorder.calls.end(), std::back_inserter(prepares), [](const auto& c) {
+        return c.ends_with(".prepare");
+    });
+    CHECK(prepares == std::vector<std::string>{"engram.prepare", "moe.prepare"});
+    CHECK(s.allocated_after_open - s.engram.allocated_at_prepare == report.hooks[0].second + report.hooks[1].second);
+}
+
+TEST_CASE("The hook contract with identity stages: call order and data over six steps") {
+    Shared& s = shared();
+    struct Planned {
+        Mode mode;
+        int rows;
+        bool restart;
+        Logits logits;
+    };
+    const std::vector<Planned> steps{
+        {Mode::Decode, 1, true, Logits::Last},
+        {Mode::Score, 16, false, Logits::All},
+        {Mode::Prefill, 20, false, Logits::Last},
+        {Mode::Prefill, 2'048, true, Logits::Last},
+        {Mode::Prefill, 1'000, false, Logits::Last},
+        {Mode::Decode, 1, false, Logits::Last},
+    };
+    const auto expected = expected_calls(true);
+    for (std::size_t i = 0; i < steps.size(); ++i) {
+        CAPTURE(i);
+        const Planned& p = steps[i];
+        s.recorder.calls.clear();
+        run_step(s, p.mode, p.rows, p.restart ? 0 : s.stack->position(), p.logits, 100 + i);
+        CHECK(s.recorder.calls == expected);
+        if (i == 4) {  // the 1,000-row chunk leaves rows 1,000-2,047 of the chunk shape zero
+            check_embed_rows(s, 2'048, tokens(1'000, 100 + i), 1'000);
+        }
+    }
+}
+
+TEST_CASE("Padding rows of embed_rows read back zero; logits() as Step::logits asked") {
+    Shared& s = shared();
+    run_step(s, Mode::Score, 16, 0, Logits::All, 200);
+    auto logits = s.stack->logits();
+    CHECK(logits.size() == std::size_t{16} * kVocab);
+    CHECK(std::all_of(logits.begin(), logits.end(), [](float v) { return v == 0.0f; }));
+
+    run_step(s, Mode::Decode, 1, s.stack->position(), Logits::Last, 201);
+    check_embed_rows(s, 32, tokens(1, 201), 1);
+    logits = s.stack->logits();
+    CHECK(logits.size() == std::size_t{kVocab});
+    CHECK(std::all_of(logits.begin(), logits.end(), [](float v) { return v == 0.0f; }));
+    CHECK(s.stack->sample(ttiom::dense::Sampling{}) == 0);
+
+    run_step(s, Mode::Decode, 1, s.stack->position(), Logits::None, 202);
+    CHECK(s.stack->logits().empty());
+}
+
+TEST_CASE("A rejected step makes no hook call; start_pos 0 resets the compressor state and position()") {
+    Shared& s = shared();
+    run_step(s, Mode::Prefill, 20, 0, Logits::Last, 300);
+    s.recorder.calls.clear();
+    const auto t = tokens(2, 301);
+    for (const Step& bad : {
+             Step{.mode = Mode::Decode, .tokens = t, .start_pos = 20, .logits = Logits::Last},  // 2 decode rows
+             Step{.mode = Mode::Prefill, .tokens = t, .start_pos = 7, .logits = Logits::Last},  // neither 0 nor 20
+         }) {
+        CHECK_THROWS_AS(s.stack->run(bad), std::invalid_argument);
+        CHECK(s.recorder.calls.empty());
+        CHECK(s.stack->position() == 20);
+    }
+
+    // A pattern in layer 2's compressor state through write_compressor_state: row 0 at p = 0 targets slot 0.
+    const ttiom::dense::LayerTable& layers = testing::layer_table(*s.stack);
+    ttiom::dense::KvState& kv = testing::kv_state(*s.stack);
+    ttiom::dense::StepTables tables(device(), 32);
+    tables.write(ttiom::dense::compute_step_tables(layers, 0, 1, 32));
+    const tt::tt_metal::TensorSpec spec(
+        ttnn::Shape({1, 1, 32, 1'024}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+    const auto pattern = ttnn::Tensor::from_vector(std::vector<float>(std::size_t{32} * 1'024, 7.0f), spec, &device());
+    ttiom::dense::write_compressor_state(ttiom::dense::KvWrite{layers, kv, tables}, 2, pattern);
+    const auto written = kv.compressor_state.at(2).to_vector<float>();
+    REQUIRE(written.size() == std::size_t{2} * 1'024);
+    REQUIRE(std::all_of(written.begin(), written.begin() + 1'024, [](float v) { return v == 7.0f; }));
+
+    run_step(s, Mode::Prefill, 5, 0, Logits::Last, 302);
+    CHECK(s.stack->position() == 5);
+    for (const auto& [layer, state] : kv.compressor_state) {
+        CAPTURE(layer);
+        const auto v = state.to_vector<float>();
+        bool reset = v.size() == std::size_t{2} * 1'024;
+        for (std::size_t i = 0; reset && i < v.size(); ++i) {
+            reset = i % 1'024 < 512 ? std::bit_cast<std::uint32_t>(v[i]) == 0
+                                    : v[i] == -std::numeric_limits<float>::infinity();
+        }
+        CHECK(reset);
+    }
+}
+
+namespace {
+
+class RecordingSink : public PointSink {
+public:
+    RecordingSink(LayerStack& stack, int R, bool runs) : stack_(stack), R_(R), runs_(runs) {}
+
+    void step_begin(const Step& step) override {
+        calls.emplace_back("step_begin");
+        rows_ = static_cast<int>(step.tokens.size());
+    }
+    bool runs_layer(int /*layer*/) const override { return runs_; }
+    void at_point(std::string_view name, int layer, ttnn::Tensor& t, int rows, const PointMap* map) override {
+        calls.push_back(std::string(name) + " " + std::to_string(layer));
+        CAPTURE(calls.back());
+        CHECK(rows == rows_);
+        CHECK(map == nullptr);
+        ttiom::dense::Buffers& b = testing::buffers(stack_, R_);
+        const ttnn::Tensor* role = name == "embed" ? &b.embed_rows : name == "routed.out" ? &b.moe_out : &b.streams;
+        CHECK(&t == role);
+    }
+    void step_end() override { calls.emplace_back("step_end"); }
+
+    // spec § Run's points of one step.
+    static std::vector<std::string> expected(bool engram) {
+        std::vector<std::string> c{"step_begin", "embed -1"};
+        const auto at = [&](const char* name, int layer) {
+            c.push_back(std::string(name) + " " + std::to_string(layer));
+        };
+        for (int L = 0; L < kLayers; ++L) {
+            if (L > 0) {
+                at("routed.out", L - 1);
+                at("out", L - 1);
+            }
+            if (engram && kEngramLayers.contains(L)) {
+                at("engram.in", L);
+            }
+            at("in", L);
+        }
+        at("routed.out", kLayers - 1);
+        at("out", kLayers - 1);
+        c.emplace_back("step_end");
+        return c;
+    }
+
+    std::vector<std::string> calls;
+
+private:
+    LayerStack& stack_;
+    int R_, rows_ = 0;
+    bool runs_;
+};
+
+}  // namespace
+
+TEST_CASE("A recording PointSink gets RUNTIME's points of a Score Window, with the role tensors") {
+    Shared& s = shared();
+    RecordingSink sink(*s.stack, 32, true);
+    testing::set_point_sink(*s.stack, &sink);
+    run_step(s, Mode::Score, 16, 0, Logits::Last, 400);
+    testing::set_point_sink(*s.stack, nullptr);
+    CHECK(sink.calls == RecordingSink::expected(true));
+}
+
+TEST_CASE("No allocation inside a step: DRAM and L1 totals around Decode, a Score Window and a 2,048-row chunk") {
+    Shared& s = shared();
+    using tt::tt_metal::BufferType;
+    // Warm-up of each mode, then the measured steps.
+    run_step(s, Mode::Prefill, 2'048, 0, Logits::Last, 500);
+    run_step(s, Mode::Score, 16, s.stack->position(), Logits::All, 501);
+    run_step(s, Mode::Decode, 1, s.stack->position(), Logits::Last, 502);
+    struct Planned {
+        Mode mode;
+        int rows;
+        bool restart;
+        Logits logits;
+    };
+    for (const Planned& p : {
+             Planned{Mode::Decode, 1, false, Logits::Last},
+             Planned{Mode::Score, 16, false, Logits::All},
+             Planned{Mode::Prefill, 2'048, true, Logits::Last},
+         }) {
+        CAPTURE(static_cast<int>(p.mode));
+        const std::size_t dram = allocated(BufferType::DRAM), l1 = allocated(BufferType::L1);
+        run_step(s, p.mode, p.rows, p.restart ? 0 : s.stack->position(), p.logits, 510);
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+        CHECK(allocated(BufferType::DRAM) == dram);
+        CHECK(allocated(BufferType::L1) == l1);
+    }
+}
+
+// The last case: it replaces the shared stack.
+TEST_CASE(
+    "Open at 131,072 with no weights and no Engram hook: KV and activation bounds, a first step skipping "
+    "every layer") {
+    Shared& s = shared();
+    s.stack.reset();
+    Recorder recorder;
+    RecordingMoeHook moe(recorder);
+    std::ostringstream log;
+    std::streambuf* old = std::clog.rdbuf(log.rdbuf());
+    std::unique_ptr<LayerStack> stack;
+    try {
+        stack = testing::open(
+            device(),
+            model_dir(),
+            Config{.context_length = 131'072, .chunk_tokens = 2'048},
+            moe,
+            nullptr,
+            testing::OpenOptions{.weight_layers = std::vector<int>{}, .top_weights = false});
+    } catch (...) {
+        std::clog.rdbuf(old);
+        throw;
+    }
+    std::clog.rdbuf(old);
+    std::clog << log.str();
+    const auto& report = testing::memory_report(*stack);
+    CHECK(report.weights == 0);
+    CHECK(testing::weights(*stack).size() == 0);
+    // docs/architecture.md § 4.2: the KV cache line, and the two activation lines.
+    CHECK(std::abs(static_cast<std::int64_t>(report.kv) - std::int64_t{508'583'936}) <= std::int64_t{1} << 20);
+    CHECK(report.activations <= std::size_t{2'206'368'768} + 49'978'368);
+
+    RecordingSink sink(*stack, 32, false);
+    testing::set_point_sink(*stack, &sink);
+    const auto t = tokens(1, 600);
+    recorder.R = 32;
+    recorder.rows = 1;
+    recorder.x.clear();  // no layer ran: x_host() is all zeros
+    stack->run(Step{.mode = Mode::Decode, .tokens = t, .start_pos = 0, .logits = Logits::Last});
+    CHECK(recorder.calls == [] {
+        auto c = expected_calls(false);
+        c.insert(c.begin(), "moe.prepare");
+        return c;
+    }());
+    CHECK(sink.calls == RecordingSink::expected(false));
+    stack.reset();
+}

@@ -19,8 +19,10 @@ ttiom_add_test(NAME rounding_device COMMAND test_rounding --test-case-exclude=*c
 # TIMEOUT 120 (it takes ~10 s): the long default of 3600 s would let a hang hold the device for an hour.
 ttiom_add_test(NAME rounding_long COMMAND test_rounding --test-case=*s2?all*
                LABEL long TIMEOUT 120 LOCKS device NEEDS TTIOM_DATA_DIR)
+# scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^rounding_model$'
+# TIMEOUT 540 (it takes ~70-125 s): + 30 s kill grace + 300 s reset keeps a hang's device hold under 15 min.
 ttiom_add_test(NAME rounding_model COMMAND test_rounding --test-case=*cs1*
-               LABEL model TIMEOUT 600 LOCKS device NEEDS TTIOM_DATA_DIR)
+               LABEL model TIMEOUT 540 LOCKS device NEEDS TTIOM_DATA_DIR)
 
 add_executable(test_ops_row_write
         test_row_write.cpp

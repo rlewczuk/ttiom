@@ -50,6 +50,7 @@ else()
   message(STATUS "uv not found: pytest_host, pytest_device and pytest_model are not registered")
 endif()
 
+add_subdirectory(convert)
 add_subdirectory(host)
 add_subdirectory(loader)
 add_subdirectory(placement)

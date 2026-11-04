@@ -138,9 +138,10 @@ TEST_SUITE("ffn") {
         ffn.run(3, batch.x, batch.n_rows, {}, y);
         const std::size_t allocations = th::stop_counting_allocations();
         CHECK(allocations == 0);
-        // and the hook counts: a vector allocates
+        // and the hook counts. Direct calls, not a new-expression: no compiler may elide them
+        // (clang elides the allocation of an unused std::vector).
         th::start_counting_allocations();
-        std::vector<int> v(10);
+        ::operator delete(::operator new(sizeof(int)));
         CHECK(th::stop_counting_allocations() >= 1);
     }
 

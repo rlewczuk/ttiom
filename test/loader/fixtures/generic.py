@@ -164,8 +164,12 @@ def write(args: argparse.Namespace, record: dict) -> None:
     a32 = out / "gguf" / "generic-a32.gguf"
     a4096 = out / "gguf" / "generic-a4096.gguf"
     first_key_length = 4 + 4 + 8 + 8
-    alignment_field = gguf.GGUFReader(a4096).get_field("general.alignment")
-    alignment_value = alignment_field.offset + 8 + len(b"general.alignment") + 4
+    # The u32 value follows the key bytes and the u32 value type. Found in the bytes: a second
+    # GGUFReader parse of the 129,280-string vocab would take ~1.6 s.
+    a4096_bytes, key = a4096.read_bytes(), b"general.alignment"
+    assert a4096_bytes.count(key) == 1
+    alignment_value = a4096_bytes.find(key) + len(key) + 4
+    assert struct.unpack_from("<I", a4096_bytes, alignment_value) == (4096,)
     corrupt = {
         "bad-magic.gguf": (a32, {"patch": (0, b"GGUX")}, "magic"),
         "bad-version.gguf": (a32, {"patch": (4, struct.pack("<I", 2))}, "version"),

@@ -89,6 +89,7 @@ else()
                  "pytest_model_profile_ref and pytest_long are not registered")
 endif()
 
+add_subdirectory(cache)
 add_subdirectory(convert)
 add_subdirectory(host)
 add_subdirectory(loader)

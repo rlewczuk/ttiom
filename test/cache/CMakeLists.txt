@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# The Expert Cache's tests (002-ENGINE/CACHE). cache_fixtures writes the synthetic Device
+# Pack (4 layers x 32 experts, bfp4_b and bfp8_b matrices) with LOADER's generator.
+if(NOT UV_EXECUTABLE)
+  message(STATUS "uv not found: the cache tests are not registered")
+  return()
+endif()
+
+set(fixtures ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
+ttiom_add_test(NAME cache_fixtures
+               COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/loader/make_fixtures.py ${fixtures}
+                       --layers 4 --experts 32 --only-pack
+               LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+set_tests_properties(cache_fixtures PROPERTIES FIXTURES_SETUP cache_fixtures)
+
+add_executable(test_cache
+        cache_test.hpp
+        test_cache.cpp
+        test_cache_device.cpp
+        test_cache_model.cpp
+        test_cache_perf.cpp
+)
+
+target_link_libraries(test_cache
+    PRIVATE
+        ttiom_test_main
+        libttiom
+        ttiom_placement
+        ttiom_dense_test_support
+)
+
+# placement_test.hpp: the Usage Profile writer.
+target_include_directories(test_cache PRIVATE ${PROJECT_SOURCE_DIR}/test/placement)
+
+target_compile_definitions(test_cache
+    PRIVATE
+        TTIOM_CACHE_FIXTURES="${fixtures}"
+        TTIOM_PLACEMENT_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/scratch"
+        TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}
+)
+
+ttiom_add_test(NAME host_cache COMMAND test_cache --test-suite=host LABEL host)
+set_tests_properties(host_cache PROPERTIES FIXTURES_REQUIRED cache_fixtures)
+# The 1 ms p99 bound is checked only in a release build without sanitizers, with factor 1.
+ttiom_add_test(NAME host_cache_perf COMMAND test_cache --test-suite=perf LABEL host)
+set_tests_properties(host_cache_perf PROPERTIES FIXTURES_REQUIRED cache_fixtures)
+ttiom_add_test(NAME device_cache COMMAND test_cache --test-suite=device LABEL device)
+set_tests_properties(device_cache PROPERTIES FIXTURES_REQUIRED cache_fixtures)
+# Two processes, one after the other, each open the device once (~1 s each).
+ttiom_add_test(NAME device_cache_repeat COMMAND test_cache --test-suite=repeat LABEL device)
+set_tests_properties(device_cache_repeat PROPERTIES FIXTURES_REQUIRED cache_fixtures)
+
+# The real Device Pack ($TTIOM_MODEL_DIR); each exits 77 while it has no manifest.json. Opt-in (~12 s and
+# ~16 s, reading 14 GB and 20 GB from the SSD) and timing-sensitive, so they take both locks.
+# model_cache_promotion's bounds (2% step slowdown, 80% of the SSD's rate) held at load 3 (1.4%, 97-101%) and
+# once at load 13-17 (1.35%), failed once at load 14 (3.6%), and fail beside another job on CPU 1, where a gate
+# close waits for a preempted write call (8.8 ms per step: 13%):
+#   scripts/device-run --device --ram -- ctest --preset model -R 'cache_model|cache_promotion'
+ttiom_add_test(NAME model_cache_model_pack COMMAND test_cache --test-suite=model --test-case=model*
+               LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+ttiom_add_test(NAME model_cache_promotion COMMAND test_cache --test-suite=model --test-case=promotion*
+               LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL_DIR)

@@ -2,8 +2,8 @@
 """The synthetic Device Pack (docs/formats.md § Device Pack) for DevicePack, and its broken variants.
 
 Writes OUT/model/device-pack.gguf at the generator's shape and OUT/pack-variants/<case>.gguf at the mini
-shape, each variant one mutation of a good build. record["pack"] describes the Pack as gguf-py reads it,
-plus each variant's expected outcome.
+shape, each variant one mutation of a good build (no variants with --only-pack). record["pack"] describes
+the Pack as gguf-py reads it, plus each variant's expected outcome.
 """
 
 import argparse
@@ -249,7 +249,7 @@ def write(args: argparse.Namespace, record: dict) -> None:
         "vocab": VOCAB,
         "tensors": tensors,
         "expert_regions": expert_records,
-        "variants": write_variants(out),
+        "variants": {} if args.only_pack else write_variants(out),
     }
 
 

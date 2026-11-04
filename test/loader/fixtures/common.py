@@ -31,6 +31,9 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--experts", type=int, default=8)
     parser.add_argument("--hidden", type=int, default=512)
     parser.add_argument("--intermediate", type=int, default=256)
+    parser.add_argument(
+        "--only-pack", action="store_true", help="write only model/device-pack.gguf and record['pack'], no variants"
+    )
     args = parser.parse_args(argv)
     if args.layers < 3:
         parser.error("--layers must be at least 3 (ISTA's 4 shards)")

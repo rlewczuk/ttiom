@@ -88,6 +88,7 @@ target_link_libraries(libttiom
         nlohmann_json::nlohmann_json
 )
 
+add_subdirectory(src/cache)
 add_subdirectory(src/host)
 add_subdirectory(src/loader)
 add_subdirectory(src/placement)

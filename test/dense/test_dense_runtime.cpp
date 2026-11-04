@@ -62,6 +62,7 @@ using ttiom::dense::MoeInput;
 using ttiom::dense::PointMap;
 using ttiom::dense::PointSink;
 using ttiom::dense::Step;
+using ttiom::test::dense::before_device_close;
 using ttiom::test::dense::device;
 namespace testing = ttiom::dense::testing;
 
@@ -180,7 +181,10 @@ class RecordingMoeHook : public MoeHook {
 public:
     explicit RecordingMoeHook(Recorder& r) : r_(r) {}
 
-    void prepare(const Context&) override { r_.add("moe.prepare"); }
+    void prepare(const Context& ctx) override {
+        r_.add("moe.prepare");
+        allocated_at_prepare = ttiom::dense::allocated_bytes(ctx.device);
+    }
     void begin(const Step&) override { r_.add("moe.begin"); }
     void end(const Step&) override { r_.add("moe.end"); }
 
@@ -217,6 +221,8 @@ public:
         check_role(in.x_fp8, r_.R, kDim, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
         check_role(out, r_.R, kDim, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
     }
+
+    std::size_t allocated_at_prepare = 0;
 
 private:
     void check_x(const MoeInput& in) {
@@ -317,6 +323,7 @@ Shared& shared() {
         const DevicePack& p = pack();  // opens the Model Directory (or skips) before the device
         (void)p;
         auto s = std::make_unique<Shared>();
+        s->recorder.R = 32;  // the device phases open's trace capture calls
         std::ostringstream log;
         std::streambuf* old = std::clog.rdbuf(log.rdbuf());
         try {
@@ -332,32 +339,14 @@ Shared& shared() {
             throw;
         }
         std::clog.rdbuf(old);
+        s->allocated_after_open = ttiom::dense::allocated_bytes(device());
         s->open_log = log.str();
         std::clog << s->open_log;
-        s->allocated_after_open = ttiom::dense::allocated_bytes(device());
         shared_state = std::move(s);
+        before_device_close([] { shared_state.reset(); });  // its traces go before the device
     }
     return *shared_state;
 }
-
-// Frees the shared stack before the device fixture (priority 1) closes the device.
-struct FreeStackAtRunEnd : doctest::IReporter {
-    explicit FreeStackAtRunEnd(const doctest::ContextOptions&) {}
-    void report_query(const doctest::QueryData&) override {}
-    void test_run_start() override {}
-    void test_run_end(const doctest::TestRunStats&) override { shared_state.reset(); }
-    void test_case_start(const doctest::TestCaseData&) override {}
-    void test_case_reenter(const doctest::TestCaseData&) override {}
-    void test_case_end(const doctest::CurrentTestCaseStats&) override {}
-    void test_case_exception(const doctest::TestCaseException&) override {}
-    void subcase_start(const doctest::SubcaseSignature&) override {}
-    void subcase_end() override {}
-    void log_assert(const doctest::AssertData&) override {}
-    void log_message(const doctest::MessageData&) override {}
-    void test_case_skipped(const doctest::TestCaseData&) override {}
-};
-
-DOCTEST_REGISTER_LISTENER("ttiom_free_layer_stack", 0, FreeStackAtRunEnd);
 
 // Runs one step of `rows` tokens on the shared stack, the hooks checking R, the rows and x_host().
 void run_step(Shared& s, Mode mode, int rows, std::int64_t start_pos, Logits logits, std::uint32_t seed) {
@@ -454,13 +443,18 @@ TEST_CASE("The memory report at open: every class, weights, the default uploads'
     CHECK(report.trace_region == ttiom::dense::DeviceConfig{}.trace_region_bytes);
     CHECK(report.free_dram > 0);
 
-    // The hooks' prepare ran once each, Engram first, after every DENSE allocation.
+    // The hooks' prepare ran once each, Engram first, after every DENSE buffer; the MoE hook allocates nothing.
     std::vector<std::string> prepares;
     std::copy_if(s.recorder.calls.begin(), s.recorder.calls.end(), std::back_inserter(prepares), [](const auto& c) {
         return c.ends_with(".prepare");
     });
     CHECK(prepares == std::vector<std::string>{"engram.prepare", "moe.prepare"});
-    CHECK(s.allocated_after_open - s.engram.allocated_at_prepare == report.hooks[0].second + report.hooks[1].second);
+    CHECK(s.moe.allocated_at_prepare - s.engram.allocated_at_prepare == report.hooks[0].second);
+    CHECK(report.hooks[1].second == 0);
+    // After the MoE hook's prepare, open only captures the traces, whose warm-up compiles programs: their kernel
+    // binaries take about 144 KiB of DRAM. A role buffer allocated there ([1, 1, 32, 5120] bf16, 320 KiB) would
+    // take from what docs/architecture.md § 4.3 leaves to the MoE hook.
+    CHECK(s.allocated_after_open - s.moe.allocated_at_prepare < std::size_t{32} * 5'120 * 2);
 }
 
 TEST_CASE("The hook contract with identity stages: call order and data over six steps") {
@@ -480,6 +474,8 @@ TEST_CASE("The hook contract with identity stages: call order and data over six 
         {Mode::Decode, 1, false, Logits::Last},
     };
     const auto expected = expected_calls(true);
+    // The eager call order; TRACE checks the replayed one.
+    testing::set_replay(*s.stack, false);
     for (std::size_t i = 0; i < steps.size(); ++i) {
         CAPTURE(i);
         const Planned& p = steps[i];
@@ -490,6 +486,7 @@ TEST_CASE("The hook contract with identity stages: call order and data over six 
             check_embed_rows(s, 2'048, tokens(1'000, 100 + i), 1'000);
         }
     }
+    testing::set_replay(*s.stack, true);
 }
 
 TEST_CASE("Padding rows of embed_rows read back zero; logits() as Step::logits asked") {
@@ -650,6 +647,7 @@ TEST_CASE(
     Shared& s = shared();
     s.stack.reset();
     Recorder recorder;
+    recorder.R = 32;  // the device phases open's trace capture calls
     RecordingMoeHook moe(recorder);
     std::ostringstream log;
     std::streambuf* old = std::clog.rdbuf(log.rdbuf());
@@ -668,6 +666,9 @@ TEST_CASE(
     }
     std::clog.rdbuf(old);
     std::clog << log.str();
+    REQUIRE(!recorder.calls.empty());
+    CHECK(recorder.calls.front() == "moe.prepare");
+    recorder.calls.clear();  // the rest are the capture's device phases
     const auto& report = testing::memory_report(*stack);
     CHECK(report.weights == 0);
     CHECK(testing::weights(*stack).size() == 0);
@@ -682,11 +683,7 @@ TEST_CASE(
     recorder.rows = 1;
     recorder.x.clear();  // no layer ran: x_host() is all zeros
     stack->run(Step{.mode = Mode::Decode, .tokens = t, .start_pos = 0, .logits = Logits::Last});
-    CHECK(recorder.calls == [] {
-        auto c = expected_calls(false);
-        c.insert(c.begin(), "moe.prepare");
-        return c;
-    }());
+    CHECK(recorder.calls == expected_calls(false));
     CHECK(sink.calls == RecordingSink::expected(false));
     stack.reset();
 }

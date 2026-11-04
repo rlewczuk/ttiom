@@ -5,6 +5,8 @@
 #include <doctest/doctest.h>
 
 #include <memory>
+#include <utility>
+#include <vector>
 
 #include "ttiom/dense/device.hpp"
 
@@ -13,14 +15,22 @@ namespace ttiom::test::dense {
 namespace {
 
 std::shared_ptr<ttnn::MeshDevice> opened;
+std::vector<std::function<void()>> releases;  // before_device_close's, in registration order
 
-// Closes the device once after the run. It sits in this file so that the static library links it
-// into every binary that calls device().
+// Runs the releases, then closes the device, once after the run. It sits in this file so that the static library links
+// it into every binary that calls device().
 struct CloseDeviceAtRunEnd : doctest::IReporter {
     explicit CloseDeviceAtRunEnd(const doctest::ContextOptions&) {}
     void report_query(const doctest::QueryData&) override {}
     void test_run_start() override {}
-    void test_run_end(const doctest::TestRunStats&) override { opened.reset(); }
+    void test_run_end(const doctest::TestRunStats&) override {
+        while (!releases.empty()) {
+            const auto release = std::move(releases.back());
+            releases.pop_back();
+            release();
+        }
+        opened.reset();
+    }
     void test_case_start(const doctest::TestCaseData&) override {}
     void test_case_reenter(const doctest::TestCaseData&) override {}
     void test_case_end(const doctest::CurrentTestCaseStats&) override {}
@@ -42,5 +52,7 @@ ttnn::MeshDevice& device() {
     }
     return *opened;
 }
+
+void before_device_close(std::function<void()> release) { releases.push_back(std::move(release)); }
 
 }  // namespace ttiom::test::dense

@@ -14,6 +14,7 @@
 #include "dense/memory_report.hpp"
 #include "dense/model_args.hpp"
 #include "dense/points.hpp"
+#include "dense/trace.hpp"
 #include "dense/weights.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 
@@ -33,6 +34,8 @@ KvState& kv_state(LayerStack&);  // session 0
 const MemoryReport& memory_report(const LayerStack&);
 void set_point_sink(LayerStack&, PointSink*);  // null: no points
 const Weights& weights(const LayerStack&);
+void set_replay(LayerStack&, bool);  // on (the default): steps at R = 32 replay; off: every step runs eagerly
+const TraceStats& trace_stats(const LayerStack&);  // the captures of open
 
 // open's first check: std::invalid_argument for a Config or model DENSE does not run.
 void check_open(const Config&, const ModelArgs&);

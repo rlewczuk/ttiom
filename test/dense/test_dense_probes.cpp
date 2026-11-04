@@ -65,11 +65,20 @@ using ttiom::dense::MoeHook;
 using ttiom::dense::MoeInput;
 using ttiom::dense::PointMap;
 using ttiom::dense::Step;
-using ttiom::test::dense::device;
+using ttiom::test::dense::before_device_close;
 namespace testing = ttiom::dense::testing;
 using State = testing::State;
 
 namespace {
+
+const ModelDir& model_dir();
+
+// The fixture's device, opened only after model_dir(): its exit 77 after the device opened would crash in static
+// teardown.
+ttnn::MeshDevice& device() {
+    (void)model_dir();
+    return ttiom::test::dense::device();
+}
 
 // ---- The test's own tensors ----
 
@@ -553,29 +562,10 @@ Shared& shared() {
             &s->engram,
             testing::OpenOptions{.weight_layers = std::vector<int>{}, .top_weights = false});
         shared_state = std::move(s);
+        before_device_close([] { shared_state.reset(); });  // its traces go before the device
     }
     return *shared_state;
 }
-
-// Checks the Model Directory before the run; frees the shared stack before the device fixture (priority 1)
-// closes the device.
-struct FreeStackAtRunEnd : doctest::IReporter {
-    explicit FreeStackAtRunEnd(const doctest::ContextOptions&) {}
-    void report_query(const doctest::QueryData&) override {}
-    void test_run_start() override { (void)model_dir(); }  // the exit 77, before any case opens the device
-    void test_run_end(const doctest::TestRunStats&) override { shared_state.reset(); }
-    void test_case_start(const doctest::TestCaseData&) override {}
-    void test_case_reenter(const doctest::TestCaseData&) override {}
-    void test_case_end(const doctest::CurrentTestCaseStats&) override {}
-    void test_case_exception(const doctest::TestCaseException&) override {}
-    void subcase_start(const doctest::SubcaseSignature&) override {}
-    void subcase_end() override {}
-    void log_assert(const doctest::AssertData&) override {}
-    void log_message(const doctest::MessageData&) override {}
-    void test_case_skipped(const doctest::TestCaseData&) override {}
-};
-
-DOCTEST_REGISTER_LISTENER("ttiom_free_layer_stack", 0, FreeStackAtRunEnd);
 
 // A Score Window of 16 rows from position 0, its phase calls counted and x_host() kept per layer.
 void run_score(Shared& s, std::span<const std::int32_t> t) {

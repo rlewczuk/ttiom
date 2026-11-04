@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstddef>
+#include <functional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "ttiom/dense/layer_stack.hpp"
+
+namespace ttiom::test::dense {
+
+using Snapshot = std::vector<std::pair<std::string, std::vector<std::byte>>>;  // (name, raw bytes)
+
+// Runs steps (steps[0].start_pos == 0) twice: with testing::set_replay(stack, false), then true. After each
+// 32-row step it reads every role buffer of testing::buffers(stack, 32) and extra(); after a longer (eager in
+// both runs) step nothing; logits() of every step that asks; after the last step the KV state (kv_group,
+// index_keys, compressor_state). CHECKs byte equality, naming step, buffer and first differing element. Leaves
+// replay on. Block parts add their stages' own buffers through extra.
+void expect_replay_equals_eager(
+    ttiom::dense::LayerStack&, std::span<const ttiom::dense::Step> steps, const std::function<Snapshot()>& extra = {});
+
+// The device tensor's pages, read back raw on CQ0 (bytes as stored, TILE or ROW_MAJOR).
+std::vector<std::byte> raw_bytes(const ttnn::Tensor&);
+
+}  // namespace ttiom::test::dense

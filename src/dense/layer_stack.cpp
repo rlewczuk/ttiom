@@ -29,13 +29,13 @@
 #include "dense/stages/stage.hpp"
 #include "dense/step_tables.hpp"
 #include "dense/testing.hpp"
+#include "dense/trace.hpp"
 #include "dense/weights.hpp"
 
 namespace ttiom::dense {
 
 namespace {
 
-constexpr int kDecodeRows = 32;
 constexpr std::int64_t kMaxContext = 131'072;
 
 }  // namespace
@@ -129,6 +129,8 @@ struct Runtime {
     std::vector<std::int32_t> last_tokens;
     Step last_step{};  // tokens in last_tokens
     Shape* last_shape = nullptr;
+    bool replay_on = true;
+    Traces traces{device};  // last: its destructor releases the traces before any buffer goes
 
     Shape& shape(int R);
     bool runs(int layer) const { return sink == nullptr || sink->runs_layer(layer); }
@@ -145,6 +147,8 @@ struct Runtime {
     void segment_a(Shape&, int layer);
     void segment_b(Shape&, int layer);
     void segment_h(Shape&);
+    void segment(Shape&, SegmentId);
+    void capture();
     void ffn_post(Shape&, int layer);
 };
 
@@ -212,6 +216,19 @@ Runtime::Runtime(
     report.trace_region = trace_region_bytes(device);
     report.free_dram = free_dram_bytes(device);
     report.print(std::clog);
+    capture();
+}
+
+// docs/architecture.md § 6.3: on the 32-row shape, every row padding, embed_rows still zero from its allocation.
+void Runtime::capture() {
+    Shape& s = shape(kDecodeRows);
+    s.env.rows = 0;
+    s.env.points = nullptr;
+    s.host_tables = compute_step_tables(layers, 0, 0, kDecodeRows);
+    s.tables.write(s.host_tables);
+    traces.capture([&](SegmentId id) { segment(s, id); });
+    reset();
+    traces.stats().print_summary(std::clog);
 }
 
 Shape& Runtime::shape(int R) {
@@ -301,6 +318,14 @@ void Runtime::segment_h(Shape& s) {
     }
 }
 
+void Runtime::segment(Shape& s, SegmentId id) {
+    switch (id.kind) {
+        case SegmentId::Kind::A: segment_a(s, id.layer); break;
+        case SegmentId::Kind::B: segment_b(s, id.layer); break;
+        case SegmentId::Kind::H: segment_h(s); break;
+    }
+}
+
 void Runtime::run(const Step& step) {
     const int R = check_step(step, position, config, args.vocab_size);
     if (step.start_pos == 0) {
@@ -342,11 +367,20 @@ void Runtime::run(const Step& step) {
         }
         return std::span<const bfloat16>(s.x_host).first(n);
     };
+    // A point sink is the eager mode: its points and runs_layer are host calls inside the segments.
+    const bool replay = replays(R, replay_on, sink != nullptr);
+    const auto run_segment = [&](SegmentId id) {
+        if (replay) {
+            traces.replay(id);
+        } else {
+            segment(s, id);
+        }
+    };
     for (int layer = 0; layer < args.n_layers; ++layer) {
         if (engram_layer(layer)) {
             engram->upload(step, layer);
         }
-        segment_a(s, layer);
+        run_segment({.kind = SegmentId::Kind::A, .layer = layer});
         read_staging(s, rows);
         s.router->pick(
             layer,
@@ -357,10 +391,10 @@ void Runtime::run(const Step& step) {
         const MoeInput in{
             .step = step, .layer = layer, .rows = rows, .k = k, .picks = picks, .weights = weights_, .x_host = x_host};
         moe.route(in);
-        segment_b(s, layer);
+        run_segment({.kind = SegmentId::Kind::B, .layer = layer});
         moe.cold(in);
     }
-    segment_h(s);
+    run_segment({.kind = SegmentId::Kind::H, .layer = args.n_layers});
     if (engram != nullptr) {
         engram->end(step);
     }
@@ -422,7 +456,7 @@ void check_open(const Config& config, const ModelArgs& args) {
         throw std::invalid_argument(
             "LayerStack: context_length " + std::to_string(config.context_length) + " is outside [1, 131072]");
     }
-    if (args.n_layers != 40 || args.dim != 5120) {
+    if (args.n_layers != kLayers || args.dim != 5120) {
         throw std::invalid_argument(
             "LayerStack: the model has " + std::to_string(args.n_layers) + " layers of dim " +
             std::to_string(args.dim) + ", not 40 of 5120");
@@ -450,6 +484,10 @@ const MemoryReport& memory_report(const LayerStack& stack) { return Access::runt
 void set_point_sink(LayerStack& stack, PointSink* sink) { Access::runtime(stack).sink = sink; }
 
 const Weights& weights(const LayerStack& stack) { return *Access::runtime(stack).weights; }
+
+void set_replay(LayerStack& stack, bool on) { Access::runtime(stack).replay_on = on; }
+
+const TraceStats& trace_stats(const LayerStack& stack) { return Access::runtime(stack).traces.stats(); }
 
 }  // namespace testing
 

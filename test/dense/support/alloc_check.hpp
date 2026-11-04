@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstddef>
+#include <functional>
+
+#include <ttnn/device.hpp>
+
+namespace ttiom::test::dense {
+
+// The allocation check of docs/architecture.md § 4.3. Each helper runs step(), then waits for CQ0 (Finish), so
+// step's transients are freed before it measures.
+
+struct AllocTotals {
+    std::size_t dram, l1;  // allocator()->get_statistics(...).total_allocated_bytes
+};
+AllocTotals alloc_totals(ttnn::MeshDevice&);
+
+// CHECKs that the DRAM and L1 totals are equal around step(); prints both.
+void expect_no_allocation(ttnn::MeshDevice&, const std::function<void()>& step);
+
+struct GraphPeak {
+    int buffer_allocations;  // ttnn::graph nodes of type buffer_allocate
+    long long dram_peak_bytes, dram_allocated_bytes;
+    std::size_t l1_peak_bytes;
+};
+// step() under ttnn::graph::ScopedGraphCapture(RunMode::NORMAL): the ops run for real.
+GraphPeak graph_peak(ttnn::MeshDevice&, const std::function<void()>& step);
+
+inline constexpr std::size_t transient_reserve_bytes = std::size_t{600} << 20;  // cache.reserve_mib default
+
+// A capture is open on CQ0. Hooks call it during open too.
+bool capturing(ttnn::MeshDevice&);
+
+}  // namespace ttiom::test::dense

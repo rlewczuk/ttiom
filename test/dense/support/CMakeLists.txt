@@ -1,11 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# What DENSE's test binaries share: list_threads (threads.hpp) and the device
-# fixture (device_fixture.hpp).
+# What DENSE's test binaries share: list_threads (threads.hpp), the device
+# fixture (device_fixture.hpp), and TRACE's allocation and replay checks
+# (alloc_check.hpp, replay_check.hpp).
 
 add_library(ttiom_dense_test_support STATIC
+        alloc_check.cpp
+        alloc_check.hpp
         device_fixture.cpp
         device_fixture.hpp
+        replay_check.cpp
+        replay_check.hpp
         threads.cpp
         threads.hpp
 )

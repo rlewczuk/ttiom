@@ -15,6 +15,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(${PROJECT_SOURCE_DIR}/cmake/TtiomOptions.cmake)
 include(${PROJECT_SOURCE_DIR}/cmake/TtiomTest.cmake)
+include(${PROJECT_SOURCE_DIR}/cmake/TtiomOps.cmake)
 
 find_package(tt-nn CONFIG REQUIRED)
 if(NOT TARGET TT::Metalium OR NOT TARGET TTNN::TTNN)
@@ -55,6 +56,7 @@ add_subdirectory(src/loader)
 add_subdirectory(src/placement)
 add_subdirectory(src/tokenizer)
 add_subdirectory(src/ops/rounding)
+add_subdirectory(src/ops/row_write)
 
 add_executable(ttiom
         app/main.cpp

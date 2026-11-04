@@ -6,9 +6,10 @@
 #   scripts/fullcheck [--list] [STEP...]      (no STEP: all of them, in this order)
 #
 # Steps: static asan tsan memcheck watcher clang full. Each step builds in its own
-# directory under build-fullcheck/ (static, watcher and full use build/), runs its
-# tests through scripts/device-run and logs to build-fullcheck/<step>.log. Ends with
-# a table; exits non-zero if any step failed.
+# directory under build-fullcheck/ (static and watcher use build/), runs its
+# tests through scripts/device-run (full: each test through its own, with only its
+# own locks) and logs to build-fullcheck/<step>.log. Ends with a table; exits
+# non-zero if any step failed.
 # What each step catches and how to read it: docs/TESTING_MANUAL.md.
 
 set -uo pipefail
@@ -23,7 +24,7 @@ declare -A about=(
     [memcheck]="valgrind memcheck on the test executables except model and long (~30 min)"
     [watcher]="tests except model and long with the tt-metal watcher on (~1 min)"
     [clang]="clang-20 build with -Wall -Wextra, tests except model and long (~1 min)"
-    [full]="every test including labels model and long, device and ram locks (up to 2 h)"
+    [full]="every test including labels model and long, each with its own locks (over 2 h)"
 )
 if [ "${1:-}" = --list ]; then
     for s in "${all_steps[@]}"; do printf '%-9s %s\n' "$s" "${about[$s]}"; done
@@ -122,11 +123,15 @@ step_clang() {
     tests "$b" "$log" -LE 'model|long'
 }
 
+# No outer device-run: in a build configured with TTIOM_TEST_TAKE_LOCKS=ON, the test guard
+# runs each test that declares locks through its own, so each device or ram hold is one
+# test. Every test has its own timeout; the 3 h limit only stops a runaway. The JUnit file
+# keeps every test's output and time, the skipped ones' too.
 step_full() {
-    local log=$1
-    configure_build "$top/build" "$log" || return 2
-    run "$log" "$here/device-run" --device --ram --timeout 7200 -- \
-        ctest --test-dir "$top/build" --output-on-failure --no-tests=error
+    local log=$1 b=$out/full
+    configure_build "$b" "$log" -DTTIOM_TEST_TAKE_LOCKS=ON || return 2
+    run "$log" timeout -k 60 10800 ctest --test-dir "$b" --output-on-failure \
+        --no-tests=error --test-output-size-passed 1048576 --output-junit "$out/full.junit.xml"
 }
 
 failed=0 rows=()

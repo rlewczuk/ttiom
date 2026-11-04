@@ -64,7 +64,7 @@ Planners budget the test time a change adds (`plan.md` § Verification), verifie
 
 The slower checks below are run by hand: from time to time, before a release, after changes to concurrency or memory ownership, or when an Issue's `plan.md` recommends them under `## Manual checks`.
 
-One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are given; `scripts/fullcheck --list` lists them. Each step builds in its own directory under `build-fullcheck/` (`static`, `watcher` and `full` use `build/`) and logs to `build-fullcheck/<step>.log`. The steps with tests run them through `scripts/device-run`: the `host` tests in one job without the device lock (`--timeout 1800`), then each `device` test in a job of its own (`--device --timeout 900`), so that no job holds the device over the device-hold limit even under valgrind (`full`: one job, `--device --ram --timeout 7200`). device-run resets the device after a failed device job; its `device-run:` messages are in the step's log. The run ends with a table of step, result, time and log, and exits non-zero if any step failed.
+One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are given; `scripts/fullcheck --list` lists them. Each step builds in its own directory under `build-fullcheck/` (`static` and `watcher` use `build/`) and logs to `build-fullcheck/<step>.log`. The steps with tests run them through `scripts/device-run`: the `host` tests in one job without the device lock (`--timeout 1800`), then each `device` test in a job of its own (`--device --timeout 900`), so that no job holds the device over the device-hold limit even under valgrind. device-run resets the device after a failed device job; its `device-run:` messages are in the step's log. `full` has no outer device-run: its build is configured with `-DTTIOM_TEST_TAKE_LOCKS=ON`, and the test guard runs each test that declares locks through its own `device-run` with only those locks, the test's own timeout and a 300 s lock wait. Each device or RAM hold is then one test, a failing device test gets its own reset, and a lock busy for longer fails that test. Only that build adds the 960 s lock margin to the ctest TIMEOUTs (`cmake/TtiomTest.cmake`), so in `build/` a test with locks keeps its own limit. The run ends with a table of step, result, time and log, and exits non-zero if any step failed.
 
 | Step | Time | Catches | Recommend after |
 |---|---|---|---|
@@ -74,7 +74,7 @@ One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are gi
 | `memcheck` | ~30 min | uninitialised reads and leaks, without recompiling with sanitizers | memory ownership, when ASan is not enough |
 | `watcher` | ~1 min | device faults: bad NoC transactions, circular-buffer overflows, kernel asserts | device kernels and ops |
 | `clang` | ~1 min | warnings from a second compiler (clang-20, `-Wall -Wextra -Werror`) | any C++ change |
-| `full` | up to 2 h | every test, including label `model` (device and RAM locks) | before a release; model-path changes |
+| `full` | over 2 h (`pytest_model`: 002-ENGINE/PYTEST-MODEL-TIMEOUT) | every test, including labels `model` and `long`, each with its own locks | before a release; model-path changes; new tt-metal packages |
 
 ### Reading the results
 
@@ -84,7 +84,7 @@ One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are gi
 - **`memcheck`:** ctest runs the tests (all but `model` and `long`) with `TTIOM_TEST_WRAPPER` set to the valgrind command, in a build configured with `TTIOM_TEST_TIMEOUT_FACTOR=20`. The test guard puts the wrapper before this project's test executables only, so pytest runs without it. Each process writes `build-fullcheck/memcheck/valgrind.<pid>.log`; the step's log lists each one's `Command:` and `ERROR SUMMARY:` lines, and then the logs with errors. For uninitialised values, look at "Uninitialised value was created by".
 - **`watcher`:** search the log for `Watcher detected`; `docs/DEBUGGING.md` § Watcher explains the dumps.
 - **`clang`:** compiler errors and warnings in the log, as usual.
-- **`full`:** like the Quickcheck. `model` tests need the model files, which their own Issues set up.
+- **`full`:** like the Quickcheck. `model` tests need the model files, which their own Issues set up. `pytest_model` declares no lock, so its `ram`-marked pytests skip; its `-rs` summary lists them, and `--durations=0` the time of each pytest. `build-fullcheck/full.junit.xml` has each test's time and output, the skipped ones' `SKIP:` lines included.
 
 More on each tool: `docs/DEBUGGING.md`.
 

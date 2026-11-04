@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 #
-# The path options (README "Path options") and the test timeout factor. The path
+# The path options (README "Path options") and the test options. The path
 # options default to empty and are never read from the environment: a preset or
 # -D sets them. ttiom_add_test() passes the non-empty ones to every test; no
 # option reaches a compile definition.
@@ -18,6 +18,9 @@ set(TTIOM_TEST_TIMEOUT_FACTOR 1 CACHE STRING "Every test TIMEOUT is multiplied b
 if(NOT TTIOM_TEST_TIMEOUT_FACTOR MATCHES "^[1-9][0-9]*$")
     message(FATAL_ERROR "TTIOM_TEST_TIMEOUT_FACTOR must be a positive integer, not '${TTIOM_TEST_TIMEOUT_FACTOR}'")
 endif()
+# A cache option, not an environment variable: the lock margin it adds to the ctest TIMEOUTs
+# (cmake/TtiomTest.cmake) must not reach the builds that don't take locks, such as build/.
+option(TTIOM_TEST_TAKE_LOCKS "Each test with locks takes them through scripts/device-run (fullcheck full)" OFF)
 
 # The path options in the order above, for ttiom_add_test().
 set_property(GLOBAL PROPERTY _ttiom_path_options

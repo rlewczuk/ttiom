@@ -46,7 +46,8 @@ if(UV_EXECUTABLE)
   set_property(TEST pytest_host APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4)
   ttiom_add_test(NAME pytest_device COMMAND ${pytest} -m "device and not model and not long"
                  LABEL device WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  ttiom_add_test(NAME pytest_model COMMAND ${pytest} -m model
+  # -rs, --durations=0: the summary lists the skipped pytests and why, and each pytest's time.
+  ttiom_add_test(NAME pytest_model COMMAND ${pytest} -m model -rs --durations=0
                  LABEL model WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   ttiom_add_test(NAME pytest_long COMMAND ${pytest} -m "long and not model"
                  LABEL long WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

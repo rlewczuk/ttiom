@@ -148,7 +148,7 @@ Plain ctest, after building:
 ctest --test-dir build -L host
 scripts/device-run --device -- ctest --test-dir build -L device
 ctest --test-dir build -L long
-scripts/device-run --device --ram --timeout 7200 -- ctest --test-dir build
+ctest --test-dir build-fullcheck/full   # every test, each under its own locks (configured by scripts/fullcheck full)
 ```
 
 The test presets `host`, `device`, `model` and `long` select the same labels, e.g. `ctest --preset host`.

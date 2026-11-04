@@ -16,10 +16,11 @@ target_link_libraries(test_rounding
 ttiom_add_test(NAME rounding_device COMMAND test_rounding --test-case-exclude=*cs1*,*s2?all*
                LABEL device NEEDS TTIOM_DATA_DIR)
 # scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^rounding_long$'
+# TIMEOUT 120 (it takes ~10 s): the long default of 3600 s would let a hang hold the device for an hour.
 ttiom_add_test(NAME rounding_long COMMAND test_rounding --test-case=*s2?all*
-               LABEL long LOCKS device NEEDS TTIOM_DATA_DIR)
+               LABEL long TIMEOUT 120 LOCKS device NEEDS TTIOM_DATA_DIR)
 ttiom_add_test(NAME rounding_model COMMAND test_rounding --test-case=*cs1*
-               LABEL model LOCKS device NEEDS TTIOM_DATA_DIR)
+               LABEL model TIMEOUT 600 LOCKS device NEEDS TTIOM_DATA_DIR)
 
 add_executable(test_ops_row_write
         test_row_write.cpp

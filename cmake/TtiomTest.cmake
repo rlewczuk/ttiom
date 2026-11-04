@@ -7,14 +7,19 @@
 #                  [WORKING_DIRECTORY <dir>])
 #
 # - The test runs through ttiom-test-guard.sh, which skips it (exit 77) while a
-#   NEEDS option is empty or a lock is missing from TTIOM_LOCKS_HELD. The label
-#   device implies LOCKS device.
+#   NEEDS option is empty or a lock is missing from TTIOM_LOCKS_HELD (in a build
+#   configured with TTIOM_TEST_TAKE_LOCKS=ON it takes the missing locks through
+#   scripts/device-run instead; see its header). The label device implies LOCKS device.
 # - host and device are the default set, which the Quickcheck runs; model and long are
 #   opt-in. A test case over 5 s needs a one-line reason here; one over 15 min is
 #   model or long, with its run command in a comment (docs/TESTING_MANUAL.md
 #   § Test duration).
 # - TIMEOUT defaults to 120 s (host, device), 3600 s (long) or 7200 s (model), and is
-#   multiplied by TTIOM_TEST_TIMEOUT_FACTOR.
+#   multiplied by TTIOM_TEST_TIMEOUT_FACTOR. The guard gets that limit. With
+#   TTIOM_TEST_TAKE_LOCKS=ON, a test with locks gets 960 s more as its ctest TIMEOUT
+#   (two 300 s lock waits, the 30 s kill grace, a 300 s reset, 30 s slack), so that
+#   its device-run, not ctest, stops it and resets the device. Without it, ctest's
+#   TIMEOUT is the limit itself.
 # - Every non-empty path option reaches the test, so the cache wins over ctest's
 #   environment.
 # - A COMMAND that starts with an executable target runs that target's file, as in
@@ -76,6 +81,11 @@ function(ttiom_add_test)
         set(timeout ${arg_TIMEOUT})
     endif()
     math(EXPR timeout "${timeout} * ${TTIOM_TEST_TIMEOUT_FACTOR}")
+    list(APPEND guard_args --timeout ${timeout})
+    if(TTIOM_TEST_TAKE_LOCKS AND NOT "${arg_LOCKS}" STREQUAL "")
+        list(APPEND guard_args --take-locks)
+        math(EXPR timeout "${timeout} + 960")
+    endif()
 
     set(command ${arg_COMMAND})
     list(POP_FRONT command program)

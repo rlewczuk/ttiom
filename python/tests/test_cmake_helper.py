@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # The path options, ttiom_add_test() and its guard, through scratch CMake projects that include the real
 # cmake/ files and run under real cmake and ctest. They need no tt-metal, and most need no compiler.
+import fcntl
 import json
 import os
 import re
@@ -84,20 +85,39 @@ def test_a_timeout_factor_that_is_not_a_positive_integer_fails_the_configure(scr
 
 
 @pytest.mark.parametrize(
-    ("factor", "timeouts"),
+    ("args", "timeouts"),
     [
-        ("1", {"on_host": 120, "on_device": 120, "on_model": 7200, "on_long": 3600, "own": 300}),
-        ("20", {"on_host": 2400, "on_device": 2400, "on_model": 144000, "on_long": 72000, "own": 6000}),
+        (
+            [],
+            {"on_host": 120, "on_device": 120, "on_model": 7200, "on_long": 3600, "own": 300, "own_ram": 300},
+        ),
+        (
+            ["-DTTIOM_TEST_TIMEOUT_FACTOR=20"],
+            {"on_host": 2400, "on_device": 2400, "on_model": 144000, "on_long": 72000, "own": 6000, "own_ram": 6000},
+        ),
+        (
+            ["-DTTIOM_TEST_TAKE_LOCKS=ON"],
+            {"on_host": 120, "on_device": 1080, "on_model": 7200, "on_long": 3600, "own": 300, "own_ram": 1260},
+        ),
+        (
+            ["-DTTIOM_TEST_TAKE_LOCKS=ON", "-DTTIOM_TEST_TIMEOUT_FACTOR=20"],
+            {"on_host": 2400, "on_device": 3360, "on_model": 144000, "on_long": 72000, "own": 6000, "own_ram": 6960},
+        ),
     ],
+    ids=["default", "factor 20", "take locks", "take locks, factor 20"],
 )
-def test_the_timeout_is_the_label_default_or_its_own_times_the_factor(scratch, factor, timeouts):
+def test_the_timeout_is_the_label_default_or_its_own_times_the_factor_plus_a_lock_margin_when_taking_locks(
+    scratch, args, timeouts
+):
+    # Taking locks, a test with locks gets 960 s more, so that its device-run, not ctest, stops it and resets.
     scratch.configure(
         "ttiom_add_test(NAME on_host COMMAND true LABEL host)\n"
         "ttiom_add_test(NAME on_device COMMAND true LABEL device)\n"
         "ttiom_add_test(NAME on_model COMMAND true LABEL model)\n"
         "ttiom_add_test(NAME on_long COMMAND true LABEL long)\n"
-        "ttiom_add_test(NAME own COMMAND true LABEL host TIMEOUT 300)\n",
-        f"-DTTIOM_TEST_TIMEOUT_FACTOR={factor}",
+        "ttiom_add_test(NAME own COMMAND true LABEL host TIMEOUT 300)\n"
+        "ttiom_add_test(NAME own_ram COMMAND true LABEL host TIMEOUT 300 LOCKS ram)\n",
+        *args,
     )
     assert {name: properties["TIMEOUT"] for name, properties in scratch.registered().items()} == timeouts
 
@@ -236,6 +256,96 @@ def test_a_test_whose_locks_are_held_runs(scratch, call, held):
     scratch.configure(call + "\n")
     statuses, _ = scratch.run(TTIOM_LOCKS_HELD=held)
     assert statuses == {"t": "Passed"}
+
+
+# Configured with TTIOM_TEST_TAKE_LOCKS=ON, the guard takes a test's own locks through scripts/device-run.
+
+
+class Locks:
+    """A scratch machine.env for device-run: a lock directory, and a fake reset that logs to tmp/resets."""
+
+    def __init__(self, tmp):
+        tmp.mkdir()
+        self.dir = tmp / "locks"
+        self.resets = tmp / "resets"
+        reset = tmp / "reset"
+        reset.write_text(f"#!/bin/sh\necho reset >> {self.resets}\n")
+        reset.chmod(0o755)
+        self.env_file = tmp / "machine.env"
+        self.env_file.write_text(f"TTIOM_LOCK_DIR={self.dir}\nTTIOM_DEVICE_RESET={reset}\n")
+
+    TAKE = "-DTTIOM_TEST_TAKE_LOCKS=ON"
+
+    def env(self, **variables):
+        """ctest's variables for device-run on this machine."""
+        return {"TTIOM_ENV": str(self.env_file), **variables}
+
+    def reset_count(self):
+        return len(self.resets.read_text().split()) if self.resets.exists() else 0
+
+
+@pytest.fixture
+def locks(tmp_path):
+    return Locks(tmp_path / "machine")
+
+
+SHOW_HELD = r'COMMAND sh -c "echo held=\${TTIOM_LOCKS_HELD-unset}"'
+
+
+@pytest.mark.parametrize(
+    ("call", "held"),
+    [
+        (f"NAME t {SHOW_HELD} LABEL host LOCKS ram", "ram"),
+        (f"NAME t {SHOW_HELD} LABEL device", "device"),
+        (f"NAME t {SHOW_HELD} LABEL model LOCKS ram device", "device,ram"),
+        (f"NAME t {SHOW_HELD} LABEL host", "unset"),
+    ],
+    ids=["LOCKS ram", "LABEL device", "both", "no locks"],
+)
+def test_take_locks_runs_a_test_under_exactly_its_own_locks(scratch, locks, call, held):
+    scratch.configure(f"ttiom_add_test({call})\n", Locks.TAKE)
+    statuses, output = scratch.run(**locks.env())
+    assert statuses == {"t": "Passed"}, output
+    assert f"1: held={held}\n" in output
+    assert ("device-run:" in output) == (held != "unset")
+
+
+def test_take_locks_resets_the_device_after_a_failing_device_test_only(scratch, locks):
+    scratch.configure(
+        'ttiom_add_test(NAME device_fails COMMAND sh -c "exit 3" LABEL device)\n'
+        "ttiom_add_test(NAME device_passes COMMAND true LABEL device)\n"
+        'ttiom_add_test(NAME ram_fails COMMAND sh -c "exit 3" LABEL host LOCKS ram)\n',
+        Locks.TAKE,
+    )
+    statuses, output = scratch.run(**locks.env())
+    assert statuses == {"device_fails": "Failed", "device_passes": "Passed", "ram_fails": "Failed"}, output
+    assert locks.reset_count() == 1
+
+
+def test_take_locks_stops_a_test_at_its_own_timeout_through_device_run(scratch, locks):
+    scratch.configure("ttiom_add_test(NAME t COMMAND sleep 60 LABEL host TIMEOUT 1 LOCKS ram)\n", Locks.TAKE)
+    statuses, output = scratch.run(**locks.env())
+    assert statuses == {"t": "Failed"}, output
+    assert "device-run: timeout after 1 s; stopping the job" in output
+
+
+def test_take_locks_fails_a_test_whose_lock_stays_busy_instead_of_skipping_it(scratch, locks):
+    scratch.configure("ttiom_add_test(NAME t COMMAND true LABEL host LOCKS ram)\n", Locks.TAKE)
+    locks.dir.mkdir()
+    with open(locks.dir / "ram.lock", "a") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        statuses, output = scratch.run(**locks.env(TTIOM_TEST_LOCK_WAIT="1"))
+    assert statuses == {"t": "Failed"}, output
+    assert "device-run: ram.lock busy for 1 s; job not run" in output
+
+
+@pytest.mark.parametrize("args", [[], ["-DTTIOM_TEST_TAKE_LOCKS=OFF"]], ids=["unset", "OFF"])
+def test_without_take_locks_a_test_whose_lock_is_not_held_is_still_skipped(scratch, locks, args):
+    # Set in the environment it takes no lock either: a build without the option has no TIMEOUT margin.
+    scratch.configure("ttiom_add_test(NAME t COMMAND true LABEL device)\n", *args)
+    statuses, output = scratch.run(**locks.env(TTIOM_TEST_TAKE_LOCKS="1"))
+    assert statuses == {"t": "Skipped"}, output
+    assert "device-run:" not in output
 
 
 PATHS_TEST = r"""

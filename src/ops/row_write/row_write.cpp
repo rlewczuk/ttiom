@@ -83,7 +83,7 @@ WorkSplit split(const Tensor& src) {
     const std::uint32_t num_rows = src.logical_shape()[-2];
     const CoreCoord grid = src.device()->compute_with_storage_grid_size();
     const auto [num_cores, cores, group1, group2, per_core1, per_core2] = split_work_to_cores(grid, num_rows);
-    WorkSplit s{.cores = cores};
+    WorkSplit s{.cores = cores, .work = {}};
     for (std::uint32_t i = 0, done = 0; i < num_cores; ++i) {
         const CoreCoord core = core_at(i, grid);
         const std::uint32_t n = group1.contains(core) ? per_core1 : per_core2;
@@ -125,7 +125,10 @@ struct RowWriteDeviceOperation {
                     .format_descriptors = {{CBFormatDescriptor{
                         .buffer_index = static_cast<std::uint8_t>(index),
                         .data_format = tt::DataFormat::UInt32,
-                        .page_size = size}}},
+                        .page_size = size,
+                        .tile = std::nullopt,
+                        .face_geometry = std::nullopt}}},
+                    .remote_format_descriptors = {},
                 });
             };
             add_cb(cb_ids, static_cast<std::uint32_t>(scratch_bytes.ids));

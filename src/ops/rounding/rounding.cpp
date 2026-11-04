@@ -107,7 +107,12 @@ struct RoundingDeviceOperation {
                     .total_size = pages * page,
                     .core_ranges = all,
                     .format_descriptors = {{CBFormatDescriptor{
-                        .buffer_index = static_cast<std::uint8_t>(index), .data_format = fmt, .page_size = page}}},
+                        .buffer_index = static_cast<std::uint8_t>(index),
+                        .data_format = fmt,
+                        .page_size = page,
+                        .tile = std::nullopt,
+                        .face_geometry = std::nullopt}}},
+                    .remote_format_descriptors = {},
                 });
             };
             add_cb(cb_x, tt::DataFormat::Float32, 2);

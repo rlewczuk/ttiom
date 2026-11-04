@@ -350,8 +350,9 @@ TEST_CASE("every row kind at R = 1, 16, 32 and 2048") {
         Dst d(*c.kind, c.num_dst_rows, seed++);
         for (const std::uint32_t num_rows : {1U, 16U, 32U, 2048U}) {
             const std::uint32_t written = std::min(num_rows, c.num_dst_rows);
-            call_and_check(
-                d, src_bytes(*c.kind, num_rows, seed++), row_ids(num_rows, c.num_dst_rows, written, seed++), 0);
+            const Bytes src = src_bytes(*c.kind, num_rows, seed++);
+            const Ids ids = row_ids(num_rows, c.num_dst_rows, written, seed++);
+            call_and_check(d, src, ids, 0);
         }
     }
 }

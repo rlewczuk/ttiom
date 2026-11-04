@@ -214,6 +214,47 @@ def test_env_missing_lock_directory_is_created(machine):
     assert machine.locks.is_dir()
 
 
+PRINT_TMPDIR = ["--", "sh", "-c", 'printf %s "$TMPDIR"']
+
+
+def with_tmp_dir(machine, value):
+    """The machine's env file with TTIOM_TMP_DIR=value added."""
+    env_file = machine.tmp / "machine.env"
+    env_file.write_text(env_file.read_text() + f"TTIOM_TMP_DIR={value}\n")
+
+
+def test_env_tmp_dir_is_created_and_becomes_the_jobs_tmpdir(machine):
+    tmp_dir = machine.tmp / "big" / "tmp"
+    with_tmp_dir(machine, tmp_dir)
+    result = machine.run(*PRINT_TMPDIR)
+    assert result.returncode == 0
+    assert result.stdout == str(tmp_dir)
+    assert tmp_dir.is_dir()
+
+
+def test_env_tmp_dir_wins_over_an_inherited_tmpdir(machine):
+    with_tmp_dir(machine, machine.tmp / "big")
+    result = machine.run(*PRINT_TMPDIR, env=machine.env | {"TMPDIR": str(machine.tmp / "inherited")})
+    assert result.stdout == str(machine.tmp / "big")
+
+
+def test_env_tmp_dir_unset_leaves_an_inherited_tmpdir(machine):
+    result = machine.run(*PRINT_TMPDIR, env=machine.env | {"TMPDIR": str(machine.tmp / "inherited")})
+    assert result.returncode == 0
+    assert result.stdout == str(machine.tmp / "inherited")
+
+
+def test_env_tmp_dir_that_cannot_be_made_exits_64_without_running_the_job(machine):
+    (machine.tmp / "file").write_text("")
+    with_tmp_dir(machine, machine.tmp / "file" / "x")
+    marker = machine.tmp / "ran"
+    result = machine.run("--", "touch", str(marker))
+    assert result.returncode == 64
+    assert result.stderr.startswith("device-run: ")
+    assert "TTIOM_TMP_DIR" in result.stderr
+    assert not marker.exists()
+
+
 def test_env_runs_from_outside_the_repository_in_the_callers_directory(machine):
     result = machine.run("--device", "--", "pwd", cwd=machine.tmp)
     assert result.returncode == 0

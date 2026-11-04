@@ -9,6 +9,8 @@ LOCKS = ("device", "ram")
 
 
 def pytest_configure(config):
+    # Before any tmp_path: pytest picks its base temp directory lazily, from tempfile.gettempdir().
+    paths.apply_tmp_dir()
     config.addinivalue_line("markers", "device: opens the device; skipped unless the device lock is held")
     config.addinivalue_line("markers", "ram: uses most of the RAM; skipped unless the ram lock is held")
     config.addinivalue_line("markers", "model: uses the full model; for selection only")

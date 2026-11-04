@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import os
+import tempfile
 from pathlib import Path
 
 NAMES = (
@@ -54,3 +55,17 @@ def checkpoint_dir() -> Path:
 
 def ista_dir() -> Path:
     return require("TTIOM_ISTA_DIR")
+
+
+def apply_tmp_dir() -> None:
+    """Make TTIOM_TMP_DIR, when set and non-empty, this process's temp directory (TMPDIR, tempfile), creating it.
+
+    Not a path option in NAMES: environment only, and the scripts export it as TMPDIR themselves.
+    """
+    value = os.environ.get("TTIOM_TMP_DIR")
+    if not value:
+        return
+    path = Path(value).expanduser()
+    path.mkdir(parents=True, exist_ok=True)
+    os.environ["TMPDIR"] = str(path)
+    tempfile.tempdir = str(path)

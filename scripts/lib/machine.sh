@@ -18,6 +18,11 @@ if [ -f "$env_file" ]; then
     eval "$saved_env" 2>/dev/null
 fi
 export CCACHE_BASEDIR=$main CCACHE_NOHASHDIR=1
+# Temp files of the tests and tools go to TTIOM_TMP_DIR when it is set.
+if [ -n "${TTIOM_TMP_DIR:-}" ]; then
+    mkdir -p "$TTIOM_TMP_DIR" 2>/dev/null || die "cannot create the temp directory TTIOM_TMP_DIR=$TTIOM_TMP_DIR"
+    export TMPDIR=$TTIOM_TMP_DIR
+fi
 
 # log_step LOG NAME [CMD...]: a step's header line in LOG, for reading the order and times.
 log_step() {

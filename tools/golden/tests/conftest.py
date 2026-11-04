@@ -10,7 +10,8 @@ import torch
 
 from ttiom_golden import REPO
 
-from ttiom.ref import golden  # isort: skip  (python/src: ttiom_golden puts it on sys.path)
+from ttiom import paths  # isort: skip  (python/src: ttiom_golden puts it on sys.path)
+from ttiom.ref import golden  # isort: skip
 
 RUNNER = Path(__file__).with_name("runner.py")
 SRC = REPO / "tools" / "golden" / "src"
@@ -39,6 +40,11 @@ def _read_set(set_dir: Path) -> dict[tuple[int, int | None, str], tuple[torch.Te
         for name, t in tensors.items():
             out[int(meta["start_pos"]), layer, name] = (t, meta | {"file": path.relative_to(set_dir).as_posix()})
     return out
+
+
+def pytest_configure(config):
+    # Before any tmp_path: pytest picks its base temp directory lazily, from tempfile.gettempdir().
+    paths.apply_tmp_dir()
 
 
 @pytest.fixture(scope="session")

@@ -19,7 +19,8 @@
 # Machine values come from $TTIOM_ENV, or else this checkout's .cswd/machine.env;
 # the environment wins. The job sees TTIOM_LOCKS_HELD (e.g. device,ram). A lock
 # listed there is not taken again, so a device-run inside a job does not wait for
-# its outer one, and only the run that took device.lock resets.
+# its outer one, and only the run that took device.lock resets. When TTIOM_TMP_DIR
+# is set, device-run creates it and the job gets TMPDIR=$TTIOM_TMP_DIR.
 #
 # Exit: the job's status, or 124 after a timeout, 137 if the job had to be
 # killed, 128+N after signal N to device-run; 64 usage or environment,
@@ -83,6 +84,10 @@ if [ -n "$device$ram" ]; then
     need TTIOM_LOCK_DIR
     [ -z "$device" ] || need TTIOM_DEVICE_RESET
     mkdir -p "$TTIOM_LOCK_DIR" 2>/dev/null || die "cannot create the lock directory $TTIOM_LOCK_DIR"
+fi
+if [ -n "${TTIOM_TMP_DIR:-}" ]; then
+    mkdir -p "$TTIOM_TMP_DIR" 2>/dev/null || die "cannot create the temp directory TTIOM_TMP_DIR=$TTIOM_TMP_DIR"
+    export TMPDIR=$TTIOM_TMP_DIR
 fi
 
 # Locks, in machine.md's order: device on fd 9, ram on fd 8. A lock listed in

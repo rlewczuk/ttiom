@@ -21,6 +21,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 ## Environment
 
 - Machine values are in `.cswd/machine.env` (git-ignored, also reachable from every Worktree through its `.cswd` link). The scripts read it. Load it into your own shell with `set -a; . .cswd/machine.env; set +a`. Variables already set in the environment win.
+- Temp files: `TTIOM_TMP_DIR` (machine.env) is the large-disk temp directory; the scripts export it as `TMPDIR` and the pytest conftests apply it, so test temp files stay off `/`.
 - Machine facts (locks, reset, hardware, tool locations) are in `.cswd/machine.md`.
 - tt-metal (TT-Metalium, TTNN): the installed Debug `.deb` packages, built from the branch `ttiom/main`, are what ttiom builds against; CMake finds them without a prefix path. `TT_METAL_HOME` is the installed root (`/usr/libexec/tt-metalium`). The source checkout `$TT_METAL_SRC` is the reference for how tt-metal behaves; never build ttiom against it. Each tt-metal fix is on its own branch `ttiom/<slug>`, cut from upstream and kept after its merge, so it can be submitted upstream alone; `ttiom/main` groups them (README § tt-metal changes).
 
@@ -34,7 +35,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - **Focused tests** while developing (one per TDD cycle, never the whole Quickcheck):
   - `scripts/quickcheck -R '<ctest regex>'`;
   - one doctest case: `cmake --build build && scripts/device-run --device --timeout 300 -- build/test/<exe> --test-case='<name>'`;
-  - Python tests: `uv run --project python pytest python/tests/<file>`; tests marked `device` are skipped unless run under `scripts/device-run --device`.
+  - Python tests: `set -a; . .cswd/machine.env; set +a; uv run --project python pytest python/tests/<file>` (machine.env puts the temp files on the large disk); tests marked `device` are skipped unless run under `scripts/device-run --device`.
 
   Tests that never open the device need no lock.
 - **Style:** `scripts/check-style` (clang-format and ruff); `scripts/check-style --fix` rewrites the files.

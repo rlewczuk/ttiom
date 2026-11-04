@@ -55,7 +55,7 @@ This builds the library `libttiom`, the executable `build/ttiom` (it adds two te
 
 ## Path options
 
-Machine-specific paths are CMake cache options and environment variables of the same names. Nothing machine-specific is committed.
+Machine-specific paths are CMake cache options and environment variables of the same names; `TTIOM_TMP_DIR` is an environment variable only. Nothing machine-specific is committed.
 
 | Name | Holds | CMake type |
 |---|---|---|
@@ -65,6 +65,7 @@ Machine-specific paths are CMake cache options and environment variables of the 
 | `TTIOM_DEVICE_RESET` | the device reset command | FILEPATH |
 | `TTIOM_CHECKPOINT_DIR` | the original checkpoint; development only | PATH |
 | `TTIOM_ISTA_DIR` | the ISTA GSQ-RCO GGUF; development only | PATH |
+| `TTIOM_TMP_DIR` | temp files of the tests and tools; when set, the scripts create it and export it as `TMPDIR`, and the pytest conftests apply it, so pytest's `tmp_path` lands there | none (environment only) |
 
 The machine's values live in `.cswd/machine.env` (git-ignored), as `NAME=value` lines; `TTIOM_ENV=<file>` names another file. `scripts/quickcheck`, `scripts/fullcheck` and `scripts/device-run` load it, and variables already in the environment win. For your own shell, load the file or export the values:
 
@@ -96,6 +97,7 @@ Which value wins:
 - The cache options default to empty and are never filled from the environment; only a preset or `-D` sets them.
 - A non-empty cache value reaches every ctest test and wins over ctest's environment. An empty one adds nothing, so the test sees the environment.
 - The Python tools (`ttiom.paths`) read only the environment. No value is compiled into a binary.
+- `TTIOM_TMP_DIR`, when non-empty, wins over an inherited `TMPDIR`; set it empty in the environment to keep `TMPDIR` as it is.
 
 A test that needs an unset option is skipped with a message naming it, never failed: `NEEDS` in `ttiom_add_test()`, the marker `needs` in pytest. Code that requires a value (`ttiom.paths.require()`, `ttiom::test::require_path()`) fails with `<NAME> is not set; see README "Path options"`.
 
@@ -120,7 +122,7 @@ Usage: `scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [A
 | 124 | the timeout stopped the job |
 | 137 | the job ignored SIGTERM and was killed |
 | 128+N | device-run got signal N |
-| 64 | usage error, or `TTIOM_LOCK_DIR` (for a lock) or `TTIOM_DEVICE_RESET` (for `--device`) is unset |
+| 64 | usage error, `TTIOM_LOCK_DIR` (for a lock) or `TTIOM_DEVICE_RESET` (for `--device`) is unset, or `TTIOM_TMP_DIR` cannot be created |
 | 70 | the device reset failed: the device may be unusable |
 | 75 | a lock stayed busy for `--wait` seconds; the job did not run |
 | 127 | the command cannot be run; no lock was taken and no reset run |

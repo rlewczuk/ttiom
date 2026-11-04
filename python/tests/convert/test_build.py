@@ -531,12 +531,14 @@ def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float) -> bo
             os.waitpid(pid, 0)
 
 
-def test_five_sigkills_and_a_rerun_give_the_reference_bytes_redoing_nothing(sources, ref_bytes, mini_plan_, tmp_path):
+def test_two_sigkills_and_a_rerun_give_the_reference_bytes_redoing_nothing(sources, ref_bytes, mini_plan_, tmp_path):
     n = len(mini_plan_.pack) + len(mini_plan_.engram) + len(mini_plan_.copies)
     rng = np.random.default_rng(20261104)
     for attempt in range(3):
         model = tmp_path / f"model-{attempt}"
-        points = [*sorted(int(p) for p in rng.choice(n, size=4, replace=False)), n]
+        # One kill per window only this test reaches: mid-conversion (workers in flight) and after the last item line
+        # before the manifest. Each build pays ~1.3 s of worker spawn; the torn-line and re-hash tests cover the split.
+        points = [*sorted(int(p) for p in rng.choice(n, size=1, replace=False)), n]
         extra = float(rng.uniform(0, 0.3))
         if all(_killed_run(sources, model, p, n, extra if p == n else 0.0) for p in points):
             break

@@ -153,10 +153,10 @@ ctest --test-dir build-fullcheck/full   # every test, each under its own locks (
 
 The test presets `host`, `device`, `model` and `long` select the same labels, e.g. `ctest --preset host`.
 
-The Python tests live in `python/tests/`; ctest runs them as `pytest_host`, `pytest_device`, `pytest_model` and `pytest_long`. Directly:
+The Python tests live in `python/tests/`; ctest runs them as `pytest_host`, `pytest_device`, `pytest_model` and `pytest_long`. Directly, with the machine values loaded (§ Path options), so `tmp_path` lands under `TTIOM_TMP_DIR`:
 
 ```sh
-uv run --project python pytest
+set -a; . .cswd/machine.env; set +a; uv run --project python pytest
 ```
 
 Their markers (`python/tests/conftest.py`; `--strict-markers` is on):

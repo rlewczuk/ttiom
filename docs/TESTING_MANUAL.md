@@ -1,31 +1,93 @@
-# Manual checks
+# Testing: duration rules and manual checks
 
-`scripts/quickcheck` runs in every Verification and stays under 5 minutes. The slower checks below are run by hand: from time to time, before a release, after changes to concurrency or memory ownership, or when an Issue's `plan.md` recommends them under `## Manual checks`.
+## Test duration
 
-One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are given; `scripts/fullcheck --list` lists them. Each step builds in its own directory under `build-fullcheck/` (`static`, `watcher` and `full` use `build/`) and logs to `build-fullcheck/<step>.log`. The steps with tests run them through `scripts/device-run --device --timeout 1800 -- ctest …` (`full`: `--device --ram --timeout 7200`), so device-run takes the locks for that step's tests and resets the device if they fail; its `device-run:` messages are in the step's log. The run ends with a table of step, result, time and log, and exits non-zero if any step failed.
+Every Verification runs the Quickcheck, and parallel agents share the CPU and the one device, so slow tests slow every Worker down. The tests that run by default are kept fast, long tests are opt-in, and a test found too slow is fixed at once.
+
+The **default set** is what the Quickcheck runs: the ctest labels `host` and `device`, which include the pytest items not marked `long` or `model`. The fullcheck steps other than `full` run the same set under their tools. The unit of time is one test case (a doctest `TEST_CASE`, a pytest item, or a ctest entry that runs one script), measured on a quiet machine (load average under ~4).
+
+| Time per test case | Rule |
+|---|---|
+| ≤ 5 s | the norm |
+| 5 s – 15 min | made faster where possible (smaller input, fewer threads, a narrower seam, golden data instead of a REF run). If it cannot be, it stays in the default set only with a one-line reason at its registration or in the test (why it cannot be faster, why every Quickcheck needs it), and only within the budgets; otherwise it is opt-in |
+| > 15 min | written only to implement or check one specific thing that has no faster check, and always opt-in |
+
+Budgets of the default set, on a quiet machine:
+
+- one ctest entry ≤ 60 s, except `pytest_host`, which is the sum of its items and counts only toward the `host` budget. A TIMEOUT ends a hung test; it does not make room for a slow one, so one above the label's default needs its reason at the registration (e.g. the sanitizer builds' slowdown);
+- the Quickcheck's `host` tests ≤ 150 s and its `device` tests ≤ 60 s together, so that the Quickcheck stays under 5 minutes while other agents load the machine;
+- one device job (a `device-run --device` call, so also a whole `ctest -L device`) holds the device ≤ 15 min, preferably under 5. Longer device work is split into separate `device-run` jobs.
+
+### Opt-in tests
+
+- `model` (ctest label, pytest marker): needs the full model or most of the RAM.
+- `long` (ctest label, pytest marker): any other test too long for the default set. `ttiom_add_test(... LABEL long)` (TIMEOUT 3600 s by default; add `LOCKS device` or `ram` as needed); in Python `@pytest.mark.long`, run by the ctest entry `pytest_long`.
+- Each opt-in test has its run command in a comment at its registration (or in the test file). A `long` test that opens the device runs as its own job, entry by entry, each within the device-hold limit:
+
+```sh
+ctest --test-dir build -L long                                                  # host-only long tests
+scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^<name>$'  # one that opens the device
+set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long python/tests/<file>
+```
+
+`scripts/fullcheck full` runs every test, opt-in ones included; its other steps leave out `model` and `long`.
+
+### Keeping the coverage when a test is opt-in
+
+- A test made opt-in (new, or moved out of the default set) leaves a fast default test of its crucial aspects: the one property, path or boundary that matters most, on the smallest input that shows it (one case, one layer, a small shape, a committed fixture), rather than a smaller copy of its whole scope. Whoever makes it opt-in writes that test in the same change.
+- Every caught regression, direct (a failing test) or indirect (found by a review, a manual run, an opt-in test or a symptom elsewhere), gets its own regression test that fails without the fix, in the default set when it can be fast. A fix without one is incomplete.
+
+### Measuring
+
+- Per case, after `scripts/quickcheck`: `build/quickcheck-times.tsv`, one line `<seconds>\t<ctest name>\t<case>` for each doctest case and pytest item of the run. The Quickcheck lists the cases over 5 s before its summary line; `sort -rn build/quickcheck-times.tsv | head` shows the slowest. Any other run writes the same lines with `TTIOM_TEST_TIMES=<file>` set (`test/support/test_times.hpp`, `python/tests/conftest.py`). A ctest entry that runs one script is one case: its time is the entry's.
+- ctest per entry: `build/quickcheck-host.log` and `build/quickcheck-device.log`.
+- One entry's cases again, doctest: `build/test/<dir>/test_<area> --duration=true` with the entry's filter (`ctest --test-dir build -N -V -R '^<name>$'` shows it), under `scripts/device-run --device --timeout 300 --` when it opens the device.
+- pytest items again: `set -a; . .cswd/machine.env; set +a; OMP_NUM_THREADS=4 uv run --project python pytest -m "not device and not model and not long" --durations=0 --durations-min=1` (`pytest_host` caps torch at 4 threads); the `device` items under `scripts/device-run --device --timeout 600 --`.
+- Note the load average with any number you record.
+
+### Too slow means fixed now
+
+A test is too slow when it is over 5 s in the default set without a recorded reason, when an entry or a label is over its budget, when it hits its TIMEOUT, when the Quickcheck takes over 5 minutes, or when a device job holds the device over 15 minutes. Whoever finds it (any Worker, any check) acts on it at once:
+
+- in the current Issue when the test is in its scope;
+- otherwise captured as `.csw/docs/workflows/capture-issue.md` § Failing tests says, with the key `test:slow:<ctest name>[/<case>]` (the case exactly as `build/quickcheck-times.tsv` names it: a doctest case by its name, a pytest item by its full node ID, e.g. `test:slow:pytest_host/python/tests/convert/test_build.py::test_x`), or `test:slow:label:<label>` for a label over its budget, Priority `F0` when it breaks the Quickcheck limit, a TIMEOUT or the device-hold limit, else `F1`. The captured Issue makes the test faster, or opt-in with a fast default test of its crucial aspects (above).
+
+Planners budget the test time a change adds (`plan.md` § Verification), verifiers report the tests over these thresholds (from `build/quickcheck-times.tsv` and the per-entry logs), and reviewers raise them as findings (`docs/REVIEW.md` § Tests).
+
+### Which language
+
+- Tests of the C++ engine are C++ doctest tests, run by ctest, against the golden data where they need reference values (`docs/REFDATA.md` § Golden first). A Python test never stands in for an engine test.
+- A Python oracle may write a committed C++ fixture or expected values; a fast default `--check` entry proves the committed file still matches it (`placement_oracle`, `host_tokenizer_*`, `loader_fixtures*`, `convert_bfp_cases`).
+- A Python test runs by default only if it checks code a typical engine change can break, or code whose output the engine reads, and within the thresholds above: the converter (`python/tests/convert/`, which writes the Device Pack, the Engram File and the Model Directory), the data the engine or placement reads (the REF dump format, the shipped Usage Profile and routing traces), the clients that read the engine's output (quality's CLI, compare, ids, rows and texts), which an engine change to that output breaks, the scripts and the test infrastructure (device-run's locks and reset, `ttiom_add_test()`, the markers, the paths), and the fixture checks. Every other Python test is `long`: REF's and quality's oracle tests (CPU REF, the Teacher), which a typical engine change cannot break, since normal testing is golden-first. The Issues that change that code run them as focused tests and in `plan.md` § Verification.
+
+## Manual checks
+
+The slower checks below are run by hand: from time to time, before a release, after changes to concurrency or memory ownership, or when an Issue's `plan.md` recommends them under `## Manual checks`.
+
+One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are given; `scripts/fullcheck --list` lists them. Each step builds in its own directory under `build-fullcheck/` (`static`, `watcher` and `full` use `build/`) and logs to `build-fullcheck/<step>.log`. The steps with tests run them through `scripts/device-run`: the `host` tests in one job without the device lock (`--timeout 1800`), then each `device` test in a job of its own (`--device --timeout 900`), so that no job holds the device over the device-hold limit even under valgrind (`full`: one job, `--device --ram --timeout 7200`). device-run resets the device after a failed device job; its `device-run:` messages are in the step's log. The run ends with a table of step, result, time and log, and exits non-zero if any step failed.
 
 | Step | Time | Catches | Recommend after |
 |---|---|---|---|
 | `static` | ~10 s | cppcheck and clang-tidy findings (bug-prone patterns, performance, the clang static analyzer) | any C++ change |
 | `asan` | ~1 min | out-of-bounds and use-after-free accesses, leaks, undefined behaviour in our code | memory ownership, buffers, indexing |
 | `tsan` | ~1 min | data races in our code | threads, atomics, the thread pool |
-| `memcheck` | ~4 min | uninitialised reads and leaks, without recompiling with sanitizers | memory ownership, when ASan is not enough |
+| `memcheck` | ~30 min | uninitialised reads and leaks, without recompiling with sanitizers | memory ownership, when ASan is not enough |
 | `watcher` | ~1 min | device faults: bad NoC transactions, circular-buffer overflows, kernel asserts | device kernels and ops |
 | `clang` | ~1 min | warnings from a second compiler (clang-20, `-Wall -Wextra -Werror`) | any C++ change |
 | `full` | up to 2 h | every test, including label `model` (device and RAM locks) | before a release; model-path changes |
 
-## Reading the results
+### Reading the results
 
 - **`static`:** `file:line: error: … [check-name]`. Fix the code; if the check is wrong for that line, silence it there with `// NOLINT(check-name)` and the reason.
 - **`asan`:** the report names the error kind, the access stack, and the allocation and free stacks; fix at the first frame in our code. UBSan errors stop the test (`-fno-sanitize-recover=all`).
 - **`tsan`:** `WARNING: ThreadSanitizer: data race` with both stacks. tt-metal's internals are suppressed, so a report that names our code is real.
-- **`memcheck`:** ctest runs the tests (all but `model`) with `TTIOM_TEST_WRAPPER` set to the valgrind command, in a build configured with `TTIOM_TEST_TIMEOUT_FACTOR=20`. The test guard puts the wrapper before this project's test executables only, so pytest runs without it. Each process writes `build-fullcheck/memcheck/valgrind.<pid>.log`; the step's log lists each one's `Command:` and `ERROR SUMMARY:` lines, and then the logs with errors. For uninitialised values, look at "Uninitialised value was created by".
+- **`memcheck`:** ctest runs the tests (all but `model` and `long`) with `TTIOM_TEST_WRAPPER` set to the valgrind command, in a build configured with `TTIOM_TEST_TIMEOUT_FACTOR=20`. The test guard puts the wrapper before this project's test executables only, so pytest runs without it. Each process writes `build-fullcheck/memcheck/valgrind.<pid>.log`; the step's log lists each one's `Command:` and `ERROR SUMMARY:` lines, and then the logs with errors. For uninitialised values, look at "Uninitialised value was created by".
 - **`watcher`:** search the log for `Watcher detected`; `docs/DEBUGGING.md` § Watcher explains the dumps.
 - **`clang`:** compiler errors and warnings in the log, as usual.
 - **`full`:** like the Quickcheck. `model` tests need the model files, which their own Issues set up.
 
 More on each tool: `docs/DEBUGGING.md`.
 
-## Suppressions
+### Suppressions
 
 `scripts/sanitizers/{lsan,tsan,valgrind}.supp` hide reports from code we don't own (OpenMPI's leaks, tt-metal's uninstrumented threads). Add an entry only for such code, with a comment saying why; never suppress a report from our own code.

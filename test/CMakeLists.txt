@@ -34,20 +34,25 @@ ttiom_add_test(NAME host_ref_dump COMMAND test_ref_dump LABEL host)
 
 add_subdirectory(dense)
 
-# pytest over python/tests, one test per label. An empty selection passes.
+# pytest over python/tests, one test per label. An empty selection passes. The long ones:
+#   ctest --test-dir build -L long   (their device items: under scripts/device-run --device)
 find_program(UV_EXECUTABLE uv)
 if(UV_EXECUTABLE)
   set(pytest ${UV_EXECUTABLE} run --project python --frozen pytest)
-  ttiom_add_test(NAME pytest_host COMMAND ${pytest} -m "not device and not model"
+  # TIMEOUT 300: the sum of ~1200 items, ~140 s on a quiet machine and up to ~200 s under parallel agents.
+  ttiom_add_test(NAME pytest_host COMMAND ${pytest} -m "not device and not model and not long"
                  LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # Small tensors: torch's all-core threads triple the CPU time and starve under parallel agents.
   set_property(TEST pytest_host APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4)
-  ttiom_add_test(NAME pytest_device COMMAND ${pytest} -m "device and not model"
+  ttiom_add_test(NAME pytest_device COMMAND ${pytest} -m "device and not model and not long"
                  LABEL device WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   ttiom_add_test(NAME pytest_model COMMAND ${pytest} -m model
                  LABEL model WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  ttiom_add_test(NAME pytest_long COMMAND ${pytest} -m "long and not model"
+                 LABEL long WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  set_property(TEST pytest_long APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4)
 else()
-  message(STATUS "uv not found: pytest_host, pytest_device and pytest_model are not registered")
+  message(STATUS "uv not found: pytest_host, pytest_device, pytest_model and pytest_long are not registered")
 endif()
 
 add_subdirectory(convert)

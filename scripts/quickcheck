@@ -4,7 +4,7 @@
 # Quickcheck: scripts/check-style, configure (first time only) and build, then the
 # `host` tests and the `device` tests, each through scripts/device-run; only the
 # device tests take the device lock. Stops at the first failing step. Target:
-# under 5 minutes.
+# under 5 minutes (docs/TESTING_MANUAL.md § Test duration).
 #
 #   scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]
 #
@@ -13,7 +13,9 @@
 #
 # Exit: 0 pass, 1 tests failed (or none matched), 2 configure/build failed,
 # 3 style, 64 usage or environment, 70 device reset failed, 75 device lock busy,
-# 124 timeout. Full log: <build>/quickcheck.log. See AGENTS.md.
+# 124 timeout. Full log: <build>/quickcheck.log. Per-case times (each doctest case and
+# pytest item, "<seconds>\t<ctest name>\t<case>"): <build>/quickcheck-times.tsv; on a
+# pass, the cases over 5 s are listed before the summary line. See AGENTS.md.
 
 set -uo pipefail
 here=$(dirname "$(realpath "$0")")
@@ -32,9 +34,11 @@ done
 mkdir -p "$build" || die "cannot create $build"
 export TT_METAL_LOGS_PATH=${TT_METAL_LOGS_PATH:-$build}
 
-log=$build/quickcheck.log
+log=$build/quickcheck.log times=$build/quickcheck-times.tsv
 : > "$log"
-rm -f "$build"/quickcheck-{host,device}.log
+rm -f "$build"/quickcheck-{host,device}.log "$times"
+# The tests append their per-case times here (test/support/test_times.hpp, python/tests/conftest.py).
+export TTIOM_TEST_TIMES=$times
 start=$SECONDS
 show_tail() { echo "--- last $1 lines of $log ---"; tail -n "$1" "$log"; }
 
@@ -117,4 +121,7 @@ else
     echo "== $(date +%T) device: skipped, no matching test" >> "$log"
 fi
 
+# The cases over the 5 s threshold, slowest first (docs/TESTING_MANUAL.md § Test duration).
+slow=$(awk -F'\t' '$1 > 5' "$times" 2>/dev/null | sort -rn)
+[ -z "$slow" ] || { echo "quickcheck: test cases over 5 s ($times):"; echo "$slow"; } | tee -a "$log"
 echo "quickcheck: PASS ($((n_host + n_device)) tests; $(times))"

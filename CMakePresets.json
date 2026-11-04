@@ -59,6 +59,18 @@
           "label": "^model$"
         }
       }
+    },
+    {
+      "name": "long",
+      "configurePreset": "default",
+      "output": {
+        "outputOnFailure": true
+      },
+      "filter": {
+        "include": {
+          "label": "^long$"
+        }
+      }
     }
   ]
 }

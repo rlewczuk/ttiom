@@ -11,7 +11,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 ## Layout
 
 - `include/ttiom/`, `src/`: the library; `src/ops/<name>/`: a ttiom device op with its `kernels/`, compiled into the library as source text (`docs/architecture.md` § 1.4). `src/placement/` is a separate host-only library, `ttiom_placement` (the Placement Policy, Usage Profile and routing trace; it links nothing but nlohmann json); its golden tests replay the scenarios that `test/placement/strata_oracle.py` writes. `app/`: the executable. `test/`: doctest tests, run by ctest; `test/ops/`: the device ops' tests; `test/support/`: `ttiom_test_main` (doctest's main and `require_path`) and `ref_dump.hpp`, the reader of REF's dump files; `test/support/dense/`: `ttiom_dense_testkit` (namespace `ttiom::test::dense`), the dense tests' host support: REF's metrics and tie rule, the golden readers by position, the `dense-*` selections and REF's report numbers; `test/data/`: committed test data.
-- `cmake/`: the path options (`TtiomOptions.cmake`), `ttiom_add_test()` (`TtiomTest.cmake`) and its test guard, `ttiom_embed_kernels()` (`TtiomOps.cmake`), which compiles an op's `kernels/` into the library. `CMakePresets.json`: the `default` presets and the test presets `host`, `device`, `model`.
+- `cmake/`: the path options (`TtiomOptions.cmake`), `ttiom_add_test()` (`TtiomTest.cmake`) and its test guard, `ttiom_embed_kernels()` (`TtiomOps.cmake`), which compiles an op's `kernels/` into the library. `CMakePresets.json`: the `default` presets and the test presets `host`, `device`, `model`, `long`.
 - `third_party/`: vendored single-file libraries, unchanged but for a source line on top (`THIRD_PARTY_NOTICES.md`), outside the style checks.
 - `python/`: the uv project (package `ttiom`, tests in `python/tests/`).
 - `tools/golden/`: the golden capture tool, its own uv project with CUDA torch, run through `scripts/golden` (`docs/REFDATA.md`).
@@ -27,10 +27,14 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 
 ## Build and test
 
-- **Labels:** every ctest test has one: `host` (no device, under ~16 GB of RAM, no model files), `device` (opens the device, fixture-sized) or `model` (the full model). Register tests with `ttiom_add_test()`; see its header.
+- **Labels:** every ctest test has one: `host` (no device, under ~16 GB of RAM, no model files), `device` (opens the device, fixture-sized), `model` (the full model) or `long` (opt-in: too long for the default set). Register tests with `ttiom_add_test()`; see its header.
+- **Test duration** (full rules: `docs/TESTING_MANUAL.md` § Test duration): the default tests (`host`, `device`, pytest without `long`/`model`) stay fast.
+  - A test case over 5 s needs a one-line reason at its registration or in the test; over 15 min it is opt-in only (`long` or `model`), with its run command at its registration. Budgets: a ctest entry ≤ 60 s, the Quickcheck's `host` tests ≤ 150 s and `device` tests ≤ 60 s, one device job ≤ 15 min (preferably under 5).
+  - A test found too slow, by any Worker or check, is fixed in the current Issue when it is in scope, otherwise captured at once (key `test:slow:<ctest name>[/<case>]`, or `test:slow:label:<label>`).
+  - A test made opt-in leaves a fast default test of its crucial aspects. Every caught regression, direct or indirect, gets its own regression test.
 - **Quickcheck** (one command, under 5 minutes; Verification and Recheck run it): `scripts/quickcheck`.
   - It runs `scripts/check-style`, configures `build/` from the `default` preset on first use (with ccache), builds, then runs the `host` tests and the `device` tests through `scripts/device-run`; only the device tests take the device lock.
-  - It prints one summary line; the full log is `build/quickcheck.log`. Exit codes are listed in the script header.
+  - It prints one summary line, preceded on a pass by the test cases over 5 s; the full log is `build/quickcheck.log`, the time of every test case `build/quickcheck-times.tsv`. Exit codes are listed in the script header.
 - **Device jobs:** `scripts/device-run --device --timeout <s> -- <cmd>`; add `--ram` for jobs over ~16 GB of RAM. `scripts/device-run --help` lists its options and exit codes; 75 means a lock stayed busy, so touch your Claim and retry.
 - **Focused tests** while developing (one per TDD cycle, never the whole Quickcheck):
   - `scripts/quickcheck -R '<ctest regex>'`;
@@ -47,6 +51,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 
 - C++20 and CMake; follow the style of the surrounding code.
 - Test through public interfaces at agreed seams, with expected values from an independent source (skill `tdd`).
+- Tests of the C++ engine are C++ doctest tests, against the golden data where they need reference values (`docs/REFDATA.md` § Golden first). Python tests check the Python tools (converter, REF, quality), the oracles that write C++ fixtures, and the scripts.
 - Keep host logic separable from device calls, so that most behaviour is testable on the host.
 
 ## Planning
@@ -65,6 +70,6 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 ## Docs
 
 - `docs/DEBUGGING.md`: debugging, tracing and profiling tools for host and device, how to read their output, and the index of Tenstorrent skills.
-- `docs/TESTING_MANUAL.md`: the manual slow checks behind `scripts/fullcheck`.
+- `docs/TESTING_MANUAL.md`: the test-duration rules (thresholds, budgets, opt-in tests, which language) and the manual slow checks behind `scripts/fullcheck`.
 - `docs/REVIEW.md`: the project's review checklist.
 - `docs/REFDATA.md`: the golden data from DeepSeek's code on the RTX 5090: layout, provenance, reading, recapture, the sets, the golden-first testing policy and device bounds.

@@ -2,15 +2,19 @@
 #
 # ttiom_add_test(): how every test is registered.
 #
-#   ttiom_add_test(NAME <n> COMMAND <cmd> [args...] LABEL host|device|model
+#   ttiom_add_test(NAME <n> COMMAND <cmd> [args...] LABEL host|device|model|long
 #                  [TIMEOUT <s>] [LOCKS device|ram ...] [NEEDS TTIOM_<X> ...]
 #                  [WORKING_DIRECTORY <dir>])
 #
 # - The test runs through ttiom-test-guard.sh, which skips it (exit 77) while a
 #   NEEDS option is empty or a lock is missing from TTIOM_LOCKS_HELD. The label
 #   device implies LOCKS device.
-# - TIMEOUT defaults to 120 s (host, device) or 7200 s (model), and is multiplied
-#   by TTIOM_TEST_TIMEOUT_FACTOR.
+# - host and device are the default set, which the Quickcheck runs; model and long are
+#   opt-in. A test case over 5 s needs a one-line reason here; one over 15 min is
+#   model or long, with its run command in a comment (docs/TESTING_MANUAL.md
+#   § Test duration).
+# - TIMEOUT defaults to 120 s (host, device), 3600 s (long) or 7200 s (model), and is
+#   multiplied by TTIOM_TEST_TIMEOUT_FACTOR.
 # - Every non-empty path option reaches the test, so the cache wins over ctest's
 #   environment.
 # - A COMMAND that starts with an executable target runs that target's file, as in
@@ -37,9 +41,9 @@ function(ttiom_add_test)
         endif()
     endforeach()
     if("${arg_LABEL}" STREQUAL "")
-        message(FATAL_ERROR "${where}: LABEL is missing; use one of host, device, model")
+        message(FATAL_ERROR "${where}: LABEL is missing; use one of host, device, model, long")
     endif()
-    _ttiom_require_one_of("${where}" LABEL "${arg_LABEL}" host device model)
+    _ttiom_require_one_of("${where}" LABEL "${arg_LABEL}" host device model long)
 
     set(guard_args --name ${arg_NAME})
     get_property(path_options GLOBAL PROPERTY _ttiom_path_options)
@@ -63,6 +67,7 @@ function(ttiom_add_test)
     set(timeout_host 120)
     set(timeout_device 120)
     set(timeout_model 7200)
+    set(timeout_long 3600)
     set(timeout ${timeout_${arg_LABEL}})
     if(NOT "${arg_TIMEOUT}" STREQUAL "")
         if(NOT arg_TIMEOUT MATCHES "^[1-9][0-9]*$")

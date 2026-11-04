@@ -10,6 +10,7 @@
 # empty, or a --lock is missing from TTIOM_LOCKS_HELD, the comma list of locks that
 # scripts/device-run holds. Otherwise it execs CMD, so the exit status and signals
 # pass through. With --wrap, TTIOM_TEST_WRAPPER (split into words) goes first.
+# CMD gets TTIOM_TEST_NAME=TEST, the name its per-case times carry (test/support/test_times.hpp).
 
 set -u
 
@@ -42,6 +43,7 @@ for lock in "${locks[@]}"; do
     fi
 done
 
+export TTIOM_TEST_NAME=$name
 if [ -n "$wrap" ] && [ -n "${TTIOM_TEST_WRAPPER:-}" ]; then
     read -ra wrapper <<< "$TTIOM_TEST_WRAPPER"
     exec "${wrapper[@]}" "$@"

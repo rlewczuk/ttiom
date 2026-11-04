@@ -11,6 +11,7 @@
 #include <iostream>
 
 #include "host/cpu_features.hpp"
+#include "test_times.hpp"
 
 int main(int argc, char** argv) {
     bool pool_only = false;

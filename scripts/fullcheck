@@ -18,12 +18,12 @@ here=$(dirname "$(realpath "$0")")
 all_steps=(static asan tsan memcheck watcher clang full)
 declare -A about=(
     [static]="cppcheck + clang-tidy-20 on src, app, test (~10 s)"
-    [asan]="ASan + UBSan build, tests except model (~1 min)"
-    [tsan]="TSan build, tests except model (~1 min)"
-    [memcheck]="valgrind memcheck on the test executables except model (~4 min)"
-    [watcher]="tests except model with the tt-metal watcher on (~1 min)"
-    [clang]="clang-20 build with -Wall -Wextra, tests except model (~1 min)"
-    [full]="every test including label model, device and ram locks (up to 2 h)"
+    [asan]="ASan + UBSan build, tests except model and long (~1 min)"
+    [tsan]="TSan build, tests except model and long (~1 min)"
+    [memcheck]="valgrind memcheck on the test executables except model and long (~30 min)"
+    [watcher]="tests except model and long with the tt-metal watcher on (~1 min)"
+    [clang]="clang-20 build with -Wall -Wextra, tests except model and long (~1 min)"
+    [full]="every test including labels model and long, device and ram locks (up to 2 h)"
 )
 if [ "${1:-}" = --list ]; then
     for s in "${all_steps[@]}"; do printf '%-9s %s\n' "$s" "${about[$s]}"; done
@@ -38,15 +38,26 @@ mkdir -p "$out"
 export TT_METAL_LOGS_PATH=$out/tt-logs
 unset TT_METAL_WATCHER TT_METAL_DPRINT_CORES TT_METAL_DEVICE_PROFILER
 
-# tests BUILD LOG [ctest args...]: run ctest through device-run, which takes the device
-# lock (and the ram lock with $ram set), limits the time ($limit, default 1800 s) and
-# resets the device after a failure. Its messages go into LOG with the tests' output.
+# run LOG CMD...: one job, its output (and device-run's messages) appended to LOG.
+run() {
+    local log=$1; shift
+    log_step "$log" tests "$@"
+    "$@" >> "$log" 2>&1
+}
+
+# tests BUILD LOG [ctest args...]: the step's tests through device-run, which limits the
+# time and resets the device after a failure. The host tests run in one job without the
+# device lock (1800 s); each device test runs in a job of its own with
+# the lock, within the device-hold limit (900 s), so that a slow tool (valgrind: up to
+# ~200 s per test) never holds the device for the whole step.
 tests() {
     local build=$1 log=$2; shift 2
-    local cmd=("$here/device-run" --device ${ram:+--ram} --timeout "${limit:-1800}" --
-        ctest --test-dir "$build" --output-on-failure --no-tests=error "$@")
-    log_step "$log" tests "${cmd[@]}"
-    "${cmd[@]}" >> "$log" 2>&1
+    local ctest=(ctest --test-dir "$build" --output-on-failure --no-tests=error) rc=0 name
+    run "$log" "$here/device-run" --timeout 1800 -- "${ctest[@]}" -L host "$@" || rc=1
+    for name in $("${ctest[@]}" -N -L device "$@" | sed -nE 's/^ *Test +#[0-9]+: //p'); do
+        run "$log" "$here/device-run" --device --timeout 900 -- "${ctest[@]}" -R "^$name\$" "$@" || rc=1
+    done
+    return $rc
 }
 
 step_static() {
@@ -65,14 +76,14 @@ step_asan() {
     local log=$1 b=$out/asan
     configure_build "$b" "$log" "-DCMAKE_CXX_FLAGS=-fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=all" \
         -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=address,undefined || return 2
-    LSAN_OPTIONS=suppressions=$supp/lsan.supp UBSAN_OPTIONS=print_stacktrace=1 tests "$b" "$log" -LE model
+    LSAN_OPTIONS=suppressions=$supp/lsan.supp UBSAN_OPTIONS=print_stacktrace=1 tests "$b" "$log" -LE 'model|long'
 }
 
 step_tsan() {
     local log=$1 b=$out/tsan
     configure_build "$b" "$log" "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer" \
         -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread || return 2
-    TSAN_OPTIONS="suppressions=$supp/tsan.supp halt_on_error=0" tests "$b" "$log" -LE model
+    TSAN_OPTIONS="suppressions=$supp/tsan.supp halt_on_error=0" tests "$b" "$log" -LE 'model|long'
 }
 
 step_memcheck() {
@@ -85,7 +96,7 @@ step_memcheck() {
     # The guard puts the wrapper before this project's test executables only, not before uv.
     local wrapper="valgrind --tool=memcheck --leak-check=full --errors-for-leak-kinds=definite --track-origins=yes"
     wrapper+=" --error-exitcode=99 --suppressions=$supp/valgrind.supp --log-file=$b/valgrind.%p.log"
-    TTIOM_TEST_WRAPPER=$wrapper tests "$b" "$log" -LE model
+    TTIOM_TEST_WRAPPER=$wrapper tests "$b" "$log" -LE 'model|long'
     local rc=$?
     local vlogs=("$b"/valgrind.*.log)
     # What valgrind ran, and its verdicts; no log at all means the wrapper reached nothing.
@@ -99,7 +110,7 @@ step_watcher() {
     local log=$1
     configure_build "$top/build" "$log" || return 2
     rm -rf "$TT_METAL_LOGS_PATH/generated/watcher"
-    TT_METAL_WATCHER=1 TT_METAL_WATCHER_APPEND=1 tests "$top/build" "$log" -LE model
+    TT_METAL_WATCHER=1 TT_METAL_WATCHER_APPEND=1 tests "$top/build" "$log" -LE 'model|long'
     local rc=$?
     grep -q 'Watcher detected' "$log" && rc=1
     return $rc
@@ -108,13 +119,14 @@ step_watcher() {
 step_clang() {
     local log=$1 b=$out/clang
     configure_build "$b" "$log" -DCMAKE_CXX_COMPILER=clang++-20 "-DCMAKE_CXX_FLAGS=-Wall -Wextra -Werror" || return 2
-    tests "$b" "$log" -LE model
+    tests "$b" "$log" -LE 'model|long'
 }
 
 step_full() {
     local log=$1
     configure_build "$top/build" "$log" || return 2
-    ram=1 limit=7200 tests "$top/build" "$log"
+    run "$log" "$here/device-run" --device --ram --timeout 7200 -- \
+        ctest --test-dir "$top/build" --output-on-failure --no-tests=error
 }
 
 failed=0 rows=()

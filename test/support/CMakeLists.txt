@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# doctest's main, ttiom::test::require_path and the header-only REF dump reader
+# doctest's main with its per-case times (test_times.hpp), ttiom::test::require_path and the header-only REF dump reader
 # (ref_dump.hpp, which needs nlohmann json), for every C++ test executable.
 find_package(nlohmann_json 3 CONFIG REQUIRED)
 
@@ -8,6 +8,7 @@ add_library(ttiom_test_main STATIC
         main.cpp
         test_paths.cpp
         test_paths.hpp
+        test_times.hpp
         ref_dump.hpp
 )
 

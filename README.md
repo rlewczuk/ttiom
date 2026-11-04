@@ -132,7 +132,10 @@ Usage: `scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [A
 Every test has exactly one ctest label:
 - `host`: no device, under ~16 GB of RAM, no Model Directory and no weight payloads;
 - `device`: opens the device; fixture-sized;
-- `model`: the full model, from the Model Directory or the source weights.
+- `model`: the full model, from the Model Directory or the source weights;
+- `long`: any other test too long for the default set (opt-in).
+
+`host` and `device` are the default set. Default tests stay fast; long ones are opt-in (`docs/TESTING_MANUAL.md` § Test duration).
 
 Tests are registered with `ttiom_add_test()` (`cmake/TtiomTest.cmake`), which sets the label, the timeout and the skip rules. Each area has one doctest executable `test_<area>`, built from `test/test_<area>.cpp` and registered as `<label>_<area>`.
 
@@ -144,12 +147,13 @@ Plain ctest, after building:
 ```sh
 ctest --test-dir build -L host
 scripts/device-run --device -- ctest --test-dir build -L device
+ctest --test-dir build -L long
 scripts/device-run --device --ram --timeout 7200 -- ctest --test-dir build
 ```
 
-The test presets `host`, `device` and `model` select the same labels, e.g. `ctest --preset host`.
+The test presets `host`, `device`, `model` and `long` select the same labels, e.g. `ctest --preset host`.
 
-The Python tests live in `python/tests/`; ctest runs them as `pytest_host`, `pytest_device` and `pytest_model`. Directly:
+The Python tests live in `python/tests/`; ctest runs them as `pytest_host`, `pytest_device`, `pytest_model` and `pytest_long`. Directly:
 
 ```sh
 uv run --project python pytest
@@ -157,7 +161,7 @@ uv run --project python pytest
 
 Their markers (`python/tests/conftest.py`; `--strict-markers` is on):
 - `device`, `ram`: skipped unless that lock is in `TTIOM_LOCKS_HELD`, so run under `scripts/device-run --device` or `--ram`;
-- `model`: for selection only (`-m model`);
+- `model`, `long`: for selection only (`-m model`, `-m long`); the default entries leave them out;
 - `needs("TTIOM_<X>", ...)`: skipped while one of these path options is unset.
 
 `scripts/check-style` checks the C++ files with clang-format (tt-metal's `.clang-format`) and `python/` with ruff; `scripts/check-style --fix` rewrites them. quickcheck runs it first.

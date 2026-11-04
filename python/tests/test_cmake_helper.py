@@ -86,8 +86,8 @@ def test_a_timeout_factor_that_is_not_a_positive_integer_fails_the_configure(scr
 @pytest.mark.parametrize(
     ("factor", "timeouts"),
     [
-        ("1", {"on_host": 120, "on_device": 120, "on_model": 7200, "own": 300}),
-        ("20", {"on_host": 2400, "on_device": 2400, "on_model": 144000, "own": 6000}),
+        ("1", {"on_host": 120, "on_device": 120, "on_model": 7200, "on_long": 3600, "own": 300}),
+        ("20", {"on_host": 2400, "on_device": 2400, "on_model": 144000, "on_long": 72000, "own": 6000}),
     ],
 )
 def test_the_timeout_is_the_label_default_or_its_own_times_the_factor(scratch, factor, timeouts):
@@ -95,10 +95,24 @@ def test_the_timeout_is_the_label_default_or_its_own_times_the_factor(scratch, f
         "ttiom_add_test(NAME on_host COMMAND true LABEL host)\n"
         "ttiom_add_test(NAME on_device COMMAND true LABEL device)\n"
         "ttiom_add_test(NAME on_model COMMAND true LABEL model)\n"
+        "ttiom_add_test(NAME on_long COMMAND true LABEL long)\n"
         "ttiom_add_test(NAME own COMMAND true LABEL host TIMEOUT 300)\n",
         f"-DTTIOM_TEST_TIMEOUT_FACTOR={factor}",
     )
     assert {name: properties["TIMEOUT"] for name, properties in scratch.registered().items()} == timeouts
+
+
+def test_a_long_test_is_left_out_of_the_default_labels(scratch):
+    scratch.configure(
+        "ttiom_add_test(NAME on_host COMMAND true LABEL host)\n"
+        "ttiom_add_test(NAME on_long COMMAND true LABEL long LOCKS device)\n"
+    )
+    assert {name: properties["LABELS"] for name, properties in scratch.registered().items()} == {
+        "on_host": ["host"],
+        "on_long": ["long"],
+    }
+    statuses, _ = scratch.run("-L", "host|device")
+    assert statuses == {"on_host": "Passed"}
 
 
 def test_the_exit_status_of_the_command_decides_pass_or_fail(scratch):
@@ -115,12 +129,12 @@ def test_the_exit_status_of_the_command_decides_pass_or_fail(scratch):
     [
         pytest.param(
             "NAME t COMMAND true",
-            "ttiom_add_test(t): LABEL is missing; use one of host, device, model",
+            "ttiom_add_test(t): LABEL is missing; use one of host, device, model, long",
             id="no LABEL",
         ),
         pytest.param(
             "NAME t COMMAND true LABEL gpu",
-            "ttiom_add_test(t): LABEL gpu is not one of host, device, model",
+            "ttiom_add_test(t): LABEL gpu is not one of host, device, model, long",
             id="LABEL gpu",
         ),
         pytest.param(
@@ -305,3 +319,15 @@ def test_require_path_gives_a_set_option_and_throws_naming_an_empty_one(cxx, env
     statuses, output = cxx.run("-R", "^paths$", **environment)
     assert statuses == {"paths": "Passed"}, output
     assert "test cases: 2 | 2 passed" in output
+
+
+def test_a_doctest_executable_appends_each_case_and_its_seconds_to_ttiom_test_times(cxx, tmp_path):
+    times = tmp_path / "times.tsv"
+    statuses, output = cxx.run("-R", "^paths$", TTIOM_TEST_TIMES=str(times))
+    assert statuses == {"paths": "Passed"}, output
+    rows = [line.split("\t") for line in times.read_text().splitlines()]
+    assert [(name, case) for _, name, case in rows] == [
+        ("paths", "require_path gives the value of a set option"),
+        ("paths", "require_path throws naming an empty option"),
+    ]
+    assert all(float(seconds) >= 0 for seconds, _, _ in rows)

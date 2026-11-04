@@ -12,11 +12,11 @@ ROOT = TESTS.parent.parent
 @pytest.fixture
 def inner(pytester, monkeypatch):
     # The inner session gets the shipped pytest.ini and conftest.py, and not the outer TTIOM_LOCKS_HELD or
-    # TTIOM_MODEL_DIR (an outer device-run or machine.env may set them).
+    # TTIOM_MODEL_DIR (an outer device-run or machine.env may set them), nor the outer per-case times file.
     pytester.makeini((ROOT / "pytest.ini").read_text())
     pytester.makeconftest((TESTS / "conftest.py").read_text())
-    monkeypatch.delenv("TTIOM_LOCKS_HELD", raising=False)
-    monkeypatch.delenv("TTIOM_MODEL_DIR", raising=False)
+    for name in ("TTIOM_LOCKS_HELD", "TTIOM_MODEL_DIR", "TTIOM_TEST_TIMES", "TTIOM_TEST_NAME"):
+        monkeypatch.delenv(name, raising=False)
     return pytester
 
 
@@ -149,3 +149,47 @@ def test_selecting_model_with_no_model_tests_exits_0(inner):
     result = inner.runpytest("-m", "model", "test_host.py")
     result.assert_outcomes(deselected=1)
     assert result.ret == pytest.ExitCode.OK
+
+
+LONG_TEST = """
+import pytest
+
+@pytest.mark.long
+def test_too_long_for_the_default_run():
+    pass
+
+def test_on_the_host():
+    pass
+"""
+
+
+def test_long_is_left_out_of_the_default_selection_and_selected_by_long(inner):
+    inner.makepyfile(test_long=LONG_TEST)
+    inner.runpytest("-m", "not device and not model and not long", "test_long.py").assert_outcomes(
+        passed=1, deselected=1
+    )
+    inner.runpytest("-m", "long and not model", "test_long.py").assert_outcomes(passed=1, deselected=1)
+
+
+TIMED_TESTS = """
+import time
+
+def test_quick():
+    pass
+
+def test_slow():
+    time.sleep(0.2)
+"""
+
+
+def test_each_item_appends_its_seconds_to_ttiom_test_times(inner, monkeypatch, tmp_path):
+    times = tmp_path / "times.tsv"
+    monkeypatch.setenv("TTIOM_TEST_TIMES", str(times))
+    monkeypatch.setenv("TTIOM_TEST_NAME", "pytest_host")
+    inner.makepyfile(test_timed=TIMED_TESTS)
+    inner.runpytest("test_timed.py").assert_outcomes(passed=2)
+    lines = (line.split("\t") for line in times.read_text().splitlines())
+    rows = {case: (float(seconds), name) for seconds, name, case in lines}
+    assert set(rows) == {"test_timed.py::test_quick", "test_timed.py::test_slow"}
+    assert {name for _, name in rows.values()} == {"pytest_host"}
+    assert rows["test_timed.py::test_slow"][0] >= 0.2 > rows["test_timed.py::test_quick"][0]

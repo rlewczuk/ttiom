@@ -5,10 +5,11 @@ import argparse
 import sys
 
 from ttiom import paths
-from ttiom.convert import strata, verify
+from ttiom.convert import build, strata, verify
 
 # Each module has add_parser(subparsers) -> ArgumentParser and run(args) -> int.
-COMMANDS = (strata, verify)
+COMMANDS = (build, strata, verify)
+DEFAULT = "build"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -17,13 +18,14 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", metavar="COMMAND")
     for module in COMMANDS:
         module.add_parser(sub).set_defaults(run=module.run)
+    argv = list(sys.argv[1:] if argv is None else argv)
+    # build is assumed unless a subcommand is named; -h first keeps the list of subcommands.
+    if not argv or (argv[0] not in sub.choices and argv[0] not in ("-h", "--help")):
+        argv.insert(0, DEFAULT)
     try:
         args = parser.parse_args(argv)
     except SystemExit as e:
         return e.code if isinstance(e.code, int) else 2
-    if args.command is None:
-        parser.print_usage(sys.stderr)
-        return 2
     try:
         return args.run(args)
     except (ValueError, OSError, paths.PathNotSet) as e:

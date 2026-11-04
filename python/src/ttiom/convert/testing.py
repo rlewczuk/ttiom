@@ -349,3 +349,53 @@ def write_mini_ista(
     writer.write_tensors_to_file()
     writer.close()
     return root
+
+
+MINI_PROFILE_TOKENS = 1000
+MINI_PROFILE_SOURCE = "ttiom.convert.testing"
+
+
+def write_mini_profile(path: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed: int = 0) -> Path:
+    """A Usage Profile of the mini layers × experts at `path`: per layer, k · tokens picks drawn uniformly over the
+    experts (k = the mini n_activated_experts). Returns `path`."""
+    from ttiom.convert.plan import MODEL_NAME
+    from ttiom.ref import usage_profile
+
+    k = mini_args(shape).n_activated_experts
+    rng = np.random.default_rng(seed)
+    counts = np.stack(
+        [rng.multinomial(k * MINI_PROFILE_TOKENS, [1 / shape.experts] * shape.experts) for _ in range(shape.layers)]
+    )
+    profile = usage_profile.UsageProfile(counts, k, MINI_PROFILE_TOKENS, MINI_PROFILE_SOURCE, MODEL_NAME)
+    usage_profile.write(path, profile)
+    return Path(path)
+
+
+@dataclasses.dataclass(frozen=True)
+class MiniDir:
+    checkpoint: Path
+    ista: Path
+    profile: Path
+    model: Path
+    model_shape: dict  # model_shape(shape): VERIFY's and LOADER's ModelShape
+
+
+def build_mini_dir(root: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed: int = 0, jobs: int = 2) -> MiniDir:
+    """The mini sources in root/checkpoint, root/ista and root/profile/usage-profile.shipped, and the Model
+    Directory ttiom-convert build makes of them in root/model."""
+    from ttiom.convert import build
+
+    root = Path(root)
+    d = MiniDir(
+        root / "checkpoint",
+        root / "ista",
+        root / "profile" / "usage-profile.shipped",
+        root / "model",
+        model_shape(shape),
+    )
+    write_mini_checkpoint(d.checkpoint, shape, seed)
+    write_mini_ista(d.ista, d.checkpoint, seed=seed)
+    d.profile.parent.mkdir(parents=True, exist_ok=True)
+    write_mini_profile(d.profile, shape, seed)
+    build.build(d.checkpoint, d.ista, d.model, jobs, False, profile=d.profile)
+    return d

@@ -117,9 +117,11 @@ def test_cli_help_lists_strata_profile(capsys):
     assert "strata-profile" in capsys.readouterr().out
 
 
-def test_cli_without_a_subcommand_prints_the_usage_and_exits_2(capsys):
-    assert cli.main([]) == 2
-    assert capsys.readouterr().err.startswith("usage: ttiom-convert")
+def test_cli_without_a_subcommand_runs_build(monkeypatch, capsys):
+    for name in ("TTIOM_CHECKPOINT_DIR", "TTIOM_ISTA_DIR", "TTIOM_MODEL_DIR"):
+        monkeypatch.delenv(name, raising=False)
+    assert cli.main([]) == 1
+    assert capsys.readouterr().err.startswith("ttiom-convert: error: TTIOM_CHECKPOINT_DIR is not set")
 
 
 def test_cli_without_out_exits_2(tmp_path, capsys):

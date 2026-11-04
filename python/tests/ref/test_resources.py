@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import mmap
+import subprocess
+import sys
 import time
 
 from ttiom.ref import resources
@@ -39,3 +41,32 @@ def test_summary_format():
     assert resources.Usage(peak_rss_anon=45_670_000_000, wall_s=1234.5).summary() == (
         "wall 1234.5 s, peak RssAnon 45.67 GB"
     )
+
+
+_HOLD_256_MB = """
+import sys, time
+buf = bytearray(b"\\x01") * (256 << 20)
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+
+def test_pids_add_a_childs_anonymous_memory():
+    child = subprocess.Popen([sys.executable, "-c", _HOLD_256_MB], stdout=subprocess.PIPE, text=True)
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        with resources.sample(interval=0.05, pids=lambda: [child.pid]) as tree:
+            with resources.sample(interval=0.05) as alone:
+                time.sleep(0.2)
+    finally:
+        child.kill()
+        child.wait()
+    assert tree.peak_rss_anon >= alone.peak_rss_anon + (256 << 20)
+
+
+def test_a_pid_that_exits_while_sampled_counts_zero():
+    child = subprocess.Popen([sys.executable, "-c", "pass"])
+    with resources.sample(interval=0.02, pids=lambda: [child.pid, 2**22 + 1]) as usage:
+        child.wait()  # a zombie, then reaped: no RssAnon, then no /proc entry
+        time.sleep(0.1)
+    assert usage.peak_rss_anon > 0

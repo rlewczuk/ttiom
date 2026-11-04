@@ -27,6 +27,9 @@ PACK_D, ENGRAM_D = 1 << 24, 1 << 16
 MINI_LAYERS = 1  # the layers of LOADER's Pack variants (test/loader/fixtures/pack.py MINI)
 
 
+# The file's first item (test_quick_check_names_manifest_json_when_it_is_missing) pays this setup: ~3 s quiet
+# (load 15-17), up to 6 s at load 33; no faster version keeps its coverage (002-ENGINE/CONVERT-VERIFY-FIXTURE-FAST,
+# 002-ENGINE/SLOW-UNDER-LOAD-REASONS).
 @pytest.fixture(scope="session")
 def out(tmp_path_factory) -> Path:
     out = tmp_path_factory.mktemp("loader-fixtures")

@@ -45,6 +45,8 @@ th::Batch every_third_expert(th::Batch b) {
 }  // namespace
 
 TEST_SUITE("determinism") {
+    // ~3 s quiet (load 12-16), up to 6.5 s at load ~29; no faster version keeps its coverage
+    // (002-ENGINE/HOSTEXP-DETERMINISM-FAST, 002-ENGINE/SLOW-UNDER-LOAD-REASONS).
     TEST_CASE("y is identical bit for bit at pool sizes 1, 2, 5, 15 and 16") {
         const auto cpus = th::allowed_cpus();
         const std::vector<Named> inputs = {

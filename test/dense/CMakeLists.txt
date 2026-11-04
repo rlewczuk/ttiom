@@ -44,6 +44,40 @@ target_link_libraries(test_dense_device_threads
 
 ttiom_add_test(NAME dense_device_threads COMMAND test_dense_device_threads LABEL device)
 
+# TABLES: the layer table, the step tables and the state writes (src/dense/), on the host and on the device.
+add_executable(test_dense_tables_host
+        test_dense_tables_host.cpp
+)
+
+target_include_directories(test_dense_tables_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_tables_host
+    PRIVATE
+        libttiom
+        ttiom_test_main
+)
+
+ttiom_add_test(NAME host_dense_tables COMMAND test_dense_tables_host LABEL host)
+
+add_executable(test_dense_tables
+        test_dense_tables.cpp
+)
+
+target_include_directories(test_dense_tables
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_tables
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME device_dense_tables COMMAND test_dense_tables LABEL device)
+
 # TESTKIT: the host support library's own tests; the golden half reads the real sets.
 foreach(area dense_testkit dense_testkit_golden)
   add_executable(test_${area}

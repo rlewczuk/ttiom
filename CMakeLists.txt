@@ -34,6 +34,17 @@ add_library(libttiom STATIC
         src/dense/cpu_mask.hpp
         src/dense/device.cpp
         include/ttiom/dense/device.hpp
+        include/ttiom/dense/step.hpp
+        src/dense/kv_state.cpp
+        src/dense/kv_state.hpp
+        src/dense/kv_write.cpp
+        src/dense/kv_write.hpp
+        src/dense/layer_table.cpp
+        src/dense/layer_table.hpp
+        src/dense/model_args.cpp
+        src/dense/model_args.hpp
+        src/dense/step_tables.cpp
+        src/dense/step_tables.hpp
 )
 
 set_target_properties(libttiom PROPERTIES

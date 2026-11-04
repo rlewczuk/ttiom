@@ -1,0 +1,481 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// TABLES on the host: ModelArgs, the layer table, the step tables and the step checks. Expected values come
+// from the config literal, model.py and docs/architecture.md § 3.3; never opens the device.
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+#include "dense/layer_table.hpp"
+#include "dense/model_args.hpp"
+#include "dense/step_tables.hpp"
+#include "dense_model_config.hpp"
+#include "ttiom/dense/step.hpp"
+
+using ttiom::dense::Candidates;
+using ttiom::dense::check_step;
+using ttiom::dense::compute_step_tables;
+using ttiom::dense::Config;
+using ttiom::dense::HostStepTables;
+using ttiom::dense::kSentinel;
+using ttiom::dense::KvGroup;
+using ttiom::dense::kWindow;
+using ttiom::dense::LayerInfo;
+using ttiom::dense::LayerTable;
+using ttiom::dense::Logits;
+using ttiom::dense::Mode;
+using ttiom::dense::ModelArgs;
+using ttiom::dense::Step;
+using ttiom::test::dense::kModelConfigJson;
+
+namespace {
+
+ModelArgs model_args() { return ModelArgs::parse(kModelConfigJson); }
+
+constexpr std::uint32_t X = kSentinel;
+
+// Row i of window_slots.
+std::vector<std::uint32_t> window_row(const HostStepTables& t, int i) {
+    const auto first = t.window_slots.begin() + static_cast<std::ptrdiff_t>(i) * kWindow;
+    return {first, first + kWindow};
+}
+
+// first .. last, then sentinels up to 128 entries.
+std::vector<std::uint32_t> listed(std::uint32_t first, std::uint32_t last) {
+    std::vector<std::uint32_t> v;
+    for (std::uint32_t q = first; q <= last; ++q) {
+        v.push_back(q);
+    }
+    v.resize(kWindow, X);
+    return v;
+}
+
+std::vector<std::uint32_t> padded(std::vector<std::uint32_t> v, int R) {
+    v.resize(R, 0);
+    return v;
+}
+
+std::vector<std::uint32_t> targets(std::vector<std::uint32_t> v, int R) {
+    v.resize(R, X);
+    return v;
+}
+
+}  // namespace
+
+TEST_CASE("ModelArgs parses the model config") {
+    const ModelArgs args = model_args();
+    CHECK(args.vocab_size == 129280);
+    CHECK(args.dim == 5120);
+    CHECK(args.n_layers == 40);
+    CHECK(args.head_dim == 512);
+    CHECK(args.index_head_dim == 128);
+    CHECK(args.window_size == 128);
+    std::vector<int> ratios{0, 0};
+    ratios.insert(ratios.end(), 18, 2);
+    ratios.insert(ratios.end(), 20, 1);
+    CHECK(args.compress_ratios == ratios);
+    CHECK(args.kv_source_layers == std::vector<int>{2, 8, 14, 20});
+    CHECK(args.index_source_layers == std::vector<int>{2, 8, 14, 20, 24, 28, 32, 36});
+    CHECK(args.candidate_source_layer == 20);
+}
+
+TEST_CASE("ModelArgs names a missing key") {
+    const auto full = nlohmann::json::parse(kModelConfigJson);
+    for (const char* key :
+         {"vocab_size",
+          "dim",
+          "n_layers",
+          "head_dim",
+          "index_head_dim",
+          "window_size",
+          "compress_ratios",
+          "kv_source_layers",
+          "index_source_layers",
+          "candidate_source_layer"}) {
+        CAPTURE(key);
+        auto config = full;
+        config.erase(key);
+        try {
+            ModelArgs::parse(config.dump());
+            FAIL("no exception");
+        } catch (const std::invalid_argument& e) {
+            CHECK(std::string(e.what()).find(key) != std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("LayerTable at 131,072 positions and chunk 2,048 follows docs/architecture.md § 3.3") {
+    const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048);
+    CHECK(table.ring_slots() == 2'176);
+
+    // Per layer: ratio, KV source, owns_kv, index source, computes_topk, candidates (ARCH § 3.3's table).
+    struct Expected {
+        int ratio, kv_source;
+        bool owns_kv;
+        int index_source;
+        bool computes_topk;
+        Candidates candidates;
+    };
+    const auto none = Candidates::none;
+    const Expected window{0, -1, false, -1, false, none};
+    std::vector<Expected> expected{window, window};
+    for (int source : {2, 8, 14}) {
+        expected.push_back({2, source, true, source, true, none});
+        expected.insert(expected.end(), 5, {2, source, false, source, false, none});
+    }
+    expected.push_back({1, 20, true, 20, true, Candidates::computes});
+    expected.insert(expected.end(), 3, {1, 20, false, 20, false, none});
+    for (int source : {24, 28, 32, 36}) {
+        expected.push_back({1, 20, false, source, true, Candidates::applies});
+        expected.insert(expected.end(), 3, {1, 20, false, source, false, none});
+    }
+    REQUIRE(expected.size() == 40);
+    for (int layer = 0; layer < 40; ++layer) {
+        CAPTURE(layer);
+        const LayerInfo& info = table[layer];
+        const Expected& e = expected[layer];
+        CHECK(info.compress_ratio == e.ratio);
+        CHECK(info.kv_source == e.kv_source);
+        CHECK(info.owns_kv == e.owns_kv);
+        CHECK(info.index_source == e.index_source);
+        CHECK(info.computes_topk == e.computes_topk);
+        CHECK(info.candidates == e.candidates);
+    }
+
+    // Groups: {0,1}, {2-7}, {8-13}, {14-19}, {20-39}; rings of 2,176 slots, then the compressed rows.
+    struct Group {
+        int source, ratio, first, last;
+        std::int64_t compressed_base, compressed_rows, rows;
+    };
+    const std::vector<Group> groups{
+        {-1, 0, 0, 1, -1, 0, 4'352},
+        {2, 2, 2, 7, 13'056, 65'536, 78'592},
+        {8, 2, 8, 13, 13'056, 65'536, 78'592},
+        {14, 2, 14, 19, 13'056, 65'536, 78'592},
+        {20, 1, 20, 39, 43'520, 131'072, 174'592},
+    };
+    REQUIRE(table.groups().size() == groups.size());
+    for (std::size_t g = 0; g < groups.size(); ++g) {
+        CAPTURE(g);
+        const KvGroup& got = table.groups()[g];
+        const Group& e = groups[g];
+        CHECK(got.source == e.source);
+        CHECK(got.ratio == e.ratio);
+        std::vector<int> layers;
+        for (int l = e.first; l <= e.last; ++l) {
+            layers.push_back(l);
+        }
+        CHECK(got.layers == layers);
+        CHECK(got.compressed_base == e.compressed_base);
+        CHECK(got.compressed_rows == e.compressed_rows);
+        CHECK(got.rows == e.rows);
+        for (std::size_t j = 0; j < layers.size(); ++j) {
+            CAPTURE(j);
+            CHECK(table[layers[j]].kv_group == static_cast<int>(g));
+            CHECK(table[layers[j]].ring_base == static_cast<std::int64_t>(j) * 2'176);
+        }
+    }
+}
+
+TEST_CASE("LayerTable ring slots are 128 + max(32, chunk_tokens)") {
+    CHECK(LayerTable::build(model_args(), 131'072, 32).ring_slots() == 160);
+    CHECK(LayerTable::build(model_args(), 4'096, 16).ring_slots() == 160);
+    CHECK(LayerTable::build(model_args(), 4'096, 1'024).ring_slots() == 1'152);
+}
+
+TEST_CASE("LayerTable rejects a window other than the window lists' 128 entries") {
+    ModelArgs args = model_args();
+    args.window_size = 64;
+    CHECK_THROWS_AS(LayerTable::build(args, 4'096, 2'048), std::invalid_argument);
+}
+
+TEST_CASE("LayerTable rejects a layer without a KV source") {
+    ModelArgs args = model_args();
+    args.kv_source_layers = {8, 14, 20};  // layers 2-7 compress, but nothing before them owns KV
+    CHECK_THROWS_AS(LayerTable::build(args, 4'096, 2'048), std::invalid_argument);
+}
+
+TEST_CASE("compute_step_tables: window lists equal get_window_topk_idxs mapped to positions") {
+    const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048);  // S = 2,176
+
+    // start_pos 0 with 300 rows (model.py 419-422): slots are positions below S.
+    const HostStepTables prefill = compute_step_tables(table, 0, 300, 2'048);
+    CHECK(window_row(prefill, 0) == listed(0, 0));
+    CHECK(window_row(prefill, 127) == listed(0, 127));
+    CHECK(window_row(prefill, 200) == listed(73, 200));
+    // Padding rows list slot 0, then sentinels.
+    CHECK(window_row(prefill, 300) == listed(0, 0));
+    CHECK(window_row(prefill, 2'047) == listed(0, 0));
+
+    CHECK(window_row(compute_step_tables(table, 5, 1, 32), 0) == listed(0, 5));
+    CHECK(window_row(compute_step_tables(table, 200, 1, 32), 0) == listed(73, 200));
+
+    // Across the wrap: positions 2,073 .. 2,200 sit in slots 2,073 .. 2,175, then 0 .. 24.
+    std::vector<std::uint32_t> wrapped = listed(2'073, 2'175);
+    wrapped.resize(103);
+    for (std::uint32_t s = 0; s <= 24; ++s) {
+        wrapped.push_back(s);
+    }
+    CHECK(window_row(compute_step_tables(table, 2'200, 1, 32), 0) == wrapped);
+}
+
+TEST_CASE("compute_step_tables: per-row values and targets of short steps") {
+    const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048);
+    const int R = 32;
+
+    // Rows at 5, 6, 7: 6 shares its group with 7 in the step, so writes no compressed row.
+    const HostStepTables a = compute_step_tables(table, 5, 3, R);
+    CHECK(a.R == R);
+    CHECK(a.rows == 3);
+    CHECK(a.start_pos == 5);
+    CHECK(a.positions == padded({5, 6, 7}, R));
+    CHECK(a.group_pos2 == padded({4, 6, 6}, R));
+    CHECK(a.visible2 == padded({3, 3, 4}, R));
+    CHECK(a.visible1 == padded({6, 7, 8}, R));
+    CHECK(a.valid_len2 == std::vector<std::uint32_t>{4});
+    CHECK(a.valid_len1 == std::vector<std::uint32_t>{8});
+    CHECK(a.window_rows == targets({5, 6, 7}, R));
+    CHECK(a.compressed_rows2 == targets({2, X, 3}, R));
+    CHECK(a.compressed_rows1 == targets({5, 6, 7}, R));
+    CHECK(a.state_rows2 == targets({}, R));
+
+    // One row at the even position 10: the partial row 5 and the state slot 0.
+    const HostStepTables b = compute_step_tables(table, 10, 1, R);
+    CHECK(b.compressed_rows2 == targets({5}, R));
+    CHECK(b.state_rows2 == targets({0}, R));
+    CHECK(b.valid_len2 == std::vector<std::uint32_t>{5});
+    CHECK(b.visible2 == padded({5}, R));
+
+    // Ring slots wrap at S.
+    CHECK(compute_step_tables(table, 2'175, 2, R).window_rows == targets({2'175, 0}, R));
+}
+
+TEST_CASE("compute_step_tables: zero rows are all padding") {
+    const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048);
+    const HostStepTables t = compute_step_tables(table, 0, 0, 32);
+    CHECK(t.positions == padded({}, 32));
+    CHECK(t.valid_len2 == std::vector<std::uint32_t>{0});
+    CHECK(t.window_rows == targets({}, 32));
+    CHECK(t.state_rows2 == targets({}, 32));
+    for (int i = 0; i < 32; ++i) {
+        CHECK(window_row(t, i) == listed(0, 0));
+    }
+}
+
+TEST_CASE("compute_step_tables rejects rows outside the shape or the context") {
+    const LayerTable table = LayerTable::build(model_args(), 4'096, 2'048);
+    CHECK_THROWS_AS(compute_step_tables(table, 0, 33, 32), std::invalid_argument);
+    CHECK_THROWS_AS(compute_step_tables(table, 0, -1, 32), std::invalid_argument);
+    CHECK_THROWS_AS(compute_step_tables(table, 4'090, 7, 32), std::invalid_argument);
+    CHECK_NOTHROW(compute_step_tables(table, 4'090, 6, 32));
+}
+
+TEST_CASE("compute_step_tables rejects a step that would overwrite a slot its own rows read") {
+    // S = 160 at chunk 32: a row at p0 reads p0 - 127, so a step may write at most 160 - 127 = 33 rows.
+    const LayerTable table = LayerTable::build(model_args(), 4'096, 32);
+    CHECK_NOTHROW(compute_step_tables(table, 300, 33, 2'048));
+    CHECK_THROWS_AS(compute_step_tables(table, 300, 34, 2'048), std::invalid_argument);
+}
+
+namespace {
+
+// The device's shared attention state as the step tables address it, holding the position that last wrote
+// each row (-1: never written). Each step goes through check_step, writes every target, then checks what
+// each valid row would read (model.py 410-427, 458-486, 563-568).
+class StateModel {
+public:
+    StateModel(const LayerTable& table, const Config& config) :
+        table_(table),
+        config_(config),
+        ring_(table.ring_slots(), -1),
+        compressed2_((config.context_length + 1) / 2, -1),
+        compressed1_(config.context_length, -1) {}
+
+    void step(Mode mode, int rows) {
+        CAPTURE(position_);
+        CAPTURE(rows);
+        const std::vector<std::int32_t> tokens(rows, 1);
+        const int R = check_step(
+            Step{.mode = mode, .tokens = tokens, .start_pos = position_, .logits = Logits::None},
+            position_,
+            config_,
+            129'280);
+        const HostStepTables t = compute_step_tables(table_, position_, rows, R);
+        REQUIRE(t.R == R);
+        REQUIRE(t.rows == rows);
+
+        // The odd first row of a step pools with the even row the step before left in the state.
+        if (position_ % 2 == 1) {
+            CHECK(state_ == position_ - 1);
+        }
+        check_targets(t.window_rows, rows, table_.ring_slots());
+        check_targets(t.compressed_rows2, rows, compressed2_.size());
+        check_targets(t.compressed_rows1, rows, compressed1_.size());
+        check_targets(t.state_rows2, rows, 1);
+        for (int i = 0; i < rows; ++i) {
+            const std::int64_t p = position_ + i;
+            write(ring_, t.window_rows[i], p);
+            write(compressed2_, t.compressed_rows2[i], p);
+            write(compressed1_, t.compressed_rows1[i], p);
+            if (t.state_rows2[i] != kSentinel) {
+                CHECK(i == rows - 1);
+                CHECK(p % 2 == 0);
+                state_ = p;
+            }
+        }
+
+        for (int i = 0; i < rows; ++i) {
+            const std::int64_t p = position_ + i;
+            CAPTURE(p);
+            CHECK(t.positions[i] == p);
+            CHECK(t.group_pos2[i] == p - p % 2);
+            check_window(t, i, p);
+            CHECK(t.visible2[i] == (p + 1) / 2);
+            CHECK(t.visible1[i] == p + 1);
+            for (std::uint32_t j = 0; j < t.visible2[i]; ++j) {
+                if (compressed2_[j] != 2 * j + 1) {
+                    FAIL_CHECK("ratio-2 row " << j << " last written by " << compressed2_[j]);
+                    break;
+                }
+            }
+            for (std::uint32_t j = 0; j < t.visible1[i]; ++j) {
+                if (compressed1_[j] != j) {
+                    FAIL_CHECK("ratio-1 row " << j << " last written by " << compressed1_[j]);
+                    break;
+                }
+            }
+        }
+        for (int i = rows; i < R; ++i) {
+            CHECK(t.positions[i] == 0);
+            CHECK(t.visible2[i] == 0);
+            CHECK(window_row(t, i) == listed(0, 0));
+        }
+        CHECK(t.valid_len2 == std::vector<std::uint32_t>{static_cast<std::uint32_t>((position_ + rows) / 2)});
+        CHECK(t.valid_len1 == std::vector<std::uint32_t>{static_cast<std::uint32_t>(position_ + rows)});
+        position_ += rows;
+    }
+
+    std::int64_t position() const { return position_; }
+    std::int64_t state() const { return state_; }
+
+private:
+    static void write(std::vector<std::int64_t>& rows, std::uint32_t target, std::int64_t p) {
+        if (target != kSentinel) {
+            rows.at(target) = p;
+        }
+    }
+
+    // Distinct targets inside the destination; padding rows hold only the sentinel.
+    static void check_targets(const std::vector<std::uint32_t>& targets, int rows, std::size_t size) {
+        std::set<std::uint32_t> seen;
+        for (std::size_t i = 0; i < targets.size(); ++i) {
+            if (static_cast<int>(i) >= rows) {
+                CHECK(targets[i] == kSentinel);
+            } else if (targets[i] != kSentinel) {
+                CHECK(targets[i] < size);
+                CHECK(seen.insert(targets[i]).second);
+            }
+        }
+    }
+
+    // The listed slots hold exactly max(0, p - 127) .. p, valid entries first.
+    void check_window(const HostStepTables& t, int i, std::int64_t p) const {
+        const std::vector<std::uint32_t> slots = window_row(t, i);
+        std::vector<std::int64_t> held;
+        std::size_t n = 0;
+        for (; n < slots.size() && slots[n] != kSentinel; ++n) {
+            held.push_back(ring_.at(slots[n]));
+        }
+        for (std::size_t k = n; k < slots.size(); ++k) {
+            CHECK(slots[k] == kSentinel);
+        }
+        std::sort(held.begin(), held.end());
+        std::vector<std::int64_t> expected;
+        for (std::int64_t q = std::max<std::int64_t>(0, p - 127); q <= p; ++q) {
+            expected.push_back(q);
+        }
+        CHECK(held == expected);
+    }
+
+    const LayerTable& table_;
+    Config config_;
+    std::int64_t position_ = 0;
+    std::vector<std::int64_t> ring_, compressed2_, compressed1_;
+    std::int64_t state_ = -1;
+};
+
+}  // namespace
+
+TEST_CASE("ring model: a step sequence that wraps the ring twice") {
+    const Config config{};
+    const LayerTable table = LayerTable::build(model_args(), config.context_length, config.chunk_tokens);
+    StateModel model(table, config);
+    model.step(Mode::Prefill, 2'048);
+    model.step(Mode::Prefill, 2'048);
+    model.step(Mode::Prefill, 1'000);  // R = 2,048, 1,048 padding rows
+    model.step(Mode::Prefill, 20);     // R = 32
+    for (int i = 0; i < 40; ++i) {
+        model.step(Mode::Decode, 1);
+    }
+    for (int i = 0; i < 4; ++i) {
+        model.step(Mode::Score, 16);
+    }
+    CHECK(model.position() == 5'220);
+    CHECK(model.position() > 2 * table.ring_slots());
+}
+
+TEST_CASE("ring model: the compressor state after a prefill (model.py 467-472)") {
+    const Config config{};
+    const LayerTable table = LayerTable::build(model_args(), config.context_length, config.chunk_tokens);
+    for (int rows : {21, 20, 1'001, 1'000}) {
+        CAPTURE(rows);
+        StateModel model(table, config);
+        model.step(Mode::Prefill, rows);
+        // Odd length: slot 0 holds the last token; even: untouched.
+        CHECK(model.state() == (rows % 2 == 1 ? rows - 1 : -1));
+        model.step(Mode::Decode, 1);  // the odd first row pools with it
+    }
+}
+
+TEST_CASE("check_step returns R and rejects bad steps") {
+    const Config config{.context_length = 4'096, .chunk_tokens = 2'048};
+    const int vocab = 129'280;
+    const auto r_of = [&](Mode mode, int rows, std::int64_t start_pos = 0, Logits logits = Logits::Last) {
+        const std::vector<std::int32_t> tokens(rows, 7);
+        return check_step(Step{mode, tokens, start_pos, logits}, start_pos, config, vocab);
+    };
+    CHECK(r_of(Mode::Decode, 1) == 32);
+    CHECK(r_of(Mode::Score, 16) == 32);
+    CHECK(r_of(Mode::Prefill, 32) == 32);
+    CHECK(r_of(Mode::Prefill, 33) == 2'048);
+    CHECK(r_of(Mode::Score, 16, 0, Logits::All) == 32);
+
+    CHECK_THROWS_AS(r_of(Mode::Prefill, 0), std::invalid_argument);
+    CHECK_THROWS_AS(r_of(Mode::Decode, 2), std::invalid_argument);
+    CHECK_THROWS_AS(r_of(Mode::Score, 17), std::invalid_argument);
+    CHECK_THROWS_AS(r_of(Mode::Prefill, 2'049), std::invalid_argument);
+    for (std::int32_t token : {-1, vocab}) {
+        CAPTURE(token);
+        const std::vector<std::int32_t> tokens{3, token};
+        CHECK_THROWS_AS(
+            check_step(Step{Mode::Prefill, tokens, 0, Logits::Last}, 0, config, vocab), std::invalid_argument);
+    }
+    const std::vector<std::int32_t> one{5};
+    CHECK(check_step(Step{Mode::Decode, one, 100, Logits::Last}, 100, config, vocab) == 32);
+    CHECK(check_step(Step{Mode::Decode, one, 0, Logits::Last}, 100, config, vocab) == 32);
+    CHECK_THROWS_AS(check_step(Step{Mode::Decode, one, 99, Logits::Last}, 100, config, vocab), std::invalid_argument);
+    CHECK(check_step(Step{Mode::Decode, one, 4'095, Logits::Last}, 4'095, config, vocab) == 32);
+    CHECK_THROWS_AS(
+        check_step(Step{Mode::Decode, one, 4'096, Logits::Last}, 4'096, config, vocab), std::invalid_argument);
+    CHECK_THROWS_AS(r_of(Mode::Prefill, 2'048, 2'049), std::invalid_argument);
+    CHECK_THROWS_AS(r_of(Mode::Prefill, 2'048, 0, Logits::All), std::invalid_argument);
+}

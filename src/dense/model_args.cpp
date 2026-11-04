@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include "dense/model_args.hpp"
+
+#include <stdexcept>
+#include <string>
+
+#include <nlohmann/json.hpp>
+
+namespace ttiom::dense {
+
+namespace {
+
+template <typename T>
+T get(const nlohmann::json& config, const char* key) {
+    const auto it = config.find(key);
+    if (it == config.end()) {
+        throw std::invalid_argument(std::string("model config: missing key ") + key);
+    }
+    try {
+        return it->get<T>();
+    } catch (const nlohmann::json::exception&) {
+        throw std::invalid_argument(std::string("model config: wrong type for key ") + key);
+    }
+}
+
+}  // namespace
+
+ModelArgs ModelArgs::parse(std::string_view json) {
+    nlohmann::json config;
+    try {
+        config = nlohmann::json::parse(json);
+    } catch (const nlohmann::json::parse_error& e) {
+        throw std::invalid_argument(std::string("model config: ") + e.what());
+    }
+    if (!config.is_object()) {
+        throw std::invalid_argument("model config: not a JSON object");
+    }
+    ModelArgs args{
+        .vocab_size = get<int>(config, "vocab_size"),
+        .dim = get<int>(config, "dim"),
+        .n_layers = get<int>(config, "n_layers"),
+        .head_dim = get<int>(config, "head_dim"),
+        .index_head_dim = get<int>(config, "index_head_dim"),
+        .window_size = get<int>(config, "window_size"),
+        .compress_ratios = get<std::vector<int>>(config, "compress_ratios"),
+        .kv_source_layers = get<std::vector<int>>(config, "kv_source_layers"),
+        .index_source_layers = get<std::vector<int>>(config, "index_source_layers"),
+        .candidate_source_layer = get<int>(config, "candidate_source_layer"),
+    };
+    if (args.n_layers < 1 || args.compress_ratios.size() < static_cast<std::size_t>(args.n_layers)) {
+        throw std::invalid_argument("model config: compress_ratios has fewer than n_layers entries");
+    }
+    args.compress_ratios.resize(args.n_layers);
+    return args;
+}
+
+}  // namespace ttiom::dense

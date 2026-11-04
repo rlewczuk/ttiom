@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <vector>
+
+#include <ttnn/device.hpp>
+#include <ttnn/tensor/tensor.hpp>
+
+#include "dense/layer_table.hpp"
+#include "ttiom/dense/step.hpp"
+#include "ttiom/ops/row_write.hpp"
+
+namespace ttiom::dense {
+
+inline constexpr std::uint32_t kSentinel = 0xFFFFFFFF;  // write_rows' skip value and sparse_sdpa's tail (E1)
+static_assert(kSentinel == ttiom::ops::skip_row);
+
+// One step's tables on the host, R entries per row. Row i < rows is at position p = start_pos + i; the
+// rest are padding. Targets are kSentinel for padding rows and rows that must not write.
+struct HostStepTables {
+    int R = 0, rows = 0;
+    std::int64_t start_pos = 0;
+    std::vector<std::uint32_t> positions;         // [R] p; padding 0
+    std::vector<std::uint32_t> group_pos2;        // [R] p - p mod 2, the RoPE position of a ratio-2 latent
+    std::vector<std::uint32_t> window_slots;      // [R, kWindow] slots of max(0, p-127) .. p, then kSentinel
+    std::vector<std::uint32_t> visible2;          // [R] (p + 1) div 2; padding 0
+    std::vector<std::uint32_t> visible1;          // [R] p + 1; padding 0
+    std::vector<std::uint32_t> valid_len2;        // [1] (start_pos + rows) div 2
+    std::vector<std::uint32_t> valid_len1;        // [1] start_pos + rows
+    std::vector<std::uint32_t> window_rows;       // [R] p mod S
+    std::vector<std::uint32_t> compressed_rows2;  // [R] p div 2 at odd p, or at the step's last row
+    std::vector<std::uint32_t> compressed_rows1;  // [R] p
+    std::vector<std::uint32_t> state_rows2;       // [R] slot 0 from the last row at an even p
+};
+
+// Throws std::invalid_argument unless 0 <= rows <= R, rows + kWindow - 1 <= ring_slots() (no write overruns a
+// slot the step reads) and 0 <= start_pos, start_pos + rows <= context_length.
+HostStepTables compute_step_tables(const LayerTable&, std::int64_t start_pos, int rows, int R);
+
+// Returns the step's shape R: 32 when rows <= 32, else chunk_tokens (docs/architecture.md § 3.1).
+// Throws std::invalid_argument for a step DENSE does not run (TABLES spec § Step checks).
+int check_step(const Step&, std::int64_t position, const Config&, int vocab_size);
+
+// One shape's step tables on the device: u32 ROW_MAJOR, DRAM interleaved, allocated zero-filled, shaped as
+// TABLES spec § Step tables; window_slots holds kWindow entries per row.
+class StepTables {
+public:
+    StepTables(ttnn::MeshDevice&, int R);
+
+    // Transfer P: every tensor written whole from the host tables, on CQ0, non-blocking. Throws
+    // std::invalid_argument for tables of another shape.
+    void write(const HostStepTables&);
+
+    int R() const { return R_; }
+    const ttnn::Tensor& positions() const { return positions_; }                // [1, R]
+    const ttnn::Tensor& group_pos2() const { return group_pos2_; }              // [1, R]
+    const ttnn::Tensor& window_slots() const { return window_slots_; }          // [1, 1, R, kWindow]
+    const ttnn::Tensor& visible2() const { return visible2_; }                  // [R]
+    const ttnn::Tensor& visible1() const { return visible1_; }                  // [R]
+    const ttnn::Tensor& valid_len2() const { return valid_len2_; }              // [1, 1]
+    const ttnn::Tensor& valid_len1() const { return valid_len1_; }              // [1, 1]
+    const ttnn::Tensor& window_rows() const { return window_rows_; }            // [R]
+    const ttnn::Tensor& compressed_rows2() const { return compressed_rows2_; }  // [R]
+    const ttnn::Tensor& compressed_rows1() const { return compressed_rows1_; }  // [R]
+    const ttnn::Tensor& state_rows2() const { return state_rows2_; }            // [R]
+
+private:
+    ttnn::MeshDevice* device_;
+    int R_;
+    ttnn::Tensor positions_, group_pos2_, window_slots_, visible2_, visible1_, valid_len2_, valid_len1_, window_rows_,
+        compressed_rows2_, compressed_rows1_, state_rows2_;
+};
+
+}  // namespace ttiom::dense

@@ -189,7 +189,7 @@ The Ryzen 9 9950X has one NUMA node and two CCDs of 8 cores with 32 MiB of L3 ea
 | Score window | 32 | T ≤ 16, teacher-forced (`002-ENGINE/plan.md` decision 5) | every valid row, read back | yes (phase `score`, treated as decode) | after each window |
 | Prefill chunk | `prefill.chunk_tokens`, **default 2,048** | up to R; the last chunk padded | none, or the last row for the prompt's last chunk | yes | none between chunks; once after the prompt |
 
-- **Default chunk 2,048 rows.** Prefill is bound by the Cold Experts on the CPU: in a 2,048-row chunk nearly every one of a layer's 384 experts is picked (2,048 × 6 / 384 = 32 rows each on average), so each Host Variant is read once per chunk and its rows take HOSTEXP's tiled path (≥ 8 rows). A 2,048-row chunk reads the Host Variants half as often per token as a 1,024-row one, for 1.09 GB more scratch than 1,024 rows (41 slots: 584 instead of 625). Strata uses 1,024–8,192 (`research/strata-engine-facts.md` § 5); 4,096 or more would push the `[R, 131,072]` indexer scores past 1 GB. PERF retunes it; the scratch follows the configured value at open (§ 4.4).
+- **Default chunk 2,048 rows.** Prefill is bound by the Cold Experts on the CPU: in a 2,048-row chunk nearly every one of a layer's 384 experts is picked (2,048 × 6 / 384 = 32 rows each on average), so each Host Variant is read once per chunk and its rows take HOSTEXP's tiled path (≥ 8 rows). A 2,048-row chunk reads the Host Variants half as often per token as a 1,024-row one, for ≈ 1.12 GB more scratch and ring KV than 1,024 rows (43 slots: 580 instead of 623). Strata uses 1,024–8,192 (`research/strata-engine-facts.md` § 5); 4,096 or more would push the `[R, 131,072]` indexer scores past 1 GB. PERF retunes it; the scratch follows the configured value at open (§ 4.4).
 - **Short prompts and the last chunk.** A prefill step of at most 32 rows runs at the 32-row shape (the decode shape and its traces, with phase `prefill`); a longer one runs at the chunk shape with padding rows. Padding rows get zero input and never write KV, compressor or indexer state (DENSE). Rejected: always padding to 2,048 rows (≈ 0.3 s of device time for a 10-token prompt) and Strata's rule of feeding prompts under 96 tokens as 16-row windows (a third shape to size and trace).
 
 ### 3.2 One layer, in order
@@ -240,8 +240,9 @@ From `inference/config.json`: `compress_ratios` 0 for layers 0–1 (window only)
 | 24 / 28 / 32 / 36 | 20 (its index keys too) | — | yes, with its own `wq_b` and `weights_proj` | itself | applies layer 20's |
 | 25–27 / 29–31 / 33–35 / 37–39 | 20 | — | — | the index source before them | — |
 
-- **KV groups.** `sparse_sdpa` reads one KV tensor per call, addressed by index *(E1)*. So the window rings and the compressed rows of one KV source share one row-major bf16 tensor `[1, 1, T_g, 512]` per **KV group**: {0, 1} (2 rings), {2..7}, {8..13}, {14..19} (6 rings + 65,536 compressed rows each) and {20..39} (20 rings + 131,072 rows). Each layer's index list is its own ring's 128 slots (offset by the ring's base), then its top-512 compressed rows (offset by the group's compressed base), then a sentinel tail; `sparse_sdpa` needs valid entries first and sentinels only at the end *(E1)*. Rejected: separate window and compressed tensors with two attention calls, which needs a log-sum-exp merge that no op provides.
-- **The ratio-2 compressor** emits a compressed row only when its group of 2 positions completes, i.e. every other decode step. The compressor runs every step: it writes the state slot `pos mod 2` and writes the pooled row (and its index key) to row `pos div 2`; the row only becomes visible when the indexer's valid length (a device tensor, the count of complete groups) passes it, so a partial row written early is overwritten by the complete one a step later. One sequence of ops therefore serves both parities (§ 6). Layer 20's ratio-1 compressor emits every step.
+- **KV groups.** `sparse_sdpa` reads one KV tensor per call, addressed by index *(E1)*. So the window rings and the compressed rows of one KV source share one row-major bf16 tensor `[1, 1, T_g, 512]` per **KV group**: {0, 1} (2 rings), {2..7}, {8..13}, {14..19} (6 rings + 65,536 compressed rows each) and {20..39} (20 rings + 131,072 rows). The rings come first, the j-th layer's at row j·S (its ring base), then ⌈`context_length` / ratio⌉ compressed rows at the group's compressed base, |layers|·S. Each layer's index list is the ring slots of its 128-position window (offset by the ring's base), then its top-512 compressed rows (offset by the group's compressed base), then a sentinel tail; `sparse_sdpa` needs valid entries first and sentinels only at the end *(E1)*. Rejected: separate window and compressed tensors with two attention calls, which needs a log-sum-exp merge that no op provides.
+- **Window rings of S = 128 + max(32, `chunk_tokens`) slots** (2,176 at the default chunk, 160 at the 32-row minimum). Position q lives in slot q mod S. A step writes all its rows into the ring before attention, so a row at p0 still needs p0 − 127 while the step writes up to p0 + rows − 1; S ≥ rows + 127 keeps every needed slot (`002-ENGINE/DENSE/TABLES` `research/step-table-rules.md`). S = 128 would let row 15 of a 16-row score window overwrite a slot that row 0 reads. The host computes each row's slots and every write target (TABLES' step tables, in P, § 3.7).
+- **The ratio-2 compressor** emits a compressed row only when its group of 2 positions completes, i.e. every other decode step. The compressor runs every step. Its state keeps the one value a later step reads: slot 0, written only from the step's last row when that row's position is even (its group continues into the next step); the next step's odd row pools with that slot, and odd positions write no state (TABLES' `state_rows2`, `002-ENGINE/DENSE/TABLES` spec § Step tables). It writes the pooled row (and its index key) to row `pos div 2`, from an odd position or from an even one that ends the step; the row only becomes visible when the indexer's valid length (a device tensor, the count of complete groups) passes it, so a partial row written early is overwritten by the complete one a step later. One sequence of ops therefore serves both parities (§ 6). Layer 20's ratio-1 compressor emits every step.
 - While at most 512 compressed positions are visible, top-512 keeps all of them (`model.py` 579).
 
 ### 3.4 Router, Hot/Cold overlap and combine
@@ -284,7 +285,7 @@ Bytes for one row and for a 2,048-row chunk. H→D are writes on CQ0, D→H read
 | # | Direction | Content | When | 1 row | 2,048-row chunk |
 |---|---|---|---|---|---|
 | E0 | H→D | embedding rows, bf16, the valid rows into a row-major staging tensor `[R, 5120]` (CPU gather from the table in RAM) | step start | 10,240 B | 20,971,520 B |
-| P | H→D | step tables, written whole as 3 tensors: positions `[R]` u32, window index rows `[R, 128]` u32, valid lengths and ratio-2 state slot and row per KV group (64 B) | step start | 16,576 B (the 32-row tables) | 1,056,832 B |
+| P | H→D | step tables, written whole as 15 u32 tensors: TABLES' 11 (positions and ratio-2 RoPE positions `[1, R]`, window slots `[1, 1, R, 128]`, visible compressed counts per ratio `[R]` × 2, valid lengths per ratio `[1, 1]` × 2, write targets for the ring, the compressed rows per ratio and the ratio-2 state `[R]` × 4: 544·R + 8 B), ATTN's `index_perm0/1/2` `[1, 1, R, 640]` and INDEXER's `candidate_pin` `[R]`: 8,228·R + 8 B | step start | 263,304 B (the 32-row tables) | 16,850,952 B |
 | E | H→D | Engram rows, bf16, the valid rows into a row-major staging tensor `[R, 6144]`, layer 1 and layer 14 | Engram `upload`, before blocks 1 and 14 | 12,288 B each | 25,165,824 B each |
 | L1 | D→H | staging: `x` and router scores, fp32, the valid rows of `[R, 5,504]` | every layer | 22,016 B | 45,088,768 B |
 | L2 | H→D | Hot pick tables, written whole | every layer, MoE `route` | 32-row shape, 2 writes: mask 2·S_l B + weights 128·S_l B (1,820 B at S_l = 14, 5,200 B at S_l = 40) | ≤ 8 B per Hot row-pick, ≤ 98,304 B |
@@ -293,9 +294,9 @@ Bytes for one row and for a 2,048-row chunk. H→D are writes on CQ0, D→H read
 | T | D→H | sampled token id, or (score windows) fp32 logits `[rows, 129,280]` | step end | 4 B, or 517,120 B | 4 B (last chunk only) |
 
 - **Valid rows only.** E0, E and L3 go into row-major staging tensors (one page per row), and the host writes the step's valid rows with one `BufferRegion`. The device phase that reads them tilizes them first (`ttnn::tilize_with_zero_padding`, ≈ 15 µs at `[32, 5120]`, exact for fp32 *(E9)*). Each staging tensor is zero-filled once, when it is allocated (DENSE's E0 tensor in `LayerStack::open`, ENGRAM's E and MOE's L3 tensors in `prepare`): tt-metal does not clear DRAM on allocation (E9 cleared its own), and the warm-up (§ 6.3) and the first steps read rows that no write has touched. Rows that were valid in the previous write and are padding now are overwritten with zeros in the same step, so padding rows stay zero: one more region write per staging tensor, only after a step with more rows. Whole 32-row TILE tensors would write 655,360 B per layer for L3 (≈ 125 µs on the critical path against ≈ 29 µs for one row and its tilize, E9), ≈ 4 ms more per token in all (§ 3.8). Rejected: writing the valid row straight into the TILE tensor, because a TILE row is spread over the 160 tiles in two 64 B pieces each.
-- P (3 tensors), L2 (2) and S are written whole: ≤ 16.6 KB per tensor, one small write each. L1 and T read back only the valid rows (row-major staging, one buffer region per readback).
+- P (15 tensors), L2 (2) and S are written whole: ≤ 82 KB per tensor (`index_perm` at R = 32), one small write each. L1 and T read back only the valid rows (row-major staging, one buffer region per readback).
 
-**Counts.** Per layer: 1 readback (L1) and 3 writes (L2 mask and weights, L3), plus one more write (E) at layers 1 and 14; the all-CPU run writes no L2. Per decode step: **41 readbacks** (40 × L1 + T) and **126 writes** (40 × 3 + E0 + 3 × P + 2 × E), plus S when the step samples non-greedily. A score window has the same counts with logits for T and no S. A prefill chunk has 40 readbacks (41 for the prompt's last chunk) and per layer DEVEXP's grouped-row tables plus L3 when the chunk has a Cold pick, besides E0, P and 2 × E. Zeroing rows that turned into padding adds at most one write per staging tensor, in the step after a score window or a short prefill step.
+**Counts.** Per layer: 1 readback (L1) and 3 writes (L2 mask and weights, L3), plus one more write (E) at layers 1 and 14; the all-CPU run writes no L2. Per decode step: **41 readbacks** (40 × L1 + T) and **138 writes** (40 × 3 + E0 + 15 × P + 2 × E), plus S when the step samples non-greedily. A score window has the same counts with logits for T and no S. A prefill chunk has 40 readbacks (41 for the prompt's last chunk) and per layer DEVEXP's grouped-row tables plus L3 when the chunk has a Cold pick, besides E0, P and 2 × E. Zeroing rows that turned into padding adds at most one write per staging tensor, in the step after a score window or a short prefill step.
 
 ### 3.8 Decode estimate (an estimate, not a measurement)
 
@@ -310,29 +311,29 @@ t_layer = A + round trip + max(B, Cold) + C
 | B: Shared Expert + Hot Experts | 0.21 ms + 0.11 ms per Hot pick | the L2 write ≈ 14 µs *(E9)*; 71 MB of Shared Expert weights at 350 GB/s; gate + up + down per slot 89 µs (bfp4_b) to 126 µs (bfp8_b) *(E2)* |
 | Cold: Cold Experts on 14 cores | 0.267 ms per Cold pick | 9.6 MB per IQ2_XS expert (≈ 148 GB / 15,360) at 36 GB/s, Strata's one-token ggml figure on 16 Zen 5 threads (`src/dsv41/ds4_gg_cpu.cpp` L190), not scaled to 14 cores (see below) |
 | C: combine, `hc_post`, mixes | 0.1 ms | small fp32 ops |
-| per step | 5.9 ms | head 1.32 GB at 350 GB/s = 3.8 ms; Engram `wkv` 2 × 0.9 ms; E0 and 2 × E (valid rows, ≈ 30 µs each with the tilize, E9), the P and S writes, sampling and the token readback ≈ 0.3 ms |
-| hit rate h (share of picks that are Hot) | 0.3 assumed, 0.2–0.5 | 544 Hot Experts of 15,360 (3.5%) chosen by the Usage Profile and heat. A 3.1% cache gave 40% decode hits with LRU on another model (`research/expert-placement-policies.md` § 1); measured by EVAL/PERF |
+| per step | 6.1 ms | head 1.32 GB at 350 GB/s = 3.8 ms; Engram `wkv` 2 × 0.9 ms; E0 and 2 × E (valid rows, ≈ 30 µs each with the tilize, E9), the P and S writes, sampling and the token readback ≈ 0.5 ms (P's 15 tables ≈ 0.2 ms at E9's 14 µs per small write) |
+| hit rate h (share of picks that are Hot) | 0.3 assumed, 0.2–0.5 | 540 Hot Experts of 15,360 (3.5%) chosen by the Usage Profile and heat. A 3.1% cache gave 40% decode hits with LRU on another model (`research/expert-placement-policies.md` § 1); measured by EVAL/PERF |
 
 `experiments/estimate.py` in the Issue Directory derives the rows below and the figures after them.
 
 | h | Hot / Cold picks per layer | t_layer | Per token (40 layers + per step) | tok/s |
 |---|---|---|---|---|
-| 0.5 | 3 / 3 | 1.96 ms | 84.3 ms | 11.9 |
-| **0.3** | 1.8 / 4.2 | 2.28 ms | **97.1 ms** | **10.3** |
-| 0.2 | 1.2 / 4.8 | 2.44 ms | 103.5 ms | 9.7 |
-| 0 (all-CPU run) | 0 / 6 | 2.76 ms | 116.3 ms | 8.6 |
+| 0.5 | 3 / 3 | 1.96 ms | 84.5 ms | 11.8 |
+| **0.3** | 1.8 / 4.2 | 2.28 ms | **97.3 ms** | **10.3** |
+| 0.2 | 1.2 / 4.8 | 2.44 ms | 103.7 ms | 9.6 |
+| 0 (all-CPU run) | 0 / 6 | 2.76 ms | 116.5 ms | 8.6 |
 
-At the assumed hit rate the estimate meets the Epic's 10 tok/s on Gen4 x4, with no margin, and only because decode writes the valid rows: whole 32-row writes of E0, E and L3 would add ≈ 4.0 ms per token (101.1 ms, 9.9 tok/s; E9). Two assumptions decide the outcome:
+At the assumed hit rate the estimate meets the Epic's 10 tok/s on Gen4 x4, with no margin, and only because decode writes the valid rows: whole 32-row writes of E0, E and L3 would add ≈ 4.0 ms per token (101.3 ms, 9.9 tok/s; E9). Two assumptions decide the outcome:
 
-- **The Cold rate** is Strata's 16-thread figure applied to 14 cores. If it scales with the thread count (31.5 GB/s), h = 0.3 gives 103.5 ms (9.7 tok/s), and 10 tok/s needs h ≥ 0.35 instead of h ≥ 0.26.
+- **The Cold rate** is Strata's 16-thread figure applied to 14 cores. If it scales with the thread count (31.5 GB/s), h = 0.3 gives 103.7 ms (9.6 tok/s), and 10 tok/s needs h ≥ 0.36 instead of h ≥ 0.26.
 - **The hit rate** is unmeasured.
 
 **Promotions** cost ≈ 1% of a decode step while they run back to back.
 - E11's decode-like step (76.8 ms) ran 0.8 ms (1.06%) slower with the write gate and 256 KiB write calls (§ 2). 0.11 ms of that was the step thread waiting at gate closes; the rest was the Promotion traffic itself, on the link and in DRAM.
-- At h = 0.3 that gives 98.1 ms (10.2 tok/s), and 10 tok/s then needs h ≥ 0.28.
-- Promotions run back to back during the initial load (584 slots, ≈ 15.3 GB, ≈ 8.5 s at the SSD's 1.8 GB/s, while requests run) and whenever POLICY promotes faster than the SSD delivers. At other times the cost is in proportion to the time Promotions run.
+- At h = 0.3 that gives 98.3 ms (10.2 tok/s), and 10 tok/s then needs h ≥ 0.28.
+- Promotions run back to back during the initial load (580 slots, ≈ 15.2 GB, ≈ 8.4 s at the SSD's 1.8 GB/s, while requests run) and whenever POLICY promotes faster than the SSD delivers. At other times the cost is in proportion to the time Promotions run.
 
-The Cold Experts are the longest term in every row, then the dense weight reads (44 ms per token for 15.35 GB). The host round trips and writes on the critical path cost ≈ 2.5 ms per token, so a faster link changes little once only the valid rows cross it. The levers are PERF's: Strata's AVX-512 one-token rows (35 → 44–48 GB/s, `ds4_gg_cpu.cpp` L190), and a better hit rate; the FP8 dense and expert matmuls already run at LoFi (§ 3.9). Prefill, for comparison, is CPU-bound at an estimated 200–400 tok/s for 2,048-row chunks (every Host Variant read once per chunk and layer, ≈ 62 ms at 60 GB/s, plus the tiled AVX-512 compute), above the 50 tok/s target.
+The Cold Experts are the longest term in every row, then the dense weight reads (44 ms per token for 15.35 GB). The host round trips and writes on the critical path cost ≈ 2.7 ms per token, so a faster link changes little once only the valid rows cross it. The levers are PERF's: Strata's AVX-512 one-token rows (35 → 44–48 GB/s, `ds4_gg_cpu.cpp` L190), and a better hit rate; the FP8 dense and expert matmuls already run at LoFi (§ 3.9). Prefill, for comparison, is CPU-bound at an estimated 200–400 tok/s for 2,048-row chunks (every Host Variant read once per chunk and layer, ≈ 62 ms at 60 GB/s, plus the tiled AVX-512 compute), above the 50 tok/s target.
 
 ### 3.9 Formats and fidelities
 
@@ -395,20 +396,20 @@ Bytes for one session at 131,072 positions and the default prefill chunk of 2,04
 | Tile padding (`docs/formats.md` § Small and odd tensors) | 86,760,000 | `hc_*_fn` stored [20480, 24], N padded to 32: 52,428,800; the 1-D tensors (norm weights, `attn_sink`, router bias, `hc_*_base`, `hc_*_scale`), each a `[1, n]` row padded to `[32, ⌈n/32⌉·32]`: 33,184,320; Engram's q·k [4, 5120] fp32 padded to 32 rows: 1,146,880. Every other device weight has tile-multiple dims |
 | Engram `wkv`, FP8 → bf16 (layers 1 and 14) | 629,145,600 | 314,572,800 params; § 3.5 |
 | Engram `q_weight · k_weight` (fp32, [4, 5120] per layer) | 163,840 | multiplied once at `prepare` |
-| KV: window rings, 40 × 128 × 512 bf16 | 5,242,880 | |
+| KV: window rings, 40 × 2,176 × 512 bf16 | 89,128,960 | S = 128 + max(32, `chunk_tokens`) slots per layer (§ 3.3) |
 | KV: compressed, (3 × 65,536 + 131,072) × 512 bf16 | 335,544,320 | layers 2/8/14 at ratio 2, layer 20 at ratio 1 |
 | KV: index keys, the same 327,680 rows × 128 bf16 | 83,886,080 | owned by the KV-source layers |
 | KV: compressor state, layers 2/8/14, `kv_state` + `score_state` [2, 512] fp32 | 24,576 | per session |
-| **KV cache** | **424,697,856** | bf16 (§ 3.9); compressed KV and index keys in bfp8_b would take 196,608,000 B less (228,089,856 B), which needs a `sparse_sdpa` that reads bfp8_b KV and a bfp row write |
+| **KV cache** | **508,583,936** | bf16 (§ 3.9); compressed KV and index keys in bfp8_b would take 196,608,000 B less (311,975,936 B, the rings staying bf16), which needs a `sparse_sdpa` that reads bfp8_b KV and a bfp row write |
 | Activations and scratch, prefill shape (2,048 rows) | 2,189,000,704 | sized for `[2048 × 131,072]` indexer scores; § 4.4 |
 | Activations and scratch, 32-row shape (decode, score windows) | 49,705,984 | § 4.4 |
-| Hot Expert scan outputs, 32-row shape | 41,713,664 | every slot's place for 32 rows in the largest layer (38 slots × 1,097,728 B); § 4.4 |
+| Hot Expert scan outputs, 32-row shape | 37,322,752 | every slot's place for 32 rows in the largest layer (34 slots × 1,097,728 B); § 4.4 |
 | Promotion staging on the device | 0 | Promotions write straight into the spare slot; the staging buffers are in host RAM (CACHE) |
 | Reserve (`cache.reserve_mib` 600) | 629,145,600 | trace-capture intermediates and op-internal temporaries (§ 4.3) |
-| **Expert Cache** (the rest) | **15,270,590,464** | 584 slots, 15,258,746,880 B (§ 5.1) |
+| **Expert Cache** (the rest) | **15,191,095,296** | 580 slots, 15,179,120,640 B (§ 5.1) |
 | **Sum** | **34,178,731,008** | = allocatable DRAM |
 
-The dense items equal parameters × bytes per element exactly. With all three dense classes and Engram, the device holds 15.35 GB of weights, 15.44 GB with their tile padding (the size of the Device Pack's dense tensors, `docs/formats.md`), 45% of its DRAM; the Expert Cache gets 15.27 GB, 3.5% of the Routed Experts' Device Variants (544 Hot Experts of 15,360).
+The dense items equal parameters × bytes per element exactly. With all three dense classes and Engram, the device holds 15.35 GB of weights, 15.44 GB with their tile padding (the size of the Device Pack's dense tensors, `docs/formats.md`), 45% of its DRAM; the Expert Cache gets 15.19 GB, 3.5% of the Routed Experts' Device Variants (540 Hot Experts of 15,360).
 
 ### 4.3 Allocation order, owners, and "no allocation inside a step"
 
@@ -416,7 +417,7 @@ The dense items equal parameters × bytes per element exactly. With all three de
 2. `LayerStack::open` (DENSE): dense weights (Device Pack pages uploaded unchanged), the KV cache, DENSE's activation and scratch buffers for both shapes. Startup waits for this step only.
 3. `EngramHook::prepare` (ENGRAM): Engram `wkv`, `q·k`, row and output buffers for both shapes.
 4. `MoeHook::prepare` (MOE): `HotExpertFfn`'s fixed buffers, `ColdExpertFfn`'s buffers, MOE's own scratch; then `ExpertCache::budgets()` (free DRAM from `allocator()->get_statistics(BufferType::DRAM)` minus `cache.reserve_mib`, or `cache.budget_mib`) and `Policy::initial()`; then `HotExpertFfn`'s scan outputs for the largest layer's slot count (below); then the `ExpertCache` constructor, which allocates every slot tensor: the last allocation (`002-ENGINE/plan.md` decision 22).
-   - **Sizing the scan outputs.** The 32-row shape's scan outputs hold every slot's place (§ 5.2), one set reused by every layer, so their size follows the largest S_l, which `Policy::initial()` gives only after the budget is known. MOE therefore calls `initial()` on the budget, subtracts 1,097,728 B per slot of the largest layer (32 rows of gate, up, h in bf16 and y in fp32), calls `initial()` again, and repeats until the largest layer no longer grows; then it allocates the scan outputs for the final largest layer. The repeat is needed because the leftover rule is not monotone: a smaller budget can lower every layer's floor and give layer 0 more leftover slots. Here two passes suffice (40 subtracted, 38 allocated, `experiments/budget.py`). `initial()` is pure, so calling it twice is free. Rejected: scan outputs for a fixed slot cap, which would cap POLICY's slot counts; and DEVEXP running the scan in passes over sub-tensors of the slot tensor, which TTNN does not offer without copies.
+   - **Sizing the scan outputs.** The 32-row shape's scan outputs hold every slot's place (§ 5.2), one set reused by every layer, so their size follows the largest S_l, which `Policy::initial()` gives only after the budget is known. MOE therefore calls `initial()` on the budget, subtracts 1,097,728 B per slot of the largest layer (32 rows of gate, up, h in bf16 and y in fp32), calls `initial()` again, and repeats until the largest layer no longer grows; then it allocates the scan outputs for the final largest layer. The repeat is needed because the leftover rule is not monotone: a smaller budget can lower every layer's floor and give layer 0 more leftover slots. Here two passes suffice (36 subtracted, 34 allocated, `experiments/budget.py`). `initial()` is pure, so calling it twice is free. Rejected: scan outputs for a fixed slot cap, which would cap POLICY's slot counts; and DEVEXP running the scan in passes over sub-tensors of the slot tensor, which TTNN does not offer without copies.
 5. Trace capture (DENSE, § 6), at the end of `LayerStack::open`, after every allocation: a buffer allocated after a capture may sit where the capture's transient intermediates were, and a replay would overwrite it.
 
 "No allocation inside a step" for TTNN means:
@@ -447,11 +448,11 @@ One set of buffers per shape, reused by every layer; the larger items for the pr
 
 The bf16 halves x_hi and x_lo that `hc_*_fn` takes (§ 3.9), `[R, 20480]` each, add nothing: together they are the size of one streams buffer (167,772,160 B at R = 2,048), and they sit in the other streams buffer, the one `hc_mixes` does not read. That buffer is idle while `hc_mixes` runs: its last value was the residual of the `hc_post` before (the previous FFN's for the attention's mixes, the attention's for the FFN's), and the next `hc_post` writes it only after the sublayer. If DENSE/RUNTIME cannot place two bf16 tensors on that buffer's bytes, the halves need their own 167,772,160 B (2,621,440 B at R = 32), which the Expert Cache gives up under `"auto"` (≈ 6 slots of the average 26.4 MB).
 
-The 32-row shape uses the same list at R = 32 without the grouped Hot rows, 49,705,984 B; its largest items are the `[32, 131,072]` indexer scores (8.4 MB) and the logits (16.5 MB). Its Hot Experts run in scan mode, whose outputs `[S_l, 32, N]` hold every slot's place whether the slot is active or not *(E2)*: gate, up and h bf16 and y fp32 come to 1,097,728 B per slot, 41,713,664 B for layer 0's 38 slots, sized as § 4.3 says. The tilized copies of the staging tensors (E0, E, L3) are transients of the segments that read them and come out of the reserve. DEVEXP processes more than 2R Hot rows of a chunk in several passes. The list is ARCH's sizing; DENSE/RUNTIME allocates the real buffers and may share or shrink them (e.g. tile the indexer scores over positions), which only grows the Expert Cache under `"auto"`. `prefill.chunk_tokens` sets R at open, so a smaller chunk gives more slots.
+The 32-row shape uses the same list at R = 32 without the grouped Hot rows, 49,705,984 B; its largest items are the `[32, 131,072]` indexer scores (8.4 MB) and the logits (16.5 MB). Its Hot Experts run in scan mode, whose outputs `[S_l, 32, N]` hold every slot's place whether the slot is active or not *(E2)*: gate, up and h bf16 and y fp32 come to 1,097,728 B per slot, 37,322,752 B for layer 0's 34 slots, sized as § 4.3 says. The tilized copies of the staging tensors (E0, E, L3) are transients of the segments that read them and come out of the reserve. DEVEXP processes more than 2R Hot rows of a chunk in several passes. The list is ARCH's sizing; DENSE/RUNTIME allocates the real buffers and may share or shrink them (e.g. tile the indexer scores over positions), which only grows the Expert Cache under `"auto"`. `prefill.chunk_tokens` sets R at open, so a smaller chunk gives more slots.
 
 ### 4.5 What batching and the Drafter would take
 
-- **Batching (BATCH):** KV per session is 5,242,880 B of window rings plus 419,454,976 B × C / 131,072 for a context of C positions: 424.7 MB at 128K, 57.7 MB at 16K. 32 sessions at 16K take 1.85 GB (≈ 70 slots of the average 26.4 MB, 12% of the Expert Cache); at 128K they would not fit. The decode buffers already have 32 rows; prefill chunks of several sessions would share the chunk shape.
+- **Batching (BATCH):** KV per session is 89,128,960 B of window rings (at the default chunk, § 3.3) plus 419,454,976 B × C / 131,072 for a context of C positions: 508.6 MB at 128K, 141.6 MB at 16K. 32 sessions at 16K take 4.53 GB (≈ 172 slots of the average 26.4 MB, 30% of the Expert Cache); at 128K they would not fit. The decode buffers already have 32 rows; prefill chunks of several sessions would share the chunk shape.
 - **Drafter:** 3 layers. Their dense parts, if shaped like a Backbone layer's attention and Shared Expert, take ≈ 0.33 GB each, ≈ 1 GB; their 3 × 128 experts take 7.6 GB in bfp4_b if shaped like the Backbone's (Strata places all of them first). The Drafter's experts therefore go through the same Hot/Cold path, with `Policy::initial` giving them slots from the same budget.
 
 ## 5. Expert Cache slot layout
@@ -460,11 +461,11 @@ The 32-row shape uses the same list at R = 32 without the grouped Hot rows, 49,7
 
 Slot bytes come from ISTA's IQ2_XS allocation (`tensor-allocation/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS.rco-allocation.txt`) with the rule of the ADR "IQ2_XXS Device Variants stay bfp4_b": IQ2_XXS → bfp4_b, every other type → bfp8_b. One matrix is 11,520 tiles (72 × 160 for gate and up `[2304, 5120]`, 160 × 72 for down), 6,635,520 B in bfp4_b (576 B tiles) or 12,533,760 B in bfp8_b (1,088 B tiles); a slot holds gate, up and down. Gate and up have the same type in every layer.
 
-Slot counts are POLICY's (`StrataPolicy::initial()`, `002-ENGINE/POLICY/spec.md` § StrataPolicy): `frac = min(1, cache_bytes / Σ_l slot_bytes[l] · 384)`, `slots[l] = floor(frac · 384)`; the whole slots left over go to the lowest layer first, as many as fit (Strata `ds4_model.cu` L4476–4483); a layer with 2 ≤ slots < 384 keeps one spare. The example below applies that rule to 15,268,395,008 B: § 4's free DRAM after every other buffer, less the scan outputs for 40 slots of the sizing pass (§ 4.3). `experiments/budget.py` in the Issue Directory derives every number.
+Slot counts are POLICY's (`StrataPolicy::initial()`, `002-ENGINE/POLICY/spec.md` § StrataPolicy): `frac = min(1, cache_bytes / Σ_l slot_bytes[l] · 384)`, `slots[l] = floor(frac · 384)`; the whole slots left over go to the lowest layer first, as many as fit (Strata `ds4_model.cu` L4476–4483); a layer with 2 ≤ slots < 384 keeps one spare. The example below applies that rule to 15,188,899,840 B: § 4's free DRAM after every other buffer, less the scan outputs for 36 slots of the sizing pass (§ 4.3). `experiments/budget.py` in the Issue Directory derives every number.
 
 | Layer | gate/up | down | Slot bytes | Slots | Hot + spare | Bytes |
 |---|---|---|---|---|---|---|
-| 0 | bfp4_b | bfp4_b | 19,906,560 | 38 | 37 + 1 | 756,449,280 |
+| 0 | bfp4_b | bfp4_b | 19,906,560 | 34 | 33 + 1 | 676,823,040 |
 | 1 | bfp4_b | bfp4_b | 19,906,560 | 14 | 13 + 1 | 278,691,840 |
 | 2 | bfp4_b | bfp4_b | 19,906,560 | 14 | 13 + 1 | 278,691,840 |
 | 3 | bfp4_b | bfp4_b | 19,906,560 | 14 | 13 + 1 | 278,691,840 |
@@ -504,11 +505,11 @@ Slot counts are POLICY's (`StrataPolicy::initial()`, `002-ENGINE/POLICY/spec.md`
 | 37 | bfp4_b | bfp4_b | 19,906,560 | 14 | 13 + 1 | 278,691,840 |
 | 38 | bfp8_b | bfp8_b | 37,601,280 | 14 | 13 + 1 | 526,417,920 |
 | 39 | bfp4_b | bfp8_b | 25,804,800 | 14 | 13 + 1 | 361,267,200 |
-| **Total** | 16 layers bfp4_b/bfp4_b, 13 bfp4_b/bfp8_b, 2 bfp8_b/bfp4_b, 9 bfp8_b/bfp8_b | | Σ one slot per layer 1,055,784,960 | **584** | **544 + 40** | **15,258,746,880** |
+| **Total** | 16 layers bfp4_b/bfp4_b, 13 bfp4_b/bfp8_b, 2 bfp8_b/bfp4_b, 9 bfp8_b/bfp8_b | | Σ one slot per layer 1,055,784,960 | **580** | **540 + 40** | **15,179,120,640** |
 
 - A slot is 19,906,560 B with all three matrices in bfp4_b and 37,601,280 B with all in bfp8_b; mixed layers are 25,804,800 B (bfp4_b gate/up, bfp8_b down) and 31,703,040 B (bfp8_b gate/up, bfp4_b down).
-- If every slot were bfp4_b the Expert Cache of § 4 would hold 767 slots (19.2 per layer); if every slot were bfp8_b, 406 (10.2 per layer).
-- `frac` is 0.0377, so every layer gets 14 slots (14.46 before the floor); the leftover 487,405,568 B goes to layer 0 (24 more slots), as Strata's loop does. Whether a round-robin leftover suits ttiom better is POLICY's question (Open issues); it would also shrink the scan outputs, which follow the largest layer (§ 4.4). `StaticPolicy` (Reproducible Mode) uses the same counts with no spare: 584 Hot Experts.
+- If every slot were bfp4_b the Expert Cache of § 4 would hold 763 slots (19.1 per layer); if every slot were bfp8_b, 404 (10.1 per layer).
+- `frac` is 0.0375, so every layer gets 14 slots (14.39 before the floor); the leftover 407,910,400 B goes to layer 0 (20 more slots), as Strata's loop does. Whether a round-robin leftover suits ttiom better is POLICY's question (Open issues); it would also shrink the scan outputs, which follow the largest layer (§ 4.4). `StaticPolicy` (Reproducible Mode) uses the same counts with no spare: 580 Hot Experts.
 
 ### 5.2 Slot tensors
 
@@ -578,16 +579,18 @@ Every value that changes between replays is a preallocated device tensor written
 
 | Value | Tensor | Written | Read by |
 |---|---|---|---|
-| positions | `[32]` u32 (P) | step start | RoPE via `ttnn::embedding(position, cos/sin table)` *(E6)*, KV row indices |
-| window index rows | `[32, 128]` u32 (P) | step start | index lists (plus each layer's ring base, added on the device) |
-| valid compressed lengths, ratio-2 state slot (`pos mod 2`) and row (`pos div 2`), per KV group | small u32 tensors (P) | step start | `topk_large_indices(valid_length_tensor)` *(E6)*, compressor state and row writes, the window ring write slot |
+| positions, ratio-2 RoPE positions (`p − p mod 2`) | `[1, 32]` u32 each (P) | step start | RoPE via `ttnn::embedding(position, cos/sin table)` *(E6)* |
+| window slots | `[1, 1, 32, 128]` u32 (P) | step start | index lists (plus each layer's ring base, added on the device) |
+| visible compressed counts `(p + 1) div r`, valid lengths `(start_pos + rows) div r`, per ratio | `[32]` and `[1, 1]` u32 (P) | step start | the index lists, `topk_large_indices(valid_length_tensor)` *(E6)* |
+| write targets: ring slot, compressed row per ratio, ratio-2 state slot, `kSentinel` for rows that do not write | `[32]` u32 × 4 (P) | step start | `ttiom::ops::write_rows`, with the layer's ring or compressed base as its `row_offset` |
+| ATTN's `index_perm0/1/2`, INDEXER's `candidate_pin` | `[1, 1, 32, 640]` u32 × 3, `[32]` u32 (P) | step start | the index-list gather, the candidate blocks |
 | embedding rows | `[32, 5120]` bf16 row-major, valid rows (E0) | step start | the tilize at the head of A_0 |
 | Engram rows | `[32, 6144]` bf16 row-major, valid rows (E) | Engram `upload`, before A_1 and A_14 | the tilize in Engram `add` |
 | Hot pick tables (slot mask, weights) | `[1,1,1,S_l]` bf16, `[32, S_l]` fp32 (L2) | MoE `route`, before B_L | MoE `hot` (`HotExpertFfn`) |
 | Cold sum | `[32, 5120]` fp32 row-major, valid rows (L3) | MoE `cold`, before A_{L+1} (or H) | the tilize in MoE `combine` |
 | sampling seeds | `[32]` u32 (S) | before each non-greedy sampling | `ttnn::manual_seed`, then `ttnn::sampling` (eager) |
 
-- **Ops whose behaviour depends on position or length take tensor arguments** *(E6)*: RoPE cos/sin by `ttnn::embedding` from the position tensor, `topk_large_indices` with `valid_length_tensor`, `sparse_sdpa` with device index lists; one capture replayed at positions 700 and 3,001 was bitwise equal to eager runs. KV and compressed-row writes at a device-given row are § 7's open check (row 14).
+- **Ops whose behaviour depends on position or length take tensor arguments** *(E6)*: RoPE cos/sin by `ttnn::embedding` from the position tensor, `topk_large_indices` with `valid_length_tensor`, `sparse_sdpa` with device index lists; one capture replayed at positions 700 and 3,001 was bitwise equal to eager runs. KV, compressed-row, index-key and compressor-state writes at device-given rows are `ttiom::ops::write_rows` (§ 7 row 14), one call each with the targets from P.
 - **The ratio-2 compressor's alternate steps** use one capture: the compressor always runs, the state slot and output row are tensors, and the valid length hides a partial row until its group completes (§ 3.3). Fallback if a needed op cannot take the row as a tensor: two captures of A_L for layers 2, 8 and 14 (complete and incomplete group), chosen by the host from the position's parity.
 - **Command queues.** CQ0: every trace replay, every eager op, the writes and readbacks above, and `wait_for_mesh_event` on CACHE's E_ready events. CQ1: Promotion writes and their waits on E_free (§ 5.3).
   - On the device, CQ1's writes slowed trace replays queued back to back by 2% *(E3)*.
@@ -672,7 +675,7 @@ The Drafter taps `h.mean(dim=2)` (the 4 streams averaged) at the inputs of layer
   - The Usage Profile's shape comes from the file (Backbone layers × 384); FORMAT's format may carry extra layers.
 - **v1 must not hard-code:**
   - "one new row per decode step": positions, window ring slots, compressor groups and the indexer's valid lengths are per-row device tensors, written per step (§ 6), never derived as `start_pos + 1` inside an op;
-  - KV writes that cannot be undone: rejected draft rows must be rolled back. The window ring keeps 128 slots per layer and a draft overwrites at most 5 of them, so a rollback rewrites the overwritten rows, which the step keeps in a per-layer save buffer; the ratio-2 compressor's `kv_state`/`score_state` (fp32, 8 KiB per layer) and the compressed-row and index-key writes of the rejected positions are restored the same way. v1 needs no save buffer, but its row writes go through one function per state kind (DENSE), so the Drafter adds the save there;
+  - KV writes that cannot be undone: rejected draft rows must be rolled back. The window ring keeps S = 128 + max(32, `chunk_tokens`) slots per layer (§ 3.3), so the slots a draft overwrites hold positions older than any later row's window, and re-run positions rewrite their own slots before attention reads them: the ring needs no rollback. The ratio-2 compressor's `kv_state`/`score_state` (fp32, 8 KiB per layer) and the compressed-row and index-key writes of the rejected positions are restored from a per-layer save buffer that the step fills. v1 needs no save buffer, but its row writes go through one function per state kind (DENSE), so the Drafter adds the save there;
   - 384 experts and top-6 in the MoE interfaces: `MoeInput.picks` is rows × k with k from the model, and `HotPick`/`ColdPick` carry ids up to 383 (int16 suffices for 128 and 384).
 
 ### 8.2 Batching up to 32 sessions
@@ -688,7 +691,7 @@ The Drafter taps `h.mean(dim=2)` (the 4 streams averaged) at the inputs of layer
   - sampling settings and seeds per row: `ttnn::sampling` takes ≤ 32 rows with per-row k, p, temperature.
 - **v1 must not hard-code:**
   - one KV cache: KV buffers are allocated per session index (DENSE: "indexed per session so that BATCH can add sessions"); v1 allocates session 0 at `context_length`;
-  - a fixed KV size in the memory budget: KV is a separate item (§ 4) that BATCH trades against Expert Cache slots (32 sessions at 128K would need 32 × 425 MB = 13.6 GB, so BATCH reduces per-session context);
+  - a fixed KV size in the memory budget: KV is a separate item (§ 4) that BATCH trades against Expert Cache slots (32 sessions at 128K would need 32 × 508.6 MB ≈ 16.3 GB, so BATCH reduces per-session context);
   - row 0 as "the" row: readbacks take the step's valid rows (`Step.tokens.size()` of them), not a fixed row.
 
 ### 8.3 Two to four cards
@@ -746,10 +749,10 @@ E1–E7 and E9–E11 ran on this machine's p150a on 2026-11-01; E8 was settled b
 |---|---|---|
 | A 128 MiB trace region holds the 81 captures of the 32-row shape | §§ 4, 6 | DENSE (STACK), at the 40-layer capture |
 | Dense bf16 matmuls at M = 32 stream weights at ≈ 350 GB/s | § 3.8 | DENSE (STACK) and PERF (Breakdown) |
-| Decode hit rate ≈ 0.3 with 544 Hot Experts | § 3.8 | EVAL (speed runs, `diag` hit share) and PERF |
+| Decode hit rate ≈ 0.3 with 540 Hot Experts | § 3.8 | EVAL (speed runs, `diag` hit share) and PERF |
 | Scratch sizes of § 4.4 | § 4 | DENSE (RUNTIME), DEVEXP, ENGRAM: the real buffers |
 | Round trip ≈ 0.06 ms per layer: readback ≈ 30 µs, valid-row write and tilize ≈ 29 µs (Debug packages, E9) | § 3.8 | PERF, on a release build if one is used |
-| The Cold rate on 14 cores equals Strata's 16-thread figure (at 14/16 of it, 10 tok/s needs h ≥ 0.35) | § 3.8 | HOSTEXP (`hostexp_bench`), PERF |
+| The Cold rate on 14 cores equals Strata's 16-thread figure (at 14/16 of it, 10 tok/s needs h ≥ 0.36) | § 3.8 | HOSTEXP (`hostexp_bench`), PERF |
 | A stale scan output of a loaded expert is finite (no output is computed from an unloaded slot) | § 5.2 | DEVEXP |
 | tt-metal creates all its threads inside the open, so none starts later from the step thread pinned to CPU 0 (E10, installed build) | § 2 | DENSE (DEVICE), `dense_device_threads` |
 | Back-to-back Promotions cost ≈ 1% of a decode step with the write gate, and the Cold Experts' time per layer leaves the I/O thread enough open gate to keep the SSD's pace (E11, stand-in segments on the Debug packages) | §§ 2, 3.8, 5.3 | CACHE (its Promotion throughput test, run beside a decode-like CQ0 loop) and PERF (Breakdown) |
@@ -784,7 +787,7 @@ E1–E7 and E9–E11 ran on this machine's p150a on 2026-11-01; E8 was settled b
 
 **Other open points.**
 
-- **POLICY's leftover rule** gives layer 0 all leftover slots (38 against 14 elsewhere, § 5.1), as Strata does. A round-robin leftover would spread them, and would shrink the 32-row scan outputs, which follow the largest layer (42 MB at 38 slots, 16 MB at 15); whether that is better is POLICY's (or PLACEMENT's) question. ARCH keeps the copy of Strata.
+- **POLICY's leftover rule** gives layer 0 all leftover slots (34 against 14 elsewhere, § 5.1), as Strata does. A round-robin leftover would spread them, and would shrink the 32-row scan outputs, which follow the largest layer (37 MB at 34 slots, 16 MB at 15); whether that is better is POLICY's (or PLACEMENT's) question. ARCH keeps the copy of Strata.
 - **Transposed `sparse_matmul`** (§ 5.2): the Device Variants have face rows along K, so DEVEXP needs a `sparse_matmul` reading in1 transposed; DEVEXP's planning gives it an `OP-<NAME>` or `TTMETAL-<SLUG>` Issue.
 - **`rotary_embedding_indexed`, `indexer_score_dsa`** need a 1×1-mesh check (§ 7 rows 10, 13): DENSE's parts.
 - **Glossary:** the terms below await a Docs follow-up (`002-ENGINE/DOCS` is done); this Issue changes only this document.

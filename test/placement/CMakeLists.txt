@@ -45,8 +45,10 @@ set(placement_inputs ${CMAKE_CURRENT_BINARY_DIR}/inputs)  # = TTIOM_PLACEMENT_IN
 ttiom_add_test(NAME placement_oracle
                COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/placement/strata_oracle.py
                        --check --inputs ${placement_inputs}
-               LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+               LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 set_tests_properties(placement_oracle PROPERTIES FIXTURES_SETUP placement_inputs)
+# The oracle uses no BLAS: numpy's import would start one spinning OpenBLAS thread per core, ~2 s of CPU.
+set_property(TEST placement_oracle APPEND PROPERTY ENVIRONMENT_MODIFICATION OPENBLAS_NUM_THREADS=set:1)
 
 ttiom_add_test(NAME host_placement_golden COMMAND test_placement --test-suite=golden LABEL host TIMEOUT 300)
 set_tests_properties(host_placement_golden PROPERTIES FIXTURES_REQUIRED placement_inputs)

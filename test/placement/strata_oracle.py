@@ -47,6 +47,7 @@ GOLDEN = Path(__file__).resolve().parents[1] / "data" / "placement"
 DONE, FAILED, CANCELLED = 0, 1, 2
 PREFILL, DECODE, SCORE = 0, 1, 2
 f32 = np.float32
+LAYERS = np.arange(L)
 
 
 # docs/architecture.md § 5.1: per layer the formats of gate/up and down (4 = bfp4_b, 8 = bfp8_b), the slot
@@ -111,7 +112,7 @@ class StrataOracle:
     def initial(self, cache_bytes: int, slot_bytes: list[int], counts: np.ndarray):
         slots = slot_counts(cache_bytes, slot_bytes)
         spare = [1 if self.keeps_spare(n) else 0 for n in slots]
-        self.spare = spare
+        self.spare = np.array(spare)
         self.heat = np.zeros((L, E), f32)
         for layer in range(L):  # L4532-4538: the profile scaled to ~heat_scale a layer
             total = 0.0
@@ -128,9 +129,9 @@ class StrataOracle:
         for a, b in zip(loads, loads[1:], strict=False):
             self.cov["load_order_ties"] += int(self.heat[a] == self.heat[b])
         self.hot = np.zeros((L, E), bool)  # Decision 5: Cold until its Result
-        self.empty = [0] * L  # slots left empty by failed loads
-        self.loads_left = [0] * L
-        self.pending = [False] * L
+        self.empty = np.zeros(L, np.int64)  # slots left empty by failed loads
+        self.loads_left = np.zeros(L, np.int64)
+        self.pending = np.zeros(L, bool)
         self.inflight = 0
         self.counter = 0
         self.cand: list[tuple[np.ndarray, np.ndarray]] = []
@@ -192,38 +193,33 @@ class StrataOracle:
         best = self.candidates()
         masked = np.where(self.hot, self.heat, f32(np.inf))
         victim = np.argmin(masked, axis=1)  # L7094-7096: the coldest Hot Expert, lowest id on ties
-        has_hot = self.hot.any(axis=1)
+        empty = self.empty > 0  # ttiom: an empty slot is a Hot Expert of heat 0, chosen first
+        # L7086-7107, all layers at once
+        ok = (best >= 0) & (self.spare > 0) & ~self.pending & (self.loads_left == 0) & (empty | self.hot.any(axis=1))
+        cold_heat = np.where(empty, f32(0.0), masked[LAYERS, victim])
+        rep = np.where(empty, -1, victim)
+        vic = ok & ~empty
+        self.cov["victim_ties"] += int(np.count_nonzero((masked[vic] == cold_heat[vic, None]).sum(axis=1) > 1))
+        passes = ok & (self.heat[LAYERS, np.maximum(best, 0)] > cold_heat * self.margin + self.bonus)  # L7097, float32
+        # ascending layer: the first passing layers take the free in-flight places, the rest are blocked
+        idx = np.flatnonzero(passes)
+        room = max(0, self.max_inflight - self.inflight)
+        self.cov["inflight_blocked"] += max(0, idx.size - room)
         out = []
-        for layer in range(L):  # L7086-7107
-            b = best[layer]
-            if b < 0:
-                continue
-            if not self.spare[layer] or self.pending[layer] or self.loads_left[layer] > 0:
-                continue
-            if self.empty[layer] > 0:  # ttiom: an empty slot is a Hot Expert of heat 0, chosen first
-                cold_heat, rep = f32(0.0), -1
-            elif has_hot[layer]:
-                rep = int(victim[layer])
-                cold_heat = self.heat[layer, rep]
-                self.cov["victim_ties"] += int(np.count_nonzero(masked[layer] == cold_heat) > 1)
-            else:
-                continue
-            passes = self.heat[layer, b] > cold_heat * self.margin + self.bonus  # L7097, float32
-            if self.inflight >= self.max_inflight:
-                self.cov["inflight_blocked"] += int(passes)
-                continue
-            if passes:
-                pid = self.next_id
-                self.next_id += 1
-                self.pending[layer] = True
-                self.inflight += 1
-                self.promos[pid] = (layer, b, rep, False)
-                out.append((pid, layer, b, rep))
+        for layer in idx[:room].tolist():
+            b, r = int(best[layer]), int(rep[layer])
+            pid = self.next_id
+            self.next_id += 1
+            self.pending[layer] = True
+            self.inflight += 1
+            self.promos[pid] = (layer, b, r, False)
+            out.append((pid, layer, b, r))
         return out
 
-    def candidates(self) -> list[int]:
-        """L7088-7093: per layer, the hottest hit still Cold, the first on ties. Every list is cleared."""
-        best = [-1] * L
+    def candidates(self) -> np.ndarray:
+        """L7088-7093: per layer, the hottest hit still Cold, the first on ties (-1: none). Every list is
+        cleared."""
+        best = np.full(L, -1, np.int64)
         if not self.cand:
             return best
         lay = np.concatenate([c[0] for c in self.cand])
@@ -237,9 +233,8 @@ class StrataOracle:
         order = np.lexsort((np.arange(lay.size), -h, lay))  # by layer, heat descending, then first seen
         firsts = order[np.r_[True, lay[order][1:] != lay[order][:-1]]]
         top = np.full(L, np.nan, f32)
-        for i in firsts:
-            best[int(lay[i])] = int(exp[i])
-            top[lay[i]] = h[i]
+        best[lay[firsts]] = exp[firsts]
+        top[lay[firsts]] = h[firsts]
         at_top = h == top[lay]
         pairs = np.unique(lay[at_top] * E + exp[at_top])
         self.cov["candidate_ties"] += int(np.count_nonzero(np.bincount(pairs // E, minlength=L) > 1))
@@ -332,16 +327,34 @@ def zipf(rng, a: float) -> np.ndarray:
     return p / p.sum(axis=1, keepdims=True)
 
 
+def inverse_cdf(c: np.ndarray, start: np.ndarray, u: np.ndarray) -> np.ndarray:
+    """searchsorted(c, u, side="right"), faster: from start[g], the answer for g / start.size <= u, up."""
+    e = start[(u * start.size).astype(np.intp)]
+    up = np.flatnonzero(c[e] <= u)
+    while up.size:
+        e[up] += 1
+        up = up[c[e[up]] <= u[up]]
+    return e
+
+
 def route(rng, p: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
-    """n tokens of top-k picks from (L, E) probabilities, without replacement (an exponential race), in router
-    order: (n, L, k) int16 experts and float32 gate weights."""
+    """n tokens of top-k picks from (L, E) probabilities, without replacement, in router order: (n, L, k) int16
+    experts and float32 gate weights. Successive sampling: each rank draws from the layer's distribution, again
+    while it repeats an earlier rank, so the order is Plackett-Luce in p, as the router's."""
+    cdf = np.cumsum(p, axis=1)
+    cdf /= cdf[:, -1:]  # the last entry is exactly 1, above every draw: indices stay below E
+    buckets = np.arange(4096) / 4096  # a power of 2: u * 4096 is exact
     experts = np.empty((n, L, K), np.int16)
-    for a in range(0, n, 256):
-        m = min(256, n - a)
-        keys = np.log1p(-rng.random((m, L, E), dtype=f32)) / p.astype(f32)  # larger wins
-        top = np.argpartition(keys, E - K, axis=-1)[..., E - K :]
-        order = np.argsort(-np.take_along_axis(keys, top, axis=-1), axis=-1, kind="stable")
-        experts[a : a + m] = np.take_along_axis(top, order, axis=-1)
+    for layer, c in enumerate(cdf):
+        picks = inverse_cdf(c, np.searchsorted(c, buckets, side="right"), rng.random(n * K)).reshape(n, K)
+        for j in range(1, K):
+            todo = np.flatnonzero((picks[:, :j] == picks[:, j : j + 1]).any(axis=1))
+            while todo.size:
+                e = np.searchsorted(c, rng.random(todo.size), side="right")
+                again = (picks[todo, :j] == e[:, None]).any(axis=1)
+                picks[todo[~again], j] = e[~again]
+                todo = todo[again]
+        experts[:, layer] = picks
     w = rng.random((n, L, K), dtype=f32) + f32(0.05)
     return experts, w / w.sum(axis=-1, keepdims=True)
 

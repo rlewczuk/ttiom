@@ -25,6 +25,7 @@
 using ttiom::EngramFile;
 using ttiom::test::loader::fixture;
 using ttiom::test::loader::record;
+using ttiom::test::loader::shm_copy;
 using json = nlohmann::json;
 
 namespace {
@@ -32,6 +33,10 @@ namespace {
 const json& engram() { return record()["engram"]; }
 
 EngramFile open_synthetic() { return EngramFile::open(fixture(engram()["file"].get<std::string>())); }
+
+// The same file from a tmpfs copy, for the cases of thousands of row reads: their O_DIRECT reads do not wait on the
+// fixtures' disk (29.6 s and 15.9 s with /v/data2 saturated, 0.1 s quiet; 002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO).
+EngramFile open_synthetic_shm() { return EngramFile::open(shm_copy(engram()["file"].get<std::string>())); }
 
 using Row = std::array<std::byte, ttiom::engram_row_bytes>;
 
@@ -160,7 +165,7 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("engram: read_row gives the oracle's first, last and 1,000 random rows of each layer") {
-        const EngramFile file = open_synthetic();
+        const EngramFile file = open_synthetic_shm();
         std::mt19937_64 rng(20261103);
         for (const int layer : {1, 14}) {
             CAPTURE(layer);
@@ -179,7 +184,7 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("engram: 16 threads sharing one EngramFile all read the oracle's rows") {
-        const EngramFile file = open_synthetic();
+        const EngramFile file = open_synthetic_shm();
         const auto& oracle_rows = oracle();  // loaded before the threads start
         std::atomic<int> wrong{0};
         std::vector<std::thread> threads;

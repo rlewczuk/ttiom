@@ -2,8 +2,6 @@
 
 #include <doctest/doctest.h>
 
-#include <unistd.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -29,6 +27,7 @@ using ttiom::io::AlignedBuffer;
 using ttiom::io::DirectReader;
 using ttiom::test::loader::fixture;
 using ttiom::test::loader::record;
+using ttiom::test::loader::shm_copy;
 
 namespace {
 
@@ -71,7 +70,9 @@ bool can_fail_aligned_new() {
 
 bool aligned(const void* p, std::size_t a) { return reinterpret_cast<std::uintptr_t>(p) % a == 0; }
 
-std::filesystem::path data_path() { return fixture(record()["gguf"]["data"]["file"].get<std::string>()); }
+std::string data_file() { return record()["gguf"]["data"]["file"].get<std::string>(); }
+
+std::filesystem::path data_path() { return fixture(data_file()); }
 
 // data.bin as a plain buffered read gives it: what every DirectReader read must equal.
 const std::vector<std::byte>& data_bytes() {
@@ -118,15 +119,6 @@ void check_grid(const DirectReader& reader) {
         }
     }
 }
-
-// A copy of data.bin in /dev/shm, removed with the object.
-struct ShmCopy {
-    std::filesystem::path path = "/dev/shm/ttiom-loader-" + std::to_string(::getpid()) + "-data.bin";
-    ShmCopy() { std::filesystem::copy_file(data_path(), path, std::filesystem::copy_options::overwrite_existing); }
-    ~ShmCopy() { std::filesystem::remove(path); }
-    ShmCopy(const ShmCopy&) = delete;
-    ShmCopy& operator=(const ShmCopy&) = delete;
-};
 
 }  // namespace
 
@@ -218,8 +210,7 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("io: read and read_into equal the file over the offset and length grid on a copy in /dev/shm") {
-        ShmCopy copy;
-        DirectReader reader(copy.path);
+        DirectReader reader(shm_copy(data_file()));
         MESSAGE("/dev/shm: direct() = " << reader.direct() << ", alignment() = " << reader.alignment());
         check_grid(reader);
     }
@@ -280,11 +271,11 @@ TEST_SUITE("host") {
     // 2,000 random reads per thread: what a shared reader can get wrong is state that concurrent calls share (a file
     // offset, a buffer, the fallback to buffered reads), which shows as soon as calls from the 16 threads overlap, so
     // the count only has to keep all 16 reading at once, through read() and read_into() and on and off the alignment.
-    // A shared offset (lseek and read for pread) fails it. ~1.4 s quiet (load 5), ~1.8 s at load ~33, with the
-    // fixtures in $TTIOM_TMP_DIR's machine-wide cache, a QLC disk here, whose O_DIRECT reads are slow; more reads
-    // check nothing more and cost ~0.5 s per 1,000 per thread there (docs/TESTING_MANUAL.md § Test duration).
+    // A shared offset (lseek and read for pread) fails it. It reads a tmpfs copy so that its time does not depend on
+    // the fixtures' disk (26.8 s with /v/data2 saturated, 1.8 s quiet on it; 002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO);
+    // the expected bytes still come from the fixture itself (docs/TESTING_MANUAL.md § Test duration).
     TEST_CASE("io: 16 threads sharing one direct reader all read the right bytes") {
-        const DirectReader reader(data_path());
+        const DirectReader reader(shm_copy(data_file()));
         REQUIRE(reader.direct());
         const std::uint64_t size = reader.size();
         std::atomic<int> wrong{0};

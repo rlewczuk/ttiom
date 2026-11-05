@@ -12,10 +12,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace ttiom::test::loader {
@@ -54,6 +57,40 @@ inline const std::filesystem::path& scratch_dir() {
     };
     static const Dir dir;
     return dir.path;
+}
+
+// /dev/shm/ttiom-loader-<pid>-<name>, a copy of fixture(relative) made on first use and removed when the process
+// exits: for the cases whose thousands of O_DIRECT reads would otherwise wait on the fixtures' disk, shared by every
+// checkout (002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO). tmpfs takes O_DIRECT but not its alignment rule, so the grid case
+// "with direct I/O" keeps alignment covered on the disk. ~8.6 MiB of RAM while test_loader runs.
+inline const std::filesystem::path& shm_copy(const std::filesystem::path& relative) {
+    struct Copy {
+        std::filesystem::path path;
+        Copy(std::filesystem::path to, const std::filesystem::path& from) : path(std::move(to)) {
+            // An earlier process's copy, read-only like the fixture: copy_file cannot overwrite it.
+            std::filesystem::remove(path);
+            std::filesystem::copy_file(from, path);
+        }
+        Copy(const Copy&) = delete;
+        Copy& operator=(const Copy&) = delete;
+        ~Copy() {
+            std::error_code ignored;
+            std::filesystem::remove(path, ignored);
+        }
+    };
+    static std::mutex mutex;
+    static std::map<std::filesystem::path, Copy> copies;
+    const std::lock_guard lock(mutex);
+    auto it = copies.find(relative);
+    if (it == copies.end()) {
+        auto name = relative.generic_string();
+        std::replace(name.begin(), name.end(), '/', '-');
+        it = copies
+                 .try_emplace(
+                     relative, "/dev/shm/ttiom-loader-" + std::to_string(::getpid()) + "-" + name, fixture(relative))
+                 .first;
+    }
+    return it->second.path;
 }
 
 // The process's writable copy of model/<name>, made on first use: a test may change it in

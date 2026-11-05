@@ -109,7 +109,11 @@ TEST_SUITE("device") {
             {6, 6, 6, 6},
             {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {0, 1}, {1, 1}, {2, 1}, {3, 1}, {0, 2}, {1, 2}, {2, 2}, {3, 2}});
         const auto before = allocated();
-        ExpertCache cache(device(), pack(), placement, device_config());
+        // The cache reads the pack from memory, so that it does not wait on O_DIRECT reads of the fixtures' disk
+        // (21.6 s with /v/data2 saturated; 002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO). FileReader stays covered by
+        // host_cache and "the initial load…".
+        MemoryReader reader(fixture("model/device-pack.gguf"));
+        ExpertCache cache(device(), pack(), placement, device_config(), &reader);
         const auto constructed = allocated();
         CHECK(constructed.first > before.first);
         cache.start_initial_load();
@@ -439,7 +443,9 @@ TEST_SUITE("repeat-child") {
         }
         ExpertCacheConfig config = device_config();
         config.io_threads = 2;
-        ExpertCache cache(device(), pack(), repeat_placement(), config);
+        // From memory, as in the 500-change case (5.0 s with /v/data2 saturated; 002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO).
+        MemoryReader reader(fixture("model/device-pack.gguf"));
+        ExpertCache cache(device(), pack(), repeat_placement(), config, &reader);
         cache.start_initial_load();
         cache.wait_initial_load();
         cache.freeze();

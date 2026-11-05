@@ -62,6 +62,9 @@ add_library(libttiom STATIC
         src/dense/trace.cpp
         src/dense/trace.hpp
         src/dense/stages/stage.hpp
+        src/dense/stages/identity.cpp
+        src/dense/stages/identity.hpp
+        src/dense/stages/layer_stages.hpp
         src/dense/stages/ffn_add.cpp
         src/dense/stages/ffn_hc_post.cpp
         src/dense/stages/hc_attn.cpp

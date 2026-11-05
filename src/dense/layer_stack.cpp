@@ -26,6 +26,8 @@
 #include "dense/memory_report.hpp"
 #include "dense/model_args.hpp"
 #include "dense/points.hpp"
+#include "dense/stages/identity.hpp"
+#include "dense/stages/layer_stages.hpp"
 #include "dense/stages/stage.hpp"
 #include "dense/step_tables.hpp"
 #include "dense/testing.hpp"
@@ -38,11 +40,36 @@ namespace {
 
 constexpr std::int64_t kMaxContext = 131'072;
 
+StageSet real_stages(StageEnv& env) {
+    return {
+        .ffn_add = make_ffn_add(env),
+        .ffn_hc_post = make_ffn_hc_post(env),
+        .hc_attn = make_hc_attn(env),
+        .attention = make_attention(env),
+        .hc_ffn = make_hc_ffn(env),
+        .router = make_router(env),
+        .shared_expert = make_shared_expert(env),
+        .head = make_head(env)};
+}
+
+StageSet identity_stages(StageEnv& env) {
+    return {
+        .ffn_add = make_identity_ffn_add(env),
+        .ffn_hc_post = make_identity_ffn_hc_post(env),
+        .hc_attn = make_identity_hc_attn(env),
+        .attention = make_identity_attention(env),
+        .hc_ffn = make_identity_hc_ffn(env),
+        .router = make_identity_router(env),
+        .shared_expert = make_identity_shared_expert(env),
+        .head = make_identity_head(env)};
+}
+
 }  // namespace
 
 namespace detail {
 
-// One shape's buffers, tables, stages and host staging; the StageEnv refers into it, so it never moves.
+// One shape's buffers, tables, stages (both the real and the identity ones) and host staging; the StageEnv refers
+// into it, so it never moves.
 struct Shape {
     Shape(
         ttnn::MeshDevice& device,
@@ -50,6 +77,7 @@ struct Shape {
         const Weights& weights,
         const LayerTable& layers,
         KvState& kv,
+        const StageChoice& choice,
         int R) :
         R(R),
         buffers(device, R, args.dim, kv),
@@ -61,15 +89,9 @@ struct Shape {
             .buffers = buffers,
             .tables = tables,
             .kv = KvWrite{.layers = layers, .state = kv, .tables = tables},
-            .R = R},
-        ffn_add(make_ffn_add(env)),
-        ffn_hc_post(make_ffn_hc_post(env)),
-        hc_attn(make_hc_attn(env)),
-        attention(make_attention(env)),
-        hc_ffn(make_hc_ffn(env)),
-        router(make_router(env)),
-        shared_expert(make_shared_expert(env)),
-        head(make_head(env)),
+            .R = R,
+            .real = choice},
+        stages(real_stages(env), identity_stages(env), choice),
         row_bytes(static_cast<std::size_t>(args.dim) * 2),
         staging_width(static_cast<std::size_t>(args.dim) + kRouterScores),
         e0_host(R * row_bytes),
@@ -85,10 +107,7 @@ struct Shape {
     Buffers buffers;
     StepTables tables;
     StageEnv env;
-    std::unique_ptr<Stage> ffn_add, ffn_hc_post, hc_attn, attention, hc_ffn;
-    std::unique_ptr<RouterStage> router;
-    std::unique_ptr<Stage> shared_expert;
-    std::unique_ptr<HeadStage> head;
+    LayerStages stages;
 
     // Host buffers that non-blocking writes read: rewritten only after the next step's blocking readbacks.
     std::size_t row_bytes, staging_width;
@@ -120,6 +139,7 @@ struct Runtime {
     LayerTable layers;
     std::unique_ptr<EmbeddingTable> embedding;
     std::unique_ptr<Weights> weights;
+    StageChoice choice;       // StageEnv::real of every shape
     std::vector<KvState> kv;  // per session index; v1 has session 0
     std::vector<std::unique_ptr<Shape>> shapes;
     std::optional<Context> context;
@@ -188,11 +208,13 @@ Runtime::Runtime(
 
     report.weights = measure(
         device, [&] { weights = std::make_unique<Weights>(device, pack, options.weight_layers, options.top_weights); });
+    choice = choose_stages(
+        args.n_layers, [&w = *weights](int L) { return w.has_layer(L); }, weights->has_top(), options.identity_stages);
     report.kv = measure(device, [&] { kv.push_back(allocate_kv_state(device, layers, ttnn::DataType::BFLOAT16)); });
     report.activations = measure(device, [&] {
         for (int R : {kDecodeRows, config.chunk_tokens}) {
             if (shapes.empty() || shapes.back()->R != R) {
-                shapes.push_back(std::make_unique<Shape>(device, args, *weights, layers, kv.front(), R));
+                shapes.push_back(std::make_unique<Shape>(device, args, *weights, layers, kv.front(), choice, R));
             }
         }
     });
@@ -277,8 +299,8 @@ void Runtime::ffn_post(Shape& s, int layer) {
     moe.combine(MoeDeviceInput{.layer = layer, .x_fp8 = b.x_fp8}, b.moe_out);
     s.env.point("routed.out", layer, b.moe_out);
     if (runs(layer)) {
-        s.ffn_add->run(layer);
-        s.ffn_hc_post->run(layer);
+        s.stages.ffn_add(layer).run(layer);
+        s.stages.ffn_hc_post(layer).run(layer);
     }
     s.env.point("out", layer, b.streams);
 }
@@ -296,16 +318,16 @@ void Runtime::segment_a(Shape& s, int layer) {
     }
     s.env.point("in", layer, b.streams);
     if (runs(layer)) {
-        s.hc_attn->run(layer);
-        s.attention->run(layer);
-        s.hc_ffn->run(layer);
-        s.router->run(layer);
+        s.stages.hc_attn(layer).run(layer);
+        s.stages.attention(layer).run(layer);
+        s.stages.hc_ffn(layer).run(layer);
+        s.stages.router(layer).run(layer);
     }
 }
 
 void Runtime::segment_b(Shape& s, int layer) {
     if (runs(layer)) {
-        s.shared_expert->run(layer);
+        s.stages.shared_expert(layer).run(layer);
     }
     moe.hot(MoeDeviceInput{.layer = layer, .x_fp8 = s.buffers.x_fp8});
 }
@@ -314,7 +336,7 @@ void Runtime::segment_h(Shape& s) {
     const int last = args.n_layers - 1;
     ffn_post(s, last);
     if (runs(last)) {
-        s.head->run(last);
+        s.stages.head().run(last);
     }
 }
 
@@ -382,7 +404,7 @@ void Runtime::run(const Step& step) {
         }
         run_segment({.kind = SegmentId::Kind::A, .layer = layer});
         read_staging(s, rows);
-        s.router->pick(
+        s.stages.router(layer).pick(
             layer,
             std::span<const float>(s.staging_host).first(rows * s.staging_width),
             rows,
@@ -425,7 +447,7 @@ std::span<const float> LayerStack::logits() {
     if (runtime_->last_shape == nullptr) {
         return {};
     }
-    return runtime_->last_shape->head->logits(runtime_->last_step);
+    return runtime_->last_shape->stages.head().logits(runtime_->last_step);
 }
 
 int32_t LayerStack::sample(const Sampling& sampling) {
@@ -433,7 +455,7 @@ int32_t LayerStack::sample(const Sampling& sampling) {
         throw std::logic_error("LayerStack::sample: no step has run");
     }
     tt::tt_metal::distributed::Finish(runtime_->device.mesh_command_queue(0));
-    return runtime_->last_shape->head->sample(sampling, runtime_->position);
+    return runtime_->last_shape->stages.head().sample(sampling, runtime_->position);
 }
 
 void LayerStack::reset() { runtime_->reset(); }

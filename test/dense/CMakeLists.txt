@@ -4,6 +4,7 @@
 # fixture (device_fixture.hpp), except dense_device_threads, which opens its own.
 
 add_subdirectory(support)
+add_subdirectory(blocks)
 
 add_executable(test_dense_device_host
         test_dense_device_host.cpp

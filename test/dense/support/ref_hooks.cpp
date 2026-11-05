@@ -139,6 +139,10 @@ ttnn::Tensor zeros(ttnn::MeshDevice& device, std::uint32_t R, int width) {
         tt::tt_metal::MemoryConfig{});
 }
 
+std::uint32_t ceil_tile(std::uint32_t rows) { return (rows + 31) / 32 * 32; }
+
+}  // namespace
+
 std::map<std::uint32_t, HostRows> per_shape(const Context& ctx, int width) {
     std::map<std::uint32_t, HostRows> out;
     for (int R : {ctx.decode_rows, ctx.chunk_tokens}) {
@@ -150,12 +154,8 @@ std::map<std::uint32_t, HostRows> per_shape(const Context& ctx, int width) {
     return out;
 }
 
-std::uint32_t ceil_tile(std::uint32_t rows) { return (rows + 31) / 32 * 32; }
-
-// A non-blocking write of the valid rows (row-major fp32), then zeros up to the rows an earlier write left nonzero,
-// in whole tile rows: the region's tiles are the first pages of the interleaved TILE tensor, in tile-row order.
-// Whole tensors cost ~1.5 s per 2,048-row step at 40 layers. `keep` holds the tiled rows until the next write:
-// RUNTIME's blocking staging readback comes between two writes of a hook.
+// Whole tensors cost ~1.5 s per 2,048-row step at 40 layers, hence only the rows written. RUNTIME's blocking staging
+// readback comes between two writes of a hook, so `keep` may be reused by the next write.
 void write_rows(HostRows& dst, std::vector<float>& keep, std::vector<float> host) {
     const std::uint32_t width = dst.tensor.logical_shape()[-1];
     const auto rows = static_cast<std::uint32_t>(host.size() / width);
@@ -173,6 +173,8 @@ void write_rows(HostRows& dst, std::vector<float>& keep, std::vector<float> host
         tt::tt_metal::BufferRegion(0, keep.size() * sizeof(float)));
     dst.written = ceil_tile(rows);
 }
+
+namespace {
 
 const Golden& bound(const Golden* golden, const char* hook) {
     if (golden == nullptr) {

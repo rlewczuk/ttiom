@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// RUNTIME on the host: ModelArgs' keys of RUNTIME, the embedding gather on the synthetic Device Pack and the
-// E0 region plan. Expected bytes come from record.json's offsets, never from the PackTensor under test.
+// RUNTIME on the host: ModelArgs' keys of RUNTIME, the embedding gather on the synthetic Device Pack, the
+// E0 region plan and BLOCKS-ENTRY's per-layer choice of real or identity stages. Expected bytes come from
+// record.json's offsets, never from the PackTensor under test.
 
 #include <doctest/doctest.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -16,6 +20,7 @@
 
 #include "dense/embedding.hpp"
 #include "dense/model_args.hpp"
+#include "dense/stages/layer_stages.hpp"
 #include "dense/testing.hpp"
 #include "dense_model_config.hpp"
 #include "loader_test.hpp"
@@ -27,6 +32,7 @@ using ttiom::dense::Config;
 using ttiom::dense::e0_regions;
 using ttiom::dense::E0Region;
 using ttiom::dense::EmbeddingTable;
+using ttiom::dense::LayerStages;
 using ttiom::dense::ModelArgs;
 using ttiom::dense::testing::check_open;
 using ttiom::test::dense::kModelConfigJson;
@@ -128,4 +134,107 @@ TEST_CASE("open's first check refuses a Config or a model DENSE does not run") {
     ModelArgs dim = args;
     dim.dim = 4096;
     CHECK_THROWS_AS(check_open(Config{}, dim), std::invalid_argument);
+}
+
+namespace {
+
+// What the fakes saw: per (layer, real), the calls of the eleven kinds; layer -1 is the head.
+using Calls = std::map<std::pair<int, bool>, std::multiset<std::string>>;
+
+struct FakeStage : ttiom::dense::Stage {
+    FakeStage(Calls& calls, const char* kind, bool real) : calls(calls), kind(kind), real(real) {}
+    void run(int layer) override { calls[{layer, real}].insert(kind); }
+    Calls& calls;
+    const char* kind;
+    bool real;
+};
+
+struct FakeRouter : ttiom::dense::RouterStage {
+    FakeRouter(Calls& calls, bool real) : calls(calls), real(real) {}
+    void run(int layer) override { calls[{layer, real}].insert("router"); }
+    void pick(int layer, std::span<const float>, int, std::span<std::int32_t>, std::span<float>) override {
+        calls[{layer, real}].insert("pick");
+    }
+    Calls& calls;
+    bool real;
+};
+
+struct FakeHead : ttiom::dense::HeadStage {
+    FakeHead(Calls& calls, bool real) : calls(calls), real(real) {}
+    void run(int) override { calls[{-1, real}].insert("head"); }
+    std::span<const float> logits(const ttiom::dense::Step&) override {
+        calls[{-1, real}].insert("logits");
+        return {};
+    }
+    std::int32_t sample(const ttiom::dense::Sampling&, std::int64_t) override {
+        calls[{-1, real}].insert("sample");
+        return 0;
+    }
+    Calls& calls;
+    bool real;
+};
+
+ttiom::dense::StageSet fakes(Calls& calls, bool real) {
+    return {
+        .ffn_add = std::make_unique<FakeStage>(calls, "ffn_add", real),
+        .ffn_hc_post = std::make_unique<FakeStage>(calls, "ffn_hc_post", real),
+        .hc_attn = std::make_unique<FakeStage>(calls, "hc_attn", real),
+        .attention = std::make_unique<FakeStage>(calls, "attention", real),
+        .hc_ffn = std::make_unique<FakeStage>(calls, "hc_ffn", real),
+        .router = std::make_unique<FakeRouter>(calls, real),
+        .shared_expert = std::make_unique<FakeStage>(calls, "shared_expert", real),
+        .head = std::make_unique<FakeHead>(calls, real)};
+}
+
+// Every call RUNTIME makes, through the stages' accessors: per layer the eight stage calls, then the head's three.
+Calls drive(bool has_top, const std::set<int>& weighted, bool identity_stages) {
+    Calls calls;
+    const auto choice =
+        ttiom::dense::choose_stages(40, [&](int L) { return weighted.contains(L); }, has_top, identity_stages);
+    LayerStages stages(fakes(calls, true), fakes(calls, false), choice);
+    std::vector<std::int32_t> picks(6);
+    std::vector<float> weights(6);
+    for (int L = 0; L < 40; ++L) {
+        stages.hc_attn(L).run(L);
+        stages.attention(L).run(L);
+        stages.hc_ffn(L).run(L);
+        stages.router(L).run(L);
+        stages.router(L).pick(L, {}, 1, picks, weights);
+        stages.shared_expert(L).run(L);
+        stages.ffn_add(L).run(L);
+        stages.ffn_hc_post(L).run(L);
+    }
+    const std::vector<std::int32_t> token{0};
+    stages.head().run(39);
+    stages.head().logits(ttiom::dense::Step{.tokens = token});
+    stages.head().sample(ttiom::dense::Sampling{}, 1);
+    return calls;
+}
+
+const std::multiset<std::string> kLayerCalls{
+    "attention", "ffn_add", "ffn_hc_post", "hc_attn", "hc_ffn", "pick", "router", "shared_expert"};
+const std::multiset<std::string> kHeadCalls{"head", "logits", "sample"};
+
+// The calls expected: a layer's eight at (L, real) for L in `real`, at (L, identity) otherwise; the head's alike.
+Calls expected(const std::set<int>& real, bool real_head) {
+    Calls want;
+    for (int L = 0; L < 40; ++L) {
+        want[{L, real.contains(L)}] = kLayerCalls;
+    }
+    want[{-1, real_head}] = kHeadCalls;
+    return want;
+}
+
+}  // namespace
+
+TEST_CASE("identity fallback: real stages exactly where the layer's weights are") {
+    SUBCASE("layers 0, 2 and 20 with head and norm") {
+        CHECK(drive(true, {0, 2, 20}, false) == expected({0, 2, 20}, true));
+    }
+    SUBCASE("identity_stages: identity at every layer and the head, weights or not") {
+        CHECK(drive(true, {0, 2, 20}, true) == expected({}, false));
+    }
+    SUBCASE("no head or norm: an identity head") {
+        CHECK(drive(false, {0, 2, 20}, false) == expected({0, 2, 20}, false));
+    }
 }

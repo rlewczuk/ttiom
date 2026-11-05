@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <ttnn/device.hpp>
@@ -32,6 +33,8 @@ public:
     const ttnn::Tensor& at(int layer, std::string_view name) const;  // "attn.wq_a.weight"; std::out_of_range if absent
     const ttnn::Tensor& top(std::string_view name) const;            // "head.weight", "norm.weight"
     std::size_t size() const { return tensors_.size(); }
+    bool has_layer(int layer) const;  // the Pack has layers.L.* tensors to upload, and every one was uploaded
+    bool has_top() const;             // head.weight and norm.weight were uploaded
 
     // The Pack names open uploads by default; the layer of a layers.L.* name, -1 for head and norm.
     static std::optional<int> uploaded_layer(std::string_view name);
@@ -39,6 +42,7 @@ public:
 private:
     const ttnn::Tensor& find(const std::string& name) const;
     std::map<std::string, ttnn::Tensor, std::less<>> tensors_;
+    std::map<int, std::pair<int, int>> layer_counts_;  // by layer: the Pack's uploadable tensors, those uploaded
 };
 
 }  // namespace ttiom::dense

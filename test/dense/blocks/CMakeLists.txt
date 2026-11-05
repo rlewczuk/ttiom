@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# dense_blocks: the block parts' default device cases on one once-opened LayerStack (fixture.hpp), one case file
+# per part; and ttiom_dense_full_test, which builds each part's opt-in dense_<part>_full binary on the same fixture.
+
+add_library(ttiom_dense_blocks_fixture STATIC
+        fixture.cpp
+        fixture.hpp
+)
+
+target_include_directories(ttiom_dense_blocks_fixture
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(ttiom_dense_blocks_fixture
+    PUBLIC
+        ttiom_dense_test_support
+)
+
+# A _full binary's default layers (kFullLayers), linked into each binary of ttiom_dense_full_test as an object, so
+# its static initializer is kept.
+add_library(ttiom_dense_full_default OBJECT
+        full_default.cpp
+)
+
+target_link_libraries(ttiom_dense_full_default
+    PUBLIC
+        ttiom_dense_blocks_fixture
+)
+
+add_executable(test_dense_blocks
+        0_blocks.cpp  # BLOCKS-ENTRY's own cases; first in doctest's file order
+        # hc.cpp        (HC)
+        # attn.cpp      (ATTN)
+        # compress.cpp  (COMPRESS)
+        # indexer.cpp   (INDEXER)
+        # ffn.cpp       (FFN)
+        # head.cpp      (HEAD)
+)
+
+target_include_directories(test_dense_blocks
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_blocks
+    PRIVATE
+        ttiom_dense_blocks_fixture
+)
+
+# Exits 77 before any case while $TTIOM_MODEL_DIR holds no manifest.json. BLOCKS: open is the entry's one open
+# (~4.7 s at load 0.4), shared by every part's cases.
+ttiom_add_test(NAME dense_blocks COMMAND test_dense_blocks LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+
+# ttiom_dense_full_test(<part> <sources>...): a part's opt-in breadth (test/dense/blocks/<part>_full.cpp). Adds
+# test_dense_<part>_full from the sources, linked with ttiom_dense_blocks_fixture, and registers dense_<part>_full:
+# LABEL long, LOCKS device, TIMEOUT 600, NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR. It opens kFullLayers (dense-fast's 9
+# layers) unless its source calls configure_blocks. Each runs as its own device job of <= 5 minutes:
+#   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_<part>_full$'
+function(ttiom_dense_full_test part)
+    set(target test_dense_${part}_full)
+    add_executable(${target} ${ARGN})
+    target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(${target} PRIVATE ttiom_dense_blocks_fixture ttiom_dense_full_default)
+    ttiom_add_test(NAME dense_${part}_full COMMAND ${target} LABEL long LOCKS device TIMEOUT 600
+                   NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+endfunction()

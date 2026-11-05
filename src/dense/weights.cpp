@@ -79,13 +79,26 @@ Weights::Weights(
     ttnn::MeshDevice& device, const DevicePack& pack, const std::optional<std::vector<int>>& layers, bool top) {
     for (const PackTensor& t : pack.tensors()) {
         const std::optional<int> layer = uploaded_layer(t.name);
+        if (layer && *layer >= 0) {
+            ++layer_counts_[*layer].first;
+        }
         if (!layer || (*layer < 0 && !top) ||
             (*layer >= 0 && layers && std::find(layers->begin(), layers->end(), *layer) == layers->end())) {
             continue;
         }
         tensors_.emplace(t.name, upload_pack_tensor(device, pack, t));
+        if (*layer >= 0) {
+            ++layer_counts_[*layer].second;
+        }
     }
 }
+
+bool Weights::has_layer(int layer) const {
+    const auto it = layer_counts_.find(layer);
+    return it != layer_counts_.end() && it->second.first > 0 && it->second.second == it->second.first;
+}
+
+bool Weights::has_top() const { return tensors_.contains("head.weight") && tensors_.contains("norm.weight"); }
 
 const ttnn::Tensor& Weights::find(const std::string& name) const {
     const auto it = tensors_.find(name);

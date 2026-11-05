@@ -36,6 +36,14 @@ struct HostRows {
     std::uint32_t written = 0;
 };
 
+// [1,1,R,width] fp32 TILE zeros in DRAM, the spec of RUNTIME's moe_out and streams, for R = decode_rows and
+// chunk_tokens.
+std::map<std::uint32_t, HostRows> per_shape(const ttiom::dense::Context&, int width);
+// A non-blocking write of `host`'s rows (row-major fp32) from row 0, then zeros up to the rows an earlier write left
+// nonzero, in whole tile rows: the region's tiles are the first pages of the interleaved TILE tensor, in tile-row
+// order. `keep` holds the tiled rows the write reads, until the queue has run it.
+void write_rows(HostRows& dst, std::vector<float>& keep, std::vector<float> host);
+
 // The Routed Experts from a golden set: `out` is Golden::routed_out, bitwise. Host phases need use() first
 // (std::logic_error otherwise); device phases do not.
 class RefMoeHook : public ttiom::dense::MoeHook {
@@ -51,6 +59,7 @@ public:
     // not golden. Suits a driver whose other layers' stages are skipped and unprobed. nullopt (the default): every
     // layer. RefEngramHook has none: its add runs at layers 1 and 14 whichever layers run.
     void only_layers(std::optional<std::set<int>>);
+    const std::optional<std::set<int>>& only_layers() const { return only_; }
     // Writes `routed`: valid row r = routed_out(layer, start_pos + r), padding 0.
     void cold(const ttiom::dense::MoeInput&) override;
     void combine(const ttiom::dense::MoeDeviceInput&, ttnn::Tensor& out) override;  // ttnn::copy(routed of R, out)

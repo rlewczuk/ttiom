@@ -333,7 +333,7 @@ Shared& shared() {
                 Config{.context_length = 4'096, .chunk_tokens = 2'048},
                 s->moe,
                 &s->engram,
-                testing::OpenOptions{.weight_layers = kWeightLayers, .top_weights = true});
+                testing::OpenOptions{.weight_layers = kWeightLayers, .top_weights = true, .identity_stages = true});
         } catch (...) {
             std::clog.rdbuf(old);
             throw;

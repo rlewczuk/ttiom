@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include <ttnn/device.hpp>
 #include <ttnn/tensor/tensor.hpp>
@@ -21,6 +22,16 @@
 
 namespace ttiom::dense {
 
+// Which stages run real (BLOCKS-ENTRY spec § Identity fallback): a layer's eight stage calls where its weights were
+// uploaded, the head where head.weight and norm.weight were; identity elsewhere, and everywhere under
+// OpenOptions::identity_stages. Fixed at open.
+struct StageChoice {
+    std::vector<bool> layers;  // by layer
+    bool head = false;
+
+    bool layer(int L) const { return layers.at(static_cast<std::size_t>(L)); }
+};
+
 // What a shape's stages see: one per shape, living as long as the LayerStack.
 struct StageEnv {
     ttnn::MeshDevice& device;
@@ -31,6 +42,7 @@ struct StageEnv {
     const StepTables& tables;  // this shape's
     KvWrite kv;                // the session's state through this shape's tables
     int R;
+    const StageChoice& real;      // a real factory builds per-layer data for these layers only
     int rows = 0;                 // the current step's valid rows
     PointSink* points = nullptr;  // null in normal runs
 

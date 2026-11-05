@@ -24,6 +24,7 @@ namespace ttiom::dense::testing {
 struct OpenOptions {
     std::optional<std::vector<int>> weight_layers;  // default: all
     bool top_weights = true;                        // head.weight, norm.weight
+    bool identity_stages = false;                   // true: every stage identity, weights or not
 };
 
 std::unique_ptr<LayerStack> open(

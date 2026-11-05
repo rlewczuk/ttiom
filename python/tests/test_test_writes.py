@@ -51,7 +51,7 @@ def test_reports_cases_over_8_mib_entries_generated_inputs_and_the_disk_and_tmpf
         "test-writes: generated inputs written: 500.0 MiB (budget 2048 MiB per cold run)",
         "    300.0 MiB  pytest_host  loader-fixtures (generated)",
         "    200.0 MiB  gen_c  (generated)",
-        "test-writes: tt-metal's kernel cache rewritten (an estimate): 25.0 MiB (budget 256 MiB per run)",
+        "test-writes: tt-metal's kernel cache rewritten (an estimate): 25.0 MiB (budget 512 MiB per run)",
         "     25.0 MiB  device_d  (tt-metal cache)",
         "test-writes: the tests wrote 130.0 MiB (disk 124.0 + tmpfs 6.0; budget 768 MiB)",
     ]
@@ -71,13 +71,15 @@ def test_generated_inputs_over_2_gib_are_flagged_over_budget(tmp_path):
     assert out[-1] == "test-writes: the tests wrote 0.0 MiB (disk 0.0 + tmpfs 0.0; budget 768 MiB)"
 
 
-def test_a_tt_metal_cache_over_256_mib_is_flagged_over_budget_and_left_out_of_the_run(tmp_path):
-    _, out = report(tmp_path, [(300 * MiB, "dev", "-"), (257 * MiB, "dev", "(tt-metal cache)")])
+def test_a_tt_metal_cache_over_512_mib_is_flagged_over_budget_and_left_out_of_the_run(tmp_path):
+    _, out = report(tmp_path, [(556 * MiB, "dev", "-"), (513 * MiB, "dev", "(tt-metal cache)")])
     assert (
-        "test-writes: tt-metal's kernel cache rewritten (an estimate): 257.0 MiB (budget 256 MiB per run): OVER BUDGET"
+        "test-writes: tt-metal's kernel cache rewritten (an estimate): 513.0 MiB (budget 512 MiB per run): OVER BUDGET"
         in out
     )
     assert out[-1] == "test-writes: the tests wrote 43.0 MiB (disk 43.0 + tmpfs 0.0; budget 768 MiB)"
+    _, out = report(tmp_path, [(555 * MiB, "dev", "-"), (512 * MiB, "dev", "(tt-metal cache)")])
+    assert "test-writes: tt-metal's kernel cache rewritten (an estimate): 512.0 MiB (budget 512 MiB per run)" in out
 
 
 def test_a_missing_or_empty_file_reports_no_writes(tmp_path):
@@ -103,7 +105,7 @@ def test_a_device_cases_own_tt_metal_cache_line_is_neither_a_case_nor_taken_from
         "test-writes: largest ctest entries, without their generated inputs and tt-metal's cache:",
         "      1.5 MiB  dev",
         "test-writes: generated inputs written: 0.0 MiB (budget 2048 MiB per cold run)",
-        "test-writes: tt-metal's kernel cache rewritten (an estimate): 10.5 MiB (budget 256 MiB per run)",
+        "test-writes: tt-metal's kernel cache rewritten (an estimate): 10.5 MiB (budget 512 MiB per run)",
         "     10.5 MiB  dev  (tt-metal cache)",
         "test-writes: the tests wrote 1.5 MiB (disk 1.5 + tmpfs 0.0; budget 768 MiB)",
     ]

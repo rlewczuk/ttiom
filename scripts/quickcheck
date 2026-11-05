@@ -19,7 +19,7 @@
 # ("<bytes>\t<ctest name>\t<case>", case "-" for a whole ctest entry, "... (tmpfs)",
 # "... (generated)" and "... (tt-metal cache)" as the report says): <build>/quickcheck-writes.tsv;
 # on a pass, scripts/test-writes's report (the cases over 8 MiB, the largest entries, the
-# generated inputs against 2 GiB, tt-metal's cache against 256 MiB, the disk + tmpfs total,
+# generated inputs against 2 GiB, tt-metal's cache against 512 MiB, the disk + tmpfs total,
 # flagged OVER BUDGET above 768 MiB) comes next.
 # Neither changes the exit code or the summary line. See AGENTS.md and
 # docs/TESTING_MANUAL.md § Test duration, § Test disk writes.

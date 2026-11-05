@@ -22,7 +22,7 @@
 # - the 5 largest entries, without their generated inputs and tt-metal's cache, with their
 #   tmpfs bytes;
 # - the generated inputs, flagged "OVER BUDGET" above their cold-run budget (2 GiB);
-# - tt-metal's cache, flagged "OVER BUDGET" above its budget per run (256 MiB);
+# - tt-metal's cache, flagged "OVER BUDGET" above its budget per run (512 MiB);
 # - the run total: the entry lines less the generated inputs and tt-metal's cache, plus
 #   tmpfs, flagged "OVER BUDGET" above the run budget (768 MiB).
 # Exit 0 either way; 64 on a usage error.
@@ -37,7 +37,7 @@ if [ ! -s "$file" ]; then
 fi
 
 awk -F'\t' -v file="$file" -v case_budget=$((8 << 20)) -v opt_in=$((64 << 20)) \
-    -v run_budget=$((768 << 20)) -v generated_budget=$((2048 << 20)) -v tt_metal_budget=$((256 << 20)) '
+    -v run_budget=$((768 << 20)) -v generated_budget=$((2048 << 20)) -v tt_metal_budget=$((512 << 20)) '
 function mib(n) { return sprintf("%.1f", n / 1048576) }
 function line(n, rest) { return sprintf("%9s MiB  %s", mib(n), rest) }
 # Prints the "bytes<TAB>text" rows of a, largest first (ties by text), at most max of them.

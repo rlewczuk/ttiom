@@ -510,7 +510,7 @@ std::string tile_class(const std::vector<std::int64_t>& shape) {
 }
 
 // Which call records run: every one, or the first (in path order) of each phase, site, in-place and tile class.
-enum class Records { every, sample };
+enum class Records : std::uint8_t { every, sample };
 
 void check_call_records(const std::string& set, Records which) {
     const auto root = ttiom::test::require_path("TTIOM_DATA_DIR") / "refdata" / "model" / "real" / set / "calls";

@@ -5,6 +5,8 @@
 # `host` tests and the `device` tests, each through scripts/device-run; only the
 # device tests take the device lock. Stops at the first failing step. Target:
 # under 5 minutes (docs/TESTING_MANUAL.md § Test duration).
+# Measured 2026-11-05 (002-ENGINE/QUICKCHECK-OVER-BUDGET-UNDER-DATA2-IO): 174 s, lock wait
+# excluded, idle /v/data2 at load 4.4; ~205 s argued under a saturating copy to /v/data2.
 #
 #   scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]
 #

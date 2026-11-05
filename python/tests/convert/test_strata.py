@@ -11,7 +11,6 @@ from ttiom.ref import usage_profile
 
 SHIPPED = Path(__file__).resolve().parents[3] / "data" / "usage-profile" / "usage-profile.shipped"
 STRATA_PROFILE = Path("/home/rlew/tt/src/ttiom.ref/Strata/data/dsv41/profile-2.25.bin")
-STAND_IN = "strata:data/dsv41/profile-2.25.bin"  # the committed file's source until PROFILE/RUN replaces it
 
 BIG = 3 << 30  # two of them in a row wrap a u32 sum
 
@@ -132,23 +131,20 @@ def test_cli_without_out_exits_2(tmp_path, capsys):
 # the committed file and the real Strata file
 
 
-def test_the_shipped_profile_passes_check_and_while_the_stand_in_has_formats_md_s_numbers():
-    profile = usage_profile.check(SHIPPED)
-    if profile.source != STAND_IN:
-        return
-    assert SHIPPED.stat().st_size == 123_008
-    assert profile.counts.shape == (40, 384)
-    assert (profile.k, profile.tokens, profile.model) == (6, 1_776_873, "DeepSeek-V4.1-Flash-1017")
-    assert profile.counts[0, :4].tolist() == [44_694, 21_957, 108_759, 10_136]
-    assert int(profile.counts.max()) == 863_873
+def test_the_shipped_profile_passes_check():
+    usage_profile.check(SHIPPED)
 
 
-def test_converting_strata_s_profile_keeps_rows_0_to_39_and_reproduces_the_stand_in(tmp_path):
+def test_converting_strata_s_profile_keeps_rows_0_to_39_and_has_formats_md_s_numbers(tmp_path):
     if not STRATA_PROFILE.is_file():
         pytest.skip(f"{STRATA_PROFILE} is absent")
     dst = tmp_path / "usage-profile.shipped"
     strata.convert(STRATA_PROFILE, dst)
+    profile = usage_profile.check(dst)
     source = np.frombuffer(STRATA_PROFILE.read_bytes(), "<u4").reshape(43, 384)
-    assert (usage_profile.check(dst).counts == source[:40]).all()
-    if usage_profile.read(SHIPPED).source == STAND_IN:
-        assert dst.read_bytes() == SHIPPED.read_bytes()
+    assert (profile.counts == source[:40]).all()
+    assert dst.stat().st_size == 123_008
+    assert profile.counts.shape == (40, 384)
+    assert (profile.k, profile.tokens, profile.model) == (6, 1_776_873, "DeepSeek-V4.1-Flash-1017")
+    assert profile.counts[0, :4].tolist() == [44_694, 21_957, 108_759, 10_136]
+    assert int(profile.counts.max()) == 863_873

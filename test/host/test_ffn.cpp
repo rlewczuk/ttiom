@@ -87,6 +87,9 @@ TEST_SUITE("ffn") {
 }
 
 TEST_SUITE("ffn") {
+    // ~1.6 s quiet (load 5-9), up to 5.2 s at load ~25-36 before the faster oracle; no faster version keeps its
+    // coverage, phase 2's second window on all 4 layers (002-ENGINE/SLOW-UNDER-LOAD-REASONS,
+    // 002-ENGINE/FFN-260-ROWS-UNDER-LOAD).
     TEST_CASE("an expert with 260 rows (two windows) matches the fp64 oracle") {
         ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 512);
         for (int layer = 0; layer < 4; ++layer) {

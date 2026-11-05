@@ -51,13 +51,20 @@ run() {
 # device lock (1800 s); each device test runs in a job of its own with
 # the lock, within the device-hold limit (900 s), so that a slow tool (valgrind: up to
 # ~200 s per test) never holds the device for the whole step.
+# The tests' disk writes go to build-fullcheck/<step>-writes.tsv (docs/TESTING_MANUAL.md
+# § Test disk writes); the step's log ends with scripts/test-writes's report.
 tests() {
     local build=$1 log=$2; shift 2
     local ctest=(ctest --test-dir "$build" --output-on-failure --no-tests=error) rc=0 name
+    local writes=${log%.log}-writes.tsv
+    rm -f "$writes"
+    export TTIOM_TEST_WRITES=$writes
     run "$log" "$here/device-run" --timeout 1800 -- "${ctest[@]}" -L host "$@" || rc=1
     for name in $("${ctest[@]}" -N -L device "$@" | sed -nE 's/^ *Test +#[0-9]+: //p'); do
         run "$log" "$here/device-run" --device --timeout 900 -- "${ctest[@]}" -R "^$name\$" "$@" || rc=1
     done
+    unset TTIOM_TEST_WRITES
+    "$here/test-writes" "$writes" >> "$log"
     return $rc
 }
 
@@ -131,8 +138,13 @@ step_clang() {
 step_full() {
     local log=$1 b=$out/full
     configure_build "$b" "$log" -DTTIOM_TEST_TAKE_LOCKS=ON || return 2
-    run "$log" timeout -k 60 18000 ctest --test-dir "$b" --output-on-failure \
+    local writes=$out/full-writes.tsv rc
+    rm -f "$writes"
+    TTIOM_TEST_WRITES=$writes run "$log" timeout -k 60 18000 ctest --test-dir "$b" --output-on-failure \
         --no-tests=error --test-output-size-passed 1048576 --output-junit "$out/full.junit.xml"
+    rc=$?
+    "$here/test-writes" "$writes" >> "$log"
+    return $rc
 }
 
 failed=0 rows=()

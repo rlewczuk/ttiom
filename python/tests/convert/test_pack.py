@@ -6,6 +6,7 @@ and F32, orientations transposed here, tile byte offsets computed here from docs
 import dataclasses
 import filecmp
 import inspect
+import json
 import logging
 import os
 import random
@@ -13,6 +14,7 @@ import re
 import shutil
 import tracemalloc
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import gguf
 import numpy as np
@@ -21,13 +23,15 @@ import torch
 from safetensors import safe_open
 
 from ttiom import paths
-from ttiom.convert import bfp, pack
+from ttiom.convert import bfp, pack, testing
+from ttiom.convert import plan as plan_mod
 from ttiom.convert.gguf import Hasher, cs, lohi
 from ttiom.convert.plan import PACK_D, ROW_MAJOR, Entry, Format, Orientation
 from ttiom.convert.sources import Checkpoint, Ista
 from ttiom.convert.tiles import from_faces, from_tiles, to_tiles
 from ttiom.ref import quant as ref_quant
 
+ROOT = Path(__file__).resolve().parents[3]
 CHECKSUM_KEY = "ttiom-pack.tensor.checksum"
 
 
@@ -49,6 +53,7 @@ def test_interface():
 # --- header and checksum patch
 
 
+# 16 MiB written: a Pack header is D bytes by the format (docs/formats.md), and write_header is the code under test.
 @pytest.fixture(scope="module")
 def header(mini_plan, tmp_path_factory):
     path = tmp_path_factory.mktemp("header") / "device-pack.gguf"
@@ -111,8 +116,7 @@ def test_header_is_sparse_zeros_after_d(header, mini_plan):
 
 
 def test_patch_checksums(mini_plan, header, tmp_path):
-    path = tmp_path / "device-pack.gguf"
-    path.write_bytes(header.read_bytes())
+    path = testing.copy_sparse(header, tmp_path / "device-pack.gguf")  # its D bytes, not the sparse file's ~97 MB
     digests = {e.name: cs(e.name.encode()) for e in mini_plan.pack}
     pack.patch_checksums(path, mini_plan, digests)
     got = _value(gguf.GGUFReader(path).fields[CHECKSUM_KEY])
@@ -120,8 +124,7 @@ def test_patch_checksums(mini_plan, header, tmp_path):
 
 
 def test_patch_checksums_names(mini_plan, header, tmp_path):
-    path = tmp_path / "device-pack.gguf"
-    path.write_bytes(header.read_bytes())
+    path = testing.copy_sparse(header, tmp_path / "device-pack.gguf")  # its D bytes, not the sparse file's ~97 MB
     digests = {e.name: bytes(16) for e in mini_plan.pack}
     missing = dict(digests)
     del missing[mini_plan.pack[3].name]
@@ -153,13 +156,35 @@ def write_pack(path, plan, checkpoint, order, threads=1) -> dict[str, bytes]:
     return digests
 
 
+PINNED_CONVERTER = "ttiom-convert 0.0.0+gtesting"
+
+
 @pytest.fixture(scope="module")
-def mini_pack(mini_plan, checkpoint, tmp_path_factory):
-    """The mini Pack: the header, every tensor in a shuffled order on 4 threads, then the checksums."""
-    order = list(mini_plan.pack)
-    random.Random(3).shuffle(order)
-    path = tmp_path_factory.mktemp("pack") / "device-pack.gguf"
-    return path, write_pack(path, mini_plan, checkpoint, order, threads=4)
+def pack_plan(mini_checkpoint, mini_ista):
+    """The mini plan with a fixed converter string: the real one names the commit, so a Pack written with it would
+    differ after every commit. Its tensors and offsets are mini_plan's."""
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(plan_mod, "converter", lambda: PINNED_CONVERTER)
+        return plan_mod.make_plan(Checkpoint(mini_checkpoint), Ista(mini_ista))
+
+
+@pytest.fixture(scope="module")
+def mini_pack(pack_plan, checkpoint, cached_dir):
+    """The mini Pack of pack_plan: the header, every tensor in a shuffled order on 4 threads, then the checksums; and
+    its digests. ~97 MB, a generated input: the Pack of the default mini sources (D, 16 MiB, and every expert of the
+    default shape, which the reader tests below index), written once per machine while ttiom's Python and the
+    committed Usage Profile its plan reads stay the same (cached_dir, docs/TESTING_MANUAL.md § Test disk writes). Read
+    only."""
+
+    def write(out):
+        order = list(pack_plan.pack)
+        random.Random(3).shuffle(order)
+        digests = write_pack(out / "device-pack.gguf", pack_plan, checkpoint, order, threads=4)
+        (out / "digests.json").write_text(json.dumps({name: d.hex() for name, d in digests.items()}))
+
+    root = cached_dir("mini_pack", write, [ROOT / "data" / "usage-profile"])
+    digests = json.loads((root / "digests.json").read_text())
+    return root / "device-pack.gguf", {name: bytes.fromhex(d) for name, d in digests.items()}
 
 
 @pytest.fixture(scope="module")
@@ -385,8 +410,13 @@ RAISES = [name for name in PATCHES if name not in NEG_ZEROS]
 @pytest.fixture(scope="module")
 def bad(mini_checkpoint, mini_plan, tmp_path_factory):
     root = tmp_path_factory.mktemp("bad")
-    shutil.copytree(mini_checkpoint, root / "checkpoint")
+    # Symlinks into the cache (on disk; tmp_path may be on tmpfs), and a copy of its own of each shard a patch
+    # changes: a full copy wrote ~45 MB. With the header (D, 16 MiB) ~24 MiB.
+    shutil.copytree(mini_checkpoint, root / "checkpoint", copy_function=os.symlink)
     good = Checkpoint(mini_checkpoint)
+    for file in {good.tensors[name].file for name in PATCHES}:
+        (root / "checkpoint" / file).unlink()
+        shutil.copyfile(mini_checkpoint / file, root / "checkpoint" / file)
     for name, (row, col, value, _) in PATCHES.items():
         info = good.tensors[name]
         itemsize = info.nbytes // np.prod(info.shape)
@@ -444,7 +474,8 @@ def test_other_dtype_raises(mini_plan, checkpoint):
 # --- the whole mini Pack
 
 
-def test_mini_pack_reader(mini_pack, mini_plan):
+def test_mini_pack_reader(mini_pack, pack_plan):
+    mini_plan = pack_plan  # whose header the cached mini Pack has
     path, digests = mini_pack
     reader = gguf.GGUFReader(path)
     assert reader.data_offset == 16_777_216
@@ -478,7 +509,12 @@ def test_mini_pack_padding_and_digests(mini_pack, mini_plan):
     assert any(end > e.offset + e.bytes for e, end in zip(mini_plan.pack, ends, strict=True))
 
 
-def test_mini_pack_reproducible(mini_pack, mini_plan, checkpoint, tmp_path):
+# A second whole mini Pack (~97 MB), so opt-in (docs/TESTING_MANUAL.md § Test disk writes); its crucial aspect is the
+# default test below. Run: set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long
+# python/tests/convert/test_pack.py -k reproducible
+@pytest.mark.long
+def test_mini_pack_reproducible(mini_pack, pack_plan, checkpoint, tmp_path):
+    mini_plan = pack_plan  # whose header the cached mini Pack has
     path, digests = mini_pack
     again = tmp_path / "device-pack.gguf"
     assert write_pack(again, mini_plan, checkpoint, list(mini_plan.pack)) == digests
@@ -486,6 +522,24 @@ def test_mini_pack_reproducible(mini_pack, mini_plan, checkpoint, tmp_path):
     for e in (mini_plan.pack[0], next(e for e in mini_plan.pack if e.name == "head.weight")):
         assert pack.write_tensor(again, e, checkpoint) == digests[e.name]
     assert filecmp.cmp(path, again, shallow=False)
+
+
+def test_a_tensor_written_alone_gives_the_bytes_and_digest_of_the_shuffled_threaded_pack(
+    mini_pack, mini_plan, checkpoint, tmp_path
+):
+    # The crucial aspect of test_mini_pack_reproducible: a tensor's bytes and digest depend neither on the order, the
+    # threads nor the other tensors. Three tensors (the first, a routed expert's, head) in a fresh header: ~16 MiB, D.
+    path, digests = mini_pack
+    again = tmp_path / "device-pack.gguf"
+    pack.write_header(again, mini_plan)
+    picks = [mini_plan.pack[0], next(e for e in mini_plan.pack if ".ffn.experts." in e.name)]
+    picks.append(next(e for e in mini_plan.pack if e.name == "head.weight"))
+    with open(path, "rb") as reference, open(again, "rb") as written:
+        for e in picks:
+            assert pack.write_tensor(again, e, checkpoint) == digests[e.name], e.name
+            reference.seek(e.offset)
+            written.seek(e.offset)
+            assert written.read(e.bytes) == reference.read(e.bytes), e.name
 
 
 def test_write_tensor_needs_the_file(mini_plan, checkpoint, tmp_path):

@@ -315,8 +315,13 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("pack: verify is false for a tensor with a flipped byte in the file and true for its neighbours") {
-        const auto copy = ttiom::test::loader::scratch_dir() / "device-pack-flipped.gguf";
-        std::filesystem::copy_file(pack_path(), copy, std::filesystem::copy_options::overwrite_existing);
+        // ~30 MB: the first user of the process's writable copy of the Pack (at least D), which the ModelCopy tests
+        // after it reuse; flipped and restored here (docs/TESTING_MANUAL.md § Test disk writes).
+        const auto copy = ttiom::test::loader::scratch_file("device-pack.gguf");
+        struct Restore {
+            std::filesystem::path path;
+            ~Restore() { ttiom::test::loader::restore(path, pack_path()); }
+        } const restore{copy};
         const auto& target = pack().tensors()[4];  // layer 0, expert 1, up
         REQUIRE(target.name == "layers.0.ffn.experts.1.w3.weight");
         {

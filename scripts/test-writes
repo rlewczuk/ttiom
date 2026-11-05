@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+#
+# test-writes: the disk-write report of a test run, from its per-case writes file
+# (docs/TESTING_MANUAL.md § Test disk writes): scripts/quickcheck prints it on a pass,
+# from <build>/quickcheck-writes.tsv; for any other run, set TTIOM_TEST_WRITES=<file>.
+#
+#   scripts/test-writes FILE
+#
+# FILE has lines "<bytes>\t<ctest name>\t<case>". Case "-" is a ctest entry's line (the test
+# guard's write_bytes, which leave out tmpfs); "... (generated)" a generated input written
+# (an OUTPUT entry that ran, a cached_dir write), already in its entry's line; "... (tmpfs)"
+# what a pytest item or shared fixture held on tmpfs, in no entry line; "(tt-metal cache)"
+# what a device entry's run rewrote in tt-metal's kernel cache, already in its entry's line,
+# outside the temp directory (an estimate), and "<case> (tt-metal cache)" a device case's share
+# of it, which the case's own line leaves out (only read by people); the others are doctest
+# cases, pytest items and shared fixtures, none of which includes a generated input. A run
+# without a guard (a direct pytest or doctest run) has no entry lines: its entry is the sum
+# of its cases, and an empty ctest name is shown as "(no ctest entry)". The report lists:
+# - the cases over the case budget (8 MiB), disk and tmpfs together, largest first, those
+#   over the 64 MiB opt-in limit marked;
+# - the 5 largest entries, without their generated inputs and tt-metal's cache, with their
+#   tmpfs bytes;
+# - the generated inputs, flagged "OVER BUDGET" above their cold-run budget (2 GiB);
+# - tt-metal's cache, flagged "OVER BUDGET" above its budget per run (256 MiB);
+# - the run total: the entry lines less the generated inputs and tt-metal's cache, plus
+#   tmpfs, flagged "OVER BUDGET" above the run budget (768 MiB).
+# Exit 0 either way; 64 on a usage error.
+
+set -uo pipefail
+
+[ $# -eq 1 ] || { echo "usage: scripts/test-writes FILE" >&2; exit 64; }
+file=$1
+if [ ! -s "$file" ]; then
+    echo "test-writes: no writes recorded ($file)"
+    exit 0
+fi
+
+awk -F'\t' -v file="$file" -v case_budget=$((8 << 20)) -v opt_in=$((64 << 20)) \
+    -v run_budget=$((768 << 20)) -v generated_budget=$((2048 << 20)) -v tt_metal_budget=$((256 << 20)) '
+function mib(n) { return sprintf("%.1f", n / 1048576) }
+function line(n, rest) { return sprintf("%9s MiB  %s", mib(n), rest) }
+# Prints the "bytes<TAB>text" rows of a, largest first (ties by text), at most max of them.
+function largest(a, max,    k, n, i, j, t, keys) {
+    n = 0
+    for (k in a) keys[++n] = k
+    for (i = 2; i <= n; i++)
+        for (j = i; j > 1 && (a[keys[j]] > a[keys[j-1]] || (a[keys[j]] == a[keys[j-1]] && keys[j] < keys[j-1])); j--) {
+            t = keys[j]; keys[j] = keys[j-1]; keys[j-1] = t
+        }
+    for (i = 1; i <= n && i <= max; i++) print line(a[keys[i]], keys[i] suffix[keys[i]])
+}
+$2 == "" { $2 = "(no ctest entry)" }
+$3 == "-" { guarded[$2] += $1; next }
+# In the entry line of the guard, not in any case line: taken out of a guarded entry only.
+$3 ~ /\(generated\)$/ { generated += $1; gen[$2 "  " $3] += $1; out_of[$2] += $1; next }
+$3 == "(tt-metal cache)" { tt_metal += $1; ttm[$2 "  " $3] += $1; out_of[$2] += $1; next }
+$3 ~ / \(tt-metal cache\)$/ { next }
+{ on_tmpfs = sub(/ \(tmpfs\)$/, "", $3) }
+on_tmpfs { tmpfs += $1; etmpfs[$2] += $1; ctmpfs[$2 "  " $3] += $1 }
+!on_tmpfs { unguarded[$2] += $1 }
+{ cases[$2 "  " $3] += $1 }
+END {
+    for (k in guarded) { entry[k] = guarded[k] - out_of[k]; delete unguarded[k] }
+    for (k in unguarded) entry[k] = unguarded[k]
+    for (k in entry) disk += entry[k]
+    for (k in etmpfs) entry[k] += etmpfs[k]
+    for (k in cases) {
+        if (cases[k] <= case_budget) { delete cases[k]; continue }
+        suffix[k] = (k in ctmpfs ? "  (" mib(ctmpfs[k]) " MiB on tmpfs)" : "") \
+            (cases[k] > opt_in ? "  OVER THE " opt_in / 1048576 " MiB OPT-IN LIMIT" : "")
+    }
+    if (length(cases)) { print "test-writes: test cases over " case_budget / 1048576 " MiB, disk and tmpfs (" file "):"; largest(cases, 1e9) }
+    for (k in entry) suffix[k] = (etmpfs[k] ? "  (" mib(etmpfs[k]) " MiB on tmpfs)" : "")
+    print "test-writes: largest ctest entries, without their generated inputs and tt-metal\047s cache:"
+    largest(entry, 5)
+    flag = generated > generated_budget ? ": OVER BUDGET" : ""
+    print "test-writes: generated inputs written: " mib(generated) " MiB (budget " generated_budget / 1048576 " MiB per cold run)" flag
+    largest(gen, 1e9)
+    if (length(ttm)) {
+        flag = tt_metal > tt_metal_budget ? ": OVER BUDGET" : ""
+        print "test-writes: tt-metal\047s kernel cache rewritten (an estimate): " mib(tt_metal) " MiB (budget " tt_metal_budget / 1048576 " MiB per run)" flag
+        largest(ttm, 1e9)
+    }
+    total = disk + tmpfs
+    flag = total > run_budget ? ": OVER BUDGET" : ""
+    print "test-writes: the tests wrote " mib(total) " MiB (disk " mib(disk) " + tmpfs " mib(tmpfs) "; budget " run_budget / 1048576 " MiB)" flag
+}' "$file"

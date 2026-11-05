@@ -41,7 +41,9 @@ using ttiom::ModelShape;
 using ttiom::test::RefDump;
 using ttiom::test::loader::fixture;
 using ttiom::test::loader::record;
+using ttiom::test::loader::restore;
 using ttiom::test::loader::scratch_dir;
+using ttiom::test::loader::scratch_file;
 using json = nlohmann::json;
 
 namespace {
@@ -71,19 +73,45 @@ std::filesystem::path next_copy_dir() {
     return scratch_dir() / ("modeldir-" + std::to_string(next++));
 }
 
-// A full copy of the synthetic Model Directory under scratch_dir(), removed at
-// construction and destruction; the shared fixture is never written.
+// Files over this size are hard links in a ModelCopy: the Pack, the Engram File, the shards.
+constexpr std::uintmax_t linked_size = 64U << 10;
+
+// A copy of the synthetic Model Directory under scratch_dir(), removed at construction
+// and destruction: the small files copied, the large ones hard links to the process's
+// writable copies (scratch_file), which a test may change in place and the destructor
+// restores to the fixture's bytes. A full copy wrote ~33 MB per case (subcase), a private
+// copy of a changed Pack ~30 MB (docs/TESTING_MANUAL.md § Test disk writes). One at a
+// time; the shared fixture is never written.
 struct ModelCopy {
     std::filesystem::path dir;
+    std::vector<std::string> linked;
+    inline static int alive = 0;
     ModelCopy() : dir(next_copy_dir()) {
+        REQUIRE(alive == 0);  // they share the linked files
+        ++alive;
         std::filesystem::remove_all(dir);
-        std::filesystem::copy(fixture("model"), dir, std::filesystem::copy_options::recursive);
+        std::filesystem::create_directories(dir);
+        for (const auto& file : std::filesystem::directory_iterator(fixture("model"))) {
+            const auto name = file.path().filename().string();
+            if (file.file_size() > linked_size) {
+                std::filesystem::create_hard_link(scratch_file(name), dir / name);
+                linked.push_back(name);
+            } else {
+                std::filesystem::copy_file(file.path(), dir / name);
+                std::filesystem::permissions(
+                    dir / name, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+            }
+        }
     }
     ModelCopy(const ModelCopy&) = delete;
     ModelCopy& operator=(const ModelCopy&) = delete;
     ~ModelCopy() {
         std::error_code ignored;
         std::filesystem::remove_all(dir, ignored);
+        for (const auto& name : linked) {
+            restore(scratch_file(name), fixture("model") / name);
+        }
+        --alive;
     }
     std::filesystem::path operator/(const std::string& name) const { return dir / name; }
     ModelDir open(MapMode mode = MapMode::none) const { return ModelDir::open(dir, mode, shape_from_record()); }

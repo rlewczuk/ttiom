@@ -30,9 +30,14 @@ from ttiom.convert import build, cli, journal, plan, testing, verify
 from ttiom.convert.gguf import cs_file
 from ttiom.convert.plan import ENGRAM_D, ENGRAM_FILE, PACK_D, PACK_FILE, PROFILE_FILE, make_plan
 from ttiom.convert.sources import Checkpoint, Ista
+from ttiom.convert.testing import LINKED, restore_blocks
 from ttiom.ref import usage_profile
 
 SHARDS = [verify.shard_name(i) for i in range(4)]
+# The narrowest mini shape (hidden is a multiple of IQ_BLOCK) with two experts, so both BFP formats are planned: a build
+# writes ~55 MiB, the Pack's D of 16 MiB and the two Engram wkv tensors (15 MiB each) most of it; ~101 MiB at
+# DEFAULT_SHAPE (docs/TESTING_MANUAL.md § Test disk writes).
+SHAPE = testing.MiniShape(experts=2, hidden=256)
 FILES = [PACK_FILE, ENGRAM_FILE, *SHARDS, PROFILE_FILE]
 MANIFEST = "manifest.json"
 
@@ -53,15 +58,18 @@ def forkserver_workers():
     multiprocessing.set_forkserver_preload(preload)
 
 
-@pytest.fixture(scope="module")
-def sources(tmp_path_factory):
-    """The mini sources with their mini profile: root/checkpoint, root/ista, root/profile/usage-profile.shipped."""
-    root = tmp_path_factory.mktemp("build-sources")
-    testing.write_mini_checkpoint(root / "checkpoint")
+def _write_sources(root: Path) -> None:
+    testing.write_mini_checkpoint(root / "checkpoint", SHAPE)
     testing.write_mini_ista(root / "ista", root / "checkpoint")
     (root / "profile").mkdir()
-    testing.write_mini_profile(root / "profile" / PROFILE_FILE, testing.DEFAULT_SHAPE, seed=0)
-    return root
+    testing.write_mini_profile(root / "profile" / PROFILE_FILE, SHAPE, seed=0)
+
+
+@pytest.fixture(scope="module")
+def sources(cached_dir):
+    """The mini sources with their mini profile: root/checkpoint, root/ista, root/profile/usage-profile.shipped. Read
+    only: written once per machine (cached_dir, ~22 MiB), not once per run."""
+    return cached_dir("build-sources", _write_sources, extra=repr(SHAPE))
 
 
 @pytest.fixture(scope="module")
@@ -140,14 +148,17 @@ def _fork_cli(
         os._exit(code)  # never back into pytest
 
 
-def _reaper(pid: int, start: float) -> Callable[[float | None], tuple[int, float] | None]:
-    """Reaps the child `pid` in a thread the moment it exits. Returns a function that waits up to `timeout` s (None:
-    without end) and gives (its exit code, seconds from `start` to its exit), or None while it still runs. The time
-    is taken at the exit, not at the first wait, so a slow first waiter doesn't count in the child's seconds."""
+def _reaper(
+    pid: int, start: float, waitpid: Callable[[int], int] = lambda pid: os.waitpid(pid, 0)[1]
+) -> Callable[[float | None], tuple[int, float] | None]:
+    """Reaps the child `pid` in a thread the moment it exits, with `waitpid` (pid -> wait status). Returns a function
+    that waits up to `timeout` s (None: without end) and gives (its exit code, seconds from `start` to its exit), or
+    None while it still runs. The time is taken at the exit, not at the first wait, so a slow first waiter doesn't
+    count in the child's seconds."""
     reaped = []
 
     def reap() -> None:
-        status = os.waitpid(pid, 0)[1]
+        status = waitpid(pid)
         reaped.append((os.waitstatus_to_exitcode(status), time.monotonic() - start))
 
     thread = threading.Thread(target=reap, name=f"reap-{pid}", daemon=True)
@@ -160,16 +171,20 @@ def _reaper(pid: int, start: float) -> Callable[[float | None], tuple[int, float
     return result
 
 
+# One full build at the floor of the mini shape (SHAPE): ~55 MiB, on a line of its own (fixture_writes), shared by 15
+# tests.
 @pytest.fixture(scope="module")
-def reference_build(sources, tmp_path_factory):
+def reference_build(sources, tmp_path_factory, fixture_writes, request):
     """Starts the reference build: ttiom-convert build --jobs 2 in its own process. Returns a function that waits for
-    it and returns (model, its CompletedProcess, seconds), so a test can run while it builds."""
+    it and returns (model, its CompletedProcess, seconds), so a test can run while it builds. Its bytes go to this
+    fixture's line, not to the tests it runs beside."""
     root = tmp_path_factory.mktemp("build-reference")
     model = root / "model"
     argv = _build_argv(sources, model, "--jobs", "2")
     start = time.monotonic()
     pid = _fork_cli(sources, argv, out=root)
-    reaped = _reaper(pid, start)
+    fixture_writes.measured(pid, root)
+    reaped = _reaper(pid, start, lambda pid: fixture_writes.reap(request, pid))
     multiprocessing.forkserver.ensure_running()  # the in-process builds' server starts during the reference build
     done = []
 
@@ -213,7 +228,7 @@ def mini_profile(sources, monkeypatch):
 
 
 def _shape() -> verify.ModelShape:
-    return verify.ModelShape(**testing.model_shape())
+    return verify.ModelShape(**testing.model_shape(SHAPE))
 
 
 def test_write_mini_profile_is_a_valid_profile_of_the_mini_shape(tmp_path):
@@ -306,6 +321,8 @@ def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float, semap
         semaphores += _unlink_semaphores(pid)
 
 
+# ~55 MiB: one full build at the floor of SHAPE, which the killed runs start and the rerun finishes (on disk ~16 MiB
+# counted, the first killed child's Pack header (D): its killed workers' bytes are not; on tmpfs all of it).
 # Quiet (load < 16), /v/data1 idle: 2.8-3.2 s at load 4-8, 3.4-4.9 s at load 9-15, once 5.2 s at load 12-15.
 # 14-29 s while other jobs write to /v/data1 (the builds' fdatasync). Both killed builds spawn their workers in
 # their own process group (a torch import each), so no faster version keeps its coverage
@@ -434,6 +451,7 @@ def _raise_errno(code: int):
     return fallocate
 
 
+# ~16 MiB: the Pack header (D) is written before the reservation fails.
 def test_no_room_for_the_reservation_fails_the_build_at_the_headers(sources, tmp_path, monkeypatch):
     monkeypatch.setattr(os, "posix_fallocate", _raise_errno(errno.ENOSPC))
     model = tmp_path / "model"
@@ -455,7 +473,7 @@ def test_an_unsupported_reservation_leaves_the_file_at_its_size(tmp_path, monkey
 def test_the_content_checks_pass_on_the_mini_directory(reference, sources):
     from . import checks
 
-    layers = range(testing.DEFAULT_SHAPE.layers)
+    layers = range(SHAPE.layers)
     errors = checks.device_variants(reference, sources / "checkpoint", layers)
     assert [(layer, w) for layer, w, *_ in errors] == [(layer, w) for layer in layers for w in ("w1", "w3", "w2")]
     for _, _, fmt, mean, worst in errors:
@@ -467,8 +485,8 @@ def test_the_content_checks_pass_on_the_mini_directory(reference, sources):
     checks.copies(reference, sources / "ista", profile=sources / "profile" / PROFILE_FILE)
 
 
-# --- resume, refuse, restart, up to date: on copies of the reference directory (copy2 keeps the mtimes, so the
-# plan hash still matches). A directory killed before its manifest is a copy without manifest.json.
+# --- resume, refuse, restart, up to date: on copies of the reference directory (only the sources' mtimes enter the
+# plan hash). A directory killed before its manifest is a copy without manifest.json.
 
 
 @pytest.fixture(scope="module")
@@ -495,12 +513,40 @@ def _snapshot(model: Path) -> dict:
     return {p.name: (cs_file(p), p.stat().st_mtime_ns) for p in sorted(model.iterdir())}
 
 
-def _copy(reference: Path, tmp_path: Path, manifest: bool = True) -> Path:
+@pytest.fixture(scope="module")
+def pristine(reference, ref_bytes):
+    """The reference's files over LINKED, name -> (bytes, mtime_ns): what copy_of restores them to. ~56 MiB of RAM for
+    the module instead of ~56 MiB written per copy."""
+    return {
+        p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(reference.iterdir()) if p.stat().st_size > LINKED
+    }
+
+
+@pytest.fixture
+def copy_of(reference, ref_bytes, pristine, tmp_path):
+    """copy_of(manifest=True) -> a Model Directory of the test's own: the small files copied, the others hard links to
+    the reference's, which the test may change in place (a resume rewrites a tensor, _overwrite flips a byte; --restart
+    unlinks them first). When the test ends, a changed linked file gets its bytes and mtime back and must match
+    ref_bytes again. A full copy wrote ~101 MiB per test (docs/TESTING_MANUAL.md § Test disk writes)."""
     model = tmp_path / "model"
-    shutil.copytree(reference, model)
-    if not manifest:
-        (model / MANIFEST).unlink()
-    return model
+
+    def make(manifest: bool = True) -> Path:
+        model.mkdir()
+        for path in sorted(reference.iterdir()):
+            if path.name in pristine:
+                os.link(path, model / path.name)
+            elif manifest or path.name != MANIFEST:
+                shutil.copy2(path, model / path.name)
+        return model
+
+    yield make
+    for name, (want, mtime) in pristine.items():
+        path = reference / name
+        st = path.stat()
+        if (st.st_mtime_ns, st.st_size) != (mtime, len(want)):
+            restore_blocks(path, want)
+            os.utime(path, ns=(st.st_atime_ns, mtime))
+            assert cs_file(path) == ref_bytes[name], f"{name} not restored"
 
 
 def _build(sources: Path, model: Path, jobs: int = 2, restart: bool = False) -> build.Summary:
@@ -526,11 +572,15 @@ def _overwrite(model: Path, line: str) -> str:
     return f"{file}: {name}"
 
 
-def test_a_changed_source_mtime_refuses_until_restart(reference, sources, ref_bytes, tmp_path):
+# ~55 MiB: the --restart rebuild, one full build at the floor of SHAPE.
+def test_a_changed_source_mtime_refuses_until_restart(sources, ref_bytes, tmp_path, copy_of):
+    # The sources' symlinks show the cached files' mtimes: the changed shard is a copy of its own.
     own = tmp_path / "sources"
-    shutil.copytree(sources, own)
-    model = _copy(reference, tmp_path)
-    shard = sorted((own / "checkpoint").glob("*.safetensors"))[0]
+    shutil.copytree(sources, own, copy_function=os.symlink)
+    model = copy_of()
+    shard = min((own / "checkpoint").glob("*.safetensors"), key=lambda p: p.stat().st_size)
+    shard.unlink()
+    shutil.copy2(sources / "checkpoint" / shard.name, shard)
     os.utime(shard, ns=(shard.stat().st_atime_ns, shard.stat().st_mtime_ns + 10**9))
     before = _snapshot(model)
     with pytest.raises(build.BuildError, match="--restart"):
@@ -541,8 +591,8 @@ def test_a_changed_source_mtime_refuses_until_restart(reference, sources, ref_by
     _assert_reference(model, ref_bytes)
 
 
-def test_a_torn_last_journal_line_is_dropped_and_its_item_redone(reference, sources, ref_bytes, tmp_path):
-    model = _copy(reference, tmp_path, manifest=False)
+def test_a_torn_last_journal_line_is_dropped_and_its_item_redone(sources, ref_bytes, copy_of):
+    model = copy_of(manifest=False)
     lines = _journal_lines(model)
     (model / journal.NAME).write_text("".join(lines[:-1]) + lines[-1][: len(lines[-1]) // 2])
     summary = _build(sources, model)
@@ -550,8 +600,8 @@ def test_a_torn_last_journal_line_is_dropped_and_its_item_redone(reference, sour
     _assert_reference(model, ref_bytes)
 
 
-def test_the_rehash_finds_the_last_tensor_overwritten_and_reconverts_it(reference, sources, ref_bytes, tmp_path):
-    model = _copy(reference, tmp_path, manifest=False)
+def test_the_rehash_finds_the_last_tensor_overwritten_and_reconverts_it(sources, ref_bytes, copy_of):
+    model = copy_of(manifest=False)
     lines = _journal_lines(model)
     (i,) = [i for i, line in enumerate(lines) if line.startswith(f"tensor {PACK_FILE} ")][:1]
     lines.append(lines.pop(i))  # line order is free: now the last journaled tensor
@@ -562,8 +612,8 @@ def test_the_rehash_finds_the_last_tensor_overwritten_and_reconverts_it(referenc
     _assert_reference(model, ref_bytes)
 
 
-def test_an_early_tensor_overwritten_fails_the_check_then_a_rerun_redoes_it(reference, sources, ref_bytes, tmp_path):
-    model = _copy(reference, tmp_path, manifest=False)
+def test_an_early_tensor_overwritten_fails_the_check_then_a_rerun_redoes_it(sources, ref_bytes, copy_of):
+    model = copy_of(manifest=False)
     lines = _journal_lines(model)
     early = next(line for line in lines[:-2] if line.startswith(f"tensor {PACK_FILE} "))
     where = _overwrite(model, early)
@@ -575,6 +625,7 @@ def test_an_early_tensor_overwritten_fails_the_check_then_a_rerun_redoes_it(refe
     _assert_reference(model, ref_bytes)
 
 
+# ~55 MiB: one full build at the floor of SHAPE; only the full check at its end finds the copy's bad source.
 def test_a_copy_whose_source_fails_the_check_keeps_its_line_and_asks_for_restart(sources, tmp_path):
     # The committed 40-layer profile on the mini sources: copied intact, refused by the full check of the mini shape.
     model = tmp_path / "model"
@@ -584,8 +635,8 @@ def test_a_copy_whose_source_fails_the_check_keeps_its_line_and_asks_for_restart
     assert not (model / MANIFEST).exists() and not (model / build.MANIFEST_TMP).exists()
 
 
-def test_model_directory_files_without_a_journal_refuse(reference, sources, tmp_path):
-    model = _copy(reference, tmp_path)
+def test_model_directory_files_without_a_journal_refuse(sources, copy_of):
+    model = copy_of()
     (model / journal.NAME).unlink()
     before = _snapshot(model)
     with pytest.raises(build.BuildError, match="--restart"):
@@ -593,8 +644,8 @@ def test_model_directory_files_without_a_journal_refuse(reference, sources, tmp_
     assert _snapshot(model) == before
 
 
-def test_a_complete_directory_is_up_to_date_and_untouched(reference, sources, tmp_path):
-    model = _copy(reference, tmp_path)
+def test_a_complete_directory_is_up_to_date_and_untouched(sources, copy_of):
+    model = copy_of()
     before = _snapshot(model)
     summary = _build(sources, model)
     assert summary.up_to_date and summary.converted == 0
@@ -643,6 +694,7 @@ def _env(monkeypatch, sources: Path, model: Path) -> None:
     monkeypatch.setenv("TTIOM_MODEL_DIR", str(model))
 
 
+# ~55 MiB: one full build at --jobs 3, at the floor of SHAPE.
 def test_no_subcommand_builds_from_the_env_vars_and_jobs_3_gives_the_same_bytes(
     sources, ref_bytes, tmp_path, monkeypatch, mini_profile, capsys
 ):
@@ -652,8 +704,8 @@ def test_no_subcommand_builds_from_the_env_vars_and_jobs_3_gives_the_same_bytes(
     _assert_reference(model, ref_bytes)
 
 
-def test_flags_win_over_the_env_vars(reference, sources, tmp_path, monkeypatch, mini_profile, capsys):
-    model = _copy(reference, tmp_path)
+def test_flags_win_over_the_env_vars(sources, tmp_path, monkeypatch, mini_profile, capsys, copy_of):
+    model = copy_of()
     _env(monkeypatch, tmp_path / "bogus", tmp_path / "bogus-model")
     argv = ["--checkpoint-dir", str(sources / "checkpoint"), "--ista-dir", str(sources / "ista")]
     assert cli.main([*argv, "--model-dir", str(model)]) == 0

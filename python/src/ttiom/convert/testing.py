@@ -3,9 +3,11 @@
 shards, written deterministically from (shape, seed) with no model files."""
 
 import dataclasses
+import errno
 import functools
 import json
 import math
+import os
 import re
 from pathlib import Path
 
@@ -399,3 +401,44 @@ def build_mini_dir(root: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed: int
     write_mini_profile(d.profile, shape, seed)
     build.build(d.checkpoint, d.ista, d.model, jobs, False, profile=d.profile)
     return d
+
+
+# A test's copy of a Model Directory hard-links its files over this size (the Pack, the Engram File, the shards) to one
+# shared writable copy, and copies only the smaller ones (docs/TESTING_MANUAL.md § Test disk writes).
+LINKED = 64 << 10
+
+
+def restore_blocks(path: Path | str, want: bytes, block: int = 4096) -> None:
+    """path back to `want`'s bytes and size, rewriting only the blocks that differ: a test's in-place change to a
+    shared copy is undone at the cost of the blocks it changed."""
+    with open(path, "r+b") as f:
+        have = f.read()
+        for at in range(0, len(want), block):
+            if have[at : at + block] != want[at : at + block]:
+                f.seek(at)
+                f.write(want[at : at + block])
+        f.truncate(len(want))
+
+
+def copy_sparse(src: Path | str, dst: Path | str) -> Path:
+    """dst, a copy of src that writes only src's data extents (SEEK_DATA / SEEK_HOLE), so that its holes stay holes: a
+    test's copy of a header written by write_header costs its D bytes, not the file's size."""
+    with open(src, "rb") as f, open(dst, "wb") as g:
+        size, at = os.fstat(f.fileno()).st_size, 0
+        while at < size:
+            try:
+                start = os.lseek(f.fileno(), at, os.SEEK_DATA)
+            except OSError as error:
+                if error.errno != errno.ENXIO:  # ENXIO: only a hole is left
+                    raise
+                break
+            end = os.lseek(f.fileno(), start, os.SEEK_HOLE)
+            f.seek(start)
+            g.seek(start)
+            while start < end:
+                chunk = f.read(min(end - start, 1 << 24))
+                g.write(chunk)
+                start += len(chunk)
+            at = end
+        g.truncate(size)
+    return Path(dst)

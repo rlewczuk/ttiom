@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import dataclasses
 import json
 import re
 import struct
@@ -8,6 +9,7 @@ import pytest
 import torch
 
 from ttiom.ref import Model, Rounding, dump, points
+from ttiom.ref.testing import write_checkpoint
 from ttiom.ref.weights import CheckpointSource
 
 from . import ref_dump_sample
@@ -95,14 +97,20 @@ def test_write_gives_the_same_bytes_for_the_same_tensors_and_metadata(tmp_path):
 
 # --- dump_prompt on the config: a prefill of 16 ids and 2 decode steps
 
+# The dumps need a model, not the config's widths: CONFIG's layers, compress ratios and KV, index and candidate sources,
+# with a small vocabulary and narrow projections, so that its checkpoint is ~6.1 MiB instead of config_checkpoint's
+# 606 MiB, which the module's fixture would write in every run (docs/TESTING_MANUAL.md § Test disk writes).
+SMALL = dataclasses.replace(
+    CONFIG, vocab_size=512, dim=256, n_heads=4, o_groups=4, moe_inter_dim=128, q_lora_rank=128, o_lora_rank=128
+)
 T = 16
-IDS = torch.randint(0, CONFIG.vocab_size, (T,), generator=torch.Generator().manual_seed(3)).tolist()
-LAYERS = range(CONFIG.n_layers)
+IDS = torch.randint(0, SMALL.vocab_size, (T,), generator=torch.Generator().manual_seed(3)).tolist()
+LAYERS = range(SMALL.n_layers)
 
 
 @pytest.fixture(scope="module")
-def model(config_checkpoint):
-    return Model(CachedSource(CheckpointSource(config_checkpoint)))
+def model(tmp_path_factory):
+    return Model(CachedSource(CheckpointSource(write_checkpoint(tmp_path_factory.mktemp("small"), SMALL, seed=0))))
 
 
 def _recording(model):

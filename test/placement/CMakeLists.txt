@@ -42,10 +42,16 @@ if(NOT UV_EXECUTABLE)
 endif()
 
 set(placement_inputs ${CMAKE_CURRENT_BINARY_DIR}/inputs)  # = TTIOM_PLACEMENT_INPUTS
+# OUTPUT: ~200 MiB, a generated input in the machine-wide cache, written again only when the oracle, its data or its
+# locked dependencies change (it imports numpy and xxhash, not ttiom). That large because the golden replay needs every
+# scenario's full routing trace (40 layers x 384 experts), as the engine's TraceRecorder writes it.
 ttiom_add_test(NAME placement_oracle
                COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/placement/strata_oracle.py
                        --check --inputs ${placement_inputs}
-               LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+               LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               OUTPUT ${placement_inputs}
+               INPUTS ${CMAKE_CURRENT_SOURCE_DIR}/strata_oracle.py ${PROJECT_SOURCE_DIR}/test/data/placement
+                      ${PROJECT_SOURCE_DIR}/python/pyproject.toml ${PROJECT_SOURCE_DIR}/python/uv.lock)
 set_tests_properties(placement_oracle PROPERTIES FIXTURES_SETUP placement_inputs)
 # The oracle uses no BLAS: numpy's import would start one spinning OpenBLAS thread per core, ~2 s of CPU.
 set_property(TEST placement_oracle APPEND PROPERTY ENVIRONMENT_MODIFICATION OPENBLAS_NUM_THREADS=set:1)

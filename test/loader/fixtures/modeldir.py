@@ -3,7 +3,8 @@
 
 Runs after the ENGRAM, PACK and ISTA parts, which wrote engram.gguf, device-pack.gguf and the 4 shards there.
 Adds usage-profile.shipped (§ Usage Profile), the ignored files usage-profile.learned, usage-profile.learned.tmp
-and .ttiom-convert.journal (seeded random bytes no reader parses), and last manifest.json (§ Manifest).
+and .ttiom-convert.journal (seeded random bytes no reader parses), and last manifest.json (§ Manifest). Leaves
+the files read only.
 
 record["modeldir"]: "shape" (layers, experts, hidden, intermediate, ista_tensors), "files" (per manifest entry:
 name, size, covers, header_bytes for covers header, checksum), "ignored" (the names above).
@@ -106,6 +107,9 @@ def write(args: argparse.Namespace, record: dict) -> None:
         "files": entries,
     }
     (model_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    # Read only: the tests' copies hard-link its large files, and a write through a link fails instead of changing them.
+    for path in model_dir.iterdir():
+        path.chmod(0o444)
 
     record["modeldir"] = {
         "shape": {

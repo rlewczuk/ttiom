@@ -458,6 +458,7 @@ def _header_without_filler(reader: gguf.GGUFReader, arch: str, d: int) -> int:
     return d - (8 + len(key) + 4 + 8 + len(reader.fields[key].contents()))
 
 
+# 16 MiB written: the Pack header is D bytes by the format (docs/formats.md).
 def test_mini_pack_header(mini_plan, mini_checkpoint, checkpoint, tmp_path):
     reader = _written(tmp_path, "ttiom-pack", D_PACK, mini_plan.pack_kvs, mini_plan.pack)
     assert _keys(reader) == PACK_KEYS and len(PACK_KEYS) == 20
@@ -627,8 +628,13 @@ def test_plan_hash_is_stable(mini_plan, mini_checkpoint, mini_ista, checkpoint, 
 
 def test_plan_hash_changes(mini_checkpoint, mini_ista, tmp_path, monkeypatch):
     ck_dir, ista_dir = tmp_path / "ck", tmp_path / "ista"
-    shutil.copytree(mini_checkpoint, ck_dir)  # keeps the mtimes
-    shutil.copytree(mini_ista, ista_dir)
+    # Symlinks into the cache keep the sizes and mtimes; the file whose mtime is bumped is a copy of its own (copy2
+    # keeps the mtime), so the shared fixture is untouched: ~52 MiB written as two full copies.
+    shutil.copytree(mini_checkpoint, ck_dir, copy_function=os.symlink)
+    shutil.copytree(mini_ista, ista_dir, copy_function=os.symlink)
+    bumped = ck_dir / "model-00003-of-00009.safetensors"
+    bumped.unlink()
+    shutil.copy2(mini_checkpoint / bumped.name, bumped)
     profile = tmp_path / "usage-profile.shipped"
     shutil.copy2(Path(plan_mod.__file__).resolve().parents[4] / "data/usage-profile/usage-profile.shipped", profile)
     base = _hash(ck_dir, ista_dir, profile)
@@ -639,7 +645,7 @@ def test_plan_hash_changes(mini_checkpoint, mini_ista, tmp_path, monkeypatch):
         s = path.stat()
         os.utime(path, ns=(s.st_atime_ns, s.st_mtime_ns + 1_000_000_000))
 
-    bump(ck_dir / "model-00003-of-00009.safetensors")
+    bump(bumped)
     changed = _hash(ck_dir, ista_dir, profile)
     seen.add(changed)
     bump(profile)

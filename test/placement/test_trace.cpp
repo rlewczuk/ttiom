@@ -327,12 +327,14 @@ TEST_SUITE("trace") {
         CHECK_FALSE(r.truncated());
     }
 
-    TEST_CASE("10,000 steps x 40 layers and their ticks read back identically") {
+    // ~6.9 MiB, seven 1 MiB flushes with records across their ends; 10,000 steps wrote 34 MiB per run
+    // (docs/TESTING_MANUAL.md § Test disk writes).
+    TEST_CASE("2,000 steps x 40 layers and their ticks read back identically") {
         const fs::path path = trace_path("round-trip");
         {
             auto rec = open_trace(trace_config(path), fixed_clock());
             REQUIRE(rec);
-            for (std::uint32_t i = 0; i < 10'000; ++i) {
+            for (std::uint32_t i = 0; i < 2'000; ++i) {
                 for (std::uint16_t l = 0; l < 40; ++l) {
                     const StepInput s = synthetic_step(i, l);
                     rec->step(s.view(), s.timing);
@@ -350,7 +352,7 @@ TEST_SUITE("trace") {
             }
         }
         TraceReader r(path);
-        for (std::uint32_t i = 0; i < 10'000; ++i) {
+        for (std::uint32_t i = 0; i < 2'000; ++i) {
             for (std::uint16_t l = 0; l < 40; ++l) {
                 const StepInput s = synthetic_step(i, l);
                 const TraceRecord rec = next_record(r);

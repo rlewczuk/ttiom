@@ -5,14 +5,18 @@
 
 #pragma once
 
+#include <doctest/doctest.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <vector>
 
 namespace ttiom::test::loader {
 
@@ -50,6 +54,54 @@ inline const std::filesystem::path& scratch_dir() {
     };
     static const Dir dir;
     return dir.path;
+}
+
+// The process's writable copy of model/<name>, made on first use: a test may change it in
+// place (ModelCopy links to it) and then restores it (restore), instead of copying the file.
+// ~30 MiB once per process (the Pack, at least its 16 MiB D), on its first user.
+inline std::filesystem::path scratch_file(const std::string& name) {
+    const auto path = scratch_dir() / "linked" / name;
+    if (!std::filesystem::exists(path)) {
+        std::filesystem::create_directories(path.parent_path());
+        std::filesystem::copy_file(fixture("model") / name, path);
+        std::filesystem::permissions(path, std::filesystem::perms::owner_write, std::filesystem::perm_options::add);
+    }
+    return path;
+}
+
+// path back to the bytes and size of original, rewriting only the 4 KiB blocks that differ
+// (docs/TESTING_MANUAL.md § Test disk writes). Called from destructors: it checks, never throws.
+inline void restore(const std::filesystem::path& path, const std::filesystem::path& original) noexcept {
+    constexpr std::size_t block = 4096;
+    std::error_code error;
+    const auto size = std::filesystem::file_size(original, error);
+    std::ifstream from(original, std::ios::binary);
+    std::fstream to(path, std::ios::binary | std::ios::in | std::ios::out);
+    CHECK_MESSAGE((!error && from && to), "cannot restore ", path);
+    if (error || !from || !to) {
+        return;
+    }
+    std::vector<char> want(1U << 20);
+    std::vector<char> have(want.size());
+    for (std::uintmax_t at = 0; at < size; at += want.size()) {
+        const auto n = static_cast<std::streamsize>(std::min<std::uintmax_t>(want.size(), size - at));
+        from.read(want.data(), n);
+        to.clear();
+        to.seekg(static_cast<std::streamoff>(at));
+        to.read(have.data(), n);
+        const auto got = to.gcount();
+        to.clear();
+        for (std::streamsize b = 0; b < n; b += block) {
+            const auto len = std::min<std::streamsize>(block, n - b);
+            if (b + len > got || !std::equal(want.begin() + b, want.begin() + b + len, have.begin() + b)) {
+                to.seekp(static_cast<std::streamoff>(at) + b);
+                to.write(want.data() + b, len);
+            }
+        }
+    }
+    to.close();
+    std::filesystem::resize_file(path, size, error);
+    CHECK_MESSAGE((!error && !to.fail()), "cannot restore ", path);
 }
 
 }  // namespace ttiom::test::loader

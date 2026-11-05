@@ -11,16 +11,21 @@ endif()
 
 set(bfp_cases ${CMAKE_CURRENT_BINARY_DIR}/bfp-cases)
 
+# OUTPUT (here and below): ~140 and ~150 MiB, generated inputs in the machine-wide cache, written again only when
+# ttiom's Python or the script change. That large because the BFP cases are the Spec's 10,240 tiles, each as input, packed
+# pages and unpacked values in every format, and the mini Model Directory is a full build (its Pack at least D, 16 MiB).
 ttiom_add_test(NAME convert_bfp_cases
                COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B -m ttiom.convert.bfp_cases ${bfp_cases}
-               LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+               LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               OUTPUT ${bfp_cases} INPUTS ${TTIOM_PYTHON_INPUTS})
 set_tests_properties(convert_bfp_cases PROPERTIES FIXTURES_SETUP convert_bfp_cases)
 
 set(mini_dir ${CMAKE_CURRENT_BINARY_DIR}/mini)
 
 ttiom_add_test(NAME convert_mini_dir
                COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/convert/make_mini_dir.py ${mini_dir}
-               LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+               LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               OUTPUT ${mini_dir} INPUTS ${CMAKE_CURRENT_SOURCE_DIR}/make_mini_dir.py ${TTIOM_PYTHON_INPUTS})
 set_tests_properties(convert_mini_dir PROPERTIES FIXTURES_SETUP convert_mini_dir)
 
 add_executable(test_convert

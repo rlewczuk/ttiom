@@ -19,6 +19,7 @@ import pytest
 
 from ttiom.convert import cli
 from ttiom.convert.gguf import cs_file
+from ttiom.convert.testing import LINKED, restore_blocks
 from ttiom.convert.verify import ModelShape, VerifyError, full_check, quick_check
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -27,15 +28,19 @@ PACK_D, ENGRAM_D = 1 << 24, 1 << 16
 MINI_LAYERS = 1  # the layers of LOADER's Pack variants (test/loader/fixtures/pack.py MINI)
 
 
-# The file's first item (test_quick_check_names_manifest_json_when_it_is_missing) pays this setup: ~3 s quiet
-# (load 15-17), up to 6 s at load 33; no faster version keeps its coverage (002-ENGINE/CONVERT-VERIFY-FIXTURE-FAST,
-# 002-ENGINE/SLOW-UNDER-LOAD-REASONS).
+# The file's first item (test_quick_check_names_manifest_json_when_it_is_missing) pays this setup when it writes:
+# ~3 s quiet (load 15-17), up to 6 s at load 33; no faster version keeps its coverage
+# (002-ENGINE/CONVERT-VERIFY-FIXTURE-FAST, 002-ENGINE/SLOW-UNDER-LOAD-REASONS). ~309 MB, a generated input (the Pack
+# variants are 16 MiB each, its fixed D), so written once per machine while the generator and ttiom's Python stay the
+# same (cached_dir).
 @pytest.fixture(scope="session")
-def out(tmp_path_factory) -> Path:
-    out = tmp_path_factory.mktemp("loader-fixtures")
+def out(cached_dir) -> Path:
     args = ["--layers", "3", "--experts", "2", "--hidden", "256", "--intermediate", "256"]
-    subprocess.run([sys.executable, "-B", str(ROOT / "test/loader/make_fixtures.py"), str(out), *args], check=True)
-    return out
+
+    def write(out: Path) -> None:
+        subprocess.run([sys.executable, "-B", str(ROOT / "test/loader/make_fixtures.py"), str(out), *args], check=True)
+
+    return cached_dir("loader-fixtures", write, [ROOT / "test/loader/make_fixtures.py", ROOT / "test/loader/fixtures"])
 
 
 @pytest.fixture(scope="session")
@@ -50,13 +55,41 @@ def shape(record) -> ModelShape:
 
 @pytest.fixture(scope="session")
 def shared(out) -> Path:
-    """The shared Model Directory: read only."""
+    """The shared Model Directory: read only (make_fixtures.py leaves its files so)."""
     return out / "model"
 
 
+@pytest.fixture(scope="session")
+def writable(shared, tmp_path_factory) -> tuple[Path, dict[str, bytes]]:
+    """One writable copy of the shared directory's files over LINKED, and their bytes: copy links them, and a test may
+    change them in place; restore_blocks undoes it. ~19 MiB once per session (the Pack is at least D, 16 MiB), on its
+    first user, and the same in RAM."""
+    writable = tmp_path_factory.mktemp("linked")
+    original = {}
+    for path in shared.iterdir():
+        if path.stat().st_size > LINKED:
+            original[path.name] = path.read_bytes()
+            (writable / path.name).write_bytes(original[path.name])
+    return writable, original
+
+
 @pytest.fixture
-def copy(shared, tmp_path) -> Path:
-    return Path(shutil.copytree(shared, tmp_path / "model"))
+def copy(shared, writable, tmp_path):
+    """A Model Directory of the test's own: the small files copied, the others hard links to writable's, restored when
+    the test ends. A full copy wrote ~20 MB per test (docs/TESTING_MANUAL.md § Test disk writes). Tests run one at a
+    time, so they share writable's files. The restore compares every block, since an in-place change need not move
+    the mtime (a coarse timestamp)."""
+    linked, original = writable
+    copy = tmp_path / "model"
+    copy.mkdir()
+    for path in shared.iterdir():
+        if path.name in original:
+            os.link(linked / path.name, copy / path.name)
+        else:
+            shutil.copyfile(path, copy / path.name)
+    yield copy
+    for name, want in original.items():
+        restore_blocks(linked / name, want)
 
 
 def listed(record) -> list[str]:

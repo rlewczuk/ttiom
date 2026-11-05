@@ -5,7 +5,10 @@ import fcntl
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -144,6 +147,110 @@ def test_the_exit_status_of_the_command_decides_pass_or_fail(scratch):
     assert statuses == {"exits_3": "Failed", "exits_0": "Passed"}
 
 
+GUARD = ROOT / "cmake" / "ttiom-test-guard.sh"
+MiB = 1 << 20
+
+
+def guard(*command, **variables):
+    """Runs the guard on this command, with these variables added to the clean environment."""
+    return subprocess.run(
+        [GUARD, "--name", "t", "--timeout", "10", "--", *command],
+        env=clean_env(**variables),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+def rows(tsv):
+    return [line.split("\t") for line in tsv.read_text().splitlines()]
+
+
+def test_with_ttiom_test_writes_the_guard_appends_the_bytes_its_command_wrote_as_the_entry_line(disk_tmp_path):
+    # Deleted files count too: write_bytes counts at dirty time, and the file is gone before writeback.
+    writes, data = disk_tmp_path / "writes.tsv", disk_tmp_path / "data"
+    result = guard("sh", "-c", f"head -c {2 * MiB} /dev/zero > {data}; rm {data}", TTIOM_TEST_WRITES=str(writes))
+    assert result.returncode == 0, result.stderr
+    [(written, name, case)] = rows(writes)
+    assert (name, case) == ("t", "-")
+    assert 2 * MiB <= int(written) < 3 * MiB
+
+
+@pytest.mark.parametrize("where", ["TT_METAL_CACHE", "HOME"])
+@pytest.mark.parametrize("lock", ["device", None], ids=["device entry", "host entry"])
+def test_a_device_entry_also_gets_a_tt_metal_cache_line_with_the_files_its_run_rewrote_there(
+    disk_tmp_path, lock, where
+):
+    # tt-metal rewrites its kernel cache at every device open: counted apart, outside the temp directory
+    # (docs/TESTING_MANUAL.md § Test disk writes). Its cache is $TT_METAL_CACHE/tt-metal-cache, else
+    # ~/.cache/tt-metal-cache (tt-metal's rtoptions.cpp and jit_build/build.cpp); the rest of $TT_METAL_CACHE is not it.
+    writes, root = disk_tmp_path / "writes.tsv", disk_tmp_path / "root"
+    env = clean_env(TTIOM_TEST_WRITES=str(writes), TTIOM_LOCKS_HELD="device")
+    env.pop("TT_METAL_CACHE", None)
+    if where == "TT_METAL_CACHE":
+        env["TT_METAL_CACHE"], cache = str(root), root / "tt-metal-cache"
+    else:
+        env["HOME"], cache = str(root), root / ".cache" / "tt-metal-cache"
+    (cache / "kernels").mkdir(parents=True)
+    old = cache / "kernels" / "old.elf"
+    old.write_bytes(b"x" * MiB)
+    os.utime(old, (time.time() - 60, time.time() - 60))
+    named = disk_tmp_path / "named"
+    command = (
+        f"head -c {2 * MiB} /dev/zero > {cache}/kernels/new.elf; head -c {MiB} /dev/zero > {root}/beside.bin; "
+        f'printf %s "${{TTIOM_TEST_TT_METAL_CACHE-none}}" > {named}'
+    )
+    locks = ["--lock", lock] if lock else []
+    result = subprocess.run(
+        [GUARD, "--name", "t", "--timeout", "10", *locks, "--", "sh", "-c", command],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = rows(writes)
+    if lock:
+        [(entry, _, case), (rewritten, name, cache_case)] = lines
+        assert (case, name, cache_case) == ("-", "t", "(tt-metal cache)")
+        assert int(rewritten) == 2 * MiB and int(entry) >= int(rewritten) + MiB
+        assert named.read_text() == str(cache)  # for the per-case lines (test/support/test_times.hpp)
+    else:
+        assert [case for _, _, case in lines] == ["-"]
+        assert named.read_text() == "none"
+
+
+@pytest.mark.parametrize("measured", [False, True], ids=["exec", "writes"])
+@pytest.mark.parametrize("code", [0, 3, 77])
+def test_the_guard_exits_with_its_commands_status_measuring_or_not(tmp_path, measured, code):
+    variables = {"TTIOM_TEST_WRITES": str(tmp_path / "writes.tsv")} if measured else {}
+    assert guard("sh", "-c", f"exit {code}", **variables).returncode == code
+
+
+@pytest.mark.parametrize("measured", [False, True], ids=["exec", "writes"])
+@pytest.mark.parametrize("signal_name", ["KILL", "TERM", "SEGV"])
+def test_a_command_killed_by_a_signal_kills_the_guard_by_it_measuring_or_not(tmp_path, measured, signal_name):
+    variables = {"TTIOM_TEST_WRITES": str(tmp_path / "writes.tsv")} if measured else {}
+    result = guard("sh", "-c", f"ulimit -c 0; kill -{signal_name} $$", **variables)
+    assert result.returncode == -getattr(signal, f"SIG{signal_name}")
+    assert not measured or len(rows(tmp_path / "writes.tsv")) == 1
+
+
+@pytest.mark.parametrize("signal_name", ["TERM", "INT"])
+def test_while_measuring_the_guard_passes_term_and_int_on_to_its_command(tmp_path, signal_name):
+    pid = tmp_path / "pid"
+    command = [GUARD, "--name", "t", "--timeout", "10", "--", "sh", "-c", f"echo $$ > {pid}; exec sleep 30"]
+    with subprocess.Popen(command, env=clean_env(TTIOM_TEST_WRITES=str(tmp_path / "writes.tsv"))) as process:
+        deadline = time.monotonic() + 10
+        while not (pid.exists() and pid.read_text().strip()) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        process.send_signal(getattr(signal, f"SIG{signal_name}"))
+        assert process.wait(timeout=10) == -getattr(signal, f"SIG{signal_name}")
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)
+    assert len(rows(tmp_path / "writes.tsv")) == 1
+
+
 @pytest.mark.parametrize(
     ("call", "message"),
     [
@@ -177,6 +284,12 @@ def test_the_exit_status_of_the_command_decides_pass_or_fail(scratch):
             "ttiom_add_test(t): TIMEOUT has no value",
             id="TIMEOUT without a value",
         ),
+        pytest.param(
+            "NAME t COMMAND true LABEL host OUTPUT out", "ttiom_add_test(t): OUTPUT needs INPUTS", id="OUTPUT alone"
+        ),
+        pytest.param(
+            "NAME t COMMAND true LABEL host INPUTS in", "ttiom_add_test(t): INPUTS needs OUTPUT", id="INPUTS alone"
+        ),
         pytest.param("COMMAND true LABEL host", "ttiom_add_test(): NAME is missing", id="no NAME"),
         pytest.param("NAME t LABEL host", "ttiom_add_test(t): COMMAND is missing", id="no COMMAND"),
         pytest.param(
@@ -191,6 +304,143 @@ def test_a_bad_argument_fails_the_configure_naming_it(scratch, call, message):
     assert result.returncode != 0
     # cmake wraps long messages.
     assert message in " ".join(result.stderr.split())
+
+
+class Generator:
+    """A ttiom_add_test() with OUTPUT: it copies in/input.txt into the directory its argument names (out/, which the
+    guard replaces by a new cache entry) and counts its runs in runs.log. The cache is $TTIOM_TMP_DIR/ttiom-cache."""
+
+    def __init__(self, scratch, tmp_path, fails=False, out="out"):
+        self.scratch, self.input, self.out, self.runs = (
+            scratch,
+            tmp_path / "in",
+            scratch.build / out,
+            tmp_path / "runs.log",
+        )
+        self.cache = tmp_path / "base" / "ttiom-cache"
+        self.input.mkdir(exist_ok=True)
+        if not (self.input / "input.txt").exists():
+            (self.input / "input.txt").write_text("one")
+        script = tmp_path / "generate.sh"
+        script.write_text(
+            f'#!/bin/sh\necho run >> {self.runs}\nmkdir -p "$1"\ncp {self.input}/input.txt "$1"/\n'
+            + ("exit 3\n" if fails else "")
+        )
+        script.chmod(0o755)
+        scratch.configure(
+            f"ttiom_add_test(NAME gen COMMAND {script} {self.out} LABEL host OUTPUT {self.out}"
+            f" INPUTS {self.input} {script})\n"
+        )
+
+    def run(self, **variables):
+        statuses, output = self.scratch.run(TTIOM_TMP_DIR=str(self.cache.parent), **variables)
+        return statuses["gen"], output
+
+    def count(self):
+        return len(self.runs.read_text().split()) if self.runs.exists() else 0
+
+    def entries(self):
+        return sorted(p for p in self.cache.glob("gen-*") if p.suffix != ".used") if self.cache.exists() else []
+
+
+def test_an_output_test_runs_once_while_its_inputs_stay_the_same_into_a_read_only_cache_entry(scratch, tmp_path):
+    generator = Generator(scratch, tmp_path)
+    assert generator.run()[0] == "Passed"
+    status, output = generator.run()
+    assert (status, generator.count()) == ("Passed", 1), output
+    assert "is up to date" in output
+    [entry] = generator.entries()
+    assert generator.out.is_symlink() and generator.out.resolve() == entry
+    assert (generator.out / "input.txt").read_text() == "one"
+    assert not os.access(entry / "input.txt", os.W_OK)
+
+
+def test_another_build_tree_with_the_same_inputs_shares_the_entry(scratch, tmp_path):
+    first = Generator(scratch, tmp_path)
+    first.run()
+    second = Generator(Scratch(tmp_path / "two"), tmp_path, out="out-two")
+    status, output = second.run()
+    assert (status, second.count()) == ("Passed", 1), output
+    assert second.out.resolve() == first.out.resolve()
+
+
+@pytest.mark.parametrize("change", ["input", "pycache", "link removed", "entry evicted"])
+def test_an_output_test_runs_again_when_an_input_changes_or_its_entry_is_gone(scratch, tmp_path, change):
+    generator = Generator(scratch, tmp_path)
+    generator.run()
+    if change == "input":
+        (generator.input / "input.txt").write_text("two")
+    elif change == "pycache":  # left out of the key: a run of the generator's Python writes it
+        (generator.input / "__pycache__").mkdir()
+        (generator.input / "__pycache__" / "x.pyc").write_bytes(b"x")
+    elif change == "link removed":  # the entry is still there: linked again, not written again
+        generator.out.unlink()
+    else:
+        shutil.rmtree(generator.entries()[0])
+    assert generator.run()[0] == "Passed"
+    assert generator.count() == (2 if change in ("input", "entry evicted") else 1)
+    assert (generator.out / "input.txt").read_text() == ("two" if change == "input" else "one")
+
+
+def test_a_new_entry_evicts_the_names_entries_unused_for_a_day(scratch, tmp_path):
+    generator = Generator(scratch, tmp_path)
+    generator.run()
+    [old] = generator.entries()
+    day = time.time() - 24 * 3600 - 60
+    os.utime(f"{old}.used", (day, day))
+    (generator.input / "input.txt").write_text("two")
+    generator.run()
+    [new] = generator.entries()
+    assert new != old and not Path(f"{old}.used").exists()
+
+
+def test_an_output_test_whose_entry_cannot_be_put_in_place_fails_instead_of_linking_to_nothing(scratch, tmp_path):
+    # Only another checkout's entry, renamed into place first, lets the guard drop its own; anything else in the way
+    # (here a file) fails the test.
+    generator = Generator(scratch, tmp_path)
+    generator.run()
+    [entry] = generator.entries()
+    shutil.rmtree(entry)
+    entry.write_text("not a directory")
+    status, output = generator.run()
+    assert status == "Failed", output
+    assert "could not be put in place" in output
+
+
+def test_where_flock_refuses_the_cache_lock_an_output_test_still_writes_and_then_reuses_its_entry(scratch, tmp_path):
+    # As cached_dir does (python/tests/conftest.py): e.g. NFS, where an exclusive flock through a read-only fd fails.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "flock").write_text("#!/bin/sh\necho 'flock: Bad file descriptor' >&2\nexit 1\n")
+    (bin_dir / "flock").chmod(0o755)
+    generator = Generator(scratch, tmp_path)
+    path = f"{bin_dir}:{os.environ['PATH']}"
+    assert generator.run(PATH=path)[0] == "Passed"
+    status, output = generator.run(PATH=path)
+    assert (status, generator.count()) == ("Passed", 1), output
+    assert "Bad file descriptor" not in output
+
+
+def test_a_failing_output_test_leaves_no_entry_and_runs_again(scratch, tmp_path):
+    generator = Generator(scratch, tmp_path, fails=True)
+    assert generator.run()[0] == "Failed"
+    assert generator.entries() == [] and not generator.out.exists()
+    assert generator.run()[0] == "Failed"
+    assert generator.count() == 2
+    assert [p.name for p in generator.cache.iterdir()] == []
+
+
+def test_an_output_test_that_runs_writes_its_entry_line_and_a_generated_line_and_a_zero_line_when_up_to_date(
+    scratch, tmp_path
+):
+    generator = Generator(scratch, tmp_path)
+    writes = tmp_path / "writes.tsv"
+    generator.run(TTIOM_TEST_WRITES=str(writes))
+    [(entry, name, case), (generated, name2, case2)] = rows(writes)
+    assert (name, case, name2, case2) == ("gen", "-", "gen", "(generated)") and entry == generated
+    writes.unlink()
+    generator.run(TTIOM_TEST_WRITES=str(writes))
+    assert rows(writes) == [["0", "gen", "-"]]
 
 
 SHOW_MODEL_DIR = "ttiom_add_test(NAME show COMMAND printenv TTIOM_MODEL_DIR LABEL host)\n"
@@ -310,6 +560,16 @@ def test_take_locks_runs_a_test_under_exactly_its_own_locks(scratch, locks, call
     assert ("device-run:" in output) == (held != "unset")
 
 
+def test_take_locks_while_measuring_writes_gives_one_entry_line_per_test(scratch, locks, tmp_path):
+    # The guard that device-run runs measures; the outer one, which execs device-run, does not.
+    scratch.configure(f"ttiom_add_test(NAME t {SHOW_HELD} LABEL host LOCKS ram)\n", Locks.TAKE)
+    writes = tmp_path / "writes.tsv"
+    statuses, output = scratch.run(**locks.env(TTIOM_TEST_WRITES=str(writes)))
+    assert statuses == {"t": "Passed"}, output
+    assert "1: held=ram\n" in output
+    assert [(name, case) for _, name, case in rows(writes)] == [("t", "-")]
+
+
 def test_take_locks_resets_the_device_after_a_failing_device_test_only(scratch, locks):
     scratch.configure(
         'ttiom_add_test(NAME device_fails COMMAND sh -c "exit 3" LABEL device)\n'
@@ -366,14 +626,57 @@ TEST_CASE("require_path throws naming an empty option") {
 """
 
 
+WRITES_TEST = r"""
+#include <doctest/doctest.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+static void write(const std::filesystem::path& path, std::size_t size) {
+    const std::vector<char> bytes(size, 'x');
+    std::FILE* file = std::fopen(path.c_str(), "wb");
+    REQUIRE(file != nullptr);
+    CHECK(std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size());
+    std::fclose(file);
+}
+
+TEST_CASE("writes 2 MiB to a file it removes") {
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "written.bin";
+    write(path, 2 << 20);
+    std::filesystem::remove(path);
+}
+
+TEST_CASE("writes nothing") {}
+
+TEST_CASE("writes 2 MiB into a kernel cache under TMPDIR and 1 MiB elsewhere") {
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path();
+    std::filesystem::create_directories(tmp / "tt-metal-cache" / "1234" / "kernels");
+    write(tmp / "tt-metal-cache" / "1234" / "kernels" / "k.elf", 2 << 20);
+    write(tmp / "elsewhere.bin", 1 << 20);
+    std::filesystem::remove(tmp / "elsewhere.bin");
+}
+
+TEST_CASE("[child] runs the cache writer in two child processes, one after the other") {
+    const std::string self = std::filesystem::read_symlink("/proc/self/exe");
+    for (int i = 0; i < 2; ++i) {
+        CHECK(std::system((self + " '--test-case=writes 2 MiB into a kernel cache*' > /dev/null").c_str()) == 0);
+    }
+}
+"""
+
+
 @pytest.fixture(scope="module")
 def cxx(tmp_path_factory):
-    """A project configured and built once, with TTIOM_DATA_DIR set in its cache. Its tests: paths, a doctest
-    executable on ttiom_test_main; then tests of its own executable target, an imported one, a script and a
-    program."""
+    """A project configured and built once, with TTIOM_DATA_DIR set in its cache. Its tests: paths and writes,
+    doctest executables on ttiom_test_main; then tests of its own executable target, an imported one, a script
+    and a program."""
     scratch = Scratch(tmp_path_factory.mktemp("cxx"))
     scratch.source.mkdir()
     (scratch.source / "test_paths.cpp").write_text(PATHS_TEST)
+    (scratch.source / "test_writes.cpp").write_text(WRITES_TEST)
     (scratch.source / "main.cpp").write_text("int main() { return 0; }\n")
     script = scratch.source / "script.sh"
     script.write_text("#!/bin/sh\nexit 0\n")
@@ -385,6 +688,9 @@ def cxx(tmp_path_factory):
         "add_executable(test_paths test_paths.cpp)\n"
         "target_link_libraries(test_paths PRIVATE ttiom_test_main)\n"
         "ttiom_add_test(NAME paths COMMAND test_paths LABEL host)\n"
+        "add_executable(test_writes test_writes.cpp)\n"
+        "target_link_libraries(test_writes PRIVATE ttiom_test_main)\n"
+        "ttiom_add_test(NAME writes COMMAND test_writes --test-case-exclude=*[child]* LABEL host)\n"
         "add_executable(prog main.cpp)\n"
         "ttiom_add_test(NAME target COMMAND prog LABEL host)\n"
         "add_executable(imported_true IMPORTED)\n"
@@ -393,9 +699,15 @@ def cxx(tmp_path_factory):
         "ttiom_add_test(NAME script COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/script.sh LABEL host)\n"
         "ttiom_add_test(NAME program COMMAND /bin/true LABEL host)\n",
         "-DTTIOM_DATA_DIR=/tmp/ttiom-data",
+        "-DCMAKE_CXX_FLAGS=-pipe",
         languages="CXX",
     )
-    build = subprocess.run(["cmake", "--build", scratch.build], env=clean_env(), capture_output=True, text=True)
+    # Only the targets the tests run (test/support also defines the dense testkit), and -pipe for no temporary assembler
+    # files: every target, with those files, would write ~46 MiB (docs/TESTING_MANUAL.md § Test disk writes).
+    targets = ["--target", "test_paths", "test_writes", "prog"]
+    build = subprocess.run(
+        ["cmake", "--build", scratch.build, *targets], env=clean_env(), capture_output=True, text=True
+    )
     if build.returncode != 0:
         pytest.fail(f"build failed:\n{build.stdout}\n{build.stderr}")
     return scratch
@@ -412,15 +724,19 @@ def recorder(tmp_path):
     return f"{script} extra-word", log
 
 
-def test_only_a_test_whose_command_is_an_own_executable_target_runs_through_the_wrapper(cxx, recorder):
+@pytest.mark.parametrize("measured", [False, True], ids=["exec", "writes"])
+def test_only_a_test_whose_command_is_an_own_executable_target_runs_through_the_wrapper(
+    cxx, recorder, tmp_path, measured
+):
     wrapper, log = recorder
-    statuses, _ = cxx.run("-E", "^paths$", TTIOM_TEST_WRAPPER=wrapper)
+    variables = {"TTIOM_TEST_WRITES": str(tmp_path / "writes.tsv")} if measured else {}
+    statuses, _ = cxx.run("-E", "^(paths|writes)$", TTIOM_TEST_WRAPPER=wrapper, **variables)
     assert statuses == {"target": "Passed", "imported": "Passed", "script": "Passed", "program": "Passed"}
     assert log.read_text().splitlines() == [f"extra-word {cxx.build / 'prog'}"]
 
 
 def test_without_a_wrapper_an_executable_target_runs_directly(cxx):
-    statuses, _ = cxx.run("-E", "^paths$")
+    statuses, _ = cxx.run("-E", "^(paths|writes)$")
     assert statuses == {"target": "Passed", "imported": "Passed", "script": "Passed", "program": "Passed"}
 
 
@@ -441,3 +757,83 @@ def test_a_doctest_executable_appends_each_case_and_its_seconds_to_ttiom_test_ti
         ("paths", "require_path throws naming an empty option"),
     ]
     assert all(float(seconds) >= 0 for seconds, _, _ in rows)
+
+
+def test_a_doctest_executable_appends_each_cases_writes_and_the_guard_its_entry_line_to_ttiom_test_writes(
+    cxx, disk_tmp_path
+):
+    writes = disk_tmp_path / "writes.tsv"
+    # The case writes under temp_directory_path(): TMPDIR, which pytest_host has on tmpfs.
+    statuses, output = cxx.run("-R", "^writes$", TTIOM_TEST_WRITES=str(writes), TMPDIR=str(disk_tmp_path))
+    assert statuses == {"writes": "Passed"}, output
+    lines = rows(writes)
+    assert [(name, case) for _, name, case in lines] == [
+        ("writes", "writes 2 MiB to a file it removes"),
+        ("writes", "writes nothing"),
+        ("writes", "writes 2 MiB into a kernel cache under TMPDIR and 1 MiB elsewhere"),
+        ("writes", "-"),
+    ]
+    (two_mib, _, _), (nothing, _, _), (three_mib, _, _), (entry, _, _) = lines
+    assert 2 * MiB <= int(two_mib) < 2 * MiB + 64 * 1024
+    assert int(nothing) < 64 * 1024
+    assert 3 * MiB <= int(three_mib) < 3 * MiB + 64 * 1024  # a host entry: the kernel cache is not left out
+    assert int(entry) >= int(two_mib) + int(three_mib)
+
+
+def test_in_a_device_entry_a_case_line_leaves_out_what_it_rewrote_in_tt_metals_cache_and_names_it_on_its_own_line(
+    cxx, disk_tmp_path
+):
+    # The guard names tt-metal's cache to a device entry's command (TTIOM_TEST_TT_METAL_CACHE); a case's line is then
+    # net of the files changed there during it, so that the case thresholds do not see tt-metal's rewrites
+    # (docs/TESTING_MANUAL.md § Test disk writes).
+    writes, cache = disk_tmp_path / "writes.tsv", disk_tmp_path / "tt-metal-cache"
+    old = cache / "5678" / "old.elf"
+    old.parent.mkdir(parents=True)
+    old.write_bytes(b"x" * MiB)
+    os.utime(old, (time.time() - 60, time.time() - 60))
+    result = subprocess.run(
+        [cxx.build / "test_writes", "--test-case=*kernel cache*"],
+        env=clean_env(
+            TTIOM_TEST_WRITES=str(writes),
+            TTIOM_TEST_NAME="dev",
+            TTIOM_TEST_TT_METAL_CACHE=str(cache),
+            TMPDIR=str(disk_tmp_path),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    case = "writes 2 MiB into a kernel cache under TMPDIR and 1 MiB elsewhere"
+    [(own, name, own_case), (rewritten, _, cache_case)] = rows(writes)
+    assert (name, own_case, cache_case) == ("dev", case, f"{case} (tt-metal cache)")
+    assert int(rewritten) == 2 * MiB
+    assert MiB <= int(own) < MiB + 64 * 1024
+
+
+def test_a_case_whose_children_rewrite_the_same_files_in_tt_metals_cache_leaves_out_all_their_rewrites(
+    cxx, disk_tmp_path
+):
+    # Each child rewrites the same 2 MiB file: write_bytes counts both, the files' sizes once, so the case takes the
+    # larger of its walk and its children's own "(tt-metal cache)" lines (device_cache_repeat's two device opens).
+    writes, cache = disk_tmp_path / "writes.tsv", disk_tmp_path / "tt-metal-cache"
+    cache.mkdir()
+    result = subprocess.run(
+        [cxx.build / "test_writes", "--test-case=*[child]*"],
+        env=clean_env(
+            TTIOM_TEST_WRITES=str(writes),
+            TTIOM_TEST_NAME="dev",
+            TTIOM_TEST_TT_METAL_CACHE=str(cache),
+            TMPDIR=str(disk_tmp_path),
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    *children, (own, _, own_case), (rewritten, _, cache_case) = rows(writes)
+    case = "[child] runs the cache writer in two child processes, one after the other"
+    assert (own_case, cache_case) == (case, f"{case} (tt-metal cache)")
+    assert len(children) == 4  # each child's case line and its tt-metal cache line
+    assert int(rewritten) == 4 * MiB
+    assert 2 * MiB <= int(own) < 2 * MiB + 128 * 1024

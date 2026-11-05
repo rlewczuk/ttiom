@@ -167,6 +167,28 @@ void write_file(const std::filesystem::path& path, const std::vector<char>& byte
     f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
+// path's bytes made `bytes`, rewriting only its 4 KiB blocks that differ: the fuzz tests'
+// 1000 files of ~20 KB each wrote ~38 MiB rewritten whole (docs/TESTING_MANUAL.md § Test disk writes).
+void update_file(const std::filesystem::path& path, const std::vector<char>& bytes) {
+    if (!std::filesystem::exists(path)) {
+        write_file(path, bytes);
+        return;
+    }
+    const std::vector<char> old = read_file(path);
+    std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+    constexpr std::size_t block = 4096;
+    for (std::size_t at = 0; at < bytes.size(); at += block) {
+        const std::size_t n = std::min(block, bytes.size() - at);
+        if (at + n > old.size() || !std::equal(bytes.begin() + at, bytes.begin() + at + n, old.begin() + at)) {
+            f.seekp(static_cast<std::streamoff>(at));
+            f.write(bytes.data() + at, static_cast<std::streamsize>(n));
+        }
+    }
+    f.close();
+    REQUIRE(f);
+    std::filesystem::resize_file(path, bytes.size());
+}
+
 template <class T>
 T load(const std::vector<char>& bytes, std::size_t pos) {
     T value;
@@ -421,7 +443,7 @@ TEST_SUITE("host") {
         for (int i = 0; i < 1000; ++i) {
             const std::string rule = break_one_rule(rng, a32, a32_fields, fixed_d, fixed_d_fields, bytes);
             ++broken[rule];
-            write_file(path, bytes);
+            update_file(path, bytes);
             CAPTURE(i);
             CAPTURE(rule);
             CHECK_THROWS_AS(Reader{path}, ttiom::gguf::Error);
@@ -444,7 +466,7 @@ TEST_SUITE("host") {
             for (int j = 0; j < n; ++j) {
                 bytes[uniform<std::size_t>(rng, 0, data_offset - 1)] = static_cast<char>(uniform(rng, 0, 255));
             }
-            write_file(path, bytes);
+            update_file(path, bytes);
             CAPTURE(i);
             try {
                 const Reader reader(path);

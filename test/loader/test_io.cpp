@@ -277,6 +277,12 @@ TEST_SUITE("host") {
         CHECK(equals_file(1, dst));
     }
 
+    // 2,000 random reads per thread: what a shared reader can get wrong is state that concurrent calls share (a file
+    // offset, a buffer, the fallback to buffered reads), which shows as soon as calls from the 16 threads overlap, so
+    // the count only has to keep all 16 reading at once, through read() and read_into() and on and off the alignment.
+    // A shared offset (lseek and read for pread) fails it. ~1.4 s quiet (load 5), ~1.8 s at load ~33, with the
+    // fixtures in $TTIOM_TMP_DIR's machine-wide cache, a QLC disk here, whose O_DIRECT reads are slow; more reads
+    // check nothing more and cost ~0.5 s per 1,000 per thread there (docs/TESTING_MANUAL.md § Test duration).
     TEST_CASE("io: 16 threads sharing one direct reader all read the right bytes") {
         const DirectReader reader(data_path());
         REQUIRE(reader.direct());
@@ -290,7 +296,7 @@ TEST_SUITE("host") {
                 std::uniform_int_distribution<std::size_t> length_of(1, 65536);
                 std::vector<std::byte> dst;
                 AlignedBuffer buf;
-                for (int i = 0; i < 10000; ++i) {
+                for (int i = 0; i < 2000; ++i) {
                     const std::size_t length = length_of(rng);
                     const std::uint64_t offset = std::uniform_int_distribution<std::uint64_t>(0, size - length)(rng);
                     std::span<const std::byte> got;

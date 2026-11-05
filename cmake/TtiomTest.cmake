@@ -4,7 +4,7 @@
 #
 #   ttiom_add_test(NAME <n> COMMAND <cmd> [args...] LABEL host|device|model|long
 #                  [TIMEOUT <s>] [LOCKS device|ram ...] [NEEDS TTIOM_<X> ...]
-#                  [WORKING_DIRECTORY <dir>])
+#                  [WORKING_DIRECTORY <dir>] [OUTPUT <dir> INPUTS <path> ...])
 #
 # - The test runs through ttiom-test-guard.sh, which skips it (exit 77) while a
 #   NEEDS option is empty or a lock is missing from TTIOM_LOCKS_HELD (in a build
@@ -13,13 +13,23 @@
 # - host and device are the default set, which the Quickcheck runs; model and long are
 #   opt-in. A test case over 5 s needs a one-line reason here; one over 15 min is
 #   model or long, with its run command in a comment (docs/TESTING_MANUAL.md
-#   § Test duration).
+#   § Test duration). A default test case writes ≤ 8 MiB to disk (8–64 MiB with a
+#   reason in the test), the default set ≤ 768 MiB; an opt-in test gives its bytes in
+#   that comment (§ Test disk writes).
 # - TIMEOUT defaults to 120 s (host, device), 3600 s (long) or 7200 s (model), and is
 #   multiplied by TTIOM_TEST_TIMEOUT_FACTOR. The guard gets that limit. With
 #   TTIOM_TEST_TAKE_LOCKS=ON, a test with locks gets 960 s more as its ctest TIMEOUT
 #   (two 300 s lock waits, the 30 s kill grace, a 300 s reset, 30 s slack), so that
 #   its device-run, not ctest, stops it and resets the device. Without it, ctest's
 #   TIMEOUT is the limit itself.
+# - OUTPUT: a test that generates <dir> for other tests (a FIXTURES_SETUP) from the
+#   INPUTS files and directories alone. <dir> is a symlink into the cache every checkout
+#   of the machine shares ($TTIOM_TMP_DIR/ttiom-cache), keyed on the SHA-256 of the
+#   command and the inputs; the test runs only when that entry is missing, writing the
+#   <dir> its command names into a new entry; otherwise it passes without running. Name
+#   every file the command reads: the generator, the code it imports, uv.lock, committed
+#   data. One over 64 MiB says why at its registration (docs/TESTING_MANUAL.md § Test disk
+#   writes).
 # - Every non-empty path option reaches the test, so the cache wins over ctest's
 #   environment.
 # - A COMMAND that starts with an executable target runs that target's file, as in
@@ -30,8 +40,12 @@
 include_guard(GLOBAL)
 include(${CMAKE_CURRENT_LIST_DIR}/TtiomOptions.cmake)
 
+# The INPUTS every OUTPUT test whose command is Python names: the ttiom package and its locked dependencies.
+get_filename_component(_ttiom_root "${CMAKE_CURRENT_LIST_DIR}/.." ABSOLUTE)
+set(TTIOM_PYTHON_INPUTS ${_ttiom_root}/python/src ${_ttiom_root}/python/pyproject.toml ${_ttiom_root}/python/uv.lock)
+
 function(ttiom_add_test)
-    cmake_parse_arguments(PARSE_ARGV 0 arg "" "NAME;LABEL;TIMEOUT;WORKING_DIRECTORY" "COMMAND;LOCKS;NEEDS")
+    cmake_parse_arguments(PARSE_ARGV 0 arg "" "NAME;LABEL;TIMEOUT;WORKING_DIRECTORY;OUTPUT" "COMMAND;LOCKS;NEEDS;INPUTS")
     set(where "ttiom_add_test(${arg_NAME})")
     if(arg_UNPARSED_ARGUMENTS)
         list(JOIN arg_UNPARSED_ARGUMENTS " " unexpected)
@@ -68,6 +82,19 @@ function(ttiom_add_test)
             list(APPEND guard_args --lock ${lock})
         endif()
     endforeach()
+
+    if(("${arg_OUTPUT}" STREQUAL "") AND NOT ("${arg_INPUTS}" STREQUAL ""))
+        message(FATAL_ERROR "${where}: INPUTS needs OUTPUT")
+    endif()
+    if(NOT "${arg_OUTPUT}" STREQUAL "")
+        if("${arg_INPUTS}" STREQUAL "")
+            message(FATAL_ERROR "${where}: OUTPUT needs INPUTS")
+        endif()
+        list(APPEND guard_args --output ${arg_OUTPUT})
+        foreach(input IN LISTS arg_INPUTS)
+            list(APPEND guard_args --input ${input})
+        endforeach()
+    endif()
 
     set(timeout_host 120)
     set(timeout_device 120)

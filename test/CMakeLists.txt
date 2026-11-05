@@ -81,6 +81,9 @@ if(UV_EXECUTABLE)
   ttiom_add_test(NAME pytest_model_profile_ref COMMAND ${pytest} -rs -s --durations=0
                  ${profile}::test_source_ref_equals_the_hook
                  LABEL model TIMEOUT 10800 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # ~8.1 GB written under TMPDIR (docs/TESTING_MANUAL.md § Test disk writes; 002-ENGINE/TEST-DISK-WRITES audit.md):
+  # REF's synthetic ISTA, Engram and config checkpoints (0.6-1.2 GB each) and test_golden.py's copies of data1
+  # (~330 MB per test). pytest.ini's tmp_path_retention_policy = failed removes them after a pass.
   ttiom_add_test(NAME pytest_long COMMAND ${pytest_nosync} -m "long and not model"
                  LABEL long WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_property(TEST pytest_long APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4)

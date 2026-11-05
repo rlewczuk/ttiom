@@ -4,6 +4,7 @@
 import dataclasses
 import filecmp
 import json
+import os
 import re
 import time
 from collections import defaultdict
@@ -364,7 +365,7 @@ def test_mini_ista_tensor_types(mini_ista):
 
 
 def test_mini_ista_custom_types_and_cycle(mini_checkpoint, tmp_path):
-    shape = MiniShape(layers=6)
+    shape = MiniShape(layers=6, experts=1, hidden=256)  # the narrowest 6 layers: ~56 MiB written at the default widths
     checkpoint = testing.write_mini_checkpoint(tmp_path / "c", shape)
     custom = {(1, "up"): Q.Q8_0, (5, "down"): Q.IQ3_XXS}
     root = testing.write_mini_ista(tmp_path / "i", checkpoint, types=custom)
@@ -425,6 +426,10 @@ def _size(root) -> int:
     return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
 
 
+# Writes the default mini sources three times (~144 MiB), so opt-in (docs/TESTING_MANUAL.md § Test disk writes); the
+# default test below keeps its crucial aspect, determinism. Run: set -a; . .cswd/machine.env; set +a; uv run --project
+# python pytest -m long python/tests/convert/test_testing.py -k deterministic
+@pytest.mark.long
 def test_writers_are_deterministic_fast_and_small(tmp_path):
     start = time.perf_counter()
     first = testing.write_mini_checkpoint(tmp_path / "c1")
@@ -444,3 +449,50 @@ def test_writers_are_deterministic_fast_and_small(tmp_path):
     shards = sorted(p.name for p in first.glob("*.safetensors"))
     assert sorted(_differences(first, other)) == shards
     assert _differences(first_ista, testing.write_mini_ista(tmp_path / "i3", first, seed=1)) == shard_files("IQ2_XS")[:]
+
+
+def test_copy_sparse_gives_the_same_bytes_writing_only_the_data_extents(disk_tmp_path):
+    src, dst = disk_tmp_path / "src", disk_tmp_path / "dst"
+    with open(src, "wb") as f:
+        f.write(b"head")
+        f.seek(10 << 20)
+        f.write(b"middle")
+        f.truncate(20 << 20)  # ends in a hole
+    testing.copy_sparse(src, dst)
+    assert dst.read_bytes() == src.read_bytes()
+    assert os.stat(dst).st_blocks * 512 <= 64 * 1024
+
+
+SMALL = MiniShape(experts=1, hidden=256)  # the smallest mini sources, ~21 MiB
+
+
+def test_writers_give_the_same_bytes_as_an_earlier_process(cached_dir, tmp_path):
+    # The crucial aspect of test_writers_are_deterministic_fast_and_small (long): the writers give the same bytes
+    # again. The earlier write is cached_dir's, made by the same code (in an earlier session once it is warm).
+    earlier = cached_dir("mini_sources_small", lambda out: _write_small(out))
+    again = _write_small(tmp_path / "again")
+    assert _differences(earlier / "checkpoint", again / "checkpoint") == []
+    assert _differences(earlier / "ista", again / "ista") == []
+
+
+def test_the_default_mini_sources_are_within_64_mib(mini_checkpoint, mini_ista):
+    # The size bound of test_writers_are_deterministic_fast_and_small (long), on the cached default sources: no writes.
+    size = _size(mini_checkpoint) + _size(mini_ista)
+    assert size <= 64 << 20, f"the default writers wrote {size} B"
+
+
+def test_another_seed_changes_exactly_the_shards(cached_dir, tmp_path):
+    # The seed check of test_writers_are_deterministic_fast_and_small (long), on the smallest sources. ~21 MiB: one
+    # write of them at seed 1, the least that shows every shard changing (docs/TESTING_MANUAL.md § Test disk writes).
+    earlier = cached_dir("mini_sources_small", lambda out: _write_small(out))
+    checkpoint = testing.write_mini_checkpoint(tmp_path / "checkpoint", SMALL, seed=1)
+    shards = sorted(p.name for p in (earlier / "checkpoint").glob("*.safetensors"))
+    assert sorted(_differences(earlier / "checkpoint", checkpoint)) == shards
+    ista = testing.write_mini_ista(tmp_path / "ista", earlier / "checkpoint", seed=1)
+    assert _differences(earlier / "ista", ista) == shard_files("IQ2_XS")[:]
+
+
+def _write_small(root):
+    testing.write_mini_checkpoint(root / "checkpoint", SMALL)
+    testing.write_mini_ista(root / "ista", root / "checkpoint")
+    return root

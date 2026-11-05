@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The mini sources shared by the convert host tests, built once per session. Tests that change files copy them
-first."""
+"""The mini sources shared by the convert host tests, written once per machine while ttiom's Python stays the same
+(cached_dir: otherwise ~45 MB and the shards per run). Tests that change files copy them first."""
 
 import pytest
 
@@ -8,13 +8,13 @@ from ttiom.convert import testing
 
 
 @pytest.fixture(scope="session")
-def mini_checkpoint(tmp_path_factory):
-    return testing.write_mini_checkpoint(tmp_path_factory.mktemp("mini_checkpoint"))
+def mini_checkpoint(cached_dir):
+    return cached_dir("mini_checkpoint", testing.write_mini_checkpoint)
 
 
 @pytest.fixture(scope="session")
-def mini_ista(mini_checkpoint, tmp_path_factory):
-    return testing.write_mini_ista(tmp_path_factory.mktemp("mini_ista"), mini_checkpoint)
+def mini_ista(mini_checkpoint, cached_dir):
+    return cached_dir("mini_ista", lambda out: testing.write_mini_ista(out, mini_checkpoint))
 
 
 @pytest.fixture(scope="session")

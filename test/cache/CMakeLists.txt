@@ -7,11 +7,15 @@ if(NOT UV_EXECUTABLE)
   return()
 endif()
 
+# OUTPUT: ~58 MiB, a generated input in the machine-wide cache (docs/TESTING_MANUAL.md § Test disk writes), written
+# again only when the generator or ttiom's Python change.
 set(fixtures ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
+set(loader ${PROJECT_SOURCE_DIR}/test/loader)
 ttiom_add_test(NAME cache_fixtures
                COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/loader/make_fixtures.py ${fixtures}
                        --layers 4 --experts 32 --only-pack
-               LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+               LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               OUTPUT ${fixtures} INPUTS ${loader}/make_fixtures.py ${loader}/fixtures ${TTIOM_PYTHON_INPUTS})
 set_tests_properties(cache_fixtures PROPERTIES FIXTURES_SETUP cache_fixtures)
 
 add_executable(test_cache

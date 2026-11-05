@@ -43,12 +43,13 @@ Their severities map to ours: MUST-FIX → `high` (`critical` for silent corrupt
 
 ## Tests
 
-The rules are `docs/TESTING_MANUAL.md` § Test duration; take the times from the Verification Report, or from the Quickcheck's per-case times and per-entry logs (§ Measuring there: `build/quickcheck-times.tsv`, `build/quickcheck-{host,device}.log`). Times come with their load, and a time over a threshold counts at any load (§ Too slow means fixed now there).
+The rules are `docs/TESTING_MANUAL.md` § Test duration and § Test disk writes; take the times from the Verification Report, or from the Quickcheck's per-case times and per-entry logs (§ Measuring there: `build/quickcheck-times.tsv`, `build/quickcheck-{host,device}.log`). Times come with their load, and a time over a threshold counts at any load (§ Too slow means fixed now there).
 
 - A default-enabled test case over 5 s without a recorded reason, or with one that does not show why it cannot be faster and why every Quickcheck needs it; a ctest entry or a label that the change puts over its budget, or, while it is already over, one to which the change adds a case over 5 s or more than ~5 s in all (the time already over belongs to its captured `test:slow:` Issue): `medium`.
 - A change that pushes the Quickcheck over 5 minutes or a device job over 15 minutes, or adds a test over 15 minutes that is not opt-in: `high`.
 - Engine behaviour checked only by a Python test, with no C++ test: `medium`.
 - A test made opt-in without a fast default test of its crucial aspects, or a fixed regression without its own regression test: `medium`.
+- Disk writes (`docs/TESTING_MANUAL.md` § Test disk writes; bytes from the Verification Report or `build/quickcheck-writes.tsv`): a default test case over 8 MiB, disk and tmpfs together (a device case's line is already net of tt-metal's kernel cache), without a recorded reason in the test, or a change that puts the Quickcheck's tests over 768 MiB in all (disk + tmpfs, generated inputs left out), or its generated inputs over 2 GiB in a cold run, or a generated input over 64 MiB without a reason at its registration, or a change that puts the run's tt-metal kernel cache line over 256 MiB: `medium`. A default test case over 64 MiB, or an opt-in test writing gigabytes that does not state its bytes at its registration or leaves its files behind: `high`.
 
 ## Documentation
 

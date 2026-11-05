@@ -316,6 +316,10 @@ def test_pages_do_not_depend_on_the_chunk_size(case_pages, fmt):
         assert np.array_equal(bfp.pack(t, fmt, chunk=chunk), pages)
 
 
+# ~137 MiB written (every case's f32 and pages), so opt-in (docs/TESTING_MANUAL.md § Test disk writes); the default
+# test below writes one case. Run: set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long
+# python/tests/convert/test_bfp.py -k writes_the_files
+@pytest.mark.long
 def test_bfp_cases_writes_the_files_of_every_case(tmp_path, cases, case_pages):
     bfp_cases.main([str(tmp_path / "out")])
     out = tmp_path / "out"
@@ -328,3 +332,21 @@ def test_bfp_cases_writes_the_files_of_every_case(tmp_path, cases, case_pages):
             assert (out / f"{name}.{fmt}").read_bytes() == pages.tobytes()
             back = tiles.from_tiles(bfp.unpack(pages, fmt), x.shape)
             assert (out / f"{name}.{fmt}.f32").read_bytes() == back.astype("<f4").tobytes()
+
+
+def test_bfp_cases_writes_the_index_and_the_five_files_of_a_case(tmp_path, monkeypatch):
+    # The crucial aspect of the long test above, on its one case "gaps" (~3.5 MiB): main writes index.txt and, per
+    # case, the f32 values and each format's pages and their unpacked f32, in that layout.
+    monkeypatch.setattr(bfp_cases, "CASES", {"gaps": bfp_cases.CASES["gaps"]})
+    bfp_cases.main([str(tmp_path / "out")])
+    out = tmp_path / "out"
+    (x,) = bfp_cases.cases().values()
+    assert (out / "index.txt").read_text() == f"gaps {' '.join(map(str, x.shape))}\n"
+    expected = {"gaps.f32", "index.txt"} | {f"gaps.{fmt}{suffix}" for fmt in bfp.FORMATS for suffix in ("", ".f32")}
+    assert {p.name for p in out.iterdir()} == expected
+    assert (out / "gaps.f32").read_bytes() == x.astype("<f4").tobytes()
+    for fmt in bfp.FORMATS:
+        pages = bfp.pack(tiles.to_tiles(x), fmt)
+        assert (out / f"gaps.{fmt}").read_bytes() == pages.tobytes()
+        back = tiles.from_tiles(bfp.unpack(pages, fmt), x.shape)
+        assert (out / f"gaps.{fmt}.f32").read_bytes() == back.astype("<f4").tobytes()

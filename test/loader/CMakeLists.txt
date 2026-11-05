@@ -10,16 +10,27 @@ endif()
 set(fixtures ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
 set(generate ${UV_EXECUTABLE} run --project python --frozen python -B test/loader/make_fixtures.py)
 
+# OUTPUT (here and in the next test): ~316 MiB each, a generated input in the machine-wide cache, written again only
+# when the generator or ttiom's Python change. That large because the loader reads every format it must handle: three
+# Pack variants of at least D (16 MiB, fixed by the format) each, the ISTA shards and the Model Directory.
+set(generator_inputs ${CMAKE_CURRENT_SOURCE_DIR}/make_fixtures.py ${CMAKE_CURRENT_SOURCE_DIR}/fixtures
+    ${TTIOM_PYTHON_INPUTS})
 ttiom_add_test(NAME loader_fixtures
                COMMAND ${generate} ${fixtures}
-               LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+               LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               OUTPUT ${fixtures} INPUTS ${generator_inputs})
 set_tests_properties(loader_fixtures PROPERTIES FIXTURES_SETUP loader_fixtures)
 
-# A second run gives the same bytes as loader_fixtures' run.
+# A second run gives the same bytes as loader_fixtures' run. Its key also covers ${fixtures}' contents (read, ~300 MiB
+# hashed, nothing written), so a fixtures/ written again, e.g. after it was lost, is compared again. The determinism is
+# sampled once per change of the generator, ttiom's Python or fixtures/, not in every run. Its entry is left empty once
+# compared: it only marks the check as done, so the cache keeps no second copy.
 list(JOIN generate " " generate_line)
+set(compare "diff -r ${fixtures} ${fixtures}-again && find ${fixtures}-again -mindepth 1 -delete")
 ttiom_add_test(NAME loader_fixtures_deterministic
-               COMMAND sh -c "${generate_line} ${fixtures}-again && diff -r ${fixtures} ${fixtures}-again"
-               LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+               COMMAND sh -c "${generate_line} ${fixtures}-again && ${compare}"
+               LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               OUTPUT ${fixtures}-again INPUTS ${generator_inputs} ${fixtures})
 set_tests_properties(loader_fixtures_deterministic PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 
 # Shapes ISTA cannot be split into are refused. The argparse message (always exit

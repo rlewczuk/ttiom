@@ -319,6 +319,7 @@ def test_pages_do_not_depend_on_the_chunk_size(case_pages, fmt):
 # ~137 MiB written (every case's f32 and pages), so opt-in (docs/TESTING_MANUAL.md § Test disk writes); the default
 # test below writes one case. Run: set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long
 # python/tests/convert/test_bfp.py -k writes_the_files
+# ~0.8 s quiet (load ~2), 12.3 s at load ~30 when in the default set (002-ENGINE/CONVERT-BFP-PACK-SLOW-UNDER-LOAD)
 @pytest.mark.long
 def test_bfp_cases_writes_the_files_of_every_case(tmp_path, cases, case_pages):
     bfp_cases.main([str(tmp_path / "out")])

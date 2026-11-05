@@ -168,6 +168,8 @@ def pack_plan(mini_checkpoint, mini_ista):
         return plan_mod.make_plan(Checkpoint(mini_checkpoint), Ista(mini_ista))
 
 
+# test_bf16_f32_nk, its first user, pays it: ~0.05 s quiet (load ~2), 11.3 s at load ~30; no faster version keeps its
+# coverage, the module reads the whole Pack anyway (002-ENGINE/CONVERT-BFP-PACK-SLOW-UNDER-LOAD)
 @pytest.fixture(scope="module")
 def mini_pack(pack_plan, checkpoint, cached_dir):
     """The mini Pack of pack_plan: the header, every tensor in a shuffled order on 4 threads, then the checksums; and

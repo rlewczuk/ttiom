@@ -306,17 +306,22 @@ def _item_lines(path: Path) -> int:
     return sum(1 for line in lines if line.startswith((b"tensor ", b"copy ")))
 
 
-def _forked_build(sources: Path, model: Path, delay: float) -> int:
-    """cli.main build --jobs 2 in a forked child (_fork_cli) with its output dropped, sleeping `delay` s before the
-    full check (the window for a kill after the last item line). Returns the child's PID."""
+# Seconds a killed run's child holds before its full check: past any kill the test sends, so a kill after the last item
+# line always lands before the manifest, however late; bounded, so an orphaned child (pytest itself killed) exits.
+HOLD = 60.0
+
+
+def _forked_build(sources: Path, model: Path) -> int:
+    """cli.main build --jobs 2 in a forked child (_fork_cli) with its output dropped, holding HOLD s before the full
+    check (the window for a kill after the last item line). Returns the child's PID."""
     full_check = verify.full_check
 
-    def slow(*args, **kwargs):
-        time.sleep(delay)
+    def held(*args, **kwargs):
+        time.sleep(HOLD)
         return full_check(*args, **kwargs)
 
     return _fork_cli(
-        sources, _build_argv(sources, model, "--jobs", "2"), before=lambda: setattr(verify, "full_check", slow)
+        sources, _build_argv(sources, model, "--jobs", "2"), before=lambda: setattr(verify, "full_check", held)
     )
 
 
@@ -324,10 +329,11 @@ def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float, semap
     """Starts the build and SIGKILLs its process group once the journal holds `at` item lines (plus `extra`
     seconds). A point before the end that the last run already overshot moves to one item past what this run found,
     so every kill lands after the run made progress. False, so the caller draws again, if the build exited, or
-    renamed its manifest, before the kill. Unlinks the build's semaphores, adding their names to `semaphores`."""
+    renamed its manifest, before the kill: since the hold before the full check (HOLD), only when the child crashed.
+    Unlinks the build's semaphores, adding their names to `semaphores`."""
     before = _item_lines(model / journal.NAME)
     target = max(at, before + 1) if at < n else at
-    pid = _forked_build(sources, model, delay=0.4)
+    pid = _forked_build(sources, model)
 
     def exited() -> bool:
         return os.waitpid(pid, os.WNOHANG) != (0, 0)
@@ -352,10 +358,9 @@ def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float, semap
 
 # ~37 MiB: one full build at the floor of SHAPE, which the killed runs start and the rerun finishes (on disk ~16 MiB
 # counted, the first killed child's Pack header (D): its killed workers' bytes are not; on tmpfs all of it).
-# Quiet (load < 16), /v/data1 idle: 2.8-3.2 s at load 4-8, 3.4-4.9 s at load 9-15, once 5.2 s at load 12-15.
-# 14-29 s while other jobs write to /v/data1 (the builds' fdatasync). Both killed builds spawn their workers in
-# their own process group (a torch import each), so no faster version keeps its coverage
-# (002-ENGINE/CONVERT-BUILD-TESTS-FAST).
+# As pytest_host runs it (tmpfs, eatmydata): 2.08-2.12 s at load 2.6-3.5 (30 runs), 2.93-3.30 s at load 16-27 (10
+# runs, 22 CPU spinners) (002-ENGINE/SIGKILL-TEST-SLOW-OUTLIERS). Both killed builds spawn their workers in their own
+# process group (a torch import each), so no faster version keeps its coverage (002-ENGINE/CONVERT-BUILD-TESTS-FAST).
 @pytest.mark.usefixtures("reference_build")  # started, not waited for
 def test_two_sigkills_and_a_rerun_give_the_reference_bytes_redoing_nothing(sources, mini_plan_, tmp_path, request):
     n = len(mini_plan_.pack) + len(mini_plan_.engram) + len(mini_plan_.copies)
@@ -382,6 +387,18 @@ def test_two_sigkills_and_a_rerun_give_the_reference_bytes_redoing_nothing(sourc
     items = [line.key for line in lines if not isinstance(line, journal.Header)]
     assert len(items) == len(set(items)) == n
     _assert_reference(model, request.getfixturevalue("ref_bytes"))
+
+
+# ~37 MiB: one full build at the floor of SHAPE, killed only after its last item line (on disk ~16 MiB counted, as
+# for the SIGKILL test above).
+def test_a_kill_after_the_last_item_line_lands_before_the_manifest_however_late(sources, mini_plan_, tmp_path):
+    # Regression (002-ENGINE/SIGKILL-TEST-SLOW-OUTLIERS): the child slept 0.4 s before its full check, so a kill more
+    # than ~0.44 s after the last item line (quiet) found the manifest, and the SIGKILL test redrew its attempt.
+    n = len(mini_plan_.pack) + len(mini_plan_.engram) + len(mini_plan_.copies)
+    model, semaphores = tmp_path / "model", []
+    assert _killed_run(sources, model, n, n, 0.6, semaphores)
+    assert _item_lines(model / journal.NAME) == n
+    assert not (model / MANIFEST).exists()
 
 
 def test_the_directory_holds_the_seven_files_the_manifest_and_the_journal(reference):

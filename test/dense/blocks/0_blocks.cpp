@@ -121,9 +121,10 @@ std::uint16_t bf16_bits(float f) {  // round to nearest even; no NaN in the data
 
 }  // namespace
 
-// ~3.5 s quiet (load 3), ~4 s at load ~17, up to ~7.5 s at load ~17-19 while other readers share the disk: the entry's
-// one open (7 layers and the head, 4.8 GiB of O_DIRECT reads at ~1.65 GB/s, then the 81 captures), which every part's
-// cases share; no faster version keeps its coverage (002-ENGINE/DENSE-BLOCKS-OPEN-SLOW-UNDER-LOAD).
+// ~4.6 s quiet (load 2-9), ~5.2-5.8 s at load 12-13, up to ~9 s at any load while other jobs read nvme1n1 (8.4 s beside
+// 2 readers at load 3, 6.5-7 s beside 1): the entry's one open (7 layers and the head, 4.8 GiB of O_DIRECT reads at
+// ~1.65 GB/s, then ~1.3 s of hooks and the 81 captures of HC's stages), shared by every part's cases; no faster version
+// keeps its coverage (002-ENGINE/DENSE-BLOCKS-OPEN-SLOW-UNDER-LOAD, 002-ENGINE/DENSE/BLOCKS-OPEN-OVER-ITS-REASON).
 TEST_CASE("BLOCKS: open") {
     // Runs first only while every object's __FILE__ has one form (doctest orders by it, strcmp): with ccache's
     // base_dir, ../test/...; without, the absolute path, which sorts after it. machine.sh's ccache launcher holds

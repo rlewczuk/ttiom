@@ -103,19 +103,11 @@ void check_hc_golden(Blocks& b, const Golden& g, int layer, std::span<const Sche
     REQUIRE(weight.size() == std::size_t{kDim});
     const std::optional<RefReport> ref = ref_out ? RefReport::open(g.set(), "per-layer") : std::nullopt;
 
-    std::vector<ProbeKey> keys;
-    for (const Point& p : kPoints) {
-        keys.push_back({layer, p.name});
-    }
-    keys.push_back({layer, "out"});
-    keys.push_back({layer, "in"});
+    const GoldenRun& run = golden_run(b, g, layer, schedules);
     for (std::size_t si = 0; si < schedules.size(); ++si) {
         const Schedule& schedule = schedules[si];
         CAPTURE(si);
-        PerLayer driver(b.stack, b.ref_moe, b.ref_engram, g, layer);
-        driver.also_override("attn.out");
-        driver.also_override("ffn.out");
-        const ProbeMap probes = collect(driver, schedule, keys);
+        const ProbeMap& probes = run.schedules[si].probes;
 
         for (const auto& [shape, bucket] : shape_buckets(schedule, probes.at({layer, "attn.x"}))) {
             const auto& [positions, idx] = bucket;

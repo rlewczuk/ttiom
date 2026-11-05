@@ -11,6 +11,10 @@
 
 #include "ttiom/dense/layer_stack.hpp"
 
+namespace ttiom::dense {
+class EagerMode;
+}
+
 namespace ttiom::test::dense {
 
 using Snapshot = std::vector<std::pair<std::string, std::vector<std::byte>>>;  // (name, raw bytes)
@@ -31,9 +35,15 @@ struct ReplayMismatch {
     std::string where;
 };
 // expect_replay_equals_eager's runs, returning the entries that differ instead of CHECKing them (a check shared by
-// several cases). REQUIREs the same entries in both runs. Leaves replay on.
+// several cases). REQUIREs the same entries in both runs. Leaves replay on. With `untraced`, the untraced run runs
+// under it as the stack's eager mode (testing::set_eager, unset after it); after_step(replay, i) runs after step i of
+// each run, before its buffers are read.
 std::vector<ReplayMismatch> replay_mismatches(
-    ttiom::dense::LayerStack&, std::span<const ttiom::dense::Step> steps, const std::function<Snapshot()>& extra = {});
+    ttiom::dense::LayerStack&,
+    std::span<const ttiom::dense::Step> steps,
+    const std::function<Snapshot()>& extra = {},
+    ttiom::dense::EagerMode* untraced = nullptr,
+    const std::function<void(bool replay, std::size_t i)>& after_step = {});
 
 // The device tensor's pages, read back raw on CQ0 (bytes as stored, TILE or ROW_MAJOR).
 std::vector<std::byte> raw_bytes(const ttnn::Tensor&);

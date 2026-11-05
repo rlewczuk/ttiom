@@ -14,6 +14,7 @@
 using namespace ttiom::test::dense;
 
 TEST_SUITE("ffn") {
+    // ~4.8 s quiet (load 3-5): it pays for golden_run at 0, which HC: golden s2 at 0 reads too (block_checks.hpp).
     TEST_CASE("FFN: golden s2 at 0") {
         BlocksCase c;
         check_golden(*c, c->s2, 0, schedules_of("s2"));
@@ -24,7 +25,8 @@ TEST_SUITE("ffn") {
         check_padding(*c, padding_steps(c->s2), padding_layers(*c));
     }
 
-    // Replay and allocation: one run each shared with every part's case of the same name (block_checks.hpp).
+    // Replay and allocation: one run each shared with every part's case of the same name, and the replay run with
+    // BLOCKS: smoke too (block_checks.hpp).
     TEST_CASE("FFN: replay equals eager") {
         BlocksCase c;
         check_replay(*c, "ffn");

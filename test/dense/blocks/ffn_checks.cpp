@@ -41,35 +41,7 @@ using ttiom::dense::Step;
 
 namespace {
 
-// What on_route saw at one layer, by position: picks, weights and x_host's bf16 bits; and each step's rows.
-struct Routes {
-    std::map<std::int64_t, std::vector<std::int32_t>> picks;
-    std::map<std::int64_t, std::vector<float>> weights;
-    std::map<std::int64_t, std::vector<std::uint16_t>> x;
-    std::vector<std::pair<std::int64_t, int>> steps;  // (start_pos, rows)
-
-    void watch(PaddingMoeHook& moe, int layer) {
-        moe.on_route([this, layer](const MoeInput& in) {
-            if (in.layer != layer) {
-                return;
-            }
-            steps.emplace_back(in.step.start_pos, in.rows);
-            const auto xs = in.x_host();
-            REQUIRE(in.picks.size() == static_cast<std::size_t>(in.rows) * in.k);
-            REQUIRE(in.weights.size() == in.picks.size());
-            REQUIRE(xs.size() == static_cast<std::size_t>(in.rows) * kDim);
-            for (int r = 0; r < in.rows; ++r) {
-                const std::int64_t p = in.step.start_pos + r;
-                const auto at = static_cast<std::ptrdiff_t>(r) * in.k;
-                picks[p].assign(in.picks.begin() + at, in.picks.begin() + at + in.k);
-                weights[p].assign(in.weights.begin() + at, in.weights.begin() + at + in.k);
-                std::vector<std::uint16_t>& row = x[p];
-                row.resize(kDim);
-                std::memcpy(row.data(), xs.data() + (static_cast<std::size_t>(r) * kDim), kDim * sizeof(std::uint16_t));
-            }
-        });
-    }
-};
+using Routes = GoldenRun::Routes;
 
 double softplus(double v) { return v > 20.0 ? v : std::log1p(std::exp(v)); }  // torch's, beta 1, threshold 20
 
@@ -331,17 +303,12 @@ void check_golden(Blocks& b, const Golden& g, int layer, std::span<const Schedul
     REQUIRE(in.bias.size() == std::size_t{kExperts});
     in.scores = reference_scores(in.x, gate);
 
-    const std::vector<ProbeKey> keys{{layer, "router.scores"}, {layer, "shared.out"}, {layer, "ffn.out"}};
     const std::optional<RefReport> chain = RefReport::open(g.set(), "chain");
+    const GoldenRun& run = golden_run(b, g, layer, schedules);
     for (std::size_t si = 0; si < schedules.size(); ++si) {
         const Schedule& schedule = schedules[si];
         CAPTURE(si);
-        Routes routes;
-        routes.watch(b.moe, layer);
-        PerLayer driver(b.stack, b.ref_moe, b.ref_engram, g, layer);
-        driver.also_override("ffn.x");
-        const ProbeMap probes = collect(driver, schedule, keys);
-        b.moe.on_route(nullptr);
+        const auto& [probes, routes] = run.schedules[si];
 
         // MoeInput::rows: one route per planned step, with its valid rows.
         std::vector<std::pair<std::int64_t, int>> want_steps;

@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -13,6 +14,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include <ttnn/device.hpp>
@@ -58,6 +60,29 @@ ttiom::dense::Step golden_step(const Golden& g, ttiom::dense::Mode, std::int64_t
 // A [1,1,rows,width] fp32 TILE DRAM tensor of `values` (row-major) on the device.
 ttnn::Tensor fp32_tile(std::vector<float> values, std::uint32_t rows, std::uint32_t width, ttnn::MeshDevice&);
 
+// The golden run at one layer that HC's (check_hc_golden) and FFN's (check_golden) golden checks share (in dense_blocks
+// at layer 0, ~4.5 s quiet at load 3-5, FFN's case pays it): PerLayer at `layer` on each schedule, golden attn.out,
+// ffn.x and ffn.out overriding, the probes of both parts and on_route watched at `layer`. A probe keeps the value read
+// before its point's override, so HC's ffn.x and FFN's ffn.out probes see what the block computed, and each part's
+// checked path reads the golden values its own run had: FFN's router golden ffn.x, HC's out golden ffn.out.
+struct GoldenRun {
+    // What on_route saw at the layer, by position: picks, weights and x_host's bf16 bits; and each step's rows.
+    struct Routes {
+        std::map<std::int64_t, std::vector<std::int32_t>> picks;
+        std::map<std::int64_t, std::vector<float>> weights;
+        std::map<std::int64_t, std::vector<std::uint16_t>> x;
+        std::vector<std::pair<std::int64_t, int>> steps;  // (start_pos, rows)
+    };
+    struct PerSchedule {
+        ProbeMap probes;
+        Routes routes;
+    };
+    std::vector<PerSchedule> schedules;  // in the order of golden_run's
+};
+// The run on (g, layer, schedules), kept for the next call with the same set, layer and schedules (one entry: the
+// parts' cases at a layer ask for it in turn). The first case that asks pays for it.
+const GoldenRun& golden_run(Blocks&, const Golden&, int layer, std::span<const Schedule>);
+
 // Prints the case's time on scope exit.
 class Timed {
 public:
@@ -73,18 +98,28 @@ private:
 
 // The trace contract (TRACE) of every merged block stage, which all run on the fixture's stack. Each run below
 // happens once per binary, in the first case that asks for it, and each part's named case CHECKs its result, so a
-// part adds its buffers here instead of running the same steps again.
+// part adds its buffers here instead of running the same steps again. In dense_blocks (quiet, load 3-5): the replay
+// run ~4.2 s (BLOCKS: smoke pays it), the allocation run ~2.8 s (FFN's case).
 
-// "<PART>: replay equals eager": expect_replay_equals_eager's runs over s2's 20-row Prefill from 0, 4 Decode steps
-// and a 16-row Score Window, with every part's own buffers in its extra, named "<part> <name>": "hc" the mixes and
-// pre_mix; "ffn" shared_out and each real layer's last host picks and weights. CHECKs that the role buffers, the
-// logits, the KV state and `part`'s extra are equal.
+// "<PART>: replay equals eager": expect_replay_equals_eager's runs (the untraced one under an empty EagerMode) over
+// s2's 20-row Prefill from 0, 4 Decode steps and a 16-row Score Window, with every part's own buffers in its extra,
+// named "<part> <name>": "hc" the mixes and pre_mix; "ffn" shared_out and each real layer's last host picks and
+// weights. CHECKs that the role buffers, the logits, the KV state and `part`'s extra are equal.
 void check_replay(Blocks&, std::string_view part);
 
-// "<PART>: no allocation": a decode step, a Score Window and s2's 200-row chunk, each run once as a warm-up. CHECKs
-// that DRAM and L1 total_allocated_bytes are equal around each, and that under ttnn::graph capture decode and the
-// Score Window allocate no buffer and the chunk's DRAM peak stays below transient_reserve_bytes. The run prints the
-// peaks.
+// What "BLOCKS: smoke" reads of check_replay's run: its steps, and per run (0: untraced, under an empty EagerMode;
+// 1: replayed) and step, the hook calls the step made and on_route's (layer, rows).
+struct ReplayRecord {
+    std::vector<ttiom::dense::Step> steps;
+    std::array<std::vector<std::vector<HookCall>>, 2> calls;
+    std::array<std::vector<std::vector<std::pair<int, int>>>, 2> routes;
+};
+const ReplayRecord& replay_record(Blocks&);
+
+// "<PART>: no allocation": a decode step, a Score Window and s2's 200-row chunk, each run once as a warm-up, then once
+// under ttnn::graph capture. CHECKs that DRAM and L1 total_allocated_bytes are equal around each captured run, and
+// that decode and the Score Window allocate no buffer and the chunk's DRAM peak stays below transient_reserve_bytes.
+// The run prints the peaks.
 void check_no_allocation(Blocks&);
 
 }  // namespace ttiom::test::dense

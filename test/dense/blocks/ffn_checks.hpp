@@ -17,12 +17,12 @@
 
 namespace ttiom::test::dense {
 
-// PerLayer at `layer` on each schedule, golden ffn.x overriding x and the golden routed output injected; per
-// Schedule::shape_at bucket of the positions from compare_from on: router.scores against a host double reference
-// (rel. L2 <= 1e-3), router.picks as sets modulo exact ties of the device's scores + bias (untied rows <= max(2, 1 %),
-// each gap <= 1e-3), router.weights matched by id on the rows whose sets agree (rel. L2 <= 1e-3), MoeInput::x_host
-// bitwise and MoeInput::rows, shared.out (rel. L2 <= 2e-2) and ffn.out (<= 1e-2). Prints each bucket's numbers, with
-// REF's `chain` beside the Chunk bucket's.
+// golden_run's PerLayer run at `layer` on each schedule (block_checks.hpp; shared with HC's check_hc_golden), golden
+// ffn.x overriding x and the golden routed output injected; per Schedule::shape_at bucket of the positions from
+// compare_from on: router.scores against a host double reference (rel. L2 <= 1e-3), router.picks as sets modulo exact
+// ties of the device's scores + bias (untied rows <= max(2, 1 %), each gap <= 1e-3), router.weights matched by id on
+// the rows whose sets agree (rel. L2 <= 1e-3), MoeInput::x_host bitwise and MoeInput::rows, shared.out (rel. L2 <=
+// 2e-2) and ffn.out (<= 1e-2). Prints each bucket's numbers, with REF's `chain` beside the Chunk bucket's.
 void check_golden(Blocks&, const Golden&, int layer, std::span<const Schedule>);
 
 // Each step (from s2's tokens) runs eagerly twice, with zero junk and with junk in the padding rows of

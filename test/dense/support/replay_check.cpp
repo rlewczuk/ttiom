@@ -14,6 +14,7 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "dense/buffers.hpp"
+#include "dense/eager_mode.hpp"
 #include "dense/kv_state.hpp"
 #include "dense/testing.hpp"
 
@@ -91,12 +92,16 @@ std::vector<Entries> run_all(
     ttiom::dense::LayerStack& stack,
     std::span<const ttiom::dense::Step> steps,
     const std::function<Snapshot()>& extra,
-    bool replay) {
+    bool replay,
+    const std::function<void(bool, std::size_t)>& after_step) {
     testing::set_replay(stack, replay);
     std::vector<Entries> out;
     out.reserve(steps.size());
     for (std::size_t i = 0; i < steps.size(); ++i) {
         stack.run(steps[i]);
+        if (after_step) {
+            after_step(replay, i);
+        }
         out.push_back(read_after(stack, steps, i, extra));
     }
     return out;
@@ -113,15 +118,22 @@ std::vector<std::byte> raw_bytes(const ttnn::Tensor& t) {
 std::vector<ReplayMismatch> replay_mismatches(
     ttiom::dense::LayerStack& stack,
     std::span<const ttiom::dense::Step> steps,
-    const std::function<Snapshot()>& extra) {
+    const std::function<Snapshot()>& extra,
+    ttiom::dense::EagerMode* untraced,
+    const std::function<void(bool, std::size_t)>& after_step) {
     REQUIRE(!steps.empty());
     REQUIRE(steps.front().start_pos == 0);
     std::vector<Entries> eager;
     std::vector<Entries> replayed;
     try {
-        eager = run_all(stack, steps, extra, false);
-        replayed = run_all(stack, steps, extra, true);
+        if (untraced != nullptr) {
+            testing::set_eager(stack, untraced);
+        }
+        eager = run_all(stack, steps, extra, false, after_step);
+        testing::set_eager(stack, nullptr);
+        replayed = run_all(stack, steps, extra, true, after_step);
     } catch (...) {
+        testing::set_eager(stack, nullptr);
         testing::set_replay(stack, true);
         throw;
     }

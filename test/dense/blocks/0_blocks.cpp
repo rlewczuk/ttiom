@@ -27,24 +27,16 @@
 #include "dense/eager_mode.hpp"
 #include "dense/testing.hpp"
 #include "dense/weights.hpp"
+#include "block_checks.hpp"
 #include "fixture.hpp"
 
 using namespace ttiom::test::dense;
 using ttiom::dense::EagerMode;
-using ttiom::dense::Logits;
 using ttiom::dense::Mode;
 using ttiom::dense::Step;
 namespace testing = ttiom::dense::testing;
 
 namespace {
-
-Step golden_step(const Golden& g, Mode mode, std::int64_t start, std::int64_t rows) {
-    return Step{
-        .mode = mode,
-        .tokens = std::span(g.tokens()).subspan(static_cast<std::size_t>(start), static_cast<std::size_t>(rows)),
-        .start_pos = start,
-        .logits = Logits::None};
-}
 
 // The (layer, rows) of every MoeInput on_route sees.
 struct Routes {
@@ -147,34 +139,26 @@ TEST_CASE("BLOCKS: configure_blocks after the open throws") {
     CHECK_THROWS_AS(configure_blocks(BlocksConfig{}), std::logic_error);
 }
 
+// The six steps run twice, untraced under an empty EagerMode and replayed: the replay check's run, shared with every
+// part's "replay equals eager" (block_checks.hpp), which this case pays for (~4.2 s quiet, load 3-5).
 TEST_CASE("BLOCKS: smoke") {
     BlocksCase c;
-    c->ref_moe.use(c->s2);
+    const ReplayRecord& run = replay_record(*c);
+    c->ref_moe.use(c->s2);  // the guard's and the last steps' set
     c->ref_engram.use(c->s2);
     const Golden& g = c->s2;
-    const std::vector<Step> steps{
-        golden_step(g, Mode::Prefill, 0, 20),
-        golden_step(g, Mode::Decode, 20, 1),
-        golden_step(g, Mode::Decode, 21, 1),
-        golden_step(g, Mode::Decode, 22, 1),
-        golden_step(g, Mode::Decode, 23, 1),
-        golden_step(g, Mode::Score, 24, 16)};
-    Routes routes;
-    routes.watch(c->moe);
-    EagerMode empty;
     for (const bool eager : {false, true}) {
         CAPTURE(eager);
-        testing::set_eager(c->stack, eager ? &empty : nullptr);
-        for (const Step& step : steps) {
+        const std::size_t pass = eager ? 0 : 1;
+        for (std::size_t i = 0; i < run.steps.size(); ++i) {
+            const Step& step = run.steps[i];
             CAPTURE(step.start_pos);
-            c->log.calls.clear();
-            routes.seen.clear();
-            c->stack.run(step);
-            expect_calls(c->log.calls, expected_calls(step, 32, true, eager));
-            CHECK(routes.seen == every_layer(static_cast<int>(step.tokens.size())));
+            expect_calls(run.calls[pass].at(i), expected_calls(step, 32, true, eager));
+            CHECK(run.routes[pass].at(i) == every_layer(static_cast<int>(step.tokens.size())));
         }
     }
 
+    Routes routes;
     // The guard: every piece of state it restores changed inside one, then checked after it.
     EagerMode mode;
     {

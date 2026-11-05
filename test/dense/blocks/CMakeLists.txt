@@ -75,10 +75,6 @@ target_link_libraries(test_dense_blocks
 
 # Exits 77 before any case while $TTIOM_MODEL_DIR holds no manifest.json. BLOCKS: open is the entry's one open
 # (~3.5 s quiet, up to ~7.5 s under disk contention; its reason is at the case), shared by every part's cases.
-# Recorded exception (docs/TESTING_MANUAL.md § Test duration): 35.9 s at load 0.5-1.2 (36.4 s at load 11-19), x 2 =
-# 71.8 s over DENSE's 60 s; HC's composite stages (~190 TTNN ops per real layer) run in every case's steps, already
-# with the one-op Sinkhorn split, post's slices hoisted and one replay and allocation run for all parts
-# (block_checks.hpp); fused HC kernels are PERF's (002-ENGINE/DENSE/HC; faster: 002-ENGINE/DENSE/BLOCKS-ENTRY-SLOW).
 ttiom_add_test(NAME dense_blocks COMMAND test_dense_blocks LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 
 # ttiom_dense_full_test(<part> <sources>...): a part's opt-in breadth (test/dense/blocks/<part>_full.cpp). Adds

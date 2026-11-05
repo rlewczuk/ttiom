@@ -4,21 +4,25 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <format>
 #include <iostream>
 #include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include "alloc_check.hpp"
+#include "dense/eager_mode.hpp"
 #include "dense/testing.hpp"
 #include "replay_check.hpp"
 
 namespace ttiom::test::dense {
 
 namespace testing = ttiom::dense::testing;
+using ttiom::dense::EagerMode;
 using ttiom::dense::Mode;
 using ttiom::dense::Step;
 
@@ -80,6 +84,93 @@ ttnn::Tensor fp32_tile(std::vector<float> values, std::uint32_t rows, std::uint3
     return ttnn::Tensor::from_vector(std::move(values), spec, &device);
 }
 
+namespace {
+
+void watch(GoldenRun::Routes& routes, PaddingMoeHook& moe, int layer) {
+    moe.on_route([&routes, layer](const ttiom::dense::MoeInput& in) {
+        if (in.layer != layer) {
+            return;
+        }
+        routes.steps.emplace_back(in.step.start_pos, in.rows);
+        const auto xs = in.x_host();
+        REQUIRE(in.picks.size() == static_cast<std::size_t>(in.rows) * in.k);
+        REQUIRE(in.weights.size() == in.picks.size());
+        REQUIRE(xs.size() == static_cast<std::size_t>(in.rows) * kDim);
+        for (int r = 0; r < in.rows; ++r) {
+            const std::int64_t p = in.step.start_pos + r;
+            const auto at = static_cast<std::ptrdiff_t>(r) * in.k;
+            routes.picks[p].assign(in.picks.begin() + at, in.picks.begin() + at + in.k);
+            routes.weights[p].assign(in.weights.begin() + at, in.weights.begin() + at + in.k);
+            std::vector<std::uint16_t>& row = routes.x[p];
+            row.resize(kDim);
+            std::memcpy(row.data(), xs.data() + (static_cast<std::size_t>(r) * kDim), kDim * sizeof(std::uint16_t));
+        }
+    });
+}
+
+bool same_schedules(std::span<const Schedule> a, std::span<const Schedule> b) {
+    const auto same_segment = [](const Segment& x, const Segment& y) {
+        return x.shape == y.shape && x.begin == y.begin && x.end == y.end;
+    };
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [&](const Schedule& x, const Schedule& y) {
+        return x.compare_from == y.compare_from &&
+               std::equal(x.segments.begin(), x.segments.end(), y.segments.begin(), y.segments.end(), same_segment);
+    });
+}
+
+// HC's probes (hc_checks.cpp's kPoints, out and in) and FFN's (ffn_checks.cpp's), and the points both override.
+constexpr std::array<const char*, 14> kGoldenProbes{
+    "attn.mix.pre",
+    "attn.mix.post",
+    "attn.mix.comb",
+    "attn.x",
+    "attn.stream",
+    "ffn.mix.pre",
+    "ffn.mix.post",
+    "ffn.mix.comb",
+    "ffn.x",
+    "out",
+    "in",
+    "router.scores",
+    "shared.out",
+    "ffn.out"};
+constexpr std::array<const char*, 3> kGoldenOverrides{"attn.out", "ffn.x", "ffn.out"};
+
+}  // namespace
+
+const GoldenRun& golden_run(Blocks& b, const Golden& g, int layer, std::span<const Schedule> schedules) {
+    struct Memo {
+        std::string set;
+        int layer = -1;
+        std::vector<Schedule> schedules;
+        GoldenRun run;
+    };
+    static std::optional<Memo> memo;
+    if (memo && memo->set == g.set() && memo->layer == layer && same_schedules(memo->schedules, schedules)) {
+        return memo->run;
+    }
+    memo.reset();  // the old run's probes are freed before the new one's are read
+    std::vector<ProbeKey> keys;
+    keys.reserve(kGoldenProbes.size());
+    for (const char* point : kGoldenProbes) {
+        keys.push_back({layer, point});
+    }
+    GoldenRun run;
+    for (const Schedule& schedule : schedules) {
+        GoldenRun::PerSchedule& out = run.schedules.emplace_back();
+        watch(out.routes, b.moe, layer);
+        PerLayer driver(b.stack, b.ref_moe, b.ref_engram, g, layer);
+        for (const char* point : kGoldenOverrides) {
+            driver.also_override(point);
+        }
+        out.probes = collect(driver, schedule, keys);
+        b.moe.on_route(nullptr);
+    }
+    memo =
+        Memo{.set = g.set(), .layer = layer, .schedules = {schedules.begin(), schedules.end()}, .run = std::move(run)};
+    return memo->run;
+}
+
 Timed::Timed(const char* what) : what_(what), start_(std::chrono::steady_clock::now()) {}
 
 Timed::~Timed() {
@@ -96,41 +187,70 @@ std::vector<std::byte> bytes_of(const std::vector<T>& v) {
     return out;
 }
 
-std::vector<ReplayMismatch> replay_run(Blocks& b) {
+struct ReplayRun {
+    std::vector<ReplayMismatch> mismatches;
+    ReplayRecord record;
+};
+
+ReplayRun replay_run(Blocks& b) {
     b.ref_moe.use(b.s2);
     b.ref_engram.use(b.s2);
     const Golden& g = b.s2;
-    const std::vector<Step> steps{
+    ReplayRun out;
+    ReplayRecord& rec = out.record;
+    rec.steps = {
         golden_step(g, Mode::Prefill, 0, 20),
         golden_step(g, Mode::Decode, 20, 1),
         golden_step(g, Mode::Decode, 21, 1),
         golden_step(g, Mode::Decode, 22, 1),
         golden_step(g, Mode::Decode, 23, 1),
         golden_step(g, Mode::Score, 24, 16)};
-    // FFN: the host picks and weights of each real layer's last route.
+    // FFN: the host picks and weights of each real layer's last route; smoke: every route's (layer, rows).
     std::map<int, std::pair<std::vector<std::int32_t>, std::vector<float>>> routes;
+    std::vector<std::pair<int, int>> seen;
     b.moe.on_route([&](const ttiom::dense::MoeInput& in) {
         auto& [picks, weights] = routes[in.layer];
         picks.assign(in.picks.begin(), in.picks.end());
         weights.assign(in.weights.begin(), in.weights.end());
+        seen.emplace_back(in.layer, in.rows);
     });
-    std::vector<ReplayMismatch> out = replay_mismatches(b.stack, steps, [&] {
-        ttiom::dense::Buffers& buffers = testing::buffers(b.stack, 32);
-        Snapshot snap;
-        for (const char* name :
-             {"attn_mix_pre", "attn_mix_post", "attn_mix_comb", "ffn_mix_post", "ffn_mix_comb", "pre_mix"}) {
-            snap.emplace_back(std::string("hc ") + name, raw_bytes(buffers.get(name)));
-        }
-        snap.emplace_back("ffn shared_out", raw_bytes(buffers.get("shared_out")));
-        for (const int L : b.layers) {
-            const auto& [picks, weights] = routes.at(L);
-            snap.emplace_back("ffn picks " + std::to_string(L), bytes_of(picks));
-            snap.emplace_back("ffn weights " + std::to_string(L), bytes_of(weights));
-        }
-        return snap;
-    });
+    b.log.calls.clear();
+    const auto after_step = [&](bool replay, std::size_t) {
+        const std::size_t run = replay ? 1 : 0;
+        rec.calls[run].push_back(std::exchange(b.log.calls, {}));
+        rec.routes[run].push_back(std::exchange(seen, {}));
+    };
+    EagerMode empty;  // reads and writes nothing: the untraced run takes the eager path (BLOCKS-ENTRY's smoke)
+    out.mismatches = replay_mismatches(
+        b.stack,
+        rec.steps,
+        [&] {
+            ttiom::dense::Buffers& buffers = testing::buffers(b.stack, 32);
+            Snapshot snap;
+            for (const char* name :
+                 {"attn_mix_pre", "attn_mix_post", "attn_mix_comb", "ffn_mix_post", "ffn_mix_comb", "pre_mix"}) {
+                snap.emplace_back(std::string("hc ") + name, raw_bytes(buffers.get(name)));
+            }
+            snap.emplace_back("ffn shared_out", raw_bytes(buffers.get("shared_out")));
+            for (const int L : b.layers) {
+                const auto& [picks, weights] = routes.at(L);
+                snap.emplace_back("ffn picks " + std::to_string(L), bytes_of(picks));
+                snap.emplace_back("ffn weights " + std::to_string(L), bytes_of(weights));
+            }
+            return snap;
+        },
+        &empty,
+        after_step);
     b.moe.on_route(nullptr);
     return out;
+}
+
+const ReplayRun& replay_once(Blocks& b) {
+    static std::optional<ReplayRun> run;
+    if (!run) {
+        run = replay_run(b);
+    }
+    return *run;
 }
 
 struct AllocStep {
@@ -150,14 +270,13 @@ std::vector<AllocStep> no_allocation_run(Blocks& b) {
     for (const Step& step : steps) {  // warm-up of each kind
         b.stack.run(step);
     }
+    // One measured run per kind: the totals around the graph capture (whose ops run for real).
     std::vector<AllocStep> out;
     for (std::size_t i = 0; i < steps.size(); ++i) {
-        const auto [before, after] = allocation_around(device, [&] { b.stack.run(steps[i]); }, names[i]);
-        out.push_back({.name = names[i], .before = before, .after = after, .peak = {}});
-    }
-    for (std::size_t i = 0; i < steps.size(); ++i) {
-        AllocStep& s = out[i];
-        s.peak = graph_peak(device, [&] { b.stack.run(steps[i]); });
+        GraphPeak peak{};
+        const auto [before, after] =
+            allocation_around(device, [&] { peak = graph_peak(device, [&] { b.stack.run(steps[i]); }); }, names[i]);
+        AllocStep& s = out.emplace_back(AllocStep{.name = names[i], .before = before, .after = after, .peak = peak});
         std::clog << "graph peak, " << s.name << ": " << s.peak.buffer_allocations << " buffer allocations, dram peak "
                   << s.peak.dram_peak_bytes << " B, dram allocated " << s.peak.dram_allocated_bytes << " B, l1 peak "
                   << s.peak.l1_peak_bytes << " B\n";
@@ -167,13 +286,11 @@ std::vector<AllocStep> no_allocation_run(Blocks& b) {
 
 }  // namespace
 
+const ReplayRecord& replay_record(Blocks& b) { return replay_once(b).record; }
+
 void check_replay(Blocks& b, std::string_view part) {
-    static std::optional<std::vector<ReplayMismatch>> run;
-    if (!run) {
-        run = replay_run(b);
-    }
     const std::string own = std::format("extra {} ", part);
-    for (const ReplayMismatch& m : *run) {
+    for (const ReplayMismatch& m : replay_once(b).mismatches) {
         if (m.name.starts_with("extra ") && !m.name.starts_with(own)) {
             continue;  // another part's buffer: its own case reports it
         }

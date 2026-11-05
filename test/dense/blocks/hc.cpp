@@ -185,8 +185,9 @@ void check_pre_post(const Golden& g, ttnn::MeshDevice& device) {
 
 }  // namespace
 
-// The golden cases take ~3.5-4.2 s quiet (load 1.1), up to 6.4 s at load 14-21: the time of HC's composite stages in
-// each step (002-ENGINE/DENSE/BLOCKS-ENTRY-SLOW).
+// The golden cases read golden_run (block_checks.hpp), shared with FFN's: at 0 FFN's case pays for it (HC's ~0.3 s),
+// at 1 HC's ~4.4 s quiet (load 3-5): the time of HC's composite stages in each step
+// (002-ENGINE/DENSE/BLOCKS-ENTRY-SLOW).
 TEST_SUITE("hc") {
     TEST_CASE("HC: golden s2 at 0") {
         BlocksCase c;
@@ -206,8 +207,8 @@ TEST_SUITE("hc") {
         check_hc_lag(*c, from);
     }
 
-    // Replay and allocation: one run each, shared with FFN's cases of the same name (block_checks.hpp); whichever
-    // case runs first pays for it (~3.5-4.2 s quiet).
+    // Replay and allocation: one run each, shared with FFN's cases of the same name and the replay run with BLOCKS:
+    // smoke (block_checks.hpp); the first case that asks pays for it (~4.2 s and ~2.8 s quiet).
     TEST_CASE("HC: replay equals eager") {
         BlocksCase c;
         check_replay(*c, "hc");

@@ -6,6 +6,7 @@ Expected values come from gguf-py's reader, docs/formats.md § Manifest and VERI
 import _multiprocessing
 import contextlib
 import errno
+import functools
 import json
 import multiprocessing.forkserver
 import multiprocessing.synchronize
@@ -172,16 +173,41 @@ def _reaper(
     return result
 
 
+def _load1(path: Path = Path("/proc/loadavg")) -> float | None:
+    """The 1-minute load average, or None when it cannot be read."""
+    try:
+        return float(path.read_text().split()[0])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+@functools.cache
+def _physical_cores() -> int | None:
+    """The distinct (Core, Socket) pairs, as docs/TESTING_MANUAL.md § Test duration counts them, or None."""
+    try:
+        out = subprocess.run(["lscpu", "-p=Core,Socket"], capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return len({line for line in out.splitlines() if line and not line.startswith("#")}) or None
+
+
+def _quiet(load: float | None, cores: int | None) -> bool:
+    """A quiet machine (docs/TESTING_MANUAL.md § Test duration); unknown counts as quiet, so a bound is asserted."""
+    return load is None or cores is None or load < cores
+
+
 # One full build at the floor of the mini shape (SHAPE): ~37 MiB, on a line of its own (fixture_writes), shared by 15
 # tests.
 @pytest.fixture(scope="module")
 def reference_build(sources, tmp_path_factory, fixture_writes, request):
     """Starts the reference build: ttiom-convert build --jobs 2 in its own process. Returns a function that waits for
-    it and returns (model, its CompletedProcess, seconds), so a test can run while it builds. Its bytes go to this
-    fixture's line, not to the tests it runs beside."""
+    it and returns (model, its CompletedProcess, seconds, load), so a test can run while it builds; load is the larger
+    1-minute load of the fork and the first wait (None when unreadable). Its bytes go to this fixture's line, not to
+    the tests it runs beside."""
     root = tmp_path_factory.mktemp("build-reference")
     model = root / "model"
     argv = _build_argv(sources, model, "--jobs", "2")
+    load = _load1()
     start = time.monotonic()
     pid = _fork_cli(sources, argv, out=root)
     fixture_writes.measured(pid, root)
@@ -189,13 +215,15 @@ def reference_build(sources, tmp_path_factory, fixture_writes, request):
     multiprocessing.forkserver.ensure_running()  # the in-process builds' server starts during the reference build
     done = []
 
-    def wait() -> tuple[Path, subprocess.CompletedProcess, float]:
+    def wait() -> tuple[Path, subprocess.CompletedProcess, float, float | None]:
         if not done:
             if (exit := reaped(max(0.0, start + 120 - time.monotonic()))) is None:
                 pytest.fail("the reference build ran over 120 s")
             code, seconds = exit
             out, err = (root / "stdout").read_text(), (root / "stderr").read_text()
-            done.append((model, subprocess.CompletedProcess(argv, code, out, err), seconds))
+            loads = [x for x in (load, _load1()) if x is not None]
+            run = subprocess.CompletedProcess(argv, code, out, err)
+            done.append((model, run, seconds, max(loads, default=None)))
         return done[0]
 
     try:
@@ -217,7 +245,7 @@ def cli_run(reference_build):
 @pytest.fixture(scope="module")
 def reference(cli_run):
     """The reference Model Directory."""
-    model, run, _ = cli_run
+    model, run, _, _ = cli_run
     assert run.returncode == 0, run.stderr
     return model
 
@@ -656,10 +684,25 @@ def test_a_complete_directory_is_up_to_date_and_untouched(sources, copy_of):
 # --- the CLI, progress and summary
 
 
+# The 10 s bound counts only on a quiet machine (docs/TESTING_MANUAL.md § Test duration): the build takes 3.0-4.4 s
+# quiet but 26.6 s at load ~28-30, when the other builds here are 10-20x slower too. Under load the fixture's 120 s
+# ceiling still catches a hung build (002-ENGINE/CONVERT-CLI-BUILD-10S-UNDER-LOAD).
 def test_the_cli_build_exits_0_within_10_s(cli_run):
-    model, run, seconds = cli_run
+    _, run, seconds, load = cli_run
     assert run.returncode == 0, run.stderr
-    assert seconds < 10
+    if _quiet(load, _physical_cores()):
+        assert seconds < 10, f"{seconds:.1f} s at load {load}"
+
+
+def test_the_build_time_bound_applies_only_under_the_core_count_load(tmp_path):
+    assert all(_quiet(load, cores) for load, cores in [(2.0, 16), (15.99, 16), (None, 16), (30.0, None)])
+    assert not _quiet(16.0, 16) and not _quiet(30.5, 16)
+    (loadavg := tmp_path / "loadavg").write_text("28.41 30.02 25.00 3/900 123\n")
+    assert _load1(loadavg) == 28.41
+    loadavg.write_text("busy\n")
+    assert _load1(loadavg) is None and _load1(tmp_path / "missing") is None
+    cores = _physical_cores()
+    assert isinstance(cores, int) and cores > 0
 
 
 def _summary(stdout: str) -> dict[str, str]:
@@ -667,7 +710,7 @@ def _summary(stdout: str) -> dict[str, str]:
 
 
 def test_progress_goes_to_stderr_and_the_summary_to_stdout(cli_run, mini_plan_):
-    _, run, _ = cli_run
+    _, run, _, _ = cli_run
     progress = [line for line in run.stderr.splitlines() if line.startswith("ttiom-convert: ")]
     phases = [line.split(": ")[1] for line in progress]
     assert phases[:2] == ["plan", "state"] and phases[-1] == "check"

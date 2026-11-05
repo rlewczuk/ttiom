@@ -357,6 +357,7 @@ void Runtime::run(const Step& step) {
     Shape& s = shape(R);
     const int rows = static_cast<int>(step.tokens.size());
     s.env.rows = rows;
+    ++s.env.step;
     s.env.points = sink;
     last_shape = nullptr;
     if (sink != nullptr) {

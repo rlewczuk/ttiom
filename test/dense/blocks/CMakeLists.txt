@@ -59,7 +59,9 @@ add_executable(test_dense_blocks
         ffn.cpp
         ffn_checks.cpp
         ffn_checks.hpp
-        # head.cpp      (HEAD)
+        head.cpp
+        head_checks.cpp
+        head_checks.hpp
 )
 
 target_include_directories(test_dense_blocks
@@ -96,3 +98,6 @@ ttiom_dense_full_test(ffn ffn_full.cpp ffn_checks.cpp ffn_checks.hpp)
 
 # HC's breadth: the Sinkhorn kernel set, golden s2 and c1 at layers 0, 1, 20 and 39, the lag pairs up to 38→39.
 ttiom_dense_full_test(hc hc_full.cpp hc_checks.cpp hc_checks.hpp)
+
+# HEAD's breadth: golden s2 and c1 in every dense-fast schedule, and the seed repeat on c1 (~1 minute).
+ttiom_dense_full_test(head head_full.cpp head_checks.cpp head_checks.hpp)

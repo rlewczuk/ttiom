@@ -205,6 +205,9 @@ ReplayRun replay_run(Blocks& b) {
         golden_step(g, Mode::Decode, 22, 1),
         golden_step(g, Mode::Decode, 23, 1),
         golden_step(g, Mode::Score, 24, 16)};
+    for (Step& step : rec.steps) {
+        step.logits = ttiom::dense::Logits::All;  // HEAD: logits() of every step compared too
+    }
     // FFN: the host picks and weights of each real layer's last route; smoke: every route's (layer, rows).
     std::map<int, std::pair<std::vector<std::int32_t>, std::vector<float>>> routes;
     std::vector<std::pair<int, int>> seen;
@@ -232,6 +235,9 @@ ReplayRun replay_run(Blocks& b) {
                 snap.emplace_back(std::string("hc ") + name, raw_bytes(buffers.get(name)));
             }
             snap.emplace_back("ffn shared_out", raw_bytes(buffers.get("shared_out")));
+            for (const char* name : {"logits_rm", "argmax_out"}) {
+                snap.emplace_back(std::string("head ") + name, raw_bytes(buffers.get(name)));
+            }
             for (const int L : b.layers) {
                 const auto& [picks, weights] = routes.at(L);
                 snap.emplace_back("ffn picks " + std::to_string(L), bytes_of(picks));
@@ -263,19 +269,29 @@ std::vector<AllocStep> no_allocation_run(Blocks& b) {
     b.ref_moe.use(b.s2);
     b.ref_engram.use(b.s2);
     const Golden& g = b.s2;
-    const std::array<Step, 3> steps{
+    std::array<Step, 3> steps{
         golden_step(g, Mode::Decode, 0, 1), golden_step(g, Mode::Score, 1, 16), golden_step(g, Mode::Prefill, 0, 200)};
+    steps[0].logits = ttiom::dense::Logits::Last;
+    steps[1].logits = ttiom::dense::Logits::All;
+    steps[2].logits = ttiom::dense::Logits::Last;
     const std::array<const char*, 3> names{"decode", "score window", "200-row chunk"};
     ttnn::MeshDevice& device = b.stack.device();
-    for (const Step& step : steps) {  // warm-up of each kind
+    // HEAD: each run reads the logits and samples both ways (host buffers only).
+    const auto run = [&](const Step& step) {
         b.stack.run(step);
+        b.stack.logits();
+        b.stack.sample({.temperature = 0.0f});
+        b.stack.sample({.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1});
+    };
+    for (const Step& step : steps) {  // warm-up of each kind
+        run(step);
     }
     // One measured run per kind: the totals around the graph capture (whose ops run for real).
     std::vector<AllocStep> out;
     for (std::size_t i = 0; i < steps.size(); ++i) {
         GraphPeak peak{};
         const auto [before, after] =
-            allocation_around(device, [&] { peak = graph_peak(device, [&] { b.stack.run(steps[i]); }); }, names[i]);
+            allocation_around(device, [&] { peak = graph_peak(device, [&] { run(steps[i]); }); }, names[i]);
         AllocStep& s = out.emplace_back(AllocStep{.name = names[i], .before = before, .after = after, .peak = peak});
         std::clog << "graph peak, " << s.name << ": " << s.peak.buffer_allocations << " buffer allocations, dram peak "
                   << s.peak.dram_peak_bytes << " B, dram allocated " << s.peak.dram_allocated_bytes << " B, l1 peak "

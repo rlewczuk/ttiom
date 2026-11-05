@@ -102,9 +102,10 @@ private:
 // run ~4.2 s (BLOCKS: smoke pays it), the allocation run ~2.8 s (FFN's case).
 
 // "<PART>: replay equals eager": expect_replay_equals_eager's runs (the untraced one under an empty EagerMode) over
-// s2's 20-row Prefill from 0, 4 Decode steps and a 16-row Score Window, with every part's own buffers in its extra,
-// named "<part> <name>": "hc" the mixes and pre_mix; "ffn" shared_out and each real layer's last host picks and
-// weights. CHECKs that the role buffers, the logits, the KV state and `part`'s extra are equal.
+// s2's 20-row Prefill from 0, 4 Decode steps and a 16-row Score Window, all with Logits::All, with every part's own
+// buffers in its extra, named "<part> <name>": "hc" the mixes and pre_mix; "ffn" shared_out and each real layer's last
+// host picks and weights; "head" logits_rm and argmax_out. CHECKs that the role buffers, the logits, the KV state and
+// `part`'s extra are equal.
 void check_replay(Blocks&, std::string_view part);
 
 // What "BLOCKS: smoke" reads of check_replay's run: its steps, and per run (0: untraced, under an empty EagerMode;
@@ -116,10 +117,11 @@ struct ReplayRecord {
 };
 const ReplayRecord& replay_record(Blocks&);
 
-// "<PART>: no allocation": a decode step, a Score Window and s2's 200-row chunk, each run once as a warm-up, then once
-// under ttnn::graph capture. CHECKs that DRAM and L1 total_allocated_bytes are equal around each captured run, and
-// that decode and the Score Window allocate no buffer and the chunk's DRAM peak stays below transient_reserve_bytes.
-// The run prints the peaks.
+// "<PART>: no allocation": a decode step (Logits::Last), a Score Window (All) and s2's 200-row chunk (Last), each run
+// once as a warm-up, then once under ttnn::graph capture, every run followed by logits() and sample() greedy and with
+// settings. CHECKs that DRAM and L1 total_allocated_bytes are equal around each captured run, and that decode and the
+// Score Window allocate no buffer and the chunk's DRAM peak stays below transient_reserve_bytes. The run prints the
+// peaks.
 void check_no_allocation(Blocks&);
 
 }  // namespace ttiom::test::dense

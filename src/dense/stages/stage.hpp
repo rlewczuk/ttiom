@@ -44,6 +44,7 @@ struct StageEnv {
     int R;
     const StageChoice& real;      // a real factory builds per-layer data for these layers only
     int rows = 0;                 // the current step's valid rows
+    std::uint64_t step = 0;       // Runtime::run's count of this shape's steps; traced replays skip Stage::run
     PointSink* points = nullptr;  // null in normal runs
 
     void point(std::string_view name, int layer, ttnn::Tensor& t, const PointMap* map = nullptr) const {

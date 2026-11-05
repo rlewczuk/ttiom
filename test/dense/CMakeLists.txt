@@ -140,6 +140,26 @@ target_link_libraries(test_dense_hc_host
 
 ttiom_add_test(NAME dense_hc_host COMMAND test_dense_hc_host LABEL host)
 
+# HEAD: host sampling, on small logits and on s2's golden logits (chi-square over 10,000 draws per setting, on
+# threads).
+add_executable(test_dense_head_sampling_host
+        test_dense_head_sampling_host.cpp
+)
+
+target_include_directories(test_dense_head_sampling_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_head_sampling_host
+    PRIVATE
+        libttiom
+        ttiom_dense_testkit
+        ttiom_test_main
+)
+
+ttiom_add_test(NAME dense_head_sampling_host COMMAND test_dense_head_sampling_host LABEL host NEEDS TTIOM_DATA_DIR)
+
 # The device half on the real Model Directory; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
 add_executable(test_dense_runtime
         test_dense_runtime.cpp

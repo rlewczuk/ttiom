@@ -52,6 +52,8 @@ add_library(libttiom STATIC
         src/dense/model_args.hpp
         src/dense/routing.cpp
         src/dense/routing.hpp
+        src/dense/sampling.cpp
+        src/dense/sampling.hpp
         src/dense/step_tables.cpp
         src/dense/step_tables.hpp
         src/dense/weights.cpp

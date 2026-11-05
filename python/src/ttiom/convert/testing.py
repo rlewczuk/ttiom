@@ -41,12 +41,15 @@ class MiniShape:
     intermediate: int = 256
     engram_layers: tuple[int, ...] = (0, 1)
     engram_vocab_size: int = 64
+    hc_mult: int = 4  # the residual copies; sets the rows of each Engram wkv, hidden * (hc_mult + 1)
 
     def __post_init__(self):
         if self.layers < 4:
             raise ValueError(f"MiniShape: {self.layers} layers, at least 4 needed for every layer role")
         if self.experts < 1:
             raise ValueError(f"MiniShape: {self.experts} experts")
+        if self.hc_mult < 1:
+            raise ValueError(f"MiniShape: hc_mult {self.hc_mult}")
         for name in ("hidden", "intermediate"):
             value = getattr(self, name)
             if value <= 0 or value % IQ_BLOCK:
@@ -142,7 +145,7 @@ def mini_args(shape: MiniShape = DEFAULT_SHAPE) -> ModelArgs:
         index_source_layers=(1, 2, 3),
         index_n_heads=4,
         index_head_dim=32,
-        hc_mult=4,
+        hc_mult=shape.hc_mult,
         engram_layer_ids=shape.engram_layers,
         engram_num_embeddings=shape.engram_rows,
         engram_max_ngram_size=ENGRAM_MAX_NGRAM_SIZE,

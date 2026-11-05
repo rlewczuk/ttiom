@@ -15,6 +15,8 @@ import torch
 from safetensors import safe_open
 
 from ttiom.convert import testing
+from ttiom.convert.plan import make_plan
+from ttiom.convert.sources import Checkpoint, Ista
 from ttiom.convert.testing import MiniShape, mini_args
 from ttiom.ref import tokenizer
 from ttiom.ref.engram import EngramLayout, build_compressed_token_map
@@ -46,6 +48,7 @@ def test_mini_shape_defaults_and_engram_rows():
         {"engram_layers": (1, 1)},
         {"engram_layers": (0, 4)},
         {"engram_layers": (0,)},
+        {"hc_mult": 0},
     ],
 )
 def test_mini_shape_rejects(change):
@@ -88,6 +91,26 @@ def test_mini_args_fields():
         "engram_vocab_size": 64,
     }
     assert {k: fields[k] for k in expected} == expected
+
+
+HC1 = MiniShape(experts=1, hidden=256, hc_mult=1)  # the smallest sources at hc_mult 1, ~12 MiB
+
+
+def test_hc_mult_1_gives_sources_the_plan_accepts(cached_dir, tmp_path):
+    def write(out):
+        testing.write_mini_checkpoint(out / "checkpoint", HC1)
+        testing.write_mini_ista(out / "ista", out / "checkpoint")
+
+    sources = cached_dir("mini_sources_hc1", write)
+    assert mini_args(HC1).hc_mult == 1
+    with safe_open(sources / "checkpoint" / _shard_of(sources / "checkpoint", "layers.0.hc_attn_fn"), "pt") as f:
+        assert f.get_slice("layers.0.hc_attn_fn").get_shape() == [3, 256]  # (2 + hc) * hc, hc * dim
+    with safe_open(sources / "checkpoint" / _shard_of(sources / "checkpoint", "layers.0.engram.wkv.weight"), "pt") as f:
+        # dim * (hc + 1), (max_ngram - 1) * engram heads * engram head dim
+        assert f.get_slice("layers.0.engram.wkv.weight").get_shape() == [512, 6144]
+    profile = testing.write_mini_profile(tmp_path / "usage-profile", HC1)
+    plan = make_plan(Checkpoint(sources / "checkpoint"), Ista(sources / "ista"), profile)
+    assert plan.shape == testing.model_shape(HC1)
 
 
 def test_tokenizer_facts(mini_checkpoint):

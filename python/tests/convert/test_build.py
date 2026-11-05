@@ -34,10 +34,11 @@ from ttiom.convert.testing import LINKED, restore_blocks
 from ttiom.ref import usage_profile
 
 SHARDS = [verify.shard_name(i) for i in range(4)]
-# The narrowest mini shape (hidden is a multiple of IQ_BLOCK) with two experts, so both BFP formats are planned: a build
-# writes ~55 MiB, the Pack's D of 16 MiB and the two Engram wkv tensors (15 MiB each) most of it; ~101 MiB at
-# DEFAULT_SHAPE (docs/TESTING_MANUAL.md § Test disk writes).
-SHAPE = testing.MiniShape(experts=2, hidden=256)
+# The narrowest mini shape (hidden is a multiple of IQ_BLOCK) with two experts, so both BFP formats are planned, and
+# hc_mult 1, the fewest rows of the two Engram wkv tensors (hidden * (hc_mult + 1)): a build writes ~37 MiB, the Pack's
+# D of 16 MiB and the two wkv tensors (6 MiB each) most of it; ~101 MiB at DEFAULT_SHAPE (docs/TESTING_MANUAL.md § Test
+# disk writes).
+SHAPE = testing.MiniShape(experts=2, hidden=256, hc_mult=1)
 FILES = [PACK_FILE, ENGRAM_FILE, *SHARDS, PROFILE_FILE]
 MANIFEST = "manifest.json"
 
@@ -68,7 +69,7 @@ def _write_sources(root: Path) -> None:
 @pytest.fixture(scope="module")
 def sources(cached_dir):
     """The mini sources with their mini profile: root/checkpoint, root/ista, root/profile/usage-profile.shipped. Read
-    only: written once per machine (cached_dir, ~22 MiB), not once per run."""
+    only: written once per machine (cached_dir, ~12 MiB), not once per run."""
     return cached_dir("build-sources", _write_sources, extra=repr(SHAPE))
 
 
@@ -171,7 +172,7 @@ def _reaper(
     return result
 
 
-# One full build at the floor of the mini shape (SHAPE): ~55 MiB, on a line of its own (fixture_writes), shared by 15
+# One full build at the floor of the mini shape (SHAPE): ~37 MiB, on a line of its own (fixture_writes), shared by 15
 # tests.
 @pytest.fixture(scope="module")
 def reference_build(sources, tmp_path_factory, fixture_writes, request):
@@ -321,7 +322,7 @@ def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float, semap
         semaphores += _unlink_semaphores(pid)
 
 
-# ~55 MiB: one full build at the floor of SHAPE, which the killed runs start and the rerun finishes (on disk ~16 MiB
+# ~37 MiB: one full build at the floor of SHAPE, which the killed runs start and the rerun finishes (on disk ~16 MiB
 # counted, the first killed child's Pack header (D): its killed workers' bytes are not; on tmpfs all of it).
 # Quiet (load < 16), /v/data1 idle: 2.8-3.2 s at load 4-8, 3.4-4.9 s at load 9-15, once 5.2 s at load 12-15.
 # 14-29 s while other jobs write to /v/data1 (the builds' fdatasync). Both killed builds spawn their workers in
@@ -515,8 +516,8 @@ def _snapshot(model: Path) -> dict:
 
 @pytest.fixture(scope="module")
 def pristine(reference, ref_bytes):
-    """The reference's files over LINKED, name -> (bytes, mtime_ns): what copy_of restores them to. ~56 MiB of RAM for
-    the module instead of ~56 MiB written per copy."""
+    """The reference's files over LINKED, name -> (bytes, mtime_ns): what copy_of restores them to. ~37 MiB of RAM for
+    the module instead of ~37 MiB written per copy."""
     return {
         p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(reference.iterdir()) if p.stat().st_size > LINKED
     }
@@ -572,7 +573,7 @@ def _overwrite(model: Path, line: str) -> str:
     return f"{file}: {name}"
 
 
-# ~55 MiB: the --restart rebuild, one full build at the floor of SHAPE.
+# ~37 MiB: the --restart rebuild, one full build at the floor of SHAPE.
 def test_a_changed_source_mtime_refuses_until_restart(sources, ref_bytes, tmp_path, copy_of):
     # The sources' symlinks show the cached files' mtimes: the changed shard is a copy of its own.
     own = tmp_path / "sources"
@@ -625,7 +626,7 @@ def test_an_early_tensor_overwritten_fails_the_check_then_a_rerun_redoes_it(sour
     _assert_reference(model, ref_bytes)
 
 
-# ~55 MiB: one full build at the floor of SHAPE; only the full check at its end finds the copy's bad source.
+# ~37 MiB: one full build at the floor of SHAPE; only the full check at its end finds the copy's bad source.
 def test_a_copy_whose_source_fails_the_check_keeps_its_line_and_asks_for_restart(sources, tmp_path):
     # The committed 40-layer profile on the mini sources: copied intact, refused by the full check of the mini shape.
     model = tmp_path / "model"
@@ -694,7 +695,7 @@ def _env(monkeypatch, sources: Path, model: Path) -> None:
     monkeypatch.setenv("TTIOM_MODEL_DIR", str(model))
 
 
-# ~55 MiB: one full build at --jobs 3, at the floor of SHAPE.
+# ~37 MiB: one full build at --jobs 3, at the floor of SHAPE.
 def test_no_subcommand_builds_from_the_env_vars_and_jobs_3_gives_the_same_bytes(
     sources, ref_bytes, tmp_path, monkeypatch, mini_profile, capsys
 ):

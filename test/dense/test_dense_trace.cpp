@@ -373,24 +373,27 @@ TEST_CASE("Hooks during open: each device phase once eagerly, once capturing, pe
     CHECK(calls == expected);
 }
 
-// About 4.5 s: two runs of 36 steps, each 32-row step reading back ≈ 9 MB.
+// About 1.05 s (load ≈ 1.7): two runs of 7 steps; 3 Decode steps, since each costs ≈ 0.12 s (an eager 32-row
+// step is ≈ 0.1 s of dispatch) and more add no coverage with identity stages (002-ENGINE/DENSE-TRACE-REPLAY-OVER-5S).
 TEST_CASE("Replay = eager over prefill, a prefill chunk, decode and a Score Window; hook calls by step kind") {
     Shared& s = shared();
+    constexpr int kDecodeSteps = 3;
     Sequence seq(0);
     seq.add(Mode::Prefill, 20, Logits::Last);   // replayed
     seq.add(Mode::Prefill, 100, Logits::Last);  // eager: R = 128
-    for (int i = 0; i < 32; ++i) {
+    for (int i = 0; i < kDecodeSteps; ++i) {
         seq.add(Mode::Decode, 1, Logits::Last);
     }
     seq.add(Mode::Score, 16, Logits::All);
     seq.add(Mode::Decode, 1, Logits::Last);
     const auto steps = seq.view();
-    REQUIRE(steps.size() == 36);
+    REQUIRE(steps.size() == 4 + kDecodeSteps);
+    const int n = static_cast<int>(steps.size());
 
     s.log.clear();
     ttiom::test::dense::expect_replay_equals_eager(*s.stack, steps, [&s] { return hook_accumulators(s); });
 
-    // Steps 0-35 are the eager run, 36-71 the replayed one.
+    // Steps 0 to n-1 are the eager run, n to 2n-1 the replayed one.
     std::map<int, std::vector<std::string>> device_calls;  // by step
     for (const Call& c : s.log.calls) {
         CAPTURE(describe(c));
@@ -415,10 +418,10 @@ TEST_CASE("Replay = eager over prefill, a prefill chunk, decode and a Score Wind
         }
         return c;
     };
-    for (int i = 0; i < 72; ++i) {
+    for (int i = 0; i < 2 * n; ++i) {
         CAPTURE(i);
-        const bool chunk = i % 36 == 1;
-        const bool eager = i < 36 || chunk;
+        const bool chunk = i % n == 1;
+        const bool eager = i < n || chunk;
         CHECK(device_calls[i] == (eager ? expected_at(chunk ? kChunk : kDecodeRows) : std::vector<std::string>{}));
     }
 }

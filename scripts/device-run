@@ -12,7 +12,8 @@
 #   --ram        take $TTIOM_LOCK_DIR/ram.lock (after device.lock)
 #   --timeout S  stop the job after S seconds (default 3600): SIGTERM to its process
 #                group, then SIGKILL after the grace ($TTIOM_KILL_GRACE, default 30 s);
-#                SIGTERM, SIGINT or SIGHUP to device-run stops it the same way
+#                SIGTERM, SIGINT or SIGHUP to device-run stops it the same way; a timer
+#                killed before the limit is restarted for the time left
 #   --wait S     wait up to S seconds for each lock (default 600)
 #   -h, --help   print this text
 #
@@ -87,7 +88,8 @@ grace=${TTIOM_KILL_GRACE:-30}
 # --wait and the grace lasts. Messages still give the seconds as written.
 second_ms=${TTIOM_DEVICE_RUN_SECOND_MS:-1000}
 [[ $second_ms =~ ^[1-9][0-9]*$ ]] || die "TTIOM_DEVICE_RUN_SECOND_MS=$second_ms: needs a positive integer of ms"
-secs() { local ms=$(($1 * second_ms)); printf '%d.%03d' $((ms / 1000)) $((ms % 1000)); }
+ms_secs() { printf '%d.%03d' $(($1 / 1000)) $(($1 % 1000)); }
+secs() { ms_secs $(($1 * second_ms)); }
 if [ -n "$device$ram" ]; then
     need TTIOM_LOCK_DIR
     [ -z "$device" ] || need TTIOM_DEVICE_RESET
@@ -144,8 +146,10 @@ signame() { local name; name=$(kill -l "$1" 2>/dev/null) && echo "SIG$name"; }
 # Until the job is reaped, the shell's own stderr is /dev/null: that hides bash's "Killed"
 # reports. The job writes to the real stderr, the timer to /dev/null.
 exec 2>/dev/null
-sleep "$(secs "$limit")" >/dev/null 2>&1 7>&- 8>&- 9>&- &
-timer=$!
+start_timer() { sleep "$(ms_secs "$1")" >/dev/null 2>&1 7>&- 8>&- 9>&- & timer=$!; }
+now_us() { echo "${EPOCHREALTIME/[!0-9]/}"; }  # the separator may depend on the locale
+deadline=$(($(now_us) + limit * second_ms * 1000))
+start_timer $((limit * second_ms))
 # In its own session, $job is the job's pid, process group and session id. The subshell
 # undoes bash's ignoring of SIGINT and SIGQUIT in async jobs, and device-run's of SIGPIPE;
 # <&0 keeps the caller's stdin.
@@ -184,6 +188,16 @@ while :; do
     status=$?
     [ "${id:-}" != "$job" ] || break
     if [ -n "$timer" ] && [ "${id:-}" = "$timer" ]; then
+        # Only a timer that ran its full time (status 0) means the limit has passed: one
+        # killed early (e.g. by someone's `pkill -f 'sleep 600'`) is restarted for the rest.
+        left_ms=$(((deadline - $(now_us)) / 1000))
+        if [ "$status" -ne 0 ] && [ "$left_ms" -gt 0 ]; then
+            name=$(signame $((status - 128)))
+            say "timer ended early (status $status${name:+, $name}) with" \
+                "$(((left_ms + second_ms - 1) / second_ms)) s of the $limit s limit left; restarting it"
+            start_timer "$left_ms"
+            continue
+        fi
         timer='' timed_out=1
         say "timeout after $limit s; stopping the job"
         stop; status=$?; break

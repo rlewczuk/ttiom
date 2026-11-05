@@ -549,6 +549,78 @@ def test_timeout_job_killed_by_sigkill_leaves_no_shell_report(machine):
     assert only_device_run_lines(result.stderr)
 
 
+def wait_for_pid(pid_file):
+    """The pid the job writes to pid_file once it runs."""
+    deadline = time.monotonic() + 5
+    while not (pid_file.exists() and pid_file.read_text().endswith("\n")) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return int(pid_file.read_text())
+
+
+def kill_timer(proc):
+    """SIGTERM to device-run's timer: its only direct child named sleep (the job's sleeps are the job's own)."""
+    for _ in range(50):
+        found = subprocess.run(["pgrep", "-P", str(proc.pid), "-x", "sleep"], capture_output=True, text=True)
+        pids = found.stdout.split()
+        if len(pids) == 1:
+            os.kill(int(pids[0]), signal.SIGTERM)
+            return
+        time.sleep(0.02)
+    pytest.fail(f"no single timer under device-run: {pids}")
+
+
+EARLY_TIMER = "device-run: timer ended early (status 143, SIGTERM) with "
+
+
+@pytest.mark.parametrize(("code", "resets"), [(0, []), (3, ["locked"])])
+def test_timeout_timer_killed_early_does_not_stop_the_job(machine, code, resets):
+    # As when another process runs `pkill -f 'sleep 600'` during a device-run --timeout 600.
+    pid_file, go = machine.tmp / "pid", machine.tmp / "go"
+    job = f"echo $$ >{pid_file}; while [ ! -e {go} ]; do sleep 0.02; done; exit {code}"
+    proc = subprocess.Popen(
+        [SCRIPT, "--device", "--timeout", "50", "--", "sh", "-c", job],
+        env=machine.env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    job_pid = wait_for_pid(pid_file)
+    kill_timer(proc)
+    time.sleep(0.3)
+    assert proc.poll() is None
+    assert running(job_pid)
+    go.touch()
+    _, stderr = proc.communicate(timeout=10)
+    assert proc.returncode == code
+    assert "device-run: timeout" not in stderr
+    assert EARLY_TIMER in stderr
+    assert machine.resets() == resets
+    assert only_device_run_lines(stderr.replace("fake reset output\n", ""))
+
+
+def test_timeout_timer_killed_early_still_stops_the_job_at_the_limit(machine):
+    pid_file = machine.tmp / "pid"
+    # A loop, not `exec sleep`, so that the timer stays device-run's only direct child named sleep.
+    job = f"echo $$ >{pid_file}; while :; do sleep 0.02; done"
+    start = time.monotonic()
+    proc = subprocess.Popen(
+        [SCRIPT, "--timeout", "3", "--", "sh", "-c", job],
+        env=machine.env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    job_pid = wait_for_pid(pid_file)
+    kill_timer(proc)
+    _, stderr = proc.communicate(timeout=10)
+    elapsed = time.monotonic() - start
+    assert proc.returncode == 124
+    assert 0.6 <= elapsed < 1.5
+    assert EARLY_TIMER in stderr
+    assert "device-run: timeout after 3 s" in stderr
+    assert not running(job_pid)
+
+
 @pytest.mark.parametrize(
     ("sig", "options", "status"),
     [

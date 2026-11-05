@@ -17,7 +17,6 @@ if [ -f "$env_file" ]; then
     set -a; . "$env_file"; set +a
     eval "$saved_env" 2>/dev/null
 fi
-export CCACHE_BASEDIR=$main CCACHE_NOHASHDIR=1
 # Temp files of the tests and tools go to this checkout's own directory under TTIOM_TMP_DIR
 # when it is set, which scripts/clean-tmp removes (docs/TESTING_MANUAL.md § Test temp files).
 # OpenMPI (initialised by tt-metal) puts its shared-memory segments there too, not in /dev/shm.
@@ -34,15 +33,29 @@ log_step() {
 }
 
 # configure_build BUILD_DIR LOG [CMAKE_ARGS...]: configure from the default preset on
-# first use, then build.
+# first use, then build. ccache's settings are in the launcher, not the environment, so they
+# live in the build dir and a plain `cmake --build` compiles as the scripts do: one __FILE__
+# form (relative to the build dir) for every object, which doctest's file order relies on.
+# base_dir=$main and hash_dir=false share the cache across Worktrees. A build dir with an
+# older ccache launcher is reconfigured once (ninja then recompiles all, as ccache hits).
 configure_build() {
     local build=$1 log=$2; shift 2
+    local launcher=
+    command -v ccache >/dev/null && launcher="ccache;base_dir=$main;hash_dir=false"
     if [ ! -f "$build/CMakeCache.txt" ]; then
         local cmd=(cmake -S "$top" --preset default -B "$build")
-        command -v ccache >/dev/null && cmd+=(-DCMAKE_CXX_COMPILER_LAUNCHER=ccache)
+        [ -n "$launcher" ] && cmd+=(-DCMAKE_CXX_COMPILER_LAUNCHER="$launcher")
         cmd+=("$@")
         log_step "$log" configure "${cmd[@]}"
         "${cmd[@]}" >> "$log" 2>&1 || return 1
+    elif [ -n "$launcher" ]; then
+        local cached
+        cached=$(sed -n 's/^CMAKE_CXX_COMPILER_LAUNCHER:[^=]*=//p' "$build/CMakeCache.txt")
+        if [[ $cached == ccache* && $cached != "$launcher" ]]; then
+            local cmd=(cmake -S "$top" -B "$build" -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher")
+            log_step "$log" reconfigure "${cmd[@]}"
+            "${cmd[@]}" >> "$log" 2>&1 || return 1
+        fi
     fi
     log_step "$log" build cmake --build "$build" --parallel
     cmake --build "$build" --parallel >> "$log" 2>&1

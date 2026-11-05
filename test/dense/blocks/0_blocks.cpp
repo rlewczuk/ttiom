@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// BLOCKS-ENTRY's own cases in dense_blocks: the fixture's open, its guard, the Padding hooks and the identity
-// fallback, on RUNTIME's identity stages until the block parts land. The file is named 0_blocks.cpp so that doctest's
-// default order (by __FILE__) runs it before every part's file: BLOCKS: open pays the stack's one open, so no part's
-// case time includes it. Expected values come from the spec's layer set and call order, the golden tokens and the
-// identity stages' rule (the embedding reaches x_host() and `out` of every layer bit-exact).
+// BLOCKS-ENTRY's own cases in dense_blocks: the fixture's open, its guard, the Padding hooks and the identity fallback,
+// on RUNTIME's identity stages until the block parts land. The file is named 0_blocks.cpp so that doctest's default
+// order (by __FILE__) runs it before every part's file: BLOCKS: open pays the stack's one open, so no part's case time
+// includes it. That needs one __FILE__ form for every object of the build dir (scripts/lib/machine.sh's ccache
+// launcher, base_dir, in CMakeCache.txt), and BLOCKS: open checks that it ran first. Expected values come from the
+// spec's layer set and call order, the golden tokens and the identity stages' rule (the embedding reaches x_host() and
+// `out` of every layer bit-exact).
 
 #include <doctest/doctest.h>
 
@@ -123,6 +125,15 @@ std::uint16_t bf16_bits(float f) {  // round to nearest even; no NaN in the data
 // one open (7 layers and the head, 4.8 GiB of O_DIRECT reads at ~1.65 GB/s, then the 81 captures), which every part's
 // cases share; no faster version keeps its coverage (002-ENGINE/DENSE-BLOCKS-OPEN-SLOW-UNDER-LOAD).
 TEST_CASE("BLOCKS: open") {
+    // Runs first only while every object's __FILE__ has one form (doctest orders by it, strcmp): with ccache's
+    // base_dir, ../test/...; without, the absolute path, which sorts after it. machine.sh's ccache launcher holds
+    // base_dir, so a plain `cmake --build build` compiles as the scripts do.
+    const bool first = !blocks_opened();
+    CHECK_MESSAGE(
+        first,
+        "another case opened the stack before BLOCKS: open, so its time holds the open: the objects' "
+        "__FILE__ forms differ (build/CMakeCache.txt's CMAKE_CXX_COMPILER_LAUNCHER must be "
+        "scripts/lib/machine.sh's; run scripts/quickcheck once)");
     BlocksCase c;
     const ttiom::dense::Weights& w = testing::weights(c->stack);
     for (int L = 0; L < kLayers; ++L) {

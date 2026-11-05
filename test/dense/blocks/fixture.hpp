@@ -51,6 +51,9 @@ struct Blocks {
 // before any case while $TTIOM_MODEL_DIR holds no manifest.json.
 Blocks& blocks();
 
+// Whether blocks() has opened the stack yet (BLOCKS: open's check that it runs first).
+bool blocks_opened();
+
 // RAII: construct at the top of every case. The destructor restores the stack's default state: set_eager(nullptr),
 // set_replay(true), set_point_sink(nullptr), ref_moe.only_layers(std::nullopt), moe.clear(), engram.clear(), the log
 // cleared, reset(). Cases call ref_moe.use and ref_engram.use for their set; the guard leaves the set as it is.

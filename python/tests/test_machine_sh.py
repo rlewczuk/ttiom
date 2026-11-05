@@ -20,7 +20,7 @@ def source(tmp_path, env_line, tmpdir=None, then='printf %s "${TMPDIR-unset}"', 
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith("TTIOM_") and k not in ("TMPDIR", "OMPI_MCA_btl_sm_backing_directory")
+        if not k.startswith(("TTIOM_", "CCACHE_")) and k not in ("TMPDIR", "OMPI_MCA_btl_sm_backing_directory")
     }
     env["TTIOM_ENV"] = str(env_file)
     if tmpdir is not None:
@@ -92,3 +92,72 @@ def test_load1_reads_proc_loadavg_by_default(tmp_path):
     result = source(tmp_path, "", then="load1")
     assert result.returncode == 0, result.stderr
     assert re.fullmatch(r"[0-9]+\.[0-9]+\n", result.stdout)
+
+
+# configure_build's ccache launcher carries ccache's settings, so a plain `cmake --build build` compiles as the
+# scripts do: one __FILE__ form per build dir, which doctest's file order relies on (0_blocks.cpp in dense_blocks).
+MAIN = Path(
+    subprocess.run(
+        ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+).parent
+LAUNCHER = f"-DCMAKE_CXX_COMPILER_LAUNCHER=ccache;base_dir={MAIN};hash_dir=false"
+
+
+def configure(tmp_path, cache=None):
+    """Runs configure_build with a fake cmake and ccache first on PATH; returns (result, cmake's argument lines)."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "cmake-calls"
+    (bin_dir / "cmake").write_text(f'#!/bin/sh\nprintf "%s|" "$@" >> {calls}\necho >> {calls}\n')
+    (bin_dir / "ccache").write_text("#!/bin/sh\n")
+    for f in bin_dir.iterdir():
+        f.chmod(0o755)
+    build = tmp_path / "build"
+    if cache is not None:
+        build.mkdir()
+        (build / "CMakeCache.txt").write_text(cache)
+    result = source(
+        tmp_path,
+        "",
+        then=f"configure_build {build} {tmp_path / 'log'} -DX=1",
+        extra_env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+    )
+    lines = calls.read_text().splitlines() if calls.exists() else []
+    return result, [line.rstrip("|").split("|") for line in lines], build
+
+
+def test_configure_build_of_a_fresh_dir_sets_the_launcher_with_ccaches_settings(tmp_path):
+    result, calls, build = configure(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert calls == [
+        ["-S", str(ROOT), "--preset", "default", "-B", str(build), LAUNCHER, "-DX=1"],
+        ["--build", str(build), "--parallel"],
+    ]
+
+
+def test_configure_build_reconfigures_a_bare_ccache_launcher_once(tmp_path):
+    result, calls, build = configure(tmp_path, "FOO:BOOL=ON\nCMAKE_CXX_COMPILER_LAUNCHER:UNINITIALIZED=ccache\n")
+    assert result.returncode == 0, result.stderr
+    assert calls == [["-S", str(ROOT), "-B", str(build), LAUNCHER], ["--build", str(build), "--parallel"]]
+    assert "reconfigure" in (tmp_path / "log").read_text()
+
+
+@pytest.mark.parametrize(
+    "cache",
+    [f"CMAKE_CXX_COMPILER_LAUNCHER:UNINITIALIZED={LAUNCHER.split('=', 1)[1]}\n", "FOO:BOOL=ON\n"],
+    ids=["wanted-launcher", "no-launcher"],
+)
+def test_configure_build_with_the_wanted_or_no_launcher_only_builds(tmp_path, cache):
+    result, calls, build = configure(tmp_path, cache)
+    assert result.returncode == 0, result.stderr
+    assert calls == [["--build", str(build), "--parallel"]]
+
+
+def test_machine_sh_does_not_export_ccaches_settings(tmp_path):
+    result = source(tmp_path, "", then='printf %s "${CCACHE_BASEDIR-unset} ${CCACHE_NOHASHDIR-unset}"')
+    assert result.stdout == "unset unset"

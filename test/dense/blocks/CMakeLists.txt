@@ -49,7 +49,9 @@ target_link_libraries(ttiom_dense_full_default
 )
 
 add_executable(test_dense_blocks
-        0_blocks.cpp  # BLOCKS-ENTRY's own cases; first in doctest's file order
+        # BLOCKS-ENTRY's own cases; first in doctest's file order (by __FILE__), which holds while every object has
+        # one __FILE__ form: machine.sh's ccache launcher (base_dir) is in the build dir. BLOCKS: open checks it.
+        0_blocks.cpp
         hc.cpp
         hc_checks.cpp
         hc_checks.hpp

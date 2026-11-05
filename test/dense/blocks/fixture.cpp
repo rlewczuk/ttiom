@@ -149,6 +149,8 @@ Blocks& blocks() {
     return opened()->blocks;
 }
 
+bool blocks_opened() { return opened() != nullptr; }
+
 BlocksCase::BlocksCase() : blocks_(blocks()) {}
 
 BlocksCase::~BlocksCase() {

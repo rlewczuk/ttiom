@@ -72,6 +72,18 @@ private:
     std::vector<float> host_;                   // the last write's source, alive until the next write
 };
 
+// RAII: the MoE hook injects only `layers` for one scope, then every layer again.
+class InjectOnly {
+public:
+    InjectOnly(RefMoeHook& moe, const std::set<int>& layers) : moe_(moe) { moe_.only_layers(layers); }
+    ~InjectOnly() { moe_.only_layers(std::nullopt); }
+    InjectOnly(const InjectOnly&) = delete;
+    InjectOnly& operator=(const InjectOnly&) = delete;
+
+private:
+    RefMoeHook& moe_;
+};
+
 // The Engram from a golden set: adds engram_contribution to whatever streams arrive, as a perfect Engram would.
 class RefEngramHook : public ttiom::dense::EngramHook {
 public:

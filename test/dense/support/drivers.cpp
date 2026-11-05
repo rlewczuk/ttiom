@@ -177,18 +177,6 @@ private:
     EagerMode mode_;
 };
 
-// RAII: the MoE hook injects only `layers` for one scope, then every layer again.
-class InjectOnly {
-public:
-    InjectOnly(RefMoeHook& moe, const std::set<int>& layers) : moe_(moe) { moe_.only_layers(layers); }
-    ~InjectOnly() { moe_.only_layers(std::nullopt); }
-    InjectOnly(const InjectOnly&) = delete;
-    InjectOnly& operator=(const InjectOnly&) = delete;
-
-private:
-    RefMoeHook& moe_;
-};
-
 // The optional attn.topk override at `layer` for the step, where the layer compresses and the set holds it.
 void override_topk(const LayerStack& stack, EagerMode& m, const Golden& g, int layer, const Step& step) {
     const auto rows = static_cast<std::int64_t>(step.tokens.size());

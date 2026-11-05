@@ -137,6 +137,9 @@ TEST_CASE("Recording: Prefill 100, Prefill 20, Score 16 and Decode 1 on s2 make 
     Shared& s = shared();
     s.moe.use(s.s2);
     s.engram.use(s.s2);
+    // The case checks calls and shapes, not values: injecting would read ~335 MiB of golden rows, ~6 s on a busy
+    // refdata disk (002-ENGINE/DENSE-HARNESS-RECORDING-SLOW-OUTLIER). The recording hook logs before it delegates.
+    const InjectOnly no_moe(s.moe, {});
     struct Planned {
         Mode mode;
         std::int64_t start, rows;

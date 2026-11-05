@@ -38,6 +38,7 @@
 #include "dense/kv_write.hpp"
 #include "dense/memory_report.hpp"
 #include "dense/step_tables.hpp"
+#include "dense/hc.hpp"
 #include "dense/testing.hpp"
 #include "dense/weights.hpp"
 #include "device_fixture.hpp"
@@ -117,6 +118,26 @@ void check_upload(const PackTensor& t, const ttnn::Tensor& d) {
     CHECK(d.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM);
     CHECK(d.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED);
     CHECK(pack().verify(t, raw(d)));
+}
+
+// hc_*_fn's halves (docs/architecture.md § 3.9): bf16 TILE of the stored shape, their pages split_bf16 of the
+// payload's fp32 values, element for element.
+void check_split_upload(const PackTensor& t, const ttnn::Tensor& hi, const ttnn::Tensor& lo) {
+    CAPTURE(t.name);
+    ttiom::io::AlignedBuffer buf;
+    const auto payload = pack().read(t.bytes, buf);
+    std::vector<float> values(payload.size() / sizeof(float));
+    std::memcpy(values.data(), payload.data(), payload.size());
+    std::vector<std::uint16_t> want_hi(values.size()), want_lo(values.size());
+    ttiom::dense::hc::split_bf16(values, want_hi, want_lo);
+    for (const auto& [d, want] : {std::pair{&hi, &want_hi}, std::pair{&lo, &want_lo}}) {
+        CHECK(d->dtype() == ttnn::DataType::BFLOAT16);
+        CHECK(d->layout() == ttnn::Layout::TILE);
+        CHECK(d->logical_shape() == stored_shape(t));
+        const auto bytes = raw(*d);
+        REQUIRE(bytes.size() == want->size() * sizeof(std::uint16_t));
+        CHECK(std::memcmp(bytes.data(), want->data(), bytes.size()) == 0);
+    }
 }
 
 // The Pack tensors open uploads (spec § Open): layers.L.* but ffn.experts.* and engram.*, plus head and norm.
@@ -402,13 +423,22 @@ TEST_CASE("open uploads exactly the dense tensors of the chosen layers, pages un
         if (!uploaded(t.name, kWeightLayers)) {
             continue;
         }
-        ++expected;
         const bool top = !t.name.starts_with("layers.");
         if (top) {
+            ++expected;
             check_upload(t, weights.top(t.name));
+            continue;
+        }
+        const auto dot = t.name.find('.', 7);
+        const int layer = std::stoi(t.name.substr(7, dot - 7));
+        const std::string name = t.name.substr(dot + 1);
+        if (name == "hc_attn_fn" || name == "hc_ffn_fn") {
+            expected += 2;
+            check_split_upload(t, weights.at(layer, name + ".hi"), weights.at(layer, name + ".lo"));
+            CHECK_THROWS_AS(weights.at(layer, name), std::out_of_range);
         } else {
-            const auto dot = t.name.find('.', 7);
-            check_upload(t, weights.at(std::stoi(t.name.substr(7, dot - 7)), t.name.substr(dot + 1)));
+            ++expected;
+            check_upload(t, weights.at(layer, name));
         }
     }
     CHECK(weights.size() == expected);

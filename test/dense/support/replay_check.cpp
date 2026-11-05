@@ -110,7 +110,7 @@ std::vector<std::byte> raw_bytes(const ttnn::Tensor& t) {
     return bytes;
 }
 
-void expect_replay_equals_eager(
+std::vector<ReplayMismatch> replay_mismatches(
     ttiom::dense::LayerStack& stack,
     std::span<const ttiom::dense::Step> steps,
     const std::function<Snapshot()>& extra) {
@@ -126,6 +126,7 @@ void expect_replay_equals_eager(
         throw;
     }
     REQUIRE(eager.size() == replayed.size());
+    std::vector<ReplayMismatch> out;
     for (std::size_t i = 0; i < eager.size(); ++i) {
         REQUIRE(eager[i].size() == replayed[i].size());
         for (std::size_t j = 0; j < eager[i].size(); ++j) {
@@ -139,11 +140,23 @@ void expect_replay_equals_eager(
                 continue;
             }
             const auto byte = static_cast<std::size_t>(diff.first - e.bytes.begin());
-            const std::string where = e.element_bytes == 0
-                                          ? std::format("byte {}", byte)
-                                          : std::format("element {} (byte {})", byte / e.element_bytes, byte);
-            FAIL_CHECK("replayed differs from eager at " << where);
+            out.push_back(
+                {.step = i,
+                 .name = e.name,
+                 .where = e.element_bytes == 0 ? std::format("byte {}", byte)
+                                               : std::format("element {} (byte {})", byte / e.element_bytes, byte)});
         }
+    }
+    return out;
+}
+
+void expect_replay_equals_eager(
+    ttiom::dense::LayerStack& stack,
+    std::span<const ttiom::dense::Step> steps,
+    const std::function<Snapshot()>& extra) {
+    for (const ReplayMismatch& m : replay_mismatches(stack, steps, extra)) {
+        INFO(std::format("step {}, {}", m.step, m.name));
+        FAIL_CHECK("replayed differs from eager at " << m.where);
     }
 }
 

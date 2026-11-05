@@ -32,13 +32,19 @@ AllocTotals alloc_totals(ttnn::MeshDevice& device) {
         .l1 = allocator->get_statistics(BufferType::L1).total_allocated_bytes};
 }
 
-void expect_no_allocation(ttnn::MeshDevice& device, const std::function<void()>& step) {
+std::pair<AllocTotals, AllocTotals> allocation_around(
+    ttnn::MeshDevice& device, const std::function<void()>& step, std::string_view label) {
     const AllocTotals before = alloc_totals(device);
     step();
     finish(device);
     const AllocTotals after = alloc_totals(device);
-    std::clog << "alloc check: dram " << before.dram << " -> " << after.dram << " B, l1 " << before.l1 << " -> "
-              << after.l1 << " B\n";
+    std::clog << "alloc check" << (label.empty() ? "" : ", ") << label << ": dram " << before.dram << " -> "
+              << after.dram << " B, l1 " << before.l1 << " -> " << after.l1 << " B\n";
+    return {before, after};
+}
+
+void expect_no_allocation(ttnn::MeshDevice& device, const std::function<void()>& step) {
+    const auto [before, after] = allocation_around(device, step);
     CHECK(after.dram == before.dram);
     CHECK(after.l1 == before.l1);
 }

@@ -7,6 +7,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <future>
 #include <stdexcept>
 
@@ -16,6 +17,7 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 #include <ttnn/types.hpp>
 
+#include "dense/hc.hpp"
 #include "ttiom/loader/io.hpp"
 
 namespace ttiom::dense {
@@ -24,16 +26,23 @@ namespace {
 
 constexpr std::uint64_t kPieceBytes = std::uint64_t{64} << 20;
 
+ttnn::Shape logical_shape(const PackTensor& t) {
+    return t.shape[0] == 1 ? ttnn::Shape({t.shape[1], t.shape[2]}) : ttnn::Shape({t.shape[0], t.shape[1], t.shape[2]});
+}
+
+tt::tt_metal::TensorSpec tile_spec(const ttnn::Shape& shape, ttnn::DataType dtype) {
+    return tt::tt_metal::TensorSpec(
+        shape,
+        tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+}
+
+bool split_on_upload(std::string_view name) { return name.ends_with(".hc_attn_fn") || name.ends_with(".hc_ffn_fn"); }
+
 tt::tt_metal::TensorSpec upload_spec(const PackTensor& t) {
     if (t.layout.row_major() || t.shape.size() != 3) {
         throw std::invalid_argument("upload: " + t.name + " is not a tiled [B, R, C] tensor");
     }
-    const ttnn::Shape shape =
-        t.shape[0] == 1 ? ttnn::Shape({t.shape[1], t.shape[2]}) : ttnn::Shape({t.shape[0], t.shape[1], t.shape[2]});
-    tt::tt_metal::TensorSpec spec(
-        shape,
-        tt::tt_metal::TensorLayout(
-            to_data_type(t.format), tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+    const tt::tt_metal::TensorSpec spec = tile_spec(logical_shape(t), to_data_type(t.format));
     if (spec.compute_packed_buffer_size_bytes() != t.bytes.size) {
         throw std::invalid_argument(
             "upload: " + t.name + ": the device buffer of " + std::to_string(spec.compute_packed_buffer_size_bytes()) +
@@ -107,6 +116,34 @@ ttnn::Tensor upload_pack_tensor(ttnn::MeshDevice& device, const DevicePack& pack
     return std::move(upload_pack_tensors(device, pack, std::span(&one, 1)).front());
 }
 
+std::pair<ttnn::Tensor, ttnn::Tensor> upload_pack_tensor_split(
+    ttnn::MeshDevice& device, const DevicePack& pack, const PackTensor& t) {
+    if (t.layout.row_major() || t.shape.size() != 3 || to_data_type(t.format) != ttnn::DataType::FLOAT32) {
+        throw std::invalid_argument("upload: " + t.name + " is not a tiled fp32 [B, R, C] tensor");
+    }
+    const tt::tt_metal::TensorSpec spec = tile_spec(logical_shape(t), ttnn::DataType::BFLOAT16);
+    const std::uint64_t half = spec.compute_packed_buffer_size_bytes();
+    if (2 * half != t.bytes.size) {
+        throw std::invalid_argument(
+            "upload: " + t.name + ": two bf16 halves of " + std::to_string(half) + " B differ from the payload of " +
+            std::to_string(t.bytes.size) + " B");
+    }
+    io::AlignedBuffer buf;
+    const auto bytes = pack.read(t.bytes, buf);
+    const std::size_t n = bytes.size() / sizeof(float);
+    std::vector<float> values(n);
+    std::memcpy(values.data(), bytes.data(), bytes.size());
+    std::vector<std::uint16_t> hi(n), lo(n);
+    hc::split_bf16(values, hi, lo);
+    std::pair<ttnn::Tensor, ttnn::Tensor> out{
+        ttnn::create_device_tensor(spec, &device), ttnn::create_device_tensor(spec, &device)};
+    auto& queue = device.mesh_command_queue(0);
+    ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(hi.data()), out.first, std::nullopt);
+    ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(lo.data()), out.second, std::nullopt);
+    tt::tt_metal::distributed::Finish(queue);  // before hi and lo go
+    return out;
+}
+
 std::optional<int> Weights::uploaded_layer(std::string_view name) {
     if (name == "head.weight" || name == "norm.weight") {
         return -1;
@@ -140,7 +177,13 @@ Weights::Weights(
             (*layer >= 0 && layers && std::find(layers->begin(), layers->end(), *layer) == layers->end())) {
             continue;
         }
-        picked.push_back(&t);
+        if (split_on_upload(t.name)) {
+            auto [hi, lo] = upload_pack_tensor_split(device, pack, t);
+            tensors_.emplace(t.name + ".hi", std::move(hi));
+            tensors_.emplace(t.name + ".lo", std::move(lo));
+        } else {
+            picked.push_back(&t);
+        }
         if (*layer >= 0) {
             ++layer_counts_[*layer].second;
         }

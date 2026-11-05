@@ -53,6 +53,10 @@ ModelArgs ModelArgs::parse(std::string_view json) {
         .moe_inter_dim = get<int>(config, "moe_inter_dim"),
         .swiglu_limit = get<double>(config, "swiglu_limit"),
         .engram_layer_ids = get<std::vector<int>>(config, "engram_layer_ids"),
+        .norm_eps = get<double>(config, "norm_eps"),
+        .hc_eps = get<double>(config, "hc_eps"),
+        .hc_mult = get<int>(config, "hc_mult"),
+        .hc_sinkhorn_iters = get<int>(config, "hc_sinkhorn_iters"),
     };
     if (args.n_layers < 1 || args.compress_ratios.size() < static_cast<std::size_t>(args.n_layers)) {
         throw std::invalid_argument("model config: compress_ratios has fewer than n_layers entries");

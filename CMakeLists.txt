@@ -39,6 +39,8 @@ add_library(libttiom STATIC
         src/dense/eager_mode.hpp
         src/dense/embedding.cpp
         src/dense/embedding.hpp
+        src/dense/hc.cpp
+        src/dense/hc.hpp
         include/ttiom/dense/step.hpp
         src/dense/kv_state.cpp
         src/dense/kv_state.hpp
@@ -71,6 +73,8 @@ add_library(libttiom STATIC
         src/dense/stages/ffn_add.cpp
         src/dense/stages/ffn_hc_post.cpp
         src/dense/stages/hc_attn.cpp
+        src/dense/stages/hc_shared.cpp
+        src/dense/stages/hc_shared.hpp
         src/dense/stages/attention.cpp
         src/dense/stages/hc_ffn.cpp
         src/dense/stages/router.cpp

@@ -14,7 +14,6 @@
 #include <map>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <functional>
@@ -24,6 +23,7 @@
 #include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/distributed.hpp>
 
+#include "block_checks.hpp"
 #include "dense/eager_mode.hpp"
 #include "dense/testing.hpp"
 #include "drivers.hpp"
@@ -39,16 +39,6 @@ using ttiom::dense::MoeInput;
 using ttiom::dense::Step;
 
 namespace {
-
-const char* shape_name(Shape s) {
-    switch (s) {
-        case Shape::Chunk: return "Chunk";
-        case Shape::Rows32: return "Rows32";
-        case Shape::Score16: return "Score16";
-        case Shape::Decode: return "Decode";
-    }
-    return "?";
-}
 
 // What on_route saw at one layer, by position: picks, weights and x_host's bf16 bits; and each step's rows.
 struct Routes {
@@ -101,27 +91,6 @@ HostTensor<float> reference_scores(const HostTensor<float>& x, const std::vector
             out.data[(static_cast<std::size_t>(t) * kExperts) + n] =
                 static_cast<float>(std::sqrt(softplus(acc[static_cast<std::size_t>(n)])));
         }
-    }
-    return out;
-}
-
-// The rows of `t` at `positions` (rows of t are positions 0 ..).
-template <class T>
-HostTensor<T> at_positions(const HostTensor<T>& t, std::span<const std::int64_t> positions) {
-    HostTensor<T> out{{static_cast<std::int64_t>(positions.size()), t.row_size()}, {}};
-    for (const std::int64_t p : positions) {
-        const auto r = t.row(p);
-        out.data.insert(out.data.end(), r.begin(), r.end());
-    }
-    return out;
-}
-
-// The rows of a probe (positions in run order) at `idx`.
-HostTensor<float> probe_rows(const Probe& probe, std::span<const std::size_t> idx) {
-    HostTensor<float> out{{static_cast<std::int64_t>(idx.size()), probe.values.row_size()}, {}};
-    for (const std::size_t i : idx) {
-        const auto r = probe.values.row(static_cast<std::int64_t>(i));
-        out.data.insert(out.data.end(), r.begin(), r.end());
     }
     return out;
 }
@@ -380,18 +349,7 @@ void check_golden(Blocks& b, const Golden& g, int layer, std::span<const Schedul
         }
         CHECK(routes.steps == want_steps);
 
-        const Probe& scores = probes.at({layer, "router.scores"});
-        std::map<Shape, std::pair<std::vector<std::int64_t>, std::vector<std::size_t>>> buckets;
-        for (std::size_t i = 0; i < scores.positions.size(); ++i) {
-            const std::int64_t p = scores.positions[i];
-            if (p < schedule.compare_from) {
-                continue;
-            }
-            auto& [positions, idx] = buckets[schedule.shape_at(p)];
-            positions.push_back(p);
-            idx.push_back(i);
-        }
-        for (const auto& [shape, bucket] : buckets) {
+        for (const auto& [shape, bucket] : shape_buckets(schedule, probes.at({layer, "router.scores"}))) {
             const std::string what =
                 g.set() + " L" + std::to_string(layer) + " schedule " + std::to_string(si) + " " + shape_name(shape);
             CAPTURE(what);
@@ -402,19 +360,10 @@ void check_golden(Blocks& b, const Golden& g, int layer, std::span<const Schedul
                 probes,
                 shape == Shape::Chunk ? chain : std::nullopt,
                 layer,
-                bucket.first,
-                bucket.second);
+                bucket.positions,
+                bucket.idx);
         }
     }
-}
-
-std::vector<Schedule> schedules_of(const std::string& set) {
-    for (const Run& run : dense_fast().runs) {
-        if (run.set == set) {
-            return run.schedules;
-        }
-    }
-    throw std::invalid_argument("no dense-fast run on " + set);
 }
 
 std::vector<Step> padding_steps(const Golden& g) {

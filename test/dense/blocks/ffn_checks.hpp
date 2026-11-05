@@ -10,14 +10,12 @@
 #include <string>
 #include <vector>
 
+#include "block_checks.hpp"
 #include "fixture.hpp"
 #include "selection.hpp"
 #include "ttiom/dense/step.hpp"
 
 namespace ttiom::test::dense {
-
-// The schedules of dense_fast()'s run on `set`.
-std::vector<Schedule> schedules_of(const std::string& set);
 
 // PerLayer at `layer` on each schedule, golden ffn.x overriding x and the golden routed output injected; per
 // Schedule::shape_at bucket of the positions from compare_from on: router.scores against a host double reference

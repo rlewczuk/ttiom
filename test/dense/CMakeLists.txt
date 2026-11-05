@@ -122,6 +122,24 @@ target_link_libraries(test_dense_ffn_route_host
 
 ttiom_add_test(NAME dense_ffn_route_host COMMAND test_dense_ffn_route_host LABEL host)
 
+# HC: the bf16 split.
+add_executable(test_dense_hc_host
+        test_dense_hc_host.cpp
+)
+
+target_include_directories(test_dense_hc_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_hc_host
+    PRIVATE
+        libttiom
+        ttiom_test_main
+)
+
+ttiom_add_test(NAME dense_hc_host COMMAND test_dense_hc_host LABEL host)
+
 # The device half on the real Model Directory; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
 add_executable(test_dense_runtime
         test_dense_runtime.cpp

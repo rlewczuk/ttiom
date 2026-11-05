@@ -20,6 +20,10 @@ Budgets of the default set, on a quiet machine:
 - the Quickcheck's `host` tests ≤ 150 s and its `device` tests ≤ 120 s together, so that the Quickcheck stays under 5 minutes while other agents load the machine (`device` raised from 60 s on 2026-11-05 for the DENSE Epic's device tests);
 - one device job (a `device-run --device` call, so also a whole `ctest -L device`) holds the device ≤ 15 min, preferably under 5. Longer device work is split into separate `device-run` jobs.
 
+Recorded exceptions (the DENSE Epic's ×2 rule, `002-ENGINE/DENSE` § Test time); one is not too slow while a quiet rerun stays within 1.2 × its time here:
+
+- `dense_blocks` (the entry; × 2 ≤ 60 s): 35.9 s at load 0.5–1.2 (36.4 s at load 11–19), × 2 = 71.8 s. HC's hyper-connection stages are composite TTNN ops, about 190 per real layer, and run in every part's cases; fused kernels are PERF's. The parts share one replay run and one allocation run (`test/dense/blocks/block_checks.hpp`). `002-ENGINE/DENSE/HC`; `002-ENGINE/DENSE/BLOCKS-ENTRY-SLOW` makes it faster.
+
 ### Opt-in tests
 
 - `model` (ctest label, pytest marker): needs the full model or most of the RAM.

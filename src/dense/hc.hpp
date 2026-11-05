@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <span>
+#include <utility>
+
+#include <ttnn/device.hpp>
+#include <ttnn/tensor/tensor.hpp>
+
+#include "ttiom/ops/sinkhorn.hpp"
+
+// DeepSeek-V4.1's hyper-connections (model.py 950-968, kernel.py 406-474; HC spec § Interfaces): the four fp32
+// streams packed as [1,1,R,4·5120], stream s in columns s·5120 ..; mixes per row pre [4], post [4] and comb [16],
+// comb column 4i+j = comb[i][j], i the input stream and j the output stream. Outputs are preallocated; the device
+// functions enqueue work on CQ0 only, and what they allocate is freed before they return.
+namespace ttiom::dense::hc {
+
+inline constexpr int kMixes = 24;  // (2 + 4) · 4
+
+// Host: hi = bf16(v) and lo = bf16(v − hi), each rounded to nearest even, as bf16 bit patterns; v − hi is exact in
+// fp32, so hi + lo carries 16 of v's 24 significand bits and lo's rounding the rest.
+void split_bf16(std::span<const float> v, std::span<std::uint16_t> hi, std::span<std::uint16_t> lo);
+
+// hi = bf16(x), lo = bf16(x − hi) on the device, fp32-exact (SFPU): x [1,1,R,W] fp32 TILE, hi and lo bf16 TILE of
+// x's shape.
+void split(const ttnn::Tensor& x, const ttnn::Tensor& hi, const ttnn::Tensor& lo);
+
+// Two bf16 [1,1,R,W] TILE views on the bytes of an fp32 [1,1,R,W] TILE DRAM tensor (docs/architecture.md § 4.4):
+// both have its page count at half the page size, so in each bank the first view takes the first half of the fp32
+// tensor's share and the second view the rest. Non-owning: `fp32` must outlive them.
+std::pair<ttnn::Tensor, ttnn::Tensor> halves_view(const ttnn::Tensor& fp32);
+
+// out [1,1,R,5120] fp32 = Σ_s mix[:, s] · stream s, for s = 0..3 in that order; mix [1,1,R,4] fp32.
+void pre(const ttnn::Tensor& streams, const ttnn::Tensor& mix, const ttnn::Tensor& out);
+
+// out stream j = post[:, j] · x + Σ_i comb[:, 4i+j] · residual stream i, in fp32; x [1,1,R,5120] bf16 or fp32,
+// residual and out [1,1,R,4·5120] fp32, distinct.
+void post(
+    const ttnn::Tensor& x,
+    const ttnn::Tensor& residual,
+    const ttnn::Tensor& post,
+    const ttnn::Tensor& comb,
+    const ttnn::Tensor& out);
+
+// rsqrt(mean(x²) + eps) per row, [1,1,R,1] fp32: x [1,1,R,W] fp32 TILE, x² and the row sum on the SFPU in fp32
+// (ttnn::sum's default for fp32). The statistic of mixes and of the block norms.
+ttnn::Tensor rms_scale(const ttnn::Tensor& x, float eps);
+
+// One sublayer's mix weights: hc_*_fn split into bf16 halves, [20480, 24] TILE (kn), and its Sinkhorn split's
+// parameters (hc_*_scale, hc_*_base, hc_sinkhorn_iters, hc_eps).
+struct MixWeights {
+    const ttnn::Tensor& fn_hi;
+    const ttnn::Tensor& fn_lo;
+    const ops::SinkhornParams& sinkhorn;
+};
+
+// mixes' scratch: x's halves, bf16 [1,1,R,20480] TILE, and the [1,1,R,24] fp32 TILE projection.
+struct MixScratch {
+    const ttnn::Tensor& x_hi;
+    const ttnn::Tensor& x_lo;
+    const ttnn::Tensor& mixes;
+};
+
+// Block.hc_mixes: mixes = (x · fn) · rsqrt(mean(x²) + norm_eps) over the row's 20,480 fp32 values, the projection
+// as x_hi·fn_hi + x_hi·fn_lo + x_lo·fn_hi (docs/architecture.md § 3.9); then ttiom::ops::split_sinkhorn into pre,
+// post, comb.
+void mixes(
+    const ttnn::Tensor& streams,
+    const MixWeights&,
+    const MixScratch&,
+    float norm_eps,
+    const ttnn::Tensor& pre,
+    const ttnn::Tensor& post,
+    const ttnn::Tensor& comb);
+
+}  // namespace ttiom::dense::hc

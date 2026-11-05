@@ -23,6 +23,18 @@ using Snapshot = std::vector<std::pair<std::string, std::vector<std::byte>>>;  /
 void expect_replay_equals_eager(
     ttiom::dense::LayerStack&, std::span<const ttiom::dense::Step> steps, const std::function<Snapshot()>& extra = {});
 
+// One entry that differs between the runs: the step's index, the entry's name ("extra <name>" for extra's), and
+// where its bytes first differ.
+struct ReplayMismatch {
+    std::size_t step;
+    std::string name;
+    std::string where;
+};
+// expect_replay_equals_eager's runs, returning the entries that differ instead of CHECKing them (a check shared by
+// several cases). REQUIREs the same entries in both runs. Leaves replay on.
+std::vector<ReplayMismatch> replay_mismatches(
+    ttiom::dense::LayerStack&, std::span<const ttiom::dense::Step> steps, const std::function<Snapshot()>& extra = {});
+
 // The device tensor's pages, read back raw on CQ0 (bytes as stored, TILE or ROW_MAJOR).
 std::vector<std::byte> raw_bytes(const ttnn::Tensor&);
 

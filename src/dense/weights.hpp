@@ -27,9 +27,15 @@ ttnn::Tensor upload_pack_tensor(ttnn::MeshDevice&, const DevicePack&, const Pack
 // upload_pack_tensor of each, in input order, with every check made before the first upload. The next piece is
 // read, across tensor boundaries, while one is copied to the device.
 std::vector<ttnn::Tensor> upload_pack_tensors(ttnn::MeshDevice&, const DevicePack&, std::span<const PackTensor* const>);
+// An fp32 tiled tensor as two bf16 TILE tensors of its logical shape, hi and lo of hc::split_bf16, made from its
+// pages (an fp32 tile and a bf16 tile hold their elements in the same order). std::invalid_argument for another
+// format or shape.
+std::pair<ttnn::Tensor, ttnn::Tensor> upload_pack_tensor_split(ttnn::MeshDevice&, const DevicePack&, const PackTensor&);
 
 // Dense device tensors by checkpoint name: every Pack tensor layers.L.* but ffn.experts.* and engram.*, plus
-// head.weight and norm.weight.
+// head.weight and norm.weight. layers.L.hc_attn_fn and hc_ffn_fn are uploaded as their bf16 halves only,
+// hc_*_fn.hi and hc_*_fn.lo (hc::split_bf16 of the Pack's fp32 pages, element for element; docs/architecture.md
+// § 3.9), so the fp32 tensor never reaches the device.
 class Weights {
 public:
     // layers: only these layers' tensors (default all); top: head and norm.

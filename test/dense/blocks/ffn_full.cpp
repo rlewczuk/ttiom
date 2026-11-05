@@ -6,33 +6,11 @@
 
 #include <doctest/doctest.h>
 
-#include <chrono>
-#include <iostream>
-
+#include "block_checks.hpp"
 #include "ffn_checks.hpp"
 #include "fixture.hpp"
 
 using namespace ttiom::test::dense;
-
-namespace {
-
-// Prints the case's time on scope exit.
-class Timed {
-public:
-    explicit Timed(const char* what) : what_(what), start_(std::chrono::steady_clock::now()) {}
-    ~Timed() {
-        const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start_;
-        std::clog << what_ << ": " << took.count() << " s\n";
-    }
-    Timed(const Timed&) = delete;
-    Timed& operator=(const Timed&) = delete;
-
-private:
-    const char* what_;
-    std::chrono::steady_clock::time_point start_;
-};
-
-}  // namespace
 
 TEST_SUITE("ffn") {
     TEST_CASE("FFN full: golden s2 and c1 at 0, 20 and 39") {

@@ -20,6 +20,23 @@ target_link_libraries(ttiom_dense_blocks_fixture
         ttiom_dense_test_support
 )
 
+# What the block parts' checks share (block_checks.hpp): the golden runs' helpers and the trace contract's runs,
+# one per binary for every part's named case. Linked by test_dense_blocks and every binary of ttiom_dense_full_test.
+add_library(ttiom_dense_block_checks STATIC
+        block_checks.cpp
+        block_checks.hpp
+)
+
+target_include_directories(ttiom_dense_block_checks
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(ttiom_dense_block_checks
+    PUBLIC
+        ttiom_dense_blocks_fixture
+)
+
 # A _full binary's default layers (kFullLayers), linked into each binary of ttiom_dense_full_test as an object, so
 # its static initializer is kept.
 add_library(ttiom_dense_full_default OBJECT
@@ -33,7 +50,9 @@ target_link_libraries(ttiom_dense_full_default
 
 add_executable(test_dense_blocks
         0_blocks.cpp  # BLOCKS-ENTRY's own cases; first in doctest's file order
-        # hc.cpp        (HC)
+        hc.cpp
+        hc_checks.cpp
+        hc_checks.hpp
         # attn.cpp      (ATTN)
         # compress.cpp  (COMPRESS)
         # indexer.cpp   (INDEXER)
@@ -50,15 +69,20 @@ target_include_directories(test_dense_blocks
 
 target_link_libraries(test_dense_blocks
     PRIVATE
+        ttiom_dense_block_checks
         ttiom_dense_blocks_fixture
 )
 
 # Exits 77 before any case while $TTIOM_MODEL_DIR holds no manifest.json. BLOCKS: open is the entry's one open
 # (~3.5 s quiet, up to ~7.5 s under disk contention; its reason is at the case), shared by every part's cases.
+# Recorded exception (docs/TESTING_MANUAL.md § Test duration): 35.9 s at load 0.5-1.2 (36.4 s at load 11-19), x 2 =
+# 71.8 s over DENSE's 60 s; HC's composite stages (~190 TTNN ops per real layer) run in every case's steps, already
+# with the one-op Sinkhorn split, post's slices hoisted and one replay and allocation run for all parts
+# (block_checks.hpp); fused HC kernels are PERF's (002-ENGINE/DENSE/HC; faster: 002-ENGINE/DENSE/BLOCKS-ENTRY-SLOW).
 ttiom_add_test(NAME dense_blocks COMMAND test_dense_blocks LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 
 # ttiom_dense_full_test(<part> <sources>...): a part's opt-in breadth (test/dense/blocks/<part>_full.cpp). Adds
-# test_dense_<part>_full from the sources, linked with ttiom_dense_blocks_fixture, and registers dense_<part>_full:
+# test_dense_<part>_full from the sources, linked with ttiom_dense_block_checks, and registers dense_<part>_full:
 # LABEL long, LOCKS device, TIMEOUT 600, NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR. It opens kFullLayers (dense-fast's 9
 # layers) unless its source calls configure_blocks. Each runs as its own device job of <= 5 minutes:
 #   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_<part>_full$'
@@ -66,10 +90,13 @@ function(ttiom_dense_full_test part)
     set(target test_dense_${part}_full)
     add_executable(${target} ${ARGN})
     target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/src)
-    target_link_libraries(${target} PRIVATE ttiom_dense_blocks_fixture ttiom_dense_full_default)
+    target_link_libraries(${target} PRIVATE ttiom_dense_block_checks ttiom_dense_blocks_fixture ttiom_dense_full_default)
     ttiom_add_test(NAME dense_${part}_full COMMAND ${target} LABEL long LOCKS device TIMEOUT 600
                    NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 endfunction()
 
 # FFN's breadth: golden s2 and c1 at layers 0, 20 and 39, and the padding rows at layers 14 and 39 too (~1 minute).
 ttiom_dense_full_test(ffn ffn_full.cpp ffn_checks.cpp ffn_checks.hpp)
+
+# HC's breadth: the Sinkhorn kernel set, golden s2 and c1 at layers 0, 1, 20 and 39, the lag pairs up to 38→39.
+ttiom_dense_full_test(hc hc_full.cpp hc_checks.cpp hc_checks.hpp)

@@ -25,6 +25,10 @@ struct ModelArgs {
     int moe_inter_dim = 0;        // the Shared Expert's hidden width
     double swiglu_limit = 0;      // the Shared Expert's clamp
     std::vector<int> engram_layer_ids;
+    double norm_eps = 0;        // every RMSNorm's and the hyper-connection mixes' statistic
+    double hc_eps = 0;          // the Sinkhorn split's
+    int hc_mult = 0;            // the streams
+    int hc_sinkhorn_iters = 0;  // the Sinkhorn split's
 
     // A missing key, or one of the wrong type: std::invalid_argument naming it.
     static ModelArgs parse(std::string_view json);

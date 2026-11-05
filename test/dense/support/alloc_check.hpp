@@ -4,6 +4,8 @@
 
 #include <cstddef>
 #include <functional>
+#include <string_view>
+#include <utility>
 
 #include <ttnn/device.hpp>
 
@@ -16,6 +18,10 @@ struct AllocTotals {
     std::size_t dram, l1;  // allocator()->get_statistics(...).total_allocated_bytes
 };
 AllocTotals alloc_totals(ttnn::MeshDevice&);
+
+// The DRAM and L1 totals before and after step(); prints both, after label when one is given.
+std::pair<AllocTotals, AllocTotals> allocation_around(
+    ttnn::MeshDevice&, const std::function<void()>& step, std::string_view label = {});
 
 // CHECKs that the DRAM and L1 totals are equal around step(); prints both.
 void expect_no_allocation(ttnn::MeshDevice&, const std::function<void()>& step);

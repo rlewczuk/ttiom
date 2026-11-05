@@ -6,6 +6,8 @@
 // the hc_post above until ffn_hc_post writes it. x_fp8 is the router's (FFN).
 
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -28,7 +30,11 @@ public:
 
     void run(int layer) override {
         Buffers& b = env_.buffers;
-        const HcSublayer& w = *layers_.at(static_cast<std::size_t>(layer));
+        const std::optional<HcSublayer>& sublayer = layers_.at(static_cast<std::size_t>(layer));
+        if (!sublayer) {
+            throw std::logic_error("hc_ffn: run at layer " + std::to_string(layer) + ", not a real layer");
+        }
+        const HcSublayer& w = *sublayer;
         env_.point("attn.out", layer, b.attn_out);
         hc::post(b.attn_out, b.streams, hc_.attn_mix_post, hc_.attn_mix_comb, b.streams_mid);
         env_.point("attn.stream", layer, b.streams_mid);

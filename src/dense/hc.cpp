@@ -130,6 +130,7 @@ void post(
     // The input stream loop is outermost, so each residual stream is sliced once; every y_j still adds its terms in
     // the order post · x, then i = 0..3.
     std::vector<ttnn::Tensor> y;
+    y.reserve(kN);
     for (std::uint32_t j = 0; j < kN; ++j) {
         y.push_back(ttnn::multiply(x, column(post, j), ttnn::DataType::FLOAT32));
     }

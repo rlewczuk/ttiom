@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <vector>
@@ -53,9 +54,9 @@ TEST_SUITE("hc") {
         ttiom::ops::SinkhornParams params{.scale = {}, .base = {}, .iters = 20, .eps = 1e-6f};
         std::copy(scale.begin(), scale.end(), params.scale.begin());
         std::copy(base.begin(), base.end(), params.base.begin());
-        const ttnn::Tensor pre = fp32_tile(std::vector<float>(rows * 4), rows, 4, dev);
-        const ttnn::Tensor post = fp32_tile(std::vector<float>(rows * 4), rows, 4, dev);
-        const ttnn::Tensor comb = fp32_tile(std::vector<float>(rows * 16), rows, 16, dev);
+        const ttnn::Tensor pre = fp32_tile(std::vector<float>(std::size_t{rows} * 4), rows, 4, dev);
+        const ttnn::Tensor post = fp32_tile(std::vector<float>(std::size_t{rows} * 4), rows, 4, dev);
+        const ttnn::Tensor comb = fp32_tile(std::vector<float>(std::size_t{rows} * 16), rows, 16, dev);
         ttiom::ops::split_sinkhorn(in, params, pre, post, comb);
         for (const auto& [name, got] : {std::pair{"pre", &pre}, std::pair{"post", &post}, std::pair{"comb", &comb}}) {
             CAPTURE(name);

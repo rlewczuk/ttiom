@@ -5,6 +5,8 @@
 // attn_norm into attn_in. x's halves for the mixes sit on streams_mid, idle until hc_ffn's hc_post writes it.
 
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -27,7 +29,11 @@ public:
 
     void run(int layer) override {
         Buffers& b = env_.buffers;
-        const HcSublayer& w = *layers_.at(static_cast<std::size_t>(layer));
+        const std::optional<HcSublayer>& sublayer = layers_.at(static_cast<std::size_t>(layer));
+        if (!sublayer) {
+            throw std::logic_error("hc_attn: run at layer " + std::to_string(layer) + ", not a real layer");
+        }
+        const HcSublayer& w = *sublayer;
         ttnn::Tensor& mix = layer == 0 ? hc_.one_hot_pre_mix : hc_.pre_mix;
         env_.point("attn.pre_mix", layer, mix);
         hc::mixes(

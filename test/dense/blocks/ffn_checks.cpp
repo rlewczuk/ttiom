@@ -23,6 +23,7 @@
 
 #include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/distributed.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
 
 #include "block_checks.hpp"
 #include "dense/eager_mode.hpp"
@@ -75,8 +76,18 @@ struct Kept {
     std::size_t all = 0;
 };
 
+constexpr std::size_t kTile = 32, kFace = 16;
+
+// The element offset of (r, c), c a multiple of 16, in the pages of a [1,1,R,W] TILE tensor: the tiles row-major, a
+// tile 32 × 32 elements in four 16 × 16 faces, row-major in each.
+std::size_t tile_offset(std::size_t r, std::size_t c, std::size_t W) {
+    const std::size_t tile = ((r / kTile) * (W / kTile)) + (c / kTile);
+    const std::size_t face = (((r % kTile) / kFace) * 2) + ((c % kTile) / kFace);
+    return (tile * kTile * kTile) + (face * kFace * kFace) + ((r % kFace) * kFace);
+}
+
 // Rows [0, rows) of a [1,1,R,W] TILE or ROW_MAJOR tensor, from its raw pages (a host untilize of the whole tensor
-// costs ~10x more at R = 2,048). A TILE page is 32 × 32 elements in four 16 × 16 faces, row-major in each.
+// costs ~10x more at R = 2,048).
 Kept keep(const ttnn::Tensor& t, int rows) {
     const std::vector<std::byte> raw = raw_bytes(t);
     const std::size_t W = t.logical_shape()[-1];
@@ -90,13 +101,9 @@ Kept keep(const ttnn::Tensor& t, int rows) {
         return k;
     }
     k.valid.resize(n);
-    constexpr std::size_t kTile = 32, kFace = 16;
     for (std::size_t r = 0; r < static_cast<std::size_t>(rows); ++r) {
         for (std::size_t c = 0; c < W; c += kFace) {
-            const std::size_t tile = ((r / kTile) * (W / kTile)) + (c / kTile);
-            const std::size_t face = (((r % kTile) / kFace) * 2) + ((c % kTile) / kFace);
-            const std::size_t at = ((tile * kTile * kTile) + (face * kFace * kFace) + ((r % kFace) * kFace)) * es;
-            std::memcpy(k.valid.data() + (((r * W) + c) * es), raw.data() + at, kFace * es);
+            std::memcpy(k.valid.data() + (((r * W) + c) * es), raw.data() + (tile_offset(r, c, W) * es), kFace * es);
         }
     }
     return k;
@@ -139,20 +146,37 @@ struct Handed {
     std::vector<std::uint16_t> x;
 };
 
-// Junk in rows [rows, R) of a [1,1,R,width] fp32 junk tensor: ((r * 37 + c) mod 20001) - 10000, finite and
-// |v| <= 1e4; the valid rows 0.
-void write_padding_junk(const ttnn::Tensor& junk, int rows) {
-    const auto R = static_cast<int>(junk.logical_shape()[-2]);
-    const auto width = static_cast<int>(junk.logical_shape()[-1]);
-    std::vector<float> host(static_cast<std::size_t>(R) * width, 0.0f), keep_alive;
-    for (int r = rows; r < R; ++r) {
-        for (int c = 0; c < width; ++c) {
-            host[(static_cast<std::size_t>(r) * width) + c] = static_cast<float>(((r * 37 + c) % 20001) - 10000);
+float junk_value(std::size_t r, std::size_t c) {
+    return static_cast<float>(static_cast<int>(((r * 37) + c) % 20001) - 10000);
+}
+
+// Junk in rows [rows, R) of a [1,1,R,W] fp32 TILE junk tensor: ((r * 37 + c) mod 20001) - 10000, finite and
+// |v| <= 1e4; the valid rows 0. Built in page order: tt-metal's host tilize (write_rows) of the whole tensor costs
+// ~0.2 s at R = 2,048. At R = 32 the tensor is read back through tt-metal's untilize, which proves the page order.
+void write_padding_junk(ttnn::Tensor junk, int rows) {
+    const auto R = static_cast<std::size_t>(junk.logical_shape()[-2]);
+    const auto W = static_cast<std::size_t>(junk.logical_shape()[-1]);
+    std::vector<float> pages(R * W, 0.0f);
+    for (auto r = static_cast<std::size_t>(rows); r < R; ++r) {
+        for (std::size_t c = 0; c < W; c += kFace) {
+            float* face_row = pages.data() + tile_offset(r, c, W);
+            for (std::size_t i = 0; i < kFace; ++i) {
+                face_row[i] = junk_value(r, c + i);
+            }
         }
     }
-    HostRows dst{.tensor = junk};
-    write_rows(dst, keep_alive, std::move(host));
-    tt::tt_metal::distributed::Finish(junk.device()->mesh_command_queue(0));
+    auto& queue = junk.device()->mesh_command_queue(0);
+    ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(pages.data()), junk);
+    tt::tt_metal::distributed::Finish(queue);
+    if (R == kTile) {
+        std::vector<float> want(R * W, 0.0f);
+        for (auto r = static_cast<std::size_t>(rows); r < R; ++r) {
+            for (std::size_t c = 0; c < W; ++c) {
+                want[(r * W) + c] = junk_value(r, c);
+            }
+        }
+        REQUIRE(junk.to_vector<float>() == want);
+    }
 }
 
 bool bitwise_equal(std::span<const float> a, std::span<const float> b) {

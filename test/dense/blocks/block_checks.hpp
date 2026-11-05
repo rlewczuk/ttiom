@@ -98,8 +98,8 @@ private:
 
 // The trace contract (TRACE) of every merged block stage, which all run on the fixture's stack. Each run below
 // happens once per binary, in the first case that asks for it, and each part's named case CHECKs its result, so a
-// part adds its buffers here instead of running the same steps again. In dense_blocks (quiet, load 3-5): the replay
-// run ~4.2 s (BLOCKS: smoke pays it), the allocation run ~2.8 s (FFN's case).
+// part adds its buffers here instead of running the same steps again. In dense_blocks (quiet, load 1-5): the replay
+// run ~3.7 s (BLOCKS: smoke pays it), the allocation run ~2.7 s (FFN's case).
 
 // "<PART>: replay equals eager": expect_replay_equals_eager's runs (the untraced one under an empty EagerMode) over
 // s2's 20-row Prefill from 0, 4 Decode steps and a 16-row Score Window, all with Logits::All, with every part's own

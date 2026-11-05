@@ -151,7 +151,9 @@ TEST_CASE("BLOCKS: configure_blocks after the open throws") {
 }
 
 // The six steps run twice, untraced under an empty EagerMode and replayed: the replay check's run, shared with every
-// part's "replay equals eager" (block_checks.hpp), which this case pays for (~4.2 s quiet, load 3-5).
+// part's "replay equals eager" (block_checks.hpp), which this case pays for. ~3.8-3.9 s quiet (load 3-7), ~4.4-4.7 s
+// at load 6-12, up to ~5.3 s at load ~8 and ~6.9 s at load 18-22, the untraced steps' dispatch most of it; no faster
+// version keeps its coverage (002-ENGINE/DENSE/BLOCKS-CASES-OVER-5S-UNDER-LOAD).
 TEST_CASE("BLOCKS: smoke") {
     BlocksCase c;
     const ReplayRecord& run = replay_record(*c);
@@ -170,10 +172,14 @@ TEST_CASE("BLOCKS: smoke") {
     }
 
     Routes routes;
-    // The guard: every piece of state it restores changed inside one, then checked after it.
+    // The guard: every piece of state it restores changed inside one, then checked after it. The step runs first,
+    // replayed (an eager one costs ~0.5 s; the replay run covers eager then replay), and the settings change after it.
     EagerMode mode;
     {
         BlocksCase inner;
+        inner->stack.run(golden_step(g, Mode::Decode, 0, 1));
+        REQUIRE(inner->stack.position() == 1);
+        REQUIRE(!inner->log.calls.empty());
         testing::set_eager(inner->stack, &mode);
         testing::set_replay(inner->stack, false);
         inner->ref_moe.only_layers(std::set<int>{0});
@@ -181,9 +187,6 @@ TEST_CASE("BLOCKS: smoke") {
         fill_junk(*inner, 1.0f);
         REQUIRE(!all_zero(inner->moe.junk(32)));
         REQUIRE(!all_zero(inner->engram.junk(32)));
-        inner->stack.run(golden_step(g, Mode::Decode, 0, 1));
-        REQUIRE(inner->stack.position() == 1);
-        REQUIRE(!inner->log.calls.empty());
     }
     CHECK(c->stack.position() == 0);
     CHECK(c->log.calls.empty());

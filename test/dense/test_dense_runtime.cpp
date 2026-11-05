@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <tt-metalium/allocator.hpp>
@@ -157,26 +158,38 @@ bool uploaded(const std::string& name, const std::vector<int>& layers) {
         layers.begin(), layers.end(), [&](int L) { return name.starts_with("layers." + std::to_string(L) + "."); });
 }
 
-// The step's rows of embed.weight, read from the Pack by offset: rows × 5120 bf16.
+// Expected embeddings come from the Pack, one O_DIRECT read of a row (10 KiB) by offset, never from the engine's
+// table. Such a read skips the page cache: ~0.2 ms on a quiet /v/data1, but ~8 ms while another job writes to that
+// QLC drive, and the cases with 2,048-row steps read ~4,100 rows each (33 s per case in one Quickcheck). So each
+// distinct row is read once per process, and tokens() draws from a pool of 257 ids spread over the vocabulary.
 std::vector<std::byte> embedding_rows(std::span<const std::int32_t> tokens) {
+    static std::unordered_map<std::int32_t, std::vector<std::byte>> read_rows;
     const PackTensor& embed = model_dir().embedding();
     const std::size_t row = std::size_t{kDim} * 2;
     std::vector<std::byte> out(tokens.size() * row);
     ttiom::io::AlignedBuffer buf;
     for (std::size_t i = 0; i < tokens.size(); ++i) {
-        const auto bytes =
-            pack().read({.file = embed.bytes.file, .offset = embed.bytes.offset + (tokens[i] * row), .size = row}, buf);
-        std::memcpy(out.data() + (i * row), bytes.data(), row);
+        auto [it, missed] = read_rows.try_emplace(tokens[i]);
+        if (missed) {
+            const auto bytes = pack().read(
+                {.file = embed.bytes.file, .offset = embed.bytes.offset + (tokens[i] * row), .size = row}, buf);
+            it->second.assign(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(row));
+        }
+        std::memcpy(out.data() + (i * row), it->second.data(), row);
     }
     return out;
 }
 
+// Pseudo-random tokens from a pool of 257 distinct ids, rows 0 and kVocab - 1 included; the LCG's high bits pick
+// the id (its low bits have short periods).
 std::vector<std::int32_t> tokens(int rows, std::uint32_t seed) {
+    constexpr std::uint32_t kPool = 257;
     std::vector<std::int32_t> t(rows);
     std::uint32_t s = seed;
     for (auto& v : t) {
         s = (s * 1'664'525U) + 1'013'904'223U;
-        v = static_cast<std::int32_t>(s % kVocab);
+        const std::uint32_t j = (s >> 16) % kPool;
+        v = static_cast<std::int32_t>(j * std::uint32_t{kVocab - 1} / (kPool - 1));
     }
     return t;
 }

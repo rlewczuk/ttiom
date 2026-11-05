@@ -72,6 +72,9 @@ TEST_SUITE("determinism") {
         }
     }
 
+    // ~2.5 s quiet (load 0.1-6), up to 5.4 s at load ~25; no faster version keeps its coverage: fewer runs or
+    // picks give fewer jittered task orderings (002-ENGINE/HOSTEXP-DETERMINISM-FAST,
+    // 002-ENGINE/DETERMINISM-JITTER-UNDER-LOAD).
     TEST_CASE("y is identical bit for bit over 20 runs with jittered task timing") {
         ThreadPool pool(ThreadPoolOptions{th::first_cpus(16), 2000, 200});
         for (const auto& [name, b] : batches()) {

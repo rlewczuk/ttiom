@@ -24,3 +24,4 @@ target_link_libraries(ttiom_test_main
 )
 
 add_subdirectory(dense)
+add_subdirectory(devexp)

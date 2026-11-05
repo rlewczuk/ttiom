@@ -95,6 +95,7 @@ endif()
 
 add_subdirectory(cache)
 add_subdirectory(convert)
+add_subdirectory(devexp)
 add_subdirectory(host)
 add_subdirectory(loader)
 add_subdirectory(placement)

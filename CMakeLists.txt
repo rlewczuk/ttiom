@@ -97,6 +97,7 @@ target_link_libraries(libttiom
 )
 
 add_subdirectory(src/cache)
+add_subdirectory(src/devexp)
 add_subdirectory(src/host)
 add_subdirectory(src/loader)
 add_subdirectory(src/placement)

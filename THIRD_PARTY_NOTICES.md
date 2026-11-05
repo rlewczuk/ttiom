@@ -57,7 +57,8 @@ plain CPU torch; the parts copied unchanged are named below.
   `python/src/ttiom/ref/rounding.py` and `python/src/ttiom/ref/kernels.py`: the
   activation rounding (the scale bit tricks, floors and clamps of `act_quant`
   and `fp4_act_quant`) and the host wrappers of its kernels (names, parameters,
-  asserts and shapes), with the tilelang kernels replaced by torch code.
+  asserts and shapes), with the tilelang kernels replaced by torch code; and
+  `test/support/devexp/act_quant.cpp`: the same `act_quant` rounding in C++.
 - `inference/convert.py` (sha256
   `035028340479145594a81d6084a8424e57363adf83c0d5983914783d95614d76`) →
   `python/src/ttiom/ref/quant.py`: the FP4 table and the low-nibble-first

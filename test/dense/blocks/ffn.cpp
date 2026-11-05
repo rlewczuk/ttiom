@@ -16,9 +16,10 @@
 using namespace ttiom::test::dense;
 
 TEST_SUITE("ffn") {
-    // ~4.6 s quiet (load 3-7; once 6.8 s at load 4.5, 002-ENGINE/DENSE/HC-GOLDEN-SLOW-OUTLIER), ~5.6-6.3 s at load
-    // 4.5-22: it pays for golden_run at 0, which HC: golden s2 at 0 reads too (block_checks.hpp); no faster version
-    // keeps its coverage (002-ENGINE/DENSE/BLOCKS-CASES-OVER-5S-UNDER-LOAD).
+    // ~4.6-4.9 s quiet (load 1-7), the same cold (s2's golden files evicted), ~5.6-6.8 s at load 4.5-22: it pays for
+    // golden_run at 0 (~4.1-4.4 s of device runs; the golden reads and reference scores ~0.47 s, warm or cold), which
+    // HC: golden s2 at 0 reads too (block_checks.hpp); no faster version keeps its coverage
+    // (002-ENGINE/DENSE/BLOCKS-CASES-OVER-5S-UNDER-LOAD, 002-ENGINE/DENSE/HC-GOLDEN-SLOW-OUTLIER).
     TEST_CASE("FFN: golden s2 at 0") {
         BlocksCase c;
         check_golden(*c, c->s2, 0, schedules_of("s2"));

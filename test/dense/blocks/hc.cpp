@@ -186,8 +186,9 @@ void check_pre_post(const Golden& g, ttnn::MeshDevice& device) {
 }  // namespace
 
 // The golden cases read golden_run (block_checks.hpp), shared with FFN's: at 0 FFN's case pays for it (HC's ~0.3 s),
-// at 1 HC's ~4.4 s quiet (load 3-5): the time of HC's composite stages in each step
-// (002-ENGINE/DENSE/BLOCKS-ENTRY-SLOW).
+// at 1 HC's ~4.3-5.4 s quiet (load 1-4), the same cold (s2's golden files evicted; HC's own reads 0.01-0.03 s), up to
+// ~4.5 s at load 10.6: the device time of HC's composite stages in each step (002-ENGINE/DENSE/BLOCKS-ENTRY-SLOW,
+// 002-ENGINE/DENSE/HC-GOLDEN-SLOW-OUTLIER).
 TEST_SUITE("hc") {
     TEST_CASE("HC: golden s2 at 0") {
         BlocksCase c;

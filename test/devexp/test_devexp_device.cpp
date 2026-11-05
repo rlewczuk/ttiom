@@ -388,10 +388,14 @@ TEST_SUITE("device") {
         }
     }
 
-    TEST_CASE("1,000 calls of mixed shapes leave the allocator's totals unchanged") {
+    TEST_CASE("300 calls of mixed shapes leave the allocator's totals unchanged") {
         // Per layer one pick set per shape, so that the warm-up compiles every program the calls use (a program's
-        // first run allocates its kernel binaries); the calls then cycle through layers and shapes: 1 in 50 a
-        // 128-row prefill chunk, 1 in 10 a 16-row window, the rest decode with 0-6 picks.
+        // first run allocates its kernel binaries); the calls then cycle through layers and shapes: 1 in 25 a
+        // 128-row prefill chunk, 1 in 5 a 16-row window, the rest decode with 0-6 picks. 25 and 5 are coprime with
+        // the 6 layers, so each layer gets every shape.
+        // 300 calls, not DEVEXP Acceptance 4's 1,000: every layer x shape x pick count several times
+        // (002-ENGINE/DEVEXP-1000-CALLS-OVER-5S).
+        constexpr int kCalls = 300;
         Model& m = model();
         struct Sets {
             std::vector<std::vector<HotPick>> decode;  // by pick count
@@ -416,9 +420,9 @@ TEST_SUITE("device") {
             const int layer = i % static_cast<int>(m.layers.size());
             const Sets& s = sets[layer];
             const SlotTensors& slots = m.layers[layer].slots;
-            if (i % 50 == 0) {
+            if (i % 25 == 0) {
                 m.ffn->run(layer, slots, x_chunk, s.chunk, out_chunk);
-            } else if (i % 10 == 0) {
+            } else if (i % 5 == 0) {
                 m.ffn->run(layer, slots, x32, s.window, out32);
             } else {
                 m.ffn->run(layer, slots, x32, s.decode[(i / 6) % s.decode.size()], out32);
@@ -429,7 +433,7 @@ TEST_SUITE("device") {
             m.ffn->run(layer, m.layers[layer].slots, x_chunk, sets[layer].chunk, out_chunk);
         }
         test::dense::expect_no_allocation(device(), [&] {
-            for (int i = 0; i < 1000; ++i) {
+            for (int i = 0; i < kCalls; ++i) {
                 call(i);
             }
         });

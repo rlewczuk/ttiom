@@ -27,8 +27,7 @@ ttiom_add_test(NAME host_devexp COMMAND test_devexp --test-suite=host LABEL host
 set_tests_properties(host_devexp PROPERTIES
     ENVIRONMENT TT_METAL_MOCK_CLUSTER_DESC_PATH=${PROJECT_SOURCE_DIR}/test/data/convert/blackhole_P150.yaml
 )
-# ~11 s quiet (15 s at load 17): the 1,000-call case takes ~4.8 s quiet, 5.9 s at load 18 (eager calls at ~0.3 ms
-# of host dispatch per op; Acceptance 4 asks for >= 1,000 calls).
+# ~7.5 s quiet (Quickcheck, load 2-15); its longest case (decode, 0 to 6 picks) ~2.2 s.
 ttiom_add_test(NAME devexp_device COMMAND test_devexp --test-suite=device LABEL device NEEDS TTIOM_DATA_DIR)
 # DENSE's 2,048-row prefill chunk (Acceptance 1, prefill) on two layers: 14.3 s quiet (22 s at load 18), most of it
 # the host emulation (~860 GMAC); writes nothing but tt-metal's kernel cache:

@@ -42,7 +42,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - **Focused tests** while developing (one per TDD cycle, never the whole Quickcheck):
   - `scripts/quickcheck -R '<ctest regex>'`;
   - one doctest case: `cmake --build build && scripts/device-run --device --timeout 300 -- build/test/<exe> --test-case='<name>'`;
-  - Python tests: `set -a; . .cswd/machine.env; set +a; uv run --project python pytest python/tests/<file>` (machine.env puts the temp files on the large disk); tests marked `device` are skipped unless run under `scripts/device-run --device`.
+  - Python tests: `set -a; . .cswd/machine.env; set +a; uv run --project python pytest python/tests/<file>` (machine.env puts the temp files on the large disk); without `-m` it leaves out the `model` and `long` tests (select them with `-m model`, `-m long` or by node ID, `docs/TESTING_MANUAL.md` § Opt-in tests); tests marked `device` are skipped unless run under `scripts/device-run --device`.
 
   Tests that never open the device need no lock.
 - **Test temp files** (`docs/TESTING_MANUAL.md` § Test temp files): after your Issue is merged (`status done`), canceled or failed for good, run `scripts/clean-tmp` in its Worktree before `cswctl cleanup`; run it also in any scratch worktree you made (the verifier's tip worktree, the Epic closer's), before removing it. It removes only this checkout's temp directories (under `TTIOM_TMP_DIR` and `TTIOM_TEST_TMP_DIR`), and nothing while a process uses them (exit 75: report it, never kill). Never remove another checkout's temp files, or the main checkout's, or anything in `/dev/shm` but your checkout's directory under `TTIOM_TEST_TMP_DIR`, through `clean-tmp`.

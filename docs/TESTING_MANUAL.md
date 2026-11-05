@@ -24,6 +24,7 @@ Budgets of the default set, on a quiet machine:
 
 - `model` (ctest label, pytest marker): needs the full model or most of the RAM.
 - `long` (ctest label, pytest marker): any other test too long for the default set. `ttiom_add_test(... LABEL long)` (TIMEOUT 3600 s by default; add `LOCKS device` or `ram` as needed); in Python `@pytest.mark.long`, run by the ctest entry `pytest_long`.
+- A pytest run without `-m` leaves out the `model` and `long` items (`python/tests/conftest.py`; the summary says how many), so a plain run of a file or directory runs only the default set and its `device`/`ram` items skip without their lock. Any `-m` expression decides on its own (`-m model`, `-m long`, `-m "not device"`), and a test named by its node ID (`<file>::<test>`, `<file>::<test>[<id>]`, `<file>::<Class>`) runs without `-m`. `-k` does not select an opt-in test.
 - Each opt-in test has its run command in a comment at its registration (or in the test file). A `long` test that opens the device runs as its own job, entry by entry, each within the device-hold limit:
 
 ```sh

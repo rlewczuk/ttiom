@@ -55,7 +55,7 @@ C++: `ttiom::test::RefDump` reads the model sets, which use the REF dump layout.
 
 Integrity: `scripts/golden verify` (or `cd $TTIOM_DATA_DIR/refdata && sha256sum -c SHA256SUMS`) fails on a changed, missing or unlisted file, a leftover `*.tmp/`, or a writable set.
 
-`python/tests/ref/test_golden_kernels.py` measures REF's kernels against the kernel sets: `uv run --project python pytest python/tests/ref/test_golden_kernels.py -s` prints the per-case table.
+`python/tests/ref/test_golden_kernels.py` measures REF's kernels against the kernel sets: `uv run --project python pytest -m long python/tests/ref/test_golden_kernels.py -s` (it is `long`) prints the per-case table.
 
 ## Capturing (while the RTX 5090 exists)
 

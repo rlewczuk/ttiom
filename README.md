@@ -186,7 +186,7 @@ set -a; . .cswd/machine.env; set +a; uv run --project python pytest
 
 Their markers (`python/tests/conftest.py`; `--strict-markers` is on):
 - `device`, `ram`: skipped unless that lock is in `TTIOM_LOCKS_HELD`, so run under `scripts/device-run --device` or `--ram`;
-- `model`, `long`: for selection only (`-m model`, `-m long`); the default entries leave them out;
+- `model`, `long`: left out of a run without `-m`; select them with `-m model`, `-m long`, or by naming a test's node ID (`docs/TESTING_MANUAL.md` § Opt-in tests);
 - `needs("TTIOM_<X>", ...)`: skipped while one of these path options is unset.
 
 `scripts/check-style` checks the C++ files with clang-format (tt-metal's `.clang-format`) and `python/` with ruff; `scripts/check-style --fix` rewrites them. quickcheck runs it first.

@@ -255,11 +255,66 @@ def pytest_configure(config):
         config.pluginmanager.register(_FixtureLines(), "ttiom-fixture-lines")
     config.addinivalue_line("markers", "device: opens the device; skipped unless the device lock is held")
     config.addinivalue_line("markers", "ram: uses most of the RAM; skipped unless the ram lock is held")
-    config.addinivalue_line("markers", "model: uses the full model; for selection only")
     config.addinivalue_line(
-        "markers", "long: too long for the default run (docs/TESTING_MANUAL.md); for selection only"
+        "markers", "model: uses the full model; left out unless -m selects it or its node ID is named"
+    )
+    config.addinivalue_line(
+        "markers",
+        "long: too long for the default run (docs/TESTING_MANUAL.md); left out unless -m selects it or its node ID"
+        " is named",
     )
     config.addinivalue_line("markers", "needs(*names): skip unless these path options are set (ttiom.paths.NAMES)")
+
+
+OPT_IN = ("model", "long")
+_LEFT_OUT = pytest.StashKey[int]()
+
+
+def pytest_collection_modifyitems(config, items):
+    # docs/TESTING_MANUAL.md § Opt-in tests: without -m, the model and long items are left out, except one named by
+    # its node ID. Any -m expression decides on its own.
+    if config.getoption("markexpr"):
+        return
+    named = _named_node_ids(config)
+    kept, left_out = [], []
+    for item in items:
+        if any(item.get_closest_marker(name) for name in OPT_IN) and not _is_named(item.nodeid, named):
+            left_out.append(item)
+        else:
+            kept.append(item)
+    if left_out:
+        config.hook.pytest_deselected(items=left_out)
+        items[:] = kept
+    config.stash[_LEFT_OUT] = len(left_out)
+
+
+def _named_node_ids(config) -> list[str]:
+    # The command-line arguments with "::", as node IDs: their path relative to the rootdir, as items have it.
+    ids = []
+    for arg in config.args:
+        path, sep, rest = arg.partition("::")
+        if not sep:
+            continue
+        full = Path(os.path.abspath(config.invocation_params.dir / path))
+        try:
+            path = full.relative_to(config.rootpath).as_posix()
+        except ValueError:
+            pass
+        ids.append(f"{path}::{rest}")
+    return ids
+
+
+def _is_named(nodeid: str, named: list[str]) -> bool:
+    return any(nodeid == id_ or nodeid.startswith((f"{id_}::", f"{id_}[")) for id_ in named)
+
+
+def pytest_terminal_summary(terminalreporter, config):
+    left_out = config.stash.get(_LEFT_OUT, 0)
+    if left_out:
+        terminalreporter.write_line(
+            f"{left_out} model/long items left out: select them with -m model / -m long"
+            " (docs/TESTING_MANUAL.md § Opt-in tests)"
+        )
 
 
 def pytest_runtest_setup(item):

@@ -68,7 +68,8 @@ if(UV_EXECUTABLE)
   ttiom_add_test(NAME pytest_model COMMAND ${pytest} -m model -rs --durations=0
                  --deselect ${profile}::test_resume_on_the_gpu --deselect ${profile}::test_source_ref_equals_the_hook
                  LABEL model WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # The two profile pytests take the ram and gpu locks per job, so each has its own entry. Deadline = quiet time
+  # The two profile pytests take the ram and gpu locks per job, so each has its own entry; with no -m they run because
+  # they are named by node ID (python/tests/conftest.py leaves out model items otherwise). Deadline = quiet time
   # + 3600 s of lock waits, then the test stops its job and skips with a note (-rs lists it);
   # TIMEOUT = (deadline + 120 s per stop after it) / 0.8, rounded up to 100 s; test_profile.py checks these
   # against its constants. Resume: (600 + 3600 + 2 x 120) / 0.8 = 5550 (a1's stop after the test's own SIGTERM

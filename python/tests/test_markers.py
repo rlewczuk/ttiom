@@ -137,9 +137,112 @@ def test_on_the_host():
 """
 
 
-def test_model_marks_a_test_for_selection_only(inner):
+def test_model_selects_the_model_tests(inner):
     inner.makepyfile(test_model=MODEL_TEST)
     inner.runpytest("-m", "model", "test_model.py").assert_outcomes(passed=1, deselected=1)
+
+
+OPT_IN_TESTS = """
+import pytest
+
+@pytest.mark.model
+def test_on_the_full_model():
+    pass
+
+@pytest.mark.long
+def test_too_long_for_the_default_run():
+    pass
+
+def test_on_the_host():
+    pass
+"""
+
+
+def test_a_run_without_m_leaves_out_the_model_and_long_tests_and_says_how_to_select_them(inner):
+    inner.makepyfile(test_opt_in=OPT_IN_TESTS)
+    result = inner.runpytest("test_opt_in.py")
+    result.assert_outcomes(passed=1, deselected=2)
+    result.stdout.fnmatch_lines(["2 model/long items left out: select them with -m model / -m long *"])
+
+
+@pytest.mark.parametrize(
+    "expression, passed, deselected",
+    [("model", 1, 2), ("long", 1, 2), ("not device", 3, 0)],
+)
+def test_any_m_expression_decides_on_its_own(inner, expression, passed, deselected):
+    inner.makepyfile(test_opt_in=OPT_IN_TESTS)
+    result = inner.runpytest("-m", expression, "test_opt_in.py")
+    result.assert_outcomes(passed=passed, deselected=deselected)
+    result.stdout.no_fnmatch_line("*left out: select them*")
+
+
+PARAMETRIZED_MODEL_TEST = """
+import pytest
+
+@pytest.mark.model
+@pytest.mark.parametrize("layer", [0, 1])
+def test_on_the_full_model(layer):
+    pass
+
+@pytest.mark.model
+def test_on_the_full_model_again():
+    pass
+
+def test_on_the_host():
+    pass
+"""
+
+
+@pytest.mark.parametrize(
+    "node_id, passed",
+    [
+        ("test_opt_in.py::test_on_the_full_model[0]", 1),
+        ("test_opt_in.py::test_on_the_full_model", 2),
+    ],
+)
+def test_a_model_test_named_by_its_node_id_runs_without_m(inner, node_id, passed):
+    inner.makepyfile(test_opt_in=PARAMETRIZED_MODEL_TEST)
+    inner.runpytest(node_id).assert_outcomes(passed=passed)
+
+
+def test_a_directory_run_leaves_out_a_module_marked_model(inner):
+    sub = inner.mkpydir("sub")
+    (sub / "test_marked_module.py").write_text(
+        "import pytest\n\npytestmark = pytest.mark.model\n\ndef test_a():\n    pass\n"
+    )
+    (sub / "test_host.py").write_text("def test_b():\n    pass\n")
+    inner.runpytest("sub").assert_outcomes(passed=1, deselected=1)
+
+
+CLASS_MODEL_TEST = """
+import pytest
+
+@pytest.mark.model
+class TestOnTheFullModel:
+    def test_one(self):
+        pass
+
+    def test_two(self):
+        pass
+"""
+
+
+def test_a_model_test_named_by_an_absolute_path_runs_without_m(inner):
+    path = inner.makepyfile(test_opt_in=PARAMETRIZED_MODEL_TEST)
+    inner.runpytest(f"{path}::test_on_the_full_model_again").assert_outcomes(passed=1)
+
+
+def test_a_model_test_named_from_a_subdirectory_runs_without_m(inner, monkeypatch):
+    sub = inner.mkpydir("sub")
+    (sub / "test_opt_in.py").write_text(PARAMETRIZED_MODEL_TEST)
+    monkeypatch.chdir(sub)
+    inner.runpytest("test_opt_in.py::test_on_the_full_model_again").assert_outcomes(passed=1)
+
+
+def test_a_model_test_method_named_by_class_runs_without_m(inner):
+    inner.makepyfile(test_opt_in=CLASS_MODEL_TEST)
+    inner.runpytest("test_opt_in.py::TestOnTheFullModel::test_two").assert_outcomes(passed=1)
+    inner.runpytest("test_opt_in.py::TestOnTheFullModel").assert_outcomes(passed=2)
 
 
 def test_selecting_model_with_no_model_tests_exits_0(inner):

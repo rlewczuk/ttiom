@@ -141,15 +141,15 @@ TEST_CASE("Recording: Prefill 100, Prefill 20, Score 16 and Decode 1 on s2 make 
     // refdata disk (002-ENGINE/DENSE-HARNESS-RECORDING-SLOW-OUTLIER). The recording hook logs before it delegates.
     const InjectOnly no_moe(s.moe, {});
     struct Planned {
-        Mode mode;
         std::int64_t start, rows;
+        Mode mode;
         int R;
     };
     const Planned planned[] = {
-        {Mode::Prefill, 0, 100, 2'048},
-        {Mode::Prefill, 100, 20, 32},
-        {Mode::Score, 120, 16, 32},
-        {Mode::Decode, 136, 1, 32}};
+        {0, 100, Mode::Prefill, 2'048},
+        {100, 20, Mode::Prefill, 32},
+        {120, 16, Mode::Score, 32},
+        {136, 1, Mode::Decode, 32}};
     EagerMode m;
     Eager eager(*s.stack, m);
     for (const Planned& p : planned) {

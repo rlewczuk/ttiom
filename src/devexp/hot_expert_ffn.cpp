@@ -279,7 +279,7 @@ struct HotExpertFfn::State {
 
     void allocate_prefill_tables(int largest) {
         table_rows = devexp::max_prefill_rows(largest, max_rows);
-        pass_cap = table_rows / (2 * devexp::kMaxGroupRows);  // >= the groups, so >= the passes
+        pass_cap = table_rows / (std::size_t{2} * devexp::kMaxGroupRows);  // >= the groups, so >= the passes
         const std::uint32_t alignment = device.allocator()->get_alignment(mt::BufferType::DRAM);
         index_stride = (static_cast<std::size_t>(largest) * 2 + alignment - 1) / alignment * alignment / 2;
         weight_align = std::size_t{device.allocator()->get_num_banks(mt::BufferType::DRAM)} * kTile;
@@ -543,7 +543,8 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots) {
         s.h_buf = s.zeros(tile_spec(DataType::BFLOAT16, {1, S, kTile, kInter}));
         s.y_buf = s.zeros(tile_spec(DataType::FLOAT32, {1, S, kTile, kDim}));
         for (std::uint32_t slot = 0; slot < S; ++slot) {
-            s.y_slot.push_back(view(s.y_buf, tile_spec(DataType::FLOAT32, {1, 1, kTile, kDim}), slot * (kDim / kTile)));
+            s.y_slot.push_back(
+                view(s.y_buf, tile_spec(DataType::FLOAT32, {1, 1, kTile, kDim}), std::uint64_t{slot} * (kDim / kTile)));
         }
     }
     for (const std::uint16_t count : slots) {

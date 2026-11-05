@@ -150,7 +150,7 @@ std::vector<std::byte> pack(std::span<const float> w, TensixFormat format, int r
     // Each tile's values row-major, the tiles row by row (row_major_input = true).
     std::vector<float> tiled(w.size());
     const int tiles_per_row = cols / kTile;
-    for (std::size_t t = 0; t < tiled.size() / (kTile * kTile); ++t) {
+    for (std::size_t t = 0; t < tiled.size() / (static_cast<std::size_t>(kTile) * kTile); ++t) {
         const int tr = static_cast<int>(t) / tiles_per_row;
         const int tc = static_cast<int>(t) % tiles_per_row;
         for (int i = 0; i < kTile; ++i) {

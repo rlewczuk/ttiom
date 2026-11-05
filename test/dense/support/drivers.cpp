@@ -132,26 +132,29 @@ public:
 private:
     Probe probed(const ProbeKey& k, const Step& step) const {
         const auto rows = static_cast<std::int64_t>(step.tokens.size());
+        if (rows < 1) {
+            throw std::logic_error("driver: probe of an empty step at " + std::to_string(step.start_pos));
+        }
         Probe p;
         p.positions.resize(static_cast<std::size_t>(rows));
         for (std::int64_t r = 0; r < rows; ++r) {
             p.positions[static_cast<std::size_t>(r)] = step.start_pos + r;
         }
+        // A point holds floats or indices; out_of_range means it holds the other kind, or none.
         try {
             const auto v = mode_.probed(k.point, k.layer);
             p.values = {{rows, static_cast<std::int64_t>(v.size()) / rows}, {v.begin(), v.end()}};
-            return p;
         } catch (const std::out_of_range&) {
+            try {
+                const auto v = mode_.probed_indices(k.point, k.layer);
+                p.indices = {{rows, static_cast<std::int64_t>(v.size()) / rows}, {v.begin(), v.end()}};
+            } catch (const std::out_of_range&) {
+                throw std::logic_error(
+                    "driver: no point read the probe " + k.point + " at layer " + std::to_string(k.layer) +
+                    " in the step at " + std::to_string(step.start_pos));
+            }
         }
-        try {
-            const auto v = mode_.probed_indices(k.point, k.layer);
-            p.indices = {{rows, static_cast<std::int64_t>(v.size()) / rows}, {v.begin(), v.end()}};
-            return p;
-        } catch (const std::out_of_range&) {
-        }
-        throw std::logic_error(
-            "driver: no point read the probe " + k.point + " at layer " + std::to_string(k.layer) + " in the step at " +
-            std::to_string(step.start_pos));
+        return p;
     }
 
     // Rows [0, n) of the key's KV source state, n the groups complete at `end` - 1.

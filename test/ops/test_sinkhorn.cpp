@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -154,9 +155,9 @@ Outputs reference(std::span<const float> mixes, const SinkhornParams& p) {
             rows_by(eps);
             cols_by(eps);
         }
-        for (int i = 0; i < 4; ++i) {
-            for (int k = 0; k < 4; ++k) {
-                o.comb[r * 16 + 4 * i + k] = c[i][k];
+        for (std::size_t i = 0; i < 4; ++i) {
+            for (std::size_t k = 0; k < 4; ++k) {
+                o.comb[(static_cast<std::size_t>(r) * 16) + (4 * i) + k] = c[i][k];
             }
         }
     }
@@ -439,7 +440,7 @@ TEST_CASE("one trace holds two call sites and replays with new mixes") {
     for (int replay = 1; replay <= 3; ++replay) {
         CAPTURE(replay);
         for (std::size_t i = 0; i < 2; ++i) {
-            mixes[i] = random_mixes(32, 100 * replay + i);
+            mixes[i] = random_mixes(32, (100 * static_cast<std::uint64_t>(replay)) + i);
             write_mixes(sites[i], mixes[i]);
         }
         ttnn::operations::trace::execute_trace(mesh, trace, ttnn::QueueId(0), false);

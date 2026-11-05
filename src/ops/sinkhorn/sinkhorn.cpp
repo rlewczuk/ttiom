@@ -40,7 +40,8 @@ namespace {
 using namespace tt::tt_metal;
 using ttnn::Tensor;
 
-enum Kernel : std::uint32_t { reader_kernel = 0, writer_kernel = 1, compute_kernel = 2 };
+// The kernels' handles: their order in desc.kernels.
+constexpr KernelHandle reader_kernel = 0, writer_kernel = 1, compute_kernel = 2;
 
 constexpr std::uint32_t num_common_args = 27;  // scale[3], base[24]
 

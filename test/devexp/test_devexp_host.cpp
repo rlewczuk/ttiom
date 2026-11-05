@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <random>
 #include <stdexcept>
@@ -170,8 +171,9 @@ TEST_SUITE("host") {
             }
             CHECK(same);
             // Rotating the pages by one row of tiles rotates the rows by 32.
-            std::vector<std::byte> rotated(pages.begin() + pages.size() / 2, pages.end());
-            rotated.insert(rotated.end(), pages.begin(), pages.begin() + pages.size() / 2);
+            const auto half = static_cast<std::ptrdiff_t>(pages.size() / 2);
+            std::vector<std::byte> rotated(pages.begin() + half, pages.end());
+            rotated.insert(rotated.end(), pages.begin(), pages.begin() + half);
             const Matrix r = unpack(rotated, format, rows, cols);
             CHECK(r.row(0)[5] == m.shifted(32).row(0)[5]);
             CHECK(r.row(40)[90] == m.shifted(32).row(40)[90]);
@@ -221,7 +223,9 @@ TEST_SUITE("host") {
             };
             std::vector<std::vector<float>> want;
             for (const Pick& p : picks) {
-                const std::vector<float> xr(x.begin() + p.row * dim, x.begin() + (p.row + 1) * dim);
+                const std::vector<float> xr(
+                    x.begin() + static_cast<std::ptrdiff_t>(p.row) * dim,
+                    x.begin() + static_cast<std::ptrdiff_t>(p.row + 1) * dim);
                 want.push_back(
                     p.ffn == &e ? reference(xr, w1, w3, w2, dim, inter, p.weight)
                                 : reference(
@@ -234,7 +238,8 @@ TEST_SUITE("host") {
                                       p.weight));
             }
             for (std::size_t i = 0; i < picks.size(); ++i) {
-                const std::vector<float> g(got.begin() + i * dim, got.begin() + (i + 1) * dim);
+                const auto at = static_cast<std::ptrdiff_t>(i) * dim;
+                const std::vector<float> g(got.begin() + at, got.begin() + at + dim);
                 CHECK(rel_l2(g, want[i]) < 1e-6);
             }
             // Row 2 adds expert 3 before expert 9; row 1 has no picks.
@@ -263,7 +268,7 @@ TEST_SUITE("host") {
 
     TEST_CASE("picks outside the contract are refused") {
         using ttiom::HotPick;
-        auto refused = [](std::vector<HotPick> picks) {
+        auto refused = [](const std::vector<HotPick>& picks) {
             try {
                 ttiom::devexp::check_picks(4, 32, picks);
             } catch (const std::invalid_argument&) {
@@ -331,6 +336,7 @@ TEST_SUITE("host") {
 
     TEST_CASE("prefill passes refuse a row with more than 6 picks: the tables hold 6 per row") {
         std::vector<ttiom::HotPick> picks;
+        picks.reserve(6);
         for (std::int16_t s = 0; s < 6; ++s) {
             picks.push_back({3, s, s, 0.1F});
         }
@@ -342,6 +348,7 @@ TEST_SUITE("host") {
     TEST_CASE("prefill passes: large groups split at 128 rows, passes hold at most 2R rows and `slots` groups") {
         using ttiom::HotPick;
         std::vector<HotPick> picks;
+        picks.reserve(300);
         for (int r = 0; r < 300; ++r) {
             picks.push_back({r, 1, 1, 1.0F});  // slot 1: 128 + 128 + 44 rows
         }

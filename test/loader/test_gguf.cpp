@@ -179,7 +179,9 @@ void update_file(const std::filesystem::path& path, const std::vector<char>& byt
     constexpr std::size_t block = 4096;
     for (std::size_t at = 0; at < bytes.size(); at += block) {
         const std::size_t n = std::min(block, bytes.size() - at);
-        if (at + n > old.size() || !std::equal(bytes.begin() + at, bytes.begin() + at + n, old.begin() + at)) {
+        const auto first = static_cast<std::ptrdiff_t>(at);
+        const auto last = static_cast<std::ptrdiff_t>(at + n);
+        if (at + n > old.size() || !std::equal(bytes.begin() + first, bytes.begin() + last, old.begin() + first)) {
             f.seekp(static_cast<std::streamoff>(at));
             f.write(bytes.data() + at, static_cast<std::streamsize>(n));
         }

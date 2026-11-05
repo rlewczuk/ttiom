@@ -56,6 +56,7 @@ struct Routes {
 
 std::vector<std::pair<int, int>> every_layer(int rows) {
     std::vector<std::pair<int, int>> v;
+    v.reserve(kLayers);
     for (int L = 0; L < kLayers; ++L) {
         v.emplace_back(L, rows);
     }

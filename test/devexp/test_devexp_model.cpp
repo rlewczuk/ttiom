@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -166,7 +167,9 @@ void check_layer(int layer, const std::vector<Call>& layer_calls, Totals& totals
     }
     const std::vector<int> experts(picked.begin(), picked.end());
     for (std::size_t g0 = 0; g0 < experts.size(); g0 += kSlots) {
-        const std::vector<int> group(experts.begin() + g0, experts.begin() + std::min(experts.size(), g0 + kSlots));
+        const std::vector<int> group(
+            experts.begin() + static_cast<std::ptrdiff_t>(g0),
+            experts.begin() + static_cast<std::ptrdiff_t>(std::min(experts.size(), g0 + kSlots)));
         placement::Placement placement;
         placement.slots.assign(kLayers, 0);
         placement.slots[layer] = kSlots;
@@ -232,7 +235,9 @@ void check_layer(int layer, const std::vector<Call>& layer_calls, Totals& totals
                 placed[p.row] = true;
             }
             for (int r = 0; r < c.rows; ++r) {
-                const auto row = [&](const std::vector<float>& v) { return std::span(v).subspan(r * kDim, kDim); };
+                const auto row = [&](const std::vector<float>& v) {
+                    return std::span(v).subspan(static_cast<std::size_t>(r) * kDim, kDim);
+                };
                 if (!placed[r]) {
                     CHECK(std::all_of(row(got).begin(), row(got).end(), [](float v) { return v == 0.0F; }));
                     continue;

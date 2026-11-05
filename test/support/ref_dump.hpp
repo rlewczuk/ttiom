@@ -87,6 +87,7 @@ public:
         {
             std::vector<std::jthread> pool;
             const auto n = std::min<std::size_t>(std::max(threads, 1u), paths.size());
+            pool.reserve(n);
             for (std::size_t t = 0; t < n; ++t) {
                 pool.emplace_back([&] {
                     for (std::size_t i; (i = next.fetch_add(1)) < paths.size();) {
@@ -105,7 +106,12 @@ public:
             if (errors[i]) {
                 std::rethrow_exception(errors[i]);
             }
-            out.push_back(std::move(*opened[i]));
+            // Each index was taken by one thread, which opened it or set its error.
+            std::optional<RefDump>& dump = opened[i];
+            if (!dump) {
+                throw std::logic_error("RefDump::open_all: " + paths[i].string() + " was neither opened nor failed");
+            }
+            out.push_back(std::move(*dump));
         }
         return out;
     }

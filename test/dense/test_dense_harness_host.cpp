@@ -161,7 +161,7 @@ TEST_CASE("engram_contribution: bf16(float(engram.in) + contribution) is golden 
             CAPTURE(layer);
             CAPTURE(first);
             const HostTensor<float> c = engram_contribution(g, layer, first, count);
-            REQUIRE(c.shape == std::vector<std::int64_t>{count, 4 * kDim});
+            REQUIRE(c.shape == std::vector<std::int64_t>{count, std::int64_t{4} * kDim});
             const HostTensor<float> x = g.rows(layer, "engram.in", first, count);
             const HostTensor<float> in = g.rows(layer, "in", first, count);
             REQUIRE(x.data.size() == c.data.size());

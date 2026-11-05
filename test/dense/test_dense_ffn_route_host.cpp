@@ -56,7 +56,9 @@ Routed route(const Staging& s, const std::vector<float>& bias) {
 }
 
 std::vector<std::int32_t> row_of(const std::vector<std::int32_t>& v, int r) {
-    return {v.begin() + (r * kParams.k), v.begin() + ((r + 1) * kParams.k)};
+    return {
+        v.begin() + (static_cast<std::ptrdiff_t>(r) * kParams.k),
+        v.begin() + (static_cast<std::ptrdiff_t>(r + 1) * kParams.k)};
 }
 
 // The Spec's weights for the given picks: unbiased scores, their fp32 sum in pick order, w / (sum + 1e-20f) × 1.5f.
@@ -66,6 +68,7 @@ std::vector<float> expected_weights(Staging& s, int r, const std::vector<std::in
         sum += s.score(r, id);
     }
     std::vector<float> w;
+    w.reserve(picks.size());
     for (const std::int32_t id : picks) {
         w.push_back(s.score(r, id) / (sum + 1e-20f) * 1.5f);
     }

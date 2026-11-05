@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <iostream>
@@ -59,7 +60,7 @@ struct Routes {
             REQUIRE(xs.size() == static_cast<std::size_t>(in.rows) * kDim);
             for (int r = 0; r < in.rows; ++r) {
                 const std::int64_t p = in.step.start_pos + r;
-                const auto at = static_cast<std::size_t>(r) * in.k;
+                const auto at = static_cast<std::ptrdiff_t>(r) * in.k;
                 picks[p].assign(in.picks.begin() + at, in.picks.begin() + at + in.k);
                 weights[p].assign(in.weights.begin() + at, in.weights.begin() + at + in.k);
                 std::vector<std::uint16_t>& row = x[p];

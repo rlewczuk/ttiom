@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <map>
 
 #include <cmath>
@@ -106,8 +107,9 @@ std::vector<PrefillPass> prefill_passes(int slots, int R, std::span<const HotPic
     for (auto& [slot, list] : by_slot) {
         std::sort(list.begin(), list.end(), [](const HotPick* a, const HotPick* b) { return a->row < b->row; });
         for (std::size_t at = 0; at < list.size(); at += kMaxGroupRows) {
-            const std::size_t end = std::min(list.size(), at + kMaxGroupRows);
-            groups.push_back({static_cast<std::uint16_t>(slot), {list.begin() + at, list.begin() + end}});
+            const auto first = list.begin() + static_cast<std::ptrdiff_t>(at);
+            const auto last = list.begin() + static_cast<std::ptrdiff_t>(std::min(list.size(), at + kMaxGroupRows));
+            groups.push_back({static_cast<std::uint16_t>(slot), {first, last}});
         }
     }
     std::vector<PrefillPass> passes;

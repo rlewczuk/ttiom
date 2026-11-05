@@ -282,7 +282,9 @@ TEST_CASE("open_all opens every file in parallel, in path order, and names the f
     TempDir dir;
     const std::vector<char> data(4, 0);
     std::vector<std::filesystem::path> paths;
-    for (int i = 0; i < 40; ++i) {
+    constexpr int kFiles = 40;
+    paths.reserve(kFiles);
+    for (int i = 0; i < kFiles; ++i) {
         paths.push_back(write_file(
             dir.path / ("d" + std::to_string(i) + ".safetensors"),
             R"({"__metadata__":{"i":")" + std::to_string(i) +

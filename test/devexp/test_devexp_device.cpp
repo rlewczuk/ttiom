@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <future>
 #include <map>
 #include <memory>
@@ -73,6 +74,7 @@ const Base& base(TensixFormat format, int matrix) {
             }
         }
         std::vector<Base> out;
+        out.reserve(built.size());
         for (auto& b : built) {
             out.push_back(b.get());
         }
@@ -111,7 +113,7 @@ Layer make_layer(int S, TensixFormat gate_up, TensixFormat down, int seed, std::
                     tt::tt_metal::PageConfig(ttnn::Layout::TILE),
                     tt::tt_metal::MemoryConfig{})),
             &device());
-        const std::size_t row_bytes = b.pages.size() / b.tile_rows;
+        const auto row_bytes = static_cast<std::ptrdiff_t>(b.pages.size() / b.tile_rows);
         for (int s = 0; s < S; ++s) {
             const int rotation = (7 * order[s] + 3 * m + seed) % b.tile_rows;
             std::vector<std::byte> pages(b.pages.begin() + rotation * row_bytes, b.pages.end());
@@ -330,7 +332,7 @@ TEST_SUITE("device") {
         }
         // One FFN chain and the same summation order (ARCH § 5.2): the same bits.
         CHECK(same == 16 * static_cast<std::size_t>(kDim));
-        CHECK(std::all_of(b.begin() + 16 * kDim, b.end(), [](float v) { return v == 0.0F; }));
+        CHECK(std::all_of(b.begin() + std::ptrdiff_t{16} * kDim, b.end(), [](float v) { return v == 0.0F; }));
     }
 
     TEST_CASE("a repeated call and permuted picks give the same bits") {
@@ -376,7 +378,9 @@ TEST_SUITE("device") {
             const std::vector<float> b = run_call(5, R, xs, moved(picks));
             double worst = 0;
             for (int r = 0; r < rows; ++r) {
-                const auto row = [&](const std::vector<float>& v) { return std::span(v).subspan(r * kDim, kDim); };
+                const auto row = [&](const std::vector<float>& v) {
+                    return std::span(v).subspan(static_cast<std::size_t>(r) * kDim, kDim);
+                };
                 worst = std::max(worst, rel_l2(row(b), row(a)));
             }
             MESSAGE("R ", R, ": largest row rel. L2 between the two placements ", worst);
@@ -482,6 +486,7 @@ TEST_SUITE("long") {
         const int R = dense::Config{}.chunk_tokens;
         HotExpertFfn ffn(device(), R);
         std::vector<std::uint16_t> slots;
+        slots.reserve(m.layers.size());
         for (const Layer& l : m.layers) {
             slots.push_back(l.slots.count);
         }
@@ -493,7 +498,8 @@ TEST_SUITE("long") {
             x.insert(
                 x.end(),
                 distinct.begin(),
-                distinct.begin() + std::min(distinct.size(), static_cast<std::size_t>(R) * kDim - x.size()));
+                distinct.begin() + static_cast<std::ptrdiff_t>(
+                                       std::min(distinct.size(), static_cast<std::size_t>(R) * kDim - x.size())));
         }
         for (const int layer : {0, 2}) {
             CAPTURE(layer);

@@ -17,7 +17,7 @@ The **default set** is what the Quickcheck runs: the ctest labels `host` and `de
 Budgets of the default set, on a quiet machine:
 
 - one ctest entry ≤ 60 s, except `pytest_host`, which is the sum of its items and counts only toward the `host` budget. A TIMEOUT ends a hung test; it does not make room for a slow one, so one above the label's default needs its reason at the registration (e.g. the sanitizer builds' slowdown);
-- the Quickcheck's `host` tests ≤ 150 s and its `device` tests ≤ 60 s together, so that the Quickcheck stays under 5 minutes while other agents load the machine;
+- the Quickcheck's `host` tests ≤ 150 s and its `device` tests ≤ 120 s together, so that the Quickcheck stays under 5 minutes while other agents load the machine (`device` raised from 60 s on 2026-11-05 for the DENSE Epic's device tests);
 - one device job (a `device-run --device` call, so also a whole `ctest -L device`) holds the device ≤ 15 min, preferably under 5. Longer device work is split into separate `device-run` jobs.
 
 ### Opt-in tests

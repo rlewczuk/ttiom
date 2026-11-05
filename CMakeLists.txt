@@ -104,6 +104,7 @@ add_subdirectory(src/placement)
 add_subdirectory(src/tokenizer)
 add_subdirectory(src/ops/rounding)
 add_subdirectory(src/ops/row_write)
+add_subdirectory(src/ops/sinkhorn)
 
 add_executable(ttiom
         app/main.cpp

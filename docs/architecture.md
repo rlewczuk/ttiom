@@ -640,7 +640,7 @@ One row per function on `model.py`'s decode and prefill paths (`Transformer.forw
 | 34 | kernel.py `fp4_act_quant` 127–204 (E2M1 with E8M0/32 or E4M3/16 scales) | device | device | `ttiom::ops::round_fp4_e2m1`: new op | gap: new op (tt-metal has no FP4 activation rounding) | ROUNDING |
 | 35 | kernel.py `fp8_gemm` 207–307 | device | device | `ttnn::linear` over bf16 weights (row 2); LoFi (exact products on FP8-rounded inputs), fp32 accumulation (§ 3.9) | fits | DENSE |
 | 36 | kernel.py `sparse_attn` 310–403 | device | device | `sparse_sdpa` (row 17) | fits *(E1)* | DENSE |
-| 37 | kernel.py `hc_split_sinkhorn` 406–474 | device | device | `mhc_split_sinkhorn` (row 24) | check (row 24) | DENSE |
+| 37 | kernel.py `hc_split_sinkhorn` 406–474 | device | device | `ttiom::ops::split_sinkhorn` (`002-ENGINE/DENSE/OP-SINKHORN`, § 1.4): fp32 on the SFPU, one 32-row tile per SFPU vector set with lane = row, values unpacked straight to DST; rows1024 within 2.4e-7 of golden | fits | DENSE |
 | 38 | kernel.py `fp4_gemm` 477–591 | device | device | `sparse_matmul` over bfp4_b/bfp8_b slots (row 21) | fits *(E2)* | DEVEXP |
 
 **Reused experimental ops** (`research/tt-metal-op-coverage-facts.md` §§ 1, 6; constraints read from their validation code at `962a1f71e69`):
@@ -649,7 +649,7 @@ One row per function on `model.py`'s decode and prefill paths (`Transformer.forw
 |---|---|---|---|
 | `sparse_sdpa` | yes (Blackhole-only, single chip) | yes: H = 64 is a multiple of 32, `v_dim` = `K_DIM` = 512 | yes, S = 1/16/32 *(E1)* |
 | `topk_large_indices` | yes (Blackhole-only) | k = 512 and 2,048 are multiples of 16; rows up to 2³⁰ | yes, 32 rows *(E6)* |
-| `mhc_split_sinkhorn` | no mesh requirement found | n = 4: needs mixes width ≥ 24 and n² ≤ 32 | TILE fp32, any row count: check (row 24) |
+| `mhc_split_sinkhorn` | no mesh requirement found | n = 4: needs mixes width ≥ 24 and n² ≤ 32 | not used: its selection matmuls and eltwise ops read fp32 through srcA/srcB as TF32 (rows1024: comb max abs 2.3e-3, against HC's bound of 1e-3); the Sinkhorn path is row 37 |
 | `indexer_score_dsa` | validation mentions mesh transports; single-device path to confirm | 32 index heads × 128 | written for prefill: check (row 13) |
 | `csa_compressor` | — | bf16 only, `[1,1,S,2·512]` | not used (row 12) |
 | `rotary_embedding_indexed` | requires a 2D mesh (a 1×1 MeshDevice may qualify) | TILE caches per layer | check (row 10) |

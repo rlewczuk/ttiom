@@ -32,6 +32,8 @@ struct Schedule {
     std::vector<Segment> segments;
     std::int64_t compare_from;
     std::vector<PlannedStep> steps(int chunk_tokens = 2048) const;
+    // The shape of the segment holding position `pos`; throws std::out_of_range outside [0, segments.back().end).
+    Shape shape_at(std::int64_t pos) const;
 };
 // One golden set in one mode; ref_set names the set whose REF report gives the floor.
 // golden_routed: the set holds the routed output at every layer and position.

@@ -49,10 +49,10 @@ std::uint32_t bf16_bits(float f) {  // round to nearest even, as fp32 bits; no N
 
 }  // namespace
 
-TEST_CASE("to_steps: s2's prefill, Score16 and Decode schedules as the Spec's table gives them") {
+TEST_CASE("to_steps: s2's prefill, Rows32 + Decode and Score16 schedules as the Spec's table gives them") {
     const auto& runs = dense_fast().runs;
     const Run& s2_run = *std::find_if(runs.begin(), runs.end(), [](const Run& r) { return r.set == "s2"; });
-    // dense_fast(): s2 prefill [0, 200), Rows32, Score16, Decode over [0, 204).
+    // dense_fast(): s2 prefill [0, 200), Rows32 [0, 196) + Decode [196, 204), Score16 [0, 204).
     const auto prefill = to_steps(s2(), s2_run.schedules[0], 2'048);
     REQUIRE(prefill.size() == 1);
     CHECK(prefill[0].mode == Mode::Prefill);
@@ -60,20 +60,30 @@ TEST_CASE("to_steps: s2's prefill, Score16 and Decode schedules as the Spec's ta
     CHECK(prefill[0].tokens.size() == 200);
     CHECK(prefill[0].logits == Logits::Last);
 
+    const auto rows = to_steps(s2(), s2_run.schedules[1], 2'048);
+    REQUIRE(rows.size() == 15);  // 6 × 32 + 4, then 8 × 1
+    for (std::size_t k = 0; k < rows.size(); ++k) {
+        const Step& s = rows[k];
+        CAPTURE(s.start_pos);
+        if (k < 7) {
+            CHECK(s.mode == Mode::Prefill);
+            CHECK(s.logits == Logits::None);
+            CHECK(s.start_pos == static_cast<std::int64_t>(32 * k));
+            CHECK(s.tokens.size() == (k < 6 ? 32U : 4U));
+        } else {
+            CHECK(s.mode == Mode::Decode);
+            CHECK(s.start_pos == static_cast<std::int64_t>(196 + (k - 7)));
+            CHECK(s.tokens.size() == 1);
+            CHECK(s.logits == (s.start_pos >= 199 ? Logits::Last : Logits::None));
+        }
+    }
+
     const auto score = to_steps(s2(), s2_run.schedules[2], 2'048);
     REQUIRE(score.size() == 13);  // 12 × 16 + 12
     CHECK(std::all_of(
         score.begin(), score.end(), [](const Step& s) { return s.mode == Mode::Score && s.logits == Logits::All; }));
     CHECK(score.back().start_pos == 192);
     CHECK(score.back().tokens.size() == 12);
-
-    const auto decode = to_steps(s2(), s2_run.schedules[3], 2'048);
-    REQUIRE(decode.size() == 204);
-    for (const Step& s : decode) {
-        CAPTURE(s.start_pos);
-        CHECK(s.mode == Mode::Decode);
-        CHECK(s.logits == (s.start_pos >= 199 ? Logits::Last : Logits::None));
-    }
 }
 
 TEST_CASE("to_steps: every dense_fast() schedule of s2 and c1, one Step per PlannedStep") {

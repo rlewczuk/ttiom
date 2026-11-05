@@ -23,7 +23,11 @@ constexpr SetSize kCs2{"cs2", 15217, 32, 256};
 constexpr SetSize kL1{"l1", 17000, 4, 64};
 constexpr SetSize kL1Inject{"l1-inject", 17000, 32, 0};
 constexpr std::int64_t kLongCompared = 1024;  // l1-inject's last rows with every point
-constexpr std::int64_t kFastTail = 256;       // c1's positions run in the other modes
+// dense-fast's shape boundaries: odd, so a ratio-2 group spans each one; the Score16 step straddles c1's T.
+constexpr std::int64_t kS2DecodeFrom = 196;
+constexpr std::int64_t kC1Rows32From = 1967;
+constexpr std::int64_t kC1Score16From = 1999;
+constexpr std::int64_t kC1DecodeFrom = 2015;
 
 std::vector<int> all_layers() {
     std::vector<int> out(40);
@@ -42,14 +46,8 @@ Schedule whole(const SetSize& s, Shape shape) { return {{{shape, 0, s.end()}}, 0
 
 Schedule prefill_only(const SetSize& s) { return {{{Shape::Chunk, 0, s.n_tokens}}, 0}; }
 
-// A chunk prefill of [0, from), then `shape` over [from, D).
-Schedule tail(const SetSize& s, Shape shape, std::int64_t from) {
-    return {{{Shape::Chunk, 0, from}, {shape, from, s.end()}}, from};
-}
-
 Selection make_fast() {
     const std::vector<int> layers{0, 1, 2, 3, 14, 20, 21, 24, 39};
-    const std::int64_t from = kC1.n_tokens - kFastTail;
     return {
         "dense-fast",
         "device",
@@ -58,16 +56,20 @@ Selection make_fast() {
              kS2.name,
              RefMode::PerLayer,
              layers,
-             {prefill_only(kS2), whole(kS2, Shape::Rows32), whole(kS2, Shape::Score16), whole(kS2, Shape::Decode)},
+             {prefill_only(kS2),
+              {{{Shape::Rows32, 0, kS2DecodeFrom}, {Shape::Decode, kS2DecodeFrom, kS2.end()}}, 0},
+              whole(kS2, Shape::Score16)},
              true},
             {kC1.name,
              kC1.name,
              RefMode::PerLayer,
              layers,
              {prefill_only(kC1),
-              tail(kC1, Shape::Rows32, from),
-              tail(kC1, Shape::Score16, from),
-              tail(kC1, Shape::Decode, from)},
+              {{{Shape::Chunk, 0, kC1Rows32From},
+                {Shape::Rows32, kC1Rows32From, kC1Score16From},
+                {Shape::Score16, kC1Score16From, kC1DecodeFrom},
+                {Shape::Decode, kC1DecodeFrom, kC1.end()}},
+               kC1Rows32From}},
              true},
         },
     };
@@ -139,6 +141,17 @@ std::vector<PlannedStep> Schedule::steps(int chunk_tokens) const {
         }
     }
     return out;
+}
+
+Shape Schedule::shape_at(std::int64_t pos) const {
+    for (const Segment& s : segments) {
+        if (s.begin <= pos && pos < s.end) {
+            return s.shape;
+        }
+    }
+    throw std::out_of_range(
+        "Schedule::shape_at: position " + std::to_string(pos) + " outside [0, " +
+        std::to_string(segments.empty() ? 0 : segments.back().end) + ")");
 }
 
 const Selection& dense_fast() {

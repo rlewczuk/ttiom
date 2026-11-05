@@ -224,12 +224,13 @@ std::vector<std::int64_t> iota(std::int64_t first, std::int64_t count) {
     return v;
 }
 
-// dense_fast()'s s2 schedules: Chunk [0, 200), Rows32 and Score16 over [0, 204).
+// dense_fast()'s s2 schedule whose first segment has `shape`: Chunk [0, 200), Rows32 [0, 196) + Decode [196, 204),
+// Score16 [0, 204).
 const Schedule& s2_schedule(Shape shape) {
     for (const Run& run : dense_fast().runs) {
         if (run.set == "s2") {
             for (const Schedule& sc : run.schedules) {
-                if (sc.segments.size() == 1 && sc.segments[0].shape == shape) {
+                if (sc.segments.front().shape == shape) {
                     return sc;
                 }
             }

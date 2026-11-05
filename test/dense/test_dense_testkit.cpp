@@ -11,9 +11,11 @@
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "golden.hpp"
@@ -406,11 +408,10 @@ TEST_CASE("the selections hold the spec's table") {
         std::vector<std::string>{
             "dense-fast device",
             "s2->s2 per-layer " + fast +
-                " routed: Chunk[0,200) cf 0 | Rows32[0,204) cf 0 | Score16[0,204) cf 0 | "
-                "Decode[0,204) cf 0",
+                " routed: Chunk[0,200) cf 0 | Rows32[0,196) Decode[196,204) cf 0 | Score16[0,204) cf 0",
             "c1->c1 per-layer " + fast +
-                " routed: Chunk[0,2000) cf 0 | Chunk[0,1744) Rows32[1744,2032) cf 1744 | "
-                "Chunk[0,1744) Score16[1744,2032) cf 1744 | Chunk[0,1744) Decode[1744,2032) cf 1744",
+                " routed: Chunk[0,2000) cf 0 | "
+                "Chunk[0,1967) Rows32[1967,1999) Score16[1999,2015) Decode[2015,2032) cf 1967",
         });
     const std::string full = " routed: Chunk[0,{T}) Decode[{T},{D}) cf 0 | Rows32[0,{D}) cf 0 | Score16[0,{D}) cf 0";
     auto with = [](std::string s, const std::string& t, const std::string& d) {
@@ -451,10 +452,11 @@ TEST_CASE("Schedule::steps splits each segment into steps of its shape") {
     const Run& s2 = dense_fast().runs[0];
     const Run& c1 = dense_fast().runs[1];
     using V = std::vector<std::string>;
-    CHECK(describe(c1.schedules[1].steps(2048)) == V{"Chunk 0+1744", "Rows32 1744+32 x9"});
-    CHECK(describe(c1.schedules[2].steps(2048)) == V{"Chunk 0+1744", "Score16 1744+16 x18"});
-    CHECK(describe(c1.schedules[3].steps(2048)) == V{"Chunk 0+1744", "Decode 1744+1 x288"});
-    CHECK(describe(s2.schedules[1].steps(2048)) == V{"Rows32 0+32 x6", "Rows32 192+12"});
+    CHECK(describe(s2.schedules[1].steps(2048)) == V{"Rows32 0+32 x6", "Rows32 192+4", "Decode 196+1 x8"});
+    CHECK(describe(s2.schedules[2].steps(2048)) == V{"Score16 0+16 x12", "Score16 192+12"});
+    CHECK(
+        describe(c1.schedules[1].steps(2048)) ==
+        V{"Chunk 0+1967", "Rows32 1967+32", "Score16 1999+16", "Decode 2015+1 x17"});
     CHECK(
         describe(dense_full().runs[2].schedules[0].steps(2048)) ==
         V{"Chunk 0+2048", "Chunk 2048+1752", "Decode 3800+1 x32"});
@@ -462,6 +464,39 @@ TEST_CASE("Schedule::steps splits each segment into steps of its shape") {
     CHECK(describe(l1.steps(2048)) == V{"Chunk 0+2048 x8", "Chunk 16384+616", "Decode 17000+1 x32"});
     CHECK(l1.compare_from == 15976);
     CHECK(describe(l1.steps()) == describe(l1.steps(2048)));
+}
+
+TEST_CASE("one layer of dense-fast runs 47 steps at 32 rows or fewer and 3 chunks") {
+    std::map<std::string, std::pair<int, int>> per_set;  // set -> (steps at 32 rows or fewer, chunk steps)
+    std::pair<int, int> total;
+    for (const Run& r : dense_fast().runs) {
+        for (const Schedule& sc : r.schedules) {
+            for (const PlannedStep& st : sc.steps(2048)) {
+                const bool chunk = st.shape == Shape::Chunk;
+                for (auto* count : {&per_set[r.set], &total}) {
+                    ++(chunk ? count->second : count->first);
+                }
+            }
+        }
+    }
+    CHECK(per_set == std::map<std::string, std::pair<int, int>>{{"c1", {19, 2}}, {"s2", {28, 1}}});
+    CHECK(total == std::pair{47, 3});
+}
+
+TEST_CASE("Schedule::shape_at gives the shape of the segment holding a position") {
+    const Schedule& mixed = dense_fast().runs[1].schedules[1];
+    CHECK(mixed.shape_at(0) == Shape::Chunk);
+    CHECK(mixed.shape_at(1966) == Shape::Chunk);
+    CHECK(mixed.shape_at(1967) == Shape::Rows32);
+    CHECK(mixed.shape_at(1998) == Shape::Rows32);
+    CHECK(mixed.shape_at(1999) == Shape::Score16);
+    CHECK(mixed.shape_at(2014) == Shape::Score16);
+    CHECK(mixed.shape_at(2015) == Shape::Decode);
+    CHECK(mixed.shape_at(2031) == Shape::Decode);
+    CHECK_THROWS_AS(mixed.shape_at(-1), std::out_of_range);
+    CHECK_THROWS_AS(mixed.shape_at(2032), std::out_of_range);
+    const Schedule empty{{}, 0};
+    CHECK_THROWS_AS(empty.shape_at(0), std::out_of_range);
 }
 
 TEST_CASE("report_line prints the device's metrics beside REF's, or REF's absence") {

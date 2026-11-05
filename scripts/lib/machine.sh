@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Sourced by scripts/quickcheck and scripts/fullcheck: finds the checkout, loads
-# the machine values and provides the build helpers. Locks and resets are
+# the machine values and provides the build helpers and load1. Locks and resets are
 # scripts/device-run's.
 # Sets: top (this checkout), main (the main checkout).
 
@@ -48,3 +48,12 @@ configure_build() {
     cmake --build "$build" --parallel >> "$log" 2>&1
 }
 
+
+# load1: the 1-minute load, the first field of ${TTIOM_LOADAVG:-/proc/loadavg} (the
+# variable is a test hook), or "?" when it cannot be read. Never fails.
+load1() {
+    local l=
+    { read -r l _ < "${TTIOM_LOADAVG:-/proc/loadavg}"; } 2>/dev/null
+    [[ $l =~ ^[0-9]+(\.[0-9]+)?$ ]] || l='?'
+    echo "$l"
+}

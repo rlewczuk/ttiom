@@ -47,7 +47,7 @@ set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long pyth
 - One entry's cases again, doctest: `build/test/<dir>/test_<area> --duration=true` with the entry's filter (`ctest --test-dir build -N -V -R '^<name>$'` shows it), under `scripts/device-run --device --timeout 300 --` when it opens the device.
 - pytest items again: `set -a; . .cswd/machine.env; set +a; OMP_NUM_THREADS=4 uv run --project python pytest -m "not device and not model and not long" --durations=0 --durations-min=1` (`pytest_host` caps torch at 4 threads); the `device` items under `scripts/device-run --device --timeout 600 --`.
 - `pytest_host` and `pytest_long` run under `eatmydata` when it is installed (its `fsync`/`fdatasync` are no-ops), and `pytest_host` has its temp dir on tmpfs (§ Test temp files), so that a big job on the temp disk does not make the convert tests' syncs and O_DIRECT reads, rather than the tests, slow. To match a `pytest_host` run by hand: `TTIOM_TMP_FAST=1 eatmydata uv run …` above; a `pytest_long` one: `eatmydata uv run …`.
-- Give every time you record with its 1-minute load. For a Quickcheck, read `/proc/loadavg` at its start and at its end: the script does not print it.
+- Give every time you record with its 1-minute load. The Quickcheck writes it at its start as the first line of `build/quickcheck.log`, and ends its slow-case heading, its PASS line and its FAIL lines that show the phase times with `load <start> at start, <now> now` (`?` when `/proc/loadavg` cannot be read).
 
 ### Too slow means fixed now
 

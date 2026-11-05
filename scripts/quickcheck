@@ -13,7 +13,10 @@
 #
 # Exit: 0 pass, 1 tests failed (or none matched), 2 configure/build failed,
 # 3 style, 64 usage or environment, 70 device reset failed, 75 device lock busy,
-# 124 timeout. Full log: <build>/quickcheck.log. Per-case times (each doctest case and
+# 124 timeout. Full log: <build>/quickcheck.log, which starts with the 1-minute load.
+# The 1-minute load at the start and at that moment ("load X at start, Y now", "?" when
+# /proc/loadavg cannot be read) ends the slow-case heading, the PASS line and the FAIL
+# lines that show the phase times. Per-case times (each doctest case and
 # pytest item, "<seconds>\t<ctest name>\t<case>"): <build>/quickcheck-times.tsv; on a
 # pass, the cases over 5 s are listed before the summary line. Disk writes, the same way
 # ("<bytes>\t<ctest name>\t<case>", case "-" for a whole ctest entry, "... (tmpfs)",
@@ -43,6 +46,11 @@ export TT_METAL_LOGS_PATH=${TT_METAL_LOGS_PATH:-$build}
 
 log=$build/quickcheck.log times=$build/quickcheck-times.tsv writes=$build/quickcheck-writes.tsv
 : > "$log"
+# Before the style check and the build: the machine's load before the run adds its own.
+# A plain echo: log_step's %q would write "?" as "\?".
+load0=$(load1)
+echo "== $(date +%T) start: load $load0" >> "$log"
+loads() { echo "load $load0 at start, $(load1) now"; }
 rm -f "$build"/quickcheck-{host,device}.log "$times" "$writes"
 # The tests append their per-case times and writes here (test/support/test_times.hpp,
 # python/tests/conftest.py; the entry lines of writes: cmake/ttiom-test-guard.sh).
@@ -74,7 +82,7 @@ if [ $((n_host + n_device)) -eq 0 ]; then
 fi
 
 t_host=0 t_wait=0 t_device=0
-times() { echo "build ${t_build}s, host tests ${t_host}s, device lock wait ${t_wait}s, device tests ${t_device}s, total $((SECONDS - start))s"; }
+times() { echo "build ${t_build}s, host tests ${t_host}s, device lock wait ${t_wait}s, device tests ${t_device}s, total $((SECONDS - start))s; $(loads)"; }
 
 # run_tests LABEL [DEVICE_RUN_OPTION...]: one test step through device-run. Its log holds
 # device-run's messages too: on a pipe whose reader has gone, a reset reports failure.
@@ -131,7 +139,7 @@ fi
 
 # The cases over the 5 s threshold, slowest first (docs/TESTING_MANUAL.md § Test duration).
 slow=$(awk -F'\t' '$1 > 5' "$times" 2>/dev/null | sort -rn)
-[ -z "$slow" ] || { echo "quickcheck: test cases over 5 s ($times):"; echo "$slow"; } | tee -a "$log"
+[ -z "$slow" ] || { echo "quickcheck: test cases over 5 s ($times; $(loads)):"; echo "$slow"; } | tee -a "$log"
 # The bytes the tests wrote (docs/TESTING_MANUAL.md § Test disk writes).
 "$here/test-writes" "$writes" | tee -a "$log"
 echo "quickcheck: PASS ($((n_host + n_device)) tests; $(times))"

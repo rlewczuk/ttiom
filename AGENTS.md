@@ -37,7 +37,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
   - Too many bytes is fixed in the current Issue when in scope, otherwise captured at once (key `test:writes:<ctest name>[/<case>]`, or `test:writes:run`).
 - **Quickcheck** (one command, under 5 minutes; Verification and Recheck run it): `scripts/quickcheck`.
   - It runs `scripts/check-style`, configures `build/` from the `default` preset on first use (with ccache), builds, then runs the `host` tests and the `device` tests through `scripts/device-run`; only the device tests take the device lock.
-  - It prints one summary line, preceded on a pass by the test cases over 5 s and the writes report (cases over 8 MiB, largest entries, generated inputs, tt-metal's cache, disk + tmpfs total); the full log is `build/quickcheck.log`, the time of every test case `build/quickcheck-times.tsv`, its bytes written `build/quickcheck-writes.tsv`. Exit codes are listed in the script header.
+  - It prints one summary line (phase times, and the 1-minute load at start and end), preceded on a pass by the test cases over 5 s and the writes report (cases over 8 MiB, largest entries, generated inputs, tt-metal's cache, disk + tmpfs total); the full log is `build/quickcheck.log`, the time of every test case `build/quickcheck-times.tsv`, its bytes written `build/quickcheck-writes.tsv`. Exit codes are listed in the script header.
 - **Device jobs:** `scripts/device-run --device --timeout <s> -- <cmd>`; add `--ram` for jobs over ~16 GB of RAM. `scripts/device-run --help` lists its options and exit codes; 75 means a lock stayed busy, so touch your Claim and retry.
 - **Focused tests** while developing (one per TDD cycle, never the whole Quickcheck):
   - `scripts/quickcheck -R '<ctest regex>'`;

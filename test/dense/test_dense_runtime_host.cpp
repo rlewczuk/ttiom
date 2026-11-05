@@ -57,14 +57,23 @@ const nlohmann::json& record_tensor(const std::string& name) {
 
 }  // namespace
 
-TEST_CASE("ModelArgs parses RUNTIME's keys") {
+TEST_CASE("ModelArgs parses RUNTIME's and FFN's keys") {
     const ModelArgs args = ModelArgs::parse(kModelConfigJson);
     CHECK(args.n_activated_experts == 6);
     CHECK(args.route_scale == 1.5);
     CHECK(args.engram_layer_ids == std::vector<int>{1, 14});
+    CHECK(args.n_routed_experts == 384);
+    CHECK(args.moe_inter_dim == 2304);
+    CHECK(args.swiglu_limit == 10.0);
 
     const auto full = nlohmann::json::parse(kModelConfigJson);
-    for (const char* key : {"n_activated_experts", "route_scale", "engram_layer_ids"}) {
+    for (const char* key :
+         {"n_activated_experts",
+          "route_scale",
+          "engram_layer_ids",
+          "n_routed_experts",
+          "moe_inter_dim",
+          "swiglu_limit"}) {
         CAPTURE(key);
         auto config = full;
         config.erase(key);

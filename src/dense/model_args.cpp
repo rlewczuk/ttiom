@@ -49,6 +49,9 @@ ModelArgs ModelArgs::parse(std::string_view json) {
         .candidate_source_layer = get<int>(config, "candidate_source_layer"),
         .n_activated_experts = get<int>(config, "n_activated_experts"),
         .route_scale = get<double>(config, "route_scale"),
+        .n_routed_experts = get<int>(config, "n_routed_experts"),
+        .moe_inter_dim = get<int>(config, "moe_inter_dim"),
+        .swiglu_limit = get<double>(config, "swiglu_limit"),
         .engram_layer_ids = get<std::vector<int>>(config, "engram_layer_ids"),
     };
     if (args.n_layers < 1 || args.compress_ratios.size() < static_cast<std::size_t>(args.n_layers)) {

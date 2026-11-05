@@ -1,12 +1,97 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Identity (identity.hpp) until FFN fills in the Shared Expert.
+// The Shared Expert, first in B_L (model.py 832-853; FFN spec § Shared Expert): w1 and w3 on x_fp8 at LoFi, the
+// clamped SiLU-GLU, FP8 rounding of h, w2 at LoFi into shared_out (allocated by ffn_add). The weights are bf16
+// holding the FP8 values exactly, so LoFi forms the products exactly (docs/architecture.md § 3.9).
 
-#include "dense/stages/identity.hpp"
+#include <cstdint>
+#include <vector>
+
+#include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/eltwise/binary/binary_composite.hpp>
+#include <ttnn/operations/matmul/matmul.hpp>
+
+#include "dense/stages/compute_config.hpp"
 #include "dense/stages/stage.hpp"
+#include "ttiom/ops/rounding.hpp"
 
 namespace ttiom::dense {
 
-std::unique_ptr<Stage> make_shared_expert(StageEnv& env) { return make_identity_shared_expert(env); }
+namespace {
+
+struct LayerWeights {
+    const ttnn::Tensor* w1 = nullptr;  // [5120, 2304] kn
+    const ttnn::Tensor* w2 = nullptr;  // [2304, 5120] kn
+    const ttnn::Tensor* w3 = nullptr;  // [5120, 2304] kn
+};
+
+class SharedExpert : public Stage {
+public:
+    explicit SharedExpert(StageEnv& env) :
+        env_(env),
+        shared_out_(env.buffers.get("shared_out")),
+        gate_(zeros(env)),
+        up_(zeros(env)),
+        limit_(static_cast<float>(env.args.swiglu_limit)),
+        weights_(static_cast<std::size_t>(env.args.n_layers)) {
+        for (int L = 0; L < env.args.n_layers; ++L) {
+            if (env.real.layer(L)) {
+                weights_[static_cast<std::size_t>(L)] = {
+                    .w1 = &env.weights.at(L, "ffn.shared_experts.w1.weight"),
+                    .w2 = &env.weights.at(L, "ffn.shared_experts.w2.weight"),
+                    .w3 = &env.weights.at(L, "ffn.shared_experts.w3.weight")};
+            }
+        }
+    }
+
+    void run(int layer) override {
+        const LayerWeights& w = weights_.at(static_cast<std::size_t>(layer));
+        const ttnn::Tensor& x = env_.buffers.x_fp8;
+        matmul(x, *w.w1, gate_);
+        matmul(x, *w.w3, up_);
+        const ttnn::Tensor h = ttnn::clamped_silu_glu(gate_, up_, limit_);
+        ttiom::ops::round_fp8_e4m3(h, h);
+        matmul(h, *w.w2, shared_out_);
+        env_.point("shared.out", layer, shared_out_);
+    }
+
+private:
+    static ttnn::Tensor zeros(StageEnv& env) {
+        return ttnn::zeros(
+            ttnn::Shape({1, 1, static_cast<std::uint32_t>(env.R), static_cast<std::uint32_t>(env.args.moe_inter_dim)}),
+            ttnn::DataType::BFLOAT16,
+            ttnn::Layout::TILE,
+            std::ref(env.device),
+            tt::tt_metal::MemoryConfig{});
+    }
+
+    // FP8 dense class: LoFi, fp32 accumulation, bf16 out.
+    static void matmul(const ttnn::Tensor& a, const ttnn::Tensor& b, ttnn::Tensor& out) {
+        ttnn::linear(
+            a,
+            b,
+            std::nullopt,
+            false,
+            false,
+            std::nullopt,
+            ttnn::DataType::BFLOAT16,
+            std::nullopt,
+            std::nullopt,
+            matmul_config(tt::tt_metal::MathFidelity::LoFi),
+            std::nullopt,
+            std::nullopt,
+            out);
+    }
+
+    StageEnv& env_;
+    ttnn::Tensor& shared_out_;  // [1,1,R,5120] bf16 TILE
+    ttnn::Tensor gate_, up_;    // [1,1,R,2304] bf16 TILE
+    float limit_;
+    std::vector<LayerWeights> weights_;  // by layer; null at identity layers
+};
+
+}  // namespace
+
+std::unique_ptr<Stage> make_shared_expert(StageEnv& env) { return std::make_unique<SharedExpert>(env); }
 
 }  // namespace ttiom::dense

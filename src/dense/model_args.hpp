@@ -21,6 +21,9 @@ struct ModelArgs {
     int candidate_source_layer = -1;
     int n_activated_experts = 0;  // k
     double route_scale = 0;       // the gate weights' factor
+    int n_routed_experts = 0;     // the router's scores per row
+    int moe_inter_dim = 0;        // the Shared Expert's hidden width
+    double swiglu_limit = 0;      // the Shared Expert's clamp
     std::vector<int> engram_layer_ids;
 
     // A missing key, or one of the wrong type: std::invalid_argument naming it.

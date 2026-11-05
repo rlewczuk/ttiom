@@ -104,6 +104,24 @@ target_compile_definitions(test_dense_runtime_host
 ttiom_add_test(NAME host_dense_runtime COMMAND test_dense_runtime_host LABEL host)
 set_tests_properties(host_dense_runtime PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 
+# FFN: route_rows, the router's host top-k, on synthetic staging rows.
+add_executable(test_dense_ffn_route_host
+        test_dense_ffn_route_host.cpp
+)
+
+target_include_directories(test_dense_ffn_route_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_ffn_route_host
+    PRIVATE
+        libttiom
+        ttiom_test_main
+)
+
+ttiom_add_test(NAME dense_ffn_route_host COMMAND test_dense_ffn_route_host LABEL host)
+
 # The device half on the real Model Directory; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
 add_executable(test_dense_runtime
         test_dense_runtime.cpp

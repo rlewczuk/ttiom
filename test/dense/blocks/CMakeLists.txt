@@ -37,7 +37,9 @@ add_executable(test_dense_blocks
         # attn.cpp      (ATTN)
         # compress.cpp  (COMPRESS)
         # indexer.cpp   (INDEXER)
-        # ffn.cpp       (FFN)
+        ffn.cpp
+        ffn_checks.cpp
+        ffn_checks.hpp
         # head.cpp      (HEAD)
 )
 
@@ -68,3 +70,6 @@ function(ttiom_dense_full_test part)
     ttiom_add_test(NAME dense_${part}_full COMMAND ${target} LABEL long LOCKS device TIMEOUT 600
                    NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 endfunction()
+
+# FFN's breadth: golden s2 and c1 at layers 0, 20 and 39, and the padding rows at layers 14 and 39 too (~1 minute).
+ttiom_dense_full_test(ffn ffn_full.cpp ffn_checks.cpp ffn_checks.hpp)

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <doctest/doctest.h>
+#include <fcntl.h>
 #include <stdlib.h>
+#include <unistd.h>
 
 #include <bit>
 #include <cstdint>
@@ -50,6 +52,20 @@ std::filesystem::path write_file(
     f << header;
     f.write(data.data(), static_cast<std::streamsize>(data.size()));
     return path;
+}
+
+// The bytes this process has read from block devices (/proc/self/io), page faults on mappings included.
+std::uint64_t read_bytes() {
+    std::ifstream io("/proc/self/io");
+    std::string key;
+    std::uint64_t value = 0;
+    while (io >> key >> value) {
+        if (key == "read_bytes:") {
+            return value;
+        }
+    }
+    FAIL("no read_bytes in /proc/self/io");
+    return 0;
 }
 
 // Throws std::runtime_error whose message names the file.
@@ -234,4 +250,55 @@ TEST_CASE("the reader gives F8_E4M3 and F8_E8M0 tensors as raw bytes") {
     const auto s = dump.data<std::uint8_t>("s");
     CHECK(std::vector<std::uint8_t>(e.begin(), e.end()) == std::vector<std::uint8_t>{0x01, 0x7e, 0x80, 0xff});
     CHECK(std::vector<std::uint8_t>(s.begin(), s.end()) == std::vector<std::uint8_t>{0x05, 0x7f});
+}
+
+// Opening a dump reads only its header from disk: s2's sample walk opens ~3150 call records for their metadata,
+// and a mapping's readahead around the header page would read ~50 KiB of tensor data per file.
+TEST_CASE("open reads the header, not the readahead around it") {
+    TempDir dir;
+    const std::vector<char> data(std::size_t{1} << 20, '\x5a');
+    const auto path = write_file(
+        dir.path / "big.safetensors",
+        R"({"__metadata__":{"module":"m"},"t":{"dtype":"U8","shape":[1048576],"data_offsets":[0,1048576]}})",
+        data);
+    {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        REQUIRE(fd >= 0);
+        REQUIRE(::fdatasync(fd) == 0);
+        REQUIRE(::posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED) == 0);  // cold, as on a first run
+        ::close(fd);
+    }
+    const std::uint64_t before = read_bytes();
+    const auto dump = RefDump::open(path);
+    const std::uint64_t header = read_bytes() - before;
+    CHECK(dump.metadata("module") == "m");
+    CHECK_MESSAGE(header <= 16 * 1024, header, " bytes read by open");  // no-op on tmpfs: nothing to evict
+    const auto t = dump.data<std::uint8_t>("t");
+    CHECK(t.size() == data.size());
+    CHECK(t.back() == 0x5a);
+}
+
+TEST_CASE("open_all opens every file in parallel, in path order, and names the first bad one") {
+    TempDir dir;
+    const std::vector<char> data(4, 0);
+    std::vector<std::filesystem::path> paths;
+    for (int i = 0; i < 40; ++i) {
+        paths.push_back(write_file(
+            dir.path / ("d" + std::to_string(i) + ".safetensors"),
+            R"({"__metadata__":{"i":")" + std::to_string(i) +
+                R"("},"t":{"dtype":"U8","shape":[4],"data_offsets":[0,4]}})",
+            data));
+    }
+    const auto dumps = RefDump::open_all(paths, 8);
+    REQUIRE(dumps.size() == paths.size());
+    for (std::size_t i = 0; i < paths.size(); ++i) {
+        CHECK(dumps[i].path() == paths[i]);
+        CHECK(dumps[i].metadata("i") == std::to_string(i));
+    }
+    CHECK(RefDump::open_all({}, 8).empty());
+
+    auto bad = paths;
+    bad[31] = dir.path / "missing31.safetensors";
+    bad[7] = write_file(dir.path / "bad7.safetensors", "{nope", data);
+    check_refused(bad[7], [&] { (void)RefDump::open_all(bad, 8); });
 }

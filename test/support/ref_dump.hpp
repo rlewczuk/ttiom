@@ -12,18 +12,23 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <limits>
 #include <map>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -63,8 +68,46 @@ public:
         }
         dump.map_ = static_cast<const std::byte*>(map);
         dump.map_size_ = size;
+        // No readahead for the header's page faults: a cold open would otherwise read ~128 KiB of tensor data
+        // around them, which a caller after metadata alone (s2's walk over ~3150 call records) never uses.
+        // The tensor reads that follow get it back.
+        ::madvise(map, size, MADV_RANDOM);
         dump.parse();
+        ::madvise(map, size, MADV_NORMAL);
         return dump;
+    }
+
+    // open() of each path on `threads` threads, in path order; throws the first failure in that order. For walks
+    // over many small dumps on a busy disk, where each cold open waits behind other jobs' reads and the waits
+    // can overlap.
+    static std::vector<RefDump> open_all(const std::vector<std::filesystem::path>& paths, unsigned threads) {
+        std::vector<std::optional<RefDump>> opened(paths.size());
+        std::vector<std::exception_ptr> errors(paths.size());
+        std::atomic<std::size_t> next{0};
+        {
+            std::vector<std::jthread> pool;
+            const auto n = std::min<std::size_t>(std::max(threads, 1u), paths.size());
+            for (std::size_t t = 0; t < n; ++t) {
+                pool.emplace_back([&] {
+                    for (std::size_t i; (i = next.fetch_add(1)) < paths.size();) {
+                        try {
+                            opened[i].emplace(open(paths[i]));
+                        } catch (...) {
+                            errors[i] = std::current_exception();
+                        }
+                    }
+                });
+            }
+        }
+        std::vector<RefDump> out;
+        out.reserve(paths.size());
+        for (std::size_t i = 0; i < paths.size(); ++i) {
+            if (errors[i]) {
+                std::rethrow_exception(errors[i]);
+            }
+            out.push_back(std::move(*opened[i]));
+        }
+        return out;
     }
 
     RefDump(const RefDump&) = delete;

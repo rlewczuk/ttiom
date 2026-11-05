@@ -529,8 +529,12 @@ void check_call_records(const std::string& set, Records which) {
     std::size_t values = 0;
     std::size_t skipped = 0;
     std::size_t wrong = 0;
-    for (const auto& path : files) {
-        const auto d = RefDump::open(path);
+    // The sample is picked from every record's metadata and x shape, so every header is read. 16 threads: on a
+    // disk busy with other jobs' reads each cold open waits ~20 ms, whatever its size, so the waits overlap.
+    auto dumps = RefDump::open_all(files, 16);
+    for (std::size_t f = 0; f < files.size(); ++f) {
+        const std::filesystem::path& path = files[f];
+        const RefDump d = std::move(dumps[f]);  // unmapped after its record, so a run over every record stays small
         const std::string kernel = d.metadata("kernel");
         const auto args = nlohmann::json::parse(d.metadata("args"));
         const Op* op = op_of(kernel, args);
@@ -601,6 +605,8 @@ void check_call_records(const std::string& set, Records which) {
 }  // namespace
 
 // A sample: s2's ~3150 records are mostly routed experts, each a ~3 ms round trip; rounding_long runs them all.
+// ~0.5 s warm, ~1.1 s cold, ~9 s cold on a disk saturated by other readers: it reads every header to pick the
+// sample (002-ENGINE/ROUNDING-DEVICE-ONE-OFF-62S).
 TEST_CASE("golden call records s2") { check_call_records("s2", Records::sample); }
 
 TEST_CASE("golden call records s2 all") { check_call_records("s2", Records::every); }

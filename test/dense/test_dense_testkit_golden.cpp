@@ -153,6 +153,8 @@ TEST_CASE("tokens are the golden ids of the prefill and of each decode step") {
     CHECK(c1().tokens().size() == 2032);
 }
 
+// ~0.1 s quiet (0.3 s cold; load ~3), ~10 s at load ~30: cold reads of its ~140 MB from /v/data1 while
+// other jobs use that disk; no faster version keeps its coverage (002-ENGINE/DENSE-TESTKIT-GOLDEN-SLOW-UNDER-LOAD).
 TEST_CASE("argmax of the golden logits is the golden argmax") {
     auto check = [](const Golden& g, std::int64_t first, std::int64_t last) {
         for (std::int64_t p = first; p <= last; ++p) {
@@ -307,6 +309,8 @@ TEST_CASE("routed_out plus shared.out rounds to the golden ffn.out") {
     CHECK(bits(s2().routed_out(0, 0, 2).data) == fixture_bits("derived.routed_out"));
 }
 
+// ~0.2 s quiet (0.4 s cold; load ~3), ~10 s at load ~30: cold reads of its ~150 MB from /v/data1 while
+// other jobs use that disk; no faster version keeps its coverage (002-ENGINE/DENSE-TESTKIT-GOLDEN-SLOW-UNDER-LOAD).
 TEST_CASE("post_attn_streams through the FFN's hc_post reproduces the golden out") {
     auto check = [](const Golden& g, int layer, std::int64_t first, std::int64_t count) {
         CAPTURE(layer);

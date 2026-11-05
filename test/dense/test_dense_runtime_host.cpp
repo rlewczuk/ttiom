@@ -215,7 +215,8 @@ Calls drive(bool has_top, const std::set<int>& weighted, bool identity_stages) {
     }
     const std::vector<std::int32_t> token{0};
     stages.head().run(39);
-    stages.head().logits(ttiom::dense::Step{.tokens = token});
+    stages.head().logits(ttiom::dense::Step{
+        .mode = ttiom::dense::Mode::Decode, .tokens = token, .start_pos = 0, .logits = ttiom::dense::Logits::None});
     stages.head().sample(ttiom::dense::Sampling{}, 1);
     return calls;
 }

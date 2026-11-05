@@ -391,7 +391,8 @@ void cold(Shared& s, int layer, std::int64_t start, int rows) {
         .tokens = golden_tokens(s.s2, start, rows),
         .start_pos = start,
         .logits = Logits::None};
-    s.moe.cold(ttiom::dense::MoeInput{.step = step, .layer = layer, .rows = rows, .k = 6, .picks = {}, .weights = {}});
+    s.moe.cold(ttiom::dense::MoeInput{
+        .step = step, .layer = layer, .rows = rows, .k = 6, .picks = {}, .weights = {}, .x_host = {}});
     tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
 }
 

@@ -103,7 +103,7 @@ private:
         std::uint64_t offset = 0;
         std::span<const std::byte> bytes;
         placement::Result::Status status = placement::Result::Status::done;  // at the end
-        std::string cause;
+        std::string cause{};
     };
     struct Lane {
         std::vector<io::AlignedBuffer> buffers;

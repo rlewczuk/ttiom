@@ -148,7 +148,8 @@ MatmulProgramConfig program_config(
         .per_core_N = per_core_n,
         .fuse_batch = false,
         .fused_activation = std::nullopt,
-        .mcast_in0 = true};
+        .mcast_in0 = true,
+        .hop_cores = {}};
 }
 
 // The one sparse_matmul call: C++ has no keyword arguments, and transpose_b is its last parameter. The slot tensors

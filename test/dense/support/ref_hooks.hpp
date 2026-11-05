@@ -120,7 +120,7 @@ struct HookCall {
     int R = -1;      // device phases: rows of the tensors passed
     int k = -1;      // Route, Cold: MoeInput's sizes (x_host in elements)
     std::size_t picks = 0, weights = 0, x_host = 0;
-    std::vector<TensorInfo> tensors;  // device phases: x_fp8 then out, or streams
+    std::vector<TensorInfo> tensors{};  // device phases: x_fp8 then out, or streams
 };
 struct CallLog {
     std::vector<HookCall> calls;

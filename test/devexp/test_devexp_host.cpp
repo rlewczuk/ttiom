@@ -358,6 +358,7 @@ TEST_SUITE("host") {
         }
         // 640 rows per pass at Mg 128 allow 5 groups, but at most 3 (the slots): passes of 3 and 1 groups.
         REQUIRE(passes.size() == 2);
+        CHECK(groups == 4);
         CHECK(passes[0].slots == std::vector<std::uint16_t>{0, 1, 1});
         CHECK(passes[1].slots == std::vector<std::uint16_t>{1});
         CHECK(passes[0].group_rows == 128);

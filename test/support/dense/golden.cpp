@@ -81,9 +81,10 @@ void append_float(
     const auto begin = static_cast<std::size_t>(row * size), count = static_cast<std::size_t>(n * size);
     const std::string& dtype = dump.dtype(name);
     if (dtype == "BF16") {
-        for (std::uint16_t b : dump.data<std::uint16_t>(name).subspan(begin, count)) {
-            out.push_back(bf16_to_float(b));
-        }
+        const auto src = dump.data<std::uint16_t>(name).subspan(begin, count);
+        const std::size_t at = out.size();
+        out.resize(at + count);
+        std::transform(src.begin(), src.end(), out.begin() + static_cast<std::ptrdiff_t>(at), bf16_to_float);
     } else if (dtype == "F32") {
         const auto d = dump.data<float>(name).subspan(begin, count);
         out.insert(out.end(), d.begin(), d.end());
@@ -272,6 +273,7 @@ HostTensor<T> Golden::gather(
         const auto& shape = at.file->shape(name);
         if (p == first) {
             out.shape.insert(out.shape.end(), shape.begin() + 1, shape.end());
+            out.data.reserve(static_cast<std::size_t>(count * out.row_size()));
         } else if (!std::equal(shape.begin() + 1, shape.end(), out.shape.begin() + 1, out.shape.end())) {
             throw std::runtime_error(
                 where(-1, layer) + " " + name + " position " + std::to_string(p) +

@@ -191,3 +191,34 @@ endforeach()
 
 ttiom_add_test(NAME host_dense_testkit COMMAND test_dense_testkit LABEL host)
 ttiom_add_test(NAME host_dense_testkit_golden COMMAND test_dense_testkit_golden LABEL host NEEDS TTIOM_DATA_DIR)
+
+# HARNESS: the golden hooks and the per-layer and forced drivers; the host half's expected values come from the
+# golden sets.
+add_executable(test_dense_harness_host
+        test_dense_harness_host.cpp
+)
+
+target_link_libraries(test_dense_harness_host
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_harness_host COMMAND test_dense_harness_host LABEL host NEEDS TTIOM_DATA_DIR)
+
+# The device half: the golden hooks and drivers on RUNTIME's identity stages; exits 77 before any case while
+# $TTIOM_MODEL_DIR holds no manifest.json (testing::open reads the Device Pack's config and embedding).
+add_executable(test_dense_harness
+        test_dense_harness.cpp
+)
+
+target_include_directories(test_dense_harness
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_harness
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_harness COMMAND test_dense_harness LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)

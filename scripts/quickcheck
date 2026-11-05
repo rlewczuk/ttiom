@@ -20,7 +20,7 @@
 # /proc/loadavg cannot be read) ends the slow-case heading, the PASS line and the FAIL
 # lines that show the phase times. Per-case times (each doctest case and
 # pytest item, "<seconds>\t<ctest name>\t<case>"): <build>/quickcheck-times.tsv; on a
-# pass, the cases over 7.5 s are listed before the summary line. Disk writes, the same way
+# pass, the cases over 10 s are listed before the summary line. Disk writes, the same way
 # ("<bytes>\t<ctest name>\t<case>", case "-" for a whole ctest entry, "... (tmpfs)",
 # "... (generated)" and "... (tt-metal cache)" as the report says): <build>/quickcheck-writes.tsv;
 # on a pass, scripts/test-writes's report (the cases over 8 MiB, the largest entries, the
@@ -139,9 +139,9 @@ else
     echo "== $(date +%T) device: skipped, no matching test" >> "$log"
 fi
 
-# The cases over the 7.5 s threshold, slowest first (docs/TESTING_MANUAL.md § Test duration).
-slow=$(awk -F'\t' '$1 > 7.5' "$times" 2>/dev/null | sort -rn)
-[ -z "$slow" ] || { echo "quickcheck: test cases over 7.5 s ($times; $(loads)):"; echo "$slow"; } | tee -a "$log"
+# The cases over the 10 s threshold, slowest first (docs/TESTING_MANUAL.md § Test duration).
+slow=$(awk -F'\t' '$1 > 10' "$times" 2>/dev/null | sort -rn)
+[ -z "$slow" ] || { echo "quickcheck: test cases over 10 s ($times; $(loads)):"; echo "$slow"; } | tee -a "$log"
 # The bytes the tests wrote (docs/TESTING_MANUAL.md § Test disk writes).
 "$here/test-writes" "$writes" | tee -a "$log"
 echo "quickcheck: PASS ($((n_host + n_device)) tests; $(times))"

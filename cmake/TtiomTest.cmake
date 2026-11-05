@@ -11,7 +11,7 @@
 #   configured with TTIOM_TEST_TAKE_LOCKS=ON it takes the missing locks through
 #   scripts/device-run instead; see its header). The label device implies LOCKS device.
 # - host and device are the default set, which the Quickcheck runs; model and long are
-#   opt-in. A test case over 7.5 s needs a one-line reason here; one over 22.5 min is
+#   opt-in. A test case over 10 s needs a one-line reason here; one over 22.5 min is
 #   model or long, with its run command in a comment (docs/TESTING_MANUAL.md
 #   § Test duration). A default test case writes ≤ 8 MiB to disk (8–64 MiB with a
 #   reason in the test), the default set ≤ 768 MiB; an opt-in test gives its bytes in

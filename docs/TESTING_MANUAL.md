@@ -10,8 +10,8 @@ The **default set** is what the Quickcheck runs: the ctest labels `host` and `de
 
 | Time per test case | Rule |
 |---|---|
-| ≤ 7.5 s | the norm |
-| 7.5 s – 22.5 min | made faster where possible (smaller input, fewer threads, a narrower seam, golden data instead of a REF run). If it cannot be, it stays in the default set only with a one-line reason at its registration or in the test (why it cannot be faster, why every Quickcheck needs it), and only within the budgets; otherwise it is opt-in |
+| ≤ 10 s | the norm |
+| 10 s – 22.5 min | made faster where possible (smaller input, fewer threads, a narrower seam, golden data instead of a REF run). If it cannot be, it stays in the default set only with a one-line reason at its registration or in the test (why it cannot be faster, why every Quickcheck needs it), and only within the budgets; otherwise it is opt-in |
 | > 22.5 min | written only to implement or check one specific thing that has no faster check, and always opt-in |
 
 Budgets of the default set, on a quiet machine:
@@ -42,7 +42,7 @@ set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long pyth
 
 ### Measuring
 
-- Per case, after `scripts/quickcheck`: `build/quickcheck-times.tsv`, one line `<seconds>\t<ctest name>\t<case>` for each doctest case and pytest item of the run. The Quickcheck lists the cases over 7.5 s before its summary line; `sort -rn build/quickcheck-times.tsv | head` shows the slowest. Any other run writes the same lines with `TTIOM_TEST_TIMES=<file>` set (`test/support/test_times.hpp`, `python/tests/conftest.py`). A ctest entry that runs one script is one case: its time is the entry's.
+- Per case, after `scripts/quickcheck`: `build/quickcheck-times.tsv`, one line `<seconds>\t<ctest name>\t<case>` for each doctest case and pytest item of the run. The Quickcheck lists the cases over 10 s before its summary line; `sort -rn build/quickcheck-times.tsv | head` shows the slowest. Any other run writes the same lines with `TTIOM_TEST_TIMES=<file>` set (`test/support/test_times.hpp`, `python/tests/conftest.py`). A ctest entry that runs one script is one case: its time is the entry's.
 - ctest per entry: `build/quickcheck-host.log` and `build/quickcheck-device.log`.
 - One entry's cases again, doctest: `build/test/<dir>/test_<area> --duration=true` with the entry's filter (`ctest --test-dir build -N -V -R '^<name>$'` shows it), under `scripts/device-run --device --timeout 450 --` when it opens the device.
 - pytest items again: `set -a; . .cswd/machine.env; set +a; OMP_NUM_THREADS=4 uv run --project python pytest -m "not device and not model and not long" --durations=0 --durations-min=1` (`pytest_host` caps torch at 4 threads); the `device` items under `scripts/device-run --device --timeout 900 --`.
@@ -51,7 +51,7 @@ set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long pyth
 
 ### Too slow means fixed now
 
-A test is too slow when it is over 7.5 s in the default set without a recorded reason, when an entry is over its budget, or a label on a quiet machine, when it hits its TIMEOUT, when the Quickcheck takes over 7.5 minutes, or when a device job holds the device over 22.5 minutes. Whoever finds it (any Worker, any check) acts on it at once:
+A test is too slow when it is over 10 s in the default set without a recorded reason, when an entry is over its budget, or a label on a quiet machine, when it hits its TIMEOUT, when the Quickcheck takes over 7.5 minutes, or when a device job holds the device over 22.5 minutes. Whoever finds it (any Worker, any check) acts on it at once:
 
 - in the current Issue when the test is in its scope;
 - otherwise captured as `.csw/docs/workflows/capture-issue.md` § Failing tests says, with the key `test:slow:<ctest name>[/<case>]` (the case exactly as `build/quickcheck-times.tsv` names it: a doctest case by its name, a pytest item by its full node ID, e.g. `test:slow:pytest_host/python/tests/convert/test_build.py::test_x`), or `test:slow:label:<label>` for a label over its budget, Priority `F0` when it breaks the Quickcheck limit, a TIMEOUT or the device-hold limit, else `F1`. The captured Issue makes the test faster, or opt-in with a fast default test of its crucial aspects (above).

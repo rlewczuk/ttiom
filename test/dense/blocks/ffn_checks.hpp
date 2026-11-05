@@ -30,6 +30,10 @@ void check_golden(Blocks&, const Golden&, int layer, std::span<const Schedule>);
 // ffn_out, and on_route's picks, weights and x_host, are bitwise equal between the runs, and the padded tensors'
 // padding rows differ, so the junk got there.
 void check_padding(Blocks&, std::span<const ttiom::dense::Step>, std::span<const int> layers);
+// Each step (from s2's tokens, golden routed.out injected at every layer) runs eagerly; at every layer of `layers`,
+// ffn_out's valid rows equal bf16_rne(float(moe_out) + float(shared_out)) of the device's own inputs bitwise, and
+// some fp32 moe_out values have nonzero low 13 mantissa bits, so a TF32 read of moe_out would show.
+void check_shared_plus_routed(Blocks&, std::span<const ttiom::dense::Step>, std::span<const int> layers);
 // Decode (1 valid row) and a Score Window (16) at R = 32, then the 200-row chunk, padded to 2,048 rows, on g's
 // tokens; each from position 0, so both runs of a step start from the same state.
 std::vector<ttiom::dense::Step> padding_steps(const Golden& g);

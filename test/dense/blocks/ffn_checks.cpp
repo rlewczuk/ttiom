@@ -139,6 +139,38 @@ private:
     std::set<int> layers_;
 };
 
+// EagerMode that keeps, at the ffn.out point of each layer of `layers`, moe_out, shared_out and ffn_out: the add's
+// inputs and its output, all holding layer L's values there.
+class KeepFfnAdd : public EagerMode {
+public:
+    KeepFfnAdd(ttiom::dense::LayerStack& stack, int R, std::span<const int> layers) :
+        stack_(stack), R_(R), layers_(layers.begin(), layers.end()) {}
+
+    void at_point(
+        std::string_view name, int layer, ttnn::Tensor& t, int rows, const ttiom::dense::PointMap* map) override {
+        if (name == "ffn.out" && layers_.contains(layer)) {
+            ttiom::dense::Buffers& b = testing::buffers(stack_, R_);
+            kept[{layer, "moe_out"}] = keep(b.moe_out, rows);
+            kept[{layer, "shared_out"}] = keep(b.get("shared_out"), rows);
+            kept[{layer, "ffn_out"}] = keep(t, rows);
+        }
+        EagerMode::at_point(name, layer, t, rows, map);
+    }
+
+    std::map<std::pair<int, std::string>, Kept> kept;
+
+private:
+    ttiom::dense::LayerStack& stack_;
+    int R_;
+    std::set<int> layers_;
+};
+
+// fp32 -> bf16 bits, round to nearest even (no NaN in the inputs).
+std::uint16_t bf16_rne(float v) {
+    const auto bits = std::bit_cast<std::uint32_t>(v);
+    return static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16) & 1U)) >> 16);
+}
+
 // What on_route handed the MoE hook at each layer of `layers`.
 struct Handed {
     std::vector<std::int32_t> picks;
@@ -354,6 +386,47 @@ void check_golden(Blocks& b, const Golden& g, int layer, std::span<const Schedul
                 layer,
                 bucket.positions,
                 bucket.idx);
+        }
+    }
+}
+
+void check_shared_plus_routed(Blocks& b, std::span<const Step> steps, std::span<const int> layers) {
+    b.ref_moe.use(b.s2);
+    b.ref_engram.use(b.s2);
+    for (const Step& step : steps) {
+        const int rows = static_cast<int>(step.tokens.size());
+        const int R = rows <= 32 ? 32 : b.ref_moe.chunk_tokens();
+        CAPTURE(rows);
+        KeepFfnAdd mode(b.stack, R, layers);
+        {
+            Eager eager(b.stack, mode);
+            b.stack.run(step);
+        }
+        for (const int L : layers) {
+            CAPTURE(L);
+            const std::vector<std::byte>& moe = mode.kept.at({L, "moe_out"}).valid;
+            const std::vector<std::byte>& shared = mode.kept.at({L, "shared_out"}).valid;
+            const std::vector<std::byte>& out = mode.kept.at({L, "ffn_out"}).valid;
+            const std::size_t n = static_cast<std::size_t>(rows) * kDim;
+            REQUIRE(moe.size() == n * sizeof(float));
+            REQUIRE(shared.size() == n * sizeof(std::uint16_t));
+            REQUIRE(out.size() == n * sizeof(std::uint16_t));
+            std::int64_t differ = 0, low13 = 0;
+            for (std::size_t i = 0; i < n; ++i) {
+                std::uint32_t m = 0;
+                std::uint16_t s = 0, o = 0;
+                std::memcpy(&m, moe.data() + (i * sizeof m), sizeof m);
+                std::memcpy(&s, shared.data() + (i * sizeof s), sizeof s);
+                std::memcpy(&o, out.data() + (i * sizeof o), sizeof o);
+                const float want = std::bit_cast<float>(m) + std::bit_cast<float>(std::uint32_t{s} << 16);
+                differ += o != bf16_rne(want) ? 1 : 0;
+                low13 += (m & 0x1FFFU) != 0 ? 1 : 0;
+            }
+            std::clog << "FFN Shared + routed, " << rows << " rows, L" << L << ": " << differ << " of " << n
+                      << " values differ from bf16_rne(moe_out + shared_out); " << low13
+                      << " moe_out values with nonzero low 13 bits\n";
+            CHECK_MESSAGE(differ == 0, differ, " of ", n, " ffn_out values differ");
+            CHECK_MESSAGE(low13 > 0, "no moe_out value has nonzero low 13 mantissa bits");
         }
     }
 }

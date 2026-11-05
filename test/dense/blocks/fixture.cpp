@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -55,15 +56,15 @@ const ModelDir& model_dir() {
 }
 
 struct Opened {
-    explicit Opened(const BlocksConfig& c) :
+    Opened(const BlocksConfig& c, ttnn::MeshDevice& dev, std::shared_ptr<const ttiom::dense::EmbeddingTable> table) :
         layers(c.layers),
         stack(testing::open(
-            device(),
+            dev,
             model_dir(),
             c.config,
             moe,
             &engram,
-            testing::OpenOptions{.weight_layers = layers, .top_weights = true})),
+            testing::OpenOptions{.weight_layers = layers, .top_weights = true, .embedding = std::move(table)})),
         blocks{
             .stack = *stack,
             .log = log,
@@ -132,7 +133,13 @@ Blocks& blocks() {
     setup().used = true;
     if (!opened()) {
         const auto start = std::chrono::steady_clock::now();
-        auto o = std::make_unique<Opened>(setup().chosen.value_or(setup().fallback));
+        // The embedding table (1.26 GiB) is read while the device opens, which leaves the disk idle.
+        auto table = std::async(std::launch::async, [] {
+            const ModelDir& d = model_dir();
+            return std::make_shared<const ttiom::dense::EmbeddingTable>(d.device_pack(), d.embedding());
+        });
+        ttnn::MeshDevice& dev = device();
+        auto o = std::make_unique<Opened>(setup().chosen.value_or(setup().fallback), dev, table.get());
         const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
         std::clog << "dense_blocks open: " << took.count() << " s\n";
         o->log.calls.clear();

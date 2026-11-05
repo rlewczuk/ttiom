@@ -3,8 +3,11 @@
 #include "dense/weights.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <cstddef>
 #include <cstdint>
+#include <future>
 #include <stdexcept>
 
 #include <tt-metalium/buffer.hpp>
@@ -21,15 +24,13 @@ namespace {
 
 constexpr std::uint64_t kPieceBytes = std::uint64_t{64} << 20;
 
-}  // namespace
-
-ttnn::Tensor upload_pack_tensor(ttnn::MeshDevice& device, const DevicePack& pack, const PackTensor& t) {
+tt::tt_metal::TensorSpec upload_spec(const PackTensor& t) {
     if (t.layout.row_major() || t.shape.size() != 3) {
         throw std::invalid_argument("upload: " + t.name + " is not a tiled [B, R, C] tensor");
     }
     const ttnn::Shape shape =
         t.shape[0] == 1 ? ttnn::Shape({t.shape[1], t.shape[2]}) : ttnn::Shape({t.shape[0], t.shape[1], t.shape[2]});
-    const tt::tt_metal::TensorSpec spec(
+    tt::tt_metal::TensorSpec spec(
         shape,
         tt::tt_metal::TensorLayout(
             to_data_type(t.format), tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
@@ -38,20 +39,72 @@ ttnn::Tensor upload_pack_tensor(ttnn::MeshDevice& device, const DevicePack& pack
             "upload: " + t.name + ": the device buffer of " + std::to_string(spec.compute_packed_buffer_size_bytes()) +
             " B differs from the payload of " + std::to_string(t.bytes.size) + " B");
     }
-    ttnn::Tensor tensor = ttnn::create_device_tensor(spec, &device);
-    // Whole pages per piece, so no region splits a tile. A write may keep reading the host buffer after it
-    // returns (the pinned path), so the queue finishes before the buffer is refilled.
-    const std::uint64_t page = spec.compute_page_size_bytes();
-    const std::uint64_t piece = std::max<std::uint64_t>(1, kPieceBytes / page) * page;
+    return spec;
+}
+
+struct Piece {
+    std::size_t tensor;
+    std::uint64_t offset, size;  // in the tensor's payload
+};
+
+}  // namespace
+
+std::vector<ttnn::Tensor> upload_pack_tensors(
+    ttnn::MeshDevice& device, const DevicePack& pack, std::span<const PackTensor* const> tensors) {
+    std::vector<tt::tt_metal::TensorSpec> specs;
+    specs.reserve(tensors.size());
+    std::vector<Piece> pieces;
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        const PackTensor& t = *tensors[i];
+        specs.push_back(upload_spec(t));
+        // Whole pages per piece, so no region splits a tile.
+        const std::uint64_t page = specs.back().compute_page_size_bytes();
+        const std::uint64_t piece = std::max<std::uint64_t>(1, kPieceBytes / page) * page;
+        for (std::uint64_t done = 0; done < t.bytes.size; done += piece) {
+            pieces.push_back({.tensor = i, .offset = done, .size = std::min(piece, t.bytes.size - done)});
+        }
+    }
+    std::vector<ttnn::Tensor> out;
+    out.reserve(tensors.size());
+    const auto create_through = [&](std::size_t i) {  // in order, each before its first piece, as one by one would
+        while (out.size() <= i) {
+            out.push_back(ttnn::create_device_tensor(specs[out.size()], &device));
+        }
+    };
+    // The read of piece k + 1 (only DevicePack::read, thread-safe; no ttnn off this thread) overlaps the copy of
+    // piece k. A write may keep reading the host buffer after it returns (the pinned path), so piece k + 1 goes
+    // into the buffer of piece k - 1, whose queue finished before step k began.
+    std::array<io::AlignedBuffer, 2> bufs;  // outlive `next`, whose destructor waits for the read
+    const auto read = [&](std::size_t k) {
+        const PackTensor& t = *tensors[pieces[k].tensor];
+        return std::async(std::launch::async, [&pack, &t, p = pieces[k], &buf = bufs[k % 2]] {
+            return pack.read({.file = t.bytes.file, .offset = t.bytes.offset + p.offset, .size = p.size}, buf);
+        });
+    };
     auto& queue = device.mesh_command_queue(0);
-    io::AlignedBuffer buf;
-    for (std::uint64_t done = 0; done < t.bytes.size; done += piece) {
-        const std::uint64_t n = std::min(piece, t.bytes.size - done);
-        const auto bytes = pack.read({.file = t.bytes.file, .offset = t.bytes.offset + done, .size = n}, buf);
-        ttnn::copy_to_device(queue, bytes.data(), tensor, tt::tt_metal::BufferRegion(done, n));
+    std::future<std::span<const std::byte>> next;
+    if (!pieces.empty()) {
+        next = read(0);
+    }
+    for (std::size_t k = 0; k < pieces.size(); ++k) {
+        const std::span<const std::byte> bytes = next.get();
+        if (k + 1 < pieces.size()) {
+            next = read(k + 1);
+        }
+        const Piece& p = pieces[k];
+        create_through(p.tensor);
+        ttnn::copy_to_device(queue, bytes.data(), out[p.tensor], tt::tt_metal::BufferRegion(p.offset, p.size));
         tt::tt_metal::distributed::Finish(queue);
     }
-    return tensor;
+    if (!tensors.empty()) {
+        create_through(tensors.size() - 1);
+    }
+    return out;
+}
+
+ttnn::Tensor upload_pack_tensor(ttnn::MeshDevice& device, const DevicePack& pack, const PackTensor& t) {
+    const PackTensor* one = &t;
+    return std::move(upload_pack_tensors(device, pack, std::span(&one, 1)).front());
 }
 
 std::optional<int> Weights::uploaded_layer(std::string_view name) {
@@ -77,6 +130,7 @@ std::optional<int> Weights::uploaded_layer(std::string_view name) {
 
 Weights::Weights(
     ttnn::MeshDevice& device, const DevicePack& pack, const std::optional<std::vector<int>>& layers, bool top) {
+    std::vector<const PackTensor*> picked;
     for (const PackTensor& t : pack.tensors()) {
         const std::optional<int> layer = uploaded_layer(t.name);
         if (layer && *layer >= 0) {
@@ -86,10 +140,14 @@ Weights::Weights(
             (*layer >= 0 && layers && std::find(layers->begin(), layers->end(), *layer) == layers->end())) {
             continue;
         }
-        tensors_.emplace(t.name, upload_pack_tensor(device, pack, t));
+        picked.push_back(&t);
         if (*layer >= 0) {
             ++layer_counts_[*layer].second;
         }
+    }
+    std::vector<ttnn::Tensor> uploaded = upload_pack_tensors(device, pack, picked);
+    for (std::size_t i = 0; i < picked.size(); ++i) {
+        tensors_.emplace(picked[i]->name, std::move(uploaded[i]));
     }
 }
 

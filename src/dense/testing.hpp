@@ -9,6 +9,7 @@
 #include <ttnn/device.hpp>
 
 #include "dense/buffers.hpp"
+#include "dense/embedding.hpp"
 #include "dense/kv_state.hpp"
 #include "dense/layer_table.hpp"
 #include "dense/memory_report.hpp"
@@ -22,9 +23,10 @@
 namespace ttiom::dense::testing {
 
 struct OpenOptions {
-    std::optional<std::vector<int>> weight_layers;  // default: all
-    bool top_weights = true;                        // head.weight, norm.weight
-    bool identity_stages = false;                   // true: every stage identity, weights or not
+    std::optional<std::vector<int>> weight_layers;              // default: all
+    bool top_weights = true;                                    // head.weight, norm.weight
+    bool identity_stages = false;                               // true: every stage identity, weights or not
+    std::shared_ptr<const EmbeddingTable> embedding = nullptr;  // null: open reads embed.weight itself
 };
 
 std::unique_ptr<LayerStack> open(

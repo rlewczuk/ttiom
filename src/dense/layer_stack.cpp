@@ -137,7 +137,7 @@ struct Runtime {
     EngramHook* engram;
     ModelArgs args;
     LayerTable layers;
-    std::unique_ptr<EmbeddingTable> embedding;
+    std::shared_ptr<const EmbeddingTable> embedding;
     std::unique_ptr<Weights> weights;
     StageChoice choice;       // StageEnv::real of every shape
     std::vector<KvState> kv;  // per session index; v1 has session 0
@@ -204,7 +204,8 @@ Runtime::Runtime(
     args = ModelArgs::parse(pack.metadata().get<std::string>("ttiom-pack.config.inference"));
     testing::check_open(config, args);
     layers = LayerTable::build(args, config.context_length, config.chunk_tokens);
-    embedding = std::make_unique<EmbeddingTable>(pack, model_dir.embedding());
+    embedding =
+        options.embedding ? options.embedding : std::make_shared<const EmbeddingTable>(pack, model_dir.embedding());
 
     report.weights = measure(
         device, [&] { weights = std::make_unique<Weights>(device, pack, options.weight_layers, options.top_weights); });

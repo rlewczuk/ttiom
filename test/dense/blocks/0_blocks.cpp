@@ -126,8 +126,9 @@ std::uint16_t bf16_bits(float f) {  // round to nearest even; no NaN in the data
 
 }  // namespace
 
-// ~4.7 s at load 0.4: the entry's one open (7 layers and the head, 3.5 GiB, then the 81 captures), which every part's
-// cases share.
+// ~3.5 s quiet (load 3), ~4 s at load ~17, up to ~7.5 s at load ~17-19 while other readers share the disk: the entry's
+// one open (7 layers and the head, 4.8 GiB of O_DIRECT reads at ~1.65 GB/s, then the 81 captures), which every part's
+// cases share; no faster version keeps its coverage (002-ENGINE/DENSE-BLOCKS-OPEN-SLOW-UNDER-LOAD).
 TEST_CASE("BLOCKS: open") {
     BlocksCase c;
     const ttiom::dense::Weights& w = testing::weights(c->stack);

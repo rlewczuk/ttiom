@@ -54,7 +54,7 @@ target_link_libraries(test_dense_blocks
 )
 
 # Exits 77 before any case while $TTIOM_MODEL_DIR holds no manifest.json. BLOCKS: open is the entry's one open
-# (~4.7 s at load 0.4), shared by every part's cases.
+# (~3.5 s quiet, up to ~7.5 s under disk contention; its reason is at the case), shared by every part's cases.
 ttiom_add_test(NAME dense_blocks COMMAND test_dense_blocks LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 
 # ttiom_dense_full_test(<part> <sources>...): a part's opt-in breadth (test/dense/blocks/<part>_full.cpp). Adds

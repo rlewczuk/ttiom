@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,6 +23,10 @@ namespace ttiom::dense {
 // payload written as raw pages (the Pack's tile order is the device page order, docs/formats.md § Layout).
 // Throws std::invalid_argument for a row-major tensor or one whose device buffer differs from its payload.
 ttnn::Tensor upload_pack_tensor(ttnn::MeshDevice&, const DevicePack&, const PackTensor&);
+
+// upload_pack_tensor of each, in input order, with every check made before the first upload. The next piece is
+// read, across tensor boundaries, while one is copied to the device.
+std::vector<ttnn::Tensor> upload_pack_tensors(ttnn::MeshDevice&, const DevicePack&, std::span<const PackTensor* const>);
 
 // Dense device tensors by checkpoint name: every Pack tensor layers.L.* but ffn.experts.* and engram.*, plus
 // head.weight and norm.weight.

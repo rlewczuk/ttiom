@@ -306,12 +306,15 @@ TEST_SUITE("device") {
     // replay, which enqueues in microseconds whatever the host's load. A trial counts when its
     // Promotion was ready (every write enqueued on CQ1) before the device could have finished the
     // workload: without the E_free wait on CQ1, such a trial's probe reads the new expert's pages
-    // (50 of 50 counted trials did, with the wait disabled by hand).
+    // (50 of 50 counted trials did, with the wait disabled by hand). The Promotion reads from
+    // memory, because an O_DIRECT read of the machine-wide fixtures on a busy disk takes longer
+    // than the CQ0 delay.
     TEST_CASE("fence: a device op enqueued before the commit that evicts an expert reads its original pages") {
         constexpr int layer = 3;  // bfp8_b gate, up and down
         constexpr int needed = 50, most = 200;
         const std::size_t gate_bytes = tensor_record(layer, 0, 0)["size"].get<std::size_t>();
-        ExpertCache cache(device(), pack(), make_placement({0, 0, 0, 1}, {{layer, 0}}), device_config());
+        MemoryReader reader(fixture("model/device-pack.gguf"));
+        ExpertCache cache(device(), pack(), make_placement({0, 0, 0, 1}, {{layer, 0}}), device_config(), &reader);
         cache.start_initial_load();
         cache.wait_initial_load();
         REQUIRE(cache.commit().size() == 1);

@@ -2,7 +2,8 @@
 
 // What the test_cache sources share: the synthetic Device Pack that cache_fixtures wrote,
 // its expert bytes read straight from the file by record.json's offsets, a recording
-// SlotWriter, a fault-injecting ExpertReader, and the cache configuration of the host tests.
+// SlotWriter, a fault-injecting ExpertReader, an in-memory one, and the cache configuration of
+// the host tests.
 
 #pragma once
 
@@ -306,6 +307,29 @@ private:
     FileRange target_{0, 0, 0};
     bool held_ = false;
     std::vector<std::pair<Clock::time_point, Clock::time_point>> reads_;
+};
+
+// Serves reads from a copy of the whole file, read once (buffered) at construction, so that a
+// read costs a memcpy whatever the disk is doing.
+class MemoryReader final : public ttiom::cache::ExpertReader {
+public:
+    explicit MemoryReader(const std::filesystem::path& path) {
+        const io::DirectReader file(path, false);
+        bytes_.resize(file.size());
+        file.read(0, bytes_);
+    }
+
+    std::span<const std::byte> read(std::uint64_t offset, std::size_t size, io::AlignedBuffer& buf) override {
+        if (offset > bytes_.size()) {
+            throw std::out_of_range("MemoryReader: read past the end");
+        }
+        const std::size_t n = std::min<std::size_t>(size, bytes_.size() - offset);
+        std::copy_n(bytes_.begin() + static_cast<std::ptrdiff_t>(offset), n, buf.data());
+        return {buf.data(), n};
+    }
+
+private:
+    std::vector<std::byte> bytes_;
 };
 
 // Commits until n Results came back or the limit passed; returns them all.

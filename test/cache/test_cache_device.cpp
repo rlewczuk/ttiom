@@ -129,7 +129,7 @@ TEST_SUITE("device") {
         std::map<std::uint32_t, Promotion> pending;
         std::uint32_t next_id = 100;
         int changes = 0, cancels = 0;
-        const auto deadline = Clock::now() + 60s;
+        const auto deadline = Clock::now() + 90s;
         while (changes < 500 && Clock::now() < deadline) {
             Decisions d;
             for (int l = 0; l < kLayers; ++l) {

@@ -26,7 +26,7 @@ class Repo:
             env=self.env if env is None else env,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=45,
         )
 
 

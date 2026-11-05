@@ -55,10 +55,10 @@ if(UV_EXECUTABLE)
   # killed) ones when the next starts. RAM: ~1.3 GB while it runs; at rest at most the last failed or killed session.
   # pytest_long stays on the disk: its fixtures would take ~4.5 GB of RAM there (the user's choice).
   set(pytest_fast ${pytest_nosync} -o tmp_path_retention_policy=failed -o tmp_path_retention_count=1)
-  # TIMEOUT 300: the sum of ~860 items, ~70 s at load ~8 and ~120 s under parallel agents (load ~22); on tmpfs
+  # TIMEOUT 450: the sum of ~860 items, ~70 s at load ~8 and ~120 s under parallel agents (load ~22); on tmpfs
   # 88.5 s at load ~8 and 82.8 s at load ~56 under a 1 GB/s reader on the disk (002-ENGINE/QUICKCHECK-OVER-BUDGET).
   ttiom_add_test(NAME pytest_host COMMAND ${pytest_fast} -m "not device and not model and not long"
-                 LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+                 LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # Small tensors: torch's all-core threads triple the CPU time and starve under parallel agents.
   set_property(TEST pytest_host APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4 TTIOM_TMP_FAST=set:1)
   ttiom_add_test(NAME pytest_device COMMAND ${pytest} -m "device and not model and not long"
@@ -72,16 +72,16 @@ if(UV_EXECUTABLE)
   # they are named by node ID (python/tests/conftest.py leaves out model items otherwise). Deadline = quiet time
   # + 3600 s of lock waits, then the test stops its job and skips with a note (-rs lists it);
   # TIMEOUT = (deadline + 120 s per stop after it) / 0.8, rounded up to 100 s; test_profile.py checks these
-  # against its constants. Resume: (600 + 3600 + 2 x 120) / 0.8 = 5550 (a1's stop after the test's own SIGTERM
+  # against its constants. Resume: (900 + 3600 + 2 x 120) / 0.8 = 5925 (a1's stop after the test's own SIGTERM
   # runs outside the deadline).
   # Run without an outer lock: ctest --test-dir build -R '^pytest_model_profile_resume$'
   ttiom_add_test(NAME pytest_model_profile_resume COMMAND ${pytest} -rs --durations=0 ${profile}::test_resume_on_the_gpu
-                 LABEL model TIMEOUT 5600 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # REF = hook: (4900 + 3600 + 120) / 0.8 = 10775, rounded up; -s: its REF-vs-golden line reaches the log.
+                 LABEL model TIMEOUT 6000 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # REF = hook: (7300 + 3600 + 120) / 0.8 = 13775, rounded up; -s: its REF-vs-golden line reaches the log.
   # Run without an outer lock: ctest --test-dir build -R '^pytest_model_profile_ref$'
   ttiom_add_test(NAME pytest_model_profile_ref COMMAND ${pytest} -rs -s --durations=0
                  ${profile}::test_source_ref_equals_the_hook
-                 LABEL model TIMEOUT 10800 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+                 LABEL model TIMEOUT 13800 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # ~8.1 GB written under TMPDIR (docs/TESTING_MANUAL.md § Test disk writes; 002-ENGINE/TEST-DISK-WRITES audit.md):
   # REF's synthetic ISTA, Engram and config checkpoints (0.6-1.2 GB each) and test_golden.py's copies of data1
   # (~330 MB per test). pytest.ini's tmp_path_retention_policy = failed removes them after a pass.

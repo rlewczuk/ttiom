@@ -17,7 +17,7 @@ set(generator_inputs ${CMAKE_CURRENT_SOURCE_DIR}/make_fixtures.py ${CMAKE_CURREN
     ${TTIOM_PYTHON_INPUTS})
 ttiom_add_test(NAME loader_fixtures
                COMMAND ${generate} ${fixtures}
-               LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                OUTPUT ${fixtures} INPUTS ${generator_inputs})
 set_tests_properties(loader_fixtures PROPERTIES FIXTURES_SETUP loader_fixtures)
 
@@ -29,7 +29,7 @@ list(JOIN generate " " generate_line)
 set(compare "diff -r ${fixtures} ${fixtures}-again && find ${fixtures}-again -mindepth 1 -delete")
 ttiom_add_test(NAME loader_fixtures_deterministic
                COMMAND sh -c "${generate_line} ${fixtures}-again && ${compare}"
-               LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                OUTPUT ${fixtures}-again INPUTS ${generator_inputs} ${fixtures})
 set_tests_properties(loader_fixtures_deterministic PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 
@@ -85,4 +85,4 @@ ttiom_add_test(NAME model_loader_modeldir
                LABEL model NEEDS TTIOM_MODEL_DIR TTIOM_ISTA_DIR TTIOM_CHECKPOINT_DIR)
 ttiom_add_test(NAME model_loader_modeldir_full
                COMMAND test_loader --test-suite=model --test-case=modeldir:*[full]
-               LABEL model TIMEOUT 7200 NEEDS TTIOM_MODEL_DIR)
+               LABEL model TIMEOUT 10800 NEEDS TTIOM_MODEL_DIR)

@@ -7,7 +7,7 @@ Setup assumed below:
 ```sh
 set -a; . .cswd/machine.env; set +a            # machine values (AGENTS.md § Environment)
 export TT_METAL_LOGS_PATH=$PWD/build/tt-logs    # otherwise tt-metal writes generated/ into the current directory
-DEV="scripts/device-run --device --timeout 300 --"   # prefix for anything that opens the device
+DEV="scripts/device-run --device --timeout 450 --"   # prefix for anything that opens the device
 ```
 
 ## Which tool

@@ -32,7 +32,7 @@ def source(tmp_path, env_line, tmpdir=None, then='printf %s "${TMPDIR-unset}"', 
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=45,
     )
 
 

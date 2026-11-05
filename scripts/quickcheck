@@ -4,13 +4,13 @@
 # Quickcheck: scripts/check-style, configure (first time only) and build, then the
 # `host` tests and the `device` tests, each through scripts/device-run; only the
 # device tests take the device lock. Stops at the first failing step. Target:
-# under 5 minutes (docs/TESTING_MANUAL.md § Test duration).
+# under 7.5 minutes (docs/TESTING_MANUAL.md § Test duration).
 # Measured 2026-11-05 (002-ENGINE/QUICKCHECK-OVER-BUDGET-UNDER-DATA2-IO): 174 s, lock wait
 # excluded, idle /v/data2 at load 4.4; ~205 s argued under a saturating copy to /v/data2.
 #
 #   scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]
 #
-# --timeout: the limit of each test step (default 600). -R applies to both labels:
+# --timeout: the limit of each test step (default 900). -R applies to both labels:
 # a label with no matching test is skipped, but no match in either fails.
 #
 # Exit: 0 pass, 1 tests failed (or none matched), 2 configure/build failed,
@@ -20,7 +20,7 @@
 # /proc/loadavg cannot be read) ends the slow-case heading, the PASS line and the FAIL
 # lines that show the phase times. Per-case times (each doctest case and
 # pytest item, "<seconds>\t<ctest name>\t<case>"): <build>/quickcheck-times.tsv; on a
-# pass, the cases over 5 s are listed before the summary line. Disk writes, the same way
+# pass, the cases over 7.5 s are listed before the summary line. Disk writes, the same way
 # ("<bytes>\t<ctest name>\t<case>", case "-" for a whole ctest entry, "... (tmpfs)",
 # "... (generated)" and "... (tt-metal cache)" as the report says): <build>/quickcheck-writes.tsv;
 # on a pass, scripts/test-writes's report (the cases over 8 MiB, the largest entries, the
@@ -34,7 +34,7 @@ here=$(dirname "$(realpath "$0")")
 . "$here/lib/machine.sh"
 
 usage() { die "usage: scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]"; }
-build=$top/build regex= limit=600
+build=$top/build regex= limit=900
 while [ $# -gt 0 ]; do
     case $1 in
         --build-dir) [ $# -ge 2 ] || usage; build=$(realpath -m "$2"); shift 2 ;;
@@ -139,9 +139,9 @@ else
     echo "== $(date +%T) device: skipped, no matching test" >> "$log"
 fi
 
-# The cases over the 5 s threshold, slowest first (docs/TESTING_MANUAL.md § Test duration).
-slow=$(awk -F'\t' '$1 > 5' "$times" 2>/dev/null | sort -rn)
-[ -z "$slow" ] || { echo "quickcheck: test cases over 5 s ($times; $(loads)):"; echo "$slow"; } | tee -a "$log"
+# The cases over the 7.5 s threshold, slowest first (docs/TESTING_MANUAL.md § Test duration).
+slow=$(awk -F'\t' '$1 > 7.5' "$times" 2>/dev/null | sort -rn)
+[ -z "$slow" ] || { echo "quickcheck: test cases over 7.5 s ($times; $(loads)):"; echo "$slow"; } | tee -a "$log"
 # The bytes the tests wrote (docs/TESTING_MANUAL.md § Test disk writes).
 "$here/test-writes" "$writes" | tee -a "$log"
 echo "quickcheck: PASS ($((n_host + n_device)) tests; $(times))"

@@ -164,7 +164,7 @@ Every test has exactly one ctest label:
 
 Tests are registered with `ttiom_add_test()` (`cmake/TtiomTest.cmake`), which sets the label, the timeout and the skip rules. Each area has one doctest executable `test_<area>`, built from `test/test_<area>.cpp` and registered as `<label>_<area>`.
 
-- `scripts/quickcheck`: the style check, the build, then the `host` and `device` tests, in under 5 minutes. It prints one summary line; the log is `build/quickcheck.log`.
+- `scripts/quickcheck`: the style check, the build, then the `host` and `device` tests, in under 7.5 minutes. It prints one summary line; the log is `build/quickcheck.log`.
 - `scripts/fullcheck`: the slow checks run by hand (static analysis, sanitizers, valgrind, the tt-metal watcher, a clang build, and every test including `model`); see `docs/TESTING_MANUAL.md`.
 
 Plain ctest, after building:

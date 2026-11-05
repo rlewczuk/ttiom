@@ -217,8 +217,8 @@ def reference_build(sources, tmp_path_factory, fixture_writes, request):
 
     def wait() -> tuple[Path, subprocess.CompletedProcess, float, float | None]:
         if not done:
-            if (exit := reaped(max(0.0, start + 120 - time.monotonic()))) is None:
-                pytest.fail("the reference build ran over 120 s")
+            if (exit := reaped(max(0.0, start + 180 - time.monotonic()))) is None:
+                pytest.fail("the reference build ran over 180 s")
             code, seconds = exit
             out, err = (root / "stdout").read_text(), (root / "stderr").read_text()
             loads = [x for x in (load, _load1()) if x is not None]
@@ -284,12 +284,12 @@ def test_a_forked_child_is_timed_to_its_exit_not_to_the_first_wait(tmp_path):
     start = time.monotonic()
     pid = _fork_cli(tmp_path, ["-h"])
     reaped = _reaper(pid, start)
-    deadline = start + 10
+    deadline = start + 15
     while not _exited(pid) and time.monotonic() < deadline:
         time.sleep(0.001)
     time.sleep(0.05)  # a slow first waiter
     waited = time.monotonic() - start
-    code, seconds = reaped(10)
+    code, seconds = reaped(15)
     assert code == 0
     assert seconds < waited  # a time taken at the wait comes after `waited`
 
@@ -702,7 +702,7 @@ def test_a_complete_directory_is_up_to_date_and_untouched(sources, copy_of):
 
 
 # The 10 s bound counts only on a quiet machine (docs/TESTING_MANUAL.md § Test duration): the build takes 3.0-4.4 s
-# quiet but 26.6 s at load ~28-30, when the other builds here are 10-20x slower too. Under load the fixture's 120 s
+# quiet but 26.6 s at load ~28-30, when the other builds here are 10-20x slower too. Under load the fixture's 180 s
 # ceiling still catches a hung build (002-ENGINE/CONVERT-CLI-BUILD-10S-UNDER-LOAD).
 def test_the_cli_build_exits_0_within_10_s(cli_run):
     _, run, seconds, load = cli_run

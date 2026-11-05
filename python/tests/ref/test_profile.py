@@ -433,14 +433,14 @@ def test_a_signal_during_batch_1_of_3_kills_its_processes_and_a_restart_complete
     kw = {k: str(v) for k, v in opts.items() if k == "traces"} | {k: v for k, v in opts.items() if k != "traces"}
     kw |= {"calibration_dir": str(tmp_path / "cal"), "golden_cmd": FAKE, "kill_after_s": 5}
     driver = subprocess.Popen([sys.executable, "-c", DRIVER, json.dumps(kw)], stderr=subprocess.DEVNULL)
-    deadline = time.monotonic() + 60
+    deadline = time.monotonic() + 90
     while not fake.children() and time.monotonic() < deadline:
         time.sleep(0.05)
     assert fake.children(), "batch 1 never started"
     traces = opts["traces"]
     before = {p.name: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in traces.glob("0000.*")}
     driver.send_signal(signum)
-    assert driver.wait(30) == 128 + signum
+    assert driver.wait(45) == 128 + signum
     calls = fake.calls()
     assert [c["batch"] for c in calls] == [0, 1]
     assert not _in_session(calls[1]["sid"])
@@ -1178,7 +1178,7 @@ def test_a_profile_deadline_reads_a_running_golden_wait_before_the_stop_writes_t
     assert proc.poll() == 143
 
 
-RESUME_QUIET_S = 600  # quiet runs took 64 s and 300 s
+RESUME_QUIET_S = 900  # quiet runs took 64 s and 300 s
 
 
 @pytest.mark.model
@@ -1267,7 +1267,7 @@ def _run_ram(argv, log, deadline, what):
 # ~600 s of it is the first prefill's weight load, whatever the length
 REF_TOKENS = 256
 # A REF or hook job: 746-793 s at load <= 15, over 1200 s at load ~40 on 32 cores (16 threads each, CPU-bound)
-REF_JOB_S = 2400
+REF_JOB_S = 3600
 # Both jobs up to their limit, then the golden trace (~30 s): a run without lock waits never reaches the deadline
 REF_QUIET_S = 2 * REF_JOB_S + 100
 

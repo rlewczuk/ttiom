@@ -3,7 +3,7 @@
 $TTIOM_DATA_DIR/ref/golden-check/<commit>/<mode>-<prompt>.json, then asserts the run's bounds (golden.BOUNDS).
 Run one group at a time, from a clean commit (`ttiom-golden reports` publishes the directory):
 
-    scripts/device-run --ram --timeout 86400 -- uv run --project python pytest -m model -s \
+    scripts/device-run --ram --timeout 129600 -- uv run --project python pytest -m model -s \
         python/tests/ref/test_golden_real.py -k per_layer|chain|forced|free
 """
 

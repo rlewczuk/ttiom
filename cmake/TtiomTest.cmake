@@ -11,12 +11,12 @@
 #   configured with TTIOM_TEST_TAKE_LOCKS=ON it takes the missing locks through
 #   scripts/device-run instead; see its header). The label device implies LOCKS device.
 # - host and device are the default set, which the Quickcheck runs; model and long are
-#   opt-in. A test case over 5 s needs a one-line reason here; one over 15 min is
+#   opt-in. A test case over 7.5 s needs a one-line reason here; one over 22.5 min is
 #   model or long, with its run command in a comment (docs/TESTING_MANUAL.md
 #   § Test duration). A default test case writes ≤ 8 MiB to disk (8–64 MiB with a
 #   reason in the test), the default set ≤ 768 MiB; an opt-in test gives its bytes in
 #   that comment (§ Test disk writes).
-# - TIMEOUT defaults to 120 s (host, device), 3600 s (long) or 7200 s (model), and is
+# - TIMEOUT defaults to 180 s (host, device), 5400 s (long) or 10800 s (model), and is
 #   multiplied by TTIOM_TEST_TIMEOUT_FACTOR. The guard gets that limit. With
 #   TTIOM_TEST_TAKE_LOCKS=ON, a test with locks gets 960 s more as its ctest TIMEOUT
 #   (two 300 s lock waits, the 30 s kill grace, a 300 s reset, 30 s slack), so that
@@ -96,10 +96,10 @@ function(ttiom_add_test)
         endforeach()
     endif()
 
-    set(timeout_host 120)
-    set(timeout_device 120)
-    set(timeout_model 7200)
-    set(timeout_long 3600)
+    set(timeout_host 180)
+    set(timeout_device 180)
+    set(timeout_model 10800)
+    set(timeout_long 5400)
     set(timeout ${timeout_${arg_LABEL}})
     if(NOT "${arg_TIMEOUT}" STREQUAL "")
         if(NOT arg_TIMEOUT MATCHES "^[1-9][0-9]*$")

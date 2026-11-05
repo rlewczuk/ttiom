@@ -34,7 +34,7 @@ class Machine:
     locks: Path
     env: dict[str, str]
 
-    def run(self, *args, timeout=30, env=None, cwd=None, script=SCRIPT, input=None):
+    def run(self, *args, timeout=45, env=None, cwd=None, script=SCRIPT, input=None):
         return subprocess.run(
             [str(script), *args],
             env=self.env if env is None else env,
@@ -317,7 +317,7 @@ def test_lock_device_is_held_while_waiting_for_ram(machine):
             stderr += line
         device_held = not machine.free("device")
         stderr += proc.stderr.read()
-        proc.wait(timeout=10)
+        proc.wait(timeout=15)
     assert "device-run: waiting for ram.lock" in stderr
     assert device_held
     assert proc.returncode == 75
@@ -335,7 +335,7 @@ def test_lock_two_device_jobs_run_one_after_the_other(machine):
         subprocess.Popen([SCRIPT, "--device", "--wait", "10", "--", "sh", "-c", job], env=machine.env, text=True)
         for _ in range(2)
     ]
-    statuses = [proc.wait(timeout=20) for proc in procs]
+    statuses = [proc.wait(timeout=30) for proc in procs]
     assert statuses == [0, 0]
     assert log.read_text().split() == ["start", "end", "start", "end"]
     assert time.monotonic() - start >= 0.6
@@ -551,7 +551,7 @@ def test_timeout_job_killed_by_sigkill_leaves_no_shell_report(machine):
 
 def wait_for_pid(pid_file):
     """The pid the job writes to pid_file once it runs."""
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 7.5
     while not (pid_file.exists() and pid_file.read_text().endswith("\n")) and time.monotonic() < deadline:
         time.sleep(0.02)
     return int(pid_file.read_text())
@@ -590,7 +590,7 @@ def test_timeout_timer_killed_early_does_not_stop_the_job(machine, code, resets)
     assert proc.poll() is None
     assert running(job_pid)
     go.touch()
-    _, stderr = proc.communicate(timeout=10)
+    _, stderr = proc.communicate(timeout=15)
     assert proc.returncode == code
     assert "device-run: timeout" not in stderr
     assert EARLY_TIMER in stderr
@@ -612,7 +612,7 @@ def test_timeout_timer_killed_early_still_stops_the_job_at_the_limit(machine):
     )
     job_pid = wait_for_pid(pid_file)
     kill_timer(proc)
-    _, stderr = proc.communicate(timeout=10)
+    _, stderr = proc.communicate(timeout=15)
     elapsed = time.monotonic() - start
     assert proc.returncode == 124
     assert 0.6 <= elapsed < 1.5
@@ -640,13 +640,13 @@ def test_signal_to_device_run_stops_the_job_and_resets_once(machine, sig, option
         stderr=subprocess.PIPE,
         text=True,
     )
-    deadline = time.monotonic() + 5
+    deadline = time.monotonic() + 7.5
     while not (pid_file.exists() and pid_file.read_text().endswith("\n")) and time.monotonic() < deadline:
         time.sleep(0.02)
     pid = int(pid_file.read_text())
     start = time.monotonic()
     proc.send_signal(sig)
-    _, stderr = proc.communicate(timeout=10)
+    _, stderr = proc.communicate(timeout=15)
     assert proc.returncode == status
     assert time.monotonic() - start < 5
     assert not running(pid)
@@ -674,7 +674,7 @@ def test_signal_pipe_closed_stderr_does_not_end_device_run(machine, args, status
             env=machine.env,
             stdout=subprocess.DEVNULL,
             stderr=write_end,
-            timeout=30,
+            timeout=45,
         )
     finally:
         os.close(write_end)

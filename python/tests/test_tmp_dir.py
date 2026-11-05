@@ -39,7 +39,7 @@ def inner_tmp_path(session_dir, **env_values):
         env=env | env_values,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     [line] = [line for line in result.stdout.splitlines() if "TMP_PATH=" in line]

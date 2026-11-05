@@ -24,7 +24,7 @@ set(mini_dir ${CMAKE_CURRENT_BINARY_DIR}/mini)
 
 ttiom_add_test(NAME convert_mini_dir
                COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/convert/make_mini_dir.py ${mini_dir}
-               LABEL host TIMEOUT 300 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                OUTPUT ${mini_dir} INPUTS ${CMAKE_CURRENT_SOURCE_DIR}/make_mini_dir.py ${TTIOM_PYTHON_INPUTS})
 set_tests_properties(convert_mini_dir PROPERTIES FIXTURES_SETUP convert_mini_dir)
 

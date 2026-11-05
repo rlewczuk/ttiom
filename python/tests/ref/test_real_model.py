@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Real-model checks of REF; run as scripts/device-run --ram --timeout 21600 --
+"""Real-model checks of REF; run as scripts/device-run --ram --timeout 32400 --
 uv run --project python pytest -m model -s python/tests/ref/test_real_model.py"""
 
 import pytest

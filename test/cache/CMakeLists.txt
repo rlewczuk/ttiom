@@ -62,6 +62,6 @@ set_tests_properties(device_cache_repeat PROPERTIES FIXTURES_REQUIRED cache_fixt
 # close waits for a preempted write call (8.8 ms per step: 13%):
 #   scripts/device-run --device --ram -- ctest --preset model -R 'cache_model|cache_promotion'
 ttiom_add_test(NAME model_cache_model_pack COMMAND test_cache --test-suite=model --test-case=model*
-               LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+               LABEL model TIMEOUT 2700 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 ttiom_add_test(NAME model_cache_promotion COMMAND test_cache --test-suite=model --test-case=promotion*
-               LABEL model TIMEOUT 1800 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+               LABEL model TIMEOUT 2700 LOCKS device ram NEEDS TTIOM_MODEL_DIR)

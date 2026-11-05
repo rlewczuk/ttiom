@@ -56,5 +56,5 @@ set_tests_properties(placement_oracle PROPERTIES FIXTURES_SETUP placement_inputs
 # The oracle uses no BLAS: numpy's import would start one spinning OpenBLAS thread per core, ~2 s of CPU.
 set_property(TEST placement_oracle APPEND PROPERTY ENVIRONMENT_MODIFICATION OPENBLAS_NUM_THREADS=set:1)
 
-ttiom_add_test(NAME host_placement_golden COMMAND test_placement --test-suite=golden LABEL host TIMEOUT 300)
+ttiom_add_test(NAME host_placement_golden COMMAND test_placement --test-suite=golden LABEL host TIMEOUT 450)
 set_tests_properties(host_placement_golden PROPERTIES FIXTURES_REQUIRED placement_inputs)

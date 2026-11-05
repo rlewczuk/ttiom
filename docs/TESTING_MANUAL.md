@@ -4,32 +4,32 @@
 
 Every Verification runs the Quickcheck, and parallel agents share the CPU and the one device, so slow tests slow every Worker down. The tests that run by default are kept fast, long tests are opt-in, and a test found too slow is fixed at once.
 
-The **default set** is what the Quickcheck runs: the ctest labels `host` and `device`, which include the pytest items not marked `long` or `model`. The fullcheck steps other than `full` run the same set under their tools. The unit of time is one test case (a doctest `TEST_CASE`, a pytest item, or a ctest entry that runs one script). The thresholds and budgets below are for a quiet machine, but a time over one counts at any load (§ Too slow means fixed now, Under load).
+The **default set** is what the Quickcheck runs: the ctest labels `host` and `device`, which include the pytest items not marked `long` or `model`. The fullcheck steps other than `full` run the same set under their tools. The unit of time is one test case (a doctest `TEST_CASE`, a pytest item, or a ctest entry that runs one script). The thresholds and budgets below are for a quiet machine, but a time over one counts at any load, except a label's budget (§ Too slow means fixed now, Under load).
 
 **Quiet machine:** a 1-minute load average (the first field of `/proc/loadavg`) under the machine's physical core count (`lscpu -p=Core,Socket | grep -v '^#' | sort -u | wc -l`; 16 on this machine). Every recorded time is given with its load.
 
 | Time per test case | Rule |
 |---|---|
-| ≤ 5 s | the norm |
-| 5 s – 15 min | made faster where possible (smaller input, fewer threads, a narrower seam, golden data instead of a REF run). If it cannot be, it stays in the default set only with a one-line reason at its registration or in the test (why it cannot be faster, why every Quickcheck needs it), and only within the budgets; otherwise it is opt-in |
-| > 15 min | written only to implement or check one specific thing that has no faster check, and always opt-in |
+| ≤ 7.5 s | the norm |
+| 7.5 s – 22.5 min | made faster where possible (smaller input, fewer threads, a narrower seam, golden data instead of a REF run). If it cannot be, it stays in the default set only with a one-line reason at its registration or in the test (why it cannot be faster, why every Quickcheck needs it), and only within the budgets; otherwise it is opt-in |
+| > 22.5 min | written only to implement or check one specific thing that has no faster check, and always opt-in |
 
 Budgets of the default set, on a quiet machine:
 
-- one ctest entry ≤ 60 s, except `pytest_host`, which is the sum of its items and counts only toward the `host` budget. A TIMEOUT ends a hung test; it does not make room for a slow one, so one above the label's default needs its reason at the registration (e.g. the sanitizer builds' slowdown);
-- the Quickcheck's `host` tests ≤ 150 s and its `device` tests ≤ 120 s together, so that the Quickcheck stays under 5 minutes while other agents load the machine (`device` raised from 60 s on 2026-11-05 for the DENSE Epic's device tests);
-- one device job (a `device-run --device` call, so also a whole `ctest -L device`) holds the device ≤ 15 min, preferably under 5. Longer device work is split into separate `device-run` jobs.
+- one ctest entry ≤ 90 s, except `pytest_host`, which is the sum of its items and counts only toward the `host` budget. A TIMEOUT ends a hung test; it does not make room for a slow one, so one above the label's default needs its reason at the registration (e.g. the sanitizer builds' slowdown);
+- the Quickcheck's `host` tests ≤ 225 s and its `device` tests ≤ 180 s together (a label's budget is judged on a quiet machine only, § Under load), so that the Quickcheck stays under 7.5 minutes while other agents load the machine (`device` raised from 60 s on 2026-11-05 for the DENSE Epic's device tests; these figures and the test timeouts are the user's choice, 2026-11-05);
+- one device job (a `device-run --device` call, so also a whole `ctest -L device`) holds the device ≤ 22.5 min, preferably under 7.5. Longer device work is split into separate `device-run` jobs.
 
 ### Opt-in tests
 
 - `model` (ctest label, pytest marker): needs the full model or most of the RAM.
-- `long` (ctest label, pytest marker): any other test too long for the default set. `ttiom_add_test(... LABEL long)` (TIMEOUT 3600 s by default; add `LOCKS device` or `ram` as needed); in Python `@pytest.mark.long`, run by the ctest entry `pytest_long`.
+- `long` (ctest label, pytest marker): any other test too long for the default set. `ttiom_add_test(... LABEL long)` (TIMEOUT 5400 s by default; add `LOCKS device` or `ram` as needed); in Python `@pytest.mark.long`, run by the ctest entry `pytest_long`.
 - A pytest run without `-m` leaves out the `model` and `long` items (`python/tests/conftest.py`; the summary says how many), so a plain run of a file or directory runs only the default set and its `device`/`ram` items skip without their lock. Any `-m` expression decides on its own (`-m model`, `-m long`, `-m "not device"`), and a test named by its node ID (`<file>::<test>`, `<file>::<test>[<id>]`, `<file>::<Class>`) runs without `-m`. `-k` does not select an opt-in test.
 - Each opt-in test has its run command in a comment at its registration (or in the test file). A `long` test that opens the device runs as its own job, entry by entry, each within the device-hold limit:
 
 ```sh
 ctest --test-dir build -L long                                                  # host-only long tests
-scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^<name>$'  # one that opens the device
+scripts/device-run --device --timeout 1350 -- ctest --test-dir build -R '^<name>$'  # one that opens the device
 set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long python/tests/<file>
 ```
 
@@ -42,25 +42,25 @@ set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long pyth
 
 ### Measuring
 
-- Per case, after `scripts/quickcheck`: `build/quickcheck-times.tsv`, one line `<seconds>\t<ctest name>\t<case>` for each doctest case and pytest item of the run. The Quickcheck lists the cases over 5 s before its summary line; `sort -rn build/quickcheck-times.tsv | head` shows the slowest. Any other run writes the same lines with `TTIOM_TEST_TIMES=<file>` set (`test/support/test_times.hpp`, `python/tests/conftest.py`). A ctest entry that runs one script is one case: its time is the entry's.
+- Per case, after `scripts/quickcheck`: `build/quickcheck-times.tsv`, one line `<seconds>\t<ctest name>\t<case>` for each doctest case and pytest item of the run. The Quickcheck lists the cases over 7.5 s before its summary line; `sort -rn build/quickcheck-times.tsv | head` shows the slowest. Any other run writes the same lines with `TTIOM_TEST_TIMES=<file>` set (`test/support/test_times.hpp`, `python/tests/conftest.py`). A ctest entry that runs one script is one case: its time is the entry's.
 - ctest per entry: `build/quickcheck-host.log` and `build/quickcheck-device.log`.
-- One entry's cases again, doctest: `build/test/<dir>/test_<area> --duration=true` with the entry's filter (`ctest --test-dir build -N -V -R '^<name>$'` shows it), under `scripts/device-run --device --timeout 300 --` when it opens the device.
-- pytest items again: `set -a; . .cswd/machine.env; set +a; OMP_NUM_THREADS=4 uv run --project python pytest -m "not device and not model and not long" --durations=0 --durations-min=1` (`pytest_host` caps torch at 4 threads); the `device` items under `scripts/device-run --device --timeout 600 --`.
+- One entry's cases again, doctest: `build/test/<dir>/test_<area> --duration=true` with the entry's filter (`ctest --test-dir build -N -V -R '^<name>$'` shows it), under `scripts/device-run --device --timeout 450 --` when it opens the device.
+- pytest items again: `set -a; . .cswd/machine.env; set +a; OMP_NUM_THREADS=4 uv run --project python pytest -m "not device and not model and not long" --durations=0 --durations-min=1` (`pytest_host` caps torch at 4 threads); the `device` items under `scripts/device-run --device --timeout 900 --`.
 - `pytest_host` and `pytest_long` run under `eatmydata` when it is installed (its `fsync`/`fdatasync` are no-ops), and `pytest_host` has its temp dir on tmpfs (§ Test temp files), so that a big job on the temp disk does not make the convert tests' syncs and O_DIRECT reads, rather than the tests, slow. To match a `pytest_host` run by hand: `TTIOM_TMP_FAST=1 eatmydata uv run …` above; a `pytest_long` one: `eatmydata uv run …`.
 - Give every time you record with its 1-minute load. The Quickcheck writes it at its start as the first line of `build/quickcheck.log`, and ends its slow-case heading, its PASS line and its FAIL lines that show the phase times with `load <start> at start, <now> now` (`?` when `/proc/loadavg` cannot be read).
 
 ### Too slow means fixed now
 
-A test is too slow when it is over 5 s in the default set without a recorded reason, when an entry or a label is over its budget, when it hits its TIMEOUT, when the Quickcheck takes over 5 minutes, or when a device job holds the device over 15 minutes. Whoever finds it (any Worker, any check) acts on it at once:
+A test is too slow when it is over 7.5 s in the default set without a recorded reason, when an entry is over its budget, or a label on a quiet machine, when it hits its TIMEOUT, when the Quickcheck takes over 7.5 minutes, or when a device job holds the device over 22.5 minutes. Whoever finds it (any Worker, any check) acts on it at once:
 
 - in the current Issue when the test is in its scope;
 - otherwise captured as `.csw/docs/workflows/capture-issue.md` § Failing tests says, with the key `test:slow:<ctest name>[/<case>]` (the case exactly as `build/quickcheck-times.tsv` names it: a doctest case by its name, a pytest item by its full node ID, e.g. `test:slow:pytest_host/python/tests/convert/test_build.py::test_x`), or `test:slow:label:<label>` for a label over its budget, Priority `F0` when it breaks the Quickcheck limit, a TIMEOUT or the device-hold limit, else `F1`. The captured Issue makes the test faster, or opt-in with a fast default test of its crucial aspects (above).
 
-**Under load.** A time over a threshold counts at any load. A test over its threshold while the machine is not quiet is still made faster when that keeps its coverage (the paths, properties and boundaries it checks); "it would pass on a quiet machine" is not a reason to leave it. The same holds for an entry, a label and the Quickcheck limit.
+**Under load.** A time over a threshold counts at any load. A test over its threshold while the machine is not quiet is still made faster when that keeps its coverage (the paths, properties and boundaries it checks); "it would pass on a quiet machine" is not a reason to leave it. The same holds for an entry and the Quickcheck limit. A label is over its budget only on a quiet machine: under load, its entries and cases and the Quickcheck limit hold it.
 
 - The finder fixes or captures it as above, giving the time with its load. It does not re-time it before the capture.
 - The captured Issue times it on a quiet machine first. It waits up to 60 minutes for one, touching the Claim; otherwise it uses its lowest-load runs and gives their load.
-- It may end with that measurement alone only when that time is within the threshold and no faster version keeps the coverage. It then leaves a one-line reason at the test's registration or in the test, with both times and the Issue, e.g. `# ~4 s quiet, up to ~7 s at load ~29; no faster version keeps its coverage (002-ENGINE/<Issue>)`. That is a recorded reason, so a later time over the threshold while the machine is not quiet does not capture the case again; one on a quiet machine does.
+- It may end with that measurement alone only when that time is within the threshold and no faster version keeps the coverage. It then leaves a one-line reason at the test's registration or in the test, with both times and the Issue, e.g. `# ~6 s quiet, up to ~11 s at load ~29; no faster version keeps its coverage (002-ENGINE/<Issue>)`. That is a recorded reason, so a later time over the threshold while the machine is not quiet does not capture the case again; one on a quiet machine does.
 - A case already in the scope of an open `test:slow:` Issue (under its key, or a test that Issue's Spec changes, e.g. a file it makes `long`) is named in the report, not captured again.
 
 Planners budget the test time a change adds (`plan.md` § Verification), verifiers report the tests over these thresholds (from `build/quickcheck-times.tsv` and the per-entry logs), and reviewers raise them as findings (`docs/REVIEW.md` § Tests).
@@ -131,7 +131,7 @@ Every checkout's test runs keep their temp files in a directory of its own, `$TT
 
 The slower checks below are run by hand: from time to time, before a release, after changes to concurrency or memory ownership, or when an Issue's `plan.md` recommends them under `## Manual checks`.
 
-One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are given; `scripts/fullcheck --list` lists them. Each step builds in its own directory under `build-fullcheck/` (`static` and `watcher` use `build/`) and logs to `build-fullcheck/<step>.log`. The steps with tests run them through `scripts/device-run`: the `host` tests in one job without the device lock (`--timeout 1800`), then each `device` test in a job of its own (`--device --timeout 900`), so that no job holds the device over the device-hold limit even under valgrind. device-run resets the device after a failed device job; its `device-run:` messages are in the step's log. `full` has no outer device-run: its build is configured with `-DTTIOM_TEST_TAKE_LOCKS=ON`, and the test guard runs each test that declares locks through its own `device-run` with only those locks, the test's own timeout and a 300 s lock wait. Each device or RAM hold is then one test, a failing device test gets its own reset, and a lock busy for longer fails that test; the two profile pytests, which take their locks per job, skip with a note after their lock-wait budget instead. Only that build adds the 960 s lock margin to the ctest TIMEOUTs (`cmake/TtiomTest.cmake`), so in `build/` a test with locks keeps its own limit. The run ends with a table of step, result, time and log, and exits non-zero if any step failed.
+One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are given; `scripts/fullcheck --list` lists them. Each step builds in its own directory under `build-fullcheck/` (`static` and `watcher` use `build/`) and logs to `build-fullcheck/<step>.log`. The steps with tests run them through `scripts/device-run`: the `host` tests in one job without the device lock (`--timeout 2700`), then each `device` test in a job of its own (`--device --timeout 1350`), so that no job holds the device over the device-hold limit even under valgrind. device-run resets the device after a failed device job; its `device-run:` messages are in the step's log. `full` has no outer device-run: its build is configured with `-DTTIOM_TEST_TAKE_LOCKS=ON`, and the test guard runs each test that declares locks through its own `device-run` with only those locks, the test's own timeout and a 300 s lock wait. Each device or RAM hold is then one test, a failing device test gets its own reset, and a lock busy for longer fails that test; the two profile pytests, which take their locks per job, skip with a note after their lock-wait budget instead. Only that build adds the 960 s lock margin to the ctest TIMEOUTs (`cmake/TtiomTest.cmake`), so in `build/` a test with locks keeps its own limit. The run ends with a table of step, result, time and log, and exits non-zero if any step failed.
 
 | Step | Time | Catches | Recommend after |
 |---|---|---|---|
@@ -141,7 +141,7 @@ One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are gi
 | `memcheck` | ~30 min | uninitialised reads and leaks, without recompiling with sanitizers | memory ownership, when ASan is not enough |
 | `watcher` | ~1 min | device faults: bad NoC transactions, circular-buffer overflows, kernel asserts | device kernels and ops |
 | `clang` | ~1 min | warnings from a second compiler (clang-20, `-Wall -Wextra -Werror`) | any C++ change |
-| `full` | ~1 h (the REF = hook pytest ~40 min of it); up to ~5 h when other Workers hold the locks long | every test, including labels `model` and `long`, each with its own locks | before a release; model-path changes; new tt-metal packages |
+| `full` | ~1 h (the REF = hook pytest ~40 min of it); up to ~7.5 h when other Workers hold the locks long | every test, including labels `model` and `long`, each with its own locks | before a release; model-path changes; new tt-metal packages |
 
 ### Reading the results
 

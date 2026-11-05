@@ -92,19 +92,19 @@ def test_a_timeout_factor_that_is_not_a_positive_integer_fails_the_configure(scr
     [
         (
             [],
-            {"on_host": 120, "on_device": 120, "on_model": 7200, "on_long": 3600, "own": 300, "own_ram": 300},
+            {"on_host": 180, "on_device": 180, "on_model": 10800, "on_long": 5400, "own": 450, "own_ram": 450},
         ),
         (
             ["-DTTIOM_TEST_TIMEOUT_FACTOR=20"],
-            {"on_host": 2400, "on_device": 2400, "on_model": 144000, "on_long": 72000, "own": 6000, "own_ram": 6000},
+            {"on_host": 3600, "on_device": 3600, "on_model": 216000, "on_long": 108000, "own": 9000, "own_ram": 9000},
         ),
         (
             ["-DTTIOM_TEST_TAKE_LOCKS=ON"],
-            {"on_host": 120, "on_device": 1080, "on_model": 7200, "on_long": 3600, "own": 300, "own_ram": 1260},
+            {"on_host": 180, "on_device": 1140, "on_model": 10800, "on_long": 5400, "own": 450, "own_ram": 1410},
         ),
         (
             ["-DTTIOM_TEST_TAKE_LOCKS=ON", "-DTTIOM_TEST_TIMEOUT_FACTOR=20"],
-            {"on_host": 2400, "on_device": 3360, "on_model": 144000, "on_long": 72000, "own": 6000, "own_ram": 6960},
+            {"on_host": 3600, "on_device": 4560, "on_model": 216000, "on_long": 108000, "own": 9000, "own_ram": 9960},
         ),
     ],
     ids=["default", "factor 20", "take locks", "take locks, factor 20"],
@@ -118,8 +118,8 @@ def test_the_timeout_is_the_label_default_or_its_own_times_the_factor_plus_a_loc
         "ttiom_add_test(NAME on_device COMMAND true LABEL device)\n"
         "ttiom_add_test(NAME on_model COMMAND true LABEL model)\n"
         "ttiom_add_test(NAME on_long COMMAND true LABEL long)\n"
-        "ttiom_add_test(NAME own COMMAND true LABEL host TIMEOUT 300)\n"
-        "ttiom_add_test(NAME own_ram COMMAND true LABEL host TIMEOUT 300 LOCKS ram)\n",
+        "ttiom_add_test(NAME own COMMAND true LABEL host TIMEOUT 450)\n"
+        "ttiom_add_test(NAME own_ram COMMAND true LABEL host TIMEOUT 450 LOCKS ram)\n",
         *args,
     )
     assert {name: properties["TIMEOUT"] for name, properties in scratch.registered().items()} == timeouts
@@ -158,7 +158,7 @@ def guard(*command, **variables):
         env=clean_env(**variables),
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=45,
     )
 
 
@@ -206,7 +206,7 @@ def test_a_device_entry_also_gets_a_tt_metal_cache_line_with_the_files_its_run_r
         env=env,
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=45,
     )
     assert result.returncode == 0, result.stderr
     lines = rows(writes)
@@ -241,11 +241,11 @@ def test_while_measuring_the_guard_passes_term_and_int_on_to_its_command(tmp_pat
     pid = tmp_path / "pid"
     command = [GUARD, "--name", "t", "--timeout", "10", "--", "sh", "-c", f"echo $$ > {pid}; exec sleep 30"]
     with subprocess.Popen(command, env=clean_env(TTIOM_TEST_WRITES=str(tmp_path / "writes.tsv"))) as process:
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 15
         while not (pid.exists() and pid.read_text().strip()) and time.monotonic() < deadline:
             time.sleep(0.01)
         process.send_signal(getattr(signal, f"SIG{signal_name}"))
-        assert process.wait(timeout=10) == -getattr(signal, f"SIG{signal_name}")
+        assert process.wait(timeout=15) == -getattr(signal, f"SIG{signal_name}")
     with pytest.raises(ProcessLookupError):
         os.kill(int(pid.read_text()), 0)
     assert len(rows(tmp_path / "writes.tsv")) == 1
@@ -801,7 +801,7 @@ def test_in_a_device_entry_a_case_line_leaves_out_what_it_rewrote_in_tt_metals_c
         ),
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     case = "writes 2 MiB into a kernel cache under TMPDIR and 1 MiB elsewhere"
@@ -828,7 +828,7 @@ def test_a_case_whose_children_rewrite_the_same_files_in_tt_metals_cache_leaves_
         ),
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=90,
     )
     assert result.returncode == 0, result.stdout + result.stderr
     *children, (own, _, own_case), (rewritten, _, cache_case) = rows(writes)

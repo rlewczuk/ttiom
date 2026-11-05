@@ -203,7 +203,7 @@ public:
         return out;
     }
     // Waits until ready(id) was called.
-    bool wait_ready(std::uint32_t id, std::chrono::milliseconds limit = std::chrono::milliseconds(10'000)) {
+    bool wait_ready(std::uint32_t id, std::chrono::milliseconds limit = std::chrono::milliseconds(15'000)) {
         std::unique_lock lock(mu_);
         return cv_.wait_for(lock, limit, [&] { return ready_.count(id) != 0; });
     }
@@ -262,7 +262,7 @@ public:
         cv_.notify_all();
     }
     // Waits until n reads have started.
-    bool wait_reads(std::size_t n, std::chrono::milliseconds limit = std::chrono::milliseconds(10'000)) {
+    bool wait_reads(std::size_t n, std::chrono::milliseconds limit = std::chrono::milliseconds(15'000)) {
         std::unique_lock lock(mu_);
         return cv_.wait_for(lock, limit, [&] { return reads_.size() >= n; });
     }
@@ -334,7 +334,7 @@ private:
 
 // Commits until n Results came back or the limit passed; returns them all.
 inline std::vector<Result> commit_until(
-    ExpertCache& cache, std::size_t n, std::chrono::milliseconds limit = std::chrono::milliseconds(10'000)) {
+    ExpertCache& cache, std::size_t n, std::chrono::milliseconds limit = std::chrono::milliseconds(15'000)) {
     std::vector<Result> all;
     const auto deadline = Clock::now() + limit;
     while (all.size() < n && Clock::now() < deadline) {

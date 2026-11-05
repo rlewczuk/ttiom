@@ -83,15 +83,15 @@ ttiom_add_test(NAME dense_blocks COMMAND test_dense_blocks LABEL device NEEDS TT
 
 # ttiom_dense_full_test(<part> <sources>...): a part's opt-in breadth (test/dense/blocks/<part>_full.cpp). Adds
 # test_dense_<part>_full from the sources, linked with ttiom_dense_block_checks, and registers dense_<part>_full:
-# LABEL long, LOCKS device, TIMEOUT 600, NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR. It opens kFullLayers (dense-fast's 9
-# layers) unless its source calls configure_blocks. Each runs as its own device job of <= 5 minutes:
-#   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_<part>_full$'
+# LABEL long, LOCKS device, TIMEOUT 900, NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR. It opens kFullLayers (dense-fast's 9
+# layers) unless its source calls configure_blocks. Each runs as its own device job of <= 7.5 minutes:
+#   scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^dense_<part>_full$'
 function(ttiom_dense_full_test part)
     set(target test_dense_${part}_full)
     add_executable(${target} ${ARGN})
     target_include_directories(${target} PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(${target} PRIVATE ttiom_dense_block_checks ttiom_dense_blocks_fixture ttiom_dense_full_default)
-    ttiom_add_test(NAME dense_${part}_full COMMAND ${target} LABEL long LOCKS device TIMEOUT 600
+    ttiom_add_test(NAME dense_${part}_full COMMAND ${target} LABEL long LOCKS device TIMEOUT 900
                    NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 endfunction()
 

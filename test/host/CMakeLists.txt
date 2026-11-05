@@ -44,8 +44,8 @@ ttiom_add_test(NAME host_hostexp_pool COMMAND test_hostexp --test-suite=pool LAB
 ttiom_add_test(NAME host_hostexp_kernels COMMAND test_hostexp --test-suite=kernels LABEL host)
 # ffn and determinism take ~10 and ~8 s, ~10x that under TSan (fullcheck tsan, which has no
 # TIMEOUT factor): the TIMEOUT is for that build.
-ttiom_add_test(NAME host_hostexp_ffn COMMAND test_hostexp --test-suite=ffn LABEL host TIMEOUT 600)
-ttiom_add_test(NAME host_hostexp_determinism COMMAND test_hostexp --test-suite=determinism LABEL host TIMEOUT 600)
+ttiom_add_test(NAME host_hostexp_ffn COMMAND test_hostexp --test-suite=ffn LABEL host TIMEOUT 900)
+ttiom_add_test(NAME host_hostexp_determinism COMMAND test_hostexp --test-suite=determinism LABEL host TIMEOUT 900)
 
 # REF-ISTA's Host Variant dumps on the real shards (mapped, read through the page cache).
 ttiom_add_test(NAME hostexp_ista_fast COMMAND test_hostexp --test-suite=ista --test-case=*fast*

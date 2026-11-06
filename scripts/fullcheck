@@ -24,7 +24,7 @@ declare -A about=(
     [memcheck]="valgrind memcheck on the test executables except model and long (~30 min)"
     [watcher]="tests except model and long with the tt-metal watcher on (~1 min)"
     [clang]="clang-20 build with -Wall -Wextra, tests except model and long (~1 min)"
-    [full]="every test including labels model and long, each with its own locks (~1 h; up to ~5 h when other Workers hold the locks)"
+    [full]="every test including labels model and long, each with its own locks (~1 h; up to ~7.5 h when other Workers hold the locks)"
 )
 if [ "${1:-}" = --list ]; then
     for s in "${all_steps[@]}"; do printf '%-9s %s\n' "$s" "${about[$s]}"; done

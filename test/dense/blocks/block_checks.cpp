@@ -166,8 +166,11 @@ const GoldenRun& golden_run(Blocks& b, const Golden& g, int layer, std::span<con
         out.probes = collect(driver, schedule, keys);
         b.moe.on_route(nullptr);
     }
-    memo =
-        Memo{.set = g.set(), .layer = layer, .schedules = {schedules.begin(), schedules.end()}, .run = std::move(run)};
+    memo = Memo{
+        .set = g.set(),
+        .layer = layer,
+        .schedules = std::vector<Schedule>(schedules.begin(), schedules.end()),
+        .run = std::move(run)};
     return memo->run;
 }
 

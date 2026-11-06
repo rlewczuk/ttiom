@@ -102,6 +102,7 @@ private:
 };
 
 using ProbeMap = std::map<std::pair<int, std::string>, Probe>;  // rows concatenated in position order
+ProbeSink appender(ProbeMap&);  // appends each probe's rows to its entry in the map, which must outlive the sink
 ProbeMap collect(PerLayer&, const Schedule&, std::span<const ProbeKey>);
 ProbeMap collect(Forced&, const Schedule&, std::span<const ProbeKey>);
 

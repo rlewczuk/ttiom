@@ -125,10 +125,19 @@ TEST_SUITE("attn") {
             *c, c->s2, 1, {"attn.qr", "attn.q", "attn.kv", "attn.o", "attn.o_a", "attn.out"}, true, true);
     }
 
-    // Its own run: no other part's default case runs layer 2.
+    // Pays for the layer-2 run COMPRESS: golden s2 at 2 reads too (attn_golden::shared_layer_run).
     TEST_CASE("ATTN: golden s2 at 2, compressed-layer RoPE") {
         BlocksCase c;
-        attn_golden::golden_case(*c, c->s2, 2, {"attn.q", "attn.kv"}, false, false);
+        const Golden& g = c->s2;
+        const std::optional<RefReport> ref = RefReport::open(g.set(), "per-layer");
+        const std::vector<Schedule> schedules = schedules_of(g.set());
+        const attn_golden::LayerRun& run = attn_golden::shared_layer_run(*c, g, 2, attn_golden::kLayer2Points);
+        for (std::size_t s = 0; s < schedules.size(); ++s) {
+            CAPTURE(s);
+            const attn_golden::LayerRun::PerSchedule& r = run.schedules[s];
+            attn_golden::check_schedule(
+                g, ref, 2, schedules[s], r.probes, r.ring, r.ring_first, {"attn.q", "attn.kv"}, false, false);
+        }
     }
 
     // Replay and allocation: the runs every part's case of the same name shares (block_checks.hpp), with the

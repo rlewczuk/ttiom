@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The attention stage after attn_norm (ATTN spec § Computation; model.py 681-791): q and kv LoRA paths, RoPE, the
-// window ring write, the index list, sparse_sdpa with the sink, inverse RoPE and the grouped output projection.
-// Compressed layers (2-39) run the same path with the compressed-layer RoPE and the window part of the list until
-// COMPRESS adds the compressed part.
+// window ring write, at the KV sources the compressor (its latent, compressed rows and state), the index list,
+// sparse_sdpa with the sink, inverse RoPE and the grouped output projection. Compressed layers (2-39) take the
+// compressed-layer RoPE and a list of window plus compressed rows: every visible compressed row (the first 512 of
+// attn.compressed_iota) until INDEXER picks them.
 
 #include <cstdint>
 #include <map>
@@ -24,6 +25,7 @@
 
 #include "dense/eager_mode.hpp"
 #include "dense/stages/attention/common.hpp"
+#include "dense/stages/attention/compressor.hpp"
 #include "dense/stages/attention/index_list.hpp"
 #include "dense/stages/attention/output.hpp"
 #include "dense/stages/attention/rope.hpp"
@@ -93,7 +95,8 @@ public:
         trans_(attn::trans_mat(env, false)),
         trans_inv_(attn::trans_mat(env, true)),
         lofi_(attn::compute_config(MathFidelity::LoFi)),
-        eps_(static_cast<float>(env.args.norm_eps)) {
+        eps_(static_cast<float>(env.args.norm_eps)),
+        compressor_(env) {
         const ttnn::DataType bf16 = ttnn::DataType::BFLOAT16;
         const ttnn::Layout tile = ttnn::Layout::TILE;
         const int R = env.R;
@@ -178,7 +181,11 @@ public:
             write_window_rows(env_.kv, L, ttnn::untilize(kv));
         }
 
-        attn::build_index_list(env_, L, nullptr, list);
+        // Before the list: rows completed earlier in the step are visible to its later rows.
+        if (info.owns_kv && info.compress_ratio != 0) {
+            compressor_.run(L, cos, sin, kv_rope_);
+        }
+        attn::build_index_list(env_, L, info.compress_ratio != 0 ? &b.get("attn.compressed_iota") : nullptr, list);
         env_.point("attn.topk", L, list, &topk_maps_.at(L));
 
         ttnn::Tensor o;
@@ -255,6 +262,7 @@ private:
     ttnn::Tensor trans_, trans_inv_;
     ttnn::ComputeKernelConfig lofi_;
     float eps_;
+    attn::Compressor compressor_;
     ttnn::Tensor qa_, q_flat_, kv_a_, q_heads_, oa_heads_, qa32_, kv32_;  // the shape's scratch
     attn::RopeScratch heads_rope_, kv_rope_;
     std::vector<PointMap> topk_maps_;    // by layer

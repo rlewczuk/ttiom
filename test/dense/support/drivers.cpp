@@ -308,8 +308,6 @@ void Forced::run(
     runner.run(schedule, keys, sink, before, after);
 }
 
-namespace {
-
 ProbeSink appender(ProbeMap& out) {
     return [&out](const ProbeKey& k, const Probe& p) {
         Probe& acc = out[{k.layer, k.point}];
@@ -328,8 +326,6 @@ ProbeSink appender(ProbeMap& out) {
         append(acc.indices, p.indices);
     };
 }
-
-}  // namespace
 
 ProbeMap collect(PerLayer& driver, const Schedule& schedule, std::span<const ProbeKey> keys) {
     ProbeMap out;

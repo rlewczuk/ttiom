@@ -69,6 +69,12 @@ A test is too slow when it is over 10 s in the default set without a recorded re
 
 Planners budget the test time a change adds (`plan.md` § Verification), verifiers report the tests over these thresholds (from `build/quickcheck-times.tsv` and the per-entry logs), and reviewers raise them as findings (`docs/REVIEW.md` § Tests).
 
+### Recorded exceptions
+
+Times over a rule of the DENSE Epic's § Test time (the ×2 rule: twice a part's cases, or a whole `dense_blocks` or `dense_stack` entry, ≤ 90 s), each with its reason; one is not "too slow" while a quiet rerun stays within 1.2 × its recorded time.
+
+- `dense_blocks`: 54.7 s quiet (load 0.31, io full avg60 0.09), × 2 = 109.5 s (`002-ENGINE/DENSE/COMPRESS`). COMPRESS's four cases (9.4 s, × 2 = 18.8 s) came on top of 44.5 s; each is one golden run the part's Spec keeps (the layer-2 run shared with ATTN's), and cuts in the other parts' cases are outside its Scope.
+
 ### Which language
 
 - Tests of the C++ engine are C++ doctest tests, run by ctest, against the golden data where they need reference values (`docs/REFDATA.md` § Golden first). A Python test never stands in for an engine test.

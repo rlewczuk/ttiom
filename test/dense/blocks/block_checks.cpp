@@ -26,7 +26,8 @@ using ttiom::dense::EagerMode;
 using ttiom::dense::Mode;
 using ttiom::dense::Step;
 
-const std::vector<std::string> kAttentionBuffers{"attn.x8", "attn.qr_fp8", "attn.cos", "attn.sin"};
+const std::vector<std::string> kAttentionBuffers{
+    "attn.x8", "attn.qr_fp8", "attn.cos", "attn.sin", "attn.latent", "attn.compressed_iota"};
 
 const char* shape_name(Shape s) {
     switch (s) {

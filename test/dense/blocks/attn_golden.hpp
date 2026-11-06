@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <iostream>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -19,6 +20,7 @@
 
 #include "block_checks.hpp"
 #include "dense/eager_mode.hpp"
+#include "dense/layer_table.hpp"
 #include "dense/testing.hpp"
 #include "drivers.hpp"
 #include "fixture.hpp"
@@ -109,19 +111,30 @@ inline void check_ring(
     CHECK(differ == 0);
 }
 
-// attn.topk's window sets equal the golden ones in every row (compare_attn_topk).
+// attn.topk's window and compressed sets equal the golden ones in every row (compare_attn_topk). Unforced lists keep
+// every visible compressed position, so there are no ties: the scores are zeros. Window-only layers have no
+// compressed entries on either side.
 inline void check_topk(const Golden& g, int layer, const Probe& topk) {
     const std::int64_t rows = topk.indices.rows();
     const AttnTopk golden = g.attn_topk(layer, 0, rows);
-    AttnTopk device{{{rows, kWindow}, {}}, {{rows, 0}, {}}};
+    const std::int64_t width = topk.indices.row_size() - kWindow;
+    AttnTopk device{{{rows, kWindow}, {}}, {{rows, width}, {}}};
+    std::int64_t ids = 1;  // past the largest compressed row on either side
     for (std::int64_t r = 0; r < rows; ++r) {
         const auto row = topk.indices.row(r);
         device.window.data.insert(device.window.data.end(), row.begin(), row.begin() + kWindow);
+        device.compressed.data.insert(device.compressed.data.end(), row.begin() + kWindow, row.end());
     }
-    const AttnTopk window_only{golden.window, {{rows, 0}, {}}};
-    const SetRows sets = compare_attn_topk(window_only, device, HostTensor<float>{{rows, 0}, {}}, kTieTol);
+    for (const std::int64_t id : device.compressed.data) {
+        ids = std::max(ids, id + 1);
+    }
+    for (const std::int64_t id : golden.compressed.data) {
+        ids = std::max(ids, id + 1);
+    }
+    const HostTensor<float> scores{{rows, ids}, std::vector<float>(static_cast<std::size_t>(rows * ids), 0.0f)};
+    const SetRows sets = compare_attn_topk(golden, device, scores, kTieTol);
     const auto unequal = std::count(sets.unequal.begin(), sets.unequal.end(), true);
-    std::clog << g.set() << " L" << layer << " attn.topk: " << unequal << " of " << rows << " window sets unequal\n";
+    std::clog << g.set() << " L" << layer << " attn.topk: " << unequal << " of " << rows << " sets unequal\n";
     CHECK(unequal == 0);
 }
 
@@ -170,30 +183,101 @@ inline void check_schedule(
     }
 }
 
-// ATTN's own PerLayer run at `layer` over the set's dense_fast() schedules, attn.x golden, then check_schedule.
+// A PerLayer run at `layer` (golden attn.x; the golden attn.topk only when `force_topk`) over `schedules`, the probes
+// `keys` at the layer, the ring after each schedule, and at a KV source after the single-Chunk schedule's prefill step
+// its compressed rows [0, n_tokens / ratio) and (ratio 2) compressor state. Those are read in the step's ProbeSink
+// call: PerLayer's after-hook then overwrites the source's rows with golden ones.
+struct LayerRun {
+    struct PerSchedule {
+        ProbeMap probes;
+        std::vector<float> ring;
+        std::int64_t ring_first = 0;
+        std::vector<float> compressed, state;  // empty unless read
+    };
+    std::vector<PerSchedule> schedules;
+};
+
+inline LayerRun layer_run(
+    Blocks& b,
+    const Golden& g,
+    int layer,
+    std::span<const Schedule> schedules,
+    const std::vector<std::string>& points,
+    bool force_topk = false) {
+    const ttiom::dense::LayerInfo& info = testing::layer_table(b.stack)[layer];
+    const bool source = info.owns_kv && info.compress_ratio > 0;
+    std::vector<ProbeKey> keys;
+    keys.reserve(points.size());
+    for (const std::string& p : points) {
+        keys.push_back({layer, p});
+    }
+    LayerRun run;
+    for (const Schedule& schedule : schedules) {
+        LayerRun::PerSchedule& out = run.schedules.emplace_back();
+        const bool one_chunk = schedule.segments.size() == 1 && schedule.segments.front().shape == Shape::Chunk;
+        PerLayer driver(b.stack, b.ref_moe, b.ref_engram, g, layer);
+        driver.force_topk(force_topk);
+        driver.also_override("attn.x");
+        const ProbeSink append = appender(out.probes);
+        driver.run(schedule, keys, [&](const ProbeKey& k, const Probe& p) {
+            append(k, p);
+            if (source && one_chunk && k.point == points.front() && p.positions.back() == g.n_tokens() - 1) {
+                out.compressed = testing::read_state(
+                    b.stack, testing::State::compressed, layer, 0, g.n_tokens() / info.compress_ratio);
+                if (info.compress_ratio == 2) {
+                    out.state = testing::read_state(b.stack, testing::State::compressor, layer, 0, 2);
+                }
+            }
+        });
+        const std::int64_t end = b.stack.position();
+        out.ring_first = std::max<std::int64_t>(0, end - kWindow);
+        out.ring = testing::read_state(b.stack, testing::State::window, layer, out.ring_first, end - out.ring_first);
+    }
+    return run;
+}
+
+// ATTN's own layer_run at `layer` over the set's dense_fast() schedules (attn.topk probed when `topk`), then
+// check_schedule per schedule.
 inline void golden_case(
     Blocks& b, const Golden& g, int layer, const std::vector<std::string>& points, bool streams, bool topk) {
     const std::optional<RefReport> ref = RefReport::open(g.set(), "per-layer");
     const std::vector<Schedule> schedules = schedules_of(g.set());
-    std::vector<ProbeKey> keys;
-    for (const std::string& p : points) {
-        keys.push_back({layer, p});
-    }
+    std::vector<std::string> probed = points;
     if (topk) {
-        keys.push_back({layer, "attn.topk"});
+        probed.emplace_back("attn.topk");
     }
+    const LayerRun run = layer_run(b, g, layer, schedules, probed);
     for (std::size_t s = 0; s < schedules.size(); ++s) {
         CAPTURE(s);
-        const Schedule& schedule = schedules[s];
-        PerLayer driver(b.stack, b.ref_moe, b.ref_engram, g, layer);
-        driver.force_topk(false);
-        driver.also_override("attn.x");
-        const ProbeMap got = collect(driver, schedule, keys);
-        const std::int64_t end = b.stack.position(), first = std::max<std::int64_t>(0, end - kWindow);
-        const std::vector<float> ring = testing::read_state(b.stack, testing::State::window, layer, first, end - first);
-        check_schedule(g, ref, layer, schedule, got, ring, first, points, streams, topk);
+        const LayerRun::PerSchedule& r = run.schedules[s];
+        check_schedule(g, ref, layer, schedules[s], r.probes, r.ring, r.ring_first, points, streams, topk);
     }
 }
+
+// layer_run over the set's dense_fast() schedules, kept for a later call with the same set, layer and points (one
+// entry). In dense_blocks: the layer-2 run of ATTN's compressed-layer RoPE case and COMPRESS's case at 2.
+inline const LayerRun& shared_layer_run(Blocks& b, const Golden& g, int layer, const std::vector<std::string>& points) {
+    struct Memo {
+        std::string set;
+        int layer = -1;
+        std::vector<std::string> points;
+        LayerRun run;
+    };
+    static std::optional<Memo> memo;
+    if (!memo || memo->set != g.set() || memo->layer != layer || memo->points != points) {
+        memo.reset();
+        memo = Memo{
+            .set = g.set(),
+            .layer = layer,
+            .points = points,
+            .run = layer_run(b, g, layer, schedules_of(g.set()), points)};
+    }
+    return memo->run;
+}
+
+// The probes of the shared layer-2 run: ATTN's compressed-layer RoPE case and COMPRESS's case at 2.
+inline const std::vector<std::string> kLayer2Points{
+    "attn.latent", "attn.q", "attn.kv", "attn.compress_kv", "attn.topk", "attn.out"};
 
 // The same checks on the golden run every part shares at `layer` (block_checks.hpp's golden_run), whose probes
 // include ATTN's.

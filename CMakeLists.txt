@@ -79,6 +79,8 @@ add_library(libttiom STATIC
         src/dense/stages/hc_shared.hpp
         src/dense/stages/attention.cpp
         src/dense/stages/attention/common.hpp
+        src/dense/stages/attention/compressor.cpp
+        src/dense/stages/attention/compressor.hpp
         src/dense/stages/attention/index_list.cpp
         src/dense/stages/attention/index_list.hpp
         src/dense/stages/attention/rope.cpp

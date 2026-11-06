@@ -81,6 +81,10 @@ add_library(libttiom STATIC
         src/dense/stages/attention/common.hpp
         src/dense/stages/attention/compressor.cpp
         src/dense/stages/attention/compressor.hpp
+        src/dense/stages/attention/candidates.cpp
+        src/dense/stages/attention/candidates.hpp
+        src/dense/stages/attention/indexer.cpp
+        src/dense/stages/attention/indexer.hpp
         src/dense/stages/attention/index_list.cpp
         src/dense/stages/attention/index_list.hpp
         src/dense/stages/attention/rope.cpp
@@ -88,6 +92,8 @@ add_library(libttiom STATIC
         src/dense/stages/attention/output.hpp
         src/dense/stages/attention/rope.hpp
         src/ttnn_compat/gather.hpp
+        src/ttnn_compat/indexer_ops.hpp
+        src/ttnn_compat/scatter.hpp
         src/dense/stages/hc_ffn.cpp
         src/dense/stages/router.cpp
         src/dense/stages/shared_expert.cpp

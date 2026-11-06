@@ -27,6 +27,7 @@
 #include "dense/memory_report.hpp"
 #include "dense/model_args.hpp"
 #include "dense/points.hpp"
+#include "dense/stages/attention/indexer.hpp"
 #include "dense/stages/identity.hpp"
 #include "dense/stages/layer_stages.hpp"
 #include "dense/stages/stage.hpp"
@@ -480,6 +481,12 @@ void check_open(const Config& config, const ModelArgs& args) {
         throw std::invalid_argument(
             "LayerStack: chunk_tokens " + std::to_string(config.chunk_tokens) +
             " is not a multiple of 32 of at least 32");
+    }
+    if (config.chunk_tokens > attn::kScoreBlockRows && config.chunk_tokens % attn::kScoreBlockRows != 0) {
+        // The indexer scores a chunk in whole blocks of kScoreBlockRows rows.
+        throw std::invalid_argument(
+            "LayerStack: chunk_tokens " + std::to_string(config.chunk_tokens) + " over " +
+            std::to_string(attn::kScoreBlockRows) + " is not a multiple of " + std::to_string(attn::kScoreBlockRows));
     }
     if (config.context_length < 1 || config.context_length > kMaxContext) {
         throw std::invalid_argument(

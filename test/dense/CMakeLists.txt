@@ -213,6 +213,25 @@ target_link_libraries(test_dense_attn_host
 
 ttiom_add_test(NAME dense_attn_host COMMAND test_dense_attn_host LABEL host)
 
+# INDEXER on the host: the candidate_pin table and the host port of select_candidate_blocks (candidates_host.hpp).
+add_executable(test_dense_indexer_host
+        test_indexer_host.cpp
+        candidates_host.hpp
+)
+
+target_include_directories(test_dense_indexer_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_indexer_host
+    PRIVATE
+        libttiom
+        ttiom_test_main
+)
+
+ttiom_add_test(NAME dense_indexer_host COMMAND test_dense_indexer_host LABEL host)
+
 # TRACE: the Traced Segments; the host half (names, order, the replay rule, TraceStats).
 add_executable(test_dense_trace_host
         test_dense_trace_host.cpp

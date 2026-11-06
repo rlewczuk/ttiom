@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The attention stage after attn_norm (ATTN spec § Computation; model.py 681-791): q and kv LoRA paths, RoPE, the
-// window ring write, at the KV sources the compressor (its latent, compressed rows and state), the index list,
-// sparse_sdpa with the sink, inverse RoPE and the grouped output projection. Compressed layers (2-39) take the
-// compressed-layer RoPE and a list of window plus compressed rows: every visible compressed row (the first 512 of
-// attn.compressed_iota) until INDEXER picks them.
+// window ring write, at the KV sources the compressor (its latent, compressed rows and state) and the index keys,
+// at the index sources the indexer's top-512, the index list, sparse_sdpa with the sink, inverse RoPE and the
+// grouped output projection. Compressed layers (2-39) take the compressed-layer RoPE and a list of window plus
+// compressed rows: the top-512 of the KV Group's latest index source.
 
 #include <cstdint>
 #include <map>
@@ -27,6 +27,7 @@
 #include "dense/stages/attention/common.hpp"
 #include "dense/stages/attention/compressor.hpp"
 #include "dense/stages/attention/index_list.hpp"
+#include "dense/stages/attention/indexer.hpp"
 #include "dense/stages/attention/output.hpp"
 #include "dense/stages/attention/rope.hpp"
 #include "dense/stages/hc_shared.hpp"
@@ -39,6 +40,8 @@ namespace {
 
 using attn::kHeadDim;
 using attn::kHeads;
+using attn::probe_copy;
+using attn::split_heads;
 using tt::tt_metal::MathFidelity;
 
 ttnn::Tensor zeros(ttnn::MeshDevice& device, int R, int width, ttnn::DataType dtype, ttnn::Layout layout) {
@@ -50,27 +53,11 @@ ttnn::Tensor zeros(ttnn::MeshDevice& device, int R, int width, ttnn::DataType dt
         tt::tt_metal::MemoryConfig{});
 }
 
-// [1,1,R,H·D] bf16 TILE → `out` [1,H,R,D] TILE, heads in column order. Q only (no K or V heads): the op still takes
-// three outputs, and writes none but the first.
-void split_heads(const ttnn::Tensor& x, int heads, const ttnn::Tensor& out) {
-    ttnn::experimental::nlp_create_qkv_heads(
-        x, std::nullopt, heads, 0, false, false, std::nullopt, std::vector<std::optional<ttnn::Tensor>>{out, out, out});
-}
-
 // [B,H,R,D] TILE → [1,B,R,H·D] TILE. nlp_concat_heads buffers 2 × H·D/32 tiles per core: at most 8 heads of 1,024
 // (1 MiB) fit L1, 64 of 512 (4 MiB) do not.
 ttnn::Tensor concat_heads(const ttnn::Tensor& x) {
     const auto& s = x.logical_shape();
     return ttnn::reshape(ttnn::transformer::concatenate_heads(x), ttnn::Shape({1, s[0], s[2], s[1] * s[3]}));
-}
-
-// A head-major [1,H,R,D] tensor as the golden [1,1,R,H·D] ROW_MAJOR, for a probe only (plan.md Decision 5). In
-// ROW_MAJOR: a TILE permute and reshape at R = 2,048 cost ~18 s of host work on their first call.
-ttnn::Tensor probe_copy(const ttnn::Tensor& x) {
-    const auto& s = x.logical_shape();
-    const ttnn::Tensor rm = x.layout() == ttnn::Layout::ROW_MAJOR ? x : ttnn::untilize(x);
-    return ttnn::reshape(
-        ttnn::permute(rm, ttsl::SmallVector<int64_t>{0, 2, 1, 3}), ttnn::Shape({1, 1, s[2], s[1] * s[3]}));
 }
 
 // The stage's shapes are constants (kHeads, kHeadDim, kRopeDim); a config that differs is refused at open.
@@ -95,7 +82,8 @@ public:
         trans_inv_(attn::trans_mat(env, true)),
         lofi_(attn::compute_config(MathFidelity::LoFi)),
         eps_(static_cast<float>(env.args.norm_eps)),
-        compressor_(env) {
+        compressor_(env),
+        indexer_(env) {
         const ttnn::DataType bf16 = ttnn::DataType::BFLOAT16;
         const ttnn::Layout tile = ttnn::Layout::TILE;
         const int R = env.R;
@@ -183,8 +171,12 @@ public:
         // Before the list: rows completed earlier in the step are visible to its later rows.
         if (info.owns_kv && info.compress_ratio != 0) {
             compressor_.run(L, cos, sin, kv_rope_);
+            indexer_.keys(L, compressor_.rope_cos(), compressor_.rope_sin());
         }
-        attn::build_index_list(env_, L, info.compress_ratio != 0 ? &b.get("attn.compressed_iota") : nullptr, list);
+        if (info.computes_topk) {
+            indexer_.run(L, qr8, cos, sin);
+        }
+        attn::build_index_list(env_, L, info.compress_ratio != 0 ? &indexer_.picks(L) : nullptr, list);
         env_.point("attn.topk", L, list, &topk_maps_.at(L));
 
         ttnn::Tensor o;
@@ -262,6 +254,7 @@ private:
     ttnn::ComputeKernelConfig lofi_;
     float eps_;
     attn::Compressor compressor_;
+    attn::Indexer indexer_;
     ttnn::Tensor qa_, q_flat_, kv_a_, q_heads_, oa_heads_, qa32_, kv32_;  // the shape's scratch
     attn::RopeScratch heads_rope_, kv_rope_;
     std::vector<PointMap> topk_maps_;    // by layer

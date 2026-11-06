@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
-#include <vector>
 
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
@@ -49,13 +48,6 @@ Compressor::Compressor(StageEnv& env) :
     const auto rm = ttnn::Layout::ROW_MAJOR;
     ttnn::MeshDevice& d = env.device;
     env.buffers.add("attn.latent", zeros(d, R, kLatent, bf16, tile));
-    std::vector<std::uint32_t> iota(static_cast<std::size_t>(R) * kCompressedTopk);
-    for (std::size_t i = 0; i < iota.size(); ++i) {
-        iota[i] = static_cast<std::uint32_t>(i % kCompressedTopk);
-    }
-    env.buffers.add(
-        "attn.compressed_iota",
-        upload(d, std::move(iota), ttnn::Shape({1, 1, R, kCompressedTopk}), ttnn::DataType::UINT32));
     kv_ = zeros(d, R, kLatent, fp32, tile);
     score_ = zeros(d, R, kLatent, fp32, tile);
     shift_ = zeros(d, R + 1, 2 * kLatent, fp32, rm);
@@ -100,7 +92,9 @@ void Compressor::run(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin
     if (pooled) {
         gather_cos_sin(tables_, env_.tables.group_pos2(), cos2_, sin2_);
     }
-    ttnn::Tensor rows = rope(latent, pooled ? cos2_ : cos, pooled ? sin2_ : sin, trans_, scratch);
+    rope_cos_ = pooled ? &cos2_ : &cos;
+    rope_sin_ = pooled ? &sin2_ : &sin;
+    ttnn::Tensor rows = rope(latent, *rope_cos_, *rope_sin_, trans_, scratch);
     ops::round_fp4_e2m1(rows, rows, ops::Fp4Scale::E4M3_per16);
     ttnn::Tensor rows_rm = ttnn::untilize(rows);
     rows.deallocate();

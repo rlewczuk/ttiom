@@ -19,7 +19,7 @@ struct Step {
 
 struct Config {
     int64_t context_length = 131072;
-    int chunk_tokens = 2048;
+    int chunk_tokens = 2048;  // a multiple of 32 of at least 32, and of 256 when over 256 (the indexer's score blocks)
 };
 
 }  // namespace ttiom::dense

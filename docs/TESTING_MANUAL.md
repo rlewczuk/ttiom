@@ -73,7 +73,7 @@ Planners budget the test time a change adds (`plan.md` § Verification), verifie
 
 Times over a rule of the DENSE Epic's § Test time (the ×2 rule: twice a part's cases, or a whole `dense_blocks` or `dense_stack` entry, ≤ 90 s), each with its reason; one is not "too slow" while a quiet rerun stays within 1.2 × its recorded time.
 
-- `dense_blocks`: 54.7 s quiet (load 0.31, io full avg60 0.09), × 2 = 109.5 s (`002-ENGINE/DENSE/COMPRESS`). COMPRESS's four cases (9.4 s, × 2 = 18.8 s) came on top of 44.5 s; each is one golden run the part's Spec keeps (the layer-2 run shared with ATTN's), and cuts in the other parts' cases are outside its Scope.
+- `dense_blocks`: 67.5 s quiet (load 1.30, io full avg60 0.47), × 2 = 135 s (`002-ENGINE/DENSE/INDEXER`). INDEXER's four cases take 8.8 s, × 2 = 17.7 s (golden s2 at 2 on the shared layer-2 run 0.02 s, golden c1 at 20 4.5 s, layer 24 and reuse chained 4.2 s, the synthetic candidate filter 0.16 s), and the indexer's device work runs in ATTN's cases (19.9 s) and COMPRESS's (golden s2 at 3, forced, 3.8 s); each INDEXER case is one path the part's Spec keeps (c1's real top-512 choice at both shapes, layer 24 on the device's own keys and candidates, the filter beyond any golden run), and cuts in the other parts' cases are outside its Scope.
 
 ### Which language
 

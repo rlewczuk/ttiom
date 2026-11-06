@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <optional>
+
+#include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
+#include <ttnn/tensor/tensor.hpp>
+
+#include "dense/stages/attention/candidates.hpp"
+#include "dense/stages/attention/rope.hpp"
+#include "dense/stages/stage.hpp"
+
+// The indexer (INDEXER spec; model.py 488-611): the index keys of a KV source, and at an index source its q,
+// weights, scores, causal and candidate masks, layer 20's candidate blocks and the top-512 its KV Group's layers
+// attend to. Part of the attention stage.
+namespace ttiom::dense::attn {
+
+// Scores, masks and candidates run in blocks of at most this many q rows, so each [rows, T] bf16 transient stays
+// near 64 MiB at T = 131,104 (spec § Chunk shape).
+inline constexpr int kScoreBlockRows = 256;
+
+// A KV source's index keys `keys` [1,1,C,128] bf16 ROW_MAJOR into `copy` [1,1,C+32,128] bfp8_b TILE, the scorer's k:
+// the 32 zero rows after them keep indexer_score_dsa's own causal mask off every real key; bfp8_b is exact on the
+// FP4-rounded keys (PRECISION findings § Q3). zero_rows: [1,1,32,128] bf16 ROW_MAJOR zeros.
+void tile_index_keys(const ttnn::Tensor& keys, const ttnn::Tensor& zero_rows, const ttnn::Tensor& copy);
+
+class Indexer {
+public:
+    // Adds "attn.topk512.<g>" [1,1,R,512] u32 ROW_MAJOR per KV Group with an index source (0..511 in every row) and
+    // "attn.candidates" [1,1,R,2048] u32 ROW_MAJOR (blocks 0..2047) to env.buffers, the TILE copies of the index keys
+    // to env.shared, and the shape's scratch, whatever layers are real.
+    explicit Indexer(StageEnv&);
+
+    // Device, on CQ0, at a real KV source after Compressor::run: keys of the step's latents (attn.latent), rotated
+    // with the compressor's cos/sin, into the source's index keys, then their TILE copy.
+    void keys(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin);
+
+    // Device, on CQ0, at a real index source after its KV source's keys (or without them under PerLayer): q from
+    // qr_fp8 rotated with cos/sin (the stage's), weights from attn_in, scores against the TILE copy, the masks, at
+    // layer 20 attn.candidates, and the top-512 into picks(layer).
+    void run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos, const ttnn::Tensor& sin);
+
+    // The layer's KV Group's top-512 buffer: build_index_list's compressed input.
+    ttnn::Tensor& picks(int layer);
+
+private:
+    void refresh(int source);  // the source's TILE copy from its ROW_MAJOR index keys
+
+    StageEnv& env_;
+    ttnn::Tensor trans_;
+    ttnn::ComputeKernelConfig lofi_, hifi4_;
+    float eps_;
+    // The shape's scratch: q_flat_ [R,4096] bf16 TILE (wq_b), q_heads_ [1,32,R,128] bf16 TILE, q8_ the same in bfp8_b
+    // (the scorer's q), weights_ [R,32] bf16 TILE, k_ [R,128] bf16 TILE and k32_ its fp32 copy (the norm's input).
+    ttnn::Tensor q_flat_, q_heads_, q8_, weights_, k_, k32_;
+    RopeScratch q_rope_, k_rope_;
+    std::optional<CandidateConsts> candidates_;  // at layer 20's T and this shape's block rows
+    std::map<int, std::uint64_t> stamp_;         // by KV source: the env.step its TILE copy was refreshed in
+};
+
+}  // namespace ttiom::dense::attn

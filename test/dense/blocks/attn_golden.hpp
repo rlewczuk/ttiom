@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -185,14 +186,17 @@ inline void check_schedule(
 
 // A PerLayer run at `layer` (golden attn.x; the golden attn.topk only when `force_topk`) over `schedules`, the probes
 // `keys` at the layer, the ring after each schedule, and at a KV source after the single-Chunk schedule's prefill step
-// its compressed rows [0, n_tokens / ratio) and (ratio 2) compressor state. Those are read in the step's ProbeSink
-// call: PerLayer's after-hook then overwrites the source's rows with golden ones.
+// its compressed rows and index keys [0, n_tokens / ratio) and (ratio 2) compressor state. Those are read in the step's
+// ProbeSink call: PerLayer's after-hook then overwrites the source's rows with golden ones.
 struct LayerRun {
     struct PerSchedule {
         ProbeMap probes;
         std::vector<float> ring;
         std::int64_t ring_first = 0;
-        std::vector<float> compressed, state;  // empty unless read
+        std::vector<float> compressed, index_keys, state;  // empty unless read
+        // indexer.score by position: its step's row, ceil32 of the step's last visible count wide (INDEXER plan.md
+        // Decision 7), so not in `probes`.
+        std::map<std::int64_t, std::vector<float>> scores;
     };
     std::vector<PerSchedule> schedules;
 };
@@ -220,10 +224,19 @@ inline LayerRun layer_run(
         driver.also_override("attn.x");
         const ProbeSink append = appender(out.probes);
         driver.run(schedule, keys, [&](const ProbeKey& k, const Probe& p) {
+            if (k.point == "indexer.score") {
+                for (std::size_t i = 0; i < p.positions.size(); ++i) {
+                    const auto row = p.values.row(static_cast<std::int64_t>(i));
+                    out.scores[p.positions[i]].assign(row.begin(), row.end());
+                }
+                return;
+            }
             append(k, p);
             if (source && one_chunk && k.point == points.front() && p.positions.back() == g.n_tokens() - 1) {
                 out.compressed = testing::read_state(
                     b.stack, testing::State::compressed, layer, 0, g.n_tokens() / info.compress_ratio);
+                out.index_keys = testing::read_state(
+                    b.stack, testing::State::index_key, layer, 0, g.n_tokens() / info.compress_ratio);
                 if (info.compress_ratio == 2) {
                     out.state = testing::read_state(b.stack, testing::State::compressor, layer, 0, 2);
                 }
@@ -236,17 +249,23 @@ inline LayerRun layer_run(
     return run;
 }
 
-// ATTN's own layer_run at `layer` over the set's dense_fast() schedules (attn.topk probed when `topk`), then
-// check_schedule per schedule.
+// ATTN's own layer_run at `layer` over the set's dense_fast() schedules (attn.topk probed when `topk`; the golden
+// attn.topk forced when `force_topk`), then check_schedule per schedule.
 inline void golden_case(
-    Blocks& b, const Golden& g, int layer, const std::vector<std::string>& points, bool streams, bool topk) {
+    Blocks& b,
+    const Golden& g,
+    int layer,
+    const std::vector<std::string>& points,
+    bool streams,
+    bool topk,
+    bool force_topk = false) {
     const std::optional<RefReport> ref = RefReport::open(g.set(), "per-layer");
     const std::vector<Schedule> schedules = schedules_of(g.set());
     std::vector<std::string> probed = points;
     if (topk) {
         probed.emplace_back("attn.topk");
     }
-    const LayerRun run = layer_run(b, g, layer, schedules, probed);
+    const LayerRun run = layer_run(b, g, layer, schedules, probed, force_topk);
     for (std::size_t s = 0; s < schedules.size(); ++s) {
         CAPTURE(s);
         const LayerRun::PerSchedule& r = run.schedules[s];
@@ -255,7 +274,7 @@ inline void golden_case(
 }
 
 // layer_run over the set's dense_fast() schedules, kept for a later call with the same set, layer and points (one
-// entry). In dense_blocks: the layer-2 run of ATTN's compressed-layer RoPE case and COMPRESS's case at 2.
+// entry). In dense_blocks: the layer-2 run of ATTN's compressed-layer RoPE case, COMPRESS's and INDEXER's cases at 2.
 inline const LayerRun& shared_layer_run(Blocks& b, const Golden& g, int layer, const std::vector<std::string>& points) {
     struct Memo {
         std::string set;
@@ -275,9 +294,17 @@ inline const LayerRun& shared_layer_run(Blocks& b, const Golden& g, int layer, c
     return memo->run;
 }
 
-// The probes of the shared layer-2 run: ATTN's compressed-layer RoPE case and COMPRESS's case at 2.
+// The probes of the shared layer-2 run: ATTN's compressed-layer RoPE case, COMPRESS's and INDEXER's cases at 2.
 inline const std::vector<std::string> kLayer2Points{
-    "attn.latent", "attn.q", "attn.kv", "attn.compress_kv", "attn.topk", "attn.out"};
+    "attn.latent",
+    "attn.q",
+    "attn.kv",
+    "attn.compress_kv",
+    "attn.topk",
+    "attn.out",
+    "indexer.q",
+    "indexer.k",
+    "indexer.score"};
 
 // The same checks on the golden run every part shares at `layer` (block_checks.hpp's golden_run), whose probes
 // include ATTN's.

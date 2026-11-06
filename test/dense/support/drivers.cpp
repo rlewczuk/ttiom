@@ -11,7 +11,12 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include <tt-metalium/distributed.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
+
+#include "dense/buffers.hpp"
 #include "dense/eager_mode.hpp"
 #include "dense/layer_table.hpp"
 #include "dense/testing.hpp"
@@ -180,6 +185,20 @@ private:
     EagerMode mode_;
 };
 
+// Every row of the u32 buffer `name` of both shapes := 0 .. width - 1, the indexer's open-time picks and candidates.
+void fill_iota(LayerStack& stack, int chunk_tokens, const std::string& name) {
+    for (const int R : std::set<int>{32, chunk_tokens}) {
+        ttnn::Tensor& t = testing::buffers(stack, R).get(name);
+        const std::size_t width = t.logical_shape()[-1];
+        std::vector<std::uint32_t> v(t.logical_shape().volume());
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            v[i] = static_cast<std::uint32_t>(i % width);
+        }
+        ttnn::copy_to_device(ttnn::Tensor::from_vector(std::move(v), t.tensor_spec()), t);
+        tt::tt_metal::distributed::Finish(t.device()->mesh_command_queue(0));
+    }
+}
+
 // The optional attn.topk override at `layer` for the step, where the layer compresses and the set holds it.
 void override_topk(const LayerStack& stack, EagerMode& m, const Golden& g, int layer, const Step& step) {
     const auto rows = static_cast<std::int64_t>(step.tokens.size());
@@ -233,6 +252,20 @@ void PerLayer::force_topk(bool on) { force_topk_ = on; }
 void PerLayer::also_override(std::string point) { also_.push_back(std::move(point)); }
 
 void PerLayer::run(const Schedule& schedule, std::span<const ProbeKey> keys, const ProbeSink& sink) {
+    const ttiom::dense::LayerInfo& info = testing::layer_table(stack_)[layer_];
+    if (!force_topk_ && info.compress_ratio != 0 && !info.computes_topk) {
+        throw std::logic_error(
+            "PerLayer: layer " + std::to_string(layer_) +
+            " reuses its index source's top-512, which does not run here: force the golden attn.topk");
+    }
+    // What L reads from a writer that does not run here starts as at open, not as another run left it: a reusing
+    // layer's top-512 (forced over, but stale sentinels would pass as window rows), an applies layer's candidates.
+    if (info.compress_ratio != 0 && !info.computes_topk) {
+        fill_iota(stack_, moe_.chunk_tokens(), "attn.topk512." + std::to_string(info.kv_group));
+    }
+    if (info.candidates == ttiom::dense::Candidates::applies) {
+        fill_iota(stack_, moe_.chunk_tokens(), "attn.candidates");
+    }
     Runner runner(stack_, moe_, engram_, golden_);
     EagerMode& m = runner.mode();
     const auto [source, ratio] = kv_source(stack_, layer_);

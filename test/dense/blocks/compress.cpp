@@ -46,10 +46,12 @@ TEST_SUITE("compress") {
         }
     }
 
-    // A non-source layer on its KV Group's rows {2..7}: golden, written by PerLayer before each step.
+    // A non-source layer on its KV Group's rows {2..7}: golden, written by PerLayer before each step. Its index source
+    // does not run under PerLayer, so the golden attn.topk is forced.
     TEST_CASE("COMPRESS: golden s2 at 3") {
         BlocksCase c;
-        attn_golden::golden_case(*c, c->s2, 3, {"attn.kv", "attn.out"}, true, true);
+        const Golden& g = c->s2;
+        attn_golden::golden_case(*c, g, 3, {"attn.kv", "attn.out"}, true, false, true);
     }
 
     // Layer 2 over kOddRun: each boundary (67, 99, 115) is odd, so a ratio-2 group spans chunk -> Rows32, Rows32 ->

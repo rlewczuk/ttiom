@@ -41,7 +41,8 @@ void set_replay(LayerStack&, bool);  // on (the default): steps at R = 32 replay
 const TraceStats& trace_stats(const LayerStack&);                    // the captures of open
 const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack&);  // theirs, in segment_order()
 
-// open's first check: std::invalid_argument for a Config or model DENSE does not run.
+// open's first check: std::invalid_argument for a Config or model DENSE does not run (chunk_tokens: a multiple of 32
+// of at least 32, and of 256 when over 256).
 void check_open(const Config&, const ModelArgs&);
 
 }  // namespace ttiom::dense::testing

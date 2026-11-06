@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+// ttnn::experimental::indexer_score_dsa and topk_large_indices are exported by _ttnncpp.so, but their installed
+// headers include files the packages do not ship (transformer/sdpa/device/block_cyclic_layout.hpp,
+// topk_large_indices' kernels/ headers; docs/architecture.md § Open issues, TTMETAL-DEV-HEADERS). The declarations of
+// the installed commit's indexer_score_device_operation{,_types}.hpp and topk_large_indices_device_operation.hpp,
+// down to what ttiom calls; drop this file once the headers build.
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <vector>
+
+#include <tt-metalium/kernel_types.hpp>
+#include <tt-metalium/sub_device_types.hpp>
+#include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
+#include <ttnn/types.hpp>
+
+namespace ttnn::operations::experimental::indexer_score {
+
+// One unit = q_chunk rows x k_chunk keys; heads stream in head_group blocks (0 = all).
+struct IndexerScoreProgramConfig {
+    std::size_t q_chunk_size = 32;
+    std::size_t k_chunk_size = 32;
+    std::size_t head_group_size = 1;
+};
+
+}  // namespace ttnn::operations::experimental::indexer_score
+
+namespace ttnn::experimental {
+
+// score[0, 0, s, t] = sum_h relu(q[0,h,s,:] . k[0,0,t,:]) * weights[0,0,s,h]; q [1,H,Sq,D], k [1,1,T,D] TILE,
+// weights [1,1,Sq,H] bf16 TILE -> [1,1,Sq,T] bf16 ROW_MAJOR, columns >= kv_len unwritten, the op's causal mask
+// (t visible to s iff t < (chunk_start_idx + s + 1) / ratio) at -inf.
+Tensor indexer_score_dsa(
+    const Tensor& q,
+    const Tensor& k,
+    const Tensor& weights,
+    std::optional<uint32_t> chunk_start_idx = std::nullopt,
+    uint32_t key_compression_ratio = 1,
+    const ttnn::operations::experimental::indexer_score::IndexerScoreProgramConfig& program_config = {},
+    const std::optional<ttnn::ComputeKernelConfig>& compute_kernel_config = std::nullopt,
+    std::optional<uint32_t> cache_batch_idx = std::nullopt,
+    std::optional<uint32_t> kv_len = std::nullopt,
+    const std::optional<std::vector<uint32_t>>& seq_shard_axes = std::nullopt,
+    std::optional<uint32_t> block_cyclic_sp_axis = std::nullopt,
+    std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
+    bool block_cyclic_cache_tp_sharded = false);
+
+// The k largest of each row of a bf16 ROW_MAJOR input: [.., k] u32 ROW_MAJOR indices, score descending, -inf lanes
+// 0xFFFFFFFF; with valid_length_tensor (one u32, all rows) the columns from it on are not read.
+Tensor topk_large_indices(
+    const Tensor& input_tensor,
+    uint32_t k,
+    std::optional<uint32_t> valid_length = std::nullopt,
+    const std::optional<Tensor>& valid_length_tensor = std::nullopt,
+    uint32_t valid_length_offset = 0,
+    const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id = std::nullopt,
+    const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
+    const std::optional<Tensor>& valid_end_tensor = std::nullopt,
+    std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt);
+
+}  // namespace ttnn::experimental

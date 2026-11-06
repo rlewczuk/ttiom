@@ -26,8 +26,18 @@ using ttiom::dense::EagerMode;
 using ttiom::dense::Mode;
 using ttiom::dense::Step;
 
+// INDEXER's: the top-512 of the KV Groups 1-4 (sources 2, 8, 14, 20) and layer 20's candidates.
 const std::vector<std::string> kAttentionBuffers{
-    "attn.x8", "attn.qr_fp8", "attn.cos", "attn.sin", "attn.latent", "attn.compressed_iota"};
+    "attn.x8",
+    "attn.qr_fp8",
+    "attn.cos",
+    "attn.sin",
+    "attn.latent",
+    "attn.topk512.1",
+    "attn.topk512.2",
+    "attn.topk512.3",
+    "attn.topk512.4",
+    "attn.candidates"};
 
 const char* shape_name(Shape s) {
     switch (s) {

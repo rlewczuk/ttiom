@@ -133,9 +133,14 @@ TEST_CASE("The E0 region plan zeroes the rows that turned into padding") {
 TEST_CASE("open's first check refuses a Config or a model DENSE does not run") {
     const ModelArgs args = ModelArgs::parse(kModelConfigJson);
     CHECK_NOTHROW(check_open(Config{}, args));
-    CHECK_NOTHROW(check_open(Config{.context_length = 1, .chunk_tokens = 32}, args));
+    for (const int chunk : {32, 224, 256, 512, 1'024, 4'096}) {
+        CAPTURE(chunk);
+        CHECK_NOTHROW(check_open(Config{.context_length = 1, .chunk_tokens = chunk}, args));
+    }
     for (const Config& c : {
              Config{.chunk_tokens = 48},
+             Config{.chunk_tokens = 288},  // over 256 rows: whole 256-row indexer blocks only
+             Config{.chunk_tokens = 1'056},
              Config{.chunk_tokens = 0},
              Config{.chunk_tokens = 16},
              Config{.context_length = 0},

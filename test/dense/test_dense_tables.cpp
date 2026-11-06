@@ -77,6 +77,7 @@ void check_tables(const StepTables& d, const HostStepTables& h) {
     check_table("compressed_rows2", d.compressed_rows2(), {R}, h.compressed_rows2);
     check_table("compressed_rows1", d.compressed_rows1(), {R}, h.compressed_rows1);
     check_table("state_rows2", d.state_rows2(), {R}, h.state_rows2);
+    check_table("candidate_pin", d.candidate_pin(), {R}, h.candidate_pin);
     check_table("index_perm0", d.index_perm(0), {1, 1, R, 640}, h.index_perm0);
     check_table("index_perm1", d.index_perm(1), {1, 1, R, 640}, h.index_perm1);
     check_table("index_perm2", d.index_perm(2), {1, 1, R, 640}, h.index_perm2);

@@ -66,13 +66,17 @@ using LogitsSink = std::function<void(std::span<const std::int64_t> positions, s
 // each step: `in` (`engram.in` at the Engram layers) := golden; the optional `attn.pre_mix` and `attn.topk` where
 // the set holds them; also_override's points; the KV source's compressed rows and index keys := golden for the
 // groups complete at the step's last position, or, when the layer is its own KV source, once after the step that
-// holds position n_tokens − 1. A probe key no point read throws std::logic_error. The MoE hook injects only at L and
+// holds position n_tokens − 1. Before the run, a compressed layer that reuses picks gets its KV Group's top-512
+// (attn.topk512.<g>) and a layer that applies candidates attn.candidates as at open (0 .. 511, 0 .. 2047). A probe key
+// no point read throws std::logic_error. The MoE hook injects only at L and
 // the layers of the routed.out probe keys, so routed.out is golden only there (plan.md Decision 15); the Engram hook
 // injects at both its layers, so a probe after L sees what a perfect Engram adds.
 class PerLayer {
 public:
     PerLayer(ttiom::dense::LayerStack&, RefMoeHook&, RefEngramHook&, const Golden&, int layer);
-    void force_topk(bool);                  // default true; false keeps L's own top-512 (STACK's overlap check)
+    // Default true; false keeps L's own top-512 (STACK's overlap check). run throws std::logic_error for false at a
+    // compressed layer that is not an index source: its picks would be whatever buffer another run left.
+    void force_topk(bool);
     void also_override(std::string point);  // more golden float points at L, e.g. "attn.out" (HC); required
     void run(const Schedule&, std::span<const ProbeKey>, const ProbeSink&);
 

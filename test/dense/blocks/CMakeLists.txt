@@ -57,7 +57,7 @@ add_executable(test_dense_blocks
         hc_checks.hpp
         attn.cpp
         compress.cpp
-        # indexer.cpp   (INDEXER)
+        indexer.cpp
         ffn.cpp
         ffn_checks.cpp
         ffn_checks.hpp
@@ -79,9 +79,9 @@ target_link_libraries(test_dense_blocks
 
 # Exits 77 before any case while $TTIOM_MODEL_DIR holds no manifest.json. BLOCKS: open is the entry's one open
 # (~4.6 s quiet, up to ~9 s while other jobs read nvme1n1; its reason is at the case), shared by every part's cases.
-# Recorded exception (docs/TESTING_MANUAL.md § Recorded exceptions): 54.7 s quiet (load 0.31), x 2 = 109.5 s over the
-# Epic's 90 s; COMPRESS's cases (9.4 s) each keep one golden run its Spec requires, the layer-2 one shared with ATTN's,
-# and the other parts' cases are outside its Scope (002-ENGINE/DENSE/COMPRESS).
+# Recorded exception (docs/TESTING_MANUAL.md § Recorded exceptions): 67.5 s quiet (load 1.3), x 2 = 135 s over the
+# Epic's 90 s; INDEXER's four cases (8.8 s) and COMPRESS's each keep one path their Spec requires
+# (002-ENGINE/DENSE/INDEXER, 002-ENGINE/DENSE/COMPRESS); the other parts' cases are outside their Scope.
 ttiom_add_test(NAME dense_blocks COMMAND test_dense_blocks LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 
 # ttiom_dense_full_test(<part> <sources>...): a part's opt-in breadth (test/dense/blocks/<part>_full.cpp). Adds
@@ -116,3 +116,9 @@ ttiom_dense_full_test(attn attn_full.cpp)
 # and c1, with the 32-row prefill steps also run as 31-row steps; writes nothing to disk.
 #   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_compress_full$'
 ttiom_dense_full_test(compress compress_full.cpp)
+
+# INDEXER's breadth at 131,072 positions: the index sources 2, 14, 20 and 24 and layers 3, 21 and 39 over every
+# dense_fast() schedule of s2 and c1, chained runs with and without the candidate mask, the synthetic candidate check,
+# the scorer against fp64, the allocation check and the key tilize's time; writes nothing to disk.
+#   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_indexer_full$'
+ttiom_dense_full_test(indexer indexer_full.cpp)

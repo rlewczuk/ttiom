@@ -14,9 +14,8 @@ namespace ttiom::dense::attn {
 
 class Compressor {
 public:
-    // Adds "attn.latent" [1,1,R,512] bf16 TILE (the latent before RoPE, INDEXER's input) and "attn.compressed_iota"
-    // [1,1,R,512] u32 ROW_MAJOR (0..511 in every row, build_index_list's compressed input until INDEXER) to
-    // env.buffers, and allocates the shape's scratch, whatever layers are real.
+    // Adds "attn.latent" [1,1,R,512] bf16 TILE (the latent before RoPE, the index keys' input) to env.buffers, and
+    // allocates the shape's scratch, whatever layers are real.
     explicit Compressor(StageEnv&);
 
     // Device, on CQ0, at a real KV source after its window write: the latents of every row into attn.latent, the
@@ -24,6 +23,11 @@ public:
     // cos, sin: the stage's compressed-kind cos/sin at the step's positions (ratio 1's RoPE positions); scratch:
     // a RopeScratch for [1,1,R,512].
     void run(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin, const RopeScratch& scratch);
+
+    // The cos and sin the last run rotated its rows with (the group's first position): the index keys' (model.py
+    // 537-545). At ratio 1 they are run's cos and sin: valid while those live; at ratio 2, until the next run.
+    const ttnn::Tensor& rope_cos() const { return *rope_cos_; }
+    const ttnn::Tensor& rope_sin() const { return *rope_sin_; }
 
 private:
     void pool2(int layer);  // ratio 2: kv, score, the partner shift, the softmax pooling and the state write
@@ -38,6 +42,7 @@ private:
     // (shift_'s rows 0..R-1); tmp_ [R,512] fp32 TILE; latent32_ [R,512] fp32 TILE (the norm's input); cos2_, sin2_
     // [R,64] bf16 TILE at group_pos2.
     ttnn::Tensor kv_, score_, shift_, partner_kv_rm_, partner_score_rm_, tmp_, latent32_, cos2_, sin2_;
+    const ttnn::Tensor *rope_cos_ = nullptr, *rope_sin_ = nullptr;
 };
 
 }  // namespace ttiom::dense::attn

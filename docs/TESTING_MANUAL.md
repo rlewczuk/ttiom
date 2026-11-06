@@ -139,7 +139,7 @@ One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are gi
 
 | Step | Time | Catches | Recommend after |
 |---|---|---|---|
-| `static` | ~10 s | cppcheck and clang-tidy findings (bug-prone patterns, performance, the clang static analyzer) | any C++ change |
+| `static` | ~1.5 min | cppcheck and clang-tidy findings (bug-prone patterns, performance, the clang static analyzer) | any C++ change |
 | `asan` | ~1 min | out-of-bounds and use-after-free accesses, leaks, undefined behaviour in our code | memory ownership, buffers, indexing |
 | `tsan` | ~1 min | data races in our code | threads, atomics, the thread pool |
 | `memcheck` | ~30 min | uninitialised reads and leaks, without recompiling with sanitizers | memory ownership, when ASan is not enough |

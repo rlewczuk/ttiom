@@ -106,8 +106,12 @@ void Traces::capture(const std::function<void(SegmentId)>& run) {
     release_all();
     stats_ = TraceStats{.bytes = {}, .total_bytes = 0, .region_bytes = trace_region_bytes(device_)};
     ids_.reserve(kSegments);
+    // Every segment's programs are compiled before the first capture: a program first made after a capture
+    // would be allocated after it, and a bottom-up buffer it owns would lie in that capture's transients.
     for (const SegmentId id : segment_order()) {
-        run(id);  // compiles the segment's programs
+        run(id);
+    }
+    for (const SegmentId id : segment_order()) {
         const std::size_t before = device_.get_trace_buffers_size();
         const ttnn::MeshTraceId trace_id = trace::begin_trace_capture(&device_, kCq0);
         try {

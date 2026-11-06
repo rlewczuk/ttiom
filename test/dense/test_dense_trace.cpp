@@ -2,17 +2,20 @@
 
 // TRACE on the device, with RUNTIME's identity stages and pattern hooks whose device phases do real in-place
 // ops, so that a replayed step and an eager one can differ byte for byte: the 81 captures of open, the hook
-// calls during open and by step kind, replay = eager, and no allocation inside a step. Expected calls come
+// calls during open and by step kind, replay = eager, no allocation inside a step, and nothing allocated after a
+// capture in its transients (docs/architecture.md § 4.3 item 5). Expected calls come
 // from TRACE's Spec (segment contents, docs/architecture.md § 6.1), never from the code under test. The cases
 // share one LayerStack (context 1,024, chunk 128, no weights) and run in file order.
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <format>
 #include <functional>
 #include <iostream>
 #include <map>
@@ -23,9 +26,14 @@
 #include <string>
 #include <vector>
 
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/experimental/allocation_context.hpp>
+#include <tt-metalium/experimental/trace_allocation_tracker.hpp>
+#include <tt-metalium/mesh_command_queue.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/operations/data_movement/reshape_view/reshape.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/tensor/tensor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
@@ -39,6 +47,7 @@
 #include "device_fixture.hpp"
 #include "replay_check.hpp"
 #include "test_paths.hpp"
+#include "transients.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
@@ -54,6 +63,8 @@ using ttiom::dense::MoeHook;
 using ttiom::dense::MoeInput;
 using ttiom::dense::SegmentId;
 using ttiom::dense::Step;
+using ttiom::test::dense::AllocationLog;
+using ttiom::test::dense::AllocationRecord;
 using ttiom::test::dense::before_device_close;
 using ttiom::test::dense::capturing;
 using ttiom::test::dense::device;
@@ -261,6 +272,7 @@ struct Shared {
     PatternEngramHook engram{log};
     std::string open_log;
     std::vector<Call> open_calls;
+    std::shared_ptr<AllocationLog> allocations;  // installed before open
     std::unique_ptr<LayerStack> stack;
 };
 
@@ -270,6 +282,7 @@ Shared& shared() {
     if (!shared_state) {
         (void)model_dir();  // opens the Model Directory (or skips) before the device
         auto s = std::make_unique<Shared>();
+        s->allocations = AllocationLog::install(device());
         std::ostringstream log;
         std::streambuf* old = std::clog.rdbuf(log.rdbuf());
         try {
@@ -285,6 +298,7 @@ Shared& shared() {
             throw;
         }
         std::clog.rdbuf(old);
+        s->allocations->mark_open_done();
         s->open_log = log.str();
         std::clog << s->open_log;
         s->open_calls = s->log.calls;
@@ -354,11 +368,13 @@ TEST_CASE("Capture: open captures 81 segments, each > 0 bytes, within the trace 
     CHECK(at > s.open_log.find("dense memory: free_dram"));  // after RUNTIME's memory report
 }
 
-TEST_CASE("Hooks during open: each device phase once eagerly, once capturing, per segment; no host phase") {
+// Every segment eagerly before the first capture: a program first compiled after a capture would be allocated
+// after it, and a bottom-up one would lie in its transients (docs/architecture.md § 4.3 item 5).
+TEST_CASE("Hooks during open: every segment's device phases eagerly, then every segment's capturing; no host phase") {
     Shared& s = shared();
     std::vector<std::string> expected{"engram.prepare -1 R 0", "moe.prepare -1 R 0"};
-    for (const SegmentId id : ttiom::dense::segment_order()) {
-        for (const bool capture : {false, true}) {
+    for (const bool capture : {false, true}) {
+        for (const SegmentId id : ttiom::dense::segment_order()) {
             for (const auto& [phase, layer] : device_phases(id)) {
                 expected.push_back(
                     describe({.phase = phase, .layer = layer, .R = kDecodeRows, .step = -1, .capturing = capture}));
@@ -468,6 +484,44 @@ TEST_CASE("No allocation inside a Decode step, a Score Window and a 100-row chun
     }
 }
 
+// After replay = eager, whose 100-row chunk is the first run at R = 128, and the no-allocation case: the
+// programs first compiled then own only kernel binaries, allocated top-down, clear of the transients.
+TEST_CASE("Nothing allocated after a capture lies in its transients") {
+    Shared& s = shared();
+    ttiom::test::dense::expect_no_buffer_in_transients(device(), *s.allocations, testing::trace_ids(*s.stack));
+}
+
+// The tracker (an independent source) counts as unsafe for a trace the buffers allocated after its capture and
+// still alive. With every warm-up before the first capture, none of them comes from open.
+TEST_CASE("The tracker lists no buffer allocated during open as unsafe for a capture") {
+    if (!tt::tt_metal::trace_allocation_tracking_enabled()) {
+        MESSAGE("skipped: needs TT_METAL_TRACE_ALLOC_TRACKING=1");
+        return;
+    }
+    Shared& s = shared();
+    std::map<std::size_t, bool> after_open;  // by uid
+    for (const AllocationRecord& r : s.allocations->records()) {
+        after_open[r.uid] = r.after_open;
+    }
+    const auto& ids = testing::trace_ids(*s.stack);
+    const auto order = ttiom::dense::segment_order();
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto unsafe =
+            tt::tt_metal::distributed::trace_allocation_tracker::get_unsafe_tracked_ids(&device(), ids[i]);
+        if (i == 0) {
+            std::clog << "tracker: " << unsafe.size() << " unsafe buffers for A_0\n";
+        }
+        for (const auto& [uid, context] : unsafe) {
+            CAPTURE(ttiom::dense::name(order.at(i)));
+            CAPTURE(uid);
+            CAPTURE(context);
+            const auto it = after_open.find(uid);
+            REQUIRE(it != after_open.end());
+            CHECK(it->second);
+        }
+    }
+}
+
 // PROBES' EagerMode is the eager mode TRACE's replays() checks: set_eager sets the point sink.
 TEST_CASE("A set EagerMode runs a 32-row step eagerly with replay on: its probes and the device phases") {
     Shared& s = shared();
@@ -515,4 +569,41 @@ TEST_CASE("A set EagerMode runs a 32-row step eagerly with replay on: its probes
         }
     }
     CHECK(device_calls == expected_calls);
+}
+
+// Last in the file, and nothing replays after it: the reshape's cached program and its mapping tensor stay until
+// the device closes, and in 002-ENGINE/DENSE/POST-CAPTURE-ALLOC a replay followed by the same reshape hung the
+// device. So the case reads the overlap function's offenders and never CHECKs through
+// expect_no_buffer_in_transients.
+TEST_CASE("A tiled reshape at a new shape after open lies in a capture's transients") {
+    Shared& s = shared();
+    std::size_t newest = 0;  // uid
+    for (const AllocationRecord& r : s.allocations->records()) {
+        newest = std::max(newest, r.uid);
+    }
+    {
+        const ttnn::Tensor x = zeros(device(), kDecodeRows, kDim, ttnn::DataType::FLOAT32);
+        const ttnn::Tensor y = ttnn::reshape(x, ttnn::Shape({1, 1, 2 * kDecodeRows, kDim / 2}));
+        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    }  // x and y freed: what stays is the program's, its page-mapping tensor (bottom-up DRAM)
+    const auto& ids = testing::trace_ids(*s.stack);
+    const auto order = ttiom::dense::segment_order();
+    int found = 0;  // (buffer, capture) pairs
+    for (const auto& o : ttiom::test::dense::buffers_in_transients(s.allocations->records())) {
+        if (o.buffer.uid <= newest || o.buffer.type != tt::tt_metal::BufferType::DRAM) {
+            continue;
+        }
+        if (++found == 1) {
+            const auto at = std::find_if(ids.begin(), ids.end(), [&](const auto& id) { return *id == o.trace; });
+            REQUIRE(at != ids.end());
+            std::clog << std::format(
+                "reshape: uid {} at {:#x}, {} B per bank, lies in the transients of {}\n",
+                o.buffer.uid,
+                o.buffer.address,
+                o.buffer.size_per_bank,
+                ttiom::dense::name(order.at(at - ids.begin())));
+        }
+    }
+    std::clog << "reshape: " << found << " (buffer, capture) overlaps\n";
+    CHECK(found >= 1);
 }

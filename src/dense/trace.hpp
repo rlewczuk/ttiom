@@ -49,12 +49,14 @@ public:
     Traces& operator=(const Traces&) = delete;
     ~Traces();  // waits for CQ0, then releases each capture
 
-    // Per segment, in segment_order(): run(id) eagerly, then run(id) again inside a capture on CQ0. A capture
+    // run(id) eagerly for every segment in segment_order(), then again for each inside a capture on CQ0 (all
+    // warm-ups before the first capture: docs/architecture.md § 4.3 item 5). A capture
     // past the trace region throws std::runtime_error naming the segment, the sizes and device.trace_region_mib,
     // after releasing every capture made.
     void capture(const std::function<void(SegmentId)>& run);
     void replay(SegmentId);  // execute_trace on CQ0, non-blocking; throws std::out_of_range before capture()
     const TraceStats& stats() const { return stats_; }
+    const std::vector<ttnn::MeshTraceId>& ids() const { return ids_; }  // in segment_order()
 
 private:
     void release_all() noexcept;

@@ -213,7 +213,19 @@ target_link_libraries(test_dense_trace_host
 
 ttiom_add_test(NAME dense_trace_host COMMAND test_dense_trace_host LABEL host)
 
-# The device half: capture, replay = eager and the allocation check with pattern hooks; exits 77 while
+# The transients check's overlap rule (test/dense/support/transients.hpp) on synthetic records; opens no device.
+add_executable(test_dense_transients_host
+        test_dense_transients_host.cpp
+)
+
+target_link_libraries(test_dense_transients_host
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_transients_host COMMAND test_dense_transients_host LABEL host)
+
+# The device half: capture, replay = eager, the allocation and transients checks with pattern hooks; exits 77 while
 # $TTIOM_MODEL_DIR holds no manifest.json.
 add_executable(test_dense_trace
         test_dense_trace.cpp
@@ -230,6 +242,9 @@ target_link_libraries(test_dense_trace
 )
 
 ttiom_add_test(NAME dense_trace COMMAND test_dense_trace LABEL device NEEDS TTIOM_MODEL_DIR)
+# tt-metal's trace allocation tracker: the case on it and the transients check's allocation contexts (no
+# measurable writes; 0-1.2 s, 4.0-5.7 s with it and 4.3-4.5 s without at load 21-23).
+set_property(TEST dense_trace APPEND PROPERTY ENVIRONMENT_MODIFICATION TT_METAL_TRACE_ALLOC_TRACKING=set:1)
 
 # TESTKIT: the host support library's own tests; the golden half reads the real sets.
 foreach(area dense_testkit dense_testkit_golden)

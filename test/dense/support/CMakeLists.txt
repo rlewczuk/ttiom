@@ -2,7 +2,8 @@
 
 # What DENSE's test binaries share: list_threads (threads.hpp), the device
 # fixture (device_fixture.hpp), TRACE's allocation and replay checks
-# (alloc_check.hpp, replay_check.hpp), HARNESS's golden hooks and drivers
+# (alloc_check.hpp, replay_check.hpp), CAPTURE-ALLOC-GUARD's transients check
+# (transients.hpp), HARNESS's golden hooks and drivers
 # (ref_hooks.hpp, drivers.hpp) over TESTKIT's readers, and BLOCKS-ENTRY's
 # padding hooks (padding_hooks.hpp).
 
@@ -21,6 +22,8 @@ add_library(ttiom_dense_test_support STATIC
         replay_check.hpp
         threads.cpp
         threads.hpp
+        transients.cpp
+        transients.hpp
 )
 
 target_include_directories(ttiom_dense_test_support

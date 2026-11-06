@@ -512,6 +512,7 @@ const Weights& weights(const LayerStack& stack) { return *Access::runtime(stack)
 void set_replay(LayerStack& stack, bool on) { Access::runtime(stack).replay_on = on; }
 
 const TraceStats& trace_stats(const LayerStack& stack) { return Access::runtime(stack).traces.stats(); }
+const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack& stack) { return Access::runtime(stack).traces.ids(); }
 
 }  // namespace testing
 

@@ -38,7 +38,8 @@ const MemoryReport& memory_report(const LayerStack&);
 void set_point_sink(LayerStack&, PointSink*);  // null: no points
 const Weights& weights(const LayerStack&);
 void set_replay(LayerStack&, bool);  // on (the default): steps at R = 32 replay; off: every step runs eagerly
-const TraceStats& trace_stats(const LayerStack&);  // the captures of open
+const TraceStats& trace_stats(const LayerStack&);                    // the captures of open
+const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack&);  // theirs, in segment_order()
 
 // open's first check: std::invalid_argument for a Config or model DENSE does not run.
 void check_open(const Config&, const ModelArgs&);

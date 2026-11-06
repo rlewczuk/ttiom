@@ -718,6 +718,8 @@ TEST_CASE("writes 2 MiB into a kernel cache under TMPDIR and 1 MiB elsewhere") {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 }
 
+// The cases whose names start with "[" run only where a test names them: the writes entry leaves them out.
+
 // Like a kernel compiled into the opened device's key with no new device open.
 TEST_CASE("[again] compiles another kernel into the cache writer's key, with no dispatch kernel recompiled") {
     const std::filesystem::path compiled =
@@ -733,6 +735,42 @@ TEST_CASE("[child] runs the cache writer in two child processes, one after the o
     for (int i = 0; i < 2; ++i) {
         CHECK(std::system((self + " '--test-case=writes 2 MiB into a kernel cache*' > /dev/null").c_str()) == 0);
     }
+}
+
+// Like a cold kernel compile: a compiler process, reaped by std::system, writes a temporary under TMPDIR that it
+// removes, and its output (k.o by default) into a new top directory of the kernel cache under TMPDIR.
+static void compile(const char* key, int temporary_kib, int output_kib, const char* output = "kernels/k/1/k.o") {
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path();
+    const std::filesystem::path out = tmp / "tt-metal-cache" / key / output;
+    const std::string command = "sh -c 'dd if=/dev/zero of=\"$0/cc.s\" bs=1K count=$2 status=none && rm \"$0/cc.s\" &&"
+                                " mkdir -p \"${1%/*}\" && dd if=/dev/zero of=\"$1\" bs=1K count=$3 status=none' '" +
+                                tmp.string() + "' '" + out.string() + "' " + std::to_string(temporary_kib) + " " +
+                                std::to_string(output_kib);
+    CHECK(std::system(command.c_str()) == 0);
+}
+
+TEST_CASE("[compile] runs a compiler child") { compile("c1", 4 << 10, 1 << 10); }
+
+TEST_CASE("[small] writes 2 MiB in process and runs a child that writes 16 KiB") {
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "small.bin";
+    write(path, 2 << 20);
+    std::filesystem::remove(path);
+    compile("c3", 16, 0);
+}
+
+// Like the first compile after a tt-metal update: g++ writes the shared precompiled header pch/<hash>/pch.h.gch.
+TEST_CASE("[pch] writes 2 MiB in process and runs a compiler child that builds a precompiled header") {
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "pch.bin";
+    write(path, 2 << 20);
+    std::filesystem::remove(path);
+    compile("pch", 1 << 10, 2 << 10, "h/pch.h.gch");
+}
+
+TEST_CASE("[own] writes over 8 MiB in process and runs a compiler child") {
+    const std::filesystem::path path = std::filesystem::temp_directory_path() / "own.bin";
+    write(path, (8 << 20) + (256 << 10));
+    std::filesystem::remove(path);
+    compile("c2", 1 << 10, 256);
 }
 """
 
@@ -759,7 +797,7 @@ def cxx(tmp_path_factory):
         "ttiom_add_test(NAME paths COMMAND test_paths LABEL host)\n"
         "add_executable(test_writes test_writes.cpp)\n"
         "target_link_libraries(test_writes PRIVATE ttiom_test_main)\n"
-        "ttiom_add_test(NAME writes COMMAND test_writes --test-case-exclude=*[child]*,*[again]* LABEL host)\n"
+        "ttiom_add_test(NAME writes COMMAND test_writes --test-case-exclude=[* LABEL host)\n"
         "add_executable(prog main.cpp)\n"
         "ttiom_add_test(NAME target COMMAND prog LABEL host)\n"
         "add_executable(imported_true IMPORTED)\n"
@@ -931,3 +969,67 @@ def test_a_case_whose_children_rewrite_the_same_files_in_tt_metals_cache_leaves_
     assert len(children) == 4  # each child's case line and its tt-metal cache line
     assert int(rewritten) == 4 * MiB
     assert 2 * MiB <= int(own) < 2 * MiB + 128 * 1024
+
+
+def run_writes(cxx, disk_tmp_path, test_case, device=True):
+    """Runs test_writes on these cases as a device entry's command (or a host entry's) runs it: [(bytes, case)]."""
+    writes = disk_tmp_path / "writes.tsv"
+    cache = {"TTIOM_TEST_TT_METAL_CACHE": str(disk_tmp_path / "tt-metal-cache")} if device else {}
+    (disk_tmp_path / "tt-metal-cache").mkdir(exist_ok=True)
+    result = subprocess.run(
+        [cxx.build / "test_writes", f"--test-case={test_case}"],
+        env=clean_env(TTIOM_TEST_WRITES=str(writes), TTIOM_TEST_NAME="dev", TMPDIR=str(disk_tmp_path), **cache),
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return [(int(written), case) for written, _, case in rows(writes)]
+
+
+def test_in_a_device_entry_a_case_line_leaves_out_what_its_compiler_children_wrote_outside_the_cache(
+    cxx, disk_tmp_path
+):
+    # A cold kernel compile's temporaries (written and removed under TMPDIR by the compiler processes tt-metal reaps)
+    # are on a "(kernel compile)" line of their own; the compiler's output in the cache stays on the cache line
+    # (docs/TESTING_MANUAL.md § Test disk writes).
+    case = "[compile] runs a compiler child"
+    [(own, own_case), (compiled, compile_case), (rewritten, cache_case)] = run_writes(cxx, disk_tmp_path, "[compile]*")
+    assert (own_case, compile_case, cache_case) == (case, f"{case} (kernel compile)", f"{case} (tt-metal cache)")
+    assert 4 * MiB <= compiled < 4 * MiB + 64 * 1024
+    assert rewritten == MiB
+    assert own < 64 * 1024
+
+
+def test_in_a_host_entry_a_case_line_keeps_what_its_children_wrote(cxx, disk_tmp_path):
+    [(own, case)] = run_writes(cxx, disk_tmp_path, "[compile]*", device=False)
+    assert case == "[compile] runs a compiler child"
+    assert 5 * MiB <= own < 5 * MiB + 64 * 1024
+
+
+def test_a_case_that_writes_over_8_mib_itself_beside_a_kernel_compile_keeps_its_own_bytes(cxx, disk_tmp_path):
+    # ~9.5 MiB: the case must write over 8 MiB itself to show that a compile beside it does not hide them.
+    case = "[own] writes over 8 MiB in process and runs a compiler child"
+    [(own, own_case), (compiled, compile_case), (rewritten, _)] = run_writes(cxx, disk_tmp_path, "[own]*")
+    assert (own_case, compile_case) == (case, f"{case} (kernel compile)")
+    assert 8 * MiB + 256 * 1024 <= own < 8 * MiB + 320 * 1024
+    assert MiB <= compiled < MiB + 64 * 1024
+    assert rewritten == 256 * 1024
+
+
+def test_a_precompiled_header_a_compiler_child_wrote_into_the_cache_stays_on_the_cache_line_only(cxx, disk_tmp_path):
+    # tt-metal has g++ write pch/<hash>/pch.h.gch (~28 MiB) into its cache in the first run after an update: a compiler
+    # output, so it is on the cache line, not also on the compile line, and does not hide the case's own bytes.
+    case = "[pch] writes 2 MiB in process and runs a compiler child that builds a precompiled header"
+    [(own, own_case), (compiled, compile_case), (rewritten, cache_case)] = run_writes(cxx, disk_tmp_path, "[pch]*")
+    assert (own_case, compile_case, cache_case) == (case, f"{case} (kernel compile)", f"{case} (tt-metal cache)")
+    assert 2 * MiB <= own < 2 * MiB + 64 * 1024
+    assert MiB <= compiled < MiB + 64 * 1024
+    assert rewritten == 2 * MiB
+
+
+def test_a_device_case_keeps_a_few_kib_its_children_wrote_as_its_own(cxx, disk_tmp_path):
+    # A warm device open's children write a page or so (4 KiB per case in the Quickcheck): no compile line for that.
+    [(own, case)] = run_writes(cxx, disk_tmp_path, "[small]*")
+    assert case == "[small] writes 2 MiB in process and runs a child that writes 16 KiB"
+    assert 2 * MiB + 16 * 1024 <= own < 2 * MiB + 64 * 1024

@@ -13,18 +13,22 @@
 # what a pytest item or shared fixture held on tmpfs, in no entry line; "(tt-metal cache)"
 # what a device entry's run rewrote in tt-metal's kernel cache, already in its entry's line,
 # outside the temp directory (an estimate), and "<case> (tt-metal cache)" a device case's share
-# of it, which the case's own line leaves out (only read by people); the others are doctest
-# cases, pytest items and shared fixtures, none of which includes a generated input. A run
-# without a guard (a direct pytest or doctest run) has no entry lines: its entry is the sum
-# of its cases, and an empty ctest name is shown as "(no ctest entry)". The report lists:
+# of it, which the case's own line leaves out (only read by people); "<case> (kernel compile)"
+# what a device case's reaped compiler processes wrote outside tt-metal's cache (a cold kernel
+# compile's temporaries), which the case's own line leaves out, already in its entry's line;
+# the others are doctest cases, pytest items and shared fixtures, none of which includes a
+# generated input. A run without a guard (a direct pytest or doctest run) has no entry lines:
+# its entry is the sum of its cases, and an empty ctest name is shown as "(no ctest entry)".
+# The report lists:
 # - the cases over the case budget (8 MiB), disk and tmpfs together, largest first, those
 #   over the 64 MiB opt-in limit marked;
-# - the 5 largest entries, without their generated inputs and tt-metal's cache, with their
-#   tmpfs bytes;
+# - the 5 largest entries, without their generated inputs, tt-metal's cache and kernel
+#   compiles, with their tmpfs bytes;
 # - the generated inputs, flagged "OVER BUDGET" above their cold-run budget (2 GiB);
 # - tt-metal's cache, flagged "OVER BUDGET" above its budget per run (512 MiB);
-# - the run total: the entry lines less the generated inputs and tt-metal's cache, plus
-#   tmpfs, flagged "OVER BUDGET" above the run budget (768 MiB).
+# - the kernel compiles' temporaries, with no budget, when there are any;
+# - the run total: the entry lines less the generated inputs, tt-metal's cache and the kernel
+#   compiles, plus tmpfs, flagged "OVER BUDGET" above the run budget (768 MiB).
 # Exit 0 either way; 64 on a usage error.
 
 set -uo pipefail
@@ -55,6 +59,7 @@ $3 == "-" { guarded[$2] += $1; next }
 # In the entry line of the guard, not in any case line: taken out of a guarded entry only.
 $3 ~ /\(generated\)$/ { generated += $1; gen[$2 "  " $3] += $1; out_of[$2] += $1; next }
 $3 == "(tt-metal cache)" { tt_metal += $1; ttm[$2 "  " $3] += $1; out_of[$2] += $1; next }
+$3 ~ / \(kernel compile\)$/ { compiled += $1; comp[$2 "  " $3] += $1; out_of[$2] += $1; next }
 $3 ~ / \(tt-metal cache\)$/ { next }
 { on_tmpfs = sub(/ \(tmpfs\)$/, "", $3) }
 on_tmpfs { tmpfs += $1; etmpfs[$2] += $1; ctmpfs[$2 "  " $3] += $1 }
@@ -72,7 +77,7 @@ END {
     }
     if (length(cases)) { print "test-writes: test cases over " case_budget / 1048576 " MiB, disk and tmpfs (" file "):"; largest(cases, 1e9) }
     for (k in entry) suffix[k] = (etmpfs[k] ? "  (" mib(etmpfs[k]) " MiB on tmpfs)" : "")
-    print "test-writes: largest ctest entries, without their generated inputs and tt-metal\047s cache:"
+    print "test-writes: largest ctest entries, without their generated inputs, tt-metal\047s cache and kernel compiles:"
     largest(entry, 5)
     flag = generated > generated_budget ? ": OVER BUDGET" : ""
     print "test-writes: generated inputs written: " mib(generated) " MiB (budget " generated_budget / 1048576 " MiB per cold run)" flag
@@ -81,6 +86,10 @@ END {
         flag = tt_metal > tt_metal_budget ? ": OVER BUDGET" : ""
         print "test-writes: tt-metal\047s kernel cache rewritten (an estimate): " mib(tt_metal) " MiB (budget " tt_metal_budget / 1048576 " MiB per run)" flag
         largest(ttm, 1e9)
+    }
+    if (length(comp)) {
+        print "test-writes: kernel compiles\047 temporaries (cold compiles, already in their entries): " mib(compiled) " MiB"
+        largest(comp, 1e9)
     }
     total = disk + tmpfs
     flag = total > run_budget ? ": OVER BUDGET" : ""

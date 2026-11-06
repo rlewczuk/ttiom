@@ -13,13 +13,19 @@
 // "<case> (tt-metal cache)": tt-metal rewrites them at every device open, outside the temp
 // directory, and its budget is not the case thresholds'. Child processes that rewrite the
 // same files count once in the sizes but each time in write_bytes, so the case takes the
-// larger of those sizes and its children's own such lines. Include this once per
-// executable, in the file that implements doctest's main.
+// larger of those sizes and its children's own such lines. Such a case also has what the
+// processes it reaped wrote (RUSAGE_CHILDREN), less the compiler outputs among those files
+// (*.o, *.elf, *.log, *.gch) and the lines its child test executables appended, left out of its
+// line when over 64 KiB, and written on a line "<case> (kernel compile)": GCC's temporaries of a cold kernel
+// compile, written and removed in $TMPDIR by the compilers tt-metal spawns and reaps, are
+// once-per-kernel bytes, not the test's own. Include this once per executable, in the file
+// that implements doctest's main.
 
 #include <doctest/doctest.h>
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -46,6 +52,7 @@ struct TestTimes : doctest::IReporter {
                 clock_gettime(CLOCK_REALTIME_COARSE, &started_);
                 struct stat st{};
                 lines_at_start_ = ::stat(writes_path_.c_str(), &st) == 0 ? st.st_size : 0;
+                children_at_start_ = children_written();
             }
         }
     }
@@ -55,12 +62,23 @@ struct TestTimes : doctest::IReporter {
             return;
         }
         if (!writes_path_.empty()) {
-            std::int64_t bytes = written() - written_at_start_;
-            const std::int64_t rewritten = !tt_metal_cache_.empty() && bytes > (std::int64_t{1} << 20)
-                                               ? std::max(tt_metal_rewritten(), children_rewritten())
-                                               : 0;
-            bytes = bytes > rewritten ? bytes - rewritten : 0;
-            append(writes_path_, std::to_string(bytes));
+            const std::int64_t bytes = written() - written_at_start_;
+            std::int64_t rewritten = 0;
+            std::int64_t compiled = 0;
+            if (!tt_metal_cache_.empty() && bytes > (std::int64_t{1} << 20)) {
+                compiler_outputs_ = 0;
+                const std::int64_t walked = tt_metal_rewritten();
+                const ChildLines lines = children_lines();
+                rewritten = std::max(walked, lines.tt_metal_cache);
+                compiled =
+                    std::max<std::int64_t>(0, children_written() - children_at_start_ - compiler_outputs_ - lines.all);
+                // Under a compile's least (a kernel's ~1 MiB): a warm device open's child writes a page (4 KiB).
+                compiled = compiled > (std::int64_t{64} << 10) ? compiled : 0;
+            }
+            append(writes_path_, std::to_string(std::max<std::int64_t>(0, bytes - rewritten - compiled)));
+            if (compiled > 0) {
+                append(writes_path_, std::to_string(compiled), " (kernel compile)");
+            }
             if (rewritten > 0) {
                 append(writes_path_, std::to_string(rewritten), " (tt-metal cache)");
             }
@@ -105,7 +123,14 @@ private:
         return bytes;
     }
 
-    // The sizes of the files under tt_metal_cache_ changed since the case started, after doctest has timed the case.
+    // write_bytes of the children this process reaped (and of theirs), in ru_oublock's 512-byte units.
+    static std::int64_t children_written() {
+        struct rusage usage{};
+        return ::getrusage(RUSAGE_CHILDREN, &usage) == 0 ? std::int64_t{usage.ru_oublock} * 512 : 0;
+    }
+
+    // The sizes of the files under tt_metal_cache_ changed since the case started, after doctest has timed the case,
+    // with those of the compilers' outputs among them added to compiler_outputs_.
     // Not a walk of the whole cache (~150,000 files, ~0.2 s), nor of a whole build key (~20,000 files, ~0.05 s): the
     // guard's rule (cmake/ttiom-test-guard.sh, tt_metal_rewritten), ~0.02 s. A top directory whose own mtime moved
     // (a new key, a new pch/<hash>) in full; in a key whose kernels/cq_*/<hash>/ directories' mtime moved (a device
@@ -116,8 +141,8 @@ private:
     std::int64_t tt_metal_rewritten() {
         std::int64_t bytes = 0;
         entries(AT_FDCWD, tt_metal_cache_.c_str(), true, [&](int cache, const char* name, const struct stat& st) {
-            if (S_ISREG(st.st_mode) && changed(st)) {
-                bytes += st.st_size;
+            if (S_ISREG(st.st_mode)) {
+                bytes += size(name, st);
             } else if (S_ISDIR(st.st_mode)) {
                 std::int64_t in_top = 0;
                 if (changed(st)) {
@@ -125,9 +150,9 @@ private:
                 } else if (tt_metal_tops_.count(name) != 0 || dispatch_recompiled(cache, name)) {
                     entries(cache, name, false, [&](int top, const char* child, const struct stat& child_st) {
                         if (std::strcmp(child, "kernels") != 0) {
-                            in_top += S_ISDIR(child_st.st_mode)                        ? walk(top, child)
-                                      : S_ISREG(child_st.st_mode) && changed(child_st) ? child_st.st_size
-                                                                                       : 0;
+                            in_top += S_ISDIR(child_st.st_mode)   ? walk(top, child)
+                                      : S_ISREG(child_st.st_mode) ? size(child, child_st)
+                                                                  : 0;
                             return;
                         }
                         entries(top, child, false, [&](int kernels, const char* kernel, const struct stat&) {
@@ -163,12 +188,30 @@ private:
     }
 
     // The sizes of the regular files under at/dir changed since the case started.
-    std::int64_t walk(int at, const char* dir) const {
+    std::int64_t walk(int at, const char* dir) {
         std::int64_t bytes = 0;
         entries(at, dir, false, [&](int fd, const char* name, const struct stat& st) {
-            bytes += S_ISDIR(st.st_mode) ? walk(fd, name) : S_ISREG(st.st_mode) && changed(st) ? st.st_size : 0;
+            bytes += S_ISDIR(st.st_mode) ? walk(fd, name) : S_ISREG(st.st_mode) ? size(name, st) : 0;
         });
         return bytes;
+    }
+
+    // The size of the regular file name if it changed since the case started, else 0; added to compiler_outputs_
+    // too when it is what a compiler process writes into the cache (k.o, <risc>.elf, *.log, pch/<hash>/pch.h.gch;
+    // tt-metal's process itself writes *.elf.xip.elf and the generated sources).
+    std::int64_t size(const char* name, const struct stat& st) {
+        if (!changed(st)) {
+            return 0;
+        }
+        const auto ends_with = [name, n = std::strlen(name)](const char* suffix) {
+            const std::size_t m = std::strlen(suffix);
+            return n >= m && std::strcmp(name + n - m, suffix) == 0;
+        };
+        if (ends_with(".o") || ends_with(".log") || ends_with(".gch") ||
+            (ends_with(".elf") && !ends_with(".xip.elf"))) {
+            compiler_outputs_ += st.st_size;
+        }
+        return st.st_size;
     }
 
     bool changed(const struct stat& st) const {
@@ -201,20 +244,29 @@ private:
         ::closedir(stream);
     }
 
-    // The sum of the "<case> (tt-metal cache)" lines of this ctest name appended since the case started: those of
-    // the child processes it ran (its own come after it ends).
-    std::int64_t children_rewritten() const {
-        std::int64_t bytes = 0;
+    struct ChildLines {
+        std::int64_t tt_metal_cache = 0;  // their "<case> (tt-metal cache)" lines
+        std::int64_t all = 0;             // all their lines: what they wrote, which they account for themselves
+    };
+
+    // The sums of the lines of this ctest name appended since the case started: those of the child test executables
+    // it ran (its own come after it ends).
+    ChildLines children_lines() const {
+        ChildLines bytes;
         if (std::FILE* file = std::fopen(writes_path_.c_str(), "r")) {
             std::fseek(file, static_cast<long>(lines_at_start_), SEEK_SET);
             const std::string prefix = "\t" + name_ + "\t";
             const char* suffix = " (tt-metal cache)\n";
             char line[4096];
             while (std::fgets(line, sizeof line, file) != nullptr) {
+                if (std::strstr(line, prefix.c_str()) == nullptr) {
+                    continue;
+                }
+                const std::int64_t value = std::strtoll(line, nullptr, 10);
                 const std::size_t n = std::strlen(line);
-                if (n > std::strlen(suffix) && std::strcmp(line + n - std::strlen(suffix), suffix) == 0 &&
-                    std::strstr(line, prefix.c_str()) != nullptr) {
-                    bytes += std::strtoll(line, nullptr, 10);
+                bytes.all += value;
+                if (n > std::strlen(suffix) && std::strcmp(line + n - std::strlen(suffix), suffix) == 0) {
+                    bytes.tt_metal_cache += value;
                 }
             }
             std::fclose(file);
@@ -239,6 +291,8 @@ private:
     std::int64_t written_at_start_ = 0;
     timespec started_{};
     std::int64_t lines_at_start_ = 0;
+    std::int64_t children_at_start_ = 0;
+    std::int64_t compiler_outputs_ = 0;  // of the last tt_metal_rewritten()
 };
 
 }  // namespace ttiom::test

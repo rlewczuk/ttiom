@@ -42,7 +42,7 @@ def test_reports_cases_over_8_mib_entries_generated_inputs_and_the_disk_and_tmpf
         "     70.0 MiB  pytest_host  python/tests/x.py::test_big  OVER THE 64 MiB OPT-IN LIMIT",
         "     12.0 MiB  host_a  a case over the case budget",
         "      9.0 MiB  pytest_host  python/tests/x.py::test_split  (4.0 MiB on tmpfs)",
-        "test-writes: largest ctest entries, without their generated inputs and tt-metal's cache:",
+        "test-writes: largest ctest entries, without their generated inputs, tt-metal's cache and kernel compiles:",
         "    106.0 MiB  pytest_host  (6.0 MiB on tmpfs)",
         "     13.0 MiB  host_a",
         "      5.0 MiB  device_d",
@@ -102,7 +102,7 @@ def test_a_device_cases_own_tt_metal_cache_line_is_neither_a_case_nor_taken_from
         ],
     )
     assert out == [
-        "test-writes: largest ctest entries, without their generated inputs and tt-metal's cache:",
+        "test-writes: largest ctest entries, without their generated inputs, tt-metal's cache and kernel compiles:",
         "      1.5 MiB  dev",
         "test-writes: generated inputs written: 0.0 MiB (budget 2048 MiB per cold run)",
         "test-writes: tt-metal's kernel cache rewritten (an estimate): 10.5 MiB (budget 512 MiB per run)",
@@ -126,9 +126,53 @@ def test_a_direct_run_without_entry_lines_counts_its_cases_and_leaves_its_genera
     assert out == [
         f"test-writes: test cases over 8 MiB, disk and tmpfs ({tmp_path / 'writes.tsv'}):",
         "     20.0 MiB  (no ctest entry)  x.py::fx (fixture)",
-        "test-writes: largest ctest entries, without their generated inputs and tt-metal's cache:",
+        "test-writes: largest ctest entries, without their generated inputs, tt-metal's cache and kernel compiles:",
         "     23.0 MiB  (no ctest entry)  (2.0 MiB on tmpfs)",
         "test-writes: generated inputs written: 100.0 MiB (budget 2048 MiB per cold run)",
         "    100.0 MiB  (no ctest entry)  mini_checkpoint (generated)",
         "test-writes: the tests wrote 23.0 MiB (disk 21.0 + tmpfs 2.0; budget 768 MiB)",
     ]
+
+
+def test_a_device_cases_kernel_compile_line_is_neither_a_case_nor_in_its_entry_nor_in_the_run_and_listed_apart(
+    tmp_path,
+):
+    # The doctest listener leaves the temporaries of a cold kernel compile (what the case's reaped compiler processes
+    # wrote outside tt-metal's cache) out of the case's line and puts them on a line of their own; the guard's entry
+    # line has them too, so the report takes them out of it, like a generated input.
+    _, out = report(
+        tmp_path,
+        [
+            (1 * MiB, "dev", "invalid calls throw"),
+            (13 * MiB, "dev", "invalid calls throw (kernel compile)"),
+            (6 * MiB, "dev", "invalid calls throw (tt-metal cache)"),
+            (21 * MiB, "dev", "-"),
+            (6 * MiB, "dev", "(tt-metal cache)"),
+        ],
+    )
+    assert out == [
+        "test-writes: largest ctest entries, without their generated inputs, tt-metal's cache and kernel compiles:",
+        "      2.0 MiB  dev",
+        "test-writes: generated inputs written: 0.0 MiB (budget 2048 MiB per cold run)",
+        "test-writes: tt-metal's kernel cache rewritten (an estimate): 6.0 MiB (budget 512 MiB per run)",
+        "      6.0 MiB  dev  (tt-metal cache)",
+        "test-writes: kernel compiles' temporaries (cold compiles, already in their entries): 13.0 MiB",
+        "     13.0 MiB  dev  invalid calls throw (kernel compile)",
+        "test-writes: the tests wrote 2.0 MiB (disk 2.0 + tmpfs 0.0; budget 768 MiB)",
+    ]
+
+
+def test_a_case_that_writes_over_8_mib_itself_beside_a_kernel_compile_is_still_listed(tmp_path):
+    _, out = report(
+        tmp_path,
+        [
+            (9 * MiB, "dev", "writes a lot"),
+            (13 * MiB, "dev", "writes a lot (kernel compile)"),
+            (22 * MiB, "dev", "-"),
+        ],
+    )
+    assert out[:2] == [
+        f"test-writes: test cases over 8 MiB, disk and tmpfs ({tmp_path / 'writes.tsv'}):",
+        "      9.0 MiB  dev  writes a lot",
+    ]
+    assert out[-1] == "test-writes: the tests wrote 9.0 MiB (disk 9.0 + tmpfs 0.0; budget 768 MiB)"

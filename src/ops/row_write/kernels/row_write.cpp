@@ -33,7 +33,7 @@ void kernel_main() {
     const auto dst = TensorAccessor(dst_args, dst_addr);
 
     // Scratch pages, never pushed. An L1 address must match its DRAM peer modulo the NoC alignment, and
-    // every DRAM page and chunk start is aligned, so the L1 ends are aligned up here.
+    // every DRAM page and the start of the row-id read below are aligned, so the L1 ends are aligned up here.
     CircularBuffer ids_cb(cb_ids);
     CircularBuffer slots_cb(cb_slots);
     ids_cb.reserve_back(1);

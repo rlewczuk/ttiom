@@ -35,7 +35,10 @@ struct AllocationRecord {
 class AllocationLog : public tt::tt_metal::IGraphProcessor {
 public:
     // Pushes the log on GraphTracker once and never pops it (pop_processor pops the back, which may be another
-    // capture's); before LayerStack::open. A second call returns the same log.
+    // capture's); before LayerStack::open. The first call binds the log to its device; a later call returns the same
+    // log, and throws std::logic_error (check_bound_device) when given another device. The log reads the bound
+    // device's CQ0 at every allocation, so it must see no allocation after that device closes: install it only in
+    // a binary whose device stays open until its last allocation (device_fixture.hpp's device()).
     static std::shared_ptr<AllocationLog> install(ttnn::MeshDevice&);
 
     explicit AllocationLog(ttnn::MeshDevice& device) : device_(device) {}
@@ -53,6 +56,9 @@ private:
     std::vector<AllocationRecord> records_;
     bool open_done_ = false;
 };
+
+// install's check: std::logic_error naming both addresses unless `given` is `bound`.
+void check_bound_device(const void* bound, const void* given);
 
 struct Offender {
     AllocationRecord buffer;

@@ -5,6 +5,7 @@
 
 add_subdirectory(support)
 add_subdirectory(blocks)
+add_subdirectory(model)
 
 add_executable(test_dense_device_host
         test_dense_device_host.cpp
@@ -331,3 +332,37 @@ target_link_libraries(test_dense_harness
 )
 
 ttiom_add_test(NAME dense_harness COMMAND test_dense_harness LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+
+# STACK: the 40-layer stack end to end on BLOCKS-ENTRY's fixture, opened at every layer with Config{}; its checks
+# (stack_cases.hpp) are shared with dense_stack_full. Exits 77 before any case while $TTIOM_MODEL_DIR holds no
+# manifest.json. STACK: open is the entry's one open (40 layers of weights and the 81 captures).
+# Recorded exception (docs/TESTING_MANUAL.md § Recorded exceptions): 107 s quiet (load 0.4-1.0), x 2 = 214 s over the
+# Epic's 90 s and Decision 10's 45 s target: the 40-layer upload and open's chunk warm-up (open 23.2 s), which the
+# trace measurement needs, and every eager step at 40 layers (~3 s each: replay = eager 30.7 s, hooks and padding
+# 28.4 s, allocation 15.2 s);
+# its cases are those plan.md Decision 10 keeps. TIMEOUT 300 holds it under load.
+add_executable(test_dense_stack
+        test_stack.cpp
+        stack_cases.cpp
+        stack_cases.hpp
+)
+
+target_include_directories(test_dense_stack
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_stack
+    PRIVATE
+        ttiom_dense_block_checks
+        ttiom_dense_blocks_fixture
+)
+
+ttiom_add_test(NAME dense_stack COMMAND test_dense_stack LABEL device TIMEOUT 300 NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+
+# STACK's breadth: per-layer on s2 and c1 at dense-fast's 9 layers, forced at 40 layers on s2's three schedules, c1's
+# replay, allocation, hooks and padding, and the M = 32 weight bandwidth; writes nothing to disk. 428 s quiet
+# (2026-11-06, load ~1), 95 % of a 7.5-minute device job: every eager step at 40 layers costs ~3.5 s (c1 replay =
+# eager alone 131 s, forced 103 s). A run over 450 s is captured as test:slow:dense_stack_full.
+#   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_stack_full$'
+ttiom_dense_full_test(stack TIMEOUT 600 test_stack_full.cpp stack_cases.cpp stack_cases.hpp)

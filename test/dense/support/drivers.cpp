@@ -251,6 +251,8 @@ void PerLayer::force_topk(bool on) { force_topk_ = on; }
 
 void PerLayer::also_override(std::string point) { also_.push_back(std::move(point)); }
 
+void PerLayer::before_step(std::function<void(const Step&)> f) { before_step_ = std::move(f); }
+
 void PerLayer::run(const Schedule& schedule, std::span<const ProbeKey> keys, const ProbeSink& sink) {
     const ttiom::dense::LayerInfo& info = testing::layer_table(stack_)[layer_];
     if (!force_topk_ && info.compress_ratio != 0 && !info.computes_topk) {
@@ -302,6 +304,9 @@ void PerLayer::run(const Schedule& schedule, std::span<const ProbeKey> keys, con
             const std::int64_t n = (first + rows) / ratio;
             write_compressed(stack_, golden_, source, written, n - written);
             written = std::max(written, n);
+        }
+        if (before_step_) {
+            before_step_(step);
         }
     };
     const auto after = [&](const Step& step) {

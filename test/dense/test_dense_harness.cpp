@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "dense/eager_mode.hpp"
@@ -450,6 +451,46 @@ TEST_CASE("PerLayer s2 at 13, Rows32, also out: in at 14 is golden out at 13 plu
         want[i] += c.data[i];
     }
     CHECK(rel_l2(in.values.data, want) <= 1e-6);
+}
+
+TEST_CASE("PerLayer s2 at 21, Chunk then Decode: before_step runs once before each step, after the driver's writes") {
+    // STACK's dense_long writes layer 20's golden candidates through it, so it must see each step in order and run
+    // after the driver's own state writes (here: source 20's compressed rows, golden up to the step's last group).
+    Shared& s = shared();
+    const Golden& g = s.s2;
+    constexpr int kSource = 20;
+    const int ratio = kCompressRatio[static_cast<std::size_t>(kSource)];
+    const std::int64_t reach = kS2Decode.segments.back().end / ratio;
+    for (const char* point : {"cache.compress_kv", "cache.index_k"}) {
+        const std::int64_t width = g.compressed(kSource, point, 0, 1).row_size();
+        testing::write_state(
+            *s.stack,
+            cache_state(point),
+            kSource,
+            0,
+            std::vector<float>(static_cast<std::size_t>(reach * width), kSentinel));
+    }
+    PerLayer driver(*s.stack, s.moe, s.engram, g, 21);
+    std::vector<std::pair<char, std::int64_t>> events;  // ('h', the hook's start_pos) or ('p', the probe's first)
+    driver.before_step([&](const Step& step) {
+        events.emplace_back('h', step.start_pos);
+        const std::int64_t last = step.start_pos + static_cast<std::int64_t>(step.tokens.size()) - 1;
+        CAPTURE(last);
+        for (const char* point : {"cache.compress_kv", "cache.index_k"}) {
+            const std::vector<float> rows = testing::read_state(*s.stack, cache_state(point), kSource, 0, reach);
+            check_source_rows(g, kSource, point, rows, (last + 1) / ratio);
+        }
+    });
+    const std::vector<ProbeKey> keys{{21, "in"}};
+    driver.run(
+        kS2Decode, keys, [&](const ProbeKey&, const Probe& p) { events.emplace_back('p', p.positions.front()); });
+    std::vector<std::pair<char, std::int64_t>> want;
+    for (const Step& step : to_steps(g, kS2Decode, s.moe.chunk_tokens())) {
+        want.emplace_back('h', step.start_pos);
+        want.emplace_back('p', step.start_pos);
+    }
+    CHECK(want.size() == 2 * 9);  // the chunk [0, 196) and 8 decode steps
+    CHECK(events == want);
 }
 
 TEST_CASE("PerLayer: a probe key no point reads throws std::logic_error naming it") {

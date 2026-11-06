@@ -78,6 +78,9 @@ public:
     // compressed layer that is not an index source: its picks would be whatever buffer another run left.
     void force_topk(bool);
     void also_override(std::string point);  // more golden float points at L, e.g. "attn.out" (HC); required
+    // Runs before each step, after the driver's own overrides and state writes (STACK: layer 20's golden candidates
+    // into a layer that applies them, which a run of L alone leaves as at open).
+    void before_step(std::function<void(const ttiom::dense::Step&)>);
     void run(const Schedule&, std::span<const ProbeKey>, const ProbeSink&);
 
 private:
@@ -88,6 +91,7 @@ private:
     int layer_;
     bool force_topk_ = true;
     std::vector<std::string> also_;
+    std::function<void(const ttiom::dense::Step&)> before_step_;
 };
 
 // All 40 layers chained, the golden attn.topk forced at layers 2–39 where the set holds it (optional overrides).

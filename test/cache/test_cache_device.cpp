@@ -34,6 +34,7 @@
 #include "cache_test.hpp"
 #include "device_fixture.hpp"
 #include "placement_test.hpp"
+#include "ttiom/dense/device.hpp"
 #include "ttiom/placement/strata_policy.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
@@ -299,7 +300,9 @@ TEST_SUITE("device") {
     TEST_CASE("under \"auto\" the budget is the free DRAM minus cache.reserve_mib") {
         const ExpertCacheConfig config = device_config();
         const placement::Budgets budgets = ExpertCache::budgets(device(), pack(), config);
-        const std::uint64_t usable = 34'044'513'280;  // ARCH § 4.1 (E4), 128 MiB trace region
+        // ARCH § 4.1 (E4): 8 banks of 4,272,341,376 B after open, less the default trace region
+        const std::uint64_t usable =
+            (8 * std::uint64_t{4'272'341'376}) - ttiom::dense::DeviceConfig{}.trace_region_bytes;
         CHECK(budgets.cache_bytes > 0);
         CHECK(budgets.cache_bytes <= usable - (std::uint64_t{600} << 20));
         CHECK(budgets.cache_bytes >= usable - (std::uint64_t{600} << 20) - (std::uint64_t{1} << 30));

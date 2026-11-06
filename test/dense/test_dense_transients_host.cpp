@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The transients check's overlap rule (docs/architecture.md § 4.3 item 5) on synthetic allocation records: a
-// capture's range per buffer type, its end, and which later buffers lie in it.
+// capture's range per buffer type, its end, and which later buffers lie in it; and AllocationLog::install's rule that
+// it is given the device it is bound to.
 
 #include <doctest/doctest.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <vector>
 
 #include "transients.hpp"
@@ -15,6 +19,7 @@
 using tt::tt_metal::BufferType;
 using ttiom::test::dense::AllocationRecord;
 using ttiom::test::dense::buffers_in_transients;
+using ttiom::test::dense::check_bound_device;
 
 namespace {
 
@@ -114,4 +119,17 @@ TEST_CASE("A capture with no records has no range; each capture has its own rang
     REQUIRE(got.size() == 1);
     CHECK(got[0].trace == 9);
     CHECK(got[0].buffer.address == 0x8000);
+}
+
+TEST_CASE("install's device check: the bound device passes, another one throws std::logic_error naming both") {
+    const int bound = 0, other = 0;
+    CHECK_NOTHROW(check_bound_device(&bound, &bound));
+    CHECK_THROWS_AS(check_bound_device(&bound, &other), std::logic_error);
+    try {
+        check_bound_device(&bound, &other);
+    } catch (const std::logic_error& e) {
+        const std::string what = e.what();
+        CHECK(what.find(std::format("{}", static_cast<const void*>(&bound))) != std::string::npos);
+        CHECK(what.find(std::format("{}", static_cast<const void*>(&other))) != std::string::npos);
+    }
 }

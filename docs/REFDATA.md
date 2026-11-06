@@ -420,7 +420,7 @@ The full list of absent points is § Model sets, "Absent points".
 
 A device bound is set by REF's measured gap to the GPU, never against zero. REF's number for the same prompt, mode and phase comes from `refdata/reports/` (§ Noise floor), and a device test prints it beside the device's.
 
-- Per layer, with the golden inputs fed (`per-layer`'s forcing, § The modes): block `out` rel. L2 ≤ 1e-2, the bound REF itself meets (REF's worst: 5.6e-3, `cs1` L14).
+- Per layer, with the golden inputs fed (`per-layer`'s forcing, § The modes): block `out` rel. L2 ≤ 8.8e-2 (user, 2026-11-06: 1.25 × the worst a run measures, rounded up): the worst is 7.03e-2, `l1-inject` L39 decode at ~17,000 positions (DENSE/STACK; its Shared Expert output is 1.3e-1 there); on `s2` and `c1` the worst is 4.35e-2 (`c1` L15 decode), and the block's `out` follows the device's streams after the attention's `hc_post` (ATTN: 2.85e-2 at `s2` L0 decode). REF itself meets 1e-2 (REF's worst: 5.6e-3, `cs1` L14).
 - Chained end to end (`forced`), on the same prompt and phase as REF's number:
   - mean KL ≤ max(0.05, 2 × REF's mean KL);
   - top-1 disagreement ≤ max(15 %, 2 × REF's disagreement), i.e. top-1 ≥ min(85 %, 1 − 2 × (1 − REF's top-1)).

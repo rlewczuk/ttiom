@@ -8,6 +8,7 @@
 #include <format>
 #include <iostream>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -36,7 +37,17 @@ std::shared_ptr<AllocationLog> AllocationLog::install(ttnn::MeshDevice& device) 
         tt::tt_metal::GraphTracker::instance().push_processor(l);
         return l;
     }();
+    check_bound_device(&log->device_, &device);
     return log;
+}
+
+void check_bound_device(const void* bound, const void* given) {
+    if (given != bound) {
+        throw std::logic_error(std::format(
+            "AllocationLog::install: given device {}, but the log is bound to device {}; it records one device only",
+            given,
+            bound));
+    }
 }
 
 void AllocationLog::mark_open_done() {

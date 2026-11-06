@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -152,7 +153,16 @@ inline HostTensor<float> device_scores(
 }
 
 // attn.topk's sets per row on the device's own scores: `shared` false CHECKs that compare_attn_topk finds no unequal
-// row (every visible position kept); true that topk_shared_fraction >= 95 %, printing the untied rows beside REF's.
+// row (every visible position kept); true that every row's window set equals golden's and topk_shared_fraction of the
+// compressed columns >= 95 %, printing the untied rows beside REF's.
+// The ids >= 0 of a row, sorted (-1 pads).
+inline std::vector<std::int64_t> id_set(std::span<const std::int64_t> ids) {
+    std::vector<std::int64_t> out;
+    std::copy_if(ids.begin(), ids.end(), std::back_inserter(out), [](std::int64_t id) { return id >= 0; });
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
 inline void check_topk(
     const Golden& g,
     const std::optional<RefReport>& ref,
@@ -185,7 +195,12 @@ inline void check_topk(
         if (ref_sets) {
             std::clog << " | REF " << ref_sets->untied << " untied of " << ref_sets->rows;
         }
-        std::clog << "\n";
+        std::int64_t window_unequal = 0;
+        for (std::int64_t i = 0; i < rows; ++i) {
+            window_unequal += id_set(golden.window.row(i)) != id_set(device.window.row(i)) ? 1 : 0;
+        }
+        std::clog << ", " << window_unequal << " window sets unequal\n";
+        CHECK(window_unequal == 0);
         CHECK(fraction >= kSharedBound);
         return;
     }
@@ -194,8 +209,10 @@ inline void check_topk(
 }
 
 // Layer 20's candidate blocks (device ids, -1 for none) as golden's mask form of the golden row's width, by position
-// from compare_from; compare_candidates on the device's own scores finds no unequal row.
-inline void check_candidates(const Golden& g, int layer, const Schedule& schedule, const LayerRun::PerSchedule& r) {
+// from compare_from; compare_candidates on the device's own scores finds no unequal row (only printed without `check`:
+// STACK's dense_long, where the filter acts).
+inline void check_candidates(
+    const Golden& g, int layer, const Schedule& schedule, const LayerRun::PerSchedule& r, bool check = true) {
     const Probe& c = r.probes.at({layer, "indexer.candidates"});
     const HostTensor<std::int64_t> prefill = to_index(g.prefill(layer), "indexer.candidates");
     std::int64_t unequal = 0, rows = 0;
@@ -230,7 +247,9 @@ inline void check_candidates(const Golden& g, int layer, const Schedule& schedul
         ++rows;
     }
     std::clog << g.set() << " L" << layer << " indexer.candidates: " << unequal << " of " << rows << " rows unequal\n";
-    CHECK(unequal == 0);
+    if (check) {
+        CHECK(unequal == 0);
+    }
 }
 
 }  // namespace ttiom::test::dense::indexer_golden

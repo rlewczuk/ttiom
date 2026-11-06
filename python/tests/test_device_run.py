@@ -326,6 +326,54 @@ def test_lock_device_is_held_while_waiting_for_ram(machine):
     assert machine.free("device") and machine.free("ram")
 
 
+def flock_child(pid):
+    """The pid of pid's child named flock, waited for up to 5 s."""
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        try:
+            children = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
+        except FileNotFoundError:
+            children = []
+        for child in children:
+            try:
+                if Path(f"/proc/{child}/comm").read_text().strip() == "flock":
+                    return int(child)
+            except FileNotFoundError:
+                pass
+        time.sleep(0.01)
+    pytest.fail(f"no flock child under device-run {pid}")
+
+
+@pytest.mark.parametrize(("sig", "status"), [(signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)])
+def test_lock_signal_during_the_wait_ends_the_waiting_flock(machine, sig, status):
+    marker = machine.tmp / "ran"
+    with hold(machine.locks / "ram.lock"):
+        # A parent that ignores SIGINT would make device-run's trap a no-op.
+        proc = subprocess.Popen(
+            ["env", "--default-signal=INT,QUIT", SCRIPT, "--ram", "--wait", "600", "--", "touch", marker],
+            env=machine.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        stderr = ""
+        while "device-run: waiting for ram.lock" not in stderr and (line := proc.stderr.readline()):
+            stderr += line
+        flock_pid = flock_child(proc.pid)
+        proc.send_signal(sig)
+        proc.wait(timeout=5)
+        flock_left = running(flock_pid)
+        still_held = not machine.free("ram")
+    # Only now: a flock left behind keeps the pipe open until it gets the lock released above.
+    stderr += proc.stderr.read()
+    assert proc.returncode == status
+    assert not flock_left
+    assert still_held
+    assert not marker.exists()
+    assert f"device-run: got {sig.name} while waiting for ram.lock; job not run" in stderr
+    assert only_device_run_lines(stderr)
+
+
 def test_lock_two_device_jobs_run_one_after_the_other(machine):
     # Jobs that overlapped would log start start end end.
     log = machine.tmp / "log"

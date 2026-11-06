@@ -107,11 +107,31 @@ fi
 IFS=, read -ra inherited <<< "${TTIOM_LOCKS_HELD:-}"
 held=" ${inherited[*]//[[:space:]]/} "
 is_held() { [[ $held == *" $1 "* ]]; }
+signame() { local name; name=$(kill -l "$1" 2>/dev/null) && echo "SIG$name"; }
+# wait_stopped NAME N: the trap for signal N during the wait for NAME.lock. It ends the
+# waiting flock too (a foreground one would be left waiting, reparented) and reaps it, so
+# that none is left once device-run's exit is seen. fd 2 to /dev/null hides bash's report.
+wait_stopped() {
+    exec 2>/dev/null
+    [ -z "$waiter" ] || { kill "$waiter"; wait "$waiter"; }
+    say "got $(signame "$2") while waiting for $1.lock; job not run"
+    exit $((128 + $2))
+}
 lock() {  # lock NAME FD, with FD open on NAME's lock file
-    local t0=$SECONDS st
+    local t0=$SECONDS st sig waiter=
     if ! flock -n "$2"; then
         say "waiting for $1.lock (up to $wait s)"
-        flock -E 75 -w "$(secs "$wait")" "$2"; st=$?
+        # In the background, because bash runs a trap during `wait` at once but only after a
+        # foreground child has ended. The lock the child takes stays held: it is on the open
+        # file description of FD, which device-run shares.
+        for sig in TERM:15 INT:2 HUP:1; do
+            # shellcheck disable=SC2064  # NAME and N are fixed now
+            trap "wait_stopped $1 ${sig#*:}" "${sig%:*}"
+        done
+        flock -E 75 -w "$(secs "$wait")" "$2" </dev/null &
+        waiter=$!
+        wait "$waiter"; st=$?
+        trap - TERM INT HUP
         [ $st -ne 75 ] || { say "$1.lock busy for $wait s; job not run"; exit 75; }
         [ $st -eq 0 ] || die "cannot lock $TTIOM_LOCK_DIR/$1.lock"
     fi
@@ -135,13 +155,13 @@ if [ -n "$device$ram" ]; then
     export TTIOM_LOCKS_HELD=$list
 fi
 
-# Traps only now: during a lock wait the default dispositions end device-run at once,
-# before anything has run. The first signal received sets the exit status (128+N).
+# The job's traps only now: before, the default dispositions end device-run at once, and a
+# lock wait has its own traps, which end the waiting flock too; nothing has run yet.
+# The first signal received sets the exit status (128+N).
 caught=
 trap 'caught=${caught:-15}' TERM
 trap 'caught=${caught:-2}' INT
 trap 'caught=${caught:-1}' HUP
-signame() { local name; name=$(kill -l "$1" 2>/dev/null) && echo "SIG$name"; }
 
 # Until the job is reaped, the shell's own stderr is /dev/null: that hides bash's "Killed"
 # reports. The job writes to the real stderr, the timer to /dev/null.

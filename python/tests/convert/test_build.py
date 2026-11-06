@@ -181,6 +181,15 @@ def _load1(path: Path = Path("/proc/loadavg")) -> float | None:
         return None
 
 
+def _io_full60(path: Path = Path("/proc/pressure/io")) -> float | None:
+    """The I/O pressure: the avg60 of the `full` line of `path`, or None when it cannot be read."""
+    try:
+        line = next(line for line in path.read_text().splitlines() if line.startswith("full "))
+        return float(next(field for field in line.split() if field.startswith("avg60=")).removeprefix("avg60="))
+    except (OSError, StopIteration, ValueError):
+        return None
+
+
 @functools.cache
 def _physical_cores() -> int | None:
     """The distinct (Core, Socket) pairs, as docs/TESTING_MANUAL.md § Test duration counts them, or None."""
@@ -191,9 +200,14 @@ def _physical_cores() -> int | None:
     return len({line for line in out.splitlines() if line and not line.startswith("#")}) or None
 
 
-def _quiet(load: float | None, cores: int | None) -> bool:
-    """A quiet machine (docs/TESTING_MANUAL.md § Test duration); unknown counts as quiet, so a bound is asserted."""
-    return load is None or cores is None or load < cores
+IO_QUIET = 5.0  # the I/O pressure (`full avg60`) a quiet machine stays under
+
+
+def _quiet(load: float | None, cores: int | None, pressure: float | None) -> bool:
+    """A quiet machine (docs/TESTING_MANUAL.md § Test duration): a load under the physical core count and an I/O
+    pressure under IO_QUIET. Unknown counts as quiet, so a bound is asserted."""
+    load_quiet = load is None or cores is None or load < cores
+    return load_quiet and (pressure is None or pressure < IO_QUIET)
 
 
 # One full build at the floor of the mini shape (SHAPE): ~37 MiB, on a line of its own (fixture_writes), shared by 15
@@ -201,13 +215,14 @@ def _quiet(load: float | None, cores: int | None) -> bool:
 @pytest.fixture(scope="module")
 def reference_build(sources, tmp_path_factory, fixture_writes, request):
     """Starts the reference build: ttiom-convert build --jobs 2 in its own process. Returns a function that waits for
-    it and returns (model, its CompletedProcess, seconds, load), so a test can run while it builds; load is the larger
-    1-minute load of the fork and the first wait (None when unreadable). Its bytes go to this fixture's line, not to
+    it and returns (model, its CompletedProcess, seconds, load, pressure), so a test can run while it builds; load is
+    the larger 1-minute load and pressure the larger I/O pressure (`full avg60`) of the fork and the first wait (None
+    when unreadable). Its bytes go to this fixture's line, not to
     the tests it runs beside."""
     root = tmp_path_factory.mktemp("build-reference")
     model = root / "model"
     argv = _build_argv(sources, model, "--jobs", "2")
-    load = _load1()
+    load, pressure = _load1(), _io_full60()
     start = time.monotonic()
     pid = _fork_cli(sources, argv, out=root)
     fixture_writes.measured(pid, root)
@@ -215,15 +230,16 @@ def reference_build(sources, tmp_path_factory, fixture_writes, request):
     multiprocessing.forkserver.ensure_running()  # the in-process builds' server starts during the reference build
     done = []
 
-    def wait() -> tuple[Path, subprocess.CompletedProcess, float, float | None]:
+    def wait() -> tuple[Path, subprocess.CompletedProcess, float, float | None, float | None]:
         if not done:
             if (exit := reaped(max(0.0, start + 180 - time.monotonic()))) is None:
                 pytest.fail("the reference build ran over 180 s")
             code, seconds = exit
             out, err = (root / "stdout").read_text(), (root / "stderr").read_text()
             loads = [x for x in (load, _load1()) if x is not None]
+            pressures = [x for x in (pressure, _io_full60()) if x is not None]
             run = subprocess.CompletedProcess(argv, code, out, err)
-            done.append((model, run, seconds, max(loads, default=None)))
+            done.append((model, run, seconds, max(loads, default=None), max(pressures, default=None)))
         return done[0]
 
     try:
@@ -245,7 +261,7 @@ def cli_run(reference_build):
 @pytest.fixture(scope="module")
 def reference(cli_run):
     """The reference Model Directory."""
-    model, run, _, _ = cli_run
+    model, run, _, _, _ = cli_run
     assert run.returncode == 0, run.stderr
     return model
 
@@ -701,23 +717,41 @@ def test_a_complete_directory_is_up_to_date_and_untouched(sources, copy_of):
 # --- the CLI, progress and summary
 
 
-# The 10 s bound counts only on a quiet machine (docs/TESTING_MANUAL.md § Test duration): the build takes 3.0-4.4 s
-# quiet but 26.6 s at load ~28-30, when the other builds here are 10-20x slower too. Under load the fixture's 180 s
-# ceiling still catches a hung build (002-ENGINE/CONVERT-CLI-BUILD-10S-UNDER-LOAD).
+# The 10 s bound counts only on a quiet machine, a load under the physical core count and a /proc/pressure/io
+# `full avg60` under 5 (docs/TESTING_MANUAL.md § Test duration): the build takes 3.0-4.4 s quiet but 26.6 s at load
+# ~28-30, when the other builds here are 10-20x slower too. Under load the fixture's 180 s ceiling still catches a hung
+# build (002-ENGINE/CONVERT-CLI-BUILD-10S-UNDER-LOAD).
 def test_the_cli_build_exits_0_within_10_s(cli_run):
-    _, run, seconds, load = cli_run
+    _, run, seconds, load, pressure = cli_run
     assert run.returncode == 0, run.stderr
-    if _quiet(load, _physical_cores()):
-        assert seconds < 10, f"{seconds:.1f} s at load {load}"
+    if _quiet(load, _physical_cores(), pressure):
+        assert seconds < 10, f"{seconds:.1f} s at load {load}, io full avg60 {pressure}"
 
 
-def test_the_build_time_bound_applies_only_under_the_core_count_load(tmp_path):
-    assert all(_quiet(load, cores) for load, cores in [(2.0, 16), (15.99, 16), (None, 16), (30.0, None)])
-    assert not _quiet(16.0, 16) and not _quiet(30.5, 16)
+# The real two-line format, `some` first, with a `full` avg60 that differs from `some`'s.
+PRESSURE_IO = """\
+some avg10=3.10 avg60=7.25 avg300=4.00 total=123456789
+full avg10=1.50 avg60=2.43 avg300=1.20 total=98765432
+"""
+
+
+def test_the_build_time_bound_applies_only_on_a_quiet_machine(tmp_path):
+    quiet = [(2.0, 16, 1.0), (15.99, 16, 1.0), (None, 16, 1.0), (30.0, None, 1.0), (2.0, 16, 4.99), (2.0, 16, None)]
+    assert all(_quiet(load, cores, pressure) for load, cores, pressure in quiet)
+    busy = [(16.0, 16, 1.0), (30.5, 16, 1.0), (2.0, 16, 5.0), (2.0, 16, 36.0), (30.0, None, 6.0)]
+    assert not any(_quiet(load, cores, pressure) for load, cores, pressure in busy)
     (loadavg := tmp_path / "loadavg").write_text("28.41 30.02 25.00 3/900 123\n")
     assert _load1(loadavg) == 28.41
     loadavg.write_text("busy\n")
     assert _load1(loadavg) is None and _load1(tmp_path / "missing") is None
+    (io := tmp_path / "io").write_text(PRESSURE_IO)
+    assert _io_full60(io) == 2.43
+    for text in ["", PRESSURE_IO.splitlines()[0] + "\n", "full avg10=1.50 avg60=busy avg300=1.20 total=1\n"]:
+        io.write_text(text)
+        assert _io_full60(io) is None, text
+    assert _io_full60(tmp_path / "missing") is None
+    if Path("/proc/pressure/io").exists():
+        assert isinstance(_io_full60(), float)
     cores = _physical_cores()
     assert isinstance(cores, int) and cores > 0
 
@@ -727,7 +761,7 @@ def _summary(stdout: str) -> dict[str, str]:
 
 
 def test_progress_goes_to_stderr_and_the_summary_to_stdout(cli_run, mini_plan_):
-    _, run, _, _ = cli_run
+    _, run, _, _, _ = cli_run
     progress = [line for line in run.stderr.splitlines() if line.startswith("ttiom-convert: ")]
     phases = [line.split(": ")[1] for line in progress]
     assert phases[:2] == ["plan", "state"] and phases[-1] == "check"

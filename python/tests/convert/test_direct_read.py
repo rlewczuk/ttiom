@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """The full check's direct reads (verify._Reader) on the disk temp dir.
 
-Under ctest, pytest_host's tmp_path is on tmpfs (TTIOM_TEST_TMP_DIR), where O_DIRECT is refused and _Reader reads
-buffered, so the other convert tests no longer take the O_DIRECT path. This one writes into $TTIOM_TMP_DIR/<checkout>
+Under ctest, pytest_host's tmp_path is on tmpfs (TTIOM_TEST_TMP_DIR), which takes O_DIRECT but not its alignment rule
+(Linux >= 6.6), so there an alignment bug in _Reader would go unseen. This one writes into $TTIOM_TMP_DIR/<checkout>
 (a real disk) instead (002-ENGINE/QUICKCHECK-OVER-BUDGET).
 """
 

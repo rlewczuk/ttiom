@@ -195,6 +195,24 @@ target_link_libraries(test_dense_probes
 
 ttiom_add_test(NAME device_dense_probes COMMAND test_dense_probes LABEL device NEEDS TTIOM_MODEL_DIR)
 
+# ATTN on the host: RoPE tables, index lists and the attn.topk point map.
+add_executable(test_dense_attn_host
+        test_attn_host.cpp
+)
+
+target_include_directories(test_dense_attn_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_attn_host
+    PRIVATE
+        libttiom
+        ttiom_test_main
+)
+
+ttiom_add_test(NAME dense_attn_host COMMAND test_dense_attn_host LABEL host)
+
 # TRACE: the Traced Segments; the host half (names, order, the replay rule, TraceStats).
 add_executable(test_dense_trace_host
         test_dense_trace_host.cpp

@@ -78,6 +78,14 @@ add_library(libttiom STATIC
         src/dense/stages/hc_shared.cpp
         src/dense/stages/hc_shared.hpp
         src/dense/stages/attention.cpp
+        src/dense/stages/attention/common.hpp
+        src/dense/stages/attention/index_list.cpp
+        src/dense/stages/attention/index_list.hpp
+        src/dense/stages/attention/rope.cpp
+        src/dense/stages/attention/output.cpp
+        src/dense/stages/attention/output.hpp
+        src/dense/stages/attention/rope.hpp
+        src/ttnn_compat/gather.hpp
         src/dense/stages/hc_ffn.cpp
         src/dense/stages/router.cpp
         src/dense/stages/shared_expert.cpp

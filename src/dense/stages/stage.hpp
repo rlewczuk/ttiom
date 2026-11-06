@@ -3,8 +3,11 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -42,7 +45,10 @@ struct StageEnv {
     const StepTables& tables;  // this shape's
     KvWrite kv;                // the session's state through this shape's tables
     int R;
-    const StageChoice& real;      // a real factory builds per-layer data for these layers only
+    const StageChoice& real;  // a real factory builds per-layer data for these layers only
+    // Tensors both shapes' stages read (e.g. the RoPE tables), built by the first factory that needs them; owned
+    // by the LayerStack, which outlives every stage.
+    std::map<std::string, ttnn::Tensor, std::less<>>& shared;
     int rows = 0;                 // the current step's valid rows
     std::uint64_t step = 0;       // Runtime::run's count of this shape's steps; traced replays skip Stage::run
     PointSink* points = nullptr;  // null in normal runs

@@ -3,6 +3,7 @@
 #include "dense/step_tables.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
@@ -65,11 +66,21 @@ HostStepTables compute_step_tables(const LayerTable& table, std::int64_t start_p
         .compressed_rows2 = std::vector<std::uint32_t>(n, kSentinel),
         .compressed_rows1 = std::vector<std::uint32_t>(n, kSentinel),
         .state_rows2 = std::vector<std::uint32_t>(n, kSentinel),
+        .index_perm0 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
+        .index_perm1 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
+        .index_perm2 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
     };
     for (int i = 0; i < R; ++i) {
         std::uint32_t* slots = &t.window_slots[static_cast<std::size_t>(i) * window];
+        const std::array<std::uint32_t*, 3> perms{
+            &t.index_perm0[static_cast<std::size_t>(i) * kListWidth],
+            &t.index_perm1[static_cast<std::size_t>(i) * kListWidth],
+            &t.index_perm2[static_cast<std::size_t>(i) * kListWidth]};
         if (i >= rows) {
             slots[0] = 0;  // no row is all sentinel
+            for (std::uint32_t* perm : perms) {
+                perm[0] = 0;  // sparse_sdpa reads out of range on an all-sentinel row
+            }
             continue;
         }
         const std::int64_t p = start_pos + i;
@@ -82,6 +93,19 @@ HostStepTables compute_step_tables(const LayerTable& table, std::int64_t start_p
         const std::int64_t first = std::max<std::int64_t>(0, p - window + 1);
         for (std::int64_t q = first; q <= p; ++q) {
             *slots++ = u32(q % S);
+        }
+        // The window's valid slots, then the visible compressed rows, compacted ahead of the sentinels.
+        const auto w = static_cast<std::uint32_t>(std::min<std::int64_t>(window, p + 1));
+        const std::array<std::int64_t, 3> visible{0, p + 1, (p + 1) / 2};  // by ratio
+        for (int ratio = 0; ratio < 3; ++ratio) {
+            std::uint32_t* perm = perms.at(ratio);
+            for (std::uint32_t k = 0; k < w; ++k) {
+                *perm++ = k;
+            }
+            const auto c = static_cast<std::uint32_t>(std::min<std::int64_t>(kCompressedTopk, visible.at(ratio)));
+            for (std::uint32_t k = 0; k < c; ++k) {
+                *perm++ = kWindow + k;
+            }
         }
         t.window_rows[i] = u32(p % S);
         // An even p whose odd partner is in the step leaves the row to it; the step's last row writes a
@@ -113,6 +137,18 @@ StepTables::StepTables(ttnn::MeshDevice& device, int R) : device_(&device), R_(R
     compressed_rows2_ = zero_table(device, {r});
     compressed_rows1_ = zero_table(device, {r});
     state_rows2_ = zero_table(device, {r});
+    index_perm0_ = zero_table(device, {1, 1, r, kListWidth});
+    index_perm1_ = zero_table(device, {1, 1, r, kListWidth});
+    index_perm2_ = zero_table(device, {1, 1, r, kListWidth});
+}
+
+const ttnn::Tensor& StepTables::index_perm(int ratio) const {
+    switch (ratio) {
+        case 0: return index_perm0_;
+        case 1: return index_perm1_;
+        case 2: return index_perm2_;
+        default: throw std::invalid_argument("step tables: no index_perm for ratio " + std::to_string(ratio));
+    }
 }
 
 void StepTables::write(const HostStepTables& t) {
@@ -131,9 +167,13 @@ void StepTables::write(const HostStepTables& t) {
              std::pair{&t.compressed_rows2, &compressed_rows2_},
              std::pair{&t.compressed_rows1, &compressed_rows1_},
              std::pair{&t.state_rows2, &state_rows2_},
+             std::pair{&t.index_perm0, &index_perm0_},
+             std::pair{&t.index_perm1, &index_perm1_},
+             std::pair{&t.index_perm2, &index_perm2_},
          }) {
         write_whole(*device_, *host, *table);
     }
+    start_pos_ = t.start_pos;
 }
 
 int check_step(const Step& step, std::int64_t position, const Config& config, int vocab_size) {

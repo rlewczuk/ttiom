@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// ATTN's default cases in dense_blocks (ATTN spec § Tests): the attention stage against golden s2 at a window-only
+// and a compressed layer, replay = eager, the allocation check and padding invariance. Expected values come from
+// the golden set (REF's points, docs/REFDATA.md § Model sets) and the Epic's bounds. The golden case at 1, replay
+// and the allocation check read the runs every part shares (block_checks.hpp).
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <set>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh_device.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
+
+#include "attn_golden.hpp"
+#include "block_checks.hpp"
+#include "dense/buffers.hpp"
+#include "dense/eager_mode.hpp"
+#include "dense/kv_state.hpp"
+#include "dense/testing.hpp"
+#include "drivers.hpp"
+#include "fixture.hpp"
+#include "replay_check.hpp"
+
+using namespace ttiom::test::dense;
+using ttiom::dense::EagerMode;
+using ttiom::dense::Logits;
+using ttiom::dense::Mode;
+using ttiom::dense::Step;
+namespace testing = ttiom::dense::testing;
+
+namespace {
+
+// Steps over s2's tokens from `start`, each (mode, rows), positions consecutive.
+std::vector<Step> s2_steps(const Golden& g, std::int64_t start, const std::vector<std::pair<Mode, int>>& kinds) {
+    std::vector<Step> steps;
+    std::int64_t p = start;
+    for (const auto& [mode, rows] : kinds) {
+        steps.push_back(Step{
+            .mode = mode,
+            .tokens = std::span(g.tokens()).subspan(static_cast<std::size_t>(p), static_cast<std::size_t>(rows)),
+            .start_pos = p,
+            .logits = Logits::None});
+        p += rows;
+    }
+    return steps;
+}
+
+// rows × width values, each finite and varying by row and column: ((r · a + c · b) mod m - m / 2) · scale.
+std::vector<bfloat16> pattern(std::size_t rows, std::size_t width, int a, int b, int m, float scale) {
+    std::vector<bfloat16> v(rows * width);
+    for (std::size_t r = 0; r < rows; ++r) {
+        for (std::size_t c = 0; c < width; ++c) {
+            v[(r * width) + c] = bfloat16(static_cast<float>(((r * a) + (c * b)) % m - (m / 2)) * scale);
+        }
+    }
+    return v;
+}
+
+// At each real layer's attn.x, attn_in := the valid rows' fixed pattern, the padding rows zeros or a junk pattern of
+// |v| <= 1e3; then EagerMode's probes as usual. The host tensor is built once per step shape and reused at each layer.
+class PaddedInput : public EagerMode {
+public:
+    explicit PaddedInput(bool junk) : junk_(junk) {}
+
+    void at_point(
+        std::string_view name, int layer, ttnn::Tensor& t, int rows, const ttiom::dense::PointMap* map) override {
+        if (name == "attn.x") {
+            const auto& shape = t.logical_shape();
+            const std::size_t R = shape[-2], W = shape[-1];
+            auto it = host_.find({R, rows});
+            if (it == host_.end()) {
+                std::vector<bfloat16> v = junk_ ? pattern(R, W, 37, 1, 2001, 1.0f) : std::vector<bfloat16>(R * W, 0.0f);
+                const std::vector<bfloat16> valid = pattern(static_cast<std::size_t>(rows), W, 13, 7, 23, 1.0f / 16);
+                std::copy(valid.begin(), valid.end(), v.begin());
+                it = host_.emplace(std::pair{R, rows}, ttnn::Tensor::from_vector(std::move(v), t.tensor_spec())).first;
+            }
+            ttnn::copy_to_device(it->second, t);
+            tt::tt_metal::distributed::Finish(t.device()->mesh_command_queue(0));
+        }
+        EagerMode::at_point(name, layer, t, rows, map);
+    }
+
+private:
+    bool junk_;
+    std::map<std::pair<std::size_t, int>, ttnn::Tensor> host_;  // by (R, rows)
+};
+
+ttiom::test::dense::Snapshot kv_snapshot(ttiom::dense::LayerStack& stack) {
+    ttiom::test::dense::Snapshot out;
+    ttiom::dense::KvState& kv = testing::kv_state(stack);
+    for (std::size_t g = 0; g < kv.kv_group.size(); ++g) {
+        out.emplace_back("kv_group " + std::to_string(g), raw_bytes(kv.kv_group[g]));
+    }
+    for (const auto& [source, t] : kv.index_keys) {
+        out.emplace_back("index_keys " + std::to_string(source), raw_bytes(t));
+    }
+    for (const auto& [source, t] : kv.compressor_state) {
+        out.emplace_back("compressor_state " + std::to_string(source), raw_bytes(t));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_SUITE("attn") {
+    // Reads golden_run at 1 (block_checks.hpp), with HC's and FFN's probes; it pays for the run, which HC: golden s2
+    // at 1 reads too.
+    TEST_CASE("ATTN: golden s2 at 1") {
+        BlocksCase c;
+        attn_golden::shared_golden_case(
+            *c, c->s2, 1, {"attn.qr", "attn.q", "attn.kv", "attn.o", "attn.o_a", "attn.out"}, true, true);
+    }
+
+    // Its own run: no other part's default case runs layer 2.
+    TEST_CASE("ATTN: golden s2 at 2, compressed-layer RoPE") {
+        BlocksCase c;
+        attn_golden::golden_case(*c, c->s2, 2, {"attn.q", "attn.kv"}, false, false);
+    }
+
+    // Replay and allocation: the runs every part's case of the same name shares (block_checks.hpp), with the
+    // kAttentionBuffers in the replay run's extra.
+    TEST_CASE("ATTN: replay equals eager") {
+        BlocksCase c;
+        check_replay(*c, "attn");
+    }
+
+    TEST_CASE("ATTN: no allocation") {
+        BlocksCase c;
+        check_no_allocation(*c);
+    }
+
+    TEST_CASE("ATTN: padding") {
+        BlocksCase c;
+        c->ref_moe.use(c->s2);
+        c->ref_engram.use(c->s2);
+        c->ref_moe.only_layers(std::set<int>{});  // routed.out stays 0: the MoE hook injects nowhere
+        const std::vector<Step> steps =
+            s2_steps(c->s2, 0, {{Mode::Prefill, 41}, {Mode::Prefill, 20}, {Mode::Decode, 1}});
+        struct Result {
+            std::vector<std::map<std::pair<std::string, int>, std::vector<std::byte>>> points;  // by step
+            Snapshot kv;
+        };
+        const auto run = [&](bool junk) {
+            PaddedInput mode(junk);
+            for (const int L : c->layers) {
+                mode.probe("attn.out", L);
+                mode.probe("attn.topk", L);
+            }
+            Result r;
+            c->stack.reset();
+            {
+                const Eager eager(c->stack, mode);
+                for (const Step& step : steps) {
+                    c->stack.run(step);
+                    auto& got = r.points.emplace_back();
+                    for (const int L : c->layers) {
+                        const auto out = mode.probed("attn.out", L);
+                        const auto topk = mode.probed_indices("attn.topk", L);
+                        got[{"attn.out", L}] = std::vector<std::byte>(
+                            reinterpret_cast<const std::byte*>(out.data()),
+                            reinterpret_cast<const std::byte*>(out.data() + out.size()));
+                        got[{"attn.topk", L}] = std::vector<std::byte>(
+                            reinterpret_cast<const std::byte*>(topk.data()),
+                            reinterpret_cast<const std::byte*>(topk.data() + topk.size()));
+                    }
+                }
+            }
+            r.kv = kv_snapshot(c->stack);
+            return r;
+        };
+        const Result zeros = run(false), junk = run(true);
+        REQUIRE(zeros.points.size() == steps.size());
+        for (std::size_t i = 0; i < steps.size(); ++i) {
+            for (const auto& [key, bytes] : zeros.points[i]) {
+                CAPTURE(i);
+                CAPTURE(key.first);
+                CAPTURE(key.second);
+                CHECK(bytes == junk.points[i].at(key));
+            }
+        }
+        REQUIRE(zeros.kv.size() == junk.kv.size());
+        for (std::size_t j = 0; j < zeros.kv.size(); ++j) {
+            CAPTURE(zeros.kv[j].first);
+            CHECK(zeros.kv[j].second == junk.kv[j].second);
+        }
+    }
+}

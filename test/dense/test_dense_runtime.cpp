@@ -715,9 +715,9 @@ TEST_CASE(
     const auto& report = testing::memory_report(*stack);
     CHECK(report.weights == 0);
     CHECK(testing::weights(*stack).size() == 0);
-    // docs/architecture.md § 4.2: the KV cache line, and the two activation lines.
+    // docs/architecture.md § 4.2: the KV cache line, and the activation lines of both shapes and the RoPE tables.
     CHECK(std::abs(static_cast<std::int64_t>(report.kv) - std::int64_t{508'583'936}) <= std::int64_t{1} << 20);
-    CHECK(report.activations <= std::size_t{2'206'368'768} + 49'978'368);
+    CHECK(report.activations <= std::size_t{2'123'269'120} + 48'720'896 + 67'182'592);
 
     RecordingSink sink(*stack, 32, false);
     testing::set_point_sink(*stack, &sink);

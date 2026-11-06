@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -78,6 +79,7 @@ struct Shape {
         const LayerTable& layers,
         KvState& kv,
         const StageChoice& choice,
+        std::map<std::string, ttnn::Tensor, std::less<>>& shared,
         int R) :
         R(R),
         buffers(device, R, args.dim, kv),
@@ -90,7 +92,8 @@ struct Shape {
             .tables = tables,
             .kv = KvWrite{.layers = layers, .state = kv, .tables = tables},
             .R = R,
-            .real = choice},
+            .real = choice,
+            .shared = shared},
         stages(real_stages(env), identity_stages(env), choice),
         row_bytes(static_cast<std::size_t>(args.dim) * 2),
         staging_width(static_cast<std::size_t>(args.dim) + kRouterScores),
@@ -139,8 +142,9 @@ struct Runtime {
     LayerTable layers;
     std::shared_ptr<const EmbeddingTable> embedding;
     std::unique_ptr<Weights> weights;
-    StageChoice choice;       // StageEnv::real of every shape
-    std::vector<KvState> kv;  // per session index; v1 has session 0
+    StageChoice choice;                                       // StageEnv::real of every shape
+    std::vector<KvState> kv;                                  // per session index; v1 has session 0
+    std::map<std::string, ttnn::Tensor, std::less<>> shared;  // StageEnv::shared; before shapes, so it outlives them
     std::vector<std::unique_ptr<Shape>> shapes;
     std::optional<Context> context;
     MemoryReport report;
@@ -215,7 +219,8 @@ Runtime::Runtime(
     report.activations = measure(device, [&] {
         for (int R : {kDecodeRows, config.chunk_tokens}) {
             if (shapes.empty() || shapes.back()->R != R) {
-                shapes.push_back(std::make_unique<Shape>(device, args, *weights, layers, kv.front(), choice, R));
+                shapes.push_back(
+                    std::make_unique<Shape>(device, args, *weights, layers, kv.front(), choice, shared, R));
             }
         }
     });

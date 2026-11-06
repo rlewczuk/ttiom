@@ -60,11 +60,13 @@ ttiom::dense::Step golden_step(const Golden& g, ttiom::dense::Mode, std::int64_t
 // A [1,1,rows,width] fp32 TILE DRAM tensor of `values` (row-major) on the device.
 ttnn::Tensor fp32_tile(std::vector<float> values, std::uint32_t rows, std::uint32_t width, ttnn::MeshDevice&);
 
-// The golden run at one layer that HC's (check_hc_golden) and FFN's (check_golden) golden checks share (in dense_blocks
-// at layer 0, ~4.5 s quiet at load 3-5, FFN's case pays it): PerLayer at `layer` on each schedule, golden attn.out,
-// ffn.x and ffn.out overriding, the probes of both parts and on_route watched at `layer`. A probe keeps the value read
-// before its point's override, so HC's ffn.x and FFN's ffn.out probes see what the block computed, and each part's
-// checked path reads the golden values its own run had: FFN's router golden ffn.x, HC's out golden ffn.out.
+// The golden run at one layer that HC's (check_hc_golden), FFN's (check_golden) and ATTN's (attn_golden.hpp) golden
+// checks share (in dense_blocks at layer 0, ~4.5 s quiet at load 3-5, FFN's case pays it; at layer 1 ATTN's): PerLayer
+// at `layer` on each schedule, golden attn.x (ATTN's runs), attn.out, ffn.x and ffn.out overriding, the probes of the
+// parts and on_route watched at `layer`, and the layer's window ring after each schedule. A probe keeps the value read
+// before its point's override, so HC's attn.x and ffn.x, ATTN's attn.out and FFN's ffn.out probes see what the block
+// computed, and each part's checked path reads the golden values its own run had: ATTN's golden attn.x, FFN's router
+// golden ffn.x, HC's out golden ffn.out.
 struct GoldenRun {
     // What on_route saw at the layer, by position: picks, weights and x_host's bf16 bits; and each step's rows.
     struct Routes {
@@ -76,12 +78,18 @@ struct GoldenRun {
     struct PerSchedule {
         ProbeMap probes;
         Routes routes;
+        // The layer's ring after the schedule: positions [max(0, end - 128), end), rows of 512, end the stack's
+        // position (testing::read_state).
+        std::vector<float> ring;
+        std::int64_t ring_first = 0;
     };
     std::vector<PerSchedule> schedules;  // in the order of golden_run's
 };
-// The run on (g, layer, schedules), kept for the next call with the same set, layer and schedules (one entry: the
-// parts' cases at a layer ask for it in turn). The first case that asks pays for it.
-const GoldenRun& golden_run(Blocks&, const Golden&, int layer, std::span<const Schedule>);
+// The run on (g, layer, schedules), kept for later calls with the same set, layer and schedules. `attn`: with ATTN's
+// probes and the attn.x override, which HC's and FFN's checks do not need (their _full binaries skip them: ATTN's q
+// and o probes are 32,768 values a row); a run with them also serves a call without. Two entries: in dense_blocks'
+// case order ATTN asks at 1, then FFN and HC at 0 and HC at 1. The first case that asks pays for it.
+const GoldenRun& golden_run(Blocks&, const Golden&, int layer, std::span<const Schedule>, bool attn = false);
 
 // Prints the case's time on scope exit.
 class Timed {
@@ -99,13 +107,17 @@ private:
 // The trace contract (TRACE) of every merged block stage, which all run on the fixture's stack. Each run below
 // happens once per binary, in the first case that asks for it, and each part's named case CHECKs its result, so a
 // part adds its buffers here instead of running the same steps again. In dense_blocks (quiet, load 1-5): the replay
-// run ~3.7 s (BLOCKS: smoke pays it), the allocation run ~2.7 s (FFN's case).
+// run ~3.7-4.6 s (BLOCKS: smoke pays it), the allocation run ~2.7-3.1 s (ATTN's case, the first in file order).
+
+// The Buffers names "ATTN: replay equals eager" checks: ATTN's four first. COMPRESS and INDEXER append the buffers
+// their stages add.
+extern const std::vector<std::string> kAttentionBuffers;
 
 // "<PART>: replay equals eager": expect_replay_equals_eager's runs (the untraced one under an empty EagerMode) over
 // s2's 20-row Prefill from 0, 4 Decode steps and a 16-row Score Window, all with Logits::All, with every part's own
 // buffers in its extra, named "<part> <name>": "hc" the mixes and pre_mix; "ffn" shared_out and each real layer's last
-// host picks and weights; "head" logits_rm and argmax_out. CHECKs that the role buffers, the logits, the KV state and
-// `part`'s extra are equal.
+// host picks and weights; "head" logits_rm and argmax_out; "attn" the kAttentionBuffers. CHECKs that the role buffers,
+// the logits, the KV state and `part`'s extra are equal.
 void check_replay(Blocks&, std::string_view part);
 
 // What "BLOCKS: smoke" reads of check_replay's run: its steps, and per run (0: untraced, under an empty EagerMode;

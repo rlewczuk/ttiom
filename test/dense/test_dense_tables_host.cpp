@@ -86,6 +86,18 @@ TEST_CASE("ModelArgs parses the model config") {
     CHECK(args.kv_source_layers == std::vector<int>{2, 8, 14, 20});
     CHECK(args.index_source_layers == std::vector<int>{2, 8, 14, 20, 24, 28, 32, 36});
     CHECK(args.candidate_source_layer == 20);
+    CHECK(args.n_heads == 64);
+    CHECK(args.q_lora_rank == 1280);
+    CHECK(args.rope_head_dim == 64);
+    CHECK(args.norm_eps == 1e-20);
+    CHECK(args.o_groups == 8);
+    CHECK(args.o_lora_rank == 1024);
+    CHECK(args.original_seq_len == 65536);
+    CHECK(args.rope_theta == 10000);
+    CHECK(args.compress_rope_theta == 160000);
+    CHECK(args.rope_factor == 16);
+    CHECK(args.beta_fast == 32);
+    CHECK(args.beta_slow == 1);
 }
 
 TEST_CASE("ModelArgs names a missing key") {
@@ -100,7 +112,19 @@ TEST_CASE("ModelArgs names a missing key") {
           "compress_ratios",
           "kv_source_layers",
           "index_source_layers",
-          "candidate_source_layer"}) {
+          "candidate_source_layer",
+          "n_heads",
+          "q_lora_rank",
+          "rope_head_dim",
+          "norm_eps",
+          "o_groups",
+          "o_lora_rank",
+          "original_seq_len",
+          "rope_theta",
+          "compress_rope_theta",
+          "rope_factor",
+          "beta_fast",
+          "beta_slow"}) {
         CAPTURE(key);
         auto config = full;
         config.erase(key);
@@ -269,6 +293,54 @@ TEST_CASE("compute_step_tables: zero rows are all padding") {
     for (int i = 0; i < 32; ++i) {
         CHECK(window_row(t, i) == listed(0, 0));
     }
+}
+
+TEST_CASE("compute_step_tables: index_perm compacts the window, then the visible compressed rows") {
+    const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048);
+    // The perm row: 0 .. w-1, then 128 .. 128+c-1, then the sentinel column 640 to the end.
+    const auto expected = [](std::uint32_t w, std::uint32_t c) {
+        std::vector<std::uint32_t> v;
+        for (std::uint32_t k = 0; k < w; ++k) {
+            v.push_back(k);
+        }
+        for (std::uint32_t k = 0; k < c; ++k) {
+            v.push_back(128 + k);
+        }
+        v.resize(640, 640);
+        return v;
+    };
+    const auto row = [](const std::vector<std::uint32_t>& perm, int i) {
+        REQUIRE(perm.size() % 640 == 0);
+        const auto first = perm.begin() + static_cast<std::ptrdiff_t>(i) * 640;
+        return std::vector<std::uint32_t>(first, first + 640);
+    };
+
+    // Positions 5 .. 7 of a 32-row step, then padding.
+    const HostStepTables a = compute_step_tables(table, 5, 3, 32);
+    REQUIRE(a.index_perm0.size() == std::size_t{32} * 640);
+    REQUIRE(a.index_perm1.size() == a.index_perm0.size());
+    REQUIRE(a.index_perm2.size() == a.index_perm0.size());
+    for (int i = 0; i < 3; ++i) {
+        CAPTURE(i);
+        const auto p = static_cast<std::uint32_t>(5 + i);
+        CHECK(row(a.index_perm0, i) == expected(p + 1, 0));
+        CHECK(row(a.index_perm1, i) == expected(p + 1, p + 1));
+        CHECK(row(a.index_perm2, i) == expected(p + 1, (p + 1) / 2));
+    }
+    for (int i = 3; i < 32; ++i) {
+        CAPTURE(i);
+        for (const auto* perm : {&a.index_perm0, &a.index_perm1, &a.index_perm2}) {
+            CHECK(row(*perm, i) == expected(1, 0));
+        }
+    }
+
+    // A full window and more than 512 visible rows: 128 | 512.
+    const HostStepTables b = compute_step_tables(table, 2'000, 1, 32);
+    CHECK(row(b.index_perm0, 0) == expected(128, 0));
+    CHECK(row(b.index_perm1, 0) == expected(128, 512));
+    CHECK(row(b.index_perm2, 0) == expected(128, 512));
+    const HostStepTables c = compute_step_tables(table, 700, 1, 32);
+    CHECK(row(c.index_perm2, 0) == expected(128, 350));
 }
 
 TEST_CASE("compute_step_tables rejects rows outside the shape or the context") {

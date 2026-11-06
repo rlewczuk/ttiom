@@ -57,6 +57,17 @@ ModelArgs ModelArgs::parse(std::string_view json) {
         .hc_eps = get<double>(config, "hc_eps"),
         .hc_mult = get<int>(config, "hc_mult"),
         .hc_sinkhorn_iters = get<int>(config, "hc_sinkhorn_iters"),
+        .n_heads = get<int>(config, "n_heads"),
+        .q_lora_rank = get<int>(config, "q_lora_rank"),
+        .rope_head_dim = get<int>(config, "rope_head_dim"),
+        .o_groups = get<int>(config, "o_groups"),
+        .o_lora_rank = get<int>(config, "o_lora_rank"),
+        .original_seq_len = get<int>(config, "original_seq_len"),
+        .rope_theta = get<double>(config, "rope_theta"),
+        .compress_rope_theta = get<double>(config, "compress_rope_theta"),
+        .rope_factor = get<double>(config, "rope_factor"),
+        .beta_fast = get<double>(config, "beta_fast"),
+        .beta_slow = get<double>(config, "beta_slow"),
     };
     if (args.n_layers < 1 || args.compress_ratios.size() < static_cast<std::size_t>(args.n_layers)) {
         throw std::invalid_argument("model config: compress_ratios has fewer than n_layers entries");

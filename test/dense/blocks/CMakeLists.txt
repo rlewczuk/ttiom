@@ -55,7 +55,7 @@ add_executable(test_dense_blocks
         hc.cpp
         hc_checks.cpp
         hc_checks.hpp
-        # attn.cpp      (ATTN)
+        attn.cpp
         # compress.cpp  (COMPRESS)
         # indexer.cpp   (INDEXER)
         ffn.cpp
@@ -103,3 +103,8 @@ ttiom_dense_full_test(hc hc_full.cpp hc_checks.cpp hc_checks.hpp)
 
 # HEAD's breadth: golden s2 and c1 in every dense-fast schedule, and the seed repeat on c1 (~1 minute).
 ttiom_dense_full_test(head head_full.cpp head_checks.cpp head_checks.hpp)
+
+# ATTN's breadth: layers 0, 1, 2 and 20 over every dense_fast() schedule of s2 and c1, and sparse_sdpa on REF's
+# kernels/sparse_attn cases; writes nothing to disk.
+#   scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^dense_attn_full$'
+ttiom_dense_full_test(attn attn_full.cpp)

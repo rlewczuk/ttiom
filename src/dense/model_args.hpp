@@ -29,6 +29,16 @@ struct ModelArgs {
     double hc_eps = 0;          // the Sinkhorn split's
     int hc_mult = 0;            // the streams
     int hc_sinkhorn_iters = 0;  // the Sinkhorn split's
+    // Attention (model.py 614-660).
+    int n_heads = 0;
+    int q_lora_rank = 0;
+    int rope_head_dim = 0;
+    int o_groups = 0;
+    int o_lora_rank = 0;
+    // RoPE (precompute_freqs_cis): window-only layers use rope_theta without YaRN, compressed ones
+    // compress_rope_theta with YaRN over original_seq_len.
+    int original_seq_len = 0;
+    double rope_theta = 0, compress_rope_theta = 0, rope_factor = 0, beta_fast = 0, beta_slow = 0;
 
     // A missing key, or one of the wrong type: std::invalid_argument naming it.
     static ModelArgs parse(std::string_view json);

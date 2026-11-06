@@ -26,6 +26,8 @@ using ttiom::dense::EagerMode;
 using ttiom::dense::Mode;
 using ttiom::dense::Step;
 
+const std::vector<std::string> kAttentionBuffers{"attn.x8", "attn.qr_fp8", "attn.cos", "attn.sin"};
+
 const char* shape_name(Shape s) {
     switch (s) {
         case Shape::Chunk: return "Chunk";
@@ -118,7 +120,8 @@ bool same_schedules(std::span<const Schedule> a, std::span<const Schedule> b) {
     });
 }
 
-// HC's probes (hc_checks.cpp's kPoints, out and in) and FFN's (ffn_checks.cpp's), and the points both override.
+// HC's probes (hc_checks.cpp's kPoints, out and in) and FFN's (ffn_checks.cpp's), and the points both override; and
+// ATTN's (attn.cpp's golden case at 1), with the override of its input.
 constexpr std::array<const char*, 14> kGoldenProbes{
     "attn.mix.pre",
     "attn.mix.post",
@@ -135,25 +138,41 @@ constexpr std::array<const char*, 14> kGoldenProbes{
     "shared.out",
     "ffn.out"};
 constexpr std::array<const char*, 3> kGoldenOverrides{"attn.out", "ffn.x", "ffn.out"};
+constexpr std::array<const char*, 7> kAttnGoldenProbes{
+    "attn.qr", "attn.q", "attn.kv", "attn.topk", "attn.o", "attn.o_a", "attn.out"};
+constexpr const char* kAttnGoldenOverride = "attn.x";
 
 }  // namespace
 
-const GoldenRun& golden_run(Blocks& b, const Golden& g, int layer, std::span<const Schedule> schedules) {
+const GoldenRun& golden_run(Blocks& b, const Golden& g, int layer, std::span<const Schedule> schedules, bool attn) {
     struct Memo {
         std::string set;
         int layer = -1;
         std::vector<Schedule> schedules;
+        bool attn = false;
         GoldenRun run;
     };
-    static std::optional<Memo> memo;
-    if (memo && memo->set == g.set() && memo->layer == layer && same_schedules(memo->schedules, schedules)) {
-        return memo->run;
+    static std::vector<Memo> memo;  // most recently used last
+    constexpr std::size_t kEntries = 2;
+    const auto hit = std::find_if(memo.begin(), memo.end(), [&](const Memo& m) {
+        return m.set == g.set() && m.layer == layer && (m.attn || !attn) && same_schedules(m.schedules, schedules);
+    });
+    if (hit != memo.end()) {
+        std::rotate(hit, hit + 1, memo.end());
+        return memo.back().run;
     }
-    memo.reset();  // the old run's probes are freed before the new one's are read
+    if (memo.size() == kEntries) {
+        memo.erase(memo.begin());  // the old run's probes are freed before the new one's are read
+    }
     std::vector<ProbeKey> keys;
-    keys.reserve(kGoldenProbes.size());
+    keys.reserve(kGoldenProbes.size() + kAttnGoldenProbes.size());
     for (const char* point : kGoldenProbes) {
         keys.push_back({layer, point});
+    }
+    if (attn) {
+        for (const char* point : kAttnGoldenProbes) {
+            keys.push_back({layer, point});
+        }
     }
     GoldenRun run;
     for (const Schedule& schedule : schedules) {
@@ -163,15 +182,22 @@ const GoldenRun& golden_run(Blocks& b, const Golden& g, int layer, std::span<con
         for (const char* point : kGoldenOverrides) {
             driver.also_override(point);
         }
+        if (attn) {
+            driver.also_override(kAttnGoldenOverride);
+        }
         out.probes = collect(driver, schedule, keys);
         b.moe.on_route(nullptr);
+        const std::int64_t end = b.stack.position();
+        out.ring_first = std::max<std::int64_t>(0, end - kWindow);
+        out.ring = testing::read_state(b.stack, testing::State::window, layer, out.ring_first, end - out.ring_first);
     }
-    memo = Memo{
+    memo.push_back(Memo{
         .set = g.set(),
         .layer = layer,
         .schedules = std::vector<Schedule>(schedules.begin(), schedules.end()),
-        .run = std::move(run)};
-    return memo->run;
+        .attn = attn,
+        .run = std::move(run)});
+    return memo.back().run;
 }
 
 Timed::Timed(const char* what) : what_(what), start_(std::chrono::steady_clock::now()) {}
@@ -240,6 +266,9 @@ ReplayRun replay_run(Blocks& b) {
             snap.emplace_back("ffn shared_out", raw_bytes(buffers.get("shared_out")));
             for (const char* name : {"logits_rm", "argmax_out"}) {
                 snap.emplace_back(std::string("head ") + name, raw_bytes(buffers.get(name)));
+            }
+            for (const std::string& name : kAttentionBuffers) {
+                snap.emplace_back("attn " + name, raw_bytes(buffers.get(name)));
             }
             for (const int L : b.layers) {
                 const auto& [picks, weights] = routes.at(L);

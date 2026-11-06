@@ -364,7 +364,8 @@ void check_golden(Blocks& b, const Golden& g, int layer, std::span<const Schedul
     for (std::size_t si = 0; si < schedules.size(); ++si) {
         const Schedule& schedule = schedules[si];
         CAPTURE(si);
-        const auto& [probes, routes] = run.schedules[si];
+        const ProbeMap& probes = run.schedules[si].probes;
+        const GoldenRun::Routes& routes = run.schedules[si].routes;
 
         // MoeInput::rows: one route per planned step, with its valid rows.
         std::vector<std::pair<std::int64_t, int>> want_steps;

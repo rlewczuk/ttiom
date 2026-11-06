@@ -2,8 +2,11 @@
 
 #pragma once
 
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <ttnn/device.hpp>
@@ -33,7 +36,8 @@ std::unique_ptr<LayerStack> open(
     ttnn::MeshDevice&, const ModelDir&, const Config&, MoeHook&, EngramHook*, const OpenOptions&);
 Buffers& buffers(LayerStack&, int R);  // std::out_of_range for a shape the stack lacks
 const LayerTable& layer_table(const LayerStack&);
-KvState& kv_state(LayerStack&);  // session 0
+KvState& kv_state(LayerStack&);                                               // session 0
+const std::map<std::string, ttnn::Tensor, std::less<>>& shared(LayerStack&);  // StageEnv::shared
 const MemoryReport& memory_report(const LayerStack&);
 void set_point_sink(LayerStack&, PointSink*);  // null: no points
 const Weights& weights(const LayerStack&);

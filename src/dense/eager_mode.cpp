@@ -14,6 +14,7 @@
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
+#include "dense/stages/attention/indexer.hpp"
 #include "dense/testing.hpp"
 
 namespace ttiom::dense {
@@ -362,6 +363,10 @@ void write_state(LayerStack& stack, State state, int layer, std::int64_t first, 
         const auto reg = region(r, row, rows);
         ttnn::copy_to_device(queue, src + at, r.tensor, reg);
         at += reg.size;
+    }
+    if (state == State::index_key) {  // keep the indexer's TILE copy equal to the keys
+        const int source = layer_table(stack)[layer].kv_source;
+        attn::retile_index_keys(shared(stack), source, kv_state(stack).index_keys.at(source));
     }
     tt::tt_metal::distributed::Finish(queue);  // bf dies at return
 }

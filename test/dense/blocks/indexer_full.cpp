@@ -11,6 +11,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <fstream>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <string>
@@ -22,6 +24,7 @@
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/trace.hpp>
 
 #include "attn_golden.hpp"
 #include "block_checks.hpp"
@@ -32,6 +35,7 @@
 #include "dense/testing.hpp"
 #include "fixture.hpp"
 #include "indexer_golden.hpp"
+#include "ttiom/ops/tile_row_write.hpp"
 
 using namespace ttiom::test::dense;
 namespace attn = ttiom::dense::attn;
@@ -247,42 +251,74 @@ TEST_CASE("INDEXER full: indexer_score_dsa against fp64 at 131,104 keys") {
     CHECK(rel <= 1e-2);
 }
 
-// The allocation check on this stack, and the time of the four TILE refreshes a decode step makes (one per KV source,
-// its full-context keys), through the stage's own tile_index_keys.
-TEST_CASE("INDEXER full: no allocation, transient peak and the key tilize's time") {
+// The allocation check on this stack, and the time of keeping the four KV sources' TILE copies current per decode
+// step: one write_tile_rows each (R = 32, one row written at the source's last real row), eager and replayed from a
+// trace, with the full tilize of each copy (stage's tile_index_keys), which the row write replaced, as the reference.
+TEST_CASE("INDEXER full: no allocation, transient peak and the time of keeping the key copies current") {
     BlocksCase c;
     check_no_allocation(*c);
     ttnn::MeshDevice& device = c->stack.device();
+    auto& queue = device.mesh_command_queue(0);
     ttiom::dense::KvState& kv = testing::kv_state(c->stack);
     const ttnn::Tensor zero =
         attn::filled(device, 32, 128, bfloat16(0.0f), ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR);
-    std::vector<std::pair<const ttnn::Tensor*, ttnn::Tensor>> copies;
+    struct Copy {
+        const ttnn::Tensor* keys;
+        ttnn::Tensor tile, src, rows;
+    };
+    std::vector<Copy> copies;
     for (const auto& [source, keys] : kv.index_keys) {
-        const std::uint32_t rows = keys.logical_shape()[-2] + 32;
-        copies.emplace_back(
-            &keys,
-            ttnn::zeros(
-                ttnn::Shape({1, 1, rows, 128}),
+        const std::uint32_t rows = keys.logical_shape()[-2];
+        std::vector<std::uint32_t> ids(32, ttiom::ops::skip_row);
+        ids[0] = rows - 1;
+        copies.push_back(Copy{
+            .keys = &keys,
+            .tile = ttnn::zeros(
+                ttnn::Shape({1, 1, rows + 32, 128}),
                 ttnn::DataType::BFLOAT8_B,
                 ttnn::Layout::TILE,
                 std::ref(device),
-                tt::tt_metal::MemoryConfig{}));
+                tt::tt_metal::MemoryConfig{}),
+            .src = attn::filled(device, 32, 128, bfloat16(1.5f), ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR),
+            .rows = ttnn::Tensor::from_vector(
+                ids,
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({32}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::UINT32, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), {})),
+                &device)});
     }
-    const auto refresh_all = [&] {
-        for (auto& [keys, copy] : copies) {
-            attn::tile_index_keys(*keys, zero, copy);
+    constexpr int kRepeats = 100;
+    const auto mean_ms = [&](const std::function<void()>& step) {
+        step();  // compiles the programs
+        tt::tt_metal::distributed::Finish(queue);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (int i = 0; i < kRepeats; ++i) {
+            step();
+        }
+        tt::tt_metal::distributed::Finish(queue);
+        return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kRepeats;
+    };
+    const auto write_all = [&] {
+        for (const Copy& k : copies) {
+            ttiom::ops::write_tile_rows(k.src, k.rows, k.tile);
         }
     };
-    refresh_all();  // compiles the programs
-    tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
-    constexpr int kRepeats = 100;
-    const auto t0 = std::chrono::steady_clock::now();
-    for (int i = 0; i < kRepeats; ++i) {
-        refresh_all();
-    }
-    tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
-    const double ms =
-        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / kRepeats;
-    std::clog << "key tilize per decode step (" << copies.size() << " KV sources at 131,072 positions): " << ms
-              << " ms\n";
+    const double eager = mean_ms(write_all);
+    const auto trace = ttnn::operations::trace::begin_trace_capture(&device, ttnn::QueueId(0));
+    write_all();
+    ttnn::operations::trace::end_trace_capture(&device, trace, ttnn::QueueId(0));
+    const double replayed =
+        mean_ms([&] { ttnn::operations::trace::execute_trace(&device, trace, ttnn::QueueId(0), false); });
+    ttnn::operations::trace::release_trace(&device, trace);
+    const double tilize = mean_ms([&] {
+        for (const Copy& k : copies) {
+            attn::tile_index_keys(*k.keys, zero, k.tile);
+        }
+    });
+    double load = -1;
+    std::ifstream("/proc/loadavg") >> load;
+    std::clog << "key copies kept current per decode step (" << copies.size()
+              << " KV sources at 131,072 positions, write_tile_rows): " << eager << " ms eager, " << replayed
+              << " ms replayed; the full tilize they replace: " << tilize << " ms; 1-minute load " << load << "\n";
 }

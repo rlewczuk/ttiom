@@ -167,8 +167,8 @@ void Indexer::keys(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin) 
         const ttnn::Tensor k_rm = ttnn::untilize(k);
         k.deallocate();
         write_index_key_rows(env_.kv, layer, k_rm);
+        write_index_key_tile_rows(env_.kv, layer, k_rm, env_.shared.at(tile_name(layer)));
     }
-    refresh(layer);
 }
 
 void tile_index_keys(const ttnn::Tensor& keys, const ttnn::Tensor& zero_rows, const ttnn::Tensor& copy) {
@@ -178,12 +178,12 @@ void tile_index_keys(const ttnn::Tensor& keys, const ttnn::Tensor& zero_rows, co
     ttnn::typecast(t, ttnn::DataType::BFLOAT8_B, std::nullopt, copy);
 }
 
-void Indexer::refresh(int source) {
-    tile_index_keys(
-        env_.kv.state.index_keys.at(source),
-        env_.shared.at("attn.indexer.zero_keys"),
-        env_.shared.at(tile_name(source)));
-    stamp_[source] = env_.step;
+void retile_index_keys(
+    const std::map<std::string, ttnn::Tensor, std::less<>>& shared, int source, const ttnn::Tensor& keys) {
+    const auto copy = shared.find(tile_name(source));
+    if (copy != shared.end()) {
+        tile_index_keys(keys, shared.at("attn.indexer.zero_keys"), copy->second);
+    }
 }
 
 void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos, const ttnn::Tensor& sin) {
@@ -194,10 +194,6 @@ void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos
     const int ratio = info.compress_ratio;
     const auto R = static_cast<std::uint32_t>(env_.R);
     const std::uint32_t B = std::min<std::uint32_t>(R, kScoreBlockRows);
-    // Under PerLayer (or the identity fallback) the KV source did not run this step: its keys came another way.
-    if (const auto it = stamp_.find(source); it == stamp_.end() || it->second != env_.step) {
-        refresh(source);
-    }
     const ttnn::Tensor& k = env_.shared.at(tile_name(source));
     const std::uint32_t T = k.logical_shape()[2];
     const ttnn::Tensor& col_iota = env_.shared.at("attn.indexer.col_iota." + std::to_string(T));

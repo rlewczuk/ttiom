@@ -515,6 +515,10 @@ const LayerTable& layer_table(const LayerStack& stack) { return Access::runtime(
 
 KvState& kv_state(LayerStack& stack) { return Access::runtime(stack).kv.front(); }
 
+const std::map<std::string, ttnn::Tensor, std::less<>>& shared(LayerStack& stack) {
+    return Access::runtime(stack).shared;
+}
+
 const MemoryReport& memory_report(const LayerStack& stack) { return Access::runtime(stack).report; }
 
 void set_point_sink(LayerStack& stack, PointSink* sink) { Access::runtime(stack).sink = sink; }

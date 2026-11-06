@@ -45,3 +45,14 @@ target_link_libraries(test_ops_sinkhorn
 )
 
 ttiom_add_test(NAME dense_op_sinkhorn_device COMMAND test_ops_sinkhorn LABEL device TIMEOUT 450 NEEDS TTIOM_DATA_DIR)
+
+add_executable(test_ops_tile_row_write
+        test_tile_row_write.cpp
+)
+
+target_link_libraries(test_ops_tile_row_write
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_op_tile_row_write_device COMMAND test_ops_tile_row_write LABEL device TIMEOUT 450)

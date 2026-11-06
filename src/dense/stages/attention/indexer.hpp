@@ -2,9 +2,10 @@
 
 #pragma once
 
-#include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
+#include <string>
 
 #include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
 #include <ttnn/tensor/tensor.hpp>
@@ -24,8 +25,15 @@ inline constexpr int kScoreBlockRows = 256;
 
 // A KV source's index keys `keys` [1,1,C,128] bf16 ROW_MAJOR into `copy` [1,1,C+32,128] bfp8_b TILE, the scorer's k:
 // the 32 zero rows after them keep indexer_score_dsa's own causal mask off every real key; bfp8_b is exact on the
-// FP4-rounded keys (PRECISION findings § Q3). zero_rows: [1,1,32,128] bf16 ROW_MAJOR zeros.
+// FP4-rounded keys (PRECISION findings § Q3). zero_rows: [1,1,32,128] bf16 ROW_MAJOR zeros. The copy (env.shared
+// "attn.index_k_tile.<source>") always equals this of the source's index keys: Indexer::keys writes its rows into both
+// (write_tile_rows, OP-TILE-ROW-WRITE), and testing::write_state, the one other writer of index keys, retilizes it
+// here.
 void tile_index_keys(const ttnn::Tensor& keys, const ttnn::Tensor& zero_rows, const ttnn::Tensor& copy);
+
+// tile_index_keys of KV source `source`'s `keys` into its copy in `shared` (StageEnv::shared), when the stack has one.
+void retile_index_keys(
+    const std::map<std::string, ttnn::Tensor, std::less<>>& shared, int source, const ttnn::Tensor& keys);
 
 class Indexer {
 public:
@@ -35,7 +43,7 @@ public:
     explicit Indexer(StageEnv&);
 
     // Device, on CQ0, at a real KV source after Compressor::run: keys of the step's latents (attn.latent), rotated
-    // with the compressor's cos/sin, into the source's index keys, then their TILE copy.
+    // with the compressor's cos/sin, into the source's index keys and, row by row, their TILE copy.
     void keys(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin);
 
     // Device, on CQ0, at a real index source after its KV source's keys (or without them under PerLayer): q from
@@ -47,8 +55,6 @@ public:
     ttnn::Tensor& picks(int layer);
 
 private:
-    void refresh(int source);  // the source's TILE copy from its ROW_MAJOR index keys
-
     StageEnv& env_;
     ttnn::Tensor trans_;
     ttnn::ComputeKernelConfig lofi_, hifi4_;
@@ -58,7 +64,6 @@ private:
     ttnn::Tensor q_flat_, q_heads_, q8_, weights_, k_, k32_;
     RopeScratch q_rope_, k_rope_;
     std::optional<CandidateConsts> candidates_;  // at layer 20's T and this shape's block rows
-    std::map<int, std::uint64_t> stamp_;         // by KV source: the env.step its TILE copy was refreshed in
 };
 
 }  // namespace ttiom::dense::attn

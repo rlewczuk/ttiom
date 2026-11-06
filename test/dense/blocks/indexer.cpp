@@ -9,16 +9,56 @@
 #include <doctest/doctest.h>
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include <tt-metalium/bfloat16.hpp>
+#include <ttnn/operations/creation/creation.hpp>
+
 #include "attn_golden.hpp"
 #include "block_checks.hpp"
+#include "dense/kv_state.hpp"
+#include "dense/stages/attention/common.hpp"
+#include "dense/stages/attention/indexer.hpp"
+#include "dense/testing.hpp"
 #include "fixture.hpp"
 #include "indexer_golden.hpp"
 
 using namespace ttiom::test::dense;
+
+namespace {
+
+// Each KV source's TILE copy (kept current row by row) equals a fresh full tilize of its index keys, value for value.
+void check_tile_copies(ttiom::dense::LayerStack& stack) {
+    namespace attn = ttiom::dense::attn;
+    namespace testing = ttiom::dense::testing;
+    ttnn::MeshDevice& device = stack.device();
+    const auto& shared = testing::shared(stack);
+    const ttnn::Tensor zero =
+        attn::filled(device, 32, 128, bfloat16(0.0f), ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR);
+    int checked = 0;
+    for (const auto& [source, keys] : testing::kv_state(stack).index_keys) {
+        const auto copy = shared.find("attn.index_k_tile." + std::to_string(source));
+        if (copy == shared.end()) {
+            continue;
+        }
+        CAPTURE(source);
+        const ttnn::Tensor fresh = ttnn::zeros(
+            copy->second.logical_shape(),
+            ttnn::DataType::BFLOAT8_B,
+            ttnn::Layout::TILE,
+            std::ref(device),
+            tt::tt_metal::MemoryConfig{});
+        attn::tile_index_keys(keys, zero, fresh);
+        CHECK(copy->second.to_vector<float>() == fresh.to_vector<float>());
+        ++checked;
+    }
+    CHECK(checked > 0);
+}
+
+}  // namespace
 
 TEST_SUITE("indexer") {
     // Reads the layer-2 run ATTN's compressed-layer RoPE case paid for (attn_golden::shared_layer_run).
@@ -89,6 +129,7 @@ TEST_SUITE("indexer") {
         indexer_golden::check_topk(g, ref, 24, r, 24, false);
         indexer_golden::check_reuse(r, 2, 3);
         indexer_golden::check_reuse(r, 20, 21);
+        check_tile_copies(c->stack);
     }
 
     // No golden run reaches the filter (it acts beyond 16,384 compressed positions): synthetic scores at R = 32.

@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""scripts/lib/machine.sh's TTIOM_TMP_DIR and load1, sourced by bash in a clean environment with a scratch env file.
+"""scripts/lib/machine.sh's TTIOM_TMP_DIR, load1 and io_full60, sourced by bash in a clean env with a scratch env file.
 
 TMPDIR is the checkout's own directory, $TTIOM_TMP_DIR/<checkout dir name>, which scripts/clean-tmp removes.
-load1 is the 1-minute load scripts/quickcheck prints, read from TTIOM_LOADAVG (default /proc/loadavg)."""
+load1 is the 1-minute load scripts/quickcheck prints, read from TTIOM_LOADAVG (default /proc/loadavg).
+io_full60 is the I/O pressure it prints, the `full` line's avg60 of TTIOM_PRESSURE_IO (default /proc/pressure/io)."""
 
 import os
 import re
@@ -90,6 +91,40 @@ def test_load1_without_a_readable_load_prints_a_question_mark_and_succeeds(tmp_p
 
 def test_load1_reads_proc_loadavg_by_default(tmp_path):
     result = source(tmp_path, "", then="load1")
+    assert result.returncode == 0, result.stderr
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\n", result.stdout)
+
+
+# The real two-line format, `some` first, with a `full` avg60 that differs from `some`'s.
+PRESSURE_IO = """\
+some avg10=3.10 avg60=7.25 avg300=4.00 total=123456789
+full avg10=1.50 avg60=2.43 avg300=1.20 total=98765432
+"""
+
+
+def test_io_full60_prints_the_avg60_of_the_full_line_of_the_pressure_file(tmp_path):
+    pressure = tmp_path / "io"
+    pressure.write_text(PRESSURE_IO)
+    result = source(tmp_path, "", then="io_full60", extra_env={"TTIOM_PRESSURE_IO": str(pressure)})
+    assert (result.returncode, result.stdout, result.stderr) == (0, "2.43\n", "")
+
+
+@pytest.mark.parametrize(
+    "content",
+    [None, "", "\n", "full avg10=1.50 avg60=x avg300=1.20 total=1\n", PRESSURE_IO.splitlines(keepends=True)[0]],
+    ids=["missing", "empty", "blank", "not-a-number", "no-full-line"],
+)
+def test_io_full60_without_a_readable_pressure_prints_a_question_mark_and_succeeds(tmp_path, content):
+    pressure = tmp_path / "io"
+    if content is not None:
+        pressure.write_text(content)
+    result = source(tmp_path, "", then="io_full60", extra_env={"TTIOM_PRESSURE_IO": str(pressure)})
+    assert (result.returncode, result.stdout, result.stderr) == (0, "?\n", "")
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/pressure/io"), reason="kernel without PSI")
+def test_io_full60_reads_proc_pressure_io_by_default(tmp_path):
+    result = source(tmp_path, "", then="io_full60")
     assert result.returncode == 0, result.stderr
     assert re.fullmatch(r"[0-9]+\.[0-9]+\n", result.stdout)
 

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Sourced by scripts/quickcheck and scripts/fullcheck: finds the checkout, loads
-# the machine values and provides the build helpers and load1. Locks and resets are
+# the machine values and provides the build helpers, load1 and io_full60. Locks and resets are
 # scripts/device-run's.
 # Sets: top (this checkout), main (the main checkout).
 
@@ -69,4 +69,21 @@ load1() {
     { read -r l _ < "${TTIOM_LOADAVG:-/proc/loadavg}"; } 2>/dev/null
     [[ $l =~ ^[0-9]+(\.[0-9]+)?$ ]] || l='?'
     echo "$l"
+}
+
+# io_full60: the I/O pressure, the avg60 field of the `full` line of
+# ${TTIOM_PRESSURE_IO:-/proc/pressure/io} (the variable is a test hook): the percentage of
+# the last minute in which every non-idle task waited on I/O. "?" when it cannot be read
+# (no PSI in the kernel). Never fails.
+io_full60() {
+    local kind rest v=
+    {
+        while read -r kind rest; do
+            [ "$kind" = full ] || continue
+            [[ " $rest " =~ \ avg60=([^ ]*)\  ]] && v=${BASH_REMATCH[1]}
+            break
+        done < "${TTIOM_PRESSURE_IO:-/proc/pressure/io}"
+    } 2>/dev/null
+    [[ $v =~ ^[0-9]+(\.[0-9]+)?$ ]] || v='?'
+    echo "$v"
 }

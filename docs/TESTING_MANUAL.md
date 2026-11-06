@@ -6,7 +6,11 @@ Every Verification runs the Quickcheck, and parallel agents share the CPU and th
 
 The **default set** is what the Quickcheck runs: the ctest labels `host` and `device`, which include the pytest items not marked `long` or `model`. The fullcheck steps other than `full` run the same set under their tools. The unit of time is one test case (a doctest `TEST_CASE`, a pytest item, or a ctest entry that runs one script). The thresholds and budgets below are for a quiet machine, but a time over one counts at any load, except a label's budget (§ Too slow means fixed now, Under load).
 
-**Quiet machine:** a 1-minute load average (the first field of `/proc/loadavg`) under the machine's physical core count (`lscpu -p=Core,Socket | grep -v '^#' | sort -u | wc -l`; 16 on this machine). Every recorded time is given with its load.
+**Quiet machine:** both
+- a 1-minute load average (the first field of `/proc/loadavg`) under the machine's physical core count (`lscpu -p=Core,Socket | grep -v '^#' | sort -u | wc -l`; 16 on this machine), and
+- idle disks: an I/O pressure under 5, the `avg60` field of the `full` line of `/proc/pressure/io` (`grep full /proc/pressure/io`), read before the run. It is the percentage of the last minute in which every non-idle task waited on I/O. Measured 2026-11-05/06 (`002-ENGINE/QUIET-NEEDS-IDLE-DISK` plan): it stayed ≤ 3.3 with idle disks at any CPU load, even right after a Quickcheck's own I/O, and was ≥ 5.1 whenever another job read or wrote a test disk (36–63 under a bulk copy). The figure is machine-wide, so a job on any disk makes the machine not quiet; `iostat -dx` names the disk.
+
+Every recorded time is given with its load and I/O pressure.
 
 | Time per test case | Rule |
 |---|---|
@@ -47,7 +51,7 @@ set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long pyth
 - One entry's cases again, doctest: `build/test/<dir>/test_<area> --duration=true` with the entry's filter (`ctest --test-dir build -N -V -R '^<name>$'` shows it), under `scripts/device-run --device --timeout 450 --` when it opens the device.
 - pytest items again: `set -a; . .cswd/machine.env; set +a; OMP_NUM_THREADS=4 uv run --project python pytest -m "not device and not model and not long" --durations=0 --durations-min=1` (`pytest_host` caps torch at 4 threads); the `device` items under `scripts/device-run --device --timeout 900 --`.
 - `pytest_host` and `pytest_long` run under `eatmydata` when it is installed (its `fsync`/`fdatasync` are no-ops), and `pytest_host` has its temp dir on tmpfs (§ Test temp files), so that a big job on the temp disk does not make the convert tests' syncs and O_DIRECT reads, rather than the tests, slow. To match a `pytest_host` run by hand: `TTIOM_TMP_FAST=1 eatmydata uv run …` above; a `pytest_long` one: `eatmydata uv run …`.
-- Give every time you record with its 1-minute load. The Quickcheck writes it at its start as the first line of `build/quickcheck.log`, and ends its slow-case heading, its PASS line and its FAIL lines that show the phase times with `load <start> at start, <now> now` (`?` when `/proc/loadavg` cannot be read).
+- Give every time you record with its 1-minute load and I/O pressure. The Quickcheck writes both at its start as the first line of `build/quickcheck.log` (`start: load <load>, io full avg60 <io>`), and ends its slow-case heading, its PASS line and its FAIL lines that show the phase times with `load <start> at start, <now> now; io full avg60 <start> at start, <now> now` (`?` when `/proc/loadavg` or `/proc/pressure/io` cannot be read). The start readings judge whether the machine was quiet; the end I/O pressure includes the run's own I/O (up to ~3.3 after a Quickcheck).
 
 ### Too slow means fixed now
 
@@ -56,11 +60,11 @@ A test is too slow when it is over 10 s in the default set without a recorded re
 - in the current Issue when the test is in its scope;
 - otherwise captured as `.csw/docs/workflows/capture-issue.md` § Failing tests says, with the key `test:slow:<ctest name>[/<case>]` (the case exactly as `build/quickcheck-times.tsv` names it: a doctest case by its name, a pytest item by its full node ID, e.g. `test:slow:pytest_host/python/tests/convert/test_build.py::test_x`), or `test:slow:label:<label>` for a label over its budget, Priority `F0` when it breaks the Quickcheck limit, a TIMEOUT or the device-hold limit, else `F1`. The captured Issue makes the test faster, or opt-in with a fast default test of its crucial aspects (above).
 
-**Under load.** A time over a threshold counts at any load. A test over its threshold while the machine is not quiet is still made faster when that keeps its coverage (the paths, properties and boundaries it checks); "it would pass on a quiet machine" is not a reason to leave it. The same holds for an entry and the Quickcheck limit. A label is over its budget only on a quiet machine: under load, its entries and cases and the Quickcheck limit hold it.
+**Under load.** A time over a threshold counts at any load. A test over its threshold while the machine is not quiet (a high load or a busy disk) is still made faster when that keeps its coverage (the paths, properties and boundaries it checks); "it would pass on a quiet machine" is not a reason to leave it. The same holds for an entry and the Quickcheck limit. A label is over its budget only on a quiet machine: under load, its entries and cases and the Quickcheck limit hold it.
 
-- The finder fixes or captures it as above, giving the time with its load. It does not re-time it before the capture.
-- The captured Issue times it on a quiet machine first. It waits up to 60 minutes for one, touching the Claim; otherwise it uses its lowest-load runs and gives their load.
-- It may end with that measurement alone only when that time is within the threshold and no faster version keeps the coverage. It then leaves a one-line reason at the test's registration or in the test, with both times and the Issue, e.g. `# ~6 s quiet, up to ~11 s at load ~29; no faster version keeps its coverage (002-ENGINE/<Issue>)`. That is a recorded reason, so a later time over the threshold while the machine is not quiet does not capture the case again; one on a quiet machine does.
+- The finder fixes or captures it as above, giving the time with its load and I/O pressure. It does not re-time it before the capture.
+- The captured Issue times it on a quiet machine first. It waits up to 60 minutes for one, touching the Claim; otherwise it uses its quietest runs and gives their load and I/O pressure.
+- It may end with that measurement alone only when that time is within the threshold and no faster version keeps the coverage. It then leaves a one-line reason at the test's registration or in the test, with both times and the Issue, e.g. `# ~6 s quiet, up to ~11 s at load ~29 or io full avg60 ~40; no faster version keeps its coverage (002-ENGINE/<Issue>)`. That is a recorded reason, so a later time over the threshold while the machine is not quiet does not capture the case again; one on a quiet machine does.
 - A case already in the scope of an open `test:slow:` Issue (under its key, or a test that Issue's Spec changes, e.g. a file it makes `long`) is named in the report, not captured again.
 
 Planners budget the test time a change adds (`plan.md` § Verification), verifiers report the tests over these thresholds (from `build/quickcheck-times.tsv` and the per-entry logs), and reviewers raise them as findings (`docs/REVIEW.md` § Tests).

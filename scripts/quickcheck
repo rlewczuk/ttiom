@@ -15,10 +15,11 @@
 #
 # Exit: 0 pass, 1 tests failed (or none matched), 2 configure/build failed,
 # 3 style, 64 usage or environment, 70 device reset failed, 75 device lock busy,
-# 124 timeout. Full log: <build>/quickcheck.log, which starts with the 1-minute load.
-# The 1-minute load at the start and at that moment ("load X at start, Y now", "?" when
-# /proc/loadavg cannot be read) ends the slow-case heading, the PASS line and the FAIL
-# lines that show the phase times. Per-case times (each doctest case and
+# 124 timeout. Full log: <build>/quickcheck.log, which starts with the 1-minute load and
+# the I/O pressure (/proc/pressure/io `full avg60`). Both at the start and at that moment
+# ("load X at start, Y now; io full avg60 A at start, B now", "?" when they cannot be
+# read) end the slow-case heading, the PASS line and the FAIL lines that show the phase
+# times. Per-case times (each doctest case and
 # pytest item, "<seconds>\t<ctest name>\t<case>"): <build>/quickcheck-times.tsv; on a
 # pass, the cases over 10 s are listed before the summary line. Disk writes, the same way
 # ("<bytes>\t<ctest name>\t<case>", case "-" for a whole ctest entry, "... (tmpfs)",
@@ -48,11 +49,11 @@ export TT_METAL_LOGS_PATH=${TT_METAL_LOGS_PATH:-$build}
 
 log=$build/quickcheck.log times=$build/quickcheck-times.tsv writes=$build/quickcheck-writes.tsv
 : > "$log"
-# Before the style check and the build: the machine's load before the run adds its own.
-# A plain echo: log_step's %q would write "?" as "\?".
-load0=$(load1)
-echo "== $(date +%T) start: load $load0" >> "$log"
-loads() { echo "load $load0 at start, $(load1) now"; }
+# Before the style check and the build: the machine's load and I/O pressure before the run
+# adds its own. A plain echo: log_step's %q would write "?" as "\?".
+load0=$(load1) io0=$(io_full60)
+echo "== $(date +%T) start: load $load0, io full avg60 $io0" >> "$log"
+loads() { echo "load $load0 at start, $(load1) now; io full avg60 $io0 at start, $(io_full60) now"; }
 rm -f "$build"/quickcheck-{host,device}.log "$times" "$writes"
 # The tests append their per-case times and writes here (test/support/test_times.hpp,
 # python/tests/conftest.py; the entry lines of writes: cmake/ttiom-test-guard.sh).

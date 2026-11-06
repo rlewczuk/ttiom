@@ -43,9 +43,9 @@ Their severities map to ours: MUST-FIX → `high` (`critical` for silent corrupt
 
 ## Tests
 
-The rules are `docs/TESTING_MANUAL.md` § Test duration and § Test disk writes; take the times from the Verification Report, or from the Quickcheck's per-case times and per-entry logs (§ Measuring there: `build/quickcheck-times.tsv`, `build/quickcheck-{host,device}.log`). Times come with their load, and a time over a threshold counts at any load (§ Too slow means fixed now there).
+The rules are `docs/TESTING_MANUAL.md` § Test duration and § Test disk writes; take the times from the Verification Report, or from the Quickcheck's per-case times and per-entry logs (§ Measuring there: `build/quickcheck-times.tsv`, `build/quickcheck-{host,device}.log`). Times come with their load and I/O pressure, and a time over a threshold counts at any load (§ Too slow means fixed now there).
 
-- A default-enabled test case over 10 s without a recorded reason, or with one that does not show why it cannot be faster and why every Quickcheck needs it; a ctest entry or a label (on a quiet machine) that the change puts over its budget, or, while it is already over, one to which the change adds a case over 10 s or more than ~10 s in all (the time already over belongs to its captured `test:slow:` Issue): `medium`.
+- A default-enabled test case over 10 s without a recorded reason, or with one that does not show why it cannot be faster and why every Quickcheck needs it; a ctest entry or a label (on a quiet machine: load and disk, `docs/TESTING_MANUAL.md` § Test duration) that the change puts over its budget, or, while it is already over, one to which the change adds a case over 10 s or more than ~10 s in all (the time already over belongs to its captured `test:slow:` Issue): `medium`.
 - A change that pushes the Quickcheck over 7.5 minutes or a device job over 22.5 minutes, or adds a test over 22.5 minutes that is not opt-in: `high`.
 - Engine behaviour checked only by a Python test, with no C++ test: `medium`.
 - A test made opt-in without a fast default test of its crucial aspects, or a fixed regression without its own regression test: `medium`.

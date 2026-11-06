@@ -19,9 +19,9 @@
 # reaped (docs/TESTING_MANUAL.md § Test disk writes). A test with --lock device also gets
 # "<bytes>\tTEST\t(tt-metal cache)": the sizes of the files under tt-metal's kernel cache
 # ($TT_METAL_CACHE/tt-metal-cache, else ~/.cache/tt-metal-cache) that changed while it ran
-# (tt-metal rewrites its kernels at every device open), found in the directories the run can
-# have touched (tt_metal_rewritten below), an estimate, since another process may write there too
-# and a key rewritten without a device open is missed; CMD gets that directory as
+# (tt-metal's kernel compiles and relinks), found in the directories whose mtime moved
+# (tt_metal_rewritten below), an estimate, since another process may write there too
+# and a file rewritten in place is missed; CMD gets that directory as
 # TTIOM_TEST_TT_METAL_CACHE, for its per-case lines. The exit status passes through,
 # a signal that killed CMD kills the guard too, and TERM and INT are passed on to CMD.
 #
@@ -155,43 +155,19 @@ written() {
         [ "$field" != write_bytes: ] || { echo "$value"; return; }
     done < /proc/$$/io
 }
-# The sizes of the files under tt-metal's cache $1 newer than the stamp file $2. Not a walk of the whole cache
-# (~150,000 files, ~0.2 s), nor of a whole build key (~20,000 files, ~0.05 s): only what the window can have touched,
-# ~0.02 s. A top directory whose own mtime moved (a new key, a new pch/<hash>) is walked in full. A key whose
-# kernels/cq_*/<hash>/ directories' mtime moved was opened (every device open recompiles tt-metal's dispatch kernels);
-# in it, tt-metal recreates the generated headers of each kernel it compiles in kernels/<kernel>/<hash>/ and rewrites
-# its big files in place, which moves no other directory's mtime, so only those <hash> directories whose mtime moved
-# are walked, and the key's other directories (firmware/) in full. A key rewritten with no device open in the window
-# is missed (docs/TESTING_MANUAL.md § Test disk writes).
+# The sizes of the files under tt-metal's cache $1 newer than the stamp file $2, in its top directory or in a directory
+# whose own mtime moved. tt-metal writes the cache only when it compiles or relinks, and renames each output into place
+# (a new <key>/kernels/<kernel>/<hash>/, or .o, .elf and .xip.elf renamed into <hash>/<risc>/, a changed generated
+# header into <hash>/), so every file it writes is in such a directory; a warm open writes nothing. A file rewritten in
+# place in a directory that got no new entry is missed (docs/TESTING_MANUAL.md § Test disk writes). Not a walk of every
+# file (~150,000, ~0.2 s): the directories only (~23,000, ~0.02 s), then the files of those that moved.
 tt_metal_rewritten() {
-    local cache=$1 since=$2 dir top cq=() walk=() kernels=()
-    local -A tops=() keys=()
-    shopt -s nullglob
-    cq=("$cache"/*/kernels/cq_*/)
+    local cache=$1 since=$2 dir moved=()
     while IFS= read -r -d '' dir; do
-        tops[$dir]=1
-        walk+=("$dir")
-    done < <(find "$cache" -mindepth 1 -maxdepth 1 -type d -newer "$since" -print0 2>/dev/null)
-    while IFS= read -r -d '' dir; do
-        dir=${dir#"$cache"/}
-        top=$cache/${dir%%/*}
-        [ -n "${tops[$top]:-}" ] || keys[$top]=1
-    done < <([ ${#cq[@]} -eq 0 ] || find "${cq[@]}" -mindepth 1 -maxdepth 1 -type d -newer "$since" -print0 2>/dev/null)
-    for top in "${!keys[@]}"; do
-        for dir in "$top"/*; do
-            [ "$dir" = "$top/kernels" ] || walk+=("$dir")
-        done
-        kernels+=("$top/kernels")
-    done
-    shopt -u nullglob
-    while IFS= read -r -d '' dir; do
-        walk+=("$dir")
-    done < <([ ${#kernels[@]} -eq 0 ] ||
-        find "${kernels[@]}" -mindepth 2 -maxdepth 2 -type d -newer "$since" -print0 2>/dev/null)
-    {
-        find "$cache" -maxdepth 1 -type f -newer "$since" -printf '%s\n' 2>/dev/null
-        [ ${#walk[@]} -eq 0 ] || find "${walk[@]}" -type f -newer "$since" -printf '%s\n' 2>/dev/null
-    } | awk '{ s += $1 } END { printf "%d", s }'
+        moved+=("$dir")
+    done < <(find "$cache"/ -mindepth 1 -type d -newer "$since" -print0 2>/dev/null)
+    find "$cache"/ "${moved[@]}" -mindepth 1 -maxdepth 1 -type f -newer "$since" -printf '%s\n' 2>/dev/null |
+        awk '{ s += $1 } END { printf "%d", s }'
 }
 tt_metal_cache= tt_metal_since=
 if [ -n "${TTIOM_TEST_WRITES:-}" ] && [[ " ${locks[*]} " == *" device "* ]]; then

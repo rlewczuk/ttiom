@@ -181,7 +181,7 @@ def test_with_ttiom_test_writes_the_guard_appends_the_bytes_its_command_wrote_as
 def test_a_device_entry_also_gets_a_tt_metal_cache_line_with_the_files_its_run_rewrote_there(
     disk_tmp_path, lock, where
 ):
-    # tt-metal rewrites its kernel cache at every device open: counted apart, outside the temp directory
+    # tt-metal's writes into its kernel cache (its compiles and relinks) are counted apart, outside the temp directory
     # (docs/TESTING_MANUAL.md § Test disk writes). Its cache is $TT_METAL_CACHE/tt-metal-cache, else
     # ~/.cache/tt-metal-cache (tt-metal's rtoptions.cpp and jit_build/build.cpp); the rest of $TT_METAL_CACHE is not it.
     writes, root = disk_tmp_path / "writes.tsv", disk_tmp_path / "root"
@@ -220,45 +220,50 @@ def test_a_device_entry_also_gets_a_tt_metal_cache_line_with_the_files_its_run_r
         assert named.read_text() == "none"
 
 
-@pytest.mark.parametrize("change", ["open in an old key", "new key"])
-def test_a_device_entrys_tt_metal_cache_line_finds_in_place_rewrites_in_an_opened_key_and_files_in_a_new_one(
+@pytest.mark.parametrize("change", ["relink in an old key", "new hash in an old key", "warm open", "new key"])
+def test_a_device_entrys_tt_metal_cache_line_counts_the_files_put_into_any_directory_and_nothing_for_a_warm_open(
     disk_tmp_path, change
 ):
-    # The guard walks only what the run can have touched: a new top directory in full; in a key whose dispatch kernels
-    # (kernels/cq_*/<hash>/) got new files, as at every device open, the kernels/<kernel>/<hash>/ directories that got
-    # new generated headers (the kernels compiled), whose big files are rewritten in place without moving their own
-    # directories' mtimes, and the key's other directories (firmware/). A kernel not compiled and an untouched key are
-    # not walked.
+    # tt-metal writes its kernel cache only by compiling and relinking, each output renamed into place (a new <hash>, or
+    # .o, .elf and .xip.elf renamed into <hash>/<risc>/), so each file it writes is in a directory whose mtime moved; a
+    # warm open writes nothing. The guard counts the changed files of those directories only, in any key, with no
+    # device-open signal (kernels/cq_*/ is not special). A file rewritten in place in a directory that got no new entry
+    # is not counted.
     unit = 64 << 10  # KiB-sized files keep the case well under the 8 MiB per-test write limit
     writes, cache = disk_tmp_path / "writes.tsv", disk_tmp_path / "root" / "tt-metal-cache"
     key = cache / "K"
-    elf = key / "kernels" / "cq_prefetch" / "h" / "brisc" / "x.xip.elf"
-    compiled = key / "kernels" / "eltwise" / "h2" / "trisc0" / "e.elf"
-    firmware = key / "firmware" / "f" / "brisc.elf"
-    not_compiled = key / "kernels" / "matmul" / "h3" / "m.elf"
-    untouched = cache / "U" / "kernels" / "u.elf"
-    files = (elf, compiled, firmware, not_compiled, untouched)
+    relinked = key / "kernels" / "eltwise" / "h" / "trisc0" / "e.elf"
+    dispatch = key / "kernels" / "cq_prefetch" / "h" / "brisc" / "x.elf"
+    firmware = key / "firmware" / "brisc" / "brisc.elf"
+    untouched = cache / "U" / "kernels" / "u" / "h" / "brisc" / "u.elf"
+    files = (relinked, dispatch, firmware, untouched)
     for path in files:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"x" * unit)
     hour_ago = time.time() - 3600
     for path in {p for f in files for p in (f, *f.parents) if cache in p.parents}:
         os.utime(path, (hour_ago, hour_ago))
-    if change == "open in an old key":
-        # New 0-byte headers in the compiled kernels' <hash> directories; their elfs and the firmware truncated and
-        # written (same inodes). The kernel not compiled has a file of the window, as a stray writer would leave it.
+    # A stray in-place write in a directory with no new entry, as the unfixed tt-metal rewrote <elf>.xip.elf.
+    stray = f"head -c {unit} /dev/zero > {dispatch}; "
+    if change == "relink in an old key":
         command = (
-            f": > {elf.parent.parent}/kernel_includes.hpp; head -c {2 * unit} /dev/zero > {elf}; "
-            f": > {compiled.parent.parent}/chlkc_descriptors.h; head -c {unit} /dev/zero > {compiled}; "
-            f"head -c {unit // 2} /dev/zero > {firmware}; head -c {unit} /dev/zero > {not_compiled}"
+            f"head -c {2 * unit} /dev/zero > {relinked}.tmp; mv {relinked}.tmp {relinked}; "
+            f"head -c {unit} /dev/zero > {relinked}.xip.elf.tmp; mv {relinked}.xip.elf.tmp {relinked}.xip.elf"
         )
-        expected = 2 * unit + unit + unit // 2
+        expected = 3 * unit
+    elif change == "new hash in an old key":
+        fresh = relinked.parent.parent.parent / "h2" / "trisc0"
+        command = f"mkdir -p {fresh}; head -c {2 * unit} /dev/zero > {fresh}/e.elf; : > {fresh.parent}/chlkc.h"
+        expected = 2 * unit
+    elif change == "warm open":
+        command = "true"
+        expected = 0
     else:
         command = f"mkdir -p {cache}/N/kernels; head -c {2 * unit} /dev/zero > {cache}/N/kernels/n.elf"
         expected = 2 * unit
     env = clean_env(TTIOM_TEST_WRITES=str(writes), TTIOM_LOCKS_HELD="device", TT_METAL_CACHE=str(cache.parent))
     result = subprocess.run(
-        [GUARD, "--name", "t", "--timeout", "10", "--lock", "device", "--", "sh", "-c", command],
+        [GUARD, "--name", "t", "--timeout", "10", "--lock", "device", "--", "sh", "-c", stray + command],
         env=env,
         capture_output=True,
         text=True,
@@ -703,14 +708,16 @@ TEST_CASE("writes 2 MiB to a file it removes") {
 
 TEST_CASE("writes nothing") {}
 
-// Like a device open: a dispatch kernel's header created anew, its big file rewritten in place.
+// Like tt-metal's relink of a kernel: its .elf written to a temp file renamed into <hash>/<risc>/.
+static void relink(const std::filesystem::path& elf, std::size_t size) {
+    std::filesystem::create_directories(elf.parent_path());
+    write(elf.string() + ".tmp", size);
+    std::filesystem::rename(elf.string() + ".tmp", elf);
+}
+
 TEST_CASE("writes 2 MiB into a kernel cache under TMPDIR and 1 MiB elsewhere") {
     const std::filesystem::path tmp = std::filesystem::temp_directory_path();
-    const std::filesystem::path dispatch = tmp / "tt-metal-cache" / "1234" / "kernels" / "cq_prefetch" / "1";
-    std::filesystem::create_directories(dispatch / "brisc");
-    std::filesystem::remove(dispatch / "kernel_includes.hpp");
-    write(dispatch / "kernel_includes.hpp", 0);
-    write(dispatch / "brisc" / "k.elf", 2 << 20);
+    relink(tmp / "tt-metal-cache" / "1234" / "kernels" / "cq_prefetch" / "1" / "brisc" / "k.elf", 2 << 20);
     write(tmp / "elsewhere.bin", 1 << 20);
     std::filesystem::remove(tmp / "elsewhere.bin");
     // A later case starts in a later tick of the coarse clock file times come from (its share counts a file of its
@@ -720,14 +727,12 @@ TEST_CASE("writes 2 MiB into a kernel cache under TMPDIR and 1 MiB elsewhere") {
 
 // The cases whose names start with "[" run only where a test names them: the writes entry leaves them out.
 
-// Like a kernel compiled into the opened device's key with no new device open.
-TEST_CASE("[again] compiles another kernel into the cache writer's key, with no dispatch kernel recompiled") {
-    const std::filesystem::path compiled =
-        std::filesystem::temp_directory_path() / "tt-metal-cache" / "1234" / "kernels" / "eltwise" / "2";
-    std::filesystem::create_directories(compiled);
-    std::filesystem::remove(compiled / "chlkc_descriptors.h");
-    write(compiled / "chlkc_descriptors.h", 0);
-    write(compiled / "e.elf", 2 << 20);
+// Like a kernel relinked in an existing <hash>/<risc>/ of an old key (an included header changed), with no dispatch
+// kernel recompiled.
+TEST_CASE("[relink] relinks a kernel in an old key") {
+    relink(std::filesystem::temp_directory_path() / "tt-metal-cache" / "K" / "kernels" / "eltwise" / "h" / "trisc0" /
+               "e.elf",
+           2 << 20);
 }
 
 TEST_CASE("[child] runs the cache writer in two child processes, one after the other") {
@@ -918,36 +923,33 @@ def test_in_a_device_entry_a_case_line_leaves_out_what_it_rewrote_in_tt_metals_c
     assert MiB <= int(own) < MiB + 64 * 1024
 
 
-def test_a_later_case_of_the_same_process_finds_a_rewrite_in_a_key_an_earlier_case_rewrote(cxx, disk_tmp_path):
-    # The process remembers the tops where its cases found rewrites: a later case may compile into the opened
-    # device's key with no new open, so no dispatch kernel's directory moves.
-    writes, cache = disk_tmp_path / "writes.tsv", disk_tmp_path / "tt-metal-cache"
-    cache.mkdir()
-    result = subprocess.run(
-        [cxx.build / "test_writes", "--test-case=*kernel cache*,[again]*"],
-        env=clean_env(
-            TTIOM_TEST_WRITES=str(writes),
-            TTIOM_TEST_NAME="dev",
-            TTIOM_TEST_TT_METAL_CACHE=str(cache),
-            TMPDIR=str(disk_tmp_path),
-        ),
-        capture_output=True,
-        text=True,
-        timeout=90,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    *_, (own, _, own_case), (rewritten, _, cache_case) = rows(writes)
-    case = "[again] compiles another kernel into the cache writer's key, with no dispatch kernel recompiled"
+def test_a_case_finds_a_kernel_relinked_in_an_old_key_and_nothing_in_an_untouched_one(cxx, disk_tmp_path):
+    # tt-metal opens the device with no write to its cache when warm, so no directory says which keys a case used:
+    # every directory that got a new entry is looked into, and an untouched key adds nothing (its file rewritten in
+    # place, as no tt-metal writer now does, is not seen).
+    cache = disk_tmp_path / "tt-metal-cache"
+    old = [
+        cache / "K" / "kernels" / "eltwise" / "h" / "trisc0" / "e.elf",
+        cache / "U" / "kernels" / "u" / "h" / "u.elf",
+    ]
+    for path in old:
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"x" * MiB)
+    hour_ago = time.time() - 3600
+    for path in {p for f in old for p in (f, *f.parents) if cache in p.parents}:
+        os.utime(path, (hour_ago, hour_ago))
+    case = "[relink] relinks a kernel in an old key"
+    [(own, own_case), (rewritten, cache_case)] = run_writes(cxx, disk_tmp_path, "[relink]*")
     assert (own_case, cache_case) == (case, f"{case} (tt-metal cache)")
-    assert int(rewritten) == 2 * MiB
-    assert int(own) < 64 * 1024
+    assert rewritten == 2 * MiB
+    assert own < 64 * 1024
 
 
 def test_a_case_whose_children_rewrite_the_same_files_in_tt_metals_cache_leaves_out_all_their_rewrites(
     cxx, disk_tmp_path
 ):
     # Each child rewrites the same 2 MiB file: write_bytes counts both, the files' sizes once, so the case takes the
-    # larger of its walk and its children's own "(tt-metal cache)" lines (device_cache_repeat's two device opens).
+    # larger of its walk and its children's own "(tt-metal cache)" lines (two processes relinking one kernel).
     writes, cache = disk_tmp_path / "writes.tsv", disk_tmp_path / "tt-metal-cache"
     cache.mkdir()
     result = subprocess.run(

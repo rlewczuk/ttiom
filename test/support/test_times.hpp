@@ -8,9 +8,9 @@
 // case appends "<bytes>\t<ctest name>\t<case>", the write_bytes of this process (its
 // threads and the children it reaped) from the case's start to its end. In a device entry,
 // where the guard names tt-metal's kernel cache in TTIOM_TEST_TT_METAL_CACHE, a case that wrote
-// over 1 MiB has the sizes of the files changed there during it (in the top directories it
-// touched, tt_metal_rewritten()) left out of its line, and written on a line
-// "<case> (tt-metal cache)": tt-metal rewrites them at every device open, outside the temp
+// over 1 MiB has the sizes of the files changed there during it (in the directories whose
+// mtime moved, tt_metal_rewritten()) left out of its line, and written on a line
+// "<case> (tt-metal cache)": tt-metal writes them when it compiles or relinks, outside the temp
 // directory, and its budget is not the case thresholds'. Child processes that rewrite the
 // same files count once in the sizes but each time in write_bytes, so the case takes the
 // larger of those sizes and its children's own such lines. Such a case also has what the
@@ -35,7 +35,6 @@
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
-#include <set>
 #include <string>
 
 namespace ttiom::test {
@@ -130,68 +129,29 @@ private:
     }
 
     // The sizes of the files under tt_metal_cache_ changed since the case started, after doctest has timed the case,
-    // with those of the compilers' outputs among them added to compiler_outputs_.
-    // Not a walk of the whole cache (~150,000 files, ~0.2 s), nor of a whole build key (~20,000 files, ~0.05 s): the
-    // guard's rule (cmake/ttiom-test-guard.sh, tt_metal_rewritten), ~0.02 s. A top directory whose own mtime moved
-    // (a new key, a new pch/<hash>) in full; in a key whose kernels/cq_*/<hash>/ directories' mtime moved (a device
-    // open), or one where an earlier case of this process found changes (a later case may compile into the opened
-    // device's key with no new open), the kernels/<kernel>/<hash>/ directories whose mtime moved (tt-metal recreates
-    // the generated headers of each kernel it compiles there, and rewrites its big files in place) and the key's other
-    // directories in full. Any other rewrite shows as the case's own bytes.
-    std::int64_t tt_metal_rewritten() {
+    // with those of the compilers' outputs among them added to compiler_outputs_: the guard's rule
+    // (cmake/ttiom-test-guard.sh, tt_metal_rewritten), the files of the cache's top directory and of each directory
+    // whose own mtime moved (tt-metal renames every output into place, and writes nothing on a warm open). Only the
+    // directories are stat'ed (~23,000, ~0.02 s), not every file (~150,000). Any other rewrite shows as the case's own
+    // bytes.
+    std::int64_t tt_metal_rewritten() { return walk(AT_FDCWD, tt_metal_cache_.c_str(), true, true); }
+
+    // The sizes of the changed regular files of at/dir if count, and of each directory below it whose mtime moved.
+    std::int64_t walk(int at, const char* dir, bool count, bool follow = false) {
         std::int64_t bytes = 0;
-        entries(AT_FDCWD, tt_metal_cache_.c_str(), true, [&](int cache, const char* name, const struct stat& st) {
-            if (S_ISREG(st.st_mode)) {
+        entries(at, dir, follow, [&](int fd, const char* name, unsigned char type) {
+            if (type != DT_DIR && type != DT_UNKNOWN && !(count && type == DT_REG)) {
+                return;
+            }
+            struct stat st{};
+            if (::fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                return;
+            }
+            if (S_ISDIR(st.st_mode)) {
+                bytes += walk(fd, name, changed(st));
+            } else if (S_ISREG(st.st_mode) && count) {
                 bytes += size(name, st);
-            } else if (S_ISDIR(st.st_mode)) {
-                std::int64_t in_top = 0;
-                if (changed(st)) {
-                    in_top = walk(cache, name);
-                } else if (tt_metal_tops_.count(name) != 0 || dispatch_recompiled(cache, name)) {
-                    entries(cache, name, false, [&](int top, const char* child, const struct stat& child_st) {
-                        if (std::strcmp(child, "kernels") != 0) {
-                            in_top += S_ISDIR(child_st.st_mode)   ? walk(top, child)
-                                      : S_ISREG(child_st.st_mode) ? size(child, child_st)
-                                                                  : 0;
-                            return;
-                        }
-                        entries(top, child, false, [&](int kernels, const char* kernel, const struct stat&) {
-                            entries(kernels, kernel, false, [&](int hashes, const char* hash, const struct stat& h) {
-                                if (S_ISDIR(h.st_mode) && changed(h)) {
-                                    in_top += walk(hashes, hash);
-                                }
-                            });
-                        });
-                    });
-                }
-                if (in_top > 0) {
-                    tt_metal_tops_.insert(name);
-                }
-                bytes += in_top;
             }
-        });
-        return bytes;
-    }
-
-    // Whether a kernels/cq_*/<hash>/ directory of the key at/top has changed: a device open recompiled it.
-    bool dispatch_recompiled(int at, const char* top) const {
-        bool found = false;
-        const std::string kernels = std::string(top) + "/kernels";
-        entries(at, kernels.c_str(), false, [&](int dir, const char* kernel, const struct stat& st) {
-            if (!found && S_ISDIR(st.st_mode) && std::strncmp(kernel, "cq_", 3) == 0) {
-                entries(dir, kernel, false, [&](int, const char*, const struct stat& hash) {
-                    found = found || (S_ISDIR(hash.st_mode) && changed(hash));
-                });
-            }
-        });
-        return found;
-    }
-
-    // The sizes of the regular files under at/dir changed since the case started.
-    std::int64_t walk(int at, const char* dir) {
-        std::int64_t bytes = 0;
-        entries(at, dir, false, [&](int fd, const char* name, const struct stat& st) {
-            bytes += S_ISDIR(st.st_mode) ? walk(fd, name) : S_ISREG(st.st_mode) ? size(name, st) : 0;
         });
         return bytes;
     }
@@ -219,7 +179,7 @@ private:
                (st.st_mtim.tv_sec == started_.tv_sec && st.st_mtim.tv_nsec >= started_.tv_nsec);
     }
 
-    // Calls f(fd of dir, name, lstat) for each entry of the directory at/dir but . and ..; a symlink as dir only if
+    // Calls f(fd of dir, name, d_type) for each entry of the directory at/dir but . and ..; a symlink as dir only if
     // follow.
     template <class F>
     static void entries(int at, const char* dir, bool follow, F&& f) {
@@ -233,12 +193,8 @@ private:
             return;
         }
         while (const dirent* entry = ::readdir(stream)) {
-            if (std::strcmp(entry->d_name, ".") == 0 || std::strcmp(entry->d_name, "..") == 0) {
-                continue;
-            }
-            struct stat st{};
-            if (::fstatat(fd, entry->d_name, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-                f(fd, entry->d_name, st);
+            if (std::strcmp(entry->d_name, ".") != 0 && std::strcmp(entry->d_name, "..") != 0) {
+                f(fd, entry->d_name, entry->d_type);
             }
         }
         ::closedir(stream);
@@ -286,7 +242,6 @@ private:
     std::string writes_path_ = env("TTIOM_TEST_WRITES");
     std::string name_ = env("TTIOM_TEST_NAME");
     std::string tt_metal_cache_ = env("TTIOM_TEST_TT_METAL_CACHE");
-    std::set<std::string> tt_metal_tops_;  // the names of the keys where cases found changes
     const doctest::TestCaseData* current_ = nullptr;
     std::int64_t written_at_start_ = 0;
     timespec started_{};

@@ -107,7 +107,8 @@ PointMap topk_point_map(const LayerTable& table, int layer, std::function<std::i
     const std::int64_t base = compressed_base(table, layer);
     const auto is_window = [base](std::int32_t e) { return e >= 0 && e < base; };
     PointMap map{.golden_width = kListWidth, .to_golden = {}, .from_golden = {}};
-    map.to_golden = [=](std::span<const std::int32_t> device, std::span<std::int32_t> golden) {
+    map.to_golden = [=, start_pos = std::move(start_pos)](
+                        std::span<const std::int32_t> device, std::span<std::int32_t> golden) {
         std::fill(golden.begin(), golden.end(), kNone);
         // The row's own position p: its last window entry is slot p mod S, and p is in [start_pos, start_pos + S).
         std::int64_t last = -1;

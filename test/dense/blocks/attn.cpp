@@ -62,9 +62,12 @@ std::vector<Step> s2_steps(const Golden& g, std::int64_t start, const std::vecto
 // rows × width values, each finite and varying by row and column: ((r · a + c · b) mod m - m / 2) · scale.
 std::vector<bfloat16> pattern(std::size_t rows, std::size_t width, int a, int b, int m, float scale) {
     std::vector<bfloat16> v(rows * width);
+    const auto half = static_cast<std::int64_t>(m / 2);  // m is odd: the integer half, as documented
     for (std::size_t r = 0; r < rows; ++r) {
         for (std::size_t c = 0; c < width; ++c) {
-            v[(r * width) + c] = bfloat16(static_cast<float>(((r * a) + (c * b)) % m - (m / 2)) * scale);
+            // Signed: (r · a + c · b) mod m is a std::size_t, and subtracting m / 2 from it would wrap.
+            const auto k = static_cast<std::int64_t>(((r * a) + (c * b)) % m);
+            v[(r * width) + c] = bfloat16(static_cast<float>(k - half) * scale);
         }
     }
     return v;

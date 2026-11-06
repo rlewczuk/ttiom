@@ -57,7 +57,7 @@ std::vector<bfloat16> rope_table(
     for (std::int64_t r = 0; r < count; ++r) {
         const auto pos = static_cast<float>(first_pos + r);  // exact below 2^24
         bfloat16* row = &table[static_cast<std::size_t>(r) * kRopeDim];
-        for (int i = 0; i < kRopeDim / 2; ++i) {
+        for (std::size_t i = 0; i < kRopeDim / 2; ++i) {
             const auto angle = static_cast<double>(pos * freqs[i]);  // torch.outer in fp32
             const auto v = static_cast<float>(sine ? std::sin(angle) : std::cos(angle));
             row[2 * i] = row[(2 * i) + 1] = bfloat16(v);  // bfloat16(float) rounds to nearest even

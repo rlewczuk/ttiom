@@ -300,6 +300,7 @@ TEST_CASE("compute_step_tables: index_perm compacts the window, then the visible
     // The perm row: 0 .. w-1, then 128 .. 128+c-1, then the sentinel column 640 to the end.
     const auto expected = [](std::uint32_t w, std::uint32_t c) {
         std::vector<std::uint32_t> v;
+        v.reserve(640);
         for (std::uint32_t k = 0; k < w; ++k) {
             v.push_back(k);
         }

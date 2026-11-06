@@ -125,7 +125,7 @@ TEST_CASE("rope_table matches precompute_freqs_cis within 1 bf16 ulp") {
                 const std::vector<bfloat16> row = rope_table(args, kind, sine, pos, 1);
                 REQUIRE(row.size() == 64);
                 int worst = 0;
-                for (int i = 0; i < 32; ++i) {
+                for (std::size_t i = 0; i < 32; ++i) {
                     const float angle = static_cast<float>(pos) * freqs[i];
                     const long double a = angle;
                     const float expected = to_bf16(sine ? std::sin(a) : std::cos(a));

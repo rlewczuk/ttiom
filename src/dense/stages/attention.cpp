@@ -74,7 +74,7 @@ ttnn::Tensor probe_copy(const ttnn::Tensor& x) {
 }
 
 // The stage's shapes are constants (kHeads, kHeadDim, kRopeDim); a config that differs is refused at open.
-const StageEnv& checked(const StageEnv& env) {
+void check(const StageEnv& env) {
     const ModelArgs& a = env.args;
     if (a.n_heads != kHeads || a.head_dim != kHeadDim || a.rope_head_dim != attn::kRopeDim || a.o_groups < 1 ||
         kHeads % a.o_groups != 0) {
@@ -83,13 +83,12 @@ const StageEnv& checked(const StageEnv& env) {
             ", rope_head_dim " + std::to_string(a.rope_head_dim) + ", o_groups " + std::to_string(a.o_groups) +
             "; the stage runs 64 heads of 512 with 64 RoPE dims");
     }
-    return env;
 }
 
 class Attention : public Stage {
 public:
     explicit Attention(StageEnv& env) :
-        env_((checked(env), env)),
+        env_((check(env), env)),
         window_(attn::rope_tables(env, attn::RopeKind::Window)),
         compressed_(attn::rope_tables(env, attn::RopeKind::Compressed)),
         trans_(attn::trans_mat(env, false)),

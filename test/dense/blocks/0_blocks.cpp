@@ -25,7 +25,9 @@
 #include <vector>
 
 #include <tt-metalium/distributed.hpp>
+#include <tt-metalium/program_cache.hpp>
 
+#include "alloc_check.hpp"
 #include "dense/eager_mode.hpp"
 #include "dense/testing.hpp"
 #include "dense/weights.hpp"
@@ -121,10 +123,11 @@ std::uint16_t bf16_bits(float f) {  // round to nearest even; no NaN in the data
 
 }  // namespace
 
-// ~4.6 s quiet (load 2-9), ~5.2-5.8 s at load 12-13, up to ~9 s at any load while other jobs read nvme1n1 (8.4 s beside
-// 2 readers at load 3, 6.5-7 s beside 1): the entry's one open (7 layers and the head, 4.8 GiB of O_DIRECT reads at
-// ~1.65 GB/s, then ~1.3 s of hooks and the 81 captures of HC's stages), shared by every part's cases; no faster version
-// keeps its coverage (002-ENGINE/DENSE-BLOCKS-OPEN-SLOW-UNDER-LOAD, 002-ENGINE/DENSE/BLOCKS-OPEN-OVER-ITS-REASON).
+// ~6.8 s quiet (load 1-2; ~4.6 s before the chunk warm-up), ~5.2-5.8 s at load 12-13 and up to ~9 s while other jobs
+// read nvme1n1 (both before it): the entry's one open (7 layers and the head, 4.8 GiB of O_DIRECT reads at ~1.65 GB/s,
+// then ~1.7 s of the chunk shape's warm-up, ~1.3 s of hooks and the 81 captures of HC's stages), shared by every part's
+// cases; no faster version keeps its coverage (002-ENGINE/DENSE-BLOCKS-OPEN-SLOW-UNDER-LOAD,
+// 002-ENGINE/DENSE/BLOCKS-OPEN-OVER-ITS-REASON).
 TEST_CASE("BLOCKS: open") {
     // Runs first only while every object's __FILE__ has one form (doctest orders by it, strcmp): with ccache's
     // base_dir, ../test/...; without, the absolute path, which sorts after it. machine.sh's ccache launcher holds
@@ -144,6 +147,27 @@ TEST_CASE("BLOCKS: open") {
     }
     CHECK(w.has_top());
     CHECK(testing::trace_stats(c->stack).bytes.size() == 81);
+}
+
+// Right after BLOCKS: open, so its first chunk is the binary's first since the open (PREFILL-WARM-OPEN): open warms
+// the chunk shape, and no chunk program depends on the valid-row count, so chunks at new counts and a Decode step
+// add no buffer and no program.
+TEST_CASE("BLOCKS: chunks after open allocate nothing at any valid-row count") {
+    BlocksCase c;
+    c->ref_moe.use(c->s2);
+    c->ref_engram.use(c->s2);
+    ttnn::MeshDevice& device = c->stack.device();
+    const auto programs = [&] { return device.get_program_cache().num_entries(); };
+    expect_no_allocation(device, [&] { c->stack.run(golden_step(c->s2, Mode::Prefill, 0, 150)); });
+    const std::size_t before = programs();
+    std::vector<AliveBuffer> alive;
+    expect_no_allocation(
+        device, [&] { alive = graph_alive(device, [&] { c->stack.run(golden_step(c->s2, Mode::Prefill, 0, 199)); }); });
+    CHECK(programs() == before);
+    for (const AliveBuffer& b : alive) {
+        FAIL_CHECK("the 199-row chunk left " << b.type << " " << b.size << " B alive, from " << b.op);
+    }
+    expect_no_allocation(device, [&] { c->stack.run(golden_step(c->s2, Mode::Decode, 199, 1)); });
 }
 
 TEST_CASE("BLOCKS: configure_blocks after the open throws") {

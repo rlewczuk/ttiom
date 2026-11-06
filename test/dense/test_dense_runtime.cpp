@@ -203,11 +203,23 @@ void check_role(const ttnn::Tensor& t, int R, std::uint32_t width, ttnn::DataTyp
 // Both hooks write into one call list, so the order across them shows.
 struct Recorder {
     std::vector<std::string> calls;
-    // What the next step's hook calls must see.
+    // What the next step's hook calls must see; R 0: open's, whose shapes are recorded in open_R.
     int R = 0, rows = 0;
     std::vector<std::byte> x;  // the bf16 rows x_host() must equal; empty: all zeros
+    std::vector<int> open_R;   // the device phases' shapes during open, each run once
     void add(const std::string& name, int layer = -1) {
         calls.push_back(layer < 0 ? name : name + " " + std::to_string(layer));
+    }
+    // The R a device phase's tensor t must have.
+    int shape(const ttnn::Tensor& t) {
+        if (R != 0) {
+            return R;
+        }
+        const auto r = static_cast<int>(t.logical_shape()[2]);
+        if (open_R.empty() || open_R.back() != r) {
+            open_R.push_back(r);
+        }
+        return r;
     }
 };
 
@@ -242,7 +254,7 @@ public:
 
     void hot(const MoeDeviceInput& in) override {
         r_.add("moe.hot", in.layer);
-        check_role(in.x_fp8, r_.R, kDim, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
+        check_role(in.x_fp8, r_.shape(in.x_fp8), kDim, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
     }
 
     void cold(const MoeInput& in) override {
@@ -252,8 +264,9 @@ public:
 
     void combine(const MoeDeviceInput& in, ttnn::Tensor& out) override {
         r_.add("moe.combine", in.layer);
-        check_role(in.x_fp8, r_.R, kDim, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
-        check_role(out, r_.R, kDim, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
+        const int R = r_.shape(out);
+        check_role(in.x_fp8, R, kDim, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
+        check_role(out, R, kDim, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
     }
 
     std::size_t allocated_at_prepare = 0;
@@ -296,7 +309,7 @@ public:
     void upload(const Step&, int layer) override { r_.add("engram.upload", layer); }
     void add(int layer, ttnn::Tensor& streams) override {
         r_.add("engram.add", layer);
-        check_role(streams, r_.R, kStreamsWidth, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
+        check_role(streams, r_.shape(streams), kStreamsWidth, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
     }
 
     std::unique_ptr<Context> context;
@@ -357,7 +370,6 @@ Shared& shared() {
         const DevicePack& p = pack();  // opens the Model Directory (or skips) before the device
         (void)p;
         auto s = std::make_unique<Shared>();
-        s->recorder.R = 32;  // the device phases open's trace capture calls
         std::ostringstream log;
         std::streambuf* old = std::clog.rdbuf(log.rdbuf());
         try {
@@ -373,6 +385,7 @@ Shared& shared() {
             throw;
         }
         std::clog.rdbuf(old);
+        CHECK(s->recorder.open_R == std::vector<int>{2'048, 32});  // the chunk's warm-up, then the 32-row captures
         s->allocated_after_open = ttiom::dense::allocated_bytes(device());
         s->open_log = log.str();
         std::clog << s->open_log;
@@ -494,10 +507,10 @@ TEST_CASE("The memory report at open: every class, weights, the default uploads'
     CHECK(prepares == std::vector<std::string>{"engram.prepare", "moe.prepare"});
     CHECK(s.moe.allocated_at_prepare - s.engram.allocated_at_prepare == report.hooks[0].second);
     CHECK(report.hooks[1].second == 0);
-    // After the MoE hook's prepare, open only captures the traces, whose warm-up compiles programs: their kernel
-    // binaries take about 144 KiB of DRAM. A role buffer allocated there ([1, 1, 32, 5120] bf16, 320 KiB) would
-    // take from what docs/architecture.md § 4.3 leaves to the MoE hook.
-    CHECK(s.allocated_after_open - s.moe.allocated_at_prepare < std::size_t{32} * 5'120 * 2);
+    // After the MoE hook's prepare, open only warms the chunk shape and captures the traces, whose warm-ups compile
+    // programs: their kernel binaries take about 352 KiB of DRAM. A role buffer allocated there ([1, 1, 32, 5120]
+    // bf16, 320 KiB) would take from what docs/architecture.md § 4.3 leaves to the MoE hook.
+    CHECK(s.allocated_after_open - s.moe.allocated_at_prepare < std::size_t{512} << 10);
 }
 
 TEST_CASE("The hook contract with identity stages: call order and data over six steps") {
@@ -690,7 +703,6 @@ TEST_CASE(
     Shared& s = shared();
     s.stack.reset();
     Recorder recorder;
-    recorder.R = 32;  // the device phases open's trace capture calls
     RecordingMoeHook moe(recorder);
     std::ostringstream log;
     std::streambuf* old = std::clog.rdbuf(log.rdbuf());
@@ -709,6 +721,7 @@ TEST_CASE(
     }
     std::clog.rdbuf(old);
     std::clog << log.str();
+    CHECK(recorder.open_R == std::vector<int>{2'048, 32});
     REQUIRE(!recorder.calls.empty());
     CHECK(recorder.calls.front() == "moe.prepare");
     recorder.calls.clear();  // the rest are the capture's device phases

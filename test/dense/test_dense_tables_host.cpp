@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <nlohmann/json.hpp>
@@ -292,6 +293,22 @@ TEST_CASE("compute_step_tables: zero rows are all padding") {
     CHECK(t.state_rows2 == targets({}, 32));
     for (int i = 0; i < 32; ++i) {
         CHECK(window_row(t, i) == listed(0, 0));
+    }
+}
+
+TEST_CASE("compute_step_tables: head_row is 0 at the step's last row only") {
+    const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048);
+    const auto at_last = [](int rows, int R) {
+        std::vector<std::uint32_t> v(static_cast<std::size_t>(R), X);
+        if (rows > 0) {
+            v[static_cast<std::size_t>(rows) - 1] = 0;
+        }
+        return v;
+    };
+    for (const auto [rows, R] : {std::pair{0, 2'048}, {1, 2'048}, {150, 2'048}, {2'048, 2'048}, {0, 32}, {32, 32}}) {
+        CAPTURE(rows);
+        CAPTURE(R);
+        CHECK(compute_step_tables(table, 7, rows, R).head_row == at_last(rows, R));
     }
 }
 

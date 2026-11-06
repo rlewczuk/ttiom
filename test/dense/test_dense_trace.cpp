@@ -368,16 +368,16 @@ TEST_CASE("Capture: open captures 81 segments, each > 0 bytes, within the trace 
     CHECK(at > s.open_log.find("dense memory: free_dram"));  // after RUNTIME's memory report
 }
 
-// Every segment eagerly before the first capture: a program first compiled after a capture would be allocated
-// after it, and a bottom-up one would lie in its transients (docs/architecture.md § 4.3 item 5).
+// Every segment eagerly before the first capture, the chunk shape's first: a program first compiled after a capture
+// would be allocated after it, and a bottom-up one would lie in its transients (docs/architecture.md § 4.3 item 5).
 TEST_CASE("Hooks during open: every segment's device phases eagerly, then every segment's capturing; no host phase") {
     Shared& s = shared();
     std::vector<std::string> expected{"engram.prepare -1 R 0", "moe.prepare -1 R 0"};
-    for (const bool capture : {false, true}) {
+    for (const auto [R, capture] : {std::pair{kChunk, false}, {kDecodeRows, false}, {kDecodeRows, true}}) {
         for (const SegmentId id : ttiom::dense::segment_order()) {
             for (const auto& [phase, layer] : device_phases(id)) {
                 expected.push_back(
-                    describe({.phase = phase, .layer = layer, .R = kDecodeRows, .step = -1, .capturing = capture}));
+                    describe({.phase = phase, .layer = layer, .R = R, .step = -1, .capturing = capture}));
             }
         }
     }
@@ -484,8 +484,8 @@ TEST_CASE("No allocation inside a Decode step, a Score Window and a 100-row chun
     }
 }
 
-// After replay = eager, whose 100-row chunk is the first run at R = 128, and the no-allocation case: the
-// programs first compiled then own only kernel binaries, allocated top-down, clear of the transients.
+// After replay = eager and the no-allocation case: open warmed the chunk shape, and a program first compiled after
+// a capture owns only kernel binaries, allocated top-down, clear of the transients.
 TEST_CASE("Nothing allocated after a capture lies in its transients") {
     Shared& s = shared();
     ttiom::test::dense::expect_no_buffer_in_transients(device(), *s.allocations, testing::trace_ids(*s.stack));

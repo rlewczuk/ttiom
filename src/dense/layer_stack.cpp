@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -248,8 +250,26 @@ Runtime::Runtime(
     capture();
 }
 
-// docs/architecture.md § 6.3: on the 32-row shape, every row padding, embed_rows still zero from its allocation.
+// docs/architecture.md § 6.3: first every other shape (the chunk) runs each segment once eagerly, hook device phases
+// included, so its programs and their buffers exist before the first capture (§ 4.3 item 5); then the 32-row
+// captures. Every row is padding, so no state is written, and embed_rows is still zero from its allocation.
 void Runtime::capture() {
+    for (auto& chunk : shapes) {
+        if (chunk->R == kDecodeRows) {
+            continue;
+        }
+        const auto start = std::chrono::steady_clock::now();
+        chunk->env.rows = 0;
+        chunk->env.points = nullptr;
+        chunk->host_tables = compute_step_tables(layers, 0, 0, chunk->R);
+        chunk->tables.write(chunk->host_tables);
+        for (const SegmentId id : segment_order()) {
+            segment(*chunk, id);
+        }
+        tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
+        const std::chrono::duration<double, std::milli> ms = std::chrono::steady_clock::now() - start;
+        std::clog << "dense warm-up: chunk R=" << chunk->R << " " << std::lround(ms.count()) << " ms\n";
+    }
     Shape& s = shape(kDecodeRows);
     s.env.rows = 0;
     s.env.points = nullptr;

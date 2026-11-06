@@ -41,6 +41,7 @@ struct HostStepTables {
     std::vector<std::uint32_t> compressed_rows1;  // [R] p
     std::vector<std::uint32_t> state_rows2;       // [R] slot 0 from the last row at an even p
     std::vector<std::uint32_t> candidate_pin;     // [R] (visible1 - 1) div 8, the block of p; kSentinel at visible1 0
+    std::vector<std::uint32_t> head_row;          // [R] 0 at the step's last row: the head's row of it
     // [R, kListWidth] source columns of the index list, per compress ratio 0, 1, 2: a valid row's w = min(128,
     // p + 1) window columns 0 .. w-1, then c = min(512, visible) compressed columns 128 .. 128+c-1 (none for
     // ratio 0), then the sentinel column; a padding row column 0 (a real slot), then the sentinel column.
@@ -78,6 +79,7 @@ public:
     const ttnn::Tensor& compressed_rows1() const { return compressed_rows1_; }  // [R]
     const ttnn::Tensor& state_rows2() const { return state_rows2_; }            // [R]
     const ttnn::Tensor& candidate_pin() const { return candidate_pin_; }        // [R]
+    const ttnn::Tensor& head_row() const { return head_row_; }                  // [R]
     const ttnn::Tensor& index_perm(int ratio) const;                            // [1, 1, R, kListWidth]
     std::int64_t start_pos() const { return start_pos_; }  // of the tables last written (host only)
 
@@ -85,7 +87,8 @@ private:
     ttnn::MeshDevice* device_;
     int R_;
     ttnn::Tensor positions_, group_pos2_, window_slots_, visible2_, visible1_, valid_len2_, valid_len1_, window_rows_,
-        compressed_rows2_, compressed_rows1_, state_rows2_, candidate_pin_, index_perm0_, index_perm1_, index_perm2_;
+        compressed_rows2_, compressed_rows1_, state_rows2_, candidate_pin_, head_row_, index_perm0_, index_perm1_,
+        index_perm2_;
     std::int64_t start_pos_ = 0;
 };
 

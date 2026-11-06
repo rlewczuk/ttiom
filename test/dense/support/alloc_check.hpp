@@ -4,8 +4,10 @@
 
 #include <cstddef>
 #include <functional>
+#include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include <ttnn/device.hpp>
 
@@ -33,6 +35,15 @@ struct GraphPeak {
 };
 // step() under ttnn::graph::ScopedGraphCapture(RunMode::NORMAL): the ops run for real.
 GraphPeak graph_peak(ttnn::MeshDevice&, const std::function<void()>& step);
+
+struct AliveBuffer {
+    std::string op;    // the ops open at its allocation, outermost first, joined by " > "
+    std::string type;  // "DRAM" or "L1"
+    std::size_t size, address;
+};
+// The buffers that step() allocated under ttnn::graph::ScopedGraphCapture(RunMode::NORMAL) and had not freed by its
+// end (after Finish): e.g. the kernel binaries of a program step() compiled. Prints each.
+std::vector<AliveBuffer> graph_alive(ttnn::MeshDevice&, const std::function<void()>& step);
 
 inline constexpr std::size_t transient_reserve_bytes = std::size_t{600} << 20;  // cache.reserve_mib default
 

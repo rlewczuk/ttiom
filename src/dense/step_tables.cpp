@@ -67,6 +67,7 @@ HostStepTables compute_step_tables(const LayerTable& table, std::int64_t start_p
         .compressed_rows1 = std::vector<std::uint32_t>(n, kSentinel),
         .state_rows2 = std::vector<std::uint32_t>(n, kSentinel),
         .candidate_pin = std::vector<std::uint32_t>(n, kSentinel),
+        .head_row = std::vector<std::uint32_t>(n, kSentinel),
         .index_perm0 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
         .index_perm1 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
         .index_perm2 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
@@ -119,6 +120,9 @@ HostStepTables compute_step_tables(const LayerTable& table, std::int64_t start_p
         if (last && p % 2 == 0) {
             t.state_rows2[i] = 0;  // the group continues into the next step (model.py 467-472)
         }
+        if (last) {
+            t.head_row[i] = 0;
+        }
     }
     return t;
 }
@@ -140,6 +144,7 @@ StepTables::StepTables(ttnn::MeshDevice& device, int R) : device_(&device), R_(R
     compressed_rows1_ = zero_table(device, {r});
     state_rows2_ = zero_table(device, {r});
     candidate_pin_ = zero_table(device, {r});
+    head_row_ = zero_table(device, {r});
     index_perm0_ = zero_table(device, {1, 1, r, kListWidth});
     index_perm1_ = zero_table(device, {1, 1, r, kListWidth});
     index_perm2_ = zero_table(device, {1, 1, r, kListWidth});
@@ -171,6 +176,7 @@ void StepTables::write(const HostStepTables& t) {
              std::pair{&t.compressed_rows1, &compressed_rows1_},
              std::pair{&t.state_rows2, &state_rows2_},
              std::pair{&t.candidate_pin, &candidate_pin_},
+             std::pair{&t.head_row, &head_row_},
              std::pair{&t.index_perm0, &index_perm0_},
              std::pair{&t.index_perm1, &index_perm1_},
              std::pair{&t.index_perm2, &index_perm2_},

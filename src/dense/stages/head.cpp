@@ -2,7 +2,8 @@
 
 // The model's head in segment H after ffn_hc_post of layer 39 (HEAD spec § Head; model.py 1272-1273, 999-1019): the
 // final hc_pre with block 39's FFN pre-mix, the fp32-statistic norm, fp32 logits and the greedy argmax, every op at
-// 32 rows. A prefill chunk slices its last valid row into row 0 of that path, the other rows zero. The host methods
+// 32 rows. A prefill chunk runs the hc_pre and the norm over its R rows and moves the norm's last valid row into row 0
+// of that path, the other rows zero, so its programs depend on R only. The host methods
 // read rows back (no device allocation) and sample on the host (sampling.hpp) unless the temperature is 0.
 
 #include <array>
@@ -32,6 +33,7 @@
 #include "dense/stages/hc_shared.hpp"
 #include "dense/stages/identity.hpp"
 #include "dense/stages/stage.hpp"
+#include "ttiom/ops/tile_row_write.hpp"
 
 namespace ttiom::dense {
 
@@ -75,19 +77,20 @@ public:
         env_.point("ffn.mix.pre", layer, hc_.pre_mix);  // as HC's consumers publish their inputs
         if (env_.R == kHeadRows) {
             hc::pre(b.streams, hc_.pre_mix, head_in_);
+            top_point("final.x", head_in_);
+            block_norm(head_in_, env_.weights.top("norm.weight"), norm_eps_, head_x_);
         } else {
-            // The last valid row into row 0, the other 31 rows zero.
-            const auto last = static_cast<std::uint32_t>(env_.rows - 1);
-            const auto row = [last](const ttnn::Tensor& t) {
-                const std::uint32_t w = t.logical_shape()[-1];
-                const ttsl::SmallVector<std::uint32_t> begins{0, 0, last, 0}, ends{1, 1, last + 1, w}, step{1, 1, 1, 1};
-                const ttsl::SmallVector<std::array<std::uint32_t, 2>> pad{{0, 0}, {0, 0}, {0, kHeadRows - 1}, {0, 0}};
-                return ttnn::pad(ttnn::slice(t, begins, ends, step), pad, 0.0f);
-            };
-            hc::pre(row(b.streams), row(hc_.pre_mix), head_in_);
+            // Over all R rows, on HC's scratch and attn_in (idle in segment H), then the norm of the last valid row
+            // into row 0 by head_row; rows 1-31 stay zero from the allocation. No program sees the valid rows.
+            hc::pre(b.streams, hc_.pre_mix, hc_.hc_pre_out);
+            if (env_.points != nullptr) {
+                // Eager probes only, so the slice may compile per count; an override of final.x misses the head.
+                ttnn::copy(last_row_padded(hc_.hc_pre_out), head_in_);
+                top_point("final.x", head_in_);
+            }
+            block_norm(hc_.hc_pre_out, env_.weights.top("norm.weight"), norm_eps_, b.attn_in);
+            ops::write_tile_rows(ttnn::untilize(b.attn_in), env_.tables.head_row(), head_x_);
         }
-        top_point("final.x", head_in_);
-        block_norm(head_in_, env_.weights.top("norm.weight"), norm_eps_, head_x_);
         top_point("final.norm", head_x_);
         const ttnn::Tensor logits = ttnn::linear(
             head_x_,
@@ -136,6 +139,15 @@ public:
     }
 
 private:
+    // Row env_.rows - 1 of t into row 0 of 32, the other rows zero.
+    ttnn::Tensor last_row_padded(const ttnn::Tensor& t) const {
+        const auto last = static_cast<std::uint32_t>(env_.rows - 1);
+        const std::uint32_t w = t.logical_shape()[-1];
+        const ttsl::SmallVector<std::uint32_t> begins{0, 0, last, 0}, ends{1, 1, last + 1, w}, step{1, 1, 1, 1};
+        const ttsl::SmallVector<std::array<std::uint32_t, 2>> pad{{0, 0}, {0, 0}, {0, kHeadRows - 1}, {0, 0}};
+        return ttnn::pad(ttnn::slice(t, begins, ends, step), pad, 0.0f);
+    }
+
     // R = 32: the step's last valid row; a chunk: row 0.
     int last_row(int rows) const { return env_.R == kHeadRows ? rows - 1 : 0; }
 
@@ -164,7 +176,7 @@ private:
     HcBuffers hc_;
     std::size_t vocab_;
     float norm_eps_;
-    ttnn::Tensor& head_in_;     // [1,1,32,5120] fp32 TILE: the final hc_pre
+    ttnn::Tensor& head_in_;     // [1,1,32,5120] fp32 TILE: the final hc_pre (a chunk's: eager probes only)
     ttnn::Tensor& head_x_;      // [1,1,32,5120] bf16 TILE: the norm
     ttnn::Tensor& logits_rm_;   // [1,1,32,129280] fp32 ROW_MAJOR
     ttnn::Tensor& argmax_out_;  // [1,1,32,1] u32 ROW_MAJOR

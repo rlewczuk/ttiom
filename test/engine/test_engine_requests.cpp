@@ -1,0 +1,779 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The request loop against 002-ENGINE/ENGINE/REQUESTS's Spec, through Engine with FakeBackend and ByteCodec
+// (support/engine_harness.hpp). Expected ids come from FakeBackend::logits with an argmax or dense::sample_logits
+// computed here; expected texts from a fresh ByteCodec decoder.
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <span>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "dense/sampling.hpp"
+#include "support/engine_harness.hpp"
+#include "ttiom/engine/backend.hpp"
+#include "ttiom/engine/codec.hpp"
+#include "ttiom/engine/config.hpp"
+#include "ttiom/engine/fake_backend.hpp"
+
+using nlohmann::json;
+using ttiom::engine::FakeBackend;
+using ttiom::engine::Sampling;
+using ttiom::test::engine::EngineHarness;
+using Ids = std::vector<std::int32_t>;
+using Lines = std::vector<json>;
+
+namespace {
+
+constexpr std::size_t vocab = 259;
+const Sampling greedy{.temperature = 0.0f};
+
+json gen(const std::string& id, const json& fields = json::object()) {
+    json j{{"type", "generate"}, {"id", id}};
+    j.update(fields);
+    return j;
+}
+
+json cancel(const std::string& id) { return {{"type", "cancel"}, {"id", id}}; }
+
+Lines of(const Lines& lines, std::string_view type, const std::string& id = "") {
+    Lines out;
+    std::copy_if(lines.begin(), lines.end(), std::back_inserter(out), [&](const json& l) {
+        return l.at("type") == type && (id.empty() || (l.contains("id") && l.at("id") == id));
+    });
+    return out;
+}
+
+Ids token_ids(const Lines& out, const std::string& id) {
+    Ids ids;
+    for (const json& t : of(out, "token", id)) {
+        ids.push_back(t.at("token").get<std::int32_t>());
+    }
+    return ids;
+}
+
+std::string token_text(const Lines& out, const std::string& id) {
+    std::string text;
+    for (const json& t : of(out, "token", id)) {
+        text += t.at("text").get<std::string>();
+    }
+    return text;
+}
+
+std::string decode(const Ids& ids) {
+    const auto d = ttiom::engine::ByteCodec().decoder();
+    std::string text;
+    for (const std::int32_t id : ids) {
+        text += d->push(id);
+    }
+    return text + d->flush();
+}
+
+Ids bytes(std::string_view text) {
+    Ids ids;
+    for (const char c : text) {
+        ids.push_back(3 + static_cast<unsigned char>(c));
+    }
+    return ids;
+}
+
+// n ids generated after `prompt` (salt 0): greedy as argmax with ties to the lower id, else dense::sample_logits.
+Ids expected_ids(const Ids& prompt, std::size_t n, const Sampling& s, std::int64_t eos_after) {
+    Ids out;
+    std::int64_t p = static_cast<std::int64_t>(prompt.size()) - 1;
+    std::int32_t x = prompt.back();
+    std::vector<float> row(vocab);
+    for (std::size_t k = 0; k < n; ++k) {
+        FakeBackend::logits(0, eos_after, false, p, x, k, row);
+        std::int32_t id = 0;
+        if (s.temperature == 0) {
+            id = static_cast<std::int32_t>(std::max_element(row.begin(), row.end()) - row.begin());
+        } else {
+            const ttiom::dense::Sampling d{
+                .temperature = s.temperature, .top_p = s.top_p, .top_k = s.top_k, .seed = s.seed};
+            id = ttiom::dense::sample_logits(row, d, static_cast<std::int64_t>(k));
+        }
+        out.push_back(id);
+        ++p;
+        x = id;
+    }
+    return out;
+}
+
+bool has_final(const Lines& out, const std::string& id) { return !of(out, "final", id).empty(); }
+
+// Serves `lines` (one write), closes stdin and returns stdout's lines; run() must return 0.
+Lines serve(EngineHarness& h, const std::vector<json>& lines) {
+    std::string all;
+    for (const json& l : lines) {
+        all += l.dump() + "\n";
+    }
+    h.send(all);
+    h.close();
+    h.start();
+    CHECK(h.join() == 0);
+    return h.out().lines();
+}
+
+// Forwards every call to the harness's FakeBackend; subclasses replace what a case needs.
+class Forwarding : public ttiom::engine::Backend {
+public:
+    explicit Forwarding(EngineHarness& h) : h_(h), fake_(h.fake()) {}
+    ttiom::engine::ModelInfo info() const override { return fake_.info(); }
+    const ttiom::engine::Codec& codec() const override { return fake_.codec(); }
+    void load_initial_experts(bool wait) override { fake_.load_initial_experts(wait); }
+    void reset() override { fake_.reset(); }
+    bool prefill(std::span<const std::int32_t> ids, const ttiom::engine::Progress& p) override {
+        return fake_.prefill(ids, p);
+    }
+    void window(std::span<const std::int32_t> ids, std::span<float> logits) override { fake_.window(ids, logits); }
+    std::int32_t sample(const Sampling& s, std::uint64_t step) override { return fake_.sample(s, step); }
+    ttiom::engine::Counters counters() const override { return fake_.counters(); }
+    bool save_profile() override { return fake_.save_profile(); }
+
+protected:
+    EngineHarness& h_;
+    FakeBackend& fake_;
+};
+
+// Records, at each save_profile, the id of the last final on stdout; returns `result`.
+class SaveRecorder final : public Forwarding {
+public:
+    SaveRecorder(EngineHarness& h, bool result) : Forwarding(h), result_(result) {}
+    bool save_profile() override {
+        fake_.save_profile();
+        const Lines finals = of(h_.out().lines(), "final");
+        const std::lock_guard lock(mutex_);
+        last_final_.push_back(finals.empty() ? "" : finals.back().at("id").get<std::string>());
+        return result_;
+    }
+    std::vector<std::string> last_finals() const {
+        const std::lock_guard lock(mutex_);
+        return last_final_;
+    }
+
+private:
+    bool result_;
+    mutable std::mutex mutex_;
+    std::vector<std::string> last_final_;
+};
+
+std::size_t count_tokens(const Lines& out) { return of(out, "token").size(); }
+
+}  // namespace
+
+TEST_SUITE("requests") {
+    TEST_CASE("startup: ready's fields, a request written before run is served, EOF ends with 0") {
+        // FakeBackend's info() has kv_mib and cache_slots 0: these come from ModelInfo, not from constants.
+        class Sized final : public Forwarding {
+        public:
+            using Forwarding::Forwarding;
+            ttiom::engine::ModelInfo info() const override {
+                ttiom::engine::ModelInfo i = fake_.info();
+                i.kv_mib = 96.5;
+                i.cache_slots = 48;
+                return i;
+            }
+        };
+        EngineHarness h;
+        Sized sized(h);
+        h.send(gen("a", {{"tokens", bytes("hi")}, {"max_tokens", 2}}));
+        h.close();
+        h.start(&sized);
+        CHECK(h.join() == 0);
+        const Lines err = h.err().lines();
+        const Lines ready = of(err, "ready");
+        REQUIRE(ready.size() == 1);
+        CHECK(ready[0].at("vocab") == 259);
+        CHECK(ready[0].at("startup_ms").get<double>() >= 0);
+        CHECK(ready[0].at("kv_mib") == 96.5);
+        CHECK(ready[0].at("cache_slots") == 48);
+        const Lines finals = of(h.out().lines(), "final", "a");
+        REQUIRE(finals.size() == 1);
+        CHECK(finals[0].at("finish_reason") == "length");
+    }
+
+    TEST_CASE("generate: text and tokens give the same ids, pieces, recordings, stats and timings") {
+        const Ids prompt = bytes("hello");
+        const Ids expected = expected_ids(prompt, 8, greedy, -1);
+        for (const bool as_text : {true, false}) {
+            CAPTURE(as_text);
+            EngineHarness h({"fake.eos_after=-1"});
+            json fields{{"max_tokens", 8}, {"temperature", 0}};
+            fields[as_text ? "text" : "tokens"] = as_text ? json("hello") : json(prompt);
+            const Lines out = serve(h, {gen("a", fields)});
+            CHECK(token_ids(out, "a") == expected);
+            CHECK(token_text(out, "a") == decode(expected));
+            const Lines finals = of(out, "final", "a");
+            REQUIRE(finals.size() == 1);
+            const json& f = finals[0];
+            CHECK(f.at("finish_reason") == "length");
+            CHECK(f.at("prompt_tokens") == 5);
+            CHECK(f.at("completion_tokens") == 8);
+            CHECK(out.back() == f);
+            const auto rec = h.fake().record();
+            CHECK(rec.resets == 1);
+            REQUIRE(rec.prefills.size() == 1);
+            CHECK(rec.prefills[0].tokens == 5);
+            CHECK(rec.prefills[0].completed);
+            REQUIRE(rec.windows.size() == 7);
+            for (const auto& w : rec.windows) {
+                CHECK(w.length == 1);
+                CHECK_FALSE(w.all_logits);
+            }
+            const auto c = h.fake().counters();  // from 0 before the request
+            const json& st = f.at("stats");
+            CHECK(st.at("routed_picks") == c.routed_picks);
+            CHECK(st.at("hot_picks") == c.hot_picks);
+            CHECK(st.at("promotions") == c.promotions);
+            CHECK(st.at("promotion_failures") == c.promotion_failures);
+            CHECK(st.at("evictions") == c.evictions);
+            CHECK(c.routed_picks > 0);
+            for (const char* k :
+                 {"queue_ms", "tokenize_ms", "prefill_ms", "decode_ms", "score_ms", "prefill_tok_s", "decode_tok_s"}) {
+                CAPTURE(k);
+                REQUIRE(f.at("timings").contains(k));
+                CHECK(f.at("timings").at(k).get<double>() >= 0);
+            }
+            for (const json& t : of(out, "token", "a")) {
+                CHECK(t.at("ms").get<double>() >= 0);
+            }
+        }
+    }
+
+    TEST_CASE("generate: a seed fixes the draw; without one, final.seed reproduces it") {
+        const Ids prompt = bytes("seeded");
+        EngineHarness h({"fake.eos_after=-1"});
+        const json seeded{{"tokens", prompt}, {"max_tokens", 6}, {"temperature", 1}, {"seed", 7}};
+        const json unseeded{{"tokens", prompt}, {"max_tokens", 6}, {"temperature", 1}};
+        const Lines out = serve(h, {gen("a", seeded), gen("b", seeded), gen("c", unseeded)});
+        const Ids expected = expected_ids(prompt, 6, {.temperature = 1, .seed = 7}, -1);
+        CHECK(token_ids(out, "a") == expected);
+        CHECK(token_ids(out, "b") == expected);
+        CHECK(of(out, "final", "a")[0].at("seed") == 7);
+        const std::uint64_t seed = of(out, "final", "c")[0].at("seed").get<std::uint64_t>();
+        CHECK(token_ids(out, "c") == expected_ids(prompt, 6, {.temperature = 1, .seed = seed}, -1));
+        EngineHarness again({"fake.eos_after=-1"});
+        json reseeded = unseeded;
+        reseeded["seed"] = seed;
+        CHECK(token_ids(serve(again, {gen("c", reseeded)}), "c") == token_ids(out, "c"));
+    }
+
+    TEST_CASE("three requests in one write are served in order") {
+        EngineHarness h;
+        const json f{{"text", "abc"}, {"max_tokens", 3}};
+        const Lines out = serve(h, {gen("r0", f), gen("r1", f), gen("r2", f)});
+        std::vector<std::string> ids;
+        for (const json& l : out) {
+            ids.push_back(l.at("id").get<std::string>());
+        }
+        for (std::size_t k = 0; k + 1 < 3; ++k) {
+            const std::string me = "r" + std::to_string(k), next = "r" + std::to_string(k + 1);
+            const auto final_at = std::find_if(
+                out.begin(), out.end(), [&](const json& l) { return l.at("type") == "final" && l.at("id") == me; });
+            const auto first_next =
+                std::find_if(out.begin(), out.end(), [&](const json& l) { return l.at("id") == next; });
+            CHECK(final_at < first_next);
+        }
+        CHECK(of(out, "final").size() == 3);
+    }
+
+    TEST_CASE("cancel: a queued request ends at once, before the running one") {
+        EngineHarness h({"fake.step_ms=10", "fake.eos_after=-1"});
+        const Lines out = serve(
+            h,
+            {gen("a", {{"text", "x"}, {"max_tokens", 4}}), gen("b", {{"text", "y"}, {"max_tokens", 4}}), cancel("b")});
+        const Lines finals = of(out, "final");
+        REQUIRE(finals.size() == 2);
+        CHECK(finals[0].at("id") == "b");
+        CHECK(finals[0].at("finish_reason") == "cancel");
+        CHECK(finals[0].at("completion_tokens") == 0);
+        CHECK(finals[0].at("prompt_tokens") == 0);
+        CHECK(token_ids(out, "b").empty());
+        CHECK(finals[1].at("id") == "a");
+        CHECK(finals[1].at("finish_reason") == "length");
+        CHECK(h.fake().record().resets == 1);
+    }
+
+    TEST_CASE("cancel: the running request ends within 2 tokens of the cancel") {
+        EngineHarness h({"fake.step_ms=50", "fake.eos_after=-1"});
+        h.start();
+        h.send(gen("a", {{"text", "x"}, {"max_tokens", 1000}}));
+        REQUIRE(h.out().wait_for([](const Lines& l) { return count_tokens(l) >= 1; }));
+        const std::size_t before = count_tokens(h.out().lines());
+        h.send(cancel("a"));
+        REQUIRE(h.out().wait_for([](const Lines& l) { return !of(l, "final").empty(); }));
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines();
+        CHECK(count_tokens(out) <= before + 2);
+        CHECK(of(out, "final")[0].at("finish_reason") == "cancel");
+        CHECK(of(out, "final")[0].at("completion_tokens") == count_tokens(out));
+    }
+
+    TEST_CASE("cancel: an unknown id gives unknown_cancel and changes nothing") {
+        EngineHarness h;
+        const Lines out = serve(h, {cancel("nobody"), gen("a", {{"text", "x"}, {"max_tokens", 2}})});
+        const Lines warnings = of(h.err().lines(), "warning");
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings[0].at("code") == "unknown_cancel");
+        REQUIRE(of(out, "final").size() == 1);
+        CHECK(of(out, "final")[0].at("finish_reason") == "length");
+        CHECK(of(h.err().lines(), "error").empty());
+    }
+
+    TEST_CASE("bad requests: each gets its response and the next request is served") {
+        struct Row {
+            std::string name, line;
+            bool final;  // a final `error` too, not only the stderr `error`
+            std::string code, field;
+            std::vector<std::string> sets = {};
+        };
+        const auto g = [](const json& fields) { return gen("bad", fields).dump(); };
+        const json ok{{"text", "x"}, {"max_tokens", 2}};
+        const std::string long_text(64, 'a');
+        const json long_tokens = bytes(long_text);
+        std::vector<std::string> seventeen(17, "s");
+        const std::vector<Row> rows = {
+            {"invalid JSON", "{\"type\": \"generate\",", false, "bad_json", ""},
+            {"a JSON array", "[1, 2]", false, "bad_json", ""},
+            {"no id", json{{"type", "generate"}, {"text", "x"}}.dump(), false, "bad_request", "id"},
+            {"an empty id", json{{"type", "generate"}, {"id", ""}, {"text", "x"}}.dump(), false, "bad_request", "id"},
+            {"a 129-character id",
+             json{{"type", "generate"}, {"id", std::string(129, 'i')}, {"text", "x"}}.dump(),
+             false,
+             "bad_request",
+             "id"},
+            {"a cancel with no id", json{{"type", "cancel"}}.dump(), false, "bad_request", "id"},
+            {"a cancel with an extra field",
+             json{{"type", "cancel"}, {"id", "x"}, {"text", "x"}}.dump(),
+             false,
+             "bad_request",
+             "text"},
+            {"unknown type", json{{"type", "embed"}, {"id", "bad"}}.dump(), true, "bad_request", "type"},
+            {"type score",
+             json{{"type", "score"}, {"id", "bad"}, {"tokens", {3, 4}}}.dump(),
+             true,
+             "bad_request",
+             "type"},
+            {"unknown field", g({{"text", "x"}, {"colour", 1}}), true, "bad_request", "colour"},
+            {"text and tokens", g({{"text", "x"}, {"tokens", {3}}}), true, "bad_request", "text"},
+            {"neither text nor tokens", g(json::object()), true, "bad_request", "text"},
+            {"empty tokens", g({{"tokens", json::array()}}), true, "bad_request", "tokens"},
+            {"token id 259", g({{"tokens", {3, 259}}}), true, "bad_request", "tokens"},
+            {"temperature -0.1", g({{"text", "x"}, {"temperature", -0.1}}), true, "bad_request", "temperature"},
+            {"top_p 0", g({{"text", "x"}, {"top_p", 0}}), true, "bad_request", "top_p"},
+            {"top_p 1.5", g({{"text", "x"}, {"top_p", 1.5}}), true, "bad_request", "top_p"},
+            {"top_k -1", g({{"text", "x"}, {"top_k", -1}}), true, "bad_request", "top_k"},
+            {"max_tokens 0", g({{"text", "x"}, {"max_tokens", 0}}), true, "bad_request", "max_tokens"},
+            {"seed -1", g({{"text", "x"}, {"seed", -1}}), true, "bad_request", "seed"},
+            {"17 stop strings", g({{"text", "x"}, {"stop", seventeen}}), true, "bad_request", "stop"},
+            {"a 64-token prompt as tokens",
+             g({{"tokens", long_tokens}}),
+             true,
+             "bad_request",
+             "tokens",
+             {"context_length=64"}},
+            {"a 64-token prompt as text", g({{"text", long_text}}), true, "bad_request", "text", {"context_length=64"}},
+        };
+        for (const Row& row : rows) {
+            CAPTURE(row.name);
+            CAPTURE(row.line);
+            EngineHarness h(row.sets);
+            h.send(row.line + "\n");
+            const Lines out = serve(h, {gen("ok", ok)});
+            const Lines errors = of(h.err().lines(), "error");
+            REQUIRE(errors.size() == 1);
+            CHECK(errors[0].at("code") == row.code);
+            CHECK(errors[0].at("message").get<std::string>().find(row.field) != std::string::npos);
+            const Lines finals = of(out, "final");
+            REQUIRE(finals.size() == (row.final ? 2 : 1));
+            if (row.final) {
+                CHECK(errors[0].at("id") == "bad");
+                CHECK(finals[0].at("id") == "bad");
+                CHECK(finals[0].at("finish_reason") == "error");
+                CHECK(finals[0].at("error").at("code") == row.code);
+                CHECK(finals[0].at("error").at("message") == errors[0].at("message"));
+            }
+            CHECK(finals.back().at("id") == "ok");
+            CHECK(finals.back().at("finish_reason") == "length");
+            CHECK(h.fake().record().resets == 1);  // rejected requests never reach the backend
+        }
+    }
+
+    TEST_CASE("bad requests: an arrival reject's final reports the request's seed, or one drawn at arrival") {
+        EngineHarness h;
+        const Lines out = serve(
+            h,
+            {gen("t", {{"text", "x"}, {"seed", 7}, {"temperature", -0.1}}),
+             gen("u", {{"text", "x"}, {"seed", 7}, {"colour", 1}}),
+             gen("d", {{"text", "x"}, {"temperature", -0.1}})});
+        CHECK(of(out, "final", "t")[0].at("seed") == 7);
+        CHECK(of(out, "final", "u")[0].at("seed") == 7);
+        CHECK(of(out, "final", "d")[0].at("seed") != 0);  // 0 with probability 2^-64
+    }
+
+    TEST_CASE("bad requests: a duplicate of the running id gets a stderr error; that request ends normally") {
+        EngineHarness h({"fake.step_ms=20", "fake.eos_after=-1"});
+        h.start();
+        h.send(gen("a", {{"text", "x"}, {"max_tokens", 4}}));
+        REQUIRE(h.out().wait_for([](const Lines& l) { return count_tokens(l) >= 1; }));
+        h.send(gen("a", {{"text", "y"}, {"max_tokens", 2}}));
+        h.send(gen("ok", {{"text", "y"}, {"max_tokens", 2}}));
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines();
+        const Lines errors = of(h.err().lines(), "error");
+        REQUIRE(errors.size() == 1);
+        CHECK(errors[0].at("code") == "bad_request");
+        CHECK(errors[0].at("id") == "a");
+        REQUIRE(of(out, "final", "a").size() == 1);
+        CHECK(of(out, "final", "a")[0].at("finish_reason") == "length");
+        CHECK(token_ids(out, "a").size() == 4);
+        CHECK(of(out, "final", "ok")[0].at("finish_reason") == "length");
+    }
+
+    TEST_CASE("ending: EOS stops unless ignore_eos; max_tokens and the context give length") {
+        const Ids prompt = bytes("eos");
+        {
+            EngineHarness h({"fake.eos_after=5"});
+            const Lines out = serve(h, {gen("a", {{"tokens", prompt}, {"temperature", 0}})});
+            const Ids ids = token_ids(out, "a");
+            REQUIRE(ids.size() == 6);
+            CHECK(ids == expected_ids(prompt, 6, greedy, 5));
+            CHECK(ids.back() == 1);
+            // The EOS's piece: its special text, after U+FFFD for any byte still held back.
+            CHECK(of(out, "token", "a").back().at("text").get<std::string>().ends_with("<｜end▁of▁sentence｜>"));
+            CHECK(of(out, "final", "a")[0].at("finish_reason") == "stop");
+            CHECK_FALSE(of(out, "final", "a")[0].contains("stop_text"));
+        }
+        {
+            EngineHarness h({"fake.eos_after=5"});
+            const Lines out = serve(
+                h, {gen("a", {{"tokens", prompt}, {"temperature", 0}, {"ignore_eos", true}, {"max_tokens", 10}})});
+            CHECK(token_ids(out, "a").size() == 10);
+            CHECK(of(out, "final", "a")[0].at("finish_reason") == "length");
+        }
+        for (const bool with_max : {false, true}) {
+            CAPTURE(with_max);
+            EngineHarness h({"context_length=64", "fake.eos_after=-1"});
+            json f{{"tokens", bytes(std::string(60, 'p'))}, {"temperature", 0}};
+            if (with_max) {
+                f["max_tokens"] = 100;
+            }
+            const Lines out = serve(h, {gen("a", f)});
+            CHECK(token_ids(out, "a").size() == 4);
+            CHECK(of(out, "final", "a")[0].at("finish_reason") == "length");
+        }
+    }
+
+    TEST_CASE("ending: a stop string spanning the 3rd and 4th tokens ends the run after the 4th") {
+        // The prompt whose greedy tokens 1-4 are printable ASCII, so each piece is one character.
+        Ids prompt;
+        for (char c = 'a'; c <= 'z' && prompt.empty(); ++c) {
+            const Ids p = bytes(std::string("stop ") + c);
+            const Ids ids = expected_ids(p, 8, greedy, -1);
+            const std::string text = decode({ids.begin(), ids.begin() + 4});
+            const bool printable =
+                std::all_of(ids.begin(), ids.begin() + 4, [](std::int32_t id) { return id >= 3 + 32 && id < 3 + 127; });
+            if (printable && text.find(text.substr(2, 2)) == 2) {
+                prompt = p;
+            }
+        }
+        REQUIRE_FALSE(prompt.empty());
+        const Ids ids = expected_ids(prompt, 8, greedy, -1);
+        const std::string stop = decode({ids[2], ids[3]});
+        EngineHarness h({"fake.eos_after=-1"});
+        const Lines out = serve(
+            h, {gen("a", {{"tokens", prompt}, {"temperature", 0}, {"stop", {"never", stop}}, {"max_tokens", 8}})});
+        CHECK(token_ids(out, "a") == Ids(ids.begin(), ids.begin() + 4));
+        const json f = of(out, "final", "a")[0];
+        CHECK(f.at("finish_reason") == "stop");
+        CHECK(f.at("stop_text") == stop);
+    }
+
+    TEST_CASE("reproducible mode: greedy with seed 0, one sampling_overridden, blocking load before ready, no save") {
+        EngineHarness h({"reproducible=true", "fake.eos_after=-1"});
+        CHECK(h.config().get_bool("placement.profile.shipped_only"));
+        CHECK(h.config().source("placement.profile.shipped_only") == ttiom::engine::Source::reproducible);
+        const Ids prompt = bytes("repro");
+        const Lines out = serve(
+            h,
+            {gen("a", {{"tokens", prompt}, {"temperature", 0.8}, {"seed", 5}, {"max_tokens", 6}}),
+             gen("b", {{"tokens", prompt}, {"temperature", 0}, {"max_tokens", 6}})});
+        CHECK(token_ids(out, "a") == expected_ids(prompt, 6, greedy, -1));
+        CHECK(token_ids(out, "a") == token_ids(out, "b"));
+        const json f = of(out, "final", "a")[0];
+        CHECK(f.at("seed") == 0);
+        CHECK(f.at("reproducible") == true);
+        const Lines err = h.err().lines();
+        const Lines warnings = of(err, "warning");
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings[0].at("code") == "sampling_overridden");
+        const auto rec = h.fake().record();
+        CHECK(rec.initial_loads == std::vector<bool>{true});
+        CHECK(rec.save_calls == 0);
+        const auto at = [&](std::string_view type) {
+            return std::find_if(err.begin(), err.end(), [&](const json& l) { return l.at("type") == type; });
+        };
+        CHECK(at("cache_loaded") < at("ready"));
+        CHECK(at("ready") != err.end());
+    }
+
+    TEST_CASE("default mode: load_initial_experts without waiting, after ready") {
+        EngineHarness h;
+        h.start();
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "cache_loaded").empty(); }));
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines err = h.err().lines();
+        CHECK(h.fake().record().initial_loads == std::vector<bool>{false});
+        const auto at = [&](std::string_view type) {
+            return std::find_if(err.begin(), err.end(), [&](const json& l) { return l.at("type") == type; });
+        };
+        CHECK(at("ready") < at("cache_loaded"));
+        CHECK(of(err, "cache_loaded").size() == 1);
+    }
+
+    TEST_CASE("saves: after each request that reached the backend and at EOF; none for a queued cancel") {
+        EngineHarness h({"fake.step_ms=20", "fake.eos_after=-1"});
+        SaveRecorder rec(h, true);
+        h.start(&rec);
+        const json short_run{{"text", "x"}, {"max_tokens", 2}};
+        h.send(
+            gen("a", {{"text", "x"}, {"max_tokens", 1000}}).dump() + "\n" + gen("b", short_run).dump() + "\n" +
+            gen("d", short_run).dump() + "\n" + gen("c", short_run).dump() + "\n" + cancel("d").dump() + "\n");
+        REQUIRE(h.out().wait_for([](const Lines& l) { return count_tokens(l) >= 1; }));
+        h.send(cancel("a"));
+        REQUIRE(h.out().wait_for([](const Lines& l) { return of(l, "final").size() == 4; }));
+        h.close();
+        CHECK(h.join() == 0);
+        CHECK(rec.last_finals() == std::vector<std::string>{"a", "b", "c", "c"});
+        CHECK(h.fake().record().saves == 4);
+        CHECK(of(h.out().lines(), "final", "d")[0].at("finish_reason") == "cancel");
+        CHECK(of(h.out().lines(), "final", "a")[0].at("finish_reason") == "cancel");
+        CHECK(of(h.err().lines(), "warning").empty());
+    }
+
+    TEST_CASE("saves: none for a read-only or a shipped-only profile; a failed save warns and the loop goes on") {
+        for (const char* set : {"placement.profile.read_only=true", "placement.profile.shipped_only=true"}) {
+            CAPTURE(set);
+            EngineHarness h({set});
+            serve(h, {gen("a", {{"text", "x"}, {"max_tokens", 2}})});
+            CHECK(h.fake().record().save_calls == 0);
+        }
+        EngineHarness h;
+        SaveRecorder rec(h, false);
+        const json f{{"text", "x"}, {"max_tokens", 2}};
+        h.send(gen("a", f).dump() + "\n" + gen("b", f).dump() + "\n");
+        h.close();
+        h.start(&rec);
+        CHECK(h.join() == 0);
+        CHECK(of(h.out().lines(), "final").size() == 2);
+        const Lines warnings = of(h.err().lines(), "warning");
+        CHECK(warnings.size() == 3);
+        for (const json& w : warnings) {
+            CHECK(w.at("code") == "profile_save_failed");
+        }
+    }
+
+    TEST_CASE("fail from another thread: finals error running first, then queue order, then fatal, then silence") {
+        EngineHarness h({"fake.step_ms=50", "fake.eos_after=-1"});
+        h.start();
+        const json f{{"text", "x"}, {"max_tokens", 1000}};
+        h.send(gen("a", f).dump() + "\n" + gen("b", f).dump() + "\n" + gen("c", f).dump() + "\n");
+        REQUIRE(h.out().wait_for([](const Lines& l) { return count_tokens(l) >= 1; }));
+        h.engine().fail(5, "step_timeout", "a step made no progress");
+        h.engine().fail(3, "startup_failed", "a later call is ignored");
+        CHECK(h.join() == 5);
+        const Lines out = h.out().lines();
+        const Lines err = h.err().lines();
+        const Lines finals = of(out, "final");
+        REQUIRE(finals.size() == 3);
+        CHECK(finals[0].at("id") == "a");
+        CHECK(finals[1].at("id") == "b");
+        CHECK(finals[2].at("id") == "c");
+        for (const json& fin : finals) {
+            CHECK(fin.at("finish_reason") == "error");
+            CHECK(fin.at("error").at("code") == "step_timeout");
+        }
+        CHECK(finals[0].at("completion_tokens").get<std::size_t>() >= 1);
+        CHECK(out.back() == finals[2]);
+        REQUIRE(of(err, "fatal").size() == 1);
+        CHECK(err.back().at("type") == "fatal");
+        CHECK(err.back().at("code") == "step_timeout");
+        h.engine().warning("promotion_failed", "after the fail");
+        CHECK(h.out().lines().size() == out.size());
+        CHECK(h.err().lines().size() == err.size());
+        CHECK(h.fake().record().save_calls == 0);
+    }
+
+    TEST_CASE("fail before run: finals error for the queued requests and a fatal; run makes no backend call") {
+        EngineHarness h;
+        h.engine().start_input();
+        const json f{{"text", "x"}, {"max_tokens", 2}};
+        h.send(gen("a", f).dump() + "\n" + gen("b", f).dump() + "\n" + cancel("marker").dump() + "\n");
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "warning").empty(); }));  // both queued
+        h.engine().fail(3, "startup_failed", "no device");
+        const Lines finals = of(h.out().lines(), "final");
+        REQUIRE(finals.size() == 2);
+        CHECK(finals[0].at("id") == "a");
+        CHECK(finals[1].at("id") == "b");
+        CHECK(finals[1].at("finish_reason") == "error");
+        CHECK(of(h.err().lines(), "fatal").size() == 1);
+        h.start();
+        CHECK(h.join() == 3);
+        CHECK(h.fake().record().initial_loads.empty());
+        CHECK(h.fake().record().resets == 0);
+        CHECK(of(h.err().lines(), "ready").empty());
+    }
+
+    TEST_CASE("a backend exception: finals error, fatal backend_error, exit 4, no save") {
+        EngineHarness h({"fake.throw_at_step=2", "fake.step_ms=10", "fake.eos_after=-1"});
+        const json f{{"text", "x"}, {"max_tokens", 10}};
+        h.send(gen("a", f).dump() + "\n" + gen("b", f).dump() + "\n");
+        h.start();
+        CHECK(h.join() == 4);
+        const Lines finals = of(h.out().lines(), "final");
+        REQUIRE(finals.size() == 2);
+        CHECK(finals[0].at("id") == "a");
+        CHECK(finals[0].at("error").at("code") == "backend_error");
+        CHECK(finals[1].at("id") == "b");
+        const Lines fatal = of(h.err().lines(), "fatal");
+        REQUIRE(fatal.size() == 1);
+        CHECK(fatal[0].at("code") == "backend_error");
+        CHECK(fatal[0].at("message").get<std::string>().find("throw_at_step") != std::string::npos);
+        CHECK(h.fake().record().save_calls == 0);
+    }
+
+    TEST_CASE("request_stop: the running and queued requests end with cancel, then the exit save, run returns 0") {
+        EngineHarness h({"fake.step_ms=50", "fake.eos_after=-1"});
+        SaveRecorder rec(h, true);
+        h.start(&rec);
+        const json f{{"text", "x"}, {"max_tokens", 1000}};
+        h.send(gen("a", f).dump() + "\n" + gen("b", f).dump() + "\n");
+        REQUIRE(h.out().wait_for([](const Lines& l) { return count_tokens(l) >= 1; }));
+        h.engine().request_stop();
+        CHECK(h.join() == 0);  // stdin still open
+        const Lines finals = of(h.out().lines(), "final");
+        REQUIRE(finals.size() == 2);
+        CHECK(finals[0].at("id") == "b");
+        CHECK(finals[0].at("finish_reason") == "cancel");
+        CHECK(finals[1].at("id") == "a");
+        CHECK(finals[1].at("finish_reason") == "cancel");
+        // One save after the cancelled running request's final (it reached the backend), one at exit.
+        CHECK(h.fake().record().saves == 2);
+        CHECK(rec.last_finals() == std::vector<std::string>{"a", "a"});
+    }
+
+    TEST_CASE("fail from another thread during the exit save: run returns only after the fatal is written") {
+        // Regression (Review R1-1): run read the atomic `failed` and returned while fail() was still writing.
+        class FailInSave final : public Forwarding {
+        public:
+            using Forwarding::Forwarding;
+            ~FailInSave() override {
+                if (failer_.joinable()) {
+                    failer_.join();
+                }
+            }
+            FailInSave(const FailInSave&) = delete;
+            FailInSave& operator=(const FailInSave&) = delete;
+            bool save_profile() override {
+                h_.err().slow_next_line(std::chrono::milliseconds(300));
+                failer_ = std::thread([this] { h_.engine().fail(5, "step_timeout", "during the exit save"); });
+                CHECK(h_.err().wait_slow_started());  // fail() is inside its fatal's write
+                return fake_.save_profile();
+            }
+
+        private:
+            std::thread failer_;
+        };
+        EngineHarness h;
+        FailInSave backend(h);
+        h.start(&backend);
+        // The async cache_loaded must not be the slow line.
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "cache_loaded").empty(); }));
+        h.close();
+        CHECK(h.join() == 5);
+        const Lines err = h.err().lines();
+        REQUIRE(!err.empty());
+        CHECK(err.back().at("type") == "fatal");
+        CHECK(err.back().at("code") == "step_timeout");
+    }
+
+    TEST_CASE("fail during the prefill: the running request's final error reports its prompt length") {
+        class FailInPrefill final : public Forwarding {
+        public:
+            using Forwarding::Forwarding;
+            bool prefill(std::span<const std::int32_t> ids, const ttiom::engine::Progress& p) override {
+                h_.engine().fail(5, "step_timeout", "in the prefill");
+                return fake_.prefill(ids, p);
+            }
+        };
+        EngineHarness h;
+        FailInPrefill backend(h);
+        h.send(gen("a", {{"text", "hello"}, {"max_tokens", 2}}));
+        h.close();
+        h.start(&backend);
+        CHECK(h.join() == 5);
+        const Lines finals = of(h.out().lines(), "final");
+        REQUIRE(finals.size() == 1);
+        CHECK(finals[0].at("finish_reason") == "error");
+        CHECK(finals[0].at("prompt_tokens") == 5);
+        CHECK(finals[0].at("completion_tokens") == 0);
+    }
+
+    TEST_CASE("a failing stdout is handled as request_stop") {
+        EngineHarness h({"fake.eos_after=-1"}, {.out_fails_after = 3});
+        h.start();
+        h.send(gen("a", {{"text", "x"}, {"max_tokens", 100000}}));
+        CHECK(h.join() == 0);  // stdin still open
+        CHECK(h.out().raw().size() == 3);
+        CHECK(h.fake().record().windows.size() < 100);
+    }
+
+    TEST_CASE("stderr: t on every line, code and message on warnings and errors; promotion_failed; diag per level") {
+        for (const char* level : {"info", "warning"}) {
+            CAPTURE(level);
+            EngineHarness h({std::string("log.level=") + level, "fake.warn_at_step=1"});
+            const json f{{"text", "x"}, {"max_tokens", 3}};
+            const Lines out = serve(h, {gen("a", f), gen("b", f), json{{"type", "generate"}}});
+            CHECK(of(out, "final", "a")[0].at("finish_reason") == "length");
+            const Lines err = h.err().lines();
+            for (const json& l : err) {
+                CAPTURE(l.dump());
+                CHECK(l.contains("t"));
+                if (l.at("type") == "warning" || l.at("type") == "error") {
+                    CHECK(l.at("code").is_string());
+                    CHECK(l.at("message").is_string());
+                }
+            }
+            const Lines warnings = of(err, "warning");
+            REQUIRE(warnings.size() == 1);
+            CHECK(warnings[0].at("code") == "promotion_failed");
+            CHECK(of(err, "error").size() == 1);
+            const Lines diags = of(err, "diag");
+            if (std::string_view(level) == "info") {
+                REQUIRE(diags.size() == 2);
+                CHECK(diags[0].at("id") == "a");
+                CHECK(diags[0].at("prompt_tokens") == 1);
+                CHECK(diags[0].at("completion_tokens") == 3);
+                CHECK(diags[0].at("hot_share") == 0.5);
+                CHECK(diags[0].contains("prefill_tok_s"));
+                CHECK(diags[0].contains("decode_tok_s"));
+            } else {
+                CHECK(diags.empty());
+            }
+        }
+    }
+}

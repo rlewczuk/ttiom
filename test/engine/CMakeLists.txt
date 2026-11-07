@@ -4,7 +4,9 @@
 add_executable(test_engine
         test_codec.cpp
         test_config.cpp
+        test_engine_requests.cpp
         test_fake_backend.cpp
+        support/engine_harness.hpp
 )
 
 # The codec tests use TOKENIZER's tiny vocabulary (test/tokenizer/tiny_gguf.hpp includes tokenizer/unicode.h).
@@ -28,3 +30,4 @@ target_compile_definitions(test_engine
 
 ttiom_add_test(NAME host_engine_config COMMAND test_engine --test-suite=config LABEL host)
 ttiom_add_test(NAME host_engine_seam COMMAND test_engine --test-suite=seam LABEL host)
+ttiom_add_test(NAME host_engine_requests COMMAND test_engine --test-suite=requests LABEL host)

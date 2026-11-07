@@ -1,0 +1,55 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <chrono>
+#include <cstdint>
+#include <istream>
+#include <memory>
+#include <nlohmann/json.hpp>
+#include <ostream>
+#include <string_view>
+#include <thread>
+
+#include "ttiom/engine/backend.hpp"
+
+// The request loop (002-ENGINE/ENGINE/REQUESTS spec § Interfaces): the stdin reader, the queue, the Step Thread's
+// serve loop, the stdout and stderr events and the failure path.
+namespace ttiom::engine {
+
+class Config;
+class Codec;
+
+namespace detail {
+struct EngineState;
+}
+
+class Engine final : public Notices {
+public:
+    using Clock = std::chrono::steady_clock;
+    // Starts nothing; `t` counts from `start`. The config is read here only. `in` (and its streambuf) must stay
+    // valid until it reaches EOF or the process ends: a reader still blocked on it outlives the engine.
+    Engine(
+        const Config&, std::istream& in, std::ostream& out, std::ostream& err, Clock::time_point start = Clock::now());
+    ~Engine() override;  // never waits for input: a reader still blocked on `in` is detached
+    Engine(const Engine&) = delete;
+    Engine& operator=(const Engine&) = delete;
+
+    void start_input();  // startup step 1: the reader starts, requests queue; idempotent
+    // start_input(), ready/cache_loaded, serve until EOF or request_stop(); returns 0, or the fail() code.
+    int run(Backend&, const Codec&);
+    void request_stop() noexcept;  // any thread
+    // Any thread; the first call wins. Finals `error` for the running and queued requests, then `fatal`; the
+    // engine writes nothing afterwards and run() makes no Backend call and returns exit_code.
+    void fail(int exit_code, std::string_view code, std::string_view message) noexcept;
+
+    void warning(std::string_view code, std::string_view message) override;
+    void cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed) override;
+    void diag(const nlohmann::json& fields) override;
+
+private:
+    std::shared_ptr<detail::EngineState> state_;  // shared with the reader, which may outlive the engine
+    std::thread reader_;
+};
+
+}  // namespace ttiom::engine

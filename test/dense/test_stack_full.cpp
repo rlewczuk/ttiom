@@ -148,7 +148,7 @@ TEST_SUITE("stack") {
         const std::size_t banks = device.allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
         const auto lofi = ttiom::dense::matmul_config(tt::tt_metal::MathFidelity::LoFi);
         const auto hifi4 = ttiom::dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4);
-        const auto zeros = [&](ttnn::Shape shape, ttnn::DataType dtype) {
+        const auto zeros = [&](const ttnn::Shape& shape, ttnn::DataType dtype) {
             return ttnn::zeros(shape, dtype, ttnn::Layout::TILE, std::ref(device), tt::tt_metal::MemoryConfig{});
         };
         const auto measure =

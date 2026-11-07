@@ -24,6 +24,10 @@ namespace {
 using dense::Mode;
 using placement::Phase;
 using placement::Placement;
+using ::ttiom::HotPick;
+using ::ttiom::InitialLoadReport;
+using ::ttiom::MoeOptions;
+namespace host = ::ttiom::host;
 
 // One MoeStep over the fakes, prepared at 32 and kChunk rows unless prepare is false.
 struct Rig {
@@ -74,6 +78,9 @@ bool fits(const Rig& rig) {
 }
 
 }  // namespace
+}  // namespace ttiom::test::moe
+
+using namespace ttiom::test::moe;
 
 TEST_CASE("MOE: policy choice") {
     placement::Config config;
@@ -580,5 +587,3 @@ TEST_CASE("MOE: trace and timings") {
         }
     }
 }
-
-}  // namespace ttiom::test::moe

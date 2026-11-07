@@ -73,7 +73,7 @@ HashTables HashTables::from(const gguf::Reader& reader) {
     }
     const io::DirectReader io(path, false);
     // The tensor `name` of `type` and ne, read whole.
-    const auto tensor = [&]<class T>(const std::string& name, gguf::Type type, std::vector<std::uint64_t> ne) {
+    const auto tensor = [&]<class T>(const std::string& name, gguf::Type type, const std::vector<std::uint64_t>& ne) {
         const gguf::TensorInfo* t = reader.find(name);
         if (t == nullptr) {
             fail(path, "no tensor " + name);
@@ -102,9 +102,10 @@ HashTables HashTables::from(const gguf::Reader& reader) {
             fail(path, "deepseek41.engram.num_embeddings[" + std::to_string(t) + "] is not positive");
         }
         table.rows = static_cast<std::uint64_t>(num_embeddings[t]);
-        std::copy_n(primes.begin() + t * kColumns, kColumns, table.primes.begin());
-        std::copy_n(offsets.begin() + t * kColumns, kColumns, table.offsets.begin());
-        std::copy_n(multipliers.begin() + t * 4, 4, table.multipliers.begin());
+        const auto at = std::ptrdiff_t{t} * kColumns;
+        std::copy_n(primes.begin() + at, kColumns, table.primes.begin());
+        std::copy_n(offsets.begin() + at, kColumns, table.offsets.begin());
+        std::copy_n(multipliers.begin() + (std::ptrdiff_t{t} * 4), 4, table.multipliers.begin());
     }
     h.token_map = token_map;
     const auto pad_token = reader.get<std::uint32_t>("deepseek41.engram_pad_token_id");

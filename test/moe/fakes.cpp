@@ -37,9 +37,9 @@ public:
         w_.add("allocate_scan");
         w_.scan_slots.assign(slots.begin(), slots.end());
     }
-    void write_picks(int layer, int R, std::span<const HotPick> picks) override {
+    void write_picks(int layer, int R, std::span<const HotPick> hot) override {
         w_.add("write_picks " + std::to_string(layer));
-        w_.write_picks.push_back({.layer = layer, .R = R, .picks = {picks.begin(), picks.end()}});
+        w_.write_picks.push_back({.layer = layer, .R = R, .picks = {hot.begin(), hot.end()}});
         if (R == max_rows_) {
             prefill_layer_ = layer;
         }
@@ -61,12 +61,12 @@ private:
 class FakeCold final : public ttiom::moe::ColdSeam {
 public:
     explicit FakeCold(World& w) : w_(w) {}
-    void run(int layer, std::span<const float>, int n_rows, std::span<const host::ColdPick> picks, std::span<float> y)
+    void run(int layer, std::span<const float>, int n_rows, std::span<const host::ColdPick> cold, std::span<float> y)
         override {
         w_.add("cold_run " + std::to_string(layer));
-        w_.cold_runs.push_back({.layer = layer, .n_rows = n_rows, .picks = {picks.begin(), picks.end()}});
+        w_.cold_runs.push_back({.layer = layer, .n_rows = n_rows, .picks = {cold.begin(), cold.end()}});
         std::vector<std::vector<std::pair<int, float>>> rows(static_cast<std::size_t>(n_rows));
-        for (const host::ColdPick& p : picks) {
+        for (const host::ColdPick& p : cold) {
             rows.at(static_cast<std::size_t>(p.row)).emplace_back(p.expert, p.weight);
         }
         for (int r = 0; r < n_rows; ++r) {

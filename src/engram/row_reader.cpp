@@ -116,14 +116,16 @@ void RowReader::State::run(const Task& task) noexcept {
             const std::size_t first_slot = job.pairs[i] & 0xFFFFFFFFu;
             if (auto* raw = std::get_if<std::span<std::byte>>(&job.sink)) {
                 for (; i < task.end && (job.pairs[i] >> 32) == id; ++i) {
-                    std::copy(row.begin(), row.end(), raw->begin() + (job.pairs[i] & 0xFFFFFFFFu) * engram_row_bytes);
+                    const std::size_t slot = job.pairs[i] & 0xFFFFFFFFu;
+                    std::copy(row.begin(), row.end(), raw->subspan(slot * engram_row_bytes).begin());
                 }
             } else {
                 auto& rows = std::get<std::span<bfloat16>>(job.sink);
                 const auto first = rows.subspan(first_slot * kRowValues).first<kRowValues>();
                 dequantize_row(row, first);
                 for (++i; i < task.end && (job.pairs[i] >> 32) == id; ++i) {
-                    std::copy(first.begin(), first.end(), rows.begin() + (job.pairs[i] & 0xFFFFFFFFu) * kRowValues);
+                    const std::size_t slot = job.pairs[i] & 0xFFFFFFFFu;
+                    std::copy(first.begin(), first.end(), rows.subspan(slot * kRowValues).begin());
                 }
             }
         }

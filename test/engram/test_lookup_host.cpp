@@ -189,7 +189,7 @@ std::vector<std::int32_t> random_tokens(std::size_t n, unsigned seed) {
 // Layer index t's ids of a Hasher output [rows, kTables, kColumns], in token order.
 std::vector<std::uint32_t> layer_ids(std::span<const std::uint32_t> ids, int t) {
     std::vector<std::uint32_t> out;
-    for (std::size_t r = 0; r < ids.size() / (kTables * kColumns); ++r) {
+    for (std::size_t r = 0; r < ids.size() / (std::size_t{kTables} * kColumns); ++r) {
         const auto row = ids.subspan((r * kTables + t) * kColumns, kColumns);
         out.insert(out.end(), row.begin(), row.end());
     }
@@ -259,7 +259,7 @@ TEST_CASE("LOOKUP: hash refuses a gap and an unknown token") {
     const std::vector<std::int32_t> all{0, 1, 2, 5};
     const auto whole = fresh.hash(Step{Mode::Prefill, all, 0, ttiom::dense::Logits::None});
     const auto last = hasher.hash(Step{Mode::Decode, next, 3, ttiom::dense::Logits::None});
-    CHECK(std::vector(whole.end() - kTables * kColumns, whole.end()) == last);
+    CHECK(std::vector(whole.end() - (std::ptrdiff_t{kTables} * kColumns), whole.end()) == last);
 }
 
 TEST_CASE("LOOKUP: hash tables from the Engram File") {

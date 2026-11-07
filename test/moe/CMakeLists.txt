@@ -125,3 +125,31 @@ ttiom_add_test(NAME moe_repro_fast COMMAND test_moe_repro --test-case=fast
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 ttiom_add_test(NAME moe_repro_full COMMAND test_moe_repro --test-case=full
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+
+# The Epic's acceptance items 6 and 7 on 40-layer stacks with the "auto" budget (002-ENGINE/MOE/TIMING). Both exit 77
+# while $TTIOM_MODEL_DIR holds no manifest.json; peak RSS ~77 GB (overlap) and ~97 GB (initial_load), mostly the
+# mapped ISTA shards. Besides tt-metal's kernel cache (0 warm), each writes tt-metal's generated/ logs (~2.5 MiB per
+# stack open, 40 layers' programs).
+# - moe_overlap: Reproducible Mode decode after s2 with overlap = false, then with overlap; over the decode layer steps
+#   with Hot and Cold picks (3128 per run), the median layer_ms with overlap saves ≥ 0.7 × the median min(device_ms,
+#   cpu_ms). 175 s on a quiet machine (1-min load 9.5 → 4.6, io full avg60 1.0 → 8.2 during its own loads; margin
+#   0.31 ms); two routing traces of ~0.8 MB each under TMPDIR, removed on a pass (6.8 MiB written in all).
+# - moe_initial_load: requests during load_initial_experts(wait = false), pool 24 and a slower Promotion pipeline
+#   (157 decode steps during the 57 s load): residency changing only in begin, no failed load, no step over 30 s.
+#   198 s on a quiet machine (1-min load 13.7 → 9.5, io full avg60 0.6 → 1.0); no file of its own (2.7 MiB in all).
+# Run each as its own job:
+#   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^moe_overlap$'
+#   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^moe_initial_load$'
+add_executable(test_moe_timing
+        test_moe_timing.cpp
+)
+
+target_link_libraries(test_moe_timing
+    PRIVATE
+        ttiom_moe_testkit
+)
+
+ttiom_add_test(NAME moe_overlap COMMAND test_moe_timing --test-case=overlap
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+ttiom_add_test(NAME moe_initial_load COMMAND test_moe_timing --test-case=initial_load
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)

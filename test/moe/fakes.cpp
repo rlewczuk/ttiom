@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -26,9 +27,11 @@ void sleep_ms(int ms) {
     }
 }
 
+// DEVEXP's contract: at R = max_rows, enqueue() reads the prefill tables, which hold the picks of the layer of the
+// last write_picks() at that R (none at first).
 class FakeHot final : public ttiom::moe::HotSeam {
 public:
-    explicit FakeHot(World& w) : w_(w) {}
+    FakeHot(World& w, int max_rows) : w_(w), max_rows_(max_rows) {}
     std::uint64_t scan_bytes(int slots) const override { return kScanPerSlot * static_cast<std::uint64_t>(slots); }
     void allocate_scan(std::span<const std::uint16_t> slots) override {
         w_.add("allocate_scan");
@@ -37,13 +40,21 @@ public:
     void write_picks(int layer, int R, std::span<const HotPick> picks) override {
         w_.add("write_picks " + std::to_string(layer));
         w_.write_picks.push_back({.layer = layer, .R = R, .picks = {picks.begin(), picks.end()}});
+        if (R == max_rows_) {
+            prefill_layer_ = layer;
+        }
     }
-    void enqueue(int layer, const SlotTensors&, const ttnn::Tensor&, ttnn::Tensor&) override {
+    void enqueue(int layer, const SlotTensors&, const ttnn::Tensor& x_fp8, ttnn::Tensor&) override {
+        if (static_cast<int>(x_fp8.logical_shape()[-2]) == max_rows_ && prefill_layer_ != layer) {
+            throw std::logic_error("FakeHot: the prefill tables hold another layer's picks: write_picks() first");
+        }
         w_.add("enqueue " + std::to_string(layer));
     }
 
 private:
     World& w_;
+    int max_rows_;
+    int prefill_layer_ = -1;
 };
 
 // HOSTEXP's contract: y = 0 for rows without picks, else cold_value of the row's picks in every column.
@@ -138,9 +149,9 @@ private:
 class FakeBackend final : public ttiom::moe::Backend {
 public:
     explicit FakeBackend(World& w) : w_(w) {}
-    std::unique_ptr<ttiom::moe::HotSeam> make_hot(int) override {
+    std::unique_ptr<ttiom::moe::HotSeam> make_hot(int max_rows) override {
         w_.add("make_hot");
-        return std::make_unique<FakeHot>(w_);
+        return std::make_unique<FakeHot>(w_, max_rows);
     }
     std::unique_ptr<ttiom::moe::ColdSeam> make_cold(int) override {
         w_.add("make_cold");
@@ -312,6 +323,17 @@ void Driver::run(dense::Mode mode, std::int64_t start_pos, int rows) {
         step.combine(dev, out);
     }
     step.end(s);
+}
+
+void Driver::open_segments(int R) {
+    ttnn::Tensor out = host_tensor(R);
+    for (int layer = 0; layer < kLayers; ++layer) {
+        if (layer > 0) {
+            step.combine({.layer = layer - 1, .x_fp8 = host_tensor(R)}, out);
+        }
+        step.hot({.layer = layer, .x_fp8 = host_tensor(R)});
+    }
+    step.combine({.layer = kLayers - 1, .x_fp8 = host_tensor(R)}, out);
 }
 
 }  // namespace ttiom::test::moe

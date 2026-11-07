@@ -338,6 +338,36 @@ TEST_CASE("MOE: prepare order") {
     }
 }
 
+// LayerStack's open runs hot and combine of every layer, the chunk shape first, before any begin or route
+// (002-ENGINE/MOE/DEVICE: DEVEXP's prefill tables held no layer's picks, so the open threw).
+TEST_CASE("MOE: open's warm-up: hot and combine at both shapes before any begin or route") {
+    Placement p = uniform(0);
+    p.slots[2] = 4;
+    p.slots[3] = 4;
+    Rig rig({p});
+    Driver d = rig.driver();
+    rig.world.log.clear();
+    CHECK_NOTHROW(d.open_segments(kChunk));
+    CHECK_NOTHROW(d.open_segments(kDecodeRows));
+    CHECK(rig.world.count("enqueue 2") == 2);
+    CHECK(rig.world.count("enqueue 3") == 2);
+    // The chunk shape's prefill work ran once per Hot layer at open, on picks that add exactly 0.
+    for (const int layer : {2, 3}) {
+        CAPTURE(layer);
+        const auto it = std::find_if(rig.world.write_picks.begin(), rig.world.write_picks.end(), [&](const auto& w) {
+            return w.layer == layer;
+        });
+        REQUIRE(it != rig.world.write_picks.end());
+        CHECK(it->R == kChunk);
+        REQUIRE(it->picks.size() == 1);
+        CHECK(it->picks[0].weight == 0.0f);
+    }
+    CHECK(rig.world.write_picks.size() == 2);
+    // The next step's route writes the tables itself.
+    d.run(Mode::Prefill, 0, 40);
+    CHECK(rig.world.write_picks.size() == 2 + 2);
+}
+
 TEST_CASE("MOE: forced") {
     const Placement forced = uniform(2);
     SUBCASE("never calls the Policy") {

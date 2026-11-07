@@ -135,6 +135,9 @@ struct Driver {
     std::function<void(int layer)> after_route;
     std::function<void(int layer)> after_cold;
     void run(dense::Mode mode, std::int64_t start_pos, int rows);
+    // The device phases of every segment at R rows, as LayerStack's open runs them before and during its captures
+    // (docs/architecture.md § 6.3): per layer combine of the one before, then hot; combine of 39 last. No host phase.
+    void open_segments(int R);
 };
 
 }  // namespace ttiom::test::moe

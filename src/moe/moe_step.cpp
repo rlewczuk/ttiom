@@ -231,6 +231,12 @@ struct MoeStep::Impl {
     void hot_phase(const dense::MoeDeviceInput& in) {
         const int R = static_cast<int>(in.x_fp8.logical_shape()[-2]);
         if (placement.slots[in.layer] > 0) {
+            if (R > decode_rows && (!pending || pending->layer != in.layer)) {
+                // Open's warm-up (docs/architecture.md § 6.3) runs the chunk shape with no route: one pick of weight
+                // 0 runs the prefill ops once, before the captures, and adds exactly 0. The next route rewrites it.
+                const HotPick none{.row = 0, .expert = 0, .slot = 0, .weight = 0.0f};
+                hot->write_picks(in.layer, R, std::span(&none, 1));
+            }
             hot->enqueue(in.layer, the_cache().slots(in.layer), in.x_fp8, work->hot_sum(R));
         } else if (any_slots) {
             // The Hot sum is shared by all layers: it still holds an earlier layer's sum.

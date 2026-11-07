@@ -19,6 +19,7 @@
 
 #include "tokenizer/bpe.hpp"
 #include "tokenizer/unicode.h"
+#include "tokenizer/utf8.hpp"
 #include "ttiom/loader/gguf.hpp"
 
 namespace ttiom {
@@ -32,55 +33,6 @@ using tokenizer_detail::Vocab;
 constexpr std::int32_t TYPE_NORMAL = 1;
 constexpr std::int32_t TYPE_CONTROL = 3;
 constexpr std::int32_t TYPE_USER_DEFINED = 4;
-
-// Decodes the UTF-8 in `in` into `out` as Rust's String::from_utf8_lossy (which
-// HF uses) does: one U+FFFD per maximal ill-formed subpart (Unicode § 3.9). Unless
-// `final`, stops before a trailing sequence that is still incomplete. Returns the
-// bytes consumed.
-std::size_t append_lossy_utf8(std::string_view in, std::string& out, bool final) {
-    static constexpr std::string_view replacement = "\xEF\xBF\xBD";
-    std::size_t i = 0;
-    while (i < in.size()) {
-        const auto b0 = static_cast<unsigned char>(in[i]);
-        if (b0 < 0x80) {
-            out += static_cast<char>(b0);
-            ++i;
-            continue;
-        }
-        // The length of the sequence b0 starts, and the range of its second byte.
-        std::size_t length = 0;
-        unsigned char lo = 0x80;
-        unsigned char hi = 0xBF;
-        if (b0 >= 0xC2 && b0 <= 0xDF) {
-            length = 2;
-        } else if (b0 >= 0xE0 && b0 <= 0xEF) {
-            length = 3;
-            lo = b0 == 0xE0 ? 0xA0 : 0x80;
-            hi = b0 == 0xED ? 0x9F : 0xBF;
-        } else if (b0 >= 0xF0 && b0 <= 0xF4) {
-            length = 4;
-            lo = b0 == 0xF0 ? 0x90 : 0x80;
-            hi = b0 == 0xF4 ? 0x8F : 0xBF;
-        }
-        std::size_t n = 1;  // bytes of the sequence seen to be well formed so far
-        while (length > 0 && n < length && i + n < in.size()) {
-            const auto b = static_cast<unsigned char>(in[i + n]);
-            if (n == 1 ? (b < lo || b > hi) : (b < 0x80 || b > 0xBF)) {
-                break;
-            }
-            ++n;
-        }
-        if (n == length) {
-            out.append(in.substr(i, n));
-        } else if (length > 0 && i + n == in.size() && !final) {
-            break;  // may still complete
-        } else {
-            out += replacement;
-        }
-        i += n;
-    }
-    return i;
-}
 
 std::runtime_error bad_vocab(const gguf::Reader& shard, const std::string& reason) {
     return std::runtime_error(shard.path().string() + ": tokenizer: " + reason);
@@ -233,7 +185,7 @@ std::string Tokenizer::decode(std::span<const TokenId> ids) const {
     }
     std::string out;
     out.reserve(bytes.size());
-    append_lossy_utf8(bytes, out, true);
+    tokenizer_detail::append_lossy_utf8(bytes, out, true);
     return out;
 }
 
@@ -249,13 +201,13 @@ std::string Tokenizer::Decoder::push(TokenId id) {
     impl.check_id(id);
     pending_ += impl.bytes[static_cast<std::size_t>(id)];
     std::string out;
-    pending_.erase(0, append_lossy_utf8(pending_, out, false));
+    pending_.erase(0, tokenizer_detail::append_lossy_utf8(pending_, out, false));
     return out;
 }
 
 std::string Tokenizer::Decoder::flush() {
     std::string out;
-    append_lossy_utf8(pending_, out, true);
+    tokenizer_detail::append_lossy_utf8(pending_, out, true);
     pending_.clear();
     return out;
 }

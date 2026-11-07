@@ -13,4 +13,5 @@ target_sources(libttiom
         unicode-data.cpp
         unicode-data.h
         unicode-overrides.inc
+        utf8.hpp
 )

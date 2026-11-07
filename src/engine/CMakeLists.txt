@@ -1,12 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# The engine library (002-ENGINE/ENGINE), part of libttiom: the config key registry so far.
+# The engine library (002-ENGINE/ENGINE), part of libttiom: the config key registry, the Backend seam,
+# the codecs and FakeBackend.
 target_sources(libttiom
     PRIVATE
+        codec.cpp
         config.cpp
+        device_backend.cpp
+        fake_backend.cpp
         build_info.hpp
         ${CMAKE_CURRENT_BINARY_DIR}/build_info.cpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/engine/backend.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/engine/codec.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/engine/config.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/engine/fake_backend.hpp
 )
 
 # The config event's build info, regenerated at every build without a reconfigure: the script rewrites

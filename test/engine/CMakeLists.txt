@@ -2,7 +2,15 @@
 
 # The engine's tests (002-ENGINE/ENGINE): one executable, one ctest entry host_engine_<part> per part's suite.
 add_executable(test_engine
+        test_codec.cpp
         test_config.cpp
+        test_fake_backend.cpp
+)
+
+# The codec tests use TOKENIZER's tiny vocabulary (test/tokenizer/tiny_gguf.hpp includes tokenizer/unicode.h).
+target_include_directories(test_engine
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
 )
 
 target_link_libraries(test_engine
@@ -19,3 +27,4 @@ target_compile_definitions(test_engine
 )
 
 ttiom_add_test(NAME host_engine_config COMMAND test_engine --test-suite=config LABEL host)
+ttiom_add_test(NAME host_engine_seam COMMAND test_engine --test-suite=seam LABEL host)

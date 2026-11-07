@@ -74,8 +74,10 @@ step_static() {
     cppcheck --project="$top/build/compile_commands.json" --enable=warning,performance,portability \
         --suppress=missingIncludeSystem --suppress='*:/usr/*' --error-exitcode=1 --quiet >> "$log" 2>&1
     local rc=$?
+    # forward-declaration-namespace: tt-metal's mesh_device.hpp declares tt::tt_metal::ThreadPool, so every file that
+    # also sees ttiom::host::ThreadPool (src/moe) is flagged in that system header, where no NOLINT can go.
     run-clang-tidy-20 -p "$top/build" -quiet -warnings-as-errors='*' \
-        -checks='-*,bugprone-*,performance-*,clang-analyzer-*,-bugprone-easily-swappable-parameters' \
+        -checks='-*,bugprone-*,performance-*,clang-analyzer-*,-bugprone-easily-swappable-parameters,-bugprone-forward-declaration-namespace' \
         -header-filter="^$top/(src|include|app|test)/" "^$top/(src|app|test)/" >> "$log" 2>&1 || rc=1
     return $rc
 }

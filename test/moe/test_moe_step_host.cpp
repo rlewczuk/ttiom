@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// MoeStep's host logic (002-ENGINE/MOE/STEP acceptance): fakes of its seams, a recording Policy, a real Usage Profile
+// and a real routing trace.
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "fakes.hpp"
+#include "moe/testing.hpp"
+#include "ttiom/placement/trace.hpp"
+
+namespace ttiom::test::moe {
+namespace {
+
+using dense::Mode;
+using placement::Phase;
+using placement::Placement;
+
+// One MoeStep over the fakes, prepared at 32 and kChunk rows unless prepare is false.
+struct Rig {
+    World world;
+    placement::UsageProfile profile = load_profile();
+    RecordingPolicy* policy = nullptr;
+    std::unique_ptr<MoeStep> step;
+
+    explicit Rig(
+        std::vector<Placement> placements = {uniform(4)},
+        MoeOptions options = {},
+        placement::TraceRecorder* trace = nullptr,
+        bool prepare = true) {
+        auto p = std::make_unique<RecordingPolicy>(world, std::move(placements));
+        policy = p.get();
+        step = ttiom::moe::testing::make(make_backend(world), std::move(p), profile, trace, std::move(options));
+        if (prepare) {
+            ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+        }
+    }
+    Rig(const Rig&) = delete;
+    Rig& operator=(const Rig&) = delete;
+    Rig(Rig&&) = delete;
+    Rig& operator=(Rig&&) = delete;
+    ~Rig() = default;
+
+    Driver driver() { return Driver{.step = *step, .world = &world}; }
+};
+
+std::size_t starts_with(const std::vector<std::string>& log, const std::string& prefix) {
+    return static_cast<std::size_t>(
+        std::count_if(log.begin(), log.end(), [&](const std::string& e) { return e.rfind(prefix, 0) == 0; }));
+}
+
+}  // namespace
+
+TEST_CASE("MOE: policy choice") {
+    placement::Config config;
+    config.policy = "strata";
+    CHECK(ttiom::moe::make_policy(config, {})->name() == "strata");
+    CHECK(ttiom::moe::make_policy(config, {.reproducible = true})->name() == "static");
+    CHECK(ttiom::moe::make_policy(config, {.forced = uniform(1)})->name() == "static");
+    config.policy = "static";
+    CHECK(ttiom::moe::make_policy(config, {})->name() == "static");
+}
+
+TEST_CASE("MOE: ticks, results, phases") {
+    Rig rig;
+    Driver d = rig.driver();
+    // A prompt of 3 chunks, then 20 decode steps; then a score request of 3 windows.
+    d.run(Mode::Prefill, 0, 64);
+    d.run(Mode::Prefill, 64, 64);
+    d.run(Mode::Prefill, 128, 8);
+    CHECK(rig.policy->ticks.empty());
+    rig.step->end_prompt();
+    for (int i = 0; i < 20; ++i) {
+        d.run(Mode::Decode, 136 + i, 1);
+    }
+    d.run(Mode::Score, 0, 16);
+    d.run(Mode::Score, 16, 16);
+    d.run(Mode::Score, 32, 10);
+
+    const auto& ticks = rig.policy->ticks;
+    REQUIRE(ticks.size() == 24);
+    CHECK(ticks[0].phase == Phase::prefill);
+    CHECK(ticks[0].tokens == 136);
+    CHECK(ticks[0].result_ids == std::vector<std::uint32_t>{1, 2, 3});
+    for (int i = 0; i < 20; ++i) {
+        CAPTURE(i);
+        CHECK(ticks[1 + i].phase == Phase::decode);
+        CHECK(ticks[1 + i].tokens == 1);
+        CHECK(ticks[1 + i].result_ids == std::vector<std::uint32_t>{static_cast<std::uint32_t>(4 + i)});
+    }
+    const std::uint32_t window_rows[] = {16, 16, 10};
+    for (int w = 0; w < 3; ++w) {
+        CAPTURE(w);
+        CHECK(ticks[21 + w].phase == Phase::score);
+        CHECK(ticks[21 + w].tokens == window_rows[w]);
+        CHECK(ticks[21 + w].result_ids == std::vector<std::uint32_t>{static_cast<std::uint32_t>(24 + w)});
+    }
+    // Each tick's decisions reach apply().
+    REQUIRE(rig.world.applied.size() == 24);
+    for (std::size_t i = 0; i < 24; ++i) {
+        CHECK(rig.world.applied[i].promote.at(0).id == i + 1);
+    }
+
+    // observe(): 40 per step, phase, session, pos and tokens from the step.
+    struct Want {
+        Phase phase;
+        std::uint32_t session;
+        std::uint64_t pos;
+        std::uint32_t tokens;
+    };
+    std::vector<Want> steps = {{Phase::prefill, 1, 0, 64}, {Phase::prefill, 1, 64, 64}, {Phase::prefill, 1, 128, 8}};
+    for (std::uint64_t i = 0; i < 20; ++i) {
+        steps.push_back({Phase::decode, 1, 136 + i, 1});
+    }
+    steps.push_back({Phase::score, 2, 0, 16});
+    steps.push_back({Phase::score, 2, 16, 16});
+    steps.push_back({Phase::score, 2, 32, 10});
+    const auto& observed = rig.policy->observed;
+    REQUIRE(observed.size() == 40 * steps.size());
+    for (std::size_t i = 0; i < observed.size(); ++i) {
+        const Want& w = steps[i / 40];
+        CAPTURE(i);
+        CHECK(observed[i].layer == i % 40);
+        CHECK(observed[i].phase == w.phase);
+        CHECK(observed[i].session == w.session);
+        CHECK(observed[i].pos == w.pos);
+        CHECK(observed[i].tokens == w.tokens);
+    }
+
+    // commit() only inside begin, once per step.
+    CHECK(rig.world.count("commit") == steps.size());
+    bool inside = false;
+    for (const std::string& e : rig.world.log) {
+        if (e == "begin>") {
+            inside = true;
+        } else if (e == "<begin") {
+            inside = false;
+        } else if (e == "commit") {
+            CHECK(inside);
+        }
+    }
+}
+
+TEST_CASE("MOE: split") {
+    Rig rig;
+    rig.world.slot = [](int, int e) { return e % 3 == 0 ? e / 3 : -1; };
+    Driver d = rig.driver();
+    d.run(Mode::Prefill, 0, 40);
+    d.run(Mode::Decode, 40, 1);
+
+    std::uint64_t hot = 0;
+    for (std::size_t s = 0; s < 2; ++s) {
+        const int rows = s == 0 ? 40 : 1;
+        const std::int64_t pos0 = s == 0 ? 0 : 40;
+        for (int layer = 0; layer < kLayers; ++layer) {
+            CAPTURE(s);
+            CAPTURE(layer);
+            std::vector<HotPick> want_hot;
+            std::vector<host::ColdPick> want_cold;
+            std::vector<std::uint8_t> want_on;
+            for (int r = 0; r < rows; ++r) {
+                for (int j = 0; j < kK; ++j) {
+                    const int e = default_pick(layer, pos0 + r, j);
+                    want_on.push_back(e % 3 == 0 ? 1 : 0);
+                    if (e % 3 == 0) {
+                        want_hot.push_back(
+                            {.row = r,
+                             .expert = static_cast<std::int16_t>(e),
+                             .slot = static_cast<std::int16_t>(e / 3),
+                             .weight = pick_weight(j)});
+                    } else {
+                        want_cold.push_back({.row = r, .expert = e, .weight = pick_weight(j)});
+                    }
+                }
+            }
+            hot += want_hot.size();
+            const WritePicks& got_hot = rig.world.write_picks.at((s * kLayers) + layer);
+            CHECK(got_hot.layer == layer);
+            CHECK(got_hot.R == (rows <= 32 ? 32 : kChunk));
+            REQUIRE(got_hot.picks.size() == want_hot.size());
+            for (std::size_t i = 0; i < want_hot.size(); ++i) {
+                CHECK(got_hot.picks[i].row == want_hot[i].row);
+                CHECK(got_hot.picks[i].expert == want_hot[i].expert);
+                CHECK(got_hot.picks[i].slot == want_hot[i].slot);
+                CHECK(got_hot.picks[i].weight == want_hot[i].weight);
+            }
+            const ColdRun& got_cold = rig.world.cold_runs.at((s * kLayers) + layer);
+            CHECK(got_cold.layer == layer);
+            CHECK(got_cold.n_rows == rows);
+            REQUIRE(got_cold.picks.size() == want_cold.size());
+            for (std::size_t i = 0; i < want_cold.size(); ++i) {
+                CHECK(got_cold.picks[i].row == want_cold[i].row);
+                CHECK(got_cold.picks[i].expert == want_cold[i].expert);
+                CHECK(got_cold.picks[i].weight == want_cold[i].weight);
+            }
+            CHECK(rig.policy->observed.at((s * kLayers) + layer).on_device == want_on);
+        }
+    }
+    CHECK(rig.step->counters().routed_picks == (40 + 1) * kLayers * kK);
+    CHECK(rig.step->counters().hot_picks == hot);
+}
+
+TEST_CASE("MOE: cold sum rows") {
+    Rig rig;
+    // Row position 1 picks experts 0..5 (all Hot), every other row 100.. (all Cold); position 50 and up all Hot.
+    rig.world.slot = [](int, int e) { return e < kK ? e : -1; };
+    Driver d = rig.driver();
+    d.picks = [](int layer, std::int64_t pos, int j) {
+        return (pos == 1 || pos >= 50) ? j : 100 + (j * 7) + (layer % 3);
+    };
+    const auto value = [](int layer) {
+        std::vector<std::pair<int, float>> picks;
+        picks.reserve(kK);
+        for (int j = 0; j < kK; ++j) {
+            picks.emplace_back(100 + (j * 7) + (layer % 3), pick_weight(j));
+        }
+        return cold_value(picks);
+    };
+    const auto row = [&](int R, int r) { return rig.world.staging.at(R).at(static_cast<std::size_t>(r) * kDim); };
+    const auto writes_of_step = [&](std::size_t from) {
+        return std::vector<ColdWrite>(
+            rig.world.cold_writes.begin() + static_cast<std::ptrdiff_t>(from), rig.world.cold_writes.end());
+    };
+
+    SUBCASE("32 rows") {
+        d.run(Mode::Score, 0, 3);  // rows 0, 2 Cold, row 1 Hot
+        CHECK(row(32, 0) == value(39));
+        CHECK(row(32, 1) == 0.0f);
+        CHECK(row(32, 2) == value(39));
+        CHECK(rig.world.cold_writes.size() == 40);
+        for (const ColdWrite& w : rig.world.cold_writes) {
+            CHECK(w.R == 32);
+            CHECK(w.first_row == 0);
+            CHECK(w.rows == 3);
+            CHECK_FALSE(w.zero);
+        }
+        std::size_t from = rig.world.cold_writes.size();
+        d.run(Mode::Decode, 3, 1);  // rows 1, 2 turn to padding
+        auto w = writes_of_step(from);
+        REQUIRE(w.size() == 41);
+        CHECK((w[0].first_row == 0 && w[0].rows == 1 && !w[0].zero));
+        CHECK((w[1].first_row == 1 && w[1].rows == 2 && w[1].zero));
+        CHECK(row(32, 0) == value(39));
+        CHECK(row(32, 1) == 0.0f);
+        CHECK(row(32, 2) == 0.0f);
+
+        from = rig.world.cold_writes.size();
+        d.run(Mode::Decode, 50, 1);  // no Cold pick: a zero row, no Cold run
+        w = writes_of_step(from);
+        REQUIRE(w.size() == 40);
+        CHECK(std::all_of(w.begin(), w.end(), [](const ColdWrite& c) { return c.zero && c.rows == 1; }));
+        CHECK(row(32, 0) == 0.0f);
+        CHECK(rig.world.cold_runs.size() == 80);
+    }
+    SUBCASE("chunk rows") {
+        d.run(Mode::Prefill, 0, 40);
+        CHECK(row(kChunk, 0) == value(39));
+        CHECK(row(kChunk, 1) == 0.0f);
+        CHECK(row(kChunk, 39) == value(39));
+        const std::size_t from = rig.world.cold_writes.size();
+        d.run(Mode::Prefill, 0, 36);
+        const auto w = writes_of_step(from);
+        REQUIRE(w.size() == 41);
+        CHECK((w[1].R == kChunk && w[1].first_row == 36 && w[1].rows == 4 && w[1].zero));
+        CHECK(row(kChunk, 36) == 0.0f);
+        CHECK(row(kChunk, 39) == 0.0f);
+    }
+    // Every layer step adds, whatever the picks.
+    CHECK(starts_with(rig.world.log, "combine ") == rig.world.count("commit") * kLayers);
+}
+
+TEST_CASE("MOE: prepare order") {
+    SUBCASE("the largest layer settles") {
+        Placement p1 = uniform(3), p2 = uniform(3), p3 = uniform(3);
+        p1.slots[0] = 34;
+        p2.slots[0] = 32;
+        p3.slots[0] = 32;
+        p3.slots[1] = 5;  // the third pass's slots differ from the second's below the largest
+        Rig rig({p1, p2, p3});
+        const std::vector<std::string> want = {
+            "make_hot",
+            "make_cold",
+            "make_device_work",
+            "budgets",
+            "initial 1000000",
+            "initial " + std::to_string(1'000'000 - (34 * kScanPerSlot)),
+            "initial " + std::to_string(1'000'000 - (32 * kScanPerSlot)),
+            "allocate_scan",
+            "make_cache"};
+        CHECK(rig.world.log == want);
+        CHECK(rig.world.scan_slots == p3.slots);
+        CHECK(rig.world.cache_placement.value_or(Placement{}).slots == p3.slots);
+    }
+    SUBCASE("no settling in 8 passes") {
+        std::vector<Placement> ps;
+        ps.reserve(9);
+        for (int i = 0; i < 9; ++i) {
+            ps.push_back(uniform(static_cast<std::uint16_t>(10 + (i % 2))));
+        }
+        Rig rig(ps, {}, nullptr, false);
+        CHECK_THROWS_AS(ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk), std::runtime_error);
+        CHECK(starts_with(rig.world.log, "initial ") == 8);
+        CHECK(rig.world.count("make_cache") == 0);
+    }
+    SUBCASE("budget 0") {
+        Rig rig({uniform(0)});
+        CHECK(rig.world.scan_slots == std::vector<std::uint16_t>(40, 0));
+        rig.world.slot = [](int, int) { return -1; };
+        Driver d = rig.driver();
+        d.run(Mode::Decode, 0, 1);
+        d.run(Mode::Prefill, 1, 40);
+        CHECK(starts_with(rig.world.log, "write_picks") == 0);
+        CHECK(starts_with(rig.world.log, "enqueue") == 0);
+        CHECK(starts_with(rig.world.log, "zero_hot") == 0);
+        CHECK(rig.world.count("combine 32") == 40);
+        CHECK(rig.world.count("combine 64") == 40);
+    }
+    SUBCASE("a 0-slot layer zeroes the Hot sum while others have slots") {
+        Placement p = uniform(0);
+        p.slots[0] = 2;
+        Rig rig({p});
+        Driver d = rig.driver();
+        d.run(Mode::Decode, 0, 1);
+        CHECK(rig.world.count("write_picks 0") == 1);
+        CHECK(rig.world.count("enqueue 0") == 1);
+        CHECK(starts_with(rig.world.log, "write_picks") == 1);
+        CHECK(starts_with(rig.world.log, "enqueue") == 1);
+        CHECK(rig.world.count("zero_hot 32") == 39);
+    }
+}
+
+TEST_CASE("MOE: forced") {
+    const Placement forced = uniform(2);
+    SUBCASE("never calls the Policy") {
+        Rig rig({uniform(4)}, {.forced = forced});
+        CHECK(rig.world.scan_slots == forced.slots);
+        CHECK(rig.world.cache_placement.value_or(Placement{}).slots == forced.slots);
+        Driver d = rig.driver();
+        d.run(Mode::Prefill, 0, 8);
+        rig.step->end_prompt();
+        d.run(Mode::Decode, 8, 1);
+        d.run(Mode::Score, 0, 4);
+        CHECK(starts_with(rig.world.log, "initial") == 0);
+        CHECK(starts_with(rig.world.log, "observe") == 0);
+        CHECK(rig.world.count("tick") == 0);
+        CHECK(rig.world.count("apply") == 0);
+    }
+    SUBCASE("over the budget") {
+        Rig rig({uniform(4)}, {.forced = forced}, nullptr, false);
+        // scan 2,000 B, then 200 B per layer: layer 10 brings the running sum to 4,200 B.
+        rig.world.cache_bytes = 2000 + (10 * 200) + 50;
+        try {
+            ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+            FAIL("no exception");
+        } catch (const std::invalid_argument& e) {
+            CHECK(std::string(e.what()).find("layer 10") != std::string::npos);
+        }
+        CHECK(rig.world.count("make_cache") == 0);
+    }
+    SUBCASE("39 layers") {
+        Rig rig({uniform(4)}, {.forced = uniform(2, 39)}, nullptr, false);
+        CHECK_THROWS_AS(ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk), std::invalid_argument);
+    }
+}
+
+TEST_CASE("MOE: reproducible") {
+    const auto load_calls = [](MoeOptions options, bool wait) {
+        Rig rig({uniform(4)}, std::move(options));
+        rig.world.log.clear();
+        rig.step->load_initial_experts(wait, [](const InitialLoadReport&) {});
+        return rig.world.log;
+    };
+    using Log = std::vector<std::string>;
+    CHECK(load_calls({.reproducible = true}, false) == Log{"start_initial_load", "wait_initial_load", "freeze"});
+    CHECK(load_calls({.forced = uniform(1)}, false) == Log{"start_initial_load", "wait_initial_load", "freeze"});
+    CHECK(load_calls({}, false) == Log{"start_initial_load"});
+    CHECK(load_calls({}, true) == Log{"start_initial_load", "wait_initial_load"});
+
+    Rig unprepared({uniform(4)}, {}, nullptr, false);
+    CHECK_THROWS_AS(unprepared.step->cache(), std::logic_error);
+    Rig fakes;
+    CHECK_THROWS_AS(fakes.step->cache(), std::logic_error);
+}
+
+TEST_CASE("MOE: write gate") {
+    Rig rig({uniform(4)});
+    rig.world.slot = [](int layer, int) { return layer % 2 == 0 ? 0 : -1; };  // even layers all Hot, odd all Cold
+    rig.world.log.clear();
+    Driver d = rig.driver();
+    d.run(Mode::Decode, 0, 1);
+    std::vector<std::string> want = {"begin>", "pause", "commit", "<begin"};
+    for (int layer = 0; layer < kLayers; ++layer) {
+        want.push_back("write_picks " + std::to_string(layer));
+        want.push_back("enqueue " + std::to_string(layer));
+        if (layer % 2 == 1) {
+            want.insert(want.end(), {"resume", "cold_run " + std::to_string(layer), "pause"});
+        }
+        want.push_back("write_cold 32");
+        want.push_back("observe " + std::to_string(layer));
+        want.push_back("combine 32");
+    }
+    want.insert(want.end(), {"tick", "apply", "resume"});
+    CHECK(rig.world.log == want);
+}
+
+TEST_CASE("MOE: usage counts") {
+    Rig rig;
+    std::vector<std::vector<std::uint64_t>> before;
+    for (std::uint16_t l = 0; l < kLayers; ++l) {
+        const auto c = rig.profile.counts(l);
+        before.emplace_back(c.begin(), c.end());
+    }
+    Driver d = rig.driver();
+    d.run(Mode::Prefill, 0, 4);
+    d.run(Mode::Decode, 4, 1);
+    d.run(Mode::Decode, 5, 1);
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        std::vector<std::uint64_t> want = before[l];
+        for (int pos = 0; pos < 6; ++pos) {
+            for (int j = 0; j < kK; ++j) {
+                ++want.at(static_cast<std::size_t>(default_pick(l, pos, j)));
+            }
+        }
+        const auto got = rig.profile.counts(static_cast<std::uint16_t>(l));
+        CHECK(std::vector<std::uint64_t>(got.begin(), got.end()) == want);
+        std::uint64_t gained = 0;
+        for (std::size_t e = 0; e < got.size(); ++e) {
+            gained += got[e] - before[l][e];
+        }
+        CHECK(gained == 36);
+    }
+}
+
+TEST_CASE("MOE: trace and timings") {
+    const std::filesystem::path path = scratch_dir() / "trace.bin";
+    placement::Config config;
+    config.trace = path;
+    const auto step_records = [&] {
+        std::vector<placement::StepRecord> out;
+        placement::TraceReader reader(path);
+        while (auto r = reader.next()) {
+            if (auto* s = std::get_if<placement::StepRecord>(&*r)) {
+                out.push_back(std::move(*s));
+            }
+        }
+        return out;
+    };
+    const auto mixed = [](int, int e) { return e % 2 == 0 ? 0 : -1; };
+
+    SUBCASE("overlap off") {
+        auto trace = placement::open_trace(config);
+        REQUIRE(trace);
+        Rig rig({uniform(4)}, {.overlap = false}, trace.get());
+        rig.world.slot = mixed;
+        rig.world.wait_device_ms = 5;
+        rig.world.cold_run_ms = 5;
+        Driver d = rig.driver();
+        d.after_route = [&](int layer) {
+            trace->flush();
+            CHECK(step_records().size() == static_cast<std::size_t>(layer));  // layer L-1's record, at route(L)
+        };
+        d.after_cold = [&](int layer) {
+            trace->flush();
+            CHECK(step_records().size() == static_cast<std::size_t>(layer));  // not yet layer L's
+        };
+        d.run(Mode::Decode, 7, 1);
+        trace->flush();
+        const auto records = step_records();
+        REQUIRE(records.size() == 40);
+        const auto last = rig.step->last_step();
+        REQUIRE(last.size() == 40);
+        for (int l = 0; l < kLayers; ++l) {
+            CAPTURE(l);
+            const placement::StepRecord& r = records[l];
+            CHECK(r.layer == l);
+            CHECK(r.pos == 7);
+            CHECK(r.tokens == 1);
+            CHECK(r.phase == Phase::decode);
+            std::vector<placement::Expert> experts;
+            std::vector<std::uint8_t> on;
+            for (int j = 0; j < kK; ++j) {
+                const int e = default_pick(l, 7, j);
+                experts.push_back(static_cast<placement::Expert>(e));
+                on.push_back(e % 2 == 0 ? 1 : 0);
+            }
+            CHECK(r.experts == experts);
+            CHECK(r.on_device == on);
+            CHECK(r.timing.device_ms >= 5.0f);
+            CHECK(r.timing.cpu_ms >= 5.0f);
+            CHECK(r.timing.layer_ms >= r.timing.device_ms + r.timing.cpu_ms);
+            CHECK(last[l].cpu_ms == r.timing.cpu_ms);
+            CHECK(last[l].device_ms == r.timing.device_ms);
+            CHECK(last[l].layer_ms == r.timing.layer_ms);
+        }
+    }
+    SUBCASE("overlap on") {
+        Rig rig({uniform(4)});
+        rig.world.slot = mixed;
+        rig.world.wait_device_ms = 5;
+        Driver d = rig.driver();
+        d.run(Mode::Decode, 0, 1);
+        CHECK(rig.world.count("wait_device") == 0);
+        const auto last = rig.step->last_step();
+        REQUIRE(last.size() == 40);
+        for (const placement::LayerTiming& t : last) {
+            CHECK(t.device_ms == 0.0f);
+            CHECK(t.layer_ms >= t.cpu_ms);
+        }
+    }
+}
+
+}  // namespace ttiom::test::moe

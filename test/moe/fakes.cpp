@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include "fakes.hpp"
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <map>
+#include <string>
+#include <system_error>
+#include <thread>
+#include <vector>
+
+#include <doctest/doctest.h>
+#include <tt-metalium/bfloat16.hpp>
+
+#include "../placement/placement_test.hpp"
+
+namespace ttiom::test::moe {
+namespace {
+
+void sleep_ms(int ms) {
+    if (ms > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+    }
+}
+
+class FakeHot final : public ttiom::moe::HotSeam {
+public:
+    explicit FakeHot(World& w) : w_(w) {}
+    std::uint64_t scan_bytes(int slots) const override { return kScanPerSlot * static_cast<std::uint64_t>(slots); }
+    void allocate_scan(std::span<const std::uint16_t> slots) override {
+        w_.add("allocate_scan");
+        w_.scan_slots.assign(slots.begin(), slots.end());
+    }
+    void write_picks(int layer, int R, std::span<const HotPick> picks) override {
+        w_.add("write_picks " + std::to_string(layer));
+        w_.write_picks.push_back({.layer = layer, .R = R, .picks = {picks.begin(), picks.end()}});
+    }
+    void enqueue(int layer, const SlotTensors&, const ttnn::Tensor&, ttnn::Tensor&) override {
+        w_.add("enqueue " + std::to_string(layer));
+    }
+
+private:
+    World& w_;
+};
+
+// HOSTEXP's contract: y = 0 for rows without picks, else cold_value of the row's picks in every column.
+class FakeCold final : public ttiom::moe::ColdSeam {
+public:
+    explicit FakeCold(World& w) : w_(w) {}
+    void run(int layer, std::span<const float>, int n_rows, std::span<const host::ColdPick> picks, std::span<float> y)
+        override {
+        w_.add("cold_run " + std::to_string(layer));
+        w_.cold_runs.push_back({.layer = layer, .n_rows = n_rows, .picks = {picks.begin(), picks.end()}});
+        std::vector<std::vector<std::pair<int, float>>> rows(static_cast<std::size_t>(n_rows));
+        for (const host::ColdPick& p : picks) {
+            rows.at(static_cast<std::size_t>(p.row)).emplace_back(p.expert, p.weight);
+        }
+        for (int r = 0; r < n_rows; ++r) {
+            std::fill_n(y.begin() + static_cast<std::ptrdiff_t>(r * kDim), kDim, cold_value(rows[r]));
+        }
+        sleep_ms(w_.cold_run_ms);
+    }
+
+private:
+    World& w_;
+};
+
+class FakeCache final : public ttiom::moe::CacheSeam {
+public:
+    explicit FakeCache(World& w) : w_(w) {}
+    int slot(int layer, int expert) const override { return w_.slot(layer, expert); }
+    const SlotTensors& slots(int) const override { return none_; }
+    std::vector<placement::Result> commit() override {
+        w_.add("commit");
+        if (!w_.commit_results) {
+            return {};
+        }
+        return {placement::Result{
+            .id = w_.next_result_id++,
+            .status = placement::Result::Status::done,
+            .bytes = 1,
+            .queue_ms = 0,
+            .read_ms = 0,
+            .upload_ms = 0}};
+    }
+    void apply(const placement::Decisions& d) override {
+        w_.add("apply");
+        w_.applied.push_back(d);
+    }
+    void pause_writes() override { w_.add("pause"); }
+    void resume_writes() override { w_.add("resume"); }
+    void start_initial_load(std::function<void(const InitialLoadReport&)>) override { w_.add("start_initial_load"); }
+    void wait_initial_load() override { w_.add("wait_initial_load"); }
+    void freeze() override { w_.add("freeze"); }
+    ExpertCache* real() override { return nullptr; }
+
+private:
+    World& w_;
+    SlotTensors none_;
+};
+
+class FakeDeviceWork final : public ttiom::moe::DeviceWork {
+public:
+    FakeDeviceWork(World& w, int decode_rows, int chunk_tokens) : w_(w) {
+        for (const int R : {decode_rows, chunk_tokens}) {
+            w_.staging[R].assign(static_cast<std::size_t>(R) * kDim, 0.0f);
+            hot_[R];
+        }
+    }
+    ttnn::Tensor& hot_sum(int R) override { return hot_.at(R); }
+    void zero_hot(int R) override { w_.add("zero_hot " + std::to_string(R)); }
+    void write_cold(int R, int first_row, int rows, std::span<const float> src) override {
+        w_.add("write_cold " + std::to_string(R));
+        w_.cold_writes.push_back({.R = R, .first_row = first_row, .rows = rows, .zero = src.empty()});
+        std::vector<float>& m = w_.staging.at(R);
+        const std::size_t n = static_cast<std::size_t>(rows) * kDim;
+        if (src.empty()) {
+            std::fill_n(m.begin() + static_cast<std::ptrdiff_t>(first_row * kDim), n, 0.0f);
+        } else {
+            CHECK_MESSAGE(src.size() == n, "write_cold: a source of the region's size");
+            std::copy_n(src.begin(), n, m.begin() + static_cast<std::ptrdiff_t>(first_row * kDim));
+        }
+    }
+    void combine(int R, ttnn::Tensor&) override { w_.add("combine " + std::to_string(R)); }
+    void wait_device() override {
+        w_.add("wait_device");
+        sleep_ms(w_.wait_device_ms);
+    }
+
+private:
+    World& w_;
+    std::map<int, ttnn::Tensor> hot_;
+};
+
+class FakeBackend final : public ttiom::moe::Backend {
+public:
+    explicit FakeBackend(World& w) : w_(w) {}
+    std::unique_ptr<ttiom::moe::HotSeam> make_hot(int) override {
+        w_.add("make_hot");
+        return std::make_unique<FakeHot>(w_);
+    }
+    std::unique_ptr<ttiom::moe::ColdSeam> make_cold(int) override {
+        w_.add("make_cold");
+        return std::make_unique<FakeCold>(w_);
+    }
+    std::unique_ptr<ttiom::moe::DeviceWork> make_device_work(int decode_rows, int chunk_tokens) override {
+        w_.add("make_device_work");
+        return std::make_unique<FakeDeviceWork>(w_, decode_rows, chunk_tokens);
+    }
+    placement::Budgets budgets() override {
+        w_.add("budgets");
+        return {.cache_bytes = w_.cache_bytes, .slot_bytes = std::vector<std::uint64_t>(kLayers, kSlotBytes)};
+    }
+    std::unique_ptr<ttiom::moe::CacheSeam> make_cache(const placement::Placement& p) override {
+        w_.add("make_cache");
+        w_.cache_placement = p;
+        return std::make_unique<FakeCache>(w_);
+    }
+
+private:
+    World& w_;
+};
+
+// [1,1,R,5120] bf16 on the host, for the device phases' shape.
+const ttnn::Tensor& host_tensor(int R) {
+    static std::map<int, ttnn::Tensor> tensors;
+    auto it = tensors.find(R);
+    if (it == tensors.end()) {
+        const auto r = static_cast<std::uint32_t>(R);
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape({1, 1, r, static_cast<std::uint32_t>(kDim)}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::BFLOAT16,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{}));
+        it = tensors.emplace(R, ttnn::Tensor::from_vector(std::vector<bfloat16>(r * kDim), spec)).first;
+    }
+    return it->second;
+}
+
+}  // namespace
+
+std::size_t World::count(const std::string& event) const { return std::count(log.begin(), log.end(), event); }
+
+std::unique_ptr<ttiom::moe::Backend> make_backend(World& w) { return std::make_unique<FakeBackend>(w); }
+
+placement::Placement RecordingPolicy::initial(const placement::Budgets& b, const placement::UsageProfile&) {
+    world_.add("initial " + std::to_string(b.cache_bytes));
+    const placement::Placement& p = placements_.at(std::min(next_, placements_.size() - 1));
+    ++next_;
+    return p;
+}
+
+void RecordingPolicy::observe(const placement::LayerStep& s) {
+    world_.add("observe " + std::to_string(s.layer));
+    observed.push_back(
+        {.session = s.session,
+         .phase = s.phase,
+         .pos = s.pos,
+         .tokens = s.tokens,
+         .layer = s.layer,
+         .experts = {s.experts.begin(), s.experts.end()},
+         .weights = {s.weights.begin(), s.weights.end()},
+         .on_device = {s.on_device.begin(), s.on_device.end()}});
+}
+
+placement::Decisions RecordingPolicy::tick(const placement::Tick& t) {
+    world_.add("tick");
+    ObservedTick o{.phase = t.phase, .tokens = t.tokens, .result_ids = {}};
+    for (const placement::Result& r : t.results) {
+        o.result_ids.push_back(r.id);
+    }
+    ticks.push_back(std::move(o));
+    placement::Decisions d;
+    d.promote.push_back({.id = static_cast<std::uint32_t>(ticks.size()), .layer = 0, .expert = 1, .replaces = -1});
+    return d;
+}
+
+placement::Placement placement_of(std::vector<std::uint16_t> slots) {
+    placement::Placement p;
+    p.spare.assign(slots.size(), 0);
+    p.slots = std::move(slots);
+    return p;
+}
+
+placement::Placement uniform(std::uint16_t slots, std::size_t layers) {
+    return placement_of(std::vector<std::uint16_t>(layers, slots));
+}
+
+const std::filesystem::path& scratch_dir() {
+    struct Dir {
+        std::filesystem::path path =
+            std::filesystem::temp_directory_path() / ("ttiom-moe-" + std::to_string(::getpid()));
+        Dir() { std::filesystem::create_directories(path); }
+        Dir(const Dir&) = delete;
+        Dir& operator=(const Dir&) = delete;
+        ~Dir() {
+            std::error_code ignored;
+            std::filesystem::remove_all(path, ignored);
+        }
+    };
+    static const Dir dir;
+    return dir.path;
+}
+
+placement::UsageProfile load_profile() {
+    const std::filesystem::path shipped = scratch_dir() / "usage-profile.shipped";
+    if (!std::filesystem::exists(shipped)) {
+        test::placement::write_file(shipped, test::placement::ProfileFile{}.bytes());
+    }
+    return placement::UsageProfile::load(
+        {.shipped = shipped,
+         .learned = scratch_dir() / "usage-profile.learned",
+         .read_only = true,
+         .shipped_only = false});
+}
+
+int default_pick(int layer, std::int64_t pos, int j) {
+    return static_cast<int>(((pos * 7) + (std::int64_t{j} * 61) + (std::int64_t{layer} * 13)) % 384);
+}
+
+float pick_weight(int j) { return 0.125f * static_cast<float>(j + 1); }
+
+float cold_value(const std::vector<std::pair<int, float>>& picks) {
+    float v = 0;
+    for (const auto& [e, w] : picks) {
+        v += w * static_cast<float>(e + 1);
+    }
+    return v;
+}
+
+void Driver::run(dense::Mode mode, std::int64_t start_pos, int rows) {
+    const std::vector<std::int32_t> tokens(static_cast<std::size_t>(rows), 1);
+    const dense::Step s{.mode = mode, .tokens = tokens, .start_pos = start_pos, .logits = dense::Logits::None};
+    const int R = rows <= kDecodeRows ? kDecodeRows : kChunk;
+    const std::size_t n = static_cast<std::size_t>(rows) * kK;
+    std::vector<std::int32_t> p(n);
+    std::vector<float> w(n);
+    std::vector<bfloat16> x(static_cast<std::size_t>(rows) * kDim, bfloat16(1.0f));
+    ttnn::Tensor out = host_tensor(R);
+    if (world != nullptr) {
+        world->add("begin>");
+    }
+    step.begin(s);
+    if (world != nullptr) {
+        world->add("<begin");
+    }
+    for (int layer = 0; layer < kLayers; ++layer) {
+        for (int r = 0; r < rows; ++r) {
+            for (int j = 0; j < kK; ++j) {
+                p[(r * kK) + j] = picks(layer, start_pos + r, j);
+                w[(r * kK) + j] = pick_weight(j);
+            }
+        }
+        const dense::MoeInput in{
+            .step = s, .layer = layer, .rows = rows, .k = kK, .picks = p, .weights = w, .x_host = [&x] {
+                return std::span<const bfloat16>(x);
+            }};
+        const dense::MoeDeviceInput dev{.layer = layer, .x_fp8 = host_tensor(R)};
+        step.route(in);
+        if (after_route) {
+            after_route(layer);
+        }
+        step.hot(dev);
+        step.cold(in);
+        if (after_cold) {
+            after_cold(layer);
+        }
+        step.combine(dev, out);
+    }
+    step.end(s);
+}
+
+}  // namespace ttiom::test::moe

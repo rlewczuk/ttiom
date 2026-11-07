@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Fakes of MoeStep's seams (src/moe/seams.hpp) and a recording Policy, all writing one ordered event log into a
+// World the test owns, plus a driver that calls the hook phases in LayerStack::run's order.
+
+#pragma once
+
+#include <cstdint>
+#include <deque>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <ttnn/tensor/tensor.hpp>
+
+#include "moe/seams.hpp"
+#include "moe/testing.hpp"
+#include "ttiom/dense/step.hpp"
+#include "ttiom/placement/policy.hpp"
+#include "ttiom/placement/usage_profile.hpp"
+
+namespace ttiom::test::moe {
+
+namespace placement = ::ttiom::placement;  // not ttiom::test::placement
+
+inline constexpr int kDecodeRows = 32;
+inline constexpr int kChunk = 64;
+inline constexpr int kLayers = 40;
+inline constexpr int kK = 6;
+inline constexpr std::size_t kDim = 5120;
+inline constexpr std::uint64_t kScanPerSlot = 1000;  // the fake scan_bytes per slot
+inline constexpr std::uint64_t kSlotBytes = 100;     // the fake budgets' slot bytes, every layer
+
+struct WritePicks {
+    int layer, R;
+    std::vector<HotPick> picks;
+};
+struct ColdRun {
+    int layer, n_rows;
+    std::vector<host::ColdPick> picks;
+};
+struct ColdWrite {
+    int R, first_row, rows;
+    bool zero;
+};
+struct ObservedStep {  // a LayerStep's copy
+    std::uint32_t session;
+    placement::Phase phase;
+    std::uint64_t pos;
+    std::uint32_t tokens;
+    std::uint16_t layer;
+    std::vector<placement::Expert> experts;
+    std::vector<float> weights;
+    std::vector<std::uint8_t> on_device;
+};
+struct ObservedTick {
+    placement::Phase phase;
+    std::uint32_t tokens;
+    std::vector<std::uint32_t> result_ids;
+};
+
+// What the fakes do and what they saw.
+struct World {
+    std::vector<std::string> log;  // "make_hot", "budgets", "initial", "write_picks 3", "commit", ...
+    void add(std::string event) { log.push_back(std::move(event)); }
+    std::size_t count(const std::string& event) const;
+
+    // Configuration.
+    std::function<int(int layer, int expert)> slot = [](int, int) { return -1; };
+    std::uint64_t cache_bytes = 1'000'000;
+    int wait_device_ms = 0;
+    int cold_run_ms = 0;
+    std::uint32_t next_result_id = 1;  // each commit() returns one Result with the next id
+    bool commit_results = true;
+
+    // Records.
+    std::vector<std::uint16_t> scan_slots;
+    std::optional<placement::Placement> cache_placement;
+    std::vector<WritePicks> write_picks;
+    std::vector<ColdRun> cold_runs;
+    std::vector<ColdWrite> cold_writes;
+    std::map<int, std::vector<float>> staging;  // per R: the Cold staging's host mirror
+    std::vector<placement::Decisions> applied;
+};
+
+std::unique_ptr<ttiom::moe::Backend> make_backend(World&);
+
+// initial() returns `placements` in turn (the last one again once they run out) and logs "initial <cache_bytes>";
+// observe() and tick() are recorded; tick() returns one Promotion per call.
+class RecordingPolicy final : public placement::Policy {
+public:
+    RecordingPolicy(World& world, std::vector<placement::Placement> placements) :
+        world_(world), placements_(std::move(placements)) {}
+    std::string_view name() const override { return "recording"; }
+    placement::Placement initial(const placement::Budgets&, const placement::UsageProfile&) override;
+    void observe(const placement::LayerStep&) override;
+    placement::Decisions tick(const placement::Tick&) override;
+
+    std::vector<ObservedStep> observed;
+    std::vector<ObservedTick> ticks;
+
+private:
+    World& world_;
+    std::vector<placement::Placement> placements_;
+    std::size_t next_ = 0;
+};
+
+// A Placement with `slots` per layer (40 layers unless given), no loads.
+placement::Placement placement_of(std::vector<std::uint16_t> slots);
+placement::Placement uniform(std::uint16_t slots, std::size_t layers = kLayers);
+
+// A Usage Profile over a test-written shipped file of zeros, counting in memory (read_only).
+placement::UsageProfile load_profile();
+// <temp>/ttiom-moe-<pid>/, removed at exit.
+const std::filesystem::path& scratch_dir();
+
+// Expert of pick j of row r at a layer and position: distinct within a row.
+using Picks = std::function<int(int layer, std::int64_t pos, int j)>;
+int default_pick(int layer, std::int64_t pos, int j);
+float pick_weight(int j);
+// The fake Cold FFN's y value of a row: Σ weight × (expert + 1) over the row's Cold picks.
+float cold_value(const std::vector<std::pair<int, float>>& picks);
+
+// Calls begin, then per layer route, hot, cold, combine, then end, as LayerStack::run does (combine of layer L
+// runs at the head of the next segment, after cold of L). `after_route` and `after_cold` run after
+// each route and cold returns.
+struct Driver {
+    ttiom::MoeStep& step;
+    World* world = nullptr;  // logs "begin>" and "<begin" around begin()
+    Picks picks = default_pick;
+    std::function<void(int layer)> after_route;
+    std::function<void(int layer)> after_cold;
+    void run(dense::Mode mode, std::int64_t start_pos, int rows);
+};
+
+}  // namespace ttiom::test::moe

@@ -45,3 +45,22 @@ target_link_libraries(test_moe_device
 ttiom_add_test(NAME moe_device COMMAND test_moe_device LABEL device NEEDS TTIOM_MODEL_DIR)
 # tt-metal's trace allocation tracker: an offender of the transients check then prints its allocation context.
 set_property(TEST moe_device APPEND PROPERTY ENVIRONMENT_MODIFICATION TT_METAL_TRACE_ALLOC_TRACKING=set:1)
+
+# MoeStep's hook phases called directly at dense-fast's layers on golden s2's rows and REF-ISTA's dumps, under the
+# forced placements all Hot, mixed and all Cold, and budget 0 against all Cold bit for bit (002-ENGINE/MOE/DIRECT).
+# Exits 77 while $TTIOM_MODEL_DIR holds no manifest.json. 5.3 min on a quiet machine (all Hot 4.2 min, of it the
+# emulation 3.2 min), peak RSS ~22 GB. Writes nothing but tt-metal's kernel cache; reads the Device Pack's picked
+# experts and the ISTA shards through the page cache. Run as its own job:
+#   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^moe_direct$'
+add_executable(test_moe_direct
+        test_moe_direct.cpp
+)
+
+target_link_libraries(test_moe_direct
+    PRIVATE
+        ttiom_moe_testkit
+        ttiom_devexp_testkit
+)
+
+ttiom_add_test(NAME moe_direct COMMAND test_moe_direct
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)

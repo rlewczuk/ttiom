@@ -1,0 +1,440 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// ttiom::engine::Config against 002-ENGINE/ENGINE/CONFIG's Spec and acceptance.md, through its public API.
+
+#include <doctest/doctest.h>
+#include <stdlib.h>  // mkdtemp
+
+#include <array>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <nlohmann/json.hpp>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "ttiom/engine/config.hpp"
+#include "ttiom/placement/config.hpp"
+
+using nlohmann::json;
+using ttiom::engine::Config;
+using ttiom::engine::ConfigError;
+using ttiom::engine::ConfigOptions;
+using ttiom::engine::CpuTopology;
+using ttiom::engine::Source;
+
+namespace {
+
+// 16 cores, CPU n and n + 16 siblings: this machine.
+CpuTopology smt16() {
+    CpuTopology t;
+    for (int c = 0; c < 16; ++c) {
+        t.cores.push_back({c, c + 16});
+    }
+    return t;
+}
+
+CpuTopology plain8() {
+    CpuTopology t;
+    for (int c = 0; c < 8; ++c) {
+        t.cores.push_back({c});
+    }
+    return t;
+}
+
+ConfigOptions options(bool fake = false) {
+    ConfigOptions o;
+    o.fake = fake;
+    o.topology = smt16();
+    o.model_dir_env = "/env/model";
+    return o;
+}
+
+// A finished Config after the given --set values.
+Config with_sets(std::initializer_list<const char*> sets, bool fake = false) {
+    Config c(options(fake));
+    for (const char* s : sets) {
+        c.apply_set(s);
+    }
+    c.finish();
+    return c;
+}
+
+json event_of(const Config& c, double t = 0.0) {
+    std::ostringstream os;
+    c.write_config_event(os, t);
+    return json::parse(os.str());
+}
+
+// A per-case directory under TMPDIR, removed at the end of the case.
+struct TempDir {
+    std::filesystem::path path;
+    TempDir() {
+        std::string tmpl = (std::filesystem::temp_directory_path() / "ttiom-engine-config-XXXXXX").string();
+        REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+        path = tmpl;
+    }
+    TempDir(const TempDir&) = delete;
+    TempDir& operator=(const TempDir&) = delete;
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+    std::filesystem::path write(const std::string& name, const std::string& text) const {
+        const auto p = path / name;
+        std::ofstream(p) << text;
+        return p;
+    }
+};
+
+// The ConfigError that f throws; fails the case when it throws nothing.
+template <typename F>
+ConfigError error_of(F f) {
+    try {
+        f();
+    } catch (const ConfigError& e) {
+        return e;
+    }
+    FAIL("no ConfigError");
+    return ConfigError("(none)", "(none)");
+}
+
+// The ConfigError of one --set (and finish()).
+ConfigError set_error(const char* set, bool fake = false) {
+    return error_of([&] { (void)with_sets({set}, fake); });
+}
+
+void check_names(const ConfigError& e, const std::string& key) {
+    CHECK(e.key() == key);
+    CHECK(std::string(e.what()).rfind(key + ": ", 0) == 0);
+}
+
+std::string run(const std::string& cmd) {
+    std::string out;
+    FILE* p = popen(cmd.c_str(), "r");
+    REQUIRE(p != nullptr);
+    std::array<char, 256> buf{};
+    while (fgets(buf.data(), buf.size(), p) != nullptr) {
+        out += buf.data();
+    }
+    pclose(p);
+    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
+        out.pop_back();
+    }
+    return out;
+}
+
+// ../spec.md § Configuration keys, placement.* expanded to POLICY's to_json keys, and ARCH's six.
+const std::set<std::string> engine_keys = {
+    "model_dir",
+    "context_length",
+    "reproducible",
+    "step_timeout_ms",
+    "device.id",
+    "device.trace_region_mib",
+    "prefill.chunk_tokens",
+    "threads.step_cpu",
+    "threads.aux_cpus",
+    "host.cpus",
+    "host.spin_us",
+    "engram.decode_readers",
+    "engram.batch_readers",
+    "engram.cpus",
+    "memory.lock_host_variants",
+    "cache.budget_mib",
+    "cache.reserve_mib",
+    "cache.staging_mib",
+    "cache.direct_io",
+    "cache.staging_buffers",
+    "cache.io_threads",
+    "cache.verify_checksums",
+    "cache.io_cpus",
+    "cache.write_kib",
+    "log.level",
+    "placement.policy",
+    "placement.strata.heat_scale",
+    "placement.strata.decay",
+    "placement.strata.decay_tokens",
+    "placement.strata.margin",
+    "placement.strata.bonus",
+    "placement.strata.max_inflight",
+    "placement.profile.shipped",
+    "placement.profile.learned",
+    "placement.profile.read_only",
+    "placement.profile.shipped_only",
+    "placement.trace",
+};
+
+const std::set<std::string> fake_keys = {
+    "fake.salt",
+    "fake.eos_after",
+    "fake.step_ms",
+    "fake.hang_at_step",
+    "fake.throw_at_step",
+    "fake.warn_at_step",
+    "fake.tie_logits",
+};
+
+std::set<std::string> keys_of(const json& object) {
+    std::set<std::string> keys;
+    for (const auto& item : object.items()) {
+        keys.insert(item.key());
+    }
+    return keys;
+}
+
+}  // namespace
+
+TEST_SUITE("config") {
+    TEST_CASE("precedence: default, file, --set, in command-line order") {
+        TempDir dir;
+        Config c(options());
+        c.load_file(dir.write("c.json", R"({"context_length": 4096, "host": {"spin_us": 5}})"));
+        c.apply_set("host.spin_us=7");
+        c.finish();
+        const json e = event_of(c);
+        CHECK(e["config"]["reproducible"] == false);
+        CHECK(e["source"]["reproducible"] == "default");
+        CHECK(e["config"]["context_length"] == 4096);
+        CHECK(e["source"]["context_length"] == "file");
+        CHECK(e["config"]["host.spin_us"] == 7);
+        CHECK(e["source"]["host.spin_us"] == "set");
+        CHECK(c.source("context_length") == Source::file);
+        CHECK(c.get_int("host.spin_us") == 7);
+
+        CHECK(with_sets({"context_length=100", "context_length=200"}).get_int("context_length") == 200);
+    }
+
+    TEST_CASE("model_dir: --model-dir and --set in order, else the environment's") {
+        {
+            Config c(options());
+            c.apply_model_dir("/a");
+            c.apply_set("model_dir=/b");
+            c.finish();
+            CHECK(c.get_string("model_dir") == "/b");
+        }
+        {
+            Config c(options());
+            c.apply_set("model_dir=/b");
+            c.apply_model_dir("/a");
+            c.finish();
+            CHECK(c.get_string("model_dir") == "/a");
+            CHECK(c.source("model_dir") == Source::set);
+        }
+        const Config c = with_sets({});
+        CHECK(c.get_string("model_dir") == "/env/model");
+        CHECK(c.source("model_dir") == Source::default_value);
+    }
+
+    TEST_CASE("a file takes nested prefixes and dotted keys alike") {
+        TempDir dir;
+        for (const char* text : {R"({"cache": {"budget_mib": 0}})", R"({"cache.budget_mib": 0})"}) {
+            CAPTURE(text);
+            Config c(options());
+            c.load_file(dir.write("c.json", text));
+            c.finish();
+            CHECK(c.value("cache.budget_mib") == 0);
+            CHECK(c.source("cache.budget_mib") == Source::file);
+            CHECK(c.cache_budget_mib() == 0u);
+        }
+        Config c(options());
+        c.load_file(dir.write("p.json", R"({"placement": {"strata": {"margin": 2}}, "placement.policy": "static"})"));
+        c.finish();
+        CHECK(c.placement().strata.margin == 2.0f);
+        CHECK(c.placement().policy == "static");
+    }
+
+    TEST_CASE("every key is present, fake.* only in fake mode") {
+        const json e = event_of(with_sets({}));
+        CHECK(keys_of(e["config"]) == engine_keys);
+        CHECK(keys_of(e["source"]) == engine_keys);
+
+        std::set<std::string> all = engine_keys;
+        all.insert(fake_keys.begin(), fake_keys.end());
+        const json f = event_of(with_sets({}, true));
+        CHECK(keys_of(f["config"]) == all);
+        CHECK(keys_of(f["source"]) == all);
+    }
+
+    TEST_CASE("defaults") {
+        const Config c = with_sets({});
+        CHECK(c.get_int("context_length") == 131072);
+        CHECK(c.get_int("step_timeout_ms") == 120000);
+        CHECK(c.get_int("device.trace_region_mib") == 160);
+        CHECK(c.get_int("prefill.chunk_tokens") == 2048);
+        CHECK(c.get_int("cache.write_kib") == 256);
+        CHECK(c.get_int("cache.staging_mib") == 16);
+        CHECK(c.get_int("engram.batch_readers") == 16);
+        CHECK(c.get_bool("memory.lock_host_variants"));
+        CHECK(c.get_string("log.level") == "info");
+        CHECK(c.value("cache.budget_mib") == "auto");
+        CHECK(c.cache_budget_mib() == std::nullopt);
+        CHECK(c.placement() == ttiom::placement::Config{});
+        const Config f = with_sets({}, true);
+        CHECK(f.get_int("fake.eos_after") == 16);
+        CHECK(f.get_int("fake.hang_at_step") == -1);
+        CHECK_FALSE(f.get_bool("fake.tie_logits"));
+    }
+
+    TEST_CASE("CPU defaults follow ARCH's rule over the topology") {
+        const Config c = with_sets({});
+        CHECK(c.get_int("threads.step_cpu") == 0);
+        CHECK(c.get_string("cache.io_cpus") == "1");
+        CHECK(c.get_string("host.cpus") == "2-15");
+        CHECK(c.get_string("threads.aux_cpus") == "16-31");
+        CHECK(c.get_string("engram.cpus") == "18-31");
+
+        ConfigOptions o = options();
+        o.topology = plain8();
+        Config p(o);
+        p.finish();
+        CHECK(p.get_int("threads.step_cpu") == 0);
+        CHECK(p.get_string("cache.io_cpus") == "1");
+        CHECK(p.get_string("host.cpus") == "2-7");
+        CHECK(p.get_string("threads.aux_cpus") == "1-7");
+        CHECK(p.get_string("engram.cpus") == "2-7");
+    }
+
+    TEST_CASE("read_cpu_topology finds this machine's cores") {
+        const CpuTopology t = ttiom::engine::read_cpu_topology();
+        REQUIRE_FALSE(t.cores.empty());
+        for (std::size_t i = 0; i < t.cores.size(); ++i) {
+            REQUIRE_FALSE(t.cores[i].empty());
+            if (i > 0) {
+                CHECK(t.cores[i - 1][0] < t.cores[i][0]);
+            }
+        }
+    }
+
+    TEST_CASE("--set values") {
+        const Config c = with_sets({"cache.budget_mib=auto", "cache.io_cpus=1", "host.cpus=2-15", "model_dir=/x=y"});
+        CHECK(c.value("cache.budget_mib") == "auto");
+        CHECK(c.cache_budget_mib() == std::nullopt);
+        CHECK(c.value("cache.io_cpus") == "1");
+        CHECK(c.get_cpus("cache.io_cpus") == std::vector<int>{1});
+        CHECK(c.value("host.cpus") == "2-15");
+        CHECK(c.get_string("model_dir") == "/x=y");
+        CHECK(with_sets({"cache.budget_mib=0"}).value("cache.budget_mib") == 0);
+        CHECK(with_sets({"cache.io_cpus="}).get_cpus("cache.io_cpus").empty());  // unpinned
+
+        const ConfigError e = set_error("context_length");
+        CHECK(e.key() == "context_length");
+        CHECK(std::string(e.what()).rfind("context_length: ", 0) == 0);
+    }
+
+    TEST_CASE("bad_config names the key: unknown, wrong type, out of range") {
+        TempDir dir;
+        check_names(set_error("cache.nope=1"), "cache.nope");
+        check_names(
+            error_of([&] { Config(options()).load_file(dir.write("u.json", R"({"cache": {"nope": 1}})")); }),
+            "cache.nope");
+        check_names(
+            error_of([&] { Config(options()).load_file(dir.write("t.json", R"({"context_length": 1.5})")); }),
+            "context_length");
+        check_names(set_error("reproducible=3"), "reproducible");
+        check_names(set_error("context_length=\"x\""), "context_length");
+        check_names(set_error("context_length=131073"), "context_length");
+        check_names(set_error("context_length=0"), "context_length");
+        check_names(set_error("context_length=100.0"), "context_length");
+        check_names(set_error("step_timeout_ms=999"), "step_timeout_ms");
+        check_names(set_error("prefill.chunk_tokens=48"), "prefill.chunk_tokens");
+        check_names(set_error("prefill.chunk_tokens=288"), "prefill.chunk_tokens");
+        CHECK(with_sets({"prefill.chunk_tokens=224"}).get_int("prefill.chunk_tokens") == 224);
+        check_names(set_error("log.level=loud"), "log.level");
+        check_names(set_error("host.cpus="), "host.cpus");
+        check_names(set_error("host.cpus=3-x"), "host.cpus");
+        check_names(set_error("cache.budget_mib=-1"), "cache.budget_mib");
+    }
+
+    TEST_CASE("bad_config: POLICY's checks, fake.*, model_dir") {
+        check_names(set_error("placement.strata.margin=-1"), "placement.strata.margin");
+        check_names(set_error("placement.policy=lru"), "placement.policy");
+        check_names(set_error("fake.salt=1"), "fake.salt");
+        CHECK(std::string(set_error("fake.salt=1").what()).find("--fake-backend") != std::string::npos);
+        CHECK(with_sets({"fake.salt=1"}, true).get_int("fake.salt") == 1);
+
+        ConfigOptions o = options();
+        o.model_dir_env = "";
+        check_names(error_of([&] { Config(o).finish(); }), "model_dir");
+        o.fake = true;
+        Config f(o);
+        f.finish();  // fake mode needs no Model Directory
+        CHECK(f.get_string("model_dir").empty());
+    }
+
+    TEST_CASE("bad_config: a file that is not one JSON object") {
+        TempDir dir;
+        for (const char* text : {"[1, 2]", "{not json"}) {
+            CAPTURE(text);
+            const auto file = dir.write("bad.json", text);
+            const ConfigError e = error_of([&] { Config(options()).load_file(file); });
+            CHECK(e.key().empty());
+            CHECK(std::string(e.what()).find(file.string()) != std::string::npos);
+        }
+        const ConfigError e = error_of([&] { Config(options()).load_file(dir.path / "missing.json"); });
+        CHECK(e.key().empty());
+    }
+
+    TEST_CASE("Reproducible Mode forces placement.profile.shipped_only") {
+        const Config r = with_sets({"reproducible=true", "placement.profile.shipped_only=false"});
+        CHECK(r.get_bool("placement.profile.shipped_only"));
+        CHECK(r.source("placement.profile.shipped_only") == Source::reproducible);
+        CHECK(event_of(r)["source"]["placement.profile.shipped_only"] == "reproducible");
+        CHECK(r.placement().profile.shipped_only);
+
+        const Config n = with_sets({"reproducible=false", "placement.profile.shipped_only=false"});
+        CHECK_FALSE(n.get_bool("placement.profile.shipped_only"));
+        CHECK(n.source("placement.profile.shipped_only") == Source::set);
+    }
+
+    TEST_CASE("placement() is parse_config of the nested placement.* values") {
+        const Config c = with_sets({"placement.strata.margin=2", "placement.trace=/t/run.trace"});
+        CHECK(c.placement().strata.margin == 2.0f);
+        json nested = ttiom::placement::to_json(ttiom::placement::Config{});
+        nested["strata"]["margin"] = 2;
+        nested["trace"] = "/t/run.trace";
+        CHECK(c.placement() == ttiom::placement::parse_config(nested));
+    }
+
+    TEST_CASE("call order and getters are checked") {
+        Config c(options());
+        CHECK_THROWS_AS((void)c.get_int("context_length"), std::logic_error);
+        c.apply_set("context_length=5");
+        CHECK_THROWS_AS(c.load_file("/nonexistent"), std::logic_error);
+        c.finish();
+        CHECK_THROWS_AS(c.finish(), std::logic_error);
+        CHECK_THROWS_AS(c.apply_set("context_length=6"), std::logic_error);
+        CHECK_THROWS_AS((void)c.get_int("nope"), std::logic_error);
+        CHECK_THROWS_AS((void)c.get_bool("context_length"), std::logic_error);
+        CHECK_THROWS_AS((void)c.get_string("cache.budget_mib"), std::logic_error);
+        CHECK_THROWS_AS((void)c.get_cpus("host.spin_us"), std::logic_error);
+
+        Config broken(options());
+        CHECK_THROWS_AS(broken.apply_set("nope=1"), ConfigError);
+        CHECK_THROWS_AS(broken.finish(), std::logic_error);
+    }
+
+    TEST_CASE("the config event") {
+        std::ostringstream os;
+        with_sets({}).write_config_event(os, 1.25);
+        const std::string line = os.str();
+        REQUIRE_FALSE(line.empty());
+        CHECK(line.back() == '\n');
+        CHECK(line.find('\n') == line.size() - 1);
+        const json e = json::parse(line);
+        CHECK(e["type"] == "config");
+        CHECK(e["protocol"] == 1);
+        CHECK(e["version"] == TTIOM_VERSION);
+        CHECK(e["t"] == 1.25);
+        REQUIRE(e["build"]["ttiom_commit"].is_string());
+        REQUIRE(e["build"]["tt_metal_commit"].is_string());
+        CHECK_FALSE(e["build"]["tt_metal_commit"].get<std::string>().empty());
+        CHECK(e["build"]["ttiom_dirty"].is_boolean());
+        // The build's commit is this source tree's HEAD (the build info is regenerated at every build).
+        CHECK(e["build"]["ttiom_commit"] == run("git -C '" TTIOM_SOURCE_DIR "' rev-parse HEAD"));
+    }
+}

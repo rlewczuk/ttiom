@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <map>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <ostream>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "ttiom/placement/config.hpp"
+
+namespace ttiom::engine {
+
+// A bad config key or value (PROCESS turns it into the fatal bad_config, exit 2).
+class ConfigError : public std::runtime_error {  // what(): "<key>: <reason>"
+public:
+    ConfigError(std::string key, const std::string& reason);
+    const std::string& key() const { return key_; }  // the dotted key; "" only for a file that is not one JSON object
+
+private:
+    std::string key_;
+};
+
+// Event names: default, file, set, reproducible.
+enum class Source : std::uint8_t { default_value, file, set, reproducible };
+
+struct CpuTopology {
+    std::vector<std::vector<int>> cores;  // each core's logical CPUs ascending; cores by first CPU
+};
+
+// /sys/devices/system/cpu/cpu*/topology/thread_siblings_list of the online CPUs.
+CpuTopology read_cpu_topology();
+
+struct ConfigOptions {
+    bool fake = false;                         // --fake-backend: the fake.* keys exist, model_dir may be empty
+    std::optional<CpuTopology> topology;       // unset: read_cpu_topology()
+    std::optional<std::string> model_dir_env;  // unset: getenv("TTIOM_MODEL_DIR")
+};
+
+// The registry of every engine config key: type, default, range, value and where the value came from.
+// Calls in this order: the constructor, load_file at most once, apply_model_dir / apply_set in command-line
+// order, finish() once; then only the const members, from any thread. A mutator that throws ConfigError
+// leaves the object unusable. Another order, a getter before finish(), an unknown key or the wrong getter
+// for a key's type throws std::logic_error.
+class Config {
+public:
+    explicit Config(const ConfigOptions& = {});
+    void load_file(const std::filesystem::path&);        // source file
+    void apply_set(std::string_view key_equals_value);   // "KEY=VALUE" split at the first '='; source set
+    void apply_model_dir(const std::filesystem::path&);  // model_dir, source set
+    void finish();                                       // Reproducible Mode's forced values, then the cross-key checks
+
+    bool fake() const { return fake_; }
+    bool get_bool(std::string_view key) const;
+    std::int64_t get_int(std::string_view key) const;
+    std::string get_string(std::string_view key) const;     // strings, paths, enums, cpulists as written
+    std::vector<int> get_cpus(std::string_view key) const;  // a cpulist key, parsed
+    std::optional<std::uint64_t> cache_budget_mib() const;  // nullopt: "auto"
+    const nlohmann::json& value(std::string_view key) const;
+    Source source(std::string_view key) const;
+    const placement::Config& placement() const;              // parse_config of the placement.* keys, nested
+    void write_config_event(std::ostream&, double t) const;  // one line, flushed
+
+    struct KeyDef;
+
+private:
+    struct Entry {
+        const KeyDef* def;
+        nlohmann::json value;
+        Source source;
+    };
+    enum class State : std::uint8_t { open, setting, finished, broken };
+
+    void assign(const std::string& key, nlohmann::json raw, Source source);
+    void reparse_placement(const std::string& key);
+    void check_mutable(const char* what);
+    const Entry& entry(std::string_view key, const char* getter) const;
+    void apply_file_object(const nlohmann::json& object, const std::string& prefix);
+    bool is_prefix(const std::string& path) const;
+
+    bool fake_;
+    State state_ = State::open;
+    std::map<std::string, Entry, std::less<>> entries_;
+    placement::Config placement_;
+};
+
+}  // namespace ttiom::engine

@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // engram_device (ADD spec § Tests): EngramStage on the one shared stack of fixture.hpp, opened with layers {1, 14}:
-// the device add at blocks 1 and 14 against golden s2, the allocation check, replay = eager at R = 32 and the
-// padding rows.
+// the device add at blocks 1 and 14 against golden s2, the allocation check, replay = eager at R = 32, the
+// padding rows, and (PATH) the read-issue timestamps of a Lookup on the loader's synthetic Engram File.
 
 #include <doctest/doctest.h>
 
+#include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <format>
 #include <functional>
+#include <filesystem>
 #include <iostream>
+#include <map>
+#include <random>
 #include <set>
 #include <span>
 #include <string>
@@ -30,11 +35,15 @@
 #include "dense/buffers.hpp"
 #include "dense/testing.hpp"
 #include "drivers.hpp"
+#include "engram/lookup_source.hpp"
 #include "engram/testing.hpp"
+#include "engram/testing_lookup.hpp"
 #include "fixture.hpp"
+#include "reads_only_source.hpp"
 #include "replay_check.hpp"
 #include "transients.hpp"
 #include "ttiom/engram/engram.hpp"
+#include "ttiom/loader/engram_file.hpp"
 
 using namespace ttiom::test::engram;
 using ttiom::dense::Mode;
@@ -57,14 +66,6 @@ std::string step_name(const Step& step) {
                                     : "prefill",
         step.start_pos,
         step.start_pos + static_cast<std::int64_t>(step.tokens.size()));
-}
-
-// Block 1's attention reads the lagged pre-mix that block 0's FFN writes; with block 0 an identity stage here it holds
-// whatever the last real block (14) left, so a run would depend on the one before it. Set to the one-hot before
-// each run compared bytewise.
-void reset_pre_mix(ttiom::dense::LayerStack& stack) {
-    ttiom::dense::Buffers& b = ttiom::dense::testing::buffers(stack, 32);
-    ttnn::copy(b.get("one_hot_pre_mix"), b.get("pre_mix"));
 }
 
 // One stage.add under ttnn::graph capture: its DRAM peak and the device operation that allocates each buffer (the
@@ -276,4 +277,55 @@ TEST_SUITE("engram") {
             }
         }
     }
+#ifdef TTIOM_LOADER_FIXTURES
+    // PATH spec § Timestamp case: a Decode step after a 16-row Prefill, with a Lookup of the synthetic Engram File
+    // (token ids < 300, its vocabulary) doing the reads and ReadsOnlySource handing the device zero rows. Both
+    // layers' reads are queued in Engram's begin, which DENSE calls before the MoE hook's begin and so before block 0
+    // is enqueued (docs/architecture.md § 1.5).
+    TEST_CASE("ENGRAM: reads issued before block 0") {
+        const auto file =
+            ttiom::EngramFile::open(std::filesystem::path(TTIOM_LOADER_FIXTURES) / "model" / "engram.gguf");
+        ttiom::engram::detail::LookupSource lookup(file, ttiom::engram::Config{});
+        ReadsOnlySource reads(lookup);
+        EngramCase c;  // after the sources: its destructor sets the golden rows back while they are alive
+        c->source.set(reads);
+        c->ref_moe.use(c->s2);
+        std::mt19937 rng(41);
+        std::uniform_int_distribution<std::int32_t> id(0, 299);
+        std::vector<std::int32_t> tokens(17);
+        for (std::int32_t& t : tokens) {
+            t = id(rng);
+        }
+        const auto span = std::span<const std::int32_t>(tokens);
+        reset_pre_mix(c->stack);
+        c->stack.run(Step{
+            .mode = Mode::Prefill, .tokens = span.first(16), .start_pos = 0, .logits = ttiom::dense::Logits::None});
+        reset_pre_mix(c->stack);
+        const auto t0 = std::chrono::steady_clock::now();
+        c->stack.run(Step{
+            .mode = Mode::Decode,
+            .tokens = span.subspan(16, 1),
+            .start_pos = 16,
+            .logits = ttiom::dense::Logits::Last});
+        const auto t1 = std::chrono::steady_clock::now();
+        const std::array<std::chrono::steady_clock::time_point, 2> issued =
+            ttiom::engram::testing::issued(lookup.lookup());
+        const auto us = [&](std::chrono::steady_clock::time_point t) {
+            return std::chrono::duration<double, std::micro>(t - t0).count();
+        };
+        std::clog << "ENGRAM reads issued (us after the step's start): layer 1 " << us(issued[0]) << ", layer 14 "
+                  << us(issued[1]) << "; MoE begin " << us(c->stamp.last_begin()) << "; step end " << us(t1) << "\n";
+        CHECK(c->stamp.last_start() == 16);
+        for (const auto& t : issued) {
+            CHECK(t0 <= t);
+            CHECK(t <= c->stamp.last_begin());
+        }
+        CHECK(c->stamp.last_begin() <= t1);
+        CHECK(reads.waits() == std::map<int, int>{{1, 1}, {14, 1}});
+        const ttiom::engram::Timings& plain = c->stage.timings();  // a stage over a plain RowSource: zeros
+        CHECK(plain.rows == 0);
+        CHECK(plain.hash_ms == 0);
+        CHECK(lookup.lookup().timings().rows == std::size_t{48});
+    }
+#endif
 }

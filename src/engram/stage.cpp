@@ -33,6 +33,7 @@
 #include "dense/model_args.hpp"
 #include "dense/stages/compute_config.hpp"
 #include "dense/step_tables.hpp"
+#include "engram/lookup_source.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/ops/rounding.hpp"
@@ -100,6 +101,23 @@ const Shape& State::shape(int R) const {
 }  // namespace detail
 
 EngramStage::EngramStage(RowSource& source) : source_(source), state_(std::make_unique<detail::State>()) {}
+
+namespace {
+std::unique_ptr<detail::LookupSource> lookup_source(const EngramFile& file, const Config& config) {
+    return std::make_unique<detail::LookupSource>(file, config);
+}
+}  // namespace
+
+EngramStage::EngramStage(const EngramFile& file, const Config& config) :
+    owned_(lookup_source(file, config)),
+    source_(*owned_),
+    lookup_(&static_cast<detail::LookupSource&>(*owned_).lookup()),
+    state_(std::make_unique<detail::State>()) {}
+
+const Timings& EngramStage::timings() const {
+    static const Timings kZero{};
+    return lookup_ != nullptr ? lookup_->timings() : kZero;
+}
 
 EngramStage::~EngramStage() = default;
 

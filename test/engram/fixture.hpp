@@ -38,6 +38,11 @@ struct Engram {
 Engram& engram();
 double engram_open_seconds();  // the open's time; engram() first
 
+// Block 1's attention reads the lagged pre-mix that block 0's FFN writes; with block 0 an identity stage here it holds
+// whatever the last real block (14) left, so a run would depend on the one before it. Sets it to the one-hot: before
+// each whole-stack run whose results are compared.
+void reset_pre_mix(ttiom::dense::LayerStack&);
+
 // RAII: construct at the top of every case. The destructor restores the default state: set_eager(nullptr),
 // set_replay(true), set_point_sink(nullptr), ref_moe.only_layers(std::nullopt), moe.clear(), testing::on_add unset,
 // source back to golden_rows, reset(). Cases call use() on the golden hooks and golden_rows for their set.

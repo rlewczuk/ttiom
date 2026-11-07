@@ -264,6 +264,16 @@ From `inference/config.json`: `compress_ratios` 0 for layers 0–1 (window only)
 - **Host phase `upload`, before segment A of blocks 1 and 14:** the dequantized rows (bf16 `[rows, 6144]`), the valid rows only, are written into a row-major staging tensor (transfer E).
 - **Device phase `add`, at the head of that segment:** tilize the rows, FP8-round them (ROUNDING), project them by `wkv` into key (4 × 5120) and value (5120), compute the gate per (row, stream) in fp32, and `streams += gate · value` (`model.py` 328–365).
 - **`wkv` runs on the device in bf16** (exact FP8 values; 629 MB for both layers, § 4) at LoFi (§ 3.9). Rejected: on the CPU, which would read 315 MB of weights per token and layer (≈ 5 ms at 60 GB/s) and add 2 × 0.32 TMAC per 2,048-row chunk to the CPU, the prefill bottleneck; in bfp8_b, which shares one exponent per 16 values and so does not hold the FP8 values exactly (the Epic keeps dense weights exact).
+- **Measured lookup latency** (`engram_bench`, 2026-11-07, load 1.5–2.7, io full avg60 1.0–2.7; `Config{}`: 4 decode and 16 batch readers, unpinned; l1-inject's ids, 8 chunks of 2,048 then 256 Decode steps, while the 40-layer stack runs them). Lookup = hash + the slower layer's reads (begin → rows dequantized); wait = what `upload` waited; p50 / p99 in ms:
+
+  | Page cache, step | lookup | wait L1 | wait L14 | stack step | distinct rows |
+  |---|---|---|---|---|---|
+  | warm, decode | 0.039 / 0.069 | 0.000 / 0.001 | 0.000 / 0.001 | 245 / 245 | 48 |
+  | warm, 2,048-row chunk | 9.8 / 12.6 | 0.000 / 0.001 | 0.000 / 0.001 | 4,858 / 5,436 | 64,749 |
+  | cold (`POSIX_FADV_DONTNEED`), decode | 1.46 / 3.0 | 0.000 / 0.001 | 0.000 / 0.002 | 245 / 245 | 48 |
+  | cold, 2,048-row chunk | 998 / 1,826 | 443 / 849 | 0.000 / 0.001 | 5,297 / 5,710 | 64,749 |
+
+  Layer 1's reads finish behind block 0 and layer 14's behind blocks 0–13, except in a cold chunk, where block 1 waits ~0.45 s for rows from the SSD; read tuning is PERF's.
 
 ### 3.6 Head, sampling and the swap tick
 

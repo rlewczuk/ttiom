@@ -10,6 +10,8 @@
 
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/dense/step.hpp"
+#include "ttiom/engram/lookup.hpp"
+#include "ttiom/loader/engram_file.hpp"
 
 namespace ttiom::engram {
 
@@ -31,6 +33,8 @@ struct Access;  // src/engram/testing.hpp
 class EngramStage final : public ttiom::dense::EngramHook {
 public:
     explicit EngramStage(RowSource&);  // not owned; outlives the stage
+    // Over its own Lookup of the file (borrowed: it must outlive the stage); ENGINE's constructor.
+    EngramStage(const EngramFile&, const Config&);
     ~EngramStage() override;
     EngramStage(const EngramStage&) = delete;
     EngramStage& operator=(const EngramStage&) = delete;
@@ -40,9 +44,14 @@ public:
     void upload(const ttiom::dense::Step&, int layer) override;  // source.wait(layer) → the layer's staging
     void add(int layer, ttnn::Tensor& streams) override;
 
+    // The last step's Lookup timings; all zeros for a stage over a plain RowSource.
+    const Timings& timings() const;
+
 private:
     friend struct detail::Access;
+    std::unique_ptr<RowSource> owned_;  // before source_, which may refer to it
     RowSource& source_;
+    const Lookup* lookup_ = nullptr;  // owned_'s, for timings()
     std::unique_ptr<detail::State> state_;
 };
 

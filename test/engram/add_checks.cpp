@@ -9,6 +9,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "drivers.hpp"
@@ -51,8 +52,21 @@ void append(std::vector<float>& to, const std::vector<float>& from, std::size_t 
 }  // namespace
 
 void check_device_add(Engram& e, const Golden& g, int layer, const Schedule& schedule) {
-    e.ref_moe.use(g);
     e.golden_rows.use(g);
+    check_device_add(
+        AddRig{
+            .stack = e.stack,
+            .ref_moe = e.ref_moe,
+            .ref_engram = e.ref_engram,
+            .stage = e.stage,
+            .last_step = [&] { return std::pair{e.golden_rows.start(), e.golden_rows.rows()}; }},
+        g,
+        layer,
+        schedule);
+}
+
+void check_device_add(const AddRig& e, const Golden& g, int layer, const Schedule& schedule) {
+    e.ref_moe.use(g);
     // Each add at `layer` (eager: PerLayer's point sink), read before the next step overwrites the buffers.
     std::vector<std::int64_t> positions;
     std::vector<float> key, value, gate;
@@ -60,15 +74,19 @@ void check_device_add(Engram& e, const Golden& g, int layer, const Schedule& sch
         if (l != layer) {
             return;
         }
-        const ttiom::engram::testing::Readout r = ttiom::engram::testing::read(e.stage, R, e.golden_rows.rows());
+        const auto [start, rows] = e.last_step();
+        const ttiom::engram::testing::Readout r = ttiom::engram::testing::read(e.stage, R, rows);
         for (int i = 0; i < r.rows; ++i) {
-            positions.push_back(e.golden_rows.start() + i);
+            positions.push_back(start + i);
         }
         key.insert(key.end(), r.key.begin(), r.key.end());
         value.insert(value.end(), r.value.begin(), r.value.end());
         gate.insert(gate.end(), r.gate.begin(), r.gate.end());
     });
     ttiom::test::dense::PerLayer run(e.stack, e.ref_moe, e.ref_engram, g, layer);
+    if (e.before_step) {
+        run.before_step(e.before_step);
+    }
     const std::vector<ttiom::test::dense::ProbeKey> keys{{layer, "in"}};
     const ttiom::test::dense::ProbeMap probes = ttiom::test::dense::collect(run, schedule, keys);
     ttiom::engram::testing::on_add(e.stage, {});

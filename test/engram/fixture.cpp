@@ -15,6 +15,9 @@
 #include <utility>
 #include <vector>
 
+#include <ttnn/operations/data_movement/copy/copy.hpp>
+
+#include "dense/buffers.hpp"
 #include "dense/eager_mode.hpp"
 #include "dense/embedding.hpp"
 #include "dense/testing.hpp"
@@ -142,6 +145,11 @@ Engram& engram() {
 }
 
 double engram_open_seconds() { return open_seconds(); }
+
+void reset_pre_mix(ttiom::dense::LayerStack& stack) {
+    ttiom::dense::Buffers& b = testing::buffers(stack, 32);
+    ttnn::copy(b.get("one_hot_pre_mix"), b.get("pre_mix"));
+}
 
 EngramCase::EngramCase() : engram_(engram()) {}
 

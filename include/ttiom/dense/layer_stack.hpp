@@ -82,7 +82,7 @@ class LayerStack {
 public:
     static std::unique_ptr<LayerStack> open(
         ttnn::MeshDevice&, const ttiom::ModelDir&, const Config&, MoeHook&, EngramHook*);
-    ~LayerStack();
+    ~LayerStack();  // clears the device's program cache: no other LayerStack or trace may be alive on the device
     LayerStack(const LayerStack&) = delete;
     LayerStack& operator=(const LayerStack&) = delete;
 

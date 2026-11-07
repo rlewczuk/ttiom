@@ -461,7 +461,18 @@ void Runtime::run(const Step& step) {
 }  // namespace detail
 
 LayerStack::LayerStack(std::unique_ptr<detail::Runtime> runtime) : runtime_(std::move(runtime)) {}
-LayerStack::~LayerStack() = default;
+// The program cache keeps each compiled program's kernel binaries in DRAM. Programs first compiled after MOE measured
+// its "auto" budget (the warm-up, the captures, later shapes) take them out of the reserve, so left in the cache they
+// would lower the next open's budget by bytes the reserve already covers (docs/architecture.md § 4.3).
+LayerStack::~LayerStack() {
+    ttnn::MeshDevice& device = runtime_->device;
+    runtime_.reset();  // the traces, then the buffers
+    try {
+        tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
+        device.clear_program_cache();
+    } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch): a destructor; the device is reset after
+    }
+}
 
 std::unique_ptr<LayerStack> LayerStack::open(
     ttnn::MeshDevice& device, const ModelDir& model_dir, const Config& config, MoeHook& moe, EngramHook* engram) {

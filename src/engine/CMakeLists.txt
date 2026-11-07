@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The engine library (002-ENGINE/ENGINE), part of libttiom: the config key registry, the Backend seam,
-# the codecs, FakeBackend and the request loop (Engine).
+# the codecs, FakeBackend, the request loop (Engine) and its score requests.
 target_sources(libttiom
     PRIVATE
         codec.cpp
@@ -13,6 +13,8 @@ target_sources(libttiom
         protocol.cpp
         protocol.hpp
         request.hpp
+        score.cpp
+        score.hpp
         build_info.hpp
         ${CMAKE_CURRENT_BINARY_DIR}/build_info.cpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/engine/backend.hpp

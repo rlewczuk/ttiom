@@ -23,7 +23,7 @@ namespace ttiom::engine::detail {
 
 using Clock = std::chrono::steady_clock;
 
-enum class Kind : std::uint8_t { generate };
+enum class Kind : std::uint8_t { generate, score };
 
 struct Request {
     std::string id;
@@ -65,7 +65,11 @@ void parse_generate(const nlohmann::json&, Request&, const Limits&);
 inline constexpr std::array<std::string_view, 9> generate_fields{
     "text", "tokens", "temperature", "top_p", "top_k", "seed", "max_tokens", "stop", "ignore_eos"};
 
-inline const std::array<Parser, 1> parsers{{{"generate", &parse_generate, generate_fields}}};
+void parse_score(const nlohmann::json&, Request&, const Limits&);  // score.cpp
+inline constexpr std::array<std::string_view, 1> score_fields{"tokens"};
+
+inline const std::array<Parser, 2> parsers{
+    {{"generate", &parse_generate, generate_fields}, {"score", &parse_score, score_fields}}};
 
 struct EngineState;
 
@@ -79,6 +83,7 @@ public:
     const Codec& codec;
     const ModelInfo info;
     std::int64_t prompt_tokens = 0, completion_tokens = 0;
+    std::optional<std::int64_t> positions;  // a score request's rows so far; every final of it carries them
     Timings timings;
 
     bool cancelled() const;  // cancel, request_stop() or fail()
@@ -103,8 +108,10 @@ private:
 };
 
 void run_generate(Running&);
+void run_score(Running&);  // score.cpp
 
 using RunFn = void (*)(Running&);
-inline const std::array<std::pair<Kind, RunFn>, 1> runners{{{Kind::generate, &run_generate}}};
+inline const std::array<std::pair<Kind, RunFn>, 2> runners{
+    {{Kind::generate, &run_generate}, {Kind::score, &run_score}}};
 
 }  // namespace ttiom::engine::detail

@@ -63,6 +63,7 @@ struct EngineState {
         std::string id;
         std::uint64_t seed;
         std::int64_t prompt_tokens = 0, completion_tokens = 0;
+        std::optional<std::int64_t> positions;  // a score request's
         Timings timings;
     };
 
@@ -133,7 +134,11 @@ struct EngineState {
     json unstarted_final(const Request& r, std::string_view reason) const {
         Timings timings;
         timings.queue_ms = ms_since(r.arrived);
-        return protocol::final_event(r.id, reason, 0, 0, reported_seed(r.sampling.seed), reproducible, timings, {});
+        json f = protocol::final_event(r.id, reason, 0, 0, reported_seed(r.sampling.seed), reproducible, timings, {});
+        if (r.kind == Kind::score) {
+            f["positions"] = 0;
+        }
+        return f;
     }
 
     // Writes stay best effort (a throwing allocation or stream loses the remaining lines); the state change does not.
@@ -200,6 +205,9 @@ struct EngineState {
                 reproducible,
                 running->timings,
                 {});
+            if (running->positions) {
+                f["positions"] = *running->positions;
+            }
             f["error"] = error;
             write_locked(out, f);
         }
@@ -289,6 +297,7 @@ void Running::publish() {
     if (state_.running) {
         state_.running->prompt_tokens = prompt_tokens;
         state_.running->completion_tokens = completion_tokens;
+        state_.running->positions = positions;
         state_.running->timings = timings;
     }
 }
@@ -312,6 +321,9 @@ void Running::final(std::string_view reason, const json& extra) {
         state_.reproducible,
         timings,
         stats);
+    if (positions) {
+        f["positions"] = *positions;
+    }
     f.update(extra);
     {
         const std::lock_guard lock(state_.queue_mutex);
@@ -326,15 +338,25 @@ void Running::final(std::string_view reason, const json& extra) {
         const double hot_share = stats.routed_picks > 0
                                      ? static_cast<double>(stats.hot_picks) / static_cast<double>(stats.routed_picks)
                                      : 0.0;
-        state_.emit(
-            state_.err,
-            {{"type", "diag"},
-             {"id", request.id},
-             {"prompt_tokens", prompt_tokens},
-             {"completion_tokens", completion_tokens},
-             {"prefill_tok_s", protocol::per_second(prompt_tokens, timings.prefill_ms)},
-             {"decode_tok_s", protocol::per_second(completion_tokens, timings.decode_ms)},
-             {"hot_share", hot_share}});
+        if (positions) {
+            state_.emit(
+                state_.err,
+                {{"type", "diag"},
+                 {"id", request.id},
+                 {"positions", *positions},
+                 {"score_rows_s", protocol::per_second(*positions, timings.score_ms)},
+                 {"hot_share", hot_share}});
+        } else {
+            state_.emit(
+                state_.err,
+                {{"type", "diag"},
+                 {"id", request.id},
+                 {"prompt_tokens", prompt_tokens},
+                 {"completion_tokens", completion_tokens},
+                 {"prefill_tok_s", protocol::per_second(prompt_tokens, timings.prefill_ms)},
+                 {"decode_tok_s", protocol::per_second(completion_tokens, timings.decode_ms)},
+                 {"hot_share", hot_share}});
+        }
     }
     state_.check_out();
 }
@@ -433,7 +455,10 @@ int Engine::run(Backend& backend, const Codec& codec) {
                 detail::Timings timings;
                 timings.queue_ms = detail::ms_since(r.arrived);
                 s.running = detail::EngineState::RunningState{
-                    .id = r.id, .seed = s.reported_seed(r.sampling.seed), .timings = timings};
+                    .id = r.id,
+                    .seed = s.reported_seed(r.sampling.seed),
+                    .positions = r.kind == detail::Kind::score ? std::optional<std::int64_t>(0) : std::nullopt,
+                    .timings = timings};
                 running.emplace(s, std::move(r), backend, codec, info);
                 running->timings = timings;
             }

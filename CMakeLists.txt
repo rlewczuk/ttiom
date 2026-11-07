@@ -98,6 +98,10 @@ add_library(libttiom STATIC
         src/dense/stages/router.cpp
         src/dense/stages/shared_expert.cpp
         src/dense/stages/head.cpp
+        include/ttiom/engram/engram.hpp
+        src/engram/stage.cpp
+        src/engram/stage.hpp
+        src/engram/testing.hpp
 )
 
 set_target_properties(libttiom PROPERTIES

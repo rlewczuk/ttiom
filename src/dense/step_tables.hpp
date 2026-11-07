@@ -52,7 +52,10 @@ struct HostStepTables {
 // slot the step reads) and 0 <= start_pos, start_pos + rows <= context_length.
 HostStepTables compute_step_tables(const LayerTable&, std::int64_t start_pos, int rows, int R);
 
-// Returns the step's shape R: 32 when rows <= 32, else chunk_tokens (docs/architecture.md § 3.1).
+// A step's shape R: 32 when rows <= 32, else chunk_tokens (docs/architecture.md § 3.1).
+inline int step_shape(std::int64_t rows, int chunk_tokens) { return rows <= 32 ? 32 : chunk_tokens; }
+
+// Returns step_shape(rows, config.chunk_tokens).
 // Throws std::invalid_argument for a step DENSE does not run (TABLES spec § Step checks).
 int check_step(const Step&, std::int64_t position, const Config&, int vocab_size);
 

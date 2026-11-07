@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/tilize_utils.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
+
+#include "engram/stage.hpp"
+
+// EngramStage's buffers for ENGRAM's tests only: in eager mode, or after a replay.
+namespace ttiom::engram::testing {
+
+struct Buffers {
+    const ttnn::Tensor& kv;    // [1,1,R,25600] bf16 TILE: the last add's key ‖ value
+    const ttnn::Tensor& gate;  // [1,1,R,4] fp32 TILE: its gates
+};
+inline Buffers buffers(const EngramStage& stage, int R) {
+    const detail::Shape& s = detail::Access::state(stage).shape(R);
+    return {s.kv, s.gate};
+}
+
+// The last add's first `rows` rows at shape R, read back to host fp32, row-major.
+struct Readout {
+    int rows = 0;
+    std::vector<float> key;    // [rows, 4 · 5120]
+    std::vector<float> value;  // [rows, 5120]
+    std::vector<float> gate;   // [rows, 4]
+};
+
+namespace detail_read {
+
+// Rows [0, rows) of a [1,1,R,W] TILE tensor of element T: its first tile rows are the first pages.
+template <class T>
+std::vector<T> first_rows(const ttnn::Tensor& t, int rows) {
+    const std::uint32_t W = t.padded_shape()[-1];
+    const std::uint32_t n = (static_cast<std::uint32_t>(rows) + 31) / 32 * 32;
+    std::vector<T> tiled(static_cast<std::size_t>(n) * W);
+    ttnn::copy_to_host(
+        t.device()->mesh_command_queue(0),
+        t,
+        reinterpret_cast<std::byte*>(tiled.data()),
+        tt::tt_metal::BufferRegion(0, tiled.size() * sizeof(T)));
+    std::vector<T> flat = convert_layout<T>(
+        ttsl::Span<const T>(tiled.data(), tiled.size()),
+        PhysicalSize{n, W},
+        TensorLayoutType::TILED_NFACES,
+        TensorLayoutType::LIN_ROW_MAJOR);
+    flat.resize(static_cast<std::size_t>(rows) * W);
+    return flat;
+}
+
+}  // namespace detail_read
+
+inline Readout read(const EngramStage& stage, int R, int rows) {
+    const Buffers b = buffers(stage, R);
+    if (rows < 0 || rows > R) {
+        throw std::out_of_range("engram::testing::read: rows outside [0, R]");
+    }
+    constexpr std::size_t kKey = std::size_t{4} * 5120, kKv = std::size_t{5} * 5120;
+    const std::vector<bfloat16> kv = detail_read::first_rows<bfloat16>(b.kv, rows);
+    const std::vector<float> gate = detail_read::first_rows<float>(b.gate, rows);
+    const std::size_t gw = b.gate.padded_shape()[-1];
+    Readout out{.rows = rows};
+    out.key.reserve(rows * kKey);
+    out.value.reserve(rows * (kKv - kKey));
+    out.gate.reserve(static_cast<std::size_t>(rows) * 4);
+    for (std::size_t r = 0; r < static_cast<std::size_t>(rows); ++r) {
+        for (std::size_t c = 0; c < kKv; ++c) {
+            (c < kKey ? out.key : out.value).push_back(static_cast<float>(kv[(r * kKv) + c]));
+        }
+        for (std::size_t c = 0; c < 4; ++c) {
+            out.gate.push_back(gate[(r * gw) + c]);
+        }
+    }
+    return out;
+}
+
+// Called at the end of each add with its layer and R (empty: none). add throws std::logic_error while it is set and
+// a trace is being captured.
+inline void on_add(EngramStage& stage, std::function<void(int layer, int R)> f) {
+    detail::Access::state(stage).on_add = std::move(f);
+}
+
+}  // namespace ttiom::engram::testing

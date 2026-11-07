@@ -33,6 +33,7 @@ target_compile_definitions(test_ref_dump
 ttiom_add_test(NAME host_ref_dump COMMAND test_ref_dump LABEL host)
 
 add_subdirectory(dense)
+add_subdirectory(engram)
 
 # pytest over python/tests, one test per label. An empty selection passes. The long ones:
 #   ctest --test-dir build -L long   (their device items: under scripts/device-run --device)

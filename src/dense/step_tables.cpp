@@ -220,7 +220,7 @@ int check_step(const Step& step, std::int64_t position, const Config& config, in
     if (step.start_pos + rows > config.context_length) {
         fail("rows past context_length");
     }
-    const int R = rows <= 32 ? 32 : config.chunk_tokens;
+    const int R = step_shape(rows, config.chunk_tokens);
     if (step.logits == Logits::All && R != 32) {
         fail("Logits::All needs the 32-row shape");
     }

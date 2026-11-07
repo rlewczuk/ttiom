@@ -53,3 +53,34 @@ target_link_libraries(test_engram_add_full
 #   scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^engram_full$'
 ttiom_add_test(NAME engram_full COMMAND test_engram_add_full LABEL long LOCKS device TIMEOUT 900
                NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+
+# engram_lookup_host: hashing against golden engram.hash with ISTA shard 1's tables, row reads and Lookup on the
+# loader's synthetic Engram File, the dequantization. test/CMakeLists.txt finds uv only after this directory.
+find_program(UV_EXECUTABLE uv)
+if(UV_EXECUTABLE)
+  add_executable(test_engram_lookup
+          test_lookup_host.cpp
+  )
+
+  target_link_libraries(test_engram_lookup
+      PRIVATE
+          ttiom_test_main
+          ttiom_dense_testkit
+          libttiom
+  )
+
+  target_include_directories(test_engram_lookup
+      PRIVATE
+          ${PROJECT_SOURCE_DIR}/src
+  )
+
+  target_compile_definitions(test_engram_lookup
+      PRIVATE
+          TTIOM_LOADER_FIXTURES="${PROJECT_BINARY_DIR}/test/loader/fixtures"
+  )
+
+  ttiom_add_test(NAME engram_lookup_host COMMAND test_engram_lookup LABEL host NEEDS TTIOM_ISTA_DIR TTIOM_DATA_DIR)
+  set_tests_properties(engram_lookup_host PROPERTIES FIXTURES_REQUIRED loader_fixtures)
+else()
+  message(STATUS "uv not found: engram_lookup_host is not registered")
+endif()

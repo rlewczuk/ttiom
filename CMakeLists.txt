@@ -99,9 +99,16 @@ add_library(libttiom STATIC
         src/dense/stages/shared_expert.cpp
         src/dense/stages/head.cpp
         include/ttiom/engram/engram.hpp
+        include/ttiom/engram/lookup.hpp
+        src/engram/dequant.cpp
+        src/engram/hash_tables.cpp
+        src/engram/hasher.cpp
+        src/engram/lookup.cpp
+        src/engram/row_reader.cpp
         src/engram/stage.cpp
         src/engram/stage.hpp
         src/engram/testing.hpp
+        src/engram/testing_lookup.hpp
 )
 
 set_target_properties(libttiom PROPERTIES

@@ -2,7 +2,7 @@
 
 ttiom is an inference engine for DeepSeek-V4.1-Flash-1017 on a PC with one 32 GB Tenstorrent Blackhole card (p150a) and a Zen 5 CPU, for one user at a time. The model's Routed Experts don't fit on the card: an Expert Cache in device memory holds the Hot Experts, and the CPU computes the rest from low-bit copies held in RAM.
 
-Status: early development. The engine is still a TTNN stub (`ttiom::add`, an elementwise add on the device); what exists is the build, the tests and the tooling for the shared machine. Terms are defined in `GLOSSARY.md` and decisions in `docs/adr/`.
+Status: early development. `build/ttiom` is the JSONL engine process (`docs/engine.md`); it serves requests only with `--fake-backend` until the device backend lands. The rest is the build, the model's components and their tests, and the tooling for the shared machine. Terms are defined in `GLOSSARY.md` and decisions in `docs/adr/`.
 
 ## Requirements
 
@@ -51,7 +51,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=O
 cmake --build build
 ```
 
-This builds the library `libttiom`, the executable `build/ttiom` (it adds two tensors on the device and checks the result) and the tests in `build/test/`. Anything that opens the device runs through `scripts/device-run` (§ Shared machine).
+This builds the library `libttiom`, the engine `build/ttiom` (protocol, config keys and exit codes: `docs/engine.md`) and the tests in `build/test/`. Anything that opens the device runs through `scripts/device-run` (§ Shared machine).
 
 ## Path options
 
@@ -107,7 +107,7 @@ A test that needs an unset option is skipped with a message naming it, never fai
 The device and most of the RAM are shared by everyone on the machine: people, agents and the test scripts. `scripts/device-run` runs a job under their locks with a time limit, and resets the device after a failed device job. Anything that opens the device runs through it:
 
 ```sh
-scripts/device-run --device --timeout 300 -- build/ttiom
+scripts/device-run --device --timeout 300 -- build/test/test_add
 ```
 
 Usage: `scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [ARGS...]` (`--help` for the details).

@@ -1,0 +1,217 @@
+# The ttiom engine
+
+`build/ttiom` serves generate and score requests for DeepSeek-V4.1-Flash, one at a time, as JSON lines: requests on stdin, tokens and results on stdout, events on stderr. EVAL drives it for the Acceptance runs, and the Go server will drive it later. With `--fake-backend` it runs without the device or a Model Directory, for client tests.
+
+The code: `app/main.cpp` (command line, startup, signals, exit codes), `src/engine/` and `include/ttiom/engine/` (config registry, request loop, `Backend` seam, `FakeBackend`, step watchdog).
+
+## Command line
+
+```
+ttiom [--model-dir DIR] [--config FILE] [--set KEY=VALUE]... [--print-config] [--fake-backend] [--version] [--help]
+```
+
+- **Precedence:** built-in defaults, then the `--config` file, then `--model-dir` and each `--set` in command-line order (wherever `--config` stands), then the values Reproducible Mode forces.
+- Options take their value as the next argument (`--set K=V`, not `--set=K=V`). `--config` may be given once.
+- `--config FILE`: one JSON object; prefixes are nested objects (`{"cache": {"budget_mib": 0}}` is `--set cache.budget_mib=0`).
+- `--set KEY=VALUE`: split at the first `=`; the value is parsed as JSON, and taken as a plain string if that fails (`--set cache.io_cpus=2-3`, `--set log.level=debug`).
+- `--model-dir DIR` is `--set model_dir=DIR`. `model_dir` defaults to `$TTIOM_MODEL_DIR`; empty outside fake mode is `bad_config` (exit 2). The engine never reads `TTIOM_CHECKPOINT_DIR` or `TTIOM_ISTA_DIR`.
+- `--fake-backend`: `FakeBackend` and `ByteCodec` (below). No device, no Model Directory, no lock. Only this mode accepts the `fake.*` keys, wherever they appear on the command line.
+- `--print-config`: writes the `config` event to stdout and exits 0. It opens nothing and starts no thread.
+- `--version`: one line `ttiom <version> (<ttiom_commit>[-dirty], tt-metal <tt_metal_commit>)` on stdout, exit 0.
+- `--help`: the usage on stdout, exit 0.
+- `--help` and `--version` act before any config is read, but after the whole command line has passed its syntax check (`--help` wins). An unknown option, a missing option value, `--set` without `=` or a second `--config` is `bad_config`, naming the option.
+- **One process on the card.** `build/ttiom` opens one MeshDevice. Start it under `scripts/device-run --device` (which takes the device lock and resets the device after a failure); the engine takes no lock itself. `--fake-backend`, `--print-config`, `--version` and `--help` never open the device.
+
+## Protocol
+
+Every line on every stream is one JSON object with a `type`. Request ids are strings of 1–128 characters (Unicode code points). stdout is written line by line under one mutex and flushed after each event. Every accepted id gets exactly one `final`.
+
+### stdin
+
+| type | Fields |
+|---|---|
+| `generate` | `id`; exactly one of `text` (special tokens parsed, no BOS added) or `tokens` (ids); `temperature` (≥ 0, default 1.0), `top_p` ((0, 1], 1.0), `top_k` (≥ 0, 0 = off), `seed` (u64, drawn at arrival if absent), `max_tokens` (≥ 1, default the rest of the context), `stop` (≤ 16 strings), `ignore_eos` (bool, false) |
+| `score` | `id`, `tokens` (2 ≤ N ≤ `context_length`); no sampling fields |
+| `cancel` | `id` of a queued or running request |
+
+- Integer fields take JSON integers only (`3.0` is bad); `temperature` and `top_p` any finite number in range.
+- Unknown fields and out-of-range values make a bad request: a `final` with `finish_reason` `error` plus an `error` event on stderr; the queue goes on. The first failing field is named.
+- A line that is not JSON, or has no usable `id`, gets only a stderr `error`. So does a duplicate of a queued or running id.
+- Requests run in arrival order, one at a time. Each starts from an empty KV cache at position 0; placement, heat and counts carry over.
+- `text` is tokenized when its request starts. A prompt that reaches `context_length` tokens is a bad request.
+- A queued request that is cancelled gets its `final` `cancel` at once. A running one stops at the next step boundary (decode step, prefill chunk or score window). A cancel of an unknown or finished id is a `warning` `unknown_cancel`.
+
+### stdout
+
+| type | Fields |
+|---|---|
+| `token` | `id`, `token`, `text` (the incremental UTF-8 piece, possibly empty; special tokens render as their text, so the client sees `</think>` and the EOS), `ms` (the step's wall time; for the first token, prefill plus sampling) |
+| `score` | `id`, `pos`, `target`, `logp`, `argmax`, `logp_argmax`, `logp_eos`, `top` (64 × `[id, logp]`); see Score requests |
+| `final` | `id`, `finish_reason`, `prompt_tokens`, `completion_tokens`, `positions` (score), `seed`, `reproducible`, `timings` {`queue_ms`, `tokenize_ms`, `prefill_ms`, `decode_ms`, `score_ms`, `prefill_tok_s`, `decode_tok_s`}, `stats` {`routed_picks`, `hot_picks`, `promotions`, `promotion_failures`, `evictions`} (this request's deltas); `stop_text` or `error` {`code`, `message`} when they apply |
+
+- Every `final` carries every field above but `positions`, `stop_text` and `error`; a value not known (a request that never started) is 0. In Reproducible Mode `seed` is 0.
+- `finish_reason`: `stop` (EOS, unless `ignore_eos`), `length` (`max_tokens` reached, or prompt plus completion reached `context_length`), `done` (a score request finished), `cancel`, `error`.
+- The EOS token is emitted as a token and counted.
+- Stop strings are matched against the generated text, special tokens included. Text is not held back: the client trims after `stop_text`.
+
+### stderr
+
+| type | Fields (all also carry `t`, seconds since the process started) |
+|---|---|
+| `config` | `protocol` (1), `version`, `build` {`ttiom_commit`, `ttiom_dirty`, `tt_metal_commit`}, `config` (every key, flat, dotted), `source` per key (`default`, `file`, `set`, `reproducible`) |
+| `ready` | `startup_ms`, `kv_mib`, `cache_slots`, `vocab` |
+| `cache_loaded` | `ms`, `experts`, `failed`; exactly once, also with 0 slots |
+| `warning` | `code`, `message` |
+| `error` | `code`, `message`, `id` when known |
+| `fatal` | `code`, `message`; the last line the engine writes |
+| `diag` | after each `final` of a request that started: `id`, its token counts, `prefill_tok_s`, `decode_tok_s`, `hot_share` (the share of routed picks that hit Hot Experts); more at `log.level` `debug` |
+
+- The `config` event is the first stderr line of every run that reads its config (not of exit 2).
+- CMake records the commits at build time, or `unknown`.
+
+Warning codes:
+
+| Code | Meaning |
+|---|---|
+| `promotion_failed` | CACHE could not promote an expert (it stays Cold) |
+| `io_cpus_ignored` | CACHE could not pin its I/O threads to `cache.io_cpus`; they run unpinned |
+| `profile_save_failed` | `UsageProfile::save()` failed; the engine goes on |
+| `sampling_overridden` | Reproducible Mode replaced a request's sampling fields with greedy, seed 0 |
+| `unknown_cancel` | a cancel of an id that is neither queued nor running |
+
+## Score requests
+
+Score requests are teacher-forced; the rows follow Strata's `--score`.
+
+- Positions `a .. a+T−1` with `T = min(16, N−1−a)`. Each window feeds `tokens[a .. a+T−1]` through the decode path with logits for all T rows, then one swap tick. N tokens give N−1 positions; the last token is never fed.
+- Position `p` scores `target = tokens[p+1]`. Logits come to the host in fp32, and the log-softmax runs in double over the full vocabulary (natural log).
+- `top`: the 64 largest logits, by logit descending, ties by lower id. `argmax` is `top[0]`. `logp_eos` is for the tokenizer's EOS (id 1).
+- Values are written at full double precision.
+
+## Generation
+
+- The prompt goes through `Backend::prefill` in chunks of `prefill.chunk_tokens`, then one sample. Each later token is one decode window of 1 token, then one sample.
+- Temperature 0 is greedy (argmax, ties by lower id). `seed` plus the step index fixes the draw.
+- Reproducible Mode (`reproducible=true`) forces greedy sampling with seed 0 (`sampling_overridden` when a request asked otherwise) and `placement.profile.shipped_only=true` (source `reproducible`). MOE and CACHE apply the rest: blocking initial load, frozen placement, fixed-order reductions.
+
+## Configuration keys
+
+Owners add keys under their prefix and list them here. CPU lists are strings such as `"2-15"` or `"1,3"` (a non-negative integer is taken as a one-CPU list). The CPU defaults come from a rule over the CPU topology read at startup (`docs/architecture.md` § 2); the values shown are this machine's (16 cores, SMT siblings n + 16).
+
+| Key | Type, default | Read by |
+|---|---|---|
+| `model_dir` | path, `$TTIOM_MODEL_DIR` | LOADER (`ModelDir`) |
+| `context_length` | int 1–131072, 131072 | DENSE (KV allocation), request limits |
+| `reproducible` | bool, false | MOE, CACHE, POLICY, ENGINE |
+| `step_timeout_ms` | int ≥ 1000, 120000 | the step watchdog |
+| `device.id` | int ≥ 0, 0 | device open |
+| `device.trace_region_mib` | int ≥ 16, 160 | DENSE's `DeviceConfig::trace_region_bytes` |
+| `prefill.chunk_tokens` | int 32–131072, a multiple of 32 (of 256 above 256), 2048 | DENSE |
+| `threads.step_cpu` | int 0–1023, rule: 0 (first CPU of the first core) | ENGINE: the Step Thread (the main thread) is pinned to it |
+| `threads.aux_cpus` | cpulist, non-empty, rule: `"16-31"` (every non-first CPU) | ENGINE: `move_other_threads` at startup, the stdin reader, watchdog and signal threads; tt-metal's threads (inherited at the device open) |
+| `host.cpus` | cpulist, non-empty, rule: `"2-15"` | `ttiom::host::ThreadPool`, the Cold Expert pool (HOSTEXP) |
+| `host.spin_us` | int ≥ 0, 2000 | `ttiom::host::ThreadPool` |
+| `engram.decode_readers` | int ≥ 1, 4 | `engram::Config` (ENGRAM) |
+| `engram.batch_readers` | int ≥ 1, 16 | `engram::Config` (ENGRAM) |
+| `engram.cpus` | cpulist, non-empty, rule: `"18-31"` | ENGRAM's readers |
+| `memory.lock_host_variants` | bool, true | Host Variant locking (`IstaGguf::lock`, LOADER) |
+| `cache.budget_mib` | `"auto"` or int ≥ 0, `"auto"`; 0 = no slots, every Routed Expert Cold | CACHE |
+| `cache.reserve_mib` | int ≥ 0, 600 (device memory kept free under `"auto"`) | CACHE |
+| `cache.staging_mib` | int ≥ 1, 16 | CACHE |
+| `cache.direct_io` | bool, true | CACHE |
+| `cache.staging_buffers` | int ≥ 1, 4 | CACHE |
+| `cache.io_threads` | int ≥ 1, 1 | CACHE |
+| `cache.verify_checksums` | bool, false | CACHE |
+| `cache.io_cpus` | cpulist, may be empty (unpinned), rule: `"1"` | CACHE's I/O threads (`io_cpus_ignored` when the pin fails) |
+| `cache.write_kib` | int ≥ 1, 256 (whole tiles) | CACHE: the size of each CQ1 write call |
+| `placement.policy` | `"strata"` or `"static"`, `"strata"` | `placement::parse_config()` (POLICY) |
+| `placement.strata.heat_scale` | number > 0, 512 | POLICY |
+| `placement.strata.decay` | number in (0, 1], 0.9 | POLICY |
+| `placement.strata.decay_tokens` | int ≥ 1, 256 | POLICY |
+| `placement.strata.margin` | number > 0, 1.25 | POLICY |
+| `placement.strata.bonus` | number ≥ 0, 1.0 | POLICY |
+| `placement.strata.max_inflight` | int ≥ 1, 8 | POLICY |
+| `placement.profile.shipped` | path, `""` = the manifest's shipped Usage Profile | ENGINE resolves it for `UsageProfile::load` |
+| `placement.profile.learned` | path, `""` = `<model_dir>/usage-profile.learned` | `UsageProfile` (POLICY) |
+| `placement.profile.read_only` | bool, false: learned counts are read but never written | `UsageProfile`, ENGINE's saves |
+| `placement.profile.shipped_only` | bool, false: learned counts neither read nor written (forced true by `reproducible`) | `UsageProfile`, ENGINE's saves |
+| `placement.trace` | path, `""` = off | `TraceRecorder` (`open_trace()`) |
+| `log.level` | `"warning"`, `"info"` or `"debug"`; `"info"` | stderr |
+
+The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_backend.cpp`). Each prefill chunk and each decode or score window is one step, numbered from 0 over the process's lifetime.
+
+| Key | Type, default | Effect |
+|---|---|---|
+| `fake.salt` | int, 0 | seeds the byte logits, a hash of (salt, position, previous token) |
+| `fake.eos_after` | int ≥ −1, 16 | the EOS logit is +30 once this many tokens were generated (−1 = never) |
+| `fake.step_ms` | int ≥ 0, 0 | each step sleeps this long |
+| `fake.hang_at_step` | int ≥ −1, −1 (off) | that step blocks forever (the watchdog's test) |
+| `fake.throw_at_step` | int ≥ −1, −1 (off) | that step throws `DeviceError` |
+| `fake.warn_at_step` | int ≥ −1, −1 (off) | that step reports `promotion_failed` |
+| `fake.tie_logits` | bool, false | rounds the logits to integers, to make ties |
+
+`FakeBackend` has a 259-id vocabulary matching `ByteCodec`: ids 0/1/2 are BOS/EOS/pad with the real model's special texts, ids 3–258 the bytes (invalid UTF-8 decodes to U+FFFD). BOS and pad sit at −30.
+
+## Startup, Usage Profile saves, shutdown
+
+Startup order in `main`:
+
+1. Read the command line and the config (exit 2 on an error); write the `config` event.
+2. Move every thread already running (Tracy's, started when the program loads) to `threads.aux_cpus`, then pin the main thread, the Step Thread, to `threads.step_cpu`. An error of either is `bad_config` naming the key.
+3. Block SIGTERM and SIGINT, ignore SIGPIPE; start the signal thread and the watchdog thread.
+4. Start the stdin reader: requests queue from here on.
+5. Build the backend: open the Model Directory, the tokenizer, the Host Variants (mapped; locked in the background, a lock failure is a `warning`) and the Engram File; open the device, upload the dense weights, allocate the KV cache and the Expert Cache. A failure is `startup_failed`, exit 3.
+6. `ready`; then the initial Hot Experts load in the background, then `cache_loaded`. In Reproducible Mode the load blocks and `cache_loaded` comes before `ready`.
+
+A signal during startup is held: once serving starts, the queued requests end with `cancel` and the engine exits 0. The startup itself is not interrupted.
+
+- **Profile saves:** `UsageProfile::save()` (atomic) and `TraceRecorder::flush()` run after each request's `final` and at exit (EOF or signal), never after a failure. With `placement.profile.read_only` or `placement.profile.shipped_only` nothing is saved. A failed save is a `warning` `profile_save_failed`, and the engine goes on.
+- **EOF on stdin:** the queue drains, the profile is saved, exit 0.
+- **SIGTERM or SIGINT:** the running request and all queued ones end with `cancel`, the profile is saved, exit 0. A second signal does nothing more.
+- **stdout closed** (a failed write, `EPIPE` included): handled as SIGTERM, exit 0; later output is dropped. A failed stderr write is ignored.
+- **The step watchdog** times each backend step (prefill, decode or score window, sample, reset) from its start or from the last prefill chunk. A step that makes no progress for `step_timeout_ms` is `step_timeout`, exit 5. The initial Hot Experts load and the profile saves are not timed.
+
+## Exit codes
+
+| Exit | Cause | `fatal` code |
+|---|---|---|
+| 0 | EOF, SIGTERM/SIGINT, or stdout closed | — |
+| 2 | bad command line or config | `bad_config` |
+| 3 | startup failure (Model Directory, weights, device, allocation) | `startup_failed` |
+| 4 | an exception from the backend during a request (tt-metal error or other) | `backend_error` |
+| 5 | a step made no progress for `step_timeout_ms` | `step_timeout` |
+
+On codes 3–5 the running request and every queued one get `final` `error`, the `fatal` event is written last, and the process ends through `std::_Exit`: no destructor runs and the learned profile is not saved. After 3–5 on the device, the caller resets it (`scripts/device-run` does after a failed job). Exit 2 writes only the `fatal`, with no `config` event before it.
+
+## Example session
+
+`build/ttiom --fake-backend` with one generate, one cancel of an unknown id, then EOF (exit 0), the lines as they came.
+
+stdin:
+
+```
+{"type":"generate","id":"r1","text":"Hello","max_tokens":4,"temperature":0}
+{"type":"cancel","id":"r0"}
+```
+
+stdout:
+
+```
+{"id":"r1","ms":0.003497,"text":"","token":200,"type":"token"}
+{"id":"r1","ms":0.033343,"text":"Ÿ","token":187,"type":"token"}
+{"id":"r1","ms":0.009088,"text":"�","token":150,"type":"token"}
+{"id":"r1","ms":0.004518,"text":"l","token":111,"type":"token"}
+{"completion_tokens":4,"finish_reason":"length","id":"r1","prompt_tokens":5,"reproducible":false,"seed":7977457325071423754,"stats":{"evictions":4,"hot_picks":960,"promotion_failures":0,"promotions":4,"routed_picks":1920},"timings":{"decode_ms":0.048602,"decode_tok_s":82301.13987078721,"prefill_ms":0.001844,"prefill_tok_s":2711496.7462039045,"queue_ms":0.147502,"score_ms":0.0,"tokenize_ms":0.001553},"type":"final"}
+```
+
+stderr:
+
+```
+{"build":{"tt_metal_commit":"9d0df20ca0","ttiom_commit":"f69af2fa60e22c2f8beb54060a1eddd76ae58c5c","ttiom_dirty":true},"config":{"cache.budget_mib":"auto","cache.direct_io":true,"cache.io_cpus":"1","cache.io_threads":1,"cache.reserve_mib":600,"cache.staging_buffers":4,"cache.staging_mib":16,"cache.verify_checksums":false,"cache.write_kib":256,"context_length":131072,"device.id":0,"device.trace_region_mib":160,"engram.batch_readers":16,"engram.cpus":"18-31","engram.decode_readers":4,"fake.eos_after":16,"fake.hang_at_step":-1,"fake.salt":0,"fake.step_ms":0,"fake.throw_at_step":-1,"fake.tie_logits":false,"fake.warn_at_step":-1,"host.cpus":"2-15","host.spin_us":2000,"log.level":"info","memory.lock_host_variants":true,"model_dir":"","placement.policy":"strata","placement.profile.learned":"","placement.profile.read_only":false,"placement.profile.shipped":"","placement.profile.shipped_only":false,"placement.strata.bonus":1.0,"placement.strata.decay":0.9,"placement.strata.decay_tokens":256,"placement.strata.heat_scale":512.0,"placement.strata.margin":1.25,"placement.strata.max_inflight":8,"placement.trace":"","prefill.chunk_tokens":2048,"reproducible":false,"step_timeout_ms":120000,"threads.aux_cpus":"16-31","threads.step_cpu":0},"protocol":1,"source":{"cache.budget_mib":"default","cache.direct_io":"default","cache.io_cpus":"default","cache.io_threads":"default","cache.reserve_mib":"default","cache.staging_buffers":"default","cache.staging_mib":"default","cache.verify_checksums":"default","cache.write_kib":"default","context_length":"default","device.id":"default","device.trace_region_mib":"default","engram.batch_readers":"default","engram.cpus":"default","engram.decode_readers":"default","fake.eos_after":"default","fake.hang_at_step":"default","fake.salt":"default","fake.step_ms":"default","fake.throw_at_step":"default","fake.tie_logits":"default","fake.warn_at_step":"default","host.cpus":"default","host.spin_us":"default","log.level":"default","memory.lock_host_variants":"default","model_dir":"default","placement.policy":"default","placement.profile.learned":"default","placement.profile.read_only":"default","placement.profile.shipped":"default","placement.profile.shipped_only":"default","placement.strata.bonus":"default","placement.strata.decay":"default","placement.strata.decay_tokens":"default","placement.strata.heat_scale":"default","placement.strata.margin":"default","placement.strata.max_inflight":"default","placement.trace":"default","prefill.chunk_tokens":"default","reproducible":"default","step_timeout_ms":"default","threads.aux_cpus":"default","threads.step_cpu":"default"},"t":0.000388692,"type":"config","version":"0.0.1"}
+{"cache_slots":0,"kv_mib":0.0,"startup_ms":1.276749,"t":0.001283652,"type":"ready","vocab":259}
+{"experts":0,"failed":0,"ms":0.0,"t":0.002519354,"type":"cache_loaded"}
+{"code":"unknown_cancel","message":"cancel of r0: no queued or running request has it","t":0.002646907,"type":"warning"}
+{"completion_tokens":4,"decode_tok_s":82301.13987078721,"hot_share":0.5,"id":"r1","prefill_tok_s":2711496.7462039045,"prompt_tokens":5,"t":0.002800691,"type":"diag"}
+```
+
+The first token's `text` is empty: byte 197 (0xC5) starts a two-byte UTF-8 sequence, which the next token completes as `Ÿ`; token 150 (byte 0x93) is a lone continuation byte, U+FFFD.

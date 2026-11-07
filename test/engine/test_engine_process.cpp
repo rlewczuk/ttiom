@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// build/ttiom as a process against 002-ENGINE/ENGINE/PROCESS's Spec: the command line, exit codes, signals, EOF,
+// a closed stdout and the step watchdog, each through a subprocess (support/subprocess.hpp); then Watchdog and
+// TimedBackend in-process. Expected codes and orders come from the Spec's tables.
+
+#include <doctest/doctest.h>
+
+#include <unistd.h>
+
+#include <atomic>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <future>
+#include <map>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <regex>
+#include <sstream>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include "support/engine_harness.hpp"
+#include "support/subprocess.hpp"
+#include "ttiom/engine/backend.hpp"
+#include "ttiom/engine/codec.hpp"
+#include "ttiom/engine/fake_backend.hpp"
+#include "ttiom/engine/watchdog.hpp"
+
+using namespace std::chrono_literals;
+using nlohmann::json;
+using ttiom::engine::Backend;
+using ttiom::engine::TimedBackend;
+using ttiom::engine::Watchdog;
+using ttiom::test::engine::Subprocess;
+using Clock = Subprocess::Clock;
+
+namespace {
+
+// ---- Subprocess scenarios: all started at once on first use (each start costs ~0.3 s, most of it a sleep) ----
+
+struct Outcome {
+    Subprocess::Finished f;
+    std::vector<json> out, err;  // every line parsed
+    Clock::time_point event{};   // the scenario's own instant: the signal, the close, the last line before the hang
+    std::string parse_error;     // a line that is not JSON
+};
+
+json parse_line(const std::string& text, std::string& error) {
+    json j = json::parse(text, nullptr, false);
+    if (j.is_discarded() || !j.is_object()) {
+        error = "not a JSON object: " + text;
+    }
+    return j;
+}
+
+Outcome collect(Subprocess& p, Clock::time_point deadline) {
+    Outcome o;
+    o.f = p.finish(deadline);
+    for (const auto& l : o.f.out) {
+        o.out.push_back(parse_line(l.text, o.parse_error));
+    }
+    for (const auto& l : o.f.err) {
+        o.err.push_back(parse_line(l.text, o.parse_error));
+    }
+    return o;
+}
+
+std::string generate(const std::string& id, int max_tokens, bool ignore_eos = false) {
+    json r{{"type", "generate"}, {"id", id}, {"text", "hi"}, {"max_tokens", max_tokens}, {"temperature", 0}};
+    if (ignore_eos) {
+        r["ignore_eos"] = true;
+    }
+    return r.dump() + "\n";
+}
+
+bool is_type(const std::string& text, std::string_view type) {
+    const json j = json::parse(text, nullptr, false);
+    return j.is_object() && j.value("type", "") == type;
+}
+
+std::vector<std::string> ttiom(std::vector<std::string> args) {
+    args.insert(args.begin(), TTIOM_BIN);
+    return args;
+}
+
+using Scenario = std::function<Outcome()>;
+
+// Runs the argv; writes `input` and closes stdin when `close` is set.
+Scenario plain(std::vector<std::string> args, std::string input = "", bool close = true) {
+    return [args = std::move(args), input = std::move(input), close] {
+        Subprocess p(ttiom(args));
+        const auto deadline = Clock::now() + Subprocess::default_timeout();
+        if (!input.empty()) {
+            p.write(input);
+        }
+        if (close) {
+            p.close_stdin();
+        }
+        return collect(p, deadline);
+    };
+}
+
+// One long request; `act` after its first token, stamped as the event.
+Scenario after_first_token(std::function<void(Subprocess&)> act) {
+    return [act = std::move(act)] {
+        Subprocess p(ttiom({"--fake-backend", "--set", "fake.step_ms=50"}));
+        const auto deadline = Clock::now() + Subprocess::default_timeout();
+        p.write(generate("long", 1000, true));
+        Clock::time_point event{};
+        if (p.wait_line(Subprocess::Stream::out, [](const std::string& l) { return is_type(l, "token"); }, deadline)) {
+            act(p);
+            event = Clock::now();
+        }
+        Outcome o = collect(p, deadline);
+        o.event = event;
+        return o;
+    };
+}
+
+Outcome hang_scenario() {
+    Subprocess p(ttiom({"--fake-backend", "--set", "step_timeout_ms=1000", "--set", "fake.hang_at_step=3"}));
+    const auto deadline = Clock::now() + Subprocess::default_timeout();
+    p.write(generate("a", 8) + generate("b", 8) + generate("c", 8));
+    Outcome o = collect(p, deadline);
+    // The last line of either stream before the failure path's first line.
+    for (std::size_t i = 0; i < o.out.size(); ++i) {
+        if (o.out[i].value("finish_reason", "") == "error") {
+            break;
+        }
+        o.event = std::max(o.event, o.f.out[i].at);
+    }
+    for (std::size_t i = 0; i < o.err.size(); ++i) {
+        if (o.err[i].value("type", "") != "fatal") {
+            o.event = std::max(o.event, o.f.err[i].at);
+        }
+    }
+    return o;
+}
+
+std::string temp_dir() {
+    const char* tmp = std::getenv("TMPDIR");  // NOLINT(concurrency-mt-unsafe): nothing sets it meanwhile
+    std::string templ = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/ttiom-process-XXXXXX";
+    if (mkdtemp(templ.data()) == nullptr) {
+        throw std::runtime_error("mkdtemp " + templ);
+    }
+    return templ;
+}
+
+Outcome exit3_scenario() {
+    const std::string dir = temp_dir();
+    Outcome o = plain({"--model-dir", dir}, "", false)();
+    std::filesystem::remove(dir);
+    return o;
+}
+
+// Every scenario, started at once; the hang first, being the longest.
+std::map<std::string, std::shared_future<Outcome>>& runs() {
+    static std::map<std::string, std::shared_future<Outcome>> futures = [] {
+        const std::vector<std::pair<std::string, Scenario>> scenarios = {
+            {"hang", hang_scenario},
+            {"sigterm", after_first_token([](Subprocess& p) { p.signal(SIGTERM); })},
+            {"stdout_closed", after_first_token([](Subprocess& p) { p.close_stdout(); })},
+            {"eof", plain({"--fake-backend"}, generate("a", 4) + generate("b", 4))},
+            {"throw",
+             plain({"--fake-backend", "--set", "fake.throw_at_step=3"}, generate("a", 8) + generate("b", 8), false)},
+            {"warn", plain({"--fake-backend", "--set", "fake.warn_at_step=1"}, generate("a", 4))},
+            {"unknown_key", plain({"--fake-backend", "--set", "no.such_key=1"})},
+            {"wrong_type", plain({"--fake-backend", "--set", "context_length=\"x\""})},
+            {"out_of_range", plain({"--fake-backend", "--set", "context_length=131073"})},
+            {"bogus", plain({"--fake-backend", "--bogus"})},
+            {"set_without_eq", plain({"--fake-backend", "--set", "context_length"})},
+            {"config_without_value", plain({"--fake-backend", "--config"})},
+            {"print_config", plain({"--fake-backend", "--print-config"})},
+            {"version", plain({"--version"})},
+            {"help", plain({"--help"})},
+            {"exit3", exit3_scenario},
+        };
+        std::map<std::string, std::shared_future<Outcome>> f;
+        for (const auto& [name, run] : scenarios) {
+            f[name] = std::async(std::launch::async, run).share();
+        }
+        return f;
+    }();
+    return futures;
+}
+
+const Outcome& run(const std::string& name) {
+    const Outcome& o = runs().at(name).get();
+    MESSAGE(name << ": " << o.f.seconds << " s spawn to exit");
+    REQUIRE_MESSAGE(o.parse_error.empty(), o.parse_error);
+    REQUIRE_FALSE(o.f.killed);
+    return o;
+}
+
+std::vector<json> of_type(const std::vector<json>& lines, std::string_view type) {
+    std::vector<json> r;
+    for (const auto& j : lines) {
+        if (j.value("type", "") == type) {
+            r.push_back(j);
+        }
+    }
+    return r;
+}
+
+double seconds(Clock::duration d) { return std::chrono::duration<double>(d).count(); }
+
+void check_bad_config(const std::string& name, const std::string& named) {
+    const Outcome& o = run(name);
+    CHECK(o.f.exit_code == 2);
+    CHECK(o.out.empty());
+    REQUIRE(o.err.size() == 1);
+    CHECK(o.err[0].value("type", "") == "fatal");
+    CHECK(o.err[0].value("code", "") == "bad_config");
+    CHECK_MESSAGE(o.err[0].value("message", "").find(named) != std::string::npos, o.err[0].dump());
+}
+
+// ---- In-process: Watchdog and TimedBackend ----
+
+struct Fired {
+    std::mutex mutex;
+    std::vector<std::pair<std::string, std::int64_t>> calls;
+
+    Watchdog::OnTimeout callback() {
+        return [this](std::string_view call, std::int64_t ms) {
+            const std::lock_guard lock(mutex);
+            calls.emplace_back(std::string(call), ms);
+        };
+    }
+    std::size_t count() {
+        const std::lock_guard lock(mutex);
+        return calls.size();
+    }
+};
+
+struct NoNotices final : ttiom::engine::Notices {
+    void warning(std::string_view, std::string_view) override {}
+    void cache_loaded(double, std::uint32_t, std::uint32_t) override {}
+    void diag(const nlohmann::json&) override {}
+};
+
+// A Backend whose calls each sleep `sleep` (or throw when `throws`).
+class SleepyBackend final : public Backend {
+public:
+    std::chrono::milliseconds sleep{0};
+    bool throws = false;
+
+    ttiom::engine::ModelInfo info() const override { return {259, 0, 1, 1024, 0, 0}; }
+    const ttiom::engine::Codec& codec() const override { return codec_; }
+    void load_initial_experts(bool) override { act(); }
+    void reset() override { act(); }
+    bool prefill(std::span<const std::int32_t>, const ttiom::engine::Progress&) override {
+        act();
+        return true;
+    }
+    void window(std::span<const std::int32_t>, std::span<float>) override { act(); }
+    std::int32_t sample(const ttiom::engine::Sampling&, std::uint64_t) override {
+        act();
+        return 3;
+    }
+    ttiom::engine::Counters counters() const override { return {}; }
+    bool save_profile() override {
+        act();
+        return true;
+    }
+
+private:
+    void act() const {
+        std::this_thread::sleep_for(sleep);
+        if (throws) {
+            throw std::runtime_error("sleepy");
+        }
+    }
+    ttiom::engine::ByteCodec codec_;
+};
+
+const std::vector<std::int32_t> one_token{3};
+
+}  // namespace
+
+TEST_SUITE("process") {
+    // The first case: its time is the subprocess scenarios' launch plus the hang (doctest runs cases in file order).
+    TEST_CASE("hang: the watchdog fails the running and queued requests, then exit 5") {
+        const Outcome& o = run("hang");
+        CHECK(o.f.exit_code == 5);
+        const auto finals = of_type(o.out, "final");
+        REQUIRE(finals.size() == 3);
+        for (std::size_t i = 0; i < 3; ++i) {
+            CHECK(finals[i].value("id", "") == std::string(1, static_cast<char>('a' + i)));  // running, then queued
+            CHECK(finals[i].value("finish_reason", "") == "error");
+        }
+        CHECK(o.out.back() == finals.back());  // nothing follows on stdout
+        REQUIRE(!o.err.empty());
+        CHECK(of_type(o.err, "fatal").size() == 1);
+        CHECK(o.err.back().value("type", "") == "fatal");  // nothing follows on stderr
+        CHECK(o.err.back().value("code", "") == "step_timeout");
+        CHECK_MESSAGE(o.err.back().value("message", "").find("window") != std::string::npos, o.err.back().dump());
+        CHECK(o.f.out.back().at <= o.f.err.back().at);
+        CHECK(seconds(o.f.exited - o.event) <= 2.5);
+        MESSAGE("hang: exit " << seconds(o.f.exited - o.event) << " s after the last event before the hang");
+    }
+
+    TEST_CASE("throw: final error for running and queued requests, fatal backend_error, exit 4") {
+        const Outcome& o = run("throw");
+        CHECK(o.f.exit_code == 4);
+        const auto finals = of_type(o.out, "final");
+        REQUIRE(finals.size() == 2);
+        CHECK(finals[0].value("id", "") == "a");
+        CHECK(finals[1].value("id", "") == "b");
+        for (const auto& f : finals) {
+            CHECK(f.value("finish_reason", "") == "error");
+        }
+        REQUIRE(!o.err.empty());
+        CHECK(o.err.back().value("type", "") == "fatal");
+        CHECK(o.err.back().value("code", "") == "backend_error");
+    }
+
+    TEST_CASE("warn: a promotion_failed warning, the request ends normally, exit 0 on EOF") {
+        const Outcome& o = run("warn");
+        CHECK(o.f.exit_code == 0);
+        const auto warnings = of_type(o.err, "warning");
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings[0].value("code", "") == "promotion_failed");
+        const auto finals = of_type(o.out, "final");
+        REQUIRE(finals.size() == 1);
+        const std::string reason = finals[0].value("finish_reason", "");
+        CHECK((reason == "stop" || reason == "length"));
+    }
+
+    TEST_CASE("EOF: both requests finish, then exit 0; the config event is the first stderr line") {
+        const Outcome& o = run("eof");
+        CHECK(o.f.exit_code == 0);
+        const auto finals = of_type(o.out, "final");
+        REQUIRE(finals.size() == 2);
+        for (const auto& f : finals) {
+            CHECK(f.value("finish_reason", "") != "cancel");
+            CHECK(f.value("finish_reason", "") != "error");
+        }
+        REQUIRE(!o.err.empty());
+        CHECK(o.err[0].value("type", "") == "config");
+        CHECK(of_type(o.err, "fatal").empty());
+    }
+
+    TEST_CASE("SIGTERM after the first token: final cancel, exit 0 within 2 s, no fatal") {
+        const Outcome& o = run("sigterm");
+        REQUIRE(o.event != Clock::time_point{});
+        CHECK(o.f.exit_code == 0);
+        const auto finals = of_type(o.out, "final");
+        REQUIRE(finals.size() == 1);
+        CHECK(finals[0].value("finish_reason", "") == "cancel");
+        CHECK(of_type(o.err, "fatal").empty());
+        CHECK(seconds(o.f.exited - o.event) <= 2.0);
+    }
+
+    TEST_CASE("stdout closed after the first token: exit 0 within 2 s, no fatal") {
+        const Outcome& o = run("stdout_closed");
+        REQUIRE(o.event != Clock::time_point{});
+        CHECK(o.f.exit_code == 0);
+        CHECK(of_type(o.err, "fatal").empty());
+        CHECK(seconds(o.f.exited - o.event) <= 2.0);
+    }
+
+    TEST_CASE("bad config: exit 2 with one fatal bad_config naming the key or option") {
+        check_bad_config("unknown_key", "no.such_key");
+        check_bad_config("wrong_type", "context_length");
+        check_bad_config("out_of_range", "context_length");
+        check_bad_config("bogus", "--bogus");
+        check_bad_config("set_without_eq", "--set");
+        check_bad_config("config_without_value", "--config");
+    }
+
+    TEST_CASE("--print-config: one config event on stdout, nothing on stderr, exit 0") {
+        const Outcome& o = run("print_config");
+        CHECK(o.f.exit_code == 0);
+        CHECK(o.err.empty());
+        REQUIRE(o.out.size() == 1);
+        CHECK(o.out[0].value("type", "") == "config");
+        CHECK(o.out[0].at("config").contains("fake.salt"));
+    }
+
+    TEST_CASE("--version and --help: exit 0, plain text") {
+        const auto& v = runs().at("version").get();
+        CHECK(v.f.exit_code == 0);
+        REQUIRE(v.f.out.size() == 1);
+        CHECK(std::regex_match(v.f.out[0].text, std::regex(R"(ttiom \S+ \(\S+, tt-metal \S+\))")));
+        const auto& h = runs().at("help").get();
+        CHECK(h.f.exit_code == 0);
+        std::string text;
+        for (const auto& l : h.f.out) {
+            text += l.text + "\n";
+        }
+        CHECK(text.find("--fake-backend") != std::string::npos);
+        CHECK(text.find("docs/engine.md") != std::string::npos);
+    }
+
+    TEST_CASE("docs/engine.md lists every key of the config event") {
+        const Outcome& o = run("print_config");
+        REQUIRE(o.out.size() == 1);
+        std::ifstream f(TTIOM_SOURCE_DIR "/docs/engine.md");
+        REQUIRE(f.good());
+        std::stringstream doc;
+        doc << f.rdbuf();
+        for (const auto& item : o.out[0].at("config").items()) {
+            CHECK_MESSAGE(doc.str().find("`" + item.key() + "`") != std::string::npos, item.key());
+        }
+    }
+
+    TEST_CASE("exit 3: an empty Model Directory without --fake-backend, after the config event") {
+        const Outcome& o = run("exit3");
+        CHECK(o.f.exit_code == 3);
+        CHECK(o.out.empty());
+        REQUIRE(o.err.size() == 2);
+        CHECK(o.err[0].value("type", "") == "config");
+        CHECK(o.err[1].value("type", "") == "fatal");
+        CHECK(o.err[1].value("code", "") == "startup_failed");
+    }
+
+    TEST_CASE("watchdog: steps under the timeout never fire") {
+        Fired fired;
+        SleepyBackend inner;
+        inner.sleep = 10ms;
+        {
+            Watchdog wd(50ms, fired.callback());
+            TimedBackend timed(inner, wd);
+            for (int i = 0; i < 6; ++i) {
+                timed.reset();
+                timed.window(one_token, {});
+                (void)timed.sample({}, 0);
+            }
+            std::this_thread::sleep_for(60ms);  // idle after the last step: nothing is timed
+        }
+        CHECK(fired.count() == 0);
+    }
+
+    TEST_CASE("watchdog: a step past the timeout fires once with its call and time") {
+        Fired fired;
+        SleepyBackend inner;
+        inner.sleep = 150ms;
+        {
+            Watchdog wd(50ms, fired.callback());
+            TimedBackend timed(inner, wd);
+            timed.window(one_token, {});
+            timed.window(one_token, {});  // a second long step: the watchdog has stopped
+        }
+        REQUIRE(fired.count() == 1);
+        CHECK(fired.calls[0].first == "window");
+        CHECK(fired.calls[0].second >= 50);
+        CHECK(fired.calls[0].second < 150);
+    }
+
+    TEST_CASE("watchdog: Progress marks keep a long prefill alive") {
+        Fired fired;
+        NoNotices notices;
+        const auto config = ttiom::test::engine::fake_config({"fake.step_ms=30", "prefill.chunk_tokens=32"});
+        ttiom::engine::FakeBackend fake(config, notices);
+        const std::vector<std::int32_t> prompt(std::size_t{6} * 32, 3);
+        {
+            Watchdog wd(100ms, fired.callback());
+            TimedBackend timed(fake, wd);
+            const auto start = std::chrono::steady_clock::now();
+            timed.reset();
+            int progress_calls = 0;
+            CHECK(timed.prefill(prompt, [&] { return ++progress_calls > 0; }));
+            CHECK(progress_calls == 6);                                // the caller's Progress still runs at each chunk
+            CHECK(std::chrono::steady_clock::now() - start >= 180ms);  // longer than the timeout, in 6 chunks
+        }
+        CHECK(fired.count() == 0);
+        CHECK(fake.record().prefills.at(0).chunks == 6);
+    }
+
+    TEST_CASE("watchdog: untimed calls never fire") {
+        Fired fired;
+        SleepyBackend inner;
+        inner.sleep = 150ms;
+        {
+            Watchdog wd(50ms, fired.callback());
+            TimedBackend timed(inner, wd);
+            timed.load_initial_experts(true);
+            CHECK(timed.save_profile());
+            (void)timed.info();
+            (void)timed.counters();
+        }
+        CHECK(fired.count() == 0);
+    }
+
+    TEST_CASE("watchdog: an exception inside a timed call ends the step") {
+        Fired fired;
+        SleepyBackend inner;
+        inner.throws = true;
+        {
+            Watchdog wd(50ms, fired.callback());
+            TimedBackend timed(inner, wd);
+            CHECK_THROWS_AS(timed.prefill(one_token, {}), std::runtime_error);
+            std::this_thread::sleep_for(150ms);
+        }
+        CHECK(fired.count() == 0);
+    }
+}

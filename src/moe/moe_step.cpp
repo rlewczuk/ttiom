@@ -123,8 +123,9 @@ struct MoeStep::Impl {
         cache = backend->make_cache(placement);
     }
 
-    // initial() until the largest layer's slot count repeats, each pass on the original budget minus the scan
-    // outputs of the previous pass's largest layer (docs/architecture.md § 4.3, sizing the scan outputs).
+    // initial() until the largest layer's slot count no longer grows, each pass on the original budget minus the
+    // scan outputs of the previous pass's largest layer (docs/architecture.md § 4.3, sizing the scan outputs). The
+    // last pass fits since its scan outputs are no larger than those subtracted.
     placement::Placement settle(const placement::Budgets& budgets) {
         placement::Placement p = policy->initial(budgets, profile);
         for (int pass = 2; pass <= kMaxPasses; ++pass) {
@@ -132,14 +133,14 @@ struct MoeStep::Impl {
             placement::Budgets reduced = budgets;
             reduced.cache_bytes = scan >= budgets.cache_bytes ? 0 : budgets.cache_bytes - scan;
             placement::Placement next = policy->initial(reduced, profile);
-            const bool same = largest(next) == largest(p);
+            const bool settled = largest(next) <= largest(p);
             p = std::move(next);
-            if (same) {
+            if (settled) {
                 return p;
             }
         }
         throw std::runtime_error(
-            "MoeStep: the largest layer's slot count did not settle in " + std::to_string(kMaxPasses) + " passes");
+            "MoeStep: the largest layer's slot count kept growing for " + std::to_string(kMaxPasses) + " passes");
     }
 
     placement::Placement check_forced(const placement::Placement& forced, const placement::Budgets& budgets) const {

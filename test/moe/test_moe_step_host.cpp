@@ -58,6 +58,21 @@ std::size_t starts_with(const std::vector<std::string>& log, const std::string& 
         std::count_if(log.begin(), log.end(), [&](const std::string& e) { return e.rfind(prefix, 0) == 0; }));
 }
 
+std::uint64_t sum_slots(const Placement& p) {
+    std::uint64_t n = 0;
+    for (const std::uint16_t s : p.slots) {
+        n += s;
+    }
+    return n;
+}
+
+// The cache's placement fits the original budget together with the scan outputs of its own largest layer.
+bool fits(const Rig& rig) {
+    const Placement p = rig.world.cache_placement.value_or(Placement{});
+    const std::uint16_t largest = p.slots.empty() ? 0 : *std::max_element(p.slots.begin(), p.slots.end());
+    return (kScanPerSlot * largest) + (sum_slots(p) * kSlotBytes) <= rig.world.cache_bytes;
+}
+
 }  // namespace
 
 TEST_CASE("MOE: policy choice") {
@@ -283,8 +298,8 @@ TEST_CASE("MOE: prepare order") {
         Placement p1 = uniform(3), p2 = uniform(3), p3 = uniform(3);
         p1.slots[0] = 34;
         p2.slots[0] = 32;
-        p3.slots[0] = 32;
-        p3.slots[1] = 5;  // the third pass's slots differ from the second's below the largest
+        p2.slots[1] = 2;   // the second pass's slots differ from the first's below the largest
+        p3.slots[0] = 33;  // a third pass would grow again; it is never asked for
         Rig rig({p1, p2, p3});
         const std::vector<std::string> want = {
             "make_hot",
@@ -293,18 +308,34 @@ TEST_CASE("MOE: prepare order") {
             "budgets",
             "initial 1000000",
             "initial " + std::to_string(1'000'000 - (34 * kScanPerSlot)),
-            "initial " + std::to_string(1'000'000 - (32 * kScanPerSlot)),
             "allocate_scan",
             "make_cache"};
         CHECK(rig.world.log == want);
-        CHECK(rig.world.scan_slots == p3.slots);
-        CHECK(rig.world.cache_placement.value_or(Placement{}).slots == p3.slots);
+        CHECK(rig.world.scan_slots == p2.slots);
+        CHECK(rig.world.cache_placement.value_or(Placement{}).slots == p2.slots);
+        CHECK(fits(rig));
     }
-    SUBCASE("no settling in 8 passes") {
+    // 002-ENGINE/MOE/REPRO: a process's second open measured 33, 31, 32, 31, ... and never settled.
+    SUBCASE("a 2-cycle settles on the smaller count") {
+        std::vector<Placement> ps;
+        for (const std::uint16_t largest : {33, 31, 32, 31, 32}) {
+            ps.push_back(uniform(3));
+            ps.back().slots[0] = largest;
+        }
+        Rig rig(ps, {}, nullptr, false);
+        // Tight: the first pass's scan outputs plus the 31-slot placement's slots fill the budget exactly.
+        rig.world.cache_bytes = (33 * kScanPerSlot) + (sum_slots(ps[1]) * kSlotBytes);
+        ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+        CHECK(starts_with(rig.world.log, "initial ") == 2);
+        CHECK(rig.world.scan_slots == ps[1].slots);
+        CHECK(rig.world.cache_placement.value_or(Placement{}).slots == ps[1].slots);
+        CHECK(fits(rig));
+    }
+    SUBCASE("a growing count throws after 8 passes") {
         std::vector<Placement> ps;
         ps.reserve(9);
         for (int i = 0; i < 9; ++i) {
-            ps.push_back(uniform(static_cast<std::uint16_t>(10 + (i % 2))));
+            ps.push_back(uniform(static_cast<std::uint16_t>(10 + i)));
         }
         Rig rig(ps, {}, nullptr, false);
         CHECK_THROWS_AS(ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk), std::runtime_error);
@@ -314,6 +345,7 @@ TEST_CASE("MOE: prepare order") {
     SUBCASE("budget 0") {
         Rig rig({uniform(0)});
         CHECK(rig.world.scan_slots == std::vector<std::uint16_t>(40, 0));
+        CHECK(fits(rig));
         rig.world.slot = [](int, int) { return -1; };
         Driver d = rig.driver();
         d.run(Mode::Decode, 0, 1);

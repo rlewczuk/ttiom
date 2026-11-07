@@ -247,6 +247,8 @@ Parsed parse(
 
 json error_object(std::string_view code, std::string_view message) { return {{"code", code}, {"message", message}}; }
 
+std::string event_line(const json& event) { return event.dump(-1, ' ', false, json::error_handler_t::replace) + '\n'; }
+
 Counters operator-(const Counters& a, const Counters& b) {
     return {
         .routed_picks = a.routed_picks - b.routed_picks,

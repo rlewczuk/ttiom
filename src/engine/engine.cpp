@@ -95,7 +95,7 @@ struct EngineState {
         if (&s == &err) {
             j["t"] = t();
         }
-        s << j.dump(-1, ' ', false, json::error_handler_t::replace) << '\n';
+        s << protocol::event_line(j);
         s.flush();
         if (&s == &out && !out.good()) {
             out_bad = true;

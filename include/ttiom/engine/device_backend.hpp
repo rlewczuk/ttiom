@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <filesystem>
+#include <memory>
+
+#include "ttiom/cache/expert_cache.hpp"
+#include "ttiom/dense/device.hpp"
+#include "ttiom/dense/step.hpp"
+#include "ttiom/engram/lookup.hpp"
+#include "ttiom/host/thread_pool.hpp"
+#include "ttiom/moe/moe_step.hpp"
+#include "ttiom/placement/config.hpp"
+#include "ttiom/placement/usage_profile.hpp"
+
+// The device backend's parameters (002-ENGINE/ENGINE/DEVICE spec § Key mapping): every component's, from the
+// config. make_device_backend (backend.hpp) reads the config only through device_params.
+namespace ttiom::engine {
+
+class Config;
+
+struct DeviceParams {
+    std::filesystem::path model_dir;
+    dense::Config dense;           // context_length, prefill.chunk_tokens
+    dense::DeviceConfig device;    // device.*, threads.aux_cpus; command_queues 2
+    int step_cpu = 0;              // threads.step_cpu (PROCESS pins the Step Thread)
+    host::ThreadPoolOptions pool;  // host.*
+    engram::Config engram;         // engram.*; engram.cpus also masks the lock thread
+    bool lock_host_variants = true;
+    ExpertCacheConfig cache;      // cache.*; warn left empty
+    placement::Config placement;  // profile paths resolved
+    placement::ProfileOptions profile;
+    MoeOptions moe;      // reproducible; overlap
+    bool debug = false;  // log.level debug: the close and DRAM diag events
+};
+
+// Pure: touches no file. A finished, non-fake Config.
+DeviceParams device_params(const Config&);
+
+// The Cold Expert pool, built on the Step Thread: ThreadPool takes only CPUs in its caller's mask, and PROCESS has
+// pinned that thread to threads.step_cpu, so the caller holds the pool's CPUs while it builds it, then its own.
+std::unique_ptr<host::ThreadPool> make_cold_pool(const host::ThreadPoolOptions&);
+
+}  // namespace ttiom::engine

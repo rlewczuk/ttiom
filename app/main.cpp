@@ -31,6 +31,8 @@
 
 #include "dense/cpu_mask.hpp"
 #include "engine/build_info.hpp"
+#include "engine/foreign_output.hpp"
+#include "engine/protocol.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/config.hpp"
@@ -124,10 +126,14 @@ Config build_config(const Args& a) {
 
 double seconds_since(Clock::time_point start) { return std::chrono::duration<double>(Clock::now() - start).count(); }
 
+// The engine's stderr: std::cerr until serve() redirects fd 2 (ForeignOutput), then the protocol's own stream.
+// NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): set once, on the main thread
+std::ostream* protocol_err = &std::cerr;
+
 // A fatal event written by main itself (no Engine exists, or it failed to start); returns the exit code.
 int fatal(Clock::time_point start, int exit_code, std::string_view code, std::string_view message) {
     const nlohmann::json event{{"type", "fatal"}, {"t", seconds_since(start)}, {"code", code}, {"message", message}};
-    std::cerr << event.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) << '\n' << std::flush;
+    *protocol_err << ttiom::engine::protocol::event_line(event) << std::flush;
     return exit_code;
 }
 
@@ -157,11 +163,12 @@ void print_version() {
               << b.tt_metal_commit << ")\n";
 }
 
-// stdout over fd 1 with write(2): EINTR is retried; after the first other failure (EPIPE included) everything is
-// dropped and sync fails, so the engine's flush sets the stream bad and it stops as on SIGTERM.
+// A protocol stream over an fd with write(2): EINTR is retried; after the first other failure (EPIPE included)
+// everything is dropped and sync fails, so the engine's flush of stdout sets the stream bad and it stops as on
+// SIGTERM.
 class FdOutBuf final : public std::streambuf {
 public:
-    FdOutBuf() { setp(buffer_.data(), buffer_.data() + buffer_.size()); }
+    explicit FdOutBuf(int fd) : fd_(fd) { setp(buffer_.data(), buffer_.data() + buffer_.size()); }
 
 protected:
     int_type overflow(int_type c) override {
@@ -181,7 +188,7 @@ private:
         const char* p = pbase();
         const char* end = pptr();
         while (!failed_ && p < end) {
-            const ssize_t n = ::write(1, p, static_cast<std::size_t>(end - p));
+            const ssize_t n = ::write(fd_, p, static_cast<std::size_t>(end - p));
             if (n < 0 && errno == EINTR) {
                 continue;
             }
@@ -195,6 +202,7 @@ private:
         return failed_ ? -1 : 0;
     }
 
+    int fd_;
     std::array<char, 65536> buffer_{};
     bool failed_ = false;
 };
@@ -294,9 +302,64 @@ std::atomic<pthread_t> signal_thread{};
 // process-directed one: forward it to the signal thread, which blocks them and takes it in sigwait.
 extern "C" void forward_signal(int sig) { (void)pthread_kill(signal_thread.load(), sig); }
 
+// Other code's text on fds 1 and 2 (DEVICE spec § Foreign output). Its lines go to the Engine's diag while one
+// exists, else straight to the protocol's stderr as diag lines: tt-metal writes at exit too, from static
+// destructors, after the Engine is gone.
+struct ForeignLines {
+    std::mutex mutex;  // engine: set and cleared under it, so the reader never uses a destroyed Engine
+    Engine* engine = nullptr;
+    std::atomic<int> err_fd{-1};
+    Clock::time_point start;
+
+    void line(const nlohmann::json& fields) {
+        {
+            const std::lock_guard lock(mutex);
+            if (engine != nullptr) {
+                engine->diag(fields);
+                return;
+            }
+        }
+        const int fd = err_fd.load();
+        if (fd < 0) {
+            return;  // before the protocol stream exists: nothing foreign runs then
+        }
+        ttiom::engine::write_diag_line(fd, fields, seconds_since(start));
+    }
+    void set_engine(Engine* e) {
+        const std::lock_guard lock(mutex);
+        engine = e;
+    }
+};
+
+// NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-owning-memory): live until the
+// process exits, so the at-exit drain finds them
+ForeignLines* foreign_lines = nullptr;
+ttiom::engine::ForeignOutput* foreign_output = nullptr;
+// NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-owning-memory)
+
+// Registered before the device is first used, so it runs after tt-metal's static destructors: their text too
+// reaches stderr as diag lines.
+extern "C" void drain_foreign_output() { foreign_output->drain(); }
+
 // The startup order (spec § Startup and threads, steps 1-6); returns 0 or never returns.
 int serve(const Config& cfg, Clock::time_point start) {
-    cfg.write_config_event(std::cerr, seconds_since(start));
+    // The foreign output's reader starts here, so step 2 moves it onto threads.aux_cpus.
+    foreign_lines = new ForeignLines;  // NOLINT(cppcoreguidelines-owning-memory): see above
+    foreign_lines->start = start;
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): see above
+    foreign_output = new ttiom::engine::ForeignOutput(
+        {{1, "stdout"}, {2, "stderr"}}, [](const nlohmann::json& fields) { foreign_lines->line(fields); });
+    ttiom::engine::ForeignOutput& foreign = *foreign_output;
+    std::atexit(drain_foreign_output);
+    // stdout and stderr stay valid for a stdin reader the engine detaches at exit.
+    static FdOutBuf out_buf(foreign.protocol_fd(0));
+    static std::ostream out(&out_buf);
+    static FdOutBuf err_buf(foreign.protocol_fd(1));
+    static std::ostream err(&err_buf);
+    protocol_err = &err;
+    foreign_lines->err_fd.store(foreign.protocol_fd(1));
+    cfg.write_config_event(err, seconds_since(start));
+    static std::atomic<Engine*> engine_slot{nullptr};  // for the watchdog's thread
 
     // Step 2: only the threads the libraries started at load exist here (Tracy's).
     const std::vector<int> aux = cfg.get_cpus("threads.aux_cpus");
@@ -332,7 +395,6 @@ int serve(const Config& cfg, Clock::time_point start) {
     sigaction(SIGTERM, &forward, nullptr);
     sigaction(SIGINT, &forward, nullptr);
 
-    static std::atomic<Engine*> engine_slot{nullptr};  // for the watchdog's thread
     Watchdog watchdog(
         std::chrono::milliseconds(cfg.get_int("step_timeout_ms")),
         [](std::string_view call, std::int64_t ms) {
@@ -343,13 +405,12 @@ int serve(const Config& cfg, Clock::time_point start) {
         },
         aux);
 
-    // Step 4. stdin and stdout stay valid for a stdin reader the engine detaches at exit.
+    // Step 4. stdin stays valid for a stdin reader the engine detaches at exit.
     static FdInBuf in_buf;
     static std::istream in(&in_buf);
-    static FdOutBuf out_buf;
-    static std::ostream out(&out_buf);
-    auto engine = std::make_unique<Engine>(cfg, in, out, std::cerr, start);
+    auto engine = std::make_unique<Engine>(cfg, in, out, err, start);
     engine_slot.store(engine.get());
+    foreign_lines->set_engine(engine.get());
     signals->attach(*engine);
     engine->start_input();
 
@@ -359,9 +420,11 @@ int serve(const Config& cfg, Clock::time_point start) {
         backend = cfg.fake() ? ttiom::engine::make_fake_backend(cfg, *engine)
                              : ttiom::engine::make_device_backend(cfg, *engine);
     } catch (const std::exception& e) {
+        foreign.drain();  // tt-metal's text from the failing step first
         engine->fail(3, "startup_failed", e.what());
         std::_Exit(3);
     } catch (...) {
+        foreign.drain();
         engine->fail(3, "startup_failed", "an unknown exception");
         std::_Exit(3);
     }
@@ -376,10 +439,11 @@ int serve(const Config& cfg, Clock::time_point start) {
         std::_Exit(rc);
     }
     signals->detach();
-    backend.reset();  // FakeBackend's loader threads call the engine's Notices
+    backend.reset();  // its threads (FakeBackend's loader) and its close diags call the engine's Notices
+    foreign_lines->set_engine(nullptr);
     engine_slot.store(nullptr);
     engine.reset();
-    return 0;
+    return 0;  // drain_foreign_output at exit
 }
 
 // The command line and the config (exit 2), then serve.

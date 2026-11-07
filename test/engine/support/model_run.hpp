@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The model entries' harness (002-ENGINE/ENGINE/DEVICE; reused by MODEL and LONG-CONTEXT): one build/ttiom on the
+// real Model Directory through Subprocess, with the protocol rules every run must keep checked here.
+
+#pragma once
+
+#include <doctest/doctest.h>
+#include <stdlib.h>  // mkdtemp
+#include <sys/types.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <set>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include "subprocess.hpp"
+#include "test_paths.hpp"
+#include "ttiom/host/thread_pool.hpp"
+
+namespace ttiom::test::engine {
+
+// $TTIOM_MODEL_DIR; std::exit(77) (ctest's skip) without its manifest.json.
+inline std::filesystem::path model_dir_or_skip() {
+    const std::filesystem::path dir = ttiom::test::require_path("TTIOM_MODEL_DIR");
+    if (!std::filesystem::exists(dir / "manifest.json")) {
+        std::cerr << "skipped: no " << (dir / "manifest.json").string() << '\n';
+        std::exit(77);  // NOLINT(concurrency-mt-unsafe): before any thread
+    }
+    return dir;
+}
+
+// A directory under TMPDIR for one run's files (the learned profile); removed by remove() on a pass.
+struct RunDir {
+    std::filesystem::path path;
+    RunDir() {
+        std::string tmpl = (std::filesystem::temp_directory_path() / "ttiom-engine-model-XXXXXX").string();
+        if (mkdtemp(tmpl.data()) == nullptr) {
+            throw std::system_error(errno, std::generic_category(), "mkdtemp");
+        }
+        path = tmpl;
+    }
+    void remove() const { std::filesystem::remove_all(path); }
+};
+
+struct EngineRun {
+    int exit_code = 0;
+    bool killed = false;
+    double seconds = 0;
+    std::vector<nlohmann::json> out, err;  // every line, parsed, in order
+
+    std::vector<nlohmann::json> of(std::string_view type, bool on_err = true) const {
+        std::vector<nlohmann::json> r;
+        for (const auto& j : on_err ? err : out) {
+            if (j.value("type", "") == type) {
+                r.push_back(j);
+            }
+        }
+        return r;
+    }
+    // The concatenated token texts of one request.
+    std::string text(std::string_view id) const {
+        std::string s;
+        for (const auto& j : out) {
+            if (j.value("type", "") == "token" && j.value("id", "") == id) {
+                s += j.value("text", "");
+            }
+        }
+        return s;
+    }
+    nlohmann::json final_of(std::string_view id) const {
+        for (const auto& j : out) {
+            if (j.value("type", "") == "final" && j.value("id", "") == id) {
+                return j;
+            }
+        }
+        return {};
+    }
+};
+
+struct RunHooks {
+    // After the last request's final, before stdin closes: the child still runs (thread masks).
+    std::function<void(Subprocess&)> after_finals;
+};
+
+// The warnings a model run may give: this machine's RLIMIT_MEMLOCK (23.3 GiB) and CACHE's two.
+inline bool allowed_warning(std::string_view code) {
+    return code == "memory_lock_failed" || code == "promotion_failed" || code == "io_cpus_ignored";
+}
+
+inline nlohmann::json parse_line(const std::string& text, const char* stream) {
+    const nlohmann::json j = nlohmann::json::parse(text, nullptr, false);
+    const bool ok = j.is_object() && j.contains("type") && j["type"].is_string();
+    CHECK_MESSAGE(ok, stream << " line is not a JSON object with a type: " << text);
+    return ok ? j : nlohmann::json::object();
+}
+
+// Spawns TTIOM_BIN with args and placement.profile.learned in `dir`, writes every request at once, waits for
+// each request's final, then closes stdin and waits for the exit; kills the child at `timeout`. Checks every line
+// is a JSON object with a type and every warning is allowed.
+inline EngineRun run_engine(
+    const std::vector<std::string>& args,
+    const std::vector<nlohmann::json>& requests,
+    const RunDir& dir,
+    std::chrono::seconds timeout,
+    const RunHooks& hooks = {}) {
+    std::vector<std::string> argv{TTIOM_BIN, "--set", "placement.profile.learned=" + (dir.path / "learned").string()};
+    argv.insert(argv.end(), args.begin(), args.end());
+    const auto deadline = Subprocess::Clock::now() + timeout;
+    Subprocess p(argv);
+    std::string input;
+    for (const auto& r : requests) {
+        input += r.dump() + "\n";
+    }
+    CHECK(p.write(input));
+    EngineRun run;
+    bool all_finals = true;
+    for (const auto& r : requests) {
+        const std::string id = r.at("id");
+        const auto line = p.wait_line(
+            Subprocess::Stream::out,
+            [&](const std::string& t) {
+                const auto j = nlohmann::json::parse(t, nullptr, false);
+                return j.is_object() && j.value("type", "") == "final" && j.value("id", "") == id;
+            },
+            deadline);
+        CHECK_MESSAGE(line.has_value(), "no final for " << id);
+        all_finals = all_finals && line.has_value();
+    }
+    if (all_finals && hooks.after_finals) {
+        hooks.after_finals(p);
+    }
+    p.close_stdin();
+    const Subprocess::Finished f = p.finish(deadline);
+    run.exit_code = f.exit_code;
+    run.killed = f.killed;
+    run.seconds = f.seconds;
+    {  // kept with the run's directory when the case fails
+        std::ofstream o(dir.path / "stdout.jsonl"), e(dir.path / "stderr.jsonl");
+        for (const auto& l : f.out) {
+            o << l.text << '\n';
+        }
+        for (const auto& l : f.err) {
+            e << l.text << '\n';
+        }
+        MESSAGE("the run's lines: ", dir.path.string());
+    }
+    for (const auto& l : f.out) {
+        run.out.push_back(parse_line(l.text, "stdout"));
+    }
+    for (const auto& l : f.err) {
+        run.err.push_back(parse_line(l.text, "stderr"));
+    }
+    for (const auto& w : run.of("warning")) {
+        CHECK_MESSAGE(allowed_warning(w.value("code", "")), "warning " << w.dump());
+    }
+    CHECK_FALSE(run.killed);
+    return run;
+}
+
+struct ThreadMask {
+    pid_t tid;
+    std::string name;
+    std::vector<int> cpus;  // ascending
+};
+
+// Cpus_allowed_list of every thread of pid.
+inline std::vector<ThreadMask> thread_masks(pid_t pid) {
+    std::vector<ThreadMask> r;
+    const std::filesystem::path task = "/proc/" + std::to_string(pid) + "/task";
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(task, ec)) {
+        std::ifstream f(e.path() / "status");
+        ThreadMask m{.tid = static_cast<pid_t>(std::stol(e.path().filename().string())), .name = {}, .cpus = {}};
+        std::string line;
+        while (std::getline(f, line)) {
+            if (line.starts_with("Name:")) {
+                m.name = line.substr(line.find_first_not_of(" \t", 5));
+            } else if (line.starts_with("Cpus_allowed_list:")) {
+                m.cpus = ttiom::host::parse_cpu_list(line.substr(18));
+                std::sort(m.cpus.begin(), m.cpus.end());
+            }
+        }
+        if (!m.cpus.empty()) {  // a thread that exited while listed has no status
+            r.push_back(m);
+        }
+    }
+    return r;
+}
+
+// No file under dir has an mtime after t0.
+inline void check_unchanged_since(const std::filesystem::path& dir, std::filesystem::file_time_type t0) {
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir)) {
+        std::error_code ec;
+        const auto t = std::filesystem::last_write_time(e.path(), ec);
+        CHECK_MESSAGE((ec || t <= t0), e.path().string() << " changed during the run");
+    }
+}
+
+}  // namespace ttiom::test::engine

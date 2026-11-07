@@ -35,6 +35,7 @@ add_library(libttiom STATIC
         src/dense/device.cpp
         include/ttiom/dense/device.hpp
         include/ttiom/dense/layer_stack.hpp
+        include/ttiom/dense/memory_report.hpp
         src/dense/eager_mode.cpp
         src/dense/eager_mode.hpp
         src/dense/embedding.cpp

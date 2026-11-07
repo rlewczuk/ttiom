@@ -51,6 +51,9 @@ nlohmann::json final_event(
     const Counters& stats);
 
 nlohmann::json error_object(std::string_view code, std::string_view message);
+// One stdout or stderr line of the protocol: the event as compact JSON (invalid UTF-8 replaced) and a newline. The
+// only serialiser of protocol lines: Engine's events and the foreign-output lines written without an Engine.
+std::string event_line(const nlohmann::json& event);
 Counters operator-(const Counters& a, const Counters& b);
 double per_second(std::int64_t n, double ms);  // 0 when ms is 0
 

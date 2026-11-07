@@ -13,6 +13,7 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "ttiom/dense/device.hpp"
+#include "ttiom/dense/memory_report.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
@@ -86,11 +87,12 @@ public:
     LayerStack(const LayerStack&) = delete;
     LayerStack& operator=(const LayerStack&) = delete;
 
-    void run(const Step&);            // embedding, blocks 0..39, head
-    std::span<const float> logits();  // host fp32, 1 or rows × 129280, as Step::logits asked
-    int32_t sample(const Sampling&);  // from the last row (§ Sampling)
-    void reset();                     // empty sequence: KV, compressor and indexer state
-    int64_t position() const;         // the next step's start_pos
+    void run(const Step&);               // embedding, blocks 0..39, head
+    std::span<const float> logits();     // host fp32, 1 or rows × 129280, as Step::logits asked
+    int32_t sample(const Sampling&);     // from the last row (§ Sampling)
+    void reset();                        // empty sequence: KV, compressor and indexer state
+    int64_t position() const;            // the next step's start_pos
+    const MemoryReport& memory() const;  // what open allocated
     ttnn::MeshDevice& device();
 
 private:

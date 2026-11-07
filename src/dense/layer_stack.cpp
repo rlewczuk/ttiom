@@ -501,6 +501,8 @@ void LayerStack::reset() { runtime_->reset(); }
 
 int64_t LayerStack::position() const { return runtime_->position; }
 
+const MemoryReport& LayerStack::memory() const { return runtime_->report; }
+
 ttnn::MeshDevice& LayerStack::device() { return runtime_->device; }
 
 namespace testing {

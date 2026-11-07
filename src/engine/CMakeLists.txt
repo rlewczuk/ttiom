@@ -2,7 +2,7 @@
 
 # The engine library (002-ENGINE/ENGINE), part of libttiom: the config key registry, the Backend seam,
 # the codecs, FakeBackend, the request loop (Engine), its score requests and the step watchdog
-# (Watchdog, TimedBackend).
+# (Watchdog, TimedBackend), the device backend and the foreign output redirection.
 target_sources(libttiom
     PRIVATE
         codec.cpp
@@ -10,6 +10,8 @@ target_sources(libttiom
         device_backend.cpp
         engine.cpp
         fake_backend.cpp
+        foreign_output.cpp
+        foreign_output.hpp
         generate.cpp
         protocol.cpp
         protocol.hpp
@@ -22,6 +24,7 @@ target_sources(libttiom
         ${PROJECT_SOURCE_DIR}/include/ttiom/engine/backend.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/engine/codec.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/engine/config.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/engine/device_backend.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/engine/engine.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/engine/fake_backend.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/engine/watchdog.hpp

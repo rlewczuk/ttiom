@@ -64,15 +64,18 @@ Every line on every stream is one JSON object with a `type`. Request ids are str
 | `warning` | `code`, `message` |
 | `error` | `code`, `message`, `id` when known |
 | `fatal` | `code`, `message`; the last line the engine writes |
-| `diag` | after each `final` of a request that started: `id`, its token counts, `prefill_tok_s`, `decode_tok_s`, `hot_share` (the share of routed picks that hit Hot Experts); more at `log.level` `debug` |
+| `diag` | after each `final` of a request that started: `id`, its token counts, `prefill_tok_s`, `decode_tok_s`, `hot_share` (the share of routed picks that hit Hot Experts); more at `log.level` `debug` (below); and other code's text (below) |
 
 - The `config` event is the first stderr line of every run that reads its config (not of exit 2).
 - CMake records the commits at build time, or `unknown`.
+- **Foreign output.** Other code writes plain text to fds 1 and 2: tt-metal's logger (stdout), DENSE's memory report (`std::clog`), POLICY's warnings (`std::cerr`). The engine points both fds at pipes in every serving mode (`ForeignOutput`, `src/engine/foreign_output.cpp`) and writes each line as a `diag` `{"source": "stdout"|"stderr", "text": <the line>}`, so every line of both streams stays one JSON object. The protocol goes to duplicates of the original fds. The pipes are drained at exit, after tt-metal's static destructors (lines arriving with no engine left are written directly), and before the `fatal` of exit 3. `--help`, `--version`, `--print-config` and exit 2 write their streams directly.
+- **Shutdown diags** (device backend, `log.level` `debug`): `{"close": "layer_stack"|"moe"|"engram"|"device"}` after each, in that order, and `{"dram_after_open": B0, "dram_before_close": B1}` (DRAM bytes allocated right after the device open, and once the stages are closed) before the device closes; the two are equal when the stages freed everything. When the input ends before the initial Hot Expert load does, the backend cancels the rest of it first, so `cache_loaded` still comes exactly once; a failure of that wait is a `diag` `{"initial_load_not_reported": "<what>"}` (at any `log.level`).
 
 Warning codes:
 
 | Code | Meaning |
 |---|---|
+| `memory_lock_failed` | the lock thread's `IstaGguf::lock()` failed (the message names `RLIMIT_MEMLOCK`); the engine runs with the Host Variants unlocked |
 | `promotion_failed` | CACHE could not promote an expert (it stays Cold) |
 | `io_cpus_ignored` | CACHE could not pin its I/O threads to `cache.io_cpus`; they run unpinned |
 | `profile_save_failed` | `UsageProfile::save()` failed; the engine goes on |
@@ -100,30 +103,30 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 
 | Key | Type, default | Read by |
 |---|---|---|
-| `model_dir` | path, `$TTIOM_MODEL_DIR` | LOADER (`ModelDir`) |
-| `context_length` | int 1–131072, 131072 | DENSE (KV allocation), request limits |
-| `reproducible` | bool, false | MOE, CACHE, POLICY, ENGINE |
+| `model_dir` | path, `$TTIOM_MODEL_DIR` | LOADER: `ModelDir::open(model_dir, MapMode::map)`; resolves the profile paths |
+| `context_length` | int 1–131072, 131072 | DENSE: `dense::Config::context_length` (KV allocation); request limits |
+| `reproducible` | bool, false | MOE: `MoeOptions::reproducible` (static policy, blocking initial load, freeze); ENGINE (sampling); CONFIG forces `placement.profile.shipped_only` |
 | `step_timeout_ms` | int ≥ 1000, 120000 | the step watchdog |
-| `device.id` | int ≥ 0, 0 | device open |
-| `device.trace_region_mib` | int ≥ 16, 160 | DENSE's `DeviceConfig::trace_region_bytes` |
-| `prefill.chunk_tokens` | int 32–131072, a multiple of 32 (of 256 above 256), 2048 | DENSE |
-| `threads.step_cpu` | int 0–1023, rule: 0 (first CPU of the first core) | ENGINE: the Step Thread (the main thread) is pinned to it |
-| `threads.aux_cpus` | cpulist, non-empty, rule: `"16-31"` (every non-first CPU) | ENGINE: `move_other_threads` at startup, the stdin reader, watchdog and signal threads; tt-metal's threads (inherited at the device open) |
-| `host.cpus` | cpulist, non-empty, rule: `"2-15"` | `ttiom::host::ThreadPool`, the Cold Expert pool (HOSTEXP) |
-| `host.spin_us` | int ≥ 0, 2000 | `ttiom::host::ThreadPool` |
-| `engram.decode_readers` | int ≥ 1, 4 | `engram::Config` (ENGRAM) |
-| `engram.batch_readers` | int ≥ 1, 16 | `engram::Config` (ENGRAM) |
-| `engram.cpus` | cpulist, non-empty, rule: `"18-31"` | ENGRAM's readers |
-| `memory.lock_host_variants` | bool, true | Host Variant locking (`IstaGguf::lock`, LOADER) |
-| `cache.budget_mib` | `"auto"` or int ≥ 0, `"auto"`; 0 = no slots, every Routed Expert Cold | CACHE |
-| `cache.reserve_mib` | int ≥ 0, 600 (device memory kept free under `"auto"`) | CACHE |
-| `cache.staging_mib` | int ≥ 1, 16 | CACHE |
-| `cache.direct_io` | bool, true | CACHE |
-| `cache.staging_buffers` | int ≥ 1, 4 | CACHE |
-| `cache.io_threads` | int ≥ 1, 1 | CACHE |
-| `cache.verify_checksums` | bool, false | CACHE |
-| `cache.io_cpus` | cpulist, may be empty (unpinned), rule: `"1"` | CACHE's I/O threads (`io_cpus_ignored` when the pin fails) |
-| `cache.write_kib` | int ≥ 1, 256 (whole tiles) | CACHE: the size of each CQ1 write call |
+| `device.id` | int ≥ 0, 0 | DENSE: `DeviceConfig::device_id` (`open_device`) |
+| `device.trace_region_mib` | int ≥ 16, 160 | DENSE: `DeviceConfig::trace_region_bytes` (MiB × 2^20) |
+| `prefill.chunk_tokens` | int 32–131072, a multiple of 32 (of 256 above 256), 2048 | DENSE: `dense::Config::chunk_tokens`; the device backend's prefill chunks |
+| `threads.step_cpu` | int 0–1023, rule: 0 (first CPU of the first core) | ENGINE: the Step Thread (the main thread) is pinned to it before the backend is built |
+| `threads.aux_cpus` | cpulist, non-empty, rule: `"16-31"` (every non-first CPU) | ENGINE: `move_other_threads` at startup, the stdin reader, watchdog and signal threads; DENSE: `DeviceConfig::metal_thread_cpus` (tt-metal's threads, inherited at the device open) |
+| `host.cpus` | cpulist, non-empty, rule: `"2-15"` | HOSTEXP: `ThreadPoolOptions::cpus`, the Cold Expert pool |
+| `host.spin_us` | int ≥ 0, 2000 | HOSTEXP: `ThreadPoolOptions::spin_us` |
+| `engram.decode_readers` | int ≥ 1, 4 | ENGRAM: `engram::Config::decode_readers` |
+| `engram.batch_readers` | int ≥ 1, 16 | ENGRAM: `engram::Config::batch_readers` |
+| `engram.cpus` | cpulist, non-empty, rule: `"18-31"` | ENGRAM: `engram::Config::cpus` (the readers); the mask of the Host Variant lock thread |
+| `memory.lock_host_variants` | bool, true | the device backend: starts the lock thread (`IstaGguf::lock`, LOADER); `memory_lock_failed` on a failure |
+| `cache.budget_mib` | `"auto"` or int ≥ 0, `"auto"`; 0 = no slots, every Routed Expert Cold | CACHE: `ExpertCacheConfig::budget_mib` (`"auto"` → none) |
+| `cache.reserve_mib` | int ≥ 0, 600 (device memory kept free under `"auto"`) | CACHE: `ExpertCacheConfig::reserve_mib` |
+| `cache.staging_mib` | int ≥ 1, 16 | CACHE: `ExpertCacheConfig::staging_bytes` (MiB × 2^20) |
+| `cache.direct_io` | bool, true | CACHE: `ExpertCacheConfig::direct_io` |
+| `cache.staging_buffers` | int ≥ 1, 4 | CACHE: `ExpertCacheConfig::staging_buffers` |
+| `cache.io_threads` | int ≥ 1, 1 | CACHE: `ExpertCacheConfig::io_threads` |
+| `cache.verify_checksums` | bool, false | CACHE: `ExpertCacheConfig::verify_checksums` |
+| `cache.io_cpus` | cpulist, may be empty (unpinned), rule: `"1"` | CACHE: `ExpertCacheConfig::io_cpus`, its I/O threads (`io_cpus_ignored` when the pin fails) |
+| `cache.write_kib` | int ≥ 1, 256 (whole tiles) | CACHE: `ExpertCacheConfig::write_bytes` (KiB × 2^10), the size of each CQ1 write call |
 | `placement.policy` | `"strata"` or `"static"`, `"strata"` | `placement::parse_config()` (POLICY) |
 | `placement.strata.heat_scale` | number > 0, 512 | POLICY |
 | `placement.strata.decay` | number in (0, 1], 0.9 | POLICY |
@@ -131,12 +134,12 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | `placement.strata.margin` | number > 0, 1.25 | POLICY |
 | `placement.strata.bonus` | number ≥ 0, 1.0 | POLICY |
 | `placement.strata.max_inflight` | int ≥ 1, 8 | POLICY |
-| `placement.profile.shipped` | path, `""` = the manifest's shipped Usage Profile | ENGINE resolves it for `UsageProfile::load` |
-| `placement.profile.learned` | path, `""` = `<model_dir>/usage-profile.learned` | `UsageProfile` (POLICY) |
-| `placement.profile.read_only` | bool, false: learned counts are read but never written | `UsageProfile`, ENGINE's saves |
-| `placement.profile.shipped_only` | bool, false: learned counts neither read nor written (forced true by `reproducible`) | `UsageProfile`, ENGINE's saves |
-| `placement.trace` | path, `""` = off | `TraceRecorder` (`open_trace()`) |
-| `log.level` | `"warning"`, `"info"` or `"debug"`; `"info"` | stderr |
+| `placement.profile.shipped` | path, `""` = the manifest's shipped Usage Profile | ENGINE resolves it (`<model_dir>/usage-profile.shipped` when empty) for `ProfileOptions::shipped` (`UsageProfile::load`) and MOE's `placement::Config` |
+| `placement.profile.learned` | path, `""` = `<model_dir>/usage-profile.learned` | `ProfileOptions::learned` (`UsageProfile`, POLICY), via `learned_profile_path` |
+| `placement.profile.read_only` | bool, false: learned counts are read but never written | `ProfileOptions::read_only` (`UsageProfile`); ENGINE's saves and trace flushes |
+| `placement.profile.shipped_only` | bool, false: learned counts neither read nor written (forced true by `reproducible`) | `ProfileOptions::shipped_only` (`UsageProfile`); ENGINE's saves and trace flushes |
+| `placement.trace` | path, `""` = off | `TraceRecorder` (`open_trace()`, given to `MoeStep`) |
+| `log.level` | `"warning"`, `"info"` or `"debug"`; `"info"` | stderr; `debug` also turns on the device backend's shutdown diags |
 
 The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_backend.cpp`). Each prefill chunk and each decode or score window is one step, numbered from 0 over the process's lifetime.
 
@@ -156,17 +159,18 @@ The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_b
 
 Startup order in `main`:
 
-1. Read the command line and the config (exit 2 on an error); write the `config` event.
+1. Read the command line and the config (exit 2 on an error); point fds 1 and 2 at the foreign-output pipes (§ stderr); write the `config` event.
 2. Move every thread already running (Tracy's, started when the program loads) to `threads.aux_cpus`, then pin the main thread, the Step Thread, to `threads.step_cpu`. An error of either is `bad_config` naming the key.
 3. Block SIGTERM and SIGINT, ignore SIGPIPE; start the signal thread and the watchdog thread.
 4. Start the stdin reader: requests queue from here on.
-5. Build the backend: open the Model Directory, the tokenizer, the Host Variants (mapped; locked in the background, a lock failure is a `warning`) and the Engram File; open the device, upload the dense weights, allocate the KV cache and the Expert Cache. A failure is `startup_failed`, exit 3.
+5. Build the backend (`src/engine/device_backend.cpp`), in this order: open the Model Directory (Host Variants mapped); start the lock thread (mask `engram.cpus`), which locks the Host Variants in the background (`memory_lock_failed` on a failure); the tokenizer; the Cold Expert pool, the Usage Profile and the trace; `MoeStep` and `EngramStage`; open the device; `LayerStack::open`, which uploads the dense weights and allocates the KV cache, the Engram stage's buffers and the Expert Cache last. A failure is `startup_failed`, exit 3, its message starting with the step (`model_dir: …`, `device: …`, `layer_stack: …`).
 6. `ready`; then the initial Hot Experts load in the background, then `cache_loaded`. In Reproducible Mode the load blocks and `cache_loaded` comes before `ready`.
 
 A signal during startup is held: once serving starts, the queued requests end with `cancel` and the engine exits 0. The startup itself is not interrupted.
 
 - **Profile saves:** `UsageProfile::save()` (atomic) and `TraceRecorder::flush()` run after each request's `final` and at exit (EOF or signal), never after a failure. With `placement.profile.read_only` or `placement.profile.shipped_only` nothing is saved. A failed save is a `warning` `profile_save_failed`, and the engine goes on.
 - **EOF on stdin:** the queue drains, the profile is saved, exit 0.
+- **Device shutdown order** (exit 0 only; exits 3–5 skip it): `LayerStack`, `MoeStep` (the Expert Cache), `EngramStage`, the device, then the pool, the Usage Profile, the trace (flushed), the lock thread (joined) and the Model Directory.
 - **SIGTERM or SIGINT:** the running request and all queued ones end with `cancel`, the profile is saved, exit 0. A second signal does nothing more.
 - **stdout closed** (a failed write, `EPIPE` included): handled as SIGTERM, exit 0; later output is dropped. A failed stderr write is ignored.
 - **The step watchdog** times each backend step (prefill, decode or score window, sample, reset) from its start or from the last prefill chunk. A step that makes no progress for `step_timeout_ms` is `step_timeout`, exit 5. The initial Hot Experts load and the profile saves are not timed.

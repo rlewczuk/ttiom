@@ -60,8 +60,9 @@ public:
     virtual void reset() = 0;  // KV and position to 0
     // prefill and window feed at the current position and advance it: ids non-empty and
     // position + size <= max_context, else std::invalid_argument.
-    // Chunks of prefill.chunk_tokens, Progress after each; false at once when it returns false (no prompt tick),
-    // else one prompt tick and true.
+    // Chunks of prefill.chunk_tokens, Progress after each; false at once when it returns false, else one prompt
+    // tick and true. FakeBackend makes no prompt tick on a cancel; DeviceBackend ends the prompt either way, so the
+    // cancelled rows never count towards the next request's tick (DEVICE plan decision 2).
     virtual bool prefill(std::span<const std::int32_t> ids, const Progress&) = 0;
     // 1-16 ids, one tick at its end. `logits` empty (only the last row is kept, for sample) or exactly
     // ids.size() × vocab fp32, row-major.

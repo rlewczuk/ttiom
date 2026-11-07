@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// device_params against 002-ENGINE/ENGINE/DEVICE spec § Key mapping and acceptance.md (host items).
+
+#include <doctest/doctest.h>
+#include <pthread.h>
+#include <sched.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <initializer_list>
+#include <optional>
+#include <thread>
+#include <vector>
+
+#include "ttiom/engine/config.hpp"
+#include "ttiom/engine/device_backend.hpp"
+#include "ttiom/host/thread_pool.hpp"
+
+using ttiom::engine::Config;
+using ttiom::engine::ConfigOptions;
+using ttiom::engine::CpuTopology;
+using ttiom::engine::device_params;
+using ttiom::engine::DeviceParams;
+using ttiom::engine::make_cold_pool;
+
+namespace {
+
+CpuTopology smt16() {  // this machine: CPU n and n + 16 siblings
+    CpuTopology t;
+    for (int c = 0; c < 16; ++c) {
+        t.cores.push_back({c, c + 16});
+    }
+    return t;
+}
+
+Config with_sets(std::initializer_list<const char*> sets) {
+    ConfigOptions o;
+    o.topology = smt16();
+    o.model_dir_env = "/env/model";
+    Config c(o);
+    for (const char* s : sets) {
+        c.apply_set(s);
+    }
+    c.finish();
+    return c;
+}
+
+constexpr std::size_t kMiB = std::size_t{1} << 20;
+
+}  // namespace
+
+TEST_SUITE("device") {
+    TEST_CASE("device_params: CONFIG's defaults") {
+        const Config c = with_sets({"model_dir=/nonexistent/m"});
+        const DeviceParams p = device_params(c);
+        CHECK(p.model_dir == std::filesystem::path("/nonexistent/m"));
+        CHECK(p.dense.context_length == 131072);
+        CHECK(p.dense.chunk_tokens == 2048);
+        CHECK(p.device.device_id == 0);
+        CHECK(p.device.trace_region_bytes == 160 * kMiB);
+        CHECK(p.device.command_queues == 2);
+        CHECK(p.device.metal_thread_cpus == c.get_cpus("threads.aux_cpus"));
+        CHECK(p.step_cpu == c.get_int("threads.step_cpu"));
+        CHECK(p.pool.cpus == c.get_cpus("host.cpus"));
+        CHECK(p.pool.spin_us == 2000);
+        CHECK(p.pool.test_jitter_us == 0);
+        CHECK(p.engram.decode_readers == 4);
+        CHECK(p.engram.batch_readers == 16);
+        CHECK(p.engram.cpus == c.get_cpus("engram.cpus"));
+        CHECK(p.lock_host_variants);
+        CHECK_FALSE(p.cache.budget_mib.has_value());
+        CHECK(p.cache.reserve_mib == 600);
+        CHECK(p.cache.staging_bytes == 16 * kMiB);
+        CHECK(p.cache.direct_io);
+        CHECK(p.cache.staging_buffers == 4);
+        CHECK(p.cache.io_threads == 1);
+        CHECK_FALSE(p.cache.verify_checksums);
+        CHECK(p.cache.write_bytes == 256 * 1024);
+        CHECK(p.cache.io_cpus == c.get_cpus("cache.io_cpus"));
+        CHECK_FALSE(p.cache.warn);
+        CHECK(p.placement.policy == "strata");
+        CHECK(p.placement.profile.shipped == std::filesystem::path("/nonexistent/m/usage-profile.shipped"));
+        CHECK(p.placement.profile.learned == std::filesystem::path("/nonexistent/m/usage-profile.learned"));
+        CHECK(p.placement.trace.empty());
+        CHECK(p.profile.shipped == p.placement.profile.shipped);
+        CHECK(p.profile.learned == p.placement.profile.learned);
+        CHECK_FALSE(p.profile.read_only);
+        CHECK_FALSE(p.profile.shipped_only);
+        CHECK_FALSE(p.moe.reproducible);
+        CHECK(p.moe.overlap);
+        CHECK_FALSE(p.moe.forced.has_value());
+        CHECK_FALSE(p.debug);
+    }
+
+    TEST_CASE("device_params: every key set") {
+        const Config c = with_sets({
+            "model_dir=/m",
+            "context_length=4096",
+            "prefill.chunk_tokens=512",
+            "reproducible=true",
+            "device.id=1",
+            "device.trace_region_mib=176",
+            "threads.step_cpu=3",
+            "threads.aux_cpus=20-23",
+            "host.cpus=4-6",
+            "host.spin_us=100",
+            "engram.decode_readers=2",
+            "engram.batch_readers=8",
+            "engram.cpus=24-25",
+            "memory.lock_host_variants=false",
+            "cache.budget_mib=0",
+            "cache.reserve_mib=100",
+            "cache.staging_mib=8",
+            "cache.direct_io=false",
+            "cache.staging_buffers=2",
+            "cache.io_threads=2",
+            "cache.verify_checksums=true",
+            "cache.write_kib=128",
+            "cache.io_cpus=7",
+            "placement.policy=static",
+            "placement.strata.margin=2.0",
+            "placement.profile.shipped=",
+            "placement.profile.learned=/tmp/l",
+            "placement.profile.read_only=true",
+            "placement.trace=/tmp/t",
+            "log.level=debug",
+        });
+        const DeviceParams p = device_params(c);
+        CHECK(p.model_dir == std::filesystem::path("/m"));
+        CHECK(p.dense.context_length == 4096);
+        CHECK(p.dense.chunk_tokens == 512);
+        CHECK(p.device.device_id == 1);
+        CHECK(p.device.trace_region_bytes == 176 * kMiB);
+        CHECK(p.device.command_queues == 2);
+        CHECK(p.device.metal_thread_cpus == std::vector<int>{20, 21, 22, 23});
+        CHECK(p.step_cpu == 3);
+        CHECK(p.pool.cpus == std::vector<int>{4, 5, 6});
+        CHECK(p.pool.spin_us == 100);
+        CHECK(p.engram.decode_readers == 2);
+        CHECK(p.engram.batch_readers == 8);
+        CHECK(p.engram.cpus == std::vector<int>{24, 25});
+        CHECK_FALSE(p.lock_host_variants);
+        CHECK(p.cache.budget_mib == std::optional<std::uint64_t>(0));
+        CHECK(p.cache.reserve_mib == 100);
+        CHECK(p.cache.staging_bytes == 8 * kMiB);
+        CHECK_FALSE(p.cache.direct_io);
+        CHECK(p.cache.staging_buffers == 2);
+        CHECK(p.cache.io_threads == 2);
+        CHECK(p.cache.verify_checksums);
+        CHECK(p.cache.write_bytes == 131072);
+        CHECK(p.cache.io_cpus == std::vector<int>{7});
+        CHECK(p.placement.policy == "static");
+        CHECK(p.placement.strata.margin == doctest::Approx(2.0));
+        CHECK(p.placement.profile.shipped == std::filesystem::path("/m/usage-profile.shipped"));
+        CHECK(p.placement.profile.learned == std::filesystem::path("/tmp/l"));
+        CHECK(p.placement.trace == std::filesystem::path("/tmp/t"));
+        CHECK(p.profile.shipped == std::filesystem::path("/m/usage-profile.shipped"));
+        CHECK(p.profile.learned == std::filesystem::path("/tmp/l"));
+        CHECK(p.profile.read_only);
+        CHECK(p.profile.shipped_only);  // forced by reproducible
+        CHECK(p.moe.reproducible);
+        CHECK(p.moe.overlap);
+        CHECK(p.debug);
+    }
+
+    TEST_CASE("device_params: a budget in MiB and a shipped profile path") {
+        const Config c = with_sets({"model_dir=/m", "cache.budget_mib=5000", "placement.profile.shipped=/s/p"});
+        const DeviceParams p = device_params(c);
+        CHECK(p.cache.budget_mib == std::optional<std::uint64_t>(5000));
+        CHECK(p.profile.shipped == std::filesystem::path("/s/p"));
+        CHECK(p.placement.profile.shipped == std::filesystem::path("/s/p"));
+        CHECK(!device_params(with_sets({"model_dir=/m", "cache.budget_mib=5000", "cache.budget_mib=auto"}))
+                   .cache.budget_mib.has_value());
+    }
+
+    // engine_startup's first run: "thread pool: ThreadPool: CPU 2 is outside the process's CPU affinity", the Step
+    // Thread being pinned to CPU 0 when it built the pool.
+    TEST_CASE("make_cold_pool: from a thread pinned to another CPU, which keeps its mask") {
+        cpu_set_t allowed;
+        REQUIRE(sched_getaffinity(0, sizeof allowed, &allowed) == 0);
+        std::vector<int> cpus;
+        for (int c = 0; c < CPU_SETSIZE && cpus.size() < 2; ++c) {
+            if (CPU_ISSET(c, &allowed)) {
+                cpus.push_back(c);
+            }
+        }
+        if (cpus.size() < 2) {
+            MESSAGE("skipped: needs two CPUs in the affinity");
+            return;
+        }
+        bool built = false, restored = false;
+        int pool_cpu = -1;
+        std::thread([&] {
+            cpu_set_t one;
+            CPU_ZERO(&one);
+            CPU_SET(cpus[0], &one);
+            REQUIRE(pthread_setaffinity_np(pthread_self(), sizeof one, &one) == 0);
+            const auto pool = make_cold_pool({.cpus = {cpus[1]}, .spin_us = 0});
+            built = pool != nullptr;
+            pool_cpu = pool->cpu_of(0);
+            cpu_set_t now;
+            REQUIRE(pthread_getaffinity_np(pthread_self(), sizeof now, &now) == 0);
+            restored = CPU_EQUAL(&now, &one);
+        }).join();
+        CHECK(built);
+        CHECK(pool_cpu == cpus[1]);
+        CHECK(restored);
+    }
+}

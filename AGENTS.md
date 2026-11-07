@@ -1,6 +1,6 @@
 # ttiom: agent instructions
 
-ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Blackhole card and a Zen 5 CPU. It is in early development: `build/ttiom` is the JSONL engine process (`app/main.cpp`, `src/engine/`), serving requests with `--fake-backend` until the device backend lands. `README.md` is for humans; this file is for agents.
+ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Blackhole card and a Zen 5 CPU. It is in early development: `build/ttiom` is the JSONL engine process (`app/main.cpp`, `src/engine/`), serving requests on the device (`src/engine/device_backend.cpp`) or with `--fake-backend`. `README.md` is for humans; this file is for agents.
 
 ## Never
 

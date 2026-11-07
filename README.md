@@ -2,7 +2,7 @@
 
 ttiom is an inference engine for DeepSeek-V4.1-Flash-1017 on a PC with one 32 GB Tenstorrent Blackhole card (p150a) and a Zen 5 CPU, for one user at a time. The model's Routed Experts don't fit on the card: an Expert Cache in device memory holds the Hot Experts, and the CPU computes the rest from low-bit copies held in RAM.
 
-Status: early development. `build/ttiom` is the JSONL engine process (`docs/engine.md`); it serves requests only with `--fake-backend` until the device backend lands. The rest is the build, the model's components and their tests, and the tooling for the shared machine. Terms are defined in `GLOSSARY.md` and decisions in `docs/adr/`.
+Status: early development. `build/ttiom` is the JSONL engine process (`docs/engine.md`); it serves requests on the device from the Model Directory, or with `--fake-backend` without either. The rest is the build, the model's components and their tests, and the tooling for the shared machine. Terms are defined in `GLOSSARY.md` and decisions in `docs/adr/`.
 
 ## Requirements
 
@@ -151,6 +151,25 @@ Measured on this machine (`002-ENGINE/CONVERT/REAL-BUILD`, `--jobs 8`):
 - The build took 5,898 s (1 h 38 min) in all. Run 1 ran 3,331 s at a 1-minute load of 9–30 (other agents) until it was killed with 40 % of the Device Variants done. The resumed run 2 took 2,567 s at load 0.5–12, including 560 s of the build's own check.
 - Peak RSS was 5.2–5.4 GB (anonymous, all processes), so the build needs no `ram` lock. With a much higher `--jobs` it would; then run it as `scripts/device-run --ram --timeout 36000 -- uv run --project python ttiom-convert build …`.
 - `ttiom-convert verify` took 692 s (1.14 GB/s) at max RSS 1.5 GB.
+
+## Running the engine
+
+`build/ttiom` is the engine process: requests as JSON lines on stdin, tokens and results on stdout, events on stderr. The protocol, every config key, startup, exit codes and an example session are in `docs/engine.md`.
+
+```sh
+cmake --build build --target ttiom
+set -a; . .cswd/machine.env; set +a
+scripts/device-run --device --ram -- build/ttiom --model-dir "$TTIOM_MODEL_DIR" < requests.jsonl
+```
+
+- Start it only under `scripts/device-run --device --ram` (it takes the device and RAM locks and resets the device after a failure), one engine process on the card at a time. `--fake-backend` runs it without the device or a Model Directory.
+- A config file is one JSON object of keys, prefixes as nested objects, read with `--config FILE`; `--set KEY=VALUE` overrides a key:
+  ```json
+  {"context_length": 32768, "cache": {"budget_mib": "auto"}, "log": {"level": "debug"}}
+  ```
+- Reproducible Mode, `--set reproducible=true`: greedy sampling with seed 0, the shipped Usage Profile only, a blocking initial load and a frozen placement, so the same request gives the same tokens.
+- All Routed Experts on the CPU, `--set cache.budget_mib=0`: no Expert Cache slots on the card.
+- Locked Host Variants: `memory.lock_host_variants` (on by default) mlocks the ~148 GB of Host Variants, so `RLIMIT_MEMLOCK` must cover that (`ulimit -l`, `memlock` in `/etc/security/limits.conf`). Below it the engine gives the warning `memory_lock_failed` and runs unlocked (this machine's limit is 23.3 GiB).
 
 ## Tests
 

@@ -524,6 +524,37 @@ TEST_SUITE("host") {
         }
     }
 
+    // DEVICE's close() when the input ends before the initial load does (002-ENGINE/ENGINE/DEVICE R1-1): the
+    // destructor alone drops the queue without calling done, so cache_loaded relies on this sequence.
+    TEST_CASE("freeze() with initial loads still queued, then wait_initial_load(): done runs exactly once") {
+        FakeWriter writer;
+        FaultyReader reader;
+        std::mutex mu;
+        std::vector<InitialLoadReport> reports;
+        {
+            ExpertCache cache(
+                pack(),
+                make_placement({3, 3, 0, 0}, {{0, 1}, {0, 2}, {0, 3}, {1, 4}, {1, 5}, {1, 6}}),
+                host_config(),
+                writer,
+                &reader);
+            reader.hold();
+            cache.start_initial_load([&](const InitialLoadReport& r) {
+                std::lock_guard lock(mu);
+                reports.push_back(r);
+            });
+            REQUIRE(reader.wait_reads(1));  // the first load is in flight, the others queued
+            cache.freeze();
+            reader.release();
+            cache.wait_initial_load();
+            std::lock_guard lock(mu);
+            REQUIRE(reports.size() == 1);
+            CHECK(reports[0].experts + reports[0].failed == 6);
+            CHECK(reports[0].failed >= 5);
+        }
+        CHECK(reports.size() == 1);  // and not again from the destructor
+    }
+
     TEST_CASE("apply() refuses Decisions with a bad range or a repeated id before it changes anything") {
         FakeWriter writer;
         FaultyReader reader;

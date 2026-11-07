@@ -23,9 +23,10 @@
 # pytest item, "<seconds>\t<ctest name>\t<case>"): <build>/quickcheck-times.tsv; on a
 # pass, the cases over 10 s are listed before the summary line. Disk writes, the same way
 # ("<bytes>\t<ctest name>\t<case>", case "-" for a whole ctest entry, "... (tmpfs)",
-# "... (generated)" and "... (tt-metal cache)" as the report says): <build>/quickcheck-writes.tsv;
-# on a pass, scripts/test-writes's report (the cases over 8 MiB, the largest entries, the
-# generated inputs against 2 GiB, tt-metal's cache against 512 MiB, the disk + tmpfs total,
+# "... (generated)", "... (tt-metal cache)" and "... (tt-metal logs)" as the report says):
+# <build>/quickcheck-writes.tsv; on a pass, scripts/test-writes's report (the cases over 8 MiB,
+# the largest entries, the generated inputs against 2 GiB, tt-metal's cache against 512 MiB and
+# its logs against 64 MiB, the disk + tmpfs total,
 # flagged OVER BUDGET above 768 MiB) comes next.
 # Neither changes the exit code or the summary line. See AGENTS.md and
 # docs/TESTING_MANUAL.md § Test duration, § Test disk writes.

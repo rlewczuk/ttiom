@@ -18,8 +18,14 @@
 // (*.o, *.elf, *.log, *.gch) and the lines its child test executables appended, left out of its
 // line when over 64 KiB, and written on a line "<case> (kernel compile)": GCC's temporaries of a cold kernel
 // compile, written and removed in $TMPDIR by the compilers tt-metal spawns and reaps, are
-// once-per-kernel bytes, not the test's own. Include this once per executable, in the file
-// that implements doctest's main.
+// once-per-kernel bytes, not the test's own. Where the guard also names tt-metal's logs
+// directory (generated/: inspector, watcher) in TTIOM_TEST_TT_METAL_LOGS, such a case has what
+// it wrote there left out of its line too, and written on a line "<case> (tt-metal logs)":
+// tt-metal truncates each of those files at a process's first open and then appends to it, so a
+// file the case changed counts whole when it is new, was last changed before this process
+// started or shrank, and else by its growth (tt_metal_logged()); the larger of that and its
+// children's own such lines. Include this once per executable, in the file that implements
+// doctest's main.
 
 #include <doctest/doctest.h>
 
@@ -35,23 +41,31 @@
 #include <cstdlib>
 #include <ctime>
 #include <cstring>
+#include <map>
 #include <string>
 
 namespace ttiom::test {
 
 struct TestTimes : doctest::IReporter {
-    explicit TestTimes(const doctest::ContextOptions&) {}
+    explicit TestTimes(const doctest::ContextOptions&) {
+        // The clock file times are taken from: a log last changed before this was last opened by another process.
+        clock_gettime(CLOCK_REALTIME_COARSE, &process_started_);
+    }
 
     void test_case_start(const doctest::TestCaseData& in) override {
         current_ = &in;
         if (!writes_path_.empty()) {
             written_at_start_ = written();
-            if (!tt_metal_cache_.empty()) {
+            if (device()) {
                 // The clock file times are taken from, so a file written after this is not older.
                 clock_gettime(CLOCK_REALTIME_COARSE, &started_);
                 struct stat st{};
                 lines_at_start_ = ::stat(writes_path_.c_str(), &st) == 0 ? st.st_size : 0;
                 children_at_start_ = children_written();
+                logs_at_start_.clear();
+                files(AT_FDCWD, tt_metal_logs_.c_str(), "", [&](const std::string& path, const struct stat& file) {
+                    logs_at_start_[path] = {file.st_size, file.st_mtim};
+                });
             }
         }
     }
@@ -64,22 +78,27 @@ struct TestTimes : doctest::IReporter {
             const std::int64_t bytes = written() - written_at_start_;
             std::int64_t rewritten = 0;
             std::int64_t compiled = 0;
-            if (!tt_metal_cache_.empty() && bytes > (std::int64_t{1} << 20)) {
+            std::int64_t logged = 0;
+            if (device() && bytes > (std::int64_t{1} << 20)) {
                 compiler_outputs_ = 0;
                 const std::int64_t walked = tt_metal_rewritten();
                 const ChildLines lines = children_lines();
                 rewritten = std::max(walked, lines.tt_metal_cache);
+                logged = std::max(tt_metal_logged(), lines.tt_metal_logs);
                 compiled =
                     std::max<std::int64_t>(0, children_written() - children_at_start_ - compiler_outputs_ - lines.all);
                 // Under a compile's least (a kernel's ~1 MiB): a warm device open's child writes a page (4 KiB).
                 compiled = compiled > (std::int64_t{64} << 10) ? compiled : 0;
             }
-            append(writes_path_, std::to_string(std::max<std::int64_t>(0, bytes - rewritten - compiled)));
+            append(writes_path_, std::to_string(std::max<std::int64_t>(0, bytes - rewritten - compiled - logged)));
             if (compiled > 0) {
                 append(writes_path_, std::to_string(compiled), " (kernel compile)");
             }
             if (rewritten > 0) {
                 append(writes_path_, std::to_string(rewritten), " (tt-metal cache)");
+            }
+            if (logged > 0) {
+                append(writes_path_, std::to_string(logged), " (tt-metal logs)");
             }
         }
         if (!path_.empty()) {
@@ -105,6 +124,9 @@ private:
         const char* value = std::getenv(name);
         return value != nullptr ? value : "";
     }
+
+    // A device entry's process: the guard named tt-metal's cache or logs.
+    bool device() const { return !tt_metal_cache_.empty() || !tt_metal_logs_.empty(); }
 
     // write_bytes of /proc/self/io: the bytes this process dirtied in the page cache, at dirty time.
     static std::int64_t written() {
@@ -174,9 +196,47 @@ private:
         return st.st_size;
     }
 
-    bool changed(const struct stat& st) const {
-        return st.st_mtim.tv_sec > started_.tv_sec ||
-               (st.st_mtim.tv_sec == started_.tv_sec && st.st_mtim.tv_nsec >= started_.tv_nsec);
+    // What the case wrote into tt-metal's logs: of each file there changed since it started, the whole size if it is
+    // new, was last changed before this process started (its first open here truncated it) or shrank (a re-init
+    // truncated it again), else its growth. ~10 files. Several truncations in one case count only the last one's.
+    std::int64_t tt_metal_logged() {
+        std::int64_t bytes = 0;
+        files(AT_FDCWD, tt_metal_logs_.c_str(), "", [&](const std::string& path, const struct stat& st) {
+            if (!changed(st)) {
+                return;
+            }
+            const auto at_start = logs_at_start_.find(path);
+            const bool truncated = at_start == logs_at_start_.end() ||
+                                   before(at_start->second.mtime, process_started_) ||
+                                   st.st_size < at_start->second.size;
+            bytes += truncated ? st.st_size : st.st_size - at_start->second.size;
+        });
+        return bytes;
+    }
+
+    bool changed(const struct stat& st) const { return !before(st.st_mtim, started_); }
+
+    static bool before(const timespec& a, const timespec& b) {
+        return a.tv_sec < b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec < b.tv_nsec);
+    }
+
+    // Calls f(path below at/dir, lstat) for each regular file under the directory at/dir (followed if a symlink).
+    template <class F>
+    static void files(int at, const char* dir, const std::string& prefix, F&& f, bool follow = true) {
+        entries(at, dir, follow, [&](int fd, const char* name, unsigned char type) {
+            if (type != DT_DIR && type != DT_REG && type != DT_UNKNOWN) {
+                return;
+            }
+            struct stat st{};
+            if (::fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+                return;
+            }
+            if (S_ISDIR(st.st_mode)) {
+                files(fd, name, prefix + name + "/", f, false);
+            } else if (S_ISREG(st.st_mode)) {
+                f(prefix + name, st);
+            }
+        });
     }
 
     // Calls f(fd of dir, name, d_type) for each entry of the directory at/dir but . and ..; a symlink as dir only if
@@ -202,6 +262,7 @@ private:
 
     struct ChildLines {
         std::int64_t tt_metal_cache = 0;  // their "<case> (tt-metal cache)" lines
+        std::int64_t tt_metal_logs = 0;   // their "<case> (tt-metal logs)" lines
         std::int64_t all = 0;             // all their lines: what they wrote, which they account for themselves
     };
 
@@ -212,7 +273,10 @@ private:
         if (std::FILE* file = std::fopen(writes_path_.c_str(), "r")) {
             std::fseek(file, static_cast<long>(lines_at_start_), SEEK_SET);
             const std::string prefix = "\t" + name_ + "\t";
-            const char* suffix = " (tt-metal cache)\n";
+            const auto ends_with = [](const char* line, std::size_t n, const char* suffix) {
+                const std::size_t m = std::strlen(suffix);
+                return n > m && std::strcmp(line + n - m, suffix) == 0;
+            };
             char line[4096];
             while (std::fgets(line, sizeof line, file) != nullptr) {
                 if (std::strstr(line, prefix.c_str()) == nullptr) {
@@ -221,8 +285,10 @@ private:
                 const std::int64_t value = std::strtoll(line, nullptr, 10);
                 const std::size_t n = std::strlen(line);
                 bytes.all += value;
-                if (n > std::strlen(suffix) && std::strcmp(line + n - std::strlen(suffix), suffix) == 0) {
+                if (ends_with(line, n, " (tt-metal cache)\n")) {
                     bytes.tt_metal_cache += value;
+                } else if (ends_with(line, n, " (tt-metal logs)\n")) {
+                    bytes.tt_metal_logs += value;
                 }
             }
             std::fclose(file);
@@ -242,12 +308,19 @@ private:
     std::string writes_path_ = env("TTIOM_TEST_WRITES");
     std::string name_ = env("TTIOM_TEST_NAME");
     std::string tt_metal_cache_ = env("TTIOM_TEST_TT_METAL_CACHE");
+    std::string tt_metal_logs_ = env("TTIOM_TEST_TT_METAL_LOGS");
     const doctest::TestCaseData* current_ = nullptr;
     std::int64_t written_at_start_ = 0;
     timespec started_{};
     std::int64_t lines_at_start_ = 0;
     std::int64_t children_at_start_ = 0;
     std::int64_t compiler_outputs_ = 0;  // of the last tt_metal_rewritten()
+    struct LogFile {
+        std::int64_t size;
+        timespec mtime;
+    };
+    std::map<std::string, LogFile> logs_at_start_;  // the files under tt_metal_logs_ at the case's start, by path
+    timespec process_started_{};
 };
 
 }  // namespace ttiom::test

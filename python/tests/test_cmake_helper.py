@@ -178,46 +178,59 @@ def test_with_ttiom_test_writes_the_guard_appends_the_bytes_its_command_wrote_as
 
 @pytest.mark.parametrize("where", ["TT_METAL_CACHE", "HOME"])
 @pytest.mark.parametrize("lock", ["device", None], ids=["device entry", "host entry"])
-def test_a_device_entry_also_gets_a_tt_metal_cache_line_with_the_files_its_run_rewrote_there(
+def test_a_device_entry_also_gets_tt_metal_cache_and_logs_lines_with_the_files_its_run_rewrote_there(
     disk_tmp_path, lock, where
 ):
-    # tt-metal's writes into its kernel cache (its compiles and relinks) are counted apart, outside the temp directory
-    # (docs/TESTING_MANUAL.md § Test disk writes). Its cache is $TT_METAL_CACHE/tt-metal-cache, else
-    # ~/.cache/tt-metal-cache (tt-metal's rtoptions.cpp and jit_build/build.cpp); the rest of $TT_METAL_CACHE is not it.
+    # tt-metal's writes into its kernel cache (its compiles and relinks) and its generated/ logs (truncated and
+    # rewritten by every device process) are counted apart, outside the temp directory (docs/TESTING_MANUAL.md § Test
+    # disk writes). Its cache is $TT_METAL_CACHE/tt-metal-cache, else ~/.cache/tt-metal-cache (tt-metal's rtoptions.cpp
+    # and jit_build/build.cpp); the rest of $TT_METAL_CACHE is not it. Its logs are $TT_METAL_LOGS_PATH/generated, else
+    # generated/ in the working directory (rtoptions).
     writes, root = disk_tmp_path / "writes.tsv", disk_tmp_path / "root"
     env = clean_env(TTIOM_TEST_WRITES=str(writes), TTIOM_LOCKS_HELD="device")
     env.pop("TT_METAL_CACHE", None)
+    env.pop("TT_METAL_LOGS_PATH", None)
     if where == "TT_METAL_CACHE":
         env["TT_METAL_CACHE"], cache = str(root), root / "tt-metal-cache"
+        env["TT_METAL_LOGS_PATH"], logs = str(root / "logs"), root / "logs" / "generated"
     else:
         env["HOME"], cache = str(root), root / ".cache" / "tt-metal-cache"
+        logs = disk_tmp_path / "generated"
     (cache / "kernels").mkdir(parents=True)
+    (logs / "inspector").mkdir(parents=True)
     old = cache / "kernels" / "old.elf"
     old.write_bytes(b"x" * MiB)
-    os.utime(old, (time.time() - 60, time.time() - 60))
+    old_log = logs / "inspector" / "kernels.yaml"
+    old_log.write_bytes(b"x" * (64 << 10))
+    for path in (old, old_log):
+        os.utime(path, (time.time() - 60, time.time() - 60))
     named = disk_tmp_path / "named"
     command = (
         f"head -c {2 * MiB} /dev/zero > {cache}/kernels/new.elf; head -c {MiB} /dev/zero > {root}/beside.bin; "
-        f'printf %s "${{TTIOM_TEST_TT_METAL_CACHE-none}}" > {named}'
+        f"head -c {256 << 10} /dev/zero > {logs}/inspector/programs_log.yaml; "
+        f'printf "%s\\n" "${{TTIOM_TEST_TT_METAL_CACHE-none}}" "${{TTIOM_TEST_TT_METAL_LOGS-none}}" > {named}'
     )
     locks = ["--lock", lock] if lock else []
     result = subprocess.run(
         [GUARD, "--name", "t", "--timeout", "10", *locks, "--", "sh", "-c", command],
         env=env,
+        cwd=disk_tmp_path,
         capture_output=True,
         text=True,
         timeout=45,
     )
     assert result.returncode == 0, result.stderr
-    lines = rows(writes)
+    lines = {case: (int(written), name) for written, name, case in rows(writes)}
     if lock:
-        [(entry, _, case), (rewritten, name, cache_case)] = lines
-        assert (case, name, cache_case) == ("-", "t", "(tt-metal cache)")
-        assert int(rewritten) == 2 * MiB and int(entry) >= int(rewritten) + MiB
-        assert named.read_text() == str(cache)  # for the per-case lines (test/support/test_times.hpp)
+        assert list(lines) == ["-", "(tt-metal cache)", "(tt-metal logs)"]
+        assert lines["(tt-metal cache)"] == (2 * MiB, "t")
+        assert lines["(tt-metal logs)"] == (256 << 10, "t")
+        assert lines["-"][0] >= 3 * MiB + (256 << 10)
+        # For the per-case lines (test/support/test_times.hpp).
+        assert named.read_text().splitlines() == [str(cache), str(logs.resolve())]
     else:
-        assert [case for _, _, case in lines] == ["-"]
-        assert named.read_text() == "none"
+        assert list(lines) == ["-"]
+        assert named.read_text().splitlines() == ["none", "none"]
 
 
 @pytest.mark.parametrize("change", ["relink in an old key", "new hash in an old key", "warm open", "new key"])
@@ -262,17 +275,18 @@ def test_a_device_entrys_tt_metal_cache_line_counts_the_files_put_into_any_direc
         command = f"mkdir -p {cache}/N/kernels; head -c {2 * unit} /dev/zero > {cache}/N/kernels/n.elf"
         expected = 2 * unit
     env = clean_env(TTIOM_TEST_WRITES=str(writes), TTIOM_LOCKS_HELD="device", TT_METAL_CACHE=str(cache.parent))
+    env.pop("TT_METAL_LOGS_PATH", None)
     result = subprocess.run(
         [GUARD, "--name", "t", "--timeout", "10", "--lock", "device", "--", "sh", "-c", stray + command],
         env=env,
+        cwd=disk_tmp_path,
         capture_output=True,
         text=True,
         timeout=45,
     )
     assert result.returncode == 0, result.stderr
-    [_, (rewritten, _, case)] = rows(writes)
-    assert case == "(tt-metal cache)"
-    assert int(rewritten) == expected
+    [rewritten] = [int(written) for written, _, case in rows(writes) if case == "(tt-metal cache)"]
+    assert rewritten == expected
 
 
 @pytest.mark.parametrize("measured", [False, True], ids=["exec", "writes"])
@@ -771,6 +785,40 @@ TEST_CASE("[pch] writes 2 MiB in process and runs a compiler child that builds a
     compile("pch", 1 << 10, 2 << 10, "h/pch.h.gch");
 }
 
+// Like tt-metal's inspector logs under TTIOM_TEST_TT_METAL_LOGS: truncated at a process's first open, then appended to.
+// Each case also writes 1.5 MiB of its own, over the 1 MiB below which a case's line is not netted.
+static std::filesystem::path programs_log() {
+    const char* logs = std::getenv("TTIOM_TEST_TT_METAL_LOGS");
+    REQUIRE(logs != nullptr);
+    const std::filesystem::path inspector = std::filesystem::path(logs) / "inspector";
+    std::filesystem::create_directories(inspector);
+    const std::filesystem::path own = std::filesystem::temp_directory_path() / "own-logs.bin";
+    write(own, 3 << 19);
+    std::filesystem::remove(own);
+    return inspector / "programs_log.yaml";
+}
+
+TEST_CASE("[logs] opens: truncates the programs log and writes 512 KiB into it") {
+    write(programs_log(), 512 << 10);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+}
+
+TEST_CASE("[logs] appends 1 MiB to the programs log") {
+    const std::filesystem::path path = programs_log();
+    const std::vector<char> bytes(1 << 20, 'x');
+    std::FILE* file = std::fopen(path.c_str(), "ab");
+    REQUIRE(file != nullptr);
+    CHECK(std::fwrite(bytes.data(), 1, bytes.size(), file) == bytes.size());
+    std::fclose(file);
+}
+
+TEST_CASE("[logs-child] runs the log opener in two child processes, one after the other") {
+    const std::string self = std::filesystem::read_symlink("/proc/self/exe");
+    for (int i = 0; i < 2; ++i) {
+        CHECK(std::system((self + " '--test-case=[logs] opens*' > /dev/null").c_str()) == 0);
+    }
+}
+
 TEST_CASE("[own] writes over 8 MiB in process and runs a compiler child") {
     const std::filesystem::path path = std::filesystem::temp_directory_path() / "own.bin";
     write(path, (8 << 20) + (256 << 10));
@@ -976,7 +1024,10 @@ def test_a_case_whose_children_rewrite_the_same_files_in_tt_metals_cache_leaves_
 def run_writes(cxx, disk_tmp_path, test_case, device=True):
     """Runs test_writes on these cases as a device entry's command (or a host entry's) runs it: [(bytes, case)]."""
     writes = disk_tmp_path / "writes.tsv"
-    cache = {"TTIOM_TEST_TT_METAL_CACHE": str(disk_tmp_path / "tt-metal-cache")} if device else {}
+    cache = {}
+    if device:
+        cache["TTIOM_TEST_TT_METAL_CACHE"] = str(disk_tmp_path / "tt-metal-cache")
+        cache["TTIOM_TEST_TT_METAL_LOGS"] = str(disk_tmp_path / "generated")
     (disk_tmp_path / "tt-metal-cache").mkdir(exist_ok=True)
     result = subprocess.run(
         [cxx.build / "test_writes", f"--test-case={test_case}"],
@@ -1035,3 +1086,38 @@ def test_a_device_case_keeps_a_few_kib_its_children_wrote_as_its_own(cxx, disk_t
     [(own, case)] = run_writes(cxx, disk_tmp_path, "[small]*")
     assert case == "[small] writes 2 MiB in process and runs a child that writes 16 KiB"
     assert 2 * MiB + 16 * 1024 <= own < 2 * MiB + 64 * 1024
+
+
+def test_a_device_case_line_leaves_out_what_it_wrote_into_tt_metals_logs_truncated_whole_and_appended_by_growth(
+    cxx, disk_tmp_path
+):
+    # tt-metal truncates each generated/ log at a process's first open, then appends to it (docs/TESTING_MANUAL.md
+    # § Test disk writes): a case counts a file last changed before its process started, or one that shrank, whole,
+    # and else its growth. A log no case touched adds nothing.
+    inspector = disk_tmp_path / "generated" / "inspector"
+    inspector.mkdir(parents=True)
+    for name in ("programs_log.yaml", "kernels.yaml"):
+        (inspector / name).write_bytes(b"x" * (64 << 10))
+        os.utime(inspector / name, (time.time() - 60, time.time() - 60))
+    opens = "[logs] opens: truncates the programs log and writes 512 KiB into it"
+    appends = "[logs] appends 1 MiB to the programs log"
+    lines = run_writes(cxx, disk_tmp_path, "[logs]*")
+    assert [case for _, case in lines] == [opens, f"{opens} (tt-metal logs)", appends, f"{appends} (tt-metal logs)"]
+    (own_opens, _), (logged_opens, _), (own_appends, _), (logged_appends, _) = lines
+    assert (logged_opens, logged_appends) == (512 << 10, MiB)
+    assert 3 * MiB // 2 <= own_opens < 3 * MiB // 2 + 64 * 1024
+    assert 3 * MiB // 2 <= own_appends < 3 * MiB // 2 + 64 * 1024
+
+
+def test_a_case_whose_children_rewrite_tt_metals_logs_leaves_out_their_shares_and_has_no_kernel_compile_line(
+    cxx, disk_tmp_path
+):
+    # Each child truncates the same log and writes 512 KiB: the case takes the larger of its walk (512 KiB) and its
+    # children's own "(tt-metal logs)" lines (1 MiB), and their lines are not a compile's temporaries.
+    case = "[logs-child] runs the log opener in two child processes, one after the other"
+    *children, (own, own_case), (logged, logs_case) = run_writes(cxx, disk_tmp_path, "[logs-child]*")
+    assert (own_case, logs_case) == (case, f"{case} (tt-metal logs)")
+    assert [logged for logged, line in children if line.endswith(" (tt-metal logs)")] == [512 << 10, 512 << 10]
+    assert len(children) == 4
+    assert logged == MiB
+    assert 3 * MiB <= own < 3 * MiB + 128 * 1024

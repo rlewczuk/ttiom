@@ -361,8 +361,8 @@ target_link_libraries(test_dense_stack
 ttiom_add_test(NAME dense_stack COMMAND test_dense_stack LABEL device TIMEOUT 300 NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 
 # STACK's breadth: per-layer on s2 and c1 at dense-fast's 9 layers, forced at 40 layers on s2's three schedules, c1's
-# replay, allocation, hooks and padding, and the M = 32 weight bandwidth; writes nothing to disk. 428 s quiet
-# (2026-11-06, load ~1), 95 % of a 7.5-minute device job: every eager step at 40 layers costs ~3.5 s (c1 replay =
-# eager alone 131 s, forced 103 s). A run over 450 s is captured as test:slow:dense_stack_full.
+# replay, allocation, hooks and padding, and the M = 32 weight bandwidth; writes nothing but tt-metal's kernel cache
+# and logs. 428 s quiet (2026-11-06, load ~1), 95 % of a 7.5-minute device job: every eager step at 40 layers costs
+# ~3.5 s (c1 replay = eager alone 131 s, forced 103 s). A run over 450 s is captured as test:slow:dense_stack_full.
 #   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_stack_full$'
 ttiom_dense_full_test(stack TIMEOUT 600 test_stack_full.cpp stack_cases.cpp stack_cases.hpp)

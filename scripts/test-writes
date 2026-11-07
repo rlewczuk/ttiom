@@ -13,7 +13,10 @@
 # what a pytest item or shared fixture held on tmpfs, in no entry line; "(tt-metal cache)"
 # what a device entry's run rewrote in tt-metal's kernel cache, already in its entry's line,
 # outside the temp directory (an estimate), and "<case> (tt-metal cache)" a device case's share
-# of it, which the case's own line leaves out (only read by people); "<case> (kernel compile)"
+# of it, which the case's own line leaves out (only read by people); "(tt-metal logs)" what a
+# device entry's run left in tt-metal's generated/ logs (inspector, watcher; an estimate), already
+# in its entry's line, and "<case> (tt-metal logs)" a device case's share of it, which the case's
+# own line leaves out (only read by people); "<case> (kernel compile)"
 # what a device case's reaped compiler processes wrote outside tt-metal's cache (a cold kernel
 # compile's temporaries), which the case's own line leaves out, already in its entry's line;
 # the others are doctest cases, pytest items and shared fixtures, none of which includes a
@@ -22,13 +25,14 @@
 # The report lists:
 # - the cases over the case budget (8 MiB), disk and tmpfs together, largest first, those
 #   over the 64 MiB opt-in limit marked;
-# - the 5 largest entries, without their generated inputs, tt-metal's cache and kernel
-#   compiles, with their tmpfs bytes;
+# - the 5 largest entries, without their generated inputs, tt-metal's cache and logs and
+#   kernel compiles, with their tmpfs bytes;
 # - the generated inputs, flagged "OVER BUDGET" above their cold-run budget (2 GiB);
 # - tt-metal's cache, flagged "OVER BUDGET" above its budget per run (512 MiB);
+# - tt-metal's logs, flagged "OVER BUDGET" above their budget per run (64 MiB), when there are any;
 # - the kernel compiles' temporaries, with no budget, when there are any;
-# - the run total: the entry lines less the generated inputs, tt-metal's cache and the kernel
-#   compiles, plus tmpfs, flagged "OVER BUDGET" above the run budget (768 MiB).
+# - the run total: the entry lines less the generated inputs, tt-metal's cache and logs and the
+#   kernel compiles, plus tmpfs, flagged "OVER BUDGET" above the run budget (768 MiB).
 # Exit 0 either way; 64 on a usage error.
 
 set -uo pipefail
@@ -41,7 +45,8 @@ if [ ! -s "$file" ]; then
 fi
 
 awk -F'\t' -v file="$file" -v case_budget=$((8 << 20)) -v opt_in=$((64 << 20)) \
-    -v run_budget=$((768 << 20)) -v generated_budget=$((2048 << 20)) -v tt_metal_budget=$((512 << 20)) '
+    -v run_budget=$((768 << 20)) -v generated_budget=$((2048 << 20)) -v tt_metal_budget=$((512 << 20)) \
+    -v logs_budget=$((64 << 20)) '
 function mib(n) { return sprintf("%.1f", n / 1048576) }
 function line(n, rest) { return sprintf("%9s MiB  %s", mib(n), rest) }
 # Prints the "bytes<TAB>text" rows of a, largest first (ties by text), at most max of them.
@@ -59,8 +64,9 @@ $3 == "-" { guarded[$2] += $1; next }
 # In the entry line of the guard, not in any case line: taken out of a guarded entry only.
 $3 ~ /\(generated\)$/ { generated += $1; gen[$2 "  " $3] += $1; out_of[$2] += $1; next }
 $3 == "(tt-metal cache)" { tt_metal += $1; ttm[$2 "  " $3] += $1; out_of[$2] += $1; next }
+$3 == "(tt-metal logs)" { logs += $1; ttl[$2 "  " $3] += $1; out_of[$2] += $1; next }
 $3 ~ / \(kernel compile\)$/ { compiled += $1; comp[$2 "  " $3] += $1; out_of[$2] += $1; next }
-$3 ~ / \(tt-metal cache\)$/ { next }
+$3 ~ / \(tt-metal (cache|logs)\)$/ { next }
 { on_tmpfs = sub(/ \(tmpfs\)$/, "", $3) }
 on_tmpfs { tmpfs += $1; etmpfs[$2] += $1; ctmpfs[$2 "  " $3] += $1 }
 !on_tmpfs { unguarded[$2] += $1 }
@@ -77,7 +83,7 @@ END {
     }
     if (length(cases)) { print "test-writes: test cases over " case_budget / 1048576 " MiB, disk and tmpfs (" file "):"; largest(cases, 1e9) }
     for (k in entry) suffix[k] = (etmpfs[k] ? "  (" mib(etmpfs[k]) " MiB on tmpfs)" : "")
-    print "test-writes: largest ctest entries, without their generated inputs, tt-metal\047s cache and kernel compiles:"
+    print "test-writes: largest ctest entries, without their generated inputs, tt-metal\047s cache and logs and kernel compiles:"
     largest(entry, 5)
     flag = generated > generated_budget ? ": OVER BUDGET" : ""
     print "test-writes: generated inputs written: " mib(generated) " MiB (budget " generated_budget / 1048576 " MiB per cold run)" flag
@@ -86,6 +92,11 @@ END {
         flag = tt_metal > tt_metal_budget ? ": OVER BUDGET" : ""
         print "test-writes: tt-metal\047s kernel cache rewritten (an estimate): " mib(tt_metal) " MiB (budget " tt_metal_budget / 1048576 " MiB per run)" flag
         largest(ttm, 1e9)
+    }
+    if (length(ttl)) {
+        flag = logs > logs_budget ? ": OVER BUDGET" : ""
+        print "test-writes: tt-metal\047s logs (generated/, an estimate): " mib(logs) " MiB (budget " logs_budget / 1048576 " MiB per run)" flag
+        largest(ttl, 1e9)
     }
     if (length(comp)) {
         print "test-writes: kernel compiles\047 temporaries (cold compiles, already in their entries): " mib(compiled) " MiB"

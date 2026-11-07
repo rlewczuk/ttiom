@@ -22,7 +22,12 @@
 # (tt-metal's kernel compiles and relinks), found in the directories whose mtime moved
 # (tt_metal_rewritten below), an estimate, since another process may write there too
 # and a file rewritten in place is missed; CMD gets that directory as
-# TTIOM_TEST_TT_METAL_CACHE, for its per-case lines. The exit status passes through,
+# TTIOM_TEST_TT_METAL_CACHE, for its per-case lines. It also gets "<bytes>\tTEST\t(tt-metal logs)":
+# the sizes of the files under tt-metal's logs ($TT_METAL_LOGS_PATH/generated, else generated/ in
+# the working directory: inspector, watcher) that changed while it ran, an estimate, since each
+# device process truncates them at its first open and appends from there, so only what the last
+# truncation left is seen (the rest stays in the entry's own bytes); CMD gets that directory as
+# TTIOM_TEST_TT_METAL_LOGS, for its per-case lines. The exit status passes through,
 # a signal that killed CMD kills the guard too, and TERM and INT are passed on to CMD.
 #
 # With --output DIR (a test that generates DIR for other tests, from the --input files
@@ -169,7 +174,7 @@ tt_metal_rewritten() {
     find "$cache"/ "${moved[@]}" -mindepth 1 -maxdepth 1 -type f -newer "$since" -printf '%s\n' 2>/dev/null |
         awk '{ s += $1 } END { printf "%d", s }'
 }
-tt_metal_cache= tt_metal_since=
+tt_metal_cache= tt_metal_since= tt_metal_logs=
 if [ -n "${TTIOM_TEST_WRITES:-}" ] && [[ " ${locks[*]} " == *" device "* ]]; then
     # Where tt-metal keeps it (its rtoptions.cpp and jit_build/build.cpp).
     tt_metal_cache=${TT_METAL_CACHE:+$TT_METAL_CACHE/tt-metal-cache}
@@ -180,6 +185,9 @@ if [ -n "${TTIOM_TEST_WRITES:-}" ] && [[ " ${locks[*]} " == *" device "* ]]; the
     back=$((${EPOCHREALTIME/[.,]/} - 50000))
     touch -d "@${back:0:-6}.${back: -6}" "$tt_metal_since"
     export TTIOM_TEST_TT_METAL_CACHE=$tt_metal_cache  # each case's share, left out of its line (test_times.hpp)
+    # Where tt-metal writes its logs (its rtoptions.cpp: TT_METAL_LOGS_PATH, else the working directory).
+    tt_metal_logs=$(realpath -m "${TT_METAL_LOGS_PATH:-$PWD}")/generated
+    export TTIOM_TEST_TT_METAL_LOGS=$tt_metal_logs
 fi
 before=$(written) child=
 trap '[ -z "$child" ] || kill -TERM "$child" 2>/dev/null' TERM
@@ -198,6 +206,9 @@ if [ -n "${TTIOM_TEST_WRITES:-}" ]; then
     if [ -n "$tt_metal_since" ]; then
         rewritten=$(tt_metal_rewritten "$tt_metal_cache" "$tt_metal_since")
         printf '%s\t%s\t(tt-metal cache)\n' "$rewritten" "$name" >> "$TTIOM_TEST_WRITES"
+        logged=$(find "$tt_metal_logs"/ -type f -newer "$tt_metal_since" -printf '%s\n' 2>/dev/null |
+            awk '{ s += $1 } END { printf "%d", s }')
+        printf '%s\t%s\t(tt-metal logs)\n' "$logged" "$name" >> "$TTIOM_TEST_WRITES"
         rm -f "$tt_metal_since"
     fi
 fi

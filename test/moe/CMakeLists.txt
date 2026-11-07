@@ -49,8 +49,8 @@ set_property(TEST moe_device APPEND PROPERTY ENVIRONMENT_MODIFICATION TT_METAL_T
 # MoeStep's hook phases called directly at dense-fast's layers on golden s2's rows and REF-ISTA's dumps, under the
 # forced placements all Hot, mixed and all Cold, and budget 0 against all Cold bit for bit (002-ENGINE/MOE/DIRECT).
 # Exits 77 while $TTIOM_MODEL_DIR holds no manifest.json. 5.3 min on a quiet machine (all Hot 4.2 min, of it the
-# emulation 3.2 min), peak RSS ~22 GB. Writes nothing but tt-metal's kernel cache; reads the Device Pack's picked
-# experts and the ISTA shards through the page cache. Run as its own job:
+# emulation 3.2 min), peak RSS ~22 GB. Writes nothing but tt-metal's kernel cache and logs; reads the Device Pack's
+# picked experts and the ISTA shards through the page cache. Run as its own job:
 #   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^moe_direct$'
 add_executable(test_moe_direct
         test_moe_direct.cpp
@@ -69,7 +69,7 @@ ttiom_add_test(NAME moe_direct COMMAND test_moe_direct
 # of the layer under test (LayerForwardHook), under the forced placements all Hot, mixed and all Cold: the picks and
 # gate weights at L bitwise the same under all three, every call at L to the MoeStep, and ffn.out against the golden
 # one printed (002-ENGINE/MOE/LAYERS). Exits 77 while $TTIOM_MODEL_DIR holds no manifest.json. 4.1 min on a quiet
-# machine (27 stacks, each ~3 s open, ≤ 3.5 s initial load, ~5 s of schedules), peak RSS ~19 GB. Writes nothing but tt-metal's kernel cache; reads the Device Pack and the ISTA shards through
+# machine (27 stacks, each ~3 s open, ≤ 3.5 s initial load, ~5 s of schedules), peak RSS ~19 GB. Writes nothing but tt-metal's kernel cache and logs; reads the Device Pack and the ISTA shards through
 # the page cache. Run as its own job:
 #   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^moe_layers$'
 add_executable(test_moe_layers
@@ -117,7 +117,7 @@ ttiom_add_test(NAME moe_repro_compare COMMAND test_moe_repro --test-case=compare
 # moe_repro_fast: 12.7 min (load 3.9, io full avg60 5.4 at start), per configuration ~6 s open, 20 s "auto" initial
 # load, 34-71 s of schedules (pool 1 the slowest), peak RSS ~17.3 GiB. moe_repro_full: 6.3 min (load 1.3, io full
 # avg60 1.5 at start), per configuration ~22 s open, 13 s "auto" load, 16-20 s run, peak RSS ~77 GB. Each writes two
-# digests under TMPDIR (< 1 MiB, removed on a pass) and tt-metal's kernel cache. Run each as its own job:
+# digests under TMPDIR (< 1 MiB, removed on a pass) and tt-metal's kernel cache and logs. Run each as its own job:
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^moe_repro_fast$'
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^moe_repro_full$'
 # TTIOM_MOE_REPRO_CONFIGS (a comma list of auto, 0, auto:<pool> or 0:<pool>) narrows the configurations.
@@ -128,15 +128,17 @@ ttiom_add_test(NAME moe_repro_full COMMAND test_moe_repro --test-case=full
 
 # The Epic's acceptance items 6 and 7 on 40-layer stacks with the "auto" budget (002-ENGINE/MOE/TIMING). Both exit 77
 # while $TTIOM_MODEL_DIR holds no manifest.json; peak RSS ~77 GB (overlap) and ~97 GB (initial_load), mostly the
-# mapped ISTA shards. Besides tt-metal's kernel cache (0 warm), each writes tt-metal's generated/ logs (~2.5 MiB per
-# stack open, 40 layers' programs).
+# mapped ISTA shards. Besides tt-metal's kernel cache (0 warm), each writes tt-metal's generated/ logs, on a line of
+# their own (docs/TESTING_MANUAL.md § Test disk writes): ~2.5 MiB per stack open, 40 layers' programs.
 # - moe_overlap: Reproducible Mode decode after s2 with overlap = false, then with overlap; over the decode layer steps
 #   with Hot and Cold picks (3128 per run), the median layer_ms with overlap saves ≥ 0.7 × the median min(device_ms,
 #   cpu_ms). 175 s on a quiet machine (1-min load 9.5 → 4.6, io full avg60 1.0 → 8.2 during its own loads; margin
-#   0.31 ms); two routing traces of ~0.8 MB each under TMPDIR, removed on a pass (6.8 MiB written in all).
+#   0.31 ms); two routing traces of ~0.8 MB each under TMPDIR, removed on a pass (~1.7 MiB of
+#   its own; its logs ~5.3 MiB).
 # - moe_initial_load: requests during load_initial_experts(wait = false), pool 24 and a slower Promotion pipeline
 #   (157 decode steps during the 57 s load): residency changing only in begin, no failed load, no step over 30 s.
-#   198 s on a quiet machine (1-min load 13.7 → 9.5, io full avg60 0.6 → 1.0); no file of its own (2.7 MiB in all).
+#   198 s on a quiet machine (1-min load 13.7 → 9.5, io full avg60 0.6 → 1.0); no file of its own (0 B; its
+#   logs ~2.6 MiB).
 # Run each as its own job:
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^moe_overlap$'
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^moe_initial_load$'

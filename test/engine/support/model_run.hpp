@@ -88,6 +88,8 @@ struct EngineRun {
 };
 
 struct RunHooks {
+    // After the spawn, before the requests are written (LONG-CONTEXT waits for cache_loaded here).
+    std::function<void(Subprocess&)> before_requests;
     // After the last request's final, before stdin closes: the child still runs (thread masks).
     std::function<void(Subprocess&)> after_finals;
 };
@@ -104,9 +106,9 @@ inline nlohmann::json parse_line(const std::string& text, const char* stream) {
     return ok ? j : nlohmann::json::object();
 }
 
-// Spawns TTIOM_BIN with args and placement.profile.learned in `dir`, writes every request at once, waits for
-// each request's final, then closes stdin and waits for the exit; kills the child at `timeout`. Checks every line
-// is a JSON object with a type and every warning is allowed.
+// Spawns TTIOM_BIN with args and placement.profile.learned in `dir`, runs hooks.before_requests, writes every
+// request at once, waits for each request's final, then closes stdin and waits for the exit; kills the child at
+// `timeout`. Checks every line is a JSON object with a type and every warning is allowed.
 inline EngineRun run_engine(
     const std::vector<std::string>& args,
     const std::vector<nlohmann::json>& requests,
@@ -117,6 +119,9 @@ inline EngineRun run_engine(
     argv.insert(argv.end(), args.begin(), args.end());
     const auto deadline = Subprocess::Clock::now() + timeout;
     Subprocess p(argv);
+    if (hooks.before_requests) {
+        hooks.before_requests(p);
+    }
     std::string input;
     for (const auto& r : requests) {
         input += r.dump() + "\n";

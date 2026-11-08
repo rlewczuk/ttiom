@@ -472,6 +472,35 @@ TEST_SUITE("requests") {
         }
     }
 
+    TEST_CASE("ending: at context_length 131072 a 131,056-token prompt ends with length after 16 tokens") {
+        // engine_128k's request at full size (LONG-CONTEXT); 131,072 tokens reach the context: a bad request.
+        EngineHarness h({"context_length=131072"});
+        const auto prompt = [](std::size_t n) {
+            Ids ids(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                ids[i] = static_cast<std::int32_t>(3 + i % 256);
+            }
+            return ids;
+        };
+        const json f{{"temperature", 0}, {"max_tokens", 16}, {"ignore_eos", true}};
+        json fits = gen("fits", f), over = gen("over", f);
+        fits["tokens"] = prompt(131'056);
+        over["tokens"] = prompt(131'072);
+        const Lines out = serve(h, {fits, over});
+        const Lines a = of(out, "final", "fits");
+        REQUIRE(a.size() == 1);
+        CHECK(a[0].at("finish_reason") == "length");
+        CHECK(a[0].at("prompt_tokens") == 131'056);
+        CHECK(a[0].at("completion_tokens") == 16);
+        CHECK(of(out, "token", "fits").size() == 16);
+        const Lines b = of(out, "final", "over");
+        REQUIRE(b.size() == 1);
+        CHECK(b[0].at("finish_reason") == "error");
+        CHECK(b[0].at("error").at("code") == "bad_request");
+        CHECK(b[0].at("error").at("message").get<std::string>().find("tokens") != std::string::npos);
+        CHECK(of(out, "token", "over").empty());
+    }
+
     TEST_CASE("ending: a stop string spanning the 3rd and 4th tokens ends the run after the 4th") {
         // The prompt whose greedy tokens 1-4 are printable ASCII, so each piece is one character.
         Ids prompt;

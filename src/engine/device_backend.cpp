@@ -275,8 +275,8 @@ private:
                 notices_.diag({{"close", name}});
             }
         };
-        // cache_loaded comes exactly once, also when the input ends before the initial load does: the Expert
-        // Cache's destructor drops its queue without a report, so cancel the rest and wait for the report first.
+        // cache_loaded comes exactly once, also when the input ends before the initial load does: cancel the rest
+        // and wait for the report here, so it comes before the close diags and a wait failure gives the diag.
         if (moe_ && loads_started_ && !loads_reported_) {
             try {
                 moe_->cache().freeze();

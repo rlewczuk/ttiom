@@ -108,6 +108,13 @@ Pipeline::~Pipeline() {
         lane->reader.join();
         lane->writer.join();
     }
+    // No I/O thread is left to report: the loads still counted were cancelled here.
+    std::unique_lock lock(mu_);
+    if (loads_started_ && !loads_reported_) {
+        loads_report_.failed += static_cast<std::uint32_t>(loads_left_);
+        loads_left_ = 0;
+        report_loads(lock);
+    }
 }
 
 std::size_t Pipeline::chunk_bytes(const PackTensor& matrix) const {

@@ -96,13 +96,16 @@ public:
         cache::ExpertReader* reader = nullptr);
     ExpertCache(const ExpertCache&) = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
-    // Cancels everything, joins the I/O threads, then finishes CQ1 before the slots are freed.
+    // Cancels everything, joins the I/O threads, runs start_initial_load's done if it has not run
+    // yet, then finishes CQ1 before the slots are freed.
     ~ExpertCache();
 
     // Queues Placement::loads in their order, but for loads cancelled (or frozen) before it, and
     // returns at once. done runs once, on an I/O thread (or on the step thread when the last
-    // load is cancelled there, or at once with no loads), when every load has finished, failed
-    // or been cancelled; it counts the loads cancelled before this call as failed.
+    // load is cancelled there, or at once with no loads, or in the destructor, which counts the
+    // loads it cancels as failed and returns after done has), when every load has finished,
+    // failed or been cancelled; it counts the loads cancelled before this call as failed. done
+    // must not throw: it runs on an I/O thread or in a destructor.
     void start_initial_load(std::function<void(const InitialLoadReport&)> done = {});
     // Blocks until every load has finished and done has returned, then commits like commit():
     // the loads, and anything else finished or applied by then. Their Results come with the next

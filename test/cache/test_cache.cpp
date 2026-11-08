@@ -524,8 +524,8 @@ TEST_SUITE("host") {
         }
     }
 
-    // DEVICE's close() when the input ends before the initial load does (002-ENGINE/ENGINE/DEVICE R1-1): the
-    // destructor alone drops the queue without calling done, so cache_loaded relies on this sequence.
+    // DEVICE's close() when the input ends before the initial load does (002-ENGINE/ENGINE/DEVICE R1-1): it
+    // reports before the stack and MoE close, and the destructor then does not run done again.
     TEST_CASE("freeze() with initial loads still queued, then wait_initial_load(): done runs exactly once") {
         FakeWriter writer;
         FaultyReader reader;
@@ -553,6 +553,35 @@ TEST_SUITE("host") {
             CHECK(reports[0].failed >= 5);
         }
         CHECK(reports.size() == 1);  // and not again from the destructor
+    }
+
+    TEST_CASE(
+        "the destructor with initial loads queued and in flight runs done once, the cancelled loads counted "
+        "as failed") {
+        FakeWriter writer;
+        FaultyReader reader;
+        reader.delay = 5ms;  // 6 chunks per load: the loads cannot all end before the scope closes
+        std::mutex mu;
+        std::vector<InitialLoadReport> reports;
+        std::vector<std::thread::id> threads;
+        {
+            ExpertCache cache(
+                pack(),
+                make_placement({3, 3, 0, 0}, {{0, 1}, {0, 2}, {0, 3}, {1, 4}, {1, 5}, {1, 6}}),
+                host_config(),
+                writer,
+                &reader);
+            cache.start_initial_load([&](const InitialLoadReport& r) {
+                std::lock_guard lock(mu);
+                reports.push_back(r);
+                threads.push_back(std::this_thread::get_id());
+            });
+            REQUIRE(reader.wait_reads(1));  // the first load is in flight, the others queued
+        }
+        REQUIRE(reports.size() == 1);
+        CHECK(reports[0].experts + reports[0].failed == 6);
+        CHECK(reports[0].failed >= 4);
+        CHECK(threads[0] == std::this_thread::get_id());  // in the destructor
     }
 
     TEST_CASE("apply() refuses Decisions with a bad range or a repeated id before it changes anything") {

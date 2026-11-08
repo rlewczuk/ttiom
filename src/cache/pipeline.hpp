@@ -77,7 +77,9 @@ public:
     Pipeline(const DevicePack&, const ExpertCacheConfig&, SlotWriter&, ExpertReader&);
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
-    ~Pipeline();  // cancels everything and joins the lanes
+    // Cancels everything and joins the lanes; then runs start_loads' done if it has not run, the
+    // loads still counted taken as failed.
+    ~Pipeline();
 
     void push(std::shared_ptr<Job>);
     enum class Cancel : std::uint8_t { queued, in_flight, unknown };
@@ -88,7 +90,7 @@ public:
     std::vector<std::string> take_pin_errors();
 
     // n loads follow (already_failed more were cancelled before); done runs when the last of
-    // them has finished, at once when n is 0.
+    // them has finished, at once when n is 0, or in the destructor if it has not run by then.
     void start_loads(std::size_t n, std::uint32_t already_failed, std::function<void(const InitialLoadReport&)> done);
     // Returns once done has returned.
     void wait_loads();

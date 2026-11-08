@@ -35,7 +35,7 @@ ttiom_add_test(NAME host_ref_dump COMMAND test_ref_dump LABEL host)
 add_subdirectory(dense)
 add_subdirectory(engram)
 
-# pytest over python/tests, one test per label. An empty selection passes. The long ones:
+# pytest over python/tests, one test per label (model: two, by the ram lock). An empty selection passes. The long ones:
 #   ctest --test-dir build -L long   (their device items: under scripts/device-run --device)
 find_program(UV_EXECUTABLE uv)
 if(UV_EXECUTABLE)
@@ -66,9 +66,20 @@ if(UV_EXECUTABLE)
                  LABEL device WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # -rs, --durations=0: the summary lists the skipped pytests and why, and each pytest's time.
   set(profile python/tests/ref/test_profile.py)
-  ttiom_add_test(NAME pytest_model COMMAND ${pytest} -m model -rs --durations=0
-                 --deselect ${profile}::test_resume_on_the_gpu --deselect ${profile}::test_source_ref_equals_the_hook
+  set(profile_deselects --deselect ${profile}::test_resume_on_the_gpu
+                        --deselect ${profile}::test_source_ref_equals_the_hook)
+  # ~2.0 GiB under TMPDIR, all of it convert/test_engram.py::test_real_write_rows_of_eight_pieces; 798 s, no lock.
+  ttiom_add_test(NAME pytest_model COMMAND ${pytest} -m "model and not ram" -rs --durations=0 ${profile_deselects}
                  LABEL model WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  # The model pytests marked ram, holding the ram lock (002-ENGINE/EVAL/PYTEST-MODEL-RAM-LOCK): REF on the CPU over
+  # the real model: 4501 s measured (002-ENGINE/EVAL/PYTEST-MODEL-RAM-LOCK, load 0.1 to 16), under the default
+  # 10800 s; ~3 MiB written.
+  # python/tests/ref/test_golden_real.py (~6.2 h) is in no entry: a manual check (docs/TESTING_MANUAL.md
+  # § Manual checks).
+  # Run: scripts/device-run --ram --timeout 11000 -- ctest --test-dir build -R '^pytest_model_ram$'
+  ttiom_add_test(NAME pytest_model_ram COMMAND ${pytest} -m "model and ram" -rs --durations=0 ${profile_deselects}
+                 --ignore python/tests/ref/test_golden_real.py
+                 LABEL model LOCKS ram WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # The two profile pytests take the ram and gpu locks per job, so each has its own entry; with no -m they run because
   # they are named by node ID (python/tests/conftest.py leaves out model items otherwise). Deadline = quiet time
   # + 3600 s of lock waits, then the test stops its job and skips with a note (-rs lists it);
@@ -90,8 +101,8 @@ if(UV_EXECUTABLE)
                  LABEL long WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   set_property(TEST pytest_long APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4)
 else()
-  message(STATUS "uv not found: pytest_host, pytest_device, pytest_model, pytest_model_profile_resume, "
-                 "pytest_model_profile_ref and pytest_long are not registered")
+  message(STATUS "uv not found: pytest_host, pytest_device, pytest_model, pytest_model_ram, "
+                 "pytest_model_profile_resume, pytest_model_profile_ref and pytest_long are not registered")
 endif()
 
 add_subdirectory(cache)

@@ -43,11 +43,17 @@ struct MatmulRows {
 
 std::size_t matmul_workspace_bytes();
 
-// y = W[c0:c1] · x for every row: ggml's vec_dot per (row, column), or with tiled the
+// y = W[c0:c1] · x for every row: ggml's vec_dot per (row, column) (computed by
+// iq512_rows, bit for bit), or with tiled the
 // tiled kernel in windows of tiled_max_rows rows. Each output element is computed
 // whole, over K in a fixed order, so a row's result depends only on the path.
 // Aborts on a type other than the type_* ids.
 void matmul_rows(const MatmulRows& m);
+
+// Tests and hostexp_bench only: with true, the vec_dot path runs ggml's AVX2 vec_dots
+// instead of ttiom's AVX-512 rows (iq_avx512.hpp), which give the same bits faster.
+// Set it only while no matmul_rows runs (the pool's run() orders it for its workers).
+void force_ggml_vec_dots(bool on);
 
 // quantize_row_q8_K_ref: k floats (a multiple of 256) to k / 256 block_q8_K at y.
 void quantize_q8k(const float* x, void* y, std::int64_t k);

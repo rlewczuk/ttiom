@@ -129,6 +129,36 @@ TEST_SUITE("ffn") {
         CHECK(differing == 0);
     }
 
+    TEST_CASE("the own vec_dot kernels give the ggml vec_dots' bits: decode and 1-7 rows per expert, every pairing") {
+        // 7 rows; expert 10 + 3e (e = 0..6) has rows 0..e, so every row count 1-7 runs.
+        th::Batch small;
+        small.n_rows = 7;
+        th::Rng rng(500);
+        small.x.resize(static_cast<std::size_t>(small.n_rows) * row_values);
+        for (auto& v : small.x) {
+            v = static_cast<float>(x_scale * rng.normal());
+        }
+        for (int e = 0; e < 7; ++e) {
+            for (int r = 0; r <= e; ++r) {
+                small.picks.push_back({r, 10 + 3 * e, static_cast<float>(rng.uniform(0.1, 0.6))});
+            }
+        }
+        ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 16);
+        int differing = 0;
+        for (int layer = 0; layer < 4; ++layer) {
+            for (const auto& b : {th::decode_batch(510 + static_cast<std::uint64_t>(layer), x_scale), small}) {
+                const auto own = run_ffn(ffn, layer, b);
+                std::vector<float> ggml;
+                {
+                    const th::ScopedGgmlVecDots forced;
+                    ggml = run_ffn(ffn, layer, b);
+                }
+                differing += th::same_bits(own, ggml) ? 0 : 1;
+            }
+        }
+        CHECK(differing == 0);
+    }
+
     TEST_CASE("run() allocates no heap memory") {
         ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 512);
         const auto batch = th::prefill_batch(300, x_scale);
@@ -208,6 +238,16 @@ TEST_SUITE("ffn") {
         CHECK_THROWS_WITH_AS(
             ColdExpertFfn(th::SyntheticModel::get().source(), test_pool(), 4),
             doctest::Contains("AVX512_VNNI"),
+            std::runtime_error);
+    }
+
+    TEST_CASE("construction throws naming AVX512_VPOPCNTDQ on a CPU without it") {
+        hd::CpuFeatures fake = hd::detect_cpu_features();
+        fake.avx512vpopcntdq = false;
+        const hd::ScopedCpuFeatures scoped(fake);
+        CHECK_THROWS_WITH_AS(
+            ColdExpertFfn(th::SyntheticModel::get().source(), test_pool(), 4),
+            doctest::Contains("AVX512_VPOPCNTDQ"),
             std::runtime_error);
     }
 

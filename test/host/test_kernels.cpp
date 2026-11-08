@@ -2,13 +2,17 @@
 
 #include <doctest/doctest.h>
 
+#include <bit>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "host/ggml/iq_vec_dot.h"
 #include "host/kernels.hpp"
 #include "host_test.hpp"
 #include "oracle.hpp"
@@ -121,9 +125,158 @@ void check_against_oracle(Case c) {
     CHECK(worst <= 1e-5);
 }
 
+using VecDot = void (*)(int, float*, std::size_t, const void*, std::size_t, const void*, std::size_t, int);
+
+VecDot ggml_vec_dot(int type) {
+    switch (type) {
+        case hd::type_iq2_xxs: return ggml_vec_dot_iq2_xxs_q8_K;
+        case hd::type_iq2_xs: return ggml_vec_dot_iq2_xs_q8_K;
+        case hd::type_iq2_s: return ggml_vec_dot_iq2_s_q8_K;
+        case hd::type_iq3_xxs: return ggml_vec_dot_iq3_xxs_q8_K;
+        default: return nullptr;
+    }
+}
+
+// Every 4-bit scale of a block at 15: the scale fields of IQ2_XXS and IQ3_XXS are the
+// top nibbles of their sign words, IQ2_XS and IQ2_S keep 8 scale bytes at the end.
+void set_max_scales(int type, std::byte* block) {
+    const auto top_nibbles = [&](std::size_t first, std::size_t stride, int n) {
+        for (int i = 0; i < n; ++i) {
+            block[first + stride * static_cast<std::size_t>(i)] |= std::byte{0xf0};
+        }
+    };
+    switch (type) {
+        case hd::type_iq2_xxs: top_nibbles(2 + 7, 8, 8); break;
+        case hd::type_iq3_xxs: top_nibbles(66 + 3, 4, 8); break;
+        case hd::type_iq2_xs: std::memset(block + 66, 0xff, 8); break;
+        case hd::type_iq2_s: std::memset(block + 74, 0xff, 8); break;
+        default: FAIL("unknown type");
+    }
+}
+
+// A block_q8_K with every value at ±127 (the largest |q8| quantize_row_q8_K_ref gives).
+void set_extreme_q8(std::byte* block, Rng& rng) {
+    const float d = 0.01F;
+    std::memcpy(block, &d, sizeof d);
+    std::int16_t bsums[16] = {};
+    for (int j = 0; j < hd::qk_k; ++j) {
+        const std::int8_t q = (rng.next() & 1U) != 0 ? 127 : -127;
+        std::memcpy(block + 4 + j, &q, 1);
+        bsums[j / 16] = static_cast<std::int16_t>(bsums[j / 16] + q);
+    }
+    std::memcpy(block + 4 + hd::qk_k, bsums, sizeof bsums);
+}
+
+// The vec_dot path (matmul_rows without tiled) against ggml_vec_dot_<type>_q8_K called
+// directly, compared bit for bit per output: weights of random bytes with random finite fp16 d
+// (subnormals included) and every 5th block at max scales; 7 Q8_K rows of
+// quantize_q8k, row 3 and block 0 of row 5 at ±127. Returns the differing outputs.
+int vec_dot_mismatches(int type, int k, std::uint64_t seed) {
+    Rng rng(seed * 0x9E37 + static_cast<std::uint64_t>(type) * 131 + static_cast<std::uint64_t>(k));
+    const int k_blocks = k / hd::qk_k;
+    const int n = k == 5120 ? 64 : 128;
+    const std::size_t bb = block_bytes(type);
+    const std::size_t row_bytes = static_cast<std::size_t>(k_blocks) * bb;
+    const std::size_t n_blocks = static_cast<std::size_t>(k_blocks) * static_cast<std::size_t>(n);
+    std::vector<std::byte> w(row_bytes * static_cast<std::size_t>(n));
+    fill_random_blocks(type, w.data(), n_blocks, rng);
+    for (std::size_t b = 0; b < n_blocks; ++b) {
+        auto d = static_cast<std::uint16_t>(rng.next());
+        if (((d >> 10) & 0x1fU) == 0x1fU) {
+            d = static_cast<std::uint16_t>(d & ~0x0400U);  // no inf or NaN
+        }
+        std::memcpy(w.data() + b * bb, &d, 2);
+        if (b % 5 == 0) {
+            set_max_scales(type, w.data() + b * bb);
+        }
+    }
+    constexpr int max_rows = 7;
+    auto x = random_q8k_rows(max_rows, k, 1.0, rng);
+    const std::size_t x_row_bytes = static_cast<std::size_t>(k_blocks) * hd::q8k_block_bytes;
+    for (int b = 0; b < k_blocks; ++b) {
+        set_extreme_q8(x.data() + 3 * x_row_bytes + static_cast<std::size_t>(b) * hd::q8k_block_bytes, rng);
+    }
+    set_extreme_q8(x.data() + 5 * x_row_bytes, rng);
+    std::vector<const void*> x_rows;
+    x_rows.reserve(max_rows);
+    for (int r = 0; r < max_rows; ++r) {
+        x_rows.push_back(x.data() + static_cast<std::size_t>(r) * x_row_bytes);
+    }
+    const VecDot dot = ggml_vec_dot(type);
+    struct Range {
+        int c0, c1;
+    };
+    const Range ranges[] = {{0, n}, {13, 14}, {7, 7 + 37}};
+    int mismatches = 0;
+    for (int rows = 1; rows <= max_rows; ++rows) {
+        const int first = max_rows - rows;  // row 3 is in from 4 rows on, row 5 from 2
+        for (const Range rg : ranges) {
+            const int width = rg.c1 - rg.c0;
+            for (const bool accumulate : {false, true}) {
+                std::vector<std::vector<float>> y(static_cast<std::size_t>(rows));
+                std::vector<float*> y_rows;
+                for (auto& row : y) {
+                    row.resize(static_cast<std::size_t>(width) + 1);
+                    for (auto& v : row) {
+                        v = static_cast<float>(rng.normal());
+                    }
+                    y_rows.push_back(row.data());
+                }
+                const auto before = y;
+                hd::matmul_rows(hd::MatmulRows{
+                    type,
+                    w.data(),
+                    row_bytes,
+                    k_blocks,
+                    rg.c0,
+                    rg.c1,
+                    rows,
+                    x_rows.data() + first,
+                    y_rows.data(),
+                    accumulate,
+                    false,
+                    nullptr});
+                for (int r = 0; r < rows; ++r) {
+                    const auto& got = y[static_cast<std::size_t>(r)];
+                    const auto& old = before[static_cast<std::size_t>(r)];
+                    for (int c = rg.c0; c < rg.c1; ++c) {
+                        float s = 0.0F;
+                        dot(k, &s, 0, w.data() + static_cast<std::size_t>(c) * row_bytes, 0, x_rows[first + r], 0, 1);
+                        const auto j = static_cast<std::size_t>(c - rg.c0);
+                        const float want = accumulate ? old[j] + s : s;
+                        mismatches +=
+                            std::bit_cast<std::uint32_t>(want) == std::bit_cast<std::uint32_t>(got[j]) ? 0 : 1;
+                    }
+                    // the column behind the range stays untouched
+                    mismatches += std::bit_cast<std::uint32_t>(got[static_cast<std::size_t>(width)]) ==
+                                          std::bit_cast<std::uint32_t>(old[static_cast<std::size_t>(width)])
+                                      ? 0
+                                      : 1;
+                }
+            }
+        }
+    }
+    return mismatches;
+}
+
 }  // namespace
 
 TEST_SUITE("kernels") {
+    TEST_CASE(
+        "the own vec_dot kernels give ggml's vec_dot bits: 1-7 rows, K 256/2304/5120, column ranges, accumulate") {
+        for (const int type : all_types) {
+            for (const int k : {256, 2304, 5120}) {
+                for (std::uint64_t seed = 1; seed <= 3; ++seed) {
+                    const std::string name = type_name(type);
+                    CAPTURE(name);
+                    CAPTURE(k);
+                    CAPTURE(seed);
+                    CHECK(vec_dot_mismatches(type, k, seed) == 0);
+                }
+            }
+        }
+    }
+
     TEST_CASE("same_bits compares bit patterns: -0 differs from 0, a NaN equals itself") {
         const float nan = std::numeric_limits<float>::quiet_NaN();
         const std::vector<float> zero{0.0F};

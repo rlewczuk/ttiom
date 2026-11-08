@@ -16,6 +16,7 @@ struct CpuFeatures {
     bool avx512dq = false;
     bool avx512vl = false;
     bool avx512vnni = false;
+    bool avx512vpopcntdq = false;
 };
 
 CpuFeatures detect_cpu_features();  // cpuid and xgetbv (the OS must save the registers)

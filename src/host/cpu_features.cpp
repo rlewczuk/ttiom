@@ -54,6 +54,7 @@ CpuFeatures detect_cpu_features() {
         f.avx512bw = bit(b7, 30);
         f.avx512vl = bit(b7, 31);
         f.avx512vnni = bit(c7, 11);
+        f.avx512vpopcntdq = bit(c7, 14);
     }
     return f;
 }
@@ -70,6 +71,7 @@ const char* missing_cpu_feature(const CpuFeatures& f) {
         {f.avx512dq, "AVX512DQ"},
         {f.avx512vl, "AVX512VL"},
         {f.avx512vnni, "AVX512_VNNI"},
+        {f.avx512vpopcntdq, "AVX512_VPOPCNTDQ"},
     };
     for (const auto& [present, name] : needed) {
         if (!present) {

@@ -244,7 +244,13 @@ https://github.com/Niko1221/Strata
   `cache_tick_swaps` (L7000-7107), with the heat updates of L7264-7281,
   L8176-8184 and L10196-10204 and the constants of L1108-1114.
   `test/placement/strata_oracle.py` transcribes the same lines in numpy as the
-  port's test oracle. No other Strata code is copied.
+  port's test oracle.
+- `src/host/iq_avx512.cpp` adapts the exact AVX-512 i-quant rows of
+  `src/kernels/cpu/iq_avx512.cpp` at the same commit: the IQ2_XXS, IQ2_XS,
+  IQ2_S and IQ3_XXS decoders (L53-160), the popcount sign masks (L296-350) and
+  `fold256`, `hsum8_ggml` and `row_dot_x` (L353-420), with scalar grid lookups,
+  a constant prefetch distance and ttiom's entry point; its header lists the
+  changes. No other Strata code is copied.
 
 Strata is licensed under the MIT License:
 

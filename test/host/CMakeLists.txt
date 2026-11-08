@@ -53,7 +53,7 @@ ttiom_add_test(NAME hostexp_ista_fast COMMAND test_hostexp --test-suite=ista --t
 ttiom_add_test(NAME hostexp_ista_full COMMAND test_hostexp --test-suite=ista --test-case=*all*
                LABEL model LOCKS ram NEEDS TTIOM_ISTA_DIR TTIOM_DATA_DIR)
 
-# The throughput benchmark (findings.md of 002-ENGINE/HOSTEXP): built, not registered.
+# The throughput benchmark (docs/PERF.md § Host kernels): built, not registered.
 add_executable(hostexp_bench
         hostexp_bench.cpp
 )

@@ -12,6 +12,8 @@
 #include <span>
 #include <vector>
 
+#include "host/kernels.hpp"
+
 namespace ttiom::test::host {
 
 // The CPUs of the process's affinity, in ascending order.
@@ -42,5 +44,15 @@ inline bool same_bits(std::span<const float> a, std::span<const float> b) {
     constexpr auto bits = [](float v) { return std::bit_cast<std::uint32_t>(v); };
     return std::ranges::equal(a, b, {}, bits, bits);
 }
+
+// The vec_dot path runs ggml's AVX2 vec_dots while this object lives (the reference of
+// the own kernels' bit-identity tests). Not thread-safe; no matmul_rows may run meanwhile.
+class ScopedGgmlVecDots {
+public:
+    ScopedGgmlVecDots() { ttiom::host::detail::force_ggml_vec_dots(true); }
+    ~ScopedGgmlVecDots() { ttiom::host::detail::force_ggml_vec_dots(false); }
+    ScopedGgmlVecDots(const ScopedGgmlVecDots&) = delete;
+    ScopedGgmlVecDots& operator=(const ScopedGgmlVecDots&) = delete;
+};
 
 }  // namespace ttiom::test::host

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The Host Variant kernels (ttiom::host), part of libttiom: the copied ggml code in
-# ggml/ and ttiom's thread pool and Cold Expert FFN.
+# ggml/, ttiom's AVX-512 rows (iq_avx512.cpp) and ttiom's thread pool and Cold Expert FFN.
 target_sources(libttiom
     PRIVATE
         cold_expert_ffn.cpp
@@ -9,6 +9,8 @@ target_sources(libttiom
         cpu_features.hpp
         kernels.cpp
         expert_weights.hpp
+        iq_avx512.cpp
+        iq_avx512.hpp
         kernels.hpp
         thread_pool.cpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/host/cold_expert_ffn.hpp
@@ -37,4 +39,11 @@ set(ttiom_host_kernel_sources
 set_source_files_properties(${ttiom_host_kernel_sources}
     TARGET_DIRECTORY libttiom
     PROPERTIES COMPILE_OPTIONS "${ttiom_host_isa}"
+)
+
+# ttiom's own rows also use AVX512_VPOPCNTDQ (cpu_features.cpp checks it); the copied ggml
+# code keeps the flags above.
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/iq_avx512.cpp
+    TARGET_DIRECTORY libttiom
+    PROPERTIES COMPILE_OPTIONS "${ttiom_host_isa};-mavx512vpopcntdq"
 )

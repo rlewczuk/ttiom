@@ -9,6 +9,7 @@
 #include <cstdlib>
 
 #include "host/ggml/iq_vec_dot.h"
+#include "host/iq_avx512.hpp"
 #include "host/ggml/tiled.h"
 
 namespace ttiom::host::detail {
@@ -17,6 +18,8 @@ static_assert(type_iq2_xxs == TILED_TYPE_IQ2_XXS && type_iq2_xs == TILED_TYPE_IQ
 static_assert(type_iq2_s == TILED_TYPE_IQ2_S && type_iq3_xxs == TILED_TYPE_IQ3_XXS);
 
 namespace {
+
+bool ggml_vec_dots_forced = false;
 
 [[noreturn]] void unknown_type(int type) {
     std::fprintf(stderr, "ttiom::host::detail::matmul_rows: unsupported ggml type %d\n", type);
@@ -53,11 +56,19 @@ void matmul_vec_dot(const MatmulRows& m, VecDot dot) {
 
 std::size_t matmul_workspace_bytes() { return tiled_ws_size(); }
 
+void force_ggml_vec_dots(bool on) { ggml_vec_dots_forced = on; }
+
 void matmul_rows(const MatmulRows& m) {
     if (m.n_rows <= 0 || m.c1 <= m.c0) {
         return;
     }
     if (!m.tiled) {
+        if (!ggml_vec_dots_forced) {
+            if (!iq512_rows(m)) {
+                unknown_type(m.type);
+            }
+            return;
+        }
         const VecDot dot = vec_dot_of(m.type);
         if (dot == nullptr) {
             unknown_type(m.type);

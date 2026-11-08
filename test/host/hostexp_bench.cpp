@@ -3,13 +3,20 @@
 // hostexp_bench: ColdExpertFfn::run() on the ISTA weights of layers 0, 17, 23 and 25,
 // for decode (1 row, 6 experts) and batches of R rows per expert over 64 experts.
 // Prints a Markdown table: ms per run(), rows/s and GB/s of expert weights read
-// (the 3 slices of each distinct picked expert). Built, not registered in ctest; run
-// it under `scripts/device-run --device --ram` (timing-sensitive).
+// (the 3 slices of each distinct picked expert), per core set and kernel set, and
+// optionally the DRAM read ceiling of the same core set. Built, not registered in
+// ctest; run it under `scripts/device-run --device --ram` (timing-sensitive). How to
+// run and read it: docs/PERF.md § Host kernels.
 //
-//   hostexp_bench [--cpus LIST]... [--seconds S]
+//   hostexp_bench [--cpus LIST]... [--seconds S] [--kernels ggml|own|both] [--stream]
 //
 // Without --cpus: the core sets 0-15 (16 threads) and 2-15 (ARCH § 2's default).
+// --kernels: the vec_dot path's kernels (experts with < 8 rows): ggml's AVX2 vec_dots,
+// ttiom's AVX-512 rows, or both in turn per case (default). --stream: each worker reads
+// its share of a 2 GiB buffer with 512-bit loads, best of 5, printed as GB/s.
 // TTIOM_ISTA_DIR names the shards.
+
+#include <immintrin.h>
 
 #include <algorithm>
 #include <chrono>
@@ -18,9 +25,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <string>
 #include <vector>
 
+#include "host/kernels.hpp"
 #include "synthetic.hpp"
 #include "ttiom/host/cold_expert_ffn.hpp"
 #include "ttiom/loader/ista.hpp"
@@ -69,20 +78,103 @@ std::uint64_t layer_bytes(const ttiom::IstaGguf& g, int layer) {
     return b;
 }
 
+// The 1-minute load and /proc/pressure/io's full avg60.
+std::string machine_load() {
+    std::ifstream loadavg("/proc/loadavg");
+    std::string load = "?";
+    loadavg >> load;
+    std::ifstream pressure("/proc/pressure/io");
+    std::string line;
+    std::string io = "?";
+    while (std::getline(pressure, line)) {
+        if (line.rfind("full ", 0) == 0) {
+            const auto at = line.find("avg60=");
+            if (at != std::string::npos) {
+                io = line.substr(at + 6, line.find(' ', at) - at - 6);
+            }
+        }
+    }
+    return "load " + load + ", io full avg60 " + io;
+}
+
+__attribute__((target("avx512f"))) std::uint64_t read_512(const std::byte* p, std::size_t bytes) {
+    __m512i a0 = _mm512_setzero_si512();
+    __m512i a1 = _mm512_setzero_si512();
+    __m512i a2 = _mm512_setzero_si512();
+    __m512i a3 = _mm512_setzero_si512();
+    for (std::size_t i = 0; i + 256 <= bytes; i += 256) {
+        a0 = _mm512_xor_si512(a0, _mm512_load_si512(p + i));
+        a1 = _mm512_xor_si512(a1, _mm512_load_si512(p + i + 64));
+        a2 = _mm512_xor_si512(a2, _mm512_load_si512(p + i + 128));
+        a3 = _mm512_xor_si512(a3, _mm512_load_si512(p + i + 192));
+    }
+    const __m512i a = _mm512_xor_si512(_mm512_xor_si512(a0, a1), _mm512_xor_si512(a2, a3));
+    return static_cast<std::uint64_t>(_mm512_reduce_add_epi64(a));
+}
+
+// The DRAM read ceiling of the pool's cores: a 2 GiB buffer (8x this CPU's 64 MiB L3),
+// each worker's task reading one contiguous share, best of 5. (2 MiB chunks over the
+// pool gave the same 44.5 GB/s on CPUs 2-15.)
+double stream_gbps(ThreadPool& pool) {
+    constexpr std::size_t bytes = std::size_t{2} << 30;
+    const auto n = static_cast<std::size_t>(pool.size());
+    const std::size_t share = bytes / n / 256 * 256;
+    auto* buf = static_cast<std::byte*>(std::aligned_alloc(64, bytes));
+    if (buf == nullptr) {
+        std::fprintf(stderr, "hostexp_bench: no memory for the stream buffer\n");
+        std::exit(1);
+    }
+    pool.run(n, [&](std::size_t task, int) { std::memset(buf + task * share, 1, share); });
+    std::vector<std::uint64_t> sink(n);
+    double best = 0;
+    for (int pass = 0; pass < 5; ++pass) {
+        const auto start = std::chrono::steady_clock::now();
+        pool.run(n, [&](std::size_t task, int worker) {
+            sink[static_cast<std::size_t>(worker)] += read_512(buf + task * share, share);
+        });
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        best = std::max(best, static_cast<double>(share * n) / s / 1e9);
+    }
+    std::uint64_t total = 0;
+    for (const auto v : sink) {
+        total += v;
+    }
+    std::free(buf);
+    return total == 42 ? best + 1e-12 : best;  // total is used, so the loads are kept
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     std::vector<std::string> core_sets;
     double seconds = 2.0;
+    std::string kernels = "both";
+    bool stream = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpus") == 0 && i + 1 < argc) {
             core_sets.emplace_back(argv[++i]);
         } else if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             seconds = std::atof(argv[++i]);
+        } else if (std::strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) {
+            kernels = argv[++i];
+        } else if (std::strcmp(argv[i], "--stream") == 0) {
+            stream = true;
         } else {
-            std::fprintf(stderr, "usage: hostexp_bench [--cpus LIST]... [--seconds S]\n");
-            return 64;
+            kernels = "";
+            break;
         }
+    }
+    if (kernels != "ggml" && kernels != "own" && kernels != "both") {
+        std::fprintf(
+            stderr, "usage: hostexp_bench [--cpus LIST]... [--seconds S] [--kernels ggml|own|both] [--stream]\n");
+        return 64;
+    }
+    std::vector<bool> forced_ggml;  // per kernel set
+    if (kernels != "own") {
+        forced_ggml.push_back(true);
+    }
+    if (kernels != "ggml") {
+        forced_ggml.push_back(false);
     }
     if (core_sets.empty()) {
         core_sets = {"0-15", "2-15"};
@@ -95,7 +187,7 @@ int main(int argc, char** argv) {
     const ttiom::IstaGguf gguf(dir, ttiom::MapMode::map);
 
     std::vector<Case> cases{decode_case()};
-    for (const int r : {1, 4, 8, 16, 64, 256}) {
+    for (const int r : {1, 2, 3, 4, 5, 6, 7, 8, 16, 64, 256}) {
         cases.push_back(batch_case(r));
     }
     int max_rows = 1;
@@ -109,39 +201,62 @@ int main(int argc, char** argv) {
     }
     std::vector<float> y(x.size());
 
-    std::printf("| core set | threads | case | rows | ms per run() | rows/s | GB/s |\n");
-    std::printf("|---|---|---|---|---|---|---|\n");
+    std::printf("start: %s\n\n", machine_load().c_str());
+    std::printf("| core set | threads | kernels | case | rows | ms per run() | rows/s | GB/s |\n");
+    std::printf("|---|---|---|---|---|---|---|---|\n");
+    std::vector<std::string> ceilings;
     for (const auto& set : core_sets) {
         ThreadPool pool(ThreadPoolOptions{ttiom::host::parse_cpu_list(set)});
         ColdExpertFfn ffn(gguf, pool, max_rows);
         for (const auto& c : cases) {
-            // warm-up: fault the slices in, one pass per layer
-            for (const int l : layers) {
-                ffn.run(l, x, c.n_rows, c.picks, y);
-            }
-            int runs = 0;
-            std::uint64_t bytes = 0;
-            const auto start = std::chrono::steady_clock::now();
-            double elapsed = 0;
-            do {
+            for (const bool ggml : forced_ggml) {
+                ttiom::host::detail::force_ggml_vec_dots(ggml);  // between runs: no matmul_rows runs
+                // warm-up: fault the slices in, one pass per layer
                 for (const int l : layers) {
                     ffn.run(l, x, c.n_rows, c.picks, y);
-                    bytes += layer_bytes(gguf, l) * static_cast<std::uint64_t>(c.experts);
-                    ++runs;
                 }
-                elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-            } while (elapsed < seconds);
-            std::printf(
-                "| %s | %d | %s | %d | %.3f | %.0f | %.1f |\n",
+                int runs = 0;
+                std::uint64_t bytes = 0;
+                const auto start = std::chrono::steady_clock::now();
+                double elapsed = 0;
+                do {
+                    for (const int l : layers) {
+                        ffn.run(l, x, c.n_rows, c.picks, y);
+                        bytes += layer_bytes(gguf, l) * static_cast<std::uint64_t>(c.experts);
+                        ++runs;
+                    }
+                    elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+                } while (elapsed < seconds);
+                std::printf(
+                    "| %s | %d | %s | %s | %d | %.3f | %.0f | %.1f |\n",
+                    set.c_str(),
+                    pool.size(),
+                    ggml ? "ggml" : "own",
+                    c.name.c_str(),
+                    c.n_rows,
+                    1e3 * elapsed / runs,
+                    c.n_rows * runs / elapsed,
+                    static_cast<double>(bytes) / elapsed / 1e9);
+                std::fflush(stdout);
+            }
+        }
+        ttiom::host::detail::force_ggml_vec_dots(false);
+        if (stream) {
+            char line[128];
+            std::snprintf(
+                line,
+                sizeof line,
+                "stream ceiling %s (%d threads): %.1f GB/s",
                 set.c_str(),
                 pool.size(),
-                c.name.c_str(),
-                c.n_rows,
-                1e3 * elapsed / runs,
-                c.n_rows * runs / elapsed,
-                static_cast<double>(bytes) / elapsed / 1e9);
-            std::fflush(stdout);
+                stream_gbps(pool));
+            ceilings.emplace_back(line);
         }
     }
+    std::printf("\n");
+    for (const auto& line : ceilings) {
+        std::printf("%s\n", line.c_str());
+    }
+    std::printf("end: %s\n", machine_load().c_str());
     return 0;
 }

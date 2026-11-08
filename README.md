@@ -169,7 +169,7 @@ scripts/device-run --device --ram -- build/ttiom --model-dir "$TTIOM_MODEL_DIR" 
   ```
 - Reproducible Mode, `--set reproducible=true`: greedy sampling with seed 0, the shipped Usage Profile only, a blocking initial load and a frozen placement, so the same request gives the same tokens.
 - All Routed Experts on the CPU, `--set cache.budget_mib=0`: no Expert Cache slots on the card.
-- Locked Host Variants: `memory.lock_host_variants` (on by default) mlocks the ~148 GB of Host Variants, so `RLIMIT_MEMLOCK` must cover that (`ulimit -l`; to raise it to 160 GiB see `docs/SETUP.md` § Locked-memory limit). Below it the engine gives the warning `memory_lock_failed` and runs unlocked (this machine's limit is 23.3 GiB).
+- Locked Host Variants: `memory.lock_host_variants` (on by default) mlocks the ~148 GB of Host Variants, so `RLIMIT_MEMLOCK` must cover that (`ulimit -l`; to raise it to 160 GiB see `docs/SETUP.md` § Locked-memory limit). Below it the engine gives the warning `memory_lock_failed` and runs unlocked.
 
 ## Quality and speed runs
 
@@ -183,7 +183,7 @@ uv run --project python ttiom-eval repro --timeout 1350     # ≈ 6.5 min: two e
 uv run --project python ttiom-eval speed --timeout 1350     # ≈ 4 min
 ```
 
-- The times are device time, measured on this machine at a 1-minute load of 4–13 (`002-ENGINE/EVAL/RUNS`), each engine with ≈ 30 s of startup. Each engine run is its own `scripts/device-run --device --ram` job, which the tool starts; nothing runs on the device bare. `quality` runs two engines (`default`, and `cpu-repro`: Reproducible Mode with all Routed Experts on the CPU), `repro` two (two requests in the first, one in a fresh second), `speed` one per run.
+- The times are device time, measured on this machine at a 1-minute load of 4–13, each engine with ≈ 30 s of startup. Each engine run is its own `scripts/device-run --device --ram` job, which the tool starts; nothing runs on the device bare. `quality` runs two engines (`default`, and `cpu-repro`: Reproducible Mode with all Routed Experts on the CPU), `repro` two (two requests in the first, one in a fresh second), `speed` one per run.
 - Main options: `--out DIR` (the report directory), `--set K=V` (an engine key for every run, repeatable; recorded as `overrides`), `--runs N` (`speed` only: N fresh engines, the results their median), `--timeout S` (per engine job, device-run's limit; lock waits of up to 2 × 600 s come on top). The rest: `ttiom-eval <command> --help`.
 - Exit 0 means the tool completed, whatever the numbers; 1 a tool or engine failure; 2 a usage error.
 

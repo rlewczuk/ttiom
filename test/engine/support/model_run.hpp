@@ -94,7 +94,7 @@ struct RunHooks {
     std::function<void(Subprocess&)> after_finals;
 };
 
-// The warnings a model run may give: this machine's RLIMIT_MEMLOCK (23.3 GiB) and CACHE's two.
+// The warnings a model run may give: memory_lock_failed (RLIMIT_MEMLOCK under ~148 GB) and CACHE's two.
 inline bool allowed_warning(std::string_view code) {
     return code == "memory_lock_failed" || code == "promotion_failed" || code == "io_cpus_ignored";
 }

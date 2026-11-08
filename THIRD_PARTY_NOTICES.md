@@ -435,3 +435,18 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
+
+## Pride and Prejudice
+
+https://www.gutenberg.org/ebooks/1342 (text file:
+https://www.gutenberg.org/cache/epub/1342/pg1342.txt)
+
+- `test/data/engine/passage.txt` is Chapter 1 of Jane Austen, *Pride and
+  Prejudice* (1813), as in Project Gutenberg eBook #1342, downloaded on
+  2026-11-08. It is 1,063 tokens by ISTA shard 1's tokenizer (BOS not counted).
+  Changes: Chapter 1 only (the whole chapter, every paragraph), without the
+  eBook's header, footer, chapter heading and illustration captions; each
+  paragraph unwrapped to one line, paragraphs separated by one blank line, LF
+  line ends; the underscores marking italics removed.
+
+The work is in the public domain.

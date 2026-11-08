@@ -321,6 +321,49 @@ TEST_SUITE("requests") {
         CHECK(of(out, "final")[0].at("completion_tokens") == count_tokens(out));
     }
 
+    TEST_CASE("cancel: in an 8,192-token prefill of 256-token chunks it ends within 2 chunks; the next runs") {
+        // engine_cancel's default check (002-ENGINE/ENGINE/MODEL): 50 ms per chunk, the cancel 125 ms in.
+        EngineHarness h({"prefill.chunk_tokens=256", "fake.step_ms=50", "fake.eos_after=-1"});
+        Ids prompt(8192);
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<std::int32_t>(3 + i % 256);
+        }
+        json a = gen("a", {{"temperature", 0}, {"max_tokens", 1000}});
+        a["tokens"] = prompt;
+        h.start();
+        const auto sent = std::chrono::steady_clock::now();
+        h.send(a);
+        std::this_thread::sleep_until(sent + std::chrono::milliseconds(125));
+        const auto cancelled = std::chrono::steady_clock::now();
+        h.send(cancel("a"));
+        REQUIRE(h.out().wait_for([](const Lines& l) { return has_final(l, "a"); }));
+        const double ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cancelled).count();
+        MESSAGE("final 'a' ", ms, " ms after the cancel");
+        CHECK(ms <= 100.0 * TTIOM_TEST_TIMEOUT_FACTOR);  // 2 chunks; scaled for sanitizer builds
+        h.send(gen("b", {{"text", "x"}, {"max_tokens", 1}}));
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines();
+        const Lines fa = of(out, "final", "a");
+        REQUIRE(fa.size() == 1);
+        CHECK(fa[0].at("finish_reason") == "cancel");
+        CHECK(fa[0].at("completion_tokens") == 0);
+        CHECK(of(out, "token", "a").empty());
+        const Lines fb = of(out, "final", "b");
+        REQUIRE(fb.size() == 1);
+        CHECK(fb[0].at("finish_reason") == "length");
+        CHECK(fb[0].at("completion_tokens") == 1);
+        CHECK(of(out, "token", "b").size() == 1);
+        // The cancel was seen inside the prefill, not after it.
+        const auto prefills = h.fake().record().prefills;
+        REQUIRE(prefills.size() == 2);
+        CHECK(prefills[0].tokens == 8192);
+        CHECK_FALSE(prefills[0].completed);
+        CHECK(prefills[0].chunks <= 5);
+        CHECK(prefills[1].completed);
+    }
+
     TEST_CASE("cancel: an unknown id gives unknown_cancel and changes nothing") {
         EngineHarness h;
         const Lines out = serve(h, {cancel("nobody"), gen("a", {{"text", "x"}, {"max_tokens", 2}})});

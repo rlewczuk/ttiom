@@ -28,8 +28,13 @@ build-backend = "uv_build"
 [tool.ruff]
 line-length = 120
 target-version = "py312"
-# Strata's compare, vendored verbatim as the test oracle of ttiom.quality: neither reformatted nor linted
-extend-exclude = ["tests/oracle/strata_quant_quality.py"]
+# Vendored verbatim (Strata's compare, the test oracle of ttiom.quality; DeepSeek's encoding and its test): neither
+# reformatted nor linted
+extend-exclude = [
+    "tests/oracle/strata_quant_quality.py",
+    "src/ttiom/client/encoding.py",
+    "tests/client/encoding/test_encoding.py",
+]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP"]

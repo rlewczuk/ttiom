@@ -48,9 +48,11 @@ contains the applicable Apache 2.0 text.
 
 https://huggingface.co/deepseek-ai
 
-DeepSeek-V4.1-Flash-1017's `inference/` code ships with the checkpoint and has
-no git commit, so each file is named by its sha256. ttiom ports these files to
-plain CPU torch; the parts copied unchanged are named below.
+DeepSeek-V4.1-Flash-1017's `inference/` and `encoding/` code ships with the
+checkpoint (Hugging Face `deepseek-ai/DeepSeek-V4.1-Flash-1017`) and has no git
+commit, so each file is named by its sha256. ttiom ports the `inference/` files
+to plain CPU torch, naming the parts copied unchanged, and copies the
+`encoding/` files, as listed below.
 
 - `inference/kernel.py` (sha256
   `1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455`) →
@@ -86,6 +88,30 @@ plain CPU torch; the parts copied unchanged are named below.
   `cf2b801d0738c88abb691bf4a096000c0e0737faab8a54a4ba5243c5513a3711`,
   `94433b68370dcc69fa61efc5011b5d0e28685e4716fee1ee77fbbfc0c9935b54`,
   `4d673091746553d1cb2e40a3fc01dc09a7c53c40627096a3e49c97a269a81f64`.
+  The same five files, with `encoding/tests/test_input_1.json` …
+  `test_input_5.json` (sha256, in order:
+  `6a5a86694e47169c8f0c9243a7e24cc5db05447be0d3d3a9891034e913c518de`,
+  `fd985cda88e8640b8e2404d8e659f7006cad204eb41f73c9e6662b1f218c01aa`,
+  `4207613f15c79b95ad92074bdb8b2b81c5ce9cfdf15b7a67f58ded6bb3ec4fa5`,
+  `4c3890a7bc042ec6396d98d024a39a73cdcffbe1d0253e852da0c35e65296f3e`,
+  `88289b0aac8d650aa55c4ffeb392818fff3a0ac83c2293ddfd90546804d5e5c4`), are
+  also copied unchanged → `python/tests/client/encoding/`, as the fixtures of
+  the copied `test_encoding.py`.
+- `encoding/encoding.py` (sha256
+  `13231c592e958fb39e2af6001dae69d90e7a36b265702b9b390236fb387599e2`) →
+  `python/src/ttiom/client/encoding.py`: unchanged, with a header added.
+- `encoding/test_encoding.py` (sha256
+  `288b79c9ea7d018ae03b0dd3e54a8220cc3a2df1ff97f59907e75ed8112765d6`) →
+  `python/tests/client/encoding/test_encoding.py`: a header added, its two
+  imports of `encoding` changed to `ttiom.client.encoding`, and its two path
+  constants changed to the copy's own directory (`ENCODING_FIXTURES_DIR`) and
+  its `examples/` subdirectory (`INFERENCE_EXAMPLES_DIR`); nothing else.
+- `inference/examples/example.txt` (sha256
+  `8456a2f1d5a15b7aa1f697567e34f79af0522fb694df7ac789dae9853fff165d`) and
+  `inference/examples/example_harmony.json` (sha256
+  `44ae84a3cbd360b1b8d303ed4006756afb77e5d014c4abb7c61ff9b9a094f6ea`) →
+  `python/tests/client/encoding/examples/`: unchanged, read by the copied
+  `test_encoding.py`.
 
 The checkpoint's `LICENSE`:
 

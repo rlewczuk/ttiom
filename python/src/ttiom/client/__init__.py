@@ -182,6 +182,8 @@ class Engine:
             Path(log_dir).mkdir(parents=True, exist_ok=True)
             self._log = open(Path(log_dir) / "engine.stderr.jsonl", "a", encoding="utf-8")  # noqa: SIM115
         try:
+            # Its own process group: a terminal's Ctrl-C goes only to the client, which cancels or closes; the engine
+            # would take SIGINT as shutdown (docs/engine.md).
             self._proc = subprocess.Popen(
                 self.cmd,
                 stdin=subprocess.PIPE,
@@ -189,6 +191,7 @@ class Engine:
                 stderr=subprocess.PIPE,
                 encoding="utf-8",
                 errors="replace",
+                process_group=0,
             )
         except BaseException:
             if self._log is not None:

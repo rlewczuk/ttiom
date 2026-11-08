@@ -2,6 +2,7 @@
 """Startup events, the stderr log and close, against the stub engine and build/ttiom --fake-backend."""
 
 import json
+import os
 
 from ttiom.client import Engine
 
@@ -16,6 +17,15 @@ def test_cache_loaded_before_ready_stub(stub_engine):
         assert engine.close(timeout=T) == 0
     assert {"type": "client_unparsed", "text": "not json"} in engine.events
     assert engine.events[0]["type"] == "config"
+
+
+def test_engine_runs_in_its_own_process_group_stub(stub_engine):
+    # A terminal's Ctrl-C (SIGINT to the foreground group) must reach only the client; the engine takes SIGINT as
+    # shutdown (docs/engine.md).
+    with Engine(engine=stub_engine, fake=True) as engine:
+        engine.wait_ready(timeout=T)
+        assert os.getpgid(engine.pid) == engine.pid != os.getpgrp()
+        assert engine.close(timeout=T) == 0
 
 
 def test_ready_and_cache_loaded_reproducible(engine_bin):

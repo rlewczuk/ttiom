@@ -1,7 +1,87 @@
 # SPDX-License-Identifier: Apache-2.0
+"""Evaluation runs of the engine: quality against the Teacher."""
+
+import argparse
+import dataclasses
 import sys
+from collections.abc import Callable
+from pathlib import Path
+
+from ttiom import paths
+from ttiom.client import EngineError, RequestError
+from ttiom.eval import quality
+from ttiom.eval.runs import RunError
 
 
-def main() -> int:
-    print("ttiom-eval: not implemented yet", file=sys.stderr)
-    return 1
+@dataclasses.dataclass(frozen=True)
+class Command:
+    help: str
+    add_arguments: Callable[[argparse.ArgumentParser], None]
+    run: Callable[[argparse.Namespace], int]  # the exit code
+    timeout_s: int  # --timeout's default
+
+
+def _seconds(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be >= 1, not {value}")
+    return value
+
+
+def _key_value(text: str) -> str:
+    if "=" not in text:
+        raise argparse.ArgumentTypeError(f"{text!r} is not K=V")
+    return text
+
+
+def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int) -> None:
+    """The options of every subcommand (Epic spec § ttiom-eval)."""
+    parser.add_argument("--model-dir", metavar="DIR", type=Path, help="default: $TTIOM_MODEL_DIR")
+    parser.add_argument("--engine", metavar="FILE", type=Path, help="default: build/ttiom")
+    parser.add_argument("--out", metavar="DIR", type=Path, help=f"default: $TTIOM_DATA_DIR/eval/<started>-{kind}")
+    parser.add_argument("--config", metavar="FILE", type=Path, help="the engine's --config")
+    parser.add_argument(
+        "--set",
+        metavar="K=V",
+        type=_key_value,
+        action="append",
+        default=[],
+        help="an engine key for every run, before the configuration's own (repeatable)",
+    )
+    parser.add_argument(
+        "--timeout", metavar="S", type=_seconds, default=timeout_s, help=f"per engine run (default {timeout_s})"
+    )
+    parser.add_argument("--fake", action="store_true", help="the fake backend, without device-run (tests)")
+
+
+COMMANDS: dict[str, Command] = {
+    "quality": Command(
+        "score the Teacher's segments in two configurations and compare them with the Teacher",
+        quality.add_arguments,
+        quality.run,
+        14400,
+    ),
+}
+
+
+def parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="ttiom-eval", description=__doc__.splitlines()[0])
+    sub = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
+    for name, command in COMMANDS.items():
+        s = sub.add_parser(name, help=command.help, description=command.help)
+        command.add_arguments(s)
+        add_common(s, name, command.timeout_s)
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Exit codes: 0 the tool completed (whatever the numbers), 1 a tool or engine failure, 2 a usage error."""
+    try:
+        args = parser().parse_args(argv)
+    except SystemExit as e:
+        return e.code if isinstance(e.code, int) else 2
+    try:
+        return COMMANDS[args.command].run(args)
+    except (EngineError, RequestError, RunError, ValueError, OSError, paths.PathNotSet) as e:  # OSError: TimeoutError
+        print(f"ttiom-eval: error: {e}", file=sys.stderr)
+        return 1

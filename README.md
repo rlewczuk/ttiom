@@ -169,7 +169,7 @@ scripts/device-run --device --ram -- build/ttiom --model-dir "$TTIOM_MODEL_DIR" 
   ```
 - Reproducible Mode, `--set reproducible=true`: greedy sampling with seed 0, the shipped Usage Profile only, a blocking initial load and a frozen placement, so the same request gives the same tokens.
 - All Routed Experts on the CPU, `--set cache.budget_mib=0`: no Expert Cache slots on the card.
-- Locked Host Variants: `memory.lock_host_variants` (on by default) mlocks the ~148 GB of Host Variants, so `RLIMIT_MEMLOCK` must cover that (`ulimit -l`, `memlock` in `/etc/security/limits.conf`). Below it the engine gives the warning `memory_lock_failed` and runs unlocked (this machine's limit is 23.3 GiB).
+- Locked Host Variants: `memory.lock_host_variants` (on by default) mlocks the ~148 GB of Host Variants, so `RLIMIT_MEMLOCK` must cover that (`ulimit -l`; to raise it to 160 GiB see `docs/SETUP.md` § Locked-memory limit). Below it the engine gives the warning `memory_lock_failed` and runs unlocked (this machine's limit is 23.3 GiB).
 
 ## Tests
 

@@ -154,7 +154,7 @@ One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are gi
 |---|---|---|---|
 | `static` | ~1.5 min | cppcheck and clang-tidy findings (bug-prone patterns, performance, the clang static analyzer) | any C++ change |
 | `asan` | ~1 min | out-of-bounds and use-after-free accesses, leaks, undefined behaviour in our code | memory ownership, buffers, indexing |
-| `tsan` | ~1 min | data races in our code | threads, atomics, the thread pool |
+| `tsan` | ~20 min (plus the TSan build when cold) | data races in our code | threads, atomics, the thread pool |
 | `memcheck` | ~30 min | uninitialised reads and leaks, without recompiling with sanitizers | memory ownership, when ASan is not enough |
 | `watcher` | ~1 min | device faults: bad NoC transactions, circular-buffer overflows, kernel asserts | device kernels and ops |
 | `clang` | ~1 min | warnings from a second compiler (clang-20, `-Wall -Wextra -Werror`) | any C++ change |
@@ -164,7 +164,7 @@ One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are gi
 
 - **`static`:** `file:line: error: … [check-name]`. Fix the code; if the check is wrong for that line, silence it there with `// NOLINT(check-name)` and the reason.
 - **`asan`:** the report names the error kind, the access stack, and the allocation and free stacks; fix at the first frame in our code. UBSan errors stop the test (`-fno-sanitize-recover=all`).
-- **`tsan`:** `WARNING: ThreadSanitizer: data race` with both stacks. tt-metal's internals are suppressed, so a report that names our code is real.
+- **`tsan`:** `WARNING: ThreadSanitizer: data race` with both stacks. tt-metal's internals are suppressed, so a report that names our code is real. The build is configured with `TTIOM_TEST_TIMEOUT_FACTOR=3`, since TSan runs the tests ≈ 2.7× slower; only the hang limits scale, the tests run in full.
 - **`memcheck`:** ctest runs the tests (all but `model` and `long`) with `TTIOM_TEST_WRAPPER` set to the valgrind command, in a build configured with `TTIOM_TEST_TIMEOUT_FACTOR=20`. The test guard puts the wrapper before this project's test executables only, so pytest runs without it. Each process writes `build-fullcheck/memcheck/valgrind.<pid>.log`; the step's log lists each one's `Command:` and `ERROR SUMMARY:` lines, and then the logs with errors. For uninitialised values, look at "Uninitialised value was created by".
 - **`watcher`:** search the log for `Watcher detected`; `docs/DEBUGGING.md` § Watcher explains the dumps.
 - **`clang`:** compiler errors and warnings in the log, as usual.

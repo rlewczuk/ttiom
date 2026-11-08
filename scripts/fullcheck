@@ -20,7 +20,7 @@ all_steps=(static asan tsan memcheck watcher clang full)
 declare -A about=(
     [static]="cppcheck + clang-tidy-20 on src, app, test (~1.5 min)"
     [asan]="ASan + UBSan build, tests except model and long (~1 min)"
-    [tsan]="TSan build, tests except model and long (~1 min)"
+    [tsan]="TSan build, tests except model and long (~20 min; a cold TSan build adds its compile time)"
     [memcheck]="valgrind memcheck on the test executables except model and long (~30 min)"
     [watcher]="tests except model and long with the tt-metal watcher on (~1 min)"
     [clang]="clang-20 build with -Wall -Wextra, tests except model and long (~1 min)"
@@ -91,8 +91,16 @@ step_asan() {
 
 step_tsan() {
     local log=$1 b=$out/tsan
+    # TSan runs the tests ~2.7x slower (dense_blocks 197 s against 72 s, 2026-11-07), so their
+    # TIMEOUTs are scaled by 3. The tests run in full: race coverage is unchanged. Only two
+    # test files depend on the factor, so a directory without it is reconfigured in place.
+    if [ -f "$b/CMakeCache.txt" ] && ! grep -qx 'TTIOM_TEST_TIMEOUT_FACTOR:STRING=3' "$b/CMakeCache.txt"; then
+        local cmd=(cmake -S "$top" -B "$b" -DTTIOM_TEST_TIMEOUT_FACTOR=3)
+        log_step "$log" reconfigure "${cmd[@]}"
+        "${cmd[@]}" >> "$log" 2>&1 || return 2
+    fi
     configure_build "$b" "$log" "-DCMAKE_CXX_FLAGS=-fsanitize=thread -fno-omit-frame-pointer" \
-        -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread || return 2
+        -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DTTIOM_TEST_TIMEOUT_FACTOR=3 || return 2
     TSAN_OPTIONS="suppressions=$supp/tsan.supp halt_on_error=0" tests "$b" "$log" -LE 'model|long'
 }
 

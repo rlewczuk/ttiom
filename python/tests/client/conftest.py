@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+import sys
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[3]
+ENGINE = ROOT / "build" / "ttiom"
+SKIP_REASON = "build/ttiom not built (cmake --build build)"
+T = 10  # the timeout of every blocking call, seconds
+
+
+def require_engine(path: Path = ENGINE) -> Path:
+    if not Path(path).is_file():
+        pytest.skip(SKIP_REASON)
+    return Path(path)
+
+
+@pytest.fixture(scope="module")
+def engine_bin() -> Path:
+    return require_engine()
+
+
+# Writes config, cache_loaded, then ready (the order of Reproducible Mode, without it) and a non-JSON line to stderr,
+# then answers nothing and exits 0 at EOF.
+STUB = """
+import json, sys
+for event in ({"type": "config", "config": {}}, {"type": "cache_loaded", "ms": 0.0, "experts": 0, "failed": 0},
+              {"type": "ready", "startup_ms": 0.0, "kv_mib": 0.0, "cache_slots": 0, "vocab": 259}):
+    print(json.dumps(event), file=sys.stderr, flush=True)
+print("not json", file=sys.stderr, flush=True)
+sys.stdin.read()
+"""
+
+
+@pytest.fixture
+def stub_engine(tmp_path) -> Path:
+    path = tmp_path / "stub-engine"
+    path.write_text(f"#!{sys.executable}\n{STUB}")
+    path.chmod(0o755)
+    return path

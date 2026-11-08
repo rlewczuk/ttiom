@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Startup events, the stderr log and close, against the stub engine and build/ttiom --fake-backend."""
+
+import json
+
+from ttiom.client import Engine
+
+from .conftest import T
+
+
+def test_cache_loaded_before_ready_stub(stub_engine):
+    with Engine(engine=stub_engine, fake=True) as engine:
+        assert engine.wait_ready(timeout=T)["type"] == "ready"
+        assert engine.wait_cache_loaded(timeout=0)["type"] == "cache_loaded"
+        assert engine.ready_event["type"] == "ready" and engine.cache_loaded_event["type"] == "cache_loaded"
+        assert engine.close(timeout=T) == 0
+    assert {"type": "client_unparsed", "text": "not json"} in engine.events
+    assert engine.events[0]["type"] == "config"
+
+
+def test_ready_and_cache_loaded_reproducible(engine_bin):
+    with Engine(engine=engine_bin, fake=True, sets=[("reproducible", True)]) as engine:
+        engine.wait_ready(timeout=T)
+        engine.wait_cache_loaded(timeout=T)
+        assert engine.config["config"]["reproducible"] is True
+        types = [e["type"] for e in engine.events]
+        assert types.index("cache_loaded") < types.index("ready")
+
+
+def test_log_dir_and_close_twice(engine_bin, tmp_path):
+    log_dir = tmp_path / "logs" / "run"
+    engine = Engine(engine=engine_bin, fake=True, log_dir=log_dir)
+    engine.complete(text="Hi", max_tokens=3, timeout=T)
+    assert engine.close(timeout=T) == 0
+    assert engine.close(timeout=T) == 0
+    lines = (log_dir / "engine.stderr.jsonl").read_text().splitlines()
+    events = [json.loads(line) for line in lines]
+    assert events == engine.events
+    assert events[0]["type"] == "config" and engine.config == events[0]
+    assert [e["type"] for e in events[-1:]] == ["diag"]

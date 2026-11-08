@@ -1,0 +1,105 @@
+# SPDX-License-Identifier: Apache-2.0
+"""generate, complete and score against build/ttiom --fake-backend. One engine serves the module's cases: a fake
+start is ~0.3 s (loading the binary), and these cases leave it usable."""
+
+import json
+import subprocess
+
+import pytest
+
+from ttiom.client import Engine, RequestError
+
+from .conftest import T
+
+PROMPT = {"text": "Hello", "max_tokens": 12, "temperature": 0}
+STOP = "^"  # its first occurrence is mid-text in the fake's greedy answer to PROMPT (fake.salt 0)
+
+
+@pytest.fixture(scope="module")
+def engine(engine_bin):
+    with Engine(engine=engine_bin, fake=True) as engine:
+        yield engine
+        assert engine.close(timeout=T) == 0
+
+
+@pytest.fixture(scope="module")
+def raw(engine_bin):
+    """The engine's own token events for PROMPT, from a run without the client."""
+    line = json.dumps({"type": "generate", "id": "raw", **PROMPT})
+    run = subprocess.run(
+        [engine_bin, "--fake-backend"], input=line + "\n", capture_output=True, text=True, timeout=T, check=True
+    )
+    events = [json.loads(out) for out in run.stdout.splitlines()]
+    return [e for e in events if e["type"] == "token"]
+
+
+def test_complete_matches_raw_token_events(engine, raw):
+    done = engine.complete(**PROMPT, timeout=T)
+    assert done.tokens == [e["token"] for e in raw]
+    assert done.text == "".join(e["text"] for e in raw)
+    assert done.final["finish_reason"] == "length" and done.final["completion_tokens"] == len(raw)
+
+
+def test_complete_cuts_text_before_stop(engine, raw):
+    text = "".join(e["text"] for e in raw)
+    at = text.index(STOP)
+    assert 0 < at < len(text) - 1
+    done = engine.complete(**PROMPT, stop=[STOP], timeout=T)
+    assert done.final["finish_reason"] == "stop" and done.final["stop_text"] == STOP
+    assert done.text == text[:at]
+    # The tokens are kept whole: up to the one whose text completed the stop string.
+    n = next(i for i in range(len(raw)) if STOP in "".join(e["text"] for e in raw[: i + 1])) + 1
+    assert done.tokens == [e["token"] for e in raw[:n]]
+
+
+def test_generate_iterates_tokens_then_final(engine, raw):
+    generation = engine.generate(**PROMPT, timeout=T)
+    tokens = list(generation)
+    assert [(t.token, t.text) for t in tokens] == [(e["token"], e["text"]) for e in raw]
+    assert all(t.ms >= 0 for t in tokens)
+    assert generation.tokens == tokens and generation.final["id"] == generation.id
+    assert list(generation) == []
+
+
+def test_three_requests_get_only_their_own_events(engine):
+    generations = [
+        engine.generate(text=prompt, max_tokens=n, temperature=0, timeout=T)
+        for prompt, n in (("one", 5), ("two two", 9), ("three", 7))
+    ]
+    assert len({g.id for g in generations}) == 3
+    for g, n in zip(reversed(generations), (7, 9, 5), strict=True):  # read in the reverse order of sending
+        tokens = list(g)
+        assert g.final["id"] == g.id
+        assert g.final["completion_tokens"] == len(tokens) == n
+
+
+def test_score(engine):
+    ids = [3 + (i * 7919) % 256 for i in range(1000)]
+    result = engine.score(ids, timeout=T)
+    assert [e["pos"] for e in result.events] == list(range(999))
+    assert all(e["id"] == result.final["id"] for e in result.events)
+    assert [e["target"] for e in result.events] == ids[1:]
+    assert result.final["finish_reason"] == "done" and result.final["positions"] == 999
+
+
+def test_bad_request_raises_and_engine_goes_on(engine):
+    with pytest.raises(RequestError) as caught:
+        engine.complete(text="x", top_p=2, timeout=T)
+    final = caught.value.final
+    assert final["type"] == "final" and final["finish_reason"] == "error" and "top_p" in final["error"]["message"]
+    assert engine.complete(text="x", max_tokens=2, timeout=T).final["finish_reason"] == "length"
+
+
+def test_ids(engine):
+    generation = engine.generate(text="x", max_tokens=2, id="mine", timeout=T)
+    with pytest.raises(ValueError, match="outstanding"):
+        engine.generate(text="y", max_tokens=2, id="mine")
+    list(generation)
+    assert generation.final["id"] == "mine"
+    for bad in ("", "x" * 129):
+        with pytest.raises(ValueError):
+            engine.generate(text="y", id=bad)
+    with pytest.raises(ValueError, match="exactly one"):
+        engine.generate()
+    with pytest.raises(ValueError, match="exactly one"):
+        engine.generate(text="x", tokens=[3])

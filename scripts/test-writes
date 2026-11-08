@@ -31,6 +31,8 @@
 # - tt-metal's cache, flagged "OVER BUDGET" above its budget per run (512 MiB);
 # - tt-metal's logs, flagged "OVER BUDGET" above their budget per run (64 MiB), when there are any;
 # - the kernel compiles' temporaries, with no budget, when there are any;
+# - the entries whose estimates (the lines above, taken out of their "-" line) exceed their
+#   measured bytes, by how much, when there are any: such an entry is shown and counted as 0;
 # - the run total: the entry lines less the generated inputs, tt-metal's cache and logs and the
 #   kernel compiles, plus tmpfs, flagged "OVER BUDGET" above the run budget (768 MiB).
 # Exit 0 either way; 64 on a usage error.
@@ -72,7 +74,11 @@ on_tmpfs { tmpfs += $1; etmpfs[$2] += $1; ctmpfs[$2 "  " $3] += $1 }
 !on_tmpfs { unguarded[$2] += $1 }
 { cases[$2 "  " $3] += $1 }
 END {
-    for (k in guarded) { entry[k] = guarded[k] - out_of[k]; delete unguarded[k] }
+    for (k in guarded) {
+        entry[k] = guarded[k] - out_of[k]
+        if (entry[k] < 0) { over[k] = -entry[k]; entry[k] = 0 }
+        delete unguarded[k]
+    }
     for (k in unguarded) entry[k] = unguarded[k]
     for (k in entry) disk += entry[k]
     for (k in etmpfs) entry[k] += etmpfs[k]
@@ -101,6 +107,10 @@ END {
     if (length(comp)) {
         print "test-writes: kernel compiles\047 temporaries (cold compiles, already in their entries): " mib(compiled) " MiB"
         largest(comp, 1e9)
+    }
+    if (length(over)) {
+        print "test-writes: entries whose estimates (tt-metal\047s cache and logs, kernel compiles, generated inputs) exceed their measured bytes, shown as 0:"
+        largest(over, 1e9)
     }
     total = disk + tmpfs
     flag = total > run_budget ? ": OVER BUDGET" : ""

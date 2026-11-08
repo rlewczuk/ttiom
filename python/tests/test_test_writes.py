@@ -2,6 +2,7 @@
 """scripts/test-writes: the disk-write report that scripts/quickcheck prints from its per-case writes file
 (docs/TESTING_MANUAL.md § Test disk writes)."""
 
+import re
 import subprocess
 from pathlib import Path
 
@@ -215,3 +216,38 @@ def test_tt_metal_logs_over_64_mib_are_flagged_over_budget(tmp_path):
     assert out[-1] == "test-writes: the tests wrote 5.0 MiB (disk 5.0 + tmpfs 0.0; budget 768 MiB)"
     _, out = report(tmp_path, [(70 * MiB, "dev", "-"), (64 * MiB, "dev", "(tt-metal logs)")])
     assert "test-writes: tt-metal's logs (generated/, an estimate): 64.0 MiB (budget 64 MiB per run)" in out
+
+
+def test_an_entry_whose_estimates_exceed_its_measured_bytes_shows_0_and_is_listed_apart(tmp_path):
+    # engine_learned's lines in a back-to-back run, before the listener stopped counting a device child's logs twice:
+    # its "-" line is smaller than its logs and compile lines together. The entry is 0, never negative, and the
+    # overshoot is listed so the estimate that caused it can be found.
+    _, out = report(
+        tmp_path,
+        [
+            (0, "engine_learned", "learned"),
+            (2744320, "engine_learned", "learned (kernel compile)"),
+            (2378014, "engine_learned", "learned (tt-metal logs)"),
+            (2781184, "engine_learned", "-"),
+            (0, "engine_learned", "(tt-metal cache)"),
+            (2378014, "engine_learned", "(tt-metal logs)"),
+            (3 * MiB, "dev", "-"),
+        ],
+    )
+    assert out == [
+        ENTRIES,
+        "      3.0 MiB  dev",
+        "      0.0 MiB  engine_learned",
+        "test-writes: generated inputs written: 0.0 MiB (budget 2048 MiB per cold run)",
+        "test-writes: tt-metal's kernel cache rewritten (an estimate): 0.0 MiB (budget 512 MiB per run)",
+        "      0.0 MiB  engine_learned  (tt-metal cache)",
+        "test-writes: tt-metal's logs (generated/, an estimate): 2.3 MiB (budget 64 MiB per run)",
+        "      2.3 MiB  engine_learned  (tt-metal logs)",
+        "test-writes: kernel compiles' temporaries (cold compiles, already in their entries): 2.6 MiB",
+        "      2.6 MiB  engine_learned  learned (kernel compile)",
+        "test-writes: entries whose estimates (tt-metal's cache and logs, kernel compiles, generated inputs) exceed"
+        " their measured bytes, shown as 0:",
+        "      2.2 MiB  engine_learned",
+        "test-writes: the tests wrote 3.0 MiB (disk 3.0 + tmpfs 0.0; budget 768 MiB)",
+    ]
+    assert not [line for line in out if re.search(r"(?<!\w)-\d", line)]

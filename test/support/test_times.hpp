@@ -13,12 +13,16 @@
 // "<case> (tt-metal cache)": tt-metal writes them when it compiles or relinks, outside the temp
 // directory, and its budget is not the case thresholds'. Child processes that rewrite the
 // same files count once in the sizes but each time in write_bytes, so the case takes the
-// larger of those sizes and its children's own such lines. Such a case also has what the
-// processes it reaped wrote (RUSAGE_CHILDREN), less the compiler outputs among those files
-// (*.o, *.elf, *.log, *.gch) and the lines its child test executables appended, left out of its
-// line when over 64 KiB, and written on a line "<case> (kernel compile)": GCC's temporaries of a cold kernel
-// compile, written and removed in $TMPDIR by the compilers tt-metal spawns and reaps, are
-// once-per-kernel bytes, not the test's own. Where the guard also names tt-metal's logs
+// larger of those sizes and its children's own such lines. Such a case
+// whose cache files include compiler outputs (*.o, *.elf, *.log, *.gch: a cold kernel compile ran)
+// also has what the processes it reaped wrote (RUSAGE_CHILDREN), less those outputs, the lines its
+// child test executables appended and its children's share of the cache and log files (what of
+// them this process's own writes cannot hold: a child device process such as build/ttiom wrote
+// them), left out of its line when over 64 KiB, and written on a line "<case> (kernel compile)":
+// GCC's temporaries of a cold kernel compile, written and removed in $TMPDIR by the compilers
+// tt-metal spawns and reaps, are once-per-kernel bytes, not the test's own (a child device
+// process's own writes go with them). Without compiler outputs no compile ran, and what its
+// children wrote stays on its line. Where the guard also names tt-metal's logs
 // directory (generated/: inspector, watcher) in TTIOM_TEST_TT_METAL_LOGS, such a case has what
 // it wrote there left out of its line too, and written on a line "<case> (tt-metal logs)":
 // tt-metal truncates each of those files at a process's first open and then appends to it, so a
@@ -85,8 +89,14 @@ struct TestTimes : doctest::IReporter {
                 const ChildLines lines = children_lines();
                 rewritten = std::max(walked, lines.tt_metal_cache);
                 logged = std::max(tt_metal_logged(), lines.tt_metal_logs);
-                compiled =
-                    std::max<std::int64_t>(0, children_written() - children_at_start_ - compiler_outputs_ - lines.all);
+                if (compiler_outputs_ > 0) {
+                    const std::int64_t children = children_written() - children_at_start_;
+                    const std::int64_t unowned = std::max<std::int64_t>(
+                        0,
+                        logged + rewritten - compiler_outputs_ - (bytes - children) - lines.tt_metal_logs -
+                            lines.tt_metal_cache);
+                    compiled = std::max<std::int64_t>(0, children - compiler_outputs_ - lines.all - unowned);
+                }
                 // Under a compile's least (a kernel's ~1 MiB): a warm device open's child writes a page (4 KiB).
                 compiled = compiled > (std::int64_t{64} << 10) ? compiled : 0;
             }

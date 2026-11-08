@@ -819,6 +819,30 @@ TEST_CASE("[logs-child] runs the log opener in two child processes, one after th
     }
 }
 
+// Like build/ttiom run by an engine test: a device process that is not a test executable, so it appends no lines. It
+// truncates the programs log and writes 2 MiB into it, and writes 256 KiB of its own under TMPDIR, removed; with
+// compile, it also does what compile() does (a 1 MiB temporary and a 256 KiB k.o in the cache).
+static void device_child(bool compile) {
+    const char* logs = std::getenv("TTIOM_TEST_TT_METAL_LOGS");
+    REQUIRE(logs != nullptr);
+    std::filesystem::create_directories(std::filesystem::path(logs) / "inspector");
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path();
+    std::string script = "dd if=/dev/zero of=\"$0/inspector/programs_log.yaml\" bs=1K count=2048 status=none &&"
+                         " dd if=/dev/zero of=\"$1/own.bin\" bs=1K count=256 status=none && rm \"$1/own.bin\"";
+    if (compile) {
+        script += " && dd if=/dev/zero of=\"$1/cc.s\" bs=1K count=1024 status=none && rm \"$1/cc.s\" &&"
+                  " mkdir -p \"$1/tt-metal-cache/dc/kernels/k/1\" &&"
+                  " dd if=/dev/zero of=\"$1/tt-metal-cache/dc/kernels/k/1/k.o\" bs=1K count=256 status=none";
+    }
+    CHECK(std::system(("sh -c '" + script + "' '" + logs + "' '" + tmp.string() + "'").c_str()) == 0);
+}
+
+TEST_CASE("[device-child] runs a device process that writes tt-metal's logs") { device_child(false); }
+
+TEST_CASE("[device-child-compile] runs a device process that writes tt-metal's logs and compiles a kernel") {
+    device_child(true);
+}
+
 TEST_CASE("[own] writes over 8 MiB in process and runs a compiler child") {
     const std::filesystem::path path = std::filesystem::temp_directory_path() / "own.bin";
     write(path, (8 << 20) + (256 << 10));
@@ -1121,3 +1145,32 @@ def test_a_case_whose_children_rewrite_tt_metals_logs_leaves_out_their_shares_an
     assert len(children) == 4
     assert logged == MiB
     assert 3 * MiB <= own < 3 * MiB + 128 * 1024
+
+
+def test_a_case_whose_device_child_writes_tt_metals_logs_counts_them_once_and_has_no_kernel_compile_line(
+    cxx, disk_tmp_path
+):
+    # An engine test runs build/ttiom, the device process: its logs are in what the case's children wrote, so they
+    # are taken out once (the logs line), and with no compiler output found no compile ran, so the rest is the case's.
+    case = "[device-child] runs a device process that writes tt-metal's logs"
+    [(own, own_case), (logged, logs_case)] = run_writes(cxx, disk_tmp_path, "[device-child] runs*")
+    assert (own_case, logs_case) == (case, f"{case} (tt-metal logs)")
+    assert logged == 2 * MiB
+    assert 256 * 1024 <= own < 256 * 1024 + 64 * 1024
+
+
+def test_a_cold_compile_in_a_device_child_has_a_compile_line_without_the_childs_logs(cxx, disk_tmp_path):
+    # The child's logs and cache files are its children's share (what the case's own process could not have written),
+    # left out of the compile line; the child's own 256 KiB go with the compile's temporaries.
+    case = "[device-child-compile] runs a device process that writes tt-metal's logs and compiles a kernel"
+    lines = run_writes(cxx, disk_tmp_path, "[device-child-compile]*")
+    assert [line for _, line in lines] == [
+        case,
+        f"{case} (kernel compile)",
+        f"{case} (tt-metal cache)",
+        f"{case} (tt-metal logs)",
+    ]
+    (own, _), (compiled, _), (rewritten, _), (logged, _) = lines
+    assert (logged, rewritten) == (2 * MiB, 256 * 1024)
+    assert MiB <= compiled < MiB + 256 * 1024 + 64 * 1024
+    assert own < 64 * 1024

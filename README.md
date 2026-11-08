@@ -198,6 +198,30 @@ Reports go to `$TTIOM_DATA_DIR/eval/<YYYYMMDD-HHMMSS>-<kind>/`:
 
 **Raising the memlock limit (160 GiB).** `host.memlock_ok` is false when an engine gave the warning `memory_lock_failed` and ran with its Host Variants unlocked, which changes its speed. To raise the limit, follow `docs/SETUP.md` § [Locked-memory limit](docs/SETUP.md#locked-memory-limit-memlock).
 
+**The full test set.** Every `host`, `device` and `model` test, the six pytest entries included (`test_golden_real.py` is not: a manual check, `docs/TESTING_MANUAL.md` § Manual checks), in a fresh build with `-DTTIOM_TEST_TAKE_LOCKS=ON` and no outer `scripts/device-run`: each test takes its own locks, so each device or RAM hold is one test. Run it only while nothing else is on the device; a lock busy for 300 s fails its test. From the checkout's root:
+
+```sh
+set -a; . .cswd/machine.env; set +a
+export TMPDIR=$TTIOM_TMP_DIR/$(basename "$PWD") TT_METAL_LOGS_PATH=$PWD/build-full-tests
+mkdir -p "$TMPDIR"; logs=$TTIOM_DATA_DIR/eval/$(date +%Y%m%d-%H%M%S)-tests; mkdir -p "$logs"
+rm -rf build-full-tests && cmake --preset default -B build-full-tests -DTTIOM_TEST_TAKE_LOCKS=ON
+[ -d build ] || cmake --preset default
+if cmake --build build-full-tests --parallel && cmake --build build --parallel; then
+  for l in host device model; do
+    TTIOM_TEST_WRITES=$logs/writes.tsv timeout -k 60 27000 ctest --test-dir build-full-tests -L "^$l\$" \
+      --output-on-failure --no-tests=error --test-output-size-passed 1048576 \
+      --output-junit "$logs/$l.junit.xml" > "$logs/$l.log" 2>&1
+  done
+  scripts/test-writes "$logs/writes.tsv" > "$logs/writes.txt"
+fi
+```
+
+- `build/` is rebuilt too, because the client and eval pytests run `build/ttiom`. If a build fails, no test runs.
+- The logs go to `$TTIOM_DATA_DIR/eval/<YYYYMMDD-HHMMSS>-tests/`: `<label>.log`, `<label>.junit.xml`, `writes.tsv` and its report `writes.txt`.
+- ≈ 1–2 h of device time, ≈ 4.5 h wall: the `model` label took 3.2 h without `pytest_model_ram`, which adds ≈ 75 min on the ram lock alone. Only `engine_128k` holds the device over 22.5 min (a recorded exception, `docs/TESTING_MANUAL.md`).
+- On a pass of all three labels, update the record line in § [Last passing tt-metal commit](#last-passing-tt-metal-commit), and drop the note above it: the installed package's sha expanded with `git -C $TT_METAL_SRC rev-parse`, the run's date, and `<N>`, the distinct passed ctest entries of the three JUnit files (fixture setups run under several labels):
+  `python3 -c 'import sys,xml.etree.ElementTree as E; print(len({t.get("name") for f in sys.argv[1:] for t in E.parse(f).iter("testcase") if t.get("status")=="run" and t.find("failure") is None and t.find("skipped") is None}))' $logs/*.junit.xml`
+
 ## Tests
 
 Every test has exactly one ctest label:
@@ -219,7 +243,7 @@ Plain ctest, after building:
 ctest --test-dir build -L host
 scripts/device-run --device -- ctest --test-dir build -L device
 ctest --test-dir build -L long
-ctest --test-dir build-fullcheck/full   # every test, each under its own locks (configured by scripts/fullcheck full)
+ctest --test-dir build-fullcheck/full   # every test, each under its own locks (configured by scripts/fullcheck full; see § Quality and speed runs, "The full test set")
 ```
 
 The test presets `host`, `device`, `model` and `long` select the same labels, e.g. `ctest --preset host`.
@@ -263,7 +287,9 @@ The fix branch is never squashed, rebased or cherry-picked into `ttiom/main`, an
 
 The commit of the installed `tt-metalium` package that the tests last passed against: the short sha in `dpkg-query -W -f='${Version}' tt-metalium`, expanded with `git -C $TT_METAL_SRC rev-parse`.
 
-Last passing ttiom/main commit: 962a1f71e69d4c9a67947f5932b4158a9bc6c134 (2026-11-01, labels: host, device, 3 tests)
+This record combines the full test set of 2026-11-08 (logs `$TTIOM_DATA_DIR/eval/20261108-145635-tests/`) with a later `ctest -R '^pytest_model(_ram)?$'` at `ebc8ed0` for the `ram` items it had skipped; `test_golden_real.py` is a manual check. Drop this note when a single full run replaces the line.
+
+Last passing ttiom/main commit: 9d0df20ca012eafe420c46e6727b08ba92052bc4 (2026-11-08, labels: host, device, model, 107 tests)
 
 ## License
 

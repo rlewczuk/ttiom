@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Evaluation runs of the engine: quality against the Teacher."""
+"""Evaluation runs of the engine: quality against the Teacher, reproducibility and speed."""
 
 import argparse
 import dataclasses
@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ttiom import paths
 from ttiom.client import EngineError, RequestError
-from ttiom.eval import quality
+from ttiom.eval import quality, repro, speed
 from ttiom.eval.runs import RunError
 
 
@@ -49,7 +49,11 @@ def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int) -> No
         help="an engine key for every run, before the configuration's own (repeatable)",
     )
     parser.add_argument(
-        "--timeout", metavar="S", type=_seconds, default=timeout_s, help=f"per engine run (default {timeout_s})"
+        "--timeout",
+        metavar="S",
+        type=_seconds,
+        default=timeout_s,
+        help=f"per engine job (device-run's limit; lock waits come on top; default {timeout_s})",
     )
     parser.add_argument("--fake", action="store_true", help="the fake backend, without device-run (tests)")
 
@@ -60,6 +64,18 @@ COMMANDS: dict[str, Command] = {
         quality.add_arguments,
         quality.run,
         14400,
+    ),
+    "repro": Command(
+        "serve the speed prompt's first 1,024 ids greedily three times in two engines and compare the tokens",
+        repro.add_arguments,
+        repro.run,
+        3600,
+    ),
+    "speed": Command(
+        "prefill and decode speed on the 8,192-id speed prompt (--make-ids: write its ids file)",
+        speed.add_arguments,
+        speed.run,
+        3600,
     ),
 }
 

@@ -15,6 +15,8 @@ from ttiom.client import Engine, EngineError, build_command
 FAKE_VOCAB = 256  # the fake backend's byte ids, after its 3 special tokens
 # Last on every command line, so that neither --set nor --config turns it off (later --set wins).
 FIXED = ("placement.profile.shipped_only", True)
+# device-run waits up to its --wait (600 s) for each of its two locks before its --timeout starts.
+LOCK_WAIT_S = 2 * 600
 
 
 class RunError(Exception):
@@ -78,6 +80,10 @@ class Session:
             "timeout_s": self.timeout_s,
         }
 
+    def budget_s(self) -> int:
+        """The client-side deadline of one engine run: --timeout, plus device-run's lock waits outside --fake."""
+        return self.timeout_s + (0 if self.fake else LOCK_WAIT_S)
+
     def command(self, keys: Iterable = ()) -> list[str]:
         """The argv of a configuration with these (key, value) pairs."""
         return build_command(**self._options(keys))
@@ -85,8 +91,8 @@ class Session:
     @contextlib.contextmanager
     def engine(self, name: str, keys: Iterable = ()) -> Iterator[Run]:
         """A fresh engine for configuration `name`, logging to out/name, ready and with its cache loaded; closed at
-        the end, where a non-zero exit is an EngineError. One deadline of timeout_s covers the run."""
-        deadline = time.monotonic() + self.timeout_s
+        the end, where a non-zero exit is an EngineError. One deadline of budget_s() covers the run."""
+        deadline = time.monotonic() + self.budget_s()
         engine = Engine(**self._options(keys), log_dir=self.out / name)
         run = Run(name, engine, deadline)
         try:

@@ -46,3 +46,13 @@ def test_usage_errors():
 def test_write_json_leaves_no_tmp(tmp_path):
     report.write_text(tmp_path / "summary.json", json.dumps({"a": 1}))
     assert [p.name for p in tmp_path.iterdir()] == ["summary.json"]
+
+
+def test_repro_and_speed_device_commands(tmp_path):
+    prefix = [str(ROOT / "scripts" / "device-run"), "--device", "--ram", "--timeout", "3600", "--"]
+    for kind, keys in (("speed", ()), ("repro", (("reproducible", True),))):
+        args = cli.parser().parse_args([kind, "--model-dir", "/m/d", "--out", str(tmp_path)])
+        argv = Session(kind, args).command(keys)
+        assert argv[:6] == prefix, kind
+        keys = ["--set", "reproducible=true"] if kind == "repro" else []
+        assert argv[7:] == ["--model-dir", "/m/d", *keys, "--set", "placement.profile.shipped_only=true"], kind

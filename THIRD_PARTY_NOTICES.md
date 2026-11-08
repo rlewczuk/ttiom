@@ -476,3 +476,19 @@ https://www.gutenberg.org/cache/epub/1342/pg1342.txt)
   line ends; the underscores marking italics removed.
 
 The work is in the public domain.
+
+## Three Men in a Boat
+
+https://www.gutenberg.org/ebooks/308 (text file:
+https://www.gutenberg.org/cache/epub/308/pg308.txt)
+
+- The prose of `python/src/ttiom/eval/data/speed-prompt.txt` is Chapters II
+  and XVI of Jerome K. Jerome, *Three Men in a Boat (to Say Nothing of the
+  Dog)* (1889), as in Project Gutenberg eBook #308, downloaded on 2026-11-08.
+  Changes: those two chapters only (each whole, with its heading and synopsis),
+  without the eBook's header and footer; each paragraph unwrapped to one line,
+  paragraphs separated by one blank line, LF line ends. The underscores marking
+  italics are kept. The rest of the file is ttiom's own code
+  (`src/engine/generate.cpp`, `score.cpp`, `watchdog.cpp`).
+
+The work is in the public domain.

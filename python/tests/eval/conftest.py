@@ -45,3 +45,35 @@ def short_engine(tmp_path) -> Path:
     path.write_text(f"#!{sys.executable}\n{SHORT}")
     path.chmod(0o755)
     return path
+
+
+# The startup events of a stub engine, then its request loop: STUB_HEAD + one of the bodies below.
+STUB_HEAD = """
+import json, sys
+build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
+for event in ({"type": "config", "build": build, "config": {}}, {"type": "cache_loaded", "ms": 0.0},
+              {"type": "ready", "startup_ms": 0.0}):
+    print(json.dumps(event), file=sys.stderr, flush=True)
+"""
+# Answers every generate with 257 tokens and a well-formed final, then exits 1 at EOF.
+EXIT_1 = """
+stats = {"routed_picks": 2, "hot_picks": 1, "promotions": 0, "promotion_failures": 0, "evictions": 0}
+for line in sys.stdin:
+    req = json.loads(line)
+    for i in range(257):
+        print(json.dumps({"type": "token", "id": req["id"], "token": 3, "text": "a", "ms": 1.0}), flush=True)
+    print(json.dumps({"type": "final", "id": req["id"], "finish_reason": "length", "prompt_tokens": len(req["tokens"]),
+                      "completion_tokens": 257, "timings": {"prefill_tok_s": 1.0}, "stats": stats}), flush=True)
+sys.exit(1)
+"""
+# Never answers a request.
+SILENT = """
+for line in sys.stdin:
+    pass
+"""
+
+
+def write_stub(path: Path, body: str) -> Path:
+    path.write_text(f"#!{sys.executable}\n{STUB_HEAD}{body}")
+    path.chmod(0o755)
+    return path

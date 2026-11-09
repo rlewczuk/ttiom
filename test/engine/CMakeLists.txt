@@ -6,6 +6,7 @@ target_link_libraries(ttiom_engine_passkey PUBLIC libttiom)
 
 # The engine's tests (002-ENGINE/ENGINE): one executable, one ctest entry host_engine_<part> per part's suite.
 add_executable(test_engine
+        test_breakdown.cpp
         test_codec.cpp
         test_config.cpp
         test_device_backend.cpp
@@ -45,6 +46,7 @@ target_compile_definitions(test_engine
 )
 add_dependencies(test_engine ttiom)
 
+ttiom_add_test(NAME host_engine_breakdown COMMAND test_engine --test-suite=breakdown LABEL host)
 ttiom_add_test(NAME host_engine_config COMMAND test_engine --test-suite=config LABEL host)
 ttiom_add_test(NAME host_engine_seam COMMAND test_engine --test-suite=seam LABEL host)
 ttiom_add_test(NAME host_engine_requests COMMAND test_engine --test-suite=requests LABEL host)

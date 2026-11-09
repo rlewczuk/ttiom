@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -17,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "dense/sampling.hpp"
@@ -25,6 +27,7 @@
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/fake_backend.hpp"
+#include "ttiom/perf/breakdown.hpp"
 
 using nlohmann::json;
 using ttiom::engine::FakeBackend;
@@ -169,6 +172,37 @@ private:
 };
 
 std::size_t count_tokens(const Lines& out) { return of(out, "token").size(); }
+
+// final.timings.breakdown's `phase`: every field, total_ms the phase's timings value, other_ms the remainder;
+// returns the phase object.
+json check_phase(const json& final_line, const std::string& phase) {
+    const json& t = final_line.at("timings");
+    REQUIRE(t.contains("breakdown"));
+    const json& p = t.at("breakdown").at(phase);
+    CHECK(p.at("total_ms").get<double>() == t.at(phase + "_ms").get<double>());
+    double sum = 0;
+    for (const std::string_view name : ttiom::perf::kPartNames) {
+        CAPTURE(name);
+        REQUIRE(p.contains(std::string(name)));
+        const double v = p.at(std::string(name)).get<double>();
+        CHECK(v >= 0);
+        sum += v;
+    }
+    CHECK(std::abs(p.at("other_ms").get<double>() - (p.at("total_ms").get<double>() - sum)) <= 1e-6);
+    for (const char* k : {"steps", "writes", "readbacks", "replays"}) {
+        CAPTURE(k);
+        CHECK(p.at(k).is_number_unsigned());
+    }
+    return p;
+}
+
+double parts_ms(const json& p) {
+    double sum = 0;
+    for (const std::string_view name : ttiom::perf::kPartNames) {
+        sum += p.at(std::string(name)).get<double>();
+    }
+    return sum;
+}
 
 }  // namespace
 
@@ -842,5 +876,97 @@ TEST_SUITE("requests") {
                 CHECK(diags.empty());
             }
         }
+    }
+
+    TEST_CASE("breakdown: every final carries the three phases; counts per step; zeros where nothing ran") {
+        EngineHarness h({"fake.eos_after=-1", "fake.step_ms=1", "prefill.chunk_tokens=32"});
+        const Ids prompt(70, 7);  // 3 chunks
+        const Lines out = serve(
+            h,
+            {gen("g", {{"tokens", prompt}, {"max_tokens", 4}}),
+             json{{"type", "score"}, {"id", "s"}, {"tokens", Ids(20, 9)}},
+             gen("r", {{"tokens", Ids{9999}}})});
+
+        const json g = of(out, "final", "g").at(0);
+        const json pre = check_phase(g, "prefill");
+        CHECK(pre.at("steps") == 3);
+        CHECK(pre.at("writes") == 3);
+        CHECK(pre.at("readbacks") == 0);
+        CHECK(pre.at("replays") == 0);
+        CHECK(pre.at("device_a_ms").get<double>() >= 3.0);  // 3 sleeps of fake.step_ms
+        CHECK(pre.at("dispatch_ms").get<double>() > 0);
+        const json dec = check_phase(g, "decode");
+        CHECK(dec.at("steps") == 3);      // windows after the first sample
+        CHECK(dec.at("readbacks") == 4);  // one per sample, the first included
+        CHECK(dec.at("device_a_ms").get<double>() >= 3.0);
+        CHECK(dec.at("sampling_ms").get<double>() > 0);
+        const json none = check_phase(g, "score");
+        CHECK(none.at("steps") == 0);
+        CHECK(none.at("total_ms") == 0.0);
+        CHECK(parts_ms(none) == 0.0);
+
+        const json sc = of(out, "final", "s").at(0);
+        CHECK(check_phase(sc, "prefill").at("steps") == 0);
+        CHECK(check_phase(sc, "decode").at("steps") == 0);
+        const json score = check_phase(sc, "score");
+        CHECK(score.at("steps") == 2);                     // 19 rows in windows of 16
+        CHECK(score.at("sampling_ms").get<double>() > 0);  // the engine's score rows
+
+        const json r = of(out, "final", "r").at(0);  // rejected before the backend
+        for (const char* phase : {"prefill", "decode", "score"}) {
+            CAPTURE(phase);
+            const json p = check_phase(r, phase);
+            CHECK(p.at("steps") == 0);
+            CHECK(p.at("other_ms") == 0.0);
+        }
+    }
+
+    TEST_CASE("breakdown: perf.breakdown=false leaves every component 0, other_ms the total; counts still count") {
+        EngineHarness h({"fake.eos_after=-1", "fake.step_ms=1", "perf.breakdown=false"});
+        const Lines out = serve(
+            h,
+            {gen("g", {{"tokens", Ids{5, 6}}, {"max_tokens", 3}}),
+             json{{"type", "score"}, {"id", "s"}, {"tokens", Ids(5, 9)}}});
+        for (const auto& [id, phase] : {std::pair{"g", "prefill"}, {"g", "decode"}, {"s", "score"}}) {
+            CAPTURE(phase);
+            const json p = check_phase(of(out, "final", id).at(0), phase);
+            CHECK(parts_ms(p) == 0.0);
+            CHECK(p.at("other_ms").get<double>() == p.at("total_ms").get<double>());
+            CHECK(p.at("total_ms").get<double>() > 0);
+            CHECK(p.at("steps").get<int>() >= 1);
+        }
+        CHECK(of(h.err().lines(), "diag").size() == 2);  // the request diags only: no perf_layers
+    }
+
+    TEST_CASE("breakdown: perf.sync_segments gives the startup warning and one perf_layers diag per phase") {
+        EngineHarness h({"fake.eos_after=-1", "fake.step_ms=1", "perf.sync_segments=true"});
+        const Lines out = serve(
+            h,
+            {gen("g", {{"tokens", Ids{5, 6}}, {"max_tokens", 3}}),
+             json{{"type", "score"}, {"id", "s"}, {"tokens", Ids(5, 9)}}});
+        const Lines err = h.err().lines();
+        const Lines warnings = of(err, "warning");
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings[0].at("code") == "perf_sync_segments");
+        Lines layers;
+        std::copy_if(err.begin(), err.end(), std::back_inserter(layers), [](const json& l) {
+            return l.at("type") == "diag" && l.contains("perf_layers");
+        });
+        REQUIRE(layers.size() == 3);
+        const std::vector<std::pair<std::string, std::string>> want{{"g", "prefill"}, {"g", "decode"}, {"s", "score"}};
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CAPTURE(i);
+            CHECK(layers[i].at("id") == want[i].first);
+            const json& p = layers[i].at("perf_layers");
+            CHECK(p.at("phase") == want[i].second);
+            CHECK(p.at("steps").get<int>() >= 1);
+            REQUIRE(p.at("a_ms").size() == 40);
+            REQUIRE(p.at("b_ms").size() == 40);
+            CHECK(p.at("a_ms")[0].get<double>() > 0);
+            CHECK(p.at("b_ms")[39].get<double>() > 0);
+            CHECK(p.at("h_ms").get<double>() > 0);
+        }
+        CHECK(of(layers, "diag", "g").size() == 2);
+        CHECK(of(out, "final").size() == 2);
     }
 }

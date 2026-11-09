@@ -87,10 +87,14 @@ void run_generate(Running& r) {
 
     r.begin();
     const auto decoder = r.codec.decoder();
+    const perf::Totals at_prefill = r.backend.breakdown();
     const auto prefill_start = Clock::now();
     const bool prefilled = r.backend.prefill(prompt, r.progress());
     const auto decode_start = Clock::now();
+    const perf::Totals at_decode = r.backend.breakdown();
     r.timings.prefill_ms = ms_between(prefill_start, decode_start);
+    r.timings.prefill = at_decode - at_prefill;
+    r.take_segments("prefill");
     r.publish();
     if (!prefilled) {
         r.final("cancel");
@@ -103,6 +107,7 @@ void run_generate(Running& r) {
     for (std::uint64_t k = 0;; ++k) {
         if (k > 0) {
             if (r.cancelled()) {
+                r.take_segments("decode");
                 r.final("cancel");
                 return;
             }
@@ -132,8 +137,10 @@ void run_generate(Running& r) {
         r.event({{"type", "token"}, {"id", q.id}, {"token", id}, {"text", piece}, {"ms", ms_between(last_event, now)}});
         last_event = now;
         r.timings.decode_ms = ms_between(decode_start, now);
+        r.timings.decode = r.backend.breakdown() - at_decode;
         r.publish();
         if (reason) {
+            r.take_segments("decode");
             r.final(*reason, extra);
             return;
         }

@@ -16,6 +16,7 @@
 
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
+#include "ttiom/perf/breakdown.hpp"
 
 // What a request kind plugs into (002-ENGINE/ENGINE/REQUESTS spec § Hook for SCORE): the Request, the parser's
 // dispatch by `type` and the runner's dispatch by `kind`.
@@ -40,6 +41,8 @@ struct Request {
 
 struct Timings {  // ms
     double queue_ms = 0, tokenize_ms = 0, prefill_ms = 0, decode_ms = 0, score_ms = 0;
+    // Backend::breakdown() deltas over the same intervals as prefill_ms, decode_ms and score_ms.
+    perf::Totals prefill, decode, score;
 };
 
 // What arrival checks know besides the line.
@@ -92,16 +95,21 @@ public:
     bool reached_backend() const { return reached_; }
     void publish();              // the counts and timings so far, for fail()
     void event(nlohmann::json);  // a stdout event
-    // The final event: id, counts, seed, reproducible, timings, stats, merged with `extra`; then the diag.
+    // The final event: id, counts, seed, reproducible, timings, stats, merged with `extra`; then the diag, and a
+    // perf_layers diag per phase with segment records.
     void final(std::string_view reason, const nlohmann::json& extra = nlohmann::json::object());
     // A start-time check failed: stderr `error` and final `error` (bad_request).
     void reject(const std::string& message);
     std::int64_t context_limit() const;  // L = min(context_length, info.max_context)
     bool reproducible() const;
     void warning(std::string_view code, std::string_view message);
+    bool breakdown_timed() const;  // perf.breakdown
+    // The backend's segment records since the last call belong to `phase` (a literal); final() writes their diag.
+    void take_segments(std::string_view phase);
 
 private:
     EngineState& state_;
+    std::vector<std::pair<std::string_view, std::vector<perf::SegmentTimes>>> segments_;
     Progress progress_;
     Counters before_{};
     bool reached_ = false;

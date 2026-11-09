@@ -2,6 +2,51 @@
 
 The committed tools for measuring and profiling ttiom's speed: how to prepare and run each one and how to read its results. Speed runs and benchmarks use a build configured from the `default` preset (RelWithDebInfo; check `grep CMAKE_BUILD_TYPE build/CMakeCache.txt`), on a quiet machine (1-minute load under 16, `/proc/pressure/io` `full avg60` under 5), and take both locks.
 
+## Breakdown
+
+The engine splits each request's prefill, decode and score time into components measured by host-side timers on the Step Thread (`perf::Breakdown`, `include/ttiom/perf/breakdown.hpp`). They come in every `final` as `timings.breakdown` (fields: `docs/engine.md` § stdout) and in `ttiom-eval speed`'s report as `results.breakdown` and `per_run[i].breakdown` (README § Quality and speed runs).
+
+### Running
+
+- On by default (`perf.breakdown=true`). Its cost is ≤ 1 % of a decode step (§ Baseline). `--set perf.breakdown=false` turns the timers off; the counts stay.
+- `uv run --project python ttiom-eval speed --timeout 1350`: the report's `summary.md` has the table, `summary.json` the numbers, `default/events.jsonl` every `final`.
+- `--set perf.sync_segments=true` (diagnosis only): a `Finish` on CQ0 after every segment, so each segment kind's device time is exact and each readback's time is pure transfer. The engine warns `perf_sync_segments` at startup and writes one `diag` `perf_layers` per phase after each `final`, into the report's `default/engine.stderr.jsonl`: per-layer medians of A_L and B_L and the H time, in ms. Decode is slower (the Cold Experts no longer overlap B_L), so its numbers are never speed results.
+
+### Components
+
+Each timer is a scope on the Step Thread; an inner scope pauses the outer one, so no interval counts twice, and what no scope covers is `other_ms`.
+
+| Component | What it times |
+|---|---|
+| `device_a_ms`, `device_b_ms`, `device_h_ms` | the host waiting for the device, by the segment whose output it waits for: the whole blocking L1 (staging) readback after A_L, wait and transfer together; MOE's `wait_device` with `overlap` off, or the `perf.sync_segments` Finish after B_L; the Finish before the T (argmax) readback or the logits |
+| `dispatch_ms` | enqueueing a segment: the trace replay in decode; the eager ops' host dispatch in prefill chunks and score windows, which overlaps the device's execution (an op that blocks on a full queue counts here) |
+| `cold_ms` | the Cold Experts' pool run and the `x` conversion before it |
+| `promotion_ms` | the Expert Cache's write gate (`pause_writes`, `resume_writes`), `commit()` in `begin` and `apply()` in the tick |
+| `engram_ms` | `EngramStage::begin` (starting the lookup) and `upload`'s wait for the layer's rows |
+| `sync_ms` | host → device writes (P tables with their computation, E0 with the embedding gather, E, L2 pick tables, L3 Cold staging) and the T, logits and score readbacks' copies once the head's Finish has ended (under `perf.sync_segments` also the L1 readbacks, then pure transfers) |
+| `routing_ms` | the router's host `pick`, MOE's Hot/Cold split, the Policy's `observe` and `tick`, `UsageProfile::count`, the routing trace |
+| `sampling_ms` | host sampling (`temperature` > 0); a score request's host log-softmax and top-64 |
+| `other_ms` | the rest: request handling, events, a score window's logits copy |
+
+Counts beside them: `writes`, `readbacks` (blocking reads) and `replays`. A decode step makes 81 replays (40 A, 40 B, H), 41 readbacks (40 L1, one T), and 16 P + 1 E0 + 2 E + 40 × (2 L2 + 1 L3) = 139 writes when every layer has slots (no L2 for a layer without).
+
+### Reading the numbers
+
+- The L1 readback's transfer is inside `device_a_ms`. Splitting it off takes an event recorded after A_L and waited on before the read; that cost 130–190 µs per readback (5–8 ms per decode step, measured by the baseline's on/off runs), against a 10 µs budget, so normal mode does not split it. At ~30 µs per small blocking read (one row of 5,504 fp32, `docs/architecture.md` § 3.7) the 40 reads hold ≈ 1.2 ms of a decode step's `device_a_ms`; the exact split is `perf.sync_segments`' (its `sync_ms` holds the pure transfers).
+
+- Attribution: in normal mode B_L's device tail, the L3 write and layer L's combine show up in A_{L+1}'s wait, so `device_b_ms` is ≈ 0 and `device_a_ms` holds nearly all device compute. Promotion traffic on CQ1 and on the link shows up in the device and sync times, not in `promotion_ms`, which times only the Step Thread's gate calls; the Promotions' reads and uploads run off the Step Thread and are not components.
+- The first sample after prefill counts in `decode`, as `decode_ms` does: per-step decode values are over 256 windows and 257 samples.
+- `summary.md`'s table: one row per component, prefill ms over the whole 8,192-token prompt with its share of prefill's `total_ms`, decode ms per step with its share; then the counts (prefill: over the prompt, decode: per step). The median over runs, per component.
+- `perf_layers` (sync_segments): `a_ms[L]` is A_L from its enqueue to the end of its Finish, layer L−1's combine at its head; `b_ms[L]` the Shared Expert and the Hot Experts; the gap between `device_a_ms` per step and Σ `a_ms` is what the normal mode overlaps.
+
+### Baseline
+
+2026-11-09, ttiom f532b88 on the RelWithDebInfo tt-metal packages 9d0df20ca0, this machine (PCIe Gen4 x4), quiet (1-min load under 8 before each engine); reports in `$TTIOM_DATA_DIR/eval/`.
+
+- `20261109-004653-speed` (default): prefill **70.5 tok/s**, decode **3.52 tok/s**, p50 284.1 ms. Per decode step: `device_a_ms` 231.1 (81 %), `cold_ms` 46.6 (16 %), `device_h_ms` 6.1, `sync_ms` 1.3, everything else under 0.2 each, `other_ms` 0.05; 139 writes, 41 readbacks, 81 replays. Prefill (8,192 tokens, 116.2 s): `cold_ms` 92.4 s (80 %), `device_a_ms` 15.5 s, `dispatch_ms` 7.4 s.
+- `20261109-003640-speed` (`perf.breakdown=false`, two engines): decode p50 284.25 ms, so the timers cost < 1 % (×0.9995).
+- `20261109-005208-speed` (`perf.sync_segments=true`): A_L 4.5–8.2 ms (median 5.2; layers 1 and 14 with the Engram add are the largest), B_L 0.86–2.1 ms (median 0.96), H 6.0 ms; Σ 272 ms of device time per step, against 1.0 / 0.21 / 3.8 ms in `docs/architecture.md` § 3.8.
+
 ## Host kernels (`hostexp_bench`)
 
 `hostexp_bench` (`test/host/hostexp_bench.cpp`) times `ColdExpertFfn::run()`, the Cold Experts' FFN on the CPU, on the real ISTA weights of layers 0, 17, 23 and 25 (their four gate/up–down type pairings), in turn.

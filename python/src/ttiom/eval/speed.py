@@ -25,6 +25,8 @@ KEYS = (
     "decode_steps",
     "hot_share",
 )
+PHASES = ("prefill", "decode")
+COUNTS = ("writes", "readbacks", "replays")
 
 
 def _runs(text: str) -> int:
@@ -76,6 +78,36 @@ def _table(r: dict) -> list[str]:
     ]
 
 
+def run_breakdown(final: dict) -> dict:
+    """final.timings.breakdown as a run reports it: prefill over the whole prompt, decode per step (÷ its steps)."""
+    bd = final["timings"]["breakdown"]
+    steps = bd["decode"]["steps"]
+    pre = {k: v for k, v in bd["prefill"].items() if k != "steps"}
+    dec = {k: (v / steps if steps else 0.0) for k, v in bd["decode"].items() if k != "steps"}
+    return {"prefill": pre, "decode": dec}
+
+
+def _breakdown_median(runs: list[dict]) -> dict:
+    return {phase: {k: float(np.median([r[phase][k] for r in runs])) for k in runs[0][phase]} for phase in PHASES}
+
+
+def _breakdown_table(b: dict) -> list[str]:
+    pre, dec = b["prefill"], b["decode"]
+
+    def pct(part: dict, k: str) -> str:
+        return f"{100 * part[k] / part['total_ms']:.1f}" if part["total_ms"] else "n/a"
+
+    components = [k for k in pre if k.endswith("_ms") and k != "total_ms"]
+    rows = [
+        "| component | prefill ms | % | decode ms/step | % |",
+        "|---|---|---|---|---|",
+        *(f"| {k} | {pre[k]:.1f} | {pct(pre, k)} | {dec[k]:.3f} | {pct(dec, k)} |" for k in components),
+        f"| total_ms | {pre['total_ms']:.1f} | 100 | {dec['total_ms']:.3f} | 100 |",
+        *(f"| {k} | {pre[k]:.0f} | | {dec[k]:.2f} | |" for k in COUNTS),
+    ]
+    return ["", "Breakdown (median over runs; decode per step; counts are numbers, not ms):", "", *rows]
+
+
 def _make_ids(args: argparse.Namespace) -> int:
     tokenizer = args.tokenizer or paths.checkpoint_dir() / "tokenizer.json"
     data = prompt.make_ids(tokenizer, args.text, paths.data_dir())
@@ -114,15 +146,17 @@ def run(args: argparse.Namespace) -> int:
                 "prefill_tok_s": final["timings"]["prefill_tok_s"],
                 **decode_stats([t.ms for t in gen.tokens]),
                 "hot_share": _hot_share(final["stats"]),
+                "breakdown": run_breakdown(final),
             }
         )
     results = {k: _median([p[k] for p in per_run]) for k in KEYS}
     results["prompt_tokens"] = int(results["prompt_tokens"])
     results["decode_steps"] = DECODE_STEPS
+    results["breakdown"] = _breakdown_median([p["breakdown"] for p in per_run])
     results["per_run"] = per_run
     configs = [{"name": "default", "config": config, "results": results}]
     headline = {k: results[k] for k in ("prefill_tok_s", "decode_tok_s_median")}
-    write_report(session, configs, headline, _table(results))
+    write_report(session, configs, headline, [*_table(results), *_breakdown_table(results["breakdown"])])
     print(
         f"prefill {results['prefill_tok_s']:.1f} tok/s  decode {results['decode_tok_s_median']:.2f} tok/s "
         f"(median of {args.runs})"

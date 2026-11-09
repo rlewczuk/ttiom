@@ -31,8 +31,11 @@ struct DeviceParams {
     ExpertCacheConfig cache;      // cache.*; warn left empty
     placement::Config placement;  // profile paths resolved
     placement::ProfileOptions profile;
-    MoeOptions moe;      // reproducible; overlap
-    bool debug = false;  // log.level debug: the close and DRAM diag events
+    MoeOptions moe;              // reproducible; overlap
+    bool debug = false;          // log.level debug: the close and DRAM diag events
+    bool breakdown = true;       // perf.breakdown
+    bool sync_segments = false;  // perf.sync_segments
+    // dense.breakdown, engram.breakdown and moe.breakdown stay null here: the backend points them at its own.
 };
 
 // Pure: touches no file. A finished, non-fake Config.

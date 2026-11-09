@@ -17,6 +17,7 @@
 #include "ttiom/dense/step.hpp"
 #include "ttiom/loader/engram_file.hpp"
 #include "ttiom/loader/gguf.hpp"
+#include "ttiom/perf/breakdown.hpp"
 
 namespace ttiom::engram {
 
@@ -24,6 +25,7 @@ struct Config {
     int decode_readers = 4;  // persistent threads for decode steps
     int batch_readers = 16;  // threads for prefill chunks and score windows
     std::vector<int> cpus;   // reader threads' CPUs; ENGINE maps engram.cpus ("18-31", docs/architecture.md § 2)
+    perf::Breakdown* breakdown = nullptr;  // EngramStage's begin and upload time and count into it (Step Thread)
 };
 
 struct Timings {  // the last step

@@ -30,7 +30,9 @@ public:
     RealHot(ttnn::MeshDevice& device, int max_rows) : ffn_(device, max_rows) {}
     std::uint64_t scan_bytes(int slots) const override { return HotExpertFfn::scan_bytes(slots); }
     void allocate_scan(std::span<const std::uint16_t> slots) override { ffn_.allocate_scan(slots); }
-    void write_picks(int layer, int R, std::span<const HotPick> picks) override { ffn_.write_picks(layer, R, picks); }
+    int write_picks(int layer, int R, std::span<const HotPick> picks) override {
+        return ffn_.write_picks(layer, R, picks);
+    }
     void enqueue(int layer, const SlotTensors& slots, const ttnn::Tensor& x_fp8, ttnn::Tensor& out) override {
         ffn_.enqueue(layer, slots, x_fp8, out);
     }

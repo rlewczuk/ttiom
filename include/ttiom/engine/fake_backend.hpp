@@ -12,6 +12,7 @@
 
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
+#include "ttiom/perf/breakdown.hpp"
 
 namespace ttiom::engine {
 
@@ -36,6 +37,9 @@ struct FakeRecord {
 
 // The device-free model of the engine's host tests (002-ENGINE/ENGINE/SEAM spec § FakeBackend), configured by
 // the fake.* keys. Each prefill chunk and each window is one step, numbered over the backend's lifetime.
+// Its breakdown (perf.*): the fake.step_ms sleep is device_a_ms, the row computation dispatch_ms, sample()
+// sampling_ms; per step 1 write, per sample 1 readback, no replays. Under perf.sync_segments each step's record
+// splits the sleep evenly over its 81 segments.
 class FakeBackend final : public Backend {
 public:
     FakeBackend(const Config&, Notices&);
@@ -52,6 +56,8 @@ public:
     std::int32_t sample(const Sampling&, std::uint64_t step) override;
     Counters counters() const override;
     bool save_profile() override;
+    perf::Totals breakdown() const override { return breakdown_.totals(); }
+    std::vector<perf::SegmentTimes> take_segments() override { return breakdown_.take_segments(); }
 
     FakeRecord record() const;  // a copy, from any thread
     void release_hang();        // ends a fake.hang_at_step block, and every later one; from any thread
@@ -92,6 +98,7 @@ private:
     std::uint64_t next_step_ = 0;
     bool has_row_ = false;
     std::vector<float> last_row_;
+    perf::Breakdown breakdown_;
 
     mutable std::mutex mutex_;  // guards the members below
     std::condition_variable hang_cv_;

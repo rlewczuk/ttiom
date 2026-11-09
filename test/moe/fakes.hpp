@@ -33,6 +33,7 @@ inline constexpr int kLayers = 40;
 inline constexpr int kK = 6;
 inline constexpr std::size_t kDim = 5120;
 inline constexpr std::uint64_t kScanPerSlot = 1000;  // the fake scan_bytes per slot
+inline constexpr int kPickWrites = 2;                // the writes the fake write_picks reports
 inline constexpr std::uint64_t kSlotBytes = 100;     // the fake budgets' slot bytes, every layer
 
 struct WritePicks {

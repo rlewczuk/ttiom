@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <exception>
@@ -43,6 +44,35 @@ namespace {
 
 double ms_since(Clock::time_point a) { return std::chrono::duration<double, std::milli>(Clock::now() - a).count(); }
 
+double median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    const std::size_t n = v.size();
+    return n % 2 == 1 ? v[n / 2] : (v[(n / 2) - 1] + v[n / 2]) / 2;
+}
+
+// The perf_layers diag's object: per-layer medians over the phase's steps.
+json perf_layers(std::string_view phase, const std::vector<perf::SegmentTimes>& records) {
+    const auto over = [&](auto get) {
+        std::vector<double> v;
+        v.reserve(records.size());
+        for (const perf::SegmentTimes& r : records) {
+            v.push_back(get(r));
+        }
+        return median(std::move(v));
+    };
+    json a = json::array(), b = json::array();
+    for (std::size_t l = 0; l < static_cast<std::size_t>(perf::kLayers); ++l) {
+        a.push_back(over([l](const perf::SegmentTimes& r) { return r.a_ms[l]; }));
+        b.push_back(over([l](const perf::SegmentTimes& r) { return r.b_ms[l]; }));
+    }
+    return {
+        {"phase", phase},
+        {"steps", records.size()},
+        {"a_ms", std::move(a)},
+        {"b_ms", std::move(b)},
+        {"h_ms", over([](const perf::SegmentTimes& r) { return r.h_ms; })}};
+}
+
 }  // namespace
 
 // Everything the reader, the Step Thread and the fail()/request_stop() callers share. Lock order: queue_mutex
@@ -53,6 +83,8 @@ struct EngineState {
         reproducible(config.get_bool("reproducible")),
         writable(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
         request_diag(config.get_string("log.level") != "warning"),
+        breakdown(config.get_bool("perf.breakdown")),
+        sync_segments(config.get_bool("perf.sync_segments")),
         aux_cpus(config.get_cpus("threads.aux_cpus")),
         in(in_),
         out(out_),
@@ -68,7 +100,7 @@ struct EngineState {
     };
 
     const Limits limits;
-    const bool reproducible, writable, request_diag;
+    const bool reproducible, writable, request_diag, breakdown, sync_segments;
     const std::vector<int> aux_cpus;
     std::istream& in;
     std::ostream& out;
@@ -288,6 +320,7 @@ bool Running::cancelled() const { return state_.cancel_running || state_.stop ||
 
 void Running::begin() {
     before_ = backend.counters();
+    (void)backend.take_segments();  // an earlier request's, left by a failure
     reached_ = true;
     backend.reset();
 }
@@ -358,6 +391,9 @@ void Running::final(std::string_view reason, const json& extra) {
                  {"hot_share", hot_share}});
         }
     }
+    for (const auto& [phase, records] : segments_) {
+        state_.emit(state_.err, {{"type", "diag"}, {"id", request.id}, {"perf_layers", perf_layers(phase, records)}});
+    }
     state_.check_out();
 }
 
@@ -369,6 +405,15 @@ void Running::reject(const std::string& message) {
 std::int64_t Running::context_limit() const { return std::min(state_.limits.context_length, info.max_context); }
 
 bool Running::reproducible() const { return state_.reproducible; }
+
+bool Running::breakdown_timed() const { return state_.breakdown; }
+
+void Running::take_segments(std::string_view phase) {
+    std::vector<perf::SegmentTimes> records = backend.take_segments();
+    if (!records.empty()) {
+        segments_.emplace_back(phase, std::move(records));
+    }
+}
 
 void Running::warning(std::string_view code, std::string_view message) { state_.warning(code, message); }
 
@@ -420,6 +465,11 @@ int Engine::run(Backend& backend, const Codec& codec) {
     try {
         if (s.failed) {
             return s.fail_exit();
+        }
+        if (s.sync_segments) {
+            s.warning(
+                "perf_sync_segments",
+                "perf.sync_segments: a Finish after every segment; decode is slower, for diagnosis only");
         }
         const ModelInfo info = backend.info();
         const auto ready = [&] {

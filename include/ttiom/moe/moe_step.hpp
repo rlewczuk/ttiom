@@ -18,6 +18,7 @@
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/loader/model_dir.hpp"
+#include "ttiom/perf/breakdown.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/policy.hpp"
 #include "ttiom/placement/trace.hpp"
@@ -33,6 +34,7 @@ struct MoeOptions {
     bool reproducible = false;                   // StaticPolicy, a blocking initial load, then freeze()
     bool overlap = true;                         // false: cold waits for the device first and measures device_ms
     std::optional<placement::Placement> forced;  // instead of Policy::initial(); runs as Reproducible Mode
+    perf::Breakdown* breakdown = nullptr;        // the host phases time and count into it; outlives the step
 };
 
 struct MoeCounters {  // since construction; ENGINE takes deltas

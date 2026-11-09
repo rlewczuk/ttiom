@@ -194,7 +194,7 @@ Reports go to `$TTIOM_DATA_DIR/eval/<YYYYMMDD-HHMMSS>-<kind>/`:
 `summary.json` has `kind`, `started`, `finished`, `engine_cmd`, `ttiom_commit`, `ttiom_dirty`, `tt_metal_commit`, `model_dir`, `manifest`, `host` (`cpu`, `ram_gib`, `pcie_speed`, `pcie_width`, `memlock_ok`), `overrides`, and `configs`: a list of `{name, config, results}`. The `results` per kind:
 - `quality`, per configuration: `positions` (4,995), `kl`, `kl_p99`, `top1`, `ppl`, `ppl_teacher`, and the same without `kl_p99` per segment in `segments`;
 - `repro`: `runs` (3), `tokens` (256), `identical`, `first_difference` (`[run, index]` of the first token that differs from run 1, or null);
-- `speed`: `prompt_tokens` (8,192), `prefill_tok_s`, `decode_tok_s_median`, `decode_ms_p10`/`p50`/`p90`/`mean`, `decode_steps` (256), `hot_share` (Hot Experts' share of the routed picks), and `per_run`.
+- `speed`: `prompt_tokens` (8,192), `prefill_tok_s`, `decode_tok_s_median`, `decode_ms_p10`/`p50`/`p90`/`mean`, `decode_steps` (256), `hot_share` (Hot Experts' share of the routed picks), `breakdown` (the per-component time, `{"prefill": {component: ms over the prompt}, "decode": {component: ms per step}}`, with the counts `writes`, `readbacks`, `replays`; the median over runs; `docs/PERF.md` § Breakdown says how to read it; `summary.md` has it as a table), and `per_run` (each run's results, its `breakdown` too).
 
 **Raising the memlock limit (160 GiB).** `host.memlock_ok` is false when an engine gave the warning `memory_lock_failed` and ran with its Host Variants unlocked, which changes its speed. To raise the limit, follow `docs/SETUP.md` § [Locked-memory limit](docs/SETUP.md#locked-memory-limit-memlock).
 

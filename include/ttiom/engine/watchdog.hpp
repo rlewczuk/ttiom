@@ -50,7 +50,8 @@ private:
 };
 
 // A Backend that forwards to another and times reset, prefill (with a mark at each Progress call), window and
-// sample with the Watchdog; info, codec, load_initial_experts, counters and save_profile are not timed.
+// sample with the Watchdog; info, codec, load_initial_experts, counters, save_profile, breakdown and take_segments
+// are not timed.
 class TimedBackend final : public Backend {
 public:
     TimedBackend(Backend& inner, Watchdog& watchdog) : inner_(inner), watchdog_(watchdog) {}
@@ -64,6 +65,8 @@ public:
     std::int32_t sample(const Sampling&, std::uint64_t step) override;
     Counters counters() const override { return inner_.counters(); }
     bool save_profile() override { return inner_.save_profile(); }
+    perf::Totals breakdown() const override { return inner_.breakdown(); }
+    std::vector<perf::SegmentTimes> take_segments() override { return inner_.take_segments(); }
 
 private:
     Backend& inner_;

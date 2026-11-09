@@ -17,6 +17,12 @@ RESULTS = (
     "prompt_tokens prefill_tok_s decode_tok_s_median decode_ms_p10 decode_ms_p50 decode_ms_p90 decode_ms_mean "
     "decode_steps hot_share"
 ).split()
+# final.timings.breakdown's fields per phase (docs/engine.md), as per_run[i].breakdown carries them.
+COMPONENTS = (
+    "device_a_ms device_b_ms device_h_ms dispatch_ms cold_ms promotion_ms engram_ms sync_ms routing_ms sampling_ms "
+    "other_ms"
+).split()
+BREAKDOWN_KEYS = {"total_ms", *COMPONENTS, "writes", "readbacks", "replays"}
 
 
 def _speed(engine_bin, tmp, *extra) -> tuple[int, dict]:
@@ -54,13 +60,16 @@ def test_report_tree_and_history(one):
     assert set(COMMON) <= set(summary) and summary["kind"] == "speed"
     [c] = summary["configs"]
     assert c["name"] == "default" and c["config"]["placement.profile.shipped_only"] is True
-    assert list(c["results"]) == [*RESULTS, "per_run"]
+    assert list(c["results"]) == [*RESULTS, "breakdown", "per_run"]
     [line] = (tmp / "data" / "eval" / "history.jsonl").read_text().splitlines()
     h = json.loads(line)
     assert h["kind"] == "speed"
     assert h["headline"] == {k: c["results"][k] for k in ("prefill_tok_s", "decode_tok_s_median")}
     md = (out / "summary.md").read_text()
     assert "prefill tok/s" in md and "Hot share" in md and "PCIe" in md
+    assert "| component | prefill ms | % | decode ms/step | % |" in md
+    for name in [*COMPONENTS, "total_ms", "writes", "readbacks", "replays"]:
+        assert f"| {name} |" in md, name
 
 
 def test_results_recomputed_from_events(one):
@@ -84,7 +93,25 @@ def test_results_recomputed_from_events(one):
     assert r["prefill_tok_s"] == final["timings"]["prefill_tok_s"]
     assert final["stats"]["routed_picks"] > 0
     assert r["hot_share"] == final["stats"]["hot_picks"] / final["stats"]["routed_picks"]
-    assert r["per_run"] == [{k: r[k] for k in RESULTS}]
+    assert r["per_run"] == [{**{k: r[k] for k in RESULTS}, "breakdown": r["breakdown"]}]
+
+
+def test_breakdown_from_the_final(one):
+    _, out, summary = one
+    r = summary["configs"][0]["results"]
+    [final] = [e for e in _events(out) if e["type"] == "final"]
+    bd = final["timings"]["breakdown"]
+    [run] = r["per_run"]
+    assert set(run["breakdown"]) == {"prefill", "decode"}
+    for phase in ("prefill", "decode"):
+        assert set(run["breakdown"][phase]) == BREAKDOWN_KEYS, phase
+    steps = bd["decode"]["steps"]
+    assert steps == 256
+    for k in BREAKDOWN_KEYS:
+        assert run["breakdown"]["prefill"][k] == bd["prefill"][k], k
+        assert run["breakdown"]["decode"][k] == pytest.approx(bd["decode"][k] / steps, rel=1e-12), k
+    assert run["breakdown"]["prefill"]["total_ms"] == final["timings"]["prefill_ms"]
+    assert run["breakdown"]["decode"]["readbacks"] == pytest.approx(257 / 256)  # the fake: one per sample
 
 
 def test_three_runs_report_their_medians(three):
@@ -97,6 +124,11 @@ def test_three_runs_report_their_medians(three):
     assert [e["run"] for e in events if e["type"] == "final"] == [1, 2, 3]
     for k in RESULTS:
         assert r[k] == np.median([p[k] for p in r["per_run"]]), k
+    for phase in ("prefill", "decode"):
+        assert set(r["breakdown"][phase]) == BREAKDOWN_KEYS
+        for k in BREAKDOWN_KEYS:
+            want = np.median([p["breakdown"][phase][k] for p in r["per_run"]])
+            assert r["breakdown"][phase][k] == want, (phase, k)
 
 
 def test_decode_stats_leave_out_the_first_token():

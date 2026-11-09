@@ -310,7 +310,7 @@ struct HotExpertFfn::State {
 
     // The host part of the prefill shape: the layer's passes into the flat tables, and their views. The kept passes
     // change only at the end, so a refused call leaves the previous ones (and the device tables) as they were.
-    void write_prefill(int layer, std::span<const HotPick> picks) {
+    int write_prefill(int layer, std::span<const HotPick> picks) {
         const LayerTables& t = tables(layer);
         const std::vector<devexp::PrefillPass> passes = devexp::prefill_passes(t.slots, max_rows, picks);
         std::size_t all_rows = 0, all_targets = 0, all_weights = 0;
@@ -379,8 +379,10 @@ struct HotExpertFfn::State {
                 weight_table,
                 mt::BufferRegion(0, weight_at * kTile * sizeof(float)));
         }
+        const int writes = built.empty() ? 0 : 4;
         prefill = std::move(built);
         prefill_layer = layer;
+        return writes;
     }
 
     // The Numerics (Spec § Numerics) over one pass's buffers, into v.y: the gate and up GEMMs, the SiLU-GLU and the
@@ -485,17 +487,18 @@ struct HotExpertFfn::State {
         return t;
     }
 
-    void write_scan(int layer, std::span<const HotPick> picks) {
+    int write_scan(int layer, std::span<const HotPick> picks) {
         const LayerTables& t = tables(layer);
         const devexp::ScanTables host = devexp::scan_tables(t.slots, picks);
         if (t.slots == 0) {
-            return;
+            return 0;
         }
         std::vector<bfloat16> mask(host.mask.begin(), host.mask.end());
         ttnn::Tensor mask_device = t.mask;
         ttnn::copy_to_device(ttnn::Tensor::from_vector(mask, t.mask.tensor_spec()), mask_device);
         ttnn::Tensor weights_device = t.weights;
         ttnn::copy_to_device(ttnn::Tensor::from_vector(host.weights, t.weights.tensor_spec()), weights_device);
+        return 2;
     }
 
     // ARCH § 5.2's scan mode: every op on the same buffers whatever the picks.
@@ -568,14 +571,12 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots) {
     s.scan_allocated = true;
 }
 
-void HotExpertFfn::write_picks(int layer, int R, std::span<const HotPick> picks) {
+int HotExpertFfn::write_picks(int layer, int R, std::span<const HotPick> picks) {
     if (R == static_cast<int>(kTile)) {
-        state_->write_scan(layer, picks);
-        return;
+        return state_->write_scan(layer, picks);
     }
     if (R == state_->max_rows) {
-        state_->write_prefill(layer, picks);
-        return;
+        return state_->write_prefill(layer, picks);
     }
     throw std::invalid_argument("HotExpertFfn: R must be 32 or max_rows");
 }

@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <span>
 
+#include "ttiom/perf/breakdown.hpp"
+
 namespace ttiom::dense {
 
 enum class Mode { Decode, Prefill, Score };  // NOLINT(performance-enum-size): the declaration of the Epic's Spec
@@ -20,6 +22,7 @@ struct Step {
 struct Config {
     int64_t context_length = 131072;
     int chunk_tokens = 2048;  // a multiple of 32 of at least 32, and of 256 when over 256 (the indexer's score blocks)
+    perf::Breakdown* breakdown = nullptr;  // run(), logits() and sample() time and count into it; outlives the stack
 };
 
 }  // namespace ttiom::dense

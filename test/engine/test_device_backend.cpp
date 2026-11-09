@@ -91,6 +91,11 @@ TEST_SUITE("device") {
         CHECK(p.moe.overlap);
         CHECK_FALSE(p.moe.forced.has_value());
         CHECK_FALSE(p.debug);
+        CHECK(p.breakdown);
+        CHECK_FALSE(p.sync_segments);
+        CHECK(p.dense.breakdown == nullptr);
+        CHECK(p.moe.breakdown == nullptr);
+        CHECK(p.engram.breakdown == nullptr);
     }
 
     TEST_CASE("device_params: every key set") {
@@ -125,6 +130,8 @@ TEST_SUITE("device") {
             "placement.profile.read_only=true",
             "placement.trace=/tmp/t",
             "log.level=debug",
+            "perf.breakdown=false",
+            "perf.sync_segments=true",
         });
         const DeviceParams p = device_params(c);
         CHECK(p.model_dir == std::filesystem::path("/m"));
@@ -162,6 +169,8 @@ TEST_SUITE("device") {
         CHECK(p.moe.reproducible);
         CHECK(p.moe.overlap);
         CHECK(p.debug);
+        CHECK_FALSE(p.breakdown);
+        CHECK(p.sync_segments);
     }
 
     TEST_CASE("device_params: a budget in MiB and a shipped profile path") {

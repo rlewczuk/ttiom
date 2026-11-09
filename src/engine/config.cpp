@@ -78,6 +78,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"cache.io_cpus", Kind::cpulist, nullptr},
         {"cache.write_kib", Kind::integer, 256, 1},
         {"log.level", Kind::enumeration, "info", 0, 0, {"warning", "info", "debug"}},
+        {"perf.breakdown", Kind::boolean, true},
+        {"perf.sync_segments", Kind::boolean, false},
     };
     return keys;
 }

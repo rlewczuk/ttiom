@@ -260,6 +260,18 @@ Counters operator-(const Counters& a, const Counters& b) {
 
 double per_second(std::int64_t n, double ms) { return ms > 0 ? static_cast<double>(n) * 1000.0 / ms : 0.0; }
 
+json phase_breakdown(const perf::Totals& t, double total_ms) {
+    json j{{"steps", t.steps}, {"total_ms", total_ms}};
+    for (std::size_t i = 0; i < perf::kParts; ++i) {
+        j[std::string(perf::kPartNames[i])] = t.ms[i];
+    }
+    j["other_ms"] = total_ms - t.sum_ms();
+    j["writes"] = t.writes;
+    j["readbacks"] = t.readbacks;
+    j["replays"] = t.replays;
+    return j;
+}
+
 json final_event(
     const std::string& id,
     std::string_view reason,
@@ -284,7 +296,11 @@ json final_event(
           {"decode_ms", t.decode_ms},
           {"score_ms", t.score_ms},
           {"prefill_tok_s", per_second(prompt_tokens, t.prefill_ms)},
-          {"decode_tok_s", per_second(completion_tokens, t.decode_ms)}}},
+          {"decode_tok_s", per_second(completion_tokens, t.decode_ms)},
+          {"breakdown",
+           {{"prefill", phase_breakdown(t.prefill, t.prefill_ms)},
+            {"decode", phase_breakdown(t.decode, t.decode_ms)},
+            {"score", phase_breakdown(t.score, t.score_ms)}}}}},
         {"stats",
          {{"routed_picks", stats.routed_picks},
           {"hot_picks", stats.hot_picks},

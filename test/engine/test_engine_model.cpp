@@ -204,6 +204,20 @@ TEST_CASE("smoke") {
         CHECK(text.find("Paris") != std::string::npos);
         const std::string reason = f.at("finish_reason");
         CHECK((reason == "stop" || reason == "length"));
+        // PERF/BREAKDOWN: every phase present; decode's components account for its time; per step 81 replays,
+        // 40 L1 readbacks, and one more per sample.
+        const json& bd = f.at("timings").at("breakdown");
+        for (const char* phase : {"prefill", "decode", "score"}) {
+            CAPTURE(phase);
+            CHECK(bd.contains(phase));
+        }
+        const json& dec = bd.at("decode");
+        MESSAGE("decode breakdown: ", dec.dump());
+        const auto steps = dec.at("steps").get<std::uint64_t>();
+        CHECK(steps + 1 == f.at("completion_tokens").get<std::uint64_t>());
+        CHECK(dec.at("other_ms").get<double>() <= 0.10 * dec.at("total_ms").get<double>());
+        CHECK(dec.at("replays").get<std::uint64_t>() == 81 * steps);
+        CHECK(dec.at("readbacks").get<std::uint64_t>() == (40 * steps) + steps + 1);
         if (all_cpu) {
             CHECK(ready[0].at("cache_slots").get<std::uint64_t>() == 0);
             CHECK(f.at("stats").at("hot_picks").get<std::uint64_t>() == 0);

@@ -155,6 +155,8 @@ const std::set<std::string> engine_keys = {
     "cache.io_cpus",
     "cache.write_kib",
     "log.level",
+    "perf.breakdown",
+    "perf.sync_segments",
     "placement.policy",
     "placement.strata.heat_scale",
     "placement.strata.decay",
@@ -271,6 +273,8 @@ TEST_SUITE("config") {
         CHECK(c.get_int("engram.batch_readers") == 16);
         CHECK(c.get_bool("memory.lock_host_variants"));
         CHECK(c.get_string("log.level") == "info");
+        CHECK(c.get_bool("perf.breakdown"));
+        CHECK_FALSE(c.get_bool("perf.sync_segments"));
         CHECK(c.value("cache.budget_mib") == "auto");
         CHECK(c.cache_budget_mib() == std::nullopt);
         CHECK(c.placement() == ttiom::placement::Config{});
@@ -320,6 +324,8 @@ TEST_SUITE("config") {
         CHECK(c.get_string("model_dir") == "/x=y");
         CHECK(with_sets({"cache.budget_mib=0"}).value("cache.budget_mib") == 0);
         CHECK(with_sets({"cache.io_cpus="}).get_cpus("cache.io_cpus").empty());  // unpinned
+        CHECK_FALSE(with_sets({"perf.breakdown=false"}).get_bool("perf.breakdown"));
+        CHECK(with_sets({"perf.sync_segments=true"}).get_bool("perf.sync_segments"));
 
         const ConfigError e = set_error("context_length");
         CHECK(e.key() == "context_length");

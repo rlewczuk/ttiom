@@ -159,10 +159,11 @@ const ttnn::Tensor& StepTables::index_perm(int ratio) const {
     }
 }
 
-void StepTables::write(const HostStepTables& t) {
+std::size_t StepTables::write(const HostStepTables& t) {
     if (t.R != R_) {
         throw std::invalid_argument("step tables: tables for R " + std::to_string(t.R) + ", not " + std::to_string(R_));
     }
+    std::size_t writes = 0;
     for (auto [host, table] : {
              std::pair{&t.positions, &positions_},
              std::pair{&t.group_pos2, &group_pos2_},
@@ -182,8 +183,10 @@ void StepTables::write(const HostStepTables& t) {
              std::pair{&t.index_perm2, &index_perm2_},
          }) {
         write_whole(*device_, *host, *table);
+        ++writes;
     }
     start_pos_ = t.start_pos;
+    return writes;
 }
 
 int check_step(const Step& step, std::int64_t position, const Config& config, int vocab_size) {

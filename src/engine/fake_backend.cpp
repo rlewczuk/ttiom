@@ -49,7 +49,9 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     chunk_(static_cast<std::size_t>(config.get_int("prefill.chunk_tokens"))),
     max_context_(config.get_int("context_length")),
     profile_writes_(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
-    last_row_(vocab) {}
+    last_row_(vocab),
+    breakdown_(perf::Breakdown::Options{
+        .timed = config.get_bool("perf.breakdown"), .sync_segments = config.get_bool("perf.sync_segments")}) {}
 
 FakeBackend::~FakeBackend() {
     std::vector<std::thread> loaders;
@@ -143,8 +145,22 @@ void FakeBackend::begin_step() {
         const std::lock_guard lock(mutex_);
         ++record_.steps;
     }
+    breakdown_.step();
+    breakdown_.writes(1);
     if (step_ms_ > 0) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(step_ms_));
+        const auto t0 = breakdown_.now();
+        {
+            const perf::Scope s(&breakdown_, perf::Part::device_a);
+            std::this_thread::sleep_for(std::chrono::milliseconds(step_ms_));
+        }
+        if (breakdown_.sync_segments()) {
+            const double each =
+                std::chrono::duration<double, std::milli>(breakdown_.now() - t0).count() / (2 * perf::kLayers + 1);
+            perf::SegmentTimes& seg = breakdown_.segments();
+            seg.a_ms.fill(each);
+            seg.b_ms.fill(each);
+            seg.h_ms = each;
+        }
     }
 }
 
@@ -177,7 +193,10 @@ bool FakeBackend::prefill(std::span<const std::int32_t> ids, const Progress& pro
         count_rows(n);
         ++chunks;
         // Only the last fed row is ever read (by sample): the inner rows are not computed.
-        row(position_ - 1, ids[at + n - 1], last_row_);
+        {
+            const perf::Scope s(&breakdown_, perf::Part::dispatch);
+            row(position_ - 1, ids[at + n - 1], last_row_);
+        }
         has_row_ = true;
         if (progress && !progress()) {
             completed = false;
@@ -205,6 +224,7 @@ void FakeBackend::window(std::span<const std::int32_t> ids, std::span<float> log
     }
     begin_step();
     const std::int64_t start = position_;
+    const perf::Scope dispatch(&breakdown_, perf::Part::dispatch);
     if (logits.empty()) {
         row(start + static_cast<std::int64_t>(ids.size()) - 1, ids.back(), last_row_);
     } else {
@@ -226,6 +246,8 @@ std::int32_t FakeBackend::sample(const Sampling& s, std::uint64_t step) {
     if (!has_row_) {
         throw std::logic_error("FakeBackend::sample: no row fed since the last reset");
     }
+    const perf::Scope sampling(&breakdown_, perf::Part::sampling);
+    breakdown_.readback();
     const dense::Sampling d{.temperature = s.temperature, .top_p = s.top_p, .top_k = s.top_k, .seed = s.seed};
     const std::int32_t id = dense::sample_logits(last_row_, d, static_cast<std::int64_t>(step));
     ++generated_;

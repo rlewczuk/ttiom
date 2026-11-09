@@ -9,6 +9,9 @@
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <vector>
+
+#include "ttiom/perf/breakdown.hpp"
 
 // The seam between the request loop and the model (002-ENGINE/ENGINE spec § Seam). REQUESTS drives a Backend,
 // DEVICE implements it on the accelerator, FakeBackend (fake_backend.hpp) without one.
@@ -71,6 +74,11 @@ public:
     virtual std::int32_t sample(const Sampling&, std::uint64_t step) = 0;
     virtual Counters counters() const = 0;
     virtual bool save_profile() = 0;  // UsageProfile::save()'s result; also flushes the trace
+    // Totals since construction (as counters()); the engine takes deltas around each phase. perf.breakdown false:
+    // every ms 0, the counts still counted.
+    virtual perf::Totals breakdown() const { return {}; }
+    // The per-step segment records since the last call; perf.sync_segments only, else none.
+    virtual std::vector<perf::SegmentTimes> take_segments() { return {}; }
 };
 
 std::unique_ptr<Backend> make_fake_backend(const Config&, Notices&);

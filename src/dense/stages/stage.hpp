@@ -49,9 +49,10 @@ struct StageEnv {
     // Tensors both shapes' stages read (e.g. the RoPE tables), built by the first factory that needs them; owned
     // by the LayerStack, which outlives every stage.
     std::map<std::string, ttnn::Tensor, std::less<>>& shared;
-    int rows = 0;                 // the current step's valid rows
-    std::uint64_t step = 0;       // Runtime::run's count of this shape's steps; traced replays skip Stage::run
-    PointSink* points = nullptr;  // null in normal runs
+    int rows = 0;                          // the current step's valid rows
+    std::uint64_t step = 0;                // Runtime::run's count of this shape's steps; traced replays skip Stage::run
+    PointSink* points = nullptr;           // null in normal runs
+    perf::Breakdown* breakdown = nullptr;  // Config::breakdown
 
     void point(std::string_view name, int layer, ttnn::Tensor& t, const PointMap* map = nullptr) const {
         if (points != nullptr) {

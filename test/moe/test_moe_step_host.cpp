@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -586,4 +587,44 @@ TEST_CASE("MOE: trace and timings") {
             CHECK(t.layer_ms >= t.cpu_ms);
         }
     }
+}
+
+namespace {
+// A clock that moves 1 µs at every read: each scope charges a positive time.
+ttiom::perf::Breakdown::Clock::time_point ticking_time{};
+ttiom::perf::Breakdown::Clock::time_point ticking_now() {
+    ticking_time += std::chrono::microseconds(1);
+    return ticking_time;
+}
+}  // namespace
+
+TEST_CASE("MOE: breakdown: the host phases charge cold, promotion, routing, sync, device_b; writes per layer") {
+    using ttiom::perf::Part;
+    ttiom::perf::Breakdown bd(
+        ttiom::perf::Breakdown::Options{.timed = true, .sync_segments = false, .now = &ticking_now});
+    MoeOptions options;
+    options.overlap = false;  // cold waits for the device: device_b
+    options.breakdown = &bd;
+    Rig rig({uniform(4)}, options);
+    rig.world.slot = [](int, int e) { return e % 2 == 0 ? (e / 2) % 4 : -1; };
+    Driver d = rig.driver();
+    d.run(Mode::Decode, 0, 1);
+    const ttiom::perf::Totals before = bd.totals();
+    const std::size_t cold_writes = rig.world.cold_writes.size();
+    const std::size_t cold_runs = rig.world.cold_runs.size();
+    d.run(Mode::Decode, 1, 1);
+    const ttiom::perf::Totals t = bd.totals() - before;
+    REQUIRE(rig.world.cold_runs.size() > cold_runs);
+    for (const Part p : {Part::cold, Part::promotion, Part::routing, Part::sync, Part::device_b}) {
+        CAPTURE(static_cast<int>(p));
+        CHECK(t[p] > 0);
+    }
+    for (const Part p : {Part::device_a, Part::device_h, Part::dispatch, Part::engram, Part::sampling}) {
+        CAPTURE(static_cast<int>(p));
+        CHECK(t[p] == 0);
+    }
+    // L2: the Hot pick tables of each layer with slots; L3: the Cold staging's regions.
+    CHECK(t.writes == (std::size_t{kLayers} * kPickWrites) + (rig.world.cold_writes.size() - cold_writes));
+    CHECK(t.readbacks == 0);
+    CHECK(t.steps == 0);  // LayerStack's count
 }

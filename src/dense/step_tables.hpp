@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -66,8 +67,8 @@ public:
     StepTables(ttnn::MeshDevice&, int R);
 
     // Transfer P: every tensor written whole from the host tables, on CQ0, non-blocking. Throws
-    // std::invalid_argument for tables of another shape.
-    void write(const HostStepTables&);
+    // std::invalid_argument for tables of another shape. Returns the number of writes (16).
+    std::size_t write(const HostStepTables&);
 
     int R() const { return R_; }
     const ttnn::Tensor& positions() const { return positions_; }                // [1, R]

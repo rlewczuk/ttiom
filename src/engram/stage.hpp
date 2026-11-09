@@ -12,6 +12,7 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "ttiom/engram/engram.hpp"
+#include "ttiom/perf/breakdown.hpp"
 
 namespace ttiom::engram::detail {
 
@@ -40,6 +41,7 @@ struct State {
     std::vector<std::unique_ptr<Shape>> shapes;
     std::vector<std::byte> zeros;                  // one chunk of staging rows of zeros, the source of padding writes
     std::function<void(int layer, int R)> on_add;  // testing::on_add
+    perf::Breakdown* breakdown = nullptr;          // Config::breakdown
 
     Shape& shape(int R);  // std::out_of_range for a shape prepare did not allocate
     const Shape& shape(int R) const;

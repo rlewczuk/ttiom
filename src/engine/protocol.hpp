@@ -56,5 +56,7 @@ nlohmann::json error_object(std::string_view code, std::string_view message);
 std::string event_line(const nlohmann::json& event);
 Counters operator-(const Counters& a, const Counters& b);
 double per_second(std::int64_t n, double ms);  // 0 when ms is 0
+// One phase of final.timings.breakdown: steps, total_ms, every component, other_ms = total_ms − their sum, counts.
+nlohmann::json phase_breakdown(const perf::Totals&, double total_ms);
 
 }  // namespace ttiom::engine::protocol

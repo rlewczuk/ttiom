@@ -37,12 +37,13 @@ public:
         w_.add("allocate_scan");
         w_.scan_slots.assign(slots.begin(), slots.end());
     }
-    void write_picks(int layer, int R, std::span<const HotPick> hot) override {
+    int write_picks(int layer, int R, std::span<const HotPick> hot) override {
         w_.add("write_picks " + std::to_string(layer));
         w_.write_picks.push_back({.layer = layer, .R = R, .picks = {hot.begin(), hot.end()}});
         if (R == max_rows_) {
             prefill_layer_ = layer;
         }
+        return kPickWrites;
     }
     void enqueue(int layer, const SlotTensors&, const ttnn::Tensor& x_fp8, ttnn::Tensor&) override {
         if (static_cast<int>(x_fp8.logical_shape()[-2]) == max_rows_ && prefill_layer_ != layer) {

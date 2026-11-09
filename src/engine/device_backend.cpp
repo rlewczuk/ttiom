@@ -74,6 +74,8 @@ DeviceParams device_params(const Config& c) {
     p.moe.reproducible = c.get_bool("reproducible");
     p.moe.overlap = true;
     p.debug = c.get_string("log.level") == "debug";
+    p.breakdown = c.get_bool("perf.breakdown");
+    p.sync_segments = c.get_bool("perf.sync_segments");
     return p;
 }
 
@@ -107,7 +109,13 @@ auto at_step(std::string_view step, F&& f) {
 
 class DeviceBackend final : public Backend {
 public:
-    DeviceBackend(DeviceParams params, Notices& notices) : p_(std::move(params)), notices_(notices) {
+    DeviceBackend(DeviceParams params, Notices& notices) :
+        p_(std::move(params)),
+        notices_(notices),
+        breakdown_(perf::Breakdown::Options{.timed = p_.breakdown, .sync_segments = p_.sync_segments}) {
+        p_.dense.breakdown = &breakdown_;
+        p_.engram.breakdown = &breakdown_;
+        p_.moe.breakdown = &breakdown_;
         try {
             open();
         } catch (...) {
@@ -208,6 +216,9 @@ public:
         }
         return profile_->save();
     }
+
+    perf::Totals breakdown() const override { return breakdown_.totals(); }
+    std::vector<perf::SegmentTimes> take_segments() override { return breakdown_.take_segments(); }
 
 private:
     // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1).
@@ -327,6 +338,7 @@ private:
 
     DeviceParams p_;  // MoeStep refers to its placement and cache members
     Notices& notices_;
+    perf::Breakdown breakdown_;  // the stages' timers; before them, so it outlives them
     std::optional<ModelDir> dir_;
     std::thread lock_thread_;
     std::unique_ptr<TokenizerCodec> codec_;

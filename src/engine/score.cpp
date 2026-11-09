@@ -87,10 +87,14 @@ void run_score(Running& r) {
     r.begin();
     const auto vocab = static_cast<std::size_t>(r.info.vocab);
     std::vector<float> logits(window_rows * vocab);
+    const perf::Totals at_start = r.backend.breakdown();
     const auto start = Clock::now();
+    const bool timed = r.breakdown_timed();
+    double rows_ms = 0;  // score_row's host top-k: the score phase's sampling_ms
     std::int64_t emitted = 0;
     for (std::int64_t a = 0; a < n - 1; a += static_cast<std::int64_t>(window_rows)) {
         if (r.cancelled()) {
+            r.take_segments("score");
             r.final("cancel");
             return;
         }
@@ -101,13 +105,21 @@ void run_score(Running& r) {
             const std::int64_t pos = a + static_cast<std::int64_t>(row);
             const std::int32_t target = q.tokens[static_cast<std::size_t>(pos) + 1];
             const auto values = std::span<const float>(logits).subspan(row * vocab, vocab);
-            r.event(score_event(q.id, pos, target, score_row(values, target, r.info.eos)));
+            const auto t0 = timed ? Clock::now() : Clock::time_point{};
+            const ScoreRow row_result = score_row(values, target, r.info.eos);
+            if (timed) {
+                rows_ms += ms_between(t0, Clock::now());
+            }
+            r.event(score_event(q.id, pos, target, row_result));
         }
         emitted += static_cast<std::int64_t>(t);
         r.positions = emitted;
         r.timings.score_ms = ms_between(start, Clock::now());
+        r.timings.score = r.backend.breakdown() - at_start;
+        r.timings.score[perf::Part::sampling] += rows_ms;
         r.publish();
     }
+    r.take_segments("score");
     r.final("done");
 }
 

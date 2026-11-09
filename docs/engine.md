@@ -47,9 +47,10 @@ Every line on every stream is one JSON object with a `type`. Request ids are str
 |---|---|
 | `token` | `id`, `token`, `text` (the incremental UTF-8 piece, possibly empty; special tokens render as their text, so the client sees `</think>` and the EOS), `ms` (the step's wall time; for the first token, prefill plus sampling) |
 | `score` | `id`, `pos`, `target`, `logp`, `argmax`, `logp_argmax`, `logp_eos`, `top` (64 × `[id, logp]`); see Score requests |
-| `final` | `id`, `finish_reason`, `prompt_tokens`, `completion_tokens`, `positions` (score), `seed`, `reproducible`, `timings` {`queue_ms`, `tokenize_ms`, `prefill_ms`, `decode_ms`, `score_ms`, `prefill_tok_s`, `decode_tok_s`}, `stats` {`routed_picks`, `hot_picks`, `promotions`, `promotion_failures`, `evictions`} (this request's deltas); `stop_text` or `error` {`code`, `message`} when they apply |
+| `final` | `id`, `finish_reason`, `prompt_tokens`, `completion_tokens`, `positions` (score), `seed`, `reproducible`, `timings` {`queue_ms`, `tokenize_ms`, `prefill_ms`, `decode_ms`, `score_ms`, `prefill_tok_s`, `decode_tok_s`, `breakdown` (below)}, `stats` {`routed_picks`, `hot_picks`, `promotions`, `promotion_failures`, `evictions`} (this request's deltas); `stop_text` or `error` {`code`, `message`} when they apply |
 
 - Every `final` carries every field above but `positions`, `stop_text` and `error`; a value not known (a request that never started) is 0. In Reproducible Mode `seed` is 0.
+- `timings.breakdown` is `{"prefill": P, "decode": P, "score": P}`, the backend's per-component host timers over the same intervals as `prefill_ms`, `decode_ms` and `score_ms` (`docs/PERF.md` § Breakdown has the attribution rules and how to read them). Each `P` has `steps` (prefill chunks, decode or score windows), `total_ms` (the phase's `timings` value), the components `device_a_ms`, `device_b_ms`, `device_h_ms` (waits for the device, by the segment kind waited for), `dispatch_ms` (enqueueing segments: trace replays, eager ops' host dispatch), `cold_ms` (Cold Experts), `promotion_ms` (the Expert Cache's write gate, commit and apply), `engram_ms` (waits for Engram rows), `sync_ms` (host–device transfers), `routing_ms` (router picks, Hot/Cold split, Policy), `sampling_ms` (host sampling; a score request's rows), `other_ms` = `total_ms` − the sum of the others, and the counts `writes`, `readbacks`, `replays`. A phase that did not run is all 0. With `perf.breakdown=false` every component but `other_ms` is 0; the counts are still counted. The first sample after prefill counts in `decode`, as `decode_ms` does.
 - `finish_reason`: `stop` (EOS, unless `ignore_eos`), `length` (`max_tokens` reached, or prompt plus completion reached `context_length`), `done` (a score request finished), `cancel`, `error`.
 - The EOS token is emitted as a token and counted.
 - Stop strings are matched against the generated text, special tokens included. Text is not held back: the client trims after `stop_text`.
@@ -64,7 +65,7 @@ Every line on every stream is one JSON object with a `type`. Request ids are str
 | `warning` | `code`, `message` |
 | `error` | `code`, `message`, `id` when known |
 | `fatal` | `code`, `message`; the last line the engine writes |
-| `diag` | after each `final` of a request that started: `id`, its token counts, `prefill_tok_s`, `decode_tok_s`, `hot_share` (the share of routed picks that hit Hot Experts); more at `log.level` `debug` (below); and other code's text (below) |
+| `diag` | after each `final` of a request that started: `id`, its token counts, `prefill_tok_s`, `decode_tok_s`, `hot_share` (the share of routed picks that hit Hot Experts); more at `log.level` `debug` (below); and other code's text (below). With `perf.sync_segments`, after the request's diag, one `{"id", "perf_layers": {"phase", "steps", "a_ms": [40], "b_ms": [40], "h_ms"}}` per phase that ran (at any `log.level`): per-layer device ms of A_L (layer L−1's combine at its head) and B_L, and of H, each the median over the phase's steps |
 
 - The `config` event is the first stderr line of every run that reads its config (not of exit 2).
 - CMake records the commits at build time, or `unknown`.
@@ -79,6 +80,7 @@ Warning codes:
 | `promotion_failed` | CACHE could not promote an expert (it stays Cold) |
 | `io_cpus_ignored` | CACHE could not pin its I/O threads to `cache.io_cpus`; they run unpinned |
 | `profile_save_failed` | `UsageProfile::save()` failed; the engine goes on |
+| `perf_sync_segments` | at startup, `perf.sync_segments` is on: decode is slower, for diagnosis only |
 | `sampling_overridden` | Reproducible Mode replaced a request's sampling fields with greedy, seed 0 |
 | `unknown_cancel` | a cancel of an id that is neither queued nor running |
 
@@ -140,6 +142,8 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | `placement.profile.shipped_only` | bool, false: learned counts neither read nor written (forced true by `reproducible`) | `ProfileOptions::shipped_only` (`UsageProfile`); ENGINE's saves and trace flushes |
 | `placement.trace` | path, `""` = off | `TraceRecorder` (`open_trace()`, given to `MoeStep`) |
 | `log.level` | `"warning"`, `"info"` or `"debug"`; `"info"` | stderr; `debug` also turns on the device backend's shutdown diags |
+| `perf.breakdown` | bool, true | the backends' `perf::Breakdown` timers (`final.timings.breakdown`); false: no timers, components 0 but `other_ms` |
+| `perf.sync_segments` | bool, false | a `Finish` on CQ0 after every segment: exact per-kind device times and pure readback transfers, the `perf_layers` diag; slows decode, diagnosis only (warning `perf_sync_segments`) |
 
 The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_backend.cpp`). Each prefill chunk and each decode or score window is one step, numbered from 0 over the process's lifetime.
 

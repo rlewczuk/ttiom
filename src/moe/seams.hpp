@@ -26,7 +26,7 @@ public:
     virtual ~HotSeam() = default;
     virtual std::uint64_t scan_bytes(int slots) const = 0;
     virtual void allocate_scan(std::span<const std::uint16_t> slots) = 0;
-    virtual void write_picks(int layer, int R, std::span<const HotPick> picks) = 0;
+    virtual int write_picks(int layer, int R, std::span<const HotPick> picks) = 0;  // the writes it made
     virtual void enqueue(int layer, const SlotTensors& slots, const ttnn::Tensor& x_fp8, ttnn::Tensor& out) = 0;
 };
 

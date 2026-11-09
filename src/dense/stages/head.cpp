@@ -124,6 +124,8 @@ public:
         const int row = last_row(env_.rows);
         if (sampling.temperature == 0) {
             std::uint32_t id = 0;
+            perf::count_readback(env_.breakdown);
+            const perf::Scope read(env_.breakdown, perf::Part::sync);
             ttnn::copy_to_host(
                 env_.device.mesh_command_queue(0),
                 argmax_out_,
@@ -135,6 +137,7 @@ public:
             read_rows(row, 1);
         }
         const std::size_t at = static_cast<std::size_t>(row - read_first_) * vocab_;
+        const perf::Scope host(env_.breakdown, perf::Part::sampling);
         return sample_logits(std::span<const float>(host_).subspan(at, vocab_), sampling, position);
     }
 
@@ -153,6 +156,8 @@ private:
 
     // Rows [first, first + n) of logits_rm into host_ from its start, remembered for this step.
     void read_rows(int first, int n) {
+        perf::count_readback(env_.breakdown);
+        const perf::Scope read(env_.breakdown, perf::Part::sync);
         const std::size_t row_bytes = vocab_ * sizeof(float);
         ttnn::copy_to_host(
             env_.device.mesh_command_queue(0),

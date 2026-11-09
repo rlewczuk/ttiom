@@ -90,6 +90,7 @@ struct MoeStep::Impl {
         backend(std::move(b)), policy(std::move(p)), profile(prof), trace(t), options(std::move(o)) {}
 
     bool fixed() const { return options.reproducible || options.forced.has_value(); }
+    perf::Breakdown* bd() const { return options.breakdown; }
     int shape_rows(int rows) const { return rows <= decode_rows ? decode_rows : chunk_tokens; }
 
     moe::CacheSeam& the_cache() const {
@@ -176,9 +177,12 @@ struct MoeStep::Impl {
 
     void begin(const dense::Step& s) {
         moe::CacheSeam& c = the_cache();
-        c.pause_writes();
-        std::vector<placement::Result> r = c.commit();
-        results.insert(results.end(), r.begin(), r.end());
+        {
+            const perf::Scope gate(bd(), perf::Part::promotion);
+            c.pause_writes();
+            std::vector<placement::Result> r = c.commit();
+            results.insert(results.end(), r.begin(), r.end());
+        }
         if (s.start_pos == 0) {
             ++session;
         }
@@ -187,6 +191,7 @@ struct MoeStep::Impl {
     }
 
     void route(const dense::MoeInput& in) {
+        const perf::Scope routing(bd(), perf::Part::routing);
         close_layer();
         layer_start = Clock::now();
         moe::CacheSeam& c = the_cache();
@@ -216,7 +221,8 @@ struct MoeStep::Impl {
         counters.routed_picks += n;
         counters.hot_picks += hot_picks.size();
         if (placement.slots[in.layer] > 0) {
-            hot->write_picks(in.layer, shape_rows(in.rows), hot_picks);
+            const perf::Scope write(bd(), perf::Part::sync);
+            perf::count_writes(bd(), hot->write_picks(in.layer, shape_rows(in.rows), hot_picks));
         }
         pending = placement::LayerStep{
             .session = session,
@@ -251,24 +257,33 @@ struct MoeStep::Impl {
         const int R = shape_rows(in.rows);
         const std::size_t valid = static_cast<std::size_t>(in.rows) * kDim;
         if (!options.overlap) {
+            const perf::Scope wait(bd(), perf::Part::device_b);
             const auto t0 = Clock::now();
             work->wait_device();
             t.device_ms = ms_since(t0);
         }
         const bool any_cold = !cold_picks.empty();
         if (any_cold) {
+            const perf::Scope cold_scope(bd(), perf::Part::cold);
             const std::span<const bfloat16> xh = in.x_host();
             for (std::size_t i = 0; i < valid; ++i) {
                 x[i] = static_cast<float>(xh[i]);
             }
-            c.resume_writes();
+            {
+                const perf::Scope gate(bd(), perf::Part::promotion);
+                c.resume_writes();
+            }
             const auto t0 = Clock::now();
             cold->run(in.layer, std::span<const float>(x).first(valid), in.rows, cold_picks, std::span(y).first(valid));
             t.cpu_ms = ms_since(t0);
+            const perf::Scope gate(bd(), perf::Part::promotion);
             c.pause_writes();
         }
         int& prev = cold_rows[R];
-        for (const dense::E0Region& region : dense::e0_regions(prev, in.rows)) {
+        const perf::Scope write(bd(), perf::Part::sync);
+        const std::vector<dense::E0Region> regions = dense::e0_regions(prev, in.rows);
+        perf::count_writes(bd(), regions.size());
+        for (const dense::E0Region& region : regions) {
             const std::span<const float> src = (region.zero || !any_cold)
                                                    ? std::span<const float>{}
                                                    : std::span<const float>(y).subspan(
@@ -280,6 +295,7 @@ struct MoeStep::Impl {
         if (!pending || pending->layer != in.layer) {
             throw std::logic_error("MoeStep: cold() without route() of layer " + std::to_string(in.layer));
         }
+        const perf::Scope routing(bd(), perf::Part::routing);
         if (!options.forced) {
             policy->observe(*pending);
         }
@@ -288,9 +304,11 @@ struct MoeStep::Impl {
 
     void tick(placement::Phase phase, std::uint32_t tokens) {
         const placement::Tick t{.phase = phase, .tokens = tokens, .results = results, .hints = {}};
+        const perf::Scope routing(bd(), perf::Part::routing);
         placement::Decisions d;
         if (!options.forced) {
             d = policy->tick(t);
+            const perf::Scope apply(bd(), perf::Part::promotion);
             the_cache().apply(d);
         }
         if (trace != nullptr) {
@@ -308,6 +326,7 @@ struct MoeStep::Impl {
         } else {
             tick(phase_of(s.mode), rows);
         }
+        const perf::Scope gate(bd(), perf::Part::promotion);
         the_cache().resume_writes();
     }
 

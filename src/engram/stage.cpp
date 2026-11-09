@@ -112,7 +112,9 @@ EngramStage::EngramStage(const EngramFile& file, const Config& config) :
     owned_(lookup_source(file, config)),
     source_(*owned_),
     lookup_(&static_cast<detail::LookupSource&>(*owned_).lookup()),
-    state_(std::make_unique<detail::State>()) {}
+    state_(std::make_unique<detail::State>()) {
+    state_->breakdown = config.breakdown;
+}
 
 const Timings& EngramStage::timings() const {
     static const Timings kZero{};
@@ -171,14 +173,20 @@ void EngramStage::prepare(const ttiom::dense::Context& ctx) {
     st.zeros.assign(static_cast<std::size_t>(std::max(ctx.decode_rows, ctx.chunk_tokens)) * kRowBytes, std::byte{0});
 }
 
-void EngramStage::begin(const ttiom::dense::Step& step) { source_.begin(step); }
+void EngramStage::begin(const ttiom::dense::Step& step) {
+    const perf::Scope s(state_->breakdown, perf::Part::engram);
+    source_.begin(step);
+}
 
 void EngramStage::upload(const ttiom::dense::Step& step, int layer) {
     detail::State& st = *state_;
     const int rows = static_cast<int>(step.tokens.size());
     detail::Shape& s = st.shape(ttiom::dense::step_shape(rows, st.chunk_tokens));  // the R add gets
     ttnn::Tensor& staging = s.staging.at(layer);
-    const std::span<const bfloat16> src = source_.wait(layer);
+    const std::span<const bfloat16> src = [&] {
+        const perf::Scope wait(st.breakdown, perf::Part::engram);
+        return source_.wait(layer);
+    }();
     if (src.size() != static_cast<std::size_t>(rows) * kRowWidth) {
         throw std::invalid_argument(
             "EngramStage::upload: layer " + std::to_string(layer) + " rows hold " + std::to_string(src.size()) +
@@ -189,7 +197,10 @@ void EngramStage::upload(const ttiom::dense::Step& step, int layer) {
     auto& queue = st.device->mesh_command_queue(0);
     const auto* bytes = reinterpret_cast<const std::byte*>(src.data());
     int& staged = s.staged_rows.at(layer);
-    for (const ttiom::dense::E0Region& r : ttiom::dense::e0_regions(staged, rows)) {
+    const perf::Scope write(st.breakdown, perf::Part::sync);
+    const std::vector<ttiom::dense::E0Region> regions = ttiom::dense::e0_regions(staged, rows);
+    perf::count_writes(st.breakdown, regions.size());
+    for (const ttiom::dense::E0Region& r : regions) {
         const std::byte* from = r.zero ? st.zeros.data() : bytes + (static_cast<std::size_t>(r.first_row) * kRowBytes);
         ttnn::copy_to_device(
             queue,

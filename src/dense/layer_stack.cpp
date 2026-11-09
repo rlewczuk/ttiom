@@ -244,6 +244,9 @@ Runtime::Runtime(
         report.hooks.emplace_back("engram", measure(device, [&] { engram->prepare(*context); }));
     }
     report.hooks.emplace_back("moe", measure(device, [&] { moe.prepare(*context); }));
+    for (auto& s : shapes) {
+        s->env.breakdown = config.breakdown;
+    }
     report.trace_region = trace_region_bytes(device);
     report.free_dram = free_dram_bytes(device);
     report.print(std::clog);
@@ -300,7 +303,9 @@ void Runtime::write_e0(Shape& s, std::span<const std::int32_t> tokens) {
     const int rows = static_cast<int>(tokens.size());
     embedding->gather(tokens, std::span(s.e0_host).first(tokens.size() * s.row_bytes));
     auto& queue = device.mesh_command_queue(0);
-    for (const E0Region& r : e0_regions(s.e0_rows, rows)) {
+    const std::vector<E0Region> regions = e0_regions(s.e0_rows, rows);
+    perf::count_writes(config.breakdown, regions.size());
+    for (const E0Region& r : regions) {
         const std::byte* src = r.zero ? s.zero_host.data() : s.e0_host.data();
         ttnn::copy_to_device(
             queue,
@@ -311,7 +316,13 @@ void Runtime::write_e0(Shape& s, std::span<const std::int32_t> tokens) {
     s.e0_rows = rows;
 }
 
+// The whole blocking read counts as device_a: its wait for segment A and its transfer are not timed apart. An event
+// recorded after A and waited on before the read split them, but cost ~130-190 µs per readback (002-ENGINE/PERF/
+// BREAKDOWN runs-log); after a sync_segments Finish the read is the transfer alone.
 void Runtime::read_staging(Shape& s, int rows) {
+    perf::Breakdown* bd = config.breakdown;
+    perf::count_readback(bd);
+    const perf::Scope read(bd, bd != nullptr && bd->sync_segments() ? perf::Part::sync : perf::Part::device_a);
     const std::size_t bytes = static_cast<std::size_t>(rows) * s.staging_width * sizeof(float);
     ttnn::copy_to_host(
         device.mesh_command_queue(0),
@@ -381,6 +392,10 @@ void Runtime::run(const Step& step) {
         reset();
     }
     Shape& s = shape(R);
+    perf::Breakdown* bd = config.breakdown;
+    if (bd != nullptr) {
+        bd->step();
+    }
     const int rows = static_cast<int>(step.tokens.size());
     s.env.rows = rows;
     ++s.env.step;
@@ -394,9 +409,12 @@ void Runtime::run(const Step& step) {
     }
     moe.begin(step);
 
-    s.host_tables = compute_step_tables(layers, step.start_pos, rows, R);
-    s.tables.write(s.host_tables);
-    write_e0(s, step.tokens);
+    {
+        const perf::Scope upload(bd, perf::Part::sync);
+        s.host_tables = compute_step_tables(layers, step.start_pos, rows, R);
+        perf::count_writes(bd, s.tables.write(s.host_tables));
+        write_e0(s, step.tokens);
+    }
     s.env.point("embed", -1, s.buffers.embed_rows);
 
     const int k = args.n_activated_experts;
@@ -419,11 +437,36 @@ void Runtime::run(const Step& step) {
     };
     // A point sink is the eager mode: its points and runs_layer are host calls inside the segments.
     const bool replay = replays(R, replay_on, sink != nullptr);
+    const bool sync_segments = bd != nullptr && bd->sync_segments();
+    auto& queue = device.mesh_command_queue(0);
+    // Under sync_segments a Finish after every segment, its device time per kind and per layer.
     const auto run_segment = [&](SegmentId id) {
-        if (replay) {
-            traces.replay(id);
-        } else {
-            segment(s, id);
+        const auto t0 = sync_segments ? bd->now() : perf::Breakdown::Clock::time_point{};
+        {
+            const perf::Scope dispatch(bd, perf::Part::dispatch);
+            if (replay) {
+                traces.replay(id);
+                perf::count_replay(bd);
+            } else {
+                segment(s, id);
+            }
+        }
+        if (!sync_segments) {
+            return;
+        }
+        const perf::Part kind = id.kind == SegmentId::Kind::A   ? perf::Part::device_a
+                                : id.kind == SegmentId::Kind::B ? perf::Part::device_b
+                                                                : perf::Part::device_h;
+        {
+            const perf::Scope wait(bd, kind);
+            tt::tt_metal::distributed::Finish(queue);
+        }
+        const double ms = std::chrono::duration<double, std::milli>(bd->now() - t0).count();
+        perf::SegmentTimes& times = bd->segments();
+        switch (id.kind) {
+            case SegmentId::Kind::A: times.a_ms.at(static_cast<std::size_t>(id.layer)) = ms; break;
+            case SegmentId::Kind::B: times.b_ms.at(static_cast<std::size_t>(id.layer)) = ms; break;
+            case SegmentId::Kind::H: times.h_ms = ms; break;
         }
     };
     for (int layer = 0; layer < args.n_layers; ++layer) {
@@ -432,12 +475,15 @@ void Runtime::run(const Step& step) {
         }
         run_segment({.kind = SegmentId::Kind::A, .layer = layer});
         read_staging(s, rows);
-        s.stages.router(layer).pick(
-            layer,
-            std::span<const float>(s.staging_host).first(rows * s.staging_width),
-            rows,
-            std::span(s.picks).first(picks.size()),
-            std::span(s.weights).first(picks.size()));
+        {
+            const perf::Scope routing(bd, perf::Part::routing);
+            s.stages.router(layer).pick(
+                layer,
+                std::span<const float>(s.staging_host).first(rows * s.staging_width),
+                rows,
+                std::span(s.picks).first(picks.size()),
+                std::span(s.weights).first(picks.size()));
+        }
         const MoeInput in{
             .step = step, .layer = layer, .rows = rows, .k = k, .picks = picks, .weights = weights_, .x_host = x_host};
         moe.route(in);
@@ -482,7 +528,10 @@ std::unique_ptr<LayerStack> LayerStack::open(
 void LayerStack::run(const Step& step) { runtime_->run(step); }
 
 std::span<const float> LayerStack::logits() {
-    tt::tt_metal::distributed::Finish(runtime_->device.mesh_command_queue(0));
+    {
+        const perf::Scope wait(runtime_->config.breakdown, perf::Part::device_h);
+        tt::tt_metal::distributed::Finish(runtime_->device.mesh_command_queue(0));
+    }
     if (runtime_->last_shape == nullptr) {
         return {};
     }
@@ -493,7 +542,10 @@ int32_t LayerStack::sample(const Sampling& sampling) {
     if (runtime_->last_shape == nullptr) {
         throw std::logic_error("LayerStack::sample: no step has run");
     }
-    tt::tt_metal::distributed::Finish(runtime_->device.mesh_command_queue(0));
+    {
+        const perf::Scope wait(runtime_->config.breakdown, perf::Part::device_h);
+        tt::tt_metal::distributed::Finish(runtime_->device.mesh_command_queue(0));
+    }
     return runtime_->last_shape->stages.head().sample(sampling, runtime_->position);
 }
 

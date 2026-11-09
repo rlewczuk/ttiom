@@ -73,6 +73,15 @@ json perf_layers(std::string_view phase, const std::vector<perf::SegmentTimes>& 
         {"h_ms", over([](const perf::SegmentTimes& r) { return r.h_ms; })}};
 }
 
+// The perf_writes diag's object: the phase's writes per step, by class.
+json perf_writes(std::string_view phase, const perf::Totals& t) {
+    json j{{"phase", phase}, {"steps", t.steps}};
+    for (std::size_t i = 0; i < perf::kWrites; ++i) {
+        j[std::string(perf::kWriteNames[i])] = static_cast<double>(t.class_writes[i]) / static_cast<double>(t.steps);
+    }
+    return j;
+}
+
 }  // namespace
 
 // Everything the reader, the Step Thread and the fail()/request_stop() callers share. Lock order: queue_mutex
@@ -393,6 +402,17 @@ void Running::final(std::string_view reason, const json& extra) {
     }
     for (const auto& [phase, records] : segments_) {
         state_.emit(state_.err, {{"type", "diag"}, {"id", request.id}, {"perf_layers", perf_layers(phase, records)}});
+    }
+    if (state_.request_diag && state_.breakdown) {
+        for (const auto& [phase, t] :
+             {std::pair{"prefill", &timings.prefill},
+              std::pair{"decode", &timings.decode},
+              std::pair{"score", &timings.score}}) {
+            if (t->steps > 0) {
+                state_.emit(
+                    state_.err, {{"type", "diag"}, {"id", request.id}, {"perf_writes", perf_writes(phase, *t)}});
+            }
+        }
     }
     state_.check_out();
 }

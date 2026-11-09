@@ -43,8 +43,8 @@ public:
     // Host part (MoE route): writes layer's pick tables on CQ0; R = 32 or max_rows. Each pick's slot is below the
     // layer's slots, each (row, slot) at most once, rows below R, and at R = max_rows at most 6 picks per row;
     // otherwise std::invalid_argument, before any table changes. Prefill groups are also kept on the host for the
-    // next enqueue() of the layer. Returns the number of host → device writes it made (2 at R = 32, 4 or 0 at
-    // max_rows, 0 for a layer without slots).
+    // next enqueue() of the layer. Returns the number of host → device writes it made (at R = 32 one per table, mask
+    // and weights, whose bytes differ from its last write, 0 to 2; 4 or 0 at max_rows; 0 for a layer without slots).
     int write_picks(int layer, int R, std::span<const HotPick> picks);
     // Device part (MoE hot): only enqueues device work, on the calling (step) thread; at R = 32 the same ops on the
     // same buffers whatever the picks, so DENSE captures it in segment B_L.

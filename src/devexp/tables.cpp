@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <map>
 
 #include <cmath>
@@ -47,6 +49,42 @@ ScanTables scan_tables(int slots, std::span<const HotPick> picks) {
         t.weights[static_cast<std::size_t>(p.slot) * kScanRows + p.row] = p.weight;
     }
     return t;
+}
+
+namespace {
+
+constexpr std::size_t kTileElems = std::size_t{32} * 32;
+
+bool same_bits(const std::vector<float>& a, const std::vector<float>& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+}  // namespace
+
+ScanStage::ScanStage(int slots) :
+    last_(scan_tables(slots, {})),
+    mask_bits_(static_cast<std::size_t>(slots), 0),
+    tiles_(static_cast<std::size_t>(slots) * kTileElems, 0.0F) {}
+
+ScanStage::Changed ScanStage::update(std::span<const HotPick> picks) {
+    ScanTables next = scan_tables(static_cast<int>(mask_bits_.size()), picks);
+    const Changed c{.mask = !same_bits(last_.mask, next.mask), .weights = !same_bits(last_.weights, next.weights)};
+    if (c.mask) {
+        for (std::size_t s = 0; s < mask_bits_.size(); ++s) {
+            mask_bits_[s] = static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(next.mask[s]) >> 16);  // 0 or 1
+        }
+    }
+    if (c.weights) {
+        for (std::size_t s = 0; s < mask_bits_.size(); ++s) {
+            for (std::size_t r = 0; r < std::size_t{kScanRows}; ++r) {
+                // Rows 0-15 in face 0, 16-31 in face 2 (below it), 16 entries per face row.
+                const std::size_t at = (s * kTileElems) + (r < 16 ? 0 : 512) + ((r % 16) * 16);
+                tiles_[at] = next.weights[(s * kScanRows) + r];
+            }
+        }
+    }
+    last_ = std::move(next);
+    return c;
 }
 
 namespace {

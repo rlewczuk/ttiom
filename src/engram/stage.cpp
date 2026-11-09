@@ -199,7 +199,7 @@ void EngramStage::upload(const ttiom::dense::Step& step, int layer) {
     int& staged = s.staged_rows.at(layer);
     const perf::Scope write(st.breakdown, perf::Part::sync);
     const std::vector<ttiom::dense::E0Region> regions = ttiom::dense::e0_regions(staged, rows);
-    perf::count_writes(st.breakdown, regions.size());
+    perf::count_writes(st.breakdown, perf::Write::e, regions.size());
     for (const ttiom::dense::E0Region& r : regions) {
         const std::byte* from = r.zero ? st.zeros.data() : bytes + (static_cast<std::size_t>(r.first_row) * kRowBytes);
         ttnn::copy_to_device(

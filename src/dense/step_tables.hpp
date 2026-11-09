@@ -2,8 +2,10 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 #include <ttnn/device.hpp>
@@ -49,6 +51,50 @@ struct HostStepTables {
     std::vector<std::uint32_t> index_perm0, index_perm1, index_perm2;
 };
 
+// The 16 tables in StepTables' order, which the bits of changed_tables() follow.
+inline constexpr std::size_t kStepTables = 16;
+using TableMember = std::vector<std::uint32_t> HostStepTables::*;
+inline constexpr std::array<TableMember, kStepTables> kStepTableMembers{
+    &HostStepTables::positions,
+    &HostStepTables::group_pos2,
+    &HostStepTables::window_slots,
+    &HostStepTables::visible2,
+    &HostStepTables::visible1,
+    &HostStepTables::valid_len2,
+    &HostStepTables::valid_len1,
+    &HostStepTables::window_rows,
+    &HostStepTables::compressed_rows2,
+    &HostStepTables::compressed_rows1,
+    &HostStepTables::state_rows2,
+    &HostStepTables::candidate_pin,
+    &HostStepTables::head_row,
+    &HostStepTables::index_perm0,
+    &HostStepTables::index_perm1,
+    &HostStepTables::index_perm2};
+inline constexpr std::array<std::string_view, kStepTables> kStepTableNames{
+    "positions",
+    "group_pos2",
+    "window_slots",
+    "visible2",
+    "visible1",
+    "valid_len2",
+    "valid_len1",
+    "window_rows",
+    "compressed_rows2",
+    "compressed_rows1",
+    "state_rows2",
+    "candidate_pin",
+    "head_row",
+    "index_perm0",
+    "index_perm1",
+    "index_perm2"};
+
+// The tables as StepTables allocates them: every entry 0.
+HostStepTables zero_step_tables(int R);
+
+// Bit i set: table i of `next` differs from `last` (its contents or its size).
+std::uint32_t changed_tables(const HostStepTables& last, const HostStepTables& next);
+
 // Throws std::invalid_argument unless 0 <= rows <= R, rows + kWindow - 1 <= ring_slots() (no write overruns a
 // slot the step reads) and 0 <= start_pos, start_pos + rows <= context_length.
 HostStepTables compute_step_tables(const LayerTable&, std::int64_t start_pos, int rows, int R);
@@ -66,33 +112,33 @@ class StepTables {
 public:
     StepTables(ttnn::MeshDevice&, int R);
 
-    // Transfer P: every tensor written whole from the host tables, on CQ0, non-blocking. Throws
-    // std::invalid_argument for tables of another shape. Returns the number of writes (16).
+    // Transfer P: each tensor whose host table differs from the one last written to it (at first the zero-filled
+    // allocation) is written whole, on CQ0, non-blocking; the rest already hold their bytes. Throws
+    // std::invalid_argument for tables of another shape. Returns the number of writes (0 to 16).
     std::size_t write(const HostStepTables&);
 
     int R() const { return R_; }
-    const ttnn::Tensor& positions() const { return positions_; }                // [1, R]
-    const ttnn::Tensor& group_pos2() const { return group_pos2_; }              // [1, R]
-    const ttnn::Tensor& window_slots() const { return window_slots_; }          // [1, 1, R, kWindow]
-    const ttnn::Tensor& visible2() const { return visible2_; }                  // [R]
-    const ttnn::Tensor& visible1() const { return visible1_; }                  // [R]
-    const ttnn::Tensor& valid_len2() const { return valid_len2_; }              // [1, 1]
-    const ttnn::Tensor& valid_len1() const { return valid_len1_; }              // [1, 1]
-    const ttnn::Tensor& window_rows() const { return window_rows_; }            // [R]
-    const ttnn::Tensor& compressed_rows2() const { return compressed_rows2_; }  // [R]
-    const ttnn::Tensor& compressed_rows1() const { return compressed_rows1_; }  // [R]
-    const ttnn::Tensor& state_rows2() const { return state_rows2_; }            // [R]
-    const ttnn::Tensor& candidate_pin() const { return candidate_pin_; }        // [R]
-    const ttnn::Tensor& head_row() const { return head_row_; }                  // [R]
-    const ttnn::Tensor& index_perm(int ratio) const;                            // [1, 1, R, kListWidth]
-    std::int64_t start_pos() const { return start_pos_; }  // of the tables last written (host only)
+    const ttnn::Tensor& positions() const { return tensors_[0]; }         // [1, R]
+    const ttnn::Tensor& group_pos2() const { return tensors_[1]; }        // [1, R]
+    const ttnn::Tensor& window_slots() const { return tensors_[2]; }      // [1, 1, R, kWindow]
+    const ttnn::Tensor& visible2() const { return tensors_[3]; }          // [R]
+    const ttnn::Tensor& visible1() const { return tensors_[4]; }          // [R]
+    const ttnn::Tensor& valid_len2() const { return tensors_[5]; }        // [1, 1]
+    const ttnn::Tensor& valid_len1() const { return tensors_[6]; }        // [1, 1]
+    const ttnn::Tensor& window_rows() const { return tensors_[7]; }       // [R]
+    const ttnn::Tensor& compressed_rows2() const { return tensors_[8]; }  // [R]
+    const ttnn::Tensor& compressed_rows1() const { return tensors_[9]; }  // [R]
+    const ttnn::Tensor& state_rows2() const { return tensors_[10]; }      // [R]
+    const ttnn::Tensor& candidate_pin() const { return tensors_[11]; }    // [R]
+    const ttnn::Tensor& head_row() const { return tensors_[12]; }         // [R]
+    const ttnn::Tensor& index_perm(int ratio) const;                      // [1, 1, R, kListWidth]
+    std::int64_t start_pos() const { return start_pos_; }                 // of the tables last written (host only)
 
 private:
     ttnn::MeshDevice* device_;
     int R_;
-    ttnn::Tensor positions_, group_pos2_, window_slots_, visible2_, visible1_, valid_len2_, valid_len1_, window_rows_,
-        compressed_rows2_, compressed_rows1_, state_rows2_, candidate_pin_, head_row_, index_perm0_, index_perm1_,
-        index_perm2_;
+    std::array<ttnn::Tensor, kStepTables> tensors_;  // in kStepTableMembers' order
+    HostStepTables last_;                            // what each tensor holds
     std::int64_t start_pos_ = 0;
 };
 

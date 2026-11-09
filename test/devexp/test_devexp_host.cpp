@@ -15,6 +15,9 @@
 #include <utility>
 #include <vector>
 
+#include <ttnn/tensor/host_buffer/functions.hpp>
+#include <ttnn/tensor/tensor.hpp>
+
 #include "act_quant.hpp"
 #include "devexp/tables.hpp"
 #include "emulation.hpp"
@@ -264,6 +267,50 @@ TEST_SUITE("host") {
         const auto none = ttiom::devexp::scan_tables(4, {});
         CHECK(none.mask == std::vector<float>(4, 0.0F));
         CHECK(ttiom::devexp::scan_tables(0, {}).mask.empty());
+    }
+
+    TEST_CASE("scan stage: only changed tables are written; an unchanged layer, and one without picks, writes none") {
+        using ttiom::HotPick;
+        using ttiom::devexp::ScanStage;
+        ScanStage stage(4);
+        // The device tables start zero-filled: no picks is no change.
+        CHECK(stage.update({}) == ScanStage::Changed{.mask = false, .weights = false});
+        CHECK(stage.mask_bits() == std::vector<std::uint16_t>(4, 0));
+        const std::vector<HotPick> picks{{0, 40, 3, 0.25F}, {5, 7, 1, 0.5F}};
+        CHECK(stage.update(picks) == ScanStage::Changed{.mask = true, .weights = true});
+        CHECK(stage.mask_bits() == std::vector<std::uint16_t>{0, 0x3F80, 0, 0x3F80});  // bf16 1.0
+        CHECK(stage.update(picks) == ScanStage::Changed{.mask = false, .weights = false});
+        // The same slots with another weight: the mask stays.
+        const std::vector<HotPick> reweighted{{0, 40, 3, 0.75F}, {5, 7, 1, 0.5F}};
+        CHECK(stage.update(reweighted) == ScanStage::Changed{.mask = false, .weights = true});
+        // Back to no picks: both tables return to zero, the tiles included.
+        CHECK(stage.update({}) == ScanStage::Changed{.mask = true, .weights = true});
+        CHECK(std::all_of(stage.weight_tiles().begin(), stage.weight_tiles().end(), [](float w) { return w == 0.0F; }));
+        // A weight of -0 differs from +0 by its bits.
+        CHECK(stage.update(std::vector<HotPick>{{2, 1, 0, -0.0F}}).weights);
+        CHECK_THROWS_AS(stage.update(std::vector<HotPick>{{0, 1, 4, 1.0F}}), std::invalid_argument);
+        CHECK(ScanStage(0).update({}) == ScanStage::Changed{.mask = false, .weights = false});
+    }
+
+    TEST_CASE("scan stage: the weight tiles are the bytes TTNN's [1, S, 32, 1] fp32 TILE tensor holds") {
+        using ttiom::HotPick;
+        namespace mt = tt::tt_metal;
+        constexpr int S = 3;
+        std::vector<HotPick> picks;
+        picks.reserve(32);
+        for (int r = 0; r < 32; ++r) {
+            picks.push_back({r, 1, static_cast<std::int16_t>(r % S), 0.5F + static_cast<float>(r)});
+        }
+        ttiom::devexp::ScanStage stage(S);
+        stage.update(picks);
+        const auto table = ttiom::devexp::scan_tables(S, picks);
+        const mt::TensorSpec spec(
+            ttnn::Shape({1, S, 32, 1}),
+            mt::TensorLayout(ttnn::DataType::FLOAT32, mt::PageConfig(ttnn::Layout::TILE), mt::MemoryConfig{}));
+        const ttnn::Tensor host = ttnn::Tensor::from_vector(table.weights, spec);
+        const auto bytes = mt::host_buffer::get_as<float>(host);
+        REQUIRE(bytes.size() == stage.weight_tiles().size());
+        CHECK(std::equal(bytes.begin(), bytes.end(), stage.weight_tiles().begin()));
     }
 
     TEST_CASE("picks outside the contract are refused") {

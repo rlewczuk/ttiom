@@ -28,7 +28,7 @@ Each timer is a scope on the Step Thread; an inner scope pauses the outer one, s
 | `sampling_ms` | host sampling (`temperature` > 0); a score request's host log-softmax and top-64 |
 | `other_ms` | the rest: request handling, events, a score window's logits copy |
 
-Counts beside them: `writes`, `readbacks` (blocking reads) and `replays`. A decode step makes 81 replays (40 A, 40 B, H), 41 readbacks (40 L1, one T), and 16 P + 1 E0 + 2 E + 40 × (2 L2 + 1 L3) = 139 writes when every layer has slots (no L2 for a layer without).
+Counts beside them: `writes`, `readbacks` (blocking reads) and `replays`. A decode step makes 81 replays (40 A, 40 B, H), 41 readbacks (40 L1, one T), and at most 16 P + 1 E0 + 2 E + 40 × (2 L2 + 1 L3) = 139 writes (no L2 for a layer without slots); the P, L2 and L3 writes whose bytes the device already holds are skipped (§ Transfers).
 
 ### Reading the numbers
 
@@ -46,6 +46,22 @@ Counts beside them: `writes`, `readbacks` (blocking reads) and `replays`. A deco
 - `20261109-004653-speed` (default): prefill **70.5 tok/s**, decode **3.52 tok/s**, p50 284.1 ms. Per decode step: `device_a_ms` 231.1 (81 %), `cold_ms` 46.6 (16 %), `device_h_ms` 6.1, `sync_ms` 1.3, everything else under 0.2 each, `other_ms` 0.05; 139 writes, 41 readbacks, 81 replays. Prefill (8,192 tokens, 116.2 s): `cold_ms` 92.4 s (80 %), `device_a_ms` 15.5 s, `dispatch_ms` 7.4 s.
 - `20261109-003640-speed` (`perf.breakdown=false`, two engines): decode p50 284.25 ms, so the timers cost < 1 % (×0.9995).
 - `20261109-005208-speed` (`perf.sync_segments=true`): A_L 4.5–8.2 ms (median 5.2; layers 1 and 14 with the Engram add are the largest), B_L 0.86–2.1 ms (median 0.96), H 6.0 ms; Σ 272 ms of device time per step, against 1.0 / 0.21 / 3.8 ms in `docs/architecture.md` § 3.8.
+
+### Transfers
+
+The writes by class come in a `diag` after each request's `final` (with `perf.breakdown` on, at `log.level` `info`), one per phase that ran: `{"id", "perf_writes": {"phase", "steps", "p", "l2", "l3", "e0", "e"}}`, each the mean writes per step (`docs/engine.md` § stdout/stderr events). In a speed report they are in `default/engine.stderr.jsonl` (`grep perf_writes`). The classes are `docs/architecture.md` § 3.7's: P the step tables, L2 the Hot pick tables (mask and weights), L3 the Cold sum staging, E0 the embedding rows, E the Engram rows; their sum is `writes`.
+
+- P, L2 and L3 skip a write whose bytes the device already holds (§ 3.7), so their counts depend on the step: P ≈ 9.15 per decode step past position 1,023 (16 at a step after another shape), L2 2 per layer whose Hot picks changed since its last step, L3 one per layer with Cold picks plus one per run of layers without them.
+- Most of a small write's cost is its call. A write's cost is Δ`sync_ms` ÷ Δ`writes` between two runs that differ only in the skips: ≈ 2.7 µs for the L2 writes (run 4 against run 3 below), while P's 6.85 skipped writes were under the noise (≈ 0.01 ms). Removing the host `Tensor::from_vector` of each L2 write saved ≈ 6.4 µs a write, more than skipping it.
+
+SYNC's runs (2026-11-09, ttiom on the RelWithDebInfo packages 9d0df20ca0, one engine each; `.cswd/issues/002-ENGINE/PERF/SYNC/runs-log.md`):
+
+| run | change | decode `sync_ms` | P | L2 | L3 | E0 | E | writes | decode tok/s |
+|---|---|---|---|---|---|---|---|---|---|
+| `20261109-072751-speed` | base | 1.185 | 16 | 80 | 40 | 1 | 2 | 139.00 | 3.42 (`engram_ms` 7.8, slow reads) |
+| `20261109-073318-speed` | P skip | 1.194 | 9.15 | 80 | 40 | 1 | 2 | 132.15 | 3.51 |
+| `20261109-073759-speed` | L2 from preallocated bytes | 0.687 | 9.15 | 80 | 40 | 1 | 2 | 132.15 | 3.52 |
+| `20261109-074333-speed` | L2 and L3 skip | 0.638 | 9.15 | 61.58 | 40 | 1 | 2 | 113.73 | 3.52 |
 
 ## Host kernels (`hostexp_bench`)
 

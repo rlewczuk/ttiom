@@ -5,7 +5,10 @@
 
 #include <doctest/doctest.h>
 
+#include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 
 #include "ttiom/perf/breakdown.hpp"
 
@@ -13,6 +16,7 @@ using ttiom::perf::Breakdown;
 using ttiom::perf::Part;
 using ttiom::perf::Scope;
 using ttiom::perf::Totals;
+using ttiom::perf::Write;
 
 namespace {
 
@@ -63,31 +67,32 @@ TEST_SUITE("breakdown") {
         }
         b.add(Part::sampling, 2.0);
         b.step();
-        b.writes(3);
+        b.writes(Write::l2, 3);
         b.readback();
         b.replay();
         CHECK(b.totals().sum_ms() == 0.0);
         CHECK(b.totals().steps == 1);
         CHECK(b.totals().writes == 3);
+        CHECK(b.totals().class_writes[static_cast<std::size_t>(Write::l2)] == 3);
         CHECK(b.totals().readbacks == 1);
         CHECK(b.totals().replays == 1);
         {
             const Scope none(nullptr, Part::cold);
             advance(1);
         }
-        ttiom::perf::count_writes(nullptr, 2);
+        ttiom::perf::count_writes(nullptr, ttiom::perf::Write::p, 2);
         ttiom::perf::count_readback(nullptr);
         ttiom::perf::count_replay(nullptr);
     }
 
-    TEST_CASE("deltas: the difference of two snapshots is the work between them") {
+    TEST_CASE("deltas: the difference of two snapshots is the work between them, the writes by class too") {
         Breakdown b(fake());
         {
             const Scope s(&b, Part::dispatch);
             advance(2);
         }
         b.step();
-        b.writes(16);
+        b.writes(Write::p, 16);
         const Totals before = b.totals();
         {
             const Scope s(&b, Part::dispatch);
@@ -96,7 +101,11 @@ TEST_SUITE("breakdown") {
         b.add(Part::sampling, 1.5);
         b.step();
         b.step();
-        b.writes(139);
+        b.writes(Write::p, 9);
+        b.writes(Write::e0, 1);
+        b.writes(Write::e, 2);
+        b.writes(Write::l2, 20);
+        b.writes(Write::l3, 40);
         b.readback();
         b.replay();
         b.replay();
@@ -104,7 +113,8 @@ TEST_SUITE("breakdown") {
         CHECK(d[Part::dispatch] == doctest::Approx(5.0));
         CHECK(d[Part::sampling] == doctest::Approx(1.5));
         CHECK(d.steps == 2);
-        CHECK(d.writes == 139);
+        CHECK(d.writes == 72);
+        CHECK(d.class_writes == std::array<std::uint64_t, ttiom::perf::kWrites>{9, 20, 40, 1, 2});  // p, l2, l3, e0, e
         CHECK(d.readbacks == 1);
         CHECK(d.replays == 2);
     }

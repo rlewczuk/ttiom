@@ -28,6 +28,27 @@ struct ScanTables {
 };
 ScanTables scan_tables(int slots, std::span<const HotPick> picks);
 
+// One layer's scan tables as the device holds them, for HotExpertFfn's writes: the mask as bf16 bits, the weights as
+// the bytes of the [1, slots, 32, 1] fp32 TILE tensor (per slot one 32 x 32 tile of 16 x 16 faces, the rows'
+// weights in column 0, the rest 0). They start as the zero-filled allocation. update() stages the picks' tables and
+// says which of the two differ, bit for bit, from what was staged before: only those need a write.
+class ScanStage {
+public:
+    struct Changed {
+        bool mask = false, weights = false;
+        bool operator==(const Changed&) const = default;
+    };
+    explicit ScanStage(int slots);
+    Changed update(std::span<const HotPick> picks);  // checks the picks first (scan_tables)
+    const std::vector<std::uint16_t>& mask_bits() const { return mask_bits_; }
+    const std::vector<float>& weight_tiles() const { return tiles_; }
+
+private:
+    ScanTables last_;
+    std::vector<std::uint16_t> mask_bits_;
+    std::vector<float> tiles_;
+};
+
 // The prefill shape's grouped rows (ARCH § 5.2): each picked slot's rows, ascending, in groups of at most
 // kMaxGroupRows (larger groups split: the GEMM's per-core M stays small), the groups in ascending slot order,
 // cut into passes greedily. A pass of n groups pads them to n' x Mg rows: Mg the power of two in [32, 128] that

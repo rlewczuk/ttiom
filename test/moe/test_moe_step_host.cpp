@@ -277,12 +277,26 @@ TEST_CASE("MOE: cold sum rows") {
         CHECK(row(32, 2) == 0.0f);
 
         from = rig.world.cold_writes.size();
-        d.run(Mode::Decode, 50, 1);  // no Cold pick: a zero row, no Cold run
+        // No Cold pick, no Cold run: layer 0 zeroes the row layer 39 left; the staging, which every layer shares,
+        // then holds zeros for layers 1-39 already.
+        d.run(Mode::Decode, 50, 1);
         w = writes_of_step(from);
-        REQUIRE(w.size() == 40);
-        CHECK(std::all_of(w.begin(), w.end(), [](const ColdWrite& c) { return c.zero && c.rows == 1; }));
+        REQUIRE(w.size() == 1);
+        CHECK((w[0].first_row == 0 && w[0].rows == 1 && w[0].zero));
         CHECK(row(32, 0) == 0.0f);
         CHECK(rig.world.cold_runs.size() == 80);
+
+        from = rig.world.cold_writes.size();
+        d.run(Mode::Decode, 51, 1);  // zeros after zeros: the staging already holds them
+        CHECK(rig.world.cold_writes.size() == from);
+        d.run(Mode::Score, 0, 3);  // rows 0, 2 Cold again: written; then a step without Cold zeroes all 3 at once
+        from = rig.world.cold_writes.size();
+        d.run(Mode::Decode, 60, 1);
+        w = writes_of_step(from);
+        REQUIRE(w.size() == 1);
+        CHECK((w[0].first_row == 0 && w[0].rows == 3 && w[0].zero));
+        CHECK(row(32, 0) == 0.0f);
+        CHECK(row(32, 2) == 0.0f);
     }
     SUBCASE("chunk rows") {
         d.run(Mode::Prefill, 0, 40);
@@ -474,7 +488,10 @@ TEST_CASE("MOE: write gate") {
         if (layer % 2 == 1) {
             want.insert(want.end(), {"resume", "cold_run " + std::to_string(layer), "pause"});
         }
-        want.push_back("write_cold 32");
+        // An odd layer writes its Cold sum, an even one zeroes it again; layer 0 finds the staging still zero.
+        if (layer > 0) {
+            want.push_back("write_cold 32");
+        }
         want.push_back("observe " + std::to_string(layer));
         want.push_back("combine 32");
     }

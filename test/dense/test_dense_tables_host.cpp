@@ -569,3 +569,73 @@ TEST_CASE("check_step returns R and rejects bad steps") {
     CHECK_THROWS_AS(r_of(Mode::Prefill, 2'048, 2'049), std::invalid_argument);
     CHECK_THROWS_AS(r_of(Mode::Prefill, 2'048, 0, Logits::All), std::invalid_argument);
 }
+
+namespace {
+
+// The names of the tables a changed_tables() mask sets.
+std::set<std::string> named(std::uint32_t mask) {
+    std::set<std::string> names;
+    for (std::size_t i = 0; i < ttiom::dense::kStepTables; ++i) {
+        if (((mask >> i) & 1U) != 0) {
+            names.emplace(ttiom::dense::kStepTableNames.at(i));
+        }
+    }
+    return names;
+}
+
+}  // namespace
+
+TEST_CASE("changed_tables: a decode step past position 1,023 changes only the tables that depend on its parity") {
+    using ttiom::dense::changed_tables;
+    const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048);
+    const auto at = [&](std::int64_t p) { return compute_step_tables(table, p, 1, 32); };
+    // Every step: p, its window, its ring slot, its compressed ratio-4 row, the counts of p + 1 and the ratio-2
+    // state slot (written at an even p only).
+    const std::set<std::string> every{
+        "positions", "window_slots", "visible1", "valid_len1", "window_rows", "compressed_rows1", "state_rows2"};
+    std::set<std::string> odd = every;  // 4,000 → 4,001: (p + 1) div 2 moves
+    odd.insert({"visible2", "valid_len2"});
+    std::set<std::string> even = every;  // 4,001 → 4,002: p − p mod 2 and p div 2 move
+    even.insert({"group_pos2", "compressed_rows2"});
+    CHECK(named(changed_tables(at(4'000), at(4'001))) == odd);
+    CHECK(named(changed_tables(at(4'001), at(4'002))) == even);
+    std::set<std::string> block = even;  // 4,007 → 4,008: a new candidate block of 8
+    block.insert("candidate_pin");
+    CHECK(named(changed_tables(at(4'007), at(4'008))) == block);
+    CHECK(changed_tables(at(4'001), at(4'001)) == 0);
+    // Before position 1,023 the index lists still grow.
+    CHECK(named(changed_tables(at(600), at(601))).contains("index_perm2"));
+    CHECK_FALSE(named(changed_tables(at(1'100), at(1'101))).contains("index_perm2"));
+}
+
+TEST_CASE("changed_tables: from the zero-filled allocation, a first step writes every table that is not all zero") {
+    using ttiom::dense::changed_tables;
+    using ttiom::dense::zero_step_tables;
+    const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048);
+    const HostStepTables zeros = zero_step_tables(32);
+    CHECK(zeros.R == 32);
+    CHECK(zeros.positions == std::vector<std::uint32_t>(32, 0));
+    CHECK(zeros.index_perm1 == std::vector<std::uint32_t>(std::size_t{32} * 640, 0));
+    CHECK(zeros.valid_len1 == std::vector<std::uint32_t>{0});
+    CHECK(named(changed_tables(zeros, compute_step_tables(table, 0, 5, 32))).size() == 16);
+    // The warm-up's all-padding tables: the counts and positions stay 0.
+    const std::set<std::string> padding = named(changed_tables(zeros, compute_step_tables(table, 0, 0, 32)));
+    CHECK(padding.size() == 10);
+    for (const char* name : {"positions", "group_pos2", "visible2", "visible1", "valid_len2", "valid_len1"}) {
+        CAPTURE(name);
+        CHECK_FALSE(padding.contains(name));
+    }
+}
+
+TEST_CASE("changed_tables: a step with fewer rows rewrites the rows that turned into padding") {
+    using ttiom::dense::changed_tables;
+    const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048);
+    const HostStepTables window = compute_step_tables(table, 2'000, 16, 32);  // a score window
+    const HostStepTables decode = compute_step_tables(table, 2'016, 1, 32);
+    const std::set<std::string> changed = named(changed_tables(window, decode));
+    // head_row's 0 moves from row 15 to row 0; candidate_pin's rows 1..15 turn to sentinels.
+    for (const char* name : {"head_row", "candidate_pin", "positions", "index_perm0", "index_perm2"}) {
+        CAPTURE(name);
+        CHECK(changed.contains(name));
+    }
+}

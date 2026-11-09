@@ -146,7 +146,7 @@ void FakeBackend::begin_step() {
         ++record_.steps;
     }
     breakdown_.step();
-    breakdown_.writes(1);
+    breakdown_.writes(perf::Write::p, 1);
     if (step_ms_ > 0) {
         const auto t0 = breakdown_.now();
         {

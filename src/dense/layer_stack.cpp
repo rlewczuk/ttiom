@@ -304,7 +304,7 @@ void Runtime::write_e0(Shape& s, std::span<const std::int32_t> tokens) {
     embedding->gather(tokens, std::span(s.e0_host).first(tokens.size() * s.row_bytes));
     auto& queue = device.mesh_command_queue(0);
     const std::vector<E0Region> regions = e0_regions(s.e0_rows, rows);
-    perf::count_writes(config.breakdown, regions.size());
+    perf::count_writes(config.breakdown, perf::Write::e0, regions.size());
     for (const E0Region& r : regions) {
         const std::byte* src = r.zero ? s.zero_host.data() : s.e0_host.data();
         ttnn::copy_to_device(
@@ -412,7 +412,7 @@ void Runtime::run(const Step& step) {
     {
         const perf::Scope upload(bd, perf::Part::sync);
         s.host_tables = compute_step_tables(layers, step.start_pos, rows, R);
-        perf::count_writes(bd, s.tables.write(s.host_tables));
+        perf::count_writes(bd, perf::Write::p, s.tables.write(s.host_tables));
         write_e0(s, step.tokens);
     }
     s.env.point("embed", -1, s.buffers.embed_rows);

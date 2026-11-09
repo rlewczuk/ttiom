@@ -13,7 +13,6 @@
 #include <vector>
 
 #include <tt-metalium/allocator.hpp>
-#include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
 #include <tt-metalium/mesh_buffer.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
@@ -206,8 +205,9 @@ struct FfnViews {
 
 struct LayerTables {
     int slots = 0;
-    ttnn::Tensor mask;     // [1, 1, 1, S] bf16 ROW_MAJOR
-    ttnn::Tensor weights;  // [1, S, 32, 1] fp32 TILE
+    ttnn::Tensor mask;           // [1, 1, 1, S] bf16 ROW_MAJOR
+    ttnn::Tensor weights;        // [1, S, 32, 1] fp32 TILE
+    devexp::ScanStage stage{0};  // what mask and weights hold; write_scan() is their only writer
 };
 
 // One prefill pass's tables and buffers (devexp::PrefillPass), seen at its n' x Mg rows.
@@ -487,18 +487,22 @@ struct HotExpertFfn::State {
         return t;
     }
 
+    // Writes only the tables whose bytes changed; a non-blocking write copies its payload at the call.
     int write_scan(int layer, std::span<const HotPick> picks) {
-        const LayerTables& t = tables(layer);
-        const devexp::ScanTables host = devexp::scan_tables(t.slots, picks);
-        if (t.slots == 0) {
-            return 0;
+        tables(layer);  // the checks
+        LayerTables& t = layers[layer];
+        const devexp::ScanStage::Changed changed = t.stage.update(picks);
+        auto& queue = device.mesh_command_queue(0);
+        int writes = 0;
+        if (changed.mask) {
+            ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(t.stage.mask_bits().data()), t.mask);
+            ++writes;
         }
-        std::vector<bfloat16> mask(host.mask.begin(), host.mask.end());
-        ttnn::Tensor mask_device = t.mask;
-        ttnn::copy_to_device(ttnn::Tensor::from_vector(mask, t.mask.tensor_spec()), mask_device);
-        ttnn::Tensor weights_device = t.weights;
-        ttnn::copy_to_device(ttnn::Tensor::from_vector(host.weights, t.weights.tensor_spec()), weights_device);
-        return 2;
+        if (changed.weights) {
+            ttnn::copy_to_device(queue, reinterpret_cast<const std::byte*>(t.stage.weight_tiles().data()), t.weights);
+            ++writes;
+        }
+        return writes;
     }
 
     // ARCH § 5.2's scan mode: every op on the same buffers whatever the picks.
@@ -553,6 +557,7 @@ void HotExpertFfn::allocate_scan(std::span<const std::uint16_t> slots) {
     for (const std::uint16_t count : slots) {
         LayerTables t;
         t.slots = count;
+        t.stage = devexp::ScanStage(count);
         if (count > 0) {
             const std::uint32_t S = count;
             t.mask = s.zeros(mt::TensorSpec(

@@ -65,7 +65,7 @@ Every line on every stream is one JSON object with a `type`. Request ids are str
 | `warning` | `code`, `message` |
 | `error` | `code`, `message`, `id` when known |
 | `fatal` | `code`, `message`; the last line the engine writes |
-| `diag` | after each `final` of a request that started: `id`, its token counts, `prefill_tok_s`, `decode_tok_s`, `hot_share` (the share of routed picks that hit Hot Experts); more at `log.level` `debug` (below); and other code's text (below). With `perf.sync_segments`, after the request's diag, one `{"id", "perf_layers": {"phase", "steps", "a_ms": [40], "b_ms": [40], "h_ms"}}` per phase that ran (at any `log.level`): per-layer device ms of A_L (layer L−1's combine at its head) and B_L, and of H, each the median over the phase's steps |
+| `diag` | after each `final` of a request that started: `id`, its token counts, `prefill_tok_s`, `decode_tok_s`, `hot_share` (the share of routed picks that hit Hot Experts); more at `log.level` `debug` (below); and other code's text (below). With `perf.sync_segments`, after the request's diag, one `{"id", "perf_layers": {"phase", "steps", "a_ms": [40], "b_ms": [40], "h_ms"}}` per phase that ran (at any `log.level`): per-layer device ms of A_L (layer L−1's combine at its head) and B_L, and of H, each the median over the phase's steps. With `perf.breakdown` (at `log.level` `info` or `debug`), after those, one `{"id", "perf_writes": {"phase", "steps", "p", "l2", "l3", "e0", "e"}}` per phase that ran: its host → device writes per step by class (`docs/architecture.md` § 3.7; `docs/PERF.md` § Transfers) |
 
 - The `config` event is the first stderr line of every run that reads its config (not of exit 2).
 - CMake records the commits at build time, or `unknown`.

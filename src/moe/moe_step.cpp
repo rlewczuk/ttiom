@@ -69,7 +69,7 @@ struct MoeStep::Impl {
     std::vector<float> weights;
     std::vector<std::uint8_t> on_device;
 
-    std::map<int, int> cold_rows;  // per shape: the valid rows of its staging's last write
+    std::map<int, int> cold_rows;  // per shape: its staging may be non-zero only in rows below this
     std::uint32_t session = 0;
     std::uint32_t prompt_rows = 0;
     std::vector<placement::Result> results;  // since the last tick
@@ -222,7 +222,7 @@ struct MoeStep::Impl {
         counters.hot_picks += hot_picks.size();
         if (placement.slots[in.layer] > 0) {
             const perf::Scope write(bd(), perf::Part::sync);
-            perf::count_writes(bd(), hot->write_picks(in.layer, shape_rows(in.rows), hot_picks));
+            perf::count_writes(bd(), perf::Write::l2, hot->write_picks(in.layer, shape_rows(in.rows), hot_picks));
         }
         pending = placement::LayerStep{
             .session = session,
@@ -279,19 +279,26 @@ struct MoeStep::Impl {
             const perf::Scope gate(bd(), perf::Part::promotion);
             c.pause_writes();
         }
-        int& prev = cold_rows[R];
+        // The staging's rows from `dirty` on are 0. A layer without Cold picks only zeroes what is not 0 yet: zeros
+        // after zeros write nothing.
+        int& dirty = cold_rows[R];
         const perf::Scope write(bd(), perf::Part::sync);
-        const std::vector<dense::E0Region> regions = dense::e0_regions(prev, in.rows);
-        perf::count_writes(bd(), regions.size());
+        std::vector<dense::E0Region> regions;
+        if (any_cold) {
+            regions = dense::e0_regions(dirty, in.rows);
+            dirty = in.rows;
+        } else if (dirty > 0) {
+            regions.push_back({.first_row = 0, .rows = dirty, .zero = true});
+            dirty = 0;
+        }
+        perf::count_writes(bd(), perf::Write::l3, regions.size());
         for (const dense::E0Region& region : regions) {
-            const std::span<const float> src = (region.zero || !any_cold)
-                                                   ? std::span<const float>{}
-                                                   : std::span<const float>(y).subspan(
-                                                         static_cast<std::size_t>(region.first_row) * kDim,
-                                                         static_cast<std::size_t>(region.rows) * kDim);
+            const std::span<const float> src = region.zero ? std::span<const float>{}
+                                                           : std::span<const float>(y).subspan(
+                                                                 static_cast<std::size_t>(region.first_row) * kDim,
+                                                                 static_cast<std::size_t>(region.rows) * kDim);
             work->write_cold(R, region.first_row, region.rows, src);
         }
-        prev = in.rows;
         if (!pending || pending->layer != in.layer) {
             throw std::logic_error("MoeStep: cold() without route() of layer " + std::to_string(in.layer));
         }

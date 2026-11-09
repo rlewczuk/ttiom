@@ -307,7 +307,8 @@ TEST_SUITE("score") {
         const auto record = h.fake().record();
         REQUIRE(record.windows.size() == 1);
         CHECK(record.windows[0].length == 1);
-        const Lines diag = of(h.err().lines(), "diag", "s");
+        Lines diag = of(h.err().lines(), "diag", "s");
+        std::erase_if(diag, [](const json& l) { return l.contains("perf_writes"); });
         REQUIRE(diag.size() == 1);
         CHECK(diag[0].at("positions") == 1);
         CHECK(diag[0].contains("score_rows_s"));

@@ -43,13 +43,19 @@ inline constexpr std::array<std::string_view, kParts> kPartNames{
     "routing_ms",
     "sampling_ms"};
 
+// The classes of host → device writes (docs/architecture.md § 3.7), counted beside the total for the perf_writes diag.
+enum class Write : std::uint8_t { p, l2, l3, e0, e };
+inline constexpr std::size_t kWrites = 5;
+inline constexpr std::array<std::string_view, kWrites> kWriteNames{"p", "l2", "l3", "e0", "e"};
+
 // Totals since construction; the engine takes deltas around each phase.
 struct Totals {
     std::array<double, kParts> ms{};  // by Part
     std::uint64_t steps = 0;          // LayerStack::run calls (prefill chunks, decode and score windows)
     std::uint64_t writes = 0;         // host → device writes
-    std::uint64_t readbacks = 0;      // blocking device → host reads
-    std::uint64_t replays = 0;        // trace replays
+    std::array<std::uint64_t, kWrites> class_writes{};  // the same, by Write
+    std::uint64_t readbacks = 0;                        // blocking device → host reads
+    std::uint64_t replays = 0;                          // trace replays
 
     double& operator[](Part p) { return ms[static_cast<std::size_t>(p)]; }
     double operator[](Part p) const { return ms[static_cast<std::size_t>(p)]; }
@@ -69,6 +75,9 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     }
     d.steps = a.steps - b.steps;
     d.writes = a.writes - b.writes;
+    for (std::size_t i = 0; i < kWrites; ++i) {
+        d.class_writes[i] = a.class_writes[i] - b.class_writes[i];
+    }
     d.readbacks = a.readbacks - b.readbacks;
     d.replays = a.replays - b.replays;
     return d;
@@ -110,7 +119,10 @@ public:
             segments_.emplace_back();
         }
     }
-    void writes(std::uint64_t n) { totals_.writes += n; }
+    void writes(Write w, std::uint64_t n) {
+        totals_.writes += n;
+        totals_.class_writes[static_cast<std::size_t>(w)] += n;
+    }
     void readback() { ++totals_.readbacks; }
     void replay() { ++totals_.replays; }
     // An interval timed outside a scope (the engine's score rows): charged as is when timed.
@@ -172,9 +184,9 @@ private:
 using Scope = Breakdown::Scope;
 
 // The counts for a module's Breakdown*, which may be null.
-inline void count_writes(Breakdown* b, std::uint64_t n) {
+inline void count_writes(Breakdown* b, Write w, std::uint64_t n) {
     if (b != nullptr) {
-        b->writes(n);
+        b->writes(w, n);
     }
 }
 inline void count_readback(Breakdown* b) {

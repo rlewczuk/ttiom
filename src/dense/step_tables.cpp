@@ -7,7 +7,6 @@
 #include <cstddef>
 #include <stdexcept>
 #include <string>
-#include <utility>
 
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
@@ -127,62 +126,89 @@ HostStepTables compute_step_tables(const LayerTable& table, std::int64_t start_p
     return t;
 }
 
+HostStepTables zero_step_tables(int R) {
+    const auto n = static_cast<std::size_t>(R);
+    const std::vector<std::uint32_t> row(n, 0), lists(n * kListWidth, 0);
+    return HostStepTables{
+        .R = R,
+        .positions = row,
+        .group_pos2 = row,
+        .window_slots = std::vector<std::uint32_t>(n * kWindow, 0),
+        .visible2 = row,
+        .visible1 = row,
+        .valid_len2 = {0},
+        .valid_len1 = {0},
+        .window_rows = row,
+        .compressed_rows2 = row,
+        .compressed_rows1 = row,
+        .state_rows2 = row,
+        .candidate_pin = row,
+        .head_row = row,
+        .index_perm0 = lists,
+        .index_perm1 = lists,
+        .index_perm2 = lists,
+    };
+}
+
+std::uint32_t changed_tables(const HostStepTables& last, const HostStepTables& next) {
+    std::uint32_t mask = 0;
+    for (std::size_t i = 0; i < kStepTables; ++i) {
+        if (last.*kStepTableMembers[i] != next.*kStepTableMembers[i]) {
+            mask |= 1U << i;
+        }
+    }
+    return mask;
+}
+
 StepTables::StepTables(ttnn::MeshDevice& device, int R) : device_(&device), R_(R) {
     if (R < 1) {
         throw std::invalid_argument("step tables: R must be positive");
     }
     const auto r = static_cast<std::uint32_t>(R);
-    positions_ = zero_table(device, {1, r});
-    group_pos2_ = zero_table(device, {1, r});
-    window_slots_ = zero_table(device, {1, 1, r, kWindow});
-    visible2_ = zero_table(device, {r});
-    visible1_ = zero_table(device, {r});
-    valid_len2_ = zero_table(device, {1, 1});
-    valid_len1_ = zero_table(device, {1, 1});
-    window_rows_ = zero_table(device, {r});
-    compressed_rows2_ = zero_table(device, {r});
-    compressed_rows1_ = zero_table(device, {r});
-    state_rows2_ = zero_table(device, {r});
-    candidate_pin_ = zero_table(device, {r});
-    head_row_ = zero_table(device, {r});
-    index_perm0_ = zero_table(device, {1, 1, r, kListWidth});
-    index_perm1_ = zero_table(device, {1, 1, r, kListWidth});
-    index_perm2_ = zero_table(device, {1, 1, r, kListWidth});
+    const std::array<std::vector<std::uint32_t>, kStepTables> shapes{{
+        {1, r},
+        {1, r},
+        {1, 1, r, kWindow},
+        {r},
+        {r},
+        {1, 1},
+        {1, 1},
+        {r},
+        {r},
+        {r},
+        {r},
+        {r},
+        {r},
+        {1, 1, r, kListWidth},
+        {1, 1, r, kListWidth},
+        {1, 1, r, kListWidth},
+    }};
+    for (std::size_t i = 0; i < kStepTables; ++i) {
+        tensors_[i] = zero_table(device, shapes[i]);
+    }
+    last_ = zero_step_tables(R);
 }
 
 const ttnn::Tensor& StepTables::index_perm(int ratio) const {
-    switch (ratio) {
-        case 0: return index_perm0_;
-        case 1: return index_perm1_;
-        case 2: return index_perm2_;
-        default: throw std::invalid_argument("step tables: no index_perm for ratio " + std::to_string(ratio));
+    if (ratio < 0 || ratio > 2) {
+        throw std::invalid_argument("step tables: no index_perm for ratio " + std::to_string(ratio));
     }
+    return tensors_[13 + static_cast<std::size_t>(ratio)];
 }
 
 std::size_t StepTables::write(const HostStepTables& t) {
     if (t.R != R_) {
         throw std::invalid_argument("step tables: tables for R " + std::to_string(t.R) + ", not " + std::to_string(R_));
     }
+    const std::uint32_t changed = changed_tables(last_, t);
     std::size_t writes = 0;
-    for (auto [host, table] : {
-             std::pair{&t.positions, &positions_},
-             std::pair{&t.group_pos2, &group_pos2_},
-             std::pair{&t.window_slots, &window_slots_},
-             std::pair{&t.visible2, &visible2_},
-             std::pair{&t.visible1, &visible1_},
-             std::pair{&t.valid_len2, &valid_len2_},
-             std::pair{&t.valid_len1, &valid_len1_},
-             std::pair{&t.window_rows, &window_rows_},
-             std::pair{&t.compressed_rows2, &compressed_rows2_},
-             std::pair{&t.compressed_rows1, &compressed_rows1_},
-             std::pair{&t.state_rows2, &state_rows2_},
-             std::pair{&t.candidate_pin, &candidate_pin_},
-             std::pair{&t.head_row, &head_row_},
-             std::pair{&t.index_perm0, &index_perm0_},
-             std::pair{&t.index_perm1, &index_perm1_},
-             std::pair{&t.index_perm2, &index_perm2_},
-         }) {
-        write_whole(*device_, *host, *table);
+    for (std::size_t i = 0; i < kStepTables; ++i) {
+        if (((changed >> i) & 1U) == 0) {
+            continue;
+        }
+        const std::vector<std::uint32_t>& host = t.*kStepTableMembers[i];
+        write_whole(*device_, host, tensors_[i]);
+        last_.*kStepTableMembers[i] = host;
         ++writes;
     }
     start_pos_ = t.start_pos;

@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -18,6 +19,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -863,8 +865,12 @@ TEST_SUITE("requests") {
             REQUIRE(warnings.size() == 1);
             CHECK(warnings[0].at("code") == "promotion_failed");
             CHECK(of(err, "error").size() == 1);
-            const Lines diags = of(err, "diag");
+            Lines diags;
+            std::copy_if(err.begin(), err.end(), std::back_inserter(diags), [](const json& l) {
+                return l.at("type") == "diag" && !l.contains("perf_writes");
+            });
             if (std::string_view(level) == "info") {
+                CHECK(of(err, "diag").size() == 6);  // and per request a perf_writes per phase: prefill, decode
                 REQUIRE(diags.size() == 2);
                 CHECK(diags[0].at("id") == "a");
                 CHECK(diags[0].at("prompt_tokens") == 1);
@@ -935,7 +941,35 @@ TEST_SUITE("requests") {
             CHECK(p.at("total_ms").get<double>() > 0);
             CHECK(p.at("steps").get<int>() >= 1);
         }
-        CHECK(of(h.err().lines(), "diag").size() == 2);  // the request diags only: no perf_layers
+        CHECK(of(h.err().lines(), "diag").size() == 2);  // the request diags only: no perf_layers, no perf_writes
+    }
+
+    TEST_CASE("breakdown: one perf_writes diag per phase that ran, the writes per step by class") {
+        EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32"});
+        serve(
+            h,
+            {gen("g", {{"tokens", Ids(70, 7)}, {"max_tokens", 4}}),
+             json{{"type", "score"}, {"id", "s"}, {"tokens", Ids(20, 9)}}});
+        Lines writes;
+        const Lines err = h.err().lines();
+        std::copy_if(err.begin(), err.end(), std::back_inserter(writes), [](const json& l) {
+            return l.at("type") == "diag" && l.contains("perf_writes");
+        });
+        REQUIRE(writes.size() == 3);
+        const std::vector<std::tuple<std::string, std::string, int>> want{
+            {"g", "prefill", 3}, {"g", "decode", 3}, {"s", "score", 2}};
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CAPTURE(i);
+            const auto& [id, phase, steps] = want[i];
+            CHECK(writes[i].at("id") == id);
+            const json& w = writes[i].at("perf_writes");
+            CHECK(w.at("phase") == phase);
+            CHECK(w.at("steps") == steps);
+            CHECK(w.at("p") == 1.0);  // the fake backend's one write per step
+            for (const char* c : {"l2", "l3", "e0", "e"}) {
+                CHECK(w.at(c) == 0.0);
+            }
+        }
     }
 
     TEST_CASE("breakdown: perf.sync_segments gives the startup warning and one perf_layers diag per phase") {

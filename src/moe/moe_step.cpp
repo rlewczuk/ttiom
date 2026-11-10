@@ -69,6 +69,7 @@ struct MoeStep::Impl {
     std::vector<float> weights;
     std::vector<std::uint8_t> on_device;
 
+    bool cold_started = false;     // route() (or cold() with overlap off) started the layer's Cold job
     std::map<int, int> cold_rows;  // per shape: its staging may be non-zero only in rows below this
     std::uint32_t session = 0;
     std::uint32_t prompt_rows = 0;
@@ -88,6 +89,13 @@ struct MoeStep::Impl {
         placement::TraceRecorder* t,
         MoeOptions o) :
         backend(std::move(b)), policy(std::move(p)), profile(prof), trace(t), options(std::move(o)) {}
+    ~Impl() {
+        if (cold) {
+            cold->wait();  // before x and y go
+        }
+    }
+    Impl(const Impl&) = delete;
+    Impl& operator=(const Impl&) = delete;
 
     bool fixed() const { return options.reproducible || options.forced.has_value(); }
     perf::Breakdown* bd() const { return options.breakdown; }
@@ -177,6 +185,8 @@ struct MoeStep::Impl {
 
     void begin(const dense::Step& s) {
         moe::CacheSeam& c = the_cache();
+        cold->wait();  // a job left running by a throw between route() and cold()
+        cold_started = false;
         {
             const perf::Scope gate(bd(), perf::Part::promotion);
             c.pause_writes();
@@ -190,6 +200,8 @@ struct MoeStep::Impl {
         timings = {};
     }
 
+    // Cold first (docs/architecture.md § 3.2): with overlap on, the Cold job starts here, before the L2 write and
+    // B_L's enqueue, with the write gate still closed; cold() opens the gate, waits for it and closes the gate.
     void route(const dense::MoeInput& in) {
         const perf::Scope routing(bd(), perf::Part::routing);
         close_layer();
@@ -220,10 +232,7 @@ struct MoeStep::Impl {
         }
         counters.routed_picks += n;
         counters.hot_picks += hot_picks.size();
-        if (placement.slots[in.layer] > 0) {
-            const perf::Scope write(bd(), perf::Part::sync);
-            perf::count_writes(bd(), perf::Write::l2, hot->write_picks(in.layer, shape_rows(in.rows), hot_picks));
-        }
+        perf::mark(bd(), in.layer, perf::Event::split);
         pending = placement::LayerStep{
             .session = session,
             .phase = phase_of(in.step.mode),
@@ -233,6 +242,37 @@ struct MoeStep::Impl {
             .experts = std::span<const placement::Expert>(experts).first(n),
             .weights = std::span<const float>(weights).first(n),
             .on_device = std::span<const std::uint8_t>(on_device).first(n)};
+        if (options.overlap) {
+            start_cold(in);
+        }
+        try {
+            if (placement.slots[in.layer] > 0) {
+                const perf::Scope write(bd(), perf::Part::sync);
+                perf::count_writes(bd(), perf::Write::l2, hot->write_picks(in.layer, shape_rows(in.rows), hot_picks));
+            }
+        } catch (...) {
+            cold->wait();  // the job reads x and writes y: never left running past an exception
+            throw;
+        }
+        perf::mark(bd(), in.layer, perf::Event::l2_written);
+    }
+
+    // x to fp32 and the Cold job's start, if the layer has Cold picks.
+    void start_cold(const dense::MoeInput& in) {
+        cold_started = !cold_picks.empty();
+        if (!cold_started) {
+            return;
+        }
+        const perf::Scope cold_scope(bd(), perf::Part::cold);
+        const std::size_t valid = static_cast<std::size_t>(in.rows) * kDim;
+        const std::span<const bfloat16> xh = in.x_host();
+        for (std::size_t i = 0; i < valid; ++i) {
+            x[i] = static_cast<float>(xh[i]);
+        }
+        perf::mark(bd(), in.layer, perf::Event::pool_start);
+        const int spin = in.step.mode == dense::Mode::Prefill ? -1 : options.decode_spin_us;
+        cold->start(
+            in.layer, std::span<const float>(x).first(valid), in.rows, cold_picks, std::span(y).first(valid), spin);
     }
 
     void hot_phase(const dense::MoeDeviceInput& in) {
@@ -252,45 +292,59 @@ struct MoeStep::Impl {
     }
 
     void cold_phase(const dense::MoeInput& in) {
+        if (!pending || pending->layer != in.layer) {
+            throw std::logic_error("MoeStep: cold() without route() of layer " + std::to_string(in.layer));
+        }
+        const placement::LayerStep& step = *pending;
         moe::CacheSeam& c = the_cache();
         placement::LayerTiming& t = timings[in.layer];
         const int R = shape_rows(in.rows);
-        const std::size_t valid = static_cast<std::size_t>(in.rows) * kDim;
         if (!options.overlap) {
-            const perf::Scope wait(bd(), perf::Part::device_b);
-            const auto t0 = Clock::now();
-            work->wait_device();
-            t.device_ms = ms_since(t0);
-        }
-        const bool any_cold = !cold_picks.empty();
-        if (any_cold) {
-            const perf::Scope cold_scope(bd(), perf::Part::cold);
-            const std::span<const bfloat16> xh = in.x_host();
-            for (std::size_t i = 0; i < valid; ++i) {
-                x[i] = static_cast<float>(xh[i]);
+            {
+                const perf::Scope wait(bd(), perf::Part::device_b);
+                const auto t0 = Clock::now();
+                work->wait_device();
+                t.device_ms = ms_since(t0);
             }
+            start_cold(in);
+        }
+        if (cold_started) {
             {
                 const perf::Scope gate(bd(), perf::Part::promotion);
                 c.resume_writes();
             }
-            const auto t0 = Clock::now();
-            cold->run(in.layer, std::span<const float>(x).first(valid), in.rows, cold_picks, std::span(y).first(valid));
-            t.cpu_ms = ms_since(t0);
+            try {
+                observe(step);
+            } catch (...) {
+                cold->wait();  // no device call while the gate is open: close it before the error goes up
+                c.pause_writes();
+                throw;
+            }
+            const perf::Scope cold_scope(bd(), perf::Part::cold);
+            perf::mark(bd(), in.layer, perf::Event::wait_entered);
+            const host::JobTimes job = cold->wait();
+            perf::mark(bd(), in.layer, perf::Event::wait_returned);
+            perf::mark(bd(), in.layer, perf::Event::pool_first_task, job.first_task);
+            perf::mark(bd(), in.layer, perf::Event::pool_done, job.done);
+            t.cpu_ms = std::chrono::duration<float, std::milli>(job.done - job.start).count();
             const perf::Scope gate(bd(), perf::Part::promotion);
             c.pause_writes();
+        } else {
+            observe(step);
         }
         // The staging's rows from `dirty` on are 0. A layer without Cold picks only zeroes what is not 0 yet: zeros
         // after zeros write nothing.
         int& dirty = cold_rows[R];
         const perf::Scope write(bd(), perf::Part::sync);
         std::vector<dense::E0Region> regions;
-        if (any_cold) {
+        if (cold_started) {
             regions = dense::e0_regions(dirty, in.rows);
             dirty = in.rows;
         } else if (dirty > 0) {
             regions.push_back({.first_row = 0, .rows = dirty, .zero = true});
             dirty = 0;
         }
+        cold_started = false;
         perf::count_writes(bd(), perf::Write::l3, regions.size());
         for (const dense::E0Region& region : regions) {
             const std::span<const float> src = region.zero ? std::span<const float>{}
@@ -299,14 +353,17 @@ struct MoeStep::Impl {
                                                                  static_cast<std::size_t>(region.rows) * kDim);
             work->write_cold(R, region.first_row, region.rows, src);
         }
-        if (!pending || pending->layer != in.layer) {
-            throw std::logic_error("MoeStep: cold() without route() of layer " + std::to_string(in.layer));
-        }
+        perf::mark(bd(), in.layer, perf::Event::l3_written);
+    }
+
+    // The Policy's observe and the Usage Profile's count of the pending layer: host-only, so they run while the
+    // write gate is open.
+    void observe(const placement::LayerStep& step) {
         const perf::Scope routing(bd(), perf::Part::routing);
         if (!options.forced) {
-            policy->observe(*pending);
+            policy->observe(step);
         }
-        profile.count(*pending);
+        profile.count(step);
     }
 
     void tick(placement::Phase phase, std::uint32_t tokens) {

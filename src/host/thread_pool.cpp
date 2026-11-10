@@ -7,7 +7,9 @@
 #include <time.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cerrno>
 #include <charconv>
 #include <cstdint>
@@ -33,10 +35,13 @@ void sleep_us(std::uint64_t us) {
 
 }  // namespace
 
-// A run publishes its job by bumping generation (release). Every worker then claims
-// tasks from next until they run out and checks out through pending; the caller
-// returns only when all workers have checked out, so no worker still reads the job
-// when the next run overwrites it.
+// A job's tasks are numbered across its phases. One word, claim, holds (job, next task): a worker claims a task by
+// a CAS that also proves the job is still the one it read the phases of. start() first closes the old job's claim
+// (index kClosed), then writes the phases, then opens the new one; the phase fields are atomics (release stores,
+// acquire loads), so a worker that read a new job's fields sees the closed claim and its CAS fails. A task of phase
+// p is claimed only once done ≥ the phase's first index: done then counts exactly the earlier phases' tasks. The
+// worker that ends the last task stamps the end time and sets finished to the job; wait() watches finished, not
+// the workers, so a worker that wakes late delays nothing. The workers sleep on wake (a futex) after spin_us.
 struct ThreadPool::State {  // NOLINT(clang-analyzer-optin.performance.Padding): atomics on own cache lines
     struct alignas(64) Worker {
         State* state = nullptr;
@@ -45,20 +50,38 @@ struct ThreadPool::State {  // NOLINT(clang-analyzer-optin.performance.Padding):
         std::uint64_t rng = 0;  // xorshift64 state for the test jitter
         pthread_t thread{};
     };
+    struct PhaseSlot {
+        std::atomic<std::uint32_t> begin{0}, end{0};  // global task indices [begin, end)
+        std::atomic<TaskFn> fn{nullptr};
+        std::atomic<void*> ctx{nullptr};
+    };
+    static constexpr std::uint32_t kClosed = 0xFFFFFFFFU;
+    static std::uint64_t word(std::uint32_t job, std::uint32_t index) { return (std::uint64_t{job} << 32) | index; }
 
     int spin_us = 0;
     int jitter_us = 0;
     std::vector<Worker> workers;
 
-    alignas(64) std::atomic<std::uint64_t> generation{0};
-    alignas(64) std::atomic<std::size_t> next{0};
-    alignas(64) std::atomic<int> pending{0};
+    alignas(64) std::atomic<std::uint32_t> wake{0};  // bumped per job; the workers' futex
+    alignas(64) std::atomic<std::uint64_t> claim{word(0, kClosed)};
+    alignas(64) std::atomic<std::uint32_t> done{0};
+    alignas(64) std::atomic<std::uint32_t> finished{0};  // the last job whose last task ended
+    std::atomic<std::uint32_t> n_phases{0}, total{0};
+    std::array<PhaseSlot, kMaxPhases> phases;
+    std::atomic<bool> stop{false};
+    std::atomic<int> job_spin_us{-1};  // the last job's spin; -1: spin_us
 
-    // The job; written by the caller before the generation bump, read by workers after it.
-    alignas(64) std::size_t n_tasks = 0;
-    TaskFn fn = nullptr;
-    void* ctx = nullptr;
-    bool stop = false;
+    // The caller's; first_task and done are written by the workers before finished's release.
+    std::uint32_t job = 0;
+    bool in_flight = false;
+    std::atomic<std::int64_t> first_task_ns{0};
+    std::int64_t done_ns = 0;
+    JobTimes times;
+
+    static std::int64_t now_ticks() { return std::chrono::steady_clock::now().time_since_epoch().count(); }
+    static std::chrono::steady_clock::time_point at(std::int64_t ticks) {
+        return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(ticks));
+    }
 
     static void* entry(void* arg) {
         auto* worker = static_cast<Worker*>(arg);
@@ -66,10 +89,12 @@ struct ThreadPool::State {  // NOLINT(clang-analyzer-optin.performance.Padding):
         return nullptr;
     }
 
-    std::uint64_t wait_for_change(std::uint64_t seen) const {
-        const std::uint64_t deadline = now_ns() + static_cast<std::uint64_t>(spin_us) * 1000U;
+    std::uint32_t wait_for_change(std::uint32_t seen) const {
+        const int job_spin = job_spin_us.load(std::memory_order_relaxed);
+        const std::uint64_t deadline =
+            now_ns() + static_cast<std::uint64_t>(job_spin >= 0 ? job_spin : spin_us) * 1000U;
         for (;;) {
-            const std::uint64_t g = generation.load(std::memory_order_acquire);
+            const std::uint32_t g = wake.load(std::memory_order_acquire);
             if (g != seen) {
                 return g;
             }
@@ -79,42 +104,79 @@ struct ThreadPool::State {  // NOLINT(clang-analyzer-optin.performance.Padding):
             __builtin_ia32_pause();
         }
         for (;;) {
-            generation.wait(seen, std::memory_order_acquire);
-            const std::uint64_t g = generation.load(std::memory_order_acquire);
+            wake.wait(seen, std::memory_order_acquire);
+            const std::uint32_t g = wake.load(std::memory_order_acquire);
             if (g != seen) {
                 return g;
             }
         }
     }
 
-    void work(Worker& self) {
-        std::uint64_t seen = 0;
+    // Claims and runs the current job's tasks until none is left. Returns when the claim index reaches its end, is
+    // closed, or the job changes.
+    void drain(int worker, std::uint64_t& rng) {
+        std::uint64_t c = claim.load(std::memory_order_acquire);
+        const std::uint32_t j = static_cast<std::uint32_t>(c >> 32);
         for (;;) {
-            seen = wait_for_change(seen);
-            if (stop) {
+            if (static_cast<std::uint32_t>(c >> 32) != j) {
                 return;
             }
-            for (;;) {
-                const std::size_t task = next.fetch_add(1, std::memory_order_relaxed);
-                if (task >= n_tasks) {
-                    break;
-                }
-                if (jitter_us > 0) {
-                    self.rng ^= self.rng << 13;
-                    self.rng ^= self.rng >> 7;
-                    self.rng ^= self.rng << 17;
-                    sleep_us(self.rng % (static_cast<std::uint64_t>(jitter_us) + 1));
-                }
-                fn(ctx, task, self.index);
+            const std::uint32_t i = static_cast<std::uint32_t>(c);
+            const std::uint32_t n = total.load(std::memory_order_acquire);
+            if (i >= n) {
+                return;
             }
-            pending.fetch_sub(1, std::memory_order_release);
+            const std::uint32_t np = n_phases.load(std::memory_order_acquire);
+            std::uint32_t p = 0;
+            while (p + 1 < np && i >= phases[p].end.load(std::memory_order_acquire)) {
+                ++p;
+            }
+            const PhaseSlot& ph = phases[p];
+            const std::uint32_t begin = ph.begin.load(std::memory_order_acquire);
+            const TaskFn fn = ph.fn.load(std::memory_order_acquire);
+            void* const ctx = ph.ctx.load(std::memory_order_acquire);
+            if (done.load(std::memory_order_acquire) < begin) {  // the phase before is still running
+                __builtin_ia32_pause();
+                c = claim.load(std::memory_order_acquire);
+                continue;
+            }
+            if (!claim.compare_exchange_weak(c, c + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                continue;  // c holds the current word
+            }
+            if (i == 0) {
+                first_task_ns.store(now_ticks(), std::memory_order_relaxed);
+            }
+            if (jitter_us > 0) {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                sleep_us(rng % (static_cast<std::uint64_t>(jitter_us) + 1));
+            }
+            fn(ctx, i - begin, worker);
+            if (done.fetch_add(1, std::memory_order_acq_rel) + 1 == n) {
+                done_ns = now_ticks();
+                finished.store(j, std::memory_order_release);
+                return;
+            }
+            c = claim.load(std::memory_order_acquire);
+        }
+    }
+
+    void work(Worker& self) {
+        std::uint32_t seen = 0;
+        for (;;) {
+            seen = wait_for_change(seen);
+            if (stop.load(std::memory_order_acquire)) {
+                return;
+            }
+            drain(self.index, self.rng);
         }
     }
 
     void stop_and_join(std::size_t started) {
-        stop = true;
-        generation.fetch_add(1, std::memory_order_release);
-        generation.notify_all();
+        stop.store(true, std::memory_order_release);
+        wake.fetch_add(1, std::memory_order_release);
+        wake.notify_all();
         for (std::size_t i = 0; i < started; ++i) {
             pthread_join(workers[i].thread, nullptr);
         }
@@ -174,7 +236,10 @@ ThreadPool::ThreadPool(ThreadPoolOptions options) : state_(std::make_unique<Stat
     }
 }
 
-ThreadPool::~ThreadPool() { state_->stop_and_join(state_->workers.size()); }
+ThreadPool::~ThreadPool() {
+    wait();
+    state_->stop_and_join(state_->workers.size());
+}
 
 int ThreadPool::size() const { return static_cast<int>(state_->workers.size()); }
 
@@ -185,22 +250,64 @@ int ThreadPool::cpu_of(int worker) const {
     return state_->workers[static_cast<std::size_t>(worker)].cpu;
 }
 
-void ThreadPool::run_tasks(std::size_t n_tasks, TaskFn fn, void* ctx) {
-    if (n_tasks == 0) {
+void ThreadPool::start(std::span<const Phase> phases, int spin_us) {
+    State& s = *state_;
+    if (s.in_flight) {
+        throw std::logic_error("ThreadPool::start: a job is in flight");
+    }
+    if (phases.size() > kMaxPhases) {
+        throw std::invalid_argument("ThreadPool::start: more than " + std::to_string(kMaxPhases) + " phases");
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    std::uint32_t total = 0;
+    for (const Phase& p : phases) {
+        if (p.n_tasks >= State::kClosed - total) {
+            throw std::invalid_argument("ThreadPool::start: 2^32 - 1 or more tasks");
+        }
+        total += static_cast<std::uint32_t>(p.n_tasks);
+    }
+    if (total == 0) {
+        s.times = {t0, t0, t0};
         return;
     }
+    const std::uint32_t job = ++s.job;
+    s.claim.store(State::word(job, State::kClosed), std::memory_order_seq_cst);
+    std::uint32_t begin = 0;
+    for (std::size_t i = 0; i < phases.size(); ++i) {
+        State::PhaseSlot& slot = s.phases[i];
+        slot.begin.store(begin, std::memory_order_release);
+        begin += static_cast<std::uint32_t>(phases[i].n_tasks);
+        slot.end.store(begin, std::memory_order_release);
+        slot.fn.store(phases[i].fn, std::memory_order_release);
+        slot.ctx.store(phases[i].ctx, std::memory_order_release);
+    }
+    s.n_phases.store(static_cast<std::uint32_t>(phases.size()), std::memory_order_release);
+    s.total.store(total, std::memory_order_release);
+    s.done.store(0, std::memory_order_release);
+    s.times.start = t0;
+    s.in_flight = true;
+    s.job_spin_us.store(spin_us < 0 ? -1 : spin_us, std::memory_order_relaxed);
+    s.claim.store(State::word(job, 0), std::memory_order_release);
+    s.wake.fetch_add(1, std::memory_order_release);
+    s.wake.notify_all();
+}
+
+void ThreadPool::wait() {
     State& s = *state_;
-    s.n_tasks = n_tasks;
-    s.fn = fn;
-    s.ctx = ctx;
-    s.next.store(0, std::memory_order_relaxed);
-    s.pending.store(size(), std::memory_order_relaxed);
-    s.generation.fetch_add(1, std::memory_order_release);
-    s.generation.notify_all();
-    while (s.pending.load(std::memory_order_acquire) != 0) {
+    if (!s.in_flight) {
+        return;
+    }
+    while (s.finished.load(std::memory_order_acquire) != s.job) {
         __builtin_ia32_pause();
     }
+    s.in_flight = false;
+    s.times.first_task = State::at(s.first_task_ns.load(std::memory_order_relaxed));
+    s.times.done = State::at(s.done_ns);
 }
+
+bool ThreadPool::busy() const { return state_->in_flight; }
+
+JobTimes ThreadPool::last_job() const { return state_->times; }
 
 std::vector<int> parse_cpu_list(std::string_view list) {
     const auto is_space = [](char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; };

@@ -7,12 +7,14 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 
 #include "ttiom/perf/breakdown.hpp"
 
 using ttiom::perf::Breakdown;
+using ttiom::perf::Event;
 using ttiom::perf::Part;
 using ttiom::perf::Scope;
 using ttiom::perf::Totals;
@@ -135,5 +137,34 @@ TEST_SUITE("breakdown") {
         CHECK(records[0].a_ms[3] == 1.25);
         CHECK(records[1].h_ms == 2.0);
         CHECK(b.take_segments().empty());
+    }
+
+    TEST_CASE("layer_events: offsets from the layer's landing, NaN where not reached; no-ops when off") {
+        Breakdown off(fake());
+        off.step();
+        off.landed(0);
+        off.mark(0, Event::picks);
+        CHECK(off.take_segments().empty());
+
+        Breakdown b({.layer_events = true, .now = &fake_now});
+        b.step();
+        b.landed(2);
+        advance(3);
+        b.mark(2, Event::picks);
+        b.landed(3);
+        b.mark(2, Event::pool_done, fake_now() + std::chrono::milliseconds(1));
+        advance(2);
+        b.mark(2, Event::a_next_enqueued);
+        b.mark(3, Event::split);
+        const auto records = b.take_segments();
+        REQUIRE(records.size() == 1);
+        const auto& e = records[0].events;
+        CHECK(e[2][static_cast<std::size_t>(Event::picks)] == 3.0F);
+        CHECK(e[2][static_cast<std::size_t>(Event::pool_done)] == 4.0F);
+        CHECK(e[2][static_cast<std::size_t>(Event::a_next_enqueued)] == 5.0F);
+        CHECK(e[3][static_cast<std::size_t>(Event::split)] == 2.0F);
+        CHECK(std::isnan(e[2][static_cast<std::size_t>(Event::split)]));
+        CHECK(std::isnan(e[0][static_cast<std::size_t>(Event::picks)]));
+        CHECK(records[0].a_ms[0] == 0.0);
     }
 }

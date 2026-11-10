@@ -65,7 +65,7 @@ Every line on every stream is one JSON object with a `type`. Request ids are str
 | `warning` | `code`, `message` |
 | `error` | `code`, `message`, `id` when known |
 | `fatal` | `code`, `message`; the last line the engine writes |
-| `diag` | after each `final` of a request that started: `id`, its token counts, `prefill_tok_s`, `decode_tok_s`, `hot_share` (the share of routed picks that hit Hot Experts); more at `log.level` `debug` (below); and other code's text (below). With `perf.sync_segments`, after the request's diag, one `{"id", "perf_layers": {"phase", "steps", "a_ms": [40], "b_ms": [40], "h_ms"}}` per phase that ran (at any `log.level`): per-layer device ms of A_L (layer L−1's combine at its head) and B_L, and of H, each the median over the phase's steps. With `perf.breakdown` (at `log.level` `info` or `debug`), after those, one `{"id", "perf_writes": {"phase", "steps", "p", "l2", "l3", "e0", "e"}}` per phase that ran: its host → device writes per step by class (`docs/architecture.md` § 3.7; `docs/PERF.md` § Transfers) |
+| `diag` | after each `final` of a request that started: `id`, its token counts, `prefill_tok_s`, `decode_tok_s`, `hot_share` (the share of routed picks that hit Hot Experts); more at `log.level` `debug` (below); and other code's text (below). With `perf.sync_segments`, after the request's diag, one `{"id", "perf_layers": {"phase", "steps", "a_ms": [40], "b_ms": [40], "h_ms"}}` per phase that ran (at any `log.level`): per-layer device ms of A_L (layer L−1's combine at its head) and B_L, and of H, each the median over the phase's steps. With `perf.breakdown` (at `log.level` `info` or `debug`), after those, one `{"id", "perf_writes": {"phase", "steps", "p", "l2", "l3", "e0", "e"}}` per phase that ran: its host → device writes per step by class (`docs/architecture.md` § 3.7; `docs/PERF.md` § Transfers). With `perf.layer_events`, one `{"id", "perf_events": {"phase", "steps", "layers": {event: [40]}, "median": {event}}}` per phase that ran: each event's ms after its layer's L1 readback returned, the per-layer median over the phase's steps (null where a layer never reached it) and the median over all its layer steps |
 
 - The `config` event is the first stderr line of every run that reads its config (not of exit 2).
 - CMake records the commits at build time, or `unknown`.
@@ -116,6 +116,7 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | `threads.aux_cpus` | cpulist, non-empty, rule: `"16-31"` (every non-first CPU) | ENGINE: `move_other_threads` at startup, the stdin reader, watchdog and signal threads; DENSE: `DeviceConfig::metal_thread_cpus` (tt-metal's threads, inherited at the device open) |
 | `host.cpus` | cpulist, non-empty, rule: `"2-15"` | HOSTEXP: `ThreadPoolOptions::cpus`, the Cold Expert pool |
 | `host.spin_us` | int ≥ 0, 2000 | HOSTEXP: `ThreadPoolOptions::spin_us` |
+| `host.decode_spin_us` | int ≥ 0, 10000 | MOE: the Cold Expert pool's spin after each decode or score layer's Cold job (`ThreadPool::start`'s `spin_us`), instead of `host.spin_us`: longer than the device work between two layers' jobs (A_L, 5–8 ms here), so the workers never sleep inside a decode step; a worker woken from its futex ran the next job ≈ 0.3 ms slower (`docs/PERF.md` § Overlap gap). Prefill chunks keep `host.spin_us` |
 | `engram.decode_readers` | int ≥ 1, 4 | ENGRAM: `engram::Config::decode_readers` |
 | `engram.batch_readers` | int ≥ 1, 16 | ENGRAM: `engram::Config::batch_readers` |
 | `engram.cpus` | cpulist, non-empty, rule: `"18-31"` | ENGRAM: `engram::Config::cpus` (the readers); the mask of the Host Variant lock thread |
@@ -144,6 +145,7 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | `log.level` | `"warning"`, `"info"` or `"debug"`; `"info"` | stderr; `debug` also turns on the device backend's shutdown diags |
 | `perf.breakdown` | bool, true | the backends' `perf::Breakdown` timers (`final.timings.breakdown`); false: no timers, components 0 but `other_ms` |
 | `perf.sync_segments` | bool, false | a `Finish` on CQ0 after every segment: exact per-kind device times and pure readback transfers, the `perf_layers` diag; slows decode, diagnosis only (warning `perf_sync_segments`) |
+| `perf.layer_events` | bool, false | the Step Thread's events per layer and step (`perf::Event`: L1 landed → picks, split, Cold job start, L2, B_L enqueued, wait, the pool's first task and end, L3, A_{L+1} enqueued), the `perf_events` diag; costs ≈ 12 clock reads a layer (`docs/PERF.md` § Overlap gap) |
 
 The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_backend.cpp`). Each prefill chunk and each decode or score window is one step, numbered from 0 over the process's lifetime.
 

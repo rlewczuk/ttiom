@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -73,6 +74,30 @@ json perf_layers(std::string_view phase, const std::vector<perf::SegmentTimes>& 
         {"h_ms", over([](const perf::SegmentTimes& r) { return r.h_ms; })}};
 }
 
+// The perf_events diag's object: per event the per-layer medians over the phase's steps (null where a layer never
+// reached it) and the median over all its layer steps.
+json perf_events(std::string_view phase, const std::vector<perf::SegmentTimes>& records) {
+    json layers = json::object(), all = json::object();
+    for (std::size_t e = 0; e < perf::kEvents; ++e) {
+        json per_layer = json::array();
+        std::vector<double> every;
+        for (std::size_t l = 0; l < static_cast<std::size_t>(perf::kLayers); ++l) {
+            std::vector<double> v;
+            for (const perf::SegmentTimes& r : records) {
+                if (const float ms = r.events[l][e]; !std::isnan(ms)) {
+                    v.push_back(ms);
+                }
+            }
+            every.insert(every.end(), v.begin(), v.end());
+            per_layer.push_back(v.empty() ? json(nullptr) : json(median(std::move(v))));
+        }
+        const std::string name(perf::kEventNames[e]);
+        layers[name] = std::move(per_layer);
+        all[name] = every.empty() ? json(nullptr) : json(median(std::move(every)));
+    }
+    return {{"phase", phase}, {"steps", records.size()}, {"layers", std::move(layers)}, {"median", std::move(all)}};
+}
+
 // The perf_writes diag's object: the phase's writes per step, by class.
 json perf_writes(std::string_view phase, const perf::Totals& t) {
     json j{{"phase", phase}, {"steps", t.steps}};
@@ -94,6 +119,7 @@ struct EngineState {
         request_diag(config.get_string("log.level") != "warning"),
         breakdown(config.get_bool("perf.breakdown")),
         sync_segments(config.get_bool("perf.sync_segments")),
+        layer_events(config.get_bool("perf.layer_events")),
         aux_cpus(config.get_cpus("threads.aux_cpus")),
         in(in_),
         out(out_),
@@ -109,7 +135,7 @@ struct EngineState {
     };
 
     const Limits limits;
-    const bool reproducible, writable, request_diag, breakdown, sync_segments;
+    const bool reproducible, writable, request_diag, breakdown, sync_segments, layer_events;
     const std::vector<int> aux_cpus;
     std::istream& in;
     std::ostream& out;
@@ -401,7 +427,14 @@ void Running::final(std::string_view reason, const json& extra) {
         }
     }
     for (const auto& [phase, records] : segments_) {
-        state_.emit(state_.err, {{"type", "diag"}, {"id", request.id}, {"perf_layers", perf_layers(phase, records)}});
+        if (state_.sync_segments) {
+            state_.emit(
+                state_.err, {{"type", "diag"}, {"id", request.id}, {"perf_layers", perf_layers(phase, records)}});
+        }
+        if (state_.layer_events) {
+            state_.emit(
+                state_.err, {{"type", "diag"}, {"id", request.id}, {"perf_events", perf_events(phase, records)}});
+        }
     }
     if (state_.request_diag && state_.breakdown) {
         for (const auto& [phase, t] :

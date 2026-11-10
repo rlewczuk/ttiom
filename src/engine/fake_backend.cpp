@@ -51,7 +51,9 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     profile_writes_(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
     last_row_(vocab),
     breakdown_(perf::Breakdown::Options{
-        .timed = config.get_bool("perf.breakdown"), .sync_segments = config.get_bool("perf.sync_segments")}) {}
+        .timed = config.get_bool("perf.breakdown"),
+        .sync_segments = config.get_bool("perf.sync_segments"),
+        .layer_events = config.get_bool("perf.layer_events")}) {}
 
 FakeBackend::~FakeBackend() {
     std::vector<std::thread> loaders;
@@ -160,6 +162,14 @@ void FakeBackend::begin_step() {
             seg.a_ms.fill(each);
             seg.b_ms.fill(each);
             seg.h_ms = each;
+        }
+    }
+    if (breakdown_.layer_events()) {
+        // Event e of layer L at e + L / 100 ms: increasing in the order of perf::Event, one value per layer.
+        for (std::size_t l = 0; l < perf::kLayers; ++l) {
+            for (std::size_t e = 0; e < perf::kEvents; ++e) {
+                breakdown_.segments().events[l][e] = static_cast<float>(e) + (static_cast<float>(l) / 100.0F);
+            }
         }
     }
 }

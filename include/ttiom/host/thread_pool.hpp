@@ -2,10 +2,11 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <memory>
+#include <span>
 #include <string_view>
-#include <type_traits>
 #include <vector>
 
 namespace ttiom::host {
@@ -16,35 +17,63 @@ struct ThreadPoolOptions {
     int test_jitter_us = 0;  // tests only: random sleep of 0..N µs before each task
 };
 
-// The Cold Expert pool (docs/architecture.md § 2): one pinned worker per CPU.
+// When a job ran (steady_clock): its start call, its first task's claim, its last task's end.
+struct JobTimes {
+    std::chrono::steady_clock::time_point start, first_task, done;
+};
+
+// The Cold Expert pool (docs/architecture.md § 2): one pinned worker per CPU. A job is up to kMaxPhases phases of
+// tasks: a phase's tasks start only after every task of the phases before it has ended. One caller, one job in
+// flight; start and wait never allocate. Task functions must not throw (std::terminate).
 class ThreadPool {
 public:
+    using TaskFn = void (*)(void* ctx, std::size_t task, int worker);
+    struct Phase {
+        std::size_t n_tasks = 0;
+        TaskFn fn = nullptr;
+        void* ctx = nullptr;
+
+        // fn(task, worker) per task; fn must outlive the job.
+        template <class F>
+        static Phase of(std::size_t n_tasks, F& fn) {
+            return {
+                n_tasks,
+                [](void* c, std::size_t task, int worker) { (*static_cast<F*>(c))(task, worker); },
+                const_cast<void*>(static_cast<const void*>(&fn))};
+        }
+    };
+    static constexpr std::size_t kMaxPhases = 4;
+
     // Throws std::invalid_argument on an empty, duplicate or disallowed CPU (one
     // outside the process's affinity), std::system_error if a thread cannot start.
     explicit ThreadPool(ThreadPoolOptions options);
-    ~ThreadPool();
+    ~ThreadPool();  // waits for a job in flight
     ThreadPool(const ThreadPool&) = delete;
     ThreadPool& operator=(const ThreadPool&) = delete;
 
     int size() const;
     int cpu_of(int worker) const;
 
-    // Calls fn(task, worker) for each task in [0, n_tasks) and returns when all are done.
-    // The caller thread does not compute. Any worker may claim a task, in any order.
-    // One caller at a time. Never allocates. fn must not throw (std::terminate).
+    // Publishes the job and returns at once. Any worker may claim a task, in any order within its phase. spin_us
+    // ≥ 0: after this job the workers spin that long instead of the pool's spin_us (a decode step's jobs come
+    // every few ms; a worker woken from its futex runs the next job slower, docs/PERF.md § Overlap gap).
+    // std::logic_error while a job is in flight, std::invalid_argument on more than kMaxPhases phases or on 2³² − 1
+    // or more tasks in a phase or in all.
+    void start(std::span<const Phase> phases, int spin_us = -1);
+    // Returns once the job's last task has ended (at once without a job in flight).
+    void wait();
+    bool busy() const;
+    JobTimes last_job() const;  // of the last job waited for; all equal for a job of 0 tasks
+
+    // start + wait of one phase; the caller does not compute.
     template <class F>
     void run(std::size_t n_tasks, F&& fn) {
-        using Fn = std::remove_reference_t<F>;
-        run_tasks(
-            n_tasks,
-            [](void* ctx, std::size_t task, int worker) { (*static_cast<Fn*>(ctx))(task, worker); },
-            const_cast<void*>(static_cast<const void*>(&fn)));
+        const Phase phase = Phase::of(n_tasks, fn);
+        start(std::span(&phase, 1));
+        wait();
     }
 
 private:
-    using TaskFn = void (*)(void* ctx, std::size_t task, int worker);
-    void run_tasks(std::size_t n_tasks, TaskFn fn, void* ctx);
-
     struct State;
     std::unique_ptr<State> state_;
 };

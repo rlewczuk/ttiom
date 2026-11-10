@@ -37,7 +37,7 @@ public:
     // or max_rows < 1.
     ColdExpertFfn(const IstaGguf& weights, ThreadPool& pool, int max_rows);
     ColdExpertFfn(const detail::ExpertSource& source, ThreadPool& pool, int max_rows);
-    ~ColdExpertFfn();
+    ~ColdExpertFfn();  // waits for a run in flight
     ColdExpertFfn(const ColdExpertFfn&) = delete;
     ColdExpertFfn& operator=(const ColdExpertFfn&) = delete;
 
@@ -49,6 +49,21 @@ public:
     // duplicate (row, expert) pair, or x or y shorter than n_rows × 5120. Allocates
     // nothing.
     void run(int layer, std::span<const float> x, int n_rows, std::span<const ColdPick> picks, std::span<float> y);
+    // run() in two halves, as one pool job: start validates and sorts the picks on the caller (throwing as run()
+    // does, before y is written) and returns; wait returns once y is complete (at once without a run of this FFN in
+    // flight). x, picks and y must stay valid and untouched until wait returns. start while a run is in flight
+    // throws std::logic_error; a start without picks writes y's zeros itself. The bits equal run()'s.
+    // spin_us: ThreadPool::start's.
+    void start(
+        int layer,
+        std::span<const float> x,
+        int n_rows,
+        std::span<const ColdPick> picks,
+        std::span<float> y,
+        int spin_us = -1);
+    JobTimes wait();
+    // The last run's start call, its first task and its last task's end (all equal without picks).
+    JobTimes last_run() const;
 
 private:
     struct Impl;

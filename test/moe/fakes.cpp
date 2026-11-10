@@ -38,6 +38,9 @@ public:
         w_.scan_slots.assign(slots.begin(), slots.end());
     }
     int write_picks(int layer, int R, std::span<const HotPick> hot) override {
+        if (layer == w_.throw_write_picks_at) {
+            throw std::runtime_error("FakeHot: write_picks throws at layer " + std::to_string(layer));
+        }
         w_.add("write_picks " + std::to_string(layer));
         w_.write_picks.push_back({.layer = layer, .R = R, .picks = {hot.begin(), hot.end()}});
         if (R == max_rows_) {
@@ -58,14 +61,25 @@ private:
     int prefill_layer_ = -1;
 };
 
-// HOSTEXP's contract: y = 0 for rows without picks, else cold_value of the row's picks in every column.
+// HOSTEXP's contract: y = 0 for rows without picks, else cold_value of the row's picks in every column. start
+// computes y and logs "cold_start L"; wait sleeps cold_run_ms and logs "cold_wait L" (nothing without a job).
 class FakeCold final : public ttiom::moe::ColdSeam {
 public:
     explicit FakeCold(World& w) : w_(w) {}
-    void run(int layer, std::span<const float>, int n_rows, std::span<const host::ColdPick> cold, std::span<float> y)
-        override {
-        w_.add("cold_run " + std::to_string(layer));
-        w_.cold_runs.push_back({.layer = layer, .n_rows = n_rows, .picks = {cold.begin(), cold.end()}});
+    void start(
+        int layer,
+        std::span<const float>,
+        int n_rows,
+        std::span<const host::ColdPick> cold,
+        std::span<float> y,
+        int spin_us) override {
+        if (layer_ >= 0) {
+            throw std::logic_error("FakeCold: start while a run is in flight");
+        }
+        w_.add("cold_start " + std::to_string(layer));
+        times_.start = times_.first_task = w_.now();
+        w_.cold_runs.push_back(
+            {.layer = layer, .n_rows = n_rows, .picks = {cold.begin(), cold.end()}, .spin_us = spin_us});
         std::vector<std::vector<std::pair<int, float>>> rows(static_cast<std::size_t>(n_rows));
         for (const host::ColdPick& p : cold) {
             rows.at(static_cast<std::size_t>(p.row)).emplace_back(p.expert, p.weight);
@@ -73,11 +87,22 @@ public:
         for (int r = 0; r < n_rows; ++r) {
             std::fill_n(y.begin() + static_cast<std::ptrdiff_t>(r * kDim), kDim, cold_value(rows[r]));
         }
-        sleep_ms(w_.cold_run_ms);
+        layer_ = layer;
+    }
+    host::JobTimes wait() override {
+        if (layer_ >= 0) {
+            sleep_ms(w_.cold_run_ms);
+            times_.done = w_.now();
+            w_.add("cold_wait " + std::to_string(layer_));
+            layer_ = -1;
+        }
+        return times_;
     }
 
 private:
     World& w_;
+    host::JobTimes times_;
+    int layer_ = -1;  // the run in flight
 };
 
 class FakeCache final : public ttiom::moe::CacheSeam {
@@ -207,6 +232,9 @@ placement::Placement RecordingPolicy::initial(const placement::Budgets& b, const
 }
 
 void RecordingPolicy::observe(const placement::LayerStep& s) {
+    if (s.layer == world_.throw_observe_at) {
+        throw std::logic_error("RecordingPolicy: observe throws at layer " + std::to_string(s.layer));
+    }
     world_.add("observe " + std::to_string(s.layer));
     observed.push_back(
         {.session = s.session,

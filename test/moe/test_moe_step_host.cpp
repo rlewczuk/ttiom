@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -476,6 +477,8 @@ TEST_CASE("MOE: reproducible") {
 }
 
 TEST_CASE("MOE: write gate") {
+    // Cold first: the Cold job starts in route(), before the L2 write and B_L's enqueue, with the gate closed; cold()
+    // opens the gate, observes, waits, closes the gate, then writes L3. No device call while the gate is open.
     Rig rig({uniform(4)});
     rig.world.slot = [](int layer, int) { return layer % 2 == 0 ? 0 : -1; };  // even layers all Hot, odd all Cold
     rig.world.log.clear();
@@ -483,20 +486,119 @@ TEST_CASE("MOE: write gate") {
     d.run(Mode::Decode, 0, 1);
     std::vector<std::string> want = {"begin>", "pause", "commit", "<begin"};
     for (int layer = 0; layer < kLayers; ++layer) {
-        want.push_back("write_picks " + std::to_string(layer));
-        want.push_back("enqueue " + std::to_string(layer));
+        const std::string l = std::to_string(layer);
         if (layer % 2 == 1) {
-            want.insert(want.end(), {"resume", "cold_run " + std::to_string(layer), "pause"});
+            want.push_back("cold_start " + l);
+        }
+        want.push_back("write_picks " + l);
+        want.push_back("enqueue " + l);
+        if (layer % 2 == 1) {
+            want.insert(want.end(), {"resume", "observe " + l, "cold_wait " + l, "pause"});
+        } else {
+            want.push_back("observe " + l);
         }
         // An odd layer writes its Cold sum, an even one zeroes it again; layer 0 finds the staging still zero.
         if (layer > 0) {
             want.push_back("write_cold 32");
         }
-        want.push_back("observe " + std::to_string(layer));
         want.push_back("combine 32");
     }
     want.insert(want.end(), {"tick", "apply", "resume"});
     CHECK(rig.world.log == want);
+}
+
+TEST_CASE("MOE: decode and score jobs ask for decode_spin_us, prefill jobs for the pool's spin") {
+    MoeOptions options;
+    options.decode_spin_us = 1234;
+    Rig rig({uniform(4)}, options);
+    rig.world.slot = [](int, int) { return -1; };
+    Driver d = rig.driver();
+    d.run(Mode::Prefill, 0, 4);
+    d.run(Mode::Decode, 4, 1);
+    d.run(Mode::Score, 5, 2);
+    REQUIRE(rig.world.cold_runs.size() == 3 * kLayers);
+    for (std::size_t i = 0; i < rig.world.cold_runs.size(); ++i) {
+        CAPTURE(i);
+        CHECK(rig.world.cold_runs[i].spin_us == (i < kLayers ? -1 : 1234));
+    }
+}
+
+TEST_CASE("MOE: overlap off: cold waits for the device, then starts and waits for the Cold job") {
+    Rig rig({uniform(4)}, {.overlap = false});
+    rig.world.slot = [](int, int) { return -1; };
+    rig.world.log.clear();
+    Driver d = rig.driver();
+    d.run(Mode::Decode, 0, 1);
+    const std::vector<std::string>& log = rig.world.log;
+    const auto at = [&](const std::string& e) { return std::find(log.begin(), log.end(), e) - log.begin(); };
+    for (const int layer : {0, 7, 39}) {
+        CAPTURE(layer);
+        const std::string l = std::to_string(layer);
+        CHECK(at("write_picks " + l) < at("enqueue " + l));
+        CHECK(at("enqueue " + l) < at("cold_start " + l));
+        CHECK(at("cold_start " + l) < at("cold_wait " + l));
+    }
+    CHECK(rig.world.count("wait_device") == kLayers);
+    CHECK(at("wait_device") > at("enqueue 0"));
+    CHECK(at("wait_device") < at("cold_start 0"));
+}
+
+TEST_CASE("MOE: a Cold job is never left running past an exception") {
+    const auto all_cold = [](int, int) { return -1; };
+    SUBCASE("the L2 write throws after the start: route waits, then rethrows") {
+        Rig rig({uniform(4)});
+        rig.world.slot = all_cold;
+        rig.world.throw_write_picks_at = 3;
+        rig.world.log.clear();
+        Driver d = rig.driver();
+        CHECK_THROWS_AS(d.run(Mode::Decode, 0, 1), std::runtime_error);
+        REQUIRE(rig.world.log.size() >= 2);
+        CHECK(rig.world.log[rig.world.log.size() - 2] == "cold_start 3");
+        CHECK(rig.world.log.back() == "cold_wait 3");
+    }
+    SUBCASE("observe throws inside the write gate: cold waits and pauses the writes, then rethrows") {
+        Rig rig({uniform(4)});
+        rig.world.slot = all_cold;
+        rig.world.throw_observe_at = 4;
+        rig.world.log.clear();
+        Driver d = rig.driver();
+        CHECK_THROWS_AS(d.run(Mode::Decode, 0, 1), std::logic_error);
+        REQUIRE(rig.world.log.size() >= 3);
+        CHECK(rig.world.log[rig.world.log.size() - 3] == "resume");
+        CHECK(rig.world.log[rig.world.log.size() - 2] == "cold_wait 4");
+        CHECK(rig.world.log.back() == "pause");
+    }
+    SUBCASE("DENSE throws between route and cold: the next begin waits first") {
+        Rig rig({uniform(4)});
+        rig.world.slot = all_cold;
+        Driver d = rig.driver();
+        d.after_route = [](int layer) {
+            if (layer == 5) {
+                throw std::runtime_error("DENSE");
+            }
+        };
+        CHECK_THROWS_AS(d.run(Mode::Decode, 0, 1), std::runtime_error);
+        CHECK(rig.world.log.back() == "write_picks 5");  // the job of layer 5 still runs
+        d.after_route = nullptr;
+        rig.world.log.clear();
+        d.run(Mode::Decode, 1, 1);
+        REQUIRE(rig.world.log.size() >= 3);
+        CHECK(rig.world.log.at(1) == "cold_wait 5");  // after "begin>", before the gate's pause
+        CHECK(rig.world.log.at(2) == "pause");
+    }
+    SUBCASE("the destructor waits") {
+        Rig rig({uniform(4)});
+        rig.world.slot = all_cold;
+        Driver d = rig.driver();
+        d.after_route = [](int layer) {
+            if (layer == 2) {
+                throw std::runtime_error("DENSE");
+            }
+        };
+        CHECK_THROWS_AS(d.run(Mode::Decode, 0, 1), std::runtime_error);
+        rig.step.reset();
+        CHECK(rig.world.log.back() == "cold_wait 2");
+    }
 }
 
 TEST_CASE("MOE: usage counts") {
@@ -644,4 +746,47 @@ TEST_CASE("MOE: breakdown: the host phases charge cold, promotion, routing, sync
     CHECK(t.writes == (std::size_t{kLayers} * kPickWrites) + (rig.world.cold_writes.size() - cold_writes));
     CHECK(t.readbacks == 0);
     CHECK(t.steps == 0);  // LayerStack's count
+}
+
+TEST_CASE("MOE: layer events: MOE's events once per layer of a Cold run, in the call order") {
+    using ttiom::perf::Event;
+    ttiom::perf::Breakdown bd(ttiom::perf::Breakdown::Options{.layer_events = true, .now = &ticking_now});
+    MoeOptions options;
+    options.breakdown = &bd;
+    Rig rig({uniform(4)}, options);
+    rig.world.slot = [](int, int e) { return e % 2 == 0 ? 0 : -1; };
+    rig.world.now = &ticking_now;
+    Driver d = rig.driver();
+    bd.step();
+    d.run(Mode::Decode, 0, 1);
+    const auto records = bd.take_segments();
+    REQUIRE(records.size() == 1);
+    REQUIRE(rig.world.cold_runs.size() == kLayers);
+    // Cold first: the job starts before the L2 write; the pool's reads fall between its start and the wait's end.
+    const std::vector<Event> step_thread{
+        Event::split,
+        Event::pool_start,
+        Event::l2_written,
+        Event::wait_entered,
+        Event::wait_returned,
+        Event::l3_written};
+    const std::vector<Event> pool{Event::pool_start, Event::pool_first_task, Event::pool_done, Event::wait_returned};
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        const auto& e = records[0].events[static_cast<std::size_t>(l)];
+        const auto at = [&](Event ev) { return e[static_cast<std::size_t>(ev)]; };
+        for (const auto* order : {&step_thread, &pool}) {
+            for (std::size_t i = 0; i < order->size(); ++i) {
+                CAPTURE(i);
+                REQUIRE_FALSE(std::isnan(at((*order)[i])));
+                if (i > 0) {
+                    CHECK(at((*order)[i - 1]) < at((*order)[i]));
+                }
+            }
+        }
+        // LayerStack's events.
+        for (const Event ev : {Event::picks, Event::b_enqueued, Event::a_next_enqueued}) {
+            CHECK(std::isnan(at(ev)));
+        }
+    }
 }

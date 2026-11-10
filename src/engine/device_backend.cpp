@@ -73,9 +73,11 @@ DeviceParams device_params(const Config& c) {
         .shipped_only = p.placement.profile.shipped_only};
     p.moe.reproducible = c.get_bool("reproducible");
     p.moe.overlap = true;
+    p.moe.decode_spin_us = static_cast<int>(c.get_int("host.decode_spin_us"));
     p.debug = c.get_string("log.level") == "debug";
     p.breakdown = c.get_bool("perf.breakdown");
     p.sync_segments = c.get_bool("perf.sync_segments");
+    p.layer_events = c.get_bool("perf.layer_events");
     return p;
 }
 
@@ -112,7 +114,8 @@ public:
     DeviceBackend(DeviceParams params, Notices& notices) :
         p_(std::move(params)),
         notices_(notices),
-        breakdown_(perf::Breakdown::Options{.timed = p_.breakdown, .sync_segments = p_.sync_segments}) {
+        breakdown_(perf::Breakdown::Options{
+            .timed = p_.breakdown, .sync_segments = p_.sync_segments, .layer_events = p_.layer_events}) {
         p_.dense.breakdown = &breakdown_;
         p_.engram.breakdown = &breakdown_;
         p_.moe.breakdown = &breakdown_;

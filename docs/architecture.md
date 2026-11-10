@@ -88,9 +88,9 @@ struct MoeDeviceInput {             // device phases: device tensors only
 };
 class MoeHook : public Hook {
  public:
-  virtual void route(const MoeInput&) = 0;       // H: Hot/Cold split, write the Hot pick tables (L2)
+  virtual void route(const MoeInput&) = 0;       // H: Hot/Cold split, start the Cold Experts, write L2
   virtual void hot(const MoeDeviceInput&) = 0;   // D: the Hot Experts into the hook's Hot sum
-  virtual void cold(const MoeInput&) = 0;        // H: the Cold Experts on the pool, write their sum (L3), observe
+  virtual void cold(const MoeInput&) = 0;        // H: observe, wait for the Cold Experts, write their sum (L3)
   virtual void combine(const MoeDeviceInput&, ttnn::Tensor& out) = 0;  // D: out = Hot + Cold, fp32
 };
 class EngramHook : public Hook {
@@ -107,14 +107,14 @@ class EngramHook : public Hook {
   1. L = 1 or 14: Engram `upload(step, L)`.
   2. Segment A_L: for L > 0, MoE `combine` of layer L−1, then Shared + routed and `hc_post` (DENSE); for L = 1 or 14, Engram `add(L, streams)`; then block L up to the staging copy (DENSE).
   3. Readback L1; top-6 and gate weights on the host (DENSE).
-  4. MoE `route`.
+  4. MoE `route`: the Hot/Cold split, then the Cold Experts' start on the pool (`ColdExpertFfn::start`, the write gate still closed), then L2.
   5. Segment B_L: the Shared Expert (DENSE), then MoE `hot`.
-  6. MoE `cold`. The step thread runs the Cold Experts (`ColdExpertFfn::run` returns when the pool is done) while the device runs B_L, then writes L3.
+  6. MoE `cold`: opens the write gate, runs the Policy's `observe` and the Usage Profile's count, waits for the pool (`ColdExpertFfn::wait`), closes the gate, then writes L3. The pool computes from step 4 on, alongside the L2 write, B_L's enqueue and B_L itself.
 
   `begin` (Engram, then MoE) comes before the embedding upload, as in DENSE's Spec. After block 39, segment H runs MoE `combine` of layer 39, Shared + routed, `hc_post` and the head; then `end`.
 - **The Shared Expert moves after `route`.** DENSE's Spec enqueues it before `routed()`, so before the pick tables are written. In B_L it overlaps the Cold Experts and stays off the critical path. Enqueued in A_L, it would hold back the L1 readback by ≈ 0.2 ms per layer (8 ms per token, § 3.8), since CQ0 runs in order. B_L cannot start before the pick-table write, because `hot` reads the tables. Rejected: a third segment per layer for the Shared Expert alone, one more replay per layer for no gain.
 - **MOE's shortcuts go at the 32-row shape.** MOE's Spec writes the Hot result straight into `out` when no pick is Cold, and the Cold sum straight into `out` when no pick is Hot: that changes the op sequence with the step's data. Instead, `hot` always writes the Hot sum buffer, `cold` always writes the Cold sum staging (zeros for a valid row without Cold picks), and `combine` always adds. Prefill chunks may skip an empty side, since they run eagerly.
-- **Timings.** MOE's `layer_ms` runs from one `route` to the next `route` or `end`. With `overlap = false`, `cold` waits for the device before it starts the pool and measures `device_ms`. A layer's step record (`TraceRecorder::step`) holds all three timings, so MOE writes layer L's record when its `layer_ms` ends: at layer L+1's `route`, or at `end` for layer 39. Rejected: ending `layer_ms` at `cold`, which would leave out the combine and the next layer's segment A, the device work that waits for the layer's Cold sum.
+- **Timings.** MOE's `layer_ms` runs from one `route` to the next `route` or `end`. With `overlap = false`, `route` starts nothing and `cold` waits for the device before it starts the pool and measures `device_ms`. `cpu_ms` is the pool job's time from its start call to its last task's end (`ThreadPool::last_job`). A job left running by an exception is waited for in `route`, at the next `begin` and in the destructor, before `x` and the Cold sum may change. A layer's step record (`TraceRecorder::step`) holds all three timings, so MOE writes layer L's record when its `layer_ms` ends: at layer L+1's `route`, or at `end` for layer 39. Rejected: ending `layer_ms` at `cold`, which would leave out the combine and the next layer's segment A, the device work that waits for the layer's Cold sum.
 - **DEVEXP** splits `HotExpertFfn::run` the same way: a host part that writes the pick tables, called by `route`, and a device part that enqueues the FFN, called by `hot` (Open issues).
 
 ## 2. Threads and cores
@@ -123,12 +123,12 @@ The Ryzen 9 9950X has one NUMA node and two CCDs of 8 cores with 32 MiB of L3 ea
 
 | Thread or pool | Count | CPUs (this machine; rule) | Spin or block | Waits on | Config key |
 |---|---|---|---|---|---|
-| Step thread (ENGINE's main thread) | 1 | 0 (first CPU of the first core) | spins only while it waits inside a step for the Cold Expert pool, and when it closes the write gate, for the I/O thread's current write call (≤ 25 µs, E11); waits for readbacks on a condition variable; takes finished Promotions from CACHE's ready list at each commit, with no event query; blocks on the request queue between requests | readbacks (CQ0), `ThreadPool::run` completion, the write call in progress at a gate close | `threads.step_cpu` (0) |
+| Step thread (ENGINE's main thread) | 1 | 0 (first CPU of the first core) | spins only while it waits inside a step for the Cold Expert pool, and when it closes the write gate, for the I/O thread's current write call (≤ 25 µs, E11); waits for readbacks on a condition variable; takes finished Promotions from CACHE's ready list at each commit, with no event query; blocks on the request queue between requests | readbacks (CQ0), the Cold job's end (`ThreadPool::wait`), the write call in progress at a gate close | `threads.step_cpu` (0) |
 | tt-metal completion-queue readers (one per CQ) | 2 | 16–31, inherited from the open (below) | block on a condition variable; **spin** (a `std::this_thread::yield()` loop) while a read or a host-notified event of their queue is outstanding. CQ0's spins during each readback (L1, T). CQ1's never spins: nothing on CQ1 is recorded to the host (§ 5.3, E10) | outstanding reads and host-notified events (`fd_mesh_command_queue.cpp` 1037–1098, `system_memory_manager.cpp` 57–106) | `threads.aux_cpus`, inherited |
 | tt-metal's other threads from the open: the JIT build pool (Taskflow, `hardware_concurrency()` = 32 workers, `tt_metal/common/executor.hpp`), the Inspector's RPC server (on by default, `rtoptions.hpp` 114–121), one thread in `epoll_wait` | 34 *(E10)* | 16–31, inherited from the open | the JIT workers run only while the step thread waits for a compile (at open, at the warm-up, on the first chunk of each prefill shape), then sleep on a futex; the RPC server sleeps 1 ms between polls (`rpc_server_controller.cpp` 110–122); the third blocks | build tasks, RPC clients | `threads.aux_cpus`, inherited |
 | Tracy's profiler client (`libtracy.so.0.14.1`, linked by the installed packages), started when the program loads, named `Tracy` | 4 *(E11)* | 16–31, moved there at startup (below) | block (`hrtimer_nanosleep`, `poll`, futex) | a timer, a profiler connection | `threads.aux_cpus` |
 | ENGINE's stdin reader, stdout writer, watchdog, signal thread (`sigwait`) | 4 | 16–31 (the SMT siblings) | block | stdin, the output queue, a timer, signals | `threads.aux_cpus` ("16-31") |
-| Cold Expert pool (`ttiom::host::ThreadPool`) | 14 | 2–15 (first CPU of every core except the first two) | spin `host.spin_us` (2,000 µs) after each `run`, then block | `run()` tasks | `host.cpus` ("2-15"), `host.spin_us` |
+| Cold Expert pool (`ttiom::host::ThreadPool`) | 14 | 2–15 (first CPU of every core except the first two) | spin after each job, then block: `host.decode_spin_us` (10,000 µs) after a decode or score layer's job, longer than the A_L between two jobs (5–8 ms), so in decode the workers never sleep; `host.spin_us` (2,000 µs) after a prefill chunk's | a job's tasks: up to 4 phases, each phase's tasks claimable once the phase before has ended; `wait` returns at the last task's end, not when every worker has checked in | `host.cpus` ("2-15"), `host.spin_us`, `host.decode_spin_us` |
 | Promotion I/O (CACHE: direct reads into staging buffers, CQ1 writes of at most `cache.write_kib` each) | `cache.io_threads` (1) | 1 (first CPU of the second core) | block (`pread`, condition variable, the write gate while it is closed); a write call spins (`yield()`) only while CQ1's queues are full, on this thread's own CPU | the Promotion queue, the SSD, the write gate, space in CQ1's queues | `cache.io_threads`, `cache.io_cpus` ("1"), `cache.write_kib` (256) |
 | Engram decode readers | `engram.decode_readers` (4) | 18–31 (SMT siblings, never a first CPU) | block | a per-step wake-up, `pread` | `engram.decode_readers`, `engram.cpus` ("18-31") |
 | Engram batch readers (prefill chunks, score windows) | `engram.batch_readers` (16) | 18–31 | block | `pread` | `engram.batch_readers`, `engram.cpus` |
@@ -143,7 +143,7 @@ The Ryzen 9 9950X has one NUMA node and two CCDs of 8 cores with 32 MiB of L3 ea
   - So a step-thread call made while the I/O thread is inside a write waits for the rest of that write. In a decode-like loop with Promotions back to back at the SSD's pace, whole-matrix writes made each step 1.7–1.9 ms slower (of 77 ms), and one small CQ0 write waited 1.1 ms *(E11)*.
 - **The write gate.** CACHE's I/O thread makes a tt-metal call (a write, an E_free wait, an E_ready record, § 5.3) only while the write gate is open. Each write call carries at most `cache.write_kib` (256 KiB, whole tiles), ≈ 20 µs of copying into the issue ring.
   - MOE closes the gate at `MoeStep::begin` and after each layer's Cold Experts, before the L3 write. `ExpertCache::pause_writes()` stops new calls and returns once the I/O thread's current call has returned.
-  - MOE opens it (`resume_writes()`) in MoE `cold`, around `ColdExpertFfn::run`, where the step thread makes no device call. It also opens it at `MoeStep::end`. After `end` the step thread only enqueues behind the head's device work and waits for the token, so a call there that waits for a write costs no device time. Between requests the gate stays open.
+  - MOE opens it (`resume_writes()`) in MoE `cold`, after B_L's enqueue, around its host-only `observe` and the wait for the Cold job, where the step thread makes no device call. The job itself starts in `route` with the gate still closed: the L2 write and B_L's enqueue follow it. It also opens it at `MoeStep::end`. After `end` the step thread only enqueues behind the head's device work and waits for the token, so a call there that waits for a write costs no device time. Between requests the gate stays open.
   - So from `begin` to `end`, no device call of the step thread waits for a write. Only a close does, for at most the one capped call in progress.
   - With the gate, the E11 loop ran 0.8 ms slower per 77 ms step during back-to-back Promotions. 0.11 ms of that was waiting at closes (each ≤ 25 µs), and the rest was the Promotion traffic itself, on the link and in DRAM. No CQ0 call took longer than without Promotions, and the I/O thread kept the SSD's 1.8 GB/s *(E11)*.
   - A layer without Cold picks opens no gate, so at hit rates near 1 Promotions advance mostly between steps. If CACHE or PERF find them lagging, a readback that waits on a host event outside the mutex (`EventSynchronize` takes no lock, `distributed.cpp` 141–161) would open its ≈ 1 ms wait to the I/O thread.
@@ -165,7 +165,7 @@ The Ryzen 9 9950X has one NUMA node and two CCDs of 8 cores with 32 MiB of L3 ea
 - **A test guards it.** That tt-metal creates its threads inside the open, so that none starts later from the step thread pinned to CPU 0, is what E10 observed with this build. DENSE's device test `dense_device_threads` first calls `move_other_threads` as ENGINE does. It then lists the process's threads after the open and after the warm-up, and fails if any thread that ttiom did not start may run on `threads.step_cpu` or on a CPU of `host.cpus`.
 - **Spinning.** Three kinds of threads spin, each on logical CPUs where no other thread spins:
   - the step thread on CPU 0, while it waits for the Cold Expert pool and, at a gate close, for the I/O thread's current write call (it waits for readbacks on a condition variable, `wait_for_outstanding_reads`);
-  - the Cold Expert pool on CPUs 2–15, one worker per CPU;
+  - the Cold Expert pool on CPUs 2–15, one worker per CPU, through a whole decode step (`host.decode_spin_us`);
   - CQ0's completion reader on one CPU of 16–31, during each readback (L1, T). The other threads on 16–31 do not spin:
     - CQ1's reader, the Engram readers, Host Variant locking, Tracy's threads and ENGINE's auxiliary threads block;
     - the Inspector's RPC server sleeps 1 ms between polls (it polls without sleeping only for 10 ms after a client request, i.e. while tt-triage queries it);
@@ -204,9 +204,9 @@ The same sequence runs in every mode; D is device work on CQ0 (the step thread e
    4. `hc_post` (attention) into the streams; `hc_mixes` for the FFN; `hc_pre` with the attention's pre-mix; `ffn_norm` → `x` bf16; FP8 rounding → `x_fp8`.
    5. Router scores in fp32: `sqrt(softplus(x · W_gateᵀ))` (HiFi4, fp32 accumulation), unbiased. The scores and `x` (as fp32) are copied into the row-major **staging tensor** `[R, 5,504]` fp32.
 2. **S, transfer L1 (readback):** the step thread reads the step's valid rows of the staging tensor. This is the layer's one blocking round trip.
-3. **H: routing (DENSE) and MoE `route`** (§ 3.4). Top-6 by biased score and gate weights; then MOE's Hot/Cold split by `ExpertCache::slot` and **transfer L2 (write): the Hot pick tables** for this layer (slot mask and weight table at the 32-row shape; DEVEXP's grouped-row tables in prefill).
+3. **H: routing (DENSE) and MoE `route`** (§ 3.4). Top-6 by biased score and gate weights; then MOE's Hot/Cold split by `ExpertCache::slot`, `x` to fp32 and the start of the Cold Experts on the pool (step 5's work, from here on), then **transfer L2 (write): the Hot pick tables** for this layer (slot mask and weight table at the 32-row shape; DEVEXP's grouped-row tables in prefill).
 4. **D (segment B): Shared Expert and MoE `hot`.** Shared Expert on `x_fp8` (`w1`, `w3`, `clamped_silu_glu`, FP8 rounding, `w2`), then `HotExpertFfn`'s device part over the slots into the Hot sum (fp32).
-5. **H, while the device runs step 4: MoE `cold`.** The Cold Experts on the Cold Expert pool (`ColdExpertFfn::run`, with CACHE's write gate open meanwhile, § 2) from the staged `x` rows, summed per row in ascending expert id; then **transfer L3 (write): the Cold sum**, the valid rows only, into a row-major fp32 staging tensor `[R, 5120]` (§ 3.7).
+5. **H, from step 3 on, while the device runs step 4: the Cold Experts; MoE `cold` waits for them.** The Cold Experts on the Cold Expert pool (started in `route`; `cold` opens CACHE's write gate after B_L's enqueue and waits, § 2) from the staged `x` rows, summed per row in ascending expert id; then **transfer L3 (write): the Cold sum**, the valid rows only, into a row-major fp32 staging tensor `[R, 5120]` (§ 3.7).
 6. **D (segment C, the head of the next layer's segment A): MoE `combine` and `hc_post`.** Tilize the Cold sum staging; routed = Hot + Cold (MOE); FFN output = Shared + routed, in that order (`002-ENGINE/plan.md` decision 11); `hc_post` (FFN) into the streams (DENSE); the FFN `hc_mixes`' pre-mix becomes the next block's attention pre-mix.
 
 After block 39: segment H runs layer 39's step 6, the final `hc_pre` with block 39's FFN pre-mix (`model.py` 1272; there is no separate head mix), `norm`, the head, and sampling or logits (§ 3.6).
@@ -311,7 +311,9 @@ Bytes for one row and for a 2,048-row chunk. H→D are writes on CQ0, D→H read
 
 Per layer, the device work and the host round trip are serial, and the Shared and Hot Experts overlap the Cold Experts:
 
-t_layer = A + round trip + max(B, Cold) + C
+t_layer = A + round trip + max(L2 + B, Cold) + L3 + C
+
+The Cold Experts start before the L2 write and B_L's enqueue (§ 1.5), so of the host's work only the split, the start, the end of the wait and the L3 write stay serial; measured in decode (`docs/PERF.md` § Overlap gap) they add ≈ 0.03 ms a layer.
 
 | Term | Value | Basis |
 |---|---|---|

@@ -2,6 +2,7 @@
 
 #include <doctest/doctest.h>
 
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -109,5 +110,45 @@ TEST_SUITE("determinism") {
                 }
             }
         }
+    }
+
+    TEST_CASE("start/wait gives run()'s bits") {
+        ThreadPool pool(ThreadPoolOptions{th::first_cpus(8), 2000, 50});
+        for (const auto& [name, b] : batches()) {
+            CAPTURE(name);
+            const auto want = run_ffn(pool, 2, b, b.picks);
+            ColdExpertFfn ffn(th::SyntheticModel::get().source(), pool, 512);
+            std::vector<float> y(want.size(), -1.0F);
+            ffn.start(2, b.x, b.n_rows, b.picks, y);
+            CHECK_THROWS_AS(ffn.start(2, b.x, b.n_rows, b.picks, y), std::logic_error);
+            const auto t = ffn.wait();
+            CHECK(th::same_bits(y, want));
+            CHECK(t.start <= t.first_task);
+            CHECK(t.first_task <= t.done);
+        }
+    }
+
+    TEST_CASE("two FFNs on one pool: each waits for and reports its own run only") {
+        ThreadPool pool(ThreadPoolOptions{th::first_cpus(4), 2000, 50});
+        const auto all = batches();
+        const auto& [name, b] = all.front();
+        CAPTURE(name);
+        const auto want = run_ffn(pool, 2, b, b.picks);
+        ColdExpertFfn a(th::SyntheticModel::get().source(), pool, 512);
+        ColdExpertFfn other(th::SyntheticModel::get().source(), pool, 512);
+        std::vector<float> y(want.size(), -1.0F);
+        std::vector<float> y_other(want.size(), -1.0F);
+        other.start(2, b.x, b.n_rows, {}, y_other);  // no picks: no job, all three times equal
+        const auto mine = other.wait();
+        a.start(2, b.x, b.n_rows, b.picks, y);
+        const auto again = other.wait();  // a's job is in flight, but it is not other's
+        CHECK(again.first_task == mine.first_task);
+        CHECK(again.done == mine.done);
+        CHECK_THROWS_AS(other.start(2, b.x, b.n_rows, b.picks, y_other), std::logic_error);  // the pool's job
+        const auto t = a.wait();
+        CHECK(th::same_bits(y, want));
+        CHECK(t.start <= t.first_task);
+        const auto last = other.wait();  // its failed start's times, not a's run
+        CHECK(last.first_task == last.done);
     }
 }

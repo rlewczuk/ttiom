@@ -64,6 +64,7 @@ TEST_SUITE("device") {
         CHECK(p.step_cpu == c.get_int("threads.step_cpu"));
         CHECK(p.pool.cpus == c.get_cpus("host.cpus"));
         CHECK(p.pool.spin_us == 2000);
+        CHECK(p.moe.decode_spin_us == 10000);
         CHECK(p.pool.test_jitter_us == 0);
         CHECK(p.engram.decode_readers == 4);
         CHECK(p.engram.batch_readers == 16);
@@ -110,6 +111,7 @@ TEST_SUITE("device") {
             "threads.aux_cpus=20-23",
             "host.cpus=4-6",
             "host.spin_us=100",
+            "host.decode_spin_us=300",
             "engram.decode_readers=2",
             "engram.batch_readers=8",
             "engram.cpus=24-25",
@@ -144,6 +146,7 @@ TEST_SUITE("device") {
         CHECK(p.step_cpu == 3);
         CHECK(p.pool.cpus == std::vector<int>{4, 5, 6});
         CHECK(p.pool.spin_us == 100);
+        CHECK(p.moe.decode_spin_us == 300);
         CHECK(p.engram.decode_readers == 2);
         CHECK(p.engram.batch_readers == 8);
         CHECK(p.engram.cpus == std::vector<int>{24, 25});

@@ -1003,4 +1003,35 @@ TEST_SUITE("requests") {
         CHECK(of(layers, "diag", "g").size() == 2);
         CHECK(of(out, "final").size() == 2);
     }
+
+    TEST_CASE("breakdown: perf.layer_events gives one perf_events diag per phase, no perf_layers") {
+        EngineHarness h({"fake.eos_after=-1", "perf.layer_events=true"});
+        serve(
+            h,
+            {gen("g", {{"tokens", Ids{5, 6}}, {"max_tokens", 3}}),
+             json{{"type", "score"}, {"id", "s"}, {"tokens", Ids(5, 9)}}});
+        const Lines err = h.err().lines();
+        CHECK(of(err, "warning").empty());
+        Lines events;
+        std::copy_if(err.begin(), err.end(), std::back_inserter(events), [](const json& l) {
+            CHECK_FALSE(l.contains("perf_layers"));
+            return l.at("type") == "diag" && l.contains("perf_events");
+        });
+        REQUIRE(events.size() == 3);
+        const std::vector<std::pair<std::string, std::string>> want{{"g", "prefill"}, {"g", "decode"}, {"s", "score"}};
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CAPTURE(i);
+            CHECK(events[i].at("id") == want[i].first);
+            const json& p = events[i].at("perf_events");
+            CHECK(p.at("phase") == want[i].second);
+            CHECK(p.at("steps").get<int>() >= 1);
+            // The fake backend's event e of layer L is at e + L / 100 ms.
+            REQUIRE(p.at("layers").size() == ttiom::perf::kEvents);
+            const json& picks = p.at("layers").at("picks");
+            REQUIRE(picks.size() == 40);
+            CHECK(picks[0].get<double>() == doctest::Approx(0.0));
+            CHECK(p.at("layers").at("split")[39].get<double>() == doctest::Approx(1.39));
+            CHECK(p.at("median").at("a_next_enqueued").get<double>() == doctest::Approx(10.195).epsilon(1e-4));
+        }
+    }
 }

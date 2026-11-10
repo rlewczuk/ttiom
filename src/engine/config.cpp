@@ -64,6 +64,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.spin_us", Kind::integer, 2000},
+        {"host.decode_spin_us", Kind::integer, 10000},
         {"engram.decode_readers", Kind::integer, 4, 1},
         {"engram.batch_readers", Kind::integer, 16, 1},
         {"engram.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
@@ -80,6 +81,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"log.level", Kind::enumeration, "info", 0, 0, {"warning", "info", "debug"}},
         {"perf.breakdown", Kind::boolean, true},
         {"perf.sync_segments", Kind::boolean, false},
+        {"perf.layer_events", Kind::boolean, false},
     };
     return keys;
 }

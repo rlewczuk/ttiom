@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -43,6 +44,7 @@ struct WritePicks {
 struct ColdRun {
     int layer, n_rows;
     std::vector<host::ColdPick> picks;
+    int spin_us;
 };
 struct ColdWrite {
     int R, first_row, rows;
@@ -74,7 +76,10 @@ struct World {
     std::function<int(int layer, int expert)> slot = [](int, int) { return -1; };
     std::uint64_t cache_bytes = 1'000'000;
     int wait_device_ms = 0;
-    int cold_run_ms = 0;
+    int cold_run_ms = 0;            // FakeCold's wait sleeps this long
+    int throw_write_picks_at = -1;  // FakeHot's write_picks throws at this layer
+    int throw_observe_at = -1;      // RecordingPolicy's observe throws at this layer
+    std::function<std::chrono::steady_clock::time_point()> now = [] { return std::chrono::steady_clock::now(); };
     std::uint32_t next_result_id = 1;  // each commit() returns one Result with the next id
     bool commit_results = true;
 

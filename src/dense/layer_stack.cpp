@@ -513,7 +513,11 @@ void Runtime::run(const Step& step) {
             engram->upload(step, layer);
         }
         run_segment({.kind = SegmentId::Kind::A, .layer = layer});
+        if (layer > 0) {
+            perf::mark(bd, layer - 1, perf::Event::a_next_enqueued);
+        }
         read_staging(s, rows);
+        perf::landed(bd, layer);
         {
             const perf::Scope routing(bd, perf::Part::routing);
             s.stages.router(layer).pick(
@@ -523,13 +527,16 @@ void Runtime::run(const Step& step) {
                 std::span(s.picks).first(picks.size()),
                 std::span(s.weights).first(picks.size()));
         }
+        perf::mark(bd, layer, perf::Event::picks);
         const MoeInput in{
             .step = step, .layer = layer, .rows = rows, .k = k, .picks = picks, .weights = weights_, .x_host = x_host};
         moe.route(in);
         run_segment({.kind = SegmentId::Kind::B, .layer = layer});
+        perf::mark(bd, layer, perf::Event::b_enqueued);
         moe.cold(in);
     }
     run_segment({.kind = SegmentId::Kind::H, .layer = args.n_layers});
+    perf::mark(bd, args.n_layers - 1, perf::Event::a_next_enqueued);
     if (engram != nullptr) {
         engram->end(step);
     }

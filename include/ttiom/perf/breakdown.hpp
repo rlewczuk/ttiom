@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The engine's per-component host timers (docs/PERF.md § Breakdown): exclusive steady_clock scopes on the Step
-// Thread summed per component, the steps' transfer and replay counts, and under perf.sync_segments each step's
-// per-segment device times. Step Thread only. Modules take a Breakdown*; null means no timing and no counting.
+// Thread summed per component, the steps' transfer and replay counts, under perf.sync_segments each step's
+// per-segment device times, and under perf.layer_events each step's Step Thread events per layer. Step Thread only.
+// Modules take a Breakdown*; null means no timing and no counting.
 
 #pragma once
 
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -85,11 +87,51 @@ inline Totals operator-(const Totals& a, const Totals& b) {
 
 inline constexpr int kLayers = 40;
 
-// One step's device ms per segment (enqueue start to the end of its Finish), perf.sync_segments only. A_L holds
-// layer L−1's combine at its head; H the last combine and the head.
+// The Step Thread's events in a layer (docs/PERF.md § Overlap gap), perf.layer_events only. pool_first_task and
+// pool_done are the pool's clock reads.
+enum class Event : std::uint8_t {
+    picks,            // the router's picks are on the host
+    split,            // MOE's Hot/Cold split
+    pool_start,       // the Cold job's start call
+    l2_written,       // the Hot pick tables (L2)
+    b_enqueued,       // B_L's replay or dispatch returned
+    wait_entered,     // MOE waits for the Cold job
+    pool_first_task,  // the Cold job's first task was claimed
+    pool_done,        // its last task ended
+    wait_returned,    // the wait returned
+    l3_written,       // the Cold sum (L3)
+    a_next_enqueued   // A_{L+1}'s (or H's) replay or dispatch returned
+};
+inline constexpr std::size_t kEvents = 11;
+inline constexpr std::array<std::string_view, kEvents> kEventNames{
+    "picks",
+    "split",
+    "pool_start",
+    "l2_written",
+    "b_enqueued",
+    "wait_entered",
+    "pool_first_task",
+    "pool_done",
+    "wait_returned",
+    "l3_written",
+    "a_next_enqueued"};
+
+// One step's record, made by step() under perf.sync_segments or perf.layer_events.
 struct SegmentTimes {
+    // perf.sync_segments: device ms per segment (enqueue start to the end of its Finish). A_L holds layer L−1's
+    // combine at its head; H the last combine and the head.
     std::array<double, kLayers> a_ms{}, b_ms{};
     double h_ms = 0;
+    // perf.layer_events: per layer and Event, ms after the layer's L1 readback returned; NaN: not reached.
+    std::array<std::array<float, kEvents>, kLayers> events = no_events();
+
+    static std::array<std::array<float, kEvents>, kLayers> no_events() {
+        std::array<std::array<float, kEvents>, kLayers> e{};
+        for (auto& layer : e) {
+            layer.fill(std::numeric_limits<float>::quiet_NaN());
+        }
+        return e;
+    }
 };
 
 class Breakdown {
@@ -99,6 +141,7 @@ public:
     struct Options {
         bool timed = true;           // perf.breakdown; false: scopes and add() charge nothing, counts still count
         bool sync_segments = false;  // perf.sync_segments
+        bool layer_events = false;   // perf.layer_events
         Now now = &Clock::now;       // a test's fake clock
     };
 
@@ -109,14 +152,33 @@ public:
 
     bool timed() const { return options_.timed; }
     bool sync_segments() const { return options_.sync_segments; }
+    bool layer_events() const { return options_.layer_events; }
     Clock::time_point now() const { return options_.now(); }
     const Totals& totals() const { return totals_; }
 
-    // A step starts: steps + 1, and under sync_segments a new SegmentTimes for it.
+    // A step starts: steps + 1, and under sync_segments or layer_events a new SegmentTimes for it.
     void step() {
         ++totals_.steps;
-        if (options_.sync_segments) {
+        if (options_.sync_segments || options_.layer_events) {
             segments_.emplace_back();
+        }
+    }
+    // layer_events only (else no-ops): layer L's L1 readback returned, the origin of its events; an event of L.
+    void landed(int layer) {
+        if (options_.layer_events) {
+            landed_.at(static_cast<std::size_t>(layer)) = now();
+        }
+    }
+    void mark(int layer, Event e) {
+        if (options_.layer_events) {
+            mark(layer, e, now());
+        }
+    }
+    void mark(int layer, Event e, Clock::time_point t) {
+        if (options_.layer_events && !segments_.empty()) {
+            const auto l = static_cast<std::size_t>(layer);
+            segments_.back().events.at(l)[static_cast<std::size_t>(e)] =
+                std::chrono::duration<float, std::milli>(t - landed_.at(l)).count();
         }
     }
     void writes(Write w, std::uint64_t n) {
@@ -179,6 +241,7 @@ private:
     int current_ = -1;  // the Part being charged; -1: none
     Clock::time_point since_{};
     std::vector<SegmentTimes> segments_;
+    std::array<Clock::time_point, kLayers> landed_{};
 };
 
 using Scope = Breakdown::Scope;
@@ -197,6 +260,21 @@ inline void count_readback(Breakdown* b) {
 inline void count_replay(Breakdown* b) {
     if (b != nullptr) {
         b->replay();
+    }
+}
+inline void landed(Breakdown* b, int layer) {
+    if (b != nullptr) {
+        b->landed(layer);
+    }
+}
+inline void mark(Breakdown* b, int layer, Event e) {
+    if (b != nullptr) {
+        b->mark(layer, e);
+    }
+}
+inline void mark(Breakdown* b, int layer, Event e, Breakdown::Clock::time_point t) {
+    if (b != nullptr) {
+        b->mark(layer, e, t);
     }
 }
 

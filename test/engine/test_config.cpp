@@ -141,6 +141,7 @@ const std::set<std::string> engine_keys = {
     "threads.aux_cpus",
     "host.cpus",
     "host.spin_us",
+    "host.decode_spin_us",
     "engram.decode_readers",
     "engram.batch_readers",
     "engram.cpus",
@@ -157,6 +158,7 @@ const std::set<std::string> engine_keys = {
     "log.level",
     "perf.breakdown",
     "perf.sync_segments",
+    "perf.layer_events",
     "placement.policy",
     "placement.strata.heat_scale",
     "placement.strata.decay",
@@ -275,6 +277,8 @@ TEST_SUITE("config") {
         CHECK(c.get_string("log.level") == "info");
         CHECK(c.get_bool("perf.breakdown"));
         CHECK_FALSE(c.get_bool("perf.sync_segments"));
+        CHECK_FALSE(c.get_bool("perf.layer_events"));
+        CHECK(c.get_int("host.decode_spin_us") == 10000);
         CHECK(c.value("cache.budget_mib") == "auto");
         CHECK(c.cache_budget_mib() == std::nullopt);
         CHECK(c.placement() == ttiom::placement::Config{});

@@ -33,8 +33,15 @@ public:
 class ColdSeam {  // host::ColdExpertFfn
 public:
     virtual ~ColdSeam() = default;
-    virtual void run(
-        int layer, std::span<const float> x, int n_rows, std::span<const host::ColdPick> picks, std::span<float> y) = 0;
+    // As ColdExpertFfn's: start returns at once; wait returns once y is complete (at once with no run in flight).
+    virtual void start(
+        int layer,
+        std::span<const float> x,
+        int n_rows,
+        std::span<const host::ColdPick> picks,
+        std::span<float> y,
+        int spin_us) = 0;
+    virtual host::JobTimes wait() = 0;
 };
 
 class CacheSeam {  // ExpertCache

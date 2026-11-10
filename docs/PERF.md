@@ -20,7 +20,7 @@ Each timer is a scope on the Step Thread; an inner scope pauses the outer one, s
 |---|---|
 | `device_a_ms`, `device_b_ms`, `device_h_ms` | the host waiting for the device, by the segment whose output it waits for: the whole blocking L1 (staging) readback after A_L, wait and transfer together; MOE's `wait_device` with `overlap` off, or the `perf.sync_segments` Finish after B_L; the Finish before the T (argmax) readback or the logits |
 | `dispatch_ms` | enqueueing a segment: the trace replay in decode; the eager ops' host dispatch in prefill chunks and score windows, which overlaps the device's execution (an op that blocks on a full queue counts here) |
-| `cold_ms` | the Cold Experts' pool run and the `x` conversion before it |
+| `cold_ms` | the Step Thread's part of the Cold Experts: the `x` conversion and the job's start in MoE `route`, the wait for the job in `cold`; the pool's work between them, alongside the L2 write and B_L's dispatch, is not charged (`dispatch_ms` and `sync_ms` keep those) |
 | `promotion_ms` | the Expert Cache's write gate (`pause_writes`, `resume_writes`), `commit()` in `begin` and `apply()` in the tick |
 | `engram_ms` | `EngramStage::begin` (starting the lookup) and `upload`'s wait for the layer's rows |
 | `sync_ms` | host → device writes (P tables with their computation, E0 with the embedding gather, E, L2 pick tables, L3 Cold staging) and the T, logits and score readbacks' copies once the head's Finish has ended (under `perf.sync_segments` also the L1 readbacks, then pure transfers) |
@@ -63,6 +63,27 @@ SYNC's runs (2026-11-09, ttiom on the RelWithDebInfo packages 9d0df20ca0, one en
 | `20261109-073759-speed` | L2 from preallocated bytes | 0.687 | 9.15 | 80 | 40 | 1 | 2 | 132.15 | 3.52 |
 | `20261109-074333-speed` | L2 and L3 skip | 0.638 | 9.15 | 61.58 | 40 | 1 | 2 | 113.73 | 3.52 |
 
+## Overlap gap (`scripts/overlap-gap`)
+
+How much a decode layer costs beyond its device work and its Cold Experts: per decode layer step L < 39,
+**gap = `layer_ms`(L) − (A_{L+1} + max(B_L, `cpu_ms`(L)))**, `layer_ms` and `cpu_ms` from the routing trace (`docs/architecture.md` § 1.5), A and B from `perf_layers` (§ Breakdown). A gap near 0 means the Step Thread adds nothing between the segments; the step is then bound by A + max(B, Cold).
+
+- **Two runs**, both `--set reproducible=true` so that their picks match step for step (`set -a; . .cswd/machine.env; set +a` first):
+  - the reference: `uv run --project python ttiom-eval speed --timeout 1350 --set reproducible=true --set perf.sync_segments=true`; OVERLAP's device times do not depend on the host order, so one reference serves later normal runs of the same device work;
+  - the normal run: `… --set reproducible=true --set perf.layer_events=true --set placement.trace=$TTIOM_TMP_DIR/overlap/<name>.trace` (≈ 20 MB a trace).
+- **Run it:** `scripts/overlap-gap --reference <reference report dir> --trace <trace> --events <normal report dir> [--json]` (`python/src/ttiom/eval/gap.py`).
+- **Reading it.** The first lines: the median gap over all decode layer steps, the largest per-layer median, and the inputs' medians. Then per layer the median gap, `layer_ms`, `cpu_ms`, A_{L+1} and B_L (A and B are the reference's per-layer medians: BREAKDOWN keeps no per-step device times). Last, from `perf_events` (`docs/engine.md` § stderr), the Step Thread's events in time order: the median ms after the layer's L1 readback returned and the step from the event before. `pool_start → pool_first_task` is the pool's wake-up, `pool_first_task → pool_done` its work, `pool_done → wait_returned` the Step Thread's delay in noticing the end, `wait_returned → a_next_enqueued` the L3 write and the next replay's dispatch. `perf.layer_events` costs ≈ 12 clock reads a layer: compare event runs with event runs.
+
+Recorded (2026-11-09, RelWithDebInfo packages 9d0df20ca0, this machine; `.cswd/issues/002-ENGINE/PERF/OVERLAP/runs-log.md`), reference `20261109-085834-speed` (base tree 3ff6e24; A_{L+1} median 5.193 ms, B_L 0.843):
+
+| normal run | tree | median gap | largest layer | `layer_ms` | `cpu_ms` | start → first task |
+|---|---|---|---|---|---|---|
+| `20261109-090427-speed` | base order (Cold after B_L's enqueue, blocking `run`) | 0.026 | 0.032 | 6.631 | 1.351 | 0.009 |
+| `20261109-091958-speed` | Cold first, `host.decode_spin_us` 10,000 | 0.020 | 0.043 | 6.577 | 1.287 | 0.002 |
+
+- A decode layer is bound by A + Cold, not by the gap: `cpu_ms` (≈ 1.3 ms, DRAM-bound) exceeds B_L (0.84 ms) in every layer.
+- Spinning: with `host.decode_spin_us` the 14 pool workers spin through each decode step, so the engine alone keeps the 1-minute load at ≈ 13–14 during decode; read a run's load lines with that in mind.
+
 ## Host kernels (`hostexp_bench`)
 
 `hostexp_bench` (`test/host/hostexp_bench.cpp`) times `ColdExpertFfn::run()`, the Cold Experts' FFN on the CPU, on the real ISTA weights of layers 0, 17, 23 and 25 (their four gate/up–down type pairings), in turn.
@@ -71,6 +92,7 @@ SYNC's runs (2026-11-09, ttiom on the RelWithDebInfo packages 9d0df20ca0, one en
   `set -a; . .cswd/machine.env; set +a; scripts/device-run --device --ram --timeout 900 -- build/test/host/hostexp_bench --cpus 2-15 --stream`.
   It opens no device, but takes both locks so no other locked job shares the machine (unlocked processes still can: check the load lines). About 1 minute per core set and kernel set at the default 2 s per case. The weights are read through the page cache (`MapMode::map`); `TTIOM_ISTA_DIR` (machine.env) names the shards.
 - **Options.** `--cpus LIST` (repeatable; default `0-15` and `2-15`, the engine's `host.cpus`): one pinned pool per core set. `--seconds S`: time per case. `--kernels ggml|own|both` (default `both`): the kernels of the vec_dot path (experts with fewer than 8 rows): ggml's AVX2 vec_dots (`detail::force_ggml_vec_dots`), ttiom's AVX-512 rows (`src/host/iq_avx512.cpp`), or both in turn, so both are measured in one run on the same load; their outputs are the same bits. `--stream`: after the cases, the DRAM read ceiling of each core set.
+- **Wake mode.** `--idle-us N [--spin-us N]`: the decode case only, the way the engine runs it: the caller sleeps N µs (A_L: 5,000), starts the job and waits for it. Per core set the medians of `wake` (start call → first task claimed: the workers' wake-up), `cpu` (start call → last task's end, the trace's `cpu_ms`) and `seen` (last task's end → the wait's return). `--spin-us` sets the pool's spin (default `host.spin_us`'s 2,000 µs; above N the workers never sleep). It compares wake options without the device. Recorded (2026-11-09, 2-15, `--idle-us 5000 --seconds 4`, load 3.9–7.0): wake / cpu ms 0.0108 / 1.588 (spin 2,000 µs), 0.0017 / 1.270 (`--spin-us 6000`): a worker woken from its futex runs the decode job ≈ 0.3 ms slower.
 - **Cases.** `decode`: 1 row with 6 experts, the decode shape. `R=n`: 64 experts with exactly n rows each (⌈64n/6⌉ rows). Experts with 8 or more rows take ggml's tiled path whatever `--kernels` says.
 - **Reading it.** `ms per run()` is one layer's Cold FFN; `rows/s` the rows it serves; `GB/s` the expert weights it reads (the gate, up and down slices of each distinct picked expert, once per `run()`). Compare GB/s with the `stream ceiling` line: a case near it is bound by DRAM, and a faster kernel no longer helps it; a case well below it is bound by compute or by the pool's phases. The decode case can read above the ceiling: its 4 layers × 6 experts (~250 MB) partly stay in the 64 MiB L3 between passes. The `start`/`end` lines give the 1-minute load and the io pressure: a run with load ≥ 16 or io ≥ 5 is not a valid record.
 

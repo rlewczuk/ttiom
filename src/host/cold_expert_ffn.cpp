@@ -3,6 +3,8 @@
 #include "ttiom/host/cold_expert_ffn.hpp"
 
 #include <algorithm>
+#include <array>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdlib>
@@ -112,6 +114,7 @@ struct ColdExpertFfn::Impl {
     Scratch xq_ptr;       // const void*, max_picks
     Scratch hq_ptr;       // const void*, max_picks
     int n_active = 0;
+    JobTimes times;
 
     Impl(const detail::ExpertSource& source, ThreadPool& p, int rows) : pool(p), max_rows(rows) {
         detail::require_cpu_features("ColdExpertFfn");
@@ -277,127 +280,173 @@ struct ColdExpertFfn::Impl {
         return n_picks;
     }
 
-    void run(int layer, std::span<const float> x, int n_rows, std::span<const ColdPick> picks, std::span<float> y) {
-        const int n_picks = prepare(layer, x, n_rows, picks, y);
+    // The job in flight: its inputs, read by the three phases' tasks.
+    const Matrix3* lm = nullptr;
+    float limit = 0;
+    const float* x_data = nullptr;
+    float* y_data = nullptr;
+    int n_rows = 0;
+    bool in_flight = false;  // this FFN's job, not the pool's: another FFN may share the pool
+
+    void start(
+        int layer,
+        std::span<const float> x,
+        int rows,
+        std::span<const ColdPick> picks,
+        std::span<float> y,
+        int spin_us) {
+        if (in_flight) {
+            throw std::logic_error("ColdExpertFfn::start: a run is in flight");
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        times = {t0, t0, t0};
+        const int n_picks = prepare(layer, x, rows, picks, y);
         if (n_picks == 0) {
-            std::fill(y.begin(), y.begin() + static_cast<std::ptrdiff_t>(n_rows) * hidden, 0.0F);
+            std::fill(y.begin(), y.begin() + static_cast<std::ptrdiff_t>(rows) * hidden, 0.0F);
             return;
         }
-        const Matrix3& lm = layers[static_cast<std::size_t>(layer)];
-        const float limit = clamp[static_cast<std::size_t>(layer)];
-        const int* es = exp_start.as<int>();
-        const int* act = active.as<int>();
-        const auto* srow = slot_row.as<std::int32_t>();
-        const auto* sweight = slot_weight.as<float>();
-        const auto* const* xp = xq_ptr.as<const void*>();
-        const auto* const* hp = hq_ptr.as<const void*>();
+        lm = &layers[static_cast<std::size_t>(layer)];
+        limit = clamp[static_cast<std::size_t>(layer)];
+        x_data = x.data();
+        y_data = y.data();
+        n_rows = rows;
+        const std::array<ThreadPool::Phase, 3> phases{
+            ThreadPool::Phase{
+                static_cast<std::size_t>((rows + quantize_rows - 1) / quantize_rows), &Impl::quantize_task, this},
+            ThreadPool::Phase{static_cast<std::size_t>(n_active) * (inter / gate_up_cols), &Impl::gate_up_task, this},
+            ThreadPool::Phase{down_tasks, &Impl::down_task, this}};
+        pool.start(phases, spin_us);
+        in_flight = true;
+        times.start = t0;
+    }
 
-        // 1. x to Q8_K, once per row.
-        pool.run(static_cast<std::size_t>((n_rows + quantize_rows - 1) / quantize_rows), [&](std::size_t task, int) {
-            const int r1 = std::min(n_rows, static_cast<int>(task + 1) * quantize_rows);
-            for (int r = static_cast<int>(task) * quantize_rows; r < r1; ++r) {
+    JobTimes wait() {
+        if (in_flight) {
+            pool.wait();
+            in_flight = false;
+            const JobTimes job = pool.last_job();
+            times.first_task = job.first_task;
+            times.done = job.done;
+        }
+        return times;
+    }
+
+    // 1. x to Q8_K, once per row.
+    static void quantize_task(void* ctx, std::size_t task, int /*worker*/) {
+        const Impl& m = *static_cast<const Impl*>(ctx);
+        const int r1 = std::min(m.n_rows, static_cast<int>(task + 1) * quantize_rows);
+        for (int r = static_cast<int>(task) * quantize_rows; r < r1; ++r) {
+            detail::quantize_q8k(
+                m.x_data + static_cast<std::size_t>(r) * hidden,
+                m.xq.as<std::byte>() + static_cast<std::size_t>(r) * xq_row_bytes,
+                hidden);
+        }
+    }
+
+    // 2. g, u and h per (expert, 256 columns of N); each task writes one Q8_K block
+    //    of each of the expert's h rows.
+    static void gate_up_task(void* ctx, std::size_t task, int worker) {
+        Impl& m = *static_cast<Impl*>(ctx);
+        constexpr int blocks = inter / gate_up_cols;
+        Worker& w = m.workers[static_cast<std::size_t>(worker)];
+        const int* es = m.exp_start.as<int>();
+        const auto* sweight = m.slot_weight.as<float>();
+        const auto* const* xp = m.xq_ptr.as<const void*>();
+        const int e = m.active.as<int>()[task / blocks];
+        const int b = static_cast<int>(task % blocks);
+        const int c0 = b * gate_up_cols;
+        const IstaExperts& gate = m.lm->m[0];
+        const IstaExperts& up = m.lm->m[1];
+        const std::byte* gate_w = gate.data + static_cast<std::size_t>(e) * gate.slice_size;
+        const std::byte* up_w = up.data + static_cast<std::size_t>(e) * up.slice_size;
+        const std::size_t gate_row = gate.slice_size / inter;
+        const std::size_t up_row = up.slice_size / inter;
+        const float limit = m.limit;
+        float* h = w.h.as<float>();
+        const bool tiled = detail::tiled_for(es[e + 1] - es[e]);  // once per expert, for every window
+        for (int s0 = es[e]; s0 < es[e + 1]; s0 += window) {
+            const int n = std::min(window, es[e + 1] - s0);
+            detail::matmul_rows(
+                {type_id(gate),
+                 gate_w,
+                 gate_row,
+                 hidden_blocks,
+                 c0,
+                 c0 + gate_up_cols,
+                 n,
+                 xp + s0,
+                 w.g_rows.as<float*>(),
+                 false,
+                 tiled,
+                 w.workspace.as<void>()});
+            detail::matmul_rows(
+                {type_id(up),
+                 up_w,
+                 up_row,
+                 hidden_blocks,
+                 c0,
+                 c0 + gate_up_cols,
+                 n,
+                 xp + s0,
+                 w.u_rows.as<float*>(),
+                 false,
+                 tiled,
+                 w.workspace.as<void>()});
+            for (int i = 0; i < n; ++i) {
+                const float* g = w.g.as<float>() + static_cast<std::size_t>(i) * gate_up_cols;
+                const float* u = w.u.as<float>() + static_cast<std::size_t>(i) * gate_up_cols;
+                const float weight = sweight[s0 + i];
+                for (int j = 0; j < gate_up_cols; ++j) {
+                    // model.py Expert.forward: clamp, silu(gate) * up, then the routing weight
+                    const float gj = std::min(g[j], limit);
+                    const float uj = std::min(std::max(u[j], -limit), limit);
+                    h[j] = weight * (gj / (1.0F + std::exp(-gj)) * uj);
+                }
                 detail::quantize_q8k(
-                    x.data() + static_cast<std::size_t>(r) * hidden,
-                    xq.as<std::byte>() + static_cast<std::size_t>(r) * xq_row_bytes,
-                    hidden);
+                    h,
+                    m.hq.as<std::byte>() + static_cast<std::size_t>(s0 + i) * hq_row_bytes +
+                        static_cast<std::size_t>(b) * detail::q8k_block_bytes,
+                    gate_up_cols);
             }
-        });
+        }
+    }
 
-        // 2. g, u and h per (expert, 256 columns of N); each task writes one Q8_K block
-        //    of each of the expert's h rows.
-        const int blocks = inter / gate_up_cols;
-        pool.run(static_cast<std::size_t>(n_active) * blocks, [&](std::size_t task, int worker) {
-            Worker& w = workers[static_cast<std::size_t>(worker)];
-            const int e = act[task / blocks];
-            const int b = static_cast<int>(task % blocks);
-            const int c0 = b * gate_up_cols;
-            const IstaExperts& gate = lm.m[0];
-            const IstaExperts& up = lm.m[1];
-            const std::byte* gate_w = gate.data + static_cast<std::size_t>(e) * gate.slice_size;
-            const std::byte* up_w = up.data + static_cast<std::size_t>(e) * up.slice_size;
-            const std::size_t gate_row = gate.slice_size / inter;
-            const std::size_t up_row = up.slice_size / inter;
-            float* h = w.h.as<float>();
-            const bool tiled = detail::tiled_for(es[e + 1] - es[e]);  // once per expert, for every window
-            for (int s0 = es[e]; s0 < es[e + 1]; s0 += window) {
-                const int n = std::min(window, es[e + 1] - s0);
-                detail::matmul_rows(
-                    {type_id(gate),
-                     gate_w,
-                     gate_row,
-                     hidden_blocks,
-                     c0,
-                     c0 + gate_up_cols,
-                     n,
-                     xp + s0,
-                     w.g_rows.as<float*>(),
-                     false,
-                     tiled,
-                     w.workspace.as<void>()});
-                detail::matmul_rows(
-                    {type_id(up),
-                     up_w,
-                     up_row,
-                     hidden_blocks,
-                     c0,
-                     c0 + gate_up_cols,
-                     n,
-                     xp + s0,
-                     w.u_rows.as<float*>(),
-                     false,
-                     tiled,
-                     w.workspace.as<void>()});
-                for (int i = 0; i < n; ++i) {
-                    const float* g = w.g.as<float>() + static_cast<std::size_t>(i) * gate_up_cols;
-                    const float* u = w.u.as<float>() + static_cast<std::size_t>(i) * gate_up_cols;
-                    const float weight = sweight[s0 + i];
-                    for (int j = 0; j < gate_up_cols; ++j) {
-                        // model.py Expert.forward: clamp, silu(gate) * up, then the routing weight
-                        const float gj = std::min(g[j], limit);
-                        const float uj = std::min(std::max(u[j], -limit), limit);
-                        h[j] = weight * (gj / (1.0F + std::exp(-gj)) * uj);
-                    }
-                    detail::quantize_q8k(
-                        h,
-                        hq.as<std::byte>() + static_cast<std::size_t>(s0 + i) * hq_row_bytes +
-                            static_cast<std::size_t>(b) * detail::q8k_block_bytes,
-                        gate_up_cols);
-                }
+    // 3. y per 64 output columns: from +0, each expert's W_down·h added in
+    //    ascending expert ID. Each output element belongs to one task.
+    static void down_task(void* ctx, std::size_t task, int worker) {
+        Impl& m = *static_cast<Impl*>(ctx);
+        Worker& w = m.workers[static_cast<std::size_t>(worker)];
+        const int* es = m.exp_start.as<int>();
+        const int* act = m.active.as<int>();
+        const auto* srow = m.slot_row.as<std::int32_t>();
+        const auto* const* hp = m.hq_ptr.as<const void*>();
+        const int c0 = static_cast<int>(task) * down_cols;
+        for (int r = 0; r < m.n_rows; ++r) {
+            std::fill_n(m.y_data + static_cast<std::size_t>(r) * hidden + c0, down_cols, 0.0F);
+        }
+        const IstaExperts& down = m.lm->m[2];
+        const std::size_t down_row = down.slice_size / hidden;
+        float** y_rows = w.y_rows.as<float*>();
+        for (int a = 0; a < m.n_active; ++a) {
+            const int e = act[a];
+            const int n = es[e + 1] - es[e];
+            for (int i = 0; i < n; ++i) {
+                y_rows[i] = m.y_data + static_cast<std::size_t>(srow[es[e] + i]) * hidden + c0;
             }
-        });
-
-        // 3. y per 64 output columns: from +0, each expert's W_down·h added in
-        //    ascending expert ID. Each output element belongs to one task.
-        pool.run(down_tasks, [&](std::size_t task, int worker) {
-            Worker& w = workers[static_cast<std::size_t>(worker)];
-            const int c0 = static_cast<int>(task) * down_cols;
-            for (int r = 0; r < n_rows; ++r) {
-                std::fill_n(y.data() + static_cast<std::size_t>(r) * hidden + c0, down_cols, 0.0F);
-            }
-            const IstaExperts& down = lm.m[2];
-            const std::size_t down_row = down.slice_size / hidden;
-            float** y_rows = w.y_rows.as<float*>();
-            for (int a = 0; a < n_active; ++a) {
-                const int e = act[a];
-                const int n = es[e + 1] - es[e];
-                for (int i = 0; i < n; ++i) {
-                    y_rows[i] = y.data() + static_cast<std::size_t>(srow[es[e] + i]) * hidden + c0;
-                }
-                detail::matmul_rows(
-                    {type_id(down),
-                     down.data + static_cast<std::size_t>(e) * down.slice_size,
-                     down_row,
-                     inter_blocks,
-                     c0,
-                     c0 + down_cols,
-                     n,
-                     hp + es[e],
-                     y_rows,
-                     true,
-                     detail::tiled_for(n),
-                     w.workspace.as<void>()});
-            }
-        });
+            detail::matmul_rows(
+                {type_id(down),
+                 down.data + static_cast<std::size_t>(e) * down.slice_size,
+                 down_row,
+                 inter_blocks,
+                 c0,
+                 c0 + down_cols,
+                 n,
+                 hp + es[e],
+                 y_rows,
+                 true,
+                 detail::tiled_for(n),
+                 w.workspace.as<void>()});
+        }
     }
 };
 
@@ -426,11 +475,21 @@ ColdExpertFfn::ColdExpertFfn(const IstaGguf& weights, ThreadPool& pool, int max_
 ColdExpertFfn::ColdExpertFfn(const detail::ExpertSource& source, ThreadPool& pool, int max_rows) :
     impl_(std::make_unique<Impl>(source, pool, max_rows)) {}
 
-ColdExpertFfn::~ColdExpertFfn() = default;
+ColdExpertFfn::~ColdExpertFfn() { impl_->wait(); }
 
 void ColdExpertFfn::run(
     int layer, std::span<const float> x, int n_rows, std::span<const ColdPick> picks, std::span<float> y) {
-    impl_->run(layer, x, n_rows, picks, y);
+    impl_->start(layer, x, n_rows, picks, y, -1);
+    impl_->wait();
 }
+
+void ColdExpertFfn::start(
+    int layer, std::span<const float> x, int n_rows, std::span<const ColdPick> picks, std::span<float> y, int spin_us) {
+    impl_->start(layer, x, n_rows, picks, y, spin_us);
+}
+
+JobTimes ColdExpertFfn::wait() { return impl_->wait(); }
+
+JobTimes ColdExpertFfn::last_run() const { return impl_->times; }
 
 }  // namespace ttiom::host

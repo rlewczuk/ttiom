@@ -44,10 +44,16 @@ private:
 class RealCold final : public ColdSeam {
 public:
     RealCold(const IstaGguf& ista, host::ThreadPool& pool, int max_rows) : ffn_(ista, pool, max_rows) {}
-    void run(int layer, std::span<const float> x, int n_rows, std::span<const host::ColdPick> picks, std::span<float> y)
-        override {
-        ffn_.run(layer, x, n_rows, picks, y);
+    void start(
+        int layer,
+        std::span<const float> x,
+        int n_rows,
+        std::span<const host::ColdPick> picks,
+        std::span<float> y,
+        int spin_us) override {
+        ffn_.start(layer, x, n_rows, picks, y, spin_us);
     }
+    host::JobTimes wait() override { return ffn_.wait(); }
 
 private:
     host::ColdExpertFfn ffn_;

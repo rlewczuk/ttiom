@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# The per-layer overlap gap of decode from two speed runs (docs/PERF.md § Overlap gap):
+#   scripts/overlap-gap --reference <sync_segments report dir> --trace <normal run's trace> [--events <its report dir>] [--json]
+top=$(cd "$(dirname "$0")/.." && pwd)
+exec uv run --quiet --project "$top/python" python -m ttiom.eval.gap "$@"

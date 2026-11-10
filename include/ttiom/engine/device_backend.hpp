@@ -35,6 +35,7 @@ struct DeviceParams {
     bool debug = false;          // log.level debug: the close and DRAM diag events
     bool breakdown = true;       // perf.breakdown
     bool sync_segments = false;  // perf.sync_segments
+    bool layer_events = false;   // perf.layer_events
     // dense.breakdown, engram.breakdown and moe.breakdown stay null here: the backend points them at its own.
 };
 

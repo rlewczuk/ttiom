@@ -74,7 +74,7 @@ SYNC's runs (2026-11-09, ttiom on the RelWithDebInfo packages 9d0df20ca0, one en
 - **Cases.** `decode`: 1 row with 6 experts, the decode shape. `R=n`: 64 experts with exactly n rows each (⌈64n/6⌉ rows). Experts with 8 or more rows take ggml's tiled path whatever `--kernels` says.
 - **Reading it.** `ms per run()` is one layer's Cold FFN; `rows/s` the rows it serves; `GB/s` the expert weights it reads (the gate, up and down slices of each distinct picked expert, once per `run()`). Compare GB/s with the `stream ceiling` line: a case near it is bound by DRAM, and a faster kernel no longer helps it; a case well below it is bound by compute or by the pool's phases. The decode case can read above the ceiling: its 4 layers × 6 experts (~250 MB) partly stay in the 64 MiB L3 between passes. The `start`/`end` lines give the 1-minute load and the io pressure: a run with load ≥ 16 or io ≥ 5 is not a valid record.
 
-Recorded table (commit `917df52`, 2026-11-09, AMD Ryzen 9 9950X, `--cpus 2-15 --cpus 0-15 --stream`, 2 s per case; load 6.90 at start and 14.76 at end, io full avg60 1.21 and 0.16):
+Recorded table (commit `3045106`, 2026-11-09, AMD Ryzen 9 9950X, `--cpus 2-15 --cpus 0-15 --stream`, 2 s per case; load 6.90 at start and 14.76 at end, io full avg60 1.21 and 0.16):
 
 | core set | threads | case | rows | ms ggml | ms own | rows/s ggml | rows/s own | GB/s ggml | GB/s own |
 |---|---|---|---|---|---|---|---|---|---|
@@ -108,3 +108,93 @@ Stream ceiling (`--stream`): 44.7 GB/s on 2-15 (14 threads), 44.4 GB/s on 0-15 (
 - Decode is bound by DRAM on either kernel set: both read at about the stream ceiling, so the own kernels gain only ~3 % there.
 - From 2 to 7 rows per expert the own kernels decode each weight block once for all the expert's rows, so they stay near the ceiling, where ggml's vec_dots re-read and re-decode every block per row.
 - The step from R = 7 (own rows) to R = 8 (ggml's tiled path) is large: the tiled path costs the same from 8 to 16 rows (its weight unpacking dominates). Moving `detail::tiled_min_rows` would change the outputs of 8–15-row experts (the tiled path's bits differ from the vec_dots'), which the bit-identity rule forbids (`002-ENGINE/PERF` plan decision 6), so it is a user decision. Estimate from the DRAM-bound R = 7 row: the own rows at 8 rows would take two passes over the weights (7 + 1 rows) ≈ 31 ms instead of the tiled 72.9 ms (≈ 2.3×), or one pass ≈ 16–17 ms with 8-row groups (≈ 4.4×).
+
+## Decode segments (`segment_profile`)
+
+`segment_profile` (`test/perf/segment_profile.cpp`) runs the decode Traced Segments (A_L, B_L, H; `docs/architecture.md` § 6) of the 40-layer stack at `Config{}`, real weights, a zero MoE hook (no Routed Experts) and the real Engram hook, under tt-metal's device profiler, and writes a run directory. `python -m ttiom.perf.segment_report` turns it into one row per op and per segment. The runner records what the profiler measures; all the arithmetic is the summarizer's.
+
+### Preparing a run
+
+- A build configured from the `default` preset (`grep CMAKE_BUILD_TYPE build/CMakeCache.txt` shows `RelWithDebInfo`; any other build type makes the runner exit 2 before it opens the device), against the installed RelWithDebInfo tt-metal packages (Tracy and the device profiler are compiled in; `dpkg-query -W tt-metalium`).
+- The Tracy tools are in `$TRACY_BIN_DIR` (machine.env: `$TT_METAL_SRC/build_RelWithDebInfo/tools/profiler/bin`); the summarizer needs it for runs with `--tracy`.
+- A quiet machine, no other device job (both locks: the ctest entry takes them).
+- `cmake --build build --target test_segment_profile`, then `set -a; . .cswd/machine.env; set +a` and:
+
+```sh
+# profiled, the default selection (the ctest entry passes --tracy)
+scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^segment_profile$' -V
+# the same with the profiler off: wall times only, the baseline of the profiler's overhead
+TTIOM_SEGMENT_PROFILE_ARGS='--profiler off' scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^segment_profile$' -V
+# the summarizer, on the profiled run directory with the profiler-off one as baseline
+uv run --project python python -m ttiom.perf.segment_report <profiled dir> --baseline <off dir> [--top 30]
+```
+
+Other options go in `TTIOM_SEGMENT_PROFILE_ARGS` (split on spaces, after the entry's own), so every run passes through the ctest entry and its failure on tt-metal's dropped-marker warning. Each run ends with `segment_profile: <dir> (<n> profiled programs)`. The run directories stay until removed by hand (`rm -r $TTIOM_TMP_DIR/segment-profile/<stamp>`); `scripts/clean-tmp` does not know them.
+
+### Options
+
+- `--mode replay|step|both` (default `both`: the steps first, then the replays).
+  - `step`: `--steps N` (8) whole Decode steps through `LayerStack::run`, a read of the profiler after each.
+  - `replay`: after one more Decode step, each selected segment replayed alone `--replays N` (5) times, each replay timed on the host clock around `execute_trace` + `Finish` (as `dense_stack_full`'s bandwidth case), then one read.
+- `--warmup N` (3): Decode steps before the measured ones, each followed by a read. Decode runs at R = 32 on `l1-inject`'s prompt ids from position 0, so positions 0 .. warmup + steps; the context is short (Decode only, no prefill: prefill's eager programs would fill the profiler's buffers, and its time is not the segments').
+- `--segments`: `A_3,B_3,H`, `A_*`, `B_*`, `layers=0,2,20` (A_L and B_L of those layers, then H), or `all` (the 81). Default `layers=0,2,20`: one layer per compress ratio (window, ratio 2, ratio 1). The step mode always runs and reports every segment; the selection picks the replayed ones.
+- `--profiler on|off` (on). Off unsets every profiler variable below and ignores `--tracy`.
+- `--tracy`: runs `$TRACY_BIN_DIR/tracy-capture -o <dir>/run.tracy -f -p $TRACY_PORT` beside the runner; it ends after the runner exits. `TRACY_PORT` and `TRACY_SYMBOL_OFFLINE_RESOLVE=1` must be in the environment at start: the ctest entry sets them (port 8786).
+- `--out DIR` (default `$TTIOM_TMP_DIR/segment-profile/<YYYYmmdd-HHMMSS>`), `--program-support N` (20000: `TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT`, the programs a core can record between two reads; one Decode step is 13,143 programs, and a new value recompiles the kernels once).
+- `--list` prints the selection with each layer's kind and exits without opening the device.
+
+The profiled run sets `TT_METAL_DEVICE_PROFILER`, `TT_METAL_PROFILER_TRACE_TRACKING`, `TT_METAL_PROFILER_CPP_POST_PROCESS`, `TT_METAL_PROFILER_MID_RUN_DUMP` (without it a read only collects and nothing is reported until the device closes), `TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT`, `TT_METAL_PROFILER_DIR=<dir>/profiler`, `TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY`, `TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES` (`profile_log_device.csv`, every marker of every core, would be 22.7 GB) and `TTNN_OP_PROFILER` (op names, and op attributes under Tracy). tt-metal reads `TT_METAL_PROFILER_DIR` in static initializers, so the runner sets them and runs itself again. Open's eager warm-ups would overflow the buffers too: the runner's MoE hook reads the profiler after every second eager B_L during open (never inside a capture; a replay calls no hook).
+
+### The run directory
+
+- `config.json`: `ttiom_commit` (`-dirty` with uncommitted changes), `tt_metal_version` (the package), `build_type`, the options and `args`, `env` (the variables set), `load_start` and `load_end` (1-minute load, io full avg60), `decode_positions`, `tracy_capture_pid`.
+- `segments.json`: `segments`, all 81 in step order: `name`, `class` (A, B, H), `layer` (H: 40), `layer_kind`, `trace_id` (its `MeshTraceId`), `selected`. `phases`, one per profiler read in order: `name`, `mode` (`warmup` for open, the warm-up steps and the step before the replays; `step`; `replay`), `rows` ([first, end) data rows of the report this read appended), `sessions` (the read's `[trace id, replay session]` pairs, from `GetLatestProgramsPerfData()`), `untraced` (its programs outside any trace), `wall_ms` (a step's wall around `run` + `Finish`; a replay phase's list of replay walls), `step`, `position`, `segment`.
+- `profiler/.logs/cpp_device_perf_report.csv`: tt-metal's per-program report, appended at every read: `GLOBAL CALL COUNT` (the program's runtime id, given at capture), `METAL TRACE ID`, `METAL TRACE REPLAY SESSION ID`, `OP NAME`, `CORE COUNT`, `DEVICE KERNEL DURATION [ns]` and its start and end cycles, `OP TO OP LATENCY [ns]` (tt-metal's columns: `tt_metal/impl/profiler/profiler_analysis.cpp`).
+- With `--tracy`: `run.tracy` (~430 MB), and, written by the summarizer's first run, `tracy_ops_data.csv` (`tracy-csvexport -m -s ";"`: the `TT_DNN_DEVICE_OP` messages, as tt-metal's `process_ops_logs.py` reads them) and `host_zones.csv` (`tracy-csvexport -u`: every host zone with `name`, `zone_text`, `ns_since_start`, `exec_time_ns`, `thread`, except the device profiler's own, which are 99 % of them and run only inside the runner's reads).
+- Written by the summarizer: `ops.csv`, `segments.csv`.
+
+### The tables
+
+Every program of a measured phase is attributed exactly: its trace id names the segment, its (trace, session) pair must be one of the phase's, and `idx` is its order by `GLOBAL CALL COUNT` within its session. A program that matches nothing makes the summarizer exit 1, naming it. The warm-up phases are not reported.
+
+`ops.csv`, one row per (mode, segment, idx), the median over the steps or the replays:
+
+| column | meaning |
+|---|---|
+| `mode` | `step` or `replay` |
+| `segment`, `layer`, `layer_kind` | e.g. `A_20`, 20, `ratio1+kv_src+idx_src`: `window` / `ratio1` / `ratio2` from `compress_ratio`, `+kv_src` (owns a compressed KV), `+idx_src` (computes the top-k), `+engram`; `head` for H |
+| `idx`, `op`, `stage` | position in the segment; tt-metal's op type; the ttiom stage (below) |
+| `cores`, `attrs` | core count; the inputs' and outputs' shapes (padded W×Z×Y×X), dtypes, layouts and memory, and the attributes naming a fidelity, a compute-kernel config, a memory config or a dtype (`--tracy` only) |
+| `device_us` | device kernel duration |
+| `gap_us` | device idle time before the op (below); empty for a replay's first op and for the first program of a read |
+| `share` | (`device_us` + `gap_us`) over the step's total (step mode) or the segment's (replay mode) |
+
+`segments.csv`, one row per (mode, segment): `ops`, `device_us` (Σ), `gap_us` (Σ of the gaps inside the segment), `gap_before_us` (step mode: the gap before its first op), `wall_us` and `wall_best_us` (replay mode: median and best of the replay walls), `host_us` (replay mode: `wall_us` − `device_us` − `gap_us`, the host overhead below), `base_wall_us` and `base_wall_best_us` (the same from `--baseline`), `share` (of the step, or of the replayed segments' total). The printout adds the replay host overhead (median, range) and the wall check (below), the totals per class (A, B, H) and mode, the whole step from the replays (Σ over the 81 segments: measured with `--segments all`, else each missing segment scaled from the measured ones of its class and layer kind, then of its class, marked so), the step mode's whole step and the step walls, the baseline's step walls. Printed tables are sorted by share and cut at `--top`.
+
+### Reading the numbers
+
+- **A gap** is tt-metal's op-to-op latency: from the end of the previous program's kernels to the start of this one's, on the device's clock. Inside a segment it is dispatch between two traced programs (≈ 0.5 µs). Before a segment's first op in step mode it is the host gap: whatever the host did between the two replays, i.e. the L1 (staging) readback after A_L and the router's pick before B_L (≈ 50 µs), the P-table, E0 and Engram writes at the step's start, the replay calls; before A_{L+1} ≈ 7 µs. `host_zones.csv` shows those host calls (`execute_trace`, `FDMeshCommandQueue::finish`, `EnqueueProgram`, ...) on the main thread. The gap before A_0 of a step is not available (tt-metal computes the latency per read, and A_0 starts each step's read).
+- **Σ device + Σ gap vs. the wall** (replay mode): the wall also holds a fixed host overhead, `host_us`: `execute_trace`'s enqueue of the trace, the dispatch's start of its first program (the first op's gap, which the segment's Σ gap leaves out) and the `Finish` round trip after its last, ≈ 33 µs whatever the segment (32.5–48.4 µs, median 34.1, in the recorded run). It is under 1 % of A_L and H but ≈ 10 % of B_L (0.28 of 0.32 ms), so the summarizer checks Σ device + Σ gap against the wall within 10 % or 50 µs, whichever is larger, prints the segments outside it, and reports the overhead on its own line.
+- **The profiler's overhead**: compare `wall_us` with `base_wall_us`. Recorded below: +3–4 % on A_L, +1 % on H and B_L, +4 % on a whole step; device durations themselves come from the profiled run only.
+- **`stage`** comes from Tracy zones `ttiom.stage.<name>` around each stage call in `Runtime::segment` (`src/dense/layer_stack.cpp`: `embed`, `engram`, `moe_combine`, `ffn_add`, `ffn_hc_post`, `hc_attn`, `attention`, `hc_ffn`, `router`, `shared_expert`, `moe_hot`, `head`). Those calls run only eagerly and at capture, never on a replay, so no traced op sequence and no replay changes. A replayed program's `GLOBAL CALL COUNT` is the runtime id it got at capture, the id in the `TT_DNN_DEVICE_OP` zone tt-metal opens around that capture-time op (`zone_text` `id:<n>`); the stage is the innermost `ttiom.stage` zone enclosing that zone on the same thread. Without `--tracy` `stage` and `attrs` are empty.
+- The step mode runs every segment; its shares are of the whole step. The replay mode's shares are within the segment, so they rank the ops of one segment.
+- A step with the zero MoE hook has no Cold Experts and no Hot slot work; its B_L is the Shared Expert alone.
+
+### Recorded runs
+
+2026-11-09, this Issue's runner (`config.json`: `103bb32…-dirty`), tt-metal packages `0.81.0~dev20261013+1139.9d0df20ca0` RelWithDebInfo, default selection; profiled: 247 s, load 0.4–2.7, io full avg60 0.0–1.0 (`$TTIOM_TMP_DIR/segment-profile/20261109-070056`); profiler off: 20 s, load 0.8–0.9 (`20261109-071158`). Every program attributed; every segment within max(10 %, 50 µs) of its wall; µs:
+
+| segment | kind | ops | Σ device | Σ gap | wall (profiled, median) | Σ / wall | `host_us` | wall off, best of 5 | recorded (Debug packages) |
+|---|---|---|---|---|---|---|---|---|---|
+| A_0 | window | 235 | 4391.6 | 173.0 | 4597.4 | 99.3 % | 32.8 | 4456.0 | A_L median 5090 |
+| A_2 | ratio2+kv_src+idx_src | 407 | 6190.8 | 323.1 | 6562.2 | 99.3 % | 48.4 | 6308.1 | A_L median 5090 |
+| A_20 | ratio1+kv_src+idx_src | 417 | 7860.3 | 314.7 | 8209.9 | 99.6 % | 35.0 | 7964.6 | A_L median 5090 |
+| B_0 | window | 5 | 282.3 | 2.2 | 317.0 | 89.7 % | 32.5 | 314.5 | 320 |
+| B_2 | ratio2+kv_src+idx_src | 5 | 282.1 | 2.2 | 318.5 | 89.3 % | 34.3 | 314.3 | 320 |
+| B_20 | ratio1+kv_src+idx_src | 5 | 282.3 | 2.2 | 318.2 | 89.4 % | 33.7 | 314.3 | 320 |
+| H | head | 115 | 5910.1 | 99.0 | 6043.1 | 99.4 % | 34.1 | 5970.9 | 5980 |
+
+- Step mode: Σ device + Σ gaps 247.5 ms per step (device: A 217.5, B 11.3, H 5.9 ms; gaps: 10.8 ms between A_L's ops, 2.0 ms in B, ≈ 50 µs of them before each B_L, ≈ 7 µs before each A_L) against a step wall of 249.6 ms (median; 239.7 ms with the profiler off). The whole step scaled from the replays, 274.2 ms, overstates it: no selected segment has the plain `ratio1`/`ratio2` kinds, so those A_L get the class mean (6.4 ms), while step mode measures them at ≈ 5.0 ms.
+- The largest ops: H's head matmul 3.36 ms (56 % of H) and its argmax 1.49 ms; the indexer score 1.0 ms in each ratio-1 index source and 0.51 ms in each ratio-2 one; the Engram matmul 0.77 ms in A_1 and A_14; the Shared Expert's two 94 µs matmuls (66 % of B_L).
+- `--segments all`, profiled (2026-11-10, ttiom `b59b597`, load 0.8–2.8, io full avg60 0.0, `20261110-162708`): **242 s, 500 MB** written by the runner (`run.tracy` 438 MB; the summarizer adds 42 MB), so it fits one job and the 4 GiB budget; 261,562 programs, every one attributed, all 81 within max(10 %, 50 µs) of their walls (host overhead median 34.0 µs, 30.9–58.5). Best replay walls, profiled: A_L median 5.28 ms (4.59–8.38; Σ device + Σ gap over the 40: 228.0 ms), B_L 0.317 ms (0.316–0.318; Σ 11.4 ms), H 6.03 ms. The whole step from the replays, all measured: 245.4 ms, against 248.3 ms of device + gaps in step mode and a step wall of 250.2 ms.
+- The recorded Debug-package figures are medians over all 40 layers (`002-ENGINE/PERF/research/perf-baseline-facts.md`); the A_L of this selection range from 4.46 to 7.96 ms with the profiler off.

@@ -1,0 +1,9 @@
+name,src_file,src_line,zone_name,zone_text,ns_since_start,exec_time_ns,thread,special_parent_text
+ttiom.stage.hc_attn,layer_stack.cpp,360,,,1000,500,1,
+ttiom.stage.attention,layer_stack.cpp,364,,,2000,1000,1,
+ttiom.stage.router,layer_stack.cpp,372,,,2400,200,1,
+TT_DNN_DEVICE_OP,device_operation.hpp,10,,"id:101",1100,50,1,id:101
+TT_DNN_DEVICE_OP,device_operation.hpp,10,,"id:102",2100,50,1,id:102
+TT_DNN_DEVICE_OP,device_operation.hpp,10,,"id:103",2500,50,2,id:103
+TT_DNN_DEVICE_OP,device_operation.hpp,10,,"id:201",2450,50,1,id:201
+execute_trace,trace.cpp,20,,,9000,30,1,

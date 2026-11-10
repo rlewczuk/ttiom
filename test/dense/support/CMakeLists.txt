@@ -4,8 +4,9 @@
 # fixture (device_fixture.hpp), TRACE's allocation and replay checks
 # (alloc_check.hpp, replay_check.hpp), CAPTURE-ALLOC-GUARD's transients check
 # (transients.hpp), HARNESS's golden hooks and drivers
-# (ref_hooks.hpp, drivers.hpp) over TESTKIT's readers, and BLOCKS-ENTRY's
-# padding hooks (padding_hooks.hpp).
+# (ref_hooks.hpp, drivers.hpp) over TESTKIT's readers, BLOCKS-ENTRY's
+# padding hooks (padding_hooks.hpp), and the model benchmarks' 40-layer stack
+# (model_stack.hpp).
 
 add_library(ttiom_dense_test_support STATIC
         alloc_check.cpp
@@ -14,6 +15,8 @@ add_library(ttiom_dense_test_support STATIC
         device_fixture.hpp
         drivers.cpp
         drivers.hpp
+        model_stack.cpp
+        model_stack.hpp
         padding_hooks.cpp
         padding_hooks.hpp
         ref_hooks.cpp

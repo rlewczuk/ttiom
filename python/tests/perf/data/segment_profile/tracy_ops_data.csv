@@ -1,0 +1,104 @@
+MessageName;total_ns
+`TT_METAL_TRACE_BEGIN: 0, 0`;900
+`TT_DNN_DEVICE_OP: "MatmulDeviceOperation", 11, 0, false, 101 ->
+{
+    "global_call_count": 101,
+    "op_code": "MatmulDeviceOperation",
+    "attributes": {
+        "math_fidelity": "HiFi2",
+        "program_config": "big"
+    },
+    "input_tensors": [
+        {
+            "storage_type": {
+                "device_id": 0,
+                "memory_config": {
+                    "buffer_type": "DRAM",
+                    "memory_layout": "INTERLEAVED"
+                }
+            },
+            "shape": {
+                "W": "1[1]",
+                "Z": "1[1]",
+                "Y": "32[1]",
+                "X": "5120[5120]"
+            },
+            "layout": "TILE",
+            "dtype": "BFLOAT16"
+        }
+    ],
+    "output_tensors": [
+        {
+            "storage_type": {
+                "device_id": 0,
+                "memory_config": {
+                    "buffer_type": "L1",
+                    "memory_layout": "WIDTH_SHARDED"
+                }
+            },
+            "shape": {
+                "W": "1[1]",
+                "Z": "1[1]",
+                "Y": "32[1]",
+                "X": "1024[1024]"
+            },
+            "layout": "TILE",
+            "dtype": "BFLOAT8_B"
+        }
+    ],
+    "op_type": "tt_dnn_device",
+    "device_id": 0,
+    "op_hash": 11
+}`;1100
+`TT_DNN_DEVICE_OP: "LayerNormDeviceOperation", 12, 0, false, 102 ->
+{
+    "global_call_count": 102,
+    "op_code": "LayerNormDeviceOperation",
+    "attributes": {
+        "compute_kernel_config": "x",
+        "output_mem_config": "L1"
+    },
+    "input_tensors": [
+        {
+            "storage_type": {
+                "device_id": 0,
+                "memory_config": {
+                    "buffer_type": "DRAM",
+                    "memory_layout": "INTERLEAVED"
+                }
+            },
+            "shape": {
+                "W": "1[1]",
+                "Z": "1[1]",
+                "Y": "32[1]",
+                "X": "5120[5120]"
+            },
+            "layout": "TILE",
+            "dtype": "BFLOAT16"
+        }
+    ],
+    "output_tensors": [
+        {
+            "storage_type": {
+                "device_id": 0,
+                "memory_config": {
+                    "buffer_type": "L1",
+                    "memory_layout": "WIDTH_SHARDED"
+                }
+            },
+            "shape": {
+                "W": "1[1]",
+                "Z": "1[1]",
+                "Y": "32[1]",
+                "X": "1024[1024]"
+            },
+            "layout": "TILE",
+            "dtype": "BFLOAT8_B"
+        }
+    ],
+    "op_type": "tt_dnn_device",
+    "device_id": 0,
+    "op_hash": 12
+}`;2100
+`TT_DNN_DEVICE_OP: "MatmulDeviceOperation", 11, 0, true, 103`;2500
+`TT_DNN_DEVICE_OP: "MatmulDeviceOperation", 99, 0, true, 201`;2600

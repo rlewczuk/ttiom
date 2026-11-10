@@ -76,6 +76,6 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - `docs/DEBUGGING.md`: debugging, tracing and profiling tools for host and device, how to read their output, and the index of Tenstorrent skills.
 - `docs/TESTING_MANUAL.md`: the test-duration rules (thresholds, budgets, opt-in tests, which language), the test disk-write rules (budgets, measuring), the test temp files and their cleanup, and the manual slow checks behind `scripts/fullcheck`.
 - `docs/REVIEW.md`: the project's review checklist.
-- `docs/PERF.md`: measuring the engine's speed: the per-component breakdown (running it, its attribution rules, reading the table, the baseline) and the committed speed-measuring tools (e.g. `hostexp_bench`, the Cold Experts' CPU kernels): how to run them, how to read their output, and the recorded results.
+- `docs/PERF.md`: measuring the engine's speed: the per-component breakdown (running it, its attribution rules, reading the table, the baseline) and the committed speed-measuring tools (e.g. `hostexp_bench`, the Cold Experts' CPU kernels; `segment_profile`, the decode segments under the device profiler): how to run them, how to read their output, and the recorded results.
 - `docs/engine.md`: the engine process: command line, JSONL protocol, every config key with its default and reader, startup and shutdown, exit codes, an example session.
 - `docs/REFDATA.md`: the golden data from DeepSeek's code on the RTX 5090: layout, provenance, reading, recapture, the sets, the golden-first testing policy and device bounds.

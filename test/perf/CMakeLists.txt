@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# segment_profile (docs/PERF.md § Decode segments): the decode Traced Segments under tt-metal's device profiler, opt-in.
+add_executable(test_segment_profile
+        segment_profile.cpp
+)
+
+target_include_directories(test_segment_profile
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_segment_profile
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# The run's build type and source, for config.json; a build other than RelWithDebInfo refuses to measure.
+target_compile_definitions(test_segment_profile
+    PRIVATE
+        TTIOM_BUILD_TYPE="${CMAKE_BUILD_TYPE}"
+        TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+)
+
+# The profiled default selection (layers 0, 2, 20 and H; both modes): 247 s (2026-11-09, load 0.4-2.7, io full avg60
+# 0.0-1.0; each profiler read of a step takes ~10 s); ~476 MB into its run directory under
+# $TTIOM_TMP_DIR/segment-profile/ (run.tracy 432 MB, the report 44 MB; the summarizer adds ~33 MB), removed by hand.
+# The first profiled run with a given --program-support compiles the profiler's kernels once (~1.2 GB into tt-metal's
+# cache, ~1.5 GB of compiler temporaries). --profiler off: 20 s, 15 KB. --segments all (profiled): 242 s (2026-11-10,
+# load 0.8-2.8, io 0.0), 500 MB (run.tracy 438 MB; the summarizer adds 42 MB).
+#   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^segment_profile$' -V
+#   TTIOM_SEGMENT_PROFILE_ARGS='--profiler off' scripts/device-run --device --ram --timeout 1350 -- \
+#     ctest --test-dir build -R '^segment_profile$' -V
+#   TTIOM_SEGMENT_PROFILE_ARGS='--segments all' (the same command as the profiled one)
+ttiom_add_test(NAME segment_profile COMMAND test_segment_profile --tracy LABEL model TIMEOUT 1350 LOCKS device ram
+               NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)
+# The fixed port keeps tracy-capture off other processes' Tracy clients; without TRACY_SYMBOL_OFFLINE_RESOLVE the
+# runner crashes at exit while a capture is connected (docs/DEBUGGING.md § Tracy). A dropped-marker warning fails it.
+set_property(TEST segment_profile APPEND PROPERTY ENVIRONMENT_MODIFICATION
+             TRACY_PORT=set:8786 TRACY_SYMBOL_OFFLINE_RESOLVE=set:1)
+set_tests_properties(segment_profile PROPERTIES FAIL_REGULAR_EXPRESSION "markers were dropped")

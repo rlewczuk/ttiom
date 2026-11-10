@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include <tracy/Tracy.hpp>
 #include <tt-metalium/buffer.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
@@ -332,13 +333,24 @@ void Runtime::read_staging(Shape& s, int rows) {
     s.x_host_ready = false;
 }
 
+// The ttiom.stage.<name> Tracy zones name the ops a stage issues (docs/PERF.md § Decode segments). The segments run
+// these calls only eagerly and at capture, never on a replay, so no replay and no traced op sequence changes.
 void Runtime::ffn_post(Shape& s, int layer) {
     Buffers& b = s.buffers;
-    moe.combine(MoeDeviceInput{.layer = layer, .x_fp8 = b.x_fp8}, b.moe_out);
+    {
+        ZoneScopedN("ttiom.stage.moe_combine");
+        moe.combine(MoeDeviceInput{.layer = layer, .x_fp8 = b.x_fp8}, b.moe_out);
+    }
     s.env.point("routed.out", layer, b.moe_out);
     if (runs(layer)) {
-        s.stages.ffn_add(layer).run(layer);
-        s.stages.ffn_hc_post(layer).run(layer);
+        {
+            ZoneScopedN("ttiom.stage.ffn_add");
+            s.stages.ffn_add(layer).run(layer);
+        }
+        {
+            ZoneScopedN("ttiom.stage.ffn_hc_post");
+            s.stages.ffn_hc_post(layer).run(layer);
+        }
     }
     s.env.point("out", layer, b.streams);
 }
@@ -346,35 +358,62 @@ void Runtime::ffn_post(Shape& s, int layer) {
 void Runtime::segment_a(Shape& s, int layer) {
     Buffers& b = s.buffers;
     if (layer == 0) {
-        expand_embedding(b.embed_rows, b.streams);
+        {
+            ZoneScopedN("ttiom.stage.embed");
+            expand_embedding(b.embed_rows, b.streams);
+        }
     } else {
         ffn_post(s, layer - 1);
     }
     if (engram_layer(layer)) {
         s.env.point("engram.in", layer, b.streams);
-        engram->add(layer, b.streams);
+        {
+            ZoneScopedN("ttiom.stage.engram");
+            engram->add(layer, b.streams);
+        }
     }
     s.env.point("in", layer, b.streams);
     if (runs(layer)) {
-        s.stages.hc_attn(layer).run(layer);
-        s.stages.attention(layer).run(layer);
-        s.stages.hc_ffn(layer).run(layer);
-        s.stages.router(layer).run(layer);
+        {
+            ZoneScopedN("ttiom.stage.hc_attn");
+            s.stages.hc_attn(layer).run(layer);
+        }
+        {
+            ZoneScopedN("ttiom.stage.attention");
+            s.stages.attention(layer).run(layer);
+        }
+        {
+            ZoneScopedN("ttiom.stage.hc_ffn");
+            s.stages.hc_ffn(layer).run(layer);
+        }
+        {
+            ZoneScopedN("ttiom.stage.router");
+            s.stages.router(layer).run(layer);
+        }
     }
 }
 
 void Runtime::segment_b(Shape& s, int layer) {
     if (runs(layer)) {
-        s.stages.shared_expert(layer).run(layer);
+        {
+            ZoneScopedN("ttiom.stage.shared_expert");
+            s.stages.shared_expert(layer).run(layer);
+        }
     }
-    moe.hot(MoeDeviceInput{.layer = layer, .x_fp8 = s.buffers.x_fp8});
+    {
+        ZoneScopedN("ttiom.stage.moe_hot");
+        moe.hot(MoeDeviceInput{.layer = layer, .x_fp8 = s.buffers.x_fp8});
+    }
 }
 
 void Runtime::segment_h(Shape& s) {
     const int last = args.n_layers - 1;
     ffn_post(s, last);
     if (runs(last)) {
-        s.stages.head().run(last);
+        {
+            ZoneScopedN("ttiom.stage.head");
+            s.stages.head().run(last);
+        }
     }
 }
 

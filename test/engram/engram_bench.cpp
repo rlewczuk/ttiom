@@ -16,11 +16,9 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <format>
-#include <fstream>
 #include <iostream>
 #include <memory>
 #include <span>
@@ -28,10 +26,8 @@
 #include <thread>
 #include <vector>
 
-#include "device_fixture.hpp"
 #include "golden.hpp"
-#include "stack_hooks.hpp"
-#include "test_paths.hpp"
+#include "model_stack.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/engram/engram.hpp"
 #include "ttiom/engram/lookup.hpp"
@@ -46,32 +42,6 @@ using ttiom::dense::Step;
 namespace {
 
 constexpr std::int64_t kChunks = 8, kChunk = 2048, kDecode = 256, kPrefill = kChunks * kChunk;
-
-// $TTIOM_MODEL_DIR, or exit 77 (ctest's skip) while it holds no manifest.json.
-const ttiom::ModelDir& model_dir() {
-    static const ttiom::ModelDir dir = [] {
-        const auto path = ttiom::test::require_path("TTIOM_MODEL_DIR");
-        if (!std::filesystem::exists(path / "manifest.json")) {
-            std::cerr << "skipped: no " << (path / "manifest.json").string() << "\n";
-            std::exit(77);
-        }
-        return ttiom::ModelDir::open(path);
-    }();
-    return dir;
-}
-
-std::string machine_state() {
-    std::string load, io;
-    std::ifstream("/proc/loadavg") >> load;
-    std::ifstream pressure("/proc/pressure/io");
-    for (std::string line; std::getline(pressure, line);) {
-        if (line.starts_with("full")) {
-            const auto at = line.find("avg60=");
-            io = line.substr(at + 6, line.find(' ', at) - at - 6);
-        }
-    }
-    return std::format("1-min load {}, io full avg60 {}", load, io);
-}
 
 // Nearest rank.
 double percentile(std::vector<double> v, double p) {
@@ -115,19 +85,18 @@ void print_row(const std::string& what, const Samples& s) {
 
 TEST_SUITE("engram_bench") {
     TEST_CASE("ENGRAM bench: lookup latency") {
-        const ttiom::ModelDir& dir = model_dir();
+        const ttiom::ModelDir& dir = dense::model_dir();
         std::vector<std::int32_t> tokens;
         {
             const dense::Golden g = dense::Golden::open("l1-inject");
             REQUIRE(g.n_tokens() >= kPrefill + kDecode);
             tokens.assign(g.tokens().begin(), g.tokens().begin() + kPrefill + kDecode);
         }
-        const std::string start_state = machine_state();
+        const std::string start_state = dense::machine_state();
         const auto start_time = std::chrono::system_clock::now();
-        dense::ZeroMoeHook moe;
-        engram::EngramStage stage(dir.engram(), engram::Config{});
-        std::unique_ptr<ttiom::dense::LayerStack> stack =
-            ttiom::dense::LayerStack::open(dense::device(), dir, ttiom::dense::Config{}, moe, &stage);
+        dense::ModelStack model(dir);
+        std::unique_ptr<ttiom::dense::LayerStack>& stack = model.stack;
+        const engram::EngramStage& stage = model.engram;
 
         const auto span = std::span<const std::int32_t>(tokens);
         std::vector<Step> steps;
@@ -174,7 +143,7 @@ TEST_SUITE("engram_bench") {
             date,
             std::thread::hardware_concurrency(),
             start_state,
-            machine_state());
+            dense::machine_state());
         std::cout << "ms, p50 p99 per step; lookup = hash + max(read L1, read L14); unique = mean distinct rows read\n";
         std::cout << std::format(
             "{:<13} {:>5} | {:^19} | {:^19} | {:^19} | {:^19} | {:^19} | {:^19} | {:>9}\n",

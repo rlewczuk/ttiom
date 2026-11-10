@@ -1,0 +1,238 @@
+{
+ "segments": [
+  {
+   "name": "A_0",
+   "class": "A",
+   "layer": 0,
+   "layer_kind": "window",
+   "trace_id": 0,
+   "selected": true
+  },
+  {
+   "name": "B_0",
+   "class": "B",
+   "layer": 0,
+   "layer_kind": "window",
+   "trace_id": 1,
+   "selected": true
+  },
+  {
+   "name": "A_1",
+   "class": "A",
+   "layer": 1,
+   "layer_kind": "window+engram",
+   "trace_id": 2,
+   "selected": false
+  },
+  {
+   "name": "H",
+   "class": "H",
+   "layer": 40,
+   "layer_kind": "head",
+   "trace_id": 80,
+   "selected": true
+  }
+ ],
+ "phases": [
+  {
+   "name": "open",
+   "mode": "warmup",
+   "rows": [
+    0,
+    1
+   ],
+   "sessions": [],
+   "untraced": 1,
+   "wall_ms": 1000.0
+  },
+  {
+   "name": "warmup step 0",
+   "mode": "warmup",
+   "rows": [
+    1,
+    2
+   ],
+   "sessions": [
+    [
+     0,
+     1
+    ]
+   ],
+   "untraced": 0
+  },
+  {
+   "name": "step 0",
+   "mode": "step",
+   "rows": [
+    2,
+    11
+   ],
+   "sessions": [
+    [
+     0,
+     2
+    ],
+    [
+     1,
+     2
+    ],
+    [
+     2,
+     2
+    ],
+    [
+     80,
+     2
+    ]
+   ],
+   "untraced": 0,
+   "step": 0,
+   "position": 1,
+   "wall_ms": 0.05
+  },
+  {
+   "name": "step 1",
+   "mode": "step",
+   "rows": [
+    11,
+    20
+   ],
+   "sessions": [
+    [
+     0,
+     3
+    ],
+    [
+     1,
+     3
+    ],
+    [
+     2,
+     3
+    ],
+    [
+     80,
+     3
+    ]
+   ],
+   "untraced": 0,
+   "step": 1,
+   "position": 2,
+   "wall_ms": 0.04
+  },
+  {
+   "name": "replay base step",
+   "mode": "warmup",
+   "rows": [
+    20,
+    29
+   ],
+   "sessions": [
+    [
+     0,
+     4
+    ],
+    [
+     1,
+     4
+    ],
+    [
+     2,
+     4
+    ],
+    [
+     80,
+     4
+    ]
+   ],
+   "untraced": 0
+  },
+  {
+   "name": "replay A_0",
+   "mode": "replay",
+   "rows": [
+    29,
+    38
+   ],
+   "sessions": [
+    [
+     0,
+     5
+    ],
+    [
+     0,
+     6
+    ],
+    [
+     0,
+     7
+    ]
+   ],
+   "untraced": 0,
+   "segment": "A_0",
+   "wall_ms": [
+    0.007,
+    0.0065,
+    0.0068
+   ]
+  },
+  {
+   "name": "replay B_0",
+   "mode": "replay",
+   "rows": [
+    38,
+    44
+   ],
+   "sessions": [
+    [
+     1,
+     5
+    ],
+    [
+     1,
+     6
+    ],
+    [
+     1,
+     7
+    ]
+   ],
+   "untraced": 0,
+   "segment": "B_0",
+   "wall_ms": [
+    0.002,
+    0.0015,
+    0.0016
+   ]
+  },
+  {
+   "name": "replay H",
+   "mode": "replay",
+   "rows": [
+    44,
+    50
+   ],
+   "sessions": [
+    [
+     80,
+     5
+    ],
+    [
+     80,
+     6
+    ],
+    [
+     80,
+     7
+    ]
+   ],
+   "untraced": 0,
+   "segment": "H",
+   "wall_ms": [
+    0.011,
+    0.0105,
+    0.012
+   ]
+  }
+ ]
+}

@@ -1,0 +1,15 @@
+{
+ "ttiom_commit": "fixture",
+ "tt_metal_version": "fixture",
+ "build_type": "RelWithDebInfo",
+ "mode": "both",
+ "replays": 3,
+ "steps": 2,
+ "warmup": 1,
+ "segments": "A_0,B_0,H",
+ "load_start": "1-min load 1.00, io full avg60 0.00",
+ "load_end": "1-min load 2.00, io full avg60 0.10",
+ "profiler": true,
+ "tracy": true,
+ "tracy_capture_pid": null
+}

@@ -258,8 +258,8 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 
 | bench | µs | prototype | bench | µs | prototype |
 |---|---|---|---|---|---|
-| `wo_a/today` | 449.8 | 451.4 | `hc_column/today` | 17.5 | 17.7 |
-| `wo_a/batched-ds-bw4-reshard` | 165.1 | 165.1 | `hc_column/spread` | 2.2 | 2.2 |
+| `wo_a/today` | 449.8 | 451.4 | `hc_column/unaligned` | 17.5 | 17.7 |
+| `wo_a/batched-ds-bw4-reshard` | 165.1 | 165.1 | `hc_column/today` | 2.2 | 2.2 |
 | `wo_a/eight-separate` | 463.1 | 465.5 | `hc_column/multiply` | 16.1 | 16.2 |
 | `head/today` | 3376.4 | 3369.9 | `hc_column/addcmul` | 17.3 | 17.5 |
 | `head/ds-8chunks-w2-reshard` | 2991.2 | 2992.2 | `hc/pre` | 131.5 | — |

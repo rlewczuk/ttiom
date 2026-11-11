@@ -30,10 +30,10 @@ ttnn::Tensor one_hot(StageEnv& env) {
         rows[static_cast<std::size_t>(r) * kStreams] = 1.0f;
     }
     const tt::tt_metal::TensorSpec spec(
-        ttnn::Shape({1, 1, static_cast<std::uint32_t>(env.R), kStreams}),
+        ttnn::Shape({1, 1, static_cast<std::uint32_t>(env.R), kStreams * hc::kColumnPitch}),
         tt::tt_metal::TensorLayout(
             ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
-    return ttnn::Tensor::from_vector(std::move(rows), spec, &env.device);
+    return ttnn::Tensor::from_vector(hc::to_columns(rows, kStreams), spec, &env.device);
 }
 
 ops::SinkhornParams sinkhorn_params(
@@ -61,10 +61,10 @@ HcBuffers hc_buffers(StageEnv& env) {
         b.get("pre_mix");
     } catch (const std::out_of_range&) {
         for (const char* name : {"attn_mix_pre", "attn_mix_post", "ffn_mix_post", "pre_mix"}) {
-            b.add(name, zeros(env, kStreams));
+            b.add(name, zeros(env, kStreams * hc::kColumnPitch));
         }
         for (const char* name : {"attn_mix_comb", "ffn_mix_comb"}) {
-            b.add(name, zeros(env, kStreams * kStreams));
+            b.add(name, zeros(env, kStreams * kStreams * hc::kColumnPitch));
         }
         b.add("one_hot_pre_mix", one_hot(env));
         b.add("hc_pre_out", zeros(env, env.args.dim));
@@ -80,6 +80,20 @@ HcBuffers hc_buffers(StageEnv& env) {
         .one_hot_pre_mix = b.get("one_hot_pre_mix"),
         .hc_pre_out = b.get("hc_pre_out"),
         .hc_mixes = b.get("hc_mixes")};
+}
+
+const PointMap* mix_point_map(int golden_width) {
+    static const PointMap four{
+        .golden_width = kStreams, .to_golden = {}, .from_golden = {}, .column_pitch = hc::kColumnPitch};
+    static const PointMap sixteen{
+        .golden_width = kStreams * kStreams, .to_golden = {}, .from_golden = {}, .column_pitch = hc::kColumnPitch};
+    if (golden_width == four.golden_width) {
+        return &four;
+    }
+    if (golden_width == sixteen.golden_width) {
+        return &sixteen;
+    }
+    throw std::invalid_argument("hc: no mix of width " + std::to_string(golden_width));
 }
 
 std::vector<std::optional<HcSublayer>> hc_sublayers(StageEnv& env, std::string_view prefix, std::string_view norm) {

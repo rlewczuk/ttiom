@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <tuple>
 #include <vector>
 
 #include <ttnn/tensor/tensor.hpp>
@@ -54,17 +55,24 @@ TEST_SUITE("hc") {
         ttiom::ops::SinkhornParams params{.scale = {}, .base = {}, .iters = 20, .eps = 1e-6f};
         std::copy(scale.begin(), scale.end(), params.scale.begin());
         std::copy(base.begin(), base.end(), params.base.begin());
-        const ttnn::Tensor pre = fp32_tile(std::vector<float>(std::size_t{rows} * 4), rows, 4, dev);
-        const ttnn::Tensor post = fp32_tile(std::vector<float>(std::size_t{rows} * 4), rows, 4, dev);
-        const ttnn::Tensor comb = fp32_tile(std::vector<float>(std::size_t{rows} * 16), rows, 16, dev);
+        constexpr std::uint32_t pitch = hc::kColumnPitch;
+        const auto output = [&](std::uint32_t n) {
+            return fp32_tile(std::vector<float>(std::size_t{rows} * n * pitch), rows, n * pitch, dev);
+        };
+        const ttnn::Tensor pre = output(4);
+        const ttnn::Tensor post = output(4);
+        const ttnn::Tensor comb = output(16);
         ttiom::ops::split_sinkhorn(in, params, pre, post, comb);
-        for (const auto& [name, got] : {std::pair{"pre", &pre}, std::pair{"post", &post}, std::pair{"comb", &comb}}) {
+        for (const auto& [name, got, n] :
+             {std::tuple{"pre", &pre, 4}, std::tuple{"post", &post, 4}, std::tuple{"comb", &comb, 16}}) {
             CAPTURE(name);
-            const std::vector<float> values = got->to_vector<float>();
+            const std::vector<float> values = hc::from_columns(got->to_vector<float>(), n);
             const Metrics m = compare(values, dump.data<float>(name));
             std::clog << "HC full: Sinkhorn " << name << ": max_abs " << m.max_abs << " rel_l2 " << m.rel_l2 << "\n";
             CHECK(m.max_abs <= 1e-3);
         }
+        BlocksCase c;  // golden s2's rows for rms_scale at prefill's R
+        check_rms_scale(c->s2, dev, 2048);
     }
 
     TEST_CASE("HC full: golden s2 and c1 at 0, 1, 20 and 39") {

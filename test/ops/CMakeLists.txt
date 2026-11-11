@@ -39,6 +39,11 @@ add_executable(test_ops_sinkhorn
         test_sinkhorn.cpp
 )
 
+target_include_directories(test_ops_sinkhorn
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
 target_link_libraries(test_ops_sinkhorn
     PRIVATE
         ttiom_dense_test_support

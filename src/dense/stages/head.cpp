@@ -74,7 +74,8 @@ public:
 
     void run(int layer) override {
         Buffers& b = env_.buffers;
-        env_.point("ffn.mix.pre", layer, hc_.pre_mix);  // as HC's consumers publish their inputs
+        // As HC's consumers publish their inputs.
+        env_.point("ffn.mix.pre", layer, hc_.pre_mix, mix_point_map(kStreams));
         if (env_.R == kHeadRows) {
             hc::pre(b.streams, hc_.pre_mix, head_in_);
             top_point("final.x", head_in_);

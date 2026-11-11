@@ -498,6 +498,7 @@ void add_head(Table& t) {
 
 constexpr std::uint32_t kStreamsW = 4 * kDim;  // 20480
 constexpr auto kMixes = static_cast<std::uint32_t>(hc::kMixes);
+constexpr auto kPitch = static_cast<std::uint32_t>(hc::kColumnPitch);  // the mixes' column pitch (sinkhorn.hpp)
 
 float bf16_value(std::uint16_t bits) { return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16); }
 
@@ -678,22 +679,20 @@ void add_rms(Table& t) {
 // ---- hc_column: HC's column(mix, c) and the products with it (hc.cpp pre, post) ------------------------------------
 
 void add_hc_column(Table& t) {
-    // today: an unaligned TILE slice of a [R,4] fp32 mix (untilize, slice, tilize inside the op)
+    // today: hc::column of a mix at the column pitch, a tile-aligned slice
     t.push_back({"hc_column/today", 20, 0, [](ttnn::MeshDevice& d) {
+                     const Tensor mix = rnd(d, {R, 4 * kPitch}, DataType::FLOAT32);
+                     return Case{.run = [=] { hc::column(mix, 2); }};
+                 }});
+    // unaligned: the slice of a [R,4] fp32 mix before the pitch (untilize, slice, tilize inside the op)
+    t.push_back({"hc_column/unaligned", 20, 0, [](ttnn::MeshDevice& d) {
                      const Tensor mix = rnd(d, {R, 4}, DataType::FLOAT32);
                      return Case{.run = [=] { slice(mix, {0, 0, 0, 2}, {1, 1, R, 3}); }};
                  }});
-    // spread: each column at the start of its own tile, so the slice starts on a tile boundary
-    t.push_back({"hc_column/spread", 20, 0, [](ttnn::MeshDevice& d) {
-                     const Tensor mix = rnd(d, {R, 4 * 32}, DataType::FLOAT32);
-                     return Case{.run = [=] { slice(mix, {0, 0, 0, 64}, {1, 1, R, 65}); }};
-                 }});
     const auto operands = [](ttnn::MeshDevice& d) {
-        const Tensor mix = rnd(d, {R, 4}, DataType::FLOAT32);
+        const Tensor mix = rnd(d, {R, 4 * kPitch}, DataType::FLOAT32);
         return std::array<Tensor, 3>{
-            rnd(d, {R, kDim}, DataType::FLOAT32),
-            slice(mix, {0, 0, 0, 2}, {1, 1, R, 3}),
-            zeros(d, {R, kDim}, DataType::FLOAT32)};
+            rnd(d, {R, kDim}, DataType::FLOAT32), hc::column(mix, 2), zeros(d, {R, kDim}, DataType::FLOAT32)};
     };
     t.push_back({"hc_column/multiply", 20, 0, [operands](ttnn::MeshDevice& d) {
                      const auto [x, col, y] = operands(d);
@@ -711,15 +710,15 @@ void add_hc(Table& t) {
     constexpr float kEps = 1e-6f;  // norm_eps, hc_eps
     t.push_back({"hc/pre", 20, 0, [](ttnn::MeshDevice& d) {
                      const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
-                     const Tensor mix = rnd(d, {R, 4}, DataType::FLOAT32, 0.5f);
+                     const Tensor mix = rnd(d, {R, 4 * kPitch}, DataType::FLOAT32, 0.5f);
                      const Tensor out = zeros(d, {R, kDim}, DataType::FLOAT32);
                      return Case{.run = [=] { hc::pre(streams, mix, out); }};
                  }});
     t.push_back({"hc/post", 20, 0, [](ttnn::MeshDevice& d) {
                      const Tensor x = rnd(d, {R, kDim}, DataType::BFLOAT16);
                      const Tensor residual = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
-                     const Tensor post = rnd(d, {R, 4}, DataType::FLOAT32, 0.5f);
-                     const Tensor comb = rnd(d, {R, 16}, DataType::FLOAT32, 0.25f);
+                     const Tensor post = rnd(d, {R, 4 * kPitch}, DataType::FLOAT32, 0.5f);
+                     const Tensor comb = rnd(d, {R, 16 * kPitch}, DataType::FLOAT32, 0.25f);
                      const Tensor out = zeros(d, {R, kStreamsW}, DataType::FLOAT32);
                      return Case{.run = [=] { hc::post(x, residual, post, comb, out); }};
                  }});
@@ -737,8 +736,9 @@ void add_hc(Table& t) {
                      const Tensor x_hi = zeros(d, {R, kStreamsW}, DataType::BFLOAT16);
                      const Tensor x_lo = zeros(d, {R, kStreamsW}, DataType::BFLOAT16);
                      const Tensor m = zeros(d, {R, kMixes}, DataType::FLOAT32);
-                     const Tensor pre = zeros(d, {R, 4}, DataType::FLOAT32), post = zeros(d, {R, 4}, DataType::FLOAT32);
-                     const Tensor comb = zeros(d, {R, 16}, DataType::FLOAT32);
+                     const Tensor pre = zeros(d, {R, 4 * kPitch}, DataType::FLOAT32);
+                     const Tensor post = zeros(d, {R, 4 * kPitch}, DataType::FLOAT32);
+                     const Tensor comb = zeros(d, {R, 16 * kPitch}, DataType::FLOAT32);
                      ttiom::ops::SinkhornParams params{
                          .scale = {1.0f, 1.0f, 1.0f}, .base = {}, .iters = 20, .eps = kEps};
                      return Case{.run = [=] {

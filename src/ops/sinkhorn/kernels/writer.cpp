@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// ttiom sinkhorn: writer. Per tile of results in the plane layout (sinkhorn.cpp): planes 0-3 to pre's
-// columns 0-3, planes 4-7 to post's, planes 8-23 to comb's columns 0-15, by 32-bit word moves on the RISC,
-// then the three tile pages. The pad columns stay 0.
+// ttiom sinkhorn: writer. Per tile of results in the plane layout (sinkhorn.cpp): plane p to column 0 of
+// scratch page p by 32-bit word moves on the RISC, then pages 0-3 to pre's tiles 4t..4t+3, 4-7 to post's and
+// 8-23 to comb's tiles 16t..16t+15 (the column pitch of 32, sinkhorn.hpp). Every other word stays 0.
 #include <cstdint>
 
 #include "api/dataflow/circular_buffer.h"
@@ -20,7 +20,7 @@ void kernel_main() {
     const uint32_t num_tiles = get_arg_val<uint32_t>(3);
     const uint32_t start_id = get_arg_val<uint32_t>(4);
     constexpr uint32_t cb_out = get_compile_time_arg_val(0);
-    constexpr uint32_t cb_scratch = get_compile_time_arg_val(1);  // three fp32 pages, the writer's own
+    constexpr uint32_t cb_scratch = get_compile_time_arg_val(1);  // 24 fp32 pages, the writer's own
     constexpr auto pre_args = TensorAccessorArgs<2>();
     constexpr auto post_args = TensorAccessorArgs<pre_args.next_compile_time_args_offset()>();
     constexpr auto comb_args = TensorAccessorArgs<post_args.next_compile_time_args_offset()>();
@@ -30,33 +30,35 @@ void kernel_main() {
 
     CircularBuffer out(cb_out);
     CircularBuffer scratch(cb_scratch);
-    scratch.reserve_back(3);  // never pushed: scratch pages
+    constexpr uint32_t planes = 24;
+    scratch.reserve_back(planes);  // never pushed: scratch pages
     constexpr uint32_t page_words = 1024;
     auto* pages = reinterpret_cast<tt_l1_ptr uint32_t*>(scratch.get_write_ptr());
-    tt_l1_ptr uint32_t* const pre_page = pages;
-    tt_l1_ptr uint32_t* const post_page = pages + page_words;
-    tt_l1_ptr uint32_t* const comb_page = pages + 2 * page_words;
-    for (uint32_t i = 0; i < 3 * page_words; ++i) {
-        pages[i] = 0;
+    // Zeroed once by NoC reads of the core's zero region: word stores on the RISC took ~40 us for the 96 KiB.
+    const uint64_t zeros = get_noc_addr(MEM_ZEROS_BASE);
+    for (uint32_t offset = 0; offset < planes * page_words * 4; offset += MEM_ZEROS_SIZE) {
+        noc_async_read(zeros, scratch.get_write_ptr() + offset, MEM_ZEROS_SIZE);
     }
+    noc_async_read_barrier();
 
     for (uint32_t t = start_id; t < start_id + num_tiles; ++t) {
         out.wait_front(1);
         const auto* in = reinterpret_cast<const tt_l1_ptr uint32_t*>(out.get_read_ptr());
-        noc_async_write_barrier();  // the previous tile's pages have left the scratch pages
-        for (uint32_t r = 0; r < 32; ++r) {
-            for (uint32_t j = 0; j < 4; ++j) {
-                pre_page[tile_at(r, j)] = in[plane_at(j, r)];
-                post_page[tile_at(r, j)] = in[plane_at(4 + j, r)];
-            }
-            for (uint32_t j = 0; j < 16; ++j) {
-                comb_page[tile_at(r, j)] = in[plane_at(8 + j, r)];
+        noc_async_write_barrier();  // the previous tile row's pages have left the scratch pages
+        for (uint32_t p = 0; p < planes; ++p) {
+            tt_l1_ptr uint32_t* const page = pages + p * page_words;
+            for (uint32_t r = 0; r < 32; ++r) {
+                page[tile_at(r, 0)] = in[plane_at(p, r)];
             }
         }
         out.pop_front(1);
-        noc_async_write_page(t, pre, reinterpret_cast<uint32_t>(pre_page));
-        noc_async_write_page(t, post, reinterpret_cast<uint32_t>(post_page));
-        noc_async_write_page(t, comb, reinterpret_cast<uint32_t>(comb_page));
+        for (uint32_t c = 0; c < 4; ++c) {
+            noc_async_write_page(4 * t + c, pre, reinterpret_cast<uint32_t>(pages + c * page_words));
+            noc_async_write_page(4 * t + c, post, reinterpret_cast<uint32_t>(pages + (4 + c) * page_words));
+        }
+        for (uint32_t c = 0; c < 16; ++c) {
+            noc_async_write_page(16 * t + c, comb, reinterpret_cast<uint32_t>(pages + (8 + c) * page_words));
+        }
     }
     noc_async_write_barrier();
 }

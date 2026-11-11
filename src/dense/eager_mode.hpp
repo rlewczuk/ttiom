@@ -24,10 +24,14 @@
 // trailing dims. All device traffic is on CQ0 and finishes before the call returns.
 namespace ttiom::dense {
 
-struct PointMap {      // int32 points whose device form differs from the golden form (index lists)
-    int golden_width;  // 640 for attn.topk
+// A point whose device form differs from the golden form: an int32 index list through the two functions, or a
+// floating point at hc::kColumnPitch (HC's mixes: golden column c is device column 32c, the other device columns of
+// a valid row written 0 by an override; hc::to_columns and from_columns).
+struct PointMap {
+    int golden_width;  // 640 for attn.topk, 4 or 16 for the mixes
     std::function<void(std::span<const std::int32_t> device_row, std::span<std::int32_t> golden_row)> to_golden;
     std::function<void(std::span<const std::int32_t> golden_row, std::span<std::int32_t> device_row)> from_golden;
+    int column_pitch = 0;  // hc::kColumnPitch: a floating point's map, the functions unused; any other > 0 throws
 };
 
 class EagerMode : public PointSink {

@@ -5,9 +5,12 @@
 
 #pragma once
 
+#include <cstdint>
 #include <span>
 #include <string>
 #include <vector>
+
+#include <ttnn/device.hpp>
 
 #include "fixture.hpp"
 #include "selection.hpp"
@@ -27,5 +30,11 @@ void check_hc_golden(Blocks&, const Golden&, int layer, std::span<const Schedule
 // (made with the one-hot) is within 5e-3 of golden, the probe attn.pre_mix at 0 is [1,0,0,0] in every row, and the
 // probe attn.pre_mix at L+1 equals ffn.mix.pre at L bitwise for each L of `from`.
 void check_hc_lag(Blocks&, std::span<const int> from);
+
+// hc::rms_scale (row_sum's page view) at W = 20,480 and 5,120 on `rows` rows, against today's composite before
+// row_sum (ttnn::sum over the last dimension), replicated here: rel. L2 <= 2e-7, the sums differing only in their
+// order. Row r is golden `in` row r % 32 of layer 1, every other value scaled by √2 (all 24 significand bits), and
+// the whole row by 1 + r / 1024, so that a wrong row mapping shows.
+void check_rms_scale(const Golden&, ttnn::MeshDevice&, std::uint32_t rows);
 
 }  // namespace ttiom::test::dense

@@ -17,9 +17,13 @@
 #include <vector>
 
 #include <tt-metalium/bfloat16.hpp>
+#include <ttnn/operations/eltwise/binary/binary.hpp>
+#include <ttnn/operations/eltwise/unary/unary.hpp>
+#include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 
 #include "block_checks.hpp"
 #include "dense/eager_mode.hpp"
+#include "dense/hc.hpp"
 #include "dense/testing.hpp"
 #include "drivers.hpp"
 #include "metrics.hpp"
@@ -203,6 +207,38 @@ void check_hc_lag(Blocks& b, std::span<const int> from) {
         CHECK(std::memcmp(made.data(), used.data(), made.size_bytes()) == 0);
         // Not the one-hot: the lag carries a real mix.
         CHECK(std::any_of(made.begin(), made.end(), [](float v) { return v != 0.0f && v != 1.0f; }));
+    }
+}
+
+void check_rms_scale(const Golden& g, ttnn::MeshDevice& device, std::uint32_t rows) {
+    constexpr std::uint32_t kSourceRows = 32;
+    constexpr float kEps = 1e-6f;
+    const std::vector<float> source = g.rows(1, "in", 0, kSourceRows).data;
+    const std::size_t source_width = source.size() / kSourceRows;
+    for (const std::uint32_t width : {20'480U, 5'120U}) {
+        CAPTURE(width);
+        REQUIRE(width <= source_width);
+        std::vector<float> v(std::size_t{rows} * width);
+        for (std::size_t r = 0; r < rows; ++r) {
+            const float row_scale = 1.0f + (static_cast<float>(r) / 1024.0f);
+            for (std::size_t c = 0; c < width; ++c) {
+                const float x = source[((r % kSourceRows) * source_width) + c];
+                v[(r * width) + c] = (c % 2 == 0 ? x * 1.4142135f : x) * row_scale;
+            }
+        }
+        const ttnn::Tensor x = fp32_tile(std::move(v), rows, width, device);
+        const std::vector<float> got = ttiom::dense::hc::rms_scale(x, kEps).to_vector<float>();
+        // Today's composite before row_sum.
+        const ttnn::Tensor ss = ttnn::sum(ttnn::multiply(x, x), -1, true);
+        ttnn::multiply(ss, 1.0f / static_cast<float>(width), std::nullopt, std::nullopt, ss);
+        ttnn::add(ss, kEps, std::nullopt, std::nullopt, ss);
+        ttnn::rsqrt(ss, false, std::nullopt, ss);
+        const std::vector<float> want = ss.to_vector<float>();
+        REQUIRE(got.size() == rows);
+        REQUIRE(want.size() == rows);
+        const double e = rel_l2(got, want);
+        std::clog << "HC: rms_scale at R = " << rows << ", W = " << width << " vs ttnn::sum: rel_l2 " << e << "\n";
+        CHECK(e <= 2e-7);
     }
 }
 

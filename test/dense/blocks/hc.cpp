@@ -151,7 +151,10 @@ void check_pre_post(const Golden& g, ttnn::MeshDevice& device) {
     }
     const ttnn::Tensor d_streams = fp32_tile(streams, rows, S * W, device);
     const ttnn::Tensor d_pre = fp32_tile(std::vector<float>(R * W), rows, W, device);
-    hc::pre(d_streams, fp32_tile(pre_mix, rows, S, device), d_pre);
+    const auto mix_tile = [&](const std::vector<float>& m, std::size_t n) {
+        return fp32_tile(hc::to_columns(m, static_cast<int>(n)), rows, n * hc::kColumnPitch, device);
+    };
+    hc::pre(d_streams, mix_tile(pre_mix, S), d_pre);
     const double pre_worst = worst_rel(d_pre.to_vector<float>(), want, scale);
 
     // post: out stream j = post[:, j] · x + Σ_i comb[:, 4i+j] · stream i.
@@ -174,7 +177,7 @@ void check_pre_post(const Golden& g, ttnn::MeshDevice& device) {
     }
     const ttnn::Tensor d_x = ttnn::typecast(fp32_tile(x, rows, W, device), ttnn::DataType::BFLOAT16);
     const ttnn::Tensor d_post = fp32_tile(std::vector<float>(R * S * W), rows, S * W, device);
-    hc::post(d_x, d_streams, fp32_tile(post_mix, rows, S, device), fp32_tile(comb, rows, S * S, device), d_post);
+    hc::post(d_x, d_streams, mix_tile(post_mix, S), mix_tile(comb, S * S), d_post);
     const double post_worst = worst_rel(d_post.to_vector<float>(), want, scale);
 
     std::clog << "HC: pre and post vs host double, largest |error| / sum |terms|: pre " << pre_worst << ", post "
@@ -193,6 +196,7 @@ TEST_SUITE("hc") {
         BlocksCase c;
         check_split(c->s2, c->stack.device());
         check_pre_post(c->s2, c->stack.device());
+        check_rms_scale(c->s2, c->stack.device(), 32);
         check_hc_golden(*c, c->s2, 0, schedules_of("s2"));
     }
 

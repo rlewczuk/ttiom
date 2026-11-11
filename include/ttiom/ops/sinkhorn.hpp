@@ -27,13 +27,15 @@ struct SinkhornParams {
 // | Tensor    | Shape                                      | Dtype   | Layout | Memory                  |
 // |-----------|--------------------------------------------|---------|--------|-------------------------|
 // | mixes     | [1, 1, R, 24] (padded to 32 columns)       | FLOAT32 | TILE   | interleaved, DRAM or L1 |
-// | pre, post | [1, 1, R, 4]                               | FLOAT32 | TILE   | interleaved, DRAM or L1 |
-// | comb      | [1, 1, R, 16], column 4i + k = comb[i][k]  | FLOAT32 | TILE   | interleaved, DRAM or L1 |
+// | pre, post | [1, 1, R, 128]                             | FLOAT32 | TILE   | interleaved, DRAM or L1 |
+// | comb      | [1, 1, R, 512], c = 4i + k for comb[i][k]  | FLOAT32 | TILE   | interleaved, DRAM or L1 |
 //
-// R >= 32 is a multiple of 32; iters >= 1. mixes' pad columns 24-31 are ignored; the outputs' pad columns
-// are unspecified (zero today). The four tensors are distinct buffers on one device. iters and eps are compiled into
-// the program; scale and base are runtime arguments, so calls that differ only in them share one program, and a trace
-// replays the captured values. NaN and Inf inputs are outside the contract.
+// Column pitch 32: an output's column c (pre[r, c], c = 4i + k for comb) is element column 32c, i.e. column 0 of
+// tile c of its tile row, so each is a tile-aligned slice; every other element is written 0.
+// R >= 32 is a multiple of 32; iters >= 1. mixes' pad columns 24-31 are ignored. The four tensors are distinct buffers
+// on one device. iters and eps are compiled into the program; scale and base are runtime arguments, so calls that
+// differ only in them share one program, and a trace replays the captured values. NaN and Inf inputs are outside the
+// contract.
 void split_sinkhorn(
     const ttnn::Tensor& mixes,
     const SinkhornParams&,

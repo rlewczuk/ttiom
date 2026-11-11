@@ -273,6 +273,7 @@ TEST_CASE("An override rewrites the valid rows, bf16 by round to nearest even; p
 }
 
 TEST_CASE("A PointMap: the probe returns the golden form, the override stores the device form") {
+    // The int32 index list (attn.topk) through its functions, then a floating mix at a column pitch.
     const Kind& k = kKinds[3];
     constexpr int kGolden = 640;
     const PointMap map{
@@ -314,6 +315,46 @@ TEST_CASE("A PointMap: the probe returns the golden form, the override stores th
     }
     CHECK(minus7);
     CHECK(std::equal(after.begin() + n, after.end(), before.begin() + n));
+
+    // A floating point at the mixes' column pitch: golden column c is device column 32c.
+    const Kind mix{"fp32 TILE mix", ttnn::DataType::FLOAT32, ttnn::Layout::TILE, 4 * 32};
+    const PointMap pitched{.golden_width = 4, .to_golden = {}, .from_golden = {}, .column_pitch = 32};
+    ttnn::Tensor f = make(mix, 7);
+    const auto f_before = bits(f);
+    std::vector<float> f_golden(std::size_t{kValid} * 4);
+    for (std::size_t i = 0; i < f_golden.size(); ++i) {
+        f_golden[i] = float_value(i, 8);
+    }
+    m.probe("attn.mix.pre", 4);
+    m.override("attn.mix.pre", 4, f_golden);
+    m.step_begin(kStep);
+    m.at_point("attn.mix.pre", 4, f, kValid, &pitched);
+    m.step_end();
+    const auto f_probed = m.probed("attn.mix.pre", 4);
+    REQUIRE(f_probed.size() == f_golden.size());
+    bool columns = true;
+    for (std::size_t i = 0; i < f_golden.size(); ++i) {
+        columns = columns && std::bit_cast<std::uint32_t>(f_probed[i]) == f_before[i * 32];
+    }
+    CHECK(columns);
+    const auto f_after = bits(f);
+    const std::size_t f_n = std::size_t{kValid} * mix.width;
+    bool device_form = true;
+    for (std::size_t i = 0; i < f_n; ++i) {
+        const std::uint32_t want = i % 32 == 0 ? std::bit_cast<std::uint32_t>(f_golden[i / 32]) : 0U;
+        device_form = device_form && f_after[i] == want;
+    }
+    CHECK(device_form);
+    CHECK(std::equal(f_after.begin() + f_n, f_after.end(), f_before.begin() + f_n));  // rows 5-31
+
+    // A pitch map on an integer point, a function map on a floating point, a width off the pitch: refused.
+    m.probe("q", 4);
+    m.step_begin(kStep);
+    CHECK_THROWS_AS(m.at_point("q", 4, t, kValid, &pitched), std::invalid_argument);
+    CHECK_THROWS_AS(m.at_point("q", 4, f, kValid, &map), std::invalid_argument);
+    const PointMap sixteen{.golden_width = 16, .to_golden = {}, .from_golden = {}, .column_pitch = 32};
+    CHECK_THROWS_AS(m.at_point("q", 4, f, kValid, &sixteen), std::invalid_argument);
+    m.step_end();
 }
 
 TEST_CASE("A point reached twice in one step: the probe keeps the first read, the override writes at both") {

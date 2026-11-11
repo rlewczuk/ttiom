@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// HC on the host: the bf16 split of the hc_*_fn projection's operands, its expected bits from bit arithmetic here.
+// HC on the host: the bf16 split of the hc_*_fn projection's operands, its expected bits from bit arithmetic here;
+// the mixes' column layout.
 
 #include <doctest/doctest.h>
 
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <span>
+#include <stdexcept>
+#include <vector>
 
 #include "dense/hc.hpp"
 
@@ -80,4 +84,34 @@ TEST_CASE("split_bf16 rounds hi and lo to nearest even") {
                             static_cast<double>(from_bits(std::uint32_t{s.lo} << 16));
         CHECK(std::abs(back - v) <= std::ldexp(std::abs(static_cast<double>(v)), -17));
     }
+}
+
+TEST_CASE("to_columns and from_columns map mix column c to element column 32c") {
+    // Two rows of n = 3 columns: value 10·row + c.
+    const std::vector<float> mix{0.0f, 1.0f, 2.0f, 10.0f, 11.0f, 12.0f};
+    const std::vector<float> wide = hc::to_columns(mix, 3);
+    REQUIRE(wide.size() == 2U * 3U * 32U);
+    for (std::size_t r = 0; r < 2; ++r) {
+        for (std::size_t e = 0; e < 96; ++e) {
+            const float want = e % 32 == 0 ? static_cast<float>((10 * r) + (e / 32)) : 0.0f;
+            CHECK(std::bit_cast<std::uint32_t>(wide[(r * 96) + e]) == std::bit_cast<std::uint32_t>(want));
+        }
+    }
+    CHECK(hc::from_columns(wide, 3) == mix);
+    // from_columns ignores the other elements.
+    std::vector<float> junk = wide;
+    junk[1] = 7.0f;
+    junk[96 + 33] = -3.0f;
+    CHECK(hc::from_columns(junk, 3) == mix);
+    CHECK(hc::kColumnPitch == 32);
+}
+
+TEST_CASE("to_columns and from_columns refuse sizes that are not whole rows") {
+    const std::vector<float> v(5, 1.0f);
+    CHECK_THROWS_AS(hc::to_columns(v, 4), std::invalid_argument);
+    CHECK_THROWS_AS(hc::to_columns(v, 0), std::invalid_argument);
+    const std::vector<float> w(128 + 1, 1.0f);
+    CHECK_THROWS_AS(hc::from_columns(w, 4), std::invalid_argument);
+    CHECK_THROWS_AS(hc::from_columns(std::vector<float>(64, 1.0f), 4), std::invalid_argument);
+    CHECK(hc::to_columns(std::vector<float>{}, 4).empty());
 }

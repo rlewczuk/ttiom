@@ -35,7 +35,7 @@ public:
         }
         const HcSublayer& w = *sublayer;
         ttnn::Tensor& mix = layer == 0 ? hc_.one_hot_pre_mix : hc_.pre_mix;
-        env_.point("attn.pre_mix", layer, mix);
+        env_.point("attn.pre_mix", layer, mix, mix_point_map(kStreams));
         hc::mixes(
             b.streams,
             {.fn_hi = *w.fn_hi, .fn_lo = *w.fn_lo, .sinkhorn = w.sinkhorn},
@@ -44,9 +44,9 @@ public:
             hc_.attn_mix_pre,
             hc_.attn_mix_post,
             hc_.attn_mix_comb);
-        env_.point("attn.mix.pre", layer, hc_.attn_mix_pre);
-        env_.point("attn.mix.post", layer, hc_.attn_mix_post);
-        env_.point("attn.mix.comb", layer, hc_.attn_mix_comb);
+        env_.point("attn.mix.pre", layer, hc_.attn_mix_pre, mix_point_map(kStreams));
+        env_.point("attn.mix.post", layer, hc_.attn_mix_post, mix_point_map(kStreams));
+        env_.point("attn.mix.comb", layer, hc_.attn_mix_comb, mix_point_map(kStreams * kStreams));
         hc::pre(b.streams, mix, hc_.hc_pre_out);
         block_norm(hc_.hc_pre_out, *w.norm, norm_eps_, b.attn_in);
         env_.point("attn.x", layer, b.attn_in);

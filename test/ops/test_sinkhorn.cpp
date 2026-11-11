@@ -2,12 +2,14 @@
 
 // ttiom::ops::split_sinkhorn on the device, against the golden kernel set kernels/sinkhorn/rows1024
 // (DeepSeek's kernel on the RTX 5090) and against a host double reference of kernel.py's math, which is
-// itself checked against rows1024 first.
+// itself checked against rows1024 first. The outputs are at the column pitch of 32 (sinkhorn.hpp): read() maps
+// them back to 4, 4 and 16 columns.
 
 #include <doctest/doctest.h>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -28,6 +30,7 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 #include <ttnn/types.hpp>
 
+#include "dense/hc.hpp"
 #include "device_fixture.hpp"
 #include "golden.hpp"
 #include "ref_dump.hpp"
@@ -48,6 +51,7 @@ using ttnn::DataType;
 using Floats = std::vector<float>;
 
 constexpr std::uint32_t mix_width = 24;
+constexpr std::uint32_t pitch = ttiom::dense::hc::kColumnPitch;
 constexpr double bound = 1e-4;  // acceptance.md: max abs against golden and against the host reference
 
 const MemoryConfig dram{};
@@ -196,9 +200,9 @@ struct Site {
     Site(const Floats& m, const MemoryConfig& memory = dram) :
         rows(static_cast<std::uint32_t>(m.size() / mix_width)),
         mixes(ttnn::Tensor::from_vector(m, spec(rows, mix_width, memory), &device())),
-        pre(ttnn::create_device_tensor(spec(rows, 4, memory), &device())),
-        post(ttnn::create_device_tensor(spec(rows, 4, memory), &device())),
-        comb(ttnn::create_device_tensor(spec(rows, 16, memory), &device())) {}
+        pre(ttnn::create_device_tensor(spec(rows, 4 * pitch, memory), &device())),
+        post(ttnn::create_device_tensor(spec(rows, 4 * pitch, memory), &device())),
+        comb(ttnn::create_device_tensor(spec(rows, 16 * pitch, memory), &device())) {}
 
     void call(const SinkhornParams& p) const { split_sinkhorn(mixes, p, pre, post, comb); }
 };
@@ -207,7 +211,28 @@ struct Read {
     Floats pre, post, comb;
 };
 
-Read read(const Site& s) { return {s.pre.to_vector<float>(), s.post.to_vector<float>(), s.comb.to_vector<float>()}; }
+Read read(const Site& s) {
+    using ttiom::dense::hc::from_columns;
+    return {
+        from_columns(s.pre.to_vector<float>(), 4),
+        from_columns(s.post.to_vector<float>(), 4),
+        from_columns(s.comb.to_vector<float>(), 16)};
+}
+
+// Every element of the three outputs off the column pitch is +0, bit for bit.
+void check_zeros_off_columns(const Site& s) {
+    const std::pair<const char*, const ttnn::Tensor*> outputs[] = {
+        {"pre", &s.pre}, {"post", &s.post}, {"comb", &s.comb}};
+    for (const auto& [name, t] : outputs) {
+        const Floats v = t->to_vector<float>();
+        std::size_t nonzero = 0;
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            nonzero += static_cast<std::size_t>(i % pitch != 0 && std::bit_cast<std::uint32_t>(v[i]) != 0);
+        }
+        CHECK_MESSAGE(
+            nonzero == 0, std::string(name), " at R = ", s.rows, ": ", nonzero, " nonzero elements off the columns");
+    }
+}
 
 // splitmix64
 struct Random {
@@ -322,7 +347,7 @@ TEST_CASE("invalid calls throw") {
     };
     const ttnn::Tensor row_major = tensor(32, mix_width, DataType::FLOAT32, ttnn::Layout::ROW_MAJOR);
     const ttnn::Tensor bf16 = tensor(32, mix_width, DataType::BFLOAT16, ttnn::Layout::TILE);
-    const ttnn::Tensor pre64 = tensor(64, 4, DataType::FLOAT32, ttnn::Layout::TILE);
+    const ttnn::Tensor pre64 = tensor(64, 4 * pitch, DataType::FLOAT32, ttnn::Layout::TILE);
     const ttnn::Tensor wide = tensor(32, 32, DataType::FLOAT32, ttnn::Layout::TILE);
     CHECK_THROWS_WITH(
         split_sinkhorn(row_major, p, site.pre, site.post, site.comb), doctest::Contains("not in TILE layout"));
@@ -332,8 +357,18 @@ TEST_CASE("invalid calls throw") {
     for (const std::uint32_t rows : {16U, 48U}) {  // R below 32, and R not a multiple of 32
         CAPTURE(rows);
         const auto t = [&](std::uint32_t width) { return tensor(rows, width, DataType::FLOAT32, ttnn::Layout::TILE); };
-        CHECK_THROWS_WITH(split_sinkhorn(t(mix_width), p, t(4), t(4), t(16)), doctest::Contains("mixes has shape"));
+        CHECK_THROWS_WITH(
+            split_sinkhorn(t(mix_width), p, t(4 * pitch), t(4 * pitch), t(16 * pitch)),
+            doctest::Contains("mixes has shape"));
     }
+    // The widths before the column pitch.
+    const auto narrow = [&](std::uint32_t width) { return tensor(32, width, DataType::FLOAT32, ttnn::Layout::TILE); };
+    CHECK_THROWS_WITH(
+        split_sinkhorn(site.mixes, p, narrow(4), site.post, site.comb), doctest::Contains("pre has shape"));
+    CHECK_THROWS_WITH(
+        split_sinkhorn(site.mixes, p, site.pre, narrow(4), site.comb), doctest::Contains("post has shape"));
+    CHECK_THROWS_WITH(
+        split_sinkhorn(site.mixes, p, site.pre, site.post, narrow(16)), doctest::Contains("comb has shape"));
     CHECK_THROWS_WITH(
         split_sinkhorn(site.mixes, p, site.mixes, site.post, site.comb),
         doctest::Contains("mixes and pre are the same buffer"));
@@ -360,6 +395,7 @@ TEST_CASE("rows1024 at R = 1024") {
     const Read got = read(site);
     check_within("rows1024", got, g);
     check_within("rows1024 against the reference", got, reference(g.mixes, g.params));
+    check_zeros_off_columns(site);
 }
 
 TEST_CASE("R = 32 in L1, R = 2048 and 4096, with the repeated rows bitwise equal") {
@@ -367,6 +403,7 @@ TEST_CASE("R = 32 in L1, R = 2048 and 4096, with the repeated rows bitwise equal
     const Site small(g32.mixes, l1);
     small.call(g32.params);
     check_within("R = 32 (L1)", read(small), g32);
+    check_zeros_off_columns(small);
 
     // R = 4096 is 128 tiles on the 110-core grid, so some cores run two tiles (the second work group).
     const Golden& g = golden();

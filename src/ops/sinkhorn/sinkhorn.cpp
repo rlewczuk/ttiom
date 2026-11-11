@@ -4,7 +4,7 @@
 // - mixes' page (fp32) -> reader RISC, 32-bit word moves into an fp32 CB page in the plane layout below;
 // - -> copy_tile from that CB with UnpackToDestFp32 (straight to DST, no srcA) -> the SFPU does all the
 //   arithmetic in fp32 DST -> pack_tile into an fp32 CB (an identity conversion);
-// - -> writer RISC, word moves into the three output tile pages -> pre, post, comb.
+// - -> writer RISC, word moves into column 0 of 24 output tile pages -> pre, post, comb.
 // scale and base reach the SFPU as fp32 bit patterns in the compute kernel's common runtime args, eps as a
 // compile-time arg. No FPU operation touches a value.
 //
@@ -87,7 +87,7 @@ struct SinkhornDeviceOperation {
             constexpr std::uint32_t cb_raw = tt::CBIndex::c_0;       // the reader's scratch: mixes' page
             constexpr std::uint32_t cb_planes = tt::CBIndex::c_1;    // reader -> compute, the plane layout
             constexpr std::uint32_t cb_out = tt::CBIndex::c_16;      // compute -> writer, the plane layout
-            constexpr std::uint32_t cb_scratch = tt::CBIndex::c_17;  // the writer's three output pages
+            constexpr std::uint32_t cb_scratch = tt::CBIndex::c_17;  // the writer's 24 output pages
             ProgramDescriptor desc;
             const auto add_cb = [&](std::uint32_t index, std::uint32_t pages) {
                 const std::uint32_t page = tt::tile_size(tt::DataFormat::Float32);
@@ -106,7 +106,7 @@ struct SinkhornDeviceOperation {
             add_cb(cb_raw, 1);
             add_cb(cb_planes, 2);
             add_cb(cb_out, 2);
-            add_cb(cb_scratch, 3);
+            add_cb(cb_scratch, 24);
 
             const auto kernel = [&](const char* text) {
                 KernelDescriptor k;
@@ -227,7 +227,7 @@ struct SinkhornDeviceOperation {
             "split_sinkhorn: mixes has shape {}, not [1, 1, R, 24] with R >= 32 a multiple of 32",
             m);
         const std::uint32_t rows = m[2];
-        const std::uint32_t widths[] = {24, 4, 4, 16};
+        const std::uint32_t widths[] = {24, 128, 128, 512};  // the outputs at the column pitch of 32
         for (std::size_t i = 0; i < 4; ++i) {
             const auto& [name, t] = tensors[i];
             const auto& s = t->logical_shape();

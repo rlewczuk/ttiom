@@ -19,6 +19,7 @@
 #include <ttnn/operations/eltwise/unary/unary.hpp>
 #include <ttnn/operations/eltwise/ternary/ternary.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
+#include <ttnn/operations/data_movement/reshape_view/reshape.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
@@ -54,6 +55,30 @@ void split_bf16(std::span<const float> v, std::span<std::uint16_t> hi, std::span
     }
 }
 
+std::vector<float> to_columns(std::span<const float> v, int n) {
+    const auto un = static_cast<std::size_t>(n);
+    if (n <= 0 || v.size() % un != 0) {
+        throw std::invalid_argument("to_columns: size is not a multiple of n");
+    }
+    std::vector<float> wide(v.size() * kColumnPitch, 0.0f);
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        wide[i * kColumnPitch] = v[i];  // row r, column c: (r·n + c)·32 = r·32n + 32c
+    }
+    return wide;
+}
+
+std::vector<float> from_columns(std::span<const float> v, int n) {
+    const auto un = static_cast<std::size_t>(n);
+    if (n <= 0 || v.size() % (un * kColumnPitch) != 0) {
+        throw std::invalid_argument("from_columns: size is not a multiple of 32n");
+    }
+    std::vector<float> mix(v.size() / kColumnPitch);
+    for (std::size_t i = 0; i < mix.size(); ++i) {
+        mix[i] = v[i * kColumnPitch];
+    }
+    return mix;
+}
+
 std::pair<ttnn::Tensor, ttnn::Tensor> halves_view(const ttnn::Tensor& fp32) {
     if (fp32.dtype() != ttnn::DataType::FLOAT32 || fp32.layout() != ttnn::Layout::TILE ||
         fp32.memory_config() != tt::tt_metal::MemoryConfig{}) {
@@ -83,6 +108,42 @@ std::pair<ttnn::Tensor, ttnn::Tensor> halves_view(const ttnn::Tensor& fp32) {
     return {view(0), view(((pages + banks - 1) / banks) * page)};
 }
 
+ttnn::Tensor page_view(const ttnn::Tensor& t, const ttnn::Shape& shape) {
+    if (t.layout() != ttnn::Layout::TILE || t.memory_config() != tt::tt_metal::MemoryConfig{} || shape.rank() != 4) {
+        throw std::invalid_argument("page_view: not a TILE DRAM-interleaved tensor, or not a 4-D shape");
+    }
+    const tt::tt_metal::TensorSpec spec(
+        shape,
+        tt::tt_metal::TensorLayout(
+            t.dtype(), tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+    if (spec.compute_page_size_bytes() != t.tensor_spec().compute_page_size_bytes() ||
+        spec.compute_packed_buffer_size_bytes() != t.tensor_spec().compute_packed_buffer_size_bytes()) {
+        throw std::invalid_argument("page_view: the shape's page size or packed size differs");
+    }
+    const auto& buffer = t.device_storage().get_mesh_buffer();
+    const tt::tt_metal::distributed::ReplicatedBufferConfig global{.size = spec.compute_packed_buffer_size_bytes()};
+    auto view = tt::tt_metal::distributed::MeshBuffer::create(
+        global, buffer.device_local_config(), buffer.device(), buffer.address());
+    return ttnn::Tensor(tt::tt_metal::MeshTensor::from_buffer(std::move(*view), spec));
+}
+
+ttnn::Tensor row_sum(const ttnn::Tensor& x) {
+    constexpr std::uint32_t kChunk = 1024;  // the view's chunk width: 32 tiles of a tile row
+    const auto& shape = x.logical_shape();
+    const std::uint32_t R = shape[-2];
+    const std::uint32_t W = shape[-1];
+    if (W % kChunk != 0 || W <= kChunk || R % 32 != 0 || x.layout() != ttnn::Layout::TILE ||
+        x.memory_config() != tt::tt_metal::MemoryConfig{}) {
+        return ttnn::sum(x, -1, true);
+    }
+    // A [1,1,R,W] TILE tensor's pages are tile-row-major, so chunk k of tile row r is element [r, k] of the view:
+    // W/1024 row sums of 1024 in parallel, then their sum in chunk order.
+    const ttnn::Tensor view = page_view(x, ttnn::Shape({R / 32, W / kChunk, 32, kChunk}));
+    const ttnn::Tensor chunks = ttnn::sum(view, -1, true);  // [R/32, W/1024, 32, 1]
+    // [R/32, 1, 32, 1] → [1, 1, R, 1]: the same pages, so ttnn::reshape returns a view that owns them.
+    return ttnn::reshape(ttnn::sum(chunks, 1, true), ttnn::Shape({1, 1, R, 1}));
+}
+
 void split(const ttnn::Tensor& x, const ttnn::Tensor& hi, const ttnn::Tensor& lo) {
     ttnn::typecast(x, ttnn::DataType::BFLOAT16, std::nullopt, hi);
     // x − hi with both operands fp32: with hi's bf16 tensor as the second operand, the subtract reads x at TF32
@@ -90,16 +151,20 @@ void split(const ttnn::Tensor& x, const ttnn::Tensor& hi, const ttnn::Tensor& lo
     ttnn::subtract(x, ttnn::typecast(hi, ttnn::DataType::FLOAT32), ttnn::DataType::BFLOAT16, std::nullopt, lo);
 }
 
-namespace {
-
-ttnn::Tensor column(const ttnn::Tensor& t, std::uint32_t c) {
-    const auto R = t.logical_shape()[-2];
+ttnn::Tensor column(const ttnn::Tensor& mix, std::uint32_t c) {
+    const auto R = mix.logical_shape()[-2];
+    if (mix.logical_shape()[-1] % kColumnPitch != 0) {
+        throw std::invalid_argument("hc::column: the mix's width is not a multiple of the column pitch");
+    }
+    const std::uint32_t e = c * kColumnPitch;
     return ttnn::slice(
-        t,
-        ttsl::SmallVector<std::uint32_t>{0, 0, 0, c},
-        ttsl::SmallVector<std::uint32_t>{1, 1, R, c + 1},
+        mix,
+        ttsl::SmallVector<std::uint32_t>{0, 0, 0, e},
+        ttsl::SmallVector<std::uint32_t>{1, 1, R, e + 1},
         ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1});
 }
+
+namespace {
 
 ttnn::Tensor stream(const ttnn::Tensor& streams, std::uint32_t s) {
     const auto R = streams.logical_shape()[-2];
@@ -145,7 +210,7 @@ void post(
 
 ttnn::Tensor rms_scale(const ttnn::Tensor& x, float eps) {
     const auto width = static_cast<float>(x.logical_shape()[-1]);
-    const ttnn::Tensor ss = ttnn::sum(ttnn::multiply(x, x), -1, true);
+    const ttnn::Tensor ss = row_sum(ttnn::multiply(x, x));
     ttnn::multiply(ss, 1.0f / width, std::nullopt, std::nullopt, ss);
     ttnn::add(ss, eps, std::nullopt, std::nullopt, ss);
     ttnn::rsqrt(ss, false, std::nullopt, ss);

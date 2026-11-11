@@ -14,6 +14,7 @@
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
+#include "dense/hc.hpp"
 #include "dense/stages/attention/indexer.hpp"
 #include "dense/testing.hpp"
 
@@ -151,15 +152,25 @@ void EagerMode::at_point(std::string_view name, int layer, ttnn::Tensor& t, int 
     if (shape.rank() < 2 || shape.volume() != std::size_t{shape[-2]} * width || std::cmp_greater(rows, shape[-2])) {
         throw std::invalid_argument("EagerMode: " + label(name, layer) + " is not a [.., R, W] tensor of R >= rows");
     }
-    if (map != nullptr && !is_integer(t.dtype())) {
-        throw std::invalid_argument("EagerMode: a PointMap for the floating point " + label(name, layer));
+    const bool pitched = map != nullptr && map->column_pitch > 0;
+    if (map != nullptr && pitched == is_integer(t.dtype())) {
+        throw std::invalid_argument(
+            std::string("EagerMode: a PointMap ") + (pitched ? "with" : "without") + " a column pitch for " +
+            label(name, layer));
+    }
+    if (pitched && (map->column_pitch != hc::kColumnPitch ||
+                    width != static_cast<std::size_t>(map->golden_width) * hc::kColumnPitch)) {
+        throw std::invalid_argument(
+            "EagerMode: " + label(name, layer) + " is not golden_width columns at hc::kColumnPitch");
     }
     const std::size_t n = static_cast<std::size_t>(rows) * width;
     const auto valid = static_cast<std::ptrdiff_t>(n);
     HostCopy c = HostCopy::read(t);  // one readback serves the probe and the override
 
     if (probing) {
-        if (!c.floats.empty()) {
+        if (pitched) {
+            results_.emplace(key, hc::from_columns(std::span(c.floats).first(n), map->golden_width));
+        } else if (!c.floats.empty()) {
             results_.emplace(key, std::vector<float>(c.floats.begin(), c.floats.begin() + valid));
         } else if (map == nullptr) {
             results_.emplace(key, std::vector<std::int32_t>(c.ints.begin(), c.ints.begin() + valid));
@@ -188,7 +199,12 @@ void EagerMode::at_point(std::string_view name, int layer, ttnn::Tensor& t, int 
                 "EagerMode: the override of " + label(name, layer) + " has " + std::to_string(f->size()) +
                 " values, not " + std::to_string(expected));
         }
-        std::copy(f->begin(), f->end(), c.floats.begin());
+        if (pitched) {
+            const std::vector<float> wide = hc::to_columns(*f, map->golden_width);
+            std::copy(wide.begin(), wide.end(), c.floats.begin());
+        } else {
+            std::copy(f->begin(), f->end(), c.floats.begin());
+        }
     } else {
         const auto& v = std::get<std::vector<std::int32_t>>(ov.values);
         if (!is_integer(t.dtype())) {

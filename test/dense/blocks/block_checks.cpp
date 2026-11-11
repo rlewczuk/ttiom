@@ -275,7 +275,7 @@ ReplayRun replay_run(Blocks& b) {
                 snap.emplace_back(std::string("hc ") + name, raw_bytes(buffers.get(name)));
             }
             snap.emplace_back("ffn shared_out", raw_bytes(buffers.get("shared_out")));
-            for (const char* name : {"logits_rm", "argmax_out"}) {
+            for (const char* name : {"logits_rm", "head_logits", "argmax_out"}) {
                 snap.emplace_back(std::string("head ") + name, raw_bytes(buffers.get(name)));
             }
             for (const std::string& name : kAttentionBuffers) {

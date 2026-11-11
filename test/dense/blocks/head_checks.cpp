@@ -69,20 +69,21 @@ HostTensor<float> golden_rows(const Golden& g, const char* point, std::span<cons
     return out;
 }
 
-// One schedule's probes, by probe row: the float points, the argmax probe, and whether logits() equals the probe
-// bitwise.
+// One schedule's probes: by probe row, the float points and whether logits() equals the probe bitwise; the argmax
+// probe (one id a step) by the step's last position.
 struct RunProbes {
     std::map<std::string, Probe> probes;
-    std::vector<std::int32_t> argmax_ids;
+    std::map<std::int64_t, std::int32_t> greedy;
     std::vector<bool> logits_equal;
 };
 
-// The numbers one bucket's checks need: rel. L2 by kFloatPoints, KL, top-1 and the greedy and logits() rows.
+// The numbers one bucket's checks need: rel. L2 by kFloatPoints, KL, top-1, the logits() rows, and at the steps' last
+// rows the greedy ids that differ from the host argmax of the device logits or of the golden ones.
 struct BucketStats {
     std::string what;
     bool decode = false;
     std::array<Metrics, kFloatPoints.size()> points{};
-    std::int64_t rows = 0, disagree = 0, greedy_wrong = 0, logits_wrong = 0;
+    std::int64_t rows = 0, disagree = 0, greedy_rows = 0, greedy_wrong = 0, golden_wrong = 0, logits_wrong = 0;
     double mean_kl = 0, max_kl = 0, top1 = 0;
 };
 
@@ -143,8 +144,12 @@ BucketStats bucket_stats(
     for (std::size_t r = 0; r < rows.top.size(); ++r) {
         s.disagree += rows.top[r] != rows.want_top[r];
         const std::size_t i = bucket.idx[r];
-        s.greedy_wrong += run->argmax_ids[i] != rows.top[r];
         s.logits_wrong += !run->logits_equal[i];
+        if (const auto g = run->greedy.find(bucket.positions[r]); g != run->greedy.end()) {
+            ++s.greedy_rows;
+            s.greedy_wrong += g->second != rows.top[r];
+            s.golden_wrong += g->second != rows.want_top[r];
+        }
     }
     s.top1 = 1.0 - (static_cast<double>(s.disagree) / static_cast<double>(s.rows));
     return s;
@@ -188,8 +193,8 @@ void check_head_golden(Blocks& b, const Golden& g, std::span<const Schedule> sch
                     append(run->probes[p], v, v.size() / static_cast<std::size_t>(n), first, n);
                 }
                 const auto ids = m.probed_indices("argmax", kTop);
-                REQUIRE(ids.size() == static_cast<std::size_t>(n));
-                run->argmax_ids.insert(run->argmax_ids.end(), ids.begin(), ids.end());
+                REQUIRE(ids.size() == 1);
+                run->greedy[step.start_pos + rows - 1] = ids[0];
                 const auto got = b.stack.logits();
                 const auto probed = m.probed("logits", kTop);
                 REQUIRE(got.size() == probed.size());
@@ -239,7 +244,7 @@ void check_head_golden(Blocks& b, const Golden& g, std::span<const Schedule> sch
             CHECK_MESSAGE(s.points[i].rel_l2 <= kBound, what, " ", p, " rel_l2 ", s.points[i].rel_l2);
         }
         std::clog << what << " logits: rows " << s.rows << ", mean KL " << s.mean_kl << ", max KL " << s.max_kl
-                  << ", top-1 " << s.top1;
+                  << ", top-1 " << s.top1 << ", greedy on " << s.greedy_rows << " last rows";
         if (ref) {
             if (const auto r = ref->logits(s.decode)) {
                 std::clog << " | REF per-layer " << (s.decode ? "decode" : "prefill") << " mean KL " << r->mean_kl
@@ -256,7 +261,21 @@ void check_head_golden(Blocks& b, const Golden& g, std::span<const Schedule> sch
             " of ",
             s.rows);
         CHECK_MESSAGE(
-            s.greedy_wrong == 0, what, " argmax_out differs from the host argmax on ", s.greedy_wrong, " rows");
+            s.greedy_wrong == 0,
+            what,
+            " argmax_out differs from the host argmax on ",
+            s.greedy_wrong,
+            " of ",
+            s.greedy_rows,
+            " last rows");
+        CHECK_MESSAGE(
+            s.golden_wrong == 0,
+            what,
+            " argmax_out differs from the golden argmax on ",
+            s.golden_wrong,
+            " of ",
+            s.greedy_rows,
+            " last rows");
         CHECK_MESSAGE(s.logits_wrong == 0, what, " logits() differs from the probe on ", s.logits_wrong, " rows");
     }
 }

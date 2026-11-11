@@ -30,9 +30,9 @@ namespace testing = ttiom::dense::testing;
 
 namespace {
 
-// After a traced step: logits() has the size Step::logits asks for; sample() at temperature 0 is argmax_out's last
-// valid row, which is the host argmax of that row's logits; sample() with settings is sample_logits over that row at
-// position(), with logits() called before (read_first) or not.
+// After a traced step: logits() has the size Step::logits asks for; sample() at temperature 0 is argmax_out's one
+// value, which is the host argmax of the last valid row's logits; sample() with settings is sample_logits over that row
+// at position(), with logits() called before (read_first) or not.
 void check_logits_and_sample(Blocks& b, const Step& step, bool read_first) {
     const auto rows = static_cast<std::size_t>(step.tokens.size());
     CAPTURE(step.start_pos);
@@ -57,7 +57,8 @@ void check_logits_and_sample(Blocks& b, const Step& step, bool read_first) {
             all.begin() + static_cast<std::ptrdiff_t>((rows - 1) * kVocab),
             all.begin() + static_cast<std::ptrdiff_t>(rows * kVocab));
     }
-    CHECK(greedy == static_cast<std::int32_t>(ids.at(rows - 1)));
+    REQUIRE(ids.size() == 1);
+    CHECK(greedy == static_cast<std::int32_t>(ids[0]));
     CHECK(greedy == argmax(last));
     CHECK(drawn == ttiom::dense::sample_logits(last, settings, b.stack.position()));
     CHECK(b.stack.position() == step.start_pos + static_cast<std::int64_t>(rows));
@@ -74,30 +75,36 @@ TEST_SUITE("head") {
         check_head_golden(*c, c->s2, schedules_of("s2"));
     }
 
-    // HEAD's crucial path: ttnn::argmax must give ties to the lower id (spec § Head). One eager 2-row Prefill at
-    // R = 32 (plan.md Decision 6): equal maxima at ids 3 and 129,279 in row 0, at 70,000 and 70,001 in row 1.
+    // HEAD's crucial path: the argmax runs on the step's last valid row only, and ttnn::argmax gives ties to the lower
+    // id (spec § Head). Two eager 2-row Prefills at R = 32 (plan.md Decision 6): row 0 holds a larger decoy maximum at
+    // id 500, which catches a wrong row; row 1 is tied at ids 3 and 129,279, then at 70,000 and 70,001.
     TEST_CASE("HEAD: greedy ties") {
         BlocksCase c;
         Timed t("HEAD: greedy ties");
         c->ref_moe.use(c->s2);
         c->ref_engram.use(c->s2);
-        std::vector<float> logits(std::size_t{2} * kVocab, -1.0f);
-        logits[3] = 1.0f;
-        logits[kVocab - 1] = 1.0f;
-        logits[kVocab + 70'000] = 1.0f;
-        logits[kVocab + 70'001] = 1.0f;
-        EagerMode mode;
-        mode.only_layer(39);
-        mode.override("logits", kTop, logits);
-        mode.probe("argmax", kTop);
-        {
-            Eager eager(c->stack, mode);
-            c->stack.run(golden_step(c->s2, Mode::Prefill, 0, 2));
+        struct Tie {
+            std::size_t a, b;
+            std::int32_t want;
+        };
+        for (const Tie tie : {Tie{3, kVocab - 1, 3}, Tie{70'000, 70'001, 70'000}}) {
+            CAPTURE(tie.want);
+            std::vector<float> logits(std::size_t{2} * kVocab, -1.0f);
+            logits[500] = 2.0f;
+            logits[kVocab + tie.a] = 1.0f;
+            logits[kVocab + tie.b] = 1.0f;
+            EagerMode mode;
+            mode.only_layer(39);
+            mode.override("logits", kTop, logits);
+            mode.probe("argmax", kTop);
+            {
+                Eager eager(c->stack, mode);
+                c->stack.run(golden_step(c->s2, Mode::Prefill, 0, 2));
+            }
+            const std::span<const std::int32_t> got = mode.probed_indices("argmax", kTop);
+            REQUIRE(got.size() == 1);
+            CHECK(got[0] == tie.want);
         }
-        const std::span<const std::int32_t> got = mode.probed_indices("argmax", kTop);
-        REQUIRE(got.size() == 2);
-        CHECK(got[0] == 3);
-        CHECK(got[1] == 70'000);
     }
 
     // The only default device check of sample()'s two paths and of logits()'s sizes on the traced stack (spec § Default

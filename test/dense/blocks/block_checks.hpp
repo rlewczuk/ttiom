@@ -116,8 +116,8 @@ extern const std::vector<std::string> kAttentionBuffers;
 // "<PART>: replay equals eager": expect_replay_equals_eager's runs (the untraced one under an empty EagerMode) over
 // s2's 20-row Prefill from 0, 4 Decode steps and a 16-row Score Window, all with Logits::All, with every part's own
 // buffers in its extra, named "<part> <name>": "hc" the mixes and pre_mix; "ffn" shared_out and each real layer's last
-// host picks and weights; "head" logits_rm and argmax_out; "attn" the kAttentionBuffers. CHECKs that the role buffers,
-// the logits, the KV state and `part`'s extra are equal.
+// host picks and weights; "head" logits_rm, head_logits and argmax_out; "attn" the kAttentionBuffers. CHECKs that the
+// role buffers, the logits, the KV state and `part`'s extra are equal.
 void check_replay(Blocks&, std::string_view part);
 
 // What "BLOCKS: smoke" reads of check_replay's run: its steps, and per run (0: untraced, under an empty EagerMode;

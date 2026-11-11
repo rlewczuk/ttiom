@@ -2,9 +2,9 @@
 //
 // ttiom row write: copies the src rows [start, start + count) to the dst rows that `rows` names, plus
 // row_offset. A target t writes iff row_offset < T and t < T - row_offset, which also skips 0xFFFFFFFF
-// (T < 2^32) and needs no 64-bit arithmetic. Each row is one aligned page. The core reads its row ids in
-// one read, then copies in batches of `slots` rows: reads, a read barrier, writes, and a flush before the
-// slots are reused.
+// (T < 2^32) and needs no 64-bit arithmetic. Each row is one aligned page, copied in pieces of piece_bytes
+// (the last one shorter), one piece when the row fits a slot. The core reads its row ids in one read, then
+// copies in batches of `slots` pieces: reads, a read barrier, writes, and a flush before the slots are reused.
 #include <cstdint>
 
 #include "api/dataflow/circular_buffer.h"
@@ -19,13 +19,14 @@ void kernel_main() {
     const uint32_t count = get_arg_val<uint32_t>(4);
     const uint32_t row_offset = get_arg_val<uint32_t>(5);
     constexpr uint32_t cb_ids = get_compile_time_arg_val(0);    // the read below + align bytes: the row ids
-    constexpr uint32_t cb_slots = get_compile_time_arg_val(1);  // slots * row_bytes + align bytes
+    constexpr uint32_t cb_slots = get_compile_time_arg_val(1);  // slots * piece_bytes + align bytes
     constexpr uint32_t slots = get_compile_time_arg_val(2);
     constexpr uint32_t align = get_compile_time_arg_val(3);      // the largest NoC alignment, a power of 2
     constexpr uint32_t ids_align = get_compile_time_arg_val(4);  // the alignment of `rows`, a power of 2
     constexpr uint32_t num_dst_rows = get_compile_time_arg_val(5);
-    constexpr uint32_t row_bytes = get_compile_time_arg_val(6);
-    constexpr auto rows_args = TensorAccessorArgs<7>();
+    constexpr uint32_t row_bytes = get_compile_time_arg_val(6);    // a multiple of the DRAM alignment
+    constexpr uint32_t piece_bytes = get_compile_time_arg_val(7);  // <= row_bytes, a multiple of align
+    constexpr auto rows_args = TensorAccessorArgs<8>();
     constexpr auto src_args = TensorAccessorArgs<rows_args.next_compile_time_args_offset()>();
     constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
     const auto rows = TensorAccessor(rows_args, rows_addr);
@@ -43,12 +44,14 @@ void kernel_main() {
     const auto* ids = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ids_l1);
 
     const uint32_t limit = row_offset < num_dst_rows ? num_dst_rows - row_offset : 0;
-    uint32_t targets[slots];
+    // The dst NoC address and size of each slot's piece.
+    uint64_t targets[slots];
+    uint32_t sizes[slots];
     uint32_t n = 0;
     const auto flush = [&] {
         noc_async_read_barrier();
         for (uint32_t i = 0; i < n; ++i) {
-            noc_async_write_page(targets[i], dst, slots_l1 + i * row_bytes);
+            noc_async_write(slots_l1 + i * piece_bytes, targets[i], sizes[i]);
         }
         noc_async_writes_flushed();
         n = 0;
@@ -65,10 +68,14 @@ void kernel_main() {
         if (t >= limit) {
             continue;
         }
-        noc_async_read_page(r, src, slots_l1 + n * row_bytes);
-        targets[n++] = t + row_offset;
-        if (n == slots) {
-            flush();
+        for (uint32_t off = 0; off < row_bytes; off += piece_bytes) {
+            const uint32_t size = row_bytes - off < piece_bytes ? row_bytes - off : piece_bytes;
+            noc_async_read(src.get_noc_addr(r, off), slots_l1 + n * piece_bytes, size);
+            targets[n] = dst.get_noc_addr(t + row_offset, off);
+            sizes[n++] = size;
+            if (n == slots) {
+                flush();
+            }
         }
     }
     flush();

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The model's head in segment H after ffn_hc_post of layer 39 (HEAD spec § Head; model.py 1272-1273, 999-1019): the
-// final hc_pre with block 39's FFN pre-mix, the fp32-statistic norm, fp32 logits and the greedy argmax, every op at
-// 32 rows. A prefill chunk runs the hc_pre and the norm over its R rows and moves the norm's last valid row into row 0
-// of that path, the other rows zero, so its programs depend on R only. The host methods
-// read rows back (no device allocation) and sample on the host (sampling.hpp) unless the temperature is 0.
+// final hc_pre with block 39's FFN pre-mix, the fp32-statistic norm and fp32 logits at 32 rows, then the greedy
+// argmax of the step's last valid row only, which write_rows copies into a one-row buffer by head_row. A prefill chunk
+// runs the hc_pre and the norm over its R rows and moves the norm's last valid row into row 0 of that path, the other
+// rows zero, so its programs depend on R only; its argmax row is row 0. The host methods read rows back (no device
+// allocation) and sample on the host (sampling.hpp) unless the temperature is 0.
 
 #include <array>
 #include <cstddef>
@@ -33,6 +34,7 @@
 #include "dense/stages/hc_shared.hpp"
 #include "dense/stages/identity.hpp"
 #include "dense/stages/stage.hpp"
+#include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_write.hpp"
 
 namespace ttiom::dense {
@@ -42,9 +44,10 @@ namespace {
 constexpr int kHeadRows = 32;  // the head path's rows in both shapes
 constexpr int kTopLayer = -1;  // the eager points' layer of top.safetensors
 
-ttnn::Tensor zeros(StageEnv& env, int width, ttnn::DataType dtype, ttnn::Layout layout) {
+ttnn::Tensor zeros(
+    StageEnv& env, int width, ttnn::DataType dtype, ttnn::Layout layout, std::uint32_t rows = kHeadRows) {
     return ttnn::zeros(
-        ttnn::Shape({1, 1, kHeadRows, static_cast<std::uint32_t>(width)}),
+        ttnn::Shape({1, 1, rows, static_cast<std::uint32_t>(width)}),
         dtype,
         layout,
         std::ref(env.device),
@@ -54,6 +57,17 @@ ttnn::Tensor zeros(StageEnv& env, int width, ttnn::DataType dtype, ttnn::Layout 
 ttnn::Tensor& added(Buffers& b, const char* name, ttnn::Tensor t) {
     b.add(name, std::move(t));
     return b.get(name);
+}
+
+// A chunk's head row table: row 0 of the 32-row path to row 0, the others skipped.
+ttnn::Tensor chunk_row_table(StageEnv& env) {
+    std::vector<std::uint32_t> rows(kHeadRows, ops::skip_row);
+    rows[0] = 0;
+    const tt::tt_metal::TensorSpec spec(
+        ttnn::Shape({kHeadRows}),
+        tt::tt_metal::TensorLayout(
+            ttnn::DataType::UINT32, tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR), tt::tt_metal::MemoryConfig{}));
+    return ttnn::Tensor::from_vector(std::move(rows), spec, &env.device);
 }
 
 class Head : public HeadStage {
@@ -69,7 +83,13 @@ public:
             env.buffers,
             "logits_rm",
             zeros(env, env.args.vocab_size, ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR))),
-        argmax_out_(added(env.buffers, "argmax_out", zeros(env, 1, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR))),
+        head_logits_(added(
+            env.buffers,
+            "head_logits",
+            zeros(env, env.args.vocab_size, ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR, 1))),
+        argmax_out_(
+            added(env.buffers, "argmax_out", zeros(env, 1, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, 1))),
+        chunk_row_(env.R == kHeadRows ? ttnn::Tensor() : chunk_row_table(env)),
         host_(static_cast<std::size_t>(env.R == kHeadRows ? kHeadRows : 1) * vocab_) {}
 
     void run(int layer) override {
@@ -106,8 +126,9 @@ public:
             matmul_config(tt::tt_metal::MathFidelity::HiFi4));
         ttnn::copy(ttnn::untilize(logits), logits_rm_);
         top_point("logits", logits_rm_);
-        ttnn::argmax(logits_rm_, -1, true, std::nullopt, std::nullopt, argmax_out_);
-        top_point("argmax", argmax_out_);
+        ops::write_rows(logits_rm_, env_.R == kHeadRows ? env_.tables.head_row() : chunk_row_, head_logits_, 0);
+        ttnn::argmax(head_logits_, -1, true, std::nullopt, std::nullopt, argmax_out_);
+        top_point("argmax", argmax_out_, 1);
     }
 
     std::span<const float> logits(const Step& step) override {
@@ -122,7 +143,6 @@ public:
 
     std::int32_t sample(const Sampling& sampling, std::int64_t position) override {
         check_sampling(sampling);
-        const int row = last_row(env_.rows);
         if (sampling.temperature == 0) {
             std::uint32_t id = 0;
             perf::count_readback(env_.breakdown);
@@ -131,9 +151,10 @@ public:
                 env_.device.mesh_command_queue(0),
                 argmax_out_,
                 reinterpret_cast<std::byte*>(&id),
-                tt::tt_metal::BufferRegion(static_cast<std::size_t>(row) * sizeof id, sizeof id));
+                tt::tt_metal::BufferRegion(0, sizeof id));
             return static_cast<std::int32_t>(id);
         }
+        const int row = last_row(env_.rows);
         if (read_step_ != env_.step || row < read_first_ || row >= read_first_ + read_rows_) {
             read_rows(row, 1);
         }
@@ -171,10 +192,10 @@ private:
         read_rows_ = n;
     }
 
-    // The top points carry the step's rows at R = 32, one row in a chunk.
-    void top_point(const char* name, ttnn::Tensor& t) const {
+    // The top points carry the step's rows at R = 32, one row in a chunk, or `rows`.
+    void top_point(const char* name, ttnn::Tensor& t, std::optional<int> rows = std::nullopt) const {
         if (env_.points != nullptr) {
-            env_.points->at_point(name, kTopLayer, t, env_.R == kHeadRows ? env_.rows : 1, nullptr);
+            env_.points->at_point(name, kTopLayer, t, rows.value_or(env_.R == kHeadRows ? env_.rows : 1), nullptr);
         }
     }
 
@@ -182,11 +203,13 @@ private:
     HcBuffers hc_;
     std::size_t vocab_;
     float norm_eps_;
-    ttnn::Tensor& head_in_;     // [1,1,32,5120] fp32 TILE: the final hc_pre (a chunk's: eager probes only)
-    ttnn::Tensor& head_x_;      // [1,1,32,5120] bf16 TILE: the norm
-    ttnn::Tensor& logits_rm_;   // [1,1,32,129280] fp32 ROW_MAJOR
-    ttnn::Tensor& argmax_out_;  // [1,1,32,1] u32 ROW_MAJOR
-    std::vector<float> host_;   // read-back rows, valid until the next run
+    ttnn::Tensor& head_in_;      // [1,1,32,5120] fp32 TILE: the final hc_pre (a chunk's: eager probes only)
+    ttnn::Tensor& head_x_;       // [1,1,32,5120] bf16 TILE: the norm
+    ttnn::Tensor& logits_rm_;    // [1,1,32,129280] fp32 ROW_MAJOR
+    ttnn::Tensor& head_logits_;  // [1,1,1,129280] fp32 ROW_MAJOR: the step's last valid row of logits_rm
+    ttnn::Tensor& argmax_out_;   // [1,1,1,1] u32 ROW_MAJOR: its argmax
+    ttnn::Tensor chunk_row_;     // [32] u32: a chunk's head row table (chunk_row_table); empty at R = 32
+    std::vector<float> host_;    // read-back rows, valid until the next run
     std::uint64_t read_step_ = 0;
     int read_first_ = 0, read_rows_ = 0;
 };

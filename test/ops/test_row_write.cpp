@@ -56,6 +56,8 @@ const Kind kv{"KV Group bf16", DataType::BFLOAT16, 512, 2};
 const Kind index_keys{"index keys bf16", DataType::BFLOAT16, 128, 2};
 const Kind state{"compressor state fp32", DataType::FLOAT32, 512, 4};
 const Kind one_byte{"one-byte KV uint8", DataType::UINT8, 512, 1};
+// Over the op's per-row L1 slot, so it is copied in pieces: H's one selected row of fp32 logits.
+const Kind logits{"logits fp32", DataType::FLOAT32, 129'280, 4};
 
 constexpr std::uint32_t kv_group_20_39 = 133'632;  // 20 rings x 128 + 131,072
 constexpr std::uint32_t kv_group_2_7 = 66'304;
@@ -316,12 +318,12 @@ TEST_CASE("invalid calls throw") {
     const ttnn::Tensor no_ids = ids_tensor(Ids{});
     CHECK_THROWS_WITH(write_rows(src, rows, no_rows, 0), doctest::Contains("write_rows: dst has shape"));
     CHECK_THROWS_WITH(write_rows(no_rows, no_ids, dst, 0), doctest::Contains("write_rows: src has shape"));
-    // 8 rows of 256 KB in flight do not fit the op's L1 scratch.
+    // A 256 KB row is over the L1 slots but is copied in pieces.
     const auto wide = spec(DataType::FLOAT32, {1, 1, 1, 65'536});
     const ttnn::Tensor wide_src = ttnn::create_device_tensor(wide, &device());
     const ttnn::Tensor wide_dst = ttnn::create_device_tensor(wide, &device());
     const ttnn::Tensor one_id = ids_tensor(Ids{0});
-    CHECK_THROWS_WITH(write_rows(wide_src, one_id, wide_dst, 0), doctest::Contains("write_rows: L1 scratch"));
+    CHECK_NOTHROW(write_rows(wide_src, one_id, wide_dst, 0));
     const MemoryConfig sharded{
         TensorMemoryLayout::HEIGHT_SHARDED,
         BufferType::L1,
@@ -486,6 +488,58 @@ TEST_CASE("calls allocate no device memory") {
     tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
     CHECK(allocator->get_statistics(BufferType::DRAM).total_allocated_bytes == dram_bytes);
     CHECK(allocator->get_statistics(BufferType::L1).total_allocated_bytes == l1_bytes);
+}
+
+// Segment H's row selection: R = 32 rows of 517,120 B into T = 1, one row selected, eager, then in a trace replayed
+// with another selected row and new src bytes.
+TEST_CASE("a logits row over the L1 slots, eager and in a trace") {
+    ttnn::MeshDevice* mesh = &device();
+    constexpr std::uint32_t num_rows = 32;
+    // The one target 0 at entry `selected`, skip_row elsewhere.
+    const auto select = [](std::uint32_t selected) {
+        Ids ids(num_rows, skip_row);
+        ids.at(selected) = 0;
+        return ids;
+    };
+    std::uint64_t seed = 801;
+    Dst d(logits, 1, seed++);
+    call_and_check(d, src_bytes(logits, num_rows, seed++), select(num_rows - 1), 0);
+
+    Ids ids = select(0);
+    Bytes src = src_bytes(logits, num_rows, seed++);
+    ttnn::Tensor rows = ids_tensor(ids);
+    ttnn::Tensor src_tensor = tensor_of(src, rows_spec(logits, num_rows));
+    write_rows(src_tensor, rows, d.tensor, 0);  // compiled before the capture
+    d.apply(src, ids, 0);
+    const auto trace = ttnn::operations::trace::begin_trace_capture(mesh, ttnn::QueueId(0));
+    write_rows(src_tensor, rows, d.tensor, 0);
+    ttnn::operations::trace::end_trace_capture(mesh, trace, ttnn::QueueId(0));
+    for (const std::uint32_t selected : {7U, 30U}) {
+        CAPTURE(selected);
+        ids = select(selected);
+        src = src_bytes(logits, num_rows, seed++);
+        ttnn::copy_to_device(ids_tensor(ids, nullptr), rows, ttnn::QueueId(0));
+        ttnn::copy_to_device(tensor_of(src, rows_spec(logits, num_rows), nullptr), src_tensor, ttnn::QueueId(0));
+        ttnn::operations::trace::execute_trace(mesh, trace, ttnn::QueueId(0), false);
+        d.apply(src, ids, 0);
+        d.check("logits row, trace replay", ids, 0);
+    }
+    ttnn::operations::trace::release_trace(mesh, trace);
+
+    // No allocation, and the time of H's copy.
+    tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
+    const auto& allocator = device().allocator();
+    const std::size_t dram_bytes = allocator->get_statistics(BufferType::DRAM).total_allocated_bytes;
+    const std::size_t l1_bytes = allocator->get_statistics(BufferType::L1).total_allocated_bytes;
+    const auto start = std::chrono::steady_clock::now();
+    for (int i = 0; i < 100; ++i) {
+        write_rows(src_tensor, rows, d.tensor, 0);
+    }
+    tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
+    const std::chrono::duration<double, std::micro> took = std::chrono::steady_clock::now() - start;
+    CHECK(allocator->get_statistics(BufferType::DRAM).total_allocated_bytes == dram_bytes);
+    CHECK(allocator->get_statistics(BufferType::L1).total_allocated_bytes == l1_bytes);
+    MESSAGE(std::string(logits.name), " T = 1 R = 32 (one row written): ", took.count() / 100, " us per call");
 }
 
 TEST_CASE("time per call") {

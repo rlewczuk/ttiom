@@ -53,18 +53,20 @@ std::uint32_t max_rows_per_core(const Tensor& src) {
 
 // The two CBs of each core. ids: a core's slice of `rows`, read in one NoC read from an entry index aligned
 // down to the alignment of `rows`, its length rounded up to that alignment (kernels/row_write.cpp). Both get
-// `align` more bytes, since the kernel aligns their L1 start up.
+// `align` more bytes, since the kernel aligns their L1 start up. A slot holds one piece of a row: the whole row
+// when `slots` rows fit the budget, else the most aligned bytes that do (0 when the ids leave no room).
 struct Scratch {
     std::size_t ids;
+    std::size_t piece;
     std::size_t slots;
 };
 Scratch scratch(const Tensor& src, const Tensor& rows) {
     const std::size_t align = noc_alignment();
     const std::size_t ids_align = rows.buffer()->alignment();
-    return {
-        .ids = round_up((std::size_t{max_rows_per_core(src)} + ids_align / 4) * 4, ids_align) + align,
-        .slots = slots * row_bytes(src) + align,
-    };
+    const std::size_t ids = round_up((std::size_t{max_rows_per_core(src)} + ids_align / 4) * 4, ids_align) + align;
+    const std::size_t room = l1_scratch_budget - std::min(l1_scratch_budget, ids + align);
+    const std::size_t piece = std::min(row_bytes(src), room / slots / align * align);
+    return {.ids = ids, .piece = piece, .slots = slots * piece + align};
 }
 
 // Which source rows each core copies: rows [start, start + count) on core, in the order the program uses.
@@ -145,7 +147,8 @@ struct RowWriteDeviceOperation {
                 noc_alignment(),
                 rows->alignment(),
                 out.logical_shape()[-2],
-                static_cast<std::uint32_t>(row_bytes(args.src))};
+                static_cast<std::uint32_t>(row_bytes(args.src)),
+                static_cast<std::uint32_t>(scratch_bytes.piece)};
             TensorAccessorArgs(*rows).append_to(k.compile_time_args);
             TensorAccessorArgs(*src).append_to(k.compile_time_args);
             TensorAccessorArgs(*dst).append_to(k.compile_time_args);
@@ -239,12 +242,10 @@ struct RowWriteDeviceOperation {
         TT_FATAL(src.buffer() != dst.buffer(), "write_rows: src and dst are the same buffer");
         const Scratch need = scratch(src, rows);
         TT_FATAL(
-            need.ids + need.slots <= l1_scratch_budget,
-            "write_rows: L1 scratch of {} bytes per core ({} rows of {} bytes and {} row ids) is over {} bytes",
-            need.ids + need.slots,
-            slots,
-            row_bytes(src),
+            need.piece >= noc_alignment(),
+            "write_rows: L1 scratch: {} row ids per core leave no room for {} slots in {} bytes",
             max_rows_per_core(src),
+            slots,
             l1_scratch_budget);
     }
 

@@ -17,6 +17,7 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 #include <ttnn/types.hpp>
 
+#include "dense/dram_sharded.hpp"
 #include "dense/hc.hpp"
 #include "ttiom/loader/io.hpp"
 
@@ -30,19 +31,23 @@ ttnn::Shape logical_shape(const PackTensor& t) {
     return t.shape[0] == 1 ? ttnn::Shape({t.shape[1], t.shape[2]}) : ttnn::Shape({t.shape[0], t.shape[1], t.shape[2]});
 }
 
-tt::tt_metal::TensorSpec tile_spec(const ttnn::Shape& shape, ttnn::DataType dtype) {
+tt::tt_metal::TensorSpec tile_spec(
+    const ttnn::Shape& shape, ttnn::DataType dtype, const tt::tt_metal::MemoryConfig& memory = {}) {
     return tt::tt_metal::TensorSpec(
-        shape,
-        tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+        shape, tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), memory));
 }
 
 bool split_on_upload(std::string_view name) { return name.ends_with(".hc_attn_fn") || name.ends_with(".hc_ffn_fn"); }
 
-tt::tt_metal::TensorSpec upload_spec(const PackTensor& t) {
+void check_tiled(const PackTensor& t) {
     if (t.layout.row_major() || t.shape.size() != 3) {
         throw std::invalid_argument("upload: " + t.name + " is not a tiled [B, R, C] tensor");
     }
-    const tt::tt_metal::TensorSpec spec = tile_spec(logical_shape(t), to_data_type(t.format));
+}
+
+tt::tt_metal::TensorSpec upload_spec(const PackTensor& t, const tt::tt_metal::MemoryConfig& memory = {}) {
+    check_tiled(t);
+    const tt::tt_metal::TensorSpec spec = tile_spec(logical_shape(t), to_data_type(t.format), memory);
     if (spec.compute_packed_buffer_size_bytes() != t.bytes.size) {
         throw std::invalid_argument(
             "upload: " + t.name + ": the device buffer of " + std::to_string(spec.compute_packed_buffer_size_bytes()) +
@@ -58,14 +63,19 @@ struct Piece {
 
 }  // namespace
 
-std::vector<ttnn::Tensor> upload_pack_tensors(
-    ttnn::MeshDevice& device, const DevicePack& pack, std::span<const PackTensor* const> tensors) {
+// upload_pack_tensors with each tensor's memory config (a sharded buffer takes the pages in logical order and places
+// them through its page mapping, region by region).
+static std::vector<ttnn::Tensor> upload_in(
+    ttnn::MeshDevice& device,
+    const DevicePack& pack,
+    std::span<const PackTensor* const> tensors,
+    std::span<const tt::tt_metal::MemoryConfig> memory) {
     std::vector<tt::tt_metal::TensorSpec> specs;
     specs.reserve(tensors.size());
     std::vector<Piece> pieces;
     for (std::size_t i = 0; i < tensors.size(); ++i) {
         const PackTensor& t = *tensors[i];
-        specs.push_back(upload_spec(t));
+        specs.push_back(upload_spec(t, memory[i]));
         // Whole pages per piece, so no region splits a tile.
         const std::uint64_t page = specs.back().compute_page_size_bytes();
         const std::uint64_t piece = std::max<std::uint64_t>(1, kPieceBytes / page) * page;
@@ -109,6 +119,12 @@ std::vector<ttnn::Tensor> upload_pack_tensors(
         create_through(tensors.size() - 1);
     }
     return out;
+}
+
+std::vector<ttnn::Tensor> upload_pack_tensors(
+    ttnn::MeshDevice& device, const DevicePack& pack, std::span<const PackTensor* const> tensors) {
+    const std::vector<tt::tt_metal::MemoryConfig> interleaved(tensors.size());
+    return upload_in(device, pack, tensors, interleaved);
 }
 
 ttnn::Tensor upload_pack_tensor(ttnn::MeshDevice& device, const DevicePack& pack, const PackTensor& t) {
@@ -165,9 +181,47 @@ std::optional<int> Weights::uploaded_layer(std::string_view name) {
     return layer;
 }
 
+namespace {
+
+// The checkpoint name's table key: without "layers.L.".
+std::string_view table_name(std::string_view name, int layer) {
+    return layer < 0 ? name : name.substr(name.find('.', 7) + 1);
+}
+
+}  // namespace
+
+// A padded or chunked entry: the payload read whole, each chunk's tile columns (zero past N) written whole.
+static std::vector<ttnn::Tensor> upload_chunks(
+    ttnn::MeshDevice& device, const DevicePack& pack, const PackTensor& t, const ds::Plan& p) {
+    check_tiled(t);
+    const ttnn::DataType dtype = to_data_type(t.format);
+    const tt::tt_metal::TensorSpec spec =
+        tile_spec(ttnn::Shape({t.shape[1], p.chunk_tiles * 32}), dtype, ds::weight_memory_config(p, device));
+    const std::uint64_t page = tile_spec(ttnn::Shape({32, 32}), dtype).compute_page_size_bytes();
+    if (t.shape[0] != 1 || std::uint64_t{p.k_tiles} * p.n_tiles * page != t.bytes.size) {
+        throw std::invalid_argument(
+            "upload: " + t.name + ": the payload is not [K, N] in tiles of " + std::to_string(page) + " B");
+    }
+    io::AlignedBuffer buf;
+    const auto bytes = pack.read(t.bytes, buf);
+    std::vector<ttnn::Tensor> out;
+    auto& queue = device.mesh_command_queue(0);
+    for (std::uint32_t c = 0; c < p.chunks; ++c) {
+        const std::vector<std::byte> pages =
+            ds::column_pages(bytes, page, p.k_tiles, p.n_tiles, c * p.chunk_tiles, p.chunk_tiles);
+        out.push_back(ttnn::create_device_tensor(spec, &device));
+        ttnn::copy_to_device(queue, pages.data(), out.back(), std::nullopt);
+        tt::tt_metal::distributed::Finish(queue);  // before pages go
+    }
+    return out;
+}
+
 Weights::Weights(
     ttnn::MeshDevice& device, const DevicePack& pack, const std::optional<std::vector<int>>& layers, bool top) {
+    const ds::Device facts = ds::device_facts(device);
     std::vector<const PackTensor*> picked;
+    std::vector<tt::tt_metal::MemoryConfig> memory;
+    std::vector<std::pair<const PackTensor*, ds::Plan>> padded;
     for (const PackTensor& t : pack.tensors()) {
         const std::optional<int> layer = uploaded_layer(t.name);
         if (layer && *layer >= 0) {
@@ -177,20 +231,44 @@ Weights::Weights(
             (*layer >= 0 && layers && std::find(layers->begin(), layers->end(), *layer) == layers->end())) {
             continue;
         }
+        if (*layer >= 0) {
+            ++layer_counts_[*layer].second;
+        }
         if (split_on_upload(t.name)) {
             auto [hi, lo] = upload_pack_tensor_split(device, pack, t);
             tensors_.emplace(t.name + ".hi", std::move(hi));
             tensors_.emplace(t.name + ".lo", std::move(lo));
-        } else {
-            picked.push_back(&t);
+            continue;
         }
-        if (*layer >= 0) {
-            ++layer_counts_[*layer].second;
+        tt::tt_metal::MemoryConfig mc;
+        if (const ds::Entry* e = ds::entry(table_name(t.name, *layer)); e != nullptr && e->readers == 0) {
+            // Batched: one group per bank where the groups divide over the banks, else interleaved.
+            if (t.shape[0] % facts.banks == 0) {
+                mc = ds::batched_weight_memory_config(
+                    ds::plan_batched(t.shape[0], t.shape[1], t.shape[2], facts), device);
+            }
+        } else if (e != nullptr) {
+            const ds::Plan p = ds::plan(*e, t.shape[1], t.shape[2], facts);  // throws where only a pads entry may pad
+            if (p.chunks > 1 || p.chunk_tiles != p.n_tiles) {
+                padded.emplace_back(&t, p);
+                continue;
+            }
+            mc = ds::weight_memory_config(p, device);
         }
+        picked.push_back(&t);
+        memory.push_back(mc);
     }
-    std::vector<ttnn::Tensor> uploaded = upload_pack_tensors(device, pack, picked);
+    std::vector<ttnn::Tensor> uploaded = upload_in(device, pack, picked, memory);
     for (std::size_t i = 0; i < picked.size(); ++i) {
         tensors_.emplace(picked[i]->name, std::move(uploaded[i]));
+    }
+    for (const auto& [t, p] : padded) {
+        std::vector<ttnn::Tensor> parts = upload_chunks(device, pack, *t, p);
+        if (p.chunks > 1) {
+            chunks_.emplace(t->name, std::move(parts));
+        } else {
+            tensors_.emplace(t->name, std::move(parts.front()));
+        }
     }
 }
 
@@ -199,12 +277,15 @@ bool Weights::has_layer(int layer) const {
     return it != layer_counts_.end() && it->second.first > 0 && it->second.second == it->second.first;
 }
 
-bool Weights::has_top() const { return tensors_.contains("head.weight") && tensors_.contains("norm.weight"); }
+bool Weights::has_top() const {
+    return (tensors_.contains("head.weight") || chunks_.contains("head.weight")) && tensors_.contains("norm.weight");
+}
 
 const ttnn::Tensor& Weights::find(const std::string& name) const {
     const auto it = tensors_.find(name);
     if (it == tensors_.end()) {
-        throw std::out_of_range("weights: no tensor " + name);
+        throw std::out_of_range(
+            "weights: no tensor " + name + (chunks_.contains(name) ? " (uploaded in chunks: top_chunks)" : ""));
     }
     return it->second;
 }
@@ -214,5 +295,13 @@ const ttnn::Tensor& Weights::at(int layer, std::string_view name) const {
 }
 
 const ttnn::Tensor& Weights::top(std::string_view name) const { return find(std::string(name)); }
+
+std::span<const ttnn::Tensor> Weights::top_chunks(std::string_view name) const {
+    const auto it = chunks_.find(name);
+    if (it == chunks_.end()) {
+        throw std::out_of_range("weights: no chunked tensor " + std::string(name));
+    }
+    return it->second;
+}
 
 }  // namespace ttiom::dense

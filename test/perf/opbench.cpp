@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // opbench (docs/PERF.md § Op microbenchmarks): times alternative configurations of one TTNN or ttiom op at the decode
-// segments' shapes (R = 32). Each bench runs eagerly twice (compile, validate), then `reps` calls are captured in one
-// trace and replayed 6 times; the first replay is dropped and the median and best of the rest, ÷ reps, are printed.
-// The host clock spans execute_trace + Finish, so a call's time includes the in-trace dispatch gap, as an op's share
-// of a segment does, and no device profiler is needed.
+// segments' shapes (R = 32; the `prefill-*` benches at a chunk's R = 2,048). Each bench runs eagerly twice (compile,
+// validate), then `reps` calls are captured in one trace and replayed 6 times; the first replay is dropped and the
+// median and best of the rest, ÷ reps, are printed. The host clock spans execute_trace + Finish, so a call's time
+// includes the in-trace dispatch gap, as an op's share of a segment does, and no device profiler is needed.
 //   opbench [--list] [--reps N] [glob ...]     (globs: fnmatch on the bench names; none: all)
 // A bench is one table entry {name, reps, weight bytes, make}; make builds its tensors on the device and returns the
 // Case to time, so --list never opens the device. A family of variants is one add_<family>() function, listed in
@@ -54,6 +54,7 @@
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 #include <ttnn/operations/trace.hpp>
 
+#include "dense/dram_sharded.hpp"
 #include "dense/hc.hpp"
 #include "dense/stages/compute_config.hpp"
 #include "ttiom/dense/device.hpp"
@@ -77,8 +78,10 @@ using ttiom::dense::matmul_config;
 using ttnn::Tensor;
 namespace mm = ttnn::operations::matmul;
 namespace hc = ttiom::dense::hc;
+namespace ds = ttiom::dense::ds;
 
-constexpr std::uint32_t R = 32;  // decode rows
+constexpr std::uint32_t R = 32;         // decode rows
+constexpr std::uint32_t kChunk = 2048;  // a prefill chunk's rows (Config::chunk_tokens)
 
 // What one bench times: `run` is one call of the variant; `check`, if set, is the relative L2 of the variant's output
 // against today's, both computed eagerly on the same inputs.
@@ -92,6 +95,7 @@ struct Bench {
     int reps;          // calls per trace
     double bytes;      // the model weight's bytes the call reads (GB/s), 0: none printed
     std::function<Case(ttnn::MeshDevice&)> make;
+    std::uint32_t rows = R;  // x's rows: R, or kChunk for a prefill-* bench
 };
 
 using Table = std::vector<Bench>;
@@ -185,19 +189,12 @@ double rel_l2(const Tensor& a, const Tensor& b) {
 
 // A view of t's DRAM-interleaved TILE buffer with another logical shape of the same pages in the same order (as
 // hc::halves_view): [1,1,32,20480]'s pages are its 640 tile columns, [1,S,32,20480/S]'s batch-major, the same order.
-// Non-owning: t must outlive it.
-Tensor page_view(const Tensor& t, const std::vector<std::uint32_t>& d) {
-    const tt::tt_metal::TensorSpec spec(
-        shape(d), tt::tt_metal::TensorLayout(t.dtype(), tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{}));
-    if (spec.compute_packed_buffer_size_bytes() != t.tensor_spec().compute_packed_buffer_size_bytes()) {
-        throw std::invalid_argument("page_view: sizes differ");
-    }
-    const auto& buffer = t.device_storage().get_mesh_buffer();
-    const auto local = buffer.device_local_config();
-    const tt::tt_metal::distributed::ReplicatedBufferConfig global{.size = spec.compute_packed_buffer_size_bytes()};
-    auto view = tt::tt_metal::distributed::MeshBuffer::create(global, local, buffer.device(), buffer.address());
-    return Tensor(tt::tt_metal::MeshTensor::from_buffer(std::move(*view), spec));
-}
+// The view carries its parent, so a Case that captures the view keeps the borrowed buffer alive.
+struct PageView {
+    Tensor view, parent;
+};
+
+PageView page_view(const Tensor& t, const std::vector<std::uint32_t>& d) { return {hc::page_view(t, shape(d)), t}; }
 
 ttnn::Tensor slice(const Tensor& t, std::array<std::uint32_t, 4> begin, std::array<std::uint32_t, 4> end) {
     return ttnn::slice(
@@ -207,26 +204,31 @@ ttnn::Tensor slice(const Tensor& t, std::array<std::uint32_t, 4> begin, std::arr
         ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1});
 }
 
-std::uint32_t largest_divisor_le(std::uint32_t n, std::uint32_t cap) {
-    for (std::uint32_t d = std::max<std::uint32_t>(1, std::min(n, cap)); d >= 1; --d) {
-        if (n % d == 0) {
-            return d;
-        }
-    }
-    return 1;
+// The engine's ttnn::linear call: no bias, no transposes, `out_dtype` (nullopt: the input's), fp32 accumulation at
+// `fidelity`, into `out` when given.
+Tensor linear(
+    const Tensor& a,
+    const Tensor& w,
+    MathFidelity fidelity,
+    std::optional<DataType> out_dtype,
+    const std::optional<Tensor>& out = std::nullopt) {
+    return ttnn::linear(
+        a,
+        w,
+        std::nullopt,
+        false,
+        false,
+        std::nullopt,
+        out_dtype,
+        std::nullopt,
+        std::nullopt,
+        matmul_config(fidelity),
+        std::nullopt,
+        std::nullopt,
+        out);
 }
 
-std::uint32_t dram_banks(ttnn::MeshDevice& dev) {
-    const CoreCoord dg = dev.dram_grid_size();
-    return static_cast<std::uint32_t>(dg.x * dg.y);
-}
-
-CoreRangeSet dram_grid(ttnn::MeshDevice& dev) {
-    const CoreCoord dg = dev.dram_grid_size();
-    return CoreRangeSet(CoreRange({0, 0}, {dg.x - 1, dg.y - 1}));
-}
-
-// ---- weight matmuls: today's interleaved call against DRAM-sharded configs ----------------------------------------
+// ---- weight matmuls: today's interleaved call against the engine's DRAM-sharded ds::Linear ------------------------
 
 struct WeightMatmul {
     std::uint32_t K, N;
@@ -234,170 +236,135 @@ struct WeightMatmul {
     std::optional<DataType> out_dtype;  // nullopt: the input's (bf16), as attention.cpp's linear
 };
 
-// x [R, K] bf16 · w [K, N] bf16, as the engine's stage matmuls call ttnn::linear: attention.cpp:226 (LoFi, out
-// dtype nullopt), shared_expert.cpp:69 (LoFi, bf16), router.cpp:55 (HiFi4, fp32), all into a preallocated output.
-Case weight_today(ttnn::MeshDevice& dev, const WeightMatmul& m) {
-    const Tensor x = rnd(dev, {R, m.K}, DataType::BFLOAT16);
+// x [rows, K] bf16 · w [K, N] bf16, as the engine's stage matmuls call ttnn::linear: attention.cpp (LoFi, out dtype
+// nullopt), shared_expert.cpp (LoFi, bf16), router.cpp (HiFi4, fp32), all into a preallocated output.
+Case weight_today(ttnn::MeshDevice& dev, const WeightMatmul& m, std::uint32_t rows) {
+    const Tensor x = rnd(dev, {rows, m.K}, DataType::BFLOAT16);
     const Tensor w = zeros(dev, {m.K, m.N}, DataType::BFLOAT16);
-    const Tensor out = zeros(dev, {R, m.N}, m.out_dtype.value_or(DataType::BFLOAT16));
-    const auto cfg = matmul_config(m.fidelity);
-    return {.run = [=] {
-        ttnn::linear(
-            x,
-            w,
-            std::nullopt,
-            false,
-            false,
-            std::nullopt,
-            m.out_dtype,
-            std::nullopt,
-            std::nullopt,
-            cfg,
-            std::nullopt,
-            std::nullopt,
-            out);
-    }};
+    const Tensor out = zeros(dev, {rows, m.N}, m.out_dtype.value_or(DataType::BFLOAT16));
+    return {.run = [=] { linear(x, w, m.fidelity, m.out_dtype, out); }};
 }
 
-// The weight width-sharded over the DRAM banks (N padded to a multiple of banks × workers tiles), x resharded to
-// `cores` L1 cores per call (the first count that divides K's and the padded N's tiles), `workers` readers per bank;
-// with `reshard`, the L1 output is copied back to an interleaved DRAM tensor, as a stage would need it.
-Case weight_dram_sharded(ttnn::MeshDevice& dev, const WeightMatmul& m, std::uint32_t workers, bool reshard) {
-    const std::uint32_t banks = dram_banks(dev);
-    const std::uint32_t kt = m.K / 32, unit = banks * workers;
-    const std::uint32_t nt = ((m.N / 32) + unit - 1) / unit * unit;
-    std::uint32_t cores = 0;
-    for (const std::uint32_t c : {8U, 16U, 10U, 4U, 5U, 2U, 20U, 40U}) {
-        if (kt % c == 0 && nt % c == 0) {
-            cores = c;
-            break;
-        }
-    }
-    if (cores == 0) {
-        throw std::runtime_error("no in0 core count divides K and N tiles");
-    }
+// The weight as Weights loads a table entry (ds::plan: width-sharded over the DRAM banks, N padded, in `chunks`
+// tensors), called through ds::Linear: at R = 32 x resharded to L1 once, a DRAM-sharded matmul per chunk and its
+// L1 output copied back into an interleaved buffer; at R > 32 the weight copied to an interleaved transient.
+Case weight_ds(
+    ttnn::MeshDevice& dev, const WeightMatmul& m, std::uint32_t readers, std::uint32_t chunks, std::uint32_t rows) {
     const DataType out_dt = m.out_dtype.value_or(DataType::BFLOAT16);
-    const MemoryConfig w_mc(
-        TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::DRAM,
-        ShardSpec(dram_grid(dev), {m.K, nt * 32 / banks}, ShardOrientation::ROW_MAJOR));
-    const CoreRangeSet in0 = tt::tt_metal::num_cores_to_corerangeset(cores, dev.compute_with_storage_grid_size(), true);
-    const MemoryConfig x_mc(
-        TensorMemoryLayout::WIDTH_SHARDED,
-        BufferType::L1,
-        ShardSpec(in0, {R, m.K / cores}, ShardOrientation::ROW_MAJOR));
-    const MemoryConfig o_mc(TensorMemoryLayout::WIDTH_SHARDED, BufferType::L1);
-    const std::uint32_t shard_w = kt / cores;
-    const mm::MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig pc{
-        .in0_block_w = largest_divisor_le(shard_w, std::max<std::uint32_t>(1, shard_w / 4)),
-        .per_core_M = 1,
-        .per_core_N = nt / cores,
-        .fused_activation = std::nullopt,
-        .num_workers_per_dram_bank = workers,
-        .use_multicore_pipeline = workers > 1};
-    const Tensor x = rnd(dev, {R, m.K}, DataType::BFLOAT16);
-    const Tensor w = zeros(dev, {m.K, nt * 32}, DataType::BFLOAT16, Layout::TILE, w_mc);
-    const Tensor out = zeros(dev, {R, nt * 32}, out_dt);
-    const auto cfg = matmul_config(m.fidelity);
-    return {.run = [=] {
-        const Tensor xs = ttnn::to_memory_config(x, x_mc);
-        const Tensor o = ttnn::matmul(xs, w, false, false, o_mc, out_dt, pc, std::nullopt, cfg);
-        if (reshard) {
-            ttnn::to_memory_config(o, MemoryConfig{}, std::nullopt, out);
-        }
-    }};
+    const ds::Plan p = ds::plan(m.K, m.N, readers, chunks, ds::device_facts(dev), out_dt);
+    const auto lin = std::make_shared<ds::Linear>(dev, p, rows, m.fidelity, out_dt);
+    const Tensor x = rnd(dev, {rows, m.K}, DataType::BFLOAT16);
+    std::vector<Tensor> ws, outs;
+    for (std::uint32_t c = 0; c < chunks; ++c) {
+        ws.push_back(
+            zeros(dev, {m.K, p.chunk_tiles * 32}, DataType::BFLOAT16, Layout::TILE, ds::weight_memory_config(p, dev)));
+        outs.push_back(zeros(dev, {rows, p.chunk_tiles * 32}, out_dt));
+    }
+    return {.run = [=] { lin->run(x, ws, outs); }};
 }
 
-// today, ds-w1, ds-w1-reshard, ds-w2, ds-w2-reshard. Without -reshard the bench has the in0 reshard but leaves the
-// output in L1.
-void add_weight_matmul(Table& t, const std::string& family, WeightMatmul m, int reps) {
+// Today's ttnn::linear on the sharded weight, ttnn choosing the program config: what ds::Linear does not do at R > 32.
+Case weight_direct(ttnn::MeshDevice& dev, const WeightMatmul& m, std::uint32_t readers, std::uint32_t rows) {
+    const DataType out_dt = m.out_dtype.value_or(DataType::BFLOAT16);
+    const ds::Plan p = ds::plan(m.K, m.N, readers, 1, ds::device_facts(dev), out_dt);
+    const Tensor x = rnd(dev, {rows, m.K}, DataType::BFLOAT16);
+    const Tensor w =
+        zeros(dev, {m.K, p.chunk_tiles * 32}, DataType::BFLOAT16, Layout::TILE, ds::weight_memory_config(p, dev));
+    const Tensor out = zeros(dev, {rows, p.chunk_tiles * 32}, out_dt);
+    return {.run = [=] { linear(x, w, m.fidelity, m.out_dtype, out); }};
+}
+
+// today; ds-w1-reshard and ds-w2-reshard (1 or 2 readers per bank); at R = 2,048 prefill-today, prefill-direct
+// (today's call on the sharded weight) and prefill-unshard (ds::Linear's path), at the table's readers.
+void add_weight_matmul(Table& t, const std::string& family, WeightMatmul m, int reps, std::uint32_t readers) {
     const double bytes = 2.0 * m.K * m.N;
-    t.push_back({family + "/today", reps, bytes, [m](ttnn::MeshDevice& d) { return weight_today(d, m); }});
-    for (const std::uint32_t workers : {1U, 2U}) {
-        for (const bool reshard : {false, true}) {
-            const std::string name = family + "/ds-w" + std::to_string(workers) + (reshard ? "-reshard" : "");
-            t.push_back({name, reps, bytes, [m, workers, reshard](ttnn::MeshDevice& d) {
-                             return weight_dram_sharded(d, m, workers, reshard);
-                         }});
-        }
+    t.push_back({family + "/today", reps, bytes, [m](ttnn::MeshDevice& d) { return weight_today(d, m, R); }});
+    for (const std::uint32_t r : {1U, 2U}) {
+        t.push_back({family + "/ds-w" + std::to_string(r) + "-reshard", reps, bytes, [m, r](ttnn::MeshDevice& d) {
+                         return weight_ds(d, m, r, 1, R);
+                     }});
     }
+    if (readers == 0) {
+        return;  // measure-only: decode shapes only
+    }
+    t.push_back(
+        {family + "/prefill-today", 2, bytes, [m](ttnn::MeshDevice& d) { return weight_today(d, m, kChunk); }, kChunk});
+    t.push_back(
+        {family + "/prefill-direct",
+         2,
+         bytes,
+         [m, readers](ttnn::MeshDevice& d) { return weight_direct(d, m, readers, kChunk); },
+         kChunk});
+    t.push_back(
+        {family + "/prefill-unshard",
+         2,
+         bytes,
+         [m, readers](ttnn::MeshDevice& d) { return weight_ds(d, m, readers, 1, kChunk); },
+         kChunk});
 }
 
 void add_weight_matmuls(Table& t) {
-    const auto lofi = MathFidelity::LoFi;
-    add_weight_matmul(t, "wq_a", {5120, 1280, lofi, std::nullopt}, 20);
-    add_weight_matmul(t, "wkv", {5120, 512, lofi, std::nullopt}, 20);
-    add_weight_matmul(t, "router", {5120, 384, MathFidelity::HiFi4, DataType::FLOAT32}, 20);
-    add_weight_matmul(t, "w1", {5120, 2304, lofi, DataType::BFLOAT16}, 20);
-    add_weight_matmul(t, "w2", {2304, 5120, lofi, DataType::BFLOAT16}, 20);
-    add_weight_matmul(t, "wq_b", {1280, 32768, lofi, std::nullopt}, 10);
-    add_weight_matmul(t, "wo_b", {8192, 5120, lofi, std::nullopt}, 20);
-    add_weight_matmul(t, "wo_a_group", {4096, 1024, lofi, std::nullopt}, 20);  // one of wo_a's 8 groups
+    const auto lofi = MathFidelity::LoFi, hifi4 = MathFidelity::HiFi4;
+    const auto fp32 = DataType::FLOAT32, bf16 = DataType::BFLOAT16;
+    add_weight_matmul(t, "wq_a", {5120, 1280, lofi, std::nullopt}, 20, 1);
+    add_weight_matmul(t, "wkv", {5120, 512, lofi, std::nullopt}, 20, 2);
+    add_weight_matmul(t, "router", {5120, 384, hifi4, fp32}, 20, 2);
+    add_weight_matmul(t, "w1", {5120, 2304, lofi, bf16}, 20, 1);
+    add_weight_matmul(t, "w2", {2304, 5120, lofi, bf16}, 20, 2);
+    add_weight_matmul(t, "wq_b", {1280, 32768, lofi, std::nullopt}, 10, 2);
+    add_weight_matmul(t, "wo_b", {8192, 5120, lofi, std::nullopt}, 20, 1);
+    add_weight_matmul(t, "wo_a_group", {4096, 1024, lofi, std::nullopt}, 20, 0);  // one of wo_a's 8 groups
+    // Measured only (DRAM-SHARDED spec § Measure-only weights), at their decode calls: compressor.cpp pool2 (ratio 2,
+    // fp32 out) and its ratio-1 wkv; indexer.cpp keys and run; engram/stage.cpp's wkv.
+    add_weight_matmul(t, "compressor_wkv", {5120, 512, hifi4, fp32}, 20, 0);
+    add_weight_matmul(t, "compressor_wgate", {5120, 512, hifi4, fp32}, 20, 0);
+    add_weight_matmul(t, "indexer_wq_b", {1280, 4096, lofi, std::nullopt}, 20, 0);
+    add_weight_matmul(t, "indexer_weights_proj", {5120, 32, hifi4, std::nullopt}, 20, 0);
+    add_weight_matmul(t, "indexer_wk", {512, 128, hifi4, std::nullopt}, 20, 0);
+    const WeightMatmul engram{6144, 25600, lofi, bf16};
+    t.push_back({"engram_wkv/today", 4, 2.0 * 6144 * 25600, [engram](ttnn::MeshDevice& d) {
+                     return weight_today(d, engram, R);
+                 }});
+    for (const std::uint32_t chunks : {1U, 2U, 4U}) {  // one chunk overflows the circular buffers (ds::plan)
+        t.push_back(
+            {"engram_wkv/ds-w2-" + std::to_string(chunks) + "chunks",
+             4,
+             2.0 * 6144 * 25600,
+             [engram, chunks](ttnn::MeshDevice& d) { return weight_ds(d, engram, 2, chunks, R); }});
+    }
 }
 
-// ---- wo_a: the grouped [1,8,R,4096] · [1,8,4096,1024] (attention.cpp:203) ----------------------------------------
+// ---- wo_a: the grouped [1,8,R,4096] · [1,8,4096,1024] (attention.cpp) ---------------------------------------------
+
+Case wo_a_today(ttnn::MeshDevice& d, std::uint32_t rows) {
+    const Tensor a = rnd(d, {1, 8, rows, 4096}, DataType::BFLOAT16);
+    const Tensor w = zeros(d, {1, 8, 4096, 1024}, DataType::BFLOAT16);
+    const Tensor o = zeros(d, {1, 8, rows, 1024}, DataType::BFLOAT16);
+    const auto lofi = matmul_config(MathFidelity::LoFi);
+    return {.run = [=] { ds::batched_matmul(a, w, lofi, o); }};
+}
+
+// The weight height-sharded over the banks, one group per bank (ds::plan_batched), through ds::BatchedLinear; with
+// `direct`, today's ttnn::matmul on that weight.
+Case wo_a_ds(ttnn::MeshDevice& d, std::uint32_t rows, bool direct = false) {
+    const ds::BatchedPlan p = ds::plan_batched(8, 4096, 1024, ds::device_facts(d));
+    const auto lin = std::make_shared<ds::BatchedLinear>(d, p, rows, MathFidelity::LoFi);
+    const Tensor a = rnd(d, {1, 8, rows, 4096}, DataType::BFLOAT16);
+    const Tensor w =
+        zeros(d, {1, 8, 4096, 1024}, DataType::BFLOAT16, Layout::TILE, ds::batched_weight_memory_config(p, d));
+    const Tensor o = zeros(d, {1, 8, rows, 1024}, DataType::BFLOAT16);
+    const auto lofi = matmul_config(MathFidelity::LoFi);
+    if (direct) {
+        return {.run = [=] { ds::batched_matmul(a, w, lofi, o); }};
+    }
+    return {.run = [=] { lin->run(a, w, o); }};
+}
 
 void add_wo_a(Table& t) {
     const double bytes = 2.0 * 8 * 4096 * 1024;
-    const auto lofi = matmul_config(MathFidelity::LoFi);
-    t.push_back({"wo_a/today", 10, bytes, [lofi](ttnn::MeshDevice& d) {
-                     const Tensor a = rnd(d, {1, 8, R, 4096}, DataType::BFLOAT16);
-                     const Tensor w = zeros(d, {1, 8, 4096, 1024}, DataType::BFLOAT16);
-                     const Tensor o = zeros(d, {1, 8, R, 1024}, DataType::BFLOAT16);
-                     return Case{.run = [=] {
-                         ttnn::matmul(
-                             a,
-                             w,
-                             false,
-                             false,
-                             std::nullopt,
-                             std::nullopt,
-                             std::nullopt,
-                             std::nullopt,
-                             lofi,
-                             std::nullopt,
-                             std::nullopt,
-                             o);
-                     }};
-                 }});
-    // One group per DRAM bank: the weight height-sharded over the banks, a resharded to each bank's optimal worker.
-    t.push_back({"wo_a/batched-ds-bw4-reshard", 10, bytes, [lofi](ttnn::MeshDevice& d) {
-                     const auto workers = d.get_optimal_dram_bank_to_logical_worker_assignment(
-                         tt::tt_metal::NOC::NOC_0, tt::tt_metal::distributed::MeshCoordinate(0, 0));
-                     std::vector<CoreRange> ranges;
-                     for (std::uint32_t bank = 0; bank < workers.size(); ++bank) {
-                         const CoreCoord c = workers.at(bank);
-                         ranges.emplace_back(c, c);
-                     }
-                     const CoreRangeSet wgrid(ranges);
-                     const auto nb = static_cast<std::uint32_t>(workers.size());
-                     const CoreRangeSet dgrid(CoreRange({0, 0}, {nb - 1, 0}));
-                     const std::uint32_t per = 8 / nb;
-                     const MemoryConfig in0_mc(
-                         TensorMemoryLayout::HEIGHT_SHARDED,
-                         BufferType::L1,
-                         ShardSpec(wgrid, {per * R, 4096}, ShardOrientation::ROW_MAJOR));
-                     const MemoryConfig in1_mc(
-                         TensorMemoryLayout::HEIGHT_SHARDED,
-                         BufferType::DRAM,
-                         ShardSpec(dgrid, {per * 4096, 1024}, ShardOrientation::ROW_MAJOR));
-                     const MemoryConfig out_mc(
-                         TensorMemoryLayout::HEIGHT_SHARDED,
-                         BufferType::L1,
-                         ShardSpec(wgrid, {per * R, 1024}, ShardOrientation::ROW_MAJOR));
-                     const mm::MatmulMultiCoreReuseMultiCastBatchedDRAMShardedProgramConfig pc{
-                         .in0_block_w = 4, .per_core_M = 1, .per_core_N = 32, .fused_activation = std::nullopt};
-                     const Tensor a = rnd(d, {1, 8, R, 4096}, DataType::BFLOAT16);
-                     const Tensor w = zeros(d, {1, 8, 4096, 1024}, DataType::BFLOAT16, Layout::TILE, in1_mc);
-                     const Tensor o = zeros(d, {1, 8, R, 1024}, DataType::BFLOAT16);
-                     return Case{.run = [=] {
-                         const Tensor as = ttnn::to_memory_config(a, in0_mc);
-                         const Tensor os =
-                             ttnn::matmul(as, w, false, false, out_mc, std::nullopt, pc, std::nullopt, lofi);
-                         ttnn::to_memory_config(os, MemoryConfig{}, std::nullopt, o);
-                     }};
-                 }});
-    t.push_back({"wo_a/eight-separate", 10, bytes, [lofi](ttnn::MeshDevice& d) {
+    t.push_back({"wo_a/today", 10, bytes, [](ttnn::MeshDevice& d) { return wo_a_today(d, R); }});
+    t.push_back({"wo_a/batched-ds-bw4-reshard", 10, bytes, [](ttnn::MeshDevice& d) { return wo_a_ds(d, R); }});
+    t.push_back({"wo_a/eight-separate", 10, bytes, [](ttnn::MeshDevice& d) {
                      std::vector<Tensor> as, ws, os;
                      for (int g = 0; g < 8; ++g) {
                          as.push_back(rnd(d, {R, 4096}, DataType::BFLOAT16));
@@ -406,92 +373,63 @@ void add_wo_a(Table& t) {
                      }
                      return Case{.run = [=] {
                          for (std::size_t g = 0; g < 8; ++g) {
-                             ttnn::linear(
-                                 as[g],
-                                 ws[g],
-                                 std::nullopt,
-                                 false,
-                                 false,
-                                 std::nullopt,
-                                 std::nullopt,
-                                 std::nullopt,
-                                 std::nullopt,
-                                 lofi,
-                                 std::nullopt,
-                                 std::nullopt,
-                                 os[g]);
+                             linear(as[g], ws[g], MathFidelity::LoFi, std::nullopt, os[g]);
                          }
                      }};
                  }});
+    t.push_back({"wo_a/prefill-today", 2, bytes, [](ttnn::MeshDevice& d) { return wo_a_today(d, kChunk); }, kChunk});
+    t.push_back(
+        {"wo_a/prefill-direct", 2, bytes, [](ttnn::MeshDevice& d) { return wo_a_ds(d, kChunk, true); }, kChunk});
+    t.push_back({"wo_a/prefill-unshard", 2, bytes, [](ttnn::MeshDevice& d) { return wo_a_ds(d, kChunk); }, kChunk});
 }
 
-// ---- head: [R,5120] · [5120,129280] fp32 HiFi4 (head.cpp:95) ------------------------------------------------------
+// ---- head: [R,5120] · [5120,129280] fp32 HiFi4 (head.cpp) ---------------------------------------------------------
 
 constexpr std::uint32_t kDim = 5120, kVocab = 129280;
 
 void add_head(Table& t) {
     const double bytes = 2.0 * kDim * kVocab;
-    t.push_back({"head/today", 4, bytes, [](ttnn::MeshDevice& d) {
+    const WeightMatmul head{kDim, kVocab, MathFidelity::HiFi4, DataType::FLOAT32};
+    t.push_back({"head/today", 4, bytes, [head](ttnn::MeshDevice& d) {
                      const Tensor x = rnd(d, {R, kDim}, DataType::BFLOAT16);
                      const Tensor w = zeros(d, {kDim, kVocab}, DataType::BFLOAT16);
-                     const auto cfg = matmul_config(MathFidelity::HiFi4);
-                     return Case{.run = [=] {
-                         ttnn::linear(
-                             x,
-                             w,
-                             std::nullopt,
-                             false,
-                             false,
-                             std::nullopt,
-                             DataType::FLOAT32,
-                             std::nullopt,
-                             std::nullopt,
-                             cfg);
-                     }};
+                     return Case{.run = [=] { linear(x, w, head.fidelity, head.out_dtype); }};
                  }});
-    // N in `chunks` DRAM-sharded weights (the whole N's output does not fit the cores' L1), 2 readers per bank, x
-    // resharded once, each chunk's output copied back.
+    // N in `chunks` DRAM-sharded weights (the whole N's output does not fit the cores' L1), 2 readers per bank.
     for (const std::uint32_t chunks : {8U, 10U}) {
         t.push_back(
-            {"head/ds-" + std::to_string(chunks) + "chunks-w2-reshard", 4, bytes, [chunks](ttnn::MeshDevice& d) {
-                 const std::uint32_t banks = dram_banks(d), cores = 8;
-                 const std::uint32_t nt = (kVocab / 32 + chunks - 1) / chunks;
-                 const std::uint32_t nt_pad = (nt + banks * 2 - 1) / (banks * 2) * (banks * 2);
-                 const MemoryConfig w_mc(
-                     TensorMemoryLayout::WIDTH_SHARDED,
-                     BufferType::DRAM,
-                     ShardSpec(dram_grid(d), {kDim, nt_pad * 32 / banks}, ShardOrientation::ROW_MAJOR));
-                 const CoreRangeSet in0 =
-                     tt::tt_metal::num_cores_to_corerangeset(cores, d.compute_with_storage_grid_size(), true);
-                 const MemoryConfig x_mc(
-                     TensorMemoryLayout::WIDTH_SHARDED,
-                     BufferType::L1,
-                     ShardSpec(in0, {R, kDim / cores}, ShardOrientation::ROW_MAJOR));
-                 const MemoryConfig o_mc(TensorMemoryLayout::WIDTH_SHARDED, BufferType::L1);
-                 const mm::MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig pc{
-                     .in0_block_w = 5,
-                     .per_core_M = 1,
-                     .per_core_N = nt_pad / cores,
-                     .fused_activation = std::nullopt,
-                     .num_workers_per_dram_bank = 2,
-                     .use_multicore_pipeline = true};
-                 const Tensor x = rnd(d, {R, kDim}, DataType::BFLOAT16);
-                 std::vector<Tensor> ws, outs;
-                 for (std::uint32_t c = 0; c < chunks; ++c) {
-                     ws.push_back(zeros(d, {kDim, nt_pad * 32}, DataType::BFLOAT16, Layout::TILE, w_mc));
-                     outs.push_back(zeros(d, {R, nt_pad * 32}, DataType::FLOAT32));
-                 }
-                 const auto cfg = matmul_config(MathFidelity::HiFi4);
-                 return Case{.run = [=] {
-                     const Tensor xs = ttnn::to_memory_config(x, x_mc);
-                     for (std::size_t c = 0; c < ws.size(); ++c) {
-                         const Tensor o =
-                             ttnn::matmul(xs, ws[c], false, false, o_mc, DataType::FLOAT32, pc, std::nullopt, cfg);
-                         ttnn::to_memory_config(o, MemoryConfig{}, std::nullopt, outs[c]);
-                     }
-                 }};
+            {"head/ds-" + std::to_string(chunks) + "chunks-w2-reshard", 4, bytes, [head, chunks](ttnn::MeshDevice& d) {
+                 return weight_ds(d, head, 2, chunks, R);
              }});
     }
+    // As head.cpp: each chunk's output copied into its page view of one padded [32, chunks · chunk] fp32 logits
+    // buffer, allocated per call, then the untilize of the vocabulary's pages (head_tail/untilize's work).
+    t.push_back(
+        {"head/ds-8chunks-view", 4, bytes, [head](ttnn::MeshDevice& d) {
+             const ds::Plan p = ds::plan(kDim, kVocab, 2, 8, ds::device_facts(d), DataType::FLOAT32);
+             const auto lin = std::make_shared<ds::Linear>(d, p, R, head.fidelity, DataType::FLOAT32);
+             const Tensor x = rnd(d, {R, kDim}, DataType::BFLOAT16);
+             std::vector<Tensor> ws;
+             for (std::uint32_t c = 0; c < p.chunks; ++c) {
+                 ws.push_back(zeros(
+                     d, {kDim, p.chunk_tiles * 32}, DataType::BFLOAT16, Layout::TILE, ds::weight_memory_config(p, d)));
+             }
+             return Case{.run = [=, &d] {
+                 const Tensor logits = ttnn::create_device_tensor(
+                     tt::tt_metal::TensorSpec(
+                         shape({R, p.chunks * p.chunk_tiles * 32}),
+                         tt::tt_metal::TensorLayout(
+                             DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{})),
+                     &d);
+                 std::vector<Tensor> outs;
+                 for (std::uint32_t c = 0; c < p.chunks; ++c) {
+                     outs.push_back(
+                         hc::page_view(logits, shape({R, p.chunk_tiles * 32}), std::uint64_t{c} * p.chunk_tiles));
+                 }
+                 lin->run(x, ws, outs);
+                 ttnn::untilize(hc::page_view(logits, shape({R, kVocab})));
+             }};
+         }});
 }
 
 // ---- HC's mixes projection: x [R,20480] (bf16 hi, lo) · fn [20480,24] (hi, lo), fp32 HiFi4 (hc.cpp mixes) ----------
@@ -522,20 +460,7 @@ struct MixOperands {
 };
 
 Tensor project(const Tensor& a, const Tensor& b, const std::optional<Tensor>& out) {
-    return ttnn::linear(
-        a,
-        b,
-        std::nullopt,
-        false,
-        false,
-        std::nullopt,
-        DataType::FLOAT32,
-        std::nullopt,
-        std::nullopt,
-        matmul_config(MathFidelity::HiFi4),
-        std::nullopt,
-        std::nullopt,
-        out);
+    return linear(a, b, MathFidelity::HiFi4, DataType::FLOAT32, out);
 }
 
 struct MixTensors {
@@ -570,9 +495,9 @@ void add_hc_mixes(Table& t) {
         t.push_back({"hc_mixes/ksplit-S" + std::to_string(S), 20, 0, [S](ttnn::MeshDevice& d) {
                          const auto m = std::make_shared<MixTensors>(d, MixOperands());
                          const std::uint32_t Kc = kStreamsW / S;
-                         const Tensor xhv = page_view(m->xh, {1, S, R, Kc}), xlv = page_view(m->xl, {1, S, R, Kc});
-                         const Tensor fhv = page_view(m->fh, {1, S, Kc, kMixes}),
-                                      flv = page_view(m->fl, {1, S, Kc, kMixes});
+                         const PageView xhv = page_view(m->xh, {1, S, R, Kc}), xlv = page_view(m->xl, {1, S, R, Kc});
+                         const PageView fhv = page_view(m->fh, {1, S, Kc, kMixes}),
+                                        flv = page_view(m->fl, {1, S, Kc, kMixes});
                          const Tensor out = zeros(d, {R, kMixes}, DataType::FLOAT32);
                          const auto run = [=] {
                              const auto part = [](const Tensor& a, const Tensor& b) {
@@ -590,7 +515,8 @@ void add_hc_mixes(Table& t) {
                                      1,
                                      true);
                              };
-                             const Tensor a = part(xhv, fhv), b = part(xhv, flv), c = part(xlv, fhv);
+                             const Tensor a = part(xhv.view, fhv.view), b = part(xhv.view, flv.view),
+                                          c = part(xlv.view, fhv.view);
                              ttnn::add(a, b, std::nullopt, std::nullopt, out);
                              ttnn::add(out, c, std::nullopt, std::nullopt, out);
                          };
@@ -656,10 +582,10 @@ void add_rms(Table& t) {
     for (const std::uint32_t S : {20U, 40U}) {
         t.push_back({"rms/ksplit-S" + std::to_string(S), 20, 0, [S, sumsq](ttnn::MeshDevice& d) {
                          const Tensor x = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
-                         const Tensor xv = page_view(x, {1, S, R, kStreamsW / S});
+                         const PageView xv = page_view(x, {1, S, R, kStreamsW / S});
                          return Case{
-                             .run = [=] { ttnn::sum(sumsq(xv), 1, true); },
-                             .check = [=] { return rel_l2(ttnn::sum(sumsq(xv), 1, true), sumsq(x)); }};
+                             .run = [=] { ttnn::sum(sumsq(xv.view), 1, true); },
+                             .check = [=] { return rel_l2(ttnn::sum(sumsq(xv.view), 1, true), sumsq(x)); }};
                      }});
     }
     // A 5120-wide row (block_norm's statistic), for reference.
@@ -669,10 +595,10 @@ void add_rms(Table& t) {
                  }});
     t.push_back({"sum5120/ksplit-S5", 20, 0, [sumsq](ttnn::MeshDevice& d) {
                      const Tensor x = rnd(d, {R, kDim}, DataType::FLOAT32);
-                     const Tensor xv = page_view(x, {1, 5, R, kDim / 5});
+                     const PageView xv = page_view(x, {1, 5, R, kDim / 5});
                      return Case{
-                         .run = [=] { ttnn::sum(sumsq(xv), 1, true); },
-                         .check = [=] { return rel_l2(ttnn::sum(sumsq(xv), 1, true), sumsq(x)); }};
+                         .run = [=] { ttnn::sum(sumsq(xv.view), 1, true); },
+                         .check = [=] { return rel_l2(ttnn::sum(sumsq(xv.view), 1, true), sumsq(x)); }};
                  }});
 }
 
@@ -836,21 +762,38 @@ void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
         return;
     }
     std::vector<double> us;
-    const auto id = trace::begin_trace_capture(&dev, ttnn::QueueId(0));
-    for (int i = 0; i < reps; ++i) {
-        c.run();
-    }
-    trace::end_trace_capture(&dev, id, ttnn::QueueId(0));
-    for (int r = 0; r < kReplays; ++r) {
-        const auto t0 = std::chrono::steady_clock::now();
-        trace::execute_trace(&dev, id, ttnn::QueueId(0), false);
-        finish(dev);
-        const auto t1 = std::chrono::steady_clock::now();
-        if (r > 0) {
-            us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / reps);
+    std::optional<ttnn::MeshTraceId> id;
+    try {
+        id = trace::begin_trace_capture(&dev, ttnn::QueueId(0));
+        for (int i = 0; i < reps; ++i) {
+            c.run();
         }
+        trace::end_trace_capture(&dev, *id, ttnn::QueueId(0));
+        for (int r = 0; r < kReplays; ++r) {
+            const auto t0 = std::chrono::steady_clock::now();
+            trace::execute_trace(&dev, *id, ttnn::QueueId(0), false);
+            finish(dev);
+            const auto t1 = std::chrono::steady_clock::now();
+            if (r > 0) {
+                us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count() / reps);
+            }
+        }
+        trace::release_trace(&dev, *id);
+    } catch (const std::exception& e) {
+        std::printf("%-34s FAILED trace: %.300s\n", b.name.c_str(), e.what());
+        std::fflush(stdout);
+        if (id) {
+            try {  // leave capture mode and free the trace if tt-metal still can; the error above is the result
+                trace::end_trace_capture(&dev, *id, ttnn::QueueId(0));
+            } catch (const std::exception&) {
+            }
+            try {
+                trace::release_trace(&dev, *id);
+            } catch (const std::exception&) {
+            }
+        }
+        return;
     }
-    trace::release_trace(&dev, id);
     std::sort(us.begin(), us.end());
     const double median = us[us.size() / 2];
     std::printf("%-34s %9.1f us/call (best %9.1f)", b.name.c_str(), median, us.front());
@@ -955,6 +898,17 @@ int main(int argc, char** argv) {
         }
     }
     const Table table = benches();
+    {
+        std::vector<std::string> names;
+        for (const Bench& b : table) {
+            names.push_back(b.name);
+        }
+        std::sort(names.begin(), names.end());
+        if (const auto dup = std::adjacent_find(names.begin(), names.end()); dup != names.end()) {
+            std::cerr << "opbench: bench name '" << *dup << "' is repeated\n";
+            return 2;
+        }
+    }
     std::vector<const Bench*> selected;
     for (const std::string& g : globs) {
         if (std::none_of(table.begin(), table.end(), [&](const Bench& b) {
@@ -973,7 +927,7 @@ int main(int argc, char** argv) {
     }
     if (list) {
         for (const Bench* b : selected) {
-            std::printf("%-34s reps %3d", b->name.c_str(), reps.value_or(b->reps));
+            std::printf("%-34s reps %3d  rows %4u", b->name.c_str(), reps.value_or(b->reps), b->rows);
             if (b->bytes > 0) {
                 std::printf("  weight %7.1f MB", b->bytes / 1e6);
             }

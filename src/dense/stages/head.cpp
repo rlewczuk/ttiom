@@ -28,9 +28,9 @@
 #include <ttnn/operations/reduction/argmax/argmax.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
+#include "dense/dram_sharded.hpp"
 #include "dense/hc.hpp"
 #include "dense/sampling.hpp"
-#include "dense/stages/compute_config.hpp"
 #include "dense/stages/hc_shared.hpp"
 #include "dense/stages/identity.hpp"
 #include "dense/stages/stage.hpp"
@@ -90,7 +90,10 @@ public:
         argmax_out_(
             added(env.buffers, "argmax_out", zeros(env, 1, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, 1))),
         chunk_row_(env.R == kHeadRows ? ttnn::Tensor() : chunk_row_table(env)),
-        host_(static_cast<std::size_t>(env.R == kHeadRows ? kHeadRows : 1) * vocab_) {}
+        host_(static_cast<std::size_t>(env.R == kHeadRows ? kHeadRows : 1) * vocab_),
+        chunks_(env.weights.top_chunks("head.weight")),
+        matmul_(
+            ds::Linear::of(env.device, "head.weight", chunks_.front(), kHeadRows, tt::tt_metal::MathFidelity::HiFi4)) {}
 
     void run(int layer) override {
         Buffers& b = env_.buffers;
@@ -113,18 +116,27 @@ public:
             ops::write_tile_rows(ttnn::untilize(b.attn_in), env_.tables.head_row(), head_x_);
         }
         top_point("final.norm", head_x_);
-        const ttnn::Tensor logits = ttnn::linear(
-            head_x_,
-            env_.weights.top("head.weight"),
-            std::nullopt,
-            false,
-            false,
-            std::nullopt,
-            ttnn::DataType::FLOAT32,
-            std::nullopt,
-            std::nullopt,
-            matmul_config(tt::tt_metal::MathFidelity::HiFi4));
-        ttnn::copy(ttnn::untilize(logits), logits_rm_);
+        {
+            // The chunks' outputs go into page views of one padded logits tensor (chunk c at tile column c · chunk,
+            // the padding last), so the vocabulary is its first pages: no slice, no concat.
+            const std::uint32_t chunk = matmul_.plan().chunk_tiles * 32;
+            const ttnn::Tensor logits = ttnn::create_device_tensor(
+                tt::tt_metal::TensorSpec(
+                    ttnn::Shape({1, 1, kHeadRows, chunk * static_cast<std::uint32_t>(chunks_.size())}),
+                    tt::tt_metal::TensorLayout(
+                        ttnn::DataType::FLOAT32,
+                        tt::tt_metal::PageConfig(ttnn::Layout::TILE),
+                        tt::tt_metal::MemoryConfig{})),
+                &env_.device);
+            std::vector<ttnn::Tensor> outs;
+            for (std::size_t c = 0; c < chunks_.size(); ++c) {
+                outs.push_back(
+                    hc::page_view(logits, ttnn::Shape({1, 1, kHeadRows, chunk}), c * matmul_.plan().chunk_tiles));
+            }
+            matmul_.run(head_x_, chunks_, outs);
+            const auto vocab = static_cast<std::uint32_t>(vocab_);
+            ttnn::copy(ttnn::untilize(hc::page_view(logits, ttnn::Shape({1, 1, kHeadRows, vocab}))), logits_rm_);
+        }
         top_point("logits", logits_rm_);
         ops::write_rows(logits_rm_, env_.R == kHeadRows ? env_.tables.head_row() : chunk_row_, head_logits_, 0);
         ttnn::argmax(head_logits_, -1, true, std::nullopt, std::nullopt, argmax_out_);
@@ -203,13 +215,15 @@ private:
     HcBuffers hc_;
     std::size_t vocab_;
     float norm_eps_;
-    ttnn::Tensor& head_in_;      // [1,1,32,5120] fp32 TILE: the final hc_pre (a chunk's: eager probes only)
-    ttnn::Tensor& head_x_;       // [1,1,32,5120] bf16 TILE: the norm
-    ttnn::Tensor& logits_rm_;    // [1,1,32,129280] fp32 ROW_MAJOR
-    ttnn::Tensor& head_logits_;  // [1,1,1,129280] fp32 ROW_MAJOR: the step's last valid row of logits_rm
-    ttnn::Tensor& argmax_out_;   // [1,1,1,1] u32 ROW_MAJOR: its argmax
-    ttnn::Tensor chunk_row_;     // [32] u32: a chunk's head row table (chunk_row_table); empty at R = 32
-    std::vector<float> host_;    // read-back rows, valid until the next run
+    ttnn::Tensor& head_in_;                 // [1,1,32,5120] fp32 TILE: the final hc_pre (a chunk's: eager probes only)
+    ttnn::Tensor& head_x_;                  // [1,1,32,5120] bf16 TILE: the norm
+    ttnn::Tensor& logits_rm_;               // [1,1,32,129280] fp32 ROW_MAJOR
+    ttnn::Tensor& head_logits_;             // [1,1,1,129280] fp32 ROW_MAJOR: the step's last valid row of logits_rm
+    ttnn::Tensor& argmax_out_;              // [1,1,1,1] u32 ROW_MAJOR: its argmax
+    ttnn::Tensor chunk_row_;                // [32] u32: a chunk's head row table (chunk_row_table); empty at R = 32
+    std::vector<float> host_;               // read-back rows, valid until the next run
+    std::span<const ttnn::Tensor> chunks_;  // head.weight in ds's chunks
+    ds::Linear matmul_;
     std::uint64_t read_step_ = 0;
     int read_first_ = 0, read_rows_ = 0;
 };

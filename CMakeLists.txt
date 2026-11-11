@@ -33,6 +33,8 @@ add_library(libttiom STATIC
         src/dense/cpu_mask.cpp
         src/dense/cpu_mask.hpp
         src/dense/device.cpp
+        src/dense/dram_sharded.cpp
+        src/dense/dram_sharded.hpp
         include/ttiom/dense/device.hpp
         include/ttiom/dense/layer_stack.hpp
         include/ttiom/dense/memory_report.hpp

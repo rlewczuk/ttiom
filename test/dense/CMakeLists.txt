@@ -366,3 +366,21 @@ ttiom_add_test(NAME dense_stack COMMAND test_dense_stack LABEL device TIMEOUT 30
 # ~3.5 s (c1 replay = eager alone 131 s, forced 103 s). A run over 450 s is captured as test:slow:dense_stack_full.
 #   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_stack_full$'
 ttiom_dense_full_test(stack TIMEOUT 600 test_stack_full.cpp stack_cases.cpp stack_cases.hpp)
+
+# DRAM-SHARDED: the weights' host planning and page remap (src/dense/dram_sharded.hpp).
+add_executable(test_dense_dram_sharded_host
+        test_dense_dram_sharded_host.cpp
+)
+
+target_include_directories(test_dense_dram_sharded_host
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_dram_sharded_host
+    PRIVATE
+        libttiom
+        ttiom_test_main
+)
+
+ttiom_add_test(NAME dense_dram_sharded_host COMMAND test_dense_dram_sharded_host LABEL host)

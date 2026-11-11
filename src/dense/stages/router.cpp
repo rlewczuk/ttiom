@@ -4,19 +4,23 @@
 // sqrt(softplus(x · gate)) in fp32, and the staging copy x ‖ scores; pick is the host top-k (routing.hpp).
 
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
+#include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
 #include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 
+#include "dense/dram_sharded.hpp"
+#include "dense/hc.hpp"
 #include "dense/routing.hpp"
-#include "dense/stages/compute_config.hpp"
 #include "dense/stages/stage.hpp"
 #include "ttiom/ops/rounding.hpp"
 
@@ -31,46 +35,58 @@ class Router : public RouterStage {
 public:
     explicit Router(StageEnv& env) :
         env_(env),
-        scores_(ttnn::zeros(
-            ttnn::Shape({1, 1, static_cast<std::uint32_t>(env.R), kRouterScores}),
-            ttnn::DataType::FLOAT32,
-            ttnn::Layout::TILE,
-            std::ref(env.device),
-            tt::tt_metal::MemoryConfig{})),
         gate_(static_cast<std::size_t>(env.args.n_layers), nullptr),
         bias_(static_cast<std::size_t>(env.args.n_layers)),
         params_{.k = env.args.n_activated_experts, .route_scale = static_cast<float>(env.args.route_scale)} {
+        const auto R = static_cast<std::uint32_t>(env.R);
         for (int L = 0; L < env.args.n_layers; ++L) {
             if (env.real.layer(L)) {
                 gate_[static_cast<std::size_t>(L)] = &env.weights.at(L, "ffn.gate.weight");
                 bias_[static_cast<std::size_t>(L)] = env.weights.at(L, "ffn.gate.bias").to_vector<float>();
+                if (!matmul_) {
+                    matmul_.emplace(ds::Linear::of(
+                        env.device,
+                        "ffn.gate.weight",
+                        *gate_[static_cast<std::size_t>(L)],
+                        R,
+                        tt::tt_metal::MathFidelity::HiFi4));
+                }
             }
         }
+        // The gate's N is padded (ds): the matmul writes [R, padded] and the scores are its first 384 columns; at
+        // R = 32 its first 12 pages, a view (the padding sits at the end of N).
+        const std::uint32_t padded = matmul_ ? matmul_->plan().chunk_tiles * 32 : kRouterScores;
+        const auto fp32_tile = [&](std::uint32_t width) {
+            return ttnn::zeros(
+                ttnn::Shape({1, 1, R, width}),
+                ttnn::DataType::FLOAT32,
+                ttnn::Layout::TILE,
+                std::ref(env.device),
+                tt::tt_metal::MemoryConfig{});
+        };
+        padded_ = fp32_tile(padded);
+        scores_ = R == 32 ? hc::page_view(padded_, ttnn::Shape({1, 1, R, kRouterScores})) : fp32_tile(kRouterScores);
     }
 
     void run(int layer) override {
         Buffers& b = env_.buffers;
         env_.point("ffn.x", layer, b.x);
         ttiom::ops::round_fp8_e4m3(b.x, b.x_fp8);
-        ttnn::linear(
-            b.x,
-            *gate_.at(static_cast<std::size_t>(layer)),
-            std::nullopt,
-            false,
-            false,
-            std::nullopt,
-            ttnn::DataType::FLOAT32,
-            std::nullopt,
-            std::nullopt,
-            matmul_config(tt::tt_metal::MathFidelity::HiFi4),
-            std::nullopt,
-            std::nullopt,
-            scores_);
+        matmul_->run(b.x, *gate_.at(static_cast<std::size_t>(layer)), padded_);
+        const auto R = static_cast<std::uint32_t>(env_.R);
+        if (R != 32) {
+            ttnn::copy(
+                ttnn::slice(
+                    padded_,
+                    ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
+                    ttsl::SmallVector<std::uint32_t>{1, 1, R, kRouterScores},
+                    ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1}),
+                scores_);
+        }
         ttnn::softplus(scores_, kSoftplusBeta, kSoftplusThreshold, std::nullopt, scores_);
         ttnn::sqrt(scores_, false, std::nullopt, scores_);
         env_.point("router.scores", layer, scores_);
 
-        const auto R = static_cast<std::uint32_t>(env_.R);
         const auto W = static_cast<std::uint32_t>(env_.args.dim);
         ttnn::experimental::slice_write(
             ttnn::untilize(ttnn::typecast(b.x, ttnn::DataType::FLOAT32)),
@@ -93,8 +109,10 @@ public:
 
 private:
     StageEnv& env_;
-    ttnn::Tensor scores_;                    // [1,1,R,384] fp32 TILE
-    std::vector<const ttnn::Tensor*> gate_;  // by layer: [5120, 384] bf16, kn; null at identity layers
+    std::optional<ds::Linear> matmul_;       // unset without a real layer
+    ttnn::Tensor padded_;                    // [1,1,R,512] fp32 TILE: the matmul's output
+    ttnn::Tensor scores_;                    // [1,1,R,384] fp32 TILE: padded_'s first 12 pages at R = 32
+    std::vector<const ttnn::Tensor*> gate_;  // by layer: [5120, 512] bf16, kn, N padded; null at identity layers
     std::vector<std::vector<float>> bias_;   // by layer: ffn.gate.bias, 384 values; empty at identity layers
     RouterParams params_;
 };

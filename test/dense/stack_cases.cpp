@@ -86,12 +86,19 @@ WeightBytes weight_bytes(ttiom::dense::LayerStack& stack, const ttiom::DevicePac
             continue;
         }
         const std::string rest = *layer < 0 ? t.name : t.name.substr(t.name.find('.', 7) + 1);
-        const auto get = [&](const std::string& name) -> const ttnn::Tensor& {
-            return *layer < 0 ? w.top(name) : w.at(*layer, name);
+        const auto get = [&](const std::string& name) {  // the head: ds's chunks
+            if (name == "head.weight") {
+                std::size_t sum = 0;
+                for (const ttnn::Tensor& c : w.top_chunks(name)) {
+                    sum += device_bytes(c);
+                }
+                return sum;
+            }
+            return device_bytes(*layer < 0 ? w.top(name) : w.at(*layer, name));
         };
         const bool split = t.name.ends_with(".hc_attn_fn") || t.name.ends_with(".hc_ffn_fn");
-        const std::size_t bytes =
-            split ? device_bytes(get(rest + ".hi")) + device_bytes(get(rest + ".lo")) : device_bytes(get(rest));
+        // alignment includes ds's padding of N (the router, the head)
+        const std::size_t bytes = split ? get(rest + ".hi") + get(rest + ".lo") : get(rest);
         out.pack += t.bytes.size;
         out.alignment += bytes - t.bytes.size;
     }

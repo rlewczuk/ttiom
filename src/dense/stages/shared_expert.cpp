@@ -5,13 +5,14 @@
 // holding the FP8 values exactly, so LoFi forms the products exactly (docs/architecture.md § 3.9).
 
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/eltwise/binary/binary_composite.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 
-#include "dense/stages/compute_config.hpp"
+#include "dense/dram_sharded.hpp"
 #include "dense/stages/stage.hpp"
 #include "ttiom/ops/rounding.hpp"
 
@@ -40,6 +41,14 @@ public:
                     .w1 = &env.weights.at(L, "ffn.shared_experts.w1.weight"),
                     .w2 = &env.weights.at(L, "ffn.shared_experts.w2.weight"),
                     .w3 = &env.weights.at(L, "ffn.shared_experts.w3.weight")};
+                if (!w1_) {
+                    const auto R = static_cast<std::uint32_t>(env.R);
+                    const auto lofi = tt::tt_metal::MathFidelity::LoFi;
+                    const LayerWeights& w = weights_[static_cast<std::size_t>(L)];
+                    w1_.emplace(ds::Linear::of(env.device, "ffn.shared_experts.w1.weight", *w.w1, R, lofi));
+                    w3_.emplace(ds::Linear::of(env.device, "ffn.shared_experts.w3.weight", *w.w3, R, lofi));
+                    w2_.emplace(ds::Linear::of(env.device, "ffn.shared_experts.w2.weight", *w.w2, R, lofi));
+                }
             }
         }
     }
@@ -47,11 +56,11 @@ public:
     void run(int layer) override {
         const LayerWeights& w = weights_.at(static_cast<std::size_t>(layer));
         const ttnn::Tensor& x = env_.buffers.x_fp8;
-        matmul(x, *w.w1, gate_);
-        matmul(x, *w.w3, up_);
+        w1_->run(x, *w.w1, gate_);
+        w3_->run(x, *w.w3, up_);
         const ttnn::Tensor h = ttnn::clamped_silu_glu(gate_, up_, limit_);
         ttiom::ops::round_fp8_e4m3(h, h);
-        matmul(h, *w.w2, shared_out_);
+        w2_->run(h, *w.w2, shared_out_);
         env_.point("shared.out", layer, shared_out_);
     }
 
@@ -65,29 +74,12 @@ private:
             tt::tt_metal::MemoryConfig{});
     }
 
-    // FP8 dense class: LoFi, fp32 accumulation, bf16 out.
-    static void matmul(const ttnn::Tensor& a, const ttnn::Tensor& b, ttnn::Tensor& out) {
-        ttnn::linear(
-            a,
-            b,
-            std::nullopt,
-            false,
-            false,
-            std::nullopt,
-            ttnn::DataType::BFLOAT16,
-            std::nullopt,
-            std::nullopt,
-            matmul_config(tt::tt_metal::MathFidelity::LoFi),
-            std::nullopt,
-            std::nullopt,
-            out);
-    }
-
     StageEnv& env_;
     ttnn::Tensor& shared_out_;  // [1,1,R,5120] bf16 TILE
     ttnn::Tensor gate_, up_;    // [1,1,R,2304] bf16 TILE
     float limit_;
-    std::vector<LayerWeights> weights_;  // by layer; null at identity layers
+    std::vector<LayerWeights> weights_;       // by layer; null at identity layers
+    std::optional<ds::Linear> w1_, w3_, w2_;  // FP8 dense class: LoFi, bf16 out; unset without a real layer
 };
 
 }  // namespace

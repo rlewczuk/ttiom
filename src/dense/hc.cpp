@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 #include <tt-metalium/allocator.hpp>
@@ -108,7 +109,7 @@ std::pair<ttnn::Tensor, ttnn::Tensor> halves_view(const ttnn::Tensor& fp32) {
     return {view(0), view(((pages + banks - 1) / banks) * page)};
 }
 
-ttnn::Tensor page_view(const ttnn::Tensor& t, const ttnn::Shape& shape) {
+ttnn::Tensor page_view(const ttnn::Tensor& t, const ttnn::Shape& shape, std::uint64_t first_page) {
     if (t.layout() != ttnn::Layout::TILE || t.memory_config() != tt::tt_metal::MemoryConfig{} || shape.rank() != 4) {
         throw std::invalid_argument("page_view: not a TILE DRAM-interleaved tensor, or not a 4-D shape");
     }
@@ -116,14 +117,21 @@ ttnn::Tensor page_view(const ttnn::Tensor& t, const ttnn::Shape& shape) {
         shape,
         tt::tt_metal::TensorLayout(
             t.dtype(), tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
-    if (spec.compute_page_size_bytes() != t.tensor_spec().compute_page_size_bytes() ||
-        spec.compute_packed_buffer_size_bytes() != t.tensor_spec().compute_packed_buffer_size_bytes()) {
-        throw std::invalid_argument("page_view: the shape's page size or packed size differs");
-    }
     const auto& buffer = t.device_storage().get_mesh_buffer();
-    const tt::tt_metal::distributed::ReplicatedBufferConfig global{.size = spec.compute_packed_buffer_size_bytes()};
+    const std::uint64_t page = t.tensor_spec().compute_page_size_bytes();
+    const std::uint64_t pages = t.tensor_spec().compute_packed_buffer_size_bytes() / page;
+    const std::uint64_t n = spec.compute_packed_buffer_size_bytes() / page;
+    const std::uint64_t banks = buffer.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+    if (spec.compute_page_size_bytes() != page || first_page % banks != 0 || first_page + n > pages) {
+        throw std::invalid_argument(
+            "page_view: the shape's page size differs, or its pages [" + std::to_string(first_page) + ", " +
+            std::to_string(first_page + n) + ") are not within the " + std::to_string(pages) +
+            " pages from a bank-aligned start");
+    }
+    // An interleaved buffer's page i lies at (i / banks) · page in bank i mod banks.
+    const tt::tt_metal::distributed::ReplicatedBufferConfig global{.size = n * page};
     auto view = tt::tt_metal::distributed::MeshBuffer::create(
-        global, buffer.device_local_config(), buffer.device(), buffer.address());
+        global, buffer.device_local_config(), buffer.device(), buffer.address() + ((first_page / banks) * page));
     return ttnn::Tensor(tt::tt_metal::MeshTensor::from_buffer(std::move(*view), spec));
 }
 

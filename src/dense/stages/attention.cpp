@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -23,6 +24,7 @@
 #include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/transformer/concatenate_heads/concatenate_heads.hpp>
 
+#include "dense/dram_sharded.hpp"
 #include "dense/eager_mode.hpp"
 #include "dense/stages/attention/common.hpp"
 #include "dense/stages/attention/compressor.hpp"
@@ -80,7 +82,6 @@ public:
         compressed_(attn::rope_tables(env, attn::RopeKind::Compressed)),
         trans_(attn::trans_mat(env, false)),
         trans_inv_(attn::trans_mat(env, true)),
-        lofi_(attn::compute_config(MathFidelity::LoFi)),
         eps_(static_cast<float>(env.args.norm_eps)),
         compressor_(env),
         indexer_(env) {
@@ -123,7 +124,22 @@ public:
             sinks_.emplace(L, attn::scaled_sink(env.device, sink));
             const ttnn::Tensor& wo_a = env.weights.at(L, "attn.wo_a.weight");  // [8, 4096, 1024]
             const auto& s = wo_a.logical_shape();
-            wo_a_.emplace(L, ttnn::reshape(wo_a, ttnn::Shape({1, s[0], s[1], s[2]})));
+            const ttnn::Tensor& view =
+                wo_a_.emplace(L, ttnn::reshape(wo_a, ttnn::Shape({1, s[0], s[1], s[2]}))).first->second;
+            if (view.buffer()->address() != wo_a.buffer()->address()) {
+                throw std::logic_error("attention: wo_a's [1, G, K, N] reshape is not a view");
+            }
+            if (!wq_a_) {  // every layer's weights have these shapes
+                const auto R = static_cast<std::uint32_t>(env.R);
+                const auto ds = [&](const char* name) {
+                    return ds::Linear::of(env.device, name, env.weights.at(L, name), R, MathFidelity::LoFi);
+                };
+                wq_a_.emplace(ds("attn.wq_a.weight"));
+                wkv_.emplace(ds("attn.wkv.weight"));
+                wq_b_.emplace(ds("attn.wq_b.weight"));
+                wo_b_.emplace(ds("attn.wo_b.weight"));
+                wo_a_ds_.emplace(ds::BatchedLinear::of(env.device, "attn.wo_a.weight", view, R, MathFidelity::LoFi));
+            }
         }
     }
 
@@ -143,11 +159,11 @@ public:
         attn::gather_cos_sin(info.compress_ratio == 0 ? window_ : compressed_, env_.tables.positions(), cos, sin);
 
         // q: wq_a, q_norm, FP8, wq_b, heads, RoPE; to ROW_MAJOR for sparse_sdpa.
-        linear(x8, w.at(L, "attn.wq_a.weight"), qa_);
+        wq_a_->run(x8, w.at(L, "attn.wq_a.weight"), qa_);
         norm(qa_, qa32_, w.at(L, "attn.q_norm.weight"));  // qa_ is attn.qr from here
         env_.point("attn.qr", L, qa_);
         ops::round_fp8_e4m3(qa_, qr8);
-        linear(qr8, w.at(L, "attn.wq_b.weight"), q_flat_);
+        wq_b_->run(qr8, w.at(L, "attn.wq_b.weight"), q_flat_);
         ttnn::Tensor q_rm;
         {
             split_heads(q_flat_, kHeads, q_heads_);
@@ -160,7 +176,7 @@ public:
         }
 
         // kv: wkv, kv_norm, RoPE, into the ring (no FP8 rounding: ARCH § 3.9).
-        linear(x8, w.at(L, "attn.wkv.weight"), kv_a_);
+        wkv_->run(x8, w.at(L, "attn.wkv.weight"), kv_a_);
         {
             norm(kv_a_, kv32_, w.at(L, "attn.kv_norm.weight"));
             ttnn::Tensor kv = attn::rope(kv_a_, cos, sin, trans_, kv_rope_);
@@ -200,46 +216,16 @@ public:
             const ttnn::Tensor groups = concat_heads(ttnn::reshape(
                 o, ttnn::Shape({static_cast<std::uint32_t>(G), static_cast<std::uint32_t>(kHeads / G), R, kHeadDim})));
             o.deallocate();
-            ttnn::matmul(
-                groups,
-                wo_a_.at(L),
-                false,
-                false,
-                std::nullopt,
-                std::nullopt,
-                std::nullopt,
-                std::nullopt,
-                lofi_,
-                std::nullopt,
-                std::nullopt,
-                oa_heads_);
+            wo_a_ds_->run(groups, wo_a_.at(L), oa_heads_);
             o_a = concat_heads(oa_heads_);
         }
         env_.point("attn.o_a", L, o_a);
         ops::round_fp8_e4m3(o_a, o_a);
-        linear(o_a, w.at(L, "attn.wo_b.weight"), b.attn_out);
+        wo_b_->run(o_a, w.at(L, "attn.wo_b.weight"), b.attn_out);
         env_.point("attn.out", L, b.attn_out);
     }
 
 private:
-    // An FP8-class matmul (ARCH § 3.9): LoFi on FP8-rounded input, into a preallocated output.
-    void linear(const ttnn::Tensor& x, const ttnn::Tensor& weight, ttnn::Tensor& out) const {
-        ttnn::linear(
-            x,
-            weight,
-            std::nullopt,
-            false,
-            false,
-            std::nullopt,
-            std::nullopt,
-            std::nullopt,
-            std::nullopt,
-            lofi_,
-            std::nullopt,
-            std::nullopt,
-            out);
-    }
-
     // RMSNorm (model.py 284-293) in place on a bf16 matmul output, as torch computes it: an fp32 copy, mean(x²) and
     // x · rsqrt(· + eps) · weight in fp32 on the SFPU, one bf16 rounding (HC's block_norm). ttnn::rms_norm, even on
     // fp32 input, missed an fp32 host norm of its own input by 2.2e-3 rel. L2 at q_norm (research/attn-bounds.md).
@@ -251,7 +237,6 @@ private:
     StageEnv& env_;
     attn::RopeTables window_, compressed_;
     ttnn::Tensor trans_, trans_inv_;
-    ttnn::ComputeKernelConfig lofi_;
     float eps_;
     attn::Compressor compressor_;
     attn::Indexer indexer_;
@@ -260,6 +245,10 @@ private:
     std::vector<PointMap> topk_maps_;    // by layer
     std::map<int, ttnn::Tensor> sinks_;  // real layers: attn_sink / scale, [1,1,1,64] bf16 ROW_MAJOR
     std::map<int, ttnn::Tensor> wo_a_;   // real layers: wo_a viewed as [1,8,4096,1024]
+    // The FP8-class matmuls (ARCH § 3.9: LoFi on FP8-rounded input) on the DRAM-sharded weights; unset without a
+    // real layer. wo_a_ runs interleaved where its groups do not divide over the banks.
+    std::optional<ds::Linear> wq_a_, wkv_, wq_b_, wo_b_;
+    std::optional<ds::BatchedLinear> wo_a_ds_;
 };
 
 }  // namespace

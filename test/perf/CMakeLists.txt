@@ -62,7 +62,8 @@ target_compile_definitions(opbench
         TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
 )
 
-# The whole table (75 benches): 21 s (2026-11-11, load 0.2-1.5, io full avg60 0.0). opbench writes no file of its own.
+# The whole table (75 benches): 21 s (2026-11-11, load 0.2-1.5, io full avg60 0.0); DRAM-SHARDED's 71 (the weight
+# families, prefill at 2,048 rows included): 12 s. opbench writes no file of its own.
 # That run was cold (the first compile of its ops' kernels): 170 MiB into tt-metal's kernel cache, 228 MiB of the
 # compilers' temporaries under TMPDIR (removed at once), 0.6 MiB of tt-metal logs; a warm run writes the logs only.
 #   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V

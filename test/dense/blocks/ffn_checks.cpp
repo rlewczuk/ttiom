@@ -341,11 +341,17 @@ void check_golden(Blocks& b, const Golden& g, int layer, std::span<const Schedul
     const ttiom::dense::Weights& w = testing::weights(b.stack);
     std::vector<float> gate;
     {
-        const auto bf = w.at(layer, "ffn.gate.weight").to_vector<bfloat16>();
-        REQUIRE(bf.size() == std::size_t{kDim} * kExperts);
-        gate.reserve(bf.size());
-        for (const bfloat16 v : bf) {
-            gate.push_back(static_cast<float>(v));
+        // Its N is padded to 512 with zero columns at the end (ds): the first 384 of each row.
+        const ttnn::Tensor& t = w.at(layer, "ffn.gate.weight");
+        const std::size_t padded = t.logical_shape()[-1];
+        const auto bf = t.to_vector<bfloat16>();
+        REQUIRE(padded >= std::size_t{kExperts});
+        REQUIRE(bf.size() == std::size_t{kDim} * padded);
+        gate.reserve(std::size_t{kDim} * kExperts);
+        for (std::size_t k = 0; k < std::size_t{kDim}; ++k) {
+            for (std::size_t e = 0; e < std::size_t{kExperts}; ++e) {
+                gate.push_back(static_cast<float>(bf[(k * padded) + e]));
+            }
         }
     }
     Inputs in{

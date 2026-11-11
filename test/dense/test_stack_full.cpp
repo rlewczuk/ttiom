@@ -13,8 +13,10 @@
 #include <functional>
 #include <iostream>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -28,6 +30,7 @@
 #include <ttnn/operations/trace.hpp>
 
 #include "block_checks.hpp"
+#include "dense/dram_sharded.hpp"
 #include "dense/stages/compute_config.hpp"
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
@@ -147,7 +150,6 @@ TEST_SUITE("stack") {
         const ttiom::dense::Weights& w = testing::weights(c->stack);
         const std::size_t banks = device.allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
         const auto lofi = ttiom::dense::matmul_config(tt::tt_metal::MathFidelity::LoFi);
-        const auto hifi4 = ttiom::dense::matmul_config(tt::tt_metal::MathFidelity::HiFi4);
         const auto zeros = [&](const ttnn::Shape& shape, ttnn::DataType dtype) {
             return ttnn::zeros(shape, dtype, ttnn::Layout::TILE, std::ref(device), tt::tt_metal::MemoryConfig{});
         };
@@ -200,6 +202,21 @@ TEST_SUITE("stack") {
                     out);
             });
         };
+        // A weight of ds's table, the stage's ds::Linear (the head: its chunks, x resharded once).
+        const auto sharded = [&](const std::string& what,
+                                 const char* name,
+                                 std::span<const ttnn::Tensor> weights,
+                                 tt::tt_metal::MathFidelity fidelity) {
+            const ttiom::dense::ds::Linear lin =
+                ttiom::dense::ds::Linear::of(device, name, weights.front(), 32, fidelity);
+            const auto& s = weights.front().logical_shape();
+            const ttnn::Tensor x = zeros(ttnn::Shape({1, 1, 32, s[-2]}), ttnn::DataType::BFLOAT16);
+            std::vector<ttnn::Tensor> outs;
+            for (std::size_t c = 0; c < weights.size(); ++c) {
+                outs.push_back(zeros(ttnn::Shape({1, 1, 32, s[-1]}), ttiom::dense::ds::entry(name)->out));
+            }
+            measure(what, weights.front(), [&] { lin.run(x, weights, outs); });
+        };
         const auto has = [&](int L, const char* name) {
             try {
                 (void)w.at(L, name);
@@ -211,7 +228,7 @@ TEST_SUITE("stack") {
         for (const int L : {2, 3}) {
             const std::string l = std::format("L{} ", L);
             for (const char* name : {"attn.wq_a.weight", "attn.wq_b.weight", "attn.wkv.weight", "attn.wo_b.weight"}) {
-                linear(l + name, w.at(L, name), lofi, std::nullopt);
+                sharded(l + name, name, std::span(&w.at(L, name), 1), tt::tt_metal::MathFidelity::LoFi);
             }
             {  // grouped wo_a: [1,8,32,4096] x [1,8,4096,1024]
                 const ttnn::Tensor& wo_a = w.at(L, "attn.wo_a.weight");
@@ -219,31 +236,23 @@ TEST_SUITE("stack") {
                 const ttnn::Tensor view = ttnn::reshape(wo_a, ttnn::Shape({1, s[0], s[1], s[2]}));
                 const ttnn::Tensor x = zeros(ttnn::Shape({1, s[0], 32, s[1]}), ttnn::DataType::BFLOAT16);
                 ttnn::Tensor out = zeros(ttnn::Shape({1, s[0], 32, s[2]}), ttnn::DataType::BFLOAT16);
-                measure(l + "attn.wo_a.weight (grouped)", wo_a, [&] {
-                    ttnn::matmul(
-                        x,
-                        view,
-                        false,
-                        false,
-                        std::nullopt,
-                        std::nullopt,
-                        std::nullopt,
-                        std::nullopt,
-                        lofi,
-                        std::nullopt,
-                        std::nullopt,
-                        out);
-                });
+                const ttiom::dense::ds::BatchedLinear lin = ttiom::dense::ds::BatchedLinear::of(
+                    device, "attn.wo_a.weight", view, 32, tt::tt_metal::MathFidelity::LoFi);
+                measure(l + "attn.wo_a.weight (grouped)", wo_a, [&] { lin.run(x, view, out); });
             }
             if (has(L, "attn.indexer.wq_b.weight")) {
                 linear(l + "attn.indexer.wq_b.weight", w.at(L, "attn.indexer.wq_b.weight"), lofi, std::nullopt);
             }
-            linear(l + "ffn.gate.weight", w.at(L, "ffn.gate.weight"), hifi4, ttnn::DataType::FLOAT32);
             for (const char* name :
-                 {"ffn.shared_experts.w1.weight", "ffn.shared_experts.w3.weight", "ffn.shared_experts.w2.weight"}) {
-                linear(l + name, w.at(L, name), lofi, ttnn::DataType::BFLOAT16);
+                 {"ffn.gate.weight",
+                  "ffn.shared_experts.w1.weight",
+                  "ffn.shared_experts.w3.weight",
+                  "ffn.shared_experts.w2.weight"}) {
+                const auto fidelity = std::string_view(name) == "ffn.gate.weight" ? tt::tt_metal::MathFidelity::HiFi4
+                                                                                  : tt::tt_metal::MathFidelity::LoFi;
+                sharded(l + name, name, std::span(&w.at(L, name), 1), fidelity);
             }
         }
-        linear("head.weight", w.top("head.weight"), hifi4, ttnn::DataType::FLOAT32);
+        sharded("head.weight (chunks)", "head.weight", w.top_chunks("head.weight"), tt::tt_metal::MathFidelity::HiFi4);
     }
 }

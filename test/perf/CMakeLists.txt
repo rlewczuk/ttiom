@@ -39,3 +39,32 @@ ttiom_add_test(NAME segment_profile COMMAND test_segment_profile --tracy LABEL m
 set_property(TEST segment_profile APPEND PROPERTY ENVIRONMENT_MODIFICATION
              TRACY_PORT=set:8786 TRACY_SYMBOL_OFFLINE_RESOLVE=set:1)
 set_tests_properties(segment_profile PROPERTIES FAIL_REGULAR_EXPRESSION "markers were dropped")
+
+# opbench (docs/PERF.md § Op microbenchmarks): one op's configurations at the decode shapes, timed as trace replays;
+# a tool run by hand, opt-in. It reads no model files; label model and both locks keep it out of every default run
+# and alone on the machine.
+add_executable(opbench
+        opbench.cpp
+)
+
+target_include_directories(opbench
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(opbench
+    PRIVATE
+        libttiom
+)
+
+target_compile_definitions(opbench
+    PRIVATE
+        TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
+)
+
+# The whole table (75 benches): 21 s (2026-11-11, load 0.2-1.5, io full avg60 0.0). opbench writes no file of its own.
+# That run was cold (the first compile of its ops' kernels): 170 MiB into tt-metal's kernel cache, 228 MiB of the
+# compilers' temporaries under TMPDIR (removed at once), 0.6 MiB of tt-metal logs; a warm run writes the logs only.
+#   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V
+#   TTIOM_OPBENCH_ARGS='w1/*' scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V
+ttiom_add_test(NAME opbench COMMAND opbench LABEL model TIMEOUT 1350 LOCKS device ram)

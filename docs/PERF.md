@@ -220,3 +220,62 @@ Every program of a measured phase is attributed exactly: its trace id names the 
 - The largest ops: H's head matmul 3.36 ms (56 % of H) and its argmax 1.49 ms; the indexer score 1.0 ms in each ratio-1 index source and 0.51 ms in each ratio-2 one; the Engram matmul 0.77 ms in A_1 and A_14; the Shared Expert's two 94 µs matmuls (66 % of B_L).
 - `--segments all`, profiled (2026-11-10, ttiom `b59b597`, load 0.8–2.8, io full avg60 0.0, `20261110-162708`): **242 s, 500 MB** written by the runner (`run.tracy` 438 MB; the summarizer adds 42 MB), so it fits one job and the 4 GiB budget; 261,562 programs, every one attributed, all 81 within max(10 %, 50 µs) of their walls (host overhead median 34.0 µs, 30.9–58.5). Best replay walls, profiled: A_L median 5.28 ms (4.59–8.38; Σ device + Σ gap over the 40: 228.0 ms), B_L 0.317 ms (0.316–0.318; Σ 11.4 ms), H 6.03 ms. The whole step from the replays, all measured: 245.4 ms, against 248.3 ms of device + gaps in step mode and a step wall of 250.2 ms.
 - The recorded Debug-package figures are medians over all 40 layers (`002-ENGINE/PERF/research/perf-baseline-facts.md`); the A_L of this selection range from 4.46 to 7.96 ms with the profiler off.
+
+## Op microbenchmarks (`opbench`)
+
+`opbench` (`test/perf/opbench.cpp`) times alternative configurations of one TTNN or ttiom op at the decode segments' shapes (R = 32), without the device profiler and without a model: a before/after of one op in under a minute, where `segment_profile` needs a whole profiled run.
+
+- **How it times.** Each bench builds its tensors (random inputs; weights and outputs zeros: a matmul's time does not depend on the values), runs the call eagerly twice (compile, validate), captures `reps` calls in one trace and replays it 6 times, timing each replay on the host clock around `execute_trace` + `Finish`. The first replay is dropped; the median and the best of the other 5, ÷ reps, are the time per call. So a call's time includes the in-trace dispatch gap before it, as an op's share of a segment does; the one fixed overhead per replay (≈ 33 µs, § Decode segments' `host_us`) is spread over the reps. The device is opened as the engine opens it (`dense::open_device(DeviceConfig{})`: its L1 layout, 160 MiB trace region, 2 CQs).
+- **Build and run.** `cmake --build build --target opbench`, then on a quiet machine, `set -a; . .cswd/machine.env; set +a` and:
+
+```sh
+build/test/perf/opbench --list                  # every bench: name, reps, weight bytes; never opens the device
+build/test/perf/opbench --list 'hc_mixes/*'     # a selection
+scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V                 # all (≈ 21 s)
+TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V
+```
+
+  The ctest entry (`model` label, both locks, opt-in) passes `TTIOM_OPBENCH_ARGS` (split on spaces). Arguments: `fnmatch` globs on the names (none: all; one that matches nothing exits 2), `--list`, `--reps N` (every selected bench's reps), `--help`.
+- **Names** are `<family>/<variant>`. `today` is the engine's call as it is (the stage's `ttnn::linear` arguments, with the source line in a comment; `hc/*` call `dense::hc::pre`, `post`, `rms_scale` and `mixes` themselves, so they follow the code). Weight matmuls (`wq_a`, `wkv`, `router`, `w1`, `w2`, `wq_b`, `wo_b`, `wo_a_group`): `ds-w1`, `ds-w2` are DRAM-sharded (`MatmulMultiCoreReuseMultiCastDRAMShardedProgramConfig`, the weight width-sharded over the 8 banks, N padded to a multiple of 8 × readers tiles, 1 or 2 readers per bank), with x resharded to 8 L1 cores per call and the output left in L1; `-reshard` also copies the output back to an interleaved DRAM tensor, as a stage would need it.
+- **Reading the lines.** `<name>  <median> us/call (best <best>)  <GB/s>`; GB/s is the model weight's bytes (unpadded) over the median, so a padded DRAM-sharded weight (the router's N 384 → 512) shows less than it reads, and `-reshard` lines count only the weight. `FAILED eager: <reason>`: the op rejected the config (usually its L1 circular buffers do not fit, `dataflow_buffer.cpp`); the run goes on. `check rel L2 vs today: <x>`: a variant computing the same thing as today's, on the same inputs: ≈ 1e-7 is fp32 summation-order noise, ≈ 1 a wrong view or layout. The `start`/`end` lines give the load and io pressure: a run with load ≥ 16 or io ≥ 5 is not a valid record.
+- **Relation to `segment_profile`.** opbench's time of an op ≈ its `device_us` + `gap_us` in the profile: today's `wo_a` 449.8 µs against 447.6 + 0.5, `round_fp8` [64,32,512] 205.9 against 202.5 + 0.6, argmax 1492.7 against 1486 + 0.5 (within ≈ 2 %). Compare a family's `today` with the profile's row first: if they differ, the bench does not reproduce the stage (shape, dtype, memory), and its variants mean nothing for it.
+- **Adding a bench.** One entry `{name, reps, weight bytes, make}`, where `make(MeshDevice&)` builds the tensors and returns a `Case{run, check}` (`check` optional: the variant's relative L2 against today's). A family is one `add_<family>(Table&)` function and one line in `benches()`. Let `today` call the engine's own code where it is reachable. `page_view` gives a TILE buffer another logical shape over the same pages (e.g. [1,1,32,20480] as [1,20,32,1024]), as `hc::halves_view` does.
+
+### Recorded run
+
+2026-11-11, ttiom `24dbba1ec7`, tt-metal `0.81.0~dev20261013+1139.9d0df20ca0` RelWithDebInfo, all 75 benches in 21 s, load 0.22 → 1.45, io full avg60 0.04 → 0.02. µs per call (median); in brackets DEVICE-PROFILE's prototype runs (2026-11-10, ttiom `0a3ce705c4`, a 512 MiB trace region; `002-ENGINE/PERF/DEVICE-PROFILE` findings § Method).
+
+| family (K × N) | today | ds-w1 | ds-w1-reshard | ds-w2 | ds-w2-reshard |
+|---|---|---|---|---|---|
+| `wq_a` 5120 × 1280 | 77.6 (77.5) | 31.7 (31.7) | 32.8 (32.9) | 38.2 (38.3) | 39.5 (39.6) |
+| `wkv` 5120 × 512 | 71.1 (71.0) | 29.7 (29.8) | 30.8 (30.8) | 22.4 (22.3) | 23.5 (23.5) |
+| `router` 5120 × 384, fp32 out, HiFi4 | 71.4 (71.3) | 30.3 (30.3) | 31.5 (31.6) | 23.0 (22.9) | 24.2 (24.2) |
+| `w1` (= `w3`) 5120 × 2304 | **95.9 (96.1)** | 53.0 (52.9) | **54.4 (54.4)** | 58.8 (58.8) | 60.2 (60.4) |
+| `w2` 2304 × 5120 | 61.2 (61.2) | 84.3 (84.1) | 86.4 (86.2) | 53.0 (53.1) | 55.1 (55.4) |
+| `wq_b` 1280 × 32768 | 222.7 (222.7) | FAILED (FAILED) | FAILED (FAILED) | 186.0 (191.5) | 194.0 (198.8) |
+| `wo_b` 8192 × 5120 | 205.6 (206.9) | 174.1 (175.4) | 176.3 (177.4) | 175.4 (176.4) | 177.4 (178.8) |
+| `wo_a_group` 4096 × 1024 | 59.0 (59.1) | 29.1 (29.1) | 30.4 (30.4) | 24.7 (24.7) | 25.9 (26.0) |
+
+| bench | µs | prototype | bench | µs | prototype |
+|---|---|---|---|---|---|
+| `wo_a/today` | 449.8 | 451.4 | `hc_column/today` | 17.5 | 17.7 |
+| `wo_a/batched-ds-bw4-reshard` | 165.1 | 165.1 | `hc_column/spread` | 2.2 | 2.2 |
+| `wo_a/eight-separate` | 463.1 | 465.5 | `hc_column/multiply` | 16.1 | 16.2 |
+| `head/today` | 3376.4 | 3369.9 | `hc_column/addcmul` | 17.3 | 17.5 |
+| `head/ds-8chunks-w2-reshard` | 2991.2 | 2992.2 | `hc/pre` | 131.5 | — |
+| `head/ds-10chunks-w2-reshard` | 3052.2 | 3061.9 | `hc/post` | 658.9 | — |
+| `hc_mixes/today-3mm-2add` | 462.5 | 461.6 | `hc/rms_scale` | 174.7 | — |
+| `hc_mixes/one-matmul` | 153.2 | 155.5 | `hc/mixes` | 716.8 | — |
+| `hc_mixes/ksplit-S10` (rel L2 3.6e-7) | 540.1 | 539.6 | `head_tail/untilize-copy` | 215.5 | 215.0 |
+| `hc_mixes/ksplit-S20` (3.5e-7) | 566.9 | 567.1 | `head_tail/untilize` | 101.8 | 101.9 |
+| `hc_mixes/ksplit-S40` (3.6e-7) | 620.4 | 620.2 | `argmax/today-32rows` | 1492.7 | 1492.6 |
+| `hc_mixes/stacked` (5.3e-7) | 434.9 | 454.7 | `argmax/one-row` | 49.7 | 45.8 |
+| `hc_mixes/stacked-matmul` | 428.3 | 446.6 | `argmax/slice-row0` | 66.8 | 66.6 |
+| `rms/today` | 164.7 | 164.4 | `round_fp8/al-today` [1,64,32,512] | 205.9 | 205.6 |
+| `rms/ksplit-S20` (1.0e-7) | 56.1 | 56.1 | `round_fp8/al-typecast-bound` | 20.8 | 20.7 |
+| `rms/ksplit-S40` (1.0e-7) | 55.4 | 55.4 | `round_fp8/x-today` [32,5120] | 51.6 | 51.5 |
+| `sum5120/today` | 45.0 | 45.0 | `round_fp8/x-typecast-bound` | 7.9 | 7.9 |
+| `sum5120/ksplit-S5` (6.3e-8) | 35.4 | 35.4 | | | |
+
+- Every bench is within 3 % of the prototype but two kinds, which differ from it in their inputs: `hc_mixes/stacked*` are 4 % faster (the prototype stacked 32-wide halves; these stack the engine's 24 mixes, each half in its own 32 columns), and `argmax/one-row` is 8 % slower (random input here, zeros in the prototype: the likely cause, not isolated).
+- Not in the table, measured by the prototype and left out as rejected or superseded: the HC K-split by `ttnn::reshape` (not a page view of the same pages: rel L2 1.4); `wo_a` with `MatmulMultiCoreReuseProgramConfig` (`N == per_core_N` fatal for every per_core_N/in0_block_w tried); the batched DRAM-sharded `wo_a` with in0_block_w 8 or 16 and the head's chunks with 1 reader per bank (L1 circular buffers do not fit); the head unchunked DRAM-sharded (its output does not fit L1: `bank_manager.cpp`) or on 40/80 in0 cores (circular buffers); argmax with the secondary data-movement core (not supported with the split); argmax of 8 rows 386 µs (linear in rows) and a TILE max-reduce without index 732.6 µs.

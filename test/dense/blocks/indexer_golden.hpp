@@ -288,7 +288,7 @@ inline void check_synthetic_candidates(ttnn::MeshDevice& device, std::uint32_t r
         std::vector<std::uint32_t>{kFirst + rows - 1},
         spec({1, 1}, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR),
         &device);
-    const attn::CandidateConsts consts = attn::candidate_consts(device, rows, T);
+    const attn::CandidateConsts consts = attn::candidate_consts(device, rows, T, attn::column_iota(device, T));
     const ttnn::Tensor blocks = attn::candidate_blocks(consts, scores, pins);
     const ttnn::Tensor top = attn::top512(attn::mask_candidates(consts, scores, blocks), valid_len);
     const std::vector<std::uint32_t> got_blocks = blocks.to_vector<std::uint32_t>();

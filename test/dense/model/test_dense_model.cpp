@@ -280,7 +280,7 @@ TEST_SUITE("dense_128k") {
         std::clog << std::format("dense_128k kv: {} B, § 4.2 508,583,936 B + alignment {} B\n", report.kv, kv_align);
         CHECK(report.kv <= 508'583'936 + kv_align);  // § 4.2 "KV cache" + each KV tensor's alignment (Decision 13)
         // § 4.2: activations of both shapes, the RoPE tables and the index keys' TILE copies.
-        CHECK(report.activations <= std::size_t{1'672'596'480} + 45'394'944 + 67'182'592 + 69'838'848);
+        CHECK(report.activations <= std::size_t{1'672'596'480} + 45'394'944 + 67'182'592 + 61'446'144);
         CHECK(report.trace_region == ttiom::dense::DeviceConfig{}.trace_region_bytes);
 
         const auto finite = [](std::span<const float> v) {

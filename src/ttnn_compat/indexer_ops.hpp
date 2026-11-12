@@ -32,8 +32,11 @@ struct IndexerScoreProgramConfig {
 namespace ttnn::experimental {
 
 // score[0, 0, s, t] = sum_h relu(q[0,h,s,:] . k[0,0,t,:]) * weights[0,0,s,h]; q [1,H,Sq,D], k [1,1,T,D] TILE,
-// weights [1,1,Sq,H] bf16 TILE -> [1,1,Sq,T] bf16 ROW_MAJOR, columns >= kv_len unwritten, the op's causal mask
-// (t visible to s iff t < (chunk_start_idx + s + 1) / ratio) at -inf.
+// weights [1,1,Sq,H] bf16 TILE -> [1,1,Sq,T] bf16 ROW_MAJOR, the op's causal mask (t visible to s iff
+// t < (chunk_start_idx + s + 1) / ratio) at -inf. kv_len_tensor (1 u32, ROW_MAJOR, DRAM; excludes kv_len) is read on
+// the device at each dispatch, so a trace replays it: only the prefix min(ceil32(value), T) is scored, with work
+// proportional to it, and the columns past it stay unwritten (as past kv_len). row_kv_len_tensor (Sq u32; needs
+// kv_len_tensor): -inf at t >= row_kv_len[s] within that prefix.
 Tensor indexer_score_dsa(
     const Tensor& q,
     const Tensor& k,
@@ -47,7 +50,9 @@ Tensor indexer_score_dsa(
     const std::optional<std::vector<uint32_t>>& seq_shard_axes = std::nullopt,
     std::optional<uint32_t> block_cyclic_sp_axis = std::nullopt,
     std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
-    bool block_cyclic_cache_tp_sharded = false);
+    bool block_cyclic_cache_tp_sharded = false,
+    const std::optional<Tensor>& kv_len_tensor = std::nullopt,
+    const std::optional<Tensor>& row_kv_len_tensor = std::nullopt);
 
 // The k largest of each row of a bf16 ROW_MAJOR input: [.., k] u32 ROW_MAJOR indices, score descending, -inf lanes
 // 0xFFFFFFFF; with valid_length_tensor (one u32, all rows) the columns from it on are not read.

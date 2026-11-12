@@ -18,8 +18,6 @@
 #include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
-#include <ttnn/operations/eltwise/ternary/ternary.hpp>
-#include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 
 #include "dense/hc.hpp"
@@ -91,6 +89,15 @@ ttnn::Tensor rows_of(const ttnn::Tensor& t, std::uint32_t first, std::uint32_t c
         kStep);
 }
 
+// Rows first .. first+count of a [R] step table.
+ttnn::Tensor table_rows(const ttnn::Tensor& table, std::uint32_t first, std::uint32_t count) {
+    return ttnn::slice(
+        table,
+        ttsl::SmallVector<std::uint32_t>{first},
+        ttsl::SmallVector<std::uint32_t>{first + count},
+        ttsl::SmallVector<std::uint32_t>{1});
+}
+
 }  // namespace
 
 Indexer::Indexer(StageEnv& env) :
@@ -116,15 +123,11 @@ Indexer::Indexer(StageEnv& env) :
         if (info.owns_kv && info.compress_ratio != 0) {
             const std::uint32_t T = key_rows(t, L) + kKeyPad;
             shared(env, tile_name(L), [&] { return zeros(d, 1, T, kDimI, ttnn::DataType::BFLOAT8_B); });
-            shared(env, "attn.indexer.col_iota." + std::to_string(T), [&] {
-                std::vector<float> v(T);
-                for (std::uint32_t i = 0; i < T; ++i) {
-                    v[i] = static_cast<float>(i);
-                }
-                return upload(d, std::move(v), ttnn::Shape({1, 1, 1, T}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
-            });
             if (info.candidates == Candidates::computes) {
-                candidates_ = candidate_consts(d, std::min<std::uint32_t>(R, kScoreBlockRows), T);
+                candidates_ = candidate_consts(
+                    d, std::min<std::uint32_t>(R, kScoreBlockRows), T, shared(env, "attn.indexer.col_iota", [&] {
+                        return column_iota(d, T);
+                    }));
             }
         }
     }
@@ -197,7 +200,6 @@ void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos
     const std::uint32_t B = std::min<std::uint32_t>(R, kScoreBlockRows);
     const ttnn::Tensor& k = env_.shared.at(tile_name(source));
     const std::uint32_t T = k.logical_shape()[2];
-    const ttnn::Tensor& col_iota = env_.shared.at("attn.indexer.col_iota." + std::to_string(T));
 
     // q: wq_b (FP8 class), 32 heads, RoPE, FP4; the scorer's bfp8_b copy (exact on FP4 values).
     linear(qr_fp8, w.at(layer, "attn.indexer.wq_b.weight"), lofi_, q_flat_);
@@ -215,63 +217,62 @@ void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos
     linear(b.attn_in, w.at(layer, "attn.indexer.weights_proj.weight"), hifi4_, weights_);
     ttnn::multiply(weights_, kWeightScale, std::nullopt, std::nullopt, weights_);
 
-    const ttnn::Tensor visible = table_column(ratio == 2 ? env_.tables.visible2() : env_.tables.visible1());
+    const ttnn::Tensor& visible = ratio == 2 ? env_.tables.visible2() : env_.tables.visible1();
     const ttnn::Tensor& valid_len = ratio == 2 ? env_.tables.valid_len2() : env_.tables.valid_len1();
-    const bool computes = info.candidates == Candidates::computes;
-    const bool applies = info.candidates == Candidates::applies;
-    ttnn::Tensor pin;
-    if (computes) {
-        pin = table_column(env_.tables.candidate_pin());
-    }
-    ttnn::Tensor* candidates = nullptr;
-    const CandidateConsts* cc = nullptr;
-    if (computes || applies) {
+    IndexBlock block{.kind = info.candidates};
+    if (block.kind != Candidates::none) {
         if (!candidates_.has_value() || candidates_->T != T) {
             throw std::logic_error("indexer: layer " + std::to_string(layer) + " has no candidate source of its T");
         }
-        cc = &candidates_.value();
-        candidates = &b.get("attn.candidates");
+        block.cc = &candidates_.value();
+        block.candidates = &b.get("attn.candidates");
     }
-    // The score probe: the masked scores of the step's visible columns (eager only).
+    // The score probe: the masked scores of the step's visible columns (eager only), all of them below the op's
+    // valid prefix; with none visible, -inf.
     std::uint32_t probe_width = 0;
+    std::int64_t last = 0;
     std::vector<ttnn::Tensor> probe_parts;
     if (env_.points != nullptr) {
-        const std::int64_t last = (env_.tables.start_pos() + env_.rows) / ratio;
+        last = (env_.tables.start_pos() + env_.rows) / ratio;
         probe_width = std::clamp<std::uint32_t>(static_cast<std::uint32_t>((last + 31) / 32 * 32), 32, T);
     }
     ttnn::Tensor& out = picks(layer);
     for (std::uint32_t first = 0; first < R; first += B) {
-        ttnn::Tensor scores;
-        {
-            const ttnn::Tensor raw =
-                score_block(B == R ? q8_ : rows_of(q8_, first, B), k, B == R ? weights_ : rows_of(weights_, first, B));
-            // The causal mask: -inf where the column is at or past the row's visible count (in fp32: column ids
-            // above 256 are not exact in bf16).
-            const ttnn::Tensor future =
-                ttnn::ge(col_iota, B == R ? visible : rows_of(visible, first, B), ttnn::DataType::BFLOAT16);
-            scores =
-                ttnn::where(future, -std::numeric_limits<float>::infinity(), ttnn::to_layout(raw, ttnn::Layout::TILE));
+        // The tables at B = R as they are: a replay reads them at their fixed addresses.
+        const ttnn::Tensor rows_visible = B == R ? visible : table_rows(visible, first, B);
+        ttnn::Tensor pin;
+        if (block.kind == Candidates::computes) {
+            pin = B == R ? env_.tables.candidate_pin() : table_rows(env_.tables.candidate_pin(), first, B);
+            block.pin = &pin;
         }
-        if (computes) {
-            const ttnn::Tensor blocks = candidate_blocks(*cc, scores, B == R ? pin : rows_of(pin, first, B));
-            ttnn::experimental::slice_write(
-                blocks, *candidates, {0, 0, first, 0}, {1, 1, first + B, kCandidateTopBlocks}, kStep);
-        } else if (applies) {
-            scores = mask_candidates(*cc, scores, B == R ? *candidates : rows_of(*candidates, first, B));
-        }
+        ttnn::Tensor scores = index_block(
+            B == R ? q8_ : rows_of(q8_, first, B),
+            k,
+            B == R ? weights_ : rows_of(weights_, first, B),
+            valid_len,
+            rows_visible,
+            block,
+            first,
+            out);
         if (probe_width != 0) {
-            probe_parts.push_back(ttnn::slice(
-                scores,
-                ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
-                ttsl::SmallVector<std::uint32_t>{1, 1, B, probe_width},
-                kStep));
+            probe_parts.push_back(
+                last == 0 ? filled(
+                                env_.device,
+                                static_cast<int>(B),
+                                static_cast<int>(probe_width),
+                                bfloat16(-std::numeric_limits<float>::infinity()),
+                                ttnn::DataType::BFLOAT16,
+                                ttnn::Layout::ROW_MAJOR)
+                          : ttnn::slice(
+                                scores,
+                                ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
+                                ttsl::SmallVector<std::uint32_t>{1, 1, B, probe_width},
+                                kStep));
         }
-        const ttnn::Tensor top = top512(scores, valid_len);
         scores.deallocate();
-        ttnn::experimental::slice_write(top, out, {0, 0, first, 0}, {1, 1, first + B, kIndexTopk}, kStep);
     }
-    if (computes) {
-        env_.point("indexer.candidates", layer, *candidates);
+    if (block.kind == Candidates::computes) {
+        env_.point("indexer.candidates", layer, *block.candidates);
     }
     if (probe_width != 0) {
         ttnn::Tensor probe = probe_parts.size() == 1 ? probe_parts.front() : ttnn::concat(probe_parts, 2);

@@ -856,7 +856,7 @@ TEST_CASE(
     // index keys' TILE copies.
     CHECK(std::abs(static_cast<std::int64_t>(report.kv) - std::int64_t{508'583'936}) <= std::int64_t{1} << 20);
     std::clog << "memory report: activations " << report.activations << " B\n";
-    CHECK(report.activations <= std::size_t{1'672'596'480} + 45'394'944 + 67'182'592 + 69'838'848);
+    CHECK(report.activations <= std::size_t{1'672'596'480} + 45'394'944 + 67'182'592 + 61'446'144);
 
     RecordingSink sink(*stack, 32, false);
     testing::set_point_sink(*stack, &sink);

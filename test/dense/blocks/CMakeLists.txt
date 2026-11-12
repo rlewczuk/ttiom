@@ -123,6 +123,6 @@ ttiom_dense_full_test(compress compress_full.cpp)
 
 # INDEXER's breadth at 131,072 positions: the index sources 2, 14, 20 and 24 and layers 3, 21 and 39 over every
 # dense_fast() schedule of s2 and c1, chained runs with and without the candidate mask, the synthetic candidate check,
-# the scorer against fp64, the allocation check and the time of keeping the key copies current; writes nothing to disk.
+# the scorer against fp64, the valid-length path against the full-capacity one, the allocation check and the time of keeping the key copies current; writes nothing to disk.
 #   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_indexer_full$'
 ttiom_dense_full_test(indexer indexer_full.cpp)

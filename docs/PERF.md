@@ -393,3 +393,21 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 | prefill tok/s | 62.6 | 81.5 |
 
 - Left in A_3's HC (per layer): `hc_mixes` 2 × 47.3, `split_sinkhorn` 2 × 36.5 (1 core; `002-ENGINE/PERF-EXTRAS/SINKHORN-MULTICORE`), `hc_post` 2 × 37.5, `hc_pre` 2 × 12.2, and the two block norms, 13 programs and ≈ 88 µs each, the largest term (≈ 7 ms per step; `002-ENGINE/PERF-EXTRAS/HC-BLOCK-NORM`).
+
+### The indexer over the valid rows (`002-ENGINE/PERF/DECODE-OPS/INDEXER-LENGTH`)
+
+2026-11-12, `segment_profile --segments all` (profiled) and `ttiom-eval speed`: `indexer_score_dsa` takes the step tables as `kv_len_tensor` and `row_kv_len_tensor` (tt-metal `ttiom/main` 21dfb03a74), so it scores only ceil32(valid_len) columns and masks each row itself; the `ge`/`where` causal mask and the scores' tilize are gone at 2, 8, 14 and 24–36 (layer 20 keeps its mask for the block maxima). Before: the merge base `7591abb` (P1 `20261112-103709`, load 6.3–2.9, io full avg60 2.8–0.8, built clean before this change's edits, so `config.json` says `-dirty`; speed `20261112-103346-speed`). After: `c893e675c4` (P2 `20261112-105815`, load 3.0–3.5, io full avg60 ≤ 0.3; speed `20261112-110120-speed`, the engine binary stamped `4176995`, the same `src/`). µs per segment replay, device + gap, at positions 0–11.
+
+| | before | after |
+|---|---|---|
+| Σ `IndexerScoreDeviceOperation` over the 8 index sources (ms) | 6.509 | **0.352** (44 µs each) |
+| `BinaryNg` of width ≥ 65,536 at 2/8/14, 24–36 | 2 per layer, 3 at 24–36 | **0**; 24–36 keep the candidate `add` (57 µs) |
+| A_L best replay wall, profiled (ms): ratio-2 index source / + Engram / ratio-1 index source / ratio-1 KV + index source | 2.606 / 4.407 / 3.503 / 4.282 | **2.011 / 3.812 / 2.410 / 3.323** |
+| whole step from the replays, profiled (ms) | 85.869 | **78.730** (−7.1) |
+| `ttiom-eval speed` decode tok/s, `device_a_ms` (8K context) | 7.04, 80.439 | **7.28, 73.645** (−6.79) |
+| prefill tok/s (prefill `device_a_ms`, `cold_ms`) | 76.6 (8,872, 86,632) | 58.1 (6,694, 123,704) |
+
+- The prefill drop is all in `cold_ms` (the Cold Experts on the CPU); its device time fell by 2.2 s.
+- DEVICE-PROFILE's A_L medians of these kinds (6.31, 7.18, 7.98, 8.09 ms, profiler off, `002-ENGINE/PERF/DEVICE-PROFILE/findings.md`) predate the HC, Rounding and attention-glue changes; the rows above are this run's.
+- Left at capacity: the candidate chain, ≈ 1,485 µs at layer 20 (ops 108–152: the mask, block maxima, top-2,048 and the row-major copy) and ≈ 793 µs at each of 24–36 (tilize, `scatter` 231, `embedding` 269, transposes, `add`, untilize), ≈ 4.66 ms per step at any context: `002-ENGINE/PERF/DECODE-OPS/OP-INDEX-CANDIDATES`.
+- `ttiom-eval repro` identical (`20261112-110530-repro`); `quality` mean KL 0.0894, top-1 88.89 % (`20261112-110902-quality`; main's last two: 0.0889 / 88.89 %, 0.0881 / 88.31 %).

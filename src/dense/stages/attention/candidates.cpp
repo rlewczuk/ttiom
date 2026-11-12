@@ -16,6 +16,7 @@
 #include <ttnn/operations/eltwise/binary/binary_composite.hpp>
 #include <ttnn/operations/eltwise/ternary/ternary.hpp>
 #include <ttnn/operations/embedding/embedding.hpp>
+#include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include "ttnn_compat/indexer_ops.hpp"
 
 #include "dense/stages/attention/common.hpp"
@@ -35,9 +36,26 @@ ttnn::Shape shape4(std::uint32_t rows, std::uint32_t width) { return ttnn::Shape
 ttnn::Tensor rm(const ttnn::Tensor& t) { return ttnn::to_layout(t, ttnn::Layout::ROW_MAJOR); }
 ttnn::Tensor tile(const ttnn::Tensor& t) { return ttnn::to_layout(t, ttnn::Layout::TILE); }
 
+ttnn::Tensor rows_of(const ttnn::Tensor& t, std::uint32_t first, std::uint32_t count) {
+    const auto& s = t.logical_shape();
+    return ttnn::slice(
+        t,
+        ttsl::SmallVector<std::uint32_t>{0, 0, first, 0},
+        ttsl::SmallVector<std::uint32_t>{s[0], s[1], first + count, s[3]},
+        kStep);
+}
+
 }  // namespace
 
-CandidateConsts candidate_consts(ttnn::MeshDevice& device, std::uint32_t B, std::uint32_t T) {
+ttnn::Tensor column_iota(ttnn::MeshDevice& device, std::uint32_t T) {
+    std::vector<float> v(T);
+    for (std::uint32_t i = 0; i < T; ++i) {
+        v[i] = static_cast<float>(i);
+    }
+    return upload(device, std::move(v), shape4(1, T), ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
+}
+
+CandidateConsts candidate_consts(ttnn::MeshDevice& device, std::uint32_t B, std::uint32_t T, ttnn::Tensor col_iota) {
     const std::uint32_t nb = T / kBlock;
     const std::uint32_t nbp = std::max(kCandidateTopBlocks, (nb + 31) / 32 * 32);
     std::vector<float> iota(nbp);
@@ -54,6 +72,7 @@ CandidateConsts candidate_consts(ttnn::MeshDevice& device, std::uint32_t B, std:
         .T = T,
         .nb = nb,
         .nbp = nbp,
+        .col_iota = std::move(col_iota),
         .block_iota = upload(device, std::move(iota), shape4(1, nbp), ttnn::DataType::FLOAT32, ttnn::Layout::TILE),
         .pad_rows = ttnn::Tensor(),
         .mask_init = filled(
@@ -120,7 +139,12 @@ ttnn::Tensor mask_candidates(const CandidateConsts& c, const ttnn::Tensor& score
     return ttnn::add(scores, mask);
 }
 
-ttnn::Tensor score_block(const ttnn::Tensor& q, const ttnn::Tensor& k, const ttnn::Tensor& weights) {
+ttnn::Tensor score_block(
+    const ttnn::Tensor& q,
+    const ttnn::Tensor& k,
+    const ttnn::Tensor& weights,
+    const ttnn::Tensor& kv_len,
+    const ttnn::Tensor& row_kv_len) {
     const ttnn::ComputeKernelConfig config{
         .math_fidelity = tt::tt_metal::MathFidelity::HiFi2,
         .math_approx_mode = false,
@@ -128,11 +152,53 @@ ttnn::Tensor score_block(const ttnn::Tensor& q, const ttnn::Tensor& k, const ttn
         .packer_l1_acc = false,
         .dst_full_sync_en = false};
     const std::uint32_t T = k.logical_shape()[2];
-    return ttnn::experimental::indexer_score_dsa(q, k, weights, T - 32, 1, {}, config, std::nullopt, T);
+    return ttnn::experimental::indexer_score_dsa(
+        q,
+        k,
+        weights,
+        T - 32,
+        1,
+        {},
+        config,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        false,
+        kv_len,
+        row_kv_len);
 }
 
 ttnn::Tensor top512(const ttnn::Tensor& scores, const ttnn::Tensor& valid_len) {
     return ttnn::experimental::topk_large_indices(rm(scores), kIndexTopk, std::nullopt, valid_len);
+}
+
+ttnn::Tensor index_block(
+    const ttnn::Tensor& q8,
+    const ttnn::Tensor& k,
+    const ttnn::Tensor& weights,
+    const ttnn::Tensor& valid_len,
+    const ttnn::Tensor& visible,
+    const IndexBlock& block,
+    std::uint32_t first,
+    ttnn::Tensor& picks) {
+    const std::uint32_t B = q8.logical_shape()[2];
+    ttnn::Tensor scores = score_block(q8, k, weights, valid_len, visible);
+    if (block.kind == Candidates::computes) {
+        const ttnn::Tensor future = ttnn::ge(block.cc->col_iota, table_column(visible), ttnn::DataType::BFLOAT16);
+        scores = ttnn::where(future, -kInf, tile(scores));
+        const ttnn::Tensor blocks = candidate_blocks(*block.cc, scores, table_column(*block.pin));
+        ttnn::experimental::slice_write(
+            blocks, *block.candidates, {0, 0, first, 0}, {1, 1, first + B, kCandidateTopBlocks}, kStep);
+    } else if (block.kind == Candidates::applies) {
+        const bool whole = block.candidates->logical_shape()[2] == B;
+        scores =
+            mask_candidates(*block.cc, tile(scores), whole ? *block.candidates : rows_of(*block.candidates, first, B));
+    }
+    const ttnn::Tensor top = top512(scores, valid_len);
+    ttnn::experimental::slice_write(top, picks, {0, 0, first, 0}, {1, 1, first + B, kIndexTopk}, kStep);
+    return scores;
 }
 
 }  // namespace ttiom::dense::attn

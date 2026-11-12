@@ -39,6 +39,8 @@ set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long pyth
 
 `scripts/fullcheck full` runs every test, opt-in ones included; its other steps leave out `model` and `long`.
 
+- `dense_indexer_full` (`long`): 54 s in all (2026-11-12, no other device work); its case "valid-length path equals the full-capacity path, eager and replayed" (`002-ENGINE/PERF/DECODE-OPS/INDEXER-LENGTH`) takes 0.2–0.24 s and writes nothing.
+
 ### Keeping the coverage when a test is opt-in
 
 - A test made opt-in (new, or moved out of the default set) leaves a fast default test of its crucial aspects: the one property, path or boundary that matters most, on the smallest input that shows it (one case, one layer, a small shape, a committed fixture), rather than a smaller copy of its whole scope. Whoever makes it opt-in writes that test in the same change.

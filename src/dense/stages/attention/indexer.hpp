@@ -20,7 +20,8 @@
 namespace ttiom::dense::attn {
 
 // Scores, masks and candidates run in blocks of at most this many q rows, so each [rows, T] bf16 transient stays
-// near 64 MiB at T = 131,104 (spec § Chunk shape).
+// near 64 MiB at T = 131,104 (spec § Chunk shape): the scores, and at the layers with candidates their TILE copy,
+// the masks and the masked scores' row-major copy for the top-512.
 inline constexpr int kScoreBlockRows = 256;
 
 // A KV source's index keys `keys` [1,1,C,128] bf16 ROW_MAJOR into `copy` [1,1,C+32,128] bfp8_b TILE, the scorer's k:
@@ -47,8 +48,9 @@ public:
     void keys(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin);
 
     // Device, on CQ0, at a real index source after its KV source's keys (or without them under PerLayer): q from
-    // qr_fp8 rotated with cos/sin (the stage's), weights from attn_in, scores against the TILE copy, the masks, at
-    // layer 20 attn.candidates, and the top-512 into picks(layer).
+    // qr_fp8 rotated with cos/sin (the stage's), weights from attn_in, then per block of rows index_block: scores
+    // against the TILE copy over the step's valid columns, the masks, at layer 20 attn.candidates, and the top-512
+    // into picks(layer).
     void run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos, const ttnn::Tensor& sin);
 
     // The layer's KV Group's top-512 buffer: build_index_list's compressed input.

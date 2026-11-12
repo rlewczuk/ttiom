@@ -1,6 +1,6 @@
 # Machine setup
 
-One-time settings on the machine that runs the engine. Each needs root and a fresh login session.
+One-time settings on the machine that runs the engine and the tests. Each needs root: the memlock limit (§ Locked-memory limit) also needs a fresh login session, and systemd-oomd (§ systemd-oomd) must be off for long test runs.
 
 ## Locked-memory limit (memlock)
 
@@ -49,3 +49,21 @@ ulimit -l        # prints 167772160
 Then start the engine (`scripts/device-run --device --ram -- build/ttiom …`, see `README.md` § Running the engine): its stderr no longer has `memory_lock_failed`, and `ttiom-eval`'s `summary.json` reports `host.memlock_ok: true`.
 
 To undo, remove the three files above, run `sudo systemctl daemon-reexec` and log in again.
+
+## systemd-oomd
+
+systemd-oomd kills a whole user scope (the terminal or tmux session, with everything in it) when memory pressure stays over its limit. The `model` tests and the engine map and lock ~150 GB and fill the page cache, so under reclaim oomd can kill a long test run (`scripts/fullcheck full`) even though the kernel has memory to reclaim; the kernel's own OOM killer does not act. Turn it off:
+
+```
+sudo systemctl stop systemd-oomd.service systemd-oomd.socket
+sudo systemctl disable systemd-oomd.service systemd-oomd.socket
+```
+
+Check:
+
+```
+systemctl is-enabled systemd-oomd.service   # prints disabled
+systemctl is-active systemd-oomd.service    # prints inactive
+```
+
+To undo, `sudo systemctl enable --now systemd-oomd.service`.

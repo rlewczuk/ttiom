@@ -222,6 +222,8 @@ Reports go to `$TTIOM_DATA_DIR/eval/<YYYYMMDD-HHMMSS>-<kind>/`:
 
 **Raising the memlock limit (160 GiB).** `host.memlock_ok` is false when an engine gave the warning `memory_lock_failed` and ran with its Host Variants unlocked, which changes its speed. To raise the limit, follow `docs/SETUP.md` § [Locked-memory limit](docs/SETUP.md#locked-memory-limit-memlock).
 
+**systemd-oomd.** With systemd-oomd active, a long test run can be killed with its whole terminal or tmux session; turn it off as `docs/SETUP.md` § [systemd-oomd](docs/SETUP.md#systemd-oomd) says.
+
 **The full test set.** Every `host`, `device` and `model` test, the six pytest entries included (`test_golden_real.py` is not: a manual check, `docs/TESTING_MANUAL.md` § Manual checks), in a fresh build with `-DTTIOM_TEST_TAKE_LOCKS=ON` and no outer `scripts/device-run`: each test takes its own locks, so each device or RAM hold is one test. Run it only while nothing else is on the device; a lock busy for 300 s fails its test. From the checkout's root:
 
 ```sh

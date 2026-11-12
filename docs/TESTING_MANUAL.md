@@ -37,7 +37,7 @@ scripts/device-run --device --timeout 1350 -- ctest --test-dir build -R '^<name>
 set -a; . .cswd/machine.env; set +a; uv run --project python pytest -m long python/tests/<file>
 ```
 
-`scripts/fullcheck full` runs every test, opt-in ones included; its other steps leave out `model` and `long`.
+`scripts/fullcheck full` runs every test, opt-in ones included; its other steps leave out `model` and `long`. On a host with systemd-oomd active, a long run (`full`, the `model` tests) can be killed with its whole session on memory pressure; turn it off first (`docs/SETUP.md` § systemd-oomd).
 
 - `dense_indexer_full` (`long`): 54 s in all (2026-11-12, no other device work); its case "valid-length path equals the full-capacity path, eager and replayed" (`002-ENGINE/PERF/DECODE-OPS/INDEXER-LENGTH`) takes 0.2–0.24 s and writes nothing.
 

@@ -22,9 +22,10 @@ target_compile_definitions(test_segment_profile
         TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
 )
 
-# The profiled default selection (layers 0, 2, 20 and H; both modes): 247 s (2026-11-09, load 0.4-2.7, io full avg60
-# 0.0-1.0; each profiler read of a step takes ~10 s); ~476 MB into its run directory under
-# $TTIOM_TMP_DIR/segment-profile/ (run.tracy 432 MB, the report 44 MB; the summarizer adds ~33 MB), removed by hand.
+# The profiled default selection (layers 0, 2, 20 and H; both modes): 97 s (2026-11-12, load 1.6-1.3, io full avg60
+# 2.8-1.0; runner max RSS 5.1 GB); ~180 MB into its run directory under $TTIOM_TMP_DIR/segment-profile/ (run.tracy
+# 161 MB, the report 19 MB; the summarizer, 21 s and 3.7 GB RSS, adds ~82 MB, 69 MB of it tracy_ops_data.csv),
+# removed by hand.
 # The first profiled run with a given --program-support compiles the profiler's kernels once (~1.2 GB into tt-metal's
 # cache, ~1.5 GB of compiler temporaries). --profiler off: 20 s, 15 KB. --segments all (profiled): 242 s (2026-11-10,
 # load 0.8-2.8, io 0.0), 500 MB (run.tracy 438 MB; the summarizer adds 42 MB).

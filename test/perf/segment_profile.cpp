@@ -289,6 +289,9 @@ json set_profiler_env(const std::filesystem::path& out) {
         // from the C++ post-processing, which this does not turn off.
         {"TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES", "1"},
         {"TTNN_OP_PROFILER", "1"},  // op names (the report's OP NAME) and, under Tracy, the ops' attributes
+        // One full op message per call, so each call's attributes are its own: a cached message names only the op's
+        // hash, which leaves the shapes out.
+        {"TT_METAL_PROFILER_NO_CACHE_OP_INFO", "1"},
     };
     json env = json::object();
     for (const auto& [name, value] : vars) {

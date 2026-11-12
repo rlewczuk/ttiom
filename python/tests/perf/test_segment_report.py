@@ -126,11 +126,48 @@ def test_attrs_and_stages_from_tracy(run_dir):
         "in 1x1x32x5120 BFLOAT16 TILE DRAM/INTERLEAVED; out 1x1x32x1024 BFLOAT8_B TILE L1/WIDTH_SHARDED; "
         "math_fidelity=HiFi2"
     )
-    assert attrs[103] == attrs[101]  # a cached op: its op_hash's first message
+    assert attrs[103] == "cached: shapes of call 101"  # a cached op: its op_hash's first message is call 101
     assert attrs[102].endswith("; compute_kernel_config=x; output_mem_config=L1")
     assert 201 not in attrs  # its op_hash has no message with the JSON
     stages = sr.read_stages(run_dir / sr.HOST_ZONES)
     assert stages == {101: "hc_attn", 102: "attention", 201: "router"}  # 103 runs on another thread
+
+
+def _full_op(call: int, rows: int) -> str:
+    data = {
+        "global_call_count": call,
+        "op_code": "BinaryNgDeviceOperation",
+        "input_tensors": [
+            {
+                "storage_type": {
+                    "device_id": 0,
+                    "memory_config": {"buffer_type": "DRAM", "memory_layout": "INTERLEAVED"},
+                },
+                "shape": {"W": "1[1]", "Z": "1[1]", "Y": f"{rows}[{rows}]", "X": "20480[20480]"},
+                "layout": "TILE",
+                "dtype": "FLOAT32",
+            }
+        ],
+        "device_id": 0,
+        "op_hash": 77,
+    }
+    return f'`TT_DNN_DEVICE_OP: "BinaryNgDeviceOperation", 77, 0, false, {call} ->\n{json.dumps(data, indent=4)}`;100\n'
+
+
+def test_attrs_of_calls_sharing_an_op_hash(tmp_path):
+    # Two full messages with one op_hash and two shapes (the chunk's and the decode's), then a cached one.
+    path = tmp_path / sr.TRACY_OPS
+    path.write_text(
+        "MessageName;total_ns\n"
+        + _full_op(7, 2048)
+        + _full_op(9, 32)
+        + '`TT_DNN_DEVICE_OP: "BinaryNgDeviceOperation", 77, 0, true, 11`;100\n'
+    )
+    assert sr.read_op_attrs(path) == {
+        7: "in 1x1x2048x20480 FLOAT32 TILE DRAM/INTERLEAVED",
+        9: "in 1x1x32x20480 FLOAT32 TILE DRAM/INTERLEAVED",
+        11: "cached: shapes of call 7",
+    }
 
 
 def test_cli_writes_both_tables(run_dir, capsys):

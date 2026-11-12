@@ -210,10 +210,11 @@ def describe_op(data: dict) -> str:
 
 
 def read_op_attrs(path: Path) -> dict[int, str]:
-    """GLOBAL CALL COUNT → describe_op() of its TT_DNN_DEVICE_OP message (a cached op's message names its op_hash,
-    whose first message holds the JSON), as tt-metal's process_ops_logs.py reads them."""
+    """GLOBAL CALL COUNT → describe_op() of its own TT_DNN_DEVICE_OP message. A cached op's message names only its
+    op_hash, and the hash leaves the shapes out: such a call gets "cached: shapes of call <n>", n the first call with
+    that hash's full message, and no entry when there is none."""
     attrs: dict[int, str] = {}
-    by_hash: dict[tuple[int, int], dict] = {}
+    first_call: dict[tuple[int, int], int] = {}  # (device_id, op_hash) → the call of its first full message
     with path.open(newline="") as f:
         for rec in csv.DictReader(f, delimiter=";", quotechar="`"):
             msg = rec.get("MessageName") or ""
@@ -225,15 +226,16 @@ def read_op_attrs(path: Path) -> dict[int, str]:
                     data = json.loads(body)
                 except json.JSONDecodeError:
                     continue
-                by_hash[(int(data["device_id"]), int(data["op_hash"]))] = data
-                attrs[int(data["global_call_count"])] = describe_op(data)
+                call = int(data["global_call_count"])
+                first_call.setdefault((int(data["device_id"]), int(data["op_hash"])), call)
+                attrs[call] = describe_op(data)
             else:
                 fields = head.split(":", 1)[-1].split(",")
                 if len(fields) < 5:
                     continue
-                data = by_hash.get((int(fields[2]), int(fields[1])))
-                if data is not None:
-                    attrs[int(fields[4])] = describe_op(data)
+                n = first_call.get((int(fields[2]), int(fields[1])))
+                if n is not None:
+                    attrs[int(fields[4])] = f"cached: shapes of call {n}"
     return attrs
 
 

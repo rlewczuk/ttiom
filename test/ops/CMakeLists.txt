@@ -61,3 +61,23 @@ target_link_libraries(test_ops_tile_row_write
 )
 
 ttiom_add_test(NAME dense_op_tile_row_write_device COMMAND test_ops_tile_row_write LABEL device TIMEOUT 450)
+
+add_executable(test_ops_hc_post
+        test_hc_post.cpp
+)
+
+target_include_directories(test_ops_hc_post
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_hc_post
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^dense_op_hc_post_long$'
+# Opt-in (002-ENGINE/PERF/DECODE-OPS spec § Rules: no Quickcheck device time). ~1.8 s quiet with a warm kernel cache
+# (load 2.5), ~6 s with the kernels compiled; writes 0.5 MiB (0.1 by the cases, 0.4 tt-metal's logs). TIMEOUT 180 so
+# that a hang holds the device for minutes, not the long default's 1.5 hours.
+ttiom_add_test(NAME dense_op_hc_post_long COMMAND test_ops_hc_post LABEL long TIMEOUT 180 LOCKS device)

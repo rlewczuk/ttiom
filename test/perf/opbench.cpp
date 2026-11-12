@@ -64,6 +64,7 @@
 #include "dense/stages/attention/rope.hpp"
 #include "dense/stages/compute_config.hpp"
 #include "ttiom/dense/device.hpp"
+#include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/rounding.hpp"
 #include "ttiom/ops/sinkhorn.hpp"
 
@@ -90,12 +91,14 @@ constexpr std::uint32_t R = 32;         // decode rows
 constexpr std::uint32_t kChunk = 2048;  // a prefill chunk's rows (Config::chunk_tokens)
 
 // What one bench times: `run` is one call of the variant (unset: the variant does no device work, a page view);
-// `check`, if set, is the relative L2 of the variant's output against today's, and `max_abs` the largest absolute
-// difference (0: bitwise equal), both computed eagerly on the same inputs.
+// `check`, if set, is the relative L2 of the variant's output against today's, `max_abs` the largest absolute
+// difference (0: equal but perhaps for the sign of a zero), and `differing` the count of values whose bits differ,
+// all computed eagerly on the same inputs.
 struct Case {
     std::function<void()> run;
     std::function<double()> check;
     std::function<double()> max_abs;
+    std::function<std::size_t()> differing;
 };
 
 struct Bench {
@@ -219,6 +222,19 @@ double max_abs(const Tensor& a, const Tensor& b) {
         m = std::isnan(d) ? INFINITY : std::max(m, d);
     }
     return m;
+}
+
+// The count of values whose bits differ between two fp32 tensors.
+std::size_t differing(const Tensor& a, const Tensor& b) {
+    const std::vector<float> va = a.to_vector<float>(), vb = b.to_vector<float>();
+    if (va.size() != vb.size()) {
+        throw std::runtime_error("differing: sizes differ");
+    }
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < va.size(); ++i) {
+        n += static_cast<std::size_t>(std::bit_cast<std::uint32_t>(va[i]) != std::bit_cast<std::uint32_t>(vb[i]));
+    }
+    return n;
 }
 
 ttnn::Tensor slice(const Tensor& t, std::array<std::uint32_t, 4> begin, std::array<std::uint32_t, 4> end) {
@@ -961,6 +977,36 @@ void add_attn_glue(Table& t) {
                  }});
 }
 
+// ---- hc_post: ttiom::ops::hc_post against hc/post (today), R = 32 --------------------------------------------------
+
+void add_hc_post(Table& t) {
+    // The operands of hc/post (the same seeds), the mixes in DRAM (as split_sinkhorn writes them today) or in L1.
+    const auto bench = [](DataType x_dtype, bool l1_mixes) {
+        return [=](ttnn::MeshDevice& d) {
+            const Tensor x = rnd(d, {R, kDim}, x_dtype);
+            const Tensor residual = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
+            Tensor post = rnd(d, {R, 4 * kPitch}, DataType::FLOAT32, 0.5f);
+            Tensor comb = rnd(d, {R, 16 * kPitch}, DataType::FLOAT32, 0.25f);
+            if (l1_mixes) {
+                const MemoryConfig l1{TensorMemoryLayout::INTERLEAVED, BufferType::L1};
+                post = ttnn::to_memory_config(post, l1);
+                comb = ttnn::to_memory_config(comb, l1);
+            }
+            const Tensor out = zeros(d, {R, kStreamsW}, DataType::FLOAT32);
+            const Tensor want = zeros(d, {R, kStreamsW}, DataType::FLOAT32);
+            const auto run = [=] { ttiom::ops::hc_post(x, residual, post, comb, out); };
+            return Case{.run = run, .differing = [=] {
+                            hc::post(x, residual, post, comb, want);
+                            run();
+                            return differing(out, want);
+                        }};
+        };
+    };
+    t.push_back({"hc_post/op", 20, 0, bench(DataType::BFLOAT16, false)});
+    t.push_back({"hc_post/op-fp32x", 20, 0, bench(DataType::FLOAT32, false)});
+    t.push_back({"hc_post/op-l1mix", 20, 0, bench(DataType::BFLOAT16, true)});
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -970,6 +1016,7 @@ Table benches() {
     add_rms(t);
     add_hc_column(t);
     add_hc(t);
+    add_hc_post(t);
     add_head_tail(t);
     add_round_fp8(t);
     add_attn_glue(t);
@@ -994,6 +1041,13 @@ void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
         if (c.max_abs) {
             try {
                 std::printf("  %s check max abs vs today: %.3g\n", b.name.c_str(), c.max_abs());
+            } catch (const std::exception& e) {
+                std::printf("  %s check FAILED: %.300s\n", b.name.c_str(), e.what());
+            }
+        }
+        if (c.differing) {
+            try {
+                std::printf("  %s check differing values vs today: %zu\n", b.name.c_str(), c.differing());
             } catch (const std::exception& e) {
                 std::printf("  %s check FAILED: %.300s\n", b.name.c_str(), e.what());
             }

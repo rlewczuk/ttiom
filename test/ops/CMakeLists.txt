@@ -81,3 +81,26 @@ target_link_libraries(test_ops_hc_post
 # (load 2.5), ~6 s with the kernels compiled; writes 0.5 MiB (0.1 by the cases, 0.4 tt-metal's logs). TIMEOUT 180 so
 # that a hang holds the device for minutes, not the long default's 1.5 hours.
 ttiom_add_test(NAME dense_op_hc_post_long COMMAND test_ops_hc_post LABEL long TIMEOUT 180 LOCKS device)
+
+add_executable(test_ops_hc_mixes
+        test_hc_mixes.cpp
+)
+
+target_include_directories(test_ops_hc_mixes
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_hc_mixes
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# The K partition and the reducer order on several grids, host only.
+ttiom_add_test(NAME dense_op_hc_mixes_host COMMAND test_ops_hc_mixes --test-case=partition* LABEL host)
+# The device cases, opt-in: golden s2 and the Device Pack's layer 1 (TTIOM_MODEL_DIR), a 168 MB R = 2,048 upload.
+# 1.7 s with a warm kernel cache (load 2.0, io 0.3); writes 0.1 MiB, tt-metal's logs 0.2 MiB and its kernel cache
+# (a cold compile adds its build).
+#   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^dense_op_hc_mixes_long$'
+ttiom_add_test(NAME dense_op_hc_mixes_long COMMAND test_ops_hc_mixes --test-case=device*
+               LABEL long TIMEOUT 180 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)

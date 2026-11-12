@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace ttiom::ops::detail {
+
+inline constexpr std::uint32_t kHcMixesK = 20480;                // the streams' width, 4 · 5120
+inline constexpr std::uint32_t kHcMixesKTiles = kHcMixesK / 32;  // 640
+// The default C keeps at least this many K tiles per chunk: a worker takes ~1.35 us per K tile, the reducer ~0.6 us
+// per chunk, so at R = 32 on the p150a C = 20 / 32 / 40 / 80 took 57.7 / 48.3 / 48.0 / 61.0 us per call (opbench).
+inline constexpr std::uint32_t kHcMixesMinChunkTiles = 16;
+inline constexpr std::size_t kHcMixesL1Budget = std::size_t{1024} * 1024;  // CB bytes per core
+
+// The work of one hc_mixes call on a core grid. A unit is (row tile t, chunk c): K tiles [c·Kc, (c + 1)·Kc) of row
+// tile t, unit index u = t·C + c. Core i (logical (i / grid_y, i % grid_y), i < cores) runs units
+// [first[i], first[i] + count[i]) in that order.
+//
+// The order (Reproducible Mode): a unit sums its K tiles in ascending k, in one fp32 Dest tile, and sends its two fp32
+// partials (projection, Σ x² per element) to slot c of row tile t's reducer, core t. The reducer adds slots
+// c = 0, 1, …, C − 1 in that order whatever their arrival order, then row-reduces Σ x². So every row's result depends
+// on C alone, never on the deal or R, and C depends on the grid alone.
+struct HcMixesPartition {
+    std::uint32_t chunks;       // C, a divisor of 640
+    std::uint32_t chunk_tiles;  // Kc = 640 / C
+    std::uint32_t row_tiles;    // T = R / 32; row tile t's reducer is core t
+    std::uint32_t cores;        // min(grid cores, T · C)
+    std::vector<std::uint32_t> first, count;
+    std::size_t l1_bytes;  // CB bytes per core, hc_mixes_l1_bytes(C)
+};
+
+// CB bytes per core at C chunks: x, fn_hi and fn_lo double-buffered by chunk, x's halves, two partials
+// double-buffered, the 2C receive slots and the output tile.
+std::size_t hc_mixes_l1_bytes(std::uint32_t chunks);
+
+// chunks = 0: the default C, the largest divisor of 640 with C <= grid cores, Kc >= kHcMixesMinChunkTiles and
+// hc_mixes_l1_bytes(C) <= kHcMixesL1Budget. Throws std::invalid_argument when rows is not a positive multiple of 32,
+// R / 32 > grid cores, an override does not divide 640 or exceeds the grid's cores, or the CBs exceed the budget.
+HcMixesPartition hc_mixes_partition(
+    std::uint32_t rows, std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t chunks = 0);
+
+}  // namespace ttiom::ops::detail

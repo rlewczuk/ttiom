@@ -63,6 +63,7 @@
 #include "dense/hc.hpp"
 #include "dense/stages/attention/rope.hpp"
 #include "dense/stages/compute_config.hpp"
+#include "ops/hc_mixes/hc_mixes_detail.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/rounding.hpp"
@@ -611,6 +612,71 @@ void add_hc_mixes(Table& t) {
     t.push_back({"hc_mixes/stacked-matmul", 20, 0, [stacked](ttnn::MeshDevice& d) { return stacked(d, false); }});
 }
 
+// ---- hc_mixes op: ttiom::ops::hc_mixes against the composite it replaces (hc::split, 3 products, 2 adds, × rms_scale)
+// -
+
+struct HcMixesOp {
+    static constexpr float kEps = 1e-6f;  // norm_eps
+    Tensor streams, fn_hi, fn_lo, mixes, x_hi, x_lo, today;
+
+    HcMixesOp(ttnn::MeshDevice& d, std::uint32_t rows) :
+        streams(rnd(d, {rows, kStreamsW}, DataType::FLOAT32)),
+        fn_hi(zeros(d, {kStreamsW, kMixes}, DataType::BFLOAT16)),
+        fn_lo(zeros(d, {kStreamsW, kMixes}, DataType::BFLOAT16)),
+        mixes(zeros(d, {rows, kMixes}, DataType::FLOAT32)),
+        x_hi(zeros(d, {rows, kStreamsW}, DataType::BFLOAT16)),
+        x_lo(zeros(d, {rows, kStreamsW}, DataType::BFLOAT16)),
+        today(zeros(d, {rows, kMixes}, DataType::FLOAT32)) {
+        const MixOperands o;
+        fn_hi = upload(d, o.fn_hi, {kStreamsW, kMixes}, DataType::BFLOAT16);
+        fn_lo = upload(d, o.fn_lo, {kStreamsW, kMixes}, DataType::BFLOAT16);
+    }
+
+    void op(std::uint32_t chunks) const { ttiom::ops::detail::hc_mixes(streams, fn_hi, fn_lo, kEps, mixes, chunks); }
+
+    void composite() const {
+        hc::split(streams, x_hi, x_lo);
+        project(x_hi, fn_hi, today);
+        ttnn::add(today, project(x_hi, fn_lo, std::nullopt), std::nullopt, std::nullopt, today);
+        ttnn::add(today, project(x_lo, fn_hi, std::nullopt), std::nullopt, std::nullopt, today);
+        ttnn::multiply(today, hc::rms_scale(streams, kEps), std::nullopt, std::nullopt, today);
+    }
+};
+
+// op-*: the op at the grid's default C (check: rel L2 to the composite); op-r32-c<C>: the C sweep at R = 32.
+void add_hc_mixes_op(Table& t) {
+    const auto op = [](std::uint32_t rows, std::uint32_t chunks) {
+        return [rows, chunks](ttnn::MeshDevice& d) {
+            const auto m = std::make_shared<HcMixesOp>(d, rows);
+            return Case{
+                .run = [m, chunks] { m->op(chunks); },
+                .check =
+                    [m, chunks] {
+                        m->op(chunks);
+                        m->composite();
+                        return rel_l2(m->mixes, m->today);
+                    }};
+        };
+    };
+    for (const std::uint32_t rows : {R, kChunk}) {
+        const std::string at = rows == R ? "r32" : "r2048";
+        const int reps = rows == R ? 20 : 4;
+        t.push_back({"hc_mixes/op-" + at, reps, 0, op(rows, 0), rows});
+        t.push_back(
+            {"hc_mixes/composite-" + at,
+             reps,
+             0,
+             [rows](ttnn::MeshDevice& d) {
+                 const auto m = std::make_shared<HcMixesOp>(d, rows);
+                 return Case{.run = [m] { m->composite(); }};
+             },
+             rows});
+    }
+    for (const std::uint32_t chunks : {20U, 32U, 40U, 80U}) {
+        t.push_back({"hc_mixes/op-r32-c" + std::to_string(chunks), 20, 0, op(R, chunks), R});
+    }
+}
+
 // ---- rms: rms_scale's Σ x² over a row of fp32 (hc.cpp rms_scale) -------------------------------------------------
 
 void add_rms(Table& t) {
@@ -1013,6 +1079,7 @@ Table benches() {
     add_wo_a(t);
     add_head(t);
     add_hc_mixes(t);
+    add_hc_mixes_op(t);
     add_rms(t);
     add_hc_column(t);
     add_hc(t);

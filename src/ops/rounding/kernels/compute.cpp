@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// ttiom rounding: compute. Per tile, with fp32 DST: x (fp32, from the reader) -> DST 0 and the block amax
-// broadcast over the block -> DST 1, both unpacked straight to DST; the SFPU derives each block's scale from
-// amax and rounds x in place; DST 0 is packed as fp32 (an identity conversion) for the writer.
-// The scale and the rounding use integer operations on the fp32 bits and exact comparisons only, so the
-// result does not depend on how the SFPU rounds (see rounding.cpp for the derivation of the constants).
+// ttiom rounding: compute. Per tile, with fp32 DST: x's bf16 bits arrive as a UInt16 tile and are copied to DST 0
+// as integers (the low 16 bits of each DST word), so no float conversion touches them (a bf16 copy turns -0 into
+// +0); the SFPU widens them to fp32 bits (<< 16), writes each element's block amax to DST 1, derives each block's
+// scale from it and rounds x in place. The result is a bf16 value, so its fp32 bits are the bf16 bits followed by
+// 16 zeros. It is stored raw (SFPSTORE's HI16 mode) and cb_out is UInt16: the packer's UInt16 identity takes the
+// high 16 bits of each DST word unchanged (its fp32 -> bf16 conversion would turn -0 into +0).
+// The amax, the scale and the rounding use integer operations on the fp32 bits and exact comparisons only, so
+// the result does not depend on how the SFPU rounds (see rounding.cpp for the derivation of the constants).
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -25,9 +28,8 @@ constexpr uint32_t floor_bits = get_compile_time_arg_val(1);  // fp32 bits of th
 constexpr int32_t base = static_cast<int32_t>(get_compile_time_arg_val(2));
 constexpr int32_t j_mant = static_cast<int32_t>(get_compile_time_arg_val(3));
 constexpr int32_t kfloor = static_cast<int32_t>(get_compile_time_arg_val(4));
-constexpr uint32_t cb_x = get_compile_time_arg_val(5);
-constexpr uint32_t cb_amax = get_compile_time_arg_val(6);
-constexpr uint32_t cb_y = get_compile_time_arg_val(7);
+constexpr uint32_t cb_in = get_compile_time_arg_val(5);
+constexpr uint32_t cb_out = get_compile_time_arg_val(6);
 
 #ifdef TRISC_MATH
 namespace ttiom_rounding {
@@ -37,6 +39,55 @@ using sfpi::vFloat;
 using sfpi::vInt;
 
 constexpr int tile = 32;  // dst_reg rows per tile
+
+// x's fp32 bits from DST 0's row k: the UInt16 copy leaves the bf16 bits in the low 16 bits of the word and the
+// high 16 undefined (as tt-metal's typecast from UInt16 reads them). `mask` 0x7FFF gives the magnitude.
+sfpi_inline vInt x_bits(int k, int32_t mask = 0xFFFF) { return (vInt(dst_reg[k]) & mask) << 16; }
+
+// The max of v over each 8-lane sub-vector, in every lane of it: a 3-stage butterfly as tt-metal's
+// horizontal_reduce_max (ckernel_sfpu_reduce.h). A dst_reg row loads 4 Dst rows' even (or odd) columns, one Dst
+// row per 8 lanes.
+sfpi_inline vFloat lane_max(vFloat v) {
+    vFloat t = sfpi::subvec_shflror1(v);
+    t = sfpi::subvec_shflror1(t);
+    t = sfpi::subvec_shflror1(t);
+    t = sfpi::subvec_shflror1(t);
+    v = sfpi::max(v, t);
+    t = sfpi::subvec_shflror1(v);
+    t = sfpi::subvec_shflror1(t);
+    v = sfpi::max(v, t);
+    t = sfpi::subvec_shflror1(v);
+    return sfpi::max(v, t);
+}
+
+// DST 1 = the block amax of each element of DST 0, for the whole tile (VectorMode::None). A block is a tile row,
+// i.e. the same row of faces 0 and 1 (or 2 and 3), or with E4M3_per16 one face row. The magnitudes are the fp32
+// bits with the sign cleared (-0 counts as 0), non-negative, so the float max orders them as integers do.
+// Unrolled: dst_reg's row is an immediate of the load.
+inline void block_amax() {
+#pragma GCC unroll 2
+    for (int pair = 0; pair < 32; pair += 16) {
+#pragma GCC unroll 4
+        for (int g = 0; g < 8; g += 2) {
+            const int left = pair + g;
+            const int right = pair + 8 + g;
+            const auto mag = [](int k) { return sfpi::as<vFloat>(x_bits(k, 0x7FFF)); };
+            vFloat ml = sfpi::max(mag(left), mag(left + 1));
+            vFloat mr = sfpi::max(mag(right), mag(right + 1));
+            if constexpr (variant == FP4_E4M3_16) {
+                ml = lane_max(ml);
+                mr = lane_max(mr);
+            } else {
+                ml = lane_max(sfpi::max(ml, mr));
+                mr = ml;
+            }
+            dst_reg[tile + left] = ml;
+            dst_reg[tile + left + 1] = ml;
+            dst_reg[tile + right] = mr;
+            dst_reg[tile + right + 1] = mr;
+        }
+    }
+}
 
 // Rounds |x| (fp32 bits a, exponent field ex) to nearest even at quantum 2^max(e_x - MBITS, k + QMIN), where
 // s = 2^k has the biased exponent ks, then clamps at GRID_MAX * s. That is round(x / s) * s on the grid
@@ -130,11 +181,11 @@ sfpi_inline vInt round_e2m1(vInt a, vFloat s) {
     return sfpi::as<vInt>(y);
 }
 
-// DST 0 = rounded x, for one face; the block amax of each element is in DST 1.
+// DST 0 = rounded x as raw fp32 bits, for one face; the block amax of each element is in DST 1.
 inline void round_face() {
 #pragma GCC unroll 0
     for (int d = 0; d < 8; ++d) {
-        vInt xb = sfpi::as<vInt>(vFloat(dst_reg[0]));
+        vInt xb = x_bits(0);
         vInt ab = sfpi::as<vInt>(vFloat(dst_reg[tile]));
         vInt a = xb & 0x7FFFFFFF;
         vInt y;
@@ -145,7 +196,8 @@ inline void round_face() {
         } else {
             y = round_e2m1(a, e4m3_scale(ab));
         }
-        dst_reg[0] = sfpi::as<vFloat>(y | (xb & static_cast<int32_t>(0x80000000)));
+        // HI16: the 32 bits as they are, not DST's fp32 encoding, so the UInt16 pack reads the bf16 bits
+        dst_reg[0].mode<sfpi::DataLayout::HI16>() = sfpi::as<sfpi::vUInt>(y | (xb & static_cast<int32_t>(0x80000000)));
         dst_reg++;
     }
 }
@@ -155,27 +207,24 @@ inline void round_face() {
 
 void kernel_main() {
     const uint32_t num_tiles = get_arg_val<uint32_t>(0);
-    CircularBuffer x(cb_x);
-    CircularBuffer amax(cb_amax);
-    CircularBuffer y(cb_y);
+    CircularBuffer in(cb_in);
+    CircularBuffer out(cb_out);
 
-    compute_kernel_hw_startup(cb_x, cb_amax, cb_y);
-    copy_init(cb_x);
+    compute_kernel_hw_startup(cb_in, cb_out);
+    copy_init(cb_in);
     MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
     for (uint32_t t = 0; t < num_tiles; ++t) {
-        x.wait_front(1);
-        amax.wait_front(1);
-        y.reserve_back(1);
+        in.wait_front(1);
+        out.reserve_back(1);
         tile_regs_acquire();
-        copy_tile(cb_x, 0, 0);
-        copy_tile(cb_amax, 0, 1);
+        copy_tile(cb_in, 0, 0);
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_rounding::block_amax, 0, VectorMode::None)));
         MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_rounding::round_face, 0, VectorMode::RC)));
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, cb_y);
+        pack_tile(0, cb_out);
         tile_regs_release();
-        y.push_back(1);
-        amax.pop_front(1);
-        x.pop_front(1);
+        out.push_back(1);
+        in.pop_front(1);
     }
 }

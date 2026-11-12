@@ -820,22 +820,37 @@ void add_head_tail(Table& t) {
                  }});
 }
 
-// ---- round_fp8: ttiom's FP8 rounding op at its A_L shapes, against a typecast of the same tensor ------------------
+// ---- round_*: ttiom's rounding ops at every shape the decode step calls them with, against a typecast ------------
+// <op>/<tag>-op is the call site's op on that tensor, <op>/<tag>-typecast-bound a bf16 -> fp32 typecast of the same
+// tensor (the bound OP-ROUNDING aims at). Bits are rounding_device's, not checked here.
 
-void add_round_fp8(Table& t) {
-    const auto add = [&t](const std::string& tag, const std::vector<std::uint32_t>& d, int reps) {
-        t.push_back({"round_fp8/" + tag + "-today", reps, 0, [d](ttnn::MeshDevice& dev) {
+void add_rounding(Table& t) {
+    using ttiom::ops::Fp4Scale;
+    const auto add = [&t](
+                         const std::string& op, const std::string& tag, const std::vector<std::uint32_t>& d, int reps) {
+        t.push_back({op + "/" + tag + "-op", reps, 0, [op, d](ttnn::MeshDevice& dev) {
                          const Tensor x = rnd(dev, d, DataType::BFLOAT16);
                          const Tensor out = zeros(dev, d, DataType::BFLOAT16);
-                         return Case{.run = [=] { ttiom::ops::round_fp8_e4m3(x, out); }};
+                         if (op == "round_fp8") {
+                             return Case{.run = [=] { ttiom::ops::round_fp8_e4m3(x, out); }};
+                         }
+                         const Fp4Scale s = op == "round_fp4_32" ? Fp4Scale::E8M0_per32 : Fp4Scale::E4M3_per16;
+                         return Case{.run = [=] { ttiom::ops::round_fp4_e2m1(x, out, s); }};
                      }});
-        t.push_back({"round_fp8/" + tag + "-typecast-bound", reps, 0, [d](ttnn::MeshDevice& dev) {
+        t.push_back({op + "/" + tag + "-typecast-bound", reps, 0, [d](ttnn::MeshDevice& dev) {
                          const Tensor x = rnd(dev, d, DataType::BFLOAT16);
                          return Case{.run = [=] { ttnn::typecast(x, DataType::FLOAT32); }};
                      }});
     };
-    add("al", {1, 64, R, 512}, 10);  // attention's [1,64,R,512] (o before wo_a)
-    add("x", {R, kDim}, 20);         // a [R,5120] block input
+    add("round_fp8", "al", {1, 64, R, 512}, 10);     // attention's o before wo_a
+    add("round_fp8", "oa", {R, 8192}, 20);           // attention's o_a before wo_b
+    add("round_fp8", "engram", {R, 6144}, 20);       // Engram
+    add("round_fp8", "x", {R, kDim}, 20);            // a [R,5120] block input (attention, router)
+    add("round_fp8", "h", {R, 2304}, 20);            // the Shared Expert's h
+    add("round_fp8", "qa", {R, 1280}, 20);           // attention's q_a
+    add("round_fp4_32", "iq", {1, 32, R, 128}, 20);  // the indexer's q
+    add("round_fp4_32", "ik", {R, 128}, 20);         // the indexer's k
+    add("round_fp4_16", "kv", {R, 512}, 20);         // the compressor's rows
 }
 
 // ---- attn_glue: the attention stage's head layouts and RoPE (attention.cpp, attention/rope.cpp) -------------------
@@ -1112,7 +1127,7 @@ Table benches() {
     add_hc_post(t);
     add_hc_pre(t);
     add_head_tail(t);
-    add_round_fp8(t);
+    add_rounding(t);
     add_attn_glue(t);
     return t;
 }

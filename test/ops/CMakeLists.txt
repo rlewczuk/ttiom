@@ -13,7 +13,7 @@ target_link_libraries(test_rounding
 
 # rounding_device: generated cases, the golden rounding set and a sample of s2's call records (one per phase,
 # site, in-place and tile class); rounding_long: every s2 record; rounding_model: every cs1 record.
-ttiom_add_test(NAME rounding_device COMMAND test_rounding --test-case-exclude=*cs1*,*s2?all*
+ttiom_add_test(NAME rounding_device COMMAND test_rounding --test-case-exclude=*cs1*,*s2?all*,mock*
                LABEL device NEEDS TTIOM_DATA_DIR)
 # scripts/device-run --device --timeout 1350 -- ctest --test-dir build -R '^rounding_long$'
 # TIMEOUT 180 (it takes ~10 s): the long default of 5400 s would let a hang hold the device for 1.5 hours.

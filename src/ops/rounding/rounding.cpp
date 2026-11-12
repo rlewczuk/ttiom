@@ -93,13 +93,11 @@ struct RoundingDeviceOperation {
             const auto [num_cores, cores, group1, group2, per_core1, per_core2] = split_work_to_cores(grid, num_tiles);
             const CoreRangeSet all = cores;  // a structured binding captured by the lambdas below confuses clang-tidy
 
-            // x, amax and y travel as fp32 between the kernels, so that only identity conversions touch them
-            // in the unpacker and the packer; the bf16 pages are the reader's and the writer's scratch.
-            constexpr std::uint32_t cb_x = tt::CBIndex::c_0;
-            constexpr std::uint32_t cb_amax = tt::CBIndex::c_1;
-            constexpr std::uint32_t cb_in = tt::CBIndex::c_2;
-            constexpr std::uint32_t cb_out = tt::CBIndex::c_3;
-            constexpr std::uint32_t cb_y = tt::CBIndex::c_16;
+            // x's bf16 pages arrive and the results leave as UInt16 pages, so the unpacker, the tile copy and the
+            // packer move 16-bit integers, and no float conversion touches a value (compute.cpp); the SFPU widens
+            // and narrows them.
+            constexpr std::uint32_t cb_in = tt::CBIndex::c_0;
+            constexpr std::uint32_t cb_out = tt::CBIndex::c_16;
             ProgramDescriptor desc;
             const auto add_cb = [&](std::uint32_t index, tt::DataFormat fmt, std::uint32_t pages) {
                 const std::uint32_t page = tt::tile_size(fmt);
@@ -115,11 +113,8 @@ struct RoundingDeviceOperation {
                     .remote_format_descriptors = {},
                 });
             };
-            add_cb(cb_x, tt::DataFormat::Float32, 2);
-            add_cb(cb_amax, tt::DataFormat::Float32, 2);
-            add_cb(cb_y, tt::DataFormat::Float32, 2);
-            add_cb(cb_in, tt::DataFormat::Float16_b, 1);
-            add_cb(cb_out, tt::DataFormat::Float16_b, 1);
+            add_cb(cb_in, tt::DataFormat::UInt16, 2);
+            add_cb(cb_out, tt::DataFormat::UInt16, 2);
 
             const auto kernel = [&](const char* text) {
                 KernelDescriptor k;
@@ -129,11 +124,11 @@ struct RoundingDeviceOperation {
                 return k;
             };
             KernelDescriptor reader = kernel(kernel_sources::reader);
-            reader.compile_time_args = {cb_in, cb_x, cb_amax, attrs.variant == Variant::fp4_e4m3_16 ? 1U : 0U};
+            reader.compile_time_args = {cb_in};
             TensorAccessorArgs(*src).append_to(reader.compile_time_args);
             reader.config = ReaderConfigDescriptor{};
             KernelDescriptor writer = kernel(kernel_sources::writer);
-            writer.compile_time_args = {cb_y, cb_out};
+            writer.compile_time_args = {cb_out};
             TensorAccessorArgs(*dst).append_to(writer.compile_time_args);
             writer.config = WriterConfigDescriptor{};
             KernelDescriptor compute = kernel(kernel_sources::compute);
@@ -144,17 +139,10 @@ struct RoundingDeviceOperation {
                 static_cast<std::uint32_t>(k.base),
                 k.j_mant,
                 static_cast<std::uint32_t>(k.kfloor),
-                cb_x,
-                cb_amax,
-                cb_y};
-            ComputeConfigDescriptor::UnpackToDestModes to_dest(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-            to_dest[cb_x] = UnpackToDestMode::UnpackToDestFp32;
-            to_dest[cb_amax] = UnpackToDestMode::UnpackToDestFp32;
+                cb_in,
+                cb_out};
             compute.config = ComputeConfigDescriptor{
-                .math_fidelity = MathFidelity::HiFi4,
-                .fp32_dest_acc_en = true,
-                .unpack_to_dest_mode = std::move(to_dest),
-                .math_approx_mode = false};
+                .math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true, .math_approx_mode = false};
 
             for (std::uint32_t i = 0, done = 0; i < num_cores; ++i) {
                 const CoreCoord core = {i / grid.y, i % grid.y};

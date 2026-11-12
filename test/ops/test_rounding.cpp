@@ -692,3 +692,15 @@ TEST_CASE("time per call") {
         }
     }
 }
+
+// Under TT_METAL_MOCK_CLUSTER_DESC_PATH (no device): each variant's program is built and its kernels JIT-compiled,
+// in place and into a separate output. Excluded from rounding_device; a kernel edit's compile check.
+TEST_CASE("mock: the kernels compile") {
+    const auto spec = bf16_spec({32, 512});
+    const ttnn::Tensor in = ttnn::create_device_tensor(spec, &device());
+    const ttnn::Tensor out = ttnn::create_device_tensor(spec, &device());
+    for (const Op* op : ops) {
+        run(*op, in, in);
+        run(*op, in, out);
+    }
+}

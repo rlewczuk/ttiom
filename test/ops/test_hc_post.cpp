@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// ttiom::ops::hc_post on the device, bit for bit against dense::hc::post (the composite it replaces) on the same
+// ttiom::ops::hc_post on the device, bit for bit against hc_reference::post (the composite it replaced) on the same
 // device tensors, and within 1e-6 · Σ|terms| of a host double reference. Inputs from fixed seeds: full-mantissa fp32
 // residual and mix columns at the column pitch, the mixes' other elements junk unless a case says otherwise; x bf16
 // (host-rounded) or fp32.
@@ -29,6 +29,7 @@
 
 #include "dense/hc.hpp"
 #include "device_fixture.hpp"
+#include "hc_reference.hpp"
 #include "ttiom/ops/hc_post.hpp"
 
 using ttiom::ops::hc_post;
@@ -126,10 +127,10 @@ struct Site {
         out(ttnn::create_device_tensor(spec(rows, 4 * W, DataType::FLOAT32, memory), &device())) {}
 
     void call() const { hc_post(x, residual, post, comb, out); }
-    // hc::post on the same inputs, into a new tensor.
+    // hc_reference::post on the same inputs, into a new tensor.
     Floats today() const {
         const ttnn::Tensor want = ttnn::create_device_tensor(spec(rows, 4 * W), &device());
-        ttiom::dense::hc::post(x, residual, post, comb, want);
+        ttiom::test::hc_reference::post(x, residual, post, comb, want);
         return want.to_vector<float>();
     }
     void write(const Host& h) {
@@ -143,7 +144,7 @@ struct Site {
     }
 };
 
-// The largest |got − want| / Σ|terms| against the host double reference, in hc::post's order of terms.
+// The largest |got − want| / Σ|terms| against the host double reference, in hc_reference::post's order of terms.
 double worst_rel(const Host& h, const Floats& got) {
     REQUIRE(got.size() == h.residual.size());
     double worst = 0;
@@ -215,7 +216,7 @@ void check_bitwise(const std::string& what, const Floats& got, const Floats& wan
         what,
         ": ",
         d.count,
-        " values differ from hc::post, largest ",
+        " values differ from hc_reference::post, largest ",
         d.max_ulp,
         " ulp, first at ",
         d.first,
@@ -232,7 +233,7 @@ TEST_CASE("smoke: R = 32, x bf16, against the host reference") {
     check_bound("smoke", h, site.out.to_vector<float>());
 }
 
-TEST_CASE("bitwise equal to hc::post at R = 32, x bf16 and fp32, in DRAM and in L1") {
+TEST_CASE("bitwise equal to the composite hc_reference::post at R = 32, x bf16 and fp32, in DRAM and in L1") {
     for (const bool bf16 : {true, false}) {
         const Host h = make_host(32, bf16, bf16 ? 2 : 3);
         for (const MemoryConfig* memory : {&dram, &l1}) {

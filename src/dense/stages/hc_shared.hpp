@@ -17,7 +17,8 @@ namespace ttiom::dense {
 
 // HC's tensors in Buffers, added by whichever HC factory runs first (zero-filled; one_hot_pre_mix's rows [1,0,0,0]),
 // the mixes at hc::kColumnPitch ([1,1,R,128], comb [1,1,R,512]),
-// plus the scratch hc_pre_out ([1,1,R,5120] fp32, the norms' input) and hc_mixes ([1,1,R,24] fp32).
+// plus the scratch hc_pre_out ([1,1,R,5120] fp32, the norms' input) and hc_mixes ([1,1,R,24] fp32, the projection).
+// The mixes and hc_mixes are L1-interleaved at R = 32 and DRAM-interleaved otherwise; hc_pre_out is always in DRAM.
 struct HcBuffers {
     ttnn::Tensor &attn_mix_pre, &attn_mix_post, &attn_mix_comb;
     ttnn::Tensor &ffn_mix_post, &ffn_mix_comb;

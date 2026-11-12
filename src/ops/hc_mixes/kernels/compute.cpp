@@ -2,7 +2,8 @@
 //
 // ttiom hc_mixes: compute, fp32 Dest (hc_mixes.cpp has every value's path). Per unit, over its Kc K tiles:
 //   1. split: x unpacked straight to Dest twice; hi = typecast fp32 → bf16 (round to nearest even, low bits masked:
-//      hc::split's LLK), lo = typecast(x − hi) with the subtraction on the SFPU; both packed to bf16 CBs, exactly;
+//      the composite split's LLK), lo = typecast(x − hi) with the subtraction on the SFPU; both packed to bf16 CBs,
+//      exactly;
 //   2. Σ x²: x² per element on the SFPU, added in ascending k into one fp32 Dest tile, packed as partial 0;
 //   3. the projection: hi·fn_hi + hi·fn_lo + lo·fn_hi per K tile, ascending k, at HiFi4 into one fp32 Dest tile (x in
 //      in0/srcB, the weight in in1/srcA, as ttnn::matmul), packed as partial 1.

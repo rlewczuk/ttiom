@@ -9,7 +9,8 @@ namespace ttiom::ops {
 // HC's post step (hc::post) in one multi-core program, for j = 0..3 and every row r < R and column c < W:
 //   out[r, j·W + c] = post_mix[r, 32·j] · x[r, c] + Σ_i comb[r, 32·(4i + j)] · residual[r, i·W + c],
 // the terms added in the order post · x, then i = 0..3, in fp32: the same SFPU operations on the same operands as
-// hc::post's multiply and addcmuls, so the output equals hc::post's bit for bit. Enqueued on CQ0; allocates nothing.
+// the TTNN composite's multiply and addcmuls (test/ops/hc_reference), so the output equals it bit for bit. Enqueued
+// on CQ0; allocates nothing.
 //
 // | Tensor   | Shape                                    | Dtype               | Layout | Memory                  |
 // |----------|------------------------------------------|---------------------|--------|-------------------------|

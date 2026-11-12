@@ -15,7 +15,6 @@
 #include <iostream>
 #include <span>
 #include <string>
-#include <tuple>
 #include <vector>
 
 #include <ttnn/operations/copy/typecast/typecast.hpp>
@@ -32,73 +31,13 @@ namespace hc = ttiom::dense::hc;
 
 namespace {
 
-// Golden `in` rows of layer 1, every other value scaled by √2 to fill all 24 significand bits (as check_split).
+// Golden `in` rows of layer 1, every other value scaled by √2 to fill all 24 significand bits.
 std::vector<float> full_mantissa_streams(const Golden& g, std::int64_t rows) {
     std::vector<float> v = g.rows(1, "in", 0, rows).data;
     for (std::size_t i = 0; i < v.size(); i += 2) {
         v[i] *= 1.4142135f;
     }
     return v;
-}
-
-// hc::split on the device equals split_bf16 bit for bit but for the sign of a zero, on golden `in` rows of layer 1
-// (bf16 values, so lo is 0), every other one scaled by √2 to fill all 24 significand bits, and ties, −0, carries into
-// the exponent, a subnormal neighbour and the largest finite value.
-void check_split(const Golden& g, ttnn::MeshDevice& device) {
-    constexpr std::uint32_t rows = 32;
-    constexpr std::uint32_t width = kHc * kDim;
-    std::vector<float> v = full_mantissa_streams(g, rows);
-    constexpr std::array<std::uint32_t, 10> special{
-        0x3F808000U,
-        0x3F818000U,
-        0x3F808001U,
-        0x3F7FFFFFU,
-        0x80000000U,
-        0xBF818000U,
-        0x00800001U,
-        0x7F7FFFFFU,
-        0x3F804081U,
-        0xC2C80123U};
-    for (std::size_t i = 0; i < special.size(); ++i) {
-        v[(i * 997) + 5] = std::bit_cast<float>(special[i]);
-    }
-    std::vector<std::uint16_t> hi(v.size()), lo(v.size());
-    hc::split_bf16(v, hi, lo);
-    const ttnn::Tensor x = fp32_tile(v, rows, width, device);
-    const tt::tt_metal::TensorSpec bf16(
-        ttnn::Shape({1, 1, rows, width}),
-        tt::tt_metal::TensorLayout(
-            ttnn::DataType::BFLOAT16, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
-    const ttnn::Tensor dh = ttnn::create_device_tensor(bf16, &device);
-    const ttnn::Tensor dl = ttnn::create_device_tensor(bf16, &device);
-    hc::split(x, dh, dl);
-    for (const auto& [name, got, want] : {std::tuple{"hi", &dh, &hi}, std::tuple{"lo", &dl, &lo}}) {
-        const std::string half = name;
-        CAPTURE(half);
-        const std::vector<bfloat16> d = got->to_vector<bfloat16>();
-        REQUIRE(d.size() == want->size());
-        std::size_t differ = 0, first = 0;
-        for (std::size_t i = 0; i < d.size(); ++i) {
-            // The sign of a zero aside: the device's typecast turns −0 into +0, which no product or sum can see.
-            const auto bits = std::bit_cast<std::uint16_t>(d[i]);
-            const bool zeros = ((bits | (*want)[i]) & 0x7FFFU) == 0;
-            if (bits != (*want)[i] && !zeros) {
-                first = differ == 0 ? i : first;
-                ++differ;
-            }
-        }
-        CHECK_MESSAGE(
-            differ == 0,
-            differ,
-            " differ, the first at ",
-            first,
-            ": value ",
-            v[first],
-            " device ",
-            std::bit_cast<std::uint16_t>(d[first]),
-            " host ",
-            (*want)[first]);
-    }
 }
 
 // The largest |got − want| / Σ|terms| over the values, against a host double reference (`want`, `scale` = Σ|terms|).
@@ -113,10 +52,11 @@ double worst_rel(std::span<const float> got, std::span<const double> want, std::
     return worst;
 }
 
-// hc::pre and hc::post keep the streams fp32 (HC spec § Numerics): at R = 32, on full-mantissa fp32 streams and layer
-// 1's golden fp32 mixes, each output value is within 1e-6 · Σ|terms| of a host double reference. fp32's at most 9
-// roundings stay below 9 · 2^-24 ≈ 5.4e-7; a TF32 operand (2^-11) or a bf16 stream (2^-8) misses by 400 × or more,
-// which the golden bounds (5e-3, over REF's own bf16 roundings) cannot see. post's x is bf16, as attn_out is.
+// hc::pre and hc::post (the hc_pre and hc_post ops) keep the streams fp32 (HC spec § Numerics): at R = 32, on
+// full-mantissa fp32 streams and layer 1's golden fp32 mixes, each output value is within 1e-6 · Σ|terms| of a host
+// double reference. fp32's at most 9 roundings stay below 9 · 2^-24 ≈ 5.4e-7; a TF32 operand (2^-11) or a bf16 stream
+// (2^-8) misses by 400 × or more, which the golden bounds (5e-3, over REF's own bf16 roundings) cannot see. post's x is
+// bf16, as attn_out is.
 void check_pre_post(const Golden& g, ttnn::MeshDevice& device) {
     constexpr std::uint32_t rows = 32;
     constexpr std::size_t R = rows, W = kDim, S = kHc;
@@ -194,7 +134,6 @@ void check_pre_post(const Golden& g, ttnn::MeshDevice& device) {
 TEST_SUITE("hc") {
     TEST_CASE("HC: golden s2 at 0") {
         BlocksCase c;
-        check_split(c->s2, c->stack.device());
         check_pre_post(c->s2, c->stack.device());
         check_rms_scale(c->s2, c->stack.device(), 32);
         check_hc_golden(*c, c->s2, 0, schedules_of("s2"));

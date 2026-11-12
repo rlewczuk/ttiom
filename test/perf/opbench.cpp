@@ -63,6 +63,7 @@
 #include "dense/hc.hpp"
 #include "dense/stages/attention/rope.hpp"
 #include "dense/stages/compute_config.hpp"
+#include "hc_reference.hpp"
 #include "ops/hc_mixes/hc_mixes_detail.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/ops/hc_post.hpp"
@@ -87,6 +88,7 @@ using ttiom::dense::matmul_config;
 using ttnn::Tensor;
 namespace mm = ttnn::operations::matmul;
 namespace hc = ttiom::dense::hc;
+namespace hc_reference = ttiom::test::hc_reference;
 namespace ds = ttiom::dense::ds;
 
 constexpr std::uint32_t R = 32;         // decode rows
@@ -202,7 +204,7 @@ double rel_l2(const Tensor& a, const Tensor& b) {
 }
 
 // A view of t's DRAM-interleaved TILE buffer with another logical shape of the same pages in the same order (as
-// hc::halves_view): [1,1,32,20480]'s pages are its 640 tile columns, [1,S,32,20480/S]'s batch-major, the same order.
+// hc::page_view): [1,1,32,20480]'s pages are its 640 tile columns, [1,S,32,20480/S]'s batch-major, the same order.
 // The view carries its parent, so a Case that captures the view keeps the borrowed buffer alive.
 struct PageView {
     Tensor view, parent;
@@ -475,7 +477,7 @@ void add_head(Table& t) {
          }});
 }
 
-// ---- HC's mixes projection: x [R,20480] (bf16 hi, lo) · fn [20480,24] (hi, lo), fp32 HiFi4 (hc.cpp mixes) ----------
+// ---- HC's mixes projection: x [R,20480] (bf16 hi, lo) · fn [20480,24] (hi, lo), fp32 HiFi4 (mix_projection) --------
 
 constexpr std::uint32_t kStreamsW = 4 * kDim;  // 20480
 constexpr auto kMixes = static_cast<std::uint32_t>(hc::kMixes);
@@ -483,8 +485,8 @@ constexpr auto kPitch = static_cast<std::uint32_t>(hc::kColumnPitch);  // the mi
 
 float bf16_value(std::uint16_t bits) { return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16); }
 
-// x and fn split into bf16 halves on the host (hc::split_bf16), as hc::split and the loader do; kept as the fp32 values
-// of the halves so that they can be stacked and padded.
+// x and fn split into bf16 halves on the host (hc::split_bf16), as hc_reference::mix_projection and the loader do;
+// kept as the fp32 values of the halves so that they can be stacked and padded.
 struct MixOperands {
     std::vector<float> x_hi, x_lo, fn_hi, fn_lo;  // [R, 20480], [20480, 24]
 
@@ -613,8 +615,7 @@ void add_hc_mixes(Table& t) {
     t.push_back({"hc_mixes/stacked-matmul", 20, 0, [stacked](ttnn::MeshDevice& d) { return stacked(d, false); }});
 }
 
-// ---- hc_mixes op: ttiom::ops::hc_mixes against the composite it replaces (hc::split, 3 products, 2 adds, × rms_scale)
-// -
+// ---- hc_mixes op: ttiom::ops::hc_mixes against the composite it replaced (hc_reference::mix_projection) ------------
 
 struct HcMixesOp {
     static constexpr float kEps = 1e-6f;  // norm_eps
@@ -635,13 +636,7 @@ struct HcMixesOp {
 
     void op(std::uint32_t chunks) const { ttiom::ops::detail::hc_mixes(streams, fn_hi, fn_lo, kEps, mixes, chunks); }
 
-    void composite() const {
-        hc::split(streams, x_hi, x_lo);
-        project(x_hi, fn_hi, today);
-        ttnn::add(today, project(x_hi, fn_lo, std::nullopt), std::nullopt, std::nullopt, today);
-        ttnn::add(today, project(x_lo, fn_hi, std::nullopt), std::nullopt, std::nullopt, today);
-        ttnn::multiply(today, hc::rms_scale(streams, kEps), std::nullopt, std::nullopt, today);
-    }
+    void composite() const { hc_reference::mix_projection(streams, fn_hi, fn_lo, kEps, x_hi, x_lo, today); }
 };
 
 // op-*: the op at the grid's default C (check: rel L2 to the composite); op-r32-c<C>: the C sweep at R = 32.
@@ -710,13 +705,13 @@ void add_rms(Table& t) {
                  }});
 }
 
-// ---- hc_column: HC's column(mix, c) and the products with it (hc.cpp pre, post) ------------------------------------
+// ---- hc_column: the composites' column(mix, c) and the products with it (hc_reference pre, post) -------------------
 
 void add_hc_column(Table& t) {
-    // today: hc::column of a mix at the column pitch, a tile-aligned slice
+    // today: hc_reference::column of a mix at the column pitch, a tile-aligned slice
     t.push_back({"hc_column/today", 20, 0, [](ttnn::MeshDevice& d) {
                      const Tensor mix = rnd(d, {R, 4 * kPitch}, DataType::FLOAT32);
-                     return Case{.run = [=] { hc::column(mix, 2); }};
+                     return Case{.run = [=] { hc_reference::column(mix, 2); }};
                  }});
     // unaligned: the slice of a [R,4] fp32 mix before the pitch (untilize, slice, tilize inside the op)
     t.push_back({"hc_column/unaligned", 20, 0, [](ttnn::MeshDevice& d) {
@@ -726,7 +721,7 @@ void add_hc_column(Table& t) {
     const auto operands = [](ttnn::MeshDevice& d) {
         const Tensor mix = rnd(d, {R, 4 * kPitch}, DataType::FLOAT32);
         return std::array<Tensor, 3>{
-            rnd(d, {R, kDim}, DataType::FLOAT32), hc::column(mix, 2), zeros(d, {R, kDim}, DataType::FLOAT32)};
+            rnd(d, {R, kDim}, DataType::FLOAT32), hc_reference::column(mix, 2), zeros(d, {R, kDim}, DataType::FLOAT32)};
     };
     t.push_back({"hc_column/multiply", 20, 0, [operands](ttnn::MeshDevice& d) {
                      const auto [x, col, y] = operands(d);
@@ -760,32 +755,23 @@ void add_hc(Table& t) {
                      const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
                      return Case{.run = [=] { hc::rms_scale(streams, kEps); }};
                  }});
-    // The whole of Block.hc_mixes: split, the 3 products, rms_scale and the Sinkhorn split (20 iterations, compiled
+    // The whole of Block.hc_mixes: the hc_mixes op and the Sinkhorn split (20 iterations, compiled
     // in; scale and base are runtime arguments, so their values do not change the time).
-    t.push_back({"hc/mixes", 20, 0, [kEps](ttnn::MeshDevice& d) {
-                     const MixOperands o;
-                     const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
-                     const Tensor fn_hi = upload(d, o.fn_hi, {kStreamsW, kMixes}, DataType::BFLOAT16);
-                     const Tensor fn_lo = upload(d, o.fn_lo, {kStreamsW, kMixes}, DataType::BFLOAT16);
-                     const Tensor x_hi = zeros(d, {R, kStreamsW}, DataType::BFLOAT16);
-                     const Tensor x_lo = zeros(d, {R, kStreamsW}, DataType::BFLOAT16);
-                     const Tensor m = zeros(d, {R, kMixes}, DataType::FLOAT32);
-                     const Tensor pre = zeros(d, {R, 4 * kPitch}, DataType::FLOAT32);
-                     const Tensor post = zeros(d, {R, 4 * kPitch}, DataType::FLOAT32);
-                     const Tensor comb = zeros(d, {R, 16 * kPitch}, DataType::FLOAT32);
-                     ttiom::ops::SinkhornParams params{
-                         .scale = {1.0f, 1.0f, 1.0f}, .base = {}, .iters = 20, .eps = kEps};
-                     return Case{.run = [=] {
-                         hc::mixes(
-                             streams,
-                             {.fn_hi = fn_hi, .fn_lo = fn_lo, .sinkhorn = params},
-                             {.x_hi = x_hi, .x_lo = x_lo, .mixes = m},
-                             kEps,
-                             pre,
-                             post,
-                             comb);
-                     }};
-                 }});
+    t.push_back(
+        {"hc/mixes", 20, 0, [kEps](ttnn::MeshDevice& d) {
+             const MixOperands o;
+             const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
+             const Tensor fn_hi = upload(d, o.fn_hi, {kStreamsW, kMixes}, DataType::BFLOAT16);
+             const Tensor fn_lo = upload(d, o.fn_lo, {kStreamsW, kMixes}, DataType::BFLOAT16);
+             const Tensor m = zeros(d, {R, kMixes}, DataType::FLOAT32);
+             const Tensor pre = zeros(d, {R, 4 * kPitch}, DataType::FLOAT32);
+             const Tensor post = zeros(d, {R, 4 * kPitch}, DataType::FLOAT32);
+             const Tensor comb = zeros(d, {R, 16 * kPitch}, DataType::FLOAT32);
+             ttiom::ops::SinkhornParams params{.scale = {1.0f, 1.0f, 1.0f}, .base = {}, .iters = 20, .eps = kEps};
+             return Case{.run = [=] {
+                 hc::mixes(streams, {.fn_hi = fn_hi, .fn_lo = fn_lo, .sinkhorn = params}, kEps, m, pre, post, comb);
+             }};
+         }});
 }
 
 // ---- the head's tail: logits untilize + copy, argmax (head.cpp:106-108) -------------------------------------------
@@ -1059,10 +1045,10 @@ void add_attn_glue(Table& t) {
                  }});
 }
 
-// ---- hc_post: ttiom::ops::hc_post against hc/post (today), R = 32 --------------------------------------------------
+// ---- hc_post: ttiom::ops::hc_post against hc_reference::post (the composite), R = 32 -------------------------------
 
 void add_hc_post(Table& t) {
-    // The operands of hc/post (the same seeds), the mixes in DRAM (as split_sinkhorn writes them today) or in L1.
+    // The operands of hc/post (the same seeds), the mixes in DRAM (prefill) or in L1 (decode).
     const auto bench = [](DataType x_dtype, bool l1_mixes) {
         return [=](ttnn::MeshDevice& d) {
             const Tensor x = rnd(d, {R, kDim}, x_dtype);
@@ -1078,7 +1064,7 @@ void add_hc_post(Table& t) {
             const Tensor want = zeros(d, {R, kStreamsW}, DataType::FLOAT32);
             const auto run = [=] { ttiom::ops::hc_post(x, residual, post, comb, out); };
             return Case{.run = run, .differing = [=] {
-                            hc::post(x, residual, post, comb, want);
+                            hc_reference::post(x, residual, post, comb, want);
                             run();
                             return differing(out, want);
                         }};
@@ -1089,10 +1075,10 @@ void add_hc_post(Table& t) {
     t.push_back({"hc_post/op-l1mix", 20, 0, bench(DataType::BFLOAT16, true)});
 }
 
-// ---- hc_pre: ttiom::ops::hc_pre against hc/pre (today), R = 32 ----------------------------------------------------
+// ---- hc_pre: ttiom::ops::hc_pre against hc_reference::pre (the composite), R = 32 ----------------------------------
 
 void add_hc_pre(Table& t) {
-    // The operands of hc/pre (the same seeds), the mix in DRAM (as split_sinkhorn writes it today) or in L1.
+    // The operands of hc/pre (the same seeds), the mix in DRAM (prefill) or in L1 (decode).
     const auto bench = [](bool l1_mix) {
         return [=](ttnn::MeshDevice& d) {
             const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
@@ -1104,7 +1090,7 @@ void add_hc_pre(Table& t) {
             const Tensor want = zeros(d, {R, kDim}, DataType::FLOAT32);
             const auto run = [=] { ttiom::ops::hc_pre(streams, mix, out); };
             return Case{.run = run, .differing = [=] {
-                            hc::pre(streams, mix, want);
+                            hc_reference::pre(streams, mix, want);
                             run();
                             return differing(out, want);
                         }};

@@ -45,11 +45,13 @@ set_tests_properties(segment_profile PROPERTIES FAIL_REGULAR_EXPRESSION "markers
 # and alone on the machine.
 add_executable(opbench
         opbench.cpp
+        ${PROJECT_SOURCE_DIR}/test/ops/hc_reference.cpp
 )
 
 target_include_directories(opbench
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/ops
 )
 
 target_link_libraries(opbench

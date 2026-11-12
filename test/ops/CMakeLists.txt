@@ -64,6 +64,7 @@ ttiom_add_test(NAME dense_op_tile_row_write_device COMMAND test_ops_tile_row_wri
 
 add_executable(test_ops_hc_post
         test_hc_post.cpp
+        hc_reference.cpp
 )
 
 target_include_directories(test_ops_hc_post
@@ -84,6 +85,7 @@ ttiom_add_test(NAME dense_op_hc_post_long COMMAND test_ops_hc_post LABEL long TI
 
 add_executable(test_ops_hc_mixes
         test_hc_mixes.cpp
+        hc_reference.cpp
 )
 
 target_include_directories(test_ops_hc_mixes
@@ -107,6 +109,7 @@ ttiom_add_test(NAME dense_op_hc_mixes_long COMMAND test_ops_hc_mixes --test-case
 
 add_executable(test_ops_hc_pre
         test_hc_pre.cpp
+        hc_reference.cpp
 )
 
 target_include_directories(test_ops_hc_pre

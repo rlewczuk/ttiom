@@ -9,12 +9,12 @@ namespace ttiom::ops {
 // Block.hc_mixes before its Sinkhorn split (model.py 950-957), in one multi-core program:
 //   mixes[r, c] = (Σ_k x[r,k] · fn[k,c]) · rsqrt(Σ_k x[r,k]² / K + norm_eps),   K = 20480, c < 24,
 // the projection as x_hi·fn_hi + x_hi·fn_lo + x_lo·fn_hi of bf16 halves (docs/architecture.md § 3.9): x split on the
-// SFPU (hi = bf16(x) to nearest even, lo = bf16(x − hi), as hc::split), the products at HiFi4 into fp32, Σ x² and the
-// scale in fp32 on the SFPU. K is split into chunks over the cores; the partial sums are added in fp32 on one reducer
-// core per 32-row tile, in a fixed order that depends on the core grid alone (Reproducible Mode), so a row's result
-// is the same at every R.
-// Enqueued on CQ0; allocates nothing (the partials travel between the cores' L1); `norm_eps` is compiled into the
-// program, the buffer addresses are runtime arguments, so a program-cache hit and a trace replay work.
+// SFPU (hi = bf16(x) to nearest even, lo = bf16(x − hi), as the composite's split), the products at HiFi4 into fp32, Σ
+// x² and the scale in fp32 on the SFPU. K is split into chunks over the cores; the partial sums are added in fp32 on
+// one reducer core per 32-row tile, in a fixed order that depends on the core grid alone (Reproducible Mode), so a
+// row's result is the same at every R. Enqueued on CQ0; allocates nothing (the partials travel between the cores' L1);
+// `norm_eps` is compiled into the program, the buffer addresses are runtime arguments, so a program-cache hit and a
+// trace replay work.
 //
 // | Tensor       | Shape                                          | Dtype    | Layout | Memory                  |
 // |--------------|------------------------------------------------|----------|--------|-------------------------|

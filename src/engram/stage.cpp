@@ -239,7 +239,7 @@ void EngramStage::add(int layer, ttnn::Tensor& streams) {
     }
 
     // model.py 355-360, per (row, stream), in fp32: every binary op has fp32 operands only (a bf16 operand next to
-    // an fp32 one makes the fp32 one TF32, hc::split's note), so key and value are cast first.
+    // an fp32 one makes the fp32 one TF32, ffn_add.cpp's note), so key and value are cast first.
     const ttnn::Tensor& k = s.k32;
     const ttnn::Tensor& p = s.product;
     // rsqrt(sum / 5120 + eps) in place, as hc::rms_scale computes it.

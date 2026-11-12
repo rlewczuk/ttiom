@@ -2,8 +2,8 @@
 
 // ttiom::ops::hc_mixes. The `partition: …` cases are host only (dense_op_hc_mixes_host): the K partition and the
 // reducer order of hc_mixes_partition on several grids. The `device: …` cases (dense_op_hc_mixes_long) run the op
-// against a host fp64 reference of the exact fp32 formula and against today's composite (hc::mixes), on golden s2
-// streams of layer 1 and the Device Pack's layer 1 hc_attn_fn / hc_ffn_fn.
+// against a host fp64 reference of the exact fp32 formula and against the composite it replaced
+// (hc_reference::mix_projection), on golden s2 streams of layer 1 and the Device Pack's layer 1 hc_attn_fn / hc_ffn_fn.
 
 #include <doctest/doctest.h>
 
@@ -34,6 +34,7 @@
 #include "dense/weights.hpp"
 #include "device_fixture.hpp"
 #include "golden.hpp"
+#include "hc_reference.hpp"
 #include "ops/hc_mixes/partition.hpp"
 #include "test_paths.hpp"
 #include "ttiom/loader/device_pack.hpp"
@@ -365,25 +366,14 @@ struct Site {
     }
 };
 
-// Today's composite on the same inputs: hc::mixes, whose scratch.mixes split_sinkhorn leaves as it is.
+// The composite the op replaced on the same inputs: hc_reference::mix_projection (hc::mixes before Sinkhorn).
 Floats composite(const Site& s, const Weight& w, float eps) {
     const auto t = [&](std::uint32_t width, DataType dtype) {
         return ttnn::create_device_tensor(spec(s.rows, width, dtype), &device());
     };
     const ttnn::Tensor x_hi = t(kK, DataType::BFLOAT16), x_lo = t(kK, DataType::BFLOAT16),
                        m = t(kMix, DataType::FLOAT32);
-    const ttnn::Tensor pre = t(4 * hc::kColumnPitch, DataType::FLOAT32),
-                       post = t(4 * hc::kColumnPitch, DataType::FLOAT32),
-                       comb = t(16 * hc::kColumnPitch, DataType::FLOAT32);
-    const ttiom::ops::SinkhornParams sinkhorn{.scale = {1, 1, 1}, .base = {}, .iters = 20, .eps = 1e-6F};
-    hc::mixes(
-        s.streams,
-        {.fn_hi = w.hi, .fn_lo = w.lo, .sinkhorn = sinkhorn},
-        {.x_hi = x_hi, .x_lo = x_lo, .mixes = m},
-        eps,
-        pre,
-        post,
-        comb);
+    ttiom::test::hc_reference::mix_projection(s.streams, w.hi, w.lo, eps, x_hi, x_lo, m);
     return read(m);
 }
 

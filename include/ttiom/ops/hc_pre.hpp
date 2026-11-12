@@ -8,8 +8,9 @@ namespace ttiom::ops {
 
 // HC's pre-mix (hc::pre) in one multi-core program, for every row r < R and column c < W:
 //   out[r, c] = Σ_s pre_mix[r, 32·s] · streams[r, s·W + c],
-// the terms added in the order s = 0..3, in fp32: the same SFPU operations on the same operands as hc::pre's multiply
-// and addcmuls, so the output equals hc::pre's bit for bit. Enqueued on CQ0; allocates nothing.
+// the terms added in the order s = 0..3, in fp32: the same SFPU operations on the same operands as the TTNN
+// composite's multiply and addcmuls (test/ops/hc_reference), so the output equals it bit for bit. Enqueued on CQ0;
+// allocates nothing.
 //
 // | Tensor  | Shape                                    | Dtype   | Layout | Memory                  |
 // |---------|------------------------------------------|---------|--------|-------------------------|

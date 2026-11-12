@@ -10,18 +10,25 @@
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
+#include <ttnn/types.hpp>
 
 namespace ttiom::dense {
 
 namespace {
 
-ttnn::Tensor zeros(StageEnv& env, int width) {
+// The mixes' memory: L1 in the decode segments (R = 32: hc_post and hc_pre read them ≈ 14 µs and 3.6 µs faster per
+// call than from DRAM, one 4 KB page per bank), DRAM at prefill's R, where they would take ≈ 120 KB of L1 per core.
+tt::tt_metal::MemoryConfig mix_memory(const StageEnv& env) {
+    return env.R == 32 ? ttnn::L1_MEMORY_CONFIG : tt::tt_metal::MemoryConfig{};
+}
+
+ttnn::Tensor zeros(StageEnv& env, int width, const tt::tt_metal::MemoryConfig& memory) {
     return ttnn::zeros(
         ttnn::Shape({1, 1, static_cast<std::uint32_t>(env.R), static_cast<std::uint32_t>(width)}),
         ttnn::DataType::FLOAT32,
         ttnn::Layout::TILE,
         std::ref(env.device),
-        tt::tt_metal::MemoryConfig{});
+        memory);
 }
 
 ttnn::Tensor one_hot(StageEnv& env) {
@@ -32,7 +39,7 @@ ttnn::Tensor one_hot(StageEnv& env) {
     const tt::tt_metal::TensorSpec spec(
         ttnn::Shape({1, 1, static_cast<std::uint32_t>(env.R), kStreams * hc::kColumnPitch}),
         tt::tt_metal::TensorLayout(
-            ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+            ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mix_memory(env)));
     return ttnn::Tensor::from_vector(hc::to_columns(rows, kStreams), spec, &env.device);
 }
 
@@ -61,14 +68,15 @@ HcBuffers hc_buffers(StageEnv& env) {
         b.get("pre_mix");
     } catch (const std::out_of_range&) {
         for (const char* name : {"attn_mix_pre", "attn_mix_post", "ffn_mix_post", "pre_mix"}) {
-            b.add(name, zeros(env, kStreams * hc::kColumnPitch));
+            b.add(name, zeros(env, kStreams * hc::kColumnPitch, mix_memory(env)));
         }
         for (const char* name : {"attn_mix_comb", "ffn_mix_comb"}) {
-            b.add(name, zeros(env, kStreams * kStreams * hc::kColumnPitch));
+            b.add(name, zeros(env, kStreams * kStreams * hc::kColumnPitch, mix_memory(env)));
         }
         b.add("one_hot_pre_mix", one_hot(env));
-        b.add("hc_pre_out", zeros(env, env.args.dim));
-        b.add("hc_mixes", zeros(env, hc::kMixes));
+        // DRAM at every R: block_norm's row_sum reads hc_pre_out through a DRAM page view.
+        b.add("hc_pre_out", zeros(env, env.args.dim, tt::tt_metal::MemoryConfig{}));
+        b.add("hc_mixes", zeros(env, hc::kMixes, mix_memory(env)));
     }
     return {
         .attn_mix_pre = b.get("attn_mix_pre"),

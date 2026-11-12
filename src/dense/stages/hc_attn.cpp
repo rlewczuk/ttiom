@@ -2,12 +2,11 @@
 
 // The attention's hyper-connection, in A_L after the Engram add (model.py 970-978; HC spec § Stages): the attention
 // mixes of the streams into attn_mix_*, hc_pre with the lagged pre-mix (block L−1's FFN pre, the one-hot at block 0),
-// attn_norm into attn_in. x's halves for the mixes sit on streams_mid, idle until hc_ffn's hc_post writes it.
+// attn_norm into attn_in.
 
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "dense/hc.hpp"
@@ -23,7 +22,6 @@ public:
     explicit HcAttn(StageEnv& env) :
         env_(env),
         hc_(hc_buffers(env)),
-        halves_(hc::halves_view(env.buffers.streams_mid)),
         norm_eps_(static_cast<float>(env.args.norm_eps)),
         layers_(hc_sublayers(env, "hc_attn", "attn_norm.weight")) {}
 
@@ -39,8 +37,8 @@ public:
         hc::mixes(
             b.streams,
             {.fn_hi = *w.fn_hi, .fn_lo = *w.fn_lo, .sinkhorn = w.sinkhorn},
-            {.x_hi = halves_.first, .x_lo = halves_.second, .mixes = hc_.hc_mixes},
             norm_eps_,
+            hc_.hc_mixes,
             hc_.attn_mix_pre,
             hc_.attn_mix_post,
             hc_.attn_mix_comb);
@@ -55,7 +53,6 @@ public:
 private:
     StageEnv& env_;
     HcBuffers hc_;
-    std::pair<ttnn::Tensor, ttnn::Tensor> halves_;  // x_hi, x_lo on streams_mid
     float norm_eps_;
     std::vector<std::optional<HcSublayer>> layers_;  // by layer; empty at identity layers
 };

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// ttiom::ops::hc_pre on the device, bit for bit against dense::hc::pre (the composite it replaces) on the same device
-// tensors, and within 1e-6 · Σ|terms| of a host double reference. Inputs from fixed seeds: full-mantissa fp32
+// ttiom::ops::hc_pre on the device, bit for bit against hc_reference::pre (the composite it replaced) on the same
+// device tensors, and within 1e-6 · Σ|terms| of a host double reference. Inputs from fixed seeds: full-mantissa fp32
 // streams of both signs across exponents with zeros of both signs, and the mix columns placed by hc::to_columns, its
 // other elements junk unless a case says otherwise.
 
@@ -28,6 +28,7 @@
 
 #include "dense/hc.hpp"
 #include "device_fixture.hpp"
+#include "hc_reference.hpp"
 #include "ttiom/ops/hc_pre.hpp"
 
 using ttiom::ops::hc_pre;
@@ -117,10 +118,10 @@ struct Site {
         out(ttnn::create_device_tensor(spec(rows, W, DataType::FLOAT32, out_memory), &device())) {}
 
     void call() const { hc_pre(streams, mix, out); }
-    // hc::pre on the same inputs, into a new tensor.
+    // hc_reference::pre on the same inputs, into a new tensor.
     Floats today() const {
         const ttnn::Tensor want = ttnn::create_device_tensor(spec(rows, W), &device());
-        ttiom::dense::hc::pre(streams, mix, want);
+        ttiom::test::hc_reference::pre(streams, mix, want);
         return want.to_vector<float>();
     }
     void write(const Host& h) {
@@ -198,7 +199,7 @@ void check_bitwise(const std::string& what, const Floats& got, const Floats& wan
         what,
         ": ",
         d.count,
-        " values differ from hc::pre, largest ",
+        " values differ from hc_reference::pre, largest ",
         d.max_ulp,
         " ulp, first at ",
         d.first,
@@ -215,7 +216,7 @@ TEST_CASE("smoke: R = 32 against the host reference") {
     check_bound("smoke", h, site.out.to_vector<float>());
 }
 
-TEST_CASE("bitwise equal to hc::pre at R = 32, out in DRAM and in L1") {
+TEST_CASE("bitwise equal to the composite hc_reference::pre at R = 32, out in DRAM and in L1") {
     const Host h = make_host(32, 2);
     for (const MemoryConfig* memory : {&dram, &l1}) {
         const Site site(h, *memory);

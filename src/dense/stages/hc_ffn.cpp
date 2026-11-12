@@ -2,13 +2,11 @@
 
 // Between the attention and the FFN, in A_L after `attention` (model.py 979-990; HC spec § Stages): the attention's
 // hc_post into streams_mid, the FFN mixes of streams_mid (their pre into pre_mix: block L+1's attention pre-mix and
-// HEAD's), hc_pre with the attention's own pre, ffn_norm into x. x's halves for the mixes sit on streams, idle from
-// the hc_post above until ffn_hc_post writes it. x_fp8 is the router's (FFN).
+// HEAD's), hc_pre with the attention's own pre, ffn_norm into x. x_fp8 is the router's (FFN).
 
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "dense/hc.hpp"
@@ -24,7 +22,6 @@ public:
     explicit HcFfn(StageEnv& env) :
         env_(env),
         hc_(hc_buffers(env)),
-        halves_(hc::halves_view(env.buffers.streams)),
         norm_eps_(static_cast<float>(env.args.norm_eps)),
         layers_(hc_sublayers(env, "hc_ffn", "ffn_norm.weight")) {}
 
@@ -41,8 +38,8 @@ public:
         hc::mixes(
             b.streams_mid,
             {.fn_hi = *w.fn_hi, .fn_lo = *w.fn_lo, .sinkhorn = w.sinkhorn},
-            {.x_hi = halves_.first, .x_lo = halves_.second, .mixes = hc_.hc_mixes},
             norm_eps_,
+            hc_.hc_mixes,
             hc_.pre_mix,
             hc_.ffn_mix_post,
             hc_.ffn_mix_comb);
@@ -57,7 +54,6 @@ public:
 private:
     StageEnv& env_;
     HcBuffers hc_;
-    std::pair<ttnn::Tensor, ttnn::Tensor> halves_;  // x_hi, x_lo on streams
     float norm_eps_;
     std::vector<std::optional<HcSublayer>> layers_;  // by layer; empty at identity layers
 };

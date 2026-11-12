@@ -289,7 +289,7 @@ The commit of the installed `tt-metalium` package that the tests last passed aga
 
 This record combines the full test set of 2026-11-08 (logs `$TTIOM_DATA_DIR/eval/20261108-145635-tests/`) with a later `ctest -R '^pytest_model(_ram)?$'` at `ebc8ed0` for the `ram` items it had skipped; `test_golden_real.py` is a manual check. Drop this note when a single full run replaces the line.
 
-Last passing ttiom/main commit: 9d0df20ca012eafe420c46e6727b08ba92052bc4 (2026-11-08, labels: host, device, model, 107 tests)
+Last passing ttiom/main commit: 21dfb03a742befe6e2cf1aa375f6d3f3090c3ff8 (2026-11-12, the Quickcheck only: labels host, device, 78 tests; `scripts/fullcheck full` not run on it. The last full run passed at 9d0df20ca012eafe420c46e6727b08ba92052bc4, 2026-11-08, labels: host, device, model, 107 tests)
 
 ## License
 

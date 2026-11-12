@@ -187,6 +187,30 @@ uv run --project python ttiom-eval speed --timeout 1350     # ≈ 4 min
 - Main options: `--out DIR` (the report directory), `--set K=V` (an engine key for every run, repeatable; recorded as `overrides`), `--runs N` (`speed` only: N fresh engines, the results their median), `--timeout S` (per engine job, device-run's limit; lock waits of up to 2 × 600 s come on top). The rest: `ttiom-eval <command> --help`.
 - Exit 0 means the tool completed, whatever the numbers; 1 a tool or engine failure; 2 a usage error.
 
+**Results** (PERF's Acceptance runs, 2026-11-12). ttiom `d73b56491637` (`ttiom_commit`), tt-metal `ttiom/main` `21dfb03a74` (`tt_metal_commit`); RelWithDebInfo build of ttiom on the RelWithDebInfo `tt-metalium` packages; AMD Ryzen 9 9950X, 186 GiB, PCIe 16.0 GT/s x4, `memlock_ok` true. Targets: prefill ≥ 50 tok/s, decode ≥ 10 tok/s.
+
+| run | `prefill_tok_s` | `decode_tok_s_median` | decode ms p50 |
+|---|---|---|---|
+| speed 1 | 86.40 | 8.24 | 121.40 |
+| speed 2 | 86.41 | 8.37 | 119.45 |
+| speed 3 | 86.32 | 8.37 | 119.45 |
+| median | 86.40 (met) | 8.37 (missed) | 119.45 |
+
+| quality | KL | top-1 | PPL (Teacher's) |
+|---|---|---|---|
+| `default` | 0.0902 | 88.59 % | 3.300 (3.157) |
+| `cpu-repro` | 0.1044 | 87.81 % | 3.354 (3.157) |
+
+`repro`: `identical` true (3 runs of 256 tokens).
+
+Decode breakdown per step of the median run (speed 3, 119.9 ms; how to read it: `docs/PERF.md` § [Breakdown](docs/PERF.md#breakdown)):
+- device compute: `device_a_ms` 69.56 (Σ A_L + C over 40 layers), `device_h_ms` 3.49, `device_b_ms` 0;
+- Cold Experts not hidden behind the device: `cold_ms` 45.44;
+- host–device sync: `sync_ms` 0.76 (112 writes, 41 readbacks, 81 trace replays per step);
+- Promotion I/O `promotion_ms` 0.25, dispatch 0.22, routing 0.15, Engram reads `engram_ms` 0.008 (0.07 and 2.66 in the other runs), other 0.04.
+
+Report directories under `$TTIOM_DATA_DIR/eval/`: `20261112-181739-speed`, `20261112-182557-quality`, `20261112-183211-repro`.
+
 Reports go to `$TTIOM_DATA_DIR/eval/<YYYYMMDD-HHMMSS>-<kind>/`:
 - `summary.json` and `summary.md`; each configuration's subdirectory has the engine's `engine.stderr.jsonl`, and `quality`'s also `run.tsv` (its rows) and `compare.txt` (`ttiom-quality compare --segments` against the Teacher), `repro`'s `tokens.json`, `speed`'s `events.jsonl`;
 - one line per run appended to `$TTIOM_DATA_DIR/eval/history.jsonl`: kind, start, commits, overrides, report directory and headline numbers.
@@ -287,9 +311,7 @@ The fix branch is never squashed, rebased or cherry-picked into `ttiom/main`, an
 
 The commit of the installed `tt-metalium` package that the tests last passed against: the short sha in `dpkg-query -W -f='${Version}' tt-metalium`, expanded with `git -C $TT_METAL_SRC rev-parse`.
 
-This record combines the full test set of 2026-11-08 (logs `$TTIOM_DATA_DIR/eval/20261108-145635-tests/`) with a later `ctest -R '^pytest_model(_ram)?$'` at `ebc8ed0` for the `ram` items it had skipped; `test_golden_real.py` is a manual check. Drop this note when a single full run replaces the line.
-
-Last passing ttiom/main commit: 21dfb03a742befe6e2cf1aa375f6d3f3090c3ff8 (2026-11-12, the Quickcheck only: labels host, device, 78 tests; `scripts/fullcheck full` not run on it. The last full run passed at 9d0df20ca012eafe420c46e6727b08ba92052bc4, 2026-11-08, labels: host, device, model, 107 tests)
+Last passing ttiom/main commit: 21dfb03a742befe6e2cf1aa375f6d3f3090c3ff8 (2026-11-12, labels: host, device, model, 113 tests)
 
 ## License
 

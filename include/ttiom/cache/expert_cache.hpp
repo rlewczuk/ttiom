@@ -30,15 +30,15 @@ namespace ttiom {
 // The cache.* keys (ENGINE parses them). Sizes are in bytes, so that tests can go below
 // the keys' MiB and KiB.
 struct ExpertCacheConfig {
-    std::optional<std::uint64_t> budget_mib;            // cache.budget_mib; nullopt: "auto"; 0: no slots
-    std::uint64_t reserve_mib = 600;                    // cache.reserve_mib, kept free under "auto"
-    std::size_t staging_bytes = std::size_t{16} << 20;  // cache.staging_mib × 2^20
-    bool direct_io = true;                              // cache.direct_io
-    std::uint32_t staging_buffers = 4;                  // cache.staging_buffers, per I/O lane
-    std::uint32_t io_threads = 1;                       // cache.io_threads: lanes of one reader and one writer
-    bool verify_checksums = false;                      // cache.verify_checksums
-    std::size_t write_bytes = std::size_t{256} << 10;   // cache.write_kib × 1024: the most one write call carries
-    std::vector<int> io_cpus{1};                        // cache.io_cpus; empty: the I/O threads are not pinned
+    std::optional<std::uint64_t> budget_mib;           // cache.budget_mib; nullopt: "auto"; 0: no slots
+    std::uint64_t reserve_mib = 600;                   // cache.reserve_mib, kept free under "auto"
+    std::size_t staging_bytes = std::size_t{1} << 20;  // cache.staging_mib × 2^20
+    bool direct_io = true;                             // cache.direct_io
+    std::uint32_t staging_buffers = 4;                 // cache.staging_buffers, per I/O lane
+    std::uint32_t io_threads = 1;                      // cache.io_threads: lanes of one reader and one writer
+    bool verify_checksums = false;                     // cache.verify_checksums
+    std::size_t write_bytes = std::size_t{256} << 10;  // cache.write_kib × 1024: the most one write call carries
+    std::vector<int> io_cpus{1};                       // cache.io_cpus; empty: the I/O threads are not pinned
     // Called on the step thread, inside commit() or wait_initial_load(); ENGINE connects its Notices.
     // Codes: promotion_failed (layer, expert, cause), io_cpus_ignored (an I/O thread not pinned as asked).
     std::function<void(std::string_view code, std::string_view message)> warn;

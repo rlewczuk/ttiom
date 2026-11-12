@@ -72,7 +72,7 @@ TEST_SUITE("device") {
         CHECK(p.lock_host_variants);
         CHECK_FALSE(p.cache.budget_mib.has_value());
         CHECK(p.cache.reserve_mib == 600);
-        CHECK(p.cache.staging_bytes == 16 * kMiB);
+        CHECK(p.cache.staging_bytes == 1 * kMiB);
         CHECK(p.cache.direct_io);
         CHECK(p.cache.staging_buffers == 4);
         CHECK(p.cache.io_threads == 1);

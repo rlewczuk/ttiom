@@ -28,6 +28,9 @@ Each timer is a scope on the Step Thread; an inner scope pauses the outer one, s
 | `sampling_ms` | host sampling (`temperature` > 0); a score request's host log-softmax and top-64 |
 | `other_ms` | the rest: request handling, events, a score window's logits copy |
 
+- **`engram_ms` in Decode** is layer 1's wait. `begin` issues both layers' reads at the step's head, and layer 1's rows are due at its `upload`, after A_0, routing, B_0 and `cold(0)` (≈ 2.3 ms); layer 14's come ≈ 40 ms later and never wait. The 48 rows a step reads are in the page cache or come from the SSD (nvme0) that also holds `device-pack.gguf`, which the Promotions read with O_DIRECT (≈ 0.6–0.9 GB/s over the first ≈ 190 steps after an 8,192-token prefill). Each reader hints all rows of its task with `POSIX_FADV_WILLNEED` before its preads, so a cold step's rows are in flight at once, and `cache.staging_mib` (1) caps each Promotion read at 8 requests of 128 KiB queued ahead of them. With 16 MiB reads and serial preads a cold step waited ≈ 11.5 ms (decode 7.52 tok/s), with the hint alone 3.75 ms, with both 0.11 ms (8.42 tok/s; ENGRAM-DECODE-WAIT's `runs-log.md`).
+- **A speed run repeated back to back finds its rows cached** (the greedy tokens are the same up to step ≈ 140–190), so its `engram_ms` is ≈ 0 whatever the reads cost. New prompts read new rows: a run after a file-scoped `POSIX_FADV_DONTNEED` on `engram.gguf` is the honest one. Prefill `engram_ms` tells them apart: ≈ 15 ms when the prompt's rows are cached, hundreds of ms when they are not.
+
 Counts beside them: `writes`, `readbacks` (blocking reads) and `replays`. A decode step makes 81 replays (40 A, 40 B, H), 41 readbacks (40 L1, one T), and at most 16 P + 1 E0 + 2 E + 40 × (2 L2 + 1 L3) = 139 writes (no L2 for a layer without slots); the P, L2 and L3 writes whose bytes the device already holds are skipped (§ Transfers).
 
 ### Reading the numbers

@@ -260,7 +260,7 @@ From `inference/config.json`: `compress_ratios` 0 for layers 0–1 (window only)
 
 ### 3.5 Engram
 
-- **CPU, from the step's start:** `EngramStage::begin` hashes the step's tokens (24 rows per token and Engram layer) and issues the row reads for both layers at once, since they need only token IDs; `upload` waits only for its own layer's rows. Readers: § 2.
+- **CPU, from the step's start:** `EngramStage::begin` hashes the step's tokens (24 rows per token and Engram layer) and issues the row reads for both layers at once, since they need only token IDs; `upload` waits only for its own layer's rows. Readers: § 2; each hints its task's rows with `POSIX_FADV_WILLNEED` before its preads, so a step's uncached rows are read from the SSD at once. Layer 1's rows are due ≈ 2.3 ms after `begin` in Decode; Promotion reads on the same SSD queue ahead of them, which `cache.staging_mib` (1 MiB reads) keeps short (`docs/PERF.md` § Components).
 - **Host phase `upload`, before segment A of blocks 1 and 14:** the dequantized rows (bf16 `[rows, 6144]`), the valid rows only, are written into a row-major staging tensor (transfer E).
 - **Device phase `add`, at the head of that segment:** tilize the rows, FP8-round them (ROUNDING), project them by `wkv` into key (4 × 5120) and value (5120), compute the gate per (row, stream) in fp32, and `streams += gate · value` (`model.py` 328–365).
 - **`wkv` runs on the device in bf16** (exact FP8 values; 629 MB for both layers, § 4) at LoFi (§ 3.9). Rejected: on the CPU, which would read 315 MB of weights per token and layer (≈ 5 ms at 60 GB/s) and add 2 × 0.32 TMAC per 2,048-row chunk to the CPU, the prefill bottleneck; in bfp8_b, which shares one exponent per 16 values and so does not hold the FP8 values exactly (the Epic keeps dense weights exact).
@@ -272,6 +272,8 @@ From `inference/config.json`: `compress_ratios` 0 for layers 0–1 (window only)
   | warm, 2,048-row chunk | 9.8 / 12.6 | 0.000 / 0.001 | 0.000 / 0.001 | 4,858 / 5,436 | 64,749 |
   | cold (`POSIX_FADV_DONTNEED`), decode | 1.46 / 3.0 | 0.000 / 0.001 | 0.000 / 0.002 | 245 / 245 | 48 |
   | cold, 2,048-row chunk | 998 / 1,826 | 443 / 849 | 0.000 / 0.001 | 5,297 / 5,710 | 64,749 |
+
+  In the engine (2026-11-13, cold `engram.gguf`, Promotions reading the same SSD): layer 1's reads 0.91 / 2.76 ms p50 / p90, its wait 0.00 / 0.39, `engram_ms` 0.11 per Decode step; before the hint and 1 MiB Promotion reads 16.1 / 28.8, wait 13.8 / 26.3, `engram_ms` 11.5.
 
   Layer 1's reads finish behind block 0 and layer 14's behind blocks 0–13, except in a cold chunk, where block 1 waits ~0.45 s for rows from the SSD; read tuning is PERF's.
 

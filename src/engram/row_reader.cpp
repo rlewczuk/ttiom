@@ -92,6 +92,16 @@ void RowReader::State::run(const Task& task) noexcept {
     Job& job = *task.job;
     std::array<std::byte, engram_row_bytes> row{};
     try {
+        // Start every row's read before the first pread, so a task's uncached rows come from the SSD at once rather
+        // than one after another: a cold Decode step's 6 serial reads per reader cost 6 SSD latencies, and while
+        // Promotions read the same SSD each latency is several ms. A hint only: its errors are the preads'.
+        for (std::size_t i = task.begin; i < task.end; ++i) {
+            if (i == task.begin || (job.pairs[i] >> 32) != (job.pairs[i - 1] >> 32)) {
+                const auto id = static_cast<std::uint32_t>(job.pairs[i] >> 32);
+                ::posix_fadvise(
+                    fd, static_cast<off_t>(file.row_offset(job.layer, id)), engram_row_bytes, POSIX_FADV_WILLNEED);
+            }
+        }
         for (std::size_t i = task.begin; i < task.end;) {
             const auto id = static_cast<std::uint32_t>(job.pairs[i] >> 32);
             const auto offset = static_cast<off_t>(file.row_offset(job.layer, id));

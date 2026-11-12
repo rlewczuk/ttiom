@@ -88,7 +88,8 @@ void dequantize_row(std::span<const std::byte, engram_row_bytes> row, std::span<
 enum class Path : std::uint8_t { Decode, Batch };
 
 // Row reads from the Engram File: its own fd (POSIX_FADV_RANDOM, no mmap, no O_DIRECT), one pread of 264 B per
-// distinct row id, on two persistent pools of blocking threads (Config::decode_readers, batch_readers), each thread
+// distinct row id, each task's rows first hinted with POSIX_FADV_WILLNEED so that its uncached rows are read from
+// the SSD at once, on two persistent pools of blocking threads (Config::decode_readers, batch_readers), each thread
 // on all of Config::cpus when not empty. Borrows the file, which must outlive it.
 class RowReader {
 public:

@@ -271,7 +271,7 @@ TEST_SUITE("config") {
         CHECK(c.get_int("device.trace_region_mib") == 160);
         CHECK(c.get_int("prefill.chunk_tokens") == 2048);
         CHECK(c.get_int("cache.write_kib") == 256);
-        CHECK(c.get_int("cache.staging_mib") == 16);
+        CHECK(c.get_int("cache.staging_mib") == 1);
         CHECK(c.get_int("engram.batch_readers") == 16);
         CHECK(c.get_bool("memory.lock_host_variants"));
         CHECK(c.get_string("log.level") == "info");

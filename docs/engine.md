@@ -123,7 +123,7 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | `memory.lock_host_variants` | bool, true | the device backend: starts the lock thread (`IstaGguf::lock`, LOADER); `memory_lock_failed` on a failure |
 | `cache.budget_mib` | `"auto"` or int ≥ 0, `"auto"`; 0 = no slots, every Routed Expert Cold | CACHE: `ExpertCacheConfig::budget_mib` (`"auto"` → none) |
 | `cache.reserve_mib` | int ≥ 0, 600 (device memory kept free under `"auto"`) | CACHE: `ExpertCacheConfig::reserve_mib` |
-| `cache.staging_mib` | int ≥ 1, 16 | CACHE: `ExpertCacheConfig::staging_bytes` (MiB × 2^20) |
+| `cache.staging_mib` | int ≥ 1, 1 (the size of each Promotion read; larger reads queue ahead of the Engram rows on the SSD, `docs/PERF.md` § Components; `cache.verify_checksums` needs it to hold a whole matrix) | CACHE: `ExpertCacheConfig::staging_bytes` (MiB × 2^20) |
 | `cache.direct_io` | bool, true | CACHE: `ExpertCacheConfig::direct_io` |
 | `cache.staging_buffers` | int ≥ 1, 4 | CACHE: `ExpertCacheConfig::staging_buffers` |
 | `cache.io_threads` | int ≥ 1, 1 | CACHE: `ExpertCacheConfig::io_threads` |

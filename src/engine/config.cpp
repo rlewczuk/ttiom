@@ -71,7 +71,9 @@ const std::vector<KeyDef>& engine_keys() {
         {"memory.lock_host_variants", Kind::boolean, true},
         {"cache.budget_mib", Kind::budget, "auto"},
         {"cache.reserve_mib", Kind::integer, 600},
-        {"cache.staging_mib", Kind::integer, 16, 1},
+        // 1 MiB reads keep ≤ 8 requests of 128 KiB ahead of a cold Engram row read on the SSD (16 MiB: ≈ 128,
+        // which made a cold Decode step wait ≈ 11 ms for layer 1's rows; docs/PERF.md § Components).
+        {"cache.staging_mib", Kind::integer, 1, 1},
         {"cache.direct_io", Kind::boolean, true},
         {"cache.staging_buffers", Kind::integer, 4, 1},
         {"cache.io_threads", Kind::integer, 1, 1},

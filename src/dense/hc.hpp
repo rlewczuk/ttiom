@@ -62,10 +62,16 @@ void post(
     const ttnn::Tensor& comb,
     const ttnn::Tensor& out);
 
-// A non-owning view of a TILE DRAM-interleaved tensor's pages [first_page, first_page + n), in order, with another
-// 4-D shape of t's dtype and page size whose n pages fit; first_page a multiple of the DRAM bank count (the view's
-// page 0 must sit in bank 0). std::invalid_argument otherwise. `t` must outlive it.
-ttnn::Tensor page_view(const ttnn::Tensor& t, const ttnn::Shape& shape, std::uint64_t first_page = 0);
+// A non-owning view of a DRAM-interleaved tensor's pages [first_page, first_page + n), in order, with another 4-D
+// shape of t's dtype and page size in `layout` whose n pages fit; first_page a multiple of the DRAM bank count (the
+// view's page 0 must sit in bank 0). std::invalid_argument otherwise. `t` must outlive it. A bf16 TILE page and a
+// ROW_MAJOR row of 1,024 bf16 are both 2,048 B, so a bf16 TILE [1,H,R,D] is the ROW_MAJOR [1, H·R/32, D/32, 1024]
+// whose row (g, c) is tile column c of tile row g (attn::rope's view).
+ttnn::Tensor page_view(
+    const ttnn::Tensor& t,
+    const ttnn::Shape& shape,
+    std::uint64_t first_page = 0,
+    ttnn::Layout layout = ttnn::Layout::TILE);
 
 // Σ over the last dimension, [1,1,R,1] fp32: x [1,1,R,W] fp32 TILE. For W a multiple of 1024 above 1024, R a
 // multiple of 32 and x in DRAM (interleaved), the sums of the 1024-wide chunks of page_view [R/32, W/1024, 32, 1024],

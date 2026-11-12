@@ -11,11 +11,12 @@
 #include <string>
 
 #include <ttnn/operations/creation/creation.hpp>
-#include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/embedding/embedding.hpp>
+#include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include <ttnn/operations/experimental/transformer/rotary_embedding_llama/rotary_embedding_llama.hpp>
 
+#include "dense/hc.hpp"
 #include "dense/stages/attention/common.hpp"
 
 namespace ttiom::dense::attn {
@@ -90,17 +91,25 @@ RopeTables rope_tables(StageEnv& env, RopeKind kind) {
     return {.cos = shared(env, prefix + "cos", table(false)), .sin = shared(env, prefix + "sin", table(true))};
 }
 
+std::vector<bfloat16> trans_matrix(bool inverse) {
+    constexpr int n = 32;
+    std::vector<bfloat16> m(std::size_t{n} * n, bfloat16(0.0f));
+    for (int i = 0; i < n; i += 2) {
+        const float sign = inverse ? -1.0f : 1.0f;
+        m[(static_cast<std::size_t>(i) * n) + i + 1] = bfloat16(sign);
+        m[(static_cast<std::size_t>(i + 1) * n) + i] = bfloat16(-sign);
+    }
+    return m;
+}
+
 ttnn::Tensor trans_mat(StageEnv& env, bool inverse) {
     return shared(env, inverse ? "attn.rope.trans_mat_inv" : "attn.rope.trans_mat", [&] {
-        constexpr int n = 32;
-        std::vector<bfloat16> m(std::size_t{n} * n, bfloat16(0.0f));
-        for (int i = 0; i < n; i += 2) {
-            const float sign = inverse ? -1.0f : 1.0f;
-            m[(static_cast<std::size_t>(i) * n) + i + 1] = bfloat16(sign);
-            m[(static_cast<std::size_t>(i + 1) * n) + i] = bfloat16(-sign);
-        }
         return upload(
-            env.device, std::move(m), ttnn::Shape({1, 1, n, n}), ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
+            env.device,
+            trans_matrix(inverse),
+            ttnn::Shape({1, 1, 32, 32}),
+            ttnn::DataType::BFLOAT16,
+            ttnn::Layout::TILE);
     });
 }
 
@@ -118,45 +127,37 @@ void gather_cos_sin(const RopeTables& tables, const ttnn::Tensor& pos, ttnn::Ten
     }
 }
 
-RopeScratch rope_scratch(ttnn::MeshDevice& device, std::uint32_t heads, std::uint32_t R, std::uint32_t D) {
-    const auto zeros = [&](std::uint32_t width) {
-        return ttnn::zeros(
-            ttnn::Shape({1, heads, R, width}),
+RopeScratch rope_scratch(ttnn::MeshDevice& device, std::uint32_t heads, std::uint32_t R) {
+    return {
+        .rot = ttnn::zeros(
+            ttnn::Shape({1, heads, R, kRopeDim}),
             ttnn::DataType::BFLOAT16,
             ttnn::Layout::TILE,
             std::ref(device),
-            tt::tt_metal::MemoryConfig{});
-    };
-    return {.nope = zeros(D - kRopeDim), .rot = zeros(kRopeDim)};
+            tt::tt_metal::MemoryConfig{})};
 }
 
-ttnn::Tensor rope(
+void rope(
     const ttnn::Tensor& x,
     const ttnn::Tensor& cos,
     const ttnn::Tensor& sin,
     const ttnn::Tensor& trans_mat,
     const RopeScratch& scratch) {
+    constexpr std::uint32_t kRow = 1024;  // bf16 values per 2,048-B page: one tile
     const auto& shape = x.logical_shape();
-    const std::uint32_t H = shape[1], R = shape[2], D = shape[3];
-    const std::uint32_t split = D - kRopeDim;
+    const std::uint32_t groups = shape[1] * shape[2] / 32;  // tile rows
+    const std::uint32_t tiles = shape[3] / 32;              // tile columns per head
+    constexpr std::uint32_t rope_tiles = kRopeDim / 32;
+    const auto rows = [&](const ttnn::Tensor& t, std::uint32_t n) {
+        return hc::page_view(t, ttnn::Shape({1, groups, n, kRow}), 0, ttnn::Layout::ROW_MAJOR);
+    };
+    const ttsl::SmallVector<std::uint32_t> begin{0, 0, tiles - rope_tiles, 0}, end{1, groups, tiles, kRow};
     const ttsl::SmallVector<std::uint32_t> step{1, 1, 1, 1};
-    ttnn::slice(
-        x,
-        ttsl::SmallVector<std::uint32_t>{0, 0, 0, split},
-        ttsl::SmallVector<std::uint32_t>{1, H, R, D},
-        step,
-        std::nullopt,
-        scratch.rot);
-    ttnn::slice(
-        x,
-        ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
-        ttsl::SmallVector<std::uint32_t>{1, H, R, split},
-        step,
-        std::nullopt,
-        scratch.nope);
+    ttnn::slice(rows(x, tiles), begin, end, step, std::nullopt, rows(scratch.rot, rope_tiles));
     const ttnn::Tensor rotated = ttnn::experimental::rotary_embedding_llama(
         scratch.rot, cos, sin, trans_mat, false, std::nullopt, compute_config(tt::tt_metal::MathFidelity::HiFi4));
-    return ttnn::concat({scratch.nope, rotated}, -1);
+    ttnn::Tensor out = rows(x, tiles);
+    ttnn::experimental::slice_write(rows(rotated, rope_tiles), out, begin, end, step);
 }
 
 }  // namespace ttiom::dense::attn

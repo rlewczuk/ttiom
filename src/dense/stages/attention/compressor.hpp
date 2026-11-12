@@ -39,9 +39,9 @@ private:
     float eps_;
     // The shape's scratch: kv_ and score_ [R,512] fp32 TILE (wkv, wgate); shift_ [R+1,1024] fp32 ROW_MAJOR (row 0
     // the state's slot 0, then the step's kv ‖ score); partner_kv_rm_, partner_score_rm_ [R,512] fp32 ROW_MAJOR
-    // (shift_'s rows 0..R-1); tmp_ [R,512] fp32 TILE; latent32_ [R,512] fp32 TILE (the norm's input); cos2_, sin2_
-    // [R,64] bf16 TILE at group_pos2.
-    ttnn::Tensor kv_, score_, shift_, partner_kv_rm_, partner_score_rm_, tmp_, latent32_, cos2_, sin2_;
+    // (shift_'s rows 0..R-1); tmp_ [R,512] fp32 TILE; latent32_ [R,512] fp32 TILE (the norm's input); rows_ [R,512]
+    // bf16 TILE (the latent's copy that RoPE rotates in place); cos2_, sin2_ [R,64] bf16 TILE at group_pos2.
+    ttnn::Tensor kv_, score_, shift_, partner_kv_rm_, partner_score_rm_, tmp_, latent32_, rows_, cos2_, sin2_;
     const ttnn::Tensor *rope_cos_ = nullptr, *rope_sin_ = nullptr;
 };
 

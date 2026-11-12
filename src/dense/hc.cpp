@@ -109,14 +109,12 @@ std::pair<ttnn::Tensor, ttnn::Tensor> halves_view(const ttnn::Tensor& fp32) {
     return {view(0), view(((pages + banks - 1) / banks) * page)};
 }
 
-ttnn::Tensor page_view(const ttnn::Tensor& t, const ttnn::Shape& shape, std::uint64_t first_page) {
-    if (t.layout() != ttnn::Layout::TILE || t.memory_config() != tt::tt_metal::MemoryConfig{} || shape.rank() != 4) {
-        throw std::invalid_argument("page_view: not a TILE DRAM-interleaved tensor, or not a 4-D shape");
+ttnn::Tensor page_view(const ttnn::Tensor& t, const ttnn::Shape& shape, std::uint64_t first_page, ttnn::Layout layout) {
+    if (t.memory_config() != tt::tt_metal::MemoryConfig{} || shape.rank() != 4) {
+        throw std::invalid_argument("page_view: not a DRAM-interleaved tensor, or not a 4-D shape");
     }
     const tt::tt_metal::TensorSpec spec(
-        shape,
-        tt::tt_metal::TensorLayout(
-            t.dtype(), tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+        shape, tt::tt_metal::TensorLayout(t.dtype(), tt::tt_metal::PageConfig(layout), tt::tt_metal::MemoryConfig{}));
     const auto& buffer = t.device_storage().get_mesh_buffer();
     const std::uint64_t page = t.tensor_spec().compute_page_size_bytes();
     const std::uint64_t pages = t.tensor_spec().compute_packed_buffer_size_bytes() / page;

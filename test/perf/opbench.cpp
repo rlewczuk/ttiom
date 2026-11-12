@@ -44,18 +44,24 @@
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
+#include <ttnn/operations/data_movement/concat/concat.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/ternary/ternary.hpp>
+#include <ttnn/operations/experimental/slice_write/slice_write.hpp>
+#include <ttnn/operations/experimental/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp>
+#include <ttnn/operations/experimental/transformer/rotary_embedding_llama/rotary_embedding_llama.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/reduction/argmax/argmax.hpp>
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 #include <ttnn/operations/trace.hpp>
+#include <ttnn/operations/transformer/concatenate_heads/concatenate_heads.hpp>
 
 #include "dense/dram_sharded.hpp"
 #include "dense/hc.hpp"
+#include "dense/stages/attention/rope.hpp"
 #include "dense/stages/compute_config.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/ops/rounding.hpp"
@@ -83,11 +89,13 @@ namespace ds = ttiom::dense::ds;
 constexpr std::uint32_t R = 32;         // decode rows
 constexpr std::uint32_t kChunk = 2048;  // a prefill chunk's rows (Config::chunk_tokens)
 
-// What one bench times: `run` is one call of the variant; `check`, if set, is the relative L2 of the variant's output
-// against today's, both computed eagerly on the same inputs.
+// What one bench times: `run` is one call of the variant (unset: the variant does no device work, a page view);
+// `check`, if set, is the relative L2 of the variant's output against today's, and `max_abs` the largest absolute
+// difference (0: bitwise equal), both computed eagerly on the same inputs.
 struct Case {
     std::function<void()> run;
     std::function<double()> check;
+    std::function<double()> max_abs;
 };
 
 struct Bench {
@@ -170,11 +178,12 @@ Tensor zeros(
 
 void finish(ttnn::MeshDevice& dev) { tt::tt_metal::distributed::Finish(dev.mesh_command_queue(0)); }
 
+std::vector<float> host_values(const Tensor& t) {
+    return ttnn::to_layout(ttnn::typecast(t, DataType::FLOAT32), Layout::ROW_MAJOR).to_vector<float>();
+}
+
 double rel_l2(const Tensor& a, const Tensor& b) {
-    const auto host = [](const Tensor& t) {
-        return ttnn::to_layout(ttnn::typecast(t, DataType::FLOAT32), Layout::ROW_MAJOR).to_vector<float>();
-    };
-    const std::vector<float> va = host(a), vb = host(b);
+    const std::vector<float> va = host_values(a), vb = host_values(b);
     if (va.size() != vb.size()) {
         throw std::runtime_error("rel_l2: sizes differ");
     }
@@ -194,7 +203,23 @@ struct PageView {
     Tensor view, parent;
 };
 
-PageView page_view(const Tensor& t, const std::vector<std::uint32_t>& d) { return {hc::page_view(t, shape(d)), t}; }
+PageView page_view(const Tensor& t, const std::vector<std::uint32_t>& d, Layout layout = Layout::TILE) {
+    return {hc::page_view(t, shape(d), 0, layout), t};
+}
+
+// max |a - b| over the values on the host (∞ where either is NaN); 0 is bitwise equal for bf16 values.
+double max_abs(const Tensor& a, const Tensor& b) {
+    const std::vector<float> va = host_values(a), vb = host_values(b);
+    if (va.size() != vb.size()) {
+        throw std::runtime_error("max_abs: sizes differ");
+    }
+    double m = 0;
+    for (std::size_t i = 0; i < va.size(); ++i) {
+        const double d = std::abs(double(va[i]) - double(vb[i]));
+        m = std::isnan(d) ? INFINITY : std::max(m, d);
+    }
+    return m;
+}
 
 ttnn::Tensor slice(const Tensor& t, std::array<std::uint32_t, 4> begin, std::array<std::uint32_t, 4> end) {
     return ttnn::slice(
@@ -730,6 +755,212 @@ void add_round_fp8(Table& t) {
     add("x", {R, kDim}, 20);         // a [R,5120] block input
 }
 
+// ---- attn_glue: the attention stage's head layouts and RoPE (attention.cpp, attention/rope.cpp) -------------------
+
+// Today's composites as the stage ran them before ATTN-GLUE, kept here so a rerun still shows the before.
+void split_heads_today(const Tensor& x, int heads, const Tensor& out) {  // attention/common.hpp split_heads
+    ttnn::experimental::nlp_create_qkv_heads(
+        x, std::nullopt, heads, 0, false, false, std::nullopt, std::vector<std::optional<Tensor>>{out, out, out});
+}
+
+Tensor concat_heads_today(const Tensor& x) {  // attention.cpp concat_heads: [B,H,R,D] → [1,B,R,H·D]
+    const auto& s = x.logical_shape();
+    return ttnn::reshape(ttnn::transformer::concatenate_heads(x), ttnn::Shape({1, s[0], s[2], s[1] * s[3]}));
+}
+
+const ttsl::SmallVector<std::uint32_t> kStep1{1, 1, 1, 1};
+
+// The 6-program rope: slices of the 64 RoPE dims and the D − 64 others into preallocated scratch (each a slice and a
+// copy), rotary_embedding_llama, a concat.
+Tensor rope_today(
+    const Tensor& x, const Tensor& cos, const Tensor& sin, const Tensor& trans, const Tensor& nope, const Tensor& rot) {
+    const auto& s = x.logical_shape();
+    const std::uint32_t H = s[1], rows = s[2], D = s[3], split = D - 64;
+    ttnn::slice(x, ttsl::SmallVector<std::uint32_t>{0, 0, 0, split}, {1, H, rows, D}, kStep1, std::nullopt, rot);
+    ttnn::slice(x, ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0}, {1, H, rows, split}, kStep1, std::nullopt, nope);
+    const Tensor rotated = ttnn::experimental::rotary_embedding_llama(
+        rot, cos, sin, trans, false, std::nullopt, matmul_config(MathFidelity::HiFi4));
+    return ttnn::concat({nope, rotated}, -1);
+}
+
+// attn::rope with the RoPE slice a transient: the slice of the ROW_MAJOR view takes no output, then is viewed as TILE.
+void rope_inplace_transient(const Tensor& x, const Tensor& cos, const Tensor& sin, const Tensor& trans) {
+    const auto& s = x.logical_shape();
+    const std::uint32_t H = s[1], rows = s[2], g = H * rows / 32, c = s[3] / 32;
+    Tensor xv = hc::page_view(x, shape({1, g, c, 1024}), 0, Layout::ROW_MAJOR);
+    const ttsl::SmallVector<std::uint32_t> begin{0, 0, c - 2, 0}, end{1, g, c, 1024};
+    const Tensor rot_rm = ttnn::slice(xv, begin, end, kStep1);
+    const Tensor rotated = ttnn::experimental::rotary_embedding_llama(
+        hc::page_view(rot_rm, shape({1, H, rows, 64})),
+        cos,
+        sin,
+        trans,
+        false,
+        std::nullopt,
+        matmul_config(MathFidelity::HiFi4));
+    ttnn::experimental::slice_write(
+        hc::page_view(rotated, shape({1, g, 2, 1024}), 0, Layout::ROW_MAJOR), xv, begin, end, kStep1);
+}
+
+Tensor trans_tensor(ttnn::MeshDevice& d, bool inverse) {
+    std::vector<float> m;
+    for (const bfloat16 v : ttiom::dense::attn::trans_matrix(inverse)) {
+        m.push_back(static_cast<float>(v));
+    }
+    return upload(d, std::move(m), {32, 32}, DataType::BFLOAT16);
+}
+
+struct RopeOperands {
+    Tensor x, cos, sin, trans;
+};
+
+// cos (or sin) of random angles, [rows, 64] with each pair's value twice, as attn::rope_table: a rotation, so x stays
+// bounded over a trace's repeated in-place calls.
+std::vector<float> rope_angles(std::uint32_t rows, bool sine) {
+    const std::vector<float> a = normal(std::size_t{rows} * 32, 3.0f, 11);
+    std::vector<float> v(std::size_t{rows} * 64);
+    for (std::size_t i = 0; i < v.size(); ++i) {
+        v[i] = sine ? std::sin(a[i / 2]) : std::cos(a[i / 2]);
+    }
+    return v;
+}
+
+// Random x [1,H,rows,D] (the same values on every call for a shape), cos/sin [1,1,rows,64] bf16, the real pair-swap
+// matrix.
+RopeOperands rope_operands(ttnn::MeshDevice& d, std::uint32_t H, std::uint32_t rows, std::uint32_t D, bool inverse) {
+    const Tensor cos = upload(d, rope_angles(rows, false), {rows, 64}, DataType::BFLOAT16);
+    const Tensor sin = upload(d, rope_angles(rows, true), {rows, 64}, DataType::BFLOAT16);
+    return {rnd(d, {1, H, rows, D}, DataType::BFLOAT16), cos, sin, trans_tensor(d, inverse)};
+}
+
+void add_attn_glue(Table& t) {
+    namespace attn = ttiom::dense::attn;
+    // A: head split and concats as page views at R = 32 (one tile row: the same pages in the same order).
+    struct Layout2 {
+        std::string tag;
+        std::vector<std::uint32_t> from, to;
+        int heads;  // > 0: split_heads of `from` into `heads`; 0: concat_heads of `from` viewed as `concat_in`
+        std::vector<std::uint32_t> concat_in;
+    };
+    for (const Layout2& l : std::vector<Layout2>{
+             {"split-q", {1, 1, R, 64 * 512}, {1, 64, R, 512}, 64, {}},
+             {"split-iq", {1, 1, R, 32 * 128}, {1, 32, R, 128}, 32, {}},
+             {"concat-groups", {1, 64, R, 512}, {1, 8, R, 4096}, 0, {8, 8, R, 512}},
+             {"concat-oa", {1, 8, R, 1024}, {1, 1, R, 8192}, 0, {}}}) {
+        const auto today = [l](const Tensor& x, const Tensor& out) {
+            if (l.heads > 0) {
+                split_heads_today(x, l.heads, out);
+                return out;
+            }
+            return concat_heads_today(l.concat_in.empty() ? x : ttnn::reshape(x, shape(l.concat_in)));
+        };
+        t.push_back({"attn_glue/" + l.tag + "-today", 20, 0, [l, today](ttnn::MeshDevice& d) {
+                         const Tensor x = rnd(d, l.from, DataType::BFLOAT16);
+                         const Tensor out = zeros(d, l.to, DataType::BFLOAT16);
+                         return Case{.run = [=] { today(x, out); }};
+                     }});
+        t.push_back({"attn_glue/" + l.tag + "-view", 20, 0, [l, today](ttnn::MeshDevice& d) {
+                         const Tensor x = rnd(d, l.from, DataType::BFLOAT16);
+                         const Tensor out = zeros(d, l.to, DataType::BFLOAT16);
+                         return Case{.max_abs = [=] { return max_abs(page_view(x, l.to).view, today(x, out)); }};
+                     }});
+    }
+    // B: RoPE in place through the ROW_MAJOR page view (attn::rope), against today's 6 programs.
+    struct RopeShape {
+        std::string tag;
+        std::uint32_t H, rows, D;
+        bool inverse;
+        int reps;
+    };
+    for (const RopeShape& r : std::vector<RopeShape>{
+             {"q", 64, R, 512, false, 20},
+             {"o", 64, R, 512, true, 20},
+             {"kv", 1, R, 512, false, 20},
+             {"iq", 32, R, 128, false, 20},
+             {"ik", 1, R, 128, false, 20},
+             {"prefill-q", 64, kChunk, 512, false, 2}}) {
+        const std::uint32_t rows = r.rows;
+        const auto scratch = [r](ttnn::MeshDevice& d) {
+            return std::pair{
+                zeros(d, {1, r.H, r.rows, r.D - 64}, DataType::BFLOAT16),
+                zeros(d, {1, r.H, r.rows, 64}, DataType::BFLOAT16)};
+        };
+        // today's result on fresh operands against `variant` run in place on another copy of them
+        const auto exact = [r, scratch](ttnn::MeshDevice& d, std::function<void(const RopeOperands&)> variant) {
+            return [&d, r, scratch, variant] {
+                const RopeOperands a = rope_operands(d, r.H, r.rows, r.D, r.inverse);
+                const RopeOperands b = rope_operands(d, r.H, r.rows, r.D, r.inverse);
+                const auto [nope, rot] = scratch(d);
+                const Tensor want = rope_today(a.x, a.cos, a.sin, a.trans, nope, rot);
+                variant(b);
+                return max_abs(b.x, want);
+            };
+        };
+        const std::string name = "attn_glue/rope-" + r.tag;
+        t.push_back(
+            {name + "-today",
+             r.reps,
+             0,
+             [r, scratch](ttnn::MeshDevice& d) {
+                 const RopeOperands o = rope_operands(d, r.H, r.rows, r.D, r.inverse);
+                 const auto [nope, rot] = scratch(d);
+                 return Case{.run = [=] { rope_today(o.x, o.cos, o.sin, o.trans, nope, rot); }};
+             },
+             rows});
+        t.push_back(
+            {name + "-inplace",
+             r.reps,
+             0,
+             [r, scratch, exact](ttnn::MeshDevice& d) {
+                 const RopeOperands o = rope_operands(d, r.H, r.rows, r.D, r.inverse);
+                 const Tensor rot = scratch(d).second;
+                 const auto inplace = [rot](const RopeOperands& p) {
+                     attn::rope(p.x, p.cos, p.sin, p.trans, {.rot = rot});
+                 };
+                 return Case{.run = [=] { inplace(o); }, .max_abs = exact(d, inplace)};
+             },
+             rows});
+        if (r.rows != R) {
+            continue;
+        }
+        t.push_back({name + "-inplace-transient", r.reps, 0, [r, exact](ttnn::MeshDevice& d) {
+                         const RopeOperands o = rope_operands(d, r.H, r.rows, r.D, r.inverse);
+                         const auto variant = [](const RopeOperands& p) {
+                             rope_inplace_transient(p.x, p.cos, p.sin, p.trans);
+                         };
+                         return Case{.run = [=] { variant(o); }, .max_abs = exact(d, variant)};
+                     }});
+    }
+    // Spec B.3 for the indexer's q: one rotation over all 128 dims, cos = 1 and sin = 0 on the first 64 (timing; its
+    // check is informative only).
+    t.push_back({"attn_glue/rope-iq-full128", 20, 0, [](ttnn::MeshDevice& d) {
+                     const RopeOperands o = rope_operands(d, 32, R, 128, false);
+                     std::vector<float> c(std::size_t{R} * 128, 1.0f), s(std::size_t{R} * 128, 0.0f);
+                     const std::vector<float> c64 = rope_angles(R, false), s64 = rope_angles(R, true);
+                     for (std::uint32_t i = 0; i < R; ++i) {
+                         for (std::uint32_t j = 0; j < 64; ++j) {
+                             c[(i * 128) + 64 + j] = c64[(i * 64) + j];
+                             s[(i * 128) + 64 + j] = s64[(i * 64) + j];
+                         }
+                     }
+                     const Tensor cos = upload(d, c, {R, 128}, DataType::BFLOAT16);
+                     const Tensor sin = upload(d, s, {R, 128}, DataType::BFLOAT16);
+                     const auto full = [cos, sin](const RopeOperands& p) {
+                         return ttnn::experimental::rotary_embedding_llama(
+                             p.x, cos, sin, p.trans, false, std::nullopt, matmul_config(MathFidelity::HiFi4));
+                     };
+                     return Case{
+                         .run = [=] { full(o); },
+                         .max_abs =
+                             [&d, full] {
+                                 const RopeOperands a = rope_operands(d, 32, R, 128, false);
+                                 const Tensor nope = zeros(d, {1, 32, R, 64}, DataType::BFLOAT16);
+                                 const Tensor rot = zeros(d, {1, 32, R, 64}, DataType::BFLOAT16);
+                                 return max_abs(full(a), rope_today(a.x, a.cos, a.sin, a.trans, nope, rot));
+                             }};
+                 }});
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -741,6 +972,7 @@ Table benches() {
     add_hc(t);
     add_head_tail(t);
     add_round_fp8(t);
+    add_attn_glue(t);
     return t;
 }
 
@@ -751,14 +983,38 @@ constexpr int kReplays = 6;  // the first is dropped
 void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
     namespace trace = ttnn::operations::trace;
     Case c;
+    const auto checks = [&] {
+        if (c.check) {
+            try {
+                std::printf("  %s check rel L2 vs today: %.3g\n", b.name.c_str(), c.check());
+            } catch (const std::exception& e) {
+                std::printf("  %s check FAILED: %.300s\n", b.name.c_str(), e.what());
+            }
+        }
+        if (c.max_abs) {
+            try {
+                std::printf("  %s check max abs vs today: %.3g\n", b.name.c_str(), c.max_abs());
+            } catch (const std::exception& e) {
+                std::printf("  %s check FAILED: %.300s\n", b.name.c_str(), e.what());
+            }
+        }
+        std::fflush(stdout);
+    };
     try {
         c = b.make(dev);
-        c.run();
-        c.run();
+        if (c.run) {
+            c.run();
+            c.run();
+        }
         finish(dev);
     } catch (const std::exception& e) {
         std::printf("%-34s FAILED eager: %.300s\n", b.name.c_str(), e.what());
         std::fflush(stdout);
+        return;
+    }
+    if (!c.run) {
+        std::printf("%-34s no device work (a page view)\n", b.name.c_str());
+        checks();
         return;
     }
     std::vector<double> us;
@@ -801,14 +1057,7 @@ void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
         std::printf("  %6.1f GB/s", b.bytes / (median * 1e3));
     }
     std::printf("\n");
-    if (c.check) {
-        try {
-            std::printf("  %s check rel L2 vs today: %.3g\n", b.name.c_str(), c.check());
-        } catch (const std::exception& e) {
-            std::printf("  %s check FAILED: %.300s\n", b.name.c_str(), e.what());
-        }
-    }
-    std::fflush(stdout);
+    checks();
 }
 
 std::string command_output(const std::string& command) {

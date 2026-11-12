@@ -34,23 +34,28 @@ struct RopeTables {
 };
 RopeTables rope_tables(StageEnv&, RopeKind);
 
-// rotary_embedding_llama's [1,1,32,32] bf16 TILE pair-swap matrix: T[2i,2i+1] = 1, T[2i+1,2i] = -1, so x·cos +
-// (x·T)·sin rotates adjacent pairs; its transpose rotates back (the same cos and sin). In StageEnv::shared.
+// rotary_embedding_llama's [32,32] pair-swap matrix, row-major: T[2i,2i+1] = 1, T[2i+1,2i] = -1, so x·cos + (x·T)·sin
+// rotates adjacent pairs; its transpose (`inverse`) rotates back with the same cos and sin.
+std::vector<bfloat16> trans_matrix(bool inverse);
+
+// trans_matrix on the device, [1,1,32,32] bf16 TILE, in StageEnv::shared.
 ttnn::Tensor trans_mat(StageEnv&, bool inverse);
 
 // cos and sin at the step's positions, [1,1,R,64] bf16 TILE, preallocated; pos [1,R] u32 ROW_MAJOR.
 void gather_cos_sin(const RopeTables&, const ttnn::Tensor& pos, ttnn::Tensor& cos, ttnn::Tensor& sin);
 
-// rope's preallocated slice outputs for an x of [1,H,R,D]: nope [1,H,R,D-64] and rot [1,H,R,64], bf16 TILE.
+// rope's preallocated slice output for an x of [1,H,R,D]: rot [1,H,R,64] bf16 TILE.
 struct RopeScratch {
-    ttnn::Tensor nope, rot;
+    ttnn::Tensor rot;
 };
-RopeScratch rope_scratch(ttnn::MeshDevice&, std::uint32_t heads, std::uint32_t R, std::uint32_t D);
+RopeScratch rope_scratch(ttnn::MeshDevice&, std::uint32_t heads, std::uint32_t R);
 
-// x [1,H,R,D] bf16 TILE, D > 64, with the last 64 dims of every head rotated by cos/sin [1,1,R,64] TILE, the inverse
-// rotation with trans_mat(env, true). The slices go into `scratch`; the rotation and the result are transients
-// (rotary_embedding_llama and ttnn::concat take no output). HiFi4, fp32 accumulation.
-ttnn::Tensor rope(
+// Rotates the last 64 dims of every head of x [1,H,R,D] (bf16 TILE, DRAM-interleaved, D a multiple of 32 above 64)
+// in place by cos/sin [1,1,R,64] TILE, the inverse rotation with trans_mat(env, true); HiFi4, fp32 accumulation. Those
+// dims are tile columns D/32 − 2 and D/32 − 1 of each head's tile rows, so on x's ROW_MAJOR page view
+// [1, H·R/32, D/32, 1024] (hc::page_view) they are two rows: a slice into scratch.rot's view, rotary_embedding_llama
+// (its result a transient: it takes no output) and a slice_write of that back, 3 programs.
+void rope(
     const ttnn::Tensor& x,
     const ttnn::Tensor& cos,
     const ttnn::Tensor& sin,

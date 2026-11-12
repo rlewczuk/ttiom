@@ -26,6 +26,7 @@
 
 #include "dense/dram_sharded.hpp"
 #include "dense/eager_mode.hpp"
+#include "dense/hc.hpp"
 #include "dense/stages/attention/common.hpp"
 #include "dense/stages/attention/compressor.hpp"
 #include "dense/stages/attention/index_list.hpp"
@@ -99,10 +100,11 @@ public:
         q_flat_ = zeros(env.device, R, kHeads * kHeadDim, bf16, tile);  // wq_b's output
         kv_a_ = zeros(env.device, R, env.args.head_dim, bf16, tile);
         const auto r = static_cast<std::uint32_t>(R);
-        q_heads_ = ttnn::zeros(
-            ttnn::Shape({1, kHeads, r, kHeadDim}), bf16, tile, std::ref(env.device), tt::tt_metal::MemoryConfig{});
-        heads_rope_ = attn::rope_scratch(env.device, kHeads, r, kHeadDim);  // q's and o's
-        kv_rope_ = attn::rope_scratch(env.device, 1, r, kHeadDim);
+        const ttnn::Shape heads({1, kHeads, r, kHeadDim});
+        q_heads_ = R == 32 ? hc::page_view(q_flat_, heads)
+                           : ttnn::zeros(heads, bf16, tile, std::ref(env.device), tt::tt_metal::MemoryConfig{});
+        heads_rope_ = attn::rope_scratch(env.device, kHeads, r);  // q's and o's
+        kv_rope_ = attn::rope_scratch(env.device, 1, r);
         oa_heads_ = ttnn::zeros(
             ttnn::Shape(
                 {1,
@@ -166,9 +168,11 @@ public:
         wq_b_->run(qr8, w.at(L, "attn.wq_b.weight"), q_flat_);
         ttnn::Tensor q_rm;
         {
-            split_heads(q_flat_, kHeads, q_heads_);
-            const ttnn::Tensor q = attn::rope(q_heads_, cos, sin, trans_, heads_rope_);
-            q_rm = ttnn::untilize(q);
+            if (R != 32) {  // at R = 32 q_heads_ is a page view of q_flat_
+                split_heads(q_flat_, kHeads, q_heads_);
+            }
+            attn::rope(q_heads_, cos, sin, trans_, heads_rope_);
+            q_rm = ttnn::untilize(q_heads_);
             if (env_.points != nullptr) {
                 ttnn::Tensor flat = probe_copy(q_rm);
                 env_.point("attn.q", L, flat);
@@ -179,9 +183,9 @@ public:
         wkv_->run(x8, w.at(L, "attn.wkv.weight"), kv_a_);
         {
             norm(kv_a_, kv32_, w.at(L, "attn.kv_norm.weight"));
-            ttnn::Tensor kv = attn::rope(kv_a_, cos, sin, trans_, kv_rope_);
-            env_.point("attn.kv", L, kv);
-            write_window_rows(env_.kv, L, ttnn::untilize(kv));
+            attn::rope(kv_a_, cos, sin, trans_, kv_rope_);
+            env_.point("attn.kv", L, kv_a_);
+            write_window_rows(env_.kv, L, ttnn::untilize(kv_a_));
         }
 
         // Before the list: rows completed earlier in the step are visible to its later rows.
@@ -201,7 +205,7 @@ public:
             q_rm.deallocate();
             o = ttnn::to_layout(o_rm, ttnn::Layout::TILE);
             o_rm.deallocate();
-            o = attn::rope(o, cos, sin, trans_inv_, heads_rope_);
+            attn::rope(o, cos, sin, trans_inv_, heads_rope_);
         }
         if (env_.points != nullptr) {
             ttnn::Tensor flat = probe_copy(o);
@@ -209,15 +213,21 @@ public:
         }
         ops::round_fp8_e4m3(o, o);  // per 32 along a head's 512 dims: the blocks of the flat [R, 32768]
 
-        // Grouped wo_a: heads 8g .. 8g+7 are group g, [1,8,R,4096]; then FP8 and wo_b.
+        // Grouped wo_a: heads 8g .. 8g+7 are group g, [1,8,R,4096]; then FP8 and wo_b. At R = 32 (one tile row) the
+        // groups and the flat o_a are page views of o and oa_heads_: the same pages in the same order.
         ttnn::Tensor o_a;
         {
-            const int G = env_.args.o_groups;
-            const ttnn::Tensor groups = concat_heads(ttnn::reshape(
-                o, ttnn::Shape({static_cast<std::uint32_t>(G), static_cast<std::uint32_t>(kHeads / G), R, kHeadDim})));
-            o.deallocate();
-            wo_a_ds_->run(groups, wo_a_.at(L), oa_heads_);
-            o_a = concat_heads(oa_heads_);
+            const auto G = static_cast<std::uint32_t>(env_.args.o_groups);
+            if (R == 32) {
+                wo_a_ds_->run(hc::page_view(o, ttnn::Shape({1, G, R, kHeads / G * kHeadDim})), wo_a_.at(L), oa_heads_);
+                o.deallocate();  // after wo_a: its input viewed o's pages
+                o_a = hc::page_view(oa_heads_, ttnn::Shape({1, 1, R, G * oa_heads_.logical_shape()[3]}));
+            } else {
+                const ttnn::Tensor groups = concat_heads(ttnn::reshape(o, ttnn::Shape({G, kHeads / G, R, kHeadDim})));
+                o.deallocate();
+                wo_a_ds_->run(groups, wo_a_.at(L), oa_heads_);
+                o_a = concat_heads(oa_heads_);
+            }
         }
         env_.point("attn.o_a", L, o_a);
         ops::round_fp8_e4m3(o_a, o_a);

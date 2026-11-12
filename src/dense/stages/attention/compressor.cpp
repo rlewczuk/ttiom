@@ -10,6 +10,7 @@
 #include <ttnn/operations/core/core.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/concat/concat.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/untilize/untilize.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
@@ -55,6 +56,7 @@ Compressor::Compressor(StageEnv& env) :
     partner_score_rm_ = zeros(d, R, kLatent, fp32, rm);
     tmp_ = zeros(d, R, kLatent, fp32, tile);
     latent32_ = zeros(d, R, kLatent, fp32, tile);
+    rows_ = zeros(d, R, kLatent, bf16, tile);
     cos2_ = zeros(d, R, kRopeDim, bf16, tile);
     sin2_ = zeros(d, R, kRopeDim, bf16, tile);
 }
@@ -94,10 +96,10 @@ void Compressor::run(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin
     }
     rope_cos_ = pooled ? &cos2_ : &cos;
     rope_sin_ = pooled ? &sin2_ : &sin;
-    ttnn::Tensor rows = rope(latent, *rope_cos_, *rope_sin_, trans_, scratch);
-    ops::round_fp4_e2m1(rows, rows, ops::Fp4Scale::E4M3_per16);
-    ttnn::Tensor rows_rm = ttnn::untilize(rows);
-    rows.deallocate();
+    ttnn::copy(latent, rows_);  // Indexer::keys reads the latent before RoPE
+    rope(rows_, *rope_cos_, *rope_sin_, trans_, scratch);
+    ops::round_fp4_e2m1(rows_, rows_, ops::Fp4Scale::E4M3_per16);
+    ttnn::Tensor rows_rm = ttnn::untilize(rows_);
     env_.point("attn.compress_kv", layer, rows_rm);
     write_compressed_rows(env_.kv, layer, rows_rm);
 }

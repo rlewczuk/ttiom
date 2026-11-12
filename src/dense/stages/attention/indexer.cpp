@@ -22,6 +22,7 @@
 #include <ttnn/operations/experimental/slice_write/slice_write.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 
+#include "dense/hc.hpp"
 #include "dense/stages/attention/common.hpp"
 #include "dense/stages/hc_shared.hpp"
 #include "ttiom/ops/rounding.hpp"
@@ -141,13 +142,14 @@ Indexer::Indexer(StageEnv& env) :
                 ttnn::DataType::UINT32));
     }
     q_flat_ = zeros(d, 1, R, kHeadsI * kDimI, bf16);
-    q_heads_ = zeros(d, kHeadsI, R, kDimI, bf16);
+    q_heads_ =
+        R == 32 ? hc::page_view(q_flat_, ttnn::Shape({1, kHeadsI, R, kDimI})) : zeros(d, kHeadsI, R, kDimI, bf16);
     q8_ = zeros(d, kHeadsI, R, kDimI, ttnn::DataType::BFLOAT8_B);
     weights_ = zeros(d, 1, R, kHeadsI, bf16);
     k_ = zeros(d, 1, R, kDimI, bf16);
     k32_ = zeros(d, 1, R, kDimI, ttnn::DataType::FLOAT32);
-    q_rope_ = rope_scratch(d, kHeadsI, R, kDimI);
-    k_rope_ = rope_scratch(d, 1, R, kDimI);
+    q_rope_ = rope_scratch(d, kHeadsI, R);
+    k_rope_ = rope_scratch(d, 1, R);
 }
 
 ttnn::Tensor& Indexer::picks(int layer) {
@@ -160,12 +162,11 @@ void Indexer::keys(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin) 
     linear(env_.buffers.get("attn.latent"), w.at(layer, "attn.indexer.wk.weight"), hifi4_, k_);
     ttnn::typecast(k_, ttnn::DataType::FLOAT32, std::nullopt, k32_);
     block_norm(k32_, w.at(layer, "attn.indexer.k_norm.weight"), eps_, k_);
-    ttnn::Tensor k = rope(k_, cos, sin, trans_, k_rope_);
-    ops::round_fp4_e2m1(k, k, ops::Fp4Scale::E8M0_per32);
-    env_.point("indexer.k", layer, k);
+    rope(k_, cos, sin, trans_, k_rope_);
+    ops::round_fp4_e2m1(k_, k_, ops::Fp4Scale::E8M0_per32);
+    env_.point("indexer.k", layer, k_);
     {
-        const ttnn::Tensor k_rm = ttnn::untilize(k);
-        k.deallocate();
+        const ttnn::Tensor k_rm = ttnn::untilize(k_);
         write_index_key_rows(env_.kv, layer, k_rm);
         write_index_key_tile_rows(env_.kv, layer, k_rm, env_.shared.at(tile_name(layer)));
     }
@@ -200,16 +201,16 @@ void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos
 
     // q: wq_b (FP8 class), 32 heads, RoPE, FP4; the scorer's bfp8_b copy (exact on FP4 values).
     linear(qr_fp8, w.at(layer, "attn.indexer.wq_b.weight"), lofi_, q_flat_);
-    split_heads(q_flat_, static_cast<int>(kHeadsI), q_heads_);
-    {
-        ttnn::Tensor q = rope(q_heads_, cos, sin, trans_, q_rope_);
-        ops::round_fp4_e2m1(q, q, ops::Fp4Scale::E8M0_per32);
-        if (env_.points != nullptr) {
-            ttnn::Tensor flat = probe_copy(q);
-            env_.point("indexer.q", layer, flat);
-        }
-        ttnn::typecast(q, ttnn::DataType::BFLOAT8_B, std::nullopt, q8_);
+    if (R != 32) {  // at R = 32 q_heads_ is a page view of q_flat_
+        split_heads(q_flat_, static_cast<int>(kHeadsI), q_heads_);
     }
+    rope(q_heads_, cos, sin, trans_, q_rope_);
+    ops::round_fp4_e2m1(q_heads_, q_heads_, ops::Fp4Scale::E8M0_per32);
+    if (env_.points != nullptr) {
+        ttnn::Tensor flat = probe_copy(q_heads_);
+        env_.point("indexer.q", layer, flat);
+    }
+    ttnn::typecast(q_heads_, ttnn::DataType::BFLOAT8_B, std::nullopt, q8_);
     // weights: REF's bf16 weights_proj, then the exact power-of-two scale.
     linear(b.attn_in, w.at(layer, "attn.indexer.weights_proj.weight"), hifi4_, weights_);
     ttnn::multiply(weights_, kWeightScale, std::nullopt, std::nullopt, weights_);

@@ -315,15 +315,17 @@ t_layer = A + round trip + max(L2 + B, Cold) + L3 + C
 
 The Cold Experts start before the L2 write and B_L's enqueue (§ 1.5), so of the host's work only the split, the start, the end of the wait and the L3 write stay serial; measured in decode (`docs/PERF.md` § Overlap gap) they add ≈ 0.03 ms a layer.
 
-| Term | Value | Basis |
-|---|---|---|
-| A: attention, router, hyper-connections | 1.0 ms | 260 MB of bf16 attention and router weights per layer at an assumed 350 GB/s (E2 measured 215–350 GB/s for weight-bound matmuls at M = 32) = 0.74 ms, plus `sparse_sdpa` 0.05 ms *(E1)* and ≈ 0.2 ms of small ops |
-| round trip | 0.06 ms | the blocking readback of the valid staging row ≈ 30 µs, plus the L3 write of the valid row and its tilize at the head of the next segment ≈ 29 µs *(E9; E5: 29–33 µs per small blocking read; Debug-build upper bounds)* |
-| B: Shared Expert + Hot Experts | 0.21 ms + 0.11 ms per Hot pick | the L2 write ≈ 14 µs *(E9)*; 71 MB of Shared Expert weights at 350 GB/s; gate + up + down per slot 89 µs (bfp4_b) to 126 µs (bfp8_b) *(E2)* |
-| Cold: Cold Experts on 14 cores | 0.267 ms per Cold pick | 9.6 MB per IQ2_XS expert (≈ 148 GB / 15,360) at 36 GB/s, Strata's one-token ggml figure on 16 Zen 5 threads (`src/dsv41/ds4_gg_cpu.cpp` L190), not scaled to 14 cores (see below) |
-| C: combine, `hc_post`, mixes | 0.1 ms | small fp32 ops |
-| per step | 6.1 ms | head 1.32 GB at 350 GB/s = 3.8 ms; Engram `wkv` 2 × 0.9 ms; E0 and 2 × E (valid rows, ≈ 30 µs each with the tilize, E9), the P writes and the token readback ≈ 0.5 ms (P's 15 tables ≈ 0.2 ms at E9's 14 µs per small write); non-greedy adds the 517 KB logits readback and host sampling: median 0.6–0.75 ms on one core on `s2`'s rows, up to a few ms without top_k on rows of high entropy (§ 3.6 gives how it was measured) |
-| hit rate h (share of picks that are Hot) | 0.3 assumed, 0.2–0.5 | 538 Hot Experts of 15,360 (3.5%) chosen by the Usage Profile and heat. A 3.1% cache gave 40% decode hits with LRU on another model (`research/expert-placement-policies.md` § 1); measured by EVAL/PERF |
+| Term | Value | Basis | measured (DECODE-OPS, 2026-11-12, 86618d1) |
+|---|---|---|---|
+| A: attention, router, hyper-connections | 1.0 ms | 260 MB of bf16 attention and router weights per layer at an assumed 350 GB/s (E2 measured 215–350 GB/s for weight-bound matmuls at M = 32) = 0.74 ms, plus `sparse_sdpa` 0.05 ms *(E1)* and ≈ 0.2 ms of small ops | A + C: plain A_L **1.40 ms** (combine, `hc_post` and the mixes run inside A_{L+1}) |
+| round trip | 0.06 ms | the blocking readback of the valid staging row ≈ 30 µs, plus the L3 write of the valid row and its tilize at the head of the next segment ≈ 29 µs *(E9; E5: 29–33 µs per small blocking read; Debug-build upper bounds)* | in `device_a_ms` and `sync_ms` 0.77 ms per step |
+| B: Shared Expert + Hot Experts | 0.21 ms + 0.11 ms per Hot pick | the L2 write ≈ 14 µs *(E9)*; 71 MB of Shared Expert weights at 350 GB/s; gate + up + down per slot 89 µs (bfp4_b) to 126 µs (bfp8_b) *(E2)* | B_L **0.19 ms** (Shared Expert alone, zero MoE hook) |
+| Cold: Cold Experts on 14 cores | 0.267 ms per Cold pick | 9.6 MB per IQ2_XS expert (≈ 148 GB / 15,360) at 36 GB/s, Strata's one-token ggml figure on 16 Zen 5 threads (`src/dsv41/ds4_gg_cpu.cpp` L190), not scaled to 14 cores (see below) | `cold_ms` 45.3 ms per step, 1.13 ms per layer not hidden by B_L |
+| C: combine, `hc_post`, mixes | 0.1 ms | small fp32 ops | in A_L |
+| per step | 6.1 ms | head 1.32 GB at 350 GB/s = 3.8 ms; Engram `wkv` 2 × 0.9 ms; E0 and 2 × E (valid rows, ≈ 30 µs each with the tilize, E9), the P writes and the token readback ≈ 0.5 ms (P's 15 tables ≈ 0.2 ms at E9's 14 µs per small write); non-greedy adds the 517 KB logits readback and host sampling: median 0.6–0.75 ms on one core on `s2`'s rows, up to a few ms without top_k on rows of high entropy (§ 3.6 gives how it was measured) | H **3.43 ms** |
+| hit rate h (share of picks that are Hot) | 0.3 assumed, 0.2–0.5 | 538 Hot Experts of 15,360 (3.5%) chosen by the Usage Profile and heat. A 3.1% cache gave 40% decode hits with LRU on another model (`research/expert-placement-policies.md` § 1); measured by EVAL/PERF | `hot_share` 0.056 |
+
+Measured (`002-ENGINE/PERF/DECODE-OPS/MEASURE`, ttiom 86618d1, `segment_profile --profiler off --segments all`, best replay walls; `docs/PERF.md` § Decode segments § Recorded runs): Σ A_L + B_L + H = 62.03 + 7.74 + 3.43 = 73.2 ms per Decode step. A_L medians per layer kind: window 1.38, window+engram 3.13, ratio2+kv_src+idx_src 1.92, ratio2 1.40, ratio2+kv_src+idx_src+engram 3.66, ratio1+kv_src+idx_src 1.81, ratio1 1.40, ratio1+idx_src 1.57 ms. The speed run (`ttiom-eval speed`, 8K prompt, `hot_share` 0.056) decodes at **132.8 ms per step** (p50, 7.53 tok/s) against the estimate's 97.3 ms: `device_a_ms` 69.2, `cold_ms` 45.3, `engram_ms` 11.9, `device_h_ms` 3.5, `sync_ms` 0.8. The Cold Experts and the dense weight bytes stay the longest terms, as estimated; A_L is 1.4× the estimate.
 
 `experiments/estimate.py` in the Issue Directory derives the rows below and the figures after them.
 

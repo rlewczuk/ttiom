@@ -8,7 +8,6 @@
 #include <limits>
 #include <optional>
 #include <set>
-#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -123,12 +122,6 @@ Indexer::Indexer(StageEnv& env) :
         if (info.owns_kv && info.compress_ratio != 0) {
             const std::uint32_t T = key_rows(t, L) + kKeyPad;
             shared(env, tile_name(L), [&] { return zeros(d, 1, T, kDimI, ttnn::DataType::BFLOAT8_B); });
-            if (info.candidates == Candidates::computes) {
-                candidates_ = candidate_consts(
-                    d, std::min<std::uint32_t>(R, kScoreBlockRows), T, shared(env, "attn.indexer.col_iota", [&] {
-                        return column_iota(d, T);
-                    }));
-            }
         }
     }
     shared(env, "attn.indexer.zero_keys", [&] {
@@ -219,12 +212,10 @@ void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos
 
     const ttnn::Tensor& visible = ratio == 2 ? env_.tables.visible2() : env_.tables.visible1();
     const ttnn::Tensor& valid_len = ratio == 2 ? env_.tables.valid_len2() : env_.tables.valid_len1();
+    // The whole tables, each block of rows at its row offset: a replay reads them at their fixed addresses.
     IndexBlock block{.kind = info.candidates};
     if (block.kind != Candidates::none) {
-        if (!candidates_.has_value() || candidates_->T != T) {
-            throw std::logic_error("indexer: layer " + std::to_string(layer) + " has no candidate source of its T");
-        }
-        block.cc = &candidates_.value();
+        block.pin = &env_.tables.candidate_pin();
         block.candidates = &b.get("attn.candidates");
     }
     // The score probe: the masked scores of the step's visible columns (eager only), all of them below the op's
@@ -238,13 +229,8 @@ void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos
     }
     ttnn::Tensor& out = picks(layer);
     for (std::uint32_t first = 0; first < R; first += B) {
-        // The tables at B = R as they are: a replay reads them at their fixed addresses.
+        // The visible counts at B = R as they are: a replay reads them at their fixed addresses.
         const ttnn::Tensor rows_visible = B == R ? visible : table_rows(visible, first, B);
-        ttnn::Tensor pin;
-        if (block.kind == Candidates::computes) {
-            pin = B == R ? env_.tables.candidate_pin() : table_rows(env_.tables.candidate_pin(), first, B);
-            block.pin = &pin;
-        }
         ttnn::Tensor scores = index_block(
             B == R ? q8_ : rows_of(q8_, first, B),
             k,

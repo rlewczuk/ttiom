@@ -128,3 +128,21 @@ target_link_libraries(test_ops_hc_pre
 # minutes, not the long default's 1.5 hours. The mock: case (a compile check without the device) is left out.
 ttiom_add_test(NAME dense_op_hc_pre_long COMMAND test_ops_hc_pre --test-case-exclude=mock*
                LABEL long TIMEOUT 180 LOCKS device)
+
+add_executable(test_ops_index_candidates
+        test_index_candidates.cpp
+)
+
+target_include_directories(test_ops_index_candidates
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_index_candidates
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# The mock: case (a compile check without the device) is left out.
+ttiom_add_test(NAME dense_op_index_candidates_device COMMAND test_ops_index_candidates --test-case-exclude=mock*
+               LABEL device TIMEOUT 450)

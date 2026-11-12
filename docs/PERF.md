@@ -409,5 +409,22 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 
 - The prefill drop is all in `cold_ms` (the Cold Experts on the CPU); its device time fell by 2.2 s.
 - DEVICE-PROFILE's A_L medians of these kinds (6.31, 7.18, 7.98, 8.09 ms, profiler off, `002-ENGINE/PERF/DEVICE-PROFILE/findings.md`) predate the HC, Rounding and attention-glue changes; the rows above are this run's.
-- Left at capacity: the candidate chain, ≈ 1,485 µs at layer 20 (ops 108–152: the mask, block maxima, top-2,048 and the row-major copy) and ≈ 793 µs at each of 24–36 (tilize, `scatter` 231, `embedding` 269, transposes, `add`, untilize), ≈ 4.66 ms per step at any context: `002-ENGINE/PERF/DECODE-OPS/OP-INDEX-CANDIDATES`.
+- Left at capacity: the candidate chain, ≈ 1,485 µs at layer 20 (ops 108–152: the mask, block maxima, top-2,048 and the row-major copy) and ≈ 793 µs at each of 24–36 (tilize, `scatter` 231, `embedding` 269, transposes, `add`, untilize), ≈ 4.66 ms per step at any context; the next record replaces it.
 - `ttiom-eval repro` identical (`20261112-110530-repro`); `quality` mean KL 0.0894, top-1 88.89 % (`20261112-110902-quality`; main's last two: 0.0889 / 88.89 %, 0.0881 / 88.31 %).
+
+### The candidate chain on two ttiom ops (`002-ENGINE/PERF/DECODE-OPS/OP-INDEX-CANDIDATES`)
+
+2026-11-12, `segment_profile --segments all` (profiled) and `ttiom-eval speed`: layer 20's candidate blocks and the candidate mask of 24–36 run on `ttiom::ops::candidate_block_maxima` and `mask_candidate_blocks` (`src/ops/index_candidates/`), dataflow kernels on the scorer's row-major output that read only the columns below ceil32(valid_len). Before: INDEXER-LENGTH's P2 (`20261112-105815`, `c893e675c4`) and its Verifier's speed run (`20261112-114050-speed`, `63a5d57`), whose `src/` equals this change's merge base `f4261bd`. After: `e061e6b` (P `20261112-124305`, load 2.1–1.4, io full avg60 ≤ 0.3; speed `20261112-124627-speed`). µs per segment replay, device + gap, at positions 0–11.
+
+| | before | after |
+|---|---|---|
+| A_20's chain (block maxima, top-2,048, its slice write) | 1,485.5 (ops 108–152) | **70.7** (`BlockMaxima` 20.3, `topk_large_indices` 47.5, slice write 2.9) |
+| A_24/28/32/36's chain each (tilize … candidate mask … untilize) | 792.7–796.9 (ops 72–85) | **21.8–21.9** (`MaskBlocks`) |
+| Σ per step | 4,666.9 | **158.1** (−4.51 ms) |
+| A_20 / A_24 best replay wall, profiled (ms) | 3.323 / 2.412 | **1.908 / 1.638** |
+| whole step from the replays, profiled (ms) | 78.730 | **74.228** |
+| `ttiom-eval speed` decode tok/s, `device_a_ms` (8K context) | 7.41, 73.659 | **7.52, 69.310** (−4.35) |
+| prefill tok/s | 73.7 | 72.8 |
+
+- The top-2,048 still searches all 16,416 blocks (47 µs): `topk_large_indices` orders tied maxima by the width it searches, so a valid length would change the candidates' order (`.cswd/issues/002-ENGINE/PERF/DECODE-OPS/OP-INDEX-CANDIDATES/plan.md` § Implementation feedback (Round 1): at T = 131,104 with tied maxima, the ids came out of order from valid_len 31 on). The maxima op writes −inf blocks up to that width (2 bytes a block); its reads and the mask's scale with the prefix.
+- `ttiom-eval repro` identical (`20261112-125001-repro`); `quality` mean KL 0.0889, top-1 88.61 % (`20261112-125336-quality`; within main's recent 88.17–88.89 %).

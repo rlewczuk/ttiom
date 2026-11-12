@@ -33,8 +33,11 @@
 #include "../candidates_host.hpp"
 #include "compress_golden.hpp"
 #include "block_checks.hpp"
+#include "candidates_reference.hpp"
 #include "dense/eager_mode.hpp"
 #include "dense/stages/attention/candidates.hpp"
+#include "ttiom/ops/index_candidates.hpp"
+#include "ttnn_compat/indexer_ops.hpp"
 #include "drivers.hpp"
 #include "fixture.hpp"
 #include "dense/step_tables.hpp"
@@ -258,8 +261,9 @@ namespace ttiom::test::dense::indexer_golden {
 
 // The candidate filter on synthetic scores (spec § Tests), `rows` query rows of 131,072 positions: row r sees
 // 20,000 + r of them, with distinct finite bf16 scores (bit patterns 0x2000 + a permutation of 0 .. 20,479) and -inf
-// after. The device's candidate blocks equal the host port's as sets, and the top-512 under their mask the host's
-// masked top-k.
+// after. The device's candidate blocks (candidate_block_maxima and the top-2,048) equal the host port's as sets, and
+// the top-512 under their mask (mask_candidate_blocks) the host's masked top-k; both equal the composite chain's
+// (candidates_reference) bitwise, in order.
 inline void check_synthetic_candidates(ttnn::MeshDevice& device, std::uint32_t rows) {
     namespace attn = ttiom::dense::attn;
     constexpr std::uint32_t T = 131'072, M = 20'480, kFirst = 20'000;
@@ -279,20 +283,31 @@ inline void check_synthetic_candidates(ttnn::MeshDevice& device, std::uint32_t r
             ttnn::Shape(shape),
             tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(layout), tt::tt_metal::MemoryConfig{}));
     };
-    std::vector<bfloat16> bf(host.begin(), host.end());  // exact: every value is a bf16
-    const ttnn::Tensor scores = ttnn::Tensor::from_vector(
-        std::move(bf), spec({1, 1, rows, T}, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE), &device);
-    const ttnn::Tensor pins = attn::table_column(ttnn::Tensor::from_vector(
-        std::vector<std::uint32_t>(pin), spec({rows}, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR), &device));
+    const std::vector<bfloat16> bf(host.begin(), host.end());  // exact: every value is a bf16
+    const ttnn::Tensor scores =
+        ttnn::Tensor::from_vector(bf, spec({1, 1, rows, T}, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE), &device);
+    const ttnn::Tensor scores_rm = ttnn::Tensor::from_vector(
+        bf, spec({1, 1, rows, T}, ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR), &device);
+    namespace ref = candidates_reference;
+    const ttnn::Tensor pin_table = ttnn::Tensor::from_vector(
+        std::vector<std::uint32_t>(pin), spec({rows}, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR), &device);
     const ttnn::Tensor valid_len = ttnn::Tensor::from_vector(
         std::vector<std::uint32_t>{kFirst + rows - 1},
         spec({1, 1}, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR),
         &device);
-    const attn::CandidateConsts consts = attn::candidate_consts(device, rows, T, attn::column_iota(device, T));
-    const ttnn::Tensor blocks = attn::candidate_blocks(consts, scores, pins);
-    const ttnn::Tensor top = attn::top512(attn::mask_candidates(consts, scores, blocks), valid_len);
+    const ttnn::Tensor blocks = ttnn::experimental::topk_large_indices(
+        ttiom::ops::candidate_block_maxima(scores_rm, valid_len, pin_table, 0), attn::kCandidateTopBlocks);
+    ttiom::ops::mask_candidate_blocks(scores_rm, valid_len, blocks, 0);
     const std::vector<std::uint32_t> got_blocks = blocks.to_vector<std::uint32_t>();
-    const std::vector<std::uint32_t> got_top = top.to_vector<std::uint32_t>();
+    const std::vector<std::uint32_t> got_top = attn::top512(scores_rm, valid_len).to_vector<std::uint32_t>();
+    {
+        const ref::Consts consts = ref::consts(device, rows, T);
+        const ttnn::Tensor ref_blocks = ref::candidate_blocks(consts, scores, ref::table_column(pin_table));
+        CHECK(got_blocks == ref_blocks.to_vector<std::uint32_t>());
+        CHECK(
+            got_top ==
+            attn::top512(ref::mask_candidates(consts, scores, ref_blocks), valid_len).to_vector<std::uint32_t>());
+    }
     const auto ids = [](std::span<const std::uint32_t> row) {
         std::vector<std::int64_t> out;
         for (const std::uint32_t id : row) {

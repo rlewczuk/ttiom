@@ -32,6 +32,7 @@
 
 #include "attn_golden.hpp"
 #include "block_checks.hpp"
+#include "candidates_reference.hpp"
 #include "dense/kv_state.hpp"
 #include "dense/stages/attention/candidates.hpp"
 #include "dense/stages/attention/common.hpp"
@@ -298,7 +299,7 @@ namespace {
 // by ge/where over all of T, then the layer kind's candidate step and the top-512 as in index_block. At computes the
 // candidate blocks go to `blocks`; at applies `blocks` is read. Returns the picks.
 ttnn::Tensor full_capacity(
-    const attn::CandidateConsts& cc,
+    const candidates_reference::Consts& cc,
     const ttnn::Tensor& col_iota,
     const ttnn::Tensor& q8,
     const ttnn::Tensor& k,
@@ -319,13 +320,13 @@ ttnn::Tensor full_capacity(
     const ttnn::Tensor raw =
         ttnn::experimental::indexer_score_dsa(q8, k, weights, T - 32, 1, {}, hifi2, std::nullopt, T);
     ttnn::Tensor scores = ttnn::where(
-        ttnn::ge(col_iota, attn::table_column(visible), ttnn::DataType::BFLOAT16),
+        ttnn::ge(col_iota, candidates_reference::table_column(visible), ttnn::DataType::BFLOAT16),
         -std::numeric_limits<float>::infinity(),
         ttnn::to_layout(raw, ttnn::Layout::TILE));
     if (kind == Candidates::computes) {
-        blocks = attn::candidate_blocks(cc, scores, attn::table_column(pin));
+        blocks = candidates_reference::candidate_blocks(cc, scores, candidates_reference::table_column(pin));
     } else if (kind == Candidates::applies) {
-        scores = attn::mask_candidates(cc, scores, blocks);
+        scores = candidates_reference::mask_candidates(cc, scores, blocks);
     }
     return attn::top512(scores, valid_len);
 }
@@ -349,8 +350,8 @@ TEST_CASE("INDEXER full: valid-length path equals the full-capacity path, eager 
     const ttnn::Tensor weights = tile_values(device, in.w, {1, 1, R, H}, ttnn::DataType::BFLOAT16);
     const ttnn::Tensor k1 = tile_values(device, halves(in.k), {1, 1, T1, D}, ttnn::DataType::BFLOAT8_B);
     const ttnn::Tensor k2_dev = tile_values(device, halves(k2), {1, 1, T2, D}, ttnn::DataType::BFLOAT8_B);
-    const attn::CandidateConsts cc = attn::candidate_consts(device, R, T1, attn::column_iota(device, T1));
-    const ttnn::Tensor col_iota2 = attn::column_iota(device, T2);
+    const candidates_reference::Consts reference = candidates_reference::consts(device, R, T1);
+    const ttnn::Tensor col_iota2 = candidates_reference::column_iota(device, T2);
     // Ratio 1 (layers 20, 24) and ratio 2 (layer 2) from their own tables, so each reaches the case's valid_len.
     ttiom::dense::StepTables tables1(device, static_cast<int>(R)), tables2(device, static_cast<int>(R));
     const ttiom::dense::LayerTable& layers = testing::layer_table(c->stack);
@@ -360,9 +361,8 @@ TEST_CASE("INDEXER full: valid-length path equals the full-capacity path, eager 
     ttnn::Tensor picks2 = u32_zeros(attn::kIndexTopk), picks20 = u32_zeros(attn::kIndexTopk),
                  picks24 = u32_zeros(attn::kIndexTopk), candidates = u32_zeros(attn::kCandidateTopBlocks);
     const ttnn::Tensor& pin = tables1.candidate_pin();
-    const attn::IndexBlock none{},
-        computes{.kind = Candidates::computes, .cc = &cc, .pin = &pin, .candidates = &candidates},
-        applies{.kind = Candidates::applies, .cc = &cc, .candidates = &candidates};
+    const attn::IndexBlock none{}, computes{.kind = Candidates::computes, .pin = &pin, .candidates = &candidates},
+        applies{.kind = Candidates::applies, .candidates = &candidates};
     const auto run_new = [&](bool poison) {
         const auto poisoned = [&](std::uint32_t T) {
             if (poison) {  // freed again at once, so the op's output likely lands on its +inf bytes
@@ -408,7 +408,7 @@ TEST_CASE("INDEXER full: valid-length path equals the full-capacity path, eager 
             write_tables(w);
             ttnn::Tensor blocks;
             w.picks2 = full_capacity(
-                           cc,
+                           reference,
                            col_iota2,
                            q8,
                            k2_dev,
@@ -420,8 +420,8 @@ TEST_CASE("INDEXER full: valid-length path equals the full-capacity path, eager 
                            blocks)
                            .to_vector<std::uint32_t>();
             w.picks20 = full_capacity(
-                            cc,
-                            cc.col_iota,
+                            reference,
+                            reference.col_iota,
                             q8,
                             k1,
                             weights,
@@ -432,8 +432,8 @@ TEST_CASE("INDEXER full: valid-length path equals the full-capacity path, eager 
                             blocks)
                             .to_vector<std::uint32_t>();
             w.picks24 = full_capacity(
-                            cc,
-                            cc.col_iota,
+                            reference,
+                            reference.col_iota,
                             q8,
                             k1,
                             weights,

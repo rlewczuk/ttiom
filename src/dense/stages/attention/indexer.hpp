@@ -4,7 +4,6 @@
 
 #include <functional>
 #include <map>
-#include <optional>
 #include <string>
 
 #include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
@@ -19,9 +18,8 @@
 // attend to. Part of the attention stage.
 namespace ttiom::dense::attn {
 
-// Scores, masks and candidates run in blocks of at most this many q rows, so each [rows, T] bf16 transient stays
-// near 64 MiB at T = 131,104 (spec § Chunk shape): the scores, and at the layers with candidates their TILE copy,
-// the masks and the masked scores' row-major copy for the top-512.
+// Scores, masks and candidates run in blocks of at most this many q rows, so the scores, the one [rows, T] bf16
+// transient, stay near 64 MiB at T = 131,104 (spec § Chunk shape); layer 20's block maxima are an eighth of that.
 inline constexpr int kScoreBlockRows = 256;
 
 // A KV source's index keys `keys` [1,1,C,128] bf16 ROW_MAJOR into `copy` [1,1,C+32,128] bfp8_b TILE, the scorer's k:
@@ -65,7 +63,6 @@ private:
     // (the scorer's q), weights_ [R,32] bf16 TILE, k_ [R,128] bf16 TILE and k32_ its fp32 copy (the norm's input).
     ttnn::Tensor q_flat_, q_heads_, q8_, weights_, k_, k32_;
     RopeScratch q_rope_, k_rope_;
-    std::optional<CandidateConsts> candidates_;  // at layer 20's T and this shape's block rows
 };
 
 }  // namespace ttiom::dense::attn

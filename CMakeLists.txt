@@ -147,6 +147,7 @@ add_subdirectory(src/ops/tile_row_write)
 add_subdirectory(src/ops/sinkhorn)
 add_subdirectory(src/ops/hc_post)
 add_subdirectory(src/ops/hc_mixes)
+add_subdirectory(src/ops/hc_pre)
 
 add_executable(ttiom
         app/main.cpp

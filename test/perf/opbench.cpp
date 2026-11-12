@@ -66,6 +66,7 @@
 #include "ops/hc_mixes/hc_mixes_detail.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/ops/hc_post.hpp"
+#include "ttiom/ops/hc_pre.hpp"
 #include "ttiom/ops/rounding.hpp"
 #include "ttiom/ops/sinkhorn.hpp"
 
@@ -1073,6 +1074,31 @@ void add_hc_post(Table& t) {
     t.push_back({"hc_post/op-l1mix", 20, 0, bench(DataType::BFLOAT16, true)});
 }
 
+// ---- hc_pre: ttiom::ops::hc_pre against hc/pre (today), R = 32 ----------------------------------------------------
+
+void add_hc_pre(Table& t) {
+    // The operands of hc/pre (the same seeds), the mix in DRAM (as split_sinkhorn writes it today) or in L1.
+    const auto bench = [](bool l1_mix) {
+        return [=](ttnn::MeshDevice& d) {
+            const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
+            Tensor mix = rnd(d, {R, 4 * kPitch}, DataType::FLOAT32, 0.5f);
+            if (l1_mix) {
+                mix = ttnn::to_memory_config(mix, MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1});
+            }
+            const Tensor out = zeros(d, {R, kDim}, DataType::FLOAT32);
+            const Tensor want = zeros(d, {R, kDim}, DataType::FLOAT32);
+            const auto run = [=] { ttiom::ops::hc_pre(streams, mix, out); };
+            return Case{.run = run, .differing = [=] {
+                            hc::pre(streams, mix, want);
+                            run();
+                            return differing(out, want);
+                        }};
+        };
+    };
+    t.push_back({"hc_pre/op", 20, 0, bench(false)});
+    t.push_back({"hc_pre/op-l1mix", 20, 0, bench(true)});
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -1084,6 +1110,7 @@ Table benches() {
     add_hc_column(t);
     add_hc(t);
     add_hc_post(t);
+    add_hc_pre(t);
     add_head_tail(t);
     add_round_fp8(t);
     add_attn_glue(t);

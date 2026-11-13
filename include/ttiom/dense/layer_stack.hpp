@@ -7,6 +7,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include <tt-metalium/bfloat16.hpp>
 #include <ttnn/device.hpp>
@@ -25,6 +26,9 @@ struct Context {  // given to hooks once, after the dense weights are uploaded
     int decode_rows;                                            // 32
     int chunk_tokens;                                           // Config::chunk_tokens
     std::function<ttnn::Tensor(std::string_view name)> upload;  // a Device Pack tensor, pages unchanged
+    // A Device Pack tensor of ds's width-sharded table (src/dense/dram_sharded.hpp), as Weights loads one: its chunk
+    // tensors. std::invalid_argument for any other tensor.
+    std::function<std::vector<ttnn::Tensor>(std::string_view name)> upload_sharded;
 };
 
 class Hook {

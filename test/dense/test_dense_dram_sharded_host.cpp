@@ -46,6 +46,7 @@ TEST_CASE("plan: every table row as opbench ran it") {
         {"attn.compressor.wkv.weight", 5120, 512, fp32, 16, 2, 8, 2, 5, 1},
         {"attn.compressor.wgate.weight", 5120, 512, fp32, 16, 2, 8, 2, 5, 1},
         {"attn.indexer.weights_proj.weight", 5120, 32, bf16, 16, 2, 8, 2, 5, 1},  // N 1 → 16 tiles
+        {"engram.wkv.weight", 6144, 25600, bf16, 400, 50, 8, 50, 6, 2},           // 800 tiles, 2 chunks, no padding
     };
     for (const Row& r : rows) {
         CAPTURE(r.name);
@@ -133,6 +134,8 @@ TEST_CASE(
     }
     CHECK_THROWS_AS(ds::plan(*ds::entry("attn.wkv.weight"), 5120, 512, d12), std::invalid_argument);
     CHECK_THROWS_AS(ds::plan(*ds::entry("attn.compressor.wkv.weight"), 5120, 512, d12), std::invalid_argument);
+    REQUIRE(ds::entry("engram.wkv.weight") != nullptr);
+    CHECK_THROWS_AS(ds::plan(*ds::entry("engram.wkv.weight"), 6144, 25600, d12), std::invalid_argument);
     CHECK_THROWS_AS(ds::plan(*ds::entry("attn.wo_b.weight"), 8192, 5120, d12), std::invalid_argument);
 }
 

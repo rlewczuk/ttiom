@@ -22,7 +22,9 @@
 namespace ttiom::engram::testing {
 
 struct Buffers {
-    const ttnn::Tensor& kv;                 // [1,1,R,25600] bf16 TILE: the last add's key ‖ value
+    // The last add's key ‖ value, bf16 TILE, its columns in parts: one [1,1,32,25600] at R = 32, two [1,1,R,12800]
+    // at R > 32.
+    const std::vector<ttnn::Tensor>& kv;
     const std::vector<ttnn::Tensor>& gate;  // its gates by tile row b: [1,4,32,1] fp32 TILE, tile j stream j's
 };
 inline Buffers buffers(const EngramStage& stage, int R) {
@@ -69,7 +71,11 @@ inline Readout read(const EngramStage& stage, int R, int rows) {
         throw std::out_of_range("engram::testing::read: rows outside [0, R]");
     }
     constexpr std::size_t kKey = std::size_t{4} * 5120, kKv = std::size_t{5} * 5120;
-    const std::vector<bfloat16> kv = detail_read::first_rows<bfloat16>(b.kv, rows);
+    std::vector<std::vector<bfloat16>> parts;
+    for (const ttnn::Tensor& part : b.kv) {
+        parts.push_back(detail_read::first_rows<bfloat16>(part, rows));
+    }
+    const std::size_t part_width = kKv / parts.size();
     // By tile row: its 4 tiles' pages are those of a [128, 32] tensor whose tile j is rows 32j .. 32j + 31.
     std::vector<std::vector<float>> gate;
     for (int r = 0; r < rows; r += 32) {
@@ -81,7 +87,8 @@ inline Readout read(const EngramStage& stage, int R, int rows) {
     out.gate.reserve(static_cast<std::size_t>(rows) * 4);
     for (std::size_t r = 0; r < static_cast<std::size_t>(rows); ++r) {
         for (std::size_t c = 0; c < kKv; ++c) {
-            (c < kKey ? out.key : out.value).push_back(static_cast<float>(kv[(r * kKv) + c]));
+            const float x = static_cast<float>(parts[c / part_width][(r * part_width) + (c % part_width)]);
+            (c < kKey ? out.key : out.value).push_back(x);
         }
         for (std::size_t j = 0; j < 4; ++j) {
             out.gate.push_back(gate[r / 32][((j * 32) + (r % 32)) * 32]);  // tile j, element (r % 32, 0)

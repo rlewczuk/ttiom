@@ -548,6 +548,10 @@ TEST_CASE("open uploads exactly the dense tensors of the chosen layers, pages un
     const PackTensor& q = pack_tensor("layers.1.engram.q_weight");
     check_upload(q, s.engram.context->upload(q.name));
     CHECK_THROWS_AS(s.engram.context->upload("layers.1.no_such_tensor"), std::out_of_range);
+    // Context::upload_sharded: Engram's wkv as ds's width-sharded chunks; a tensor outside the table refused.
+    const PackTensor& wkv = pack_tensor("layers.1.engram.wkv.weight");
+    check_weight(wkv, s.engram.context->upload_sharded(wkv.name));
+    CHECK_THROWS_AS(s.engram.context->upload_sharded(q.name), std::invalid_argument);
 }
 
 // Regression: a prefill chunk of another size than 2,048 (moe_repro's 256 rows) must run ds's R > 32 path. ttnn's own

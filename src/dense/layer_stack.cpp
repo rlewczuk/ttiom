@@ -234,13 +234,22 @@ Runtime::Runtime(
         .model_dir = model_dir,
         .decode_rows = kDecodeRows,
         .chunk_tokens = config.chunk_tokens,
-        .upload = [&device = device, &pack](std::string_view name) {
-            const PackTensor* t = pack.find(name);
-            if (t == nullptr) {
-                throw std::out_of_range("upload: the Device Pack has no tensor " + std::string(name));
-            }
-            return upload_pack_tensor(device, pack, *t);
-        }});
+        .upload =
+            [&device = device, &pack](std::string_view name) {
+                const PackTensor* t = pack.find(name);
+                if (t == nullptr) {
+                    throw std::out_of_range("upload: the Device Pack has no tensor " + std::string(name));
+                }
+                return upload_pack_tensor(device, pack, *t);
+            },
+        .upload_sharded =
+            [&device = device, &pack](std::string_view name) {
+                const PackTensor* t = pack.find(name);
+                if (t == nullptr) {
+                    throw std::out_of_range("upload_sharded: the Device Pack has no tensor " + std::string(name));
+                }
+                return upload_sharded(device, pack, *t);
+            }});
     if (engram != nullptr) {
         report.hooks.emplace_back("engram", measure(device, [&] { engram->prepare(*context); }));
     }

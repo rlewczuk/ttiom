@@ -23,14 +23,12 @@
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/ternary/ternary.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
-#include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "dense/embedding.hpp"
 #include "dense/hc.hpp"
 #include "dense/model_args.hpp"
-#include "dense/stages/compute_config.hpp"
 #include "dense/step_tables.hpp"
 #include "engram/lookup_source.hpp"
 #include "ttiom/loader/device_pack.hpp"
@@ -106,6 +104,7 @@ const Timings& EngramStage::timings() const {
 EngramStage::~EngramStage() = default;
 
 void EngramStage::prepare(const ttiom::dense::Context& ctx) {
+    namespace hc = ttiom::dense::hc;
     detail::State& st = *state_;
     const auto args = ttiom::dense::ModelArgs::parse(
         ctx.model_dir.device_pack().metadata().get<std::string>("ttiom-pack.config.inference"));
@@ -117,7 +116,7 @@ void EngramStage::prepare(const ttiom::dense::Context& ctx) {
     st.eps = static_cast<float>(args.norm_eps);
     for (const int L : args.engram_layer_ids) {
         const std::string prefix = "layers." + std::to_string(L) + ".engram.";
-        detail::Weights w{.wkv = ctx.upload(prefix + "wkv.weight"), .qk = ttnn::Tensor()};
+        detail::Weights w{.wkv = ctx.upload_sharded(prefix + "wkv.weight"), .qk = ttnn::Tensor()};
         // bf16 × bf16 is exact in fp32, so the product does not depend on the device's multiply fidelity.
         const std::vector<float> q = to_floats(ctx.upload(prefix + "q_weight"));
         const std::vector<float> k = to_floats(ctx.upload(prefix + "k_weight"));
@@ -149,7 +148,25 @@ void EngramStage::prepare(const ttiom::dense::Context& ctx) {
                     ctx.device, ttnn::Shape({1, 1, r, kRowWidth}), ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR));
             s->staged_rows.emplace(L, 0);
         }
-        s->kv = zeros(ctx.device, ttnn::Shape({1, 1, r, kKvWidth}), ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
+        const detail::Weights& w0 = st.layers.begin()->second;
+        s->wkv.emplace(ttiom::dense::ds::Linear::of(
+            ctx.device, "engram.wkv.weight", w0.wkv.front(), r, tt::tt_metal::MathFidelity::LoFi));
+        const std::uint32_t chunk = s->wkv->plan().chunk_tiles * 32;
+        const auto chunks = static_cast<std::uint32_t>(w0.wkv.size());
+        if (chunk * chunks != kKvWidth) {
+            throw std::invalid_argument("EngramStage: wkv's chunks do not cover kv's 25600 columns unpadded");
+        }
+        for (std::uint32_t c = 0; c < (r == 32 ? 1 : chunks); ++c) {
+            s->kv.push_back(zeros(
+                ctx.device,
+                ttnn::Shape({1, 1, r, r == 32 ? kKvWidth : chunk}),
+                ttnn::DataType::BFLOAT16,
+                ttnn::Layout::TILE));
+        }
+        for (std::uint32_t c = 0; c < chunks; ++c) {
+            s->wkv_out.push_back(
+                r == 32 ? hc::page_view(s->kv.front(), ttnn::Shape({1, 1, r, chunk}), c * (chunk / 32)) : s->kv[c]);
+        }
         for (std::uint32_t b = 0; b < r / 32; ++b) {
             s->gate.push_back(
                 zeros(ctx.device, ttnn::Shape({1, kStreams, 32, 1}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE));
@@ -214,20 +231,7 @@ void EngramStage::add(int layer, ttnn::Tensor& streams) {
     {
         const ttnn::Tensor x = ttnn::tilize_with_zero_padding(s.staging.at(layer));
         ttiom::ops::round_fp8_e4m3(x, x);
-        ttnn::linear(
-            x,
-            w.wkv,
-            std::nullopt,
-            false,
-            false,
-            std::nullopt,
-            ttnn::DataType::BFLOAT16,
-            std::nullopt,
-            std::nullopt,
-            ttiom::dense::matmul_config(tt::tt_metal::MathFidelity::LoFi),
-            std::nullopt,
-            std::nullopt,
-            s.kv);
+        s.wkv->run(x, w.wkv, s.wkv_out);
     }
 
     // model.py 355-360, per (row, stream), in fp32: every binary op has fp32 operands only (a bf16 operand next to
@@ -243,13 +247,19 @@ void EngramStage::add(int layer, ttnn::Tensor& streams) {
     const ttnn::Tensor pd = hc::page_view(st.P, four, 2 * kStreamsPages);
     const ttnn::Shape gates({1, kStreams, 32, 1});
     const float inv_sqrt_dim = 1.0f / std::sqrt(static_cast<float>(kDim));
+    const auto parts = static_cast<std::uint32_t>(s.kv.size());
+    const std::uint64_t part_pages = kKvPages / parts;
+    const ttnn::Shape part({1, 1, 32, kKvWidth / parts});
     for (std::uint32_t b = 0; b < static_cast<std::uint32_t>(R) / 32; ++b) {
         const ttnn::Tensor h = hc::page_view(streams, four, kStreamsPages * b);  // the output, in place
-        ttnn::typecast(
-            hc::page_view(s.kv, ttnn::Shape({1, 1, 32, kKvWidth}), kKvPages * b),
-            ttnn::DataType::FLOAT32,
-            std::nullopt,
-            st.kv32);
+        // Block b of each kv part into its columns of kv32 (one typecast at R = 32, one per part at R > 32).
+        for (std::uint32_t c = 0; c < parts; ++c) {
+            ttnn::typecast(
+                hc::page_view(s.kv[c], part, part_pages * b),
+                ttnn::DataType::FLOAT32,
+                std::nullopt,
+                hc::page_view(st.kv32, part, part_pages * c));
+        }
         ttnn::multiply(h, h, std::nullopt, std::nullopt, ph);
         ttnn::multiply(k, k, std::nullopt, std::nullopt, pk);
         ttnn::multiply(h, k, std::nullopt, std::nullopt, pd);

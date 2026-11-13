@@ -122,9 +122,13 @@ void check_chunk_add(Engram& e, const Step& step, long long step_peak) {
         std::clog << "ENGRAM chunk add, L" << layer << ": dram peak " << a.dram_peak_bytes << " B (whole step "
                   << step_peak << " B); allocating ops:" << ops << "\n";
         // The ops without an output argument: tilize_with_zero_padding, each 32-row block's sum and its slice of the
-        // key norms (streams, key, value and gates are page views, so there is no concat).
+        // key norms (streams, key, value and gates are page views, so there is no concat), and at R > 32 ds::Linear's
+        // interleaved copy of each wkv chunk (a Copy).
         const std::set<std::string> allowed{
-            "TilizeWithValPaddingDeviceOperation", "ReduceDeviceOperation", "SliceDeviceOperation"};
+            "TilizeWithValPaddingDeviceOperation",
+            "ReduceDeviceOperation",
+            "SliceDeviceOperation",
+            "CopyDeviceOperation"};
         for (const std::string& op : a.ops) {
             CAPTURE(op);
             CHECK(allowed.contains(op));
@@ -202,7 +206,7 @@ TEST_SUITE("engram") {
         const auto extra = [&] {
             const ttiom::engram::testing::Buffers b = ttiom::engram::testing::buffers(c->stage, 32);
             return dense::Snapshot{
-                {"engram kv", dense::raw_bytes(b.kv)}, {"engram gate", dense::raw_bytes(b.gate.at(0))}};
+                {"engram kv", dense::raw_bytes(b.kv.at(0))}, {"engram gate", dense::raw_bytes(b.gate.at(0))}};
         };
         const std::vector<dense::ReplayMismatch> bad =
             dense::replay_mismatches(c->stack, steps, extra, nullptr, [&](bool replay, std::size_t i) {

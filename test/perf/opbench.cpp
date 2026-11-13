@@ -374,8 +374,7 @@ void add_weight_matmuls(Table& t) {
     add_weight_matmul(t, "compressor_wkv", {5120, 512, hifi4, fp32}, 20, 2);
     add_weight_matmul(t, "compressor_wgate", {5120, 512, hifi4, fp32}, 20, 2);
     add_weight_matmul(t, "indexer_weights_proj", {5120, 32, hifi4, std::nullopt}, 20, 2);
-    // Measured only (DRAM-SHARDED spec § Measure-only weights), at their decode calls: indexer.cpp keys and run;
-    // engram/stage.cpp's wkv.
+    // Measured only (DRAM-SHARDED spec § Measure-only weights), at their decode calls: indexer.cpp keys and run.
     add_weight_matmul(t, "indexer_wq_b", {1280, 4096, lofi, std::nullopt}, 20, 0);
     add_weight_matmul(t, "indexer_wk", {512, 128, hifi4, std::nullopt}, 20, 0);
     const WeightMatmul engram{6144, 25600, lofi, bf16};
@@ -389,6 +388,19 @@ void add_weight_matmuls(Table& t) {
              2.0 * 6144 * 25600,
              [engram, chunks](ttnn::MeshDevice& d) { return weight_ds(d, engram, 2, chunks, R); }});
     }
+    // engram/stage.cpp's wkv: the table's 2 chunks at 2 readers; a prefill block unshards each chunk.
+    t.push_back(
+        {"engram_wkv/prefill-today",
+         2,
+         2.0 * 6144 * 25600,
+         [engram](ttnn::MeshDevice& d) { return weight_today(d, engram, kChunk); },
+         kChunk});
+    t.push_back(
+        {"engram_wkv/prefill-unshard-2chunks",
+         2,
+         2.0 * 6144 * 25600,
+         [engram](ttnn::MeshDevice& d) { return weight_ds(d, engram, 2, 2, kChunk); },
+         kChunk});
 }
 
 // ---- wo_a: the grouped [1,8,R,4096] · [1,8,4096,1024] (attention.cpp) ---------------------------------------------

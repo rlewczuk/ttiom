@@ -6,11 +6,13 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <ttnn/device.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
+#include "dense/dram_sharded.hpp"
 #include "ttiom/engram/engram.hpp"
 #include "ttiom/perf/breakdown.hpp"
 
@@ -21,15 +23,20 @@ struct Shape {
     int R = 0;
     std::map<int, ttnn::Tensor> staging;  // by layer: [1,1,R,6144] bf16 ROW_MAJOR, zero-filled; valid rows of the step
     std::map<int, int> staged_rows;       // by layer: the rows the last upload wrote, so rows turned padding are zeroed
-    ttnn::Tensor kv;                      // [1,1,R,25600] bf16 TILE: wkv's output, key (4 × 5120) ‖ value (5120)
+    // wkv's output, key (4 × 5120) ‖ value (5120), bf16 TILE: at R = 32 one [1,1,32,25600], whose two halves are
+    // page views (wkv_out); at R > 32 a page view cannot cut columns over several tile rows, so two [1,1,R,12800]
+    // parts, wkv's chunks' outputs themselves.
+    std::vector<ttnn::Tensor> kv;
+    std::vector<ttnn::Tensor> wkv_out;  // by chunk of wkv: [1,1,R,12800]
+    std::optional<ttiom::dense::ds::Linear> wkv;
     // By tile row b (R/32 of them): [1,4,32,1] fp32 TILE, tile j stream j's gates of rows 32b .. 32b + 31. One
     // tensor per block, not one [1,4,R,1], since a page view's first page must be bank-aligned and 4b is not.
     std::vector<ttnn::Tensor> gate;
 };
 
 struct Weights {
-    ttnn::Tensor wkv;  // [6144, 25600] bf16 TILE
-    ttnn::Tensor qk;   // [1,4,1,5120] fp32 TILE: q_weight · k_weight, row j stream j's
+    std::vector<ttnn::Tensor> wkv;  // ds's 2 chunks of [6144, 25600] bf16 TILE: [6144, 12800] width-sharded each
+    ttnn::Tensor qk;                // [1,4,1,5120] fp32 TILE: q_weight · k_weight, row j stream j's
 };
 
 struct State {

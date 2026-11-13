@@ -35,7 +35,8 @@ constexpr ttnn::DataType kBf16 = ttnn::DataType::BFLOAT16, kFp32 = ttnn::DataTyp
 // Readers per bank from opbench (docs/PERF.md § Op microbenchmarks): 2 where 1 overflows a circular buffer (wq_b,
 // the head) or 2 is faster. `pads`: the router's scores, the head's logits and the indexer's weights (N 1 → 16 tiles)
 // are page views of a padded output; every other stage writes into a buffer of the model's N. The compressor's wkv is
-// fp32 for its ratio-2 calls; its ratio-1 call asks Linear::of for bf16.
+// fp32 for its ratio-2 calls; its ratio-1 call asks Linear::of for bf16. Engram's wkv in 2 chunks (1 overflows the
+// circular buffers, 4 is slower), uploaded by its hook (Context::upload_sharded), not by Weights.
 constexpr std::array kTable{
     Entry{.name = "attn.wq_a.weight", .readers = 1, .chunks = 1, .out = kBf16, .pads = false},
     Entry{.name = "attn.wkv.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
@@ -50,6 +51,7 @@ constexpr std::array kTable{
     Entry{.name = "attn.compressor.wkv.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},
     Entry{.name = "attn.compressor.wgate.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},
     Entry{.name = "attn.indexer.weights_proj.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = true},
+    Entry{.name = "engram.wkv.weight", .readers = 2, .chunks = 2, .out = kBf16, .pads = false},
 };
 
 std::uint64_t tile_bytes(ttnn::DataType t) {

@@ -28,7 +28,7 @@ namespace ttiom::dense::ds {
 struct Entry {
     std::string_view name;
     std::uint32_t readers;  // DRAM-sharded readers per bank; 0: the batched program, one group per bank
-    std::uint32_t chunks;   // N cut into this many tensors (the head), else 1
+    std::uint32_t chunks;   // N cut into this many tensors (the head, Engram's wkv), else 1
     ttnn::DataType out;     // the matmul's output (sizes its circular buffers)
     bool pads;              // its stage reads a padded output (the router, the head, weights_proj); no other may pad
 };

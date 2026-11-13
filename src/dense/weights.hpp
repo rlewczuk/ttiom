@@ -32,6 +32,10 @@ std::vector<ttnn::Tensor> upload_pack_tensors(ttnn::MeshDevice&, const DevicePac
 // format or shape.
 std::pair<ttnn::Tensor, ttnn::Tensor> upload_pack_tensor_split(ttnn::MeshDevice&, const DevicePack&, const PackTensor&);
 
+// A Pack tensor of ds's width-sharded table (by its name without "layers.L.") as Weights loads one: its chunk tensors,
+// [K, chunk_tiles·32] each, width-sharded over the DRAM banks. std::invalid_argument for any other tensor.
+std::vector<ttnn::Tensor> upload_sharded(ttnn::MeshDevice&, const DevicePack&, const PackTensor&);
+
 // Dense device tensors by checkpoint name: every Pack tensor layers.L.* but ffn.experts.* and engram.*, plus
 // head.weight and norm.weight. The weights of ds's table are loaded DRAM-sharded (src/dense/dram_sharded.hpp), the
 // Pack's pages in logical order; a padded one ([K, N] with N padded) has its padded logical shape and zero pages in

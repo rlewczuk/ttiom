@@ -216,6 +216,14 @@ static std::vector<ttnn::Tensor> upload_chunks(
     return out;
 }
 
+std::vector<ttnn::Tensor> upload_sharded(ttnn::MeshDevice& device, const DevicePack& pack, const PackTensor& t) {
+    const ds::Entry* e = ds::entry(table_name(t.name, t.name.starts_with("layers.") ? 0 : -1));
+    if (e == nullptr || e->readers == 0) {
+        throw std::invalid_argument("upload_sharded: " + t.name + " is not a width-sharded weight of ds's table");
+    }
+    return upload_chunks(device, pack, t, ds::plan(*e, t.shape[1], t.shape[2], ds::device_facts(device)));
+}
+
 Weights::Weights(
     ttnn::MeshDevice& device, const DevicePack& pack, const std::optional<std::vector<int>>& layers, bool top) {
     const ds::Device facts = ds::device_facts(device);

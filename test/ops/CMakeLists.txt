@@ -170,3 +170,28 @@ ttiom_add_test(NAME dense_op_block_norm_host COMMAND test_ops_block_norm --test-
 #   scripts/device-run --device --ram --timeout 450 -- ctest --test-dir build -R '^dense_op_block_norm_long$'
 ttiom_add_test(NAME dense_op_block_norm_long COMMAND test_ops_block_norm --test-case-exclude=partition*,mock*
                LABEL long TIMEOUT 180 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+
+add_executable(test_ops_index_list
+        test_index_list.cpp
+)
+
+target_include_directories(test_ops_index_list
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/dense
+)
+
+target_link_libraries(test_ops_index_list
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# The deal and the chunk bounds on several grids, host only.
+ttiom_add_test(NAME dense_op_index_list_host COMMAND test_ops_index_list --test-case=partition* LABEL host)
+# The device cases, opt-in (002-ENGINE/PERF/DECODE-OPS spec § Rules: no Quickcheck device time). The mock: case is
+# left out. 1.7 s with a warm kernel cache, 3.8 s with the op's kernels compiled (load 0.5, io 0.3); writes 0.1 MiB,
+# tt-metal's logs 0.2 MiB and its kernel cache on a cold compile. TIMEOUT 180 so that a hang holds the device for
+# minutes, not the long default's 1.5 hours.
+#   scripts/device-run --device --ram --timeout 450 -- ctest --test-dir build -R '^dense_op_index_list_long$'
+ttiom_add_test(NAME dense_op_index_list_long COMMAND test_ops_index_list --test-case-exclude=partition*,mock*
+               LABEL long TIMEOUT 180 LOCKS device)

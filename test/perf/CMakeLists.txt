@@ -52,6 +52,7 @@ add_executable(opbench
 target_include_directories(opbench
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/dense
         ${PROJECT_SOURCE_DIR}/test/ops
 )
 

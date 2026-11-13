@@ -27,6 +27,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <random>
 #include <sstream>
@@ -60,18 +61,24 @@
 #include <ttnn/operations/transformer/concatenate_heads/concatenate_heads.hpp>
 
 #include "dense/dram_sharded.hpp"
+#include "dense/layer_table.hpp"
+#include "dense/model_args.hpp"
 #include "dense/hc.hpp"
 #include "dense/stages/attention/rope.hpp"
 #include "dense/stages/compute_config.hpp"
 #include "dense/stages/hc_shared.hpp"
+#include "dense/step_tables.hpp"
+#include "dense_model_config.hpp"
 #include "hc_reference.hpp"
 #include "ops/block_norm/block_norm_detail.hpp"
 #include "ops/hc_mixes/hc_mixes_detail.hpp"
+#include "ops/index_list/index_list_detail.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/hc_pre.hpp"
 #include "ttiom/ops/rounding.hpp"
 #include "ttiom/ops/sinkhorn.hpp"
+#include "ttnn_compat/gather.hpp"
 
 namespace {
 
@@ -1142,6 +1149,100 @@ void add_block_norm(Table& t) {
     t.push_back({"block_norm/op-r32-l1in", 20, 0, bench(R, 0, true, true)});
 }
 
+// ---- index_list: ttiom::ops::index_list against today's five programs (attn::build_index_list) ------------------
+
+// attn::build_index_list as it is today, on a preallocated sentinel-filled source [1,1,R,672]: per part a u32 add of
+// its base (a transient) and a slice_write into the source, then the gather by the perm.
+void index_list_today(
+    const Tensor& slots,
+    std::uint32_t ring_base,
+    const Tensor* picks,
+    std::uint32_t compressed_base,
+    const Tensor& perm,
+    const Tensor& source,
+    const Tensor& list) {
+    const std::uint32_t rows = perm.logical_shape()[-2];
+    const auto place = [&](const Tensor& part, std::uint32_t base, std::uint32_t first) {
+        const std::uint32_t width = part.logical_shape()[-1];
+        Tensor s = source;
+        ttnn::experimental::slice_write(
+            ttnn::add(part, base), s, {0, 0, 0, first}, {1, 1, rows, first + width}, kStep1);
+    };
+    place(slots, ring_base, 0);
+    if (picks != nullptr) {
+        place(*picks, compressed_base, 128);
+    }
+    ttnn::gather(source, -1, perm, false, std::nullopt, list);
+}
+
+void add_index_list(Table& t) {
+    // Real step tables at start 3,001 (all rows valid), layer 20's bases, synthetic picks (each row's first
+    // min(512, p + 1) lanes distinct rows below 512, shuffled; the rest -1). chunks 0: the default C.
+    const auto bench = [](std::uint32_t rows, bool with_picks, bool op, std::uint32_t chunks) {
+        return [=](ttnn::MeshDevice& d) {
+            namespace dense = ttiom::dense;
+            const dense::LayerTable table =
+                dense::LayerTable::build(dense::ModelArgs::parse(ttiom::test::dense::kModelConfigJson), 131'072, 2'048);
+            constexpr int layer = 20;
+            const dense::HostStepTables h =
+                dense::compute_step_tables(table, 3'001, static_cast<int>(rows), static_cast<int>(rows));
+            const auto& g = table.groups()[table[layer].kv_group];
+            const auto rb = static_cast<std::uint32_t>(table[layer].ring_base);
+            const auto cb = static_cast<std::uint32_t>(g.compressed_base);
+            std::vector<std::uint32_t> host_picks(std::size_t{rows} * 512, 0xFFFF'FFFF);
+            std::mt19937 rng(20);
+            for (std::uint32_t i = 0; i < rows; ++i) {
+                std::vector<std::uint32_t> ids(512);
+                std::iota(ids.begin(), ids.end(), 0U);
+                std::shuffle(ids.begin(), ids.end(), rng);
+                std::copy_n(ids.begin(), std::min<std::int64_t>(512, 3'001 + i + 1), host_picks.begin() + (i * 512));
+            }
+            const auto u32 = [&](const std::vector<std::uint32_t>& v, std::uint32_t width) {
+                const tt::tt_metal::TensorSpec spec(
+                    shape({rows, width}),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                return Tensor::from_vector(v, spec, &d);
+            };
+            const Tensor slots = u32(h.window_slots, 128);
+            const Tensor perm = u32(with_picks ? h.index_perm1 : h.index_perm0, 640);
+            const Tensor picks = u32(host_picks, 512);
+            const Tensor source = u32(std::vector<std::uint32_t>(std::size_t{rows} * 672, 0xFFFF'FFFF), 672);
+            const Tensor want = zeros(d, {rows, 640}, DataType::UINT32, Layout::ROW_MAJOR);
+            const auto today = [=] {
+                index_list_today(slots, rb, with_picks ? &picks : nullptr, cb, perm, source, want);
+            };
+            if (!op) {
+                return Case{.run = today};
+            }
+            const Tensor out = zeros(d, {rows, 640}, DataType::UINT32, Layout::ROW_MAJOR);
+            const auto run = [=] {
+                ttiom::ops::detail::index_list(slots, rb, with_picks ? &picks : nullptr, cb, perm, out, chunks);
+            };
+            return Case{.run = run, .differing = [=] {
+                            today();
+                            run();
+                            const std::vector<std::uint32_t> a = out.to_vector<std::uint32_t>();
+                            const std::vector<std::uint32_t> b = want.to_vector<std::uint32_t>();
+                            std::size_t n = 0;
+                            for (std::size_t i = 0; i < a.size(); ++i) {
+                                n += static_cast<std::size_t>(a[i] != b[i]);
+                            }
+                            return n;
+                        }};
+        };
+    };
+    t.push_back({"index_list/today-r32", 20, 0, bench(R, true, false, 0)});
+    t.push_back({"index_list/today-r32-nopicks", 20, 0, bench(R, false, false, 0)});
+    t.push_back({"index_list/today-r2048", 4, 0, bench(kChunk, true, false, 0), kChunk});
+    t.push_back({"index_list/op-r32", 20, 0, bench(R, true, true, 0)});
+    t.push_back({"index_list/op-r32-nopicks", 20, 0, bench(R, false, true, 0)});
+    t.push_back({"index_list/op-r2048", 4, 0, bench(kChunk, true, true, 0), kChunk});
+    for (const std::uint32_t chunks : {1U, 2U, 3U, 4U}) {
+        t.push_back({"index_list/op-r32-c" + std::to_string(chunks), 20, 0, bench(R, true, true, chunks)});
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -1155,6 +1256,7 @@ Table benches() {
     add_hc_post(t);
     add_hc_pre(t);
     add_block_norm(t);
+    add_index_list(t);
     add_head_tail(t);
     add_rounding(t);
     add_attn_glue(t);

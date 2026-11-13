@@ -6,9 +6,11 @@
 //   DST1 = x, DST2 = post_j's tile, mul_binary_tile(1, 2, 0);
 //   for i = 0..3: DST1 = residual_i, DST2 = comb_{4i+j}'s tile, addcmul_tile<Float32>(0, 1, 2, 0, 1.0f);
 //   pack DST0 (an identity conversion).
-// Those mix tiles are the composite's broadcast columns: made once per tile row, as group j is first needed, from the
-// raw tiles as DST0 = 1.0, DST1 = the raw tile, DST0 *= column 0 of DST1 (exact), packed to cb_filled. The inits
-// run before every copy and SFPU call, as the stock kernels run them with an fp32 DST.
+// Those mix tiles are the composite's broadcast columns: all 20 made at a tile row's first unit, 4 at a time in
+// DST (copied raw, then each replaced in place by its column 0 broadcast, packed to cb_filled). The broadcast is
+// sfpu_mul_bcast_col's instruction sequence with 1.0 as the data, so its bits are those of DST0 = 1.0,
+// DST0 *= column 0 of the raw tile (exact). The inits run before every copy and SFPU call, as the stock kernels
+// run them with an fp32 DST.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -16,11 +18,14 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/addcmul.h"
 #include "api/compute/eltwise_unary/eltwise_unary.h"
-#include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/sfpu_binary_bcast.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/dataflow/circular_buffer.h"
+
+#ifdef TRISC_MATH
+#include "ckernel_sfpu_binary_bcast.h"
+#endif
 
 constexpr uint32_t cb_x = get_compile_time_arg_val(0);
 constexpr uint32_t cb_res = get_compile_time_arg_val(1);
@@ -42,26 +47,58 @@ inline void copy(uint32_t cb, uint32_t tile, uint32_t dst) {
     copy_tile(cb, tile, dst);
 }
 
-// Group j's 5 raw mix tiles (the front of cb_mix) to full tiles at the back of cb_filled.
-inline void materialize_group() {
+constexpr uint32_t batch = 4;  // mix tiles broadcast per DST round
+static_assert(batch <= get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>());
+
+#ifdef TRISC_MATH
+// DST tiles 0..batch-1 replaced by the broadcast of their column 0: per 4-row band, _process_col_bcast_row_band_<MUL>
+// with the data 1.0 (LCONST_1), its one product stored to the band's 4 slots. sfpu_bcast_col_init() must have run.
+inline void broadcast_col0(uint32_t, uint32_t, uint32_t) {
+    using namespace ckernel::sfpu;
+    constexpr auto IM = InstrModLoadStore::DEFAULT;
+    for (uint32_t k = 0; k < batch; ++k) {
+        for (const uint32_t left : {FACE0_BASE, FACE2_BASE}) {
+            for (uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; ++band) {
+                const uint32_t l = k * DEST_TILE_SIZE_RAW + left + band * ROW_BAND_STRIDE;
+                const uint32_t r = l + FACE1_BASE;
+                TT_SFPLOAD(LREG_BCAST, IM, ADDR_MOD_7, l);
+                lltt::replay(REPLAY_SLOT_BROADCAST, REPLAY_LEN_BROADCAST);
+                _broadcast_stage3_preserve_data_();
+                TTI_SFPMUL(p_sfpu::LCONST_1, LREG_BCAST, p_sfpu::LCONST_0, LREG_DATA0, 0);
+                TTI_SFPNOP;
+                TT_SFPSTORE(LREG_DATA0, IM, ADDR_MOD_7, l);
+                TT_SFPSTORE(LREG_DATA0, IM, ADDR_MOD_7, l + ODD_COLS_OFFSET);
+                TT_SFPSTORE(LREG_DATA0, IM, ADDR_MOD_7, r);
+                TT_SFPSTORE(LREG_DATA0, IM, ADDR_MOD_7, r + ODD_COLS_OFFSET);
+            }
+        }
+    }
+}
+#endif
+
+// The row's 20 raw mix tiles (cb_mix) to full tiles in cb_filled, in the same order.
+inline void materialize_row() {
     CircularBuffer mix(cb_mix);
     CircularBuffer filled(cb_filled);
-    mix.wait_front(5);
-    for (uint32_t k = 0; k < 5; ++k) {
-        filled.reserve_back(1);
+    mix.wait_front(20);
+    for (uint32_t b = 0; b < 20; b += batch) {
+        filled.reserve_back(batch);
         tile_regs_acquire();
-        fill_tile_init();
-        fill_tile(0, 1.0f);
-        copy(cb_mix, k, 1);
-        sfpu_mul_bcast_col_init();
-        sfpu_mul_bcast_col(0, 1);
+        copy(cb_mix, b, 0);
+        for (uint32_t k = 1; k < batch; ++k) {
+            copy_tile(cb_mix, b + k, k);
+        }
+        sfpu_bcast_col_init();
+        MATH((_llk_math_eltwise_binary_sfpu_params_(broadcast_col0, 0, batch - 1, 0, VectorMode::None)));
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, cb_filled);
+        for (uint32_t k = 0; k < batch; ++k) {
+            pack_tile(k, cb_filled);
+        }
         tile_regs_release();
-        filled.push_back(1);
+        filled.push_back(batch);
     }
-    mix.pop_front(5);
+    mix.pop_front(20);
 }
 
 }  // namespace
@@ -76,20 +113,17 @@ void kernel_main() {
 
     compute_kernel_hw_startup(cb_x, cb_out);
     copy_init(cb_x);
-    uint32_t ready = 0;  // the full mix tiles of the current row in cb_filled
     for (uint32_t u = start; u < start + count; ++u) {
-        if (u != start && u % Wt == 0) {
-            filled.pop_front(20);
-            ready = 0;
+        if (u == start || u % Wt == 0) {
+            if (u != start) {
+                filled.pop_front(20);
+            }
+            materialize_row();
+            filled.wait_front(20);
         }
         cx.wait_front(1);
         cres.wait_front(4);
         for (uint32_t j = 0; j < 4; ++j) {
-            if (ready < 5 * (j + 1)) {
-                materialize_group();
-                ready = 5 * (j + 1);
-                filled.wait_front(ready);
-            }
             co.reserve_back(1);
             tile_regs_acquire();
             copy(cb_x, 0, 1);

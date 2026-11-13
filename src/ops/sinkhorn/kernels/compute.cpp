@@ -3,7 +3,8 @@
 // ttiom sinkhorn: compute. Per tile, with fp32 DST: the planes (reader.cpp) are unpacked straight to DST 0,
 // the SFPU computes kernel.py's hc_split_sinkhorn in place, lane = row, and DST 0 is packed as fp32 (an
 // identity conversion) for the writer. Plane j < 4 becomes pre[j], plane 4 + j post[j], plane 8 + 4i + k
-// comb[i][k]; planes 24-31 are scratch.
+// comb[i][k]; planes 24-31 are scratch. Runtime args: the tile count, then whether this core computes pre and post
+// (planes 0-7) and comb (planes 8-23); the parts share no plane, so either alone gives the same bits as both.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -104,8 +105,13 @@ inline void normalize() {
     }
 }
 
-inline void split() {
-    pre_post();
+inline void split(uint32_t with_pre_post, uint32_t with_comb) {
+    if (with_pre_post != 0) {
+        pre_post();
+    }
+    if (with_comb == 0) {
+        return;
+    }
     softmax();
     normalize<false>();
 #pragma GCC unroll 0
@@ -120,6 +126,8 @@ inline void split() {
 
 void kernel_main() {
     const uint32_t num_tiles = get_arg_val<uint32_t>(0);
+    [[maybe_unused]] const uint32_t with_pre_post = get_arg_val<uint32_t>(1);
+    [[maybe_unused]] const uint32_t with_comb = get_arg_val<uint32_t>(2);
     CircularBuffer planes(cb_planes);
     CircularBuffer out(cb_out);
 
@@ -132,7 +140,8 @@ void kernel_main() {
         out.reserve_back(1);
         tile_regs_acquire();
         copy_tile(cb_planes, 0, 0);
-        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_sinkhorn::split, 0, VectorMode::None)));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(
+            ttiom_sinkhorn::split, 0, VectorMode::None, with_pre_post, with_comb)));
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_out);

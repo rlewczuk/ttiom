@@ -3,7 +3,8 @@
 // ttiom::ops::split_sinkhorn on the device, against the golden kernel set kernels/sinkhorn/rows1024
 // (DeepSeek's kernel on the RTX 5090) and against a host double reference of kernel.py's math, which is
 // itself checked against rows1024 first. The outputs are at the column pitch of 32 (sinkhorn.hpp): read() maps
-// them back to 4, 4 and 16 columns.
+// them back to 4, 4 and 16 columns. The `partition: …` cases are host only (dense_op_sinkhorn_host): the deal of
+// sinkhorn_partition on several grids.
 
 #include <doctest/doctest.h>
 
@@ -17,6 +18,7 @@
 #include <cstring>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,6 +26,7 @@
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
 #include <tt-metalium/program_cache.hpp>
+#include <tt-metalium/work_split.hpp>
 #include <ttnn/device.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/tensor/tensor.hpp>
@@ -33,8 +36,143 @@
 #include "dense/hc.hpp"
 #include "device_fixture.hpp"
 #include "golden.hpp"
+#include "ops/sinkhorn/partition.hpp"
+#include "ops/sinkhorn/sinkhorn_detail.hpp"
 #include "ref_dump.hpp"
 #include "ttiom/ops/sinkhorn.hpp"
+
+// ---- partition (host) ----------------------------------------------------------------------------------------------
+
+using ttiom::ops::detail::sinkhorn_partition;
+using ttiom::ops::detail::SinkhornCore;
+using ttiom::ops::detail::SinkhornPartition;
+
+namespace {
+
+constexpr std::pair<std::uint32_t, std::uint32_t> kGrids[] = {{11, 10}, {8, 8}, {1, 1}};
+constexpr std::uint32_t kCoresPerTile[] = {1, 2, 3, 5, 9, 17};
+
+// The mixes columns plane p's values depend on (sinkhorn.hpp): pre j on column j, post j on 4 + j, every comb value
+// on all of columns 8-23.
+std::pair<std::uint32_t, std::uint32_t> columns_of(std::uint32_t plane) {
+    return plane < 8 ? std::pair{plane, plane + 1} : std::pair{8U, 24U};
+}
+
+// Every (tile, plane) written by exactly one core, which reads every column it depends on and computes its part;
+// the tiles of a core contiguous.
+void check_partition(const SinkhornPartition& p, std::uint32_t tiles, std::uint32_t grid) {
+    CHECK(p.tiles == tiles);
+    REQUIRE(p.cores.size() <= grid);
+    std::vector<int> written(std::size_t{tiles} * 24, 0);
+    for (const SinkhornCore& c : p.cores) {
+        CHECK(c.tiles >= 1);
+        CHECK(c.first_tile + c.tiles <= tiles);
+        CHECK(c.plane_begin < c.plane_end);
+        CHECK(c.plane_end <= 24);
+        for (std::uint32_t t = c.first_tile; t < c.first_tile + c.tiles; ++t) {
+            for (std::uint32_t q = c.plane_begin; q < c.plane_end; ++q) {
+                ++written[(std::size_t{t} * 24) + q];
+                const auto [lo, hi] = columns_of(q);
+                CHECK(c.column_begin <= lo);
+                CHECK(c.column_end >= hi);
+                CHECK((q < 8 ? c.pre_post : c.comb));
+            }
+        }
+    }
+    CHECK(std::ranges::all_of(written, [](int n) { return n == 1; }));
+}
+
+}  // namespace
+
+TEST_CASE("partition: every plane once, its columns read, one unit a core when split") {
+    for (const auto& [gx, gy] : kGrids) {
+        for (const std::uint32_t rows : {32U, 64U, 1024U, 2048U, 4096U}) {
+            const std::uint32_t tiles = rows / 32;
+            const std::uint32_t grid = gx * gy;
+            CAPTURE(gx);
+            CAPTURE(gy);
+            CAPTURE(rows);
+            const SinkhornPartition d = sinkhorn_partition(tiles, gx, gy);
+            check_partition(d, tiles, grid);
+            // The default: the largest of 9, 5, 3, 2 with tiles · S <= cores, else 1.
+            std::uint32_t want = 1;
+            for (const std::uint32_t s : {9U, 5U, 3U, 2U}) {
+                if (tiles * s <= grid) {
+                    want = s;
+                    break;
+                }
+            }
+            CHECK(d.cores_per_tile == want);
+            for (const std::uint32_t s : kCoresPerTile) {
+                CAPTURE(s);
+                if (s > 1 && tiles * s > grid) {
+                    CHECK_THROWS_AS(sinkhorn_partition(tiles, gx, gy, s), std::invalid_argument);
+                    continue;
+                }
+                const SinkhornPartition p = sinkhorn_partition(tiles, gx, gy, s);
+                CHECK(p.cores_per_tile == s);
+                check_partition(p, tiles, grid);
+                if (s > 1) {
+                    CHECK(p.cores.size() == tiles * s);
+                    for (const SinkhornCore& c : p.cores) {
+                        CHECK(c.tiles == 1);
+                        CHECK(c.pre_post != c.comb);  // one part a core
+                    }
+                }
+            }
+        }
+    }
+    // The p150a's 110 cores.
+    CHECK(sinkhorn_partition(1, 11, 10).cores_per_tile == 9);
+    CHECK(sinkhorn_partition(32, 11, 10).cores_per_tile == 3);
+    CHECK(sinkhorn_partition(64, 11, 10).cores_per_tile == 1);
+    const SinkhornPartition r32 = sinkhorn_partition(1, 11, 10);
+    REQUIRE(r32.cores.size() == 9);
+    CHECK(r32.cores[0].plane_end == 8);
+    CHECK(r32.cores[0].column_end == 8);
+    CHECK(r32.cores[1].column_begin == 8);
+    CHECK(r32.cores[1].plane_begin == 8);
+    CHECK(r32.cores[1].plane_end == 10);
+}
+
+TEST_CASE("partition: one core a tile deals as split_work_to_cores") {
+    for (const auto& [gx, gy] : kGrids) {
+        for (const std::uint32_t tiles : {1U, 2U, 32U, 64U, 128U, 200U}) {
+            CAPTURE(gx);
+            CAPTURE(gy);
+            CAPTURE(tiles);
+            const tt::tt_metal::CoreCoord grid{gx, gy};
+            const auto [n, all, group1, group2, per1, per2] = tt::tt_metal::split_work_to_cores(grid, tiles);
+            const SinkhornPartition p = sinkhorn_partition(tiles, gx, gy, 1);
+            REQUIRE(p.cores.size() == n);
+            std::uint32_t done = 0;
+            for (std::uint32_t i = 0; i < n; ++i) {
+                const tt::tt_metal::CoreCoord core{i / gy, i % gy};
+                CHECK(all.contains(core));
+                const std::uint32_t want = group1.contains(core) ? per1 : per2;
+                CHECK(p.cores[i].tiles == want);
+                CHECK(p.cores[i].first_tile == done);
+                CHECK(p.cores[i].column_begin == 0);
+                CHECK(p.cores[i].column_end == 24);
+                CHECK(p.cores[i].plane_begin == 0);
+                CHECK(p.cores[i].plane_end == 24);
+                done += want;
+            }
+        }
+    }
+}
+
+TEST_CASE("partition: invalid inputs throw") {
+    CHECK_THROWS_AS(sinkhorn_partition(0, 11, 10), std::invalid_argument);
+    for (const std::uint32_t s : {4U, 6U, 8U, 10U, 16U, 18U}) {
+        CAPTURE(s);
+        CHECK_THROWS_AS(sinkhorn_partition(1, 11, 10, s), std::invalid_argument);
+    }
+    CHECK_THROWS_AS(sinkhorn_partition(7, 11, 10, 17), std::invalid_argument);  // 119 cores
+    CHECK_NOTHROW(sinkhorn_partition(6, 11, 10, 17));
+}
+
+// ---- device --------------------------------------------------------------------------------------------------------
 
 using ttiom::ops::SinkhornParams;
 using ttiom::ops::split_sinkhorn;
@@ -463,6 +601,40 @@ TEST_CASE("comb logits up to +-200") {
     const Site site(g.mixes);
     site.call(p);
     check_within("logits up to +-200", read(site), reference(g.mixes, p));
+}
+
+TEST_CASE("every cores_per_tile gives the bits of one core a tile") {
+    // Outputs prefilled with junk, so a page some S leaves unwritten shows; R = 64 checks the second tile's cores.
+    const SinkhornParams p = other_params(70);
+    for (const std::uint32_t rows : {32U, 64U}) {
+        const Floats m = random_mixes(rows, 71 + rows);
+        const auto run = [&](std::uint32_t s) {
+            Site site(m);
+            for (ttnn::Tensor* t : {&site.pre, &site.post, &site.comb}) {
+                const Floats junk(t->logical_volume(), 12345.0F);
+                const ttnn::Tensor host = ttnn::Tensor::from_vector(junk, spec(rows, t->logical_shape()[-1]));
+                ttnn::copy_to_device(host, *t, ttnn::QueueId(0));
+            }
+            ttiom::ops::detail::split_sinkhorn(site.mixes, p, site.pre, site.post, site.comb, s);
+            return std::array{site.pre.to_vector<float>(), site.post.to_vector<float>(), site.comb.to_vector<float>()};
+        };
+        const auto want = run(1);
+        for (const std::uint32_t s : kCoresPerTile) {
+            CAPTURE(rows);
+            CAPTURE(s);
+            const auto got = run(s);
+            for (std::size_t i = 0; i < 3; ++i) {
+                CAPTURE(i);
+                REQUIRE(got[i].size() == want[i].size());
+                CHECK(std::memcmp(got[i].data(), want[i].data(), got[i].size() * sizeof(float)) == 0);
+            }
+        }
+        // And S = 1 against the reference.
+        Site one(m);
+        ttiom::ops::detail::split_sinkhorn(one.mixes, p, one.pre, one.post, one.comb, 1);
+        check_within("S = 1 at R = " + std::to_string(rows), read(one), reference(m, p));
+        check_zeros_off_columns(one);
+    }
 }
 
 TEST_CASE("calls on other tensors with other scale and base reuse the cached program") {

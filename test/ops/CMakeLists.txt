@@ -49,7 +49,10 @@ target_link_libraries(test_ops_sinkhorn
         ttiom_dense_test_support
 )
 
-ttiom_add_test(NAME dense_op_sinkhorn_device COMMAND test_ops_sinkhorn LABEL device TIMEOUT 450 NEEDS TTIOM_DATA_DIR)
+# The deal of sinkhorn_partition on several grids, host only.
+ttiom_add_test(NAME dense_op_sinkhorn_host COMMAND test_ops_sinkhorn --test-case=partition* LABEL host)
+ttiom_add_test(NAME dense_op_sinkhorn_device COMMAND test_ops_sinkhorn --test-case-exclude=partition* LABEL device
+               TIMEOUT 450 NEEDS TTIOM_DATA_DIR)
 
 add_executable(test_ops_tile_row_write
         test_tile_row_write.cpp

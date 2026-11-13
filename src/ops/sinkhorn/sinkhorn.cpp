@@ -12,6 +12,10 @@
 // 64 (d / 2) + 16 (L / 8) + 2 (L % 8) + d % 2 of a tile unpacked to an fp32 DST. The reader puts column c of
 // a tile's 32 rows into dst_reg[c], row r in lane r, so every step of the Sinkhorn is lane-wise arithmetic
 // between dst_reg[0..23] and one SFPU instruction serves all 32 rows.
+//
+// The cores (partition.hpp): at small R a tile's work is split by its outputs over S cores, one core pre and post
+// (columns 0-7), the others a share of comb's planes each, all from columns 8-23; each core computes only its part.
+// The reader's and writer's word moves, not the SFPU, are most of a tile's time, so the split shortens them.
 
 #include "ttiom/ops/sinkhorn.hpp"
 
@@ -31,6 +35,8 @@
 #include <ttnn/device_operation.hpp>
 #include <ttnn/tensor/tensor_utils.hpp>
 
+#include "ops/sinkhorn/partition.hpp"
+#include "ops/sinkhorn/sinkhorn_detail.hpp"
 #include "ops/sinkhorn/sinkhorn_kernel_sources.hpp"
 
 namespace ttiom::ops {
@@ -50,6 +56,12 @@ CoreCoord core_at(std::uint32_t i, const CoreCoord& grid) { return {i / grid.y, 
 
 std::uint32_t num_tiles(const Tensor& mixes) { return mixes.logical_shape()[-2] / tt::constants::TILE_HEIGHT; }
 
+detail::SinkhornPartition partition_of(const Tensor& mixes, std::uint32_t cores_per_tile) {
+    const CoreCoord grid = mixes.device()->compute_with_storage_grid_size();
+    return detail::sinkhorn_partition(
+        num_tiles(mixes), static_cast<std::uint32_t>(grid.x), static_cast<std::uint32_t>(grid.y), cores_per_tile);
+}
+
 std::vector<std::uint32_t> common_args(const SinkhornParams& p) {
     std::vector<std::uint32_t> a;
     a.reserve(num_common_args);
@@ -65,6 +77,7 @@ std::vector<std::uint32_t> common_args(const SinkhornParams& p) {
 struct SinkhornDeviceOperation {
     struct operation_attributes_t {
         SinkhornParams params;
+        std::uint32_t cores_per_tile = 0;  // 0: the default (partition.hpp)
     };
     struct tensor_args_t {
         const Tensor& mixes;
@@ -79,15 +92,15 @@ struct SinkhornDeviceOperation {
         static ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
             Buffer* mixes = args.mixes.buffer();
+            const detail::SinkhornPartition part = partition_of(args.mixes, attrs.cores_per_tile);
             const CoreCoord grid = args.mixes.device()->compute_with_storage_grid_size();
-            const auto [num_cores, cores, group1, group2, per_core1, per_core2] =
-                split_work_to_cores(grid, num_tiles(args.mixes));
-            const CoreRangeSet all = cores;  // a structured binding captured by the lambdas below confuses clang-tidy
+            const CoreRangeSet all =
+                num_cores_to_corerangeset(static_cast<std::uint32_t>(part.cores.size()), grid, false);
 
             constexpr std::uint32_t cb_raw = tt::CBIndex::c_0;       // the reader's scratch: mixes' page
             constexpr std::uint32_t cb_planes = tt::CBIndex::c_1;    // reader -> compute, the plane layout
             constexpr std::uint32_t cb_out = tt::CBIndex::c_16;      // compute -> writer, the plane layout
-            constexpr std::uint32_t cb_scratch = tt::CBIndex::c_17;  // the writer's 24 output pages
+            constexpr std::uint32_t cb_scratch = tt::CBIndex::c_17;  // the writer's output pages, one a plane
             ProgramDescriptor desc;
             const auto add_cb = [&](std::uint32_t index, std::uint32_t pages) {
                 const std::uint32_t page = tt::tile_size(tt::DataFormat::Float32);
@@ -103,10 +116,14 @@ struct SinkhornDeviceOperation {
                     .remote_format_descriptors = {},
                 });
             };
+            std::uint32_t most_planes = 0;
+            for (const detail::SinkhornCore& c : part.cores) {
+                most_planes = std::max(most_planes, c.plane_end - c.plane_begin);
+            }
             add_cb(cb_raw, 1);
             add_cb(cb_planes, 2);
             add_cb(cb_out, 2);
-            add_cb(cb_scratch, 24);
+            add_cb(cb_scratch, most_planes);
 
             const auto kernel = [&](const char* text) {
                 KernelDescriptor k;
@@ -137,13 +154,23 @@ struct SinkhornDeviceOperation {
                 .unpack_to_dest_mode = std::move(to_dest),
                 .math_approx_mode = false};
 
-            for (std::uint32_t i = 0, done = 0; i < num_cores; ++i) {
+            for (std::uint32_t i = 0; i < part.cores.size(); ++i) {
                 const CoreCoord core = core_at(i, grid);
-                const std::uint32_t n = group1.contains(core) ? per_core1 : per_core2;
-                reader.emplace_runtime_args(core, {mixes, n, done});
-                writer.emplace_runtime_args(core, {out[0].buffer(), out[1].buffer(), out[2].buffer(), n, done});
-                compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{n});
-                done += n;
+                const detail::SinkhornCore& c = part.cores[i];
+                reader.emplace_runtime_args(core, {mixes, c.tiles, c.first_tile, c.column_begin, c.column_end});
+                writer.emplace_runtime_args(
+                    core,
+                    {out[0].buffer(),
+                     out[1].buffer(),
+                     out[2].buffer(),
+                     c.tiles,
+                     c.first_tile,
+                     c.plane_begin,
+                     c.plane_end});
+                compute.runtime_args.emplace_back(
+                    core,
+                    KernelDescriptor::CoreRuntimeArgs{
+                        c.tiles, static_cast<std::uint32_t>(c.pre_post), static_cast<std::uint32_t>(c.comb)});
             }
             desc.kernels.push_back(std::move(reader));
             desc.kernels.push_back(std::move(writer));
@@ -152,8 +179,8 @@ struct SinkhornDeviceOperation {
         }
 
         // On a cache hit: the four addresses of every core and the common args, since scale and base are out
-        // of the hash and the descriptor fast path would patch only the addresses. The tile counts depend only
-        // on R, which is in the hash.
+        // of the hash and the descriptor fast path would patch only the addresses. The partition depends only
+        // on R and cores_per_tile, which are in the hash.
         static void override_runtime_arguments(
             Program& program,
             const operation_attributes_t& attrs,
@@ -162,7 +189,7 @@ struct SinkhornDeviceOperation {
             const std::optional<ttnn::MeshCoordinate>&) {
             const std::uint32_t mixes = args.mixes.buffer()->address();
             const CoreCoord grid = args.mixes.device()->compute_with_storage_grid_size();
-            const auto n = std::min<std::uint32_t>(num_tiles(args.mixes), grid.x * grid.y);
+            const auto n = static_cast<std::uint32_t>(partition_of(args.mixes, attrs.cores_per_tile).cores.size());
             for (std::uint32_t i = 0; i < n; ++i) {
                 const CoreCoord core = core_at(i, grid);
                 GetRuntimeArgs(program, reader_kernel, core)[0] = mixes;
@@ -188,6 +215,7 @@ struct SinkhornDeviceOperation {
     // scale and base stay out, so that all call sites share one program per shape.
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t& attrs, const tensor_args_t& args) {
         return ttsl::hash::hash_objects_with_default_seed(
+            attrs.cores_per_tile,
             attrs.params.iters,
             std::bit_cast<std::uint32_t>(attrs.params.eps),
             args.mixes.tensor_spec(),
@@ -247,6 +275,7 @@ struct SinkhornDeviceOperation {
             TT_FATAL(t->device() == args.mixes.device(), "split_sinkhorn: {} is on another device", name);
         }
         TT_FATAL(attrs.params.iters >= 1, "split_sinkhorn: iters is 0");
+        partition_of(args.mixes, attrs.cores_per_tile);  // the cores_per_tile override
     }
 
     static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t& args) {
@@ -260,15 +289,25 @@ struct SinkhornDeviceOperation {
 
 }  // namespace
 
+void detail::split_sinkhorn(
+    const ttnn::Tensor& mixes,
+    const SinkhornParams& params,
+    const ttnn::Tensor& pre,
+    const ttnn::Tensor& post,
+    const ttnn::Tensor& comb,
+    std::uint32_t cores_per_tile) {
+    ttnn::device_operation::launch<SinkhornDeviceOperation>(
+        SinkhornDeviceOperation::operation_attributes_t{params, cores_per_tile},
+        SinkhornDeviceOperation::tensor_args_t{mixes, pre, post, comb});
+}
+
 void split_sinkhorn(
     const ttnn::Tensor& mixes,
     const SinkhornParams& params,
     const ttnn::Tensor& pre,
     const ttnn::Tensor& post,
     const ttnn::Tensor& comb) {
-    ttnn::device_operation::launch<SinkhornDeviceOperation>(
-        SinkhornDeviceOperation::operation_attributes_t{params},
-        SinkhornDeviceOperation::tensor_args_t{mixes, pre, post, comb});
+    detail::split_sinkhorn(mixes, params, pre, post, comb, 0);
 }
 
 }  // namespace ttiom::ops

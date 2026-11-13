@@ -73,6 +73,7 @@
 #include "ops/block_norm/block_norm_detail.hpp"
 #include "ops/hc_mixes/hc_mixes_detail.hpp"
 #include "ops/index_list/index_list_detail.hpp"
+#include "ops/sinkhorn/sinkhorn_detail.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/hc_pre.hpp"
@@ -1244,6 +1245,39 @@ void add_index_list(Table& t) {
     }
 }
 
+// ---- sinkhorn: ttiom::ops::split_sinkhorn, mixes and outputs interleaved in L1 at R = 32 (as the decode step
+// buffers), DRAM at 2,048. op-*: the default cores a tile; s<S>-r32: S cores a tile, differing: vs S = 1.
+
+void add_sinkhorn(Table& t) {
+    const auto bench = [](std::uint32_t rows, std::uint32_t cores_per_tile) {
+        return [=](ttnn::MeshDevice& d) {
+            const MemoryConfig mc =
+                rows == R ? MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1} : MemoryConfig{};
+            const Tensor m = ttnn::to_memory_config(rnd(d, {rows, kMixes}, DataType::FLOAT32), mc);
+            const auto out = [&](std::uint32_t width) {
+                return zeros(d, {rows, width}, DataType::FLOAT32, Layout::TILE, mc);
+            };
+            const Tensor pre = out(4 * kPitch), post = out(4 * kPitch), comb = out(16 * kPitch);
+            const ttiom::ops::SinkhornParams p{.scale = {0.5f, 0.5f, 0.5f}, .base = {}, .iters = 20, .eps = 1e-6f};
+            const auto run = [=] { ttiom::ops::detail::split_sinkhorn(m, p, pre, post, comb, cores_per_tile); };
+            if (cores_per_tile <= 1) {
+                return Case{.run = run};
+            }
+            const Tensor want_pre = out(4 * kPitch), want_post = out(4 * kPitch), want_comb = out(16 * kPitch);
+            return Case{.run = run, .differing = [=] {
+                            ttiom::ops::detail::split_sinkhorn(m, p, want_pre, want_post, want_comb, 1);
+                            run();
+                            return differing(pre, want_pre) + differing(post, want_post) + differing(comb, want_comb);
+                        }};
+        };
+    };
+    t.push_back({"sinkhorn/op-r32", 20, 0, bench(R, 0)});
+    t.push_back({"sinkhorn/op-r2048", 4, 0, bench(kChunk, 0), kChunk});
+    for (const std::uint32_t s : {1U, 2U, 3U, 5U, 9U, 17U}) {
+        t.push_back({"sinkhorn/s" + std::to_string(s) + "-r32", 20, 0, bench(R, s)});
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -1258,6 +1292,7 @@ Table benches() {
     add_hc_pre(t);
     add_block_norm(t);
     add_index_list(t);
+    add_sinkhorn(t);
     add_head_tail(t);
     add_rounding(t);
     add_attn_glue(t);

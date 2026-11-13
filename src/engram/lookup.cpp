@@ -24,7 +24,7 @@ double ms_since(Clock::time_point t0) { return std::chrono::duration<double, std
 
 struct Lookup::State {
     HashTables tables;
-    Hasher hasher;
+    SessionHashers hashers;
     RowReader reader;
     std::vector<std::uint32_t> ids;                             // [rows, kTables, kColumns]
     std::array<std::vector<std::uint32_t>, kTables> layer_ids;  // [rows, kColumns] each
@@ -34,9 +34,10 @@ struct Lookup::State {
     std::array<Clock::time_point, kTables> issued{};
     std::size_t rows = 0;
     bool begun = false;
+    Path path = Path::Decode;  // of the last begin's reads
     Timings timings{};
 
-    State(const EngramFile& f, const Config& config) : tables(HashTables::from(f)), hasher(tables), reader(f, config) {
+    State(const EngramFile& f, const Config& config) : tables(HashTables::from(f)), hashers(tables), reader(f, config) {
         reserve(kChunkRows);
     }
 
@@ -93,7 +94,7 @@ void Lookup::begin(const dense::Step& step) {
     s.reserve(n);
 
     const auto t0 = Clock::now();
-    s.hasher.hash(step, std::span(s.ids).first(n * kTables * kColumns));
+    s.hashers.hash(step, std::span(s.ids).first(n * kTables * kColumns));
     for (std::size_t r = 0; r < n; ++r) {
         for (int t = 0; t < kTables; ++t) {
             std::copy_n(
@@ -107,7 +108,9 @@ void Lookup::begin(const dense::Step& step) {
     s.timings.rows = n * kTables * kColumns;
     s.rows = n;
 
-    const Path path = step.mode == dense::Mode::Decode ? Path::Decode : Path::Batch;
+    // A shared step whose row 0 is a decode row is still a batch of rows (docs/architecture.md § 8.2.4).
+    const Path path = n == 1 && step.mode == dense::Mode::Decode ? Path::Decode : Path::Batch;
+    s.path = path;
     for (int t = 0; t < kTables; ++t) {
         s.timings.unique_rows += s.reader.issue(
             t,
@@ -147,10 +150,14 @@ std::span<const bfloat16> Lookup::wait(int layer) {
 
 const Timings& Lookup::timings() const { return state_->timings; }
 
+void Lookup::reset(int session) { state_->hashers.reset(session); }
+
 std::array<std::chrono::steady_clock::time_point, kTables> detail::LookupAccess::issued(const Lookup& l) {
     return l.state_->issued;
 }
 
 std::vector<cpu_set_t> detail::LookupAccess::reader_masks(const Lookup& l) { return l.state_->reader.masks(); }
+
+Path detail::LookupAccess::last_path(const Lookup& l) { return l.state_->path; }
 
 }  // namespace ttiom::engram

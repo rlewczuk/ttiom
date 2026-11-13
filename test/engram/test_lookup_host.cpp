@@ -37,7 +37,9 @@
 #include "golden.hpp"
 #include "selection.hpp"
 #include "test_paths.hpp"
+#include "../host/alloc_hook.hpp"
 #include "engram/testing_lookup.hpp"
+#include "ttiom/engram/engram.hpp"
 #include "ttiom/engram/lookup.hpp"
 #include "ttiom/loader/ista.hpp"
 
@@ -118,6 +120,69 @@ std::vector<std::uint32_t> hash_in_steps(
         ids.insert(ids.end(), step_ids.begin(), step_ids.end());
     }
     return ids;
+}
+
+// A step with per-row fields, built run by run: each run is one Session's rows at consecutive positions.
+struct Rows {
+    std::vector<std::int32_t> tokens, sessions;
+    std::vector<std::int64_t> positions;
+    std::vector<Mode> modes;
+
+    // tokens of session at positions [start, start + tokens.size()); mode Decode for one row, else Prefill.
+    Rows& run(int session, std::span<const std::int32_t> run_tokens, std::int64_t start) {
+        for (std::size_t i = 0; i < run_tokens.size(); ++i) {
+            tokens.push_back(run_tokens[i]);
+            sessions.push_back(session);
+            positions.push_back(start + static_cast<std::int64_t>(i));
+            modes.push_back(run_tokens.size() == 1 ? Mode::Decode : Mode::Prefill);
+        }
+        return *this;
+    }
+    Step step() const {
+        return Step{
+            .mode = modes.at(0),
+            .tokens = tokens,
+            .start_pos = positions.at(0),
+            .logits = ttiom::dense::Logits::None,
+            .sessions = sessions,
+            .positions = positions,
+            .modes = modes};
+    }
+};
+
+// n token ids in ISTA's token map, fixed seed.
+std::vector<std::int32_t> ista_tokens(std::size_t n, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::uniform_int_distribution<std::int32_t> pick(0, static_cast<std::int32_t>(ista_tables().token_map.size() - 1));
+    std::vector<std::int32_t> tokens(n);
+    for (auto& t : tokens) {
+        t = pick(rng);
+    }
+    return tokens;
+}
+
+// One row's 48 ids of a [rows, kTables, kColumns] output.
+std::vector<std::uint32_t> row_ids(std::span<const std::uint32_t> ids, std::size_t row) {
+    const auto r = ids.subspan(row * kTables * kColumns, std::size_t{kTables} * kColumns);
+    return {r.begin(), r.end()};
+}
+
+// The ids of a whole sequence hashed in one pass by a fresh Hasher.
+std::vector<std::uint32_t> alone(std::span<const std::int32_t> tokens) {
+    Hasher hasher(ista_tables());
+    return hasher.hash(Step{Mode::Prefill, tokens, 0, ttiom::dense::Logits::None});
+}
+
+// Whether calling f throws E whose message names `what`.
+template <typename E, typename F>
+bool throws_naming(F&& f, const std::string& what) {
+    try {
+        f();
+    } catch (const E& e) {
+        INFO(e.what());
+        return std::string(e.what()).find(what) != std::string::npos;
+    }
+    return false;
 }
 
 // The synthetic Engram File, opened once.
@@ -262,6 +327,164 @@ TEST_CASE("LOOKUP: hash refuses a gap and an unknown token") {
     CHECK(std::vector(whole.end() - (std::ptrdiff_t{kTables} * kColumns), whole.end()) == last);
 }
 
+TEST_CASE("LOOKUP: sessions in one step hash as each alone") {
+    const auto sets = golden_sets();
+    REQUIRE(sets.size() >= 2);
+    std::vector<golden::Golden> goldens;
+    for (const auto& set : sets) {
+        goldens.push_back(golden::Golden::open(set));
+    }
+    // Sessions 0 and 1 run the first two sets; session 2 the first set again, joining 5 steps later.
+    const std::array<std::size_t, 3> set_of{0, 1, 0};
+    const std::array<int, 3> joins{0, 0, 5};
+    std::array<std::span<const std::int32_t>, 3> tokens;
+    std::array<std::vector<std::uint32_t>, 3> expected;
+    for (int s = 0; s < 3; ++s) {
+        tokens[s] = goldens[set_of[s]].tokens();
+        expected[s] = golden_ids(goldens[set_of[s]]);
+        REQUIRE(tokens[s].size() > 64);
+    }
+    SessionHashers hashers(ista_tables());
+    std::array<std::int64_t, 3> next{};
+    const auto check_step = [&](const Rows& rows) {
+        const auto ids = hashers.hash(rows.step());
+        REQUIRE(ids.size() == rows.tokens.size() * kTables * kColumns);
+        for (std::size_t r = 0; r < rows.tokens.size(); ++r) {
+            const int s = rows.sessions[r];
+            const auto p = static_cast<std::size_t>(rows.positions[r]);
+            INFO("row " << r << ": session " << s << " at " << p);
+            CHECK(row_ids(ids, r) == row_ids(expected[s], p));
+        }
+    };
+    // A prefill chunk of 64 rows of session 0.
+    check_step(Rows{}.run(0, tokens[0].first(64), 0));
+    next[0] = 64;
+    const std::array<std::array<int, 3>, 3> orders{{{2, 0, 1}, {0, 1, 2}, {1, 2, 0}}};
+    bool out_of_order = false;
+    for (int k = 0;; ++k) {
+        Rows rows;
+        std::vector<int> order;
+        for (const int s : orders[k % 3]) {
+            const auto left = static_cast<std::int64_t>(tokens[s].size()) - next[s];
+            if (k < joins[s] || left == 0) {
+                continue;
+            }
+            const auto n = std::min<std::int64_t>(1 + (k * 3 + s * 5) % 7, left);
+            rows.run(s, tokens[s].subspan(static_cast<std::size_t>(next[s]), static_cast<std::size_t>(n)), next[s]);
+            next[s] += n;
+            order.push_back(s);
+        }
+        if (rows.tokens.empty()) {
+            break;
+        }
+        REQUIRE(rows.tokens.size() <= 32);
+        out_of_order = out_of_order || !std::is_sorted(order.begin(), order.end());
+        INFO("step " << k);
+        check_step(rows);
+    }
+    CHECK(out_of_order);
+}
+
+TEST_CASE("LOOKUP: a session's gap or unknown token changes no session") {
+    std::array<std::vector<std::int32_t>, 3> tokens;
+    std::array<std::vector<std::uint32_t>, 3> expected;  // each session's 4 tokens alone
+    for (int s = 0; s < 3; ++s) {
+        tokens[s] = ista_tokens(4, 41 + static_cast<unsigned>(s));
+        expected[s] = alone(tokens[s]);
+    }
+    const auto first = [&] {
+        Rows rows;
+        for (const int s : {0, 1, 2}) {
+            rows.run(s, std::span(tokens[s]).first(3), 0);
+        }
+        return rows;
+    }();
+    const std::vector<std::int32_t> unknown{static_cast<std::int32_t>(ista_tables().token_map.size())};
+    const auto t = [&](int s) { return std::span(tokens[s]).subspan(3, 1); };
+    struct Refused {
+        const char* name;
+        Rows rows;
+        bool out_of_range;  // else invalid_argument
+        std::string named;
+    };
+    std::vector<Refused> refused{
+        {"session 2's first row skips a position",
+         Rows{}.run(0, t(0), 3).run(1, t(1), 3).run(2, t(2), 4),
+         false,
+         "session 2"},
+        {"session 1's rows not contiguous",
+         Rows{}.run(1, t(1), 3).run(0, t(0), 3).run(1, std::span(tokens[1]).first(1), 4),
+         false,
+         "session 1"},
+        {"an unknown token", Rows{}.run(0, t(0), 3).run(1, unknown, 3).run(2, t(2), 3), true, ""},
+        {"session 32", Rows{}.run(0, t(0), 3).run(32, t(1), 0), true, ""},
+    };
+    // Per-row spans of another size than tokens.
+    Rows short_sessions = Rows{}.run(0, t(0), 3).run(1, t(1), 3);
+    short_sessions.sessions.pop_back();
+    refused.push_back({"a short sessions span", short_sessions, false, ""});
+    for (const auto& [name, rows, out_of_range, named] : refused) {
+        INFO(name);
+        SessionHashers hashers(ista_tables());
+        (void)hashers.hash(first.step());
+        const auto step = rows.step();
+        if (out_of_range) {
+            CHECK_THROWS_AS(hashers.hash(step), std::out_of_range);
+        } else {
+            CHECK(throws_naming<std::invalid_argument>([&] { (void)hashers.hash(step); }, named));
+        }
+        // The next valid step hashes every session as if the refused one had never run.
+        const auto ids = hashers.hash(Rows{}.run(2, t(2), 3).run(0, t(0), 3).run(1, t(1), 3).step());
+        CHECK(row_ids(ids, 0) == row_ids(expected[2], 3));
+        CHECK(row_ids(ids, 1) == row_ids(expected[0], 3));
+        CHECK(row_ids(ids, 2) == row_ids(expected[1], 3));
+    }
+}
+
+TEST_CASE("LOOKUP: reset(session) starts only that session over") {
+    std::array<std::vector<std::int32_t>, 3> tokens;
+    for (int s = 0; s < 3; ++s) {
+        tokens[s] = ista_tokens(5, 51 + static_cast<unsigned>(s));
+    }
+    const auto fresh = ista_tokens(1, 61);
+    SessionHashers hashers(ista_tables());
+    Rows first;
+    for (const int s : {0, 1, 2}) {
+        first.run(s, std::span(tokens[s]).first(4), 0);
+    }
+    (void)hashers.hash(first.step());
+    hashers.reset(1);
+    CHECK_THROWS_AS(hashers.reset(kSessions), std::out_of_range);
+    const auto t = [&](int s) { return std::span(tokens[s]).subspan(4, 1); };
+    CHECK(throws_naming<std::invalid_argument>(
+        [&] { (void)hashers.hash(Rows{}.run(0, t(0), 4).run(1, t(1), 4).run(2, t(2), 4).step()); }, "session 1"));
+    const auto ids = hashers.hash(Rows{}.run(0, t(0), 4).run(1, fresh, 0).run(2, t(2), 4).step());
+    CHECK(row_ids(ids, 0) == row_ids(alone(tokens[0]), 4));
+    CHECK(row_ids(ids, 1) == alone(fresh));
+    CHECK(row_ids(ids, 2) == row_ids(alone(tokens[2]), 4));
+}
+
+// The Spec's "a step allocates nothing": every row of a step of several Sessions, through the span overload.
+TEST_CASE("LOOKUP: a step of several sessions allocates nothing") {
+    const auto tokens = ista_tokens(2, 71);
+    const auto chunk = ista_tokens(60, 72);  // session 2's sequence
+    SessionHashers hashers(ista_tables());
+    std::vector<std::uint32_t> ids(32 * kTables * kColumns);
+    // Session 2's 30-row chunk, then a shared step of 1, 1 and 30 rows: every row's checks run, none throws.
+    const Rows prefill = Rows{}.run(2, std::span(chunk).first(30), 0);
+    const Rows shared = Rows{}
+                            .run(0, std::span(tokens).first(1), 0)
+                            .run(1, std::span(tokens).subspan(1), 0)
+                            .run(2, std::span(chunk).subspan(30), 30);
+    hashers.hash(prefill.step(), std::span(ids).first(30 * kTables * kColumns));
+    const Step step = shared.step();
+    ttiom::test::host::start_counting_allocations();
+    hashers.hash(step, ids);
+    const std::size_t allocations = ttiom::test::host::stop_counting_allocations();
+    CHECK(allocations == 0);
+    CHECK(row_ids(ids, 2) == row_ids(alone(chunk), 30));
+}
+
 TEST_CASE("LOOKUP: hash tables from the Engram File") {
     const auto file = ttiom::EngramFile::open(fixture("model/engram.gguf"));
     const auto tables = HashTables::from(file);
@@ -354,6 +577,127 @@ TEST_CASE("LOOKUP: rows by mode") {
         CHECK(lookup.timings().rows == step.tokens.size() * kTables * kColumns);
         CHECK(lookup.timings().unique_rows == unique);
     }
+}
+
+TEST_CASE("LOOKUP: rows of mixed sessions equal each session alone") {
+    const auto& file = synthetic();
+    std::array<std::vector<std::int32_t>, 3> tokens;
+    for (int s = 0; s < 3; ++s) {
+        tokens[s] = random_tokens(40, 71 + static_cast<unsigned>(s));
+    }
+    // Steps of 1, 7 and 32 rows; each entry is a run (session, rows), at the session's next position.
+    const std::vector<std::vector<std::pair<int, std::size_t>>> steps{
+        {{1, 1}},
+        {{0, 3}, {2, 2}, {1, 2}},
+        {{2, 10}, {0, 12}, {1, 10}},
+        {{0, 1}},
+        {{1, 1}, {0, 4}, {2, 2}},
+    };
+    // Reference: a fresh Lookup per session, running that session's runs alone as v1 steps.
+    std::array<std::vector<std::vector<bfloat16>>, 3> expected;  // per session and position: both layers' rows
+    for (int s = 0; s < 3; ++s) {
+        Lookup lookup(file, Config{});
+        std::size_t next = 0;
+        for (const auto& step : steps) {
+            for (const auto& [session, rows] : step) {
+                if (session != s) {
+                    continue;
+                }
+                lookup.begin(Step{
+                    rows == 1 ? Mode::Decode : Mode::Prefill,
+                    std::span(tokens[s]).subspan(next, rows),
+                    static_cast<std::int64_t>(next),
+                    ttiom::dense::Logits::None});
+                const auto l1 = lookup.wait(file.layers()[0]);
+                const auto l14 = lookup.wait(file.layers()[1]);
+                for (std::size_t r = 0; r < rows; ++r) {
+                    std::vector<bfloat16> row(l1.begin() + r * kTokenValues, l1.begin() + (r + 1) * kTokenValues);
+                    row.insert(row.end(), l14.begin() + r * kTokenValues, l14.begin() + (r + 1) * kTokenValues);
+                    expected[s].push_back(std::move(row));
+                }
+                next += rows;
+            }
+        }
+    }
+    Lookup lookup(file, Config{});
+    std::array<std::size_t, 3> next{};
+    for (const auto& runs : steps) {
+        Rows rows;
+        for (const auto& [s, n] : runs) {
+            rows.run(s, std::span(tokens[s]).subspan(next[s], n), static_cast<std::int64_t>(next[s]));
+            next[s] += n;
+        }
+        INFO("step of " << rows.tokens.size() << " rows");
+        lookup.begin(rows.step());
+        const auto l1 = lookup.wait(file.layers()[0]);
+        const auto l14 = lookup.wait(file.layers()[1]);
+        REQUIRE(l1.size() == rows.tokens.size() * kTokenValues);
+        REQUIRE(l14.size() == l1.size());
+        for (std::size_t r = 0; r < rows.tokens.size(); ++r) {
+            INFO("row " << r << ": session " << rows.sessions[r] << " at " << rows.positions[r]);
+            const auto& want = expected[rows.sessions[r]][static_cast<std::size_t>(rows.positions[r])];
+            CHECK(same_bits(l1.subspan(r * kTokenValues, kTokenValues), std::span(want).first(kTokenValues)));
+            CHECK(same_bits(l14.subspan(r * kTokenValues, kTokenValues), std::span(want).subspan(kTokenValues)));
+        }
+    }
+}
+
+TEST_CASE("LOOKUP: reader path by step shape") {
+    Lookup lookup(synthetic(), Config{});
+    const auto tokens = random_tokens(64, 81);
+    const std::span<const std::int32_t> all(tokens);
+    const auto path = [&](const Step& step) {
+        lookup.begin(step);
+        return ttiom::engram::testing::last_path(lookup);
+    };
+    CHECK(path(Step{Mode::Decode, all.first(1), 0, ttiom::dense::Logits::None}) == Path::Decode);
+    CHECK(path(Step{Mode::Prefill, all.subspan(1, 7), 1, ttiom::dense::Logits::None}) == Path::Batch);
+    CHECK(path(Step{Mode::Score, all.subspan(8, 16), 8, ttiom::dense::Logits::None}) == Path::Batch);
+    CHECK(path(Step{Mode::Decode, all.subspan(24, 1), 24, ttiom::dense::Logits::None}) == Path::Decode);
+    // A shared step of 32 rows whose row 0 is a decode row.
+    Rows shared;
+    shared.run(0, all.subspan(25, 1), 25);
+    for (int s = 1; s < 4; ++s) {
+        shared.run(s, all.subspan(26 + static_cast<std::size_t>(s - 1) * 10, s == 3 ? 11 : 10), 0);
+    }
+    REQUIRE(shared.tokens.size() == 32);
+    REQUIRE(shared.step().mode == Mode::Decode);
+    CHECK(path(shared.step()) == Path::Batch);
+    CHECK(path(Rows{}.run(0, all.subspan(26, 1), 26).step()) == Path::Decode);
+}
+
+TEST_CASE("LOOKUP: EngramStage::reset reaches its own Lookup") {
+    // No device: the stage's begin only hashes and issues the reads, which ~Lookup drains.
+    EngramStage stage(synthetic(), Config{});
+    const auto tokens = random_tokens(8, 91);
+    const std::span<const std::int32_t> all(tokens);
+    stage.begin(Rows{}.run(1, all.first(4), 0).step());
+    stage.begin(Rows{}.run(0, all.subspan(4, 2), 0).step());
+    stage.reset(1);
+    CHECK_THROWS_AS(stage.begin(Rows{}.run(1, all.subspan(4, 1), 4).step()), std::invalid_argument);
+    stage.begin(Rows{}.run(1, all.subspan(4, 1), 0).step());
+    // Session 0's history is untouched: its next position is still 2.
+    CHECK_THROWS_AS(stage.begin(Rows{}.run(0, all.subspan(6, 1), 3).step()), std::invalid_argument);
+    stage.begin(Rows{}.run(0, all.subspan(6, 1), 2).step());
+    CHECK_THROWS_AS(stage.reset(kSessions), std::out_of_range);
+}
+
+TEST_CASE("LOOKUP: EngramStage::reset over a plain RowSource does nothing") {
+    struct Recorder final : RowSource {
+        int begins = 0, waits = 0;
+        std::vector<bfloat16> rows;
+        void begin(const Step&) override { ++begins; }
+        std::span<const bfloat16> wait(int) override {
+            ++waits;
+            return rows;
+        }
+    } source;
+    EngramStage stage(source);
+    const std::vector<std::int32_t> tokens{1};
+    stage.begin(Step{Mode::Decode, tokens, 0, ttiom::dense::Logits::None});
+    stage.reset(1);
+    CHECK(source.begins == 1);
+    CHECK(source.waits == 0);
 }
 
 TEST_CASE("LOOKUP: both layers issued at begin") {

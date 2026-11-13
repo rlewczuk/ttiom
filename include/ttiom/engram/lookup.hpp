@@ -60,8 +60,9 @@ struct HashTables {
     static HashTables from(const gguf::Reader&);
 };
 
-// n-gram hashing (engram.py 160-184, ds4_engram.c 45-85) with the last 3 compressed ids kept across steps, so any
-// split of a sequence into steps gives the ids of one pass. Borrows the tables, which must outlive it.
+// n-gram hashing (engram.py 160-184, ds4_engram.c 45-85) of one sequence, with the last 3 compressed ids kept
+// across steps, so any split of a sequence into steps gives the ids of one pass. Borrows the tables, which must
+// outlive it.
 class Hasher {
 public:
     explicit Hasher(const HashTables&);
@@ -72,12 +73,47 @@ public:
     void hash(const dense::Step&, std::span<std::uint32_t> ids);
     std::vector<std::uint32_t> hash(const dense::Step&);
 
+    // A fresh sequence: the next row must be at position 0.
+    void reset();
+    std::int64_t next_position() const { return next_pos_; }
+
 private:
+    friend class SessionHashers;
+
+    // hash's checks of tokens at start_pos, changing nothing.
+    void check(std::int64_t start_pos, std::span<const std::int32_t> tokens) const;
+    // hash without the checks (precondition: check passed): tokens at start_pos (0 resets the history) into ids
+    // [tokens, kTables, kColumns].
+    void run(std::int64_t start_pos, std::span<const std::int32_t> tokens, std::span<std::uint32_t> ids);
+
     static constexpr std::int64_t kDead = -1;  // no id: before the sequence start
 
     const HashTables& tables_;
     std::array<std::int64_t, 3> tail_{kDead, kDead, kDead};  // the last compressed ids, newest first
     std::int64_t next_pos_ = 0;
+};
+
+inline constexpr int kSessions = 32;  // Sessions a step's rows may name (docs/architecture.md § 8.2.4)
+
+// One Hasher per Session over the same tables, for steps whose rows belong to several Sessions. Borrows the tables.
+class SessionHashers {
+public:
+    explicit SessionHashers(const HashTables&);
+
+    // Row ids [tokens, kTables, kColumns] into ids (exactly that size). A step with empty per-row fields is Session
+    // 0's v1 step (Hasher::hash). Otherwise each Session's rows must be one contiguous run at consecutive positions,
+    // the first at the Session's next position or at 0 (which starts it over), and each run is one Hasher pass.
+    // Before any change: per-row spans of another size than tokens, rows of a Session not contiguous and a wrong
+    // position throw std::invalid_argument (naming the Session), a session outside 0 .. kSessions-1 and an unknown
+    // token std::out_of_range.
+    void hash(const dense::Step&, std::span<std::uint32_t> ids);
+    std::vector<std::uint32_t> hash(const dense::Step&);
+    // That Session starts over: its next row must be at position 0. A session outside 0 .. kSessions-1 throws
+    // std::out_of_range.
+    void reset(int session);
+
+private:
+    std::vector<Hasher> hashers_;  // kSessions
 };
 
 // One 264-B row (256 E4M3fn, 8 E8M0 scales, one per 32) → bf16: value × scale in fp32, rounded to nearest even; NaN
@@ -132,8 +168,8 @@ namespace detail {
 struct LookupAccess;  // src/engram/testing_lookup.hpp
 }  // namespace detail
 
-// The CPU half of Engram for one sequence: begin hashes a step and issues both layers' reads, wait(layer) returns
-// that layer's dequantized rows. Borrows the file, which must outlive it.
+// The CPU half of Engram, per Session (SessionHashers): begin hashes a step and issues both layers' reads,
+// wait(layer) returns that layer's dequantized rows. Borrows the file, which must outlive it.
 class Lookup {
 public:
     Lookup(const EngramFile&, const Config&);
@@ -141,13 +177,16 @@ public:
     Lookup(const Lookup&) = delete;
     Lookup& operator=(const Lookup&) = delete;
 
-    // Drains the last step's reads (their errors dropped), hashes (Hasher's errors) and issues both layers' reads:
-    // Decode on the decode readers, Prefill and Score on the batch readers. Returns before any read is done.
+    // Drains the last step's reads (their errors dropped), hashes (SessionHashers' errors) and issues both layers'
+    // reads at once: a one-row Decode step on the decode readers, every other step on the batch readers. Returns
+    // before any read is done.
     void begin(const dense::Step&);
     // bf16 [rows, kTokenValues] in token order for model layer id `layer` (another throws std::out_of_range), valid
     // until the next begin; rethrows the layer's read error (std::runtime_error naming the file, layer and row).
     std::span<const bfloat16> wait(int layer);
     const Timings& timings() const;
+    // SessionHashers::reset; between steps only.
+    void reset(int session);
 
 private:
     friend struct detail::LookupAccess;

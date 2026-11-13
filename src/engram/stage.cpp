@@ -101,6 +101,12 @@ const Timings& EngramStage::timings() const {
     return lookup_ != nullptr ? lookup_->timings() : kZero;
 }
 
+void EngramStage::reset(int session) {
+    if (lookup_ != nullptr) {
+        lookup_->reset(session);
+    }
+}
+
 EngramStage::~EngramStage() = default;
 
 void EngramStage::prepare(const ttiom::dense::Context& ctx) {

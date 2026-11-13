@@ -69,8 +69,10 @@ ttiom_add_test(NAME engram_full COMMAND test_engram_add_full LABEL long LOCKS de
 # engram_lookup_host: hashing against golden engram.hash with ISTA shard 1's tables, row reads and Lookup on the
 # loader's synthetic Engram File, the dequantization.
 if(UV_EXECUTABLE)
+  # alloc_hook.cpp replaces the global operator new to count allocations (HOSTEXP's hook).
   add_executable(test_engram_lookup
           test_lookup_host.cpp
+          ${PROJECT_SOURCE_DIR}/test/host/alloc_hook.cpp
   )
 
   target_link_libraries(test_engram_lookup

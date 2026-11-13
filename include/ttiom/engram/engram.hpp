@@ -46,12 +46,15 @@ public:
 
     // The last step's Lookup timings; all zeros for a stage over a plain RowSource.
     const Timings& timings() const;
+    // Lookup::reset(session) over its own Lookup (between steps only); nothing over a plain RowSource, which keeps
+    // no hashing state.
+    void reset(int session);
 
 private:
     friend struct detail::Access;
     std::unique_ptr<RowSource> owned_;  // before source_, which may refer to it
     RowSource& source_;
-    const Lookup* lookup_ = nullptr;  // owned_'s, for timings()
+    Lookup* lookup_ = nullptr;  // owned_'s, for timings() and reset()
     std::unique_ptr<detail::State> state_;
 };
 

@@ -12,11 +12,17 @@ namespace ttiom::dense {
 enum class Mode { Decode, Prefill, Score };  // NOLINT(performance-enum-size): the declaration of the Epic's Spec
 enum class Logits { None, Last, All };       // NOLINT(performance-enum-size): the declaration of the Epic's Spec
 
+// Empty per-row fields: every row is Session 0 at start_pos + i with the step's mode (v1's step). sessions,
+// positions and modes are set together or not at all (docs/architecture.md § 8.2.4).
 struct Step {
-    Mode mode;
-    std::span<const int32_t> tokens;  // the step's rows, in position order
-    int64_t start_pos;                // 0 starts a sequence, else LayerStack::position()
-    Logits logits;                    // what run() reads back; sampling needs none
+    Mode mode;                                 // v1; with per-row fields: row 0's mode
+    std::span<const int32_t> tokens;           // the step's rows
+    int64_t start_pos;                         // v1: 0 starts a sequence, else LayerStack::position(); else row 0's
+    Logits logits;                             // what run() reads back; sampling needs none
+    std::span<const int32_t> sessions;         // per row: the row's Session, 0 .. sessions-1
+    std::span<const int64_t> positions;        // per row: the row's position in its Session
+    std::span<const Mode> modes;               // per row: Decode, Score or Prefill
+    std::span<const std::uint8_t> logit_rows;  // per row, with Logits::All: 1 = logits() returns the row
 };
 
 struct Config {

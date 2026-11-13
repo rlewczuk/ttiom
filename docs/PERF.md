@@ -319,13 +319,13 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 | `split-iq` [1,1,32,4096] → [1,32,32,128] | 4.5 | **view** |
 | `concat-groups` [1,64,32,512] → [1,8,32,4096] | 14.9 | **view** |
 | `concat-oa` [1,8,32,1024] → [1,1,32,8192] | 13.0 | **view** |
-| `rope-q` [1,64,32,512] (`rope-o`: the same with the inverse matrix) | 59.8 (59.7) | **inplace 23.5** (23.5); inplace-transient 20.2 (20.2) |
-| `rope-kv` [1,1,32,512] | 17.0 | **14.2**; 13.0 |
-| `rope-iq` [1,32,32,128] | 29.3 | **20.6**; 16.3; full128 10.6 |
-| `rope-ik` [1,1,32,128] | 14.5 | **14.2**; 13.0 |
+| `rope-q` [1,64,32,512] (`rope-o`: the same with the inverse matrix) | 59.8 (59.7) | inplace 23.5 (23.5); **inplace-transient 20.2** (20.2) |
+| `rope-kv` [1,1,32,512] | 17.0 | 14.2; **13.0** |
+| `rope-iq` [1,32,32,128] | 29.3 | 20.6; **16.3**; full128 10.6 |
+| `rope-ik` [1,1,32,128] | 14.5 | 14.2; **13.0** |
 | `rope-prefill-q` [1,64,2048,512] | 2347.7 | **616.7** |
 
-- `inplace` is 4 programs, not 3: `ttnn::slice` into a preallocated output runs a slice and then a copy (`finalize_into_preallocated`, 4.2 + 2.2 µs at q). Without the output (`inplace-transient`) it saves ≈ 0.36 ms per Decode step, under the 0.5 ms floor and with a branch on R (`002-ENGINE/PERF-EXTRAS/ROPE-SLICE-TRANSIENT`); `full128` saves ≈ 0.08 ms (`002-ENGINE/PERF-EXTRAS/INDEXER-ROPE-FULL128`).
+- `inplace` is 4 programs, not 3: `ttnn::slice` into a preallocated output runs a slice and then a copy (`finalize_into_preallocated`, 4.2 + 2.2 µs at q). Without the output (`inplace-transient`, the stage's path at R = 32 since `002-ENGINE/PERF-EXTRAS/ROPE-SLICE-TRANSIENT`, below) it is 3; `full128` saves ≈ 0.08 ms (`002-ENGINE/PERF-EXTRAS/INDEXER-ROPE-FULL128`).
 - `segment_profile --profiler off --segments all`, Σ of the 81 best replay walls: 180.262 ms before (`4ae758dde3`, the stage as on main) → 175.395 ms after (`89b3d0ee4f`): −4.87 ms per Decode step. A_3's attention stage: 70 → 61 programs, 1326.8 → 1209.5 µs of device time + gaps (profiled, `layers=0,2,3,20`).
 - `ttiom-eval speed`: decode 4.23 → 4.29 tok/s, `device_a_ms` 176.304 → 173.177 per step (DRAM-SHARDED's run `20261111-230118-speed` → `20261112-013553-speed`); prefill 71.5 → 62.6 tok/s with prefill `device_a_ms` 15,677 → 15,097 ms, the drop all in `cold_ms` (86.9 → 103.3 s, the Cold Experts on the CPU).
 
@@ -580,6 +580,26 @@ Profiled `--segments all`: before `20261113-055137` (ttiom `6c8588c`, the same s
 | step wall (median, ms) | 61.70 | **61.46** |
 
 - A prefill chunk unshards each 157 MB chunk per call (`ds::Linear`'s R > 32 path): ≈ 5.3 ms more per call than today's, ≈ 10.7 ms per 2,048-row chunk; at R > 32 kv is two [R, 12800] parts, one more fp32 typecast per 32-row block. `ttiom-eval speed` (`20261113-070627-speed`): prefill 76.5 tok/s, decode **9.35** tok/s (p50 106.95 ms), `cache_slots` 595, the `engram` hook's 805,273,600 B as before (one copy). `ttiom-eval repro` identical (`20261113-071017-repro`).
+
+### RoPE slice transient (`002-ENGINE/PERF-EXTRAS/ROPE-SLICE-TRANSIENT`)
+
+2026-11-13. At R = 32 `rope_scratch` holds no buffer and `attn::rope` slices into a transient (≤ 256 KiB), viewed as TILE: Slice, RotaryEmbeddingLlama, SliceWrite, 3 programs instead of 4 (the slice into a preallocated output adds a `CopyDeviceOperation`; `ATTN: RoPE at R = 32 is 3 programs, equal to the scratch path`). R = 2,048 keeps its scratch. opbench `attn_glue/rope-*` (load 5.5, io full avg60 23, another job's I/O), µs per call, every row max abs 0 vs today:
+
+| bench | inplace (scratch) | inplace-transient (the stage at R = 32) |
+|---|---|---|
+| `rope-q` / `rope-o` | 23.6 / 23.5 | **20.2 / 20.2** |
+| `rope-kv` / `rope-ik` | 14.3 / 14.1 | **13.0 / 13.0** |
+| `rope-iq` | 20.5 | **16.1** |
+| `rope-prefill-q` | 616.4 | (scratch path) |
+
+`segment_profile --segments all --profiler off`, before the base `26c2f53` (`20261113-083537`), after `b86b2b1` (`20261113-083553`), back to back (load 14.2–8.5, io full avg60 3.6–9.3):
+
+| | before | after |
+|---|---|---|
+| Σ of the 81 best replay walls (ms) | 61.154 (A 50.063, B 7.715, H 3.376) | **60.898** (A 49.800, B 7.721, H 3.378; −0.256) |
+| step wall (median, ms) | 60.81 | **60.54** |
+
+- `ttiom-eval speed` (`20261113-083713-speed`): prefill 87.1 tok/s, decode **9.40** tok/s (p50 106.39 ms), `cache_slots` 595 (decode 9.35 → 9.40 against `20261113-070627-speed`, which predates HC-MIXES-TREE). `ttiom-eval repro` identical (`20261113-084551-repro`).
 
 ## Placement sweep (`placement_sweep`)
 

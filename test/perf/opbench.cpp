@@ -891,25 +891,6 @@ Tensor rope_today(
     return ttnn::concat({nope, rotated}, -1);
 }
 
-// attn::rope with the RoPE slice a transient: the slice of the ROW_MAJOR view takes no output, then is viewed as TILE.
-void rope_inplace_transient(const Tensor& x, const Tensor& cos, const Tensor& sin, const Tensor& trans) {
-    const auto& s = x.logical_shape();
-    const std::uint32_t H = s[1], rows = s[2], g = H * rows / 32, c = s[3] / 32;
-    Tensor xv = hc::page_view(x, shape({1, g, c, 1024}), 0, Layout::ROW_MAJOR);
-    const ttsl::SmallVector<std::uint32_t> begin{0, 0, c - 2, 0}, end{1, g, c, 1024};
-    const Tensor rot_rm = ttnn::slice(xv, begin, end, kStep1);
-    const Tensor rotated = ttnn::experimental::rotary_embedding_llama(
-        hc::page_view(rot_rm, shape({1, H, rows, 64})),
-        cos,
-        sin,
-        trans,
-        false,
-        std::nullopt,
-        matmul_config(MathFidelity::HiFi4));
-    ttnn::experimental::slice_write(
-        hc::page_view(rotated, shape({1, g, 2, 1024}), 0, Layout::ROW_MAJOR), xv, begin, end, kStep1);
-}
-
 Tensor trans_tensor(ttnn::MeshDevice& d, bool inverse) {
     std::vector<float> m;
     for (const bfloat16 v : ttiom::dense::attn::trans_matrix(inverse)) {
@@ -1034,7 +1015,7 @@ void add_attn_glue(Table& t) {
         t.push_back({name + "-inplace-transient", r.reps, 0, [r, exact](ttnn::MeshDevice& d) {
                          const RopeOperands o = rope_operands(d, r.H, r.rows, r.D, r.inverse);
                          const auto variant = [](const RopeOperands& p) {
-                             rope_inplace_transient(p.x, p.cos, p.sin, p.trans);
+                             attn::rope(p.x, p.cos, p.sin, p.trans, {});  // R = 32's path: no scratch
                          };
                          return Case{.run = [=] { variant(o); }, .max_abs = exact(d, variant)};
                      }});

@@ -128,6 +128,9 @@ void gather_cos_sin(const RopeTables& tables, const ttnn::Tensor& pos, ttnn::Ten
 }
 
 RopeScratch rope_scratch(ttnn::MeshDevice& device, std::uint32_t heads, std::uint32_t R) {
+    if (R == 32) {
+        return {};
+    }
     return {
         .rot = ttnn::zeros(
             ttnn::Shape({1, heads, R, kRopeDim}),
@@ -153,9 +156,16 @@ void rope(
     };
     const ttsl::SmallVector<std::uint32_t> begin{0, 0, tiles - rope_tiles, 0}, end{1, groups, tiles, kRow};
     const ttsl::SmallVector<std::uint32_t> step{1, 1, 1, 1};
-    ttnn::slice(rows(x, tiles), begin, end, step, std::nullopt, rows(scratch.rot, rope_tiles));
+    ttnn::Tensor rot, rot_rows;  // rot_rows: the transient slice, which rot views
+    if (scratch.rot) {
+        ttnn::slice(rows(x, tiles), begin, end, step, std::nullopt, rows(*scratch.rot, rope_tiles));
+        rot = *scratch.rot;
+    } else {  // a fresh DRAM-interleaved tensor: its page 0 is in bank 0, as page_view needs
+        rot_rows = ttnn::slice(rows(x, tiles), begin, end, step);
+        rot = hc::page_view(rot_rows, ttnn::Shape({1, shape[1], shape[2], kRopeDim}));
+    }
     const ttnn::Tensor rotated = ttnn::experimental::rotary_embedding_llama(
-        scratch.rot, cos, sin, trans_mat, false, std::nullopt, compute_config(tt::tt_metal::MathFidelity::HiFi4));
+        rot, cos, sin, trans_mat, false, std::nullopt, compute_config(tt::tt_metal::MathFidelity::HiFi4));
     ttnn::Tensor out = rows(x, tiles);
     ttnn::experimental::slice_write(rows(rotated, rope_tiles), out, begin, end, step);
 }

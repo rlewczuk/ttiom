@@ -11,8 +11,11 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <cmath>
+#include <functional>
 #include <map>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <string>
@@ -23,6 +26,8 @@
 #include <tt-metalium/bfloat16.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
+#include <ttnn/graph/graph_consts.hpp>
+#include <ttnn/graph/graph_processor.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "attn_golden.hpp"
@@ -30,6 +35,8 @@
 #include "dense/buffers.hpp"
 #include "dense/eager_mode.hpp"
 #include "dense/kv_state.hpp"
+#include "dense/stages/attention/common.hpp"
+#include "dense/stages/attention/rope.hpp"
 #include "dense/testing.hpp"
 #include "drivers.hpp"
 #include "fixture.hpp"
@@ -115,6 +122,31 @@ ttiom::test::dense::Snapshot kv_snapshot(ttiom::dense::LayerStack& stack) {
         out.emplace_back("compressor_state " + std::to_string(source), raw_bytes(t));
     }
     return out;
+}
+
+// The device operations `run` launches (graph function_start names ending in "DeviceOperation"), in order; prints them.
+std::vector<std::string> device_ops(ttnn::MeshDevice& device, const std::function<void()>& run) {
+    namespace graph = ttnn::graph;
+    nlohmann::json trace;
+    {
+        graph::ScopedGraphCapture capture(graph::GraphProcessor::RunMode::NORMAL);
+        run();
+        tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
+        trace = capture.end_graph_capture();
+    }
+    std::vector<std::string> ops;
+    for (const auto& node : trace) {
+        if (node.contains(graph::kNodeType) && node[graph::kNodeType] == graph::kNodeFunctionStart) {
+            const std::string name = node[graph::kParams][graph::kName].get<std::string>();
+            if (name.ends_with("DeviceOperation")) {
+                ops.push_back(name);
+            }
+        }
+    }
+    for (const std::string& op : ops) {
+        std::clog << "  " << op << "\n";
+    }
+    return ops;
 }
 
 }  // namespace
@@ -209,5 +241,45 @@ TEST_SUITE("attn") {
             CAPTURE(zeros.kv[j].first);
             CHECK(zeros.kv[j].second == junk.kv[j].second);
         }
+    }
+
+    // ROPE-SLICE-TRANSIENT: at R = 32 rope_scratch holds no buffer and attn::rope's slice is a transient (ttnn::slice
+    // into a preallocated output adds a copy), one program fewer than the scratch path and the same bytes.
+    TEST_CASE("ATTN: RoPE at R = 32 is 3 programs, equal to the scratch path") {
+        BlocksCase c;
+        namespace attn = ttiom::dense::attn;
+        ttnn::MeshDevice& device = c->stack.device();
+        constexpr std::uint32_t H = 64, R = 32, D = 512;
+        std::mt19937 rng(7);
+        std::normal_distribution<float> normal(0.0f, 1.0f);
+        std::vector<bfloat16> x(std::size_t{H} * R * D), cos(std::size_t{R} * attn::kRopeDim), sin(cos.size());
+        for (bfloat16& v : x) {
+            v = bfloat16(normal(rng));
+        }
+        for (std::size_t i = 0; i < cos.size(); i += 2) {  // each pair's value twice, as rope_table
+            const float a = 3.0f * normal(rng);
+            cos[i] = cos[i + 1] = bfloat16(std::cos(a));
+            sin[i] = sin[i + 1] = bfloat16(std::sin(a));
+        }
+        const auto tile = [&](std::vector<bfloat16> v, const ttnn::Shape& shape) {
+            return attn::upload(device, std::move(v), shape, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
+        };
+        const ttnn::Shape table({1, 1, R, attn::kRopeDim});
+        const ttnn::Tensor cos_t = tile(cos, table), sin_t = tile(sin, table);
+        const ttnn::Tensor trans = tile(attn::trans_matrix(false), ttnn::Shape({1, 1, 32, 32}));
+        const ttnn::Tensor a = tile(x, ttnn::Shape({1, H, R, D})), b = tile(x, ttnn::Shape({1, H, R, D}));
+        const attn::RopeScratch with{
+            .rot = tile(
+                std::vector<bfloat16>(std::size_t{H} * R * attn::kRopeDim, bfloat16(0.0f)),
+                ttnn::Shape({1, H, R, attn::kRopeDim}))};
+        const attn::RopeScratch without = attn::rope_scratch(device, H, R);
+        CHECK_FALSE(without.rot.has_value());
+        std::clog << "rope with a scratch:\n";
+        const std::vector<std::string> ops_a = device_ops(device, [&] { attn::rope(a, cos_t, sin_t, trans, with); });
+        std::clog << "rope at R = 32:\n";
+        const std::vector<std::string> ops_b = device_ops(device, [&] { attn::rope(b, cos_t, sin_t, trans, without); });
+        CHECK(ops_a.size() == 4);
+        CHECK(ops_b.size() == 3);
+        CHECK(raw_bytes(b) == raw_bytes(a));
     }
 }

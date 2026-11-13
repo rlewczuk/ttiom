@@ -20,7 +20,7 @@
 #include <ttnn/operations/matmul/matmul.hpp>
 
 #include "dense/stages/attention/common.hpp"
-#include "dense/stages/hc_shared.hpp"
+#include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/rounding.hpp"
 
 namespace ttiom::dense::attn {
@@ -85,9 +85,9 @@ void Compressor::run(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin
             std::nullopt,
             latent);
     }
-    // RMSNorm as the stage's q_norm and kv_norm: an fp32 copy, HC's block_norm, one bf16 rounding (model.py 485).
+    // RMSNorm as the stage's q_norm and kv_norm: an fp32 copy, ops::block_norm, one bf16 rounding (model.py 485).
     ttnn::typecast(latent, ttnn::DataType::FLOAT32, std::nullopt, latent32_);
-    block_norm(latent32_, w.at(layer, "attn.compressor.norm.weight"), eps_, latent);
+    ops::block_norm(latent32_, w.at(layer, "attn.compressor.norm.weight"), eps_, latent);
     env_.point("attn.latent", layer, latent);
 
     // RoPE at the group's first position (model.py 752-760): group_pos2 at ratio 2, the row's own at ratio 1.

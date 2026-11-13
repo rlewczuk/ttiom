@@ -21,7 +21,7 @@
 
 #include "dense/hc.hpp"
 #include "dense/stages/attention/common.hpp"
-#include "dense/stages/hc_shared.hpp"
+#include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/rounding.hpp"
 
 namespace ttiom::dense::attn {
@@ -154,10 +154,10 @@ ttnn::Tensor& Indexer::picks(int layer) {
 
 void Indexer::keys(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin) {
     const Weights& w = env_.weights;
-    // rms_norm(wk(latent), k_norm) as the stage's norms: bf16 x bf16 at HiFi4, an fp32 copy, HC's block_norm.
+    // rms_norm(wk(latent), k_norm) as the stage's norms: bf16 x bf16 at HiFi4, an fp32 copy, ops::block_norm.
     linear(env_.buffers.get("attn.latent"), w.at(layer, "attn.indexer.wk.weight"), hifi4_, k_);
     ttnn::typecast(k_, ttnn::DataType::FLOAT32, std::nullopt, k32_);
-    block_norm(k32_, w.at(layer, "attn.indexer.k_norm.weight"), eps_, k_);
+    ops::block_norm(k32_, w.at(layer, "attn.indexer.k_norm.weight"), eps_, k_);
     rope(k_, cos, sin, trans_, k_rope_);
     ops::round_fp4_e2m1(k_, k_, ops::Fp4Scale::E8M0_per32);
     env_.point("indexer.k", layer, k_);

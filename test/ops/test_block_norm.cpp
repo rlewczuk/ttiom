@@ -391,6 +391,27 @@ void write_in(Site& s, const Floats& x) {
     ttnn::copy_to_device(ttnn::Tensor::from_vector(x, spec(s.rows, s.width)), s.in, ttnn::QueueId(0));
 }
 
+struct Differ {
+    std::size_t differ = 0;  // values not bitwise equal to the composite's
+    std::size_t far = 0;     // values more than one bf16 ulp from it (same sign)
+};
+
+// The composite dense::block_norm on the site's tensors against got, the op's output there.
+Differ against_composite(const Site& site, const Weight& w, float eps, const Floats& got) {
+    const ttnn::Tensor today = ttnn::create_device_tensor(spec(site.rows, site.width, DataType::BFLOAT16), &device());
+    ttiom::dense::block_norm(site.in, w.t, eps, today);
+    const Floats want = today.to_vector<float>();
+    REQUIRE(want.size() == got.size());
+    Differ d;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const auto a = static_cast<std::int64_t>(std::bit_cast<std::uint32_t>(got[i]));
+        const auto b = static_cast<std::int64_t>(std::bit_cast<std::uint32_t>(want[i]));
+        d.differ += static_cast<std::size_t>(a != b);
+        d.far += static_cast<std::size_t>(std::abs(a - b) > 0x10000);
+    }
+    return d;
+}
+
 Floats repeat_rows(const Floats& x, std::size_t times) {
     Floats out;
     out.reserve(x.size() * times);
@@ -418,19 +439,9 @@ TEST_CASE("device: golden s2 at R = 32 against fp64, the composite and a TF32 x"
     const Matches exact = check_accuracy("golden", got, reference(x, w.v, eps), kW);
 
     // The composite on the same tensors: equal, or one bf16 ulp apart.
-    const ttnn::Tensor today = ttnn::create_device_tensor(spec(32, kW, DataType::BFLOAT16), &device());
-    ttiom::dense::block_norm(site.in, w.t, eps, today);
-    const Floats want = today.to_vector<float>();
-    REQUIRE(want.size() == got.size());
-    std::size_t differ = 0, far = 0;
-    for (std::size_t i = 0; i < got.size(); ++i) {
-        const auto a = static_cast<std::int64_t>(std::bit_cast<std::uint32_t>(got[i]));
-        const auto b = static_cast<std::int64_t>(std::bit_cast<std::uint32_t>(want[i]));
-        differ += static_cast<std::size_t>(a != b);
-        far += static_cast<std::size_t>(std::abs(a - b) > 0x10000);  // more than one bf16 ulp (same sign)
-    }
-    MESSAGE("golden: ", differ, " values differ from dense::block_norm, ", far, " by more than one bf16 ulp");
-    CHECK(far == 0);
+    const Differ d = against_composite(site, w, eps, got);
+    MESSAGE("golden: ", d.differ, " values differ from dense::block_norm, ", d.far, " by more than one bf16 ulp");
+    CHECK(d.far == 0);
 
     // Not TF32: the op's output against a reference on x read at TF32 fails clearly more often.
     const Matches lost = matches(got, reference(tf32(x), w.v, eps));
@@ -439,7 +450,7 @@ TEST_CASE("device: golden s2 at R = 32 against fp64, the composite and a TF32 x"
     CHECK(lost.mismatches >= 10 * exact.boundary);
 }
 
-TEST_CASE("device: R = 2048, L1 tensors and W = 512, 1280") {
+TEST_CASE("device: R = 2048, L1 tensors and W = 128, 512, 1280") {
     const float eps = norm_eps();
     const Floats x = golden_rows();
     const Weight w = pack_weight();
@@ -454,11 +465,18 @@ TEST_CASE("device: R = 2048, L1 tensors and W = 512, 1280") {
     CHECK_MESSAGE(differ == 0, differ, " of the 64 repeats differ from R = 32");
     CHECK(bitwise_equal(Site(x, kW, l1).call(pack_weight(l1), eps), once));
 
-    for (const std::uint32_t width : {512U, 1280U}) {
+    // The attention stage's widths (indexer k_norm, kv_norm and the compressor's, q_norm): C = 1, 2, 8 on the p150a.
+    for (const std::uint32_t width : {128U, 512U, 1280U}) {
         CAPTURE(width);
+        const std::string what = "W = " + std::to_string(width);
         const Floats xw = golden_rows(width);
         const Weight ww = random_weight(width, width);
-        check_accuracy("W = " + std::to_string(width), Site(xw, width).call(ww, eps), reference(xw, ww.v, eps), width);
+        const Site site(xw, width);
+        const Floats got = site.call(ww, eps);
+        check_accuracy(what, got, reference(xw, ww.v, eps), width);
+        const Differ d = against_composite(site, ww, eps, got);
+        MESSAGE(what, ": ", d.differ, " values differ from dense::block_norm, ", d.far, " by more than one bf16 ulp");
+        CHECK(d.far == 0);
     }
 }
 

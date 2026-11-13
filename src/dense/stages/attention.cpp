@@ -33,8 +33,8 @@
 #include "dense/stages/attention/indexer.hpp"
 #include "dense/stages/attention/output.hpp"
 #include "dense/stages/attention/rope.hpp"
-#include "dense/stages/hc_shared.hpp"
 #include "dense/stages/stage.hpp"
+#include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/rounding.hpp"
 
 namespace ttiom::dense {
@@ -237,11 +237,11 @@ public:
 
 private:
     // RMSNorm (model.py 284-293) in place on a bf16 matmul output, as torch computes it: an fp32 copy, mean(x²) and
-    // x · rsqrt(· + eps) · weight in fp32 on the SFPU, one bf16 rounding (HC's block_norm). ttnn::rms_norm, even on
+    // x · rsqrt(· + eps) · weight in fp32 on the SFPU, one bf16 rounding (ops::block_norm). ttnn::rms_norm, even on
     // fp32 input, missed an fp32 host norm of its own input by 2.2e-3 rel. L2 at q_norm (research/attn-bounds.md).
     void norm(ttnn::Tensor& x, const ttnn::Tensor& x32, const ttnn::Tensor& gamma) const {
         ttnn::typecast(x, ttnn::DataType::FLOAT32, std::nullopt, x32);
-        block_norm(x32, gamma, eps_, x);
+        ops::block_norm(x32, gamma, eps_, x);
     }
 
     StageEnv& env_;

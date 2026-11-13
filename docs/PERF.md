@@ -462,3 +462,18 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 | profiler off, step wall (median, ms) | 73.06 | **68.48** |
 
 - The op runs at 22.7 µs in the step against 24.4 µs in `opbench` (`block_norm/op-r32`); the gap before it is ≈ 0.55 µs. `ttiom-eval repro` identical (`20261113-015619-repro`).
+
+### The attention norms on block_norm (`002-ENGINE/PERF-EXTRAS/ATTN-NORM-OPS`)
+
+2026-11-13, `segment_profile --segments all`: q_norm, kv_norm, the compressor's and the indexer's norms on `ttiom::ops::block_norm` (after their bf16 → fp32 `typecast`) instead of the 8-program composite `dense::block_norm`. Before: the base `28fb6f9` (profiler off `20261113-024420`, load 3.9–3.3, io full avg60 0.4–3.1). After: `89d411d` (profiler off `20261113-024455`, load 2.4–2.1, io full avg60 2.2–4.8; profiled `20261113-024540`, load 1.3–1.9, io full avg60 2.8–1.5), run back to back. µs of device time + gap.
+
+| | before | after |
+|---|---|---|
+| A_3 q_norm (W = 1280, C = 8) | 47.7 (8 programs; HC-BLOCK-NORM's verifier `20261113-021037`) | **14.6** |
+| A_3 kv_norm (W = 512, C = 2) | 40.5 | **17.6** |
+| step mode, the 88 attention norms (40 × 1280, 44 × 512, 4 × 128) | 3.84 ms | **1.40 ms** (14.6 / 17.6 / 11.8 µs each) |
+| `ReduceDeviceOperation` in stage `attention`, per step | 88 | **0** |
+| profiler off, Σ of the 81 best replay walls (ms) | 68.852 | **66.762** (−2.09; A 57.75 → 55.66) |
+| profiler off, step wall (median, ms) | 68.49 | **66.42** |
+
+- W = 512 at C = 2 (8 tiles a unit) is slower than W = 1280 at C = 8 (5 tiles). The op's output equals the composite's bitwise at W = 128, 512 and 1280 (`dense_op_block_norm_long`), and the golden ATTN, COMPRESS and INDEXER cases print the same metrics as before. `ttiom-eval repro` identical (`20261113-024747-repro`).

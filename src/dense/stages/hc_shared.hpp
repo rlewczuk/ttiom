@@ -43,9 +43,10 @@ struct HcSublayer {
 // "ffn_norm.weight".
 std::vector<std::optional<HcSublayer>> hc_sublayers(StageEnv&, std::string_view prefix, std::string_view norm);
 
-// An RMSNorm (model.py 281-293): out bf16 = bf16(weight · (in · rsqrt(mean(in²) + eps))), in fp32 [1,1,R,W] and
-// weight the Pack's bf16 [1,W] (ATTN's q_norm and kv_norm at 1280 and 512, the compressor's and indexer's norms),
-// everything before the rounding (to nearest even) in fp32. HC's block norms run on ttiom::ops::block_norm.
+// An RMSNorm (model.py 281-293) as a composite of TTNN ops: out bf16 = bf16(weight · (in · rsqrt(mean(in²) + eps))),
+// in fp32 [1,1,R,W] and weight the Pack's bf16 [1,W], everything before the rounding (to nearest even) in fp32. No
+// stage calls it: every norm runs on ttiom::ops::block_norm. Kept as the composite that op replaced, the reference of
+// test_block_norm and of opbench's block_norm/today-*.
 void block_norm(const ttnn::Tensor& in, const ttnn::Tensor& weight, float eps, const ttnn::Tensor& out);
 
 }  // namespace ttiom::dense

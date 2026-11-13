@@ -48,7 +48,7 @@ TEST_SUITE("config") {
         CHECK(c.strata.decay_tokens == 256);
         CHECK(c.strata.margin == 1.25f);
         CHECK(c.strata.bonus == 1.0f);
-        CHECK(c.strata.max_inflight == 8);
+        CHECK(c.strata.max_inflight == 32);  // PERF/POLICY-TUNE; Strata's 8
         CHECK(c.profile.shipped.empty());
         CHECK(c.profile.learned.empty());
         CHECK_FALSE(c.profile.read_only);

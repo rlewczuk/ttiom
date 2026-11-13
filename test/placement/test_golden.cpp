@@ -98,8 +98,21 @@ std::vector<float> read_heat(const fs::path& path) {
     return heat;
 }
 
-// The golden scenarios proper: the config and static scenarios set a config.
-bool golden(const Scenario& s) { return s.expected["config"].empty(); }
+// The golden scenarios proper, not the config and static ones (strata_oracle.py's flag).
+bool golden(const Scenario& s) { return s.expected["golden"].get<bool>(); }
+
+// Strata's constants (ds4_model.cu L1108-1114), which every scenario pins in its config.
+StrataConfig strata_constants() {
+    return parse_config(nlohmann::json{
+                            {"strata",
+                             {{"heat_scale", 512.0},
+                              {"decay", 0.9},
+                              {"decay_tokens", 256},
+                              {"margin", 1.25},
+                              {"bonus", 1.0},
+                              {"max_inflight", 8}}}})
+        .strata;
+}
 
 struct Replay {
     std::size_t ticks = 0, steps = 0, promotions = 0;
@@ -222,15 +235,26 @@ TEST_SUITE("golden") {
         }
     }
 
-    TEST_CASE("the six config scenarios each set one constant away from its default") {
+    TEST_CASE("the golden scenarios pin Strata's constants, the six config scenarios each move one") {
+        const StrataConfig strata = strata_constants();
+        const json pinned = to_json(Config{.strata = strata})["strata"];
         std::vector<std::string> keys;
         for (const Scenario& s : scenarios()) {
             const json& c = s.expected["config"];
-            if (c.contains("strata")) {
-                REQUIRE(c["strata"].size() == 1);
-                keys.push_back(c["strata"].items().begin().key());
-                CHECK_FALSE(parse_config(c).strata == StrataConfig{});
+            REQUIRE(c["strata"].size() == 6);
+            if (golden(s) || c.value("policy", "") == "static") {
+                CHECK(parse_config(c).strata == strata);
+                continue;
             }
+            const json got = to_json(parse_config(c))["strata"];
+            std::vector<std::string> moved;
+            for (const auto& [key, value] : got.items()) {
+                if (value != pinned[key]) {
+                    moved.push_back(key);
+                }
+            }
+            REQUIRE(moved.size() == 1);
+            keys.push_back(moved[0]);
         }
         std::sort(keys.begin(), keys.end());
         CHECK(

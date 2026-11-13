@@ -113,7 +113,7 @@ struct Phase {
     double per_s() const { return static_cast<double>(promotions) / ms * 1e3; }
 };
 
-// Promotions through a cache, at most 8 in flight (POLICY's max_inflight); latencies are from
+// Promotions through a cache, at most 8 in flight (Strata's max_inflight); latencies are from
 // apply() to the commit that returned the Result, polled every 0.2 ms.
 Phase promote_all(ExpertCache& cache, int base, std::vector<double>* latency = nullptr) {
     Phase phase;

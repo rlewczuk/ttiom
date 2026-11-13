@@ -9,13 +9,15 @@
 
 namespace ttiom::placement {
 
-struct StrataConfig {  // placement.strata.*: Strata's constants (ds4_model.cu L1108-1114, L4536, L7080)
+// placement.strata.*: Strata's constants (ds4_model.cu L1108-1114, L4536, L7080), except max_inflight:
+// Strata's 8 bound decode's swaps; 32 was tuned on Gen4 x4 and this SSD (docs/PERF.md § Placement sweep).
+struct StrataConfig {
     double heat_scale = 512.0;
     float decay = 0.9f;
     std::uint32_t decay_tokens = 256;
     float margin = 1.25f;
     float bonus = 1.0f;
-    std::uint32_t max_inflight = 8;
+    std::uint32_t max_inflight = 32;
     bool operator==(const StrataConfig&) const = default;
 };
 

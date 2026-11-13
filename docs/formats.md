@@ -838,10 +838,10 @@ With StrataPolicy and its default constants:
 |---|---|
 | step record, T = 1, k = 6, both flags: 40 + 24 + 12 + 6 = 82, rounded to 88 | 88 |
 | × 40 layers | 3,520 |
-| tick record: 40, plus 32 per Result and 12 per Promotion | 40 – 392 |
-| **per decoded token** | **3,560 – 3,912 ≤ 4,096** |
+| tick record: 40, plus 32 per Result and 12 per Promotion | 40 – 1,448 |
+| **per decoded token** | **3,560 – 4,968**; ≤ 4,096 with at most 12 Results and Promotions in its tick |
 
-- StrataPolicy has at most `placement.strata.max_inflight` = 8 Promotions in flight, so a tick carries at most 8 Results and 8 Promotions: 40 + 8 · 32 + 8 · 12 = 392. It emits no Evictions, prefetches, cancellations or hints.
+- StrataPolicy has at most `placement.strata.max_inflight` = 32 Promotions in flight, so a tick carries at most 32 Results and 32 Promotions: 40 + 32 · 32 + 32 · 12 = 1,448. Such ticks are rare: a speed run's 256 decode tokens decide about 2.7 swaps each, and its trace is ≈ 14.7 MB with the 8,192-token prompt. It emits no Evictions, prefetches, cancellations or hints.
 - A token without swaps costs 3,560 B; one with one Result and one Promotion costs 3,608 B.
 - Score windows (T = 16): 712 B per step record, at most 1,805 B per token.
 - REF traces: 40 + 36 · T bytes per layer record, about 1,440 B per token, so about 2.6 GB for a 1.8 M-token Calibration Set.

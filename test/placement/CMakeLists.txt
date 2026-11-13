@@ -1,5 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
+# The Placement sweep's replay (docs/PERF.md § Placement sweep), shared by its test and placement_sweep.
+add_library(ttiom_placement_sweep STATIC sweep.cpp sweep.hpp)
+target_include_directories(ttiom_placement_sweep PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(ttiom_placement_sweep PUBLIC ttiom_placement)
+
+# placement_sweep: a manual tool (host only, no device), not a test.
+add_executable(placement_sweep placement_sweep.cpp)
+target_link_libraries(placement_sweep PRIVATE ttiom_placement_sweep)
+
 # The placement tests (002-ENGINE/POLICY). host_placement needs no generated data.
 add_executable(test_placement
         placement_test.hpp
@@ -7,6 +16,7 @@ add_executable(test_placement
         test_golden.cpp
         test_policy_perf.cpp
         test_strata_policy.cpp
+        test_sweep.cpp
         test_trace.cpp
         test_usage_profile.cpp
 )
@@ -15,6 +25,7 @@ target_link_libraries(test_placement
     PRIVATE
         ttiom_test_main
         ttiom_placement
+        ttiom_placement_sweep
 )
 
 target_compile_definitions(test_placement
@@ -29,7 +40,7 @@ target_compile_definitions(test_placement
 # xxhash.h for the heat digests; SYSTEM hides its warnings.
 target_include_directories(test_placement SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/xxhash)
 
-ttiom_add_test(NAME host_placement COMMAND test_placement --test-suite-exclude=golden,perf LABEL host)
+ttiom_add_test(NAME host_placement COMMAND test_placement --test-suite-exclude=golden,perf,sweep LABEL host)
 # The 50 µs bound is checked only in a release build without sanitizers, with factor 1.
 ttiom_add_test(NAME host_placement_perf COMMAND test_placement --test-suite=perf LABEL host)
 
@@ -58,3 +69,7 @@ set_property(TEST placement_oracle APPEND PROPERTY ENVIRONMENT_MODIFICATION OPEN
 
 ttiom_add_test(NAME host_placement_golden COMMAND test_placement --test-suite=golden LABEL host TIMEOUT 450)
 set_tests_properties(host_placement_golden PROPERTIES FIXTURES_REQUIRED placement_inputs)
+
+# The sweep's replay on the prompt-decode scenario's trace, and on hand-timed traces.
+ttiom_add_test(NAME host_placement_sweep COMMAND test_placement --test-suite=sweep LABEL host)
+set_tests_properties(host_placement_sweep PROPERTIES FIXTURES_REQUIRED placement_inputs)

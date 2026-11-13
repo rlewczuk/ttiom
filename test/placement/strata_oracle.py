@@ -42,7 +42,8 @@ import xxhash
 
 L, E, K = 40, 384, 6
 MODEL = "DeepSeek-V4.1-Flash-1017"
-DEFAULTS = {"heat_scale": 512.0, "decay": 0.9, "decay_tokens": 256, "margin": 1.25, "bonus": 1.0, "max_inflight": 8}
+# Strata's constants (L1108-1114). ttiom's defaults may differ (docs/engine.md): every scenario pins them.
+STRATA = {"heat_scale": 512.0, "decay": 0.9, "decay_tokens": 256, "margin": 1.25, "bonus": 1.0, "max_inflight": 8}
 GOLDEN = Path(__file__).resolve().parents[1] / "data" / "placement"
 DONE, FAILED, CANCELLED = 0, 1, 2
 PREFILL, DECODE, SCORE = 0, 1, 2
@@ -444,7 +445,7 @@ def profile_counts(rng, p_global: np.ndarray, kind: str) -> np.ndarray:
 def run(sc: dict, inputs: Path | None) -> dict:
     rng_route = np.random.default_rng([sc["seed"], 1])
     rng_cache = np.random.default_rng([sc["seed"], 2])
-    conf = dict(DEFAULTS, **sc["config"].get("strata", {}))
+    conf = sc["config"]["strata"]
     policy = sc["config"].get("policy", "strata")
     slot_bytes = sc["budgets"]["slot_bytes"]
     script = sc["script"]
@@ -536,6 +537,7 @@ def run(sc: dict, inputs: Path | None) -> dict:
         "about": sc["about"],
         "seed": sc["seed"],
         "config": sc["config"],
+        "golden": sc["golden"],
         "budgets": sc["budgets"],
         "script": script,
         "inputs_digest": w.close(),
@@ -570,7 +572,7 @@ def scenarios() -> list[dict]:
             "name": name,
             "about": about,
             "seed": seed,
-            "config": config or {},
+            "config": {**(config or {}), "strata": dict(STRATA, **(config or {}).get("strata", {}))},
             "budgets": budgets,
             "script": dict(base, segments=segments, **script),
             "golden": True,
@@ -722,8 +724,8 @@ def check_coverage(results: list[dict], scripts: list[dict]) -> None:
     assert any(min(s) >= 384 for s in per_layer)
     static = [r for r in results if r["config"].get("policy") == "static"]
     assert static and static[0]["totals"]["ticks"] >= 10_000 and static[0]["totals"]["promotions"] == 0
-    keys = {k for r in results for k in r["config"].get("strata", {})}
-    assert keys == set(DEFAULTS), keys
+    keys = {k for r in results for k, v in r["config"]["strata"].items() if v != STRATA[k]}
+    assert keys == set(STRATA), keys
 
 
 def fmt(v, ind: int = 0) -> str:

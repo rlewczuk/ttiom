@@ -95,7 +95,6 @@ public:
         b.add("attn.cos", zeros(env.device, R, attn::kRopeDim, bf16, tile));
         b.add("attn.sin", zeros(env.device, R, attn::kRopeDim, bf16, tile));
         b.add("attn.list", zeros(env.device, R, kListWidth, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR));
-        attn::add_index_list_buffers(env);
         qa_ = zeros(env.device, R, env.args.q_lora_rank, bf16, tile);
         q_flat_ = zeros(env.device, R, kHeads * kHeadDim, bf16, tile);  // wq_b's output
         kv_a_ = zeros(env.device, R, env.args.head_dim, bf16, tile);

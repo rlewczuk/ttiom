@@ -2,9 +2,9 @@
 
 // ttiom::ops::index_list. The `partition: …` cases are host only (dense_op_index_list_host): the deal and the chunk
 // bounds of index_list_partition on several grids. The `device: …` cases (dense_op_index_list_long) check the op
-// bitwise against a test-local model of its formula, against host_index_list, and against today's composite (a copy
-// of attn::build_index_list's add, slice_write and gather), on the step tables of compute_step_tables and synthetic
-// picks.
+// bitwise against a test-local model of its formula, against host_index_list, and against the composite it replaced
+// (a copy of the add, slice_write and gather that attn::build_index_list ran before INDEX-LIST-OPS), on the step
+// tables of compute_step_tables and synthetic picks.
 
 #include <doctest/doctest.h>
 
@@ -140,6 +140,7 @@ constexpr std::uint32_t kWindow = ttiom::ops::index_list_window;
 constexpr std::uint32_t kPicks = ttiom::ops::index_list_picks;
 constexpr std::uint32_t kList = ttiom::ops::index_list_width;
 constexpr std::uint32_t kNone = 0xFFFF'FFFF;
+constexpr int kSourcePadded = 672;  // the composite's source width: 641 padded to a whole number of 32 u32
 
 const MemoryConfig dram{};
 const MemoryConfig l1{TensorMemoryLayout::INTERLEAVED, BufferType::L1};
@@ -173,7 +174,7 @@ const LayerTable& layers() {
     return t;
 }
 
-// The layer's bases as attn::build_index_list adds them.
+// The layer's bases as attn::build_index_list passes them.
 std::uint32_t ring_base(int layer) { return static_cast<std::uint32_t>(layers()[layer].ring_base); }
 std::uint32_t compressed_base(int layer) {
     const auto& g = layers().groups()[layers()[layer].kv_group];
@@ -221,7 +222,8 @@ Ids formula(const Ids& slots, std::uint32_t rb, const Ids* picks, std::uint32_t 
     return list;
 }
 
-// attn::build_index_list's composite, line for line, on a sentinel-filled source of its own.
+// The five programs attn::build_index_list ran before INDEX-LIST-OPS, line for line, on a sentinel-filled source of
+// its own.
 Ids composite(
     const ttnn::Tensor& slots,
     std::uint32_t rb,
@@ -232,7 +234,7 @@ Ids composite(
     ttnn::Tensor source = ttiom::dense::attn::filled(
         device(),
         static_cast<int>(R),
-        ttiom::dense::attn::kSourcePadded,
+        kSourcePadded,
         ttiom::dense::kSentinel,
         DataType::UINT32,
         ttnn::Layout::ROW_MAJOR);

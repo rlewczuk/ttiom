@@ -1149,10 +1149,11 @@ void add_block_norm(Table& t) {
     t.push_back({"block_norm/op-r32-l1in", 20, 0, bench(R, 0, true, true)});
 }
 
-// ---- index_list: ttiom::ops::index_list against today's five programs (attn::build_index_list) ------------------
+// ---- index_list: ttiom::ops::index_list against the five programs attn::build_index_list ran before INDEX-LIST-OPS
 
-// attn::build_index_list as it is today, on a preallocated sentinel-filled source [1,1,R,672]: per part a u32 add of
-// its base (a transient) and a slice_write into the source, then the gather by the perm.
+// The five programs attn::build_index_list ran before INDEX-LIST-OPS, on a preallocated sentinel-filled source
+// [1,1,R,672]: per part a u32 add of its base (a transient) and a slice_write into the source, then the gather by the
+// perm.
 void index_list_today(
     const Tensor& slots,
     std::uint32_t ring_base,

@@ -8,11 +8,8 @@
 #include <string>
 #include <utility>
 
-#include <ttnn/operations/eltwise/binary/binary.hpp>
-#include <ttnn/operations/experimental/slice_write/slice_write.hpp>
-
 #include "dense/stages/attention/common.hpp"
-#include "ttnn_compat/gather.hpp"
+#include "ttiom/ops/index_list.hpp"
 
 namespace ttiom::dense::attn {
 
@@ -66,38 +63,14 @@ std::vector<std::uint32_t> host_index_list(
     return list;
 }
 
-void add_index_list_buffers(StageEnv& env) {
-    const auto u32 = ttnn::DataType::UINT32;
-    const auto rm = ttnn::Layout::ROW_MAJOR;
-    env.buffers.add("attn.list.source", filled(env.device, env.R, kSourcePadded, kSentinel, u32, rm));
-}
-
 void build_index_list(StageEnv& env, int layer, const ttnn::Tensor* compressed, ttnn::Tensor& list) {
-    Buffers& b = env.buffers;
-    ttnn::Tensor& source = b.get("attn.list.source");
-    const auto R = static_cast<std::uint32_t>(env.R);
-    const ttsl::SmallVector<std::uint32_t> step{1, 1, 1, 1};
-    // Writes `part` + base into source columns [first, first + width); the sum is a transient (a binary op takes
-    // no output for ROW_MAJOR inputs). A base added to a sentinel entry wraps; the perms never select it.
-    const auto place = [&](const ttnn::Tensor& part, std::int64_t base, std::uint32_t first) {
-        const std::uint32_t width = part.logical_shape()[-1];
-        ttnn::experimental::slice_write(
-            ttnn::add(part, static_cast<std::uint32_t>(base)),
-            source,
-            {0, 0, 0, first},
-            {1, 1, R, first + width},
-            step);
-    };
-    place(env.tables.window_slots(), env.layers[layer].ring_base, 0);
-    if (compressed != nullptr) {
-        place(*compressed, compressed_base(env.layers, layer), kWindow);
-    }
-    ttnn::gather(
-        source,
-        -1,
+    // u32 bases, as host_index_list adds them: a base added to a sentinel slot wraps, and the perms never select it.
+    ops::index_list(
+        env.tables.window_slots(),
+        static_cast<std::uint32_t>(env.layers[layer].ring_base),
+        compressed,
+        static_cast<std::uint32_t>(compressed_base(env.layers, layer)),
         env.tables.index_perm(perm_ratio(env.layers, layer, compressed != nullptr)),
-        false,
-        std::nullopt,
         list);
 }
 

@@ -5,9 +5,10 @@
 //   x − hi and lo, and x² and its sum, in fp32 Dest -> hi and lo packed to bf16 CBs (bf16-exact values: exact);
 // - hi, lo (bf16) and fn_hi, fn_lo (bf16) -> srcB and srcA -> matmul_tiles at HiFi4, every bf16 product exact,
 //   accumulated in fp32 Dest;
-// - the two fp32 partials of each unit -> packed to an fp32 CB (identity) -> the writer's NoC writes into the reducer's
-//   fp32 receive slots -> copy_tile with UnpackToDestFp32 -> SFPU adds, row sum, scale and column multiply in fp32 ->
-//   packed fp32 -> mixes.
+// - the two fp32 partials of each unit -> packed to an fp32 CB (identity) -> the writer's NoC writes into the
+//   reducers' fp32 receive slots -> copy_tile with UnpackToDestFp32 -> SFPU adds, row sum and scale in fp32 -> on a
+//   split square reducer, packed fp32 and NoC-written into the projection reducer's slot C, unpacked the same way ->
+//   the column multiply in fp32 -> packed fp32 -> mixes.
 // The K partition and the order of every sum: partition.hpp.
 
 #include "ttiom/ops/hc_mixes.hpp"
@@ -78,10 +79,12 @@ struct HcMixesDeviceOperation {
             constexpr std::uint32_t cb_fn_lo = tt::CBIndex::c_2;
             constexpr std::uint32_t cb_hi = tt::CBIndex::c_3;
             constexpr std::uint32_t cb_lo = tt::CBIndex::c_4;
-            constexpr std::uint32_t cb_recv = tt::CBIndex::c_5;   // the reducer's 2C slots: projection c, Σ x² C + c
+            // A reducer's 2C slots: projection c, Σ x² C + c; on a split projection reducer the scale in slot C.
+            constexpr std::uint32_t cb_recv = tt::CBIndex::c_5;
             constexpr std::uint32_t cb_part = tt::CBIndex::c_16;  // a unit's partials: Σ x², projection
             constexpr std::uint32_t cb_out = tt::CBIndex::c_17;
-            constexpr std::uint32_t sem_id = 0;
+            constexpr std::uint32_t sem_id = 0;        // the partials' writes
+            constexpr std::uint32_t scale_sem_id = 1;  // the scale's write to a split projection reducer
             ProgramDescriptor desc;
             const auto add_cb = [&](std::uint32_t index, tt::DataFormat format, std::uint32_t pages) {
                 const std::uint32_t page = tt::tile_size(format);
@@ -106,8 +109,10 @@ struct HcMixesDeviceOperation {
             add_cb(cb_recv, tt::DataFormat::Float32, 2 * p.chunks);
             add_cb(cb_part, tt::DataFormat::Float32, 4);
             add_cb(cb_out, tt::DataFormat::Float32, 1);
-            desc.semaphores.push_back(SemaphoreDescriptor{
-                .id = sem_id, .core_type = tt::CoreType::WORKER, .core_ranges = all, .initial_value = 0});
+            for (const std::uint32_t id : {sem_id, scale_sem_id}) {
+                desc.semaphores.push_back(SemaphoreDescriptor{
+                    .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = all, .initial_value = 0});
+            }
 
             const auto kernel = [&](const char* text) {
                 KernelDescriptor k;
@@ -117,20 +122,26 @@ struct HcMixesDeviceOperation {
                 return k;
             };
             KernelDescriptor reader = kernel(hc_mixes_kernels::reader);
-            reader.compile_time_args = {cb_x, cb_fn_hi, cb_fn_lo, cb_recv, p.chunks, kc, sem_id};
+            reader.compile_time_args = {cb_x, cb_fn_hi, cb_fn_lo, cb_recv, p.chunks, kc, sem_id, scale_sem_id};
             TensorAccessorArgs(*args.streams.buffer()).append_to(reader.compile_time_args);
             TensorAccessorArgs(*args.fn_hi.buffer()).append_to(reader.compile_time_args);
             TensorAccessorArgs(*args.fn_lo.buffer()).append_to(reader.compile_time_args);
             reader.config = ReaderConfigDescriptor{};
 
             KernelDescriptor writer = kernel(hc_mixes_kernels::writer);
-            writer.compile_time_args = {cb_part, cb_out, cb_recv, p.chunks, sem_id};
+            writer.compile_time_args = {cb_part, cb_out, cb_recv, p.chunks, sem_id, scale_sem_id};
             TensorAccessorArgs(*out.buffer()).append_to(writer.compile_time_args);
             writer.config = WriterConfigDescriptor{};
-            for (std::uint32_t t = 0; t < p.row_tiles; ++t) {
-                const CoreCoord noc = device->worker_core_from_logical_core(core_at(t, grid));
+            const auto push_noc_xy = [&](std::uint32_t i) {
+                const CoreCoord noc = device->worker_core_from_logical_core(core_at(i, grid));
                 writer.common_runtime_args.push_back(
                     (static_cast<std::uint32_t>(noc.x) << 16) | static_cast<std::uint32_t>(noc.y));
+            };
+            for (std::uint32_t t = 0; t < p.row_tiles; ++t) {
+                push_noc_xy(t);  // the projection reducers
+            }
+            for (std::uint32_t t = 0; t < p.row_tiles; ++t) {
+                push_noc_xy(detail::hc_mixes_square_reducer(p, t));
             }
 
             KernelDescriptor compute = kernel(hc_mixes_kernels::compute);
@@ -158,12 +169,18 @@ struct HcMixesDeviceOperation {
 
             for (std::uint32_t i = 0; i < p.cores; ++i) {
                 const CoreCoord core = core_at(i, grid);
-                const std::uint32_t reduces = i < p.row_tiles ? 1 : 0;
+                const detail::HcMixesRole r = detail::hc_mixes_role(p, i);
                 reader.emplace_runtime_args(
                     core,
-                    {args.streams.buffer(), args.fn_hi.buffer(), args.fn_lo.buffer(), p.first[i], p.count[i], reduces});
-                writer.emplace_runtime_args(core, {out.buffer(), p.first[i], p.count[i], reduces, i});
-                compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{p.count[i], reduces});
+                    {args.streams.buffer(),
+                     args.fn_hi.buffer(),
+                     args.fn_lo.buffer(),
+                     p.first[i],
+                     p.count[i],
+                     r.waits,
+                     r.role});
+                writer.emplace_runtime_args(core, {out.buffer(), p.first[i], p.count[i], r.role, r.tile, p.row_tiles});
+                compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{p.count[i], r.role});
             }
             desc.kernels.push_back(std::move(reader));
             desc.kernels.push_back(std::move(writer));

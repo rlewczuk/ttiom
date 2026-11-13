@@ -7,8 +7,10 @@
 //   2. Σ x²: x² per element on the SFPU, added in ascending k into one fp32 Dest tile, packed as partial 0;
 //   3. the projection: hi·fn_hi + hi·fn_lo + lo·fn_hi per K tile, ascending k, at HiFi4 into one fp32 Dest tile (x in
 //      in0/srcB, the weight in in1/srcA, as ttnn::matmul), packed as partial 1.
-// On the reducer: the C projection slots, then the C Σ x² slots, added on the SFPU in ascending c; Σ x² row-reduced,
-// then · (1/20480), + eps, rsqrt (hc::rms_scale's ops in its order), and the projection times that column.
+// On the reducers (partition.hpp): the C projection slots and the C Σ x² slots, each added on the SFPU in ascending
+// c; Σ x² row-reduced, then · (1/20480), + eps, rsqrt (hc::rms_scale's ops in its order) into the scale column, and
+// the projection times that column. A split square reducer packs the scale tile (fp32, an identity) for its writer to
+// send; the projection reducer unpacks it from slot C. A flat reducer (role 3) does both in Dest.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -130,29 +132,40 @@ inline void add_slots(uint32_t first, uint32_t dst) {
     }
 }
 
-inline void reduce() {
+// role (partition.hpp): 1 the projection with the scale from slot C, 2 the scale alone (packed from Dest tile 2),
+// 3 both.
+inline void reduce(uint32_t role) {
     CircularBuffer recv(cb_recv);
     CircularBuffer out(cb_out);
-    recv.wait_front(2 * chunks);
+    recv.wait_front(role == 1 ? chunks : 2 * chunks);  // role 1: the scale comes later (reader.cpp)
     out.reserve_back(1);
     reconfig_data_format_srca(cb_recv);
     copy_init(cb_recv);
     pack_reconfig_data_format(cb_out);
     tile_regs_acquire();
-    add_slots(0, 0);       // the projection
-    add_slots(chunks, 2);  // Σ x² per element
-    sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(2);  // row sums in column 0
-    binop_with_scalar_tile_init();
-    mul_unary_tile(2, inv_k_bits);
-    add_unary_tile(2, eps_bits);
-    rsqrt_tile_init();
-    rsqrt_tile(2);
-    sfpu_mul_bcast_col_init();
-    sfpu_mul_bcast_col(0, 2);
+    if (role != 2) {
+        add_slots(0, 0);  // the projection
+    }
+    if (role == 1) {
+        recv.wait_front(2 * chunks);
+        copy_tile(cb_recv, chunks, 2);  // the scale
+    } else {
+        add_slots(chunks, 2);  // Σ x² per element
+        sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
+        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(2);  // row sums in column 0
+        binop_with_scalar_tile_init();
+        mul_unary_tile(2, inv_k_bits);
+        add_unary_tile(2, eps_bits);
+        rsqrt_tile_init();
+        rsqrt_tile(2);
+    }
+    if (role != 2) {
+        sfpu_mul_bcast_col_init();
+        sfpu_mul_bcast_col(0, 2);
+    }
     tile_regs_commit();
     tile_regs_wait();
-    pack_tile(0, cb_out);
+    pack_tile(role == 2 ? 2 : 0, cb_out);
     tile_regs_release();
     out.push_back(1);
     recv.pop_front(2 * chunks);
@@ -160,7 +173,7 @@ inline void reduce() {
 
 void kernel_main() {
     const uint32_t count = get_arg_val<uint32_t>(0);
-    const uint32_t reduces = get_arg_val<uint32_t>(1);
+    const uint32_t role = get_arg_val<uint32_t>(1);
     CircularBuffer xs(cb_x);
     CircularBuffer his(cb_fn_hi);
     CircularBuffer los(cb_fn_lo);
@@ -177,7 +190,7 @@ void kernel_main() {
         his.pop_front(chunk_tiles);
         los.pop_front(chunk_tiles);
     }
-    if (reduces != 0) {
-        reduce();
+    if (role != 0) {
+        reduce(role);
     }
 }

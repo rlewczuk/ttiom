@@ -366,7 +366,16 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 | `composite-r2048` | 5345.0 | |
 | **`op-r2048`** (2,560 units on 110 cores) | **1006.7** | 5.6e-6 |
 
-- The sweep fits ≈ 1.35 µs per K tile of a chunk on a worker plus ≈ 0.6 µs per chunk on the reducer (two fp32 tiles copied and added on the SFPU), so at C = 40 the flat reducer is the largest share, ≈ 24 µs of the 48. A two-level fixed reducer tree would save ≈ 15 µs per call, ≈ 1.2 ms per Decode step (`002-ENGINE/PERF-EXTRAS/HC-MIXES-TREE`). Before the reader pushed x in groups of 4 tiles and read fn after x, the chunk's 128 KB arrived before compute started: 63.0 µs at C = 40.
+2026-11-13, ttiom `567376f` (`002-ENGINE/PERF-EXTRAS/HC-MIXES-TREE`: row tile t's Σ x² slots reduced on core T + t when 2T ≤ the cores, the scale sent to the projection reducer, output bitwise unchanged), `hc_mixes/op-*`, load 2.3 → 2.3, io full avg60 3.8 → 3.6:
+
+| bench | µs | check |
+|---|---|---|
+| **`op-r32`** (C = 40, 40 cores, split) | **39.8** (48.1) | 5.8e-6 |
+| `op-r32-c20` / `-c32` / `-c40` / `-c80` | 53.7 / 41.0 / 39.6 / 43.5 | 8.7e-6 / 6.5e-6 / 5.8e-6 / 3.8e-6 |
+| `op-r2048` (flat: 2T > 110) | 1008.1 (1006.7) | 5.6e-6 |
+
+- The device profiler before this change (2026-11-13, ttiom `55c59a5`, `opbench --reps 1` under `TT_METAL_DEVICE_PROFILER=1`, R = 32, C = 40): every core starts within 0.1 µs, the workers end at 23–27 µs, the last partial lands on the reducer at 27.4 µs and its compute ends at 46.2 µs, ≈ 0.24 µs per fp32 slot copied and added on the SFPU (C = 80: 160 slots from 22.5 to 58.8 µs). Splitting the 80 slots over two cores that add in parallel saves 8.3 µs per call, ≈ 0.66 ms per Decode step (80 calls). The two reducers overlap only because the scale has its own semaphore: with one, the projection reducer's reader handed over no slot before the scale landed, and the call stayed at 48.4 µs. A G-group tree (≈ 8 + 5 serial adds) would change every row's summation order; it was not built.
+- Before the reader pushed x in groups of 4 tiles and read fn after x, the chunk's 128 KB arrived before compute started: 63.0 µs at C = 40.
 - At R = 2,048 each unit reads its fn chunk again: 168 MB of fn reads beside the 168 MB of x, so the call is bound by DRAM. A chunk-major deal that reuses a core's fn chunk would roughly halve it (`002-ENGINE/PERF-EXTRAS/HC-MIXES-FN-REUSE`).
 - Accuracy on golden s2, layer 1, R = 32 (`dense_op_hc_mixes_long`): rel L2 to a host fp64 reference of the exact fp32 formula 7.09e-5 (`hc_attn_fn` on `in`) and 6.77e-5 (`hc_ffn_fn` on `attn.stream`), against the composite's 7.13e-5 and 6.79e-5.
 

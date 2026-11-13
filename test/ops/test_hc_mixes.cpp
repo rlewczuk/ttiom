@@ -42,10 +42,15 @@
 
 using ttiom::ops::detail::hc_mixes_l1_bytes;
 using ttiom::ops::detail::hc_mixes_partition;
+using ttiom::ops::detail::hc_mixes_role;
+using ttiom::ops::detail::hc_mixes_square_reducer;
 using ttiom::ops::detail::HcMixesPartition;
+using ttiom::ops::detail::HcMixesRole;
 using ttiom::ops::detail::kHcMixesKTiles;
 using ttiom::ops::detail::kHcMixesL1Budget;
 using ttiom::ops::detail::kHcMixesMinChunkTiles;
+using ttiom::ops::detail::kHcMixesProjection;
+using ttiom::ops::detail::kHcMixesSquares;
 
 namespace {
 
@@ -116,14 +121,66 @@ TEST_CASE("partition: 40 chunks of 16 K tiles on the p150a's grids") {
     CHECK(big.count.back() == 23);
 }
 
+TEST_CASE("partition: the square reducer is a second core when the grid has room") {
+    CHECK(hc_mixes_partition(32, 11, 10).split);
+    CHECK(hc_mixes_square_reducer(hc_mixes_partition(32, 11, 10), 0) == 1);
+    CHECK(hc_mixes_partition(32 * 55, 11, 10).split);
+    CHECK(!hc_mixes_partition(32 * 56, 11, 10).split);
+    CHECK(!hc_mixes_partition(2048, 11, 10).split);
+    CHECK(hc_mixes_square_reducer(hc_mixes_partition(2048, 11, 10), 5) == 5);
+}
+
 TEST_CASE("partition: reducers are distinct cores, each among the cores used") {
-    // Row tile t's reducer is core t (partition.hpp): t < T <= cores, so T distinct used cores.
+    // Row tile t's projection reducer is core t, its square reducer core T + t when split, else core t
+    // (partition.hpp); each waits for one semaphore increment per partial it receives (the scale has its own).
     for (const auto& [gx, gy] : kGrids) {
         const std::uint32_t grid = gx * gy;
+        for (const std::uint32_t rows : {32U, 64U, 2048U, 32 * grid}) {
+            if (rows / 32 > grid) {
+                continue;
+            }
+            CAPTURE(gx);
+            CAPTURE(gy);
+            CAPTURE(rows);
+            const HcMixesPartition p = hc_mixes_partition(rows, gx, gy);
+            check_deal(p, grid);
+            CHECK(p.split == (2 * p.row_tiles <= p.cores));
+            std::vector<std::uint32_t> projection(p.row_tiles, 0), squares(p.row_tiles, 0);
+            for (std::uint32_t i = 0; i < p.cores; ++i) {
+                CAPTURE(i);
+                const HcMixesRole r = hc_mixes_role(p, i);
+                if (r.role == 0) {
+                    CHECK(r.waits == 0);
+                    continue;
+                }
+                REQUIRE(r.tile < p.row_tiles);
+                if ((r.role & kHcMixesProjection) != 0) {
+                    CHECK(i == r.tile);
+                    ++projection[r.tile];
+                }
+                if ((r.role & kHcMixesSquares) != 0) {
+                    CHECK(hc_mixes_square_reducer(p, r.tile) == i);
+                    ++squares[r.tile];
+                }
+                if (r.role == (kHcMixesProjection | kHcMixesSquares)) {
+                    CHECK(!p.split);
+                    CHECK(r.waits == 2 * p.chunks);
+                } else if (r.role == kHcMixesProjection) {
+                    CHECK(p.split);
+                    CHECK(r.waits == p.chunks);  // the C projections; then the scale, on its own semaphore
+                } else {
+                    CHECK(p.split);
+                    CHECK(r.role == kHcMixesSquares);
+                    CHECK(r.waits == p.chunks);
+                }
+            }
+            CHECK(projection == std::vector<std::uint32_t>(p.row_tiles, 1));
+            CHECK(squares == std::vector<std::uint32_t>(p.row_tiles, 1));
+        }
         const HcMixesPartition p = hc_mixes_partition(32 * grid, gx, gy);  // the largest R
         CHECK(p.row_tiles == grid);
         CHECK(p.cores == grid);
-        check_deal(p, grid);
+        CHECK(!p.split);
     }
 }
 

@@ -66,11 +66,13 @@ HcMixesPartition hc_mixes_partition(
         .chunk_tiles = kHcMixesKTiles / chunks,
         .row_tiles = row_tiles,
         .cores = 0,
+        .split = false,
         .first = {},
         .count = {},
         .l1_bytes = hc_mixes_l1_bytes(chunks)};
     const std::uint32_t units = row_tiles * chunks;
     p.cores = std::min(grid, units);
+    p.split = 2 * row_tiles <= p.cores;
     const std::uint32_t base = units / p.cores;
     const std::uint32_t extra = units % p.cores;
     for (std::uint32_t i = 0; i < p.cores; ++i) {
@@ -78,6 +80,25 @@ HcMixesPartition hc_mixes_partition(
         p.count.push_back(base + (i < extra ? 1 : 0));
     }
     return p;
+}
+
+std::uint32_t hc_mixes_square_reducer(const HcMixesPartition& p, std::uint32_t tile) {
+    return p.split ? p.row_tiles + tile : tile;
+}
+
+HcMixesRole hc_mixes_role(const HcMixesPartition& p, std::uint32_t core) {
+    const std::uint32_t c = p.chunks;
+    if (!p.split) {
+        return core < p.row_tiles ? HcMixesRole{kHcMixesProjection | kHcMixesSquares, core, 2 * c}
+                                  : HcMixesRole{0, 0, 0};
+    }
+    if (core < p.row_tiles) {
+        return {kHcMixesProjection, core, c};
+    }
+    if (core < 2 * p.row_tiles) {
+        return {kHcMixesSquares, core - p.row_tiles, c};
+    }
+    return {0, 0, 0};
 }
 
 }  // namespace ttiom::ops::detail

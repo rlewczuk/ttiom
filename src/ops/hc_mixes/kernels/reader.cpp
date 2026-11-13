@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // ttiom hc_mixes: reader. Per unit u = t·C + c of this core (partition.hpp): the Kc fp32 x tiles of row tile t at K
-// tiles [c·Kc, (c + 1)·Kc) and the same K tiles of fn_hi and fn_lo (one tile per K tile: [20480, 32] kn). On the
-// reducer core of row tile t (core t), after its own units: wait until all C units' partials have landed in the
-// receive slots (one semaphore increment each), set the semaphore back to 0 for the next launch or replay, and hand
-// the 2C slots to compute.
+// tiles [c·Kc, (c + 1)·Kc) and the same K tiles of fn_hi and fn_lo (one tile per K tile: [20480, 32] kn). On a
+// reducer core (partition.hpp), after its own units: wait until every write it receives has landed in the receive
+// slots (one semaphore increment each, `waits` in all), set the semaphore back to 0 for the next launch or replay, and
+// hand the slots to compute. A split projection reducer hands over its C projection slots first, then, once the
+// square reducer's scale has landed (its own semaphore), the other C, so that its adds overlap the square reducer's.
 #include <cstdint>
 
 #include "api/dataflow/circular_buffer.h"
@@ -17,7 +18,8 @@ void kernel_main() {
     const uint32_t fn_lo_addr = get_arg_val<uint32_t>(2);
     const uint32_t first = get_arg_val<uint32_t>(3);
     const uint32_t count = get_arg_val<uint32_t>(4);
-    const uint32_t reduces = get_arg_val<uint32_t>(5);
+    const uint32_t waits = get_arg_val<uint32_t>(5);  // 0: not a reducer
+    const uint32_t role = get_arg_val<uint32_t>(6);   // partition.hpp: 1 projection, 2 Σ x², 3 both
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_fn_hi = get_compile_time_arg_val(1);
     constexpr uint32_t cb_fn_lo = get_compile_time_arg_val(2);
@@ -25,7 +27,8 @@ void kernel_main() {
     constexpr uint32_t chunks = get_compile_time_arg_val(4);
     constexpr uint32_t chunk_tiles = get_compile_time_arg_val(5);
     constexpr uint32_t sem_id = get_compile_time_arg_val(6);
-    constexpr auto x_args = TensorAccessorArgs<7>();
+    constexpr uint32_t scale_sem_id = get_compile_time_arg_val(7);
+    constexpr auto x_args = TensorAccessorArgs<8>();
     constexpr auto fn_hi_args = TensorAccessorArgs<x_args.next_compile_time_args_offset()>();
     constexpr auto fn_lo_args = TensorAccessorArgs<fn_hi_args.next_compile_time_args_offset()>();
     const auto x = TensorAccessor(x_args, x_addr);
@@ -66,12 +69,20 @@ void kernel_main() {
         los.push_back(chunk_tiles);
     }
 
-    if (reduces != 0) {
+    if (waits != 0) {
         CircularBuffer recv(cb_recv);
         recv.reserve_back(2 * chunks);  // the slots the writers fill by NoC; empty, so this does not wait
         auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_id));
-        noc_semaphore_wait(sem, chunks);
+        noc_semaphore_wait(sem, waits);
         noc_semaphore_set(sem, 0);
-        recv.push_back(2 * chunks);
+        if (role == 1) {
+            recv.push_back(chunks);
+            auto* scale = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(scale_sem_id));
+            noc_semaphore_wait(scale, 1);
+            noc_semaphore_set(scale, 0);
+            recv.push_back(chunks);
+        } else {
+            recv.push_back(2 * chunks);
+        }
     }
 }

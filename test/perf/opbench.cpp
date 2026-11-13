@@ -63,7 +63,9 @@
 #include "dense/hc.hpp"
 #include "dense/stages/attention/rope.hpp"
 #include "dense/stages/compute_config.hpp"
+#include "dense/stages/hc_shared.hpp"
 #include "hc_reference.hpp"
+#include "ops/block_norm/block_norm_detail.hpp"
 #include "ops/hc_mixes/hc_mixes_detail.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/ops/hc_post.hpp"
@@ -1100,6 +1102,44 @@ void add_hc_pre(Table& t) {
     t.push_back({"hc_pre/op-l1mix", 20, 0, bench(true)});
 }
 
+// ---- block_norm: ttiom::ops::block_norm against today's composite (dense::block_norm), W = 5120 ------------------
+
+void add_block_norm(Table& t) {
+    // in at `rows` (DRAM, or L1 for op-r32-l1in), the op at `chunks` (0: the default C); differing: vs today.
+    const auto bench = [](std::uint32_t rows, std::uint32_t chunks, bool op, bool l1_in) {
+        return [=](ttnn::MeshDevice& d) {
+            constexpr float kEps = 1e-6f;
+            Tensor in = rnd(d, {rows, kDim}, DataType::FLOAT32);
+            if (l1_in) {
+                in = ttnn::to_memory_config(in, MemoryConfig{TensorMemoryLayout::INTERLEAVED, BufferType::L1});
+            }
+            const Tensor w = rnd(d, {1, kDim}, DataType::BFLOAT16);
+            const Tensor out = zeros(d, {rows, kDim}, DataType::BFLOAT16);
+            const Tensor want = zeros(d, {rows, kDim}, DataType::BFLOAT16);
+            if (!op) {
+                return Case{.run = [=] { ttiom::dense::block_norm(in, w, kEps, want); }};
+            }
+            const auto run = [=] { ttiom::ops::detail::block_norm(in, w, kEps, out, chunks); };
+            const Tensor dram_in = l1_in ? ttnn::to_memory_config(in, MemoryConfig{}) : in;
+            return Case{.run = run, .differing = [=] {
+                            ttiom::dense::block_norm(dram_in, w, kEps, want);
+                            run();
+                            return differing(out, want);
+                        }};
+        };
+    };
+    for (const std::uint32_t rows : {R, kChunk}) {
+        const std::string at = rows == R ? "r32" : "r2048";
+        const int reps = rows == R ? 20 : 4;
+        t.push_back({"block_norm/today-" + at, reps, 0, bench(rows, 0, false, false), rows});
+        t.push_back({"block_norm/op-" + at, reps, 0, bench(rows, 0, true, false), rows});
+    }
+    for (const std::uint32_t chunks : {10U, 16U, 20U, 32U, 40U}) {
+        t.push_back({"block_norm/op-r32-c" + std::to_string(chunks), 20, 0, bench(R, chunks, true, false)});
+    }
+    t.push_back({"block_norm/op-r32-l1in", 20, 0, bench(R, 0, true, true)});
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -1112,6 +1152,7 @@ Table benches() {
     add_hc(t);
     add_hc_post(t);
     add_hc_pre(t);
+    add_block_norm(t);
     add_head_tail(t);
     add_rounding(t);
     add_attn_glue(t);

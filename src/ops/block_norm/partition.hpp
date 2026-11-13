@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace ttiom::ops::detail {
+
+// The default C keeps at least this many W tiles per chunk (C = 32 at W = 5120, 8 at 1280, 2 at 512, else 1). A call
+// takes ~14 us fixed + ~0.8 us per tile of a unit + ~0.27 us per reducer slot: at R = 32, W = 5120 on the p150a
+// C = 10 / 16 / 20 / 32 / 40 took 32.9 / 25.0 / 26.3 / 24.3 / 28.4 us per call (opbench).
+inline constexpr std::uint32_t kBlockNormMinChunkTiles = 5;
+inline constexpr std::size_t kBlockNormL1Budget = std::size_t{1024} * 1024;  // CB bytes per core
+
+// The work of one block_norm call on a core grid. Wt = W / 32; a unit is (row tile t, chunk c): W tiles
+// [c·Kc, (c + 1)·Kc) of row tile t, unit index u = t·C + c. Core i (logical (i / grid_y, i % grid_y), i < cores) runs
+// units [first[i], first[i] + count[i]) in that order; row tile t's reducer is core t.
+//
+// The order (Reproducible Mode): a unit adds x² of its tiles in ascending k in one fp32 Dest tile, row-reduces it and
+// sends the column to slot c of its reducer, which adds slots c = 0, 1, …, C − 1 in that order whatever their arrival
+// order. So every row's statistic depends on (W, C) alone, never on the deal or R, and C on (W, grid) alone.
+struct BlockNormPartition {
+    std::uint32_t width_tiles;  // Wt
+    std::uint32_t chunks;       // C, a divisor of Wt
+    std::uint32_t chunk_tiles;  // Kc = Wt / C
+    std::uint32_t row_tiles;    // T = R / 32
+    std::uint32_t cores;        // min(grid cores, T · C)
+    std::vector<std::uint32_t> first, count;
+    std::size_t l1_bytes;  // CB bytes per core, block_norm_l1_bytes(Wt, C)
+};
+
+// x tiles per read barrier, weight tiles per group and out tiles per write group: a divisor of Kc up to 4.
+std::uint32_t block_norm_group(std::uint32_t chunk_tiles);
+
+// CB bytes per core at Wt W tiles and C chunks: a unit's Kc x tiles, the weight's raw and widened tiles and the out
+// tiles by group, the partials, C receive slots, the scale, and C scale slots (the most units a core gets: T <= cores).
+std::size_t block_norm_l1_bytes(std::uint32_t width_tiles, std::uint32_t chunks);
+
+// chunks = 0: the default C, the largest divisor of Wt with C <= grid cores, Kc >= kBlockNormMinChunkTiles and the CBs
+// within kBlockNormL1Budget, else 1. Throws std::invalid_argument when rows or width is not a positive multiple of 32,
+// R / 32 > grid cores, an override does not divide Wt or exceeds the grid's cores, or the CBs exceed the budget.
+BlockNormPartition block_norm_partition(
+    std::uint32_t rows, std::uint32_t width, std::uint32_t grid_x, std::uint32_t grid_y, std::uint32_t chunks = 0);
+
+}  // namespace ttiom::ops::detail

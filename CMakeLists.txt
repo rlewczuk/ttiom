@@ -149,6 +149,7 @@ add_subdirectory(src/ops/hc_post)
 add_subdirectory(src/ops/hc_mixes)
 add_subdirectory(src/ops/hc_pre)
 add_subdirectory(src/ops/index_candidates)
+add_subdirectory(src/ops/block_norm)
 
 add_executable(ttiom
         app/main.cpp

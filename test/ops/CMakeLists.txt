@@ -146,3 +146,27 @@ target_link_libraries(test_ops_index_candidates
 # The mock: case (a compile check without the device) is left out.
 ttiom_add_test(NAME dense_op_index_candidates_device COMMAND test_ops_index_candidates --test-case-exclude=mock*
                LABEL device TIMEOUT 450)
+
+add_executable(test_ops_block_norm
+        test_block_norm.cpp
+)
+
+target_include_directories(test_ops_block_norm
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_ops_block_norm
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+# The W partition and the reducer order on several grids, host only.
+ttiom_add_test(NAME dense_op_block_norm_host COMMAND test_ops_block_norm --test-case=partition* LABEL host)
+# The device cases, opt-in (002-ENGINE/PERF/DECODE-OPS spec § Rules: no Quickcheck device time): golden s2 and the
+# Device Pack's layer 1 attn_norm.weight (TTIOM_MODEL_DIR), a 42 MB R = 2,048 upload. The mock: case is left out.
+# 3.7 s with the kernels compiled (load 1.9, io 0.5); writes 0.4 MiB, tt-metal's logs 0.3 MiB and its kernel cache
+# (21 MiB on a cold compile).
+#   scripts/device-run --device --ram --timeout 450 -- ctest --test-dir build -R '^dense_op_block_norm_long$'
+ttiom_add_test(NAME dense_op_block_norm_long COMMAND test_ops_block_norm --test-case-exclude=partition*,mock*
+               LABEL long TIMEOUT 180 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)

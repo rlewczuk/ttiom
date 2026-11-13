@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// ttiom::ops::block_norm. The `partition: …` cases are host only (dense_op_block_norm_host): the W partition and the
+// reducer order of block_norm_partition on several grids. The `device: …` cases (dense_op_block_norm_long) run the op
+// against a host fp64 evaluation of the formula with bf16 rounding to nearest even, and against the composite it
+// replaces (dense::block_norm), on golden s2 rows of layer 1 and the Device Pack's layers.1.attn_norm.weight.
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/program_cache.hpp>
+#include <ttnn/device.hpp>
+#include <ttnn/operations/copy/typecast/typecast.hpp>
+#include <ttnn/operations/core/core.hpp>
+#include <ttnn/operations/trace.hpp>
+#include <ttnn/tensor/tensor.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
+
+#include "dense/model_args.hpp"
+#include "dense/stages/hc_shared.hpp"
+#include "dense/weights.hpp"
+#include "device_fixture.hpp"
+#include "golden.hpp"
+#include "ops/block_norm/partition.hpp"
+#include "test_paths.hpp"
+#include "ttiom/loader/device_pack.hpp"
+#include "ttiom/ops/block_norm.hpp"
+
+using ttiom::ops::detail::block_norm_l1_bytes;
+using ttiom::ops::detail::block_norm_partition;
+using ttiom::ops::detail::BlockNormPartition;
+using ttiom::ops::detail::kBlockNormL1Budget;
+using ttiom::ops::detail::kBlockNormMinChunkTiles;
+
+namespace {
+
+constexpr std::pair<std::uint32_t, std::uint32_t> kGrids[] = {{11, 10}, {13, 10}, {8, 8}, {7, 9}, {1, 1}};
+constexpr std::uint32_t kWidths[] = {128, 512, 1280, 5120};
+
+// Every unit (t, c) is run once, each core's units are contiguous, the cores' loads differ by at most one, and no core
+// gets more units than it has scale slots (C).
+void check_deal(const BlockNormPartition& p, std::uint32_t grid) {
+    REQUIRE(p.first.size() == p.cores);
+    REQUIRE(p.count.size() == p.cores);
+    CHECK(p.cores == std::min(grid, p.row_tiles * p.chunks));
+    CHECK(p.row_tiles <= p.cores);  // reducer t is core t: T distinct cores among those used
+    std::uint32_t next = 0;
+    std::uint32_t lo = p.count.front(), hi = p.count.front();
+    for (std::uint32_t i = 0; i < p.cores; ++i) {
+        CHECK(p.first[i] == next);
+        next += p.count[i];
+        lo = std::min(lo, p.count[i]);
+        hi = std::max(hi, p.count[i]);
+    }
+    CHECK(next == p.row_tiles * p.chunks);
+    CHECK(hi - lo <= 1);
+    CHECK(lo >= 1);
+    CHECK(hi <= p.chunks);
+}
+
+}  // namespace
+
+TEST_CASE("partition: every unit once, C fixed by (W, grid), L1 within budget") {
+    for (const auto& [gx, gy] : kGrids) {
+        for (const std::uint32_t width : kWidths) {
+            CAPTURE(gx);
+            CAPTURE(gy);
+            CAPTURE(width);
+            const std::uint32_t grid = gx * gy;
+            const std::uint32_t wt = width / 32;
+            const BlockNormPartition p32 = block_norm_partition(32, width, gx, gy);
+            CHECK(p32.width_tiles == wt);
+            CHECK(wt % p32.chunks == 0);
+            CHECK(p32.chunk_tiles * p32.chunks == wt);
+            CHECK(p32.chunks <= grid);
+            CHECK((p32.chunks == 1 || p32.chunk_tiles >= kBlockNormMinChunkTiles));
+            CHECK(p32.l1_bytes == block_norm_l1_bytes(wt, p32.chunks));
+            CHECK(p32.l1_bytes <= kBlockNormL1Budget);
+            // The largest such divisor: every larger divisor of Wt breaks a rule.
+            for (std::uint32_t c = p32.chunks + 1; c <= wt; ++c) {
+                if (wt % c == 0) {
+                    CHECK(
+                        (c > grid || wt / c < kBlockNormMinChunkTiles ||
+                         block_norm_l1_bytes(wt, c) > kBlockNormL1Budget));
+                }
+            }
+            for (const std::uint32_t rows : {32U, 64U, 2048U, 32 * grid}) {
+                if (rows / 32 > grid) {
+                    continue;
+                }
+                CAPTURE(rows);
+                const BlockNormPartition p = block_norm_partition(rows, width, gx, gy);
+                CHECK(p.chunks == p32.chunks);  // the same chunk boundaries and fold order at every R
+                CHECK(p.row_tiles == rows / 32);
+                CHECK(p.l1_bytes == p32.l1_bytes);
+                check_deal(p, grid);
+            }
+        }
+    }
+}
+
+TEST_CASE("partition: the defaults on the p150a's grid") {
+    CHECK(block_norm_partition(32, 5120, 11, 10).chunks == 32);
+    CHECK(block_norm_partition(32, 1280, 11, 10).chunks == 8);
+    CHECK(block_norm_partition(32, 512, 11, 10).chunks == 2);
+    CHECK(block_norm_partition(32, 128, 11, 10).chunks == 1);
+    const BlockNormPartition p = block_norm_partition(32, 5120, 11, 10);
+    CHECK(p.chunk_tiles == 5);
+    CHECK(p.cores == 32);
+    CHECK(p.count == std::vector<std::uint32_t>(32, 1));
+    const BlockNormPartition big = block_norm_partition(2048, 5120, 11, 10);
+    CHECK(big.cores == 110);
+    CHECK(big.count.front() == 19);  // 2,048 units: 68 cores of 19, 42 of 18
+    CHECK(big.count.back() == 18);
+}
+
+TEST_CASE("partition: overrides that divide Wt and fit the grid") {
+    for (const std::uint32_t c : {10U, 16U, 20U, 32U, 40U}) {
+        CAPTURE(c);
+        const BlockNormPartition p = block_norm_partition(32, 5120, 11, 10, c);
+        CHECK(p.chunks == c);
+        CHECK(p.chunk_tiles == 160 / c);
+        check_deal(p, 110);
+        check_deal(block_norm_partition(2048, 5120, 11, 10, c), 110);
+    }
+}
+
+TEST_CASE("partition: invalid inputs throw") {
+    CHECK_THROWS_AS(block_norm_partition(0, 5120, 11, 10), std::invalid_argument);
+    CHECK_THROWS_AS(block_norm_partition(48, 5120, 11, 10), std::invalid_argument);
+    CHECK_THROWS_AS(block_norm_partition(32, 0, 11, 10), std::invalid_argument);
+    CHECK_THROWS_AS(block_norm_partition(32, 5100, 11, 10), std::invalid_argument);
+    CHECK_THROWS_AS(block_norm_partition(32 * 111, 5120, 11, 10), std::invalid_argument);  // R / 32 > cores
+    CHECK_NOTHROW(block_norm_partition(32 * 110, 5120, 11, 10));
+    CHECK_THROWS_AS(block_norm_partition(32, 5120, 11, 10, 30), std::invalid_argument);    // does not divide 160
+    CHECK_THROWS_AS(block_norm_partition(32, 5120, 11, 10, 160), std::invalid_argument);   // over the grid's cores
+    CHECK_THROWS_AS(block_norm_partition(32, 20480, 13, 10, 128), std::invalid_argument);  // 2 × 128 slots of L1
+    CHECK_THROWS_AS(block_norm_partition(32, 10240, 1, 1), std::invalid_argument);  // C = 1: Kc = 320 tiles of L1
+}
+
+// ---- device -------------------------------------------------------------------------------------------------------
+
+namespace {
+
+using tt::tt_metal::BufferType;
+using tt::tt_metal::MemoryConfig;
+using tt::tt_metal::TensorMemoryLayout;
+using tt::tt_metal::TensorSpec;
+using ttiom::test::dense::device;
+using ttnn::DataType;
+using Floats = std::vector<float>;
+
+constexpr std::uint32_t kW = 5120;
+
+const MemoryConfig dram{};
+const MemoryConfig l1{TensorMemoryLayout::INTERLEAVED, BufferType::L1};
+
+TensorSpec spec(
+    std::uint32_t rows,
+    std::uint32_t width,
+    DataType dtype = DataType::FLOAT32,
+    const MemoryConfig& memory = dram,
+    ttnn::Layout layout = ttnn::Layout::TILE) {
+    return TensorSpec(
+        ttnn::Shape({1, 1, rows, width}), tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(layout), memory));
+}
+
+ttnn::Tensor fp32(const Floats& v, std::uint32_t rows, std::uint32_t width, const MemoryConfig& memory = dram) {
+    return ttnn::Tensor::from_vector(v, spec(rows, width, DataType::FLOAT32, memory), &device());
+}
+
+float bf16_rne(float f) {
+    std::uint32_t b = std::bit_cast<std::uint32_t>(f);
+    b += 0x7FFFU + ((b >> 16) & 1U);
+    return std::bit_cast<float>(b & 0xFFFF0000U);
+}
+
+// A norm weight: bf16 [1, W] on the device and its values on the host.
+struct Weight {
+    ttnn::Tensor t;
+    Floats v;
+};
+
+const ttiom::DevicePack& pack() {
+    static const ttiom::DevicePack p =
+        ttiom::DevicePack::open(ttiom::test::require_path("TTIOM_MODEL_DIR") / "device-pack.gguf");
+    return p;
+}
+
+// The Device Pack's layers.1.attn_norm.weight, uploaded as Weights does.
+Weight pack_weight(const MemoryConfig& memory = dram) {
+    const ttiom::PackTensor* p = pack().find("layers.1.attn_norm.weight");
+    REQUIRE(p != nullptr);
+    ttnn::Tensor t = ttiom::dense::upload_pack_tensor(device(), pack(), *p);
+    REQUIRE(t.dtype() == DataType::BFLOAT16);
+    REQUIRE(t.logical_shape() == ttnn::Shape({1, kW}));
+    Floats v = t.to_vector<float>();
+    if (memory.buffer_type() != BufferType::DRAM) {
+        t = ttnn::to_memory_config(t, memory);
+    }
+    return {std::move(t), std::move(v)};
+}
+
+// splitmix64
+struct Random {
+    std::uint64_t state;
+    std::uint64_t next() {
+        std::uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    float uniform(float lo, float hi) {
+        return lo + (hi - lo) * static_cast<float>(static_cast<double>(next() >> 11) * 0x1p-53);
+    }
+};
+
+Floats random_values(std::size_t n, float lo, float hi, std::uint64_t seed) {
+    Random rng{seed};
+    Floats v(n);
+    for (float& x : v) {
+        x = rng.uniform(lo, hi);
+    }
+    return v;
+}
+
+// A random bf16 weight of width W (values near the Pack's, in [0.5, 1.5]).
+Weight random_weight(std::uint32_t width, std::uint64_t seed) {
+    Floats v = random_values(width, 0.5f, 1.5f, seed);
+    std::transform(v.begin(), v.end(), v.begin(), bf16_rne);
+    const ttnn::Tensor f = ttnn::Tensor::from_vector(
+        v,
+        TensorSpec(
+            ttnn::Shape({1, width}),
+            tt::tt_metal::TensorLayout(DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), dram)),
+        &device());
+    return {ttnn::typecast(f, DataType::BFLOAT16), std::move(v)};  // exact: bf16 values
+}
+
+// Golden s2 rows 0-31 of layer 1's `in` (stream 0's first W columns), every other value × √2 to fill all 24
+// significand bits (as hc_checks.cpp's check_rms_scale).
+Floats golden_rows(std::uint32_t width = kW) {
+    static const ttiom::test::dense::Golden g = ttiom::test::dense::Golden::open("s2");
+    const Floats src = g.rows(1, "in", 0, 32).data;
+    const std::size_t src_width = src.size() / 32;
+    REQUIRE(width <= src_width);
+    Floats v(std::size_t{32} * width);
+    for (std::size_t r = 0; r < 32; ++r) {
+        for (std::size_t c = 0; c < width; ++c) {
+            const float x = src[(r * src_width) + c];
+            v[(r * width) + c] = c % 2 == 0 ? x * 1.4142135f : x;
+        }
+    }
+    return v;
+}
+
+float norm_eps() {
+    static const float eps = static_cast<float>(
+        ttiom::dense::ModelArgs::parse(pack().metadata().get<std::string>("ttiom-pack.config.inference")).norm_eps);
+    return eps;
+}
+
+// The formula in fp64 on fp32 x and the weight: [rows × W], before the bf16 rounding.
+std::vector<double> reference(const Floats& x, const Floats& w, float eps) {
+    const std::size_t width = w.size();
+    const std::size_t rows = x.size() / width;
+    std::vector<double> out(x.size());
+    for (std::size_t r = 0; r < rows; ++r) {
+        double ss = 0;
+        for (std::size_t c = 0; c < width; ++c) {
+            ss += double{x[(r * width) + c]} * x[(r * width) + c];
+        }
+        const double s = 1.0 / std::sqrt((ss / static_cast<double>(width)) + eps);
+        for (std::size_t c = 0; c < width; ++c) {
+            out[(r * width) + c] = double{x[(r * width) + c]} * s * w[c];
+        }
+    }
+    return out;
+}
+
+// x with the low 13 significand bits cleared: what a TF32 path would read.
+Floats tf32(Floats x) {
+    for (float& v : x) {
+        v = std::bit_cast<float>(std::bit_cast<std::uint32_t>(v) & 0xFFFFE000U);
+    }
+    return x;
+}
+
+struct Matches {
+    std::size_t mismatches = 0;  // values the rule rejects
+    std::size_t boundary = 0;    // values that differ from bf16_rne(v) but lie at a rounding boundary
+    std::size_t worst = 0;       // the first mismatch's index
+};
+
+// got == bf16_rne(v), or v lies within 2^-16 relative of the midpoint of its two bf16 neighbours and got is one of them
+// (fp32 order and rsqrt noise, far below bf16's half ulp of 2^-9).
+Matches matches(const Floats& got, const std::vector<double>& want) {
+    REQUIRE(got.size() == want.size());
+    Matches m;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double v = want[i];
+        const float f = static_cast<float>(v);
+        if (got[i] == bf16_rne(f)) {
+            continue;
+        }
+        const std::uint32_t b = std::bit_cast<std::uint32_t>(f) & 0xFFFF0000U;
+        const float a = std::bit_cast<float>(b), c = std::bit_cast<float>(b + 0x10000U);
+        const double mid = (double{a} + double{c}) / 2;
+        if (std::abs(v - mid) <= 0x1p-16 * std::abs(v) && (got[i] == a || got[i] == c)) {
+            ++m.boundary;
+        } else {
+            m.worst = m.mismatches == 0 ? i : m.worst;
+            ++m.mismatches;
+        }
+    }
+    return m;
+}
+
+// On a miss: the first mismatch, and per row the spread of got / want, so that a wrong scale (a constant ratio per
+// row) tells itself from a wrong weight (per column).
+void diagnose(const std::string& what, const Floats& got, const std::vector<double>& want, std::size_t width) {
+    const Matches m = matches(got, want);
+    MESSAGE(
+        what,
+        ": first mismatch at row ",
+        m.worst / width,
+        " column ",
+        m.worst % width,
+        ": ",
+        got[m.worst],
+        " vs ",
+        want[m.worst]);
+    for (std::size_t r = 0; r < got.size() / width; r += 8) {
+        double lo = INFINITY, hi = -INFINITY;
+        for (std::size_t c = 0; c < width; ++c) {
+            if (want[(r * width) + c] != 0) {
+                const double q = got[(r * width) + c] / want[(r * width) + c];
+                lo = std::min(lo, q);
+                hi = std::max(hi, q);
+            }
+        }
+        MESSAGE(what, ": row ", r, " got / want in [", lo, ", ", hi, "]");
+    }
+}
+
+Matches check_accuracy(const std::string& what, const Floats& got, const std::vector<double>& want, std::size_t width) {
+    const Matches m = matches(got, want);
+    MESSAGE(what, ": ", m.mismatches, " mismatches, ", m.boundary, " boundary values of ", got.size());
+    CHECK_MESSAGE(m.mismatches == 0, what, ": ", m.mismatches, " values off the fp64 reference");
+    if (m.mismatches != 0) {
+        diagnose(what, got, want, width);
+    }
+    return m;
+}
+
+bool bitwise_equal(const Floats& a, const Floats& b) {
+    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0;
+}
+
+// One call site: in and out on the device.
+struct Site {
+    std::uint32_t rows, width;
+    ttnn::Tensor in, out;
+
+    Site(const Floats& x, std::uint32_t w = kW, const MemoryConfig& memory = dram) :
+        rows(static_cast<std::uint32_t>(x.size() / w)),
+        width(w),
+        in(fp32(x, rows, w, memory)),
+        out(ttnn::create_device_tensor(spec(rows, w, DataType::BFLOAT16, memory), &device())) {}
+
+    Floats call(const Weight& w, float eps) const {
+        ttiom::ops::block_norm(in, w.t, eps, out);
+        return out.to_vector<float>();
+    }
+};
+
+void write_in(Site& s, const Floats& x) {
+    ttnn::copy_to_device(ttnn::Tensor::from_vector(x, spec(s.rows, s.width)), s.in, ttnn::QueueId(0));
+}
+
+Floats repeat_rows(const Floats& x, std::size_t times) {
+    Floats out;
+    out.reserve(x.size() * times);
+    for (std::size_t i = 0; i < times; ++i) {
+        out.insert(out.end(), x.begin(), x.end());
+    }
+    return out;
+}
+
+}  // namespace
+
+// The cheapest smoke test first.
+TEST_CASE("device: random R = 32 against fp64") {
+    const Floats x = random_values(std::size_t{32} * kW, -3.0f, 3.0f, 1);
+    const Weight w = random_weight(kW, 2);
+    check_accuracy("random", Site(x).call(w, 1e-6F), reference(x, w.v, 1e-6F), kW);
+}
+
+TEST_CASE("device: golden s2 at R = 32 against fp64, the composite and a TF32 x") {
+    const float eps = norm_eps();
+    const Floats x = golden_rows();
+    const Weight w = pack_weight();
+    const Site site(x);
+    const Floats got = site.call(w, eps);
+    const Matches exact = check_accuracy("golden", got, reference(x, w.v, eps), kW);
+
+    // The composite on the same tensors: equal, or one bf16 ulp apart.
+    const ttnn::Tensor today = ttnn::create_device_tensor(spec(32, kW, DataType::BFLOAT16), &device());
+    ttiom::dense::block_norm(site.in, w.t, eps, today);
+    const Floats want = today.to_vector<float>();
+    REQUIRE(want.size() == got.size());
+    std::size_t differ = 0, far = 0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const auto a = static_cast<std::int64_t>(std::bit_cast<std::uint32_t>(got[i]));
+        const auto b = static_cast<std::int64_t>(std::bit_cast<std::uint32_t>(want[i]));
+        differ += static_cast<std::size_t>(a != b);
+        far += static_cast<std::size_t>(std::abs(a - b) > 0x10000);  // more than one bf16 ulp (same sign)
+    }
+    MESSAGE("golden: ", differ, " values differ from dense::block_norm, ", far, " by more than one bf16 ulp");
+    CHECK(far == 0);
+
+    // Not TF32: the op's output against a reference on x read at TF32 fails clearly more often.
+    const Matches lost = matches(got, reference(tf32(x), w.v, eps));
+    MESSAGE("golden: against a TF32 x, ", lost.mismatches, " mismatches (exact: ", exact.boundary, " boundary values)");
+    CHECK(lost.mismatches >= got.size() / 100);
+    CHECK(lost.mismatches >= 10 * exact.boundary);
+}
+
+TEST_CASE("device: R = 2048, L1 tensors and W = 512, 1280") {
+    const float eps = norm_eps();
+    const Floats x = golden_rows();
+    const Weight w = pack_weight();
+    const Floats once = Site(x).call(w, eps);
+    const Floats many = Site(repeat_rows(x, 64)).call(w, eps);
+    REQUIRE(many.size() == once.size() * 64);
+    std::size_t differ = 0;
+    for (std::size_t i = 0; i < 64; ++i) {
+        differ += static_cast<std::size_t>(
+            std::memcmp(&many[i * once.size()], once.data(), once.size() * sizeof(float)) != 0);
+    }
+    CHECK_MESSAGE(differ == 0, differ, " of the 64 repeats differ from R = 32");
+    CHECK(bitwise_equal(Site(x, kW, l1).call(pack_weight(l1), eps), once));
+
+    for (const std::uint32_t width : {512U, 1280U}) {
+        CAPTURE(width);
+        const Floats xw = golden_rows(width);
+        const Weight ww = random_weight(width, width);
+        check_accuracy("W = " + std::to_string(width), Site(xw, width).call(ww, eps), reference(xw, ww.v, eps), width);
+    }
+}
+
+TEST_CASE("device: repeated calls, a program-cache hit and a trace replay are bitwise equal") {
+    const float eps = norm_eps();
+    const Floats xa = golden_rows(), xb = random_values(std::size_t{32} * kW, -2.0f, 2.0f, 7);
+    const Weight wa = pack_weight(), wb = random_weight(kW, 8);
+    Site a(xa), b(xb);
+    const Floats first = a.call(wa, eps);
+    CHECK(bitwise_equal(a.call(wa, eps), first));
+    const std::size_t entries = device().get_program_cache().num_entries();
+    const Floats other = b.call(wb, eps);  // other buffers, the same program
+    CHECK(device().get_program_cache().num_entries() == entries);
+    CHECK(bitwise_equal(Site(xa).call(wa, eps), first));
+
+    // Two sites in one trace, replayed after each site's input is swapped for the other's.
+    ttnn::MeshDevice* mesh = &device();
+    const auto trace = ttnn::operations::trace::begin_trace_capture(mesh, ttnn::QueueId(0));
+    ttiom::ops::block_norm(a.in, wa.t, eps, a.out);
+    ttiom::ops::block_norm(b.in, wb.t, eps, b.out);
+    ttnn::operations::trace::end_trace_capture(mesh, trace, ttnn::QueueId(0));
+    write_in(a, xb);
+    write_in(b, xa);
+    ttnn::operations::trace::execute_trace(mesh, trace, ttnn::QueueId(0), true);
+    const Floats ra = a.out.to_vector<float>(), rb = b.out.to_vector<float>();
+    ttnn::operations::trace::release_trace(mesh, trace);
+    CHECK(bitwise_equal(ra, Site(xb).call(wa, eps)));
+    CHECK(bitwise_equal(rb, Site(xa).call(wb, eps)));
+    CHECK(!bitwise_equal(rb, other));  // the replay read the new input
+}
+
+TEST_CASE("device: calls allocate no device memory") {
+    const Weight w = random_weight(kW, 3);
+    const Site site(random_values(std::size_t{2048} * kW, -1.0f, 1.0f, 4));
+    ttiom::ops::block_norm(site.in, w.t, 1e-6F, site.out);  // compiled
+    tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
+    const auto& allocator = device().allocator();
+    const std::size_t dram_bytes = allocator->get_statistics(BufferType::DRAM).total_allocated_bytes;
+    const std::size_t l1_bytes = allocator->get_statistics(BufferType::L1).total_allocated_bytes;
+    for (int i = 0; i < 3; ++i) {
+        ttiom::ops::block_norm(site.in, w.t, 1e-6F, site.out);
+    }
+    tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
+    CHECK(allocator->get_statistics(BufferType::DRAM).total_allocated_bytes == dram_bytes);
+    CHECK(allocator->get_statistics(BufferType::L1).total_allocated_bytes == l1_bytes);
+}
+
+TEST_CASE("device: invalid calls throw std::invalid_argument naming the tensor") {
+    using Catch = doctest::Contains;
+    const Weight w = random_weight(kW, 5);
+    const Site site(random_values(std::size_t{32} * kW, -1.0f, 1.0f, 6));
+    CHECK_NOTHROW(ttiom::ops::block_norm(site.in, w.t, 1e-6F, site.out));
+    const auto tensor =
+        [](std::uint32_t rows, std::uint32_t width, DataType dtype, ttnn::Layout layout = ttnn::Layout::TILE) {
+            return ttnn::create_device_tensor(spec(rows, width, dtype, dram, layout), &device());
+        };
+    const auto weight = [](std::uint32_t width, DataType dtype) {
+        return ttnn::create_device_tensor(
+            TensorSpec(
+                ttnn::Shape({1, width}),
+                tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), dram)),
+            &device());
+    };
+    const auto throws = [](const ttnn::Tensor& in, const ttnn::Tensor& wt, const ttnn::Tensor& out, const char* name) {
+        CAPTURE(name);
+        CHECK_THROWS_WITH_AS(ttiom::ops::block_norm(in, wt, 1e-6F, out), Catch(name), std::invalid_argument);
+    };
+    throws(
+        tensor(32, 5100, DataType::FLOAT32),
+        weight(5100, DataType::BFLOAT16),
+        tensor(32, 5100, DataType::BFLOAT16),
+        "in");                                                                                 // W % 32
+    throws(tensor(48, kW, DataType::FLOAT32), w.t, tensor(48, kW, DataType::BFLOAT16), "in");  // R % 32
+    throws(tensor(32, kW, DataType::BFLOAT16), w.t, site.out, "in");                           // bf16 in
+    throws(site.in, weight(kW, DataType::FLOAT32), site.out, "weight");                        // fp32 weight
+    throws(site.in, w.t, tensor(32, kW, DataType::FLOAT32), "out");                            // fp32 out
+    throws(tensor(32, kW, DataType::FLOAT32, ttnn::Layout::ROW_MAJOR), w.t, site.out, "in");   // ROW_MAJOR
+    throws(site.in, w.t, site.in, "out");                                                      // out aliases in
+    throws(site.in, weight(1280, DataType::BFLOAT16), site.out, "weight");                     // another width
+}
+
+// Under TT_METAL_MOCK_CLUSTER_DESC_PATH (no device): the program is built and its kernels JIT-compiled. Not registered;
+// a kernel edit's compile check.
+TEST_CASE("mock: the kernels compile") {
+    auto& d = device();
+    for (const std::uint32_t width : {kW, 512U}) {
+        for (const std::uint32_t rows : {32U, 2048U}) {
+            const ttnn::Tensor in = ttnn::create_device_tensor(spec(rows, width), &d);
+            const ttnn::Tensor out = ttnn::create_device_tensor(spec(rows, width, DataType::BFLOAT16), &d);
+            const ttnn::Tensor w = ttnn::create_device_tensor(
+                TensorSpec(
+                    ttnn::Shape({1, width}),
+                    tt::tt_metal::TensorLayout(DataType::BFLOAT16, tt::tt_metal::PageConfig(ttnn::Layout::TILE), dram)),
+                &d);
+            ttiom::ops::block_norm(in, w, 1e-6F, out);
+        }
+    }
+}

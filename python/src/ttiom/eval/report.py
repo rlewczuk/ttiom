@@ -59,6 +59,7 @@ def write_report(session: Session, configs: list[dict], headline: dict, table: l
         "manifest": manifest(session.model_dir),
         "host": host_facts(session.memlock_ok()),
         "overrides": session.overrides,
+        "out": str(session.out),
         "configs": configs,
     }
     write_text(session.out / "summary.json", json.dumps(summary, indent=1) + "\n")

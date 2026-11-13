@@ -5,6 +5,7 @@ import argparse
 import contextlib
 import dataclasses
 import datetime
+import itertools
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
@@ -32,6 +33,20 @@ def memlock_ok(events: Iterable[dict]) -> bool:
     """False when an event is the warning memory_lock_failed. The lock thread runs in the background, so this is
     judged on all of a run's events once it has ended."""
     return not any(e.get("type") == "warning" and e.get("code") == "memory_lock_failed" for e in events)
+
+
+def claim_dir(base: Path, name: str) -> Path:
+    """A new directory base/name, or base/name-2, -3, ... when that name is taken. mkdir without exist_ok is atomic,
+    so two processes never claim the same name."""
+    base.mkdir(parents=True, exist_ok=True)
+    for n in itertools.count(1):
+        path = base / (name if n == 1 else f"{name}-{n}")
+        try:
+            path.mkdir()
+            return path
+        except FileExistsError:
+            continue
+    raise AssertionError("unreachable")
 
 
 @dataclasses.dataclass
@@ -65,7 +80,8 @@ class Session:
         self.started = datetime.datetime.now().astimezone().replace(microsecond=0)
         self.fake = args.fake
         self.model_dir = None if args.fake else Path(args.model_dir or paths.model_dir()).resolve()
-        self.out = args.out or paths.data_dir() / "eval" / f"{self.started:%Y%m%d-%H%M%S}-{kind}"
+        # An explicit --out is used as is (an existing DIR is reused); the default is claimed, unique per invocation.
+        self.out = args.out or claim_dir(paths.data_dir() / "eval", f"{self.started:%Y%m%d-%H%M%S}-{kind}")
         self.overrides = list(args.set)
         self.timeout_s = args.timeout
         self.records: list[Record] = []

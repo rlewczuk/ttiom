@@ -38,7 +38,13 @@ def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int) -> No
     """The options of every subcommand (Epic spec § ttiom-eval)."""
     parser.add_argument("--model-dir", metavar="DIR", type=Path, help="default: $TTIOM_MODEL_DIR")
     parser.add_argument("--engine", metavar="FILE", type=Path, help="default: build/ttiom")
-    parser.add_argument("--out", metavar="DIR", type=Path, help=f"default: $TTIOM_DATA_DIR/eval/<started>-{kind}")
+    parser.add_argument(
+        "--out",
+        metavar="DIR",
+        type=Path,
+        help=f"default: $TTIOM_DATA_DIR/eval/<started>-{kind}, with -2, -3, ... appended when "
+        "that name is taken; an existing DIR is reused",
+    )
     parser.add_argument("--config", metavar="FILE", type=Path, help="the engine's --config")
     parser.add_argument(
         "--set",

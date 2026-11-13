@@ -24,7 +24,7 @@ CONFIGS = ("default", "cpu-repro")
 SETS = ["fake.salt=7", "placement.profile.shipped_only=false"]
 COMMON = (
     "kind started finished engine_cmd ttiom_commit ttiom_dirty tt_metal_commit model_dir manifest host overrides "
-    "configs"
+    "out configs"
 ).split()
 
 

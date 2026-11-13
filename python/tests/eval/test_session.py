@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Session.engine's deadline and failure paths, with stub engines (QUALITY review R1-1, R1-2)."""
 
+import datetime
 import time
+import types
 
-from ttiom.eval import cli
-from ttiom.eval.runs import LOCK_WAIT_S, Session
+from ttiom.eval import cli, runs
+from ttiom.eval.runs import LOCK_WAIT_S, Session, claim_dir
 
 from .conftest import EXIT_1, SILENT, write_stub
 
@@ -36,4 +38,41 @@ def test_the_run_deadline_ends_a_silent_engine(tmp_path, monkeypatch, capsys):
     assert _speed(tmp_path, monkeypatch, stub, "--timeout", "1") == 1
     assert time.monotonic() - t0 < 3
     assert not (tmp_path / "out" / "summary.json").exists()
+    assert not (tmp_path / "data").exists()
+
+
+def test_same_second_sessions_get_distinct_dirs(tmp_path, monkeypatch):
+    """Two invocations started in one second each claim their own directory; the first keeps today's name."""
+    monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path))
+    at = datetime.datetime(2026, 11, 13, 8, 37, 13, 500).astimezone()  # local, as Session names it
+
+    class Fixed(datetime.datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at
+
+    monkeypatch.setattr(runs, "datetime", types.SimpleNamespace(datetime=Fixed))
+    outs = [Session("speed", cli.parser().parse_args(["speed", "--fake"])).out for _ in range(3)]
+    base = tmp_path / "eval" / "20261113-083713-speed"
+    assert outs == [base, base.with_name(base.name + "-2"), base.with_name(base.name + "-3")]
+    for i, out in enumerate(outs):
+        assert out.is_dir()
+        (out / "marker").write_text(str(i))
+    assert [(out / "marker").read_text() for out in outs] == ["0", "1", "2"]
+
+
+def test_claim_dir_skips_taken_names(tmp_path):
+    assert claim_dir(tmp_path / "empty", "x") == tmp_path / "empty" / "x"
+    assert (tmp_path / "empty" / "x").is_dir()
+    (tmp_path / "x").mkdir()
+    (tmp_path / "x-2").write_text("a file takes the name too")
+    assert claim_dir(tmp_path, "x") == tmp_path / "x-3"
+    assert (tmp_path / "x-3").is_dir() and (tmp_path / "x-2").is_file()
+
+
+def test_explicit_out_is_not_claimed(tmp_path, monkeypatch):
+    monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
+    (tmp_path / "o").mkdir()
+    session = Session("speed", cli.parser().parse_args(["speed", "--fake", "--out", str(tmp_path / "o")]))
+    assert session.out == tmp_path / "o"
     assert not (tmp_path / "data").exists()

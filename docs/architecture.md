@@ -40,7 +40,7 @@ One component per Sub-issue. "Calls" lists the components whose code it calls; e
 | The MeshDevice's API mutex | tt-metal: one per MeshDevice, taken by every call on either queue | Shared by the step thread and the I/O thread on the host, so the I/O thread calls tt-metal only while the write gate is open (§ 2). |
 | Write gate (`ExpertCache::pause_writes`, `resume_writes`) | CACHE; MOE closes and opens it on the step thread | Open only where the step thread makes no device call that the device waits for: around each layer's Cold Experts and from a step's `end` to the next `begin` (§ 2). |
 | Device allocation | DENSE, then ENGRAM, then MOE (CACHE last) | All in `LayerStack::open` and the hooks' `prepare()`, in that order; nothing inside a step (§ 4.3). |
-| The step loop | ENGINE | One request at a time; `Backend::prefill`, `window`, `sample` on the step thread. |
+| The step loop | ENGINE | One request at a time (up to `sessions` with BATCH, § 8.2.5); `Backend::prefill`, `window`, `sample` on the step thread. |
 | Config keys | ENGINE | One registry; the owners parse their own sections (`placement::parse_config`, `ExpertCacheConfig`, `engram::Config`, `host::ThreadPoolOptions`). |
 | Usage Profile files | POLICY | `UsageProfile::save()` called by ENGINE after each request and at exit. |
 | Step timeout and failure path | ENGINE | The watchdog times each step; a tt-metal error or timeout ends the request with `error`, writes `fatal` and exits non-zero (`002-ENGINE/spec.md` § Engine interface). A failed Promotion stays Cold with a warning (CACHE). |
@@ -242,7 +242,7 @@ From `inference/config.json`: `compress_ratios` 0 for layers 0–1 (window only)
 | 25–27 / 29–31 / 33–35 / 37–39 | 20 | — | — | the index source before them | — |
 
 - **KV groups.** `sparse_sdpa` reads one KV tensor per call, addressed by index *(E1)*. So the window rings and the compressed rows of one KV source share one row-major bf16 tensor `[1, 1, T_g, 512]` per **KV group**: {0, 1} (2 rings), {2..7}, {8..13}, {14..19} (6 rings + 65,536 compressed rows each) and {20..39} (20 rings + 131,072 rows). The rings come first, the j-th layer's at row j·S (its ring base), then ⌈`context_length` / ratio⌉ compressed rows at the group's compressed base, |layers|·S. Each layer's index list is the ring slots of its 128-position window (offset by the ring's base), then its top-512 compressed rows (offset by the group's compressed base), then a sentinel tail; `sparse_sdpa` needs valid entries first and sentinels only at the end *(E1)*. Rejected: separate window and compressed tensors with two attention calls, which needs a log-sum-exp merge that no op provides.
-- **Window rings of S = 128 + max(32, `chunk_tokens`) slots** (2,176 at the default chunk, 160 at the 32-row minimum). Position q lives in slot q mod S. A step writes all its rows into the ring before attention, so a row at p0 still needs p0 − 127 while the step writes up to p0 + rows − 1; S ≥ rows + 127 keeps every needed slot (`002-ENGINE/DENSE/TABLES` `research/step-table-rules.md`). S = 128 would let row 15 of a 16-row score window overwrite a slot that row 0 reads. The host computes each row's slots and every write target (TABLES' step tables, in P, § 3.7).
+- **Window rings of S = 128 + max(32, `chunk_tokens`) slots** (2,176 at the default chunk, 160 at the 32-row minimum). Position q lives in slot q mod S. A step writes all its rows into the ring before attention, so a row at p0 still needs p0 − 127 while the step writes up to p0 + rows − 1; S ≥ rows + 127 keeps every needed slot (`002-ENGINE/DENSE/TABLES` `research/step-table-rules.md`). S = 128 would let row 15 of a 16-row score window overwrite a slot that row 0 reads. With `sessions` > 1 each Session has a ring of 160 slots and one Session at a time prefills on a chunk ring (§ 8.2.1). The host computes each row's slots and every write target (TABLES' step tables, in P, § 3.7).
 - **The ratio-2 compressor** emits a compressed row only when its group of 2 positions completes, i.e. every other decode step. The compressor runs every step. Its state keeps the one value a later step reads: slot 0, written only from the step's last row when that row's position is even (its group continues into the next step); the next step's odd row pools with that slot, and odd positions write no state (TABLES' `state_rows2`, `002-ENGINE/DENSE/TABLES` spec § Step tables). It writes the pooled row (and its index key) to row `pos div 2`, from an odd position or from an even one that ends the step; the row only becomes visible when the indexer's valid length (a device tensor, the count of complete groups) passes it, so a partial row written early is overwritten by the complete one a step later. One sequence of ops therefore serves both parities (§ 6). Layer 20's ratio-1 compressor emits every step.
 - While at most 512 compressed positions are visible, top-512 keeps all of them (`model.py` 579).
 
@@ -477,7 +477,7 @@ The 32-row shape uses the same list at R = 32 without the grouped Hot rows and E
 
 ### 4.5 What batching and the Drafter would take
 
-- **Batching (BATCH):** KV per session is 89,128,960 B of window rings (at the default chunk, § 3.3) plus 419,454,976 B × C / 131,072 for a context of C positions: 508.6 MB at 128K, 141.6 MB at 16K. 32 sessions at 16K take 4.53 GB (≈ 172 slots of the average 26.4 MB, 30% of the Expert Cache); at 128K they would not fit. The decode buffers already have 32 rows; prefill chunks of several sessions would share the chunk shape.
+- **Batching (BATCH):** the per-session KV items, the sessions × context table, the slot floor and the ring size are § 8.2.1.
 - **Drafter:** 3 layers. Their dense parts, if shaped like a Backbone layer's attention and Shared Expert, take ≈ 0.33 GB each, ≈ 1 GB; their 3 × 128 experts take 7.6 GB in bfp4_b if shaped like the Backbone's (Strata places all of them first). The Drafter's experts therefore go through the same Hot/Cold path, with `Policy::initial` giving them slots from the same budget.
 
 ## 5. Expert Cache slot layout
@@ -699,19 +699,209 @@ The Drafter taps `h.mean(dim=2)` (the 4 streams averaged) at the inputs of layer
 
 ### 8.2 Batching up to 32 sessions
 
-`002-ENGINE/BATCH` fills the free rows of the 32-row decode tile with other sessions (ADR "Decode uses full 32-row tiles").
+`002-ENGINE/BATCH` fills the free rows of the 32-row decode tile with other sessions (ADR "Decode uses full 32-row tiles"). A **Session** is one of the `sessions` KV sets (index 0 .. `sessions` − 1), each with its own positions, KV, compressor state, Engram look-back and MoE counters; a request runs in one Session from admission to its `final`. With `sessions` = 1 every op call, table and output is v1's (below, "one session"). Numbers come from `experiments/B0/batch_budget.py` and `batch_estimate.py` and experiment B1 in the Issue Directory (`.cswd/issues/002-ENGINE/BATCH/DESIGN/`, not committed); they rerun in seconds.
 
-- **Carries it in v1:**
-  - every device tensor of the decode and score shape already has 32 rows; padding rows get zero input and never write state (DENSE);
-  - per-row positions: the position, window-slot and valid-length tensors are `[32, …]` per row (§ 6), not one scalar per step;
-  - `sparse_sdpa` takes `cache_batch_idx`, and its index lists are per row (`[1,1,S,TOPK]`), so rows may address different KV groups;
-  - `MoeInput.picks`/`weights` are rows × 6; `HotExpertFfn` and `ColdExpertFfn` take per-row picks; MOE's combine order is per row (Cold in ascending expert id, Hot in slot order with the other rows' slots adding exact zeros, § 5.2), so a row's result does not depend on the other rows (BATCH § Design rules);
-  - `placement::LayerStep` carries `session`; the trace recorder records it;
-  - sampling settings and seeds per row: host sampling draws from one row's logits with that row's settings and (seed, position).
-- **v1 must not hard-code:**
-  - one KV cache: KV buffers are allocated per session index (DENSE: "indexed per session so that BATCH can add sessions"); v1 allocates session 0 at `context_length`;
-  - a fixed KV size in the memory budget: KV is a separate item (§ 4) that BATCH trades against Expert Cache slots (32 sessions at 128K would need 32 × 508.6 MB ≈ 16.3 GB, so BATCH reduces per-session context);
-  - row 0 as "the" row: readbacks take the step's valid rows (`Step.tokens.size()` of them), not a fixed row.
+#### 8.2.1 Memory budget
+
+**Basis.** The latest speed run (`ttiom-eval speed` `20261113-032854`, ttiom 378e0bf, one session at 131,072 positions, chunk 2,048, "auto" budget) printed `LayerStack::memory()`: weights 14,925,561,856 B, KV 508,657,664 B (`ready`'s `kv_mib` 485.09), activations 1,348,882,432 B (with the RoPE tables and the index keys' TILE copies), Engram hook 873,562,112 B, MoE hook 15,735,523,840 B, trace region 167,772,160 B, free 622,375,424 B; `cache_slots` 591. B0 recomputes v1's KV from the layout to the byte (508,657,664 B) and recovers v1's budget from the free bytes: 15,452,406,784 B (free − reserve + the slots, scan outputs and pick tables MOE allocates after `ExpertCache::budgets()`), which gives 591 slots by `StrataPolicy::initial()` and MOE's sizing loop. A cell's budget is v1's plus v1's KV, TILE copies and RoPE tables, minus the cell's; everything else (weights, the two shapes' scratch, hooks) does not depend on sessions or context.
+
+**Per-session items** (one Session of `sessions` > 1; computed from the layout of 8.2.2 with tt-metal's interleaved-DRAM rule, § 3.7; v1's sum checked against the measured KV):
+
+| Item | Bytes | At 4K / 16K / 128K |
+|---|---|---|
+| window rings, 40 × 160 slots × 1,024 B | 6,553,600 | the same at every context |
+| compressed KV, (3 · C/2 + C) rows × 1,024 B | 2,560 · C | 10,485,760 / 41,943,040 / 335,544,320 |
+| index keys, the same rows × 256 B | 640 · C | 2,621,440 / 10,485,760 / 83,886,080 |
+| their bfp8_b TILE copy, the same rows × 136 B | 340 · C | 1,393,728 / 5,571,648 / 44,565,568 |
+| compressor state, 3 sources × 2 slots × 4,096 B | 24,576 | |
+| **Shared, once:** the chunk ring, 40 × 2,176 × 1,024 B | 89,128,960 | sessions > 1 only (ring size, below) |
+| shared: the TILE copies' 32 zero rows, RoPE tables 512 · C | 17,408; 2,097,152 / 8,388,608 / 67,108,864 | the RoPE tables follow `context_length`, not sessions |
+| **shared, once:** step and copy buffers: `ranges2`, `ranges1` `[32, 2]` u32 (4,096), `partner_rows2`, `state_src2` `[32]` u32 (2,048), the partner buffer `[32, 1024]` fp32 (131,072), the ring-copy scratch `[160, 512]` bf16 (163,840) and its row tables `[160]` u32 × 3 and `[2,176]` u32 (84,992) | 386,048 | sessions > 1 only; computed (B0), one page a 1-D u32 table |
+
+With one Session the rings stay v1's (2,176 slots, no chunk ring), so 1 × 128K takes 553,256,960 B with its TILE copies: v1's 508,657,664 + 44,599,296.
+
+**Sessions × `context_length`**: KV (the items above, TILE copies, chunk ring and step and copy buffers included), GB / Expert Cache, GB / slots; ✗ = under the floor.
+
+| sessions | 4K | 8K | 16K | 32K | 64K | 128K |
+|---|---|---|---|---|---|---|
+| 1 | 0.10 / 15.94 / 605 | 0.12 / 15.92 / 604 | 0.15 / 15.88 / 602 | 0.21 / 15.78 / 610 | 0.32 / 15.64 / 603 | 0.55 / 15.40 / 591 |
+| 2 | 0.13 / 15.92 / 604 | 0.16 / 15.88 / 602 | 0.22 / 15.76 / 609 | 0.33 / 15.64 / 603 | 0.57 / 15.42 / 592 | 1.03 / 14.94 / 568 |
+| 4 | 0.17 / 15.88 / 602 | 0.23 / 15.76 / 609 | 0.35 / 15.64 / 603 | 0.58 / 15.42 / 592 | 1.04 / 14.96 / 569 | 1.97 / 13.98 / 533 |
+| 8 | 0.26 / 15.74 / 608 | 0.37 / 15.62 / 602 | 0.61 / 15.40 / 591 | 1.07 / 14.94 / 568 | 2.00 / 14.00 / 534 | 3.85 / 12.09 / 464 |
+| 16 | 0.43 / 15.58 / 600 | 0.66 / 15.36 / 589 | 1.12 / 14.90 / 566 | 2.05 / 13.96 / 532 | 3.91 / 12.09 / 464 | 7.62 / 8.31 / 326 |
+| 32 | 0.76 / 15.26 / 584 | 1.23 / 14.82 / 562 | 2.16 / 13.86 / 527 | 4.01 / 11.99 / 459 | 7.72 / 8.25 / 323 | 15.15 / 0.80 / 40 ✗ |
+
+- Slots are not monotone in the budget (a smaller budget can give layer 0 more leftover slots and the scan outputs less, § 4.3), so a smaller KV sometimes gives a few slots fewer.
+- **1 × 128K** gives 591 slots, the measured count. § 4.2's 578 is ARCH's sizing: its activations (1.90 GB with the RoPE tables and TILE copies) are 0.55 GB above what DENSE allocates (1.35 GB), less the Engram and MoE buffers ARCH counted elsewhere, so the measured budget is 295,331,840 B (≈ 13 slots) larger.
+- **§ 4.5's 32 × 16K, recomputed.** With v1's rings per Session every item comes to 4,708,927,488 B: 4.53 GB plus the TILE copies (178,292,736 B) and the state slots beyond the scaled share § 4.5 counted (786,432 − 98,304 = 688,128 B: its 419,454,976 B × C / 131,072 already holds v1's 24,576 B a Session, scaled), 437 slots (154 fewer than one session). With 8.2.1's rings (and the step and copy buffers) it is 2,156,030,976 B and 527 slots (64 fewer).
+- **Slot floor: 2 slots in every layer (80 slots).** A layer needs one Hot slot and the spare: with fewer, `StrataPolicy::initial()` keeps no spare there (`place()`: a spare only for 2 ≤ slots < 384), so the layer never swaps, and with 0 every pick of the layer is Cold. A Placement whose smallest layer has fewer than 2 slots fails at startup (`startup_failed`, decision 4). The check applies under the "auto" `cache.budget_mib` only, in every mode: an explicit budget, `0` included (`engine_smoke`, the all-CPU run), is the user's choice (DEVICE-BACKEND's Spec). Rejected: 1 slot per layer (no spare, so nothing adapts), and a floor on the total, which the leftover rule can meet with layers of 0 slots.
+- At the default `context_length` 131,072, `sessions` 30, 31 and 32 fail (smallest layer 1, 1 and 0 slots; 75, 52 and 40 slots); 29 passes with 87. 32 Sessions pass up to 64K (323 slots).
+- **TESTS' configuration at 32 sessions:** `sessions=32`, `context_length=4096` (KV 0.76 GB, 584 slots): its largest request needs 2,000 + 256 = 2,256 positions (32 × 2,304 would give 593 slots).
+- **Ring size per Session: 160 slots (128 + 32), plus one chunk ring of 2,176 slots per layer for the one Session that prefills a chunk.** At 32 sessions that is 32 × 6,553,600 + 89,128,960 = 298,844,160 B, against 32 × 89,128,960 = 2,852,126,720 B for v1-sized rings: 2.55 GB, ≈ 97 slots, saved. A prefill chunk (one Session, decision 3) runs on the chunk ring, and the window KV moves in and out of it by `write_rows` staged through the scratch `[160, 512]` bf16, because `write_rows` needs src and dst in different buffers (`row_write.hpp`:19) and the small rings and the chunk ring share one KV Group tensor (8.2.2). Per layer, with `hc::page_view`s (`src/dense/hc.hpp`:53) of the Session's small ring (160 rows from ring_base_j + s · 160) and of the chunk ring (2,176 rows from ring_base_j + N · 160), both at a multiple of 8 rows, so page 0 sits in bank 0 as the view requires: **in**, the small-ring view → the scratch (`all160`: row r to r), then the scratch → the chunk ring (`in160`: slot q mod 160 to q mod 2,176 for the Session's last min(127, p) positions q before its position p, `skip_row` for the rest, `row_offset` ring_base_j + N · 160); **out**, the chunk-ring view → the scratch (`out2176`: slot q mod 2,176 to q mod 160 for the last 128 positions, `skip_row` for the rest), then the scratch → the small ring (`back160`: those 128 slots, `row_offset` ring_base_j + s · 160). Every call has a source and a destination in different buffers; the host writes `in160`, `out2176` and `back160` before the chunk's copies (eager, no allocation). 160 calls a chunk, 11,755,520 B in and 10,485,760 B out (B0), page copies, so the window KV is the same bits as with a large ring; < 10 ms against a chunk's 8–25 s (an estimate: 160 eager dispatches of tens of µs, not measured). Decode steps, score windows and short prompts need 32 + 127 ≤ 160 slots (§ 3.3's rule). Rejected: v1's ring per Session, for its 2.55 GB; for the copies, a `write_rows` change allowing disjoint rows of one buffer (an `OP-*` change for what the scratch does with the existing op), and the chunk ring in its own tensor (`sparse_sdpa` reads one KV tensor per call, 8.2.2).
+
+#### 8.2.2 KV layout
+
+**Session regions inside each KV Group tensor.** `sparse_sdpa` and `indexer_score_dsa` read one KV tensor per call and their `cache_batch_idx` is one scalar per call (`sparse_sdpa.hpp`:32, `src/ttnn_compat/indexer_ops.hpp`); index-list entries are absolute rows of that tensor. So the Sessions share each tensor, and one call per layer serves rows of any Sessions. For N = `sessions` > 1 and a group of L_g layers at ratio r:
+
+| State | Layout (rows) | Per-row address |
+|---|---|---|
+| window rings | in the group tensor, layer j's block at ring_base_j = j · (N · 160 + 2,176): N rings of 160, then the chunk ring | Session s's ring at ring_base_j + s · 160, folded into the host's window slots and ring write targets |
+| compressed KV | after the rings, at compressed_base = L_g · (N · 160 + 2,176): N regions of stride_r = ceil(C / r) rounded up to 64 rows | s · stride_r + p div r, folded into the compressed write targets; the top-k returns absolute rows (8.2.3) |
+| index keys | `[1, 1, N · stride_r, 128]` bf16 per KV source | as the compressed rows, base 0 |
+| TILE copy | `[1, 1, N · stride_r + 32, 128]` bfp8_b per KV source, moved from `Runtime::shared` into `KvState` | as the index keys; the 32 zero rows once, at the end (`chunk_start_idx` = T − 32) |
+| ratio-2 compressor state | `[1, 1, 2N, 1024]` fp32 per source (layers 2, 8, 14) | Session s's slots 2s and 2s + 1 |
+
+- The 64-row stride puts every region of a TILE copy at a page in DRAM bank 0 (2 tile rows of 4 bfp8_b tiles = 8 pages), so a prefill chunk can read its Session's keys as a page view (8.2.3). It equals v1's ceil(C / r) for every `context_length` that is a multiple of 128.
+- With N = 1 the layout is v1's (2,176-slot rings, no chunk ring, compressed_base = L_g · 2,176, v1's row counts), so tables and tensors are v1's byte for byte.
+- **Largest tensor.** The {20..39} group at 32 × 64K (the largest context with 32 Sessions above the floor): `[1, 1, 2,243,072, 512]` bf16, 2,296,905,728 B, 287,113,216 B in each of the 8 banks of 4.27 GB; its largest list entry 2,243,071 fits u32 (and `write_rows`' u32 targets); the {20} TILE copy is `[1, 1, 2,097,184, 128]`. At 16 × 128K the group is 2,244,476,928 B. One interleaved buffer each, as in v1.
+- **`reset(session)`** writes that Session's compressor-state slots (kv 0, score −inf, as `reset_compressor_state`) and sets its position to 0. KV, index-key and TILE-copy rows stay: the visible counts and valid lengths hide them. Other Sessions are untouched. `reset()` is `reset(0)` (v1's meaning); a step whose Session row starts at position 0 resets that Session first, as v1's `start_pos` 0 does; this implicit reset counts as a `reset(session)` (it takes a MoE request number, 8.2.6).
+- Rejected: **per-session tensors** (`[B, 1, T, D]` with `cache_batch_idx`). A scalar per call means one `sparse_sdpa` per Session and layer, and a trace holds a fixed count: 40 × 32 calls × 52.5 µs (E1) ≈ 67 ms per step at any load, the scorer and top-k likewise. Rejected for the TILE copy: keeping it in `Runtime::shared`, which has no Session.
+
+#### 8.2.3 Op decisions
+
+Rules for every row below:
+- **One session:** `sessions` = 1 keeps v1's calls, arguments and tables. The per-row forms are chosen at open by `sessions` > 1, a config value, so the path depends on configuration only. One session is v1's bit for bit by construction, and its decode step changes by nothing but the host's check of the empty per-row fields: within the Epic's 5 % (an estimate: no device work changes).
+- **Any mix in one capture:** every per-row value (ranges, targets, slots, partner rows) is in a P table (§ 6.2), written between replays, so one capture per segment serves any Sessions and positions.
+- **No allocation in a step:** the new tables, the partner buffer `[32, 1024]` fp32 and the ring-copy scratch with its row tables are allocated at open (8.2.1's step and copy buffers).
+- **Trace region:** the 32-row segments keep their op count except the ratio-2 compressor (two `write_rows` for a `slice_write` and a `slice`). The 81 captures stay ≈ 39.6 MB (37.7 MiB measured now, `dense traces:`) of the 160 MiB region, which stays.
+
+| Op | Choice | Cost: 1 / 32 sessions | Reason | Rejected |
+|---|---|---|---|---|
+| `ops::index_list` | no change | 0 / 0 (6.9 µs a call, as v1) | the Session's ring offset s · 160 is folded into the host's window slots (the op adds `ring_base` with a u32 add, `index_list.hpp`, so slot + s · 160 + ring_base is the row); compressed entries are the top-k's absolute rows plus the layer's scalar `compressed_base` | `OP-INDEX-LIST-ROW-BASE` (a per-row compressed base): needed only if the top-k returned region-relative ids |
+| `indexer_score_dsa` | no change: one call per index source over the whole TILE copy, `kv_len` = max over rows of (region start + valid length), `row_kv_len` = region start + visible count | v1 / +6.0 ms a step at 32 × 4K, +25 ms at 32 × 16K (computed from B1's measured line, 41 µs + 7.27 ns per column at 32 rows; ratio-1 span N · C at 5 sources, N · C / 2 at 3) | B1: a row's scores below its `row_kv_len` are the same bits when `kv_len` grows from 4,096 to 524,288 and the other 31 rows change. A 32-row tile scores every column for all its rows, so the span's work is Σ C over the Sessions, as v1 at that context | per-session calls: the same columns plus 32 × 41 µs a source (≈ +10.5 ms a step); `TTMETAL-INDEXER-ROW-START`: a per-row lower bound saves no tile work, and nothing reads the columns below a row's start |
+| `topk_large_indices` (top-512; layer 20's top-2,048 over blocks) | `TTMETAL-TOPK-ROW-RANGE`: a per-row `[start, length)` from a `[R, 2]` u32 tensor, absolute ids out | v1 / ≈ v1's call at the longest row range: 21 µs at 4,096, 73 µs at 16,384 (B1, score + top-512 − score; an estimate for the changed kernel) | ties are ordered by the searched width (`index_candidates.hpp`:22): in B1, growing one valid length past a row's own changed 503 of its 512 picks (304 as a set). Per row, the searched range is the row's own valid length (top-512) or its region's `stride_1 / 8` blocks (top-2,048), whatever the other rows and the Session's region | one valid length for all rows (B1's breach); per-session scorer and top-k calls on page views (no tt-metal change): 32 × (71 + 21) µs a source, ≈ +23 ms a step at 32 × 4K, and relative ids (then `OP-INDEX-LIST-ROW-BASE`). This is the fallback if the tt-metal change cannot land |
+| `candidate_block_maxima`, `mask_candidate_blocks` | a change to ttiom ops: `OP-INDEX-CANDIDATES-ROW-RANGE`, each row's start and valid length from the top-k's range table | v1 / ≈ v1's per row (an estimate from v1's 20.3 and 21.8 µs a call, `docs/PERF.md` § OP-INDEX-CANDIDATES: the range only moves where a row's reads start) | they take one `valid_len` and read columns from 0; ttiom's own ops, so no tt-metal change | TTNN composites (the 4.66 ms a step chain DECODE-OPS removed) |
+| ratio-2 compressor (`compressor.cpp`:107-168) | no new op: the partner buffer A `[32, 1024]` fp32 is built by two `write_rows`: the step's rows to A at r + 1 where row r + 1 is the same Session's next position (`partner_rows2`), and the Sessions' state slots to A at each Session's first row (`state_src2`); then v1's pooling of (A, rows); the state write takes slot 2s (`state_rows2`) | v1 / ≈ ±0 (2 dataflow calls for a `slice_write` and a `slice` at 3 layers; an estimate) | `write_rows` is a page copy, exact for fp32; ratio 1 pools no other row | `OP-COMPRESSOR-PARTNER` (a gather op), which `write_rows` makes unneeded; `ttnn::embedding` over fp32 rows, an untested dtype for a bit-exact gather |
+| `write_rows`, `write_tile_rows` | no change | 0 / 0 | per-row targets already; the Session's offsets are folded into the targets (ring s · 160, compressed s · stride_r, state 2s); every call has src and dst in different buffers, the ring copies through the scratch (8.2.1) | a `row_offset` per Session, which takes a call per Session |
+| `sparse_sdpa`, RoPE, positions | no change | 0 / 0 | per row already: absolute index-list entries, `ttnn::embedding(positions)` | `cache_batch_idx` (8.2.2) |
+| head `head_row`, argmax | SAMPLING's (boundary): H keeps v1's one-row argmax of the step's last row; SAMPLING's eager 32-row argmax serves the other greedy rows | v1 / +1.49 ms a step with greedy rows other than the last (`docs/PERF.md` opbench) | SAMPLING's Spec | the 32-row argmax inside H (SAMPLING's Spec) |
+| prefill chunk (> 32 rows) | one Session (decision 3), eager, with that Session's scalars: the chunk ring's `ring_base`, `compressed_base` + s · stride_r, the TILE copy as a page view from row s · stride_r to its end (`chunk_start_idx` = view rows − 32), v1's top-k with the Session's valid length and its ids plus the Session's base; the top-2,048 searches `stride_1 / 8` blocks; the Session's state slots by `slice_write` | v1 / the ring copies through the scratch (8.2.1), < 10 ms a chunk | eager calls take per-call scalars, so v1's ops serve any Session; the view starts the scorer at the Session's keys, so a chunk scores its own context only | the whole TILE copy with `kv_len` = region end: in slot 31 of 32 × 16K a chunk would score 512K columns at each of its 2,048 rows (≈ 2 s a chunk, an estimate) |
+
+- **Top-k ties.** With the per-row range a row's searched width is its own valid length (or its region's block count), the same as when its Session runs alone in the same configuration in any slot; `TTMETAL-TOPK-ROW-RANGE`'s expected behaviour requires a row's ids, order included, to be those of the same values searched alone at `[0, length)`, plus `start`.
+- **At equal cost a ttiom op beats a tt-metal change.** Only the top-k needs tt-metal. Its ttiom-only fallback, per-session calls, costs ≈ 17 ms more a step at 32 × 4K, so it is not equal.
+
+#### 8.2.4 `Step`'s per-row fields
+
+```cpp
+struct Step {
+    Mode mode;                               // v1; with per-row fields: row 0's mode
+    std::span<const int32_t> tokens;
+    int64_t start_pos;                       // v1; with per-row fields: row 0's position
+    Logits logits;
+    std::span<const int32_t> sessions;       // per row: the row's Session, 0 .. sessions-1
+    std::span<const int64_t> positions;      // per row: the row's position in its Session
+    std::span<const Mode> modes;             // per row: Decode, Score or Prefill
+    std::span<const std::uint8_t> logit_rows;  // per row, with Logits::All: 1 = logits() returns the row
+};
+```
+
+- **Empty fields** mean every row is Session 0, at `start_pos + i`, with the step's `mode` (`../plan.md` § Interfaces): v1's step. `sessions`, `positions` and `modes` are set together or not at all; an empty `logit_rows` with `Logits::All` means every row.
+- **A mixed step** (rows of several Sessions, or of several modes) has `mode` = `modes[0]` and `start_pos` = `positions[0]`, kept for v1's readers; the runtime and the hooks read the per-row fields. `LayerStep.phase` per row follows `modes` (Decode → decode, Score → score, Prefill → prefill). `Logits::All` with `logit_rows` reads back the marked rows (the score windows' rows, contiguous by 8.2.5's order) and `logits()` returns them in row order; decode rows are sampled by `sample(rows)` (SAMPLING); `Logits::Last` needs one Session.
+- **`check_step`'s new rules** (per-row fields set), each a `std::invalid_argument` before any device call:
+  1. the four spans have `tokens.size()` entries (`logit_rows` may be empty);
+  2. every session is in `[0, Config::sessions)`;
+  3. each Session's rows are contiguous, at consecutive positions, the first at that Session's `position(s)` or at 0 (a restart);
+  4. one mode per Session: Decode 1 row, Score ≤ 16, Prefill ≤ 32 in a step of several Sessions and ≤ `chunk_tokens` in a step of one;
+  5. more than 32 rows only with one Session (a prefill chunk, decision 3);
+  6. every position + 1 ≤ `context_length`;
+  7. `logit_rows` only with `Logits::All`; `start_pos` and `mode` equal row 0's.
+
+  At most 32 Sessions follows from rules 2 and 4 (32 rows). ENGRAM-SESSIONS' need (each Session's rows consecutive, from its next position or 0) is rule 3.
+
+#### 8.2.5 Scheduling rules
+
+Decision 3: a prefill chunk over 32 rows holds one Session's rows; decode rows, score windows and short prompts of several Sessions share the 32-row steps. SCHEDULER's one host function chooses the next call (`window(parts)`, `prefill(session, ids)`, `end_prompt(session)`, `sample(rows)`, `reset(session)`):
+
+1. **Chunks and 32-row steps alternate.** While any running request has a part ready (a decode row, a score window, a short prompt), at most one prefill chunk runs between two 32-row steps. Prefilling Sessions take chunk turns round-robin in admission order, one chunk a turn, so a short prompt behind a long one waits one chunk per prefilling Session. Worst-case wait of a decoding Session: one chunk, ≈ 25.3 s at the default `prefill.chunk_tokens` 2,048 (81 tok/s measured), ≈ 8.3 s at 512.
+2. **Packing a 32-row step.** Parts are decode (1 row), score window (≤ 16 rows: a score request's score windows of 16 consecutive positions, its last one shorter, as v1), short prompt (a prompt's whole tail of ≤ 32 rows). At most one part per Session per step. Parts are taken oldest-ready first (the step at which the part became ready, ties in admission order) while their rows fit in 32; a part never splits, and one that does not fit waits for the next step, where it is older than the new decode rows. Rows are placed score windows first, then short prompts, then decode rows, each in admission order.
+3. **Admission** as v1's queue: FIFO; at a step boundary, while fewer than `sessions` requests run, the head request takes the lowest free Session, passes v1's start checks and `reset(session)`. A 33rd request queues.
+4. **Cancel point:** the next step boundary. The request's rows leave later steps; a prompt in chunks gets `end_prompt(session, false)` (it ticks, as v1); its `final` follows.
+5. **Chunk boundaries equal those alone:** a prompt of P tokens runs ⌊P / `chunk_tokens`⌋ full chunks, then its tail: a chunk at the chunk shape if over 32 rows, else a short-prompt part at the 32-row shape. A prompt of ≤ 32 tokens is one short-prompt part.
+6. **Path rule:** the calls a request's rows take (shape, mode, chunk and part sizes, logits or sample) depend only on that request and the configuration, never on load. `prefill.chunk_tokens` keeps its default at any `sessions`: 512 is the recommended setting at `sessions` > 1 when decode latency matters (worst wait 25.3 → 8.3 s, prefill 81 → ≈ 62 tok/s, an estimate: the per-chunk dispatch stays and the device time shrinks with R), a configuration choice, so the path stays a function of the configuration. Rejected: choosing the chunk size by load, which breaks Reproducible Mode's "alone".
+
+**Estimates** (`batch_estimate.py`, an estimate, not a measurement): § 3.8's model with the speed run's measured terms. Dense part 67.0 ms a step (112.6 − `cold_ms` 45.5), 32 rows add 8.7 ms (L1 and L3 transfers, the 32-row argmax, routing), the scorer's span from B1. Cold Experts: the distinct Cold experts of n decode rows per layer under uniform routing, 384 · (1 − (1 − 6/384)^n) · (1 − 0.055), at the measured 0.201 ms each (weight-bound, ≤ 7 rows a pass). Real routing is skewed, so this is an upper bound. Prompts: n prompts of 512 tokens written at once; a 512-row chunk at the 2,048 shape takes ≈ 9.4 s (the chunk's fixed device and dispatch time plus the Cold time per row).
+
+| sessions (context) | decode step | per Session | all Sessions | TTFT p50 / max |
+|---|---|---|---|---|
+| 1 (128K) | 112.6 ms | 8.9 tok/s | 8.9 tok/s | 9.4 / 9.4 s |
+| 8 (16K) | 419 ms (Cold 345) | 2.4 tok/s | 19.1 tok/s | 48 / 77 s |
+| 32 (4K) | 1,236 ms (Cold 1,154) | 0.8 tok/s | 25.9 tok/s | 167 / 323 s |
+
+The Cold Experts set the step: 32 decode rows read ≈ 25× the Host Variant bytes of one. `batch_bench` measures it.
+
+**Why a Session's tokens in Reproducible Mode equal those alone** (decision 1: the same configuration, one request). With the same configuration the layout, the slot counts and the static Placement are the same. The scheduler gives the request the same calls (rules 5 and 6), possibly in another Session slot, so its rows have the same tokens, positions, modes and part sizes. Each per-row state then goes through a rule of 8.2.7:
+- position and window ring: per-row tables and per-Session rings (row 4);
+- compressed KV and compressor state: per-Session regions and state slots, the partner rows from the row's own Session (row 4);
+- indexer keys: the scorer's per-element bits and the top-k's per-row range (row 4, B1);
+- Engram look-back (row 7);
+- MoE: the Cold path chosen per Session (row 1), the Hot scan mode (row 2), single-Session chunks (row 3), the combine order (row 5), and the frozen Placement (row 8);
+- sampling (row 6).
+
+The slot index only shifts absolute rows and addresses, which no op's arithmetic depends on (row 4's slot-independence test). Row 9 checks the whole.
+
+#### 8.2.6 Tick and heat rules
+
+Decision 5: one swap tick after every 32-row step with at least one decode or score row, whatever its row count; a Session's prompt ticks once at `end_prompt(session)`; decay stays per token, the Strata constants unchanged.
+
+- **Prefill chunks** have no tick (v1). Their rows, and a short prompt's rows in a shared step, add to their Session's prompt count. `end_prompt(session)` makes one `prefill` tick of that count (cancelled prompts too, as v1), and its trace session is that Session's request number.
+- **A mixed step's tick:** `Tick.tokens` = its decode and score rows; `Tick.phase` = decode if any row is a decode row, else score. A step of prompt rows only has no tick of its own.
+- **Heat per row by its phase:** a decode or score row adds +1 per pick in rank order; a maximal run of consecutive prefill rows of one request number is one chunk (+count per expert, ascending id), as v1 per chunk. A uniform step is one run, so v1's golden scenarios are unchanged.
+- **Decay** per token: `counter_ += tick.tokens`, ×0.9 at 256, as v1.
+- **`MoeStep::begin`'s session count from `start_pos == 0`** is replaced by request numbers taken at `reset(session)`, the implicit reset of a Session row at position 0 included (8.2.2), so a direct `LayerStack` user counts as v1's `start_pos == 0`: each row of a Session reset since its last step takes the next number (MOE-SESSIONS' Spec).
+- **`LayerStep`** carries per-row `sessions`, `positions` and `phases` (row order), empty for a uniform step; its scalars are row 0's.
+- **Usage Profile:** +1 per pick of every row; `learned_tokens` += the step's valid rows at layer 0, whatever the Sessions.
+- **Effect of unchanged constants** (an estimate):
+
+  | decoding Sessions | ticks per generated token | swap decisions per token | decay per token | decay per step |
+  |---|---|---|---|---|
+  | 1 | 1 | ≤ 40 (one per layer); ≈ 2.5 done (22.4 Promotions/s measured, `docs/PERF.md` § Recorded sweep, at 8.9 tok/s) | ×0.9 per 256 tokens | every 256th step |
+  | 32 | 1/32 | ≤ 1.25 (40 a step) | ×0.9 per 256 tokens | every 8th step |
+
+  So heat decays as fast per token, but the Expert Cache can follow each Session's experts 32× less often per token.
+
+#### 8.2.7 Row independence
+
+| # | Rule | Components | Owner | Test |
+|---|---|---|---|---|
+| 1 | a row's Cold path is chosen by its own Session's rows in each expert (decision 2) | `ColdExpertFfn` | MOE-ROWS | its host tests: a row's Cold output bitwise alone and among 31 other rows (`test_ffn.cpp`, names MOE-ROWS') |
+| 2 | Hot scan mode: other rows add exact zeros, sums in slot order | `HotExpertFfn` decode | MOE-ROWS | its device case in `test_devexp_device.cpp`: one row alone and among others |
+| 3 | Hot grouped prefill: a chunk holds one Session | `check_step` rule 5, the scheduler | ROWS (rule), SCHEDULER (calls) | ROWS' `check_step` host test (a chunk of two Sessions throws); SCHEDULER's step-choice unit tests |
+| 4 | each dense device op of 8.2.3 gives a row the same bits whatever the other rows and its Session slot: index list, scorer, top-k (ties included), candidates, compressor, row writes, `sparse_sdpa` | `LayerStack` | ROWS | the Sessions test (8.2.9): every Session's logits, KV rows and step tables bitwise equal to the same Session alone in another slot; `TTMETAL-TOPK-ROW-RANGE`'s and `OP-INDEX-CANDIDATES-ROW-RANGE`'s own tests |
+| 5 | combine order per row: Cold in ascending expert id, Hot in slot order, then Hot + Cold, then Shared + routed | MOE | MOE-ROWS | its host tests of the down sums (row 1's cases) |
+| 6 | sampling: each row with its own settings, seed and position, from one readback | `LayerStack::sample(rows)` | SAMPLING | `test_dense_head_sampling_host.cpp`: an entry's id is independent of the list's other entries |
+| 7 | Engram look-back per Session | `Lookup`, `Hasher` | ENGRAM-SESSIONS | `test_lookup_host.cpp`: golden ids hashed in steps of several Sessions |
+| 8 | Reproducible placement: the static Placement follows the configuration's budget, loads before the first request and never changes | `MoeStep`, `StaticPolicy` | MOE-SESSIONS | its host test that ticks of a frozen Policy promote nothing; TESTS' `batch_repro` compares `cache_slots` |
+| 9 | end to end: each Session's tokens in Reproducible Mode equal those alone | the engine | TESTS | `batch_repro` |
+
+#### 8.2.8 Accuracy outside Reproducible Mode
+
+Decision 6: the other Sessions' picks change heat and so the Hot set, and a Session's picks that land on Cold Experts run the Host Variant (IQ2_XS on the CPU, Q8_K activations) instead of the Device Variant (bfp4_b/bfp8_b on the device). So a Session's quality can change with load. More Sessions also mean fewer slots (8.2.1: 591 at 1 × 128K, 584 at 32 × 4K, 527 at 32 × 16K).
+
+Expected direction of a Session's hot share (an estimate, no threshold):
+- **1 Session:** v1's, 5.5 % in the speed run.
+- **8 Sessions:** a little lower. Heat sums 8 sequences' picks, so the Hot set follows their common experts rather than one sequence's, and a tick comes every 8 tokens of a Session's.
+- **32 Sessions:** lower again: one tick per 32 tokens (8.2.6), the Hot set the mix of 32 sequences, and 7 fewer slots at TESTS' 32 × 4K (64 at 32 × 16K).
+
+The KL against the Teacher moves with the share of picks on the Host Variants, in either direction by numerics. `batch_quality` reports the Teacher segments' `kl`, `kl_p99`, `top1` and hot share in `one-session`, `idle` and `loaded`, and the differences; `batch_bench` reports the hot share at 1, 8 and 32 Sessions.
+
+#### 8.2.9 Work for ROWS
+
+| Part | Candidate Issue | Depends on | Proving test |
+|---|---|---|---|
+| Step fields and `check_step` (8.2.4) | plain part | — | host: every rule of 8.2.4 throws; empty fields behave as v1 |
+| step tables per row and Session: positions, window slots and targets folded per Session, valid lengths and ranges (`ranges2`, `ranges1` `[R, 2]`), `partner_rows2`, `state_src2`, `candidate_pin` (absolute blocks), `head_row` | plain part | Step fields | host: one Session's tables equal v1's byte for byte; several Sessions' tables against a host reference |
+| KV layout and allocation (8.2.2), `Config::sessions`, `position(session)`, `memory()` per Session | plain part | Step fields | device: allocated bytes equal 8.2.1's items; one Session's tensors are v1's shapes |
+| `reset(session)` | in the KV part | KV | device: a reset Session's compressor slots are reset, the others' bytes unchanged |
+| index list | no Issue: no op change (8.2.3) | step tables | the Sessions test |
+| indexer scorer over the span | plain part (attention wiring) | KV | device: a row's scores are independent of `kv_len`, the other rows and its region (B1's check plus a region shift) |
+| top-k per-row range | `TTMETAL-TOPK-ROW-RANGE` (tt-metal, built by the user) | — | its tt-metal test (Open issues); ttiom's device check after the package update |
+| candidates per-row range | `OP-INDEX-CANDIDATES-ROW-RANGE` | — | `test_index_candidates.cpp`: a row's output with a range equals the v1 call on that row's region alone |
+| ratio-2 compressor partner and state slots | plain part (attention wiring, existing `write_rows`) | step tables, KV | device: pooled rows and state bitwise equal to each Session run alone |
+| small rings, chunk ring and its copies through the scratch (`all160`, `in160`, `out2176`, `back160`); prefill-chunk Session bases and TILE-copy views | plain part | KV | device: a chunk after decode steps in Session 3 gives the same logits and KV as in Session 0 alone |
+| readbacks of the valid rows (L1 staging, `logit_rows`) | in the attention wiring | step tables | device: `logits()` rows equal one-Session runs |
+| the multi-session device test (the Sessions test) | plain part | all above | device, fixture-sized: ≥ 4 Sessions mixing decode rows, a score window and a short prompt, every Session's logits, KV and tables bitwise equal to the same Session alone in another slot; one Session equals v1 |
+
+Candidate names confirmed: `TTMETAL-TOPK-ROW-RANGE` (replaces `TTMETAL-TOPK-ROW-VALID-LEN`: it needs a start too). New: `OP-INDEX-CANDIDATES-ROW-RANGE`. Dropped: `OP-INDEX-LIST-ROW-BASE` (no per-row base needed), `TTMETAL-INDEXER-ROW-START` (no saving), `OP-COMPRESSOR-PARTNER` (`write_rows` does it).
 
 ### 8.3 Two to four cards
 
@@ -777,6 +967,12 @@ E1–E7 and E9–E11 ran on this machine's p150a on 2026-11-01; E8 was settled b
 | Back-to-back Promotions cost ≈ 1% of a decode step with the write gate, and the Cold Experts' time per layer leaves the I/O thread enough open gate to keep the SSD's pace (E11, stand-in segments on the Debug packages) | §§ 2, 3.8, 5.3 | CACHE (its Promotion throughput test, run beside a decode-like CQ0 loop) and PERF (Breakdown) |
 | The only threads before ENGINE's first thread are the libraries' load-time threads (Tracy's 4 with these packages) | § 2 | DENSE (DEVICE), `dense_device_threads` |
 
+**BATCH's experiments** (`002-ENGINE/BATCH/DESIGN`, § 8.2): B1 ran on this machine's p150a on 2026-11-13 (load 12.5), built against the installed RelWithDebInfo packages, tt-metal `ttiom/main` 21dfb03a74 (C++, `find_package(tt-nn CONFIG REQUIRED)`), under `scripts/device-run --device --timeout 600 --`; its times are not comparable one to one with the E-rows' Debug ones. Sources and logs are in `.cswd/issues/002-ENGINE/BATCH/DESIGN/experiments/B<n>/` (not committed). `experiments/B0/batch_budget.py` derives the numbers of § 8.2.1 and `batch_estimate.py` the estimates of § 8.2.5 (no device).
+
+| ID | Question | Command | Shapes | Result | Conclusion |
+|---|---|---|---|---|---|
+| B1 | Does `indexer_score_dsa` scale with the scored span when one key tensor holds 32 Sessions' regions, and is a row's score independent of `kv_len` and the other rows? Does `topk_large_indices` with one valid length keep a row's picks? | `build/b1_indexer` | q `[1,32,32,128]` and keys `[1,1,524320,128]` bfp8_b (FP4 values), weights `[1,1,32,32]` bf16, the engine's arguments (HiFi2, `chunk_start_idx` T − 32, `kv_len_tensor`, `row_kv_len_tensor`); one trace of 10 calls replayed with `kv_len` 4,096 … 524,288 written between replays; top-512 over `[32,16384]` bf16 of 64 levels | score 71.0 / 150.1 / 279.1 / 512.7 / 1,002.0 / 1,950.6 / 3,851.8 µs a call at 4K / 16K / 32K / 64K / 128K / 256K / 512K columns (≈ 41 µs + 7.27 ns a column); score + top-512 92.0 … 6,076.8 µs; row 0's 4,096 scores 0 differing between `kv_len` 524,288 and 4,096 with the other 31 rows' q, weights and lengths changed; top-512 of row 0: 0 of 512 differ when the other rows change, 503 (304 as a set) when the valid length grows from 4,096 to 16,384 with row 0 −inf past 4,096 | one scorer call over the span per index source; the top-k needs a per-row range (`TTMETAL-TOPK-ROW-RANGE`, § 8.2.3) |
+
 ## Open issues
 
 **Proposed tt-metal Issue.**
@@ -809,6 +1005,24 @@ E1–E7 and E9–E11 ran on this machine's p150a on 2026-11-01; E8 was settled b
 - **`indexer_score_dsa`** on the 1×1 mesh: checked by DENSE/INDEXER (§ 7 row 13), at HiFi2 with bf16 DEST, 7.5e-3 rel. L2 to fp64.
 - **Glossary:** the terms below await a Docs follow-up (`002-ENGINE/DOCS` is done); this Issue changes only this document.
 
+**BATCH (§ 8.2; `002-ENGINE/BATCH/DESIGN` proposes, the Driver captures under `002-ENGINE/BATCH/ROWS`).**
+
+- `TTMETAL-TOPK-ROW-RANGE`: `topk_large_indices` with an optional `row_range_tensor` `[R, 2]` u32 ROW_MAJOR in DRAM (start, length per row, read on the device at each dispatch, so a trace replays it), instead of `valid_length_tensor`. Expected: row r reads only columns `[start_r, start_r + length_r)` of its row, with work in proportion to its length; its k ids are absolute (start_r + j), −inf lanes `0xFFFFFFFF` as now; and its ids, order included, equal `start_r` + the ids of the same `length_r` values in a one-row input at columns `[0, length_r)` with `valid_length` `length_r`, whatever the other rows' values, ranges and the row count (the row-to-core split must not change a row's bits). Proving test: in tt-metal's `topk_large_indices` tests, 32 rows of tied bf16 values (64 levels) at distinct starts and lengths (including length 0 < k and a length past 2¹⁷), each row compared bit for bit with its one-row call, eager and replayed in a trace with the ranges rewritten between replays. ttiom needs it at k = 512 (rows of the top-512) and k = 2,048 (layer 20's blocks), § 8.2.3.
+- `OP-INDEX-CANDIDATES-ROW-RANGE` (ttiom op change): `candidate_block_maxima` and `mask_candidate_blocks` take the same per-row `[start, length)` table instead of one `valid_len`; a row's output over its range equals the v1 call on that row's region alone (`test_index_candidates.cpp`).
+- Not proposed (rejected in § 8.2.3): `OP-INDEX-LIST-ROW-BASE` (only the per-session fallback of the top-k would need it), `TTMETAL-INDEXER-ROW-START`, `OP-COMPRESSOR-PARTNER`.
+
+**Changes to BATCH's sibling Specs** (DESIGN decides; the Driver propagates them):
+
+| Spec | Section | Change |
+|---|---|---|
+| `002-ENGINE/BATCH/ROWS` | § Split | `OP-INDEX-LIST-ROW-BASE`, `TTMETAL-INDEXER-ROW-START` and `OP-COMPRESSOR-PARTNER` are dropped; `TTMETAL-TOPK-ROW-VALID-LEN` becomes `TTMETAL-TOPK-ROW-RANGE`; `OP-INDEX-CANDIDATES-ROW-RANGE` and a "rings and chunk ring" part are added; the parts and tests are § 8.2.9's |
+| `002-ENGINE/BATCH/ROWS` | § Scope (per-session KV) | the index keys' TILE copy moves from `Runtime::shared` into `KvState`; Sessions are regions inside each KV Group tensor, rings of 160 slots plus one chunk ring at `sessions` > 1 (§ 8.2.2) |
+| `002-ENGINE/BATCH/MOE-SESSIONS` | § Interfaces | the per-row fields are `Step::sessions` (`int32_t`), `positions` (`int64_t`) and `modes` (`Mode`), set together; a mixed step's `mode` and `start_pos` are row 0's (§ 8.2.4) |
+| `002-ENGINE/BATCH/ENGRAM-SESSIONS` | § Interfaces | the same field names; its consecutive-rows need is `check_step` rule 3 (§ 8.2.4) |
+| `002-ENGINE/BATCH/SCHEDULER` | § Request loop (Steps), § Backend seam | the step choice follows § 8.2.5: chunks and 32-row steps alternate, chunk turns round-robin among prefilling Sessions, parts oldest-ready first and never split, one part per Session per step, rows ordered score windows, short prompts, decode rows; a part is decode 1, score ≤ 16, short prompt ≤ 32 rows; `docs/engine.md`'s `prefill.chunk_tokens` row recommends 512 at `sessions` > 1 for decode latency |
+| `002-ENGINE/BATCH/DEVICE-BACKEND` | § Seam calls (floor check), § engine_sessions4 | the floor is 2 slots in every layer (the Placement's smallest layer); run 3's configuration is `sessions=32` at the default `context_length` 131,072 (15.15 GB of KV allocated, 40 slots, a layer with 0); a mixed `window` step sets `modes` per row and `logit_rows` for the score parts (§§ 8.2.1, 8.2.4) |
+| `002-ENGINE/BATCH/TESTS` | § The four checks, § The reports | every `sessions=32` case also sets `context_length=4096` (the default 131,072 fails at startup at 32 Sessions); `batch_bench` runs N = 1, 8, 32 at `context_length` 131,072, 16,384 and 4,096 (591, 591 and 584 slots, § 8.2.1) |
+
 ## Proposed glossary terms
 
 **Slot**:
@@ -825,3 +1039,12 @@ The point between steps where finished Promotions become Hot Experts and their E
 
 **Write Gate**:
 The switch through which the Step Thread lets the Promotion I/O thread call tt-metal only while the step makes no device call that the device waits for.
+
+**Session**:
+One of the engine's `sessions` sets of per-request device and host state (KV region, positions, compressor state, Engram look-back, MoE counters) in which one request runs from admission to its final.
+
+**Session Limit**:
+The number of Sessions the engine serves at once, the `sessions` key; further requests queue.
+
+**Part**:
+A request's rows in one shared 32-row step: a decode row, a Score Window or a prompt tail of at most 32 rows.

@@ -34,6 +34,7 @@
 #include "dense/stages/hc_shared.hpp"
 #include "dense/stages/identity.hpp"
 #include "dense/stages/stage.hpp"
+#include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/row_write.hpp"
 #include "ttiom/ops/tile_row_write.hpp"
 
@@ -102,7 +103,7 @@ public:
         if (env_.R == kHeadRows) {
             hc::pre(b.streams, hc_.pre_mix, head_in_);
             top_point("final.x", head_in_);
-            block_norm(head_in_, env_.weights.top("norm.weight"), norm_eps_, head_x_);
+            ops::block_norm(head_in_, env_.weights.top("norm.weight"), norm_eps_, head_x_);
         } else {
             // Over all R rows, on HC's scratch and attn_in (idle in segment H), then the norm of the last valid row
             // into row 0 by head_row; rows 1-31 stay zero from the allocation. No program sees the valid rows.
@@ -112,7 +113,7 @@ public:
                 ttnn::copy(last_row_padded(hc_.hc_pre_out), head_in_);
                 top_point("final.x", head_in_);
             }
-            block_norm(hc_.hc_pre_out, env_.weights.top("norm.weight"), norm_eps_, b.attn_in);
+            ops::block_norm(hc_.hc_pre_out, env_.weights.top("norm.weight"), norm_eps_, b.attn_in);
             ops::write_tile_rows(ttnn::untilize(b.attn_in), env_.tables.head_row(), head_x_);
         }
         top_point("final.norm", head_x_);

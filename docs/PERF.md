@@ -448,3 +448,17 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 
 - The sweep fits ≈ 14 µs fixed (the launch, two NoC hops and the reducer's rsqrt) + ≈ 0.8 µs per W tile of a unit + ≈ 0.27 µs per reducer slot, so the default C moved from 20 (26.3 µs, the first run) to 32; around it the curve is flat, and the fixed part bounds the call.
 - Accuracy on golden s2, layer 1, R = 32, W = 5120, `layers.1.attn_norm.weight` (`dense_op_block_norm_long`): every value equals bf16 to nearest even of a host fp64 evaluation, 0 at a rounding boundary; 0 values differ from `dense::block_norm`. A host reference on x read at TF32 misses 5,667 of the 163,840 values.
+
+### HC's block norms on block_norm (`002-ENGINE/PERF-EXTRAS/HC-BLOCK-NORM`)
+
+2026-11-13, `segment_profile --segments all`: `attn_norm`, `ffn_norm` and the final norm on `ttiom::ops::block_norm` instead of the 13-program composite `dense::block_norm`. Before: the base `31a5142` (profiler off `20261113-015249`, load 5.3–4.3, io full avg60 0.4–3.4). After: `6fef4bf` (profiler off `20261113-015316`, load 6.4–5.4, io full avg60 2.8–4.8; profiled `20261113-015345`, load 4.2, io full avg60 3.8), run back to back. µs of device time + gap per segment replay.
+
+| | before | after |
+|---|---|---|
+| A_3 block norms (`hc_attn` + `hc_ffn`) | ≈ 176 (2 × 13 programs; MEASURE's `20261112-143320`) | **46.5** (2 × 22.7 + gaps) |
+| A_3 HC Σ (`hc_attn` / `hc_ffn` / `ffn_hc_post`) | 438.6 | **316.1** (119.3 / 158.9 / 37.8) |
+| step mode, the 81 block norms over the step | ≈ 6.6 ms + H's | **1.89 ms** |
+| profiler off, Σ of the 81 best replay walls (ms) | 73.190 | **68.832** (−4.36; A 62.03 → 57.74, H 3.43 → 3.37) |
+| profiler off, step wall (median, ms) | 73.06 | **68.48** |
+
+- The op runs at 22.7 µs in the step against 24.4 µs in `opbench` (`block_norm/op-r32`); the gap before it is ≈ 0.55 µs. `ttiom-eval repro` identical (`20261113-015619-repro`).

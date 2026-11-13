@@ -12,6 +12,7 @@
 #include "dense/hc.hpp"
 #include "dense/stages/hc_shared.hpp"
 #include "dense/stages/stage.hpp"
+#include "ttiom/ops/block_norm.hpp"
 
 namespace ttiom::dense {
 
@@ -46,7 +47,7 @@ public:
         env_.point("attn.mix.post", layer, hc_.attn_mix_post, mix_point_map(kStreams));
         env_.point("attn.mix.comb", layer, hc_.attn_mix_comb, mix_point_map(kStreams * kStreams));
         hc::pre(b.streams, mix, hc_.hc_pre_out);
-        block_norm(hc_.hc_pre_out, *w.norm, norm_eps_, b.attn_in);
+        ops::block_norm(hc_.hc_pre_out, *w.norm, norm_eps_, b.attn_in);
         env_.point("attn.x", layer, b.attn_in);
     }
 

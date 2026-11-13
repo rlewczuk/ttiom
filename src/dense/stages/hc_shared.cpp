@@ -74,7 +74,7 @@ HcBuffers hc_buffers(StageEnv& env) {
             b.add(name, zeros(env, kStreams * kStreams * hc::kColumnPitch, mix_memory(env)));
         }
         b.add("one_hot_pre_mix", one_hot(env));
-        // DRAM at every R: block_norm's row_sum reads hc_pre_out through a DRAM page view.
+        // DRAM at every R: in L1 the norm is ≈ 0.5 µs faster (opbench block_norm/op-r32-l1in), not worth L1 at R = 32.
         b.add("hc_pre_out", zeros(env, env.args.dim, tt::tt_metal::MemoryConfig{}));
         b.add("hc_mixes", zeros(env, hc::kMixes, mix_memory(env)));
     }

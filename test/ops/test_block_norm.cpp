@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -34,6 +35,7 @@
 #include "dense/weights.hpp"
 #include "device_fixture.hpp"
 #include "golden.hpp"
+#include "ops/block_norm/block_norm_detail.hpp"
 #include "ops/block_norm/partition.hpp"
 #include "test_paths.hpp"
 #include "ttiom/loader/device_pack.hpp"
@@ -42,13 +44,14 @@
 using ttiom::ops::detail::block_norm_l1_bytes;
 using ttiom::ops::detail::block_norm_partition;
 using ttiom::ops::detail::BlockNormPartition;
+using ttiom::ops::detail::kBlockNormChunksByWidth;
 using ttiom::ops::detail::kBlockNormL1Budget;
 using ttiom::ops::detail::kBlockNormMinChunkTiles;
 
 namespace {
 
 constexpr std::pair<std::uint32_t, std::uint32_t> kGrids[] = {{11, 10}, {13, 10}, {8, 8}, {7, 9}, {1, 1}};
-constexpr std::uint32_t kWidths[] = {128, 512, 1280, 5120};
+constexpr std::uint32_t kWidths[] = {128, 512, 1280, 2048, 5120};  // 2048: no table entry
 
 // Every unit (t, c) is run once, each core's units are contiguous, the cores' loads differ by at most one, and no core
 // gets more units than it has scale slots (C).
@@ -86,15 +89,24 @@ TEST_CASE("partition: every unit once, C fixed by (W, grid), L1 within budget") 
             CHECK(wt % p32.chunks == 0);
             CHECK(p32.chunk_tiles * p32.chunks == wt);
             CHECK(p32.chunks <= grid);
-            CHECK((p32.chunks == 1 || p32.chunk_tiles >= kBlockNormMinChunkTiles));
             CHECK(p32.l1_bytes == block_norm_l1_bytes(wt, p32.chunks));
             CHECK(p32.l1_bytes <= kBlockNormL1Budget);
-            // The largest such divisor: every larger divisor of Wt breaks a rule.
-            for (std::uint32_t c = p32.chunks + 1; c <= wt; ++c) {
-                if (wt % c == 0) {
-                    CHECK(
-                        (c > grid || wt / c < kBlockNormMinChunkTiles ||
-                         block_norm_l1_bytes(wt, c) > kBlockNormL1Budget));
+            const auto* entry = std::find_if(
+                std::begin(kBlockNormChunksByWidth), std::end(kBlockNormChunksByWidth), [&](const auto& e) {
+                    return e.width_tiles == wt;
+                });
+            if (entry != std::end(kBlockNormChunksByWidth) && entry->chunks <= grid &&
+                block_norm_l1_bytes(wt, entry->chunks) <= kBlockNormL1Budget) {
+                CHECK(p32.chunks == entry->chunks);  // the tuned entry
+            } else {
+                // The fallback: the largest such divisor; every larger divisor of Wt breaks a rule.
+                CHECK((p32.chunks == 1 || p32.chunk_tiles >= kBlockNormMinChunkTiles));
+                for (std::uint32_t c = p32.chunks + 1; c <= wt; ++c) {
+                    if (wt % c == 0) {
+                        CHECK(
+                            (c > grid || wt / c < kBlockNormMinChunkTiles ||
+                             block_norm_l1_bytes(wt, c) > kBlockNormL1Budget));
+                    }
                 }
             }
             for (const std::uint32_t rows : {32U, 64U, 2048U, 32 * grid}) {
@@ -115,8 +127,10 @@ TEST_CASE("partition: every unit once, C fixed by (W, grid), L1 within budget") 
 TEST_CASE("partition: the defaults on the p150a's grid") {
     CHECK(block_norm_partition(32, 5120, 11, 10).chunks == 32);
     CHECK(block_norm_partition(32, 1280, 11, 10).chunks == 8);
-    CHECK(block_norm_partition(32, 512, 11, 10).chunks == 2);
-    CHECK(block_norm_partition(32, 128, 11, 10).chunks == 1);
+    CHECK(block_norm_partition(32, 512, 11, 10).chunks == 8);
+    CHECK(block_norm_partition(32, 128, 11, 10).chunks == 4);
+    CHECK(block_norm_partition(32, 2048, 11, 10).chunks == 8);  // no entry: the fallback rule
+    CHECK(block_norm_partition(32, 512, 2, 2).chunks == 2);     // the entry exceeds the grid: the fallback rule
     const BlockNormPartition p = block_norm_partition(32, 5120, 11, 10);
     CHECK(p.chunk_tiles == 5);
     CHECK(p.cores == 32);
@@ -135,6 +149,14 @@ TEST_CASE("partition: overrides that divide Wt and fit the grid") {
         CHECK(p.chunk_tiles == 160 / c);
         check_deal(p, 110);
         check_deal(block_norm_partition(2048, 5120, 11, 10, c), 110);
+    }
+    for (const auto& [width, c] : {std::pair{512U, 8U}, std::pair{128U, 4U}}) {
+        CAPTURE(width);
+        const BlockNormPartition p = block_norm_partition(32, width, 11, 10, c);
+        CHECK(p.chunks == c);
+        CHECK(p.chunk_tiles == width / 32 / c);
+        check_deal(p, 110);
+        check_deal(block_norm_partition(2048, width, 11, 10, c), 110);
     }
 }
 
@@ -465,7 +487,8 @@ TEST_CASE("device: R = 2048, L1 tensors and W = 128, 512, 1280") {
     CHECK_MESSAGE(differ == 0, differ, " of the 64 repeats differ from R = 32");
     CHECK(bitwise_equal(Site(x, kW, l1).call(pack_weight(l1), eps), once));
 
-    // The attention stage's widths (indexer k_norm, kv_norm and the compressor's, q_norm): C = 1, 2, 8 on the p150a.
+    // The attention stage's widths (indexer k_norm, kv_norm and the compressor's, q_norm): C = 4, 8, 8 on the p150a
+    // (kBlockNormChunksByWidth); the output equals the composite's bitwise.
     for (const std::uint32_t width : {128U, 512U, 1280U}) {
         CAPTURE(width);
         const std::string what = "W = " + std::to_string(width);
@@ -476,7 +499,43 @@ TEST_CASE("device: R = 2048, L1 tensors and W = 128, 512, 1280") {
         check_accuracy(what, got, reference(xw, ww.v, eps), width);
         const Differ d = against_composite(site, ww, eps, got);
         MESSAGE(what, ": ", d.differ, " values differ from dense::block_norm, ", d.far, " by more than one bf16 ulp");
-        CHECK(d.far == 0);
+        CHECK(d.differ == 0);
+    }
+}
+
+// kBlockNormChunksByWidth changed C at W = 128 (1 -> 4) and 512 (2 -> 8), which changes the fp32 order of the
+// statistic: on many real rows both C round every value as fp64 does but for rounding-boundary ties, so neither is less
+// exact.
+TEST_CASE("device: W = 128, 512 on golden c1 rows, the tuned C and the earlier one against fp64") {
+    static const ttiom::test::dense::Golden g = ttiom::test::dense::Golden::open("c1");
+    const auto rows = static_cast<std::uint32_t>(std::min<std::int64_t>(2048, g.n_tokens() / 32 * 32));
+    REQUIRE(rows >= 1024);
+    const Floats src = g.rows(1, "in", 0, rows).data;
+    const std::size_t src_width = src.size() / rows;
+    const float eps = norm_eps();
+    for (const auto& [width, earlier] : {std::pair{128U, 1U}, std::pair{512U, 2U}}) {
+        CAPTURE(width);
+        const std::string what = "c1 W = " + std::to_string(width);
+        Floats x(std::size_t{rows} * width);
+        for (std::size_t r = 0; r < rows; ++r) {
+            std::copy_n(&src[r * src_width], width, &x[r * width]);
+        }
+        const Weight w = random_weight(width, width);
+        const Site site(x, width);
+        const Floats got = site.call(w, eps);
+        REQUIRE(block_norm_partition(rows, width, 11, 10).chunks != earlier);
+        ttiom::ops::detail::block_norm(site.in, w.t, eps, site.out, earlier);
+        const Floats before = site.out.to_vector<float>();
+        const std::vector<double> want = reference(x, w.v, eps);
+        const Matches now = check_accuracy(what, got, want, width);
+        const Matches then = check_accuracy(what + " earlier C", before, want, width);
+        std::size_t differ = 0;
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            differ += static_cast<std::size_t>(
+                std::bit_cast<std::uint32_t>(got[i]) != std::bit_cast<std::uint32_t>(before[i]));
+        }
+        MESSAGE(what, ": ", differ, " values differ from the earlier C");
+        CHECK(differ <= now.boundary + then.boundary);
     }
 }
 

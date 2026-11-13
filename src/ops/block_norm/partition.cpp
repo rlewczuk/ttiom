@@ -3,6 +3,7 @@
 #include "ops/block_norm/partition.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 
@@ -52,10 +53,20 @@ BlockNormPartition block_norm_partition(
     }
     if (chunks == 0) {
         chunks = 1;
-        for (std::uint32_t c = std::min(grid, wt); c > 1; --c) {
-            if (wt % c == 0 && wt / c >= kBlockNormMinChunkTiles && block_norm_l1_bytes(wt, c) <= kBlockNormL1Budget) {
-                chunks = c;
-                break;
+        const auto* entry = std::find_if(
+            std::begin(kBlockNormChunksByWidth), std::end(kBlockNormChunksByWidth), [&](const BlockNormChunks& e) {
+                return e.width_tiles == wt;
+            });
+        if (entry != std::end(kBlockNormChunksByWidth) && entry->chunks <= grid &&
+            block_norm_l1_bytes(wt, entry->chunks) <= kBlockNormL1Budget) {
+            chunks = entry->chunks;
+        } else {
+            for (std::uint32_t c = std::min(grid, wt); c > 1; --c) {
+                if (wt % c == 0 && wt / c >= kBlockNormMinChunkTiles &&
+                    block_norm_l1_bytes(wt, c) <= kBlockNormL1Budget) {
+                    chunks = c;
+                    break;
+                }
             }
         }
     } else if (wt % chunks != 0 || chunks > grid) {

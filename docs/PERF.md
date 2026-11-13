@@ -669,6 +669,17 @@ Profiled `--segments all`: before `20261113-055137` (ttiom `6c8588c`, the same s
 
 - The plan's estimate was 0.2–0.55 ms per step of A_L; the −0.92 of `device_a_ms` is within the spread of one run each. `ttiom-eval repro` identical (`20261113-084919-repro`).
 
+### ffn_add as one add (`002-ENGINE/PERF-EXTRAS/MOE-COMBINE-ADD-FUSE`)
+
+2026-11-13, tt-metal packages `0.81.0~dev20261013+1141.a80ac370e1`. ffn_add is one `ttnn::add` with `fast_and_approximate_mode = false` (binary_ng's SFPU kernel, every operand unpacked to fp32) instead of Typecast(shared_out → fp32) + BinaryNg: in each A_L (but A_0) and H, `segment_profile`'s zero-MoE trace runs Copy (moe_combine) → BinaryNg 5.8 µs → HcPost, 2 programs instead of 3 (the engine's real combine: 3 instead of 4); the gap after the Copy is 2.2 µs (profiled, `20261113-153033`). Bits unchanged. `segment_profile --segments all --profiler off`, before the base `83772b5` (`20261113-152918`, load 15.8–12.5, io full avg60 1.2–5.4), after `523f0d2` (`20261113-152940`, load 11.5–9.3, io 5.0–7.6), back to back:
+
+| | before | after |
+|---|---|---|
+| Σ of the 81 best replay walls (ms) | 60.311 (A 49.217, B 7.725, H 3.369) | **59.972** (A 48.886, B 7.719, H 3.367; −0.339) |
+| step wall (median, ms) | 59.89 | **59.56** |
+
+- `ttiom-eval speed`, base (`20261113-153132-speed`) then tip (`20261113-153539-speed`): decode 9.70 → **9.75** tok/s, p50 103.10 → 102.55 ms, `device_a_ms` per decode step 56.861 → 56.826, `cache_slots` 596 both (prefill 59.8 → 88.0, `cold_ms`-bound spread). `ttiom-eval repro` identical (`20261113-153817-repro`).
+
 ### Recorded sweep (`002-ENGINE/PERF/POLICY-TUNE`)
 
 2026-11-12/13, ttiom at `ab14a8a` (baselines) and `c065e50` (candidates; the engine's code differs only in the default under test), both before ENGRAM-DECODE-WAIT's `cache.staging_mib` 1 (these ran at 16), RelWithDebInfo, tt-metal packages 21dfb03a74, PCIe Gen4 x4; every speed run traced, one engine each, `ready.cache_slots` 593 (553 Hot + 40 spares, layer 0 47). Traces and tables in `$TTIOM_DATA_DIR/eval/policy-tune/` (not committed).

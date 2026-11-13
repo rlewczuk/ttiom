@@ -6,7 +6,6 @@
 
 #include <cstdint>
 
-#include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 
@@ -32,15 +31,20 @@ public:
 
     void run(int layer) override {
         Buffers& b = env_.buffers;
-        // shared_out widened to fp32 first (a transient): with a bf16 operand, binary_ng reads the fp32 one at TF32
-        // (FFN-ADD-TF32: 445,080 of 7,203,840 values differed). Two fp32 operands take the SFPU's fp32 add, and the
+        // One program. A mixed bf16/fp32 add takes binary_ng's FPU kernel by default, which reads the fp32 operand at
+        // TF32 (FFN-ADD-TF32: 445,080 of 7,203,840 values differed). fast_and_approximate_mode = false takes the SFPU
+        // kernel for any dtype pair: every operand unpacks to fp32 DST (bf16 widens exactly), the add is fp32, and the
         // packer rounds to bf16 RNE.
         ttnn::add(
             b.moe_out,
-            ttnn::typecast(*shared_out_, ttnn::DataType::FLOAT32),
+            *shared_out_,
             ttnn::DataType::BFLOAT16,
             std::nullopt,
-            b.ffn_out);
+            b.ffn_out,
+            {},
+            {},
+            {},
+            /*fast_and_approximate_mode=*/false);
         env_.point("ffn.out", layer, b.ffn_out);
     }
 

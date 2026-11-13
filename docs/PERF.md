@@ -695,6 +695,19 @@ Profiled `--segments all`: before `20261113-055137` (ttiom `6c8588c`, the same s
 
 - `ttiom-eval speed`, base (`20261113-153132-speed`) then tip (`20261113-153539-speed`): decode 9.70 → **9.75** tok/s, p50 103.10 → 102.55 ms, `device_a_ms` per decode step 56.861 → 56.826, `cache_slots` 596 both (prefill 59.8 → 88.0, `cold_ms`-bound spread). `ttiom-eval repro` identical (`20261113-153817-repro`).
 
+### Engram's key without a cast (`002-ENGINE/ENGRAM-FP32-CAST`)
+
+2026-11-13, tt-metal packages `0.81.0~dev20261013+1141.a80ac370e1`. At R = 32 `EngramStage::add` reads key straight from bf16 kv (multiply's SFPU kernel unpacks a bf16 operand to fp32 exactly) and casts only value to fp32 (addcmul needs one dtype): the Typecast is 160 tiles instead of 800. Bits unchanged (`engram_device`, `engram_full` metric lines identical). Before: the base `e41f6e8`, after: `1ae2e71` (the run directories' `ttiom_commit` says `1ae2e71` for both: the base binary ran from the Worktree). Per layer, profiled (`--segments layers=1,14`, before `20261113-230934`, after `20261113-230542`, load 13.2–6.1, io full avg60 1.6–3.5), device µs at A_1 (A_14 alike): Typecast 16.0 → **3.3**, `k·k` 22.3 → **15.2**, `h·k` 21.9 → **18.4**; stage `engram` device + gap 920.9 → **896.9** (A_14 921.6 → 898.7). `--segments layers=1,14 --profiler off --replays 20`, back to back, before `20261113-225939` (load 12.4–9.8, io 3.4–5.5), after `20261113-230248` (load 13.5–10.7, io 2.3–4.0), best (median) replay walls, µs:
+
+| | before | after |
+|---|---|---|
+| A_1 | 2020.5 (2025.2) | **1996.6** (2003.5) |
+| A_14 | 2359.2 (2371.8) | **2342.3** (2348.3) |
+| B_1, B_14 (noise reference) | 191.4, 190.3 | 189.2, 191.2 |
+| step wall (median, ms) | 58.96 | **58.89** |
+
+- A_1 + A_14 best: −40.8 µs per Decode step (median −45.2); B_1 + B_14 −1.3. `ttiom-eval repro` identical (`20261113-231137-repro`).
+
 ### Recorded sweep (`002-ENGINE/PERF/POLICY-TUNE`)
 
 2026-11-12/13, ttiom at `ab14a8a` (baselines) and `c065e50` (candidates; the engine's code differs only in the default under test), both before ENGRAM-DECODE-WAIT's `cache.staging_mib` 1 (these ran at 16), RelWithDebInfo, tt-metal packages 21dfb03a74, PCIe Gen4 x4; every speed run traced, one engine each, `ready.cache_slots` 593 (553 Hot + 40 spares, layer 0 47). Traces and tables in `$TTIOM_DATA_DIR/eval/policy-tune/` (not committed).

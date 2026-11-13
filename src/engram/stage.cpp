@@ -234,35 +234,45 @@ void EngramStage::add(int layer, ttnn::Tensor& streams) {
         s.wkv->run(x, w.wkv, s.wkv_out);
     }
 
-    // model.py 355-360, per (row, stream), in fp32: every binary op has fp32 operands only (a bf16 operand next to
-    // an fp32 one makes the fp32 one TF32, ffn_add.cpp's note), so key and value are cast first. One 32-row block at a
-    // time: within a tile row, stream j of the streams and key block j of kv are contiguous page ranges, so the 4
-    // streams are dim 1 of page views and need no slices.
+    // model.py 355-360, per (row, stream), in fp32. multiply takes binary_ng's SFPU kernel for any float dtype pair:
+    // a bf16 operand unpacks to fp32 DST (it widens exactly), so the products of bf16 key are those of key cast to
+    // fp32 (the TF32 read of ffn_add.cpp's note is ADD's FPU default). addcmul needs one dtype for all its inputs
+    // (ternary.cpp, TT_FATAL), so value is cast to fp32. At R = 32 key is read from kv as is; at R > 32 key stream 2
+    // straddles kv's two parts, so key and value are gathered into kv32 by the cast. One 32-row block at a time:
+    // within a tile row, stream j of the streams and key block j of kv are contiguous page ranges, so the 4 streams
+    // are dim 1 of page views and need no slices.
     const ttnn::Shape four({1, kStreams, 32, kDim});
     const ttnn::Shape one({1, 1, 32, kDim});
-    const ttnn::Tensor k = hc::page_view(st.kv32, four);
+    const auto parts = static_cast<std::uint32_t>(s.kv.size());
+    const ttnn::Tensor k = hc::page_view(parts == 1 ? s.kv.front() : st.kv32, four);
     const ttnn::Tensor v = hc::page_view(st.kv32, one, kStreamsPages);
     const ttnn::Tensor ph = hc::page_view(st.P, four, 0);
     const ttnn::Tensor pk = hc::page_view(st.P, four, kStreamsPages);
     const ttnn::Tensor pd = hc::page_view(st.P, four, 2 * kStreamsPages);
     const ttnn::Shape gates({1, kStreams, 32, 1});
     const float inv_sqrt_dim = 1.0f / std::sqrt(static_cast<float>(kDim));
-    const auto parts = static_cast<std::uint32_t>(s.kv.size());
     const std::uint64_t part_pages = kKvPages / parts;
     const ttnn::Shape part({1, 1, 32, kKvWidth / parts});
     for (std::uint32_t b = 0; b < static_cast<std::uint32_t>(R) / 32; ++b) {
         const ttnn::Tensor h = hc::page_view(streams, four, kStreamsPages * b);  // the output, in place
-        // Block b of each kv part into its columns of kv32 (one typecast at R = 32, one per part at R > 32).
-        for (std::uint32_t c = 0; c < parts; ++c) {
-            ttnn::typecast(
-                hc::page_view(s.kv[c], part, part_pages * b),
-                ttnn::DataType::FLOAT32,
-                std::nullopt,
-                hc::page_view(st.kv32, part, part_pages * c));
+        if (parts == 1) {
+            // R = 32, so b = 0: value only.
+            ttnn::typecast(hc::page_view(s.kv.front(), one, kStreamsPages), ttnn::DataType::FLOAT32, std::nullopt, v);
+        } else {
+            // Block b of each kv part into its columns of kv32.
+            for (std::uint32_t c = 0; c < parts; ++c) {
+                ttnn::typecast(
+                    hc::page_view(s.kv[c], part, part_pages * b),
+                    ttnn::DataType::FLOAT32,
+                    std::nullopt,
+                    hc::page_view(st.kv32, part, part_pages * c));
+            }
         }
+        // fast_and_approximate_mode = false keeps the two multiplies of bf16 key on the SFPU, should MUL's default
+        // change (the FPU reads the fp32 operand at TF32).
         ttnn::multiply(h, h, std::nullopt, std::nullopt, ph);
-        ttnn::multiply(k, k, std::nullopt, std::nullopt, pk);
-        ttnn::multiply(h, k, std::nullopt, std::nullopt, pd);
+        ttnn::multiply(k, k, std::nullopt, std::nullopt, pk, {}, {}, {}, /*fast_and_approximate_mode=*/false);
+        ttnn::multiply(h, k, std::nullopt, std::nullopt, pd, {}, {}, {}, /*fast_and_approximate_mode=*/false);
         ttnn::multiply(pd, w.qk, std::nullopt, std::nullopt, pd);
         // [1,12,32,1]: tile rows 0-3 Σ h², 4-7 Σ k², 8-11 Σ h·k·qk, one reduce over the 12 tile rows.
         const ttnn::Tensor sums = ttnn::sum(st.P, -1, true);

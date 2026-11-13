@@ -46,8 +46,8 @@ struct State {
     std::map<int, Weights> layers;
     std::vector<std::unique_ptr<Shape>> shapes;
     // add's fp32 TILE scratch for one 32-row block, shared by both shapes and layers: kv32 [1,1,32,25600] the
-    // block's key ‖ value cast to fp32; P [1,12,32,5120] the products h·h, k·k and h·k·qk of the 4 streams, whose row
-    // sums are taken in one reduce.
+    // block's key ‖ value cast to fp32 (at R = 32 only its value columns are used); P [1,12,32,5120] the products h·h,
+    // k·k and h·k·qk of the 4 streams, whose row sums are taken in one reduce.
     ttnn::Tensor kv32, P;
     std::vector<std::byte> zeros;                  // one chunk of staging rows of zeros, the source of padding writes
     std::function<void(int layer, int R)> on_add;  // testing::on_add

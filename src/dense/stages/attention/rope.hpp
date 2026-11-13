@@ -53,12 +53,12 @@ struct RopeScratch {
 };
 RopeScratch rope_scratch(ttnn::MeshDevice&, std::uint32_t heads, std::uint32_t R);
 
-// Rotates the last 64 dims of every head of x [1,H,R,D] (bf16 TILE, DRAM-interleaved, D a multiple of 32 above 64)
-// in place by cos/sin [1,1,R,64] TILE, the inverse rotation with trans_mat(env, true); HiFi4, fp32 accumulation. Those
-// dims are tile columns D/32 − 2 and D/32 − 1 of each head's tile rows, so on x's ROW_MAJOR page view
-// [1, H·R/32, D/32, 1024] (hc::page_view) they are two rows: a slice of them (into scratch.rot's view: a slice and a
-// copy; without scratch.rot a transient viewed as TILE), rotary_embedding_llama (its result a transient: it takes no
-// output) and a slice_write of that back; 4 programs with scratch.rot, 3 without.
+// Rotates the last 64 dims of every head of x [1,H,R,D] (bf16 TILE, DRAM- or L1-interleaved, D a multiple of 32 above
+// 64) in place by cos/sin [1,1,R,64] TILE, the inverse rotation with trans_mat(env, true); HiFi4, fp32 accumulation.
+// Those dims are tile columns D/32 − 2 and D/32 − 1 of each head's tile rows, so on x's ROW_MAJOR page view [1, H·R/32,
+// D/32, 1024] (hc::page_view) they are two rows: a slice of them (into scratch.rot's view: a slice and a copy; without
+// scratch.rot a transient viewed as TILE), rotary_embedding_llama (its result a transient: it takes no output) and a
+// slice_write of that back; 4 programs with scratch.rot, 3 without.
 void rope(
     const ttnn::Tensor& x,
     const ttnn::Tensor& cos,

@@ -160,7 +160,7 @@ void rope(
     if (scratch.rot) {
         ttnn::slice(rows(x, tiles), begin, end, step, std::nullopt, rows(*scratch.rot, rope_tiles));
         rot = *scratch.rot;
-    } else {  // a fresh DRAM-interleaved tensor: its page 0 is in bank 0, as page_view needs
+    } else {  // a fresh interleaved tensor in x's memory (DRAM or L1): its page 0 is in bank 0, as page_view needs
         rot_rows = ttnn::slice(rows(x, tiles), begin, end, step);
         rot = hc::page_view(rot_rows, ttnn::Shape({1, shape[1], shape[2], kRopeDim}));
     }

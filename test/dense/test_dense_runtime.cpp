@@ -605,6 +605,59 @@ TEST_CASE("ds::Linear at a 256-row chunk: wq_a and w1 as today's interleaved cal
     }
 }
 
+// attention.cpp's o at R = 32 in L1: its wo_a groups and attn::rope's ROW_MAJOR rows are page views of it.
+TEST_CASE("hc::page_view of an L1-interleaved tensor: the same pages as of a DRAM copy; sharded refused") {
+    namespace hc = ttiom::dense::hc;
+    constexpr std::uint32_t H = 64, R = 32, D = 512, G = 8;
+    std::vector<bfloat16> v(std::size_t{H} * R * D);
+    for (std::size_t i = 0; i < v.size(); ++i) {  // finite normal bf16 bit patterns, no period of a power of two
+        v[i] = std::bit_cast<bfloat16>(static_cast<std::uint16_t>(0x0080 + (i % 32'507)));
+    }
+    const auto make = [&](const tt::tt_metal::MemoryConfig& mc) {
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape({1, H, R, D}),
+            tt::tt_metal::TensorLayout(ttnn::DataType::BFLOAT16, tt::tt_metal::PageConfig(ttnn::Layout::TILE), mc));
+        return ttnn::Tensor::from_vector(std::vector<bfloat16>(v), spec, &device());
+    };
+    const auto bits = [](const ttnn::Tensor& t) {
+        std::vector<std::uint16_t> b;
+        for (const bfloat16 x : t.to_vector<bfloat16>()) {
+            b.push_back(std::bit_cast<std::uint16_t>(x));
+        }
+        return b;
+    };
+    const ttnn::Tensor l1 = make(ttnn::L1_MEMORY_CONFIG), dram = make(tt::tt_metal::MemoryConfig{});
+    REQUIRE(l1.memory_config() == ttnn::L1_MEMORY_CONFIG);
+
+    // wo_a's groups [1,8,32,4096]: group g's row r is heads 8g .. 8g+7's row r, side by side.
+    const ttnn::Tensor groups = hc::page_view(l1, ttnn::Shape({1, G, R, H / G * D}));
+    CHECK(groups.memory_config() == ttnn::L1_MEMORY_CONFIG);
+    std::vector<std::uint16_t> want(v.size());
+    for (std::uint32_t h = 0; h < H; ++h) {
+        for (std::uint32_t r = 0; r < R; ++r) {
+            for (std::uint32_t d = 0; d < D; ++d) {
+                const std::size_t to = ((((std::size_t{h} / G) * R) + r) * (H / G) * D) + ((h % G) * D) + d;
+                want[to] = std::bit_cast<std::uint16_t>(v[(((std::size_t{h} * R) + r) * D) + d]);
+            }
+        }
+    }
+    CHECK(bits(groups) == want);
+    // attn::rope's rows [1,64,16,1024] ROW_MAJOR: as of the DRAM copy.
+    const ttnn::Shape rows({1, H * R / 32, D / 32, 1024});
+    CHECK(
+        bits(hc::page_view(l1, rows, 0, ttnn::Layout::ROW_MAJOR)) ==
+        bits(hc::page_view(dram, rows, 0, ttnn::Layout::ROW_MAJOR)));
+
+    const tt::tt_metal::MemoryConfig sharded(
+        tt::tt_metal::TensorMemoryLayout::HEIGHT_SHARDED,
+        tt::tt_metal::BufferType::L1,
+        tt::tt_metal::ShardSpec(
+            tt::tt_metal::CoreRangeSet(tt::tt_metal::CoreRange({0, 0}, {7, 7})),
+            {H * R / 64, D},
+            tt::tt_metal::ShardOrientation::ROW_MAJOR));
+    CHECK_THROWS_AS(hc::page_view(make(sharded), ttnn::Shape({1, G, R, H / G * D})), std::invalid_argument);
+}
+
 TEST_CASE("The memory report at open: every class, weights, the default uploads' bound, the hook lines") {
     Shared& s = shared();
     const auto& report = testing::memory_report(*s.stack);

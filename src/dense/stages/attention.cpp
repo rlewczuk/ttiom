@@ -23,6 +23,7 @@
 #include <ttnn/operations/experimental/transformer/nlp_create_qkv_heads/nlp_create_qkv_heads.hpp>
 #include <ttnn/operations/matmul/matmul.hpp>
 #include <ttnn/operations/transformer/concatenate_heads/concatenate_heads.hpp>
+#include <ttnn/types.hpp>
 
 #include "dense/dram_sharded.hpp"
 #include "dense/eager_mode.hpp"
@@ -202,7 +203,9 @@ public:
         {
             ttnn::Tensor o_rm = attn::attend(q_rm, env_.kv.state.kv_group.at(info.kv_group), list, sinks_.at(L));
             q_rm.deallocate();
-            o = ttnn::to_layout(o_rm, ttnn::Layout::TILE);
+            // At R = 32 o (2 MiB) in L1: the tilize and its readers (RoPE, rounding, wo_a) run faster (PERF.md).
+            o = R == 32 ? ttnn::to_layout(o_rm, ttnn::Layout::TILE, std::nullopt, ttnn::L1_MEMORY_CONFIG)
+                        : ttnn::to_layout(o_rm, ttnn::Layout::TILE);
             o_rm.deallocate();
             attn::rope(o, cos, sin, trans_inv_, heads_rope_);
         }

@@ -18,6 +18,7 @@
 #include <ttnn/operations/data_movement/reshape_view/reshape.hpp>
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
+#include <ttnn/types.hpp>
 
 #include "ttiom/ops/hc_mixes.hpp"
 #include "ttiom/ops/hc_post.hpp"
@@ -80,18 +81,17 @@ ttnn::Tensor page_view(
     std::uint64_t first_page,
     ttnn::Layout layout,
     std::optional<ttnn::DataType> dtype) {
-    if (t.memory_config() != tt::tt_metal::MemoryConfig{} || shape.rank() != 4) {
-        throw std::invalid_argument("page_view: not a DRAM-interleaved tensor, or not a 4-D shape");
+    const tt::tt_metal::MemoryConfig& mc = t.memory_config();
+    if ((mc != tt::tt_metal::MemoryConfig{} && mc != ttnn::L1_MEMORY_CONFIG) || shape.rank() != 4) {
+        throw std::invalid_argument("page_view: not a DRAM- or L1-interleaved tensor, or not a 4-D shape");
     }
     const tt::tt_metal::TensorSpec spec(
-        shape,
-        tt::tt_metal::TensorLayout(
-            dtype.value_or(t.dtype()), tt::tt_metal::PageConfig(layout), tt::tt_metal::MemoryConfig{}));
+        shape, tt::tt_metal::TensorLayout(dtype.value_or(t.dtype()), tt::tt_metal::PageConfig(layout), mc));
     const auto& buffer = t.device_storage().get_mesh_buffer();
     const std::uint64_t page = t.tensor_spec().compute_page_size_bytes();
     const std::uint64_t pages = t.tensor_spec().compute_packed_buffer_size_bytes() / page;
     const std::uint64_t n = spec.compute_packed_buffer_size_bytes() / page;
-    const std::uint64_t banks = buffer.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+    const std::uint64_t banks = buffer.device()->allocator()->get_num_banks(mc.buffer_type());
     if (spec.compute_page_size_bytes() != page || first_page % banks != 0 || first_page + n > pages) {
         throw std::invalid_argument(
             "page_view: the shape's page size differs, or its pages [" + std::to_string(first_page) + ", " +

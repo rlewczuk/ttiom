@@ -251,6 +251,11 @@ std::size_t differing(const Tensor& a, const Tensor& b) {
     return n;
 }
 
+// The count of values whose bits differ between two bf16 tensors (exact through an fp32 typecast).
+std::size_t bf16_differing(const Tensor& a, const Tensor& b) {
+    return differing(ttnn::typecast(a, DataType::FLOAT32), ttnn::typecast(b, DataType::FLOAT32));
+}
+
 ttnn::Tensor slice(const Tensor& t, std::array<std::uint32_t, 4> begin, std::array<std::uint32_t, 4> end) {
     return ttnn::slice(
         t,
@@ -1050,6 +1055,74 @@ void add_attn_glue(Table& t) {
                  }});
 }
 
+// ---- sdpa_glue: q's untilize before sparse_sdpa and o's tilize after it (attention.cpp), R = 32 --------------------
+
+// The same 2 MiB bf16 in DRAM in shapes ttnn spreads over all 110 cores (`bound-*`): what a 110-core split of the
+// [1,64,32,512] calls (64 cores, one 16-tile row each) could at best save; their outputs are not q's or o's layout.
+// `o-chain-*`: o's tilize and its readers as the stage runs them at R = 32 (inverse RoPE, the FP8 rounding in place,
+// wo_a's ds::BatchedLinear on the group view), o in DRAM (today) or L1.
+void add_sdpa_glue(Table& t) {
+    namespace attn = ttiom::dense::attn;
+    const auto untilize = [&t](const std::string& tag, const std::vector<std::uint32_t>& d) {
+        t.push_back({"sdpa_glue/q-untilize-" + tag, 20, 0, [d](ttnn::MeshDevice& dev) {
+                         const Tensor q = rnd(dev, d, DataType::BFLOAT16);
+                         return Case{.run = [=] { ttnn::untilize(q); }};  // attention.cpp:174
+                     }});
+    };
+    untilize("today", {1, 64, R, 512});
+    untilize("bound-w32768", {1, 1, R, 32768});
+    untilize("bound-w128", {1, 1, 8192, 128});
+    const std::vector<std::uint32_t> o_shape{1, 64, R, 512};
+    const auto tilize = [](const Tensor& o_rm, bool l1) {  // attention.cpp:205
+        return l1 ? ttnn::to_layout(o_rm, Layout::TILE, std::nullopt, ttnn::L1_MEMORY_CONFIG)
+                  : ttnn::to_layout(o_rm, Layout::TILE);
+    };
+    const auto tilize_bench = [&t, tilize](const std::string& tag, std::vector<std::uint32_t> d, bool l1) {
+        t.push_back({"sdpa_glue/o-tilize-" + tag, 20, 0, [d, l1, tilize](ttnn::MeshDevice& dev) {
+                         const Tensor o_rm = rnd(dev, d, DataType::BFLOAT16, 1.0f, Layout::ROW_MAJOR);
+                         Case c{.run = [=] { tilize(o_rm, l1); }};
+                         if (l1) {
+                             c.differing = [=] { return bf16_differing(tilize(o_rm, true), tilize(o_rm, false)); };
+                         }
+                         return c;
+                     }});
+    };
+    tilize_bench("today", o_shape, false);
+    tilize_bench("l1", o_shape, true);
+    tilize_bench("bound-w128", {1, 1, 8192, 128}, false);
+    for (const bool l1 : {false, true}) {
+        t.push_back({std::string("sdpa_glue/o-chain-") + (l1 ? "l1" : "today"), 10, 0, [=](ttnn::MeshDevice& d) {
+                         const RopeOperands r = rope_operands(d, 64, R, 512, true);
+                         const Tensor o_rm = ttnn::to_layout(r.x, Layout::ROW_MAJOR);
+                         // wo_a as attention.cpp builds it (ds::BatchedLinear::of): random, for the check
+                         const ds::BatchedPlan p = ds::plan_batched(8, 4096, 1024, ds::device_facts(d));
+                         const auto lin = std::make_shared<ds::BatchedLinear>(d, p, R, MathFidelity::LoFi);
+                         const Tensor w = ttnn::to_memory_config(
+                             rnd(d, {1, 8, 4096, 1024}, DataType::BFLOAT16, 0.02f),
+                             ds::batched_weight_memory_config(p, d));
+                         const auto chain = [=](bool in_l1, const Tensor& oa) {  // attention.cpp:203-221
+                             Tensor o = tilize(o_rm, in_l1);
+                             attn::rope(o, r.cos, r.sin, r.trans, {});
+                             ttiom::ops::round_fp8_e4m3(o, o);
+                             lin->run(hc::page_view(o, shape({1, 8, R, 4096})), w, oa);
+                             o.deallocate();
+                         };
+                         const Tensor oa = zeros(d, {1, 8, R, 1024}, DataType::BFLOAT16);
+                         Case c{.run = [=] { chain(l1, oa); }};
+                         if (l1) {
+                             c.differing = [=, &d] {
+                                 const Tensor want = zeros(d, {1, 8, R, 1024}, DataType::BFLOAT16);
+                                 const Tensor got = zeros(d, {1, 8, R, 1024}, DataType::BFLOAT16);
+                                 chain(false, want);
+                                 chain(true, got);
+                                 return bf16_differing(got, want);
+                             };
+                         }
+                         return c;
+                     }});
+    }
+}
+
 // ---- hc_post: ttiom::ops::hc_post against hc_reference::post (the composite), R = 32 -------------------------------
 
 void add_hc_post(Table& t) {
@@ -1308,6 +1381,7 @@ Table benches() {
     add_head_tail(t);
     add_rounding(t);
     add_attn_glue(t);
+    add_sdpa_glue(t);
     return t;
 }
 

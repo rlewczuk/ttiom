@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <doctest/doctest.h>
+#include <pthread.h>
 #include <sched.h>
 
 #include <array>
@@ -76,6 +77,38 @@ TEST_SUITE("pool") {
             total += seen[w].load();
         }
         CHECK(total == 20 * 1000);
+    }
+
+    TEST_CASE("unpinned workers share the given CPUs' mask and run every task once") {
+        // Fewer CPUs than the affinity, so a mask inherited from this thread would differ.
+        const auto cpus = first_cpus(3);
+        ThreadPool pool(ThreadPoolOptions{.cpus = cpus, .unpinned = 5});
+        REQUIRE(pool.size() == 5);
+        for (int w = 0; w < pool.size(); ++w) {
+            CHECK(pool.cpu_of(w) == -1);
+        }
+        std::vector<std::atomic<int>> wrong(5);
+        std::vector<std::atomic<int>> calls(1000);
+        pool.run(calls.size(), [&](std::size_t task, int worker) {
+            calls[task].fetch_add(1);
+            cpu_set_t mask;
+            CPU_ZERO(&mask);
+            pthread_getaffinity_np(pthread_self(), sizeof mask, &mask);
+            bool same = CPU_COUNT(&mask) == static_cast<int>(cpus.size());
+            for (const int cpu : cpus) {
+                same = same && CPU_ISSET(cpu, &mask);
+            }
+            if (!same) {
+                wrong[static_cast<std::size_t>(worker)].fetch_add(1);
+            }
+        });
+        for (std::size_t t = 0; t < calls.size(); ++t) {
+            CHECK(calls[t].load() == 1);
+        }
+        for (const auto& w : wrong) {
+            CHECK(w.load() == 0);
+        }
+        CHECK_THROWS_AS(ThreadPool(ThreadPoolOptions{.cpus = cpus, .unpinned = -1}), std::invalid_argument);
     }
 
     TEST_CASE("every task runs exactly once, also with jitter and after the workers block") {

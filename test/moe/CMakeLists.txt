@@ -91,7 +91,8 @@ ttiom_add_test(NAME moe_layers COMMAND test_moe_layers
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)
 
 # Reproducible Mode bitwise across two processes and HOSTEXP pool sizes (002-ENGINE/MOE/REPRO): the binary re-runs
-# itself as the child of `fast` and `full`. moe_repro_compare: the digest comparison on hand-written digests.
+# itself as the child of `fast` and `full`. moe_repro_compare: the digest comparison on hand-written digests;
+# moe_repro_pools: the clamp of the wanted pools to the affinity's CPUs.
 add_executable(test_moe_repro
         test_moe_repro.cpp
 )
@@ -108,12 +109,14 @@ target_link_libraries(test_moe_repro
 )
 
 ttiom_add_test(NAME moe_repro_compare COMMAND test_moe_repro --test-case=compare LABEL host)
+ttiom_add_test(NAME moe_repro_pools COMMAND test_moe_repro --test-case=pools LABEL host)
 
 # moe_repro_fast: MoeStep's routed.out at dense-fast's layers on s2's three schedules (DENSE's PerLayer, MoeStep at
 # L), budgets "auto" and 0, pools 1, 8 and 16; moe_repro_full: all 40 layers, s2's prompt then 32 greedy tokens'
 # logits and ids, budgets "auto" and 0, pools 8 and 16. Each: two processes, every record bitwise equal per budget
-# across processes and pools, and per configuration "auto" both Hot and Cold picks, budget 0 none Hot. Exit 77 while
-# $TTIOM_MODEL_DIR holds no manifest.json or the affinity lacks 16 CPUs besides 0 and 1.
+# across processes and pools, and per configuration "auto" both Hot and Cold picks, budget 0 none Hot. A pool larger
+# than the affinity's CPUs besides 0 and 1 is clamped to them, or skipped if that repeats a pool, each printed. Exit 77
+# while $TTIOM_MODEL_DIR holds no manifest.json or no pool is left.
 # moe_repro_fast: 12.7 min (load 3.9, io full avg60 5.4 at start), per configuration ~6 s open, 20 s "auto" initial
 # load, 34-71 s of schedules (pool 1 the slowest), peak RSS ~17.3 GiB. moe_repro_full: 6.3 min (load 1.3, io full
 # avg60 1.5 at start), per configuration ~22 s open, 13 s "auto" load, 16-20 s run, peak RSS ~77 GB. Each writes two
@@ -135,8 +138,9 @@ ttiom_add_test(NAME moe_repro_full COMMAND test_moe_repro --test-case=full
 #   cpu_ms). 175 s on a quiet machine (1-min load 9.5 → 4.6, io full avg60 1.0 → 8.2 during its own loads; margin
 #   0.31 ms); two routing traces of ~0.8 MB each under TMPDIR, removed on a pass (~1.7 MiB of
 #   its own; its logs ~5.3 MiB).
-# - moe_initial_load: requests during load_initial_experts(wait = false), pool 24 and a slower Promotion pipeline
-#   (157 decode steps during the 57 s load): residency changing only in begin, no failed load, no step over 30 s.
+# - moe_initial_load: requests during load_initial_experts(wait = false), pool 24 (clamped to the affinity's CPUs
+#   besides 0 and 1) and a slower Promotion pipeline (157 decode steps during the 57 s load): residency changing only
+#   in begin, no failed load, no step over 30 s.
 #   198 s on a quiet machine (1-min load 13.7 → 9.5, io full avg60 0.6 → 1.0); no file of its own (0 B; its
 #   logs ~2.6 MiB).
 # Run each as its own job:

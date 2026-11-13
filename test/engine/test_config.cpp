@@ -38,6 +38,15 @@ CpuTopology smt16() {
     return t;
 }
 
+// 8 cores, CPU n and n + 8 siblings: an 8-core/16-thread Zen 5 (one CCD).
+CpuTopology smt8() {
+    CpuTopology t;
+    for (int c = 0; c < 8; ++c) {
+        t.cores.push_back({c, c + 8});
+    }
+    return t;
+}
+
 CpuTopology plain8() {
     CpuTopology t;
     for (int c = 0; c < 8; ++c) {
@@ -295,6 +304,16 @@ TEST_SUITE("config") {
         CHECK(c.get_string("host.cpus") == "2-15");
         CHECK(c.get_string("threads.aux_cpus") == "16-31");
         CHECK(c.get_string("engram.cpus") == "18-31");
+
+        ConfigOptions e = options();
+        e.topology = smt8();
+        Config z(e);
+        z.finish();
+        CHECK(z.get_int("threads.step_cpu") == 0);
+        CHECK(z.get_string("cache.io_cpus") == "1");
+        CHECK(z.get_string("host.cpus") == "2-7");
+        CHECK(z.get_string("threads.aux_cpus") == "8-15");
+        CHECK(z.get_string("engram.cpus") == "10-15");
 
         ConfigOptions o = options();
         o.topology = plain8();

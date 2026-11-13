@@ -8,10 +8,12 @@
 // ctest; run it under `scripts/device-run --device --ram` (timing-sensitive). How to
 // run and read it: docs/PERF.md § Host kernels.
 //
-//   hostexp_bench [--cpus LIST]... [--seconds S] [--kernels ggml|own|both] [--stream]
-//   hostexp_bench --idle-us N [--spin-us N] [--cpus LIST]... [--seconds S]
+//   hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--kernels ggml|own|both] [--stream]
+//   hostexp_bench --idle-us N [--spin-us N] [--cpus LIST | --unpinned N]... [--seconds S]
 //
-// Without --cpus: the core sets 0-15 (16 threads) and 2-15 (ARCH § 2's default).
+// Without --cpus or --unpinned: the core sets 0-15 (16 threads) and 2-15 (ARCH § 2's default). --cpus: one
+// pinned worker per CPU; --unpinned N: N workers that the OS places over the process's affinity at start. Each
+// pool's placement column names the L3 groups (CCDs, from sysfs, printed first) its CPUs are on.
 // --kernels: the vec_dot path's kernels (experts with < 8 rows): ggml's AVX2 vec_dots,
 // ttiom's AVX-512 rows, or both in turn per case (default). --stream: each worker reads
 // its share of a 2 GiB buffer with 512-bit loads, best of 5, printed as GB/s.
@@ -27,6 +29,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
+#include <sched.h>
 #include <string>
 #include <thread>
 #include <vector>
@@ -99,6 +103,68 @@ std::string machine_load() {
     return "load " + load + ", io full avg60 " + io;
 }
 
+std::string format_cpus(const std::vector<int>& cpus) {
+    std::string out;
+    for (std::size_t i = 0; i < cpus.size();) {
+        std::size_t j = i;
+        while (j + 1 < cpus.size() && cpus[j + 1] == cpus[j] + 1) {
+            ++j;
+        }
+        out += (out.empty() ? "" : ",") + std::to_string(cpus[i]) + (j > i ? "-" + std::to_string(cpus[j]) : "");
+        i = j + 1;
+    }
+    return out;
+}
+
+// Each CPU's L3 group (a CCD on Zen 5), numbered by the groups' first CPU; empty without sysfs.
+std::map<int, int> l3_groups(std::vector<std::string>& lists) {
+    std::map<std::string, int> first_cpu;  // shared_cpu_list → its first CPU
+    std::map<int, std::string> list_of;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/cache/index3/shared_cpu_list");
+        std::string list;
+        if (!(f >> list)) {
+            continue;
+        }
+        first_cpu.emplace(list, cpu);
+        list_of[cpu] = list;
+    }
+    std::map<int, std::string> by_first;
+    for (const auto& [list, cpu] : first_cpu) {
+        by_first[cpu] = list;
+    }
+    std::map<std::string, int> index;
+    for (const auto& [cpu, list] : by_first) {
+        index[list] = static_cast<int>(lists.size());
+        lists.push_back(list);
+    }
+    std::map<int, int> group;
+    for (const auto& [cpu, list] : list_of) {
+        group[cpu] = index[list];
+    }
+    return group;
+}
+
+struct Pool {
+    std::string set;  // the table's core set column
+    ThreadPoolOptions options;
+    std::string placement;  // e.g. "L3 1", "L3 0+1 (2+2)", "unpinned over 0-31"
+};
+
+std::string placement_of(const std::vector<int>& cpus, const std::map<int, int>& group) {
+    std::map<int, int> count;  // L3 group → CPUs of the set on it
+    for (const int cpu : cpus) {
+        const auto g = group.find(cpu);
+        ++count[g == group.end() ? -1 : g->second];
+    }
+    std::string ids, counts;
+    for (const auto& [g, n] : count) {
+        ids += (ids.empty() ? "" : "+") + (g < 0 ? std::string("?") : std::to_string(g));
+        counts += (counts.empty() ? "" : "+") + std::to_string(n);
+    }
+    return "L3 " + ids + (count.size() > 1 ? " (" + counts + ")" : "");
+}
+
 __attribute__((target("avx512f"))) std::uint64_t read_512(const std::byte* p, std::size_t bytes) {
     __m512i a0 = _mm512_setzero_si512();
     __m512i a1 = _mm512_setzero_si512();
@@ -154,7 +220,7 @@ namespace {
 // cpu_ms), seen = the wait's return − the last task's end. Medians over the runs.
 int wake_mode(
     const ttiom::IstaGguf& gguf,
-    const std::vector<std::string>& core_sets,
+    const std::vector<Pool>& pools,
     int idle_us,
     int spin_us,
     double seconds,
@@ -167,9 +233,10 @@ int wake_mode(
         return v.empty() ? 0.0 : v[v.size() / 2];
     };
     std::printf("idle %d us, spin_us %d\n\n", idle_us, spin_us);
-    std::printf("| core set | threads | runs | wake ms | cpu ms | seen ms |\n|---|---|---|---|---|---|\n");
-    for (const auto& set : core_sets) {
-        ThreadPoolOptions options{ttiom::host::parse_cpu_list(set)};
+    std::printf(
+        "| core set | threads | placement | runs | wake ms | cpu ms | seen ms |\n|---|---|---|---|---|---|---|\n");
+    for (const Pool& p : pools) {
+        ThreadPoolOptions options = p.options;
         if (spin_us >= 0) {
             options.spin_us = spin_us;
         }
@@ -192,9 +259,10 @@ int wake_mode(
             }
         }
         std::printf(
-            "| %s | %d | %zu | %.4f | %.4f | %.4f |\n",
-            set.c_str(),
+            "| %s | %d | %s | %zu | %.4f | %.4f | %.4f |\n",
+            p.set.c_str(),
             pool.size(),
+            p.placement.c_str(),
             cpu.size(),
             median(wake),
             median(cpu),
@@ -208,7 +276,7 @@ int wake_mode(
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::vector<std::string> core_sets;
+    std::vector<std::pair<bool, std::string>> pool_args;  // (unpinned, LIST or N) in command-line order
     double seconds = 2.0;
     std::string kernels = "both";
     bool stream = false;
@@ -216,7 +284,9 @@ int main(int argc, char** argv) {
     int spin_us = -1;  // the pool's spin_us (default: ThreadPoolOptions')
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpus") == 0 && i + 1 < argc) {
-            core_sets.emplace_back(argv[++i]);
+            pool_args.emplace_back(false, argv[++i]);
+        } else if (std::strcmp(argv[i], "--unpinned") == 0 && i + 1 < argc) {
+            pool_args.emplace_back(true, argv[++i]);
         } else if (std::strcmp(argv[i], "--seconds") == 0 && i + 1 < argc) {
             seconds = std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) {
@@ -235,8 +305,8 @@ int main(int argc, char** argv) {
     if (kernels != "ggml" && kernels != "own" && kernels != "both") {
         std::fprintf(
             stderr,
-            "usage: hostexp_bench [--cpus LIST]... [--seconds S] [--kernels ggml|own|both] [--stream]\n"
-            "       hostexp_bench --idle-us N [--spin-us N] [--cpus LIST]... [--seconds S]\n");
+            "usage: hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--kernels ggml|own|both] [--stream]\n"
+            "       hostexp_bench --idle-us N [--spin-us N] [--cpus LIST | --unpinned N]... [--seconds S]\n");
         return 64;
     }
     std::vector<bool> forced_ggml;  // per kernel set
@@ -246,8 +316,38 @@ int main(int argc, char** argv) {
     if (kernels != "ggml") {
         forced_ggml.push_back(false);
     }
-    if (core_sets.empty()) {
-        core_sets = {"0-15", "2-15"};
+    if (pool_args.empty()) {
+        pool_args = {{false, "0-15"}, {false, "2-15"}};
+    }
+    std::vector<int> affinity;  // read before any pool exists
+    {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        sched_getaffinity(0, sizeof set, &set);
+        for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+            if (CPU_ISSET(cpu, &set)) {
+                affinity.push_back(cpu);
+            }
+        }
+    }
+    std::vector<std::string> l3_lists;
+    const std::map<int, int> group = l3_groups(l3_lists);
+    std::vector<Pool> pools;
+    for (const auto& [unpinned, arg] : pool_args) {
+        if (unpinned) {
+            const int n = std::atoi(arg.c_str());
+            if (n <= 0) {
+                std::fprintf(stderr, "hostexp_bench: --unpinned needs a positive count\n");
+                return 64;
+            }
+            pools.push_back(
+                {"unpinned " + arg,
+                 ThreadPoolOptions{.cpus = affinity, .unpinned = n},
+                 "unpinned over " + format_cpus(affinity)});
+        } else {
+            const auto cpus = ttiom::host::parse_cpu_list(arg);
+            pools.push_back({arg, ThreadPoolOptions{cpus}, placement_of(cpus, group)});
+        }
     }
     const char* dir = std::getenv("TTIOM_ISTA_DIR");
     if (dir == nullptr || *dir == '\0') {
@@ -271,15 +371,20 @@ int main(int argc, char** argv) {
     }
     std::vector<float> y(x.size());
 
-    std::printf("start: %s\n\n", machine_load().c_str());
-    if (idle_us > 0) {
-        return wake_mode(gguf, core_sets, idle_us, spin_us, seconds, x, y);
+    std::printf("start: %s\n", machine_load().c_str());
+    for (std::size_t g = 0; g < l3_lists.size(); ++g) {
+        std::printf("L3 %zu: CPUs %s\n", g, l3_lists[g].c_str());
     }
-    std::printf("| core set | threads | kernels | case | rows | ms per run() | rows/s | GB/s |\n");
-    std::printf("|---|---|---|---|---|---|---|---|\n");
+    std::printf("\n");
+    if (idle_us > 0) {
+        return wake_mode(gguf, pools, idle_us, spin_us, seconds, x, y);
+    }
+    std::printf("| core set | threads | placement | kernels | case | rows | ms per run() | rows/s | GB/s |\n");
+    std::printf("|---|---|---|---|---|---|---|---|---|\n");
     std::vector<std::string> ceilings;
-    for (const auto& set : core_sets) {
-        ThreadPool pool(ThreadPoolOptions{ttiom::host::parse_cpu_list(set)});
+    for (const Pool& p : pools) {
+        const std::string& set = p.set;
+        ThreadPool pool(p.options);
         ColdExpertFfn ffn(gguf, pool, max_rows);
         for (const auto& c : cases) {
             for (const bool ggml : forced_ggml) {
@@ -301,9 +406,10 @@ int main(int argc, char** argv) {
                     elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 } while (elapsed < seconds);
                 std::printf(
-                    "| %s | %d | %s | %s | %d | %.3f | %.0f | %.1f |\n",
+                    "| %s | %d | %s | %s | %s | %d | %.3f | %.0f | %.1f |\n",
                     set.c_str(),
                     pool.size(),
+                    p.placement.c_str(),
                     ggml ? "ggml" : "own",
                     c.name.c_str(),
                     c.n_rows,

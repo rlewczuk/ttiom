@@ -541,7 +541,10 @@ int run_child(const std::string& name, const std::string& digest) {
 }
 
 // The parent (no device): the child twice, then the two digests compared. The child: its case's configurations.
-void run_case(const char* name, const std::vector<int>& pools, void (*run)(const Config&, Digest&)) {
+// The wanted pools are clamped to the affinity's CPUs besides 0 and 1 (the same in parent and child).
+void run_case(const char* name, const std::vector<int>& wanted, void (*run)(const Config&, Digest&)) {
+    std::vector<std::string> notes;
+    const std::vector<int> pools = moe::clamp_pools(wanted, moe::pool_cpus_available(), &notes);
     const std::string digest_path = env("TTIOM_MOE_REPRO_DIGEST");
     if (!digest_path.empty()) {
         Digest digest;
@@ -552,7 +555,14 @@ void run_case(const char* name, const std::vector<int>& pools, void (*run)(const
         return;
     }
     (void)moe::model_dir();  // the exit 77 before anything
-    (void)configs(pools);    // a bad filter before the children
+    for (const std::string& note : notes) {
+        std::cout << "moe_repro: " << note << '\n';
+    }
+    if (pools.empty()) {
+        std::cerr << "skipped: no pool fits the affinity\n";
+        std::exit(77);
+    }
+    (void)configs(pools);  // a bad filter before the children
     const std::filesystem::path tmp = env("TMPDIR").empty() ? "/tmp" : env("TMPDIR");
     std::array<std::string, 2> paths;
     std::array<Digest, 2> digests;
@@ -658,6 +668,24 @@ TEST_CASE("compare") {
         CHECK(msg.find("budget 0") != std::string::npos);
         CHECK(msg.find("process 1") != std::string::npos);
     }
+}
+
+TEST_CASE("pools") {
+    std::vector<std::string> notes;
+    CHECK(moe::clamp_pools({1, 8, 16}, 30, &notes) == std::vector<int>{1, 8, 16});
+    CHECK(notes.empty());
+    CHECK(moe::clamp_pools({1, 8, 16}, 14, &notes) == std::vector<int>{1, 8, 14});
+    CHECK(notes == std::vector<std::string>{"pool 16 clamped to 14: the affinity has 14 CPUs besides 0 and 1"});
+    notes.clear();
+    CHECK(moe::clamp_pools({1, 8, 16}, 6, &notes) == std::vector<int>{1, 6});
+    CHECK(
+        notes == std::vector<std::string>{
+                     "pool 8 clamped to 6: the affinity has 6 CPUs besides 0 and 1",
+                     "pool 16 skipped: the affinity has 6 CPUs besides 0 and 1"});
+    notes.clear();
+    CHECK(moe::clamp_pools({8, 16}, 0, &notes).empty());
+    CHECK(notes.size() == 2);
+    CHECK(moe::clamp_pools({24}, 30, nullptr) == std::vector<int>{24});
 }
 
 TEST_CASE("fast") { run_case("fast", {1, 8, 16}, run_fast); }

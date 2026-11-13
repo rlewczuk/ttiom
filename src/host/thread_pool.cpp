@@ -46,7 +46,7 @@ struct ThreadPool::State {  // NOLINT(clang-analyzer-optin.performance.Padding):
     struct alignas(64) Worker {
         State* state = nullptr;
         int index = 0;
-        int cpu = 0;
+        int cpu = 0;            // -1: unpinned
         std::uint64_t rng = 0;  // xorshift64 state for the test jitter
         pthread_t thread{};
     };
@@ -187,6 +187,9 @@ ThreadPool::ThreadPool(ThreadPoolOptions options) : state_(std::make_unique<Stat
     if (options.cpus.empty()) {
         throw std::invalid_argument("ThreadPool: the CPU list is empty");
     }
+    if (options.unpinned < 0) {
+        throw std::invalid_argument("ThreadPool: unpinned is negative");
+    }
     cpu_set_t allowed;
     CPU_ZERO(&allowed);
     if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) {
@@ -207,23 +210,32 @@ ThreadPool::ThreadPool(ThreadPoolOptions options) : state_(std::make_unique<Stat
     State& s = *state_;
     s.spin_us = std::max(0, options.spin_us);
     s.jitter_us = std::max(0, options.test_jitter_us);
-    s.workers.resize(options.cpus.size());
-    for (std::size_t i = 0; i < options.cpus.size(); ++i) {
+    const bool pinned = options.unpinned == 0;
+    s.workers.resize(pinned ? options.cpus.size() : static_cast<std::size_t>(options.unpinned));
+    for (std::size_t i = 0; i < s.workers.size(); ++i) {
         auto& w = s.workers[i];
         w.state = &s;
         w.index = static_cast<int>(i);
-        w.cpu = options.cpus[i];
+        w.cpu = pinned ? options.cpus[i] : -1;
         w.rng = 0x9E3779B97F4A7C15ULL * (i + 1);
     }
 
+    // An unpinned worker's mask is set too, not inherited: the creating thread may be pinned.
+    cpu_set_t shared;
+    CPU_ZERO(&shared);
+    for (const int cpu : options.cpus) {
+        CPU_SET(cpu, &shared);
+    }
     for (std::size_t i = 0; i < s.workers.size(); ++i) {
         auto& w = s.workers[i];
         pthread_attr_t attr;
         pthread_attr_init(&attr);
-        cpu_set_t one;
-        CPU_ZERO(&one);
-        CPU_SET(w.cpu, &one);
-        int err = pthread_attr_setaffinity_np(&attr, sizeof one, &one);
+        cpu_set_t mask = shared;
+        if (pinned) {
+            CPU_ZERO(&mask);
+            CPU_SET(w.cpu, &mask);
+        }
+        int err = pthread_attr_setaffinity_np(&attr, sizeof mask, &mask);
         if (err == 0) {
             err = pthread_create(&w.thread, &attr, &State::entry, &w);
         }
@@ -231,7 +243,7 @@ ThreadPool::ThreadPool(ThreadPoolOptions options) : state_(std::make_unique<Stat
         if (err != 0) {
             s.stop_and_join(i);
             throw std::system_error(
-                err, std::generic_category(), "ThreadPool: cannot start the worker on CPU " + std::to_string(w.cpu));
+                err, std::generic_category(), "ThreadPool: cannot start worker " + std::to_string(i));
         }
     }
 }

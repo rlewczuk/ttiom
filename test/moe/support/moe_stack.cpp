@@ -108,6 +108,38 @@ MoeStep& MoeStepKit::step() { return *step_; }
 host::ThreadPool& MoeStepKit::pool() { return *pool_; }
 placement::UsageProfile& MoeStepKit::profile() { return profile_; }
 
+int pool_cpus_available() {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) != 0) {
+        throw std::runtime_error("pool_cpus_available: sched_getaffinity failed");
+    }
+    int n = 0;
+    for (int c = 2; c < CPU_SETSIZE; ++c) {
+        n += CPU_ISSET(c, &set) ? 1 : 0;
+    }
+    return n;
+}
+
+std::vector<int> clamp_pools(const std::vector<int>& wanted, int available, std::vector<std::string>* notes) {
+    const std::string why = ": the affinity has " + std::to_string(available) + " CPUs besides 0 and 1";
+    std::vector<int> out;
+    for (const int w : wanted) {
+        const int n = std::min(w, available);
+        if (n <= 0 || std::find(out.begin(), out.end(), n) != out.end()) {
+            if (notes != nullptr) {
+                notes->push_back("pool " + std::to_string(w) + " skipped" + why);
+            }
+            continue;
+        }
+        if (n != w && notes != nullptr) {
+            notes->push_back("pool " + std::to_string(w) + " clamped to " + std::to_string(n) + why);
+        }
+        out.push_back(n);
+    }
+    return out;
+}
+
 std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir& dir, const MoeStepOptions& options) {
     return std::unique_ptr<MoeStepKit>(new MoeStepKit(dir, options, pool_cpus(options.pool_size)));
 }

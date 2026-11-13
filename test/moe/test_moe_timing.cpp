@@ -359,7 +359,17 @@ TEST_CASE("overlap") {
 // `model` entry moe_initial_load.
 TEST_CASE("initial_load") {
     (void)moe::model_dir();  // the exit 77 before the device opens
-    std::cout << "moe_initial_load: start: " << machine_state() << "; pool " << kLoadPool << ", staging "
+    std::vector<std::string> notes;
+    const std::vector<int> pools = moe::clamp_pools({kLoadPool}, moe::pool_cpus_available(), &notes);
+    for (const std::string& note : notes) {
+        std::cout << "moe_initial_load: " << note << '\n';
+    }
+    if (pools.empty()) {
+        std::cerr << "skipped: no pool fits the affinity\n";
+        std::exit(77);
+    }
+    const int load_pool = pools.front();
+    std::cout << "moe_initial_load: start: " << machine_state() << "; pool " << load_pool << ", staging "
               << load_cache().staging_buffers << " × " << (load_cache().staging_bytes >> 20) << " MiB, writes "
               << (load_cache().write_bytes >> 10) << " KiB\n";
     std::atomic<bool> done{false};
@@ -367,7 +377,7 @@ TEST_CASE("initial_load") {
     std::optional<ttiom::InitialLoadReport> report;
 
     auto kit =
-        kit_or_skip({.moe = {.reproducible = false, .overlap = true}, .cache = load_cache(), .pool_size = kLoadPool});
+        kit_or_skip({.moe = {.reproducible = false, .overlap = true}, .cache = load_cache(), .pool_size = load_pool});
     ObservingHook obs(kit->step(), done);
     const auto t_open = Clock::now();
     moe::MoeStack stack(

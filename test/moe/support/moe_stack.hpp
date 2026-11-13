@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <vector>
 
 #include <ttnn/device.hpp>
@@ -68,6 +69,13 @@ private:
     placement::UsageProfile profile_;
     std::unique_ptr<MoeStep> step_;
 };
+// The CPUs of the process's affinity besides 0 and 1: the most a pool of the kit can have.
+int pool_cpus_available();
+
+// The wanted pool sizes, in order, each clamped to `available`; a size the clamp makes a duplicate, or any size at
+// available 0, is dropped. Each change appends a line to notes ("pool 16 clamped to 14: …", "pool 16 skipped: …").
+std::vector<int> clamp_pools(const std::vector<int>& wanted, int available, std::vector<std::string>* notes);
+
 // std::invalid_argument when the affinity, without CPUs 0 and 1, has fewer than pool_size CPUs (callers skip with a
 // message).
 std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir&, const MoeStepOptions&);

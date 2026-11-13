@@ -628,6 +628,20 @@ Profiled `--segments all`: before `20261113-055137` (ttiom `6c8588c`, the same s
 
 - `ttiom-eval speed` (`20261113-083713-speed`): prefill 87.1 tok/s, decode **9.40** tok/s (p50 106.39 ms), `cache_slots` 595 (decode 9.35 → 9.40 against `20261113-070627-speed`, which predates HC-MIXES-TREE). `ttiom-eval repro` identical (`20261113-084551-repro`).
 
+### w1 and w3 after one reshard (`002-ENGINE/PERF-EXTRAS/SHARED-W1W3-ONE-RESHARD`)
+
+2026-11-13, tt-metal packages `a80ac370e1`. w1 and w3 share one `ds::Linear` plan, so the Shared Expert reshards x once and runs both matmuls from the same L1 shards. B_3's ops in step mode (profiled), µs device: before (`20261113-062813`, tt-metal `21dfb03a74`, for the op list) I2S 1.33, MM w1 51.1, S2I 1.34, **I2S 1.64** (gap 0.84), MM w3 50.2, S2I 1.59, then the GLU, rounding and w2 (11 ops); after (`20261113-145958`, load 3.7–3.9, io full avg60 4.3–3.1) I2S 1.32, MM w1 51.1, S2I 1.31, MM w3 50.1, S2I 1.60, … (10 ops).
+
+`segment_profile --segments all --profiler off`, before the base `83772b5` (`20261113-145842`, load 11.4–9.2, io full avg60 1.1–4.7), after `e07c301` (`20261113-145921`, load 6.8–5.6, io full avg60 3.7–6.1), back to back:
+
+| | before | after |
+|---|---|---|
+| Σ of the 81 best replay walls (ms) | 60.361 (A 49.253, B 7.735, H 3.374) | **60.235** (A 49.217, B 7.642, H 3.376; −0.126) |
+| B_L best replay wall, median (µs) | 193.4 | **191.0** |
+| step wall (median, ms) | 59.97 | **59.82** |
+
+- `ttiom-eval repro` identical (`20261113-151432-repro`); `dense_blocks` FFN cases and `moe_device`, `moe_layers` pass unchanged.
+
 ## Placement sweep (`placement_sweep`)
 
 `placement_sweep` (`test/placement/placement_sweep.cpp`, its replay in `sweep.{hpp,cpp}`) replays a speed run's routing trace (`docs/formats.md` § Routing trace) through `make_policy()`, the engine's own `StrataPolicy`, over a grid of `placement.strata.*` constants, `cache.reserve_mib` and `prefill.chunk_tokens`, with an emulated Expert Cache. Host only, no device, ≈ 1 ms per configuration on 8 threads. Routing does not depend on residency, so the picks replay exactly; the replay recomputes every pick's `on_device` and the Promotions that follow from it.

@@ -112,7 +112,8 @@ public:
         std::optional<ttnn::DataType> out = std::nullopt);
 
     void run(const ttnn::Tensor& x, const ttnn::Tensor& weight, const ttnn::Tensor& out) const;
-    // x resharded once, then one matmul per chunk into outs[c]; std::invalid_argument when the counts differ.
+    // x resharded once, then one matmul per weight (a weight's chunks, or weights of one plan) into outs[c];
+    // std::invalid_argument when the counts differ.
     void run(const ttnn::Tensor& x, std::span<const ttnn::Tensor> weights, std::span<const ttnn::Tensor> outs) const;
 
     const Plan& plan() const { return plan_; }

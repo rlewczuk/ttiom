@@ -3,11 +3,11 @@
 #include "ttiom/dense/layer_stack.hpp"
 
 #include <algorithm>
-#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -100,7 +100,7 @@ struct Shape {
             .shared = shared},
         stages(real_stages(env), identity_stages(env), choice),
         row_bytes(static_cast<std::size_t>(args.dim) * 2),
-        staging_width(static_cast<std::size_t>(args.dim) + kRouterScores),
+        staging_width(static_cast<std::size_t>(dense::staging_width(args.dim))),
         e0_host(R * row_bytes),
         zero_host(R * row_bytes),
         staging_host(R * staging_width),
@@ -471,13 +471,8 @@ void Runtime::run(const Step& step) {
     const auto x_host = [&s, rows, dim = static_cast<std::size_t>(args.dim)] {
         const std::size_t n = rows * dim;
         if (!s.x_host_ready) {
-            // x is bf16 widened to fp32, so its upper 16 bits are the bf16 exactly.
             for (std::size_t i = 0; i < static_cast<std::size_t>(rows); ++i) {
-                const float* src = &s.staging_host[i * s.staging_width];
-                for (std::size_t c = 0; c < dim; ++c) {
-                    s.x_host[(i * dim) + c] =
-                        std::bit_cast<bfloat16>(static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(src[c]) >> 16));
-                }
+                std::memcpy(&s.x_host[i * dim], &s.staging_host[i * s.staging_width], dim * sizeof(bfloat16));
             }
             s.x_host_ready = true;
         }

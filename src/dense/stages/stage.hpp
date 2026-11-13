@@ -71,7 +71,7 @@ public:
 
 class RouterStage : public Stage {
 public:
-    // Host: from staging_rows (rows × (dim + 384) fp32, the readback), picks and weights, rows × k each.
+    // Host: from staging_rows (rows × (dim/2 + 384) fp32, the readback), picks and weights, rows × k each.
     virtual void pick(
         int layer,
         std::span<const float> staging_rows,

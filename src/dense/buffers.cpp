@@ -9,6 +9,8 @@
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 
+#include "dense/hc.hpp"
+
 namespace ttiom::dense {
 
 namespace {
@@ -34,7 +36,13 @@ Buffers::Buffers(ttnn::MeshDevice& device, int R, int W, KvState& state) :
     attn_out(zeros(device, R, W, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE)),
     x(zeros(device, R, W, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE)),
     x_fp8(zeros(device, R, W, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE)),
-    staging(zeros(device, R, W + kRouterScores, ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR)),
+    staging(zeros(device, R, staging_width(W), ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR)),
+    staging_x(hc::page_view(
+        staging,
+        ttnn::Shape({1, 1, static_cast<std::uint32_t>(R), static_cast<std::uint32_t>(2 * staging_width(W))}),
+        0,
+        ttnn::Layout::ROW_MAJOR,
+        ttnn::DataType::BFLOAT16)),
     moe_out(zeros(device, R, W, ttnn::DataType::FLOAT32, ttnn::Layout::TILE)),
     ffn_out(zeros(device, R, W, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE)),
     R_(R) {}

@@ -9,7 +9,6 @@
 #include <string>
 #include <vector>
 
-#include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
@@ -88,14 +87,9 @@ public:
         env_.point("router.scores", layer, scores_);
 
         const auto W = static_cast<std::uint32_t>(env_.args.dim);
+        ttnn::experimental::slice_write(ttnn::untilize(b.x), b.staging_x, {0, 0, 0, 0}, {1, 1, R, W}, {1, 1, 1, 1});
         ttnn::experimental::slice_write(
-            ttnn::untilize(ttnn::typecast(b.x, ttnn::DataType::FLOAT32)),
-            b.staging,
-            {0, 0, 0, 0},
-            {1, 1, R, W},
-            {1, 1, 1, 1});
-        ttnn::experimental::slice_write(
-            ttnn::untilize(scores_), b.staging, {0, 0, 0, W}, {1, 1, R, W + kRouterScores}, {1, 1, 1, 1});
+            ttnn::untilize(scores_), b.staging, {0, 0, 0, W / 2}, {1, 1, R, staging_width(W)}, {1, 1, 1, 1});
     }
 
     void pick(

@@ -613,6 +613,21 @@ Profiled `--segments all`: before `20261113-055137` (ttiom `6c8588c`, the same s
 - **The model.** Slot counts follow from `--slots` by Strata's rule on `docs/architecture.md` § 5.1's slot bytes (`cache_bytes_for_total`); a reserve or chunk candidate moves the budget by the reserve's MiB, the prefill activations' R-proportional bytes (all 1,346,768,896 B of R = 2,048, an upper bound) and the KV rings' rows, then repeats MOE's sizing loop (`settle`); its prefill chunks stay the trace's. The emulated cache is one FIFO queue on the trace clock: a Promotion enters at its tick's time and finishes at max(enter + latency, previous finish + its MiB × ms per MiB), is resident from the first step that begins after that, and its Result goes to that step's tick; the fit takes the throughput from the median `queue_ms` spacing per MiB between successive Results and the latency from the median `read_ms + upload_ms` of a swap. It knows nothing of the write gate (uploads only while a layer's Cold job runs), nor of what Promotion traffic costs the Cold Experts and the device. The `pred_*` columns assume decode `cpu_ms` is linear in the Cold picks (the trace's least-squares fit).
 - **Reading the table.** `hot_share` and `decode_hot_share`, `*promotions_per_token` (swaps decided) and `*evictions_per_token` (done swaps that replaced a Hot Expert), whole request and decode, `decode_promotions_per_s` at the trace's step time, `decode_cold_picks_per_step`, `pred_decode_cpu_ms` and `pred_delta_ms` (against the base row, the first), `hit_l0` … `hit_l39` (decode hit rate per layer). stderr has the fitted `--io` and the base row against the trace (`base vs trace`): whole and decode Hot share, swaps, Result ticks within one of the trace's for the same Promotions, the share of picks whose `on_device` differs. A prediction is only a ranking: a configuration's speed is a speed run's (below, one candidate gained a seventh of its prediction, another about all of it).
 
+### x as bf16 in the L1 staging (`002-ENGINE/PERF-EXTRAS/L1-BF16-X`)
+
+2026-11-13, `ttiom-eval speed`, back to back: segment A untilizes the bf16 `x` straight into a bf16 view of the staging (no fp32 typecast; the untilize and `slice_write` move half the bytes), so the L1 readback is 11,776 B a row instead of 22,016, and the host copies `x` instead of narrowing it. Before: the base `9debd38` (`20261113-083713-speed`, load 3.2–12.3, io full avg60 3.4–6.2; its directory was later overwritten by another worktree's run that started in the same second, so the numbers are from its `summary.md` as first written). After: `690bdce` (`20261113-084254-speed`, load 11.8–14.1, io full avg60 3.2–3.5).
+
+| | before | after |
+|---|---|---|
+| decode tok/s (median) | 9.63 | 9.63 |
+| decode p50 (ms) | 103.86 | 103.81 |
+| `device_a_ms` per decode step | 57.885 | **56.969** (−0.92) |
+| `total_ms` per decode step | 105.203 | 104.866 |
+| prefill tok/s | 73.8 | 86.9 (`cold_ms`-bound, run-to-run spread) |
+| `cache_slots` | 595 | 596 (the staging is 20,971,520 B smaller at R = 2,048) |
+
+- The plan's estimate was 0.2–0.55 ms per step of A_L; the −0.92 of `device_a_ms` is within the spread of one run each. `ttiom-eval repro` identical (`20261113-084919-repro`).
+
 ### Recorded sweep (`002-ENGINE/PERF/POLICY-TUNE`)
 
 2026-11-12/13, ttiom at `ab14a8a` (baselines) and `c065e50` (candidates; the engine's code differs only in the default under test), both before ENGRAM-DECODE-WAIT's `cache.staging_mib` 1 (these ran at 16), RelWithDebInfo, tt-metal packages 21dfb03a74, PCIe Gen4 x4; every speed run traced, one engine each, `ready.cache_slots` 593 (553 Hot + 40 spares, layer 0 47). Traces and tables in `$TTIOM_DATA_DIR/eval/policy-tune/` (not committed).

@@ -111,9 +111,14 @@ Indexer::Indexer(StageEnv& env) :
     const LayerTable& t = env.layers;
     bool candidates = false;
     std::set<int> groups;
+    const char* weights_proj = "attn.indexer.weights_proj.weight";
     for (int L = 0; L < t.num_layers(); ++L) {
         const LayerInfo& info = t[L];
         candidates = candidates || info.candidates != Candidates::none;
+        if (info.computes_topk && env.real.layer(L) && !weights_proj_) {  // every index source's has this shape
+            weights_proj_.emplace(
+                ds::Linear::of(d, weights_proj, env.weights.at(L, weights_proj), R, tt::tt_metal::MathFidelity::HiFi4));
+        }
         if (info.computes_topk && groups.insert(info.kv_group).second) {
             env.buffers.add(
                 "attn.topk512." + std::to_string(info.kv_group),
@@ -141,7 +146,11 @@ Indexer::Indexer(StageEnv& env) :
     q_heads_ =
         R == 32 ? hc::page_view(q_flat_, ttnn::Shape({1, kHeadsI, R, kDimI})) : zeros(d, kHeadsI, R, kDimI, bf16);
     q8_ = zeros(d, kHeadsI, R, kDimI, ttnn::DataType::BFLOAT8_B);
-    weights_ = zeros(d, 1, R, kHeadsI, bf16);
+    // The padding sits at the end of N: the weights are the padded output's first 32 columns.
+    const std::uint32_t padded = weights_proj_ ? weights_proj_->plan().chunk_tiles * 32 : kHeadsI;
+    weights_padded_ = zeros(d, 1, R, padded, bf16);
+    weights_ =
+        R == 32 ? hc::page_view(weights_padded_, ttnn::Shape({1, 1, R, kHeadsI})) : zeros(d, 1, R, kHeadsI, bf16);
     k_ = zeros(d, 1, R, kDimI, bf16);
     k32_ = zeros(d, 1, R, kDimI, ttnn::DataType::FLOAT32);
     q_rope_ = rope_scratch(d, kHeadsI, R);
@@ -207,7 +216,16 @@ void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos
     }
     ttnn::typecast(q_heads_, ttnn::DataType::BFLOAT8_B, std::nullopt, q8_);
     // weights: REF's bf16 weights_proj, then the exact power-of-two scale.
-    linear(b.attn_in, w.at(layer, "attn.indexer.weights_proj.weight"), hifi4_, weights_);
+    weights_proj_->run(b.attn_in, w.at(layer, "attn.indexer.weights_proj.weight"), weights_padded_);
+    if (R != 32) {  // at R = 32 weights_ is a page view of weights_padded_
+        ttnn::slice(
+            weights_padded_,
+            ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
+            ttsl::SmallVector<std::uint32_t>{1, 1, R, kHeadsI},
+            kStep,
+            std::nullopt,
+            weights_);
+    }
     ttnn::multiply(weights_, kWeightScale, std::nullopt, std::nullopt, weights_);
 
     const ttnn::Tensor& visible = ratio == 2 ? env_.tables.visible2() : env_.tables.visible1();

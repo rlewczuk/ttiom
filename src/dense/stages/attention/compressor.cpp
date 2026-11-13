@@ -2,6 +2,7 @@
 
 #include "dense/stages/attention/compressor.hpp"
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <limits>
@@ -17,7 +18,6 @@
 #include <ttnn/operations/eltwise/binary/binary_composite.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
 #include <ttnn/operations/experimental/slice_write/slice_write.hpp>
-#include <ttnn/operations/matmul/matmul.hpp>
 
 #include "dense/stages/attention/common.hpp"
 #include "ttiom/ops/block_norm.hpp"
@@ -40,7 +40,6 @@ Compressor::Compressor(StageEnv& env) :
     env_(env),
     tables_(rope_tables(env, RopeKind::Compressed)),
     trans_(trans_mat(env, false)),
-    hifi4_(compute_config(tt::tt_metal::MathFidelity::HiFi4)),
     eps_(static_cast<float>(env.args.norm_eps)) {
     const auto R = static_cast<std::uint32_t>(env.R);
     const auto fp32 = ttnn::DataType::FLOAT32;
@@ -59,6 +58,20 @@ Compressor::Compressor(StageEnv& env) :
     rows_ = zeros(d, R, kLatent, bf16, tile);
     cos2_ = zeros(d, R, kRopeDim, bf16, tile);
     sin2_ = zeros(d, R, kRopeDim, bf16, tile);
+    // Every layer's weights have these shapes: the first real layer of each ratio builds its matmul.
+    const char* wkv = "attn.compressor.wkv.weight";
+    const auto hifi4 = tt::tt_metal::MathFidelity::HiFi4;
+    for (int L = 0; L < env.layers.num_layers(); ++L) {
+        const LayerInfo& info = env.layers[L];
+        if (!env.real.layer(L) || !info.owns_kv) {
+            continue;
+        }
+        if (info.compress_ratio == 2 && !pool_) {
+            pool_.emplace(ds::Linear::of(d, wkv, env.weights.at(L, wkv), R, hifi4));
+        } else if (info.compress_ratio == 1 && !wkv1_) {
+            wkv1_.emplace(ds::Linear::of(d, wkv, env.weights.at(L, wkv), R, hifi4, bf16));
+        }
+    }
 }
 
 void Compressor::run(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin, const RopeScratch& scratch) {
@@ -70,20 +83,7 @@ void Compressor::run(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin
         pool2(layer);  // the fp32 pooled kv in kv_
         ttnn::typecast(kv_, ttnn::DataType::BFLOAT16, std::nullopt, latent);
     } else {  // ratio 1: REF's bf16 F.linear
-        ttnn::linear(
-            b.attn_in,
-            w.at(layer, "attn.compressor.wkv.weight"),
-            std::nullopt,
-            false,
-            false,
-            std::nullopt,
-            std::nullopt,
-            std::nullopt,
-            std::nullopt,
-            hifi4_,
-            std::nullopt,
-            std::nullopt,
-            latent);
+        wkv1_->run(b.attn_in, w.at(layer, "attn.compressor.wkv.weight"), latent);
     }
     // RMSNorm as the stage's q_norm and kv_norm: an fp32 copy, ops::block_norm, one bf16 rounding (model.py 485).
     ttnn::typecast(latent, ttnn::DataType::FLOAT32, std::nullopt, latent32_);
@@ -109,24 +109,11 @@ void Compressor::pool2(int layer) {
     const ttnn::Tensor& x = env_.buffers.attn_in;
     const auto R = static_cast<std::uint32_t>(env_.R);
     const ttsl::SmallVector<std::uint32_t> step{1, 1, 1, 1};
-    // kv and score: bf16 x bf16 at HiFi4 into fp32, REF's fp32 F.linear on the same values (ARCH § 3.9).
-    for (auto [name, out] :
-         {std::pair{"attn.compressor.wkv.weight", &kv_}, {"attn.compressor.wgate.weight", &score_}}) {
-        ttnn::linear(
-            x,
-            w.at(layer, name),
-            std::nullopt,
-            false,
-            false,
-            std::nullopt,
-            ttnn::DataType::FLOAT32,
-            std::nullopt,
-            std::nullopt,
-            hifi4_,
-            std::nullopt,
-            std::nullopt,
-            *out);
-    }
+    // kv and score: bf16 x bf16 at HiFi4 into fp32, REF's fp32 F.linear on the same values (ARCH § 3.9); x resharded
+    // once for both.
+    const std::array weights{w.at(layer, "attn.compressor.wkv.weight"), w.at(layer, "attn.compressor.wgate.weight")};
+    const std::array outs{kv_, score_};
+    pool_->run(x, weights, outs);
 
     // The partner of row r is row r - 1 of [slot 0; this step's rows]: slot 0 is copied before this step's state
     // write, so row 0 pools with the previous step's last even row (or the reset 0 / -inf).

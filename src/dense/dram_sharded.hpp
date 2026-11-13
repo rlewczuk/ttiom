@@ -30,7 +30,7 @@ struct Entry {
     std::uint32_t readers;  // DRAM-sharded readers per bank; 0: the batched program, one group per bank
     std::uint32_t chunks;   // N cut into this many tensors (the head), else 1
     ttnn::DataType out;     // the matmul's output (sizes its circular buffers)
-    bool pads;              // its stage reads a padded output (the router, the head); no other entry may pad
+    bool pads;              // its stage reads a padded output (the router, the head, weights_proj); no other may pad
 };
 
 const Entry* entry(std::string_view name);  // nullptr: the weight stays interleaved
@@ -101,13 +101,15 @@ tt::tt_metal::MemoryConfig batched_weight_memory_config(const BatchedPlan&, ttnn
 class Linear {
 public:
     Linear(ttnn::MeshDevice&, const Plan&, std::uint32_t rows, tt::tt_metal::MathFidelity, ttnn::DataType out);
-    // Weights loaded by Weights for `name` (one tensor; its shape gives K and the padded N).
+    // Weights loaded by Weights for `name` (one tensor; its shape gives K and the padded N); `out` defaults to the
+    // entry's.
     static Linear of(
         ttnn::MeshDevice&,
         std::string_view name,
         const ttnn::Tensor& weight,
         std::uint32_t rows,
-        tt::tt_metal::MathFidelity);
+        tt::tt_metal::MathFidelity,
+        std::optional<ttnn::DataType> out = std::nullopt);
 
     void run(const ttnn::Tensor& x, const ttnn::Tensor& weight, const ttnn::Tensor& out) const;
     // x resharded once, then one matmul per chunk into outs[c]; std::invalid_argument when the counts differ.

@@ -361,12 +361,14 @@ void add_weight_matmuls(Table& t) {
     add_weight_matmul(t, "wq_b", {1280, 32768, lofi, std::nullopt}, 10, 2);
     add_weight_matmul(t, "wo_b", {8192, 5120, lofi, std::nullopt}, 20, 1);
     add_weight_matmul(t, "wo_a_group", {4096, 1024, lofi, std::nullopt}, 20, 0);  // one of wo_a's 8 groups
-    // Measured only (DRAM-SHARDED spec § Measure-only weights), at their decode calls: compressor.cpp pool2 (ratio 2,
-    // fp32 out) and its ratio-1 wkv; indexer.cpp keys and run; engram/stage.cpp's wkv.
-    add_weight_matmul(t, "compressor_wkv", {5120, 512, hifi4, fp32}, 20, 0);
-    add_weight_matmul(t, "compressor_wgate", {5120, 512, hifi4, fp32}, 20, 0);
+    // compressor.cpp pool2 (ratio 2, fp32 out; its ratio-1 wkv is bf16) and indexer.cpp run's weights_proj (N 1 → 16
+    // tiles).
+    add_weight_matmul(t, "compressor_wkv", {5120, 512, hifi4, fp32}, 20, 2);
+    add_weight_matmul(t, "compressor_wgate", {5120, 512, hifi4, fp32}, 20, 2);
+    add_weight_matmul(t, "indexer_weights_proj", {5120, 32, hifi4, std::nullopt}, 20, 2);
+    // Measured only (DRAM-SHARDED spec § Measure-only weights), at their decode calls: indexer.cpp keys and run;
+    // engram/stage.cpp's wkv.
     add_weight_matmul(t, "indexer_wq_b", {1280, 4096, lofi, std::nullopt}, 20, 0);
-    add_weight_matmul(t, "indexer_weights_proj", {5120, 32, hifi4, std::nullopt}, 20, 0);
     add_weight_matmul(t, "indexer_wk", {512, 128, hifi4, std::nullopt}, 20, 0);
     const WeightMatmul engram{6144, 25600, lofi, bf16};
     t.push_back({"engram_wkv/today", 4, 2.0 * 6144 * 25600, [engram](ttnn::MeshDevice& d) {

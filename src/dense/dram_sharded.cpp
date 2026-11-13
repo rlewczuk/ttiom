@@ -33,8 +33,9 @@ constexpr std::uint64_t kBf16Tile = 2048, kFp32Tile = 4096;
 constexpr ttnn::DataType kBf16 = ttnn::DataType::BFLOAT16, kFp32 = ttnn::DataType::FLOAT32;
 
 // Readers per bank from opbench (docs/PERF.md § Op microbenchmarks): 2 where 1 overflows a circular buffer (wq_b,
-// the head) or 2 is faster. `pads`: the router's scores and the head's logits are page views of a padded output;
-// every other stage writes into a buffer of the model's N.
+// the head) or 2 is faster. `pads`: the router's scores, the head's logits and the indexer's weights (N 1 → 16 tiles)
+// are page views of a padded output; every other stage writes into a buffer of the model's N. The compressor's wkv is
+// fp32 for its ratio-2 calls; its ratio-1 call asks Linear::of for bf16.
 constexpr std::array kTable{
     Entry{.name = "attn.wq_a.weight", .readers = 1, .chunks = 1, .out = kBf16, .pads = false},
     Entry{.name = "attn.wkv.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
@@ -46,6 +47,9 @@ constexpr std::array kTable{
     Entry{.name = "ffn.shared_experts.w3.weight", .readers = 1, .chunks = 1, .out = kBf16, .pads = false},
     Entry{.name = "ffn.shared_experts.w2.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = false},
     Entry{.name = "head.weight", .readers = 2, .chunks = 8, .out = kFp32, .pads = true},
+    Entry{.name = "attn.compressor.wkv.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},
+    Entry{.name = "attn.compressor.wgate.weight", .readers = 2, .chunks = 1, .out = kFp32, .pads = false},
+    Entry{.name = "attn.indexer.weights_proj.weight", .readers = 2, .chunks = 1, .out = kBf16, .pads = true},
 };
 
 std::uint64_t tile_bytes(ttnn::DataType t) {
@@ -276,15 +280,17 @@ Linear Linear::of(
     std::string_view name,
     const ttnn::Tensor& weight,
     std::uint32_t rows,
-    tt::tt_metal::MathFidelity fidelity) {
+    tt::tt_metal::MathFidelity fidelity,
+    std::optional<ttnn::DataType> out) {
     const Entry* e = entry(name);
     if (e == nullptr || e->readers == 0) {
         throw std::invalid_argument("ds::Linear: " + std::string(name) + " is not a width-sharded entry");
     }
     const auto& s = weight.logical_shape();
     // A chunk's tensor holds chunk_tiles of N; the plan of one chunk is the plan of the padded whole.
-    const Plan p = ds::plan(s[-2], s[-1], e->readers, 1, device_facts(dev), e->out);
-    return {dev, p, rows, fidelity, e->out};
+    const ttnn::DataType dt = out.value_or(e->out);
+    const Plan p = ds::plan(s[-2], s[-1], e->readers, 1, device_facts(dev), dt);
+    return {dev, p, rows, fidelity, dt};
 }
 
 void Linear::run(const ttnn::Tensor& x, const ttnn::Tensor& weight, const ttnn::Tensor& out) const {

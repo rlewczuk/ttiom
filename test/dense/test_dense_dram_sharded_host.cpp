@@ -43,6 +43,9 @@ TEST_CASE("plan: every table row as opbench ran it") {
         {"ffn.shared_experts.w3.weight", 5120, 2304, bf16, 72, 9, 8, 9, 5, 1},
         {"ffn.shared_experts.w2.weight", 2304, 5120, bf16, 160, 20, 8, 20, 1, 1},
         {"head.weight", 5120, 129280, fp32, 512, 64, 8, 64, 5, 8},  // 4040 → 4096 tiles, 8 chunks of 512
+        {"attn.compressor.wkv.weight", 5120, 512, fp32, 16, 2, 8, 2, 5, 1},
+        {"attn.compressor.wgate.weight", 5120, 512, fp32, 16, 2, 8, 2, 5, 1},
+        {"attn.indexer.weights_proj.weight", 5120, 32, bf16, 16, 2, 8, 2, 5, 1},  // N 1 → 16 tiles
     };
     for (const Row& r : rows) {
         CAPTURE(r.name);
@@ -67,7 +70,7 @@ TEST_CASE("plan: every table row as opbench ran it") {
     CHECK(b.in0_block_w == 4);
     CHECK(b.n_tiles == 32);
     CHECK(ds::entry("attn.q_norm.weight") == nullptr);
-    CHECK(ds::entry("attn.compressor.wkv.weight") == nullptr);
+    CHECK(ds::entry("attn.indexer.wk.weight") == nullptr);
 }
 
 TEST_CASE("plan: the circular-buffer limit refuses what tt-metal refused") {
@@ -105,17 +108,21 @@ TEST_CASE("plan: other bank counts, and shapes no plan fits") {
     CHECK_THROWS_AS(ds::plan(32 * 7, 256, 1, 1, kBlackhole, DataType::BFLOAT16), std::invalid_argument);  // 7 tiles
 }
 
-TEST_CASE("plan(entry): only the router and the head may pad; any other entry that would pad fails at open") {
+TEST_CASE(
+    "plan(entry): only the router, the head and weights_proj may pad; any other entry that would pad fails at open") {
     CHECK(ds::entry("ffn.gate.weight")->pads);
     CHECK(ds::entry("head.weight")->pads);
+    CHECK(ds::entry("attn.indexer.weights_proj.weight")->pads);
     CHECK_FALSE(ds::entry("attn.wq_a.weight")->pads);
-    // 8 banks: nothing but the router and the head pads.
+    CHECK_FALSE(ds::entry("attn.compressor.wkv.weight")->pads);
+    // 8 banks: nothing but the router, the head and weights_proj pads.
     CHECK(ds::plan(*ds::entry("attn.wq_a.weight"), 5120, 1280, kBlackhole).chunk_tiles == 40);
     CHECK(ds::plan(*ds::entry("ffn.gate.weight"), 5120, 384, kBlackhole).chunk_tiles == 16);
     // 12 banks: wq_a would pad 40 → 48 tiles.
     const ds::Device d12{.banks = 12, .cores = 110};
     CHECK(ds::plan(*ds::entry("ffn.gate.weight"), 5120, 384, d12).chunk_tiles == 24);
     CHECK(ds::plan(*ds::entry("head.weight"), 5120, 129280, d12).chunk_tiles == 528);
+    CHECK(ds::plan(*ds::entry("attn.indexer.weights_proj.weight"), 5120, 32, d12).chunk_tiles == 24);
     try {
         (void)ds::plan(*ds::entry("attn.wq_a.weight"), 5120, 1280, d12);
         FAIL("wq_a padded at 12 banks without a throw");
@@ -125,6 +132,7 @@ TEST_CASE("plan(entry): only the router and the head may pad; any other entry th
         CHECK(what.find("12 banks") != std::string::npos);
     }
     CHECK_THROWS_AS(ds::plan(*ds::entry("attn.wkv.weight"), 5120, 512, d12), std::invalid_argument);
+    CHECK_THROWS_AS(ds::plan(*ds::entry("attn.compressor.wkv.weight"), 5120, 512, d12), std::invalid_argument);
     CHECK_THROWS_AS(ds::plan(*ds::entry("attn.wo_b.weight"), 8192, 5120, d12), std::invalid_argument);
 }
 

@@ -4,11 +4,13 @@
 
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
 
 #include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
+#include "dense/dram_sharded.hpp"
 #include "dense/stages/attention/candidates.hpp"
 #include "dense/stages/attention/rope.hpp"
 #include "dense/stages/stage.hpp"
@@ -58,10 +60,12 @@ private:
     StageEnv& env_;
     ttnn::Tensor trans_;
     ttnn::ComputeKernelConfig lofi_, hifi4_;
+    std::optional<ds::Linear> weights_proj_;  // HiFi4, bf16 out, N padded 32 → 512 (ds); unset without an index source
     float eps_;
     // The shape's scratch: q_flat_ [R,4096] bf16 TILE (wq_b), q_heads_ [1,32,R,128] bf16 TILE, q8_ the same in bfp8_b
-    // (the scorer's q), weights_ [R,32] bf16 TILE, k_ [R,128] bf16 TILE and k32_ its fp32 copy (the norm's input).
-    ttnn::Tensor q_flat_, q_heads_, q8_, weights_, k_, k32_;
+    // (the scorer's q), weights_padded_ [R,512] bf16 TILE (weights_proj's output), weights_ [R,32] bf16 TILE (its
+    // first page at R = 32, a view), k_ [R,128] bf16 TILE and k32_ its fp32 copy (the norm's input).
+    ttnn::Tensor q_flat_, q_heads_, q8_, weights_padded_, weights_, k_, k32_;
     RopeScratch q_rope_, k_rope_;
 };
 

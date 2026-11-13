@@ -2,9 +2,11 @@
 
 #pragma once
 
-#include <ttnn/operations/core/compute_kernel/compute_kernel_config.hpp>
+#include <optional>
+
 #include <ttnn/tensor/tensor.hpp>
 
+#include "dense/dram_sharded.hpp"
 #include "dense/stages/attention/rope.hpp"
 #include "dense/stages/stage.hpp"
 
@@ -35,7 +37,9 @@ private:
     StageEnv& env_;
     RopeTables tables_;
     ttnn::Tensor trans_;
-    ttnn::ComputeKernelConfig hifi4_;
+    // HiFi4 DRAM-sharded matmuls (ds), unset without a real layer of their ratio: pool_ runs wkv and wgate into fp32
+    // at ratio 2, wkv1_ runs wkv into the bf16 latent at ratio 1.
+    std::optional<ds::Linear> pool_, wkv1_;
     float eps_;
     // The shape's scratch: kv_ and score_ [R,512] fp32 TILE (wkv, wgate); shift_ [R+1,1024] fp32 ROW_MAJOR (row 0
     // the state's slot 0, then the step's kv ‖ score); partner_kv_rm_, partner_score_rm_ [R,512] fp32 ROW_MAJOR

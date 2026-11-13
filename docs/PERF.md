@@ -482,6 +482,19 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 
 - W = 512 at C = 2 (8 tiles a unit) is slower than W = 1280 at C = 8 (5 tiles). The op's output equals the composite's bitwise at W = 128, 512 and 1280 (`dense_op_block_norm_long`), and the golden ATTN, COMPRESS and INDEXER cases print the same metrics as before. `ttiom-eval repro` identical (`20261113-024747-repro`).
 
+### The Engram add in blocks (`002-ENGINE/PERF-EXTRAS/ENGRAM-OPS`)
+
+2026-11-13, `segment_profile --segments layers=1,14` (profiled): `EngramStage::add` in 32-row blocks on page views of the 4 streams (one reduce over 12 tile rows, no slices or concats) instead of per-stream slices and 12 one-core sums. Before: the base `5b0b6d8` (`20261113-040358`, load 4.4–3.8, io full avg60 0.1–1.8). After: `0077387` (`20261113-041127`, load 1.3–2.0, io full avg60 0.5–1.8). Replay, µs.
+
+| | before | after |
+|---|---|---|
+| A_1 best wall (programs) | 3081.5 (192) | **2306.9** (92) |
+| A_14 best wall (programs) | 3466.1 (261) | **2693.8** (161) |
+| stage `engram`, device + gap (programs) | 1798.0 (123; `wkv` 777.8, the 12 sums 447.3) | **1027.2** (23; `wkv` 774.9, the one sum 54.0 on 12 cores) |
+| step mode, whole step device + gaps (ms) | 67.78 | **66.24** |
+
+- The rest of the Engram stage is the gate chain and the products (10 binary, 6 unary, ≈ 130 µs), the `addcmul` (27.2) and the one fp32 typecast of the block's kv (16.4). `ttiom-eval repro` identical (`20261113-041450-repro`).
+
 ### Compressor and indexer DRAM-sharded (`002-ENGINE/PERF-EXTRAS/COMPRESSOR-INDEXER-DRAM-SHARDED`)
 
 2026-11-13, `segment_profile --segments all --profiler off`: the compressor's `wkv` and `wgate` and the indexer's `weights_proj` through `ds::Linear` (2 readers per bank; opbench rows † above). Before: the base `61925f7` (`20261113-032718`, load 8.5–6.5, io full avg60 0.4–2.3). After: `378e0bf` (`20261113-032734`, load 6.5–5.3, io full avg60 2.3–4.6), run back to back. Best replay walls, µs.

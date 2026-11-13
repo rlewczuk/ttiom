@@ -22,8 +22,8 @@
 namespace ttiom::engram::testing {
 
 struct Buffers {
-    const ttnn::Tensor& kv;    // [1,1,R,25600] bf16 TILE: the last add's key ‖ value
-    const ttnn::Tensor& gate;  // [1,1,R,4] fp32 TILE: its gates
+    const ttnn::Tensor& kv;                 // [1,1,R,25600] bf16 TILE: the last add's key ‖ value
+    const std::vector<ttnn::Tensor>& gate;  // its gates by tile row b: [1,4,32,1] fp32 TILE, tile j stream j's
 };
 inline Buffers buffers(const EngramStage& stage, int R) {
     const detail::Shape& s = detail::Access::state(stage).shape(R);
@@ -40,7 +40,8 @@ struct Readout {
 
 namespace detail_read {
 
-// Rows [0, rows) of a [1,1,R,W] TILE tensor of element T: its first tile rows are the first pages.
+// Rows [0, rows) of a [1,1,R,W] TILE tensor of element T: its first tile rows are the first pages (W the padded
+// width; `rows` may also count the tile rows of a tensor's outer dims, as for the gates).
 template <class T>
 std::vector<T> first_rows(const ttnn::Tensor& t, int rows) {
     const std::uint32_t W = t.padded_shape()[-1];
@@ -69,8 +70,11 @@ inline Readout read(const EngramStage& stage, int R, int rows) {
     }
     constexpr std::size_t kKey = std::size_t{4} * 5120, kKv = std::size_t{5} * 5120;
     const std::vector<bfloat16> kv = detail_read::first_rows<bfloat16>(b.kv, rows);
-    const std::vector<float> gate = detail_read::first_rows<float>(b.gate, rows);
-    const std::size_t gw = b.gate.padded_shape()[-1];
+    // By tile row: its 4 tiles' pages are those of a [128, 32] tensor whose tile j is rows 32j .. 32j + 31.
+    std::vector<std::vector<float>> gate;
+    for (int r = 0; r < rows; r += 32) {
+        gate.push_back(detail_read::first_rows<float>(b.gate.at(static_cast<std::size_t>(r / 32)), 4 * 32));
+    }
     Readout out{.rows = rows};
     out.key.reserve(rows * kKey);
     out.value.reserve(rows * (kKv - kKey));
@@ -79,8 +83,8 @@ inline Readout read(const EngramStage& stage, int R, int rows) {
         for (std::size_t c = 0; c < kKv; ++c) {
             (c < kKey ? out.key : out.value).push_back(static_cast<float>(kv[(r * kKv) + c]));
         }
-        for (std::size_t c = 0; c < 4; ++c) {
-            out.gate.push_back(gate[(r * gw) + c]);
+        for (std::size_t j = 0; j < 4; ++j) {
+            out.gate.push_back(gate[r / 32][((j * 32) + (r % 32)) * 32]);  // tile j, element (r % 32, 0)
         }
     }
     return out;

@@ -18,8 +18,6 @@
 #include <tt-metalium/mesh_device.hpp>
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/creation/creation.hpp>
-#include <ttnn/operations/data_movement/concat/concat.hpp>
-#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
@@ -30,6 +28,7 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "dense/embedding.hpp"
+#include "dense/hc.hpp"
 #include "dense/model_args.hpp"
 #include "dense/stages/compute_config.hpp"
 #include "dense/step_tables.hpp"
@@ -48,30 +47,13 @@ constexpr std::uint32_t kStreams = 4;  // hc_mult
 constexpr std::uint32_t kDim = 5120;
 constexpr std::uint32_t kKvWidth = (kStreams + 1) * kDim;
 constexpr float kClamp = 1e-6f;  // model.py's clamp_value
+// Pages (tiles) of one 32-row tile row: a stream's 5120 columns, the streams' 4 · 5120, kv's 5 · 5120.
+constexpr std::uint64_t kStreamPages = kDim / 32;
+constexpr std::uint64_t kStreamsPages = kStreams * kStreamPages;
+constexpr std::uint64_t kKvPages = kKvWidth / 32;
 
-ttnn::Tensor zeros(
-    ttnn::MeshDevice& device, std::uint32_t R, std::uint32_t width, ttnn::DataType dtype, ttnn::Layout layout) {
-    return ttnn::zeros(ttnn::Shape({1, 1, R, width}), dtype, layout, std::ref(device), tt::tt_metal::MemoryConfig{});
-}
-
-// Columns [c, c + width) of t [1,1,R,W]: a transient copy.
-ttnn::Tensor columns(const ttnn::Tensor& t, std::uint32_t c, std::uint32_t width) {
-    const auto R = t.logical_shape()[-2];
-    return ttnn::slice(
-        t,
-        ttsl::SmallVector<std::uint32_t>{0, 0, 0, c},
-        ttsl::SmallVector<std::uint32_t>{1, 1, R, c + width},
-        ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1});
-}
-
-// Row r of t [1,1,H,W].
-ttnn::Tensor row(const ttnn::Tensor& t, std::uint32_t r) {
-    const auto W = t.logical_shape()[-1];
-    return ttnn::slice(
-        t,
-        ttsl::SmallVector<std::uint32_t>{0, 0, r, 0},
-        ttsl::SmallVector<std::uint32_t>{1, 1, r + 1, W},
-        ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1});
+ttnn::Tensor zeros(ttnn::MeshDevice& device, const ttnn::Shape& shape, ttnn::DataType dtype, ttnn::Layout layout) {
+    return ttnn::zeros(shape, dtype, layout, std::ref(device), tt::tt_metal::MemoryConfig{});
 }
 
 std::vector<float> to_floats(const ttnn::Tensor& t) {
@@ -147,7 +129,7 @@ void EngramStage::prepare(const ttiom::dense::Context& ctx) {
             qk[i] = q[i] * k[i];
         }
         const tt::tt_metal::TensorSpec spec(
-            ttnn::Shape({1, 1, kStreams, kDim}),
+            ttnn::Shape({1, kStreams, 1, kDim}),
             tt::tt_metal::TensorLayout(
                 ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
         w.qk = ttnn::Tensor::from_vector(std::move(qk), spec, &ctx.device);
@@ -161,15 +143,21 @@ void EngramStage::prepare(const ttiom::dense::Context& ctx) {
         s->R = R;
         const auto r = static_cast<std::uint32_t>(R);
         for (const auto& [L, w] : st.layers) {
-            s->staging.emplace(L, zeros(ctx.device, r, kRowWidth, ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR));
+            s->staging.emplace(
+                L,
+                zeros(
+                    ctx.device, ttnn::Shape({1, 1, r, kRowWidth}), ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR));
             s->staged_rows.emplace(L, 0);
         }
-        s->kv = zeros(ctx.device, r, kKvWidth, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
-        s->gate = zeros(ctx.device, r, kStreams, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
-        s->k32 = zeros(ctx.device, r, kDim, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
-        s->product = zeros(ctx.device, r, kDim, ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
+        s->kv = zeros(ctx.device, ttnn::Shape({1, 1, r, kKvWidth}), ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
+        for (std::uint32_t b = 0; b < r / 32; ++b) {
+            s->gate.push_back(
+                zeros(ctx.device, ttnn::Shape({1, kStreams, 32, 1}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE));
+        }
         st.shapes.push_back(std::move(s));
     }
+    st.kv32 = zeros(ctx.device, ttnn::Shape({1, 1, 32, kKvWidth}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
+    st.P = zeros(ctx.device, ttnn::Shape({1, 3 * kStreams, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
     st.zeros.assign(static_cast<std::size_t>(std::max(ctx.decode_rows, ctx.chunk_tokens)) * kRowBytes, std::byte{0});
 }
 
@@ -212,13 +200,17 @@ void EngramStage::upload(const ttiom::dense::Step& step, int layer) {
 }
 
 void EngramStage::add(int layer, ttnn::Tensor& streams) {
+    namespace hc = ttiom::dense::hc;
     detail::State& st = *state_;
     const auto R = static_cast<int>(streams.logical_shape()[-2]);
+    if (R % 32 != 0) {
+        throw std::invalid_argument("EngramStage::add: " + std::to_string(R) + " rows, not a multiple of 32");
+    }
     detail::Shape& s = st.shape(R);
     const detail::Weights& w = st.layers.at(layer);
 
     // Every op that takes an output tensor gets a preallocated one (ARCH § 4.3); the transients are the outputs of
-    // the ops that take none: the tilize, slices, the per-stream sums (then worked on in place) and the concat.
+    // the ops that take none: the tilize, and per block the sum and its slice sk.
     {
         const ttnn::Tensor x = ttnn::tilize_with_zero_padding(s.staging.at(layer));
         ttiom::ops::round_fp8_e4m3(x, x);
@@ -239,57 +231,63 @@ void EngramStage::add(int layer, ttnn::Tensor& streams) {
     }
 
     // model.py 355-360, per (row, stream), in fp32: every binary op has fp32 operands only (a bf16 operand next to
-    // an fp32 one makes the fp32 one TF32, ffn_add.cpp's note), so key and value are cast first.
-    const ttnn::Tensor& k = s.k32;
-    const ttnn::Tensor& p = s.product;
-    // rsqrt(sum / 5120 + eps) in place, as hc::rms_scale computes it.
-    const auto rms_scale = [&](const ttnn::Tensor& ss) {
-        ttnn::multiply(ss, 1.0f / static_cast<float>(kDim), std::nullopt, std::nullopt, ss);
-        ttnn::add(ss, st.eps, std::nullopt, std::nullopt, ss);
-        ttnn::rsqrt(ss, false, std::nullopt, ss);
-    };
+    // an fp32 one makes the fp32 one TF32, ffn_add.cpp's note), so key and value are cast first. One 32-row block at a
+    // time: within a tile row, stream j of the streams and key block j of kv are contiguous page ranges, so the 4
+    // streams are dim 1 of page views and need no slices.
+    const ttnn::Shape four({1, kStreams, 32, kDim});
+    const ttnn::Shape one({1, 1, 32, kDim});
+    const ttnn::Tensor k = hc::page_view(st.kv32, four);
+    const ttnn::Tensor v = hc::page_view(st.kv32, one, kStreamsPages);
+    const ttnn::Tensor ph = hc::page_view(st.P, four, 0);
+    const ttnn::Tensor pk = hc::page_view(st.P, four, kStreamsPages);
+    const ttnn::Tensor pd = hc::page_view(st.P, four, 2 * kStreamsPages);
+    const ttnn::Shape gates({1, kStreams, 32, 1});
     const float inv_sqrt_dim = 1.0f / std::sqrt(static_cast<float>(kDim));
-    std::vector<ttnn::Tensor> h;  // the streams' slices, turned into the outputs in place
-    std::vector<ttnn::Tensor> gates;
-    h.reserve(kStreams);
-    gates.reserve(kStreams);
-    for (std::uint32_t j = 0; j < kStreams; ++j) {
-        h.push_back(columns(streams, j * kDim, kDim));
-        ttnn::typecast(columns(s.kv, j * kDim, kDim), ttnn::DataType::FLOAT32, std::nullopt, k);
-        ttnn::multiply(h[j], k, std::nullopt, std::nullopt, p);
-        ttnn::multiply(p, row(w.qk, j), std::nullopt, std::nullopt, p);
-        const ttnn::Tensor d = ttnn::sum(p, -1, true);
-        ttnn::multiply(h[j], h[j], std::nullopt, std::nullopt, p);
-        const ttnn::Tensor sh = ttnn::sum(p, -1, true);
-        ttnn::multiply(k, k, std::nullopt, std::nullopt, p);
-        const ttnn::Tensor sk = ttnn::sum(p, -1, true);
-        rms_scale(sh);
-        rms_scale(sk);
-        ttnn::multiply(d, sh, std::nullopt, std::nullopt, d);
-        ttnn::multiply(d, sk, std::nullopt, std::nullopt, d);
-        ttnn::multiply(d, inv_sqrt_dim, std::nullopt, std::nullopt, d);
-        // sigmoid(copysign(sqrt(max(|d|, 1e-6)), d)); sign(0) = 0 gives sigmoid(0) at d = 0 exactly.
-        ttnn::abs(d, std::nullopt, sh);
+    for (std::uint32_t b = 0; b < static_cast<std::uint32_t>(R) / 32; ++b) {
+        const ttnn::Tensor h = hc::page_view(streams, four, kStreamsPages * b);  // the output, in place
+        ttnn::typecast(
+            hc::page_view(s.kv, ttnn::Shape({1, 1, 32, kKvWidth}), kKvPages * b),
+            ttnn::DataType::FLOAT32,
+            std::nullopt,
+            st.kv32);
+        ttnn::multiply(h, h, std::nullopt, std::nullopt, ph);
+        ttnn::multiply(k, k, std::nullopt, std::nullopt, pk);
+        ttnn::multiply(h, k, std::nullopt, std::nullopt, pd);
+        ttnn::multiply(pd, w.qk, std::nullopt, std::nullopt, pd);
+        // [1,12,32,1]: tile rows 0-3 Σ h², 4-7 Σ k², 8-11 Σ h·k·qk, one reduce over the 12 tile rows.
+        const ttnn::Tensor sums = ttnn::sum(st.P, -1, true);
+        // rsqrt(sum / 5120 + eps) of sh and sk in place, as hc::rms_scale computes it.
+        const ttnn::Tensor norms = hc::page_view(sums, ttnn::Shape({1, 2 * kStreams, 32, 1}));
+        ttnn::multiply(norms, 1.0f / static_cast<float>(kDim), std::nullopt, std::nullopt, norms);
+        ttnn::add(norms, st.eps, std::nullopt, std::nullopt, norms);
+        ttnn::rsqrt(norms, false, std::nullopt, norms);
+        const ttnn::Tensor sh = hc::page_view(sums, gates);
+        const ttnn::Tensor d = hc::page_view(sums, gates, 2 * kStreams);
+        // Page 4 is not bank-aligned, so sk is a copy.
+        const ttnn::Tensor sk = ttnn::slice(
+            sums,
+            ttsl::SmallVector<std::uint32_t>{0, kStreams, 0, 0},
+            ttsl::SmallVector<std::uint32_t>{1, 2 * kStreams, 32, 1},
+            ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1});
+        const ttnn::Tensor& g = s.gate[b];
+        ttnn::multiply(d, sh, std::nullopt, std::nullopt, g);
+        ttnn::multiply(g, sk, std::nullopt, std::nullopt, g);
+        ttnn::multiply(g, inv_sqrt_dim, std::nullopt, std::nullopt, g);
+        // sigmoid(copysign(sqrt(max(|g|, 1e-6)), g)); sign(0) = 0 gives sigmoid(0) at g = 0 exactly.
+        ttnn::abs(g, std::nullopt, sh);
         ttnn::relu_min(sh, kClamp, std::nullopt, sh);
         ttnn::sqrt(sh, false, std::nullopt, sh);
-        ttnn::sign(d, std::nullopt, d);
-        ttnn::multiply(d, sh, std::nullopt, std::nullopt, d);
+        ttnn::sign(g, std::nullopt, g);
+        ttnn::multiply(g, sh, std::nullopt, std::nullopt, g);
         ttnn::sigmoid(
-            d,
+            g,
             static_cast<int>(ttnn::operations::unary::VecMode::RC),
             ttnn::operations::unary::SigmoidMode::ACCURATE,
             std::nullopt,
-            d);
-        gates.push_back(d);
+            g);
+        // h + v · g: v broadcast over the streams, g over the columns.
+        ttnn::addcmul(h, v, g, 1.0f, std::nullopt, h);
     }
-    ttnn::copy(ttnn::concat(gates, -1), s.gate);
-
-    ttnn::typecast(columns(s.kv, kStreams * kDim, kDim), ttnn::DataType::FLOAT32, std::nullopt, k);
-    for (std::uint32_t j = 0; j < kStreams; ++j) {
-        ttnn::addcmul(h[j], k, gates[j], 1.0f, std::nullopt, h[j]);
-    }
-    gates.clear();
-    ttnn::copy(ttnn::concat(h, -1), streams);
 
     if (st.on_add) {
         if (st.device->mesh_command_queue(0).trace_id().has_value()) {

@@ -99,7 +99,7 @@ AddAllocations add_allocations(ttnn::MeshDevice& device, const std::function<voi
 }
 
 // The Spec's allocation rule (§ Device add) for one eager add at the chunk shape, on the step's staged rows: only
-// ops without an output argument allocate (the staging's tilize, the per-stream sums, slices, concat); its peak is
+// ops without an output argument allocate (the staging's tilize, the blocks' sums and slices); its peak is
 // printed next to the whole step's.
 void check_chunk_add(Engram& e, const Step& step, long long step_peak) {
     ttnn::MeshDevice& device = e.stack.device();
@@ -121,14 +121,10 @@ void check_chunk_add(Engram& e, const Step& step, long long step_peak) {
         }
         std::clog << "ENGRAM chunk add, L" << layer << ": dram peak " << a.dram_peak_bytes << " B (whole step "
                   << step_peak << " B); allocating ops:" << ops << "\n";
-        // The ops without an output argument: tilize_with_zero_padding, sum, slice, concat; and the untilize that
-        // slice and concat run for a part that is not tile-aligned (q·k's row, the [R, 1] gates).
+        // The ops without an output argument: tilize_with_zero_padding, each 32-row block's sum and its slice of the
+        // key norms (streams, key, value and gates are page views, so there is no concat).
         const std::set<std::string> allowed{
-            "TilizeWithValPaddingDeviceOperation",
-            "ReduceDeviceOperation",
-            "SliceDeviceOperation",
-            "ConcatDeviceOperation",
-            "UntilizeWithUnpaddingDeviceOperation"};
+            "TilizeWithValPaddingDeviceOperation", "ReduceDeviceOperation", "SliceDeviceOperation"};
         for (const std::string& op : a.ops) {
             CAPTURE(op);
             CHECK(allowed.contains(op));
@@ -205,7 +201,8 @@ TEST_SUITE("engram") {
         reset_pre_mix(c->stack);
         const auto extra = [&] {
             const ttiom::engram::testing::Buffers b = ttiom::engram::testing::buffers(c->stage, 32);
-            return dense::Snapshot{{"engram kv", dense::raw_bytes(b.kv)}, {"engram gate", dense::raw_bytes(b.gate)}};
+            return dense::Snapshot{
+                {"engram kv", dense::raw_bytes(b.kv)}, {"engram gate", dense::raw_bytes(b.gate.at(0))}};
         };
         const std::vector<dense::ReplayMismatch> bad =
             dense::replay_mismatches(c->stack, steps, extra, nullptr, [&](bool replay, std::size_t i) {

@@ -11,8 +11,9 @@ namespace ttiom::ops {
 // everything before the rounding (to nearest even) in fp32 on the SFPU, in torch's order: the statistic, x · s, then
 // · weight. W is split into chunks over the cores; the chunks' row sums are added on one reducer core per 32-row tile
 // in a fixed order that depends on (W, the core grid) alone (Reproducible Mode), so a row's result is the same at
-// every R. Enqueued on CQ0; allocates nothing (partials and scales travel between the cores' L1); `eps` is compiled
-// into the program, the buffer addresses are runtime arguments, so a program-cache hit and a trace replay work.
+// every R and at every row index of its tile (one row-sum tree for every row). Enqueued on CQ0; allocates nothing
+// (partials and scales travel between the cores' L1); `eps` is compiled into the program, the buffer addresses are
+// runtime arguments, so a program-cache hit and a trace replay work.
 //
 // | Tensor | Shape                                      | Dtype    | Layout | Memory                  |
 // |--------|--------------------------------------------|----------|--------|-------------------------|

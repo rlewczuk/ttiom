@@ -2,8 +2,9 @@
 //
 // ttiom block_norm: compute, fp32 Dest, every fp32 input CB unpacked straight to Dest (block_norm.cpp has every
 // value's path).
-//   Phase 1, per unit: x² per element added in ascending k in one fp32 Dest tile, row-reduced (sfpu_reduce: the row
-//   sums in column 0), packed as the unit's partial. At count = 1 the unit's x tiles stay in their CB for phase 2.
+//   Phase 1, per unit: x² per element added in ascending k in one fp32 Dest tile, row-reduced (row_sum: the row sums
+//   in column 0, one tree for every row), packed as the unit's partial. At count = 1 the unit's x tiles stay in their
+//   CB for phase 2.
 //   On the reducer: the C slots added in ascending c, · fp32(1/W), + eps, rsqrt (hc::rms_scale's ops in its order),
 //   packed as the row tile's scale s.
 //   Phase 2, per unit and x tile: x · s (column broadcast), · the weight's row 0 (row broadcast), typecast fp32 → bf16
@@ -39,6 +40,44 @@ constexpr uint32_t inv_w_bits = get_compile_time_arg_val(10);  // fp32(1 / W)
 constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
 
+#ifdef TRISC_MATH
+namespace ttiom_block_norm {
+
+using sfpi::dst_reg;
+using sfpi::vFloat;
+
+// Each row's sum of its 32 values into column 0 of that row, for the whole tile (VectorMode::None), in one fp32 tree
+// for every row. tt-metal's sfpu_reduce<SUM, Float32, REDUCE_ROW> adds rows 0-3, 4-7, 8-11 and 12-15 of a face pair
+// in different trees (its merged butterfly), so a row's last bits would depend on where it sits in the tile. A
+// dst_reg row loads 4 Dest rows' even (or odd) columns of one face, one Dest row per 8 lanes: the 4 loads of a 4-row
+// group give each lane the 4 values of its columns 2c, 2c + 1, 16 + 2c, 17 + 2c, added in pairs, then an 8-lane
+// butterfly. The other columns keep partial sums, finite and unread. Twin: src/ops/hc_mixes/kernels/compute.cpp.
+// Unrolled: dst_reg's row is an immediate of the load.
+inline void row_sum() {
+#pragma GCC unroll 2
+    for (int pair = 0; pair < 32; pair += 16) {
+#pragma GCC unroll 4
+        for (int g = 0; g < 8; g += 2) {
+            const int left = pair + g;
+            const int right = pair + 8 + g;
+            vFloat s = (vFloat(dst_reg[left]) + vFloat(dst_reg[left + 1])) +
+                       (vFloat(dst_reg[right]) + vFloat(dst_reg[right + 1]));
+            vFloat t = sfpi::subvec_shflror1(s);
+            t = sfpi::subvec_shflror1(t);
+            t = sfpi::subvec_shflror1(t);
+            t = sfpi::subvec_shflror1(t);
+            s = s + t;
+            t = sfpi::subvec_shflror1(s);
+            t = sfpi::subvec_shflror1(t);
+            s = s + t;
+            dst_reg[left] = s + sfpi::subvec_shflror1(s);
+        }
+    }
+}
+
+}  // namespace ttiom_block_norm
+#endif
+
 namespace {
 
 uint32_t srca = cb_x;  // the CB that srcA's unpacker is configured for
@@ -69,8 +108,8 @@ inline void sum_squares() {
         add_binary_tile_init();
         add_binary_tile(0, 1, 0);
     }
-    sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-    sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+    MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_block_norm::row_sum, 0, VectorMode::None)));
     tile_regs_commit();
     tile_regs_wait();
     pack_tile(0, cb_part);

@@ -84,7 +84,9 @@ target_link_libraries(test_ops_hc_post
 # Opt-in (002-ENGINE/PERF/DECODE-OPS spec § Rules: no Quickcheck device time). ~1.8 s quiet with a warm kernel cache
 # (load 2.5), ~6 s with the kernels compiled; writes 0.5 MiB (0.1 by the cases, 0.4 tt-metal's logs). TIMEOUT 180 so
 # that a hang holds the device for minutes, not the long default's 1.5 hours.
-ttiom_add_test(NAME dense_op_hc_post_long COMMAND test_ops_hc_post LABEL long TIMEOUT 180 LOCKS device)
+# The rows: case reads golden s2 (TTIOM_DATA_DIR).
+ttiom_add_test(NAME dense_op_hc_post_long COMMAND test_ops_hc_post LABEL long TIMEOUT 180 LOCKS device
+               NEEDS TTIOM_DATA_DIR)
 
 add_executable(test_ops_hc_mixes
         test_hc_mixes.cpp
@@ -103,6 +105,11 @@ target_link_libraries(test_ops_hc_mixes
 
 # The K partition and the reducer order on several grids, host only.
 ttiom_add_test(NAME dense_op_hc_mixes_host COMMAND test_ops_hc_mixes --test-case=partition* LABEL host)
+# Row independence (docs/architecture.md § 8.2.7 row 4): golden s2 rows of layers 0-1 copied into every row.
+# 0.9 s in the Quickcheck with a warm kernel cache (load 15.5 -> 2.0, io 1.1 -> 4.5); writes 0.2 MiB, tt-metal's logs
+# 0.1 MiB.
+ttiom_add_test(NAME dense_op_hc_mixes_rows COMMAND test_ops_hc_mixes --test-case=rows*
+               LABEL device TIMEOUT 120 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 # The device cases, opt-in: golden s2 and the Device Pack's layer 1 (TTIOM_MODEL_DIR), a 168 MB R = 2,048 upload.
 # 1.7 s with a warm kernel cache (load 2.0, io 0.3); writes 0.1 MiB, tt-metal's logs 0.2 MiB and its kernel cache
 # (a cold compile adds its build).
@@ -128,9 +135,10 @@ target_link_libraries(test_ops_hc_pre
 # scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^dense_op_hc_pre_long$'
 # Opt-in (002-ENGINE/PERF/DECODE-OPS spec § Rules: no Quickcheck device time). 1.6 s quiet with a warm kernel cache
 # (load 1.3, io 1.9); writes 0.1 MiB, tt-metal's logs 0.1 MiB. TIMEOUT 180 so that a hang holds the device for
-# minutes, not the long default's 1.5 hours. The mock: case (a compile check without the device) is left out.
+# minutes, not the long default's 1.5 hours. The mock: case (a compile check without the device) is left out. The
+# rows: case reads golden s2 (TTIOM_DATA_DIR).
 ttiom_add_test(NAME dense_op_hc_pre_long COMMAND test_ops_hc_pre --test-case-exclude=mock*
-               LABEL long TIMEOUT 180 LOCKS device)
+               LABEL long TIMEOUT 180 LOCKS device NEEDS TTIOM_DATA_DIR)
 
 add_executable(test_ops_index_candidates
         test_index_candidates.cpp

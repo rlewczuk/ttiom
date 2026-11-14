@@ -8,9 +8,10 @@
 //   3. the projection: hi·fn_hi + hi·fn_lo + lo·fn_hi per K tile, ascending k, at HiFi4 into one fp32 Dest tile (x in
 //      in0/srcB, the weight in in1/srcA, as ttnn::matmul), packed as partial 1.
 // On the reducers (partition.hpp): the C projection slots and the C Σ x² slots, each added on the SFPU in ascending
-// c; Σ x² row-reduced, then · (1/20480), + eps, rsqrt (hc::rms_scale's ops in its order) into the scale column, and
-// the projection times that column. A split square reducer packs the scale tile (fp32, an identity) for its writer to
-// send; the projection reducer unpacks it from slot C. A flat reducer (role 3) does both in Dest.
+// c; Σ x² row-reduced (row_sum: one tree for every row), then · (1/20480), + eps, rsqrt (hc::rms_scale's ops in its
+// order) into the scale column, and the projection times that column. A split square reducer packs the scale tile
+// (fp32, an identity) for its writer to send; the projection reducer unpacks it from slot C. A flat reducer (role 3)
+// does both in Dest.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -42,6 +43,44 @@ constexpr uint32_t inv_k_bits = get_compile_time_arg_val(11);  // fp32(1 / 20480
 
 constexpr uint32_t f32 = static_cast<uint32_t>(DataFormat::Float32);
 constexpr uint32_t bf16 = static_cast<uint32_t>(DataFormat::Float16_b);
+
+#ifdef TRISC_MATH
+namespace ttiom_hc_mixes {
+
+using sfpi::dst_reg;
+using sfpi::vFloat;
+
+// Each row's sum of its 32 values into column 0 of that row, for the whole tile (VectorMode::None), in one fp32 tree
+// for every row. tt-metal's sfpu_reduce<SUM, Float32, REDUCE_ROW> adds rows 0-3, 4-7, 8-11 and 12-15 of a face pair
+// in different trees (its merged butterfly), so a row's last bits would depend on where it sits in the tile. A
+// dst_reg row loads 4 Dest rows' even (or odd) columns of one face, one Dest row per 8 lanes: the 4 loads of a 4-row
+// group give each lane the 4 values of its columns 2c, 2c + 1, 16 + 2c, 17 + 2c, added in pairs, then an 8-lane
+// butterfly. The other columns keep partial sums, finite and unread. Twin: src/ops/block_norm/kernels/compute.cpp.
+// Unrolled: dst_reg's row is an immediate of the load.
+inline void row_sum() {
+#pragma GCC unroll 2
+    for (int pair = 0; pair < 32; pair += 16) {
+#pragma GCC unroll 4
+        for (int g = 0; g < 8; g += 2) {
+            const int left = pair + g;
+            const int right = pair + 8 + g;
+            vFloat s = (vFloat(dst_reg[left]) + vFloat(dst_reg[left + 1])) +
+                       (vFloat(dst_reg[right]) + vFloat(dst_reg[right + 1]));
+            vFloat t = sfpi::subvec_shflror1(s);
+            t = sfpi::subvec_shflror1(t);
+            t = sfpi::subvec_shflror1(t);
+            t = sfpi::subvec_shflror1(t);
+            s = s + t;
+            t = sfpi::subvec_shflror1(s);
+            t = sfpi::subvec_shflror1(t);
+            s = s + t;
+            dst_reg[left] = s + sfpi::subvec_shflror1(s);
+        }
+    }
+}
+
+}  // namespace ttiom_hc_mixes
+#endif
 
 // x's K tiles of one unit into hi and lo, each x tile as it arrives.
 inline void split() {
@@ -151,8 +190,8 @@ inline void reduce(uint32_t role) {
         copy_tile(cb_recv, chunks, 2);  // the scale
     } else {
         add_slots(chunks, 2);  // Σ x² per element
-        sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-        sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(2);  // row sums in column 0
+        MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(ttiom_hc_mixes::row_sum, 2, VectorMode::None)));
         binop_with_scalar_tile_init();
         mul_unary_tile(2, inv_k_bits);
         add_unary_tile(2, eps_bits);

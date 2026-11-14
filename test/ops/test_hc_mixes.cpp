@@ -4,6 +4,8 @@
 // reducer order of hc_mixes_partition on several grids. The `device: …` cases (dense_op_hc_mixes_long) run the op
 // against a host fp64 reference of the exact fp32 formula and against the composite it replaced
 // (hc_reference::mix_projection), on golden s2 streams of layer 1 and the Device Pack's layer 1 hc_attn_fn / hc_ffn_fn.
+// The `rows: …` case (dense_op_hc_mixes_rows, a default device entry) checks that a row's bits do not depend on its
+// row index.
 
 #include <doctest/doctest.h>
 
@@ -246,11 +248,11 @@ struct Weight {
     Floats fn;
 };
 
-// The Device Pack's layers.1.<name>, uploaded as Weights does (upload_pack_tensor_split).
-Weight pack_weight(const char* name) {
+// The Device Pack's layers.<layer>.<name>, uploaded as Weights does (upload_pack_tensor_split).
+Weight pack_weight(const char* name, int layer = 1) {
     static const ttiom::DevicePack pack =
         ttiom::DevicePack::open(ttiom::test::require_path("TTIOM_MODEL_DIR") / "device-pack.gguf");
-    const ttiom::PackTensor* t = pack.find(std::string("layers.1.") + name);
+    const ttiom::PackTensor* t = pack.find("layers." + std::to_string(layer) + "." + name);
     REQUIRE(t != nullptr);
     auto [hi, lo] = ttiom::dense::upload_pack_tensor_split(device(), pack, *t);
     Floats fn = ttiom::dense::upload_pack_tensor(device(), pack, *t).to_vector<float>();
@@ -272,12 +274,19 @@ Weight host_weight(Floats fn) {
     return {half(h), half(l), std::move(fn)};
 }
 
-// Golden s2 streams of layer 1 at `point` ("in" or "attn.stream"), rows 0-31, every other value × √2 to fill all 24
-// significand bits (as test/dense/blocks/hc.cpp's full_mantissa_streams).
-Floats golden_streams(const char* point) {
+// Golden s2 streams of `layer` at `point` ("in" or "attn.stream"), rows 0-31, unmodified.
+Floats golden_rows(int layer, const char* point) {
     static const ttiom::test::dense::Golden g = ttiom::test::dense::Golden::open("s2");
-    Floats v = std::string(point) == "attn.stream" ? g.post_attn_streams(1, 0, 32).data : g.rows(1, point, 0, 32).data;
+    Floats v =
+        std::string(point) == "attn.stream" ? g.post_attn_streams(layer, 0, 32).data : g.rows(layer, point, 0, 32).data;
     REQUIRE(v.size() == std::size_t{32} * kK);
+    return v;
+}
+
+// Layer 1's golden_rows, every other value × √2 to fill all 24 significand bits (as test/dense/blocks/hc.cpp's
+// full_mantissa_streams).
+Floats golden_streams(const char* point) {
+    Floats v = golden_rows(1, point);
     for (std::size_t i = 0; i < v.size(); i += 2) {
         v[i] *= 1.4142135f;
     }
@@ -573,6 +582,58 @@ TEST_CASE("device: invalid calls throw std::invalid_argument") {
     throws(tensor(32, kK, DataType::FLOAT32, ttnn::Layout::ROW_MAJOR), w.hi, w.lo, site.mixes);
     throws(site.streams, w.hi, w.lo, site.streams);  // mixes aliases streams
     throws(site.streams, w.hi, w.hi, site.mixes);    // fn_lo aliases fn_hi
+}
+
+// Row independence (docs/architecture.md § 8.2.7 row 4): a row's bits must not depend on where it sits in its tile.
+// tt-metal's SFPU row SUM adds rows 0-3 and 4-7 of each 8-row group in different trees, which changed the last bit of
+// Σ x² for some real rows. Each golden row (layers 0 and 1, both sublayers) is copied into all 32 rows at R = 32, and
+// into all 64 at R = 64: every output row must be bitwise row 0's at R = 32.
+TEST_CASE("rows: a real row copied into 32 rows gives every row the same bits, and R = 64 the same") {
+    const float eps = norm_eps();
+    Site r32(Floats(std::size_t{32} * kK)), r64(Floats(std::size_t{64} * kK));
+    std::size_t sources = 0, failing = 0;
+    for (const int layer : {0, 1}) {
+        for (const auto& [point, fn] : {std::pair{"in", "hc_attn_fn"}, std::pair{"attn.stream", "hc_ffn_fn"}}) {
+            const Floats x = golden_rows(layer, point);
+            const Weight w = pack_weight(fn, layer);
+            for (std::size_t src = 0; src < 32; ++src) {
+                const Floats row(
+                    x.begin() + static_cast<std::ptrdiff_t>(src * kK),
+                    x.begin() + static_cast<std::ptrdiff_t>((src + 1) * kK));
+                write_streams(r32, repeat_rows(row, 32));
+                const Floats got = r32.call(w, eps);
+                write_streams(r64, repeat_rows(row, 64));
+                const Floats got64 = r64.call(w, eps);
+                std::string differ;  // "5" is row 5 at R = 32, "R64:5" row 5 at R = 64
+                for (std::size_t r = 1; r < 32; ++r) {
+                    if (std::memcmp(&got[r * kMix], got.data(), kMix * sizeof(float)) != 0) {
+                        differ += " " + std::to_string(r);
+                    }
+                }
+                for (std::size_t r = 0; r < 64; ++r) {
+                    if (std::memcmp(&got64[r * kMix], got.data(), kMix * sizeof(float)) != 0) {
+                        differ += " R64:" + std::to_string(r);
+                    }
+                }
+                ++sources;
+                if (!differ.empty()) {
+                    ++failing;
+                    MESSAGE(
+                        "layer ",
+                        layer,
+                        " ",
+                        std::string(fn),
+                        " on ",
+                        std::string(point),
+                        " row ",
+                        src,
+                        ": rows differing from row 0:",
+                        differ);
+                }
+            }
+        }
+    }
+    CHECK_MESSAGE(failing == 0, failing, " of ", sources, " source rows give row-dependent bits");
 }
 
 // Under TT_METAL_MOCK_CLUSTER_DESC_PATH (no device): the program is built and its kernels JIT-compiled. Not registered;

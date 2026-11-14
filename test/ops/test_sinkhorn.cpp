@@ -581,6 +581,35 @@ TEST_CASE("junk in rows 1-31 leaves row 0 bitwise unchanged") {
     CHECK(rows_equal(read(dirty), 0, read(clean), 1));
 }
 
+// Row independence (docs/architecture.md § 8.2.7 row 4): every 16th golden row copied into all 32 rows at R = 32 and
+// all 64 at R = 64 gives every output row row 0's bits at R = 32.
+TEST_CASE("rows: a real row copied into 32 rows gives every row the same bits, and R = 64 the same") {
+    const Golden& g = golden();
+    Site r32(Floats(std::size_t{32} * mix_width)), r64(Floats(std::size_t{64} * mix_width));
+    std::size_t sources = 0, failing = 0;
+    for (std::size_t src = 0; src < golden_rows; src += 16) {
+        Floats one = golden_rows_of(g.mixes, mix_width, src, 1), many;
+        for (int i = 0; i < 64; ++i) {
+            many.insert(many.end(), one.begin(), one.end());
+        }
+        write_mixes(r32, golden_rows_of(many, mix_width, 0, 32));
+        r32.call(g.params);
+        write_mixes(r64, many);
+        r64.call(g.params);
+        const Read a = read(r32), b = read(r64);
+        bool same = true;
+        for (std::size_t r = 0; r < 64; ++r) {
+            same = same && (r >= 32 || rows_equal(a, r, a, 1)) && rows_equal(b, r, a, 1);
+        }
+        ++sources;
+        if (!same) {
+            ++failing;
+            MESSAGE("golden row ", src, ": some rows differ from row 0");
+        }
+    }
+    CHECK_MESSAGE(failing == 0, failing, " of ", sources, " source rows give row-dependent bits");
+}
+
 TEST_CASE("comb logits up to +-200") {
     // Rows 0-31 with each row's comb logits scaled so that the largest |logit| of the 32 rows is 200.
     Golden g = golden_slice(0, 32);

@@ -2,7 +2,7 @@
 //
 // The path of every value, so that no fp32 value passes through srcA or srcB (docs/architecture.md § 1.4):
 // - x (fp32) -> reader RISC -> an fp32 CB -> copy_tile with UnpackToDestFp32 (straight to Dest) -> x² and its sum on
-//   the SFPU, row-reduced (sfpu_reduce) -> packed fp32 (identity) -> the writer's NoC write into the reducer's fp32
+//   the SFPU, row-reduced (row_sum) -> packed fp32 (identity) -> the writer's NoC write into the reducer's fp32
 //   receive slot -> copy_tile with UnpackToDestFp32 -> SFPU adds, · fp32(1/W), + eps, rsqrt -> packed fp32 -> the
 //   writer's NoC writes into the scale slots of the row's units;
 // - weight (bf16) -> reader RISC: row 0 of each tile widened << 16 (exact) into an fp32 CB;

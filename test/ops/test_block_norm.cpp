@@ -3,7 +3,8 @@
 // ttiom::ops::block_norm. The `partition: …` cases are host only (dense_op_block_norm_host): the W partition and the
 // reducer order of block_norm_partition on several grids. The `device: …` cases (dense_op_block_norm_long) run the op
 // against a host fp64 evaluation of the formula with bf16 rounding to nearest even, and against the composite it
-// replaces (dense::block_norm), on golden s2 rows of layer 1 and the Device Pack's layers.1.attn_norm.weight.
+// replaces (dense::block_norm), on golden s2 rows of layer 1 and the Device Pack's layers.1.attn_norm.weight. The
+// `rows: …` case (also in dense_op_block_norm_long) checks that a row's bits do not depend on its row index.
 
 #include <doctest/doctest.h>
 
@@ -615,6 +616,94 @@ TEST_CASE("device: invalid calls throw std::invalid_argument naming the tensor")
     throws(tensor(32, kW, DataType::FLOAT32, ttnn::Layout::ROW_MAJOR), w.t, site.out, "in");   // ROW_MAJOR
     throws(site.in, w.t, site.in, "out");                                                      // out aliases in
     throws(site.in, weight(1280, DataType::BFLOAT16), site.out, "weight");                     // another width
+}
+
+// Row independence (docs/architecture.md § 8.2.7 row 4): a row's bits must not depend on where it sits in its tile.
+// tt-metal's SFPU row SUM adds rows 0-3 and 4-7 of each 8-row group in different trees, which changed the last bit of
+// Σ x² for some real rows. Each W = 5120 stream of the golden s2 rows (layers 0 and 1, `in` and the post-attention
+// streams: the HC stages' block_norm reads their hc_pre mix) is copied into all 32 rows at R = 32, and into all 64 at
+// R = 64: every output row must be bitwise row 0's at R = 32.
+// The bf16 rounding of the output hides a last-bit change of the scale for most real rows, so crafted rows add values
+// that land on a bf16 rounding midpoint: the first half of the row steps one fp32 ulp at a time across T, the second
+// half is b, with T / rms(row) = 1 + 2^-8 (the midpoint above 1) and a weight of ones. Then the outputs near the
+// midpoint round one way or the other with the scale's last bit.
+Floats crafted_row(int k) {
+    const double m = 1.0 + 0x1p-8;
+    const double b = 1.0 + (k * 0x1p-6);
+    const float t = static_cast<float>(m * b / std::sqrt(2.0 - (m * m)));  // T² = m² (T² + b²) / 2
+    Floats row(kW, static_cast<float>(b));
+    for (std::size_t j = 0; j < kW / 2; ++j) {
+        row[j] = std::bit_cast<float>(std::bit_cast<std::uint32_t>(t) - (kW / 4) + static_cast<std::uint32_t>(j));
+    }
+    return row;
+}
+
+TEST_CASE("rows: a real row copied into 32 rows gives every row the same bits, and R = 64 the same") {
+    static const ttiom::test::dense::Golden g = ttiom::test::dense::Golden::open("s2");
+    const float eps = norm_eps();
+    const Weight real = pack_weight();
+    Weight ones{ttnn::Tensor(), Floats(kW, 1.0f)};
+    ones.t = ttnn::typecast(
+        ttnn::Tensor::from_vector(
+            ones.v,
+            TensorSpec(
+                ttnn::Shape({1, kW}),
+                tt::tt_metal::TensorLayout(DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), dram)),
+            &device()),
+        DataType::BFLOAT16);
+    Site r32(Floats(std::size_t{32} * kW)), r64(Floats(std::size_t{64} * kW));
+    std::size_t sources = 0, failing = 0;
+    for (const int layer : {0, 1, -1}) {  // -1: the crafted rows
+        for (const std::string point : {"in", "attn.stream"}) {
+            if (layer == -1 && point != "in") {
+                continue;
+            }
+            Floats x;
+            if (layer == -1) {
+                for (int k = 0; k < 32; ++k) {
+                    const Floats row = crafted_row(k);
+                    x.insert(x.end(), row.begin(), row.end());
+                }
+            } else {
+                x = point == "in" ? g.rows(layer, point, 0, 32).data : g.post_attn_streams(layer, 0, 32).data;
+                REQUIRE(x.size() == std::size_t{32} * 4 * kW);
+            }
+            const Weight& w = layer == -1 ? ones : real;
+            const std::size_t streams = layer == -1 ? 1 : 4;
+            for (std::size_t src = 0; src < x.size() / kW; ++src) {
+                const auto first = x.begin() + static_cast<std::ptrdiff_t>(src * kW);
+                const Floats row(first, first + kW);
+                write_in(r32, repeat_rows(row, 32));
+                const Floats got = r32.call(w, eps);
+                write_in(r64, repeat_rows(row, 64));
+                const Floats got64 = r64.call(w, eps);
+                std::string differ;  // "5" is row 5 at R = 32, "R64:5" row 5 at R = 64
+                for (std::size_t r = 1; r < 32; ++r) {
+                    if (std::memcmp(&got[r * kW], got.data(), kW * sizeof(float)) != 0) {
+                        differ += " " + std::to_string(r);
+                    }
+                }
+                for (std::size_t r = 0; r < 64; ++r) {
+                    if (std::memcmp(&got64[r * kW], got.data(), kW * sizeof(float)) != 0) {
+                        differ += " R64:" + std::to_string(r);
+                    }
+                }
+                ++sources;
+                if (!differ.empty()) {
+                    ++failing;
+                    MESSAGE(
+                        (layer == -1 ? std::string("crafted") : "layer " + std::to_string(layer) + " " + point),
+                        " row ",
+                        src / streams,
+                        " stream ",
+                        src % streams,
+                        ": rows differing from row 0:",
+                        differ);
+                }
+            }
+        }
+    }
+    CHECK_MESSAGE(failing == 0, failing, " of ", sources, " source rows give row-dependent bits");
 }
 
 // Under TT_METAL_MOCK_CLUSTER_DESC_PATH (no device): the program is built and its kernels JIT-compiled. Not registered;

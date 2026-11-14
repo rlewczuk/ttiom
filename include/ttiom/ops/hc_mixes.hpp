@@ -12,7 +12,8 @@ namespace ttiom::ops {
 // SFPU (hi = bf16(x) to nearest even, lo = bf16(x − hi), as the composite's split), the products at HiFi4 into fp32, Σ
 // x² and the scale in fp32 on the SFPU. K is split into chunks over the cores; the partial sums are added in fp32 on
 // a projection reducer core per 32-row tile, with its Σ x² on a second core when the grid has room, in a fixed order
-// that depends on the core grid alone (Reproducible Mode), so a row's result is the same at every R. Enqueued on CQ0;
+// that depends on the core grid alone (Reproducible Mode), so a row's result is the same at every R and at every
+// row index of its tile (one row-sum tree for every row). Enqueued on CQ0;
 // allocates nothing (the partials travel between the cores' L1); `norm_eps` is compiled into the program, the buffer
 // addresses are runtime arguments, so a program-cache hit and a trace replay work.
 //

@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <cstdlib>
 #include <optional>
 #include <string>
@@ -29,6 +30,7 @@
 
 #include "dense/hc.hpp"
 #include "device_fixture.hpp"
+#include "golden.hpp"
 #include "hc_reference.hpp"
 #include "ttiom/ops/hc_post.hpp"
 
@@ -224,6 +226,36 @@ void check_bitwise(const std::string& what, const Floats& got, const Floats& wan
         d.count > 0 ? " got " + std::to_string(got[d.first]) + " want " + std::to_string(want[d.first]) : "");
 }
 
+// Row r of a [rows × width] matrix copied `times` times.
+Floats copies(const Floats& v, std::size_t r, std::size_t width, std::size_t times) {
+    Floats out;
+    out.reserve(width * times);
+    for (std::size_t i = 0; i < times; ++i) {
+        out.insert(
+            out.end(),
+            v.begin() + static_cast<std::ptrdiff_t>(r * width),
+            v.begin() + static_cast<std::ptrdiff_t>((r + 1) * width));
+    }
+    return out;
+}
+
+// The rows of got32 (R = 32) and got64 (R = 64) whose bits differ from got32's row 0: "5" is row 5 at R = 32,
+// "R64:5" row 5 at R = 64; empty when none does.
+std::string rows_differing(const Floats& got32, const Floats& got64, std::size_t width) {
+    std::string differ;
+    for (std::size_t r = 1; r < 32; ++r) {
+        if (std::memcmp(&got32[r * width], got32.data(), width * sizeof(float)) != 0) {
+            differ += " " + std::to_string(r);
+        }
+    }
+    for (std::size_t r = 0; r < 64; ++r) {
+        if (std::memcmp(&got64[r * width], got32.data(), width * sizeof(float)) != 0) {
+            differ += " R64:" + std::to_string(r);
+        }
+    }
+    return differ;
+}
+
 }  // namespace
 
 TEST_CASE("smoke: R = 32, x bf16, against the host reference") {
@@ -312,6 +344,60 @@ TEST_CASE("calls allocate no device memory") {
     tt::tt_metal::distributed::Synchronize(device(), std::nullopt);
     CHECK(allocator->get_statistics(BufferType::DRAM).total_allocated_bytes == dram_bytes);
     CHECK(allocator->get_statistics(BufferType::L1).total_allocated_bytes == l1_bytes);
+}
+
+// Row independence (docs/architecture.md § 8.2.7 row 4): each golden s2 row of layers 0-1 (attn: attn.out on `in`
+// with attn.mix.post and .comb; ffn: ffn.out on the post-attention streams with ffn.mix.*) copied into all 32 rows at
+// R = 32 and all 64 at R = 64 gives every output row row 0's bits at R = 32.
+TEST_CASE("rows: a real row copied into 32 rows gives every row the same bits, and R = 64 the same") {
+    static const ttiom::test::dense::Golden g = ttiom::test::dense::Golden::open("s2");
+    const auto host = [](std::uint32_t rows) {
+        return Host{
+            rows,
+            true,
+            Floats(std::size_t{rows} * W),
+            Floats(std::size_t{rows} * 4 * W),
+            Floats(std::size_t{rows} * post_width),
+            Floats(std::size_t{rows} * comb_width)};
+    };
+    Site r32(host(32)), r64(host(64));
+    std::size_t sources = 0, failing = 0;
+    for (const int layer : {0, 1}) {
+        for (const std::string sub : {"attn", "ffn"}) {
+            const Floats x = g.rows(layer, sub + ".out", 0, 32).data;
+            const Floats residual =
+                sub == "attn" ? g.rows(layer, "in", 0, 32).data : g.post_attn_streams(layer, 0, 32).data;
+            const Floats post = g.rows(layer, sub + ".mix.post", 0, 32).data;
+            const Floats comb = g.rows(layer, sub + ".mix.comb", 0, 32).data;
+            REQUIRE(x.size() == std::size_t{32} * W);
+            REQUIRE(residual.size() == std::size_t{32} * 4 * W);
+            REQUIRE(post.size() == std::size_t{32} * 4);
+            REQUIRE(comb.size() == std::size_t{32} * 16);
+            for (std::size_t src = 0; src < 32; ++src) {
+                Floats got[2];
+                for (int i = 0; i < 2; ++i) {
+                    Site& site = i == 0 ? r32 : r64;
+                    const std::size_t n = site.rows;
+                    site.write(Host{
+                        site.rows,
+                        true,
+                        copies(x, src, W, n),
+                        copies(residual, src, 4 * W, n),
+                        ttiom::dense::hc::to_columns(copies(post, src, 4, n), 4),
+                        ttiom::dense::hc::to_columns(copies(comb, src, 16, n), 16)});
+                    site.call();
+                    got[i] = site.out.to_vector<float>();
+                }
+                const std::string differ = rows_differing(got[0], got[1], 4 * W);
+                ++sources;
+                if (!differ.empty()) {
+                    ++failing;
+                    MESSAGE("layer ", layer, " ", sub, " row ", src, ": rows differing from row 0:", differ);
+                }
+            }
+        }
+    }
+    CHECK_MESSAGE(failing == 0, failing, " of ", sources, " source rows give row-dependent bits");
 }
 
 TEST_CASE("invalid calls throw, naming the tensor") {

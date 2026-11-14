@@ -149,18 +149,48 @@ void StrataPolicy::observe(const LayerStep& step) {
             throw std::invalid_argument("StrataPolicy: expert " + std::to_string(e) + " out of range");
         }
     }
-    float* heat = heat_.data() + std::size_t{step.layer} * kExperts;
-    std::vector<Expert>& candidates = candidates_[step.layer];
-    if (step.phase == Phase::prefill) {
+    if (step.sessions.empty() && step.positions.empty() && step.phases.empty()) {
+        observe_rows(step.layer, step.phase, step.experts, step.on_device);  // a uniform step: one run
+        return;
+    }
+    const std::size_t rows = step.tokens;
+    if (step.phases.size() != rows || step.sessions.size() != rows || step.positions.size() != rows ||
+        (rows > 0 && step.experts.size() % rows != 0)) {
+        throw std::invalid_argument("StrataPolicy: the per-row spans need one entry per token");
+    }
+    // docs/architecture.md § 8.2.6: decode and score rows one by one; a maximal run of prefill rows of one request
+    // number is one chunk.
+    const std::size_t k = rows == 0 ? 0 : step.experts.size() / rows;
+    for (std::size_t a = 0; a < rows;) {
+        std::size_t b = a + 1;
+        if (step.phases[a] == Phase::prefill) {
+            while (b < rows && step.phases[b] == Phase::prefill && step.sessions[b] == step.sessions[a]) {
+                ++b;
+            }
+        }
+        observe_rows(
+            step.layer,
+            step.phases[a],
+            step.experts.subspan(a * k, (b - a) * k),
+            step.on_device.subspan(a * k, (b - a) * k));
+        a = b;
+    }
+}
+
+void StrataPolicy::observe_rows(
+    std::uint16_t layer, Phase phase, std::span<const Expert> experts, std::span<const std::uint8_t> on_device) {
+    float* heat = heat_.data() + std::size_t{layer} * kExperts;
+    std::vector<Expert>& candidates = candidates_[layer];
+    if (phase == Phase::prefill) {
         // L8176-8184: per expert with c > 0 picks in the chunk, in ascending id: heat += c; a
         // CPU hit once if any of its picks ran on the CPU.
         std::array<std::uint32_t, kExperts> picks{};
         std::array<std::uint8_t, kExperts> on_cpu{};
-        for (std::size_t i = 0; i < step.experts.size(); ++i) {
-            const Expert e = step.experts[i];
+        for (std::size_t i = 0; i < experts.size(); ++i) {
+            const Expert e = experts[i];
             if (e >= 0) {
                 ++picks[static_cast<std::size_t>(e)];
-                on_cpu[static_cast<std::size_t>(e)] |= step.on_device[i] == 0 ? 1 : 0;
+                on_cpu[static_cast<std::size_t>(e)] |= on_device[i] == 0 ? 1 : 0;
             }
         }
         for (std::size_t e = 0; e < kExperts; ++e) {
@@ -175,13 +205,13 @@ void StrataPolicy::observe(const LayerStep& step) {
     }
     // Decode and score windows, L7264-7281 and L10196-10204: heat += 1 per pick in (token, rank)
     // order; a pick that ran on the CPU is a CPU hit.
-    for (std::size_t i = 0; i < step.experts.size(); ++i) {
-        const Expert e = step.experts[i];
+    for (std::size_t i = 0; i < experts.size(); ++i) {
+        const Expert e = experts[i];
         if (e < 0) {
             continue;
         }
         heat[e] += 1.0f;
-        if (step.on_device[i] == 0) {
+        if (on_device[i] == 0) {
             candidates.push_back(e);
         }
     }

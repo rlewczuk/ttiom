@@ -27,6 +27,15 @@ namespace {
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t kDim = 5120;
 constexpr int kMaxPasses = 8;
+constexpr int kSessions = 32;  // docs/architecture.md § 8.2: Session indices 0..31
+
+void check_session(int session, const char* where) {
+    if (session < 0 || session >= kSessions) {
+        throw std::out_of_range(
+            std::string("MoeStep::") + where + ": session " + std::to_string(session) + " outside 0.." +
+            std::to_string(kSessions - 1));
+    }
+}
 
 float ms_since(Clock::time_point t0) { return std::chrono::duration<float, std::milli>(Clock::now() - t0).count(); }
 
@@ -71,10 +80,24 @@ struct MoeStep::Impl {
 
     bool cold_started = false;     // route() (or cold() with overlap off) started the layer's Cold job
     std::map<int, int> cold_rows;  // per shape: its staging may be non-zero only in rows below this
-    std::uint32_t session = 0;
-    std::uint32_t prompt_rows = 0;
+    struct Session {
+        std::uint32_t number = 0;  // its request sequence number, the trace's session
+        bool reset = true;         // a never-reset Session counts as reset once
+        std::uint32_t prompt_rows = 0;
+        MoeCounters counters;  // since its last reset
+    };
+    std::array<Session, kSessions> sessions{};
+    std::uint32_t requests = 0;              // the last request number taken
     std::vector<placement::Result> results;  // since the last tick
     MoeCounters counters;
+
+    // The step's rows, resolved in begin() (empty Step fields: Session 0 at start_pos + i in the step's mode).
+    std::vector<std::int32_t> row_session;
+    std::vector<std::uint32_t> row_number;
+    std::vector<std::uint64_t> row_pos;
+    std::vector<placement::Phase> row_phase;
+    std::size_t step_rows = 0;
+    bool uniform = true;  // one request number and phase, positions pos + i: LayerStep's per-row spans stay empty
 
     // The step in progress.
     std::optional<placement::LayerStep> pending;  // the layer whose layer_ms runs; its record is written when it ends
@@ -129,6 +152,10 @@ struct MoeStep::Impl {
         experts.resize(n * placement::kPicks);
         weights.resize(n * placement::kPicks);
         on_device.resize(n * placement::kPicks);
+        row_session.resize(n);
+        row_number.resize(n);
+        row_pos.resize(n);
+        row_phase.resize(n);
         cache = backend->make_cache(placement);
     }
 
@@ -183,8 +210,67 @@ struct MoeStep::Impl {
         pending.reset();
     }
 
+    void reset_session(int s) {
+        Session& x = sessions[static_cast<std::size_t>(s)];
+        x.reset = true;
+        x.prompt_rows = 0;
+        x.counters = {};
+    }
+
+    // Checks the Step's per-row fields, then resolves its rows, applies the implicit resets (a Session whose first
+    // row is at position 0, docs/architecture.md § 8.2.2) and gives each reset Session the next request number, in
+    // row order.
+    void resolve_rows(const dense::Step& s) {
+        const std::size_t rows = s.tokens.size();
+        const bool per_row = !s.sessions.empty() || !s.positions.empty() || !s.modes.empty();
+        if (per_row && (s.sessions.size() != rows || s.positions.size() != rows || s.modes.size() != rows)) {
+            throw std::invalid_argument(
+                "MoeStep::begin: a step of " + std::to_string(rows) +
+                " rows needs as many sessions, positions and modes, or none");
+        }
+        if (per_row) {
+            for (const std::int32_t x : s.sessions) {
+                check_session(x, "begin");
+            }
+        }
+        if (rows > row_session.size()) {  // more rows than prepare()'s chunk: not on LayerStack's path
+            row_session.resize(rows);
+            row_number.resize(rows);
+            row_pos.resize(rows);
+            row_phase.resize(rows);
+        }
+        step_rows = rows;
+        for (std::size_t i = 0; i < rows; ++i) {
+            row_session[i] = per_row ? s.sessions[i] : 0;
+            row_pos[i] =
+                static_cast<std::uint64_t>(per_row ? s.positions[i] : s.start_pos + static_cast<std::int64_t>(i));
+            row_phase[i] = phase_of(per_row ? s.modes[i] : s.mode);
+        }
+        std::uint32_t seen = 0;  // bit s: Session s had a row before this one
+        for (std::size_t i = 0; i < rows; ++i) {
+            const auto bit = std::uint32_t{1} << row_session[i];
+            if ((seen & bit) == 0) {
+                seen |= bit;
+                if (row_pos[i] == 0) {
+                    reset_session(row_session[i]);
+                }
+                Session& x = sessions[static_cast<std::size_t>(row_session[i])];
+                if (x.reset) {
+                    x.reset = false;
+                    x.number = ++requests;
+                }
+            }
+            row_number[i] = sessions[static_cast<std::size_t>(row_session[i])].number;
+        }
+        uniform = true;
+        for (std::size_t i = 1; i < rows && uniform; ++i) {
+            uniform = row_number[i] == row_number[0] && row_phase[i] == row_phase[0] && row_pos[i] == row_pos[0] + i;
+        }
+    }
+
     void begin(const dense::Step& s) {
         moe::CacheSeam& c = the_cache();
+        resolve_rows(s);
         cold->wait();  // a job left running by a throw between route() and cold()
         cold_started = false;
         {
@@ -192,9 +278,6 @@ struct MoeStep::Impl {
             c.pause_writes();
             std::vector<placement::Result> r = c.commit();
             results.insert(results.end(), r.begin(), r.end());
-        }
-        if (s.start_pos == 0) {
-            ++session;
         }
         pending.reset();
         timings = {};
@@ -210,7 +293,13 @@ struct MoeStep::Impl {
         const std::size_t n = static_cast<std::size_t>(in.rows) * in.k;
         hot_picks.clear();
         cold_picks.clear();
+        if (static_cast<std::size_t>(in.rows) > step_rows) {
+            throw std::invalid_argument(
+                "MoeStep::route: " + std::to_string(in.rows) + " rows in a step of " + std::to_string(step_rows));
+        }
         for (int r = 0; r < in.rows; ++r) {
+            MoeCounters& mine = sessions[static_cast<std::size_t>(row_session[r])].counters;
+            mine.routed_picks += static_cast<std::uint64_t>(in.k);
             for (int j = 0; j < in.k; ++j) {
                 const std::size_t i = (static_cast<std::size_t>(r) * in.k) + j;
                 const std::int32_t e = in.picks[i];
@@ -225,23 +314,30 @@ struct MoeStep::Impl {
                          .expert = static_cast<std::int16_t>(e),
                          .slot = static_cast<std::int16_t>(slot),
                          .weight = w});
+                    ++mine.hot_picks;
                 } else {
-                    cold_picks.push_back({.row = r, .expert = e, .weight = w});
+                    cold_picks.push_back({.row = r, .expert = e, .weight = w, .group = row_session[r]});
                 }
             }
         }
         counters.routed_picks += n;
         counters.hot_picks += hot_picks.size();
         perf::mark(bd(), in.layer, perf::Event::split);
+        const auto rows = static_cast<std::size_t>(in.rows);
         pending = placement::LayerStep{
-            .session = session,
-            .phase = phase_of(in.step.mode),
-            .pos = static_cast<std::uint64_t>(in.step.start_pos),
+            .session = rows > 0 ? row_number[0] : 0,
+            .phase = rows > 0 ? row_phase[0] : phase_of(in.step.mode),
+            .pos = rows > 0 ? row_pos[0] : static_cast<std::uint64_t>(in.step.start_pos),
             .tokens = static_cast<std::uint32_t>(in.rows),
             .layer = static_cast<std::uint16_t>(in.layer),
             .experts = std::span<const placement::Expert>(experts).first(n),
             .weights = std::span<const float>(weights).first(n),
             .on_device = std::span<const std::uint8_t>(on_device).first(n)};
+        if (!uniform) {
+            pending->sessions = std::span<const std::uint32_t>(row_number).first(rows);
+            pending->positions = std::span<const std::uint64_t>(row_pos).first(rows);
+            pending->phases = std::span<const placement::Phase>(row_phase).first(rows);
+        }
         if (options.overlap) {
             start_cold(in);
         }
@@ -366,7 +462,7 @@ struct MoeStep::Impl {
         profile.count(step);
     }
 
-    void tick(placement::Phase phase, std::uint32_t tokens) {
+    void tick(placement::Phase phase, std::uint32_t tokens, std::uint32_t session) {
         const placement::Tick t{.phase = phase, .tokens = tokens, .results = results, .hints = {}};
         const perf::Scope routing(bd(), perf::Part::routing);
         placement::Decisions d;
@@ -376,27 +472,39 @@ struct MoeStep::Impl {
             the_cache().apply(d);
         }
         if (trace != nullptr) {
-            trace->tick(t, d);
+            trace->tick(t, d, session);
         }
         results.clear();
     }
 
-    void end(const dense::Step& s) {
+    // docs/architecture.md § 8.2.6: prompt rows wait for their Session's end_prompt(); a step with decode or score
+    // rows ticks once over them, as decode if any is a decode row, for the first of them's request.
+    void end(const dense::Step&) {
         close_layer();
         last.assign(timings.begin(), timings.end());
-        const auto rows = static_cast<std::uint32_t>(s.tokens.size());
-        if (s.mode == dense::Mode::Prefill) {
-            prompt_rows += rows;
-        } else {
-            tick(phase_of(s.mode), rows);
+        std::uint32_t ticked = 0, first = 0;
+        bool decode = false;
+        for (std::size_t i = 0; i < step_rows; ++i) {
+            if (row_phase[i] == placement::Phase::prefill) {
+                ++sessions[static_cast<std::size_t>(row_session[i])].prompt_rows;
+            } else {
+                first = ticked == 0 ? row_number[i] : first;
+                ++ticked;
+                decode = decode || row_phase[i] == placement::Phase::decode;
+            }
+        }
+        if (ticked > 0) {
+            tick(decode ? placement::Phase::decode : placement::Phase::score, ticked, first);
         }
         const perf::Scope gate(bd(), perf::Part::promotion);
         the_cache().resume_writes();
     }
 
-    void end_prompt() {
-        tick(placement::Phase::prefill, prompt_rows);
-        prompt_rows = 0;
+    void end_prompt(int s) {
+        check_session(s, "end_prompt");
+        Session& x = sessions[static_cast<std::size_t>(s)];
+        tick(placement::Phase::prefill, x.prompt_rows, x.number);
+        x.prompt_rows = 0;
     }
 
     void load_initial_experts(bool wait, std::function<void(const InitialLoadReport&)> done) {
@@ -445,7 +553,12 @@ void MoeStep::combine(const dense::MoeDeviceInput& in, ttnn::Tensor& out) {
 }
 
 void MoeStep::end(const dense::Step& step) { impl_->end(step); }
-void MoeStep::end_prompt() { impl_->end_prompt(); }
+void MoeStep::end_prompt(int session) { impl_->end_prompt(session); }
+
+void MoeStep::reset(int session) {
+    check_session(session, "reset");
+    impl_->reset_session(session);
+}
 
 void MoeStep::load_initial_experts(bool wait, std::function<void(const InitialLoadReport&)> done) {
     impl_->load_initial_experts(wait, std::move(done));
@@ -460,6 +573,11 @@ ExpertCache& MoeStep::cache() {
 }
 
 MoeCounters MoeStep::counters() const { return impl_->counters; }
+
+MoeCounters MoeStep::counters(int session) const {
+    check_session(session, "counters");
+    return impl_->sessions[static_cast<std::size_t>(session)].counters;
+}
 
 std::span<const placement::LayerTiming> MoeStep::last_step() const { return impl_->last; }
 

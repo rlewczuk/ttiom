@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <map>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -244,7 +245,10 @@ void RecordingPolicy::observe(const placement::LayerStep& s) {
          .layer = s.layer,
          .experts = {s.experts.begin(), s.experts.end()},
          .weights = {s.weights.begin(), s.weights.end()},
-         .on_device = {s.on_device.begin(), s.on_device.end()}});
+         .on_device = {s.on_device.begin(), s.on_device.end()},
+         .sessions = {s.sessions.begin(), s.sessions.end()},
+         .positions = {s.positions.begin(), s.positions.end()},
+         .phases = {s.phases.begin(), s.phases.end()}});
 }
 
 placement::Decisions RecordingPolicy::tick(const placement::Tick& t) {
@@ -312,26 +316,27 @@ float cold_value(const std::vector<std::pair<int, float>>& picks) {
     return v;
 }
 
-void Driver::run(dense::Mode mode, std::int64_t start_pos, int rows) {
-    const std::vector<std::int32_t> tokens(static_cast<std::size_t>(rows), 1);
-    const dense::Step s{.mode = mode, .tokens = tokens, .start_pos = start_pos, .logits = dense::Logits::None};
+namespace {
+
+void drive(Driver& d, const dense::Step& s, std::span<const std::int64_t> pos) {
+    const int rows = static_cast<int>(s.tokens.size());
     const int R = rows <= kDecodeRows ? kDecodeRows : kChunk;
     const std::size_t n = static_cast<std::size_t>(rows) * kK;
     std::vector<std::int32_t> p(n);
     std::vector<float> w(n);
     std::vector<bfloat16> x(static_cast<std::size_t>(rows) * kDim, bfloat16(1.0f));
     ttnn::Tensor out = host_tensor(R);
-    if (world != nullptr) {
-        world->add("begin>");
+    if (d.world != nullptr) {
+        d.world->add("begin>");
     }
-    step.begin(s);
-    if (world != nullptr) {
-        world->add("<begin");
+    d.step.begin(s);
+    if (d.world != nullptr) {
+        d.world->add("<begin");
     }
     for (int layer = 0; layer < kLayers; ++layer) {
         for (int r = 0; r < rows; ++r) {
             for (int j = 0; j < kK; ++j) {
-                p[(r * kK) + j] = picks(layer, start_pos + r, j);
+                p[(r * kK) + j] = d.picks(layer, pos[r], j);
                 w[(r * kK) + j] = pick_weight(j);
             }
         }
@@ -340,18 +345,51 @@ void Driver::run(dense::Mode mode, std::int64_t start_pos, int rows) {
                 return std::span<const bfloat16>(x);
             }};
         const dense::MoeDeviceInput dev{.layer = layer, .x_fp8 = host_tensor(R)};
-        step.route(in);
-        if (after_route) {
-            after_route(layer);
+        d.step.route(in);
+        if (d.after_route) {
+            d.after_route(layer);
         }
-        step.hot(dev);
-        step.cold(in);
-        if (after_cold) {
-            after_cold(layer);
+        d.step.hot(dev);
+        d.step.cold(in);
+        if (d.after_cold) {
+            d.after_cold(layer);
         }
-        step.combine(dev, out);
+        d.step.combine(dev, out);
     }
-    step.end(s);
+    d.step.end(s);
+}
+
+}  // namespace
+
+void Driver::run(dense::Mode mode, std::int64_t start_pos, int rows) {
+    const std::vector<std::int32_t> tokens(static_cast<std::size_t>(rows), 1);
+    const dense::Step s{.mode = mode, .tokens = tokens, .start_pos = start_pos, .logits = dense::Logits::None};
+    std::vector<std::int64_t> pos(static_cast<std::size_t>(rows));
+    for (int r = 0; r < rows; ++r) {
+        pos[r] = start_pos + r;
+    }
+    drive(*this, s, pos);
+}
+
+void Driver::run_rows(const std::vector<Row>& rows) {
+    const std::vector<std::int32_t> tokens(rows.size(), 1);
+    std::vector<std::int32_t> sessions;
+    std::vector<std::int64_t> positions;
+    std::vector<dense::Mode> modes;
+    for (const Row& r : rows) {
+        sessions.push_back(r.session);
+        positions.push_back(r.pos);
+        modes.push_back(r.mode);
+    }
+    const dense::Step s{
+        .mode = modes.at(0),
+        .tokens = tokens,
+        .start_pos = positions.at(0),
+        .logits = dense::Logits::None,
+        .sessions = sessions,
+        .positions = positions,
+        .modes = modes};
+    drive(*this, s, positions);
 }
 
 void Driver::open_segments(int R) {

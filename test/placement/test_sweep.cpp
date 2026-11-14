@@ -74,7 +74,7 @@ void record_step(
 }
 
 void record_tick(TraceRecorder& rec, Phase phase, std::uint32_t tokens) {
-    rec.tick({phase, tokens, {}, {}}, Decisions{});
+    rec.tick({phase, tokens, {}, {}}, Decisions{}, 1);  // the session of record_step
 }
 
 }  // namespace

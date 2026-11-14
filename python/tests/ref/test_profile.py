@@ -580,7 +580,7 @@ class FakeModel:
 def _decoded(path):
     return [
         (h["session"], h["phase"], h["pos"], h["layer"], e.tolist(), w.tolist())
-        for kind, h, e, w, _ in traces_mod.read_trace(path)
+        for kind, h, e, w, *_ in traces_mod.read_trace(path)
     ]
 
 
@@ -957,7 +957,7 @@ def _records(path):
     """Decoded step records: session, phase, pos, layer, picks and gate weights."""
     return [
         (h["session"], h["phase"], h["pos"], h["layer"], e.tolist(), w.tolist())
-        for kind, h, e, w, _ in traces_mod.read_trace(path)
+        for kind, h, e, w, *_ in traces_mod.read_trace(path)
         if kind == "step"
     ]
 
@@ -965,7 +965,7 @@ def _records(path):
 def _picks(path):
     """{(session, layer): [T, 6] picks}, assembled from the records by pos."""
     rows = {}
-    for _kind, h, e, _w, _ in traces_mod.read_trace(path):
+    for _kind, h, e, _w, *_ in traces_mod.read_trace(path):
         rows.setdefault((h["session"], h["layer"]), []).append((h["pos"], np.array(e)))
     return {key: np.concatenate([e for _, e in sorted(parts, key=lambda p: p[0])]) for key, parts in rows.items()}
 

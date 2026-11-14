@@ -146,6 +146,7 @@ public:
             trace_->flush();  // REQUESTS calls no save_profile() then, which flushes it otherwise
         }
         stack_->reset();
+        moe_->reset(0);
     }
 
     bool prefill(std::span<const std::int32_t> ids, const Progress& progress) override {
@@ -164,7 +165,7 @@ public:
                 break;
             }
         }
-        moe_->end_prompt();  // also on a cancel: MoeStep counts the prompt's rows until it (plan decision 2)
+        moe_->end_prompt(0);  // also on a cancel: MoeStep counts the prompt's rows until it (plan decision 2)
         return all;
     }
 

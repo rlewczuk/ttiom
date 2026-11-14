@@ -289,7 +289,7 @@ From `inference/config.json`: `compress_ratios` 0 for layers 0–1 (window only)
 |---|---|---|
 | Decode | `MoeStep::begin`, before the embedding | `MoeStep::end`, after the head is enqueued and before the token readback, so Promotions start while the device finishes the step |
 | Score window | `MoeStep::begin` of the window | `MoeStep::end` of the window |
-| Prefill | `MoeStep::begin` of each chunk (only Promotions from before the prompt, e.g. the initial load) | none between chunks; `MoeStep::end_prompt()` after the last chunk (ENGINE), phase `prefill`; its Promotions commit at a later step's `begin` |
+| Prefill | `MoeStep::begin` of each chunk (only Promotions from before the prompt, e.g. the initial load) | none between chunks; `MoeStep::end_prompt(session)` after the last chunk (ENGINE), phase `prefill`, over that Session's prompt rows (§ 8.2.6); its Promotions commit at a later step's `begin` |
 
 ### 3.7 Transfers per layer and per step
 
@@ -932,7 +932,7 @@ The Placement Policy (`ttiom::placement::Policy`) is pure and runs on the step t
 | **prefetch hints** (`Decisions.prefetch`) | `Policy::tick` | at the swap tick | `ExpertCache::apply` ignores them in v1 |
 | **cancellation** (`Decisions.cancel`) | `Policy::tick` | at the swap tick | `ExpertCache::apply`; answered with a `cancelled` or `done` Result |
 
-The trace recorder (`TraceRecorder`, POLICY, written in FORMAT's routing trace format) records per step and layer: session, phase, position of the first token, token count, layer, picks and gate weights, `on_device` per pick, and the layer timings `cpu_ms` (Cold Experts), `device_ms` (device wait, with `overlap = false`) and `layer_ms`; per tick: phase, tokens, the Results with their transfer costs, and the decisions. MOE calls `step()` for layer L when its `layer_ms` ends, at layer L+1's `route` or at `end` (§ 1.5), and `tick()` at each swap tick; ENGINE calls `flush()` after each request and at exit.
+The trace recorder (`TraceRecorder`, POLICY, written in FORMAT's routing trace format) records per step and layer: session, phase, position of the first token (row 0's; with the per-row request numbers, positions and phases when the rows are not uniform, § 8.2.6), token count, layer, picks and gate weights, `on_device` per pick, and the layer timings `cpu_ms` (Cold Experts), `device_ms` (device wait, with `overlap = false`) and `layer_ms`; per tick: phase, tokens, the request number it belongs to, the Results with their transfer costs, and the decisions. MOE calls `step()` for layer L when its `layer_ms` ends, at layer L+1's `route` or at `end` (§ 1.5), and `tick()` at each swap tick; ENGINE calls `flush()` after each request and at exit.
 
 ## Experiments
 

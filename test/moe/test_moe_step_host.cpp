@@ -10,10 +10,12 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "fakes.hpp"
@@ -97,12 +99,13 @@ TEST_CASE("MOE: policy choice") {
 TEST_CASE("MOE: ticks, results, phases") {
     Rig rig;
     Driver d = rig.driver();
-    // A prompt of 3 chunks, then 20 decode steps; then a score request of 3 windows.
+    // A prompt of 3 chunks, then 20 decode steps; then a score request of 3 windows. No reset(): each request's
+    // first row at position 0 resets Session 0 and takes the next request number.
     d.run(Mode::Prefill, 0, 64);
     d.run(Mode::Prefill, 64, 64);
     d.run(Mode::Prefill, 128, 8);
     CHECK(rig.policy->ticks.empty());
-    rig.step->end_prompt();
+    rig.step->end_prompt(0);
     for (int i = 0; i < 20; ++i) {
         d.run(Mode::Decode, 136 + i, 1);
     }
@@ -431,7 +434,7 @@ TEST_CASE("MOE: forced") {
         CHECK(rig.world.cache_placement.value_or(Placement{}).slots == forced.slots);
         Driver d = rig.driver();
         d.run(Mode::Prefill, 0, 8);
-        rig.step->end_prompt();
+        rig.step->end_prompt(0);
         d.run(Mode::Decode, 8, 1);
         d.run(Mode::Score, 0, 4);
         CHECK(starts_with(rig.world.log, "initial") == 0);
@@ -788,5 +791,330 @@ TEST_CASE("MOE: layer events: MOE's events once per layer of a Cold run, in the 
         for (const Event ev : {Event::picks, Event::b_enqueued, Event::a_next_enqueued}) {
             CHECK(std::isnan(at(ev)));
         }
+    }
+}
+
+namespace {
+
+// The rows of `rows` copied into the vectors a LayerStep's per-row spans view: request numbers (by Session, from
+// `numbers`), positions and phases.
+struct WantRows {
+    std::vector<std::uint32_t> sessions;
+    std::vector<std::uint64_t> positions;
+    std::vector<Phase> phases;
+};
+WantRows want_rows(const std::vector<Row>& rows, const std::map<int, std::uint32_t>& numbers) {
+    WantRows w;
+    for (const Row& r : rows) {
+        w.sessions.push_back(numbers.at(r.session));
+        w.positions.push_back(static_cast<std::uint64_t>(r.pos));
+        w.phases.push_back(
+            r.mode == Mode::Prefill ? Phase::prefill : (r.mode == Mode::Decode ? Phase::decode : Phase::score));
+    }
+    return w;
+}
+
+std::vector<Row> rows_of(int session, std::int64_t pos, int n, Mode mode) {
+    std::vector<Row> out;
+    for (int i = 0; i < n; ++i) {
+        out.push_back({.session = session, .pos = pos + i, .mode = mode});
+    }
+    return out;
+}
+
+std::vector<Row> concat(std::initializer_list<std::vector<Row>> parts) {
+    std::vector<Row> out;
+    for (const std::vector<Row>& p : parts) {
+        out.insert(out.end(), p.begin(), p.end());
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("MOE: one session leaves LayerStep uniform and every Cold pick in group 0") {
+    Rig rig;
+    Driver d = rig.driver();
+    rig.step->reset(0);
+    d.run(Mode::Prefill, 0, 64);
+    d.run(Mode::Prefill, 64, 64);
+    d.run(Mode::Prefill, 128, 8);
+    rig.step->end_prompt(0);
+    for (int i = 0; i < 20; ++i) {
+        d.run(Mode::Decode, 136 + i, 1);
+    }
+    rig.step->reset(0);
+    d.run(Mode::Score, 0, 16);
+    d.run(Mode::Score, 16, 16);
+    d.run(Mode::Score, 32, 10);
+    // Step's per-row fields of one Session at consecutive positions are uniform too.
+    d.run_rows(rows_of(0, 42, 16, Mode::Score));
+
+    REQUIRE(rig.policy->observed.size() == 40 * 27);
+    for (const ObservedStep& o : rig.policy->observed) {
+        CAPTURE(o.layer);
+        CHECK(o.sessions.empty());
+        CHECK(o.positions.empty());
+        CHECK(o.phases.empty());
+    }
+    CHECK(rig.policy->observed.back().session == 2);
+    REQUIRE(rig.world.cold_runs.size() == 40 * 27);
+    for (const ColdRun& run : rig.world.cold_runs) {
+        for (const host::ColdPick& p : run.picks) {
+            REQUIRE(p.group == 0);
+        }
+    }
+}
+
+TEST_CASE("MOE: sessions from the step's rows") {
+    Rig rig;
+    Driver d = rig.driver();
+    // Session 0: a score window at 100..115; Session 1: a short prompt from 0, reset first; Session 2: a decode row.
+    const std::vector<Row> rows =
+        concat({rows_of(0, 100, 16, Mode::Score), rows_of(1, 0, 15, Mode::Prefill), rows_of(2, 50, 1, Mode::Decode)});
+    REQUIRE(rows.size() == 32);
+    rig.step->reset(1);
+    d.run_rows(rows);
+
+    const WantRows want = want_rows(rows, {{0, 1}, {1, 2}, {2, 3}});
+    const auto& observed = rig.policy->observed;
+    REQUIRE(observed.size() == 40);
+    for (std::size_t l = 0; l < observed.size(); ++l) {
+        CAPTURE(l);
+        const ObservedStep& o = observed[l];
+        CHECK(o.layer == l);
+        CHECK(o.tokens == 32);
+        CHECK(o.session == 1);  // row 0's
+        CHECK(o.phase == Phase::score);
+        CHECK(o.pos == 100);
+        CHECK(o.sessions == want.sessions);
+        CHECK(o.positions == want.positions);
+        CHECK(o.phases == want.phases);
+    }
+    REQUIRE(rig.world.cold_runs.size() == 40);
+    std::size_t picks = 0;
+    for (const ColdRun& run : rig.world.cold_runs) {
+        for (const host::ColdPick& p : run.picks) {
+            REQUIRE(p.group == rows.at(static_cast<std::size_t>(p.row)).session);
+            ++picks;
+        }
+    }
+    CHECK(picks == 40 * 32 * kK);  // every pick is Cold on the fakes
+
+    // A Session index outside 0..31 throws before any state changes.
+    const std::vector<std::int32_t> tokens(2, 1);
+    const std::vector<std::int32_t> sessions{0, 32};
+    const std::vector<std::int64_t> positions{116, 0};
+    const std::vector<Mode> modes{Mode::Score, Mode::Prefill};
+    const ttiom::dense::Step bad{
+        .mode = Mode::Score,
+        .tokens = tokens,
+        .start_pos = 116,
+        .logits = ttiom::dense::Logits::None,
+        .sessions = sessions,
+        .positions = positions,
+        .modes = modes};
+    const std::size_t commits = rig.world.count("commit");
+    CHECK_THROWS_AS(rig.step->begin(bad), std::out_of_range);
+    CHECK(rig.world.count("commit") == commits);
+    CHECK_THROWS_AS(rig.step->reset(32), std::out_of_range);
+    CHECK_THROWS_AS(rig.step->end_prompt(32), std::out_of_range);
+    CHECK_THROWS_AS(rig.step->counters(32), std::out_of_range);
+    CHECK_THROWS_AS(rig.step->reset(-1), std::out_of_range);
+    const std::vector<Mode> short_modes{Mode::Score};
+    const ttiom::dense::Step uneven{
+        .mode = Mode::Score,
+        .tokens = tokens,
+        .start_pos = 116,
+        .logits = ttiom::dense::Logits::None,
+        .sessions = sessions,
+        .positions = positions,
+        .modes = short_modes};
+    CHECK_THROWS_AS(rig.step->begin(uneven), std::invalid_argument);
+    // The next step's rows still take the numbers they had.
+    d.run_rows(rows_of(0, 116, 1, Mode::Decode));
+    CHECK(observed.back().session == 1);
+}
+
+TEST_CASE("MOE: a Session's row at position 0 resets it without reset()") {
+    Rig rig;
+    Driver d = rig.driver();
+    d.run_rows(rows_of(0, 0, 10, Mode::Prefill));
+    CHECK(rig.policy->observed.back().session == 1);
+    // Without end_prompt(0) or reset(0): a new request at position 0.
+    d.run_rows(rows_of(0, 0, 4, Mode::Prefill));
+    CHECK(rig.policy->observed.back().session == 2);
+    CHECK(rig.step->counters(0).routed_picks == std::uint64_t{4} * kLayers * kK);
+    const std::size_t before = rig.policy->ticks.size();
+    rig.step->end_prompt(0);
+    REQUIRE(rig.policy->ticks.size() == before + 1);
+    CHECK(rig.policy->ticks.back().phase == Phase::prefill);
+    CHECK(rig.policy->ticks.back().tokens == 4);  // the first request's 10 prompt rows were dropped
+}
+
+TEST_CASE("MOE: reset() gives the next row the next request number at any position") {
+    Rig rig;
+    Driver d = rig.driver();
+    d.run_rows(rows_of(0, 0, 8, Mode::Prefill));
+    d.run_rows(rows_of(0, 8, 1, Mode::Decode));
+    CHECK(rig.policy->observed.back().session == 1);
+    rig.step->reset(0);
+    d.run_rows(rows_of(0, 30, 1, Mode::Decode));
+    CHECK(rig.policy->observed.back().session == 2);
+    d.run_rows(rows_of(0, 31, 1, Mode::Decode));
+    CHECK(rig.policy->observed.back().session == 2);
+}
+
+TEST_CASE("MOE: one tick per step with decode or score rows, one prefill tick per session's prompt") {
+    const std::filesystem::path path = scratch_dir() / "sessions-trace.bin";
+    placement::Config config;
+    config.trace = path;
+    auto trace = placement::open_trace(config);
+    REQUIRE(trace);
+    Rig rig({uniform(4)}, {}, trace.get());
+    Driver d = rig.driver();
+    // Request numbers by first appearance in row order: Sessions 3, 4, 0, 1, 2 take 1..5, then 5 takes 6, 6 and 7
+    // take 7 and 8.
+    const std::vector<Row> a = concat(
+        {rows_of(3, 0, 20, Mode::Prefill),
+         rows_of(4, 0, 7, Mode::Prefill),
+         rows_of(0, 10, 1, Mode::Decode),
+         rows_of(1, 20, 1, Mode::Decode),
+         rows_of(2, 30, 1, Mode::Decode)});
+    d.run_rows(a);
+    const std::size_t after_a = rig.policy->ticks.size();
+    d.run_rows(rows_of(3, 20, 20, Mode::Prefill));  // prompt rows only: no tick
+    CHECK(rig.policy->ticks.size() == after_a);
+    rig.step->end_prompt(4);
+    rig.step->end_prompt(3);
+    d.run_rows(concat({rows_of(5, 0, 5, Mode::Prefill), rows_of(0, 11, 1, Mode::Decode)}));
+    rig.step->reset(5);  // drops Session 5's 5 prompt rows, without a tick
+    const std::size_t before_reset_tick = rig.policy->ticks.size();
+    rig.step->end_prompt(5);
+    REQUIRE(rig.policy->ticks.size() == before_reset_tick + 1);
+    d.run_rows(concat({rows_of(6, 0, 4, Mode::Score), rows_of(7, 0, 3, Mode::Prefill)}));
+    trace->flush();
+
+    struct Want {
+        Phase phase;
+        std::uint32_t tokens, session;
+    };
+    const std::vector<Want> want{
+        {Phase::decode, 3, 3},    // step a: Sessions 0, 1, 2's decode rows; Session 0's number
+        {Phase::prefill, 7, 2},   // end_prompt(4)
+        {Phase::prefill, 40, 1},  // end_prompt(3): its rows of two steps
+        {Phase::decode, 1, 3},
+        {Phase::prefill, 0, 6},  // end_prompt(5) after reset(5)
+        {Phase::score, 4, 7}};
+    REQUIRE(rig.policy->ticks.size() == want.size());
+    placement::TraceReader reader(path);
+    std::vector<placement::TickRecord> ticks;
+    std::vector<placement::StepRecord> steps;
+    while (auto r = reader.next()) {
+        if (auto* t = std::get_if<placement::TickRecord>(&*r)) {
+            ticks.push_back(std::move(*t));
+        } else {
+            steps.push_back(std::move(std::get<placement::StepRecord>(*r)));
+        }
+    }
+    REQUIRE(ticks.size() == want.size());
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        CAPTURE(i);
+        CHECK(rig.policy->ticks[i].phase == want[i].phase);
+        CHECK(rig.policy->ticks[i].tokens == want[i].tokens);
+        CHECK(ticks[i].phase == want[i].phase);
+        CHECK(ticks[i].tokens == want[i].tokens);
+        CHECK(ticks[i].session == want[i].session);
+    }
+    // The trace's step records of step a carry its rows; step b's (one Session's prompt rows) none.
+    REQUIRE(steps.size() == 40 * 4);
+    const WantRows rows_a = want_rows(a, {{3, 1}, {4, 2}, {0, 3}, {1, 4}, {2, 5}});
+    for (std::size_t l = 0; l < 40; ++l) {
+        CAPTURE(l);
+        CHECK(steps[l].flags == 7);
+        CHECK(steps[l].session == 1);
+        CHECK(steps[l].phase == Phase::prefill);
+        CHECK(steps[l].sessions == rows_a.sessions);
+        CHECK(steps[l].positions == rows_a.positions);
+        CHECK(steps[l].phases == rows_a.phases);
+        CHECK(steps[40 + l].flags == 3);
+        CHECK(steps[40 + l].sessions.empty());
+        CHECK(steps[40 + l].pos == 20);
+    }
+}
+
+TEST_CASE("MOE: per-session counters") {
+    Rig rig;
+    const auto hot = [](int, int e) { return e % 3 == 0 ? e / 3 : -1; };
+    rig.world.slot = hot;
+    Driver d = rig.driver();
+    const std::vector<std::vector<Row>> steps{
+        concat({rows_of(0, 0, 10, Mode::Prefill), rows_of(1, 5, 1, Mode::Decode), rows_of(2, 0, 16, Mode::Score)}),
+        concat({rows_of(0, 10, 3, Mode::Prefill), rows_of(1, 6, 1, Mode::Decode)}),
+        concat({rows_of(2, 16, 4, Mode::Score), rows_of(1, 7, 1, Mode::Decode), rows_of(0, 13, 2, Mode::Prefill)})};
+    const ttiom::MoeCounters total0 = rig.step->counters();
+    for (const std::vector<Row>& s : steps) {
+        d.run_rows(s);
+    }
+    // Expected values from the picks and the fake cache's slot rule, not from MoeStep.
+    std::map<int, ttiom::MoeCounters> want;
+    for (const std::vector<Row>& s : steps) {
+        for (const Row& r : s) {
+            for (int l = 0; l < kLayers; ++l) {
+                for (int j = 0; j < kK; ++j) {
+                    ++want[r.session].routed_picks;
+                    want[r.session].hot_picks += hot(l, default_pick(l, r.pos, j)) >= 0 ? 1 : 0;
+                }
+            }
+        }
+    }
+    ttiom::MoeCounters sum;
+    for (int s = 0; s < 3; ++s) {
+        CAPTURE(s);
+        const ttiom::MoeCounters c = rig.step->counters(s);
+        CHECK(c.routed_picks == want[s].routed_picks);
+        CHECK(c.hot_picks == want[s].hot_picks);
+        CHECK(c.hot_picks > 0);
+        sum.routed_picks += c.routed_picks;
+        sum.hot_picks += c.hot_picks;
+    }
+    CHECK(want[0].routed_picks == 15 * 40 * 6);
+    const ttiom::MoeCounters total = rig.step->counters();
+    CHECK(total.routed_picks - total0.routed_picks == sum.routed_picks);
+    CHECK(total.hot_picks - total0.hot_picks == sum.hot_picks);
+
+    rig.step->reset(1);
+    CHECK(rig.step->counters(1).routed_picks == 0);
+    CHECK(rig.step->counters(1).hot_picks == 0);
+    CHECK(rig.step->counters(0).routed_picks == want[0].routed_picks);
+    CHECK(rig.step->counters(2).hot_picks == want[2].hot_picks);
+    CHECK(rig.step->counters().routed_picks == total.routed_picks);
+    CHECK(rig.step->counters().hot_picks == total.hot_picks);
+}
+
+TEST_CASE("MOE: ticks of a frozen Policy promote nothing") {
+    // docs/architecture.md § 8.2.7 row 8: Reproducible Mode's StaticPolicy, over steps of several Sessions.
+    World world;
+    world.commit_results = false;  // no load Results: the fake cache's ids are not the Placement's
+    placement::UsageProfile profile = load_profile();
+    placement::Config config;
+    const MoeOptions options{.reproducible = true};
+    auto step = ttiom::moe::testing::make(
+        make_backend(world), ttiom::moe::make_policy(config, options), profile, nullptr, options);
+    ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+    step->load_initial_experts(false);
+    Driver d{.step = *step, .world = &world};
+    d.run_rows(
+        concat({rows_of(0, 0, 20, Mode::Prefill), rows_of(1, 3, 1, Mode::Decode), rows_of(2, 0, 8, Mode::Score)}));
+    d.run_rows(concat({rows_of(0, 20, 4, Mode::Prefill), rows_of(1, 4, 1, Mode::Decode)}));
+    step->end_prompt(0);
+    d.run_rows(concat({rows_of(2, 8, 8, Mode::Score), rows_of(1, 5, 1, Mode::Decode)}));
+    step->end_prompt(2);
+    REQUIRE(world.applied.size() == 5);
+    for (const placement::Decisions& a : world.applied) {
+        CHECK(a.promote.empty());
+        CHECK(a.evict.empty());
+        CHECK(a.prefetch.empty());
+        CHECK(a.cancel.empty());
     }
 }

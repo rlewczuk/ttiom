@@ -56,7 +56,7 @@ def _golden_trace(*args: str) -> dict:
 def _routes(path: Path) -> dict[tuple[int, int], tuple[np.ndarray, np.ndarray]]:
     """{(session, layer): (picks, weights)} of a trace, its records joined in position order."""
     parts: dict[tuple[int, int], list] = {}
-    for kind, h, experts, weights, _ in read_trace(path):
+    for kind, h, experts, weights, *_ in read_trace(path):
         assert kind == "step"
         parts.setdefault((h["session"], h["layer"]), []).append((h["pos"], experts, weights))
     out = {}

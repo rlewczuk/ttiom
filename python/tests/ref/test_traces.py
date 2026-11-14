@@ -44,8 +44,8 @@ def test_writer_cuts_a_document_into_phase_segments_then_layers(tmp_path):
     records = list(doc_read_trace(path))
     got = [(h["pos"], h["layer"], h["phase"], h["tokens"]) for _, h, *_ in records]
     assert got == [(0, 0, 0, 3), (0, 1, 0, 3), (3, 0, 1, 4), (3, 1, 1, 4), (7, 0, 0, 3), (7, 1, 0, 3)]
-    for kind, h, e, w, on in records:
-        assert kind == "step" and h["type"] == 1 and on is None
+    for kind, h, e, w, on, rows in records:
+        assert kind == "step" and h["type"] == 1 and on is None and rows is None
         assert (h["flags"], h["session"], h["k"]) == (0, 7, 6)
         assert h["size"] == (40 + 36 * h["tokens"] + 7) // 8 * 8
         rows = slice(h["pos"], h["pos"] + h["tokens"])
@@ -162,6 +162,8 @@ def test_read_trace_reads_the_writers_file_as_the_doc_does(tmp_path):
     records = _assert_same_records(_writer_file(tmp_path / "t.rt"), count=2 * 3 + 2 * 1 + 2 * 4)
     assert {h["phase"] for _, h, *_ in records} == {0, 1}
     assert {h["session"] for _, h, *_ in records} == {0, 1, 2}
+    assert all(r[5] is None for r in records)  # a 1.0 file: no per-row arrays
+    assert traces.read_header(tmp_path / "t.rt")["version"] == (1, 0)
 
 
 def test_read_trace_drops_a_truncated_last_record(tmp_path):
@@ -205,6 +207,25 @@ def _engine_step(pos, layer, experts, weights, on_device):
     return (fixed + body).ljust(size, b"\0")
 
 
+def _engine_rows_step(layer, experts, weights, on_device, rows):
+    """A 2.0 step record with flag bit 2, laid out by docs/formats.md § Step record: the arrays, padding to 8,
+    then u64 pos[T], u32 session[T], u8 phase[T] and padding to 8. `rows` is [(pos, session, phase)] per row."""
+    tokens, k = experts.shape
+    n = tokens * k
+    flags = 6 | (on_device is not None)
+    body = weights.astype("<f4").tobytes() + experts.astype("<i2").tobytes()
+    if on_device is not None:
+        body += on_device.astype("u1").tobytes()
+    arrays = (40 + len(body) + 7) // 8 * 8
+    size = (arrays + 13 * tokens + 7) // 8 * 8
+    pos0, session0, phase0 = rows[0]
+    fixed = struct.pack("<IHBBQIIHHfff", size, 1, phase0, flags, pos0, session0, tokens, layer, k, 0.5, 1.0, 2.0)
+    per_row = b"".join(struct.pack("<Q", r[0]) for r in rows) + b"".join(struct.pack("<I", r[1]) for r in rows)
+    per_row += bytes(r[2] for r in rows)
+    assert len(fixed + body) <= arrays and n == len(experts.ravel())
+    return ((fixed + body).ljust(arrays, b"\0") + per_row).ljust(size, b"\0")
+
+
 def _tick(results, promotions):
     """A tick record: Results (bytes, id, queue_ms, read_ms, upload_ms, status) and Promotions (id, layer,
     expert, replaces), with no hints, evictions, prefetches or cancellations."""
@@ -232,7 +253,8 @@ def test_read_trace_reads_engine_records_and_skips_unknown_types_as_the_doc_does
     path.write_bytes(_file_header() + b"".join(_hand_built()))
     records = _assert_same_records(path, count=4)
     assert [r[0] for r in records] == ["step", "step", "tick", "step"]
-    _, h, e, w, on = records[0]
+    _, h, e, w, on, rows = records[0]
+    assert rows is None
     assert (h["flags"], h["cpu_ms"], h["layer_ms"]) == (3, 1.5, 0.25)
     np.testing.assert_array_equal(on, [[1, 0, 1, 1, 0, 0]])
     _, h, results, promotions = records[2]
@@ -250,7 +272,7 @@ def test_read_trace_stops_at_a_known_record_too_small_for_its_fixed_part(tmp_pat
     assert [r[0] for r in records] == ["step"]
 
 
-@pytest.mark.parametrize(("data", "match"), [(b"TTIOM-RX" + bytes(120), "magic"), (_file_header(major=2), "major")])
+@pytest.mark.parametrize(("data", "match"), [(b"TTIOM-RX" + bytes(120), "magic"), (_file_header(major=3), "major")])
 def test_read_trace_refuses_a_bad_file_header_at_the_call(tmp_path, data, match):
     (tmp_path / "t.rt").write_bytes(data)
     with pytest.raises(ValueError, match=match):
@@ -267,6 +289,41 @@ def test_read_trace_reads_minor_1_with_a_longer_header(tmp_path):
     np.testing.assert_equal(got, list(traces.read_trace(tmp_path / "v10.rt")))
     assert traces.read_header(tmp_path / "v11.rt")["version"] == (1, 1)
     assert traces.read_header(tmp_path / "v11.rt")["header_bytes"] == 136
+
+
+def test_read_trace_reads_engine_2_0_per_row_arrays_as_the_doc_does(tmp_path):
+    rng = np.random.default_rng(7)
+    experts = rng.integers(0, 384, (32, 6)).astype(np.int16)
+    weights = rng.random((32, 6)).astype(np.float32)
+    on_device = rng.integers(0, 2, (32, 6))
+    # 16 score rows of request 4, 14 prefill rows of request 5, 2 decode rows of requests 6 and 7.
+    rows = [(300 + r, 4, 2) for r in range(16)] + [(r, 5, 0) for r in range(14)] + [(90, 6, 1), (41, 7, 1)]
+    path = tmp_path / "t.rt"
+    path.write_bytes(
+        _file_header(major=2)
+        + _engine_rows_step(0, experts, weights, on_device, rows)
+        + _engine_rows_step(1, experts[:5], weights[:5], None, rows[:5])  # T = 5: 65 B of per-row arrays
+        + _tick([], [])
+        + _engine_step(100, 0, experts[:1], weights[:1], on_device[:1])  # no bit 2 in a 2.0 file
+    )
+    records = _assert_same_records(path, count=4)
+    _, h, e, w, on, got = records[0]
+    assert (h["flags"], h["size"], h["session"], h["phase"]) == (7, 1800, 4, 2)
+    np.testing.assert_array_equal(e, experts)
+    np.testing.assert_array_equal(on, on_device)
+    assert got.dtype == traces.ROW
+    assert got.tolist() == rows
+    _, h, _, _, on, got = records[1]
+    assert (h["flags"], on, got.tolist()) == (6, None, rows[:5])
+    assert records[3][5] is None
+
+    data = bytearray(path.read_bytes())
+    second = _record_offsets(data)[1]
+    size = struct.unpack_from("<I", data, second)[0]
+    struct.pack_into("<I", data, second, size - 8)  # the per-row arrays one byte past the record
+    short = tmp_path / "short.rt"
+    short.write_bytes(bytes(data[: second + size - 8]))
+    assert len(_assert_same_records(short, count=1)) == 1
 
 
 @pytest.mark.parametrize("module", [traces, usage_profile], ids=lambda m: m.__name__)

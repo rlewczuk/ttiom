@@ -38,7 +38,7 @@ struct MoeOptions {
     perf::Breakdown* breakdown = nullptr;        // the host phases time and count into it; outlives the step
 };
 
-struct MoeCounters {  // since construction; ENGINE takes deltas
+struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; counters(session): since its reset
     std::uint64_t routed_picks = 0, hot_picks = 0;
 };
 
@@ -65,10 +65,16 @@ public:
     void cold(const dense::MoeInput&) override;
     void combine(const dense::MoeDeviceInput&, ttnn::Tensor& out) override;
     void end(const dense::Step&) override;
-    void end_prompt();  // after a prompt's last prefill chunk: the swap tick of the prompt
+    // Sessions are 0..31 (docs/architecture.md § 8.2); one outside throws std::out_of_range, as in begin().
+    // The Session starts a new request: its next row takes the next request number; its prompt rows and
+    // counters(session) are dropped, without a tick. A Session whose first row in a step is at position 0 is reset too.
+    void reset(int session);
+    // After a prompt's last prefill chunk (cancelled or not): one prefill tick of the Session's prompt rows.
+    void end_prompt(int session);
     void load_initial_experts(bool wait, std::function<void(const InitialLoadReport&)> done = {});
     ExpertCache& cache();  // after prepare(); std::logic_error before, and on the fakes
     MoeCounters counters() const;
+    MoeCounters counters(int session) const;
     std::span<const placement::LayerTiming> last_step() const;  // 40 entries, of the last step that reached end()
 
 private:

@@ -59,6 +59,9 @@ struct ObservedStep {  // a LayerStep's copy
     std::vector<placement::Expert> experts;
     std::vector<float> weights;
     std::vector<std::uint8_t> on_device;
+    std::vector<std::uint32_t> sessions;  // the per-row spans, empty for a uniform step
+    std::vector<std::uint64_t> positions;
+    std::vector<placement::Phase> phases;
 };
 struct ObservedTick {
     placement::Phase phase;
@@ -131,6 +134,13 @@ float pick_weight(int j);
 // The fake Cold FFN's y value of a row: Σ weight × (expert + 1) over the row's Cold picks.
 float cold_value(const std::vector<std::pair<int, float>>& picks);
 
+// One row of a step with per-row fields (docs/architecture.md § 8.2.4).
+struct Row {
+    std::int32_t session;
+    std::int64_t pos;
+    dense::Mode mode;
+};
+
 // Calls begin, then per layer route, hot, cold, combine, then end, as LayerStack::run does (combine of layer L
 // runs at the head of the next segment, after cold of L). `after_route` and `after_cold` run after
 // each route and cold returns.
@@ -141,6 +151,8 @@ struct Driver {
     std::function<void(int layer)> after_route;
     std::function<void(int layer)> after_cold;
     void run(dense::Mode mode, std::int64_t start_pos, int rows);
+    // A step with Step's per-row fields set from `rows`; row r's picks are picks(layer, rows[r].pos, j).
+    void run_rows(const std::vector<Row>& rows);
     // The device phases of every segment at R rows, as LayerStack's open runs them before and during its captures
     // (docs/architecture.md § 6.3): per layer combine of the one before, then hot; combine of 39 last. No host phase.
     void open_segments(int R);

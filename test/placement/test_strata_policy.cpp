@@ -9,11 +9,14 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "placement_test.hpp"
@@ -303,5 +306,89 @@ TEST_SUITE("policy") {
         CHECK_THROWS_AS(strata.observe(Picks(1, 6).view(Phase::decode, 40)), std::invalid_argument);
         CHECK_THROWS_AS(strata.observe(Picks(384, 6).view(Phase::decode)), std::invalid_argument);
         CHECK_THROWS_AS(strata.observe(Picks(384, 6).view(Phase::prefill)), std::invalid_argument);
+    }
+
+    TEST_CASE("observe over per-row phases equals observing each run alone") {
+        // 11 rows of 6 picks: decode rows 0-1, prefill rows 2-5 (request 2) and 6-8 (request 3), score rows 9-10.
+        // The profile's heats are fractions, so +1 per pick and +count per expert round differently.
+        const std::vector<Phase> phases{
+            Phase::decode,
+            Phase::decode,
+            Phase::prefill,
+            Phase::prefill,
+            Phase::prefill,
+            Phase::prefill,
+            Phase::prefill,
+            Phase::prefill,
+            Phase::prefill,
+            Phase::score,
+            Phase::score};
+        const std::vector<std::uint32_t> sessions{1, 4, 2, 2, 2, 2, 3, 3, 3, 5, 5};
+        const std::vector<std::uint64_t> positions{9, 3, 0, 1, 2, 3, 40, 41, 42, 16, 17};
+        const std::size_t rows = phases.size();
+        std::vector<Expert> experts;
+        std::vector<std::uint8_t> on_device;
+        for (std::size_t r = 0; r < rows; ++r) {
+            for (std::size_t j = 0; j < 6; ++j) {
+                experts.push_back(static_cast<Expert>(j < 3 ? 5 + (r + j) % 4 : 20 + (3 * r + j) % 11));
+                on_device.push_back(static_cast<std::uint8_t>((r + j) % 3 == 0 ? 1 : 0));
+            }
+        }
+        const std::vector<float> weights(experts.size(), 0.25f);
+        const UsageProfile p = profile("per-row");
+        const Budgets budgets = uniform(std::uint64_t{80} * 20'000'000 + 10'000'000);  // 2 slots a layer
+
+        StrataPolicy mixed;
+        const Placement placement = mixed.initial(budgets, p);
+        for (std::uint16_t layer = 0; layer < 2; ++layer) {
+            LayerStep s{2, Phase::decode, 9, static_cast<std::uint32_t>(rows), layer, experts, weights, on_device};
+            s.sessions = sessions;
+            s.positions = positions;
+            s.phases = phases;
+            mixed.observe(s);
+        }
+        StrataPolicy alone;
+        (void)alone.initial(budgets, p);
+        const std::vector<std::pair<std::size_t, std::size_t>> runs{{0, 1}, {1, 2}, {2, 6}, {6, 9}, {9, 10}, {10, 11}};
+        for (std::uint16_t layer = 0; layer < 2; ++layer) {
+            for (const auto& [a, b] : runs) {
+                const std::span<const Expert> e = std::span<const Expert>(experts).subspan(a * 6, (b - a) * 6);
+                const std::span<const float> w = std::span<const float>(weights).subspan(a * 6, (b - a) * 6);
+                const std::span<const std::uint8_t> on =
+                    std::span<const std::uint8_t>(on_device).subspan(a * 6, (b - a) * 6);
+                alone.observe(
+                    {sessions[a], phases[a], positions[a], static_cast<std::uint32_t>(b - a), layer, e, w, on});
+            }
+        }
+        REQUIRE(mixed.heat().size() == alone.heat().size());
+        CHECK(std::memcmp(mixed.heat().data(), alone.heat().data(), mixed.heat().size_bytes()) == 0);
+        const std::vector<Result> loads = load_results(placement);
+        const Decisions a = mixed.tick({Phase::decode, 4, loads, {}});
+        const Decisions b = alone.tick({Phase::decode, 4, loads, {}});
+        CHECK(a.promote.size() == 2);  // one per observed layer
+        CHECK(a.promote == b.promote);
+    }
+
+    TEST_CASE("per-row spans of another length than tokens, or set in part, throw") {
+        Threshold t("per-row-size");
+        StrataPolicy strata;
+        (void)strata.initial(t.budgets, t.profile);
+        const Picks picks(1, 12);
+        LayerStep s = picks.view(Phase::decode);
+        const std::vector<std::uint32_t> sessions{1};
+        const std::vector<std::uint64_t> positions{0};
+        const std::vector<Phase> phases{Phase::decode};
+        s.sessions = sessions;
+        s.positions = positions;
+        s.phases = phases;
+        CHECK_THROWS_AS(strata.observe(s), std::invalid_argument);
+        // Sessions and positions of the right length without phases: set together or not at all, as the trace says.
+        const std::vector<std::uint32_t> two_sessions{1, 2};
+        const std::vector<std::uint64_t> two_positions{0, 5};
+        LayerStep partial = picks.view(Phase::decode);
+        REQUIRE(partial.tokens == 2);
+        partial.sessions = two_sessions;
+        partial.positions = two_positions;
+        CHECK_THROWS_AS(strata.observe(partial), std::invalid_argument);
     }
 }

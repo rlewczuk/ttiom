@@ -35,10 +35,12 @@ public:
     TraceRecorder& operator=(const TraceRecorder&) = delete;
 
     // One step and layer. Throws std::invalid_argument unless experts and weights
-    // hold tokens x 6 values and on_device as many or none.
+    // hold tokens x 6 values and on_device as many or none, and the per-row spans
+    // tokens values each or none (none: flag bit 2 clear).
     void step(const LayerStep&, const LayerTiming&);
-    // One tick with its Results, hints and decisions.
-    void tick(const Tick&, const Decisions&);
+    // One tick with its Results, hints and decisions; `session` is the request
+    // number the tick belongs to (docs/formats.md § Tick record).
+    void tick(const Tick&, const Decisions&, std::uint32_t session);
     void flush();
 
 private:
@@ -50,7 +52,6 @@ private:
     std::filesystem::path path_;
     TraceClock clock_;
     std::uint64_t start_ns_ = 0;
-    std::uint32_t session_ = 0;  // of the last step
     std::vector<std::uint8_t> buffer_;
     bool failed_ = false;
 };
@@ -74,11 +75,14 @@ struct StepRecord {  // owns what a LayerStep views
     std::uint32_t tokens;
     std::uint16_t layer;
     std::uint16_t k;
-    std::uint8_t flags;  // bit 0: on_device present, bit 1: timings present
+    std::uint8_t flags;  // bit 0: on_device present, bit 1: timings present, bit 2: per-row arrays present
     LayerTiming timing;  // quiet NaNs when flag bit 1 is clear
     std::vector<Expert> experts;
     std::vector<float> weights;
     std::vector<std::uint8_t> on_device;  // empty when flag bit 0 is clear
+    std::vector<std::uint32_t> sessions;  // these three: empty when flag bit 2 is clear
+    std::vector<std::uint64_t> positions;
+    std::vector<Phase> phases;
     LayerStep view() const;
 };
 
@@ -96,7 +100,7 @@ struct TickRecord {  // owns what a Tick views
 using TraceRecord = std::variant<StepRecord, TickRecord>;
 
 // Streams a trace record by record. Throws std::runtime_error naming the path
-// when the file cannot be opened, or its magic, major version or header is wrong.
+// when the file cannot be opened, or its magic, major version (1 or 2) or header is wrong.
 class TraceReader {
 public:
     explicit TraceReader(const std::filesystem::path&);

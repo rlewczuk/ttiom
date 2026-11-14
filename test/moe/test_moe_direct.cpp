@@ -332,7 +332,7 @@ std::vector<float> direct(MoeStep& m, int layer, const Call& c) {
     std::vector<float> out = run_layer(m, layer, c, step);
     m.end(step);
     if (c.mode == Mode::Prefill) {
-        m.end_prompt();
+        m.end_prompt(0);
     }
     return out;
 }
@@ -694,7 +694,7 @@ TEST_SUITE("model") {
             }
             m.end(step);
             if (step.mode == Mode::Prefill) {
-                m.end_prompt();
+                m.end_prompt(0);
             }
         }
         times.calls += seconds_since(t1);

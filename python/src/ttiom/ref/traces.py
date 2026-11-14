@@ -12,7 +12,8 @@ from pathlib import Path
 import numpy as np
 
 MAGIC = b"TTIOM-RT"
-VERSION_MAJOR, VERSION_MINOR = 1, 0
+VERSION_MAJOR, VERSION_MINOR = 1, 0  # what TraceWriter writes: REF traces stay 1.0, byte for byte
+READABLE_MAJORS = (1, 2)  # 2.0 adds the per-row arrays (step flag bit 2); a 1.x file reads as 2.0 without them
 HEADER_BYTES = 128
 STEP_TYPE, TICK_TYPE = 1, 2
 PREFILL, DECODE = 0, 1
@@ -39,6 +40,7 @@ TICK = _dt(
 )
 RESULT = _dt("bytes id queue_ms read_ms upload_ms status", "<u8 <u4 <f4 <f4 <f4 u1", itemsize=32)
 PROMOTION = _dt("id layer expert replaces", "<u4 <u2 <i2 <i2", itemsize=12)
+ROW = _dt("pos session phase", "<u8 <u4 u1")  # a step's per-row arrays, one entry per row
 _FIXED_BYTES = 40  # both known record types
 
 
@@ -144,7 +146,7 @@ def _check_file_header(data: bytes, path) -> int:
     if len(data) < 16 or data[:8] != MAGIC:
         raise ValueError(f"{path}: not a routing trace (bad magic)")
     major, _minor, header_bytes = struct.unpack_from("<HHI", data, 8)
-    if major != VERSION_MAJOR:
+    if major not in READABLE_MAJORS:
         raise ValueError(f"{path}: unknown major version {major}")
     return header_bytes
 
@@ -172,7 +174,17 @@ def _fixed(data: bytes, dtype: np.dtype, off: int) -> dict:
     return dict(zip(dtype.names, np.frombuffer(data, dtype, 1, off)[0].item(), strict=True))  # Python ints, floats
 
 
-def _records(data: bytes, off: int) -> Iterator[tuple]:
+def _rows(data: bytes, at: int, tokens: int) -> np.ndarray:
+    """The per-row arrays at `at` (u64 pos[T], u32 session[T], u8 phase[T]) as one read-only structured array."""
+    rows = np.empty(tokens, ROW)
+    rows["pos"] = np.frombuffer(data, "<u8", tokens, at)
+    rows["session"] = np.frombuffer(data, "<u4", tokens, at + 8 * tokens)
+    rows["phase"] = np.frombuffer(data, "u1", tokens, at + 12 * tokens)
+    rows.flags.writeable = False
+    return rows
+
+
+def _records(data: bytes, off: int, major: int) -> Iterator[tuple]:
     end = len(data)
     while off + 8 <= end:
         size, record_type = struct.unpack_from("<IH", data, off)
@@ -184,13 +196,17 @@ def _records(data: bytes, off: int) -> Iterator[tuple]:
             h = _fixed(data, STEP, off)
             k = h["k"]
             n = h["tokens"] * k
-            if size < _FIXED_BYTES + 6 * n + n * (h["flags"] & 1):
+            arrays_end = _FIXED_BYTES + 6 * n + n * (h["flags"] & 1)
+            per_row = major >= 2 and h["flags"] & 4
+            rows_at = (arrays_end + 7) // 8 * 8
+            if size < arrays_end or (per_row and size < rows_at + 13 * h["tokens"]):
                 return
             arrays = off + _FIXED_BYTES
             w = np.frombuffer(data, "<f4", n, arrays).reshape(-1, k)
             e = np.frombuffer(data, "<i2", n, arrays + 4 * n).reshape(-1, k)
             on = np.frombuffer(data, "u1", n, arrays + 6 * n).reshape(-1, k) if h["flags"] & 1 else None
-            yield "step", h, e, w, on
+            rows = _rows(data, off + rows_at, h["tokens"]) if per_row else None
+            yield "step", h, e, w, on, rows
         elif record_type == TICK_TYPE:
             h = _fixed(data, TICK, off)
             promotions = off + _FIXED_BYTES + 32 * h["n_results"] + 24 * h["n_hints"]  # after Results and Hints
@@ -203,10 +219,12 @@ def _records(data: bytes, off: int) -> Iterator[tuple]:
 
 
 def read_trace(path) -> Iterator[tuple]:
-    """The records of `path` in file order: ("step", header, experts, weights, on_device) and
+    """The records of `path` in file order: ("step", header, experts, weights, on_device, rows) and
     ("tick", header, results, promotions), as docs/formats.md § Python reading example yields them.
 
     The file header is checked at the call (ValueError); the records stop at the first invalid one. Headers are
-    dicts of Python ints and floats, arrays read-only views of the file's bytes, on_device None when absent."""
+    dicts of Python ints and floats, arrays read-only views of the file's bytes, on_device None when absent,
+    rows (a read-only ROW array: pos, session, phase) None without step flag bit 2 or in a 1.x file."""
     data = Path(path).read_bytes()
-    return _records(data, _check_file_header(data, path))
+    header_bytes = _check_file_header(data, path)
+    return _records(data, header_bytes, struct.unpack_from("<H", data, 8)[0])

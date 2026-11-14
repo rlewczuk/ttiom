@@ -32,7 +32,7 @@ Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row 
 | Engram File | GGUF, `general.architecture` = `ttiom-engram` | keys `ttiom-engram.version_major` = 1, `ttiom-engram.version_minor` = 0 (u32) |
 | Usage Profile | bytes 0–7 = ASCII `TTIOM-UP` | u16 major at byte 8 = 1, u16 minor at byte 10 = 0 |
 | Manifest | `"format": "ttiom-manifest"` | `"version": [1, 0]` |
-| Routing trace | bytes 0–7 = ASCII `TTIOM-RT` | u16 major at byte 8 = 1, u16 minor at byte 10 = 0 |
+| Routing trace | bytes 0–7 = ASCII `TTIOM-RT` | u16 major at byte 8 = 2, u16 minor at byte 10 = 0 (REF traces: 1.0, § Step record) |
 
 - **Readers** reject a file whose magic or `general.architecture` differs, or whose major version they do not know. They accept any minor version of a major they know, and ignore what they do not understand: unknown GGUF keys, unknown JSON fields, unknown trace record types (skipped by their size), and header bytes beyond the fields they know (every binary header states its own length).
 - **Writers** raise the minor version for additions an older reader can safely ignore. Anything else raises the major version: a field that changes meaning, moves or disappears, a new enumeration value a reader must understand, or a different data offset D.
@@ -728,16 +728,16 @@ A routing trace records, per step and layer, what the Placement Policy observed,
 - **Valid records.** A reader stops (or rejects the file) at the first record whose `size`:
   - is below 8 or not a multiple of 8;
   - runs past the end of the file;
-  - or, for a known type, is smaller than the type's fixed part plus the arrays its counts give (40 + 6n, plus n with `on_device`, for a step record; 40 + 32 · n_results + 24 · n_hints + 12 · n_promote + 4 · (n_evict + n_prefetch + n_cancel) for a tick).
+  - or, for a known type, is smaller than the type's fixed part plus the arrays its counts give (40 + 6n, plus n with `on_device`, for a step record, and with flag bit 2 that rounded up to 8 plus 13T; 40 + 32 · n_results + 24 · n_hints + 12 · n_promote + 4 · (n_evict + n_prefetch + n_cancel) for a tick).
 - **Crash-safe.** A crash leaves a valid prefix. A truncated last record, a zero-filled tail (`size` 0) and a corrupt `size` all end the trace there. A reader never loops on `size` 0 and never reads past a record.
 - Readable with numpy (`np.frombuffer`, below) and from C++ by copying each fixed part into a packed struct.
 
 ### File header (128 B)
 
-| Offset | Type | Field | v1 value |
+| Offset | Type | Field | Value |
 |---|---|---|---|
 | 0 | u8[8] | magic | ASCII `TTIOM-RT` |
-| 8 | u16 | version major | 1 |
+| 8 | u16 | version major | engine: 2; REF: 1 |
 | 10 | u16 | version minor | 0 |
 | 12 | u32 | header_bytes: where the records start | 128 |
 | 16 | u64 | start_unix_ns: wall-clock time at open, nanoseconds since the Unix epoch, UTC; 0 = not recorded | engine: the time; REF: 0 |
@@ -751,17 +751,17 @@ A routing trace records, per step and layer, what the Placement Policy observed,
 
 ### Step record (type 1)
 
-One per `TraceRecorder::step(LayerStep, LayerTiming)`, that is one per step and layer. It mirrors POLICY's `LayerStep` and `LayerTiming` field for field; n = T · k.
+One per `TraceRecorder::step(LayerStep, LayerTiming)`, that is one per step and layer. It mirrors POLICY's `LayerStep` and `LayerTiming` field for field; n = T · k. The scalars (phase, pos, session) are row 0's; a step whose rows are not uniform (several request numbers or phases, or positions other than pos + i; `docs/architecture.md` § 8.2.6) adds the per-row arrays.
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u32 | size = 40 + 6n, plus n if `on_device` is present, rounded up to 8 |
+| 0 | u32 | size = 40 + 6n, plus n if `on_device` is present, rounded up to 8; with flag bit 2, plus 13T, rounded up to 8 |
 | 4 | u16 | type = 1 |
 | 6 | u8 | phase: 0 prefill, 1 decode, 2 score (POLICY's `Phase`; `plan.md` decision 5) |
-| 7 | u8 | flags: bit 0 = `on_device` present, bit 1 = timings present |
+| 7 | u8 | flags: bit 0 = `on_device` present, bit 1 = timings present, bit 2 = per-row arrays present (2.0) |
 | 8 | u64 | pos: position of the step's first token |
 | 16 | u32 | session: the engine's request sequence number; REF traces: the document index |
-| 20 | u32 | tokens T: 1 per decode step, ≤ 16 per score window, the chunk length in prefill |
+| 20 | u32 | tokens T: 1 per decode step, ≤ 16 per score window, the chunk length in prefill; up to 32 in a step of several Sessions |
 | 24 | u16 | layer, 0–39 |
 | 26 | u16 | k: picks per token, 6 |
 | 28 | f32 | cpu_ms |
@@ -771,6 +771,12 @@ One per `TraceRecorder::step(LayerStep, LayerTiming)`, that is one per step and 
 | 40 + 4n | i16[T][k] | experts: the picks, tokens in order, each in router order |
 | 40 + 6n | u8[T][k] | on_device: 1 = ran from the Expert Cache, 0 = ran on the CPU; only if flag bit 0 |
 | … | | zero padding to a multiple of 8 |
+| A = that offset | u64[T] | pos: each row's position in its request; only if flag bit 2 |
+| A + 8T | u32[T] | session: each row's request sequence number; only if flag bit 2 |
+| A + 12T | u8[T] | phase: each row's phase; only if flag bit 2 |
+| … | | zero padding to a multiple of 8 |
+
+Without flag bit 2, every row has the scalar session and phase and sits at pos + i (every 1.x record, every REF record, and every one-session engine record).
 
 Together these are the fields of `spec.md` § Memory and placement: session, phase, token position or chunk start and length, layer, picked experts per row, gate weights, residency per pick, and the CPU, device and whole-layer timings.
 
@@ -778,7 +784,9 @@ Together these are the fields of `spec.md` § Memory and placement: session, pha
 - with bit 0 clear, the `on_device` array is absent and the record is n bytes shorter;
 - with bit 1 clear, the three timing fields hold a quiet NaN (`0x7FC00000`), and readers ignore them.
 
-Flag bits 2–7 are 0 in v1. A minor version may use them for data appended after the arrays, which older readers skip through `size`.
+Flag bits 3–7 are 0. A minor version may use them for data appended after the arrays, which older readers skip through `size`.
+
+**Decision:** the per-row arrays raise the major version to 2. *Why:* a 1.x reader would read every row of a mixed record as row 0's session and phase, so the scalars would change meaning for it (§ Magic and version), and a replay needs the per-row phases (StrataPolicy treats a prefill run apart from decode rows). Readers of 2.0 read 1.x files as 2.0 without flag bit 2. REF's `TraceWriter` keeps writing 1.0, so REF reruns stay byte-identical to the Calibration Set's files. *Rejected:* a minor version with bit 2 data appended, which a 1.x reader would misread silently.
 
 **Decision:** "empty" means absent, signalled per record. *Why:*
 - A sentinel byte per pick would add 240 B per token to REF traces, about 430 MB per Calibration Set of bytes that carry nothing, and invites being read as data.
@@ -789,7 +797,7 @@ Flag bits 2–7 are 0 in v1. A minor version may use them for data appended afte
 
 ### Tick record (type 2)
 
-One per `TraceRecorder::tick(Tick, Decisions)`. It mirrors POLICY's `Tick` (phase, tokens, results, hints) and `Decisions` (promote, evict, prefetch, cancel), and adds the tick's time and session.
+One per `TraceRecorder::tick(Tick, Decisions, session)`. It mirrors POLICY's `Tick` (phase, tokens, results, hints) and `Decisions` (promote, evict, prefetch, cancel), and adds the tick's time and session.
 
 | Offset | Type | Field |
 |---|---|---|
@@ -798,7 +806,7 @@ One per `TraceRecorder::tick(Tick, Decisions)`. It mirrors POLICY's `Tick` (phas
 | 6 | u8 | phase (`Tick.phase`) |
 | 7 | u8 | reserved, 0 |
 | 8 | u64 | t_ns: nanoseconds from opening the trace to the tick (steady clock) |
-| 16 | u32 | session: the session of the step this tick follows |
+| 16 | u32 | session: the request number the tick belongs to: a decode or score step's tick, its first decode or score row's; a prompt's tick (`end_prompt`), that prompt's |
 | 20 | u32 | tokens (`Tick.tokens`) |
 | 24 | u16 | n_results |
 | 26 | u16 | n_promote |
@@ -823,7 +831,7 @@ One per `TraceRecorder::tick(Tick, Decisions)`. It mirrors POLICY's `Tick` (phas
 | Eviction, Prefetch | 0: u16 layer, 2: i16 expert |
 
 - The Results are the outcomes of finished Promotions with their transfer costs: bytes moved, and time queued, reading and uploading. They are recorded at the tick that received them.
-- Records keep POLICY's call order: the step records of a step's 40 layers, then the tick that follows the step. A tick follows every decode step and score window, and one tick follows a whole prompt, never one between prefill chunks (POLICY § Policy contract).
+- Records keep POLICY's call order: the step records of a step's 40 layers, then the tick that follows the step. A tick follows every step with at least one decode or score row, and one tick follows each whole prompt, never one between prefill chunks (POLICY § Policy contract, `docs/architecture.md` § 8.2.6).
 - That order is the replay contract of `research/expert-placement-policies.md` § 5: causal events in engine order, the residency each pick actually had, and each Promotion's measured cost and the tick at which it landed. PLACEMENT can replay other policies without a format change.
 
 **Decision:** one record per (step, layer), mirroring `LayerStep` and `LayerTiming`. *Why:* `TraceRecorder::step` writes what it is given and keeps no state, a reader sees exactly what `observe()` saw, and the size stays under 4 KiB per decoded token. *Rejected:* a per-step record holding session, phase and position for its 40 layer records. It saves 640 B per decoded token but makes records depend on each other; it is the fallback if the budget is ever exceeded.
@@ -844,15 +852,16 @@ With StrataPolicy and its default constants:
 - StrataPolicy has at most `placement.strata.max_inflight` = 32 Promotions in flight, so a tick carries at most 32 Results and 32 Promotions: 40 + 32 · 32 + 32 · 12 = 1,448. Such ticks are rare: a speed run's 256 decode tokens decide about 2.7 swaps each, and its trace is ≈ 14.7 MB with the 8,192-token prompt. It emits no Evictions, prefetches, cancellations or hints.
 - A token without swaps costs 3,560 B; one with one Result and one Promotion costs 3,608 B.
 - Score windows (T = 16): 712 B per step record, at most 1,805 B per token.
+- A 32-row step of 32 decode rows (32 Sessions, flag bit 2): 1,384 + 416 = 1,800 B per step record, 72,000 B per step, ≈ 2,250 B per token plus the tick.
 - REF traces: 40 + 36 · T bytes per layer record, about 1,440 B per token, so about 2.6 GB for a 1.8 M-token Calibration Set.
 - One exception: the ticks right after startup carry the Results of the initial background load, one per loaded expert, 32 B each.
 
 ### Python reading example
 
-`read_trace(path)` yields `("step", header, experts, weights, on_device)` and `("tick", header, results, promotions)` in file order, and stops at the first record that is not valid (§ Routing trace).
+`read_trace(path)` yields `("step", header, experts, weights, on_device, rows)` and `("tick", header, results, promotions)` in file order, and stops at the first record that is not valid (§ Routing trace).
 
 - `header` is the record's fixed part as a dict of Python ints and floats. Offsets and sizes computed from its counts therefore never overflow. Under NumPy 2, a NumPy `uint16` count combined with a Python int stays a `uint16`, which wraps or raises `OverflowError` past 65,535.
-- `on_device` is `None` when absent.
+- `on_device` is `None` when absent; `rows` is `None` without flag bit 2, else a structured array of (pos, session, phase), one entry per row.
 - A tick's Hints sit between its Results and its Promotions; its Evictions, prefetches and cancellations follow the Promotions, as tabled above.
 
 ```python
@@ -865,21 +874,29 @@ TICK = dt("size type phase _r t_ns session tokens n_results n_promote n_evict n_
           "<u4  <u2  u1    u1 <u8  <u4     <u4    <u2       <u2       <u2     <u2        <u2      <u2")
 RESULT = dt("bytes id queue_ms read_ms upload_ms status", "<u8 <u4 <f4 <f4 <f4 u1", itemsize=32)
 PROMOTION = dt("id layer expert replaces", "<u4 <u2 <i2 <i2", itemsize=12)
+ROW = dt("pos session phase", "<u8 <u4 u1")
 fixed = lambda b, t, o: dict(zip(t.names, np.frombuffer(b, t, 1, o)[0].item()))  # Python ints and floats
 def read_trace(path):
     b = open(path, "rb").read()
-    assert b[:8] == b"TTIOM-RT" and u(b, 8, 2) == 1, "not a v1 routing trace"
+    assert b[:8] == b"TTIOM-RT" and (major := u(b, 8, 2)) in (1, 2), "not a 1.x or 2.x routing trace"
     off = u(b, 12, 4)
     while off + 8 <= len(b) and 8 <= (size := u(b, off, 4)) <= len(b) - off and size % 8 == 0:
         if u(b, off + 4, 2) in (1, 2) and size < 40: break  # fixed part past the record: corrupt
         if u(b, off + 4, 2) == 1:
             h = fixed(b, STEP, off)
             n, k = h["tokens"] * h["k"], h["k"]
-            if size < 40 + 6 * n + n * (h["flags"] & 1): break  # arrays past the record: corrupt
+            end, t = 40 + 6 * n + n * (h["flags"] & 1), h["tokens"]
+            a, per_row = (end + 7) // 8 * 8, major >= 2 and h["flags"] & 4  # A: the per-row arrays
+            if size < end or (per_row and size < a + 13 * t): break  # arrays past the record: corrupt
             w = np.frombuffer(b, "<f4", n, off + 40).reshape(-1, k)
             e = np.frombuffer(b, "<i2", n, off + 40 + 4 * n).reshape(-1, k)
             on = np.frombuffer(b, "u1", n, off + 40 + 6 * n).reshape(-1, k) if h["flags"] & 1 else None
-            yield "step", h, e, w, on
+            rows = None
+            if per_row:
+                rows = np.empty(t, ROW)
+                for name, f, at in (("pos", "<u8", 0), ("session", "<u4", 8 * t), ("phase", "u1", 12 * t)):
+                    rows[name] = np.frombuffer(b, f, t, off + a + at)
+            yield "step", h, e, w, on, rows
         elif u(b, off + 4, 2) == 2:
             h = fixed(b, TICK, off)
             pro = off + 40 + 32 * h["n_results"] + 24 * h["n_hints"]  # Promotions follow Results and Hints

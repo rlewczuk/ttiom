@@ -35,6 +35,7 @@ private:
         bool load;  // an initial load, not a swap
     };
     void apply(const Result&);
+    void observe_rows(std::uint16_t layer, Phase, std::span<const Expert>, std::span<const std::uint8_t> on_device);
 
     StrataConfig config_;
     bool started_ = false;

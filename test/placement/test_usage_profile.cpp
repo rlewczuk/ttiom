@@ -282,4 +282,42 @@ TEST_SUITE("usage_profile") {
         CHECK(u.layers() == 40);
         CHECK(shipped_only_equal_to_shipped(u));
     }
+
+    TEST_CASE("a 32-row step of 3 sessions adds 192 picks, and 32 learned tokens at layer 0 only") {
+        const fs::path dir = case_dir("sessions");
+        write_file(dir / "s", shipped_file().bytes());
+        UsageProfile u = UsageProfile::load({.shipped = dir / "s", .learned = dir / "l"});  // no learned counts
+        std::vector<Expert> experts;
+        for (std::size_t r = 0; r < 32; ++r) {
+            for (std::size_t j = 0; j < 6; ++j) {
+                experts.push_back(static_cast<Expert>((r * 6 + j) % 384));  // 192 distinct experts
+            }
+        }
+        const std::vector<float> weights(experts.size(), 0.5f);
+        const std::vector<std::uint8_t> on_device(experts.size(), 0);
+        std::vector<std::uint32_t> sessions(32);
+        std::vector<std::uint64_t> positions(32);
+        std::vector<Phase> phases(32);
+        for (std::size_t r = 0; r < 32; ++r) {
+            sessions[r] = r < 16 ? 1 : (r < 30 ? 2 : 3);
+            phases[r] = r < 16 ? Phase::score : (r < 30 ? Phase::prefill : Phase::decode);
+            positions[r] = r < 16 ? 100 + r : (r < 30 ? r - 16 : 7);
+        }
+        for (std::uint16_t layer = 0; layer < 40; ++layer) {
+            LayerStep s{1, Phase::score, 100, 32, layer, experts, weights, on_device};
+            s.sessions = sessions;
+            s.positions = positions;
+            s.phases = phases;
+            u.count(s);
+        }
+        for (std::uint16_t l = 0; l < 40; ++l) {
+            std::uint64_t added = 0;
+            for (std::uint16_t e = 0; e < 384; ++e) {
+                added += u.counts(l)[e] - (1000u * l + e);
+            }
+            CHECK(added == 192);
+        }
+        REQUIRE(u.save());
+        CHECK(u64_at(read_file(dir / "l"), 32) == 32);  // learned tokens: layer 0's rows, not 40 x 32
+    }
 }

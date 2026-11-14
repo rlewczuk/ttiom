@@ -55,18 +55,25 @@ struct StepInput {
     std::vector<float> weights;
     std::vector<std::uint8_t> on_device;
     LayerTiming timing;
-    LayerStep view() const { return {session, phase, pos, tokens, layer, experts, weights, on_device}; }
+    std::vector<std::uint32_t> sessions{};  // per row, all three or none
+    std::vector<std::uint64_t> positions{};
+    std::vector<Phase> phases{};
+    LayerStep view() const {
+        return {session, phase, pos, tokens, layer, experts, weights, on_device, sessions, positions, phases};
+    }
 };
 
 // The step record of docs/formats.md § Step record (type 1), field by field.
 void expected_step(std::vector<std::uint8_t>& b, const StepInput& s) {
     const std::size_t start = b.size();
     const std::size_t n = s.experts.size();
-    const std::size_t size = (40 + 6 * n + s.on_device.size() + 7) / 8 * 8;
+    const bool rows = !s.sessions.empty();
+    const std::size_t arrays = (40 + 6 * n + s.on_device.size() + 7) / 8 * 8;
+    const std::size_t size = rows ? (arrays + 13 * std::size_t{s.tokens} + 7) / 8 * 8 : arrays;
     put<std::uint32_t>(b, static_cast<std::uint32_t>(size));
     put<std::uint16_t>(b, 1);
     put<std::uint8_t>(b, static_cast<std::uint8_t>(s.phase));
-    put<std::uint8_t>(b, s.on_device.empty() ? 2 : 3);
+    put<std::uint8_t>(b, static_cast<std::uint8_t>((s.on_device.empty() ? 2 : 3) | (rows ? 4 : 0)));
     put<std::uint64_t>(b, s.pos);
     put<std::uint32_t>(b, s.session);
     put<std::uint32_t>(b, s.tokens);
@@ -85,6 +92,18 @@ void expected_step(std::vector<std::uint8_t>& b, const StepInput& s) {
         put<std::uint8_t>(b, d);
     }
     pad8(b, start);
+    if (rows) {  // flag bit 2: u64 pos[T], u32 session[T], u8 phase[T], then padding to 8
+        for (std::uint64_t p : s.positions) {
+            put<std::uint64_t>(b, p);
+        }
+        for (std::uint32_t x : s.sessions) {
+            put<std::uint32_t>(b, x);
+        }
+        for (Phase p : s.phases) {
+            put<std::uint8_t>(b, static_cast<std::uint8_t>(p));
+        }
+        pad8(b, start);
+    }
     REQUIRE(b.size() - start == size);
 }
 
@@ -187,10 +206,10 @@ void expected_tick(std::vector<std::uint8_t>& b, const TickInput& t, std::uint64
 }
 
 // The file header of docs/formats.md § File header (128 B).
-std::vector<std::uint8_t> expected_header(std::uint64_t unix_ns, const std::string& writer) {
+std::vector<std::uint8_t> expected_header(std::uint64_t unix_ns, const std::string& writer, std::uint16_t major) {
     std::vector<std::uint8_t> b;
     put_text(b, "TTIOM-RT", 8);
-    put<std::uint16_t>(b, 1);
+    put<std::uint16_t>(b, major);
     put<std::uint16_t>(b, 0);
     put<std::uint32_t>(b, 128);
     put<std::uint64_t>(b, unix_ns);
@@ -203,9 +222,11 @@ std::vector<std::uint8_t> expected_header(std::uint64_t unix_ns, const std::stri
     return b;
 }
 
-std::vector<std::uint8_t> hand_built_trace() {
-    std::vector<std::uint8_t> b =
-        expected_header(1'700'000'000'123'456'789, "ttiom " TTIOM_PROJECT_VERSION " placement.policy=strata");
+constexpr const char* kWriter = "ttiom " TTIOM_PROJECT_VERSION " placement.policy=strata";
+
+// A 1.0 file; with major 2 the same records are what the 2.0 recorder writes.
+std::vector<std::uint8_t> hand_built_trace(std::uint16_t major = 1) {
+    std::vector<std::uint8_t> b = expected_header(1'700'000'000'123'456'789, kWriter, major);
     for (const StepInput& s : three_steps_two_layers()) {
         expected_step(b, s);
     }
@@ -220,7 +241,26 @@ void record_hand_built(const fs::path& path) {
         rec->step(s.view(), s.timing);
     }
     const TickInput t;
-    rec->tick(t.view(), t.decisions);
+    rec->tick(t.view(), t.decisions, 8);
+}
+
+// A 32-row mixed step (docs/architecture.md § 8.2.4): 16 score rows of request 4, 14 prefill rows of request 5,
+// 2 decode rows of requests 6 and 7.
+StepInput mixed_step(bool with_on_device) {
+    StepInput s{4, Phase::score, 300, 32, 17, {}, {}, {}, {0.5f, 1.5f, 2.5f}};
+    for (std::uint32_t r = 0; r < 32; ++r) {
+        s.sessions.push_back(r < 16 ? 4 : (r < 30 ? 5 : 6 + (r - 30)));
+        s.positions.push_back(r < 16 ? 300 + r : (r < 30 ? r - 16 : 1000 + 1000 * r));
+        s.phases.push_back(r < 16 ? Phase::score : (r < 30 ? Phase::prefill : Phase::decode));
+        for (std::uint32_t j = 0; j < 6; ++j) {
+            s.experts.push_back(static_cast<Expert>((r * 13 + j * 7) % 384));
+            s.weights.push_back(static_cast<float>(r) + static_cast<float>(j) / 8.0f);
+            if (with_on_device) {
+                s.on_device.push_back(static_cast<std::uint8_t>((r + j) % 2));
+            }
+        }
+    }
+    return s;
 }
 
 // The next record, which must exist.
@@ -231,6 +271,13 @@ TraceRecord next_record(TraceReader& r) {
     }
     return std::move(*rec);
 }
+
+std::uint32_t get_u32(const std::vector<std::uint8_t>& b, std::size_t at) {
+    std::uint32_t v = 0;
+    std::memcpy(&v, b.data() + at, 4);
+    return v;
+}
+void set_u32(std::vector<std::uint8_t>& b, std::size_t at, std::uint32_t v) { std::memcpy(b.data() + at, &v, 4); }
 
 std::uint32_t bits(float f) { return std::bit_cast<std::uint32_t>(f); }
 
@@ -274,7 +321,7 @@ TEST_SUITE("trace") {
         const fs::path path = trace_path("hand");
         record_hand_built(path);
         const auto got = read_file(path);
-        const auto want = hand_built_trace();
+        const auto want = hand_built_trace(2);
         REQUIRE(got.size() == want.size());
         for (std::size_t i = 0; i < want.size(); ++i) {
             CAPTURE(i);
@@ -348,7 +395,7 @@ TEST_SUITE("trace") {
                 if (i % 5 == 0) {
                     d.promote.push_back({i, static_cast<std::uint16_t>(i % 40), static_cast<Expert>(i % 384), -1});
                 }
-                rec->tick({Phase::decode, 1, results, {}}, d);
+                rec->tick({Phase::decode, 1, results, {}}, d, i / 100 + 1000);
             }
         }
         TraceReader r(path);
@@ -374,7 +421,7 @@ TEST_SUITE("trace") {
             const TraceRecord rec = next_record(r);
             const auto* tick = std::get_if<TickRecord>(&rec);
             REQUIRE(tick);
-            REQUIRE(tick->session == i / 100);
+            REQUIRE(tick->session == i / 100 + 1000);
             REQUIRE(tick->t_ns == 1000ull * (i + 1));
             REQUIRE(tick->results.size() == i % 4);
             for (std::uint32_t j = 0; j < i % 4; ++j) {
@@ -445,7 +492,7 @@ TEST_SUITE("trace") {
         CHECK(records_of(short_arrays, "short-arrays") == 0);
     }
 
-    TEST_CASE("a file that is not a v1 routing trace is rejected, naming the path") {
+    TEST_CASE("a file that is not a 1.x or 2.x routing trace is rejected, naming the path") {
         auto b = hand_built_trace();
         b[0] = 'X';
         write_file(trace_path("magic"), b);
@@ -454,9 +501,12 @@ TEST_SUITE("trace") {
             doctest::Contains(trace_path("magic").string().c_str()),
             std::runtime_error);
         b = hand_built_trace();
-        b[8] = 2;
+        b[8] = 3;
         write_file(trace_path("major"), b);
-        CHECK_THROWS_AS(TraceReader(trace_path("major")), std::runtime_error);
+        CHECK_THROWS_WITH_AS(
+            TraceReader(trace_path("major")),
+            doctest::Contains(trace_path("major").string().c_str()),
+            std::runtime_error);
         CHECK_THROWS_AS(TraceReader(trace_path("absent")), std::runtime_error);
     }
 
@@ -480,5 +530,114 @@ TEST_SUITE("trace") {
         StepInput s = three_steps_two_layers()[0];
         s.tokens = 2;
         CHECK_THROWS_AS(rec->step(s.view(), s.timing), std::invalid_argument);
+        StepInput m = mixed_step(true);
+        m.phases.pop_back();
+        CHECK_THROWS_AS(rec->step(m.view(), m.timing), std::invalid_argument);
+    }
+
+    TEST_CASE("the recorder writes the bytes of 32-row records with per-row arrays and a tick's given session") {
+        const fs::path path = trace_path("rows");
+        const StepInput with = mixed_step(true), without = mixed_step(false);
+        const TickInput t;
+        {
+            auto rec = open_trace(trace_config(path), fixed_clock());
+            REQUIRE(rec);
+            rec->step(with.view(), with.timing);
+            rec->step(without.view(), without.timing);
+            rec->tick(t.view(), t.decisions, 6);  // not the last step's session 4
+        }
+        std::vector<std::uint8_t> want = expected_header(1'700'000'000'123'456'789, kWriter, 2);
+        expected_step(want, with);
+        expected_step(want, without);
+        expected_tick(want, t, 1000, 6);
+        // § Size per decoded token: a 32-row record with on_device is 1,800 B; without it 1,608 B.
+        REQUIRE(want.size() == 128 + 1800 + 1608 + 160);
+        const auto got = read_file(path);
+        REQUIRE(got.size() == want.size());
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CAPTURE(i);
+            REQUIRE(got[i] == want[i]);
+        }
+    }
+
+    TEST_CASE("the reader returns the per-row arrays of a 2.0 record") {
+        const fs::path path = trace_path("rows-read");
+        std::vector<std::uint8_t> b = expected_header(0, kWriter, 2);
+        const StepInput with = mixed_step(true), without = mixed_step(false);
+        expected_step(b, with);
+        expected_step(b, without);
+        write_file(path, b);
+        TraceReader r(path);
+        CHECK(r.header().major == 2);
+        for (const StepInput* s : {&with, &without}) {
+            const TraceRecord rec = next_record(r);
+            const auto* step = std::get_if<StepRecord>(&rec);
+            REQUIRE(step);
+            CHECK(step->flags == (s->on_device.empty() ? 6 : 7));
+            CHECK(step->experts == s->experts);
+            CHECK(step->on_device == s->on_device);
+            CHECK(step->sessions == s->sessions);
+            CHECK(step->positions == s->positions);
+            CHECK(step->phases == s->phases);
+            const LayerStep v = step->view();
+            CHECK(v.sessions.size() == 32);
+            CHECK(v.phases[31] == Phase::decode);
+        }
+        CHECK_FALSE(r.next());
+        CHECK_FALSE(r.truncated());
+    }
+
+    TEST_CASE("a record too short for its per-row arrays ends the trace") {
+        // T = 5: the per-row arrays take 65 B, so 8 B less than the record's size leaves them one byte short.
+        StepInput s = mixed_step(true);
+        s.tokens = 5;
+        s.experts.resize(30);
+        s.weights.resize(30);
+        s.on_device.resize(30);
+        s.sessions.resize(5);
+        s.positions.resize(5);
+        s.phases.resize(5);
+        std::vector<std::uint8_t> b = expected_header(0, kWriter, 2);
+        expected_step(b, s);
+        write_file(trace_path("rows-whole"), b);
+        {
+            TraceReader r(trace_path("rows-whole"));
+            CHECK(r.next());
+            CHECK_FALSE(r.next());
+            CHECK_FALSE(r.truncated());
+        }
+        const std::uint32_t size = get_u32(b, 128);
+        REQUIRE(size == (40 + 7 * 30 + 7) / 8 * 8 + 72);
+        set_u32(b, 128, size - 8);
+        b.resize(b.size() - 8);
+        write_file(trace_path("rows-short"), b);
+        TraceReader r(trace_path("rows-short"));
+        CHECK_FALSE(r.next());
+        CHECK(r.truncated());
+    }
+
+    TEST_CASE("a 1.0 file and a 1.1 file with a longer header read as before") {
+        const auto count = [](const std::vector<std::uint8_t>& bytes, const std::string& name) {
+            write_file(trace_path(name), bytes);
+            TraceReader r(trace_path(name));
+            int steps = 0;
+            while (auto rec = r.next()) {
+                if (const auto* step = std::get_if<StepRecord>(&*rec)) {
+                    CHECK(step->sessions.empty());
+                    CHECK(step->positions.empty());
+                    CHECK(step->phases.empty());
+                    ++steps;
+                }
+            }
+            CHECK_FALSE(r.truncated());
+            return steps;
+        };
+        const auto v10 = hand_built_trace();
+        CHECK(count(v10, "v10") == 6);
+        auto v11 = v10;
+        v11[10] = 1;    // minor 1
+        v11[12] = 136;  // header_bytes: 8 more bytes a 1.0 reader does not know
+        v11.insert(v11.begin() + 128, 8, 0xcd);
+        CHECK(count(v11, "v11") == 6);
     }
 }

@@ -24,6 +24,8 @@ class UsageProfile;
 using Expert = std::int16_t;                                 // 0..n_exp-1; -1 = none
 enum class Phase : std::uint8_t { prefill, decode, score };  // StrataPolicy treats score as decode
 
+// The scalars are row 0's. The per-row spans are set together (T entries each) or all empty; empty means every
+// row has `session` and `phase` and sits at pos + i (a uniform step, docs/architecture.md § 8.2.6).
 struct LayerStep {          // MOE -> observe(): one per step and layer, after routing
     std::uint32_t session;  // request sequence number
     Phase phase;
@@ -33,6 +35,9 @@ struct LayerStep {          // MOE -> observe(): one per step and layer, after r
     std::span<const Expert> experts;          // T x k picks, in router order
     std::span<const float> weights;           // T x k gate weights as applied
     std::span<const std::uint8_t> on_device;  // T x k: 1 = ran from the Expert Cache, 0 = ran on the CPU
+    std::span<const std::uint32_t> sessions;  // per row: request sequence numbers
+    std::span<const std::uint64_t> positions;
+    std::span<const Phase> phases;
 };
 
 struct LayerTiming {  // MOE's measured layer times, recorded by TraceRecorder

@@ -248,7 +248,7 @@ int32_t MoeStack::prefill(std::span<const int32_t> tokens, std::vector<float>* l
             last_logits->assign(l.begin(), l.end());
         }
     }
-    moe().end_prompt();
+    moe().end_prompt(0);
     return stack_->sample(ttiom::dense::Sampling{.temperature = 0});
 }
 

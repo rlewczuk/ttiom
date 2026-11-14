@@ -27,7 +27,12 @@ std::invalid_argument error(int layer, const std::string& what) {
 
 }  // namespace
 
-LayerTable LayerTable::build(const ModelArgs& args, std::int64_t context_length, int chunk_tokens) {
+LayerTable LayerTable::build(const ModelArgs& args, std::int64_t context_length, int chunk_tokens, int sessions) {
+    if (sessions < 1 || sessions > kMaxSessions) {
+        throw std::invalid_argument(
+            "layer table: sessions " + std::to_string(sessions) + " is outside [1, " + std::to_string(kMaxSessions) +
+            "]");
+    }
     if (context_length < 1 || chunk_tokens < 1) {
         throw std::invalid_argument("layer table: context_length and chunk_tokens must be positive");
     }
@@ -40,6 +45,9 @@ LayerTable LayerTable::build(const ModelArgs& args, std::int64_t context_length,
     t.context_length_ = context_length;
     // A step writes all its rows into the ring before attention: S >= rows + kWindow - 1.
     t.ring_slots_ = kWindow + std::max(32, chunk_tokens);
+    t.sessions_ = sessions;
+    // A layer's block: N Session rings, then the chunk ring at N > 1; v1's one ring at N = 1.
+    const std::int64_t block = sessions == 1 ? t.ring_slots_ : std::int64_t{sessions} * kSessionRing + t.ring_slots_;
 
     const auto& ratios = args.compress_ratios;
     if (std::find(ratios.begin(), ratios.end(), 0) != ratios.end()) {
@@ -97,20 +105,41 @@ LayerTable LayerTable::build(const ModelArgs& args, std::int64_t context_length,
             info.kv_group = static_cast<int>(it - t.groups_.begin());
         }
         KvGroup& group = t.groups_[info.kv_group];
-        info.ring_base = static_cast<std::int64_t>(group.layers.size()) * t.ring_slots_;
+        info.ring_base = static_cast<std::int64_t>(group.layers.size()) * block;
         group.layers.push_back(layer);
         t.layers_.push_back(info);
     }
 
     for (KvGroup& g : t.groups_) {
-        const std::int64_t rings = static_cast<std::int64_t>(g.layers.size()) * t.ring_slots_;
+        const std::int64_t rings = static_cast<std::int64_t>(g.layers.size()) * block;
         if (g.ratio > 0) {
+            g.stride = (context_length + g.ratio - 1) / g.ratio;
+            if (sessions > 1) {
+                g.stride = (g.stride + kStrideRows - 1) / kStrideRows * kStrideRows;
+            }
             g.compressed_base = rings;
-            g.compressed_rows = (context_length + g.ratio - 1) / g.ratio;
+            g.compressed_rows = sessions * g.stride;
         }
         g.rows = rings + g.compressed_rows;
     }
     return t;
+}
+
+std::int64_t LayerTable::session_ring_offset(int s) const {
+    if (s < 0 || s >= sessions_) {
+        throw std::invalid_argument(
+            "layer table: session " + std::to_string(s) + " is outside [0, " + std::to_string(sessions_) + ")");
+    }
+    return sessions_ == 1 ? 0 : std::int64_t{s} * kSessionRing;
+}
+
+std::int64_t LayerTable::index_key_rows(int source) const {
+    for (const KvGroup& g : groups_) {
+        if (g.source >= 0 && g.source == source) {
+            return g.compressed_rows;
+        }
+    }
+    throw std::invalid_argument("layer table: layer " + std::to_string(source) + " is not a KV source");
 }
 
 }  // namespace ttiom::dense

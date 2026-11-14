@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <string_view>
 #include <vector>
 
@@ -102,9 +103,15 @@ HostStepTables compute_step_tables(const LayerTable&, std::int64_t start_pos, in
 // A step's shape R: 32 when rows <= 32, else chunk_tokens (docs/architecture.md § 3.1).
 inline int step_shape(std::int64_t rows, int chunk_tokens) { return rows <= 32 ? 32 : chunk_tokens; }
 
-// Returns step_shape(rows, config.chunk_tokens).
-// Throws std::invalid_argument for a step DENSE does not run (TABLES spec § Step checks).
-int check_step(const Step&, std::int64_t position, const Config&, int vocab_size);
+// Returns step_shape(rows, config.chunk_tokens). positions[s] is Session s's next position; its size must be
+// config.sessions. Throws std::invalid_argument for a step DENSE does not run: v1's checks with empty per-row
+// fields (at Session 0's position), else the per-row rules of docs/architecture.md § 8.2.4.
+int check_step(const Step&, std::span<const std::int64_t> positions, const Config&, int vocab_size);
+
+// One Session at `position`.
+inline int check_step(const Step& step, std::int64_t position, const Config& config, int vocab_size) {
+    return check_step(step, std::span<const std::int64_t>(&position, 1), config, vocab_size);
+}
 
 // One shape's step tables on the device: u32 ROW_MAJOR, DRAM interleaved, allocated zero-filled, shaped as
 // TABLES spec § Step tables; window_slots holds kWindow entries per row.

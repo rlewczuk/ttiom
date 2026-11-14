@@ -211,6 +211,99 @@ TEST_CASE("LayerTable at 131,072 positions and chunk 2,048 follows docs/architec
     }
 }
 
+// Session layout (docs/architecture.md § 8.2.2). groups(): [0] {0, 1}, [1] {2..7}, [2] {8..13}, [3] {14..19},
+// [4] {20..39}.
+TEST_CASE("LayerTable Session layout at one Session is v1's") {
+    for (const LayerTable& table :
+         {LayerTable::build(model_args(), 131'072, 2'048), LayerTable::build(model_args(), 131'072, 2'048, 1)}) {
+        CHECK(table.sessions() == 1);
+        CHECK(table.ring_slots() == 2'176);
+        CHECK(table.session_ring_slots() == 2'176);
+        CHECK(table.session_ring_offset(0) == 0);
+        CHECK(table.chunk_ring_offset() == 0);
+        REQUIRE(table.groups().size() == 5);
+        const std::vector<std::int64_t> stride{0, 65'536, 65'536, 65'536, 131'072};
+        const std::vector<std::int64_t> base{-1, 13'056, 13'056, 13'056, 43'520};
+        const std::vector<std::int64_t> rows{4'352, 78'592, 78'592, 78'592, 174'592};
+        for (std::size_t g = 0; g < 5; ++g) {
+            CAPTURE(g);
+            const KvGroup& got = table.groups()[g];
+            CHECK(got.stride == stride[g]);
+            CHECK(got.compressed_rows == stride[g]);
+            CHECK(got.compressed_base == base[g]);
+            CHECK(got.rows == rows[g]);
+        }
+        CHECK(table[21].ring_base == 2'176);
+        CHECK(table.index_key_rows(20) == 131'072);
+        CHECK(table.tile_copy_rows(20) == 131'104);
+        CHECK(table.index_key_rows(2) == 65'536);
+        CHECK(table.tile_copy_rows(2) == 65'568);
+        CHECK(table.state_slots() == 2);
+    }
+}
+
+TEST_CASE("LayerTable Session layout at 4 Sessions of 4,096 positions") {
+    const LayerTable table = LayerTable::build(model_args(), 4'096, 2'048, 4);
+    CHECK(table.sessions() == 4);
+    REQUIRE(table.groups().size() == 5);
+    CHECK(table.groups()[0].rows == 5'632);
+    CHECK(table.groups()[0].stride == 0);
+    CHECK(table.groups()[0].compressed_base == -1);
+    for (std::size_t g = 1; g <= 3; ++g) {
+        CAPTURE(g);
+        const KvGroup& got = table.groups()[g];
+        CHECK(got.compressed_base == 16'896);
+        CHECK(got.stride == 2'048);
+        CHECK(got.compressed_rows == 8'192);
+        CHECK(got.rows == 25'088);
+    }
+    const KvGroup& g20 = table.groups()[4];
+    CHECK(g20.compressed_base == 56'320);
+    CHECK(g20.stride == 4'096);
+    CHECK(g20.compressed_rows == 16'384);
+    CHECK(g20.rows == 72'704);
+    CHECK(table[21].ring_base == 2'816);
+    CHECK(table.session_ring_offset(3) == 480);
+    CHECK(table.chunk_ring_offset() == 640);
+    CHECK(table.session_ring_slots() == 160);
+    CHECK(table.ring_slots() == 2'176);
+    CHECK(table.tile_copy_rows(20) == 16'416);
+    CHECK(table.tile_copy_rows(2) == 8'224);
+    CHECK(table.state_slots() == 8);
+}
+
+TEST_CASE("LayerTable Session layout at 32 Sessions of 65,536 positions holds § 8.2.2's largest tensor") {
+    const LayerTable table = LayerTable::build(model_args(), 65'536, 2'048, 32);
+    REQUIRE(table.groups().size() == 5);
+    CHECK(table.groups()[4].rows == 2'243'072);
+    CHECK(table.groups()[1].rows == 1'092'352);
+    CHECK(table.tile_copy_rows(20) == 2'097'184);
+}
+
+TEST_CASE("LayerTable Session stride rounds up to 64 rows at several Sessions only") {
+    const LayerTable two = LayerTable::build(model_args(), 1'000, 2'048, 2);
+    CHECK(two.groups()[1].stride == 512);
+    CHECK(two.groups()[4].stride == 1'024);
+    const LayerTable one = LayerTable::build(model_args(), 1'000, 2'048, 1);
+    CHECK(one.groups()[1].stride == 500);
+    CHECK(one.groups()[4].stride == 1'000);
+}
+
+TEST_CASE("LayerTable Session layout rejects bad Session counts, Session indices and non-sources") {
+    CHECK_THROWS_AS(LayerTable::build(model_args(), 4'096, 2'048, 0), std::invalid_argument);
+    CHECK_THROWS_AS(LayerTable::build(model_args(), 4'096, 2'048, 33), std::invalid_argument);
+    const LayerTable four = LayerTable::build(model_args(), 4'096, 2'048, 4);
+    CHECK_THROWS_AS(static_cast<void>(four.session_ring_offset(4)), std::invalid_argument);
+    CHECK_THROWS_AS(static_cast<void>(four.session_ring_offset(-1)), std::invalid_argument);
+    const LayerTable one = LayerTable::build(model_args(), 4'096, 2'048);
+    CHECK_THROWS_AS(static_cast<void>(one.session_ring_offset(1)), std::invalid_argument);
+    for (const int layer : {0, 3, 21, 24, -1, 40}) {
+        CAPTURE(layer);
+        CHECK_THROWS_AS(static_cast<void>(four.index_key_rows(layer)), std::invalid_argument);
+        CHECK_THROWS_AS(static_cast<void>(four.tile_copy_rows(layer)), std::invalid_argument);
+    }
+}
+
 TEST_CASE("LayerTable ring slots are 128 + max(32, chunk_tokens)") {
     CHECK(LayerTable::build(model_args(), 131'072, 32).ring_slots() == 160);
     CHECK(LayerTable::build(model_args(), 4'096, 16).ring_slots() == 160);
@@ -568,6 +661,235 @@ TEST_CASE("check_step returns R and rejects bad steps") {
         check_step(Step{Mode::Decode, one, 4'096, Logits::Last}, 4'096, config, vocab), std::invalid_argument);
     CHECK_THROWS_AS(r_of(Mode::Prefill, 2'048, 2'049), std::invalid_argument);
     CHECK_THROWS_AS(r_of(Mode::Prefill, 2'048, 0, Logits::All), std::invalid_argument);
+}
+
+namespace {
+
+// A step with per-row fields, built one Session's part at a time; start_pos and mode are row 0's.
+struct RowStep {
+    std::vector<std::int32_t> tokens, sessions;
+    std::vector<std::int64_t> positions;
+    std::vector<Mode> modes;
+    std::vector<std::uint8_t> logit_rows;
+    Logits logits = Logits::All;
+
+    // `rows` rows of Session s at first, first + 1, ...; marked: logit_rows 1.
+    RowStep& add(int s, std::int64_t first, int rows, Mode mode, bool marked = false) {
+        for (int i = 0; i < rows; ++i) {
+            tokens.push_back(7);
+            sessions.push_back(s);
+            positions.push_back(first + i);
+            modes.push_back(mode);
+            logit_rows.push_back(marked ? 1 : 0);
+        }
+        return *this;
+    }
+    Step step() const {
+        return Step{
+            .mode = modes.empty() ? Mode::Decode : modes[0],
+            .tokens = tokens,
+            .start_pos = positions.empty() ? 0 : positions[0],
+            .logits = logits,
+            .sessions = sessions,
+            .positions = positions,
+            .modes = modes,
+            .logit_rows = logit_rows};
+    }
+};
+
+const Config kRowConfig{.context_length = 4'096, .chunk_tokens = 2'048, .sessions = 4};
+constexpr int kVocab = 129'280;
+const std::vector<std::int64_t> kSessionPositions{101, 200, 300, 50};
+
+// Decision 1 of the Issue's plan: a score window (Session 2), a prompt restarting at 0 (Session 3), decode rows
+// at an odd and an even position (Sessions 0, 1); 28 rows, the score rows marked.
+RowStep mixed_step() {
+    RowStep r;
+    r.add(2, 300, 16, Mode::Score, true).add(3, 0, 10, Mode::Prefill).add(0, 101, 1, Mode::Decode);
+    r.add(1, 200, 1, Mode::Decode);
+    return r;
+}
+
+int check_rows(const Step& step, const Config& config = kRowConfig) {
+    return check_step(step, kSessionPositions, config, kVocab);
+}
+
+}  // namespace
+
+TEST_CASE("check_step: valid mixed steps return R") {
+    CHECK(check_rows(mixed_step().step()) == 32);
+
+    RowStep chunk;
+    chunk.logits = Logits::Last;
+    chunk.add(1, 200, 2'048, Mode::Prefill);
+    chunk.logit_rows.clear();
+    CHECK(check_rows(chunk.step()) == 2'048);
+}
+
+TEST_CASE("check_step per-row rules reject each bad step with std::invalid_argument") {
+    using doctest::Contains;
+    const auto rejects = [](const RowStep& r, const char* what) {
+        CAPTURE(what);
+        CHECK_THROWS_WITH_AS(check_rows(r.step()), Contains(what), std::invalid_argument);
+    };
+    const auto rejects_step = [](const Step& s, const char* what) {
+        CAPTURE(what);
+        CHECK_THROWS_WITH_AS(check_rows(s), Contains(what), std::invalid_argument);
+    };
+    const RowStep base = mixed_step();
+    REQUIRE(check_rows(base.step()) == 32);
+
+    SUBCASE("rule 1: a span of the wrong length") {
+        RowStep r = base;
+        r.positions.pop_back();
+        rejects_step(r.step(), "per-row fields");
+        RowStep l = base;
+        l.logit_rows.pop_back();
+        rejects(l, "logit_rows needs");
+    }
+    SUBCASE("rule 1: only two of sessions, positions and modes") {
+        Step s = base.step();
+        s.modes = {};
+        rejects_step(s, "per-row fields");
+    }
+    SUBCASE("rule 1: a logit_rows entry of 2") {
+        RowStep r = base;
+        r.logit_rows[3] = 2;
+        rejects(r, "logit_rows entry 2");
+    }
+    SUBCASE("rule 2: sessions -1 and 4") {
+        for (const int s : {-1, 4}) {
+            RowStep r = base;
+            r.sessions.back() = s;
+            rejects(r, "is outside [0, 4)");
+        }
+    }
+    SUBCASE("rule 3: a Session split by another Session's row") {
+        RowStep r;
+        r.add(2, 300, 8, Mode::Score, true).add(0, 101, 1, Mode::Decode).add(2, 308, 8, Mode::Score, true);
+        rejects(r, "not contiguous");
+    }
+    SUBCASE("rule 3: a gap in a Session's positions") {
+        RowStep r = base;
+        for (std::size_t i = 21; i < 26; ++i) {  // Session 3's rows 5..9: positions 6..10
+            ++r.positions[i];
+        }
+        rejects(r, "not consecutive");
+    }
+    SUBCASE("rule 3: a first row neither at the Session's position nor at 0") {
+        RowStep r;
+        r.add(2, 301, 16, Mode::Score, true).add(3, 0, 10, Mode::Prefill).add(0, 101, 1, Mode::Decode);
+        rejects(r, "neither its position 300 nor 0");
+    }
+    SUBCASE("rule 4: two modes in one Session") {
+        RowStep r = base;
+        r.modes[20] = Mode::Score;  // one of Session 3's prompt rows
+        rejects(r, "two modes");
+    }
+    SUBCASE("rule 4: Decode of 2 rows") {
+        RowStep r;
+        r.add(2, 300, 16, Mode::Score, true).add(0, 101, 2, Mode::Decode);
+        rejects(r, "a decode part has 1 row");
+    }
+    SUBCASE("rule 4: Score of 17") {
+        RowStep r;
+        r.add(2, 300, 17, Mode::Score, true).add(0, 101, 1, Mode::Decode);
+        rejects(r, "at most 16 rows");
+    }
+    SUBCASE("rule 4: a Prefill of 2,049 rows of one Session") {
+        RowStep r;
+        r.logits = Logits::Last;
+        r.add(0, 0, 2'049, Mode::Prefill);
+        r.logit_rows.clear();
+        rejects(r, "exceeds 2048");
+    }
+    SUBCASE("rule 4 or 5: a Prefill of 33 rows next to another Session") {
+        RowStep r;
+        r.logits = Logits::None;
+        r.add(0, 0, 33, Mode::Prefill).add(1, 200, 1, Mode::Decode);
+        r.logit_rows.clear();
+        CHECK_THROWS_AS(check_rows(r.step()), std::invalid_argument);
+    }
+    SUBCASE("rule 5: 33 rows of two Sessions (a chunk of two Sessions, § 8.2.7 row 3)") {
+        RowStep r;
+        r.logits = Logits::None;
+        r.add(0, 0, 32, Mode::Prefill).add(1, 200, 1, Mode::Decode);
+        r.logit_rows.clear();
+        rejects(r, "more than 32 rows need one Session");
+    }
+    SUBCASE("rule 6: a row at position 4,096") {
+        RowStep r;
+        r.add(2, 300, 16, Mode::Score, true).add(1, 4'096, 1, Mode::Decode);
+        const std::vector<std::int64_t> positions{101, 4'096, 300, 50};
+        CHECK_THROWS_WITH_AS(
+            check_step(r.step(), positions, kRowConfig, kVocab),
+            Contains("past context_length"),
+            std::invalid_argument);
+        RowStep ok;
+        ok.add(2, 300, 16, Mode::Score, true).add(1, 4'095, 1, Mode::Decode);
+        const std::vector<std::int64_t> last{101, 4'095, 300, 50};
+        CHECK(check_step(ok.step(), last, kRowConfig, kVocab) == 32);
+    }
+    SUBCASE("rule 7: logit_rows with Logits::Last") {
+        RowStep r;
+        r.logits = Logits::Last;
+        r.add(3, 0, 10, Mode::Prefill);
+        rejects(r, "logit_rows need Logits::All");
+    }
+    SUBCASE("rule 7: Logits::Last with two Sessions") {
+        RowStep r = base;
+        r.logits = Logits::Last;
+        r.logit_rows.clear();
+        rejects(r, "Logits::Last needs one Session");
+    }
+    SUBCASE("rule 7: start_pos or mode other than row 0's") {
+        Step s = base.step();
+        s.start_pos = 0;
+        rejects_step(s, "start_pos 0 is not row 0's position");
+        Step m = base.step();
+        m.mode = Mode::Prefill;
+        rejects_step(m, "mode prefill is not row 0's mode");
+    }
+}
+
+TEST_CASE("check_step: per-row fields of v1's step at one Session give v1's R") {
+    const Config config{.context_length = 4'096, .chunk_tokens = 2'048};
+    struct V1 {
+        Mode mode;
+        int rows;
+        std::int64_t start_pos, position;
+        Logits logits;
+    };
+    for (const V1& v : {
+             V1{Mode::Decode, 1, 100, 100, Logits::Last},
+             V1{Mode::Decode, 1, 0, 100, Logits::Last},
+             V1{Mode::Score, 16, 40, 40, Logits::All},
+             V1{Mode::Prefill, 32, 0, 0, Logits::Last},
+             V1{Mode::Prefill, 33, 0, 0, Logits::Last},
+             V1{Mode::Prefill, 2'048, 2'048, 2'048, Logits::None},
+         }) {
+        CAPTURE(v.rows);
+        CAPTURE(v.start_pos);
+        RowStep r;
+        r.logits = v.logits;
+        r.add(0, v.start_pos, v.rows, v.mode);
+        r.logit_rows.clear();
+        const std::vector<std::int32_t> tokens(static_cast<std::size_t>(v.rows), 7);
+        const int empty = check_step(Step{v.mode, tokens, v.start_pos, v.logits}, v.position, config, kVocab);
+        const std::vector<std::int64_t> position{v.position};
+        CHECK(check_step(r.step(), position, config, kVocab) == empty);
+    }
+}
+
+TEST_CASE("check_step: a positions span of the wrong size throws") {
+    const std::vector<std::int32_t> one{5};
+    const Step decode{Mode::Decode, one, 0, Logits::Last};
+    const std::vector<std::int64_t> two{0, 0};
+    CHECK_THROWS_AS(check_step(decode, two, Config{}, kVocab), std::invalid_argument);
+    CHECK_THROWS_AS(check_step(mixed_step().step(), two, kRowConfig, kVocab), std::invalid_argument);
+    const std::vector<std::int64_t> four{0, 0, 0, 0};
+    CHECK_THROWS_AS(check_step(decode, four, Config{}, kVocab), std::invalid_argument);
+    CHECK(check_step(decode, four, kRowConfig, kVocab) == 32);
 }
 
 namespace {

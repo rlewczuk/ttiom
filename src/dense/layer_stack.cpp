@@ -212,7 +212,7 @@ Runtime::Runtime(
     const DevicePack& pack = model_dir.device_pack();
     args = ModelArgs::parse(pack.metadata().get<std::string>("ttiom-pack.config.inference"));
     testing::check_open(config, args);
-    layers = LayerTable::build(args, config.context_length, config.chunk_tokens);
+    layers = LayerTable::build(args, config.context_length, config.chunk_tokens, config.sessions);
     embedding =
         options.embedding ? options.embedding : std::make_shared<const EmbeddingTable>(pack, model_dir.embedding());
 
@@ -439,7 +439,7 @@ void Runtime::segment(Shape& s, SegmentId id) {
 }
 
 void Runtime::run(const Step& step) {
-    const int R = check_step(step, position, config, args.vocab_size);
+    const int R = check_step(step, std::span<const std::int64_t>(&position, 1), config, args.vocab_size);
     if (step.start_pos == 0) {
         reset();
     }
@@ -653,6 +653,14 @@ void check_open(const Config& config, const ModelArgs& args) {
         throw std::invalid_argument(
             "LayerStack: the model has " + std::to_string(args.n_layers) + " layers of dim " +
             std::to_string(args.dim) + ", not 40 of 5120");
+    }
+    if (config.sessions < 1 || config.sessions > kMaxSessions) {
+        throw std::invalid_argument(
+            "LayerStack: sessions " + std::to_string(config.sessions) + " is outside [1, " +
+            std::to_string(kMaxSessions) + "]");
+    }
+    if (config.sessions > 1) {
+        throw std::logic_error("LayerStack: sessions > 1 needs ROWS/KV");
     }
 }
 

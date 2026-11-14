@@ -25,10 +25,13 @@ struct Step {
     std::span<const std::uint8_t> logit_rows;  // per row, with Logits::All: 1 = logits() returns the row
 };
 
+inline constexpr int kMaxSessions = 32;  // Config::sessions' upper bound (docs/architecture.md § 8.2)
+
 struct Config {
     int64_t context_length = 131072;
     int chunk_tokens = 2048;  // a multiple of 32 of at least 32, and of 256 when over 256 (the indexer's score blocks)
     perf::Breakdown* breakdown = nullptr;  // run(), logits() and sample() time and count into it; outlives the stack
+    int sessions = 1;  // the Sessions that share the stack's KV, 1 .. kMaxSessions (docs/architecture.md § 8.2)
 };
 
 }  // namespace ttiom::dense

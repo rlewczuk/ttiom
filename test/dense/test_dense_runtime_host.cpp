@@ -158,6 +158,29 @@ TEST_CASE("open's first check refuses a Config or a model DENSE does not run") {
     CHECK_THROWS_AS(check_open(Config{}, dim), std::invalid_argument);
 }
 
+TEST_CASE("open's first check: sessions outside [1, 32] throw, 2 to 32 throw logic_error until KV") {
+    const ModelArgs args = ModelArgs::parse(kModelConfigJson);
+    CHECK(Config{}.sessions == 1);
+    CHECK_NOTHROW(check_open(Config{.sessions = 1}, args));
+    for (const int sessions : {0, -1, 33}) {
+        CAPTURE(sessions);
+        CHECK_THROWS_AS(check_open(Config{.sessions = sessions}, args), std::invalid_argument);
+    }
+    // std::invalid_argument is a std::logic_error too: the guard must throw the base class itself.
+    const auto thrown = [&](int sessions) -> std::string {
+        try {
+            check_open(Config{.sessions = sessions}, args);
+        } catch (const std::invalid_argument&) {
+            return "invalid_argument";
+        } catch (const std::logic_error&) {
+            return "logic_error";
+        }
+        return "nothing";
+    };
+    CHECK(thrown(2) == "logic_error");
+    CHECK(thrown(32) == "logic_error");
+}
+
 namespace {
 
 // What the fakes saw: per (layer, real), the calls of the eleven kinds; layer -1 is the head.

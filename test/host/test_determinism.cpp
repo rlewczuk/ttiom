@@ -2,6 +2,10 @@
 
 #include <doctest/doctest.h>
 
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -45,9 +49,84 @@ th::Batch every_third_expert(th::Batch b) {
     return b;
 }
 
+// 64-bit FNV-1a over y's bytes.
+std::uint64_t fnv1a(const std::vector<float>& y) {
+    std::uint64_t h = 0xcbf29ce484222325ULL;
+    for (const float v : y) {
+        unsigned char bytes[sizeof v];
+        std::memcpy(bytes, &v, sizeof v);
+        for (const unsigned char c : bytes) {
+            h = (h ^ c) * 0x100000001b3ULL;
+        }
+    }
+    return h;
+}
+
+std::string hex(std::uint64_t h) {
+    char s[19];
+    std::snprintf(s, sizeof s, "0x%016llx", static_cast<unsigned long long>(h));
+    return s;
+}
+
+// fnv1a of y for batches()[i] at layer l, recorded on main 64fa5a7 (after
+// 002-ENGINE/HOSTEXP-TILED-THRESHOLD), before ColdPick::group existed. Only an Issue that changes the
+// kernels' bits re-records them, and says so in its change.
+constexpr std::uint64_t v1_hashes[2][4] = {
+    {0x61e1a87b7cff5b72ULL, 0x06971e0beb4b38cdULL, 0x1237ab934afe3fc4ULL, 0x6d82497f754891c0ULL},
+    {0xad1bc509d03d32daULL, 0x171664a6ffbd2373ULL, 0xf0da0037eb9e6247ULL, 0xd023ac1af9a0ff5fULL},
+};
+
 }  // namespace
 
 TEST_SUITE("determinism") {
+    TEST_CASE("a row's y is the same bits alone and among 31 rows of other groups") {
+        ThreadPool pool(ThreadPoolOptions{th::first_cpus(8)});
+        const th::Batch b = th::groups_batch(502, 0.4);  // expert 5 has 12 rows
+        for (int layer = 0; layer < 4; ++layer) {
+            CAPTURE(layer);
+            const auto all = run_ffn(pool, layer, b, b.picks);
+            int differing = 0;
+            for (int r = 0; r < b.n_rows; ++r) {
+                th::Batch alone;
+                alone.n_rows = 1;
+                alone.x.assign(
+                    b.x.begin() + static_cast<std::ptrdiff_t>(r) * th::hidden,
+                    b.x.begin() + static_cast<std::ptrdiff_t>(r + 1) * th::hidden);
+                for (const ColdPick& p : b.picks) {
+                    if (p.row == r) {
+                        alone.picks.push_back({0, p.expert, p.weight, p.group});
+                    }
+                }
+                const auto y = run_ffn(pool, layer, alone, alone.picks);
+                const auto row =
+                    std::span<const float>(all).subspan(static_cast<std::size_t>(r) * th::hidden, th::hidden);
+                differing += th::same_bits(y, row) ? 0 : 1;
+            }
+            CHECK(differing == 0);
+        }
+    }
+
+    TEST_CASE("one group gives v1's bits") {
+        ThreadPool pool(ThreadPoolOptions{th::first_cpus(8)});
+        const auto inputs = batches();
+        for (std::size_t i = 0; i < inputs.size(); ++i) {
+            const auto& [name, b] = inputs[i];
+            CAPTURE(name);
+            for (int layer = 0; layer < 4; ++layer) {
+                CAPTURE(layer);
+                CHECK(hex(fnv1a(run_ffn(pool, layer, b, b.picks))) == hex(v1_hashes[i][layer]));
+                for (const int group : {0, 7}) {
+                    CAPTURE(group);
+                    auto picks = b.picks;
+                    for (auto& p : picks) {
+                        p.group = group;
+                    }
+                    CHECK(hex(fnv1a(run_ffn(pool, layer, b, picks))) == hex(v1_hashes[i][layer]));
+                }
+            }
+        }
+    }
+
     // ~3 s quiet (load 12-16), up to 6.5 s at load ~29; no faster version keeps its coverage
     // (002-ENGINE/HOSTEXP-DETERMINISM-FAST, 002-ENGINE/SLOW-UNDER-LOAD-REASONS).
     TEST_CASE("y is identical bit for bit at pool sizes 1, 2, 5, 15 and 16") {

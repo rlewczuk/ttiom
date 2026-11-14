@@ -214,11 +214,13 @@ TEST_SUITE("ffn") {
         ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 512);
         const auto batch = th::prefill_batch(300, x_scale);
         const auto decode = th::decode_batch(301, x_scale);
+        const auto groups = th::groups_batch(302, x_scale);
         std::vector<float> y(static_cast<std::size_t>(batch.n_rows) * th::hidden);
         ffn.run(1, batch.x, batch.n_rows, batch.picks, y);  // warm: first-touch of everything
         th::start_counting_allocations();
         ffn.run(1, batch.x, batch.n_rows, batch.picks, y);
         ffn.run(2, decode.x, decode.n_rows, decode.picks, y);
+        ffn.run(0, groups.x, groups.n_rows, groups.picks, y);
         ffn.run(3, batch.x, batch.n_rows, {}, y);
         const std::size_t allocations = th::stop_counting_allocations();
         CHECK(allocations == 0);
@@ -270,6 +272,14 @@ TEST_SUITE("ffn") {
         CHECK_THROWS_AS(run(0, 1, std::vector<ColdPick>(25, ColdPick{0, 0, 0.5F})), std::invalid_argument);  // > 4 × 6
         CHECK_THROWS_AS(ffn.run(0, std::span<const float>(x).first(th::hidden), 2, {}, y), std::invalid_argument);
         CHECK_THROWS_AS(ffn.run(0, x, 2, {}, std::span<float>(y).first(th::hidden)), std::invalid_argument);
+        // groups: y untouched by the throw
+        std::fill(y.begin(), y.end(), 7.0F);
+        const auto untouched = [&] { return std::all_of(y.begin(), y.end(), [](float v) { return v == 7.0F; }); };
+        CHECK_THROWS_AS(run(0, 2, {{0, 1, 0.5F, -1}}), std::invalid_argument);  // negative group
+        CHECK(untouched());
+        CHECK_THROWS_AS(run(0, 2, {{0, 1, 0.5F, 0}, {0, 2, 0.5F, 1}}), std::invalid_argument);  // two groups in a row
+        CHECK(untouched());
+        CHECK_NOTHROW(run(0, 2, {{0, 1, 0.5F, 3}, {1, 2, 0.5F, 3}, {0, 2, 0.5F, 3}}));  // one group over rows
     }
 
     TEST_CASE("construction throws without deepseek41.swiglu_clamp_exp") {
@@ -311,5 +321,14 @@ TEST_SUITE("ffn") {
         shape.experts[2].ne[0] = 5120;
         CHECK_THROWS_AS(ColdExpertFfn(shape, test_pool(), 4), std::invalid_argument);
         CHECK_THROWS_AS(ColdExpertFfn(th::SyntheticModel::get().source(), test_pool(), 0), std::invalid_argument);
+    }
+
+    TEST_CASE("construction throws when max_rows reaches tiled_min_rows") {
+        // before any scratch: at 1 << 30 rows it would be terabytes
+        CHECK_THROWS_WITH_AS(
+            ColdExpertFfn(th::SyntheticModel::get().source(), test_pool(), hd::tiled_min_rows),
+            doctest::Contains("tiled"),
+            std::invalid_argument);
+        CHECK_NOTHROW(ColdExpertFfn(th::SyntheticModel::get().source(), test_pool(), 512));
     }
 }

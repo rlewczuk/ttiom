@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // hostexp_bench: ColdExpertFfn::run() on the ISTA weights of layers 0, 17, 23 and 25,
-// for decode (1 row, 6 experts) and batches of R rows per expert over 64 experts.
+// for decode (1 row, 6 experts), batches of R rows per expert over 64 experts, and n sessions in
+// decode (G=n: n rows, row i in group i, 6 picks each, shared experts or spread over 384).
 // Prints a Markdown table: ms per run(), rows/s and GB/s of expert weights read
 // (the 3 slices of each distinct picked expert), per core set and kernel set, and
 // optionally the DRAM read ceiling of the same core set. Built, not registered in
@@ -78,6 +79,37 @@ Case batch_case(int rows_per_expert) {
     for (int p = 0; p < n_picks; ++p) {
         c.picks.push_back({p / 6, 6 * (p % 64), 0.25F});
     }
+    return c;
+}
+
+// n sessions in decode: n rows, row i in group i with 6 picks. shared: every row picks the decode case's 6 experts;
+// spread: 6 distinct experts per row, drawn uniform over the layer's 384 (seeded). One path (no expert reaches the
+// tiled threshold), so expert_rows = 1: the vec_dot path only.
+Case group_case(int n, bool shared, std::uint64_t seed) {
+    Case c{"G=" + std::to_string(n) + (shared ? " shared" : " spread"), n, {}, 0, 1};
+    const Case decode = decode_case();
+    ttiom::test::host::Rng rng(seed);
+    std::vector<bool> used(384, false);
+    for (int r = 0; r < n; ++r) {
+        std::vector<int> experts;
+        if (shared) {
+            for (const ColdPick& p : decode.picks) {
+                experts.push_back(p.expert);
+            }
+        } else {
+            while (experts.size() < 6) {
+                const int e = static_cast<int>(rng.below(384));
+                if (std::find(experts.begin(), experts.end(), e) == experts.end()) {
+                    experts.push_back(e);
+                }
+            }
+        }
+        for (const int e : experts) {
+            c.picks.push_back({r, e, 0.25F, r});
+            used[static_cast<std::size_t>(e)] = true;
+        }
+    }
+    c.experts = static_cast<int>(std::count(used.begin(), used.end(), true));
     return c;
 }
 
@@ -391,6 +423,10 @@ int main(int argc, char** argv) {
     std::vector<Case> cases{decode_case()};
     for (const int r : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32, 48, 64, 128, 256}) {
         cases.push_back(batch_case(r));
+    }
+    for (const int n : {8, 32}) {
+        cases.push_back(group_case(n, true, 0));
+        cases.push_back(group_case(n, false, 100 + static_cast<std::uint64_t>(n)));
     }
     int max_rows = 1;
     for (const auto& c : cases) {

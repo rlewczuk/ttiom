@@ -140,6 +140,32 @@ Batch skewed_batch(std::uint64_t seed, double x_scale) {
     return b;
 }
 
+Batch groups_batch(std::uint64_t seed, double x_scale) {
+    constexpr int shared = 5;
+    Rng rng(seed);
+    Batch b;
+    b.n_rows = 32;
+    b.x = random_x(b.n_rows, x_scale, rng);
+    std::vector<int> others;  // every expert but the shared one
+    for (int e = 0; e < n_experts; ++e) {
+        if (e != shared) {
+            others.push_back(e);
+        }
+    }
+    for (int r = 0; r < b.n_rows; ++r) {
+        const int from_others = r < 12 ? 5 : 6;
+        if (r < 12) {
+            b.picks.push_back({r, shared, static_cast<float>(rng.uniform(0.05, 0.5)), r});
+        }
+        for (int i = 0; i < from_others; ++i) {
+            const auto at = static_cast<std::size_t>(i);
+            std::swap(others[at], others[at + rng.below(others.size() - at)]);
+            b.picks.push_back({r, others[at], static_cast<float>(rng.uniform(0.05, 0.5)), r});
+        }
+    }
+    return b;
+}
+
 Batch one_expert_batch(std::uint64_t seed, double x_scale, int n_rows, int expert) {
     Rng rng(seed);
     Batch b;

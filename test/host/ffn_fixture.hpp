@@ -55,6 +55,9 @@ Batch prefill_batch(std::uint64_t seed, double x_scale);
 // 300 rows; expert 9 has 260 of them, a second tiled window of 4 rows, and every row
 // has one more pick of another expert. The picks are shuffled.
 Batch skewed_batch(std::uint64_t seed, double x_scale);
+// 32 rows, row i in group i, 6 distinct experts each: rows 0-11 pick expert 5 and 5 others,
+// rows 12-31 6 experts other than 5.
+Batch groups_batch(std::uint64_t seed, double x_scale);
 // n_rows rows, each with the single pick of expert.
 Batch one_expert_batch(std::uint64_t seed, double x_scale, int n_rows, int expert);
 

@@ -105,6 +105,7 @@ struct ColdExpertFfn::Impl {
     Scratch xq;           // max_rows × xq_row_bytes
     Scratch hq;           // max_picks × hq_row_bytes
     Scratch row_start;    // int, max_rows + 1
+    Scratch row_group;    // int32, max_rows: each row's group, −1 before its first pick
     Scratch by_row;       // int, max_picks: pick indices sorted by row
     Scratch exp_start;    // int, max_experts + 1
     Scratch exp_fill;     // int, max_experts
@@ -120,6 +121,16 @@ struct ColdExpertFfn::Impl {
         detail::require_cpu_features("ColdExpertFfn");
         if (max_rows < 1) {
             invalid("max_rows must be at least 1");
+        }
+        // Row independence: every row takes the vec_dots, which compute each row as alone, only while no expert
+        // reaches the tiled threshold. Below it an expert's rows of other sessions could move a row onto the tiled
+        // path (docs/architecture.md § 8.2.7 row 1). Lowering kernels.hpp's tiled_min_rows into reach needs
+        // per-(expert, group) runs first (002-ENGINE/BATCH/MOE-ROWS spec.md § Path rule, the fallback). Checked
+        // before max_picks = max_rows × used, which would overflow at the threshold.
+        if (max_rows >= detail::tiled_min_rows) {
+            invalid(
+                "max_rows " + std::to_string(max_rows) + " reaches the tiled threshold " +
+                std::to_string(detail::tiled_min_rows) + ": a row's path would depend on other sessions' rows");
         }
         if (source.metadata == nullptr) {
             invalid("no metadata");
@@ -180,6 +191,7 @@ struct ColdExpertFfn::Impl {
         xq = Scratch(mr * xq_row_bytes);
         hq = Scratch(mp * hq_row_bytes);
         row_start = Scratch((mr + 1) * sizeof(int));
+        row_group = Scratch(mr * sizeof(std::int32_t));
         by_row = Scratch(mp * sizeof(int));
         exp_start = Scratch((me + 1) * sizeof(int));
         exp_fill = Scratch(me * sizeof(int));
@@ -231,7 +243,9 @@ struct ColdExpertFfn::Impl {
         int* es = exp_start.as<int>();
         int* fill = exp_fill.as<int>();
         int* order = by_row.as<int>();
+        auto* rg = row_group.as<std::int32_t>();
         std::fill(rs, rs + n_rows + 1, 0);
+        std::fill(rg, rg + n_rows, -1);
         std::fill(es, es + n_experts + 1, 0);
         for (const ColdPick& p : picks) {
             if (p.row < 0 || p.row >= n_rows) {
@@ -240,6 +254,16 @@ struct ColdExpertFfn::Impl {
             if (p.expert < 0 || p.expert >= n_experts) {
                 invalid(
                     "pick expert " + std::to_string(p.expert) + " is outside [0, " + std::to_string(n_experts) + ")");
+            }
+            if (p.group < 0) {
+                invalid("pick group " + std::to_string(p.group) + " is negative");
+            }
+            if (rg[p.row] < 0) {
+                rg[p.row] = p.group;
+            } else if (rg[p.row] != p.group) {
+                invalid(
+                    "row " + std::to_string(p.row) + " has picks of groups " + std::to_string(rg[p.row]) + " and " +
+                    std::to_string(p.group));
             }
             ++rs[p.row + 1];
             ++es[p.expert + 1];

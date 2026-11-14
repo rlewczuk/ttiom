@@ -10,10 +10,12 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
 #include <future>
 #include <map>
 #include <memory>
 #include <random>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -333,6 +335,44 @@ TEST_SUITE("device") {
         // One FFN chain and the same summation order (ARCH § 5.2): the same bits.
         CHECK(same == 16 * static_cast<std::size_t>(kDim));
         CHECK(std::all_of(b.begin() + std::ptrdiff_t{16} * kDim, b.end(), [](float v) { return v == 0.0F; }));
+    }
+
+    TEST_CASE("decode scan: a row's output is the same bits alone and among 31 other rows") {
+        // 002-ENGINE/BATCH/MOE-ROWS: a row's Hot output must not depend on the other sessions' rows in the step.
+        const std::vector<float> golden = golden_x(100, 32);
+        const auto golden_row = [&](int g) {
+            return std::span<const float>(golden).subspan(static_cast<std::size_t>(g) * kDim, kDim);
+        };
+        for (int layer = 0; layer < 4; ++layer) {
+            CAPTURE(layer);
+            const Layer& l = model().layers[layer];
+            const std::vector<HotPick> mine = picks_for(l, 1, 6, 0);
+            const std::vector<float> alone =
+                run_call(layer, 32, std::vector<float>(golden.begin(), golden.begin() + kDim), mine);
+            const std::vector<HotPick> others = picks_for(l, 32, 6, layer);  // with 6+ picks each, every slot active
+            for (const int t : {0, 17, 31}) {
+                CAPTURE(t);
+                std::vector<float> x(32 * static_cast<std::size_t>(kDim));
+                for (int r = 0; r < 32; ++r) {
+                    const auto src = golden_row(r == t ? 0 : r < t ? r + 1 : r);
+                    std::copy(src.begin(), src.end(), x.begin() + static_cast<std::ptrdiff_t>(r) * kDim);
+                }
+                std::vector<HotPick> picks;
+                for (HotPick p : mine) {
+                    p.row = t;
+                    picks.push_back(p);
+                }
+                for (const HotPick& p : others) {
+                    if (p.row != t) {
+                        picks.push_back(p);
+                    }
+                }
+                const std::vector<float> among = run_call(layer, 32, x, picks);
+                CHECK(
+                    std::memcmp(
+                        among.data() + static_cast<std::size_t>(t) * kDim, alone.data(), kDim * sizeof(float)) == 0);
+            }
+        }
     }
 
     TEST_CASE("a repeated call and permuted picks give the same bits") {

@@ -81,6 +81,9 @@ Entries read_after(
         for (const auto& [source, t] : kv.index_keys) {
             add(out, "index_keys " + std::to_string(source), t);
         }
+        for (const auto& [source, t] : kv.index_key_tiles) {
+            add(out, "index_key_tiles " + std::to_string(source), t);
+        }
         for (const auto& [source, t] : kv.compressor_state) {
             add(out, "compressor_state " + std::to_string(source), t);
         }
@@ -93,11 +96,15 @@ std::vector<Entries> run_all(
     std::span<const ttiom::dense::Step> steps,
     const std::function<Snapshot()>& extra,
     bool replay,
-    const std::function<void(bool, std::size_t)>& after_step) {
+    const std::function<void(bool, std::size_t)>& after_step,
+    const std::function<void(bool, std::size_t)>& before_step) {
     testing::set_replay(stack, replay);
     std::vector<Entries> out;
     out.reserve(steps.size());
     for (std::size_t i = 0; i < steps.size(); ++i) {
+        if (before_step) {
+            before_step(replay, i);
+        }
         stack.run(steps[i]);
         if (after_step) {
             after_step(replay, i);
@@ -120,7 +127,8 @@ std::vector<ReplayMismatch> replay_mismatches(
     std::span<const ttiom::dense::Step> steps,
     const std::function<Snapshot()>& extra,
     ttiom::dense::EagerMode* untraced,
-    const std::function<void(bool, std::size_t)>& after_step) {
+    const std::function<void(bool, std::size_t)>& after_step,
+    const std::function<void(bool, std::size_t)>& before_step) {
     REQUIRE(!steps.empty());
     REQUIRE(steps.front().start_pos == 0);
     std::vector<Entries> eager;
@@ -129,9 +137,9 @@ std::vector<ReplayMismatch> replay_mismatches(
         if (untraced != nullptr) {
             testing::set_eager(stack, untraced);
         }
-        eager = run_all(stack, steps, extra, false, after_step);
+        eager = run_all(stack, steps, extra, false, after_step, before_step);
         testing::set_eager(stack, nullptr);
-        replayed = run_all(stack, steps, extra, true, after_step);
+        replayed = run_all(stack, steps, extra, true, after_step, before_step);
     } catch (...) {
         testing::set_eager(stack, nullptr);
         testing::set_replay(stack, true);

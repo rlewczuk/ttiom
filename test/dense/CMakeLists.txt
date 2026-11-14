@@ -423,3 +423,25 @@ target_link_libraries(test_dense_rows
 )
 
 ttiom_add_test(NAME dense_rows COMMAND test_dense_rows LABEL device NEEDS TTIOM_MODEL_DIR)
+
+# SESSIONS-TEST (BATCH/ROWS): the 40-layer stack, every stage real, zero MoE and Engram under the Padding hooks, at 4
+# Sessions (each Session's logits and state rows bitwise those alone in another slot; traced = eager) and at 32 (the
+# trace region, no allocation in a step); a host case checks the plans first. Exits 77 while $TTIOM_MODEL_DIR holds no
+# manifest.json. 33.9 s (load 0.7-0.9, io full avg60 2.7-6.1, 2026-11-14; docs/TESTING_MANUAL.md § Recorded
+# exceptions): each case over 10 s is a 40-layer open (≈ 13 s; 4 and 32 Sessions are two configurations), case 1
+# 18.5 s with its eager pass and alone runs, case 2 14.8 s. TIMEOUT 300 holds it under load.
+add_executable(test_dense_sessions
+        test_sessions.cpp
+)
+
+target_include_directories(test_dense_sessions
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_sessions
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_sessions COMMAND test_dense_sessions LABEL device TIMEOUT 300 NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)

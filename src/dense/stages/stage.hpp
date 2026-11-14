@@ -19,6 +19,7 @@
 #include "dense/layer_table.hpp"
 #include "dense/model_args.hpp"
 #include "dense/points.hpp"
+#include "dense/sampling.hpp"
 #include "dense/step_tables.hpp"
 #include "dense/weights.hpp"
 #include "ttiom/dense/layer_stack.hpp"
@@ -84,7 +85,11 @@ class HeadStage : public Stage {
 public:
     // Host, after segment H finished: rows × vocab for Logits::All, vocab for Last, none for None.
     virtual std::span<const float> logits(const Step&) = 0;
-    virtual std::int32_t sample(const Sampling&, std::int64_t position) = 0;
+    // Host, after segment H finished: out[i] for entries[i] by `reads` (plan_sample_reads of the same entries), with
+    // the rows argmax enqueued eagerly first when reads asks for it.
+    virtual void sample(std::span<const RowSample> entries, const SampleReads& reads, std::span<std::int32_t> out) = 0;
+    // Once at open, after the captures: compiles the eager ops sample may enqueue, so no step compiles one.
+    virtual void warm() {}
 };
 
 // In ARCH § 3.2's order; ffn_add and ffn_hc_post of layer L run in segment A_{L+1} (H for layer 39).

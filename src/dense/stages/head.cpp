@@ -5,7 +5,9 @@
 // argmax of the step's last valid row only, which write_rows copies into a one-row buffer by head_row. A prefill chunk
 // runs the hc_pre and the norm over its R rows and moves the norm's last valid row into row 0 of that path, the other
 // rows zero, so its programs depend on R only; its argmax row is row 0. The host methods read rows back (no device
-// allocation) and sample on the host (sampling.hpp) unless the temperature is 0.
+// allocation) and sample on the host (sampling.hpp) unless the temperature is 0. A greedy row other than the step's
+// head row takes its id from the rows argmax over all 32 rows of logits_rm, an eager op outside segment H: it costs
+// ≈ 1.5 ms against 50 µs for one row, which every one-session step would pay inside H (docs/architecture.md § 3.6).
 
 #include <array>
 #include <cstddef>
@@ -90,6 +92,10 @@ public:
             zeros(env, env.args.vocab_size, ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR, 1))),
         argmax_out_(
             added(env.buffers, "argmax_out", zeros(env, 1, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, 1))),
+        argmax_rows_(
+            env.R == kHeadRows
+                ? added(env.buffers, "argmax_rows", zeros(env, 1, ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR))
+                : ttnn::Tensor()),
         chunk_row_(env.R == kHeadRows ? ttnn::Tensor() : chunk_row_table(env)),
         host_(static_cast<std::size_t>(env.R == kHeadRows ? kHeadRows : 1) * vocab_),
         chunks_(env.weights.top_chunks("head.weight")),
@@ -154,29 +160,54 @@ public:
         return {};
     }
 
-    std::int32_t sample(const Sampling& sampling, std::int64_t position) override {
-        check_sampling(sampling);
-        if (sampling.temperature == 0) {
-            std::uint32_t id = 0;
+    void sample(std::span<const RowSample> entries, const SampleReads& reads, std::span<std::int32_t> out) override {
+        if (reads.rows_argmax) {
+            const perf::Scope dispatch(env_.breakdown, perf::Part::dispatch);
+            rows_argmax();
+        }
+        if (reads.ids_from != SampleReads::From::none) {
+            const bool rows = reads.ids_from == SampleReads::From::argmax_rows;
             perf::count_readback(env_.breakdown);
             const perf::Scope read(env_.breakdown, perf::Part::sync);
             ttnn::copy_to_host(
                 env_.device.mesh_command_queue(0),
-                argmax_out_,
-                reinterpret_cast<std::byte*>(&id),
-                tt::tt_metal::BufferRegion(0, sizeof id));
-            return static_cast<std::int32_t>(id);
+                rows ? argmax_rows_ : argmax_out_,
+                reinterpret_cast<std::byte*>(ids_.data()),
+                tt::tt_metal::BufferRegion(
+                    rows ? static_cast<std::size_t>(reads.id_first) * sizeof(std::uint32_t) : 0, reads.id_bytes()));
         }
-        const int row = last_row(env_.rows);
-        if (read_step_ != env_.step || row < read_first_ || row >= read_first_ + read_rows_) {
-            read_rows(row, 1);
+        std::span<const float> logits;
+        if (reads.logit_count > 0) {
+            const int first = reads.logit_first - reads.device_offset;  // device rows of logits_rm
+            if (read_step_ != env_.step || first < read_first_ ||
+                first + reads.logit_count > read_first_ + read_rows_) {
+                read_rows(first, reads.logit_count);
+            }
+            logits = std::span<const float>(host_).subspan(
+                static_cast<std::size_t>(first - read_first_) * vocab_,
+                static_cast<std::size_t>(reads.logit_count) * vocab_);
         }
-        const std::size_t at = static_cast<std::size_t>(row - read_first_) * vocab_;
         const perf::Scope host(env_.breakdown, perf::Part::sampling);
-        return sample_logits(std::span<const float>(host_).subspan(at, vocab_), sampling, position);
+        sample_rows(
+            entries,
+            std::span<const std::uint32_t>(ids_).first(static_cast<std::size_t>(reads.id_count)),
+            reads.id_first,
+            logits,
+            reads.logit_first,
+            out,
+            vocab_);
+    }
+
+    void warm() override {
+        if (env_.R == kHeadRows) {
+            rows_argmax();
+        }
     }
 
 private:
+    // The argmax of every row of logits_rm, ties to the lower id (the multicore reader's reduction).
+    void rows_argmax() { ttnn::argmax(logits_rm_, -1, true, std::nullopt, std::nullopt, argmax_rows_); }
+
     // Row env_.rows - 1 of t into row 0 of 32, the other rows zero.
     ttnn::Tensor last_row_padded(const ttnn::Tensor& t) const {
         const auto last = static_cast<std::uint32_t>(env_.rows - 1);
@@ -216,11 +247,13 @@ private:
     HcBuffers hc_;
     std::size_t vocab_;
     float norm_eps_;
-    ttnn::Tensor& head_in_;                 // [1,1,32,5120] fp32 TILE: the final hc_pre (a chunk's: eager probes only)
-    ttnn::Tensor& head_x_;                  // [1,1,32,5120] bf16 TILE: the norm
-    ttnn::Tensor& logits_rm_;               // [1,1,32,129280] fp32 ROW_MAJOR
-    ttnn::Tensor& head_logits_;             // [1,1,1,129280] fp32 ROW_MAJOR: the step's last valid row of logits_rm
-    ttnn::Tensor& argmax_out_;              // [1,1,1,1] u32 ROW_MAJOR: its argmax
+    ttnn::Tensor& head_in_;      // [1,1,32,5120] fp32 TILE: the final hc_pre (a chunk's: eager probes only)
+    ttnn::Tensor& head_x_;       // [1,1,32,5120] bf16 TILE: the norm
+    ttnn::Tensor& logits_rm_;    // [1,1,32,129280] fp32 ROW_MAJOR
+    ttnn::Tensor& head_logits_;  // [1,1,1,129280] fp32 ROW_MAJOR: the step's last valid row of logits_rm
+    ttnn::Tensor& argmax_out_;   // [1,1,1,1] u32 ROW_MAJOR: its argmax
+    ttnn::Tensor argmax_rows_;   // [1,1,32,1] u32 ROW_MAJOR: rows_argmax's; R = 32 only (in env.buffers)
+    std::array<std::uint32_t, kHeadRows> ids_{};  // read-back ids
     ttnn::Tensor chunk_row_;                // [32] u32: a chunk's head row table (chunk_row_table); empty at R = 32
     std::vector<float> host_;               // read-back rows, valid until the next run
     std::span<const ttnn::Tensor> chunks_;  // head.weight in ds's chunks

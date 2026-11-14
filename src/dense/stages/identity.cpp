@@ -91,7 +91,10 @@ public:
         return {};
     }
 
-    std::int32_t sample(const Sampling& /*sampling*/, std::int64_t /*position*/) override { return 0; }
+    void sample(
+        std::span<const RowSample> /*entries*/, const SampleReads& /*reads*/, std::span<std::int32_t> out) override {
+        std::fill(out.begin(), out.end(), 0);
+    }
 
 private:
     std::size_t vocab_;

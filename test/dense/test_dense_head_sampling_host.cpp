@@ -7,6 +7,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -14,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -22,8 +24,12 @@
 #include "dense/sampling.hpp"
 #include "golden.hpp"
 
+using ttiom::dense::plan_sample_reads;
+using ttiom::dense::RowSample;
 using ttiom::dense::sample_key;
 using ttiom::dense::sample_logits;
+using ttiom::dense::sample_rows;
+using ttiom::dense::SampleReads;
 using ttiom::dense::Sampling;
 using namespace ttiom::test::dense;
 
@@ -207,6 +213,49 @@ void check_chi_square(const char* what, const Sampling& s) {
     }
 }
 
+// 32 rows of synthetic logits (normal, sd 3), seeded; rows 4 and 8 greedy-tied at (3, kVocab - 1) and
+// (70,000, 70,001) above every other logit of their row.
+std::vector<float> rows_logits() {
+    std::vector<float> v(std::size_t{32} * kVocab);
+    std::mt19937 gen(7);
+    std::normal_distribution<float> d(0.0f, 3.0f);
+    for (float& x : v) {
+        x = d(gen);
+    }
+    for (const auto [row, a, b] : {std::array<std::size_t, 3>{4, 3, kVocab - 1}, {8, 70'000, 70'001}}) {
+        v[row * kVocab + a] = 100.0f;
+        v[row * kVocab + b] = 100.0f;
+    }
+    return v;
+}
+
+// The settings cycle of acceptance.md: greedy, T 1, (T 0.7, top_p 0.9, top_k 40), (T 0.8, top_p 0.95).
+Sampling cycle_settings(int row) {
+    const auto seed = static_cast<std::uint64_t>(1 + row);
+    switch (row % 4) {
+        case 0: return Sampling{.temperature = 0.0f, .seed = seed};
+        case 1: return Sampling{.temperature = 1.0f, .seed = seed};
+        case 2: return Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = seed};
+        default: return Sampling{.temperature = 0.8f, .top_p = 0.95f, .seed = seed};
+    }
+}
+
+// The head's host part on `logits` (32 rows at R = 32, H row 31): plan the reads, take the read spans from `logits`
+// (the id span as the device argmax would give it: the lowest id among a row's maxima), sample.
+std::vector<std::int32_t> sample_list(std::span<const float> logits, std::span<const RowSample> list) {
+    const SampleReads r = plan_sample_reads(list, 32, 31, false);
+    std::vector<std::uint32_t> ids;
+    for (int row = r.id_first; row < r.id_first + r.id_count; ++row) {
+        ids.push_back(
+            static_cast<std::uint32_t>(argmax(logits.subspan(static_cast<std::size_t>(row) * kVocab, kVocab))));
+    }
+    const auto read = logits.subspan(
+        static_cast<std::size_t>(r.logit_first) * kVocab, static_cast<std::size_t>(r.logit_count) * kVocab);
+    std::vector<std::int32_t> out(list.size());
+    sample_rows(list, ids, r.id_first, read, r.logit_first, out, kVocab);
+    return out;
+}
+
 }  // namespace
 
 TEST_SUITE("head sampling") {
@@ -347,5 +396,123 @@ TEST_SUITE("head sampling") {
 
     TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9") {
         check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1});
+    }
+
+    TEST_CASE("sample_rows: each row's id equals that row sampled alone") {
+        const std::vector<float> logits = rows_logits();
+        std::vector<RowSample> list;
+        for (int row = 0; row < 32; ++row) {
+            list.push_back(RowSample{.row = row, .sampling = cycle_settings(row), .position = 1'000 + row});
+        }
+        std::vector<std::int32_t> want;
+        for (const RowSample& e : list) {
+            want.push_back(sample_logits(
+                std::span<const float>(logits).subspan(static_cast<std::size_t>(e.row) * kVocab, kVocab),
+                e.sampling,
+                e.position));
+        }
+        CHECK(want[4] == 3);
+        CHECK(want[8] == 70'000);
+        CHECK(sample_list(logits, list) == want);
+        std::vector<RowSample> reversed(list.rbegin(), list.rend());
+        std::vector<std::int32_t> got = sample_list(logits, reversed);
+        std::reverse(got.begin(), got.end());
+        CHECK(got == want);
+        for (const RowSample& e : list) {
+            CAPTURE(e.row);
+            CHECK(
+                sample_list(logits, std::span(&e, 1)) ==
+                std::vector<std::int32_t>{want[static_cast<std::size_t>(e.row)]});
+        }
+    }
+
+    TEST_CASE("plan_sample_reads: rows and bytes") {
+        const Sampling greedy{.temperature = 0.0f};
+        const Sampling drawn{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1};
+        const auto one = [](int row, Sampling s) { return std::vector<RowSample>{{row, s, 7}}; };
+
+        SampleReads r = plan_sample_reads(one(31, greedy), 32, 31, false);  // greedy on the H row: v1's T
+        CHECK_FALSE(r.rows_argmax);
+        CHECK(r.ids_from == SampleReads::From::argmax_out);
+        CHECK(r.id_first == 31);
+        CHECK(r.id_bytes() == 4);
+        CHECK(r.logit_count == 0);
+
+        r = plan_sample_reads(one(31, drawn), 32, 31, false);  // non-greedy alone: one logits row
+        CHECK_FALSE(r.rows_argmax);
+        CHECK(r.ids_from == SampleReads::From::none);
+        CHECK(r.id_bytes() == 0);
+        CHECK(r.logit_first == 31);
+        CHECK(r.logit_bytes(kVocab) == 517'120);
+
+        r = plan_sample_reads(one(3, greedy), 32, 31, false);  // greedy elsewhere: the rows argmax
+        CHECK(r.rows_argmax);
+        CHECK(r.ids_from == SampleReads::From::argmax_rows);
+        CHECK(r.id_first == 3);
+        CHECK(r.id_bytes() == 4);
+
+        std::vector<RowSample> all;
+        for (int row = 31; row >= 0; --row) {
+            all.push_back({row, greedy, row});
+        }
+        r = plan_sample_reads(all, 32, 31, false);
+        CHECK(r.rows_argmax);
+        CHECK(r.ids_from == SampleReads::From::argmax_rows);
+        CHECK(r.id_first == 0);
+        CHECK(r.id_count == 32);
+        CHECK(r.id_bytes() == 128);
+        CHECK(r.logit_count == 0);
+
+        // Mixed: greedy on 2, 9 and the H row; drawn on 5, 20, 12 (and 20 again).
+        const std::vector<RowSample> mixed{
+            {9, greedy, 0},
+            {5, drawn, 0},
+            {31, greedy, 0},
+            {20, drawn, 0},
+            {2, greedy, 0},
+            {12, drawn, 0},
+            {20, drawn, 1}};
+        r = plan_sample_reads(mixed, 32, 31, false);
+        CHECK(r.rows_argmax);
+        CHECK(r.ids_from == SampleReads::From::argmax_rows);
+        CHECK(r.id_first == 2);
+        CHECK(r.id_count == 30);
+        CHECK(r.logit_first == 5);
+        CHECK(r.logit_count == 16);
+        CHECK(r.device_offset == 0);
+
+        r = plan_sample_reads({}, 32, 31, false);
+        CHECK_FALSE(r.rows_argmax);
+        CHECK(r.ids_from == SampleReads::From::none);
+        CHECK(r.id_bytes() == 0);
+        CHECK(r.logit_bytes(kVocab) == 0);
+
+        // After a 200-row chunk, row 199 is the H row (device row 0 of the head's path).
+        r = plan_sample_reads(one(199, greedy), 200, 199, true);
+        CHECK_FALSE(r.rows_argmax);
+        CHECK(r.ids_from == SampleReads::From::argmax_out);
+        CHECK(r.id_first == 199);
+        CHECK(r.id_bytes() == 4);
+        r = plan_sample_reads(one(199, drawn), 200, 199, true);
+        CHECK(r.logit_first == 199);
+        CHECK(r.logit_bytes(kVocab) == 517'120);
+        CHECK(r.logit_first - r.device_offset == 0);
+    }
+
+    TEST_CASE("plan_sample_reads: invalid lists throw before any read") {
+        const Sampling greedy{.temperature = 0.0f};
+        const auto plan = [](std::vector<RowSample> list, int rows, bool chunk) {
+            (void)plan_sample_reads(list, rows, rows - 1, chunk);
+        };
+        CHECK_THROWS_AS(plan({{0, greedy, 0}, {-1, greedy, 0}}, 32, false), std::invalid_argument);
+        CHECK_THROWS_AS(plan({{32, greedy, 0}}, 32, false), std::invalid_argument);
+        CHECK_THROWS_AS(plan({{5, greedy, 0}}, 5, false), std::invalid_argument);  // a 5-row step's rows are 0-4
+        CHECK_THROWS_AS(plan({{198, greedy, 0}}, 200, true), std::invalid_argument);
+        CHECK_THROWS_AS(plan({{0, greedy, 0}}, 200, true), std::invalid_argument);
+        CHECK_THROWS_AS(plan({{3, Sampling{.temperature = -1.0f}, 0}}, 32, false), std::invalid_argument);
+        CHECK_THROWS_AS(plan({{3, greedy, 0}, {4, Sampling{.top_p = 0.0f}, 0}}, 32, false), std::invalid_argument);
+        CHECK_THROWS_AS(plan({{3, Sampling{.top_k = -1}, 0}}, 32, false), std::invalid_argument);
+        CHECK_NOTHROW(plan({{0, greedy, 0}, {31, greedy, 0}}, 32, false));
+        CHECK_NOTHROW(plan({{199, greedy, 0}}, 200, true));
     }
 }

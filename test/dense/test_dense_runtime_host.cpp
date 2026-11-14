@@ -188,9 +188,9 @@ struct FakeHead : ttiom::dense::HeadStage {
         calls[{-1, real}].insert("logits");
         return {};
     }
-    std::int32_t sample(const ttiom::dense::Sampling&, std::int64_t) override {
+    void sample(
+        std::span<const ttiom::dense::RowSample>, const ttiom::dense::SampleReads&, std::span<std::int32_t>) override {
         calls[{-1, real}].insert("sample");
-        return 0;
     }
     Calls& calls;
     bool real;
@@ -230,7 +230,7 @@ Calls drive(bool has_top, const std::set<int>& weighted, bool identity_stages) {
     stages.head().run(39);
     stages.head().logits(ttiom::dense::Step{
         .mode = ttiom::dense::Mode::Decode, .tokens = token, .start_pos = 0, .logits = ttiom::dense::Logits::None});
-    stages.head().sample(ttiom::dense::Sampling{}, 1);
+    stages.head().sample({}, ttiom::dense::SampleReads{}, {});
     return calls;
 }
 

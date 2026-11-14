@@ -144,4 +144,59 @@ std::int32_t sample_logits(std::span<const float> logits, const Sampling& s, std
     return at(keep - 1);  // rounding left no id above the target
 }
 
+SampleReads plan_sample_reads(std::span<const RowSample> entries, int rows, int h_row, bool chunk) {
+    SampleReads r;
+    r.device_offset = chunk ? rows - 1 : 0;
+    int id_min = rows, id_max = -1, logit_min = rows, logit_max = -1;
+    for (const RowSample& e : entries) {
+        if (e.row < 0 || e.row >= rows) {
+            throw std::invalid_argument(
+                "sample: row " + std::to_string(e.row) + " is outside the step's " + std::to_string(rows) + " rows");
+        }
+        if (chunk && e.row != rows - 1) {
+            throw std::invalid_argument(
+                "sample: row " + std::to_string(e.row) + " after a chunk; only its last row " +
+                std::to_string(rows - 1) + " has logits");
+        }
+        check_sampling(e.sampling);
+        if (e.sampling.temperature == 0) {
+            id_min = std::min(id_min, e.row);
+            id_max = std::max(id_max, e.row);
+            r.rows_argmax = r.rows_argmax || e.row != h_row;
+        } else {
+            logit_min = std::min(logit_min, e.row);
+            logit_max = std::max(logit_max, e.row);
+        }
+    }
+    if (id_max >= 0) {
+        r.ids_from = r.rows_argmax ? SampleReads::From::argmax_rows : SampleReads::From::argmax_out;
+        r.id_first = id_min;
+        r.id_count = id_max - id_min + 1;
+    }
+    if (logit_max >= 0) {
+        r.logit_first = logit_min;
+        r.logit_count = logit_max - logit_min + 1;
+    }
+    return r;
+}
+
+void sample_rows(
+    std::span<const RowSample> entries,
+    std::span<const std::uint32_t> ids,
+    int id_first,
+    std::span<const float> logits,
+    int logit_first,
+    std::span<std::int32_t> out,
+    std::size_t vocab) {
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const RowSample& e = entries[i];
+        if (e.sampling.temperature == 0) {
+            out[i] = static_cast<std::int32_t>(ids[static_cast<std::size_t>(e.row - id_first)]);
+        } else {
+            out[i] = sample_logits(
+                logits.subspan(static_cast<std::size_t>(e.row - logit_first) * vocab, vocab), e.sampling, e.position);
+        }
+    }
+}
+
 }  // namespace ttiom::dense

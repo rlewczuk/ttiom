@@ -6,8 +6,14 @@
 
 #include <doctest/doctest.h>
 
+#include <array>
 #include <cstddef>
+#include <chrono>
 #include <cstdint>
+#include <fstream>
+#include <string>
+#include <utility>
+#include <algorithm>
 #include <span>
 #include <vector>
 
@@ -24,6 +30,7 @@ using namespace ttiom::test::dense;
 using ttiom::dense::EagerMode;
 using ttiom::dense::Logits;
 using ttiom::dense::Mode;
+using ttiom::dense::RowSample;
 using ttiom::dense::Sampling;
 using ttiom::dense::Step;
 namespace testing = ttiom::dense::testing;
@@ -62,6 +69,37 @@ void check_logits_and_sample(Blocks& b, const Step& step, bool read_first) {
     CHECK(greedy == argmax(last));
     CHECK(drawn == ttiom::dense::sample_logits(last, settings, b.stack.position()));
     CHECK(b.stack.position() == step.start_pos + static_cast<std::int64_t>(rows));
+}
+
+// The non-greedy settings of the row-list cases, cycled over the rows.
+Sampling drawn_settings(int row) {
+    const auto seed = static_cast<std::uint64_t>(1 + row);
+    switch (row % 3) {
+        case 0: return Sampling{.temperature = 1.0f, .seed = seed};
+        case 1: return Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = seed};
+        default: return Sampling{.temperature = 0.8f, .top_p = 0.95f, .seed = seed};
+    }
+}
+
+// The 1-minute load and /proc/pressure/io's full avg60.
+std::string machine_load() {
+    std::string load = "?", line, io = "?";
+    std::ifstream("/proc/loadavg") >> load;
+    std::ifstream pressure("/proc/pressure/io");
+    while (std::getline(pressure, line)) {
+        if (line.starts_with("full ")) {
+            const auto at = line.find("avg60=");
+            if (at != std::string::npos) {
+                io = line.substr(at + 6, line.find(' ', at) - at - 6);
+            }
+        }
+    }
+    return "load " + load + ", io full avg60 " + io;
+}
+
+double median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
 }
 
 }  // namespace
@@ -105,6 +143,147 @@ TEST_SUITE("head") {
             REQUIRE(got.size() == 1);
             CHECK(got[0] == tie.want);
         }
+    }
+
+    // The rows argmax over 32 rows (spec § Device argmax): an eager 32-row Prefill at R = 32 whose logits are
+    // overridden, row i's maximum at id 1,000 · i + 7 (1.0), row 0's at the decoy id 500 (2.0, larger than every other
+    // row's, which catches a wrong row), rows 5 and 31 tied at (3, 129,279) and (70,000, 70,001). The rows argmax runs
+    // in sample, after the run, on logits_rm as the override left it.
+    TEST_CASE("HEAD: greedy ties over 32 rows") {
+        BlocksCase c;
+        Timed t("HEAD: greedy ties over 32 rows");
+        c->ref_moe.use(c->s2);
+        c->ref_engram.use(c->s2);
+        std::vector<float> logits(std::size_t{32} * kVocab, -1.0f);
+        std::vector<std::int32_t> want(32);
+        for (std::size_t row = 0; row < 32; ++row) {
+            want[row] = static_cast<std::int32_t>(1'000 * row + 7);
+            logits[row * kVocab + static_cast<std::size_t>(want[row])] = 1.0f;
+        }
+        logits[static_cast<std::size_t>(want[0])] = -1.0f;
+        logits[500] = 2.0f;
+        want[0] = 500;
+        for (const auto [row, a, b] : {std::array<std::size_t, 3>{5, 3, kVocab - 1}, {31, 70'000, 70'001}}) {
+            logits[row * kVocab + static_cast<std::size_t>(want[row])] = -1.0f;
+            logits[row * kVocab + a] = 1.0f;
+            logits[row * kVocab + b] = 1.0f;
+            want[row] = static_cast<std::int32_t>(a);
+        }
+        EagerMode mode;
+        mode.only_layer(39);
+        mode.override("logits", kTop, logits);
+        {
+            Eager eager(c->stack, mode);
+            c->stack.run(golden_step(c->s2, Mode::Prefill, 0, 32));
+        }
+        std::vector<RowSample> list;
+        for (int row = 0; row < 32; ++row) {
+            list.push_back(RowSample{.row = row, .sampling = Sampling{.temperature = 0.0f}, .position = row});
+        }
+        CHECK(c->stack.sample(list) == want);
+    }
+
+    // Each entry of a 32-entry list is answered on its own (spec § Interfaces), after a traced 32-row Prefill on s2:
+    // even rows greedy, odd rows drawn (drawn_settings), against the one-entry lists, host references over logits_rm
+    // read through the test buffers, the reversed list, and v1's sample(s).
+    TEST_CASE("HEAD: each row's token equals that row sampled alone") {
+        BlocksCase c;
+        Timed t("HEAD: each row's token equals that row sampled alone");
+        c->ref_moe.use(c->s2);
+        c->ref_engram.use(c->s2);
+        c->stack.run(golden_step(c->s2, Mode::Prefill, 0, 32));
+        std::vector<RowSample> list;
+        for (int row = 0; row < 32; ++row) {
+            list.push_back(RowSample{
+                .row = row,
+                .sampling = row % 2 == 0 ? Sampling{.temperature = 0.0f} : drawn_settings(row),
+                .position = 1'000 + row});
+        }
+        const std::vector<std::int32_t> got = c->stack.sample(list);
+        REQUIRE(got.size() == 32);
+        const std::vector<float> all = testing::buffers(c->stack, 32).get("logits_rm").to_vector<float>();
+        for (const RowSample& e : list) {
+            const auto i = static_cast<std::size_t>(e.row);
+            CAPTURE(e.row);
+            const std::span<const float> row = std::span<const float>(all).subspan(i * kVocab, kVocab);
+            if (e.sampling.temperature == 0) {
+                CHECK(got[i] == argmax(row));
+            } else {
+                CHECK(got[i] == ttiom::dense::sample_logits(row, e.sampling, e.position));
+            }
+            CHECK(c->stack.sample(std::span(&e, 1)) == std::vector<std::int32_t>{got[i]});
+        }
+        const std::vector<RowSample> reversed(list.rbegin(), list.rend());
+        const std::vector<std::int32_t> back(got.rbegin(), got.rend());
+        CHECK(c->stack.sample(reversed) == back);
+        for (const Sampling& s : {Sampling{.temperature = 0.0f}, drawn_settings(1)}) {
+            CAPTURE(s.temperature);
+            const RowSample last{.row = 31, .sampling = s, .position = c->stack.position()};
+            CHECK(c->stack.sample(s) == c->stack.sample(std::span(&last, 1))[0]);
+        }
+    }
+
+    // docs/architecture.md § 3.6's row-sampling times: after a fresh traced 32-row Prefill each time (so the logits are
+    // read back, not cached), sample of the last n rows non-greedy, n = 1, 8, 32: wall, readback (sync) and host
+    // (sampling) ms, median of 5; then a 32-entry greedy list (the rows argmax) against a one-entry greedy list on the
+    // H row. Printed only: ≈ 1.5 s quiet.
+    TEST_CASE("HEAD: row sampling times, printed") {
+        BlocksCase c;
+        Timed t("HEAD: row sampling times, printed");
+        c->ref_moe.use(c->s2);
+        c->ref_engram.use(c->s2);
+        ttiom::perf::Breakdown bd;
+        testing::set_breakdown(c->stack, &bd);
+        struct Times {
+            std::vector<double> wall, sync, host;
+        };
+        // One fresh step, the device finished, then `list` sampled and timed.
+        const auto timed = [&](std::span<const RowSample> list, Times& times) {
+            c->stack.reset();
+            c->stack.run(golden_step(c->s2, Mode::Prefill, 0, 32));
+            (void)c->stack.logits();  // Logits::None: the wait for segment H, no readback
+            const ttiom::perf::Totals before = bd.totals();
+            const auto t0 = std::chrono::steady_clock::now();
+            (void)c->stack.sample(list);
+            const std::chrono::duration<double, std::milli> wall = std::chrono::steady_clock::now() - t0;
+            const ttiom::perf::Totals d = bd.totals() - before;
+            times.wall.push_back(wall.count());
+            times.sync.push_back(d[ttiom::perf::Part::sync]);
+            times.host.push_back(d[ttiom::perf::Part::sampling]);
+        };
+        constexpr int kRepeats = 5;
+        std::clog << "row sampling times (" << machine_load() << "), median of " << kRepeats << ":\n";
+        for (const auto& [what, s] :
+             {std::pair{
+                  "T 0.7, top_p 0.9, top_k 40", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}},
+              std::pair{"T 1", Sampling{.temperature = 1.0f, .seed = 1}}}) {
+            for (const int n : {1, 8, 32}) {
+                std::vector<RowSample> list;
+                for (int row = 32 - n; row < 32; ++row) {
+                    list.push_back(RowSample{.row = row, .sampling = s, .position = 1'000 + row});
+                }
+                Times times;
+                for (int i = 0; i < kRepeats; ++i) {
+                    timed(list, times);
+                }
+                std::clog << "  " << what << ", " << n << " rows: wall " << median(times.wall) << " ms, sync "
+                          << median(times.sync) << " ms, sampling " << median(times.host) << " ms\n";
+            }
+        }
+        std::vector<RowSample> greedy;
+        for (int row = 0; row < 32; ++row) {
+            greedy.push_back(RowSample{.row = row, .sampling = Sampling{.temperature = 0.0f}, .position = row});
+        }
+        Times all, one;
+        for (int i = 0; i < kRepeats; ++i) {
+            timed(greedy, all);
+            timed(std::span(greedy).last(1), one);
+        }
+        std::clog << "  greedy, 32 rows (rows argmax): wall " << median(all.wall) << " ms, sync " << median(all.sync)
+                  << " ms; greedy, the H row only: wall " << median(one.wall) << " ms, sync " << median(one.sync)
+                  << " ms\n";
+        testing::set_breakdown(c->stack, nullptr);
+        c->stack.reset();
     }
 
     // The only default device check of sample()'s two paths and of logits()'s sizes on the traced stack (spec § Default

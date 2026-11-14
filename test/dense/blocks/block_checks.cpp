@@ -308,23 +308,36 @@ struct AllocStep {
     GraphPeak peak;
 };
 
+constexpr const char* kChunkStep = "200-row chunk";  // allocates transients within the reserve
+
 std::vector<AllocStep> no_allocation_run(Blocks& b) {
     b.ref_moe.use(b.s2);
     b.ref_engram.use(b.s2);
     const Golden& g = b.s2;
-    std::array<Step, 3> steps{
-        golden_step(g, Mode::Decode, 0, 1), golden_step(g, Mode::Score, 1, 16), golden_step(g, Mode::Prefill, 0, 200)};
+    std::array<Step, 4> steps{
+        golden_step(g, Mode::Decode, 0, 1),
+        golden_step(g, Mode::Score, 1, 16),
+        golden_step(g, Mode::Prefill, 0, 32),
+        golden_step(g, Mode::Prefill, 0, 200)};
     steps[0].logits = ttiom::dense::Logits::Last;
     steps[1].logits = ttiom::dense::Logits::All;
-    steps[2].logits = ttiom::dense::Logits::Last;
-    const std::array<const char*, 3> names{"decode", "score window", "200-row chunk"};
+    steps[3].logits = ttiom::dense::Logits::Last;
+    const std::array<const char*, 4> names{"decode", "score window", "32-row step, rows argmax", kChunkStep};
     ttnn::MeshDevice& device = b.stack.device();
-    // HEAD: each run reads the logits and samples both ways (host buffers only).
+    // HEAD: each run reads the logits and samples both ways (host buffers only); the 32-row step also samples a
+    // 32-entry greedy list, which runs the rows argmax.
+    std::vector<ttiom::dense::RowSample> greedy_rows;
+    for (int row = 0; row < 32; ++row) {
+        greedy_rows.push_back({.row = row, .sampling = {.temperature = 0.0f}, .position = row});
+    }
     const auto run = [&](const Step& step) {
         b.stack.run(step);
         b.stack.logits();
         b.stack.sample({.temperature = 0.0f});
         b.stack.sample({.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1});
+        if (step.tokens.size() == 32) {
+            b.stack.sample(greedy_rows);
+        }
     };
     for (const Step& step : steps) {  // warm-up of each kind
         run(step);
@@ -368,7 +381,7 @@ void check_no_allocation(Blocks& b) {
         CAPTURE(s.name);
         CHECK(s.after.dram == s.before.dram);
         CHECK(s.after.l1 == s.before.l1);
-        if (i < 2) {
+        if (std::string_view(s.name) != kChunkStep) {
             CHECK(s.peak.buffer_allocations == 0);
         } else {
             CHECK(s.peak.dram_peak_bytes < static_cast<long long>(transient_reserve_bytes));

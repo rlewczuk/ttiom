@@ -30,6 +30,7 @@
 #include "dense/memory_report.hpp"
 #include "dense/model_args.hpp"
 #include "dense/points.hpp"
+#include "dense/sampling.hpp"
 #include "dense/stages/attention/indexer.hpp"
 #include "dense/stages/identity.hpp"
 #include "dense/stages/layer_stages.hpp"
@@ -289,6 +290,9 @@ void Runtime::capture() {
     s.host_tables = compute_step_tables(layers, 0, 0, kDecodeRows);
     s.tables.write(s.host_tables);
     traces.capture([&](SegmentId id) { segment(s, id); });
+    // The rows argmax's compile, on the zero logits: sample enqueues it eagerly after a step.
+    s.stages.head().warm();
+    tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
     reset();
     traces.stats().print_summary(std::clog);
 }
@@ -588,15 +592,33 @@ std::span<const float> LayerStack::logits() {
     return runtime_->last_shape->stages.head().logits(runtime_->last_step);
 }
 
+std::vector<int32_t> LayerStack::sample(std::span<const RowSample> entries) {
+    detail::Runtime& r = *runtime_;
+    if (r.last_shape == nullptr) {
+        throw std::logic_error("LayerStack::sample: no step has run");
+    }
+    const auto rows = static_cast<int>(r.last_step.tokens.size());
+    const std::vector<std::uint32_t>& head_row = r.last_shape->host_tables.head_row;
+    const auto h_row = static_cast<int>(std::find(head_row.begin(), head_row.end(), 0u) - head_row.begin());
+    const SampleReads reads = plan_sample_reads(entries, rows, h_row, r.last_shape->R != kDecodeRows);
+    {
+        const perf::Scope wait(r.config.breakdown, perf::Part::device_h);
+        tt::tt_metal::distributed::Finish(r.device.mesh_command_queue(0));
+    }
+    std::vector<int32_t> out(entries.size());
+    if (!entries.empty()) {
+        r.last_shape->stages.head().sample(entries, reads, out);
+    }
+    return out;
+}
+
 int32_t LayerStack::sample(const Sampling& sampling) {
     if (runtime_->last_shape == nullptr) {
         throw std::logic_error("LayerStack::sample: no step has run");
     }
-    {
-        const perf::Scope wait(runtime_->config.breakdown, perf::Part::device_h);
-        tt::tt_metal::distributed::Finish(runtime_->device.mesh_command_queue(0));
-    }
-    return runtime_->last_shape->stages.head().sample(sampling, runtime_->position);
+    const auto rows = static_cast<int>(runtime_->last_step.tokens.size());
+    const RowSample entry{.row = rows - 1, .sampling = sampling, .position = runtime_->position};
+    return sample(std::span(&entry, 1))[0];
 }
 
 void LayerStack::reset() { runtime_->reset(); }
@@ -659,6 +681,14 @@ const MemoryReport& memory_report(const LayerStack& stack) { return Access::runt
 void set_point_sink(LayerStack& stack, PointSink* sink) { Access::runtime(stack).sink = sink; }
 
 const Weights& weights(const LayerStack& stack) { return *Access::runtime(stack).weights; }
+
+void set_breakdown(LayerStack& stack, perf::Breakdown* bd) {
+    detail::Runtime& r = Access::runtime(stack);
+    r.config.breakdown = bd;
+    for (auto& s : r.shapes) {
+        s->env.breakdown = bd;
+    }
+}
 
 void set_replay(LayerStack& stack, bool on) { Access::runtime(stack).replay_on = on; }
 

@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <span>
 
@@ -22,5 +23,39 @@ void check_sampling(const Sampling&);
 // in that order whose cumulative p exceeds u · Σp, u = (splitmix64(sample_key(seed, position)) >> 11) · 2^-53.
 // Ties go to the lower id. check_sampling's errors; std::runtime_error for a non-finite logit or no logits.
 std::int32_t sample_logits(std::span<const float> logits, const Sampling&, std::int64_t position);
+
+// What LayerStack::sample(span) reads back for a list of rows (docs/architecture.md § 3.6): at most one span of ids and
+// one span of logits rows, each [min, max] of its entries' rows. Rows are the step's; the head's device row of
+// logits_rm is row - device_offset (0 at R = 32; rows - 1 after a chunk, whose head row is device row 0).
+struct SampleReads {
+    enum class From { none, argmax_out, argmax_rows };
+    bool rows_argmax = false;  // the eager 32-row argmax into argmax_rows runs first
+    From ids_from = From::none;
+    int id_first = 0, id_count = 0;
+    int logit_first = 0, logit_count = 0;
+    int device_offset = 0;
+
+    std::size_t id_bytes() const { return static_cast<std::size_t>(id_count) * sizeof(std::uint32_t); }
+    std::size_t logit_bytes(std::size_t vocab) const {
+        return static_cast<std::size_t>(logit_count) * vocab * sizeof(float);
+    }
+};
+
+// For a step of `rows` rows whose head row is h_row (`chunk`: a prefill chunk, more than 32 rows). Greedy entries all
+// on h_row read argmax_out; any other greedy entry runs the rows argmax, and then every greedy entry reads argmax_rows.
+// std::invalid_argument, per entry in list order: a row outside [0, rows), a chunk's row other than rows - 1, then
+// check_sampling's errors.
+SampleReads plan_sample_reads(std::span<const RowSample>, int rows, int h_row, bool chunk);
+
+// out[i] for entries[i]: a greedy entry ids[row - id_first], any other sample_logits of logits row row - logit_first
+// (logits: rows of `vocab`, vocab = logits.size() / the read count) at its position. Row after row, in list order.
+void sample_rows(
+    std::span<const RowSample> entries,
+    std::span<const std::uint32_t> ids,
+    int id_first,
+    std::span<const float> logits,
+    int logit_first,
+    std::span<std::int32_t> out,
+    std::size_t vocab);
 
 }  // namespace ttiom::dense

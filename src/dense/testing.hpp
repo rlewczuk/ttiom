@@ -41,6 +41,7 @@ const std::map<std::string, ttnn::Tensor, std::less<>>& shared(LayerStack&);  //
 const MemoryReport& memory_report(const LayerStack&);
 void set_point_sink(LayerStack&, PointSink*);  // null: no points
 const Weights& weights(const LayerStack&);
+void set_breakdown(LayerStack&, perf::Breakdown*);  // Config::breakdown after open; null: none
 void set_replay(LayerStack&, bool);  // on (the default): steps at R = 32 replay; off: every step runs eagerly
 const TraceStats& trace_stats(const LayerStack&);                    // the captures of open
 const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack&);  // theirs, in segment_order()

@@ -78,6 +78,12 @@ struct Sampling {  // temperature 0: greedy; top_k 0: off
     uint64_t seed = 0;
 };
 
+struct RowSample {  // one row of the last step to sample
+    int row;        // 0 .. rows-1 of that step; after a prefill chunk (> 32 rows) only rows-1
+    Sampling sampling;
+    int64_t position;  // the sampled token's position: the draw's key with sampling.seed
+};
+
 namespace detail {
 struct Runtime;
 struct Access;  // src/dense/testing.hpp
@@ -91,9 +97,12 @@ public:
     LayerStack(const LayerStack&) = delete;
     LayerStack& operator=(const LayerStack&) = delete;
 
-    void run(const Step&);               // embedding, blocks 0..39, head
-    std::span<const float> logits();     // host fp32, 1 or rows × 129280, as Step::logits asked
-    int32_t sample(const Sampling&);     // from the last row (§ Sampling)
+    void run(const Step&);            // embedding, blocks 0..39, head
+    std::span<const float> logits();  // host fp32, 1 or rows × 129280, as Step::logits asked
+    // One id per entry, in order, each as if sampled alone (docs/architecture.md § 3.6). std::logic_error before any
+    // step; std::invalid_argument for a row outside [0, rows), a chunk's row other than rows-1, or invalid settings.
+    std::vector<int32_t> sample(std::span<const RowSample>);
+    int32_t sample(const Sampling&);     // sample({{rows-1, s, position()}})[0]
     void reset();                        // empty sequence: KV, compressor and indexer state
     int64_t position() const;            // the next step's start_pos
     const MemoryReport& memory() const;  // what open allocated

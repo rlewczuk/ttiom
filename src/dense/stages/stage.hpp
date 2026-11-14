@@ -55,6 +55,10 @@ struct StageEnv {
     PointSink* points = nullptr;           // null in normal runs
     perf::Breakdown* breakdown = nullptr;  // Config::breakdown
 
+    // The per-row op forms of several Sessions (docs/architecture.md § 8.2.3), fixed at open: the 32-row shape at
+    // sessions > 1, where StepTables allocates the range tables. Every other call is v1's.
+    bool per_row() const { return R == 32 && layers.sessions() > 1; }
+
     void point(std::string_view name, int layer, ttnn::Tensor& t, const PointMap* map = nullptr) const {
         if (points != nullptr) {
             points->at_point(name, layer, t, rows, map);

@@ -9,9 +9,11 @@
 // head row takes its id from the rows argmax over all 32 rows of logits_rm, an eager op outside segment H: it costs
 // ≈ 1.5 ms against 50 µs for one row, which every one-session step would pay inside H (docs/architecture.md § 3.6).
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
@@ -155,7 +157,7 @@ public:
         switch (step.logits) {
             case Logits::None: return {};
             case Logits::Last: read_rows(last_row(rows), 1); return std::span<const float>(host_).first(vocab_);
-            case Logits::All: read_rows(0, rows); return std::span<const float>(host_).first(rows * vocab_);
+            case Logits::All: return step.logit_rows.empty() ? all_rows(rows) : marked_rows(step.logit_rows);
         }
         return {};
     }
@@ -215,6 +217,36 @@ private:
         const ttsl::SmallVector<std::uint32_t> begins{0, 0, last, 0}, ends{1, 1, last + 1, w}, step{1, 1, 1, 1};
         const ttsl::SmallVector<std::array<std::uint32_t, 2>> pad{{0, 0}, {0, 0}, {0, kHeadRows - 1}, {0, 0}};
         return ttnn::pad(ttnn::slice(t, begins, ends, step), pad, 0.0f);
+    }
+
+    std::span<const float> all_rows(int rows) {
+        read_rows(0, rows);
+        return std::span<const float>(host_).first(rows * vocab_);
+    }
+
+    // One readback of the span from the first marked row to the last, then the marked rows moved to the front in row
+    // order; sample() must not reuse the compacted rows.
+    std::span<const float> marked_rows(std::span<const std::uint8_t> marked) {
+        const auto on = [](std::uint8_t m) { return m != 0; };
+        const auto first = std::find_if(marked.begin(), marked.end(), on);
+        if (first == marked.end()) {
+            return {};
+        }
+        const auto last = std::find_if(marked.rbegin(), marked.rend(), on).base() - 1;
+        const auto f = static_cast<int>(first - marked.begin());
+        read_rows(f, static_cast<int>(last - first) + 1);
+        std::size_t n = 0;
+        for (auto it = first; it <= last; ++it) {
+            if (*it != 0) {
+                const auto row = static_cast<std::size_t>(it - first);
+                if (row != n) {
+                    std::memmove(&host_[n * vocab_], &host_[row * vocab_], vocab_ * sizeof(float));
+                }
+                ++n;
+            }
+        }
+        read_rows_ = 0;
+        return std::span<const float>(host_).first(n * vocab_);
     }
 
     // R = 32: the step's last valid row; a chunk: row 0.

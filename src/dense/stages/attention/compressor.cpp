@@ -22,6 +22,7 @@
 #include "dense/stages/attention/common.hpp"
 #include "ttiom/ops/block_norm.hpp"
 #include "ttiom/ops/rounding.hpp"
+#include "ttiom/ops/row_write.hpp"
 
 namespace ttiom::dense::attn {
 
@@ -50,7 +51,9 @@ Compressor::Compressor(StageEnv& env) :
     env.buffers.add("attn.latent", zeros(d, R, kLatent, bf16, tile));
     kv_ = zeros(d, R, kLatent, fp32, tile);
     score_ = zeros(d, R, kLatent, fp32, tile);
-    shift_ = zeros(d, R + 1, 2 * kLatent, fp32, rm);
+    if (!env.per_row()) {  // per_row's partner is KvState::partner
+        shift_ = zeros(d, R + 1, 2 * kLatent, fp32, rm);
+    }
     partner_kv_rm_ = zeros(d, R, kLatent, fp32, rm);
     partner_score_rm_ = zeros(d, R, kLatent, fp32, rm);
     tmp_ = zeros(d, R, kLatent, fp32, tile);
@@ -116,36 +119,41 @@ void Compressor::pool2(int layer) {
     pool_->run(x, weights, outs);
 
     // The partner of row r is row r - 1 of [slot 0; this step's rows]: slot 0 is copied before this step's state
-    // write, so row 0 pools with the previous step's last even row (or the reset 0 / -inf).
+    // write, so row 0 pools with the previous step's last even row (or the reset 0 / -inf). Several Sessions:
+    // partner_rows.
     ttnn::Tensor& state = env_.kv.state.compressor_state.at(layer);
-    ttnn::experimental::slice_write(
-        ttnn::slice(
-            state,
-            ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
-            ttsl::SmallVector<std::uint32_t>{1, 1, 1, 2 * kLatent},
-            step),
-        shift_,
-        {0, 0, 0, 0},
-        {1, 1, 1, 2 * kLatent},
-        step);
-    {
-        ttnn::Tensor kv_score = ttnn::untilize(ttnn::concat({kv_, score_}, -1));  // [R,1024] fp32 ROW_MAJOR
-        ttnn::experimental::slice_write(kv_score, shift_, {0, 0, 1, 0}, {1, 1, R + 1, 2 * kLatent}, step);
-        ttnn::slice(
+    if (env_.per_row()) {
+        partner_rows(layer, state);
+    } else {
+        ttnn::experimental::slice_write(
+            ttnn::slice(
+                state,
+                ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
+                ttsl::SmallVector<std::uint32_t>{1, 1, 1, 2 * kLatent},
+                step),
             shift_,
-            ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
-            ttsl::SmallVector<std::uint32_t>{1, 1, R, kLatent},
-            step,
-            std::nullopt,
-            partner_kv_rm_);
-        ttnn::slice(
-            shift_,
-            ttsl::SmallVector<std::uint32_t>{0, 0, 0, kLatent},
-            ttsl::SmallVector<std::uint32_t>{1, 1, R, 2 * kLatent},
-            step,
-            std::nullopt,
-            partner_score_rm_);
-        write_compressor_state(env_.kv, layer, kv_score);
+            {0, 0, 0, 0},
+            {1, 1, 1, 2 * kLatent},
+            step);
+        {
+            ttnn::Tensor kv_score = ttnn::untilize(ttnn::concat({kv_, score_}, -1));  // [R,1024] fp32 ROW_MAJOR
+            ttnn::experimental::slice_write(kv_score, shift_, {0, 0, 1, 0}, {1, 1, R + 1, 2 * kLatent}, step);
+            ttnn::slice(
+                shift_,
+                ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
+                ttsl::SmallVector<std::uint32_t>{1, 1, R, kLatent},
+                step,
+                std::nullopt,
+                partner_kv_rm_);
+            ttnn::slice(
+                shift_,
+                ttsl::SmallVector<std::uint32_t>{0, 0, 0, kLatent},
+                ttsl::SmallVector<std::uint32_t>{1, 1, R, 2 * kLatent},
+                step,
+                std::nullopt,
+                partner_score_rm_);
+            write_compressor_state(env_.kv, layer, kv_score);
+        }
     }
 
     // w = softmax([s_partner, s_self]) per element, pooled = kv_partner·w0 + kv_self·w1, in fp32 in REF's order
@@ -165,6 +173,32 @@ void Compressor::pool2(int layer) {
     ttnn::multiply(kv_p, s_p, std::nullopt, std::nullopt, kv_p);
     ttnn::multiply(kv_, score_, std::nullopt, std::nullopt, kv_);
     ttnn::add(kv_p, kv_, std::nullopt, std::nullopt, kv_);
+}
+
+// Row r's partner is row r - 1 of its own Session, or at a Session's first row its state slot 2s, gathered in
+// KvState::partner (A) before this step's state write; then A's halves as v1's shift_ ones.
+void Compressor::partner_rows(int layer, const ttnn::Tensor& state) {
+    const auto R = static_cast<std::uint32_t>(env_.R);
+    const ttsl::SmallVector<std::uint32_t> step{1, 1, 1, 1};
+    const ttnn::Tensor& A = *env_.kv.state.partner;
+    ttnn::Tensor kv_score = ttnn::untilize(ttnn::concat({kv_, score_}, -1));  // [R,1024] fp32 ROW_MAJOR
+    ops::write_rows(kv_score, env_.tables.partner_rows2(), A, 0);
+    ops::write_rows(state, env_.tables.state_src2(), A, 0);
+    ttnn::slice(
+        A,
+        ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
+        ttsl::SmallVector<std::uint32_t>{1, 1, R, kLatent},
+        step,
+        std::nullopt,
+        partner_kv_rm_);
+    ttnn::slice(
+        A,
+        ttsl::SmallVector<std::uint32_t>{0, 0, 0, kLatent},
+        ttsl::SmallVector<std::uint32_t>{1, 1, R, 2 * kLatent},
+        step,
+        std::nullopt,
+        partner_score_rm_);
+    write_compressor_state(env_.kv, layer, kv_score);
 }
 
 }  // namespace ttiom::dense::attn

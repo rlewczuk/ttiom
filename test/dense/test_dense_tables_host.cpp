@@ -1502,3 +1502,29 @@ TEST_CASE("changed_tables at 4 Sessions: a first step from the allocation writes
     }
     CHECK(changed_tables(step, step) == 0);
 }
+
+TEST_CASE("restarted_sessions: each Session whose first row is at position 0; v1's start_pos 0") {
+    using ttiom::dense::restarted_sessions;
+    RowStep r;
+    r.add(2, 5, 3, Mode::Prefill).add(1, 0, 4, Mode::Prefill).add(3, 9, 1, Mode::Decode).add(0, 0, 1, Mode::Decode);
+    CHECK(restarted_sessions(r.step()) == std::vector<int>{1, 0});
+    RowStep later;
+    later.add(1, 1, 2, Mode::Prefill);  // position 0 only past its first row: no restart
+    CHECK(restarted_sessions(later.step()).empty());
+    const std::vector<std::int32_t> tokens(3, 7);
+    CHECK(restarted_sessions(Step{Mode::Prefill, tokens, 0, Logits::Last}) == std::vector<int>{0});
+    CHECK(restarted_sessions(Step{Mode::Prefill, tokens, 12, Logits::Last}).empty());
+}
+
+TEST_CASE("advance_positions: each Session's last row + 1, the others unchanged; v1's start_pos + rows") {
+    using ttiom::dense::advance_positions;
+    RowStep r;
+    r.add(2, 5, 3, Mode::Prefill).add(1, 0, 4, Mode::Prefill).add(2, 8, 1, Mode::Decode);
+    std::vector<std::int64_t> positions{11, 0, 5, 40};
+    advance_positions(r.step(), positions);
+    CHECK(positions == std::vector<std::int64_t>{11, 4, 9, 40});
+    const std::vector<std::int32_t> tokens(3, 7);
+    std::vector<std::int64_t> one{12};
+    advance_positions(Step{Mode::Prefill, tokens, 12, Logits::Last}, one);
+    CHECK(one == std::vector<std::int64_t>{15});
+}

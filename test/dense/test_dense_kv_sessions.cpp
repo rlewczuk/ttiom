@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // KV on the device at several Sessions (002-ENGINE/BATCH/ROWS/KV): the KvState of § 8.2.2's layout with § 8.2.1's
-// step and copy buffers, its bytes by B0's rule, reset(session), position(session), run()'s guard and the memory
-// report at 32 × 16K. Opens with identity stages and no weights, one stack at a time. Expected shapes and bytes come
-// from docs/architecture.md § 8.2.1–8.2.2 and B0's rule (DESIGN/experiments/B0/batch_budget.py), never from
+// step and copy buffers, its bytes by B0's rule, reset(session), position(session), run()'s guard of > 32 rows and the
+// memory report at 32 × 16K. Opens with identity stages and no weights, one stack at a time. Expected shapes and bytes
+// come from docs/architecture.md § 8.2.1–8.2.2 and B0's rule (DESIGN/experiments/B0/batch_budget.py), never from
 // LayerTable or KvState.
 
 #include <doctest/doctest.h>
@@ -324,16 +324,18 @@ TEST_CASE("reset(session) at four Sessions writes that Session's compressor slot
     CHECK_THROWS_AS(static_cast<void>(stack.position(-1)), std::invalid_argument);
 }
 
-TEST_CASE("The guard: run() at four Sessions throws std::logic_error before any hook phase") {
+TEST_CASE(
+    "The guard: a 33-row Prefill step of one Session at four Sessions throws std::logic_error before any hook "
+    "phase") {
     const Config config{.context_length = 4'096, .chunk_tokens = 2'048, .sessions = 4};
     LayerStack& stack = stack_for(config);
     opened().log.calls.clear();
-    const std::vector<std::int32_t> tokens{17};
-    const Step step{.mode = Mode::Decode, .tokens = tokens, .start_pos = 0, .logits = Logits::Last};
+    const std::vector<std::int32_t> tokens(33, 17);
+    const Step step{.mode = Mode::Prefill, .tokens = tokens, .start_pos = 0, .logits = Logits::Last};
     const std::vector<std::int64_t> positions(4, 0);
     const auto args = ttiom::dense::ModelArgs::parse(
         model_dir().device_pack().metadata().get<std::string>("ttiom-pack.config.inference"));
-    CHECK(ttiom::dense::check_step(step, positions, config, args.vocab_size) == 32);  // a valid step
+    CHECK(ttiom::dense::check_step(step, positions, config, args.vocab_size) == 2'048);  // a valid step
     CHECK_THROWS_AS(stack.run(step), std::logic_error);
     CHECK(opened().log.calls.empty());
 }

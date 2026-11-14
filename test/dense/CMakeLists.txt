@@ -179,7 +179,7 @@ target_link_libraries(test_dense_runtime
 
 ttiom_add_test(NAME device_dense_runtime COMMAND test_dense_runtime LABEL device NEEDS TTIOM_MODEL_DIR)
 
-# KV at several Sessions (BATCH/ROWS/KV): the layout, its bytes, reset(session), run()'s guard, 32 × 16K's memory;
+# KV at several Sessions (BATCH/ROWS/KV): the layout, its bytes, reset(session), run()'s guard of > 32 rows, 32 × 16K's memory;
 # exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
 add_executable(test_dense_kv_sessions
         test_dense_kv_sessions.cpp
@@ -403,3 +403,23 @@ target_link_libraries(test_dense_dram_sharded_host
 )
 
 ttiom_add_test(NAME dense_dram_sharded_host COMMAND test_dense_dram_sharded_host LABEL host)
+
+# ATTENTION (BATCH/ROWS): the per-row top-k and the scorer over the span on synthetic tensors, then one LayerStack at
+# four Sessions (blocks' weights, zero MoE): the compressor's partner and state, logit_rows and the guard, each
+# against the same rows alone; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
+add_executable(test_dense_rows
+        test_dense_rows.cpp
+)
+
+target_include_directories(test_dense_rows
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/blocks
+)
+
+target_link_libraries(test_dense_rows
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_rows COMMAND test_dense_rows LABEL device NEEDS TTIOM_MODEL_DIR)

@@ -33,16 +33,20 @@ ttnn::Tensor score_block(
     const ttnn::Tensor& row_kv_len);
 
 // The top-512 (model.py 578-581): scores [1,1,B,T] bf16 (any layout), valid_len [1,1] u32 ROW_MAJOR (columns from it on
-// are not read). [1,1,B,512] u32 ROW_MAJOR in score order, -inf picks and missing ones kSentinel.
-ttnn::Tensor top512(const ttnn::Tensor& scores, const ttnn::Tensor& valid_len);
+// are not read). [1,1,B,512] u32 ROW_MAJOR in score order, -inf picks and missing ones kSentinel. With ranges ([B, 2]
+// u32, a row's (start, length)) each row searches its own range instead, its ids absolute; valid_len is unused.
+ttnn::Tensor top512(const ttnn::Tensor& scores, const ttnn::Tensor& valid_len, const ttnn::Tensor* ranges = nullptr);
 
 // What one index source's block needs beyond its scores, by its layer's Candidates kind: computes reads pin (the whole
 // [R] u32 ROW_MAJOR candidate_pin) and writes candidates; applies reads candidates; candidates [1,1,R,2048] u32
-// ROW_MAJOR, the whole step's.
+// ROW_MAJOR, the whole step's. Rows of several Sessions (StageEnv::per_row) also set ranges (the [R, 2] ranges of the
+// source's ratio), block_ranges (block_ranges1) and region (the group's stride): each op then takes its range form.
 struct IndexBlock {
     Candidates kind = Candidates::none;
     const ttnn::Tensor* pin = nullptr;
     ttnn::Tensor* candidates = nullptr;
+    const ttnn::Tensor *ranges = nullptr, *block_ranges = nullptr;
+    std::uint32_t region = 0;
 };
 
 // The query rows first .. first+B of an index source (model.py 557-581): score_block(q8, k, weights, valid_len,

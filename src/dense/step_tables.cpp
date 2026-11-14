@@ -651,4 +651,35 @@ int check_step(const Step& step, std::span<const std::int64_t> positions, const 
     return R;
 }
 
+std::vector<int> restarted_sessions(const Step& step) {
+    if (step.sessions.empty()) {
+        return step.start_pos == 0 ? std::vector<int>{0} : std::vector<int>{};
+    }
+    std::vector<int> out;
+    std::vector<bool> seen;
+    for (std::size_t i = 0; i < step.tokens.size(); ++i) {
+        const auto s = static_cast<std::size_t>(step.sessions[i]);
+        if (s >= seen.size()) {
+            seen.resize(s + 1, false);
+        }
+        if (!seen[s]) {
+            seen[s] = true;
+            if (step.positions[i] == 0) {
+                out.push_back(static_cast<int>(s));
+            }
+        }
+    }
+    return out;
+}
+
+void advance_positions(const Step& step, std::span<std::int64_t> positions) {
+    if (step.sessions.empty()) {
+        positions[0] = step.start_pos + static_cast<std::int64_t>(step.tokens.size());
+        return;
+    }
+    for (std::size_t i = 0; i < step.tokens.size(); ++i) {
+        positions[static_cast<std::size_t>(step.sessions[i])] = step.positions[i] + 1;
+    }
+}
+
 }  // namespace ttiom::dense

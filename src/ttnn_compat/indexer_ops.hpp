@@ -5,8 +5,10 @@
 // ttnn::experimental::indexer_score_dsa and topk_large_indices are exported by _ttnncpp.so, but their installed
 // headers include files the packages do not ship (transformer/sdpa/device/block_cyclic_layout.hpp,
 // topk_large_indices' kernels/ headers; docs/architecture.md § Open issues, TTMETAL-DEV-HEADERS). The declarations of
-// the installed commit's indexer_score_device_operation{,_types}.hpp and topk_large_indices_device_operation.hpp,
-// down to what ttiom calls; drop this file once the headers build.
+// the installed commit's (cf8eb37690) indexer_score_device_operation{,_types}.hpp and
+// topk_large_indices_device_operation.hpp, down to what ttiom calls; drop this file once the headers build. Only the
+// 10-parameter topk_large_indices is declared: _ttnncpp.so also exports the 9-parameter one, and two declarations
+// with defaults would make every call ambiguous.
 
 #include <cstddef>
 #include <cstdint>
@@ -56,6 +58,10 @@ Tensor indexer_score_dsa(
 
 // The k largest of each row of a bf16 ROW_MAJOR input: [.., k] u32 ROW_MAJOR indices, score descending, -inf lanes
 // 0xFFFFFFFF; with valid_length_tensor (one u32, all rows) the columns from it on are not read.
+// row_range_tensor: per-row search windows, an [R, 2] UINT32 row-major DRAM tensor, R = the flattened row count, row
+// r holding (start_r, length_r). Row r searches columns [start_r, start_r + length_r) only, clamped to the row, and
+// its ids are absolute column ids. start_r must be a multiple of 8; length 0 gives k sentinels. Read on the device at
+// each dispatch (trace-safe). Excludes valid_length, valid_length_tensor, valid_length_offset and valid_end_tensor.
 Tensor topk_large_indices(
     const Tensor& input_tensor,
     uint32_t k,
@@ -65,6 +71,7 @@ Tensor topk_large_indices(
     const std::optional<tt::tt_metal::SubDeviceId>& subdevice_id = std::nullopt,
     const std::optional<CoreRangeSet>& sub_core_grid = std::nullopt,
     const std::optional<Tensor>& valid_end_tensor = std::nullopt,
-    std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt);
+    std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt,
+    const std::optional<Tensor>& row_range_tensor = std::nullopt);
 
 }  // namespace ttnn::experimental

@@ -86,7 +86,14 @@ public:
         switch (step.logits) {
             case Logits::None: return {};
             case Logits::Last: return all.first(vocab_);
-            case Logits::All: return all.first(step.tokens.size() * vocab_);
+            case Logits::All:
+                return all.first(
+                    (step.logit_rows.empty() ? step.tokens.size()
+                                             : static_cast<std::size_t>(std::count_if(
+                                                   step.logit_rows.begin(),
+                                                   step.logit_rows.end(),
+                                                   [](std::uint8_t m) { return m != 0; }))) *
+                    vocab_);
         }
         return {};
     }

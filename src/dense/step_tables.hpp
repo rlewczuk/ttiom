@@ -98,6 +98,14 @@ HostStepTables compute_step_tables(const LayerTable&, const Step&, int R);
 // v1's step: rows rows of Session 0 at start_pos + i.
 HostStepTables compute_step_tables(const LayerTable&, std::int64_t start_pos, int rows, int R);
 
+// The Sessions run() resets before the step's writes (docs/architecture.md § 8.2.2), in row order: each whose first
+// row is at position 0; with empty per-row fields {0} iff start_pos is 0.
+std::vector<int> restarted_sessions(const Step&);
+
+// positions[s] after the step: each Session's last row's position + 1, Sessions without rows unchanged; with empty
+// per-row fields positions[0] = start_pos + rows.
+void advance_positions(const Step&, std::span<std::int64_t> positions);
+
 // A step's shape R: 32 when rows <= 32, else chunk_tokens (docs/architecture.md § 3.1).
 inline int step_shape(std::int64_t rows, int chunk_tokens) { return rows <= 32 ? 32 : chunk_tokens; }
 

@@ -217,6 +217,11 @@ void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos
         block.pin = &env_.tables.candidate_pin();
         block.candidates = &b.get("attn.candidates");
     }
+    if (env_.per_row()) {  // R = 32 = B: the [32, 2] tables whole, first = 0
+        block.ranges = &env_.tables.ranges(ratio);
+        block.block_ranges = &env_.tables.block_ranges1();
+        block.region = static_cast<std::uint32_t>(env_.layers.groups()[info.kv_group].stride);
+    }
     // The score probe: the masked scores of the step's visible columns (eager only), all of them below the op's
     // valid prefix; with none visible, -inf.
     std::uint32_t probe_width = 0;

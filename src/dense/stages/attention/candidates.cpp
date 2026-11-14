@@ -49,7 +49,20 @@ ttnn::Tensor score_block(
         row_kv_len);
 }
 
-ttnn::Tensor top512(const ttnn::Tensor& scores, const ttnn::Tensor& valid_len) {
+ttnn::Tensor top512(const ttnn::Tensor& scores, const ttnn::Tensor& valid_len, const ttnn::Tensor* ranges) {
+    if (ranges != nullptr) {
+        return ttnn::experimental::topk_large_indices(
+            rm(scores),
+            kIndexTopk,
+            std::nullopt,
+            std::nullopt,
+            0,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            std::nullopt,
+            *ranges);
+    }
     return ttnn::experimental::topk_large_indices(rm(scores), kIndexTopk, std::nullopt, valid_len);
 }
 
@@ -64,16 +77,34 @@ ttnn::Tensor index_block(
     ttnn::Tensor& picks) {
     const std::uint32_t B = q8.logical_shape()[2];
     ttnn::Tensor scores = score_block(q8, k, weights, valid_len, visible);
+    const bool ranged = block.ranges != nullptr;
     if (block.kind == Candidates::computes) {
-        ttnn::Tensor maxima = ops::candidate_block_maxima(scores, valid_len, *block.pin, first);
-        const ttnn::Tensor blocks = ttnn::experimental::topk_large_indices(maxima, kCandidateTopBlocks);
+        ttnn::Tensor maxima =
+            ranged ? ops::candidate_block_maxima(scores, ops::RowRanges{*block.ranges, block.region}, *block.pin, first)
+                   : ops::candidate_block_maxima(scores, valid_len, *block.pin, first);
+        const ttnn::Tensor blocks = ranged ? ttnn::experimental::topk_large_indices(
+                                                 maxima,
+                                                 kCandidateTopBlocks,
+                                                 std::nullopt,
+                                                 std::nullopt,
+                                                 0,
+                                                 std::nullopt,
+                                                 std::nullopt,
+                                                 std::nullopt,
+                                                 std::nullopt,
+                                                 *block.block_ranges)
+                                           : ttnn::experimental::topk_large_indices(maxima, kCandidateTopBlocks);
         maxima.deallocate();
         ttnn::experimental::slice_write(
             blocks, *block.candidates, {0, 0, first, 0}, {1, 1, first + B, kCandidateTopBlocks}, kStep);
     } else if (block.kind == Candidates::applies) {
-        ops::mask_candidate_blocks(scores, valid_len, *block.candidates, first);
+        if (ranged) {
+            ops::mask_candidate_blocks(scores, ops::RowRanges{*block.ranges, block.region}, *block.candidates, first);
+        } else {
+            ops::mask_candidate_blocks(scores, valid_len, *block.candidates, first);
+        }
     }
-    const ttnn::Tensor top = top512(scores, valid_len);
+    const ttnn::Tensor top = top512(scores, valid_len, block.ranges);
     ttnn::experimental::slice_write(top, picks, {0, 0, first, 0}, {1, 1, first + B, kIndexTopk}, kStep);
     return scores;
 }

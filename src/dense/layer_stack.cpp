@@ -155,8 +155,12 @@ struct Runtime {
     MemoryReport report;
     PointSink* sink = nullptr;
     std::vector<std::int64_t> positions;  // per Session
-    std::vector<std::int32_t> last_tokens;
-    Step last_step{};  // tokens in last_tokens
+    // last_step's owned spans
+    std::vector<std::int32_t> last_tokens, last_sessions;
+    std::vector<std::int64_t> last_positions;
+    std::vector<Mode> last_modes;
+    std::vector<std::uint8_t> last_logit_rows;
+    Step last_step{};
     Shape* last_shape = nullptr;
     bool replay_on = true;
     Traces traces{device};  // last: its destructor releases the traces before any buffer goes
@@ -445,12 +449,12 @@ void Runtime::segment(Shape& s, SegmentId id) {
 }
 
 void Runtime::run(const Step& step) {
-    if (config.sessions > 1) {
-        throw std::logic_error("LayerStack::run: sessions > 1 needs ROWS/ATTENTION");
-    }
     const int R = check_step(step, positions, config, args.vocab_size);
-    if (step.start_pos == 0) {
-        reset(0);
+    if (config.sessions > 1 && R != kDecodeRows) {
+        throw std::logic_error("LayerStack::run: a step of > 32 rows at sessions > 1 needs ROWS/CHUNK-RING");
+    }
+    for (const int session : restarted_sessions(step)) {
+        reset(session);
     }
     Shape& s = shape(R);
     perf::Breakdown* bd = config.breakdown;
@@ -472,7 +476,7 @@ void Runtime::run(const Step& step) {
 
     {
         const perf::Scope upload(bd, perf::Part::sync);
-        s.host_tables = compute_step_tables(layers, step.start_pos, rows, R);
+        s.host_tables = compute_step_tables(layers, step, R);
         perf::count_writes(bd, perf::Write::p, s.tables.write(s.host_tables));
         write_e0(s, step.tokens);
     }
@@ -561,9 +565,21 @@ void Runtime::run(const Step& step) {
     if (sink != nullptr) {
         sink->step_end();
     }
-    positions[0] = step.start_pos + rows;
+    advance_positions(step, positions);
     last_tokens.assign(step.tokens.begin(), step.tokens.end());
-    last_step = Step{.mode = step.mode, .tokens = last_tokens, .start_pos = step.start_pos, .logits = step.logits};
+    last_sessions.assign(step.sessions.begin(), step.sessions.end());
+    last_positions.assign(step.positions.begin(), step.positions.end());
+    last_modes.assign(step.modes.begin(), step.modes.end());
+    last_logit_rows.assign(step.logit_rows.begin(), step.logit_rows.end());
+    last_step = Step{
+        .mode = step.mode,
+        .tokens = last_tokens,
+        .start_pos = step.start_pos,
+        .logits = step.logits,
+        .sessions = last_sessions,
+        .positions = last_positions,
+        .modes = last_modes,
+        .logit_rows = last_logit_rows};
     last_shape = &s;
 }
 
@@ -625,8 +641,10 @@ int32_t LayerStack::sample(const Sampling& sampling) {
     if (runtime_->last_shape == nullptr) {
         throw std::logic_error("LayerStack::sample: no step has run");
     }
-    const auto rows = static_cast<int>(runtime_->last_step.tokens.size());
-    const RowSample entry{.row = rows - 1, .sampling = sampling, .position = runtime_->positions[0]};
+    const Step& last = runtime_->last_step;
+    const auto rows = static_cast<int>(last.tokens.size());
+    const auto session = static_cast<std::size_t>(last.sessions.empty() ? 0 : last.sessions.back());
+    const RowSample entry{.row = rows - 1, .sampling = sampling, .position = runtime_->positions[session]};
     return sample(std::span(&entry, 1))[0];
 }
 

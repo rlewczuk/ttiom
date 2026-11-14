@@ -16,6 +16,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "dense/kv_state.hpp"
 #include "dense/layer_table.hpp"
 #include "dense/model_args.hpp"
 #include "dense/step_tables.hpp"
@@ -28,6 +29,7 @@ using ttiom::dense::compute_step_tables;
 using ttiom::dense::Config;
 using ttiom::dense::HostStepTables;
 using ttiom::dense::kSentinel;
+using ttiom::dense::kv_session_bytes;
 using ttiom::dense::KvGroup;
 using ttiom::dense::kWindow;
 using ttiom::dense::LayerInfo;
@@ -302,6 +304,26 @@ TEST_CASE("LayerTable Session layout rejects bad Session counts, Session indices
         CHECK_THROWS_AS(static_cast<void>(four.index_key_rows(layer)), std::invalid_argument);
         CHECK_THROWS_AS(static_cast<void>(four.tile_copy_rows(layer)), std::invalid_argument);
     }
+}
+
+// docs/architecture.md § 8.2.1's per-Session items: rings 40 × R_s × 1,024 B, compressed KV stride_r × 1,024 B,
+// index keys stride_r × 256 B, their bfp8_b TILE copy stride_r × 136 B, compressor state 3 × 2 × 4,096 B.
+TEST_CASE("kv_session_bytes: one Session's rows × row bytes") {
+    // strides 2,048 (ratio 2, three sources) and 4,096 (ratio 1): 10,240 rows
+    CHECK(
+        kv_session_bytes(LayerTable::build(model_args(), 4'096, 2'048, 4)) ==
+        40 * 160 * 1'024 + 10'240 * 1'024 + 10'240 * (256 + 136) + 3 * 2 * 4'096);
+    CHECK(kv_session_bytes(LayerTable::build(model_args(), 4'096, 2'048, 4)) == 21'078'016);
+    // strides 8,192 and 16,384: 40,960 rows
+    CHECK(
+        kv_session_bytes(LayerTable::build(model_args(), 16'384, 2'048, 32)) ==
+        40 * 160 * 1'024 + 40'960 * 1'024 + 40'960 * (256 + 136) + 3 * 2 * 4'096);
+    CHECK(kv_session_bytes(LayerTable::build(model_args(), 16'384, 2'048, 32)) == 64'577'536);
+    // one Session: v1's rings of S = 2,176
+    CHECK(
+        kv_session_bytes(LayerTable::build(model_args(), 4'096, 2'048, 1)) ==
+        40 * 2'176 * 1'024 + 10'240 * 1'024 + 10'240 * (256 + 136) + 3 * 2 * 4'096);
+    CHECK(kv_session_bytes(LayerTable::build(model_args(), 4'096, 2'048, 1)) == 103'653'376);
 }
 
 TEST_CASE("LayerTable ring slots are 128 + max(32, chunk_tokens)") {

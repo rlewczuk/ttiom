@@ -36,7 +36,7 @@ std::unique_ptr<LayerStack> open(
     ttnn::MeshDevice&, const ModelDir&, const Config&, MoeHook&, EngramHook*, const OpenOptions&);
 Buffers& buffers(LayerStack&, int R);  // std::out_of_range for a shape the stack lacks
 const LayerTable& layer_table(const LayerStack&);
-KvState& kv_state(LayerStack&);                                               // session 0
+KvState& kv_state(LayerStack&);                                               // every Session's
 const std::map<std::string, ttnn::Tensor, std::less<>>& shared(LayerStack&);  // StageEnv::shared
 const MemoryReport& memory_report(const LayerStack&);
 void set_point_sink(LayerStack&, PointSink*);  // null: no points
@@ -47,8 +47,7 @@ const TraceStats& trace_stats(const LayerStack&);                    // the capt
 const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack&);  // theirs, in segment_order()
 
 // open's first check: std::invalid_argument for a Config or model DENSE does not run (chunk_tokens: a multiple of 32
-// of at least 32, and of 256 when over 256; sessions in [1, kMaxSessions]); std::logic_error for sessions > 1, which
-// nothing allocates yet.
+// of at least 32, and of 256 when over 256; sessions in [1, kMaxSessions]).
 void check_open(const Config&, const ModelArgs&);
 
 }  // namespace ttiom::dense::testing

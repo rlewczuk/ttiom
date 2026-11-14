@@ -35,13 +35,13 @@ void check_tile_copies(ttiom::dense::LayerStack& stack) {
     namespace attn = ttiom::dense::attn;
     namespace testing = ttiom::dense::testing;
     ttnn::MeshDevice& device = stack.device();
-    const auto& shared = testing::shared(stack);
     const ttnn::Tensor zero =
         attn::filled(device, 32, 128, bfloat16(0.0f), ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR);
     int checked = 0;
+    const auto& tiles = testing::kv_state(stack).index_key_tiles;
     for (const auto& [source, keys] : testing::kv_state(stack).index_keys) {
-        const auto copy = shared.find("attn.index_k_tile." + std::to_string(source));
-        if (copy == shared.end()) {
+        const auto copy = tiles.find(source);
+        if (copy == tiles.end()) {
             continue;
         }
         CAPTURE(source);

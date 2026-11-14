@@ -97,15 +97,20 @@ public:
     LayerStack(const LayerStack&) = delete;
     LayerStack& operator=(const LayerStack&) = delete;
 
-    void run(const Step&);            // embedding, blocks 0..39, head
+    // embedding, blocks 0..39, head. std::logic_error at sessions > 1 until ROWS/ATTENTION.
+    void run(const Step&);
     std::span<const float> logits();  // host fp32, 1 or rows × 129280, as Step::logits asked
     // One id per entry, in order, each as if sampled alone (docs/architecture.md § 3.6). std::logic_error before any
     // step; std::invalid_argument for a row outside [0, rows), a chunk's row other than rows-1, or invalid settings.
     std::vector<int32_t> sample(std::span<const RowSample>);
-    int32_t sample(const Sampling&);     // sample({{rows-1, s, position()}})[0]
-    void reset();                        // empty sequence: KV, compressor and indexer state
-    int64_t position() const;            // the next step's start_pos
-    const MemoryReport& memory() const;  // what open allocated
+    int32_t sample(const Sampling&);  // sample({{rows-1, s, position()}})[0]
+    // Session `session`'s empty sequence: its compressor state and position (its KV rows are hidden by the counts).
+    // std::invalid_argument for a session outside [0, sessions).
+    void reset(int session);
+    void reset();                         // reset(0)
+    int64_t position(int session) const;  // the Session's next start_pos; std::invalid_argument as reset
+    int64_t position() const;             // position(0)
+    const MemoryReport& memory() const;   // what open allocated; the KV per Session and in all
     ttnn::MeshDevice& device();
 
 private:

@@ -148,13 +148,13 @@ struct Runtime {
     std::shared_ptr<const EmbeddingTable> embedding;
     std::unique_ptr<Weights> weights;
     StageChoice choice;                                       // StageEnv::real of every shape
-    std::vector<KvState> kv;                                  // per session index; v1 has session 0
+    KvState kv;                                               // every Session's
     std::map<std::string, ttnn::Tensor, std::less<>> shared;  // StageEnv::shared; before shapes, so it outlives them
     std::vector<std::unique_ptr<Shape>> shapes;
     std::optional<Context> context;
     MemoryReport report;
     PointSink* sink = nullptr;
-    std::int64_t position = 0;
+    std::vector<std::int64_t> positions;  // per Session
     std::vector<std::int32_t> last_tokens;
     Step last_step{};  // tokens in last_tokens
     Shape* last_shape = nullptr;
@@ -169,7 +169,7 @@ struct Runtime {
     }
 
     void run(const Step&);
-    void reset();
+    void reset(int s);
     void write_e0(Shape&, std::span<const std::int32_t> tokens);
     void read_staging(Shape&, int rows);
     // Device work only, hook device phases included, so TRACE can wrap them in capture and replay.
@@ -220,12 +220,18 @@ Runtime::Runtime(
         device, [&] { weights = std::make_unique<Weights>(device, pack, options.weight_layers, options.top_weights); });
     choice = choose_stages(
         args.n_layers, [&w = *weights](int L) { return w.has_layer(L); }, weights->has_top(), options.identity_stages);
-    report.kv = measure(device, [&] { kv.push_back(allocate_kv_state(device, layers, ttnn::DataType::BFLOAT16)); });
+    positions.assign(static_cast<std::size_t>(config.sessions), 0);
+    std::size_t tile = 0;
+    const std::size_t kv_all =
+        measure(device, [&] { kv = allocate_kv_state(device, layers, ttnn::DataType::BFLOAT16, &tile); });
+    report.kv = kv_all - tile;
+    report.kv_tile = tile;
+    report.kv_session = kv_session_bytes(layers);
+    report.kv_shared = report.kv_all() - (static_cast<std::size_t>(config.sessions) * report.kv_session);
     report.activations = measure(device, [&] {
         for (int R : {kDecodeRows, config.chunk_tokens}) {
             if (shapes.empty() || shapes.back()->R != R) {
-                shapes.push_back(
-                    std::make_unique<Shape>(device, args, *weights, layers, kv.front(), choice, shared, R));
+                shapes.push_back(std::make_unique<Shape>(device, args, *weights, layers, kv, choice, shared, R));
             }
         }
     });
@@ -293,7 +299,9 @@ void Runtime::capture() {
     // The rows argmax's compile, on the zero logits: sample enqueues it eagerly after a step.
     s.stages.head().warm();
     tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
-    reset();
+    for (int session = 0; session < config.sessions; ++session) {
+        reset(session);
+    }
     traces.stats().print_summary(std::clog);
 }
 
@@ -306,11 +314,9 @@ Shape& Runtime::shape(int R) {
     throw std::out_of_range("LayerStack: no shape of " + std::to_string(R) + " rows");
 }
 
-void Runtime::reset() {
-    position = 0;
-    for (KvState& state : kv) {
-        reset_compressor_state(state);
-    }
+void Runtime::reset(int s) {
+    reset_session_state(kv, s);
+    positions[static_cast<std::size_t>(s)] = 0;
 }
 
 void Runtime::write_e0(Shape& s, std::span<const std::int32_t> tokens) {
@@ -439,9 +445,12 @@ void Runtime::segment(Shape& s, SegmentId id) {
 }
 
 void Runtime::run(const Step& step) {
-    const int R = check_step(step, std::span<const std::int64_t>(&position, 1), config, args.vocab_size);
+    if (config.sessions > 1) {
+        throw std::logic_error("LayerStack::run: sessions > 1 needs ROWS/ATTENTION");
+    }
+    const int R = check_step(step, positions, config, args.vocab_size);
     if (step.start_pos == 0) {
-        reset();
+        reset(0);
     }
     Shape& s = shape(R);
     perf::Breakdown* bd = config.breakdown;
@@ -552,7 +561,7 @@ void Runtime::run(const Step& step) {
     if (sink != nullptr) {
         sink->step_end();
     }
-    position = step.start_pos + rows;
+    positions[0] = step.start_pos + rows;
     last_tokens.assign(step.tokens.begin(), step.tokens.end());
     last_step = Step{.mode = step.mode, .tokens = last_tokens, .start_pos = step.start_pos, .logits = step.logits};
     last_shape = &s;
@@ -617,13 +626,35 @@ int32_t LayerStack::sample(const Sampling& sampling) {
         throw std::logic_error("LayerStack::sample: no step has run");
     }
     const auto rows = static_cast<int>(runtime_->last_step.tokens.size());
-    const RowSample entry{.row = rows - 1, .sampling = sampling, .position = runtime_->position};
+    const RowSample entry{.row = rows - 1, .sampling = sampling, .position = runtime_->positions[0]};
     return sample(std::span(&entry, 1))[0];
 }
 
-void LayerStack::reset() { runtime_->reset(); }
+namespace {
 
-int64_t LayerStack::position() const { return runtime_->position; }
+void check_session(int session, int sessions, const char* what) {
+    if (session < 0 || session >= sessions) {
+        throw std::invalid_argument(
+            std::string("LayerStack::") + what + ": session " + std::to_string(session) + " is outside [0, " +
+            std::to_string(sessions) + ")");
+    }
+}
+
+}  // namespace
+
+void LayerStack::reset(int session) {
+    check_session(session, runtime_->config.sessions, "reset");
+    runtime_->reset(session);
+}
+
+void LayerStack::reset() { reset(0); }
+
+int64_t LayerStack::position(int session) const {
+    check_session(session, runtime_->config.sessions, "position");
+    return runtime_->positions[static_cast<std::size_t>(session)];
+}
+
+int64_t LayerStack::position() const { return position(0); }
 
 const MemoryReport& LayerStack::memory() const { return runtime_->report; }
 
@@ -659,9 +690,6 @@ void check_open(const Config& config, const ModelArgs& args) {
             "LayerStack: sessions " + std::to_string(config.sessions) + " is outside [1, " +
             std::to_string(kMaxSessions) + "]");
     }
-    if (config.sessions > 1) {
-        throw std::logic_error("LayerStack: sessions > 1 needs ROWS/KV");
-    }
 }
 
 std::unique_ptr<LayerStack> open(
@@ -678,7 +706,7 @@ Buffers& buffers(LayerStack& stack, int R) { return Access::runtime(stack).shape
 
 const LayerTable& layer_table(const LayerStack& stack) { return Access::runtime(stack).layers; }
 
-KvState& kv_state(LayerStack& stack) { return Access::runtime(stack).kv.front(); }
+KvState& kv_state(LayerStack& stack) { return Access::runtime(stack).kv; }
 
 const std::map<std::string, ttnn::Tensor, std::less<>>& shared(LayerStack& stack) {
     return Access::runtime(stack).shared;

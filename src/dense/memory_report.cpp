@@ -30,6 +30,9 @@ void line(std::ostream& out, const std::string& name, std::size_t bytes) {
 void MemoryReport::print(std::ostream& out) const {
     line(out, "weights", weights);
     line(out, "kv", kv);
+    line(out, "kv_tile", kv_tile);
+    line(out, "kv_session", kv_session);
+    line(out, "kv_shared", kv_shared);
     line(out, "activations", activations);
     for (const auto& [name, bytes] : hooks) {
         line(out, "hook " + name, bytes);

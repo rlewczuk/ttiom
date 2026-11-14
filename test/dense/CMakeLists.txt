@@ -178,6 +178,24 @@ target_link_libraries(test_dense_runtime
 
 ttiom_add_test(NAME device_dense_runtime COMMAND test_dense_runtime LABEL device NEEDS TTIOM_MODEL_DIR)
 
+# KV at several Sessions (BATCH/ROWS/KV): the layout, its bytes, reset(session), run()'s guard, 32 × 16K's memory;
+# exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
+add_executable(test_dense_kv_sessions
+        test_dense_kv_sessions.cpp
+)
+
+target_include_directories(test_dense_kv_sessions
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(test_dense_kv_sessions
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_kv_sessions COMMAND test_dense_kv_sessions LABEL device NEEDS TTIOM_MODEL_DIR)
+
 # PROBES: the test-only eager mode, on the test's own tensors and through the LayerStack; exits 77 before any
 # case while $TTIOM_MODEL_DIR holds no manifest.json.
 add_executable(test_dense_probes

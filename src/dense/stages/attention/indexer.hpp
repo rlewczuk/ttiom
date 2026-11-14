@@ -26,21 +26,17 @@ inline constexpr int kScoreBlockRows = 256;
 
 // A KV source's index keys `keys` [1,1,C,128] bf16 ROW_MAJOR into `copy` [1,1,C+32,128] bfp8_b TILE, the scorer's k:
 // the 32 zero rows after them keep indexer_score_dsa's own causal mask off every real key; bfp8_b is exact on the
-// FP4-rounded keys (PRECISION findings § Q3). zero_rows: [1,1,32,128] bf16 ROW_MAJOR zeros. The copy (env.shared
-// "attn.index_k_tile.<source>") always equals this of the source's index keys: Indexer::keys writes its rows into both
-// (write_tile_rows, OP-TILE-ROW-WRITE), and testing::write_state, the one other writer of index keys, retilizes it
-// here.
+// FP4-rounded keys (PRECISION findings § Q3). zero_rows: [1,1,32,128] bf16 ROW_MAJOR zeros (env.shared
+// "attn.indexer.zero_keys"). The copy (KvState::index_key_tiles) always equals this of the source's index keys:
+// Indexer::keys writes its rows into both (write_tile_rows, OP-TILE-ROW-WRITE), and testing::write_state, the one
+// other writer of index keys, retilizes it here.
 void tile_index_keys(const ttnn::Tensor& keys, const ttnn::Tensor& zero_rows, const ttnn::Tensor& copy);
-
-// tile_index_keys of KV source `source`'s `keys` into its copy in `shared` (StageEnv::shared), when the stack has one.
-void retile_index_keys(
-    const std::map<std::string, ttnn::Tensor, std::less<>>& shared, int source, const ttnn::Tensor& keys);
 
 class Indexer {
 public:
     // Adds "attn.topk512.<g>" [1,1,R,512] u32 ROW_MAJOR per KV Group with an index source (0..511 in every row) and
-    // "attn.candidates" [1,1,R,2048] u32 ROW_MAJOR (blocks 0..2047) to env.buffers, the TILE copies of the index keys
-    // to env.shared, and the shape's scratch, whatever layers are real.
+    // "attn.candidates" [1,1,R,2048] u32 ROW_MAJOR (blocks 0..2047) to env.buffers, the zero key rows to env.shared,
+    // and the shape's scratch, whatever layers are real.
     explicit Indexer(StageEnv&);
 
     // Device, on CQ0, at a real KV source after Compressor::run: keys of the step's latents (attn.latent), rotated

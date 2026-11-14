@@ -47,13 +47,6 @@ ttnn::Tensor& shared(StageEnv& env, const std::string& name, const std::function
     return it->second;
 }
 
-std::string tile_name(int source) { return "attn.index_k_tile." + std::to_string(source); }
-
-// The rows of a KV source's index keys and so of its group's compressed rows.
-std::uint32_t key_rows(const LayerTable& t, int source) {
-    return static_cast<std::uint32_t>(t.groups()[t[source].kv_group].compressed_rows);
-}
-
 std::vector<std::uint32_t> iota_rows(int R, std::uint32_t width) {
     std::vector<std::uint32_t> v(static_cast<std::size_t>(R) * width);
     for (std::size_t i = 0; i < v.size(); ++i) {
@@ -124,10 +117,6 @@ Indexer::Indexer(StageEnv& env) :
                 "attn.topk512." + std::to_string(info.kv_group),
                 upload(d, iota_rows(env.R, kIndexTopk), ttnn::Shape({1, 1, R, kIndexTopk}), ttnn::DataType::UINT32));
         }
-        if (info.owns_kv && info.compress_ratio != 0) {
-            const std::uint32_t T = key_rows(t, L) + kKeyPad;
-            shared(env, tile_name(L), [&] { return zeros(d, 1, T, kDimI, ttnn::DataType::BFLOAT8_B); });
-        }
     }
     shared(env, "attn.indexer.zero_keys", [&] {
         return filled(
@@ -173,7 +162,7 @@ void Indexer::keys(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin) 
     {
         const ttnn::Tensor k_rm = ttnn::untilize(k_);
         write_index_key_rows(env_.kv, layer, k_rm);
-        write_index_key_tile_rows(env_.kv, layer, k_rm, env_.shared.at(tile_name(layer)));
+        write_index_key_tile_rows(env_.kv, layer, k_rm);
     }
 }
 
@@ -184,14 +173,6 @@ void tile_index_keys(const ttnn::Tensor& keys, const ttnn::Tensor& zero_rows, co
     ttnn::typecast(t, ttnn::DataType::BFLOAT8_B, std::nullopt, copy);
 }
 
-void retile_index_keys(
-    const std::map<std::string, ttnn::Tensor, std::less<>>& shared, int source, const ttnn::Tensor& keys) {
-    const auto copy = shared.find(tile_name(source));
-    if (copy != shared.end()) {
-        tile_index_keys(keys, shared.at("attn.indexer.zero_keys"), copy->second);
-    }
-}
-
 void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos, const ttnn::Tensor& sin) {
     Buffers& b = env_.buffers;
     const Weights& w = env_.weights;
@@ -200,7 +181,7 @@ void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos
     const int ratio = info.compress_ratio;
     const auto R = static_cast<std::uint32_t>(env_.R);
     const std::uint32_t B = std::min<std::uint32_t>(R, kScoreBlockRows);
-    const ttnn::Tensor& k = env_.shared.at(tile_name(source));
+    const ttnn::Tensor& k = env_.kv.state.index_key_tiles.at(source);
     const std::uint32_t T = k.logical_shape()[2];
 
     // q: wq_b (FP8 class), 32 heads, RoPE, FP4; the scorer's bfp8_b copy (exact on FP4 values).

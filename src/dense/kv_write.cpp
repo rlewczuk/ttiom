@@ -48,9 +48,9 @@ void write_index_key_rows(const KvWrite& kv, int layer, const ttnn::Tensor& src)
     ops::write_rows(src, compressed_targets(kv, info), kv.state.index_keys.at(layer), 0);
 }
 
-void write_index_key_tile_rows(const KvWrite& kv, int layer, const ttnn::Tensor& src, const ttnn::Tensor& copy) {
+void write_index_key_tile_rows(const KvWrite& kv, int layer, const ttnn::Tensor& src) {
     const LayerInfo& info = owner(kv, layer, "write_index_key_tile_rows");
-    ops::write_tile_rows(src, compressed_targets(kv, info), copy);
+    ops::write_tile_rows(src, compressed_targets(kv, info), kv.state.index_key_tiles.at(layer));
 }
 
 void write_compressor_state(const KvWrite& kv, int layer, const ttnn::Tensor& src) {

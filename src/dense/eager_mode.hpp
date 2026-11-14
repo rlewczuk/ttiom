@@ -73,9 +73,10 @@ namespace testing {
 
 void set_eager(LayerStack&, EagerMode*);  // null: normal path
 
-// The cache.* state by layer (PROBES spec § State access); between steps, blocking on CQ0, fp32 on the host.
-// window: positions q in [max(0, position() - S), position()), at row ring_base + q mod S, width 512;
-// compressed (512) and index_key (128): the rows of the layer's KV source; compressor: slots 0-1 of a ratio-2
+// The cache.* state by layer (PROBES spec § State access) of Session 0; between steps, blocking on CQ0, fp32 on the
+// host. window: positions q in [max(0, position() - S), position()), at row ring_base + q mod S (S: Session 0's ring
+// slots), width 512; compressed (512) and index_key (128): Session 0's region of the layer's KV source (its stride
+// rows); compressor: slots 0-1 of a ratio-2
 // KV source, width 1024 (kv ‖ score). std::invalid_argument for a layer without the state or a size that is
 // not a multiple of the width; std::out_of_range for rows or positions outside it.
 // NOLINTNEXTLINE(performance-enum-size): the Spec's declaration

@@ -24,8 +24,8 @@ void write_window_rows(const KvWrite&, int layer, const ttnn::Tensor& src);
 void write_compressed_rows(const KvWrite&, int layer, const ttnn::Tensor& src);
 // src [1,1,R,128] kv_dtype ROW_MAJOR; layers with owns_kv.
 void write_index_key_rows(const KvWrite&, int layer, const ttnn::Tensor& src);
-// The same rows into the index keys' TILE copy [1,1,C+32,128] bfp8_b (Indexer), one write_tile_rows call.
-void write_index_key_tile_rows(const KvWrite&, int layer, const ttnn::Tensor& src, const ttnn::Tensor& copy);
+// The same rows into the layer's TILE copy (KvState::index_key_tiles), one write_tile_rows call.
+void write_index_key_tile_rows(const KvWrite&, int layer, const ttnn::Tensor& src);
 // src [1,1,R,1024] fp32 ROW_MAJOR, kv ‖ score; ratio-2 layers with owns_kv.
 void write_compressor_state(const KvWrite&, int layer, const ttnn::Tensor& src);
 

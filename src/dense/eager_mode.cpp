@@ -277,20 +277,20 @@ StateRows locate(LayerStack& stack, State state, int layer, std::int64_t first, 
     if (state == State::window) {
         tensor = &kv.kv_group.at(info.kv_group);
         hi = stack.position();
-        lo = std::max<std::int64_t>(0, hi - table.ring_slots());
+        lo = std::max<std::int64_t>(0, hi - table.session_ring_slots());
     } else if (state == State::compressor) {
         const auto it = kv.compressor_state.find(layer);
         if (it == kv.compressor_state.end()) {
             throw std::invalid_argument(what + ": the layer is no ratio-2 KV source");
         }
         tensor = &it->second;
-        hi = tensor->logical_shape()[-2];
+        hi = 2;  // Session 0's slots
     } else {
         if (info.kv_source < 0) {
             throw std::invalid_argument(what + ": the layer has no KV source");
         }
         const KvGroup& group = table.groups()[info.kv_group];
-        hi = group.compressed_rows;
+        hi = group.stride;  // Session 0's region
         if (state == State::compressed) {
             tensor = &kv.kv_group.at(info.kv_group);
             base = group.compressed_base;
@@ -315,8 +315,8 @@ StateRows locate(LayerStack& stack, State state, int layer, std::int64_t first, 
     if (count == 0) {
         return rows;
     }
-    if (state == State::window) {  // position q at row ring_base + q mod S
-        const std::int64_t S = table.ring_slots();
+    if (state == State::window) {  // position q at row ring_base + q mod S, Session 0's ring
+        const std::int64_t S = table.session_ring_slots();
         const std::int64_t slot = first % S;
         const std::int64_t head = std::min(count, S - slot);
         rows.runs.emplace_back(info.ring_base + slot, head);
@@ -382,7 +382,9 @@ void write_state(LayerStack& stack, State state, int layer, std::int64_t first, 
     }
     if (state == State::index_key) {  // keep the indexer's TILE copy equal to the keys
         const int source = layer_table(stack)[layer].kv_source;
-        attn::retile_index_keys(shared(stack), source, kv_state(stack).index_keys.at(source));
+        KvState& kv = kv_state(stack);
+        attn::tile_index_keys(
+            kv.index_keys.at(source), shared(stack).at("attn.indexer.zero_keys"), kv.index_key_tiles.at(source));
     }
     tt::tt_metal::distributed::Finish(queue);  // bf dies at return
 }

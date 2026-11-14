@@ -7,6 +7,7 @@
 #include <doctest/doctest.h>
 #include <pthread.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <string>
@@ -28,6 +29,22 @@ double seconds(F&& f) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+// The best of up to `tries` timings of f, stopping at the first within `limit`
+// (only once when timing is not enforced); sets `timings` to the count. A quiet
+// machine times each case ~4x under its limit, but one timing on a loaded one
+// (parallel jobs sharing SMT cores, L3 and clocks) can be ~4x slower; a real
+// regression is over the limit in every timing.
+template <class F>
+double best_seconds(F&& f, double limit, int& timings, int tries = 5) {
+    double best = seconds(f);
+    timings = 1;
+    while (timing_enforced() && best > limit && timings < tries) {
+        best = std::min(best, seconds(f));
+        ++timings;
+    }
+    return best;
+}
+
 bool is_run(const std::string& name) { return name.starts_with("run/"); }
 
 }  // namespace
@@ -46,8 +63,9 @@ TEST_SUITE("speed") {
             }
         }
         std::vector<ttiom::TokenId> ids;
-        const double s = seconds([&] { ids = t.encode(text); });
-        MESSAGE(ids.size() << " tokens from " << text.size() << " bytes in " << s << " s");
+        int timings = 0;
+        const double s = best_seconds([&] { ids = t.encode(text); }, 1.0, timings);
+        MESSAGE(ids.size() << " tokens from " << text.size() << " bytes in " << s << " s (best of " << timings << ")");
         CHECK(ids.size() >= 131'072);
         if (timing_enforced()) {
             CHECK(s <= 1.0);
@@ -63,8 +81,9 @@ TEST_SUITE("speed") {
             }
             ++runs;
             std::vector<ttiom::TokenId> ids;
-            const double s = seconds([&] { ids = t.encode(c.text); });
-            MESSAGE(c.name << ": " << ids.size() << " tokens in " << s << " s");
+            int timings = 0;
+            const double s = best_seconds([&] { ids = t.encode(c.text); }, 0.1, timings);
+            MESSAGE(c.name << ": " << ids.size() << " tokens in " << s << " s (best of " << timings << ")");
             CHECK(ids == c.ids);
             if (timing_enforced()) {
                 CHECK(s <= 0.1);

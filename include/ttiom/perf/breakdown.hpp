@@ -85,6 +85,21 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     return d;
 }
 
+inline Totals operator+(const Totals& a, const Totals& b) {
+    Totals s;
+    for (std::size_t i = 0; i < kParts; ++i) {
+        s.ms[i] = a.ms[i] + b.ms[i];
+    }
+    s.steps = a.steps + b.steps;
+    s.writes = a.writes + b.writes;
+    for (std::size_t i = 0; i < kWrites; ++i) {
+        s.class_writes[i] = a.class_writes[i] + b.class_writes[i];
+    }
+    s.readbacks = a.readbacks + b.readbacks;
+    s.replays = a.replays + b.replays;
+    return s;
+}
+
 inline constexpr int kLayers = 40;
 
 // The Step Thread's events in a layer (docs/PERF.md § Overlap gap), perf.layer_events only. pool_first_task and

@@ -54,8 +54,6 @@ void Watchdog::begin(const char* call) noexcept {
     since_ns_.store(now_ns());
 }
 
-void Watchdog::mark() noexcept { since_ns_.store(now_ns()); }
-
 void Watchdog::end() noexcept { since_ns_.store(0); }
 
 void Watchdog::loop(std::vector<int> cpus) {
@@ -81,27 +79,29 @@ void Watchdog::loop(std::vector<int> cpus) {
     }
 }
 
-void TimedBackend::reset() {
+void TimedBackend::reset(std::int32_t session) {
     const Step step(watchdog_, "reset");
-    inner_.reset();
+    inner_.reset(session);
 }
 
-bool TimedBackend::prefill(std::span<const std::int32_t> ids, const Progress& progress) {
+void TimedBackend::prefill(std::int32_t session, std::span<const std::int32_t> ids) {
     const Step step(watchdog_, "prefill");
-    return inner_.prefill(ids, [&] {
-        watchdog_.mark();
-        return !progress || progress();
-    });
+    inner_.prefill(session, ids);
 }
 
-void TimedBackend::window(std::span<const std::int32_t> ids, std::span<float> logits) {
+void TimedBackend::end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) {
+    const Step step(watchdog_, "end_prompt");
+    inner_.end_prompt(session, completed, prompt_tokens);
+}
+
+void TimedBackend::window(std::span<const Part> parts) {
     const Step step(watchdog_, "window");
-    inner_.window(ids, logits);
+    inner_.window(parts);
 }
 
-std::int32_t TimedBackend::sample(const Sampling& s, std::uint64_t step_index) {
+void TimedBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) {
     const Step step(watchdog_, "sample");
-    return inner_.sample(s, step_index);
+    inner_.sample(rows, out);
 }
 
 }  // namespace ttiom::engine

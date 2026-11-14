@@ -16,16 +16,36 @@
 
 namespace ttiom::engine {
 
-struct FakeWindow {
+struct FakeWindow {  // one per window part
     std::int64_t start;
     std::size_t length;
     bool all_logits;
+    std::int32_t session;
+    std::uint64_t step;
 };
 
-struct FakePrefill {  // a cancelled prefill: completed false, the chunks it ran
+struct FakePrefill {  // one per end_prompt; a cancelled prefill: completed false, the chunks it ran
     std::int64_t start;
     std::size_t tokens, chunks;
     bool completed;
+    std::int32_t session;
+    std::uint64_t step;  // the last step that fed the prompt
+};
+
+struct FakeChunk {
+    std::int32_t session;
+    std::uint64_t step;
+    std::size_t length;
+};
+
+struct FakeSample {
+    std::int32_t session;
+    std::uint64_t step;  // the last step begun before it
+};
+
+struct FakeReset {
+    std::int32_t session;
+    std::uint64_t after_step;  // the steps begun before it
 };
 
 struct FakeRecord {
@@ -33,10 +53,14 @@ struct FakeRecord {
     std::vector<FakePrefill> prefills;
     std::uint64_t ticks = 0, steps = 0, resets = 0, save_calls = 0, saves = 0;
     std::vector<bool> initial_loads;  // each load_initial_experts call's `wait`
+    std::vector<FakeChunk> chunks;
+    std::vector<FakeSample> samples;
+    std::vector<FakeReset> reset_log;
 };
 
 // The device-free model of the engine's host tests (002-ENGINE/ENGINE/SEAM spec § FakeBackend), configured by
-// the fake.* keys. Each prefill chunk and each window is one step, numbered over the backend's lifetime.
+// the fake.* keys, with one sequence per session. Each prefill chunk and each window is one step, numbered over the
+// backend's lifetime whatever its row count. A session's rows depend only on its own p, x and g.
 // Its breakdown (perf.*): the fake.step_ms sleep is device_a_ms, the row computation dispatch_ms, sample()
 // sampling_ms; per step 1 write, per sample 1 readback, no replays. Under perf.sync_segments each step's record
 // splits the sleep evenly over its 81 segments.
@@ -50,11 +74,18 @@ public:
     ModelInfo info() const override;
     const Codec& codec() const override { return codec_; }
     void load_initial_experts(bool wait) override;
-    void reset() override;
-    bool prefill(std::span<const std::int32_t> ids, const Progress&) override;
-    void window(std::span<const std::int32_t> ids, std::span<float> logits) override;
-    std::int32_t sample(const Sampling&, std::uint64_t step) override;
+    using Backend::prefill;
+    using Backend::reset;
+    using Backend::sample;
+    using Backend::window;
+    void reset(std::int32_t session) override;
+    std::int64_t position(std::int32_t session) const override;
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override;
+    void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override;
+    void window(std::span<const Part> parts) override;
+    void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) override;
     Counters counters() const override;
+    Picks session_picks(std::int32_t session) const override;
     bool save_profile() override;
     perf::Totals breakdown() const override { return breakdown_.totals(); }
     std::vector<perf::SegmentTimes> take_segments() override { return breakdown_.take_segments(); }
@@ -76,10 +107,24 @@ public:
         std::span<float> row);
 
 private:
-    void begin_step();
-    void check_feed(std::span<const std::int32_t> ids) const;
-    void row(std::int64_t p, std::int32_t x, std::span<float> out) const;
-    void count_rows(std::size_t rows);
+    struct Sequence {  // one session's
+        std::int64_t position = 0;
+        std::uint64_t generated = 0;  // samples since reset
+        bool has_row = false;
+        std::vector<float> last_row = std::vector<float>(vocab);
+        bool prompt_open = false;  // fed a chunk or prompt part since the last end_prompt or reset
+        std::int64_t prompt_start = 0;
+        std::size_t prompt_chunks = 0;
+        std::uint64_t prompt_step = 0;
+    };
+
+    std::uint64_t begin_step();
+    Sequence& seq(std::int32_t session);
+    const Sequence& seq(std::int32_t session) const;
+    void check_feed(const Sequence&, std::span<const std::int32_t> ids) const;
+    void feed_prompt(Sequence&, std::uint64_t step);
+    void row(const Sequence&, std::int64_t p, std::int32_t x, std::span<float> out) const;
+    void count_rows(std::int32_t session, std::size_t rows);
     void tick();
 
     Notices& notices_;
@@ -90,14 +135,12 @@ private:
     std::int64_t step_ms_, hang_at_, throw_at_, warn_at_;
     std::size_t chunk_;
     std::int64_t max_context_;
+    std::int32_t sessions_;
     bool profile_writes_;
 
     // Step Thread state.
-    std::int64_t position_ = 0;
-    std::uint64_t generated_ = 0;  // samples since reset
+    std::vector<Sequence> seqs_;
     std::uint64_t next_step_ = 0;
-    bool has_row_ = false;
-    std::vector<float> last_row_;
     perf::Breakdown breakdown_;
 
     mutable std::mutex mutex_;  // guards the members below
@@ -105,6 +148,7 @@ private:
     bool hang_released_ = false;
     FakeRecord record_;
     Counters counters_{};
+    std::vector<Picks> picks_;  // per session, since its reset
     std::vector<std::thread> loaders_;
 };
 

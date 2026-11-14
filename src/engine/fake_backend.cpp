@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "dense/sampling.hpp"
@@ -33,7 +34,9 @@ std::uint64_t splitmix64(std::uint64_t x) {
 // Per row fed and per tick (spec § FakeBackend, Counters).
 constexpr std::uint64_t routed_per_row = 240;
 constexpr std::uint64_t hot_per_row = 120;
-constexpr std::size_t max_window = 16;
+constexpr std::size_t max_part = 16;    // decode and score parts
+constexpr std::size_t max_prompt = 32;  // a short prompt's part
+constexpr std::size_t max_rows = 32;    // a window's rows
 
 }  // namespace
 
@@ -48,12 +51,14 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     warn_at_(config.get_int("fake.warn_at_step")),
     chunk_(static_cast<std::size_t>(config.get_int("prefill.chunk_tokens"))),
     max_context_(config.get_int("context_length")),
+    sessions_(static_cast<std::int32_t>(config.get_int("sessions"))),
     profile_writes_(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
-    last_row_(vocab),
+    seqs_(static_cast<std::size_t>(sessions_)),
     breakdown_(perf::Breakdown::Options{
         .timed = config.get_bool("perf.breakdown"),
         .sync_segments = config.get_bool("perf.sync_segments"),
-        .layer_events = config.get_bool("perf.layer_events")}) {}
+        .layer_events = config.get_bool("perf.layer_events")}),
+    picks_(static_cast<std::size_t>(sessions_)) {}
 
 FakeBackend::~FakeBackend() {
     std::vector<std::thread> loaders;
@@ -92,7 +97,15 @@ void FakeBackend::logits(
 }
 
 ModelInfo FakeBackend::info() const {
-    return {.vocab = vocab, .bos = 0, .eos = 1, .max_context = max_context_, .kv_mib = 0, .cache_slots = 0};
+    return {
+        .vocab = vocab,
+        .bos = 0,
+        .eos = 1,
+        .max_context = max_context_,
+        .kv_mib = 0,
+        .cache_slots = 0,
+        .sessions = sessions_,
+        .chunk_tokens = static_cast<std::int64_t>(chunk_)};
 }
 
 void FakeBackend::load_initial_experts(bool wait) {
@@ -107,28 +120,48 @@ void FakeBackend::load_initial_experts(bool wait) {
     notices_.cache_loaded(0, 0, 0);
 }
 
-void FakeBackend::reset() {
-    position_ = 0;
-    generated_ = 0;
-    has_row_ = false;
-    const std::lock_guard lock(mutex_);
-    ++record_.resets;
+FakeBackend::Sequence& FakeBackend::seq(std::int32_t session) {
+    return const_cast<Sequence&>(std::as_const(*this).seq(session));  // NOLINT(cppcoreguidelines-pro-type-const-cast)
 }
 
-void FakeBackend::check_feed(std::span<const std::int32_t> ids) const {
+const FakeBackend::Sequence& FakeBackend::seq(std::int32_t session) const {
+    if (session < 0 || session >= sessions_) {
+        throw std::invalid_argument(
+            "FakeBackend: session " + std::to_string(session) + " outside [0, " + std::to_string(sessions_) + ")");
+    }
+    return seqs_[static_cast<std::size_t>(session)];
+}
+
+void FakeBackend::reset(std::int32_t session) {
+    Sequence& s = seq(session);
+    s.position = 0;
+    s.generated = 0;
+    s.has_row = false;
+    s.prompt_open = false;
+    s.prompt_chunks = 0;
+    const std::lock_guard lock(mutex_);
+    ++record_.resets;
+    record_.reset_log.push_back({.session = session, .after_step = next_step_});
+    picks_[static_cast<std::size_t>(session)] = {};
+}
+
+std::int64_t FakeBackend::position(std::int32_t session) const { return seq(session).position; }
+
+void FakeBackend::check_feed(const Sequence& s, std::span<const std::int32_t> ids) const {
     if (ids.empty()) {
         throw std::invalid_argument("FakeBackend: no ids to feed");
     }
-    if (position_ + static_cast<std::int64_t>(ids.size()) > max_context_) {
+    if (s.position + static_cast<std::int64_t>(ids.size()) > max_context_) {
         throw std::invalid_argument(
-            "FakeBackend: feeding " + std::to_string(ids.size()) + " ids at position " + std::to_string(position_) +
+            "FakeBackend: feeding " + std::to_string(ids.size()) + " ids at position " + std::to_string(s.position) +
             " passes context_length " + std::to_string(max_context_));
     }
 }
 
 // Decision 4: the step number is taken when the step starts, so each *_at_step fires once.
-void FakeBackend::begin_step() {
-    const auto n = static_cast<std::int64_t>(next_step_++);
+std::uint64_t FakeBackend::begin_step() {
+    const std::uint64_t step = next_step_++;
+    const auto n = static_cast<std::int64_t>(step);
     if (n == hang_at_) {
         std::unique_lock lock(mutex_);
         hang_cv_.wait(lock, [this] { return hang_released_; });
@@ -172,16 +205,20 @@ void FakeBackend::begin_step() {
             }
         }
     }
+    return step;
 }
 
-void FakeBackend::row(std::int64_t p, std::int32_t x, std::span<float> out) const {
-    logits(salt_, eos_after_, tie_, p, x, generated_, out);
+void FakeBackend::row(const Sequence& s, std::int64_t p, std::int32_t x, std::span<float> out) const {
+    logits(salt_, eos_after_, tie_, p, x, s.generated, out);
 }
 
-void FakeBackend::count_rows(std::size_t rows) {
+void FakeBackend::count_rows(std::int32_t session, std::size_t rows) {
     const std::lock_guard lock(mutex_);
     counters_.routed_picks += routed_per_row * rows;
     counters_.hot_picks += hot_per_row * rows;
+    Picks& p = picks_[static_cast<std::size_t>(session)];
+    p.routed_picks += routed_per_row * rows;
+    p.hot_picks += hot_per_row * rows;
 }
 
 void FakeBackend::tick() {
@@ -191,82 +228,173 @@ void FakeBackend::tick() {
     ++counters_.evictions;
 }
 
-bool FakeBackend::prefill(std::span<const std::int32_t> ids, const Progress& progress) {
-    check_feed(ids);
-    const std::int64_t start = position_;
-    std::size_t chunks = 0;
-    bool completed = true;
-    for (std::size_t at = 0; at < ids.size(); at += chunk_) {
-        begin_step();
-        const std::size_t n = std::min(chunk_, ids.size() - at);
-        position_ += static_cast<std::int64_t>(n);
-        count_rows(n);
-        ++chunks;
-        // Only the last fed row is ever read (by sample): the inner rows are not computed.
-        {
-            const perf::Scope s(&breakdown_, perf::Part::dispatch);
-            row(position_ - 1, ids[at + n - 1], last_row_);
-        }
-        has_row_ = true;
-        if (progress && !progress()) {
-            completed = false;
-            break;
-        }
+// The prompt opens at its first chunk or part.
+void FakeBackend::feed_prompt(Sequence& s, std::uint64_t step) {
+    if (!s.prompt_open) {
+        s.prompt_open = true;
+        s.prompt_start = s.position;
+        s.prompt_chunks = 0;
     }
+    s.prompt_step = step;
+}
+
+void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> ids) {
+    Sequence& s = seq(session);
+    check_feed(s, ids);
+    if (ids.size() > chunk_) {
+        throw std::invalid_argument(
+            "FakeBackend::prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than " +
+            std::to_string(chunk_));
+    }
+    const std::uint64_t step = begin_step();
+    feed_prompt(s, step);
+    ++s.prompt_chunks;
+    s.position += static_cast<std::int64_t>(ids.size());
+    count_rows(session, ids.size());
+    // Only the last fed row is ever read (by sample): the inner rows are not computed.
+    {
+        const perf::Scope d(&breakdown_, perf::Part::dispatch);
+        row(s, s.position - 1, ids.back(), s.last_row);
+    }
+    s.has_row = true;
+    const std::lock_guard lock(mutex_);
+    record_.chunks.push_back({.session = session, .step = step, .length = ids.size()});
+}
+
+void FakeBackend::end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) {
+    Sequence& s = seq(session);
     if (completed) {
         tick();
     }
+    const FakePrefill p{
+        .start = s.prompt_open ? s.prompt_start : s.position,
+        .tokens = static_cast<std::size_t>(prompt_tokens),
+        .chunks = s.prompt_open ? s.prompt_chunks : 0,
+        .completed = completed,
+        .session = session,
+        .step = s.prompt_step};
+    s.prompt_open = false;
+    s.prompt_chunks = 0;
     const std::lock_guard lock(mutex_);
-    record_.prefills.push_back({.start = start, .tokens = ids.size(), .chunks = chunks, .completed = completed});
-    return completed;
+    record_.prefills.push_back(p);
 }
 
-void FakeBackend::window(std::span<const std::int32_t> ids, std::span<float> logits) {
-    if (ids.size() > max_window) {
-        throw std::invalid_argument("FakeBackend::window: " + std::to_string(ids.size()) + " ids, more than 16");
+void FakeBackend::window(std::span<const Part> parts) {
+    if (parts.empty()) {
+        throw std::invalid_argument("FakeBackend::window: no parts");
     }
-    check_feed(ids);
-    const std::size_t v = static_cast<std::size_t>(vocab);
-    if (!logits.empty() && logits.size() != ids.size() * v) {
-        throw std::invalid_argument(
-            "FakeBackend::window: " + std::to_string(logits.size()) + " logits for " + std::to_string(ids.size()) +
-            " ids");
-    }
-    begin_step();
-    const std::int64_t start = position_;
-    const perf::Scope dispatch(&breakdown_, perf::Part::dispatch);
-    if (logits.empty()) {
-        row(start + static_cast<std::int64_t>(ids.size()) - 1, ids.back(), last_row_);
-    } else {
-        for (std::size_t i = 0; i < ids.size(); ++i) {
-            row(start + static_cast<std::int64_t>(i), ids[i], logits.subspan(i * v, v));
+    const auto v = static_cast<std::size_t>(vocab);
+    std::size_t rows = 0;
+    bool ticks = false;
+    std::vector<bool> seen(static_cast<std::size_t>(sessions_));
+    for (const Part& p : parts) {
+        const Sequence& s = seq(p.session);
+        if (seen[static_cast<std::size_t>(p.session)]) {
+            throw std::invalid_argument("FakeBackend::window: two parts of session " + std::to_string(p.session));
         }
-        const auto last = logits.subspan((ids.size() - 1) * v, v);
-        last_row_.assign(last.begin(), last.end());
+        seen[static_cast<std::size_t>(p.session)] = true;
+        check_feed(s, p.ids);
+        const std::size_t limit = p.kind == PartKind::prompt ? max_prompt : max_part;
+        if (p.ids.size() > limit) {
+            throw std::invalid_argument(
+                "FakeBackend::window: a part of " + std::to_string(p.ids.size()) + " ids, more than " +
+                std::to_string(limit));
+        }
+        const std::size_t want = p.kind == PartKind::score ? p.ids.size() * v : 0;
+        if (p.logits.size() != want) {
+            throw std::invalid_argument(
+                "FakeBackend::window: " + std::to_string(p.logits.size()) + " logits for " +
+                std::to_string(p.ids.size()) + " ids");
+        }
+        rows += p.ids.size();
+        ticks = ticks || p.kind != PartKind::prompt;
     }
-    has_row_ = true;
-    position_ += static_cast<std::int64_t>(ids.size());
-    count_rows(ids.size());
-    tick();
+    if (rows > max_rows) {
+        throw std::invalid_argument("FakeBackend::window: " + std::to_string(rows) + " rows, more than 32");
+    }
+    const std::uint64_t step = begin_step();
+    std::vector<FakeWindow> records;
+    {
+        const perf::Scope dispatch(&breakdown_, perf::Part::dispatch);
+        for (const Part& p : parts) {
+            Sequence& s = seq(p.session);
+            const std::int64_t start = s.position;
+            if (p.kind == PartKind::score) {
+                for (std::size_t i = 0; i < p.ids.size(); ++i) {
+                    row(s, start + static_cast<std::int64_t>(i), p.ids[i], p.logits.subspan(i * v, v));
+                }
+                const auto last = p.logits.subspan((p.ids.size() - 1) * v, v);
+                s.last_row.assign(last.begin(), last.end());
+            } else {
+                row(s, start + static_cast<std::int64_t>(p.ids.size()) - 1, p.ids.back(), s.last_row);
+            }
+            if (p.kind == PartKind::prompt) {
+                feed_prompt(s, step);
+            }
+            s.has_row = true;
+            s.position += static_cast<std::int64_t>(p.ids.size());
+            count_rows(p.session, p.ids.size());
+            records.push_back(
+                {.start = start,
+                 .length = p.ids.size(),
+                 .all_logits = p.kind == PartKind::score,
+                 .session = p.session,
+                 .step = step});
+        }
+    }
+    if (ticks) {
+        tick();
+    }
     const std::lock_guard lock(mutex_);
-    record_.windows.push_back({.start = start, .length = ids.size(), .all_logits = !logits.empty()});
+    record_.windows.insert(record_.windows.end(), records.begin(), records.end());
 }
 
-std::int32_t FakeBackend::sample(const Sampling& s, std::uint64_t step) {
-    if (!has_row_) {
-        throw std::logic_error("FakeBackend::sample: no row fed since the last reset");
+void FakeBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) {
+    if (out.size() != rows.size()) {
+        throw std::invalid_argument(
+            "FakeBackend::sample: " + std::to_string(out.size()) + " outputs for " + std::to_string(rows.size()) +
+            " rows");
+    }
+    std::vector<bool> seen(static_cast<std::size_t>(sessions_));
+    for (const SampleRow& r : rows) {
+        const Sequence& s = seq(r.session);
+        if (seen[static_cast<std::size_t>(r.session)]) {
+            throw std::invalid_argument("FakeBackend::sample: two rows of session " + std::to_string(r.session));
+        }
+        seen[static_cast<std::size_t>(r.session)] = true;
+        if (!s.has_row) {
+            throw std::logic_error("FakeBackend::sample: no row fed since the last reset");
+        }
     }
     const perf::Scope sampling(&breakdown_, perf::Part::sampling);
     breakdown_.readback();
-    const dense::Sampling d{.temperature = s.temperature, .top_p = s.top_p, .top_k = s.top_k, .seed = s.seed};
-    const std::int32_t id = dense::sample_logits(last_row_, d, static_cast<std::int64_t>(step));
-    ++generated_;
-    return id;
+    const std::uint64_t last_step = next_step_ > 0 ? next_step_ - 1 : 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const SampleRow& r = rows[i];
+        Sequence& s = seq(r.session);
+        const dense::Sampling d{
+            .temperature = r.sampling.temperature,
+            .top_p = r.sampling.top_p,
+            .top_k = r.sampling.top_k,
+            .seed = r.sampling.seed};
+        out[i] = dense::sample_logits(s.last_row, d, static_cast<std::int64_t>(r.step));
+        ++s.generated;
+    }
+    const std::lock_guard lock(mutex_);
+    for (const SampleRow& r : rows) {
+        record_.samples.push_back({.session = r.session, .step = last_step});
+    }
 }
 
 Counters FakeBackend::counters() const {
     const std::lock_guard lock(mutex_);
     return counters_;
+}
+
+Picks FakeBackend::session_picks(std::int32_t session) const {
+    (void)seq(session);
+    const std::lock_guard lock(mutex_);
+    return picks_[static_cast<std::size_t>(session)];
 }
 
 bool FakeBackend::save_profile() {

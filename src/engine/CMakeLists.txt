@@ -5,6 +5,7 @@
 # (Watchdog, TimedBackend), the device backend and the foreign output redirection.
 target_sources(libttiom
     PRIVATE
+        backend.cpp
         codec.cpp
         config.cpp
         device_backend.cpp
@@ -16,6 +17,8 @@ target_sources(libttiom
         protocol.cpp
         protocol.hpp
         request.hpp
+        scheduler.cpp
+        scheduler.hpp
         score.cpp
         score.hpp
         watchdog.cpp

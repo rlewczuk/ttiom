@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "engine/request.hpp"
+#include "engine/scheduler.hpp"
 
 namespace ttiom::engine::detail {
 
@@ -40,111 +41,162 @@ std::optional<std::string> find_stop(
     return best;
 }
 
-}  // namespace
+class Generate final : public Runner {
+public:
+    explicit Generate(Running& r) : Runner(r) {}
 
-void run_generate(Running& r) {
-    const Request& q = r.request;
-    const std::int64_t limit = r.context_limit();
+    bool start() override {
+        const Request& q = r_.request;
+        limit_ = r_.context_limit();
+        if (q.text) {
+            const auto t0 = Clock::now();
+            prompt_ = r_.codec.encode(*q.text);
+            r_.timings.tokenize_ms = ms_between(t0, Clock::now());
+            if (prompt_.empty()) {
+                r_.reject("text: no tokens");
+                return false;
+            }
+        } else {
+            prompt_ = q.tokens;
+            for (const std::int32_t id : prompt_) {
+                if (id >= r_.info.vocab) {
+                    r_.reject(
+                        "tokens: id " + std::to_string(id) + " is outside the vocabulary of " +
+                        std::to_string(r_.info.vocab));
+                    return false;
+                }
+            }
+        }
+        const auto n = static_cast<std::int64_t>(prompt_.size());
+        if (n >= limit_) {
+            r_.reject(
+                std::string(q.text ? "text" : "tokens") + ": " + std::to_string(n) + " tokens reach the context of " +
+                std::to_string(limit_));
+            return false;
+        }
+        r_.prompt_tokens = n;
+        r_.publish();  // fail() during the prefill reports the prompt length
 
-    std::vector<std::int32_t> prompt;
-    if (q.text) {
-        const auto t0 = Clock::now();
-        prompt = r.codec.encode(*q.text);
-        r.timings.tokenize_ms = ms_between(t0, Clock::now());
-        if (prompt.empty()) {
-            r.reject("text: no tokens");
+        sampling_ = q.sampling;
+        if (r_.reproducible()) {
+            sampling_ = {.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0};
+            if (q.asks_sampling) {
+                r_.warning("sampling_overridden", q.id + ": Reproducible Mode samples greedily with seed 0");
+            }
+        }
+        max_tokens_ = q.max_tokens.value_or(limit_ - n);
+        split_ = split_prompt(n, r_.chunk_tokens(), r_.sessions());
+        decoder_ = r_.codec.decoder();
+        return true;
+    }
+
+    std::optional<Feed> feed() override {
+        const std::span<const std::int32_t> prompt(prompt_);
+        switch (state_) {
+            case State::prompt:
+                if (next_chunk_ < split_.chunks.size()) {
+                    const auto n = static_cast<std::size_t>(split_.chunks[next_chunk_]);
+                    return Feed{.chunk = true, .kind = PartKind::prompt, .ids = prompt.subspan(fed_, n), .logits = {}};
+                }
+                return Feed{.chunk = false, .kind = PartKind::prompt, .ids = prompt.subspan(fed_), .logits = {}};
+            case State::decode:
+                return Feed{.chunk = false, .kind = PartKind::decode, .ids = std::span(&previous_, 1), .logits = {}};
+            default: return std::nullopt;
+        }
+    }
+
+    void fed() override {
+        if (state_ == State::decode) {
+            state_ = State::sample;
             return;
         }
-    } else {
-        prompt = q.tokens;
-        for (const std::int32_t id : prompt) {
-            if (id >= r.info.vocab) {
-                r.reject(
-                    "tokens: id " + std::to_string(id) + " is outside the vocabulary of " +
-                    std::to_string(r.info.vocab));
-                return;
-            }
+        if (next_chunk_ < split_.chunks.size()) {
+            fed_ += static_cast<std::size_t>(split_.chunks[next_chunk_++]);
+        } else {
+            fed_ = prompt_.size();
+        }
+        if (fed_ == prompt_.size()) {
+            state_ = State::prompt_due;
         }
     }
-    const auto n = static_cast<std::int64_t>(prompt.size());
-    if (n >= limit) {
-        r.reject(
-            std::string(q.text ? "text" : "tokens") + ": " + std::to_string(n) + " tokens reach the context of " +
-            std::to_string(limit));
-        return;
-    }
-    r.prompt_tokens = n;
-    r.publish();  // fail() during the prefill reports the prompt length
 
-    Sampling sampling = q.sampling;
-    if (r.reproducible()) {
-        sampling = {.temperature = 0.0f, .top_p = 1.0f, .top_k = 0, .seed = 0};
-        if (q.asks_sampling) {
-            r.warning("sampling_overridden", q.id + ": Reproducible Mode samples greedily with seed 0");
+    bool prompt_due() const override { return state_ == State::prompt_due; }
+    bool prompt_open() const override { return fed_ > 0 && (state_ == State::prompt || state_ == State::prompt_due); }
+
+    void prompt_ended(bool completed) override {
+        decode_start_ = Clock::now();
+        r_.timings.prefill_ms = ms_between(*r_.first_call, decode_start_);  // cancelled or not, as v1
+        r_.publish();
+        if (completed) {
+            last_event_ = *r_.first_call;
+            state_ = State::sample;
         }
     }
-    const std::int64_t max_tokens = q.max_tokens.value_or(limit - n);
 
-    r.begin();
-    const auto decoder = r.codec.decoder();
-    const perf::Totals at_prefill = r.backend.breakdown();
-    const auto prefill_start = Clock::now();
-    const bool prefilled = r.backend.prefill(prompt, r.progress());
-    const auto decode_start = Clock::now();
-    const perf::Totals at_decode = r.backend.breakdown();
-    r.timings.prefill_ms = ms_between(prefill_start, decode_start);
-    r.timings.prefill = at_decode - at_prefill;
-    r.take_segments("prefill");
-    r.publish();
-    if (!prefilled) {
-        r.final("cancel");
-        return;
+    std::optional<std::pair<Sampling, std::uint64_t>> sample() const override {
+        if (state_ != State::sample) {
+            return std::nullopt;
+        }
+        return std::pair{sampling_, static_cast<std::uint64_t>(r_.completion_tokens)};
     }
 
-    std::string text;  // the pieces pushed so far, without the final flush (decision 7)
-    auto last_event = prefill_start;
-    std::int32_t previous = 0;
-    for (std::uint64_t k = 0;; ++k) {
-        if (k > 0) {
-            if (r.cancelled()) {
-                r.take_segments("decode");
-                r.final("cancel");
-                return;
-            }
-            r.backend.window(std::span(&previous, 1), {});
+    void after_step(std::optional<std::int32_t> sampled) override {
+        if (!sampled) {
+            r_.publish();
+            return;
         }
-        const std::int32_t id = r.backend.sample(sampling, k);
-        previous = id;
-        std::string piece = decoder->push(id);
-        const std::size_t old_len = text.size();
-        text += piece;
-        ++r.completion_tokens;
+        const Request& q = r_.request;
+        const std::int32_t id = *sampled;
+        previous_ = id;
+        std::string piece = decoder_->push(id);
+        const std::size_t old_len = text_.size();
+        text_ += piece;
+        ++r_.completion_tokens;
 
         std::optional<std::string> reason;
         nlohmann::json extra = nlohmann::json::object();
-        if (id == r.info.eos && !q.ignore_eos) {
+        if (id == r_.info.eos && !q.ignore_eos) {
             reason = "stop";
-        } else if (const auto s = piece.empty() ? std::nullopt : find_stop(q.stop, text, old_len)) {
+        } else if (const auto s = piece.empty() ? std::nullopt : find_stop(q.stop, text_, old_len)) {
             reason = "stop";
             extra["stop_text"] = *s;
-        } else if (r.completion_tokens == max_tokens || n + r.completion_tokens == limit) {
+        } else if (r_.completion_tokens == max_tokens_ || r_.prompt_tokens + r_.completion_tokens == limit_) {
             reason = "length";
         }
         if (reason) {
-            piece += decoder->flush();
+            piece += decoder_->flush();
         }
         const auto now = Clock::now();
-        r.event({{"type", "token"}, {"id", q.id}, {"token", id}, {"text", piece}, {"ms", ms_between(last_event, now)}});
-        last_event = now;
-        r.timings.decode_ms = ms_between(decode_start, now);
-        r.timings.decode = r.backend.breakdown() - at_decode;
-        r.publish();
+        r_.event(
+            {{"type", "token"}, {"id", q.id}, {"token", id}, {"text", piece}, {"ms", ms_between(last_event_, now)}});
+        last_event_ = now;
+        r_.timings.decode_ms = ms_between(decode_start_, now);
+        r_.publish();
+        state_ = State::decode;
         if (reason) {
-            r.take_segments("decode");
-            r.final(*reason, extra);
-            return;
+            r_.final(*reason, extra);
         }
     }
-}
+
+private:
+    // prompt: chunks or the short part to feed; prompt_due: all fed, end_prompt next; sample: a row to sample;
+    // decode: the last id to feed.
+    enum class State : std::uint8_t { prompt, prompt_due, sample, decode };
+
+    State state_ = State::prompt;
+    std::int64_t limit_ = 0, max_tokens_ = 0;
+    std::vector<std::int32_t> prompt_;
+    PromptSplit split_;
+    std::size_t next_chunk_ = 0, fed_ = 0;
+    Sampling sampling_;
+    std::unique_ptr<PieceDecoder> decoder_;
+    std::string text_;  // the pieces pushed so far, without the final flush (decision 7)
+    std::int32_t previous_ = 0;
+    Clock::time_point decode_start_, last_event_;
+};
+
+}  // namespace
+
+std::unique_ptr<Runner> make_generate(Running& r) { return std::make_unique<Generate>(r); }
 
 }  // namespace ttiom::engine::detail

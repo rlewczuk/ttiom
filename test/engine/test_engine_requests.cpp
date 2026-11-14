@@ -130,20 +130,39 @@ Lines serve(EngineHarness& h, const std::vector<json>& lines) {
     return h.out().lines();
 }
 
-// Forwards every call to the harness's FakeBackend; subclasses replace what a case needs.
+// Forwards every call to the harness's FakeBackend; subclasses replace what a case needs. A case that acts in the
+// prefill overrides v1's prefill(ids, Progress), which is virtual here only to keep that case's body as v1 wrote
+// it: it is called once per chunk, with that one chunk's ids (not the whole prompt) and an empty Progress, and its
+// default feeds the chunk alone. An override that forwards to FakeBackend's v1 prefill(ids, Progress) adds an
+// end_prompt per chunk.
 class Forwarding : public ttiom::engine::Backend {
 public:
     explicit Forwarding(EngineHarness& h) : h_(h), fake_(h.fake()) {}
+    using Backend::reset;
+    using Backend::sample;
+    using Backend::window;
     ttiom::engine::ModelInfo info() const override { return fake_.info(); }
     const ttiom::engine::Codec& codec() const override { return fake_.codec(); }
     void load_initial_experts(bool wait) override { fake_.load_initial_experts(wait); }
-    void reset() override { fake_.reset(); }
-    bool prefill(std::span<const std::int32_t> ids, const ttiom::engine::Progress& p) override {
-        return fake_.prefill(ids, p);
+    void reset(std::int32_t session) override { fake_.reset(session); }
+    std::int64_t position(std::int32_t session) const override { return fake_.position(session); }
+    virtual bool prefill(std::span<const std::int32_t> chunk, const ttiom::engine::Progress&) {
+        fake_.prefill(0, chunk);
+        return true;
     }
-    void window(std::span<const std::int32_t> ids, std::span<float> logits) override { fake_.window(ids, logits); }
-    std::int32_t sample(const Sampling& s, std::uint64_t step) override { return fake_.sample(s, step); }
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
+        REQUIRE(session == 0);
+        (void)prefill(ids, ttiom::engine::Progress{});
+    }
+    void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override {
+        fake_.end_prompt(session, completed, prompt_tokens);
+    }
+    void window(std::span<const ttiom::engine::Part> parts) override { fake_.window(parts); }
+    void sample(std::span<const ttiom::engine::SampleRow> rows, std::span<std::int32_t> out) override {
+        fake_.sample(rows, out);
+    }
     ttiom::engine::Counters counters() const override { return fake_.counters(); }
+    ttiom::engine::Picks session_picks(std::int32_t session) const override { return fake_.session_picks(session); }
     bool save_profile() override { return fake_.save_profile(); }
 
 protected:

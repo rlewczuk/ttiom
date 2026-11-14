@@ -10,7 +10,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -64,64 +66,92 @@ void parse_score(const json& o, Request& r, const Limits& limits) {
     }
 }
 
-void run_score(Running& r) {
-    const Request& q = r.request;
-    r.positions = 0;
-    for (const std::int32_t id : q.tokens) {
-        if (id >= r.info.vocab) {
-            r.reject(
-                "tokens: id " + std::to_string(id) + " is outside the vocabulary of " + std::to_string(r.info.vocab));
-            return;
-        }
-    }
-    const auto n = static_cast<std::int64_t>(q.tokens.size());
-    if (n > r.info.max_context) {
-        r.reject(
-            "tokens: " + std::to_string(n) + " tokens pass the model's context of " +
-            std::to_string(r.info.max_context));
-        return;
-    }
-    r.prompt_tokens = n;
-    r.publish();
+namespace {
 
-    r.begin();
-    const auto vocab = static_cast<std::size_t>(r.info.vocab);
-    std::vector<float> logits(window_rows * vocab);
-    const perf::Totals at_start = r.backend.breakdown();
-    const auto start = Clock::now();
-    const bool timed = r.breakdown_timed();
-    double rows_ms = 0;  // score_row's host top-k: the score phase's sampling_ms
-    std::int64_t emitted = 0;
-    for (std::int64_t a = 0; a < n - 1; a += static_cast<std::int64_t>(window_rows)) {
-        if (r.cancelled()) {
-            r.take_segments("score");
-            r.final("cancel");
+class Score final : public Runner {
+public:
+    explicit Score(Running& r) : Runner(r) {}
+
+    bool start() override {
+        const Request& q = r_.request;
+        r_.positions = 0;
+        for (const std::int32_t id : q.tokens) {
+            if (id >= r_.info.vocab) {
+                r_.reject(
+                    "tokens: id " + std::to_string(id) + " is outside the vocabulary of " +
+                    std::to_string(r_.info.vocab));
+                return false;
+            }
+        }
+        n_ = static_cast<std::int64_t>(q.tokens.size());
+        if (n_ > r_.info.max_context) {
+            r_.reject(
+                "tokens: " + std::to_string(n_) + " tokens pass the model's context of " +
+                std::to_string(r_.info.max_context));
+            return false;
+        }
+        r_.prompt_tokens = n_;
+        r_.publish();
+        logits_.resize(window_rows * static_cast<std::size_t>(r_.info.vocab));
+        return true;
+    }
+
+    std::optional<Feed> feed() override {
+        if (at_ >= n_ - 1) {
+            return std::nullopt;
+        }
+        const std::size_t t = rows();
+        return Feed{
+            .chunk = false,
+            .kind = PartKind::score,
+            .ids = std::span(r_.request.tokens).subspan(static_cast<std::size_t>(at_), t),
+            .logits = std::span(logits_).subspan(0, t * static_cast<std::size_t>(r_.info.vocab))};
+    }
+
+    void fed() override { ran_ = true; }
+
+    void after_step(std::optional<std::int32_t> /*sampled*/) override {
+        if (!ran_) {
             return;
         }
-        const auto t = std::min(window_rows, static_cast<std::size_t>(n - 1 - a));
-        const auto ids = std::span(q.tokens).subspan(static_cast<std::size_t>(a), t);
-        r.backend.window(ids, std::span(logits).subspan(0, t * vocab));
+        ran_ = false;
+        const Request& q = r_.request;
+        const auto vocab = static_cast<std::size_t>(r_.info.vocab);
+        const bool timed = r_.breakdown_timed();
+        double rows_ms = 0;  // score_row's host top-k: the score phase's sampling_ms
+        const std::size_t t = rows();
         for (std::size_t row = 0; row < t; ++row) {
-            const std::int64_t pos = a + static_cast<std::int64_t>(row);
+            const std::int64_t pos = at_ + static_cast<std::int64_t>(row);
             const std::int32_t target = q.tokens[static_cast<std::size_t>(pos) + 1];
-            const auto values = std::span<const float>(logits).subspan(row * vocab, vocab);
+            const auto values = std::span<const float>(logits_).subspan(row * vocab, vocab);
             const auto t0 = timed ? Clock::now() : Clock::time_point{};
-            const ScoreRow row_result = score_row(values, target, r.info.eos);
+            const ScoreRow row_result = score_row(values, target, r_.info.eos);
             if (timed) {
                 rows_ms += ms_between(t0, Clock::now());
             }
-            r.event(score_event(q.id, pos, target, row_result));
+            r_.event(score_event(q.id, pos, target, row_result));
         }
-        emitted += static_cast<std::int64_t>(t);
-        r.positions = emitted;
-        r.timings.score_ms = ms_between(start, Clock::now());
-        r.timings.score = r.backend.breakdown() - at_start;
-        r.timings.score[perf::Part::sampling] += rows_ms;
-        r.publish();
+        at_ += static_cast<std::int64_t>(t);
+        r_.positions = at_;
+        r_.timings.score_ms = ms_between(*r_.first_call, Clock::now());
+        r_.timings.score[perf::Part::sampling] += rows_ms;
+        r_.publish();
+        if (at_ >= n_ - 1) {
+            r_.final("done");
+        }
     }
-    r.take_segments("score");
-    r.final("done");
-}
+
+private:
+    std::size_t rows() const { return std::min(window_rows, static_cast<std::size_t>(n_ - 1 - at_)); }
+
+    std::int64_t n_ = 0, at_ = 0;  // at_: the rows scored so far
+    std::vector<float> logits_;
+    bool ran_ = false;
+};
+
+}  // namespace
+
+std::unique_ptr<Runner> make_score(Running& r) { return std::make_unique<Score>(r); }
 
 ScoreRow score_row(std::span<const float> logits, std::int32_t target, std::int32_t eos) {
     double m = -std::numeric_limits<double>::infinity();

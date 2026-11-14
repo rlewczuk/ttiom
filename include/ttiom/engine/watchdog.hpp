@@ -15,13 +15,13 @@
 
 #include "ttiom/engine/backend.hpp"
 
-// The step watchdog (002-ENGINE/ENGINE/PROCESS spec § Watchdog): TimedBackend marks each step's start, its
-// Progress calls and its end; the Watchdog's thread fires once when a step goes `timeout` without a mark.
+// The step watchdog (002-ENGINE/ENGINE/PROCESS spec § Watchdog): TimedBackend marks each backend call's start and
+// end; the Watchdog's thread fires once when a call goes `timeout` without a mark.
 namespace ttiom::engine {
 
 class Watchdog {
 public:
-    // call: the backend method of the step; ms: the time since its start or last mark.
+    // call: the backend method timed; ms: the time since its start.
     using OnTimeout = std::function<void(std::string_view call, std::int64_t ms)>;
 
     // Starts the thread, which first sets its mask to `cpus` (best effort; empty: unchanged). It checks every
@@ -33,7 +33,6 @@ public:
 
     // From the timed thread. `call` must outlive the step (a string literal).
     void begin(const char* call) noexcept;
-    void mark() noexcept;
     void end() noexcept;
 
 private:
@@ -42,16 +41,16 @@ private:
     std::chrono::milliseconds timeout_, period_;
     OnTimeout on_timeout_;
     std::atomic<const char*> call_{nullptr};
-    std::atomic<std::int64_t> since_ns_{0};  // steady_clock ns of the step's start or last mark; 0: no step
+    std::atomic<std::int64_t> since_ns_{0};  // steady_clock ns of the call's start; 0: no call
     std::mutex mutex_;
     std::condition_variable cv_;
     bool stopping_ = false;  // guarded by mutex_
     std::thread thread_;
 };
 
-// A Backend that forwards to another and times reset, prefill (with a mark at each Progress call), window and
-// sample with the Watchdog; info, codec, load_initial_experts, counters, save_profile, breakdown and take_segments
-// are not timed.
+// A Backend that forwards to another and times reset, prefill (one chunk), end_prompt, window and sample with the
+// Watchdog; info, codec, load_initial_experts, position, counters, session_picks, save_profile, breakdown and
+// take_segments are not timed. v1's prefill wrapper times each chunk on its own.
 class TimedBackend final : public Backend {
 public:
     TimedBackend(Backend& inner, Watchdog& watchdog) : inner_(inner), watchdog_(watchdog) {}
@@ -59,11 +58,18 @@ public:
     ModelInfo info() const override { return inner_.info(); }
     const Codec& codec() const override { return inner_.codec(); }
     void load_initial_experts(bool wait) override { inner_.load_initial_experts(wait); }
-    void reset() override;
-    bool prefill(std::span<const std::int32_t> ids, const Progress&) override;
-    void window(std::span<const std::int32_t> ids, std::span<float> logits) override;
-    std::int32_t sample(const Sampling&, std::uint64_t step) override;
+    using Backend::prefill;
+    using Backend::reset;
+    using Backend::sample;
+    using Backend::window;
+    void reset(std::int32_t session) override;
+    std::int64_t position(std::int32_t session) const override { return inner_.position(session); }
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override;
+    void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override;
+    void window(std::span<const Part> parts) override;
+    void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) override;
     Counters counters() const override { return inner_.counters(); }
+    Picks session_picks(std::int32_t session) const override { return inner_.session_picks(session); }
     bool save_profile() override { return inner_.save_profile(); }
     perf::Totals breakdown() const override { return inner_.breakdown(); }
     std::vector<perf::SegmentTimes> take_segments() override { return inner_.take_segments(); }

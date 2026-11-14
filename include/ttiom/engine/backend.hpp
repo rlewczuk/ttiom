@@ -22,9 +22,11 @@ class Codec;
 
 struct ModelInfo {
     std::int32_t vocab, bos, eos;
-    std::int64_t max_context;
+    std::int64_t max_context;  // per session
     double kv_mib;
     std::uint32_t cache_slots;
+    std::int32_t sessions = 1;         // slots served: the `sessions` key
+    std::int64_t chunk_tokens = 2048;  // a prefill chunk's limit: prefill.chunk_tokens
 };
 
 struct Sampling {
@@ -37,8 +39,31 @@ struct Counters {  // totals since construction
     std::uint64_t routed_picks, hot_picks, promotions, promotion_failures, evictions;
 };
 
-// Called at every chunk or window boundary; false cancels.
+// Called at every chunk boundary of the v1 prefill; false cancels.
 using Progress = std::function<bool()>;
+
+// A window part's rows (docs/architecture.md § 8.2.5): a decode row, a Score Window, or a short prompt's tail.
+enum class PartKind : std::uint8_t { decode, score, prompt };
+
+// One session's rows of a 32-row step: ids consecutive at that session's position. `logits` is ids × vocab fp32
+// for a score part, else empty (the part's last row is kept for sample).
+struct Part {
+    std::int32_t session;
+    PartKind kind;
+    std::span<const std::int32_t> ids;
+    std::span<float> logits;
+};
+
+// One id to sample from `session`'s last fed row; `step` is its completion index (0 first).
+struct SampleRow {
+    std::int32_t session;
+    Sampling sampling;
+    std::uint64_t step;
+};
+
+struct Picks {  // one session's, since its reset
+    std::uint64_t routed_picks, hot_picks;
+};
 
 struct Notices {  // the engine implements it; thread-safe; backends call it from any thread
     virtual ~Notices() = default;
@@ -52,7 +77,9 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-// Called from the Step Thread only. Any method may throw (DeviceError or other).
+// Called from the Step Thread only. Any method may throw (DeviceError or other). A session is a slot
+// 0 .. info().sessions − 1 with its own KV, position and sample count; a precondition broken (a session out of
+// range, no ids, position + ids > max_context, the part limits) is std::invalid_argument before any step.
 class Backend {
 public:
     virtual ~Backend() = default;
@@ -60,25 +87,38 @@ public:
     virtual const Codec& codec() const = 0;
     // Once; Notices::cache_loaded exactly once, before returning if `wait`.
     virtual void load_initial_experts(bool wait) = 0;
-    virtual void reset() = 0;  // KV and position to 0
-    // prefill and window feed at the current position and advance it: ids non-empty and
-    // position + size <= max_context, else std::invalid_argument.
-    // Chunks of prefill.chunk_tokens, Progress after each; false at once when it returns false, else one prompt
-    // tick and true. FakeBackend makes no prompt tick on a cancel; DeviceBackend ends the prompt either way, so the
-    // cancelled rows never count towards the next request's tick (DEVICE plan decision 2).
-    virtual bool prefill(std::span<const std::int32_t> ids, const Progress&) = 0;
-    // 1-16 ids, one tick at its end. `logits` empty (only the last row is kept, for sample) or exactly
-    // ids.size() × vocab fp32, row-major.
-    virtual void window(std::span<const std::int32_t> ids, std::span<float> logits) = 0;
-    // From the last fed row; `step` is the completion index (0 first). Temperature 0: argmax, ties to the lower id.
-    virtual std::int32_t sample(const Sampling&, std::uint64_t step) = 0;
+    // That session's KV, position, samples and per-session state to 0; no other session changes.
+    virtual void reset(std::int32_t session) = 0;
+    virtual std::int64_t position(std::int32_t session) const = 0;  // the session's next position
+    // One prefill chunk (1 .. chunk_tokens ids) of one session at its position: one step, no tick.
+    virtual void prefill(std::int32_t session, std::span<const std::int32_t> ids) = 0;
+    // The session's prompt of `prompt_tokens` ended, done or cancelled: one prompt tick. FakeBackend makes none on a
+    // cancel; DeviceBackend ends the prompt either way, so the cancelled rows never count towards the next
+    // request's tick (DEVICE plan decision 2).
+    virtual void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) = 0;
+    // One 32-row step: parts of distinct sessions, Σ ids <= 32; decode and score parts 1-16 ids, prompt parts
+    // 1-32. One tick at its end iff it has a decode or score part (docs/architecture.md § 8.2.6).
+    virtual void window(std::span<const Part> parts) = 0;
+    // One id per row into out (out.size() == rows.size()), rows of distinct sessions, each from its session's last
+    // fed row. Temperature 0: argmax, ties to the lower id.
+    virtual void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) = 0;
     virtual Counters counters() const = 0;
+    virtual Picks session_picks(std::int32_t session) const = 0;
     virtual bool save_profile() = 0;  // UsageProfile::save()'s result; also flushes the trace
     // Totals since construction (as counters()); the engine takes deltas around each phase. perf.breakdown false:
     // every ms 0, the counts still counted.
     virtual perf::Totals breakdown() const { return {}; }
     // The per-step segment records since the last call; perf.sync_segments only, else none.
     virtual std::vector<perf::SegmentTimes> take_segments() { return {}; }
+
+    // v1's calls, on session 0 (implementations re-expose them with `using Backend::…`).
+    void reset() { reset(0); }
+    // The prompt in chunks of chunk_tokens, Progress after each; false at once when it returns false, else true;
+    // end_prompt either way. The whole prompt is checked before its first chunk.
+    bool prefill(std::span<const std::int32_t> ids, const Progress&);
+    // 1-16 ids: a score part when `logits` holds ids.size() × vocab fp32, else a decode part.
+    void window(std::span<const std::int32_t> ids, std::span<float> logits);
+    std::int32_t sample(const Sampling&, std::uint64_t step);
 };
 
 std::unique_ptr<Backend> make_fake_backend(const Config&, Notices&);

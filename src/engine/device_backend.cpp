@@ -141,40 +141,65 @@ public:
         });
     }
 
-    void reset() override {
+    // One session until 002-ENGINE/BATCH/DEVICE-BACKEND (SCHEDULER plan decision 12): session 0, one window part,
+    // one sample row; std::logic_error otherwise.
+    using Backend::prefill;
+    using Backend::reset;
+    using Backend::sample;
+    using Backend::window;
+
+    void reset(std::int32_t session) override {
+        one_session(session);
         if (trace_ && (p_.profile.read_only || p_.profile.shipped_only)) {
             trace_->flush();  // REQUESTS calls no save_profile() then, which flushes it otherwise
         }
         stack_->reset();
         moe_->reset(0);
+        const MoeCounters m = moe_->counters();
+        picks_at_reset_ = {.routed_picks = m.routed_picks, .hot_picks = m.hot_picks};
     }
 
-    bool prefill(std::span<const std::int32_t> ids, const Progress& progress) override {
+    std::int64_t position(std::int32_t session) const override {
+        one_session(session);
+        return stack_->position();
+    }
+
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
+        one_session(session);
         check_feed(ids, "prefill");
-        const auto chunk = static_cast<std::size_t>(p_.dense.chunk_tokens);
-        bool all = true;
-        for (std::size_t at = 0; at < ids.size(); at += chunk) {
-            const std::span<const std::int32_t> part = ids.subspan(at, std::min(chunk, ids.size() - at));
-            stack_->run(dense::Step{
-                .mode = dense::Mode::Prefill,
-                .tokens = part,
-                .start_pos = stack_->position(),
-                .logits = dense::Logits::None});
-            if (progress && !progress()) {
-                all = false;
-                break;
-            }
+        if (ids.size() > static_cast<std::size_t>(p_.dense.chunk_tokens)) {
+            throw std::invalid_argument(
+                "prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than prefill.chunk_tokens");
         }
-        moe_->end_prompt(0);  // also on a cancel: MoeStep counts the prompt's rows until it (plan decision 2)
-        return all;
+        stack_->run(dense::Step{
+            .mode = dense::Mode::Prefill,
+            .tokens = ids,
+            .start_pos = stack_->position(),
+            .logits = dense::Logits::None});
     }
 
-    void window(std::span<const std::int32_t> ids, std::span<float> logits) override {
+    // Also on a cancel: MoeStep counts the prompt's rows until it (DEVICE plan decision 2).
+    void end_prompt(std::int32_t session, bool /*completed*/, std::int64_t /*prompt_tokens*/) override {
+        one_session(session);
+        moe_->end_prompt(0);
+    }
+
+    void window(std::span<const Part> parts) override {
+        if (parts.size() != 1 || parts[0].kind == PartKind::prompt) {
+            throw std::logic_error("window: one decode or score part until DEVICE-BACKEND");
+        }
+        const Part& part = parts[0];
+        one_session(part.session);
+        const std::span<const std::int32_t> ids = part.ids;
+        const std::span<float> logits = part.logits;
         check_feed(ids, "window");
         if (ids.size() > 16) {
             throw std::invalid_argument("window: " + std::to_string(ids.size()) + " ids, at most 16");
         }
-        if (logits.empty()) {
+        if (part.kind == PartKind::decode) {
+            if (!logits.empty()) {
+                throw std::invalid_argument("window: a decode part with logits");
+            }
             stack_->run(dense::Step{
                 .mode = dense::Mode::Decode,
                 .tokens = ids,
@@ -198,9 +223,22 @@ public:
     }
 
     // The seed passes unchanged: DENSE keys each draw on (seed, position), and position = prompt + step.
-    std::int32_t sample(const Sampling& s, std::uint64_t /*step*/) override {
-        return stack_->sample(
+    void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) override {
+        if (rows.size() != 1 || out.size() != 1) {
+            throw std::logic_error("sample: one row until DEVICE-BACKEND");
+        }
+        one_session(rows[0].session);
+        const Sampling& s = rows[0].sampling;
+        out[0] = stack_->sample(
             dense::Sampling{.temperature = s.temperature, .top_p = s.top_p, .top_k = s.top_k, .seed = s.seed});
+    }
+
+    Picks session_picks(std::int32_t session) const override {
+        one_session(session);
+        const MoeCounters m = moe_->counters();
+        return {
+            .routed_picks = m.routed_picks - picks_at_reset_.routed_picks,
+            .hot_picks = m.hot_picks - picks_at_reset_.hot_picks};
     }
 
     Counters counters() const override {
@@ -278,7 +316,9 @@ private:
                 .eos = t.eos(),
                 .max_context = p_.dense.context_length,
                 .kv_mib = static_cast<double>(stack_->memory().kv) / static_cast<double>(1 << 20),
-                .cache_slots = slots};
+                .cache_slots = slots,
+                .sessions = 1,
+                .chunk_tokens = p_.dense.chunk_tokens};
         });
     }
 
@@ -329,6 +369,12 @@ private:
         dir_.reset();
     }
 
+    static void one_session(std::int32_t session) {
+        if (session != 0) {
+            throw std::logic_error("session " + std::to_string(session) + ": one session until DEVICE-BACKEND");
+        }
+    }
+
     void check_feed(std::span<const std::int32_t> ids, const char* what) const {
         if (ids.empty()) {
             throw std::invalid_argument(std::string(what) + ": no ids");
@@ -357,11 +403,15 @@ private:
     bool loads_started_ = false;
     std::atomic<bool> loads_reported_{false};  // set on an I/O thread
     ModelInfo info_{};
+    Picks picks_at_reset_{};
 };
 
 }  // namespace
 
 std::unique_ptr<Backend> make_device_backend(const Config& c, Notices& notices) {
+    if (c.get_int("sessions") > 1) {
+        throw DeviceError("sessions " + std::to_string(c.get_int("sessions")) + ": the device serves 1 session");
+    }
     return std::make_unique<DeviceBackend>(device_params(c), notices);
 }
 

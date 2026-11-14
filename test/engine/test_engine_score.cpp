@@ -168,13 +168,18 @@ public:
     ttiom::engine::ModelInfo info() const override { return fake_.info(); }
     const ttiom::engine::Codec& codec() const override { return fake_.codec(); }
     void load_initial_experts(bool wait) override { fake_.load_initial_experts(wait); }
-    void reset() override { fake_.reset(); }
-    bool prefill(std::span<const std::int32_t> ids, const ttiom::engine::Progress& p) override {
-        return fake_.prefill(ids, p);
+    void reset(std::int32_t session) override { fake_.reset(session); }
+    std::int64_t position(std::int32_t session) const override { return fake_.position(session); }
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override { fake_.prefill(session, ids); }
+    void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override {
+        fake_.end_prompt(session, completed, prompt_tokens);
     }
-    void window(std::span<const std::int32_t> ids, std::span<float> logits) override { fake_.window(ids, logits); }
-    std::int32_t sample(const ttiom::engine::Sampling& s, std::uint64_t step) override { return fake_.sample(s, step); }
+    void window(std::span<const ttiom::engine::Part> parts) override { fake_.window(parts); }
+    void sample(std::span<const ttiom::engine::SampleRow> rows, std::span<std::int32_t> out) override {
+        fake_.sample(rows, out);
+    }
     ttiom::engine::Counters counters() const override { return fake_.counters(); }
+    ttiom::engine::Picks session_picks(std::int32_t session) const override { return fake_.session_picks(session); }
     bool save_profile() override {
         fake_.save_profile();
         const Lines finals = of(h_.out().lines(), "final");

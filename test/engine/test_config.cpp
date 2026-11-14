@@ -141,6 +141,7 @@ std::string run(const std::string& cmd) {
 const std::set<std::string> engine_keys = {
     "model_dir",
     "context_length",
+    "sessions",
     "reproducible",
     "step_timeout_ms",
     "device.id",
@@ -377,6 +378,28 @@ TEST_SUITE("config") {
         check_names(set_error("host.cpus="), "host.cpus");
         check_names(set_error("host.cpus=3-x"), "host.cpus");
         check_names(set_error("cache.budget_mib=-1"), "cache.budget_mib");
+    }
+
+    TEST_CASE("sessions: default 1; 1 and 32 accepted; 0, 33 and 2.0 are bad_config; the config event's sources") {
+        const Config d = with_sets({});
+        CHECK(d.get_int("sessions") == 1);
+        CHECK(d.source("sessions") == Source::default_value);
+        CHECK(with_sets({"sessions=1"}).get_int("sessions") == 1);
+        const Config c = with_sets({"sessions=32", "context_length=4096"});
+        CHECK(c.get_int("sessions") == 32);
+        for (const char* bad : {"sessions=0", "sessions=33", "sessions=2.0"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), "sessions");  // ConfigError: bad_config, exit 2 (app/main.cpp)
+        }
+        CHECK(
+            with_sets({"sessions=8", "reproducible=true"}).get_int("sessions") ==
+            8);  // any value with Reproducible Mode
+        const json e = event_of(c);
+        CHECK(e["config"]["sessions"] == 32);
+        CHECK(e["source"]["sessions"] == "set");
+        CHECK(e["config"]["context_length"] == 4096);
+        CHECK(e["source"]["context_length"] == "set");
+        CHECK(event_of(d)["source"]["sessions"] == "default");
     }
 
     TEST_CASE("bad_config: POLICY's checks, fake.*, model_dir") {

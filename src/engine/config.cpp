@@ -55,6 +55,7 @@ const std::vector<KeyDef>& engine_keys() {
     static const std::vector<KeyDef> keys = {
         {"model_dir", Kind::path, nullptr},
         {"context_length", Kind::integer, 131072, 1, 131072},
+        {"sessions", Kind::integer, 1, 1, 32},
         {"reproducible", Kind::boolean, false},
         {"step_timeout_ms", Kind::integer, 120000, 1000},
         {"device.id", Kind::integer, 0},

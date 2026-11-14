@@ -13,6 +13,8 @@ add_executable(test_engine
         test_engine_process.cpp
         test_engine_requests.cpp
         test_engine_score.cpp
+        test_engine_sessions.cpp
+        test_scheduler.cpp
         test_fake_backend.cpp
         test_foreign_output.cpp
         test_passkey.cpp
@@ -53,6 +55,7 @@ ttiom_add_test(NAME host_engine_requests COMMAND test_engine --test-suite=reques
 ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
+ttiom_add_test(NAME host_engine_sessions COMMAND test_engine --test-suite=sessions LABEL host)
 # engine_128k's default check (LONG-CONTEXT): the only case of test_engine that reads $TTIOM_ISTA_DIR.
 ttiom_add_test(NAME host_engine_passkey COMMAND test_engine --test-suite=passkey LABEL host NEEDS TTIOM_ISTA_DIR)
 # engine_score's and engine_cancel's default check (MODEL): test/data/engine/passage.txt's token count.

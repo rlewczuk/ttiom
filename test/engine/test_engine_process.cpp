@@ -8,6 +8,7 @@
 
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -127,10 +128,15 @@ Scenario after_first_token(std::function<void(Subprocess&)> act) {
     };
 }
 
-Outcome hang_scenario() {
-    Subprocess p(ttiom({"--fake-backend", "--set", "step_timeout_ms=1000", "--set", "fake.hang_at_step=3"}));
+// Requests written at once; the watchdog fires in the hung step.
+Outcome hang_scenario(const std::vector<std::string>& sets, const std::string& input) {
+    std::vector<std::string> args{"--fake-backend", "--set", "step_timeout_ms=1000"};
+    for (const std::string& s : sets) {
+        args.insert(args.end(), {"--set", s});
+    }
+    Subprocess p(ttiom(args));
     const auto deadline = Clock::now() + Subprocess::default_timeout();
-    p.write(generate("a", 8) + generate("b", 8) + generate("c", 8));
+    p.write(input);
     Outcome o = collect(p, deadline);
     // The last line of either stream before the failure path's first line.
     for (std::size_t i = 0; i < o.out.size(); ++i) {
@@ -167,7 +173,19 @@ Outcome exit3_scenario() {
 std::map<std::string, std::shared_future<Outcome>>& runs() {
     static std::map<std::string, std::shared_future<Outcome>> futures = [] {
         const std::vector<std::pair<std::string, Scenario>> scenarios = {
-            {"hang", hang_scenario},
+            {"hang",
+             [] {
+                 return hang_scenario({"fake.hang_at_step=3"}, generate("a", 8) + generate("b", 8) + generate("c", 8));
+             }},
+            // 8 two-token prompts share step 0; at 10 ms a step all 8 decode in step 20's shared window.
+            {"hang_sessions",
+             [] {
+                 std::string input;
+                 for (int k = 0; k < 8; ++k) {
+                     input += generate("s" + std::to_string(k), 1000, true);
+                 }
+                 return hang_scenario({"sessions=8", "fake.step_ms=10", "fake.hang_at_step=20"}, input);
+             }},
             {"sigterm", after_first_token([](Subprocess& p) { p.signal(SIGTERM); })},
             {"stdout_closed", after_first_token([](Subprocess& p) { p.close_stdout(); })},
             {"eof", plain({"--fake-backend"}, generate("a", 4) + generate("b", 4))},
@@ -254,20 +272,24 @@ public:
     std::chrono::milliseconds sleep{0};
     bool throws = false;
 
-    ttiom::engine::ModelInfo info() const override { return {259, 0, 1, 1024, 0, 0}; }
+    using Backend::prefill;
+    using Backend::reset;
+    using Backend::sample;
+    using Backend::window;
+    ttiom::engine::ModelInfo info() const override { return {259, 0, 1, 1024, 0, 0, 1, 2048}; }
     const ttiom::engine::Codec& codec() const override { return codec_; }
     void load_initial_experts(bool) override { act(); }
-    void reset() override { act(); }
-    bool prefill(std::span<const std::int32_t>, const ttiom::engine::Progress&) override {
+    void reset(std::int32_t) override { act(); }
+    std::int64_t position(std::int32_t) const override { return 0; }
+    void prefill(std::int32_t, std::span<const std::int32_t>) override { act(); }
+    void end_prompt(std::int32_t, bool, std::int64_t) override { act(); }
+    void window(std::span<const ttiom::engine::Part>) override { act(); }
+    void sample(std::span<const ttiom::engine::SampleRow>, std::span<std::int32_t> out) override {
         act();
-        return true;
-    }
-    void window(std::span<const std::int32_t>, std::span<float>) override { act(); }
-    std::int32_t sample(const ttiom::engine::Sampling&, std::uint64_t) override {
-        act();
-        return 3;
+        std::fill(out.begin(), out.end(), 3);
     }
     ttiom::engine::Counters counters() const override { return {}; }
+    ttiom::engine::Picks session_picks(std::int32_t) const override { return {}; }
     bool save_profile() override {
         act();
         return true;
@@ -307,6 +329,25 @@ TEST_SUITE("process") {
         CHECK(o.f.out.back().at <= o.f.err.back().at);
         CHECK(seconds(o.f.exited - o.event) <= 2.5);
         MESSAGE("hang: exit " << seconds(o.f.exited - o.event) << " s after the last event before the hang");
+    }
+
+    TEST_CASE("hang at sessions=8: the watchdog fails the 8 running requests in a shared step, then exit 5") {
+        const Outcome& o = run("hang_sessions");
+        CHECK(o.f.exit_code == 5);
+        const auto finals = of_type(o.out, "final");
+        REQUIRE(finals.size() == 8);
+        for (std::size_t i = 0; i < 8; ++i) {
+            CHECK(finals[i].value("id", "") == "s" + std::to_string(i));  // admission order
+            CHECK(finals[i].value("finish_reason", "") == "error");
+            CHECK(finals[i].value("completion_tokens", 0) >= 1);  // all 8 were decoding
+        }
+        CHECK(o.out.back() == finals.back());
+        REQUIRE(!o.err.empty());
+        CHECK(of_type(o.err, "fatal").size() == 1);
+        CHECK(o.err.back().value("type", "") == "fatal");
+        CHECK(o.err.back().value("code", "") == "step_timeout");
+        CHECK(seconds(o.f.exited - o.event) <= 3.0);
+        MESSAGE("hang_sessions: exit " << seconds(o.f.exited - o.event) << " s after the last event before the hang");
     }
 
     TEST_CASE("throw: final error for running and queued requests, fatal backend_error, exit 4") {

@@ -1,6 +1,6 @@
 # The ttiom engine
 
-`build/ttiom` serves generate and score requests for DeepSeek-V4.1-Flash, one at a time, as JSON lines: requests on stdin, tokens and results on stdout, events on stderr. EVAL drives it for the Acceptance runs, and the Go server will drive it later. With `--fake-backend` it runs without the device or a Model Directory, for client tests.
+`build/ttiom` serves generate and score requests for DeepSeek-V4.1-Flash, up to `sessions` at once (1 by default), as JSON lines: requests on stdin, tokens and results on stdout, events on stderr. EVAL drives it for the Acceptance runs, and the Go server will drive it later. With `--fake-backend` it runs without the device or a Model Directory, for client tests.
 
 The code: `app/main.cpp` (command line, startup, signals, exit codes), `src/engine/` and `include/ttiom/engine/` (config registry, request loop, `Backend` seam, `FakeBackend`, step watchdog).
 
@@ -37,20 +37,22 @@ Every line on every stream is one JSON object with a `type`. Request ids are str
 - Integer fields take JSON integers only (`3.0` is bad); `temperature` and `top_p` any finite number in range.
 - Unknown fields and out-of-range values make a bad request: a `final` with `finish_reason` `error` plus an `error` event on stderr; the queue goes on. The first failing field is named.
 - A line that is not JSON, or has no usable `id`, gets only a stderr `error`. So does a duplicate of a queued or running id.
-- Requests run in arrival order, one at a time. Each starts from an empty KV cache at position 0; placement, heat and counts carry over.
+- **Admission:** requests start in arrival order (FIFO), up to `sessions` at once; the rest queue. At each step boundary, while fewer than `sessions` run, the head of the queue takes the lowest free session slot, passes its start checks (a reject takes no step and frees the slot) and starts from that session's empty KV cache at position 0; placement, heat and counts carry over. `queue_ms` is arrival to admission. With `sessions` = 1 this is v1's one request at a time.
 - `text` is tokenized when its request starts. A prompt that reaches `context_length` tokens is a bad request.
-- A queued request that is cancelled gets its `final` `cancel` at once. A running one stops at the next step boundary (decode step, prefill chunk or score window). A cancel of an unknown or finished id is a `warning` `unknown_cancel`.
+- **Cancel** is per request. A queued request that is cancelled gets its `final` `cancel` at once. A running one stops at the next step boundary (after its prefill chunk, its decode step or its score window); a prompt cut short still ends (its rows count towards its prompt tick, as v1; FakeBackend makes none); the other running requests go on. A cancel of an unknown or finished id is a `warning` `unknown_cancel`.
+- **Steps** (`docs/architecture.md` § 8.2.5): a prefill chunk holds one request's prompt rows; decode rows, score windows and short prompts (a prompt's tail of ≤ 32 tokens) of several requests share 32-row steps. While a request has rows ready, at most one chunk runs between two 32-row steps, and prefilling requests take chunk turns round-robin. The calls a request's tokens go through depend only on the request and the configuration, never on the other requests.
 
 ### stdout
 
 | type | Fields |
 |---|---|
-| `token` | `id`, `token`, `text` (the incremental UTF-8 piece, possibly empty; special tokens render as their text, so the client sees `</think>` and the EOS), `ms` (the step's wall time; for the first token, prefill plus sampling) |
+| `token` | `id`, `token`, `text` (the incremental UTF-8 piece, possibly empty; special tokens render as their text, so the client sees `</think>` and the EOS), `ms` (the time since this request's previous event; for the first token, since its prefill started) |
 | `score` | `id`, `pos`, `target`, `logp`, `argmax`, `logp_argmax`, `logp_eos`, `top` (64 × `[id, logp]`); see Score requests |
 | `final` | `id`, `finish_reason`, `prompt_tokens`, `completion_tokens`, `positions` (score), `seed`, `reproducible`, `timings` {`queue_ms`, `tokenize_ms`, `prefill_ms`, `decode_ms`, `score_ms`, `prefill_tok_s`, `decode_tok_s`, `breakdown` (below)}, `stats` {`routed_picks`, `hot_picks`, `promotions`, `promotion_failures`, `evictions`} (this request's deltas); `stop_text` or `error` {`code`, `message`} when they apply |
 
-- Every `final` carries every field above but `positions`, `stop_text` and `error`; a value not known (a request that never started) is 0. In Reproducible Mode `seed` is 0.
-- `timings.breakdown` is `{"prefill": P, "decode": P, "score": P}`, the backend's per-component host timers over the same intervals as `prefill_ms`, `decode_ms` and `score_ms` (`docs/PERF.md` § Breakdown has the attribution rules and how to read them). Each `P` has `steps` (prefill chunks, decode or score windows), `total_ms` (the phase's `timings` value), the components `device_a_ms`, `device_b_ms`, `device_h_ms` (waits for the device, by the segment kind waited for), `dispatch_ms` (enqueueing segments: trace replays, eager ops' host dispatch), `cold_ms` (Cold Experts), `promotion_ms` (the Expert Cache's write gate, commit and apply), `engram_ms` (waits for Engram rows), `sync_ms` (host–device transfers), `routing_ms` (router picks, Hot/Cold split, Policy), `sampling_ms` (host sampling; a score request's rows), `other_ms` = `total_ms` − the sum of the others, and the counts `writes`, `readbacks`, `replays`. A phase that did not run is all 0. With `perf.breakdown=false` every component but `other_ms` is 0; the counts are still counted. The first sample after prefill counts in `decode`, as `decode_ms` does.
+- **Interleaving:** the events of concurrent requests interleave on stdout, each carrying its `id`; each request's are its tokens or scores, then its one `final`. The events of one step come in the admission order of its requests.
+- Every `final` carries every field above but `positions`, `stop_text` and `error`; a value not known (a request that never started) is 0. In Reproducible Mode `seed` is 0. `stats.routed_picks` and `hot_picks` count this request's own rows; `promotions`, `promotion_failures` and `evictions` are the engine's totals over its lifetime, shared with the requests that ran meanwhile.
+- `timings.breakdown` is `{"prefill": P, "decode": P, "score": P}`, the backend's per-component host timers of the calls that carried this request's rows in each phase (a step shared with other requests counts whole in each; `prefill_ms`, `decode_ms` and `score_ms` are the phases' wall times) (`docs/PERF.md` § Breakdown has the attribution rules and how to read them). Each `P` has `steps` (prefill chunks, decode or score windows), `total_ms` (the phase's `timings` value), the components `device_a_ms`, `device_b_ms`, `device_h_ms` (waits for the device, by the segment kind waited for), `dispatch_ms` (enqueueing segments: trace replays, eager ops' host dispatch), `cold_ms` (Cold Experts), `promotion_ms` (the Expert Cache's write gate, commit and apply), `engram_ms` (waits for Engram rows), `sync_ms` (host–device transfers), `routing_ms` (router picks, Hot/Cold split, Policy), `sampling_ms` (host sampling; a score request's rows), `other_ms` = `total_ms` − the sum of the others, and the counts `writes`, `readbacks`, `replays`. A phase that did not run is all 0. With `perf.breakdown=false` every component but `other_ms` is 0; the counts are still counted. The first sample after prefill counts in `decode`, as `decode_ms` does.
 - `finish_reason`: `stop` (EOS, unless `ignore_eos`), `length` (`max_tokens` reached, or prompt plus completion reached `context_length`), `done` (a score request finished), `cancel`, `error`.
 - The EOS token is emitted as a token and counted.
 - Stop strings are matched against the generated text, special tokens included. Text is not held back: the client trims after `stop_text`.
@@ -88,14 +90,14 @@ Warning codes:
 
 Score requests are teacher-forced; the rows follow Strata's `--score`.
 
-- Positions `a .. a+T−1` with `T = min(16, N−1−a)`. Each window feeds `tokens[a .. a+T−1]` through the decode path with logits for all T rows, then one swap tick. N tokens give N−1 positions; the last token is never fed.
+- Positions `a .. a+T−1` with `T = min(16, N−1−a)`. Each window feeds `tokens[a .. a+T−1]` through the decode path with logits for all T rows, as one part of a 32-row step (possibly shared with other requests' rows), then one swap tick for the step. N tokens give N−1 positions, scored in order; the last token is never fed.
 - Position `p` scores `target = tokens[p+1]`. Logits come to the host in fp32, and the log-softmax runs in double over the full vocabulary (natural log).
 - `top`: the 64 largest logits, by logit descending, ties by lower id. `argmax` is `top[0]`. `logp_eos` is for the tokenizer's EOS (id 1).
 - Values are written at full double precision.
 
 ## Generation
 
-- The prompt goes through `Backend::prefill` in chunks of `prefill.chunk_tokens`, then one sample. Each later token is one decode window of 1 token, then one sample.
+- At `sessions` = 1 the prompt goes through `Backend::prefill` in chunks of `prefill.chunk_tokens`, then `end_prompt` and one sample. At `sessions` > 1 a prompt of P tokens runs ⌊P / `prefill.chunk_tokens`⌋ full chunks, then its tail: a chunk if over 32 tokens, else a short-prompt part of a 32-row step. Each later token is one decode row of 1 token in a 32-row step, then one sample.
 - Temperature 0 is greedy (argmax, ties by lower id). `seed` plus the step index fixes the draw.
 - Reproducible Mode (`reproducible=true`) forces greedy sampling with seed 0 (`sampling_overridden` when a request asked otherwise) and `placement.profile.shipped_only=true` (source `reproducible`). MOE and CACHE apply the rest: blocking initial load, frozen placement, fixed-order reductions.
 
@@ -106,12 +108,13 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | Key | Type, default | Read by |
 |---|---|---|
 | `model_dir` | path, `$TTIOM_MODEL_DIR` | LOADER: `ModelDir::open(model_dir, MapMode::map)`; resolves the profile paths |
-| `context_length` | int 1–131072, 131072 | DENSE: `dense::Config::context_length` (KV allocation); request limits |
+| `context_length` | int 1–131072, 131072 | per session: DENSE: `dense::Config::context_length` (each session's KV); each request's limits. With `cache.budget_mib` "auto", a KV of `sessions` × `context_length` that leaves the Expert Cache below the Policy's slot floor is `startup_failed`, exit 3 (the device backend's check) |
+| `sessions` | int 1–32, 1 | ENGINE: how many requests run at once (§ Protocol); DEVICE: `dense::Config::sessions`, the KV per session and the same "auto" budget check as `context_length`. 1 is v1. Until 002-ENGINE/BATCH/DEVICE-BACKEND the device backend serves only 1 (`startup_failed` otherwise) |
 | `reproducible` | bool, false | MOE: `MoeOptions::reproducible` (static policy, blocking initial load, freeze); ENGINE (sampling); CONFIG forces `placement.profile.shipped_only` |
 | `step_timeout_ms` | int ≥ 1000, 120000 | the step watchdog |
 | `device.id` | int ≥ 0, 0 | DENSE: `DeviceConfig::device_id` (`open_device`) |
 | `device.trace_region_mib` | int ≥ 16, 160 | DENSE: `DeviceConfig::trace_region_bytes` (MiB × 2^20) |
-| `prefill.chunk_tokens` | int 32–131072, a multiple of 32 (of 256 above 256), 2048 | DENSE: `dense::Config::chunk_tokens`; the device backend's prefill chunks |
+| `prefill.chunk_tokens` | int 32–131072, a multiple of 32 (of 256 above 256), 2048 | DENSE: `dense::Config::chunk_tokens`; the prefill chunks (§ Generation). At `sessions` > 1, 512 is the recommended setting when decode latency matters: a decoding request waits up to one chunk of another's prompt (≈ 25 s at 2048, ≈ 8 s at 512; `docs/architecture.md` § 8.2.5) |
 | `threads.step_cpu` | int 0–1023, rule: 0 (first CPU of the first core) | ENGINE: the Step Thread (the main thread) is pinned to it before the backend is built |
 | `threads.aux_cpus` | cpulist, non-empty, rule: `"18-31"` (every non-first CPU the pool does not take) | ENGINE: `move_other_threads` at startup, the stdin reader, watchdog and signal threads; DENSE: `DeviceConfig::metal_thread_cpus` (tt-metal's threads, inherited at the device open) |
 | `host.cpus` | cpulist, non-empty, rule: `"2-17"` (the first CPU of every core from the third; with SMT and more than 8 cores also the second CPU of cores 0 and 1) | HOSTEXP: `ThreadPoolOptions::cpus`, the Cold Expert pool. Set `threads.aux_cpus` with it: a pool CPU inside `threads.aux_cpus` can share its logical CPU with CQ0's spinning reader, which the engine does not check |
@@ -147,7 +150,7 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | `perf.sync_segments` | bool, false | a `Finish` on CQ0 after every segment: exact per-kind device times and pure readback transfers, the `perf_layers` diag; slows decode, diagnosis only (warning `perf_sync_segments`) |
 | `perf.layer_events` | bool, false | the Step Thread's events per layer and step (`perf::Event`: L1 landed → picks, split, Cold job start, L2, B_L enqueued, wait, the pool's first task and end, L3, A_{L+1} enqueued), the `perf_events` diag; costs ≈ 12 clock reads a layer (`docs/PERF.md` § Overlap gap) |
 
-The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_backend.cpp`). Each prefill chunk and each decode or score window is one step, numbered from 0 over the process's lifetime.
+The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_backend.cpp`). Each prefill chunk and each `window` call (one 32-row step, whatever its rows and sessions) is one step, numbered from 0 over the process's lifetime.
 
 | Key | Type, default | Effect |
 |---|---|---|
@@ -174,12 +177,12 @@ Startup order in `main`:
 
 A signal during startup is held: once serving starts, the queued requests end with `cancel` and the engine exits 0. The startup itself is not interrupted.
 
-- **Profile saves:** `UsageProfile::save()` (atomic) and `TraceRecorder::flush()` run after each request's `final` and at exit (EOF or signal), never after a failure. With `placement.profile.read_only` or `placement.profile.shipped_only` nothing is saved. A failed save is a `warning` `profile_save_failed`, and the engine goes on.
+- **Profile saves:** `UsageProfile::save()` (atomic) and `TraceRecorder::flush()` run once after each step boundary at which at least one request that reached the backend ended (after each `final` at `sessions` = 1), and at exit (EOF or signal), never after a failure. With `placement.profile.read_only` or `placement.profile.shipped_only` nothing is saved. A failed save is a `warning` `profile_save_failed`, and the engine goes on.
 - **EOF on stdin:** the queue drains, the profile is saved, exit 0.
 - **Device shutdown order** (exit 0 only; exits 3–5 skip it): `LayerStack`, `MoeStep` (the Expert Cache), `EngramStage`, the device, then the pool, the Usage Profile, the trace (flushed), the lock thread (joined) and the Model Directory.
-- **SIGTERM or SIGINT:** the running request and all queued ones end with `cancel`, the profile is saved, exit 0. A second signal does nothing more.
+- **SIGTERM or SIGINT:** the queued requests end with `cancel` at once, every running one with `cancel` at the next step boundary; the profile is saved, exit 0. A second signal does nothing more.
 - **stdout closed** (a failed write, `EPIPE` included): handled as SIGTERM, exit 0; later output is dropped. A failed stderr write is ignored.
-- **The step watchdog** times each backend step (prefill, decode or score window, sample, reset) from its start or from the last prefill chunk. A step that makes no progress for `step_timeout_ms` is `step_timeout`, exit 5. The initial Hot Experts load and the profile saves are not timed.
+- **The step watchdog** times each backend call (a prefill chunk, `end_prompt`, a 32-row step, a sample, a reset) from its start. A call that does not return within `step_timeout_ms` is `step_timeout`, exit 5: the running requests get `final` `error` in admission order, then the queued ones in arrival order, then the `fatal`. The initial Hot Experts load and the profile saves are not timed.
 
 ## Exit codes
 
@@ -191,7 +194,7 @@ A signal during startup is held: once serving starts, the queued requests end wi
 | 4 | an exception from the backend during a request (tt-metal error or other) | `backend_error` |
 | 5 | a step made no progress for `step_timeout_ms` | `step_timeout` |
 
-On codes 3–5 the running request and every queued one get `final` `error`, the `fatal` event is written last, and the process ends through `std::_Exit`: no destructor runs and the learned profile is not saved. After 3–5 on the device, the caller resets it (`scripts/device-run` does after a failed job). Exit 2 writes only the `fatal`, with no `config` event before it.
+On codes 3–5 the running requests, in admission order, then every queued one get `final` `error`, the `fatal` event is written last, and the process ends through `std::_Exit`: no destructor runs and the learned profile is not saved. After 3–5 on the device, the caller resets it (`scripts/device-run` does after a failed job). Exit 2 writes only the `fatal`, with no `config` event before it.
 
 ## Example session
 

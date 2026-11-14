@@ -22,6 +22,8 @@
 #include <optional>
 #include <ostream>
 #include <set>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -32,6 +34,7 @@
 #include "dense/cpu_mask.hpp"
 #include "engine/protocol.hpp"
 #include "engine/request.hpp"
+#include "engine/scheduler.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
 
@@ -114,6 +117,8 @@ json perf_writes(std::string_view phase, const perf::Totals& t) {
 struct EngineState {
     EngineState(const Config& config, std::istream& in_, std::ostream& out_, std::ostream& err_, Clock::time_point t0) :
         limits{config.get_int("context_length")},
+        sessions(static_cast<std::int32_t>(config.get_int("sessions"))),
+        chunk_tokens(config.get_int("prefill.chunk_tokens")),
         reproducible(config.get_bool("reproducible")),
         writable(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
         request_diag(config.get_string("log.level") != "warning"),
@@ -126,15 +131,18 @@ struct EngineState {
         err(err_),
         start(t0) {}
 
-    struct RunningState {  // the running request as fail() reports it: its counts and timings so far
+    struct RunningState {  // a running request as fail() reports it: its counts and timings so far
         std::string id;
         std::uint64_t seed;
+        bool cancel = false;  // a cancel line named it
         std::int64_t prompt_tokens = 0, completion_tokens = 0;
         std::optional<std::int64_t> positions;  // a score request's
         Timings timings;
     };
 
     const Limits limits;
+    const std::int32_t sessions;
+    const std::int64_t chunk_tokens;
     const bool reproducible, writable, request_diag, breakdown, sync_segments, layer_events;
     const std::vector<int> aux_cpus;
     std::istream& in;
@@ -146,13 +154,13 @@ struct EngineState {
     std::condition_variable queue_cv;
     std::deque<Request> queue;
     std::set<std::string, std::less<>> live;  // queued and running ids
-    std::optional<RunningState> running;
+    std::vector<RunningState> running;        // in admission order
     bool reader_started = false, input_done = false;
 
     std::mutex out_mutex;  // guards writes to out and err, and `silent`
     bool silent = false;   // fail() has written its last line, or the engine is gone
 
-    std::atomic<bool> stop{false}, cancel_running{false}, failed{false}, out_bad{false};
+    std::atomic<bool> stop{false}, failed{false}, out_bad{false};
     std::atomic<int> fail_code{0};
 
     double t() const { return std::chrono::duration<double>(Clock::now() - start).count(); }
@@ -248,7 +256,7 @@ struct EngineState {
             silent = true;
             queue.clear();
             live.clear();
-            running.reset();
+            running.clear();
         }
         queue_cv.notify_all();
     }
@@ -262,18 +270,18 @@ struct EngineState {
     // fail()'s finals and fatal; both mutexes held.
     void write_fail_locked(std::string_view code, std::string_view message) {
         const json error = protocol::error_object(code, message);
-        if (running) {
+        for (const RunningState& running : running) {
             json f = protocol::final_event(
-                running->id,
+                running.id,
                 "error",
-                running->prompt_tokens,
-                running->completion_tokens,
-                running->seed,
+                running.prompt_tokens,
+                running.completion_tokens,
+                running.seed,
                 reproducible,
-                running->timings,
+                running.timings,
                 {});
-            if (running->positions) {
-                f["positions"] = *running->positions;
+            if (running.positions) {
+                f["positions"] = *running.positions;
             }
             f["error"] = error;
             write_locked(out, f);
@@ -287,6 +295,12 @@ struct EngineState {
         write_locked(err, fatal);
         out.flush();
         err.flush();
+    }
+
+    // queue_mutex held.
+    RunningState* find_running(std::string_view id) {
+        const auto it = std::find_if(running.begin(), running.end(), [&](const RunningState& r) { return r.id == id; });
+        return it == running.end() ? nullptr : &*it;
     }
 
     // One stdin line; queue_mutex held.
@@ -306,8 +320,8 @@ struct EngineState {
                 live.erase(it->id);
                 emit(out, unstarted_final(*it, "cancel"));
                 queue.erase(it);
-            } else if (running && running->id == c->id) {
-                cancel_running = true;
+            } else if (RunningState* r = find_running(c->id)) {
+                r->cancel = true;
             } else {
                 warning("unknown_cancel", "cancel of " + c->id + ": no queued or running request has it");
             }
@@ -348,25 +362,48 @@ struct EngineState {
     }
 };
 
-Running::Running(EngineState& state, Request r, Backend& b, const Codec& c, const ModelInfo& i) :
-    request(std::move(r)), backend(b), codec(c), info(i), state_(state), progress_([this] { return !cancelled(); }) {}
+Running::Running(EngineState& state, Request r, Backend& b, const Codec& c, const ModelInfo& i, std::int32_t slot) :
+    request(std::move(r)), backend(b), codec(c), info(i), session(slot), state_(state) {}
 
-bool Running::cancelled() const { return state_.cancel_running || state_.stop || state_.failed; }
+bool Running::cancelled() const {
+    if (state_.stop || state_.failed) {
+        return true;
+    }
+    const std::lock_guard lock(state_.queue_mutex);
+    const EngineState::RunningState* r = state_.find_running(request.id);
+    return r != nullptr && r->cancel;
+}
 
 void Running::begin() {
     before_ = backend.counters();
     (void)backend.take_segments();  // an earlier request's, left by a failure
     reached_ = true;
-    backend.reset();
+    backend.reset(session);
+}
+
+void Running::charge(Phase phase, const perf::Totals& delta, const std::vector<perf::SegmentTimes>& segments) {
+    perf::Totals& t = phase == Phase::prefill  ? timings.prefill
+                      : phase == Phase::decode ? timings.decode
+                                               : timings.score;
+    t = t + delta;
+    if (segments.empty()) {
+        return;
+    }
+    const std::string_view name = phase == Phase::prefill ? "prefill" : phase == Phase::decode ? "decode" : "score";
+    if (segments_.empty() || segments_.back().first != name) {
+        segments_.emplace_back(name, std::vector<perf::SegmentTimes>{});
+    }
+    auto& records = segments_.back().second;
+    records.insert(records.end(), segments.begin(), segments.end());
 }
 
 void Running::publish() {
     const std::lock_guard lock(state_.queue_mutex);
-    if (state_.running) {
-        state_.running->prompt_tokens = prompt_tokens;
-        state_.running->completion_tokens = completion_tokens;
-        state_.running->positions = positions;
-        state_.running->timings = timings;
+    if (EngineState::RunningState* r = state_.find_running(request.id)) {
+        r->prompt_tokens = prompt_tokens;
+        r->completion_tokens = completion_tokens;
+        r->positions = positions;
+        r->timings = timings;
     }
 }
 
@@ -376,10 +413,17 @@ void Running::event(json j) {
 }
 
 void Running::final(std::string_view reason, const json& extra) {
+    ended_ = true;
     if (state_.failed) {
         return;
     }
-    const Counters stats = reached_ ? protocol::operator-(backend.counters(), before_) : Counters{};
+    Counters stats{};
+    if (reached_) {
+        stats = protocol::operator-(backend.counters(), before_);
+        const Picks own = backend.session_picks(session);  // shared steps count every session's rows in the totals
+        stats.routed_picks = own.routed_picks;
+        stats.hot_picks = own.hot_picks;
+    }
     json f = protocol::final_event(
         request.id,
         reason,
@@ -398,7 +442,7 @@ void Running::final(std::string_view reason, const json& extra) {
         if (state_.failed) {  // fail() wrote this request's final
             return;
         }
-        state_.running.reset();
+        std::erase_if(state_.running, [&](const EngineState::RunningState& r) { return r.id == request.id; });
         state_.live.erase(request.id);
         state_.emit(state_.out, std::move(f));
     }
@@ -461,14 +505,247 @@ bool Running::reproducible() const { return state_.reproducible; }
 
 bool Running::breakdown_timed() const { return state_.breakdown; }
 
-void Running::take_segments(std::string_view phase) {
-    std::vector<perf::SegmentTimes> records = backend.take_segments();
-    if (!records.empty()) {
-        segments_.emplace_back(phase, std::move(records));
-    }
-}
+std::int64_t Running::chunk_tokens() const { return state_.chunk_tokens; }
+
+std::int32_t Running::sessions() const { return state_.sessions; }
 
 void Running::warning(std::string_view code, std::string_view message) { state_.warning(code, message); }
+
+namespace {
+
+// A running request on the Step Thread.
+struct Active {
+    std::unique_ptr<Running> r;
+    std::unique_ptr<Runner> runner{};
+    std::uint64_t admission = 0;
+    std::uint64_t since = 0;  // the step count at which its current feed became ready
+};
+
+}  // namespace
+
+// The request loop (002-ENGINE/BATCH/SCHEDULER spec § Request loop): at each step boundary, cancels, the save,
+// admission; then one step chosen by StepChooser, then each request's results in admission order. Returns run()'s
+// code; throws what the backend throws.
+template <class Save>
+int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo& info, const Save& save) {
+    std::vector<Active> active;  // in admission order
+    // Slots: the sessions key, bounded by those the backend serves.
+    if (info.sessions < 1) {
+        throw std::logic_error("the request loop: the backend serves no session");
+    }
+    std::vector<bool> used(static_cast<std::size_t>(std::min(info.sessions, s.sessions)));
+    StepChooser chooser;
+    std::uint64_t steps = 0, admissions = 0;
+    bool ended_on_backend = false;  // a request that reached the backend ended since the last save
+
+    // One backend call carrying `who`'s rows: each gets its breakdown delta and segment records.
+    const auto call = [&](const auto& f, std::span<Active* const> who, std::span<const Phase> phases) {
+        const auto t0 = Clock::now();
+        for (Active* a : who) {
+            if (!a->r->first_call) {
+                a->r->first_call = t0;
+            }
+        }
+        const perf::Totals before = backend.breakdown();
+        f();
+        const perf::Totals delta = backend.breakdown() - before;
+        const std::vector<perf::SegmentTimes> segments = backend.take_segments();
+        for (std::size_t i = 0; i < who.size(); ++i) {
+            who[i]->r->charge(phases[i], delta, segments);
+        }
+    };
+    const auto end_prompt = [&](Active& a, bool completed) {
+        Active* who[] = {&a};
+        const Phase phases[] = {Phase::prefill};
+        call([&] { backend.end_prompt(a.r->session, completed, a.r->prompt_tokens); }, who, phases);
+        a.runner->prompt_ended(completed);
+    };
+    const auto finish = [&](Active& a, std::string_view reason) {
+        a.r->final(reason);
+        ended_on_backend = true;
+    };
+
+    for (;;) {
+        // The boundary: cancels and request_stop(), the save, admission.
+        for (Active& a : active) {
+            if (a.r->ended()) {
+                ended_on_backend = true;
+            } else if (a.r->cancelled()) {
+                if (a.runner->prompt_open()) {
+                    end_prompt(a, false);
+                    if (s.failed) {
+                        return s.fail_exit();
+                    }
+                }
+                finish(a, "cancel");
+            }
+        }
+        std::erase_if(active, [&](const Active& a) {
+            if (a.r->ended()) {
+                used[static_cast<std::size_t>(a.r->session)] = false;
+            }
+            return a.r->ended();
+        });
+        if (s.failed) {
+            return s.fail_exit();
+        }
+        if (ended_on_backend) {
+            save();
+            ended_on_backend = false;
+        }
+        s.check_out();
+        for (;;) {
+            std::optional<Request> next;
+            std::int32_t slot = -1;
+            Timings timings;  // its queue_ms, which fail() and the final both report
+            {
+                std::unique_lock lock(s.queue_mutex);
+                if (active.empty()) {
+                    s.queue_cv.wait(lock, [&] { return !s.queue.empty() || s.input_done || s.stop || s.failed; });
+                }
+                if (s.failed) {
+                    return s.fail_code;  // queue_mutex held: fail() has finished
+                }
+                if (s.stop || s.queue.empty() || active.size() >= used.size()) {
+                    break;
+                }
+                slot = lowest_free(used);
+                next = std::move(s.queue.front());
+                s.queue.pop_front();
+                timings.queue_ms = ms_since(next->arrived);
+                s.running.push_back(EngineState::RunningState{
+                    .id = next->id,
+                    .seed = s.reported_seed(next->sampling.seed),
+                    .positions = next->kind == Kind::score ? std::optional<std::int64_t>(0) : std::nullopt,
+                    .timings = timings});
+            }
+            Active a{
+                .r = std::make_unique<Running>(s, std::move(*next), backend, codec, info, slot),
+                .admission = admissions++,
+                .since = steps};
+            a.r->timings.queue_ms = timings.queue_ms;
+            const auto factory = std::find_if(
+                runners.begin(), runners.end(), [&](const auto& e) { return e.first == a.r->request.kind; });
+            a.runner = factory->second(*a.r);
+            if (!a.runner->start()) {
+                continue;  // rejected: its final is written, the slot stays free
+            }
+            a.r->begin();
+            if (s.failed) {
+                return s.fail_exit();
+            }
+            used[static_cast<std::size_t>(slot)] = true;
+            active.push_back(std::move(a));
+        }
+        if (active.empty()) {
+            const std::lock_guard lock(s.queue_mutex);
+            if (s.stop || (s.queue.empty() && s.input_done)) {
+                break;
+            }
+            continue;
+        }
+
+        // One step.
+        std::vector<Lane> lanes;
+        std::vector<std::pair<Active*, Feed>> feeds;
+        for (Active& a : active) {
+            const std::optional<Feed> f = a.runner->feed();
+            if (!f) {
+                continue;
+            }
+            Lane l{.admission = a.admission};
+            if (f->chunk) {
+                l.chunk = static_cast<std::int64_t>(f->ids.size());
+            } else {
+                l.part = ReadyPart{.kind = f->kind, .rows = f->ids.size(), .since = a.since};
+            }
+            lanes.push_back(l);
+            feeds.emplace_back(&a, *f);
+        }
+        const StepChoice choice = chooser.next(lanes);
+        if (choice.empty()) {
+            throw std::logic_error("the request loop: running requests but no step to take");
+        }
+        std::vector<Active*> who;
+        std::vector<Phase> phases;
+        if (choice.chunk) {
+            const auto& [a, f] = feeds[*choice.chunk];
+            who.push_back(a);
+            phases.push_back(Phase::prefill);
+            call([&] { backend.prefill(a->r->session, f.ids); }, who, phases);
+        } else {
+            std::vector<Part> parts;
+            for (const std::size_t i : choice.parts) {
+                const auto& [a, f] = feeds[i];
+                parts.push_back({.session = a->r->session, .kind = f.kind, .ids = f.ids, .logits = f.logits});
+                who.push_back(a);
+                phases.push_back(phase_of(f));
+            }
+            call([&] { backend.window(parts); }, who, phases);
+        }
+        ++steps;
+        if (s.failed) {
+            return s.fail_exit();
+        }
+        std::sort(who.begin(), who.end(), [](const Active* x, const Active* y) { return x->admission < y->admission; });
+        for (Active* a : who) {
+            a->since = steps;
+            a->runner->fed();
+        }
+        // A prompt all fed: the cancel check, then end_prompt; a cancelled one's final comes in admission order below.
+        std::vector<Active*> cut;
+        for (Active* a : who) {
+            if (!a->runner->prompt_due()) {
+                continue;
+            }
+            const bool cancel = a->r->cancelled();
+            end_prompt(*a, !cancel);
+            if (s.failed) {
+                return s.fail_exit();
+            }
+            if (cancel) {
+                cut.push_back(a);
+            }
+        }
+        std::vector<SampleRow> rows;
+        std::vector<Active*> sampled;
+        for (Active* a : who) {
+            if (const auto want = a->r->ended() ? std::nullopt : a->runner->sample()) {
+                rows.push_back({.session = a->r->session, .sampling = want->first, .step = want->second});
+                sampled.push_back(a);
+            }
+        }
+        std::vector<std::int32_t> ids(rows.size());
+        if (!rows.empty()) {
+            const std::vector<Phase> decode(sampled.size(), Phase::decode);
+            call([&] { backend.sample(rows, ids); }, sampled, decode);
+            if (s.failed) {
+                return s.fail_exit();
+            }
+        }
+        for (Active* a : who) {
+            if (a->r->ended()) {
+                continue;
+            }
+            if (std::find(cut.begin(), cut.end(), a) != cut.end()) {
+                finish(*a, "cancel");
+                continue;
+            }
+            const auto it = std::find(sampled.begin(), sampled.end(), a);
+            a->runner->after_step(
+                it == sampled.end() ? std::nullopt
+                                    : std::optional<std::int32_t>(ids[static_cast<std::size_t>(it - sampled.begin())]));
+            if (s.failed) {
+                return s.fail_exit();
+            }
+        }
+    }
+    if (s.failed) {
+        return s.fail_exit();
+    }
+    save();
+    return s.failed ? s.fail_exit() : 0;
+}
 
 }  // namespace detail
 
@@ -541,47 +818,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
             ready();
             backend.load_initial_experts(false);
         }
-        for (;;) {
-            std::optional<detail::Running> running;
-            {
-                std::unique_lock lock(s.queue_mutex);
-                s.queue_cv.wait(lock, [&] { return !s.queue.empty() || s.input_done || s.stop || s.failed; });
-                if (s.failed) {
-                    return s.fail_code;  // queue_mutex held: fail() has finished
-                }
-                if (s.stop || s.queue.empty()) {
-                    break;
-                }
-                detail::Request r = std::move(s.queue.front());
-                s.queue.pop_front();
-                s.cancel_running = false;
-                detail::Timings timings;
-                timings.queue_ms = detail::ms_since(r.arrived);
-                s.running = detail::EngineState::RunningState{
-                    .id = r.id,
-                    .seed = s.reported_seed(r.sampling.seed),
-                    .positions = r.kind == detail::Kind::score ? std::optional<std::int64_t>(0) : std::nullopt,
-                    .timings = timings};
-                running.emplace(s, std::move(r), backend, codec, info);
-                running->timings = timings;
-            }
-            const auto runner = std::find_if(detail::runners.begin(), detail::runners.end(), [&](const auto& e) {
-                return e.first == running->request.kind;
-            });
-            runner->second(*running);
-            if (s.failed) {
-                return s.fail_exit();
-            }
-            if (running->reached_backend()) {
-                save();
-            }
-            s.check_out();
-        }
-        if (s.failed) {
-            return s.fail_exit();
-        }
-        save();
-        return s.failed ? s.fail_exit() : 0;
+        return serve(s, backend, codec, info, save);
     } catch (const std::exception& e) {
         s.fail(4, "backend_error", e.what());
     } catch (...) {

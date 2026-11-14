@@ -6,11 +6,15 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -21,6 +25,7 @@
 #include "dense/model_args.hpp"
 #include "dense/step_tables.hpp"
 #include "dense_model_config.hpp"
+#include "selection.hpp"
 #include "ttiom/dense/step.hpp"
 
 using ttiom::dense::Candidates;
@@ -71,6 +76,112 @@ std::vector<std::uint32_t> targets(std::vector<std::uint32_t> v, int R) {
     v.resize(R, X);
     return v;
 }
+
+}  // namespace
+
+// The reference of the one-Session tables.
+namespace {
+namespace v1 {
+
+using namespace ttiom::dense;  // NOLINT(google-build-using-namespace): the frozen copy keeps its names
+
+// Frozen: v1's compute_step_tables as of 72a2ca6 (src/dense/step_tables.cpp:37-127), copied verbatim but for its
+// name. Never edit it: at one Session the code under test must equal it byte for byte.
+HostStepTables v1_step_tables(const LayerTable& table, std::int64_t start_pos, int rows, int R) {
+    if (R < 1 || rows < 0 || rows > R) {
+        throw std::invalid_argument("step tables: rows must be in [0, R]");
+    }
+    if (start_pos < 0 || start_pos + rows > table.context_length()) {
+        throw std::invalid_argument("step tables: rows past the context length");
+    }
+    const std::int64_t S = table.ring_slots();
+    if (rows + kWindow - 1 > S) {  // the step's writes would overwrite a slot its first row reads
+        throw std::invalid_argument(
+            "step tables: " + std::to_string(rows) + " rows overrun the ring of " + std::to_string(S) + " slots");
+    }
+    const auto n = static_cast<std::size_t>(R);
+    constexpr int window = kWindow;
+    const auto u32 = [](std::int64_t v) { return static_cast<std::uint32_t>(v); };
+
+    HostStepTables t{
+        .R = R,
+        .rows = rows,
+        .start_pos = start_pos,
+        .positions = std::vector<std::uint32_t>(n, 0),
+        .group_pos2 = std::vector<std::uint32_t>(n, 0),
+        .window_slots = std::vector<std::uint32_t>(n * window, kSentinel),
+        .visible2 = std::vector<std::uint32_t>(n, 0),
+        .visible1 = std::vector<std::uint32_t>(n, 0),
+        .valid_len2 = {u32((start_pos + rows) / 2)},
+        .valid_len1 = {u32(start_pos + rows)},
+        .window_rows = std::vector<std::uint32_t>(n, kSentinel),
+        .compressed_rows2 = std::vector<std::uint32_t>(n, kSentinel),
+        .compressed_rows1 = std::vector<std::uint32_t>(n, kSentinel),
+        .state_rows2 = std::vector<std::uint32_t>(n, kSentinel),
+        .candidate_pin = std::vector<std::uint32_t>(n, kSentinel),
+        .head_row = std::vector<std::uint32_t>(n, kSentinel),
+        .index_perm0 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
+        .index_perm1 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
+        .index_perm2 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
+    };
+    for (int i = 0; i < R; ++i) {
+        std::uint32_t* slots = &t.window_slots[static_cast<std::size_t>(i) * window];
+        const std::array<std::uint32_t*, 3> perms{
+            &t.index_perm0[static_cast<std::size_t>(i) * kListWidth],
+            &t.index_perm1[static_cast<std::size_t>(i) * kListWidth],
+            &t.index_perm2[static_cast<std::size_t>(i) * kListWidth]};
+        if (i >= rows) {
+            slots[0] = 0;  // no row is all sentinel
+            for (std::uint32_t* perm : perms) {
+                perm[0] = 0;  // sparse_sdpa reads out of range on an all-sentinel row
+            }
+            continue;
+        }
+        const std::int64_t p = start_pos + i;
+        const bool last = i == rows - 1;
+        t.positions[i] = u32(p);
+        t.group_pos2[i] = u32(p - p % 2);
+        t.visible2[i] = u32((p + 1) / 2);
+        t.visible1[i] = u32(p + 1);
+        // model.py 410-427: positions max(0, p - window + 1) .. p, ascending.
+        const std::int64_t first = std::max<std::int64_t>(0, p - window + 1);
+        for (std::int64_t q = first; q <= p; ++q) {
+            *slots++ = u32(q % S);
+        }
+        // The window's valid slots, then the visible compressed rows, compacted ahead of the sentinels.
+        const auto w = static_cast<std::uint32_t>(std::min<std::int64_t>(window, p + 1));
+        const std::array<std::int64_t, 3> visible{0, p + 1, (p + 1) / 2};  // by ratio
+        for (int ratio = 0; ratio < 3; ++ratio) {
+            std::uint32_t* perm = perms.at(ratio);
+            for (std::uint32_t k = 0; k < w; ++k) {
+                *perm++ = k;
+            }
+            const auto c = static_cast<std::uint32_t>(std::min<std::int64_t>(kCompressedTopk, visible.at(ratio)));
+            for (std::uint32_t k = 0; k < c; ++k) {
+                *perm++ = kWindow + k;
+            }
+        }
+        t.window_rows[i] = u32(p % S);
+        // An even p whose odd partner is in the step leaves the row to it; the step's last row writes a
+        // partial row that visible2 hides until the odd row rewrites it.
+        if (p % 2 == 1 || last) {
+            t.compressed_rows2[i] = u32(p / 2);
+        }
+        t.compressed_rows1[i] = u32(p);
+        t.candidate_pin[i] = u32(p / kCandidateBlock);  // visible1 = p + 1 >= 1
+        if (last && p % 2 == 0) {
+            t.state_rows2[i] = 0;  // the group continues into the next step (model.py 467-472)
+        }
+        if (last) {
+            t.head_row[i] = 0;
+        }
+    }
+    return t;
+}
+
+}  // namespace v1
+
+using v1::v1_step_tables;
 
 }  // namespace
 
@@ -982,4 +1093,407 @@ TEST_CASE("changed_tables: a step with fewer rows rewrites the rows that turned 
         CAPTURE(name);
         CHECK(changed.contains(name));
     }
+}
+
+namespace {
+
+// The 16 v1 tables, R, rows and start_pos of `got` equal the reference's.
+void check_v1_tables(const HostStepTables& got, const HostStepTables& ref) {
+    CHECK(got.R == ref.R);
+    CHECK(got.rows == ref.rows);
+    CHECK(got.start_pos == ref.start_pos);
+    for (std::size_t i = 0; i < ttiom::dense::kV1StepTables; ++i) {
+        CAPTURE(ttiom::dense::kStepTableNames.at(i));
+        CHECK(got.*ttiom::dense::kStepTableMembers.at(i) == ref.*ttiom::dense::kStepTableMembers.at(i));
+    }
+}
+
+// The five tables after index_perm2 are empty.
+void check_no_rows_tables(const HostStepTables& t) {
+    for (std::size_t i = ttiom::dense::kV1StepTables; i < ttiom::dense::kStepTables; ++i) {
+        CAPTURE(ttiom::dense::kStepTableNames.at(i));
+        CHECK((t.*ttiom::dense::kStepTableMembers.at(i)).empty());
+    }
+}
+
+Mode mode_of(ttiom::test::dense::Shape shape) {
+    using ttiom::test::dense::Shape;
+    switch (shape) {
+        case Shape::Chunk:
+        case Shape::Rows32: return Mode::Prefill;
+        case Shape::Score16: return Mode::Score;
+        case Shape::Decode: return Mode::Decode;
+    }
+    return Mode::Prefill;
+}
+
+}  // namespace
+
+TEST_CASE("compute_step_tables at one Session equals v1 over dense_fast()") {
+    using ttiom::dense::changed_tables;
+    using ttiom::dense::step_shape;
+    namespace sel = ttiom::test::dense;
+    for (const int chunk : {2'048, 512}) {
+        CAPTURE(chunk);
+        const LayerTable table = LayerTable::build(model_args(), 131'072, chunk);
+        std::size_t steps = 0;
+        for (const sel::Run& run : sel::dense_fast().runs) {
+            for (const sel::Schedule& schedule : run.schedules) {
+                HostStepTables last_got, last_explicit, last_ref;
+                for (const sel::PlannedStep& planned : schedule.steps(chunk)) {
+                    CAPTURE(planned.start);
+                    CAPTURE(planned.rows);
+                    const int rows = static_cast<int>(planned.rows);
+                    const int R = step_shape(rows, chunk);
+                    const HostStepTables ref = v1_step_tables(table, planned.start, rows, R);
+                    const HostStepTables got = compute_step_tables(table, planned.start, rows, R);
+                    RowStep r;
+                    r.add(0, planned.start, rows, mode_of(planned.shape));
+                    const HostStepTables got_explicit = compute_step_tables(table, r.step(), R);
+                    check_v1_tables(got, ref);
+                    check_v1_tables(got_explicit, ref);
+                    check_no_rows_tables(got);
+                    check_no_rows_tables(got_explicit);
+                    if (steps > 0 && last_ref.R == R) {
+                        CHECK(changed_tables(last_got, got) == changed_tables(last_ref, ref));
+                        CHECK(changed_tables(last_explicit, got_explicit) == changed_tables(last_ref, ref));
+                    }
+                    last_got = got;
+                    last_explicit = got_explicit;
+                    last_ref = ref;
+                    ++steps;
+                }
+            }
+        }
+        CHECK(steps > 0);
+    }
+}
+
+namespace {
+
+// The 4-Session layout of the tests below: C = 4,096, chunk 2,048, so stride_2 = 2,048, stride_1 = 4,096 and
+// Session s's ring at s · 160 (docs/architecture.md § 8.2.2).
+const Config kFourConfig{.context_length = 4'096, .chunk_tokens = 2'048, .sessions = 4};
+LayerTable four_sessions() { return LayerTable::build(model_args(), 4'096, 2'048, 4); }
+
+// One Session's part of a step: rows [a, a + n) from position p0.
+struct Part {
+    int s;
+    int a, n;
+    std::int64_t p0;
+    Mode mode;
+};
+
+// Step 1 of acceptance.md: a score window, a prompt restarting at 0, decode rows past 512 visible and at an odd
+// position; 28 rows, 4 padding.
+const std::vector<Part> kStep1{
+    {2, 0, 16, 1'001, Mode::Score},
+    {0, 16, 10, 0, Mode::Prefill},
+    {3, 26, 1, 4'000, Mode::Decode},
+    {1, 27, 1, 1'537, Mode::Decode},
+};
+const std::vector<std::int64_t> kStep1Positions{500, 1'537, 1'001, 4'000};  // each Session's position before it
+
+// Step 2: the Sessions after step 1 in another order; Session 1's last row even, the others' odd; 23 rows.
+const std::vector<Part> kStep2{
+    {1, 0, 1, 1'538, Mode::Decode},
+    {3, 1, 5, 4'001, Mode::Prefill},
+    {0, 6, 16, 10, Mode::Score},
+    {2, 22, 1, 1'017, Mode::Decode},
+};
+const std::vector<std::int64_t> kStep2Positions{10, 1'538, 1'017, 4'001};
+
+RowStep row_step(const std::vector<Part>& parts) {
+    RowStep r;
+    for (const Part& part : parts) {
+        r.add(part.s, part.p0, part.n, part.mode);
+    }
+    return r;
+}
+
+// Row i of a per-row table of R rows.
+std::vector<std::uint32_t> row_of(const std::vector<std::uint32_t>& table, int R, int i) {
+    const std::size_t width = table.size() / static_cast<std::size_t>(R);
+    const auto first = table.begin() + static_cast<std::ptrdiff_t>(i * width);
+    return {first, first + static_cast<std::ptrdiff_t>(width)};
+}
+
+// v + offset, kSentinel entries kept.
+std::vector<std::uint32_t> offset(std::vector<std::uint32_t> v, std::uint32_t by) {
+    for (std::uint32_t& e : v) {
+        if (e != X) {
+            e += by;
+        }
+    }
+    return v;
+}
+
+// The per-row v1 tables (all but valid_len2 and valid_len1).
+std::vector<std::size_t> per_row_tables() {
+    std::vector<std::size_t> v;
+    for (std::size_t i = 0; i < ttiom::dense::kV1StepTables; ++i) {
+        const std::string_view name = ttiom::dense::kStepTableNames.at(i);
+        if (name != "valid_len2" && name != "valid_len1") {
+            v.push_back(i);
+        }
+    }
+    return v;
+}
+
+// Each Session's rows against v1 on its own (S = 160) with § 8.2.2's offsets as literals; padding rows as v1's.
+void check_against_v1(const HostStepTables& got, const std::vector<Part>& parts) {
+    using ttiom::dense::kStepTableMembers;
+    using ttiom::dense::kStepTableNames;
+    const LayerTable alone = LayerTable::build(model_args(), 4'096, 32);
+    REQUIRE(alone.ring_slots() == 160);
+    int rows = 0;
+    for (const Part& part : parts) {
+        CAPTURE(part.s);
+        const auto s = static_cast<std::uint32_t>(part.s);
+        const HostStepTables ref = v1_step_tables(alone, part.p0, part.n, 32);
+        for (int k = 0; k < part.n; ++k) {
+            CAPTURE(k);
+            const int i = part.a + k;
+            const auto at = [&](auto member, const HostStepTables& t, int r) { return row_of(t.*member, 32, r); };
+            CHECK(
+                at(&HostStepTables::window_slots, got, i) ==
+                offset(at(&HostStepTables::window_slots, ref, k), s * 160));
+            CHECK(
+                at(&HostStepTables::window_rows, got, i) == offset(at(&HostStepTables::window_rows, ref, k), s * 160));
+            CHECK(
+                at(&HostStepTables::compressed_rows2, got, i) ==
+                offset(at(&HostStepTables::compressed_rows2, ref, k), s * 2'048));
+            CHECK(
+                at(&HostStepTables::compressed_rows1, got, i) ==
+                offset(at(&HostStepTables::compressed_rows1, ref, k), s * 4'096));
+            CHECK(at(&HostStepTables::state_rows2, got, i) == offset(at(&HostStepTables::state_rows2, ref, k), 2 * s));
+            CHECK(
+                at(&HostStepTables::candidate_pin, got, i) ==
+                offset(at(&HostStepTables::candidate_pin, ref, k), s * 512));
+            CHECK(at(&HostStepTables::visible2, got, i) == offset(at(&HostStepTables::visible2, ref, k), s * 2'048));
+            CHECK(at(&HostStepTables::visible1, got, i) == offset(at(&HostStepTables::visible1, ref, k), s * 4'096));
+            for (auto member :
+                 {&HostStepTables::positions,
+                  &HostStepTables::group_pos2,
+                  &HostStepTables::index_perm0,
+                  &HostStepTables::index_perm1,
+                  &HostStepTables::index_perm2}) {
+                CHECK(at(member, got, i) == at(member, ref, k));
+            }
+        }
+        rows += part.n;
+    }
+    REQUIRE(got.rows == rows);
+    const HostStepTables padding = v1_step_tables(alone, 0, 0, 32);
+    for (int i = rows; i < 32; ++i) {
+        CAPTURE(i);
+        for (const std::size_t t : per_row_tables()) {
+            CAPTURE(kStepTableNames.at(t));
+            CHECK(row_of(got.*kStepTableMembers.at(t), 32, i) == row_of(padding.*kStepTableMembers.at(t), 32, i));
+        }
+    }
+    for (int i = 0; i < 32; ++i) {
+        CHECK(got.head_row[static_cast<std::size_t>(i)] == (i == rows - 1 ? 0 : X));
+    }
+}
+
+}  // namespace
+
+TEST_CASE("compute_step_tables: a chunk at 4 Sessions gets v1's tables for its Session") {
+    RowStep r;
+    r.logits = Logits::Last;
+    r.add(3, 2'048, 2'048, Mode::Prefill);
+    r.logit_rows.clear();
+    REQUIRE(check_step(r.step(), std::vector<std::int64_t>{0, 0, 0, 2'048}, kFourConfig, kVocab) == 2'048);
+    const HostStepTables got = compute_step_tables(four_sessions(), r.step(), 2'048);
+    check_v1_tables(got, v1_step_tables(LayerTable::build(model_args(), 4'096, 2'048), 2'048, 2'048, 2'048));
+    check_no_rows_tables(got);
+}
+
+TEST_CASE("compute_step_tables at 4 Sessions rejects rows past R, a Session past N and positions past C") {
+    const LayerTable table = four_sessions();
+    const auto rejects = [&](const RowStep& r, int R = 32) {
+        CHECK_THROWS_AS(compute_step_tables(table, r.step(), R), std::invalid_argument);
+    };
+    RowStep rows33;
+    rows33.add(0, 0, 33, Mode::Prefill);
+    rejects(rows33);
+    RowStep session4;
+    session4.add(1, 10, 1, Mode::Decode).add(4, 10, 1, Mode::Decode);
+    rejects(session4);
+    RowStep chunk_session4;
+    chunk_session4.add(4, 0, 100, Mode::Prefill);
+    rejects(chunk_session4, 2'048);
+    RowStep past;
+    past.add(2, 4'095, 1, Mode::Decode);
+    CHECK_NOTHROW(compute_step_tables(table, past.step(), 32));
+    past.positions[0] = 4'096;
+    rejects(past);
+    past.positions[0] = -1;
+    rejects(past);
+    RowStep short_span = row_step(kStep1);
+    Step step = short_span.step();
+    step.sessions = step.sessions.first(10);
+    CHECK_THROWS_AS(compute_step_tables(table, step, 32), std::invalid_argument);
+    CHECK_THROWS_AS(compute_step_tables(table, 4'095, 2, 32), std::invalid_argument);
+}
+
+TEST_CASE("compute_step_tables: several Sessions in one 32-row step against v1 on each Session alone") {
+    const LayerTable table = four_sessions();
+    for (const auto& [parts, positions] : {std::pair{kStep1, kStep1Positions}, std::pair{kStep2, kStep2Positions}}) {
+        const RowStep r = row_step(parts);
+        REQUIRE(check_step(r.step(), positions, kFourConfig, kVocab) == 32);
+        check_against_v1(compute_step_tables(table, r.step(), 32), parts);
+    }
+}
+
+TEST_CASE("compute_step_tables: the new tables and valid lengths of several Sessions") {
+    const LayerTable table = four_sessions();
+    // Per Session: {ranges2}, {ranges1} = {s · 2,048, (P_s + 1) div 2}, {s · 4,096, P_s + 1}.
+    struct Expected {
+        std::vector<Part> parts;
+        std::vector<std::array<std::uint32_t, 4>> ranges;  // per part
+        std::uint32_t valid2, valid1;
+        std::vector<std::uint32_t> partner, state_src;
+    };
+    const std::vector<std::uint32_t> partner1 = [] {
+        std::vector<std::uint32_t> v(32, X);
+        for (std::uint32_t i = 0; i < 15; ++i) {
+            v[i] = i + 1;
+        }
+        for (std::uint32_t i = 16; i < 25; ++i) {
+            v[i] = i + 1;
+        }
+        return v;
+    }();
+    const std::vector<std::uint32_t> partner2 = [] {
+        std::vector<std::uint32_t> v(32, X);
+        for (std::uint32_t i = 1; i < 5; ++i) {
+            v[i] = i + 1;
+        }
+        for (std::uint32_t i = 6; i < 21; ++i) {
+            v[i] = i + 1;
+        }
+        return v;
+    }();
+    for (const Expected& e : {
+             // P: Session 2 1,016, Session 0 9, Session 3 4,000, Session 1 1,537.
+             Expected{
+                 kStep1,
+                 {{4'096, 508, 8'192, 1'017}, {0, 5, 0, 10}, {6'144, 2'000, 12'288, 4'001}, {2'048, 769, 4'096, 1'538}},
+                 8'144,
+                 16'289,
+                 partner1,
+                 {16, X, 27, X, 0, X, 26, X}},
+             // P: Session 1 1,538, Session 3 4,005, Session 0 25, Session 2 1,017.
+             Expected{
+                 kStep2,
+                 {{2'048, 769, 4'096, 1'539},
+                  {6'144, 2'003, 12'288, 4'006},
+                  {0, 13, 0, 26},
+                  {4'096, 509, 8'192, 1'018}},
+                 8'147,
+                 16'294,
+                 partner2,
+                 {6, X, 0, X, 22, X, 1, X}},
+         }) {
+        const HostStepTables t = compute_step_tables(table, row_step(e.parts).step(), 32);
+        CHECK(t.valid_len2 == std::vector<std::uint32_t>{e.valid2});
+        CHECK(t.valid_len1 == std::vector<std::uint32_t>{e.valid1});
+        std::vector<std::uint32_t> ranges2(64, 0), ranges1(64, 0), blocks(64, 0);
+        for (std::size_t k = 0; k < e.parts.size(); ++k) {
+            const Part& part = e.parts[k];
+            for (int i = part.a; i < part.a + part.n; ++i) {
+                const auto u = static_cast<std::size_t>(i);
+                ranges2[2 * u] = e.ranges[k][0];
+                ranges2[2 * u + 1] = e.ranges[k][1];
+                ranges1[2 * u] = e.ranges[k][2];
+                ranges1[2 * u + 1] = e.ranges[k][3];
+                blocks[2 * u] = static_cast<std::uint32_t>(part.s) * 512;  // s · 4,096 / 8
+                blocks[2 * u + 1] = 512;
+            }
+        }
+        CHECK(t.ranges2 == ranges2);
+        CHECK(t.ranges1 == ranges1);
+        CHECK(t.block_ranges1 == blocks);
+        CHECK(t.partner_rows2 == e.partner);
+        CHECK(t.state_src2 == e.state_src);
+    }
+    // No rows: every range {0, 0}, no targets, valid lengths 0 (capture()'s warm-up tables).
+    const HostStepTables none = compute_step_tables(table, 0, 0, 32);
+    CHECK(none.valid_len2 == std::vector<std::uint32_t>{0});
+    CHECK(none.valid_len1 == std::vector<std::uint32_t>{0});
+    CHECK(none.ranges2 == std::vector<std::uint32_t>(64, 0));
+    CHECK(none.block_ranges1 == std::vector<std::uint32_t>(64, 0));
+    CHECK(none.partner_rows2 == std::vector<std::uint32_t>(32, X));
+    CHECK(none.state_src2 == std::vector<std::uint32_t>(8, X));
+}
+
+TEST_CASE("compute_step_tables: a Session's rows have the same tables at any row of a step") {
+    using ttiom::dense::kStepTableMembers;
+    using ttiom::dense::kStepTableNames;
+    const LayerTable table = four_sessions();
+    const HostStepTables mixed = compute_step_tables(table, row_step(kStep1).step(), 32);
+    for (const Part& part : kStep1) {
+        CAPTURE(part.s);
+        const HostStepTables alone =
+            compute_step_tables(table, row_step({{part.s, 0, part.n, part.p0, part.mode}}).step(), 32);
+        const auto a = static_cast<std::uint32_t>(part.a);
+        for (int k = 0; k < part.n; ++k) {
+            CAPTURE(k);
+            const int i = part.a + k;
+            for (std::size_t t = 0; t < ttiom::dense::kStepTables; ++t) {
+                const std::string_view name = kStepTableNames.at(t);
+                if (name == "valid_len2" || name == "valid_len1" || name == "head_row" || name == "partner_rows2" ||
+                    name == "state_src2") {
+                    continue;
+                }
+                CAPTURE(name);
+                CHECK(row_of(mixed.*kStepTableMembers.at(t), 32, i) == row_of(alone.*kStepTableMembers.at(t), 32, k));
+            }
+            CHECK(row_of(mixed.partner_rows2, 32, i) == offset(row_of(alone.partner_rows2, 32, k), a));
+        }
+        const auto slot = 2 * static_cast<std::size_t>(part.s);
+        CHECK(mixed.state_src2[slot] == alone.state_src2[slot] + a);
+    }
+}
+
+TEST_CASE("compute_step_tables at 4 Sessions: empty per-row fields are Session 0's") {
+    const LayerTable table = four_sessions();
+    const std::vector<std::int32_t> tokens(16, 7);
+    for (const auto& [mode, rows, start] :
+         {std::tuple{Mode::Score, 16, std::int64_t{100}}, std::tuple{Mode::Decode, 1, std::int64_t{4'000}}}) {
+        CAPTURE(start);
+        const Step empty{mode, std::span(tokens).first(static_cast<std::size_t>(rows)), start, Logits::All};
+        RowStep r;
+        r.add(0, start, rows, mode);
+        const HostStepTables got = compute_step_tables(table, empty, 32);
+        const HostStepTables want = compute_step_tables(table, r.step(), 32);
+        for (std::size_t t = 0; t < ttiom::dense::kStepTables; ++t) {
+            CAPTURE(ttiom::dense::kStepTableNames.at(t));
+            CHECK(got.*ttiom::dense::kStepTableMembers.at(t) == want.*ttiom::dense::kStepTableMembers.at(t));
+        }
+        CHECK(compute_step_tables(table, start, rows, 32).ranges1 == want.ranges1);
+        CHECK(got.start_pos == start);
+    }
+}
+
+TEST_CASE("changed_tables at 4 Sessions: a first step from the allocation writes the new tables") {
+    using ttiom::dense::changed_tables;
+    using ttiom::dense::zero_step_tables;
+    const HostStepTables zeros = zero_step_tables(32, 4);
+    CHECK(zeros.ranges2 == std::vector<std::uint32_t>(64, 0));
+    CHECK(zeros.ranges1 == std::vector<std::uint32_t>(64, 0));
+    CHECK(zeros.block_ranges1 == std::vector<std::uint32_t>(64, 0));
+    CHECK(zeros.partner_rows2 == std::vector<std::uint32_t>(32, 0));
+    CHECK(zeros.state_src2 == std::vector<std::uint32_t>(8, 0));
+    check_no_rows_tables(zero_step_tables(32));
+    check_no_rows_tables(zero_step_tables(2'048, 4));
+    const HostStepTables step = compute_step_tables(four_sessions(), row_step(kStep1).step(), 32);
+    const std::set<std::string> written = named(changed_tables(zeros, step));
+    for (const char* name : {"ranges2", "ranges1", "block_ranges1", "partner_rows2", "state_src2"}) {
+        CAPTURE(name);
+        CHECK(written.contains(name));
+    }
+    CHECK(changed_tables(step, step) == 0);
 }

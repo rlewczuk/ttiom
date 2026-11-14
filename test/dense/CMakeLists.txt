@@ -59,6 +59,7 @@ target_include_directories(test_dense_tables_host
 target_link_libraries(test_dense_tables_host
     PRIVATE
         libttiom
+        ttiom_dense_testkit
         ttiom_test_main
 )
 

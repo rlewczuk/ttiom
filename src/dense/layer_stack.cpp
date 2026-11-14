@@ -88,7 +88,7 @@ struct Shape {
         int R) :
         R(R),
         buffers(device, R, args.dim, kv),
-        tables(device, R),
+        tables(device, R, layers.sessions()),
         env{.device = device,
             .args = args,
             .weights = weights,

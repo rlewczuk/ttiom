@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 
+#include "dense/kv_write.hpp"
 #include "dense/stages/attention/common.hpp"
 #include "ttiom/ops/index_list.hpp"
 
@@ -25,12 +26,6 @@ const std::vector<std::uint32_t>& host_perm(const HostStepTables& t, int ratio) 
     }
 }
 
-// The first KV Group row of the layer's compressed rows; past every ring row of a window-only group.
-std::int64_t compressed_base(const LayerTable& table, int layer) {
-    const KvGroup& g = table.groups()[table[layer].kv_group];
-    return g.compressed_base < 0 ? g.rows : g.compressed_base;
-}
-
 }  // namespace
 
 int perm_ratio(const LayerTable& table, int layer, bool has_compressed) {
@@ -38,13 +33,17 @@ int perm_ratio(const LayerTable& table, int layer, bool has_compressed) {
 }
 
 std::vector<std::uint32_t> host_index_list(
-    const HostStepTables& t, const LayerTable& table, int layer, std::span<const std::uint32_t> compressed) {
+    const HostStepTables& t,
+    const LayerTable& table,
+    int layer,
+    std::span<const std::uint32_t> compressed,
+    int chunk_session) {
     const auto R = static_cast<std::size_t>(t.R);
     if (!compressed.empty() && compressed.size() != R * kCompressedTopk) {
         throw std::invalid_argument("host_index_list: compressed rows of another shape");
     }
-    const auto ring_base = static_cast<std::uint32_t>(table[layer].ring_base);
-    const auto base = static_cast<std::uint32_t>(std::max<std::int64_t>(0, compressed_base(table, layer)));
+    const auto ring_base = static_cast<std::uint32_t>(ring_rows_base(table, layer, chunk_session));
+    const auto base = static_cast<std::uint32_t>(compressed_rows_base(table, layer, chunk_session));
     const std::vector<std::uint32_t>& perm = host_perm(t, perm_ratio(table, layer, !compressed.empty()));
     std::vector<std::uint32_t> list(R * kListWidth);
     std::vector<std::uint32_t> source(kSourceWidth);
@@ -67,9 +66,9 @@ void build_index_list(StageEnv& env, int layer, const ttnn::Tensor* compressed, 
     // u32 bases, as host_index_list adds them: a base added to a sentinel slot wraps, and the perms never select it.
     ops::index_list(
         env.tables.window_slots(),
-        static_cast<std::uint32_t>(env.layers[layer].ring_base),
+        static_cast<std::uint32_t>(ring_rows_base(env.layers, layer, env.kv.chunk_session)),
         compressed,
-        static_cast<std::uint32_t>(compressed_base(env.layers, layer)),
+        static_cast<std::uint32_t>(compressed_rows_base(env.layers, layer, env.kv.chunk_session)),
         env.tables.index_perm(perm_ratio(env.layers, layer, compressed != nullptr)),
         list);
 }
@@ -77,7 +76,7 @@ void build_index_list(StageEnv& env, int layer, const ttnn::Tensor* compressed, 
 PointMap topk_point_map(const LayerTable& table, int layer, std::function<std::int64_t()> start_pos) {
     const std::int64_t S = table.ring_slots();
     const std::int64_t ring_base = table[layer].ring_base;
-    const std::int64_t base = compressed_base(table, layer);
+    const std::int64_t base = compressed_rows_base(table, layer, -1);
     const auto is_window = [base](std::int32_t e) { return e >= 0 && e < base; };
     PointMap map{.golden_width = kListWidth, .to_golden = {}, .from_golden = {}};
     map.to_golden = [=, start_pos = std::move(start_pos)](

@@ -25,9 +25,14 @@ int perm_ratio(const LayerTable&, int layer, bool has_compressed);
 
 // The host model of build_index_list, [R, kListWidth]: the same list, through a source row window_slots + ring_base
 // | compressed + compressed_base | kSentinel [kSourceWidth] that the perm gathers from. compressed: [R, 512] rows
-// relative to the KV Group's compressed_base, each row's first min(512, visible) valid; empty for none.
+// relative to the KV Group's compressed_base, each row's first min(512, visible) valid; empty for none. The bases are
+// chunk_session's (kv_write.hpp), as build_index_list takes them from StageEnv::kv.
 std::vector<std::uint32_t> host_index_list(
-    const HostStepTables&, const LayerTable&, int layer, std::span<const std::uint32_t> compressed);
+    const HostStepTables&,
+    const LayerTable&,
+    int layer,
+    std::span<const std::uint32_t> compressed,
+    int chunk_session = -1);
 
 // Device, on CQ0, one program (ttiom::ops::index_list, the bases as runtime arguments): the layer's list into `list`
 // [1,1,R,kListWidth] u32 ROW_MAJOR. compressed: [1,1,R,512] u32 ROW_MAJOR as above, or nullptr (ratio-0 layers, and

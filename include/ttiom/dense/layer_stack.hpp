@@ -97,8 +97,7 @@ public:
     LayerStack(const LayerStack&) = delete;
     LayerStack& operator=(const LayerStack&) = delete;
 
-    // embedding, blocks 0..39, head. At sessions > 1 a step of > 32 rows throws std::logic_error before any device
-    // call (until ROWS/CHUNK-RING).
+    // embedding, blocks 0..39, head.
     void run(const Step&);
     // host fp32, 1 or rows × 129280, as Step::logits asked; with Logits::All and logit_rows the marked rows only, in
     // row order

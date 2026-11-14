@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // KV on the device at several Sessions (002-ENGINE/BATCH/ROWS/KV): the KvState of § 8.2.2's layout with § 8.2.1's
-// step and copy buffers, its bytes by B0's rule, reset(session), position(session), run()'s guard of > 32 rows and the
+// step and copy buffers, its bytes by B0's rule, reset(session), position(session), a chunk at several Sessions and the
 // memory report at 32 × 16K. Opens with identity stages and no weights, one stack at a time. Expected shapes and bytes
 // come from docs/architecture.md § 8.2.1–8.2.2 and B0's rule (DESIGN/experiments/B0/batch_budget.py), never from
 // LayerTable or KvState.
@@ -324,20 +324,40 @@ TEST_CASE("reset(session) at four Sessions writes that Session's compressor slot
     CHECK_THROWS_AS(static_cast<void>(stack.position(-1)), std::invalid_argument);
 }
 
-TEST_CASE(
-    "The guard: a 33-row Prefill step of one Session at four Sessions throws std::logic_error before any hook "
-    "phase") {
+TEST_CASE("A 33-row chunk at four Sessions runs on one Session; a chunk of two Sessions throws before any hook phase") {
     const Config config{.context_length = 4'096, .chunk_tokens = 2'048, .sessions = 4};
     LayerStack& stack = stack_for(config);
-    opened().log.calls.clear();
+    for (int s = 0; s < 4; ++s) {
+        stack.reset(s);
+    }
     const std::vector<std::int32_t> tokens(33, 17);
-    const Step step{.mode = Mode::Prefill, .tokens = tokens, .start_pos = 0, .logits = Logits::Last};
-    const std::vector<std::int64_t> positions(4, 0);
-    const auto args = ttiom::dense::ModelArgs::parse(
-        model_dir().device_pack().metadata().get<std::string>("ttiom-pack.config.inference"));
-    CHECK(ttiom::dense::check_step(step, positions, config, args.vocab_size) == 2'048);  // a valid step
-    CHECK_THROWS_AS(stack.run(step), std::logic_error);
+    stack.run(Step{.mode = Mode::Prefill, .tokens = tokens, .start_pos = 0, .logits = Logits::Last});
+    CHECK(stack.position(0) == 33);
+    for (int s = 1; s < 4; ++s) {
+        CAPTURE(s);
+        CHECK(stack.position(s) == 0);
+    }
+
+    std::vector<std::int32_t> sessions(33, 0);
+    std::vector<std::int64_t> positions(33);
+    for (int i = 0; i < 33; ++i) {
+        sessions[i] = i < 20 ? 0 : 1;
+        positions[i] = i < 20 ? 33 + i : i - 20;
+    }
+    const std::vector<Mode> modes(33, Mode::Prefill);
+    opened().log.calls.clear();
+    const Step two{
+        .mode = Mode::Prefill,
+        .tokens = tokens,
+        .start_pos = 33,
+        .logits = Logits::Last,
+        .sessions = sessions,
+        .positions = positions,
+        .modes = modes};
+    CHECK_THROWS_AS(stack.run(two), std::invalid_argument);
     CHECK(opened().log.calls.empty());
+    CHECK(stack.position(0) == 33);
+    CHECK(stack.position(1) == 0);
 }
 
 TEST_CASE("The Memory criterion at 32 Sessions of 16,384 positions") {

@@ -181,7 +181,7 @@ void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos
     const int ratio = info.compress_ratio;
     const auto R = static_cast<std::uint32_t>(env_.R);
     const std::uint32_t B = std::min<std::uint32_t>(R, kScoreBlockRows);
-    const ttnn::Tensor& k = env_.kv.state.index_key_tiles.at(source);
+    const ttnn::Tensor k = tile_copy(env_.kv, source);  // a chunk's view at several Sessions
     const std::uint32_t T = k.logical_shape()[2];
 
     // q: wq_b (FP8 class), 32 heads, RoPE, FP4; the scorer's bfp8_b copy (exact on FP4 values).

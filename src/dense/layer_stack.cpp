@@ -30,7 +30,9 @@
 #include "dense/memory_report.hpp"
 #include "dense/model_args.hpp"
 #include "dense/points.hpp"
+#include "dense/ring_copy.hpp"
 #include "dense/sampling.hpp"
+#include "dense/stages/attention/compressor.hpp"
 #include "dense/stages/attention/indexer.hpp"
 #include "dense/stages/identity.hpp"
 #include "dense/stages/layer_stages.hpp"
@@ -155,6 +157,7 @@ struct Runtime {
     MemoryReport report;
     PointSink* sink = nullptr;
     std::vector<std::int64_t> positions;  // per Session
+    RingCopyTables ring_tables;           // the last chunk's at sessions > 1; rewritten only at the next chunk
     // last_step's owned spans
     std::vector<std::int32_t> last_tokens, last_sessions;
     std::vector<std::int64_t> last_positions;
@@ -181,6 +184,7 @@ struct Runtime {
     void segment_b(Shape&, int layer);
     void segment_h(Shape&);
     void segment(Shape&, SegmentId);
+    void write_ring_tables(std::int64_t p, int rows);
     void capture();
     void ffn_post(Shape&, int layer);
 };
@@ -287,8 +291,25 @@ void Runtime::capture() {
         chunk->env.points = nullptr;
         chunk->host_tables = compute_step_tables(layers, 0, 0, chunk->R);
         chunk->tables.write(chunk->host_tables);
+        // At several Sessions the chunk path of Session 0 with 0 rows: the copies with every entry skip_row and the
+        // TILE-copy view, whose shape every Session shares. The state slice's start is in its program hash, so the
+        // other Sessions' slots compile here too: no Session compiles anything at its first chunk.
+        const bool ring = config.sessions > 1;
+        if (ring) {
+            write_ring_tables(0, 0);
+            chunk->env.kv.chunk_session = 0;
+            copy_into_chunk_ring(layers, kv, 0);
+        }
         for (const SegmentId id : segment_order()) {
             segment(*chunk, id);
+        }
+        if (ring) {
+            copy_out_of_chunk_ring(layers, kv, 0);
+            if (!kv.compressor_state.empty()) {
+                for (int session = 1; session < config.sessions; ++session) {
+                    attn::state_slot_rows(kv.compressor_state.begin()->second, state_slot(session));
+                }
+            }
         }
         tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
         const std::chrono::duration<double, std::milli> ms = std::chrono::steady_clock::now() - start;
@@ -316,6 +337,11 @@ Shape& Runtime::shape(int R) {
         }
     }
     throw std::out_of_range("LayerStack: no shape of " + std::to_string(R) + " rows");
+}
+
+void Runtime::write_ring_tables(std::int64_t p, int rows) {
+    ring_tables = ring_copy_tables(p, rows, layers.ring_slots());
+    write_ring_copy_tables(kv, ring_tables);
 }
 
 void Runtime::reset(int s) {
@@ -450,13 +476,14 @@ void Runtime::segment(Shape& s, SegmentId id) {
 
 void Runtime::run(const Step& step) {
     const int R = check_step(step, positions, config, args.vocab_size);
-    if (config.sessions > 1 && R != kDecodeRows) {
-        throw std::logic_error("LayerStack::run: a step of > 32 rows at sessions > 1 needs ROWS/CHUNK-RING");
-    }
     for (const int session : restarted_sessions(step)) {
         reset(session);
     }
     Shape& s = shape(R);
+    // At several Sessions a chunk (one Session, check_step) runs on the chunk ring with its Session's scalars; its
+    // window KV moves in before segment A0 and back after H (docs/architecture.md § 8.2.1).
+    const bool ring = config.sessions > 1 && R != kDecodeRows;
+    const int chunk_session = !ring ? -1 : step.sessions.empty() ? 0 : step.sessions[0];
     perf::Breakdown* bd = config.breakdown;
     if (bd != nullptr) {
         bd->step();
@@ -476,11 +503,18 @@ void Runtime::run(const Step& step) {
 
     {
         const perf::Scope upload(bd, perf::Part::sync);
+        if (ring) {
+            write_ring_tables(positions[static_cast<std::size_t>(chunk_session)], rows);
+        }
         s.host_tables = compute_step_tables(layers, step, R);
         perf::count_writes(bd, perf::Write::p, s.tables.write(s.host_tables));
         write_e0(s, step.tokens);
     }
     s.env.point("embed", -1, s.buffers.embed_rows);
+    s.env.kv.chunk_session = chunk_session;
+    if (ring) {
+        copy_into_chunk_ring(layers, kv, chunk_session);
+    }
 
     const int k = args.n_activated_experts;
     const auto picks = std::span<const std::int32_t>(s.picks).first(static_cast<std::size_t>(rows) * k);
@@ -558,6 +592,9 @@ void Runtime::run(const Step& step) {
     }
     run_segment({.kind = SegmentId::Kind::H, .layer = args.n_layers});
     perf::mark(bd, args.n_layers - 1, perf::Event::a_next_enqueued);
+    if (ring) {
+        copy_out_of_chunk_ring(layers, kv, chunk_session);
+    }
     if (engram != nullptr) {
         engram->end(step);
     }

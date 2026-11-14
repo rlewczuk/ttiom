@@ -23,7 +23,7 @@ struct KvState {
     std::map<int, ttnn::Tensor> index_key_tiles;   // per KV source: [1,1,tile_copy_rows,128] bfp8_b TILE (Indexer)
     std::map<int, ttnn::Tensor> compressor_state;  // per ratio-2 KV source: [1,1,state_slots,1024] fp32, kv ‖ score
     // sessions > 1 only: the ratio-2 partner [1,1,32,1024] fp32, the ring-copy scratch [1,1,160,512] kv_dtype, its
-    // row tables [160] u32 (all160 = 0..159, the others skip_row until CHUNK-RING writes them) and out_rows [S] u32.
+    // row tables [160] u32 (all160 = 0..159; in160 and back160 a chunk's, ring_copy.hpp) and out_rows [S] u32.
     std::optional<ttnn::Tensor> partner, ring_scratch, all160, in160, back160, out_rows;
 };
 

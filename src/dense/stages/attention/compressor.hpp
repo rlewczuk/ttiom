@@ -50,4 +50,8 @@ private:
     const ttnn::Tensor *rope_cos_ = nullptr, *rope_sin_ = nullptr;
 };
 
+// Slot `slot` of a ratio-2 compressor state [1,1,2N,1024]: the [1,1,1,1024] slice pool2 takes its partner from. The
+// slice's start is part of its program hash, so each slot compiles a program of its own.
+ttnn::Tensor state_slot_rows(const ttnn::Tensor& state, int slot);
+
 }  // namespace ttiom::dense::attn

@@ -21,8 +21,10 @@
 #include <nlohmann/json.hpp>
 
 #include "dense/kv_state.hpp"
+#include "dense/kv_write.hpp"
 #include "dense/layer_table.hpp"
 #include "dense/model_args.hpp"
+#include "dense/ring_copy.hpp"
 #include "dense/step_tables.hpp"
 #include "dense_model_config.hpp"
 #include "selection.hpp"
@@ -1527,4 +1529,102 @@ TEST_CASE("advance_positions: each Session's last row + 1, the others unchanged;
     std::vector<std::int64_t> one{12};
     advance_positions(Step{Mode::Prefill, tokens, 12, Logits::Last}, one);
     CHECK(one == std::vector<std::int64_t>{15});
+}
+
+namespace {
+
+constexpr std::uint32_t kSkip = 0xFFFF'FFFF;  // ops::skip_row
+
+// § 8.2.1's tables, entry by entry: the one position q < end with q mod m = slot, if it is at or after lo.
+std::uint32_t ring_entry(std::int64_t slot, std::int64_t m, std::int64_t lo, std::int64_t end, std::int64_t to) {
+    if (end <= 0) {
+        return kSkip;
+    }
+    const std::int64_t q = end - 1 - ((end - 1 - slot) % m + m) % m;
+    return q >= lo && q >= 0 ? static_cast<std::uint32_t>(q % to) : kSkip;
+}
+
+// The non-skip entries, and whether they are distinct.
+std::pair<std::size_t, bool> targets_of(const std::vector<std::uint32_t>& v) {
+    std::set<std::uint32_t> seen;
+    std::size_t n = 0;
+    for (const std::uint32_t e : v) {
+        if (e != kSkip) {
+            ++n;
+            seen.insert(e);
+        }
+    }
+    return {n, seen.size() == n};
+}
+
+}  // namespace
+
+TEST_CASE("Ring copy tables follow docs/architecture.md § 8.2.1's formulas") {
+    using ttiom::dense::ring_copy_tables;
+    const std::vector<std::pair<std::int64_t, std::int64_t>> cases{
+        {0, 2'048}, {0, 64}, {100, 64}, {127, 33}, {128, 64}, {259, 256}, {5'000, 2'048}};
+    for (const int S : {2'176, 384}) {
+        for (const auto& [p, rows] : cases) {
+            CAPTURE(S);
+            CAPTURE(p);
+            CAPTURE(rows);
+            const auto t = ring_copy_tables(p, rows, S);
+            const std::int64_t e = p + rows;
+            REQUIRE(t.in160.size() == 160);
+            REQUIRE(t.back160.size() == 160);
+            REQUIRE(t.out_rows.size() == static_cast<std::size_t>(S));
+            for (std::int64_t k = 0; k < 160; ++k) {
+                CAPTURE(k);
+                CHECK(t.in160[k] == ring_entry(k, 160, p - std::min<std::int64_t>(127, p), p, S));
+                CHECK(t.back160[k] == ring_entry(k, 160, e - 128, e, 160));
+            }
+            for (std::int64_t j = 0; j < S; ++j) {
+                CAPTURE(j);
+                CHECK(t.out_rows[j] == ring_entry(j, S, e - 128, e, 160));
+            }
+            const auto [in_n, in_distinct] = targets_of(t.in160);
+            const auto [out_n, out_distinct] = targets_of(t.out_rows);
+            const auto [back_n, back_distinct] = targets_of(t.back160);
+            CHECK(in_n == static_cast<std::size_t>(std::min<std::int64_t>(127, p)));
+            CHECK(out_n == static_cast<std::size_t>(std::min<std::int64_t>(128, e)));
+            CHECK(back_n == out_n);
+            CHECK(in_distinct);
+            CHECK(out_distinct);
+            CHECK(back_distinct);
+        }
+    }
+    CHECK_THROWS_AS(ring_copy_tables(-1, 0, 2'176), std::invalid_argument);
+    CHECK_THROWS_AS(ring_copy_tables(0, -1, 2'176), std::invalid_argument);
+    CHECK_THROWS_AS(ring_copy_tables(0, 0, 159), std::invalid_argument);
+}
+
+// Expected values from the layouts of the LayerTable cases above.
+TEST_CASE("Chunk scalars: v1's bases without a chunk Session, the Session's offsets with one") {
+    using ttiom::dense::compressed_rows_base;
+    using ttiom::dense::ring_rows_base;
+    using ttiom::dense::session_key_rows;
+    using ttiom::dense::state_slot;
+    const LayerTable one = LayerTable::build(model_args(), 4'096, 2'048, 1);
+    const LayerTable four = LayerTable::build(model_args(), 4'096, 2'048, 4);
+    // Layer 1: the window-only group {0, 1}; 3: {2..7} (ratio 2); 21: {20..39} (ratio 1).
+    CHECK(ring_rows_base(one, 21, -1) == 2'176);
+    CHECK(compressed_rows_base(one, 21, -1) == 43'520);
+    CHECK(compressed_rows_base(one, 3, -1) == 13'056);
+    CHECK(compressed_rows_base(one, 1, -1) == 4'352);
+    CHECK(session_key_rows(one, 20, -1) == 0);
+    CHECK(ring_rows_base(four, 21, -1) == 2'816);
+    CHECK(compressed_rows_base(four, 21, -1) == 56'320);
+    CHECK(compressed_rows_base(four, 3, -1) == 16'896);
+    CHECK(compressed_rows_base(four, 1, -1) == 5'632);
+    CHECK(session_key_rows(four, 20, -1) == 0);
+    CHECK(state_slot(-1) == 0);
+
+    CHECK(ring_rows_base(four, 21, 3) == 2'816 + 640);
+    CHECK(ring_rows_base(four, 1, 0) == 2'816 + 640);
+    CHECK(compressed_rows_base(four, 21, 3) == 56'320 + (3 * 4'096));
+    CHECK(compressed_rows_base(four, 3, 3) == 16'896 + (3 * 2'048));
+    CHECK(compressed_rows_base(four, 1, 3) == 5'632);
+    CHECK(session_key_rows(four, 20, 3) == 3 * 4'096);
+    CHECK(session_key_rows(four, 2, 3) == 3 * 2'048);
+    CHECK(state_slot(3) == 6);
 }

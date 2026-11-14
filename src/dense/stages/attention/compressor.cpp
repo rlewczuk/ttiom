@@ -107,6 +107,15 @@ void Compressor::run(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin
     write_compressed_rows(env_.kv, layer, rows_rm);
 }
 
+ttnn::Tensor state_slot_rows(const ttnn::Tensor& state, int slot) {
+    const auto row = static_cast<std::uint32_t>(slot);
+    return ttnn::slice(
+        state,
+        ttsl::SmallVector<std::uint32_t>{0, 0, row, 0},
+        ttsl::SmallVector<std::uint32_t>{1, 1, row + 1, 2 * kLatent},
+        ttsl::SmallVector<std::uint32_t>{1, 1, 1, 1});
+}
+
 void Compressor::pool2(int layer) {
     const Weights& w = env_.weights;
     const ttnn::Tensor& x = env_.buffers.attn_in;
@@ -118,19 +127,15 @@ void Compressor::pool2(int layer) {
     const std::array outs{kv_, score_};
     pool_->run(x, weights, outs);
 
-    // The partner of row r is row r - 1 of [slot 0; this step's rows]: slot 0 is copied before this step's state
-    // write, so row 0 pools with the previous step's last even row (or the reset 0 / -inf). Several Sessions:
-    // partner_rows.
+    // The partner of row r is row r - 1 of [slot 0; this step's rows] (a chunk's Session: its slot 2s): slot 0 is
+    // copied before this step's state write, so row 0 pools with the previous step's last even row (or the reset 0 /
+    // -inf). Several Sessions: partner_rows.
     ttnn::Tensor& state = env_.kv.state.compressor_state.at(layer);
     if (env_.per_row()) {
         partner_rows(layer, state);
     } else {
         ttnn::experimental::slice_write(
-            ttnn::slice(
-                state,
-                ttsl::SmallVector<std::uint32_t>{0, 0, 0, 0},
-                ttsl::SmallVector<std::uint32_t>{1, 1, 1, 2 * kLatent},
-                step),
+            state_slot_rows(state, state_slot(env_.kv.chunk_session)),
             shift_,
             {0, 0, 0, 0},
             {1, 1, 1, 2 * kLatent},

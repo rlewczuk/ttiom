@@ -53,6 +53,8 @@ add_library(libttiom STATIC
         src/dense/layer_table.hpp
         src/dense/model_args.cpp
         src/dense/model_args.hpp
+        src/dense/ring_copy.cpp
+        src/dense/ring_copy.hpp
         src/dense/routing.cpp
         src/dense/routing.hpp
         src/dense/sampling.cpp

@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -330,5 +331,16 @@ TEST_SUITE("ffn") {
             doctest::Contains("tiled"),
             std::invalid_argument);
         CHECK_NOTHROW(ColdExpertFfn(th::SyntheticModel::get().source(), test_pool(), 512));
+    }
+
+    TEST_CASE("construction throws when max_rows × expert_used_count overflows int") {
+        // The synthetic model's expert_used_count is 6 (meta_gguf.hpp); below the tiled threshold, so
+        // the overflow check throws, before any scratch (unchecked, the product wraps).
+        constexpr int rows = std::numeric_limits<int>::max() / 6 + 1;
+        static_assert(rows < hd::tiled_min_rows);
+        CHECK_THROWS_WITH_AS(
+            ColdExpertFfn(th::SyntheticModel::get().source(), test_pool(), rows),
+            doctest::Contains("overflow"),
+            std::invalid_argument);
     }
 }

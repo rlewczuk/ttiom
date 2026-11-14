@@ -38,7 +38,8 @@ public:
     // the CPU lacks a required instruction set (AVX2, FMA, F16C, AVX-512
     // F/BW/DQ/VL/VNNI), and std::invalid_argument for weights that are not mapped
     // (MapMode::none), of another type or shape, a missing deepseek41.swiglu_clamp_exp,
-    // max_rows < 1 or max_rows ≥ the tiled threshold (kernels.hpp tiled_min_rows).
+    // max_rows < 1, max_rows ≥ the tiled threshold (kernels.hpp tiled_min_rows), or
+    // max_rows × expert_used_count over INT_MAX.
     ColdExpertFfn(const IstaGguf& weights, ThreadPool& pool, int max_rows);
     ColdExpertFfn(const detail::ExpertSource& source, ThreadPool& pool, int max_rows);
     ~ColdExpertFfn();  // waits for a run in flight

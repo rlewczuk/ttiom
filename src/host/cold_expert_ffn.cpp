@@ -7,8 +7,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <new>
 #include <stdexcept>
 #include <string>
@@ -125,8 +127,7 @@ struct ColdExpertFfn::Impl {
         // Row independence: every row takes the vec_dots, which compute each row as alone, only while no expert
         // reaches the tiled threshold. Below it an expert's rows of other sessions could move a row onto the tiled
         // path (docs/architecture.md § 8.2.7 row 1). Lowering kernels.hpp's tiled_min_rows into reach needs
-        // per-(expert, group) runs first (002-ENGINE/BATCH/MOE-ROWS spec.md § Path rule, the fallback). Checked
-        // before max_picks = max_rows × used, which would overflow at the threshold.
+        // per-(expert, group) runs first (002-ENGINE/BATCH/MOE-ROWS spec.md § Path rule, the fallback).
         if (max_rows >= detail::tiled_min_rows) {
             invalid(
                 "max_rows " + std::to_string(max_rows) + " reaches the tiled threshold " +
@@ -183,7 +184,15 @@ struct ColdExpertFfn::Impl {
             }
             max_experts = std::max(max_experts, static_cast<int>(lm.m[0].ne[2]));
         }
-        max_picks = max_rows * std::max(used, 1);
+        // Checked before any scratch: once the pick count fits an int (and max_rows < tiled_min_rows), every
+        // scratch size below is far from size_t's range, and run()'s int indices stay within max_picks.
+        const std::int64_t picks = std::int64_t{max_rows} * std::max(used, 1);
+        if (picks > std::numeric_limits<int>::max()) {
+            invalid(
+                "max_rows " + std::to_string(max_rows) + " × expert_used_count " + std::to_string(used) + " = " +
+                std::to_string(picks) + " picks overflow int");
+        }
+        max_picks = static_cast<int>(picks);
 
         const auto mr = static_cast<std::size_t>(max_rows);
         const auto mp = static_cast<std::size_t>(max_picks);

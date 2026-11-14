@@ -9,6 +9,9 @@ race:_ttnncpp.so
 race:libtt-umd.so
 race:libtracy.so
 
-# OpenMPI's PMIx (loaded by libtt_metal.so, which starts its thread when the device
-# opens) is not TSan-instrumented either: its races with the main thread's stack are noise.
+# OpenMPI (libpmix, libmpi, libopen-pal; loaded by libtt_metal.so, which starts PMIx's
+# thread when the device opens) is not TSan-instrumented either: its races with the main
+# thread's (reused) stack are noise.
 race:libpmix.so
+race:libmpi.so
+race:libopen-pal.so

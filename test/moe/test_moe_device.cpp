@@ -135,12 +135,24 @@ public:
     void combine(const ttiom::dense::MoeDeviceInput& in, ttnn::Tensor& out) override { moe->combine(in, out); }
 };
 
+// The step kinds the cases run on the shared stack.
+enum class Kind : std::uint8_t { decode, score, chunk };
+
 struct Shared {
     std::shared_ptr<AllocationLog> allocations;
     std::vector<std::vector<int>> hot;
     Recorder recorder;
     std::unique_ptr<moe::MoeStack> stack;
     double open_s = 0, load_s = 0;
+    // What the stack has run since its open, so a case warms up, or runs a chunk, only when an earlier case has not:
+    // each chunk is ≈ 2 s of Cold Experts (≈ 150 s under TSan). Each case still passes when run alone.
+    std::set<Kind> ran;
+    bool chunk_last = false;  // the last step run was a chunk
+
+    void ran_step(Kind k) {
+        ran.insert(k);
+        chunk_last = k == Kind::chunk;
+    }
 };
 
 std::unique_ptr<Shared> shared_state;
@@ -302,6 +314,9 @@ TEST_CASE("Real picks at the opened layers; Hot and Cold in each step; counters 
     }
     (void)stack.score(tokens(kScoreRows, 99));
     const ttiom::MoeCounters after = stack.moe().counters();
+    s.ran_step(Kind::chunk);
+    s.ran_step(Kind::decode);
+    s.ran_step(Kind::score);
 
     const auto& r = s.recorder;
     REQUIRE(r.steps.size() == 2 + kDecodeSteps);
@@ -348,8 +363,12 @@ TEST_CASE("No allocation inside a Decode step, a Score Window and a 100-row chun
     const std::array<std::function<void()>, 3> steps{
         [&] { t = stack.decode(t); }, [&] { (void)stack.score(window); }, [&] { chunk(stack); }};
     const std::array<const char*, 3> names{"decode", "score window", "100-row chunk"};
-    for (const auto& step : steps) {  // warm-up of each kind
-        step();
+    const std::array<Kind, 3> kinds{Kind::decode, Kind::score, Kind::chunk};
+    for (std::size_t i = 0; i < steps.size(); ++i) {  // warm-up of each kind no earlier case ran
+        if (!s.ran.contains(kinds[i])) {
+            steps[i]();
+            s.ran_step(kinds[i]);
+        }
     }
     // One measured run of each kind: the totals around it, and its graph capture's peak inside (a chunk is ≈ 2 s of
     // Cold Experts at 38 identity layers, so the two checks share it).
@@ -358,6 +377,7 @@ TEST_CASE("No allocation inside a Decode step, a Score Window and a 100-row chun
         ttiom::test::dense::GraphPeak peak{};
         ttiom::test::dense::expect_no_allocation(
             device(), [&] { peak = ttiom::test::dense::graph_peak(device(), steps[i]); });
+        s.ran_step(kinds[i]);
         std::clog << "graph peak, " << names[i] << ": " << peak.buffer_allocations << " buffer allocations, dram peak "
                   << peak.dram_peak_bytes << " B, dram allocated " << peak.dram_allocated_bytes << " B, l1 peak "
                   << peak.l1_peak_bytes << " B\n";
@@ -371,6 +391,9 @@ TEST_CASE("No allocation inside a Decode step, a Score Window and a 100-row chun
 
 TEST_CASE("After a prefill chunk, nothing allocated after a capture lies in its transients") {
     Shared& s = shared();
-    chunk(*s.stack);
+    if (!s.chunk_last) {  // the previous case ends on a measured chunk
+        chunk(*s.stack);
+        s.ran_step(Kind::chunk);
+    }
     ttiom::test::dense::expect_no_buffer_in_transients(device(), *s.allocations, testing::trace_ids(s.stack->stack()));
 }

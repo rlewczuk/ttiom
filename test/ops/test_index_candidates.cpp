@@ -99,8 +99,8 @@ std::uint32_t order_key(std::uint16_t x) { return (x & 0x8000) != 0 ? (~x & 0xFF
 // columns tie; -0, +0 and denormals among them), -inf from there to P, poison past P.
 struct Scores {
     std::uint32_t B, T, valid_len, prefix;
-    Ids visible, pin;
-    Bits bits;
+    Ids visible{}, pin{};
+    Bits bits{};
 };
 
 Scores make_scores(std::uint32_t B, std::uint32_t T, std::uint32_t valid_len, std::uint64_t seed) {

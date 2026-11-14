@@ -32,12 +32,12 @@ struct LayerStep {          // MOE -> observe(): one per step and layer, after r
     std::uint64_t pos;     // position of the step's first token
     std::uint32_t tokens;  // T: 1 per decode step, <= 16 per score window, chunk length in prefill
     std::uint16_t layer;
-    std::span<const Expert> experts;          // T x k picks, in router order
-    std::span<const float> weights;           // T x k gate weights as applied
-    std::span<const std::uint8_t> on_device;  // T x k: 1 = ran from the Expert Cache, 0 = ran on the CPU
-    std::span<const std::uint32_t> sessions;  // per row: request sequence numbers
-    std::span<const std::uint64_t> positions;
-    std::span<const Phase> phases;
+    std::span<const Expert> experts;            // T x k picks, in router order
+    std::span<const float> weights;             // T x k gate weights as applied
+    std::span<const std::uint8_t> on_device;    // T x k: 1 = ran from the Expert Cache, 0 = ran on the CPU
+    std::span<const std::uint32_t> sessions{};  // per row: request sequence numbers
+    std::span<const std::uint64_t> positions{};
+    std::span<const Phase> phases{};
 };
 
 struct LayerTiming {  // MOE's measured layer times, recorded by TraceRecorder

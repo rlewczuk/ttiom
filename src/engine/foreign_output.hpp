@@ -45,7 +45,7 @@ private:
         std::string source;
         int saved = -1;
         int read = -1;
-        std::string partial;
+        std::string partial{};
     };
     void run();
     void take(Pipe&, const char* data, std::size_t n);

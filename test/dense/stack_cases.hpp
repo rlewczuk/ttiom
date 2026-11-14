@@ -70,11 +70,11 @@ struct Acc {
 };
 
 struct PerLayerOptions {
-    bool force_topk = true;           // false: L's own top-512 (dense_long's overlap check)
-    bool check_out = true;            // false: `out` printed, not CHECKed (a run for `extra` only)
-    std::vector<std::string> points;  // more probes at L, handed to `extra` (positions >= compare_from only)
-    ProbeSink extra;
-    std::function<void(const ttiom::dense::Step&)> before_step;  // PerLayer::before_step
+    bool force_topk = true;             // false: L's own top-512 (dense_long's overlap check)
+    bool check_out = true;              // false: `out` printed, not CHECKed (a run for `extra` only)
+    std::vector<std::string> points{};  // more probes at L, handed to `extra` (positions >= compare_from only)
+    ProbeSink extra{};
+    std::function<void(const ttiom::dense::Step&)> before_step{};  // PerLayer::before_step
 };
 
 // PerLayer at `layer` over `schedules`, streamed: per (schedule, shape, phase) from compare_from, block `out` rel. L2

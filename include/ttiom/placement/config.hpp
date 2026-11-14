@@ -31,9 +31,9 @@ struct ProfileConfig {              // placement.profile.*
 
 struct Config {                     // ENGINE's `placement` object
     std::string policy = "strata";  // strata or static
-    StrataConfig strata;
-    ProfileConfig profile;
-    std::filesystem::path trace;  // empty: off
+    StrataConfig strata{};
+    ProfileConfig profile{};
+    std::filesystem::path trace{};  // empty: off
     bool operator==(const Config&) const = default;
 };
 

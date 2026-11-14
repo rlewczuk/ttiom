@@ -66,7 +66,7 @@ enum class CacheModel { recorded, emulated };
 
 struct Options {
     CacheModel model = CacheModel::emulated;
-    IoModel io;
+    IoModel io{};
     bool keep_promotions = false;  // fill Metrics::decided
 };
 

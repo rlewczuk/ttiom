@@ -148,8 +148,8 @@ struct Driver {
     ttiom::MoeStep& step;
     World* world = nullptr;  // logs "begin>" and "<begin" around begin()
     Picks picks = default_pick;
-    std::function<void(int layer)> after_route;
-    std::function<void(int layer)> after_cold;
+    std::function<void(int layer)> after_route{};
+    std::function<void(int layer)> after_cold{};
     void run(dense::Mode mode, std::int64_t start_pos, int rows);
     // A step with Step's per-row fields set from `rows`; row r's picks are picks(layer, rows[r].pos, j).
     void run_rows(const std::vector<Row>& rows);

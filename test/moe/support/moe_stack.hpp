@@ -39,9 +39,9 @@ const ModelDir& model_dir();  // $TTIOM_MODEL_DIR, opened once; std::exit(77) (c
 
 struct MoeStepOptions {
     placement::Config
-        placement;   // profile.shipped_only and read_only are forced on; empty shipped: the Model Directory's
-    MoeOptions moe;  // STEP
-    ExpertCacheConfig cache;
+        placement{};   // profile.shipped_only and read_only are forced on; empty shipped: the Model Directory's
+    MoeOptions moe{};  // STEP
+    ExpertCacheConfig cache{};
     int pool_size = 8;  // the pool's CPUs: the first pool_size CPUs of the affinity other than 0 and 1
     placement::TraceRecorder* trace = nullptr;  // outlives the kit
 };
@@ -88,8 +88,8 @@ placement::Placement forced_placement(const std::vector<std::vector<int>>& hot);
 enum class InitialLoad : std::uint8_t { Wait, None };
 
 struct StackOptions {
-    ttiom::dense::Config config;                    // context_length, chunk_tokens
-    std::optional<std::vector<int>> weight_layers;  // OpenOptions::weight_layers; nullopt: all 40
+    ttiom::dense::Config config{};                    // context_length, chunk_tokens
+    std::optional<std::vector<int>> weight_layers{};  // OpenOptions::weight_layers; nullopt: all 40
     bool top_weights = true;
     ttiom::dense::MoeHook* hook = nullptr;  // null: the stack's hook is the MoeStep; else the caller's, which
                                             // forwards to it (LAYERS, moe_device's recorder); outlives the stack

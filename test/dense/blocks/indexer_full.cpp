@@ -385,7 +385,7 @@ TEST_CASE("INDEXER full: valid-length path equals the full-capacity path, eager 
     };
     struct Want {
         std::uint32_t rows, valid_len;
-        std::vector<std::uint32_t> picks2, picks20, picks24, candidates;
+        std::vector<std::uint32_t> picks2{}, picks20{}, picks24{}, candidates{};
     };
     std::vector<Want> wants;
     const auto write_tables = [&](const Want& w) {

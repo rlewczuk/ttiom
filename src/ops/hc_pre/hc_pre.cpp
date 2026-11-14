@@ -34,7 +34,7 @@ using namespace tt::tt_metal;
 using ttnn::Tensor;
 
 // The kernels' handles: their order in desc.kernels.
-constexpr KernelHandle reader_kernel = 0, writer_kernel = 1, compute_kernel = 2;
+constexpr KernelHandle reader_kernel = 0, writer_kernel = 1;  // compute is kernel 2
 
 // Core i of the program, column-major as num_cores_to_corerangeset deals them.
 CoreCoord core_at(std::uint32_t i, const CoreCoord& grid) { return {i / grid.y, i % grid.y}; }

@@ -110,10 +110,10 @@ constexpr std::uint32_t kChunk = 2048;  // a prefill chunk's rows (Config::chunk
 // difference (0: equal but perhaps for the sign of a zero), and `differing` the count of values whose bits differ,
 // all computed eagerly on the same inputs.
 struct Case {
-    std::function<void()> run;
-    std::function<double()> check;
-    std::function<double()> max_abs;
-    std::function<std::size_t()> differing;
+    std::function<void()> run{};
+    std::function<double()> check{};
+    std::function<double()> max_abs{};
+    std::function<std::size_t()> differing{};
 };
 
 struct Bench {
@@ -781,14 +781,14 @@ void add_hc(Table& t) {
                      const Tensor out = zeros(d, {R, kStreamsW}, DataType::FLOAT32);
                      return Case{.run = [=] { hc::post(x, residual, post, comb, out); }};
                  }});
-    t.push_back({"hc/rms_scale", 20, 0, [kEps](ttnn::MeshDevice& d) {
+    t.push_back({"hc/rms_scale", 20, 0, [](ttnn::MeshDevice& d) {
                      const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
                      return Case{.run = [=] { hc::rms_scale(streams, kEps); }};
                  }});
     // The whole of Block.hc_mixes: the hc_mixes op and the Sinkhorn split (20 iterations, compiled
     // in; scale and base are runtime arguments, so their values do not change the time).
     t.push_back(
-        {"hc/mixes", 20, 0, [kEps](ttnn::MeshDevice& d) {
+        {"hc/mixes", 20, 0, [](ttnn::MeshDevice& d) {
              const MixOperands o;
              const Tensor streams = rnd(d, {R, kStreamsW}, DataType::FLOAT32);
              const Tensor fn_hi = upload(d, o.fn_hi, {kStreamsW, kMixes}, DataType::BFLOAT16);

@@ -142,7 +142,10 @@ struct RoundingDeviceOperation {
                 cb_in,
                 cb_out};
             compute.config = ComputeConfigDescriptor{
-                .math_fidelity = MathFidelity::HiFi4, .fp32_dest_acc_en = true, .math_approx_mode = false};
+                .math_fidelity = MathFidelity::HiFi4,
+                .fp32_dest_acc_en = true,
+                .unpack_to_dest_mode = {},
+                .math_approx_mode = false};
 
             for (std::uint32_t i = 0, done = 0; i < num_cores; ++i) {
                 const CoreCoord core = {i / grid.y, i % grid.y};

@@ -151,12 +151,12 @@ struct Call {
     int R;
     int first;  // its first row's position, = its first dump row
     int rows;
-    std::vector<std::int32_t> tokens;
-    std::vector<float> x;  // ffn.x [rows, 5120], bf16-exact
-    std::vector<bfloat16> x_bf16;
-    std::vector<float> x_fp8;  // act_quant_fp8(x)
-    std::vector<std::int32_t> picks;
-    std::vector<float> weights;
+    std::vector<std::int32_t> tokens{};
+    std::vector<float> x{};  // ffn.x [rows, 5120], bf16-exact
+    std::vector<bfloat16> x_bf16{};
+    std::vector<float> x_fp8{};  // act_quant_fp8(x)
+    std::vector<std::int32_t> picks{};
+    std::vector<float> weights{};
 
     ttiom::dense::Step step() const {
         return {.mode = mode, .tokens = tokens, .start_pos = first, .logits = ttiom::dense::Logits::None};
@@ -345,7 +345,8 @@ ttiom::dense::Context context() {
         .chunk_tokens = kChunk,
         .upload = [](std::string_view name) -> ttnn::Tensor {
             throw std::logic_error("moe_direct: MoeStep asked for Device Pack tensor " + std::string(name));
-        }};
+        },
+        .upload_sharded = {}};
 }
 
 std::unique_ptr<moe::MoeStepKit> kit(const moe::MoeStepOptions& o) {

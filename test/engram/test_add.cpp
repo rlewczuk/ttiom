@@ -72,7 +72,7 @@ std::string step_name(const Step& step) {
 // graph names device operations, not the ttnn functions calling them).
 struct AddAllocations {
     long long dram_peak_bytes = 0;
-    std::set<std::string> ops;
+    std::set<std::string> ops{};
 };
 AddAllocations add_allocations(ttnn::MeshDevice& device, const std::function<void()>& add) {
     namespace graph = ttnn::graph;

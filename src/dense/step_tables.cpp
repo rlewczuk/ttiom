@@ -71,6 +71,11 @@ HostStepTables compute_v1(const LayerTable& table, std::int64_t start_pos, int r
         .index_perm0 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
         .index_perm1 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
         .index_perm2 = std::vector<std::uint32_t>(n * kListWidth, kListWidth),
+        .ranges2 = {},
+        .ranges1 = {},
+        .block_ranges1 = {},
+        .partner_rows2 = {},
+        .state_src2 = {},
     };
     for (int i = 0; i < R; ++i) {
         std::uint32_t* slots = &t.window_slots[static_cast<std::size_t>(i) * window];

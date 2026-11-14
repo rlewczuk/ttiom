@@ -213,8 +213,8 @@ struct Setup {
     std::uint64_t cache_bytes = 0;  // the trace's Placement
     std::uint64_t raw_budget = 0;   // before MOE's sizing loop, at the trace's chunk and reserve
     double chunk = kDefaultChunk, reserve_mib = kDefaultReserve;  // the trace's (--set)
-    sw::ColdFit cold;
-    TraceFacts facts;
+    sw::ColdFit cold{};
+    TraceFacts facts{};
 };
 
 std::uint32_t total(const std::vector<std::uint16_t>& s) { return std::accumulate(s.begin(), s.end(), 0u); }

@@ -87,9 +87,10 @@ public:
         env_.point("router.scores", layer, scores_);
 
         const auto W = static_cast<std::uint32_t>(env_.args.dim);
+        const auto staging_w = static_cast<std::uint32_t>(staging_width(static_cast<int>(W)));
         ttnn::experimental::slice_write(ttnn::untilize(b.x), b.staging_x, {0, 0, 0, 0}, {1, 1, R, W}, {1, 1, 1, 1});
         ttnn::experimental::slice_write(
-            ttnn::untilize(scores_), b.staging, {0, 0, 0, W / 2}, {1, 1, R, staging_width(W)}, {1, 1, 1, 1});
+            ttnn::untilize(scores_), b.staging, {0, 0, 0, W / 2}, {1, 1, R, staging_w}, {1, 1, 1, 1});
     }
 
     void pick(

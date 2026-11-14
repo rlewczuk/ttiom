@@ -89,9 +89,9 @@ struct EngineRun {
 
 struct RunHooks {
     // After the spawn, before the requests are written (LONG-CONTEXT waits for cache_loaded here).
-    std::function<void(Subprocess&)> before_requests;
+    std::function<void(Subprocess&)> before_requests{};
     // After the last request's final, before stdin closes: the child still runs (thread masks).
-    std::function<void(Subprocess&)> after_finals;
+    std::function<void(Subprocess&)> after_finals{};
 };
 
 // The warnings a model run may give: memory_lock_failed (RLIMIT_MEMLOCK under ~148 GB) and CACHE's two.

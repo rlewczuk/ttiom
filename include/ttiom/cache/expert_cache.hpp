@@ -41,7 +41,7 @@ struct ExpertCacheConfig {
     std::vector<int> io_cpus{1};                       // cache.io_cpus; empty: the I/O threads are not pinned
     // Called on the step thread, inside commit() or wait_initial_load(); ENGINE connects its Notices.
     // Codes: promotion_failed (layer, expert, cause), io_cpus_ignored (an I/O thread not pinned as asked).
-    std::function<void(std::string_view code, std::string_view message)> warn;
+    std::function<void(std::string_view code, std::string_view message)> warn{};
 };
 
 struct InitialLoadReport {

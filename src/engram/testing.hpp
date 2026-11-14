@@ -35,9 +35,9 @@ inline Buffers buffers(const EngramStage& stage, int R) {
 // The last add's first `rows` rows at shape R, read back to host fp32, row-major.
 struct Readout {
     int rows = 0;
-    std::vector<float> key;    // [rows, 4 · 5120]
-    std::vector<float> value;  // [rows, 5120]
-    std::vector<float> gate;   // [rows, 4]
+    std::vector<float> key{};    // [rows, 4 · 5120]
+    std::vector<float> value{};  // [rows, 5120]
+    std::vector<float> gate{};   // [rows, 4]
 };
 
 namespace detail_read {

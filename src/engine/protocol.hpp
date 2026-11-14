@@ -20,9 +20,9 @@ struct Blank {};  // a blank line: ignored
 
 struct Rejection {
     std::string code;  // bad_json or bad_request
-    std::string message;
-    std::optional<std::string> id;  // set when usable
-    bool final = false;             // the id is accepted: a final `error` too, not only the stderr `error`
+    std::string message{};
+    std::optional<std::string> id{};  // set when usable
+    bool final = false;               // the id is accepted: a final `error` too, not only the stderr `error`
     std::uint64_t seed = 0;
 };
 

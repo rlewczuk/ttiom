@@ -348,7 +348,8 @@ void call_and_check(Dst& d, Values kind, const Ids& ids, std::uint64_t seed, con
 void every_r(Dst& d, Values kind, std::uint64_t& seed) {
     for (const std::uint32_t num_rows : {1U, 32U, 2048U}) {
         const std::uint32_t written = num_rows == 2048 ? 1024 : num_rows;
-        call_and_check(d, kind, row_ids(num_rows, d.num_rows, written, seed++), seed++);
+        const Ids ids = row_ids(num_rows, d.num_rows, written, seed++);
+        call_and_check(d, kind, ids, seed++);
     }
 }
 
@@ -418,7 +419,8 @@ TEST_CASE("bf16: every target kind at R = 1, 32 and 2048") {
         every_r(d, Values::any_bits, seed);
     }
     Dst small(DataType::BFLOAT16, 64, 256, Values::any_bits, seed++);
-    call_and_check(small, Values::any_bits, row_ids(32, 64, 32, seed++), seed++);
+    const Ids ids = row_ids(32, 64, 32, seed++);
+    call_and_check(small, Values::any_bits, ids, seed++);
 }
 
 TEST_CASE("bfp8_b: FP4 keys and general values at R = 1, 32 and 2048, against the host packer") {
@@ -431,7 +433,8 @@ TEST_CASE("bfp8_b: FP4 keys and general values at R = 1, 32 and 2048, against th
         }
     }
     Dst small(DataType::BFLOAT8_B, 64, 256, Values::finite, seed++);
-    call_and_check(small, Values::finite, row_ids(32, 64, 32, seed++), seed++);
+    const Ids ids = row_ids(32, 64, 32, seed++);
+    call_and_check(small, Values::finite, ids, seed++);
 }
 
 TEST_CASE("bfp8_b: src in L1") {

@@ -62,10 +62,10 @@ namespace {
 struct Record {
     std::string budget;  // "auto" or "0"
     int pool = 0;
-    std::string key;
+    std::string key{};
     std::int64_t rows = 0;
     std::uint64_t hash = 0;
-    std::string extra;  // after the hash, for reading a failure (full's token ids); not compared
+    std::string extra{};  // after the hash, for reading a failure (full's token ids); not compared
     bool operator==(const Record&) const = default;
 };
 using Digest = std::vector<Record>;

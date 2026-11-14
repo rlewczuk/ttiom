@@ -101,8 +101,9 @@ public:
     std::optional<Clock::time_point> first_call;
     // A backend call that carried its rows: its breakdown delta and segment records belong to `phase`.
     void charge(Phase, const perf::Totals& delta, const std::vector<perf::SegmentTimes>& segments);
-    void publish();              // the counts and timings so far, for fail()
-    void event(nlohmann::json);  // a stdout event
+    // The counts and timings so far, for fail(), and the stdout `events` they count, in one section: a fail()
+    // final counts exactly the token and score lines written before it.
+    void publish(std::vector<nlohmann::json> events = {});
     // The final event: id, counts, seed, reproducible, timings, stats, merged with `extra`; then the diag, and a
     // perf_layers diag per phase with segment records.
     void final(std::string_view reason, const nlohmann::json& extra = nlohmann::json::object());

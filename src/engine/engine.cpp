@@ -397,19 +397,22 @@ void Running::charge(Phase phase, const perf::Totals& delta, const std::vector<p
     records.insert(records.end(), segments.begin(), segments.end());
 }
 
-void Running::publish() {
-    const std::lock_guard lock(state_.queue_mutex);
-    if (EngineState::RunningState* r = state_.find_running(request.id)) {
-        r->prompt_tokens = prompt_tokens;
-        r->completion_tokens = completion_tokens;
-        r->positions = positions;
-        r->timings = timings;
+void Running::publish(std::vector<json> events) {
+    {
+        const std::lock_guard lock(state_.queue_mutex);
+        if (EngineState::RunningState* r = state_.find_running(request.id)) {
+            r->prompt_tokens = prompt_tokens;
+            r->completion_tokens = completion_tokens;
+            r->positions = positions;
+            r->timings = timings;
+        }
+        for (json& e : events) {
+            state_.emit(state_.out, std::move(e));
+        }
     }
-}
-
-void Running::event(json j) {
-    state_.emit(state_.out, std::move(j));
-    state_.check_out();
+    if (!events.empty()) {
+        state_.check_out();  // may call request_stop(), which takes queue_mutex
+    }
 }
 
 void Running::final(std::string_view reason, const json& extra) {

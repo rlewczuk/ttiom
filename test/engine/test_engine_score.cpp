@@ -7,6 +7,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -456,6 +457,25 @@ TEST_SUITE("score") {
         CHECK(of(out, "final", "q")[0].at("finish_reason") == "error");
         CHECK(of(out, "final", "q")[0].at("positions") == 0);
         CHECK(of(out, "score", "s").size() == 32);
+    }
+
+    TEST_CASE("fail while a score line is being written: the final's positions equal the score lines written") {
+        // Regression: the rows' lines were written before positions was published, so a fail() between the two
+        // reported fewer positions than the score lines already on stdout.
+        EngineHarness h;
+        h.out().slow_next_line(std::chrono::milliseconds(300));  // stdout's first line: the first window's first row
+        h.start();
+        h.send(score("s", sequence(200)));
+        REQUIRE(h.out().wait_slow_started());
+        h.engine().fail(5, "step_timeout", "a step made no progress");
+        CHECK(h.join() == 5);
+        const Lines out = h.out().lines();
+        const Lines finals = of(out, "final");
+        REQUIRE(finals.size() == 1);
+        CHECK(finals[0].at("finish_reason") == "error");
+        CHECK(of(out, "score", "s").size() >= 1);
+        REQUIRE(finals[0].contains("positions"));
+        CHECK(finals[0].at("positions") == of(out, "score", "s").size());
     }
 
     TEST_CASE("order: a score request between two generates; a save after each final") {

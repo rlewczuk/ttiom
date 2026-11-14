@@ -120,6 +120,8 @@ public:
         const bool timed = r_.breakdown_timed();
         double rows_ms = 0;  // score_row's host top-k: the score phase's sampling_ms
         const std::size_t t = rows();
+        std::vector<nlohmann::json> events;
+        events.reserve(t);
         for (std::size_t row = 0; row < t; ++row) {
             const std::int64_t pos = at_ + static_cast<std::int64_t>(row);
             const std::int32_t target = q.tokens[static_cast<std::size_t>(pos) + 1];
@@ -129,13 +131,13 @@ public:
             if (timed) {
                 rows_ms += ms_between(t0, Clock::now());
             }
-            r_.event(score_event(q.id, pos, target, row_result));
+            events.push_back(score_event(q.id, pos, target, row_result));
         }
         at_ += static_cast<std::int64_t>(t);
         r_.positions = at_;
         r_.timings.score_ms = ms_between(*r_.first_call, Clock::now());
         r_.timings.score[perf::Part::sampling] += rows_ms;
-        r_.publish();
+        r_.publish(std::move(events));
         if (at_ >= n_ - 1) {
             r_.final("done");
         }

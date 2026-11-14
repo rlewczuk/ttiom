@@ -167,11 +167,11 @@ public:
             piece += decoder_->flush();
         }
         const auto now = Clock::now();
-        r_.event(
-            {{"type", "token"}, {"id", q.id}, {"token", id}, {"text", piece}, {"ms", ms_between(last_event_, now)}});
-        last_event_ = now;
         r_.timings.decode_ms = ms_between(decode_start_, now);
-        r_.publish();
+        nlohmann::json token{
+            {"type", "token"}, {"id", q.id}, {"token", id}, {"text", piece}, {"ms", ms_between(last_event_, now)}};
+        r_.publish({std::move(token)});
+        last_event_ = now;
         state_ = State::decode;
         if (reason) {
             r_.final(*reason, extra);

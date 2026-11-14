@@ -194,7 +194,7 @@ A signal during startup is held: once serving starts, the queued requests end wi
 | 4 | an exception from the backend during a request (tt-metal error or other) | `backend_error` |
 | 5 | a step made no progress for `step_timeout_ms` | `step_timeout` |
 
-On codes 3–5 the running requests, in admission order, then every queued one get `final` `error`, the `fatal` event is written last, and the process ends through `std::_Exit`: no destructor runs and the learned profile is not saved. After 3–5 on the device, the caller resets it (`scripts/device-run` does after a failed job). Exit 2 writes only the `fatal`, with no `config` event before it.
+On codes 3–5 the running requests, in admission order, then every queued one get `final` `error` (a running request's counts exactly the `token` lines, for score the `score` lines, written for it before), the `fatal` event is written last, and the process ends through `std::_Exit`: no destructor runs and the learned profile is not saved. After 3–5 on the device, the caller resets it (`scripts/device-run` does after a failed job). Exit 2 writes only the `fatal`, with no `config` event before it.
 
 ## Example session
 

@@ -730,6 +730,7 @@ TEST_SUITE("requests") {
             CHECK(fin.at("error").at("code") == "step_timeout");
         }
         CHECK(finals[0].at("completion_tokens").get<std::size_t>() >= 1);
+        CHECK(finals[0].at("completion_tokens") == token_ids(out, "a").size());
         CHECK(out.back() == finals[2]);
         REQUIRE(of(err, "fatal").size() == 1);
         CHECK(err.back().at("type") == "fatal");
@@ -738,6 +739,24 @@ TEST_SUITE("requests") {
         CHECK(h.out().lines().size() == out.size());
         CHECK(h.err().lines().size() == err.size());
         CHECK(h.fake().record().save_calls == 0);
+    }
+
+    TEST_CASE("fail while a token line is being written: the final counts exactly the token lines written") {
+        // Regression: the token line was written before its count was published, so a fail() between the two
+        // (the test thread seeing the line, or the watchdog) reported completion_tokens 0 after one token.
+        EngineHarness h({"fake.eos_after=-1"});
+        h.out().slow_next_line(std::chrono::milliseconds(300));  // stdout's first line: a's first token
+        h.start();
+        h.send(gen("a", {{"text", "x"}, {"max_tokens", 1000}}));
+        REQUIRE(h.out().wait_slow_started());
+        h.engine().fail(5, "step_timeout", "a step made no progress");
+        CHECK(h.join() == 5);
+        const Lines out = h.out().lines();
+        const Lines finals = of(out, "final");
+        REQUIRE(finals.size() == 1);
+        CHECK(finals[0].at("finish_reason") == "error");
+        CHECK(token_ids(out, "a").size() >= 1);
+        CHECK(finals[0].at("completion_tokens") == token_ids(out, "a").size());
     }
 
     TEST_CASE("fail before run: finals error for the queued requests and a fatal; run makes no backend call") {

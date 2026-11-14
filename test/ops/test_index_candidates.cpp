@@ -276,6 +276,202 @@ Ids hand_candidates(std::uint32_t R, std::uint32_t T, std::uint64_t seed) {
     return t;
 }
 
+// ---- the range forms: each row against the valid_len form on its region alone
+
+// One table row: the region's start and the length in columns, the pin and the candidates in absolute blocks.
+struct RangeRow {
+    std::uint32_t start, length, pin;
+    Ids ids;
+};
+
+// A range call's inputs: the table rows (R of them; scores row r uses row_offset + r) and B rows of T columns, row r
+// finite (the pool of make_scores) in [s, s + min(length, Wq)), -inf from there to s + P, poison everywhere else.
+struct RangeCase {
+    std::uint32_t B, T, W, row_offset;
+    std::vector<RangeRow> rows;
+    Bits bits;
+
+    const RangeRow& row(std::uint32_t r) const { return rows[row_offset + r]; }
+    std::uint32_t clipped(const RangeRow& q) const { return q.start < T ? std::min(W, T - q.start) : 0; }
+    std::uint32_t prefix(const RangeRow& q) const { return q.length >= clipped(q) ? clipped(q) : ceil32(q.length); }
+};
+
+// R table rows over the regions of W columns at T = 8W + 32: rows over regions 0-7, not in region order, and one
+// row at start 8W, whose region clips to 32 columns. Lengths 0, 1, 31, 32, 33, W - 1, W and random ones; pins at the
+// region's first and last block, in another region, kSentinel and at the last valid block; candidates of the region,
+// kSentinel and other regions' blocks.
+std::vector<RangeRow> range_rows(std::uint32_t W, std::uint32_t R, std::uint64_t seed) {
+    Random rng{seed};
+    const std::uint32_t T = (8 * W) + 32;
+    const std::uint32_t lengths[] = {0, 1, 31, 32, 33, W - 1, W};
+    std::vector<RangeRow> rows;
+    for (std::uint32_t q = 0; q < R; ++q) {
+        const std::uint32_t region = q % 32 == 31 ? 8 : ((q * 3) + 1 + rng.below(2)) % 8;
+        const std::uint32_t s = region * W;
+        const std::uint32_t wq = std::min(W, T - s);
+        const std::uint32_t l = q % 3 == 2 ? rng.below(W + 1) : lengths[(q / 3 + q) % 7];
+        const std::uint32_t first = s / 8, last = first + (wq / 8) - 1;
+        const std::uint32_t valid = std::min(l, wq);
+        const std::uint32_t pins[] = {
+            first, last, ((region + 1) % 8) * W / 8 + 3, kSentinel, valid == 0 ? kSentinel : first + (valid - 1) / 8};
+        RangeRow row{.start = s, .length = l, .pin = pins[q % 5], .ids = Ids(kTopBlocks)};
+        for (std::uint32_t& id : row.ids) {
+            const std::uint32_t k = rng.below(8);
+            id = k == 0 ? kSentinel : k == 1 ? rng.below(T / 8) : k == 2 ? first : first + rng.below(wq / 8);
+        }
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+RangeCase make_range_case(
+    std::uint32_t W, std::uint32_t B, std::uint32_t row_offset, std::vector<RangeRow> rows, std::uint64_t seed) {
+    RangeCase c{.B = B, .T = (8 * W) + 32, .W = W, .row_offset = row_offset, .rows = std::move(rows), .bits = {}};
+    Random rng{seed};
+    Bits pool = {0x8000, 0x0000, 0x0001, 0x8001, 0x007F, 0xBF80, 0x3F80, 0x4000, 0xC000};
+    while (pool.size() < 48) {
+        pool.push_back(static_cast<std::uint16_t>(0x3000 + rng.below(0x2000)) | (rng.below(2) != 0 ? 0x8000 : 0));
+    }
+    c.bits.resize(static_cast<std::size_t>(B) * c.T);
+    for (std::uint32_t r = 0; r < B; ++r) {
+        const RangeRow& q = c.row(r);
+        const std::uint32_t vis = q.start + std::min(q.length, c.clipped(q)), end = q.start + c.prefix(q);
+        for (std::uint32_t t = 0; t < c.T; ++t) {
+            std::uint16_t& b = c.bits[(static_cast<std::size_t>(r) * c.T) + t];
+            b = t >= q.start && t < vis   ? pool[rng.below(pool.size())]
+                : t >= q.start && t < end ? kNegInf
+                                          : (t % 2 == 0 ? kPosInf : kNan);
+        }
+    }
+    return c;
+}
+
+struct RangeTensors {
+    ttnn::Tensor scores, table, pin, candidates;
+};
+Ids table_of(const RangeCase& c) {
+    Ids t;
+    for (const RangeRow& q : c.rows) {
+        t.push_back(q.start);
+        t.push_back(q.length);
+    }
+    return t;
+}
+Ids pins_of(const RangeCase& c) {
+    Ids p;
+    for (const RangeRow& q : c.rows) {
+        p.push_back(q.pin);
+    }
+    return p;
+}
+Ids candidates_of(const RangeCase& c) {
+    Ids ids;
+    for (const RangeRow& q : c.rows) {
+        ids.insert(ids.end(), q.ids.begin(), q.ids.end());
+    }
+    return ids;
+}
+RangeTensors upload(const RangeCase& c) {
+    const auto R = static_cast<std::uint32_t>(c.rows.size());
+    return {
+        .scores = bf16_tensor(c.bits, c.B, c.T),
+        .table = u32_tensor(table_of(c), {R, 2}),
+        .pin = u32_tensor(pins_of(c), {R}),
+        .candidates = u32_tensor(candidates_of(c), {1, 1, R, kTopBlocks})};
+}
+
+// Row r's region columns [s, s + Wq) as a one-row scores tensor.
+ttnn::Tensor region_scores(const RangeCase& c, std::uint32_t r) {
+    const RangeRow& q = c.row(r);
+    const auto at = c.bits.begin() + (static_cast<std::ptrdiff_t>(r) * c.T) + q.start;
+    return bf16_tensor(Bits(at, at + c.clipped(q)), 1, c.clipped(q));
+}
+
+// The valid_len form's maxima of row r's region alone: its first Wq / 8 blocks.
+Bits alone_maxima(const RangeCase& c, std::uint32_t r) {
+    const RangeRow& q = c.row(r);
+    const Bits m = bits_of(ttiom::ops::candidate_block_maxima(
+        region_scores(c, r), u32_tensor({q.length}, {1, 1}), u32_tensor({q.pin - (q.start / 8)}, {1}), 0));
+    return {m.begin(), m.begin() + (c.clipped(q) / 8)};
+}
+
+// The valid_len form's mask of row r's region alone, ids outside the region as kSentinel, put back into the row.
+Bits alone_masked_row(const RangeCase& c, std::uint32_t r) {
+    const RangeRow& q = c.row(r);
+    const std::uint32_t first = q.start / 8, wq = c.clipped(q);
+    Ids ids = q.ids;
+    for (std::uint32_t& id : ids) {
+        id = id >= first && id - first < wq / 8 ? id - first : kSentinel;
+    }
+    const ttnn::Tensor scores = region_scores(c, r);
+    ttiom::ops::mask_candidate_blocks(
+        scores, u32_tensor({q.length}, {1, 1}), u32_tensor(ids, {1, 1, 1, kTopBlocks}), 0);
+    const Bits alone = bits_of(scores);
+    Bits row(c.bits.begin() + (static_cast<std::ptrdiff_t>(r) * c.T), c.bits.begin() + ((r + 1LL) * c.T));
+    std::copy(alone.begin(), alone.end(), row.begin() + q.start);
+    return row;
+}
+
+// The range maxima's region blocks of every row against alone_maxima.
+void check_range_maxima(const RangeCase& c, const ttnn::Tensor& maxima) {
+    CHECK(maxima.logical_shape() == ttnn::Shape({1, 1, c.B, padded_blocks(c.T)}));
+    const Bits got = bits_of(maxima);
+    std::uint32_t unequal = 0;
+    for (std::uint32_t r = 0; r < c.B; ++r) {
+        const RangeRow& q = c.row(r);
+        const Bits want = alone_maxima(c, r);
+        const auto at = got.begin() + (static_cast<std::ptrdiff_t>(r) * padded_blocks(c.T)) + (q.start / 8);
+        const auto miss = std::mismatch(want.begin(), want.end(), at);
+        if (miss.first != want.end() && unequal < 4) {
+            MESSAGE(
+                "row ",
+                r,
+                " start ",
+                q.start,
+                " length ",
+                q.length,
+                " pin ",
+                q.pin,
+                " block ",
+                miss.first - want.begin(),
+                " got ",
+                *miss.second,
+                " want ",
+                *miss.first);
+        }
+        unequal += miss.first == want.end() ? 0 : 1;
+    }
+    CHECK_MESSAGE(unequal == 0, unequal, " rows of maxima differ from their region alone");
+}
+
+// The range mask's rows, whole, against alone_masked_row.
+void check_range_mask(const RangeCase& c, const ttnn::Tensor& masked) {
+    const Bits got = bits_of(masked);
+    std::uint32_t unequal = 0;
+    for (std::uint32_t r = 0; r < c.B; ++r) {
+        const Bits want = alone_masked_row(c, r);
+        const auto at = got.begin() + (static_cast<std::ptrdiff_t>(r) * c.T);
+        const auto miss = std::mismatch(want.begin(), want.end(), at);
+        if (miss.first != want.end() && unequal < 4) {
+            MESSAGE(
+                "row ",
+                r,
+                " start ",
+                c.row(r).start,
+                " length ",
+                c.row(r).length,
+                " col ",
+                miss.first - want.begin(),
+                " got ",
+                *miss.second,
+                " want ",
+                *miss.first);
+        }
+        unequal += miss.first == want.end() ? 0 : 1;
+    }
+    CHECK_MESSAGE(unequal == 0, unequal, " masked rows differ from their region alone");
+}
+
 }  // namespace
 
 TEST_CASE("maxima: maxima and top-2,048 at valid_len 0, 1 and tile edges to T") {
@@ -394,6 +590,107 @@ TEST_CASE("replay: one trace follows new valid_len, pins and candidates; the pro
     CHECK(device().get_program_cache().num_entries() == entries);
 }
 
+TEST_CASE("ranges: maxima and mask of 32 rows over 8 regions equal each region alone") {
+    for (const std::uint32_t W : {4'096U, 4'160U, 17'408U}) {
+        CAPTURE(W);
+        const RangeCase c = make_range_case(W, 32, 0, range_rows(W, 32, W), W + 1);
+        const RangeTensors d = upload(c);
+        check_range_maxima(c, ttiom::ops::candidate_block_maxima(d.scores, {d.table, W}, d.pin, 0));
+        ttiom::ops::mask_candidate_blocks(d.scores, {d.table, W}, d.candidates, 0);
+        check_range_mask(c, d.scores);
+    }
+}
+
+// B = 1 at row_offset 0, then B = 32 at row_offset 0 and 32 of a 64-row table: the call at 32 runs the program the
+// call at 0 built.
+TEST_CASE("ranges: row_offset selects the table, pin and candidates rows, on the cached program too") {
+    constexpr std::uint32_t W = 4'160;
+    const std::vector<RangeRow> rows = range_rows(W, 64, 64);
+    const auto run = [&](std::uint32_t B, std::uint32_t row_offset) {
+        CAPTURE(B);
+        CAPTURE(row_offset);
+        const RangeCase c = make_range_case(W, B, row_offset, rows, B + row_offset);
+        const RangeTensors d = upload(c);
+        check_range_maxima(c, ttiom::ops::candidate_block_maxima(d.scores, {d.table, W}, d.pin, row_offset));
+        ttiom::ops::mask_candidate_blocks(d.scores, {d.table, W}, d.candidates, row_offset);
+        check_range_mask(c, d.scores);
+    };
+    run(1, 0);
+    run(32, 0);
+    const std::size_t entries = device().get_program_cache().num_entries();
+    run(32, 32);
+    CHECK(device().get_program_cache().num_entries() == entries);
+}
+
+TEST_CASE("ranges: one trace follows new scores, table, pins and candidates; the program cache does not grow") {
+    constexpr std::uint32_t W = 4'160, B = 32;
+    RangeCase c = make_range_case(W, B, 0, range_rows(W, B, 1), 1);
+    RangeTensors d = upload(c);
+    ttnn::Tensor masked = bf16_tensor(c.bits, B, c.T);
+    ttnn::Tensor maxima = ttiom::ops::candidate_block_maxima(d.scores, {d.table, W}, d.pin, 0);
+    ttiom::ops::mask_candidate_blocks(masked, {d.table, W}, d.candidates, 0);
+    // The eager calls above and the references' valid_len calls below put their programs in the cache first.
+    check_range_maxima(c, maxima);
+    check_range_mask(c, masked);
+    const std::size_t entries = device().get_program_cache().num_entries();
+
+    ttnn::MeshDevice* mesh = &device();
+    const auto trace = ttnn::operations::trace::begin_trace_capture(mesh, ttnn::QueueId(0));
+    maxima = ttiom::ops::candidate_block_maxima(d.scores, {d.table, W}, d.pin, 0);
+    ttiom::ops::mask_candidate_blocks(masked, {d.table, W}, d.candidates, 0);
+    ttnn::operations::trace::end_trace_capture(mesh, trace, ttnn::QueueId(0));
+    for (const std::uint64_t seed : {2U, 3U, 4U}) {
+        CAPTURE(seed);
+        c = make_range_case(W, B, 0, range_rows(W, B, seed), seed);
+        ttnn::copy_to_device(host_bf16(c.bits, B, c.T), d.scores, ttnn::QueueId(0));
+        ttnn::copy_to_device(host_bf16(c.bits, B, c.T), masked, ttnn::QueueId(0));
+        write_u32(table_of(c), d.table);
+        write_u32(pins_of(c), d.pin);
+        write_u32(candidates_of(c), d.candidates);
+        ttnn::operations::trace::execute_trace(mesh, trace, ttnn::QueueId(0), true);
+        // The replay against the eager calls on copies, region blocks and whole rows.
+        const RangeTensors e = upload(c);
+        const Bits want_max = bits_of(ttiom::ops::candidate_block_maxima(e.scores, {e.table, W}, e.pin, 0));
+        const Bits got_max = bits_of(maxima);
+        std::uint32_t unequal = 0;
+        for (std::uint32_t r = 0; r < B; ++r) {
+            const std::size_t at = (static_cast<std::size_t>(r) * padded_blocks(c.T)) + (c.row(r).start / 8);
+            for (std::size_t j = at; j < at + (c.clipped(c.row(r)) / 8); ++j) {
+                unequal += got_max[j] != want_max[j] ? 1 : 0;
+            }
+        }
+        CHECK(unequal == 0);
+        ttiom::ops::mask_candidate_blocks(e.scores, {e.table, W}, e.candidates, 0);
+        CHECK(bits_of(masked) == bits_of(e.scores));
+        check_range_maxima(c, maxima);
+    }
+    ttnn::operations::trace::release_trace(mesh, trace);
+    CHECK(device().get_program_cache().num_entries() == entries);
+}
+
+TEST_CASE("ranges: a wrong table or region is rejected") {
+    constexpr std::uint32_t W = 4'096, B = 32;
+    const RangeCase c = make_range_case(W, B, 0, range_rows(W, 2 * B, 5), 5);  // 64 pins and candidates rows
+    const RangeTensors d = upload(c);
+    const Ids table = table_of(c);
+    const auto both = [&](const ttnn::Tensor& table, std::uint32_t region, std::uint32_t row_offset) {
+        CHECK_THROWS_AS(
+            (void)ttiom::ops::candidate_block_maxima(d.scores, {table, region}, d.pin, row_offset), std::exception);
+        CHECK_THROWS_AS(
+            ttiom::ops::mask_candidate_blocks(d.scores, {table, region}, d.candidates, row_offset), std::exception);
+    };
+    const ttnn::Tensor bf16_table =
+        ttnn::Tensor::from_vector(std::vector<bfloat16>(4 * B), spec(DataType::BFLOAT16, {2 * B, 2}), &device());
+    const ttnn::Tensor tile_table =
+        ttnn::Tensor::from_vector(table, spec(DataType::UINT32, {2 * B, 2}, Layout::TILE), &device());
+    both(bf16_table, W, 0);
+    both(tile_table, W, 0);
+    both(u32_tensor({table.begin(), table.begin() + (2 * B)}, {B, 2}), W, 1);  // rows 1 .. 33 of 32
+    both(d.table, 0, 0);
+    both(d.table, 48, 0);
+    both(d.table, c.T + 32, 0);
+}
+
 // Under TT_METAL_MOCK_CLUSTER_DESC_PATH (no device): both programs are built and their kernels JIT-compiled.
 // Excluded from dense_op_index_candidates_device; a kernel edit's compile check.
 TEST_CASE("mock: the kernels compile") {
@@ -403,4 +700,7 @@ TEST_CASE("mock: the kernels compile") {
     const ttnn::Tensor table = ttnn::create_device_tensor(spec(DataType::UINT32, {1, 1, 32, kTopBlocks}), &device());
     (void)ttiom::ops::candidate_block_maxima(scores, one, pin, 0);
     ttiom::ops::mask_candidate_blocks(scores, one, table, 0);
+    const ttnn::Tensor ranges = ttnn::create_device_tensor(spec(DataType::UINT32, {32, 2}), &device());
+    (void)ttiom::ops::candidate_block_maxima(scores, {ranges, 4'160}, pin, 0);
+    ttiom::ops::mask_candidate_blocks(scores, {ranges, 4'160}, table, 0);
 }

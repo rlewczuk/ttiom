@@ -33,4 +33,28 @@ void mask_candidate_blocks(
     const ttnn::Tensor& candidates,
     std::uint32_t row_offset);
 
+// The range forms, for rows of several Sessions over one scorer output: row r of the scores works on its own Session's
+// region, from row q = row_offset + r of `table`, [R, 2] u32 ROW_MAJOR in DRAM, (s_q, l_q) in columns, read on the
+// device. Its region is columns [s_q, s_q + region) clipped to T (`region` a positive multiple of 32 up to T; s_q a
+// multiple of 64), its prefix P_q = min(ceil32(l_q), the clipped width) columns from s_q, so length 0 reads nothing.
+// Pins and candidates are absolute block ids. Over its region a row's output is bitwise that of the valid_len form on
+// the region alone (scores of columns [s_q, s_q + region), valid_len l_q, pins and ids less s_q / 8). Calls that
+// differ only in row_offset or the table's values share one program; region is part of the program.
+struct RowRanges {
+    const ttnn::Tensor& table;
+    std::uint32_t region;
+};
+
+// Returns [1,1,B,nbp] bf16 as the valid_len form, of which only row r's region blocks s_q/8 .. s_q/8 + region/8 (as
+// clipped) are written: the maxima below P_q/8 blocks, -inf after, +inf at pin[q] inside the region. Its other blocks
+// are left as allocated, so the writes scale with the region, not with T.
+ttnn::Tensor candidate_block_maxima(
+    const ttnn::Tensor& scores, RowRanges ranges, const ttnn::Tensor& pin, std::uint32_t row_offset);
+
+// In place: columns [s_q, s_q + P_q) of row r become -inf unless their block t div 8 is among candidates[q] (ids
+// outside the region, kSentinel among them, keep nothing); kept values as the valid_len form leaves them. Every other
+// column is unchanged.
+void mask_candidate_blocks(
+    const ttnn::Tensor& scores, RowRanges ranges, const ttnn::Tensor& candidates, std::uint32_t row_offset);
+
 }  // namespace ttiom::ops

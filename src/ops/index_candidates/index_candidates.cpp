@@ -97,6 +97,44 @@ void check_scores(const Tensor& scores, const Tensor& valid_len, const char* op)
     TT_FATAL(scores.device() == valid_len.device(), "{}: the tensors are on two devices", op);
 }
 
+// The checks both range forms make of the scores, the table and region.
+void check_ranges(const Tensor& scores, const RowRanges& ranges, std::uint32_t row_offset, const char* op) {
+    check_interleaved_rm(scores, op, "scores", DataType::BFLOAT16);
+    check_interleaved_rm(ranges.table, op, "table", DataType::UINT32);
+    const auto& s = scores.logical_shape();
+    TT_FATAL(
+        s.rank() == 4 && s[0] == 1 && s[1] == 1 && s[2] >= 1 && s[3] >= 32 && s[3] % 32 == 0,
+        "{}: scores has shape {}, not [1, 1, B, T] with T a positive multiple of 32",
+        op,
+        s);
+    TT_FATAL(scores.memory_config().buffer_type() == BufferType::DRAM, "{}: scores is not in DRAM", op);
+    const auto& t = ranges.table.logical_shape();
+    TT_FATAL(
+        t.rank() == 2 && t[1] == 2 && row_offset <= t[0] && s[2] <= t[0] - row_offset &&
+            ranges.table.memory_config().buffer_type() == BufferType::DRAM,
+        "{}: table has shape {}, not [R, 2] in DRAM with rows {} .. {}",
+        op,
+        t,
+        row_offset,
+        row_offset + s[2]);
+    TT_FATAL(
+        ranges.region > 0 && ranges.region % 32 == 0 && ranges.region <= s[3],
+        "{}: region {} is not a positive multiple of 32 up to T = {}",
+        op,
+        ranges.region,
+        s[3]);
+    TT_FATAL(scores.device() == ranges.table.device(), "{}: the tensors are on two devices", op);
+}
+
+// A range form's units: B rows by the chunks of the region.
+std::uint32_t range_units(const Tensor& scores, std::uint32_t region) {
+    return rows_of(scores) * ((region + chunk - 1) / chunk);
+}
+std::uint32_t range_cores(const Tensor& scores, std::uint32_t region) {
+    const CoreCoord grid = scores.device()->compute_with_storage_grid_size();
+    return std::min<std::uint32_t>(range_units(scores, region), grid.x * grid.y);
+}
+
 struct BlockMaximaDeviceOperation {
     struct operation_attributes_t {
         std::uint32_t row_offset = 0;
@@ -218,6 +256,130 @@ struct BlockMaximaDeviceOperation {
     }
 };
 
+struct BlockMaximaRangesDeviceOperation {
+    struct operation_attributes_t {
+        std::uint32_t region = 0;
+        std::uint32_t row_offset = 0;
+    };
+    struct tensor_args_t {
+        const Tensor& scores;
+        const Tensor& table;
+        const Tensor& pin;
+    };
+    using spec_return_value_t = TensorSpec;
+    using tensor_return_value_t = Tensor;
+
+    // The pins as BlockMaximaDeviceOperation reads them.
+    static std::size_t pins_bytes(const tensor_args_t& args) {
+        const std::size_t a = args.pin.buffer()->alignment();
+        return round_up(round_up((std::size_t{rows_of(args.scores)} + a / 4) * 4, a), noc_alignment());
+    }
+    // A table row (align bytes), the pins, a chunk, its maxima with `align` for their offset; plus `align` for the
+    // CB's start.
+    static std::size_t scratch_bytes(const tensor_args_t& args) {
+        const std::size_t align = noc_alignment();
+        return align + align + pins_bytes(args) + (std::size_t{chunk} * 2) + round_up(chunk / block * 2, align) + align;
+    }
+
+    struct MultiCore {
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
+            const CoreCoord grid = out.device()->compute_with_storage_grid_size();
+            const std::uint32_t n = range_cores(args.scores, attrs.region);
+            const CoreRangeSet cores = num_cores_to_corerangeset(n, grid, false);
+            constexpr std::uint32_t cb = tt::CBIndex::c_0;
+            ProgramDescriptor desc;
+            desc.cbs.push_back(scratch_cb(cb, static_cast<std::uint32_t>(scratch_bytes(args)), cores));
+
+            Buffer* scores = args.scores.buffer();
+            Buffer* table = args.table.buffer();
+            Buffer* pin = args.pin.buffer();
+            KernelDescriptor k;
+            k.kernel_source = index_candidates_kernels::block_maxima_ranges;
+            k.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            k.core_ranges = cores;
+            k.compile_time_args = {
+                cb,
+                noc_alignment(),
+                pin->alignment(),
+                static_cast<std::uint32_t>(pins_bytes(args)),
+                rows_of(args.scores),
+                width_of(args.scores),
+                attrs.region,
+                chunk,
+                n,
+                range_units(args.scores, attrs.region)};
+            TensorAccessorArgs(*table).append_to(k.compile_time_args);
+            TensorAccessorArgs(*pin).append_to(k.compile_time_args);
+            TensorAccessorArgs(*scores).append_to(k.compile_time_args);
+            TensorAccessorArgs(*out.buffer()).append_to(k.compile_time_args);
+            k.config = ReaderConfigDescriptor{};
+            for (std::uint32_t i = 0; i < n; ++i) {
+                k.emplace_runtime_args(core_at(i, grid), {scores, table, pin, out.buffer(), i, attrs.row_offset});
+            }
+            desc.kernels.push_back(std::move(k));
+            return desc;
+        }
+
+        // On a cache hit: the addresses and row_offset of every core (as BlockMaximaDeviceOperation).
+        static void override_runtime_arguments(
+            Program& program,
+            const operation_attributes_t& attrs,
+            const tensor_args_t& args,
+            tensor_return_value_t& out,
+            const std::optional<ttnn::MeshCoordinate>&) {
+            const CoreCoord grid = args.scores.device()->compute_with_storage_grid_size();
+            for (std::uint32_t i = 0, n = range_cores(args.scores, attrs.region); i < n; ++i) {
+                auto& a = GetRuntimeArgs(program, 0, core_at(i, grid));
+                a[0] = args.scores.buffer()->address();
+                a[1] = args.table.buffer()->address();
+                a[2] = args.pin.buffer()->address();
+                a[3] = out.buffer()->address();
+                a[5] = attrs.row_offset;
+            }
+        }
+    };
+    using program_factory_t = std::variant<MultiCore>;
+
+    // region is fixed per configuration (stride_1), so it is hashed; row_offset is not.
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t& attrs, const tensor_args_t& args) {
+        return ttsl::hash::hash_objects_with_default_seed(
+            attrs.region, args.scores.tensor_spec(), args.table.tensor_spec(), args.pin.tensor_spec());
+    }
+
+    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&) {
+        return MultiCore{};
+    }
+
+    // Runs on every call (no validate_on_program_cache_hit), so row_offset is checked each time.
+    static void validate_on_program_cache_miss(const operation_attributes_t& attrs, const tensor_args_t& args) {
+        constexpr const char* op = "candidate_block_maxima";
+        check_ranges(args.scores, {args.table, attrs.region}, attrs.row_offset, op);
+        check_interleaved_rm(args.pin, op, "pin", DataType::UINT32);
+        const std::uint32_t B = rows_of(args.scores);
+        TT_FATAL(
+            args.pin.logical_shape().rank() == 1 && attrs.row_offset <= args.pin.logical_shape()[0] &&
+                B <= args.pin.logical_shape()[0] - attrs.row_offset,
+            "{}: pin has shape {}, which has no rows {} .. {}",
+            op,
+            args.pin.logical_shape(),
+            attrs.row_offset,
+            attrs.row_offset + B);
+        TT_FATAL(args.scores.device() == args.pin.device(), "{}: the tensors are on two devices", op);
+    }
+
+    // v1's output.
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t& args) {
+        return TensorSpec(
+            ttnn::Shape({1, 1, rows_of(args.scores), padded_blocks(width_of(args.scores))}),
+            TensorLayout(DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+    }
+
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t& attrs, const tensor_args_t& args) {
+        return ttnn::create_device_tensor(compute_output_specs(attrs, args), args.scores.device());
+    }
+};
+
 struct MaskBlocksDeviceOperation {
     struct operation_attributes_t {
         std::uint32_t row_offset = 0;
@@ -327,7 +489,125 @@ struct MaskBlocksDeviceOperation {
     }
 };
 
+struct MaskBlocksRangesDeviceOperation {
+    struct operation_attributes_t {
+        std::uint32_t region = 0;
+        std::uint32_t row_offset = 0;
+    };
+    struct tensor_args_t {
+        const Tensor& scores;  // written in place
+        const Tensor& table;
+        const Tensor& candidates;
+    };
+    using spec_return_value_t = TensorSpec;
+    using tensor_return_value_t = Tensor;
+
+    // A table row (align bytes), a row of candidates, a chunk; plus `align` for the CB's start.
+    static std::size_t scratch_bytes() {
+        const std::size_t align = noc_alignment();
+        return align + align + (std::size_t{num_ids} * 4) + (std::size_t{chunk} * 2);
+    }
+
+    struct MultiCore {
+        static ProgramDescriptor create_descriptor(
+            const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
+            const CoreCoord grid = out.device()->compute_with_storage_grid_size();
+            const std::uint32_t n = range_cores(args.scores, attrs.region);
+            const CoreRangeSet cores = num_cores_to_corerangeset(n, grid, false);
+            constexpr std::uint32_t cb = tt::CBIndex::c_0;
+            ProgramDescriptor desc;
+            desc.cbs.push_back(scratch_cb(cb, static_cast<std::uint32_t>(scratch_bytes()), cores));
+
+            Buffer* scores = out.buffer();
+            Buffer* table = args.table.buffer();
+            Buffer* ids = args.candidates.buffer();
+            KernelDescriptor k;
+            k.kernel_source = index_candidates_kernels::mask_blocks_ranges;
+            k.source_type = KernelDescriptor::SourceType::SOURCE_CODE;
+            k.core_ranges = cores;
+            k.compile_time_args = {
+                cb,
+                noc_alignment(),
+                rows_of(args.scores),
+                width_of(args.scores),
+                attrs.region,
+                chunk,
+                n,
+                range_units(args.scores, attrs.region)};
+            TensorAccessorArgs(*table).append_to(k.compile_time_args);
+            TensorAccessorArgs(*ids).append_to(k.compile_time_args);
+            TensorAccessorArgs(*scores).append_to(k.compile_time_args);
+            k.config = ReaderConfigDescriptor{};
+            for (std::uint32_t i = 0; i < n; ++i) {
+                k.emplace_runtime_args(core_at(i, grid), {scores, table, ids, i, attrs.row_offset});
+            }
+            desc.kernels.push_back(std::move(k));
+            return desc;
+        }
+
+        // On a cache hit: the addresses and row_offset of every core (as BlockMaximaDeviceOperation).
+        static void override_runtime_arguments(
+            Program& program,
+            const operation_attributes_t& attrs,
+            const tensor_args_t& args,
+            tensor_return_value_t& out,
+            const std::optional<ttnn::MeshCoordinate>&) {
+            const CoreCoord grid = args.scores.device()->compute_with_storage_grid_size();
+            for (std::uint32_t i = 0, n = range_cores(args.scores, attrs.region); i < n; ++i) {
+                auto& a = GetRuntimeArgs(program, 0, core_at(i, grid));
+                a[0] = out.buffer()->address();
+                a[1] = args.table.buffer()->address();
+                a[2] = args.candidates.buffer()->address();
+                a[4] = attrs.row_offset;
+            }
+        }
+    };
+    using program_factory_t = std::variant<MultiCore>;
+
+    static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t& attrs, const tensor_args_t& args) {
+        return ttsl::hash::hash_objects_with_default_seed(
+            attrs.region, args.scores.tensor_spec(), args.table.tensor_spec(), args.candidates.tensor_spec());
+    }
+
+    static program_factory_t select_program_factory(const operation_attributes_t&, const tensor_args_t&) {
+        return MultiCore{};
+    }
+
+    static void validate_on_program_cache_miss(const operation_attributes_t& attrs, const tensor_args_t& args) {
+        constexpr const char* op = "mask_candidate_blocks";
+        check_ranges(args.scores, {args.table, attrs.region}, attrs.row_offset, op);
+        check_interleaved_rm(args.candidates, op, "candidates", DataType::UINT32);
+        const auto& c = args.candidates.logical_shape();
+        const std::uint32_t B = rows_of(args.scores);
+        TT_FATAL(
+            c.rank() == 4 && c[0] == 1 && c[1] == 1 && c[3] == num_ids && attrs.row_offset <= c[2] &&
+                B <= c[2] - attrs.row_offset,
+            "{}: candidates has shape {}, not [1, 1, R, {}] with rows {} .. {}",
+            op,
+            c,
+            num_ids,
+            attrs.row_offset,
+            attrs.row_offset + B);
+        TT_FATAL(args.scores.device() == args.candidates.device(), "{}: the tensors are on two devices", op);
+    }
+
+    static spec_return_value_t compute_output_specs(const operation_attributes_t&, const tensor_args_t& args) {
+        return args.scores.tensor_spec();
+    }
+
+    static tensor_return_value_t create_output_tensors(const operation_attributes_t&, const tensor_args_t& args) {
+        return args.scores;
+    }
+};
+
 }  // namespace
+
+ttnn::Tensor candidate_block_maxima(
+    const ttnn::Tensor& scores, RowRanges ranges, const ttnn::Tensor& pin, std::uint32_t row_offset) {
+    return ttnn::device_operation::launch<BlockMaximaRangesDeviceOperation>(
+        BlockMaximaRangesDeviceOperation::operation_attributes_t{ranges.region, row_offset},
+        BlockMaximaRangesDeviceOperation::tensor_args_t{scores, ranges.table, pin});
+}
 
 ttnn::Tensor candidate_block_maxima(
     const ttnn::Tensor& scores, const ttnn::Tensor& valid_len, const ttnn::Tensor& pin, std::uint32_t row_offset) {
@@ -344,6 +624,13 @@ void mask_candidate_blocks(
     ttnn::device_operation::launch<MaskBlocksDeviceOperation>(
         MaskBlocksDeviceOperation::operation_attributes_t{row_offset},
         MaskBlocksDeviceOperation::tensor_args_t{scores, valid_len, candidates});
+}
+
+void mask_candidate_blocks(
+    const ttnn::Tensor& scores, RowRanges ranges, const ttnn::Tensor& candidates, std::uint32_t row_offset) {
+    ttnn::device_operation::launch<MaskBlocksRangesDeviceOperation>(
+        MaskBlocksRangesDeviceOperation::operation_attributes_t{ranges.region, row_offset},
+        MaskBlocksRangesDeviceOperation::tensor_args_t{scores, ranges.table, candidates});
 }
 
 }  // namespace ttiom::ops

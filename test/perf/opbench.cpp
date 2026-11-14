@@ -77,6 +77,7 @@
 #include "ttiom/dense/device.hpp"
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/hc_pre.hpp"
+#include "ttiom/ops/index_candidates.hpp"
 #include "ttiom/ops/rounding.hpp"
 #include "ttiom/ops/sinkhorn.hpp"
 #include "ttnn_compat/gather.hpp"
@@ -1330,6 +1331,63 @@ void add_index_list(Table& t) {
     }
 }
 
+// ---- index_candidates: ttiom::ops::candidate_block_maxima and mask_candidate_blocks, R = 32, on random finite scores.
+// v1-L<L>: one valid_len L at T = 131,104 (layer 20's key capacity), pins at each row's last valid block, candidates
+// random blocks below L / 8. ranges-L<L>: the range forms at T = 32 L + 32, row i at start i L with length L, W = L
+// (32 Sessions' regions), pins and candidates likewise in the row's region. The mask runs in place, so later calls
+// mask masked values (the same reads and writes).
+
+void add_index_candidates(Table& t) {
+    constexpr std::uint32_t kFull = 131'104, kIds = 2048;
+    const auto bench = [](std::uint32_t L, bool mask, bool ranges) {
+        return [=](ttnn::MeshDevice& d) {
+            // The shape as given (pin is rank 1, the table rank 2).
+            const auto u32 = [&](const std::vector<std::uint32_t>& v, const std::vector<std::uint32_t>& dims) {
+                const tt::tt_metal::TensorSpec spec(
+                    ttnn::Shape(ttsl::SmallVector<std::uint32_t>(dims.begin(), dims.end())),
+                    tt::tt_metal::TensorLayout(
+                        DataType::UINT32, tt::tt_metal::PageConfig(Layout::ROW_MAJOR), MemoryConfig{}));
+                return Tensor::from_vector(v, spec, &d);
+            };
+            const std::uint32_t T = ranges ? (32 * L) + 32 : kFull;
+            const Tensor scores = rnd(d, {R, T}, DataType::BFLOAT16, 1.0f, Layout::ROW_MAJOR);
+            // Row i's first block: 0 for v1, i L / 8 in its region for the range forms.
+            const auto base = [&](std::uint32_t i) { return ranges ? i * L / 8 : 0; };
+            std::vector<std::uint32_t> pins(R), table;
+            for (std::uint32_t i = 0; i < R; ++i) {
+                pins[i] = base(i) + ((L - 1) / 8);
+                table.insert(table.end(), {ranges ? i * L : 0, L});
+            }
+            const Tensor pin = u32(pins, {R});
+            const Tensor valid_len = u32({L}, {1, 1});
+            const Tensor range_table = u32(table, {R, 2});
+            std::mt19937 rng(L);
+            std::vector<std::uint32_t> ids(std::size_t{R} * kIds);
+            for (std::size_t k = 0; k < ids.size(); ++k) {
+                ids[k] = base(static_cast<std::uint32_t>(k / kIds)) + static_cast<std::uint32_t>(rng() % (L / 8));
+            }
+            const Tensor candidates = u32(ids, {1, 1, R, kIds});
+            if (ranges && mask) {
+                return Case{.run = [=] { ttiom::ops::mask_candidate_blocks(scores, {range_table, L}, candidates, 0); }};
+            }
+            if (ranges) {
+                return Case{.run = [=] { (void)ttiom::ops::candidate_block_maxima(scores, {range_table, L}, pin, 0); }};
+            }
+            if (mask) {
+                return Case{.run = [=] { ttiom::ops::mask_candidate_blocks(scores, valid_len, candidates, 0); }};
+            }
+            return Case{.run = [=] { (void)ttiom::ops::candidate_block_maxima(scores, valid_len, pin, 0); }};
+        };
+    };
+    for (const std::uint32_t L : {4096U, 16384U}) {
+        const std::string l = "-L" + std::to_string(L);
+        t.push_back({"index_candidates/maxima-v1" + l, 20, 0, bench(L, false, false)});
+        t.push_back({"index_candidates/mask-v1" + l, 20, 0, bench(L, true, false)});
+        t.push_back({"index_candidates/maxima-ranges" + l, 20, 0, bench(L, false, true)});
+        t.push_back({"index_candidates/mask-ranges" + l, 20, 0, bench(L, true, true)});
+    }
+}
+
 // ---- sinkhorn: ttiom::ops::split_sinkhorn, mixes and outputs interleaved in L1 at R = 32 (as the decode step
 // buffers), DRAM at 2,048. op-*: the default cores a tile; s<S>-r32: S cores a tile, differing: vs S = 1.
 
@@ -1377,6 +1435,7 @@ Table benches() {
     add_hc_pre(t);
     add_block_norm(t);
     add_index_list(t);
+    add_index_candidates(t);
     add_sinkhorn(t);
     add_head_tail(t);
     add_rounding(t);

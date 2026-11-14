@@ -313,7 +313,7 @@ The fix branch is never squashed, rebased or cherry-picked into `ttiom/main`, an
 
 The commit of the installed `tt-metalium` package that the tests last passed against: the short sha in `dpkg-query -W -f='${Version}' tt-metalium`, expanded with `git -C $TT_METAL_SRC rev-parse`.
 
-Last passing ttiom/main commit: 21dfb03a742befe6e2cf1aa375f6d3f3090c3ff8 (2026-11-12, labels: host, device, model, 113 tests)
+Last passing ttiom/main commit: cf8eb37690c44213a478b9dc2f46a485836f6a08 (2026-11-14, `scripts/fullcheck full`, labels: host, device, model, long, 137 tests)
 
 ## License
 

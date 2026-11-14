@@ -3,6 +3,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <iterator>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -97,12 +98,14 @@ TEST_SUITE("ffn") {
         }
     }
 
-    TEST_CASE("every row of an expert with 8 or more rows takes the tiled path, a short last window too") {
+    TEST_CASE("on the tiled path every row of an expert takes it, a short last window too") {
         // A row's result depends only on its expert's path (test_kernels), so rows 255-262
         // of a 263-row expert (the last 7 in a second window) equal the same rows run as an
         // 8-row expert, bit for bit. A vec_dot slip shows only where it flips a Q8_K
-        // rounding of h, hence several seeds.
+        // rounding of h, hence several seeds. The tiled path is forced: no expert reaches
+        // tiled_min_rows (kernels.hpp).
         ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 512);
+        const th::ScopedPath tiled(hd::Path::tiled);
         constexpr int rows = 263;
         constexpr std::size_t first = rows - 8;
         int differing = 0;
@@ -129,21 +132,24 @@ TEST_SUITE("ffn") {
         CHECK(differing == 0);
     }
 
-    TEST_CASE("the own vec_dot kernels give the ggml vec_dots' bits: decode and 1-7 rows per expert, every pairing") {
-        // 7 rows; expert 10 + 3e (e = 0..6) has rows 0..e, so every row count 1-7 runs.
+    TEST_CASE("the own vec_dot kernels give the ggml vec_dots' bits: decode and 1-64 rows per expert, every pairing") {
+        // 64 rows; the i-th expert (10 + 3i) has rows 0..n_i - 1, n_i one of 1-9, 15-17,
+        // 33 and 64: one row group to several, with a short last one.
+        constexpr int row_counts[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 33, 64};
+        static_assert(row_counts[std::size(row_counts) - 1] < hd::tiled_min_rows);
         th::Batch small;
-        small.n_rows = 7;
+        small.n_rows = 64;
         th::Rng rng(500);
         small.x.resize(static_cast<std::size_t>(small.n_rows) * row_values);
         for (auto& v : small.x) {
             v = static_cast<float>(x_scale * rng.normal());
         }
-        for (int e = 0; e < 7; ++e) {
-            for (int r = 0; r <= e; ++r) {
-                small.picks.push_back({r, 10 + 3 * e, static_cast<float>(rng.uniform(0.1, 0.6))});
+        for (std::size_t i = 0; i < std::size(row_counts); ++i) {
+            for (int r = 0; r < row_counts[i]; ++r) {
+                small.picks.push_back({r, 10 + 3 * static_cast<int>(i), static_cast<float>(rng.uniform(0.1, 0.6))});
             }
         }
-        ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 16);
+        ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 64);
         int differing = 0;
         for (int layer = 0; layer < 4; ++layer) {
             for (const auto& b : {th::decode_batch(510 + static_cast<std::uint64_t>(layer), x_scale), small}) {
@@ -157,6 +163,51 @@ TEST_SUITE("ffn") {
             }
         }
         CHECK(differing == 0);
+    }
+
+    TEST_CASE("experts of 16 and 260 rows take the vec_dots: the ggml vec_dots' bits, over two windows too") {
+        ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 512);
+        int differing = 0;
+        for (int layer = 0; layer < 4; ++layer) {
+            for (const int rows : {16, 260}) {
+                const auto b = th::one_expert_batch(530 + static_cast<std::uint64_t>(layer), x_scale, rows, 12);
+                const auto own = run_ffn(ffn, layer, b);
+                std::vector<float> ggml;
+                {
+                    const th::ScopedGgmlVecDots forced;
+                    ggml = run_ffn(ffn, layer, b);
+                }
+                differing += th::same_bits(own, ggml) ? 0 : 1;
+            }
+        }
+        CHECK(differing == 0);
+    }
+
+    TEST_CASE("the forced path holds for every expert: 16 rows on the vec_dots give the ggml vec_dots' bits") {
+        // The tiled path gives other bits, so the forced vec_dot run is not the tiled one.
+        ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 16);
+        int differing = 0;
+        int tiled_differing = 0;
+        for (int layer = 0; layer < 4; ++layer) {
+            const auto b = th::one_expert_batch(520 + static_cast<std::uint64_t>(layer), x_scale, 16, 11);
+            std::vector<float> own;
+            std::vector<float> ggml;
+            std::vector<float> tiled;
+            {
+                const th::ScopedPath vec_dot(hd::Path::vec_dot);
+                own = run_ffn(ffn, layer, b);
+                const th::ScopedGgmlVecDots forced;
+                ggml = run_ffn(ffn, layer, b);
+            }
+            {
+                const th::ScopedPath tiled_path(hd::Path::tiled);
+                tiled = run_ffn(ffn, layer, b);
+            }
+            differing += th::same_bits(own, ggml) ? 0 : 1;
+            tiled_differing += th::same_bits(own, tiled) ? 0 : 1;
+        }
+        CHECK(differing == 0);
+        CHECK(tiled_differing == 4);
     }
 
     TEST_CASE("run() allocates no heap memory") {

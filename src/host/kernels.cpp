@@ -20,6 +20,7 @@ static_assert(type_iq2_s == TILED_TYPE_IQ2_S && type_iq3_xxs == TILED_TYPE_IQ3_X
 namespace {
 
 bool ggml_vec_dots_forced = false;
+Path forced_path = Path::by_rows;
 
 [[noreturn]] void unknown_type(int type) {
     std::fprintf(stderr, "ttiom::host::detail::matmul_rows: unsupported ggml type %d\n", type);
@@ -57,6 +58,16 @@ void matmul_vec_dot(const MatmulRows& m, VecDot dot) {
 std::size_t matmul_workspace_bytes() { return tiled_ws_size(); }
 
 void force_ggml_vec_dots(bool on) { ggml_vec_dots_forced = on; }
+
+void force_path(Path p) { forced_path = p; }
+
+bool path_tiled(int expert_rows) {
+    switch (forced_path) {
+        case Path::vec_dot: return false;
+        case Path::tiled: return true;
+        default: return tiled_for(expert_rows);
+    }
+}
 
 void matmul_rows(const MatmulRows& m) {
     if (m.n_rows <= 0 || m.c1 <= m.c0) {

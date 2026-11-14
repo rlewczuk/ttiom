@@ -4,7 +4,7 @@
 
 // ttiom's AVX-512 IQ × Q8_K rows: the vec_dot path of matmul_rows (experts with fewer
 // than tiled_min_rows rows). Each 64-value chunk of a weight row is decoded once for
-// up to 7 activation rows, and every output float equals ggml_vec_dot_<type>_q8_K's
+// up to 8 activation rows, and every output float equals ggml_vec_dot_<type>_q8_K's
 // (src/host/ggml/iq_vec_dot.c) bit for bit. iq_avx512.cpp is compiled with AVX-512
 // and AVX512_VPOPCNTDQ: call it only after require_cpu_features().
 

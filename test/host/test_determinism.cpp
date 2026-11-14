@@ -35,9 +35,11 @@ std::vector<Named> batches() {
     return {{"decode", th::decode_batch(500, 0.4)}, {"512 rows", th::prefill_batch(501, 0.4)}};
 }
 
-// Keeps the picks of every 3rd expert (715 of prefill_batch's 2080): it still has vec_dots
-// experts (1, 4, 7 rows), tiled ones at 10 to 64 rows (every row tail mod 16), rows with
-// no pick and rows with 2 to 4, and more tasks than workers at every pool size.
+// Keeps the picks of every 3rd expert (715 of prefill_batch's 2080): it still has experts
+// of 1, 4, 7 and 10 to 64 rows (every row tail mod 16, every row group tail mod 8), rows with
+// no pick and rows with 2 to 4, and more tasks than workers at every pool size. All take the
+// vec_dots: the tiled path is reached only when forced (kernels.hpp tiled_min_rows), and its
+// rows are computed whole like theirs (test_kernels' window case).
 th::Batch every_third_expert(th::Batch b) {
     std::erase_if(b.picks, [](const ColdPick& p) { return p.expert % 3 != 0; });
     return b;

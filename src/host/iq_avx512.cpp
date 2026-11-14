@@ -8,7 +8,7 @@
 // (no IQ3_S); the choice of gather or scalar grid lookups and the prefetch distance
 // are constants (no STRATA_IQ_* environment switches); the per-row loops are unrolled;
 // no non-exact rows (row_dot, dot_rows_wide); the entry point is matmul_rows'
-// MatmulRows, with up to 7 rows a pass, columns outer, and accumulate as out + s.
+// MatmulRows, with up to 8 rows a pass, columns outer, and accumulate as out + s.
 //
 // Compiled with AVX-512 and AVX512_VPOPCNTDQ (src/host/CMakeLists.txt); call it only
 // after require_cpu_features(). No std:: templates here (kernels.cpp says why).
@@ -39,7 +39,7 @@ namespace ttiom::host::detail {
 
 namespace {
 
-constexpr int max_group_rows = 7;             // activation rows per pass over the weights
+constexpr int max_group_rows = 8;             // activation rows per pass over the weights
 constexpr std::size_t prefetch_ahead = 2048;  // bytes; 0 = off
 
 inline float h2f(std::uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h))); }
@@ -292,7 +292,8 @@ void rows_of_type(const MatmulRows& m) {
             case 4: rows_group<Type, 4>(m, r0); break;
             case 5: rows_group<Type, 5>(m, r0); break;
             case 6: rows_group<Type, 6>(m, r0); break;
-            default: rows_group<Type, 7>(m, r0); break;
+            case 7: rows_group<Type, 7>(m, r0); break;
+            default: rows_group<Type, 8>(m, r0); break;
         }
     }
 }

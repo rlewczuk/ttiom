@@ -8,14 +8,17 @@
 // ctest; run it under `scripts/device-run --device --ram` (timing-sensitive). How to
 // run and read it: docs/PERF.md § Host kernels.
 //
-//   hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--kernels ggml|own|both] [--stream]
+//   hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--kernels ggml|own|both]
+//                 [--path auto|vec_dot|tiled|both] [--stream]
 //   hostexp_bench --idle-us N [--spin-us N] [--cpus LIST | --unpinned N]... [--seconds S]
 //
 // Without --cpus or --unpinned: the core sets 0-15 (16 threads) and 2-15 (ARCH § 2's default). --cpus: one
 // pinned worker per CPU; --unpinned N: N workers that the OS places over the process's affinity at start. Each
 // pool's placement column names the L3 groups (CCDs, from sysfs, printed first) its CPUs are on.
-// --kernels: the vec_dot path's kernels (experts with < 8 rows): ggml's AVX2 vec_dots,
-// ttiom's AVX-512 rows, or both in turn per case (default). --stream: each worker reads
+// --kernels: the vec_dot path's kernels (experts with < tiled_min_rows rows): ggml's AVX2
+// vec_dots, ttiom's AVX-512 rows, or both in turn per case (default). --path: every expert's
+// path: by its rows (auto, as the engine), forced to the vec_dots or the tiled kernel, or
+// both in turn for the cases from R=7 on (default; auto below). --stream: each worker reads
 // its share of a 2 GiB buffer with 512-bit loads, best of 5, printed as GB/s.
 // TTIOM_ISTA_DIR names the shards.
 
@@ -44,6 +47,7 @@ using ttiom::host::ColdExpertFfn;
 using ttiom::host::ColdPick;
 using ttiom::host::ThreadPool;
 using ttiom::host::ThreadPoolOptions;
+using ttiom::host::detail::Path;
 
 namespace {
 
@@ -55,10 +59,11 @@ struct Case {
     int n_rows;
     std::vector<ColdPick> picks;
     int experts;
+    int expert_rows;  // rows per expert
 };
 
 Case decode_case() {
-    Case c{"decode", 1, {}, 6};
+    Case c{"decode", 1, {}, 6, 1};
     for (int i = 0; i < 6; ++i) {
         c.picks.push_back({0, 17 + 61 * i, 0.25F});
     }
@@ -69,7 +74,7 @@ Case decode_case() {
 // expert-minor so each row's (at most) 6 picks are distinct experts.
 Case batch_case(int rows_per_expert) {
     const int n_picks = 64 * rows_per_expert;
-    Case c{"R=" + std::to_string(rows_per_expert), (n_picks + 5) / 6, {}, 64};
+    Case c{"R=" + std::to_string(rows_per_expert), (n_picks + 5) / 6, {}, 64, rows_per_expert};
     for (int p = 0; p < n_picks; ++p) {
         c.picks.push_back({p / 6, 6 * (p % 64), 0.25F});
     }
@@ -279,6 +284,7 @@ int main(int argc, char** argv) {
     std::vector<std::pair<bool, std::string>> pool_args;  // (unpinned, LIST or N) in command-line order
     double seconds = 2.0;
     std::string kernels = "both";
+    std::string path = "both";
     bool stream = false;
     int idle_us = 0;   // the wake mode: the decode case only, the caller idle N µs between runs (A_L's ≈ 5,000)
     int spin_us = -1;  // the pool's spin_us (default: ThreadPoolOptions')
@@ -291,6 +297,8 @@ int main(int argc, char** argv) {
             seconds = std::atof(argv[++i]);
         } else if (std::strcmp(argv[i], "--kernels") == 0 && i + 1 < argc) {
             kernels = argv[++i];
+        } else if (std::strcmp(argv[i], "--path") == 0 && i + 1 < argc) {
+            path = argv[++i];
         } else if (std::strcmp(argv[i], "--stream") == 0) {
             stream = true;
         } else if (std::strcmp(argv[i], "--idle-us") == 0 && i + 1 < argc) {
@@ -302,10 +310,12 @@ int main(int argc, char** argv) {
             break;
         }
     }
-    if (kernels != "ggml" && kernels != "own" && kernels != "both") {
+    if ((kernels != "ggml" && kernels != "own" && kernels != "both") ||
+        (path != "auto" && path != "vec_dot" && path != "tiled" && path != "both")) {
         std::fprintf(
             stderr,
-            "usage: hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--kernels ggml|own|both] [--stream]\n"
+            "usage: hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--kernels ggml|own|both]\n"
+            "                     [--path auto|vec_dot|tiled|both] [--stream]\n"
             "       hostexp_bench --idle-us N [--spin-us N] [--cpus LIST | --unpinned N]... [--seconds S]\n");
         return 64;
     }
@@ -316,6 +326,28 @@ int main(int argc, char** argv) {
     if (kernels != "ggml") {
         forced_ggml.push_back(false);
     }
+    // A case's runs: (tiled, forced ggml) per path and, on the vec_dot path, kernel set.
+    const auto variants = [&](const Case& c) {
+        std::vector<bool> tiled;
+        if (path == "vec_dot" || path == "tiled") {
+            tiled.push_back(path == "tiled");
+        } else if (path == "both" && c.expert_rows >= 7) {
+            tiled = {false, true};
+        } else {
+            tiled.push_back(ttiom::host::detail::tiled_for(c.expert_rows));
+        }
+        std::vector<std::pair<bool, bool>> out;
+        for (const bool t : tiled) {
+            if (t) {
+                out.emplace_back(true, false);
+            } else {
+                for (const bool ggml : forced_ggml) {
+                    out.emplace_back(false, ggml);
+                }
+            }
+        }
+        return out;
+    };
     if (pool_args.empty()) {
         pool_args = {{false, "0-15"}, {false, "2-15"}};
     }
@@ -357,7 +389,7 @@ int main(int argc, char** argv) {
     const ttiom::IstaGguf gguf(dir, ttiom::MapMode::map);
 
     std::vector<Case> cases{decode_case()};
-    for (const int r : {1, 2, 3, 4, 5, 6, 7, 8, 16, 64, 256}) {
+    for (const int r : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32, 48, 64, 128, 256}) {
         cases.push_back(batch_case(r));
     }
     int max_rows = 1;
@@ -379,16 +411,18 @@ int main(int argc, char** argv) {
     if (idle_us > 0) {
         return wake_mode(gguf, pools, idle_us, spin_us, seconds, x, y);
     }
-    std::printf("| core set | threads | placement | kernels | case | rows | ms per run() | rows/s | GB/s |\n");
-    std::printf("|---|---|---|---|---|---|---|---|---|\n");
+    std::printf("| core set | threads | placement | path | kernels | case | rows | ms per run() | rows/s | GB/s |\n");
+    std::printf("|---|---|---|---|---|---|---|---|---|---|\n");
     std::vector<std::string> ceilings;
     for (const Pool& p : pools) {
         const std::string& set = p.set;
         ThreadPool pool(p.options);
         ColdExpertFfn ffn(gguf, pool, max_rows);
         for (const auto& c : cases) {
-            for (const bool ggml : forced_ggml) {
-                ttiom::host::detail::force_ggml_vec_dots(ggml);  // between runs: no matmul_rows runs
+            for (const auto& [p_tiled, ggml] : variants(c)) {
+                // between runs: no matmul_rows runs
+                ttiom::host::detail::force_path(p_tiled ? Path::tiled : Path::vec_dot);
+                ttiom::host::detail::force_ggml_vec_dots(ggml);
                 // warm-up: fault the slices in, one pass per layer
                 for (const int l : layers) {
                     ffn.run(l, x, c.n_rows, c.picks, y);
@@ -406,11 +440,14 @@ int main(int argc, char** argv) {
                     elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 } while (elapsed < seconds);
                 std::printf(
-                    "| %s | %d | %s | %s | %s | %d | %.3f | %.0f | %.1f |\n",
+                    "| %s | %d | %s | %s | %s | %s | %d | %.3f | %.0f | %.1f |\n",
                     set.c_str(),
                     pool.size(),
                     p.placement.c_str(),
-                    ggml ? "ggml" : "own",
+                    p_tiled ? "tiled" : "vec_dot",
+                    p_tiled ? "-"
+                    : ggml  ? "ggml"
+                            : "own",
                     c.name.c_str(),
                     c.n_rows,
                     1e3 * elapsed / runs,
@@ -420,6 +457,7 @@ int main(int argc, char** argv) {
             }
         }
         ttiom::host::detail::force_ggml_vec_dots(false);
+        ttiom::host::detail::force_path(Path::by_rows);
         if (stream) {
             char line[128];
             std::snprintf(

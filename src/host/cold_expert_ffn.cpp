@@ -363,7 +363,7 @@ struct ColdExpertFfn::Impl {
         const std::size_t up_row = up.slice_size / inter;
         const float limit = m.limit;
         float* h = w.h.as<float>();
-        const bool tiled = detail::tiled_for(es[e + 1] - es[e]);  // once per expert, for every window
+        const bool tiled = detail::path_tiled(es[e + 1] - es[e]);  // once per expert, for every window
         for (int s0 = es[e]; s0 < es[e + 1]; s0 += window) {
             const int n = std::min(window, es[e + 1] - s0);
             detail::matmul_rows(
@@ -444,7 +444,7 @@ struct ColdExpertFfn::Impl {
                  hp + es[e],
                  y_rows,
                  true,
-                 detail::tiled_for(n),
+                 detail::path_tiled(n),
                  w.workspace.as<void>()});
         }
     }

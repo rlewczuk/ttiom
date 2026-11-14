@@ -55,4 +55,14 @@ public:
     ScopedGgmlVecDots& operator=(const ScopedGgmlVecDots&) = delete;
 };
 
+// Every expert takes the given path while this object lives (tests of each path whatever
+// tiled_min_rows is). Not thread-safe; no matmul_rows may run meanwhile.
+class ScopedPath {
+public:
+    explicit ScopedPath(ttiom::host::detail::Path p) { ttiom::host::detail::force_path(p); }
+    ~ScopedPath() { ttiom::host::detail::force_path(ttiom::host::detail::Path::by_rows); }
+    ScopedPath(const ScopedPath&) = delete;
+    ScopedPath& operator=(const ScopedPath&) = delete;
+};
+
 }  // namespace ttiom::test::host

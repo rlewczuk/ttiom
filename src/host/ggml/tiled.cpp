@@ -15,8 +15,8 @@
 // - the entry is tiled_mmid_window (tiled.h), with the type dispatch of
 //   ggml_tiled_matmul_type_dispatch (L1164-1200) cut to the four IQ types.
 // Removed: the other types' unpackers, the MUL_MAT driver, the GGML_CPU_TILED_MM*
-// environment switches, the support and batch checks (ttiom calls this path for
-// experts of 8 or more rows, every window of them), and the ggml tensor glue. See THIRD_PARTY_NOTICES.md.
+// environment switches, the support and batch checks (ttiom calls this path only
+// when forced, detail::force_path, for every window of an expert), and the ggml tensor glue. See THIRD_PARTY_NOTICES.md.
 //
 // ttiom: the file is wrapped in NOLINTBEGIN/NOLINTEND, so clang-tidy skips the
 // upstream code (scripts/fullcheck static).

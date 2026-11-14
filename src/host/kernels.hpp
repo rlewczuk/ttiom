@@ -20,12 +20,27 @@ inline constexpr int type_iq2_s = 22;
 
 inline constexpr int qk_k = 256;                     // values per block
 inline constexpr std::size_t q8k_block_bytes = 292;  // block_q8_K
-inline constexpr int tiled_min_rows = 8;             // experts with fewer rows take the vec_dots (ggml_tiled_min_batch)
 inline constexpr int tiled_max_rows = 256;           // rows per tiled window
+// Experts with fewer rows take the vec_dots. The own vec_dot rows (iq_avx512.hpp) beat the
+// tiled kernel at every hostexp_bench case up to 256 rows per expert (docs/PERF.md § Host
+// kernels), so no expert reaches it: the tiled path runs only when forced (force_path), for
+// the bench and the tests.
+inline constexpr int tiled_min_rows = 1 << 30;
 
 // The path of an expert with expert_rows rows. It is chosen once per expert, as
 // upstream's mul_mat_id does, so a short last window of a long expert stays tiled.
 constexpr bool tiled_for(int expert_rows) { return expert_rows >= tiled_min_rows; }
+
+// The path of every expert: by its rows (tiled_for), or forced to one path.
+enum class Path : std::uint8_t { by_rows, vec_dot, tiled };
+
+// The path the FFN takes for an expert of expert_rows rows: tiled_for, unless force_path
+// forced one.
+bool path_tiled(int expert_rows);
+
+// Tests and hostexp_bench only: force every expert onto one path (Path::by_rows ends it).
+// Set it only while no matmul_rows runs, as force_ggml_vec_dots.
+void force_path(Path p);
 
 struct MatmulRows {
     int type;               // one of the type_* ids
@@ -37,15 +52,15 @@ struct MatmulRows {
     const void* const* x;   // x[r]: row r as k_blocks block_q8_K
     float* const* y;        // y[r][c - c0]: row r's output for column c
     bool accumulate;        // add to y instead of storing
-    bool tiled;             // the tiled kernel, else the vec_dots: tiled_for(the expert's rows)
+    bool tiled;             // the tiled kernel, else the vec_dots: path_tiled(the expert's rows)
     void* workspace;        // matmul_workspace_bytes(), 64-byte aligned, one per worker
 };
 
 std::size_t matmul_workspace_bytes();
 
 // y = W[c0:c1] · x for every row: ggml's vec_dot per (row, column) (computed by
-// iq512_rows, bit for bit), or with tiled the
-// tiled kernel in windows of tiled_max_rows rows. Each output element is computed
+// iq512_rows, bit for bit), or with tiled ggml's tiled kernel in windows of
+// tiled_max_rows rows. Each output element is computed
 // whole, over K in a fixed order, so a row's result depends only on the path.
 // Aborts on a type other than the type_* ids.
 void matmul_rows(const MatmulRows& m);

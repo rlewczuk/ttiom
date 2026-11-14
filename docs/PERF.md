@@ -94,13 +94,13 @@ Recorded (2026-11-09, RelWithDebInfo packages 9d0df20ca0, this machine; `.cswd/i
 
 - **Build and run.** `cmake --build build --target hostexp_bench`, then
   `set -a; . .cswd/machine.env; set +a; scripts/device-run --device --ram --timeout 900 -- build/test/host/hostexp_bench --cpus 2-15 --stream`.
-  It opens no device, but takes both locks so no other locked job shares the machine (unlocked processes still can: check the load lines). About 1 minute per core set and kernel set at the default 2 s per case. The weights are read through the page cache (`MapMode::map`); `TTIOM_ISTA_DIR` (machine.env) names the shards.
-- **Options.** `--cpus LIST` (repeatable; default `0-15` and `2-15`, the engine's `host.cpus`): one pinned pool per core set. `--unpinned N` (repeatable, in order with `--cpus`): a pool of N workers that the OS places over the process's affinity at start, no pinning. Each row's `placement` names the L3 groups its CPUs are on (`L3 1`, `L3 0+1 (4+4)`), from `/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list`, printed at start (on the 9950X: L3 0 = CCD0, CPUs 0–7 and 16–23; L3 1 = CCD1, 8–15 and 24–31). `--seconds S`: time per case. `--kernels ggml|own|both` (default `both`): the kernels of the vec_dot path (experts with fewer than 8 rows): ggml's AVX2 vec_dots (`detail::force_ggml_vec_dots`), ttiom's AVX-512 rows (`src/host/iq_avx512.cpp`), or both in turn, so both are measured in one run on the same load; their outputs are the same bits. `--stream`: after the cases, the DRAM read ceiling of each core set.
+  It opens no device, but takes both locks so no other locked job shares the machine (unlocked processes still can: check the load lines). About 1.6 minutes per core set with `--kernels own` (both paths) at the default 2 s per case; ggml's vec_dots take much longer at many rows (they decode the weights once per row). The weights are read through the page cache (`MapMode::map`); `TTIOM_ISTA_DIR` (machine.env) names the shards.
+- **Options.** `--cpus LIST` (repeatable; default `0-15` and `2-15`, the engine's `host.cpus`): one pinned pool per core set. `--unpinned N` (repeatable, in order with `--cpus`): a pool of N workers that the OS places over the process's affinity at start, no pinning. Each row's `placement` names the L3 groups its CPUs are on (`L3 1`, `L3 0+1 (4+4)`), from `/sys/devices/system/cpu/cpu*/cache/index3/shared_cpu_list`, printed at start (on the 9950X: L3 0 = CCD0, CPUs 0–7 and 16–23; L3 1 = CCD1, 8–15 and 24–31). `--seconds S`: time per case. `--kernels ggml|own|both` (default `both`): the kernels of the vec_dot path (experts with fewer than `detail::tiled_min_rows` rows: every expert): ggml's AVX2 vec_dots (`detail::force_ggml_vec_dots`), ttiom's AVX-512 rows (`src/host/iq_avx512.cpp`), or both in turn, so both are measured in one run on the same load; their outputs are the same bits. `--path auto|vec_dot|tiled|both` (default `both`): every expert's path, by its rows as in the engine (`auto`), forced to the vec_dots or to ggml's tiled kernel (`detail::force_path`), or both in turn for the cases from R = 7 on (below that as `auto`); the `path` column names it, and `kernels` is `-` on the tiled path. `--stream`: after the cases, the DRAM read ceiling of each core set.
 - **Wake mode.** `--idle-us N [--spin-us N]` (with the same `--cpus` and `--unpinned`): the decode case only, the way the engine runs it: the caller sleeps N µs (A_L: 5,000), starts the job and waits for it. Per core set the medians of `wake` (start call → first task claimed: the workers' wake-up), `cpu` (start call → last task's end, the trace's `cpu_ms`) and `seen` (last task's end → the wait's return). `--spin-us` sets the pool's spin (default `host.spin_us`'s 2,000 µs; above N the workers never sleep). It compares wake options without the device. Recorded (2026-11-09, 2-15, `--idle-us 5000 --seconds 4`, load 3.9–7.0): wake / cpu ms 0.0108 / 1.588 (spin 2,000 µs), 0.0017 / 1.270 (`--spin-us 6000`): a worker woken from its futex runs the decode job ≈ 0.3 ms slower.
-- **Cases.** `decode`: 1 row with 6 experts, the decode shape. `R=n`: 64 experts with exactly n rows each (⌈64n/6⌉ rows). Experts with 8 or more rows take ggml's tiled path whatever `--kernels` says.
+- **Cases.** `decode`: 1 row with 6 experts, the decode shape. `R=n`: 64 experts with exactly n rows each (⌈64n/6⌉ rows; n = 1–16, 24, 32, 48, 64, 128, 256). On the tiled path `--kernels` does not apply.
 - **Reading it.** `ms per run()` is one layer's Cold FFN; `rows/s` the rows it serves; `GB/s` the expert weights it reads (the gate, up and down slices of each distinct picked expert, once per `run()`). Compare GB/s with the `stream ceiling` line: a case near it is bound by DRAM, and a faster kernel no longer helps it; a case well below it is bound by compute or by the pool's phases. The decode case can read above the ceiling: its 4 layers × 6 experts (~250 MB) partly stay in the 64 MiB L3 between passes. The `start`/`end` lines give the 1-minute load and the io pressure: a run with load ≥ 16 or io ≥ 5 is not a valid record.
 
-Recorded table (commit `3045106`, 2026-11-09, AMD Ryzen 9 9950X, `--cpus 2-15 --cpus 0-15 --stream`, 2 s per case; load 6.90 at start and 14.76 at end, io full avg60 1.21 and 0.16):
+Recorded table, ggml against own rows (commit `3045106`, 2026-11-09, 7-row groups and the tiled path from 8 rows on, AMD Ryzen 9 9950X, `--cpus 2-15 --cpus 0-15 --stream`, 2 s per case; load 6.90 at start and 14.76 at end, io full avg60 1.21 and 0.16):
 
 | core set | threads | case | rows | ms ggml | ms own | rows/s ggml | rows/s own | GB/s ggml | GB/s own |
 |---|---|---|---|---|---|---|---|---|---|
@@ -133,7 +133,62 @@ Stream ceiling (`--stream`): 44.7 GB/s on 2-15 (14 threads), 44.4 GB/s on 0-15 (
 
 - Decode is bound by DRAM on either kernel set: both read at about the stream ceiling, so the own kernels gain only ~3 % there.
 - From 2 to 7 rows per expert the own kernels decode each weight block once for all the expert's rows, so they stay near the ceiling, where ggml's vec_dots re-read and re-decode every block per row.
-- The step from R = 7 (own rows) to R = 8 (ggml's tiled path) is large: the tiled path costs the same from 8 to 16 rows (its weight unpacking dominates). Moving `detail::tiled_min_rows` would change the outputs of 8–15-row experts (the tiled path's bits differ from the vec_dots'), which the bit-identity rule forbids (`002-ENGINE/PERF` plan decision 6), so it is a user decision. Estimate from the DRAM-bound R = 7 row: the own rows at 8 rows would take two passes over the weights (7 + 1 rows) ≈ 31 ms instead of the tiled 72.9 ms (≈ 2.3×), or one pass ≈ 16–17 ms with 8-row groups (≈ 4.4×).
+- The step from R = 7 (own rows) to R = 8 (then ggml's tiled path) was large: the tiled path costs the same from 8 to 16 rows (its weight unpacking dominates). The subsection below replaces that split.
+
+### Every Cold Expert on the own rows (`002-ENGINE/HOSTEXP-TILED-THRESHOLD`)
+
+- **Decision.** The own rows take 8 activation rows a pass (`max_group_rows` in `src/host/iq_avx512.cpp`), and `detail::tiled_min_rows` is `1 << 30`: the own rows beat ggml's tiled kernel at every bench case up to 256 rows per expert on both core sets, so there is no crossover, and no expert takes the tiled path; it stays for the bench and the tests (`detail::force_path`). The user accepted the output change of experts with 8 or more rows (they now get ggml's vec_dot bits, as 1–7-row experts did), under the quality bounds below.
+- **Group size.** 8-row groups against 7 (on 2-15, own rows only): R = 8 17.1 against 24.4 ms (7 + 1 passes), R = 16 33.3 against 39.8–41.0, R = 64 132 against 146–154, R = 256 539 against 566; R = 1–7 run the same code. Blocking the columns (16, 32 or 64 weight rows per pass of every group) gained under 2 %: a gate/up task's 256 weight rows and a down task's 64 already stay in L2 between the groups.
+- **Reading it.** From 9 rows on the own rows need two passes and are bound by compute (≈ 5,100 rows/s on 2-15, ≈ 5,500 on 0-15, flat from R = 16 to 256), the tiled kernel by its per-window unpacking (flat from 7 to 16 rows, 4,800–5,100 rows/s only at 256 rows).
+
+Recorded table (this change on 985eb1c, 2026-11-14, `--cpus 2-15 --cpus 0-15 --kernels own --stream`, 2 s per case, both paths from R = 7; load 12.80 at start and 16.37 at end, io full avg60 0.35 and 0.00; not fully quiet: other Workers' unlocked host tests ran. A run just before it, load 8.92–15.13, io 11.48 at start and 0.43 at end, agreed within 1 % on every case):
+
+| core set | threads | case | rows | ms vec_dot | ms tiled | rows/s vec_dot | rows/s tiled | GB/s vec_dot | GB/s tiled |
+|---|---|---|---|---|---|---|---|---|---|
+| 2-15 | 14 | R=7 | 75 | 16.410 | 72.551 | 4570 | 1034 | 41.7 | 9.4 |
+| 2-15 | 14 | R=8 | 86 | 17.090 | 72.656 | 5032 | 1184 | 40.0 | 9.4 |
+| 2-15 | 14 | R=9 | 96 | 24.745 | 72.876 | 3880 | 1317 | 27.6 | 9.4 |
+| 2-15 | 14 | R=10 | 107 | 26.598 | 73.097 | 4023 | 1464 | 25.7 | 9.4 |
+| 2-15 | 14 | R=11 | 118 | 26.743 | 73.275 | 4412 | 1610 | 25.6 | 9.3 |
+| 2-15 | 14 | R=12 | 128 | 27.761 | 73.450 | 4611 | 1743 | 24.6 | 9.3 |
+| 2-15 | 14 | R=13 | 139 | 28.910 | 73.574 | 4808 | 1889 | 23.7 | 9.3 |
+| 2-15 | 14 | R=14 | 150 | 30.460 | 73.771 | 4924 | 2033 | 22.5 | 9.3 |
+| 2-15 | 14 | R=15 | 160 | 31.925 | 73.945 | 5012 | 2164 | 21.4 | 9.3 |
+| 2-15 | 14 | R=16 | 171 | 33.260 | 74.096 | 5141 | 2308 | 20.6 | 9.2 |
+| 2-15 | 14 | R=24 | 256 | 49.737 | 103.742 | 5147 | 2468 | 13.8 | 6.6 |
+| 2-15 | 14 | R=32 | 342 | 66.234 | 105.319 | 5163 | 3247 | 10.3 | 6.5 |
+| 2-15 | 14 | R=48 | 512 | 99.384 | 138.322 | 5152 | 3702 | 6.9 | 4.9 |
+| 2-15 | 14 | R=64 | 683 | 133.851 | 171.127 | 5103 | 3991 | 5.1 | 4.0 |
+| 2-15 | 14 | R=128 | 1366 | 268.375 | 303.861 | 5090 | 4495 | 2.5 | 2.3 |
+| 2-15 | 14 | R=256 | 2731 | 539.096 | 566.317 | 5066 | 4822 | 1.3 | 1.2 |
+| 0-15 | 16 | R=7 | 75 | 16.227 | 66.139 | 4622 | 1134 | 42.2 | 10.3 |
+| 0-15 | 16 | R=8 | 86 | 16.580 | 66.329 | 5187 | 1297 | 41.3 | 10.3 |
+| 0-15 | 16 | R=9 | 96 | 23.461 | 66.408 | 4092 | 1446 | 29.2 | 10.3 |
+| 0-15 | 16 | R=10 | 107 | 24.967 | 66.615 | 4286 | 1606 | 27.4 | 10.3 |
+| 0-15 | 16 | R=11 | 118 | 25.320 | 66.710 | 4660 | 1769 | 27.0 | 10.3 |
+| 0-15 | 16 | R=12 | 128 | 26.152 | 66.844 | 4895 | 1915 | 26.2 | 10.2 |
+| 0-15 | 16 | R=13 | 139 | 27.172 | 67.043 | 5115 | 2073 | 25.2 | 10.2 |
+| 0-15 | 16 | R=14 | 150 | 28.451 | 67.163 | 5272 | 2233 | 24.0 | 10.2 |
+| 0-15 | 16 | R=15 | 160 | 29.821 | 67.273 | 5365 | 2378 | 22.9 | 10.2 |
+| 0-15 | 16 | R=16 | 171 | 31.103 | 67.380 | 5498 | 2538 | 22.0 | 10.2 |
+| 0-15 | 16 | R=24 | 256 | 46.829 | 96.048 | 5467 | 2665 | 14.6 | 7.1 |
+| 0-15 | 16 | R=32 | 342 | 62.572 | 97.042 | 5466 | 3524 | 10.9 | 7.1 |
+| 0-15 | 16 | R=48 | 512 | 93.608 | 127.367 | 5470 | 4020 | 7.3 | 5.4 |
+| 0-15 | 16 | R=64 | 683 | 124.272 | 158.184 | 5496 | 4318 | 5.5 | 4.3 |
+| 0-15 | 16 | R=128 | 1366 | 248.297 | 284.076 | 5501 | 4809 | 2.8 | 2.4 |
+| 0-15 | 16 | R=256 | 2731 | 502.147 | 534.024 | 5439 | 5114 | 1.4 | 1.3 |
+
+Stream ceiling: 45.4 GB/s on 2-15, 45.1 GB/s on 0-15.
+
+Engine, base 985eb1c against the change (2026-11-14, one engine each, alone on the device, load 5–13 from other Workers' host tests; `.cswd/issues/002-ENGINE/HOSTEXP-TILED-THRESHOLD/runs-log.md`):
+
+| run | base | after |
+|---|---|---|
+| `ttiom-eval speed`: prefill tok/s | 79.7 | 114.7 (+44 %) |
+| `ttiom-eval speed`: decode tok/s (median) | 9.72 | 9.73 |
+| `ttiom-eval quality`: `cpu-repro` KL | 0.10509 | 0.10541 (+0.00032; bound + 0.002) |
+| `ttiom-eval quality`: `default` KL | 0.08276 | 0.08460 (bounds ≤ 0.0922, ≤ 0.107) |
+| `ttiom-eval repro` | — | identical |
 
 ### Pool size and placement (`002-ENGINE/PERF-EXTRAS/COLD-POOL-SIZE`)
 

@@ -10,6 +10,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "host/ggml/iq_vec_dot.h"
@@ -79,7 +80,7 @@ struct Fixture {
     Fixture(const Fixture&) = delete;
     Fixture& operator=(const Fixture&) = delete;
 
-    void run(bool accumulate) { run_rows(0, c.n_rows, hd::tiled_for(c.n_rows), y_rows.data(), accumulate); }
+    void run(bool tiled, bool accumulate = false) { run_rows(0, c.n_rows, tiled, y_rows.data(), accumulate); }
 
     // Rows [first, first + n) of x into out[0, n), on the given path.
     void run_rows(int first, int n, bool tiled, float* const* out, bool accumulate = false) {
@@ -105,13 +106,13 @@ struct Fixture {
     }
 };
 
-void check_against_oracle(Case c) {
+void check_against_oracle(Case c, bool tiled) {
     const std::string type = type_name(c.type);
     CAPTURE(type);
     CAPTURE(c.k);
     CAPTURE(c.n_rows);
     Fixture f(c);
-    f.run(false);
+    f.run(tiled);
     const auto want = f.oracle();
     double worst = 0.0;
     for (int r = 0; r < c.n_rows; ++r) {
@@ -169,8 +170,9 @@ void set_extreme_q8(std::byte* block, Rng& rng) {
 
 // The vec_dot path (matmul_rows without tiled) against ggml_vec_dot_<type>_q8_K called
 // directly, compared bit for bit per output: weights of random bytes with random finite fp16 d
-// (subnormals included) and every 5th block at max scales; 7 Q8_K rows of
-// quantize_q8k, row 3 and block 0 of row 5 at ±127. Returns the differing outputs.
+// (subnormals included) and every 5th block at max scales; 64 Q8_K rows of
+// quantize_q8k, row 60 and block 0 of row 62 at ±127; the last 1-9, 15-17, 33 and 64 rows
+// (one row group to several, with a short last one). Returns the differing outputs.
 int vec_dot_mismatches(int type, int k, std::uint64_t seed) {
     Rng rng(seed * 0x9E37 + static_cast<std::uint64_t>(type) * 131 + static_cast<std::uint64_t>(k));
     const int k_blocks = k / hd::qk_k;
@@ -190,13 +192,14 @@ int vec_dot_mismatches(int type, int k, std::uint64_t seed) {
             set_max_scales(type, w.data() + b * bb);
         }
     }
-    constexpr int max_rows = 7;
+    constexpr int max_rows = 64;
+    constexpr int extreme_row = max_rows - 4;
     auto x = random_q8k_rows(max_rows, k, 1.0, rng);
     const std::size_t x_row_bytes = static_cast<std::size_t>(k_blocks) * hd::q8k_block_bytes;
     for (int b = 0; b < k_blocks; ++b) {
-        set_extreme_q8(x.data() + 3 * x_row_bytes + static_cast<std::size_t>(b) * hd::q8k_block_bytes, rng);
+        set_extreme_q8(x.data() + extreme_row * x_row_bytes + static_cast<std::size_t>(b) * hd::q8k_block_bytes, rng);
     }
-    set_extreme_q8(x.data() + 5 * x_row_bytes, rng);
+    set_extreme_q8(x.data() + (extreme_row + 2) * x_row_bytes, rng);
     std::vector<const void*> x_rows;
     x_rows.reserve(max_rows);
     for (int r = 0; r < max_rows; ++r) {
@@ -208,8 +211,8 @@ int vec_dot_mismatches(int type, int k, std::uint64_t seed) {
     };
     const Range ranges[] = {{0, n}, {13, 14}, {7, 7 + 37}};
     int mismatches = 0;
-    for (int rows = 1; rows <= max_rows; ++rows) {
-        const int first = max_rows - rows;  // row 3 is in from 4 rows on, row 5 from 2
+    for (const int rows : {1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 33, 64}) {
+        const int first = max_rows - rows;  // row 60 is in from 4 rows on, row 62 from 2
         for (const Range rg : ranges) {
             const int width = rg.c1 - rg.c0;
             for (const bool accumulate : {false, true}) {
@@ -263,7 +266,7 @@ int vec_dot_mismatches(int type, int k, std::uint64_t seed) {
 
 TEST_SUITE("kernels") {
     TEST_CASE(
-        "the own vec_dot kernels give ggml's vec_dot bits: 1-7 rows, K 256/2304/5120, column ranges, accumulate") {
+        "the own vec_dot kernels give ggml's vec_dot bits: 1-64 rows, K 256/2304/5120, column ranges, accumulate") {
         for (const int type : all_types) {
             for (const int k : {256, 2304, 5120}) {
                 for (std::uint64_t seed = 1; seed <= 3; ++seed) {
@@ -293,7 +296,7 @@ TEST_SUITE("kernels") {
         for (const int type : all_types) {
             for (const int k : {2304, 5120}) {
                 for (const int rows : {1, 7}) {
-                    check_against_oracle({type, k, rows});
+                    check_against_oracle({type, k, rows}, false);
                 }
             }
         }
@@ -304,17 +307,18 @@ TEST_SUITE("kernels") {
             for (const int k : {2304, 5120}) {
                 // 260: a second window of 4 rows, still on the tiled path
                 for (const int rows : {8, 16, 33, 256, 260, 300}) {
-                    check_against_oracle({type, k, rows});
+                    check_against_oracle({type, k, rows}, true);
                 }
             }
         }
     }
 
-    TEST_CASE("an expert takes one path for all its rows: from 8 rows on the tiled one") {
+    TEST_CASE("an expert takes one path for all its rows: from tiled_min_rows on the tiled one") {
         CHECK_FALSE(hd::tiled_for(1));
-        CHECK_FALSE(hd::tiled_for(7));
-        CHECK(hd::tiled_for(8));
-        CHECK(hd::tiled_for(260));
+        CHECK_FALSE(hd::tiled_for(hd::tiled_min_rows - 1));
+        CHECK(hd::tiled_for(hd::tiled_min_rows));
+        // the own vec_dots won at every bench case, up to 256 rows (docs/PERF.md § Host kernels)
+        CHECK_FALSE(hd::tiled_for(260));
     }
 
     TEST_CASE("a tiled window computes its rows bit for bit as a call of those rows alone, unlike the vec_dots") {
@@ -323,7 +327,7 @@ TEST_SUITE("kernels") {
             const std::string name = type_name(type);
             CAPTURE(name);
             Fixture f({type, 2304, 260});
-            f.run(false);
+            f.run(true);
             constexpr int tail = 260 - hd::tiled_max_rows;
             std::vector<std::vector<float>> alone(tail, std::vector<float>(Fixture::width));
             std::vector<std::vector<float>> dots(tail, std::vector<float>(Fixture::width));
@@ -351,12 +355,13 @@ TEST_SUITE("kernels") {
 
     TEST_CASE("accumulate adds the stored result to the output") {
         for (const int type : all_types) {
-            for (const int rows : {1, 16, 33}) {
+            for (const auto& [rows, tiled] : {std::pair{1, false}, {16, false}, {16, true}, {33, true}}) {
                 const std::string name = type_name(type);
                 CAPTURE(name);
                 CAPTURE(rows);
+                CAPTURE(tiled);
                 Fixture f({type, 2304, rows});
-                f.run(false);
+                f.run(tiled);
                 const auto stored = f.y;
                 for (auto& row : f.y) {
                     for (int j = 0; j < Fixture::width; ++j) {
@@ -364,7 +369,7 @@ TEST_SUITE("kernels") {
                     }
                 }
                 const auto before = f.y;
-                f.run(true);
+                f.run(tiled, true);
                 bool exact = true;
                 for (std::size_t r = 0; r < f.y.size(); ++r) {
                     for (std::size_t j = 0; j < Fixture::width; ++j) {

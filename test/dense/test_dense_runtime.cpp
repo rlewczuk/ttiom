@@ -170,23 +170,36 @@ void check_weight(const PackTensor& t, std::span<const ttnn::Tensor> chunks) {
         CHECK(pack().verify(t, raw(d)));
         return;
     }
+    // The chunks' pages put back in the payload's order (tile row r of chunk c: the payload's tile columns from
+    // c · chunk_tiles), checked against the Pack's checksum, and every page past N zero. No second read of the Pack:
+    // it is O_DIRECT, so slow while another job uses the disk.
     const ttiom::dense::ds::Plan p = *ds_plan(t);
     REQUIRE(chunks.size() == p.chunks);
-    ttiom::io::AlignedBuffer buf;
-    const auto payload = pack().read(t.bytes, buf);
     const std::size_t page = t.bytes.size / (std::size_t{p.k_tiles} * p.n_tiles);
+    std::vector<std::byte> payload(t.bytes.size);
     for (std::uint32_t c = 0; c < p.chunks; ++c) {
         CAPTURE(c);
         const ttnn::Tensor& d = chunks[c];
         CHECK(d.dtype() == ttiom::to_data_type(t.format));
         CHECK(d.logical_shape() == ttnn::Shape({t.shape[1], p.chunk_tiles * 32}));
         CHECK(d.memory_config() == ttiom::dense::ds::weight_memory_config(p, device()));
-        const auto want =
-            ttiom::dense::ds::column_pages(payload, page, p.k_tiles, p.n_tiles, c * p.chunk_tiles, p.chunk_tiles);
         const auto got = raw(d);
-        REQUIRE(got.size() == want.size());
-        CHECK(std::memcmp(got.data(), want.data(), got.size()) == 0);
+        REQUIRE(got.size() == std::size_t{p.k_tiles} * p.chunk_tiles * page);
+        const std::uint32_t first = c * p.chunk_tiles;
+        const std::uint32_t copied = first >= p.n_tiles ? 0 : std::min(p.chunk_tiles, p.n_tiles - first);
+        bool padding_zero = true;
+        for (std::uint32_t r = 0; r < p.k_tiles; ++r) {
+            const std::byte* row = got.data() + (std::size_t{r} * p.chunk_tiles * page);
+            std::memcpy(
+                payload.data() + ((std::size_t{r} * p.n_tiles + first) * page), row, std::size_t{copied} * page);
+            padding_zero = padding_zero && std::all_of(
+                                               row + (std::size_t{copied} * page),
+                                               row + (std::size_t{p.chunk_tiles} * page),
+                                               [](std::byte b) { return b == std::byte{0}; });
+        }
+        CHECK(padding_zero);
     }
+    CHECK(pack().verify(t, payload));
 }
 
 // hc_*_fn's halves (docs/architecture.md § 3.9): bf16 TILE of the stored shape, their pages split_bf16 of the
@@ -507,7 +520,8 @@ TEST_CASE("open refuses a Config DENSE does not run") {
     }
 }
 
-// About 4 s, the shared open included (6.7 s with a cold page cache): reads back every uploaded page (2.7 GB);
+// 6.3 s quiet, 8.8 s with an O_DIRECT reader on the model disk (the shared open included; 2026-11-14): reads back
+// every uploaded page (2.7 GB) without reading the Pack again;
 // the smallest set covering every tensor class.
 TEST_CASE("open uploads exactly the dense tensors of the chosen layers, pages unchanged") {
     Shared& s = shared();

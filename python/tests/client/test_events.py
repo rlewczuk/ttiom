@@ -47,4 +47,7 @@ def test_log_dir_and_close_twice(engine_bin, tmp_path):
     events = [json.loads(line) for line in lines]
     assert events == engine.events
     assert events[0]["type"] == "config" and engine.config == events[0]
-    assert [e["type"] for e in events[-1:]] == ["diag"]
+    # cache_loaded comes from a background load, unordered against the request's events (docs/engine.md § Startup).
+    rest = [e for e in events if e["type"] != "cache_loaded"]
+    assert rest[-1]["type"] == "diag" and "id" in rest[-1]
+    assert [e["type"] for e in events].count("cache_loaded") == 1

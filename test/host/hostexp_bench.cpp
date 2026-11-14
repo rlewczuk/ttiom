@@ -13,8 +13,8 @@
 //                 [--path auto|vec_dot|tiled|both] [--stream]
 //   hostexp_bench --idle-us N [--spin-us N] [--cpus LIST | --unpinned N]... [--seconds S]
 //
-// Without --cpus or --unpinned: the core sets 0-15 (16 threads) and 2-15 (ARCH § 2's default). --cpus: one
-// pinned worker per CPU; --unpinned N: N workers that the OS places over the process's affinity at start. Each
+// Without --cpus or --unpinned: the core sets 0-15 (16 threads) and 2-15 (one worker per core from the third). --cpus:
+// one pinned worker per CPU; --unpinned N: N workers that the OS places over the process's affinity at start. Each
 // pool's placement column names the L3 groups (CCDs, from sysfs, printed first) its CPUs are on.
 // --kernels: the vec_dot path's kernels (experts with < tiled_min_rows rows): ggml's AVX2
 // vec_dots, ttiom's AVX-512 rows, or both in turn per case (default). --path: every expert's

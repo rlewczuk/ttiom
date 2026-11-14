@@ -186,10 +186,18 @@ CpuDefaults cpu_defaults(const CpuTopology& topology) {
         host.push_back(cores[i][0]);
         engram.insert(engram.end(), cores[i].begin() + 1, cores[i].end());
     }
-    for (const auto& core : cores) {
-        for (std::size_t k = 0; k < core.size(); ++k) {
-            if (smt ? k > 0 : core[k] != step) {
-                aux.push_back(core[k]);
+    // Over 8 cores the pool also takes the second CPU of the step and I/O cores (prefill's Cold FFN is
+    // compute-bound); they leave threads.aux_cpus, so CQ0's spinning reader never shares a logical CPU with a worker.
+    const std::size_t sibling_cores = smt && cores.size() > 8 ? pool_from : 0;
+    for (std::size_t i = 0; i < sibling_cores; ++i) {
+        if (cores[i].size() > 1) {
+            host.push_back(cores[i][1]);
+        }
+    }
+    for (std::size_t i = 0; i < cores.size(); ++i) {
+        for (std::size_t k = 0; k < cores[i].size(); ++k) {
+            if (smt ? k > (i < sibling_cores ? 1U : 0U) : cores[i][k] != step) {
+                aux.push_back(cores[i][k]);
             }
         }
     }

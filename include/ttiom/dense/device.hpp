@@ -17,7 +17,7 @@ struct DeviceConfig {
     std::size_t trace_region_bytes = std::size_t{160} << 20;
     int command_queues = 2;  // CQ0 compute, CQ1 Promotions
     std::size_t l1_small_bytes = 0;
-    std::vector<int> metal_thread_cpus;  // threads.aux_cpus, "16-31"
+    std::vector<int> metal_thread_cpus;  // threads.aux_cpus, "18-31"
 };
 
 // Opens the MeshDevice with the caller's CPU mask set to metal_thread_cpus, restored after.

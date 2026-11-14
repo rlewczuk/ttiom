@@ -100,8 +100,7 @@ void check_masks(pid_t pid, const json& config) {
         CHECK((within(m.cpus, io) || within(m.cpus, aux)));
     }
     std::sort(pool.begin(), pool.end());
-    CHECK(pool.size() == 14);
-    CHECK(pool == host);  // distinct, together host.cpus
+    CHECK(pool == host);  // distinct, together host.cpus (its size too; startup pins the literal)
 }
 
 // The config event, the child's first stderr line, read while it runs.
@@ -143,10 +142,10 @@ TEST_CASE("startup") {
         kRunTimeout,
         {.after_finals = [&](Subprocess& p) {
             const json config = config_of(p);
-            // acceptance's literal masks: the main thread exactly {0}, the pool together {2..15}. They hold
+            // acceptance's literal masks: the main thread exactly {0}, the pool together {2..17}. They hold
             // through the default config on this machine, which check_masks then compares against.
             CHECK(config.at("threads.step_cpu") == 0);
-            CHECK(config.at("host.cpus") == "2-15");
+            CHECK(config.at("host.cpus") == "2-17");
             check_masks(p.pid(), config);
             masks = true;
         }});

@@ -301,8 +301,8 @@ TEST_SUITE("config") {
         const Config c = with_sets({});
         CHECK(c.get_int("threads.step_cpu") == 0);
         CHECK(c.get_string("cache.io_cpus") == "1");
-        CHECK(c.get_string("host.cpus") == "2-15");
-        CHECK(c.get_string("threads.aux_cpus") == "16-31");
+        CHECK(c.get_string("host.cpus") == "2-17");  // over 8 cores: also the siblings of cores 0 and 1
+        CHECK(c.get_string("threads.aux_cpus") == "18-31");
         CHECK(c.get_string("engram.cpus") == "18-31");
 
         ConfigOptions e = options();

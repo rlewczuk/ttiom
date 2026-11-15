@@ -520,3 +520,134 @@ TEST_CASE("cancel") {
     CHECK(r.text("c").find("Paris") != std::string::npos);
     check_unchanged_since(model, t0);
 }
+
+namespace {
+
+// The first token line of `id` from the child while it runs.
+bool wait_token(Subprocess& p, const std::string& id, Subprocess::Clock::time_point until) {
+    return p
+        .wait_line(
+            Subprocess::Stream::out,
+            [&](const std::string& t) {
+                const json j = json::parse(t, nullptr, false);
+                return j.is_object() && j.value("type", "") == "token" && j.value("id", "") == id;
+            },
+            until)
+        .has_value();
+}
+
+std::vector<std::int32_t> token_ids(const EngineRun& r, const std::string& id) {
+    std::vector<std::int32_t> ids;
+    for (const auto& j : r.of("token", false)) {
+        if (j.value("id", "") == id) {
+            ids.push_back(j.at("token").get<std::int32_t>());
+        }
+    }
+    return ids;
+}
+
+}  // namespace
+
+// DEVICE-BACKEND (002-ENGINE/BATCH/DEVICE-BACKEND acceptance.md): four staggered requests at sessions=4, the
+// 1,000-token one alone in the same configuration, then a configuration under the slot floor.
+// Run (test/engine/CMakeLists.txt has its time and bytes): TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv \
+//   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_sessions4$'
+TEST_CASE("sessions4") {
+    const std::filesystem::path model = model_dir_or_skip();
+    const auto t0 = std::filesystem::file_time_type::clock::now();
+    const std::vector<ttiom::TokenId> passage = passage_ids(model_tokenizer(model), passage_text(TTIOM_SOURCE_DIR));
+    // Static placement (reproducible): the alone and shared runs have the same Hot set (plan decision 1).
+    const std::vector<std::string> args{
+        "--model-dir",
+        model.string(),
+        "--set",
+        "sessions=4",
+        "--set",
+        "context_length=16384",
+        "--set",
+        "reproducible=true"};
+    const std::vector<std::string> ids{"a", "b", "c", "d"};
+    const std::vector<std::size_t> lengths{50, 300, 1000, 2500};  // d: over one chunk of 2,048
+    std::vector<json> requests;
+    for (std::size_t k = 0; k < ids.size(); ++k) {
+        requests.push_back(
+            {{"type", "generate"},
+             {"id", ids[k]},
+             {"tokens", cancel_prompt(passage, lengths[k])},
+             {"temperature", 0},
+             {"max_tokens", 64},
+             {"ignore_eos", true}});
+    }
+    constexpr auto kRun = std::chrono::seconds(450);  // three runs within the entry's 1350 s
+
+    const KeptRunDir kept1("sessions4-shared");
+    bool staggered = true, finals = true;
+    const EngineRun r1 = run_engine(args, {}, kept1.dir, kRun, {.before_requests = [&](Subprocess& p) {
+                                        const auto deadline = Subprocess::Clock::now() + kRun;
+                                        for (std::size_t k = 0; k < requests.size(); ++k) {
+                                            p.write(requests[k].dump() + "\n");
+                                            if (k + 1 < requests.size()) {
+                                                staggered = staggered && wait_token(p, ids[k], deadline);
+                                            }
+                                        }
+                                        for (const std::string& id : ids) {
+                                            finals = finals && wait_final(p, id, deadline).has_value();
+                                        }
+                                    }});
+    CHECK(staggered);
+    CHECK(finals);
+    CHECK(r1.exit_code == 0);
+    check_no_failure(r1);
+    for (const std::string& id : ids) {
+        CHECK_MESSAGE(token_ids(r1, id).size() == 64, id);
+        const json f = r1.final_of(id);
+        REQUIRE_MESSAGE(f.is_object(), id);
+        CHECK(f.at("finish_reason") == "length");
+        std::size_t finals_of_id = 0, after_final = 0;
+        for (const auto& j : r1.out) {
+            if (j.value("id", "") != id) {
+                continue;
+            }
+            after_final += finals_of_id > 0 ? 1 : 0;
+            finals_of_id += j.value("type", "") == "final" ? 1 : 0;
+        }
+        CHECK(finals_of_id == 1);
+        CHECK(after_final == 0);
+    }
+    int changes = 0;
+    std::string last;
+    for (const auto& j : r1.of("token", false)) {
+        const std::string id = j.value("id", "");
+        changes += !last.empty() && id != last ? 1 : 0;
+        last = id;
+    }
+    CHECK(changes > 3);  // the ids' tokens interleave
+    const std::vector<json> ready = r1.of("ready");
+    REQUIRE(ready.size() == 1);
+    // docs/architecture.md § 8.2.1: B0's kv_items(4, 16384), 347,859,968 B, TILE copies and chunk ring included.
+    const double kv_mib = ready[0].at("kv_mib").get<double>();
+    CHECK_MESSAGE(std::abs(kv_mib - 347859968.0 / (1 << 20)) <= 1.0, kv_mib);
+    CHECK(ready[0].at("cache_slots").get<std::uint32_t>() > 80);
+
+    const KeptRunDir kept2("sessions4-alone");
+    const EngineRun r2 = run_engine(args, {requests[2]}, kept2.dir, kRun);
+    CHECK(r2.exit_code == 0);
+    check_no_failure(r2);
+    CHECK(token_ids(r2, "c").size() == 64);
+    CHECK(token_ids(r2, "c") == token_ids(r1, "c"));
+
+    // Last: § 8.2.1's ✗ cell, 32 × 131,072, whose KV allocates but leaves layers under 2 slots.
+    const KeptRunDir kept3("sessions4-floor");
+    const EngineRun r3 = run_engine(
+        {"--model-dir", model.string(), "--set", "sessions=32", "--set", "context_length=131072"}, {}, kept3.dir, kRun);
+    CHECK(r3.exit_code == 3);
+    const std::vector<json> fatal = r3.of("fatal");
+    REQUIRE(fatal.size() == 1);
+    CHECK(fatal[0].value("code", "") == "startup_failed");
+    const std::string message = fatal[0].value("message", "");
+    MESSAGE("engine_sessions4: run 3: ", message, "; runs ", r1.seconds, " s, ", r2.seconds, " s, ", r3.seconds, " s");
+    CHECK(message.find("below the floor") != std::string::npos);
+    CHECK(message.find("sessions=32") != std::string::npos);
+    CHECK(message.find("context_length=131072") != std::string::npos);
+    check_unchanged_since(model, t0);
+}

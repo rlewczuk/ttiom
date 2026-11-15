@@ -2,8 +2,12 @@
 
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
+#include <span>
+#include <string>
 
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/dense/device.hpp"
@@ -22,7 +26,7 @@ class Config;
 
 struct DeviceParams {
     std::filesystem::path model_dir;
-    dense::Config dense;           // context_length, prefill.chunk_tokens
+    dense::Config dense;           // sessions, context_length (per session), prefill.chunk_tokens
     dense::DeviceConfig device;    // device.*, threads.aux_cpus; command_queues 2
     int step_cpu = 0;              // threads.step_cpu (PROCESS pins the Step Thread)
     host::ThreadPoolOptions pool;  // host.*
@@ -41,6 +45,17 @@ struct DeviceParams {
 
 // Pure: touches no file. A finished, non-fake Config.
 DeviceParams device_params(const Config&);
+
+inline constexpr std::uint32_t kSlotFloorPerLayer = 2;  // docs/architecture.md § 8.2.1
+
+// The slot floor's verdict on a Placement's slots per layer: std::nullopt when it may start, else the startup_failed
+// message. Only the "auto" budget (nullopt) is checked: an explicit one, 0 included, is the user's choice.
+std::optional<std::string> slot_floor_failure(
+    const std::optional<std::uint64_t>& budget_mib,
+    int sessions,
+    std::int64_t context_length,
+    double kv_mib,
+    std::span<const std::uint32_t> slots_per_layer);
 
 // The Cold Expert pool, built on the Step Thread: ThreadPool takes only CPUs in its caller's mask, and PROCESS has
 // pinned that thread to threads.step_cpu, so the caller holds the pool's CPUs while it builds it, then its own.

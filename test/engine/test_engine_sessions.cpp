@@ -414,17 +414,6 @@ TEST_SUITE("sessions") {
         CHECK(f.b.session_picks(1).hot_picks == 120 * 7);
     }
 
-    TEST_CASE("make_device_backend refuses sessions > 1 until DEVICE-BACKEND, naming the key") {
-        Quiet quiet;
-        std::string what;
-        try {
-            (void)ttiom::engine::make_device_backend(ttiom::test::engine::fake_config({"sessions=2"}), quiet);
-        } catch (const ttiom::engine::DeviceError& e) {
-            what = e.what();
-        }
-        CHECK(what.find("sessions") != std::string::npos);
-    }
-
     TEST_CASE(
         "32 concurrent: ids equal alone at sessions=32 and =1; shared windows of <= 32 rows; the path invariant") {
         const std::vector<std::string> sets32{"sessions=32", "prefill.chunk_tokens=256", "fake.eos_after=-1"};

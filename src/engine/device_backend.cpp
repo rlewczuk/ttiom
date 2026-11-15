@@ -7,7 +7,9 @@
 #include <pthread.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -39,6 +41,7 @@ namespace ttiom::engine {
 DeviceParams device_params(const Config& c) {
     DeviceParams p;
     p.model_dir = c.get_string("model_dir");
+    p.dense.sessions = static_cast<int>(c.get_int("sessions"));
     p.dense.context_length = c.get_int("context_length");
     p.dense.chunk_tokens = static_cast<int>(c.get_int("prefill.chunk_tokens"));
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
@@ -81,6 +84,31 @@ DeviceParams device_params(const Config& c) {
     return p;
 }
 
+std::optional<std::string> slot_floor_failure(
+    const std::optional<std::uint64_t>& budget_mib,
+    int sessions,
+    std::int64_t context_length,
+    double kv_mib,
+    std::span<const std::uint32_t> slots_per_layer) {
+    if (budget_mib || slots_per_layer.empty()) {
+        return std::nullopt;
+    }
+    const auto smallest = std::min_element(slots_per_layer.begin(), slots_per_layer.end());
+    if (*smallest >= kSlotFloorPerLayer) {
+        return std::nullopt;
+    }
+    std::uint64_t total = 0;
+    for (const std::uint32_t n : slots_per_layer) {
+        total += n;
+    }
+    return "cache: sessions=" + std::to_string(sessions) + " × context_length=" + std::to_string(context_length) +
+           " take " + std::to_string(std::llround(kv_mib)) + " MiB of KV and leave " + std::to_string(total) +
+           " Expert Cache slots (" + std::to_string(*smallest) + " in layer " +
+           std::to_string(smallest - slots_per_layer.begin()) + "), below the floor of " +
+           std::to_string(kSlotFloorPerLayer) + " in every layer (" +
+           std::to_string(kSlotFloorPerLayer * slots_per_layer.size()) + "); lower sessions or context_length";
+}
+
 std::unique_ptr<host::ThreadPool> make_cold_pool(const host::ThreadPoolOptions& options) {
     const dense::detail::ScopedCallerCpus caller(options.cpus);
     return std::make_unique<host::ThreadPool>(options);
@@ -90,6 +118,7 @@ namespace {
 
 constexpr int kLayers = 40;
 constexpr std::int32_t kLogitColumns = 129280;
+constexpr std::size_t kStepRows = 32;
 
 // DRAM allocated on the device: interleaved buffers spread evenly over the banks.
 std::uint64_t dram_bytes(ttnn::MeshDevice& device) {
@@ -141,65 +170,82 @@ public:
         });
     }
 
-    // One session until 002-ENGINE/BATCH/DEVICE-BACKEND (SCHEDULER plan decision 12): session 0, one window part,
-    // one sample row; std::logic_error otherwise.
     using Backend::prefill;
     using Backend::reset;
     using Backend::sample;
     using Backend::window;
 
     void reset(std::int32_t session) override {
-        one_session(session);
+        check_session(session);
         if (trace_ && (p_.profile.read_only || p_.profile.shipped_only)) {
             trace_->flush();  // REQUESTS calls no save_profile() then, which flushes it otherwise
         }
-        stack_->reset();
-        moe_->reset(0);
-        const MoeCounters m = moe_->counters();
-        picks_at_reset_ = {.routed_picks = m.routed_picks, .hot_picks = m.hot_picks};
+        stack_->reset(session);
+        engram_->reset(session);  // at sessions = 1 what start_pos 0 does anyway
+        moe_->reset(session);
+        last_row_[static_cast<std::size_t>(session)] = -1;
     }
 
     std::int64_t position(std::int32_t session) const override {
-        one_session(session);
-        return stack_->position();
+        check_session(session);
+        return stack_->position(session);
     }
 
     void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
-        one_session(session);
-        check_feed(ids, "prefill");
+        check_session(session);
+        check_feed(session, ids, "prefill");
         if (ids.size() > static_cast<std::size_t>(p_.dense.chunk_tokens)) {
             throw std::invalid_argument(
                 "prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than prefill.chunk_tokens");
         }
+        if (!rows_) {
+            stack_->run(dense::Step{
+                .mode = dense::Mode::Prefill,
+                .tokens = ids,
+                .start_pos = stack_->position(),
+                .logits = dense::Logits::None});
+            return;
+        }
+        const std::int64_t start = stack_->position(session);
+        const std::size_t n = ids.size();
+        for (std::size_t i = 0; i < n; ++i) {
+            row_sessions_[i] = session;
+            row_positions_[i] = start + static_cast<std::int64_t>(i);
+            row_modes_[i] = dense::Mode::Prefill;
+        }
         stack_->run(dense::Step{
             .mode = dense::Mode::Prefill,
             .tokens = ids,
-            .start_pos = stack_->position(),
-            .logits = dense::Logits::None});
+            .start_pos = start,
+            .logits = dense::Logits::None,
+            .sessions = std::span<const std::int32_t>(row_sessions_).first(n),
+            .positions = std::span<const std::int64_t>(row_positions_).first(n),
+            .modes = std::span<const dense::Mode>(row_modes_).first(n)});
+        last_row_.fill(-1);
+        last_row_[static_cast<std::size_t>(session)] = static_cast<int>(n) - 1;
     }
 
     // Also on a cancel: MoeStep counts the prompt's rows until it (DEVICE plan decision 2).
     void end_prompt(std::int32_t session, bool /*completed*/, std::int64_t /*prompt_tokens*/) override {
-        one_session(session);
-        moe_->end_prompt(0);
+        check_session(session);
+        moe_->end_prompt(session);
     }
 
     void window(std::span<const Part> parts) override {
+        if (rows_) {
+            window_rows(parts);
+            return;
+        }
+        // One session: SCHEDULER sends one decode or score part (prompts go in chunks), v1's step.
         if (parts.size() != 1 || parts[0].kind == PartKind::prompt) {
-            throw std::logic_error("window: one decode or score part until DEVICE-BACKEND");
+            throw std::invalid_argument("window: one decode or score part at sessions = 1");
         }
         const Part& part = parts[0];
-        one_session(part.session);
+        check_session(part.session);
         const std::span<const std::int32_t> ids = part.ids;
         const std::span<float> logits = part.logits;
-        check_feed(ids, "window");
-        if (ids.size() > 16) {
-            throw std::invalid_argument("window: " + std::to_string(ids.size()) + " ids, at most 16");
-        }
+        check_part(part);
         if (part.kind == PartKind::decode) {
-            if (!logits.empty()) {
-                throw std::invalid_argument("window: a decode part with logits");
-            }
             stack_->run(dense::Step{
                 .mode = dense::Mode::Decode,
                 .tokens = ids,
@@ -207,38 +253,54 @@ public:
                 .logits = dense::Logits::None});
             return;
         }
-        const std::size_t want = ids.size() * static_cast<std::size_t>(kLogitColumns);
-        if (logits.size() != want) {
-            throw std::invalid_argument(
-                "window: logits hold " + std::to_string(logits.size()) + " values, not " + std::to_string(want));
-        }
         stack_->run(dense::Step{
             .mode = dense::Mode::Score, .tokens = ids, .start_pos = stack_->position(), .logits = dense::Logits::All});
         const std::span<const float> rows = stack_->logits();
-        if (rows.size() != want) {
-            throw std::invalid_argument(
-                "window: the stack read back " + std::to_string(rows.size()) + " values, not " + std::to_string(want));
-        }
+        check_read_back(rows.size(), logits.size());
         std::copy(rows.begin(), rows.end(), logits.begin());
     }
 
     // The seed passes unchanged: DENSE keys each draw on (seed, position), and position = prompt + step.
     void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) override {
-        if (rows.size() != 1 || out.size() != 1) {
-            throw std::logic_error("sample: one row until DEVICE-BACKEND");
+        if (rows.size() != out.size()) {
+            throw std::invalid_argument(
+                "sample: " + std::to_string(out.size()) + " outputs for " + std::to_string(rows.size()) + " rows");
         }
-        one_session(rows[0].session);
-        const Sampling& s = rows[0].sampling;
-        out[0] = stack_->sample(
-            dense::Sampling{.temperature = s.temperature, .top_p = s.top_p, .top_k = s.top_k, .seed = s.seed});
+        if (!rows_) {
+            if (rows.size() != 1) {
+                throw std::invalid_argument("sample: one row at sessions = 1");
+            }
+            check_session(rows[0].session);
+            out[0] = stack_->sample(dense_sampling(rows[0].sampling));
+            return;
+        }
+        if (rows.empty() || rows.size() > samples_.size()) {
+            throw std::invalid_argument("sample: " + std::to_string(rows.size()) + " rows, 1 to 32");
+        }
+        std::uint32_t seen = 0;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const std::int32_t s = rows[i].session;
+            check_session(s);
+            if ((seen >> s & 1U) != 0) {
+                throw std::invalid_argument("sample: two rows of session " + std::to_string(s));
+            }
+            seen |= 1U << s;
+            const int row = last_row_[static_cast<std::size_t>(s)];
+            if (row < 0) {
+                throw std::logic_error("sample: session " + std::to_string(s) + " has no row in the last step");
+            }
+            samples_[i] = dense::RowSample{
+                .row = row, .sampling = dense_sampling(rows[i].sampling), .position = stack_->position(s)};
+        }
+        const std::vector<std::int32_t> ids =
+            stack_->sample(std::span<const dense::RowSample>(samples_).first(rows.size()));
+        std::copy(ids.begin(), ids.end(), out.begin());
     }
 
     Picks session_picks(std::int32_t session) const override {
-        one_session(session);
-        const MoeCounters m = moe_->counters();
-        return {
-            .routed_picks = m.routed_picks - picks_at_reset_.routed_picks,
-            .hot_picks = m.hot_picks - picks_at_reset_.hot_picks};
+        check_session(session);
+        const MoeCounters m = moe_->counters(session);
+        return {.routed_picks = m.routed_picks, .hot_picks = m.hot_picks};
     }
 
     Counters counters() const override {
@@ -297,8 +359,30 @@ private:
             device_ = dense::open_device(p_.device);
             dram_after_open_ = dram_bytes(*device_);
         });
-        at_step(
-            "layer_stack", [&] { stack_ = dense::LayerStack::open(*device_, *dir_, p_.dense, *moe_, engram_.get()); });
+        rows_ = p_.dense.sessions > 1;
+        const std::string stack_step = rows_ ? "layer_stack (sessions=" + std::to_string(p_.dense.sessions) +
+                                                   ", context_length=" + std::to_string(p_.dense.context_length) + ")"
+                                             : std::string("layer_stack");
+        at_step(stack_step, [&] { stack_ = dense::LayerStack::open(*device_, *dir_, p_.dense, *moe_, engram_.get()); });
+        const double kv_mib = static_cast<double>(stack_->memory().kv_all()) / static_cast<double>(1 << 20);
+        std::array<std::uint32_t, kLayers> slots{};
+        for (int l = 0; l < kLayers; ++l) {
+            slots[static_cast<std::size_t>(l)] = moe_->cache().slots(l).count;
+        }
+        if (const auto failure =
+                slot_floor_failure(p_.cache.budget_mib, p_.dense.sessions, p_.dense.context_length, kv_mib, slots)) {
+            throw DeviceError(*failure);
+        }
+        const std::size_t step_rows = std::max<std::size_t>(static_cast<std::size_t>(p_.dense.chunk_tokens), kStepRows);
+        if (rows_) {
+            row_tokens_.resize(kStepRows);
+            row_sessions_.resize(step_rows);
+            row_positions_.resize(step_rows);
+            row_modes_.resize(step_rows);
+            logit_rows_.resize(kStepRows);
+            samples_.resize(kStepRows);
+        }
+        last_row_.fill(-1);
         at_step("info", [&] {
             const Tokenizer& t = codec_->tokenizer();
             if (t.vocab_size() != static_cast<std::size_t>(kLogitColumns)) {
@@ -306,18 +390,18 @@ private:
                     "the tokenizer has " + std::to_string(t.vocab_size()) + " tokens, the model " +
                     std::to_string(kLogitColumns) + " logit columns");
             }
-            std::uint32_t slots = 0;
-            for (int l = 0; l < kLayers; ++l) {
-                slots += moe_->cache().slots(l).count;
+            std::uint32_t total = 0;
+            for (const std::uint32_t n : slots) {
+                total += n;
             }
             info_ = ModelInfo{
                 .vocab = kLogitColumns,
                 .bos = t.bos(),
                 .eos = t.eos(),
                 .max_context = p_.dense.context_length,
-                .kv_mib = static_cast<double>(stack_->memory().kv) / static_cast<double>(1 << 20),
-                .cache_slots = slots,
-                .sessions = 1,
+                .kv_mib = kv_mib,
+                .cache_slots = total,
+                .sessions = p_.dense.sessions,
                 .chunk_tokens = p_.dense.chunk_tokens};
         });
     }
@@ -369,21 +453,118 @@ private:
         dir_.reset();
     }
 
-    static void one_session(std::int32_t session) {
-        if (session != 0) {
-            throw std::logic_error("session " + std::to_string(session) + ": one session until DEVICE-BACKEND");
+    // sessions > 1: one 32-row step of the parts' rows in their order (SCHEDULER's: score, prompt, decode), each row
+    // at its Session's position (docs/architecture.md § 8.2.4); the score parts' logits copied from one readback.
+    void window_rows(std::span<const Part> parts) {
+        if (parts.empty()) {
+            throw std::invalid_argument("window: no parts");
+        }
+        std::size_t n = 0;
+        std::uint32_t seen = 0;
+        bool score = false;
+        for (const Part& part : parts) {
+            check_session(part.session);
+            if ((seen >> part.session & 1U) != 0) {
+                throw std::invalid_argument("window: two parts of session " + std::to_string(part.session));
+            }
+            seen |= 1U << part.session;
+            check_part(part);
+            n += part.ids.size();
+            score = score || part.kind == PartKind::score;
+        }
+        if (n > kStepRows) {
+            throw std::invalid_argument("window: " + std::to_string(n) + " rows, more than 32");
+        }
+        std::size_t r = 0;
+        last_row_.fill(-1);
+        for (const Part& part : parts) {
+            const std::int64_t start = stack_->position(part.session);
+            const dense::Mode mode = part.kind == PartKind::decode  ? dense::Mode::Decode
+                                     : part.kind == PartKind::score ? dense::Mode::Score
+                                                                    : dense::Mode::Prefill;
+            for (std::size_t i = 0; i < part.ids.size(); ++i, ++r) {
+                row_tokens_[r] = part.ids[i];
+                row_sessions_[r] = part.session;
+                row_positions_[r] = start + static_cast<std::int64_t>(i);
+                row_modes_[r] = mode;
+                logit_rows_[r] = part.kind == PartKind::score ? 1 : 0;
+            }
+            last_row_[static_cast<std::size_t>(part.session)] = static_cast<int>(r) - 1;
+        }
+        stack_->run(dense::Step{
+            .mode = row_modes_[0],
+            .tokens = std::span<const std::int32_t>(row_tokens_).first(n),
+            .start_pos = row_positions_[0],
+            .logits = score ? dense::Logits::All : dense::Logits::None,
+            .sessions = std::span<const std::int32_t>(row_sessions_).first(n),
+            .positions = std::span<const std::int64_t>(row_positions_).first(n),
+            .modes = std::span<const dense::Mode>(row_modes_).first(n),
+            .logit_rows =
+                score ? std::span<const std::uint8_t>(logit_rows_).first(n) : std::span<const std::uint8_t>{}});
+        if (!score) {
+            return;
+        }
+        const std::span<const float> rows = stack_->logits();
+        std::size_t want = 0;
+        for (const Part& part : parts) {
+            want += part.logits.size();
+        }
+        check_read_back(rows.size(), want);
+        std::size_t at = 0;
+        for (const Part& part : parts) {
+            std::copy_n(rows.begin() + static_cast<std::ptrdiff_t>(at), part.logits.size(), part.logits.begin());
+            at += part.logits.size();
         }
     }
 
-    void check_feed(std::span<const std::int32_t> ids, const char* what) const {
+    void check_session(std::int32_t session) const {
+        if (session < 0 || session >= p_.dense.sessions) {
+            throw std::invalid_argument(
+                "session " + std::to_string(session) + " outside 0 .. " + std::to_string(p_.dense.sessions - 1));
+        }
+    }
+
+    // A part's limits: score 1-16 ids with ids × vocab logits, decode and prompt parts without; a decode part 1 id
+    // and a prompt part 1-32 at sessions > 1 (docs/architecture.md § 8.2.4 rule 4), 1-16 ids at sessions = 1 (v1).
+    void check_part(const Part& part) const {
+        check_feed(part.session, part.ids, "window");
+        const std::size_t limit = !rows_                          ? 16
+                                  : part.kind == PartKind::decode ? 1
+                                  : part.kind == PartKind::score  ? 16
+                                                                  : kStepRows;
+        if (part.ids.size() > limit) {
+            throw std::invalid_argument(
+                "window: a part of " + std::to_string(part.ids.size()) + " ids, more than " + std::to_string(limit));
+        }
+        const std::size_t want =
+            part.kind == PartKind::score ? part.ids.size() * static_cast<std::size_t>(kLogitColumns) : 0;
+        if (part.logits.size() != want) {
+            throw std::invalid_argument(
+                "window: logits hold " + std::to_string(part.logits.size()) + " values, not " + std::to_string(want));
+        }
+    }
+
+    static void check_read_back(std::size_t got, std::size_t want) {
+        if (got != want) {
+            throw std::invalid_argument(
+                "window: the stack read back " + std::to_string(got) + " values, not " + std::to_string(want));
+        }
+    }
+
+    void check_feed(std::int32_t session, std::span<const std::int32_t> ids, const char* what) const {
         if (ids.empty()) {
             throw std::invalid_argument(std::string(what) + ": no ids");
         }
-        if (stack_->position() + static_cast<std::int64_t>(ids.size()) > p_.dense.context_length) {
+        const std::int64_t at = stack_->position(session);
+        if (at + static_cast<std::int64_t>(ids.size()) > p_.dense.context_length) {
             throw std::invalid_argument(
-                std::string(what) + ": position " + std::to_string(stack_->position()) + " + " +
-                std::to_string(ids.size()) + " ids exceeds context_length " + std::to_string(p_.dense.context_length));
+                std::string(what) + ": position " + std::to_string(at) + " + " + std::to_string(ids.size()) +
+                " ids exceeds context_length " + std::to_string(p_.dense.context_length));
         }
+    }
+
+    static dense::Sampling dense_sampling(const Sampling& s) {
+        return {.temperature = s.temperature, .top_p = s.top_p, .top_k = s.top_k, .seed = s.seed};
     }
 
     DeviceParams p_;  // MoeStep refers to its placement and cache members
@@ -403,15 +584,19 @@ private:
     bool loads_started_ = false;
     std::atomic<bool> loads_reported_{false};  // set on an I/O thread
     ModelInfo info_{};
-    Picks picks_at_reset_{};
+    // sessions > 1 (picked once at open): the per-row fields of a step, allocated at open (no allocation in a step).
+    bool rows_ = false;
+    std::vector<std::int32_t> row_tokens_, row_sessions_;
+    std::vector<std::int64_t> row_positions_;
+    std::vector<dense::Mode> row_modes_;
+    std::vector<std::uint8_t> logit_rows_;
+    std::vector<dense::RowSample> samples_;
+    std::array<int, dense::kMaxSessions> last_row_{};  // each Session's row in the last step, -1 if none
 };
 
 }  // namespace
 
 std::unique_ptr<Backend> make_device_backend(const Config& c, Notices& notices) {
-    if (c.get_int("sessions") > 1) {
-        throw DeviceError("sessions " + std::to_string(c.get_int("sessions")) + ": the device serves 1 session");
-    }
     return std::make_unique<DeviceBackend>(device_params(c), notices);
 }
 

@@ -62,7 +62,7 @@ Every line on every stream is one JSON object with a `type`. Request ids are str
 | type | Fields (all also carry `t`, seconds since the process started) |
 |---|---|
 | `config` | `protocol` (1), `version`, `build` {`ttiom_commit`, `ttiom_dirty`, `tt_metal_commit`}, `config` (every key, flat, dotted), `source` per key (`default`, `file`, `set`, `reproducible`) |
-| `ready` | `startup_ms`, `kv_mib`, `cache_slots`, `vocab` |
+| `ready` | `startup_ms`, `kv_mib` (the KV of all sessions, the index keys' TILE copies included: `LayerStack::memory().kv_all()`), `cache_slots`, `vocab` |
 | `cache_loaded` | `ms`, `experts`, `failed`; exactly once, also with 0 slots |
 | `warning` | `code`, `message` |
 | `error` | `code`, `message`, `id` when known |
@@ -109,7 +109,7 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 |---|---|---|
 | `model_dir` | path, `$TTIOM_MODEL_DIR` | LOADER: `ModelDir::open(model_dir, MapMode::map)`; resolves the profile paths |
 | `context_length` | int 1–131072, 131072 | per session: DENSE: `dense::Config::context_length` (each session's KV); each request's limits. With `cache.budget_mib` "auto", a KV of `sessions` × `context_length` that leaves the Expert Cache below the Policy's slot floor is `startup_failed`, exit 3 (the device backend's check) |
-| `sessions` | int 1–32, 1 | ENGINE: how many requests run at once (§ Protocol); DEVICE: `dense::Config::sessions`, the KV per session and the same "auto" budget check as `context_length`. 1 is v1. Until 002-ENGINE/BATCH/DEVICE-BACKEND the device backend serves only 1 (`startup_failed` otherwise) |
+| `sessions` | int 1–32, 1 | ENGINE: how many requests run at once (§ Protocol); DEVICE: `dense::Config::sessions`, the KV per session and the same "auto" budget check as `context_length`. 1 is v1 |
 | `reproducible` | bool, false | MOE: `MoeOptions::reproducible` (static policy, blocking initial load, freeze); ENGINE (sampling); CONFIG forces `placement.profile.shipped_only` |
 | `step_timeout_ms` | int ≥ 1000, 120000 | the step watchdog |
 | `device.id` | int ≥ 0, 0 | DENSE: `DeviceConfig::device_id` (`open_device`) |
@@ -172,7 +172,7 @@ Startup order in `main`:
 2. Move every thread already running (Tracy's, started when the program loads) to `threads.aux_cpus`, then pin the main thread, the Step Thread, to `threads.step_cpu`. An error of either is `bad_config` naming the key.
 3. Block SIGTERM and SIGINT, ignore SIGPIPE; start the signal thread and the watchdog thread.
 4. Start the stdin reader: requests queue from here on.
-5. Build the backend (`src/engine/device_backend.cpp`), in this order: open the Model Directory (Host Variants mapped); start the lock thread (mask `engram.cpus`), which locks the Host Variants in the background (`memory_lock_failed` on a failure); the tokenizer; the Cold Expert pool, the Usage Profile and the trace; `MoeStep` and `EngramStage`; open the device; `LayerStack::open`, which uploads the dense weights and allocates the KV cache, the Engram stage's buffers and the Expert Cache last. A failure is `startup_failed`, exit 3, its message starting with the step (`model_dir: …`, `device: …`, `layer_stack: …`).
+5. Build the backend (`src/engine/device_backend.cpp`), in this order: open the Model Directory (Host Variants mapped); start the lock thread (mask `engram.cpus`), which locks the Host Variants in the background (`memory_lock_failed` on a failure); the tokenizer; the Cold Expert pool, the Usage Profile and the trace; `MoeStep` and `EngramStage`; open the device; `LayerStack::open`, which uploads the dense weights and allocates the KV cache of `sessions` × `context_length`, the Engram stage's buffers and the Expert Cache last, which under the "auto" `cache.budget_mib` takes the rest. A failure is `startup_failed`, exit 3, its message starting with the step (`model_dir: …`, `device: …`, `layer_stack: …`; at `sessions` > 1 `layer_stack (sessions=S, context_length=C): …`). Under "auto", a Placement whose smallest layer has fewer than 2 Expert Cache slots (`docs/architecture.md` § 8.2.1) is `startup_failed` too: `cache: sessions=S × context_length=C take K MiB of KV and leave N Expert Cache slots (…), below the floor …; lower sessions or context_length`.
 6. `ready`; then the initial Hot Experts load in the background, then `cache_loaded`. In Reproducible Mode the load blocks and `cache_loaded` comes before `ready`.
 
 A signal during startup is held: once serving starts, the queued requests end with `cancel` and the engine exits 0. The startup itself is not interrupted.

@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <initializer_list>
 #include <optional>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -23,6 +24,7 @@ using ttiom::engine::CpuTopology;
 using ttiom::engine::device_params;
 using ttiom::engine::DeviceParams;
 using ttiom::engine::make_cold_pool;
+using ttiom::engine::slot_floor_failure;
 
 namespace {
 
@@ -184,6 +186,45 @@ TEST_SUITE("device") {
         CHECK(p.placement.profile.shipped == std::filesystem::path("/s/p"));
         CHECK(!device_params(with_sets({"model_dir=/m", "cache.budget_mib=5000", "cache.budget_mib=auto"}))
                    .cache.budget_mib.has_value());
+    }
+
+    TEST_CASE("device_params: sessions and the per-session context_length") {
+        const DeviceParams p = device_params(with_sets({"model_dir=/m", "sessions=4", "context_length=16384"}));
+        CHECK(p.dense.sessions == 4);
+        CHECK(p.dense.context_length == 16384);
+        CHECK(device_params(with_sets({"model_dir=/m"})).dense.sessions == 1);
+    }
+
+    // docs/architecture.md § 8.2.1: under "auto", a smallest layer below 2 slots fails startup.
+    TEST_CASE("slot_floor_failure: the floor of 2 slots in every layer, under the \"auto\" budget only") {
+        const std::optional<std::uint64_t> automatic;
+        std::vector<std::uint32_t> layers(40, 2);
+        CHECK_FALSE(slot_floor_failure(automatic, 4, 16384, 331.75, layers).has_value());
+        std::vector<std::uint32_t> high(40, 15);
+        CHECK_FALSE(slot_floor_failure(automatic, 1, 131072, 527.6, high).has_value());
+
+        layers[7] = 1;
+        const std::optional<std::string> one = slot_floor_failure(automatic, 30, 131072, 13500.4, layers);
+        REQUIRE(one.has_value());
+        const std::string& m = *one;
+        CHECK(m.rfind("cache: ", 0) == 0);
+        CHECK(m.find("sessions=30") != std::string::npos);
+        CHECK(m.find("context_length=131072") != std::string::npos);
+        CHECK(m.find("13500 MiB") != std::string::npos);
+        CHECK(m.find("79 Expert Cache slots") != std::string::npos);
+        CHECK(m.find("(1 in layer 7)") != std::string::npos);
+        CHECK(m.find("below the floor of 2 in every layer (80)") != std::string::npos);
+        CHECK(m.find("lower sessions or context_length") != std::string::npos);
+
+        std::vector<std::uint32_t> zero(40, 1);
+        zero[0] = 0;
+        const std::optional<std::string> z = slot_floor_failure(automatic, 32, 131072, 14446.0, zero);
+        REQUIRE(z.has_value());
+        CHECK(z->find("39 Expert Cache slots (0 in layer 0)") != std::string::npos);
+
+        const std::vector<std::uint32_t> none(40, 0);
+        CHECK_FALSE(slot_floor_failure(std::optional<std::uint64_t>(0), 32, 131072, 14446.0, none).has_value());
+        CHECK_FALSE(slot_floor_failure(std::optional<std::uint64_t>(5000), 4, 16384, 331.75, none).has_value());
     }
 
     // engine_startup's first run: "thread pool: ThreadPool: CPU 2 is outside the process's CPU affinity", the Step

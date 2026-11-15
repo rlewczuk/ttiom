@@ -128,6 +128,16 @@ ttiom_add_test(NAME engine_learned COMMAND test_engine_model --test-case=learned
 # kernel-compile line also held build/ttiom's logs: these figures count the logs twice.
 ttiom_add_test(NAME engine_cancel COMMAND test_engine_model --test-case=cancel
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# DEVICE-BACKEND: four staggered requests at sessions=4 × 16K, the 1,000-token one alone, then 32 × 128K under
+# the slot floor (startup_failed).
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_sessions4$'
+# 203.8 s of device time (2026-11-15; three startups of 35-42 s, cold kernel compiles at the new shapes; ready
+# kv_mib 331.74, cache_slots 608; run 3: 45 slots, 0 in layer 1; load 2.6 at start, 4.6 at end, I/O full avg60
+# 0.09 at start, 19 at end from the run's own model reads), 2.2 MiB written: 0 by the case, 2.2 MiB of tt-metal's
+# logs, besides a cold compile's 142.7 MiB of temporaries and 102.6 MiB of tt-metal's kernel cache.
+ttiom_add_test(NAME engine_sessions4 COMMAND test_engine_model --test-case=sessions4
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^engine_128k$'
 # LONG-CONTEXT: one 130,022-token prefill at context_length 131072: 1718 s of device time (2026-11-08;

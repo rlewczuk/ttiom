@@ -96,7 +96,7 @@ TEST_SUITE("engram_bench") {
         const auto start_time = std::chrono::system_clock::now();
         dense::ModelStack model(dir);
         std::unique_ptr<ttiom::dense::LayerStack>& stack = model.stack;
-        const engram::EngramStage& stage = model.engram;
+        const engram::EngramStage& stage = *model.engram;
 
         const auto span = std::span<const std::int32_t>(tokens);
         std::vector<Step> steps;

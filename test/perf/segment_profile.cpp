@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// segment_profile (docs/PERF.md § Decode segments): runs the decode Traced Segments of the 40-layer stack at Config{}
-// (zero MoE hook, the real Engram hook) under tt-metal's device profiler and writes a run directory for
+// segment_profile (docs/PERF.md § Decode segments): runs the decode Traced Segments of the 40-layer stack (Config{} or
+// the options' sessions and context; zero MoE hook, the real or the zero Engram hook), one Session decoding alone at a
+// chosen slot and position, under tt-metal's device profiler and writes a run directory for
 // python -m ttiom.perf.segment_report. It records what the profiler measures and does no timing analysis of its own.
 // Its own main: it strips the runner's options, sets the profiler's environment and runs itself again (tt-metal reads
 // TT_METAL_PROFILER_DIR in static initializers), then doctest runs the one case, so dense::device() and its
@@ -29,6 +30,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <span>
@@ -76,12 +78,15 @@ struct Options {
     std::optional<std::filesystem::path> out;
     int program_support =
         20000;  // TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT: programs per core between reads (a step: 13,143)
+    int sessions = 1, slot = 0, position = 0;  // the measured Session: its slot and its first Decode position
+    std::int64_t context = ttiom::dense::Config{}.context_length;
+    bool zero_engram = false;
 };
 
 Options options;
 std::vector<std::string> args_seen;  // the runner's options as given, for config.json
 
-int to_int(const std::string& option, const std::string& value) {
+int to_int(const std::string& option, const std::string& value, int min = 1) {
     std::size_t used = 0;
     int n = 0;
     try {
@@ -89,8 +94,9 @@ int to_int(const std::string& option, const std::string& value) {
     } catch (const std::exception&) {
         used = 0;
     }
-    if (used != value.size() || n < 1) {
-        throw std::invalid_argument(option + " needs a positive integer, not '" + value + "'");
+    if (used != value.size() || n < min) {
+        throw std::invalid_argument(
+            option + " needs " + (min == 0 ? "a non-negative" : "a positive") + " integer, not '" + value + "'");
     }
     return n;
 }
@@ -134,6 +140,20 @@ std::vector<std::string> parse_options(const std::vector<std::string>& args) {
             options.profiler = v == "on";
         } else if (a == "--program-support") {
             options.program_support = to_int(a, value());
+        } else if (a == "--sessions") {
+            options.sessions = to_int(a, value());
+        } else if (a == "--context") {
+            options.context = to_int(a, value());
+        } else if (a == "--slot") {
+            options.slot = to_int(a, value(), 0);
+        } else if (a == "--position") {
+            options.position = to_int(a, value(), 0);
+        } else if (a == "--engram") {
+            const std::string v = value();
+            if (v != "real" && v != "zero") {
+                throw std::invalid_argument("--engram is real or zero, not '" + v + "'");
+            }
+            options.zero_engram = v == "zero";
         } else if (a == "--out") {
             options.out = value();
         } else if (a == "--tracy") {
@@ -241,10 +261,37 @@ std::string layer_kind(const ttiom::dense::LayerTable& table, SegmentId id) {
     return kind;
 }
 
+ttiom::dense::Config stack_config() { return {.context_length = options.context, .sessions = options.sessions}; }
+
+// The Decode positions a run takes from --position: the warm-ups, the steps and the replays' base step.
+std::int64_t decode_positions() {
+    const int n_steps = options.mode == RunMode::replay ? 0 : options.steps;
+    const int n_replays = options.mode == RunMode::step ? 0 : options.replays;
+    return options.warmup + n_steps + (n_replays > 0 ? 1 : 0);
+}
+
+void check_session_options() {
+    if (options.sessions > ttiom::dense::kMaxSessions) {
+        throw std::invalid_argument("--sessions is at most " + std::to_string(ttiom::dense::kMaxSessions));
+    }
+    if (options.slot >= options.sessions) {
+        throw std::invalid_argument(
+            "--slot " + std::to_string(options.slot) + " is not below --sessions " + std::to_string(options.sessions));
+    }
+    if (options.sessions > 1 && !options.zero_engram) {
+        throw std::invalid_argument("--sessions over 1 needs --engram zero (the real Engram takes no per-row steps)");
+    }
+    if (options.position + decode_positions() > options.context) {
+        throw std::invalid_argument(
+            "--position " + std::to_string(options.position) + " + " + std::to_string(decode_positions()) +
+            " Decode positions exceed --context " + std::to_string(options.context));
+    }
+}
+
 ttiom::dense::LayerTable layer_table(const ttiom::ModelDir& dir) {
     const auto args =
         ttiom::dense::ModelArgs::parse(dir.device_pack().metadata().get<std::string>("ttiom-pack.config.inference"));
-    const ttiom::dense::Config config{};
+    const ttiom::dense::Config config = stack_config();
     return ttiom::dense::LayerTable::build(args, config.context_length, config.chunk_tokens);
 }
 
@@ -447,25 +494,25 @@ TEST_CASE("segment_profile") {
     const std::vector<SegmentId> selected = parse_segments(options.segments);
     const int n_steps = options.mode == RunMode::replay ? 0 : options.steps;
     const int n_replays = options.mode == RunMode::step ? 0 : options.replays;
-    const std::int64_t n_positions = options.warmup + n_steps + (n_replays > 0 ? 1 : 0);
-    std::vector<std::int32_t> tokens;
+    const std::int64_t first = options.position, n_positions = decode_positions();
+    // l1-inject's prompt ids, cyclically: no score or replay depends on the token values.
+    std::vector<std::int32_t> tokens(static_cast<std::size_t>(first + n_positions));
     {
         const dense::Golden g = dense::Golden::open("l1-inject");
-        if (g.n_tokens() < n_positions) {
-            throw std::runtime_error("l1-inject holds fewer tokens than the run's Decode positions");
+        for (std::size_t i = 0; i < tokens.size(); ++i) {
+            tokens[i] = g.tokens()[i % static_cast<std::size_t>(g.n_tokens())];
         }
-        tokens.assign(g.tokens().begin(), g.tokens().begin() + n_positions);
     }
     json config = r.config;
     config["load_start"] = dense::machine_state();
-    config["decode_positions"] = {0, n_positions - 1};
+    config["decode_positions"] = {first, first + n_positions - 1};
     write_json(r.out / "config.json", config);
 
     const auto open_start = clock_type::now();
     auto hook = std::make_unique<ReadingMoeHook>();
     ReadingMoeHook& reading_hook = *hook;
     reading_hook.reading = options.profiler;
-    dense::ModelStack model(dir, std::move(hook));
+    dense::ModelStack model(dir, std::move(hook), stack_config(), options.zero_engram);
     reading_hook.reading = false;
     ttiom::dense::LayerStack& stack = *model.stack;
     ttnn::MeshDevice& device = stack.device();
@@ -504,15 +551,43 @@ TEST_CASE("segment_profile") {
         p["wall_ms"] = open_ms;
         phases.push_back(p);
     }
-    std::int64_t pos = 0;
-    const auto decode = [&](std::int64_t p) {
-        stack.run(
-            {ttiom::dense::Mode::Decode,
-             std::span<const std::int32_t>(tokens).subspan(static_cast<std::size_t>(p), 1),
-             p,
-             ttiom::dense::Logits::None});
+    // Rows [p, p + n) of the measured Session in one step: per-row fields at --sessions over 1, else v1's step.
+    const auto run_rows = [&](ttiom::dense::Mode mode, std::int64_t p, int n) {
+        const std::vector<std::int32_t> row_sessions(static_cast<std::size_t>(n), options.slot);
+        std::vector<std::int64_t> row_positions(static_cast<std::size_t>(n));
+        std::iota(row_positions.begin(), row_positions.end(), p);
+        const std::vector<ttiom::dense::Mode> row_modes(static_cast<std::size_t>(n), mode);
+        ttiom::dense::Step step{
+            mode,
+            std::span<const std::int32_t>(tokens).subspan(static_cast<std::size_t>(p), static_cast<std::size_t>(n)),
+            p,
+            ttiom::dense::Logits::None};
+        if (options.sessions > 1) {
+            step.sessions = row_sessions;
+            step.positions = row_positions;
+            step.modes = row_modes;
+        }
+        stack.run(step);
         tt::tt_metal::distributed::Finish(queue);
     };
+    // The Session's first --position tokens in chunks, as alone (§ 8.2.5 rule 5: a tail of ≤ 32 rows is one
+    // short-prompt part), the profiler read after each chunk and every second eager B_L.
+    std::int64_t pos = 0;
+    reading_hook.reading = options.profiler;
+    for (int k = 0; pos < first; ++k) {
+        const auto start = clock_type::now();
+        const int n = static_cast<int>(std::min<std::int64_t>(stack_config().chunk_tokens, first - pos));
+        run_rows(ttiom::dense::Mode::Prefill, pos, n);
+        json p = read_profiler(device, r.out, rows);
+        p["name"] = "prefill chunk " + std::to_string(k);
+        p["mode"] = "warmup";
+        p["position"] = pos;
+        p["wall_ms"] = ms_since(start);
+        phases.push_back(p);
+        pos += n;
+    }
+    reading_hook.reading = false;
+    const auto decode = [&](std::int64_t p) { run_rows(ttiom::dense::Mode::Decode, p, 1); };
     for (int k = 0; k < options.warmup; ++k) {
         decode(pos++);
         json p = read_profiler(device, r.out, rows);
@@ -574,6 +649,7 @@ int main(int argc, char** argv) {
     try {
         rest = parse_options(args);
         parse_segments(options.segments);
+        check_session_options();
         if (options.list) {
             return list_segments();
         }
@@ -610,6 +686,11 @@ int main(int argc, char** argv) {
             {"steps", options.steps},
             {"warmup", options.warmup},
             {"segments", options.segments},
+            {"sessions", options.sessions},
+            {"context_length", options.context},
+            {"slot", options.slot},
+            {"position", options.position},
+            {"engram", options.zero_engram ? "zero" : "real"},
             {"profiler", options.profiler},
             {"tracy", options.tracy},
             {"env", set_profiler_env(r.out)},

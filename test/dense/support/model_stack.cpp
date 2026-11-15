@@ -39,9 +39,22 @@ std::string machine_state() {
     return std::format("1-min load {}, io full avg60 {}", load, io);
 }
 
-ModelStack::ModelStack(const ttiom::ModelDir& dir, std::unique_ptr<ZeroMoeHook> moe_) :
+namespace {
+
+// The real Engram stage, opened into `engram`, or the zero hook.
+ttiom::dense::EngramHook* engram_hook(
+    const ttiom::ModelDir& dir, bool zero, std::optional<ttiom::engram::EngramStage>& engram, ZeroEngramHook& zeros) {
+    if (zero) {
+        return &zeros;
+    }
+    return &engram.emplace(dir.engram(), ttiom::engram::Config{});
+}
+
+}  // namespace
+
+ModelStack::ModelStack(
+    const ttiom::ModelDir& dir, std::unique_ptr<ZeroMoeHook> moe_, const ttiom::dense::Config& config, bool zero) :
     moe(std::move(moe_)),
-    engram(dir.engram(), ttiom::engram::Config{}),
-    stack(ttiom::dense::LayerStack::open(device(), dir, ttiom::dense::Config{}, *moe, &engram)) {}
+    stack(ttiom::dense::LayerStack::open(device(), dir, config, *moe, engram_hook(dir, zero, engram, zero_engram))) {}
 
 }  // namespace ttiom::test::dense

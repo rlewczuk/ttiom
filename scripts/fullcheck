@@ -142,15 +142,18 @@ step_clang() {
 
 # No outer device-run: in a build configured with TTIOM_TEST_TAKE_LOCKS=ON, the test guard
 # runs each test that declares locks through its own, so each device or ram hold is one
-# test. Every test has its own timeout; the 7.5 h limit only stops a runaway: the two profile
-# pytests' deadlines alone, each with its 3600 s lock-wait budget, add up to ~4.3 h. The JUnit
-# file keeps every test's output and time, the skipped ones' too.
+# test. Every test has its own timeout; the limit only stops a runaway. 27,500 s >= 1.2 x the
+# measured device time of every model entry, 22,889 s (1.2 x = 27,467 s): the model label's
+# 11,506 s of 2026-11-08 (002-ENGINE/EVAL/FULL-TESTS) plus what it did not run then:
+# pytest_model_ram's 4,501 s, segment_profile 97 s, opbench 21 s, engine_sessions4 204 s,
+# dense_sessions_model 232 s and the batch_* entries' 6,328 s (their registrations; batch_repro
+# 1,846 s). The JUnit file keeps every test's output and time, the skipped ones' too.
 step_full() {
     local log=$1 b=$out/full
     configure_build "$b" "$log" -DTTIOM_TEST_TAKE_LOCKS=ON || return 2
     local writes=$out/full-writes.tsv rc
     rm -f "$writes"
-    TTIOM_TEST_WRITES=$writes run "$log" timeout -k 60 27000 ctest --test-dir "$b" --output-on-failure \
+    TTIOM_TEST_WRITES=$writes run "$log" timeout -k 60 27500 ctest --test-dir "$b" --output-on-failure \
         --no-tests=error --test-output-size-passed 1048576 --output-junit "$out/full.junit.xml"
     rc=$?
     "$here/test-writes" "$writes" >> "$log"

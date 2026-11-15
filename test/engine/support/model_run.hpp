@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -56,7 +57,8 @@ struct EngineRun {
     int exit_code = 0;
     bool killed = false;
     double seconds = 0;
-    std::vector<nlohmann::json> out, err;  // every line, parsed, in order
+    std::vector<nlohmann::json> out, err;               // every line, parsed, in order
+    std::vector<Subprocess::Clock::time_point> out_at;  // when the parent read each out line
 
     std::vector<nlohmann::json> of(std::string_view type, bool on_err = true) const {
         std::vector<nlohmann::json> r;
@@ -161,6 +163,7 @@ inline EngineRun run_engine(
     }
     for (const auto& l : f.out) {
         run.out.push_back(parse_line(l.text, "stdout"));
+        run.out_at.push_back(l.at);
     }
     for (const auto& l : f.err) {
         run.err.push_back(parse_line(l.text, "stderr"));
@@ -209,6 +212,40 @@ inline void check_unchanged_since(const std::filesystem::path& dir, std::filesys
         const auto t = std::filesystem::last_write_time(e.path(), ec);
         CHECK_MESSAGE((ec || t <= t0), e.path().string() << " changed during the run");
     }
+}
+
+// Removes the RunDir (and so its learned profile) on every path, pass or fail (MODEL Decision 3), after copying
+// the run's lines to $TMPDIR/ttiom-engine-model-<name>-lines/, which the next run of the case replaces.
+class KeptRunDir {
+public:
+    explicit KeptRunDir(const std::string& name) :
+        lines_(std::filesystem::temp_directory_path() / ("ttiom-engine-model-" + name + "-lines")) {}
+    ~KeptRunDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(lines_, ec);
+        std::filesystem::create_directories(lines_, ec);
+        for (const char* f : {"stdout.jsonl", "stderr.jsonl"}) {
+            std::filesystem::copy_file(dir.path / f, lines_ / f, ec);
+        }
+        std::filesystem::remove_all(dir.path, ec);
+    }
+    KeptRunDir(const KeptRunDir&) = delete;
+    KeptRunDir& operator=(const KeptRunDir&) = delete;
+
+    const RunDir dir;
+
+private:
+    std::filesystem::path lines_;
+};
+
+inline std::vector<std::int32_t> token_ids(const EngineRun& r, const std::string& id) {
+    std::vector<std::int32_t> ids;
+    for (const auto& j : r.of("token", false)) {
+        if (j.value("id", "") == id) {
+            ids.push_back(j.at("token").get<std::int32_t>());
+        }
+    }
+    return ids;
 }
 
 }  // namespace ttiom::test::engine

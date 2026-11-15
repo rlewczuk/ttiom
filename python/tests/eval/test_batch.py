@@ -1,0 +1,279 @@
+# SPDX-License-Identifier: Apache-2.0
+"""ttiom-eval batch-speed and batch-quality (002-ENGINE/BATCH/TESTS): the committed prompt set against spec § Prompts,
+the speed arithmetic on hand-made timestamps, and both reports --fake against build/ttiom --fake-backend."""
+
+import hashlib
+import json
+from collections import Counter
+
+import pytest
+
+from ttiom.eval import batch, prompt
+from ttiom.eval.batch import Timeline
+from ttiom.eval.runs import RunError
+
+# --- the prompt set
+
+
+def test_the_committed_file_is_the_formula():
+    data = json.loads(batch.PROMPTS.read_text())
+    assert data["version"] == "v1"
+    assert data["sha256"] == hashlib.sha256(prompt.IDS.read_bytes()).hexdigest()
+    assert batch.PROMPTS.read_text() == batch.prompts_json()
+    lengths = [e["tokens"] for e in data["prompts"]]
+    assert len(lengths) == 32 == len(set(lengths))
+    assert (min(lengths), max(lengths), sum(lengths)) == (100, 2000, 33585)
+    assert [e["start_s"] for e in data["prompts"]] == list(range(32))
+    # i = 3 by hand: tokens 100 + ⌊1900 · 7 / 31⌋ = 529, offset 3063 mod 7664
+    assert data["prompts"][3] == {"tokens": 529, "offset": 3063, "start_s": 3}
+
+
+def test_prompts_are_bos_then_the_speed_prompt_slice():
+    ps = batch.read_prompts()
+    ids = prompt.read_prompt()
+    assert [len(p) for p in ps] == [e["tokens"] for e in batch.entries()]
+    assert ps[3] == [0, *ids[3064:3592]]
+    assert all(p[0] == prompt.BOS for p in ps)
+
+
+def _write(tmp_path, data) -> object:
+    path = tmp_path / "batch-prompts.json"
+    path.write_text(json.dumps(data))
+    return path
+
+
+def test_a_changed_entry_raises(tmp_path):
+    data = json.loads(batch.PROMPTS.read_text())
+    data["prompts"][5]["offset"] += 1
+    with pytest.raises(RunError, match="formula"):
+        batch.read_prompts(_write(tmp_path, data))
+
+
+def test_a_changed_sha_raises(tmp_path):
+    data = json.loads(batch.PROMPTS.read_text())
+    data["sha256"] = "0" * 64
+    with pytest.raises(RunError, match="sha256"):
+        batch.read_prompts(_write(tmp_path, data))
+
+
+def test_a_changed_ids_file_raises(tmp_path):
+    ids = tmp_path / "ids.json"
+    ids.write_bytes(prompt.IDS.read_bytes() + b"\n")
+    with pytest.raises(RunError, match="sha256"):
+        batch.read_prompts(ids_path=ids)
+
+
+# --- the arithmetic
+
+# A: written at 0 s, tokens at 1-5 s; B: written at 0.5 s, tokens at 2.5, 3.5, 4.5 and 6 s. W = (2.5, 5.5]: A's
+# tokens at 3, 4, 5 (ms 20, 30, 40), B's at 3.5, 4.5 (ms 5, 15).
+A = Timeline(0.0, [1.0, 2.0, 3.0, 4.0, 5.0], [1000, 10, 20, 30, 40], 5.5, {})
+B = Timeline(0.5, [2.5, 3.5, 4.5, 6.0], [2000, 5, 15, 25], 6.5, {})
+
+
+def test_window_from_the_last_first_token_to_the_first_final():
+    assert batch.window([A, B]) == (2.5, 5.5)
+
+
+def test_speed_figures_by_hand():
+    f = batch.speed_figures([A, B], min_tokens=2)
+    assert f["aggregate_tok_s"] == pytest.approx(5 / 3)
+    assert f["per_session"]["window_tokens"] == [3, 2]
+    assert f["per_session"]["tok_s"] == pytest.approx([1000 / 30, 1000 / 10])
+    assert f["session_tok_s_median"] == pytest.approx((1000 / 30 + 100) / 2)
+    # pooled ms 5, 15, 20, 30, 40: p10 = 5 + 0.4 · 10, p90 = 30 + 0.6 · 10
+    assert (f["decode_ms_p10"], f["decode_ms_p50"], f["decode_ms_p90"]) == pytest.approx((9, 20, 36))
+    assert f["per_session"]["ttft_ms"] == pytest.approx([1000, 2000])
+    assert (f["ttft_ms_p50"], f["ttft_ms_max"]) == pytest.approx((1500, 2000))
+    assert f["window_s"] == 3.0
+
+
+def test_a_short_window_names_the_session():
+    with pytest.raises(RunError, match="session 1: 2 tokens in the window, fewer than 3"):
+        batch.speed_figures([A, B], min_tokens=3)
+    assert batch.MIN_WINDOW_TOKENS == 128
+    with pytest.raises(RunError, match="fewer than 128"):
+        batch.speed_figures([A, B])
+
+
+def test_hot_share():
+    s = [{"stats": {"hot_picks": 3, "routed_picks": 4}}, {"stats": {"hot_picks": 1, "routed_picks": 12}}]
+    assert batch.hot_share(s) == 4 / 16
+    assert batch.hot_share([{"stats": {"hot_picks": 0, "routed_picks": 0}}]) is None
+
+
+# --- the reports --fake
+
+SPEED_RESULTS = [*batch.SPEED_KEYS, "per_session"]
+QUALITY_RESULTS = {*batch.QUALITY_KEYS, "segments"}
+
+
+def _cli(tmp, argv) -> int:
+    from ttiom.eval import cli
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TTIOM_DATA_DIR", str(tmp / "data"))
+        return cli.main(argv)
+
+
+@pytest.fixture(scope="module")
+def speed(engine_bin, tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("batch-speed")
+    out = tmp / "out"
+    # 1 ms a step, so that the client's stamps follow the engine's steps
+    argv = ["batch-speed", "--fake", "--engine", str(engine_bin), "--out", str(out), "--set", "fake.step_ms=1"]
+    assert _cli(tmp, argv) == 0
+    return tmp, out, json.loads((out / "summary.json").read_text())
+
+
+def test_batch_speed_report(speed):
+    tmp, out, summary = speed
+    assert summary["kind"] == "batch-speed"
+    assert [c["name"] for c in summary["configs"]] == ["sessions-1", "sessions-8", "sessions-32"]
+    for c, (n, context) in zip(summary["configs"], batch.SPEED_CONFIGS, strict=True):
+        r = c["results"]
+        assert list(r) == SPEED_RESULTS
+        assert (r["sessions"], r["context_length"]) == (n, context)
+        assert (c["config"]["sessions"], c["config"]["context_length"]) == (n, context)
+        assert c["config"]["placement.profile.shipped_only"] is True
+        assert (r["kv_mib"], r["cache_slots"]) == (0.0, 0)  # the fake's ready
+        assert all(len(v) == n for v in r["per_session"].values())
+        assert min(r["per_session"]["window_tokens"]) >= batch.MIN_WINDOW_TOKENS
+        assert r["decode_ms_p10"] <= r["decode_ms_p50"] <= r["decode_ms_p90"]
+        assert r["ttft_ms_p50"] <= r["ttft_ms_max"] and r["aggregate_tok_s"] > 0
+        assert 0 <= r["hot_share"] <= 1
+        assert (out / c["name"] / "engine.stderr.jsonl").is_file()
+    [line] = (tmp / "data" / "eval" / "history.jsonl").read_text().splitlines()
+    assert json.loads(line)["kind"] == "batch-speed"
+    assert "| 32 | 4096 |" in (out / "summary.md").read_text()
+
+
+def _ids_file(path):
+    from ttiom.quality.ids import SEGMENTS
+
+    segs = [{"name": name, "ids": [1000 * k + 37 * i for i in range(60)]} for k, name in enumerate(SEGMENTS)]
+    path.write_text(json.dumps({"version": "v1", "seg_tokens": 60, "segments": segs}))
+    return path
+
+
+@pytest.fixture(scope="module")
+def quality(engine_bin, tmp_path_factory):
+    from ttiom.client import Engine
+    from ttiom.eval.runs import fake_ids
+    from ttiom.eval.scoring import score_segments
+    from ttiom.quality.rows import write_rows
+
+    from .conftest import T
+
+    tmp = tmp_path_factory.mktemp("batch-quality")
+    ids = _ids_file(tmp / "ids.json")
+    teacher = tmp / "teacher.tsv"
+    segments = {s["name"]: fake_ids(s["ids"]) for s in json.loads(ids.read_text())["segments"]}
+    with Engine(engine=engine_bin, fake=True) as engine:
+        engine.wait_ready(T)
+        write_rows(teacher, score_segments(engine, segments, timeout=T))
+    out = tmp / "out"
+    argv = ["batch-quality", "--fake", "--engine", str(engine_bin), "--ids", str(ids), "--teacher", str(teacher)]
+    # 16-token generators at 1 ms a step, so that some end `length` and are replaced while the scores run; whether
+    # any is still live for stop() to cancel is timing, so the Generators tests below check replacement and cancel
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(batch, "GENERATOR_TOKENS", 16)
+        assert _cli(tmp, [*argv, "--out", str(out), "--set", "fake.salt=7", "--set", "fake.step_ms=1"]) == 0
+    return out, json.loads((out / "summary.json").read_text())
+
+
+def test_batch_quality_report(quality):
+    out, summary = quality
+    assert summary["kind"] == "batch-quality"
+    configs = {c["name"]: c for c in summary["configs"]}
+    assert list(configs) == ["one-session", "idle", "loaded"]
+    assert configs["one-session"]["config"]["sessions"] == 1
+    for name in ("idle", "loaded"):
+        assert (configs[name]["config"]["sessions"], configs[name]["config"]["context_length"]) == (32, 4096)
+    for name, c in configs.items():
+        r = c["results"]
+        assert QUALITY_RESULTS <= set(r), name
+        assert r["positions"] == 5 * 59 and r["kl"] > 0  # salt 7 against the salt-0 Teacher
+        assert 0 <= r["hot_share"] <= 1
+        for f in ("engine.stderr.jsonl", "run.tsv", "compare.txt"):
+            assert (out / name / f).is_file(), f"{name}/{f}"
+        if name == "one-session":
+            assert "vs_one_session" not in r
+        else:
+            one = configs["one-session"]["results"]
+            assert r["vs_one_session"] == {"kl": r["kl"] - one["kl"], "hot_share": r["hot_share"] - one["hot_share"]}
+    loaded = configs["loaded"]["results"]
+    finishes = loaded["generator_finishes"]
+    assert set(finishes) <= {"length", "cancel"} and sum(finishes.values()) == loaded["generators"]
+    assert loaded["generators"] > batch.GENERATORS  # replaced on their finals
+    assert 0 <= loaded["generator_hot_share"] <= 1
+    md = (out / "summary.md").read_text()
+    assert "| loaded |" in md and "generations" in md
+
+
+# --- the generators against build/ttiom --fake-backend
+
+
+@pytest.fixture
+def generators(engine_bin):
+    """Generators on a fake engine of 32 sessions at 1 ms a step, with a run deadline of T."""
+    import time
+
+    from ttiom.client import Engine
+    from ttiom.eval.runs import Run
+
+    from .conftest import T
+
+    started = []
+    with Engine(engine=engine_bin, fake=True, sets=[("sessions", 32), ("fake.step_ms", 1)]) as engine:
+        engine.wait_ready(T)
+        run = Run("loaded", engine, time.monotonic() + T)
+
+        def start():
+            started.append(batch.Generators(run, batch._cut_prompts(True)))
+            return started[-1]
+
+        yield start
+        engine.close(timeout=0)  # a failed test's generations end on the engine's exit, not on their 100 s
+        for gens in started:
+            for t in gens._threads:
+                t.join(T)
+
+
+def _until(predicate, what):
+    import time
+
+    from .conftest import T
+
+    deadline = time.monotonic() + T
+    while not predicate():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.005)
+
+
+def test_generators_replace_each_generation_on_its_final(generators, monkeypatch):
+    monkeypatch.setattr(batch, "GENERATOR_TOKENS", 4)
+    gens = generators()
+    _until(lambda: gens.generations > 2 * gens.count, f"{gens.generations} generations, no replacement")
+    gens.stop()
+    finishes = Counter(f["finish_reason"] for f in gens.finals)
+    assert set(finishes) <= {"length", "cancel"} and sum(finishes.values()) == gens.generations
+    assert finishes["length"] >= gens.generations - gens.count  # only the live ones may end cancel
+
+
+def test_generators_stop_cancels_every_live_generation(generators, monkeypatch):
+    import threading
+
+    from .conftest import T
+
+    # 100,000 tokens at 1 ms a step take 100 s: none ends before stop(), so each final is stop()'s cancel; none
+    # of the threads reaches _body's own stop check, which only a new generation passes
+    monkeypatch.setattr(batch, "GENERATOR_TOKENS", 100_000)
+    gens = generators()
+    gens.wait_started()
+    stopper = threading.Thread(target=gens.stop)
+    stopper.start()
+    stopper.join(T / 2)  # without the cancels, stop() waits until the generations time out at the run's deadline
+    assert not stopper.is_alive(), "stop() did not end the live generations"
+    assert gens.generations == gens.count
+    assert [f["finish_reason"] for f in gens.finals] == ["cancel"] * gens.count

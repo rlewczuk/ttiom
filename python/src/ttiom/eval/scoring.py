@@ -22,15 +22,18 @@ def row(event: dict) -> Row:
 
 
 def score_segments(
-    engine: Engine, segments: Mapping[str, Sequence[int]], timeout: float | None = None
+    engine: Engine, segments: Mapping[str, Sequence[int]], timeout: float | None = None, finals: list | None = None
 ) -> dict[str, list[Row]]:
     """One score request per segment, in order, all within timeout seconds. A request whose positions are not
-    exactly 0 … len - 2 raises RunError."""
+    exactly 0 … len - 2 raises RunError. Each request's final is appended to finals when given."""
     deadline = None if timeout is None else time.monotonic() + timeout
     out = {}
     for name, ids in segments.items():
         left = None if deadline is None else max(0.0, deadline - time.monotonic())
-        events = engine.score(ids, timeout=left).events  # sorted by pos
+        score = engine.score(ids, timeout=left)
+        events = score.events  # sorted by pos
+        if finals is not None:
+            finals.append(score.final)
         got = [e["pos"] for e in events]
         if got != list(range(len(ids) - 1)):
             raise RunError(f"segment {name}: {len(got)} score rows for {len(ids)} ids, need positions 0-{len(ids) - 2}")

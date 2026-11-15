@@ -19,6 +19,8 @@ add_executable(test_engine
         test_foreign_output.cpp
         test_passkey.cpp
         test_engine_passage.cpp
+        test_engine_batch_host.cpp
+        support/batch_run.hpp
         support/engine_harness.hpp
         support/passage.hpp
         support/subprocess.hpp
@@ -56,6 +58,8 @@ ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LAB
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
 ttiom_add_test(NAME host_engine_sessions COMMAND test_engine --test-suite=sessions LABEL host)
+# The batch_* model entries' default check (BATCH/TESTS): their four bodies on --fake-backend at sessions=8.
+ttiom_add_test(NAME host_engine_batch COMMAND test_engine --test-suite=batch LABEL host)
 # engine_128k's default check (LONG-CONTEXT): the only case of test_engine that reads $TTIOM_ISTA_DIR.
 ttiom_add_test(NAME host_engine_passkey COMMAND test_engine --test-suite=passkey LABEL host NEEDS TTIOM_ISTA_DIR)
 # engine_score's and engine_cancel's default check (MODEL): test/data/engine/passage.txt's token count.
@@ -69,6 +73,8 @@ ttiom_add_test(NAME host_engine_grep COMMAND sh -c "! grep -rE 'TTIOM_(CHECKPOIN
 add_executable(test_engine_model
         test_engine_model.cpp
         test_engine_128k.cpp
+        test_engine_batch.cpp
+        support/batch_run.hpp
         support/model_run.hpp
         support/passage.hpp
         support/subprocess.hpp
@@ -148,3 +154,61 @@ ttiom_add_test(NAME engine_sessions4 COMMAND test_engine_model --test-case=sessi
 # host_engine_passkey and host_engine_requests' 131,056-token case.
 ttiom_add_test(NAME engine_128k COMMAND test_engine_model --test-case=128k
                LABEL model TIMEOUT 21600 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+
+# BATCH/TESTS: the 32 committed prompts at sessions=32 × context_length 4096 (support/batch_run.hpp; default check
+# host_engine_batch).
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram -- ctest --preset model -R '^batch_concurrent$'
+# 578.5 s of device time (2026-11-15; startup 16 s, ready kv_mib 728.65, cache_slots 589; cold kernel compiles at the
+# new shapes; load 3.1 at start, 14.5 at end, I/O full avg60 0.12 at start, 0.00 at end), 0 MiB written by the case,
+# 3.5 MiB of tt-metal's logs, besides a cold compile's 87.3 MiB of temporaries and 62.7 MiB of its kernel cache.
+ttiom_add_test(NAME batch_concurrent COMMAND test_engine_model --test-case=batch_concurrent
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram -- ctest --preset model -R '^batch_queue$'
+# 378.7 s of device time (2026-11-15; the 33rd request queued 29.6 s; load 14.5 at start, 12.5 at end, I/O full
+# avg60 0.04-0.06), 0 MiB written by the case, 3.5 MiB of tt-metal's logs, besides 30.4 MiB of kernel-compile
+# temporaries and 19.3 MiB of its kernel cache.
+ttiom_add_test(NAME batch_queue COMMAND test_engine_model --test-case=batch_queue
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram -- ctest --preset model -R '^batch_cancel$'
+# 370.1 s of device time (2026-11-15; r7 ended cancel after 16 tokens; load 14.5 at start and end, I/O full avg60
+# 0.00-0.04), 4.6 MiB written by the case (the kept stdout and stderr lines), 3.5 MiB of tt-metal's logs.
+ttiom_add_test(NAME batch_cancel COMMAND test_engine_model --test-case=batch_cancel
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^batch_repro$'
+# 1846 s of device time (2026-11-15; engines A 601 s, B0 610 s, B1 635 s, each under 22.5 min; load 0.8 at start,
+# 14.1 at end, I/O full avg60 3.5 at start, 0.0 at end), 10.3 MiB written by the case (the kept lines), 3.5 MiB of
+# tt-metal's logs, 0 MiB of its kernel cache (warm; a cold run wrote 10.3 MiB to it and 23.6 MiB of kernel-compile
+# temporaries). Over 22.5 min as a whole (docs/TESTING_MANUAL.md § Recorded exceptions).
+ttiom_add_test(NAME batch_repro COMMAND test_engine_model --test-case=batch_repro
+               LABEL model TIMEOUT 5400 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# BATCH/TESTS' reports (ttiom-eval batch-speed and batch-quality, python/src/ttiom/eval/batch.py; default check
+# python/tests/eval/test_batch.py): each engine a nested scripts/device-run job, which inherits TTIOM_LOCKS_HELD.
+# Exit 0 means the report was written under $TTIOM_DATA_DIR/eval; there is no threshold.
+if(UV_EXECUTABLE)
+  # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+  #   scripts/device-run --device --ram -- ctest --preset model -R '^batch_bench$'
+  # 1768 s of device time (2026-11-15, report 20261115-025624-batch-speed; three engines, N = 32 the longest; load
+  # 7.9 at start, 15.8 at end, I/O full avg60 0.00), 47.2 MiB written by the case (the report and the engines'
+  # stderr logs under $TTIOM_DATA_DIR/eval), 3.5 MiB of tt-metal's logs, 31.2 MiB of its kernel cache. Over 22.5 min
+  # as a whole (docs/TESTING_MANUAL.md § Recorded exceptions).
+  ttiom_add_test(NAME batch_bench
+                 COMMAND ${UV_EXECUTABLE} run --project python --frozen ttiom-eval batch-speed
+                         --engine $<TARGET_FILE:ttiom> --timeout 3600
+                 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                 LABEL model TIMEOUT 3600 LOCKS device ram NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)
+  # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+  #   scripts/device-run --device --ram -- ctest --preset model -R '^batch_quality$'
+  # 1387 s of device time (2026-11-15, report 20261115-032552-batch-quality; three engines, loaded the longest; load
+  # 15.8 at start, 12.8 at end, I/O full avg60 0.00), 20.0 MiB written by the case (the report, run.tsv files and
+  # stderr logs under $TTIOM_DATA_DIR/eval), 3.6 MiB of tt-metal's logs. Over 22.5 min as a whole (Recorded
+  # exceptions).
+  ttiom_add_test(NAME batch_quality
+                 COMMAND ${UV_EXECUTABLE} run --project python --frozen ttiom-eval batch-quality
+                         --engine $<TARGET_FILE:ttiom> --timeout 3600
+                 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                 LABEL model TIMEOUT 3600 LOCKS device ram NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)
+endif()

@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ttiom import paths
 from ttiom.client import EngineError, RequestError
-from ttiom.eval import quality, repro, speed
+from ttiom.eval import batch, quality, repro, speed
 from ttiom.eval.runs import RunError
 
 
@@ -82,6 +82,18 @@ COMMANDS: dict[str, Command] = {
         speed.add_arguments,
         speed.run,
         3600,
+    ),
+    "batch-speed": Command(
+        "decode speed and time to first token of 1, 8 and 32 concurrent requests, one fresh engine each",
+        batch.add_speed_arguments,
+        batch.run_speed,
+        3600,
+    ),
+    "batch-quality": Command(
+        "the Teacher's segments scored at sessions=1, and at sessions=32 idle and while 31 requests generate",
+        batch.add_quality_arguments,
+        batch.run_quality,
+        7200,
     ),
 }
 

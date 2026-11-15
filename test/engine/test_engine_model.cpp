@@ -261,30 +261,6 @@ std::optional<Subprocess::Line> wait_final(Subprocess& p, const std::string& id,
         until);
 }
 
-// Removes the RunDir (and so its learned profile) on every path, pass or fail (MODEL Decision 3), after copying
-// the run's lines to $TMPDIR/ttiom-engine-model-<name>-lines/, which the next run of the case replaces.
-class KeptRunDir {
-public:
-    explicit KeptRunDir(const std::string& name) :
-        lines_(std::filesystem::temp_directory_path() / ("ttiom-engine-model-" + name + "-lines")) {}
-    ~KeptRunDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(lines_, ec);
-        std::filesystem::create_directories(lines_, ec);
-        for (const char* f : {"stdout.jsonl", "stderr.jsonl"}) {
-            std::filesystem::copy_file(dir.path / f, lines_ / f, ec);
-        }
-        std::filesystem::remove_all(dir.path, ec);
-    }
-    KeptRunDir(const KeptRunDir&) = delete;
-    KeptRunDir& operator=(const KeptRunDir&) = delete;
-
-    const RunDir dir;
-
-private:
-    std::filesystem::path lines_;
-};
-
 ttiom::Tokenizer model_tokenizer(const std::filesystem::path& model) {
     const ttiom::gguf::Reader shard(model / ttiom::IstaGguf::shard_name(0));  // shard 1 only; ModelDir maps all
     return ttiom::Tokenizer(shard);
@@ -534,16 +510,6 @@ bool wait_token(Subprocess& p, const std::string& id, Subprocess::Clock::time_po
             },
             until)
         .has_value();
-}
-
-std::vector<std::int32_t> token_ids(const EngineRun& r, const std::string& id) {
-    std::vector<std::int32_t> ids;
-    for (const auto& j : r.of("token", false)) {
-        if (j.value("id", "") == id) {
-            ids.push_back(j.at("token").get<std::int32_t>());
-        }
-    }
-    return ids;
 }
 
 }  // namespace

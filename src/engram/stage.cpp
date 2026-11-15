@@ -20,6 +20,7 @@
 #include <ttnn/operations/creation/creation.hpp>
 #include <ttnn/operations/data_movement/slice/slice.hpp>
 #include <ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp>
+#include <ttnn/operations/data_movement/transpose/transpose.hpp>
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/operations/eltwise/ternary/ternary.hpp>
 #include <ttnn/operations/eltwise/unary/unary.hpp>
@@ -280,8 +281,11 @@ void EngramStage::add(int layer, ttnn::Tensor& streams) {
         ttnn::multiply(k, k, std::nullopt, std::nullopt, pk, {}, {}, {}, /*fast_and_approximate_mode=*/false);
         ttnn::multiply(h, k, std::nullopt, std::nullopt, pd, {}, {}, {}, /*fast_and_approximate_mode=*/false);
         ttnn::multiply(pd, w.qk, std::nullopt, std::nullopt, pd);
-        // [1,12,32,1]: tile rows 0-3 Σ h², 4-7 Σ k², 8-11 Σ h·k·qk, one reduce over the 12 tile rows.
-        const ttnn::Tensor sums = ttnn::sum(st.P, -1, true);
+        // [1,12,32,1]: tile rows 0-3 Σ h², 4-7 Σ k², 8-11 Σ h·k·qk, one reduce over the 12 tile rows. Taken as the
+        // column sums of P's transpose: tt-metal's fp32 SFPU row SUM adds a tile's 4-row groups in different trees,
+        // so a row's bits would depend on its row in the tile (§ 8.2.7 row 4); the column SUM runs the same
+        // sequence in every column lane. The fp32 transposes unpack to Dest, exact.
+        const ttnn::Tensor sums = ttnn::transpose(ttnn::sum(ttnn::transpose(st.P, -2, -1), -2, true), -2, -1);
         // rsqrt(sum / 5120 + eps) of sh and sk in place, as hc::rms_scale computes it.
         const ttnn::Tensor norms = hc::page_view(sums, ttnn::Shape({1, 2 * kStreams, 32, 1}));
         ttnn::multiply(norms, 1.0f / static_cast<float>(kDim), std::nullopt, std::nullopt, norms);

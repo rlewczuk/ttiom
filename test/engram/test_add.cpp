@@ -40,6 +40,7 @@
 #include "engram/testing_lookup.hpp"
 #include "fixture.hpp"
 #include "reads_only_source.hpp"
+#include "repeat_source.hpp"
 #include "replay_check.hpp"
 #include "transients.hpp"
 #include "ttiom/engram/engram.hpp"
@@ -121,12 +122,13 @@ void check_chunk_add(Engram& e, const Step& step, long long step_peak) {
         }
         std::clog << "ENGRAM chunk add, L" << layer << ": dram peak " << a.dram_peak_bytes << " B (whole step "
                   << step_peak << " B); allocating ops:" << ops << "\n";
-        // The ops without an output argument: tilize_with_zero_padding, each 32-row block's sum and its slice of the
-        // key norms (streams, key, value and gates are page views, so there is no concat), and at R > 32 ds::Linear's
-        // interleaved copy of each wkv chunk (a Copy).
+        // The ops without an output argument: tilize_with_zero_padding, each 32-row block's sum, the transposes
+        // around it and its slice of the key norms (streams, key, value and gates are page views, so there is no
+        // concat), and at R > 32 ds::Linear's interleaved copy of each wkv chunk (a Copy).
         const std::set<std::string> allowed{
             "TilizeWithValPaddingDeviceOperation",
             "ReduceDeviceOperation",
+            "TransposeDeviceOperation",
             "SliceDeviceOperation",
             "CopyDeviceOperation"};
         for (const std::string& op : a.ops) {
@@ -278,6 +280,70 @@ TEST_SUITE("engram") {
             }
         }
     }
+    // docs/architecture.md § 8.2.7: a row's add does not depend on its row index. One real row of golden s2 (its
+    // engram.in streams and engram.rows) in all 32 rows of a step: every row's streams and gates have row 0's bits.
+    // Real rows: crafted data need not show a different fp32 summation tree (BATCH/REPRO-SESSIONS-DIVERGE).
+    TEST_CASE("ENGRAM: rows: a row copied into 32 rows gives every row the same bits") {
+        EngramCase c;
+        RepeatSource repeat;
+        c->source.set(repeat);
+        ttnn::MeshDevice& device = c->stack.device();
+        constexpr std::uint32_t R = 32, W = 4 * 5120;
+        const std::vector<std::int32_t>& tokens = c->s2.tokens();
+        const Step step{
+            .mode = Mode::Prefill,
+            .tokens = std::span(tokens).first(R),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::None};
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape({1, 1, R, W}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::FLOAT32, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
+        constexpr std::int64_t kPositions = 16;
+        const std::int64_t n = c->s2.n_tokens();
+        for (const int layer : {1, 14}) {
+            CAPTURE(layer);
+            for (std::int64_t i = 0; i < kPositions; ++i) {
+                const std::int64_t p = i * (n - 1) / (kPositions - 1);
+                CAPTURE(p);
+                const std::vector<float> in = c->s2.rows(layer, "engram.in", p, 1).data;
+                REQUIRE(in.size() == W);
+                std::vector<float> all;
+                for (std::uint32_t r = 0; r < R; ++r) {
+                    all.insert(all.end(), in.begin(), in.end());
+                }
+                const std::vector<float> golden_row = c->s2.rows(layer, "engram.rows", p, 1).data;
+                std::vector<bfloat16> row(golden_row.size());
+                for (std::size_t k = 0; k < row.size(); ++k) {
+                    row[k] = std::bit_cast<bfloat16>(
+                        static_cast<std::uint16_t>(std::bit_cast<std::uint32_t>(golden_row[k]) >> 16));
+                }
+                repeat.set(layer, std::move(row));
+                ttnn::Tensor t = ttnn::Tensor::from_vector(std::move(all), spec, &device);
+                c->stage.begin(step);
+                c->stage.upload(step, layer);
+                c->stage.add(layer, t);
+                const std::vector<float> out = t.to_vector<float>();
+                const ttiom::engram::testing::Readout gates = ttiom::engram::testing::read(c->stage, R, R);
+                std::string differ;
+                for (std::uint32_t r = 1; r < R; ++r) {
+                    bool same = true;
+                    for (std::size_t k = 0; k < W && same; ++k) {
+                        same = std::bit_cast<std::uint32_t>(out[(r * W) + k]) == std::bit_cast<std::uint32_t>(out[k]);
+                    }
+                    for (std::size_t j = 0; j < 4 && same; ++j) {
+                        same = std::bit_cast<std::uint32_t>(gates.gate[(r * 4) + j]) ==
+                               std::bit_cast<std::uint32_t>(gates.gate[j]);
+                    }
+                    if (!same) {
+                        differ += " " + std::to_string(r);
+                    }
+                }
+                CHECK_MESSAGE(differ.empty(), "rows differing from row 0:", differ);
+            }
+        }
+    }
+
 #ifdef TTIOM_LOADER_FIXTURES
     // PATH spec § Timestamp case: a Decode step after a 16-row Prefill, with a Lookup of the synthetic Engram File
     // (token ids < 300, its vocabulary) doing the reads and ReadsOnlySource handing the device zero rows. Both

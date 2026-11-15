@@ -21,6 +21,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <span>
@@ -209,11 +210,22 @@ ScorerRows scorer_rows(std::mt19937& g) {
         .weights = tiles(std::move(w), ttnn::Shape({1, 1, 32, 32}), ttnn::DataType::BFLOAT16)};
 }
 
-// The scores' raw rows, [32][kKeys · 2 B].
+// The scores' raw rows, [32][kKeys · 2 B]; with kv_start, scored from that column.
 std::vector<std::vector<std::byte>> score_rows(
-    const ScorerRows& in, const ttnn::Tensor& k, std::uint32_t kv_len, const std::vector<std::uint32_t>& row_kv_len) {
+    const ScorerRows& in,
+    const ttnn::Tensor& k,
+    std::uint32_t kv_len,
+    const std::vector<std::uint32_t>& row_kv_len,
+    std::optional<std::uint32_t> kv_start = std::nullopt) {
+    const std::optional<ttnn::Tensor> start =
+        kv_start ? std::optional(u32({*kv_start}, ttnn::Shape({1, 1}))) : std::nullopt;
     const ttnn::Tensor scores = ttiom::dense::attn::score_block(
-        in.q, k, in.weights, u32({kv_len}, ttnn::Shape({1, 1})), u32(row_kv_len, ttnn::Shape({32})));
+        in.q,
+        k,
+        in.weights,
+        u32({kv_len}, ttnn::Shape({1, 1})),
+        u32(row_kv_len, ttnn::Shape({32})),
+        start ? &*start : nullptr);
     REQUIRE(scores.logical_shape() == ttnn::Shape({1, 1, 32, kKeys}));
     const std::vector<std::byte> bytes = raw_bytes(scores);
     REQUIRE(bytes.size() == std::size_t{32} * kKeys * 2);
@@ -265,11 +277,16 @@ TEST_CASE("Scorer over the span: a row's scores below its row_kv_len are the bit
     const auto at_4k = score_rows(rows, k, kRegion, v);
     const auto at_16k = score_rows(rows, k, 4 * kRegion, v);
     const auto region3 = score_rows(rows, k, 4 * kRegion, in_region3);
+    // (d) the span from region 3's start; a start that is not a multiple of 32 floors to the same columns.
+    const auto from3 = score_rows(rows, k, 4 * kRegion, in_region3, 3 * kRegion);
+    const auto from3_17 = score_rows(rows, k, 4 * kRegion, in_region3, (3 * kRegion) + 17);
     for (std::uint32_t r = 0; r < 32; ++r) {
         CAPTURE(r);
         const std::vector<std::byte> own = columns(at_4k[r], 0, v[r]);
         CHECK(columns(at_16k[r], 0, v[r]) == own);             // (a) kv_len 4,096 and 16,384
         CHECK(columns(region3[r], 3 * kRegion, v[r]) == own);  // (c) region 3 as region 0
+        CHECK(columns(from3[r], 3 * kRegion, v[r]) == own);    // (d)
+        CHECK(columns(from3_17[r], 3 * kRegion, v[r]) == own);
     }
 
     // (b) the other 31 rows' q, weights and row_kv_len changed: a row at each end and one inside.

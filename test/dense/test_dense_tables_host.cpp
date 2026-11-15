@@ -130,6 +130,8 @@ HostStepTables v1_step_tables(const LayerTable& table, std::int64_t start_pos, i
         .block_ranges1 = {},
         .partner_rows2 = {},
         .state_src2 = {},
+        .kv_start2 = {},
+        .kv_start1 = {},
     };
     for (int i = 0; i < R; ++i) {
         std::uint32_t* slots = &t.window_slots[static_cast<std::size_t>(i) * window];
@@ -1115,7 +1117,7 @@ void check_v1_tables(const HostStepTables& got, const HostStepTables& ref) {
     }
 }
 
-// The five tables after index_perm2 are empty.
+// The tables after index_perm2 are empty.
 void check_no_rows_tables(const HostStepTables& t) {
     for (std::size_t i = ttiom::dense::kV1StepTables; i < ttiom::dense::kStepTables; ++i) {
         CAPTURE(ttiom::dense::kStepTableNames.at(i));
@@ -1425,6 +1427,23 @@ TEST_CASE("compute_step_tables: the new tables and valid lengths of several Sess
         CHECK(t.block_ranges1 == blocks);
         CHECK(t.partner_rows2 == e.partner);
         CHECK(t.state_src2 == e.state_src);
+        CHECK(t.kv_start2 == std::vector<std::uint32_t>{0});  // both steps have a row of Session 0
+        CHECK(t.kv_start1 == std::vector<std::uint32_t>{0});
+    }
+    // kv_start: the lowest present Session's region start s · stride_r, padding rows ignored.
+    for (const auto& [parts, start2, start1] : {
+             std::tuple{std::vector<Part>{{3, 0, 1, 4'000, Mode::Decode}}, 6'144U, 12'288U},
+             std::tuple{std::vector<Part>{{3, 0, 16, 1'001, Mode::Score}}, 6'144U, 12'288U},
+             std::tuple{
+                 std::vector<Part>{{3, 0, 1, 4'000, Mode::Decode}, {1, 1, 1, 1'537, Mode::Decode}}, 2'048U, 4'096U},
+             std::tuple{
+                 std::vector<Part>{{2, 0, 16, 1'001, Mode::Score}, {3, 16, 1, 4'000, Mode::Decode}}, 4'096U, 8'192U},
+         }) {
+        CAPTURE(parts.front().s);
+        CAPTURE(parts.size());
+        const HostStepTables t = compute_step_tables(table, row_step(parts).step(), 32);
+        CHECK(t.kv_start2 == std::vector<std::uint32_t>{start2});
+        CHECK(t.kv_start1 == std::vector<std::uint32_t>{start1});
     }
     // No rows: every range {0, 0}, no targets, valid lengths 0 (capture()'s warm-up tables).
     const HostStepTables none = compute_step_tables(table, 0, 0, 32);
@@ -1434,6 +1453,8 @@ TEST_CASE("compute_step_tables: the new tables and valid lengths of several Sess
     CHECK(none.block_ranges1 == std::vector<std::uint32_t>(64, 0));
     CHECK(none.partner_rows2 == std::vector<std::uint32_t>(32, X));
     CHECK(none.state_src2 == std::vector<std::uint32_t>(8, X));
+    CHECK(none.kv_start2 == std::vector<std::uint32_t>{0});
+    CHECK(none.kv_start1 == std::vector<std::uint32_t>{0});
 }
 
 TEST_CASE("compute_step_tables: a Session's rows have the same tables at any row of a step") {
@@ -1451,8 +1472,8 @@ TEST_CASE("compute_step_tables: a Session's rows have the same tables at any row
             const int i = part.a + k;
             for (std::size_t t = 0; t < ttiom::dense::kStepTables; ++t) {
                 const std::string_view name = kStepTableNames.at(t);
-                if (name == "valid_len2" || name == "valid_len1" || name == "head_row" || name == "partner_rows2" ||
-                    name == "state_src2") {
+                if (name == "valid_len2" || name == "valid_len1" || name == "kv_start2" || name == "kv_start1" ||
+                    name == "head_row" || name == "partner_rows2" || name == "state_src2") {
                     continue;
                 }
                 CAPTURE(name);
@@ -1494,6 +1515,8 @@ TEST_CASE("changed_tables at 4 Sessions: a first step from the allocation writes
     CHECK(zeros.block_ranges1 == std::vector<std::uint32_t>(64, 0));
     CHECK(zeros.partner_rows2 == std::vector<std::uint32_t>(32, 0));
     CHECK(zeros.state_src2 == std::vector<std::uint32_t>(8, 0));
+    CHECK(zeros.kv_start2 == std::vector<std::uint32_t>{0});
+    CHECK(zeros.kv_start1 == std::vector<std::uint32_t>{0});
     check_no_rows_tables(zero_step_tables(32));
     check_no_rows_tables(zero_step_tables(2'048, 4));
     const HostStepTables step = compute_step_tables(four_sessions(), row_step(kStep1).step(), 32);
@@ -1503,6 +1526,13 @@ TEST_CASE("changed_tables at 4 Sessions: a first step from the allocation writes
         CHECK(written.contains(name));
     }
     CHECK(changed_tables(step, step) == 0);
+    CHECK_FALSE(written.contains("kv_start2"));  // kStep1's lowest Session is 0: the allocation's start
+    CHECK_FALSE(written.contains("kv_start1"));
+    const HostStepTables high =
+        compute_step_tables(four_sessions(), row_step({{1, 0, 1, 1'537, Mode::Decode}}).step(), 32);
+    const std::set<std::string> raised = named(changed_tables(step, high));
+    CHECK(raised.contains("kv_start2"));
+    CHECK(raised.contains("kv_start1"));
 }
 
 TEST_CASE("restarted_sessions: each Session whose first row is at position 0; v1's start_pos 0") {

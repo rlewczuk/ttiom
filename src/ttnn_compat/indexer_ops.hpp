@@ -5,10 +5,10 @@
 // ttnn::experimental::indexer_score_dsa and topk_large_indices are exported by _ttnncpp.so, but their installed
 // headers include files the packages do not ship (transformer/sdpa/device/block_cyclic_layout.hpp,
 // topk_large_indices' kernels/ headers; docs/architecture.md § Open issues, TTMETAL-DEV-HEADERS). The declarations of
-// the installed commit's (cf8eb37690) indexer_score_device_operation{,_types}.hpp and
+// the installed commit's (670c211f1e) indexer_score_device_operation{,_types}.hpp and
 // topk_large_indices_device_operation.hpp, down to what ttiom calls; drop this file once the headers build. Only the
-// 10-parameter topk_large_indices is declared: _ttnncpp.so also exports the 9-parameter one, and two declarations
-// with defaults would make every call ambiguous.
+// 16-parameter indexer_score_dsa and the 10-parameter topk_large_indices are declared: _ttnncpp.so also exports the
+// shorter ones, and two declarations with defaults would make every call ambiguous.
 
 #include <cstddef>
 #include <cstdint>
@@ -38,7 +38,9 @@ namespace ttnn::experimental {
 // t < (chunk_start_idx + s + 1) / ratio) at -inf. kv_len_tensor (1 u32, ROW_MAJOR, DRAM; excludes kv_len) is read on
 // the device at each dispatch, so a trace replays it: only the prefix min(ceil32(value), T) is scored, with work
 // proportional to it, and the columns past it stay unwritten (as past kv_len). row_kv_len_tensor (Sq u32; needs
-// kv_len_tensor): -inf at t >= row_kv_len[s] within that prefix.
+// kv_len_tensor): -inf at t >= row_kv_len[s] within that prefix. kv_start_tensor (1 u32, as kv_len_tensor; needs
+// it): only the columns [floor32(value), prefix) are scored, with work proportional to that span, the columns below
+// unwritten.
 Tensor indexer_score_dsa(
     const Tensor& q,
     const Tensor& k,
@@ -54,7 +56,8 @@ Tensor indexer_score_dsa(
     std::optional<uint32_t> block_cyclic_chunk_local = std::nullopt,
     bool block_cyclic_cache_tp_sharded = false,
     const std::optional<Tensor>& kv_len_tensor = std::nullopt,
-    const std::optional<Tensor>& row_kv_len_tensor = std::nullopt);
+    const std::optional<Tensor>& row_kv_len_tensor = std::nullopt,
+    const std::optional<Tensor>& kv_start_tensor = std::nullopt);
 
 // The k largest of each row of a bf16 ROW_MAJOR input: [.., k] u32 ROW_MAJOR indices, score descending, -inf lanes
 // 0xFFFFFFFF; with valid_length_tensor (one u32, all rows) the columns from it on are not read.

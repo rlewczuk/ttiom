@@ -40,8 +40,11 @@ using ttiom::dense::kSentinel;
 using ttiom::dense::KvState;
 using ttiom::dense::KvWrite;
 using ttiom::dense::LayerTable;
+using ttiom::dense::Logits;
+using ttiom::dense::Mode;
 using ttiom::dense::ModelArgs;
 using ttiom::dense::reset_compressor_state;
+using ttiom::dense::Step;
 using ttiom::dense::StepTables;
 using ttiom::test::dense::device;
 using ttiom::test::dense::kModelConfigJson;
@@ -177,6 +180,21 @@ TEST_CASE("StepTables::write: every table reads back as computed") {
         const HostStepTables decode = compute_step_tables(table, 3'048, 1, 2'048);
         d.write(decode);
         check_tables(d, decode);
+    }
+    SUBCASE("R = 32 at 4 Sessions: kv_start of a step of Sessions 2 and 3") {
+        // C 4,096: stride_2 2,048, stride_1 4,096, so the start is Session 2's region.
+        const LayerTable four = LayerTable::build(ModelArgs::parse(kModelConfigJson), 4'096, 2'048, 4);
+        StepTables d(device(), 32, 4);
+        const std::vector<std::int32_t> tokens(2, 7), sessions{2, 3};
+        const std::vector<std::int64_t> positions{1'000, 4'000};
+        const std::vector<Mode> modes(2, Mode::Decode);
+        const HostStepTables h =
+            compute_step_tables(four, Step{Mode::Decode, tokens, 1'000, Logits::All, sessions, positions, modes}, 32);
+        d.write(h);
+        check_tables(d, h);
+        check_table("kv_start2", d.kv_start(2), {1, 1}, {4'096});
+        check_table("kv_start1", d.kv_start(1), {1, 1}, {8'192});
+        CHECK_THROWS_AS(StepTables(device(), 32).kv_start(1), std::logic_error);
     }
     SUBCASE("tables of another shape are refused") {
         StepTables d(device(), 32);

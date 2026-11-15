@@ -76,6 +76,8 @@ HostStepTables compute_v1(const LayerTable& table, std::int64_t start_pos, int r
         .block_ranges1 = {},
         .partner_rows2 = {},
         .state_src2 = {},
+        .kv_start2 = {},
+        .kv_start1 = {},
     };
     for (int i = 0; i < R; ++i) {
         std::uint32_t* slots = &t.window_slots[static_cast<std::size_t>(i) * window];
@@ -142,7 +144,7 @@ std::int64_t stride_of(const LayerTable& table, int ratio) {
     return 0;
 }
 
-// A 32-row step at several Sessions: Session s's offsets folded into the tables, the five new tables filled.
+// A 32-row step at several Sessions: Session s's offsets folded into the tables, the seven new tables filled.
 // Row i's Session and position are sessions[i] and positions[i], or 0 and start_pos + i with empty spans.
 HostStepTables compute_folded(
     const LayerTable& table,
@@ -192,9 +194,13 @@ HostStepTables compute_folded(
     const auto u32 = [](std::int64_t v) { return static_cast<std::uint32_t>(v); };
 
     std::int64_t valid2 = 0, valid1 = 0;
+    int min_s = -1;  // the lowest present Session
     for (int s = 0; s < N; ++s) {
         const auto u = static_cast<std::size_t>(s);
         if (first[u] >= 0) {
+            if (min_s < 0) {
+                min_s = s;
+            }
             const std::int64_t P = position_of(last[u]);
             valid2 = std::max(valid2, s * stride2 + (P + 1) / 2);
             valid1 = std::max(valid1, s * stride1 + P + 1);
@@ -225,6 +231,8 @@ HostStepTables compute_folded(
         .block_ranges1 = std::vector<std::uint32_t>(2 * n, 0),
         .partner_rows2 = std::vector<std::uint32_t>(n, kSentinel),
         .state_src2 = std::vector<std::uint32_t>(static_cast<std::size_t>(table.state_slots()), kSentinel),
+        .kv_start2 = {u32(std::max(min_s, 0) * stride2)},
+        .kv_start1 = {u32(std::max(min_s, 0) * stride1)},
     };
     for (int s = 0; s < N; ++s) {
         const auto u = static_cast<std::size_t>(s);
@@ -370,6 +378,8 @@ HostStepTables zero_step_tables(int R, int sessions) {
         .block_ranges1 = pairs,
         .partner_rows2 = rows_tables ? row : std::vector<std::uint32_t>{},
         .state_src2 = std::vector<std::uint32_t>(rows_tables ? 2 * static_cast<std::size_t>(sessions) : 0, 0),
+        .kv_start2 = rows_tables ? std::vector<std::uint32_t>{0} : std::vector<std::uint32_t>{},
+        .kv_start1 = rows_tables ? std::vector<std::uint32_t>{0} : std::vector<std::uint32_t>{},
     };
 }
 
@@ -415,6 +425,8 @@ StepTables::StepTables(ttnn::MeshDevice& device, int R, int sessions) :
         {r, 2},
         {r},
         {2 * static_cast<std::uint32_t>(sessions)},
+        {1, 1},
+        {1, 1},
     }};
     for (std::size_t i = 0; i < (rows_tables_ ? kStepTables : kV1StepTables); ++i) {
         tensors_[i] = zero_table(device, shapes[i]);
@@ -447,6 +459,13 @@ const ttnn::Tensor& StepTables::ranges(int ratio) const {
 const ttnn::Tensor& StepTables::block_ranges1() const { return rows_table(18); }
 const ttnn::Tensor& StepTables::partner_rows2() const { return rows_table(19); }
 const ttnn::Tensor& StepTables::state_src2() const { return rows_table(20); }
+
+const ttnn::Tensor& StepTables::kv_start(int ratio) const {
+    if (ratio != 1 && ratio != 2) {
+        throw std::invalid_argument("step tables: no kv_start for ratio " + std::to_string(ratio));
+    }
+    return rows_table(ratio == 2 ? 21 : 22);
+}
 
 std::size_t StepTables::write(const HostStepTables& t) {
     if (t.R != R_) {

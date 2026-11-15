@@ -23,7 +23,8 @@ ttnn::Tensor score_block(
     const ttnn::Tensor& k,
     const ttnn::Tensor& weights,
     const ttnn::Tensor& kv_len,
-    const ttnn::Tensor& row_kv_len) {
+    const ttnn::Tensor& row_kv_len,
+    const ttnn::Tensor* kv_start) {
     const ttnn::ComputeKernelConfig config{
         .math_fidelity = tt::tt_metal::MathFidelity::HiFi2,
         .math_approx_mode = false,
@@ -46,7 +47,8 @@ ttnn::Tensor score_block(
         std::nullopt,
         false,
         kv_len,
-        row_kv_len);
+        row_kv_len,
+        kv_start != nullptr ? std::optional<ttnn::Tensor>(*kv_start) : std::nullopt);
 }
 
 ttnn::Tensor top512(const ttnn::Tensor& scores, const ttnn::Tensor& valid_len, const ttnn::Tensor* ranges) {
@@ -76,7 +78,7 @@ ttnn::Tensor index_block(
     std::uint32_t first,
     ttnn::Tensor& picks) {
     const std::uint32_t B = q8.logical_shape()[2];
-    ttnn::Tensor scores = score_block(q8, k, weights, valid_len, visible);
+    ttnn::Tensor scores = score_block(q8, k, weights, valid_len, visible, block.kv_start);
     const bool ranged = block.ranges != nullptr;
     if (block.kind == Candidates::computes) {
         ttnn::Tensor maxima =

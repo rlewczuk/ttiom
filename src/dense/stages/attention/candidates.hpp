@@ -24,13 +24,15 @@ inline constexpr std::uint32_t kIndexTopk = 512;            // index_topk
 // 8.5e-3 (dense_indexer_full). kv_len [1,1] u32 (the step's valid_len) and row_kv_len [B] u32 (the rows' visible
 // counts), both ROW_MAJOR in DRAM and read on the device, so a replay follows them: [1,1,B,T] bf16 ROW_MAJOR, only the
 // columns below min(ceil32(kv_len), T) written (the rest hold stale bytes; work scales with that prefix), -inf at
-// t >= row_kv_len[s] among them.
+// t >= row_kv_len[s] among them. With kv_start ([1,1] u32, as kv_len; rows of several Sessions: the lowest active
+// region's start) only the columns [floor32(kv_start), ceil32(kv_len)) are written, and work scales with that span.
 ttnn::Tensor score_block(
     const ttnn::Tensor& q,
     const ttnn::Tensor& k,
     const ttnn::Tensor& weights,
     const ttnn::Tensor& kv_len,
-    const ttnn::Tensor& row_kv_len);
+    const ttnn::Tensor& row_kv_len,
+    const ttnn::Tensor* kv_start = nullptr);
 
 // The top-512 (model.py 578-581): scores [1,1,B,T] bf16 (any layout), valid_len [1,1] u32 ROW_MAJOR (columns from it on
 // are not read). [1,1,B,512] u32 ROW_MAJOR in score order, -inf picks and missing ones kSentinel. With ranges ([B, 2]
@@ -40,21 +42,23 @@ ttnn::Tensor top512(const ttnn::Tensor& scores, const ttnn::Tensor& valid_len, c
 // What one index source's block needs beyond its scores, by its layer's Candidates kind: computes reads pin (the whole
 // [R] u32 ROW_MAJOR candidate_pin) and writes candidates; applies reads candidates; candidates [1,1,R,2048] u32
 // ROW_MAJOR, the whole step's. Rows of several Sessions (StageEnv::per_row) also set ranges (the [R, 2] ranges of the
-// source's ratio), block_ranges (block_ranges1) and region (the group's stride): each op then takes its range form.
+// source's ratio), block_ranges (block_ranges1), kv_start (the ratio's kv_start) and region (the group's stride):
+// each op then takes its range form, and the scorer starts at kv_start.
 struct IndexBlock {
     Candidates kind = Candidates::none;
     const ttnn::Tensor* pin = nullptr;
     ttnn::Tensor* candidates = nullptr;
-    const ttnn::Tensor *ranges = nullptr, *block_ranges = nullptr;
+    const ttnn::Tensor *ranges = nullptr, *block_ranges = nullptr, *kv_start = nullptr;
     std::uint32_t region = 0;
 };
 
 // The query rows first .. first+B of an index source (model.py 557-581): score_block(q8, k, weights, valid_len,
-// visible), q8 and weights the block's rows, visible their [B] visible counts. At computes the block maxima of those
-// rows (candidate_block_maxima, over the columns below ceil32(valid_len)) and their top 2,048 into those rows of
-// *candidates; at applies their candidate mask in place (mask_candidate_blocks); then the top-512 into those rows of
-// picks [1,1,R,512]. The op's row_kv_len is the causal mask, and nothing reads a column past valid_len. Returns the
-// scores the top-512 read, [1,1,B,T] bf16 ROW_MAJOR, the columns from ceil32(valid_len) on stale.
+// visible, block.kv_start), q8 and weights the block's rows, visible their [B] visible counts. At computes the block
+// maxima of those rows (candidate_block_maxima, over the columns below ceil32(valid_len)) and their top 2,048 into
+// those rows of *candidates; at applies their candidate mask in place (mask_candidate_blocks); then the top-512 into
+// those rows of picks [1,1,R,512]. The op's row_kv_len is the causal mask, and nothing reads a column past valid_len.
+// Returns the scores the top-512 read, [1,1,B,T] bf16 ROW_MAJOR, the columns from ceil32(valid_len) on (and with
+// kv_start those below floor32(kv_start)) stale; no op reads them: each row's range starts at or past kv_start.
 ttnn::Tensor index_block(
     const ttnn::Tensor& q8,
     const ttnn::Tensor& k,

@@ -32,7 +32,7 @@ inline constexpr int kCandidateBlock = 8;                     // candidate_block
 // per-row fields Session 0 at start_pos + i); the rest are padding. Targets are kSentinel for padding rows and
 // rows that must not write. The comments give v1's values, which every table keeps at one Session and for a
 // chunk (relative to the Session). At several Sessions a 32-row step folds Session s's offsets of
-// docs/architecture.md § 8.2.2 into the tables and fills the five tables after index_perm2 (TABLES spec § The
+// docs/architecture.md § 8.2.2 into the tables and fills the seven tables after index_perm2 (TABLES spec § The
 // tables); they are empty otherwise.
 struct HostStepTables {
     int R = 0, rows = 0;
@@ -58,11 +58,13 @@ struct HostStepTables {
     std::vector<std::uint32_t> block_ranges1;     // [R, 2] {s · stride_1 / 8, stride_1 / 8}: its region's blocks
     std::vector<std::uint32_t> partner_rows2;     // [R] i + 1 when row i + 1 is of row i's Session
     std::vector<std::uint32_t> state_src2;        // [2N] entry 2s: Session s's first row in the step
+    // [1] the scorer's first column: min over the valid rows of s · stride_r; 0 without rows
+    std::vector<std::uint32_t> kv_start2, kv_start1;
 };
 
-// The tables in StepTables' order, which the bits of changed_tables() follow: v1's 16, then the five that
+// The tables in StepTables' order, which the bits of changed_tables() follow: v1's 16, then the seven that
 // StepTables allocates at several Sessions for R = 32 only.
-inline constexpr std::size_t kStepTables = 21;
+inline constexpr std::size_t kStepTables = 23;
 inline constexpr std::size_t kV1StepTables = 16;
 using TableMember = std::vector<std::uint32_t> HostStepTables::*;
 inline constexpr std::array<TableMember, kStepTables> kStepTableMembers{
@@ -73,15 +75,16 @@ inline constexpr std::array<TableMember, kStepTables> kStepTableMembers{
     &HostStepTables::head_row,         &HostStepTables::index_perm0,   &HostStepTables::index_perm1,
     &HostStepTables::index_perm2,      &HostStepTables::ranges2,       &HostStepTables::ranges1,
     &HostStepTables::block_ranges1,    &HostStepTables::partner_rows2, &HostStepTables::state_src2,
+    &HostStepTables::kv_start2,        &HostStepTables::kv_start1,
 };
 inline constexpr std::array<std::string_view, kStepTables> kStepTableNames{
     "positions",     "group_pos2",    "window_slots",     "visible2",         "visible1",    "valid_len2",
     "valid_len1",    "window_rows",   "compressed_rows2", "compressed_rows1", "state_rows2", "candidate_pin",
     "head_row",      "index_perm0",   "index_perm1",      "index_perm2",      "ranges2",     "ranges1",
-    "block_ranges1", "partner_rows2", "state_src2",
+    "block_ranges1", "partner_rows2", "state_src2",       "kv_start2",        "kv_start1",
 };
 
-// The tables as StepTables(device, R, sessions) allocates them: every entry 0; the five new tables empty unless
+// The tables as StepTables(device, R, sessions) allocates them: every entry 0; the seven new tables empty unless
 // sessions > 1 and R = 32.
 HostStepTables zero_step_tables(int R, int sessions = 1);
 
@@ -120,7 +123,7 @@ inline int check_step(const Step& step, std::int64_t position, const Config& con
 }
 
 // One shape's step tables on the device: u32 ROW_MAJOR, DRAM interleaved, allocated zero-filled, shaped as
-// TABLES spec § Step tables; window_slots holds kWindow entries per row. The five tables after index_perm2 are
+// TABLES spec § Step tables; window_slots holds kWindow entries per row. The seven tables after index_perm2 are
 // allocated only when sessions > 1 and R = 32.
 class StepTables {
 public:
@@ -130,7 +133,7 @@ public:
     // Transfer P: each tensor whose host table differs from the one last written to it (at first the zero-filled
     // allocation) is written whole, on CQ0, non-blocking; the rest already hold their bytes. Throws
     // std::invalid_argument for tables of another shape, and before any write for a non-empty table whose tensor
-    // is not allocated. Returns the number of writes (0 to 21).
+    // is not allocated. Returns the number of writes (0 to 23).
     std::size_t write(const HostStepTables&);
 
     int R() const { return R_; }
@@ -153,14 +156,15 @@ public:
     const ttnn::Tensor& block_ranges1() const;             // [R, 2]
     const ttnn::Tensor& partner_rows2() const;             // [R]
     const ttnn::Tensor& state_src2() const;                // [2N]
+    const ttnn::Tensor& kv_start(int ratio) const;         // [1, 1], ratio 1 or 2 (else std::invalid_argument)
     std::int64_t start_pos() const { return start_pos_; }  // of the tables last written (host only)
 
 private:
-    const ttnn::Tensor& rows_table(std::size_t i) const;  // tensors_[i] of the five, or std::logic_error
+    const ttnn::Tensor& rows_table(std::size_t i) const;  // tensors_[i] of the seven, or std::logic_error
 
     ttnn::MeshDevice* device_;
     int R_;
-    bool rows_tables_;                               // the five tables after index_perm2 are allocated
+    bool rows_tables_;                               // the seven tables after index_perm2 are allocated
     std::array<ttnn::Tensor, kStepTables> tensors_;  // in kStepTableMembers' order
     HostStepTables last_;                            // what each tensor holds
     std::int64_t start_pos_ = 0;

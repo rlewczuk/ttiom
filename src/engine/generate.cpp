@@ -10,6 +10,7 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -124,11 +125,15 @@ public:
     bool prompt_open() const override { return fed_ > 0 && (state_ == State::prompt || state_ == State::prompt_due); }
 
     void prompt_ended(bool completed) override {
+        if (!r_.first_call) {
+            throw std::logic_error("generate: the prompt ended before any backend call");
+        }
+        const auto first_call = *r_.first_call;
         decode_start_ = Clock::now();
-        r_.timings.prefill_ms = ms_between(*r_.first_call, decode_start_);  // cancelled or not, as v1
+        r_.timings.prefill_ms = ms_between(first_call, decode_start_);  // cancelled or not, as v1
         r_.publish();
         if (completed) {
-            last_event_ = *r_.first_call;
+            last_event_ = first_call;
             state_ = State::sample;
         }
     }

@@ -146,6 +146,9 @@ public:
     }
 
     void run(int L) override {
+        if (!wq_a_ || !wkv_ || !wq_b_ || !wo_b_ || !wo_a_ds_) {
+            throw std::logic_error("attention: run at layer " + std::to_string(L) + ", not a real layer");
+        }
         Buffers& b = env_.buffers;
         const Weights& w = env_.weights;
         const LayerInfo& info = env_.layers[L];

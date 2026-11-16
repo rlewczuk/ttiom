@@ -163,8 +163,8 @@ void check_topk(std::uint32_t W, std::uint32_t k) {
                 id = id == kSentinel ? id : id + rr.start;
             }
         }
-        const std::vector<std::uint32_t> row(
-            got.begin() + (std::size_t{r} * k), got.begin() + (std::size_t{r + 1} * k));
+        const auto got_row = std::span(got).subspan(std::size_t{r} * k, k);
+        const std::vector<std::uint32_t> row(got_row.begin(), got_row.end());
         const auto diff = std::mismatch(row.begin(), row.end(), want.begin());
         CAPTURE(diff.first - row.begin());
         CHECK(row == want);
@@ -369,7 +369,9 @@ Open& opened() {
 }
 LayerStack& stack() { return *opened().stack; }
 
-std::int32_t token(int s, std::int64_t p) { return static_cast<std::int32_t>(((s * 7'919) + (p * 37)) % 50'000) + 3; }
+std::int32_t token(int s, std::int64_t p) {
+    return static_cast<std::int32_t>(((std::int64_t{s} * 7'919) + (p * 37)) % 50'000) + 3;
+}
 
 // A step of parts, each `rows` rows of Session s from position first; owns its per-row spans.
 struct Part {
@@ -440,7 +442,7 @@ void replay_alone(const std::vector<RowStep>& steps, int s, int slot) {
 
 // Rows [first, first + n) of a ROW_MAJOR tensor, raw.
 std::vector<std::byte> rows_of(const ttnn::Tensor& t, std::int64_t first, std::int64_t n) {
-    const std::size_t row = t.logical_shape()[-1] * t.element_size();
+    const std::size_t row = std::size_t{t.logical_shape()[-1]} * t.element_size();
     std::vector<std::byte> out(static_cast<std::size_t>(n) * row);
     if (n > 0) {
         ttnn::copy_to_host(
@@ -468,7 +470,7 @@ Layer2 layer2(int slot, std::int64_t P) {
         .compressed = rows_of(
             kv.kv_group.at(static_cast<std::size_t>(info.kv_group)), group.compressed_base + (slot * group.stride), n),
         .index_keys = rows_of(kv.index_keys.at(2), slot * group.stride, n),
-        .compressor = rows_of(kv.compressor_state.at(2), 2 * slot, 2)};
+        .compressor = rows_of(kv.compressor_state.at(2), std::int64_t{2} * slot, 2)};
 }
 
 }  // namespace
@@ -479,13 +481,13 @@ namespace {
 std::vector<std::uint16_t> tagged_rows(std::int64_t n, std::uint16_t tag) {
     std::vector<std::uint16_t> v(static_cast<std::size_t>(n) * 512);
     for (std::size_t i = 0; i < v.size(); ++i) {
-        v[i] = static_cast<std::uint16_t>((tag * 4'099U) + (i / 512 * 131U) + (i % 512));
+        v[i] = static_cast<std::uint16_t>((std::size_t{tag} * 4'099U) + (i / 512 * 131U) + (i % 512));
     }
     return v;
 }
 
 void write_rows_at(ttnn::Tensor& t, std::int64_t first, const std::vector<std::uint16_t>& rows) {
-    const std::size_t row = t.logical_shape()[-1] * t.element_size();
+    const std::size_t row = std::size_t{t.logical_shape()[-1]} * t.element_size();
     ttnn::copy_to_device(
         device().mesh_command_queue(0),
         reinterpret_cast<const std::byte*>(rows.data()),
@@ -621,7 +623,7 @@ TEST_CASE("Logits: logit_rows return the marked rows in row order, each the bits
     }
     // Session 0 past 1,100 positions (the top-512 selects at layers 2, 20 and 24) in 32-row steps of its own, then
     // short prefixes of the others in one mixed step.
-    constexpr std::int64_t kLong = 35 * 32;
+    constexpr std::int64_t kLong = std::int64_t{35} * 32;
     std::vector<RowStep> prefix;
     for (std::int64_t p = 0; p < kLong; p += 32) {
         prefix.emplace_back(std::vector<Part>{{0, p, 32}});
@@ -684,7 +686,7 @@ SessionState session_state(int slot, std::int64_t P) {
             raw_bytes(ttnn::to_layout(ttnn::typecast(view, ttnn::DataType::BFLOAT16), ttnn::Layout::ROW_MAJOR));
         out.tile_rows.emplace_back(rows.begin(), rows.begin() + (valid * 256));
         if (info.compress_ratio == 2) {
-            out.compressor.push_back(rows_of(kv.compressor_state.at(layer), 2 * slot, 2));
+            out.compressor.push_back(rows_of(kv.compressor_state.at(layer), std::int64_t{2} * slot, 2));
         }
     }
     return out;

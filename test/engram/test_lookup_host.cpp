@@ -331,6 +331,7 @@ TEST_CASE("LOOKUP: sessions in one step hash as each alone") {
     const auto sets = golden_sets();
     REQUIRE(sets.size() >= 2);
     std::vector<golden::Golden> goldens;
+    goldens.reserve(sets.size());
     for (const auto& set : sets) {
         goldens.push_back(golden::Golden::open(set));
     }
@@ -469,14 +470,14 @@ TEST_CASE("LOOKUP: a step of several sessions allocates nothing") {
     const auto tokens = ista_tokens(2, 71);
     const auto chunk = ista_tokens(60, 72);  // session 2's sequence
     SessionHashers hashers(ista_tables());
-    std::vector<std::uint32_t> ids(32 * kTables * kColumns);
+    std::vector<std::uint32_t> ids(std::size_t{32} * kTables * kColumns);
     // Session 2's 30-row chunk, then a shared step of 1, 1 and 30 rows: every row's checks run, none throws.
     const Rows prefill = Rows{}.run(2, std::span(chunk).first(30), 0);
     const Rows shared = Rows{}
                             .run(0, std::span(tokens).first(1), 0)
                             .run(1, std::span(tokens).subspan(1), 0)
                             .run(2, std::span(chunk).subspan(30), 30);
-    hashers.hash(prefill.step(), std::span(ids).first(30 * kTables * kColumns));
+    hashers.hash(prefill.step(), std::span(ids).first(std::size_t{30} * kTables * kColumns));
     const Step step = shared.step();
     ttiom::test::host::start_counting_allocations();
     hashers.hash(step, ids);
@@ -611,8 +612,10 @@ TEST_CASE("LOOKUP: rows of mixed sessions equal each session alone") {
                 const auto l1 = lookup.wait(file.layers()[0]);
                 const auto l14 = lookup.wait(file.layers()[1]);
                 for (std::size_t r = 0; r < rows; ++r) {
-                    std::vector<bfloat16> row(l1.begin() + r * kTokenValues, l1.begin() + (r + 1) * kTokenValues);
-                    row.insert(row.end(), l14.begin() + r * kTokenValues, l14.begin() + (r + 1) * kTokenValues);
+                    const auto a = l1.subspan(r * kTokenValues, kTokenValues);
+                    const auto b = l14.subspan(r * kTokenValues, kTokenValues);
+                    std::vector<bfloat16> row(a.begin(), a.end());
+                    row.insert(row.end(), b.begin(), b.end());
                     expected[s].push_back(std::move(row));
                 }
                 next += rows;

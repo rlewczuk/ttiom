@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -392,7 +393,7 @@ void diagnose(const std::string& what, const Floats& got, const std::vector<doub
         off,
         " values off by > 10 × bound × RMS");
     for (std::size_t r = 0; r < got.size() / kMix; r += 8) {
-        double lo = INFINITY, hi = -INFINITY;
+        double lo = std::numeric_limits<double>::infinity(), hi = -std::numeric_limits<double>::infinity();
         for (std::size_t c = 0; c < kMix; ++c) {
             const double q = got[(r * kMix) + c] / want[(r * kMix) + c];
             lo = std::min(lo, q);
@@ -606,11 +607,13 @@ TEST_CASE("rows: a real row copied into 32 rows gives every row the same bits, a
                 const Floats got64 = r64.call(w, eps);
                 std::string differ;  // "5" is row 5 at R = 32, "R64:5" row 5 at R = 64
                 for (std::size_t r = 1; r < 32; ++r) {
+                    // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact rows wanted
                     if (std::memcmp(&got[r * kMix], got.data(), kMix * sizeof(float)) != 0) {
                         differ += " " + std::to_string(r);
                     }
                 }
                 for (std::size_t r = 0; r < 64; ++r) {
+                    // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact rows wanted
                     if (std::memcmp(&got64[r * kMix], got.data(), kMix * sizeof(float)) != 0) {
                         differ += " R64:" + std::to_string(r);
                     }

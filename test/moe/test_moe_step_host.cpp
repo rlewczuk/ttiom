@@ -816,6 +816,7 @@ WantRows want_rows(const std::vector<Row>& rows, const std::map<int, std::uint32
 
 std::vector<Row> rows_of(int session, std::int64_t pos, int n, Mode mode) {
     std::vector<Row> out;
+    out.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
         out.push_back({.session = session, .pos = pos + i, .mode = mode});
     }

@@ -104,7 +104,7 @@ inline std::vector<std::string> check_streams(const std::vector<nlohmann::json>&
         if (!expected.contains(id)) {
             errors.push_back("unknown id: " + j.dump());
         } else if (finals.contains(id)) {
-            errors.push_back(id + ": a " + type + " after its final");
+            errors.push_back(id + ": a " + (type + " after its final"));
         } else if (type == "token") {
             ++tokens[id];
         } else if (type == "final") {
@@ -288,6 +288,7 @@ inline std::size_t first_line_of(const EngineRun& r, const std::string& id) {
 // The 32 (or 8) requests of every body, all greedy with ignore_eos.
 inline std::vector<nlohmann::json> requests_of(const Rig& rig, int max_tokens) {
     std::vector<nlohmann::json> r;
+    r.reserve(rig.prompts.size());
     for (std::size_t k = 0; k < rig.prompts.size(); ++k) {
         r.push_back(generate(rid(k), rig.prompts[k], max_tokens));
     }
@@ -465,6 +466,7 @@ inline void repro(const Rig& rig) {
     };
     if (rig.parallel_b) {
         std::vector<std::thread> threads;
+        threads.reserve(rig.b_engines);
         for (std::size_t e = 0; e < rig.b_engines; ++e) {
             threads.emplace_back(run_b, e);
         }
@@ -497,8 +499,8 @@ inline void repro(const Rig& rig) {
     }
     MESSAGE(rig.name, " repro: A ", a.seconds, " s, cache_slots ", cache_slots(a).dump());
     for (std::size_t e = 0; e < rig.b_engines; ++e) {
-        if (b[e]) {
-            MESSAGE(rig.name, " repro: B", e, " ", b[e]->seconds, " s");
+        if (const auto& run = b[e]) {
+            MESSAGE(rig.name, " repro: B", e, " ", run->seconds, " s");
         }
     }
 }

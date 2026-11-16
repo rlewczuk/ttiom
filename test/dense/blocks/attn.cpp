@@ -252,20 +252,20 @@ TEST_SUITE("attn") {
         constexpr std::uint32_t H = 64, R = 32, D = 512;
         std::mt19937 rng(7);
         std::normal_distribution<float> normal(0.0f, 1.0f);
-        std::vector<bfloat16> x(std::size_t{H} * R * D), cos(std::size_t{R} * attn::kRopeDim), sin(cos.size());
+        std::vector<bfloat16> x(std::size_t{H} * R * D), cos_v(std::size_t{R} * attn::kRopeDim), sin_v(cos_v.size());
         for (bfloat16& v : x) {
             v = bfloat16(normal(rng));
         }
-        for (std::size_t i = 0; i < cos.size(); i += 2) {  // each pair's value twice, as rope_table
+        for (std::size_t i = 0; i < cos_v.size(); i += 2) {  // each pair's value twice, as rope_table
             const float a = 3.0f * normal(rng);
-            cos[i] = cos[i + 1] = bfloat16(std::cos(a));
-            sin[i] = sin[i + 1] = bfloat16(std::sin(a));
+            cos_v[i] = cos_v[i + 1] = bfloat16(std::cos(a));
+            sin_v[i] = sin_v[i + 1] = bfloat16(std::sin(a));
         }
         const auto tile = [&](std::vector<bfloat16> v, const ttnn::Shape& shape) {
             return attn::upload(device, std::move(v), shape, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE);
         };
         const ttnn::Shape table({1, 1, R, attn::kRopeDim});
-        const ttnn::Tensor cos_t = tile(cos, table), sin_t = tile(sin, table);
+        const ttnn::Tensor cos_t = tile(cos_v, table), sin_t = tile(sin_v, table);
         const ttnn::Tensor trans = tile(attn::trans_matrix(false), ttnn::Shape({1, 1, 32, 32}));
         const ttnn::Tensor a = tile(x, ttnn::Shape({1, H, R, D})), b = tile(x, ttnn::Shape({1, H, R, D}));
         const attn::RopeScratch with{

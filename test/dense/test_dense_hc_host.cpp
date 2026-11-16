@@ -93,7 +93,8 @@ TEST_CASE("to_columns and from_columns map mix column c to element column 32c") 
     REQUIRE(wide.size() == 2U * 3U * 32U);
     for (std::size_t r = 0; r < 2; ++r) {
         for (std::size_t e = 0; e < 96; ++e) {
-            const float want = e % 32 == 0 ? static_cast<float>((10 * r) + (e / 32)) : 0.0f;
+            const std::size_t column = e / 32;  // truncated: the 32-wide block of e
+            const float want = e % 32 == 0 ? static_cast<float>((10 * r) + column) : 0.0f;
             CHECK(std::bit_cast<std::uint32_t>(wide[(r * 96) + e]) == std::bit_cast<std::uint32_t>(want));
         }
     }

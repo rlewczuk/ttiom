@@ -67,9 +67,10 @@ std::vector<Returned> returned(const Plan::Entry& e) {
 
 std::vector<const Plan::Entry*> step_entries(const Plan& plan) {
     std::vector<const Plan::Entry*> out;
-    for (const Plan::Entry& e : plan.entries()) {
-        if (!e.reset) {
-            out.push_back(&e);
+    const std::span<const Plan::Entry> entries = plan.entries();
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        if (!entries[i].reset) {
+            out.push_back(entries.data() + i);
         }
     }
     return out;
@@ -77,7 +78,7 @@ std::vector<const Plan::Entry*> step_entries(const Plan& plan) {
 
 // Rows [first, first + n) of a ROW_MAJOR tensor, raw.
 std::vector<std::byte> rows_of(const ttnn::Tensor& t, std::int64_t first, std::int64_t n) {
-    const std::size_t row = t.logical_shape()[-1] * t.element_size();
+    const std::size_t row = std::size_t{t.logical_shape()[-1]} * t.element_size();
     std::vector<std::byte> out(static_cast<std::size_t>(n) * row);
     if (n > 0) {
         ttnn::copy_to_host(
@@ -211,6 +212,7 @@ void record_step(ttiom::dense::LayerStack& stack, const Plan& plan, std::size_t 
     for (const Returned& r : parts) {
         rows += r.rows;
     }
+    REQUIRE(rows > 0);
     const std::span<const float> logits = stack.logits();
     REQUIRE(logits.size() % static_cast<std::size_t>(rows) == 0);
     const std::size_t vocab = logits.size() / static_cast<std::size_t>(rows);
@@ -290,7 +292,9 @@ Snapshot session_state(ttiom::dense::LayerStack& stack, int slot, std::int64_t p
         tile_rows.resize(static_cast<std::size_t>(n / 32 * 32) * 128 * 2);
         out.emplace_back(std::format("tile_copy L{}", layer), std::move(tile_rows));
         if (info.compress_ratio == 2) {
-            out.emplace_back(std::format("compressor L{}", layer), rows_of(kv.compressor_state.at(layer), 2 * slot, 2));
+            out.emplace_back(
+                std::format("compressor L{}", layer),
+                rows_of(kv.compressor_state.at(layer), std::int64_t{2} * slot, 2));
         }
     }
     return out;

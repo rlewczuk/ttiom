@@ -93,7 +93,7 @@ Plan case2_plan(TokenFn tokens) {
 }
 
 std::int32_t synthetic(int stream, std::int64_t p) {
-    return static_cast<std::int32_t>(((stream * 7'919) + (p * 37)) % 50'000) + 3;
+    return static_cast<std::int32_t>(((std::int64_t{stream} * 7'919) + (p * 37)) % 50'000) + 3;
 }
 
 // l1-inject's prompt ids (as dense_128k), stream k from offset 997 · k.
@@ -102,7 +102,8 @@ std::int32_t prompt_token(int stream, std::int64_t p) {
         const Golden g = Golden::open("l1-inject");
         return std::vector<std::int32_t>(g.tokens().begin(), g.tokens().begin() + g.n_tokens());
     }();
-    return prompt[static_cast<std::size_t>(((997 * stream) + p) % static_cast<std::int64_t>(prompt.size()))];
+    return prompt[static_cast<std::size_t>(
+        ((std::int64_t{997} * stream) + p) % static_cast<std::int64_t>(prompt.size()))];
 }
 
 // check_step over the plan's entries, each Session's position tracked as the stack does.

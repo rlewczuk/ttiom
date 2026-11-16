@@ -212,6 +212,7 @@ TEST_SUITE("stack") {
             const auto& s = weights.front().logical_shape();
             const ttnn::Tensor x = zeros(ttnn::Shape({1, 1, 32, s[-2]}), ttnn::DataType::BFLOAT16);
             std::vector<ttnn::Tensor> outs;
+            outs.reserve(weights.size());
             for (std::size_t c = 0; c < weights.size(); ++c) {
                 outs.push_back(zeros(ttnn::Shape({1, 1, 32, s[-1]}), ttiom::dense::ds::entry(name)->out));
             }

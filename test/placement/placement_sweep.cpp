@@ -331,15 +331,15 @@ void print_summary(const Setup& s) {
         static_cast<unsigned long long>(s.cache_bytes));
     std::printf(
         "hot_share %.5f, decode %.5f\n",
-        static_cast<double>(f.hot) / f.picks,
-        f.decode_picks ? static_cast<double>(f.decode_hot) / f.decode_picks : 0.0);
+        static_cast<double>(f.hot) / static_cast<double>(f.picks),
+        f.decode_picks ? static_cast<double>(f.decode_hot) / static_cast<double>(f.decode_picks) : 0.0);
     std::printf(
         "initial loads %llu; swaps decided %llu (decode %llu), %.3f per decode token, %.1f per s of decode\n",
         static_cast<unsigned long long>(f.loads),
         static_cast<unsigned long long>(f.promotions),
         static_cast<unsigned long long>(f.decode_promotions),
-        f.decode_tokens ? static_cast<double>(f.decode_promotions) / f.decode_tokens : 0.0,
-        f.decode_seconds > 0 ? f.decode_promotions / f.decode_seconds : 0.0);
+        f.decode_tokens ? static_cast<double>(f.decode_promotions) / static_cast<double>(f.decode_tokens) : 0.0,
+        f.decode_seconds > 0 ? static_cast<double>(f.decode_promotions) / f.decode_seconds : 0.0);
     std::printf("Result delays (ticks after the next):");
     for (const auto& [d, n] : f.delays) {
         std::printf(" %d:%llu", d, static_cast<unsigned long long>(n));
@@ -351,12 +351,14 @@ void print_summary(const Setup& s) {
         static_cast<unsigned long long>(s.cold.n));
     std::printf("decode hit rate per layer:");
     for (std::size_t l = 0; l < 40; ++l) {
-        std::printf(" %.3f", f.layer_picks[l] ? static_cast<double>(f.layer_hot[l]) / f.layer_picks[l] : 0.0);
+        std::printf(
+            " %.3f",
+            f.layer_picks[l] ? static_cast<double>(f.layer_hot[l]) / static_cast<double>(f.layer_picks[l]) : 0.0);
     }
     std::printf("\n");
 }
 
-double per(std::uint64_t n, std::uint64_t d) { return d > 0 ? static_cast<double>(n) / d : 0.0; }
+double per(std::uint64_t n, std::uint64_t d) { return d > 0 ? static_cast<double>(n) / static_cast<double>(d) : 0.0; }
 
 }  // namespace
 
@@ -386,6 +388,7 @@ static int run(int argc, char** argv) {
     std::vector<sw::Metrics> out(rows.size());
     {
         std::vector<std::thread> pool;
+        pool.reserve(args.threads);
         std::atomic<std::size_t> next{0};
         for (unsigned t = 0; t < args.threads; ++t) {
             pool.emplace_back([&] {
@@ -408,7 +411,9 @@ static int run(int argc, char** argv) {
     const sw::Metrics& base = out[0];
     const TraceFacts& f = s.facts;
     std::uint64_t matched = 0, within = 0;
-    for (const auto& [tick, p] : base.decided) {
+    for (const auto& decided : base.decided) {  // named, not bound: clang-analyzer's false NullDereference
+        const auto& tick = decided.first;
+        const auto& p = decided.second;
         if (const auto it = f.decided_at.find(p.id); it != f.decided_at.end() && it->second == tick) {
             const auto want = f.result_at.find(p.id);
             const auto got =
@@ -461,8 +466,8 @@ static int run(int argc, char** argv) {
         tsv << total(m.slots) << '\t' << m.slots[0] << '\t' << m.hot_share() << '\t' << m.decode_hot_share() << '\t'
             << per(m.promotions, m.tokens) << '\t' << per(m.decode_promotions, m.decode_tokens) << '\t'
             << per(m.evictions, m.tokens) << '\t' << per(m.decode_evictions, m.decode_tokens) << '\t'
-            << (f.decode_seconds > 0 ? m.decode_promotions / f.decode_seconds : 0.0) << '\t' << cold_per_step(m) << '\t'
-            << pred(m) << '\t' << pred(m) - pred(base) << '\t' << m.diverged_tick;
+            << (f.decode_seconds > 0 ? static_cast<double>(m.decode_promotions) / f.decode_seconds : 0.0) << '\t'
+            << cold_per_step(m) << '\t' << pred(m) << '\t' << pred(m) - pred(base) << '\t' << m.diverged_tick;
         for (std::size_t l = 0; l < 40; ++l) {
             tsv << '\t' << per(m.layer_decode_hot[l], m.layer_decode_picks[l]);
         }

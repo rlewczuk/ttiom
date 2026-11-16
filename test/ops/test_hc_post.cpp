@@ -382,13 +382,13 @@ TEST_CASE("rows: a real row copied into 32 rows gives every row the same bits, a
                         site.rows,
                         true,
                         copies(x, src, W, n),
-                        copies(residual, src, 4 * W, n),
+                        copies(residual, src, std::size_t{4} * W, n),
                         ttiom::dense::hc::to_columns(copies(post, src, 4, n), 4),
                         ttiom::dense::hc::to_columns(copies(comb, src, 16, n), 16)});
                     site.call();
                     got[i] = site.out.to_vector<float>();
                 }
-                const std::string differ = rows_differing(got[0], got[1], 4 * W);
+                const std::string differ = rows_differing(got[0], got[1], std::size_t{4} * W);
                 ++sources;
                 if (!differ.empty()) {
                     ++failing;

@@ -347,7 +347,7 @@ TEST_CASE("rows: a real row copied into 32 rows gives every row the same bits, a
                     const std::size_t n = site.rows;
                     site.write(Host{
                         site.rows,
-                        copies(streams, src, 4 * W, n),
+                        copies(streams, src, std::size_t{4} * W, n),
                         ttiom::dense::hc::to_columns(copies(mix, src, 4, n), 4)});
                     site.call();
                     got[i] = site.out.to_vector<float>();

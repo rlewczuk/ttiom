@@ -369,6 +369,7 @@ TEST_SUITE("device") {
                 }
                 const std::vector<float> among = run_call(layer, 32, x, picks);
                 CHECK(
+                    // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact rows wanted
                     std::memcmp(
                         among.data() + static_cast<std::size_t>(t) * kDim, alone.data(), kDim * sizeof(float)) == 0);
             }

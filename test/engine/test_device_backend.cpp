@@ -206,7 +206,7 @@ TEST_SUITE("device") {
         layers[7] = 1;
         const std::optional<std::string> one = slot_floor_failure(automatic, 30, 131072, 13500.4, layers);
         REQUIRE(one.has_value());
-        const std::string& m = *one;
+        const std::string& m = *one;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
         CHECK(m.rfind("cache: ", 0) == 0);
         CHECK(m.find("sessions=30") != std::string::npos);
         CHECK(m.find("context_length=131072") != std::string::npos);
@@ -220,7 +220,8 @@ TEST_SUITE("device") {
         zero[0] = 0;
         const std::optional<std::string> z = slot_floor_failure(automatic, 32, 131072, 14446.0, zero);
         REQUIRE(z.has_value());
-        CHECK(z->find("39 Expert Cache slots (0 in layer 0)") != std::string::npos);
+        const std::string& zm = *z;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(zm.find("39 Expert Cache slots (0 in layer 0)") != std::string::npos);
 
         const std::vector<std::uint32_t> none(40, 0);
         CHECK_FALSE(slot_floor_failure(std::optional<std::uint64_t>(0), 32, 131072, 14446.0, none).has_value());

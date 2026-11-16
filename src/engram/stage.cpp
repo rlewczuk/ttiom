@@ -172,7 +172,8 @@ void EngramStage::prepare(const ttiom::dense::Context& ctx) {
         }
         for (std::uint32_t c = 0; c < chunks; ++c) {
             s->wkv_out.push_back(
-                r == 32 ? hc::page_view(s->kv.front(), ttnn::Shape({1, 1, r, chunk}), c * (chunk / 32)) : s->kv[c]);
+                r == 32 ? hc::page_view(s->kv.front(), ttnn::Shape({1, 1, r, chunk}), std::uint64_t{c} * (chunk / 32))
+                        : s->kv[c]);
         }
         for (std::uint32_t b = 0; b < r / 32; ++b) {
             s->gate.push_back(
@@ -231,6 +232,9 @@ void EngramStage::add(int layer, ttnn::Tensor& streams) {
         throw std::invalid_argument("EngramStage::add: " + std::to_string(R) + " rows, not a multiple of 32");
     }
     detail::Shape& s = st.shape(R);
+    if (!s.wkv) {
+        throw std::logic_error("EngramStage::add: no wkv matmul at " + std::to_string(R) + " rows");
+    }
     const detail::Weights& w = st.layers.at(layer);
 
     // Every op that takes an output tensor gets a preallocated one (ARCH § 4.3); the transients are the outputs of
@@ -292,7 +296,7 @@ void EngramStage::add(int layer, ttnn::Tensor& streams) {
         ttnn::add(norms, st.eps, std::nullopt, std::nullopt, norms);
         ttnn::rsqrt(norms, false, std::nullopt, norms);
         const ttnn::Tensor sh = hc::page_view(sums, gates);
-        const ttnn::Tensor d = hc::page_view(sums, gates, 2 * kStreams);
+        const ttnn::Tensor d = hc::page_view(sums, gates, std::uint64_t{2} * kStreams);
         // Page 4 is not bank-aligned, so sk is a copy.
         const ttnn::Tensor sk = ttnn::slice(
             sums,

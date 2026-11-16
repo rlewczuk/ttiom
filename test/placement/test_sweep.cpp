@@ -50,7 +50,7 @@ UsageProfile expert0_profile() {
 }
 
 // steady_ns: 0 at the open, then the given milliseconds, one per tick.
-TraceClock tick_clock(std::vector<std::uint64_t> ms) {
+TraceClock tick_clock(const std::vector<std::uint64_t>& ms) {
     auto calls = std::make_shared<std::size_t>(0);
     return TraceClock{
         [] { return std::uint64_t{0}; },
@@ -195,6 +195,7 @@ TEST_SUITE("sweep") {
             for (std::uint64_t chunk = 0; chunk < 2; ++chunk) {
                 for (std::uint16_t l = 0; l < 2; ++l) {
                     std::vector<Expert> picks;
+                    picks.reserve(12);
                     for (Expert e = 0; e < 12; ++e) {
                         picks.push_back(static_cast<Expert>((e + chunk) % 12));
                     }

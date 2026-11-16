@@ -34,6 +34,7 @@ Lane ready(std::uint64_t admission, PartKind kind, std::size_t rows, std::uint64
 // The admissions of a choice's parts, in row order.
 std::vector<std::uint64_t> admissions(const std::vector<Lane>& lanes, const StepChoice& c) {
     std::vector<std::uint64_t> out;
+    out.reserve(c.parts.size());
     for (const std::size_t i : c.parts) {
         out.push_back(lanes[i].admission);
     }
@@ -84,8 +85,9 @@ std::vector<Sizes> simulate(std::vector<Sim> sims) {
         }
         for (const std::size_t i : c.parts) {
             Sim& s = sims[of[i]];
-            s.sizes.push_back(-static_cast<std::int64_t>(lanes[i].part->rows));
-            if (lanes[i].part->kind == PartKind::prompt) {
+            const ReadyPart& p = *lanes[i].part;  // NOLINT(bugprone-unchecked-optional-access): a chosen part is ready
+            s.sizes.push_back(-static_cast<std::int64_t>(p.rows));
+            if (p.kind == PartKind::prompt) {
                 s.part_done = true;
             } else {
                 --s.decodes;
@@ -94,6 +96,7 @@ std::vector<Sizes> simulate(std::vector<Sim> sims) {
         }
     }
     std::vector<Sizes> out;
+    out.reserve(sims.size());
     for (const Sim& s : sims) {
         out.push_back(s.sizes);
     }
@@ -162,6 +165,7 @@ TEST_SUITE("sessions") {
         CHECK(admissions(fits, c.next(fits)) == std::vector<std::uint64_t>{3, 4, 2, 5});
         // A part older than the new decode rows goes first next time, so a 32-row prompt is never starved.
         std::vector<Lane> starve;
+        starve.reserve(32);
         for (std::uint64_t a = 0; a < 31; ++a) {
             starve.push_back(ready(a, PartKind::decode, 1, 10));
         }
@@ -193,7 +197,7 @@ TEST_SUITE("sessions") {
 
     TEST_CASE("step choice, rule 5: chunk boundaries equal those alone; short prompts are one part") {
         const auto check =
-            [](std::int64_t p, std::int64_t chunk, std::int32_t sessions, Sizes chunks, std::int64_t part) {
+            [](std::int64_t p, std::int64_t chunk, std::int32_t sessions, const Sizes& chunks, std::int64_t part) {
                 CAPTURE(p);
                 CAPTURE(chunk);
                 CAPTURE(sessions);

@@ -57,6 +57,7 @@ struct Fake {
     ttiom::engine::Config config;
     FakeBackend b;
     explicit Fake(const std::vector<std::string>& sets) :
+        // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.UninitializedObject): FakeBackend initializes every member
         config(ttiom::test::engine::fake_config(sets)), b(config, quiet) {}
 };
 
@@ -177,6 +178,7 @@ std::vector<std::string> path(const ttiom::engine::FakeRecord& r, std::int32_t s
         return std::get<0>(a) != std::get<0>(b) ? std::get<0>(a) < std::get<0>(b) : std::get<1>(a) < std::get<1>(b);
     });
     std::vector<std::string> out;
+    out.reserve(calls.size());
     for (const auto& c : calls) {
         out.push_back(std::get<2>(c));
     }
@@ -493,6 +495,7 @@ TEST_SUITE("sessions") {
     TEST_CASE("the 33rd request queues until another's final, then completes as alone") {
         const std::vector<std::string> sets{"sessions=32", "fake.eos_after=-1"};
         std::vector<json> requests;
+        requests.reserve(33);
         for (std::size_t k = 0; k < 33; ++k) {
             requests.push_back(numbered(k, 3, k == 5 ? 4 : 12));  // r5 ends first
         }
@@ -521,6 +524,7 @@ TEST_SUITE("sessions") {
     TEST_CASE("cancel one of 32: it ends within 2 more tokens, the others as alone; a cancel in a prefill") {
         const std::vector<std::string> sets{"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"};
         std::vector<json> requests;
+        requests.reserve(32);
         for (std::size_t k = 0; k < 32; ++k) {
             requests.push_back(numbered(k, 1 + k % 3, 20));
         }
@@ -578,6 +582,7 @@ TEST_SUITE("sessions") {
     TEST_CASE("request_stop with 32 running and 4 queued: queued finals first, all cancel, the exit save, 0") {
         EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"});
         std::vector<json> requests;
+        requests.reserve(36);
         for (std::size_t k = 0; k < 36; ++k) {
             requests.push_back(numbered(k, 2, 1000));
         }
@@ -620,6 +625,7 @@ TEST_SUITE("sessions") {
             CHECK(err.back().at("code") == code);
         };
         std::vector<json> requests;
+        requests.reserve(34);
         for (std::size_t k = 0; k < 34; ++k) {
             requests.push_back(numbered(k, 2, 1000));
         }

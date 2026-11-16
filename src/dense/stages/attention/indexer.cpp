@@ -8,6 +8,7 @@
 #include <limits>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -174,6 +175,9 @@ void tile_index_keys(const ttnn::Tensor& keys, const ttnn::Tensor& zero_rows, co
 }
 
 void Indexer::run(int layer, const ttnn::Tensor& qr_fp8, const ttnn::Tensor& cos, const ttnn::Tensor& sin) {
+    if (!weights_proj_) {
+        throw std::logic_error("Indexer::run at layer " + std::to_string(layer) + " without an index source");
+    }
     Buffers& b = env_.buffers;
     const Weights& w = env_.weights;
     const LayerInfo& info = env_.layers[layer];

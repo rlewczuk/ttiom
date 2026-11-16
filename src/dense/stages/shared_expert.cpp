@@ -61,6 +61,9 @@ public:
     }
 
     void run(int layer) override {
+        if (!w13_ || !w2_) {
+            throw std::logic_error("shared_expert: run at layer " + std::to_string(layer) + ", not a real layer");
+        }
         const LayerWeights& w = weights_.at(static_cast<std::size_t>(layer));
         const ttnn::Tensor& x = env_.buffers.x_fp8;
         w13_->run(x, std::array{*w.w1, *w.w3}, std::array{gate_, up_});

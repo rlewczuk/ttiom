@@ -155,7 +155,8 @@ struct BlockMaximaDeviceOperation {
     }
     static std::size_t scratch_bytes(const tensor_args_t& args) {
         const std::size_t align = noc_alignment();
-        return align + align + pins_bytes(args) + (std::size_t{chunk} * 2) + round_up(chunk / block * 2, align);
+        return align + align + pins_bytes(args) + (std::size_t{chunk} * 2) +
+               round_up(std::size_t{chunk} / block * 2, align);
     }
 
     struct MultiCore {
@@ -278,7 +279,8 @@ struct BlockMaximaRangesDeviceOperation {
     // CB's start.
     static std::size_t scratch_bytes(const tensor_args_t& args) {
         const std::size_t align = noc_alignment();
-        return align + align + pins_bytes(args) + (std::size_t{chunk} * 2) + round_up(chunk / block * 2, align) + align;
+        return align + align + pins_bytes(args) + (std::size_t{chunk} * 2) +
+               round_up(std::size_t{chunk} / block * 2, align) + align;
     }
 
     struct MultiCore {

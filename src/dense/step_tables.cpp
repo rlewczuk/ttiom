@@ -285,7 +285,7 @@ HostStepTables compute_folded(
         t.compressed_rows1[row] = u32(base1 + p);
         t.candidate_pin[row] = u32((base1 + p) / kCandidateBlock);
         if (session_last && p % 2 == 0) {
-            t.state_rows2[row] = u32(2 * s);
+            t.state_rows2[row] = u32(std::int64_t{2} * s);
         }
         if (i == rows - 1) {
             t.head_row[row] = 0;

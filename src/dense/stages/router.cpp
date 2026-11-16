@@ -68,6 +68,9 @@ public:
     }
 
     void run(int layer) override {
+        if (!matmul_) {
+            throw std::logic_error("router: run at layer " + std::to_string(layer) + ", not a real layer");
+        }
         Buffers& b = env_.buffers;
         env_.point("ffn.x", layer, b.x);
         ttiom::ops::round_fp8_e4m3(b.x, b.x_fp8);

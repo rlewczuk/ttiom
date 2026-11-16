@@ -14,6 +14,7 @@
 #include <numeric>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -135,6 +136,9 @@ public:
         }
         at_ += static_cast<std::int64_t>(t);
         r_.positions = at_;
+        if (!r_.first_call) {
+            throw std::logic_error("score: rows fed before any backend call");
+        }
         r_.timings.score_ms = ms_between(*r_.first_call, Clock::now());
         r_.timings.score[perf::Part::sampling] += rows_ms;
         r_.publish(std::move(events));

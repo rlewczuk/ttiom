@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <stdexcept>
+#include <string>
 
 #include <ttnn/operations/copy/typecast/typecast.hpp>
 #include <ttnn/operations/core/core.hpp>
@@ -86,6 +88,9 @@ void Compressor::run(int layer, const ttnn::Tensor& cos, const ttnn::Tensor& sin
         pool2(layer);  // the fp32 pooled kv in kv_
         ttnn::typecast(kv_, ttnn::DataType::BFLOAT16, std::nullopt, latent);
     } else {  // ratio 1: REF's bf16 F.linear
+        if (!wkv1_) {
+            throw std::logic_error("Compressor::run at layer " + std::to_string(layer) + ": no ratio-1 layer");
+        }
         wkv1_->run(b.attn_in, w.at(layer, "attn.compressor.wkv.weight"), latent);
     }
     // RMSNorm as the stage's q_norm and kv_norm: an fp32 copy, ops::block_norm, one bf16 rounding (model.py 485).
@@ -117,6 +122,9 @@ ttnn::Tensor state_slot_rows(const ttnn::Tensor& state, int slot) {
 }
 
 void Compressor::pool2(int layer) {
+    if (!pool_) {
+        throw std::logic_error("Compressor::pool2 at layer " + std::to_string(layer) + ": no ratio-2 layer");
+    }
     const Weights& w = env_.weights;
     const ttnn::Tensor& x = env_.buffers.attn_in;
     const auto R = static_cast<std::uint32_t>(env_.R);
@@ -185,6 +193,9 @@ void Compressor::pool2(int layer) {
 void Compressor::partner_rows(int layer, const ttnn::Tensor& state) {
     const auto R = static_cast<std::uint32_t>(env_.R);
     const ttsl::SmallVector<std::uint32_t> step{1, 1, 1, 1};
+    if (!env_.kv.state.partner) {
+        throw std::logic_error("Compressor::partner_rows without KvState::partner");
+    }
     const ttnn::Tensor& A = *env_.kv.state.partner;
     ttnn::Tensor kv_score = ttnn::untilize(ttnn::concat({kv_, score_}, -1));  // [R,1024] fp32 ROW_MAJOR
     ops::write_rows(kv_score, env_.tables.partner_rows2(), A, 0);

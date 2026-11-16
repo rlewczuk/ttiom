@@ -28,7 +28,7 @@ std::int32_t sample_logits(std::span<const float> logits, const Sampling&, std::
 // one span of logits rows, each [min, max] of its entries' rows. Rows are the step's; the head's device row of
 // logits_rm is row - device_offset (0 at R = 32; rows - 1 after a chunk, whose head row is device row 0).
 struct SampleReads {
-    enum class From { none, argmax_out, argmax_rows };
+    enum class From : std::uint8_t { none, argmax_out, argmax_rows };
     bool rows_argmax = false;  // the eager 32-row argmax into argmax_rows runs first
     From ids_from = From::none;
     int id_first = 0, id_count = 0;

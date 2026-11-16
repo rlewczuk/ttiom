@@ -58,6 +58,7 @@ RingCopyTables ring_copy_tables(std::int64_t p, std::int64_t rows, int S) {
     return t;
 }
 
+// NOLINTBEGIN(bugprone-unchecked-optional-access): value() checks, throwing std::bad_optional_access when unset
 void write_ring_copy_tables(KvState& kv, const RingCopyTables& t) {
     write_table(t.in160, kv.in160.value());
     write_table(t.out_rows, kv.out_rows.value());
@@ -90,5 +91,6 @@ void copy_out_of_chunk_ring(const LayerTable& table, KvState& kv, int s) {
             u32(table[j].ring_base + small));
     }
 }
+// NOLINTEND(bugprone-unchecked-optional-access)
 
 }  // namespace ttiom::dense

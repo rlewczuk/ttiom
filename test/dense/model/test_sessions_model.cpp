@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <format>
 #include <iostream>
@@ -83,6 +84,7 @@ Plan model_plan(TokenFn tokens) {
     };
     for (int i = 0; i < kDecode32; ++i) {
         std::vector<Part> parts;
+        parts.reserve(kSessions);
         for (int k = 0; k < kSessions; ++k) {
             parts.push_back({k, Mode::Decode, prompt_length(k) + i, 1, checked(k)});
         }
@@ -107,7 +109,7 @@ std::size_t prefill_steps() {
 }
 
 std::int32_t synthetic(int stream, std::int64_t p) {
-    return static_cast<std::int32_t>(((stream * 7'919) + (p * 37)) % 50'000) + 3;
+    return static_cast<std::int32_t>(((std::int64_t{stream} * 7'919) + (p * 37)) % 50'000) + 3;
 }
 
 // l1-inject's prompt ids (as dense_128k), stream k from offset 997 · k.
@@ -116,7 +118,8 @@ std::int32_t prompt_token(int stream, std::int64_t p) {
         const Golden g = Golden::open("l1-inject");
         return std::vector<std::int32_t>(g.tokens().begin(), g.tokens().begin() + g.n_tokens());
     }();
-    return prompt[static_cast<std::size_t>(((997 * stream) + p) % static_cast<std::int64_t>(prompt.size()))];
+    return prompt[static_cast<std::size_t>(
+        ((std::int64_t{997} * stream) + p) % static_cast<std::int64_t>(prompt.size()))];
 }
 
 // check_step over the plan's steps, each Session's position tracked as the stack does; the final positions.
@@ -147,7 +150,7 @@ void print_phase(const std::string& name, const Record& r, std::size_t first, st
         r.step_ms.begin() + static_cast<std::ptrdiff_t>(first), r.step_ms.begin() + static_cast<std::ptrdiff_t>(last));
     std::sort(ms.begin(), ms.end());
     const auto at = [&](double q) {
-        return ms[static_cast<std::size_t>(q * static_cast<double>(ms.size() - 1) + 0.5)];
+        return ms[static_cast<std::size_t>(std::lround(q * static_cast<double>(ms.size() - 1)))];
     };
     double sum = 0;
     for (const double m : ms) {

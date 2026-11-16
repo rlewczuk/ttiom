@@ -72,6 +72,7 @@ inline Readout read(const EngramStage& stage, int R, int rows) {
     }
     constexpr std::size_t kKey = std::size_t{4} * 5120, kKv = std::size_t{5} * 5120;
     std::vector<std::vector<bfloat16>> parts;
+    parts.reserve(b.kv.size());
     for (const ttnn::Tensor& part : b.kv) {
         parts.push_back(detail_read::first_rows<bfloat16>(part, rows));
     }

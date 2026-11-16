@@ -327,6 +327,7 @@ std::vector<AllocStep> no_allocation_run(Blocks& b) {
     // HEAD: each run reads the logits and samples both ways (host buffers only); the 32-row step also samples a
     // 32-entry greedy list, which runs the rows argmax.
     std::vector<ttiom::dense::RowSample> greedy_rows;
+    greedy_rows.reserve(32);
     for (int row = 0; row < 32; ++row) {
         greedy_rows.push_back({.row = row, .sampling = {.temperature = 0.0f}, .position = row});
     }

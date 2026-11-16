@@ -73,7 +73,7 @@ void check_logits_and_sample(Blocks& b, const Step& step, bool read_first) {
 
 // The non-greedy settings of the row-list cases, cycled over the rows.
 Sampling drawn_settings(int row) {
-    const auto seed = static_cast<std::uint64_t>(1 + row);
+    const auto seed = std::uint64_t{1} + static_cast<std::uint64_t>(row);
     switch (row % 3) {
         case 0: return Sampling{.temperature = 1.0f, .seed = seed};
         case 1: return Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = seed};
@@ -177,6 +177,7 @@ TEST_SUITE("head") {
             c->stack.run(golden_step(c->s2, Mode::Prefill, 0, 32));
         }
         std::vector<RowSample> list;
+        list.reserve(32);
         for (int row = 0; row < 32; ++row) {
             list.push_back(RowSample{.row = row, .sampling = Sampling{.temperature = 0.0f}, .position = row});
         }
@@ -193,6 +194,7 @@ TEST_SUITE("head") {
         c->ref_engram.use(c->s2);
         c->stack.run(golden_step(c->s2, Mode::Prefill, 0, 32));
         std::vector<RowSample> list;
+        list.reserve(32);
         for (int row = 0; row < 32; ++row) {
             list.push_back(RowSample{
                 .row = row,
@@ -271,6 +273,7 @@ TEST_SUITE("head") {
             }
         }
         std::vector<RowSample> greedy;
+        greedy.reserve(32);
         for (int row = 0; row < 32; ++row) {
             greedy.push_back(RowSample{.row = row, .sampling = Sampling{.temperature = 0.0f}, .position = row});
         }

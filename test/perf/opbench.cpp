@@ -485,6 +485,7 @@ void add_head(Table& t) {
              const auto lin = std::make_shared<ds::Linear>(d, p, R, head.fidelity, DataType::FLOAT32);
              const Tensor x = rnd(d, {R, kDim}, DataType::BFLOAT16);
              std::vector<Tensor> ws;
+             ws.reserve(p.chunks);
              for (std::uint32_t c = 0; c < p.chunks; ++c) {
                  ws.push_back(zeros(
                      d, {kDim, p.chunk_tiles * 32}, DataType::BFLOAT16, Layout::TILE, ds::weight_memory_config(p, d)));
@@ -497,6 +498,7 @@ void add_head(Table& t) {
                              DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), MemoryConfig{})),
                      &d);
                  std::vector<Tensor> outs;
+                 outs.reserve(p.chunks);
                  for (std::uint32_t c = 0; c < p.chunks; ++c) {
                      outs.push_back(
                          hc::page_view(logits, shape({R, p.chunk_tiles * 32}), std::uint64_t{c} * p.chunk_tiles));
@@ -981,7 +983,8 @@ void add_attn_glue(Table& t) {
                 zeros(d, {1, r.H, r.rows, 64}, DataType::BFLOAT16)};
         };
         // today's result on fresh operands against `variant` run in place on another copy of them
-        const auto exact = [r, scratch](ttnn::MeshDevice& d, std::function<void(const RopeOperands&)> variant) {
+        const auto exact = [r, scratch](ttnn::MeshDevice& d, const std::function<void(const RopeOperands&)>& variant) {
+            // NOLINTNEXTLINE(clang-analyzer-cplusplus.NewDeleteLeaks): the capture's std::function copy, not a leak
             return [&d, r, scratch, variant] {
                 const RopeOperands a = rope_operands(d, r.H, r.rows, r.D, r.inverse);
                 const RopeOperands b = rope_operands(d, r.H, r.rows, r.D, r.inverse);
@@ -1078,7 +1081,7 @@ void add_sdpa_glue(Table& t) {
         return l1 ? ttnn::to_layout(o_rm, Layout::TILE, std::nullopt, ttnn::L1_MEMORY_CONFIG)
                   : ttnn::to_layout(o_rm, Layout::TILE);
     };
-    const auto tilize_bench = [&t, tilize](const std::string& tag, std::vector<std::uint32_t> d, bool l1) {
+    const auto tilize_bench = [&t, tilize](const std::string& tag, const std::vector<std::uint32_t>& d, bool l1) {
         t.push_back({"sdpa_glue/o-tilize-" + tag, 20, 0, [d, l1, tilize](ttnn::MeshDevice& dev) {
                          const Tensor o_rm = rnd(dev, d, DataType::BFLOAT16, 1.0f, Layout::ROW_MAJOR);
                          Case c{.run = [=] { tilize(o_rm, l1); }};
@@ -1283,7 +1286,10 @@ void add_index_list(Table& t) {
                 std::vector<std::uint32_t> ids(512);
                 std::iota(ids.begin(), ids.end(), 0U);
                 std::shuffle(ids.begin(), ids.end(), rng);
-                std::copy_n(ids.begin(), std::min<std::int64_t>(512, 3'001 + i + 1), host_picks.begin() + (i * 512));
+                std::copy_n(
+                    ids.begin(),
+                    std::min<std::int64_t>(512, 3'001 + i + 1),
+                    host_picks.begin() + (std::ptrdiff_t{i} * 512));
             }
             const auto u32 = [&](const std::vector<std::uint32_t>& v, std::uint32_t width) {
                 const tt::tt_metal::TensorSpec spec(
@@ -1516,11 +1522,11 @@ void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
         if (id) {
             try {  // leave capture mode and free the trace if tt-metal still can; the error above is the result
                 trace::end_trace_capture(&dev, *id, ttnn::QueueId(0));
-            } catch (const std::exception&) {
+            } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch): the first error is the result
             }
             try {
                 trace::release_trace(&dev, *id);
-            } catch (const std::exception&) {
+            } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch): the first error is the result
             }
         }
         return;
@@ -1581,9 +1587,7 @@ constexpr const char* kUsage =
     "  --reps N calls per trace for every selected bench (default: each bench's own)\n"
     "  TTIOM_OPBENCH_ARGS: more arguments, split on spaces, after the command line's\n";
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int opbench_main(int argc, char** argv) {
     std::vector<std::string> args(argv + 1, argv + argc);
     if (const char* extra = std::getenv("TTIOM_OPBENCH_ARGS")) {
         std::istringstream words(extra);
@@ -1678,4 +1682,15 @@ int main(int argc, char** argv) {
     }
     std::printf("opbench: end: %s\n", machine_state().c_str());
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return opbench_main(argc, argv);
+    } catch (const std::exception& e) {  // the error and exit 1, not an abort
+        std::fprintf(stderr, "opbench: %s\n", e.what());
+        return 1;
+    }
 }

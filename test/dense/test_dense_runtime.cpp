@@ -173,7 +173,9 @@ void check_weight(const PackTensor& t, std::span<const ttnn::Tensor> chunks) {
     // The chunks' pages put back in the payload's order (tile row r of chunk c: the payload's tile columns from
     // c · chunk_tiles), checked against the Pack's checksum, and every page past N zero. No second read of the Pack:
     // it is O_DIRECT, so slow while another job uses the disk.
-    const ttiom::dense::ds::Plan p = *ds_plan(t);
+    const auto plan = ds_plan(t);
+    REQUIRE(plan.has_value());
+    const ttiom::dense::ds::Plan p = *plan;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
     REQUIRE(chunks.size() == p.chunks);
     const std::size_t page = t.bytes.size / (std::size_t{p.k_tiles} * p.n_tiles);
     std::vector<std::byte> payload(t.bytes.size);
@@ -650,7 +652,8 @@ TEST_CASE("hc::page_view of an L1-interleaved tensor: the same pages as of a DRA
     for (std::uint32_t h = 0; h < H; ++h) {
         for (std::uint32_t r = 0; r < R; ++r) {
             for (std::uint32_t d = 0; d < D; ++d) {
-                const std::size_t to = ((((std::size_t{h} / G) * R) + r) * (H / G) * D) + ((h % G) * D) + d;
+                const std::size_t to =
+                    ((((std::size_t{h} / G) * R) + r) * (H / G) * D) + ((std::size_t{h} % G) * D) + d;
                 want[to] = std::bit_cast<std::uint16_t>(v[(((std::size_t{h} * R) + r) * D) + d]);
             }
         }

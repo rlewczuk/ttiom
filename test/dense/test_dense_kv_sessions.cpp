@@ -146,7 +146,7 @@ std::size_t expected_kv_all(int N, std::int64_t C) {
         }
         sum += rm(N * stride(g, N, C), 256) + tile_bfp8((N * stride(g, N, C)) + 32, 128);
         if (g.ratio == 2) {
-            sum += rm(2 * N, 4'096);
+            sum += rm(std::int64_t{2} * N, 4'096);
         }
     }
     if (N > 1) {
@@ -183,16 +183,18 @@ void check_layout(KvState& kv, int N, std::int64_t C) {
             kv.index_key_tiles.at(g.source), (N * stride(g, N, C)) + 32, 128, DataType::BFLOAT8_B, Layout::TILE);
         if (g.ratio == 2) {
             REQUIRE(kv.compressor_state.contains(g.source));
-            check_shape(kv.compressor_state.at(g.source), 2 * N, 1'024, DataType::FLOAT32, Layout::ROW_MAJOR);
+            check_shape(
+                kv.compressor_state.at(g.source), std::int64_t{2} * N, 1'024, DataType::FLOAT32, Layout::ROW_MAJOR);
         }
     }
 }
 
 std::vector<std::uint32_t> table_values(const std::optional<ttnn::Tensor>& t) {
     REQUIRE(t.has_value());
-    CHECK(t->dtype() == ttnn::DataType::UINT32);
-    CHECK(t->logical_shape().rank() == 1);
-    return t->to_vector<std::uint32_t>();
+    const ttnn::Tensor& v = *t;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+    CHECK(v.dtype() == ttnn::DataType::UINT32);
+    CHECK(v.logical_shape().rank() == 1);
+    return v.to_vector<std::uint32_t>();
 }
 
 }  // namespace
@@ -222,8 +224,12 @@ TEST_CASE("Four Sessions: § 8.2.2's layout, kv_all() by B0's rule, kv_session, 
     LayerStack& stack = stack_for(config);
     KvState& kv = testing::kv_state(stack);
     check_layout(kv, 4, 4'096);
+    REQUIRE(kv.partner.has_value());
+    REQUIRE(kv.ring_scratch.has_value());
+    // NOLINTBEGIN(bugprone-unchecked-optional-access): REQUIREd
     check_shape(*kv.partner, 32, 1'024, ttnn::DataType::FLOAT32, ttnn::Layout::ROW_MAJOR);
     check_shape(*kv.ring_scratch, 160, 512, ttnn::DataType::BFLOAT16, ttnn::Layout::ROW_MAJOR);
+    // NOLINTEND(bugprone-unchecked-optional-access)
 
     const auto& report = stack.memory();
     CHECK(report.kv_all() == expected_kv_all(4, 4'096));

@@ -144,9 +144,9 @@ Bits reference_bits(const Scores& s) {
 Bits host_maxima(const Scores& s, std::uint32_t r) {
     Bits m(padded_blocks(s.T), kNegInf);
     for (std::uint32_t j = 0; j < s.prefix / 8; ++j) {
-        std::uint16_t best = flushed(s.bits[(static_cast<std::size_t>(r) * s.T) + (8 * j)]);
+        std::uint16_t best = flushed(s.bits[(static_cast<std::size_t>(r) * s.T) + (std::size_t{8} * j)]);
         for (std::uint32_t i = 1; i < 8; ++i) {
-            const std::uint16_t x = flushed(s.bits[(static_cast<std::size_t>(r) * s.T) + (8 * j) + i]);
+            const std::uint16_t x = flushed(s.bits[(static_cast<std::size_t>(r) * s.T) + (std::size_t{8} * j) + i]);
             best = order_key(x) > order_key(best) ? x : best;
         }
         m[j] = best;
@@ -679,13 +679,13 @@ TEST_CASE("ranges: a wrong table or region is rejected") {
         CHECK_THROWS_AS(
             ttiom::ops::mask_candidate_blocks(d.scores, {table, region}, d.candidates, row_offset), std::exception);
     };
-    const ttnn::Tensor bf16_table =
-        ttnn::Tensor::from_vector(std::vector<bfloat16>(4 * B), spec(DataType::BFLOAT16, {2 * B, 2}), &device());
+    const ttnn::Tensor bf16_table = ttnn::Tensor::from_vector(
+        std::vector<bfloat16>(std::size_t{4} * B), spec(DataType::BFLOAT16, {2 * B, 2}), &device());
     const ttnn::Tensor tile_table =
         ttnn::Tensor::from_vector(table, spec(DataType::UINT32, {2 * B, 2}, Layout::TILE), &device());
     both(bf16_table, W, 0);
     both(tile_table, W, 0);
-    both(u32_tensor({table.begin(), table.begin() + (2 * B)}, {B, 2}), W, 1);  // rows 1 .. 33 of 32
+    both(u32_tensor({table.begin(), table.begin() + (std::ptrdiff_t{2} * B)}, {B, 2}), W, 1);  // rows 1 .. 33 of 32
     both(d.table, 0, 0);
     both(d.table, 48, 0);
     both(d.table, c.T + 32, 0);

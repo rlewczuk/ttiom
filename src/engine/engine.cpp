@@ -672,7 +672,10 @@ int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo&
         std::vector<Active*> who;
         std::vector<Phase> phases;
         if (choice.chunk) {
-            const auto& [a, f] = feeds[*choice.chunk];
+            // Named, not a structured binding: clang-analyzer's NullDereference false positive on its capture.
+            const auto& feed = feeds[*choice.chunk];
+            Active* const a = feed.first;
+            const auto& f = feed.second;
             who.push_back(a);
             phases.push_back(Phase::prefill);
             call([&] { backend.prefill(a->r->session, f.ids); }, who, phases);

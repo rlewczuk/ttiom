@@ -18,9 +18,9 @@ constexpr std::size_t kBf16Tile = 2048;
 std::size_t hc_mixes_l1_bytes(std::uint32_t chunks) {
     const std::size_t kc = kHcMixesKTiles / chunks;
     return (2 * kc * kFp32Tile)                     // x
-           + (2 * 2 * kc * kBf16Tile)               // fn_hi, fn_lo
+           + (2 * (2 * kc * kBf16Tile))             // fn_hi, fn_lo
            + (2 * kc * kBf16Tile)                   // x_hi, x_lo
-           + (2 * 2 * kFp32Tile)                    // the partials
+           + (2 * (2 * kFp32Tile))                  // the partials
            + (2 * std::size_t{chunks} * kFp32Tile)  // the reducer's slots
            + kFp32Tile;                             // the output tile
 }

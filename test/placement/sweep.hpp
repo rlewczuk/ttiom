@@ -62,7 +62,7 @@ struct IoModel {
 // recorded: residency and Results from the trace: the Results of tick R are committed
 // before the first step after tick R - 1 (the oracle's rule). Valid only while the replay
 // decides the trace's Promotions; it stops at the first tick that decides otherwise.
-enum class CacheModel { recorded, emulated };
+enum class CacheModel : std::uint8_t { recorded, emulated };
 
 struct Options {
     CacheModel model = CacheModel::emulated;
@@ -84,8 +84,10 @@ struct Metrics {
     std::uint32_t diverged_tick = 0;                               // recorded: the first tick that differs; 0: none
     std::vector<std::pair<std::uint32_t, Promotion>> decided;      // (tick, Promotion), with keep_promotions
     std::vector<std::pair<std::uint32_t, std::uint32_t>> results;  // (tick, id) of swaps' Results, likewise
-    double hot_share() const { return picks > 0 ? static_cast<double>(hot) / picks : 0.0; }
-    double decode_hot_share() const { return decode_picks > 0 ? static_cast<double>(decode_hot) / decode_picks : 0.0; }
+    double hot_share() const { return picks > 0 ? static_cast<double>(hot) / static_cast<double>(picks) : 0.0; }
+    double decode_hot_share() const {
+        return decode_picks > 0 ? static_cast<double>(decode_hot) / static_cast<double>(decode_picks) : 0.0;
+    }
 };
 
 Metrics replay(const Trace&, const UsageProfile&, const Budgets&, const Config& placement, const Options& = {});

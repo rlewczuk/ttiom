@@ -329,10 +329,11 @@ TEST_SUITE("engram") {
                 for (std::uint32_t r = 1; r < R; ++r) {
                     bool same = true;
                     for (std::size_t k = 0; k < W && same; ++k) {
-                        same = std::bit_cast<std::uint32_t>(out[(r * W) + k]) == std::bit_cast<std::uint32_t>(out[k]);
+                        same = std::bit_cast<std::uint32_t>(out[(std::size_t{r} * W) + k]) ==
+                               std::bit_cast<std::uint32_t>(out[k]);
                     }
                     for (std::size_t j = 0; j < 4 && same; ++j) {
-                        same = std::bit_cast<std::uint32_t>(gates.gate[(r * 4) + j]) ==
+                        same = std::bit_cast<std::uint32_t>(gates.gate[(std::size_t{r} * 4) + j]) ==
                                std::bit_cast<std::uint32_t>(gates.gate[j]);
                     }
                     if (!same) {

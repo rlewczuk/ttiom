@@ -80,10 +80,11 @@ StepChoice StepChooser::next(std::span<const Lane> lanes) {
     });
     std::size_t rows = 0;
     for (const std::size_t i : ready) {
-        if (rows + lanes[i].part->rows > step_rows) {
+        const ReadyPart& p = *lanes[i].part;  // NOLINT(bugprone-unchecked-optional-access): ready lanes have a part
+        if (rows + p.rows > step_rows) {
             break;
         }
-        rows += lanes[i].part->rows;
+        rows += p.rows;
         c.parts.push_back(i);
     }
     std::sort(c.parts.begin(), c.parts.end(), [&](std::size_t a, std::size_t b) {

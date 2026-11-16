@@ -138,6 +138,7 @@ public:
                         tt::tt_metal::MemoryConfig{})),
                 &env_.device);
             std::vector<ttnn::Tensor> outs;
+            outs.reserve(chunks_.size());
             for (std::size_t c = 0; c < chunks_.size(); ++c) {
                 outs.push_back(
                     hc::page_view(logits, ttnn::Shape({1, 1, kHeadRows, chunk}), c * matmul_.plan().chunk_tiles));

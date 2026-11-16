@@ -535,6 +535,7 @@ TEST_CASE("sessions4") {
     const std::vector<std::string> ids{"a", "b", "c", "d"};
     const std::vector<std::size_t> lengths{50, 300, 1000, 2500};  // d: over one chunk of 2,048
     std::vector<json> requests;
+    requests.reserve(ids.size());
     for (std::size_t k = 0; k < ids.size(); ++k) {
         requests.push_back(
             {{"type", "generate"},

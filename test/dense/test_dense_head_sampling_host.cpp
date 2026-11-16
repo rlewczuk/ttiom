@@ -231,7 +231,7 @@ std::vector<float> rows_logits() {
 
 // The settings cycle of acceptance.md: greedy, T 1, (T 0.7, top_p 0.9, top_k 40), (T 0.8, top_p 0.95).
 Sampling cycle_settings(int row) {
-    const auto seed = static_cast<std::uint64_t>(1 + row);
+    const auto seed = std::uint64_t{1} + static_cast<std::uint64_t>(row);
     switch (row % 4) {
         case 0: return Sampling{.temperature = 0.0f, .seed = seed};
         case 1: return Sampling{.temperature = 1.0f, .seed = seed};
@@ -401,10 +401,12 @@ TEST_SUITE("head sampling") {
     TEST_CASE("sample_rows: each row's id equals that row sampled alone") {
         const std::vector<float> logits = rows_logits();
         std::vector<RowSample> list;
+        list.reserve(32);
         for (int row = 0; row < 32; ++row) {
             list.push_back(RowSample{.row = row, .sampling = cycle_settings(row), .position = 1'000 + row});
         }
         std::vector<std::int32_t> want;
+        want.reserve(list.size());
         for (const RowSample& e : list) {
             want.push_back(sample_logits(
                 std::span<const float>(logits).subspan(static_cast<std::size_t>(e.row) * kVocab, kVocab),
@@ -501,7 +503,7 @@ TEST_SUITE("head sampling") {
 
     TEST_CASE("plan_sample_reads: invalid lists throw before any read") {
         const Sampling greedy{.temperature = 0.0f};
-        const auto plan = [](std::vector<RowSample> list, int rows, bool chunk) {
+        const auto plan = [](const std::vector<RowSample>& list, int rows, bool chunk) {
             (void)plan_sample_reads(list, rows, rows - 1, chunk);
         };
         CHECK_THROWS_AS(plan({{0, greedy, 0}, {-1, greedy, 0}}, 32, false), std::invalid_argument);

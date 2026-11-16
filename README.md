@@ -212,6 +212,43 @@ Decode breakdown per step of the median run (speed 3, 119.9 ms; how to read it: 
 
 Report directories under `$TTIOM_DATA_DIR/eval/`: `20261112-181739-speed`, `20261112-182557-quality`, `20261112-183211-repro`.
 
+**Results (BATCH, 2026-11-15)** (BATCH's Acceptance runs). ttiom `1b64704eec27` (`ttiom_commit`), tt-metal `ttiom/main` `670c211f1e` (`tt_metal_commit`); RelWithDebInfo build of ttiom on the RelWithDebInfo `tt-metalium` packages; AMD Ryzen 9 9950X, 186 GiB, PCIe 16.0 GT/s x4, `memlock_ok` true. All runs at `--set sessions=1` but the two BATCH reports. Target: prefill and decode at most 5 % below the build before BATCH, ttiom `985eb1cb7af6` (BASELINE), re-measured on the same package just before.
+
+| run | `prefill_tok_s` | `decode_tok_s_median` | decode ms p50 |
+|---|---|---|---|
+| speed 1 | 127.67 | 9.76 | 102.47 |
+| speed 2 | 127.92 | 9.78 | 102.26 |
+| speed 3 | 128.15 | 9.81 | 101.90 |
+| median | 127.92 (×1.457, met) | 9.78 (×1.000, met) | 102.26 |
+| BASELINE `985eb1cb7af6`, median of 3 | 87.82 (floor 83.43) | 9.78 (floor 9.293) | 102.22 |
+
+BASELINE's earlier figures on the previous package (`a80ac370e1`) were 87.90 / 9.75. The prefill gain is the Cold Experts' (`cold_ms` 79.6 → 45.5 s over the 8,192-token prompt), from two non-BATCH changes merged meanwhile: 16 Cold pool workers in prefill and the 8–15-row expert kernels.
+
+| quality | KL | top-1 | PPL (Teacher's) |
+|---|---|---|---|
+| `default` | 0.0859 | 89.01 % | 3.316 (3.157) |
+| `cpu-repro` | 0.1041 | 87.69 % | 3.352 (3.157) |
+
+`repro`: `identical` true (3 runs of 256 tokens). The ctest entries `batch_concurrent`, `batch_queue`, `batch_cancel` and `batch_repro` pass, and `scripts/fullcheck full` passes all 149 entries (2026-11-16).
+
+`batch-speed` (`batch_bench`), greedy, 512-token prompts, 1,024 tokens each:
+
+| sessions | context | aggregate tok/s | per-session tok/s (median) | decode ms p50 | TTFT p50 / max s | `kv_mib` | `cache_slots` | Hot share |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 131072 | 10.42 | 10.54 | 94.9 | 2.9 / 2.9 | 527.6 | 596 | 42.2 % |
+| 8 | 16384 | 23.09 | 2.89 | 346.1 | 22.0 / 40.2 | 578.1 | 596 | 23.3 % |
+| 32 | 4096 | 33.39 | 1.04 | 961.4 | 90.4 / 189.6 | 728.6 | 589 | 24.9 % |
+
+`batch-quality` (`batch_quality`), TEACHER's segments, 4,995 positions each:
+
+| config | KL | top-1 | PPL (Teacher's) | Hot share | KL − `one-session` |
+|---|---|---|---|---|---|
+| `one-session` | 0.0866 | 88.97 % | 3.312 (3.157) | 23.1 % | |
+| `idle` (`sessions=32`) | 0.0840 | 88.77 % | 3.307 (3.157) | 23.0 % | −0.0026 |
+| `loaded` (31 others generating) | 0.0919 | 88.45 % | 3.333 (3.157) | 15.1 % | +0.0053 |
+
+Report directories under `$TTIOM_DATA_DIR/eval/`: `20261115-223942-speed` (BASELINE), `20261115-224833-speed`, `20261115-225518-quality`, `20261115-230115-repro`, `20261115-232713-batch-speed`, `20261115-235646-batch-quality`.
+
 Reports go to `$TTIOM_DATA_DIR/eval/<YYYYMMDD-HHMMSS>-<kind>/`, with `-2`, `-3`, … appended when a run of the same kind started in the same second has taken the name (an explicit `--out DIR` is used as is, and an existing DIR is reused):
 - `summary.json` and `summary.md`; each configuration's subdirectory has the engine's `engine.stderr.jsonl`, and `quality`'s also `run.tsv` (its rows) and `compare.txt` (`ttiom-quality compare --segments` against the Teacher), `repro`'s `tokens.json`, `speed`'s `events.jsonl`;
 - one line per run appended to `$TTIOM_DATA_DIR/eval/history.jsonl`: kind, start, commits, overrides, report directory and headline numbers.
@@ -314,7 +351,7 @@ The fix branch is never squashed, rebased or cherry-picked into `ttiom/main`, an
 
 The commit of the installed `tt-metalium` package that the tests last passed against: the short sha in `dpkg-query -W -f='${Version}' tt-metalium`, expanded with `git -C $TT_METAL_SRC rev-parse`.
 
-Last passing ttiom/main commit: 670c211f1edd289646c010d812e32342339beae2 (2026-11-15, `scripts/fullcheck full`, labels: host, device, model, long, 142 tests)
+Last passing ttiom/main commit: 670c211f1edd289646c010d812e32342339beae2 (2026-11-16, labels: host, device, model, 132 tests)
 
 ## License
 

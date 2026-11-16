@@ -336,6 +336,9 @@ ttiom_add_test(NAME dense_harness_host COMMAND test_dense_harness_host LABEL hos
 
 # The device half: the golden hooks and drivers on RUNTIME's identity stages; exits 77 before any case while
 # $TTIOM_MODEL_DIR holds no manifest.json (testing::open reads the Device Pack's config and embedding).
+# 8.8 s warm, 10.0-10.3 s cold (load 1.4-2.0, io full avg60 4-19, 2026-11-16), 13.5 s with 4 direct readers on
+# /v/data1 (io full avg60 up to 21); killed at 180 s once at io full avg60 45 (2026-11-14): I/O starvation of the golden
+# mmap reads and the open's reads on a contended disk, no stall. TIMEOUT 300 holds it under load.
 add_executable(test_dense_harness
         test_dense_harness.cpp
 )
@@ -350,7 +353,7 @@ target_link_libraries(test_dense_harness
         ttiom_dense_test_support
 )
 
-ttiom_add_test(NAME dense_harness COMMAND test_dense_harness LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+ttiom_add_test(NAME dense_harness COMMAND test_dense_harness LABEL device TIMEOUT 300 NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 
 # STACK: the 40-layer stack end to end on BLOCKS-ENTRY's fixture, opened at every layer with Config{}; its checks
 # (stack_cases.hpp) are shared with dense_stack_full. Exits 77 before any case while $TTIOM_MODEL_DIR holds no

@@ -32,7 +32,8 @@ constexpr std::int64_t kChunk = 150;  // the padded chunk of allocation and hook
 
 TEST_SUITE("stack") {
     // The entry's one open: 40 layers of dense weights, the embedding, the chunk warm-up and the 81 captures with
-    // every stage real (23.2 s quiet; the entry's recorded exception at its registration).
+    // every stage real (23.2 s quiet, 243 s at io full avg60 40–48 during a 289 GB write to the Model Directory disk,
+    // 004-IQUANTS/QUICKCHECK-SLOW-UNDER-CODED-PACK-IO; the entry's recorded exception at its registration).
     TEST_CASE("STACK: open") {
         const auto start = std::chrono::steady_clock::now();
         StackCase c;

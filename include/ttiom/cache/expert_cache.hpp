@@ -32,6 +32,10 @@ namespace cache::detail {
 struct ExpertTable;
 }  // namespace cache::detail
 
+// The form of the experts in the slots (docs/architecture.md § 5.2): Native Form, the Device
+// Pack's Device Variants, or Coded Form, the Coded Pack's pages.
+enum class ExpertForm : std::uint8_t { native, coded };
+
 // The cache.* keys (ENGINE parses them). Sizes are in bytes, so that tests can go below
 // the keys' MiB and KiB.
 struct ExpertCacheConfig {
@@ -44,6 +48,7 @@ struct ExpertCacheConfig {
     bool verify_checksums = false;                     // cache.verify_checksums
     std::size_t write_bytes = std::size_t{256} << 10;  // cache.write_kib × 1024: the most one write call carries
     std::vector<int> io_cpus{1};                       // cache.io_cpus; empty: the I/O threads are not pinned
+    ExpertForm form = ExpertForm::native;              // cache.expert_form; moe::make_backend picks the pack by it
     // Called on the step thread, inside commit() or wait_initial_load(); ENGINE connects its Notices.
     // Codes: promotion_failed (layer, expert, cause), io_cpus_ignored (an I/O thread not pinned as asked).
     std::function<void(std::string_view code, std::string_view message)> warn{};
@@ -63,10 +68,6 @@ struct ExpertCacheStats {
     std::uint64_t bytes = 0;      // of the done Promotions
     double read_ms = 0, upload_ms = 0, total_ms = 0;  // sums over the done Promotions; total: apply to ready
 };
-
-// The form of the experts in the slots (docs/architecture.md § 5.2): Native Form, the Device
-// Pack's Device Variants, or Coded Form, the Coded Pack's pages.
-enum class ExpertForm : std::uint8_t { native, coded };
 
 struct SlotTensors {
     // DRAM interleaved. Native Form: [1, count, R, C], TILE, in formats. Coded Form: [1, count,

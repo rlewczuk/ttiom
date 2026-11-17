@@ -8,6 +8,7 @@ target_link_libraries(ttiom_engine_passkey PUBLIC libttiom)
 add_executable(test_engine
         test_breakdown.cpp
         test_codec.cpp
+        test_coded_mode.cpp
         test_config.cpp
         test_device_backend.cpp
         test_engine_process.cpp
@@ -26,10 +27,12 @@ add_executable(test_engine
         support/subprocess.hpp
 )
 
-# The codec tests use TOKENIZER's tiny vocabulary (test/tokenizer/tiny_gguf.hpp includes tokenizer/unicode.h).
+# The codec tests use TOKENIZER's tiny vocabulary (test/tokenizer/tiny_gguf.hpp includes tokenizer/unicode.h); the
+# coded_mode cases moe/adapters.hpp and the loader fixtures (loader_test.hpp).
 target_include_directories(test_engine
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/loader
 )
 
 target_link_libraries(test_engine
@@ -47,6 +50,7 @@ target_compile_definitions(test_engine
         TTIOM_VERSION="${PROJECT_VERSION}"
         TTIOM_BIN="$<TARGET_FILE:ttiom>"
         TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}
+        TTIOM_LOADER_FIXTURES="${PROJECT_BINARY_DIR}/test/loader/fixtures"
 )
 add_dependencies(test_engine ttiom)
 
@@ -57,6 +61,13 @@ ttiom_add_test(NAME host_engine_requests COMMAND test_engine --test-suite=reques
 ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
+# CODED-MODE: make_backend on the loader fixtures; its own entry, so that the others need no loader_fixtures.
+ttiom_add_test(NAME host_engine_coded_mode COMMAND test_engine --test-suite=coded_mode LABEL host)
+set_tests_properties(host_engine_coded_mode PROPERTIES FIXTURES_REQUIRED loader_fixtures)
+# CODED-MODE: build/ttiom under cache.expert_form=coded on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack.
+# It reads only the real model's headers and opens no device (it fails at step moe); host like host_engine_passkey.
+ttiom_add_test(NAME host_engine_coded_startup COMMAND test_engine --test-suite=coded_startup LABEL host
+               NEEDS TTIOM_MODEL_DIR)
 ttiom_add_test(NAME host_engine_sessions COMMAND test_engine --test-suite=sessions LABEL host)
 # The batch_* model entries' default check (BATCH/TESTS): their four bodies on --fake-backend at sessions=8.
 ttiom_add_test(NAME host_engine_batch COMMAND test_engine --test-suite=batch LABEL host)

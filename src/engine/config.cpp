@@ -81,6 +81,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"cache.verify_checksums", Kind::boolean, false},
         {"cache.io_cpus", Kind::cpulist, nullptr},
         {"cache.write_kib", Kind::integer, 256, 1},
+        {"cache.expert_form", Kind::enumeration, "native", 0, 0, {"native", "coded"}},
         {"log.level", Kind::enumeration, "info", 0, 0, {"warning", "info", "debug"}},
         {"perf.breakdown", Kind::boolean, true},
         {"perf.sync_segments", Kind::boolean, false},

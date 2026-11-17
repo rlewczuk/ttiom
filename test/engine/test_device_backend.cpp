@@ -81,6 +81,7 @@ TEST_SUITE("device") {
         CHECK_FALSE(p.cache.verify_checksums);
         CHECK(p.cache.write_bytes == 256 * 1024);
         CHECK(p.cache.io_cpus == c.get_cpus("cache.io_cpus"));
+        CHECK(p.cache.form == ttiom::ExpertForm::native);
         CHECK_FALSE(p.cache.warn);
         CHECK(p.placement.policy == "strata");
         CHECK(p.placement.profile.shipped == std::filesystem::path("/nonexistent/m/usage-profile.shipped"));
@@ -127,6 +128,7 @@ TEST_SUITE("device") {
             "cache.verify_checksums=true",
             "cache.write_kib=128",
             "cache.io_cpus=7",
+            "cache.expert_form=coded",
             "placement.policy=static",
             "placement.strata.margin=2.0",
             "placement.profile.shipped=",
@@ -162,6 +164,7 @@ TEST_SUITE("device") {
         CHECK(p.cache.verify_checksums);
         CHECK(p.cache.write_bytes == 131072);
         CHECK(p.cache.io_cpus == std::vector<int>{7});
+        CHECK(p.cache.form == ttiom::ExpertForm::coded);
         CHECK(p.placement.policy == "static");
         CHECK(p.placement.strata.margin == doctest::Approx(2.0));
         CHECK(p.placement.profile.shipped == std::filesystem::path("/m/usage-profile.shipped"));

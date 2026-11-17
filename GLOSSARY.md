@@ -67,7 +67,10 @@ A Device Variant stored as codes and scales that the matmul kernel decodes while
 _Avoid_: quantized weights (both forms are quantized), instant dequantization, i-quants
 
 **Device Pack**:
-The frozen file holding every Device Variant of a model.
+The frozen file holding every Device Variant in Native Form.
+
+**Coded Pack**:
+The frozen file holding the Routed Experts' Device Variants in Coded Form.
 
 **Engram File**:
 The Engram tables repacked so that one lookup reads one row.

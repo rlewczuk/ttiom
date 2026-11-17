@@ -140,7 +140,10 @@ It also copies the committed Usage Profile, `data/usage-profile/usage-profile.sh
 set -a; . .cswd/machine.env; set +a
 uv run --project python ttiom-convert build            # --jobs N: worker processes, default 8
 uv run --project python ttiom-convert verify           # the full check (docs/formats.md § Full check)
+scripts/device-run --ram --timeout 14400 -- uv run --project python ttiom-convert coded-pack
 ```
+
+- **Coded Pack:** `ttiom-convert coded-pack` adds `coded-pack.gguf` (≈ 289 GB, the Routed Experts in Coded Form, needed only with `cache.expert_form` = `coded`) to a finished directory, writing nothing else but its journal `.ttiom-coded-pack.journal` and the manifest. It resumes and refuses like `build`, and `--restart` rewrites only the Coded Pack. A later `build` drops it from the manifest: rerun `coded-pack`, which then only re-adds it.
 
 - **Disk:** the directory takes ≈ 787.15 GB (733.1 GiB) on its disk. Before writing anything, the build checks that the disk has room for what is still missing, and refuses otherwise. Nothing large is written elsewhere.
 - **Resuming:** a journal (`.ttiom-convert.journal`) records each finished tensor and copy. A rerun after a crash or kill re-hashes the last `--jobs` finished items (and redoes any that differ), skips the rest and converts only what is left. It refuses (and changes nothing) when a source, the Usage Profile or the converter's commit changed since the journal was started. `--restart` deletes the outputs and the journal and builds afresh, which is also how a refused or damaged directory is rebuilt.

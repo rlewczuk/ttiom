@@ -93,6 +93,9 @@ FIXED = (
     _Fixed("usage-profile.shipped", "usage-profile", "ttiom-usage-profile", 1, 0),
 )
 _PACK, _ENGRAM, _PROFILE = 0, 1, 2 + SHARDS
+# § Model Directory: the optional Coded Pack, checked whenever the manifest lists it.
+CODED_ARCH = "ttiom-coded"
+CODED = _Fixed("coded-pack.gguf", "coded-pack", CODED_ARCH, 1, PACK_D)
 
 
 @dataclass
@@ -236,13 +239,14 @@ def _check_fixed_entry(r: _Manifest, e: _Entry, f: _Fixed, where: str) -> None:
         r.fail(where, f"header_bytes {e.header_bytes}, expected {f.header_bytes}", e.name)
 
 
-def _read_entries(r: _Manifest, manifest) -> tuple[list[_Entry], list[int]]:
-    """The entries in manifest order, and the index among them of each FIXED file."""
+def _read_entries(r: _Manifest, manifest) -> tuple[list[_Entry], list[int], int]:
+    """The entries in manifest order, the index among them of each FIXED file, and the Coded Pack's (-1: unlisted)."""
     files = r.field(manifest, "files", "")
     if not isinstance(files, list):
         r.fail("", f"key files: expected an array, found {_json_type(files)}")
     entries: list[_Entry] = []
     fixed = [-1] * len(FIXED)
+    coded = -1
     seen = set()
     for i, obj in enumerate(files):
         e = _read_entry(r, obj, i)
@@ -254,11 +258,27 @@ def _read_entries(r: _Manifest, manifest) -> tuple[list[_Entry], list[int]]:
             if f.name == e.name:
                 _check_fixed_entry(r, e, f, where)
                 fixed[k] = i
+        if e.name == CODED.name:
+            _check_fixed_entry(r, e, CODED, where)
+            coded = i
         entries.append(e)
     for k, f in enumerate(FIXED):
         if fixed[k] < 0:
             r.fail("files", f"no entry for {f.name}", f.name)
-    return entries, fixed
+    return entries, fixed, coded
+
+
+def _sources(r: _Manifest, manifest, index: int, name: str) -> list[tuple[str, int]]:
+    """(name, size) of each of files[index].sources."""
+    where = f"files[{index}] ({name})"
+    sources = r.field(manifest["files"][index], "sources", where, name)
+    if not isinstance(sources, list):
+        r.fail(where, f"key sources: expected an array, found {_json_type(sources)}", name)
+    out = []
+    for j, source in enumerate(sources):
+        at = f"{where} sources[{j}]"
+        out.append((r.string(source, "name", at, name), r.unsigned(source, "size", at, name)))
+    return out
 
 
 def _check_files(dir: Path, entries: list[_Entry], manifest_name: str) -> None:
@@ -410,28 +430,34 @@ def _braces(values) -> str:
     return "{" + ", ".join(str(v) for v in values) + "}"
 
 
-def _open_pack(g: _Gguf) -> list[_Tensor]:
-    def key(name: str) -> str:
-        return f"{PACK_ARCH}.{name}"
-
-    # 1. Architecture, major version, alignment, data offset.
-    if (arch := g.get("general.architecture", _VT.STRING)) != PACK_ARCH:
-        g.fail(f"general.architecture: {arch}, expected {PACK_ARCH}")
-    if (major := g.get(key("version_major"), _VT.UINT32)) != 1:
-        g.fail(f"{key('version_major')}: {major}, this reader knows 1")
+def _open_header(g: _Gguf, arch: str, arrays) -> tuple[list, int]:
+    """§ Quick check step 3, common to the Pack and the Coded Pack: the architecture, major version, alignment and
+    data offset, and the per-tensor arrays (element i of each describes tensor info i). Returns the tensor infos and
+    the length of <arch>.source.files."""
+    major_key = f"{arch}.version_major"
+    if (found := g.get("general.architecture", _VT.STRING)) != arch:
+        g.fail(f"general.architecture: {found}, expected {arch}")
+    if (major := g.get(major_key, _VT.UINT32)) != 1:
+        g.fail(f"{major_key}: {major}, this reader knows 1")
     if (alignment := g.get("general.alignment", _VT.UINT32)) != 4096:
         g.fail(f"general.alignment: {alignment}, expected 4096")
     if g.data_offset != PACK_D:
         g.fail(f"data section at {g.data_offset}, expected {PACK_D}")
-
-    # 2. The per-tensor arrays: element i of each describes tensor info i.
     infos = g.tensors
     n = len(infos)
-    for name, vtype, per_tensor in _PACK_ARRAYS:
-        if not g.has(key(name), vtype, True, per_tensor * n):
-            g.fail(
-                f"{key(name)}: expected ARRAY[{vtype.name}] of {per_tensor * n} elements, found {g.describe(key(name))}"
-            )
+    for name, vtype, per_tensor in arrays:
+        k = f"{arch}.{name}"
+        if not g.has(k, vtype, True, per_tensor * n):
+            g.fail(f"{k}: expected ARRAY[{vtype.name}] of {per_tensor * n} elements, found {g.describe(k)}")
+    return infos, len(g.array(f"{arch}.source.files", _VT.STRING))
+
+
+def _open_pack(g: _Gguf) -> list[_Tensor]:
+    def key(name: str) -> str:
+        return f"{PACK_ARCH}.{name}"
+
+    # 1. Architecture, major version, alignment, data offset; 2. the per-tensor arrays.
+    infos, source_file_count = _open_header(g, PACK_ARCH, _PACK_ARRAYS)
     formats = g.array(key("tensor.format"), _VT.UINT8).tolist()
     orientations = g.array(key("tensor.orientation"), _VT.UINT8).tolist()
     tiles = g.array(key("tensor.tile"), _VT.UINT8).tolist()
@@ -439,7 +465,6 @@ def _open_pack(g: _Gguf) -> list[_Tensor]:
     padded_shapes = g.array(key("tensor.padded_shape"), _VT.UINT32).tolist()
     source_files = g.array(key("tensor.source_file"), _VT.UINT16).tolist()
     checksums = g.array(key("tensor.checksum"), _VT.UINT64).tolist()
-    source_file_count = len(g.array(key("source.files"), _VT.STRING))
 
     # 3. Per tensor, in LOADER's order, so each broken file stops at its own item.
     tensors = []
@@ -494,10 +519,10 @@ def _open_pack(g: _Gguf) -> list[_Tensor]:
     # 4. The expert matrices: names in order; one format, layout and shape per (layer, matrix).
     layers = g.get(key("expert.layers"), _VT.UINT32)
     count = g.get(key("expert.count"), _VT.UINT32)
-    if 3 * layers * count > n:
+    if 3 * layers * count > len(infos):
         g.fail(
             f"{key('expert.layers')} {layers} and {key('expert.count')} {count} need {3 * layers * count} expert "
-            f"tensors, the file has {n} tensors"
+            f"tensors, the file has {len(infos)} tensors"
         )
     for layer in range(layers):
         for e in range(count):
@@ -588,6 +613,91 @@ def _open_engram(g: _Gguf) -> list[_Tensor]:
         _Tensor(t.name, int(t.data_offset), int(t.n_bytes), _digest(checksums[2 * i], checksums[2 * i + 1]))
         for i, t in enumerate(g.tensors)
     ]
+
+
+# The Coded Pack (docs/formats.md § Quick check step 3, Coded Pack bullets).
+
+_PAGE = 1088
+_CODED_ARRAYS = (
+    ("tensor.shape", _VT.UINT32, 2),
+    ("tensor.source", _VT.STRING, 1),
+    ("tensor.source_file", _VT.UINT16, 1),
+    ("tensor.checksum", _VT.UINT64, 2),
+)
+
+
+def _open_coded(g: _Gguf) -> list[_Tensor]:
+    def key(name: str) -> str:
+        return f"{CODED_ARCH}.{name}"
+
+    infos, source_file_count = _open_header(g, CODED_ARCH, _CODED_ARRAYS)
+    n = len(infos)
+    shapes = g.array(key("tensor.shape"), _VT.UINT32).tolist()
+    source_files = g.array(key("tensor.source_file"), _VT.UINT16).tolist()
+    checksums = g.array(key("tensor.checksum"), _VT.UINT64).tolist()
+
+    tensors = []
+    for i, info in enumerate(infos):
+        shape = tuple(shapes[2 * i : 2 * i + 2])
+        pages, rest = divmod(shape[0] * shape[1], 2048)
+        ne = info.shape.tolist()
+        if info.tensor_type != _QT.I8 or ne != [_PAGE, pages] or rest:
+            g.fail(
+                f"GGUF type {info.tensor_type.name} with ne {ne}, but {key('tensor.shape')} {_braces(shape)} gives "
+                f"I8 with ne [{_PAGE}, N·K / 2048]",
+                info.name,
+            )
+        if source_files[i] >= source_file_count:
+            g.fail(
+                f"{key('tensor.source_file')}: {source_files[i]}, but {key('source.files')} has {source_file_count} "
+                "entries",
+                info.name,
+            )
+        checksum = _digest(checksums[2 * i], checksums[2 * i + 1])
+        tensors.append(_Tensor(info.name, int(info.data_offset), int(info.n_bytes), checksum, shape=shape))
+
+    layers = g.get(key("expert.layers"), _VT.UINT32)
+    count = g.get(key("expert.count"), _VT.UINT32)
+    if 3 * layers * count != n:  # the expert matrices and nothing else (§ Coded Pack)
+        g.fail(
+            f"{key('expert.layers')} {layers} and {key('expert.count')} {count} give {3 * layers * count} expert "
+            f"tensors, the file has {n} tensors, and the Coded Pack holds nothing else"
+        )
+    for layer in range(layers):
+        for e in range(count):
+            first = 3 * (layer * count + e)
+            for m in range(3):
+                t = tensors[first + m]
+                if t.name != (expected := f"layers.{layer}.ffn.experts.{e}.{_MATRICES[m]}.weight"):
+                    g.fail(f"tensor {first + m} is {t.name}, expected {expected}")
+                ref = tensors[3 * layer * count + m]
+                if t.shape != ref.shape:
+                    g.fail(
+                        f"{key('tensor.shape')}: {_braces(t.shape)}, but {ref.name} has {_braces(ref.shape)} "
+                        "(one per layer and matrix)",
+                        t.name,
+                    )
+    return tensors
+
+
+def _check_same_model(coded: _Gguf, pack: _Gguf, coded_sources, pack_sources) -> None:
+    """§ Coded Pack, Keys: the Coded Pack belongs to the Device Pack's model."""
+    if (a := coded.get("general.name", _VT.STRING)) != (b := pack.get("general.name", _VT.STRING)):
+        coded.fail(f"general.name {a!r}, the Device Pack's is {b!r}")
+    for k in ("config.hf", "config.inference"):
+        if coded.get(f"{CODED_ARCH}.{k}", _VT.STRING) != pack.get(f"{PACK_ARCH}.{k}", _VT.STRING):
+            coded.fail(f"{CODED_ARCH}.{k} differs from the Device Pack's {PACK_ARCH}.{k}")
+    for k in ("expert.layers", "expert.count"):
+        a, b = coded.get(f"{CODED_ARCH}.{k}", _VT.UINT32), pack.get(f"{PACK_ARCH}.{k}", _VT.UINT32)
+        if a != b:
+            coded.fail(f"{CODED_ARCH}.{k} {a}, the Device Pack's {PACK_ARCH}.{k} is {b}")
+    sizes = dict(pack_sources)
+    for name, size in coded_sources:
+        if sizes.get(name) != size:
+            found = (
+                "not among the Device Pack's sources" if name not in sizes else f"the Device Pack's has {sizes[name]}"
+            )
+            coded.fail(f"manifest source {name} of {size} B: {found}")
 
 
 def _check_header_checksum(dir: Path, e: _Entry) -> None:
@@ -775,16 +885,21 @@ class _State:
     fixed: list[int]
     pack: list[_Tensor]
     engram: list[_Tensor]
+    coded_index: int = -1  # the Coded Pack's entry, -1: unlisted
+    coded: list[_Tensor] = dataclasses.field(default_factory=list)
 
 
 def _quick(dir, manifest, shape: ModelShape) -> _State:
     dir = Path(dir)
-    path = Path(manifest) if manifest is not None else dir / MANIFEST
-    r = _Manifest(path.name)
-    parsed = _read_manifest(path)
+    if isinstance(manifest, dict):
+        name, parsed = MANIFEST, manifest
+    else:
+        path = Path(manifest) if manifest is not None else dir / MANIFEST
+        name, parsed = path.name, _read_manifest(path)
+    r = _Manifest(name)
     _check_manifest_header(r, parsed)
-    entries, fixed = _read_entries(r, parsed)
-    _check_files(dir, entries, path.name)
+    entries, fixed, coded_index = _read_entries(r, parsed)
+    _check_files(dir, entries, name)
 
     opened = {}
     for k, arch, open_ in ((_PACK, PACK_ARCH, _open_pack), (_ENGRAM, ENGRAM_ARCH, _open_engram)):
@@ -793,17 +908,27 @@ def _quick(dir, manifest, shape: ModelShape) -> _State:
         g = _Gguf(dir, e.name)
         opened[k] = g, open_(g)
         _check_version_major(g, arch, e)
+    coded = []
+    if coded_index >= 0:
+        e = entries[coded_index]
+        _check_header_checksum(dir, e)
+        g = _Gguf(dir, e.name)
+        coded = _open_coded(g)
+        _check_version_major(g, CODED_ARCH, e)
+        pack_sources = _sources(r, parsed, fixed[_PACK], FIXED[_PACK].name)
+        _check_same_model(g, opened[_PACK][0], _sources(r, parsed, coded_index, e.name), pack_sources)
     ista = _open_ista(dir)
 
     _check_pack_shape(*opened[_PACK], shape)
     _check_ista_shape(ista, shape)
     _check_profile(dir, entries[fixed[_PROFILE]], shape)
-    return _State(dir, parsed, entries, fixed, opened[_PACK][1], opened[_ENGRAM][1])
+    return _State(dir, parsed, entries, fixed, opened[_PACK][1], opened[_ENGRAM][1], coded_index, coded)
 
 
 def quick_check(dir, manifest=None, shape: ModelShape = REAL) -> dict:
     """docs/formats.md § Quick check on the Model Directory dir; returns the parsed manifest. manifest: a path read in
-    place of dir/manifest.json (the files it lists are still looked up in dir). Raises VerifyError."""
+    place of dir/manifest.json, or a parsed manifest (the files it lists are still looked up in dir). Raises
+    VerifyError."""
     return _quick(dir, manifest, shape).manifest
 
 
@@ -866,12 +991,13 @@ class _Reader:
 
 
 def _items(s: _State) -> list[_Item]:
-    """In manifest order: the Pack's and the Engram File's tensors, every other entry whole (or its header)."""
+    """In manifest order: the Pack's, the Engram File's and the Coded Pack's tensors, every other entry whole (or its
+    header)."""
     items = []
+    by_file = {s.fixed[_PACK]: s.pack, s.fixed[_ENGRAM]: s.engram, s.coded_index: s.coded}
     for f, e in enumerate(s.entries):
-        if f in (s.fixed[_PACK], s.fixed[_ENGRAM]):
-            tensors = s.pack if f == s.fixed[_PACK] else s.engram
-            items += [_Item(f, t.name, t.offset, t.size, t.checksum) for t in tensors]
+        if f in by_file:
+            items += [_Item(f, t.name, t.offset, t.size, t.checksum) for t in by_file[f]]
         else:
             items.append(_Item(f, None, 0, e.size if e.header_bytes is None else e.header_bytes, e.checksum))
     return items
@@ -894,15 +1020,18 @@ def full_check(
     threads: int = 0,
     shape: ModelShape = REAL,
     progress: Callable[[str, float], None] | None = None,
+    files: set[str] | None = None,
 ) -> Report:
-    """quick_check, then every Pack and Engram File tensor and every covers-file entry hashed in 256 MiB pieces by
-    threads workers (0: os.cpu_count()) with direct reads. Stops at the first mismatch and raises VerifyError.
+    """quick_check, then every Pack, Engram File and Coded Pack tensor and every covers-file entry hashed in 256 MiB
+    pieces by threads workers (0: os.cpu_count()) with direct reads. Stops at the first mismatch and raises
+    VerifyError. files: hash only these listed files' items (the coded-pack step's narrower check); the quick check
+    still covers the whole directory.
 
     progress(file, done): done = bytes hashed / the file's item bytes, serialized, never decreasing per file, called
     from the workers; each listed file gets exactly one 1.0 when the check passes."""
     start = time.monotonic()
     s = _quick(dir, manifest, shape)
-    items = _items(s)
+    items = [i for i in _items(s) if files is None or s.entries[i.file].name in files]
     total = [0] * len(s.entries)
     done = [0] * len(s.entries)
     tasks = []  # (item, piece, offset, size)
@@ -982,8 +1111,8 @@ def full_check(
         for f, e in enumerate(s.entries):
             if total[f] == 0:
                 progress(e.name, 1.0)
-    files = len(s.entries)
-    return Report(files, len(s.pack) + len(s.engram), sum(total), time.monotonic() - start)
+    tensors = sum(1 for i in items if i.tensor is not None)
+    return Report(len(s.entries), tensors, sum(total), time.monotonic() - start)
 
 
 # ttiom-convert verify.

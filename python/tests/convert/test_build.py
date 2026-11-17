@@ -3,7 +3,6 @@
 directory is built once; every scenario works on a copy of it (or of the sources) and compares its bytes with it.
 Expected values come from gguf-py's reader, docs/formats.md § Manifest and VERIFY's full check."""
 
-import _multiprocessing
 import contextlib
 import errno
 import functools
@@ -18,8 +17,6 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
-import warnings
 from collections.abc import Callable
 from pathlib import Path
 
@@ -27,12 +24,15 @@ import gguf
 import numpy as np
 import pytest
 
-from ttiom.convert import build, cli, journal, plan, testing, verify
+from ttiom.convert import build, cli, journal, plan, step, testing, verify
 from ttiom.convert.gguf import cs_file
 from ttiom.convert.plan import ENGRAM_D, ENGRAM_FILE, PACK_D, PACK_FILE, PROFILE_FILE, make_plan
 from ttiom.convert.sources import Checkpoint, Ista
 from ttiom.convert.testing import LINKED, restore_blocks
 from ttiom.ref import usage_profile
+
+from . import forked
+from .forked import fork_cli, unlink_semaphores
 
 SHARDS = [verify.shard_name(i) for i in range(4)]
 # The narrowest mini shape (hidden is a multiple of IQ_BLOCK) with two experts, so both BFP formats are planned, and
@@ -44,20 +44,7 @@ FILES = [PACK_FILE, ENGRAM_FILE, *SHARDS, PROFILE_FILE]
 MANIFEST = "manifest.json"
 
 
-@pytest.fixture(scope="module", autouse=True)
-def forkserver_workers():
-    """The in-process builds take their workers from a forkserver that imports the converter (and torch) once for
-    the module, instead of spawning interpreters that import it again for every build (~0.75 s each, quiet, plus
-    their teardown). The reference build and the killed runs still spawn, in processes of their own."""
-    preload = multiprocessing.forkserver._forkserver._preload_modules
-    multiprocessing.set_forkserver_preload(["ttiom.convert.build"])  # not pytest's __main__
-    with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(build, "START_METHOD", "forkserver")
-        yield
-    # Private in 3.12; otherwise the idle server, with torch, stays a child of the session and counts in the RSS of
-    # later builds' _children().
-    multiprocessing.forkserver._forkserver._stop()
-    multiprocessing.set_forkserver_preload(preload)
+forkserver_workers = forked.forkserver_workers("ttiom.convert.build")
 
 
 def _write_sources(root: Path) -> None:
@@ -92,62 +79,18 @@ def _build_argv(sources: Path, model: Path, *args: str) -> list[str]:
     ]
 
 
-# The killed builds' resource tracker dies in their process group, so nobody unlinks the named semaphores of their
-# spawn-context pool: they would stay in the shared /dev/shm (sem.mp-<random>). A forked child names them
-# mp-ttiomtest-<its pid>-..., and the parent unlinks them once the child is gone.
-SEM_PREFIX = "mp-ttiomtest-"
-
-
-def _unlink_semaphores(pid: int) -> list[str]:
-    names = [path.name.removeprefix("sem.") for path in Path("/dev/shm").glob(f"sem.{SEM_PREFIX}{pid}-*")]
-    for name in names:
-        with contextlib.suppress(FileNotFoundError):
-            _multiprocessing.sem_unlink(f"/{name}")
-    return names
-
-
 def _fork_cli(
     sources: Path, argv: list[str], out: Path | None = None, before: Callable[[], None] = lambda: None
 ) -> int:
-    """cli.main(argv) in a child forked from this process (no second import of torch), in a process group of its own,
-    with spawned workers as the console script has. Its stdout and stderr go to out/stdout and out/stderr, or are
-    dropped; `before` runs in the child just before cli.main. Returns the child's PID.
+    """forked.fork_cli for a build. The console script would copy the committed 40 × 384 profile, which the full check
+    of the mini shape refuses, so the child points PLAN's default profile at the mini one first (the build's profile=
+    hook is never a CLI flag)."""
 
-    The console script would copy the committed 40 × 384 profile, which the full check of the mini shape refuses, so
-    the child points PLAN's default profile at the mini one first (the build's profile= hook is never a CLI flag)."""
-    # The idle BLAS and OpenMP pools of this process make Python warn; the child never enters them: its own side
-    # of the build runs numpy, xxhash and Python threads, and its workers are spawned afresh.
-    with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", "This process .* is multi-threaded", DeprecationWarning)
-        pid = os.fork()
-    if pid:
-        with contextlib.suppress(ProcessLookupError):
-            os.setpgid(pid, pid)  # also in the child: the group exists before either side goes on
-        return pid
-    code = 70
-    try:
-        os.setpgid(0, 0)
-        for fd, name in ((1, "stdout"), (2, "stderr")):
-            target = os.open(out / name if out else os.devnull, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-            os.dup2(target, fd)
-            os.close(target)
-        sys.stdout, sys.stderr = open(1, "w", closefd=False), open(2, "w", closefd=False)
-        prefix, semlock = f"/{SEM_PREFIX}{os.getpid()}", multiprocessing.synchronize.SemLock
-        semlock._make_name = staticmethod(lambda: f"{prefix}-{next(semlock._rand)}")
-        # Spawned: a forkserver's workers would sit outside this process group, where a kill misses them, and
-        # outside _children(), so the peak RSS would miss their memory.
-        build.START_METHOD = "spawn"
+    def child() -> None:
         plan._default_profile = lambda: sources / "profile" / PROFILE_FILE
         before()
-        code = cli.main(argv)
-    except BaseException:
-        with contextlib.suppress(BaseException):
-            traceback.print_exc()
-    finally:
-        with contextlib.suppress(BaseException):
-            sys.stdout.flush()
-            sys.stderr.flush()
-        os._exit(code)  # never back into pytest
+
+    return fork_cli(argv, out, child)
 
 
 def _reaper(
@@ -249,7 +192,7 @@ def reference_build(sources, tmp_path_factory, fixture_writes, request):
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(pid, signal.SIGKILL)
             reaped(None)
-        _unlink_semaphores(pid)
+        unlink_semaphores(pid)
 
 
 @pytest.fixture(scope="module")
@@ -369,7 +312,7 @@ def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float, semap
             os.killpg(pid, signal.SIGKILL)
         with contextlib.suppress(ChildProcessError):
             os.waitpid(pid, 0)
-        semaphores += _unlink_semaphores(pid)
+        semaphores += unlink_semaphores(pid)
 
 
 # ~37 MiB: one full build at the floor of SHAPE, which the killed runs start and the rerun finishes (on disk ~16 MiB
@@ -528,7 +471,7 @@ def test_an_unsupported_reservation_leaves_the_file_at_its_size(tmp_path, monkey
     path.write_bytes(b"header")
     os.truncate(path, 1 << 20)
     monkeypatch.setattr(os, "posix_fallocate", _raise_errno(code))
-    build._fallocate(path, 1 << 20)
+    step.fallocate(path, 1 << 20)
     assert path.stat().st_size == 1 << 20
 
 

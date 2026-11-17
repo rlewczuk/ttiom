@@ -5,7 +5,7 @@ entries say what goes where. BUILD calls these functions from its workers and ow
 
 import logging
 import os
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from pathlib import Path
 
 import numpy as np
@@ -22,7 +22,7 @@ TILE = tiles.TILE
 log = logging.getLogger(__name__)
 
 
-def _sync(path: Path | str) -> None:
+def sync(path: Path | str) -> None:
     fd = os.open(path, os.O_WRONLY)
     try:
         os.fdatasync(fd)
@@ -43,7 +43,7 @@ def write_header(path: Path | str, plan: Plan) -> None:
     if end != plan.pack_bytes:
         raise ValueError(f"{path}: the last tensor ends at {end}, the plan at {plan.pack_bytes}")
     os.truncate(path, end)
-    _sync(path)
+    sync(path)
 
 
 def patch_checksums(path: Path | str, plan: Plan, digests: Mapping[str, bytes]) -> None:
@@ -56,7 +56,7 @@ def patch_checksums(path: Path | str, plan: Plan, digests: Mapping[str, bytes]) 
     if extra:
         raise ValueError(f"{extra[0]}: a digest for no tensor of the plan ({len(extra)} in all)")
     ttgguf.patch_array(path, CHECKSUM_KEY, [v for n in names for v in ttgguf.lohi(digests[n])])
-    _sync(path)
+    sync(path)
 
 
 # Payloads. A chunk is G whole tile rows of one stored matrix (docs/formats.md § Layout), or whole rows for
@@ -216,15 +216,21 @@ def payload(entry: Entry, checkpoint: Checkpoint, budget: int = CHUNK_BUDGET) ->
 
 
 def write_tensor(path: Path | str, entry: Entry, checkpoint: Checkpoint, budget: int = CHUNK_BUDGET) -> bytes:
-    """Writes the entry's payload at its offset of the existing file and returns its 16-B canonical digest.
+    """Writes the entry's payload at its offset of the existing file and returns its 16-B canonical digest."""
+    return write_chunks(path, entry, payload(entry, checkpoint, budget))
 
-    Its own fd, never truncating: tensors of one Pack can be written concurrently, and a rewrite is idempotent."""
+
+def write_chunks(path: Path | str, entry: Entry, chunks: Iterable[np.ndarray]) -> bytes:
+    """Writes the chunks, in order, from the entry's offset of the existing file, checks they fill exactly its bytes,
+    syncs and returns their 16-B canonical digest (the Device Pack's and the Coded Pack's writer).
+
+    Its own fd, never truncating: tensors of one file can be written concurrently, and a rewrite is idempotent."""
     hasher = ttgguf.Hasher()
     done = 0
     fd = os.open(path, os.O_WRONLY)
     try:
-        for chunk in payload(entry, checkpoint, budget):
-            view = memoryview(chunk)
+        for chunk in chunks:
+            view = memoryview(chunk).cast("B")
             if done + len(view) > entry.bytes:
                 raise ValueError(f"{entry.name}: the payload runs past its {entry.bytes} B")
             hasher.update(view)

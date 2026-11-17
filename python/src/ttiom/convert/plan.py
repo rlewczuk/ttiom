@@ -558,14 +558,19 @@ _RESERVE = 1 << 20  # the manifest and the journal
 def check_free_space(plan: Plan, model_dir: Path | str) -> None:
     """Raises PlanError unless the filesystem of `model_dir` (or of its nearest existing ancestor) has room for the
     planned outputs not yet in it. Creates nothing."""
-    model_dir = Path(model_dir).absolute()
     planned = {PACK_FILE: plan.pack_bytes, ENGRAM_FILE: plan.engram_bytes, **{c.name: c.size for c in plan.copies}}
+    check_room(planned, model_dir)
+
+
+def check_room(planned: dict[str, int], model_dir: Path | str) -> None:
+    """check_free_space for the outputs `planned` (name -> bytes) and the reserve for the manifest and journal."""
+    model_dir = Path(model_dir).absolute()
     present = 0
     for name, size in planned.items():
         path = model_dir / name
         if path.is_file():
             present += min(path.stat().st_blocks * 512, size)
-    needed = plan.total_bytes + _RESERVE - present
+    needed = sum(planned.values()) + _RESERVE - present
     where = next(p for p in (model_dir, *model_dir.parents) if p.exists())
     free = shutil.disk_usage(where).free
     if needed > free:

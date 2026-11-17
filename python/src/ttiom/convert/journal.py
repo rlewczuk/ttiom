@@ -145,10 +145,10 @@ def sync_dir(dir: Path | str) -> None:
 
 
 def rewrite(path: Path | str, plan_hash: str, lines: list[Line]) -> None:
-    """Replaces `path` atomically by line 1 and `lines`: written to .ttiom-convert.journal.tmp beside it, fsync'd,
-    renamed, the directory fsync'd. A kill leaves the old journal or the new one."""
+    """Replaces `path` atomically by line 1 and `lines`: written to `<path>.tmp` beside it, fsync'd, renamed, the
+    directory fsync'd. A kill leaves the old journal or the new one."""
     path = Path(path)
-    tmp = path.with_name(TMP)
+    tmp = path.with_name(path.name + ".tmp")
     text = "".join(f"{x}\n" for x in (f"{MAGIC} {VERSION} {plan_hash}", *(line.text() for line in lines)))
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
     try:
@@ -165,6 +165,7 @@ class Writer:
     most the last line. fsync at most once per SYNC_SECONDS, and on sync(force=True)."""
 
     def __init__(self, path: Path | str):
+        self.name = Path(path).name
         self.fd = os.open(path, os.O_WRONLY | os.O_APPEND)
         self.last_sync = time.monotonic()
         self.dirty = False
@@ -172,7 +173,7 @@ class Writer:
     def append(self, line: Line) -> None:
         data = f"{line.text()}\n".encode()
         if os.write(self.fd, data) != len(data):
-            raise OSError(f"{NAME}: short write of a {len(data)}-B line")
+            raise OSError(f"{self.name}: short write of a {len(data)}-B line")
         self.dirty = True
         self.sync()
 

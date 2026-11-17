@@ -901,7 +901,7 @@ Such a reader never opens the file, and needs nothing else. *Rejected:* a major 
 4. Against the temporary, run the full check of the Coded Pack (quick check step 3 for it, and every Coded Pack tensor's checksum) and the quick check of the whole directory.
 5. If both pass: fsync the temporary, rename it to `manifest.json`, and fsync the directory.
 
-The step writes only the Coded Pack, its journal `.ttiom-coded-pack.journal` and the manifest. The other files' bytes are untouched.
+The step writes only the Coded Pack, its journal `.ttiom-coded-pack.journal` and the manifest. The other files' bytes are untouched. Its `--restart` first rewrites a manifest that lists the Coded Pack without that entry (`"version": [1, 0]`, atomically as § Model Directory says), so a killed restart never leaves a manifest naming a missing file.
 
 **Decision:** that check before the rename. *Why:* the step wrote only the Coded Pack, so only its payloads need hashing (289 GB). The quick check of the whole directory proves the rest of the new manifest still matches what is on disk. *Rejected:*
 - a full check of the whole directory, a 787 GB re-read of files the step did not write;

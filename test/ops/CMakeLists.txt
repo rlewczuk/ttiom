@@ -207,7 +207,8 @@ ttiom_add_test(NAME dense_op_index_list_host COMMAND test_ops_index_list --test-
 ttiom_add_test(NAME dense_op_index_list_long COMMAND test_ops_index_list --test-case-exclude=partition*,mock*
                LABEL long TIMEOUT 180 LOCKS device)
 
-# mxfp4_matmul (004-IQUANTS/OP-MXFP4-MATMUL): the host decode against the fixture oracle (test/ops/mxfp4_fixture.py).
+# mxfp4_matmul (004-IQUANTS/OP-MXFP4-MATMUL): the host decode against the fixture oracle (test/ops/mxfp4_fixture.py),
+# the host planning, and the op on the device.
 if(UV_EXECUTABLE)
     add_executable(test_ops_mxfp4_matmul
             test_mxfp4_matmul.cpp
@@ -219,9 +220,14 @@ if(UV_EXECUTABLE)
             TTIOM_MXFP4_INPUTS="${mxfp4_inputs}"
     )
 
+    target_include_directories(test_ops_mxfp4_matmul
+        PRIVATE
+            ${PROJECT_SOURCE_DIR}/src
+    )
+
     target_link_libraries(test_ops_mxfp4_matmul
         PRIVATE
-            ttiom_test_main
+            ttiom_dense_test_support
             ttiom_devexp_testkit
     )
 
@@ -239,6 +245,11 @@ if(UV_EXECUTABLE)
     # < 1 s, writes nothing.
     ttiom_add_test(NAME op_mxfp4_matmul_host COMMAND test_ops_mxfp4_matmul --test-suite=host LABEL host)
     set_tests_properties(op_mxfp4_matmul_host PROPERTIES FIXTURES_REQUIRED mxfp4_inputs)
+    # ~3 s with a warm kernel cache, each case <= 0.8 s (load 29-32, io full avg60 54-56); writes 0.1 MiB, tt-metal's
+    # logs 0.8 MiB. TIMEOUT 180 so that a hang holds the device for minutes.
+    ttiom_add_test(NAME op_mxfp4_matmul_device COMMAND test_ops_mxfp4_matmul --test-suite=device LABEL device
+                   TIMEOUT 180)
+    set_tests_properties(op_mxfp4_matmul_device PROPERTIES FIXTURES_REQUIRED mxfp4_inputs)
 else()
     message(STATUS "uv not found: the mxfp4_matmul fixture and its host tests are not registered")
 endif()

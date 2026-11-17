@@ -51,6 +51,8 @@ HostStepTables compute_v1(const LayerTable& table, std::int64_t start_pos, int r
     constexpr int window = kWindow;
     const auto u32 = [](std::int64_t v) { return static_cast<std::uint32_t>(v); };
 
+    // valid_len_r is at least 1: it is topk_large_indices' valid_length, bound to [1, T]; at 0 its kernel searches
+    // the whole row, the stale columns past the prefix (with nothing visible, column 0 is -inf from the mask).
     HostStepTables t{
         .R = R,
         .rows = rows,
@@ -60,8 +62,8 @@ HostStepTables compute_v1(const LayerTable& table, std::int64_t start_pos, int r
         .window_slots = std::vector<std::uint32_t>(n * window, kSentinel),
         .visible2 = std::vector<std::uint32_t>(n, 0),
         .visible1 = std::vector<std::uint32_t>(n, 0),
-        .valid_len2 = {u32((start_pos + rows) / 2)},
-        .valid_len1 = {u32(start_pos + rows)},
+        .valid_len2 = {u32(std::max<std::int64_t>((start_pos + rows) / 2, 1))},
+        .valid_len1 = {u32(std::max<std::int64_t>(start_pos + rows, 1))},
         .window_rows = std::vector<std::uint32_t>(n, kSentinel),
         .compressed_rows2 = std::vector<std::uint32_t>(n, kSentinel),
         .compressed_rows1 = std::vector<std::uint32_t>(n, kSentinel),
@@ -206,6 +208,7 @@ HostStepTables compute_folded(
             valid1 = std::max(valid1, s * stride1 + P + 1);
         }
     }
+    // At least 1, as in compute_v1: topk_large_indices' bound.
     HostStepTables t{
         .R = R,
         .rows = rows,
@@ -215,8 +218,8 @@ HostStepTables compute_folded(
         .window_slots = std::vector<std::uint32_t>(n * window, kSentinel),
         .visible2 = std::vector<std::uint32_t>(n, 0),
         .visible1 = std::vector<std::uint32_t>(n, 0),
-        .valid_len2 = {u32(valid2)},
-        .valid_len1 = {u32(valid1)},
+        .valid_len2 = {u32(std::max<std::int64_t>(valid2, 1))},
+        .valid_len1 = {u32(std::max<std::int64_t>(valid1, 1))},
         .window_rows = std::vector<std::uint32_t>(n, kSentinel),
         .compressed_rows2 = std::vector<std::uint32_t>(n, kSentinel),
         .compressed_rows1 = std::vector<std::uint32_t>(n, kSentinel),

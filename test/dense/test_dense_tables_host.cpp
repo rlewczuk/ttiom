@@ -190,7 +190,13 @@ HostStepTables v1_step_tables(const LayerTable& table, std::int64_t start_pos, i
 
 }  // namespace v1
 
-using v1::v1_step_tables;
+// v1's tables with one departure: valid lengths at least 1 (topk_large_indices' bound, 1 <= valid_length).
+HostStepTables v1_step_tables(const LayerTable& table, std::int64_t start_pos, int rows, int R) {
+    HostStepTables t = v1::v1_step_tables(table, start_pos, rows, R);
+    t.valid_len2[0] = std::max(t.valid_len2[0], 1U);
+    t.valid_len1[0] = std::max(t.valid_len1[0], 1U);
+    return t;
+}
 
 }  // namespace
 
@@ -523,7 +529,7 @@ TEST_CASE("compute_step_tables: zero rows are all padding") {
     const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048);
     const HostStepTables t = compute_step_tables(table, 0, 0, 32);
     CHECK(t.positions == padded({}, 32));
-    CHECK(t.valid_len2 == std::vector<std::uint32_t>{0});
+    CHECK(t.valid_len2 == std::vector<std::uint32_t>{1});  // topk_large_indices' bound: at least 1
     CHECK(t.window_rows == targets({}, 32));
     CHECK(t.state_rows2 == targets({}, 32));
     for (int i = 0; i < 32; ++i) {
@@ -684,8 +690,12 @@ public:
             CHECK(t.visible2[i] == 0);
             CHECK(window_row(t, i) == listed(0, 0));
         }
-        CHECK(t.valid_len2 == std::vector<std::uint32_t>{static_cast<std::uint32_t>((position_ + rows) / 2)});
-        CHECK(t.valid_len1 == std::vector<std::uint32_t>{static_cast<std::uint32_t>(position_ + rows)});
+        CHECK(
+            t.valid_len2 ==
+            std::vector<std::uint32_t>{static_cast<std::uint32_t>(std::max<std::int64_t>((position_ + rows) / 2, 1))});
+        CHECK(
+            t.valid_len1 ==
+            std::vector<std::uint32_t>{static_cast<std::uint32_t>(std::max<std::int64_t>(position_ + rows, 1))});
         position_ += rows;
     }
 
@@ -1082,13 +1092,15 @@ TEST_CASE("changed_tables: from the zero-filled allocation, a first step writes 
     CHECK(zeros.index_perm1 == std::vector<std::uint32_t>(std::size_t{32} * 640, 0));
     CHECK(zeros.valid_len1 == std::vector<std::uint32_t>{0});
     CHECK(named(changed_tables(zeros, compute_step_tables(table, 0, 5, 32))).size() == 16);
-    // The warm-up's all-padding tables: the counts and positions stay 0.
+    // The warm-up's all-padding tables: the counts and positions stay 0, the valid lengths become 1.
     const std::set<std::string> padding = named(changed_tables(zeros, compute_step_tables(table, 0, 0, 32)));
-    CHECK(padding.size() == 10);
-    for (const char* name : {"positions", "group_pos2", "visible2", "visible1", "valid_len2", "valid_len1"}) {
+    CHECK(padding.size() == 12);
+    for (const char* name : {"positions", "group_pos2", "visible2", "visible1"}) {
         CAPTURE(name);
         CHECK_FALSE(padding.contains(name));
     }
+    CHECK(padding.contains("valid_len2"));
+    CHECK(padding.contains("valid_len1"));
 }
 
 TEST_CASE("changed_tables: a step with fewer rows rewrites the rows that turned into padding") {
@@ -1445,16 +1457,70 @@ TEST_CASE("compute_step_tables: the new tables and valid lengths of several Sess
         CHECK(t.kv_start2 == std::vector<std::uint32_t>{start2});
         CHECK(t.kv_start1 == std::vector<std::uint32_t>{start1});
     }
-    // No rows: every range {0, 0}, no targets, valid lengths 0 (capture()'s warm-up tables).
+    // No rows: every range {0, 0}, no targets, valid lengths 1 (capture()'s warm-up tables; topk_large_indices' bound).
     const HostStepTables none = compute_step_tables(table, 0, 0, 32);
-    CHECK(none.valid_len2 == std::vector<std::uint32_t>{0});
-    CHECK(none.valid_len1 == std::vector<std::uint32_t>{0});
+    CHECK(none.valid_len2 == std::vector<std::uint32_t>{1});
+    CHECK(none.valid_len1 == std::vector<std::uint32_t>{1});
     CHECK(none.ranges2 == std::vector<std::uint32_t>(64, 0));
     CHECK(none.block_ranges1 == std::vector<std::uint32_t>(64, 0));
     CHECK(none.partner_rows2 == std::vector<std::uint32_t>(32, X));
     CHECK(none.state_src2 == std::vector<std::uint32_t>(8, X));
     CHECK(none.kv_start2 == std::vector<std::uint32_t>{0});
     CHECK(none.kv_start1 == std::vector<std::uint32_t>{0});
+}
+
+namespace {
+
+// valid_len_r is topk_large_indices' valid_length_tensor over the scores of ratio r's index keys: its host contract
+// is 1 <= valid_length <= the row's width, and 0 makes the kernel search the whole row (an assert under the watcher).
+void check_topk_bound(const LayerTable& table, const HostStepTables& t) {
+    for (const KvGroup& g : table.groups()) {
+        if (g.source < 0) {
+            continue;
+        }
+        CAPTURE(g.ratio);
+        const std::int64_t keys = table.index_key_rows(g.source);
+        const std::vector<std::uint32_t>& valid = g.ratio == 2 ? t.valid_len2 : t.valid_len1;
+        REQUIRE(valid.size() == 1);
+        CHECK(valid[0] >= 1);
+        CHECK(valid[0] <= keys);
+    }
+}
+
+}  // namespace
+
+TEST_CASE("compute_step_tables: valid lengths within topk_large_indices' bound") {
+    const LayerTable one = LayerTable::build(model_args(), 131'072, 2'048);
+    const std::int64_t C = one.context_length();
+    for (const auto& [start, rows, R] : {
+             std::tuple<std::int64_t, int, int>{0, 0, 32},  // capture()'s warm-up tables
+             {0, 0, 1},
+             {0, 0, 2'048},
+             {0, 1, 1},  // a one-row Session's first step: (0 + 1) div 2 = 0 at ratio 2
+             {0, 2, 32},
+             {1, 1, 1},
+             {100, 32, 32},
+             {2'048, 2'048, 2'048},
+             {C - 1, 1, 1},
+             {C - 32, 32, 32},
+         }) {
+        CAPTURE(start);
+        CAPTURE(rows);
+        CAPTURE(R);
+        check_topk_bound(one, compute_step_tables(one, start, rows, R));
+    }
+    const LayerTable four = four_sessions();
+    check_topk_bound(four, compute_step_tables(four, 0, 0, 32));
+    for (const std::vector<Part>& parts : {
+             std::vector<Part>{{0, 0, 1, 0, Mode::Decode}},
+             std::vector<Part>{{2, 0, 1, 0, Mode::Decode}},
+             std::vector<Part>{{0, 0, 1, 4'095, Mode::Decode}, {3, 1, 1, 4'095, Mode::Decode}},
+             kStep1,
+         }) {
+        CAPTURE(parts.size());
+        CAPTURE(parts.front().s);
+        check_topk_bound(four, compute_step_tables(four, row_step(parts).step(), 32));
+    }
 }
 
 TEST_CASE("compute_step_tables: a Session's rows have the same tables at any row of a step") {

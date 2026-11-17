@@ -42,8 +42,8 @@ struct HostStepTables {
     std::vector<std::uint32_t> window_slots;      // [R, kWindow] slots of max(0, p-127) .. p, then kSentinel
     std::vector<std::uint32_t> visible2;          // [R] (p + 1) div 2; padding 0
     std::vector<std::uint32_t> visible1;          // [R] p + 1; padding 0
-    std::vector<std::uint32_t> valid_len2;        // [1] (start_pos + rows) div 2
-    std::vector<std::uint32_t> valid_len1;        // [1] start_pos + rows
+    std::vector<std::uint32_t> valid_len2;        // [1] max((start_pos + rows) div 2, 1)
+    std::vector<std::uint32_t> valid_len1;        // [1] max(start_pos + rows, 1)
     std::vector<std::uint32_t> window_rows;       // [R] p mod S
     std::vector<std::uint32_t> compressed_rows2;  // [R] p div 2 at odd p, or at the step's last row
     std::vector<std::uint32_t> compressed_rows1;  // [R] p

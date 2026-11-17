@@ -27,6 +27,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <tt-metalium/bfloat16.hpp>
@@ -47,7 +48,9 @@
 #include "dense/ring_copy.hpp"
 #include "dense/stages/attention/candidates.hpp"
 #include "dense/stages/attention/common.hpp"
+#include "dense/step_tables.hpp"
 #include "dense/testing.hpp"
+#include "dense_model_config.hpp"
 #include "device_fixture.hpp"
 #include "fixture.hpp"
 #include "replay_check.hpp"
@@ -249,6 +252,36 @@ TEST_CASE("Top-k, ttiom's device check: per-row ranges equal the one-row call ov
     // (max(2,048, ceil32(T / 8)) blocks).
     check_topk((4 * 4'096) + 32, 512);
     check_topk(2'080, 2'048);
+}
+
+TEST_CASE("Top-k: the first step's valid length reads no stale column") {
+    // Nothing visible yet: column 0 is -inf (the scorer's row_kv_len mask), the columns past it stale scores of an
+    // earlier step. The top-512 over the step tables' valid length must read none of them: all sentinels.
+    constexpr std::uint32_t W = 4'096;
+    std::vector<float> values(std::size_t{32} * W);
+    for (std::uint32_t r = 0; r < 32; ++r) {
+        for (std::uint32_t c = 0; c < W; ++c) {
+            values[(std::size_t{r} * W) + c] = c == 0 ? -kInf : level(r, c);
+        }
+    }
+    const ttnn::Tensor scores = bf16_rows(32, W, values);
+    const auto table = ttiom::dense::LayerTable::build(
+        ttiom::dense::ModelArgs::parse(ttiom::test::dense::kModelConfigJson), 131'072, 2'048);
+    const ttiom::dense::HostStepTables first = ttiom::dense::compute_step_tables(table, 0, 1, 32);
+    const ttiom::dense::HostStepTables warm_up = ttiom::dense::compute_step_tables(table, 0, 0, 32);
+    for (const auto& [name, valid] : {
+             std::pair{std::string_view{"first step, ratio 2"}, first.valid_len2},
+             std::pair{std::string_view{"warm-up, ratio 2"}, warm_up.valid_len2},
+             std::pair{std::string_view{"warm-up, ratio 1"}, warm_up.valid_len1},
+         }) {
+        CAPTURE(name);
+        REQUIRE(valid.size() == 1);
+        CAPTURE(valid[0]);
+        const std::vector<std::uint32_t> got =
+            ttiom::dense::attn::top512(scores, u32(valid, ttnn::Shape({1, 1}))).to_vector<std::uint32_t>();
+        REQUIRE(got.size() == std::size_t{32} * 512);
+        CHECK(std::count(got.begin(), got.end(), kSentinel) == static_cast<std::ptrdiff_t>(got.size()));
+    }
 }
 
 TEST_CASE("Scorer over the span: a row's scores below its row_kv_len are the bits of its own region alone") {

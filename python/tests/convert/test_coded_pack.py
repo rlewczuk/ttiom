@@ -263,13 +263,14 @@ def pristine(result) -> dict:
 
 
 # ~17 MiB: one writable copy of the Coded Pack for the module, D most of it; each test's changes are undone in place.
+# The three step tests that write a Coded Pack afresh (restart, scale byte 253, killed run) write it here, over it.
 @pytest.fixture(scope="module")
 def writable_dir(result, tmp_path_factory) -> Path:
     return _link_dir(tmp_path_factory.mktemp("coded-writable") / "model", result, copy=(CODED, JOURNAL, MANIFEST))
 
 
 @pytest.fixture
-def writable(writable_dir, pristine):
+def writable(writable_dir, pristine, result):
     """result's directory with its own writable Coded Pack, journal and manifest, restored after the test."""
     yield writable_dir
     for name, want in pristine.items():
@@ -279,8 +280,16 @@ def writable(writable_dir, pristine):
         else:
             testing.restore_blocks(path, want)
         assert cs_file(path) == cs(want), f"{name} not restored"
-    for extra in set(os.listdir(writable_dir)) - set(os.listdir(writable_dir.parent / "model")):
+    for extra in set(os.listdir(writable_dir)) - set(os.listdir(result)):
         (writable_dir / extra).unlink()
+
+
+def _as_base(writable: Path, base: Path) -> Path:
+    """writable in base/model's state: base's manifest, no Coded Pack and no journal (the teardown restores them)."""
+    shutil.copyfile(base / "model" / MANIFEST, writable / MANIFEST)
+    (writable / CODED).unlink()
+    (writable / JOURNAL).unlink()
+    return writable
 
 
 def _flip(path: Path, offset: int) -> None:
@@ -397,14 +406,14 @@ def _own_checkpoint(base: Path, tmp_path: Path, tensor: str) -> tuple[Path, Path
     return own, shard
 
 
-# ~17 MiB: the --restart writes the mini Coded Pack afresh.
+# In writable: the --restart writes the mini Coded Pack (~17 MiB) afresh over the module's one shared copy.
 def test_a_changed_source_mtime_refuses_until_restart_which_rewrites_only_the_coded_pack(
-    base, result, tmp_path, monkeypatch
+    base, result, tmp_path, writable, monkeypatch
 ):
     own, shard = _own_checkpoint(base, tmp_path, "layers.0.ffn.experts.0.w1.weight")
     st = shard.stat()
     os.utime(shard, ns=(st.st_atime_ns, (base / "checkpoint" / shard.name).stat().st_mtime_ns + 10**9))
-    model = _link_dir(tmp_path / "model", result, copy=(MANIFEST, JOURNAL))
+    model = writable
     before = _snapshot(model)
     with pytest.raises(BuildError, match="rerun with --restart"):
         _step(own, model)
@@ -431,15 +440,15 @@ def test_a_changed_source_mtime_refuses_until_restart_which_rewrites_only_the_co
     }
 
 
-# ~16 MiB: the header (D) is written before the worker finds the scale byte.
-def test_a_scale_byte_of_253_fails_the_step_naming_the_tensor_and_range(base, tmp_path, checkpoint):
+# In writable: the header (D, ~16 MiB) is written before the worker finds the scale byte, over the shared copy.
+def test_a_scale_byte_of_253_fails_the_step_naming_the_tensor_and_range(base, tmp_path, checkpoint, writable):
     tensor = "layers.1.ffn.experts.1.w3.scale"
     own, shard = _own_checkpoint(base, tmp_path, tensor)
     info = checkpoint.tensors[tensor]
     with open(shard, "r+b") as f:
         f.seek(info.offset + 7)
         f.write(bytes([253]))
-    model = _link_dir(tmp_path / "model", base / "model")
+    model = _as_base(writable, base)
     lo = int(checkpoint.read(tensor).min())
     with pytest.raises(ValueError, match=rf"layers\.1\.ffn\.experts\.1\.w3\.weight: scale bytes {lo}\.\.253"):
         _step(own, model)
@@ -447,9 +456,9 @@ def test_a_scale_byte_of_253_fails_the_step_naming_the_tensor_and_range(base, tm
     assert (model / MANIFEST).read_bytes() == (base / "model" / MANIFEST).read_bytes()
 
 
-# ~17 MiB: one Coded Pack, written by the killed run and its rerun.
-def test_a_killed_run_resumes_to_the_same_coded_pack(base, result, tmp_path):
-    model = _link_dir(tmp_path / "model", base / "model")
+# In writable: one Coded Pack (~17 MiB), written by the killed run and its rerun over the shared copy.
+def test_a_killed_run_resumes_to_the_same_coded_pack(base, result, writable):
+    model = _as_base(writable, base)
     kill_after = 5
     argv = ["coded-pack", "--checkpoint-dir", str(base / "checkpoint"), "--model-dir", str(model), "--jobs", "2"]
 

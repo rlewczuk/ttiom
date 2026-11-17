@@ -878,3 +878,107 @@ Speed runs (decode per step; `total − engram` is the decode breakdown's `total
 - **Quality** of B (`20261113-005807-quality`, `max_inflight` 32): `default` KL **0.0834**, top-1 89.31 % (the base's latest 0.0902; bound 0.0922 and 0.107); `cpu-repro` unchanged (0.1044).
 - **Decision rule** (`.cswd/issues/002-ENGINE/PERF/POLICY-TUNE/spec.md`, as the plan applies it): every B run has a lower p50, `total − engram` and `cold_ms` than both baselines and a higher `hot_share`; quality holds. Two guards miss by less than the runs' spread: `device_a_ms` at most 0.5 ms above the baselines' higher (70.14): 69.83, 70.18, 70.24; prefill within 5 % of the baselines' lower (≥ 81.97 tok/s): 81.96, 79.30 (not quiet), 86.71. The user took those two misses for noise, and `placement.strata.max_inflight` defaults to 32; the other constants keep Strata's values (A's fast decay doubled the Promotion traffic and lost).
 - **At the tip** (the last two rows, and `20261113-074929-quality` at the defaults): `max_inflight` 32 against 8 gives `total − engram` −2.67 ms, `cold_ms` −3.13 ms, p50 −3.71 ms, `hot_share` 0.0557 → 0.0573 (decode 0.259 → 0.310), `device_a_ms` +0.45 ms and prefill 77.61 → 78.02 tok/s, so both guards hold here; quality `default` KL **0.08403**, top-1 88.81 % (bounds 0.0922 and 0.107). Its Results spread over 1–8 ticks (the baseline's 1–2).
+
+## Hot Experts in Coded Form (004-IQUANTS/FINAL-BENCH)
+
+2026-11-17, ttiom `e7bdf5f6eb` (`ttiom_dirty` false), tt-metal packages 670c211f1e, RelWithDebInfo (`default` preset). Both modes ran adjacent in every command, today's (`native`) first, each step passing this file's quiet rule (load1 < 16, io full avg60 < 5) before it started and again inside its one `device-run` hold, so nothing was rerun. The run directories and traces are kept in `/v/data2/tmp/iquants-final-bench/{runs,traces}`, not under `$TTIOM_DATA_DIR/eval/`.
+
+- **How to measure the Coded Form mode:** add `--set cache.expert_form=coded` to `ttiom-eval speed`, `quality` and `batch-speed` (the default is `native`; `coded` needs the Coded Pack, `docs/engine.md`).
+
+**Pass rule** (`.cswd/issues/004-IQUANTS/spec.md` § Pass rule; the last column is `EARLY-RUN`'s first measurement):
+
+| clause | `native` | `coded` | ratio / difference | threshold | result | `EARLY-RUN` (native → coded, ratio) |
+|---|---|---|---|---|---|---|
+| decode tok/s, median of 3 (`speed --runs 3`) | 9.753 | 10.050 | ×1.030 | ≥ ×0.90 | **pass** | 9.757 → 10.031, ×1.028 |
+| prefill tok/s, median of 3 | 127.79 | 130.26 | ×1.019 | ≥ ×0.90 | **pass** | 127.86 → 130.16, ×1.018 |
+| aggregate tok/s at 32 sessions (`batch-speed`) | 33.09 | 34.81 | ×1.052 | ≥ ×0.90 | **pass** | not measured |
+| gain: `cache_slots` (1 session) | 596 | 824 | ×1.383 | ≥ ×1.25 | **pass** (589 → 817 at 32 sessions, ×1.387) | 596 → 824, ×1.383 |
+| gain: `default` KL lower | 0.08506 | 0.07882 | −0.00624 | < −0.002 | **pass**, margin 0.0042 | 0.08450 → 0.08060, −0.00391 |
+| quality floor: `default` KL | 0.08506 | 0.07882 | −0.00624 | ≤ today + 0.002 (0.08706) | **pass**, lower outright | pass, −0.00391 |
+
+**Speed at 1 session** (`speed --runs 3`; the breakdown is the median-decode run's, ms per decode step and ms over the 8,192-id prompt's prefill):
+
+| | native | coded |
+|---|---|---|
+| decode tok/s, median | 9.753 | 10.050 |
+| prefill tok/s, median | 127.79 | 130.26 |
+| decode ms p50 | 102.53 | 99.50 |
+| `ready.cache_slots` | 596 | 824 |
+| decode `total_ms` / `cold_ms` / `device_a_ms` / `dispatch_ms` | 103.58 / 41.49 / 56.15 / 0.43 | 100.83 / 36.66 / 57.61 / 0.45 |
+| prefill `total_ms` / `cold_ms` / `device_a_ms` / `dispatch_ms` | 64,093 / 45,655 / 5,313 / 11,939 | 62,892 / 42,927 / 5,316 / **13,460** (+1,521) |
+
+Native's first run prefilled at 95.90 tok/s cold; the median is unaffected.
+
+**Quality** (`ttiom-eval quality`):
+
+| | native `default` | coded `default` | native `cpu-repro` | coded `cpu-repro` |
+|---|---|---|---|---|
+| KL | 0.085060 | 0.078819 | 0.104070 | 0.104070 |
+| top-1 | 88.89 % | **89.43 %** | 87.69 % | 87.69 % |
+| PPL | 3.3224 | 3.2953 | 3.3518 | 3.3518 |
+
+`cpu-repro` (all Cold) is identical to six digits in both modes.
+
+**Batch** (`ttiom-eval batch-speed`):
+
+| sessions | | aggregate tok/s | TTFT p50 / max s | `cache_slots` | Hot share |
+|---|---|---|---|---|---|
+| 1 | native | 10.13 | 2.949 / 2.949 | 596 | 33.5 % |
+| 1 | coded | 10.50 (×1.037) | **3.076 / 3.076** | 824 | 42.3 % |
+| 8 | native | 23.45 | 22.05 / 40.39 | 596 | 24.5 % |
+| 8 | coded | 24.60 (×1.049) | 22.15 / 40.40 | 825 | 28.5 % |
+| 32 | native | 33.09 | 90.84 / 190.35 | 589 | 24.9 % |
+| 32 | coded | 34.81 (×1.052) | 90.22 / 189.66 | 817 | 29.8 % |
+
+- **Run-to-run spread:** earlier `batch-speed` reports in `$TTIOM_DATA_DIR/eval/` give native 32-session aggregates of 33.39–33.44 and coded 35.67 (`CODED-BATCH`'s `20261117-151345-batch-speed`), so the 32-session ratio is ×1.052 here and ×1.07 across those reports.
+
+**Time to first token at 1 session, first and warm requests** (`FINAL-BENCH`'s `experiments/ttft.py`: one engine at the defaults, prompt 0 first, then prompts 0–7 of `batch-prompts.json` twice, cut at 512 ids, `max_tokens` 1):
+
+| prompt | native TTFT ms | coded TTFT ms | Δ |
+|---|---|---|---|
+| p0, 100 ids: 1st, 2nd, 3rd request | 2,954 / 2,901 / 3,367 | 3,066 / 3,009 / 3,465 | +112 / +108 / +98 |
+| p5, 161 ids (×2) | 3,543 / 3,911 | 3,575 / 3,925 | +32 / +14 |
+| 512 ids (12 requests), median | 5,289 | 5,276 | −13 |
+
+- The gap holds on warm requests too. It is a fixed host dispatch cost per prefill chunk from `CodedHotExpertFfn`'s eagerly dispatched calls (p0's prefill `dispatch_ms` +131 / +130 / +97), paid back by Cold's saving at 512 ids and more.
+
+**Promotions** (traced `speed` run, decode):
+
+| | native | coded |
+|---|---|---|
+| Promotions completed per s of decode | 25.8 | **36.1** (×1.40) |
+| per swap, median `read_ms` + `upload_ms` | 49.40 | **37.00** (−25 %) |
+| MiB per swap | 24.61 | 17.93 |
+| `queue_ms` per swap, median | 672.6 | **435.2** |
+
+**Device time per Hot pick.** µs per layer (gate + up + down), and in brackets per Hot pick. Coded is `opbench 'mxfp4_matmul/*'`; today's `sparse_matmul` has no `opbench` entry, so its times and prototype A's are `.cswd/issues/004-IQUANTS/MXFP4-MATMUL`'s `mm bench … 20`, built against this checkout, in the same `device-run` session.
+
+| shape | coded (`mxfp4_matmul`) | prototype A (mm bench) | today bfp4_b | today bfp8_b |
+|---|---|---|---|---|
+| decode scan, 1 of 20 active | 159.1 (159.1); `bl-slotlist-n1` 146.6 | 150.7 | 253.2 (253.2) | 280.2 (280.2) |
+| decode scan, 2 of 20 | 242.5 (121.3); slot list 236.0 | 219.2 | 334.3 (167.2) | 381.9 (191.0) |
+| decode scan, 8 of 20 | 653.1 (81.6); slot list 648.4 | 651.4 | 841.3 (105.2) | 1,026.4 (128.3) |
+| prefill grouped Mg 128 × 8 (1,024 picks) | 1,622.6 (1.58) | 1,636.9 | 2,944.5 (2.88) | 3,804.1 (3.71) |
+| prefill chunk, 2,048 rows (L39, 495 picks) | — (no opbench entry) | 2,412.9 (4.87) | 5,138.2 (10.38) | 6,643.1 (13.42) |
+
+In the engine (`reproducible=true perf.sync_segments=true`, `scripts/overlap-gap`):
+
+| | native | coded |
+|---|---|---|
+| decode Σ B_L per step (ms) | 23.74 | 26.22 |
+| fit B_L = a + b · picks, layers 1–39 (ms) | 0.557 + 0.045 · p | 0.619 + 0.061 · p |
+| prefill Σ B_L per chunk (ms) | 3,072 | 3,364 (+9.5 %) |
+| prefill Σ B_L per Hot pick (µs, the Shared Expert included) | 113.9 | **93.2** |
+
+- Coded B_L has a fixed part per decode layer about 62 µs higher than today's (the fit's a), hidden under Cold in every decode layer but layer 0. Per Hot pick it is lower in prefill.
+
+**Notes.**
+- Today's figures are from this same-build run (`default` KL 0.0851), not from earlier measurements on other builds.
+- Equal Expert Cache bytes: under `cache.budget_mib` "auto", a replay of the slot rule (`budget.py`) finds one budget both modes share at 1, 8 and 32 sessions (overlaps 14,835–14,841, 14,842–14,854 and 14,694–14,708 MiB).
+- Today's mode passes its tests on this build: `scripts/quickcheck` passed (96 tests), its device phase in 179 s of its 180 s budget, and the five `test/devexp/` entries (`devexp_device`, `devexp_long`, `devexp_model`, `devexp_full_a`, `devexp_full_b`) passed as their own jobs.
+
+**Recommendation** (`FINAL-BENCH`'s):
+- **Pass rule:** every clause passes, the 32-session aggregate included.
+- **Default mode:** `coded` is not recommended as the default as it stands. The one measured case worse beyond its run-to-run spread is the time to first token at 1 session on prompts under about 160 ids, about +0.1 s (2,949 → 3,076 ms, +4.3 %, on batch-speed's 100-id prompt), from `CodedHotExpertFfn`'s prefill dispatch cost per chunk. Every other case is better: the 8-session case (×1.049), top-1 (88.89 → 89.43 %) and Promotion time per swap (49.4 → 37.0 ms).
+- **Retiring today's mode:** not recommended now, only because the default is not; nothing else measured needs today's mode.
+- `RETIRE-NATIVE` and `CODED-DEFAULT` were not captured. Accepting the TTFT, and with it the default and the retirement, is the user's decision.

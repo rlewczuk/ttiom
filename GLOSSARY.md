@@ -56,7 +56,7 @@ A Routed Expert's low-bit copy held in host RAM and computed by the CPU.
 _Avoid_: CPU expert
 
 **Device Variant**:
-A weight in the form the device stores, frozen in the Device Pack.
+A weight in the form the device stores, frozen in the Device Pack or the Coded Pack.
 _Avoid_: tensix expert
 
 **Native Form**:

@@ -93,7 +93,7 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIO
 | File | Role | Written by | In the manifest |
 |---|---|---|---|
 | `manifest.json` | the manifest: file list, sizes, checksums, sources, versions | CONVERT, last | — |
-| `device-pack.gguf` | the Device Pack: every Device Variant, the dense device weights, the CPU-side embedding, the hyperparameters | CONVERT | yes; the checksum covers the header |
+| `device-pack.gguf` | the Device Pack: every Device Variant in Native Form, the dense device weights, the CPU-side embedding, the hyperparameters | CONVERT | yes; the checksum covers the header |
 | `coded-pack.gguf` | the Coded Pack: the Routed Experts in Coded Form; optional, needed only with `cache.expert_form` = `coded` | CONVERT (`coded-pack`, added to an existing directory) | yes when present; the checksum covers the header |
 | `engram.gguf` | the Engram File: Engram rows and hash tables | CONVERT | yes; the checksum covers the header |
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf` | ISTA shard 1: Host Variants of layers 0–10, the tokenizer, the Engram hash tables | CONVERT (byte copy) | yes; whole file |
@@ -136,7 +136,7 @@ The engine adds `usage-profile.learned` (123,008 B). The Device Pack, Coded Pack
 
 `device-pack.gguf` is one GGUF v3 file. It holds:
 
-- the Device Variants of the 15,360 Routed Experts;
+- the Native Form Device Variants of the 15,360 Routed Experts;
 - the dense device weights of layers 0–39, `head` and `norm`, including Engram's `wkv`, `q_weight` and `k_weight`;
 - the CPU-side `embed.weight`;
 - the hyperparameters, as string keys.

@@ -1,6 +1,7 @@
 # DeepSeek-V4.1-Flash-1017 engine for Tenstorrent Blackhole + Zen 5
 
 ## Two variants per Routed Expert
+_Amended by: docs/adr/004-iquants.md, "A Routed Expert's Device Variant also exists in Coded Form"_
 
 _Issue: 002-ENGINE_
 
@@ -13,6 +14,7 @@ _Issue: 002-ENGINE_
 All device weights are converted from the original FP8/FP4 checkpoint rather than from a quantized GGUF, and dense weights convert losslessly (FP8 → bf16, BF16 → bf16, F32 → fp32). Quality comes before memory bandwidth, since a second card is planned.
 
 ## Device Variants are frozen in a Device Pack
+_Amended by: docs/adr/004-iquants.md, "Coded Form Device Variants are frozen in a Coded Pack"_
 
 _Issue: 002-ENGINE_
 
@@ -61,6 +63,7 @@ _Issue: 002-ENGINE/TTMETAL-BRANCHES_
 Each tt-metal fix is on its own `ttiom/<slug>` branch, cut from the upstream commit `ttiom/main` was last updated to, tested and merged into `ttiom/main` through a candidate branch, and kept until upstream merges it, so each fix can be submitted upstream on its own. Rejected: cutting from `ttiom/main` (drags the other fixes in), squashing or cherry-picking into `ttiom/main` (loses the link to the branch), and testing the fix branch alone (it lacks the other fixes ttiom relies on).
 
 ## IQ2_XXS Device Variants stay bfp4_b
+_Amended by: docs/adr/004-iquants.md, "Coded Form Routed Experts are lossless"_
 
 _Issue: 002-ENGINE/PRECISION-ADOPT_
 

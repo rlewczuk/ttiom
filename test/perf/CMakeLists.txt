@@ -59,6 +59,7 @@ target_include_directories(opbench
 target_link_libraries(opbench
     PRIVATE
         libttiom
+        ttiom_devexp_testkit
 )
 
 target_compile_definitions(opbench
@@ -66,10 +67,12 @@ target_compile_definitions(opbench
         TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
 )
 
-# The whole table (75 benches): 21 s (2026-11-11, load 0.2-1.5, io full avg60 0.0); DRAM-SHARDED's 71 (the weight
-# families, prefill at 2,048 rows included): 12 s. opbench writes no file of its own.
-# That run was cold (the first compile of its ops' kernels): 170 MiB into tt-metal's kernel cache, 228 MiB of the
-# compilers' temporaries under TMPDIR (removed at once), 0.6 MiB of tt-metal logs; a warm run writes the logs only.
+# The whole table (281 benches): 25 s (2026-11-17, load 1.7-1.6, io full avg60 3.3-2.2, warm kernel cache); of it
+# mxfp4_matmul/*'s 33: 12 s alone (the host pages and fp64 checks included).
+# DRAM-SHARDED's 71 (the weight families, prefill at 2,048 rows included): 12 s. opbench writes no file of its own.
+# The 2026-11-11 run (75 benches) was cold (the first compile of its ops' kernels): 170 MiB into tt-metal's kernel
+# cache, 228 MiB of the compilers' temporaries under TMPDIR (removed at once), 0.6 MiB of tt-metal logs; a warm run
+# writes the logs only. mxfp4_matmul/* add 14 programs to a cold compile.
 #   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V
 #   TTIOM_OPBENCH_ARGS='w1/*' scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^opbench$' -V
 ttiom_add_test(NAME opbench COMMAND opbench LABEL model TIMEOUT 1350 LOCKS device ram)

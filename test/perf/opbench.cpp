@@ -20,19 +20,25 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
 #include <format>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -59,6 +65,7 @@
 #include <ttnn/operations/reduction/generic/generic_reductions.hpp>
 #include <ttnn/operations/trace.hpp>
 #include <ttnn/operations/transformer/concatenate_heads/concatenate_heads.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
 
 #include "dense/dram_sharded.hpp"
 #include "dense/layer_table.hpp"
@@ -69,6 +76,8 @@
 #include "dense/stages/hc_shared.hpp"
 #include "dense/step_tables.hpp"
 #include "dense_model_config.hpp"
+#include "act_quant.hpp"
+#include "coded.hpp"
 #include "hc_reference.hpp"
 #include "ops/block_norm/block_norm_detail.hpp"
 #include "ops/hc_mixes/hc_mixes_detail.hpp"
@@ -78,6 +87,7 @@
 #include "ttiom/ops/hc_post.hpp"
 #include "ttiom/ops/hc_pre.hpp"
 #include "ttiom/ops/index_candidates.hpp"
+#include "ttiom/ops/mxfp4_matmul.hpp"
 #include "ttiom/ops/rounding.hpp"
 #include "ttiom/ops/sinkhorn.hpp"
 #include "ttnn_compat/gather.hpp"
@@ -106,14 +116,18 @@ constexpr std::uint32_t R = 32;         // decode rows
 constexpr std::uint32_t kChunk = 2048;  // a prefill chunk's rows (Config::chunk_tokens)
 
 // What one bench times: `run` is one call of the variant (unset: the variant does no device work, a page view);
-// `check`, if set, is the relative L2 of the variant's output against today's, `max_abs` the largest absolute
-// difference (0: equal but perhaps for the sign of a zero), and `differing` the count of values whose bits differ,
-// all computed eagerly on the same inputs.
+// `check`, if set, is the relative L2 of the variant's output against `against` (today's), `max_abs` the largest
+// absolute difference (0: equal but perhaps for the sign of a zero), and `differing` the count of values whose bits
+// differ, all computed eagerly on the same inputs after the replays. With a `bound`, each check line also says
+// whether it is within it (<= bound). `before_replay(r)`, if set, runs before replay r, untimed (then a Finish).
 struct Case {
     std::function<void()> run{};
     std::function<double()> check{};
     std::function<double()> max_abs{};
     std::function<std::size_t()> differing{};
+    std::function<void(int replay)> before_replay{};
+    std::string against = "today";
+    std::optional<double> bound{};
 };
 
 struct Bench {
@@ -1427,6 +1441,264 @@ void add_sinkhorn(Table& t) {
     }
 }
 
+// ---- mxfp4_matmul: ttiom::ops::mxfp4_matmul on real Coded Form pages (make_coded_pages) in S_l = 20 slots, gate, up
+// [2304, 5120] and down [5120, 2304]. <m>-scan-n<n>: decode, 32 rows on n of the 20 slots (active i · 20 / n, the
+// prototype's), shared x and bf16 out for gate and up, per-slot h and fp32 out for down (as HotExpertFfn);
+// <m>-grouped-mg<Mg>-g<n>: prefill, n groups of Mg rows on slots i · 20 / n. check: rel L2 of the active slots' (the
+// groups') rows against an fp64 host matmul on the decoded pages, with the op tests' bounds. bl-slotlist-n<n>: one
+// layer's gate, up and down scan calls, the shared mask rewritten on CQ0 before each replay (untimed) to another
+// set of n; the last replay's outputs against eager calls on that mask. GB/s: the active pages' read rate.
+
+struct MxShape {
+    const char* name;
+    std::uint32_t n, k;
+};
+constexpr MxShape kMxShapes[] = {{"gate", 2304, 5120}, {"up", 2304, 5120}, {"down", 5120, 2304}};
+constexpr std::uint32_t kMxSlots = 20;  // S_l
+constexpr double kMxPageBytes = 1088;   // a Coded Form page: 2,048 weights
+
+struct MxWeights {
+    std::vector<std::byte> pages;
+    ttiom::test::devexp::Matrix w;
+};
+
+// The 20 slots' pages of a matrix and their decode, made once per run, in parallel (~0.2 s a slot).
+const std::vector<MxWeights>& mx_weights(const MxShape& m) {
+    static std::map<std::string, std::vector<MxWeights>> cache;
+    auto it = cache.find(m.name);
+    if (it == cache.end()) {
+        std::vector<MxWeights> slots(kMxSlots);
+        std::vector<std::future<void>> jobs;
+        for (std::uint32_t s = 0; s < kMxSlots; ++s) {
+            jobs.push_back(std::async(std::launch::async, [&, s] {
+                const std::uint64_t seed = (std::uint64_t{m.n} * 31) + m.k + (std::uint64_t{1000} * s) +
+                                           (std::string_view(m.name) == "up" ? 7 : 0);
+                const int n = static_cast<int>(m.n), k = static_cast<int>(m.k);
+                slots[s].pages = ttiom::test::devexp::make_coded_pages(n, k, seed);
+                slots[s].w = ttiom::test::devexp::decode_coded(slots[s].pages, n, k);
+            }));
+        }
+        for (auto& j : jobs) {
+            j.get();
+        }
+        it = cache.emplace(m.name, std::move(slots)).first;
+    }
+    return it->second;
+}
+
+tt::tt_metal::TensorSpec mx_spec(DataType dt, Layout layout, const std::vector<std::uint32_t>& d) {
+    return {shape(d), tt::tt_metal::TensorLayout(dt, tt::tt_metal::PageConfig(layout), MemoryConfig{})};
+}
+
+// The slot tensor [1, 20, N·K / 2048, 272] UINT32 (as test_mxfp4_matmul.cpp's slot_tensor).
+Tensor mx_slots(ttnn::MeshDevice& dev, const MxShape& m) {
+    const auto& slots = mx_weights(m);
+    const std::size_t bytes = slots.front().pages.size();
+    std::vector<std::uint32_t> v(slots.size() * bytes / 4);
+    for (std::size_t s = 0; s < slots.size(); ++s) {
+        std::memcpy(v.data() + (s * bytes / 4), slots[s].pages.data(), bytes);
+    }
+    const auto pages = static_cast<std::uint32_t>(bytes / 1088);
+    return Tensor::from_vector(
+        std::move(v), mx_spec(DataType::UINT32, Layout::ROW_MAJOR, {1, kMxSlots, pages, 272}), &dev);
+}
+
+std::vector<float> mx_mask(const std::vector<std::uint32_t>& active) {
+    std::vector<float> m(kMxSlots, 0.0F);
+    for (const std::uint32_t s : active) {
+        m[s] = 1.0F;
+    }
+    return m;
+}
+
+Tensor mx_mask_tensor(ttnn::MeshDevice& dev, const std::vector<std::uint32_t>& active) {
+    return Tensor::from_vector(
+        mx_mask(active), mx_spec(DataType::BFLOAT16, Layout::ROW_MAJOR, {1, 1, 1, kMxSlots}), &dev);
+}
+
+// i · 20 / n for i < n: the prototype's active slots and groups' slots.
+std::vector<std::uint32_t> mx_spread(std::uint32_t n) {
+    std::vector<std::uint32_t> v;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        v.push_back(i * kMxSlots / n);
+    }
+    return v;
+}
+
+// FP8-grid activations [rows, K] (act_quant of a bf16 normal sample; sigma 1.0 for gate and up, 0.05 for down's h).
+std::vector<float> mx_fp8_rows(std::size_t rows, std::size_t cols, std::uint32_t seed, float sigma) {
+    std::mt19937 gen(seed);
+    std::normal_distribution<float> nd(0.0F, sigma);
+    std::vector<float> x(rows * cols);
+    for (auto& v : x) {
+        v = ttiom::test::devexp::round_bf16(nd(gen));
+    }
+    return ttiom::test::devexp::act_quant_fp8(std::span<const float>(x));
+}
+
+// out[r, n] = sum_k x[r, k] W[n, k] in double for the rows of x [rows, K] (test_mxfp4_matmul.cpp's host_mm); threads
+// over the columns.
+std::vector<float> mx_host_mm(std::span<const float> x, std::size_t rows, const ttiom::test::devexp::Matrix& w) {
+    const auto n = static_cast<std::size_t>(w.rows), k = static_cast<std::size_t>(w.cols);
+    std::vector<float> out(rows * n);
+    const std::size_t threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 16);
+    std::vector<std::future<void>> jobs;
+    for (std::size_t t = 0; t < threads; ++t) {
+        jobs.push_back(std::async(std::launch::async, [&, t] {
+            for (std::size_t j = t; j < n; j += threads) {
+                const float* wr = w.row(static_cast<int>(j));
+                for (std::size_t r = 0; r < rows; ++r) {
+                    double acc = 0;
+                    for (std::size_t i = 0; i < k; ++i) {
+                        acc += double(x[(r * k) + i]) * wr[i];
+                    }
+                    out[(r * n) + j] = static_cast<float>(acc);
+                }
+            }
+        }));
+    }
+    for (auto& j : jobs) {
+        j.get();
+    }
+    return out;
+}
+
+// The rel L2 of out's row blocks `blocks` ([rows, N] each, in order) against the host matmul of x's row blocks
+// `x_blocks` by the slots `slots`; the reference rounded to bf16 for bf16 out (the op tests' check_close).
+double mx_check(
+    const Tensor& out,
+    const std::vector<float>& x,
+    const MxShape& m,
+    std::uint32_t rows,
+    const std::vector<std::uint32_t>& blocks,
+    const std::vector<std::uint32_t>& x_blocks,
+    const std::vector<std::uint32_t>& slots) {
+    const bool fp32 = out.dtype() == DataType::FLOAT32;
+    const std::vector<float> got = out.to_vector<float>();
+    const std::size_t block = std::size_t{rows} * m.n;
+    double d2 = 0, w2 = 0;
+    for (std::size_t i = 0; i < blocks.size(); ++i) {
+        const auto xs =
+            std::span<const float>(x).subspan(std::size_t{x_blocks[i]} * rows * m.k, std::size_t{rows} * m.k);
+        const std::vector<float> want = mx_host_mm(xs, rows, mx_weights(m)[slots[i]].w);
+        for (std::size_t j = 0; j < block; ++j) {
+            const double w = fp32 ? want[j] : ttiom::test::devexp::round_bf16(want[j]);
+            const double d = double(got[(blocks[i] * block) + j]) - w;
+            d2 += d * d;
+            w2 += w * w;
+        }
+    }
+    return std::sqrt(d2 / std::max(w2, 1e-30));
+}
+
+double mx_bound(DataType out) { return out == DataType::FLOAT32 ? 1e-3 : 4e-3; }
+
+Tensor mx_x(ttnn::MeshDevice& dev, const std::vector<float>& x, const std::vector<std::uint32_t>& d) {
+    return Tensor::from_vector(x, mx_spec(DataType::BFLOAT16, Layout::TILE, d), &dev);
+}
+
+void add_mxfp4_matmul(Table& t) {
+    using ttiom::ops::Mxfp4Mode;
+    const auto bytes = [](const MxShape& m, std::uint32_t n) { return n * (double(m.n) * m.k / 2048) * kMxPageBytes; };
+    for (const MxShape& m : kMxShapes) {
+        const bool down = m.n == 5120;
+        const DataType odt = down ? DataType::FLOAT32 : DataType::BFLOAT16;
+        const float sigma = down ? 0.05F : 1.0F;
+        for (const std::uint32_t n : {1U, 2U, 8U, 20U}) {
+            const auto make = [=](ttnn::MeshDevice& d) {
+                const Tensor w = mx_slots(d, m);
+                const std::vector<std::uint32_t> active = mx_spread(n);
+                const Tensor mask = mx_mask_tensor(d, active);
+                const std::uint32_t xs = down ? kMxSlots : 1;  // down: per-slot h
+                const std::vector<float> x = mx_fp8_rows(std::size_t{xs} * R, m.k, 7 + m.n, sigma);
+                const Tensor xt = mx_x(d, x, {1, xs, R, m.k});
+                const Tensor out = zeros(d, {1, kMxSlots, R, m.n}, odt);
+                return Case{
+                    .run = [=] { ttiom::ops::mxfp4_matmul(Mxfp4Mode::scan, xt, w, mask, out); },
+                    .check =
+                        [=] {
+                            const std::vector<std::uint32_t> xb = down ? active : std::vector<std::uint32_t>(n, 0);
+                            return mx_check(out, x, m, R, active, xb, active);
+                        },
+                    .against = "fp64 host",
+                    .bound = mx_bound(odt)};
+            };
+            t.push_back({std::format("mxfp4_matmul/{}-scan-n{}", m.name, n), 20, bytes(m, n), make});
+        }
+        for (const std::uint32_t mg : {32U, 64U, 128U}) {
+            for (const std::uint32_t n : {1U, 8U}) {
+                const auto make = [=](ttnn::MeshDevice& d) {
+                    const Tensor w = mx_slots(d, m);
+                    const std::vector<std::uint32_t> slots = mx_spread(n);
+                    const std::vector<std::uint16_t> idx(slots.begin(), slots.end());
+                    const Tensor it =
+                        Tensor::from_vector(idx, mx_spec(DataType::UINT16, Layout::ROW_MAJOR, {1, 1, 1, n}), &d);
+                    const std::vector<float> x = mx_fp8_rows(std::size_t{n} * mg, m.k, 11 + mg + n, sigma);
+                    const Tensor xt = mx_x(d, x, {1, n, mg, m.k});
+                    const Tensor out = zeros(d, {1, n, mg, m.n}, odt);
+                    std::vector<std::uint32_t> groups(n);
+                    std::iota(groups.begin(), groups.end(), 0U);
+                    return Case{
+                        .run = [=] { ttiom::ops::mxfp4_matmul(Mxfp4Mode::grouped, xt, w, it, out); },
+                        .check = [=] { return mx_check(out, x, m, mg, groups, groups, slots); },
+                        .against = "fp64 host",
+                        .bound = mx_bound(odt)};
+                };
+                t.push_back(
+                    {std::format("mxfp4_matmul/{}-grouped-mg{}-g{}", m.name, mg, n), 20, bytes(m, n), make, n * mg});
+            }
+        }
+    }
+    for (const std::uint32_t n : {1U, 2U, 8U}) {
+        // Replay r's set: the eager set shifted by 1, 2, 3, 4, 6, 7 (never a multiple of 5, n = 8's period), so each
+        // differs from the last and from the eager calls'.
+        const auto set = [n](int replay) {
+            const std::uint32_t shift = replay + 1 + (replay >= 4 ? 1 : 0);
+            std::vector<std::uint32_t> v = mx_spread(n);
+            for (std::uint32_t& s : v) {
+                s = (s + shift) % kMxSlots;
+            }
+            return v;
+        };
+        const auto make = [=](ttnn::MeshDevice& d) {
+            const MxShape &g = kMxShapes[0], &u = kMxShapes[1], &dn = kMxShapes[2];
+            const Tensor wg = mx_slots(d, g), wu = mx_slots(d, u), wd = mx_slots(d, dn);
+            const auto mask = std::make_shared<Tensor>(mx_mask_tensor(d, mx_spread(n)));
+            const Tensor x = mx_x(d, mx_fp8_rows(R, g.k, 1, 1.0F), {1, 1, R, g.k});
+            const Tensor h = mx_x(d, mx_fp8_rows(std::size_t{kMxSlots} * R, dn.k, 2, 0.05F), {1, kMxSlots, R, dn.k});
+            const auto outs = [&] {
+                return std::array<Tensor, 3>{
+                    zeros(d, {1, kMxSlots, R, g.n}, DataType::BFLOAT16),
+                    zeros(d, {1, kMxSlots, R, u.n}, DataType::BFLOAT16),
+                    zeros(d, {1, kMxSlots, R, dn.n}, DataType::FLOAT32)};
+            };
+            const std::array<Tensor, 3> out = outs(), eager = outs();
+            const auto layer = [=](const std::array<Tensor, 3>& o) {
+                ttiom::ops::mxfp4_matmul(Mxfp4Mode::scan, x, wg, *mask, o[0]);
+                ttiom::ops::mxfp4_matmul(Mxfp4Mode::scan, x, wu, *mask, o[1]);
+                ttiom::ops::mxfp4_matmul(Mxfp4Mode::scan, h, wd, *mask, o[2]);
+            };
+            return Case{
+                .run = [=] { layer(out); },
+                .differing =
+                    [=] {
+                        layer(eager);  // on the last replay's mask
+                        return bf16_differing(out[0], eager[0]) + bf16_differing(out[1], eager[1]) +
+                               differing(out[2], eager[2]);
+                    },
+                .before_replay =
+                    [=](int r) {
+                        const Tensor host = Tensor::from_vector(mx_mask(set(r)), mask->tensor_spec());
+                        ttnn::copy_to_device(host, *mask, ttnn::QueueId(0));
+                    },
+                .against = "eager",
+                .bound = 0};
+        };
+        const double layer_bytes = bytes(kMxShapes[0], n) + bytes(kMxShapes[1], n) + bytes(kMxShapes[2], n);
+        t.push_back({std::format("mxfp4_matmul/bl-slotlist-n{}", n), 20, layer_bytes, make});
+    }
+}
+
 Table benches() {
     Table t;
     add_weight_matmuls(t);
@@ -1447,6 +1719,7 @@ Table benches() {
     add_rounding(t);
     add_attn_glue(t);
     add_sdpa_glue(t);
+    add_mxfp4_matmul(t);
     return t;
 }
 
@@ -1457,26 +1730,34 @@ constexpr int kReplays = 6;  // the first is dropped
 void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
     namespace trace = ttnn::operations::trace;
     Case c;
+    const auto verdict = [&](double v) {
+        return c.bound ? std::format(" (bound {:.3g}: {})", *c.bound, v <= *c.bound ? "ok" : "FAIL") : std::string();
+    };
     const auto checks = [&] {
+        const char* name = b.name.c_str();
+        const char* vs = c.against.c_str();
         if (c.check) {
             try {
-                std::printf("  %s check rel L2 vs today: %.3g\n", b.name.c_str(), c.check());
+                const double v = c.check();
+                std::printf("  %s check rel L2 vs %s: %.3g%s\n", name, vs, v, verdict(v).c_str());
             } catch (const std::exception& e) {
-                std::printf("  %s check FAILED: %.300s\n", b.name.c_str(), e.what());
+                std::printf("  %s check FAILED: %.300s\n", name, e.what());
             }
         }
         if (c.max_abs) {
             try {
-                std::printf("  %s check max abs vs today: %.3g\n", b.name.c_str(), c.max_abs());
+                const double v = c.max_abs();
+                std::printf("  %s check max abs vs %s: %.3g%s\n", name, vs, v, verdict(v).c_str());
             } catch (const std::exception& e) {
-                std::printf("  %s check FAILED: %.300s\n", b.name.c_str(), e.what());
+                std::printf("  %s check FAILED: %.300s\n", name, e.what());
             }
         }
         if (c.differing) {
             try {
-                std::printf("  %s check differing values vs today: %zu\n", b.name.c_str(), c.differing());
+                const std::size_t v = c.differing();
+                std::printf("  %s check differing values vs %s: %zu%s\n", name, vs, v, verdict(double(v)).c_str());
             } catch (const std::exception& e) {
-                std::printf("  %s check FAILED: %.300s\n", b.name.c_str(), e.what());
+                std::printf("  %s check FAILED: %.300s\n", name, e.what());
             }
         }
         std::fflush(stdout);
@@ -1507,6 +1788,10 @@ void time_bench(ttnn::MeshDevice& dev, const Bench& b, int reps) {
         }
         trace::end_trace_capture(&dev, *id, ttnn::QueueId(0));
         for (int r = 0; r < kReplays; ++r) {
+            if (c.before_replay) {
+                c.before_replay(r);
+                finish(dev);
+            }
             const auto t0 = std::chrono::steady_clock::now();
             trace::execute_trace(&dev, *id, ttnn::QueueId(0), false);
             finish(dev);

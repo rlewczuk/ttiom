@@ -17,6 +17,8 @@ import pytest
 
 from ttiom.convert import cli, step
 
+from .mp_addresses import short_unix_addresses
+
 # The killed runs' resource tracker dies in their process group, so nobody unlinks the named semaphores of their
 # spawn-context pool: they would stay in the shared /dev/shm (sem.mp-<random>). A forked child names them
 # mp-ttiomtest-<its pid>-..., and the parent unlinks them once the child is gone.
@@ -32,12 +34,15 @@ def forkserver_workers(module: str):
     def fixture():
         preload = multiprocessing.forkserver._forkserver._preload_modules
         multiprocessing.set_forkserver_preload([module])  # not pytest's __main__
-        with pytest.MonkeyPatch.context() as mp:
-            mp.setattr(step, "START_METHOD", "forkserver")
-            yield
-        # Private in 3.12; otherwise the idle server, with torch, stays a child of the session and counts in the RSS
-        # of later steps' children().
-        multiprocessing.forkserver._forkserver._stop()
+        # The listener's default address, $TMPDIR/pymp-*/listener-*, is too long for sun_path in a checkout with a
+        # long name; the socket is unlinked by _stop(), before its directory goes.
+        with short_unix_addresses():
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(step, "START_METHOD", "forkserver")
+                yield
+            # Private in 3.12; otherwise the idle server, with torch, stays a child of the session and counts in the
+            # RSS of later steps' children().
+            multiprocessing.forkserver._forkserver._stop()
         multiprocessing.set_forkserver_preload(preload)
 
     return fixture

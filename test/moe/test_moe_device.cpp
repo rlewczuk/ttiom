@@ -284,7 +284,9 @@ TEST_CASE("forced_placement: 40 layers of distinct experts in 0..383, load i to 
     CHECK_THROWS_AS(moe::forced_placement(hot), std::invalid_argument);
 }
 
-// The shared open: 2 layers with the 81 captures (≈ 3.9 s) and the blocking load of 64 experts, ≈ 1.3 GB (≈ 0.9 s).
+// The shared open: 2 layers with the 81 captures (≈ 2.7 s) and the blocking load of 64 experts, ≈ 1.3 GB (≈ 1.1 s).
+// ~3.8 s quiet (load 1.8-5.0, io full avg60 0.7-2.0, 2026-11-17), 10.2 s at load 16.2 and io full avg60 41-48 (O_DIRECT
+// reads behind a bulk disk job); no faster version keeps its coverage (004-IQUANTS/MOE-DEVICE-OPEN-SLOW-UNDER-LOAD).
 TEST_CASE("Open: residency equals the forced placement; open and load times") {
     Shared& s = shared();
     std::clog << "moe_device: open " << s.open_s << " s, initial load " << s.load_s << " s\n";

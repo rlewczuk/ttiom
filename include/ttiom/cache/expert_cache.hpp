@@ -22,10 +22,15 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "ttiom/cache/slot_writer.hpp"
+#include "ttiom/loader/coded_pack.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/placement/policy.hpp"
 
 namespace ttiom {
+
+namespace cache::detail {
+struct ExpertTable;
+}  // namespace cache::detail
 
 // The cache.* keys (ENGINE parses them). Sizes are in bytes, so that tests can go below
 // the keys' MiB and KiB.
@@ -59,12 +64,18 @@ struct ExpertCacheStats {
     double read_ms = 0, upload_ms = 0, total_ms = 0;  // sums over the done Promotions; total: apply to ready
 };
 
+// The form of the experts in the slots (docs/architecture.md § 5.2): Native Form, the Device
+// Pack's Device Variants, or Coded Form, the Coded Pack's pages.
+enum class ExpertForm : std::uint8_t { native, coded };
+
 struct SlotTensors {
-    // [1, count, R, C], TILE, DRAM interleaved. Default-constructed with count 0 or in a cache
-    // without a device: then no member may be called, not even is_allocated().
+    // DRAM interleaved. Native Form: [1, count, R, C], TILE, in formats. Coded Form: [1, count,
+    // P, 272], UINT32, ROW_MAJOR, one 1,088-byte page per row. Default-constructed with count 0
+    // or in a cache without a device: then no member may be called, not even is_allocated().
     ttnn::Tensor gate, up, down;
-    std::array<TensixFormat, 3> formats{};  // gate, up, down
-    std::uint16_t count = 0;                // the layer's slots, the spare included
+    std::optional<std::array<TensixFormat, 3>> formats;  // gate, up, down; Native Form only, else nullopt
+    std::uint16_t count = 0;                             // the layer's slots, the spare included
+    ExpertForm form = ExpertForm::native;
 };
 
 class ExpertCache {
@@ -73,8 +84,10 @@ public:
     // cache.budget_mib, or under "auto" the device's free DRAM minus cache.reserve_mib.
     // Called after every other device buffer is allocated.
     static placement::Budgets budgets(ttnn::MeshDevice&, const DevicePack&, const ExpertCacheConfig&);
+    static placement::Budgets budgets(ttnn::MeshDevice&, const CodedPack&, const ExpertCacheConfig&);
     // The slot bytes alone, from the pack.
     static std::vector<std::uint64_t> slot_bytes(const DevicePack&);
+    static std::vector<std::uint64_t> slot_bytes(const CodedPack&);
 
     // Allocates placement.slots[l] slots per layer and matrix, then starts the I/O threads;
     // writes go through CQ1. Throws std::runtime_error when a (layer, matrix) mixes formats
@@ -90,6 +103,20 @@ public:
     // goes to writer. A null reader reads the pack's file. Both outlive the cache.
     ExpertCache(
         const DevicePack&,
+        const placement::Placement&,
+        const ExpertCacheConfig&,
+        cache::SlotWriter& writer,
+        cache::ExpertReader* reader = nullptr);
+    // The same in Coded Form: the slots hold the Coded Pack's pages (docs/architecture.md § 5.2,
+    // § 5.3 From the Coded Pack), and slots() gives Coded Form SlotTensors.
+    ExpertCache(
+        ttnn::MeshDevice&,
+        const CodedPack&,
+        const placement::Placement&,
+        const ExpertCacheConfig&,
+        cache::ExpertReader* reader = nullptr);
+    ExpertCache(
+        const CodedPack&,
         const placement::Placement&,
         const ExpertCacheConfig&,
         cache::SlotWriter& writer,
@@ -134,6 +161,21 @@ public:
     ExpertCacheStats stats() const;
 
 private:
+    ExpertCache(
+        ttnn::MeshDevice&,
+        cache::detail::ExpertTable,
+        const placement::Placement&,
+        const ExpertCacheConfig&,
+        cache::ExpertReader* reader);
+    ExpertCache(
+        cache::detail::ExpertTable,
+        const placement::Placement&,
+        const ExpertCacheConfig&,
+        cache::SlotWriter& writer,
+        cache::ExpertReader* reader);
+    static placement::Budgets budgets(
+        ttnn::MeshDevice&, std::vector<std::uint64_t> slot_bytes, const ExpertCacheConfig&);
+
     struct State;
     std::unique_ptr<State> state_;
 };

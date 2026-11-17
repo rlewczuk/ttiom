@@ -13,6 +13,9 @@
 #include <vector>
 
 #include "cache_test.hpp"
+#include "placement_test.hpp"
+#include "ttiom/placement/strata_policy.hpp"
+#include "ttiom/placement/usage_profile.hpp"
 
 using namespace ttiom;
 using namespace ttiom::test::cache;
@@ -52,6 +55,8 @@ TEST_SUITE("host") {
         FakeWriter writer;
         ExpertCache cache(pack(), make_placement({2, 2, 2, 2}), host_config(), writer);
         // Layer 2 is bfp8_b, bfp8_b, bfp4_b; layer 1 bfp4_b, bfp4_b, bfp8_b.
+        REQUIRE(cache.slots(2).formats.has_value());
+        CHECK(*cache.slots(2).formats == std::array{TensixFormat::bfp8_b, TensixFormat::bfp8_b, TensixFormat::bfp4_b});
         cache.apply(promote({promotion(1, 2, 9), promotion(2, 1, 30)}));
         REQUIRE(commit_until(cache, 2).size() == 2);
         for (auto [layer, expert] : {std::pair{2, 9}, std::pair{1, 30}}) {
@@ -681,5 +686,151 @@ TEST_SUITE("host") {
         }
         MESSAGE(waited << " calls were in progress at the 20 closes");
         CHECK(waited > 0);
+    }
+
+    TEST_CASE("coded: slot_bytes is the sum of the Coded Pack's three matrix sizes in every layer") {
+        const auto bytes = ExpertCache::slot_bytes(coded_pack());
+        REQUIRE(bytes.size() == kLayers);
+        for (int l = 0; l < kLayers; ++l) {
+            std::uint64_t want = 0;
+            for (int m = 0; m < 3; ++m) {
+                want += coded_record(l, 0, m)["size"].get<std::uint64_t>();
+            }
+            CHECK(bytes[l] == want);
+        }
+    }
+
+    TEST_CASE("coded: at the model's slot bytes StrataPolicy gives 824 slots, 44 in layer 0 and 20 in layers 1-39") {
+        // docs/architecture.md § 5.2: 3 matrices of 5,760 pages of 1,088 B; § 4.2: the Expert Cache's bytes.
+        const std::uint64_t slot = 3ull * 5760 * 1088;
+        const std::uint64_t cache_bytes = 15'495'353'344ull;
+        REQUIRE(slot == 18'800'640ull);
+        const placement::Budgets budgets{cache_bytes, std::vector<std::uint64_t>(placement::kLayers, slot)};
+        ttiom::test::placement::ProfileFile file;
+        file.counts.assign(std::size_t{placement::kLayers} * placement::kExperts, 1);
+        const auto path = ttiom::test::placement::scratch_dir() / "coded-slots.profile";
+        ttiom::test::placement::write_file(path, file.bytes());
+        const auto profile = placement::UsageProfile::load(
+            {.shipped = path, .learned = path.string() + ".learned", .shipped_only = true});
+        const placement::Placement p = placement::StrataPolicy().initial(budgets, profile);
+        REQUIRE(p.slots.size() == placement::kLayers);
+        std::uint64_t total = 0;
+        for (std::size_t l = 0; l < p.slots.size(); ++l) {
+            CAPTURE(l);
+            CHECK(p.slots[l] == (l == 0 ? 44 : 20));
+            total += p.slots[l];
+        }
+        CHECK(total == cache_bytes / slot);
+        CHECK(total == 824);
+    }
+
+    TEST_CASE("coded: each Hot slot holds the expert's Coded Pack pages, written in whole pages of at most write_kib") {
+        FakeWriter writer;
+        const auto placement = make_placement({4, 3, 2, 2}, {{1, 20}, {0, 5}, {1, 2}, {0, 31}, {0, 1}});
+        ExpertCache cache(coded_pack(), placement, host_config(), writer);
+        for (int l = 0; l < kLayers; ++l) {
+            CHECK(cache.slots(l).form == ExpertForm::coded);
+            CHECK_FALSE(cache.slots(l).formats.has_value());  // Coded Form slots have no Tensix formats
+        }
+        cache.start_initial_load();
+        cache.wait_initial_load();
+        CHECK(cache.slot(0, 5) == 0);  // the i-th initial load of a layer lands in slot i
+        CHECK(cache.slot(0, 31) == 1);
+        CHECK(cache.slot(0, 1) == 2);
+        CHECK(cache.slot(1, 20) == 0);
+        CHECK(cache.slot(1, 2) == 1);
+        CHECK(cache.commit().size() == 5);
+        cache.apply(promote({promotion(10, 2, 9), promotion(11, 3, 30)}));
+        const auto results = commit_until(cache, 2);
+        REQUIRE(results.size() == 2);
+        for (const Result& r : results) {
+            CHECK(r.status == Status::done);
+        }
+        for (auto [layer, expert] :
+             {std::pair{0, 5},
+              std::pair{0, 31},
+              std::pair{0, 1},
+              std::pair{1, 20},
+              std::pair{1, 2},
+              std::pair{2, 9},
+              std::pair{3, 30}}) {
+            CAPTURE(layer);
+            CAPTURE(expert);
+            std::uint64_t payload = 0;
+            for (int m = 0; m < 3; ++m) {
+                CHECK(writer.slot_bytes(layer, m, cache.slot(layer, expert)) == coded_bytes(layer, expert, m));
+                payload += coded_record(layer, expert, m)["size"].get<std::uint64_t>();
+            }
+            if (layer == 2) {
+                CHECK(find(results, 10)->bytes == payload);
+            }
+        }
+        const std::size_t page = CodedPack::page_bytes;
+        const std::size_t most = (16u << 10) / page * page;  // write_kib rounded down to pages
+        for (const Call& c : writer.calls(Call::write)) {
+            CHECK(c.size <= most);
+            CHECK(c.size % page == 0);
+            CHECK(c.offset % page == 0);
+        }
+
+        // Reproducible Mode's freeze(): no slot changes afterwards.
+        std::vector<std::vector<int>> frozen;
+        for (int l = 0; l < kLayers; ++l) {
+            frozen.emplace_back(cache.residency(l).begin(), cache.residency(l).end());
+        }
+        cache.freeze();
+        cache.apply(promote({promotion(12, 3, 4), promotion(13, 0, 9, 5)}));
+        const auto rejected = cache.commit();
+        REQUIRE(rejected.size() == 2);
+        for (const Result& r : rejected) {
+            CHECK(r.status == Status::cancelled);
+        }
+        for (int l = 0; l < kLayers; ++l) {
+            CHECK(std::vector<int>(cache.residency(l).begin(), cache.residency(l).end()) == frozen[l]);
+        }
+    }
+
+    TEST_CASE("coded: a failed Promotion leaves the expert Cold with one warning, and the next one succeeds") {
+        Warnings warnings;
+        FakeWriter writer;
+        FaultyReader reader(kCodedPackFile);
+        auto config = warnings.config();
+        std::string cause;
+        const FileRange target = coded_pack().expert(2, 8).bytes;
+        SUBCASE("read error") {
+            reader.fault(FaultyReader::Fault::error, target);
+            cause = "injected read error";
+        }
+        SUBCASE("short read") {
+            reader.fault(FaultyReader::Fault::short_read, target);
+            cause = "short read";
+        }
+        SUBCASE("checksum mismatch") {
+            config.verify_checksums = true;
+            config.staging_bytes = coded_record(2, 8, 0)["size"].get<std::size_t>();  // a whole matrix, checked whole
+            reader.fault(FaultyReader::Fault::flip, target);
+            cause = "checksum mismatch";
+        }
+        ExpertCache cache(coded_pack(), make_placement({0, 0, 1, 0}), config, writer, &reader);
+        cache.apply(promote({promotion(1, 2, 8)}));
+        auto results = commit_until(cache, 1);
+        REQUIRE(results.size() == 1);
+        CHECK(results[0].status == Status::failed);
+        CHECK(cache.slot(2, 8) == -1);
+        REQUIRE(warnings.seen.size() == 1);
+        CHECK(warnings.seen[0].first == "promotion_failed");
+        CHECK(warnings.seen[0].second.find("layer 2 expert 8") != std::string::npos);
+        CHECK(warnings.seen[0].second.find(cause) != std::string::npos);
+
+        reader.clear_fault();
+        cache.apply(promote({promotion(2, 2, 9)}));
+        results = commit_until(cache, 1);
+        REQUIRE(results.size() == 1);
+        CHECK(results[0].status == Status::done);
+        CHECK(cache.slot(2, 9) == 0);
+        for (int m = 0; m < 3; ++m) {
+            CHECK(writer.slot_bytes(2, m, 0) == coded_bytes(2, 9, m));
+        }
+        CHECK(warnings.seen.size() == 1);
     }
 }

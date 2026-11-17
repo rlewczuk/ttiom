@@ -9,6 +9,7 @@
 #include <nlohmann/json_fwd.hpp>
 #include <string_view>
 
+#include "ttiom/loader/coded_pack.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/engram_file.hpp"
 #include "ttiom/loader/ista.hpp"
@@ -48,6 +49,9 @@ public:
     std::filesystem::path shipped_profile() const;  // <dir>/usage-profile.shipped
     std::filesystem::path learned_profile() const;  // <dir>/usage-profile.learned, whether or not it exists
     const DevicePack& device_pack() const;
+    // The Coded Pack, opened and checked at open when the manifest lists it; otherwise throws
+    // LoadError naming <dir>/coded-pack.gguf.
+    const CodedPack& coded_pack() const;
     const IstaGguf& ista() const;
     const EngramFile& engram() const;
     const PackTensor& embedding() const;  // the Pack's embed.weight

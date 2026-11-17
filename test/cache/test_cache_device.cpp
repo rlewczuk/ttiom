@@ -35,6 +35,7 @@
 #include "device_fixture.hpp"
 #include "placement_test.hpp"
 #include "ttiom/dense/device.hpp"
+#include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/placement/strata_policy.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
@@ -58,11 +59,11 @@ std::pair<std::uint64_t, std::uint64_t> allocated() {
         a->get_statistics(tt::tt_metal::BufferType::L1).total_allocated_bytes};
 }
 
-// The slot's pages of one matrix, read back on CQ0 (after the made_hot wait).
-std::vector<std::byte> read_slot(const ExpertCache& cache, int layer, int matrix, int slot) {
+// The slot's pages of one matrix, read back on CQ0 (after the made_hot wait); part: record.json's pack or coded.
+std::vector<std::byte> read_slot(const ExpertCache& cache, int layer, int matrix, int slot, const char* part = "pack") {
     const SlotTensors& t = cache.slots(layer);
     const ttnn::Tensor& tensor = matrix == 0 ? t.gate : matrix == 1 ? t.up : t.down;
-    const std::size_t bytes = tensor_record(layer, 0, matrix)["size"].get<std::size_t>();
+    const std::size_t bytes = tensor_record(layer, 0, matrix, part)["size"].get<std::size_t>();
     std::vector<std::byte> out(bytes);
     ttnn::copy_to_host(
         device().mesh_command_queue(0), tensor, out.data(), tt::tt_metal::BufferRegion(slot * bytes, bytes), true);
@@ -84,7 +85,7 @@ std::vector<std::byte> to_host(const ttnn::Tensor& t, std::size_t bytes) {
     return out;
 }
 
-void check_hot_slots(const ExpertCache& cache, const std::vector<std::set<int>>& hot) {
+void check_hot_slots(const ExpertCache& cache, const std::vector<std::set<int>>& hot, bool coded = false) {
     for (int l = 0; l < kLayers; ++l) {
         std::set<int> seen;
         for (int e = 0; e < kExperts; ++e) {
@@ -96,10 +97,89 @@ void check_hot_slots(const ExpertCache& cache, const std::vector<std::set<int>>&
             CHECK(seen.insert(s).second);
             for (int m = 0; m < 3; ++m) {
                 INFO("layer " << l << " expert " << e << " slot " << s << " matrix " << m);
-                CHECK(read_slot(cache, l, m, s) == pack_bytes(l, e, m));
+                CHECK(
+                    read_slot(cache, l, m, s, coded ? "coded" : "pack") ==
+                    (coded ? coded_bytes(l, e, m) : pack_bytes(l, e, m)));
             }
         }
     }
+}
+
+// The initial loads, then at least 500 random Promotions and Evictions (some cancelled); returns the Hot experts.
+std::vector<std::set<int>> random_changes(ExpertCache& cache, const Placement& placement) {
+    cache.start_initial_load();
+    cache.wait_initial_load();
+    std::vector<std::set<int>> hot(kLayers);
+    for (const Result& r : cache.commit()) {
+        REQUIRE(r.status == Status::done);
+        const Promotion& p = placement.loads[r.id - 1];
+        hot[p.layer].insert(p.expert);
+    }
+
+    std::mt19937 rng(500);
+    std::map<std::uint32_t, Promotion> pending;
+    std::uint32_t next_id = 100;
+    int changes = 0, cancels = 0;
+    const auto deadline = Clock::now() + 90s;
+    while (changes < 500 && Clock::now() < deadline) {
+        Decisions d;
+        for (int l = 0; l < kLayers; ++l) {
+            bool busy = false;
+            for (const auto& [id, p] : pending) {
+                busy = busy || p.layer == l;
+            }
+            if (busy || rng() % 3 != 0) {
+                continue;
+            }
+            std::vector<int> cold, warm(hot[l].begin(), hot[l].end());
+            for (int e = 0; e < kExperts; ++e) {
+                if (hot[l].count(e) == 0) {
+                    cold.push_back(e);
+                }
+            }
+            const int in = cold[rng() % cold.size()];
+            if (hot[l].size() >= 2 && rng() % 8 == 0) {
+                d.evict.push_back(
+                    {static_cast<std::uint16_t>(l), static_cast<placement::Expert>(warm[rng() % warm.size()])});
+                continue;
+            }
+            const int out = hot[l].size() >= 5 ? warm[rng() % warm.size()] : -1;
+            const Promotion p = promotion(next_id++, l, in, out);
+            d.promote.push_back(p);
+            pending[p.id] = p;
+            if (rng() % 16 == 0) {
+                d.cancel.push_back(p.id);  // cancelled next apply, while queued or in flight
+            }
+        }
+        std::vector<std::uint32_t> cancel_now = std::move(d.cancel);
+        d.cancel.clear();
+        cache.apply(d);
+        if (!cancel_now.empty()) {
+            cache.apply({{}, {}, {}, cancel_now});
+        }
+        for (const Result& r : cache.commit()) {
+            const Promotion p = pending.at(r.id);
+            pending.erase(r.id);
+            if (r.status == Status::done) {
+                hot[p.layer].insert(p.expert);
+                if (p.replaces >= 0) {
+                    hot[p.layer].erase(p.replaces);
+                }
+                ++changes;
+            } else {
+                REQUIRE(r.status == Status::cancelled);
+                ++cancels;
+            }
+        }
+        for (const Eviction& e : d.evict) {  // applied by that commit
+            hot[e.layer].erase(e.expert);
+            ++changes;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    REQUIRE(changes >= 500);
+    MESSAGE(changes << " Promotions and Evictions, " << cancels << " cancelled");
+    return hot;
 }
 
 }  // namespace
@@ -117,78 +197,7 @@ TEST_SUITE("device") {
         ExpertCache cache(device(), pack(), placement, device_config(), &reader);
         const auto constructed = allocated();
         CHECK(constructed.first > before.first);
-        cache.start_initial_load();
-        cache.wait_initial_load();
-        std::vector<std::set<int>> hot(kLayers);
-        for (const Result& r : cache.commit()) {
-            REQUIRE(r.status == Status::done);
-            const Promotion& p = placement.loads[r.id - 1];
-            hot[p.layer].insert(p.expert);
-        }
-
-        std::mt19937 rng(500);
-        std::map<std::uint32_t, Promotion> pending;
-        std::uint32_t next_id = 100;
-        int changes = 0, cancels = 0;
-        const auto deadline = Clock::now() + 90s;
-        while (changes < 500 && Clock::now() < deadline) {
-            Decisions d;
-            for (int l = 0; l < kLayers; ++l) {
-                bool busy = false;
-                for (const auto& [id, p] : pending) {
-                    busy = busy || p.layer == l;
-                }
-                if (busy || rng() % 3 != 0) {
-                    continue;
-                }
-                std::vector<int> cold, warm(hot[l].begin(), hot[l].end());
-                for (int e = 0; e < kExperts; ++e) {
-                    if (hot[l].count(e) == 0) {
-                        cold.push_back(e);
-                    }
-                }
-                const int in = cold[rng() % cold.size()];
-                if (hot[l].size() >= 2 && rng() % 8 == 0) {
-                    d.evict.push_back(
-                        {static_cast<std::uint16_t>(l), static_cast<placement::Expert>(warm[rng() % warm.size()])});
-                    continue;
-                }
-                const int out = hot[l].size() >= 5 ? warm[rng() % warm.size()] : -1;
-                const Promotion p = promotion(next_id++, l, in, out);
-                d.promote.push_back(p);
-                pending[p.id] = p;
-                if (rng() % 16 == 0) {
-                    d.cancel.push_back(p.id);  // cancelled next apply, while queued or in flight
-                }
-            }
-            std::vector<std::uint32_t> cancel_now = std::move(d.cancel);
-            d.cancel.clear();
-            cache.apply(d);
-            if (!cancel_now.empty()) {
-                cache.apply({{}, {}, {}, cancel_now});
-            }
-            for (const Result& r : cache.commit()) {
-                const Promotion p = pending.at(r.id);
-                pending.erase(r.id);
-                if (r.status == Status::done) {
-                    hot[p.layer].insert(p.expert);
-                    if (p.replaces >= 0) {
-                        hot[p.layer].erase(p.replaces);
-                    }
-                    ++changes;
-                } else {
-                    REQUIRE(r.status == Status::cancelled);
-                    ++cancels;
-                }
-            }
-            for (const Eviction& e : d.evict) {  // applied by that commit
-                hot[e.layer].erase(e.expert);
-                ++changes;
-            }
-            std::this_thread::sleep_for(1ms);
-        }
-        REQUIRE(changes >= 500);
-        MESSAGE(changes << " Promotions and Evictions, " << cancels << " cancelled");
+        const auto hot = random_changes(cache, placement);
         CHECK(allocated() == constructed);
         check_hot_slots(cache, hot);
     }
@@ -404,6 +413,95 @@ TEST_SUITE("device") {
         CHECK(failures == 0);
         ttnn::copy(slot, reference);
         CHECK(to_host(reference, gate_bytes) != to_host(probe, gate_bytes));  // the slot did change
+    }
+
+    TEST_CASE(
+        "coded: after 500 random Promotions and Evictions every Hot slot holds its pages; the allocator is unchanged") {
+        const auto placement = make_placement(
+            {6, 6, 6, 6},
+            {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {0, 1}, {1, 1}, {2, 1}, {3, 1}, {0, 2}, {1, 2}, {2, 2}, {3, 2}});
+        const auto before = allocated();
+        MemoryReader reader(fixture(kCodedPackFile));  // as in the Native Form case above
+        ExpertCache cache(device(), coded_pack(), placement, device_config(), &reader);
+        const auto constructed = allocated();
+        CHECK(constructed.first > before.first);
+        CHECK(constructed.second == before.second);
+        const auto hot = random_changes(cache, placement);
+        CHECK(allocated() == constructed);
+        check_hot_slots(cache, hot, true);
+    }
+
+    TEST_CASE("coded: slot tensors are UINT32 ROW_MAJOR [1, S, P, 272] of 1,088-B pages, slot s at s * matrix bytes") {
+        // Layer 0: three slots loaded in order; slot s of each matrix is BufferRegion(s * bytes, bytes).
+        const auto placement = make_placement({3, 1, 0, 2}, {{0, 7}, {0, 3}, {0, 30}, {1, 4}});
+        ExpertCache cache(device(), coded_pack(), placement, device_config());
+        cache.start_initial_load();
+        cache.wait_initial_load();
+        REQUIRE(cache.commit().size() == 4);
+        for (int l = 0; l < kLayers; ++l) {
+            const SlotTensors& t = cache.slots(l);
+            CAPTURE(l);
+            CHECK(t.form == ExpertForm::coded);
+            CHECK(t.count == placement.slots[l]);
+            if (t.count == 0) {
+                continue;
+            }
+            for (int m = 0; m < 3; ++m) {
+                CAPTURE(m);
+                const ttnn::Tensor& tensor = m == 0 ? t.gate : m == 1 ? t.up : t.down;
+                const auto pages = coded_record(l, 0, m)["pages"].get<std::uint32_t>();
+                CHECK(tensor.logical_shape() == ttnn::Shape({1, t.count, pages, 272}));
+                CHECK(tensor.dtype() == ttnn::DataType::UINT32);
+                CHECK(tensor.layout() == ttnn::Layout::ROW_MAJOR);
+                CHECK(tensor.memory_config().is_dram());
+                CHECK(tensor.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED);
+                CHECK(tensor.buffer()->page_size() == CodedPack::page_bytes);
+                CHECK(tensor.buffer()->size() == std::uint64_t{t.count} * pages * CodedPack::page_bytes);
+            }
+        }
+        const int experts[3] = {7, 3, 30};
+        for (int s = 0; s < 3; ++s) {
+            CHECK(cache.slot(0, experts[s]) == s);
+            for (int m = 0; m < 3; ++m) {
+                CHECK(read_slot(cache, 0, m, s, "coded") == coded_bytes(0, experts[s], m));
+            }
+        }
+        CHECK(read_slot(cache, 1, 2, 0, "coded") == coded_bytes(1, 4, 2));
+    }
+
+    TEST_CASE("coded: with cache.budget_mib = 0 no slot tensor is allocated and every expert is Cold") {
+        ExpertCacheConfig config = device_config();
+        config.budget_mib = 0;
+        const placement::Budgets budgets = ExpertCache::budgets(device(), coded_pack(), config);
+        CHECK(budgets.cache_bytes == 0);
+        CHECK(budgets.slot_bytes == ExpertCache::slot_bytes(coded_pack()));
+        const auto before = allocated();
+        ExpertCache cache(device(), coded_pack(), make_placement({0, 0, 0, 0}), config);
+        CHECK(allocated() == before);
+        cache.start_initial_load();
+        for (int l = 0; l < kLayers; ++l) {
+            CHECK(cache.slots(l).count == 0);
+            CHECK(cache.slots(l).form == ExpertForm::coded);
+            for (int e = 0; e < kExperts; ++e) {
+                CHECK(cache.slot(l, e) == -1);
+            }
+        }
+    }
+
+    TEST_CASE("coded: HotExpertFfn refuses Coded Form slot tensors, naming the form") {
+        const auto placement = make_placement({1, 0, 0, 0});
+        ExpertCache cache(device(), coded_pack(), placement, device_config());
+        HotExpertFfn ffn(device(), 32);
+        ttnn::Tensor x, out;
+        try {
+            ffn.enqueue(0, cache.slots(0), x, out);
+            FAIL_CHECK("enqueued");
+        } catch (const std::invalid_argument& e) {
+            const std::string what = e.what();
+            CAPTURE(what);
+            CHECK(what.find("Coded Form") != std::string::npos);
+            CHECK(what.find("layer 0") != std::string::npos);
+        }
     }
 }
 

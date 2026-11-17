@@ -6,7 +6,9 @@
 #include "ttiom/cache/expert_cache.hpp"
 
 #include <algorithm>
+#include <array>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -19,6 +21,7 @@
 #include <ttnn/tensor/types.hpp>
 
 #include "cache/device_slot_writer.hpp"
+#include "cache/expert_table.hpp"
 #include "cache/pipeline.hpp"
 #include "cache/residency.hpp"
 
@@ -29,12 +32,11 @@ namespace {
 using cache::detail::Clock;
 using placement::Result;
 
-const char* const matrix_names[3] = {"gate", "up", "down"};
+using cache::detail::ExpertTable;
+using cache::detail::make_table;
+using cache::detail::MatrixKind;
 
-std::uint64_t matrix_bytes(const PackTensor& t) {
-    const auto& p = t.padded_shape;
-    return std::uint64_t{p[0]} * (p[1] / 32) * (p[2] / 32) * tile_bytes(t.format);
-}
+const char* const matrix_names[3] = {"gate", "up", "down"};
 
 class FileReader final : public cache::ExpertReader {
 public:
@@ -47,33 +49,21 @@ private:
     io::DirectReader reader_;
 };
 
-// One (layer, matrix)'s format and padded shape, the same for every expert.
-struct MatrixKind {
-    TensixFormat format;
-    std::vector<std::uint32_t> padded_shape;
-    std::uint64_t bytes;
-};
-
-std::vector<std::array<MatrixKind, 3>> matrix_kinds(const DevicePack& pack) {
-    std::vector<std::array<MatrixKind, 3>> kinds;
-    for (int l = 0; l < pack.layers(); ++l) {
-        std::array<MatrixKind, 3> layer;
-        for (int m = 0; m < 3; ++m) {
-            const PackTensor& first = pack.expert(l, 0).matrices[m];
-            layer[m] = {first.format, first.padded_shape, matrix_bytes(first)};
-            for (int e = 0; e < pack.experts(); ++e) {
-                const PackTensor& t = pack.expert(l, e).matrices[m];
-                if (t.format != first.format || t.padded_shape != first.padded_shape ||
-                    t.bytes.size != layer[m].bytes) {
-                    throw std::runtime_error(
-                        "Expert Cache: layer " + std::to_string(l) + " " + matrix_names[m] + ": " + t.name +
-                        " differs in format, padded shape or size from " + first.name);
-                }
-            }
-        }
-        kinds.push_back(std::move(layer));
+// The layer's Device Variant formats in Native Form; Coded Form slots have none.
+std::optional<std::array<TensixFormat, 3>> slot_formats(const ExpertTable& table, int layer) {
+    if (table.form != ExpertForm::native) {
+        return std::nullopt;
     }
-    return kinds;
+    const auto& k = table.kinds[layer];
+    return std::array<TensixFormat, 3>{*k[0].format, *k[1].format, *k[2].format};
+}
+
+std::vector<std::uint64_t> slot_bytes_of(const ExpertTable& table) {
+    std::vector<std::uint64_t> bytes;
+    for (const auto& layer : table.kinds) {
+        bytes.push_back(layer[0].bytes + layer[1].bytes + layer[2].bytes);
+    }
+    return bytes;
 }
 
 }  // namespace
@@ -86,31 +76,33 @@ struct ExpertCache::State {
         bool load;
     };
 
-    State(const DevicePack& p, const placement::Placement& placement, const ExpertCacheConfig& c) :
-        pack(p), config(c), kinds(matrix_kinds(p)), residency(check(placement, p), p.experts()) {
+    State(ExpertTable t, const placement::Placement& placement, const ExpertCacheConfig& c) :
+        table(std::move(t)), config(c), residency(check(placement, table), table.experts) {
         check_config();
     }
 
-    static std::span<const std::uint16_t> check(const placement::Placement& placement, const DevicePack& pack) {
-        if (placement.slots.size() != static_cast<std::size_t>(pack.layers())) {
+    static std::span<const std::uint16_t> check(const placement::Placement& placement, const ExpertTable& table) {
+        if (placement.slots.size() != static_cast<std::size_t>(table.layers)) {
             throw std::invalid_argument(
-                "Expert Cache: the Placement has " + std::to_string(placement.slots.size()) +
-                " layers, the Device Pack " + std::to_string(pack.layers()));
+                "Expert Cache: the Placement has " + std::to_string(placement.slots.size()) + " layers, the " +
+                table.pack_name + " " + std::to_string(table.layers));
         }
         return placement.slots;
     }
 
     void check_config() const {
         std::size_t largest = 0;
-        for (const auto& layer : kinds) {
+        for (const auto& layer : table.kinds) {
             for (const MatrixKind& k : layer) {
-                const std::size_t unit = std::lcm<std::size_t>(tile_bytes(k.format), io::AlignedBuffer::alignment);
+                const std::size_t unit = std::lcm<std::size_t>(k.page_bytes, io::AlignedBuffer::alignment);
                 if (config.staging_bytes < unit) {
                     throw std::invalid_argument(
                         "Expert Cache: cache.staging_mib holds less than " + std::to_string(unit) + " bytes");
                 }
-                if (config.write_bytes < tile_bytes(k.format)) {
-                    throw std::invalid_argument("Expert Cache: cache.write_kib is smaller than one tile");
+                if (config.write_bytes < k.page_bytes) {
+                    throw std::invalid_argument(
+                        std::string("Expert Cache: cache.write_kib is smaller than one ") +
+                        (table.form == ExpertForm::native ? "tile" : "page"));
                 }
                 largest = std::max<std::size_t>(largest, k.bytes);
             }
@@ -144,11 +136,11 @@ struct ExpertCache::State {
     void start(cache::SlotWriter& w, cache::ExpertReader* r) {
         writer = &w;
         if (r == nullptr) {
-            owned_reader = std::make_unique<FileReader>(pack.reader(0).path(), config.direct_io);
+            owned_reader = std::make_unique<FileReader>(table.path, config.direct_io);
             r = owned_reader.get();
         }
         reader = r;
-        pipeline = std::make_unique<cache::detail::Pipeline>(pack, config, *writer, *reader);
+        pipeline = std::make_unique<cache::detail::Pipeline>(table, config, *writer, *reader);
     }
 
     void check_range(int layer, int expert) const {
@@ -166,7 +158,7 @@ struct ExpertCache::State {
         j->slot = p.slot;
         j->load = load;
         j->applied = Clock::now();
-        j->pack = &pack.expert(p.layer, p.expert);
+        j->pack = &table.expert(p.layer, p.expert);
         return j;
     }
 
@@ -291,9 +283,8 @@ struct ExpertCache::State {
         }
     }
 
-    const DevicePack& pack;
+    ExpertTable table;
     ExpertCacheConfig config;
-    std::vector<std::array<MatrixKind, 3>> kinds;
     cache::detail::Residency residency;
     std::vector<SlotTensors> tensors;
     std::unique_ptr<cache::SlotWriter> owned_writer;
@@ -311,17 +302,23 @@ struct ExpertCache::State {
     std::unique_ptr<cache::detail::Pipeline> pipeline;  // declared last: its threads stop first
 };
 
-std::vector<std::uint64_t> ExpertCache::slot_bytes(const DevicePack& pack) {
-    std::vector<std::uint64_t> bytes;
-    for (const auto& layer : matrix_kinds(pack)) {
-        bytes.push_back(layer[0].bytes + layer[1].bytes + layer[2].bytes);
-    }
-    return bytes;
-}
+std::vector<std::uint64_t> ExpertCache::slot_bytes(const DevicePack& pack) { return slot_bytes_of(make_table(pack)); }
+
+std::vector<std::uint64_t> ExpertCache::slot_bytes(const CodedPack& pack) { return slot_bytes_of(make_table(pack)); }
 
 placement::Budgets ExpertCache::budgets(
     ttnn::MeshDevice& device, const DevicePack& pack, const ExpertCacheConfig& config) {
-    placement::Budgets budgets{0, slot_bytes(pack)};
+    return budgets(device, slot_bytes(pack), config);
+}
+
+placement::Budgets ExpertCache::budgets(
+    ttnn::MeshDevice& device, const CodedPack& pack, const ExpertCacheConfig& config) {
+    return budgets(device, slot_bytes(pack), config);
+}
+
+placement::Budgets ExpertCache::budgets(
+    ttnn::MeshDevice& device, std::vector<std::uint64_t> slot_bytes, const ExpertCacheConfig& config) {
+    placement::Budgets budgets{0, std::move(slot_bytes)};
     if (config.budget_mib) {
         budgets.cache_bytes = *config.budget_mib << 20;
         return budgets;
@@ -342,26 +339,58 @@ ExpertCache::ExpertCache(
     const placement::Placement& placement,
     const ExpertCacheConfig& config,
     cache::ExpertReader* reader) :
-    state_(std::make_unique<State>(pack, placement, config)) {
+    ExpertCache(device, make_table(pack), placement, config, reader) {}
+
+ExpertCache::ExpertCache(
+    ttnn::MeshDevice& device,
+    const CodedPack& pack,
+    const placement::Placement& placement,
+    const ExpertCacheConfig& config,
+    cache::ExpertReader* reader) :
+    ExpertCache(device, make_table(pack), placement, config, reader) {}
+
+ExpertCache::ExpertCache(
+    const DevicePack& pack,
+    const placement::Placement& placement,
+    const ExpertCacheConfig& config,
+    cache::SlotWriter& writer,
+    cache::ExpertReader* reader) :
+    ExpertCache(make_table(pack), placement, config, writer, reader) {}
+
+ExpertCache::ExpertCache(
+    const CodedPack& pack,
+    const placement::Placement& placement,
+    const ExpertCacheConfig& config,
+    cache::SlotWriter& writer,
+    cache::ExpertReader* reader) :
+    ExpertCache(make_table(pack), placement, config, writer, reader) {}
+
+ExpertCache::ExpertCache(
+    ttnn::MeshDevice& device,
+    ExpertTable table,
+    const placement::Placement& placement,
+    const ExpertCacheConfig& config,
+    cache::ExpertReader* reader) :
+    state_(std::make_unique<State>(std::move(table), placement, config)) {
     State& s = *state_;
-    s.tensors.resize(pack.layers());
-    std::vector<std::array<std::uint64_t, 3>> bytes(pack.layers());
-    for (int l = 0; l < pack.layers(); ++l) {
+    const int layers = s.table.layers;
+    s.tensors.resize(layers);
+    std::vector<std::array<std::uint64_t, 3>> bytes(layers);
+    for (int l = 0; l < layers; ++l) {
         SlotTensors& t = s.tensors[l];
         t.count = placement.slots[l];
+        t.form = s.table.form;
+        t.formats = slot_formats(s.table, l);
+        // One loop over the table's kinds: [1, S_l, R, C] TILE, or [1, S_l, P, 272] UINT32 ROW_MAJOR.
         for (int m = 0; m < 3; ++m) {
-            const MatrixKind& k = s.kinds[l][m];
-            t.formats[m] = k.format;
+            const MatrixKind& k = s.table.kinds[l][m];
             bytes[l][m] = k.bytes;
             if (t.count == 0) {
                 continue;
             }
             const tt::tt_metal::TensorSpec spec(
-                ttnn::Shape({1, t.count, k.padded_shape[1], k.padded_shape[2]}),
-                tt::tt_metal::TensorLayout(
-                    to_data_type(k.format),
-                    tt::tt_metal::PageConfig(ttnn::Layout::TILE),
-                    tt::tt_metal::MemoryConfig{}));
+                ttnn::Shape({1, t.count, k.dims[0], k.dims[1]}),
+                tt::tt_metal::TensorLayout(k.dtype, tt::tt_metal::PageConfig(k.layout), tt::tt_metal::MemoryConfig{}));
             try {
                 (m == 0 ? t.gate : m == 1 ? t.up : t.down) = ttnn::create_device_tensor(spec, &device);
             } catch (const std::exception& e) {
@@ -377,19 +406,18 @@ ExpertCache::ExpertCache(
 }
 
 ExpertCache::ExpertCache(
-    const DevicePack& pack,
+    ExpertTable table,
     const placement::Placement& placement,
     const ExpertCacheConfig& config,
     cache::SlotWriter& writer,
     cache::ExpertReader* reader) :
-    state_(std::make_unique<State>(pack, placement, config)) {
+    state_(std::make_unique<State>(std::move(table), placement, config)) {
     State& s = *state_;
-    s.tensors.resize(pack.layers());
-    for (int l = 0; l < pack.layers(); ++l) {
+    s.tensors.resize(s.table.layers);
+    for (int l = 0; l < s.table.layers; ++l) {
         s.tensors[l].count = placement.slots[l];
-        for (int m = 0; m < 3; ++m) {
-            s.tensors[l].formats[m] = s.kinds[l][m].format;
-        }
+        s.tensors[l].form = s.table.form;
+        s.tensors[l].formats = slot_formats(s.table, l);
     }
     s.take_loads(placement);
     s.start(writer, reader);

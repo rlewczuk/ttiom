@@ -23,7 +23,7 @@
 
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/cache/slot_writer.hpp"
-#include "ttiom/loader/device_pack.hpp"
+#include "cache/expert_table.hpp"
 #include "ttiom/placement/policy.hpp"
 
 namespace ttiom::cache::detail {
@@ -36,7 +36,7 @@ struct Job {
     std::uint16_t slot;
     bool load;
     Clock::time_point applied;
-    const PackExpert* pack;
+    const ExpertSource* pack;
     std::atomic<bool> cancel{false};
     // The lane's threads only.
     Clock::time_point first_read{}, upload_start{}, upload_end{};
@@ -73,8 +73,8 @@ private:
 
 class Pipeline {
 public:
-    // Starts the lanes. Chunk sizes per format follow Decision 6 of the plan.
-    Pipeline(const DevicePack&, const ExpertCacheConfig&, SlotWriter&, ExpertReader&);
+    // Starts the lanes. Chunks and write calls are whole pages of the table's (layer, matrix).
+    Pipeline(const ExpertTable&, const ExpertCacheConfig&, SlotWriter&, ExpertReader&);
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
     // Cancels everything and joins the lanes; then runs start_loads' done if it has not run, the
@@ -127,10 +127,10 @@ private:
     void report_loads(std::unique_lock<std::mutex>&);
     template <typename F>
     bool gated(F&& f);
-    std::size_t chunk_bytes(const PackTensor&) const;
+    std::size_t chunk_bytes(const MatrixSource&, std::uint32_t page_bytes) const;
     void pin();
 
-    const DevicePack& pack_;
+    const ExpertTable& table_;
     SlotWriter& writer_;
     ExpertReader& reader_;
     std::size_t staging_bytes_, write_bytes_;

@@ -7,6 +7,8 @@ target_sources(libttiom
         device_slot_writer.cpp
         device_slot_writer.hpp
         expert_cache.cpp
+        expert_table.cpp
+        expert_table.hpp
         pipeline.cpp
         pipeline.hpp
         residency.cpp

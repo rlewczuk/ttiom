@@ -101,17 +101,17 @@ Layer make_layer(int S, TensixFormat gate_up, TensixFormat down, int seed, std::
     }
     Layer layer;
     layer.slots.count = static_cast<std::uint16_t>(S);
-    layer.slots.formats = {gate_up, gate_up, down};
+    layer.slots.formats = std::array<TensixFormat, 3>{gate_up, gate_up, down};
     layer.experts.resize(S);
     for (int m = 0; m < 3; ++m) {
-        const Base& b = base(layer.slots.formats[m], m);
+        const Base& b = base((*layer.slots.formats)[m], m);
         const std::uint32_t rows = m == 2 ? kDim : kInter;
         const std::uint32_t cols = m == 2 ? kInter : kDim;
         ttnn::Tensor t = ttnn::create_device_tensor(
             tt::tt_metal::TensorSpec(
                 ttnn::Shape({1, static_cast<std::uint32_t>(S), rows, cols}),
                 tt::tt_metal::TensorLayout(
-                    to_data_type(layer.slots.formats[m]),
+                    to_data_type((*layer.slots.formats)[m]),
                     tt::tt_metal::PageConfig(ttnn::Layout::TILE),
                     tt::tt_metal::MemoryConfig{})),
             &device());

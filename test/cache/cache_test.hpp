@@ -30,6 +30,7 @@
 
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/cache/slot_writer.hpp"
+#include "ttiom/loader/coded_pack.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/placement/policy.hpp"
@@ -66,12 +67,21 @@ inline const DevicePack& pack() {
 
 inline constexpr int kLayers = 4, kExperts = 32;
 
-// The record's entry of a matrix (0 gate w1, 1 up w3, 2 down w2).
-inline const nlohmann::json& tensor_record(int layer, int expert, int matrix) {
+inline const char* const kDevicePackFile = "model/device-pack.gguf";
+inline const char* const kCodedPackFile = "model/coded-pack.gguf";
+
+// The synthetic Coded Pack beside the Device Pack (fixtures/coded.py), opened against it.
+inline const CodedPack& coded_pack() {
+    static const CodedPack opened = CodedPack::open(fixture(kCodedPackFile), pack());
+    return opened;
+}
+
+// The record's entry of a matrix (0 gate w1, 1 up w3, 2 down w2) in record[part]: pack or coded.
+inline const nlohmann::json& tensor_record(int layer, int expert, int matrix, const char* part = "pack") {
     static const char* const names[3] = {"w1", "w3", "w2"};
     const std::string name =
         "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + names[matrix] + ".weight";
-    for (const auto& t : record()["pack"]["tensors"]) {
+    for (const auto& t : record()[part]["tensors"]) {
         if (t["name"] == name) {
             return t;
         }
@@ -80,13 +90,23 @@ inline const nlohmann::json& tensor_record(int layer, int expert, int matrix) {
 }
 
 // The matrix's payload, read from the file by the record's offset and size.
-inline std::vector<std::byte> pack_bytes(int layer, int expert, int matrix) {
-    const auto& t = tensor_record(layer, expert, matrix);
+inline std::vector<std::byte> pack_bytes(
+    int layer, int expert, int matrix, const char* part = "pack", const char* file = kDevicePackFile) {
+    const auto& t = tensor_record(layer, expert, matrix, part);
     std::vector<std::byte> bytes(t["size"].get<std::size_t>());
-    std::ifstream f(fixture("model/device-pack.gguf"), std::ios::binary);
+    std::ifstream f(fixture(file), std::ios::binary);
     f.seekg(t["offset"].get<std::streamoff>());
     f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     return bytes;
+}
+
+// The Coded Pack's pages of the matrix, read by record.json's offset and size.
+inline std::vector<std::byte> coded_bytes(int layer, int expert, int matrix) {
+    return pack_bytes(layer, expert, matrix, "coded", kCodedPackFile);
+}
+
+inline const nlohmann::json& coded_record(int layer, int expert, int matrix) {
+    return tensor_record(layer, expert, matrix, "coded");
 }
 
 inline std::uint64_t expert_payload(int layer, int expert) {
@@ -238,12 +258,15 @@ class FaultyReader final : public ttiom::cache::ExpertReader {
 public:
     enum class Fault : std::uint8_t { none, error, short_read, flip };
 
-    FaultyReader() : reader_(fixture("model/device-pack.gguf"), false) {}
+    // Reads model/<file>: the Device Pack, or the Coded Pack.
+    explicit FaultyReader(const char* file = kDevicePackFile) : reader_(fixture(file), false) {}
 
-    void fault(Fault f, int layer, int expert) {
+    // Faults for the Device Pack expert's range.
+    void fault(Fault f, int layer, int expert) { fault(f, pack().expert(layer, expert).bytes); }
+    void fault(Fault f, const FileRange& range) {
         std::lock_guard lock(mu_);
         fault_ = f;
-        target_ = pack().expert(layer, expert).bytes;
+        target_ = range;
     }
     void clear_fault() {
         std::lock_guard lock(mu_);

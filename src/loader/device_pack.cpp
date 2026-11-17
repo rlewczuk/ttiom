@@ -13,22 +13,17 @@
 #include <tt-metalium/tensor/tensor_types.hpp>
 #include <utility>
 
+#include "loader/ttiom_gguf.hpp"
 #include "ttiom/loader/error.hpp"
 
 namespace ttiom {
 namespace {
 
+using loader::detail::expert_name;
+using loader::detail::PerTensorArray;
+
 constexpr std::string_view arch = "ttiom-pack";
-constexpr const char* matrix_names[3] = {"w1", "w3", "w2"};  // gate, up, down: § Tensor order and names
-
 constexpr std::uint32_t version_major = 1;
-constexpr std::uint64_t data_offset = 16777216;  // D, docs/formats.md § Byte order and GGUF rules
-
-struct PerTensorArray {
-    std::string_view name;  // after "ttiom-pack."
-    gguf::ValueType type;
-    std::uint64_t per_tensor;
-};
 
 // docs/formats.md § Keys: the arrays of n, 4n, 3n and 2n elements.
 constexpr std::array<PerTensorArray, 8> per_tensor_arrays{{
@@ -41,35 +36,6 @@ constexpr std::array<PerTensorArray, 8> per_tensor_arrays{{
     {"tensor.source_file", gguf::ValueType::UINT16, 1},
     {"tensor.checksum", gguf::ValueType::UINT64, 2},
 }};
-
-std::string_view value_type_name(gguf::ValueType type) {
-    static constexpr std::array<std::string_view, 13> names{
-        "UINT8",
-        "INT8",
-        "UINT16",
-        "INT16",
-        "UINT32",
-        "INT32",
-        "FLOAT32",
-        "BOOL",
-        "STRING",
-        "ARRAY",
-        "UINT64",
-        "INT64",
-        "FLOAT64"};
-    const auto i = static_cast<std::size_t>(type);
-    return i < names.size() ? names[i] : "an unknown type";
-}
-
-std::string describe(const std::optional<gguf::ValueInfo>& info) {
-    if (!info) {
-        return "no such key";
-    }
-    if (!info->array) {
-        return "a " + std::string(value_type_name(info->type)) + " scalar";
-    }
-    return "ARRAY[" + std::string(value_type_name(info->type)) + "] of " + std::to_string(info->count);
-}
 
 std::string_view format_name(TensixFormat format) {
     static constexpr std::array<std::string_view, 4> names{"bf16", "fp32", "bfp8_b", "bfp4_b"};
@@ -90,11 +56,6 @@ std::string shape_text(const T& shape) {
         s += (s.size() > 1 ? ", " : "") + std::to_string(d);
     }
     return s + "}";
-}
-
-std::string expert_name(int layer, int expert, int matrix) {
-    return "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + matrix_names[matrix] +
-           ".weight";
 }
 
 }  // namespace
@@ -120,13 +81,8 @@ std::uint32_t tile_bytes(TensixFormat format) {
     throw std::invalid_argument("tile_bytes: format code " + std::to_string(static_cast<int>(format)));
 }
 
-struct DevicePack::State {
-    gguf::Reader metadata;
-    io::DirectReader file;
-    std::vector<PackTensor> tensors;  // element i describes tensor info i
-    std::vector<PackExpert> experts;  // layer * experts_per_layer + expert
-    int layers = 0;
-    int experts_per_layer = 0;
+struct DevicePack::State : loader::detail::ExpertIndex<PackTensor, PackExpert> {
+    using ExpertIndex::ExpertIndex;
 };
 
 DevicePack::DevicePack(std::unique_ptr<State> state) : state_(std::move(state)) {}
@@ -140,33 +96,14 @@ DevicePack DevicePack::open(const std::filesystem::path& path) {
     const auto key = [](std::string_view name) { return std::string(arch) + "." + std::string(name); };
 
     // 1. Architecture, major version, alignment, data offset.
-    if (const auto a = metadata.get<std::string>("general.architecture"); a != arch) {
-        fail("general.architecture: " + a + ", expected " + std::string(arch));
-    }
-    if (const auto major = metadata.get<std::uint32_t>(key("version_major")); major != version_major) {
-        fail(
-            key("version_major") + ": " + std::to_string(major) + ", this reader knows " +
-            std::to_string(version_major));
-    }
-    if (const auto alignment = metadata.get<std::uint32_t>("general.alignment"); alignment != 4096) {
-        fail("general.alignment: " + std::to_string(alignment) + ", expected 4096");
-    }
-    if (metadata.data_offset() != data_offset) {
-        fail("data section at " + std::to_string(metadata.data_offset()) + ", expected " + std::to_string(data_offset));
-    }
+    loader::detail::check_architecture(metadata, arch);
+    loader::detail::check_major(metadata, arch, version_major);
+    loader::detail::check_alignment_and_offset(metadata, loader::detail::pack_data_offset);
 
     // 2. The per-tensor arrays: element i of each describes tensor info i.
     const auto infos = metadata.tensors();
     const std::size_t n = infos.size();
-    for (const auto& [name, type, per_tensor] : per_tensor_arrays) {
-        const auto k = key(name);
-        const auto info = metadata.value_info(k);
-        if (!info || !info->array || info->type != type || info->count != per_tensor * n) {
-            fail(
-                k + ": expected ARRAY[" + std::string(value_type_name(type)) + "] of " +
-                std::to_string(per_tensor * n) + " elements, found " + describe(info));
-        }
-    }
+    loader::detail::check_arrays(metadata, arch, per_tensor_arrays);
     const auto formats = metadata.get_array<std::uint8_t>(key("tensor.format"));
     const auto orientations = metadata.get_array<std::uint8_t>(key("tensor.orientation"));
     const auto tiles = metadata.get_array<std::uint8_t>(key("tensor.tile"));
@@ -244,11 +181,9 @@ DevicePack DevicePack::open(const std::filesystem::path& path) {
                     key("tensor.padded_shape") + " " + shape_text(padded) + " give " + std::to_string(expected_size) +
                     " with ne0 " + std::to_string(expected_ne0));
         }
-        if (source_files[i] >= source_file_count) {
-            tensor_fail(
-                "tensor.source_file",
-                std::to_string(source_files[i]) + ", but " + key("source.files") + " has " +
-                    std::to_string(source_file_count) + " entries");
+        if (const auto problem = loader::detail::source_file_problem(source_files[i], source_file_count, arch);
+            !problem.empty()) {
+            tensor_fail("tensor.source_file", problem);
         }
         tensors.push_back(PackTensor{
             .name = info.name,
@@ -277,97 +212,61 @@ DevicePack DevicePack::open(const std::filesystem::path& path) {
             key("expert.layers") + " " + std::to_string(layers) + " or " + key("expert.count") + " " +
             std::to_string(count) + " is past the int range");
     }
-    std::vector<PackExpert> experts;
-    experts.reserve(static_cast<std::size_t>(layers) * count);
-    for (std::uint32_t l = 0; l < layers; ++l) {
-        for (std::uint32_t e = 0; e < count; ++e) {
-            const std::size_t first = 3 * (static_cast<std::size_t>(l) * count + e);
-            for (int m = 0; m < 3; ++m) {
-                const auto& t = tensors[first + m];
-                if (const auto expected = expert_name(static_cast<int>(l), static_cast<int>(e), m);
-                    t.name != expected) {
-                    fail("tensor " + std::to_string(first + m) + " is " + t.name + ", expected " + expected);
-                }
-                const auto& ref = tensors[3 * static_cast<std::size_t>(l) * count + m];  // expert 0's
-                const auto differs = [&](std::string_view k, const std::string& got, const std::string& want) {
-                    std::string reason = key(k);
-                    reason.append(": tensor ").append(t.name).append(": ").append(got).append(", but ");
-                    reason.append(ref.name).append(" has ").append(want).append(" (one per layer and matrix)");
-                    fail(reason);
-                };
-                if (t.format != ref.format) {
-                    differs("tensor.format", std::string(format_name(t.format)), std::string(format_name(ref.format)));
-                }
-                if (t.layout.orientation != ref.layout.orientation) {
-                    differs(
-                        "tensor.orientation",
-                        std::to_string(static_cast<int>(t.layout.orientation)),
-                        std::to_string(static_cast<int>(ref.layout.orientation)));
-                }
-                if (t.layout != ref.layout) {
-                    differs("tensor.tile", tile_text(t.layout), tile_text(ref.layout));
-                }
-                if (t.shape != ref.shape) {
-                    differs("tensor.shape", shape_text(t.shape), shape_text(ref.shape));
-                }
+    auto experts = State::assemble(
+        path,
+        tensors,
+        static_cast<int>(layers),
+        static_cast<int>(count),
+        [&](const PackTensor& t, const PackTensor& ref) {
+            const auto differs = [&](std::string_view k, const std::string& got, const std::string& want) {
+                std::string reason = key(k);
+                reason.append(": tensor ").append(t.name).append(": ").append(got).append(", but ");
+                reason.append(ref.name).append(" has ").append(want).append(" (one per layer and matrix)");
+                fail(reason);
+            };
+            if (t.format != ref.format) {
+                differs("tensor.format", std::string(format_name(t.format)), std::string(format_name(ref.format)));
             }
-            const auto& gate = tensors[first];
-            const auto& down = tensors[first + 2];
-            experts.push_back(PackExpert{
-                .bytes = FileRange{0, gate.bytes.offset, down.bytes.offset + down.bytes.size - gate.bytes.offset},
-                .matrices = {gate, tensors[first + 1], down},
-            });
-        }
-    }
+            if (t.layout.orientation != ref.layout.orientation) {
+                differs(
+                    "tensor.orientation",
+                    std::to_string(static_cast<int>(t.layout.orientation)),
+                    std::to_string(static_cast<int>(ref.layout.orientation)));
+            }
+            if (t.layout != ref.layout) {
+                differs("tensor.tile", tile_text(t.layout), tile_text(ref.layout));
+            }
+            if (t.shape != ref.shape) {
+                differs("tensor.shape", shape_text(t.shape), shape_text(ref.shape));
+            }
+        });
 
-    io::DirectReader file(path);
-    return DevicePack(std::make_unique<State>(State{
-        .metadata = std::move(metadata),
-        .file = std::move(file),
-        .tensors = std::move(tensors),
-        .experts = std::move(experts),
-        .layers = static_cast<int>(layers),
-        .experts_per_layer = static_cast<int>(count),
-    }));
+    return DevicePack(std::make_unique<State>(
+        "DevicePack",
+        "the Pack",
+        std::move(metadata),
+        std::move(tensors),
+        static_cast<int>(layers),
+        static_cast<int>(count),
+        std::move(experts)));
 }
 
 const gguf::Reader& DevicePack::metadata() const { return state_->metadata; }
 int DevicePack::layers() const { return state_->layers; }
-int DevicePack::experts() const { return state_->experts_per_layer; }
+int DevicePack::experts() const { return state_->count; }
 std::span<const PackTensor> DevicePack::tensors() const { return state_->tensors; }
-
-const PackTensor* DevicePack::find(std::string_view name) const {
-    const auto* info = state_->metadata.find(name);
-    return info ? &state_->tensors[static_cast<std::size_t>(info - state_->metadata.tensors().data())] : nullptr;
-}
-
-const PackExpert& DevicePack::expert(int layer, int expert) const {
-    if (layer < 0 || layer >= state_->layers || expert < 0 || expert >= state_->experts_per_layer) {
-        throw std::out_of_range(
-            "DevicePack::expert: (" + std::to_string(layer) + ", " + std::to_string(expert) + ") outside " +
-            std::to_string(state_->layers) + " layers of " + std::to_string(state_->experts_per_layer) + " experts");
-    }
-    return state_->experts[static_cast<std::size_t>(layer) * state_->experts_per_layer + expert];
-}
-
-const io::DirectReader& DevicePack::reader(std::uint32_t file) const {
-    if (file != 0) {
-        throw std::out_of_range("DevicePack::reader: file " + std::to_string(file) + ", the Pack has file 0 only");
-    }
-    return state_->file;
-}
+const PackTensor* DevicePack::find(std::string_view name) const { return state_->find(name); }
+const PackExpert& DevicePack::expert(int layer, int expert) const { return state_->expert(layer, expert); }
+const io::DirectReader& DevicePack::reader(std::uint32_t file) const { return state_->reader(file); }
 
 std::span<const std::byte> DevicePack::read(const FileRange& range, io::AlignedBuffer& buf) const {
-    return reader(range.file).read_into(range.offset, range.size, buf);
+    return state_->read(range, buf);
 }
 
-bool DevicePack::verify(const PackTensor& tensor) const {
-    io::AlignedBuffer buf;
-    return checksum(reader(tensor.bytes.file), tensor.bytes.offset, tensor.bytes.size, buf) == tensor.checksum;
-}
+bool DevicePack::verify(const PackTensor& tensor) const { return state_->verify(tensor); }
 
 bool DevicePack::verify(const PackTensor& tensor, std::span<const std::byte> bytes) const {
-    return bytes.size() == tensor.bytes.size && checksum(bytes) == tensor.checksum;
+    return state_->verify(tensor, bytes);
 }
 
 }  // namespace ttiom

@@ -10,6 +10,10 @@ target_sources(libttiom
         device_pack.cpp
         ista.cpp
         model_dir.cpp
+        coded_pack.cpp
+        ttiom_gguf.cpp
+        ttiom_gguf.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/loader/coded_pack.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/engram_file.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/error.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/gguf.hpp

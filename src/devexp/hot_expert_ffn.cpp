@@ -587,6 +587,11 @@ int HotExpertFfn::write_picks(int layer, int R, std::span<const HotPick> picks) 
 }
 
 void HotExpertFfn::enqueue(int layer, const SlotTensors& slots, const ttnn::Tensor& x_fp8, ttnn::Tensor& out) {
+    if (slots.form != ExpertForm::native) {
+        throw std::invalid_argument(
+            "HotExpertFfn: layer " + std::to_string(layer) +
+            ": slot tensors in Coded Form; HotExpertFfn reads Native Form");
+    }
     const std::uint32_t R = x_fp8.logical_shape().rank() == 4 ? x_fp8.logical_shape()[2] : 0;
     check_tensor(x_fp8, DataType::BFLOAT16, ttnn::Shape({1, 1, R, kDim}), "x_fp8");
     check_tensor(out, DataType::FLOAT32, ttnn::Shape({1, 1, R, kDim}), "out");

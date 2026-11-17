@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The host decode and writer of Coded Form pages (docs/formats.md § Coded Pack, Page layout): the reference values
-// of mxfp4_matmul's tests. Pure host code: no tt-metal packer, no cluster.
+// The host decode, packer and random writer of Coded Form pages (docs/formats.md § Coded Pack, Page layout): the
+// reference values of mxfp4_matmul's tests and the synthetic Coded Form slots of CodedHotExpertFfn's. Pure host
+// code: no tt-metal packer, no cluster.
 
 #pragma once
 
@@ -21,5 +22,15 @@ Matrix decode_coded(std::span<const std::byte> pages, int rows, int cols);
 // Deterministic random Coded Form pages of W [rows, cols]: stored codes uniform over the 15 nibbles other than 8,
 // scale bytes s uniform in 117-127 (exponent bytes e = s + 1), one per scale block. Throws as decode_coded.
 std::vector<std::byte> make_coded_pages(int rows, int cols, std::uint64_t seed);
+
+// Rounds row-major W [rows, cols] in place to FP4 values as the Coded Pack holds them: as round_fp4_per16, but one
+// scale per 32 consecutive columns (one scale block along K in nk).
+void round_fp4_per32(std::span<float> w);
+
+// The Coded Form pages of W [rows, cols] (fp32, row-major), whose every scale block of 32 along K holds E2M1 values
+// times one power of two: per block the scale s = 2^ceil(log2(amax / 6)) (round_fp4_per32's), stored as the E8M0
+// byte log2(s) + 127; -0 as +0; an all-zero block gets the scale byte 127. Throws std::invalid_argument for a shape
+// as decode_coded, a value off its block's grid, or a scale byte outside 3-252 (docs/formats.md § Range).
+std::vector<std::byte> pack_coded(std::span<const float> w, int rows, int cols);
 
 }  // namespace ttiom::test::devexp

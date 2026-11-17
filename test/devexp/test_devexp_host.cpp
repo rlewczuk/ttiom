@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -19,6 +20,7 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "act_quant.hpp"
+#include "coded.hpp"
 #include "devexp/tables.hpp"
 #include "emulation.hpp"
 #include "ref_dump.hpp"
@@ -353,6 +355,55 @@ TEST_SUITE("host") {
         CHECK(w[18] == -0.5F);
         CHECK(w[19] == 0.0F);
         CHECK(std::signbit(w[19]) == false);
+    }
+
+    TEST_CASE("pack_coded round trip: decode_coded gives the packed FP4 values bitwise, -0 as +0") {
+        for (const auto [rows, cols] : {std::pair{kInter, kDim}, std::pair{kDim, kInter}}) {
+            CAPTURE(rows);
+            std::mt19937 rng(static_cast<unsigned>(rows));
+            std::normal_distribution<float> normal(0.0F, 0.02F);
+            std::vector<float> w(static_cast<std::size_t>(rows) * cols);
+            for (float& v : w) {
+                v = normal(rng);
+            }
+            round_fp4_per32(w);
+            w[1] = -0.0F;
+            std::fill_n(w.begin() + 64, 32, 0.0F);  // an all-zero block
+            const Matrix got = decode_coded(pack_coded(w, rows, cols), rows, cols);
+            std::size_t differ = 0;
+            for (std::size_t i = 0; i < w.size(); ++i) {
+                const float want = w[i] == 0.0F ? 0.0F : w[i];
+                differ += std::bit_cast<std::uint32_t>((*got.data)[i]) != std::bit_cast<std::uint32_t>(want);
+            }
+            CHECK(differ == 0);
+        }
+    }
+
+    TEST_CASE("pack_coded is the inverse of decode_coded on make_coded_pages' pages") {
+        // An independent writer. Its blocks whose largest magnitude is below 4 (stored codes without 4 or 6) would
+        // repack at another scale; at this shape and seed every block has one (probability ~(11/15)^32 per block).
+        constexpr int kRows = 64, kCols = 128;
+        const std::vector<std::byte> pages = make_coded_pages(kRows, kCols, 3);
+        CHECK(pack_coded(*decode_coded(pages, kRows, kCols).data, kRows, kCols) == pages);
+    }
+
+    TEST_CASE("pack_coded refuses off-grid values and scales outside 3-252") {
+        std::vector<float> w(64 * 32, 0.0F);
+        w[0] = 6.0F;
+        w[1] = 0.75F;  // the block's scale is 1: 0.75 is not E2M1
+        CHECK_THROWS_AS(pack_coded(w, 32, 64), std::invalid_argument);
+        w[1] = 0.5F;
+        CHECK_NOTHROW(pack_coded(w, 32, 64));
+        w[0] = 0x1p-124F * 6.0F;  // scale 2^-124: byte 3
+        w[1] = 0.0F;
+        CHECK_NOTHROW(pack_coded(w, 32, 64));
+        w[0] = 0x1p-125F * 6.0F;  // byte 2
+        CHECK_THROWS_AS(pack_coded(w, 32, 64), std::invalid_argument);
+        w[0] = 0x1p125F * 6.0F;  // byte 252, the largest a finite fp32 block reaches
+        CHECK_NOTHROW(pack_coded(w, 32, 64));
+        w[0] = std::numeric_limits<float>::infinity();
+        CHECK_THROWS_AS(pack_coded(w, 32, 64), std::invalid_argument);
+        CHECK_THROWS_AS(pack_coded(w, 32, 32), std::invalid_argument);
     }
 
     TEST_CASE("prefill passes: groups, padding and ranks") {

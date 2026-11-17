@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // HotExpertFfn on the real Device Pack ($TTIOM_MODEL_DIR) against the golden sets s1 and s2 (002-ENGINE/DEVEXP
-// acceptance 5, 6). Per layer, the experts the tested rows pick are placed into 33 slots through ExpertCache, group
-// by group (a fresh cache per group, load i in slot i); per group, the placed picks run on the device and in the
-// emulation, against the golden routed.each. Each case exits 77 while the Model Directory has no manifest.json.
+// acceptance 5, 6), and CodedHotExpertFfn the same way on the Coded Pack (004-IQUANTS/CODED-FFN). Per layer, the
+// experts the tested rows pick are placed into 33 slots through ExpertCache, group by group (a fresh cache per group,
+// load i in slot i); per group, the placed picks run on the device and in the emulation on the host decode of the
+// same pages, against the golden routed.each. Each case exits 77 while the Model Directory has no manifest.json, a
+// Coded case also without coded-pack.gguf.
 
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -19,17 +23,26 @@
 #include <set>
 #include <span>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
+#include <tt-metalium/bfloat16.hpp>
+#include <ttnn/tensor/tensor_ops.hpp>
+
 #include "act_quant.hpp"
+#include "coded.hpp"
 #include "device_fixture.hpp"
 #include "devexp_test.hpp"
 #include "emulation.hpp"
 #include "golden.hpp"
 #include "test_paths.hpp"
 #include "ttiom/cache/expert_cache.hpp"
+#include "ttiom/devexp/coded_hot_expert_ffn.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
+#include "ttiom/loader/coded_pack.hpp"
 #include "ttiom/loader/device_pack.hpp"
+#include "ttiom/ops/mxfp4_matmul.hpp"
 
 using namespace ttiom;
 using namespace ttiom::test::devexp;
@@ -61,10 +74,23 @@ const DevicePack& model_pack() {
     return pack;
 }
 
-HotExpertFfn& ffn() {
-    static std::unique_ptr<HotExpertFfn> f;
+const CodedPack& coded_pack() {
+    static const CodedPack pack = [] {
+        const auto path = model_path() / "coded-pack.gguf";
+        if (!std::filesystem::exists(path)) {
+            std::cerr << "skipped: no " << path.string() << "; run ttiom-convert coded-pack\n";
+            std::exit(77);
+        }
+        return CodedPack::open(path, model_pack());
+    }();
+    return pack;
+}
+
+template <class Ffn>
+Ffn& ffn() {
+    static std::unique_ptr<Ffn> f;
     if (!f) {
-        f = std::make_unique<HotExpertFfn>(device(), kChunkRows);
+        f = std::make_unique<Ffn>(device(), kChunkRows);
         f->allocate_scan(std::vector<std::uint16_t>(kLayers, kSlots));
         test::dense::before_device_close([] { f.reset(); });
     }
@@ -119,7 +145,7 @@ std::vector<Call> calls(int layer, bool window_and_chunk) {
     return out;
 }
 
-Expert unpack_expert(int layer, int expert) {
+Expert unpack_native(int layer, int expert) {
     const PackExpert& e = model_pack().expert(layer, expert);
     Expert out;
     for (int m = 0; m < 3; ++m) {
@@ -131,6 +157,66 @@ Expert unpack_expert(int layer, int expert) {
     }
     return out;
 }
+
+Expert decode_coded_expert(int layer, int expert) {
+    const CodedExpert& e = coded_pack().expert(layer, expert);
+    Expert out;
+    for (int m = 0; m < 3; ++m) {
+        const CodedMatrix& t = e.matrices[m];
+        io::AlignedBuffer buf;
+        const Matrix w = decode_coded(coded_pack().read(t.bytes, buf), static_cast<int>(t.n), static_cast<int>(t.k));
+        (m == 0 ? out.gate : m == 1 ? out.up : out.down) = w;
+    }
+    return out;
+}
+
+// The two implementations: the FFN, the cache of their pack, the host decode of an expert's pages and the per-pick
+// bound (Native Form: 0.05 in bfp8_b-only layers, 0.5 where a bfp4_b matrix rounds the weights again; Coded Form is
+// the checkpoint's FP4 values exactly, 0.05 everywhere).
+struct NativeForm {
+    static HotExpertFfn& ffn() { return ::ffn<HotExpertFfn>(); }
+    static std::unique_ptr<ExpertCache> cache(const placement::Placement& placement) {
+        return std::make_unique<ExpertCache>(device(), model_pack(), placement, ExpertCacheConfig{});
+    }
+    static std::map<int, Expert> experts(int layer, const std::vector<int>& group) {
+        std::map<int, Expert> out;
+        for (const int e : group) {
+            out.emplace(e, unpack_native(layer, e));
+        }
+        return out;
+    }
+    static double pick_bound(bool bfp8_only) { return bfp8_only ? 0.05 : 0.5; }
+};
+
+struct CodedForm {
+    static CodedHotExpertFfn& ffn() { return ::ffn<CodedHotExpertFfn>(); }
+    static std::unique_ptr<ExpertCache> cache(const placement::Placement& placement) {
+        return std::make_unique<ExpertCache>(device(), coded_pack(), placement, ExpertCacheConfig{});
+    }
+    // On up to 16 threads: one-threaded, decode_coded held these cases at one core (coded full a 199 s, against
+    // full a's 57 s).
+    static std::map<int, Expert> experts(int layer, const std::vector<int>& group) {
+        std::vector<Expert> decoded(group.size());
+        std::atomic<std::size_t> next{0};
+        std::vector<std::thread> threads;
+        for (std::size_t t = 0; t < std::min<std::size_t>(16, group.size()); ++t) {
+            threads.emplace_back([&] {
+                for (std::size_t i = next++; i < group.size(); i = next++) {
+                    decoded[i] = decode_coded_expert(layer, group[i]);
+                }
+            });
+        }
+        for (std::thread& t : threads) {
+            t.join();
+        }
+        std::map<int, Expert> out;
+        for (std::size_t i = 0; i < group.size(); ++i) {
+            out.emplace(group[i], std::move(decoded[i]));
+        }
+        return out;
+    }
+    static double pick_bound(bool /*bfp8_only*/) { return 0.05; }
+};
 
 struct Stats {
     double sum = 0, max = 0;
@@ -148,18 +234,19 @@ struct Stats {
 };
 
 struct Totals {
-    Stats emulation_pick[2], device_row[2];  // [0] bfp8_b-only layers, [1] layers with a bfp4_b matrix
+    Stats emulation_pick[2], device_row[2];  // [0] bfp8_b-only layers, [1] layers with a bfp4_b matrix (Device Pack)
     std::size_t rows = 0, over_margin = 0;   // rows with placed picks; of them, device > emulation + 0.02
 };
 
 // Every call of one layer, group by group.
+template <class F>
 void check_layer(int layer, const std::vector<Call>& layer_calls, Totals& totals) {
     CAPTURE(layer);
     const PackExpert& first = model_pack().expert(layer, 0);
     const bool bfp8_only = std::all_of(first.matrices.begin(), first.matrices.end(), [](const PackTensor& t) {
         return t.format == TensixFormat::bfp8_b;
     });
-    const double pick_bound = bfp8_only ? 0.05 : 0.5;
+    const double pick_bound = F::pick_bound(bfp8_only);
     const int cls = bfp8_only ? 0 : 1;
     std::set<int> picked;
     for (const Call& c : layer_calls) {
@@ -181,12 +268,10 @@ void check_layer(int layer, const std::vector<Call>& layer_calls, Totals& totals
                  static_cast<placement::Expert>(group[i]),
                  -1});
         }
-        ExpertCache cache(device(), model_pack(), placement, ExpertCacheConfig{});
+        const std::unique_ptr<ExpertCache> owned = F::cache(placement);
+        ExpertCache& cache = *owned;
         cache.start_initial_load();
-        std::map<int, Expert> emu;  // unpacked meanwhile
-        for (const int e : group) {
-            emu.emplace(e, unpack_expert(layer, e));
-        }
+        const std::map<int, Expert> emu = F::experts(layer, group);  // meanwhile
         cache.wait_initial_load();
         for (const Call& c : layer_calls) {
             CAPTURE(c.what);
@@ -211,7 +296,7 @@ void check_layer(int layer, const std::vector<Call>& layer_calls, Totals& totals
                 continue;
             }
             ttnn::Tensor out = device_out(c.R);
-            ffn().run(layer, cache.slots(layer), device_x(c.x, c.R), picks, out);
+            F::ffn().run(layer, cache.slots(layer), device_x(c.x, c.R), picks, out);
             const std::vector<float> got = to_host(out);
             const std::vector<float> outputs = pick_outputs(c.x, emu_picks);
             const std::vector<float> sums = row_sums(c.rows, emu_picks, outputs);
@@ -288,6 +373,7 @@ void report(const Totals& t) {
     CHECK(t.over_margin * 1000 <= t.rows);
 }
 
+template <class F>
 void check_layers(int first, int last, bool window_and_chunk, std::initializer_list<int> only = {}) {
     (void)model_path();
     Totals totals;
@@ -296,21 +382,174 @@ void check_layers(int first, int last, bool window_and_chunk, std::initializer_l
             continue;
         }
         const auto start = std::chrono::steady_clock::now();
-        check_layer(layer, calls(layer, window_and_chunk), totals);
+        check_layer<F>(layer, calls(layer, window_and_chunk), totals);
         std::cerr << "layer " << layer << ": "
                   << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s\n";
     }
     report(totals);
 }
 
+// The device decode of a Coded Form slot tensor's matrix, read out through mxfp4_matmul scan with unit rows of x
+// (x[m][k0 + m] = 1) and fp32 out, so that out[s][m][n] = W_s[n, k0 + m]: per slot W [N, K], -0 as +0. Gate and up
+// share x; down's per-slot x holds the same rows in each slot's block.
+std::vector<std::vector<float>> device_decode(const ttnn::Tensor& w, int slots, int n, int k, bool per_slot_x) {
+    namespace mt = tt::tt_metal;
+    const auto S = static_cast<std::uint32_t>(slots);
+    const auto N = static_cast<std::uint32_t>(n);
+    const auto K = static_cast<std::uint32_t>(k);
+    const ttnn::Tensor mask = ttnn::Tensor::from_vector(
+        std::vector<bfloat16>(S, bfloat16(1.0F)),
+        mt::TensorSpec(
+            ttnn::Shape({1, 1, 1, S}),
+            mt::TensorLayout(ttnn::DataType::BFLOAT16, mt::PageConfig(ttnn::Layout::ROW_MAJOR), mt::MemoryConfig{})),
+        &device());
+    const ttnn::Tensor out = ttnn::create_device_tensor(
+        mt::TensorSpec(
+            ttnn::Shape({1, S, 32, N}),
+            mt::TensorLayout(ttnn::DataType::FLOAT32, mt::PageConfig(ttnn::Layout::TILE), mt::MemoryConfig{})),
+        &device());
+    const std::uint32_t blocks = per_slot_x ? S : 1;
+    std::vector<std::vector<float>> got(slots, std::vector<float>(static_cast<std::size_t>(n) * k));
+    for (std::uint32_t k0 = 0; k0 < K; k0 += 32) {
+        std::vector<bfloat16> xv(std::size_t{blocks} * 32 * K, bfloat16(0.0F));
+        for (std::uint32_t b = 0; b < blocks; ++b) {
+            for (std::uint32_t m = 0; m < 32; ++m) {
+                xv[(std::size_t{b} * 32 + m) * K + k0 + m] = bfloat16(1.0F);
+            }
+        }
+        const ttnn::Tensor x = ttnn::Tensor::from_vector(
+            xv,
+            mt::TensorSpec(
+                ttnn::Shape({1, blocks, 32, K}),
+                mt::TensorLayout(ttnn::DataType::BFLOAT16, mt::PageConfig(ttnn::Layout::TILE), mt::MemoryConfig{})),
+            &device());
+        ops::mxfp4_matmul(ops::Mxfp4Mode::scan, x, w, mask, out);
+        const std::vector<float> o = out.to_vector<float>();
+        for (int s = 0; s < slots; ++s) {
+            for (std::uint32_t m = 0; m < 32; ++m) {
+                for (std::uint32_t c = 0; c < N; ++c) {
+                    const float v = o[((std::size_t(s) * 32 + m) * N) + c];
+                    got[s][std::size_t{c} * K + k0 + m] = v == 0.0F ? 0.0F : v;
+                }
+            }
+        }
+    }
+    return got;
+}
+
+// The values that differ in bits between got and want's matrix (-0 as +0 on both sides).
+std::size_t bit_differences(const std::vector<float>& got, const Matrix& want) {
+    std::size_t differ = 0;
+    for (int r = 0; r < want.rows; ++r) {
+        const float* row = want.row(r);
+        for (int c = 0; c < want.cols; ++c) {
+            const float w = row[c] == 0.0F ? 0.0F : row[c];
+            differ += std::bit_cast<std::uint32_t>(got[static_cast<std::size_t>(r) * want.cols + c]) !=
+                      std::bit_cast<std::uint32_t>(w);
+        }
+    }
+    return differ;
+}
+
 }  // namespace
 
 TEST_SUITE("model") {
     TEST_CASE("model: nine layers of s1 and s2, decode, a score window and s2's prompt as one chunk") {
-        check_layers(0, 39, true, {0, 1, 2, 3, 14, 20, 21, 24, 39});
+        check_layers<NativeForm>(0, 39, true, {0, 1, 2, 3, 14, 20, 21, 24, 39});
     }
 
-    TEST_CASE("full a: layers 0-19, the decode rows of s1 and s2") { check_layers(0, 19, false); }
+    TEST_CASE("full a: layers 0-19, the decode rows of s1 and s2") { check_layers<NativeForm>(0, 19, false); }
 
-    TEST_CASE("full b: layers 20-39, the decode rows of s1 and s2") { check_layers(20, 39, false); }
+    TEST_CASE("full b: layers 20-39, the decode rows of s1 and s2") { check_layers<NativeForm>(20, 39, false); }
+
+    TEST_CASE("coded model: nine layers of s1 and s2, decode, a score window and s2's prompt as one chunk") {
+        (void)coded_pack();
+        check_layers<CodedForm>(0, 39, true, {0, 1, 2, 3, 14, 20, 21, 24, 39});
+    }
+
+    TEST_CASE("coded full a: layers 0-19, the decode rows of s1 and s2") {
+        (void)coded_pack();
+        check_layers<CodedForm>(0, 19, false);
+    }
+
+    TEST_CASE("coded full b: layers 20-39, the decode rows of s1 and s2") {
+        (void)coded_pack();
+        check_layers<CodedForm>(20, 39, false);
+    }
+
+    TEST_CASE("coded lossless: whole matrices of two experts in a bfp4_b and a bfp8_b layer") {
+        (void)coded_pack();
+        // The layers by their Device Pack formats: the first with a bfp4_b matrix, the first bfp8_b-only one.
+        int bfp4_layer = -1, bfp8_layer = -1;
+        for (int l = 0; l < kLayers; ++l) {
+            const auto& m = model_pack().expert(l, 0).matrices;
+            const bool any4 =
+                std::any_of(m.begin(), m.end(), [](const PackTensor& t) { return t.format == TensixFormat::bfp4_b; });
+            const bool all8 =
+                std::all_of(m.begin(), m.end(), [](const PackTensor& t) { return t.format == TensixFormat::bfp8_b; });
+            if (any4 && bfp4_layer < 0) {
+                bfp4_layer = l;
+            }
+            if (all8 && bfp8_layer < 0) {
+                bfp8_layer = l;
+            }
+        }
+        REQUIRE(bfp4_layer >= 0);
+        REQUIRE(bfp8_layer >= 0);
+        constexpr int kExperts = 2;  // experts 0 and 1, in slots 0 and 1
+        placement::Placement placement;
+        placement.slots.assign(kLayers, 0);
+        placement.spare.assign(kLayers, 0);
+        for (const int l : {bfp4_layer, bfp8_layer}) {
+            placement.slots[l] = kExperts;
+            for (int e = 0; e < kExperts; ++e) {
+                placement.loads.push_back(
+                    {static_cast<std::uint32_t>(placement.loads.size() + 1),
+                     static_cast<std::uint16_t>(l),
+                     static_cast<placement::Expert>(e),
+                     -1});
+            }
+        }
+        ExpertCache cache(device(), coded_pack(), placement, ExpertCacheConfig{});
+        cache.start_initial_load();
+        cache.wait_initial_load();
+        for (const int l : {bfp4_layer, bfp8_layer}) {
+            CAPTURE(l);
+            const SlotTensors& slots = cache.slots(l);
+            REQUIRE(slots.form == ExpertForm::coded);
+            REQUIRE(slots.count == kExperts);
+            for (int e = 0; e < kExperts; ++e) {
+                REQUIRE(cache.slot(l, e) == e);
+            }
+            for (int m = 0; m < 3; ++m) {
+                CAPTURE(m);
+                const int n = m == 2 ? kDim : kInter;
+                const int k = m == 2 ? kInter : kDim;
+                const auto start = std::chrono::steady_clock::now();
+                const auto got = device_decode(
+                    m == 0   ? slots.gate
+                    : m == 1 ? slots.up
+                             : slots.down,
+                    kExperts,
+                    n,
+                    k,
+                    m == 2);
+                std::cerr << "layer " << l << " matrix " << m << ": "
+                          << std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() << " s\n";
+                for (int e = 0; e < kExperts; ++e) {
+                    CAPTURE(e);
+                    const CodedMatrix& t = coded_pack().expert(l, e).matrices[m];
+                    io::AlignedBuffer buf;
+                    CHECK(bit_differences(got[e], decode_coded(coded_pack().read(t.bytes, buf), n, k)) == 0);
+                    const PackTensor& native = model_pack().expert(l, e).matrices[m];
+                    if (native.format == TensixFormat::bfp8_b) {
+                        io::AlignedBuffer nbuf;
+                        CHECK(
+                            bit_differences(
+                                got[e], unpack(model_pack().read(native.bytes, nbuf), native.format, n, k)) == 0);
+                    }
+                }
+            }
+        }
+    }
 }

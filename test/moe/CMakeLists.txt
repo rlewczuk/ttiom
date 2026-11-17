@@ -28,6 +28,10 @@ ttiom_add_test(NAME moe_step_host COMMAND test_moe_step_host LABEL host)
 
 # The device case of MoeStep with real stages at two layers: a forced mixed placement, no allocation inside a step,
 # and no buffer in a capture's transients; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
+# 17-18 s quiet (load 3-9, io full avg60 3-5, 2026-11-17), 80 s with 6 direct readers on /v/data1 (io full avg60
+# 48-66): its three 2-layer opens (3.2-3.5 s -> 12-13 s) and the Open case's initial load (1.3 s -> 37 s) read the
+# model files with O_DIRECT; killed at 180 s once at io full avg60 ~78, load 33 (opens 41 s and 53 s). TIMEOUT 450
+# holds it under load.
 add_executable(test_moe_device
         test_moe_device.cpp
 )
@@ -42,7 +46,7 @@ target_link_libraries(test_moe_device
         ttiom_moe_testkit
 )
 
-ttiom_add_test(NAME moe_device COMMAND test_moe_device LABEL device NEEDS TTIOM_MODEL_DIR)
+ttiom_add_test(NAME moe_device COMMAND test_moe_device LABEL device TIMEOUT 450 NEEDS TTIOM_MODEL_DIR)
 # tt-metal's trace allocation tracker: an offender of the transients check then prints its allocation context.
 set_property(TEST moe_device APPEND PROPERTY ENVIRONMENT_MODIFICATION TT_METAL_TRACE_ALLOC_TRACKING=set:1)
 

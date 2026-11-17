@@ -12,20 +12,21 @@ One component per Sub-issue. "Calls" lists the components whose code it calls; e
 
 | Component (Sub-issue) | Namespace | Main classes and functions | Directories | Config keys | Owns | Calls |
 |---|---|---|---|---|---|---|
-| LOADER (`002-ENGINE/LOADER`) | `ttiom`, `ttiom::gguf`, `ttiom::io` | `ttiom::gguf::Reader`, `ttiom::ModelDir`, `DevicePack`, `IstaGguf`, `EngramFile`, `ttiom::io::DirectReader`, `io::AlignedBuffer`, `TensixFormat`, `PackTensor`, `PackExpert` | `include/ttiom/loader/`, `src/loader/` | `model_dir`, `memory.lock_host_variants` (ENGINE's keys, read here) | the Model Directory's files, the mapped and locked Host Variants, direct-I/O reads | — |
+| LOADER (`002-ENGINE/LOADER`) | `ttiom`, `ttiom::gguf`, `ttiom::io` | `ttiom::gguf::Reader`, `ttiom::ModelDir`, `DevicePack`, `CodedPack`, `IstaGguf`, `EngramFile`, `ttiom::io::DirectReader`, `io::AlignedBuffer`, `TensixFormat`, `PackTensor`, `PackExpert` | `include/ttiom/loader/`, `src/loader/` | `model_dir`, `memory.lock_host_variants` (ENGINE's keys, read here) | the Model Directory's files, the mapped and locked Host Variants, direct-I/O reads | — |
 | TOKENIZER (`002-ENGINE/TOKENIZER`) | `ttiom` | `ttiom::Tokenizer`, `Tokenizer::Decoder` | `include/ttiom/tokenizer.hpp`, `src/tokenizer/` | — | vocabulary, merges, special tokens | LOADER |
 | HOSTEXP (`002-ENGINE/HOSTEXP`) | `ttiom::host` | `ttiom::host::ThreadPool`, `ttiom::host::ColdExpertFfn`, `ColdPick`, `parse_cpu_list` | `include/ttiom/host/`, `src/host/`, `src/host/ggml/` | `host.*` | the Cold Expert pool and its CPUs; the Host Variant kernels | LOADER |
 | DENSE (`002-ENGINE/DENSE`) | `ttiom::dense` | `ttiom::dense::LayerStack` with `MoeHook` and `EngramHook`, `Hook`, `Context`, `Step`, `MoeInput`, `MoeDeviceInput`, `Sampling`, `Config`, `DeviceConfig`, `open_device`, `move_other_threads` | `include/ttiom/dense/`, `src/dense/` | `context_length`, `prefill.chunk_tokens`, `device.*` (ENGINE's keys, read here) | device open (§ 1.3), the dense weights, the KV cache, the step's device work and its traces, the MoE hook and Engram hook interfaces, sampling | LOADER, ROUNDING; MOE and ENGRAM through the hooks |
 | ROUNDING (`002-ENGINE/ROUNDING`) | `ttiom::ops` | `ttiom::ops::round_fp8_e4m3`, `ttiom::ops::round_fp4_e2m1`, `Fp4Scale` | `include/ttiom/ops/`, `src/ops/rounding/` | — | the rounding device ops and their kernels | — |
 | POLICY (`002-ENGINE/POLICY`) | `ttiom::placement` | `ttiom::placement::Policy`, `StrataPolicy`, `StaticPolicy`, `UsageProfile`, `TraceRecorder`, `TraceReader`, `Config`, `make_policy` | `include/ttiom/placement/`, `src/placement/` | `placement.*` | Promotion and Eviction decisions, slot counts, the Usage Profile files, the routing trace | — |
-| CACHE (`002-ENGINE/CACHE`) | `ttiom` | `ttiom::ExpertCache`, `ExpertCacheConfig`, `SlotTensors` | `include/ttiom/cache/`, `src/cache/` | `cache.*` | the Expert Cache allocation (the last device allocation), residency, the Promotion pipeline and its I/O thread, CQ1 | LOADER, POLICY (types only) |
-| DEVEXP (`002-ENGINE/DEVEXP`) | `ttiom` | `ttiom::HotExpertFfn`, `HotPick` | `include/ttiom/devexp/`, `src/devexp/` | — | the Hot Expert FFN op and its buffers | CACHE (`SlotTensors`), ROUNDING |
+| CACHE (`002-ENGINE/CACHE`) | `ttiom` | `ttiom::ExpertCache`, `ExpertCacheConfig`, `SlotTensors` | `include/ttiom/cache/`, `src/cache/` | `cache.*`, `cache.expert_form` among them (§ 5.4) | the Expert Cache allocation (the last device allocation), residency, the Promotion pipeline and its I/O thread, CQ1 | LOADER, POLICY (types only) |
+| DEVEXP (`002-ENGINE/DEVEXP`) | `ttiom` | `ttiom::HotExpertFfn`, `HotPick`; `ttiom::CodedHotExpertFfn` (`004-IQUANTS/CODED-FFN`, § 5.5) | `include/ttiom/devexp/`, `src/devexp/` | — | the Hot Expert FFN op and its buffers | CACHE (`SlotTensors`), ROUNDING, MXFP4-MATMUL |
+| MXFP4-MATMUL (`004-IQUANTS/OP-MXFP4-MATMUL`) | `ttiom::ops` | `ttiom::ops::mxfp4_matmul`, `Mxfp4Mode` | `include/ttiom/ops/mxfp4_matmul.hpp`, `src/ops/mxfp4_matmul/` | — | the Coded Form decode-and-matmul op and its kernels | — |
 | MOE (`002-ENGINE/MOE`) | `ttiom` | `ttiom::MoeStep` (implements `MoeHook`), `MoeOptions` | `include/ttiom/moe/`, `src/moe/` | `reproducible` (ENGINE's key, read here) | the Hot/Cold split, the combine order, swap ticks, the `ExpertCache` and `Policy` instances | DENSE (hook types), POLICY, CACHE, DEVEXP, HOSTEXP |
 | ENGRAM (`002-ENGINE/ENGRAM`) | `ttiom::engram` | `ttiom::engram::EngramStage` (implements `EngramHook`), `Hasher`, `SessionHashers`, `RowReader`, `Config`, `Timings` | `include/ttiom/engram/`, `src/engram/` | `engram.*` | n-gram hashing, Engram row reads and their threads, the device Engram add | LOADER, ROUNDING, DENSE (hook types) |
 | ENGINE (`002-ENGINE/ENGINE`) | `ttiom::engine` | `ttiom::engine::Backend`, `DeviceBackend`, `FakeBackend`, `Engine`, `Config`, `Codec`; `app/main.cpp` | `include/ttiom/engine/`, `src/engine/`, `app/` | ENGINE's own keys (`model_dir`, `context_length`, `reproducible`, `step_timeout_ms`, `device.*`, `prefill.*`, `memory.*`, `threads.*`, `log.*`) and the key table | the MeshDevice handle, the step thread (main thread) and its loop, startup order, config keys, Usage Profile saves, the step timeout and failure path | TOKENIZER, MOE, ENGRAM, DENSE (`open_device`, `move_other_threads`); through them POLICY, CACHE, HOSTEXP, LOADER |
 
 - **Names.** The interface names of the Epic plan and the sibling Specs are used verbatim. LOADER's Spec puts its headers "under `include/ttiom/`" without a directory: they go in `include/ttiom/loader/` (`gguf.hpp`, `io.hpp`, `model_dir.hpp`, `device_pack.hpp`, `ista.hpp`, `engram_file.hpp`), so no two components share a header directory. `TOKENIZER` keeps the single header its Spec names.
-- **Config key prefixes** are the owners' (`002-ENGINE/plan.md` decision 19): `placement.*` POLICY, `cache.*` CACHE, `host.*` HOSTEXP, `engram.*` ENGRAM, everything else ENGINE. New keys this document adds are under their owner's prefix and listed in `docs/engine.md` by ENGINE: `device.trace_region_mib`, `threads.step_cpu`, `threads.aux_cpus` (ENGINE), `cache.io_cpus`, `cache.write_kib` (CACHE), `engram.cpus` (ENGRAM) (§ 2).
+- **Config key prefixes** are the owners' (`002-ENGINE/plan.md` decision 19): `placement.*` POLICY, `cache.*` CACHE, `host.*` HOSTEXP, `engram.*` ENGRAM, everything else ENGINE. New keys this document adds are under their owner's prefix and listed in `docs/engine.md` by ENGINE: `device.trace_region_mib`, `threads.step_cpu`, `threads.aux_cpus` (ENGINE), `cache.io_cpus`, `cache.write_kib` (CACHE), `engram.cpus` (ENGRAM) (§ 2), and `cache.expert_form` (CACHE, § 5.4; its row is CODED-MODE's).
 - **Hooks.** DENSE defines `MoeHook` and `EngramHook`; MOE and ENGRAM implement them. Each hook's per-layer work is split into host phases and device phases, so that DENSE can capture the device phases in its traced segments (§ 1.5). The data crossing them:
   - MoE host phases `route` and `cold` take `MoeInput`: `picks` (rows×6 int32), `weights` (rows×6 fp32) and `x_host()` (rows×5120), all host data. MoE device phases `hot` and `combine` take `MoeDeviceInput`: `x_fp8` `[1,1,R,5120]` bf16 TILE, and for `combine` the output `out` `[1,1,R,5120]` fp32 TILE. R is 32 or the chunk rows.
   - Engram host phase `upload(step, layer)` writes the layer's rows; device phase `add(layer, streams)` updates `streams` `[1,1,R,4·5120]` fp32 TILE in place before blocks 1 and 14.
@@ -66,7 +67,7 @@ New device ops are out-of-tree TTNN device operations in ttiom, built by ttiom's
 - **Kernel sources** are embedded in the library at build time as `KernelDescriptor::SourceType::SOURCE_CODE` (CMake reads `src/ops/<op>/kernels/*.cpp` into string literals). The engine then needs no source path, CWD or `TT_METAL_KERNEL_PATH`, and the kernels always match the binary. Rejected: absolute `FILE_PATH`s into the source tree (break when the build moves; allowed in tests), installing kernels next to tt-metal's (a second install step), `TT_METAL_KERNEL_PATH` (an environment dependency). The JIT build cache keys on the source text.
 - **Layouts at the rounding points.** Activations are DRAM- or L1-interleaved TILE tensors at every rounding point; ROUNDING's ops take interleaved inputs only. Sharded activations are left to PERF, since they would multiply the program variants of the first custom op without a measured need.
 - **Bit-exact data paths.** A tile copy through srcA and the FPU (`copy_tile` → `pack_tile`, as in `ttnn.clone`) turns −0 into +0, as the hardware documents: with a 16-bit DST the packer's early conversion to bf16 is a rounding one, and rounding turns −0 into +0 (tt-isa-documentation `WormholeB0/TensixTile/TensixCoprocessor/Packers/FormatConversion.md` § Early format conversion; tt-metal reads DST raw only for Int8 and UInt8); with `fp32_dest_acc_en` the copy is an `ELWADD` of srcA and a srcB that tt-metal zeroes (`UNP_ZEROSRC`); `ELWADD.md` there models it as a float add of the two, and −0 + +0 is +0 under round-to-nearest, as measured on the p150a. Blackhole has no such pages; the p150a behaves the same. With `fp32_dest_acc_en` the copy also added 2^-127 to every value, changing bf16 values below 2^-115: a tt-metal defect, fixed on the tt-metal branch `ttiom/copy-tiny-neg-zero` (`002-ENGINE/TTMETAL-COPY-TINY-NEG-ZERO`), so the copy is exact on bf16-exact values other than −0 once the installed packages carry it. fp32 sources still pass through srcA as TF32 and lose 13 mantissa bits (tt-metal `tech_reports/op_kernel_dev/accuracy_tips/accuracy_tips.md`). The FPU row max (`reduce_tile<MAX, REDUCE_ROW>`) is exact on bf16-exact values other than −0, as measured on the p150a: its math-side `ZEROSRC` gives a real zero to the `ELWADD` even with the Src zero flag kept. A kernel that must keep every bit, −0 and fp32 precision included, therefore moves its values where no float conversion touches them: fp32 CBs unpacked straight to DST (`UnpackToDestFp32`, which the JIT applies to Float32 CBs only, `data_format.cpp`; a bf16 CB with it still goes through srcA) and packed by an identity conversion, or bf16 bits in UInt16 CBs, as ROUNDING's kernels do (`src/ops/rounding/kernels/`): the tile copy moves them as integers into the low 16 bits of each DST word, the SFPU widens them (`<< 16`, exact) and computes on the fp32 bits, and stores its bf16 result raw (`SFPSTORE`'s HI16 mode, not DST's fp32 encoding, which reorders the high half) for the packer's UInt16 identity, which writes each word's high 16 bits. Its block amax is a max of the sign-cleared bits (−0 counts as 0), exact for every normal value, so every amax below a variant's floor (each floor normal, ≥ 2^-123) still gives the floor's scale.
-- ROUNDING's two ops are the first such ops (`ttiom::ops`, `src/ops/rounding/`). Every later op is an Issue of its own, `OP-<NAME>` under the Epic that needs it (`AGENTS.md` § Planning); § 7 names it where it marks a gap.
+- ROUNDING's two ops are the first such ops (`ttiom::ops`, `src/ops/rounding/`). Every later op is an Issue of its own, `OP-<NAME>` under the Epic that needs it (`AGENTS.md` § Planning); § 7 names it where it marks a gap. `ttiom::ops::mxfp4_matmul` (`004-IQUANTS/OP-MXFP4-MATMUL`) is the Coded Form Hot path's (§ 5.5).
 
 ### 1.5 Hook phases and the call order
 
@@ -425,10 +426,10 @@ Bytes for one session at 131,072 positions and the default prefill chunk of 2,04
 | Activations and scratch, 32-row shape (decode, score windows) | 46,705,664 | incl. the step tables (P), 272,384 B, DENSE/ATTN's buffers, 7,819,264 B, and DENSE/INDEXER's, 5,390,336 B; § 4.4 |
 | RoPE tables, for both shapes | 67,182,592 | cos and sin `[131,072, 64]` bf16 for θ 10000 and θ 160000 with YaRN (64 MiB), the pair-swap matrices and the sinks; § 4.4 |
 | Index keys' TILE copies, for both shapes | 44,664,832 | bfp8_b `[rows + 32, 128]` per KV source (3 × 65,568 + 131,104 rows); § 4.4 |
-| Hot Expert scan outputs, 32-row shape | 35,127,296 | every slot's place for 32 rows in the largest layer (32 slots × 1,097,728 B); § 4.4 |
+| Hot Expert scan outputs, 32-row shape | 35,127,296 | every slot's place for 32 rows in the largest layer (32 slots × 1,097,728 B); § 4.4. Coded Form mode: 28,540,928 B (26 slots, § 5.1) |
 | Promotion staging on the device | 0 | Promotions write straight into the spare slot; the staging buffers are in host RAM (CACHE) |
 | Reserve (`cache.reserve_mib` 600) | 629,145,600 | trace-capture intermediates and op-internal temporaries (§ 4.3) |
-| **Expert Cache** (the rest) | **15,495,353,344** | 578 slots, 15,139,307,520 B (§ 5.1); § 5.1's sizing assigns the other 356,045,824 B to no slot |
+| **Expert Cache** (the rest) | **15,495,353,344** | 578 slots, 15,139,307,520 B (§ 5.1); § 5.1's sizing assigns the other 356,045,824 B to no slot. Coded Form mode: 6,586,368 B more for the smaller scan outputs, and § 5.1's sizing gives 806 slots, 15,153,315,840 B |
 | **Sum** | **34,178,731,008** | = allocatable DRAM |
 
 The dense items equal parameters × bytes per element exactly. With all three dense classes and Engram, the device holds 15.35 GB of weights, 15.44 GB with their tile padding (the size of the Device Pack's dense tensors, `docs/formats.md`), 45% of its DRAM; the Expert Cache gets 15.50 GB, 3.6% of the Routed Experts' Device Variants (538 Hot Experts of 15,360).
@@ -439,7 +440,7 @@ The dense items equal parameters × bytes per element exactly. With all three de
 2. `LayerStack::open` (DENSE): dense weights (Device Pack pages uploaded in their logical order, except `hc_*_fn`, uploaded as its bf16 halves, § 3.9; the weights of `src/dense/dram_sharded.hpp`'s table are resharded at load, their pages written straight into DRAM-sharded buffers, the router's, the indexer's `weights_proj`'s and the head's with zero tiles padding N and the head as 8 chunk tensors, so no interleaved copy persists; at R > 32 each call copies its weight, or one chunk of it, to an interleaved transient out of the reserve, ≤ 84 MB for DENSE's and 157 MB for Engram's `wkv` chunk, `TTMETAL-MATMUL-SHARDED-IN1-AUTO`, § 4.2), the KV cache, DENSE's activation and scratch buffers for both shapes. Startup waits for this step only.
 3. `EngramHook::prepare` (ENGRAM): Engram `wkv` (ds's 2 width-sharded chunks, through `Context::upload_sharded`), `q·k`, row and output buffers for both shapes.
 4. `MoeHook::prepare` (MOE): `HotExpertFfn`'s fixed buffers, `ColdExpertFfn`'s buffers, MOE's own scratch; then `ExpertCache::budgets()` (free DRAM from `allocator()->get_statistics(BufferType::DRAM)` minus `cache.reserve_mib`, or `cache.budget_mib`) and `Policy::initial()`; then `HotExpertFfn`'s scan outputs for the largest layer's slot count (below); then the `ExpertCache` constructor, which allocates every slot tensor: the last allocation (`002-ENGINE/plan.md` decision 22).
-   - **Sizing the scan outputs.** The 32-row shape's scan outputs hold every slot's place (§ 5.2), one set reused by every layer, so their size follows the largest S_l, which `Policy::initial()` gives only after the budget is known. MOE therefore calls `initial()` on the budget, subtracts 1,097,728 B per slot of the largest layer (32 rows of gate, up, h in bf16 and y in fp32), calls `initial()` again, and repeats until the largest layer no longer grows; then it allocates the scan outputs for the final largest layer. The repeat is needed because the leftover rule is not monotone: a smaller budget can lower every layer's floor and give layer 0 more leftover slots. Here two passes suffice (34 subtracted, 32 allocated, `experiments/budget.py`). `allocate_scan` also allocates the pick tables, which come out of the reserve: per layer the mask and an fp32 tile per slot for the 32-row shape (≈ 2.4 MB for § 5.1's 578 slots), and the flat prefill tables sized for the largest layer (≈ 8.9 MB at R = 2,048 and 32 slots). `initial()` is pure, so calling it twice is free. Rejected: scan outputs for a fixed slot cap, which would cap POLICY's slot counts; and DEVEXP running the scan in passes over sub-tensors of the slot tensor, which TTNN does not offer without copies.
+   - **Sizing the scan outputs.** The 32-row shape's scan outputs hold every slot's place (§ 5.2), one set reused by every layer, so their size follows the largest S_l, which `Policy::initial()` gives only after the budget is known. MOE therefore calls `initial()` on the budget, subtracts 1,097,728 B per slot of the largest layer (32 rows of gate, up, h in bf16 and y in fp32), calls `initial()` again, and repeats until the largest layer no longer grows; then it allocates the scan outputs for the final largest layer. The repeat is needed because the leftover rule is not monotone: a smaller budget can lower every layer's floor and give layer 0 more leftover slots. Here two passes suffice (34 subtracted, 32 allocated, `experiments/budget.py`). The Coded Form mode runs the same loop with `CodedHotExpertFfn::scan_bytes` (the same 1,097,728 B per slot) and 18,800,640 B slot bytes in every layer: two passes, 28 subtracted, 26 allocated (§ 5.1); its pick tables are the same tables. `allocate_scan` also allocates the pick tables, which come out of the reserve: per layer the mask and an fp32 tile per slot for the 32-row shape (≈ 2.4 MB for § 5.1's 578 slots), and the flat prefill tables sized for the largest layer (≈ 8.9 MB at R = 2,048 and 32 slots). `initial()` is pure, so calling it twice is free. Rejected: scan outputs for a fixed slot cap, which would cap POLICY's slot counts; and DEVEXP running the scan in passes over sub-tensors of the slot tensor, which TTNN does not offer without copies.
 5. Trace capture (DENSE, § 6), at the end of `LayerStack::open`, after every allocation: a buffer allocated after a capture may sit where the capture's transient intermediates were, and a replay would overwrite it. So every segment runs once eagerly before the first capture (§ 6.3), at the chunk shape first: a program first compiled in a later segment's warm-up, or in the first chunk, would otherwise be allocated after the earlier captures (`002-ENGINE/DENSE/POST-CAPTURE-ALLOC`, `002-ENGINE/DENSE/PREFILL-WARM-OPEN`).
    - **After `open`.** Kernel binaries of programs first compiled after the captures (a new shape, such as a DEVEXP prefill bucket, or an eager probe's slice) are accepted: they are allocated top-down and could reach a capture's transients only when they exceed the reserve minus the largest capture's transient high-water mark (596.6 MiB measured with 600 MiB free). An op whose first run at a shape allocates a bottom-up program-cache buffer must not first run at that shape after the captures: known in tt-metal are reshape's tiled path (its page-mapping tensor, DRAM), row-major pad (L1) and sort. Their allocations carry the context `ttnn.to_device`, not `program_cache: …`, so `TT_METAL_TRACE_ALLOC_SKIP_PROGRAM_CACHE` does not hide them.
    - **Close.** `~LayerStack` releases its traces and buffers, then clears the device's program cache, so a close leaves the device's DRAM as before the open. Otherwise the kernel binaries of the programs compiled after MOE measured its budget (warm-up, captures, later shapes), which the reserve covered, would stay allocated and lower the next open's `"auto"` budget a second time: 9,421,312 B after REPRO's 40-layer run, 6,193,152 B (322 programs) after `moe_device`'s 2-layer open, enough to change the Placement (`002-ENGINE/MOE/REOPEN-DRAM`). The next open recompiles from tt-metal's JIT caches (no measurable cost at 2 layers). Precondition: no other `LayerStack` or trace is alive on the device when one closes.
@@ -476,7 +477,7 @@ DENSE/ATTN preallocates the output of every op that takes one, but for RoPE's sl
 
 At R = 32 HC's mixes (`attn_mix_*`, `ffn_mix_*`, `pre_mix`, the one-hot pre-mix) and the `hc_mixes` projection, ≈ 28 KB per core, are L1-interleaved, so `hc_post` and `hc_pre` read them from L1 (≈ 1.4 ms per step); in the prefill shape they are in DRAM.
 
-The 32-row shape uses the same list at R = 32 without the grouped Hot rows and ENGRAM's block scratch (counted once above), 40,635,392 B; its largest item is the logits (16.5 MB). Its Hot Experts run in scan mode, whose outputs `[S_l, 32, N]` hold every slot's place whether the slot is active or not *(E2)*: gate, up and h bf16 and y fp32 come to 1,097,728 B per slot, 35,127,296 B for layer 0's 32 slots, sized as § 4.3 says. The tilized copies of the staging tensors (E0, E, L3) are transients of the segments that read them and come out of the reserve. DEVEXP processes more than 2R Hot rows of a chunk in several passes. The list is ARCH's sizing; DENSE/RUNTIME allocates the real buffers and may share or shrink them, which only grows the Expert Cache under `"auto"`. `prefill.chunk_tokens` sets R at open, so a smaller chunk gives more slots.
+The 32-row shape uses the same list at R = 32 without the grouped Hot rows and ENGRAM's block scratch (counted once above), 40,635,392 B; its largest item is the logits (16.5 MB). Its Hot Experts run in scan mode, whose outputs `[S_l, 32, N]` hold every slot's place whether the slot is active or not *(E2)*: gate, up and h bf16 and y fp32 come to 1,097,728 B per slot, 35,127,296 B for layer 0's 32 slots, sized as § 4.3 says. In the Coded Form mode the scan outputs are `[1, S_l, 32, N]` (gate, up and h bf16, y fp32), the same 1,097,728 B per slot (§ 5.5). The tilized copies of the staging tensors (E0, E, L3) are transients of the segments that read them and come out of the reserve. DEVEXP processes more than 2R Hot rows of a chunk in several passes. The list is ARCH's sizing; DENSE/RUNTIME allocates the real buffers and may share or shrink them, which only grows the Expert Cache under `"auto"`. `prefill.chunk_tokens` sets R at open, so a smaller chunk gives more slots.
 
 ### 4.5 What batching and the Drafter would take
 
@@ -484,6 +485,12 @@ The 32-row shape uses the same list at R = 32 without the grouped Hot rows and E
 - **Drafter:** 3 layers. Their dense parts, if shaped like a Backbone layer's attention and Shared Expert, take ≈ 0.33 GB each, ≈ 1 GB; their 3 × 128 experts take 7.6 GB in bfp4_b if shaped like the Backbone's (Strata places all of them first). The Drafter's experts therefore go through the same Hot/Cold path, with `Policy::initial` giving them slots from the same budget.
 
 ## 5. Expert Cache slot layout
+
+The engine runs in one of two modes, chosen at startup for the whole engine by `cache.expert_form` (§ 5.4):
+- **Native Form mode** (`native`, the default): the slots hold the Device Pack's Native Form Device Variants, and the Hot path is `HotExpertFfn` on `sparse_matmul`.
+- **Coded Form mode** (`coded`): the slots hold the Coded Pack's Coded Form pages, and the Hot path is `CodedHotExpertFfn` on `ttiom::ops::mxfp4_matmul` (§ 5.5).
+
+The modes differ only in the slot tensors, the `HotExpertFfn` implementation and the pack the Promotions read. §§ 5.1–5.3 describe Native Form, each with a closing part for Coded Form; § 5.4 gives how the engine picks the mode, and § 5.5 the Coded Form Hot path.
 
 ### 5.1 Slots per layer
 
@@ -539,6 +546,31 @@ Slot counts are POLICY's (`StrataPolicy::initial()`, `002-ENGINE/POLICY/spec.md`
 - If every slot were bfp4_b the Expert Cache of § 4 would hold 761 slots (19.0 per layer); if every slot were bfp8_b, 403 (10.1 per layer).
 - `frac` is 0.0374, so every layer gets 14 slots (14.36 before the floor); the leftover 376,085,504 B goes to layer 0 (18 more slots), as Strata's loop does. Whether a round-robin leftover suits ttiom better is POLICY's question (Open issues); it would also shrink the scan outputs, which follow the largest layer (§ 4.4). `StaticPolicy` (Reproducible Mode) uses the same counts with no spare: 578 Hot Experts.
 
+**Coded Form mode.** A slot is 18,800,640 B in every layer: three matrices of 5,760 pages of 1,088 B (§ 5.2). POLICY's rule, unchanged, then gives every layer the same share and layer 0 the leftover.
+
+Start from the same free DRAM as the table above: 15,194,397,696 B before any scan outputs (15,157,074,944 B + 34 × 1,097,728 B). § 4.3's loop runs with `CodedHotExpertFfn::scan_bytes`, the same 1,097,728 B per slot (§ 5.5):
+1. The full budget gives layer 0 28 slots.
+2. With 28 slots' scan outputs subtracted, it gives 26.
+
+Two passes suffice: 28 subtracted, 26 allocated (28,540,928 B).
+
+| Layers | Slot bytes | Slots | Hot + spare | Bytes |
+|---|---|---|---|---|
+| 0 | 18,800,640 | 26 | 25 + 1 | 488,816,640 |
+| 1–39, each | 18,800,640 | 20 | 19 + 1 | 376,012,800 |
+| **Total** | Σ one slot per layer 752,025,600 | **806** | **766 + 40** | **15,153,315,840** |
+
+- `frac` is 0.0525: every layer gets 20 slots (20.16 before the floor), and the leftover 123,149,312 B gives layer 0 6 more. 10,345,472 B are left to no slot.
+- That is 806 slots against Native Form's 578 (1.39×), and 766 Hot Experts against 538 (1.42×). `StaticPolicy` uses the same counts with no spare: 806 Hot Experts.
+- The Placement Policy is not retuned: `max_inflight`, the heat rules and the margins stay as they are.
+- The Epic's 824 slots (`004-IQUANTS/MXFP4-PROBE`) are § 4.2's whole Expert Cache line divided by 18,800,640 B. That figure ignores the rule's per-layer floor and the scan outputs.
+
+**Decision: both modes at equal Expert Cache bytes, for the Epic's pass rule.** Under `"auto"`, both modes on one build get the same `budgets().cache_bytes`: every other buffer is the same size in both, both FFNs' fixed buffers included.
+- Each mode then takes its own scan outputs out of that budget: 32 slots' in Native Form, 26 slots' in Coded Form. They differ by 6 × 1,097,728 = 6,586,368 B, less than one slot.
+- The pass-rule runs check that `cache_bytes` is equal in both modes' startup reports. Otherwise they pin `cache.budget_mib` to the smaller value.
+
+*Why:* this is the budget a user of either mode gets, and the difference is below one slot. *Rejected:* equal slot bytes after the scan outputs, which needs a mode-specific budget key for less than one slot of difference.
+
 ### 5.2 Slot tensors
 
 - **One device tensor per (layer, matrix):** gate and up `[1, S_l, 2304, 5120]`, down `[1, S_l, 5120, 2304]`, i.e. W [N, K] as the checkpoint stores it (`nk`), dtype `BFLOAT4_B` or `BFLOAT8_B` per the (layer, matrix)'s Device Variant format, TILE layout, DRAM interleaved, S_l = the layer's slots including the spare. CACHE's `SlotTensors` holds the three.
@@ -551,6 +583,32 @@ Slot counts are POLICY's (`StrataPolicy::initial()`, `002-ENGINE/POLICY/spec.md`
 - **DEVEXP's addressing** *(E2)*: decode and score windows run `sparse_matmul` over the stacked slot tensor with a device mask `[1,1,1,S_l]` (scan mode, `nnz` inferred on the device): one program and one trace for any number of active slots; cost ≈ 31 µs (bfp4_b) / 45 µs (bfp8_b) per active slot for a gate-sized matrix. With the slot tensors read as a transposed in1, DEVEXP's whole decode call (gate, up, down and the elementwise steps, a trace replay, Debug packages) costs ≈ 85 µs (bfp4_b) / 111 µs (bfp8_b) per active slot, ≈ 28 / 37 µs per matrix, on a fixed ≈ 290–330 µs per layer at 7–8 slots (`devexp_device`'s printed case). Prefill chunks group the rows per slot and run `sparse_matmul` in indexed mode with both operands sparse (A compact `[1, n, Mg, 5120]`), at ≈ 25 TFLOPS (bfp4_b). Rejected: per-slot `ttnn::matmul`, 2–3× slower at M = 32 and needing one tensor per slot.
 - **Inactive slots in scan mode.** The scan output `[S_l, 32, N]` has every slot's place, but only active slots' places are computed *(E2)*. `sparse_matmul` zero-fills a given output on every call before it writes them (unless the output is compact, `nnz` given), eagerly and in a trace replay, so an inactive slot's place is exactly 0 (`002-ENGINE/DEVEXP` `research/probes.md`). DEVEXP applies the routing weight to h before `w2` (REF's order), so a row that did not pick an active slot gets exactly 0 there too, and the sum over slots needs no mask. DEVEXP's device case that changes the active slots between calls, eager and replayed, fails if a tt-metal update drops the zero-fill. DEVEXP still zero-fills its scan outputs at `allocate_scan`, and DENSE warms up and captures B_L while MOE's pick tables are all zero (§ 6.3), so no slot is read before it is loaded.
 - **Prefill shapes are bucketed.** A grouped call's shape `[1, n, Mg, K]` is part of its program (E2: a new `num_active` adds one). DEVEXP groups each picked slot's rows, splits a group at 128 rows (per-core M stays at most 4 tiles, within L1), and cuts the groups, in ascending slot order, into passes: Mg is the power of two in {32, 64, 128} that holds a pass's largest group, n' the power of two ≥ its groups but at most min(S_l, 2R / Mg) (indexed mode takes at most S_l group ids), so a pass holds at most the 2R grouped rows of § 4.4. Per pass: `ttnn::embedding` gathers the rows of a row-major copy of `x_fp8`; gate, up and down run indexed with both operands sparse and `transpose_b`; the fp32 outputs go back one rank at a time (a row's k-th pick of the pass by ascending slot) through `ttiom::ops::write_rows` into a row-major stage, which is tilized and added into the output, so each row adds its picks in ascending slot order, with the bits of the 32-row path. In a 2,048-row chunk 6 picks over 8 slots take 12 passes. The programs are bounded by the distinct S_l values × formats × 3 Mg × the few n' values, and the first chunks that use them compile them (§ 1.3).
+
+**Coded Form slot tensors.** In the Coded Form mode, the bullets above are replaced by these:
+
+- **One device tensor per (layer, matrix)**, gate, up and down: `UINT32`, ROW_MAJOR, DRAM interleaved, `[1, S_l, P, 272]`.
+  - P = N·K / 2048 pages per slot, 5,760 for every matrix of the model. The matrices are gate and up W `[2304, 5120]` and down W `[5120, 2304]`, in `nk` as stored.
+  - A ROW_MAJOR page is one row of the last dimension: 272 u32 = 1,088 B, one Coded Form page holding two tiles (`docs/formats.md` § Coded Pack, Page layout).
+  - Dim 1 is the slot count, as in Native Form, and S_l includes the spare. A layer takes S_l × 18,800,640 B.
+- **Pages match the Coded Pack unchanged.** Slot s of a matrix holds pages s·5,760 … s·5,760 + 5,759, i.e. `BufferRegion(s · 6,266,880, 6,266,880)`, in the Coded Pack's page order.
+  - 5,760 is a multiple of the 8 banks, so every slot starts in bank 0.
+  - 1,088 = 17 × 64 B, so every page starts on a DRAM-aligned boundary with no padding.
+- **Decision: opaque UINT32 pages.** *Why:*
+  - No TTNN op and no host path can read the pages as numbers by mistake: an accidental read gives integers, not plausible values.
+  - It is MXFP4-PROBE's tested form.
+  - Each page is one row.
+  - `mxfp4_matmul` takes N and K from x and from its output, and checks N·K / 2048 = P.
+
+  *Rejected:*
+  - a BFLOAT8_B TILE `[1, S_l, N, K/2]` holding the same pages. Any TTNN op or `to_vector` would decode the pages as bfp8_b garbage, and K/2 misstates the matrix.
+  - MXFP4-PROBE's 2-D `[S_l · 5760, 272]`, whose slot count is only implied.
+- **Separate gate and up tensors**, as in Native Form. *Rejected:* a fused `[1, S_l, 2·P, 272]`. It saves one call's fixed cost per layer (≈ 31 µs, `004-IQUANTS/MXFP4-MATMUL` § Device time), but the elementwise chain then needs a slice per call. Fusing is a tuning item for PERF, as in Native Form.
+- **`SlotTensors` records the form** in a new field `ExpertForm form`, with `enum class ExpertForm : std::uint8_t { native, coded }` in `include/ttiom/cache/expert_cache.hpp`.
+  - `formats` is meaningful in Native Form only.
+  - `HotExpertFfn` and `CodedHotExpertFfn` each reject the other form's `SlotTensors` with `std::invalid_argument`.
+
+  *Rejected:* a fifth `TensixFormat` code. That enum is the Device Pack's on-disk enumeration, codes 0–3, and Coded Form is not a Tensix format.
+- **Residency, addressing, inactive slots and prefill.** Residency is the same host map. `mxfp4_matmul` reads the same slot mask in scan mode and group indices in grouped mode. It writes +0 into inactive slots' places itself, and prefill keeps today's passes (§ 5.5).
 
 ### 5.3 Promotion protocol
 
@@ -581,6 +639,146 @@ A Promotion streams one Device Variant (gate, up, down pages) from the Device Pa
 - **Failed upload** (read error, short read, checksum mismatch, tt-metal exception): the expert stays Cold, the slot is freed, the Result is `failed`, and CACHE warns `promotion_failed` (`002-ENGINE/spec.md` § Engine interface, Failures).
 - **Initial load and Reproducible Mode** use the same path: `Placement::loads` are Promotions with `replaces = -1` into the empty slots, committed as their last writes are enqueued, while requests run. Reproducible Mode calls `wait_initial_load()` before the first request, which waits on the host until every initial load's writes are enqueued and commits them, then `freeze()`; CQ0's waits on their E_ready events put the first request after the writes. `StaticPolicy` has no spare.
 
+**From the Coded Pack.** In the Coded Form mode, a Promotion streams one expert's Coded Form pages from the Coded Pack. That is one contiguous range of 18,800,640 B at off(L, E) (`docs/formats.md` § Coded Pack, Expert regions): gate, up and down, 6,266,880 B each. The default `ExpertReader` reads the Coded Pack's file.
+
+- **Overloads.** `ExpertCache` gets overloads taking `const CodedPack&`: both constructors (with a device, and with a `SlotWriter`), `budgets` and `slot_bytes`. In Coded Form, `slot_bytes` gives 18,800,640 B in every layer.
+- **One internal table.** Each constructor builds it from its pack:
+  - per (layer, expert): the three matrices' `FileRange`s and checksums;
+  - per (layer, matrix): the page bytes (the tile bytes of its format in Native Form, 1,088 in Coded Form), and the slot tensor's dtype, layout and shape.
+
+  `Pipeline`, `Residency`, `SlotWriter`, `DeviceSlotWriter`, the write gate and the fences use only that table, so none of them branches on the form.
+- **Write calls** are cut at whole pages, `max(page, write_bytes / page · page)`: 240 pages = 261,120 B at the default 256 KiB.
+- **The staging unit** is `lcm(page, 4096)` = 69,632 B, so every chunk is whole pages and aligned for direct I/O.
+- **`cache.verify_checksums`** checks the Coded Pack's per-matrix checksums. Staging must then hold one matrix, 6,266,880 B, so `cache.staging_mib` ≥ 6 (12 in Native Form, for a bfp8_b matrix).
+- **The upload.** Pages go up unchanged into `BufferRegion(s · 6,266,880, 6,266,880)` of each matrix's slot tensor (§ 5.2), through CQ1, the write gate and steps 2–5 above.
+
+The invariant, fences, limits, cancellation, failure, initial-load and Reproducible Mode rules above hold unchanged.
+
+**Decision: the form enters `ExpertCache` only through its pack overloads and the per-(layer, matrix) page bytes and slot tensor shape.** That is where the per-layer format and size enter today. *Why:* the Promotion path stays single, so both forms keep § 5.3's tested rules, and a retirement deletes one overload set. *Rejected:*
+- an abstract expert-source interface implemented by both packs, a virtual layer that exists only for two modes;
+- `PackTensor` records with a fake `TensixFormat` for Coded Pack tensors.
+
+### 5.4 Two modes
+
+- **The key: `cache.expert_form`**, an enumeration `native` | `coded`, default `native`. Its owner is CACHE, as `ExpertCacheConfig::form` (an `ExpertForm`).
+  - `device_params` reads it once at startup, like the other `cache.*` keys.
+  - The `config` event lists it with no extra code (`src/engine/config.cpp`).
+  - Its row in `docs/engine.md` is CODED-MODE's.
+
+  *Why:* the key chooses the form of the Expert Cache's slots. The owner of the slot tensors and of the pack reader is CACHE, and the value names follow `GLOSSARY.md`'s Native Form and Coded Form. *Rejected:*
+  - `moe.mode`: no `moe.*` prefix exists, and "mode" collides with Reproducible Mode and § 3.1's modes;
+  - a new `experts.*` prefix, which no component owns.
+- **The other keys in each mode:**
+  - `reproducible` means the same in both.
+  - `cache.budget_mib`, `cache.reserve_mib`, `cache.direct_io`, `cache.staging_buffers`, `cache.io_threads` and `cache.io_cpus` are unchanged.
+  - `cache.staging_mib` and `cache.write_kib` are cut at whole pages of the mode's form (§ 5.3).
+  - `cache.verify_checksums` checks the pack the mode reads.
+  - The `placement.*` keys are unchanged.
+- **The one place: `moe::make_backend`.** Its signature stays `(model_dir, pool, const ExpertCacheConfig&)`. It reads `config.form` and returns a `NativeBackend` or a `CodedBackend`.
+  - Each backend has its own `make_hot`, `budgets` and `make_cache`.
+  - `bind`, `make_cold` and `make_device_work` are shared, in a common base.
+  - `CodedBackend` builds `RealHot<CodedHotExpertFfn>` (§ 5.5) and an `ExpertCache` on `model_dir.coded_pack()`.
+
+  *Why:* `make_backend` already builds everything mode-dependent (`src/moe/adapters.cpp`), behind `moe::Backend`. *Rejected:*
+  - `ModelDir::open` taking the mode, a mode-dependent point in LOADER;
+  - a check in `device_params`, a second place.
+- **The Coded Pack and `ModelDir`.** `ModelDir` opens the Coded Pack (`CodedPack`, `include/ttiom/loader/coded_pack.hpp`) whenever the manifest lists it, in both modes: the quick check covers every listed file (`docs/formats.md` § Quick check).
+  - `ModelDir::coded_pack()` throws `LoadError` naming `<dir>/coded-pack.gguf` when the manifest does not list it ("not in manifest.json; run ttiom-convert coded-pack").
+  - A listed but absent file already fails in `open`.
+  - `CodedBackend`'s constructor calls `coded_pack()`, so a missing Coded Pack fails in startup step `moe`, before the device opens.
+  - In the Native Form mode, a Model Directory without the Coded Pack stays valid and opens as before.
+
+  *Why:* LOADER stays free of the mode, and in the Native Form mode a listed Coded Pack costs one 16 MiB header read. The error text is CODED-CACHE's. The startup failure (exit 3, `startup_failed`, its step prefix) is CODED-MODE's.
+- **Every mode-dependent code point**, on one of the three seams or at the one place:
+
+  | Code point | Seam |
+  |---|---|
+  | the `cache.expert_form` row of the key table and its copy into `ExpertCacheConfig::form` in `device_params` | the place's input |
+  | `moe::make_backend` | the place |
+  | `CodedBackend` (`make_hot`, `budgets`, `make_cache`) | the place |
+  | `CodedHotExpertFfn`, `RealHot<CodedHotExpertFfn>`, `ttiom::ops::mxfp4_matmul` | the `HotExpertFfn` implementation |
+  | `ExpertForm`, `SlotTensors::form`, the `ExpertCache` overloads, the per-form page bytes and the slot tensor allocation | the slot tensors |
+  | `CodedPack`, `ModelDir::coded_pack()`, the default `ExpertReader` on its file | the pack file |
+  | the converter step `coded-pack` and `verify`'s Coded Pack checks | the pack file (offline) |
+
+  There is no branch on the mode in `MoeStep`, DENSE, the scheduler, POLICY or `Pipeline`. `MoeStep` sizes the budget with the chosen implementation's `scan_bytes` through `HotSeam`, as today.
+- **What both modes share.** Dense weights, the embedding and the hyperparameters come from the Device Pack in both modes. The Cold path, the Host Variants and the ISTA shards are unchanged. The Native Form slot tensors, `HotExpertFfn` and the Device Pack's expert regions stay as they are.
+- **Retirement of either mode** deletes:
+  - one backend class;
+  - one FFN class;
+  - one `ExpertCache` overload set;
+  - one pack's experts: the Device Pack's expert regions with `DevicePack`'s expert records, or the Coded Pack with `CodedPack` and its converter step;
+  - `ExpertForm`, `SlotTensors::form` and the key's retired value. With one value left, the key goes too.
+
+  No switch is left behind.
+
+### 5.5 Coded Form Hot path
+
+- **`ttiom::CodedHotExpertFfn`**, in `include/ttiom/devexp/coded_hot_expert_ffn.hpp` and `src/devexp/coded_hot_expert_ffn.cpp` (DEVEXP, built by `004-IQUANTS/CODED-FFN`).
+  - It has exactly `HotExpertFfn`'s public members and contracts: the constructor `(MeshDevice&, int max_rows)`, static `scan_bytes`, `allocate_scan`, `write_picks`, `enqueue` and `run`.
+  - `scan_bytes` is 1,097,728 B per slot, as in Native Form.
+- **The seam is the existing `moe::HotSeam`.** `RealHot` in `src/moe/adapters.cpp` becomes a template over the FFN class.
+
+  *Why:* `HotSeam` already exists for MOE's host fakes, so it outlives a retirement and is not a layer kept only for two modes. *Rejected:*
+  - an abstract `HotExpertFfn` base, a second virtual layer over `HotSeam`, left behind as indirection after a retirement;
+  - a variant `State` inside `HotExpertFfn`, a branch on the form in every method.
+- **Shared code.** The pick tables are today's (§ 3.4): the L2 mask `[1,1,1,S_l]` bf16 and the weights `[1,S_l,32,1]` fp32 TILE for the 32-row shape, and `src/devexp/tables.hpp`'s grouped-row tables. The host tables, the elementwise chain and the scatter move into code both classes use; they are not copied.
+- **Scan mode** (R = 32: decode, Score Windows, prefill steps of ≤ 32 rows, and up to 32 sessions' rows, § 8.2):
+  1. `mxfp4_matmul` scan for gate and for up, with the shared x and bf16 outputs `[1, S_l, 32, 2304]`;
+  2. today's elementwise chain (`src/devexp/hot_expert_ffn.cpp`, `ffn()`): fp32 `silu(min(gate, 10)) · clamp(up, ±10)`, × the routing weight, bf16, `round_fp8_e4m3`;
+  3. `mxfp4_matmul` scan for down, with per-slot h `[1, S_l, 32, 2304]` and an fp32 output `[1, S_l, 32, 5120]`;
+  4. the fp32 sum over slots in ascending slot order from +0, as today (slot 0 plus +0, then slots 1, 2, …).
+
+  The scan outputs are `[1, S_l, 32, N]`: gate, up and h bf16, y fp32. That is the same 1,097,728 B per slot as in Native Form.
+- **Grouped mode** (R = `max_rows`, prefill chunks):
+  - It uses today's `devexp::prefill_passes`, unchanged. Padding groups repeat group 0's slot with zero rows and zero weights.
+  - It uses today's gather of the rows, then `mxfp4_matmul` grouped for gate, up and down with the chain between them, then today's `write_rows` back-scatter in ascending slot order.
+
+  So each row adds its picks in ascending slot order, as in Native Form (§ 5.2).
+- **Inactive slots.** `mxfp4_matmul` writes +0 into every inactive slot's output places on every call, so h and y are exactly +0 there and the sum over slots needs no mask. `allocate_scan` still zero-fills.
+- **Reproducible Mode:** the rules are unchanged. `StaticPolicy` never promotes, the i-th load of a layer goes to slot i, and the slot sum is in ascending order (§§ 3.4, 5.3).
+- **Rows are independent.** Each output row depends on its own x row only. The 32-row independence test (§ 8.2.7) is CODED-BATCH's.
+- **`ttiom::ops::mxfp4_matmul`**, `include/ttiom/ops/mxfp4_matmul.hpp`, `src/ops/mxfp4_matmul/` (`004-IQUANTS/OP-MXFP4-MATMUL`). Its design is `004-IQUANTS/MXFP4-MATMUL`'s A1 (§ Designs tried):
+  - each call decodes each active slot's (or group's) W tiles once into L1, as bfp8_b, through MXFP4-PROBE's carrier decode;
+  - it multiplies them with every row tile of the call on all 110 cores, with x multicast from one core.
+
+  The header, in the form of `include/ttiom/ops/`:
+
+  ```cpp
+  enum class Mxfp4Mode : std::uint8_t { scan, grouped };
+
+  // Fused Coded Form decode and matmul: out = x · Wᵀ per slot (scan) or per group (grouped), W read from a Coded
+  // Form slot tensor as stored (docs/formats.md § Coded Pack, Page layout). LoFi, fp32 Dest; K reduced in ascending
+  // K-tile order with exact fp32 partials between K blocks. Enqueued on CQ0; allocates nothing; the mask and index
+  // values are read on the device, so one program and one trace serve any picks.
+  //
+  // | Tensor          | Shape                                         | Dtype              | Layout    | Memory            |
+  // |-----------------|-----------------------------------------------|--------------------|-----------|-------------------|
+  // | x (scan)        | [1, 1, 32, K] (shared) or [1, S, 32, K]       | BFLOAT16           | TILE      | DRAM interleaved  |
+  // | x (grouped)     | [1, n, Mg, K], Mg ∈ {32, 64, 128}             | BFLOAT16           | TILE      | DRAM interleaved  |
+  // | w               | [1, S, N·K / 2048, 272]                       | UINT32             | ROW_MAJOR | DRAM interleaved  |
+  // | select (scan)   | [1, 1, 1, S]: 1.0 active, 0.0 inactive        | BFLOAT16           | ROW_MAJOR | DRAM interleaved  |
+  // | select (grouped)| [1, 1, 1, n]: the slot of each group          | UINT16             | ROW_MAJOR | DRAM interleaved  |
+  // | out (scan)      | [1, S, 32, N], preallocated                   | BFLOAT16 / FLOAT32 | TILE      | DRAM interleaved  |
+  // | out (grouped)   | [1, n, Mg, N], preallocated                   | BFLOAT16 / FLOAT32 | TILE      | DRAM interleaved  |
+  void mxfp4_matmul(Mxfp4Mode mode, const ttnn::Tensor& x, const ttnn::Tensor& w, const ttnn::Tensor& select,
+                    const ttnn::Tensor& out);
+  ```
+
+  - **Output dtype** is out's, bf16 or fp32.
+  - **Scan mode.** Each active slot s gives x · W_sᵀ, from the shared x (gate, up) or from its own row block of x (down, x = h). Inactive slots' output places are +0 on every call, eager and replayed.
+  - **Grouped mode.** Group g gives x_g · W_sᵀ for slot s = `select[g]`. All n groups are computed, padding groups and repeated indices included; CODED-FFN discards the padding rows' outputs.
+  - **The same bits in both modes.** K is reduced in ascending K-tile order into fp32 Dest, with exact fp32 partials between K blocks, so scan and grouped mode give the same bits for the same row and slot. OP-MXFP4-MATMUL tests it. If the hardware disproves it, the header says so, and CODED-FFN uses its stated rel. L2 fallback.
+  - **The compute config is fixed:** LoFi, `fp32_dest_acc_en`, `math_approx_mode` false. *Why:* the op has one caller, and the decode's exactness needs fp32 Dest.
+  - **The program-cache key** is the mode, x's shape (shared or per slot), S, N, K, n and Mg, and out's dtype. It never contains the mask or index values, or buffer addresses (runtime arguments, § 1.4).
+  - **It allocates nothing:** no output and no program-cache buffer, so § 4.3's rules hold inside a step and after the captures. It is enqueued on CQ0, and one B_L capture serves any picks (§ 6.1).
+  - **Validation and out-of-range mask or index values** are as `004-IQUANTS/OP-MXFP4-MATMUL/spec.md` § Op behaviour says.
+
+  *Rejected:*
+  - a device slot list `[1,1,1,S]` uint16 plus a count, a second table format beside today's mask, for a few µs of a ≤ 32-entry scan on the reader;
+  - two function names: the Epic asks for one op;
+  - a compute-config parameter, since there is no second caller.
+
 ## 6. Trace strategy
 
 Constraints (`research/tt-metal-op-coverage-facts.md` § 4; `tech_reports/AdvancedPerformanceOptimizationsForModels/TraceCorrectness.md`): no host reads, writes or event syncs inside a capture; programs compiled before capture; fixed buffer addresses; nothing allocated after capture may be needed across replays; ops with compile-time-constant arguments recompile, so per-step values go in tensor arguments.
@@ -594,7 +792,7 @@ Constraints (`research/tt-metal-op-coverage-facts.md` § 4; `tech_reports/Advanc
 
 - **Why per-layer segments.** Each layer has one blocking readback (L1) and two host phases with writes (`route` with L2, `cold` with L3) that the next device work depends on (§ 3.2), and a trace can hold none of them, so a layer splits into the two segments around them, and the hooks into phases that fall on either side (§ 1.5). Rejected: one trace per step (impossible with host round trips inside it) and eager decode, which dispatches ≈ 2,400 ops per token from the host; at tens of µs each that is tens of ms per token against a ≈ 97 ms budget (§ 3.8).
 - **Why prefill is eager.** A chunk's device time (≈ 0.3–0.5 s) and its CPU time (seconds) dwarf the host dispatch of ≈ 2,400 ops; DEVEXP's grouped-row shapes vary with the chunk's picks; and a 2,048-row capture would need its own trace memory. PERF may trace the dense part of prefill.
-- One set of traces serves decode, score windows and short prefill steps: they share the 32-row shape, and the valid rows, positions and phases are data (padding rows are zeros and write no state). The capture of B_L uses DEVEXP's scan mode (a slot mask), so one capture covers any set of Hot picks *(E2)*; with 0 slots (all-CPU run) B_L holds only the Shared Expert.
+- One set of traces serves decode, score windows and short prefill steps: they share the 32-row shape, and the valid rows, positions and phases are data (padding rows are zeros and write no state). The capture of B_L uses DEVEXP's scan mode (a slot mask), so one capture covers any set of Hot picks *(E2)*; with 0 slots (all-CPU run) B_L holds only the Shared Expert. In the Coded Form mode B_L captures `CodedHotExpertFfn::enqueue` at R = 32, whose `mxfp4_matmul` calls read the slot mask on the device, so one capture covers any picks there too (§ 5.5). Rejected: the A1 prototype's active-slot list in runtime arguments, which takes one program and one capture per pick pattern.
 
 ### 6.2 Values written between replays
 
@@ -621,7 +819,7 @@ Every value that changes between replays is a preallocated device tensor written
 
 ### 6.3 Capture and trace region
 
-- Capture runs at the end of `LayerStack::open`, after every allocation including the Expert Cache (§ 4.3), with the hooks prepared; every segment runs once eagerly, in step order, at the chunk shape and then at 32 rows, so its programs are compiled, then every segment is captured on CQ0 (§ 4.3 item 5). DENSE calls the hooks' device phases inside both runs and no host phase in between, so MOE's pick tables are still all zero, as `prepare` left them: no slot is read before it is loaded (§ 5.2). The warm-up runs on zero inputs with every row padding; DENSE calls `reset()` after the capture.
+- Capture runs at the end of `LayerStack::open`, after every allocation including the Expert Cache (§ 4.3), with the hooks prepared; every segment runs once eagerly, in step order, at the chunk shape and then at 32 rows, so its programs are compiled, then every segment is captured on CQ0 (§ 4.3 item 5). DENSE calls the hooks' device phases inside both runs and no host phase in between, so MOE's pick tables are still all zero, as `prepare` left them: no slot is read before it is loaded (§ 5.2). The warm-up runs on zero inputs with every row padding; DENSE calls `reset()` after the capture. In the Coded Form mode the all-zero masks make `mxfp4_matmul` read no slot page and write zeros; its grouped programs compile on first use, after the captures, and allocate no program-cache buffer, so § 4.3 item 5's rule holds.
 - **Trace region: 160 MiB** (`device.trace_region_mib`), in the memory budget (§ 4.2). The 81 captures hold only dispatch commands for the 32-row shape (≈ 60–80 ops per layer): DENSE/STACK measured them at 102,711,296 B (98.0 MiB) for the 40 layers with every stage real and the Padding hooks standing in for MOE's and ENGRAM's device phases (largest segment A_20, 3.1 MiB). The default is the smallest multiple of 16 MiB ≥ 1.5 × that, the 1.5 leaving room for the real hooks' device phases (≈ 15 ops per layer against DENSE's 60–80); MOE and ENGRAM meet it at their own capture, where a capture that does not fit fails at startup with an error. At `sessions` = 32 × 4K (8.2.1's TESTS configuration), with every stage real and the Padding hooks over zero MoE and Engram, the 81 captures total 19,013,632 B (18.1 MiB, largest A_14 802,816 B; `dense_sessions` case 2, 2026-11-14, ttiom 9d33895 with that test), as at one Session (`dense_stack`'s 18.2 MiB the same day): the captures shrank since STACK's figure, and the per-row tables add no op but the ratio-2 compressor's two `write_rows` (8.2.3).
 
 ## 7. TTNN op coverage
@@ -633,7 +831,7 @@ One row per function on `model.py`'s decode and prefill paths (`Transformer.forw
 | 1 | `ParallelEmbedding` 152–178 | CPU | CPU | gather from the bf16 table in RAM, upload of the valid rows (E0), tilized at the head of A_0 (`tilize_with_zero_padding`, E9) | fits | DENSE |
 | 2 | `linear()` 181–207, FP8 weights (`wq_a`, `wq_b`, `wkv`, `wo_b`, indexer `wq_b`, Shared Expert) | device | device | `round_fp8_e4m3` on the input, `ttnn::linear` over bf16 weights holding the FP8 values exactly, LoFi, fp32 accumulation (§ 3.9) | fits | DENSE |
 | 3 | `linear()`, BF16 weights (router, compressor, indexer `weights_proj`/`wk`, head) | device | device | `ttnn::linear` (`wk`) or `ds::Linear` (the others, DRAM-sharded, § 4.2), HiFi4, fp32 accumulation | fits | DENSE |
-| 4 | `linear()`, FP4 weights (Routed Experts) | device (Hot) | device (Hot) | `HotExpertFfn` (row 21) | fits *(E2)* | DEVEXP |
+| 4 | `linear()`, FP4 weights (Routed Experts) | device (Hot) | device (Hot) | `HotExpertFfn` (row 21); in the Coded Form mode `CodedHotExpertFfn` on `ttiom::ops::mxfp4_matmul` (§ 5.5) | fits *(E2)*; Coded Form: check (CODED-FFN) | DEVEXP; CODED-FFN |
 | 5 | `Linear`, `ColumnParallelLinear`, `RowParallelLinear` 210–278 | device | device | `ttnn::linear` on one device (no split) | fits | DENSE |
 | 6 | `RMSNorm` 281–293 (all norms) | device | device | block norms (`attn_norm`, `ffn_norm`, the final norm): `ttiom::ops::block_norm` (`src/ops/block_norm/`), the fp32 statistic and bf16 rounding in one program, since `ttnn::rms_norm` with `fp32_dest_acc_en` missed HC's fp32-statistic check by 1.5e-3 (bound 5e-4); the other norms (ATTN's q_norm and kv_norm, the compressor's and indexer's): the same op on an fp32 copy (`typecast`) of their bf16 input | block norms fit (golden s2 and c1, layers 0, 1, 20, 39: worst \|scale − 1\| 3.6e-4); `rms_norm` check for the other norms by their owners | DENSE |
 | 7 | `ParallelEngramEmbedding` 296–325 | CPU | CPU | hashed rows read from the Engram File, FP8 × E8M0 dequantized to bf16 | fits | ENGRAM |

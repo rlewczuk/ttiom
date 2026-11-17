@@ -2,7 +2,7 @@
 
 The byte-level formats of everything in a Model Directory, and of the routing trace. A writer and a reader that both follow this document need no further agreement.
 
-- Terms are those of `GLOSSARY.md`. "Pack" below is short for Device Pack.
+- Terms are those of `GLOSSARY.md`. "Pack" below is short for Device Pack; the Coded Pack is always named in full.
 - Every size and offset here follows from the checkpoint's safetensors headers, the GGUF metadata of ISTA's IQ2_XS shards and ISTA's IQ2_XS allocation file (`tensor-allocation/…IQ2_XS.rco-allocation.txt`). None needs a payload read.
 - Each decision gives its reason and the alternative it rejected.
 - Numbers use `,` as the thousands separator. Byte ranges are half-open: `[a, b)`.
@@ -13,6 +13,7 @@ The byte-level formats of everything in a Model Directory, and of the routing tr
 | Format | Writers | Readers |
 |---|---|---|
 | Device Pack | CONVERT | LOADER, CONVERT (`verify`) |
+| Coded Pack | CONVERT (`coded-pack`) | LOADER, CONVERT (`verify`) |
 | Engram File | CONVERT | LOADER, CONVERT (`verify`) |
 | ISTA shards (copied unchanged) | CONVERT (byte copy) | LOADER, CONVERT (`verify`) |
 | Usage Profile, shipped | PROFILE; CONVERT (`strata-profile` converts Strata's profile, for comparison; and the copy into the Model Directory) | POLICY, PROFILE (`compare`); LOADER (`ModelDir::open`) and CONVERT (`verify`) for the checks of § Manifest |
@@ -20,7 +21,7 @@ The byte-level formats of everything in a Model Directory, and of the routing tr
 | Manifest | CONVERT | LOADER, CONVERT (`verify`) |
 | Routing trace | PROFILE (REF traces), POLICY (`TraceRecorder`, run by the engine) | POLICY (`TraceReader`), PROFILE (`ttiom.ref.traces`), PLACEMENT |
 
-Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row in `plan.md` § Interfaces: CONVERT, LOADER, PROFILE, POLICY and PLACEMENT. CACHE, DENSE, ENGRAM, HOSTEXP, TOKENIZER and ENGINE never parse these files: they read them through LOADER's readers (`DevicePack`, `EngramFile`, `IstaGguf`, `ModelDir`) or through POLICY's `UsageProfile` and `TraceRecorder`.
+Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row in `plan.md` § Interfaces: CONVERT, LOADER, PROFILE, POLICY and PLACEMENT. CACHE, DENSE, ENGRAM, HOSTEXP, TOKENIZER and ENGINE never parse these files: they read them through LOADER's readers (`DevicePack`, `CodedPack`, `EngramFile`, `IstaGguf`, `ModelDir`) or through POLICY's `UsageProfile` and `TraceRecorder`.
 
 ## Common rules
 
@@ -29,9 +30,10 @@ Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row 
 | Format | Magic | Version |
 |---|---|---|
 | Device Pack | GGUF, `general.architecture` = `ttiom-pack` | keys `ttiom-pack.version_major` = 1, `ttiom-pack.version_minor` = 0 (u32) |
+| Coded Pack | GGUF, `general.architecture` = `ttiom-coded` | keys `ttiom-coded.version_major` = 1, `ttiom-coded.version_minor` = 0 (u32) |
 | Engram File | GGUF, `general.architecture` = `ttiom-engram` | keys `ttiom-engram.version_major` = 1, `ttiom-engram.version_minor` = 0 (u32) |
 | Usage Profile | bytes 0–7 = ASCII `TTIOM-UP` | u16 major at byte 8 = 1, u16 minor at byte 10 = 0 |
-| Manifest | `"format": "ttiom-manifest"` | `"version": [1, 0]` |
+| Manifest | `"format": "ttiom-manifest"` | `"version": [1, 0]`, or `[1, 1]` when it lists the Coded Pack (§ Manifest) |
 | Routing trace | bytes 0–7 = ASCII `TTIOM-RT` | u16 major at byte 8 = 2, u16 minor at byte 10 = 0 (REF traces: 1.0, § Step record) |
 
 - **Readers** reject a file whose magic or `general.architecture` differs, or whose major version they do not know. They accept any minor version of a major they know, and ignore what they do not understand: unknown GGUF keys, unknown JSON fields, unknown trace record types (skipped by their size), and header bytes beyond the fields they know (every binary header states its own length).
@@ -46,10 +48,10 @@ Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row 
 - GGUF files are version 3, written with gguf-py's `GGUFWriter` (the pinned `gguf` package of `python/pyproject.toml`). They must open with gguf-py's `GGUFReader` and with llama.cpp's `gguf.cpp`.
 - Tensor names are at most 63 bytes (`GGML_MAX_NAME` 64, checked at `gguf.cpp` L657). The longest name in this document has 42 bytes.
 - Payloads written by ttiom are `I8` tensors (ggml type 24) with a 2-D shape `[pages, page_bytes]` in gguf-py's order (GGUF `ne` = `[page_bytes, pages]`). Integer tables keep their integer types.
-- `general.alignment` is 4096 in both ttiom GGUF files. It must be a u32 power of two (`gguf.cpp` L622-633).
+- `general.alignment` is 4096 in every ttiom GGUF file. It must be a u32 power of two (`gguf.cpp` L622-633).
 - The data section starts at the header end rounded up to the alignment (`gguf.cpp` L781). Tensor infos must be listed in data order, each offset being the sum of the earlier tensors' sizes padded to the alignment (`gguf.cpp` L795-797). So the tensor-info order is the file order, and every tensor starts on a 4 KiB boundary of the file.
 - A file ends with the padding of its last tensor: gguf.cpp sums padded sizes, and gguf-py writes that padding.
-- **Fixed data offset D.** Each ttiom GGUF has a filler key `<arch>.header_pad`: the last key-value pair, a STRING of spaces. Its length makes the header (magic, counts, key-value pairs and tensor infos) exactly D bytes, so the data section starts at D. D is 16 MiB (16,777,216) for the Pack and 64 KiB (65,536) for the Engram File. A writer whose header does not fit stops; a different D is a major version.
+- **Fixed data offset D.** Each ttiom GGUF has a filler key `<arch>.header_pad`: the last key-value pair, a STRING of spaces. Its length makes the header (magic, counts, key-value pairs and tensor infos) exactly D bytes, so the data section starts at D. D is 16 MiB (16,777,216) for the Pack and the Coded Pack, and 64 KiB (65,536) for the Engram File. A writer whose header does not fit stops; a different D is a major version.
 - **Patching in place.** Values known only after the payloads are written (the per-tensor checksums) are fixed-width arrays. The writer writes them as zeros with the rest of the header, then overwrites their bytes when the payloads are done. The header length never changes.
 
 **Decision:** fix D with a filler key. *Why:* payload offsets then follow from formulas alone (example 1), two builds whose string keys differ in length (converter version, configs) put every tensor at the same offset, and the header can be written before any payload. *Rejected:* D = header end rounded up, which moves every payload whenever a key or a name changes; and an `ARRAY[UINT8]` filler, which gguf-py's reader parses one element at a time. With the string filler it parses the real Pack header (46,964 tensors) in 5.4 s.
@@ -86,12 +88,13 @@ One checksum serves every file, tensor and journal entry: **pieced XXH3-128**.
 
 ## Model Directory
 
-One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIOM_MODEL_DIR`). A complete one holds these files:
+One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIOM_MODEL_DIR`). A complete one holds these files, `coded-pack.gguf` being optional:
 
 | File | Role | Written by | In the manifest |
 |---|---|---|---|
 | `manifest.json` | the manifest: file list, sizes, checksums, sources, versions | CONVERT, last | — |
 | `device-pack.gguf` | the Device Pack: every Device Variant, the dense device weights, the CPU-side embedding, the hyperparameters | CONVERT | yes; the checksum covers the header |
+| `coded-pack.gguf` | the Coded Pack: the Routed Experts in Coded Form; optional, needed only with `cache.expert_form` = `coded` | CONVERT (`coded-pack`, added to an existing directory) | yes when present; the checksum covers the header |
 | `engram.gguf` | the Engram File: Engram rows and hash tables | CONVERT | yes; the checksum covers the header |
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf` | ISTA shard 1: Host Variants of layers 0–10, the tokenizer, the Engram hash tables | CONVERT (byte copy) | yes; whole file |
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00002-of-00004.gguf` | ISTA shard 2: Host Variants of layers 11–20, layer 21's gate and down | CONVERT (byte copy) | yes; whole file |
@@ -100,7 +103,7 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIO
 | `usage-profile.shipped` | the shipped Usage Profile | CONVERT (copy of PROFILE's committed file) | yes; whole file |
 | `usage-profile.learned` | the engine's learned counts (`plan.md` decision 6) | the engine (POLICY) | no |
 | `usage-profile.learned.tmp` | the temporary of an atomic save | the engine (POLICY) | no |
-| `.ttiom-*` | tool state, e.g. `.ttiom-convert.journal` | tools | no |
+| `.ttiom-*` | tool state, e.g. `.ttiom-convert.journal`, `.ttiom-coded-pack.journal` | tools | no |
 
 - The names are fixed; readers open files by these names.
 - The ISTA shards keep their original names and bytes.
@@ -120,13 +123,14 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIO
 | File | Bytes |
 |---|---|
 | `device-pack.gguf` | 422,201,688,064 |
+| `coded-pack.gguf` (optional) | 288,794,607,616 |
 | `engram.gguf` | 209,722,044,416 |
 | the 4 ISTA shards | 155,225,835,328 (39,535,788,064 + 39,494,617,536 + 39,423,838,496 + 36,771,591,232) |
 | `usage-profile.shipped` | 123,008 |
 | `manifest.json` | about 10 KB |
-| **Model Directory** | **787,149,690,816 + the manifest ≈ 787.15 GB (733.1 GiB)** |
+| **Model Directory** | **787,149,690,816 + the manifest ≈ 787.15 GB (733.1 GiB)** without the Coded Pack; 1,075,944,298,432 + the manifest ≈ 1,075.94 GB (1,002.1 GiB) with it |
 
-The engine adds `usage-profile.learned` (123,008 B). The Device Pack and Engram File sizes are derived in their sections; the Pack's dense part uses the Epic's starting format table, which stands after PRECISION.
+The engine adds `usage-profile.learned` (123,008 B). The Device Pack, Coded Pack and Engram File sizes are derived in their sections; the Pack's dense part uses the Epic's starting format table, which stands after PRECISION.
 
 ## Device Pack
 
@@ -414,6 +418,184 @@ Every tile tensor takes `pad4096(B · Rt · Ct · tb)` bytes of the file, with t
 
 The dense values themselves are 15,352,899,008 B, the ≈ 15.35 GB of `ARCH/research/arch-planning-facts.md` § 6. The 86,760,000 B more come from padding: the 1-D tensors' tile rows (33,184,320 B), `hc_*_fn`'s N padded from 24 to 32 (52,428,800 B), and Engram's `q_weight` and `k_weight` padded from 4 rows to 32 (1,146,880 B).
 
+## Coded Pack
+
+`coded-pack.gguf` is one GGUF v3 file holding the 15,360 Routed Experts in Coded Form, and nothing else. Each matrix is the checkpoint's FP4 codes (`.weight`, E2M1) and E8M0 scales (`.scale`), rearranged into 1,088-B pages that `ttiom::ops::mxfp4_matmul` decodes while it computes (`docs/architecture.md` § 5.5).
+
+- Dense weights, the embedding and the hyperparameters come from the Device Pack in both modes. The Device Pack is unchanged, its expert regions included.
+- The file is optional. The engine needs it only with `cache.expert_form` = `coded` (`docs/architecture.md` § 5.4), and a Model Directory without it is complete.
+- It follows the Device Pack's conventions: § Common rules, the fixed data offset D, per-tensor key arrays and the manifest's header checksum.
+- The Epic fixed its content and its separation from the Device Pack (`.cswd/issues/004-IQUANTS/spec.md` § Stage 2). A converter step adds it to an existing Model Directory without rewriting the other files (§ Manifest).
+
+### File layout
+
+| Bytes | Contents |
+|---|---|
+| [0, 16,777,216) | header: 16 key-value pairs and 46,080 tensor infos, filled to D |
+| [16,777,216, 288,794,607,616) | 15,360 expert regions of 18,800,640 B, in (layer, expert) order |
+
+The header without the filler is an estimate of ≈ 8.2 MB, made without writing one:
+- the tensor infos take ≈ 3.4 MB, ≈ 75 B each;
+- `tensor.source` takes ≈ 3.5 MB, ≈ 77 B per tensor;
+- the other per-tensor arrays take 1.2 MB;
+- the config strings and the rest take a few KB.
+
+The filler takes the other ≈ 8.6 MB, ≈ 50 % headroom.
+
+**Decision:** D = 16 MiB, the Device Pack's. *Why:*
+- The header fits with ≈ 50 % headroom.
+- Payload offsets follow from the formula alone.
+- LOADER's and CONVERT's readers share the Pack's constant.
+
+*Rejected:*
+- D = the header end rounded up, which moves every payload when a key or a name changes (§ Byte order and GGUF rules);
+- a smaller D, which saves at most 8 MiB of 289 GB.
+
+### Keys
+
+| Key | Type | Value |
+|---|---|---|
+| `general.architecture` | STRING | `ttiom-coded` |
+| `general.alignment` | UINT32 | 4096 |
+| `general.name` | STRING | `DeepSeek-V4.1-Flash-1017`, as the Device Pack's |
+| `ttiom-coded.version_major` | UINT32 | 1 |
+| `ttiom-coded.version_minor` | UINT32 | 0 |
+| `ttiom-coded.converter` | STRING | the converter's version, `ttiom-convert <version>+g<commit>` |
+| `ttiom-coded.config.hf` | STRING | the checkpoint's `config.json`, verbatim |
+| `ttiom-coded.config.inference` | STRING | the checkpoint's `inference/config.json`, verbatim |
+| `ttiom-coded.expert.layers` | UINT32 | 40 |
+| `ttiom-coded.expert.count` | UINT32 | 384 |
+| `ttiom-coded.source.files` | ARRAY[STRING], 48 | the checkpoint shards, as the Device Pack's `source.files` |
+| `ttiom-coded.tensor.shape` | ARRAY[UINT32], 2n | the logical matrix W `[N, K]` (`nk`): `2304, 5120` for gate and up, `5120, 2304` for down |
+| `ttiom-coded.tensor.source` | ARRAY[STRING], n | the source checkpoint tensors, comma-separated: the `.weight`, then its `.scale` |
+| `ttiom-coded.tensor.source_file` | ARRAY[UINT16], n | index into `ttiom-coded.source.files` |
+| `ttiom-coded.tensor.checksum` | ARRAY[UINT64], 2n | pieced XXH3-128 of each payload, `lo, hi`; zeros until the build finishes, then patched in place (§ Checksum, § Byte order and GGUF rules) |
+| `ttiom-coded.header_pad` | STRING | spaces; the last key |
+
+- n = 46,080. Element i of every per-tensor array describes tensor info i. A reader checks each array's length.
+- A payload's checksum covers exactly its bytes. The manifest's checksum covers the header, bytes [0, D), and so every payload through the checksum array (§ Manifest).
+
+**Decision:** the Device Pack's keys, without `tensor.format`, `tensor.orientation`, `tensor.tile` and `tensor.padded_shape`. *Why:*
+- The file has one form: the pages of § Page layout, of W in `nk`, with E8M0 blocks of 32 along K. The major version fixes it.
+- `tensor.shape` stays. A reader needs N and K to check each tensor's size and to find Ct for the page order, and the small test fixtures use other shapes.
+
+*Rejected:* a per-tensor form code. It would be an enumeration with one value, and a second form changes the page layout, which is a major version anyway.
+
+**Decision:** a reader checks that the Coded Pack belongs to the Device Pack's model (quick check step 3). The check:
+- `general.name` is equal in both files;
+- `config.hf` and `config.inference` are byte-equal to the Device Pack's;
+- `expert.layers` and `expert.count` are equal to the Device Pack's;
+- every source of the Coded Pack's manifest entry (name, size) appears among the Device Pack's sources with the same size.
+
+*Why:* it catches a Coded Pack of another model, another checkpoint revision or another shard set, for the cost of a few header reads. It does not catch a checkpoint of the same shapes and sizes with other values: neither file hashes the checkpoint (§ Manifest, Sources).
+
+*Rejected:* the Device Pack's header checksum stored in the Coded Pack. A Device Pack rebuild, for example by a new converter, would then orphan a valid Coded Pack.
+
+### Tensor order and names
+
+The tensor-info order is the file order. For L = 0…39 and E = 0…383 there are three tensors, named as the Device Pack's expert tensors:
+- `layers.L.ffn.experts.E.w1.weight` (gate);
+- `layers.L.ffn.experts.E.w3.weight` (up);
+- `layers.L.ffn.experts.E.w2.weight` (down).
+
+Tensor i is matrix i mod 3 (0 gate, 1 up, 2 down) of expert ⌊i / 3⌋ mod 384 of layer ⌊i / 1152⌋.
+
+Each tensor is GGUF type `I8` of shape `[P, 1088]` in gguf-py's order (GGUF `ne` = `[1088, P]`). P = N·K / 2048 is the matrix's page count: **`[5760, 1088]`** for every gate, up and down matrix of the model.
+
+**Decision:** the Device Pack's names and order. *Why:*
+- An expert is one contiguous range, so a Promotion is one read, as with the Device Pack (CACHE's single read).
+- The same index formula applies.
+- A tensor name means the same matrix in both packs.
+
+*Rejected:* one tensor per (layer, matrix), which puts an expert's matrices gigabytes apart. A Promotion would then need three reads.
+
+### Page layout
+
+This is the bfp4_b carrier of `.cswd/issues/004-IQUANTS/MXFP4-PROBE/findings.md` § Tile layout, copied here in full.
+
+**The tile grid.** Matrix W `[N, K]` is the checkpoint's orientation (`nk`): rows are the N outputs, and scale blocks of 32 run along K. N must be a multiple of 32 and K a multiple of 64.
+- It has Rt × Ct tiles of 32 × 32, with Rt = N / 32 and Ct = K / 32: 72 × 160 for gate and up, 160 × 72 for down.
+- Tiles are numbered row-major over the grid. Tile (tr, tc) holds W[32tr + i, 32tc + j] for i, j = 0…31.
+- Inside a tile, face f, face row fr, face column fc and the index m = 256f + 16fr + fc are as in § Tile byte layout.
+
+**Pages.** Page p, for 0 ≤ p < Rt·Ct / 2, is payload bytes [1088p, 1088(p + 1)).
+- It holds tiles A = 2p and B = 2p + 1: A = (tr, tc) and B = (tr, tc + 1), with tr = ⌊2p / Ct⌋ and tc = 2p mod Ct.
+- Ct is even, so a page never crosses a tile row.
+
+| Bytes of the page | Content |
+|---|---|
+| 0–511 | A's codes in bfp4_b mantissa order: byte 128f + 8fr + b (b = 0…7) holds tile elements m = 256f + 16fr + 2b (low nibble) and m + 1 (high nibble) |
+| 512–543 | A's exponents: byte 512 + i holds e[i] = s + 1 for tile row i = 0…31, where s is the checkpoint scale byte `.scale[32tr + i, tc]` |
+| 544–575 | B's exponents, the same way: byte 544 + i holds `.scale[32tr + i, tc + 1]` + 1 |
+| 576–1087 | B's codes, as A's |
+
+**Codes.** Code byte 128f + 8fr + b of tile (tr, tc) is checkpoint byte `.weight[32tr + 16⌊f/2⌋ + fr, 16tc + 8(f mod 2) + b]`, with each of its two nibbles mapped in place:
+
+| Checkpoint nibble | Stored nibble |
+|---|---|
+| 5, 6 | 6, 5 (magnitudes 3.0 and 4.0 swap) |
+| 13, 14 | 14, 13 (the same swap, negative sign) |
+| 8 (−0) | 0 (+0) |
+| any other | unchanged |
+
+Each face row of 16 codes is therefore 8 consecutive checkpoint bytes, unchanged apart from the nibble mapping. The sign stays in bit 3, as in both bfp4_b and E2M1.
+
+**Range.** The writer stops on a scale byte outside 3–252 and names the tensor. The decode is exact only inside that range. The checkpoint's 46,080 Routed Expert matrices have 117–127.
+
+**The reader's exponent sections.** The reader (`mxfp4_matmul`'s reader kernel, or a host decode) turns each tile into a bfp4_b tile of § Tile byte layout:
+- the 512 code bytes become its mantissas, unchanged;
+- its 64 face-row exponents come from the tile's 32 e bytes: face 0 rows 0–15 = e[0…15], face 1 = e[0…15], face 2 = e[16…31], face 3 = e[16…31].
+
+**Value.** Read that way, as bfp4_b (W = 3, e = s + 1), a stored magnitude q gives ±q · 2^(s − 128).
+- That is the FP4 value ±v(c) · 2^(s − 127) of the checkpoint code c for q ∈ {0, 1, 2, 3, 4, 6}, which stand for 0, 0.5, 1, 1.5, 2 and 3.
+- For q ∈ {5, 7}, which stand for 4 and 6, it gives 2.5 and 3.5 times 2^(s − 127). The decode corrects them by adding 0x600000 to the fp32 bits of the value, `v += 3·(v & 0x200000)`: mantissa bit 21 is set exactly for these two.
+- −0 decodes as +0.
+
+**Why the nibbles are remapped.** Both changes are forced:
+- With the swap, the decode can tell from the mantissa alone which values need the correction.
+- Blackhole's unpacker reads a bfp4_b mantissa with sign 1 and magnitude 0 as −inf (bf16 `0xFF80`). Before this mapping, that hit 691,866 values of `L0.E0.w1`, all of them −0 codes.
+
+**Example:** element (40, 50) of a gate matrix (Ct = 160).
+- It is in tile t = 1·160 + 1 = 161 = B of page 80, at i = 8, j = 18: f = 1, fr = 8, fc = 2, m = 386.
+- Its code is the low nibble of B's code byte 128 + 64 + 1 = 193. That is page byte 576 + 193 = 769, byte 80·1088 + 769 = 87,809 of the matrix, and it holds the mapped low nibble of `.weight[40, 25]`.
+- Its exponent is page byte 544 + 8 = 552 (byte 87,592 of the matrix): `.scale[40, 1]` + 1.
+
+**Decision:** the bfp4_b carrier, as the Epic's gate chose it (`.cswd/issues/004-IQUANTS/spec.md` § Gate). This document does not reopen it. *Why:*
+- It is lossless: MXFP4-PROBE read 12 whole matrices back from the card bit for bit.
+- It has exactly the checkpoint's bytes: 0 % padding.
+- A page is one NoC read, and every page is 1,088 = 17 × 64 B, so it starts on a DRAM-aligned boundary.
+
+*Rejected:* the c576 form, the bfp4_b tiles themselves. It needs no reader work, but each 544-B tile pads to 576 B: 19,906,560 B per expert.
+
+### Expert regions and example 2
+
+Every matrix is 5,760 pages × 1,088 B = 6,266,880 B = 1,530 × 4096, so no expert region has padding inside or between its matrices.
+- Expert E of layer L starts at off(L, E) = D + (384·L + E) · 18,800,640.
+- Its gate is at off(L, E), its up at off + 6,266,880 and its down at off + 12,533,760.
+- The GGUF tensor-info offsets are these minus D.
+- In general, each matrix takes pad4096(P · 1088) bytes and the formula sums them.
+
+**Example 2:** expert 383 of layer 39 is region 384·39 + 383 = 15,359.
+- off(39, 383) = 16,777,216 + 15,359 × 18,800,640 = 16,777,216 + 288,759,029,760 = 288,775,806,976.
+
+| Matrix | Tensor | Bytes of the file | Tensor-info offset |
+|---|---|---|---|
+| gate | `layers.39.ffn.experts.383.w1.weight` | [288,775,806,976, 288,782,073,856) | 288,759,029,760 |
+| up | `layers.39.ffn.experts.383.w3.weight` | [288,782,073,856, 288,788,340,736) | 288,765,296,640 |
+| down | `layers.39.ffn.experts.383.w2.weight` | [288,788,340,736, 288,794,607,616) | 288,771,563,520 |
+
+It is the last region, and the file ends at its end.
+
+### Sizes
+
+| Part | Bytes |
+|---|---|
+| header, D | 16,777,216 |
+| expert regions, 46,080 matrices | 288,777,830,400 = 15,360 × 18,800,640 |
+| **Coded Pack** | **288,794,607,616** |
+
+The regions are exactly the checkpoint's bytes of the experts' `.weight` (5,898,240 B per matrix) and `.scale` (368,640 B per matrix).
+
 ## Host Variants: the ISTA shards
 
 - The 4 IQ2_XS shards are copied byte for byte under their original names. ttiom never rewrites them.
@@ -661,43 +843,86 @@ The result is 123,008 B. Layer 0 starts with the counts 44,694, 21,957, 108,759 
 
 The real manifest has 7 entries in `files` (the other three ISTA shards look like the first), and the Pack's `sources` lists the 44 checkpoint shards it reads: 2–43, 47 and 48. Written with an indent of 2, it is about 10 KB.
 
+**The Coded Pack's entry.** With the Coded Pack, the manifest has 8 entries and `"version": [1, 1]`. The entry is shaped like the Device Pack's; its `sources` lists the checkpoint shards it reads:
+
+```json
+    {
+      "name": "coded-pack.gguf", "role": "coded-pack", "format": "ttiom-coded", "version": [1, 0],
+      "size": 288794607616, "checksum": "5b1f0c9e8d7a6b5c4d3e2f1a0b9c8d7e",
+      "covers": "header", "header_bytes": 16777216,
+      "sources": [
+        {"name": "model-00002-of-00048.safetensors", "size": 1323858272, "checksum": null}
+      ]
+    }
+```
+
 | Field | Meaning |
 |---|---|
 | `format`, `version` | the manifest's magic and version |
-| `model` | the model name, as in the Pack's and the Engram File's `general.name` |
+| `model` | the model name, as in the Pack's, the Coded Pack's and the Engram File's `general.name` |
 | `created` | UTC creation time, RFC 3339 |
 | `converter` | the converter version, as in the GGUF files' `<arch>.converter` |
 | `checksum.algorithm`, `checksum.piece_bytes` | `xxh3-128` pieced in 268,435,456-byte pieces (§ Checksum) |
-| `files[].name`, `files[].role` | the file name (§ Model Directory) and its role: `device-pack`, `engram`, `ista-shard` or `usage-profile` |
-| `files[].format`, `files[].version` | the file's format and its version: `ttiom-pack`, `ttiom-engram` and `ttiom-usage-profile` with their [major, minor], or `gguf` with [3, 0] for the ISTA shards |
+| `files[].name`, `files[].role` | the file name (§ Model Directory) and its role: `device-pack`, `coded-pack`, `engram`, `ista-shard` or `usage-profile` |
+| `files[].format`, `files[].version` | the file's format and its version: `ttiom-pack`, `ttiom-coded`, `ttiom-engram` and `ttiom-usage-profile` with their [major, minor], or `gguf` with [3, 0] for the ISTA shards |
 | `files[].size` | the size in bytes |
 | `files[].checksum`, `files[].covers` | the checksum's hex form, over the whole file (`file`) or over bytes [0, `header_bytes`) (`header`) |
 | `files[].header_bytes` | for `covers: header`: the data offset D |
 | `files[].sources[]` | the inputs the file was made from: file name, size, and checksum, or `null` where CONVERT did not compute it |
 
 **What each checksum covers:**
-- **The Device Pack and the Engram File:** the manifest's checksum covers the header, bytes [0, D). The header holds every tensor's payload checksum, so the manifest pins every payload through it.
-  - Nothing covers the zero padding between tensors. In v1 every Pack tensor is a multiple of 4096 B and has none; the Engram File's four hash tables leave 14,528 B of padding.
+- **The Device Pack, the Coded Pack and the Engram File:** the manifest's checksum covers the header, bytes [0, D). The header holds every tensor's payload checksum, so the manifest pins every payload through it.
+  - Nothing covers the zero padding between tensors. In v1 every Pack and Coded Pack tensor is a multiple of 4096 B and has none; the Engram File's four hash tables leave 14,528 B of padding.
 - **The ISTA shards and the shipped Usage Profile:** the whole file.
 - **Sources:** CONVERT computes the checksum of each ISTA shard it copies, and the copy must match it. It also hashes the committed profile it copies. It does not hash the checkpoint shards: they are read by tensor ranges, never whole, and hashing the 44 it reads would add a 501 GB read.
 
-**Decision:** the two ttiom GGUF files are covered by their header plus their per-tensor checksums. *Why:*
+**Decision:** the ttiom GGUF files are covered by their header plus their per-tensor checksums. *Why:*
 - The full check hashes each payload exactly once, in parallel by tensor (or by 256 MiB piece within the 105 GB tables), and names the tensor that fails.
 - CONVERT computes the payload checksums while it writes (they go into its journal too) and the manifest's 16 MiB header hash in milliseconds. A whole-file hash would cost a second full read of 632 GB.
 - The quick check can afford to hash the headers.
 
 *Rejected:* whole-file checksums for these two files, which need that second read. A full check would then either read the Pack twice or hash ranges that do not line up with tensors and so cannot name the bad one.
 
+**Decision:** the Coded Pack's entry raises the manifest to version [1, 1], a minor version. *Why:* the entry is an optional addition, and a reader that does not know it can safely ignore it (§ Magic and version). Readers without the Coded Pack check an entry whose name they do not know only generically:
+- LOADER (`read_entries`, `check_files`, `verify_full` in `src/loader/model_dir.cpp`) and `verify` (`_read_entries`, `_check_files`, `_items` in `python/src/ttiom/convert/verify.py`) parse its common fields: name, role, format, version, size, checksum, `covers` and `header_bytes`.
+- Their quick check then requires a regular file of the listed size, at least `header_bytes` long.
+- Their full check hashes its covered range, here the header, against the manifest's checksum.
+
+Such a reader never opens the file, and needs nothing else. *Rejected:* a major version, which would make today's readers refuse a directory that their mode can use unchanged.
+
+**Who writes which version:**
+- The `coded-pack` step writes [1, 1] with the entry.
+- `build` keeps writing [1, 0] without it. So a later `build` drops the entry. Rerunning `coded-pack` with its journal intact then only re-adds the entry, after the checks below.
+
+**Adding the entry** (the `coded-pack` step, after the Coded Pack is complete):
+1. Read `manifest.json`.
+2. Add the Coded Pack's entry, or replace an existing one, and set `"version": [1, 1]`. Every other field and entry stays unchanged.
+3. Write the result to `.ttiom-manifest.json.tmp`.
+4. Against the temporary, run the full check of the Coded Pack (quick check step 3 for it, and every Coded Pack tensor's checksum) and the quick check of the whole directory.
+5. If both pass: fsync the temporary, rename it to `manifest.json`, and fsync the directory.
+
+The step writes only the Coded Pack, its journal `.ttiom-coded-pack.journal` and the manifest. The other files' bytes are untouched.
+
+**Decision:** that check before the rename. *Why:* the step wrote only the Coded Pack, so only its payloads need hashing (289 GB). The quick check of the whole directory proves the rest of the new manifest still matches what is on disk. *Rejected:*
+- a full check of the whole directory, a 787 GB re-read of files the step did not write;
+- a separate manifest file for the Coded Pack, a second root of trust that the checks and LOADER would have to tie to the first.
+
 ### Quick check
 
-At engine startup (`ModelDir::open`). It reads about 22 MB of headers (16 MiB of them the Pack's, 5.3 MB ISTA shard 1's) and no payload:
+At engine startup (`ModelDir::open`). It reads about 22 MB of headers (16 MiB of them the Pack's, 5.3 MB ISTA shard 1's), 16 MiB more with the Coded Pack, and no payload:
 
 1. `manifest.json` parses, `format` is `ttiom-manifest`, and its major version is 1.
 2. Every listed file exists as a regular file of the listed `size`.
-3. The Device Pack and the Engram File:
+3. The Device Pack, the Engram File and, when the manifest lists it, the Coded Pack (in both modes: the check does not know the mode, and the Coded Form mode also requires the entry, `docs/architecture.md` § 5.4):
    - hash bytes [0, D) and compare with the manifest;
    - parse the header: GGUF v3, the right `general.architecture` and a known major version (equal to the manifest's), `general.alignment` 4096, the data section at D, every tensor inside the file, every per-tensor array of the right length.
    - Pack: tensors 0–46,079 are the expert matrices in the order of § Tensor order; each (layer, matrix) has one format, one orientation and one shape over its 384 experts; `ttiom-pack.expert.layers` and `.count` are 40 and 384.
+   - Coded Pack:
+     - tensors 0–46,079 are the expert matrices in the order and with the names of § Coded Pack, Tensor order and names;
+     - each tensor's I8 shape is `[N·K / 2048, 1088]` of its `tensor.shape` `[N, K]`;
+     - each (layer, matrix) has one shape over its 384 experts;
+     - `ttiom-coded.expert.layers` and `.count` equal the Pack's;
+     - the same-model check of § Coded Pack, Keys passes.
    - Engram File: the 6 tensors of § Tensors with their names, types and shapes; `row_bytes`, `rows_per_block` and `block_bytes` are 264, 15 and 4096; each table has ⌈rows / 15⌉ · 4096 bytes.
 4. Each ISTA shard's GGUF header parses as GGUF v3.
    - Every shard: `split.count` (UINT16) = 4, `split.no` (UINT16) matching its name (0 for `-00001-of-00004` … 3 for `-00004-of-00004`), `split.tensors.count` (INT32) = 1,008.
@@ -706,17 +931,19 @@ At engine startup (`ModelDir::open`). It reads about 22 MB of headers (16 MiB of
    - The check does not compare these types with the Pack's formats. A later change of that rule needs no change here, since the Pack records what was written (§ Mapping from the checkpoint).
 5. The shipped Usage Profile's header is valid: magic, major version, 40 layers, 384 experts, count type 1, and the size matches.
 
+**Decision:** the quick check covers the Coded Pack whenever the manifest lists it, whatever the mode. *Why:* LOADER stays free of the mode, a damaged listed file is found at the next startup in either mode, and the cost is one 16 MiB header read. *Rejected:* checking it only in the Coded Form mode, which needs a mode argument in `ModelDir::open`.
+
 ### Full check
 
-`ttiom-convert verify` and LOADER's `ModelDir::verify_full` run it against `manifest.json`. CONVERT also runs it at the end of every build, against the manifest it is about to write: it writes `.ttiom-manifest.json.tmp`, runs the full check with that file in place of `manifest.json`, and renames it to `manifest.json` only if the check passes.
+`ttiom-convert verify` and LOADER's `ModelDir::verify_full` run it against `manifest.json`. CONVERT also runs it at the end of every build, against the manifest it is about to write: it writes `.ttiom-manifest.json.tmp`, runs the full check with that file in place of `manifest.json`, and renames it to `manifest.json` only if the check passes. The `coded-pack` step runs a narrower check before its rename (§ Manifest, Adding the entry).
 
 1. The quick check.
-2. Every tensor of the Device Pack and the Engram File: its pieced XXH3-128 equals its entry in the header's checksum array.
+2. Every tensor of the Device Pack, the Engram File and, when the manifest lists it, the Coded Pack: its pieced XXH3-128 equals its entry in the header's checksum array.
 3. Every `covers: file` entry (the ISTA shards and the shipped profile): the file's pieced XXH3-128 equals the manifest's checksum.
 
 - The work is split into tasks of one tensor, or one 256 MiB piece of a larger tensor or file, run by `threads` workers with direct reads. Piece digests are combined by the pieced definition.
-- It reads 787 GB once, so its time is the SSD's read time.
-- It stops at the first mismatch and names the file, and for the two GGUF files the tensor.
+- It reads 787 GB once, 1,076 GB with the Coded Pack, so its time is the SSD's read time.
+- It stops at the first mismatch and names the file, and for the ttiom GGUF files the tensor.
 - It never looks at `usage-profile.learned` or the `.ttiom-` files.
 
 ## Routing trace

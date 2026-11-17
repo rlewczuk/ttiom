@@ -196,6 +196,23 @@ ttiom_add_test(NAME batch_cancel COMMAND test_engine_model --test-case=batch_can
 # temporaries). Over 22.5 min as a whole (docs/TESTING_MANUAL.md § Recorded exceptions).
 ttiom_add_test(NAME batch_repro COMMAND test_engine_model --test-case=batch_repro
                LABEL model TIMEOUT 5400 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# CODED-BATCH: batch_concurrent's and batch_repro's bodies in the Coded Form mode (cache.expert_form=coded; exit 77
+# without the model's coded-pack.gguf).
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram -- ctest --preset model -R '^batch_concurrent_coded$'
+# 553.9 s of device time (2026-11-17; load 2.2 at start, 14.8 at end, I/O full avg60 0.36 at start, 0.00 at end),
+# 0 MiB written by the case (0.6 MiB of kept lines), 5.9 MiB of tt-metal's logs, besides a cold compile's 81.2 MiB of
+# temporaries and 56.4 MiB of its kernel cache.
+ttiom_add_test(NAME batch_concurrent_coded COMMAND test_engine_model --test-case=batch_concurrent_coded
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^batch_repro_coded$'
+# 1822 s of device time (2026-11-17; engines A 587 s, B0 605 s, B1 630 s, each under 22.5 min; cache_slots 817; load
+# 6.3 at start, 14.7 at end, I/O full avg60 8.6 at start, 0.0 at end), 0 MiB written by the case (1.3 MiB of kept
+# lines), 5.8 MiB of tt-metal's logs, besides 40.6 MiB of kernel-compile temporaries and 19.1 MiB of its kernel
+# cache. Over 22.5 min as a whole (docs/TESTING_MANUAL.md § Recorded exceptions).
+ttiom_add_test(NAME batch_repro_coded COMMAND test_engine_model --test-case=batch_repro_coded
+               LABEL model TIMEOUT 5400 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # BATCH/TESTS' reports (ttiom-eval batch-speed and batch-quality, python/src/ttiom/eval/batch.py; default check
 # python/tests/eval/test_batch.py): each engine a nested scripts/device-run job, which inherits TTIOM_LOCKS_HELD.
 # Exit 0 means the report was written under $TTIOM_DATA_DIR/eval; there is no threshold.

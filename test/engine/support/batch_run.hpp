@@ -434,8 +434,8 @@ inline nlohmann::json cache_slots(const EngineRun& r) {
 
 // batch_repro: run A serves every request concurrently (at start_s), run B the same requests one at a time, each
 // written after the previous final, in b_engines fresh engines of the same configuration; each id's tokens in A
-// equal those in B, and the engines' config events and cache_slots are equal.
-inline void repro(const Rig& rig) {
+// equal those in B, and the engines' config events and cache_slots are equal. Returns run A's cache_slots.
+inline nlohmann::json repro(const Rig& rig) {
     const std::size_t n = rig.prompts.size();
     std::vector<std::string> args = rig.args;
     args.insert(args.end(), rig.repro_args.begin(), rig.repro_args.end());
@@ -503,6 +503,7 @@ inline void repro(const Rig& rig) {
             MESSAGE(rig.name, " repro: B", e, " ", run->seconds, " s");
         }
     }
+    return cache_slots(a);
 }
 
 }  // namespace ttiom::test::engine::batch

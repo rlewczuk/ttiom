@@ -418,10 +418,9 @@ TEST_SUITE("device") {
         CHECK(std::all_of(b.begin() + std::ptrdiff_t{16} * kDim, b.end(), [](float v) { return v == 0.0F; }));
     }
 
-    TEST_CASE("decode scan: a row's output is the same bits alone and among 31 other rows") {
+    TEST_CASE_TEMPLATE(
+        "decode scan: a row's output is the same bits alone and among 31 other rows", F, NativeForm, CodedForm) {
         // 002-ENGINE/BATCH/MOE-ROWS: a row's Hot output must not depend on the other sessions' rows in the step.
-        // Native Form only: Coded Form's is 004-IQUANTS/CODED-BATCH's.
-        using F = NativeForm;
         const std::vector<float> golden = golden_x(100, 32);
         const auto golden_row = [&](int g) {
             return std::span<const float>(golden).subspan(static_cast<std::size_t>(g) * kDim, kDim);

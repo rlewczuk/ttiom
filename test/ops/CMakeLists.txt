@@ -206,3 +206,39 @@ ttiom_add_test(NAME dense_op_index_list_host COMMAND test_ops_index_list --test-
 #   scripts/device-run --device --ram --timeout 450 -- ctest --test-dir build -R '^dense_op_index_list_long$'
 ttiom_add_test(NAME dense_op_index_list_long COMMAND test_ops_index_list --test-case-exclude=partition*,mock*
                LABEL long TIMEOUT 180 LOCKS device)
+
+# mxfp4_matmul (004-IQUANTS/OP-MXFP4-MATMUL): the host decode against the fixture oracle (test/ops/mxfp4_fixture.py).
+if(UV_EXECUTABLE)
+    add_executable(test_ops_mxfp4_matmul
+            test_mxfp4_matmul.cpp
+    )
+
+    set(mxfp4_inputs ${CMAKE_CURRENT_BINARY_DIR}/mxfp4_inputs)  # = TTIOM_MXFP4_INPUTS
+    target_compile_definitions(test_ops_mxfp4_matmul
+        PRIVATE
+            TTIOM_MXFP4_INPUTS="${mxfp4_inputs}"
+    )
+
+    target_link_libraries(test_ops_mxfp4_matmul
+        PRIVATE
+            ttiom_test_main
+            ttiom_devexp_testkit
+    )
+
+    # OUTPUT: 0.2 MiB in the generated-input cache, < 1 s once per machine.
+    ttiom_add_test(NAME mxfp4_fixture
+                   COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/ops/mxfp4_fixture.py
+                           --output ${mxfp4_inputs}
+                   LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+                   OUTPUT ${mxfp4_inputs}
+                   INPUTS ${CMAKE_CURRENT_SOURCE_DIR}/mxfp4_fixture.py ${TTIOM_PYTHON_INPUTS})
+    set_tests_properties(mxfp4_fixture PROPERTIES FIXTURES_SETUP mxfp4_inputs)
+    # The oracle uses no BLAS: numpy's import would start one spinning OpenBLAS thread per core, ~2 s of CPU.
+    set_property(TEST mxfp4_fixture APPEND PROPERTY ENVIRONMENT_MODIFICATION OPENBLAS_NUM_THREADS=set:1)
+
+    # < 1 s, writes nothing.
+    ttiom_add_test(NAME op_mxfp4_matmul_host COMMAND test_ops_mxfp4_matmul --test-suite=host LABEL host)
+    set_tests_properties(op_mxfp4_matmul_host PROPERTIES FIXTURES_REQUIRED mxfp4_inputs)
+else()
+    message(STATUS "uv not found: the mxfp4_matmul fixture and its host tests are not registered")
+endif()

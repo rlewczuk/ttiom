@@ -17,7 +17,7 @@
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
-#include "ttiom/devexp/coded_hot_expert_ffn.hpp"
+#include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/cold_expert_ffn.hpp"
 
 namespace ttiom::moe {
@@ -28,7 +28,7 @@ constexpr std::uint32_t kDim = 5120;
 class RealHot final : public HotSeam {
 public:
     RealHot(ttnn::MeshDevice& device, int max_rows) : ffn_(device, max_rows) {}
-    std::uint64_t scan_bytes(int slots) const override { return CodedHotExpertFfn::scan_bytes(slots); }
+    std::uint64_t scan_bytes(int slots) const override { return HotExpertFfn::scan_bytes(slots); }
     void allocate_scan(std::span<const std::uint16_t> slots) override { ffn_.allocate_scan(slots); }
     int write_picks(int layer, int R, std::span<const HotPick> picks) override {
         return ffn_.write_picks(layer, R, picks);
@@ -38,7 +38,7 @@ public:
     }
 
 private:
-    CodedHotExpertFfn ffn_;
+    HotExpertFfn ffn_;
 };
 
 class RealCold final : public ColdSeam {
@@ -148,7 +148,7 @@ private:
     std::vector<std::byte> zero_host_;
 };
 
-// CodedHotExpertFfn over the Coded Pack's pages (docs/architecture.md § 5.4), the Cold Experts' FFN and MOE's own
+// HotExpertFfn over the Coded Pack's pages (docs/architecture.md § 5.4), the Cold Experts' FFN and MOE's own
 // device work. The constructor asks for the Coded Pack, so a Model Directory without one fails here, at startup step
 // moe, before the device opens.
 class RealBackend final : public Backend {

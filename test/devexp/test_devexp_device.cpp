@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// HotExpertFfn and CodedHotExpertFfn on synthetic slots at real shapes against the host emulation (002-ENGINE/DEVEXP
-// acceptance 1, 3, 4; 004-IQUANTS/CODED-FFN). Native Form: weights N(0, 0.02) rounded to FP4 values per 16 along K,
-// as the Device Variants (ARCH's LoFi is exact only on those), packed by tt-metal once per (format, matrix). Coded
-// Form: N(0, 0.02) rounded per 32 (its scale block), packed by pack_coded once per matrix. Slot s of a matrix holds
-// those pages rotated by a slot-specific number of tile rows, a distinct expert; each form's reference is the
-// emulation on the host decode of its own pages. Inputs are golden s2 ffn.x rows, FP8-rounded. Each case of both
-// forms is a TEST_CASE_TEMPLATE over NativeForm and CodedForm.
+// HotExpertFfn on synthetic Coded Form slots at real shapes against the host emulation (002-ENGINE/DEVEXP
+// acceptance 1, 3, 4; 004-IQUANTS/CODED-FFN). Weights N(0, 0.02) rounded to FP4 values per 32 along K (the Coded
+// Form's scale block), packed by pack_coded once per matrix. Slot s of a matrix holds those pages rotated by a
+// slot-specific number of tile rows, a distinct expert; the reference is the emulation on the host decode of the
+// pages. Inputs are golden s2 ffn.x rows, FP8-rounded.
 
 #include <doctest/doctest.h>
 
@@ -15,12 +13,9 @@
 #include <cstddef>
 #include <cstring>
 #include <future>
-#include <map>
 #include <memory>
 #include <random>
 #include <span>
-#include <stdexcept>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -38,7 +33,6 @@
 #include "emulation.hpp"
 #include "golden.hpp"
 #include "ttiom/dense/step.hpp"
-#include "ttiom/devexp/coded_hot_expert_ffn.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 
 using namespace ttiom;
@@ -49,8 +43,8 @@ namespace {
 
 constexpr int kMaxRows = 128;
 
-// One packing of an FP4-valued N(0, 0.02) matrix, gate and up [2304, 5120], down [5120, 2304]: its pages and their
-// host decode.
+// One packing of an FP4-valued N(0, 0.02) matrix, gate and up [2304, 5120], down [5120, 2304]: its Coded Form pages
+// and their host decode.
 struct Base {
     std::vector<std::byte> pages;
     Matrix weights;
@@ -67,17 +61,6 @@ std::vector<float> normal_weights(int rows, int cols, unsigned seed) {
     return w;
 }
 
-// tt-metal's packing in format.
-Base make_base(TensixFormat format, int matrix) {
-    const int rows = matrix == 2 ? kDim : kInter;
-    const int cols = matrix == 2 ? kInter : kDim;
-    std::vector<float> w = normal_weights(rows, cols, static_cast<unsigned>(10 * matrix + static_cast<int>(format)));
-    round_fp4_per16(w);
-    std::vector<std::byte> pages = pack(w, format, rows, cols);
-    Matrix m = unpack(pages, format, rows, cols);
-    return Base{std::move(pages), std::move(m), rows / 32};
-}
-
 // pack_coded's Coded Form pages.
 Base make_coded_base(int matrix) {
     const int rows = matrix == 2 ? kDim : kInter;
@@ -87,27 +70,6 @@ Base make_coded_base(int matrix) {
     std::vector<std::byte> pages = pack_coded(w, rows, cols);
     Matrix m = decode_coded(pages, rows, cols);
     return Base{std::move(pages), std::move(m), rows / 32};
-}
-
-// The six packings, built on six threads once (~1 s each). The device opens on this thread first: the packers
-// would otherwise create tt-metal's MetalContext, and take UMD's chip mutex, on a worker thread.
-const Base& base(TensixFormat format, int matrix) {
-    static const std::vector<Base> bases = [] {
-        (void)device();
-        std::vector<std::future<Base>> built;
-        for (const TensixFormat f : {TensixFormat::bfp8_b, TensixFormat::bfp4_b}) {
-            for (int m = 0; m < 3; ++m) {
-                built.push_back(std::async(std::launch::async, make_base, f, m));
-            }
-        }
-        std::vector<Base> out;
-        out.reserve(built.size());
-        for (auto& b : built) {
-            out.push_back(b.get());
-        }
-        return out;
-    }();
-    return bases[(format == TensixFormat::bfp8_b ? 0 : 3) + matrix];
 }
 
 // The three Coded Form packings, built on three threads once.
@@ -134,10 +96,8 @@ struct Layer {
 };
 
 // S slots; slot s holds expert order[s] (s when order is empty): expert j's matrices are the bases rotated by
-// rotation(j) tile rows, and its id is id(j). Native Form: the bases of formats gate_up and down, in TILE tensors
-// of those formats. Coded Form: the Coded Form bases in [1, S, 5760, 272] UINT32 ROW_MAJOR tensors, the formats
-// unused.
-Layer make_layer(bool coded, int S, TensixFormat gate_up, TensixFormat down, int seed, std::vector<int> order) {
+// rotation(j) tile rows, and its id is id(j); [1, S, N·K / 2048, 272] UINT32 ROW_MAJOR tensors.
+Layer make_layer(int S, int seed, std::vector<int> order = {}) {
     if (order.empty()) {
         for (int s = 0; s < S; ++s) {
             order.push_back(s);
@@ -145,28 +105,17 @@ Layer make_layer(bool coded, int S, TensixFormat gate_up, TensixFormat down, int
     }
     Layer layer;
     layer.slots.count = static_cast<std::uint16_t>(S);
-    layer.slots.form = coded ? ExpertForm::coded : ExpertForm::native;
-    const std::array<TensixFormat, 3> formats{gate_up, gate_up, down};
-    if (!coded) {
-        layer.slots.formats = formats;
-    }
     layer.experts.resize(S);
     for (int m = 0; m < 3; ++m) {
-        const Base& b = coded ? coded_base(m) : base(formats[m], m);
+        const Base& b = coded_base(m);
         const std::uint32_t rows = m == 2 ? kDim : kInter;
         const std::uint32_t cols = m == 2 ? kInter : kDim;
-        const auto spec = coded ? tt::tt_metal::TensorSpec(
-                                      ttnn::Shape({1, static_cast<std::uint32_t>(S), rows * cols / 2048, 272}),
-                                      tt::tt_metal::TensorLayout(
-                                          ttnn::DataType::UINT32,
-                                          tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
-                                          tt::tt_metal::MemoryConfig{}))
-                                : tt::tt_metal::TensorSpec(
-                                      ttnn::Shape({1, static_cast<std::uint32_t>(S), rows, cols}),
-                                      tt::tt_metal::TensorLayout(
-                                          to_data_type(formats[m]),
-                                          tt::tt_metal::PageConfig(ttnn::Layout::TILE),
-                                          tt::tt_metal::MemoryConfig{}));
+        const tt::tt_metal::TensorSpec spec(
+            ttnn::Shape({1, static_cast<std::uint32_t>(S), rows * cols / 2048, 272}),
+            tt::tt_metal::TensorLayout(
+                ttnn::DataType::UINT32,
+                tt::tt_metal::PageConfig(ttnn::Layout::ROW_MAJOR),
+                tt::tt_metal::MemoryConfig{}));
         ttnn::Tensor t = ttnn::create_device_tensor(spec, &device());
         const auto row_bytes = static_cast<std::ptrdiff_t>(b.pages.size() / b.tile_rows);
         for (int s = 0; s < S; ++s) {
@@ -189,48 +138,24 @@ Layer make_layer(bool coded, int S, TensixFormat gate_up, TensixFormat down, int
     return layer;
 }
 
-// The two implementations under test: the FFN class, its slot form and the template's name.
-struct NativeForm {
-    using Ffn = HotExpertFfn;
-    static constexpr bool coded = false;
-};
-struct CodedForm {
-    using Ffn = CodedHotExpertFfn;
-    static constexpr bool coded = true;
-};
-
-}  // namespace
-
-TYPE_TO_STRING_AS("Native", NativeForm);
-TYPE_TO_STRING_AS("Coded", CodedForm);
-
-namespace {
-
-// The test model of a form: per layer its slots and formats; layer 4 has none (an all-CPU layer); layer 5 holds
-// layer 2's experts in other slots. In Coded Form every layer's slots are Coded Form, and the formats column has no
-// meaning.
-template <class F>
+// The test model: per layer its slots; layer 4 has none (an all-CPU layer); layer 5 holds layer 2's experts in other
+// slots.
 struct Model {
     std::vector<Layer> layers;
-    std::unique_ptr<typename F::Ffn> ffn;
+    std::unique_ptr<HotExpertFfn> ffn;
 };
 
-template <class F>
-Model<F>& model() {
-    static std::unique_ptr<Model<F>> m;
+Model& model() {
+    static std::unique_ptr<Model> m;
     if (!m) {
-        m = std::make_unique<Model<F>>();
-        const auto layer = [](int S, TensixFormat gate_up, TensixFormat down, int seed, std::vector<int> order = {}) {
-            return make_layer(F::coded, S, gate_up, down, seed, std::move(order));
-        };
-        m->layers.push_back(layer(8, TensixFormat::bfp8_b, TensixFormat::bfp8_b, 0));
-        m->layers.push_back(layer(7, TensixFormat::bfp4_b, TensixFormat::bfp4_b, 1));
-        m->layers.push_back(layer(6, TensixFormat::bfp4_b, TensixFormat::bfp8_b, 2));
-        m->layers.push_back(layer(6, TensixFormat::bfp8_b, TensixFormat::bfp4_b, 3));
+        m = std::make_unique<Model>();
+        m->layers.push_back(make_layer(8, 0));
+        m->layers.push_back(make_layer(7, 1));
+        m->layers.push_back(make_layer(6, 2));
+        m->layers.push_back(make_layer(6, 3));
         m->layers.emplace_back();
-        m->layers.back().slots.form = F::coded ? ExpertForm::coded : ExpertForm::native;
-        m->layers.push_back(layer(6, TensixFormat::bfp4_b, TensixFormat::bfp8_b, 2, {5, 3, 1, 4, 0, 2}));
-        m->ffn = std::make_unique<typename F::Ffn>(device(), kMaxRows);
+        m->layers.push_back(make_layer(6, 2, {5, 3, 1, 4, 0, 2}));
+        m->ffn = std::make_unique<HotExpertFfn>(device(), kMaxRows);
         std::vector<std::uint16_t> slots;
         for (const Layer& l : m->layers) {
             slots.push_back(l.slots.count);
@@ -298,18 +223,16 @@ void check_out(int layer_index, const std::vector<float>& got, const std::vector
     CHECK(c.rel_l2 <= 0.03);
 }
 
-template <class F>
 std::vector<float> run_call(int layer_index, int R, const std::vector<float>& x, std::span<const HotPick> picks) {
-    Model<F>& m = model<F>();
+    Model& m = model();
     ttnn::Tensor out = device_out(R);
     m.ffn->run(layer_index, m.layers[layer_index].slots, device_x(x, R), picks, out);
     return to_host(out);
 }
 
 // Runs the call and checks it against the emulation.
-template <class F>
 void check_call(int layer_index, int R, const std::vector<float>& x, std::span<const HotPick> picks) {
-    Model<F>& m = model<F>();
+    Model& m = model();
     const Layer& layer = m.layers[layer_index];
     const ttnn::Tensor x_device = device_x(x, R);
     ttnn::Tensor out = device_out(R);
@@ -320,33 +243,32 @@ void check_call(int layer_index, int R, const std::vector<float>& x, std::span<c
 }  // namespace
 
 TEST_SUITE("device") {
-    TEST_CASE_TEMPLATE("decode: one row with 0 to 6 picks, every layer format", F, NativeForm, CodedForm) {
+    TEST_CASE("decode: one row with 0 to 6 picks") {
         const std::vector<float> x = golden_x(5, 1);
         for (int layer = 0; layer < 4; ++layer) {
             CAPTURE(layer);
             for (int k = 0; k <= 6; ++k) {
                 CAPTURE(k);
-                check_call<F>(layer, 32, x, picks_for(model<F>().layers[layer], 1, k, k));
+                check_call(layer, 32, x, picks_for(model().layers[layer], 1, k, k));
             }
         }
     }
 
-    TEST_CASE_TEMPLATE("a layer without slots writes zeros", F, NativeForm, CodedForm) {
+    TEST_CASE("a layer without slots writes zeros") {
         const std::vector<float> x = golden_x(5, 1);
-        check_call<F>(4, 32, x, {});
+        check_call(4, 32, x, {});
     }
 
-    TEST_CASE_TEMPLATE("score window: 16 rows with 6 picks each, every layer format", F, NativeForm, CodedForm) {
+    TEST_CASE("score window: 16 rows with 6 picks each") {
         const std::vector<float> x = golden_x(20, 16);
         for (int layer = 0; layer < 4; ++layer) {
             CAPTURE(layer);
-            check_call<F>(layer, 32, x, picks_for(model<F>().layers[layer], 16, 6, layer));
+            check_call(layer, 32, x, picks_for(model().layers[layer], 16, 6, layer));
         }
     }
 
-    TEST_CASE_TEMPLATE(
-        "other active slots after a call, eager and replayed from a trace: no stale places", F, NativeForm, CodedForm) {
-        Model<F>& m = model<F>();
+    TEST_CASE("other active slots after a call, eager and replayed from a trace: no stale places") {
+        Model& m = model();
         const Layer& layer = m.layers[0];
         const std::vector<float> x = golden_x(40, 2);
         const std::vector<HotPick> first{
@@ -379,27 +301,26 @@ TEST_SUITE("device") {
         }
     }
 
-    TEST_CASE_TEMPLATE(
-        "prefill chunk: 128 rows with 6 picks each, in several passes, every layer format", F, NativeForm, CodedForm) {
+    TEST_CASE("prefill chunk: 128 rows with 6 picks each, in several passes") {
         // Layer 0 has 8 slots: every slot gets 96 of the 128 rows, 2 groups of 128 rows fit a pass (2R = 256): 4
         // passes; layers 1-3 have 6 or 7.
         const std::vector<float> x = golden_x(0, kMaxRows);
         for (int layer = 0; layer < 4; ++layer) {
             CAPTURE(layer);
-            check_call<F>(layer, kMaxRows, x, picks_for(model<F>().layers[layer], kMaxRows, 6, layer));
+            check_call(layer, kMaxRows, x, picks_for(model().layers[layer], kMaxRows, 6, layer));
         }
     }
 
-    TEST_CASE_TEMPLATE("a prefill chunk without picks writes zeros", F, NativeForm, CodedForm) {
+    TEST_CASE("a prefill chunk without picks writes zeros") {
         const std::vector<float> x = golden_x(0, kMaxRows);
         // device_out() fills out with 7s; the first call leaves passes in the prefill tables.
-        (void)run_call<F>(3, kMaxRows, x, picks_for(model<F>().layers[3], kMaxRows, 6, 0));
-        check_call<F>(3, kMaxRows, x, {});
-        check_call<F>(4, kMaxRows, x, {});
+        (void)run_call(3, kMaxRows, x, picks_for(model().layers[3], kMaxRows, 6, 0));
+        check_call(3, kMaxRows, x, {});
+        check_call(4, kMaxRows, x, {});
     }
 
-    TEST_CASE_TEMPLATE("prefill and the 32-row path agree on the same rows and picks", F, NativeForm, CodedForm) {
-        Model<F>& m = model<F>();
+    TEST_CASE("prefill and the 32-row path agree on the same rows and picks") {
+        Model& m = model();
         const Layer& layer = m.layers[2];
         const std::vector<float> x = golden_x(60, 16);
         const std::vector<HotPick> picks = picks_for(layer, 16, 6, 1);
@@ -418,8 +339,7 @@ TEST_SUITE("device") {
         CHECK(std::all_of(b.begin() + std::ptrdiff_t{16} * kDim, b.end(), [](float v) { return v == 0.0F; }));
     }
 
-    TEST_CASE_TEMPLATE(
-        "decode scan: a row's output is the same bits alone and among 31 other rows", F, NativeForm, CodedForm) {
+    TEST_CASE("decode scan: a row's output is the same bits alone and among 31 other rows") {
         // 002-ENGINE/BATCH/MOE-ROWS: a row's Hot output must not depend on the other sessions' rows in the step.
         const std::vector<float> golden = golden_x(100, 32);
         const auto golden_row = [&](int g) {
@@ -427,10 +347,10 @@ TEST_SUITE("device") {
         };
         for (int layer = 0; layer < 4; ++layer) {
             CAPTURE(layer);
-            const Layer& l = model<F>().layers[layer];
+            const Layer& l = model().layers[layer];
             const std::vector<HotPick> mine = picks_for(l, 1, 6, 0);
             const std::vector<float> alone =
-                run_call<F>(layer, 32, std::vector<float>(golden.begin(), golden.begin() + kDim), mine);
+                run_call(layer, 32, std::vector<float>(golden.begin(), golden.begin() + kDim), mine);
             const std::vector<HotPick> others = picks_for(l, 32, 6, layer);  // with 6+ picks each, every slot active
             for (const int t : {0, 17, 31}) {
                 CAPTURE(t);
@@ -449,7 +369,7 @@ TEST_SUITE("device") {
                         picks.push_back(p);
                     }
                 }
-                const std::vector<float> among = run_call<F>(layer, 32, x, picks);
+                const std::vector<float> among = run_call(layer, 32, x, picks);
                 CHECK(
                     // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact rows wanted
                     std::memcmp(
@@ -458,25 +378,24 @@ TEST_SUITE("device") {
         }
     }
 
-    TEST_CASE_TEMPLATE("a repeated call and permuted picks give the same bits", F, NativeForm, CodedForm) {
-        const Layer& layer = model<F>().layers[0];
+    TEST_CASE("a repeated call and permuted picks give the same bits") {
+        const Layer& layer = model().layers[0];
         std::mt19937 rng(11);
         for (const auto [R, rows] : {std::pair{32, 1}, std::pair{32, 16}, std::pair{kMaxRows, kMaxRows}}) {
             CAPTURE(R);
             const std::vector<float> x = golden_x(3, rows);
             std::vector<HotPick> picks = picks_for(layer, rows, 6, 2);
-            const std::vector<float> first = run_call<F>(0, R, x, picks);
-            CHECK(run_call<F>(0, R, x, picks) == first);
+            const std::vector<float> first = run_call(0, R, x, picks);
+            CHECK(run_call(0, R, x, picks) == first);
             std::shuffle(picks.begin(), picks.end(), rng);
-            CHECK(run_call<F>(0, R, x, picks) == first);
+            CHECK(run_call(0, R, x, picks) == first);
         }
     }
 
-    TEST_CASE_TEMPLATE(
-        "experts in other slots: the same bits per pick, rows within fp32 summation order", F, NativeForm, CodedForm) {
+    TEST_CASE("experts in other slots: the same bits per pick, rows within fp32 summation order") {
         // Layer 5 holds layer 2's experts: expert j of layer 2's slot j sits in layer 5's slot at(j).
-        const Layer& two = model<F>().layers[2];
-        const Layer& five = model<F>().layers[5];
+        const Layer& two = model().layers[2];
+        const Layer& five = model().layers[5];
         auto at = [&](int slot) {
             const auto it = std::find(five.ids.begin(), five.ids.end(), two.ids[slot]);
             REQUIRE(it != five.ids.end());
@@ -493,13 +412,13 @@ TEST_SUITE("device") {
             const std::vector<float> x = golden_x(9, 1);
             for (std::int16_t slot = 0; slot < 6; ++slot) {
                 const std::vector<HotPick> one{{0, two.ids[slot], slot, 0.37F}};
-                CHECK(run_call<F>(2, R, x, one) == run_call<F>(5, R, x, moved(one)));
+                CHECK(run_call(2, R, x, one) == run_call(5, R, x, moved(one)));
             }
             const int rows = R == 32 ? 16 : kMaxRows;
             const std::vector<float> xs = golden_x(30, rows);
             const std::vector<HotPick> picks = picks_for(two, rows, 6, 4);
-            const std::vector<float> a = run_call<F>(2, R, xs, picks);
-            const std::vector<float> b = run_call<F>(5, R, xs, moved(picks));
+            const std::vector<float> a = run_call(2, R, xs, picks);
+            const std::vector<float> b = run_call(5, R, xs, moved(picks));
             double worst = 0;
             for (int r = 0; r < rows; ++r) {
                 const auto row = [&](const std::vector<float>& v) {
@@ -512,7 +431,7 @@ TEST_SUITE("device") {
         }
     }
 
-    TEST_CASE_TEMPLATE("300 calls of mixed shapes leave the allocator's totals unchanged", F, NativeForm, CodedForm) {
+    TEST_CASE("300 calls of mixed shapes leave the allocator's totals unchanged") {
         // Per layer one pick set per shape, so that the warm-up compiles every program the calls use (a program's
         // first run allocates its kernel binaries); the calls then cycle through layers and shapes: 1 in 25 a
         // 128-row prefill chunk, 1 in 5 a 16-row window, the rest decode with 0-6 picks. 25 and 5 are coprime with
@@ -520,7 +439,7 @@ TEST_SUITE("device") {
         // 300 calls, not DEVEXP Acceptance 4's 1,000: every layer x shape x pick count several times
         // (002-ENGINE/DEVEXP-1000-CALLS-OVER-5S).
         constexpr int kCalls = 300;
-        Model<F>& m = model<F>();
+        Model& m = model();
         struct Sets {
             std::vector<std::vector<HotPick>> decode;  // by pick count
             std::vector<HotPick> window, chunk;
@@ -565,14 +484,14 @@ TEST_SUITE("device") {
 }
 
 TEST_SUITE("device") {
-    TEST_CASE_TEMPLATE("scan_bytes equals what allocate_scan takes for a layer of 7 slots", F, NativeForm, CodedForm) {
+    TEST_CASE("scan_bytes equals what allocate_scan takes for a layer of 7 slots") {
         // max_rows 32: no prefill buffers or tables. The layer's mask and weights tables are measured by allocating
         // tensors of their specs; the rest of allocate_scan's allocation is the scan buffers.
         constexpr std::uint32_t kSlots = 7;
         auto& d = device();
         std::size_t scan_alloc = 0;
         {
-            typename F::Ffn ffn(d, 32);
+            HotExpertFfn ffn(d, 32);
             const auto [b, a] = test::dense::allocation_around(
                 d, [&] { ffn.allocate_scan(std::vector<std::uint16_t>{kSlots}); }, "allocate_scan");
             scan_alloc = a.dram - b.dram;
@@ -628,28 +547,14 @@ TEST_SUITE("device") {
             unit = 4096 * banks / probe_bytes;
         }
         MESSAGE("allocate_scan ", scan_alloc, ", tables ", tables, ", unit x", unit);
-        CHECK((scan_alloc - tables) * unit == F::Ffn::scan_bytes(kSlots));
-    }
-
-    TEST_CASE_TEMPLATE("the other form's slot tensors are refused", F, NativeForm, CodedForm) {
-        Model<F>& m = model<F>();
-        SlotTensors other = m.layers[0].slots;
-        other.form = F::coded ? ExpertForm::native : ExpertForm::coded;
-        const ttnn::Tensor x = device_x(golden_x(5, 1), 32);
-        ttnn::Tensor out = device_out(32);
-        const std::vector<HotPick> picks = picks_for(m.layers[0], 1, 2, 0);
-        CHECK_THROWS_AS(m.ffn->run(0, other, x, picks, out), std::invalid_argument);
-        CHECK_THROWS_AS(m.ffn->enqueue(0, other, x, out), std::invalid_argument);
-        const std::vector<float> got = to_host(out);
-        CHECK(std::all_of(got.begin(), got.end(), [](float v) { return v == 7.0F; }));  // nothing enqueued
+        CHECK((scan_alloc - tables) * unit == HotExpertFfn::scan_bytes(kSlots));
     }
 }
 
 TEST_SUITE("device") {
-    TEST_CASE_TEMPLATE(
-        "decode device time, printed: a traced call with 0 and 6 active slots", F, NativeForm, CodedForm) {
+    TEST_CASE("decode device time, printed: a traced call with 0 and 6 active slots") {
         // Not a bound: the numbers of docs/architecture.md § 5.2 (Debug packages; trace replays, so no host time).
-        Model<F>& m = model<F>();
+        Model& m = model();
         auto& d = device();
         const ttnn::Tensor x = device_x(golden_x(5, 1), 32);
         ttnn::Tensor out = device_out(32);
@@ -677,12 +582,7 @@ TEST_SUITE("device") {
                 layer,
                 " (",
                 l.slots.count,
-                " slots, ",
-                std::string(
-                    F::coded     ? "Coded Form"
-                    : layer == 0 ? "bfp8_b"
-                                 : "bfp4_b"),
-                "): ",
+                " slots, Coded Form): ",
                 us[0],
                 " us with 0 active, ",
                 us[1],
@@ -695,8 +595,7 @@ TEST_SUITE("device") {
 
 TEST_SUITE("long") {
     TEST_CASE("prefill chunk of DENSE's prefill rows (2,048) with 6 picks each") {
-        using F = NativeForm;  // Coded Form's is optional (004-IQUANTS/CODED-FFN exclusions)
-        Model<F>& m = model<F>();
+        Model& m = model();
         const int R = dense::Config{}.chunk_tokens;
         HotExpertFfn ffn(device(), R);
         std::vector<std::uint16_t> slots;

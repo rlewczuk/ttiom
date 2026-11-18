@@ -11,7 +11,7 @@
 
 namespace ttiom::moe {
 
-// The real Backend: CodedHotExpertFfn and the ExpertCache on the Model Directory's Coded Pack (docs/architecture.md
+// The real Backend: HotExpertFfn and the ExpertCache on the Model Directory's Coded Pack (docs/architecture.md
 // § 5.4), ColdExpertFfn (from its Host Variants) and MOE's TTNN buffers on the device that bind() gives. It throws
 // LoadError when the Model Directory has no Coded Pack. References outlive it.
 std::unique_ptr<Backend> make_backend(const ModelDir&, host::ThreadPool&, const ExpertCacheConfig&);

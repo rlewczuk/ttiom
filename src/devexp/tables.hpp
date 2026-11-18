@@ -52,8 +52,10 @@ private:
 // The prefill shape's grouped rows (ARCH § 5.2): each picked slot's rows, ascending, in groups of at most
 // kMaxGroupRows (larger groups split: the GEMM's per-core M stays small), the groups in ascending slot order,
 // cut into passes greedily. A pass of n groups pads them to n' x Mg rows: Mg the power of two in [32, 128] that
-// holds its largest group, n' the power of two >= n but at most min(slots, 2R / Mg) (indexed sparse_matmul takes at
-// most `slots` group ids), so a pass holds at most ARCH's 2R grouped rows and the programs stay few.
+// holds its largest group, n' the power of two >= n but at most min(slots, 2R / Mg), so a pass holds at most ARCH's
+// 2R grouped rows and the programs stay few. mxfp4_matmul's grouped mode takes any group count but reads group g
+// from slot select[g], which must be below `slots` (higher indices read outside the slot range): padding groups
+// repeat a real group's slot. The n' <= slots bound is kept as the grouping rule, not required by the op.
 inline constexpr int kMaxGroupRows = 128;
 inline constexpr int kMaxRowPicks = 6;  // per row in the prefill shape: the tables hold that many
 

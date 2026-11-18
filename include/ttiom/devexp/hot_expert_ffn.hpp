@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The Hot Experts' FFN of one layer on the device (002-ENGINE/DEVEXP): for each row, the gate-weighted sum of its
-// Hot picks' expert outputs, computed from the Expert Cache's slot tensors. A host part writes the pick tables
-// (MoE route) and a device part enqueues the FFN (MoE hot); docs/architecture.md §§ 1.5, 3.4, 4.3, 5.2.
+// Hot picks' expert outputs, computed from the Expert Cache's Coded Form slot tensors, its GEMMs
+// ttiom::ops::mxfp4_matmul over the Coded Pack's pages (004-IQUANTS/CODED-FFN). A host part writes the pick tables
+// (MoE route) and a device part enqueues the FFN (MoE hot); docs/architecture.md §§ 1.5, 3.4, 4.3, 5.2, 5.5.
 
 #pragma once
 
@@ -48,6 +49,7 @@ public:
     int write_picks(int layer, int R, std::span<const HotPick> picks);
     // Device part (MoE hot): only enqueues device work, on the calling (step) thread; at R = 32 the same ops on the
     // same buffers whatever the picks, so DENSE captures it in segment B_L.
+    // slots: Coded Form, [1, count, 5760, 272] UINT32 ROW_MAJOR per matrix.
     // x_fp8: bf16 [1, 1, R, 5120] TILE, already FP8-rounded.
     // out: fp32 [1, 1, R, 5120] TILE, preallocated by the caller and overwritten:
     //      row r = sum over r's picks of weight * FFN_slot(x_fp8[r]), in ascending slot order; rows without picks

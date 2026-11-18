@@ -3,7 +3,7 @@
 // MoeStep's hook phases called directly, without a LayerStack (002-ENGINE/MOE/DIRECT, the Epic's acceptance items 2
 // and 3): golden s2's calls at dense-fast's layers (4 decode steps, a Score Window of the last 16 prompt rows, the
 // 200-row prompt as one prefill chunk), one MoeStep per (layer, placement) with slots only at that layer. Checked:
-// the routed output against separate CodedHotExpertFfn::run and ColdExpertFfn::run calls on the same split; all Hot
+// the routed output against separate HotExpertFfn::run and ColdExpertFfn::run calls on the same split; all Hot
 // against the golden routed output, with DEVEXP's emulation on the Coded Pack's experts as the yardstick; all Cold
 // against REF-ISTA's dumps; budget 0 against all Cold, bit for bit. REF-ISTA's full dumps hold the same rows as s2 (the
 // "calls" case), so one call set serves as both. TTIOM_MOE_DIRECT_LAYERS (a comma list) narrows the layers while
@@ -45,13 +45,13 @@
 #include "moe_stack.hpp"
 #include "ref_dump.hpp"
 #include "test_paths.hpp"
-#include "ttiom/devexp/coded_hot_expert_ffn.hpp"
+#include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/cold_expert_ffn.hpp"
 
 namespace moe = ttiom::test::moe;
 namespace devexp = ttiom::test::devexp;
 namespace placement = ttiom::placement;
-using ttiom::CodedHotExpertFfn;
+using ttiom::HotExpertFfn;
 using ttiom::HotPick;
 using ttiom::MoeStep;
 using ttiom::dense::Mode;
@@ -364,14 +364,14 @@ std::unique_ptr<moe::MoeStepKit> forced_kit(int layer, const std::vector<int>& e
     return kit({.moe = {.forced = moe::forced_placement(hot)}});
 }
 
-// The test's own CodedHotExpertFfn for a placement's slot counts at the selected layers (allocate_scan needs each
+// The test's own HotExpertFfn for a placement's slot counts at the selected layers (allocate_scan needs each
 // layer's exact count), allocated before the placement's first prepare().
-std::unique_ptr<CodedHotExpertFfn> host_hot_ffn(std::vector<int> (*placement)(int)) {
+std::unique_ptr<HotExpertFfn> host_hot_ffn(std::vector<int> (*placement)(int)) {
     std::vector<std::uint16_t> slots(kLayers, 0);
     for (const int l : layers()) {
         slots[l] = static_cast<std::uint16_t>(placement(l).size());
     }
-    auto f = std::make_unique<CodedHotExpertFfn>(device(), kChunk);
+    auto f = std::make_unique<HotExpertFfn>(device(), kChunk);
     f->allocate_scan(slots);
     return f;
 }
@@ -404,7 +404,7 @@ struct LayerRun {
     std::uint16_t slots = 0;
 };
 
-LayerRun run_placement(int layer, const std::vector<int>& experts, CodedHotExpertFfn* hot_ffn, Times& times) {
+LayerRun run_placement(int layer, const std::vector<int>& experts, HotExpertFfn* hot_ffn, Times& times) {
     CAPTURE(layer);
     LayerRun run;
     const auto t0 = Clock::now();

@@ -13,7 +13,6 @@
 #include <filesystem>
 #include <fstream>
 #include <ios>
-#include <set>
 #include <stdexcept>
 #include <span>
 #include <string>
@@ -100,14 +99,10 @@ TEST_SUITE("host") {
         using tt::tt_metal::DataType;
         CHECK(ttiom::to_data_type(TensixFormat::bf16) == DataType::BFLOAT16);
         CHECK(ttiom::to_data_type(TensixFormat::fp32) == DataType::FLOAT32);
-        CHECK(ttiom::to_data_type(TensixFormat::bfp8_b) == DataType::BFLOAT8_B);
-        CHECK(ttiom::to_data_type(TensixFormat::bfp4_b) == DataType::BFLOAT4_B);
         CHECK(ttiom::tile_bytes(TensixFormat::bf16) == 2048);
         CHECK(ttiom::tile_bytes(TensixFormat::fp32) == 4096);
-        CHECK(ttiom::tile_bytes(TensixFormat::bfp8_b) == 1088);
-        CHECK(ttiom::tile_bytes(TensixFormat::bfp4_b) == 576);
-        CHECK_THROWS_AS(ttiom::to_data_type(TensixFormat{4}), std::invalid_argument);
-        CHECK_THROWS_AS(ttiom::tile_bytes(TensixFormat{4}), std::invalid_argument);
+        CHECK_THROWS_AS(ttiom::to_data_type(TensixFormat{2}), std::invalid_argument);
+        CHECK_THROWS_AS(ttiom::tile_bytes(TensixFormat{2}), std::invalid_argument);
     }
 
     TEST_CASE("pack: the synthetic Pack is well-formed") {
@@ -121,31 +116,13 @@ TEST_SUITE("host") {
         CHECK(!pad.empty());
         CHECK(pad.find_first_not_of(' ') == std::string::npos);
 
-        std::uint64_t bfp_tiles = 0;
         std::size_t head_padding = 0, norm_padding = 0, scale_padding = 0;
         for (const auto& t : pack_record()["tensors"]) {
             const auto name = t["name"].get<std::string>();
             CAPTURE(name);
             const auto format = t["format"].get<int>();
+            REQUIRE((format == 0 || format == 1));
             const auto bytes = read_file(path, t["offset"], t["size"]);
-            if (format == 2 || format == 3) {  // bfp8_b, bfp4_b
-                const std::size_t tile_bytes = format == 2 ? 1088 : 576;
-                REQUIRE(bytes.size() % tile_bytes == 0);
-                for (std::size_t at = 0; at < bytes.size(); at += tile_bytes, ++bfp_tiles) {
-                    for (std::size_t e = 0; e < 64; ++e) {
-                        if (bytes[at + e] < 120 || bytes[at + e] > 134) {
-                            FAIL_CHECK("exponent " << int(bytes[at + e]) << " at byte " << at + e);
-                        }
-                    }
-                    for (std::size_t k = at + 64; k < at + tile_bytes; ++k) {
-                        const std::uint8_t b = bytes[k];
-                        if (format == 2 ? b == 0x80 : ((b & 0x0F) == 0x8 || (b >> 4) == 0x8)) {
-                            FAIL_CHECK("mantissa -0 at byte " << k);
-                        }
-                    }
-                }
-                continue;
-            }
             if (t["tile"] == json::array({0, 0, 0, 0})) {
                 continue;  // row-major: no padding
             }
@@ -180,21 +157,15 @@ TEST_SUITE("host") {
         }
         const auto layers = pack_record()["layers"].get<std::size_t>();
         const auto hidden = record()["shape"]["hidden"].get<std::size_t>();
-        CHECK(bfp_tiles > 0);
         CHECK(head_padding == hidden * (1024 - 1000));   // columns 1000-1023
         CHECK(norm_padding == layers * 31 * hidden);     // rows 1-31
         CHECK(scale_padding == layers * (32 * 32 - 3));  // rows 1-31 and columns 3-31 of row 0
 
-        // The four (gate and up, down) format pairs of § Expert regions occur.
-        const auto experts = pack_record()["experts"].get<std::size_t>();
-        const auto& tensors = pack_record()["tensors"];
-        std::set<std::pair<int, int>> pairs;
-        for (std::size_t l = 0; l < layers; ++l) {
-            const auto& gate = tensors[3 * l * experts];
-            CHECK(gate["format"] == tensors[3 * l * experts + 1]["format"]);
-            pairs.emplace(gate["format"].get<int>(), tensors[3 * l * experts + 2]["format"].get<int>());
+        // No Routed Experts (§ Device Pack), but their shape keys.
+        for (const auto& t : pack_record()["tensors"]) {
+            CHECK(t["name"].get<std::string>().find(".ffn.experts.") == std::string::npos);
         }
-        CHECK(pairs == std::set<std::pair<int, int>>{{3, 3}, {3, 2}, {2, 3}, {2, 2}});
+        CHECK(reader.get<std::uint32_t>("ttiom-pack.version_major") == 2);
     }
 
     TEST_CASE("pack: open gives the record's tensors in file order") {
@@ -206,24 +177,9 @@ TEST_SUITE("host") {
         CHECK(pack().metadata().path() == pack_path());
     }
 
-    TEST_CASE("pack: open gives the record's experts") {
-        REQUIRE(pack().layers() == pack_record()["layers"].get<int>());
-        REQUIRE(pack().experts() == pack_record()["experts"].get<int>());
-        const auto& tensors = pack_record()["tensors"];
-        for (const auto& region : pack_record()["expert_regions"]) {
-            const int l = region["layer"].get<int>(), e = region["expert"].get<int>();
-            CAPTURE(l);
-            CAPTURE(e);
-            const auto& expert = pack().expert(l, e);
-            CHECK(
-                expert.bytes ==
-                ttiom::FileRange{0, region["offset"].get<std::uint64_t>(), region["size"].get<std::uint64_t>()});
-            const std::size_t first = 3 * (static_cast<std::size_t>(l) * pack().experts() + e);
-            for (std::size_t m = 0; m < 3; ++m) {
-                check_tensor(expert.matrices[m], tensors[first + m]);
-            }
-        }
-        CHECK(pack_record()["expert_regions"].size() == static_cast<std::size_t>(pack().layers() * pack().experts()));
+    TEST_CASE("pack: open gives the model's MoE shape") {
+        CHECK(pack().layers() == pack_record()["layers"].get<int>());
+        CHECK(pack().experts() == pack_record()["experts"].get<int>());
     }
 
     TEST_CASE("pack: open finds each tensor by name") {
@@ -233,7 +189,7 @@ TEST_SUITE("host") {
             REQUIRE(found != nullptr);
             CHECK(found == &t);
         }
-        CHECK(pack().find("layers.0.ffn.experts.0.w4.weight") == nullptr);
+        CHECK(pack().find("layers.0.ffn.experts.0.w1.weight") == nullptr);
         CHECK(pack().find("") == nullptr);
     }
 
@@ -247,10 +203,6 @@ TEST_SUITE("host") {
 
     TEST_CASE("pack: open refuses out-of-range indices") {
         const auto& p = pack();
-        CHECK_THROWS_AS(p.expert(-1, 0), std::out_of_range);
-        CHECK_THROWS_AS(p.expert(p.layers(), 0), std::out_of_range);
-        CHECK_THROWS_AS(p.expert(0, p.experts()), std::out_of_range);
-        CHECK_THROWS_AS(p.expert(0, -1), std::out_of_range);
         CHECK_THROWS_AS(p.reader(1), std::out_of_range);
         CHECK(p.reader(0).path() == pack_path());
         ttiom::io::AlignedBuffer buf;
@@ -260,18 +212,16 @@ TEST_SUITE("host") {
     TEST_CASE("pack: open keeps references valid across a move") {
         auto first = DevicePack::open(pack_path());
         const auto* tensors = first.tensors().data();
-        const auto* expert = &first.expert(0, 0);
         const auto* metadata = &first.metadata();
         DevicePack moved(std::move(first));
         CHECK(moved.tensors().data() == tensors);
-        CHECK(&moved.expert(0, 0) == expert);
         CHECK(&moved.metadata() == metadata);
         auto assigned = DevicePack::open(pack_path());
         assigned = std::move(moved);
         CHECK(assigned.tensors().data() == tensors);
     }
 
-    TEST_CASE("pack: read gives every tensor and expert as stored, 4096-aligned") {
+    TEST_CASE("pack: read gives every tensor as stored, 4096-aligned") {
         const auto path = pack_path();
         ttiom::io::AlignedBuffer buf;
         const auto check_range = [&](const ttiom::FileRange& range) {
@@ -286,11 +236,6 @@ TEST_SUITE("host") {
         };
         for (const auto& t : pack().tensors()) {
             check_range(t.bytes);
-        }
-        for (int l = 0; l < pack().layers(); ++l) {
-            for (int e = 0; e < pack().experts(); ++e) {
-                check_range(pack().expert(l, e).bytes);
-            }
         }
     }
 
@@ -322,8 +267,8 @@ TEST_SUITE("host") {
             std::filesystem::path path;
             ~Restore() { ttiom::test::loader::restore(path, pack_path()); }
         } const restore{copy};
-        const auto& target = pack().tensors()[4];  // layer 0, expert 1, up
-        REQUIRE(target.name == "layers.0.ffn.experts.1.w3.weight");
+        const auto& target = pack().tensors()[1];
+        REQUIRE(target.name == "layers.0.ffn.gate.weight");
         {
             std::fstream f(copy, std::ios::binary | std::ios::in | std::ios::out);
             const auto at = static_cast<std::streamoff>(target.bytes.offset + target.bytes.size / 3);
@@ -335,9 +280,9 @@ TEST_SUITE("host") {
             REQUIRE(f);
         }
         const auto flipped = DevicePack::open(copy);
-        CHECK_FALSE(flipped.verify(flipped.tensors()[4]));
-        CHECK(flipped.verify(flipped.tensors()[3]));
-        CHECK(flipped.verify(flipped.tensors()[5]));
+        CHECK_FALSE(flipped.verify(flipped.tensors()[1]));
+        CHECK(flipped.verify(flipped.tensors()[0]));
+        CHECK(flipped.verify(flipped.tensors()[2]));
     }
 
     TEST_CASE("pack: verify from 8 threads on one DevicePack") {
@@ -361,7 +306,7 @@ TEST_SUITE("host") {
 
     TEST_CASE("pack: variants open or throw LoadError naming the file and the item") {
         const auto& variants = pack_record()["variants"];
-        REQUIRE(variants.size() == 15);
+        REQUIRE(variants.size() == 13);
         for (const auto& [name, variant] : variants.items()) {
             SUBCASE(name.c_str()) {
                 const auto path = fixture(variant["file"].get<std::string>());

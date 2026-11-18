@@ -429,12 +429,40 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("modeldir: an entry of an unknown major throws naming the file and both majors") {
-        for (const std::string& name : {pack_name, engram_name, profile_name}) {
+        // (file, major in the entry, the major this reader knows); a Pack entry [1, 0] is an old Pack.
+        for (const auto& [name, major, known] :
+             {std::tuple{pack_name, 1, 2},
+              std::tuple{pack_name, 3, 2},
+              std::tuple{engram_name, 2, 1},
+              std::tuple{profile_name, 2, 1}}) {
             CAPTURE(name);
+            CAPTURE(major);
             const ModelCopy copy;
-            edit_manifest(copy, [&](json& m) { entry(m, name)["version"] = {2, 0}; });
-            require_throws_naming([&] { copy.open(); }, {"manifest.json", name, "2", "1"});
+            edit_manifest(copy, [&](json& m) { entry(m, name)["version"] = {major, 0}; });
+            require_throws_naming(
+                [&] { copy.open(); },
+                {"manifest.json",
+                 name,
+                 "version major " + std::to_string(major) + ", this reader knows " + std::to_string(known)});
         }
+    }
+
+    TEST_CASE("modeldir: an old Pack header behind a [2, 0] entry throws naming the file and both majors") {
+        const ModelCopy copy;
+        // ttiom-pack.version_major's UINT32 value follows the key and its u32 type.
+        const std::string key = "ttiom-pack.version_major";
+        std::string header(4096, '\0');
+        {
+            std::ifstream f(copy / pack_name, std::ios::binary);
+            REQUIRE(f.read(header.data(), static_cast<std::streamsize>(header.size())));
+        }
+        const auto at = header.find(key);
+        REQUIRE(at != std::string::npos);
+        const std::uint64_t value = at + key.size() + 4;
+        REQUIRE(get_byte(copy / pack_name, value) == 2);
+        set_byte(copy / pack_name, value, 1);
+        refresh_entry(copy, pack_name);  // the header checksum passes: the GGUF major check is the one reached
+        require_throws_naming([&] { copy.open(); }, {pack_name, "ttiom-pack.version_major: 1, this reader knows 2"});
     }
 
     TEST_CASE("modeldir: each fixed file missing from the manifest throws naming it") {
@@ -637,16 +665,27 @@ TEST_SUITE("host") {
             s.hidden += 256;
             check(s, pack_name, good.hidden, s.hidden);
         }
-        SUBCASE("intermediate") {
-            ModelShape s = good;
-            s.intermediate += 256;
-            check(s, pack_name, good.intermediate, s.intermediate);
-        }
         SUBCASE("ista_tensors") {
             ModelShape s = good;
             s.ista_tensors += 1;
             check(s, shard_name(0), good.ista_tensors, s.ista_tensors);
         }
+    }
+
+    // ModelShape::intermediate is checked on the Coded Pack's [N, K] only.
+    TEST_CASE("modeldir: a Coded Pack matrix of another [N, K] throws naming it and both shapes") {
+        const ModelShape good = shape_from_record();
+        const auto nk = [](std::uint64_t n, std::uint64_t k) {
+            return "[" + std::to_string(n) + ", " + std::to_string(k) + "]";
+        };
+        ModelShape s = good;
+        s.intermediate += 256;
+        require_throws_naming(
+            [&] { (void)ModelDir::open(fixture("model"), MapMode::none, s); },
+            {coded_name,
+             "layers.0.ffn.experts.0.w1.weight",
+             nk(good.intermediate, good.hidden),
+             nk(s.intermediate, good.hidden)});
     }
 
     TEST_CASE("modeldir: open never looks at ignored or unlisted files") {
@@ -679,9 +718,9 @@ TEST_SUITE("host") {
     TEST_CASE("modeldir: verify_full throws at a flipped payload byte naming the file and the tensor") {
         const json& pack_tensors = record()["pack"]["tensors"];
         const json& engram_tensors = record()["engram"]["tensors"];
-        const std::string expert = pack_tensors[0]["name"].get<std::string>();
+        const std::string first = pack_tensors[0]["name"].get<std::string>();
         for (const auto& [file, tensor, offset] :
-             {std::tuple{pack_name, expert, record_offset(pack_tensors, expert) + 77},
+             {std::tuple{pack_name, first, record_offset(pack_tensors, first) + 77},
               std::tuple{pack_name, std::string("embed.weight"), record_offset(pack_tensors, "embed.weight") + 3},
               std::tuple{
                   engram_name,
@@ -868,37 +907,16 @@ TEST_SUITE("model") {
         CHECK(after <= before + 256'000'000);
     }
 
-    TEST_CASE("modeldir: real Pack has 15,360 experts in bfp4_b where ISTA has IQ2_XXS, else bfp8_b") {
+    TEST_CASE("modeldir: real Pack verifies 64 random tensors") {
         const ModelDir model = ModelDir::open(real_dir_or_skip());
         const auto& pack = model.device_pack();
-        REQUIRE(pack.layers() * pack.experts() == 15'360);
-        for (int layer = 0; layer < pack.layers(); ++layer) {
-            for (const Matrix m : {Matrix::gate, Matrix::up, Matrix::down}) {
-                const bool xxs = model.ista().experts(layer, m).type == ttiom::gguf::Type::IQ2_XXS;
-                const auto expected = xxs ? ttiom::TensixFormat::bfp4_b : ttiom::TensixFormat::bfp8_b;
-                for (int expert = 0; expert < pack.experts(); ++expert) {
-                    const auto& t = pack.expert(layer, expert).matrices[static_cast<std::size_t>(m)];
-                    if (t.format != expected) {
-                        FAIL_CHECK(
-                            t.name << ": format " << static_cast<int>(t.format) << ", expected "
-                                   << static_cast<int>(expected));
-                    }
-                }
-            }
-        }
-    }
-
-    TEST_CASE("modeldir: real Pack verifies 64 random experts") {
-        const ModelDir model = ModelDir::open(real_dir_or_skip());
-        const auto& pack = model.device_pack();
+        const auto tensors = pack.tensors();
         std::mt19937_64 rng(0x6D6F646C);
-        std::uniform_int_distribution<int> layer_of(0, pack.layers() - 1), expert_of(0, pack.experts() - 1);
+        std::uniform_int_distribution<std::size_t> tensor_of(0, tensors.size() - 1);
         for (int i = 0; i < 64; ++i) {
-            const auto& expert = pack.expert(layer_of(rng), expert_of(rng));
-            for (const auto& t : expert.matrices) {
-                CAPTURE(t.name);
-                CHECK(pack.verify(t));
-            }
+            const auto& t = tensors[tensor_of(rng)];
+            CAPTURE(t.name);
+            CHECK(pack.verify(t));
         }
     }
 

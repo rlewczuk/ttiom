@@ -23,12 +23,12 @@ import torch
 from safetensors import safe_open
 
 from ttiom import paths
-from ttiom.convert import bfp, pack, testing
+from ttiom.convert import pack, testing
 from ttiom.convert import plan as plan_mod
 from ttiom.convert.gguf import Hasher, cs, lohi
 from ttiom.convert.plan import PACK_D, ROW_MAJOR, Entry, Format, Orientation
 from ttiom.convert.sources import Checkpoint, Ista
-from ttiom.convert.tiles import from_faces, from_tiles, to_tiles
+from ttiom.convert.tiles import from_faces, from_tiles
 from ttiom.ref import quant as ref_quant
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -116,7 +116,7 @@ def test_header_is_sparse_zeros_after_d(header, mini_plan):
 
 
 def test_patch_checksums(mini_plan, header, tmp_path):
-    path = testing.copy_sparse(header, tmp_path / "device-pack.gguf")  # its D bytes, not the sparse file's ~97 MB
+    path = testing.copy_sparse(header, tmp_path / "device-pack.gguf")  # its D bytes, not the sparse file's ~89 MB
     digests = {e.name: cs(e.name.encode()) for e in mini_plan.pack}
     pack.patch_checksums(path, mini_plan, digests)
     got = _value(gguf.GGUFReader(path).fields[CHECKSUM_KEY])
@@ -124,7 +124,7 @@ def test_patch_checksums(mini_plan, header, tmp_path):
 
 
 def test_patch_checksums_names(mini_plan, header, tmp_path):
-    path = testing.copy_sparse(header, tmp_path / "device-pack.gguf")  # its D bytes, not the sparse file's ~97 MB
+    path = testing.copy_sparse(header, tmp_path / "device-pack.gguf")  # its D bytes, not the sparse file's ~89 MB
     digests = {e.name: bytes(16) for e in mini_plan.pack}
     missing = dict(digests)
     del missing[mini_plan.pack[3].name]
@@ -137,7 +137,7 @@ def test_patch_checksums_names(mini_plan, header, tmp_path):
 
 # --- payload values against the oracles
 
-TILE_BYTES = {Format.bf16: 2048, Format.fp32: 4096, Format.bfp8_b: 1088, Format.bfp4_b: 576}
+TILE_BYTES = {Format.bf16: 2048, Format.fp32: 4096}
 BITS = {Format.bf16: np.dtype("<u2"), Format.fp32: np.dtype("<u4")}
 NEG_ZERO = {Format.bf16: 0x8000, Format.fp32: 0x80000000}
 
@@ -173,8 +173,8 @@ def pack_plan(mini_checkpoint, mini_ista):
 @pytest.fixture(scope="module")
 def mini_pack(pack_plan, checkpoint, cached_dir):
     """The mini Pack of pack_plan: the header, every tensor in a shuffled order on 4 threads, then the checksums; and
-    its digests. ~97 MB, a generated input: the Pack of the default mini sources (D, 16 MiB, and every expert of the
-    default shape, which the reader tests below index), written once per machine while ttiom's Python and the
+    its digests. ~89 MB, a generated input: the Pack of the default mini sources (D, 16 MiB, and every dense tensor of
+    the default shape, which the reader tests below index), written once per machine while ttiom's Python and the
     committed Usage Profile its plan reads stay the same (cached_dir, docs/TESTING_MANUAL.md § Test disk writes). Read
     only."""
 
@@ -205,7 +205,7 @@ def dtype_of(checkpoint, entry) -> str:
 
 
 def expected(checkpoint, entry) -> np.ndarray:
-    """The stored [B, R, C] from the oracles: bits for bf16 and fp32 (-0 as +0), fp32 values for bfp."""
+    """The stored [B, R, C] from the oracles: bits for bf16 and fp32, -0 as +0."""
     w = source_tensor(checkpoint, entry.sources[0])
     dtype = dtype_of(checkpoint, entry)
     if dtype == "BF16":
@@ -215,8 +215,6 @@ def expected(checkpoint, entry) -> np.ndarray:
     elif dtype == "F8_E4M3":
         v = ref_quant.dequant_fp8(w, source_tensor(checkpoint, entry.sources[1])).view(torch.int16).numpy()
         v = v.view(np.uint16)
-    elif dtype == "I8":
-        v = ref_quant.dequant_fp4(w, source_tensor(checkpoint, entry.sources[1])).float().numpy()
     else:
         raise AssertionError(f"{entry.name}: {dtype}")
     v = v.reshape(1, -1) if v.ndim == 1 else v
@@ -225,8 +223,7 @@ def expected(checkpoint, entry) -> np.ndarray:
     if entry.orientation == Orientation.kn:
         v = v.transpose(0, 2, 1)
     v = v.copy()
-    if entry.format in NEG_ZERO:
-        v[v == NEG_ZERO[entry.format]] = 0
+    v[v == NEG_ZERO[entry.format]] = 0
     assert v.shape == entry.shape
     return v
 
@@ -250,7 +247,7 @@ def check_tiled(entry, data: np.ndarray, want: np.ndarray) -> None:
 def dense(plan, *dtypes, orientation=None, checkpoint=None):
     out = []
     for e in plan.pack:
-        if ".experts." in e.name or e.tile == ROW_MAJOR:
+        if e.tile == ROW_MAJOR:
             continue
         if orientation is not None and e.orientation != orientation:
             continue
@@ -316,7 +313,7 @@ def test_bf16_f32_kn(payloads, mini_plan, checkpoint):
 
 
 def as_nk(entry):
-    """The entry stored nk instead: PLAN plans no such FP8 or FP4 tensor (plan.md decision 4)."""
+    """The entry stored nk instead: PLAN plans no such FP8 tensor (plan.md decision 4)."""
     b, r, c = entry.shape
     if entry.orientation == Orientation.kn:
         r, c = c, r
@@ -353,43 +350,6 @@ def test_fp8_nk(mini_plan, checkpoint):
         check_tiled(e, np.concatenate(list(pack.payload(e, checkpoint))), want)
 
 
-VARIANT = {
-    gguf.GGMLQuantizationType.IQ2_XXS: Format.bfp4_b,
-    gguf.GGMLQuantizationType.IQ2_XS: Format.bfp8_b,
-    gguf.GGMLQuantizationType.IQ2_S: Format.bfp8_b,
-    gguf.GGMLQuantizationType.IQ3_XXS: Format.bfp8_b,
-}
-MATRIX = {"w1": "gate", "w3": "up", "w2": "down"}
-
-
-def experts(plan):
-    return [e for e in plan.pack if ".experts." in e.name]
-
-
-def test_routed_experts(payloads, mini_plan, checkpoint, mini_ista):
-    ista = Ista(mini_ista)
-    entries = experts(mini_plan)
-    assert len(entries) == 3 * 4 * 8
-    types = set()
-    for e in entries:
-        parts = e.name.split(".")
-        qtype = ista.expert_type(int(parts[1]), MATRIX[parts[5]])
-        types.add(qtype)
-        assert e.format == VARIANT[qtype], e.name
-        assert e.orientation == Orientation.nk
-        want = bfp.pack(to_tiles(expected(checkpoint, e)), e.format.name).reshape(-1)
-        got = payloads[e.name]
-        assert got.dtype == np.uint8 and got.size == e.bytes == want.size, e.name
-        np.testing.assert_array_equal(got, want, err_msg=e.name)
-    assert types == set(VARIANT)
-
-
-def test_fp4_kn(mini_plan, checkpoint):
-    e = as_kn(experts(mini_plan)[2])
-    want = bfp.pack(to_tiles(expected(checkpoint, e)), e.format.name).reshape(-1)
-    np.testing.assert_array_equal(np.concatenate(list(pack.payload(e, checkpoint))), want)
-
-
 # --- bad values, written into a copy of the mini checkpoint: one tensor per case
 
 # name -> (source row, source column, bytes written there, stored (b, r, c) of the first bad element)
@@ -403,7 +363,6 @@ PATCHES = {
     "layers.1.hc_ffn_fn": (10, 1000, 0xFF800000, (0, 1000, 10)),  # F32 -Inf
     "layers.1.attn.wo_a.weight": (70, 9, 0x7F, (1, 9, 6)),  # FP8 NaN in group 1 (N = 64)
     "layers.0.attn.wo_b.scale": (2, 3, 0xFF, (0, 96, 64)),  # E8M0 0xFF of an FP8 block
-    "layers.2.ffn.experts.3.w2.scale": (17, 5, 0xFF, (0, 17, 160)),  # E8M0 0xFF of an FP4 group
 }
 NEG_ZEROS = ["layers.0.ffn.gate.weight", "layers.0.hc_attn_fn", "layers.0.attn.wq_a.weight"]
 RAISES = [name for name in PATCHES if name not in NEG_ZEROS]
@@ -530,11 +489,12 @@ def test_a_tensor_written_alone_gives_the_bytes_and_digest_of_the_shuffled_threa
     mini_pack, mini_plan, checkpoint, tmp_path
 ):
     # The crucial aspect of test_mini_pack_reproducible: a tensor's bytes and digest depend neither on the order, the
-    # threads nor the other tensors. Three tensors (the first, a routed expert's, head) in a fresh header: ~16 MiB, D.
+    # threads nor the other tensors. Three tensors (the first, an FP8 one in two groups, head) in a fresh header:
+    # ~16 MiB, D.
     path, digests = mini_pack
     again = tmp_path / "device-pack.gguf"
     pack.write_header(again, mini_plan)
-    picks = [mini_plan.pack[0], next(e for e in mini_plan.pack if ".ffn.experts." in e.name)]
+    picks = [mini_plan.pack[0], next(e for e in mini_plan.pack if e.name == "layers.1.attn.wo_a.weight")]
     picks.append(next(e for e in mini_plan.pack if e.name == "head.weight"))
     with open(path, "rb") as reference, open(again, "rb") as written:
         for e in picks:
@@ -574,7 +534,7 @@ def bound(e, checkpoint, budget: int) -> int:
     """spec.md § Chunks and memory: 8 · M + the scale's bytes, M the largest of the budget, the fp32 bytes of one
     tile row and the fp32 bytes of 32 source rows."""
     info = checkpoint.tensors[e.sources[0]]
-    k = info.shape[-1] * (2 if info.dtype == "I8" else 1)
+    k = info.shape[-1]
     m = max(budget, 32 * e.padded_shape[2] * 4, 32 * k * 4)
     return 8 * m + sum(checkpoint.tensors[s].nbytes for s in e.sources[1:])
 

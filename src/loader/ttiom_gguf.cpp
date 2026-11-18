@@ -38,11 +38,6 @@ std::string describe(const std::optional<gguf::ValueInfo>& info) {
     return "ARRAY[" + std::string(value_type_name(info->type)) + "] of " + std::to_string(info->count);
 }
 
-std::string expert_name(int layer, int expert, int matrix) {
-    return "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + matrix_names[matrix] +
-           ".weight";
-}
-
 void check_architecture(const gguf::Reader& metadata, std::string_view arch) {
     if (const auto a = metadata.get<std::string>("general.architecture"); a != arch) {
         throw LoadError(metadata.path(), "general.architecture: " + a + ", expected " + std::string(arch));
@@ -88,6 +83,10 @@ std::string source_file_problem(std::uint16_t index, std::size_t count, std::str
     }
     return std::to_string(index) + ", but " + std::string(arch) + ".source.files has " + std::to_string(count) +
            " entries";
+}
+
+std::string nk_text(std::uint64_t n, std::uint64_t k) {
+    return "[" + std::to_string(n) + ", " + std::to_string(k) + "]";
 }
 
 }  // namespace ttiom::loader::detail

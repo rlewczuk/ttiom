@@ -355,26 +355,20 @@ def _layer_set(text: str) -> list[int]:
     return out
 
 
-def _mapping_table() -> list[tuple[str, str, tuple, tuple | None, list[int] | None, list[int] | None]]:
+def _mapping_table() -> list[tuple[str, str, tuple, tuple | None, list[int] | None]]:
     """§ Mapping from the checkpoint, first table: (name pattern, dtype, shape, scale shape or None if not listed,
-    layers, experts) per name; layers None for a name without one."""
-    rows, last = [], None
+    layers) per name; layers None for a name without one."""
+    rows = []
     for line in section("Mapping from the checkpoint").splitlines():
         cells = [c.strip() for c in line.split("|")[1:-1]]
         if len(cells) != 9 or not cells[0].startswith("`"):
             continue
         names = [n for n in re.findall(r"`([^`]+)`", cells[0]) if n != ".scale"]
-        if cells[1] == "as w1":
-            dtype, shape, scale = last
-        else:
-            stored = re.findall(r"(\w+) \[([\d, ]+(?:,\d+)*)\]", cells[1])
-            dtype, shape = stored[0][0], tuple(_numbers(stored[0][1]))
-            scale = next((tuple(_numbers(d)) for t, d in stored[1:] if t == "E8M0"), None)
-        last = dtype, shape, scale
-        layers_text, _, experts_text = cells[2].partition(", E ")
-        layers = None if cells[2] == "—" else _layer_set(layers_text)
-        experts = _layer_set(experts_text) if experts_text else None
-        rows += [(name, dtype, shape, scale, layers, experts) for name in names]
+        stored = re.findall(r"(\w+) \[([\d, ]+(?:,\d+)*)\]", cells[1])
+        dtype, shape = stored[0][0], tuple(_numbers(stored[0][1]))
+        scale = next((tuple(_numbers(d)) for t, d in stored[1:] if t == "E8M0"), None)
+        layers = None if cells[2] == "—" else _layer_set(cells[2])
+        rows += [(name, dtype, shape, scale, layers) for name in names]
     return rows
 
 
@@ -389,19 +383,18 @@ def test_real_checkpoint():
         assert all(end <= begin for (_, end), (begin, _) in zip(ranges, ranges[1:], strict=False)), file
         assert ranges[-1][1] == (root / file).stat().st_size, file
     rows = _mapping_table()
-    assert len(rows) == 37
+    assert len(rows) == 34
     checked = 0
-    for pattern, dtype, shape, scale, layers, experts in rows:
+    for pattern, dtype, shape, scale, layers in rows:
         for layer in layers or [None]:
-            for expert in experts or [None]:
-                name = pattern.replace("layers.L.", f"layers.{layer}.").replace(".experts.E.", f".experts.{expert}.")
-                info = checkpoint.tensors[name]
-                assert (info.dtype, info.shape) == (dtype, shape), name
-                if scale is not None:
-                    s = checkpoint.tensors[name.removesuffix(".weight") + ".scale"]
-                    assert (s.dtype, s.shape) == ("F8_E8M0", scale), name
-                checked += 1
-    assert checked > 46_080
+            name = pattern.replace("layers.L.", f"layers.{layer}.")
+            info = checkpoint.tensors[name]
+            assert (info.dtype, info.shape) == (dtype, shape), name
+            if scale is not None:
+                s = checkpoint.tensors[name.removesuffix(".weight") + ".scale"]
+                assert (s.dtype, s.shape) == ("F8_E8M0", scale), name
+            checked += 1
+    assert checked == 884  # every Pack tensor
     name = "layers.0.attn.attn_sink"
     np.testing.assert_array_equal(checkpoint.read(name), _stored_bytes(root, checkpoint.tensors[name].file, name))
     stem = "layers.0.ffn.experts.0.w1"
@@ -416,29 +409,14 @@ def assert_bits_equal(got: np.ndarray, want: torch.Tensor):
     np.testing.assert_array_equal(got.view(np.uint32), want.view(np.uint32))
 
 
-def _expert_regions() -> list[tuple[list[int], str, str]]:
-    """§ Expert regions and example 1's table: (layers, gate and up format, down format)."""
-    out = []
-    for line in section("Expert regions and example 1").splitlines():
-        m = re.match(r"\| ([\d–, ]+) \(\d+(?: layers)?\) \| (bfp\w+) \| (bfp\w+) \|", line)
-        if m:
-            out.append((_layer_set(m.group(1)), m.group(2), m.group(3)))
-    return out
-
-
 @pytest.mark.model
 @pytest.mark.needs("TTIOM_ISTA_DIR")
 def test_real_ista():
     ista = Ista(paths.ista_dir())
     assert [len(ista.header_bytes(i)) for i in range(4)] == [5_265_632, 2_496, 2_336, 56_384]
     assert ista.tensor_count == len(ista.tensors) == 1_008
-    regions = _expert_regions()
-    assert sorted(layer for layers, _, _ in regions for layer in layers) == list(range(40))
-    for layers, gate_up, down in regions:
-        for layer in layers:
-            gate, up, d = (ista.expert_type(layer, m) for m in ("gate", "up", "down"))
-            assert gate == up, layer
-            assert (gate == Q.IQ2_XXS, d == Q.IQ2_XXS) == (gate_up == "bfp4_b", down == "bfp4_b"), layer
+    for layer in range(40):
+        assert ista.expert_type(layer, "gate") == ista.expert_type(layer, "up"), layer
     counts = {}
     for layer in range(40):
         for m in ("gate", "up", "down"):

@@ -5,7 +5,7 @@ path (the reader's bfp4_b tiles, tt-metal's bfp4_b unpack, then the decode's cor
 
 import numpy as np
 
-from ttiom.convert import bfp, quant, tiles
+from ttiom.convert import quant, tiles
 
 PAGE = 1088
 # § Codes, inverted: stored nibble -> checkpoint nibble (5 <-> 6, 13 <-> 14; 0 stays +0, so -0 comes back as +0)
@@ -50,15 +50,27 @@ def to_values(pages: np.ndarray, n: int, k: int) -> np.ndarray:
     return plus_zero(quant.dequant_fp4(weight, scale))
 
 
+def unpack_bfp4_b(t: np.ndarray) -> np.ndarray:
+    """bfp4_b tiles uint8 [T, 576] (§ Page layout: 64 face-row exponents e, then the nibbles of the 1024 elements in
+    face order, low nibble first; sign bit 3, magnitude q in bits 0-2, W = 3) as fp32 [T, 32, 32] in logical order:
+    (-1)^s · q · 2^(e - 129)."""
+    n = t.shape[0]
+    body = t[:, 64:]
+    codes = np.stack([body & 15, body >> 4], axis=-1).reshape(n, 64, 16)
+    v = np.ldexp((codes & 7).astype(np.float32), t[:, :64, None].astype(np.int32) - 129)
+    v = np.where(codes >> 3 == 1, -v, v).astype(np.float32)
+    return tiles.from_faces(v.reshape(n, 1024))
+
+
 def device_path(pages: np.ndarray, n: int, k: int) -> np.ndarray:
-    """W as fp32 [N, K] the way the device decodes it: each tile as a bfp4_b tile of § Tile byte layout (the 512 code
-    bytes as mantissas; face exponents e[0..15], e[0..15], e[16..31], e[16..31]), bfp.unpack, then
+    """W as fp32 [N, K] the way the device decodes it: each tile as a bfp4_b tile of § Page layout (the 512 code
+    bytes as mantissas; face exponents e[0..15], e[0..15], e[16..31], e[16..31]), unpack_bfp4_b, then
     v += 3·(v & 2^21) on the fp32 bits; -0 as +0."""
     codes, e = _split(pages, n, k)
     t = np.empty((codes.shape[0], 576), np.uint8)
     t[:, :64] = np.concatenate([e[:, :16], e[:, :16], e[:, 16:], e[:, 16:]], axis=1)
     t[:, 64:] = codes
-    v = bfp.unpack(t, "bfp4_b").astype(np.float32).view(np.uint32)
+    v = unpack_bfp4_b(t).view(np.uint32)
     bit = v & np.uint32(0x200000)
     v = (v + np.uint32(3) * bit).view(np.float32)
     return plus_zero(tiles.from_tiles(v, (n, k))[0])

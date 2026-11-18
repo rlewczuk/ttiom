@@ -19,7 +19,7 @@ from ttiom.convert import gguf as ttgguf
 from ttiom.convert.coded import CODED_D, CODED_FILE, CodedPlan
 from ttiom.convert.gguf import Hasher, cs_file
 from ttiom.convert.journal import Copy, Header, Tensor
-from ttiom.convert.plan import ENGRAM_D, ENGRAM_FILE, PACK_D, PACK_FILE, PROFILE_FILE, Entry, Format, Plan
+from ttiom.convert.plan import ENGRAM_D, ENGRAM_FILE, PACK_D, PACK_FILE, PROFILE_FILE, Entry, Plan
 from ttiom.convert.sources import Checkpoint, Ista
 from ttiom.convert.step import (
     MANIFEST_TMP,
@@ -93,8 +93,7 @@ def _items(p: Plan, cp: CodedPlan) -> list[Item]:
     tables = [tensor(ENGRAM_FILE, e, "engram") for e in p.engram if e.rows is None]
     shards = [copy(c) for c in p.copies if c.name != PROFILE_FILE]
     profile = [copy(c) for c in p.copies if c.name == PROFILE_FILE]
-    bfp = (Format.bfp8_b, Format.bfp4_b)
-    packed = [tensor(PACK_FILE, e, "experts" if e.format in bfp else "dense") for e in p.pack]
+    packed = [tensor(PACK_FILE, e, "dense") for e in p.pack]
     coded_items = [tensor(CODED_FILE, e, "experts") for e in cp.entries]
     longest = sorted(rows + shards, key=lambda i: -i.size)
     return longest + packed + coded_items + tables + profile

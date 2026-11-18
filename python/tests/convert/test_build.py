@@ -35,8 +35,8 @@ from . import forked
 from .forked import fork_cli, unlink_semaphores
 
 SHARDS = [verify.shard_name(i) for i in range(4)]
-# The narrowest mini shape (hidden is a multiple of IQ_BLOCK) with two experts, so both BFP formats are planned, and
-# hc_mult 1, the fewest rows of the two Engram wkv tensors (hidden * (hc_mult + 1)): a build writes ~53.3 MiB, the D of
+# The narrowest mini shape (hidden is a multiple of IQ_BLOCK) with two experts, and hc_mult 1, the fewest rows of the
+# two Engram wkv tensors (hidden * (hc_mult + 1)): a build writes ~53.3 MiB, the D of
 # 16 MiB of the Pack and of the Coded Pack and the two wkv tensors (6 MiB each) most of it; ~123 MiB at DEFAULT_SHAPE
 # (docs/TESTING_MANUAL.md § Test disk writes).
 SHAPE = testing.MiniShape(experts=2, hidden=256, hc_mult=1)
@@ -382,6 +382,18 @@ def test_gguf_py_lists_every_planned_tensor_at_its_offset(reference, mini_plan_,
         assert [(t.name, int(t.data_offset)) for t in reader.tensors] == [(e.name, e.offset) for e in entries]
 
 
+def test_the_pack_is_major_2_without_routed_experts_in_bf16_and_fp32(reference):
+    reader = gguf.GGUFReader(reference / PACK_FILE)
+
+    def value(key):
+        return reader.get_field(f"ttiom-pack.{key}").contents()
+
+    assert value("version_major") == 2
+    assert [t.name for t in reader.tensors if ".ffn.experts." in t.name] == []
+    assert set(value("tensor.format")) == {0, 1}
+    assert (value("expert.layers"), value("expert.count")) == (SHAPE.layers, SHAPE.experts)
+
+
 def test_the_manifest_follows_formats_md(reference, sources, mini_plan_):
     m = json.loads((reference / MANIFEST).read_text())
     assert list(m) == ["format", "version", "model", "created", "converter", "checksum", "files"]
@@ -395,15 +407,15 @@ def test_the_manifest_follows_formats_md(reference, sources, mini_plan_):
     for f in m["files"]:
         assert f["size"] == (reference / f["name"]).stat().st_size
     pack_entry, engram_entry, coded_entry = files[PACK_FILE], files[ENGRAM_FILE], files[CODED_FILE]
-    for e, d, role, fmt in (
-        (pack_entry, PACK_D, "device-pack", "ttiom-pack"),
-        (engram_entry, ENGRAM_D, "engram", "ttiom-engram"),
-        (coded_entry, PACK_D, "coded-pack", "ttiom-coded"),
+    for e, d, role, fmt, version in (
+        (pack_entry, PACK_D, "device-pack", "ttiom-pack", [2, 0]),
+        (engram_entry, ENGRAM_D, "engram", "ttiom-engram", [1, 0]),
+        (coded_entry, PACK_D, "coded-pack", "ttiom-coded", [1, 0]),
     ):
         assert (e["role"], e["format"], e["version"], e["covers"], e["header_bytes"]) == (
             role,
             fmt,
-            [1, 0],
+            version,
             "header",
             d,
         )
@@ -504,12 +516,6 @@ def test_an_unsupported_reservation_leaves_the_file_at_its_size(tmp_path, monkey
 def test_the_content_checks_pass_on_the_mini_directory(reference, sources):
     from . import checks
 
-    layers = range(SHAPE.layers)
-    errors = checks.device_variants(reference, sources / "checkpoint", layers)
-    assert [(layer, w) for layer, w, *_ in errors] == [(layer, w) for layer in layers for w in ("w1", "w3", "w2")]
-    for _, _, fmt, mean, worst in errors:
-        assert 0 <= mean <= worst and (worst == 0 if fmt == "bfp8_b" else 0 < worst < 0.5)
-    assert {fmt for _, _, fmt, *_ in errors} == {"bfp8_b", "bfp4_b"}
     checks.dense(reference, sources / "checkpoint")
     checks.engram_rows(reference, sources / "checkpoint", n=10**9, seed=0)
     checks.hash_tables(reference, sources / "ista")
@@ -755,9 +761,8 @@ def test_progress_goes_to_stderr_and_the_summary_to_stdout(cli_run, mini_plan_, 
     progress = [line for line in run.stderr.splitlines() if line.startswith("ttiom-convert: ")]
     phases = [line.split(": ")[1] for line in progress]
     assert phases[:2] == ["plan", "state"] and phases[-1] == "check"
-    n_bfp = sum(1 for e in mini_plan_.pack if e.format.name.startswith("bfp"))
-    n_experts = n_bfp + len(coded_plan_.entries)  # the Device Pack's and the Coded Pack's
-    n_dense = len(mini_plan_.pack) - n_bfp
+    n_experts = len(coded_plan_.entries)  # the Coded Pack's
+    n_dense = len(mini_plan_.pack)
     counts = f"experts 0/{n_experts}, dense 0/{n_dense}, engram 0/{len(mini_plan_.engram)}, copies 0/5"
     assert counts in progress[0]
     done = f"experts {n_experts}/{n_experts}, dense {n_dense}/{n_dense}"
@@ -767,7 +772,7 @@ def test_progress_goes_to_stderr_and_the_summary_to_stdout(cli_run, mini_plan_, 
     s = _summary(run.stdout)
     sizes = dict(item.rsplit(" ", 1) for item in s["files"].split(", "))
     assert sizes == {name: str((cli_run[0] / name).stat().st_size) for name in FILES}
-    assert f"{PACK_FILE} bfp8_b" in s["tensors"] and f"{ENGRAM_FILE} I8 2" in s["tensors"]
+    assert f"{PACK_FILE} bf16" in s["tensors"] and f"{ENGRAM_FILE} I8 2" in s["tensors"]
     assert f"{CODED_FILE} coded {len(coded_plan_.entries)}" in s["tensors"]
     assert s["items"] == f"converted {n}, skipped 0, re-hashed 0, mismatches 0"
     assert re.fullmatch(r"(\w+ [\d.]+ s, )+total [\d.]+ s", s["elapsed"]) and "convert" in s["elapsed"]

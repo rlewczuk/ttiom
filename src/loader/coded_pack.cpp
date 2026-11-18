@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstddef>
+#include <filesystem>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -16,7 +17,7 @@
 namespace ttiom {
 namespace {
 
-using loader::detail::expert_name;
+using loader::detail::nk_text;
 using loader::detail::PerTensorArray;
 
 constexpr std::string_view arch = "ttiom-coded";
@@ -30,14 +31,66 @@ constexpr std::array<PerTensorArray, 4> per_tensor_arrays{{
     {"tensor.checksum", gguf::ValueType::UINT64, 2},
 }};
 
-std::string nk_text(std::uint64_t n, std::uint64_t k) {
-    return "[" + std::to_string(n) + ", " + std::to_string(k) + "]";
+constexpr const char* matrix_names[3] = {"w1", "w3", "w2"};  // gate, up, down: § Tensor order and names
+
+// layers.L.ffn.experts.E.{w1,w3,w2}.weight
+std::string expert_name(int layer, int expert, int matrix) {
+    return "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + matrix_names[matrix] +
+           ".weight";
+}
+
+// The experts in order from tensors 0 to 3 · layers · count: each name as § Tensor order and
+// names gives it, the [N, K] of expert 0's matrix of the (layer, matrix), and its region from
+// gate's start to down's payload end. Throws LoadError(path).
+std::vector<CodedExpert> assemble_experts(
+    const std::filesystem::path& path, const std::vector<CodedMatrix>& tensors, int layers, int count) {
+    std::vector<CodedExpert> experts;
+    experts.reserve(static_cast<std::size_t>(layers) * count);
+    for (int l = 0; l < layers; ++l) {
+        for (int e = 0; e < count; ++e) {
+            const std::size_t first = 3 * (static_cast<std::size_t>(l) * count + e);
+            for (int m = 0; m < 3; ++m) {
+                const CodedMatrix& t = tensors[first + m];
+                if (const auto expected = expert_name(l, e, m); t.name != expected) {
+                    throw LoadError(
+                        path, "tensor " + std::to_string(first + m) + " is " + t.name + ", expected " + expected);
+                }
+                if (const CodedMatrix& ref = tensors[3 * static_cast<std::size_t>(l) * count + m];
+                    t.n != ref.n || t.k != ref.k) {
+                    throw LoadError(
+                        path,
+                        std::string(arch) + ".tensor.shape: tensor " + t.name + ": " + nk_text(t.n, t.k) + ", but " +
+                            ref.name + " has " + nk_text(ref.n, ref.k) + " (one per layer and matrix)");
+                }
+            }
+            const CodedMatrix& gate = tensors[first];
+            const CodedMatrix& down = tensors[first + 2];
+            experts.push_back(CodedExpert{
+                .bytes = FileRange{0, gate.bytes.offset, down.bytes.offset + down.bytes.size - gate.bytes.offset},
+                .matrices = {gate, tensors[first + 1], down},
+            });
+        }
+    }
+    return experts;
 }
 
 }  // namespace
 
-struct CodedPack::State : loader::detail::ExpertIndex<CodedMatrix, CodedExpert> {
-    using ExpertIndex::ExpertIndex;
+struct CodedPack::State : loader::detail::PackIndex<CodedMatrix> {
+    State(
+        gguf::Reader header,
+        std::vector<CodedMatrix> records,
+        std::vector<CodedExpert> expert_records,
+        int layer_count,
+        int expert_count) :
+        PackIndex("CodedPack", "the Coded Pack", std::move(header), std::move(records)),
+        experts(std::move(expert_records)),
+        layers(layer_count),
+        count(expert_count) {}
+
+    const std::vector<CodedExpert> experts;  // layer * count + expert
+    const int layers;
+    const int count;
 };
 
 CodedPack::CodedPack(std::unique_ptr<State> state) : state_(std::move(state)) {}
@@ -138,23 +191,9 @@ CodedPack CodedPack::open(const std::filesystem::path& path, const DevicePack& d
 
     // 4. Names in order; one shape per (layer, matrix). layers and count equal the Device Pack's ints.
     const int layer_count = device_pack.layers(), expert_count = device_pack.experts();
-    auto experts =
-        State::assemble(path, tensors, layer_count, expert_count, [&](const CodedMatrix& t, const CodedMatrix& ref) {
-            if (t.n != ref.n || t.k != ref.k) {
-                fail(
-                    key("tensor.shape") + ": tensor " + t.name + ": " + nk_text(t.n, t.k) + ", but " + ref.name +
-                    " has " + nk_text(ref.n, ref.k) + " (one per layer and matrix)");
-            }
-        });
-
+    auto experts = assemble_experts(path, tensors, layer_count, expert_count);
     return CodedPack(std::make_unique<State>(
-        "CodedPack",
-        "the Coded Pack",
-        std::move(metadata),
-        std::move(tensors),
-        layer_count,
-        expert_count,
-        std::move(experts)));
+        std::move(metadata), std::move(tensors), std::move(experts), layer_count, expert_count));
 }
 
 const gguf::Reader& CodedPack::metadata() const { return state_->metadata; }
@@ -162,7 +201,14 @@ int CodedPack::layers() const { return state_->layers; }
 int CodedPack::experts() const { return state_->count; }
 std::span<const CodedMatrix> CodedPack::tensors() const { return state_->tensors; }
 const CodedMatrix* CodedPack::find(std::string_view name) const { return state_->find(name); }
-const CodedExpert& CodedPack::expert(int layer, int expert) const { return state_->expert(layer, expert); }
+const CodedExpert& CodedPack::expert(int layer, int expert) const {
+    if (layer < 0 || layer >= state_->layers || expert < 0 || expert >= state_->count) {
+        throw std::out_of_range(
+            "CodedPack::expert: (" + std::to_string(layer) + ", " + std::to_string(expert) + ") outside " +
+            std::to_string(state_->layers) + " layers of " + std::to_string(state_->count) + " experts");
+    }
+    return state_->experts[static_cast<std::size_t>(layer) * state_->count + expert];
+}
 const io::DirectReader& CodedPack::reader(std::uint32_t file) const { return state_->reader(file); }
 
 std::span<const std::byte> CodedPack::read(const FileRange& range, io::AlignedBuffer& buf) const {

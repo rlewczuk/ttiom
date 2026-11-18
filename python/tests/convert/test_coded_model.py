@@ -56,7 +56,7 @@ def _compare(model_dir: Path, groups: list[list[tuple]], device: bool, monkeypat
 
 
 def test_every_matrix_of_layers_0_9_39_decodes_to_the_checkpoint(model_dir, monkeypatch):
-    """Layers 0, 9 and 39 (bfp4_b, bfp8_b and mixed Device Variants today): gate, up and down of every expert."""
+    """Layers 0, 9 and 39 (ISTA's IQ2_XXS, other and mixed types): gate, up and down of every expert."""
     layers = [0, 9, 39]
     groups = [[_matrix(la, e, m) for e in range(EXPERTS) for m in range(3)] for la in layers]
     rows = _compare(model_dir, groups, False, monkeypatch)
@@ -68,7 +68,7 @@ def test_every_matrix_of_layers_0_9_39_decodes_to_the_checkpoint(model_dir, monk
 
 def test_the_12_probe_matrices_decode_through_the_device_path(model_dir, monkeypatch):
     """MXFP4-PROBE findings.md § Losslessness: (layer, expert) 0,0; 9,0; 20,100; 39,383, all three matrices, through
-    the reader's bfp4_b tiles, bfp.unpack and v += 3·(v & 2^21)."""
+    the reader's bfp4_b tiles, unpack_bfp4_b and v += 3·(v & 2^21)."""
     groups = [[_matrix(la, e, m) for m in range(3)] for la, e in ((0, 0), (9, 0), (20, 100), (39, 383))]
     rows = _compare(model_dir, groups, True, monkeypatch)
     print(f"\ndevice-path emulation: {sum(c for c, _ in rows)} matrices, {sum(d for _, d in rows)} values differing")

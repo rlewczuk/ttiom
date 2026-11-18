@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "loader/ttiom_gguf.hpp"
 #include "ttiom/loader/checksum.hpp"
 #include "ttiom/loader/error.hpp"
 #include "ttiom/loader/io.hpp"
@@ -30,6 +31,7 @@ namespace ttiom {
 namespace {
 
 using json = nlohmann::json;
+using loader::detail::nk_text;
 
 constexpr std::string_view manifest_name = "manifest.json";
 constexpr std::string_view profile_name = "usage-profile.shipped";
@@ -56,7 +58,7 @@ struct Fixed {
 const std::vector<Fixed>& fixed_files() {
     static const std::vector<Fixed> fixed = [] {
         std::vector<Fixed> f{
-            {"device-pack.gguf", "device-pack", "ttiom-pack", 1, pack_d},
+            {"device-pack.gguf", "device-pack", "ttiom-pack", 2, pack_d},
             {"engram.gguf", "engram", "ttiom-engram", 1, engram_data_offset},
         };
         for (std::uint32_t i = 0; i < IstaGguf::shard_count; ++i) {
@@ -292,8 +294,6 @@ void check_coded_sources(const ManifestReader& r, const json& manifest, std::siz
     }
 }
 
-std::string pair(std::uint64_t a, std::uint64_t b) { return "{" + std::to_string(a) + ", " + std::to_string(b) + "}"; }
-
 // Quick check step 3: every entry is a regular file of its size, at least its header long.
 void check_files(const std::filesystem::path& dir, const std::vector<Entry>& entries) {
     for (const Entry& e : entries) {
@@ -361,25 +361,6 @@ const PackTensor& check_pack_shape(const DevicePack& pack, const ModelShape& sha
         "ttiom-pack.expert.count",
         static_cast<std::uint64_t>(pack.experts()),
         static_cast<std::uint64_t>(shape.experts));
-    for (int l = 0; l < shape.layers; ++l) {
-        for (int x = 0; x < shape.experts; ++x) {
-            for (std::size_t m = 0; m < 3; ++m) {
-                const PackTensor& t = pack.expert(l, x).matrices[m];
-                const bool down = m == 2;
-                std::uint64_t r = down ? shape.intermediate : shape.hidden;
-                std::uint64_t c = down ? shape.hidden : shape.intermediate;
-                if (t.layout.orientation == Orientation::nk) {
-                    std::swap(r, c);
-                }
-                if (t.shape[1] != r || t.shape[2] != c) {
-                    throw LoadError(
-                        path,
-                        "tensor " + t.name + ": shape {R, C} " + pair(t.shape[1], t.shape[2]) + ", expected " +
-                            pair(r, c));
-                }
-            }
-        }
-    }
     const PackTensor* embedding = pack.find("embed.weight");
     if (embedding == nullptr) {
         throw LoadError(path, "no tensor embed.weight");
@@ -389,6 +370,26 @@ const PackTensor& check_pack_shape(const DevicePack& pack, const ModelShape& sha
     }
     check_equal(path, "tensor embed.weight: C", embedding->shape[2], shape.hidden);
     return *embedding;
+}
+
+// Quick check step 6 for the Coded Pack: each matrix's [N, K], gate and up [intermediate, hidden],
+// down [hidden, intermediate].
+void check_coded_shape(const CodedPack& coded, const ModelShape& shape) {
+    for (int l = 0; l < shape.layers; ++l) {
+        for (int x = 0; x < shape.experts; ++x) {
+            for (std::size_t m = 0; m < 3; ++m) {
+                const CodedMatrix& t = coded.expert(l, x).matrices[m];
+                const bool down = m == 2;
+                const std::uint64_t n = down ? shape.hidden : shape.intermediate;
+                const std::uint64_t k = down ? shape.intermediate : shape.hidden;
+                if (t.n != n || t.k != k) {
+                    throw LoadError(
+                        coded.metadata().path(),
+                        "tensor " + t.name + ": shape [N, K] " + nk_text(t.n, t.k) + ", expected " + nk_text(n, k));
+                }
+            }
+        }
+    }
 }
 
 // Quick check step 6 for the ISTA shards: shard 1's keys and the stacked expert shapes.
@@ -522,6 +523,7 @@ ModelDir ModelDir::open(const std::filesystem::path& dir, MapMode host_variants,
     s->ista = std::make_unique<IstaGguf>(dir, host_variants);
 
     s->embedding = &check_pack_shape(*s->pack, shape);
+    check_coded_shape(*s->coded_pack, shape);
     check_ista_shape(*s->ista, shape);
 
     check_profile(dir / profile_name, s->fixed_entry(fixed_profile), shape);

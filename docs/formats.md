@@ -29,7 +29,7 @@ Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row 
 
 | Format | Magic | Version |
 |---|---|---|
-| Device Pack | GGUF, `general.architecture` = `ttiom-pack` | keys `ttiom-pack.version_major` = 1, `ttiom-pack.version_minor` = 0 (u32) |
+| Device Pack | GGUF, `general.architecture` = `ttiom-pack` | keys `ttiom-pack.version_major` = 2, `ttiom-pack.version_minor` = 0 (u32) |
 | Coded Pack | GGUF, `general.architecture` = `ttiom-coded` | keys `ttiom-coded.version_major` = 1, `ttiom-coded.version_minor` = 0 (u32) |
 | Engram File | GGUF, `general.architecture` = `ttiom-engram` | keys `ttiom-engram.version_major` = 1, `ttiom-engram.version_minor` = 0 (u32) |
 | Usage Profile | bytes 0–7 = ASCII `TTIOM-UP` | u16 major at byte 8 = 1, u16 minor at byte 10 = 0 |
@@ -54,7 +54,7 @@ Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row 
 - **Fixed data offset D.** Each ttiom GGUF has a filler key `<arch>.header_pad`: the last key-value pair, a STRING of spaces. Its length makes the header (magic, counts, key-value pairs and tensor infos) exactly D bytes, so the data section starts at D. D is 16 MiB (16,777,216) for the Pack and the Coded Pack, and 64 KiB (65,536) for the Engram File. A writer whose header does not fit stops; a different D is a major version.
 - **Patching in place.** Values known only after the payloads are written (the per-tensor checksums) are fixed-width arrays. The writer writes them as zeros with the rest of the header, then overwrites their bytes when the payloads are done. The header length never changes.
 
-**Decision:** fix D with a filler key. *Why:* payload offsets then follow from formulas alone (example 1), two builds whose string keys differ in length (converter version, configs) put every tensor at the same offset, and the header can be written before any payload. *Rejected:* D = header end rounded up, which moves every payload whenever a key or a name changes; and an `ARRAY[UINT8]` filler, which gguf-py's reader parses one element at a time. With the string filler it parses the real Pack header (46,964 tensors) in 5.4 s.
+**Decision:** fix D with a filler key. *Why:* payload offsets then follow from formulas alone (example 2), two builds whose string keys differ in length (converter version, configs) put every tensor at the same offset, and the header can be written before any payload. *Rejected:* D = header end rounded up, which moves every payload whenever a key or a name changes; and an `ARRAY[UINT8]` filler, which gguf-py's reader parses one element at a time.
 
 ### Checksum
 
@@ -82,18 +82,18 @@ One checksum serves every file, tensor and journal entry: **pieced XXH3-128**.
   - BSD-2-Clause is compatible with Apache-2.0.
 - One core hashes 14 GB/s (python-xxhash on this machine, 1 GiB in memory), about twice what an NVMe SSD reads. A full check is therefore I/O-bound, as long as enough pieces or tensors are hashed in parallel.
 
-**Decision:** XXH3-128, as the Spec proposed. *Why:* the fastest widely used hash, a single-header C implementation and a maintained Python binding, both BSD-2-Clause. The checks detect corruption, not tampering, so a non-cryptographic hash is enough, and 128 bits make an accidental match across 46,964 tensors negligible. *Rejected:* SHA-256 (2.8 GB/s per core with SHA-NI, measured the same way, so the full check needs several cores just to hash); CRC32C (32 bits); BLAKE3 (tree-parallel by design, but a larger C++ dependency for no gain here).
+**Decision:** XXH3-128, as the Spec proposed. *Why:* the fastest widely used hash, a single-header C implementation and a maintained Python binding, both BSD-2-Clause. The checks detect corruption, not tampering, so a non-cryptographic hash is enough, and 128 bits make an accidental match across the 46,964 tensors of both Packs negligible. *Rejected:* SHA-256 (2.8 GB/s per core with SHA-NI, measured the same way, so the full check needs several cores just to hash); CRC32C (32 bits); BLAKE3 (tree-parallel by design, but a larger C++ dependency for no gain here).
 
 **Decision:** hash in 256 MiB pieces. *Why:* a 105 GB Engram table, a 39 GB ISTA shard or the 1.3 GB head can then be hashed by many threads at once, and anything up to 256 MiB, every Routed Expert matrix included, keeps the plain hash. *Rejected:* plain XXH3-128 of whole files and tensors, which turns each large item into one sequential stream; per-file chunk lists in the manifest, which are larger and still need a rule for the root.
 
 ## Model Directory
 
-One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIOM_MODEL_DIR`). A complete one holds these files:
+One flat directory per model, default `/v/data1/models/ds-41-flash-1017-pack2/` (`TTIOM_MODEL_DIR`). A complete one holds these files:
 
 | File | Role | Written by | In the manifest |
 |---|---|---|---|
 | `manifest.json` | the manifest: file list, sizes, checksums, sources, versions | CONVERT, last | — |
-| `device-pack.gguf` | the Device Pack: every Device Variant in Native Form, the dense device weights, the CPU-side embedding, the hyperparameters | CONVERT | yes; the checksum covers the header |
+| `device-pack.gguf` | the Device Pack: every weight but the Routed Experts (the dense device weights and the CPU-side embedding), the hyperparameters | CONVERT | yes; the checksum covers the header |
 | `coded-pack.gguf` | the Coded Pack: the Routed Experts in Coded Form, which the engine runs | CONVERT | yes; the checksum covers the header |
 | `engram.gguf` | the Engram File: Engram rows and hash tables | CONVERT | yes; the checksum covers the header |
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf` | ISTA shard 1: Host Variants of layers 0–10, the tokenizer, the Engram hash tables | CONVERT (byte copy) | yes; whole file |
@@ -122,43 +122,42 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIO
 
 | File | Bytes |
 |---|---|
-| `device-pack.gguf` | 422,201,688,064 |
+| `device-pack.gguf` | 16,780,263,424 |
 | `coded-pack.gguf` | 288,794,607,616 |
 | `engram.gguf` | 209,722,044,416 |
 | the 4 ISTA shards | 155,225,835,328 (39,535,788,064 + 39,494,617,536 + 39,423,838,496 + 36,771,591,232) |
 | `usage-profile.shipped` | 123,008 |
 | `manifest.json` | about 10 KB |
-| **Model Directory** | **1,075,944,298,432 + the manifest ≈ 1,075.94 GB (1,002.1 GiB)** |
+| **Model Directory** | **670,522,873,792 + the manifest ≈ 670.52 GB (624.5 GiB)** |
 
 The engine adds `usage-profile.learned` (123,008 B). The Device Pack, Coded Pack and Engram File sizes are derived in their sections; the Pack's dense part uses the Epic's starting format table, which stands after PRECISION.
 
 ## Device Pack
 
-`device-pack.gguf` is one GGUF v3 file. It holds:
+`device-pack.gguf` is one GGUF v3 file. It holds every weight but the Routed Experts, which are the Coded Pack's:
 
-- the Native Form Device Variants of the 15,360 Routed Experts;
-- the dense device weights of layers 0–39, `head` and `norm`, including Engram's `wkv`, `q_weight` and `k_weight`;
+- the dense device weights of layers 0–39, `head` and `norm`, including Engram's `wkv`, `q_weight` and `k_weight`, in bf16 or fp32;
 - the CPU-side `embed.weight`;
-- the hyperparameters, as string keys.
+- the hyperparameters, as string keys, and the model's MoE shape.
 
 **Decision:** one file, not a `split.*` set. *Why:*
-- ext4 on `/v/data1` allows 16 TiB per file, and the Pack is 422 GB.
+- ext4 on `/v/data1` allows 16 TiB per file, and the Pack is 16.8 GB.
 - One header and one offset formula cover every tensor.
 - Resumable writing needs no file boundaries: CONVERT's journal records finished tensors, and payloads go to planned offsets.
-- The full check is parallel per tensor, so its time does not depend on the number of files.
 
-*Rejected:* gguf's `split.*` set. A region could straddle two files, and every offset would depend on where the splits fall. LOADER's `FileRange` already carries a file index, so a later major version could still split.
+*Rejected:* gguf's `split.*` set. A tensor could straddle two files, and every offset would depend on where the splits fall. LOADER's `FileRange` already carries a file index, so a later major version could still split.
 
 ### File layout
 
 | Bytes | Contents |
 |---|---|
-| [0, 16,777,216) | header: 20 key-value pairs and 46,964 tensor infos, filled to D |
-| [16,777,216, 405,438,201,856) | 15,360 expert regions, in (layer, expert) order |
-| [405,438,201,856, 420,877,860,864) | 883 dense device tensors, layer by layer, then `head.weight` and `norm.weight` |
-| [420,877,860,864, 422,201,688,064) | `embed.weight` |
+| [0, 16,777,216) | header: 20 key-value pairs and 884 tensor infos, filled to D |
+| [16,777,216, 15,456,436,224) | 883 dense device tensors, layer by layer, then `head.weight` and `norm.weight` |
+| [15,456,436,224, 16,780,263,424) | `embed.weight` |
 
-The header without the filler measures 9,337,377 B (written by gguf-py with the real keys and names); the filler takes the other 7,439,798 B, 44 % headroom. Both gguf-py's reader and gguf.cpp parse this header and report the data section at 16,777,216.
+The header without the filler measures 149,457 B (written by gguf-py with the real keys and names); the filler takes the other 16,627,759 B. gguf-py's reader parses this header and reports the data section at 16,777,216.
+
+**Decision:** D stays 16 MiB, though the header needs only 0.15 MB. *Why:* the Pack and the Coded Pack share one D (LOADER's and CONVERT's `pack_data_offset`, the Coded Pack's D decision), and a different D is a major version of its own. *Rejected:* a smaller D, which saves at most 16 MiB of a 670 GB directory.
 
 ### Keys
 
@@ -167,15 +166,15 @@ The header without the filler measures 9,337,377 B (written by gguf-py with the 
 | `general.architecture` | STRING | `ttiom-pack` |
 | `general.alignment` | UINT32 | 4096 |
 | `general.name` | STRING | `DeepSeek-V4.1-Flash-1017` |
-| `ttiom-pack.version_major` | UINT32 | 1 |
+| `ttiom-pack.version_major` | UINT32 | 2 |
 | `ttiom-pack.version_minor` | UINT32 | 0 |
 | `ttiom-pack.converter` | STRING | the converter's version, `ttiom-convert <version>+g<commit>` |
 | `ttiom-pack.config.hf` | STRING | the checkpoint's `config.json`, verbatim |
 | `ttiom-pack.config.inference` | STRING | the checkpoint's `inference/config.json`, verbatim |
-| `ttiom-pack.expert.layers` | UINT32 | 40, the layers with Routed Experts |
-| `ttiom-pack.expert.count` | UINT32 | 384, Routed Experts per layer |
+| `ttiom-pack.expert.layers` | UINT32 | 40, the model's layers with Routed Experts (the Coded Pack's same-model check compares it) |
+| `ttiom-pack.expert.count` | UINT32 | 384, the model's Routed Experts per layer (compared the same way) |
 | `ttiom-pack.source.files` | ARRAY[STRING], 48 | the checkpoint shards `model-00001-of-00048.safetensors` … `model-00048-of-00048.safetensors`, in order |
-| `ttiom-pack.tensor.format` | ARRAY[UINT8], n | Tensix format: 0 = bf16, 1 = fp32, 2 = bfp8_b, 3 = bfp4_b |
+| `ttiom-pack.tensor.format` | ARRAY[UINT8], n | Tensix format: 0 = bf16, 1 = fp32 |
 | `ttiom-pack.tensor.orientation` | ARRAY[UINT8], n | 0 = `nk`, 1 = `kn` (§ Layout) |
 | `ttiom-pack.tensor.tile` | ARRAY[UINT8], 4n | tile height, tile width, face height, face width: `32, 32, 16, 16`, or `0, 0, 0, 0` for row-major |
 | `ttiom-pack.tensor.shape` | ARRAY[UINT32], 3n | logical stored shape `B, R, C` |
@@ -185,62 +184,46 @@ The header without the filler measures 9,337,377 B (written by gguf-py with the 
 | `ttiom-pack.tensor.checksum` | ARRAY[UINT64], 2n | pieced XXH3-128 of each payload, `lo, hi`; zeros until the build finishes |
 | `ttiom-pack.header_pad` | STRING | spaces; the last key |
 
-- n = 46,964, the number of tensors. Element i of every per-tensor array describes tensor info i. A reader checks that each array has its stated length.
+- n = 884, the number of tensors. Element i of every per-tensor array describes tensor info i. A reader checks that each array has its stated length.
 - A payload's checksum covers exactly its bytes, as given by its GGUF shape; the alignment padding after it is not part of it.
 - LOADER's `PackTensor` is one element of these arrays: `format`, `shape` and `padded_shape`, `layout` (orientation and tile), `source` (with its file) and `checksum`. The converter version is per file.
 
 **Decision:** per-tensor metadata in parallel key arrays. *Why:*
 - The checksum array has a size fixed at plan time, so it is patched in place after the payloads are written (CONVERT writes the header and tensor infos before any payload).
 - LOADER's `gguf::Reader` reads key arrays and never payloads.
-- The arrays take 5.8 MB of the 9.3 MB header, 3.6 MB of it the source names; the tensor infos take 3.5 MB.
 
 *Rejected:*
-- one key per tensor and field: about 330,000 keys with 40–60-byte names;
+- one key per tensor and field: about 6,200 keys with 40–60-byte names;
 - an index tensor written last: the header-only `gguf::Reader` could not read it, and LOADER would need a payload read at open.
 
-**Decision:** the converter version is one key per file. *Why:* CONVERT refuses to resume across a plan change, the converter version included, so every tensor of a Pack comes from one converter. *Rejected:* a per-tensor array of 46,964 equal strings.
+**Decision:** the converter version is one key per file. *Why:* CONVERT refuses to resume across a plan change, the converter version included, so every tensor of a Pack comes from one converter. *Rejected:* a per-tensor array of 884 equal strings.
 
 ### Tensor order and names
 
 The tensor-info order is the file order:
 
-1. **Expert matrices**: for L = 0…39, for E = 0…383, three tensors: `layers.L.ffn.experts.E.w1.weight` (gate), `layers.L.ffn.experts.E.w3.weight` (up), `layers.L.ffn.experts.E.w2.weight` (down). Tensor i < 46,080 is matrix i mod 3 (0 gate, 1 up, 2 down) of expert ⌊i / 3⌋ mod 384 of layer ⌊i / 1152⌋.
-2. **Dense tensors** of layers 0–39: layer by layer, and inside a layer in bytewise order of their names.
-3. `head.weight`, then `norm.weight`.
-4. `embed.weight`.
+1. **Dense tensors** of layers 0–39: layer by layer, and inside a layer in bytewise order of their names.
+2. `head.weight`, then `norm.weight`.
+3. `embed.weight`.
 
 A tensor is named after the checkpoint tensor it comes from: the `.weight` name, or the plain name for tensors without one (`layers.L.attn.attn_sink`, `layers.L.hc_attn_fn`). Scales are folded into their weights and have no tensor of their own.
-
-**Decision:** expert regions first. *Why:* their offsets then depend on neither the dense tensors nor PRECISION's dense formats, and example 1 follows from the expert sizes alone. *Rejected:* checkpoint order, which puts every expert's offset behind the dense tensors of all earlier layers.
-
-**Decision:** three tensors per Routed Expert, adjacent: the Spec's region per expert, built from the checkpoint names. *Why:*
-- Each matrix keeps its own format and checksum. ISTA mixes types inside one expert: layer 39 has bfp4_b gate and up but a bfp8_b down.
-- Adjacent tensors make the expert one contiguous range (LOADER's `PackExpert`, CACHE's single read).
-
-*Rejected:*
-- one tensor per expert, which has one format field for three formats;
-- ISTA's stacking, one tensor per (layer, matrix), which puts an expert's matrices gigabytes apart: three reads instead of one.
 
 ### Mapping from the checkpoint
 
 Rules:
-- Every row goes to `device-pack.gguf`, under the name of its first column with L (and E) filled in.
+- Every row goes to `device-pack.gguf`, under the name of its first column with L filled in.
 - Formats are the Epic's starting table (`spec.md` § Weights and precision):
   - FP8 E4M3 with E8M0 32×32 block scales → bf16, exact, with the scale folded in;
   - BF16 → bf16;
-  - F32 → fp32;
-  - Routed Experts: by the type of ISTA's stacked tensor `blk.L.ffn_{gate,up,down}_exps.weight`. IQ2_XXS → bfp4_b; IQ2_XS, IQ2_S and IQ3_XXS → bfp8_b.
+  - F32 → fp32.
 
-  Every class stands after PRECISION (`PRECISION/findings.md` § Final table; the Routed Experts by the user's decision, `docs/adr/002-engine.md`, "IQ2_XXS Device Variants stay bfp4_b"). The per-tensor keys record what was written, so a later change needs no format change.
-- Orientation: the Routed Experts' is `nk` (PRECISION: face rows along K, `PRECISION/findings.md` § Device Variant rule), the dense matrices' from CONVERT (`kn`), and tensors that are no matmul weight keep the checkpoint's (`nk`).
-- Shapes below are the stored matrix `[R, C]`, or `[B, R, C]` when B > 1. "Bytes each" is the payload rounded up to 4096; in v1 every payload already is a multiple of 4096.
+  Every class stands after PRECISION (`PRECISION/findings.md` § Final table). The per-tensor keys record what was written, so a later change needs no format change.
+- Orientation: the dense matrices' from CONVERT (`kn`); tensors that are no matmul weight keep the checkpoint's (`nk`).
+- Shapes below are the stored matrix `[R, C]`, or `[B, R, C]` when B > 1. "Bytes each" is the payload rounded up to 4096; every payload already is a multiple of 4096.
 - Every Pack tensor is GGUF type `I8`. Its shape, in gguf-py's order, is `[tiles, tile bytes]`, or `[rows, row bytes]` for row-major `embed.weight`.
 
 | Checkpoint tensor | Checkpoint dtype and shape | Layers | Format | Layout | Stored shape | Padded | Bytes each | GGUF I8 shape |
 |---|---|---|---|---|---|---|---|---|
-| `layers.L.ffn.experts.E.w1.weight` + `.scale` (gate) | I8 [2304, 2560] = FP4 [2304, 5120], E8M0 [2304, 160] | 0–39, E 0–383 | bfp4_b or bfp8_b, per ISTA's type | tile, nk | [2304, 5120] | same | 6,635,520 or 12,533,760 | [11,520, 576] or [11,520, 1088] |
-| `layers.L.ffn.experts.E.w3.weight` + `.scale` (up) | as w1 | 0–39, E 0–383 | as w1 | tile, nk | as w1 | same | as w1 | as w1 |
-| `layers.L.ffn.experts.E.w2.weight` + `.scale` (down) | I8 [5120, 1152] = FP4 [5120, 2304], E8M0 [5120, 72] | 0–39, E 0–383 | bfp4_b or bfp8_b, per ISTA's type | tile, nk | [5120, 2304] | same | 6,635,520 or 12,533,760 | [11,520, 576] or [11,520, 1088] |
 | `layers.L.attn.attn_sink` | F32 [64] | 0–39 | fp32 | tile, nk | [1, 64] | [32, 64] | 8,192 | [2, 4096] |
 | `layers.L.attn.kv_norm.weight` | BF16 [512] | 0–39 | bf16 | tile, nk | [1, 512] | [32, 512] | 32,768 | [16, 2048] |
 | `layers.L.attn.q_norm.weight` | BF16 [1280] | 0–39 | bf16 | tile, nk | [1, 1280] | [32, 1280] | 81,920 | [40, 2048] |
@@ -279,6 +262,7 @@ Checkpoint tensors that are not in the Pack:
 
 | Checkpoint tensors | Count | Where they go |
 |---|---|---|
+| `layers.L.ffn.experts.E.w1.weight`, `layers.L.ffn.experts.E.w3.weight`, `layers.L.ffn.experts.E.w2.weight` + `.scale` (L 0–39, E 0–383) | 92,160 | the Coded Pack: the Routed Experts (§ Coded Pack) |
 | `layers.{1,14}.engram.embed.weight` + `.scale` | 4 | the Engram File's row tables |
 | `mtp.*` | 2,401 | excluded: the Drafter |
 | `vision.*` | 259 | excluded: vision encoder (the Spec's list leaves it out; it follows from "text only") |
@@ -286,7 +270,7 @@ Checkpoint tensors that are not in the Pack:
 | `image_start`, `image_end`, `image_newline` | 3 | excluded: vision |
 | `layers.L.ffn.gate.bias_vl` | 40 | excluded: the router bias for image tokens |
 
-The checkpoint's 96,085 tensors are thus 46,964 Pack tensors, 46,410 scales folded into them (46,080 expert, 330 dense), 4 Engram row tensors and 2,707 excluded tensors.
+The checkpoint's 96,085 tensors are thus 884 Pack tensors, 330 dense scales folded into them, 92,160 expert tensors in the Coded Pack, 4 Engram row tensors and 2,707 excluded tensors.
 
 ### Layout
 
@@ -300,11 +284,11 @@ The checkpoint's 96,085 tensors are thus 46,964 Pack tensors, 46,410 scales fold
   - the B matrices follow each other.
 
   With Rt = ⌈R/32⌉, Ct = ⌈C/32⌉ and tile size tb, tile (tr, tc) of matrix b sits at payload offset `(b·Rt·Ct + tr·Ct + tc)·tb`.
-- **Row-major layout** (`tile` = 0, 0, 0, 0; only `embed.weight` in v1): element (r, c) at `(r·C + c)·element_bytes`, no padding.
+- **Row-major layout** (`tile` = 0, 0, 0, 0; only `embed.weight`): element (r, c) at `(r·C + c)·element_bytes`, no padding.
 - Padding values are +0.
 - Tile rows [a, b) of a matrix are the contiguous bytes `[a·Ct·tb, b·Ct·tb)`, which is how a multi-card split cuts a matrix. In `nk` that splits N (column-parallel), in `kn` it splits K (row-parallel).
 
-**Decision:** record the orientation per tensor. *Why:* PRECISION owns the Device Variants' orientation (face rows along K or along N, `PRECISION/spec.md` question 5) and CONVERT the dense one; either can change without a format change. *Rejected:* one orientation fixed by the format, which would decide PRECISION's question here.
+**Decision:** record the orientation per tensor. *Why:* CONVERT owns the dense matrices' orientation, and can change it without a format change. *Rejected:* one orientation fixed by the format.
 
 ### Tile byte layout
 
@@ -321,25 +305,11 @@ This is tt-metal's `TILED_NFACES` order: row-major tiles, row-major faces inside
 |---|---|---|
 | bf16 | 2048 | `t·2048 + 2m`, 2 bytes: bf16, the upper half of the fp32 |
 | fp32 | 4096 | `t·4096 + 4m`, 4 bytes: IEEE fp32 |
-| bfp8_b | 1088 | shared exponent at `t·1088 + 16f + fr`; mantissa byte at `t·1088 + 64 + m` |
-| bfp4_b | 576 | shared exponent at `t·576 + 16f + fr`; mantissa at `t·576 + 64 + ⌊m/2⌋`, low nibble for even m, high nibble for odd m |
 
-- **bfp tiles** start with 64 shared exponents, one per face row: face 0 rows 0–15, then faces 1, 2 and 3. The mantissas follow in m order.
-  - In `pack_as_bfp_tiles` (`tt_metal/impl/data_format/blockfloat_common.cpp` L346-474), `get_exp_dword` packs four exponents per u32 with the first in the low byte.
-  - `create_packed_bfp_packed_as_u32` packs four (bfp8_b) or eight (bfp4_b) mantissas per u32 with the first in the lowest bits.
-  - Stored little-endian, those u32 give the byte and nibble order above.
-- **Mantissa encoding**, with W = 7 for bfp8_b and 3 for bfp4_b: bit W is the sign s, bits 0…W−1 the magnitude q including the hidden bit.
-  - Value = (−1)^s · q · 2^(e − 127 − (W − 1)), where e is the face row's exponent byte, biased like fp32 (the `_b` formats, `is_exp_a = false`).
-  - The exponent byte is the largest fp32 exponent of the face row's 16 values. Rounding is to nearest even, saturating at the largest magnitude.
-  - CONVERT reproduces `convert_u32_to_bfp` (L239-334) bit for bit (`plan.md` decision 10).
-- **Sizes**: `Tile::get_tile_size` (`tile.cpp` L136): 64 exponent bytes (already a multiple of Blackhole's 16-byte L1 alignment) + 1024 or 512 mantissa bytes.
-- **Example**: element (40, 50) of the gate matrix of example 1 (bfp4_b, `nk` [2304, 5120], Ct = 160).
-  - t = 1·160 + 1 = 161, i = 8, j = 18, f = 1, fr = 8, fc = 2, m = 386.
-  - Exponent at byte 161·576 + 24 = 92,760 of the matrix; mantissa in the low nibble of byte 161·576 + 64 + 193 = 92,993.
-- **−0 is stored as +0** in every format.
-  - bfp: the packer clears the sign of a zero mantissa (`blockfloat_common.cpp` L328-331), which also covers values that round to 0.
-  - bf16 and fp32: the writer turns `0x8000` into `0x0000` and `0x80000000` into `0`.
-  - *Why:* one zero keeps CONVERT's output byte-reproducible and equal to the packer's, and both zeros compute the same.
+- **Example**: element (40, 50) of `layers.L.attn.wq_a.weight` (bf16, `kn` [5120, 1280], Ct = 40).
+  - t = 1·40 + 1 = 41, i = 8, j = 18, f = 1, fr = 8, fc = 2, m = 386.
+  - Its 2 bytes start at byte 41·2048 + 2·386 = 84,740 of the matrix.
+- **−0 is stored as +0** in both formats: the writer turns `0x8000` into `0x0000` and `0x80000000` into `0`. *Why:* one zero keeps CONVERT's output byte-reproducible, and both zeros compute the same.
 - A non-finite value stops the writer.
 
 ### Small and odd tensors
@@ -351,9 +321,6 @@ This is tt-metal's `TILED_NFACES` order: row-major tiles, row-major faces inside
 - **`attn.wo_a`** [8192, 4096] is 8 groups of 4096 → 1024: group g is checkpoint rows [1024·g, 1024·(g+1)) (`inference/model.py` L788-789 views it as `[8, 1024, 4096]` and multiplies per group).
   - It is stored 3-D, B = 8: matrix g is group g, [4096, 1024] in `kn` or [1024, 4096] in `nk`, each with its tiles in logical order.
 - **`engram.q_weight`, `engram.k_weight`** [4, 5120] are elementwise weights, one row per hyper-connection copy. They stay `nk`: [4, 5120], padded to [32, 5120].
-- **Gate and up fused** (an option of ARCH's slot layout):
-  - In `nk`, an expert's gate pages followed by its up pages are exactly the pages of the `[2N, K]` = [4608, 5120] matrix in logical order: both are whole tile rows, and they are adjacent.
-  - In `kn` the same bytes form `[2K, N]`, not `[K, 2N]`. A fused `[K, 2N]` operand needs interleaved tile rows, which the Pack does not store. It would be built on the device or in a later major version.
 
 **Decision:** tile layout for every device tensor, 1-D ones included. *Why:*
 - One layout for every device tensor: one packer path in CONVERT, one upload path in DENSE.
@@ -363,58 +330,16 @@ This is tt-metal's `TILED_NFACES` order: row-major tiles, row-major faces inside
 
 **Decision:** `wo_a` is stored 3-D. *Why:* each group is a separate weight of a batched matmul. In `kn` a 2-D [4096, 8192] would interleave the groups by columns. *Rejected:* a 2-D [8192, 4096] with an implied group split: byte-identical to the 3-D form in `nk`, but wrong in `kn`.
 
-### Expert regions and example 1
-
-- Each Routed Expert's three matrices are 11,520 tiles each in either orientation: [5120, 2304] is 160 × 72 tiles, [2304, 5120] is 72 × 160.
-  - bfp4_b: 6,635,520 B = 1,620 × 4096.
-  - bfp8_b: 12,533,760 B = 3,060 × 4096.
-- Both sizes are multiples of 4096, so regions have no padding inside or between them.
-- Region size of layer l: R(l) = size(gate) + size(up) + size(down). In general each term is rounded up to 4096.
-
-| Layers | gate, up | down | R(l) |
-|---|---|---|---|
-| 0–7, 13, 15, 19, 20, 33, 35, 36, 37 (16 layers) | bfp4_b | bfp4_b | 19,906,560 |
-| 8, 10, 11, 14, 16, 18, 21, 22, 28, 29, 32, 34, 39 (13) | bfp4_b | bfp8_b | 25,804,800 |
-| 30, 31 (2) | bfp8_b | bfp4_b | 31,703,040 |
-| 9, 12, 17, 23, 24, 25, 26, 27, 38 (9) | bfp8_b | bfp8_b | 37,601,280 |
-
-Gate and up have the same ISTA type in every layer. Σ_l R(l) = 1,055,784,960 B.
-
-**Offset formula.** Expert E of layer L starts at
-
-off(L, E) = D + Σ_{l<L} 384·R(l) + E·R(L)
-
-Its gate is at off(L, E), its up at off + size(gate), its down at off + size(gate) + size(up). The GGUF tensor-info offsets are these minus D.
-
-**Device Variants in total:** 384·Σ_l R(l) = 405,421,424,640 B. The IQ2_XS allocation has 76 (layer, matrix) pairs of IQ2_XXS, which become bfp4_b, and 44 of IQ2_XS, IQ2_S or IQ3_XXS (27 + 16 + 1), which become bfp8_b. Each pair is 384 experts × 11,520 tiles: 384 × (76 × 6,635,520 + 44 × 12,533,760) = 405,421,424,640.
-
-**Example 1:** expert 383 of layer 39.
-- Layer 39: gate and up IQ2_XXS → bfp4_b, down IQ2_S → bfp8_b, so R(39) = 25,804,800.
-- Σ_{l<39} 384·R(l) = 405,421,424,640 − 384 × 25,804,800 = 395,512,381,440.
-- E·R(39) = 383 × 25,804,800 = 9,883,238,400.
-- off(39, 383) = 16,777,216 + 395,512,381,440 + 9,883,238,400 = 405,412,397,056.
-
-| Matrix | Tensor | Format | Bytes of the file | Tensor-info offset |
-|---|---|---|---|---|
-| gate | `layers.39.ffn.experts.383.w1.weight` | bfp4_b | [405,412,397,056, 405,419,032,576) | 405,395,619,840 |
-| up | `layers.39.ffn.experts.383.w3.weight` | bfp4_b | [405,419,032,576, 405,425,668,096) | 405,402,255,360 |
-| down | `layers.39.ffn.experts.383.w2.weight` | bfp8_b | [405,425,668,096, 405,438,201,856) | 405,408,890,880 |
-
-- The region ends at D + 405,421,424,640 = 405,438,201,856, where the dense tensors begin: it is the last region.
-- Every boundary is a multiple of 4096.
-- The byte ranges hold in either orientation: each matrix is 11,520 tiles.
-
 ### Sizes
 
-Every tile tensor takes `pad4096(B · Rt · Ct · tb)` bytes of the file, with tb = 2048 (bf16), 4096 (fp32), 1088 (bfp8_b) or 576 (bfp4_b). The table above gives the result per class.
+Every tile tensor takes `pad4096(B · Rt · Ct · tb)` bytes of the file, with tb = 2048 (bf16) or 4096 (fp32). The table above gives the result per class.
 
 | Part | Bytes |
 |---|---|
 | header, D | 16,777,216 |
-| Device Variants, 46,080 matrices | 405,421,424,640 |
 | dense device tensors, 883 | 15,439,659,008 |
 | `embed.weight` | 1,323,827,200 |
-| **Device Pack** | **422,201,688,064** |
+| **Device Pack** | **16,780,263,424** |
 
 The dense values themselves are 15,352,899,008 B, the ≈ 15.35 GB of `ARCH/research/arch-planning-facts.md` § 6. The 86,760,000 B more come from padding: the 1-D tensors' tile rows (33,184,320 B), `hc_*_fn`'s N padded from 24 to 32 (52,428,800 B), and Engram's `q_weight` and `k_weight` padded from 4 rows to 32 (1,146,880 B).
 
@@ -422,7 +347,7 @@ The dense values themselves are 15,352,899,008 B, the ≈ 15.35 GB of `ARCH/rese
 
 `coded-pack.gguf` is one GGUF v3 file holding the 15,360 Routed Experts in Coded Form, and nothing else. Each matrix is the checkpoint's FP4 codes (`.weight`, E2M1) and E8M0 scales (`.scale`), rearranged into 1,088-B pages that `ttiom::ops::mxfp4_matmul` decodes while it computes (`docs/architecture.md` § 5.5).
 
-- Dense weights, the embedding and the hyperparameters come from the Device Pack in both modes. The Device Pack is unchanged, its expert regions included.
+- Dense weights, the embedding and the hyperparameters come from the Device Pack.
 - Every Model Directory holds it: `build` writes it, and the engine needs it (`docs/architecture.md` § 5.4).
 - It follows the Device Pack's conventions: § Common rules, the fixed data offset D, per-tensor key arrays and the manifest's header checksum.
 - The Epic fixed its content and its separation from the Device Pack (`.cswd/issues/004-IQUANTS/spec.md` § Stage 2).
@@ -493,7 +418,7 @@ The filler takes the other ≈ 8.6 MB, ≈ 50 % headroom.
 
 ### Tensor order and names
 
-The tensor-info order is the file order. For L = 0…39 and E = 0…383 there are three tensors, named as the Device Pack's expert tensors:
+The tensor-info order is the file order. For L = 0…39 and E = 0…383 there are three tensors, named after their checkpoint `.weight` tensors:
 - `layers.L.ffn.experts.E.w1.weight` (gate);
 - `layers.L.ffn.experts.E.w3.weight` (up);
 - `layers.L.ffn.experts.E.w2.weight` (down).
@@ -502,10 +427,10 @@ Tensor i is matrix i mod 3 (0 gate, 1 up, 2 down) of expert ⌊i / 3⌋ mod 384 
 
 Each tensor is GGUF type `I8` of shape `[P, 1088]` in gguf-py's order (GGUF `ne` = `[1088, P]`). P = N·K / 2048 is the matrix's page count: **`[5760, 1088]`** for every gate, up and down matrix of the model.
 
-**Decision:** the Device Pack's names and order. *Why:*
-- An expert is one contiguous range, so a Promotion is one read, as with the Device Pack (CACHE's single read).
-- The same index formula applies.
-- A tensor name means the same matrix in both packs.
+**Decision:** three adjacent tensors per Routed Expert, in (layer, expert) order, with the checkpoint's names. *Why:*
+- An expert is one contiguous range, so a Promotion is one read (CACHE's single read).
+- Each matrix keeps its own shape and checksum, and one index formula finds it.
+- A tensor name is the name of the checkpoint weight it holds.
 
 *Rejected:* one tensor per (layer, matrix), which puts an expert's matrices gigabytes apart. A Promotion would then need three reads.
 
@@ -518,13 +443,17 @@ This is the bfp4_b carrier of `.cswd/issues/004-IQUANTS/MXFP4-PROBE/findings.md`
 - Tiles are numbered row-major over the grid. Tile (tr, tc) holds W[32tr + i, 32tc + j] for i, j = 0…31.
 - Inside a tile, face f, face row fr, face column fc and the index m = 256f + 16fr + fc are as in § Tile byte layout.
 
+**bfp4_b tiles.** The carrier is tt-metal's bfp4_b (`BFLOAT4_B`) tile, which the reader builds from each page:
+- 576 B: 64 shared exponent bytes, one per face row (byte 16f + fr: face 0 rows 0–15, then faces 1, 2 and 3), then 512 mantissa bytes. Element m is in byte 64 + ⌊m/2⌋, the low nibble for even m and the high nibble for odd m (`pack_as_bfp_tiles`, `tt_metal/impl/data_format/blockfloat_common.cpp` L346-474, stored little-endian).
+- A nibble's bit 3 is the sign s and bits 0–2 the magnitude q, hidden bit included (W = 3). Its value is (−1)^s · q · 2^(e − 127 − (W − 1)) = (−1)^s · q · 2^(e − 129), where e is the face row's exponent byte, biased like fp32 (the `_b` formats, `is_exp_a = false`).
+
 **Pages.** Page p, for 0 ≤ p < Rt·Ct / 2, is payload bytes [1088p, 1088(p + 1)).
 - It holds tiles A = 2p and B = 2p + 1: A = (tr, tc) and B = (tr, tc + 1), with tr = ⌊2p / Ct⌋ and tc = 2p mod Ct.
 - Ct is even, so a page never crosses a tile row.
 
 | Bytes of the page | Content |
 |---|---|
-| 0–511 | A's codes in bfp4_b mantissa order: byte 128f + 8fr + b (b = 0…7) holds tile elements m = 256f + 16fr + 2b (low nibble) and m + 1 (high nibble) |
+| 0–511 | A's codes in the bfp4_b tile's mantissa order: byte 128f + 8fr + b (b = 0…7) holds tile elements m = 256f + 16fr + 2b (low nibble) and m + 1 (high nibble) |
 | 512–543 | A's exponents: byte 512 + i holds e[i] = s + 1 for tile row i = 0…31, where s is the checkpoint scale byte `.scale[32tr + i, tc]` |
 | 544–575 | B's exponents, the same way: byte 544 + i holds `.scale[32tr + i, tc + 1]` + 1 |
 | 576–1087 | B's codes, as A's |
@@ -542,7 +471,7 @@ Each face row of 16 codes is therefore 8 consecutive checkpoint bytes, unchanged
 
 **Range.** The writer stops on a scale byte outside 3–252 and names the tensor. The decode is exact only inside that range. The checkpoint's 46,080 Routed Expert matrices have 117–127.
 
-**The reader's exponent sections.** The reader (`mxfp4_matmul`'s reader kernel, or a host decode) turns each tile into a bfp4_b tile of § Tile byte layout:
+**The reader's exponent sections.** The reader (`mxfp4_matmul`'s reader kernel, or a host decode) turns each tile into a bfp4_b tile, as above:
 - the 512 code bytes become its mantissas, unchanged;
 - its 64 face-row exponents come from the tile's 32 e bytes: face 0 rows 0–15 = e[0…15], face 1 = e[0…15], face 2 = e[16…31], face 3 = e[16…31].
 
@@ -804,8 +733,8 @@ The result is 123,008 B. Layer 0 starts with the counts 44,694, 21,957, 108,759 
   "checksum": {"algorithm": "xxh3-128", "piece_bytes": 268435456},
   "files": [
     {
-      "name": "device-pack.gguf", "role": "device-pack", "format": "ttiom-pack", "version": [1, 0],
-      "size": 422201688064, "checksum": "986e86cb0ab8ab67a26b7f62b1852f27",
+      "name": "device-pack.gguf", "role": "device-pack", "format": "ttiom-pack", "version": [2, 0],
+      "size": 16780263424, "checksum": "986e86cb0ab8ab67a26b7f62b1852f27",
       "covers": "header", "header_bytes": 16777216,
       "sources": [
         {"name": "model-00002-of-00048.safetensors", "size": 1323858272, "checksum": null},
@@ -867,18 +796,18 @@ The real manifest has 8 entries in `files` (the other three ISTA shards look lik
 
 **What each checksum covers:**
 - **The Device Pack, the Coded Pack and the Engram File:** the manifest's checksum covers the header, bytes [0, D). The header holds every tensor's payload checksum, so the manifest pins every payload through it.
-  - Nothing covers the zero padding between tensors. In v1 every Pack and Coded Pack tensor is a multiple of 4096 B and has none; the Engram File's four hash tables leave 14,528 B of padding.
+  - Nothing covers the zero padding between tensors. In the current majors every Pack and Coded Pack tensor is a multiple of 4096 B and has none; the Engram File's four hash tables leave 14,528 B of padding.
 - **The ISTA shards and the shipped Usage Profile:** the whole file.
 - **Sources:** CONVERT computes the checksum of each ISTA shard it copies, and the copy must match it. It also hashes the committed profile it copies. It does not hash the checkpoint shards: they are read by tensor ranges, never whole, and hashing the 44 it reads would add a 501 GB read.
 
 **Decision:** the ttiom GGUF files are covered by their header plus their per-tensor checksums. *Why:*
 - The full check hashes each payload exactly once, in parallel by tensor (or by 256 MiB piece within the 105 GB tables), and names the tensor that fails.
-- CONVERT computes the payload checksums while it writes (they go into its journal too) and the manifest's 16 MiB header hash in milliseconds. A whole-file hash would cost a second full read of 632 GB.
+- CONVERT computes the payload checksums while it writes (they go into its journal too) and the manifest's 16 MiB header hash in milliseconds. A whole-file hash would cost a second full read of their 515 GB.
 - The quick check can afford to hash the headers.
 
-*Rejected:* whole-file checksums for these two files, which need that second read. A full check would then either read the Pack twice or hash ranges that do not line up with tensors and so cannot name the bad one.
+*Rejected:* whole-file checksums for these files, which need that second read. A full check would then either read the Pack twice or hash ranges that do not line up with tensors and so cannot name the bad one.
 
-**Decision:** the manifest is version [1, 1], and every reader requires the Coded Pack's entry, as for every other file of § Model Directory. *Why:* [1, 1] was the version of a manifest that lists the Coded Pack when the Coded Pack was optional, so today's real manifest keeps opening; a [1, 0] manifest fails only because the entry is missing, never by its minor. *Rejected:* [2, 0], which would refuse that manifest for nothing gained.
+**Decision:** the manifest is version [1, 1], and every reader requires the Coded Pack's entry, as for every other file of § Model Directory. *Why:* [1, 1] is the version of the real manifests already written with the Coded Pack's entry, so they keep opening; a [1, 0] manifest fails only because the entry is missing, never by its minor. *Rejected:* [2, 0], which would refuse that manifest for nothing gained.
 
 ### Quick check
 
@@ -889,11 +818,11 @@ At engine startup (`ModelDir::open`). It reads about 39 MB of headers (16 MiB ea
 3. The Device Pack, the Engram File and the Coded Pack:
    - hash bytes [0, D) and compare with the manifest;
    - parse the header: GGUF v3, the right `general.architecture` and a known major version (equal to the manifest's), `general.alignment` 4096, the data section at D, every tensor inside the file, every per-tensor array of the right length.
-   - Pack: tensors 0–46,079 are the expert matrices in the order of § Tensor order; each (layer, matrix) has one format, one orientation and one shape over its 384 experts; `ttiom-pack.expert.layers` and `.count` are 40 and 384.
+   - Pack: every `tensor.format` is 0 or 1; `ttiom-pack.expert.layers` and `.count` are 40 and 384; `embed.weight` is bf16 row-major with C = 5120.
    - Coded Pack:
      - tensors 0–46,079 are the expert matrices in the order and with the names of § Coded Pack, Tensor order and names;
      - each tensor's I8 shape is `[N·K / 2048, 1088]` of its `tensor.shape` `[N, K]`;
-     - each (layer, matrix) has one shape over its 384 experts;
+     - each (layer, matrix) has one shape over its 384 experts, and each matrix's `[N, K]` is `[2304, 5120]` (`[intermediate, hidden]`) for gate and up and `[5120, 2304]` (`[hidden, intermediate]`) for down;
      - `ttiom-coded.expert.layers` and `.count` equal the Pack's;
      - the same-model check of § Coded Pack, Keys passes.
    - Engram File: the 6 tensors of § Tensors with their names, types and shapes; `row_bytes`, `rows_per_block` and `block_bytes` are 264, 15 and 4096; each table has ⌈rows / 15⌉ · 4096 bytes.
@@ -901,7 +830,6 @@ At engine startup (`ModelDir::open`). It reads about 39 MB of headers (16 MiB ea
    - Every shard: `split.count` (UINT16) = 4, `split.no` (UINT16) matching its name (0 for `-00001-of-00004` … 3 for `-00004-of-00004`), `split.tensors.count` (INT32) = 1,008.
    - Shard 1 only: `general.architecture` = `deepseek41`. Shards 2–4 have no `general.architecture` and no `deepseek41.*` key.
    - The tensor counts of the 4 shards sum to 1,008. The 120 stacked expert tensors exist, each with the `ne` of § Host Variants and one of the four types of its slice-formula table.
-   - The check does not compare these types with the Pack's formats. A later change of that rule needs no change here, since the Pack records what was written (§ Mapping from the checkpoint).
 5. The shipped Usage Profile's header is valid: magic, major version, 40 layers, 384 experts, count type 1, and the size matches.
 
 ### Full check
@@ -913,7 +841,7 @@ At engine startup (`ModelDir::open`). It reads about 39 MB of headers (16 MiB ea
 3. Every `covers: file` entry (the ISTA shards and the shipped profile): the file's pieced XXH3-128 equals the manifest's checksum.
 
 - The work is split into tasks of one tensor, or one 256 MiB piece of a larger tensor or file, run by `threads` workers with direct reads. Piece digests are combined by the pieced definition.
-- It reads 1,076 GB once, so its time is the SSD's read time.
+- It reads 670.5 GB once, so its time is the SSD's read time.
 - It stops at the first mismatch and names the file, and for the ttiom GGUF files the tensor.
 - It never looks at `usage-profile.learned` or the `.ttiom-` files.
 

@@ -75,7 +75,7 @@ def write(args: argparse.Namespace, record: dict) -> None:
 
     # (name, role, format, version, header_bytes or None for covers file), in § Model Directory order.
     listed = [
-        ("device-pack.gguf", "device-pack", pack.ARCH, [1, 0], pack.D),
+        ("device-pack.gguf", "device-pack", pack.ARCH, [2, 0], pack.D),
         ("engram.gguf", "engram", engram.ARCH, [1, 0], engram.D),
         *((ista.shard_name(i), "ista-shard", "gguf", [3, 0], None) for i in range(ista.SHARDS)),
         (PROFILE, "usage-profile", "ttiom-usage-profile", [1, 0], None),

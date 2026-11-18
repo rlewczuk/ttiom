@@ -87,7 +87,7 @@ class _Fixed:
 
 # docs/formats.md § Model Directory: the files every Model Directory lists.
 FIXED = (
-    _Fixed("device-pack.gguf", "device-pack", "ttiom-pack", 1, PACK_D),
+    _Fixed("device-pack.gguf", "device-pack", "ttiom-pack", 2, PACK_D),
     _Fixed("engram.gguf", "engram", "ttiom-engram", 1, ENGRAM_D),
     *(_Fixed(shard_name(i), "ista-shard", "gguf", 3, 0) for i in range(SHARDS)),
     _Fixed("usage-profile.shipped", "usage-profile", "ttiom-usage-profile", 1, 0),
@@ -386,24 +386,23 @@ def _digest(lo: int, hi: int) -> bytes:
 
 @dataclass(frozen=True)
 class _Tensor:
-    """A Pack or Engram File tensor: what the full check hashes, and the Pack's per-tensor metadata."""
+    """A Pack, Engram File or Coded Pack tensor: what the full check hashes, and the per-tensor metadata the shape
+    checks read."""
 
     name: str
     offset: int
     size: int
     checksum: bytes
     format: int = 0
-    orientation: int = 0
     tile: tuple[int, ...] = ()
     shape: tuple[int, ...] = ()
 
 
-# The Device Pack (LOADER's DevicePack::open, items 1-4).
+# The Device Pack (LOADER's DevicePack::open, items 1-3).
 
 PACK_ARCH = "ttiom-pack"
-_FORMATS = ("bf16", "fp32", "bfp8_b", "bfp4_b")
-_TILE_BYTES = (2048, 4096, 1088, 576)
-_MATRICES = ("w1", "w3", "w2")  # gate, up, down: docs/formats.md § Tensor order and names
+_FORMATS = ("bf16", "fp32")
+_TILE_BYTES = (2048, 4096)
 # docs/formats.md § Keys: the per-tensor arrays of n, 4n, 3n and 2n elements.
 _PACK_ARRAYS = (
     ("tensor.format", _VT.UINT8, 1),
@@ -425,15 +424,15 @@ def _braces(values) -> str:
     return "{" + ", ".join(str(v) for v in values) + "}"
 
 
-def _open_header(g: _Gguf, arch: str, arrays) -> tuple[list, int]:
-    """§ Quick check step 3, common to the Pack and the Coded Pack: the architecture, major version, alignment and
-    data offset, and the per-tensor arrays (element i of each describes tensor info i). Returns the tensor infos and
-    the length of <arch>.source.files."""
+def _open_header(g: _Gguf, arch: str, arrays, major: int) -> tuple[list, int]:
+    """§ Quick check step 3, common to the Pack and the Coded Pack: the architecture, major version (the reader's
+    `major`), alignment and data offset, and the per-tensor arrays (element i of each describes tensor info i).
+    Returns the tensor infos and the length of <arch>.source.files."""
     major_key = f"{arch}.version_major"
     if (found := g.get("general.architecture", _VT.STRING)) != arch:
         g.fail(f"general.architecture: {found}, expected {arch}")
-    if (major := g.get(major_key, _VT.UINT32)) != 1:
-        g.fail(f"{major_key}: {major}, this reader knows 1")
+    if (found_major := g.get(major_key, _VT.UINT32)) != major:
+        g.fail(f"{major_key}: {found_major}, this reader knows {major}")
     if (alignment := g.get("general.alignment", _VT.UINT32)) != 4096:
         g.fail(f"general.alignment: {alignment}, expected 4096")
     if g.data_offset != PACK_D:
@@ -452,7 +451,7 @@ def _open_pack(g: _Gguf) -> list[_Tensor]:
         return f"{PACK_ARCH}.{name}"
 
     # 1. Architecture, major version, alignment, data offset; 2. the per-tensor arrays.
-    infos, source_file_count = _open_header(g, PACK_ARCH, _PACK_ARRAYS)
+    infos, source_file_count = _open_header(g, PACK_ARCH, _PACK_ARRAYS, FIXED[_PACK].major)
     formats = g.array(key("tensor.format"), _VT.UINT8).tolist()
     orientations = g.array(key("tensor.orientation"), _VT.UINT8).tolist()
     tiles = g.array(key("tensor.tile"), _VT.UINT8).tolist()
@@ -472,16 +471,14 @@ def _open_pack(g: _Gguf) -> list[_Tensor]:
         if info.tensor_type != _QT.I8 or len(ne) != 2:
             fail("", f"GGUF type {info.tensor_type.name} with {len(ne)} dimensions, expected I8 with 2")
         format_ = formats[i]
-        if format_ > 3:
-            fail("tensor.format", f"code {format_}, expected 0-3")
+        if format_ > 1:
+            fail("tensor.format", f"code {format_}, expected 0 or 1")
         if orientations[i] > 1:
             fail("tensor.orientation", f"code {orientations[i]}, expected 0 or 1")
         tile = tuple(tiles[4 * i : 4 * i + 4])
         tiled, row_major = tile == (32, 32, 16, 16), tile == (0, 0, 0, 0)
         if not tiled and not row_major:
             fail("tensor.tile", f"{', '.join(map(str, tile))}, expected 32, 32, 16, 16 or 0, 0, 0, 0")
-        if row_major and format_ > 1:
-            fail("tensor.tile", f"row-major {_FORMATS[format_]}, only bf16 and fp32 may be")
         shape = tuple(shapes[3 * i : 3 * i + 3])
         padded = tuple(padded_shapes[3 * i : 3 * i + 3])
         expected_padded = (shape[0], *(shape[1:] if row_major else map(_round_up_32, shape[1:])))
@@ -505,36 +502,7 @@ def _open_pack(g: _Gguf) -> list[_Tensor]:
                 f"{source_files[i]}, but {key('source.files')} has {source_file_count} entries",
             )
         checksum = _digest(checksums[2 * i], checksums[2 * i + 1])
-        tensors.append(
-            _Tensor(
-                info.name, int(info.data_offset), int(info.n_bytes), checksum, format_, orientations[i], tile, shape
-            )
-        )
-
-    # 4. The expert matrices: names in order; one format, layout and shape per (layer, matrix).
-    layers = g.get(key("expert.layers"), _VT.UINT32)
-    count = g.get(key("expert.count"), _VT.UINT32)
-    if 3 * layers * count > len(infos):
-        g.fail(
-            f"{key('expert.layers')} {layers} and {key('expert.count')} {count} need {3 * layers * count} expert "
-            f"tensors, the file has {len(infos)} tensors"
-        )
-    for layer in range(layers):
-        for e in range(count):
-            first = 3 * (layer * count + e)
-            for m in range(3):
-                t = tensors[first + m]
-                if t.name != (expected := f"layers.{layer}.ffn.experts.{e}.{_MATRICES[m]}.weight"):
-                    g.fail(f"tensor {first + m} is {t.name}, expected {expected}")
-                ref = tensors[3 * layer * count + m]  # expert 0's
-                for k, got, want in (
-                    ("tensor.format", _FORMATS[t.format], _FORMATS[ref.format]),
-                    ("tensor.orientation", t.orientation, ref.orientation),
-                    ("tensor.tile", ", ".join(map(str, t.tile)), ", ".join(map(str, ref.tile))),
-                    ("tensor.shape", _braces(t.shape), _braces(ref.shape)),
-                ):
-                    if got != want:
-                        g.fail(f"{key(k)}: {got}, but {ref.name} has {want} (one per layer and matrix)", t.name)
+        tensors.append(_Tensor(info.name, int(info.data_offset), int(info.n_bytes), checksum, format_, tile, shape))
     return tensors
 
 
@@ -613,6 +581,7 @@ def _open_engram(g: _Gguf) -> list[_Tensor]:
 # The Coded Pack (docs/formats.md § Quick check step 3, Coded Pack bullets).
 
 _PAGE = 1088
+_MATRICES = ("w1", "w3", "w2")  # gate, up, down: docs/formats.md § Coded Pack, Tensor order and names
 _CODED_ARRAYS = (
     ("tensor.shape", _VT.UINT32, 2),
     ("tensor.source", _VT.STRING, 1),
@@ -625,7 +594,7 @@ def _open_coded(g: _Gguf) -> list[_Tensor]:
     def key(name: str) -> str:
         return f"{CODED_ARCH}.{name}"
 
-    infos, source_file_count = _open_header(g, CODED_ARCH, _CODED_ARRAYS)
+    infos, source_file_count = _open_header(g, CODED_ARCH, _CODED_ARRAYS, FIXED[_CODED].major)
     n = len(infos)
     shapes = g.array(key("tensor.shape"), _VT.UINT32).tolist()
     source_files = g.array(key("tensor.source_file"), _VT.UINT16).tolist()
@@ -795,14 +764,6 @@ def _check_equal(g: _Gguf, what: str, found: int, expected: int) -> None:
 def _check_pack_shape(g: _Gguf, tensors: list[_Tensor], shape: ModelShape) -> None:
     _check_equal(g, f"{PACK_ARCH}.expert.layers", g.get(f"{PACK_ARCH}.expert.layers", _VT.UINT32), shape.layers)
     _check_equal(g, f"{PACK_ARCH}.expert.count", g.get(f"{PACK_ARCH}.expert.count", _VT.UINT32), shape.experts)
-    for i in range(3 * shape.layers * shape.experts):
-        t = tensors[i]
-        down = i % 3 == 2
-        rc = (shape.intermediate, shape.hidden) if down else (shape.hidden, shape.intermediate)
-        if t.orientation == 0:  # nk: the expert matrices may be either; the synthetic ones are kn
-            rc = rc[::-1]
-        if t.shape[1:] != rc:
-            g.fail(f"shape {{R, C}} {_braces(t.shape[1:])}, expected {_braces(rc)}", t.name)
     embedding = [t for t in tensors if t.name == "embed.weight"]
     if not embedding:
         g.fail("no tensor embed.weight")
@@ -810,6 +771,15 @@ def _check_pack_shape(g: _Gguf, tensors: list[_Tensor], shape: ModelShape) -> No
     if embedding.format != 0 or embedding.tile != (0, 0, 0, 0):
         g.fail("not bf16 row-major", embedding.name)
     _check_equal(g, "tensor embed.weight: C", embedding.shape[2], shape.hidden)
+
+
+def _check_coded_shape(g: _Gguf, tensors: list[_Tensor], shape: ModelShape) -> None:
+    """Each matrix's [N, K]: gate and up [intermediate, hidden], down [hidden, intermediate]."""
+    for i in range(3 * shape.layers * shape.experts):
+        t = tensors[i]
+        nk = (shape.hidden, shape.intermediate) if i % 3 == 2 else (shape.intermediate, shape.hidden)
+        if t.shape != nk:
+            g.fail(f"shape [N, K] [{t.shape[0]}, {t.shape[1]}], expected [{nk[0]}, {nk[1]}]", t.name)
 
 
 def _check_ista_shape(ista: _Ista, shape: ModelShape) -> None:
@@ -912,6 +882,7 @@ def _quick(dir, manifest, shape: ModelShape) -> _State:
     ista = _open_ista(dir)
 
     _check_pack_shape(*opened[_PACK], shape)
+    _check_coded_shape(g, coded, shape)
     _check_ista_shape(ista, shape)
     _check_profile(dir, entries[fixed[_PROFILE]], shape)
     return _State(dir, parsed, entries, fixed, opened[_PACK][1], opened[_ENGRAM][1], coded)

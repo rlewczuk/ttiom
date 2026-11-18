@@ -58,7 +58,7 @@ def test_converter_without_git(monkeypatch):
 
 # --- the mini plan (`host`)
 
-TILE_BYTES = {"bf16": 2048, "fp32": 4096, "bfp8_b": 1088, "bfp4_b": 576}  # § Tile byte layout
+TILE_BYTES = {"bf16": 2048, "fp32": 4096}  # § Tile byte layout
 D_PACK, D_ENGRAM = 16_777_216, 65_536  # § Byte order and GGUF rules
 
 
@@ -71,20 +71,17 @@ def _ceil32(n: int) -> int:
 
 
 def _pattern(name: str) -> str:
-    return re.sub(r"\.experts\.\d+\.", ".experts.E.", re.sub(r"^layers\.\d+\.", "layers.L.", name))
+    return re.sub(r"^layers\.\d+\.", "layers.L.", name)
 
 
 def _mapping_classes() -> dict[str, tuple[str, str, str]]:
     """§ Mapping from the checkpoint, first table: name pattern -> (format column, layout, orientation)."""
-    out, last = {}, None
+    out = {}
     for line in section("Mapping from the checkpoint").splitlines():
         cells = [c.strip() for c in line.split("|")[1:-1]]
         if len(cells) != 9 or not cells[0].startswith("`"):
             continue
         fmt, layout = cells[3], cells[4]
-        if fmt == "as w1":
-            fmt, layout = last
-        last = fmt, layout
         kind, orientation = (x.strip() for x in layout.split(","))
         for name in re.findall(r"`([^`]+)`", cells[0]):
             if name != ".scale":
@@ -92,42 +89,23 @@ def _mapping_classes() -> dict[str, tuple[str, str, str]]:
     return out
 
 
-# The Device Variant rule (Epic spec § Conversion, docs/adr/002-engine.md "IQ2_XXS Device Variants stay bfp4_b")
-VARIANT = {Q.IQ2_XXS: "bfp4_b", Q.IQ2_XS: "bfp8_b", Q.IQ2_S: "bfp8_b", Q.IQ3_XXS: "bfp8_b"}
-MATRIX = {"w1": "gate", "w3": "up", "w2": "down"}
-
-
-def _expected_pack(ck: Checkpoint, ista: Ista) -> list[dict]:
+def _expected_pack(ck: Checkpoint) -> list[dict]:
     """The Pack's entries in file order, from § Tensor order and names, § Mapping, § Layout, § Small and odd
     tensors and § Sizes, evaluated on the checkpoint's stored dtypes and shapes."""
     args, classes = ck.args, _mapping_classes()
-    experts = [
-        f"layers.{layer}.ffn.experts.{e}.{w}.weight"
-        for layer in range(args.n_layers)
-        for e in range(args.n_routed_experts)
-        for w in ("w1", "w3", "w2")
-    ]
     dense = [
         n
         for layer in range(args.n_layers)
         for n in sorted(
-            (
-                n
-                for n in ck.tensors
-                if n.startswith(f"layers.{layer}.") and _pattern(n) in classes and ".experts." not in n
-            ),
+            (n for n in ck.tensors if n.startswith(f"layers.{layer}.") and _pattern(n) in classes),
             key=str.encode,
         )
     ]
     out = []
-    for name in [*experts, *dense, "head.weight", "norm.weight", "embed.weight"]:
+    for name in [*dense, "head.weight", "norm.weight", "embed.weight"]:
         info = ck.tensors[name]
         fmt, kind, orientation = classes[_pattern(name)]
         shape = list(info.shape)
-        if info.dtype == "I8":  # FP4: two values per byte
-            shape[-1] *= 2
-            layer, w = int(name.split(".")[1]), name.split(".")[5]
-            fmt = VARIANT[ista.expert_type(layer, MATRIX[w])]
         if len(shape) == 1:
             stored = (1, 1, shape[0])
         else:
@@ -184,16 +162,13 @@ def ista(mini_ista):
     return Ista(mini_ista)
 
 
-def test_mini_pack_entries(mini_plan, checkpoint, ista):
-    want = _expected_pack(checkpoint, ista)
-    args = checkpoint.args
-    n_experts = 3 * 4 * 8
-    assert (args.n_layers, args.n_routed_experts) == (4, 8)
+def test_mini_pack_entries(mini_plan, checkpoint):
+    want = _expected_pack(checkpoint)
     assert [_as_dict(e) for e in mini_plan.pack] == want
     assert [e.index for e in mini_plan.pack] == list(range(len(want)))
     assert all(e.ggml_type == Q.I8 and e.rows is None for e in mini_plan.pack)
     by_name = {e.name: e for e in mini_plan.pack}
-    assert all(".experts." in e.name for e in mini_plan.pack[:n_experts])
+    assert not [e.name for e in mini_plan.pack if ".ffn.experts." in e.name]  # the Coded Pack's
     assert [e.name for e in mini_plan.pack[-3:]] == ["head.weight", "norm.weight", "embed.weight"]
     # the odd classes, written out at the mini dims (dim 512, o_groups 2, hc_mult 4, n_heads 8)
     assert by_name["layers.0.attn.wo_a.weight"].shape == (2, 256, 64)
@@ -205,8 +180,6 @@ def test_mini_pack_entries(mini_plan, checkpoint, ista):
     assert by_name["layers.0.engram.q_weight"].orientation == plan_mod.Orientation.nk
     embed = by_name["embed.weight"]
     assert (embed.tile, embed.shape, embed.ne, embed.bytes) == ((0, 0, 0, 0), (1, 271, 512), (1024, 271), 271 * 1024)
-    assert by_name["layers.0.ffn.experts.0.w1.weight"].shape == (1, 256, 512)
-    assert by_name["layers.0.ffn.experts.0.w2.weight"].shape == (1, 512, 256)
     # every class of the table occurs
     assert {_pattern(e.name) for e in mini_plan.pack} == set(_mapping_classes())
 
@@ -215,8 +188,16 @@ def test_mini_names_accounted_once(mini_plan, checkpoint):
     pack = [e.name for e in mini_plan.pack]
     scales = [e.sources[1] for e in mini_plan.pack if len(e.sources) == 2]
     engram = [f"layers.{layer}.engram.embed.{s}" for layer in (0, 1) for s in ("weight", "scale")]
+    args = checkpoint.args
+    coded = [
+        f"layers.{layer}.ffn.experts.{e}.{w}.{part}"
+        for layer in range(args.n_layers)
+        for e in range(args.n_routed_experts)
+        for w in ("w1", "w3", "w2")
+        for part in ("weight", "scale")
+    ]
     excluded = list(mini_plan.excluded)
-    names = pack + scales + engram + excluded
+    names = pack + scales + engram + coded + excluded
     assert len(names) == len(set(names)) and set(names) == set(checkpoint.tensors)
     assert excluded == sorted(excluded)
     want = {
@@ -226,24 +207,12 @@ def test_mini_names_accounted_once(mini_plan, checkpoint):
     assert sum(n.endswith("bias_vl") for n in excluded) == 4
 
 
-def test_mini_device_variant_rule(mini_plan):
-    formats = {e.name: e.format.name for e in mini_plan.pack}
-    want = [("bfp4_b", "bfp4_b"), ("bfp4_b", "bfp8_b"), ("bfp8_b", "bfp4_b"), ("bfp8_b", "bfp8_b")]
-    for layer, (gate_up, down) in enumerate(want):
-        for e in range(8):
-            p = f"layers.{layer}.ffn.experts.{e}."
-            assert (formats[p + "w1.weight"], formats[p + "w3.weight"], formats[p + "w2.weight"]) == (
-                gate_up,
-                gate_up,
-                down,
-            ), layer
-
-
-@pytest.mark.parametrize("qtype", [Q.Q8_0, Q.IQ1_M])
-def test_device_variant_rule_rejects_other_types(mini_checkpoint, checkpoint, tmp_path, qtype):
-    other = Ista(testing.write_mini_ista(tmp_path, mini_checkpoint, types={(1, "down"): qtype}))
-    with pytest.raises(plan_mod.PlanError, match=rf"blk\.1\.ffn_down_exps\.weight.*{qtype.name}"):
-        plan_mod.make_plan(checkpoint, other)
+def test_a_missing_expert_matrix_raises(checkpoint, ista):
+    name = "layers.2.ffn.experts.5.w3.weight"
+    ck = _edited(checkpoint)
+    del ck.tensors[name], ck.tensors[name.removesuffix("weight") + "scale"]
+    with pytest.raises(plan_mod.PlanError, match=rf"{re.escape(name)}: missing, with 1 expert matrices in all"):
+        plan_mod.make_plan(ck, ista)
 
 
 def test_mini_pack_offsets(mini_plan, checkpoint):
@@ -469,7 +438,7 @@ def test_mini_pack_header(mini_plan, mini_checkpoint, checkpoint, tmp_path):
         4096,
         "DeepSeek-V4.1-Flash-1017",
     )
-    assert (f[p + "version_major"], f[p + "version_minor"], f[p + "converter"]) == (1, 0, mini_plan.converter)
+    assert (f[p + "version_major"], f[p + "version_minor"], f[p + "converter"]) == (2, 0, mini_plan.converter)
     assert f[p + "config.hf"] == (mini_checkpoint / "config.json").read_text()
     assert f[p + "config.inference"] == (mini_checkpoint / "inference" / "config.json").read_text()
     assert (f[p + "expert.layers"], f[p + "expert.count"]) == (4, 8)
@@ -483,10 +452,7 @@ def test_mini_pack_header(mini_plan, mini_checkpoint, checkpoint, tmp_path):
     assert f[p + "tensor.tile"] == [v for e in mini_plan.pack for v in e.tile]
     assert f[p + "tensor.shape"] == [v for e in mini_plan.pack for v in e.shape]
     assert f[p + "tensor.padded_shape"] == [v for e in mini_plan.pack for v in e.padded_shape]
-    assert f[p + "tensor.source"][:2] == [
-        "layers.0.ffn.experts.0.w1.weight,layers.0.ffn.experts.0.w1.scale",
-        "layers.0.ffn.experts.0.w3.weight,layers.0.ffn.experts.0.w3.scale",
-    ]
+    assert f[p + "tensor.source"][:2] == ["layers.0.attn.attn_sink", "layers.0.attn.kv_norm.weight"]
     assert f[p + "tensor.source"][-1] == "embed.weight"
     assert f[p + "tensor.source_file"] == [e.source_file for e in mini_plan.pack]
     types = {k: (reader.fields[k].types[0], reader.fields[k].types[1:]) for k in PACK_KEYS}
@@ -655,7 +621,7 @@ def test_plan_hash_changes(mini_checkpoint, mini_ista, tmp_path, monkeypatch):
         m.setattr(plan_mod, "converter", lambda: "ttiom-convert 9+gdeadbee")
         seen.add(_hash(ck_dir, ista_dir, profile))
     assert len(seen) == 4
-    # IQ2_S is bfp8_b like the default IQ2_XS: the Pack is the same, the ISTA header is not
+    # another ISTA type: the Pack is the same, the ISTA header is not
     other = testing.write_mini_ista(tmp_path / "ista2", mini_checkpoint, types={(1, "down"): Q.IQ2_S})
     seen.add(_hash(ck_dir, other, profile))
     assert len(seen) == 5
@@ -679,16 +645,13 @@ def _layer_set(text: str) -> list[int]:
 
 
 def _mapping_rows() -> list[dict]:
-    """§ Mapping from the checkpoint, first table, one dict per name with its cells; 'as w1' cells inherited."""
-    rows, last = [], None
+    """§ Mapping from the checkpoint, first table, one dict per name with its cells."""
+    rows = []
     for line in section("Mapping from the checkpoint").splitlines():
         cells = [c.strip() for c in line.split("|")[1:-1]]
         if len(cells) != 9 or not cells[0].startswith("`"):
             continue
-        if last:
-            cells = [b if a == "as w1" else a for a, b in zip(cells, last, strict=True)]
-        last = cells
-        layers_text = cells[2].partition(", E ")[0]
+        layers_text = cells[2]
         for name in re.findall(r"`([^`]+)`", cells[0]):
             if name != ".scale":
                 rows.append(
@@ -736,11 +699,8 @@ def real():
 def test_real_pack_tensors(real):
     ck, ista, plan = real
     pack = plan.pack
-    assert len(pack) == 46_964
-    for i, e in enumerate(pack[:46_080]):  # § Tensor order and names
-        w = ("w1", "w3", "w2")[i % 3]
-        assert e.name == f"layers.{i // 1152}.ffn.experts.{i // 3 % 384}.{w}.weight", i
-    dense = pack[46_080:-1]
+    assert len(pack) == 884  # § Tensor order and names
+    dense = pack[:-1]
     assert len(dense) == 883 and [e.name for e in dense[-2:]] == ["head.weight", "norm.weight"]
     assert pack[-1].name == "embed.weight"
     by_pattern: dict[str, list] = {}
@@ -755,68 +715,25 @@ def test_real_pack_tensors(real):
         stored = _bcr(_numbers(row["stored"]))
         padded = stored if row["padded"] == "same" else _bcr(_numbers(row["padded"]))
         kind, orientation = (x.strip() for x in row["layout"].split(","))
-        # "bfp4_b or bfp8_b": bytes and GGUF shape in the same order
-        formats = re.findall(r"bfp\d_b|bf16|fp32", row["format"])
-        options = dict(
-            zip(formats, zip(row["bytes"].split(" or "), row["gguf"].split(" or "), strict=True), strict=True)
-        )
         for e in entries:
-            assert e.format.name in options, (e.name, e.format.name)
-            size, ggml = options[e.format.name]
+            assert e.format.name == row["format"], e.name
+            size, ggml = row["bytes"], row["gguf"]
             assert e.orientation.name == orientation and (e.tile == (0, 0, 0, 0)) == (kind == "row-major"), e.name
             assert (e.shape, e.padded_shape) == (stored, padded), e.name
             assert _pad4096(e.bytes) == int(size.replace(",", "")), e.name
             assert e.ne == tuple(reversed(_numbers(ggml))) and e.ggml_type == Q.I8, e.name
 
 
-# § Expert regions and example 1
-REGIONS = [
-    ([*range(8), 13, 15, 19, 20, 33, 35, 36, 37], 19_906_560),
-    ([8, 10, 11, 14, 16, 18, 21, 22, 28, 29, 32, 34, 39], 25_804_800),
-    ([30, 31], 31_703_040),
-    ([9, 12, 17, 23, 24, 25, 26, 27, 38], 37_601_280),
-]
-EXAMPLE_1 = [  # name, [begin, end) of the file, tensor-info offset
-    ("layers.39.ffn.experts.383.w1.weight", 405_412_397_056, 405_419_032_576, 405_395_619_840),
-    ("layers.39.ffn.experts.383.w3.weight", 405_419_032_576, 405_425_668_096, 405_402_255_360),
-    ("layers.39.ffn.experts.383.w2.weight", 405_425_668_096, 405_438_201_856, 405_408_890_880),
-]
-
-
-@pytest.mark.model
-@pytest.mark.needs("TTIOM_CHECKPOINT_DIR", "TTIOM_ISTA_DIR")
-def test_real_expert_regions(real):
-    plan = real[2]
-    experts = plan.pack[:46_080]
-    regions = [experts[i : i + 3] for i in range(0, 46_080, 3)]
-    r = {}
-    for k, region in enumerate(regions):
-        layer = k // 384
-        size = sum(e.bytes for e in region)
-        assert r.setdefault(layer, size) == size, region[0].name
-        assert region[1].offset == region[0].offset + region[0].bytes
-        assert region[2].offset == region[1].offset + region[1].bytes
-    assert [len(layers) for layers, _ in REGIONS] == [16, 13, 2, 9]
-    assert {layer: size for layers, size in REGIONS for layer in layers} == r
-    assert sum(r.values()) == 1_055_784_960
-    assert sum(e.bytes for e in experts) == 405_421_424_640
-    by_name = {e.name: e for e in experts[-3:]}
-    for name, begin, end, info_offset in EXAMPLE_1:
-        e = by_name[name]
-        assert (e.offset, e.offset + e.bytes, e.offset - D_PACK) == (begin, end, info_offset), name
-    assert experts[-1].offset + experts[-1].bytes == 405_438_201_856
-
-
 @pytest.mark.model
 @pytest.mark.needs("TTIOM_CHECKPOINT_DIR", "TTIOM_ISTA_DIR")
 def test_real_file_layout_and_sizes(real):
     plan = real[2]
-    dense, embed = plan.pack[46_080:-1], plan.pack[-1]
-    assert dense[0].offset == 405_438_201_856
-    assert dense[-1].offset + _pad4096(dense[-1].bytes) == embed.offset == 420_877_860_864
+    dense, embed = plan.pack[:-1], plan.pack[-1]  # § File layout
+    assert dense[0].offset == D_PACK
+    assert dense[-1].offset + _pad4096(dense[-1].bytes) == embed.offset == 15_456_436_224
     assert sum(_pad4096(e.bytes) for e in dense) == 15_439_659_008
-    assert plan.pack_bytes == 422_201_688_064
-    assert plan.total_bytes == 787_149_690_816  # § Total size
+    assert plan.pack_bytes == 16_780_263_424
+    assert plan.total_bytes == 381_728_266_176  # § Total size without the Coded Pack, which BUILD-ONE plans
     assert plan.shape == {"layers": 40, "experts": 384, "hidden": 5120, "intermediate": 2304, "ista_tensors": 1008}
 
 
@@ -864,7 +781,7 @@ def test_real_engram_file(real):
 @pytest.mark.needs("TTIOM_CHECKPOINT_DIR", "TTIOM_ISTA_DIR")
 def test_real_headers(real):
     plan = real[2]
-    assert abs(plan.pack_header - 9_337_377) <= 64  # § Device Pack § File layout
+    assert abs(plan.pack_header - 149_457) <= 64  # § Device Pack § File layout
     assert plan.pack_header + 20 + len("ttiom-pack.header_pad") <= D_PACK
     assert plan.engram_header < 4096
     assert (len(plan.pack_kvs) + 3, len(plan.engram_kvs) + 3) == (20, 22)
@@ -875,12 +792,12 @@ def test_real_headers(real):
 def test_real_exclusions(real):
     ck, _, plan = real
     scales = [e.sources[1] for e in plan.pack if len(e.sources) == 2]
-    expert_scales = [s for s in scales if ".experts." in s]
-    assert (len(ck.tensors), len(plan.pack), len(scales), len(expert_scales)) == (96_085, 46_964, 46_410, 46_080)
+    coded = {n for n in ck.tensors if n.startswith("layers.") and ".ffn.experts." in n}  # § Mapping: the Coded Pack's
+    assert (len(ck.tensors), len(plan.pack), len(scales), len(coded)) == (96_085, 884, 330, 92_160)
     assert len(plan.excluded) == 2_707
     rows = {s for e in plan.engram[:2] for s in e.sources}
     assert len(rows) == 4
-    assert {e.name for e in plan.pack} | set(scales) | rows | set(plan.excluded) == set(ck.tensors)
+    assert {e.name for e in plan.pack} | set(scales) | coded | rows | set(plan.excluded) == set(ck.tensors)
     count = {
         k: sum(bool(re.match(p, n)) for n in plan.excluded)
         for k, p in {

@@ -2,7 +2,6 @@
 
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -22,11 +21,11 @@ enum class DataType;  // <tt-metalium/tensor/tensor_types.hpp>
 namespace ttiom {
 
 // The ttiom-pack.tensor.format codes (docs/formats.md § Keys).
-enum class TensixFormat : std::uint8_t { bf16 = 0, fp32 = 1, bfp8_b = 2, bfp4_b = 3 };
+enum class TensixFormat : std::uint8_t { bf16 = 0, fp32 = 1 };
 
-// BFLOAT16, FLOAT32, BFLOAT8_B, BFLOAT4_B. Throw std::invalid_argument outside TensixFormat.
+// BFLOAT16, FLOAT32. Throw std::invalid_argument outside TensixFormat.
 tt::tt_metal::DataType to_data_type(TensixFormat format);
-std::uint32_t tile_bytes(TensixFormat format);  // 2048, 4096, 1088, 576
+std::uint32_t tile_bytes(TensixFormat format);  // 2048, 4096
 
 // The ttiom-pack.tensor.orientation codes (docs/formats.md § Layout).
 enum class Orientation : std::uint8_t { nk = 0, kn = 1 };
@@ -50,14 +49,9 @@ struct PackTensor {
     Checksum checksum;
 };
 
-// One Routed Expert's three adjacent matrices.
-struct PackExpert {
-    FileRange bytes;                     // gate's start to down's payload end
-    std::array<PackTensor, 3> matrices;  // gate, up, down
-};
-
-// The Device Pack, device-pack.gguf (docs/formats.md § Device Pack). Move-only;
-// immutable and thread-safe after open. References it hands out survive a move.
+// The Device Pack, device-pack.gguf (docs/formats.md § Device Pack): every weight but the
+// Routed Experts. Move-only; immutable and thread-safe after open. References it hands out
+// survive a move.
 class DevicePack {
 public:
     // Reads the header, never a payload, and checks quick check step 3 for the
@@ -70,12 +64,10 @@ public:
     ~DevicePack();
 
     const gguf::Reader& metadata() const;
-    int layers() const;                                   // ttiom-pack.expert.layers
-    int experts() const;                                  // ttiom-pack.expert.count
-    std::span<const PackTensor> tensors() const;          // file order
-    const PackTensor* find(std::string_view name) const;  // nullptr if absent
-    // Throws std::out_of_range outside [0, layers()) x [0, experts()).
-    const PackExpert& expert(int layer, int expert) const;
+    int layers() const;                                        // ttiom-pack.expert.layers: the model's MoE shape,
+    int experts() const;                                       // ttiom-pack.expert.count: CodedPack::open compares it
+    std::span<const PackTensor> tensors() const;               // file order
+    const PackTensor* find(std::string_view name) const;       // nullptr if absent
     const io::DirectReader& reader(std::uint32_t file) const;  // file 0 only, else std::out_of_range
     // The range's bytes as stored, inside buf; they start 4096-aligned for a payload.
     std::span<const std::byte> read(const FileRange& range, io::AlignedBuffer& buf) const;

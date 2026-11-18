@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The Expert Cache's tests (002-ENGINE/CACHE). cache_fixtures writes the synthetic Device
-# Pack (4 layers x 32 experts, bfp4_b and bfp8_b matrices) and the synthetic Coded Pack beside it
+# Pack (4 layers x 32 experts' shape, no Routed Experts) and the synthetic Coded Pack beside it
 # with LOADER's generator.
 if(NOT UV_EXECUTABLE)
   message(STATUS "uv not found: the cache tests are not registered")
   return()
 endif()
 
-# OUTPUT: ~101 MiB (the Device Pack ~58, the Coded Pack ~43), a generated input in the machine-wide cache
+# OUTPUT: ~61 MiB (the Device Pack ~19, the Coded Pack ~42), a generated input in the machine-wide cache
 # (docs/TESTING_MANUAL.md § Test disk writes), written again only when the generator or ttiom's Python change.
 set(fixtures ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
 set(loader ${PROJECT_SOURCE_DIR}/test/loader)

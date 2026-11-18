@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Content checks of a built Model Directory, independent of the writers: the files are read with gguf-py's
-GGUFReader, the sources with safetensors and decoded with ttiom.ref.quant (torch), the pages repacked with BFP's
-tiles and bfp. Never imports pack, engram or build. Each check raises AssertionError naming the first bad tensor or
-row. Run on the mini directory by test_build.py and on the real one by REAL-BUILD."""
+GGUFReader, the sources with safetensors and decoded with ttiom.ref.quant (torch), the tiles undone with
+ttiom.convert.tiles. Never imports pack, engram or build. Each check raises AssertionError naming the first bad tensor
+or row. Run on the mini directory by test_build.py and on the real one by REAL-BUILD."""
 
 import json
 from pathlib import Path
@@ -12,14 +12,13 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from ttiom.convert import bfp, tiles
+from ttiom.convert import tiles
 from ttiom.convert.gguf import cs_file
 from ttiom.ref import quant
 
 PACK = "device-pack.gguf"
 ENGRAM = "engram.gguf"
-FORMATS = ("bf16", "fp32", "bfp8_b", "bfp4_b")
-MATRICES = ("w1", "w3", "w2")
+FORMATS = ("bf16", "fp32")
 _BITS = {"bf16": (np.uint16, torch.int16), "fp32": (np.uint32, torch.int32)}
 _NEG_ZERO = {"bf16": 0x8000, "fp32": 0x80000000}
 _HASH_TABLES = ("engram_token_map.weight", "engram_primes.weight", "engram_offsets.weight", "engram_multipliers.weight")
@@ -84,54 +83,6 @@ def _stored(values: torch.Tensor, shape: tuple[int, int, int], orientation: str)
     return values.reshape(b, c, r).transpose(1, 2)
 
 
-def _rel_l2(got: np.ndarray, want: np.ndarray) -> float:
-    norm = float(np.linalg.norm(want.reshape(-1)))
-    return float(np.linalg.norm((got - want).reshape(-1))) / norm if norm else 0.0
-
-
-_EXPERT_BATCH = 16  # experts dequantized per torch call: few calls, bounded memory on the real model
-
-
-def device_variants(model_dir, checkpoint_dir, layers) -> list[tuple]:
-    """Every Device Variant page of `layers` equals bfp.pack of the dequantized FP4 matrix in its orientation and
-    tile order, and a bfp8_b matrix unpacks exactly to it. Returns (layer, matrix, format, mean and max relative L2
-    error over the experts of ‖unpack(page) − W‖₂ / ‖W‖₂) per (layer, matrix)."""
-    p, ckpt = _Pack(Path(model_dir)), _Checkpoint(checkpoint_dir)
-    experts = int(p.reader.get_field("ttiom-pack.expert.count").contents())
-    out = []
-    for layer in layers:
-        for w in MATRICES:
-            errors, formats = [], set()
-            for first in range(0, experts, _EXPERT_BATCH):
-                names = [
-                    f"layers.{layer}.ffn.experts.{e}.{w}.weight"
-                    for e in range(first, min(first + _EXPERT_BATCH, experts))
-                ]
-                missing = [name for name in names if name not in p.index]
-                assert not missing, f"{PACK}: no tensor {missing[0]}"
-                index = [p.index[name] for name in names]
-                weights = torch.stack([ckpt.get(p.source[i][0], p.source_file[i]) for i in index])
-                scales = torch.stack([ckpt.get(p.source[i][1]) for i in index])
-                values = quant.dequant_fp4(weights, scales).float()
-                for name, i, v in zip(names, index, values, strict=True):
-                    fmt, shape = p.format[i], p.shape[i]
-                    formats.add(fmt)
-                    assert fmt in bfp.FORMATS and not p.row_major[i], f"{PACK}: {name}: {fmt}, not a tiled bfp format"
-                    stored = _stored(v, shape, p.orientation[i]).contiguous().numpy()
-                    page = _payload(p.reader.tensors[i])
-                    want = bfp.pack(tiles.to_tiles(stored), fmt).reshape(-1)
-                    if not np.array_equal(page, want):
-                        at = int(np.flatnonzero(page != want)[0])
-                        raise AssertionError(f"{PACK}: {name}: byte {at} is {page[at]}, bfp.pack gives {want[at]}")
-                    got = tiles.from_tiles(bfp.unpack(page, fmt), shape)
-                    if fmt == "bfp8_b":
-                        assert np.array_equal(got, stored), f"{PACK}: {name}: bfp8_b does not unpack exactly to W"
-                    errors.append(_rel_l2(got, stored))
-            assert len(formats) == 1, f"{PACK}: layer {layer} {w}: formats {sorted(formats)} over the experts"
-            out.append((layer, w, formats.pop(), float(np.mean(errors)), float(np.max(errors))))
-    return out
-
-
 def _expected_bits(ckpt: _Checkpoint, sources: list[str], file: str, fmt: str) -> torch.Tensor:
     w = ckpt.get(sources[0], file)
     if w.dtype == torch.float8_e4m3fn:
@@ -151,8 +102,6 @@ def dense(model_dir, checkpoint_dir) -> None:
     p, ckpt = _Pack(Path(model_dir)), _Checkpoint(checkpoint_dir)
     for i, t in enumerate(p.reader.tensors):
         fmt = p.format[i]
-        if fmt in bfp.FORMATS:
-            continue
         np_bits = _BITS[fmt][0]
         bits = _stored(_expected_bits(ckpt, p.source[i], p.source_file[i], fmt), p.shape[i], p.orientation[i])
         want = bits.contiguous().numpy().view(np_bits).copy()

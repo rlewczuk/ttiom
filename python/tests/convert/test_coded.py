@@ -63,6 +63,24 @@ def test_scale_bytes_outside_3_252_fail_naming_the_tensor_and_range(byte, ok):
         coded.pages(codes, scales, "layers.0.ffn.experts.0.w1.weight")
 
 
+def test_a_bfp4_b_tile_unpacks_to_hand_computed_values():
+    # 64 face-row exponents, then 512 bytes of nibbles, low nibble first, in face order (§ Page layout's bfp4_b
+    # facts): sign bit 3, magnitude q in bits 0-2, value (-1)^s · q · 2^(e - 129).
+    t = np.zeros((1, 576), np.uint8)
+    t[0, :64] = 127
+    t[0, 0] = 130  # face 0 row 0
+    t[0, 16] = 120  # face 1 row 0
+    t[0, 64 + 0] = 0x9 | 0x3 << 4  # elements (0, 0) = -1 · 2^1, (0, 1) = 3 · 2^1
+    t[0, 64 + 1] = 0x8  # element (0, 2): sign and q = 0, -0
+    t[0, 64 + 8] = 0x4  # element m = 16, face 0 row 1, at (1, 0) = 4 · 2^-2
+    t[0, 64 + 128] = 0x7  # element m = 256, face 1 row 0, at (0, 16) = 7 · 2^-9
+    want = np.zeros((1, 32, 32), np.float32)
+    want[0, 0, :3] = [-2.0, 6.0, -0.0]
+    want[0, 1, 0] = 1.0
+    want[0, 0, 16] = 7 / 512
+    assert np.array_equal(coded_decode.unpack_bfp4_b(t).view(np.uint32), want.view(np.uint32))
+
+
 @pytest.mark.parametrize(("n", "k"), [(64, 128), (96, 256), (32, 64)])
 def test_the_pages_decode_to_the_checkpoint_bytes_and_values(n, k):
     codes, scales = _matrix(n, k, seed=n + k, lo=3, hi=252)

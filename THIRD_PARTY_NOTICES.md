@@ -30,20 +30,6 @@ attribution:
 > tt-metal
 > Copyright 2026 Tenstorrent USA, Inc.
 
-## tt-umd
-
-https://github.com/tenstorrent/tt-umd
-
-- `test/data/convert/blackhole_P150.yaml` is copied from
-  `tests/cluster_descriptor_examples/blackhole_P150.yaml` at commit
-  `80e9cd853be8d29e2a228a8de61ac586f8dbabcd` (the submodule commit of
-  tt-metal's `tt_metal/third_party/umd`). Its content is unchanged; only a
-  comment line naming the source and the commit is added at the top. It is
-  the mock cluster of `test/convert`'s host test.
-
-tt-umd is licensed under the Apache License 2.0. This repository's `LICENSE`
-contains the applicable Apache 2.0 text.
-
 ## DeepSeek
 
 https://huggingface.co/deepseek-ai

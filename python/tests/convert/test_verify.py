@@ -201,10 +201,29 @@ def test_quick_check_names_manifest_json_for_a_wrong_header_field(copy, shape, f
     raises(lambda: quick_check(copy, shape=shape), "manifest.json", *parts)
 
 
-@pytest.mark.parametrize("name", [PACK, ENGRAM, PROFILE, CODED])
-def test_quick_check_names_the_entry_of_an_unknown_major(copy, shape, name):
-    edit_manifest(copy, lambda m: entry(m, name).update(version=[2, 0]))
-    raises(lambda: quick_check(copy, shape=shape), name, "manifest.json", "major 2", "1")
+# (file, the entry's major, the major this reader knows); a Pack entry [1, 0] is an old Pack.
+@pytest.mark.parametrize(
+    ("name", "major", "known"), [(PACK, 1, 2), (PACK, 3, 2), (ENGRAM, 2, 1), (PROFILE, 2, 1), (CODED, 2, 1)]
+)
+def test_quick_check_names_the_entry_of_an_unknown_major(copy, shape, name, major, known):
+    edit_manifest(copy, lambda m: entry(m, name).update(version=[major, 0]))
+    raises(
+        lambda: quick_check(copy, shape=shape),
+        name,
+        "manifest.json",
+        f"version major {major}, this reader knows {known}",
+    )
+
+
+def test_quick_check_names_an_old_pack_header_behind_a_2_0_entry_and_both_majors(copy, shape):
+    key = b"ttiom-pack.version_major"
+    at = (copy / PACK).read_bytes()[:4096].find(key)
+    assert at > 0
+    value = at + len(key) + 4  # the UINT32 after the key and its type
+    assert (copy / PACK).read_bytes()[value] == 2
+    set_byte(copy / PACK, value, 1)
+    refresh_entry(copy, PACK)  # the header checksum passes: the GGUF major check is the one reached
+    raises(lambda: quick_check(copy, shape=shape), PACK, "ttiom-pack.version_major: 1, this reader knows 2")
 
 
 def test_quick_check_names_each_fixed_file_missing_from_the_manifest(copy, shape, record):
@@ -324,14 +343,14 @@ def test_quick_check_names_a_pack_whose_architecture_differs(copy, shape):
 
 
 # LOADER's broken Packs (test/loader/fixtures/pack.py variants()) and Engram Files (engram.py BAD), at the mini shape.
-PACK_VARIANTS = ("minor", "arch", "major", "offset", "alignment", "length", "code", "tile", "padded", "size")
-PACK_VARIANTS += ("source", "order", "mixed", "count", "truncated")
+PACK_CASES = ("minor", "arch", "major", "offset", "alignment", "length", "code", "code3", "tile", "padded")
+PACK_CASES += ("size", "source", "truncated")
 ENGRAM_BAD = ("major2.gguf", "row-bytes.gguf", "short-table.gguf")
 
 
-@pytest.mark.parametrize("case", PACK_VARIANTS)
+@pytest.mark.parametrize("case", PACK_CASES)
 def test_quick_check_names_the_pack_and_the_item_of_each_of_loaders_broken_packs(copy, shape, out, record, case):
-    assert sorted(record["pack"]["variants"]) == sorted(PACK_VARIANTS)
+    assert sorted(record["pack"]["variants"]) == sorted(PACK_CASES)
     variant = record["pack"]["variants"][case]
     use_instead(copy, PACK, out / variant["file"])
     file = PACK
@@ -388,14 +407,27 @@ def test_quick_check_with_the_real_shape_names_the_pack_and_both_layer_counts(sh
 
 @pytest.mark.parametrize(
     ("field", "step", "file"),
-    [("layers", 1, 0), ("experts", 1, 0), ("hidden", 256, 0), ("intermediate", 256, 0), ("ista_tensors", 1, 1)],
+    [("layers", 1, 0), ("experts", 1, 0), ("hidden", 256, 0), ("ista_tensors", 1, 1)],
 )
 def test_quick_check_names_both_numbers_and_the_first_file_holding_a_changed_shape_field(
     shared, shape, record, field, step, file
 ):
     good = getattr(shape, field)
     changed = ModelShape(**(vars(shape) | {field: good + step}))
-    raises(lambda: quick_check(shared, shape=changed), [PACK, shard(record, 0)][file], str(good), str(good + step))
+    names = [PACK, shard(record, 0)]
+    raises(lambda: quick_check(shared, shape=changed), names[file], str(good), str(good + step))
+
+
+# The intermediate field is checked on the Coded Pack's [N, K] only.
+def test_quick_check_names_a_coded_pack_matrix_of_another_n_k_and_both_shapes(shared, shape):
+    changed = ModelShape(**(vars(shape) | {"intermediate": shape.intermediate + 256}))
+    raises(
+        lambda: quick_check(shared, shape=changed),
+        CODED,
+        f"[{shape.intermediate}, {shape.hidden}]",
+        f"[{changed.intermediate}, {shape.hidden}]",
+        tensor="layers.0.ffn.experts.0.w1.weight",
+    )
 
 
 @pytest.mark.parametrize(

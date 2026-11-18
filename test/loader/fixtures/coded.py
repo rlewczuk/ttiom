@@ -30,7 +30,7 @@ SMALL_D = 64 * 1024  # the variants that fail at or before the data offset check
 NAME = "coded-pack.gguf"
 PAGE = 1088
 SEED = 0x636F6465
-MATRICES = pack.MATRICES
+MATRICES = ("w1", "w3", "w2")  # gate, up, down: § Coded Pack, Tensor order and names
 
 # § Page layout, Codes: the checkpoint nibble -> the stored nibble.
 NIBBLE = np.arange(16, dtype=np.uint8)

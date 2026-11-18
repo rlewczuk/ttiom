@@ -131,8 +131,8 @@ Usage: `scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [A
 ## Building the Model Directory
 
 `ttiom-convert build` writes the Model Directory (`docs/formats.md` § Model Directory) from two inputs:
-- the original checkpoint, `TTIOM_CHECKPOINT_DIR` (`--checkpoint-dir`): the source of the Device Variants, the Coded Pack (`coded-pack.gguf`, the Routed Experts in Coded Form, which the engine runs), the dense device weights, the embedding and the Engram rows;
-- ISTA's 4 IQ2_XS shards, `TTIOM_ISTA_DIR` (`--ista-dir`): copied byte for byte as the Host Variants, and the source of the Engram hash tables and of each expert matrix's Device Variant format.
+- the original checkpoint, `TTIOM_CHECKPOINT_DIR` (`--checkpoint-dir`): the source of the Coded Pack (`coded-pack.gguf`, the Routed Experts in Coded Form, which the engine runs), the dense device weights, the embedding and the Engram rows;
+- ISTA's 4 IQ2_XS shards, `TTIOM_ISTA_DIR` (`--ista-dir`): copied byte for byte as the Host Variants, and the source of the Engram hash tables.
 
 It also copies the committed Usage Profile, `data/usage-profile/usage-profile.shipped`, into the directory. The output is `TTIOM_MODEL_DIR` (`--model-dir`), and the manifest names the converter's commit.
 
@@ -142,7 +142,7 @@ uv run --project python ttiom-convert build            # --jobs N: worker proces
 uv run --project python ttiom-convert verify           # the full check (docs/formats.md § Full check)
 ```
 
-- **Disk:** the directory takes ≈ 1,075.94 GB (1,002.1 GiB) on its disk, the Coded Pack ≈ 289 GB of it. Before writing anything, the build checks that the disk has room for what is still missing, and refuses otherwise. Nothing large is written elsewhere.
+- **Disk:** the directory takes ≈ 670.52 GB (624.5 GiB) on its disk, the Coded Pack ≈ 289 GB of it. Before writing anything, the build checks that the disk has room for what is still missing, and refuses otherwise. Nothing large is written elsewhere.
 - **Resuming:** a journal (`.ttiom-convert.journal`) records each finished tensor and copy. A rerun after a crash or kill re-hashes the last `--jobs` finished items (and redoes any that differ), skips the rest and converts only what is left. It refuses (and changes nothing) when a source, the Usage Profile or the converter's commit changed since the journal was started. `--restart` deletes the outputs and the journal and builds afresh, which is also how a refused or damaged directory is rebuilt.
 - **Done:** `manifest.json` is written last, after the build's own full check. A directory without it is incomplete. A rerun of a complete directory prints `up to date`.
 - **Progress** goes to stderr every 10 s (items per kind, GB written, ETA, RSS), and the summary goes to stdout. Early ETAs run high, because the longest items (the Engram tables and the shard copies) start first and only count once they finish.

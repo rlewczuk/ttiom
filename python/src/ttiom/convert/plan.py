@@ -39,12 +39,10 @@ class PlanError(ValueError):
 
 
 class Format(IntEnum):
-    """ttiom-pack.tensor.format; .name is BFP's fmt string."""
+    """ttiom-pack.tensor.format."""
 
     bf16 = 0
     fp32 = 1
-    bfp8_b = 2
-    bfp4_b = 3
 
 
 class Orientation(IntEnum):
@@ -116,7 +114,6 @@ NK, KN = Orientation.nk, Orientation.kn
 
 # docs/formats.md § Mapping from the checkpoint, first table: pattern -> (orientation, row-major), one per row.
 _RULES: dict[str, tuple[Orientation, bool]] = {
-    **{f"layers.L.ffn.experts.E.{w}.weight": (NK, False) for w in ("w1", "w3", "w2")},
     "layers.L.attn.attn_sink": (NK, False),
     "layers.L.attn.kv_norm.weight": (NK, False),
     "layers.L.attn.q_norm.weight": (NK, False),
@@ -149,14 +146,13 @@ _EXCLUDED_PREFIXES = ("mtp.", "vision.", "aligner.")
 _EXCLUDED_NAMES = frozenset({"image_start", "image_end", "image_newline"})
 _EXCLUDED_PATTERNS = frozenset({"layers.L.ffn.gate.bias_vl"})
 _ENGRAM_ROWS = ("layers.L.engram.embed.weight", "layers.L.engram.embed.scale")
+# § Mapping, "not in the Pack": the Routed Experts go to the Coded Pack
+_CODED_ROWS = tuple(f"layers.L.ffn.experts.E.{w}.{part}" for w in ("w1", "w3", "w2") for part in ("weight", "scale"))
 
 _W_ORDER = {"w1": 0, "w3": 1, "w2": 2}  # gate, up, down
-_W_MATRIX = {"w1": "gate", "w3": "up", "w2": "down"}  # ISTA's blk.L.ffn_<matrix>_exps.weight
-# The Device Variant rule (docs/adr/002-engine.md "IQ2_XXS Device Variants stay bfp4_b")
-_VARIANT = {Q.IQ2_XXS: Format.bfp4_b, Q.IQ2_XS: Format.bfp8_b, Q.IQ2_S: Format.bfp8_b, Q.IQ3_XXS: Format.bfp8_b}
 _DTYPE_FORMAT = {"F8_E4M3": Format.bf16, "BF16": Format.bf16, "F32": Format.fp32}
-_SCALED = ("F8_E4M3", "I8")
-_TILE_BYTES = {Format.bf16: 2048, Format.fp32: 4096, Format.bfp8_b: 1088, Format.bfp4_b: 576}  # § Tile byte layout
+_SCALED = ("F8_E4M3",)
+_TILE_BYTES = {Format.bf16: 2048, Format.fp32: 4096}  # § Tile byte layout
 _ELEMENT_BYTES = {Format.bf16: 2, Format.fp32: 4}
 
 _LAYER = re.compile(r"layers\.(\d+)\.(.*)")
@@ -196,12 +192,12 @@ class _Classes:
 def _classify(checkpoint: Checkpoint) -> _Classes:
     """Every checkpoint name in exactly one class (spec § Tensor set); anything else raises."""
     args = checkpoint.args
-    weights, scales, excluded = {}, [], []
+    weights, scales, excluded, experts = {}, [], [], set()
     for name in checkpoint.tensors:
         if name.startswith(_EXCLUDED_PREFIXES) or name in _EXCLUDED_NAMES:
             excluded.append(name)
             continue
-        split = pattern, layer, expert, _ = _split(name)
+        split = pattern, layer, expert, w = _split(name)
         if layer is not None and layer >= args.n_layers:
             raise PlanError(f"{name}: layer {layer}, but the config has n_layers {args.n_layers}")
         if expert is not None and expert >= args.n_routed_experts:
@@ -211,6 +207,9 @@ def _classify(checkpoint: Checkpoint) -> _Classes:
         elif pattern in _ENGRAM_ROWS:
             if layer not in args.engram_layer_ids:
                 raise PlanError(f"{name}: an Engram row source of layer {layer}, not in {list(args.engram_layer_ids)}")
+        elif pattern in _CODED_ROWS:
+            if name.endswith(".weight"):
+                experts.add((layer, expert, _W_ORDER[w]))
         elif pattern.endswith(".scale"):
             scales.append(name)
         elif pattern in _RULES:
@@ -221,6 +220,11 @@ def _classify(checkpoint: Checkpoint) -> _Classes:
         weight = name.removesuffix(".scale") + ".weight"
         if weight not in weights:
             raise PlanError(f"{name}: a scale without its Pack weight {weight}")
+    want = {(layer, e, w) for layer in range(args.n_layers) for e in range(args.n_routed_experts) for w in range(3)}
+    if missing := sorted(want - experts):
+        layer, e, w = missing[0]
+        name = f"layers.{layer}.ffn.experts.{e}.{list(_W_ORDER)[w]}.weight"
+        raise PlanError(f"{name}: missing, with {len(missing)} expert matrices in all")
     return _Classes(weights, sorted(excluded))
 
 
@@ -245,12 +249,7 @@ def _check_scale(checkpoint: Checkpoint, name: str, dtype: str, shape: list[int]
     if len(shape) != 2:
         raise PlanError(f"{name}: {dtype} {shape} with a scale is not 2-D")
     r, c = shape
-    if dtype == "I8":
-        if c % 32:
-            raise PlanError(f"{name}: FP4 K = {c} is not a multiple of 32")
-        want = [r, c // 32]
-    else:
-        want = [_blocks32(r), _blocks32(c)]
+    want = [_blocks32(r), _blocks32(c)]
     if _shape(s) != want:
         raise PlanError(f"{scale}: shape {_shape(s)}, expected {want} for {dtype} {name} {shape}")
     if s.file != w.file:
@@ -273,37 +272,18 @@ def _stored(name: str, shape: list[int], orientation: Orientation, groups: int) 
     return (groups, n, k) if orientation == NK else (groups, k, n)
 
 
-def _expert_format(ista: Ista, layer: int, w: str, n: int, k: int, experts: int) -> Format:
-    """The Device Variant rule for matrix w of `layer`, whose checkpoint matrix is [n, k]."""
-    tensor = f"blk.{layer}.ffn_{_W_MATRIX[w]}_exps.weight"
-    info = ista.tensors.get(tensor)
-    if info is None:
-        raise PlanError(f"{tensor}: missing in ISTA")
-    if info.type not in _VARIANT:
-        allowed = ", ".join(t.name for t in _VARIANT)
-        raise PlanError(f"{tensor}: type {info.type.name}, expected one of {allowed}")
-    if list(info.ne) != [k, n, experts]:
-        raise PlanError(f"{tensor}: ne {list(info.ne)}, expected {[k, n, experts]} of the checkpoint matrix")
-    return _VARIANT[info.type]
-
-
-def _pack_specs(checkpoint: Checkpoint, ista: Ista, classes: _Classes) -> list[dict]:
+def _pack_specs(checkpoint: Checkpoint, classes: _Classes) -> list[dict]:
     """The Pack entries' fields but index and offset, in file order (§ Tensor order and names)."""
     args = checkpoint.args
     file_index = {f: i for i, f in enumerate(checkpoint.files)}
-    experts, dense, tail = [], [], {}
-    for name, (pattern, layer, expert, w) in classes.weights.items():
+    dense, tail = [], {}
+    for name, (pattern, layer, _, _) in classes.weights.items():
         dtype = _check_dtype(checkpoint, name)
         info = checkpoint.tensors[name]
         shape = _shape(info)
-        if dtype == "I8":
-            shape[-1] *= 2  # two FP4 values per byte
         scale = _check_scale(checkpoint, name, dtype, shape)
         orientation, row_major = _RULES[pattern]
-        if dtype == "I8":
-            fmt = _expert_format(ista, layer, w, *shape, args.n_routed_experts)
-        else:
-            fmt = _DTYPE_FORMAT[dtype]
+        fmt = _DTYPE_FORMAT[dtype]
         groups = args.o_groups if pattern == "layers.L.attn.wo_a.weight" else 1
         b, r, c = _stored(name, shape, orientation, groups)
         if row_major:
@@ -327,26 +307,14 @@ def _pack_specs(checkpoint: Checkpoint, ista: Ista, classes: _Classes) -> list[d
             "shape": (b, r, c),
             "padded_shape": padded,
         }
-        if expert is not None:
-            experts.append(((layer, expert, _W_ORDER[w]), spec))
-        elif layer is not None:
+        if layer is not None:
             dense.append(((layer, name.encode()), spec))
         else:
             tail[name] = spec
-    want = {(layer, e, w) for layer in range(args.n_layers) for e in range(args.n_routed_experts) for w in range(3)}
-    missing = sorted(want - {key for key, _ in experts})
-    if missing:
-        layer, e, w = missing[0]
-        name = f"layers.{layer}.ffn.experts.{e}.{list(_W_ORDER)[w]}.weight"
-        raise PlanError(f"{name}: missing, with {len(missing)} expert matrices in all")
     absent = [name for name in _TAIL if name not in tail]
     if absent:
         raise PlanError(f"{absent[0]}: missing in the checkpoint")
-    return (
-        [s for _, s in sorted(experts, key=lambda x: x[0])]
-        + [s for _, s in sorted(dense, key=lambda x: x[0])]
-        + [tail[name] for name in _TAIL]
-    )
+    return [s for _, s in sorted(dense, key=lambda x: x[0])] + [tail[name] for name in _TAIL]
 
 
 def _entries(specs: list[dict], d: int) -> tuple[tuple[Entry, ...], int]:
@@ -470,7 +438,7 @@ def _pack_kvs(checkpoint: Checkpoint, pack: tuple[Entry, ...], conv: str) -> lis
     a, args = PACK_ARCH, checkpoint.args
     return [
         ("general.name", V.STRING, MODEL_NAME),
-        (f"{a}.version_major", V.UINT32, 1),
+        (f"{a}.version_major", V.UINT32, 2),
         (f"{a}.version_minor", V.UINT32, 0),
         (f"{a}.converter", V.STRING, conv),
         (f"{a}.config.hf", V.STRING, checkpoint.config_hf),
@@ -521,7 +489,7 @@ def make_plan(checkpoint: Checkpoint, ista: Ista, profile: Path | str | None = N
     """The plan of the Model Directory from `checkpoint` and `ista`; `profile` is the Usage Profile to copy (None:
     the committed data/usage-profile/usage-profile.shipped)."""
     classes = _classify(checkpoint)
-    pack, pack_bytes = _entries(_pack_specs(checkpoint, ista, classes), PACK_D)
+    pack, pack_bytes = _entries(_pack_specs(checkpoint, classes), PACK_D)
     engram_specs, engram_files = _engram_specs(checkpoint, ista)
     engram, engram_bytes = _entries(engram_specs, ENGRAM_D)
     conv = converter()

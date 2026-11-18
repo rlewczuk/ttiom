@@ -239,8 +239,8 @@ ISTA_ARCH = "deepseek41"
 ISTA_STEM = ista.shard_files("IQ2_XS")[0].removesuffix(f"-00001-of-{ista.N_SHARDS:05d}.gguf")
 MATRICES = ("gate", "up", "down")
 STORED = ("gate", "down", "up")  # ISTA's order within a layer
-# (gate = up, down) of layers 0-3, repeated by further layers: all four IQ types and all four region classes of
-# docs/formats.md § Expert regions
+# (gate = up, down) of layers 0-3, repeated by further layers: all four IQ types of the Host Variants, on gate and
+# on down
 TYPE_CYCLE = ((Q.IQ2_XXS, Q.IQ2_XXS), (Q.IQ2_XXS, Q.IQ2_XS), (Q.IQ2_S, Q.IQ2_XXS), (Q.IQ3_XXS, Q.IQ2_S))
 
 

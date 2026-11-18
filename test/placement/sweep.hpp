@@ -92,7 +92,7 @@ struct Metrics {
 
 Metrics replay(const Trace&, const UsageProfile&, const Budgets&, const Config& placement, const Options& = {});
 
-// docs/architecture.md § 5.1: the slot bytes per layer.
+// docs/architecture.md § 5.1 Coded Form mode: the slot bytes per layer, 3 × 5,760 pages × 1,088 B.
 std::vector<std::uint64_t> table_5_1();
 
 // A sweep row's settings by key: placement.strata's (without the prefix), prefill.chunk_tokens

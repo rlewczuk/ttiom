@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The Expert Cache's two seams (002-ENGINE/CACHE): SlotWriter between the Promotion
-// pipeline and the device, ExpertReader between the pipeline and the Device Pack file.
+// pipeline and the device, ExpertReader between the pipeline and the Coded Pack file.
 // ExpertCache's host constructor takes both, so its rules are tested without a device.
 
 #pragma once
@@ -24,7 +24,7 @@ public:
     // Before a Promotion's first write: CQ1 waits for the E_free of the slot's last
     // freed() (nothing if the slot was never freed).
     virtual void wait_free(std::uint16_t layer, std::uint16_t slot) = 0;
-    // bytes go to the matrix's (0 gate, 1 up, 2 down) slot at offset, both in whole tiles.
+    // bytes go to the matrix's (0 gate, 1 up, 2 down) slot at offset, both in whole pages.
     virtual void write(
         std::uint16_t layer,
         int matrix,
@@ -43,7 +43,7 @@ public:
     virtual void finish() {}
 };
 
-// Reads a byte range of the Device Pack's file 0. Called from the I/O threads, concurrently.
+// Reads a byte range of the Coded Pack's file 0. Called from the I/O threads, concurrently.
 class ExpertReader {
 public:
     virtual ~ExpertReader() = default;

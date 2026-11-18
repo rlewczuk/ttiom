@@ -2,8 +2,7 @@
 
 # ttiom::test::devexp: the host emulation of the Hot Experts' FFN (002-ENGINE/DEVEXP) and the host port of
 # act_quant, for DEVEXP's and MOE's tests, and the host decode and writer of Coded Form pages (coded.hpp), for
-# mxfp4_matmul's, with the decode of a Coded Pack's experts for DEVEXP's and MOE's emulations. Host code only;
-# tt-metal for the emulation's BFP packers.
+# mxfp4_matmul's, with the decode of a Coded Pack's experts for DEVEXP's and MOE's emulations. Host code only.
 add_library(ttiom_devexp_testkit STATIC
         act_quant.hpp
         act_quant.cpp

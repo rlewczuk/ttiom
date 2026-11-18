@@ -30,12 +30,8 @@ using namespace ttiom::test::placement;
 
 namespace {
 
-// docs/architecture.md § 5.1: the slot bytes of its table, layer by layer.
-std::vector<std::uint64_t> table_5_1() {
-    const std::uint64_t a = 19'906'560, b = 25'804'800, c = 31'703'040, d = 37'601'280;
-    return {a, a, a, a, a, a, a, a, b, d, b, b, d, a, b, a, b, d, b, a,
-            a, b, b, d, d, d, d, d, b, b, c, c, b, a, b, a, a, a, d, b};
-}
+// docs/architecture.md § 5.1 Coded Form mode: the slot bytes of every layer, 3 × 5,760 pages × 1,088 B.
+std::vector<std::uint64_t> table_5_1() { return std::vector<std::uint64_t>(40, 18'800'640); }
 
 // A shipped-only UsageProfile with the given counts (empty: counts 1000 - e in every layer).
 UsageProfile profile(const std::string& name, std::vector<std::uint64_t> counts = {}) {
@@ -104,23 +100,37 @@ std::size_t total(const std::vector<std::uint16_t>& v) { return std::accumulate(
 }  // namespace
 
 TEST_SUITE("policy") {
-    TEST_CASE("the § 5.1 budget gives 38 slots to layer 0 and 14 to every other layer") {
+    TEST_CASE("the § 5.1 budget gives 26 slots to layer 0 and 20 to every other layer") {
         const std::vector<std::uint64_t> slot_bytes = table_5_1();
-        REQUIRE(std::accumulate(slot_bytes.begin(), slot_bytes.end(), std::uint64_t{0}) == 1'055'784'960);
+        REQUIRE(std::accumulate(slot_bytes.begin(), slot_bytes.end(), std::uint64_t{0}) == 752'025'600);
         const UsageProfile p = profile("table");
+        // strata_oracle.py's CACHE_5_1: § 5.1's free DRAM less 28 slots' scan outputs.
         StrataPolicy strata;
-        const Placement s = strata.initial({15'268'395'008, slot_bytes}, p);
-        std::vector<std::uint16_t> want(40, 14);
-        want[0] = 38;
+        const Placement s = strata.initial({15'163'661'312, slot_bytes}, p);
+        std::vector<std::uint16_t> want(40, 20);
+        want[0] = 26;
         CHECK(s.slots == want);
         CHECK(s.spare == std::vector<std::uint8_t>(40, 1));
-        CHECK(s.loads.size() == 544);
+        CHECK(s.loads.size() == 766);
 
         StaticPolicy fixed;
-        const Placement f = fixed.initial({15'268'395'008, slot_bytes}, p);
+        const Placement f = fixed.initial({15'163'661'312, slot_bytes}, p);
         CHECK(f.slots == want);
         CHECK(f.spare == std::vector<std::uint8_t>(40, 0));
-        CHECK(f.loads.size() == 584);
+        CHECK(f.loads.size() == 806);
+    }
+
+    TEST_CASE("synthetic unequal slot bytes: the leftover slots go to layer 0 at its own slot bytes") {
+        // Not § 5.1: 20 layers of 30,000,000 B slots, then 20 of 20,000,000 B. strata_oracle.py's slot_counts
+        // gives 12 per layer, then layer 0 11 more (12,330,000,000 B used); the 15,678,901 B left fit no slot.
+        std::vector<std::uint64_t> slot_bytes(40, 20'000'000);
+        std::fill_n(slot_bytes.begin(), 20, 30'000'000);
+        StrataPolicy strata;
+        const Placement s = strata.initial({12'345'678'901, slot_bytes}, profile("synthetic"));
+        std::vector<std::uint16_t> want(40, 12);
+        want[0] = 23;
+        CHECK(s.slots == want);
+        CHECK(total(s.slots) == 491);
     }
 
     TEST_CASE("a budget of 0 gives no slots and no loads") {

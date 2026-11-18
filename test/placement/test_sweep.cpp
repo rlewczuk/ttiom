@@ -221,31 +221,32 @@ TEST_SUITE("sweep") {
     TEST_CASE("the budget solver on docs/architecture.md § 5.1's table") {
         const UsageProfile profile = expert0_profile();
         const std::vector<std::uint64_t> sb = sw::table_5_1();
-        std::vector<std::uint16_t> want(40, 14);
-        want[0] = 38;
-        CHECK(sw::slot_counts(15'268'395'008, sb, profile) == want);  // strata_oracle.py's CACHE_5_1
-        CHECK(sw::slot_counts(15'258'746'880, sb, profile) == want);  // § 5.1's 584 slots, exactly
-        CHECK(sw::slot_counts(15'258'746'879, sb, profile) != want);
+        std::vector<std::uint16_t> want(40, 20);
+        want[0] = 26;
+        CHECK(sw::slot_counts(15'163'661'312, sb, profile) == want);  // strata_oracle.py's CACHE_5_1
+        CHECK(sw::slot_counts(15'153'315'840, sb, profile) == want);  // § 5.1's 806 slots, exactly
+        CHECK(sw::slot_counts(15'153'315'839, sb, profile) != want);
 
-        const std::uint64_t b593 = sw::cache_bytes_for_total(593, sb, profile);
-        const std::vector<std::uint16_t> s593 = sw::slot_counts(b593, sb, profile);
-        CHECK(std::accumulate(s593.begin(), s593.end(), 0) == 593);
-        CHECK(s593[0] == 47);
-        CHECK(b593 == 15'437'905'920);  // strata_oracle.py's slot_counts, bisected
-        const std::vector<std::uint16_t> less = sw::slot_counts(b593 - 1, sb, profile);
-        CHECK(std::accumulate(less.begin(), less.end(), 0) < 593);
+        const std::uint64_t b813 = sw::cache_bytes_for_total(813, sb, profile);
+        const std::vector<std::uint16_t> s813 = sw::slot_counts(b813, sb, profile);
+        CHECK(std::accumulate(s813.begin(), s813.end(), 0) == 813);
+        CHECK(s813[0] == 33);
+        CHECK(b813 == 15'284'920'320);  // strata_oracle.py's slot_counts, bisected
+        const std::vector<std::uint16_t> less = sw::slot_counts(b813 - 1, sb, profile);
+        CHECK(std::accumulate(less.begin(), less.end(), 0) < 813);
     }
 
     TEST_CASE("settle subtracts the largest layer's scan outputs until it stops growing") {
         const UsageProfile profile = expert0_profile();
         const std::vector<std::uint64_t> sb = sw::table_5_1();
         const std::uint64_t scan = 1'097'728;
-        const std::uint64_t budget = 15'268'395'008 + 38 * scan;
-        // strata_oracle.py's slot_counts: the first pass gives layer 0 40 slots, the second (40 subtracted) 38.
-        CHECK(sw::slot_counts(budget, sb, profile)[0] == 40);
+        // § 5.1 Coded Form mode's free DRAM before any scan outputs, and its two passes (strata_oracle.py's
+        // slot_counts): the first gives layer 0 28 slots, the second (28 subtracted) 26.
+        const std::uint64_t budget = 15'194'397'696;
+        CHECK(sw::slot_counts(budget, sb, profile)[0] == 28);
         const std::uint64_t settled = sw::settle(budget, scan, sb, profile);
-        CHECK(settled == budget - 40 * scan);
-        CHECK(sw::slot_counts(settled, sb, profile)[0] == 38);
+        CHECK(settled == budget - 28 * scan);
+        CHECK(sw::slot_counts(settled, sb, profile)[0] == 26);
     }
 
     TEST_CASE("grid_rows: the base first, the grid's rows over it; config_of reads the strata keys") {

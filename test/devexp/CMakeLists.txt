@@ -21,12 +21,7 @@ target_link_libraries(test_devexp
         ttiom_dense_test_support
 )
 
-# The BFP packers open the cluster for the L1 alignment; the mock cluster keeps the host suite off the device (as
-# host_convert_bfp_pack).
 ttiom_add_test(NAME host_devexp COMMAND test_devexp --test-suite=host LABEL host NEEDS TTIOM_DATA_DIR)
-set_tests_properties(host_devexp PROPERTIES
-    ENVIRONMENT TT_METAL_MOCK_CLUSTER_DESC_PATH=${PROJECT_SOURCE_DIR}/test/data/convert/blackhole_P150.yaml
-)
 # On Coded Form (004-IQUANTS/CODED-FFN): 4.5 s (Quickcheck -R, load 2.3-11, io full avg60 0.3-0.7); its longest case
 # (decode, 0 to 6 picks) 1.6 s.
 ttiom_add_test(NAME devexp_device COMMAND test_devexp --test-suite=device LABEL device NEEDS TTIOM_DATA_DIR)

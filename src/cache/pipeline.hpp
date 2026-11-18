@@ -73,8 +73,8 @@ private:
 
 class Pipeline {
 public:
-    // Starts the lanes. Chunks and write calls are whole pages of the table's (layer, matrix).
-    Pipeline(const ExpertTable&, const ExpertCacheConfig&, SlotWriter&, ExpertReader&);
+    // Starts the lanes. Chunks and write calls are whole Coded Form pages.
+    Pipeline(const ExpertCacheConfig&, SlotWriter&, ExpertReader&);
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
     // Cancels everything and joins the lanes; then runs start_loads' done if it has not run, the
@@ -127,10 +127,9 @@ private:
     void report_loads(std::unique_lock<std::mutex>&);
     template <typename F>
     bool gated(F&& f);
-    std::size_t chunk_bytes(const MatrixSource&, std::uint32_t page_bytes) const;
+    std::size_t chunk_bytes(const MatrixSource&) const;
     void pin();
 
-    const ExpertTable& table_;
     SlotWriter& writer_;
     ExpertReader& reader_;
     std::size_t staging_bytes_, write_bytes_;

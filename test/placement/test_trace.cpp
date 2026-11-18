@@ -146,7 +146,7 @@ struct TickInput {
     Phase phase = Phase::prefill;
     std::uint32_t tokens = 3;
     std::vector<Result> results{
-        {5, Result::Status::done, 19'906'560, 0.5f, 11.0f, 3.25f}, {6, Result::Status::cancelled, 0, 1.0f, 0.0f, 0.0f}};
+        {5, Result::Status::done, 18'800'640, 0.5f, 11.0f, 3.25f}, {6, Result::Status::cancelled, 0, 1.0f, 0.0f, 0.0f}};
     std::vector<Hint> hints{{12, 300, 0.875f, 2, 4096}};
     Decisions decisions{{{9, 39, 7, 1}}, {{1, 2}}, {{3, 4}}, {6, 11}};
     Tick view() const { return {phase, tokens, results, hints}; }
@@ -362,7 +362,7 @@ TEST_SUITE("trace") {
         CHECK(tick->session == 8);
         CHECK(tick->tokens == 3);
         REQUIRE(tick->results.size() == 2);
-        CHECK(tick->results[0].bytes == 19'906'560);
+        CHECK(tick->results[0].bytes == 18'800'640);
         CHECK(tick->results[1].status == Result::Status::cancelled);
         REQUIRE(tick->hints.size() == 1);
         CHECK(tick->hints[0].use_pos == 4096);

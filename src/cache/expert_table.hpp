@@ -1,24 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The Expert Cache's one internal table (docs/architecture.md § 5.3, From the Coded Pack):
-// what the cache needs of either pack. Pipeline, the I/O lanes, the slot tensor allocation and
-// the default ExpertReader read only this, so none of them branches on the form.
+// The Expert Cache's one internal table (docs/architecture.md § 5.3, From the Coded Pack): the
+// cache's checked per-layer view of the Coded Pack. Pipeline, the I/O lanes, the slot tensor
+// allocation and the default ExpertReader read only this.
 
 #pragma once
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
-#include <optional>
 #include <string>
 #include <vector>
 
-#include <ttnn/tensor/types.hpp>
-
-#include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/loader/checksum.hpp"
 #include "ttiom/loader/coded_pack.hpp"
-#include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/io.hpp"
 
 namespace ttiom::cache::detail {
@@ -33,19 +28,15 @@ struct ExpertSource {
     std::array<MatrixSource, 3> matrices;  // gate, up, down
 };
 
-// One (layer, matrix)'s slot, the same for every expert of the layer.
+// One (layer, matrix)'s slot, the same for every expert of the layer: P pages of
+// CodedPack::page_bytes, the unit of reads and write calls.
 struct MatrixKind {
-    std::uint32_t page_bytes;  // the unit of reads and write calls: a tile, or a Coded Form page
-    std::uint64_t bytes;       // one slot's
-    tt::tt_metal::DataType dtype;
-    ttnn::Layout layout;
-    std::array<std::uint32_t, 2> dims;   // the slot tensor's last two: [R, C] padded, or [P, 272]
-    std::optional<TensixFormat> format;  // Native Form only
+    std::uint32_t pages;
+
+    std::uint64_t bytes() const { return std::uint64_t{pages} * CodedPack::page_bytes; }
 };
 
 struct ExpertTable {
-    ExpertForm form;
-    std::string pack_name;  // "Device Pack" or "Coded Pack", for messages
     std::filesystem::path path;
     int layers = 0, experts = 0;
     std::vector<std::array<MatrixKind, 3>> kinds;  // per layer
@@ -56,8 +47,7 @@ struct ExpertTable {
     }
 };
 
-// Throw std::runtime_error when a (layer, matrix) mixes formats, shapes or sizes.
-ExpertTable make_table(const DevicePack&);
+// Throws std::runtime_error when a (layer, matrix)'s experts differ in page count or size.
 ExpertTable make_table(const CodedPack&);
 
 }  // namespace ttiom::cache::detail

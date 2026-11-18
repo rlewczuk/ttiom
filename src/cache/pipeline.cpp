@@ -62,9 +62,7 @@ void WriteGate::stop() {
     open_.notify_all();
 }
 
-Pipeline::Pipeline(
-    const ExpertTable& table, const ExpertCacheConfig& config, SlotWriter& writer, ExpertReader& reader) :
-    table_(table),
+Pipeline::Pipeline(const ExpertCacheConfig& config, SlotWriter& writer, ExpertReader& reader) :
     writer_(writer),
     reader_(reader),
     staging_bytes_(config.staging_bytes),
@@ -118,11 +116,11 @@ Pipeline::~Pipeline() {
     }
 }
 
-std::size_t Pipeline::chunk_bytes(const MatrixSource& matrix, std::uint32_t page_bytes) const {
+std::size_t Pipeline::chunk_bytes(const MatrixSource& matrix) const {
     if (verify_) {
         return matrix.bytes.size;  // checked whole; the constructor made sure it fits
     }
-    const std::size_t unit = std::lcm<std::size_t>(page_bytes, io::AlignedBuffer::alignment);
+    const std::size_t unit = std::lcm<std::size_t>(CodedPack::page_bytes, io::AlignedBuffer::alignment);
     return std::max(unit, staging_bytes_ / unit * unit);
 }
 
@@ -275,7 +273,7 @@ void Pipeline::read_loop(Lane& lane) {
         std::string cause;
         for (int m = 0; m < 3 && status == placement::Result::Status::done; ++m) {
             const MatrixSource& matrix = job->pack->matrices[m];
-            const std::size_t chunk = chunk_bytes(matrix, table_.kinds[job->layer][m].page_bytes);
+            const std::size_t chunk = chunk_bytes(matrix);
             for (std::uint64_t offset = 0; offset < matrix.bytes.size; offset += chunk) {
                 // A chunk boundary: a cancelled Promotion stops here.
                 if (job->cancel.load()) {
@@ -344,7 +342,7 @@ void Pipeline::write_chunk(const Item& item) {
             }
             job.fenced = true;
         }
-        const std::size_t page = table_.kinds[job.layer][item.matrix].page_bytes;
+        const std::size_t page = CodedPack::page_bytes;
         const std::size_t call = std::max(page, write_bytes_ / page * page);
         for (std::size_t pos = 0; pos < item.bytes.size(); pos += call) {
             const auto bytes = item.bytes.subspan(pos, std::min(call, item.bytes.size() - pos));

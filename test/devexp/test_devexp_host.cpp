@@ -28,23 +28,25 @@
 #include "ttiom/ops/row_write.hpp"
 
 using namespace ttiom::test::devexp;
-using ttiom::TensixFormat;
 
 namespace {
 
-// Integers in [-7, 7] times 2^e per 16 consecutive columns (one face row), e in [-8, -5], the first of the 16 at
-// least 4 in magnitude: the face row's shared exponent is then e + 2, so bfp8_b and bfp4_b (3 mantissa bits) hold
-// every value exactly, and the products with small FP8-grid x sum exactly in fp32.
+// E2M1 values {0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6} times 2^e per 32 consecutive columns (one scale block along K),
+// e in [-8, -5], the first of the 32 ±4 or ±6: the block's scale is then exactly 2^e, so pack_coded stores every
+// value exactly, and the products with small FP8-grid x sum exactly in fp32.
 std::vector<float> exact_weights(int rows, int cols, std::mt19937& rng) {
-    std::uniform_int_distribution<int> value(-7, 7);
-    std::uniform_int_distribution<int> large(4, 7);
+    constexpr float grid[] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
+    std::uniform_int_distribution<int> value(0, 7);
+    std::uniform_int_distribution<int> large(6, 7);
+    std::bernoulli_distribution negative(0.5);
     std::uniform_int_distribution<int> exponent(-8, -5);
+    const auto sign = [&](float v) { return negative(rng) ? -v : v; };
     std::vector<float> w(static_cast<std::size_t>(rows) * cols);
-    for (std::size_t i = 0; i < w.size(); i += 16) {
+    for (std::size_t i = 0; i < w.size(); i += 32) {
         const int e = exponent(rng);
-        w[i] = std::ldexp(static_cast<float>(value(rng) < 0 ? -large(rng) : large(rng)), e);
-        for (std::size_t j = i + 1; j < i + 16; ++j) {
-            w[j] = std::ldexp(static_cast<float>(value(rng)), e);
+        w[i] = std::ldexp(sign(grid[large(rng)]), e);
+        for (std::size_t j = i + 1; j < i + 32; ++j) {
+            w[j] = std::ldexp(sign(grid[value(rng)]), e);
         }
     }
     return w;
@@ -158,35 +160,6 @@ TEST_SUITE("host") {
         CHECK(float_to_bf16(-0.0F) == 0x8000);
     }
 
-    TEST_CASE("pack and unpack are exact on bfp-exact weights, in tile order") {
-        std::mt19937 rng(1);
-        const int rows = 64;
-        const int cols = 96;
-        const std::vector<float> w = exact_weights(rows, cols, rng);
-        for (const TensixFormat format : {TensixFormat::bfp8_b, TensixFormat::bfp4_b}) {
-            CAPTURE(static_cast<int>(format));
-            const auto pages = pack(w, format, rows, cols);
-            CHECK(pages.size() == 6 * ttiom::tile_bytes(format));
-            const Matrix m = unpack(pages, format, rows, cols);
-            bool same = true;
-            for (int r = 0; r < rows; ++r) {
-                for (int c = 0; c < cols; ++c) {
-                    same = same && m.row(r)[c] == w[static_cast<std::size_t>(r) * cols + c];
-                }
-            }
-            CHECK(same);
-            // Rotating the pages by one row of tiles rotates the rows by 32.
-            const auto half = static_cast<std::ptrdiff_t>(pages.size() / 2);
-            std::vector<std::byte> rotated(pages.begin() + half, pages.end());
-            rotated.insert(rotated.end(), pages.begin(), pages.begin() + half);
-            const Matrix r = unpack(rotated, format, rows, cols);
-            CHECK(r.row(0)[5] == m.shifted(32).row(0)[5]);
-            CHECK(r.row(40)[90] == m.shifted(32).row(40)[90]);
-            // No tiles: an empty matrix, nothing read.
-            CHECK(unpack({}, format, 0, cols).data->empty());
-        }
-    }
-
     TEST_CASE("emulation against a direct fp32 reference on tiny slots") {
         const int dim = 64;
         const int inter = 64;
@@ -203,14 +176,13 @@ TEST_SUITE("host") {
         const std::vector<float> w3 = scaled(inter, dim, 64.0F);
         const std::vector<float> w2 = scaled(dim, inter, 1.0F);
         const std::vector<float> x = small_x(3, dim, rng);
-        for (const auto [gate_up, down] :
-             {std::pair{TensixFormat::bfp8_b, TensixFormat::bfp4_b},
-              std::pair{TensixFormat::bfp4_b, TensixFormat::bfp8_b}}) {
+        {
+            // The experts from their Coded Form pages, as the device reads them.
             const Expert e{
-                unpack(pack(w1, gate_up, inter, dim), gate_up, inter, dim),
-                unpack(pack(w3, gate_up, inter, dim), gate_up, inter, dim),
-                unpack(pack(w2, down, dim, inter), down, dim, inter)};
-            // Expert 7 rotated by a tile row of gate, up and down: another expert.
+                decode_coded(pack_coded(w1, inter, dim), inter, dim),
+                decode_coded(pack_coded(w3, inter, dim), inter, dim),
+                decode_coded(pack_coded(w2, dim, inter), dim, inter)};
+            // Expert 3 rotated by 32 rows of gate, up and down: another expert.
             const Expert other{e.gate.shifted(32), e.up.shifted(32), e.down.shifted(32)};
             const std::vector<Pick> picks{{2, 9, 0.5F, &other}, {0, 3, 0.25F, &e}, {2, 3, 1.5F, &e}};
             const std::vector<float> got = pick_outputs(x, picks, dim);
@@ -332,29 +304,6 @@ TEST_SUITE("host") {
         CHECK(refused({{0, 1, 2, 1.0F}, {0, 9, 2, 1.0F}}));
         CHECK(refused({{0, 1, 2, std::nanf("")}}));
         CHECK_FALSE(refused({{0, 1, 2, 1.0F}, {1, 1, 2, 1.0F}, {31, 5, 3, 0.0F}}));
-    }
-
-    TEST_CASE("round_fp4_per16 gives E2M1 values with one power-of-two scale per 16") {
-        std::vector<float> w(32);
-        for (int i = 0; i < 16; ++i) {
-            w[i] = 0.01F * static_cast<float>(i - 7);  // amax 0.08: scale 2^ceil(log2(0.08 / 6)) = 2^-6
-        }
-        w[16] = 3.0F;     // amax 3: scale 2^-1, 3 / 0.5 = 6
-        w[17] = 1.25F;    // 2.5: tie between E2M1 2 and 3, to even (2)
-        w[18] = -0.375F;  // -0.75: tie between 0.5 and 1, to even (1)
-        w[19] = 0.1F;     // 0.2: nearest 0 (E2M1 has 0, 0.5)
-        round_fp4_per16(w);
-        const float grid[] = {0.0F, 0.5F, 1.0F, 1.5F, 2.0F, 3.0F, 4.0F, 6.0F};
-        for (int i = 0; i < 16; ++i) {
-            const float q = std::fabs(w[i]) / 0x1p-6F;
-            CHECK(std::find(std::begin(grid), std::end(grid), q) != std::end(grid));
-        }
-        CHECK(w[0] == -0.0625F);  // -0.07 / 2^-6 = -4.48: E2M1 4
-        CHECK(w[16] == 3.0F);
-        CHECK(w[17] == 1.0F);
-        CHECK(w[18] == -0.5F);
-        CHECK(w[19] == 0.0F);
-        CHECK(std::signbit(w[19]) == false);
     }
 
     TEST_CASE("pack_coded round trip: decode_coded gives the packed FP4 values bitwise, -0 as +0") {

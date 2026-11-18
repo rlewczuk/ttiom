@@ -402,20 +402,6 @@ TEST_SUITE("config") {
         CHECK(event_of(d)["source"]["sessions"] == "default");
     }
 
-    TEST_CASE("cache.expert_form: removed; setting it is an unknown key") {
-        TempDir dir;
-        const auto check_unknown = [](const ConfigError& e) {
-            check_names(e, "cache.expert_form");
-            CHECK(std::string(e.what()).find("unknown key") != std::string::npos);
-        };
-        check_unknown(set_error("cache.expert_form=coded"));
-        check_unknown(error_of(
-            [&] { Config(options()).load_file(dir.write("form.json", R"({"cache": {"expert_form": "coded"}})")); }));
-        const json e = event_of(with_sets({}));
-        CHECK_FALSE(e["config"].contains("cache.expert_form"));
-        CHECK_FALSE(e["source"].contains("cache.expert_form"));
-    }
-
     TEST_CASE("bad_config: POLICY's checks, fake.*, model_dir") {
         check_names(set_error("placement.strata.margin=-1"), "placement.strata.margin");
         check_names(set_error("placement.policy=lru"), "placement.policy");

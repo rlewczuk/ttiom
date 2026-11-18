@@ -51,20 +51,17 @@ f32 = np.float32
 LAYERS = np.arange(L)
 
 
-# docs/architecture.md § 5.1: per layer the formats of gate/up and down (4 = bfp4_b, 8 = bfp8_b), the slot
-# bytes they give, and the budget of its example.
-TABLE_5_1 = (
-    "44 44 44 44 44 44 44 44 48 88 48 48 88 44 48 44 48 88 48 44 "
-    "44 48 48 88 88 88 88 88 48 48 84 84 48 44 48 44 44 44 88 48"
-).split()
-SLOT_BYTES = {"44": 19_906_560, "48": 25_804_800, "84": 31_703_040, "88": 37_601_280}
+# docs/architecture.md § 5.1 Coded Form mode: the slot bytes of every layer (3 × 5,760 pages × 1,088 B), and the
+# budget of its example: its free DRAM, 15,194,397,696 B, less the sizing pass's 28 slots' scan outputs
+# (28 × 1,097,728 B).
+SLOT_BYTES_5_1 = 18_800_640
 
 
 def table_5_1() -> list[int]:
-    return [SLOT_BYTES[c] for c in TABLE_5_1]
+    return [SLOT_BYTES_5_1] * L
 
 
-CACHE_5_1 = 15_268_395_008
+CACHE_5_1 = 15_163_661_312
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -580,7 +577,7 @@ def scenarios() -> list[dict]:
 
     decode = [["decode", 600]] * 5
     out = [
-        s("decode", "decode steps only, the § 5.1 budget (584 slots, mixed slot bytes)", 101, t51, decode),
+        s("decode", "decode steps only, the § 5.1 budget (806 slots, one slot size)", 101, t51, decode),
         s(
             "prompt-decode",
             "prompts in chunks of 512-4,096 tokens, each followed by decode",
@@ -681,12 +678,16 @@ def scenarios() -> list[dict]:
 
 
 def check_table_5_1() -> None:
-    """docs/architecture.md § 5.1: 38 slots in layer 0, 14 in every other, 584 in all, 40 spares."""
+    """docs/architecture.md § 5.1 Coded Form mode: 26 slots in layer 0, 20 in every other, 806 in all, 40 spares."""
     sb = table_5_1()
-    assert sum(sb) == 1_055_784_960, sum(sb)
+    assert sum(sb) == 752_025_600, sum(sb)
+    assert CACHE_5_1 == 15_194_397_696 - 28 * 1_097_728
     slots = slot_counts(CACHE_5_1, sb)
-    assert slots == [38] + [14] * 39, slots
-    assert sum(a * b for a, b in zip(sb, slots, strict=True)) == 15_258_746_880
+    assert slots == [26] + [20] * 39, slots
+    assert sum(slots) == 806
+    used = sum(a * b for a, b in zip(sb, slots, strict=True))
+    assert used == 15_153_315_840, used
+    assert CACHE_5_1 - used == 10_345_472
 
 
 def check_coverage(results: list[dict], scripts: list[dict]) -> None:
@@ -719,7 +720,7 @@ def check_coverage(results: list[dict], scripts: list[dict]) -> None:
     assert any(s == [1] * L for s in per_layer)
     assert any(s == [2] * L for s in per_layer)
     assert any(
-        550 <= sum(s) <= 650 and len(set(r["budgets"]["slot_bytes"])) > 1 for s, r in zip(per_layer, gold, strict=True)
+        sum(s) == 806 and r["budgets"]["slot_bytes"] == table_5_1() for s, r in zip(per_layer, gold, strict=True)
     )
     assert any(min(s) >= 384 for s in per_layer)
     static = [r for r in results if r["config"].get("policy") == "static"]

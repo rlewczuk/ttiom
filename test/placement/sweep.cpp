@@ -291,11 +291,7 @@ std::vector<std::uint16_t> slot_counts(
     return policy.initial({cache_bytes, slot_bytes}, profile).slots;
 }
 
-std::vector<std::uint64_t> table_5_1() {
-    const std::uint64_t a = 19'906'560, b = 25'804'800, c = 31'703'040, d = 37'601'280;
-    return {a, a, a, a, a, a, a, a, b, d, b, b, d, a, b, a, b, d, b, a,
-            a, b, b, d, d, d, d, d, b, b, c, c, b, a, b, a, a, a, d, b};
-}
+std::vector<std::uint64_t> table_5_1() { return std::vector<std::uint64_t>(40, 18'800'640); }
 
 namespace {
 

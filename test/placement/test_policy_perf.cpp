@@ -59,9 +59,9 @@ TEST_SUITE("perf") {
         write_file(path, file.bytes());
         const UsageProfile profile =
             UsageProfile::load({.shipped = path, .learned = path.string() + ".learned", .shipped_only = true});
-        const std::uint64_t a = 19'906'560, b = 25'804'800, c = 31'703'040, d = 37'601'280;
-        const Budgets budgets{15'268'395'008, {a, a, a, a, a, a, a, a, b, d, b, b, d, a, b, a, b, d, b, a,
-                                               a, b, b, d, d, d, d, d, b, b, c, c, b, a, b, a, a, a, d, b}};
+        // docs/architecture.md § 5.1 Coded Form mode (strata_oracle.py's CACHE_5_1).
+        const std::uint64_t slot = 18'800'640;
+        const Budgets budgets{15'163'661'312, std::vector<std::uint64_t>(40, slot)};
         StrataPolicy policy;
         const Placement placement = policy.initial(budgets, profile);
 
@@ -81,7 +81,7 @@ TEST_SUITE("perf") {
                 if (p.replaces >= 0) {
                     resident[p.layer * 384 + p.replaces] = 0;
                 }
-                results.push_back({p.id, Result::Status::done, a, 1.0f, 10.0f, 2.0f});
+                results.push_back({p.id, Result::Status::done, slot, 1.0f, 10.0f, 2.0f});
             }
             const auto start = std::chrono::steady_clock::now();
             for (std::uint16_t l = 0; l < 40; ++l) {

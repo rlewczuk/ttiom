@@ -35,7 +35,7 @@ std::uint64_t splitmix64(std::uint64_t& state) {
     return z ^ (z >> 31U);
 }
 
-// round_fp4_per16's scale rule: the power of two that brings the block's amax to <= 6.
+// The scale rule of a block: the power of two that brings its amax to <= 6.
 float block_scale(float amax) { return std::exp2(std::ceil(std::log2(amax / 6.0F))); }
 
 // E2M1 to nearest with ties to even of q = |w| / scale <= 6.

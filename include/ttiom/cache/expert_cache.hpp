@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The Expert Cache (002-ENGINE/CACHE): the device slots of the Hot Experts, the residency
-// map, and the Promotion pipeline that streams Device Variants from the Device Pack into
+// map, and the Promotion pipeline that streams Coded Form pages from the Coded Pack into
 // the slots in the background. It carries out the Placement Policy's decisions and makes
 // none of its own. Members are called from the step thread; only its I/O threads work in
 // the background.
@@ -23,18 +23,9 @@
 
 #include "ttiom/cache/slot_writer.hpp"
 #include "ttiom/loader/coded_pack.hpp"
-#include "ttiom/loader/device_pack.hpp"
 #include "ttiom/placement/policy.hpp"
 
 namespace ttiom {
-
-namespace cache::detail {
-struct ExpertTable;
-}  // namespace cache::detail
-
-// The form of the experts in the slots (docs/architecture.md § 5.2): Native Form, the Device
-// Pack's Device Variants, or Coded Form, the Coded Pack's pages.
-enum class ExpertForm : std::uint8_t { native, coded };
 
 // The cache.* keys (ENGINE parses them). Sizes are in bytes, so that tests can go below
 // the keys' MiB and KiB.
@@ -48,7 +39,6 @@ struct ExpertCacheConfig {
     bool verify_checksums = false;                     // cache.verify_checksums
     std::size_t write_bytes = std::size_t{256} << 10;  // cache.write_kib × 1024: the most one write call carries
     std::vector<int> io_cpus{1};                       // cache.io_cpus; empty: the I/O threads are not pinned
-    ExpertForm form = ExpertForm::native;              // unread: ExpertCache takes the slots' form from its pack
     // Called on the step thread, inside commit() or wait_initial_load(); ENGINE connects its Notices.
     // Codes: promotion_failed (layer, expert, cause), io_cpus_ignored (an I/O thread not pinned as asked).
     std::function<void(std::string_view code, std::string_view message)> warn{};
@@ -70,13 +60,11 @@ struct ExpertCacheStats {
 };
 
 struct SlotTensors {
-    // DRAM interleaved. Native Form: [1, count, R, C], TILE, in formats. Coded Form: [1, count,
-    // P, 272], UINT32, ROW_MAJOR, one 1,088-byte page per row. Default-constructed with count 0
-    // or in a cache without a device: then no member may be called, not even is_allocated().
+    // DRAM interleaved, [1, count, P, 272], UINT32, ROW_MAJOR, one 1,088-byte page per row.
+    // Default-constructed with count 0 or in a cache without a device: then no member may be
+    // called, not even is_allocated().
     ttnn::Tensor gate, up, down;
-    std::optional<std::array<TensixFormat, 3>> formats;  // gate, up, down; Native Form only, else nullopt
-    std::uint16_t count = 0;                             // the layer's slots, the spare included
-    ExpertForm form = ExpertForm::native;
+    std::uint16_t count = 0;  // the layer's slots, the spare included
 };
 
 class ExpertCache {
@@ -84,38 +72,24 @@ public:
     // Slot bytes per layer (one expert's gate, up and down pages) and the cache bytes:
     // cache.budget_mib, or under "auto" the device's free DRAM minus cache.reserve_mib.
     // Called after every other device buffer is allocated.
-    static placement::Budgets budgets(ttnn::MeshDevice&, const DevicePack&, const ExpertCacheConfig&);
     static placement::Budgets budgets(ttnn::MeshDevice&, const CodedPack&, const ExpertCacheConfig&);
     // The slot bytes alone, from the pack.
-    static std::vector<std::uint64_t> slot_bytes(const DevicePack&);
     static std::vector<std::uint64_t> slot_bytes(const CodedPack&);
 
-    // Allocates placement.slots[l] slots per layer and matrix, then starts the I/O threads;
-    // writes go through CQ1. Throws std::runtime_error when a (layer, matrix) mixes formats
-    // or shapes, or the slots do not fit. Keep the device and the pack alive while it lives.
-    // A null reader reads the pack's file; another one (a benchmark's) outlives the cache.
-    ExpertCache(
-        ttnn::MeshDevice&,
-        const DevicePack&,
-        const placement::Placement&,
-        const ExpertCacheConfig&,
-        cache::ExpertReader* reader = nullptr);
-    // Without a device: the slots exist only in the residency map, and every device call
-    // goes to writer. A null reader reads the pack's file. Both outlive the cache.
-    ExpertCache(
-        const DevicePack&,
-        const placement::Placement&,
-        const ExpertCacheConfig&,
-        cache::SlotWriter& writer,
-        cache::ExpertReader* reader = nullptr);
-    // The same in Coded Form: the slots hold the Coded Pack's pages (docs/architecture.md § 5.2,
-    // § 5.3 From the Coded Pack), and slots() gives Coded Form SlotTensors.
+    // Allocates placement.slots[l] slots per layer and matrix for the Coded Pack's pages
+    // (docs/architecture.md § 5.2, § 5.3 From the Coded Pack), then starts the I/O threads;
+    // writes go through CQ1. Throws std::runtime_error when the experts of a (layer, matrix)
+    // differ in page count or size, or the slots do not fit. Keep the device and the pack
+    // alive while it lives. A null reader reads the pack's file; another one (a benchmark's)
+    // outlives the cache.
     ExpertCache(
         ttnn::MeshDevice&,
         const CodedPack&,
         const placement::Placement&,
         const ExpertCacheConfig&,
         cache::ExpertReader* reader = nullptr);
+    // Without a device: the slots exist only in the residency map, and every device call
+    // goes to writer. A null reader reads the pack's file. Both outlive the cache.
     ExpertCache(
         const CodedPack&,
         const placement::Placement&,
@@ -162,21 +136,6 @@ public:
     ExpertCacheStats stats() const;
 
 private:
-    ExpertCache(
-        ttnn::MeshDevice&,
-        cache::detail::ExpertTable,
-        const placement::Placement&,
-        const ExpertCacheConfig&,
-        cache::ExpertReader* reader);
-    ExpertCache(
-        cache::detail::ExpertTable,
-        const placement::Placement&,
-        const ExpertCacheConfig&,
-        cache::SlotWriter& writer,
-        cache::ExpertReader* reader);
-    static placement::Budgets budgets(
-        ttnn::MeshDevice&, std::vector<std::uint64_t> slot_bytes, const ExpertCacheConfig&);
-
     struct State;
     std::unique_ptr<State> state_;
 };

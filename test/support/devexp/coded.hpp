@@ -22,15 +22,16 @@ namespace ttiom::test::devexp {
 Matrix decode_coded(std::span<const std::byte> pages, int rows, int cols);
 
 // The listed experts of one layer, each matrix decode_coded from its pages in `pack`, keyed by expert id. On up to 16
-// threads: one-threaded, decode_coded held devexp_full_a at one core (199 s, against the Native unpack's 57 s).
+// threads: one-threaded, decode_coded held devexp_full_a at one core (199 s).
 std::map<int, Expert> decode_coded_experts(const CodedPack& pack, int layer, std::span<const int> experts);
 
 // Deterministic random Coded Form pages of W [rows, cols]: stored codes uniform over the 15 nibbles other than 8,
 // scale bytes s uniform in 117-127 (exponent bytes e = s + 1), one per scale block. Throws as decode_coded.
 std::vector<std::byte> make_coded_pages(int rows, int cols, std::uint64_t seed);
 
-// Rounds row-major W [rows, cols] in place to FP4 values as the Coded Pack holds them: as round_fp4_per16, but one
-// scale per 32 consecutive columns (one scale block along K in nk).
+// Rounds row-major W [rows, cols] in place to FP4 values as the Coded Pack holds them: per 32 consecutive columns
+// (one scale block along K in nk), scale s = 2^ceil(log2(amax / 6)), w = s * E2M1(w / s), E2M1 to nearest with ties
+// to even.
 void round_fp4_per32(std::span<float> w);
 
 // The Coded Form pages of W [rows, cols] (fp32, row-major), whose every scale block of 32 along K holds E2M1 values

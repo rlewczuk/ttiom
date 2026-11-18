@@ -396,7 +396,6 @@ TEST_SUITE("model") {
         for (const int l : kLossless) {
             CAPTURE(l);
             const SlotTensors& slots = cache.slots(l);
-            REQUIRE(slots.form == ExpertForm::coded);
             REQUIRE(slots.count == kExperts);
             for (int e = 0; e < kExperts; ++e) {
                 REQUIRE(cache.slot(l, e) == e);

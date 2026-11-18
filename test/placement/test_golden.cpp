@@ -15,7 +15,6 @@
 #include <cstdio>
 #include <map>
 #include <numeric>
-#include <set>
 #include <span>
 #include <variant>
 #include <filesystem>
@@ -280,7 +279,7 @@ TEST_SUITE("golden") {
     TEST_CASE("the golden scenarios cover the acceptance criteria") {
         std::size_t n = 0, ticks = 0, promotions = 0;
         std::map<std::string, std::uint64_t> cov;
-        bool zero = false, one = false, two = false, mixed = false, full = false;
+        bool zero = false, one = false, two = false, t51 = false, full = false;
         for (const Scenario& s : scenarios()) {
             if (!golden(s)) {
                 continue;
@@ -305,8 +304,7 @@ TEST_SUITE("golden") {
             zero = zero || sum == 0;
             one = one || slots == std::vector<int>(40, 1);
             two = two || slots == std::vector<int>(40, 2);
-            mixed =
-                mixed || (sum >= 550 && sum <= 650 && std::set<std::uint64_t>(bytes.begin(), bytes.end()).size() > 1);
+            t51 = t51 || (sum == 806 && bytes == std::vector<std::uint64_t>(40, 18'800'640));  // § 5.1 Coded Form
             full = full || *std::min_element(slots.begin(), slots.end()) >= 384;
         }
         CHECK(n >= 10);
@@ -333,7 +331,7 @@ TEST_SUITE("golden") {
         CHECK(zero);
         CHECK(one);
         CHECK(two);
-        CHECK(mixed);
+        CHECK(t51);
         CHECK(full);
     }
 }

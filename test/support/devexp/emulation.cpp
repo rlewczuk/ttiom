@@ -4,23 +4,16 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <map>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
-
-#include <tt-metalium/bfloat4.hpp>
-#include <tt-metalium/bfloat8.hpp>
-#include <tt_stl/span.hpp>
 
 #include "act_quant.hpp"
 
 namespace ttiom::test::devexp {
 
 namespace {
-
-constexpr int kTile = 32;
 
 // fn(begin, end) over [0, n) in contiguous chunks on up to 16 threads.
 template <class Fn>
@@ -71,107 +64,6 @@ void gemm(const float* in, int m, const Matrix& w, float* out) {
 float silu(float v) { return v / (1.0F + std::exp(-v)); }
 
 }  // namespace
-
-Matrix unpack(std::span<const std::byte> pages, TensixFormat format, int rows, int cols) {
-    if (rows % kTile != 0 || cols % kTile != 0 || pages.size() % 4 != 0) {
-        throw std::invalid_argument("devexp::unpack: shape not in whole tiles");
-    }
-    if (format != TensixFormat::bfp8_b && format != TensixFormat::bfp4_b) {
-        throw std::invalid_argument("devexp::unpack: only bfp8_b and bfp4_b slots");
-    }
-    const int tiles = (rows / kTile) * (cols / kTile);
-    const std::size_t page = tile_bytes(format);
-    if (pages.size() != static_cast<std::size_t>(tiles) * page) {
-        throw std::invalid_argument("devexp::unpack: page bytes do not match the shape and format");
-    }
-    auto data = std::make_shared<std::vector<float>>(static_cast<std::size_t>(rows) * cols);
-    const int tiles_per_row = cols / kTile;
-    // The unpackers create tt-metal's MetalContext on first use, which opens the cluster and takes UMD's chip
-    // mutex on that thread; one tile on the calling thread first keeps that off a short-lived worker (at exit
-    // another thread would unlock it: "pthread_mutex_unlock failed ... CHIP_IN_USE"). Tiles are independent: then
-    // chunks of them unpack on threads.
-    if (tiles > 0) {
-        std::vector<std::uint32_t> one(page / 4);
-        std::memcpy(one.data(), pages.data(), page);
-        (void)(format == TensixFormat::bfp8_b
-                   ? unpack_bfp8_tiles_into_float_vec(ttsl::make_const_span(one), true, false)
-                   : unpack_bfp4_tiles_into_float_vec(ttsl::make_const_span(one), true, false));
-    }
-    parallel_for(tiles, [&](int begin, int end) {
-        std::vector<std::uint32_t> words(static_cast<std::size_t>(end - begin) * page / 4);
-        std::memcpy(words.data(), pages.data() + static_cast<std::size_t>(begin) * page, words.size() * 4);
-        const std::vector<float> tiled =
-            format == TensixFormat::bfp8_b
-                ? unpack_bfp8_tiles_into_float_vec(ttsl::make_const_span(words), true, false)
-                : unpack_bfp4_tiles_into_float_vec(ttsl::make_const_span(words), true, false);
-        for (int t = begin; t < end; ++t) {
-            const int tr = t / tiles_per_row;
-            const int tc = t % tiles_per_row;
-            for (int i = 0; i < kTile; ++i) {
-                std::memcpy(
-                    data->data() + static_cast<std::size_t>(tr * kTile + i) * cols +
-                        static_cast<std::size_t>(tc) * kTile,
-                    tiled.data() + static_cast<std::size_t>(t - begin) * kTile * kTile +
-                        static_cast<std::size_t>(i) * kTile,
-                    kTile * sizeof(float));
-            }
-        }
-    });
-    return {std::move(data), rows, cols, 0};
-}
-
-void round_fp4_per16(std::span<float> w) {
-    if (w.size() % 16 != 0) {
-        throw std::invalid_argument("devexp::round_fp4_per16: the size is not a multiple of 16");
-    }
-    for (std::size_t i = 0; i < w.size(); i += 16) {
-        float amax = 0.0F;
-        for (std::size_t j = i; j < i + 16; ++j) {
-            amax = std::max(amax, std::fabs(w[j]));
-        }
-        if (amax == 0.0F) {
-            continue;
-        }
-        const float scale = std::exp2(std::ceil(std::log2(amax / 6.0F)));
-        for (std::size_t j = i; j < i + 16; ++j) {
-            const float q = std::fabs(w[j]) / scale;  // <= 6
-            const float e2m1 = q < 2.0F   ? std::nearbyint(q * 2.0F) / 2.0F
-                               : q < 4.0F ? std::nearbyint(q)
-                                          : std::nearbyint(q / 2.0F) * 2.0F;
-            w[j] = std::copysign(std::min(e2m1, 6.0F) * scale, w[j]);
-        }
-    }
-}
-
-std::vector<std::byte> pack(std::span<const float> w, TensixFormat format, int rows, int cols) {
-    if (rows % kTile != 0 || cols % kTile != 0 || w.size() != static_cast<std::size_t>(rows) * cols) {
-        throw std::invalid_argument("devexp::pack: shape not in whole tiles");
-    }
-    // Each tile's values row-major, the tiles row by row (row_major_input = true).
-    std::vector<float> tiled(w.size());
-    const int tiles_per_row = cols / kTile;
-    for (std::size_t t = 0; t < tiled.size() / (static_cast<std::size_t>(kTile) * kTile); ++t) {
-        const int tr = static_cast<int>(t) / tiles_per_row;
-        const int tc = static_cast<int>(t) % tiles_per_row;
-        for (int i = 0; i < kTile; ++i) {
-            std::memcpy(
-                tiled.data() + t * kTile * kTile + static_cast<std::size_t>(i) * kTile,
-                w.data() + static_cast<std::size_t>(tr * kTile + i) * cols + static_cast<std::size_t>(tc) * kTile,
-                kTile * sizeof(float));
-        }
-    }
-    std::vector<std::uint32_t> words;
-    if (format == TensixFormat::bfp8_b) {
-        words = pack_as_bfp8_tiles<float>(ttsl::make_const_span(tiled), true, false);
-    } else if (format == TensixFormat::bfp4_b) {
-        words = pack_as_bfp4_tiles<float>(ttsl::make_const_span(tiled), true, false);
-    } else {
-        throw std::invalid_argument("devexp::pack: only bfp8_b and bfp4_b slots");
-    }
-    std::vector<std::byte> bytes(words.size() * 4);
-    std::memcpy(bytes.data(), words.data(), bytes.size());
-    return bytes;
-}
 
 std::vector<float> pick_outputs(std::span<const float> x, std::span<const Pick> picks, int dim) {
     if (dim <= 0 || x.size() % dim != 0) {

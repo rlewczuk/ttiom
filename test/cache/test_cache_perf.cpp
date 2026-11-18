@@ -40,10 +40,10 @@ TEST_SUITE("perf") {
     TEST_CASE("apply() and commit() take at most 1 ms at p99 while 8 Promotions are in flight on a slow reader") {
         FakeWriter writer;
         FaultyReader reader;
-        reader.delay = 100ms;  // per chunk
+        reader.delay = 200ms;  // per chunk, 3 chunks per Promotion
         auto config = host_config();
         config.io_threads = 8;
-        ExpertCache cache(pack(), make_placement({4, 4, 4, 4}), config, writer, &reader);
+        ExpertCache cache(coded_pack(), make_placement({4, 4, 4, 4}), config, writer, &reader);
         std::vector<Promotion> in_flight;
         in_flight.reserve(8);
         for (int i = 0; i < 8; ++i) {

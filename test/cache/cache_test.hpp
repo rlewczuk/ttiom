@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// What the test_cache sources share: the synthetic Device Pack that cache_fixtures wrote,
-// its expert bytes read straight from the file by record.json's offsets, a recording
-// SlotWriter, a fault-injecting ExpertReader, an in-memory one, and the cache configuration of
-// the host tests.
+// What the test_cache sources share: the synthetic Coded Pack that cache_fixtures wrote,
+// its matrices' pages read straight from the file by record.json's coded offsets, a recording
+// SlotWriter, a fault-injecting ExpertReader over the Coded Pack, an in-memory one, and the
+// cache configuration of the host tests.
 
 #pragma once
 
@@ -60,28 +60,24 @@ inline const nlohmann::json& record() {
     return parsed;
 }
 
-inline const DevicePack& pack() {
-    static const DevicePack opened = DevicePack::open(fixture("model/device-pack.gguf"));
-    return opened;
-}
-
 inline constexpr int kLayers = 4, kExperts = 32;
 
-inline const char* const kDevicePackFile = "model/device-pack.gguf";
 inline const char* const kCodedPackFile = "model/coded-pack.gguf";
 
-// The synthetic Coded Pack beside the Device Pack (fixtures/coded.py), opened against it.
+// The synthetic Coded Pack (fixtures/coded.py), opened against the Device Pack beside it,
+// which is only its base.
 inline const CodedPack& coded_pack() {
-    static const CodedPack opened = CodedPack::open(fixture(kCodedPackFile), pack());
+    static const DevicePack base = DevicePack::open(fixture("model/device-pack.gguf"));
+    static const CodedPack opened = CodedPack::open(fixture(kCodedPackFile), base);
     return opened;
 }
 
-// The record's entry of a matrix (0 gate w1, 1 up w3, 2 down w2) in record[part]: pack or coded.
-inline const nlohmann::json& tensor_record(int layer, int expert, int matrix, const char* part = "pack") {
+// The record's entry of a matrix (0 gate w1, 1 up w3, 2 down w2) in record["coded"].
+inline const nlohmann::json& coded_record(int layer, int expert, int matrix) {
     static const char* const names[3] = {"w1", "w3", "w2"};
     const std::string name =
         "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + names[matrix] + ".weight";
-    for (const auto& t : record()[part]["tensors"]) {
+    for (const auto& t : record()["coded"]["tensors"]) {
         if (t["name"] == name) {
             return t;
         }
@@ -89,38 +85,22 @@ inline const nlohmann::json& tensor_record(int layer, int expert, int matrix, co
     throw std::runtime_error(name + ": not in record.json");
 }
 
-// The matrix's payload, read from the file by the record's offset and size.
-inline std::vector<std::byte> pack_bytes(
-    int layer, int expert, int matrix, const char* part = "pack", const char* file = kDevicePackFile) {
-    const auto& t = tensor_record(layer, expert, matrix, part);
+// The Coded Pack's pages of the matrix, read from the file by the record's offset and size.
+inline std::vector<std::byte> coded_bytes(int layer, int expert, int matrix) {
+    const auto& t = coded_record(layer, expert, matrix);
     std::vector<std::byte> bytes(t["size"].get<std::size_t>());
-    std::ifstream f(fixture(file), std::ios::binary);
+    std::ifstream f(fixture(kCodedPackFile), std::ios::binary);
     f.seekg(t["offset"].get<std::streamoff>());
     f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     return bytes;
 }
 
-// The Coded Pack's pages of the matrix, read by record.json's offset and size.
-inline std::vector<std::byte> coded_bytes(int layer, int expert, int matrix) {
-    return pack_bytes(layer, expert, matrix, "coded", kCodedPackFile);
-}
-
-inline const nlohmann::json& coded_record(int layer, int expert, int matrix) {
-    return tensor_record(layer, expert, matrix, "coded");
-}
-
 inline std::uint64_t expert_payload(int layer, int expert) {
     std::uint64_t total = 0;
     for (int m = 0; m < 3; ++m) {
-        total += tensor_record(layer, expert, m)["size"].get<std::uint64_t>();
+        total += coded_record(layer, expert, m)["size"].get<std::uint64_t>();
     }
     return total;
-}
-
-// formats.md tile bytes of the record's format code: bf16, fp32, bfp8_b, bfp4_b.
-inline std::size_t record_tile_bytes(int layer, int matrix) {
-    static const std::size_t bytes[4] = {2048, 4096, 1088, 576};
-    return bytes[tensor_record(layer, 0, matrix)["format"].get<int>()];
 }
 
 // slots per layer, a spare where 2 <= slots, and the loads in order with ids from 1.
@@ -147,8 +127,10 @@ inline Promotion promotion(std::uint32_t id, int layer, int expert, int replaces
 
 inline Decisions promote(std::vector<Promotion> p) { return Decisions{std::move(p), {}, {}, {}}; }
 
-// The host tests' configuration: 69,632-byte chunks (two per bfp8_b matrix, one or two per
-// bfp4_b one), 16 KiB write calls, no CPU pinning.
+// The host tests' configuration: 69,632-byte staging, 16 KiB write calls, no CPU pinning.
+// 69,632 B = lcm(1,088-byte page, 4,096-byte alignment) is the smallest chunk (Pipeline::
+// chunk_bytes) and a whole fixture matrix: one chunk per matrix, 3 per expert, and a write
+// call carries at most 15 pages (16,320 B).
 inline ExpertCacheConfig host_config() {
     ExpertCacheConfig config;
     config.staging_bytes = 69'632;
@@ -252,17 +234,16 @@ private:
     std::map<std::tuple<int, int, int>, std::vector<std::byte>> slots_;
 };
 
-// Reads the pack's file like the cache's own reader, with injected faults for one expert's
+// Reads the Coded Pack's file like the cache's own reader, with injected faults for one expert's
 // range, a delay per chunk, and a hold that keeps every read waiting until released.
 class FaultyReader final : public ttiom::cache::ExpertReader {
 public:
     enum class Fault : std::uint8_t { none, error, short_read, flip };
 
-    // Reads model/<file>: the Device Pack, or the Coded Pack.
-    explicit FaultyReader(const char* file = kDevicePackFile) : reader_(fixture(file), false) {}
+    FaultyReader() : reader_(fixture(kCodedPackFile), false) {}
 
-    // Faults for the Device Pack expert's range.
-    void fault(Fault f, int layer, int expert) { fault(f, pack().expert(layer, expert).bytes); }
+    // Faults for the Coded Pack expert's range.
+    void fault(Fault f, int layer, int expert) { fault(f, coded_pack().expert(layer, expert).bytes); }
     void fault(Fault f, const FileRange& range) {
         std::lock_guard lock(mu_);
         fault_ = f;

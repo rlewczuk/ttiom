@@ -46,6 +46,37 @@ using ttiom::test::dense::device;
 
 namespace {
 
+inline const char* const kDevicePackFile = "model/device-pack.gguf";
+
+inline const DevicePack& pack() {
+    static const DevicePack opened = DevicePack::open(fixture("model/device-pack.gguf"));
+    return opened;
+}
+
+// The record's entry of a matrix (0 gate w1, 1 up w3, 2 down w2) in record[part]: pack or coded.
+inline const nlohmann::json& tensor_record(int layer, int expert, int matrix, const char* part = "pack") {
+    static const char* const names[3] = {"w1", "w3", "w2"};
+    const std::string name =
+        "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + names[matrix] + ".weight";
+    for (const auto& t : record()[part]["tensors"]) {
+        if (t["name"] == name) {
+            return t;
+        }
+    }
+    throw std::runtime_error(name + ": not in record.json");
+}
+
+// The matrix's payload, read from the file by the record's offset and size.
+inline std::vector<std::byte> pack_bytes(
+    int layer, int expert, int matrix, const char* part = "pack", const char* file = kDevicePackFile) {
+    const auto& t = tensor_record(layer, expert, matrix, part);
+    std::vector<std::byte> bytes(t["size"].get<std::size_t>());
+    std::ifstream f(fixture(file), std::ios::binary);
+    f.seekg(t["offset"].get<std::streamoff>());
+    f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    return bytes;
+}
+
 ExpertCacheConfig device_config() {
     ExpertCacheConfig config;
     config.io_cpus = {};

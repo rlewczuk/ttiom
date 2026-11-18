@@ -165,7 +165,6 @@ const std::set<std::string> engine_keys = {
     "cache.verify_checksums",
     "cache.io_cpus",
     "cache.write_kib",
-    "cache.expert_form",
     "log.level",
     "perf.breakdown",
     "perf.sync_segments",
@@ -379,7 +378,6 @@ TEST_SUITE("config") {
         check_names(set_error("host.cpus="), "host.cpus");
         check_names(set_error("host.cpus=3-x"), "host.cpus");
         check_names(set_error("cache.budget_mib=-1"), "cache.budget_mib");
-        check_names(set_error("cache.expert_form=bogus"), "cache.expert_form");
     }
 
     TEST_CASE("sessions: default 1; 1 and 32 accepted; 0, 33 and 2.0 are bad_config; the config event's sources") {
@@ -404,23 +402,18 @@ TEST_SUITE("config") {
         CHECK(event_of(d)["source"]["sessions"] == "default");
     }
 
-    TEST_CASE("cache.expert_form: default native; native and coded accepted; the config event's sources") {
-        const Config d = with_sets({});
-        CHECK(d.get_string("cache.expert_form") == "native");
-        CHECK(d.source("cache.expert_form") == Source::default_value);
-        CHECK(with_sets({"cache.expert_form=native"}).get_string("cache.expert_form") == "native");
-        const Config c = with_sets({"cache.expert_form=coded"});
-        CHECK(c.get_string("cache.expert_form") == "coded");
-        CHECK(with_sets({"cache.expert_form=coded"}, true).get_string("cache.expert_form") == "coded");
-        const std::string what = set_error("cache.expert_form=bogus").what();
-        CHECK(what.find("native") != std::string::npos);
-        CHECK(what.find("coded") != std::string::npos);
-        const json e = event_of(c);
-        CHECK(e["config"]["cache.expert_form"] == "coded");
-        CHECK(e["source"]["cache.expert_form"] == "set");
-        const json de = event_of(d);
-        CHECK(de["config"]["cache.expert_form"] == "native");
-        CHECK(de["source"]["cache.expert_form"] == "default");
+    TEST_CASE("cache.expert_form: removed; setting it is an unknown key") {
+        TempDir dir;
+        const auto check_unknown = [](const ConfigError& e) {
+            check_names(e, "cache.expert_form");
+            CHECK(std::string(e.what()).find("unknown key") != std::string::npos);
+        };
+        check_unknown(set_error("cache.expert_form=coded"));
+        check_unknown(error_of(
+            [&] { Config(options()).load_file(dir.write("form.json", R"({"cache": {"expert_form": "coded"}})")); }));
+        const json e = event_of(with_sets({}));
+        CHECK_FALSE(e["config"].contains("cache.expert_form"));
+        CHECK_FALSE(e["source"].contains("cache.expert_form"));
     }
 
     TEST_CASE("bad_config: POLICY's checks, fake.*, model_dir") {

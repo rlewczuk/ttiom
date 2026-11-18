@@ -94,7 +94,7 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIO
 |---|---|---|---|
 | `manifest.json` | the manifest: file list, sizes, checksums, sources, versions | CONVERT, last | — |
 | `device-pack.gguf` | the Device Pack: every Device Variant in Native Form, the dense device weights, the CPU-side embedding, the hyperparameters | CONVERT | yes; the checksum covers the header |
-| `coded-pack.gguf` | the Coded Pack: the Routed Experts in Coded Form; optional, needed only with `cache.expert_form` = `coded` | CONVERT (`coded-pack`, added to an existing directory) | yes when present; the checksum covers the header |
+| `coded-pack.gguf` | the Coded Pack: the Routed Experts in Coded Form; optional; the engine needs it | CONVERT (`coded-pack`, added to an existing directory) | yes when present; the checksum covers the header |
 | `engram.gguf` | the Engram File: Engram rows and hash tables | CONVERT | yes; the checksum covers the header |
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf` | ISTA shard 1: Host Variants of layers 0–10, the tokenizer, the Engram hash tables | CONVERT (byte copy) | yes; whole file |
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00002-of-00004.gguf` | ISTA shard 2: Host Variants of layers 11–20, layer 21's gate and down | CONVERT (byte copy) | yes; whole file |
@@ -423,7 +423,7 @@ The dense values themselves are 15,352,899,008 B, the ≈ 15.35 GB of `ARCH/rese
 `coded-pack.gguf` is one GGUF v3 file holding the 15,360 Routed Experts in Coded Form, and nothing else. Each matrix is the checkpoint's FP4 codes (`.weight`, E2M1) and E8M0 scales (`.scale`), rearranged into 1,088-B pages that `ttiom::ops::mxfp4_matmul` decodes while it computes (`docs/architecture.md` § 5.5).
 
 - Dense weights, the embedding and the hyperparameters come from the Device Pack in both modes. The Device Pack is unchanged, its expert regions included.
-- The file is optional. The engine needs it only with `cache.expert_form` = `coded` (`docs/architecture.md` § 5.4), and a Model Directory without it is complete.
+- The file is optional. The engine needs it (`docs/architecture.md` § 5.4), and a Model Directory without it is complete.
 - It follows the Device Pack's conventions: § Common rules, the fixed data offset D, per-tensor key arrays and the manifest's header checksum.
 - The Epic fixed its content and its separation from the Device Pack (`.cswd/issues/004-IQUANTS/spec.md` § Stage 2). A converter step adds it to an existing Model Directory without rewriting the other files (§ Manifest).
 

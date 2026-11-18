@@ -64,7 +64,6 @@ DeviceParams device_params(const Config& c) {
     p.cache.verify_checksums = c.get_bool("cache.verify_checksums");
     p.cache.write_bytes = static_cast<std::size_t>(c.get_int("cache.write_kib")) << 10;
     p.cache.io_cpus = c.get_cpus("cache.io_cpus");
-    p.cache.form = c.get_string("cache.expert_form") == "coded" ? ExpertForm::coded : ExpertForm::native;
     p.placement = c.placement();
     if (p.placement.profile.shipped.empty()) {
         p.placement.profile.shipped = p.model_dir / "usage-profile.shipped";  // ModelDir::shipped_profile()

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// device_params against 002-ENGINE/ENGINE/DEVICE spec § Key mapping and acceptance.md (host items).
+// device_params against 002-ENGINE/ENGINE/DEVICE spec § Key mapping and acceptance.md (host items), and
+// moe::make_backend on the loader fixtures' Model Directories, with and without a Coded Pack.
 
 #include <doctest/doctest.h>
 #include <pthread.h>
@@ -14,10 +15,19 @@
 #include <thread>
 #include <vector>
 
+#include "loader_test.hpp"
+#include "moe/adapters.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/host/thread_pool.hpp"
+#include "ttiom/loader/error.hpp"
+#include "ttiom/loader/model_dir.hpp"
 
+using ttiom::ExpertCacheConfig;
+using ttiom::LoadError;
+using ttiom::MapMode;
+using ttiom::ModelDir;
+using ttiom::ModelShape;
 using ttiom::engine::Config;
 using ttiom::engine::ConfigOptions;
 using ttiom::engine::CpuTopology;
@@ -25,6 +35,8 @@ using ttiom::engine::device_params;
 using ttiom::engine::DeviceParams;
 using ttiom::engine::make_cold_pool;
 using ttiom::engine::slot_floor_failure;
+using ttiom::test::loader::fixture;
+using ttiom::test::loader::record;
 
 namespace {
 
@@ -49,6 +61,33 @@ Config with_sets(std::initializer_list<const char*> sets) {
 }
 
 constexpr std::size_t kMiB = std::size_t{1} << 20;
+
+// The loader fixtures' Model Directories (loader_fixtures), for make_backend: nothing is bound, so no device opens.
+ModelDir open_fixture(const char* name) {
+    const auto& s = record()["modeldir"]["shape"];
+    const ModelShape shape{
+        .layers = s["layers"].get<int>(),
+        .experts = s["experts"].get<int>(),
+        .hidden = s["hidden"].get<std::uint32_t>(),
+        .intermediate = s["intermediate"].get<std::uint32_t>(),
+        .ista_tensors = s["ista_tensors"].get<std::uint32_t>()};
+    return ModelDir::open(fixture(name), MapMode::none, shape);
+}
+
+// One unpinned worker on the process's first CPU: the Backend only keeps the pool.
+ttiom::host::ThreadPool& fixture_pool() {
+    static ttiom::host::ThreadPool p = [] {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        REQUIRE(sched_getaffinity(0, sizeof set, &set) == 0);
+        int cpu = 0;
+        while (!CPU_ISSET(cpu, &set)) {
+            ++cpu;
+        }
+        return ttiom::host::ThreadPool({.cpus = {cpu}, .unpinned = 1});
+    }();
+    return p;
+}
 
 }  // namespace
 
@@ -81,7 +120,6 @@ TEST_SUITE("device") {
         CHECK_FALSE(p.cache.verify_checksums);
         CHECK(p.cache.write_bytes == 256 * 1024);
         CHECK(p.cache.io_cpus == c.get_cpus("cache.io_cpus"));
-        CHECK(p.cache.form == ttiom::ExpertForm::native);
         CHECK_FALSE(p.cache.warn);
         CHECK(p.placement.policy == "strata");
         CHECK(p.placement.profile.shipped == std::filesystem::path("/nonexistent/m/usage-profile.shipped"));
@@ -128,7 +166,6 @@ TEST_SUITE("device") {
             "cache.verify_checksums=true",
             "cache.write_kib=128",
             "cache.io_cpus=7",
-            "cache.expert_form=coded",
             "placement.policy=static",
             "placement.strata.margin=2.0",
             "placement.profile.shipped=",
@@ -164,7 +201,6 @@ TEST_SUITE("device") {
         CHECK(p.cache.verify_checksums);
         CHECK(p.cache.write_bytes == 131072);
         CHECK(p.cache.io_cpus == std::vector<int>{7});
-        CHECK(p.cache.form == ttiom::ExpertForm::coded);
         CHECK(p.placement.policy == "static");
         CHECK(p.placement.strata.margin == doctest::Approx(2.0));
         CHECK(p.placement.profile.shipped == std::filesystem::path("/m/usage-profile.shipped"));
@@ -263,5 +299,22 @@ TEST_SUITE("device") {
         CHECK(built);
         CHECK(pool_cpu == cpus[1]);
         CHECK(restored);
+    }
+
+    TEST_CASE("make_backend: a Model Directory without a Coded Pack throws LoadError naming the file") {
+        const ModelDir dir = open_fixture("model");
+        try {
+            (void)ttiom::moe::make_backend(dir, fixture_pool(), ExpertCacheConfig{});
+            FAIL("no LoadError");
+        } catch (const LoadError& e) {
+            const std::string what = e.what();
+            CHECK(what.find((fixture("model") / "coded-pack.gguf").string()) != std::string::npos);
+            CHECK(what.find("not in manifest.json") != std::string::npos);
+        }
+    }
+
+    TEST_CASE("make_backend: with a Coded Pack, constructs") {
+        const ModelDir dir = open_fixture("model-coded");
+        CHECK(ttiom::moe::make_backend(dir, fixture_pool(), ExpertCacheConfig{}) != nullptr);
     }
 }

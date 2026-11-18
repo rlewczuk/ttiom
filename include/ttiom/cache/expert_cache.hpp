@@ -48,7 +48,7 @@ struct ExpertCacheConfig {
     bool verify_checksums = false;                     // cache.verify_checksums
     std::size_t write_bytes = std::size_t{256} << 10;  // cache.write_kib × 1024: the most one write call carries
     std::vector<int> io_cpus{1};                       // cache.io_cpus; empty: the I/O threads are not pinned
-    ExpertForm form = ExpertForm::native;              // cache.expert_form; moe::make_backend picks the pack by it
+    ExpertForm form = ExpertForm::native;              // unread: ExpertCache takes the slots' form from its pack
     // Called on the step thread, inside commit() or wait_initial_load(); ENGINE connects its Notices.
     // Codes: promotion_failed (layer, expert, cause), io_cpus_ignored (an I/O thread not pinned as asked).
     std::function<void(std::string_view code, std::string_view message)> warn{};

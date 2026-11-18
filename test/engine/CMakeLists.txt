@@ -8,7 +8,6 @@ target_link_libraries(ttiom_engine_passkey PUBLIC libttiom)
 add_executable(test_engine
         test_breakdown.cpp
         test_codec.cpp
-        test_coded_mode.cpp
         test_config.cpp
         test_device_backend.cpp
         test_engine_process.cpp
@@ -27,8 +26,8 @@ add_executable(test_engine
         support/subprocess.hpp
 )
 
-# The codec tests use TOKENIZER's tiny vocabulary (test/tokenizer/tiny_gguf.hpp includes tokenizer/unicode.h); the
-# coded_mode cases moe/adapters.hpp and the loader fixtures (loader_test.hpp).
+# The codec tests use TOKENIZER's tiny vocabulary (test/tokenizer/tiny_gguf.hpp includes tokenizer/unicode.h);
+# test_device_backend.cpp's make_backend cases moe/adapters.hpp and the loader fixtures (loader_test.hpp).
 target_include_directories(test_engine
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src
@@ -60,14 +59,13 @@ ttiom_add_test(NAME host_engine_seam COMMAND test_engine --test-suite=seam LABEL
 ttiom_add_test(NAME host_engine_requests COMMAND test_engine --test-suite=requests LABEL host)
 ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
+# Its make_backend cases open the loader fixtures' Model Directories.
+set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
-# CODED-MODE: make_backend on the loader fixtures; its own entry, so that the others need no loader_fixtures.
-ttiom_add_test(NAME host_engine_coded_mode COMMAND test_engine --test-suite=coded_mode LABEL host)
-set_tests_properties(host_engine_coded_mode PROPERTIES FIXTURES_REQUIRED loader_fixtures)
-# CODED-MODE: build/ttiom under cache.expert_form=coded on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack.
-# It reads only the real model's headers and opens no device (it fails at step moe); host like host_engine_passkey.
-ttiom_add_test(NAME host_engine_coded_startup COMMAND test_engine --test-suite=coded_startup LABEL host
-               NEEDS TTIOM_MODEL_DIR)
+# build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack: it reads only the real model's headers and
+# fails at step moe, before the device; host like host_engine_passkey. A suite of its own, because host_engine_process
+# runs without the model.
+ttiom_add_test(NAME host_engine_startup COMMAND test_engine --test-suite=startup LABEL host NEEDS TTIOM_MODEL_DIR)
 ttiom_add_test(NAME host_engine_sessions COMMAND test_engine --test-suite=sessions LABEL host)
 # The batch_* model entries' default check (BATCH/TESTS): their four bodies on --fake-backend at sessions=8.
 ttiom_add_test(NAME host_engine_batch COMMAND test_engine --test-suite=batch LABEL host)
@@ -106,14 +104,16 @@ add_dependencies(test_engine_model ttiom)
 
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_startup$'
-# 28.8 s of device time (load 0.4, I/O full avg60 1.4; warm kernel cache), 2.6 MiB written (2.3 MiB of it
-# tt-metal's logs), by the accounting of 002-ENGINE/TEST-WRITES-TTMETAL-LOGS.
+# 28.7 s of device time (2026-11-18, Coded Form; load 10.6 at start, 7.0 at end, I/O full avg60 0.0 at start, 10.4 at
+# end; warm kernel cache; the first run of the day took 91.0 s, I/O full avg60 1.0 to 42.7 from the run's own model
+# reads), 2.8 MiB written (2.4 MiB of it tt-metal's logs), by the accounting of 002-ENGINE/TEST-WRITES-TTMETAL-LOGS.
 ttiom_add_test(NAME engine_startup COMMAND test_engine_model --test-case=startup
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_smoke$'
-# Two build/ttiom runs: 55.8 s of device time (load 0.7, I/O full avg60 6.4, just over quiet; warm
-# kernel cache), 5.1 MiB written (2.1 MiB of it tt-metal's logs), same accounting.
+# Two build/ttiom runs: 56.4 s of device time (2026-11-18, Coded Form; runs of 28.2 and 27.9 s; load 1.0 at start,
+# 2.6 at end, I/O full avg60 27.7 at start and 27.6 at end, from model reads; warm kernel cache), 5.1 MiB written
+# (2.0 MiB of it tt-metal's logs), same accounting.
 ttiom_add_test(NAME engine_smoke COMMAND test_engine_model --test-case=smoke
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # MODEL: one score request of the passage's 1,064 tokens.
@@ -149,10 +149,10 @@ ttiom_add_test(NAME engine_cancel COMMAND test_engine_model --test-case=cancel
 # the slot floor (startup_failed).
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_sessions4$'
-# 203.8 s of device time (2026-11-15; three startups of 35-42 s, cold kernel compiles at the new shapes; ready
-# kv_mib 331.74, cache_slots 608; run 3: 45 slots, 0 in layer 1; load 2.6 at start, 4.6 at end, I/O full avg60
-# 0.09 at start, 19 at end from the run's own model reads), 2.2 MiB written: 0 by the case, 2.2 MiB of tt-metal's
-# logs, besides a cold compile's 142.7 MiB of temporaries and 102.6 MiB of tt-metal's kernel cache.
+# 187.5 s of device time (2026-11-18, Coded Form; runs of 96.4, 57.7 and 33.1 s, startups of 35-36 s, cold kernel
+# compiles at the new shapes; ready kv_mib 331.74, cache_slots 840; run 3: 50 slots, 1 in layer 1; load 2.4 at
+# start, 4.6 at end, I/O full avg60 24 at start, 23 at end from model reads), 2.6 MiB written: 0 by the case,
+# 2.6 MiB of tt-metal's logs, besides a cold compile's 102.1 MiB of temporaries and 70.0 MiB of its kernel cache.
 ttiom_add_test(NAME engine_sessions4 COMMAND test_engine_model --test-case=sessions4
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
@@ -170,9 +170,10 @@ ttiom_add_test(NAME engine_128k COMMAND test_engine_model --test-case=128k
 # host_engine_batch).
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram -- ctest --preset model -R '^batch_concurrent$'
-# 578.5 s of device time (2026-11-15; startup 16 s, ready kv_mib 728.65, cache_slots 589; cold kernel compiles at the
-# new shapes; load 3.1 at start, 14.5 at end, I/O full avg60 0.12 at start, 0.00 at end), 0 MiB written by the case,
-# 3.5 MiB of tt-metal's logs, besides a cold compile's 87.3 MiB of temporaries and 62.7 MiB of its kernel cache.
+# 544.5 s of device time (2026-11-18, Coded Form; startup 21 s, ready kv_mib 728.65, cache_slots 817; warm kernel
+# cache; load 2.8 at start, 15.7 at end, I/O full avg60 14.4 at start, 0.00 at end), 5.4 MiB written by the case,
+# 5.9 MiB of tt-metal's logs, 0 MiB of its kernel cache (a cold run on 2026-11-17 wrote 56.4 MiB to it and 81.2 MiB of
+# kernel-compile temporaries).
 ttiom_add_test(NAME batch_concurrent COMMAND test_engine_model --test-case=batch_concurrent
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
@@ -190,28 +191,11 @@ ttiom_add_test(NAME batch_cancel COMMAND test_engine_model --test-case=batch_can
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^batch_repro$'
-# 1846 s of device time (2026-11-15; engines A 601 s, B0 610 s, B1 635 s, each under 22.5 min; load 0.8 at start,
-# 14.1 at end, I/O full avg60 3.5 at start, 0.0 at end), 10.3 MiB written by the case (the kept lines), 3.5 MiB of
-# tt-metal's logs, 0 MiB of its kernel cache (warm; a cold run wrote 10.3 MiB to it and 23.6 MiB of kernel-compile
-# temporaries). Over 22.5 min as a whole (docs/TESTING_MANUAL.md § Recorded exceptions).
+# 1820 s of device time (2026-11-18, Coded Form; engines A 585 s, B0 604 s, B1 630 s, each under 22.5 min;
+# cache_slots 817 in all three; load 10.4 at start, 13.6 at end, I/O full avg60 0.0 at start and end), 14.8 MiB
+# written by the case, 5.8 MiB of tt-metal's logs, 0 MiB of its kernel cache (warm; a cold run on 2026-11-17 wrote
+# 19.1 MiB to it and 40.6 MiB of kernel-compile temporaries). Over 22.5 min as a whole (docs/TESTING_MANUAL.md § Recorded exceptions).
 ttiom_add_test(NAME batch_repro COMMAND test_engine_model --test-case=batch_repro
-               LABEL model TIMEOUT 5400 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
-# CODED-BATCH: batch_concurrent's and batch_repro's bodies in the Coded Form mode (cache.expert_form=coded; exit 77
-# without the model's coded-pack.gguf).
-# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
-#   scripts/device-run --device --ram -- ctest --preset model -R '^batch_concurrent_coded$'
-# 553.9 s of device time (2026-11-17; load 2.2 at start, 14.8 at end, I/O full avg60 0.36 at start, 0.00 at end),
-# 0 MiB written by the case (0.6 MiB of kept lines), 5.9 MiB of tt-metal's logs, besides a cold compile's 81.2 MiB of
-# temporaries and 56.4 MiB of its kernel cache.
-ttiom_add_test(NAME batch_concurrent_coded COMMAND test_engine_model --test-case=batch_concurrent_coded
-               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
-# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
-#   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^batch_repro_coded$'
-# 1822 s of device time (2026-11-17; engines A 587 s, B0 605 s, B1 630 s, each under 22.5 min; cache_slots 817; load
-# 6.3 at start, 14.7 at end, I/O full avg60 8.6 at start, 0.0 at end), 0 MiB written by the case (1.3 MiB of kept
-# lines), 5.8 MiB of tt-metal's logs, besides 40.6 MiB of kernel-compile temporaries and 19.1 MiB of its kernel
-# cache. Over 22.5 min as a whole (docs/TESTING_MANUAL.md § Recorded exceptions).
-ttiom_add_test(NAME batch_repro_coded COMMAND test_engine_model --test-case=batch_repro_coded
                LABEL model TIMEOUT 5400 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # BATCH/TESTS' reports (ttiom-eval batch-speed and batch-quality, python/src/ttiom/eval/batch.py; default check
 # python/tests/eval/test_batch.py): each engine a nested scripts/device-run job, which inherits TTIOM_LOCKS_HELD.

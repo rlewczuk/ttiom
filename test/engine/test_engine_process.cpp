@@ -2,7 +2,8 @@
 
 // build/ttiom as a process against 002-ENGINE/ENGINE/PROCESS's Spec: the command line, exit codes, signals, EOF,
 // a closed stdout and the step watchdog, each through a subprocess (support/subprocess.hpp); then Watchdog and
-// TimedBackend in-process. Expected codes and orders come from the Spec's tables.
+// TimedBackend in-process. Expected codes and orders come from the Spec's tables. Suite startup: the startup failure
+// without a Coded Pack, on a copy of $TTIOM_MODEL_DIR.
 
 #include <doctest/doctest.h>
 
@@ -307,6 +308,42 @@ private:
 
 const std::vector<std::int32_t> one_token{3};
 
+// $TTIOM_MODEL_DIR's manifest without the Coded Pack, and symlinks to the other files it lists: nothing unlisted
+// (usage-profile.learned, the journal) is linked, so the engine cannot write into the real Model Directory.
+struct NoCodedPackCopy {
+    std::filesystem::path dir;
+    NoCodedPackCopy() {
+        const char* model = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
+        REQUIRE(model != nullptr);
+        const std::filesystem::path source(model);
+        const char* tmp = std::getenv("TMPDIR");  // NOLINT(concurrency-mt-unsafe): read only
+        std::string templ = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/ttiom-nocoded-XXXXXX";
+        REQUIRE(mkdtemp(templ.data()) != nullptr);
+        dir = templ;
+        std::ifstream in(source / "manifest.json");
+        REQUIRE(in.good());
+        nlohmann::json manifest = nlohmann::json::parse(in);
+        nlohmann::json files = nlohmann::json::array();
+        bool had_coded = false;
+        for (const auto& f : manifest.at("files")) {
+            const std::string name = f.at("name");
+            if (name == "coded-pack.gguf") {
+                had_coded = true;
+                continue;
+            }
+            std::filesystem::create_symlink(source / name, dir / name);
+            files.push_back(f);
+        }
+        CHECK(had_coded);  // else the case would not test a Coded Pack removed from the manifest
+        manifest["files"] = files;
+        std::ofstream(dir / "manifest.json") << manifest.dump();
+    }
+    ~NoCodedPackCopy() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);  // the symlinks only, never their targets
+    }
+};
+
 }  // namespace
 
 TEST_SUITE("process") {
@@ -544,5 +581,38 @@ TEST_SUITE("process") {
             std::this_thread::sleep_for(150ms);
         }
         CHECK(fired.count() == 0);
+    }
+}
+
+// build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack (host_engine_startup): it reads only the
+// real model's headers and fails at step moe, before the device opens.
+TEST_SUITE("startup") {
+    TEST_CASE(
+        "build/ttiom: a Model Directory without the Coded Pack is startup_failed at step moe, exit 3, naming the "
+        "file") {
+        const NoCodedPackCopy copy;
+        Subprocess p(
+            {TTIOM_BIN,
+             "--model-dir",
+             copy.dir.string(),
+             "--set",
+             "memory.lock_host_variants=false",
+             "--set",
+             "placement.profile.read_only=true"});
+        p.close_stdin();
+        const Subprocess::Finished f = p.finish(Clock::now() + Subprocess::default_timeout());
+        CHECK_FALSE(f.killed);
+        CHECK(f.exit_code == 3);
+        CHECK(f.out.empty());
+        REQUIRE(f.err.size() == 2);
+        CHECK(json::parse(f.err[0].text)["type"] == "config");
+        const auto fatal = json::parse(f.err[1].text);
+        CHECK(fatal["type"] == "fatal");
+        CHECK(fatal["code"] == "startup_failed");
+        const std::string message = fatal.value("message", "");
+        CAPTURE(message);
+        CHECK(message.rfind("moe: ", 0) == 0);
+        CHECK(message.find((copy.dir / "coded-pack.gguf").string()) != std::string::npos);
+        CHECK(message.find("not in manifest.json") != std::string::npos);
     }
 }

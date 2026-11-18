@@ -18,7 +18,6 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "ttiom/devexp/coded_hot_expert_ffn.hpp"
-#include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/cold_expert_ffn.hpp"
 
 namespace ttiom::moe {
@@ -26,11 +25,10 @@ namespace {
 
 constexpr std::uint32_t kDim = 5120;
 
-template <class Ffn>  // HotExpertFfn or CodedHotExpertFfn
 class RealHot final : public HotSeam {
 public:
     RealHot(ttnn::MeshDevice& device, int max_rows) : ffn_(device, max_rows) {}
-    std::uint64_t scan_bytes(int slots) const override { return Ffn::scan_bytes(slots); }
+    std::uint64_t scan_bytes(int slots) const override { return CodedHotExpertFfn::scan_bytes(slots); }
     void allocate_scan(std::span<const std::uint16_t> slots) override { ffn_.allocate_scan(slots); }
     int write_picks(int layer, int R, std::span<const HotPick> picks) override {
         return ffn_.write_picks(layer, R, picks);
@@ -40,7 +38,7 @@ public:
     }
 
 private:
-    Ffn ffn_;
+    CodedHotExpertFfn ffn_;
 };
 
 class RealCold final : public ColdSeam {
@@ -63,11 +61,10 @@ private:
 
 class RealCache final : public CacheSeam {
 public:
-    // ExpertCache has no move, so it is built in place, on either pack.
-    template <class Pack>  // DevicePack or CodedPack
+    // ExpertCache has no move, so it is built in place.
     RealCache(
         ttnn::MeshDevice& device,
-        const Pack& pack,
+        const CodedPack& pack,
         const placement::Placement& placement,
         const ExpertCacheConfig& config) :
         cache_(device, pack, placement, config) {}
@@ -151,20 +148,27 @@ private:
     std::vector<std::byte> zero_host_;
 };
 
-// What both forms share: the Cold Experts' FFN and MOE's own device work.
-class RealBackend : public Backend {
+// CodedHotExpertFfn over the Coded Pack's pages (docs/architecture.md § 5.4), the Cold Experts' FFN and MOE's own
+// device work. The constructor asks for the Coded Pack, so a Model Directory without one fails here, at startup step
+// moe, before the device opens.
+class RealBackend final : public Backend {
 public:
     RealBackend(const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config) :
-        model_dir_(model_dir), pool_(pool), config_(config) {}
+        model_dir_(model_dir), pool_(pool), config_(config), pack_(model_dir.coded_pack()) {}
     void bind(ttnn::MeshDevice& device) override { device_ = &device; }
+    std::unique_ptr<HotSeam> make_hot(int max_rows) override { return std::make_unique<RealHot>(device(), max_rows); }
     std::unique_ptr<ColdSeam> make_cold(int max_rows) override {
         return std::make_unique<RealCold>(model_dir_.ista(), pool_, max_rows);
+    }
+    placement::Budgets budgets() override { return ExpertCache::budgets(device(), pack_, config_); }
+    std::unique_ptr<CacheSeam> make_cache(const placement::Placement& placement) override {
+        return std::make_unique<RealCache>(device(), pack_, placement, config_);
     }
     std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens) override {
         return std::make_unique<RealDeviceWork>(device(), decode_rows, chunk_tokens);
     }
 
-protected:
+private:
     ttnn::MeshDevice& device() const {
         if (device_ == nullptr) {
             throw std::logic_error("MoeStep: no device bound");
@@ -175,50 +179,15 @@ protected:
     const ModelDir& model_dir_;
     host::ThreadPool& pool_;
     const ExpertCacheConfig& config_;
-
-private:
-    ttnn::MeshDevice* device_ = nullptr;
-};
-
-// Native Form: HotExpertFfn over the Device Pack's Device Variants.
-class NativeBackend final : public RealBackend {
-public:
-    using RealBackend::RealBackend;
-    std::unique_ptr<HotSeam> make_hot(int max_rows) override {
-        return std::make_unique<RealHot<HotExpertFfn>>(device(), max_rows);
-    }
-    placement::Budgets budgets() override { return ExpertCache::budgets(device(), model_dir_.device_pack(), config_); }
-    std::unique_ptr<CacheSeam> make_cache(const placement::Placement& placement) override {
-        return std::make_unique<RealCache>(device(), model_dir_.device_pack(), placement, config_);
-    }
-};
-
-// Coded Form: CodedHotExpertFfn over the Coded Pack's pages (docs/architecture.md § 5.4). The constructor asks for the
-// Coded Pack, so a Model Directory without one fails here, at startup step moe, before the device opens.
-class CodedBackend final : public RealBackend {
-public:
-    CodedBackend(const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config) :
-        RealBackend(model_dir, pool, config), pack_(model_dir.coded_pack()) {}
-    std::unique_ptr<HotSeam> make_hot(int max_rows) override {
-        return std::make_unique<RealHot<CodedHotExpertFfn>>(device(), max_rows);
-    }
-    placement::Budgets budgets() override { return ExpertCache::budgets(device(), pack_, config_); }
-    std::unique_ptr<CacheSeam> make_cache(const placement::Placement& placement) override {
-        return std::make_unique<RealCache>(device(), pack_, placement, config_);
-    }
-
-private:
     const CodedPack& pack_;
+    ttnn::MeshDevice* device_ = nullptr;
 };
 
 }  // namespace
 
 std::unique_ptr<Backend> make_backend(
     const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config) {
-    if (config.form == ExpertForm::coded) {
-        return std::make_unique<CodedBackend>(model_dir, pool, config);
-    }
-    return std::make_unique<NativeBackend>(model_dir, pool, config);
+    return std::make_unique<RealBackend>(model_dir, pool, config);
 }
 
 }  // namespace ttiom::moe

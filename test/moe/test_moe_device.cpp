@@ -8,7 +8,6 @@
 // file order.
 
 #include <doctest/doctest.h>
-#include <sched.h>
 
 #include <algorithm>
 #include <array>
@@ -23,16 +22,11 @@
 #include <stdexcept>
 #include <vector>
 
-#include <tt-metalium/distributed.hpp>
-#include <ttnn/operations/creation/creation.hpp>
-
 #include "alloc_check.hpp"
 #include "dense/testing.hpp"
 #include "device_fixture.hpp"
-#include "moe/adapters.hpp"
 #include "moe_stack.hpp"
 #include "transients.hpp"
-#include "ttiom/host/thread_pool.hpp"
 
 namespace moe = ttiom::test::moe;
 namespace testing = ttiom::dense::testing;
@@ -55,20 +49,6 @@ constexpr int kPromptRows = 100;
 constexpr int kScoreRows = 16;
 constexpr int kDecodeSteps = 3;
 const std::vector<int> kOpened{2, 3};
-
-// The first CPU of the affinity other than 0 and 1 (the step thread's and the Expert Cache's I/O CPU).
-int first_pool_cpu() {
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    REQUIRE(sched_getaffinity(0, sizeof set, &set) == 0);
-    for (int c = 2; c < CPU_SETSIZE; ++c) {
-        if (CPU_ISSET(c, &set)) {
-            return c;
-        }
-    }
-    FAIL("no CPU above 1 in the affinity");
-    return -1;
-}
 
 double seconds_since(Clock::time_point t0) { return std::chrono::duration<double>(Clock::now() - t0).count(); }
 
@@ -418,41 +398,4 @@ TEST_CASE("After a prefill chunk, nothing allocated after a capture lies in its 
         s.ran_step(Kind::chunk);
     }
     ttiom::test::dense::expect_no_buffer_in_transients(device(), *s.allocations, testing::trace_ids(s.stack->stack()));
-}
-
-// CODED-MODE: moe::make_backend, the one place that reads cache.expert_form, builds each form's Hot implementation and
-// Expert Cache as a pair: each FFN refuses the other form's slot tensors, so one pick enqueued at R = 32 on the
-// cache's slots would throw on a swapped pairing. One expert of layer kOpened[0] per form, outside a MoeStack.
-TEST_CASE("make_backend: each form builds its own Hot implementation and slot tensors") {
-    ttiom::host::ThreadPool pool({.cpus = {first_pool_cpu()}});  // kept by the Backend, unused: no make_cold
-    std::vector<std::vector<std::uint64_t>> slot_bytes;
-    for (const ttiom::ExpertForm form : {ttiom::ExpertForm::native, ttiom::ExpertForm::coded}) {
-        CAPTURE(static_cast<int>(form));
-        const ttiom::ExpertCacheConfig config{.budget_mib = 64, .form = form};
-        const auto backend = ttiom::moe::make_backend(moe::model_dir(), pool, config);
-        backend->bind(device());
-        const auto hot = backend->make_hot(32);
-        std::vector<std::vector<int>> experts(kLayers);
-        experts[kOpened[0]] = {5};
-        const placement::Placement p = moe::forced_placement(experts);
-        hot->allocate_scan(p.slots);
-        slot_bytes.push_back(backend->budgets().slot_bytes);
-        CHECK(slot_bytes.back().size() == kLayers);
-        const auto cache = backend->make_cache(p);
-        cache->start_initial_load({});
-        cache->wait_initial_load();
-        const ttiom::SlotTensors& slots = cache->slots(kOpened[0]);
-        CHECK(slots.form == form);
-        REQUIRE(cache->slot(kOpened[0], 5) == 0);
-        const auto shape = ttnn::Shape({1, 1, 32, 5120});
-        const ttnn::Tensor x = ttnn::zeros(
-            shape, ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, std::ref(device()), tt::tt_metal::MemoryConfig{});
-        ttnn::Tensor out = ttnn::zeros(
-            shape, ttnn::DataType::FLOAT32, ttnn::Layout::TILE, std::ref(device()), tt::tt_metal::MemoryConfig{});
-        const std::vector<ttiom::HotPick> picks{{.row = 0, .expert = 5, .slot = 0, .weight = 1.0F}};
-        CHECK_NOTHROW(hot->write_picks(kOpened[0], 32, picks));
-        CHECK_NOTHROW(hot->enqueue(kOpened[0], slots, x, out));
-        tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
-    }
-    CHECK(slot_bytes[0] != slot_bytes[1]);  // the Device Pack's Device Variants against the Coded Pack's pages
 }

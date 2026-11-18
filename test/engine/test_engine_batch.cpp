@@ -7,9 +7,7 @@
 #include <doctest/doctest.h>
 
 #include <chrono>
-#include <cstdlib>
 #include <filesystem>
-#include <iostream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -22,26 +20,13 @@ using namespace ttiom::test::engine::batch;
 
 namespace {
 
-// The Coded Form entries need the coded pack beside the device pack (exit 77 without it, as devexp_coded_* do).
-void coded_pack_or_skip(const std::filesystem::path& model) {
-    if (!std::filesystem::exists(model / "coded-pack.gguf")) {
-        std::cerr << "skipped: no " << (model / "coded-pack.gguf").string() << "; run ttiom-convert coded-pack\n";
-        std::exit(77);  // NOLINT(concurrency-mt-unsafe): before any thread
-    }
-}
-
-// coded: the same rig in the Coded Form mode (cache.expert_form=coded), with its own kept-line directories.
-Rig model_rig(bool coded = false) {
+Rig model_rig() {
     const std::filesystem::path model = model_dir_or_skip();
     std::vector<std::string> args = {
         "--model-dir", model.string(), "--set", "sessions=32", "--set", "context_length=4096"};
-    if (coded) {
-        coded_pack_or_skip(model);
-        args.insert(args.end(), {"--set", "cache.expert_form=coded"});
-    }
     const PromptSet set = read_prompt_set(TTIOM_SOURCE_DIR);
     return {
-        .name = coded ? "batch-coded" : "batch",
+        .name = "batch",
         .args = std::move(args),
         .repro_args = {"--set", "reproducible=true"},
         .prompts = set.prompts,
@@ -71,17 +56,8 @@ TEST_CASE("batch_cancel") { cancel(model_rig()); }
 
 // Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv \
 //   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^batch_repro$'
-TEST_CASE("batch_repro") { repro(model_rig()); }
-
-// Coded Form mode (004-IQUANTS/CODED-BATCH): the same bodies with cache.expert_form=coded.
-// Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv \
-//   scripts/device-run --device --ram -- ctest --preset model -R '^batch_concurrent_coded$'
-TEST_CASE("batch_concurrent_coded") { concurrent(model_rig(true)); }
-
-// Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv \
-//   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^batch_repro_coded$'
-TEST_CASE("batch_repro_coded") {
-    const nlohmann::json slots = repro(model_rig(true));
+TEST_CASE("batch_repro") {
+    const nlohmann::json slots = repro(model_rig());
     REQUIRE(slots.is_number_integer());
     CHECK(slots.get<int>() > 0);
 }

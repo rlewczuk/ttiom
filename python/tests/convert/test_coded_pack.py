@@ -1,35 +1,31 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ttiom-convert coded-pack on the mini Model Directory: the step through coded_pack.coded_pack and cli.main, and the
-Coded Pack in verify's checks. A base directory (build_mini_dir) and the step's result on it are written once per
-machine (cached_dir); every scenario works in a directory of symlinks to their read-only files, copying only what it
-writes. Expected values come from docs/formats.md § Coded Pack and § Manifest, the checkpoint read directly and the
-tests' own decoder (coded_decode.py), never from coded.py."""
+"""The Coded Pack that ttiom-convert build writes into the mini Model Directory, and the Coded Pack in verify's checks.
+The base directory (build_mini_dir) is written once per machine (cached_dir); every scenario works in a directory of
+symlinks to its read-only files, copying only what it writes. Expected values come from docs/formats.md § Coded Pack,
+the checkpoint read directly and the tests' own decoder (coded_decode.py), never from coded.py. The build's journal,
+resume, restart and manifest are test_build.py's."""
 
 import json
 import os
-import re
 import shutil
-import signal
 from pathlib import Path
 
 import gguf
 import numpy as np
 import pytest
 
-from ttiom.convert import build, cli, coded_pack, journal, plan, quant, testing, verify
-from ttiom.convert.build import BuildError
+from ttiom.convert import build, journal, plan, quant, testing, verify
 from ttiom.convert.gguf import cs, cs_file
 from ttiom.convert.sources import Checkpoint
 
 from . import coded_decode, forked
-from .forked import fork_cli, unlink_semaphores
 
 # test_build.py's shape: two experts, hidden and intermediate 256, so each matrix is 32 pages of 34,816 B, padded to
 # 36,864 B in the file (pad4096 exercised). The Coded Pack is D + 24 × 36,864 B ≈ 16.8 MiB, its header D most of it.
 SHAPE = testing.MiniShape(experts=2, hidden=256, hc_mult=1)
 D = 16_777_216
 PAGE = 1088
-CODED, JOURNAL, MANIFEST = "coded-pack.gguf", ".ttiom-coded-pack.journal", "manifest.json"
+CODED, MANIFEST = "coded-pack.gguf", "manifest.json"
 MATRICES = ("w1", "w3", "w2")
 N_TENSORS = 3 * SHAPE.layers * SHAPE.experts
 
@@ -38,21 +34,7 @@ def _pad4096(n: int) -> int:
     return -(-n // 4096) * 4096
 
 
-forkserver_workers = forked.forkserver_workers("ttiom.convert.coded_pack")
-
-
-def _snapshot(model: Path) -> dict:
-    """name -> (cs hex, size, mtime_ns) of every file, through symlinks."""
-    out = {}
-    for p in sorted(model.iterdir()):
-        st = p.stat()
-        out[p.name] = (cs_file(p).hex(), st.st_size, st.st_mtime_ns)
-    return out
-
-
-def _write_base(out: Path) -> None:
-    d = testing.build_mini_dir(out, SHAPE)
-    (out / "snapshot.json").write_text(json.dumps(_snapshot(d.model)))
+forkserver_workers = forked.forkserver_workers("ttiom.convert.build")
 
 
 def _link_dir(dst: Path, src: Path, copy=(MANIFEST,), skip=()) -> Path:
@@ -70,33 +52,18 @@ def _link_dir(dst: Path, src: Path, copy=(MANIFEST,), skip=()) -> Path:
     return dst
 
 
-def _step(checkpoint: Path, model: Path, jobs: int = 2, restart: bool = False) -> build.Summary:
-    return coded_pack.coded_pack(checkpoint, model, jobs, restart)
-
-
 @pytest.fixture(scope="module")
-def key() -> str:
-    """What the cached directories depend on beyond the Python sources: the shape and the converter, which names the
+def base(cached_dir) -> Path:
+    """build_mini_dir at SHAPE: base/checkpoint, base/ista, base/profile and base/model. The converter names the
     commit and so enters the manifest and the plan hash."""
-    return f"{SHAPE!r} {plan.converter()}"
+    return cached_dir(
+        "coded-base", lambda out: testing.build_mini_dir(out, SHAPE), extra=f"{SHAPE!r} {plan.converter()}"
+    )
 
 
 @pytest.fixture(scope="module")
-def base(cached_dir, key) -> Path:
-    """build_mini_dir at SHAPE: base/checkpoint, base/model, and base/snapshot.json of base/model before any step."""
-    return cached_dir("coded-base", _write_base, extra=key)
-
-
-@pytest.fixture(scope="module")
-def result(cached_dir, base, key) -> Path:
-    """The step's result on base: result/model, symlinks to base/model's files but for the manifest, the Coded Pack and
-    its journal."""
-
-    def write(out: Path) -> None:
-        model = _link_dir(out / "model", base / "model")
-        _step(base / "checkpoint", model)
-
-    return cached_dir("coded-result", write, extra=key) / "model"
+def result(base) -> Path:
+    return base / "model"
 
 
 @pytest.fixture(scope="module")
@@ -122,45 +89,7 @@ def _nk(name: str) -> tuple[int, int]:
     return (SHAPE.hidden, SHAPE.intermediate) if ".w2." in name else (SHAPE.intermediate, SHAPE.hidden)
 
 
-# --- the result: files, manifest, layout, values
-
-
-def test_the_step_adds_only_the_coded_pack_and_its_journal(base, result):
-    before = json.loads((base / "snapshot.json").read_text())
-    assert sorted(os.listdir(result)) == sorted([*before, CODED, JOURNAL])
-    now = _snapshot(result)
-    assert {name: now[name] for name in before if name != MANIFEST} == {
-        name: tuple(v) for name, v in before.items() if name != MANIFEST
-    }
-    assert all(os.path.islink(result / name) for name in before if name != MANIFEST)  # read-only files: never written
-
-
-def test_the_manifest_is_the_old_one_plus_the_coded_pack_entry(base, result, checkpoint):
-    old = json.loads((base / "model" / MANIFEST).read_text())
-    new = json.loads((result / MANIFEST).read_text())
-    assert new["version"] == [1, 1] and old["version"] == [1, 0]
-    assert {k: v for k, v in new.items() if k not in ("version", "files")} == {
-        k: v for k, v in old.items() if k not in ("version", "files")
-    }
-    assert new["files"][:-1] == old["files"]
-    entry = new["files"][-1]
-    # § Manifest, The Coded Pack's entry: sources = the checkpoint shards holding the expert matrices
-    index = json.loads((base / "checkpoint" / "model.safetensors.index.json").read_text())["weight_map"]
-    shards = sorted(
-        {f for name, f in index.items() if re.fullmatch(r"layers\.\d+\.ffn\.experts\.\d+\.w[123]\.weight", name)}
-    )
-    assert entry == {
-        "name": CODED,
-        "role": "coded-pack",
-        "format": "ttiom-coded",
-        "version": [1, 0],
-        "size": (result / CODED).stat().st_size,
-        "checksum": cs_file(result / CODED, 0, D).hex(),
-        "covers": "header",
-        "header_bytes": D,
-        "sources": [{"name": s, "size": (base / "checkpoint" / s).stat().st_size, "checksum": None} for s in shards],
-    }
-    assert list(entry) == ["name", "role", "format", "version", "size", "checksum", "covers", "header_bytes", "sources"]
+# --- the Coded Pack: layout, keys, values
 
 
 def test_the_layout_and_keys_follow_formats_md(result, base, checkpoint):
@@ -246,50 +175,34 @@ def test_every_tensor_decodes_to_the_checkpoint_bitwise_and_inverts_to_its_bytes
 # --- verify
 
 
-def test_quick_and_full_check_pass_with_and_without_the_coded_pack(base, result):
+def test_quick_and_full_check_pass_and_cover_every_coded_pack_tensor(result, base):
     shape = _shape()
     verify.quick_check(result, shape=shape)
-    with_coded = verify.full_check(result, shape=shape, threads=4)
-    without = verify.full_check(base / "model", shape=shape, threads=4)
-    verify.quick_check(base / "model", shape=shape)
-    assert (with_coded.files, with_coded.tensors) == (without.files + 1, without.tensors + N_TENSORS)
-    only = verify.full_check(result, shape=shape, threads=4, files={CODED})
-    assert only.tensors == N_TENSORS
+    report = verify.full_check(result, shape=shape, threads=4)
+    pack = gguf.GGUFReader(result / "device-pack.gguf")
+    engram = gguf.GGUFReader(result / "engram.gguf")
+    assert (report.files, report.tensors) == (8, len(pack.tensors) + len(engram.tensors) + N_TENSORS)
 
 
 @pytest.fixture(scope="module")
 def pristine(result) -> dict:
-    return {name: (result / name).read_bytes() for name in (CODED, JOURNAL, MANIFEST)}
+    return {name: (result / name).read_bytes() for name in (CODED, MANIFEST)}
 
 
 # ~17 MiB: one writable copy of the Coded Pack for the module, D most of it; each test's changes are undone in place.
-# The three step tests that write a Coded Pack afresh (restart, scale byte 253, killed run) write it here, over it.
 @pytest.fixture(scope="module")
 def writable_dir(result, tmp_path_factory) -> Path:
-    return _link_dir(tmp_path_factory.mktemp("coded-writable") / "model", result, copy=(CODED, JOURNAL, MANIFEST))
+    return _link_dir(tmp_path_factory.mktemp("coded-writable") / "model", result, copy=(CODED, MANIFEST))
 
 
 @pytest.fixture
 def writable(writable_dir, pristine, result):
-    """result's directory with its own writable Coded Pack, journal and manifest, restored after the test."""
+    """result's directory with its own writable Coded Pack and manifest, restored after the test."""
     yield writable_dir
     for name, want in pristine.items():
         path = writable_dir / name
-        if not path.exists():
-            path.write_bytes(want)
-        else:
-            testing.restore_blocks(path, want)
+        testing.restore_blocks(path, want)
         assert cs_file(path) == cs(want), f"{name} not restored"
-    for extra in set(os.listdir(writable_dir)) - set(os.listdir(result)):
-        (writable_dir / extra).unlink()
-
-
-def _as_base(writable: Path, base: Path) -> Path:
-    """writable in base/model's state: base's manifest, no Coded Pack and no journal (the teardown restores them)."""
-    shutil.copyfile(base / "model" / MANIFEST, writable / MANIFEST)
-    (writable / CODED).unlink()
-    (writable / JOURNAL).unlink()
-    return writable
 
 
 def _flip(path: Path, offset: int) -> None:
@@ -348,144 +261,36 @@ def test_a_coded_pack_of_another_model_fails_the_same_model_check(writable):
     assert e.value.file == CODED
 
 
-# --- the step's states
-
-
-def test_after_a_later_build_the_rerun_only_re_adds_the_entry(base, result, writable):
-    # A later build writes its manifest without the entry; the journal is intact.
-    shutil.copyfile(base / "model" / MANIFEST, writable / MANIFEST)
-    summary = _step(base / "checkpoint", writable)
-    assert (summary.converted, summary.skipped, summary.rehashed, summary.mismatches) == (0, N_TENSORS, 2, 0)
-    assert (writable / MANIFEST).read_bytes() == (result / MANIFEST).read_bytes()
-    assert cs_file(writable / CODED) == cs_file(result / CODED)
-
-
-def test_a_listed_coded_pack_that_fails_the_quick_check_asks_for_restart(base, writable):
-    _flip(writable / CODED, D - 10)
-    before = _snapshot(writable)
-    with pytest.raises(BuildError, match="--restart"):
-        _step(base / "checkpoint", writable)
-    assert _snapshot(writable) == before
-
-
-def test_a_finished_directory_is_up_to_date_and_untouched(base, result, tmp_path, capsys):
-    model = _link_dir(tmp_path / "model", result, copy=())
-    before = _snapshot(model)
-    argv = ["coded-pack", "--checkpoint-dir", str(base / "checkpoint"), "--model-dir", str(model), "--jobs", "2"]
-    assert cli.main(argv) == 0
-    assert capsys.readouterr().out.startswith("up to date\n")
-    assert _snapshot(model) == before
-
-
-def test_a_coded_pack_without_its_journal_refuses(base, result, tmp_path):
-    model = _link_dir(tmp_path / "model", result, copy=(), skip=(JOURNAL,))
-    before = _snapshot(model)
-    with pytest.raises(BuildError, match=f"no journal {JOURNAL}.*--restart"):
-        _step(base / "checkpoint", model)
-    assert _snapshot(model) == before
-
-
-@pytest.mark.parametrize("missing", ["manifest", "dir"])
-def test_a_directory_without_manifest_is_refused_naming_it(base, tmp_path, missing):
-    model = tmp_path / "model"
-    if missing == "manifest":
-        _link_dir(model, base / "model", copy=(), skip=(MANIFEST,))
-    before = sorted(os.listdir(model)) if model.exists() else None
-    with pytest.raises(BuildError, match=f"{model / MANIFEST}: missing"):
-        _step(base / "checkpoint", model)
-    assert (sorted(os.listdir(model)) if model.exists() else None) == before
-
-
-def _own_checkpoint(base: Path, tmp_path: Path, tensor: str) -> tuple[Path, Path]:
-    """A checkpoint of symlinks to base's, with the shard holding `tensor` a copy of its own: (dir, that shard)."""
-    own = tmp_path / "checkpoint"
-    shutil.copytree(base / "checkpoint", own, copy_function=os.symlink)
-    shard = own / Checkpoint(base / "checkpoint").tensors[tensor].file
+def test_a_scale_byte_of_253_fails_the_build_naming_the_tensor_and_range(base, tmp_path, checkpoint):
+    # A resume that redoes one Coded Pack tensor from a checkpoint with one scale byte 253: the copied shard keeps its
+    # size and mtime, so the plan hash holds. The worker checks the scales before any write, so the model directory's
+    # files stay symlinks to the read-only cache; only the journal is copied.
+    tensor = "layers.1.ffn.experts.1.w3.scale"
+    weight = tensor.removesuffix("scale") + "weight"
+    own = tmp_path / "sources"
+    (own / "checkpoint").mkdir(parents=True)
+    for p in sorted((base / "checkpoint").iterdir()):
+        os.symlink(p.resolve(), own / "checkpoint" / p.name)
+    for d in ("ista", "profile"):
+        os.symlink((base / d).resolve(), own / d)
+    shard = own / "checkpoint" / checkpoint.tensors[tensor].file
     shard.unlink()
     shutil.copyfile(base / "checkpoint" / shard.name, shard)
-    return own, shard
-
-
-# In writable: the --restart writes the mini Coded Pack (~17 MiB) afresh over the module's one shared copy.
-def test_a_changed_source_mtime_refuses_until_restart_which_rewrites_only_the_coded_pack(
-    base, result, tmp_path, writable, monkeypatch
-):
-    own, shard = _own_checkpoint(base, tmp_path, "layers.0.ffn.experts.0.w1.weight")
-    st = shard.stat()
-    os.utime(shard, ns=(st.st_atime_ns, (base / "checkpoint" / shard.name).stat().st_mtime_ns + 10**9))
-    model = writable
-    before = _snapshot(model)
-    with pytest.raises(BuildError, match="rerun with --restart"):
-        _step(own, model)
-    assert _snapshot(model) == before
-
-    # --restart first drops the entry, so a restart killed before its end leaves a manifest naming no missing file
-    def stop(*args):
-        raise RuntimeError("stopped")
-
-    monkeypatch.setattr(coded_pack.coded, "write_header", stop)
-    with pytest.raises(RuntimeError, match="stopped"):
-        _step(own, model, restart=True)
-    assert json.loads((model / MANIFEST).read_text()) == json.loads((base / "model" / MANIFEST).read_text())
-    assert CODED not in os.listdir(model)
-    monkeypatch.undo()
-
-    summary = _step(own, model, restart=True)
-    assert summary.converted == N_TENSORS
-    assert cs_file(model / CODED) == cs_file(result / CODED)
-    assert (model / MANIFEST).read_bytes() == (result / MANIFEST).read_bytes()
-    others = {name for name in before if name not in (CODED, JOURNAL, MANIFEST)}
-    assert {name: v for name, v in _snapshot(model).items() if name in others} == {
-        name: before[name] for name in others
-    }
-
-
-# In writable: the header (D, ~16 MiB) is written before the worker finds the scale byte, over the shared copy.
-def test_a_scale_byte_of_253_fails_the_step_naming_the_tensor_and_range(base, tmp_path, checkpoint, writable):
-    tensor = "layers.1.ffn.experts.1.w3.scale"
-    own, shard = _own_checkpoint(base, tmp_path, tensor)
     info = checkpoint.tensors[tensor]
     with open(shard, "r+b") as f:
         f.seek(info.offset + 7)
         f.write(bytes([253]))
-    model = _as_base(writable, base)
+    st = (base / "checkpoint" / shard.name).stat()
+    os.utime(shard, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    model = _link_dir(tmp_path / "model", base / "model", copy=(journal.NAME,), skip=(MANIFEST,))
+    lines = (model / journal.NAME).read_text().splitlines(keepends=True)
+    (line,) = [x for x in lines if x.startswith(f"tensor {CODED} ") and f" {weight} " in x]
+    lines.remove(line)
+    (model / journal.NAME).write_text("".join(lines))
     lo = int(checkpoint.read(tensor).min())
     with pytest.raises(ValueError, match=rf"layers\.1\.ffn\.experts\.1\.w3\.weight: scale bytes {lo}\.\.253"):
-        _step(own, model)
-    assert not (model / build.MANIFEST_TMP).exists()
-    assert (model / MANIFEST).read_bytes() == (base / "model" / MANIFEST).read_bytes()
-
-
-# In writable: one Coded Pack (~17 MiB), written by the killed run and its rerun over the shared copy.
-def test_a_killed_run_resumes_to_the_same_coded_pack(base, result, writable):
-    model = _as_base(writable, base)
-    kill_after = 5
-    argv = ["coded-pack", "--checkpoint-dir", str(base / "checkpoint"), "--model-dir", str(model), "--jobs", "2"]
-
-    def before() -> None:
-        append, count = journal.Writer.append, []
-
-        def killing(self, line):
-            append(self, line)
-            if isinstance(line, journal.Tensor):
-                count.append(line)
-                if len(count) == kill_after:
-                    os.killpg(0, signal.SIGKILL)
-
-        journal.Writer.append = killing
-
-    pid = fork_cli(argv, before=before)
-    try:
-        status = os.waitpid(pid, 0)[1]
-    finally:
-        unlink_semaphores(pid)
-    assert os.waitstatus_to_exitcode(status) == -signal.SIGKILL
-    lines = journal.read(model / JOURNAL).lines
-    assert sum(isinstance(line, journal.Tensor) for line in lines) == kill_after
-    assert (model / MANIFEST).read_bytes() == (base / "model" / MANIFEST).read_bytes()
-
-    summary = _step(base / "checkpoint", model)
-    assert (summary.skipped, summary.rehashed, summary.mismatches) == (kill_after, 2, 0)
-    assert summary.converted == N_TENSORS - kill_after
-    assert cs_file(model / CODED) == cs_file(result / CODED)
-    assert (model / MANIFEST).read_bytes() == (result / MANIFEST).read_bytes()
+        build.build(
+            own / "checkpoint", own / "ista", model, 2, False, profile=own / "profile" / "usage-profile.shipped"
+        )
+    assert not (model / MANIFEST).exists() and not (model / build.MANIFEST_TMP).exists()

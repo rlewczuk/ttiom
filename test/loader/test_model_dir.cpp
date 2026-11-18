@@ -57,7 +57,6 @@ constexpr std::uint64_t pack_d = std::uint64_t{16} * 1024 * 1024;
 constexpr std::uint64_t engram_d = std::uint64_t{64} * 1024;
 
 const json& modeldir_record() { return record()["modeldir"]; }
-const json& coded_dir_record() { return record()["modeldir_coded"]; }
 
 std::string shard_name(std::uint32_t file) { return ttiom::IstaGguf::shard_name(file).string(); }
 
@@ -89,16 +88,15 @@ struct ModelCopy {
     std::filesystem::path dir;
     std::vector<std::string> linked;
     inline static int alive = 0;
-    // from: the fixture's subdirectory, model or model-coded (with the Coded Pack).
-    explicit ModelCopy(const std::string& from = "model") : dir(next_copy_dir()) {
+    ModelCopy() : dir(next_copy_dir()) {
         REQUIRE(alive == 0);  // they share the linked files
         ++alive;
         std::filesystem::remove_all(dir);
         std::filesystem::create_directories(dir);
-        for (const auto& file : std::filesystem::directory_iterator(fixture(from))) {
+        for (const auto& file : std::filesystem::directory_iterator(fixture("model"))) {
             const auto name = file.path().filename().string();
             if (name == coded_name) {
-                // model-coded/'s Coded Pack: a link to the read-only fixture, which a test replaces
+                // The Coded Pack: a link to the read-only fixture, which a test replaces
                 // (sparse_coded_pack) rather than writes; a symlink, as the fixture is on another file system.
                 std::filesystem::create_symlink(file.path(), dir / name);
             } else if (file.file_size() > linked_size) {
@@ -225,9 +223,9 @@ void require_throws_naming(const std::function<void()>& fn, std::initializer_lis
     FAIL("no LoadError; expected one naming " << *parts.begin());
 }
 
-std::vector<std::string> listed_names(const json& described = modeldir_record()) {
+std::vector<std::string> listed_names() {
     std::vector<std::string> names;
-    for (const json& f : described["files"]) {
+    for (const json& f : modeldir_record()["files"]) {
         names.push_back(f["name"].get<std::string>());
     }
     return names;
@@ -320,7 +318,7 @@ std::vector<std::byte> as_bytes_vector(std::span<const T> values) {
 }
 
 void sparse_coded_pack(const ModelCopy& copy, const bool with_payloads) {
-    const auto original = fixture("model-coded") / coded_name;
+    const auto original = fixture("model") / coded_name;
     const auto path = copy / coded_name;
     std::string header(pack_d, '\0');
     {
@@ -365,7 +363,7 @@ TEST_SUITE("host") {
             CAPTURE(static_cast<int>(mode));
             const ModelDir model = ModelDir::open(fixture("model"), mode, shape);
             CHECK(model.manifest()["format"] == "ttiom-manifest");
-            CHECK(model.manifest()["files"].size() == 7);
+            CHECK(model.manifest()["files"].size() == 8);
             CHECK(model.shipped_profile() == fixture("model") / profile_name);
             CHECK(model.learned_profile() == fixture("model") / "usage-profile.learned");
 
@@ -781,27 +779,21 @@ TEST_SUITE("host") {
         }
     }
 
-    TEST_CASE("modeldir: coded listed: the directory opens and gives the Coded Pack") {
-        const ModelDir model = ModelDir::open(fixture("model-coded"), MapMode::none, shape_from_record());
+    TEST_CASE("modeldir: the directory gives the Coded Pack") {
+        const ModelDir model = ModelDir::open(fixture("model"), MapMode::none, shape_from_record());
         CHECK(model.manifest()["version"] == json::array({1, 1}));
         CHECK(model.manifest()["files"].size() == 8);
         const ttiom::CodedPack& coded = model.coded_pack();
-        CHECK(coded.metadata().path() == fixture("model-coded") / coded_name);
+        CHECK(coded.metadata().path() == fixture("model") / coded_name);
         CHECK(coded.layers() == shape_from_record().layers);
         CHECK(coded.experts() == shape_from_record().experts);
         REQUIRE(coded.tensors().size() == record()["coded"]["tensors"].size());
         CHECK(coded.tensors()[0].checksum.hex() == record()["coded"]["tensors"][0]["checksum"].get<std::string>());
     }
 
-    TEST_CASE("modeldir: coded unlisted: the directory opens as today and coded_pack() throws naming its path") {
-        const ModelDir model = ModelDir::open(fixture("model"), MapMode::none, shape_from_record());
-        const auto path = (fixture("model") / coded_name).string();
-        require_throws_naming([&] { (void)model.coded_pack(); }, {path, "not in manifest.json"});
-    }
-
     TEST_CASE("modeldir: coded header byte flipped, deleted or of another size throws naming it") {
         {
-            const ModelCopy copy("model-coded");
+            const ModelCopy copy;
             sparse_coded_pack(copy, false);
             REQUIRE_NOTHROW(copy.open());  // the manifest pins the sparse header
             const std::string pinned = entry_checksum(copy, coded_name);
@@ -809,12 +801,12 @@ TEST_SUITE("host") {
             require_throws_naming([&] { copy.open(); }, {coded_name, pinned});
         }
         {
-            const ModelCopy copy("model-coded");
+            const ModelCopy copy;
             std::filesystem::remove(copy / coded_name);
             require_throws_naming([&] { copy.open(); }, {coded_name, "missing"});
         }
         {
-            const ModelCopy copy("model-coded");
+            const ModelCopy copy;
             const auto size = std::filesystem::file_size(copy / coded_name);
             std::filesystem::remove(copy / coded_name);
             std::ofstream(copy / coded_name).close();
@@ -824,7 +816,7 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("modeldir: coded sources must be among the Device Pack's") {
-        const ModelCopy copy("model-coded");
+        const ModelCopy copy;
         const json source = {{"name", "model-00001-of-00002.safetensors"}, {"size", 123}, {"checksum", nullptr}};
         edit_manifest(copy, [&](json& m) { entry(m, coded_name)["sources"].push_back(source); });
         require_throws_naming(
@@ -833,18 +825,13 @@ TEST_SUITE("host") {
         CHECK_NOTHROW(copy.open());
     }
 
-    TEST_CASE("modeldir: coded verify_full passes, reporting every listed file") {
-        const ModelDir model = ModelDir::open(fixture("model-coded"), MapMode::none, shape_from_record());
-        check_progress(verify(model, 8), listed_names(coded_dir_record()));
-    }
-
     TEST_CASE("modeldir: coded verify_full throws at a flipped payload byte naming the file and the tensor") {
         const json& t = record()["coded"]["tensors"][7];
         const auto tensor = t["name"].get<std::string>();
-        const ModelCopy copy("model-coded");
+        const ModelCopy copy;
         sparse_coded_pack(copy, true);
         const ModelDir model = copy.open();
-        check_progress(verify(model, 4), listed_names(coded_dir_record()));  // every payload as the fixture's
+        check_progress(verify(model, 4), listed_names());  // every payload as the fixture's
         flip(copy / coded_name, t["offset"].get<std::uint64_t>() + 1000);
         require_throws_naming([&] { model.verify_full(4); }, {coded_name, tensor});
     }
@@ -852,10 +839,10 @@ TEST_SUITE("host") {
     // Last host case of the last test_loader file: no case wrote under the fixture.
     TEST_CASE("modeldir: the shared fixture is unchanged") {
         ttiom::io::AlignedBuffer buf;
-        for (const json& f : coded_dir_record()["files"]) {
+        for (const json& f : modeldir_record()["files"]) {
             const auto name = f["name"].get<std::string>();
             CAPTURE(name);
-            const ttiom::io::DirectReader reader(fixture("model-coded") / name);
+            const ttiom::io::DirectReader reader(fixture("model") / name);
             REQUIRE(reader.size() == f["size"].get<std::uint64_t>());
             const std::uint64_t covered =
                 f["covers"] == "header" ? f["header_bytes"].get<std::uint64_t>() : reader.size();

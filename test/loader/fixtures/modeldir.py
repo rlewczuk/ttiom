@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Completes OUT/model/ as a Model Directory (docs/formats.md § Model Directory) for ModelDir.
 
-Runs after the ENGRAM, PACK and ISTA parts, which wrote engram.gguf, device-pack.gguf and the 4 shards there.
+Runs after the ENGRAM, PACK, ISTA and CODED parts, which wrote engram.gguf, device-pack.gguf, the 4 shards and
+coded-pack.gguf there.
 Adds usage-profile.shipped (§ Usage Profile), the ignored files usage-profile.learned, usage-profile.learned.tmp
 and .ttiom-convert.journal (seeded random bytes no reader parses), and last manifest.json (§ Manifest). Leaves
 the files read only.
@@ -18,7 +19,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from . import common, engram, ista, pack
+from . import coded, common, engram, ista, pack
 
 PROFILE = "usage-profile.shipped"
 PROFILE_HEADER_BYTES = 128
@@ -78,6 +79,7 @@ def write(args: argparse.Namespace, record: dict) -> None:
         ("engram.gguf", "engram", engram.ARCH, [1, 0], engram.D),
         *((ista.shard_name(i), "ista-shard", "gguf", [3, 0], None) for i in range(ista.SHARDS)),
         (PROFILE, "usage-profile", "ttiom-usage-profile", [1, 0], None),
+        (coded.NAME, "coded-pack", coded.ARCH, [1, 0], coded.D),
     ]
     entries = []
     files = []
@@ -99,7 +101,7 @@ def write(args: argparse.Namespace, record: dict) -> None:
 
     manifest = {
         "format": "ttiom-manifest",
-        "version": [1, 0],
+        "version": [1, 1],
         "model": model,
         "created": CREATED,
         "converter": converter,

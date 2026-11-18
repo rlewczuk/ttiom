@@ -63,20 +63,15 @@ const std::vector<Fixed>& fixed_files() {
             f.push_back({IstaGguf::shard_name(i).string(), "ista-shard", "gguf", 3, 0});
         }
         f.push_back({std::string(profile_name), "usage-profile", "ttiom-usage-profile", 1, 0});
+        f.push_back({"coded-pack.gguf", "coded-pack", "ttiom-coded", 1, pack_d});
         return f;
     }();
     return fixed;
 }
 
 // Indices of fixed_files().
-constexpr std::size_t fixed_pack = 0, fixed_engram = 1, fixed_profile = 2 + IstaGguf::shard_count;
-
-// The optional Coded Pack (docs/formats.md § Manifest, The Coded Pack's entry): checked like a
-// fixed file when listed.
-const Fixed& coded_file() {
-    static const Fixed coded{"coded-pack.gguf", "coded-pack", "ttiom-coded", 1, pack_d};
-    return coded;
-}
+constexpr std::size_t fixed_pack = 0, fixed_engram = 1, fixed_profile = 2 + IstaGguf::shard_count,
+                      fixed_coded = 3 + IstaGguf::shard_count;
 
 std::string in_quotes(std::string_view s) { return "\"" + std::string(s) + "\""; }
 
@@ -237,9 +232,8 @@ void check_fixed_entry(const ManifestReader& r, const Entry& e, const Fixed& f, 
 }
 
 // Quick check step 2: the entries, in manifest order; fixed[i] is the index of
-// fixed_files()[i] among them, coded the Coded Pack's or nullopt.
-std::vector<Entry> read_entries(
-    const ManifestReader& r, const json& manifest, std::vector<std::size_t>& fixed, std::optional<std::size_t>& coded) {
+// fixed_files()[i] among them.
+std::vector<Entry> read_entries(const ManifestReader& r, const json& manifest, std::vector<std::size_t>& fixed) {
     const json& files = r.field(manifest, "files", "");
     if (!files.is_array()) {
         r.fail("", std::string("key files: expected an array, found ") + files.type_name());
@@ -258,9 +252,6 @@ std::vector<Entry> read_entries(
         if (it != known.end()) {
             check_fixed_entry(r, e, *it, where);
             fixed[static_cast<std::size_t>(it - known.begin())] = i;
-        } else if (e.name == coded_file().name) {
-            check_fixed_entry(r, e, coded_file(), where);
-            coded = i;
         }
         entries.push_back(std::move(e));
     }
@@ -486,13 +477,12 @@ struct ModelDir::State {
     json manifest;
     std::filesystem::path dir;
     std::vector<Entry> entries;
-    std::vector<std::size_t> fixed;    // index into entries of each fixed_files() entry
-    std::optional<std::size_t> coded;  // index into entries of the Coded Pack's, if listed
+    std::vector<std::size_t> fixed;  // index into entries of each fixed_files() entry
     // Set by open(), so never null in a ModelDir.
     std::unique_ptr<DevicePack> pack;
     std::unique_ptr<IstaGguf> ista;
     std::unique_ptr<EngramFile> engram;
-    std::unique_ptr<CodedPack> coded_pack;  // when listed
+    std::unique_ptr<CodedPack> coded_pack;
     const PackTensor* embedding = nullptr;
 
     const Entry& fixed_entry(std::size_t k) const { return entries[fixed[k]]; }
@@ -511,7 +501,7 @@ ModelDir ModelDir::open(const std::filesystem::path& dir, MapMode host_variants,
     const ManifestReader r(manifest_path);
     s->manifest = read_manifest(manifest_path);
     check_manifest_header(r, s->manifest);
-    s->entries = read_entries(r, s->manifest, s->fixed, s->coded);
+    s->entries = read_entries(r, s->manifest, s->fixed);
 
     check_files(dir, s->entries);
 
@@ -519,13 +509,11 @@ ModelDir ModelDir::open(const std::filesystem::path& dir, MapMode host_variants,
     check_header_checksum(dir / pack.name, pack);
     s->pack = std::make_unique<DevicePack>(DevicePack::open(dir / pack.name));
     check_version_major(s->pack->metadata(), "ttiom-pack", pack);
-    if (s->coded) {
-        const Entry& coded = s->entries[*s->coded];
-        check_header_checksum(dir / coded.name, coded);
-        s->coded_pack = std::make_unique<CodedPack>(CodedPack::open(dir / coded.name, *s->pack));
-        check_version_major(s->coded_pack->metadata(), "ttiom-coded", coded);
-        check_coded_sources(r, s->manifest, *s->coded, s->fixed[fixed_pack]);
-    }
+    const Entry& coded = s->fixed_entry(fixed_coded);
+    check_header_checksum(dir / coded.name, coded);
+    s->coded_pack = std::make_unique<CodedPack>(CodedPack::open(dir / coded.name, *s->pack));
+    check_version_major(s->coded_pack->metadata(), "ttiom-coded", coded);
+    check_coded_sources(r, s->manifest, s->fixed[fixed_coded], s->fixed[fixed_pack]);
     const Entry& engram = s->fixed_entry(fixed_engram);
     check_header_checksum(dir / engram.name, engram);
     s->engram = std::make_unique<EngramFile>(EngramFile::open(dir / engram.name));
@@ -543,8 +531,8 @@ ModelDir ModelDir::open(const std::filesystem::path& dir, MapMode host_variants,
 void ModelDir::verify_full(
     unsigned threads, const std::function<void(std::string_view file, double done)>& progress) const {
     const State& s = *state_;
-    const std::size_t pack_file = s.fixed[fixed_pack], engram_file = s.fixed[fixed_engram];
-    const std::size_t coded_file = s.coded.value_or(s.entries.size());  // entries.size(): not listed
+    const std::size_t pack_file = s.fixed[fixed_pack], engram_file = s.fixed[fixed_engram],
+                      coded_file = s.fixed[fixed_coded];
 
     // One range to hash and compare: a tensor, a whole file or an extra entry's header.
     struct Item {
@@ -565,10 +553,8 @@ void ModelDir::verify_full(
     for (const PackTensor& t : s.pack->tensors()) {
         items.push_back({pack_file, t.name, t.bytes.offset, t.bytes.size, t.checksum});
     }
-    if (s.coded_pack) {
-        for (const CodedMatrix& t : s.coded_pack->tensors()) {
-            items.push_back({coded_file, t.name, t.bytes.offset, t.bytes.size, t.checksum});
-        }
+    for (const CodedMatrix& t : s.coded_pack->tensors()) {
+        items.push_back({coded_file, t.name, t.bytes.offset, t.bytes.size, t.checksum});
     }
     const auto& engram_meta = s.engram->metadata();
     const auto engram_sums = engram_meta.get_array<std::uint64_t>("ttiom-engram.tensor.checksum");
@@ -607,11 +593,7 @@ void ModelDir::verify_full(
             progress(s.entries[file].name, fraction);
         }
     };
-    std::vector<std::size_t> headers{pack_file, engram_file};
-    if (s.coded) {
-        headers.push_back(coded_file);
-    }
-    for (const std::size_t f : headers) {
+    for (const std::size_t f : {pack_file, engram_file, coded_file}) {
         check_header_checksum(s.dir / s.entries[f].name, s.entries[f]);
         done[f] += s.entries[f].header_bytes;
         report(f);
@@ -704,12 +686,7 @@ std::filesystem::path ModelDir::shipped_profile() const { return state_->dir / p
 std::filesystem::path ModelDir::learned_profile() const { return state_->dir / learned_name; }
 const DevicePack& ModelDir::device_pack() const { return *state_->pack; }
 
-const CodedPack& ModelDir::coded_pack() const {
-    if (!state_->coded_pack) {
-        throw LoadError(state_->dir / coded_file().name, "not in manifest.json; run ttiom-convert coded-pack");
-    }
-    return *state_->coded_pack;
-}
+const CodedPack& ModelDir::coded_pack() const { return *state_->coded_pack; }
 const IstaGguf& ModelDir::ista() const { return *state_->ista; }
 const EngramFile& ModelDir::engram() const { return *state_->engram; }
 const PackTensor& ModelDir::embedding() const { return *state_->embedding; }

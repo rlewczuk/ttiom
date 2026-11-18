@@ -5,8 +5,8 @@
         --hidden N --intermediate N --only-pack --coded]
 
 Each part (fixtures/<part>.py) writes its files and sets record["<part>"]; see the module docstrings.
---only-pack writes the Device Pack alone, without its variants (the Expert Cache's tests). --coded adds the part
-coded (the Coded Pack), after modeldir, or after pack with --only-pack.
+--only-pack writes the Device Pack alone, without its variants (the Expert Cache's tests); --coded, valid only with
+it, adds the Coded Pack beside it. The full set always holds the Coded Pack.
 """
 
 import json
@@ -27,6 +27,7 @@ PARTS = [
     engram,
     pack,
     ista,
+    coded,
     modeldir,
 ]
 
@@ -43,9 +44,7 @@ def main(argv: list[str] | None = None) -> None:
             "intermediate": args.intermediate,
         }
     }
-    parts = [pack] if args.only_pack else PARTS
-    if args.coded:
-        parts = [*parts, coded]
+    parts = ([pack, coded] if args.coded else [pack]) if args.only_pack else PARTS
     for part in parts:
         part.write(args, record)
     (args.out / "record.json").write_text(json.dumps(record, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")

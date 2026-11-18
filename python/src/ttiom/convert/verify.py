@@ -91,11 +91,10 @@ FIXED = (
     _Fixed("engram.gguf", "engram", "ttiom-engram", 1, ENGRAM_D),
     *(_Fixed(shard_name(i), "ista-shard", "gguf", 3, 0) for i in range(SHARDS)),
     _Fixed("usage-profile.shipped", "usage-profile", "ttiom-usage-profile", 1, 0),
+    _Fixed("coded-pack.gguf", "coded-pack", "ttiom-coded", 1, PACK_D),
 )
-_PACK, _ENGRAM, _PROFILE = 0, 1, 2 + SHARDS
-# § Model Directory: the optional Coded Pack, checked whenever the manifest lists it.
-CODED_ARCH = "ttiom-coded"
-CODED = _Fixed("coded-pack.gguf", "coded-pack", CODED_ARCH, 1, PACK_D)
+_PACK, _ENGRAM, _PROFILE, _CODED = 0, 1, 2 + SHARDS, 3 + SHARDS
+CODED_ARCH = FIXED[_CODED].format
 
 
 @dataclass
@@ -239,14 +238,13 @@ def _check_fixed_entry(r: _Manifest, e: _Entry, f: _Fixed, where: str) -> None:
         r.fail(where, f"header_bytes {e.header_bytes}, expected {f.header_bytes}", e.name)
 
 
-def _read_entries(r: _Manifest, manifest) -> tuple[list[_Entry], list[int], int]:
-    """The entries in manifest order, the index among them of each FIXED file, and the Coded Pack's (-1: unlisted)."""
+def _read_entries(r: _Manifest, manifest) -> tuple[list[_Entry], list[int]]:
+    """The entries in manifest order, and the index among them of each FIXED file."""
     files = r.field(manifest, "files", "")
     if not isinstance(files, list):
         r.fail("", f"key files: expected an array, found {_json_type(files)}")
     entries: list[_Entry] = []
     fixed = [-1] * len(FIXED)
-    coded = -1
     seen = set()
     for i, obj in enumerate(files):
         e = _read_entry(r, obj, i)
@@ -258,14 +256,11 @@ def _read_entries(r: _Manifest, manifest) -> tuple[list[_Entry], list[int], int]
             if f.name == e.name:
                 _check_fixed_entry(r, e, f, where)
                 fixed[k] = i
-        if e.name == CODED.name:
-            _check_fixed_entry(r, e, CODED, where)
-            coded = i
         entries.append(e)
     for k, f in enumerate(FIXED):
         if fixed[k] < 0:
             r.fail("files", f"no entry for {f.name}", f.name)
-    return entries, fixed, coded
+    return entries, fixed
 
 
 def _sources(r: _Manifest, manifest, index: int, name: str) -> list[tuple[str, int]]:
@@ -885,8 +880,7 @@ class _State:
     fixed: list[int]
     pack: list[_Tensor]
     engram: list[_Tensor]
-    coded_index: int = -1  # the Coded Pack's entry, -1: unlisted
-    coded: list[_Tensor] = dataclasses.field(default_factory=list)
+    coded: list[_Tensor]
 
 
 def _quick(dir, manifest, shape: ModelShape) -> _State:
@@ -898,7 +892,7 @@ def _quick(dir, manifest, shape: ModelShape) -> _State:
         name, parsed = path.name, _read_manifest(path)
     r = _Manifest(name)
     _check_manifest_header(r, parsed)
-    entries, fixed, coded_index = _read_entries(r, parsed)
+    entries, fixed = _read_entries(r, parsed)
     _check_files(dir, entries, name)
 
     opened = {}
@@ -908,21 +902,19 @@ def _quick(dir, manifest, shape: ModelShape) -> _State:
         g = _Gguf(dir, e.name)
         opened[k] = g, open_(g)
         _check_version_major(g, arch, e)
-    coded = []
-    if coded_index >= 0:
-        e = entries[coded_index]
-        _check_header_checksum(dir, e)
-        g = _Gguf(dir, e.name)
-        coded = _open_coded(g)
-        _check_version_major(g, CODED_ARCH, e)
-        pack_sources = _sources(r, parsed, fixed[_PACK], FIXED[_PACK].name)
-        _check_same_model(g, opened[_PACK][0], _sources(r, parsed, coded_index, e.name), pack_sources)
+    e = entries[fixed[_CODED]]
+    _check_header_checksum(dir, e)
+    g = _Gguf(dir, e.name)
+    coded = _open_coded(g)
+    _check_version_major(g, CODED_ARCH, e)
+    pack_sources = _sources(r, parsed, fixed[_PACK], FIXED[_PACK].name)
+    _check_same_model(g, opened[_PACK][0], _sources(r, parsed, fixed[_CODED], e.name), pack_sources)
     ista = _open_ista(dir)
 
     _check_pack_shape(*opened[_PACK], shape)
     _check_ista_shape(ista, shape)
     _check_profile(dir, entries[fixed[_PROFILE]], shape)
-    return _State(dir, parsed, entries, fixed, opened[_PACK][1], opened[_ENGRAM][1], coded_index, coded)
+    return _State(dir, parsed, entries, fixed, opened[_PACK][1], opened[_ENGRAM][1], coded)
 
 
 def quick_check(dir, manifest=None, shape: ModelShape = REAL) -> dict:
@@ -994,7 +986,7 @@ def _items(s: _State) -> list[_Item]:
     """In manifest order: the Pack's, the Engram File's and the Coded Pack's tensors, every other entry whole (or its
     header)."""
     items = []
-    by_file = {s.fixed[_PACK]: s.pack, s.fixed[_ENGRAM]: s.engram, s.coded_index: s.coded}
+    by_file = {s.fixed[_PACK]: s.pack, s.fixed[_ENGRAM]: s.engram, s.fixed[_CODED]: s.coded}
     for f, e in enumerate(s.entries):
         if f in by_file:
             items += [_Item(f, t.name, t.offset, t.size, t.checksum) for t in by_file[f]]
@@ -1020,18 +1012,16 @@ def full_check(
     threads: int = 0,
     shape: ModelShape = REAL,
     progress: Callable[[str, float], None] | None = None,
-    files: set[str] | None = None,
 ) -> Report:
     """quick_check, then every Pack, Engram File and Coded Pack tensor and every covers-file entry hashed in 256 MiB
     pieces by threads workers (0: os.cpu_count()) with direct reads. Stops at the first mismatch and raises
-    VerifyError. files: hash only these listed files' items (the coded-pack step's narrower check); the quick check
-    still covers the whole directory.
+    VerifyError.
 
     progress(file, done): done = bytes hashed / the file's item bytes, serialized, never decreasing per file, called
     from the workers; each listed file gets exactly one 1.0 when the check passes."""
     start = time.monotonic()
     s = _quick(dir, manifest, shape)
-    items = [i for i in _items(s) if files is None or s.entries[i.file].name in files]
+    items = _items(s)
     total = [0] * len(s.entries)
     done = [0] * len(s.entries)
     tasks = []  # (item, piece, offset, size)

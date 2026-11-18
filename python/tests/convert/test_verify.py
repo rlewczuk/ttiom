@@ -23,16 +23,15 @@ from ttiom.convert.testing import LINKED, restore_blocks
 from ttiom.convert.verify import ModelShape, VerifyError, full_check, quick_check
 
 ROOT = Path(__file__).resolve().parents[3]
-PACK, ENGRAM, PROFILE = "device-pack.gguf", "engram.gguf", "usage-profile.shipped"
+PACK, ENGRAM, PROFILE, CODED = "device-pack.gguf", "engram.gguf", "usage-profile.shipped", "coded-pack.gguf"
 PACK_D, ENGRAM_D = 1 << 24, 1 << 16
-MINI_LAYERS = 1  # the layers of LOADER's Pack variants (test/loader/fixtures/pack.py MINI)
 
 
 # The file's first item (test_quick_check_names_manifest_json_when_it_is_missing) pays this setup when it writes:
 # ~3 s quiet (load 15-17), up to 6 s at load 33; no faster version keeps its coverage
-# (002-ENGINE/CONVERT-VERIFY-FIXTURE-FAST, 002-ENGINE/SLOW-UNDER-LOAD-REASONS). ~309 MB, a generated input (the Pack
-# variants are 16 MiB each, its fixed D), so written once per machine while the generator and ttiom's Python stay the
-# same (cached_dir).
+# (002-ENGINE/CONVERT-VERIFY-FIXTURE-FAST, 002-ENGINE/SLOW-UNDER-LOAD-REASONS). ~386 MiB, a generated input (the Pack
+# variants, the Coded Pack and its coded variants are at least 16 MiB each, their fixed D), so written once per machine
+# while the generator and ttiom's Python stay the same (cached_dir).
 @pytest.fixture(scope="session")
 def out(cached_dir) -> Path:
     args = ["--layers", "3", "--experts", "2", "--hidden", "256", "--intermediate", "256"]
@@ -61,13 +60,14 @@ def shared(out) -> Path:
 
 @pytest.fixture(scope="session")
 def writable(shared, tmp_path_factory) -> tuple[Path, dict[str, bytes]]:
-    """One writable copy of the shared directory's files over LINKED, and their bytes: copy links them, and a test may
-    change them in place; restore_blocks undoes it. ~19 MiB once per session (the Pack is at least D, 16 MiB), on its
-    first user, and the same in RAM."""
+    """One writable copy of the shared directory's files over LINKED but the Coded Pack, and their bytes: copy links
+    them, and a test may change them in place; restore_blocks undoes it. ~19 MiB once per session (the Pack is at least
+    D, 16 MiB), on its first user, and the same in RAM. No case writes the Coded Pack (another D), so copy symlinks it
+    to the shared read-only file."""
     writable = tmp_path_factory.mktemp("linked")
     original = {}
     for path in shared.iterdir():
-        if path.stat().st_size > LINKED:
+        if path.stat().st_size > LINKED and path.name != CODED:
             original[path.name] = path.read_bytes()
             (writable / path.name).write_bytes(original[path.name])
     return writable, original
@@ -85,6 +85,8 @@ def copy(shared, writable, tmp_path):
     for path in shared.iterdir():
         if path.name in original:
             os.link(linked / path.name, copy / path.name)
+        elif path.name == CODED:
+            os.symlink(path, copy / path.name)
         else:
             shutil.copyfile(path, copy / path.name)
     yield copy
@@ -199,7 +201,7 @@ def test_quick_check_names_manifest_json_for_a_wrong_header_field(copy, shape, f
     raises(lambda: quick_check(copy, shape=shape), "manifest.json", *parts)
 
 
-@pytest.mark.parametrize("name", [PACK, ENGRAM, PROFILE])
+@pytest.mark.parametrize("name", [PACK, ENGRAM, PROFILE, CODED])
 def test_quick_check_names_the_entry_of_an_unknown_major(copy, shape, name):
     edit_manifest(copy, lambda m: entry(m, name).update(version=[2, 0]))
     raises(lambda: quick_check(copy, shape=shape), name, "manifest.json", "major 2", "1")
@@ -281,7 +283,7 @@ def test_quick_check_names_a_covers_header_file_shorter_than_header_bytes(copy, 
     raises(lambda: quick_check(copy, shape=shape), ENGRAM, str(ENGRAM_D - 1), "65536")
 
 
-@pytest.mark.parametrize("index", [0, 1, 2, 5, 6])  # the Pack, the Engram File, shards 1 and 4, the profile
+@pytest.mark.parametrize("index", [0, 1, 2, 5, 6, 7])  # the Pack, the Engram File, shards 1 and 4, the profile, Coded
 def test_quick_check_names_a_listed_file_it_cannot_read(copy, shape, record, monkeypatch, index):
     name, real_open = listed(record)[index], builtins.open
 
@@ -332,13 +334,14 @@ def test_quick_check_names_the_pack_and_the_item_of_each_of_loaders_broken_packs
     assert sorted(record["pack"]["variants"]) == sorted(PACK_VARIANTS)
     variant = record["pack"]["variants"][case]
     use_instead(copy, PACK, out / variant["file"])
-    if variant["opens"]:  # it fails at the dimensions, after every open item
-        parts = [f"ttiom-pack.expert.layers {MINI_LAYERS}, expected {shape.layers}"]
+    file = PACK
+    if variant["opens"]:  # every item opens; then the Coded Pack, of the directory's model, is not of the variant's
+        file, parts = CODED, ["differs from the Device Pack's"]
     elif variant["message"] == Path(variant["file"]).name:  # LOADER names the path: here device-pack.gguf
         parts = []
     else:
         parts = [variant["message"]]
-    raises(lambda: quick_check(copy, shape=shape), PACK, *parts)
+    raises(lambda: quick_check(copy, shape=shape), file, *parts)
 
 
 @pytest.mark.parametrize("name", ENGRAM_BAD)
@@ -439,7 +442,7 @@ def ignored_variants(dir: Path, record):
 
 def test_quick_check_never_looks_at_ignored_or_unlisted_files(copy, shape, record):
     for variant in ignored_variants(copy, record):
-        assert len(quick_check(copy, shape=shape)["files"]) == 7, variant
+        assert len(quick_check(copy, shape=shape)["files"]) == 8, variant
 
 
 # full_check.
@@ -464,11 +467,11 @@ def check_progress(calls: dict[str, list[float]], names: list[str]) -> None:
 
 def test_full_check_passes_with_1_and_8_threads_and_reports_what_it_hashed(shared, shape, record):
     files = record["modeldir"]["files"]
-    tensors = record["pack"]["tensors"] + record["engram"]["tensors"]
+    tensors = record["pack"]["tensors"] + record["engram"]["tensors"] + record["coded"]["tensors"]
     whole = sum(f["size"] for f in files if f["covers"] == "file")
     for threads in (1, 8):
         report = full_check(shared, threads=threads, shape=shape)
-        assert (report.files, report.tensors) == (7, len(tensors))
+        assert (report.files, report.tensors) == (8, len(tensors))
         assert report.bytes == sum(t["size"] for t in tensors) + whole
         assert report.seconds > 0
 
@@ -585,7 +588,7 @@ def shape_arg(shape: ModelShape) -> str:
 def test_cli_verify_prints_ok_lines_and_exits_0(copy, shape, record, capsys):
     assert cli.main(["verify", "--model-dir", str(copy), "--shape", shape_arg(shape), "--threads", "4"]) == 0
     captured = capsys.readouterr()
-    assert re.fullmatch(r"verify: ok: 7 files, \d+ tensors, [\d.]+ GB in [\d.]+ s \([\d.]+ GB/s\)\n", captured.out)
+    assert re.fullmatch(r"verify: ok: 8 files, \d+ tensors, [\d.]+ GB in [\d.]+ s \([\d.]+ GB/s\)\n", captured.out)
     assert sorted(captured.err.splitlines()) == sorted(f"verify: {name} ok" for name in listed(record))
 
 

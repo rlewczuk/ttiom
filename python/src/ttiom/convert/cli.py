@@ -5,10 +5,10 @@ import argparse
 import sys
 
 from ttiom import paths
-from ttiom.convert import build, coded_pack, strata, verify
+from ttiom.convert import build, strata, verify
 
 # Each module has add_parser(subparsers) -> ArgumentParser and run(args) -> int.
-COMMANDS = (build, coded_pack, strata, verify)
+COMMANDS = (build, strata, verify)
 DEFAULT = "build"
 
 

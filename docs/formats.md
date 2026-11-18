@@ -13,7 +13,7 @@ The byte-level formats of everything in a Model Directory, and of the routing tr
 | Format | Writers | Readers |
 |---|---|---|
 | Device Pack | CONVERT | LOADER, CONVERT (`verify`) |
-| Coded Pack | CONVERT (`coded-pack`) | LOADER, CONVERT (`verify`) |
+| Coded Pack | CONVERT | LOADER, CONVERT (`verify`) |
 | Engram File | CONVERT | LOADER, CONVERT (`verify`) |
 | ISTA shards (copied unchanged) | CONVERT (byte copy) | LOADER, CONVERT (`verify`) |
 | Usage Profile, shipped | PROFILE; CONVERT (`strata-profile` converts Strata's profile, for comparison; and the copy into the Model Directory) | POLICY, PROFILE (`compare`); LOADER (`ModelDir::open`) and CONVERT (`verify`) for the checks of § Manifest |
@@ -33,7 +33,7 @@ Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row 
 | Coded Pack | GGUF, `general.architecture` = `ttiom-coded` | keys `ttiom-coded.version_major` = 1, `ttiom-coded.version_minor` = 0 (u32) |
 | Engram File | GGUF, `general.architecture` = `ttiom-engram` | keys `ttiom-engram.version_major` = 1, `ttiom-engram.version_minor` = 0 (u32) |
 | Usage Profile | bytes 0–7 = ASCII `TTIOM-UP` | u16 major at byte 8 = 1, u16 minor at byte 10 = 0 |
-| Manifest | `"format": "ttiom-manifest"` | `"version": [1, 0]`, or `[1, 1]` when it lists the Coded Pack (§ Manifest) |
+| Manifest | `"format": "ttiom-manifest"` | `"version": [1, 1]` (§ Manifest) |
 | Routing trace | bytes 0–7 = ASCII `TTIOM-RT` | u16 major at byte 8 = 2, u16 minor at byte 10 = 0 (REF traces: 1.0, § Step record) |
 
 - **Readers** reject a file whose magic or `general.architecture` differs, or whose major version they do not know. They accept any minor version of a major they know, and ignore what they do not understand: unknown GGUF keys, unknown JSON fields, unknown trace record types (skipped by their size), and header bytes beyond the fields they know (every binary header states its own length).
@@ -88,13 +88,13 @@ One checksum serves every file, tensor and journal entry: **pieced XXH3-128**.
 
 ## Model Directory
 
-One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIOM_MODEL_DIR`). A complete one holds these files, `coded-pack.gguf` being optional:
+One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIOM_MODEL_DIR`). A complete one holds these files:
 
 | File | Role | Written by | In the manifest |
 |---|---|---|---|
 | `manifest.json` | the manifest: file list, sizes, checksums, sources, versions | CONVERT, last | — |
 | `device-pack.gguf` | the Device Pack: every Device Variant in Native Form, the dense device weights, the CPU-side embedding, the hyperparameters | CONVERT | yes; the checksum covers the header |
-| `coded-pack.gguf` | the Coded Pack: the Routed Experts in Coded Form; optional; the engine needs it | CONVERT (`coded-pack`, added to an existing directory) | yes when present; the checksum covers the header |
+| `coded-pack.gguf` | the Coded Pack: the Routed Experts in Coded Form, which the engine runs | CONVERT | yes; the checksum covers the header |
 | `engram.gguf` | the Engram File: Engram rows and hash tables | CONVERT | yes; the checksum covers the header |
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf` | ISTA shard 1: Host Variants of layers 0–10, the tokenizer, the Engram hash tables | CONVERT (byte copy) | yes; whole file |
 | `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00002-of-00004.gguf` | ISTA shard 2: Host Variants of layers 11–20, layer 21's gate and down | CONVERT (byte copy) | yes; whole file |
@@ -103,7 +103,7 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIO
 | `usage-profile.shipped` | the shipped Usage Profile | CONVERT (copy of PROFILE's committed file) | yes; whole file |
 | `usage-profile.learned` | the engine's learned counts (`plan.md` decision 6) | the engine (POLICY) | no |
 | `usage-profile.learned.tmp` | the temporary of an atomic save | the engine (POLICY) | no |
-| `.ttiom-*` | tool state, e.g. `.ttiom-convert.journal`, `.ttiom-coded-pack.journal` | tools | no |
+| `.ttiom-*` | tool state, e.g. `.ttiom-convert.journal` | tools | no |
 
 - The names are fixed; readers open files by these names.
 - The ISTA shards keep their original names and bytes.
@@ -123,12 +123,12 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017/` (`TTIO
 | File | Bytes |
 |---|---|
 | `device-pack.gguf` | 422,201,688,064 |
-| `coded-pack.gguf` (optional) | 288,794,607,616 |
+| `coded-pack.gguf` | 288,794,607,616 |
 | `engram.gguf` | 209,722,044,416 |
 | the 4 ISTA shards | 155,225,835,328 (39,535,788,064 + 39,494,617,536 + 39,423,838,496 + 36,771,591,232) |
 | `usage-profile.shipped` | 123,008 |
 | `manifest.json` | about 10 KB |
-| **Model Directory** | **787,149,690,816 + the manifest ≈ 787.15 GB (733.1 GiB)** without the Coded Pack; 1,075,944,298,432 + the manifest ≈ 1,075.94 GB (1,002.1 GiB) with it |
+| **Model Directory** | **1,075,944,298,432 + the manifest ≈ 1,075.94 GB (1,002.1 GiB)** |
 
 The engine adds `usage-profile.learned` (123,008 B). The Device Pack, Coded Pack and Engram File sizes are derived in their sections; the Pack's dense part uses the Epic's starting format table, which stands after PRECISION.
 
@@ -423,9 +423,9 @@ The dense values themselves are 15,352,899,008 B, the ≈ 15.35 GB of `ARCH/rese
 `coded-pack.gguf` is one GGUF v3 file holding the 15,360 Routed Experts in Coded Form, and nothing else. Each matrix is the checkpoint's FP4 codes (`.weight`, E2M1) and E8M0 scales (`.scale`), rearranged into 1,088-B pages that `ttiom::ops::mxfp4_matmul` decodes while it computes (`docs/architecture.md` § 5.5).
 
 - Dense weights, the embedding and the hyperparameters come from the Device Pack in both modes. The Device Pack is unchanged, its expert regions included.
-- The file is optional. The engine needs it (`docs/architecture.md` § 5.4), and a Model Directory without it is complete.
+- Every Model Directory holds it: `build` writes it, and the engine needs it (`docs/architecture.md` § 5.4).
 - It follows the Device Pack's conventions: § Common rules, the fixed data offset D, per-tensor key arrays and the manifest's header checksum.
-- The Epic fixed its content and its separation from the Device Pack (`.cswd/issues/004-IQUANTS/spec.md` § Stage 2). A converter step adds it to an existing Model Directory without rewriting the other files (§ Manifest).
+- The Epic fixed its content and its separation from the Device Pack (`.cswd/issues/004-IQUANTS/spec.md` § Stage 2).
 
 ### File layout
 
@@ -797,7 +797,7 @@ The result is 123,008 B. Layer 0 starts with the counts 44,694, 21,957, 108,759 
 ```json
 {
   "format": "ttiom-manifest",
-  "version": [1, 0],
+  "version": [1, 1],
   "model": "DeepSeek-V4.1-Flash-1017",
   "created": "2026-11-20T14:03:07Z",
   "converter": "ttiom-convert 0.1.0+g2d49321",
@@ -836,16 +836,7 @@ The result is 123,008 B. Layer 0 starts with the counts 44,694, 21,957, 108,759 
       "name": "usage-profile.shipped", "role": "usage-profile", "format": "ttiom-usage-profile",
       "version": [1, 0], "size": 123008, "checksum": "4f5d0a3e6b1c2d7e8f90a1b2c3d4e5f6", "covers": "file",
       "sources": [{"name": "usage-profile.shipped", "size": 123008, "checksum": "4f5d0a3e6b1c2d7e8f90a1b2c3d4e5f6"}]
-    }
-  ]
-}
-```
-
-The real manifest has 7 entries in `files` (the other three ISTA shards look like the first), and the Pack's `sources` lists the 44 checkpoint shards it reads: 2–43, 47 and 48. Written with an indent of 2, it is about 10 KB.
-
-**The Coded Pack's entry.** With the Coded Pack, the manifest has 8 entries and `"version": [1, 1]`. The entry is shaped like the Device Pack's; its `sources` lists the checkpoint shards it reads:
-
-```json
+    },
     {
       "name": "coded-pack.gguf", "role": "coded-pack", "format": "ttiom-coded", "version": [1, 0],
       "size": 288794607616, "checksum": "5b1f0c9e8d7a6b5c4d3e2f1a0b9c8d7e",
@@ -854,7 +845,11 @@ The real manifest has 7 entries in `files` (the other three ISTA shards look lik
         {"name": "model-00002-of-00048.safetensors", "size": 1323858272, "checksum": null}
       ]
     }
+  ]
+}
 ```
+
+The real manifest has 8 entries in `files` (the other three ISTA shards look like the first). The Pack's `sources` lists the 44 checkpoint shards it reads: 2–43, 47 and 48. The Coded Pack's entry, the last, is shaped like the Pack's; its `sources` lists the checkpoint shards that hold the expert matrices. Written with an indent of 2, it is about 10 KB.
 
 | Field | Meaning |
 |---|---|
@@ -883,37 +878,15 @@ The real manifest has 7 entries in `files` (the other three ISTA shards look lik
 
 *Rejected:* whole-file checksums for these two files, which need that second read. A full check would then either read the Pack twice or hash ranges that do not line up with tensors and so cannot name the bad one.
 
-**Decision:** the Coded Pack's entry raises the manifest to version [1, 1], a minor version. *Why:* the entry is an optional addition, and a reader that does not know it can safely ignore it (§ Magic and version). Readers without the Coded Pack check an entry whose name they do not know only generically:
-- LOADER (`read_entries`, `check_files`, `verify_full` in `src/loader/model_dir.cpp`) and `verify` (`_read_entries`, `_check_files`, `_items` in `python/src/ttiom/convert/verify.py`) parse its common fields: name, role, format, version, size, checksum, `covers` and `header_bytes`.
-- Their quick check then requires a regular file of the listed size, at least `header_bytes` long.
-- Their full check hashes its covered range, here the header, against the manifest's checksum.
-
-Such a reader never opens the file, and needs nothing else. *Rejected:* a major version, which would make today's readers refuse a directory that their mode can use unchanged.
-
-**Who writes which version:**
-- The `coded-pack` step writes [1, 1] with the entry.
-- `build` keeps writing [1, 0] without it. So a later `build` drops the entry. Rerunning `coded-pack` with its journal intact then only re-adds the entry, after the checks below.
-
-**Adding the entry** (the `coded-pack` step, after the Coded Pack is complete):
-1. Read `manifest.json`.
-2. Add the Coded Pack's entry, or replace an existing one, and set `"version": [1, 1]`. Every other field and entry stays unchanged.
-3. Write the result to `.ttiom-manifest.json.tmp`.
-4. Against the temporary, run the full check of the Coded Pack (quick check step 3 for it, and every Coded Pack tensor's checksum) and the quick check of the whole directory.
-5. If both pass: fsync the temporary, rename it to `manifest.json`, and fsync the directory.
-
-The step writes only the Coded Pack, its journal `.ttiom-coded-pack.journal` and the manifest. The other files' bytes are untouched. Its `--restart` first rewrites a manifest that lists the Coded Pack without that entry (`"version": [1, 0]`, atomically as § Model Directory says), so a killed restart never leaves a manifest naming a missing file.
-
-**Decision:** that check before the rename. *Why:* the step wrote only the Coded Pack, so only its payloads need hashing (289 GB). The quick check of the whole directory proves the rest of the new manifest still matches what is on disk. *Rejected:*
-- a full check of the whole directory, a 787 GB re-read of files the step did not write;
-- a separate manifest file for the Coded Pack, a second root of trust that the checks and LOADER would have to tie to the first.
+**Decision:** the manifest is version [1, 1], and every reader requires the Coded Pack's entry, as for every other file of § Model Directory. *Why:* [1, 1] was the version of a manifest that lists the Coded Pack when the Coded Pack was optional, so today's real manifest keeps opening; a [1, 0] manifest fails only because the entry is missing, never by its minor. *Rejected:* [2, 0], which would refuse that manifest for nothing gained.
 
 ### Quick check
 
-At engine startup (`ModelDir::open`). It reads about 22 MB of headers (16 MiB of them the Pack's, 5.3 MB ISTA shard 1's), 16 MiB more with the Coded Pack, and no payload:
+At engine startup (`ModelDir::open`). It reads about 39 MB of headers (16 MiB each of them the Pack's and the Coded Pack's, 5.3 MB ISTA shard 1's), and no payload:
 
 1. `manifest.json` parses, `format` is `ttiom-manifest`, and its major version is 1.
 2. Every listed file exists as a regular file of the listed `size`.
-3. The Device Pack, the Engram File and, when the manifest lists it, the Coded Pack (in both modes: the check does not know the mode, and the Coded Form mode also requires the entry, `docs/architecture.md` § 5.4):
+3. The Device Pack, the Engram File and the Coded Pack:
    - hash bytes [0, D) and compare with the manifest;
    - parse the header: GGUF v3, the right `general.architecture` and a known major version (equal to the manifest's), `general.alignment` 4096, the data section at D, every tensor inside the file, every per-tensor array of the right length.
    - Pack: tensors 0–46,079 are the expert matrices in the order of § Tensor order; each (layer, matrix) has one format, one orientation and one shape over its 384 experts; `ttiom-pack.expert.layers` and `.count` are 40 and 384.
@@ -931,18 +904,16 @@ At engine startup (`ModelDir::open`). It reads about 22 MB of headers (16 MiB of
    - The check does not compare these types with the Pack's formats. A later change of that rule needs no change here, since the Pack records what was written (§ Mapping from the checkpoint).
 5. The shipped Usage Profile's header is valid: magic, major version, 40 layers, 384 experts, count type 1, and the size matches.
 
-**Decision:** the quick check covers the Coded Pack whenever the manifest lists it, whatever the mode. *Why:* LOADER stays free of the mode, a damaged listed file is found at the next startup in either mode, and the cost is one 16 MiB header read. *Rejected:* checking it only in the Coded Form mode, which needs a mode argument in `ModelDir::open`.
-
 ### Full check
 
-`ttiom-convert verify` and LOADER's `ModelDir::verify_full` run it against `manifest.json`. CONVERT also runs it at the end of every build, against the manifest it is about to write: it writes `.ttiom-manifest.json.tmp`, runs the full check with that file in place of `manifest.json`, and renames it to `manifest.json` only if the check passes. The `coded-pack` step runs a narrower check before its rename (§ Manifest, Adding the entry).
+`ttiom-convert verify` and LOADER's `ModelDir::verify_full` run it against `manifest.json`. CONVERT also runs it at the end of every build, against the manifest it is about to write: it writes `.ttiom-manifest.json.tmp`, runs the full check with that file in place of `manifest.json`, and renames it to `manifest.json` only if the check passes.
 
 1. The quick check.
-2. Every tensor of the Device Pack, the Engram File and, when the manifest lists it, the Coded Pack: its pieced XXH3-128 equals its entry in the header's checksum array.
+2. Every tensor of the Device Pack, the Engram File and the Coded Pack: its pieced XXH3-128 equals its entry in the header's checksum array.
 3. Every `covers: file` entry (the ISTA shards and the shipped profile): the file's pieced XXH3-128 equals the manifest's checksum.
 
 - The work is split into tasks of one tensor, or one 256 MiB piece of a larger tensor or file, run by `threads` workers with direct reads. Piece digests are combined by the pieced definition.
-- It reads 787 GB once, 1,076 GB with the Coded Pack, so its time is the SSD's read time.
+- It reads 1,076 GB once, so its time is the SSD's read time.
 - It stops at the first mismatch and names the file, and for the ttiom GGUF files the tensor.
 - It never looks at `usage-profile.learned` or the `.ttiom-` files.
 

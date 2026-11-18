@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // device_params against 002-ENGINE/ENGINE/DEVICE spec § Key mapping and acceptance.md (host items), and
-// moe::make_backend on the loader fixtures' Model Directories, with and without a Coded Pack.
+// moe::make_backend on the loader fixtures' Model Directory.
 
 #include <doctest/doctest.h>
 #include <pthread.h>
@@ -20,11 +20,9 @@
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/host/thread_pool.hpp"
-#include "ttiom/loader/error.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
 using ttiom::ExpertCacheConfig;
-using ttiom::LoadError;
 using ttiom::MapMode;
 using ttiom::ModelDir;
 using ttiom::ModelShape;
@@ -301,20 +299,8 @@ TEST_SUITE("device") {
         CHECK(restored);
     }
 
-    TEST_CASE("make_backend: a Model Directory without a Coded Pack throws LoadError naming the file") {
+    TEST_CASE("make_backend: constructs") {
         const ModelDir dir = open_fixture("model");
-        try {
-            (void)ttiom::moe::make_backend(dir, fixture_pool(), ExpertCacheConfig{});
-            FAIL("no LoadError");
-        } catch (const LoadError& e) {
-            const std::string what = e.what();
-            CHECK(what.find((fixture("model") / "coded-pack.gguf").string()) != std::string::npos);
-            CHECK(what.find("not in manifest.json") != std::string::npos);
-        }
-    }
-
-    TEST_CASE("make_backend: with a Coded Pack, constructs") {
-        const ModelDir dir = open_fixture("model-coded");
         CHECK(ttiom::moe::make_backend(dir, fixture_pool(), ExpertCacheConfig{}) != nullptr);
     }
 }

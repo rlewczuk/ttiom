@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The Coded Pack writer: its plan from the checkpoint's headers, the Coded Form pages of one expert matrix, the
 fixed-D header, each tensor's payload at its planned offset, and the checksum patch. docs/formats.md § Coded Pack
-defines the bytes; the coded-pack step (coded_pack.py) calls these functions and owns their order. The page layout
+defines the bytes; ttiom-convert build (build.py) calls these functions and owns their order. The page layout
 is the one MXFP4-PROBE proved lossless (findings.md § Tile layout)."""
 
 import dataclasses

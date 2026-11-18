@@ -3,7 +3,7 @@
 // build/ttiom as a process against 002-ENGINE/ENGINE/PROCESS's Spec: the command line, exit codes, signals, EOF,
 // a closed stdout and the step watchdog, each through a subprocess (support/subprocess.hpp); then Watchdog and
 // TimedBackend in-process. Expected codes and orders come from the Spec's tables. Suite startup: the startup failure
-// without a Coded Pack, on a copy of $TTIOM_MODEL_DIR.
+// on a manifest without the Coded Pack, on a copy of $TTIOM_MODEL_DIR.
 
 #include <doctest/doctest.h>
 
@@ -584,12 +584,12 @@ TEST_SUITE("process") {
     }
 }
 
-// build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack (host_engine_startup): it reads only the
-// real model's headers and fails at step moe, before the device opens.
+// build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack (host_engine_startup): ModelDir::open
+// refuses its manifest, so it fails at step model_dir, before the device opens.
 TEST_SUITE("startup") {
     TEST_CASE(
-        "build/ttiom: a Model Directory without the Coded Pack is startup_failed at step moe, exit 3, naming the "
-        "file") {
+        "build/ttiom: a Model Directory without the Coded Pack is startup_failed at step model_dir, exit 3, naming "
+        "the file") {
         const NoCodedPackCopy copy;
         Subprocess p(
             {TTIOM_BIN,
@@ -611,8 +611,9 @@ TEST_SUITE("startup") {
         CHECK(fatal["code"] == "startup_failed");
         const std::string message = fatal.value("message", "");
         CAPTURE(message);
-        CHECK(message.rfind("moe: ", 0) == 0);
-        CHECK(message.find((copy.dir / "coded-pack.gguf").string()) != std::string::npos);
-        CHECK(message.find("not in manifest.json") != std::string::npos);
+        CHECK(message.rfind("model_dir: ", 0) == 0);
+        // The refusal of every fixed file missing from the manifest: it names the manifest's path and the file.
+        CHECK(message.find((copy.dir / "manifest.json").string()) != std::string::npos);
+        CHECK(message.find("no entry for coded-pack.gguf") != std::string::npos);
     }
 }

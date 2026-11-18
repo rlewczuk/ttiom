@@ -9,16 +9,15 @@ endif()
 
 set(fixtures ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
 set(generate ${UV_EXECUTABLE} run --project python --frozen python -B test/loader/make_fixtures.py)
-set(generate_coded ${generate} --coded)
 
 # OUTPUT (here and in the next test): ~406 MiB each, a generated input in the machine-wide cache, written again only
 # when the generator or ttiom's Python change. That large because the loader reads every format it must handle: the
-# Pack and Coded Pack variants of at least D (16 MiB, fixed by the format) each (~260 and ~65 MiB), the ISTA shards,
-# the Model Directory and model-coded/ (its Coded Pack 22 MiB; the other files hard links to model/'s).
+# Pack and Coded Pack variants of at least D (16 MiB, fixed by the format) each (~260 and ~65 MiB), the ISTA shards and
+# the Model Directory (its Coded Pack 22 MiB).
 set(generator_inputs ${CMAKE_CURRENT_SOURCE_DIR}/make_fixtures.py ${CMAKE_CURRENT_SOURCE_DIR}/fixtures
     ${TTIOM_PYTHON_INPUTS})
 ttiom_add_test(NAME loader_fixtures
-               COMMAND ${generate_coded} ${fixtures}
+               COMMAND ${generate} ${fixtures}
                LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                OUTPUT ${fixtures} INPUTS ${generator_inputs})
 set_tests_properties(loader_fixtures PROPERTIES FIXTURES_SETUP loader_fixtures)
@@ -27,7 +26,7 @@ set_tests_properties(loader_fixtures PROPERTIES FIXTURES_SETUP loader_fixtures)
 # hashed, nothing written), so a fixtures/ written again, e.g. after it was lost, is compared again. The determinism is
 # sampled once per change of the generator, ttiom's Python or fixtures/, not in every run. Its entry is left empty once
 # compared: it only marks the check as done, so the cache keeps no second copy.
-list(JOIN generate_coded " " generate_line)
+list(JOIN generate " " generate_line)
 set(compare "diff -r ${fixtures} ${fixtures}-again && find ${fixtures}-again -mindepth 1 -delete")
 ttiom_add_test(NAME loader_fixtures_deterministic
                COMMAND sh -c "${generate_line} ${fixtures}-again && ${compare}"

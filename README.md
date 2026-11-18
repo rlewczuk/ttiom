@@ -131,7 +131,7 @@ Usage: `scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [A
 ## Building the Model Directory
 
 `ttiom-convert build` writes the Model Directory (`docs/formats.md` § Model Directory) from two inputs:
-- the original checkpoint, `TTIOM_CHECKPOINT_DIR` (`--checkpoint-dir`): the source of the Device Variants, the dense device weights, the embedding and the Engram rows;
+- the original checkpoint, `TTIOM_CHECKPOINT_DIR` (`--checkpoint-dir`): the source of the Device Variants, the Coded Pack (`coded-pack.gguf`, the Routed Experts in Coded Form, which the engine runs), the dense device weights, the embedding and the Engram rows;
 - ISTA's 4 IQ2_XS shards, `TTIOM_ISTA_DIR` (`--ista-dir`): copied byte for byte as the Host Variants, and the source of the Engram hash tables and of each expert matrix's Device Variant format.
 
 It also copies the committed Usage Profile, `data/usage-profile/usage-profile.shipped`, into the directory. The output is `TTIOM_MODEL_DIR` (`--model-dir`), and the manifest names the converter's commit.
@@ -140,20 +140,17 @@ It also copies the committed Usage Profile, `data/usage-profile/usage-profile.sh
 set -a; . .cswd/machine.env; set +a
 uv run --project python ttiom-convert build            # --jobs N: worker processes, default 8
 uv run --project python ttiom-convert verify           # the full check (docs/formats.md § Full check)
-scripts/device-run --ram --timeout 14400 -- uv run --project python ttiom-convert coded-pack
 ```
 
-- **Coded Pack:** `ttiom-convert coded-pack` adds `coded-pack.gguf` (≈ 289 GB, the Routed Experts in Coded Form, needed only with `cache.expert_form` = `coded`) to a finished directory, writing nothing else but its journal `.ttiom-coded-pack.journal` and the manifest. It resumes and refuses like `build`, and `--restart` rewrites only the Coded Pack. A later `build` drops it from the manifest: rerun `coded-pack`, which then only re-adds it.
-
-- **Disk:** the directory takes ≈ 787.15 GB (733.1 GiB) on its disk. Before writing anything, the build checks that the disk has room for what is still missing, and refuses otherwise. Nothing large is written elsewhere.
+- **Disk:** the directory takes ≈ 1,075.94 GB (1,002.1 GiB) on its disk, the Coded Pack ≈ 289 GB of it. Before writing anything, the build checks that the disk has room for what is still missing, and refuses otherwise. Nothing large is written elsewhere.
 - **Resuming:** a journal (`.ttiom-convert.journal`) records each finished tensor and copy. A rerun after a crash or kill re-hashes the last `--jobs` finished items (and redoes any that differ), skips the rest and converts only what is left. It refuses (and changes nothing) when a source, the Usage Profile or the converter's commit changed since the journal was started. `--restart` deletes the outputs and the journal and builds afresh, which is also how a refused or damaged directory is rebuilt.
 - **Done:** `manifest.json` is written last, after the build's own full check. A directory without it is incomplete. A rerun of a complete directory prints `up to date`.
 - **Progress** goes to stderr every 10 s (items per kind, GB written, ETA, RSS), and the summary goes to stdout. Early ETAs run high, because the longest items (the Engram tables and the shard copies) start first and only count once they finish.
 
-Measured on this machine (`002-ENGINE/CONVERT/REAL-BUILD`, `--jobs 8`):
+Measured on this machine (`002-ENGINE/CONVERT/REAL-BUILD`, `--jobs 8`), before `build` wrote the Coded Pack:
 - The build took 5,898 s (1 h 38 min) in all. Run 1 ran 3,331 s at a 1-minute load of 9–30 (other agents) until it was killed with 40 % of the Device Variants done. The resumed run 2 took 2,567 s at load 0.5–12, including 560 s of the build's own check.
 - Peak RSS was 5.2–5.4 GB (anonymous, all processes), so the build needs no `ram` lock. With a much higher `--jobs` it would; then run it as `scripts/device-run --ram --timeout 36000 -- uv run --project python ttiom-convert build …`.
-- `ttiom-convert verify` took 692 s (1.14 GB/s) at max RSS 1.5 GB.
+- `ttiom-convert verify` took 692 s (1.14 GB/s) at max RSS 1.5 GB, on the 787 GB without the Coded Pack.
 
 ## Running the engine
 

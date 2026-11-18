@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ttiom-convert's CLI in a forked child, for the tests that kill a run, and the forkserver of the in-process steps
+"""ttiom-convert's CLI in a forked child, for the tests that kill a run, and the forkserver of the in-process builds
 (test_build.py, test_coded_pack.py)."""
 
 import _multiprocessing
@@ -26,9 +26,9 @@ SEM_PREFIX = "mp-ttiomtest-"
 
 
 def forkserver_workers(module: str):
-    """A module-scoped autouse fixture: the in-process steps take their workers from a forkserver that imports
+    """A module-scoped autouse fixture: the in-process builds take their workers from a forkserver that imports
     `module` (and torch) once for the test module, instead of spawning interpreters that import it again for every
-    step (~0.75 s each, quiet, plus their teardown). The killed runs still spawn, in processes of their own."""
+    build (~0.75 s each, quiet, plus their teardown). The killed runs still spawn, in processes of their own."""
 
     @pytest.fixture(scope="module", autouse=True, name="forkserver_workers")
     def fixture():

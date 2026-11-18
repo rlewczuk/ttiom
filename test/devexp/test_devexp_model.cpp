@@ -75,7 +75,7 @@ const CodedPack& coded_pack() {
     static const CodedPack pack = [] {
         const auto path = model_path() / "coded-pack.gguf";
         if (!std::filesystem::exists(path)) {
-            std::cerr << "skipped: no " << path.string() << "; run ttiom-convert coded-pack\n";
+            std::cerr << "skipped: no " << path.string() << "; run ttiom-convert build\n";
             std::exit(77);
         }
         return CodedPack::open(path, model_pack());

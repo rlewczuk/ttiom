@@ -24,7 +24,7 @@ import gguf
 import numpy as np
 import pytest
 
-from ttiom.convert import build, cli, journal, plan, step, testing, verify
+from ttiom.convert import build, cli, coded, journal, plan, step, testing, verify
 from ttiom.convert.gguf import cs_file
 from ttiom.convert.plan import ENGRAM_D, ENGRAM_FILE, PACK_D, PACK_FILE, PROFILE_FILE, make_plan
 from ttiom.convert.sources import Checkpoint, Ista
@@ -36,11 +36,12 @@ from .forked import fork_cli, unlink_semaphores
 
 SHARDS = [verify.shard_name(i) for i in range(4)]
 # The narrowest mini shape (hidden is a multiple of IQ_BLOCK) with two experts, so both BFP formats are planned, and
-# hc_mult 1, the fewest rows of the two Engram wkv tensors (hidden * (hc_mult + 1)): a build writes ~37 MiB, the Pack's
-# D of 16 MiB and the two wkv tensors (6 MiB each) most of it; ~101 MiB at DEFAULT_SHAPE (docs/TESTING_MANUAL.md § Test
-# disk writes).
+# hc_mult 1, the fewest rows of the two Engram wkv tensors (hidden * (hc_mult + 1)): a build writes ~53.3 MiB, the D of
+# 16 MiB of the Pack and of the Coded Pack and the two wkv tensors (6 MiB each) most of it; ~123 MiB at DEFAULT_SHAPE
+# (docs/TESTING_MANUAL.md § Test disk writes).
 SHAPE = testing.MiniShape(experts=2, hidden=256, hc_mult=1)
-FILES = [PACK_FILE, ENGRAM_FILE, *SHARDS, PROFILE_FILE]
+CODED_FILE = "coded-pack.gguf"
+FILES = [PACK_FILE, ENGRAM_FILE, *SHARDS, PROFILE_FILE, CODED_FILE]
 MANIFEST = "manifest.json"
 
 
@@ -64,6 +65,17 @@ def sources(cached_dir):
 @pytest.fixture(scope="module")
 def mini_plan_(sources):
     return make_plan(Checkpoint(sources / "checkpoint"), Ista(sources / "ista"), sources / "profile" / PROFILE_FILE)
+
+
+@pytest.fixture(scope="module")
+def coded_plan_(sources):
+    return coded.make_plan(Checkpoint(sources / "checkpoint"))
+
+
+@pytest.fixture(scope="module")
+def n(mini_plan_, coded_plan_) -> int:
+    """The build's items: every Pack, Coded Pack and Engram tensor and every copy."""
+    return len(mini_plan_.pack) + len(coded_plan_.entries) + len(mini_plan_.engram) + len(mini_plan_.copies)
 
 
 def _build_argv(sources: Path, model: Path, *args: str) -> list[str]:
@@ -153,7 +165,7 @@ def _quiet(load: float | None, cores: int | None, pressure: float | None) -> boo
     return load_quiet and (pressure is None or pressure < IO_QUIET)
 
 
-# One full build at the floor of the mini shape (SHAPE): ~37 MiB, on a line of its own (fixture_writes), shared by 15
+# One full build at the floor of the mini shape (SHAPE): ~53.3 MiB, on a line of its own (fixture_writes), shared by 15
 # tests.
 @pytest.fixture(scope="module")
 def reference_build(sources, tmp_path_factory, fixture_writes, request):
@@ -315,14 +327,14 @@ def _killed_run(sources: Path, model: Path, at: int, n: int, extra: float, semap
         semaphores += unlink_semaphores(pid)
 
 
-# ~37 MiB: one full build at the floor of SHAPE, which the killed runs start and the rerun finishes (on disk ~16 MiB
-# counted, the first killed child's Pack header (D): its killed workers' bytes are not; on tmpfs all of it).
+# ~53.3 MiB: one full build at the floor of SHAPE, which the killed runs start and the rerun finishes (on disk ~32 MiB
+# counted, the first killed child's Pack and Coded Pack headers (D each): its killed workers' bytes are not; on tmpfs
+# all of it).
 # As pytest_host runs it (tmpfs, eatmydata): 2.08-2.12 s at load 2.6-3.5 (30 runs), 2.93-3.30 s at load 16-27 (10
 # runs, 22 CPU spinners) (002-ENGINE/SIGKILL-TEST-SLOW-OUTLIERS). Both killed builds spawn their workers in their own
 # process group (a torch import each), so no faster version keeps its coverage (002-ENGINE/CONVERT-BUILD-TESTS-FAST).
 @pytest.mark.usefixtures("reference_build")  # started, not waited for
-def test_two_sigkills_and_a_rerun_give_the_reference_bytes_redoing_nothing(sources, mini_plan_, tmp_path, request):
-    n = len(mini_plan_.pack) + len(mini_plan_.engram) + len(mini_plan_.copies)
+def test_two_sigkills_and_a_rerun_give_the_reference_bytes_redoing_nothing(sources, n, tmp_path, request):
     rng = np.random.default_rng(20261104)
     semaphores = []
     for attempt in range(3):
@@ -348,24 +360,24 @@ def test_two_sigkills_and_a_rerun_give_the_reference_bytes_redoing_nothing(sourc
     _assert_reference(model, request.getfixturevalue("ref_bytes"))
 
 
-# ~37 MiB: one full build at the floor of SHAPE, killed only after its last item line (on disk ~16 MiB counted, as
+# ~53.3 MiB: one full build at the floor of SHAPE, killed only after its last item line (on disk ~32 MiB counted, as
 # for the SIGKILL test above).
-def test_a_kill_after_the_last_item_line_lands_before_the_manifest_however_late(sources, mini_plan_, tmp_path):
+def test_a_kill_after_the_last_item_line_lands_before_the_manifest_however_late(sources, n, tmp_path):
     # Regression (002-ENGINE/SIGKILL-TEST-SLOW-OUTLIERS): the child slept 0.4 s before its full check, so a kill more
     # than ~0.44 s after the last item line (quiet) found the manifest, and the SIGKILL test redrew its attempt.
-    n = len(mini_plan_.pack) + len(mini_plan_.engram) + len(mini_plan_.copies)
     model, semaphores = tmp_path / "model", []
     assert _killed_run(sources, model, n, n, 0.6, semaphores)
     assert _item_lines(model / journal.NAME) == n
     assert not (model / MANIFEST).exists()
 
 
-def test_the_directory_holds_the_seven_files_the_manifest_and_the_journal(reference):
+def test_the_directory_holds_the_eight_files_the_manifest_and_the_journal(reference):
     assert sorted(os.listdir(reference)) == sorted([*FILES, MANIFEST, journal.NAME])
 
 
-def test_gguf_py_lists_every_planned_tensor_at_its_offset(reference, mini_plan_):
-    for name, entries in ((PACK_FILE, mini_plan_.pack), (ENGRAM_FILE, mini_plan_.engram)):
+def test_gguf_py_lists_every_planned_tensor_at_its_offset(reference, mini_plan_, coded_plan_):
+    files = ((PACK_FILE, mini_plan_.pack), (ENGRAM_FILE, mini_plan_.engram), (CODED_FILE, coded_plan_.entries))
+    for name, entries in files:
         reader = gguf.GGUFReader(reference / name)
         assert [(t.name, int(t.data_offset)) for t in reader.tensors] == [(e.name, e.offset) for e in entries]
 
@@ -373,7 +385,7 @@ def test_gguf_py_lists_every_planned_tensor_at_its_offset(reference, mini_plan_)
 def test_the_manifest_follows_formats_md(reference, sources, mini_plan_):
     m = json.loads((reference / MANIFEST).read_text())
     assert list(m) == ["format", "version", "model", "created", "converter", "checksum", "files"]
-    assert (m["format"], m["version"], m["model"]) == ("ttiom-manifest", [1, 0], "DeepSeek-V4.1-Flash-1017")
+    assert (m["format"], m["version"], m["model"]) == ("ttiom-manifest", [1, 1], "DeepSeek-V4.1-Flash-1017")
     assert m["converter"] == plan.converter()
     assert m["checksum"] == {"algorithm": "xxh3-128", "piece_bytes": 268435456}
     assert len(m["created"]) == 20 and m["created"].endswith("Z")
@@ -382,10 +394,11 @@ def test_the_manifest_follows_formats_md(reference, sources, mini_plan_):
     ckpt = sources / "checkpoint"
     for f in m["files"]:
         assert f["size"] == (reference / f["name"]).stat().st_size
-    pack_entry, engram_entry = files[PACK_FILE], files[ENGRAM_FILE]
+    pack_entry, engram_entry, coded_entry = files[PACK_FILE], files[ENGRAM_FILE], files[CODED_FILE]
     for e, d, role, fmt in (
         (pack_entry, PACK_D, "device-pack", "ttiom-pack"),
         (engram_entry, ENGRAM_D, "engram", "ttiom-engram"),
+        (coded_entry, PACK_D, "coded-pack", "ttiom-coded"),
     ):
         assert (e["role"], e["format"], e["version"], e["covers"], e["header_bytes"]) == (
             role,
@@ -400,6 +413,15 @@ def test_the_manifest_follows_formats_md(reference, sources, mini_plan_):
     used = sorted({source_files[int(i)] for i in reader.get_field("ttiom-pack.tensor.source_file").contents()})
     shards = [s for s in source_files if s in used]
     assert pack_entry["sources"] == [{"name": s, "size": (ckpt / s).stat().st_size, "checksum": None} for s in shards]
+    # § Manifest, The Coded Pack's entry: the checkpoint shards that hold the expert matrices, in checkpoint order
+    index = json.loads((ckpt / "model.safetensors.index.json").read_text())["weight_map"]
+    expert = re.compile(r"layers\.\d+\.ffn\.experts\.\d+\.w[123]\.weight")
+    expert_shards = sorted({f for name, f in index.items() if expert.fullmatch(name)})
+    assert expert_shards and set(expert_shards) <= set(shards)
+    assert coded_entry["sources"] == [
+        {"name": s, "size": (ckpt / s).stat().st_size, "checksum": None} for s in expert_shards
+    ]
+    assert list(coded_entry) == list(pack_entry)
     engram_reader = gguf.GGUFReader(reference / ENGRAM_FILE)
     engram_files = engram_reader.get_field("ttiom-engram.source.files").contents()
     assert [s["name"] for s in engram_entry["sources"]] == engram_files
@@ -436,11 +458,15 @@ def test_the_manifest_follows_formats_md(reference, sources, mini_plan_):
     verify.full_check(reference, shape=_shape())
 
 
-def test_a_failing_free_space_check_leaves_model_dir_empty(sources, tmp_path, monkeypatch):
-    def no_room(plan_, model_dir):
+def test_a_failing_free_space_check_leaves_model_dir_empty(sources, mini_plan_, coded_plan_, tmp_path, monkeypatch):
+    def no_room(planned, model_dir):
+        # Room for every output: the Pack, Engram, the copies and the Coded Pack.
+        copies = {c.name: c.size for c in mini_plan_.copies}
+        sizes = {PACK_FILE: mini_plan_.pack_bytes, ENGRAM_FILE: mini_plan_.engram_bytes, CODED_FILE: coded_plan_.bytes}
+        assert planned == sizes | copies
         raise plan.PlanError(f"{model_dir}: no room")
 
-    monkeypatch.setattr(plan, "check_free_space", no_room)
+    monkeypatch.setattr(plan, "check_room", no_room)
     model = tmp_path / "model"
     with pytest.raises(plan.PlanError, match="no room"):
         build.build(
@@ -520,8 +546,8 @@ def _snapshot(model: Path) -> dict:
 
 @pytest.fixture(scope="module")
 def pristine(reference, ref_bytes):
-    """The reference's files over LINKED, name -> (bytes, mtime_ns): what copy_of restores them to. ~37 MiB of RAM for
-    the module instead of ~37 MiB written per copy."""
+    """The reference's files over LINKED, name -> (bytes, mtime_ns): what copy_of restores them to. ~53 MiB of RAM for
+    the module instead of ~53 MiB written per copy."""
     return {
         p.name: (p.read_bytes(), p.stat().st_mtime_ns) for p in sorted(reference.iterdir()) if p.stat().st_size > LINKED
     }
@@ -577,8 +603,9 @@ def _overwrite(model: Path, line: str) -> str:
     return f"{file}: {name}"
 
 
-# ~37 MiB: the --restart rebuild, one full build at the floor of SHAPE.
-def test_a_changed_source_mtime_refuses_until_restart(sources, ref_bytes, tmp_path, copy_of):
+def test_a_changed_source_mtime_refuses_until_restart_which_deletes_every_output(
+    sources, tmp_path, copy_of, monkeypatch
+):
     # The sources' symlinks show the cached files' mtimes: the changed shard is a copy of its own.
     own = tmp_path / "sources"
     shutil.copytree(sources, own, copy_function=os.symlink)
@@ -591,9 +618,16 @@ def test_a_changed_source_mtime_refuses_until_restart(sources, ref_bytes, tmp_pa
     with pytest.raises(build.BuildError, match="--restart"):
         _build(own, model)
     assert _snapshot(model) == before
-    summary = _build(own, model, jobs=1, restart=True)
-    assert summary.converted == len(_journal_lines(model)) - 3  # every item: lines minus line 1 and the 2 headers
-    _assert_reference(model, ref_bytes)
+
+    # --restart: stopped at the room check, right after the outputs went (a rebuild from nothing is the SIGKILL test's).
+    def stop(*args):
+        raise RuntimeError("stopped")
+
+    monkeypatch.setattr(plan, "check_room", stop)
+    with pytest.raises(RuntimeError, match="stopped"):
+        _build(own, model, restart=True)
+    assert sorted(before) == sorted([*FILES, MANIFEST, journal.NAME])
+    assert os.listdir(model) == []  # the 8 files (the Coded Pack among them), the manifest and the journal
 
 
 def test_a_torn_last_journal_line_is_dropped_and_its_item_redone(sources, ref_bytes, copy_of):
@@ -630,21 +664,34 @@ def test_an_early_tensor_overwritten_fails_the_check_then_a_rerun_redoes_it(sour
     _assert_reference(model, ref_bytes)
 
 
-# ~37 MiB: one full build at the floor of SHAPE; only the full check at its end finds the copy's bad source.
-def test_a_copy_whose_source_fails_the_check_keeps_its_line_and_asks_for_restart(sources, tmp_path):
-    # The committed 40-layer profile on the mini sources: copied intact, refused by the full check of the mini shape.
-    model = tmp_path / "model"
+def test_a_copy_whose_source_fails_the_check_keeps_its_line_and_asks_for_restart(sources, copy_of):
+    # A profile copy the full check refuses (its magic "TTIOM-UX"), journaled as copied intact: the source was bad, so
+    # redoing the copy would give the same bytes. Only the full check at the build's end finds it.
+    model = copy_of(manifest=False)
+    profile = model / PROFILE_FILE
+    with open(profile, "r+b") as f:
+        f.seek(7)
+        f.write(b"X")
+    j = journal.read(model / journal.NAME)
+    line = journal.Copy(PROFILE_FILE, cs_file(profile))
+    journal.rewrite(model / journal.NAME, j.plan_hash, [line if x.key == line.key else x for x in j.lines])
     with pytest.raises(build.BuildError, match=f"{PROFILE_FILE}.*source.*--restart"):
-        build.build(sources / "checkpoint", sources / "ista", model, 2, False)
-    assert any(line.startswith(f"copy {PROFILE_FILE} ") for line in _journal_lines(model))
+        _build(sources, model)
+    assert f"{line.text()}\n" in _journal_lines(model)
     assert not (model / MANIFEST).exists() and not (model / build.MANIFEST_TMP).exists()
 
 
-def test_model_directory_files_without_a_journal_refuse(sources, copy_of):
+@pytest.mark.parametrize("only", [None, CODED_FILE])
+def test_model_directory_files_without_a_journal_refuse(sources, copy_of, only):
     model = copy_of()
     (model / journal.NAME).unlink()
+    if only is not None:  # that file alone is enough to refuse
+        for p in model.iterdir():
+            if p.name != only:
+                p.unlink()
     before = _snapshot(model)
-    with pytest.raises(build.BuildError, match="--restart"):
+    assert CODED_FILE in before
+    with pytest.raises(build.BuildError, match=f"{only or PACK_FILE} is there but no journal.*--restart"):
         _build(sources, model)
     assert _snapshot(model) == before
 
@@ -703,15 +750,17 @@ def _summary(stdout: str) -> dict[str, str]:
     return dict(line.split(": ", 1) for line in stdout.splitlines() if ": " in line)
 
 
-def test_progress_goes_to_stderr_and_the_summary_to_stdout(cli_run, mini_plan_):
+def test_progress_goes_to_stderr_and_the_summary_to_stdout(cli_run, mini_plan_, coded_plan_, n):
     _, run, _, _, _ = cli_run
     progress = [line for line in run.stderr.splitlines() if line.startswith("ttiom-convert: ")]
     phases = [line.split(": ")[1] for line in progress]
     assert phases[:2] == ["plan", "state"] and phases[-1] == "check"
     n_bfp = sum(1 for e in mini_plan_.pack if e.format.name.startswith("bfp"))
-    counts = f"experts 0/{n_bfp}, dense 0/{len(mini_plan_.pack) - n_bfp}, engram 0/{len(mini_plan_.engram)}, copies 0/5"
+    n_experts = n_bfp + len(coded_plan_.entries)  # the Device Pack's and the Coded Pack's
+    n_dense = len(mini_plan_.pack) - n_bfp
+    counts = f"experts 0/{n_experts}, dense 0/{n_dense}, engram 0/{len(mini_plan_.engram)}, copies 0/5"
     assert counts in progress[0]
-    done = f"experts {n_bfp}/{n_bfp}, dense {len(mini_plan_.pack) - n_bfp}/{len(mini_plan_.pack) - n_bfp}"
+    done = f"experts {n_experts}/{n_experts}, dense {n_dense}/{n_dense}"
     assert done in progress[-1] and re.search(
         r"GB, [\d.]+ MB/s, elapsed [\d.]+ s, ETA .*, RSS [\d.]+ GB$", progress[-1]
     )
@@ -719,7 +768,7 @@ def test_progress_goes_to_stderr_and_the_summary_to_stdout(cli_run, mini_plan_):
     sizes = dict(item.rsplit(" ", 1) for item in s["files"].split(", "))
     assert sizes == {name: str((cli_run[0] / name).stat().st_size) for name in FILES}
     assert f"{PACK_FILE} bfp8_b" in s["tensors"] and f"{ENGRAM_FILE} I8 2" in s["tensors"]
-    n = len(mini_plan_.pack) + len(mini_plan_.engram) + 5
+    assert f"{CODED_FILE} coded {len(coded_plan_.entries)}" in s["tensors"]
     assert s["items"] == f"converted {n}, skipped 0, re-hashed 0, mismatches 0"
     assert re.fullmatch(r"(\w+ [\d.]+ s, )+total [\d.]+ s", s["elapsed"]) and "convert" in s["elapsed"]
     assert re.fullmatch(r"[\d.]+ MB/s", s["throughput"])
@@ -732,7 +781,7 @@ def _env(monkeypatch, sources: Path, model: Path) -> None:
     monkeypatch.setenv("TTIOM_MODEL_DIR", str(model))
 
 
-# ~37 MiB: one full build at --jobs 3, at the floor of SHAPE.
+# ~53.3 MiB: one full build at --jobs 3, at the floor of SHAPE.
 def test_no_subcommand_builds_from_the_env_vars_and_jobs_3_gives_the_same_bytes(
     sources, ref_bytes, tmp_path, monkeypatch, mini_profile, capsys
 ):
@@ -767,5 +816,8 @@ def test_help_and_the_other_subcommands_still_parse(capsys, monkeypatch):
         monkeypatch.delenv(name, raising=False)  # so a misread sys.argv fails instead of building from machine.env
     monkeypatch.setattr(sys, "argv", ["ttiom-convert", "--help"])
     assert cli.main() == 0
-    assert "build" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "build" in out and "strata" in out and "verify" in out
+    assert "coded-pack" not in out  # build writes the Coded Pack
+    assert cli.main(["coded-pack"]) == 2  # build, which takes no positional argument
     assert cli.main(["build", "--jobs", "0"]) == 2

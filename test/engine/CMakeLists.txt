@@ -62,8 +62,8 @@ ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device L
 # Its make_backend cases open the loader fixtures' Model Directories.
 set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
-# build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack: it reads only the real model's headers and
-# fails at step moe, before the device; host like host_engine_passkey. A suite of its own, because host_engine_process
+# build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack: it reads only the real model's manifest and
+# fails at step model_dir, before the device; host like host_engine_passkey. A suite of its own, because host_engine_process
 # runs without the model.
 ttiom_add_test(NAME host_engine_startup COMMAND test_engine --test-suite=startup LABEL host NEEDS TTIOM_MODEL_DIR)
 ttiom_add_test(NAME host_engine_sessions COMMAND test_engine --test-suite=sessions LABEL host)

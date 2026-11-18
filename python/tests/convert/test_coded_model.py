@@ -33,7 +33,7 @@ def model_dir() -> Path:
     d = paths.model_dir()
     manifest = d / "manifest.json"
     if not manifest.exists() or CODED not in [f["name"] for f in json.loads(manifest.read_text())["files"]]:
-        pytest.skip(f"{manifest} does not list {CODED}; it is written by ttiom-convert coded-pack")
+        pytest.skip(f"{manifest} does not list {CODED}; it is written by ttiom-convert build")
     return d
 
 

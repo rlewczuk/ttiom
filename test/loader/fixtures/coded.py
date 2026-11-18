@@ -1,23 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The synthetic Coded Pack (docs/formats.md § Coded Pack) for CodedPack, its broken variants and model-coded/.
+"""The synthetic Coded Pack (docs/formats.md § Coded Pack) for CodedPack and ModelDir, and its broken variants.
 
-Runs after the PACK part (and MODELDIR's, in the full set), whose Device Pack it belongs to: it reads general.name,
-the two config strings and the expert counts from that file. Pages follow § Page layout, built with numpy from
-random `.weight` bytes and `.scale` bytes in 3-252, never through the converter.
+Runs after the PACK part, whose Device Pack it belongs to: it reads general.name, the two config strings and the
+expert counts from that file; in the full set, before MODELDIR's, which lists it. Pages follow § Page layout, built
+with numpy from random `.weight` bytes and `.scale` bytes in 3-252, never through the converter.
 
-- With --only-pack: OUT/model/coded-pack.gguf only, beside the Device Pack (the Expert Cache's tests).
-- Otherwise: OUT/model-coded/, hard links of every OUT/model/ file, the Coded Pack and its own manifest.json
-  (version [1, 1], 8 entries), so model/ stays the directory without it; and OUT/coded-variants/<case>.gguf at
-  the mini shape, each opened against pack-variants/minor.gguf.
+- OUT/model/coded-pack.gguf, beside the Device Pack.
+- Without --only-pack also OUT/coded-variants/<case>.gguf at the mini shape, each opened against
+  pack-variants/minor.gguf.
 
 record["coded"]: path, size, data_offset, layers, experts, page_bytes, tensors (name, n, k, pages, source,
-source_file, offset, size, checksum), expert_regions, variants. record["modeldir_coded"]: as record["modeldir"]
-for model-coded/.
+source_file, offset, size, checksum), expert_regions, variants.
 """
 
 import argparse
-import json
-import os
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -25,7 +21,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from . import common, modeldir, pack
+from . import common, pack
 
 V = gguf.GGUFValueType
 ARCH = "ttiom-coded"
@@ -141,7 +137,7 @@ def write(args: argparse.Namespace, record: dict) -> None:
     shape = {"layers": args.layers, "experts": args.experts, "hidden": args.hidden, "intermediate": args.intermediate}
     keys = pack_keys(out / "model" / "device-pack.gguf")
     build = Build(keys, make_tensors(shape, np.random.default_rng(SEED)), {})
-    path = out / ("model" if args.only_pack else "model-coded") / NAME
+    path = out / "model" / NAME
     described = write_build(build, path, out)
 
     tensors = []
@@ -185,45 +181,6 @@ def write(args: argparse.Namespace, record: dict) -> None:
         "expert_regions": regions,
         "variants": {} if args.only_pack else write_variants(out),
     }
-    if not args.only_pack:
-        write_model_coded(out, record)
-
-
-def write_model_coded(out: Path, record: dict) -> None:
-    """model-coded/: model/'s files as hard links, the Coded Pack, and model/'s manifest with its entry added."""
-    source, target = out / "model", out / "model-coded"
-    for path in source.iterdir():
-        if path.name != "manifest.json":
-            os.link(path, target / path.name)
-    manifest = json.loads((source / "manifest.json").read_text(encoding="utf-8"))
-    coded = target / NAME
-    size = coded.stat().st_size
-    checksum = common.cs_file(coded, 0, D).hex()
-    manifest["version"] = [1, 1]
-    manifest["files"].append(
-        {
-            "name": NAME,
-            "role": "coded-pack",
-            "format": ARCH,
-            "version": [1, 0],
-            "size": size,
-            "checksum": checksum,
-            "covers": "header",
-            "header_bytes": D,
-            "sources": [],
-        }
-    )
-    (target / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    for path in (coded, target / "manifest.json"):
-        path.chmod(0o444)
-
-    described = dict(record["modeldir"])
-    described["files"] = [
-        *record["modeldir"]["files"],
-        {"name": NAME, "size": size, "covers": "header", "checksum": checksum, "header_bytes": D},
-    ]
-    assert described["ignored"] == modeldir.IGNORED
-    record["modeldir_coded"] = described
 
 
 # Variants: each breaks one rule of CodedPack::open on a fresh mini build, opened against the mini Device Pack.

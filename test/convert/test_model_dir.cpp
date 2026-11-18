@@ -68,6 +68,6 @@ TEST_SUITE("host") {
             CHECK(std::count(values.begin(), values.end(), 1.0) == 1);
         }
         CHECK(reported == listed);
-        CHECK(listed.size() == 7);
+        CHECK(listed.size() == 8);
     }
 }

@@ -3,7 +3,7 @@
 // The Hot Experts' FFN of one layer on the device (002-ENGINE/DEVEXP): for each row, the gate-weighted sum of its
 // Hot picks' expert outputs, computed from the Expert Cache's Coded Form slot tensors, its GEMMs
 // ttiom::ops::mxfp4_matmul over the Coded Pack's pages (004-IQUANTS/CODED-FFN). A host part writes the pick tables
-// (MoE route) and a device part enqueues the FFN (MoE hot); docs/architecture.md §§ 1.5, 3.4, 4.3, 5.2, 5.5.
+// (MoE route) and a device part enqueues the FFN (MoE hot); docs/architecture.md §§ 1.5, 3.4, 4.3, 5.2, 5.4.
 
 #pragma once
 

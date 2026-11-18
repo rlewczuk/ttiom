@@ -260,7 +260,7 @@ struct Mxfp4MatmulDeviceOperation {
         return *args.out;
     }
 
-    // DESIGN's key (docs/architecture.md § 5.5): the mode, the shapes and out's dtype; never the mask or index
+    // DESIGN's key (docs/architecture.md § 5.4): the mode, the shapes and out's dtype; never the mask or index
     // values, which the kernels read on the device.
     static ttsl::hash::hash_t compute_program_hash(const operation_attributes_t& attrs, const tensor_args_t& args) {
         return ttsl::hash::hash_objects_with_default_seed(

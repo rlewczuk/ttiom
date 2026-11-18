@@ -149,8 +149,7 @@ private:
 };
 
 // HotExpertFfn over the Coded Pack's pages (docs/architecture.md § 5.4), the Cold Experts' FFN and MOE's own
-// device work. The constructor asks for the Coded Pack, so a Model Directory without one fails here, at startup step
-// moe, before the device opens.
+// device work.
 class RealBackend final : public Backend {
 public:
     RealBackend(const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config) :

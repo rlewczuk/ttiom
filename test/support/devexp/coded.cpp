@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 namespace ttiom::test::devexp {
@@ -162,6 +164,33 @@ Matrix decode_coded(std::span<const std::byte> pages, int rows, int cols) {
         }
     }
     return Matrix{std::move(w), rows, cols};
+}
+
+std::map<int, Expert> decode_coded_experts(const CodedPack& pack, int layer, std::span<const int> experts) {
+    std::vector<Expert> decoded(experts.size());
+    std::atomic<std::size_t> next{0};
+    std::vector<std::thread> threads;
+    for (std::size_t t = 0; t < std::min<std::size_t>(16, experts.size()); ++t) {
+        threads.emplace_back([&] {
+            for (std::size_t i = next++; i < experts.size(); i = next++) {
+                const CodedExpert& e = pack.expert(layer, experts[i]);
+                for (int m = 0; m < 3; ++m) {
+                    const CodedMatrix& t = e.matrices[m];
+                    io::AlignedBuffer buf;
+                    Matrix w = decode_coded(pack.read(t.bytes, buf), static_cast<int>(t.n), static_cast<int>(t.k));
+                    (m == 0 ? decoded[i].gate : m == 1 ? decoded[i].up : decoded[i].down) = std::move(w);
+                }
+            }
+        });
+    }
+    for (std::thread& t : threads) {
+        t.join();
+    }
+    std::map<int, Expert> out;
+    for (std::size_t i = 0; i < experts.size(); ++i) {
+        out.emplace(experts[i], std::move(decoded[i]));
+    }
+    return out;
 }
 
 std::vector<std::byte> make_coded_pages(int rows, int cols, std::uint64_t seed) {

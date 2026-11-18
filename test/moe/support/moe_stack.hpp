@@ -41,8 +41,8 @@ struct MoeStepOptions {
     placement::Config
         placement{};   // profile.shipped_only and read_only are forced on; empty shipped: the Model Directory's
     MoeOptions moe{};  // STEP
-    ExpertCacheConfig cache{};
-    int pool_size = 8;  // the pool's CPUs: the first pool_size CPUs of the affinity other than 0 and 1
+    ExpertCacheConfig cache{};  // its form is forced: the kit always runs Coded Form
+    int pool_size = 8;          // the pool's CPUs: the first pool_size CPUs of the affinity other than 0 and 1
     placement::TraceRecorder* trace = nullptr;  // outlives the kit
 };
 

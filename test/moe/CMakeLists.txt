@@ -28,8 +28,9 @@ ttiom_add_test(NAME moe_step_host COMMAND test_moe_step_host LABEL host)
 
 # The device case of MoeStep with real stages at two layers: a forced mixed placement, no allocation inside a step,
 # and no buffer in a capture's transients; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
-# 17-18 s quiet (load 3-9, io full avg60 3-5, 2026-11-17), 80 s with 6 direct readers on /v/data1 (io full avg60
-# 48-66): its three 2-layer opens (3.2-3.5 s -> 12-13 s) and the Open case's initial load (1.3 s -> 37 s) read the
+# 14.6-16.4 s (load 7.0-11.6, io full avg60 1.1-5.5, 2026-11-18; the 100-row chunk's graph dram peak 82 MiB,
+# 85983232 B, against the 600 MiB transient reserve), 80 s with 6 direct readers on /v/data1 (io full avg60 48-66,
+# Native Form): its three 2-layer opens (3.2-3.5 s -> 12-13 s) and the Open case's initial load (1.3 s -> 37 s) read the
 # model files with O_DIRECT; killed at 180 s once at io full avg60 ~78, load 33 (opens 41 s and 53 s). TIMEOUT 450
 # holds it under load.
 add_executable(test_moe_device
@@ -52,9 +53,9 @@ set_property(TEST moe_device APPEND PROPERTY ENVIRONMENT_MODIFICATION TT_METAL_T
 
 # MoeStep's hook phases called directly at dense-fast's layers on golden s2's rows and REF-ISTA's dumps, under the
 # forced placements all Hot, mixed and all Cold, and budget 0 against all Cold bit for bit (002-ENGINE/MOE/DIRECT).
-# Exits 77 while $TTIOM_MODEL_DIR holds no manifest.json. 5.3 min on a quiet machine (all Hot 4.2 min, of it the
-# emulation 3.2 min), peak RSS ~22 GB. Writes nothing but tt-metal's kernel cache and logs; reads the Device Pack's
-# picked experts and the ISTA shards through the page cache. Run as its own job:
+# Exits 77 while $TTIOM_MODEL_DIR holds no manifest.json. 131 s (load 4.4 -> 9.5, io full avg60 1.7 -> 8.0,
+# 2026-11-18; all Hot 106 s, of it the emulation's threaded decode and sums 75 s), peak RSS 21.8 GB. Writes nothing
+# but tt-metal's kernel cache and logs; reads the Coded Pack's picked experts and the ISTA shards. Run as its own job:
 #   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^moe_direct$'
 add_executable(test_moe_direct
         test_moe_direct.cpp
@@ -72,9 +73,10 @@ ttiom_add_test(NAME moe_direct COMMAND test_moe_direct
 # DENSE's PerLayer driver at dense-fast's layers on golden s2's three schedules, with a MoeStep serving the MoE phases
 # of the layer under test (LayerForwardHook), under the forced placements all Hot, mixed and all Cold: the picks and
 # gate weights at L bitwise the same under all three, every call at L to the MoeStep, and ffn.out against the golden
-# one printed (002-ENGINE/MOE/LAYERS). Exits 77 while $TTIOM_MODEL_DIR holds no manifest.json. 4.1 min on a quiet
-# machine (27 stacks, each ~3 s open, ≤ 3.5 s initial load, ~5 s of schedules), peak RSS ~19 GB. Writes nothing but tt-metal's kernel cache and logs; reads the Device Pack and the ISTA shards through
-# the page cache. Run as its own job:
+# one printed (002-ENGINE/MOE/LAYERS). Exits 77 while $TTIOM_MODEL_DIR holds no manifest.json. 127 s (load 7.6 ->
+# 4.3, io full avg60 7.2 -> 13.4, 2026-11-18; 27 stacks, each ≤ 3 s open, ≤ 4 s initial load, ≤ 1.1 s of
+# schedules), peak RSS 18.4 GB. Writes nothing but tt-metal's kernel cache and logs; reads the Device Pack's dense
+# tensors, the Coded Pack's experts and the ISTA shards. Run as its own job:
 #   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^moe_layers$'
 add_executable(test_moe_layers
         test_moe_layers.cpp
@@ -121,9 +123,10 @@ ttiom_add_test(NAME moe_repro_pools COMMAND test_moe_repro --test-case=pools LAB
 # across processes and pools, and per configuration "auto" both Hot and Cold picks, budget 0 none Hot. A pool larger
 # than the affinity's CPUs besides 0 and 1 is clamped to them, or skipped if that repeats a pool, each printed. Exit 77
 # while $TTIOM_MODEL_DIR holds no manifest.json or no pool is left.
-# moe_repro_fast: 12.7 min (load 3.9, io full avg60 5.4 at start), per configuration ~6 s open, 20 s "auto" initial
-# load, 34-71 s of schedules (pool 1 the slowest), peak RSS ~17.3 GiB. moe_repro_full: 6.3 min (load 1.3, io full
-# avg60 1.5 at start), per configuration ~22 s open, 13 s "auto" load, 16-20 s run, peak RSS ~77 GB. Each writes two
+# moe_repro_fast: 5.8 min (load 3.7 -> 4.0, io full avg60 11 -> 22, 2026-11-18), per configuration 4-5.4 s open,
+# 24-26 s "auto" initial load (1521 Coded Form experts), 6-27 s of schedules (pool 1 the slowest), peak RSS 19.3 GB.
+# moe_repro_full: 3.7 min (load 3.0 -> 3.6, io full avg60 17 -> 26, 2026-11-18), per configuration 11-13 s open,
+# 15.4 s "auto" load (966 experts), 5-17 s run, peak RSS 77.8 GB. Each writes two
 # digests under TMPDIR (< 1 MiB, removed on a pass) and tt-metal's kernel cache and logs. Run each as its own job:
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^moe_repro_fast$'
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^moe_repro_full$'
@@ -134,19 +137,18 @@ ttiom_add_test(NAME moe_repro_full COMMAND test_moe_repro --test-case=full
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 
 # The Epic's acceptance items 6 and 7 on 40-layer stacks with the "auto" budget (002-ENGINE/MOE/TIMING). Both exit 77
-# while $TTIOM_MODEL_DIR holds no manifest.json; peak RSS ~77 GB (overlap) and ~97 GB (initial_load), mostly the
+# while $TTIOM_MODEL_DIR holds no manifest.json; peak RSS 76 GB (overlap) and 98 GB (initial_load), mostly the
 # mapped ISTA shards. Besides tt-metal's kernel cache (0 warm), each writes tt-metal's generated/ logs, on a line of
 # their own (docs/TESTING_MANUAL.md § Test disk writes): ~2.5 MiB per stack open, 40 layers' programs.
 # - moe_overlap: Reproducible Mode decode after s2 with overlap = false, then with overlap; over the decode layer steps
-#   with Hot and Cold picks (3128 per run), the median layer_ms with overlap saves ≥ 0.7 × the median min(device_ms,
-#   cpu_ms). 175 s on a quiet machine (1-min load 9.5 → 4.6, io full avg60 1.0 → 8.2 during its own loads; margin
-#   0.31 ms); two routing traces of ~0.8 MB each under TMPDIR, removed on a pass (~1.7 MiB of
+#   with Hot and Cold picks (3660 per run), the median layer_ms with overlap saves ≥ 0.7 × the median min(device_ms,
+#   cpu_ms). 96 s (1-min load 2.8 → 4.7, io full avg60 20 → 30, 2026-11-18; margin 0.29 ms: layer_ms 3.173 → 2.322,
+#   min(device_ms, cpu_ms) 0.799); two routing traces of ~0.8 MB each under TMPDIR, removed on a pass (~1.7 MiB of
 #   its own; its logs ~5.3 MiB).
 # - moe_initial_load: requests during load_initial_experts(wait = false), pool 24 (clamped to the affinity's CPUs
-#   besides 0 and 1) and a slower Promotion pipeline (157 decode steps during the 57 s load): residency changing only
-#   in begin, no failed load, no step over 30 s.
-#   198 s on a quiet machine (1-min load 13.7 → 9.5, io full avg60 0.6 → 1.0); no file of its own (0 B; its
-#   logs ~2.6 MiB).
+#   besides 0 and 1) and a slower Promotion pipeline (162 decode steps during the 27 s load of 926 Coded Form
+#   experts): residency changing only in begin, no failed load, no step over 30 s.
+#   90 s (1-min load 3.5 → 19.3, io full avg60 22 → 13, 2026-11-18); no file of its own (0 B; its logs ~2.6 MiB).
 # Run each as its own job:
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^moe_overlap$'
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^moe_initial_load$'

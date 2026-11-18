@@ -70,6 +70,11 @@ placement::Config forced_profile(const ModelDir& dir, placement::Config c) {
     return c;
 }
 
+ExpertCacheConfig coded_cache(ExpertCacheConfig c) {
+    c.form = ExpertForm::coded;
+    return c;
+}
+
 }  // namespace
 
 const ModelDir& model_dir() {
@@ -92,7 +97,7 @@ const ModelDir& model_dir() {
 }
 
 MoeStepKit::MoeStepKit(const ModelDir& dir, const MoeStepOptions& o, std::vector<int> cpus) :
-    cache_(o.cache),
+    cache_(coded_cache(o.cache)),
     placement_(forced_profile(dir, o.placement)),
     pool_(std::make_unique<host::ThreadPool>(host::ThreadPoolOptions{.cpus = std::move(cpus)})),
     profile_(placement::UsageProfile::load(

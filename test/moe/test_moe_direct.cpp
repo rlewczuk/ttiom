@@ -3,10 +3,11 @@
 // MoeStep's hook phases called directly, without a LayerStack (002-ENGINE/MOE/DIRECT, the Epic's acceptance items 2
 // and 3): golden s2's calls at dense-fast's layers (4 decode steps, a Score Window of the last 16 prompt rows, the
 // 200-row prompt as one prefill chunk), one MoeStep per (layer, placement) with slots only at that layer. Checked:
-// the routed output against separate HotExpertFfn::run and ColdExpertFfn::run calls on the same split; all Hot
-// against the golden routed output, with DEVEXP's emulation as the yardstick; all Cold against REF-ISTA's dumps;
-// budget 0 against all Cold, bit for bit. REF-ISTA's full dumps hold the same rows as s2 (the "calls" case), so one
-// call set serves as both. TTIOM_MOE_DIRECT_LAYERS (a comma list) narrows the layers while developing.
+// the routed output against separate CodedHotExpertFfn::run and ColdExpertFfn::run calls on the same split; all Hot
+// against the golden routed output, with DEVEXP's emulation on the Coded Pack's experts as the yardstick; all Cold
+// against REF-ISTA's dumps; budget 0 against all Cold, bit for bit. REF-ISTA's full dumps hold the same rows as s2 (the
+// "calls" case), so one call set serves as both. TTIOM_MOE_DIRECT_LAYERS (a comma list) narrows the layers while
+// developing.
 
 #include <doctest/doctest.h>
 
@@ -37,21 +38,20 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "act_quant.hpp"
+#include "coded.hpp"
 #include "device_fixture.hpp"
 #include "emulation.hpp"
 #include "golden.hpp"
 #include "moe_stack.hpp"
 #include "ref_dump.hpp"
 #include "test_paths.hpp"
-#include "ttiom/devexp/hot_expert_ffn.hpp"
+#include "ttiom/devexp/coded_hot_expert_ffn.hpp"
 #include "ttiom/host/cold_expert_ffn.hpp"
-#include "ttiom/loader/device_pack.hpp"
-#include "ttiom/loader/io.hpp"
 
 namespace moe = ttiom::test::moe;
 namespace devexp = ttiom::test::devexp;
 namespace placement = ttiom::placement;
-using ttiom::HotExpertFfn;
+using ttiom::CodedHotExpertFfn;
 using ttiom::HotPick;
 using ttiom::MoeStep;
 using ttiom::dense::Mode;
@@ -73,7 +73,7 @@ constexpr int kChunk = 256;
 constexpr int kPromptRows = 200;  // s2's prompt
 constexpr int kScoreRows = 16;
 constexpr int kColdSlots = 14;
-constexpr int kEmulationGroup = 33;  // experts unpacked at a time (~5 GB), as test_devexp_model.cpp does
+constexpr int kEmulationGroup = 33;  // experts decoded at a time (~5 GB), as test_devexp_model.cpp does
 constexpr double kHostBound = 1e-3;
 constexpr double kGoldenMargin = 0.02;
 
@@ -364,14 +364,14 @@ std::unique_ptr<moe::MoeStepKit> forced_kit(int layer, const std::vector<int>& e
     return kit({.moe = {.forced = moe::forced_placement(hot)}});
 }
 
-// The test's own HotExpertFfn for a placement's slot counts at the selected layers (allocate_scan needs each
+// The test's own CodedHotExpertFfn for a placement's slot counts at the selected layers (allocate_scan needs each
 // layer's exact count), allocated before the placement's first prepare().
-std::unique_ptr<HotExpertFfn> host_hot_ffn(std::vector<int> (*placement)(int)) {
+std::unique_ptr<CodedHotExpertFfn> host_hot_ffn(std::vector<int> (*placement)(int)) {
     std::vector<std::uint16_t> slots(kLayers, 0);
     for (const int l : layers()) {
         slots[l] = static_cast<std::uint16_t>(placement(l).size());
     }
-    auto f = std::make_unique<HotExpertFfn>(device(), kChunk);
+    auto f = std::make_unique<CodedHotExpertFfn>(device(), kChunk);
     f->allocate_scan(slots);
     return f;
 }
@@ -404,7 +404,7 @@ struct LayerRun {
     std::uint16_t slots = 0;
 };
 
-LayerRun run_placement(int layer, const std::vector<int>& experts, HotExpertFfn* hot_ffn, Times& times) {
+LayerRun run_placement(int layer, const std::vector<int>& experts, CodedHotExpertFfn* hot_ffn, Times& times) {
     CAPTURE(layer);
     LayerRun run;
     const auto t0 = Clock::now();
@@ -494,32 +494,16 @@ void note(Worst& w, const LayerRun& r) {
 
 // ---- The emulation of the all-Hot calls
 
-ttiom::test::devexp::Expert unpack_expert(int layer, int expert) {
-    const ttiom::DevicePack& pack = moe::model_dir().device_pack();
-    const ttiom::PackExpert& e = pack.expert(layer, expert);
-    devexp::Expert out;
-    for (int m = 0; m < 3; ++m) {
-        const ttiom::PackTensor& t = e.matrices[m];
-        ttiom::io::AlignedBuffer buf;
-        const auto pages = pack.read(t.bytes, buf);
-        const devexp::Matrix w =
-            devexp::unpack(pages, t.format, static_cast<int>(t.shape[1]), static_cast<int>(t.shape[2]));
-        (m == 0 ? out.gate : m == 1 ? out.up : out.down) = w;
-    }
-    return out;
-}
-
-// Per call: the emulation's routed output of all its picks, from experts unpacked from the Device Pack, U in groups
-// of 33.
+// Per call: the emulation's routed output of all its picks, from the Coded Pack's experts (the device's exact FP4
+// weights), decoded U in groups of 33.
 std::vector<std::vector<float>> emulate(int layer, const std::vector<Call>& cs) {
     const std::vector<int> u = picked(layer);
     std::vector<std::vector<devexp::Pick>> picks(cs.size());
     std::vector<std::vector<float>> outputs(cs.size());
     for (std::size_t g0 = 0; g0 < u.size(); g0 += kEmulationGroup) {
-        std::map<int, devexp::Expert> group;
-        for (std::size_t i = g0; i < std::min(u.size(), g0 + kEmulationGroup); ++i) {
-            group.emplace(u[i], unpack_expert(layer, u[i]));
-        }
+        const std::size_t n = std::min<std::size_t>(kEmulationGroup, u.size() - g0);
+        const std::map<int, devexp::Expert> group =
+            devexp::decode_coded_experts(moe::model_dir().coded_pack(), layer, std::span(u).subspan(g0, n));
         for (std::size_t ci = 0; ci < cs.size(); ++ci) {
             const Call& c = cs[ci];
             std::vector<devexp::Pick> here;

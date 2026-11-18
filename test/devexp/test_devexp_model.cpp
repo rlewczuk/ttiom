@@ -10,7 +10,6 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cstddef>
@@ -23,7 +22,6 @@
 #include <set>
 #include <span>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -158,18 +156,6 @@ Expert unpack_native(int layer, int expert) {
     return out;
 }
 
-Expert decode_coded_expert(int layer, int expert) {
-    const CodedExpert& e = coded_pack().expert(layer, expert);
-    Expert out;
-    for (int m = 0; m < 3; ++m) {
-        const CodedMatrix& t = e.matrices[m];
-        io::AlignedBuffer buf;
-        const Matrix w = decode_coded(coded_pack().read(t.bytes, buf), static_cast<int>(t.n), static_cast<int>(t.k));
-        (m == 0 ? out.gate : m == 1 ? out.up : out.down) = w;
-    }
-    return out;
-}
-
 // The two implementations: the FFN, the cache of their pack, the host decode of an expert's pages and the per-pick
 // bound (Native Form: 0.05 in bfp8_b-only layers, 0.5 where a bfp4_b matrix rounds the weights again; Coded Form is
 // the checkpoint's FP4 values exactly, 0.05 everywhere).
@@ -193,27 +179,8 @@ struct CodedForm {
     static std::unique_ptr<ExpertCache> cache(const placement::Placement& placement) {
         return std::make_unique<ExpertCache>(device(), coded_pack(), placement, ExpertCacheConfig{});
     }
-    // On up to 16 threads: one-threaded, decode_coded held these cases at one core (coded full a 199 s, against
-    // full a's 57 s).
     static std::map<int, Expert> experts(int layer, const std::vector<int>& group) {
-        std::vector<Expert> decoded(group.size());
-        std::atomic<std::size_t> next{0};
-        std::vector<std::thread> threads;
-        for (std::size_t t = 0; t < std::min<std::size_t>(16, group.size()); ++t) {
-            threads.emplace_back([&] {
-                for (std::size_t i = next++; i < group.size(); i = next++) {
-                    decoded[i] = decode_coded_expert(layer, group[i]);
-                }
-            });
-        }
-        for (std::thread& t : threads) {
-            t.join();
-        }
-        std::map<int, Expert> out;
-        for (std::size_t i = 0; i < group.size(); ++i) {
-            out.emplace(group[i], std::move(decoded[i]));
-        }
-        return out;
+        return decode_coded_experts(coded_pack(), layer, group);
     }
     static double pick_bound(bool /*bfp8_only*/) { return 0.05; }
 };

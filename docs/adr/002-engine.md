@@ -2,6 +2,7 @@
 
 ## Two variants per Routed Expert
 _Amended by: docs/adr/004-iquants.md, "A Routed Expert's Device Variant also exists in Coded Form"_
+_Amended by: docs/adr/retire-native.md, "Routed Experts' Device Variants exist only in Coded Form"_
 
 _Issue: 002-ENGINE_
 
@@ -15,6 +16,7 @@ All device weights are converted from the original FP8/FP4 checkpoint rather tha
 
 ## Device Variants are frozen in a Device Pack
 _Amended by: docs/adr/004-iquants.md, "Coded Form Device Variants are frozen in a Coded Pack"_
+_Amended by: docs/adr/retire-native.md, "The Device Pack holds no Routed Experts"_
 
 _Issue: 002-ENGINE_
 
@@ -64,6 +66,7 @@ Each tt-metal fix is on its own `ttiom/<slug>` branch, cut from the upstream com
 
 ## IQ2_XXS Device Variants stay bfp4_b
 _Amended by: docs/adr/004-iquants.md, "Coded Form Routed Experts are lossless"_
+_Superseded by: docs/adr/retire-native.md, "Routed Experts' Device Variants exist only in Coded Form"_
 
 _Issue: 002-ENGINE/PRECISION-ADOPT_
 

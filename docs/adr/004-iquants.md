@@ -1,6 +1,7 @@
 # On-device dequantization of Hot Experts
 
 ## A Routed Expert's Device Variant also exists in Coded Form
+_Superseded by: docs/adr/retire-native.md, "Routed Experts' Device Variants exist only in Coded Form"_
 
 _Issue: 004-IQUANTS_
 
@@ -13,6 +14,7 @@ _Issue: 004-IQUANTS_
 Amends `docs/adr/002-engine.md`, "IQ2_XXS Device Variants stay bfp4_b": in Coded Form every Routed Expert is lossless at 18,800,640 B in every layer, less than the 19.9 MB of an all-bfp4_b Hot Expert, so the bfp4_b rule stays for Native Form only. Evidence: `default` KL 0.0788 against Native Form's 0.0851 on the same build (top-1 89.43 against 88.89 %).
 
 ## Coded Form Device Variants are frozen in a Coded Pack
+_Amended by: docs/adr/retire-native.md, "The Device Pack holds no Routed Experts"_
 
 _Issue: 004-IQUANTS_
 

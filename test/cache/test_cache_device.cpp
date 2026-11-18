@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The Expert Cache on the device, over the synthetic Device Pack: page placement byte for
+// The Expert Cache on the device, over the synthetic Coded Pack: page placement byte for
 // byte, allocation, the budget of 0 and the initial load (002-ENGINE/CACHE acceptance).
 
 #include <doctest/doctest.h>
@@ -35,7 +35,6 @@
 #include "device_fixture.hpp"
 #include "placement_test.hpp"
 #include "ttiom/dense/device.hpp"
-#include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/placement/strata_policy.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
@@ -45,37 +44,6 @@ using namespace std::chrono_literals;
 using ttiom::test::dense::device;
 
 namespace {
-
-inline const char* const kDevicePackFile = "model/device-pack.gguf";
-
-inline const DevicePack& pack() {
-    static const DevicePack opened = DevicePack::open(fixture("model/device-pack.gguf"));
-    return opened;
-}
-
-// The record's entry of a matrix (0 gate w1, 1 up w3, 2 down w2) in record[part]: pack or coded.
-inline const nlohmann::json& tensor_record(int layer, int expert, int matrix, const char* part = "pack") {
-    static const char* const names[3] = {"w1", "w3", "w2"};
-    const std::string name =
-        "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + names[matrix] + ".weight";
-    for (const auto& t : record()[part]["tensors"]) {
-        if (t["name"] == name) {
-            return t;
-        }
-    }
-    throw std::runtime_error(name + ": not in record.json");
-}
-
-// The matrix's payload, read from the file by the record's offset and size.
-inline std::vector<std::byte> pack_bytes(
-    int layer, int expert, int matrix, const char* part = "pack", const char* file = kDevicePackFile) {
-    const auto& t = tensor_record(layer, expert, matrix, part);
-    std::vector<std::byte> bytes(t["size"].get<std::size_t>());
-    std::ifstream f(fixture(file), std::ios::binary);
-    f.seekg(t["offset"].get<std::streamoff>());
-    f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    return bytes;
-}
 
 ExpertCacheConfig device_config() {
     ExpertCacheConfig config;
@@ -90,23 +58,21 @@ std::pair<std::uint64_t, std::uint64_t> allocated() {
         a->get_statistics(tt::tt_metal::BufferType::L1).total_allocated_bytes};
 }
 
-// The slot's pages of one matrix, read back on CQ0 (after the made_hot wait); part: record.json's pack or coded.
-std::vector<std::byte> read_slot(const ExpertCache& cache, int layer, int matrix, int slot, const char* part = "pack") {
+// The slot's pages of one matrix, read back on CQ0 (after the made_hot wait).
+std::vector<std::byte> read_slot(const ExpertCache& cache, int layer, int matrix, int slot) {
     const SlotTensors& t = cache.slots(layer);
     const ttnn::Tensor& tensor = matrix == 0 ? t.gate : matrix == 1 ? t.up : t.down;
-    const std::size_t bytes = tensor_record(layer, 0, matrix, part)["size"].get<std::size_t>();
+    const std::size_t bytes = coded_record(layer, 0, matrix)["size"].get<std::size_t>();
     std::vector<std::byte> out(bytes);
     ttnn::copy_to_host(
         device().mesh_command_queue(0), tensor, out.data(), tt::tt_metal::BufferRegion(slot * bytes, bytes), true);
     return out;
 }
 
-ttnn::Tensor device_tensor(ttnn::DataType dtype, const ttnn::Shape& shape) {
+ttnn::Tensor device_tensor(ttnn::DataType dtype, ttnn::Layout layout, const ttnn::Shape& shape) {
     return ttnn::create_device_tensor(
         tt::tt_metal::TensorSpec(
-            shape,
-            tt::tt_metal::TensorLayout(
-                dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{})),
+            shape, tt::tt_metal::TensorLayout(dtype, tt::tt_metal::PageConfig(layout), tt::tt_metal::MemoryConfig{})),
         &device());
 }
 
@@ -116,7 +82,7 @@ std::vector<std::byte> to_host(const ttnn::Tensor& t, std::size_t bytes) {
     return out;
 }
 
-void check_hot_slots(const ExpertCache& cache, const std::vector<std::set<int>>& hot, bool coded = false) {
+void check_hot_slots(const ExpertCache& cache, const std::vector<std::set<int>>& hot) {
     for (int l = 0; l < kLayers; ++l) {
         std::set<int> seen;
         for (int e = 0; e < kExperts; ++e) {
@@ -128,9 +94,7 @@ void check_hot_slots(const ExpertCache& cache, const std::vector<std::set<int>>&
             CHECK(seen.insert(s).second);
             for (int m = 0; m < 3; ++m) {
                 INFO("layer " << l << " expert " << e << " slot " << s << " matrix " << m);
-                CHECK(
-                    read_slot(cache, l, m, s, coded ? "coded" : "pack") ==
-                    (coded ? coded_bytes(l, e, m) : pack_bytes(l, e, m)));
+                CHECK(read_slot(cache, l, m, s) == coded_bytes(l, e, m));
             }
         }
     }
@@ -224,10 +188,11 @@ TEST_SUITE("device") {
         // The cache reads the pack from memory, so that it does not wait on O_DIRECT reads of the fixtures' disk
         // (21.6 s with /v/data2 saturated; 002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO). FileReader stays covered by
         // host_cache and "the initial load…".
-        MemoryReader reader(fixture("model/device-pack.gguf"));
-        ExpertCache cache(device(), pack(), placement, device_config(), &reader);
+        MemoryReader reader(fixture(kCodedPackFile));
+        ExpertCache cache(device(), coded_pack(), placement, device_config(), &reader);
         const auto constructed = allocated();
         CHECK(constructed.first > before.first);
+        CHECK(constructed.second == before.second);
         const auto hot = random_changes(cache, placement);
         CHECK(allocated() == constructed);
         check_hot_slots(cache, hot);
@@ -241,7 +206,7 @@ TEST_SUITE("device") {
             }
         }
         const auto placement = make_placement({7, 7, 7, 7}, loads);
-        ExpertCache cache(device(), pack(), placement, device_config());
+        ExpertCache cache(device(), coded_pack(), placement, device_config());
         std::mutex mu;
         std::vector<InitialLoadReport> reports;
         const auto start = Clock::now();
@@ -294,9 +259,10 @@ TEST_SUITE("device") {
     TEST_CASE("with cache.budget_mib = 0 there are no slots: every expert is Cold and nothing is allocated") {
         ExpertCacheConfig config = device_config();
         config.budget_mib = 0;
-        placement::Budgets budgets = ExpertCache::budgets(device(), pack(), config);
+        placement::Budgets budgets = ExpertCache::budgets(device(), coded_pack(), config);
         CHECK(budgets.cache_bytes == 0);
         REQUIRE(budgets.slot_bytes.size() == kLayers);
+        CHECK(budgets.slot_bytes == ExpertCache::slot_bytes(coded_pack()));
         // The policy's shape is 40 Backbone layers; the fixture's 4 repeat.
         while (budgets.slot_bytes.size() < placement::kLayers) {
             const std::uint64_t bytes = budgets.slot_bytes[budgets.slot_bytes.size() % kLayers];
@@ -317,7 +283,7 @@ TEST_SUITE("device") {
         p.spare.resize(kLayers);
 
         const auto before = allocated();
-        ExpertCache cache(device(), pack(), p, config);
+        ExpertCache cache(device(), coded_pack(), p, config);
         CHECK(allocated() == before);
         int calls = 0;
         cache.start_initial_load([&](const InitialLoadReport& r) {
@@ -339,7 +305,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("under \"auto\" the budget is the free DRAM minus cache.reserve_mib") {
         const ExpertCacheConfig config = device_config();
-        const placement::Budgets budgets = ExpertCache::budgets(device(), pack(), config);
+        const placement::Budgets budgets = ExpertCache::budgets(device(), coded_pack(), config);
         // ARCH § 4.1 (E4): 8 banks of 4,272,341,376 B after open, less the default trace region
         const std::uint64_t usable =
             (8 * std::uint64_t{4'272'341'376}) - ttiom::dense::DeviceConfig{}.trace_region_bytes;
@@ -357,20 +323,23 @@ TEST_SUITE("device") {
     // memory, because an O_DIRECT read of the machine-wide fixtures on a busy disk takes longer
     // than the CQ0 delay.
     TEST_CASE("fence: a device op enqueued before the commit that evicts an expert reads its original pages") {
-        constexpr int layer = 3;  // bfp8_b gate, up and down
+        constexpr int layer = 3;
         constexpr int needed = 50, most = 200;
-        const std::size_t gate_bytes = tensor_record(layer, 0, 0)["size"].get<std::size_t>();
-        MemoryReader reader(fixture("model/device-pack.gguf"));
-        ExpertCache cache(device(), pack(), make_placement({0, 0, 0, 1}, {{layer, 0}}), device_config(), &reader);
+        const std::size_t gate_bytes = coded_record(layer, 0, 0)["size"].get<std::size_t>();
+        MemoryReader reader(fixture(kCodedPackFile));
+        ExpertCache cache(device(), coded_pack(), make_placement({0, 0, 0, 1}, {{layer, 0}}), device_config(), &reader);
         cache.start_initial_load();
         cache.wait_initial_load();
         REQUIRE(cache.commit().size() == 1);
-        const ttnn::Tensor& slot = cache.slots(layer).gate;  // [1, 1, 512, 256]: the one slot
-        ttnn::Tensor probe = device_tensor(ttnn::DataType::BFLOAT8_B, ttnn::Shape({1, 1, 512, 256}));
-        ttnn::Tensor reference = device_tensor(ttnn::DataType::BFLOAT8_B, ttnn::Shape({1, 1, 512, 256}));
-        ttnn::Tensor x = device_tensor(ttnn::DataType::BFLOAT16, ttnn::Shape({1, 1, 4096, 4096}));
-        ttnn::Tensor w = device_tensor(ttnn::DataType::BFLOAT16, ttnn::Shape({1, 1, 4096, 4096}));
-        ttnn::Tensor y = device_tensor(ttnn::DataType::BFLOAT16, ttnn::Shape({1, 1, 4096, 4096}));
+        const ttnn::Tensor& slot = cache.slots(layer).gate;  // [1, 1, 64, 272]: the one slot
+        ttnn::Tensor probe =
+            device_tensor(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, 64, 272}));
+        ttnn::Tensor reference =
+            device_tensor(ttnn::DataType::UINT32, ttnn::Layout::ROW_MAJOR, ttnn::Shape({1, 1, 64, 272}));
+        const ttnn::Shape square({1, 1, 4096, 4096});
+        ttnn::Tensor x = device_tensor(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, square);
+        ttnn::Tensor w = device_tensor(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, square);
+        ttnn::Tensor y = device_tensor(ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, square);
         auto& cq0 = device().mesh_command_queue(0);
         auto matmuls = [&] {
             for (int i = 0; i < 40; ++i) {
@@ -446,23 +415,7 @@ TEST_SUITE("device") {
         CHECK(to_host(reference, gate_bytes) != to_host(probe, gate_bytes));  // the slot did change
     }
 
-    TEST_CASE(
-        "coded: after 500 random Promotions and Evictions every Hot slot holds its pages; the allocator is unchanged") {
-        const auto placement = make_placement(
-            {6, 6, 6, 6},
-            {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {0, 1}, {1, 1}, {2, 1}, {3, 1}, {0, 2}, {1, 2}, {2, 2}, {3, 2}});
-        const auto before = allocated();
-        MemoryReader reader(fixture(kCodedPackFile));  // as in the Native Form case above
-        ExpertCache cache(device(), coded_pack(), placement, device_config(), &reader);
-        const auto constructed = allocated();
-        CHECK(constructed.first > before.first);
-        CHECK(constructed.second == before.second);
-        const auto hot = random_changes(cache, placement);
-        CHECK(allocated() == constructed);
-        check_hot_slots(cache, hot, true);
-    }
-
-    TEST_CASE("coded: slot tensors are UINT32 ROW_MAJOR [1, S, P, 272] of 1,088-B pages, slot s at s * matrix bytes") {
+    TEST_CASE("slot tensors are UINT32 ROW_MAJOR [1, S, P, 272] of 1,088-B pages, slot s at s * matrix bytes") {
         // Layer 0: three slots loaded in order; slot s of each matrix is BufferRegion(s * bytes, bytes).
         const auto placement = make_placement({3, 1, 0, 2}, {{0, 7}, {0, 3}, {0, 30}, {1, 4}});
         ExpertCache cache(device(), coded_pack(), placement, device_config());
@@ -472,7 +425,6 @@ TEST_SUITE("device") {
         for (int l = 0; l < kLayers; ++l) {
             const SlotTensors& t = cache.slots(l);
             CAPTURE(l);
-            CHECK(t.form == ExpertForm::coded);
             CHECK(t.count == placement.slots[l]);
             if (t.count == 0) {
                 continue;
@@ -494,45 +446,10 @@ TEST_SUITE("device") {
         for (int s = 0; s < 3; ++s) {
             CHECK(cache.slot(0, experts[s]) == s);
             for (int m = 0; m < 3; ++m) {
-                CHECK(read_slot(cache, 0, m, s, "coded") == coded_bytes(0, experts[s], m));
+                CHECK(read_slot(cache, 0, m, s) == coded_bytes(0, experts[s], m));
             }
         }
-        CHECK(read_slot(cache, 1, 2, 0, "coded") == coded_bytes(1, 4, 2));
-    }
-
-    TEST_CASE("coded: with cache.budget_mib = 0 no slot tensor is allocated and every expert is Cold") {
-        ExpertCacheConfig config = device_config();
-        config.budget_mib = 0;
-        const placement::Budgets budgets = ExpertCache::budgets(device(), coded_pack(), config);
-        CHECK(budgets.cache_bytes == 0);
-        CHECK(budgets.slot_bytes == ExpertCache::slot_bytes(coded_pack()));
-        const auto before = allocated();
-        ExpertCache cache(device(), coded_pack(), make_placement({0, 0, 0, 0}), config);
-        CHECK(allocated() == before);
-        cache.start_initial_load();
-        for (int l = 0; l < kLayers; ++l) {
-            CHECK(cache.slots(l).count == 0);
-            CHECK(cache.slots(l).form == ExpertForm::coded);
-            for (int e = 0; e < kExperts; ++e) {
-                CHECK(cache.slot(l, e) == -1);
-            }
-        }
-    }
-
-    TEST_CASE("coded: HotExpertFfn refuses Coded Form slot tensors, naming the form") {
-        const auto placement = make_placement({1, 0, 0, 0});
-        ExpertCache cache(device(), coded_pack(), placement, device_config());
-        HotExpertFfn ffn(device(), 32);
-        ttnn::Tensor x, out;
-        try {
-            ffn.enqueue(0, cache.slots(0), x, out);
-            FAIL_CHECK("enqueued");
-        } catch (const std::invalid_argument& e) {
-            const std::string what = e.what();
-            CAPTURE(what);
-            CHECK(what.find("Coded Form") != std::string::npos);
-            CHECK(what.find("layer 0") != std::string::npos);
-        }
+        CHECK(read_slot(cache, 1, 2, 0) == coded_bytes(1, 4, 2));
     }
 }
 
@@ -576,8 +493,8 @@ TEST_SUITE("repeat-child") {
         ExpertCacheConfig config = device_config();
         config.io_threads = 2;
         // From memory, as in the 500-change case (5.0 s with /v/data2 saturated; 002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO).
-        MemoryReader reader(fixture("model/device-pack.gguf"));
-        ExpertCache cache(device(), pack(), repeat_placement(), config, &reader);
+        MemoryReader reader(fixture(kCodedPackFile));
+        ExpertCache cache(device(), coded_pack(), repeat_placement(), config, &reader);
         cache.start_initial_load();
         cache.wait_initial_load();
         cache.freeze();

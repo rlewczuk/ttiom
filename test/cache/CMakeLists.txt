@@ -56,8 +56,8 @@ set_tests_properties(device_cache PROPERTIES FIXTURES_REQUIRED cache_fixtures)
 ttiom_add_test(NAME device_cache_repeat COMMAND test_cache --test-suite=repeat LABEL device)
 set_tests_properties(device_cache_repeat PROPERTIES FIXTURES_REQUIRED cache_fixtures)
 
-# The real Device Pack ($TTIOM_MODEL_DIR); each exits 77 while it has no manifest.json. Opt-in (~12 s and
-# ~16 s, reading 14 GB and 20 GB from the SSD) and timing-sensitive, so they take both locks.
+# The real Coded Pack ($TTIOM_MODEL_DIR); each exits 77 while it has no manifest.json. Opt-in (~14 s and
+# ~15 s, reading 14 GB and 11 GB from the SSD) and timing-sensitive, so they take both locks.
 # model_cache_promotion's bounds (2% step slowdown, 80% of the SSD's rate) held at load 3 (1.4%, 97-101%) and
 # once at load 13-17 (1.35%), failed once at load 14 (3.6%), and fail beside another job on CPU 1, where a gate
 # close waits for a preempted write call (8.8 ms per step: 13%):

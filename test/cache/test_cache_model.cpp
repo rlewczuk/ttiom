@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The Expert Cache on the real Device Pack ($TTIOM_MODEL_DIR): the initial placement of the
+// The Expert Cache on the real Coded Pack ($TTIOM_MODEL_DIR): the initial placement of the
 // "auto" budget, and the Promotion throughput alone, end to end and beside a decode-like CQ0
 // loop (002-ENGINE/CACHE acceptance, model items). Each case exits 77 while the Model
 // Directory has no manifest.json.
@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -36,6 +37,7 @@
 #include "placement_test.hpp"
 #include "test_paths.hpp"
 #include "ttiom/cache/expert_cache.hpp"
+#include "ttiom/loader/coded_pack.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/placement/strata_policy.hpp"
 #include "ttiom/placement/usage_profile.hpp"
@@ -63,8 +65,10 @@ const std::filesystem::path& model_path() {
     return path;
 }
 
-const DevicePack& model_pack() {
-    static const DevicePack pack = DevicePack::open(model_path() / "device-pack.gguf");
+// The real Coded Pack, opened against the Device Pack, which is only its base.
+const CodedPack& coded_pack() {
+    static const DevicePack base = DevicePack::open(model_path() / "device-pack.gguf");
+    static const CodedPack pack = CodedPack::open(model_path() / "coded-pack.gguf", base);
     return pack;
 }
 
@@ -151,14 +155,13 @@ void pin_self(int cpu) {
 }  // namespace
 
 TEST_SUITE("model") {
-    // ~12 s: about 540 experts (14 GB) from the SSD, then 108 of them read back.
+    // ~14 s: about 765 experts (14 GB) from the SSD, then 153 of them read back.
     TEST_CASE("model pack: the \"auto\" budget's initial placement loads, and the promoted slots verify") {
-        const DevicePack& pack = model_pack();
         // DENSE, ENGRAM and MOE's buffers, as ARCH § 4.2 budgets them (plan Decision 22).
         const ttnn::Tensor others = device_tensor(
             ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, ttnn::Shape({1, 1, 18'240'815'104 / 2048 * 32, 32}));
         const ExpertCacheConfig config = model_config();
-        const placement::Budgets budgets = ExpertCache::budgets(device(), pack, config);
+        const placement::Budgets budgets = ExpertCache::budgets(device(), coded_pack(), config);
         MESSAGE("auto budget " << budgets.cache_bytes << " B (ARCH § 4.2: 15,174,552,576 B)");
         CHECK(budgets.cache_bytes >= 15'174'552'576ull * 99 / 100);
         CHECK(budgets.cache_bytes <= 15'174'552'576ull * 101 / 100);
@@ -174,7 +177,7 @@ TEST_SUITE("model") {
         }
         MESSAGE(slots << " slots, " << placement.loads.size() << " loads");
 
-        ExpertCache cache(device(), pack, placement, config);
+        ExpertCache cache(device(), coded_pack(), placement, config);
         std::optional<InitialLoadReport> report;
         std::mutex mu;
         const auto start = Clock::now();
@@ -211,7 +214,7 @@ TEST_SUITE("model") {
             REQUIRE(slot >= 0);
             const SlotTensors& t = cache.slots(p.layer);
             for (int m = 0; m < 3; ++m) {
-                const PackTensor& matrix = pack.expert(p.layer, p.expert).matrices[m];
+                const CodedMatrix& matrix = coded_pack().expert(p.layer, p.expert).matrices[m];
                 back.resize(matrix.bytes.size);
                 ttnn::copy_to_host(
                     cq0,
@@ -222,7 +225,7 @@ TEST_SUITE("model") {
                     tt::tt_metal::BufferRegion(slot * matrix.bytes.size, matrix.bytes.size),
                     true);
                 INFO(matrix.name << " in slot " << slot);
-                CHECK(pack.verify(matrix, back.span()));
+                CHECK(coded_pack().verify(matrix, back.span()));
             }
             ++verified;
         }
@@ -230,22 +233,24 @@ TEST_SUITE("model") {
         CHECK(verified >= 100);
     }
 
-    // ~16 s: 4 phases of 200 Promotions (≈ 5 GB each) and a decode-like loop of ~80 steps.
+    // ~15 s: 4 phases of 200 Promotions (≈ 3.8 GB each) and a decode-like loop of ~85 steps.
     TEST_CASE("promotion: throughput alone and end to end, and beside a decode-like CQ0 loop") {
-        const DevicePack& pack = model_pack();
         const ExpertCacheConfig config = model_config();
 
-        // SSD reads alone, as the pipeline reads them: O_DIRECT, one matrix in 16 MiB chunks.
+        // SSD reads alone, as the pipeline reads them (Pipeline::chunk_bytes): O_DIRECT, one matrix
+        // in chunks of the staging bytes rounded down to whole pages and alignment units.
         Phase ssd;
         {
-            const io::DirectReader reader(model_path() / "device-pack.gguf", true);
+            const io::DirectReader reader(model_path() / "coded-pack.gguf", true);
             REQUIRE(reader.direct());
-            io::AlignedBuffer buf(config.staging_bytes);
+            const std::size_t unit = std::lcm<std::size_t>(CodedPack::page_bytes, io::AlignedBuffer::alignment);
+            const std::size_t chunk = std::max(unit, config.staging_bytes / unit * unit);
+            io::AlignedBuffer buf(chunk);
             const auto start = Clock::now();
             for (int i = 0; i < 200; ++i) {
-                for (const PackTensor& t : pack.expert(i % kLayers, i / kLayers).matrices) {
-                    for (std::uint64_t off = 0; off < t.bytes.size; off += config.staging_bytes) {
-                        const auto n = std::min<std::uint64_t>(config.staging_bytes, t.bytes.size - off);
+                for (const CodedMatrix& t : coded_pack().expert(i % kLayers, i / kLayers).matrices) {
+                    for (std::uint64_t off = 0; off < t.bytes.size; off += chunk) {
+                        const auto n = std::min<std::uint64_t>(chunk, t.bytes.size - off);
                         REQUIRE(reader.read_into(t.bytes.offset + off, n, buf).size() == n);
                         ssd.bytes += n;
                     }
@@ -259,7 +264,7 @@ TEST_SUITE("model") {
         Phase writes;
         {
             StagingOnly staging;
-            ExpertCache cache(device(), pack, five_per_layer(), config, &staging);
+            ExpertCache cache(device(), coded_pack(), five_per_layer(), config, &staging);
             writes = promote_all(cache, 5);
         }
 
@@ -268,7 +273,7 @@ TEST_SUITE("model") {
         std::vector<double> latency;
         ExpertCacheStats e2e_stats;
         {
-            ExpertCache cache(device(), pack, five_per_layer(), config);
+            ExpertCache cache(device(), coded_pack(), five_per_layer(), config);
             e2e = promote_all(cache, 10, &latency);
             e2e_stats = cache.stats();
         }
@@ -414,7 +419,7 @@ TEST_SUITE("model") {
         Phase during;
         int steps_with_cache = 0;
         {
-            ExpertCache cache(device(), pack, five_per_layer(), config);
+            ExpertCache cache(device(), coded_pack(), five_per_layer(), config);
             std::vector<placement::Promotion> all;
             all.reserve(200);
             for (std::uint32_t i = 0; i < 200; ++i) {

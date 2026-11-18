@@ -28,7 +28,7 @@ Each timer is a scope on the Step Thread; an inner scope pauses the outer one, s
 | `sampling_ms` | host sampling (`temperature` > 0); a score request's host log-softmax and top-64 |
 | `other_ms` | the rest: request handling, events, a score window's logits copy |
 
-- **`engram_ms` in Decode** is layer 1's wait. `begin` issues both layers' reads at the step's head, and layer 1's rows are due at its `upload`, after A_0, routing, B_0 and `cold(0)` (≈ 2.3 ms); layer 14's come ≈ 40 ms later and never wait. The 48 rows a step reads are in the page cache or come from the SSD (nvme0) that also holds `device-pack.gguf`, which the Promotions read with O_DIRECT (≈ 0.6–0.9 GB/s over the first ≈ 190 steps after an 8,192-token prefill). Each reader hints all rows of its task with `POSIX_FADV_WILLNEED` before its preads, so a cold step's rows are in flight at once, and `cache.staging_mib` (1) caps each Promotion read at 8 requests of 128 KiB queued ahead of them. With 16 MiB reads and serial preads a cold step waited ≈ 11.5 ms (decode 7.52 tok/s), with the hint alone 3.75 ms, with both 0.11 ms (8.42 tok/s; ENGRAM-DECODE-WAIT's `runs-log.md`).
+- **`engram_ms` in Decode** is layer 1's wait. `begin` issues both layers' reads at the step's head, and layer 1's rows are due at its `upload`, after A_0, routing, B_0 and `cold(0)` (≈ 2.3 ms); layer 14's come ≈ 40 ms later and never wait. The 48 rows a step reads are in the page cache or come from the SSD (nvme0) that also holds the pack the Promotions read with O_DIRECT (≈ 0.6–0.9 GB/s over the first ≈ 190 steps after an 8,192-token prefill). Each reader hints all rows of its task with `POSIX_FADV_WILLNEED` before its preads, so a cold step's rows are in flight at once, and `cache.staging_mib` (1) caps each Promotion read at 8 requests of 128 KiB queued ahead of them. With 16 MiB reads and serial preads a cold step waited ≈ 11.5 ms (decode 7.52 tok/s), with the hint alone 3.75 ms, with both 0.11 ms (8.42 tok/s; ENGRAM-DECODE-WAIT's `runs-log.md`).
 - **A speed run repeated back to back finds its rows cached** (the greedy tokens are the same up to step ≈ 140–190), so its `engram_ms` is ≈ 0 whatever the reads cost. New prompts read new rows: a run after a file-scoped `POSIX_FADV_DONTNEED` on `engram.gguf` is the honest one. Prefill `engram_ms` tells them apart: ≈ 15 ms when the prompt's rows are cached, hundreds of ms when they are not.
 - **`cold_ms` and the pool size.** Decode `cold_ms` is DRAM-bound from 8 workers up: 44.7 ms per step at 14, 46.1 at 8, 48–49 at 6, 65–66 at 4 (ac0c34b), 42.0 at the default 16 against 42.7 at 14 (64fa5a7); prefill's scales with the workers (§ Host kernels, Pool size and placement).
 
@@ -45,6 +45,8 @@ Counts beside them: `writes`, `readbacks` (blocking reads) and `replays`. A deco
 
 ### Baseline
 
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
+
 2026-11-09, ttiom f532b88 on the RelWithDebInfo tt-metal packages 9d0df20ca0, this machine (PCIe Gen4 x4), quiet (1-min load under 8 before each engine); reports in `$TTIOM_DATA_DIR/eval/`.
 
 - `20261109-004653-speed` (default): prefill **70.5 tok/s**, decode **3.52 tok/s**, p50 284.1 ms. Per decode step: `device_a_ms` 231.1 (81 %), `cold_ms` 46.6 (16 %), `device_h_ms` 6.1, `sync_ms` 1.3, everything else under 0.2 each, `other_ms` 0.05; 139 writes, 41 readbacks, 81 replays. Prefill (8,192 tokens, 116.2 s): `cold_ms` 92.4 s (80 %), `device_a_ms` 15.5 s, `dispatch_ms` 7.4 s.
@@ -52,6 +54,8 @@ Counts beside them: `writes`, `readbacks` (blocking reads) and `replays`. A deco
 - `20261109-005208-speed` (`perf.sync_segments=true`): A_L 4.5–8.2 ms (median 5.2; layers 1 and 14 with the Engram add are the largest), B_L 0.86–2.1 ms (median 0.96), H 6.0 ms; Σ 272 ms of device time per step, against 1.0 / 0.21 / 3.8 ms in `docs/architecture.md` § 3.8.
 
 ### Transfers
+
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
 
 The writes by class come in a `diag` after each request's `final` (with `perf.breakdown` on, at `log.level` `info`), one per phase that ran: `{"id", "perf_writes": {"phase", "steps", "p", "l2", "l3", "e0", "e"}}`, each the mean writes per step (`docs/engine.md` § stdout/stderr events). In a speed report they are in `default/engine.stderr.jsonl` (`grep perf_writes`). The classes are `docs/architecture.md` § 3.7's: P the step tables, L2 the Hot pick tables (mask and weights), L3 the Cold sum staging, E0 the embedding rows, E the Engram rows; their sum is `writes`.
 
@@ -68,6 +72,8 @@ SYNC's runs (2026-11-09, ttiom on the RelWithDebInfo packages 9d0df20ca0, one en
 | `20261109-074333-speed` | L2 and L3 skip | 0.638 | 9.15 | 61.58 | 40 | 1 | 2 | 113.73 | 3.52 |
 
 ## Overlap gap (`scripts/overlap-gap`)
+
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
 
 How much a decode layer costs beyond its device work and its Cold Experts: per decode layer step L < 39,
 **gap = `layer_ms`(L) − (A_{L+1} + max(B_L, `cpu_ms`(L)))**, `layer_ms` and `cpu_ms` from the routing trace (`docs/architecture.md` § 1.5), A and B from `perf_layers` (§ Breakdown). A gap near 0 means the Step Thread adds nothing between the segments; the step is then bound by A + max(B, Cold).
@@ -136,6 +142,8 @@ Stream ceiling (`--stream`): 44.7 GB/s on 2-15 (14 threads), 44.4 GB/s on 0-15 (
 - The step from R = 7 (own rows) to R = 8 (then ggml's tiled path) was large: the tiled path costs the same from 8 to 16 rows (its weight unpacking dominates). The subsection below replaces that split.
 
 ### Every Cold Expert on the own rows (`002-ENGINE/HOSTEXP-TILED-THRESHOLD`)
+
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
 
 - **Decision.** The own rows take 8 activation rows a pass (`max_group_rows` in `src/host/iq_avx512.cpp`), and `detail::tiled_min_rows` is `1 << 30`: the own rows beat ggml's tiled kernel at every bench case up to 256 rows per expert on both core sets, so there is no crossover, and no expert takes the tiled path; it stays for the bench and the tests (`detail::force_path`). The user accepted the output change of experts with 8 or more rows (they now get ggml's vec_dot bits, as 1–7-row experts did), under the quality bounds below.
 - **Group size.** 8-row groups against 7 (on 2-15, own rows only): R = 8 17.1 against 24.4 ms (7 + 1 passes), R = 16 33.3 against 39.8–41.0, R = 64 132 against 146–154, R = 256 539 against 566; R = 1–7 run the same code. Blocking the columns (16, 32 or 64 weight rows per pass of every group) gained under 2 %: a gate/up task's 256 weight rows and a down task's 64 already stay in L2 between the groups.
@@ -207,6 +215,8 @@ Every Cold row takes the vec_dots, so a row's bits do not depend on the other Se
 - **32-Session decode Cold time:** `G=32 spread`, 35.9 ms per layer, is the uniform-routing case; × 40 layers × 0.945 (the Cold share of § 8.2.5) ≈ 1,356 ms per step, against `docs/architecture.md` § 8.2.5's estimate of 1,154 ms (Cold, 32 Sessions): 149 distinct experts as the estimate's 151.8 expected, but 0.241 ms each instead of decode's 0.201 (decode partly reads from L3). Skewed real routing reads fewer experts, so this stays an upper bound.
 
 ### Pool size and placement (`002-ENGINE/PERF-EXTRAS/COLD-POOL-SIZE`)
+
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
 
 2026-11-13, ttiom ac0c34b, this machine; each job alone on a quiet machine (1-min load < 2 at its start, no other job during it); `.cswd/issues/002-ENGINE/PERF-EXTRAS/COLD-POOL-SIZE/runs-log.md`. The bench pools run one after another in one process (`--kernels own --stream`, 2 s per case; wake mode `--idle-us 5000 --spin-us 10000 --seconds 4`, the engine's decode spin); each speed run is one engine with `--set host.cpus=<set>`. L3 groups from sysfs: L3 0 (CCD0) = CPUs 0–7, 16–23; L3 1 (CCD1) = 8–15, 24–31; the Step Thread (0) and the I/O thread (1) are on CCD0.
 
@@ -420,6 +430,8 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 
 ### Attention glue (`002-ENGINE/PERF/DECODE-OPS/ATTN-GLUE`)
 
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
+
 2026-11-12, ttiom `4ae758dde3`, `attn_glue/*` (26 benches), load 2.0 → 1.9, io full avg60 0.8 → 0.7. µs per call (median); every variant's `check max abs vs today` is 0. **Bold**: what the stage runs.
 
 | bench | today | variant |
@@ -510,6 +522,8 @@ TTIOM_OPBENCH_ARGS='w1/* wo_a/*' scripts/device-run --device --ram --timeout 135
 
 ### HC on its ops (`002-ENGINE/PERF/DECODE-OPS/HC-FUSED`)
 
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
+
 2026-11-12, `segment_profile` and `ttiom-eval speed`: `hc::pre`, `hc::post` and `hc::mixes` on `hc_pre`, `hc_post` and `hc_mixes` + `split_sinkhorn`, the R = 32 mixes in L1. Before: ATTN-GLUE's runs (`89b3d0ee4f`, the same engine source). After: this change on the same base, before OP-ROUNDING's merge (ttiom `555aead2cb`, load 0.2–3.5, io full avg60 ≤ 3.3). µs of device time + gap per segment replay (profiled, `layers=0,2,3,20`).
 
 | | before | after |
@@ -553,6 +567,8 @@ Slot list: one layer's three scan calls with the device mask, rewritten before e
 
 ### The indexer over the valid rows (`002-ENGINE/PERF/DECODE-OPS/INDEXER-LENGTH`)
 
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
+
 2026-11-12, `segment_profile --segments all` (profiled) and `ttiom-eval speed`: `indexer_score_dsa` takes the step tables as `kv_len_tensor` and `row_kv_len_tensor` (tt-metal `ttiom/main` 21dfb03a74), so it scores only ceil32(valid_len) columns and masks each row itself; the `ge`/`where` causal mask and the scores' tilize are gone at 2, 8, 14 and 24–36 (layer 20 keeps its mask for the block maxima). Before: the merge base `7591abb` (P1 `20261112-103709`, load 6.3–2.9, io full avg60 2.8–0.8, built clean before this change's edits, so `config.json` says `-dirty`; speed `20261112-103346-speed`). After: `c893e675c4` (P2 `20261112-105815`, load 3.0–3.5, io full avg60 ≤ 0.3; speed `20261112-110120-speed`, the engine binary stamped `4176995`, the same `src/`). µs per segment replay, device + gap, at positions 0–11.
 
 | | before | after |
@@ -570,6 +586,8 @@ Slot list: one layer's three scan calls with the device mask, rewritten before e
 - `ttiom-eval repro` identical (`20261112-110530-repro`); `quality` mean KL 0.0894, top-1 88.89 % (`20261112-110902-quality`; main's last two: 0.0889 / 88.89 %, 0.0881 / 88.31 %).
 
 ### The candidate chain on two ttiom ops (`002-ENGINE/PERF/DECODE-OPS/OP-INDEX-CANDIDATES`)
+
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
 
 2026-11-12, `segment_profile --segments all` (profiled) and `ttiom-eval speed`: layer 20's candidate blocks and the candidate mask of 24–36 run on `ttiom::ops::candidate_block_maxima` and `mask_candidate_blocks` (`src/ops/index_candidates/`), dataflow kernels on the scorer's row-major output that read only the columns below ceil32(valid_len). Before: INDEXER-LENGTH's P2 (`20261112-105815`, `c893e675c4`) and its Verifier's speed run (`20261112-114050-speed`, `63a5d57`), whose `src/` equals this change's merge base `f4261bd`. After: `e061e6b` (P `20261112-124305`, load 2.1–1.4, io full avg60 ≤ 0.3; speed `20261112-124627-speed`). µs per segment replay, device + gap, at positions 0–11.
 
@@ -694,6 +712,8 @@ Slot list: one layer's three scan calls with the device mask, rewritten before e
 
 ### Compressor and indexer DRAM-sharded (`002-ENGINE/PERF-EXTRAS/COMPRESSOR-INDEXER-DRAM-SHARDED`)
 
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
+
 2026-11-13, `segment_profile --segments all --profiler off`: the compressor's `wkv` and `wgate` and the indexer's `weights_proj` through `ds::Linear` (2 readers per bank; opbench rows † above). Before: the base `61925f7` (`20261113-032718`, load 8.5–6.5, io full avg60 0.4–2.3). After: `378e0bf` (`20261113-032734`, load 6.5–5.3, io full avg60 2.3–4.6), run back to back. Best replay walls, µs.
 
 | | before | after |
@@ -730,6 +750,8 @@ Profiled `--segments all`: before `20261113-055137` (ttiom `6c8588c`, the same s
 
 ### Engram's wkv DRAM-sharded (`002-ENGINE/PERF-EXTRAS/ENGRAM-WKV-DRAM-SHARDED`)
 
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
+
 2026-11-13, `segment_profile --segments layers=1,14 --profiler off --replays 20`: Engram's `wkv` through `ds::Linear` in 2 width-sharded chunks of 12,800 columns (2 readers per bank; opbench row ‡ above), its decode outputs page views of the one kv. Before: the base `55c59a5` (`20261113-070456`, load 6.2–5.1, io full avg60 1.1–3.7). After: `ac1e917` (`20261113-070512`, load 5.1–4.2, io full avg60 3.7–7.0), run back to back. Replay walls, µs, best (median).
 
 | | before | after |
@@ -742,6 +764,8 @@ Profiled `--segments all`: before `20261113-055137` (ttiom `6c8588c`, the same s
 - A prefill chunk unshards each 157 MB chunk per call (`ds::Linear`'s R > 32 path): ≈ 5.3 ms more per call than today's, ≈ 10.7 ms per 2,048-row chunk; at R > 32 kv is two [R, 12800] parts, one more fp32 typecast per 32-row block. `ttiom-eval speed` (`20261113-070627-speed`): prefill 76.5 tok/s, decode **9.35** tok/s (p50 106.95 ms), `cache_slots` 595, the `engram` hook's 805,273,600 B as before (one copy). `ttiom-eval repro` identical (`20261113-071017-repro`).
 
 ### RoPE slice transient (`002-ENGINE/PERF-EXTRAS/ROPE-SLICE-TRANSIENT`)
+
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
 
 2026-11-13. At R = 32 `rope_scratch` holds no buffer and `attn::rope` slices into a transient (≤ 256 KiB), viewed as TILE: Slice, RotaryEmbeddingLlama, SliceWrite, 3 programs instead of 4 (the slice into a preallocated output adds a `CopyDeviceOperation`; `ATTN: RoPE at R = 32 is 3 programs, equal to the scratch path`). R = 2,048 keeps its scratch. opbench `attn_glue/rope-*` (load 5.5, io full avg60 23, another job's I/O), µs per call, every row max abs 0 vs today:
 
@@ -814,6 +838,8 @@ Profiled `--segments all`: before `20261113-055137` (ttiom `6c8588c`, the same s
 
 ### x as bf16 in the L1 staging (`002-ENGINE/PERF-EXTRAS/L1-BF16-X`)
 
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
+
 2026-11-13, `ttiom-eval speed`, back to back: segment A untilizes the bf16 `x` straight into a bf16 view of the staging (no fp32 typecast; the untilize and `slice_write` move half the bytes), so the L1 readback is 11,776 B a row instead of 22,016, and the host copies `x` instead of narrowing it. Before: the base `9debd38` (`20261113-083713-speed`, load 3.2–12.3, io full avg60 3.4–6.2; its directory was later overwritten by another worktree's run that started in the same second, so the numbers are from its `summary.md` as first written). After: `690bdce` (`20261113-084254-speed`, load 11.8–14.1, io full avg60 3.2–3.5).
 
 | | before | after |
@@ -828,6 +854,8 @@ Profiled `--segments all`: before `20261113-055137` (ttiom `6c8588c`, the same s
 - The plan's estimate was 0.2–0.55 ms per step of A_L; the −0.92 of `device_a_ms` is within the spread of one run each. `ttiom-eval repro` identical (`20261113-084919-repro`).
 
 ### ffn_add as one add (`002-ENGINE/PERF-EXTRAS/MOE-COMBINE-ADD-FUSE`)
+
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
 
 2026-11-13, tt-metal packages `0.81.0~dev20261013+1141.a80ac370e1`. ffn_add is one `ttnn::add` with `fast_and_approximate_mode = false` (binary_ng's SFPU kernel, every operand unpacked to fp32) instead of Typecast(shared_out → fp32) + BinaryNg: in each A_L (but A_0) and H, `segment_profile`'s zero-MoE trace runs Copy (moe_combine) → BinaryNg 5.8 µs → HcPost, 2 programs instead of 3 (the engine's real combine: 3 instead of 4); the gap after the Copy is 2.2 µs (profiled, `20261113-153033`). Bits unchanged. `segment_profile --segments all --profiler off`, before the base `83772b5` (`20261113-152918`, load 15.8–12.5, io full avg60 1.2–5.4), after `523f0d2` (`20261113-152940`, load 11.5–9.3, io 5.0–7.6), back to back:
 
@@ -852,6 +880,8 @@ Profiled `--segments all`: before `20261113-055137` (ttiom `6c8588c`, the same s
 - A_1 + A_14 best: −40.8 µs per Decode step (median −45.2); B_1 + B_14 −1.3. `ttiom-eval repro` identical (`20261113-231137-repro`).
 
 ### Recorded sweep (`002-ENGINE/PERF/POLICY-TUNE`)
+
+_Measured the retired Native Form Hot path (RETIRE-NATIVE)._
 
 2026-11-12/13, ttiom at `ab14a8a` (baselines) and `c065e50` (candidates; the engine's code differs only in the default under test), both before ENGRAM-DECODE-WAIT's `cache.staging_mib` 1 (these ran at 16), RelWithDebInfo, tt-metal packages 21dfb03a74, PCIe Gen4 x4; every speed run traced, one engine each, `ready.cache_slots` 593 (553 Hot + 40 spares, layer 0 47). Traces and tables in `$TTIOM_DATA_DIR/eval/policy-tune/` (not committed).
 
@@ -882,8 +912,6 @@ Speed runs (decode per step; `total − engram` is the decode breakdown's `total
 ## Hot Experts in Coded Form (004-IQUANTS/FINAL-BENCH)
 
 2026-11-17, ttiom `e7bdf5f6eb` (`ttiom_dirty` false), tt-metal packages 670c211f1e, RelWithDebInfo (`default` preset). Both modes ran adjacent in every command, today's (`native`) first, each step passing this file's quiet rule (load1 < 16, io full avg60 < 5) before it started and again inside its one `device-run` hold, so nothing was rerun. The run directories and traces are kept in `/v/data2/tmp/iquants-final-bench/{runs,traces}`, not under `$TTIOM_DATA_DIR/eval/`.
-
-- **How to measure the Coded Form mode:** add `--set cache.expert_form=coded` to `ttiom-eval speed`, `quality` and `batch-speed` (the default is `native`; `coded` needs the Coded Pack, `docs/engine.md`).
 
 **Pass rule** (`.cswd/issues/004-IQUANTS/spec.md` § Pass rule; the last column is `EARLY-RUN`'s first measurement):
 

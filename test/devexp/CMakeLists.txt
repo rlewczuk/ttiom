@@ -26,9 +26,8 @@ ttiom_add_test(NAME host_devexp COMMAND test_devexp --test-suite=host LABEL host
 # (decode, 0 to 6 picks) 1.6 s.
 ttiom_add_test(NAME devexp_device COMMAND test_devexp --test-suite=device LABEL device NEEDS TTIOM_DATA_DIR)
 # DENSE's 2,048-row prefill chunk (Acceptance 1, prefill) on two layers of Coded Form slots: 13.9 s (load 2.8-7.7, io
-# full avg60 3.5-3.7; 14.3 s quiet and 22 s at load 18 on Native Form), most of it the host emulation (~860 GMAC); peak
-# RSS 1.0 GB; writes 0.3 MB besides tt-metal's kernel cache and logs (a cold run: 11 MB of cache, 15 MB of kernel
-# compile temporaries, 0.3 MB of logs):
+# full avg60 3.5-3.7), most of it the host emulation (~860 GMAC); peak RSS 1.0 GB; writes 0.3 MB besides tt-metal's
+# kernel cache and logs (a cold run: 11 MB of cache, 15 MB of kernel compile temporaries, 0.3 MB of logs):
 #   scripts/device-run --device --timeout 1350 -- ctest --test-dir build -R '^devexp_long$'
 ttiom_add_test(NAME devexp_long COMMAND test_devexp --test-suite=long LABEL long TIMEOUT 810 LOCKS device
                NEEDS TTIOM_DATA_DIR)

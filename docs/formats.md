@@ -345,10 +345,10 @@ The dense values themselves are 15,352,899,008 B, the ≈ 15.35 GB of `ARCH/rese
 
 ## Coded Pack
 
-`coded-pack.gguf` is one GGUF v3 file holding the 15,360 Routed Experts in Coded Form, and nothing else. Each matrix is the checkpoint's FP4 codes (`.weight`, E2M1) and E8M0 scales (`.scale`), rearranged into 1,088-B pages that `ttiom::ops::mxfp4_matmul` decodes while it computes (`docs/architecture.md` § 5.5).
+`coded-pack.gguf` is one GGUF v3 file holding the 15,360 Routed Experts in Coded Form, and nothing else. Each matrix is the checkpoint's FP4 codes (`.weight`, E2M1) and E8M0 scales (`.scale`), rearranged into 1,088-B pages that `ttiom::ops::mxfp4_matmul` decodes while it computes (`docs/architecture.md` § 5.4).
 
 - Dense weights, the embedding and the hyperparameters come from the Device Pack.
-- Every Model Directory holds it: `build` writes it, and the engine needs it (`docs/architecture.md` § 5.4).
+- Every Model Directory holds it: `build` writes it, and the engine needs it (`docs/architecture.md` § 5).
 - It follows the Device Pack's conventions: § Common rules, the fixed data offset D, per-tensor key arrays and the manifest's header checksum.
 - The Epic fixed its content and its separation from the Device Pack (`.cswd/issues/004-IQUANTS/spec.md` § Stage 2).
 

@@ -29,10 +29,10 @@ ttiom_add_test(NAME moe_step_host COMMAND test_moe_step_host LABEL host)
 # The device case of MoeStep with real stages at two layers: a forced mixed placement, no allocation inside a step,
 # and no buffer in a capture's transients; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.
 # 14.6-16.4 s (load 7.0-11.6, io full avg60 1.1-5.5, 2026-11-18; the 100-row chunk's graph dram peak 82 MiB,
-# 85983232 B, against the 600 MiB transient reserve), 80 s with 6 direct readers on /v/data1 (io full avg60 48-66,
-# Native Form): its three 2-layer opens (3.2-3.5 s -> 12-13 s) and the Open case's initial load (1.3 s -> 37 s) read the
-# model files with O_DIRECT; killed at 180 s once at io full avg60 ~78, load 33 (opens 41 s and 53 s). TIMEOUT 450
-# holds it under load.
+# 85983232 B, against the 600 MiB transient reserve). Its three 2-layer opens and the Open case's initial load read the
+# model files with O_DIRECT, so a saturated test disk slows them several-fold: on the retired Native Form path, 80 s with
+# 6 direct readers (io full avg60 48-66), and killed at 180 s once at io full avg60 ~78 (opens 41 s and 53 s). TIMEOUT 450
+# holds it under such load.
 add_executable(test_moe_device
         test_moe_device.cpp
 )

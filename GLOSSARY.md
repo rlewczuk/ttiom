@@ -60,14 +60,14 @@ A weight in the form the device stores, frozen in the Device Pack or the Coded P
 _Avoid_: tensix expert
 
 **Native Form**:
-A Device Variant in a number format the Tensix hardware reads directly, such as bf16, bfp8_b or bfp4_b.
+A Device Variant in a number format the Tensix hardware reads directly, bf16 or fp32.
 
 **Coded Form**:
 A Device Variant stored as codes and scales that the matmul kernel decodes while it computes.
-_Avoid_: quantized weights (both forms are quantized), instant dequantization, i-quants
+_Avoid_: quantized weights (the FP8 dense weights are quantized too), instant dequantization, i-quants
 
 **Device Pack**:
-The frozen file holding every Device Variant in Native Form.
+The frozen file holding every weight but the Routed Experts, in Native Form.
 
 **Coded Pack**:
 The frozen file holding the Routed Experts' Device Variants in Coded Form.

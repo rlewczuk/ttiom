@@ -59,7 +59,7 @@ TEST_SUITE("perf") {
         write_file(path, file.bytes());
         const UsageProfile profile =
             UsageProfile::load({.shipped = path, .learned = path.string() + ".learned", .shipped_only = true});
-        // docs/architecture.md § 5.1 Coded Form mode (strata_oracle.py's CACHE_5_1).
+        // docs/architecture.md § 5.1's example budget (strata_oracle.py's CACHE_5_1).
         const std::uint64_t slot = 18'800'640;
         const Budgets budgets{15'163'661'312, std::vector<std::uint64_t>(40, slot)};
         StrataPolicy policy;

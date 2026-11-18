@@ -51,7 +51,7 @@ f32 = np.float32
 LAYERS = np.arange(L)
 
 
-# docs/architecture.md § 5.1 Coded Form mode: the slot bytes of every layer (3 × 5,760 pages × 1,088 B), and the
+# docs/architecture.md § 5.1: the slot bytes of every layer (3 × 5,760 pages × 1,088 B), and the
 # budget of its example: its free DRAM, 15,194,397,696 B, less the sizing pass's 28 slots' scan outputs
 # (28 × 1,097,728 B).
 SLOT_BYTES_5_1 = 18_800_640
@@ -678,7 +678,7 @@ def scenarios() -> list[dict]:
 
 
 def check_table_5_1() -> None:
-    """docs/architecture.md § 5.1 Coded Form mode: 26 slots in layer 0, 20 in every other, 806 in all, 40 spares."""
+    """docs/architecture.md § 5.1: 26 slots in layer 0, 20 in every other, 806 in all, 40 spares."""
     sb = table_5_1()
     assert sum(sb) == 752_025_600, sum(sb)
     assert CACHE_5_1 == 15_194_397_696 - 28 * 1_097_728

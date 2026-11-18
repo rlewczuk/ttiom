@@ -240,7 +240,7 @@ TEST_SUITE("sweep") {
         const UsageProfile profile = expert0_profile();
         const std::vector<std::uint64_t> sb = sw::table_5_1();
         const std::uint64_t scan = 1'097'728;
-        // § 5.1 Coded Form mode's free DRAM before any scan outputs, and its two passes (strata_oracle.py's
+        // § 5.1's free DRAM before any scan outputs, and its two passes (strata_oracle.py's
         // slot_counts): the first gives layer 0 28 slots, the second (28 subtracted) 26.
         const std::uint64_t budget = 15'194'397'696;
         CHECK(sw::slot_counts(budget, sb, profile)[0] == 28);

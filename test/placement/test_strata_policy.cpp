@@ -30,7 +30,7 @@ using namespace ttiom::test::placement;
 
 namespace {
 
-// docs/architecture.md § 5.1 Coded Form mode: the slot bytes of every layer, 3 × 5,760 pages × 1,088 B.
+// docs/architecture.md § 5.1: the slot bytes of every layer, 3 × 5,760 pages × 1,088 B.
 std::vector<std::uint64_t> table_5_1() { return std::vector<std::uint64_t>(40, 18'800'640); }
 
 // A shipped-only UsageProfile with the given counts (empty: counts 1000 - e in every layer).

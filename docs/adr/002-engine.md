@@ -3,6 +3,7 @@
 ## Two variants per Routed Expert
 _Amended by: docs/adr/004-iquants.md, "A Routed Expert's Device Variant also exists in Coded Form"_
 _Amended by: docs/adr/retire-native.md, "Routed Experts' Device Variants exist only in Coded Form"_
+_Amended by: docs/adr/005-ssd-streaming.md, "Host Variants always live in a Host Cache"_
 
 _Issue: 002-ENGINE_
 

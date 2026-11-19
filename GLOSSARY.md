@@ -21,8 +21,15 @@ _Avoid_: cached expert, VRAM expert
 A Routed Expert not in device memory.
 _Avoid_: CPU expert
 
+**Offline Expert**:
+A Cold Expert whose Host Variant is not in host RAM, so its bytes must be read from disk before use.
+_Avoid_: SSD expert, streamed expert
+
 **Expert Cache**:
 The device memory reserved for Hot Experts.
+
+**Host Cache**:
+The host RAM that holds Host Variants under the host memory cap; a Cold Expert outside it is Offline.
 
 **Promotion**:
 A Cold Expert becoming a Hot Expert.
@@ -52,8 +59,11 @@ The model's hashed n-gram lookup tables.
 The model's DSpark speculative-decoding module.
 
 **Host Variant**:
-A Routed Expert's low-bit copy held in host RAM and computed by the CPU.
+A Routed Expert's copy that the CPU computes, in IQ2_XS or MXFP4; held in host RAM unless the expert is Offline.
 _Avoid_: CPU expert
+
+**Host Form**:
+The number format of every Host Variant in a run, IQ2_XS or MXFP4.
 
 **Device Variant**:
 A weight in the form the device stores, frozen in the Device Pack or the Coded Pack.
@@ -71,6 +81,12 @@ The frozen file holding every weight but the Routed Experts, in Native Form.
 
 **Coded Pack**:
 The frozen file holding the Routed Experts' Device Variants in Coded Form.
+
+**Host Pack**:
+The Model Directory file holding one aligned IQ2_XS record per Routed Expert.
+
+**Replica**:
+A fingerprint-checked copy of expert packs on another drive, used to spread reads.
 
 **Engram File**:
 The Engram tables repacked so that one lookup reads one row.

@@ -61,6 +61,7 @@ struct BlockNormDeviceOperation {
     struct operation_attributes_t {
         float eps;
         std::uint32_t chunks;  // 0: the default
+        std::uint32_t launch;  // the index of this program's row tiles in BlockNormPartition::launches
     };
     struct tensor_args_t {
         const Tensor& in;
@@ -70,15 +71,18 @@ struct BlockNormDeviceOperation {
     using spec_return_value_t = TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    // Every runtime argument but the buffer addresses depends only on R, W, the grid and C, all in the hash, and the
-    // descriptor fast path patches the addresses on a cache hit; so no override_runtime_arguments.
+    // Every runtime argument but the buffer addresses depends only on R, W, the grid, C and the launch, all in the
+    // hash, and the descriptor fast path patches the addresses on a cache hit; so no override_runtime_arguments.
+    // Compile-time arguments do not depend on the launch: every launch of a (W, C) runs the same kernel binaries.
     struct MultiCore {
         static ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
             const detail::BlockNormPartition p = partition_of(args.in, attrs.chunks);
+            const detail::BlockNormLaunch& l = p.launches.at(attrs.launch);
+            const std::uint32_t page_offset = l.row_tile0 * p.width_tiles;  // the launch's first x and out page
             IDevice* device = args.in.device();
             const CoreCoord grid = device->compute_with_storage_grid_size();
-            const CoreRangeSet all = num_cores_to_corerangeset(p.cores, grid, false);
+            const CoreRangeSet all = num_cores_to_corerangeset(l.cores, grid, false);
             const std::uint32_t kc = p.chunk_tiles;
             const std::uint32_t group = detail::block_norm_group(kc);
 
@@ -140,7 +144,7 @@ struct BlockNormDeviceOperation {
                 cb_part, cb_s, cb_out, cb_recv, cb_scale, p.chunks, kc, p.width_tiles, group, sem_partials, sem_scales};
             TensorAccessorArgs(*out.buffer()).append_to(writer.compile_time_args);
             writer.config = WriterConfigDescriptor{};
-            for (std::uint32_t t = 0; t < p.row_tiles; ++t) {
+            for (std::uint32_t t = 0; t < l.row_tiles; ++t) {
                 writer.common_runtime_args.push_back(noc_xy(device, core_at(t, grid)));
             }
 
@@ -168,28 +172,29 @@ struct BlockNormDeviceOperation {
                 .math_approx_mode = false};
 
             // The owner core of each unit, so that a reducer knows where its row's scale slots are.
-            std::vector<std::uint32_t> owner(static_cast<std::size_t>(p.row_tiles) * p.chunks);
-            for (std::uint32_t i = 0; i < p.cores; ++i) {
-                for (std::uint32_t u = p.first[i]; u < p.first[i] + p.count[i]; ++u) {
+            std::vector<std::uint32_t> owner(static_cast<std::size_t>(l.row_tiles) * p.chunks);
+            for (std::uint32_t i = 0; i < l.cores; ++i) {
+                for (std::uint32_t u = l.first[i]; u < l.first[i] + l.count[i]; ++u) {
                     owner[u] = i;
                 }
             }
-            for (std::uint32_t i = 0; i < p.cores; ++i) {
+            for (std::uint32_t i = 0; i < l.cores; ++i) {
                 const CoreCoord core = core_at(i, grid);
-                const std::uint32_t reduces = i < p.row_tiles ? 1 : 0;
+                const std::uint32_t reduces = i < l.row_tiles ? 1 : 0;
                 reader.emplace_runtime_args(
-                    core, {args.in.buffer(), args.weight.buffer(), p.first[i], p.count[i], reduces});
+                    core, {args.in.buffer(), args.weight.buffer(), l.first[i], l.count[i], reduces, page_offset});
                 // Then on reducer t, per chunk c: unit u = t·C + c's core (NoC xy) and its slot there.
-                std::vector<std::variant<std::uint32_t, Buffer*>> w{out.buffer(), p.first[i], p.count[i], reduces};
+                std::vector<std::variant<std::uint32_t, Buffer*>> w{
+                    out.buffer(), l.first[i], l.count[i], reduces, page_offset};
                 if (reduces != 0) {
                     for (std::uint32_t c = 0; c < p.chunks; ++c) {
                         const std::uint32_t u = (i * p.chunks) + c;
                         w.emplace_back(noc_xy(device, core_at(owner[u], grid)));
-                        w.emplace_back(u - p.first[owner[u]]);
+                        w.emplace_back(u - l.first[owner[u]]);
                     }
                 }
                 writer.emplace_runtime_args(core, w);
-                compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{p.count[i], reduces});
+                compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{l.count[i], reduces});
             }
             desc.kernels.push_back(std::move(reader));
             desc.kernels.push_back(std::move(writer));
@@ -208,6 +213,7 @@ struct BlockNormDeviceOperation {
         return ttsl::hash::hash_objects_with_default_seed(
             std::bit_cast<std::uint32_t>(attrs.eps),
             attrs.chunks,
+            attrs.launch,
             args.in.tensor_spec(),
             args.weight.tensor_spec(),
             output(args.out).tensor_spec());
@@ -249,7 +255,8 @@ bool has_shape(const Tensor& t, std::uint32_t rows, std::uint32_t cols) {
     return true;
 }
 
-void validate(const Tensor& in, const Tensor& weight, const Tensor& out, std::uint32_t chunks) {
+// The partition, for the launches.
+detail::BlockNormPartition validate(const Tensor& in, const Tensor& weight, const Tensor& out, std::uint32_t chunks) {
     const std::pair<const char*, const Tensor*> tensors[] = {{"in", &in}, {"weight", &weight}, {"out", &out}};
     for (const auto& [name, t] : tensors) {
         require(t->storage_type() == ttnn::StorageType::DEVICE, std::string(name) + " is not on the device");
@@ -277,26 +284,24 @@ void validate(const Tensor& in, const Tensor& weight, const Tensor& out, std::ui
     const std::uint32_t width = s[3];
     require(rows >= 32 && rows % 32 == 0, "in: R = " + std::to_string(rows) + " is not a positive multiple of 32");
     require(width >= 32 && width % 32 == 0, "in: W = " + std::to_string(width) + " is not a positive multiple of 32");
-    const CoreCoord grid = in.device()->compute_with_storage_grid_size();
-    require(
-        rows / 32 <= grid.x * grid.y,
-        "in: R = " + std::to_string(rows) + " is over 32 × the grid's " + std::to_string(grid.x * grid.y) + " cores");
     const auto& o = out.logical_shape();
     require(
         o.rank() == 4 && o[0] == 1 && o[1] == 1 && o[2] == rows && o[3] == width,
         "out is not [1, 1, " + std::to_string(rows) + ", " + std::to_string(width) + "]");
     require(has_shape(weight, 1, width), "weight is not [1, " + std::to_string(width) + "]");
-    partition_of(in, chunks);  // the chunk override and L1
+    return partition_of(in, chunks);  // the chunk override and L1
 }
 
 }  // namespace
 
 void detail::block_norm(
     const ttnn::Tensor& in, const ttnn::Tensor& weight, float eps, const ttnn::Tensor& out, std::uint32_t chunks) {
-    validate(in, weight, out, chunks);
-    ttnn::device_operation::launch<BlockNormDeviceOperation>(
-        BlockNormDeviceOperation::operation_attributes_t{eps, chunks},
-        BlockNormDeviceOperation::tensor_args_t{in, weight, out});
+    const detail::BlockNormPartition p = validate(in, weight, out, chunks);
+    for (std::uint32_t k = 0; k < p.launches.size(); ++k) {
+        ttnn::device_operation::launch<BlockNormDeviceOperation>(
+            BlockNormDeviceOperation::operation_attributes_t{eps, chunks, k},
+            BlockNormDeviceOperation::tensor_args_t{in, weight, out});
+    }
 }
 
 void block_norm(const ttnn::Tensor& in, const ttnn::Tensor& weight, float eps, const ttnn::Tensor& out) {

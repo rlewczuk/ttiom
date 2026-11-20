@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// ttiom block_norm: writer. Phase 1, per unit u = t·C + c of this core: its fp32 partial to receive slot c of row tile
-// t's reducer, then one semaphore increment there once the write has landed. On the reducer (core t): the row tile's
-// scale s to the scale slot of each of the row's C units, then one increment on each unit's core. Phase 2: the out
-// pages. The receive and scale CBs have the same address on every core of the program, so this core's own bases name
-// the remote ones.
+// ttiom block_norm: writer. Phase 1, per unit u = t·C + c of this core (t local to the launch): its fp32 partial to
+// receive slot c of row tile t's reducer, then one semaphore increment there once the write has landed. On the reducer
+// (core t): the row tile's scale s to the scale slot of each of the row's C units, then one increment on each unit's
+// core. Phase 2: the out pages, from the launch's page offset. The receive and scale CBs have the same address on every
+// core of the program, so this core's own bases name the remote ones.
 #include <cstdint>
 
 #include "api/dataflow/circular_buffer.h"
@@ -16,7 +16,8 @@ void kernel_main() {
     const uint32_t first = get_arg_val<uint32_t>(1);
     const uint32_t count = get_arg_val<uint32_t>(2);
     const uint32_t reduces = get_arg_val<uint32_t>(3);
-    // Then on a reducer, per chunk c: arg 4 + 2c the core of unit t·C + c as (NoC x << 16) | NoC y, 5 + 2c its slot.
+    const uint32_t page_offset = get_arg_val<uint32_t>(4);  // the launch's first out page: row_tile0 · Wt
+    // Then on a reducer, per chunk c: arg 5 + 2c the core of unit t·C + c as (NoC x << 16) | NoC y, 6 + 2c its slot.
     constexpr uint32_t cb_part = get_compile_time_arg_val(0);
     constexpr uint32_t cb_s = get_compile_time_arg_val(1);
     constexpr uint32_t cb_out = get_compile_time_arg_val(2);
@@ -52,13 +53,13 @@ void kernel_main() {
         s.wait_front(1);
         const uint32_t src = s.get_read_ptr();
         for (uint32_t c = 0; c < chunks; ++c) {
-            const uint32_t xy = get_arg_val<uint32_t>(4 + (2 * c));
-            const uint32_t slot = get_arg_val<uint32_t>(5 + (2 * c));
+            const uint32_t xy = get_arg_val<uint32_t>(5 + (2 * c));
+            const uint32_t slot = get_arg_val<uint32_t>(6 + (2 * c));
             noc_async_write(src, get_noc_addr(xy >> 16, xy & 0xFFFFU, scale_base + (slot * fp32_tile)), fp32_tile);
         }
         noc_async_write_barrier();
         for (uint32_t c = 0; c < chunks; ++c) {
-            const uint32_t xy = get_arg_val<uint32_t>(4 + (2 * c));
+            const uint32_t xy = get_arg_val<uint32_t>(5 + (2 * c));
             noc_semaphore_inc(get_noc_addr(xy >> 16, xy & 0xFFFFU, get_semaphore(sem_scales)), 1);
         }
         s.pop_front(1);
@@ -67,7 +68,7 @@ void kernel_main() {
     CircularBuffer outs(cb_out);
     constexpr uint32_t bf16_tile = 2048;
     for (uint32_t u = first; u < first + count; ++u) {
-        const uint32_t page0 = ((u / chunks) * width_tiles) + ((u % chunks) * chunk_tiles);
+        const uint32_t page0 = page_offset + ((u / chunks) * width_tiles) + ((u % chunks) * chunk_tiles);
         for (uint32_t g = 0; g < chunk_tiles; g += group) {
             outs.wait_front(group);
             const uint32_t src = outs.get_read_ptr();

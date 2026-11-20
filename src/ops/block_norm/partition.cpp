@@ -46,11 +46,6 @@ BlockNormPartition block_norm_partition(
     }
     const std::uint32_t wt = width / 32;
     const std::uint32_t row_tiles = rows / 32;
-    if (row_tiles > grid) {
-        fail(
-            "R = " + std::to_string(rows) + " needs " + std::to_string(row_tiles) + " reducer cores, the grid has " +
-            std::to_string(grid));
-    }
     if (chunks == 0) {
         chunks = 1;
         const auto* entry = std::find_if(
@@ -86,17 +81,19 @@ BlockNormPartition block_norm_partition(
         .chunks = chunks,
         .chunk_tiles = wt / chunks,
         .row_tiles = row_tiles,
-        .cores = 0,
-        .first = {},
-        .count = {},
+        .launches = {},
         .l1_bytes = l1};
-    const std::uint32_t units = row_tiles * chunks;
-    p.cores = std::min(grid, units);
-    const std::uint32_t base = units / p.cores;
-    const std::uint32_t extra = units % p.cores;
-    for (std::uint32_t i = 0; i < p.cores; ++i) {
-        p.first.push_back((i * base) + std::min(i, extra));
-        p.count.push_back(base + (i < extra ? 1 : 0));
+    for (std::uint32_t t0 = 0; t0 < row_tiles; t0 += grid) {
+        BlockNormLaunch& l = p.launches.emplace_back(BlockNormLaunch{
+            .row_tile0 = t0, .row_tiles = std::min(grid, row_tiles - t0), .cores = 0, .first = {}, .count = {}});
+        const std::uint32_t units = l.row_tiles * chunks;
+        l.cores = std::min(grid, units);
+        const std::uint32_t base = units / l.cores;
+        const std::uint32_t extra = units % l.cores;
+        for (std::uint32_t i = 0; i < l.cores; ++i) {
+            l.first.push_back((i * base) + std::min(i, extra));
+            l.count.push_back(base + (i < extra ? 1 : 0));
+        }
     }
     return p;
 }

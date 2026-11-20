@@ -6,7 +6,7 @@
 
 namespace ttiom::ops {
 
-// An RMSNorm with a bf16 output (dense::block_norm's, model.py 281-293), in one multi-core program:
+// An RMSNorm with a bf16 output (dense::block_norm's, model.py 281-293), in multi-core programs:
 //   out[r, c] = bf16(weight[c] · (in[r, c] · rsqrt(Σ_k in[r, k]² · fp32(1/W) + eps))),
 // everything before the rounding (to nearest even) in fp32 on the SFPU, in torch's order: the statistic, x · s, then
 // · weight. W is split into chunks over the cores; the chunks' row sums are added on one reducer core per 32-row tile
@@ -21,10 +21,11 @@ namespace ttiom::ops {
 // | weight | [1, W] (only row 0 of each tile is read)   | BFLOAT16 | TILE   | interleaved, DRAM or L1 |
 // | out    | [1, 1, R, W], preallocated                 | BFLOAT16 | TILE   | interleaved, DRAM or L1 |
 //
-// weight is a Pack norm weight as Weights uploads it. R >= 32 and W >= 32 are multiples of 32, and R / 32 <= the
-// device's compute cores (R <= 3,520 on the p150a's 110): one reducer core per row tile. The three tensors are
-// distinct buffers on one device. std::invalid_argument, naming the tensor, for any other shape, dtype, layout or
-// memory, or aliased tensors. NaN and Inf inputs are outside the contract.
+// weight is a Pack norm weight as Weights uploads it. R >= 32 and W >= 32 are multiples of 32. One program (launch)
+// per run of up to 32 × the device's compute cores rows (3,520 on the p150a's 110), with one reducer core per row tile,
+// enqueued in order; R <= 32 × the cores is one launch. The three tensors are distinct buffers on one device.
+// std::invalid_argument, naming the tensor, for any other shape, dtype, layout or memory, or aliased tensors. NaN and
+// Inf inputs are outside the contract.
 void block_norm(const ttnn::Tensor& in, const ttnn::Tensor& weight, float eps, const ttnn::Tensor& out);
 
 }  // namespace ttiom::ops

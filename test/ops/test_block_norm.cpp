@@ -3,7 +3,8 @@
 // ttiom::ops::block_norm. The `partition: …` cases are host only (dense_op_block_norm_host): the W partition and the
 // reducer order of block_norm_partition on several grids. The `device: …` cases (dense_op_block_norm_long) run the op
 // against a host fp64 evaluation of the formula with bf16 rounding to nearest even, and against the composite it
-// replaces (dense::block_norm), on golden s2 rows of layer 1 and the Device Pack's layers.1.attn_norm.weight. The
+// replaces (dense::block_norm), on golden s2 rows of layer 1 and the Device Pack's layers.1.attn_norm.weight, and on
+// random rows up to R = 8,192 (several launches) against fp64 and the hashes of the single-program op's outputs. The
 // `rows: …` case (also in dense_op_block_norm_long) checks that a row's bits do not depend on its row index.
 
 #include <doctest/doctest.h>
@@ -45,6 +46,7 @@
 
 using ttiom::ops::detail::block_norm_l1_bytes;
 using ttiom::ops::detail::block_norm_partition;
+using ttiom::ops::detail::BlockNormLaunch;
 using ttiom::ops::detail::BlockNormPartition;
 using ttiom::ops::detail::kBlockNormChunksByWidth;
 using ttiom::ops::detail::kBlockNormL1Budget;
@@ -55,25 +57,40 @@ namespace {
 constexpr std::pair<std::uint32_t, std::uint32_t> kGrids[] = {{11, 10}, {13, 10}, {8, 8}, {7, 9}, {1, 1}};
 constexpr std::uint32_t kWidths[] = {128, 512, 1280, 2048, 5120};  // 2048: no table entry
 
-// Every unit (t, c) is run once, each core's units are contiguous, the cores' loads differ by at most one, and no core
-// gets more units than it has scale slots (C).
+// The launches tile row tiles [0, T) in order, each of at most `grid` row tiles, all full but the last. In each launch
+// every local unit (t, c) is run once, each core's units are contiguous, the cores' loads differ by at most one, and no
+// core gets more units than it has scale slots (C).
 void check_deal(const BlockNormPartition& p, std::uint32_t grid) {
-    REQUIRE(p.first.size() == p.cores);
-    REQUIRE(p.count.size() == p.cores);
-    CHECK(p.cores == std::min(grid, p.row_tiles * p.chunks));
-    CHECK(p.row_tiles <= p.cores);  // reducer t is core t: T distinct cores among those used
-    std::uint32_t next = 0;
-    std::uint32_t lo = p.count.front(), hi = p.count.front();
-    for (std::uint32_t i = 0; i < p.cores; ++i) {
-        CHECK(p.first[i] == next);
-        next += p.count[i];
-        lo = std::min(lo, p.count[i]);
-        hi = std::max(hi, p.count[i]);
+    REQUIRE(!p.launches.empty());
+    std::uint32_t row_tile = 0;
+    for (std::size_t k = 0; k < p.launches.size(); ++k) {
+        CAPTURE(k);
+        const BlockNormLaunch& l = p.launches[k];
+        CHECK(l.row_tile0 == row_tile);
+        CHECK(l.row_tiles >= 1);
+        CHECK(l.row_tiles <= grid);
+        if (k + 1 < p.launches.size()) {
+            CHECK(l.row_tiles == grid);
+        }
+        row_tile += l.row_tiles;
+        REQUIRE(l.first.size() == l.cores);
+        REQUIRE(l.count.size() == l.cores);
+        CHECK(l.cores == std::min(grid, l.row_tiles * p.chunks));
+        CHECK(l.row_tiles <= l.cores);  // reducer t is core t: the launch's row tiles on distinct cores
+        std::uint32_t next = 0;
+        std::uint32_t lo = l.count.front(), hi = l.count.front();
+        for (std::uint32_t i = 0; i < l.cores; ++i) {
+            CHECK(l.first[i] == next);
+            next += l.count[i];
+            lo = std::min(lo, l.count[i]);
+            hi = std::max(hi, l.count[i]);
+        }
+        CHECK(next == l.row_tiles * p.chunks);
+        CHECK(hi - lo <= 1);
+        CHECK(lo >= 1);
+        CHECK(hi <= p.chunks);
     }
-    CHECK(next == p.row_tiles * p.chunks);
-    CHECK(hi - lo <= 1);
-    CHECK(lo >= 1);
-    CHECK(hi <= p.chunks);
+    CHECK(row_tile == p.row_tiles);
 }
 
 }  // namespace
@@ -111,16 +128,14 @@ TEST_CASE("partition: every unit once, C fixed by (W, grid), L1 within budget") 
                     }
                 }
             }
-            for (const std::uint32_t rows : {32U, 64U, 2048U, 32 * grid}) {
-                if (rows / 32 > grid) {
-                    continue;
-                }
+            for (const std::uint32_t rows : {32U, 64U, 2048U, 32 * grid, 32 * (grid + 1), 4096U, 8192U}) {
                 CAPTURE(rows);
                 const BlockNormPartition p = block_norm_partition(rows, width, gx, gy);
                 CHECK(p.chunks == p32.chunks);  // the same chunk boundaries and fold order at every R
                 CHECK(p.row_tiles == rows / 32);
                 CHECK(p.l1_bytes == p32.l1_bytes);
                 check_deal(p, grid);
+                CHECK(p.launches.size() == (p.row_tiles + grid - 1) / grid);
             }
         }
     }
@@ -135,12 +150,30 @@ TEST_CASE("partition: the defaults on the p150a's grid") {
     CHECK(block_norm_partition(32, 512, 2, 2).chunks == 2);     // the entry exceeds the grid: the fallback rule
     const BlockNormPartition p = block_norm_partition(32, 5120, 11, 10);
     CHECK(p.chunk_tiles == 5);
-    CHECK(p.cores == 32);
-    CHECK(p.count == std::vector<std::uint32_t>(32, 1));
-    const BlockNormPartition big = block_norm_partition(2048, 5120, 11, 10);
-    CHECK(big.cores == 110);
+    REQUIRE(p.launches.size() == 1);
+    CHECK(p.launches[0].cores == 32);
+    CHECK(p.launches[0].count == std::vector<std::uint32_t>(32, 1));
+    for (const std::uint32_t rows : {2048U, 3520U}) {  // R <= 32 × 110: one launch, the single program's deal
+        CAPTURE(rows);
+        const BlockNormPartition big = block_norm_partition(rows, 5120, 11, 10);
+        REQUIRE(big.launches.size() == 1);
+        CHECK(big.launches[0].row_tile0 == 0);
+        CHECK(big.launches[0].row_tiles == rows / 32);
+        CHECK(big.launches[0].cores == 110);
+    }
+    const BlockNormLaunch big = block_norm_partition(2048, 5120, 11, 10).launches[0];
     CHECK(big.count.front() == 19);  // 2,048 units: 68 cores of 19, 42 of 18
     CHECK(big.count.back() == 18);
+    // 8,192 rows: 256 row tiles in launches of 110, 110 and 36.
+    const BlockNormPartition rows8k = block_norm_partition(8192, 5120, 11, 10);
+    REQUIRE(rows8k.launches.size() == 3);
+    CHECK(rows8k.launches[0].row_tiles == 110);
+    CHECK(rows8k.launches[1].row_tile0 == 110);
+    CHECK(rows8k.launches[1].row_tiles == 110);
+    CHECK(rows8k.launches[2].row_tile0 == 220);
+    CHECK(rows8k.launches[2].row_tiles == 36);
+    CHECK(rows8k.launches[2].cores == 110);
+    CHECK(rows8k.chunks == 32);
 }
 
 TEST_CASE("partition: overrides that divide Wt and fit the grid") {
@@ -151,6 +184,7 @@ TEST_CASE("partition: overrides that divide Wt and fit the grid") {
         CHECK(p.chunk_tiles == 160 / c);
         check_deal(p, 110);
         check_deal(block_norm_partition(2048, 5120, 11, 10, c), 110);
+        check_deal(block_norm_partition(8192, 5120, 11, 10, c), 110);
     }
     for (const auto& [width, c] : {std::pair{512U, 8U}, std::pair{128U, 4U}}) {
         CAPTURE(width);
@@ -167,9 +201,9 @@ TEST_CASE("partition: invalid inputs throw") {
     CHECK_THROWS_AS(block_norm_partition(48, 5120, 11, 10), std::invalid_argument);
     CHECK_THROWS_AS(block_norm_partition(32, 0, 11, 10), std::invalid_argument);
     CHECK_THROWS_AS(block_norm_partition(32, 5100, 11, 10), std::invalid_argument);
-    CHECK_THROWS_AS(block_norm_partition(32 * 111, 5120, 11, 10), std::invalid_argument);  // R / 32 > cores
     CHECK_NOTHROW(block_norm_partition(32 * 110, 5120, 11, 10));
-    CHECK_THROWS_AS(block_norm_partition(32, 5120, 11, 10, 30), std::invalid_argument);    // does not divide 160
+    CHECK_NOTHROW(block_norm_partition(32 * 111, 5120, 11, 10));                         // R / 32 > cores: two launches
+    CHECK_THROWS_AS(block_norm_partition(32, 5120, 11, 10, 30), std::invalid_argument);  // does not divide 160
     CHECK_THROWS_AS(block_norm_partition(32, 5120, 11, 10, 160), std::invalid_argument);   // over the grid's cores
     CHECK_THROWS_AS(block_norm_partition(32, 20480, 13, 10, 128), std::invalid_argument);  // 2 × 128 slots of L1
     CHECK_THROWS_AS(block_norm_partition(32, 10240, 1, 1), std::invalid_argument);  // C = 1: Kc = 320 tiles of L1
@@ -454,6 +488,43 @@ TEST_CASE("device: random R = 32 against fp64") {
     check_accuracy("random", Site(x).call(w, 1e-6F), reference(x, w.v, 1e-6F), kW);
 }
 
+namespace {
+
+// FNV-1a 64 over the values' bits.
+std::uint64_t fnv1a(const Floats& v) {
+    std::uint64_t h = 0xCBF29CE484222325ULL;
+    for (const float f : v) {
+        const std::uint32_t b = std::bit_cast<std::uint32_t>(f);
+        for (int i = 0; i < 4; ++i) {
+            h = (h ^ ((b >> (8 * i)) & 0xFFU)) * 0x100000001B3ULL;
+        }
+    }
+    return h;
+}
+
+}  // namespace
+
+// The outputs of the single-program op (one reducer core per row tile, R <= 32 × the grid's cores), recorded on the
+// p150a before 005-SSD-STREAMING/OP-BLOCK-NORM-ROWS split R into launches, at commit 0c5b6ef: R <= 3,520 must keep
+// them.
+TEST_CASE("device: R <= 3,520 outputs are today's op's bits") {
+    struct Case {
+        std::uint32_t rows, width;
+        std::uint64_t hash;
+    };
+    for (const Case& c :
+         {Case{3520, 5120, 0xEE3A45AE332A6CF1ULL},
+          Case{2048, 512, 0x63A7EF382E5BB4C6ULL},
+          Case{32, 128, 0xA546BE5F39DE13ECULL}}) {
+        CAPTURE(c.rows);
+        CAPTURE(c.width);
+        const Floats x = random_values(std::size_t{c.rows} * c.width, -3.0f, 3.0f, 100 + c.width);
+        const Weight w = random_weight(c.width, 200 + c.width);
+        const std::uint64_t h = fnv1a(Site(x, c.width).call(w, 1e-6F));
+        CHECK(h == c.hash);
+    }
+}
+
 TEST_CASE("device: golden s2 at R = 32 against fp64, the composite and a TF32 x") {
     const float eps = norm_eps();
     const Floats x = golden_rows();
@@ -538,6 +609,42 @@ TEST_CASE("device: W = 128, 512 on golden c1 rows, the tuned C and the earlier o
         }
         MESSAGE(what, ": ", differ, " values differ from the earlier C");
         CHECK(differ <= now.boundary + then.boundary);
+    }
+}
+
+// Past 32 × 110 rows the op runs launches of up to 110 row tiles (8,192: 110, 110, 36). Distinct random rows, so that a
+// wrong page offset in a later launch cannot read or write a copy of the right rows.
+TEST_CASE("device: R = 4,096 and 8,192 against fp64, and the same bits as R <= 3,520") {
+    constexpr float eps = 1e-6F;
+    const Weight w = random_weight(kW, 21);
+    {
+        const Floats x = random_values(std::size_t{4096} * kW, -3.0f, 3.0f, 22);
+        check_accuracy("R = 4096", Site(x).call(w, eps), reference(x, w.v, eps), kW);
+    }
+    {
+        // A short width: C = 8, Kc = 2 on the p150a.
+        const Weight w512 = random_weight(512, 23);
+        const Floats x = random_values(std::size_t{4096} * 512, -3.0f, 3.0f, 24);
+        check_accuracy("R = 4096 W = 512", Site(x, 512).call(w512, eps), reference(x, w512.v, eps), 512);
+    }
+    const Floats x = random_values(std::size_t{8192} * kW, -3.0f, 3.0f, 25);
+    Floats got;
+    {
+        const Site site(x);
+        got = site.call(w, eps);
+        const std::size_t entries = device().get_program_cache().num_entries();
+        CHECK(bitwise_equal(site.call(w, eps), got));
+        CHECK(device().get_program_cache().num_entries() == entries);
+    }
+    check_accuracy("R = 8192", got, reference(x, w.v, eps), kW);
+    // Each launch's rows as one R <= 3,520 call of their own.
+    for (const auto& [row0, rows] : {std::pair{0U, 3520U}, std::pair{3520U, 3520U}, std::pair{7040U, 1152U}}) {
+        CAPTURE(row0);
+        const auto at = [&](const Floats& v, std::size_t row) {
+            return v.begin() + static_cast<std::ptrdiff_t>(row * kW);
+        };
+        const Floats part = Site(Floats(at(x, row0), at(x, row0 + rows))).call(w, eps);
+        CHECK(bitwise_equal(Floats(at(got, row0), at(got, row0 + rows)), part));
     }
 }
 
@@ -714,7 +821,7 @@ TEST_CASE("rows: a real row copied into 32 rows gives every row the same bits, a
 TEST_CASE("mock: the kernels compile") {
     auto& d = device();
     for (const std::uint32_t width : {kW, 512U}) {
-        for (const std::uint32_t rows : {32U, 2048U}) {
+        for (const std::uint32_t rows : {32U, 2048U, 4096U}) {
             const ttnn::Tensor in = ttnn::create_device_tensor(spec(rows, width), &d);
             const ttnn::Tensor out = ttnn::create_device_tensor(spec(rows, width, DataType::BFLOAT16), &d);
             const ttnn::Tensor w = ttnn::create_device_tensor(

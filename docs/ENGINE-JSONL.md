@@ -1,0 +1,270 @@
+# Engine JSONL protocol 2
+
+The contract between `build/ttiom` and the process that drives it (EVAL's Python client, `build/ttiom-server`): requests as JSON lines on the engine's stdin, tokens and results on its stdout, events on its stderr, and the exit codes. This is protocol 2. `docs/engine.md` has the command line, the config keys and the rules of score requests and generation; the decisions are `docs/adr/002-engine.md`, "The engine is a JSONL process", and `docs/adr/003-server.md`, "HTTP serving lives in a separate C++ server process".
+
+Here a request is one `generate`, `score`, `count` or `cancel` line (a server Request is served as one engine request), and a Session is one of the engine's `sessions` KV sets (`GLOSSARY.md`).
+
+## Lines and versions
+
+- Every line the engine writes, on either stream, is one JSON object with a string `type`, in UTF-8, ended by `\n`. Field order carries no meaning (the engine writes keys sorted).
+- stdin lines end with `\n` (CRLF is accepted). Blank lines (only spaces, tabs or `\r`) are ignored; a last line without `\n` is processed.
+- stdout and stderr are written one whole line at a time under one lock, and flushed after each line.
+- **Version.** `protocol` is 2. Only the `config` and `ready` events carry it; no other event and no request does. A driver requires an exact match.
+  - Adding or changing anything on the request side bumps the version. New events and new fields of events do not.
+  - Readers of engine output ignore unknown events and unknown fields. The engine still rejects an unknown request field (`bad_request`, § Requests), because a request-side change bumps the version.
+- Before `config`, a wrapper may print lines that are not JSON (§ Driving the engine).
+
+## Requests
+
+| `type` | Fields |
+|---|---|
+| `generate` | `id`; exactly one prompt form, `text`, `tokens` or `parts` (§ Prompts); `temperature` (≥ 0, default 1.0), `top_p` ((0, 1], 1.0), `top_k` (≥ 0, 0 = off), `seed` (u64, drawn at arrival if absent), `max_tokens` (≥ 1, default the rest of the context, L − N), `stop` (≤ 16 non-empty strings, § stdout), `ignore_eos` (bool, false) |
+| `score` | `id`, `tokens` (2 ≤ N ≤ L ids, each < `vocab`); no sampling fields (`docs/engine.md` § Score requests) |
+| `count` | `id` plus exactly one prompt form; any other field is a bad request |
+| `cancel` | `id` of a queued or running request, and no other field (§ Admission and cancel) |
+
+```
+{"type":"generate","id":"r1","text":"Hello","max_tokens":4,"temperature":0}
+{"type":"score","id":"s1","tokens":[0,4740,1179,301,5]}
+{"type":"count","id":"c1","parts":[{"special":"<｜begin▁of▁sentence｜>"},"Hello"]}
+{"type":"cancel","id":"r1"}
+```
+
+- L is `ready.context_length` and N the prompt's tokens.
+- Integer fields take JSON integers only (`3.0` is bad); `temperature` and `top_p` take any finite number in range.
+- A request's `seed` is fixed at arrival; every `final` of the request reports it (0 for an invalid `seed`, for score and `count`, and in Reproducible Mode).
+- **Ids** are strings of 1–128 Unicode code points, any characters (control characters and `\u0000` included), compared exactly. An id is live while its request is queued or running; a live id cannot be used again, and an id can be reused once its `final` is written. A `count` follows these rules, but it is never queued or running, so its id is never live.
+- **Rejections.** The first failing field is named at the start of the message (`temperature: negative`, `parts[2]: …`).
+
+  | Line | stderr | stdout |
+  |---|---|---|
+  | longer than `input.max_line_bytes` | `error` `line_too_long`, no `id` | nothing |
+  | not JSON, not valid UTF-8, or not an object | `error` `bad_json`, no `id` | nothing |
+  | no usable id: missing, not a string, not 1–128 code points | `error` `bad_request`, no `id` | nothing |
+  | a `cancel` with a field other than `type` and `id` | `error` `bad_request` with `id` | nothing |
+  | not a `cancel`, with a live id (checked before `type`) | `error` `bad_request` with `id` | nothing |
+  | a usable id with an unknown or missing `type`, an unknown field, a bad value, or not exactly one prompt form | `error` `bad_request` with `id` | `final` `error` `bad_request` |
+  | a `count` before `ready` | `error` `bad_request` with `id` | `final` `error` `bad_request`, `prompt_tokens` 0 |
+
+  The prompt checks (§ Prompts) end a request with a `final` too. Every other line is accepted, and every accepted `generate`, `score` and `count` gets exactly one `final` (§ stdout). Unknown names in `count` and `generate` include the reserved `cache_key` (§ KV reuse).
+- **Line limit.** `input.max_line_bytes` (shown in `config`; int ≥ 4096, default 8388608) is the largest line in bytes, without its `\n`. A longer line is skipped up to its newline and gets one stderr `error`, with no `id` and no `final`; the next line is read as usual:
+
+```
+{"type":"error","t":12.004,"code":"line_too_long","message":"line over input.max_line_bytes (8388608 bytes): skipped"}
+```
+
+## Prompts
+
+- **`text`**: a string, encoded with special-token parsing: the text of a special token becomes that token. No BOS is added.
+- **`tokens`**: a non-empty array of token ids, each an integer in 0 .. `vocab` − 1.
+- **`parts`**: a non-empty array of strings and objects. A string is plain text, encoded without special-token parsing, so a special token's text in it stays text. An object has exactly the key `special`, whose value is the text of one special token. Each maximal run of adjacent strings is encoded as one text, so splitting a string never changes the tokens; an empty string adds nothing. No BOS is added: a prompt that wants one starts with `{"special":"<｜begin▁of▁sentence｜>"}`. A bad item is named as `parts[i]` (from 0).
+
+```
+{"type":"generate","id":"r7","parts":[{"special":"<｜begin▁of▁sentence｜>"},"You are a helpful assistant.",{"special":"<｜User｜>"},"Is <｜User｜> a token here?",{"special":"<｜Assistant｜>"},{"special":"</think>"}],"max_tokens":512,"temperature":0.6}
+```
+
+- **Prompt checks**, the same for every prompt form, in `generate` and `count`:
+
+  | Check | Ends with |
+  |---|---|
+  | the prompt has no tokens | `bad_request` |
+  | a token id ≥ `vocab` | `bad_request` |
+  | a `special` value that is not a special token | `bad_request` |
+  | the encoder throws | `bad_request` |
+  | N ≥ L | `context_length_exceeded`, `final.prompt_tokens` N |
+
+  A `generate` that fails a check gets its `final` without taking a step and gets no `progress`; the request's other fields are those of any rejection.
+- **Special tokens** are the vocabulary's added tokens (GGUF token type CONTROL or USER_DEFINED): the ones `text` parsing recognises and `special` items name. The chat format uses `<｜begin▁of▁sentence｜>`, `<｜end▁of▁sentence｜>` (EOS), `<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>`, `<｜latest_reminder｜>`, `<think>`, `</think>`, `｜DSML｜`, `<｜deepseek_image｜>` and the task tokens `<｜action｜>`, `<｜title｜>`, `<｜query｜>`, `<｜authority｜>`, `<｜domain｜>`, `<｜read_url｜>`. Under `--fake-backend` they are ByteCodec's (`docs/engine.md`, `fake.*` keys).
+
+## Admission and cancel
+
+- **Admission:** requests start in arrival order (FIFO), up to `ready.sessions` at once; the rest queue. At each step boundary, while fewer than `sessions` run, the head of the queue is admitted to a free Session and passes its start checks (a reject takes no step and frees the Session). Placement, heat and counts carry over between requests. `queue_ms` is arrival to admission. What KV a request starts from is open (§ KV reuse).
+- **Steps** (`docs/architecture.md` § 8.2.5): a prefill chunk holds one request's prompt rows; decode rows, score windows and short prompts (a prompt's tail of ≤ 32 tokens) of several requests share 32-row steps. While a request has rows ready, at most one chunk runs between two 32-row steps, and prefilling requests take chunk turns round-robin. The calls a request's tokens go through depend only on the request and the configuration, never on the other requests.
+- **Cancel** is per request, and its `final` is its only answer: there is no ack.
+  - A queued request that is cancelled gets its `final` `cancel` at once.
+  - A running one stops at the next step boundary: after its prefill chunk, its decode step or its score window, and also right after its admission, before its first step. A prompt cut short still ends; the other running requests go on. The wait is the rest of the backend call under way, whoever's it is: up to one prefill chunk (≈ 25 s at `prefill.chunk_tokens` 2048, ≈ 8 s at 512).
+  - A second cancel of a running request is silent.
+  - A cancel of an id that is not live (unknown, finished, a `count`'s) is a `warning` `unknown_cancel`.
+  - Every race ends in exactly one `final`: a cancel that comes just before a natural end leaves that end's `finish_reason`.
+
+## stdout
+
+| `type` | Fields |
+|---|---|
+| `token` | `id`, `token`, `text` (the incremental UTF-8 piece, possibly empty; see below), `ms` (the time since this request's previous `token` line; for the first token, since its prefill started; `progress` lines do not reset it), `special` (`true` on a special token, EOS included; absent otherwise) |
+| `score` | `id`, `pos`, `target`, `logp`, `argmax`, `logp_argmax`, `logp_eos`, `top` (64 × `[id, logp]`); `docs/engine.md` § Score requests |
+| `progress` | `id`, `prompt_tokens` (N), `prefilled` (the prompt rows fed so far) |
+| `final` | `id`, `finish_reason`, `prompt_tokens`, `completion_tokens`, `positions` (score), `seed`, `reproducible`, `timings` {`queue_ms`, `tokenize_ms`, `prefill_ms`, `decode_ms`, `score_ms`, `prefill_tok_s`, `decode_tok_s`, `breakdown` (below)}, `stats` {`routed_picks`, `hot_picks`, `promotions`, `promotion_failures`, `evictions`} (this request's deltas); `stop_text` or `error` {`code`, `message`} when they apply |
+
+```
+{"type":"token","id":"r7","token":1,"text":"<｜end▁of▁sentence｜>","ms":101.52,"special":true}
+{"type":"progress","id":"r1","prompt_tokens":5000,"prefilled":2048}
+```
+
+- **Interleaving:** the lines of concurrent requests interleave on stdout, each carrying its `id`. A generate's are its `progress` lines, its `token` lines, then its one `final`; a score's its `progress` line, its `score` lines, then its `final`. The lines of one step come in the admission order of its requests. A `count`'s `final` comes from the stdin reader, between any two other lines.
+- **`progress`** is written for every request that passes its start checks: one at admission, with `prefilled` 0 (a driver does not rely on the 0: § KV reuse), then one after each backend call that fed its prompt rows (a prefill chunk, or its short-prompt part of a 32-row step). The last one has `prefilled` = `prompt_tokens`, and all of them come before the request's first `token`. A score request writes only the admission one, with `prompt_tokens` its N tokens.
+- Every `final` carries every field above but `positions`, `stop_text` and `error`; a value not known (a request that never started) is 0. `completion_tokens` counts exactly the `token` lines written for the request, and `positions` the `score` lines. In Reproducible Mode `seed` is 0. `stats.routed_picks` and `hot_picks` count this request's own rows; `promotions`, `promotion_failures` and `evictions` are the engine's totals over its lifetime, shared with the requests that ran meanwhile.
+- `timings.breakdown` is `{"prefill": P, "decode": P, "score": P}`, the backend's per-component host timers of the calls that carried this request's rows in each phase (a step shared with other requests counts whole in each; `prefill_ms`, `decode_ms` and `score_ms` are the phases' wall times) (`docs/PERF.md` § Breakdown has the attribution rules and how to read them). Each `P` has `steps` (prefill chunks, decode or score windows), `total_ms` (the phase's `timings` value), the components `device_a_ms`, `device_b_ms`, `device_h_ms` (waits for the device, by the segment kind waited for), `dispatch_ms` (enqueueing segments: trace replays, eager ops' host dispatch), `cold_ms` (Cold Experts), `promotion_ms` (the Expert Cache's write gate, commit and apply), `engram_ms` (waits for Engram rows), `sync_ms` (host–device transfers), `routing_ms` (router picks, Hot/Cold split, Policy), `sampling_ms` (host sampling; a score request's rows), `other_ms` = `total_ms` − the sum of the others, and the counts `writes`, `readbacks`, `replays`. A phase that did not run is all 0. With `perf.breakdown=false` every component but `other_ms` is 0; the counts are still counted. The first sample after prefill counts in `decode`, as `decode_ms` does.
+- `finish_reason`: `stop` (EOS, unless `ignore_eos`, or a stop string, which `stop_text` names), `length` (`max_tokens` reached, or prompt plus completion reached L), `done` (a score request finished, or a `count` passed), `cancel`, `error` (with `error`, § Error codes).
+- The EOS token is written as a `token` line, with `special`, and counted.
+- **`count`'s `final`** carries every `final` field: `finish_reason` `done`, `prompt_tokens` N, `completion_tokens` 0, `seed` 0, `reproducible` as configured, every timing 0 but `tokenize_ms` (`queue_ms` 0: a `count` is never queued; `breakdown` all 0), `stats` all 0. No `diag` follows it. A prompt with N ≥ L gets the same `final` with `finish_reason` `error` and the `error` `context_length_exceeded`, and no stderr `error`; a `generate` with N ≥ L gets the same `error`, with `prompt_tokens` N:
+
+```
+{"type":"final","id":"c1","finish_reason":"done","prompt_tokens":5000,"completion_tokens":0,"seed":0,"reproducible":false,"timings":{"queue_ms":0.0,"tokenize_ms":3.204117,"prefill_ms":0.0,"decode_ms":0.0,"score_ms":0.0,"prefill_tok_s":0.0,"decode_tok_s":0.0,"breakdown":{"prefill":{"steps":0,"total_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.0,"cold_ms":0.0,"promotion_ms":0.0,"engram_ms":0.0,"sync_ms":0.0,"routing_ms":0.0,"sampling_ms":0.0,"other_ms":0.0,"writes":0,"readbacks":0,"replays":0},"decode":{"steps":0,"total_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.0,"cold_ms":0.0,"promotion_ms":0.0,"engram_ms":0.0,"sync_ms":0.0,"routing_ms":0.0,"sampling_ms":0.0,"other_ms":0.0,"writes":0,"readbacks":0,"replays":0},"score":{"steps":0,"total_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.0,"cold_ms":0.0,"promotion_ms":0.0,"engram_ms":0.0,"sync_ms":0.0,"routing_ms":0.0,"sampling_ms":0.0,"other_ms":0.0,"writes":0,"readbacks":0,"replays":0}}},"stats":{"routed_picks":0,"hot_picks":0,"promotions":0,"promotion_failures":0,"evictions":0}}
+{"type":"final","id":"c2","finish_reason":"error","prompt_tokens":150000,"completion_tokens":0,"seed":0,"reproducible":false,"timings":{"queue_ms":0.0,"tokenize_ms":96.51823,"prefill_ms":0.0,"decode_ms":0.0,"score_ms":0.0,"prefill_tok_s":0.0,"decode_tok_s":0.0,"breakdown":{"prefill":{"steps":0,"total_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.0,"cold_ms":0.0,"promotion_ms":0.0,"engram_ms":0.0,"sync_ms":0.0,"routing_ms":0.0,"sampling_ms":0.0,"other_ms":0.0,"writes":0,"readbacks":0,"replays":0},"decode":{"steps":0,"total_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.0,"cold_ms":0.0,"promotion_ms":0.0,"engram_ms":0.0,"sync_ms":0.0,"routing_ms":0.0,"sampling_ms":0.0,"other_ms":0.0,"writes":0,"readbacks":0,"replays":0},"score":{"steps":0,"total_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.0,"cold_ms":0.0,"promotion_ms":0.0,"engram_ms":0.0,"sync_ms":0.0,"routing_ms":0.0,"sampling_ms":0.0,"other_ms":0.0,"writes":0,"readbacks":0,"replays":0}}},"stats":{"routed_picks":0,"hot_picks":0,"promotions":0,"promotion_failures":0,"evictions":0},"error":{"code":"context_length_exceeded","message":"prompt: 150000 tokens reach the context of 131072"}}
+```
+
+### Stop strings and held text
+
+- **Stop strings** match the text of plain tokens only, reasoning between `<think>` and `</think>` included. A special token is never part of a match and ends any partial match. The match that ends first wins, ties by the order of `stop`.
+- **Held text.** `token` lines stay one per token. The engine holds back the unsent tail of a request's plain text while it could begin a stop string, and the bytes of an incomplete UTF-8 character; a token whose text is all held gets `text` "". Held text comes out in the `text` of the token line at which it stops being a possible stop-string prefix (or the character is complete).
+- **At a stop-string match**, the line of the token that completes it has `text` ending just before the match: the match and everything after it go, an incomplete character included. The `final` has `finish_reason` `stop` and `stop_text`, the matched string.
+- **At `length` or EOS**, the held text goes out with the last token line, an incomplete character as U+FFFD.
+- **On `cancel` or `error`** the held text is dropped.
+- **A `special` line's `text`** ends with the token's own text. Anything before it is held plain text released on that line: a stop-string prefix, or an incomplete character that became U+FFFD.
+- So the concatenated `text` of a request is valid UTF-8, and holds no plain-text match of its stop strings.
+
+## stderr
+
+| `type` | Fields (all also carry `t`, seconds since the process started) |
+|---|---|
+| `config` | `protocol` (2), `version`, `build` {`ttiom_commit`, `ttiom_dirty`, `tt_metal_commit`}, `config` (every key, flat, dotted, `input.max_line_bytes` among them), `source` per key (`default`, `file`, `set`, `reproducible`) |
+| `memory_ledger` | the device backend's step `memory`, once, before the lock thread and the device (`docs/architecture.md` § 10.8): `cap` (B), `cap_source` (`rlimit_memlock`, `mem_available` or `set`), `entries` [{`name`, `bytes`, `kind`}] in the order `engram_allowance`, `fixed_buffers`, `prefill_window`, `promotion_staging`, `startup_transient`, `session_state`, `ttmetal_sysmem`, `ttmetal_libraries`, `page_tables`, `page_cache_slab`, `malloc_slack`, `host_cache_metadata`, `router_copies`, `host_form_scratch` (kinds `anonymous`, `page_cache`, `hugetlb`, `kernel`), `host_cache` {`bytes`, `region`, `classes` [{`slot_bytes`, `slots`, `reserve_floor`}]} (the Host Cache is not among `entries`; the entries and its `bytes` sum to `cap`), `anonymous` (Σ the anonymous entries + `region`: the figure to compare with `VmHWM`). Also written before a `memory` failure. `--fake-backend` writes none |
+| `ready` | `protocol` (2), `startup_ms`, `kv_mib` (the KV of all Sessions, the index keys' TILE copies included: `LayerStack::memory().kv_all()`), `cache_slots`, `vocab`, `sessions` (S = min(`sessions`, the backend's)), `context_length` (L = min(`context_length`, the backend's `max_context`)) |
+| `cache_loaded` | `ms`, `experts`, `failed`; exactly once, also with 0 slots |
+| `warning` | `code`, `message` |
+| `error` | `code`, `message`, `id` when known (§ Error codes) |
+| `fatal` | `code`, `message`; the last line the engine writes |
+| `diag` | after each `final` of a request that started (was admitted): `id`, its token counts, `prefill_tok_s`, `decode_tok_s`, `hot_share` (the share of routed picks that hit Hot Experts); more at `log.level` `debug` (below); and other code's text (below). With `perf.sync_segments`, after the request's diag, one `{"id", "perf_layers": {"phase", "steps", "a_ms": [40], "b_ms": [40], "h_ms"}}` per phase that ran (at any `log.level`): per-layer device ms of A_L (layer L−1's combine at its head) and B_L, and of H, each the median over the phase's steps. With `perf.breakdown` (at `log.level` `info` or `debug`), after those, one `{"id", "perf_writes": {"phase", "steps", "p", "l2", "l3", "e0", "e"}}` per phase that ran: its host → device writes per step by class (`docs/architecture.md` § 3.7; `docs/PERF.md` § Transfers). With `perf.layer_events`, one `{"id", "perf_events": {"phase", "steps", "layers": {event: [40]}, "median": {event}}}` per phase that ran: each event's ms after its layer's L1 readback returned, the per-layer median over the phase's steps (null where a layer never reached it) and the median over all its layer steps |
+
+```
+{"type":"ready","t":36.18,"protocol":2,"startup_ms":36180.4,"kv_mib":728.6455078125,"cache_slots":589,"vocab":129280,"sessions":1,"context_length":131072}
+```
+
+- The `config` event is the first stderr line of every run that reads its config (§ Lifecycle). CMake records the commits at build time, or `unknown`.
+- **Foreign output.** Other code writes plain text to fds 1 and 2: tt-metal's logger (stdout), DENSE's memory report (`std::clog`), POLICY's warnings (`std::cerr`). The engine points both fds at pipes in every serving mode (`ForeignOutput`, `src/engine/foreign_output.cpp`) and writes each line as a `diag` `{"source": "stdout"|"stderr", "text": <the line>}` (split at 64 KiB), so every line of both streams stays one JSON object and stdout carries only protocol lines. The protocol goes to duplicates of the original fds. The pipes are drained at exit, after tt-metal's static destructors (lines arriving with no engine left are written as `diag` lines directly), and before the `fatal` of exit 3. `--help`, `--version`, `--print-config` and exit 2 write their streams directly.
+- **Reader diag** (device backend, step `reader`, at any `log.level`): `{"reader": {"drives": [{"disk", "depth", "packs", "engram"}]}}`, one entry per drive pool: the whole-disk name (`nvme0n1`; `dev-MAJ:MIN` without a block device), the pool's depth after the Engram-drive cap, the packs it holds a copy of (`coded`, `host`), and whether it holds `engram.gguf`.
+- **Shutdown diags** (device backend, `log.level` `debug`): `{"close": "layer_stack"|"moe"|"engram"|"reader"|"device"}` after each, in that order, and `{"dram_after_open": B0, "dram_before_close": B1}` (DRAM bytes allocated right after the device open, and once the stages are closed) before the device closes; the two are equal when the stages freed everything. When the input ends before the initial Hot Expert load does, the backend cancels the rest of it first, so `cache_loaded` still comes exactly once; a failure of that wait is a `diag` `{"initial_load_not_reported": "<what>"}` (at any `log.level`).
+
+Warning codes:
+
+| Code | Meaning |
+|---|---|
+| `memory_lock_failed` | the lock thread's `IstaGguf::lock()` failed (the message names `RLIMIT_MEMLOCK`); the engine runs with the Host Variants unlocked |
+| `promotion_failed` | CACHE could not promote an expert (it stays Cold) |
+| `host_load_failed` | a Host Cache read failed or was cancelled (layer, expert, cause): a prefetch's or the fill's expert stays Offline, a demand or wave read's slot is freed |
+| `reader_cpus_ignored` | the reader could not pin its pool threads, or CACHE its thread, to `reader.cpus`; they run unpinned (one warning from each) |
+| `reader_uncalibrated` | a drive holding a pack has no entry in `.ttiom-reader-calibration.json` (`docs/engine.md` § Reader calibration); the message names every such disk with the depth it runs at ("auto" falls back to the default depth, `reader.depth` and the Engram cap still apply) |
+| `fill_cpus_ignored` | the Host Cache could not pin its fill thread to `reader.cpus` (`HostCacheConfig::fill_cpus`); it runs unpinned |
+| `profile_save_failed` | `UsageProfile::save()` failed; the engine goes on |
+| `perf_sync_segments` | at startup, `perf.sync_segments` is on: decode is slower, for diagnosis only |
+| `sampling_overridden` | Reproducible Mode replaced a request's sampling fields with greedy, seed 0 |
+| `unknown_cancel` | a cancel of an id that is neither queued nor running |
+
+## Error codes
+
+| Code | Written as | Condition |
+|---|---|---|
+| `bad_json` | stderr `error` only, no `id`; no `final` | a line that is not JSON, not valid UTF-8 (lone surrogates included) or not an object |
+| `bad_request` | stderr `error` only; no `final` | a line with no usable id (no `id` on the `error`); a non-cancel line with a live id; a `cancel` with an extra field |
+| `line_too_long` | stderr `error` only, no `id`; no `final` | a line over `input.max_line_bytes` |
+| `bad_request` | `final` `error` + stderr `error` with `id` | a usable id with an unknown or missing `type`, an unknown field, a bad value or not exactly one prompt form; a failed prompt check other than length (no tokens, id ≥ `vocab`, a `special` that is not a special token, an encoder exception); a score's start checks; a `count` before `ready` |
+| `context_length_exceeded` | `final` `error` only, `prompt_tokens` N | a `count` or `generate` prompt of N ≥ L tokens; the message is `prompt: N tokens reach the context of L` |
+| `startup_failed` | `final` `error` of each queued request, then `fatal` | exit 3: startup failed (§ Exit codes) |
+| `backend_error` | `final` `error` of each running and queued request, then `fatal` | exit 4 |
+| `step_timeout` | `final` `error` of each running and queued request, then `fatal` | exit 5 |
+| `bad_config` | `fatal` only | exit 2 |
+
+The stderr-only codes are sender bugs: the line gets no `final`, so a request it was meant to be never ends (§ Driving the engine). `cancel` is a `finish_reason`, not an error code.
+
+## Lifecycle
+
+`docs/engine.md` § Startup, Usage Profile saves, shutdown gives the startup order and the profile saves; this is what a driver sees.
+
+- **`config`** is the first stderr line of every run that reads its config. A bad command line or config is exit 2 with only the `fatal`, before any `config`. Exit 2 can still follow `config`: pinning the threads to `threads.aux_cpus` and `threads.step_cpu` (startup step 2) fails as `bad_config` naming the key.
+- **Requests are read from before `ready`.** A `generate` or `score` queues; a `count` is a `bad_request`. A startup failure (exit 3) fails the queued requests, in arrival order, then writes the `fatal`.
+- The device backend writes `memory_ledger` and the reader diag while it is built. Then `ready`; `cache_loaded` comes once, from the background load after it (before `ready` in Reproducible Mode).
+- **A signal during startup** is held: once serving starts, the queued requests end with `cancel` and the engine exits 0. The startup itself is not interrupted.
+- **EOF on stdin:** the running and queued requests finish, the profile is saved, exit 0. After the engine starts to stop (a signal, stdout closed, a failure), the lines it reads get nothing, not even an `error`.
+- **SIGTERM or SIGINT:** the queued requests end with `cancel` at once, every running one with `cancel` at the next step boundary; the profile is saved, exit 0. A second signal does nothing more. A `cancel` final the driver did not ask for means the engine is stopping.
+- **stdout closed** (a failed write, `EPIPE` included): handled as SIGTERM, exit 0; later output is dropped. A failed stderr write is ignored.
+- **The step watchdog** times each backend call (a prefill chunk, `end_prompt`, a 32-row step, a sample, a reset) from its start. A call that does not return within `step_timeout_ms` is `step_timeout`, exit 5. The initial Hot Experts load and the profile saves are not timed.
+- **Liveness guarantee.** While a request is admitted, each backend call is bounded by `step_timeout_ms` (exit 5), and every call that carries its rows writes a stdout line (`progress`, `token`, `score` or `final`). So stdout silence longer than `step_timeout_ms` + 30 s while a request is in flight means a hung engine.
+
+## Exit codes
+
+| Exit | Cause | `fatal` code |
+|---|---|---|
+| 0 | EOF, SIGTERM/SIGINT, or stdout closed | — |
+| 2 | bad command line or config (also after `config`: § Lifecycle) | `bad_config` |
+| 3 | startup failure (Model Directory, weights, device, allocation; `--calibrate-reader`'s reads and file) | `startup_failed` |
+| 4 | an exception from the backend during a request (tt-metal error or other), or a failure of the stdin reader (out of memory on a line, `std::random_device`); an encoder exception is a `bad_request`, not an exit | `backend_error` |
+| 5 | a backend call did not return within `step_timeout_ms` | `step_timeout` |
+
+- On exits 3–5 the running requests, in admission order, then every queued one (a request is queued once the reader has read its line; a line still unread on stdin gets nothing), get `final` `error` with the exit's code (a running request's counts are exactly the `token` lines, for score the `score` lines, written for it before). The `fatal` is written last, and the process ends through `std::_Exit`: no destructor runs and the learned profile is not saved.
+- **Exit deadline.** On exits 3–5 the process ends within 5 s of the failure, whether or not its finals and `fatal` were written (a driver that does not read stdout may get neither).
+- After exits 3–5 on the device, the caller resets it before the next start (`scripts/device-run` does after a failed job). Exit 0 needs no reset.
+
+## Driving the engine
+
+- **Only a stdout `final` ends a request.** No `error`, `warning` or `fatal` does.
+- **Only the end of the process fails requests that have no `final`.** The finals and `fatal` of a failing exit are a courtesy: the deadline, a death by signal or a kill can leave them unwritten. After the process ends, read both pipes to EOF, then fail every sent request without a `final`.
+- **Liveness:** with a request in flight (sent, no `final`), no stdout line for `step_timeout_ms` (from `config`) + 30 s means a hung engine: kill it and take the failure path. A long prefill writes a `progress` line after every chunk, so it is never silent that long.
+- **Read both pipes, each on a thread that waits on nothing else.** The engine's writes block while a pipe is full, and both streams share one lock, so an unread stderr stalls stdout, the cancels and the shutdown with it. **Write stdin from one writer:** a long line blocks the writer while the engine reads it.
+- **Send nothing before `ready`.** A `count` gets a `bad_request`, and a startup failure fails whatever was queued. (EVAL's Python client may send `generate` and `score` early.) Take `sessions` and `context_length` from `ready`, not from `config`.
+- **An `error` with no `id` means desync.** A driver that builds valid lines never gets one: the engine read something the driver did not mean to send. Fail the in-flight requests and restart the engine.
+- **A wrapper may print non-JSON lines before `config`** (`scripts/device-run`'s `device-run:` lines on stderr). Scan for `config`; log any line that is not a JSON object with a string `type`, and never fail on one.
+- **Exit 2 is persistent:** restarting with the same command line and config repeats it. Exits 3–5 need a device reset (as does a kill or another death by signal) before a restart; an unrequested exit 0 needs none. A driver that dies leaves the engine reading EOF: the queue drains, and the engine's first failed stdout write (at most one chunk later, through `progress`) makes it exit 0.
+
+## KV reuse
+
+The protocol leaves room for reusing KV across requests. A driver relies on none of these: that a request starts from an empty KV, at position 0, in the lowest free Session, or that its prefill covers the whole prompt (the first `progress.prefilled` may be above 0; `prompt_tokens` is always the whole prompt).
+
+Reserved names, for a later protocol:
+
+| Name | Where | Type | Meaning |
+|---|---|---|---|
+| `cache_key` | `generate` request | string | a hint naming the prefix a request may share with earlier ones; in protocol 2 an unknown field (`bad_request`) |
+| `cached_tokens` | `final` | int | the prompt tokens taken from reused KV; absent = 0 |
+| `session` | `progress` | int | the Session the request runs in |
+
+Protocol-2 engines write none of the reserved names; a driver reads an absent `cached_tokens` as 0.
+
+## Example session
+
+`build/ttiom --fake-backend` with, sent after `ready`, one `count`, one generate, and one cancel of an unknown id, then EOF (exit 0). The `config` line lists only the keys this example needs; the real one lists every key.
+
+stdin:
+
+```
+{"type":"count","id":"c1","text":"Hello"}
+{"type":"generate","id":"r1","text":"Hello","max_tokens":4,"temperature":0}
+{"type":"cancel","id":"r0"}
+```
+
+stdout:
+
+```
+{"completion_tokens":0,"finish_reason":"done","id":"c1","prompt_tokens":5,"reproducible":false,"seed":0,"stats":{"evictions":0,"hot_picks":0,"promotion_failures":0,"promotions":0,"routed_picks":0},"timings":{"breakdown":{"decode":{"cold_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.0,"engram_ms":0.0,"other_ms":0.0,"promotion_ms":0.0,"readbacks":0,"replays":0,"routing_ms":0.0,"sampling_ms":0.0,"steps":0,"sync_ms":0.0,"total_ms":0.0,"writes":0},"prefill":{"cold_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.0,"engram_ms":0.0,"other_ms":0.0,"promotion_ms":0.0,"readbacks":0,"replays":0,"routing_ms":0.0,"sampling_ms":0.0,"steps":0,"sync_ms":0.0,"total_ms":0.0,"writes":0},"score":{"cold_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.0,"engram_ms":0.0,"other_ms":0.0,"promotion_ms":0.0,"readbacks":0,"replays":0,"routing_ms":0.0,"sampling_ms":0.0,"steps":0,"sync_ms":0.0,"total_ms":0.0,"writes":0}},"decode_ms":0.0,"decode_tok_s":0.0,"prefill_ms":0.0,"prefill_tok_s":0.0,"queue_ms":0.0,"score_ms":0.0,"tokenize_ms":0.004102},"type":"final"}
+{"id":"r1","prefilled":0,"prompt_tokens":5,"type":"progress"}
+{"id":"r1","prefilled":5,"prompt_tokens":5,"type":"progress"}
+{"id":"r1","ms":0.121963,"text":"","token":200,"type":"token"}
+{"id":"r1","ms":0.194432,"text":"Ÿ","token":187,"type":"token"}
+{"id":"r1","ms":0.100572,"text":"�","token":150,"type":"token"}
+{"id":"r1","ms":0.106254,"text":"l","token":111,"type":"token"}
+{"completion_tokens":4,"finish_reason":"length","id":"r1","prompt_tokens":5,"reproducible":false,"seed":3678535324167992586,"stats":{"evictions":4,"hot_picks":960,"promotion_failures":0,"promotions":4,"routed_picks":1920},"timings":{"breakdown":{"decode":{"cold_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.019577999999999995,"engram_ms":0.0,"other_ms":0.39427300000000004,"promotion_ms":0.0,"readbacks":4,"replays":0,"routing_ms":0.0,"sampling_ms":0.030279,"steps":3,"sync_ms":0.0,"total_ms":0.44413,"writes":3},"prefill":{"cold_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.027202,"engram_ms":0.0,"other_ms":0.05188899999999999,"promotion_ms":0.0,"readbacks":0,"replays":0,"routing_ms":0.0,"sampling_ms":0.0,"steps":1,"sync_ms":0.0,"total_ms":0.079091,"writes":1},"score":{"cold_ms":0.0,"device_a_ms":0.0,"device_b_ms":0.0,"device_h_ms":0.0,"dispatch_ms":0.0,"engram_ms":0.0,"other_ms":0.0,"promotion_ms":0.0,"readbacks":0,"replays":0,"routing_ms":0.0,"sampling_ms":0.0,"steps":0,"sync_ms":0.0,"total_ms":0.0,"writes":0}},"decode_ms":0.44413,"decode_tok_s":9006.372008195798,"prefill_ms":0.079091,"prefill_tok_s":63218.31813986421,"queue_ms":1.19729,"score_ms":0.0,"tokenize_ms":0.081636},"type":"final"}
+```
+
+stderr:
+
+```
+{"build":{"tt_metal_commit":"670c211f1e","ttiom_commit":"5b19f3e26e5b98fed5cfa164158024eee28c3ad7","ttiom_dirty":false},"config":{"context_length":131072,"input.max_line_bytes":8388608,"log.level":"info","reproducible":false,"sessions":1,"step_timeout_ms":120000},"protocol":2,"source":{"context_length":"default","input.max_line_bytes":"default","log.level":"default","reproducible":"default","sessions":"default","step_timeout_ms":"default"},"t":0.003949362,"type":"config","version":"0.0.1"}
+{"cache_slots":0,"context_length":131072,"kv_mib":0.0,"protocol":2,"sessions":1,"startup_ms":9.50248,"t":0.009529051,"type":"ready","vocab":259}
+{"experts":0,"failed":0,"ms":0.0,"t":0.009824245,"type":"cache_loaded"}
+{"code":"unknown_cancel","message":"cancel of r0: no queued or running request has it","t":0.2362992,"type":"warning"}
+{"completion_tokens":4,"decode_tok_s":9006.372008195798,"hot_share":0.5,"id":"r1","prefill_tok_s":63218.31813986421,"prompt_tokens":5,"t":0.238211386,"type":"diag"}
+{"id":"r1","perf_writes":{"e":0.0,"e0":0.0,"l2":0.0,"l3":0.0,"p":1.0,"phase":"prefill","steps":1},"t":0.238304654,"type":"diag"}
+{"id":"r1","perf_writes":{"e":0.0,"e0":0.0,"l2":0.0,"l3":0.0,"p":1.0,"phase":"decode","steps":3},"t":0.238364759,"type":"diag"}
+```
+
+ByteCodec encodes `Hello` as 5 byte tokens. The first token's `text` is empty: byte 197 (0xC5) starts a two-byte UTF-8 sequence, which the next token completes as `Ÿ`; token 150 (byte 0x93) is a lone continuation byte, U+FFFD.

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Client of the engine process build/ttiom (docs/engine.md): starts it, sends generate, score and cancel requests,
-and routes its events back to them."""
+"""Client of the engine process build/ttiom (docs/ENGINE-JSONL.md): starts it, sends generate, score and cancel
+requests, and routes its events back to them."""
 
 import json
 import queue
@@ -25,7 +25,7 @@ __all__ = [
     "build_command",
 ]
 
-# A final with one of these error codes means the engine is going down (docs/engine.md § Exit codes).
+# A final with one of these error codes means the engine is going down (docs/ENGINE-JSONL.md § Exit codes).
 FATAL_CODES = frozenset({"backend_error", "step_timeout", "startup_failed"})
 _EXIT = object()  # put in every outstanding request's queue when the process has ended
 _EVENTS_KEPT = 20  # EngineError.events
@@ -183,7 +183,7 @@ class Engine:
             self._log = open(Path(log_dir) / "engine.stderr.jsonl", "a", encoding="utf-8")  # noqa: SIM115
         try:
             # Its own process group: a terminal's Ctrl-C goes only to the client, which cancels or closes; the engine
-            # would take SIGINT as shutdown (docs/engine.md).
+            # would take SIGINT as shutdown (docs/ENGINE-JSONL.md § Lifecycle).
             self._proc = subprocess.Popen(
                 self.cmd,
                 stdin=subprocess.PIPE,

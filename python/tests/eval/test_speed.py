@@ -17,7 +17,7 @@ RESULTS = (
     "prompt_tokens prefill_tok_s decode_tok_s_median decode_ms_p10 decode_ms_p50 decode_ms_p90 decode_ms_mean "
     "decode_steps hot_share"
 ).split()
-# final.timings.breakdown's fields per phase (docs/engine.md), as per_run[i].breakdown carries them.
+# final.timings.breakdown's fields per phase (docs/ENGINE-JSONL.md § stdout), as per_run[i].breakdown carries them.
 COMPONENTS = (
     "device_a_ms device_b_ms device_h_ms dispatch_ms cold_ms promotion_ms engram_ms sync_ms routing_ms sampling_ms "
     "other_ms"

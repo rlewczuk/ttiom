@@ -179,7 +179,7 @@ void print_help() {
            "  --version          the version and build commits\n"
            "  --help             this text\n"
            "\n"
-           "Protocol, config keys and exit codes: docs/engine.md.\n";
+           "Protocol and exit codes: docs/ENGINE-JSONL.md; config keys: docs/engine.md.\n";
 }
 
 std::string version_line() {

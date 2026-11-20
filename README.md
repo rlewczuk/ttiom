@@ -51,7 +51,7 @@ cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DBUILD_TESTING=O
 cmake --build build
 ```
 
-This builds the library `libttiom`, the engine `build/ttiom` (protocol, config keys and exit codes: `docs/engine.md`) and the tests in `build/test/`. Anything that opens the device runs through `scripts/device-run` (§ Shared machine).
+This builds the library `libttiom`, the engine `build/ttiom` (protocol and exit codes: `docs/ENGINE-JSONL.md`; config keys: `docs/engine.md`) and the tests in `build/test/`. Anything that opens the device runs through `scripts/device-run` (§ Shared machine).
 
 ## Path options
 
@@ -160,7 +160,7 @@ Measured for the Host Pack (`005-SSD-STREAMING/HOST-TIER/HOST-PACK`, `ttiom-conv
 
 ## Running the engine
 
-`build/ttiom` is the engine process: requests as JSON lines on stdin, tokens and results on stdout, events on stderr. The protocol, every config key, startup, exit codes and an example session are in `docs/engine.md`.
+`build/ttiom` is the engine process: requests as JSON lines on stdin, tokens and results on stdout, events on stderr. The protocol, exit codes and an example session are in `docs/ENGINE-JSONL.md`; every config key and the startup in `docs/engine.md`.
 
 ```sh
 cmake --build build --target ttiom

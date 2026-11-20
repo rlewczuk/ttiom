@@ -7,8 +7,23 @@ add_library(ttiom_server STATIC
         command_line.hpp
         config.cpp
         config.hpp
+        http_error.cpp
+        http_error.hpp
+        http_parser.cpp
+        http_parser.hpp
+        http_server.cpp
+        http_server.hpp
+        http_settings.cpp
+        http_settings.hpp
         log.cpp
         log.hpp
+        request.hpp
+        response.cpp
+        response.hpp
+        router.cpp
+        router.hpp
+        transport.cpp
+        transport.hpp
         ${PROJECT_SOURCE_DIR}/src/engine/build_info.hpp
         ${CMAKE_CURRENT_BINARY_DIR}/build_info.cpp
 )

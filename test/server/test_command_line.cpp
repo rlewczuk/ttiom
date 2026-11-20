@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 #include <stdlib.h>  // mkdtemp
 
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -79,7 +80,7 @@ private:
 };
 
 struct Run {
-    int exit_code;
+    int exit_code = 0;
     std::vector<std::string> out;
 };
 
@@ -88,6 +89,27 @@ Run run_server(const std::vector<std::string>& args) {
     argv.insert(argv.end(), args.begin(), args.end());
     Subprocess p(argv);
     p.close_stdin();
+    const auto f = p.finish(Subprocess::Clock::now() + Subprocess::default_timeout());
+    REQUIRE_FALSE(f.killed);
+    Run r{f.exit_code, {}};
+    for (const auto& line : f.out) {
+        r.out.push_back(line.text);
+    }
+    return r;
+}
+
+// Runs the server until its listening line, then SIGTERM.
+Run run_server_until_listening(const std::vector<std::string>& args) {
+    std::vector<std::string> argv{TTIOM_SERVER_BIN};
+    argv.insert(argv.end(), args.begin(), args.end());
+    Subprocess p(argv);
+    p.close_stdin();
+    const auto listening = p.wait_line(
+        Subprocess::Stream::out,
+        [](const std::string& l) { return l.find("\"listening\"") != std::string::npos; },
+        Subprocess::Clock::now() + Subprocess::default_timeout());
+    CHECK(listening.has_value());
+    p.signal(SIGTERM);
     const auto f = p.finish(Subprocess::Clock::now() + Subprocess::default_timeout());
     REQUIRE_FALSE(f.killed);
     Run r{f.exit_code, {}};
@@ -173,13 +195,22 @@ TEST_SUITE("config") {
         for (const bool print : {true, false}) {
             CAPTURE(print);
             std::vector<std::string> args{"--set", "auth.keys=[\"sk-very-secret\"]", "--set", "queue.max=9"};
+            Run r;
             if (print) {
                 args.emplace_back("--print-config");
+                r = run_server(args);
+                REQUIRE(r.out.size() == 1);
+            } else {
+                // Without --print-config the server serves: stop it with SIGTERM once it listens.
+                args.insert(args.end(), {"--set", "listen.http=127.0.0.1:0"});
+                r = run_server_until_listening(args);
+                REQUIRE(r.out.size() >= 2);
+                CHECK(json::parse(r.out[1]).at("type") == "listening");
             }
-            const Run r = run_server(args);
             CHECK(r.exit_code == 0);
-            REQUIRE(r.out.size() == 1);
-            CHECK(r.out[0].find("sk-very-secret") == std::string::npos);
+            for (const auto& line : r.out) {
+                CHECK(line.find("sk-very-secret") == std::string::npos);
+            }
             const json e = json::parse(r.out[0]);
             CHECK(e.at("type") == "config");
             CHECK(e.at("config").at("auth.keys") == json::array({"[redacted]"}));

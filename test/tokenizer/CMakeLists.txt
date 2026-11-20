@@ -54,6 +54,8 @@ ttiom_add_test(NAME host_tokenizer COMMAND test_tokenizer --test-suite=host LABE
 ttiom_add_test(NAME host_tokenizer_vocab COMMAND test_tokenizer --test-suite=vocab
                LABEL host NEEDS TTIOM_ISTA_DIR)
 # Encode speed on one thread: the limits hold only in an optimised build without
-# sanitizers or a test wrapper; elsewhere the test only prints the times.
+# sanitizers or a test wrapper; elsewhere the test only prints the times. A 64 KiB
+# single-character run must scale linearly at any load and encode in 0.1 s on a
+# quiet machine (load1 under the physical cores, io full avg60 under 5).
 ttiom_add_test(NAME host_tokenizer_speed COMMAND test_tokenizer --test-suite=speed
                LABEL host NEEDS TTIOM_ISTA_DIR)

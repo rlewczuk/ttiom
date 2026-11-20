@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -62,6 +63,11 @@ struct HostBudget {
     std::vector<HostClass> classes;          // ascending slot_bytes; empty: every Host Variant resident (v1)
     std::vector<std::uint8_t> record_class;  // per (layer, expert), layer-major: an index into classes
 };
+struct Drive {                 // one drive pool of the reader (§ 10.4)
+    double rate_bps;           // the calibrated rate at startup
+    std::uint16_t depth;       // the pool's queue depth
+    std::uint32_t card_links;  // bit c: shares card c's PCIe link
+};
 
 struct Promotion {  // replaces: evicted when applied; -1: none
     std::uint32_t id;
@@ -93,6 +99,11 @@ struct Result {  // a finished Promotion with its measured transfer costs
     enum class Status : std::uint8_t { done, failed, cancelled } status;
     std::uint64_t bytes;
     float queue_ms, read_ms, upload_ms;
+};
+
+struct IoSnapshot {                            // the reader at the tick (reader::Reader::snapshot)
+    std::array<std::uint64_t, 3> queued{};     // unstarted bytes: demand, Promotion, prefetch (the fill's included)
+    std::span<const double> drive_rate_bps{};  // measured, per Budgets::drives entry
 };
 
 struct Tick {

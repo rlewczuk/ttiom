@@ -66,6 +66,11 @@ DeviceParams device_params(const Config& c) {
     p.cache.verify_checksums = c.get_bool("cache.verify_checksums");
     p.cache.write_bytes = static_cast<std::size_t>(c.get_int("cache.write_kib")) << 10;
     p.cache.io_cpus = c.get_cpus("cache.io_cpus");
+    p.reader.cpus = c.get_cpus("reader.cpus");
+    p.reader.depth = reader::parse_depth(c.get_string("reader.depth"));
+    p.reader.part_bytes = static_cast<std::uint64_t>(c.get_int("reader.part_kib")) << 10;
+    const auto& engram_depth = c.value("reader.engram_drive_depth");
+    p.reader.engram_drive_depth = engram_depth.is_string() ? 0 : engram_depth.get<int>();
     p.placement = c.placement();
     if (p.placement.profile.shipped.empty()) {
         p.placement.profile.shipped = p.model_dir / "usage-profile.shipped";  // ModelDir::shipped_profile()
@@ -88,11 +93,9 @@ DeviceParams device_params(const Config& c) {
 
 namespace {
 
-// One Promotion part at reader.part_kib's default, cut at whole 69,632 B staging units (§ 10.9), until READER adds
-// the key: 60 units, 4,177,920 B.
-constexpr std::uint64_t kPartKibDefault = 4096;
+// A Promotion part is reader.part_kib cut at whole 69,632 B staging units (§ 10.9): 60 units, 4,177,920 B, at the
+// default.
 constexpr std::uint64_t kStagingUnit = 69'632;
-constexpr std::uint64_t kPromotionPart = kPartKibDefault * 1024 / kStagingUnit * kStagingUnit;
 
 }  // namespace
 
@@ -103,7 +106,8 @@ LedgerInputs ledger_inputs(const DeviceParams& p, std::uint64_t cap, CapSource s
         .sessions = p.dense.sessions,
         .context_length = p.dense.context_length,
         .chunk_tokens = p.dense.chunk_tokens,
-        .promotion_staging_bytes = std::uint64_t{p.cache.staging_buffers} * kPromotionPart,
+        .promotion_staging_bytes =
+            std::uint64_t{p.cache.staging_buffers} * (p.reader.part_bytes / kStagingUnit * kStagingUnit),
         .router_copies = false,  // placement.lookahead.enabled is LOOKAHEAD's
         .layers = static_cast<std::uint16_t>(dir.coded_pack().layers()),
         .experts = static_cast<std::uint16_t>(dir.coded_pack().experts())};
@@ -361,8 +365,9 @@ private:
             at_step("lock thread", [&] {
                 lock_thread_ = std::thread([this] {
                     try {
-                        const cpu_set_t set = dense::detail::cpu_set_from(p_.engram.cpus, true);
-                        if (!p_.engram.cpus.empty()) {
+                        // Off the service CPUs: its page faults would share them with CACHE's I/O thread.
+                        const cpu_set_t set = dense::detail::cpu_set_from(p_.device.metal_thread_cpus, true);
+                        if (!p_.device.metal_thread_cpus.empty()) {
                             (void)pthread_setaffinity_np(pthread_self(), sizeof set, &set);
                         }
                         dir_->ista().lock();
@@ -373,6 +378,7 @@ private:
             });
         }
         at_step("tokenizer", [&] { codec_ = std::make_unique<TokenizerCodec>(Tokenizer(dir_->ista().metadata())); });
+        at_step("reader", [&] { open_reader(); });
         at_step("thread pool", [&] { pool_ = make_cold_pool(p_.pool); });
         at_step("trace", [&] { trace_ = placement::open_trace(p_.placement); });
         p_.cache.warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
@@ -432,6 +438,28 @@ private:
         });
     }
 
+    // Step reader (docs/architecture.md § 10.4): the drive pools, before the device opens; one diag of the drives.
+    void open_reader() {
+        p_.reader.warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
+        reader_ = std::make_unique<reader::Reader>(*dir_, p_.reader);
+        nlohmann::json drives = nlohmann::json::array();
+        for (int d = 0; d < static_cast<int>(reader_->drives().size()); ++d) {
+            nlohmann::json packs = nlohmann::json::array();
+            if (reader_->holds(d, reader::Pack::coded)) {
+                packs.push_back("coded");
+            }
+            if (reader_->holds(d, reader::Pack::host)) {
+                packs.push_back("host");
+            }
+            drives.push_back(
+                {{"disk", reader_->disk(d)},
+                 {"depth", reader_->drives()[static_cast<std::size_t>(d)].depth},
+                 {"packs", std::move(packs)},
+                 {"engram", reader_->engram_drive() == d}});
+        }
+        notices_.diag({{"reader", {{"drives", std::move(drives)}}}});
+    }
+
     // Step memory (docs/architecture.md § 10.8): the cap split once, before the lock thread and the device. The
     // event comes first also on a failure, so the split shows why.
     void open_memory() {
@@ -476,6 +504,10 @@ private:
         if (engram_) {
             engram_.reset();
             closed("engram");
+        }
+        if (reader_) {
+            reader_.reset();
+            closed("reader");
         }
         if (device_) {
             if (p_.debug) {
@@ -620,6 +652,7 @@ private:
     std::unique_ptr<placement::TraceRecorder> trace_;
     std::unique_ptr<MoeStep> moe_;
     std::unique_ptr<engram::EngramStage> engram_;
+    std::unique_ptr<reader::Reader> reader_;  // nothing reads through it yet (PROMOTION-READS, HOST-CUTOVER)
     std::shared_ptr<ttnn::MeshDevice> device_;
     std::unique_ptr<dense::LayerStack> stack_;
     std::uint64_t dram_after_open_ = 0;

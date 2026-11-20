@@ -1,0 +1,833 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// ttiom::reader::Reader through its public API over temp files and the part-I/O hook
+// (005-SSD-STREAMING/HOST-TIER/READER acceptance.md). Parts are held at latches, never timed by sleeps.
+
+#include <doctest/doctest.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <sched.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <condition_variable>
+#include <cstring>
+#include <fstream>
+#include <functional>
+#include <mutex>
+#include <optional>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "reader/disks.hpp"
+#include "reader_test.hpp"
+#include "ttiom/loader/io.hpp"
+#include "ttiom/reader/reader.hpp"
+
+namespace fs = std::filesystem;
+using namespace ttiom::reader;
+using ttiom::FileRange;
+using ttiom::io::AlignedBuffer;
+using ttiom::test::reader::TempDir;
+using Status = ReadResult::Status;
+
+namespace {
+
+constexpr std::uint64_t KiB = 1024, MiB = 1024 * KiB;
+
+// A sparse file of `size` bytes (nothing written).
+fs::path sparse_file(const fs::path& dir, const std::string& name, std::uint64_t size) {
+    const fs::path p = dir / name;
+    const int fd = ::open(p.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0644);
+    REQUIRE(fd >= 0);
+    REQUIRE(::ftruncate(fd, static_cast<off_t>(size)) == 0);
+    ::close(fd);
+    return p;
+}
+
+// A file of `size` bytes whose 8-byte word i is i * 0x9E3779B97F4A7C15.
+fs::path pattern_file(const fs::path& dir, std::uint64_t size) {
+    std::vector<std::uint64_t> words(size / 8);
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        words[i] = i * 0x9E3779B97F4A7C15ULL;
+    }
+    const fs::path p = dir / "pattern.bin";
+    std::ofstream(p, std::ios::binary)
+        .write(reinterpret_cast<const char*>(words.data()), static_cast<std::streamsize>(size));
+    return p;
+}
+
+std::string disk_of(const fs::path& p) {
+    struct stat st{};
+    REQUIRE(::stat(p.c_str(), &st) == 0);
+    return ttiom::reader::detail::whole_disk(st.st_dev, "/sys").name;
+}
+
+struct Started {
+    Ticket ticket;
+    std::uint64_t offset, size;
+};
+
+// The part-I/O hook: records each start in order and holds the part until released (by start index).
+// `after` runs on the pool thread once the part is released (fill dst, throw, set a clock).
+struct Hook {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<Started> started;
+    std::size_t released = 0;
+    bool hold = true;
+    std::function<void(const PartRead&, std::size_t index)> after;
+
+    std::function<void(const PartRead&)> fn() {
+        return [this](const PartRead& p) {
+            std::unique_lock lk(mu);
+            const std::size_t i = started.size();
+            started.push_back({p.ticket, p.offset, p.dst.size()});
+            cv.notify_all();
+            cv.wait(lk, [&] { return !hold || i < released; });
+            auto a = after;
+            lk.unlock();
+            if (a) {
+                a(p, i);
+            }
+        };
+    }
+    void wait_started(std::size_t n) {
+        std::unique_lock lk(mu);
+        REQUIRE(cv.wait_for(lk, std::chrono::seconds(10), [&] { return started.size() >= n; }));
+    }
+    void release(std::size_t n) {
+        const std::lock_guard lk(mu);
+        released += n;
+        cv.notify_all();
+    }
+    void release_all() {
+        const std::lock_guard lk(mu);
+        hold = false;
+        cv.notify_all();
+    }
+    std::vector<Started> starts() {
+        const std::lock_guard lk(mu);
+        return started;
+    }
+};
+
+// The done callbacks' results.
+struct Results {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<ReadResult> got;
+
+    std::function<void(const ReadResult&)> fn() {
+        return [this](const ReadResult& r) {
+            const std::lock_guard lk(mu);
+            got.push_back(r);
+            cv.notify_all();
+        };
+    }
+    std::vector<ReadResult> wait(std::size_t n) {
+        std::unique_lock lk(mu);
+        REQUIRE(cv.wait_for(lk, std::chrono::seconds(10), [&] { return got.size() >= n; }));
+        return got;
+    }
+    std::vector<ReadResult> of(Ticket t) {
+        const std::lock_guard lk(mu);
+        std::vector<ReadResult> out;
+        for (const auto& r : got) {
+            if (r.ticket == t) {
+                out.push_back(r);
+            }
+        }
+        return out;
+    }
+};
+
+// One reader over one coded file, with the hook; releases the hook before the reader goes.
+struct Rig {
+    TempDir tmp;
+    fs::path file;
+    Hook hook;
+    Results results;
+    std::optional<Reader> reader;
+    std::vector<AlignedBuffer> buffers;
+
+    explicit Rig(std::uint64_t size, int depth = 1, std::uint64_t part_bytes = 4 * MiB, bool with_hook = true) {
+        file = sparse_file(tmp.path, "coded.bin", size);
+        ReaderFiles f;
+        f.coded = {file};
+        if (with_hook) {
+            f.part_io = hook.fn();
+        }
+        ReaderConfig c;
+        c.depth = {{disk_of(file), depth}};
+        c.part_bytes = part_bytes;
+        reader.emplace(f, c);
+    }
+    Rig(const Rig&) = delete;
+    Rig& operator=(const Rig&) = delete;
+    ~Rig() {
+        hook.release_all();
+        reader.reset();
+    }
+    std::span<std::byte> buffer(std::uint64_t size) {
+        buffers.emplace_back(size);
+        return buffers.back().span();
+    }
+    Ticket read(std::uint64_t offset, std::uint64_t size, Priority p, ByteClass c) {
+        return reader->submit(
+            {.range = {0, offset, size}, .dst = buffer(size), .priority = p, .cls = c, .done = results.fn()});
+    }
+};
+
+ByteClass class_of(Priority p) {
+    return p == Priority::demand      ? ByteClass::demand
+           : p == Priority::promotion ? ByteClass::promotion
+                                      : ByteClass::prefetch;
+}
+
+}  // namespace
+
+TEST_SUITE("reader") {
+    TEST_CASE("reader: parts of at most part_bytes, whole pages, in order; demand whole") {
+        const std::uint64_t size = 12 * MiB;  // 12,582,912 B, sparse
+        for (const auto [p, c] :
+             {std::pair{Priority::promotion, ByteClass::promotion},
+              std::pair{Priority::prefetch, ByteClass::prefetch},
+              std::pair{Priority::prefetch, ByteClass::fill}}) {
+            for (const std::uint64_t part : {4096 * KiB, 68 * KiB}) {
+                CAPTURE(part);
+                Rig rig(size, 1, part);
+                rig.hook.release_all();
+                const Ticket t = rig.read(0, size, p, c);
+                const auto r = rig.results.wait(1);
+                CHECK(r[0].status == Status::done);
+                CHECK(r[0].bytes == size);
+                const auto s = rig.hook.starts();
+                std::uint64_t at = 0;
+                for (const auto& x : s) {
+                    CHECK(x.ticket == t);
+                    CHECK(x.offset == at);
+                    CHECK(x.size <= part);
+                    CHECK(x.size % 4096 == 0);
+                    at += x.size;
+                }
+                CHECK(at == size);
+                CHECK(s.size() == (size + part - 1) / part);
+                CHECK(s[0].size == (part == 68 * KiB ? 69632 : 4194304));
+            }
+        }
+        Rig rig(size);
+        rig.hook.release_all();
+        rig.read(0, size, Priority::demand, ByteClass::demand);
+        rig.results.wait(1);
+        const auto s = rig.hook.starts();
+        REQUIRE(s.size() == 1);
+        CHECK(s[0].size == size);
+    }
+
+    TEST_CASE("reader: part_bytes is floored to whole pages") {
+        Rig rig(1 * MiB, 1, 69632 + 100);
+        rig.hook.release_all();
+        rig.read(0, 1 * MiB, Priority::prefetch, ByteClass::prefetch);
+        rig.results.wait(1);
+        CHECK(rig.hook.starts()[0].size == 69632);
+    }
+
+    TEST_CASE("reader: a demand read starts first once one held lane frees") {
+        for (const int depth : {1, 3}) {
+            CAPTURE(depth);
+            Rig rig(64 * MiB, depth);
+            const auto parts = static_cast<std::uint64_t>(depth + 4);
+            rig.read(0, parts * 4 * MiB, Priority::prefetch, ByteClass::prefetch);
+            rig.hook.wait_started(static_cast<std::size_t>(depth));
+            rig.read(32 * MiB, 16 * MiB, Priority::promotion, ByteClass::promotion);  // 4 parts
+            const Ticket d = rig.read(48 * MiB, 4 * MiB, Priority::demand, ByteClass::demand);
+            CHECK(rig.reader->snapshot().queued[0] == 4 * MiB);
+            CHECK(rig.reader->snapshot().queued[1] == 16 * MiB);
+            CHECK(rig.reader->snapshot().queued[2] == 4 * 4 * MiB);
+            rig.hook.release(1);
+            rig.hook.wait_started(static_cast<std::size_t>(depth) + 1);
+            CHECK(rig.hook.starts()[static_cast<std::size_t>(depth)].ticket == d);
+        }
+    }
+
+    TEST_CASE("reader: demand, then Promotion, then prefetch, FIFO inside a priority") {
+        Rig rig(1 * MiB);
+        rig.read(0, 4096, Priority::prefetch, ByteClass::prefetch);
+        rig.hook.wait_started(1);
+        std::vector<Ticket> order(6);
+        const Priority ps[] = {
+            Priority::prefetch,
+            Priority::promotion,
+            Priority::demand,
+            Priority::prefetch,
+            Priority::promotion,
+            Priority::demand};
+        std::vector<Ticket> t;
+        for (int i = 0; i < 6; ++i) {
+            t.push_back(rig.read(static_cast<std::uint64_t>(i + 1) * 4096, 4096, ps[i], class_of(ps[i])));
+        }
+        rig.hook.release_all();
+        rig.results.wait(7);
+        const auto s = rig.hook.starts();
+        REQUIRE(s.size() == 7);
+        const std::vector<Ticket> want = {t[2], t[5], t[1], t[4], t[0], t[3]};
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CHECK(s[i + 1].ticket == want[i]);
+        }
+    }
+
+    TEST_CASE("reader: bytes land in dst, every class, 1 to 3 parts, through DirectReader") {
+        TempDir tmp;
+        const std::uint64_t size = 8 * MiB;
+        const fs::path file = pattern_file(tmp.path, size);
+        std::vector<std::byte> want(size);
+        std::ifstream(file, std::ios::binary)
+            .read(reinterpret_cast<char*>(want.data()), static_cast<std::streamsize>(size));
+        ReaderFiles f;
+        f.coded = {file};
+        ReaderConfig c;
+        c.part_bytes = 1 * MiB;
+        Results results;
+        std::vector<AlignedBuffer> bufs;
+        struct Want {
+            std::uint64_t offset, size;
+            Priority p;
+            ByteClass c;
+        };
+        const std::vector<Want> reads = {
+            {4096, 3 * MiB, Priority::demand, ByteClass::demand},
+            {3 * MiB + 4096, 3 * MiB, Priority::promotion, ByteClass::promotion},
+            {1 * MiB, 2 * MiB - 4096, Priority::prefetch, ByteClass::prefetch},
+            {7 * MiB, 1 * MiB, Priority::prefetch, ByteClass::fill},
+        };
+        {
+            Reader reader(f, c);
+            for (const auto& r : reads) {
+                bufs.emplace_back(r.size);
+                reader.submit(
+                    {.range = {0, r.offset, r.size},
+                     .dst = bufs.back().span(),
+                     .priority = r.p,
+                     .cls = r.c,
+                     .done = results.fn()});
+            }
+            for (const auto& r : results.wait(reads.size())) {
+                CHECK(r.status == Status::done);
+            }
+            MESSAGE("O_DIRECT on TMPDIR: " << ttiom::io::DirectReader(file).direct());
+        }
+        for (std::size_t i = 0; i < reads.size(); ++i) {
+            CAPTURE(i);
+            CHECK(std::memcmp(bufs[i].data(), want.data() + reads[i].offset, reads[i].size) == 0);
+        }
+    }
+
+    TEST_CASE("reader: a failing part fails the read once, its later parts never start") {
+        Rig rig(12 * MiB);
+        rig.hook.after = [](const PartRead& p, std::size_t) {
+            if (p.offset == 4 * MiB) {
+                throw std::runtime_error("injected");
+            }
+        };
+        rig.hook.release_all();
+        const Ticket t = rig.read(0, 12 * MiB, Priority::prefetch, ByteClass::prefetch);
+        const auto r = rig.results.wait(1);
+        CHECK(r[0].ticket == t);
+        CHECK(r[0].status == Status::failed);
+        CHECK(r[0].bytes == 4 * MiB);
+        rig.reader.reset();
+        CHECK(rig.hook.starts().size() == 2);
+        CHECK(rig.results.of(t).size() == 1);
+    }
+
+    TEST_CASE("reader: submit refuses bad requests") {
+        Rig rig(1 * MiB);
+        AlignedBuffer buf(2 * MiB);
+        const auto submit = [&](FileRange range, std::span<std::byte> dst, Priority p, ByteClass c) {
+            return rig.reader->submit({.range = range, .dst = dst, .priority = p, .cls = c, .done = {}});
+        };
+        const auto d = buf.span().first(4096);
+        CHECK_THROWS_AS(submit({0, 100, 4096}, d, Priority::demand, ByteClass::demand), std::invalid_argument);
+        CHECK_THROWS_AS(
+            submit({0, 0, 100}, buf.span().first(100), Priority::demand, ByteClass::demand), std::invalid_argument);
+        CHECK_THROWS_AS(
+            submit({0, 0, 4096}, buf.span().subspan(8, 4096), Priority::demand, ByteClass::demand),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            submit({0, 0, 4096}, buf.span().first(8192), Priority::demand, ByteClass::demand), std::invalid_argument);
+        CHECK_THROWS_AS(
+            submit({0, 1 * MiB - 4096, 8192}, buf.span().first(8192), Priority::demand, ByteClass::demand),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            submit({1, 0, 4096}, d, Priority::demand, ByteClass::demand), std::invalid_argument);  // no Host Pack
+        CHECK_THROWS_AS(submit({2, 0, 4096}, d, Priority::demand, ByteClass::demand), std::invalid_argument);
+        for (const auto [p, c] :
+             {std::pair{Priority::demand, ByteClass::promotion},
+              std::pair{Priority::demand, ByteClass::fill},
+              std::pair{Priority::promotion, ByteClass::demand},
+              std::pair{Priority::promotion, ByteClass::fill},
+              std::pair{Priority::prefetch, ByteClass::demand}}) {
+            CHECK_THROWS_AS(submit({0, 0, 4096}, d, p, c), std::invalid_argument);
+        }
+        CHECK(rig.hook.starts().empty());
+    }
+
+    TEST_CASE("reader: the destructor with reads queued and started returns after every done ran once") {
+        Rig rig(16 * MiB);
+        std::vector<Ticket> t = {
+            rig.read(0, 8 * MiB, Priority::prefetch, ByteClass::prefetch),
+            rig.read(8 * MiB, 4 * MiB, Priority::promotion, ByteClass::promotion),
+            rig.read(12 * MiB, 4 * MiB, Priority::demand, ByteClass::demand)};
+        rig.hook.wait_started(1);
+        std::thread closer([&] { rig.reader.reset(); });
+        rig.hook.release_all();
+        closer.join();
+        for (const Ticket x : t) {
+            CHECK(rig.results.of(x).size() == 1);
+        }
+        CHECK(rig.results.got.size() == 3);
+    }
+
+    // Regression (v-001 F1): the destructor queued an already-cancelled ticket for settling a second time.
+    TEST_CASE("reader: the destructor after unsettled cancels runs every done once") {
+        Rig rig(16 * MiB);
+        const Ticket blocker = rig.read(0, 4096, Priority::demand, ByteClass::demand);
+        rig.hook.wait_started(1);
+        const Ticket t = rig.read(4 * MiB, 8 * MiB, Priority::prefetch, ByteClass::prefetch);
+        const Ticket q = rig.read(12 * MiB, 4 * MiB, Priority::promotion, ByteClass::promotion);
+        CHECK_FALSE(rig.reader->cancel(t));  // never started: queued for settling, the lane is still held
+        CHECK(rig.reader->cancel(blocker));  // in flight: its part settles it
+        std::atomic<bool> closing = false;
+        std::thread closer([&] {
+            closing = true;
+            rig.reader.reset();
+        });
+        while (!closing) {
+            std::this_thread::yield();
+        }
+        // Give the destructor time to mark its cancels before the lane frees. Too short only makes the case pass
+        // without exercising the race; it cannot make it fail.
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        rig.hook.release_all();
+        closer.join();
+        for (const Ticket x : {blocker, t, q}) {
+            const auto r = rig.results.of(x);
+            REQUIRE(r.size() == 1);
+            CHECK(r[0].status == Status::cancelled);
+        }
+        CHECK(rig.results.got.size() == 3);
+        CHECK(rig.hook.starts().size() == 1);
+    }
+
+    TEST_CASE("reader: raise joins a prefetch: its unstarted parts go before a queued Promotion, read once") {
+        Rig rig(16 * MiB);
+        const Ticket j = rig.read(0, 12 * MiB, Priority::prefetch, ByteClass::prefetch);
+        rig.hook.wait_started(1);
+        const Ticket p = rig.read(12 * MiB, 4 * MiB, Priority::promotion, ByteClass::promotion);
+        rig.reader->raise(j, Priority::demand);
+        rig.reader->raise(j, Priority::prefetch);    // lower: nothing
+        rig.reader->raise(12345, Priority::demand);  // unknown: nothing
+        CHECK(rig.reader->snapshot().queued[0] == 8 * MiB);
+        CHECK(rig.reader->snapshot().queued[2] == 0);
+        rig.hook.release_all();
+        rig.results.wait(2);
+        const auto s = rig.hook.starts();
+        REQUIRE(s.size() == 4);
+        CHECK(s[0].ticket == j);
+        CHECK(s[1].ticket == j);
+        CHECK(s[2].ticket == j);
+        CHECK(s[3].ticket == p);
+        std::uint64_t at = 0;
+        for (int i = 0; i < 3; ++i) {
+            CHECK(s[static_cast<std::size_t>(i)].offset == at);  // each byte once
+            at += s[static_cast<std::size_t>(i)].size;
+        }
+        CHECK(at == 12 * MiB);
+        const auto r = rig.results.of(j);
+        REQUIRE(r.size() == 1);
+        CHECK(r[0].status == Status::done);
+        CHECK(r[0].bytes == 12 * MiB);
+        rig.reader->raise(j, Priority::demand);  // finished: nothing
+    }
+
+    TEST_CASE("reader: cancel drops the unstarted parts; done once with cancelled") {
+        Rig rig(16 * MiB);
+        rig.hook.after = [](const PartRead& p, std::size_t) { std::fill(p.dst.begin(), p.dst.end(), std::byte{0xAB}); };
+        const Ticket t = rig.read(0, 16 * MiB, Priority::prefetch, ByteClass::prefetch);
+        rig.hook.wait_started(1);
+        CHECK(rig.reader->cancel(t));
+        CHECK(rig.reader->snapshot().queued[2] == 0);
+        rig.hook.release_all();
+        const auto r = rig.results.wait(1);
+        CHECK(r[0].status == Status::cancelled);
+        CHECK(r[0].bytes == 4 * MiB);
+        const auto* first = rig.buffers[0].data();
+        CHECK(std::all_of(first, first + 4 * MiB, [](std::byte b) { return b == std::byte{0xAB}; }));
+        CHECK_FALSE(rig.reader->cancel(t));  // finished
+        rig.reader.reset();
+        CHECK(rig.hook.starts().size() == 1);
+        CHECK(rig.results.of(t).size() == 1);
+    }
+
+    TEST_CASE("reader: cancel before any start returns false, done once with cancelled") {
+        Rig rig(16 * MiB);
+        const Ticket blocker = rig.read(0, 4096, Priority::demand, ByteClass::demand);
+        rig.hook.wait_started(1);
+        const Ticket t = rig.read(4 * MiB, 8 * MiB, Priority::prefetch, ByteClass::prefetch);
+        CHECK_FALSE(rig.reader->cancel(t));
+        rig.hook.release_all();
+        rig.results.wait(2);
+        const auto r = rig.results.of(t);
+        REQUIRE(r.size() == 1);
+        CHECK(r[0].status == Status::cancelled);
+        CHECK(r[0].bytes == 0);
+        CHECK(r[0].queue_ms == 0);
+        CHECK(rig.results.of(blocker)[0].status == Status::done);
+        rig.reader.reset();
+        CHECK(rig.hook.starts().size() == 1);
+    }
+}
+
+namespace {
+
+// A clock the hooks set: seconds.
+struct FakeClock {
+    std::mutex mu;
+    double t = 100.0;
+    std::function<double()> fn() {
+        return [this] {
+            const std::lock_guard lk(mu);
+            return t;
+        };
+    }
+    void set(double v) {
+        const std::lock_guard lk(mu);
+        t = v;
+    }
+};
+
+// <sysfs>/dev/block/<dev> -> a fake disk directory (a partition of <disk> when partition is set).
+void map_dev(const fs::path& sysfs, dev_t dev, const std::string& disk, bool partition) {
+    fs::path dir = sysfs / "devices/virtual" / disk;
+    if (partition) {
+        dir /= disk + "p1";
+        fs::create_directories(dir);
+        std::ofstream(dir / "partition") << "1\n";
+    } else {
+        fs::create_directories(dir);
+    }
+    fs::create_directories(sysfs / "dev/block");
+    fs::create_symlink(dir, sysfs / "dev/block" / (std::to_string(major(dev)) + ":" + std::to_string(minor(dev))));
+}
+
+dev_t dev_of(const fs::path& p) {
+    struct stat st{};
+    REQUIRE(::stat(p.c_str(), &st) == 0);
+    return st.st_dev;
+}
+
+}  // namespace
+
+TEST_SUITE("reader") {
+    TEST_CASE("reader: stats per class and drive, demand count; snapshot's queued bytes per priority") {
+        Rig rig(16 * MiB, 1, 4096);
+        const Ticket blocker = rig.read(0, 4096, Priority::prefetch, ByteClass::prefetch);
+        rig.hook.wait_started(1);
+        rig.read(1 * MiB, 8192, Priority::demand, ByteClass::demand);
+        rig.read(2 * MiB, 3 * 4096, Priority::promotion, ByteClass::promotion);
+        const Ticket p = rig.read(3 * MiB, 5 * 4096, Priority::prefetch, ByteClass::prefetch);
+        rig.read(4 * MiB, 7 * 4096, Priority::prefetch, ByteClass::fill);
+        auto q = rig.reader->snapshot().queued;
+        CHECK(q[0] == 8192);
+        CHECK(q[1] == 3 * 4096);
+        CHECK(q[2] == 12 * 4096);  // fill under prefetch
+        rig.reader->raise(p, Priority::promotion);
+        q = rig.reader->snapshot().queued;
+        CHECK(q[1] == 8 * 4096);
+        CHECK(q[2] == 7 * 4096);
+        rig.hook.release_all();
+        rig.results.wait(5);
+        CHECK(rig.reader->snapshot().queued == std::array<std::uint64_t, 3>{});
+        const ReaderStats s = rig.reader->stats();
+        const std::array<std::uint64_t, 4> want = {8192, 3 * 4096, 6 * 4096, 7 * 4096};
+        CHECK(s.bytes == want);
+        REQUIRE(s.drive_bytes.size() == 1);
+        CHECK(s.drive_bytes[0] == want);
+        CHECK(s.demand_reads == 1);
+        CHECK(s.demand_ms_max >= 0);
+        CHECK(s.demand_ms_sum == s.demand_ms_max);
+        CHECK(rig.results.of(blocker)[0].status == Status::done);
+    }
+
+    TEST_CASE("reader: the measured rate follows the busy-time mean, depth 1 and 2") {
+        const auto expect = [](double rate, bool first, double bytes, double dt) {
+            const double sample = bytes / dt;
+            return first ? sample : rate + (1 - std::exp(-dt)) * (sample - rate);
+        };
+        SUBCASE("depth 1, with idle gaps") {
+            FakeClock clock;
+            TempDir tmp;
+            Hook hook;
+            Results results;
+            ReaderFiles f;
+            f.coded = {sparse_file(tmp.path, "c.bin", 16 * MiB)};
+            f.part_io = hook.fn();
+            f.now = clock.fn();
+            hook.release_all();
+            const std::vector<double> durations = {0.010, 0.020, 0.500, 0.002, 1.5};
+            std::size_t i = 0;
+            hook.after = [&](const PartRead&, std::size_t k) {
+                const std::lock_guard lk(clock.mu);
+                clock.t += durations[k];
+            };
+            ReaderConfig c;
+            c.depth = {{disk_of(f.coded[0]), 1}};
+            std::optional<Reader> reader(std::in_place, f, c);
+            CHECK(reader->snapshot().drive_rate_bps[0] == 0);
+            double rate = 0;
+            AlignedBuffer buf(1 * MiB);
+            for (i = 0; i < durations.size(); ++i) {
+                reader->submit(
+                    {.range = {0, 0, 1 * MiB},
+                     .dst = buf.span(),
+                     .priority = Priority::demand,
+                     .cls = ByteClass::demand,
+                     .done = results.fn()});
+                results.wait(i + 1);
+                rate = expect(rate, i == 0, 1 * MiB, durations[i]);
+                CHECK(reader->snapshot().drive_rate_bps[0] == doctest::Approx(rate).epsilon(0.01));
+                clock.set(clock.fn()() + 3.0);  // idle: not part of the busy time
+            }
+            reader.reset();
+        }
+        SUBCASE("depth 2, overlapping parts") {
+            FakeClock clock;
+            TempDir tmp;
+            Hook hook;
+            Results results;
+            ReaderFiles f;
+            f.coded = {sparse_file(tmp.path, "c.bin", 16 * MiB)};
+            f.part_io = hook.fn();
+            f.now = clock.fn();
+            std::vector<double> ends;
+            hook.after = [&](const PartRead&, std::size_t k) { clock.set(ends[k]); };
+            ReaderConfig c;
+            c.depth = {{disk_of(f.coded[0]), 2}};
+            std::optional<Reader> reader(std::in_place, f, c);
+            AlignedBuffer a(2 * MiB), b(1 * MiB), d(1 * MiB);
+            ends = {100.1, 100.3, 100.35};
+            reader->submit(
+                {.range = {0, 0, 2 * MiB},
+                 .dst = a.span(),
+                 .priority = Priority::demand,
+                 .cls = ByteClass::demand,
+                 .done = results.fn()});
+            reader->submit(
+                {.range = {0, 4 * MiB, 1 * MiB},
+                 .dst = b.span(),
+                 .priority = Priority::demand,
+                 .cls = ByteClass::demand,
+                 .done = results.fn()});
+            hook.wait_started(2);  // both started at 100.0, in either order
+            const auto first = static_cast<double>(hook.starts()[0].size);
+            const auto second = static_cast<double>(hook.starts()[1].size);
+            CHECK(reader->snapshot().drive_rate_bps[0] == 0);
+            hook.release(1);
+            results.wait(1);
+            double rate = expect(0, true, first, 0.1);
+            CHECK(reader->snapshot().drive_rate_bps[0] == doctest::Approx(rate).epsilon(0.01));
+            reader->submit(
+                {.range = {0, 8 * MiB, 1 * MiB},
+                 .dst = d.span(),
+                 .priority = Priority::demand,
+                 .cls = ByteClass::demand,
+                 .done = results.fn()});  // starts at 100.1
+            hook.wait_started(3);
+            hook.release(1);  // the second part ends at 100.3: busy since the first's end
+            results.wait(2);
+            rate = expect(rate, false, second, 0.2);
+            CHECK(reader->snapshot().drive_rate_bps[0] == doctest::Approx(rate).epsilon(0.01));
+            hook.release(1);  // the third: started 100.1, previous end 100.3 -> 0.05 s
+            results.wait(3);
+            rate = expect(rate, false, 1 * MiB, 0.05);
+            CHECK(reader->snapshot().drive_rate_bps[0] == doctest::Approx(rate).epsilon(0.01));
+            hook.release_all();
+            reader.reset();
+        }
+    }
+
+    TEST_CASE("reader: drives are whole disks; the Engram drive's depth; lanes") {
+        TempDir tmp;
+        const fs::path coded = sparse_file(tmp.path, "coded.bin", 1 * MiB);
+        const fs::path host = sparse_file(tmp.path, "host.bin", 1 * MiB);
+        const fs::path engram = sparse_file(tmp.path, "engram.bin", 1 * MiB);
+        const fs::path elsewhere = "/proc/self/exe";  // the test binary: usually another st_dev than TMPDIR
+        const fs::path elsewhere_file = fs::canonical(elsewhere);
+        const bool two_devs = dev_of(elsewhere_file) != dev_of(coded);
+
+        const fs::path sysfs = tmp.path / "sys";
+        map_dev(sysfs, dev_of(coded), "nvme9n1", true);
+        if (two_devs) {
+            map_dev(sysfs, dev_of(elsewhere_file), "nvme8n1", false);
+        }
+        ReaderFiles f;
+        f.coded = {coded};
+        f.host = {host};
+        f.engram = engram;
+        f.sysfs = sysfs;
+        {
+            const Reader r(f, {});
+            REQUIRE(r.drives().size() == 1);  // coded and host on one disk
+            CHECK(r.disk(0) == "nvme9n1");
+            CHECK(r.engram_drive() == 0);
+            CHECK(r.drives()[0].depth == 1);  // 2 - 1
+            CHECK(r.drives()[0].rate_bps == 0);
+            CHECK(r.drives()[0].card_links == 0);
+            CHECK(r.lanes(Pack::coded) == 1);
+            CHECK(r.lanes(Pack::host) == 1);
+            CHECK(r.holds(0, Pack::host));
+        }
+        ReaderConfig one;
+        one.depth = {{"nvme9n1", 1}};
+        CHECK(Reader(f, one).drives()[0].depth == 1);
+        ReaderConfig three;
+        three.engram_drive_depth = 3;
+        CHECK(Reader(f, three).drives()[0].depth == 3);
+        CHECK(Reader(f, three).lanes(Pack::coded) == 3);
+
+        f.host = {};
+        f.engram.clear();
+        {
+            const Reader r(f, {});
+            CHECK(r.drives()[0].depth == 2);
+            CHECK(r.engram_drive() == -1);
+            CHECK(r.lanes(Pack::host) == 0);
+        }
+
+        if (!two_devs) {
+            MESSAGE("TMPDIR and the test binary share a device: the two-disk cases are skipped");
+            return;
+        }
+        f.host = {elsewhere_file};
+        f.engram = engram;
+        ReaderConfig depths;
+        depths.depth = {{"nvme8n1", 4}};
+        {
+            const Reader r(f, depths);
+            REQUIRE(r.drives().size() == 2);
+            CHECK(r.disk(1) == "nvme8n1");
+            CHECK(r.drives()[0].depth == 1);
+            CHECK(r.drives()[1].depth == 4);
+            CHECK(r.lanes(Pack::coded) == 1);
+            CHECK(r.lanes(Pack::host) == 4);
+            CHECK_FALSE(r.holds(0, Pack::host));
+        }
+        const fs::path bare = tmp.path / "sys2";  // the binary's device unmapped: a tmpfs-like st_dev
+        map_dev(bare, dev_of(coded), "nvme9n1", true);
+        f.sysfs = bare;
+        const Reader r(f, {});
+        const dev_t e = dev_of(elsewhere_file);
+        CHECK(r.disk(1) == "dev-" + std::to_string(major(e)) + ":" + std::to_string(minor(e)));
+    }
+
+    TEST_CASE("reader: a reader.depth disk that matches no drive throws, listing the drives") {
+        TempDir tmp;
+        const fs::path sysfs = tmp.path / "sys";
+        ReaderFiles f;
+        f.coded = {sparse_file(tmp.path, "coded.bin", 1 * MiB)};
+        f.sysfs = sysfs;
+        map_dev(sysfs, dev_of(f.coded[0]), "nvme9n1", true);
+        ReaderConfig c;
+        c.depth = {{"nosuch", 2}};
+        try {
+            const Reader r(f, c);
+            FAIL("no throw");
+        } catch (const std::runtime_error& e) {
+            const std::string what = e.what();
+            CHECK(what.find("reader.depth") != std::string::npos);
+            CHECK(what.find("'nosuch'") != std::string::npos);
+            CHECK(what.find("nvme9n1") != std::string::npos);
+        }
+    }
+
+    TEST_CASE("reader: parse_depth") {
+        CHECK(parse_depth("auto").empty());
+        using V = std::vector<std::pair<std::string, int>>;
+        CHECK(parse_depth("nvme0n1=1") == V{{"nvme0n1", 1}});
+        CHECK(parse_depth("nvme0n1=1,nvme2n1=8") == V{{"nvme0n1", 1}, {"nvme2n1", 8}});
+        for (const char* bad :
+             {"", "nvme0n1", "=2", "nvme0n1=0", "nvme0n1=-1", "nvme0n1=2x", "a=1,", "a=1,a=2", "Auto"}) {
+            CAPTURE(bad);
+            CHECK_THROWS_AS(parse_depth(bad), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("reader: pool threads run on reader.cpus; an unpinnable list warns once") {
+        cpu_set_t mask;
+        REQUIRE(sched_getaffinity(0, sizeof mask, &mask) == 0);
+        int cpu = -1;
+        for (int c = 0; c < CPU_SETSIZE && cpu < 0; ++c) {
+            if (CPU_ISSET(c, &mask)) {
+                cpu = c;
+            }
+        }
+        REQUIRE(cpu >= 0);
+        TempDir tmp;
+        ReaderFiles f;
+        f.coded = {sparse_file(tmp.path, "coded.bin", 16 * MiB)};
+        std::mutex mu;
+        std::vector<int> ran_on;
+        std::vector<bool> mask_ok;
+        f.part_io = [&](const PartRead&) {
+            cpu_set_t m;
+            pthread_getaffinity_np(pthread_self(), sizeof m, &m);
+            const std::lock_guard lk(mu);
+            ran_on.push_back(sched_getcpu());
+            mask_ok.push_back(CPU_COUNT(&m) == 1 && CPU_ISSET(cpu, &m));
+        };
+        std::vector<std::string> warnings;
+        ReaderConfig c;
+        c.cpus = {cpu};
+        c.depth = {{disk_of(f.coded[0]), 3}};
+        c.warn = [&](std::string_view code, std::string_view) { warnings.emplace_back(code); };
+        {
+            Reader r(f, c);
+            Results results;
+            AlignedBuffer buf(16 * MiB);
+            r.submit(
+                {.range = {0, 0, 16 * MiB},
+                 .dst = buf.span(),
+                 .priority = Priority::prefetch,
+                 .cls = ByteClass::prefetch,
+                 .done = results.fn()});
+            results.wait(1);
+        }
+        CHECK(warnings.empty());
+        REQUIRE(ran_on.size() == 4);
+        for (std::size_t i = 0; i < ran_on.size(); ++i) {
+            CHECK(ran_on[i] == cpu);
+            CHECK(mask_ok[i]);
+        }
+
+        int offline = -1;  // a CPU below CPU_SETSIZE that is not configured
+        for (int k = CPU_SETSIZE - 1; k >= 0 && offline < 0; --k) {
+            if (!fs::exists("/sys/devices/system/cpu/cpu" + std::to_string(k))) {
+                offline = k;
+            }
+        }
+        REQUIRE(offline >= 0);
+        c.cpus = {offline};
+        {
+            const Reader r(f, c);
+        }
+        CHECK(warnings == std::vector<std::string>{"reader_cpus_ignored"});
+    }
+}

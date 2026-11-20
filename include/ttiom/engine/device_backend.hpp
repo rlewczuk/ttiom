@@ -17,6 +17,7 @@
 #include "ttiom/moe/moe_step.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/usage_profile.hpp"
+#include "ttiom/reader/reader.hpp"
 
 namespace ttiom {
 class ModelDir;
@@ -36,10 +37,11 @@ struct DeviceParams {
     dense::DeviceConfig device;    // device.*, threads.aux_cpus; command_queues 2
     int step_cpu = 0;              // threads.step_cpu (PROCESS pins the Step Thread)
     host::ThreadPoolOptions pool;  // host.*
-    engram::Config engram;         // engram.*; engram.cpus also masks the lock thread
+    engram::Config engram;         // engram.*
     bool lock_host_variants = true;
     std::optional<std::uint64_t> cap_mib;  // memory.cap_mib; nullopt: "auto"
     ExpertCacheConfig cache;               // cache.*; warn left empty
+    reader::ReaderConfig reader;           // reader.*; warn left empty
     placement::Config placement;           // profile paths resolved
     placement::ProfileOptions profile;
     MoeOptions moe;              // reproducible; overlap

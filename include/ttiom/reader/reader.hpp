@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The one O_DIRECT reader of expert bytes (docs/architecture.md § 10.4): a pread pool per whole disk, three priority
+// FIFOs per drive, parts, join, cancel, the Engram-drive cap, counters and measured rates.
+
+#pragma once
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+#include "ttiom/loader/io.hpp"
+#include "ttiom/placement/policy.hpp"
+
+namespace ttiom {
+class ModelDir;
+}
+
+namespace ttiom::reader {
+
+enum class Priority : std::uint8_t { demand, promotion, prefetch };         // served in this order
+enum class ByteClass : std::uint8_t { demand, promotion, prefetch, fill };  // counted apart; fill reads at prefetch
+enum class Pack : std::uint32_t { coded, host };                            // FileRange::file
+using Ticket = std::uint64_t;
+
+struct ReadResult {
+    Ticket ticket;
+    enum class Status : std::uint8_t { done, failed, cancelled } status;
+    std::uint64_t bytes;       // of the parts that completed
+    double queue_ms, read_ms;  // submit to the first part's start; that start to the last part's end; 0 if none started
+};
+
+struct ReadRequest {
+    FileRange range;           // offset and size 4 KiB-aligned
+    std::span<std::byte> dst;  // 4 KiB-aligned, range.size bytes
+    Priority priority;
+    ByteClass cls;
+    std::function<void(const ReadResult&)> done;  // on a pool thread, once, when no part is in flight; must not block
+};
+
+struct ReaderConfig {                                 // the reader.* keys (§ 10.9)
+    std::vector<int> cpus;                            // reader.cpus; empty: unpinned
+    std::vector<std::pair<std::string, int>> depth;   // reader.depth: per whole disk name; empty: "auto"
+    std::uint64_t part_bytes = 4 << 20;               // reader.part_kib × 1024, floored to whole 4 KiB pages
+    int engram_drive_depth = 0;                       // reader.engram_drive_depth; 0: "auto"
+    std::vector<std::filesystem::path> replica_dirs;  // reader.replica_dirs (REPLICAS)
+    bool round_robin = false;                         // reader.replica_choice (REPLICAS)
+    int demand_split = 1;                             // reader.demand_split (REPLICAS)
+    std::function<void(std::string_view code, std::string_view message)> warn{};  // reader_cpus_ignored
+};
+
+// "auto" -> {}; "<disk>=<n>,…" with n >= 1. Throws std::invalid_argument naming what is malformed.
+std::vector<std::pair<std::string, int>> parse_depth(std::string_view);
+
+// One part's pread, as the part-I/O hook sees it.
+struct PartRead {
+    Ticket ticket;
+    Pack pack;
+    int drive;
+    const io::DirectReader& file;  // copy [0] of the pack
+    std::uint64_t offset;
+    std::span<std::byte> dst;
+};
+
+struct ReaderFiles {
+    std::vector<std::filesystem::path> coded, host;  // the copies of each pack; host empty without a Host Pack
+    std::filesystem::path engram;                    // engram.gguf; empty: no Engram cap
+    std::filesystem::path sysfs = "/sys";
+    // Test seams: the part's I/O on its pool thread (empty: file.read(offset, dst)), and a monotonic clock in seconds
+    // (empty: steady_clock) for the latencies and the measured rate.
+    std::function<void(const PartRead&)> part_io{};
+    std::function<double()> now{};
+};
+
+struct ReaderStats {
+    std::array<std::uint64_t, 4> bytes{};                   // completed parts' bytes per ByteClass
+    std::vector<std::array<std::uint64_t, 4>> drive_bytes;  // the same per drive
+    std::uint64_t demand_reads = 0;                         // demand reads ended `done`
+    double demand_ms_sum = 0, demand_ms_max = 0;            // their latencies, submit to done
+};
+
+class Reader {
+public:
+    // Resolves the files (coded copy [0], host-pack.gguf beside it if the manifest lists it, engram.gguf).
+    Reader(const ModelDir&, const ReaderConfig&);
+    // Opens every copy, groups the files in one pool per whole disk and starts the pools. Throws std::runtime_error
+    // (a reader.depth disk that matches no drive) or LoadError.
+    Reader(const ReaderFiles&, const ReaderConfig&);
+    ~Reader();  // cancels the unstarted parts and returns after every done ran
+    Reader(const Reader&) = delete;
+    Reader& operator=(const Reader&) = delete;
+
+    // Any thread. submit throws std::invalid_argument for a bad request (spec § Requests).
+    Ticket submit(ReadRequest);
+    void raise(Ticket, Priority);  // a join: the unstarted parts move to a higher priority; else nothing
+    bool cancel(Ticket);           // drops the unstarted parts; true if a part had started (done still runs)
+
+    // snapshot().drive_rate_bps spans a buffer the next snapshot() call refreshes: call it from one thread.
+    placement::IoSnapshot snapshot() const;
+    std::span<const placement::Drive> drives() const;
+    int lanes(Pack) const;                     // Σ depth over the drives holding a copy of the pack
+    const std::string& disk(int drive) const;  // the whole-disk name
+    bool holds(int drive, Pack) const;
+    int engram_drive() const;  // -1: none
+    ReaderStats stats() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace ttiom::reader

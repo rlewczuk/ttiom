@@ -30,7 +30,7 @@ One component per Sub-issue. "Calls" lists the components whose code it calls; e
 | Sub-issue (component) | Namespace | Main classes and functions | Directories | Config keys | Owns | Calls |
 |---|---|---|---|---|---|---|
 | HOST-TIER/HOST-PACK (extends LOADER; CONVERT) | `ttiom`; Python `ttiom.convert.host` | `ttiom::HostPack` (record ranges, the Host Pack's checks); `ttiom-convert host-pack` | `include/ttiom/loader/host_pack.hpp`, `src/loader/host_pack.cpp`; `python/src/ttiom/convert/host.py` | — | the Host Pack's writer, reader and checks (`docs/formats.md` § Host Pack) | LOADER |
-| HOST-TIER/READER (READER; extends ENGINE, CACHE) | `ttiom::reader` | `Reader`, `ReadRequest`, `ReadResult`, `ReaderConfig`, `Priority`, `ByteClass`, `Pack`; the command `ttiom --calibrate-reader` | `include/ttiom/reader/`, `src/reader/`; `src/engine/`, `src/cache/` | `reader.*` but the Replica keys; `engram.cpus`' default | the drive pools and every O_DIRECT expert read, the calibration files (§ 10.4); ENGINE's startup step `reader`, which makes the `Reader`; CACHE's Promotion reads through it (decision 8) | LOADER |
+| HOST-TIER/READER (READER; extends ENGINE) | `ttiom::reader` | `Reader`, `ReaderFiles`, `ReaderStats`, `ReadRequest`, `ReadResult`, `ReaderConfig`, `Priority`, `ByteClass`, `Pack`, `parse_depth` | `include/ttiom/reader/`, `src/reader/`; `src/engine/` | `reader.cpus`, `reader.depth`, `reader.part_kib`, `reader.engram_drive_depth`; `engram.cpus`' default (the service CPUs) | the drive pools, their priorities, parts, join, cancel, counters and measured rates (§ 10.4); ENGINE's startup step `reader`, which makes the `Reader`. Its parts: the command `ttiom --calibrate-reader`, the calibration files and `record_latency_ms` (HOST-TIER/READER-CALIBRATION); CACHE's Promotion reads through it, decision 8 (HOST-TIER/PROMOTION-READS) | LOADER |
 | HOST-TIER/REPLICAS (READER) | `ttiom::reader` | `Replicas` | `include/ttiom/reader/replicas.hpp`, `src/reader/` | `reader.replica_dirs`, `reader.replica_choice`, `reader.demand_split` | the Replica check, the copy choice, the shared-link flags | READER, LOADER |
 | HOST-TIER/MEM-LEDGER (extends ENGINE) | `ttiom::engine`; `ttiom::placement` | `engine::MemoryLedger`, `split_memory`, `resolve_cap`, `ledger_inputs`; `placement::HostClass`, `HostBudget`, `host_classes`, `host_rank`, `profile_heat` | `src/engine/memory_ledger.{hpp,cpp}`, `src/engine/device_backend.cpp`; `include/ttiom/placement/policy.hpp`, `src/placement/host_classes.cpp` | `memory.cap_mib` | the cap, the ledger and its print, the startup step `memory` (§ 10.8) | POLICY |
 | HOST-TIER/HOST-CACHE (HOST-CACHE) | `ttiom` | `HostCache`, `HostCacheConfig`, `HostSlot`, `HostCacheLoadReport` | `include/ttiom/hostcache/`, `src/hostcache/` | `memory.lock_host_variants` (ENGINE's key, read here) | the region, map, states, flags, reserve and fill, the fill thread (§ 10.3) | READER, POLICY (types) |
@@ -1335,7 +1335,7 @@ struct ReadRequest {
     std::span<std::byte> dst;         // 4 KiB-aligned, range.size bytes: a Host Cache slot or CACHE's staging
     Priority priority;
     ByteClass cls;
-    std::function<void(const ReadResult&)> done;  // on a pool thread, once; must not block
+    std::function<void(const ReadResult&)> done;  // on a pool thread, once, with no part in flight; must not block
 };
 struct ReaderConfig {                 // the reader.* keys, parsed by READER (§ 10.9)
     std::vector<int> cpus;                               // reader.cpus
@@ -1345,14 +1345,29 @@ struct ReaderConfig {                 // the reader.* keys, parsed by READER (§
     std::vector<std::filesystem::path> replica_dirs;     // reader.replica_dirs (REPLICAS)
     bool round_robin = false;                            // reader.replica_choice
     int demand_split = 1;                                // reader.demand_split
-    std::function<void(std::string_view code, std::string_view message)> warn{};  // reader_uncalibrated
+    std::function<void(std::string_view code, std::string_view message)> warn{};  // reader_cpus_ignored, reader_uncalibrated
+};
+struct PartRead { Ticket ticket; Pack pack; int drive; const io::DirectReader& file; std::uint64_t offset; std::span<std::byte> dst; };
+struct ReaderFiles {                  // what the ModelDir constructor resolves; host tests and CACHE's device tests give it
+    std::vector<std::filesystem::path> coded, host;  // each pack's copies, [0] the Model Directory's; host empty: no Host Pack
+    std::filesystem::path engram;                    // engram.gguf; empty: no Engram cap
+    std::filesystem::path sysfs = "/sys";            // a fake tree in tests
+    std::function<void(const PartRead&)> part_io{};  // test seam: a part's I/O on its pool thread; empty: file.read
+    std::function<double()> now{};                   // test seam: monotonic seconds; empty: steady_clock
+};
+struct ReaderStats {                  // for OFFLINE-MISS's and REPLICAS's reports
+    std::array<std::uint64_t, 4> bytes{};                   // completed parts' bytes per ByteClass
+    std::vector<std::array<std::uint64_t, 4>> drive_bytes;  // the same per drive
+    std::uint64_t demand_reads = 0;                         // demand reads ended done
+    double demand_ms_sum = 0, demand_ms_max = 0;            // their latencies, submit to done
 };
 
 class Reader {
 public:
     // Opens every copy of both packs (the Model Directory's and the Replicas', after the Replica check), groups the
     // files in one pool per whole disk, reads the calibration and starts the pools. Throws std::runtime_error.
-    Reader(const ModelDir&, const ReaderConfig&);
+    Reader(const ModelDir&, const ReaderConfig&);    // resolves the ReaderFiles and delegates
+    Reader(const ReaderFiles&, const ReaderConfig&);
     ~Reader();                        // cancels the unstarted parts, waits for the started ones
 
     // Any thread.
@@ -1363,6 +1378,10 @@ public:
     std::span<const placement::Drive> drives() const;     // for Budgets.drives
     int lanes(Pack) const;            // "reader lanes": Σ pool depth (after the Engram-drive cap) over the
                                       // drives holding a copy of the pack
+    const std::string& disk(int drive) const;  // the whole-disk name (nvme0n1)
+    bool holds(int drive, Pack) const;
+    int engram_drive() const;         // -1: none
+    ReaderStats stats() const;
     double record_latency_ms(int drive, std::uint64_t bytes) const;  // the calibrated single-record latency
 };
 
@@ -1381,7 +1400,10 @@ public:
 - **Replicas** (REPLICAS): `reader.replica_dirs` lists directories holding copies of `coded-pack.gguf`, `host-pack.gguf` or both; each read, or each part, goes to the copy whose drive has the lowest expected completion time, (its unstarted bytes at the read's priority or higher + the read's bytes) ÷ the drive's measured rate, ties to the lower drive index; `reader.replica_choice` `round_robin` cycles the copies instead, for comparison. With `reader.demand_split` 2 or 3, a demand read is split into that many parts of at least 4 MiB on distinct copies; it is off (1) unless REPLICAS's gate passes (median demand latency at least 15 % lower).
 - **Calibration** (decision 9) gives each drive its depth, rate and single-record latencies.
 - **Promotions** (decision 8) and the **fill** (§ 10.3) read through it like the demand path.
-- **Byte counters** per class (`ByteClass`) and per drive, and the demand-read latencies, feed OFFLINE-MISS's counters (`plan.md` decision 10).
+- **Byte counters** per class (`ByteClass`) and per drive, and the demand-read latencies, feed OFFLINE-MISS's counters (`plan.md` decision 10). `stats()` counts the bytes of every completed part, also of a cancelled or failed read; the demand count and latencies only of demand reads that ended `done`.
+- **Measured rate** (`snapshot().drive_rate_bps`, per drive): at each completed part, sample = its bytes ÷ (its end − max(its start, the drive's previous part end)), mixed into the mean with weight 1 − e^(−Δt / 1 s), Δt that interval; the first sample starts the mean (0 before it) until READER-CALIBRATION seeds it. At depth 1 it is bytes ÷ service time, at depth d about the drive's aggregate rate. The span points at a buffer the next `snapshot()` refreshes, so one thread (the tick) calls it.
+- **`done`** runs once per ticket, on a pool thread, only when none of its parts is in flight, also for `failed` (after the failing part, once its started siblings end) and `cancelled` (a read cancelled before any start is settled by a free thread of its drive), so `dst` is free when the caller learns the outcome. `bytes` counts the completed parts; `queue_ms` and `read_ms` are 0 when no part started. `raise` and `cancel` on an unknown or finished ticket do nothing (`cancel` returns false).
+- **Pinning.** Every pool thread is pinned to `reader.cpus` by the constructor; a list that cannot be set gives one `reader_cpus_ignored` per Reader, and the threads run unpinned.
 
 **Decision 8: one reader for every expert read, which `cache::ExpertReader` uses.** `cache::ExpertReader` (`include/ttiom/cache/slot_writer.hpp`) stays CACHE's test seam; its default implementation submits a Promotion's parts at Promotion priority into CACHE's staging buffers and waits for each. CACHE keeps one thread, which submits part i + 1 while it writes part i through CQ1 under the write gate (§§ 2, 5.3); today's reader thread per I/O lane goes, and `cache.io_threads` retires (§ 10.9). In IQ2_XS mode a Promotion still goes Coded Pack → staging → CQ1, unchanged on the device side. *Why:* the priorities, the join, the Engram cap and the Replica choice hold only if one queue per drive sees every read. *Rejected:* io_uring (excluded by the Epic: the pread pool reaches the drives' rates at 0.017 CPU-s per GB); a second reader for the Promotions (two queues on one drive cannot honour demand > Promotion).
 

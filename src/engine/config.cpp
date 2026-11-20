@@ -12,6 +12,7 @@
 
 #include "engine/build_info.hpp"
 #include "ttiom/host/thread_pool.hpp"
+#include "ttiom/reader/reader.hpp"
 
 namespace ttiom::engine {
 
@@ -19,7 +20,8 @@ using nlohmann::json;
 
 namespace {
 
-enum class Kind : std::uint8_t { boolean, integer, string, path, enumeration, cpulist, budget, placement };
+// depth_list: reader.depth, checked by reader::parse_depth.
+enum class Kind : std::uint8_t { boolean, integer, string, path, enumeration, cpulist, budget, depth_list, placement };
 
 constexpr std::int64_t int32_max = std::numeric_limits<std::int32_t>::max();
 
@@ -82,6 +84,10 @@ const std::vector<KeyDef>& engine_keys() {
         {"cache.verify_checksums", Kind::boolean, false},
         {"cache.io_cpus", Kind::cpulist, nullptr},
         {"cache.write_kib", Kind::integer, 256, 1},
+        {"reader.cpus", Kind::cpulist, nullptr},
+        {"reader.depth", Kind::depth_list, "auto"},
+        {"reader.part_kib", Kind::integer, 4096, 68, 4096},
+        {"reader.engram_drive_depth", Kind::budget, "auto", 1},
         {"log.level", Kind::enumeration, "info", 0, 0, {"warning", "info", "debug"}},
         {"perf.breakdown", Kind::boolean, true},
         {"perf.sync_segments", Kind::boolean, false},
@@ -161,7 +167,7 @@ std::string format_cpu_list(std::vector<int> cpus) {
 
 struct CpuDefaults {
     int step_cpu;
-    std::string io_cpus, host_cpus, aux_cpus, engram_cpus;
+    std::string io_cpus, host_cpus, aux_cpus, engram_cpus, service_cpus;
 };
 
 // docs/architecture.md § 2, the rule over the topology.
@@ -206,7 +212,30 @@ CpuDefaults cpu_defaults(const CpuTopology& topology) {
     if (!smt) {
         engram = host;
     }
-    return {step, format_cpu_list(io), format_cpu_list(host), format_cpu_list(aux), format_cpu_list(engram)};
+    // The service CPUs (§ 2 decision 17): core 1's CPUs that the pool does not take. They carry the reader's pools
+    // and Engram's readers; with SMT they leave threads.aux_cpus.
+    std::vector<int> service;
+    if (pool_from == 2) {
+        for (const int cpu : cores[1]) {
+            if (std::find(host.begin(), host.end(), cpu) == host.end()) {
+                service.push_back(cpu);
+            }
+        }
+    }
+    if (!service.empty()) {
+        engram = service;
+        if (smt) {
+            std::erase_if(
+                aux, [&](int cpu) { return std::find(service.begin(), service.end(), cpu) != service.end(); });
+        }
+    }
+    return {
+        step,
+        format_cpu_list(io),
+        format_cpu_list(host),
+        format_cpu_list(aux),
+        format_cpu_list(engram),
+        format_cpu_list(service)};
 }
 
 // The reason a raw value does not fit the key's kind, or "" with `raw` coerced to its stored form.
@@ -273,6 +302,16 @@ std::string check_value(const KeyDef& def, json& raw) {
                 return "";
             }
             return "must be \"auto\" or an integer >= " + std::to_string(def.min);
+        case Kind::depth_list:
+            if (!raw.is_string()) {
+                return "must be \"auto\" or a string \"<disk>=<n>,...\"";
+            }
+            try {
+                (void)reader::parse_depth(raw.get<std::string>());
+            } catch (const std::invalid_argument& e) {
+                return e.what();
+            }
+            return "";
         case Kind::placement: return "";  // parse_config checks it
     }
     return "unknown kind";
@@ -341,6 +380,7 @@ Config::Config(const ConfigOptions& options) : fake_(options.fake) {
     entries_.at("host.cpus").value = cpus.host_cpus;
     entries_.at("threads.aux_cpus").value = cpus.aux_cpus;
     entries_.at("engram.cpus").value = cpus.engram_cpus;
+    entries_.at("reader.cpus").value = cpus.service_cpus;
 
     std::string model_dir;
     if (options.model_dir_env) {

@@ -166,6 +166,10 @@ const std::set<std::string> engine_keys = {
     "cache.verify_checksums",
     "cache.io_cpus",
     "cache.write_kib",
+    "reader.cpus",
+    "reader.depth",
+    "reader.part_kib",
+    "reader.engram_drive_depth",
     "log.level",
     "perf.breakdown",
     "perf.sync_segments",
@@ -307,7 +311,8 @@ TEST_SUITE("config") {
         CHECK(c.get_string("cache.io_cpus") == "1");
         CHECK(c.get_string("host.cpus") == "2-17");  // over 8 cores: also the siblings of cores 0 and 1
         CHECK(c.get_string("threads.aux_cpus") == "18-31");
-        CHECK(c.get_string("engram.cpus") == "18-31");
+        CHECK(c.get_string("reader.cpus") == "1");  // the service CPUs: core 1's that the pool does not take
+        CHECK(c.get_string("engram.cpus") == "1");
 
         ConfigOptions e = options();
         e.topology = smt8();
@@ -316,8 +321,9 @@ TEST_SUITE("config") {
         CHECK(z.get_int("threads.step_cpu") == 0);
         CHECK(z.get_string("cache.io_cpus") == "1");
         CHECK(z.get_string("host.cpus") == "2-7");
-        CHECK(z.get_string("threads.aux_cpus") == "8-15");
-        CHECK(z.get_string("engram.cpus") == "10-15");
+        CHECK(z.get_string("threads.aux_cpus") == "8,10-15");
+        CHECK(z.get_string("reader.cpus") == "1,9");
+        CHECK(z.get_string("engram.cpus") == "1,9");
 
         ConfigOptions o = options();
         o.topology = plain8();
@@ -327,7 +333,35 @@ TEST_SUITE("config") {
         CHECK(p.get_string("cache.io_cpus") == "1");
         CHECK(p.get_string("host.cpus") == "2-7");
         CHECK(p.get_string("threads.aux_cpus") == "1-7");
-        CHECK(p.get_string("engram.cpus") == "2-7");
+        CHECK(p.get_string("reader.cpus") == "1");
+        CHECK(p.get_string("engram.cpus") == "1");
+
+        ConfigOptions two = options();  // fewer than 3 cores: no service CPUs
+        two.topology = CpuTopology{{{0, 2}, {1, 3}}};
+        Config t(two);
+        t.finish();
+        CHECK(t.get_string("reader.cpus").empty());
+        CHECK(t.get_string("engram.cpus") == "3");
+    }
+
+    TEST_CASE("reader.* keys: defaults and checks") {
+        const Config c = with_sets({});
+        CHECK(c.value("reader.depth") == "auto");
+        CHECK(c.get_int("reader.part_kib") == 4096);
+        CHECK(c.value("reader.engram_drive_depth") == "auto");
+        CHECK(with_sets({"reader.depth=nvme0n1=1,nvme2n1=8"}).value("reader.depth") == "nvme0n1=1,nvme2n1=8");
+        CHECK(with_sets({"reader.part_kib=68"}).get_int("reader.part_kib") == 68);
+        CHECK(with_sets({"reader.engram_drive_depth=3"}).value("reader.engram_drive_depth") == 3);
+        CHECK(with_sets({"reader.cpus="}).get_cpus("reader.cpus").empty());
+        for (const char* bad : {"reader.depth=", "reader.depth=nvme0n1", "reader.depth=nvme0n1=0", "reader.depth=3"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), "reader.depth");
+        }
+        check_names(set_error("reader.part_kib=67"), "reader.part_kib");
+        check_names(set_error("reader.part_kib=4097"), "reader.part_kib");
+        check_names(set_error("reader.engram_drive_depth=0"), "reader.engram_drive_depth");
+        check_names(set_error("reader.engram_drive_depth=x"), "reader.engram_drive_depth");
+        check_names(set_error("reader.cpus=1-x"), "reader.cpus");
     }
 
     TEST_CASE("read_cpu_topology finds this machine's cores") {

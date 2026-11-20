@@ -248,7 +248,21 @@ _Measured the retired Native Form Hot path (RETIRE-NATIVE)._
 
   The two extra workers cut prefill's compute-bound Cold FFN by 13 % and decode's DRAM-bound one by 1.5 %. The step thread's own host time rises with a worker spinning on its sibling (decode `dispatch_ms` + `sync_ms` +0.77 ms per step, prefill `dispatch_ms` +3.5 s), which in decode cancels the Cold gain: `cold_ms` + `dispatch_ms` −1.0 %, decode tok/s −0.6 %. That meets the plan's rule for a new default (prefill ≥ +3 %, decode ≥ −1 %, `cold_ms` + `dispatch_ms` not worse). Earlier trees, one run each: ac0c34b's S7/S9 (table above, +6.2 % / −1.1 %); a17a9c2 (4 runs at 2-15, 2 at 2-17): +6.4 % prefill, −0.6 % decode.
 - **Placement.** At each size ≤ 8 the one-CCD, the two-CCD spread and the unpinned pool are within ≈ 3 % of each other in the engine-spin bench and in the speed runs (8 threads: 46.11 vs 46.07 ms; 6: 48.19 on CCD0 vs 49.27; 4: 66.46 on CCD1 vs 65.01), at noise level. A shared L3 brings nothing measurable, and the unpinned pool is never faster than both pinned ones by > 3 %, so the engine keeps pinned workers (the bench's `--unpinned` stays the way to check).
-- **An 8-core/16-thread Zen 5** (one CCD, siblings n + 8): ARCH § 2's rule gives it step 0, I/O 1, a pool of 6 on 2–7, aux 8–15 and Engram 10–15 (`test_config`'s `smt8`). With 8 cores the rule adds no siblings to the pool. This machine's `2-7` (6 threads on CCD0 with step and I/O) is its proxy: decode 9.08 tok/s against 9.32 at 14, prefill 39.4 tok/s (ac0c34b).
+- **An 8-core/16-thread Zen 5** (one CCD, siblings n + 8): ARCH § 2's rule gives it step 0, I/O 1, a pool of 6 on 2–7, the service CPUs 1 and 9 (the reader's pools and Engram's readers), aux 8 and 10–15 (`test_config`'s `smt8`). With 8 cores the rule adds no siblings to the pool. This machine's `2-7` (6 threads on CCD0 with step and I/O) is its proxy: decode 9.08 tok/s against 9.32 at 14, prefill 39.4 tok/s (ac0c34b).
+
+### Engram readers on the service CPU (`005-SSD-STREAMING/HOST-TIER/READER`)
+
+`engram.cpus` defaults to the service CPUs (`"1"` here, `docs/architecture.md` § 2 decision 17), where the reader's pools also run, instead of the pool's SMT siblings (`"18-31"`). 2026-11-20, ttiom `5633b51` (the engine as committed; uncommitted test edits only), `ttiom-eval speed` (8,192-token prompt, 1 Session, through `scripts/device-run --device --ram`), a file-scoped `POSIX_FADV_DONTNEED` on `engram.gguf` before each run (prefill `engram_ms` 590–784 ms: the rows came from the SSD), order A B B A; A `--set engram.cpus=18-31`, B the default. Reports `$TTIOM_DATA_DIR/eval/reader-abba-20261120-{A,B}{1..4}`.
+
+| round | run | prefill tok/s | decode tok/s | decode `cold_ms` / step | decode p90 ms |
+|---|---|---|---|---|---|
+| 1 | A1, A2 | 127.7, 127.1 | 9.98, 9.84 | 37.5, 39.6 | 109.4, 114.1 |
+| 1 | B1, B2 | 124.7, 120.6 | 9.87, 9.09 | 49.6, 56.9 | 111.9, 179.1 |
+| 2 | A3, A4 | 127.3, 127.8 | 10.02, 9.98 | 37.5, 37.5 | 108.7, 108.8 |
+| 2 | B3, B4 | 127.6, 127.6 | 9.90, 9.92 | 38.9, 38.2 | 109.1, 109.3 |
+
+- **Round 1 was noisy**: other Workers' jobs ran beside B1 and B2 (1-min load 13.7–17.8 at their starts and ends, the engine's own 16 spinning workers included; io full avg60 3.2–6.4), and B's decode `cold_ms` rose by 12–19 ms per step, which Engram's reads cannot explain (`engram_ms` 0.13–0.15 ms per step); B/A 0.963 prefill, 0.957 decode.
+- **Round 2** (load 11.1–14.0, io full avg60 3.2–5.9, the gate's re-run): B/A 1.000 prefill (127.60 / 127.55), 0.991 decode (9.91 / 10.00), each ≥ 0.98, so the default stays the service CPUs. B's decode `cold_ms` is 1.0 ms per step higher (38.5 vs 37.5): CPU 17, a pool worker, is CPU 1's sibling, where Engram's 4 decode readers now wake.
 
 ## Decode segments (`segment_profile`)
 

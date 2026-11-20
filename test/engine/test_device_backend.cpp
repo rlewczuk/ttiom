@@ -120,6 +120,12 @@ TEST_SUITE("device") {
         CHECK(p.cache.write_bytes == 256 * 1024);
         CHECK(p.cache.io_cpus == c.get_cpus("cache.io_cpus"));
         CHECK_FALSE(p.cache.warn);
+        CHECK(p.reader.cpus == c.get_cpus("reader.cpus"));
+        CHECK(p.reader.depth.empty());
+        CHECK(p.reader.part_bytes == 4 * kMiB);
+        CHECK(p.reader.engram_drive_depth == 0);
+        CHECK(p.reader.replica_dirs.empty());
+        CHECK_FALSE(p.reader.warn);
         CHECK(p.placement.policy == "strata");
         CHECK(p.placement.profile.shipped == std::filesystem::path("/nonexistent/m/usage-profile.shipped"));
         CHECK(p.placement.profile.learned == std::filesystem::path("/nonexistent/m/usage-profile.learned"));
@@ -166,6 +172,10 @@ TEST_SUITE("device") {
             "cache.verify_checksums=true",
             "cache.write_kib=128",
             "cache.io_cpus=7",
+            "reader.cpus=9",
+            "reader.depth=nvme0n1=3,nvme2n1=8",
+            "reader.part_kib=68",
+            "reader.engram_drive_depth=2",
             "placement.policy=static",
             "placement.strata.margin=2.0",
             "placement.profile.shipped=",
@@ -202,6 +212,10 @@ TEST_SUITE("device") {
         CHECK(p.cache.verify_checksums);
         CHECK(p.cache.write_bytes == 131072);
         CHECK(p.cache.io_cpus == std::vector<int>{7});
+        CHECK(p.reader.cpus == std::vector<int>{9});
+        CHECK(p.reader.depth == std::vector<std::pair<std::string, int>>{{"nvme0n1", 3}, {"nvme2n1", 8}});
+        CHECK(p.reader.part_bytes == 69632);
+        CHECK(p.reader.engram_drive_depth == 2);
         CHECK(p.placement.policy == "static");
         CHECK(p.placement.strata.margin == doctest::Approx(2.0));
         CHECK(p.placement.profile.shipped == std::filesystem::path("/m/usage-profile.shipped"));

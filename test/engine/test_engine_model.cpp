@@ -200,7 +200,31 @@ TEST_CASE("startup") {
     REQUIRE(f.is_object());
     CHECK(f.at("completion_tokens").get<int>() >= 1);
     CHECK(f.at("finish_reason") != "error");
-    CHECK(close_order(r) == std::vector<std::string>{"layer_stack", "moe", "engram", "device"});
+    CHECK(close_order(r) == std::vector<std::string>{"layer_stack", "moe", "engram", "reader", "device"});
+    // Step reader (docs/architecture.md § 10.4): one diag before the device's first output; this machine's Model
+    // Directory holds both packs and engram.gguf on one 660p, so one pool of depth 2 - 1.
+    std::size_t reader_at = r.err.size(), device_at = r.err.size();
+    for (std::size_t i = 0; i < r.err.size(); ++i) {
+        const json& j = r.err[i];
+        if (j.value("type", "") != "diag") {
+            continue;
+        }
+        if (reader_at == r.err.size() && j.contains("reader")) {
+            reader_at = i;
+        }
+        if (device_at == r.err.size() && j.contains("source") && j.at("source") == "stdout") {
+            device_at = i;
+        }
+    }
+    REQUIRE(reader_at < r.err.size());
+    CHECK(reader_at < device_at);
+    CHECK(index_of(r, "memory_ledger") < reader_at);
+    const json drives = r.err[reader_at].at("reader").at("drives");
+    REQUIRE(drives.size() == 1);
+    CHECK(drives[0].at("depth") == 1);
+    CHECK(drives[0].at("packs") == json::array({"coded", "host"}));
+    CHECK(drives[0].at("engram") == true);
+    MESSAGE("reader: ", drives.dump());
     bool dram = false;
     for (const auto& j : r.of("diag")) {
         if (j.contains("dram_after_open")) {

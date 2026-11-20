@@ -53,6 +53,7 @@ struct HcMixesDeviceOperation {
     struct operation_attributes_t {
         float norm_eps;
         std::uint32_t chunks;  // 0: the grid's default
+        std::uint32_t launch;  // the index of this program's row tiles in HcMixesPartition::launches
     };
     struct tensor_args_t {
         const Tensor& streams;
@@ -63,15 +64,17 @@ struct HcMixesDeviceOperation {
     using spec_return_value_t = TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    // Every runtime argument but the buffer addresses depends only on R, the grid and C, all in the hash, and the
-    // descriptor fast path patches the addresses on a cache hit; so no override_runtime_arguments.
+    // Every runtime argument but the buffer addresses depends only on R, the grid, C and the launch, all in the hash,
+    // and the descriptor fast path patches the addresses on a cache hit; so no override_runtime_arguments.
+    // Compile-time arguments do not depend on the launch: every launch of a C runs the same kernel binaries.
     struct MultiCore {
         static ProgramDescriptor create_descriptor(
             const operation_attributes_t& attrs, const tensor_args_t& args, tensor_return_value_t& out) {
             const detail::HcMixesPartition p = partition_of(args.streams, attrs.chunks);
+            const detail::HcMixesLaunch& l = p.launches.at(attrs.launch);
             IDevice* device = args.streams.device();
             const CoreCoord grid = device->compute_with_storage_grid_size();
-            const CoreRangeSet all = num_cores_to_corerangeset(p.cores, grid, false);
+            const CoreRangeSet all = num_cores_to_corerangeset(l.cores, grid, false);
             const std::uint32_t kc = p.chunk_tiles;
 
             constexpr std::uint32_t cb_x = tt::CBIndex::c_0;
@@ -137,11 +140,11 @@ struct HcMixesDeviceOperation {
                 writer.common_runtime_args.push_back(
                     (static_cast<std::uint32_t>(noc.x) << 16) | static_cast<std::uint32_t>(noc.y));
             };
-            for (std::uint32_t t = 0; t < p.row_tiles; ++t) {
+            for (std::uint32_t t = 0; t < l.row_tiles; ++t) {
                 push_noc_xy(t);  // the projection reducers
             }
-            for (std::uint32_t t = 0; t < p.row_tiles; ++t) {
-                push_noc_xy(detail::hc_mixes_square_reducer(p, t));
+            for (std::uint32_t t = 0; t < l.row_tiles; ++t) {
+                push_noc_xy(detail::hc_mixes_square_reducer(l, t));
             }
 
             KernelDescriptor compute = kernel(hc_mixes_kernels::compute);
@@ -167,20 +170,22 @@ struct HcMixesDeviceOperation {
                 .unpack_to_dest_mode = std::move(to_dest),
                 .math_approx_mode = false};
 
-            for (std::uint32_t i = 0; i < p.cores; ++i) {
+            for (std::uint32_t i = 0; i < l.cores; ++i) {
                 const CoreCoord core = core_at(i, grid);
-                const detail::HcMixesRole r = detail::hc_mixes_role(p, i);
+                const detail::HcMixesRole r = detail::hc_mixes_role(l, p.chunks, i);
                 reader.emplace_runtime_args(
                     core,
                     {args.streams.buffer(),
                      args.fn_hi.buffer(),
                      args.fn_lo.buffer(),
-                     p.first[i],
-                     p.count[i],
+                     l.first[i],
+                     l.count[i],
                      r.waits,
-                     r.role});
-                writer.emplace_runtime_args(core, {out.buffer(), p.first[i], p.count[i], r.role, r.tile, p.row_tiles});
-                compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{p.count[i], r.role});
+                     r.role,
+                     l.row_tile0});
+                writer.emplace_runtime_args(
+                    core, {out.buffer(), l.first[i], l.count[i], r.role, r.tile, l.row_tiles, l.row_tile0});
+                compute.runtime_args.emplace_back(core, KernelDescriptor::CoreRuntimeArgs{l.count[i], r.role});
             }
             desc.kernels.push_back(std::move(reader));
             desc.kernels.push_back(std::move(writer));
@@ -199,6 +204,7 @@ struct HcMixesDeviceOperation {
         return ttsl::hash::hash_objects_with_default_seed(
             std::bit_cast<std::uint32_t>(attrs.norm_eps),
             attrs.chunks,
+            attrs.launch,
             args.streams.tensor_spec(),
             args.fn_hi.tensor_spec(),
             args.fn_lo.tensor_spec(),
@@ -241,7 +247,8 @@ bool has_shape(const Tensor& t, std::uint32_t rows, std::uint32_t cols) {
     return true;
 }
 
-void validate(
+// The partition, for the launches.
+detail::HcMixesPartition validate(
     const Tensor& streams, const Tensor& fn_hi, const Tensor& fn_lo, const Tensor& mixes, std::uint32_t chunks) {
     const std::pair<const char*, const Tensor*> tensors[] = {
         {"streams", &streams}, {"fn_hi", &fn_hi}, {"fn_lo", &fn_lo}, {"mixes", &mixes}};
@@ -279,7 +286,7 @@ void validate(
     require(
         m.rank() == 4 && m[0] == 1 && m[1] == 1 && m[2] == rows && m[3] == 24,
         "mixes is not [1, 1, " + std::to_string(rows) + ", 24]");
-    partition_of(streams, chunks);  // the R bound, the chunk override and L1
+    return partition_of(streams, chunks);  // the chunk override and L1
 }
 
 }  // namespace
@@ -291,10 +298,12 @@ void detail::hc_mixes(
     float norm_eps,
     const ttnn::Tensor& mixes,
     std::uint32_t chunks) {
-    validate(streams, fn_hi, fn_lo, mixes, chunks);
-    ttnn::device_operation::launch<HcMixesDeviceOperation>(
-        HcMixesDeviceOperation::operation_attributes_t{norm_eps, chunks},
-        HcMixesDeviceOperation::tensor_args_t{streams, fn_hi, fn_lo, mixes});
+    const detail::HcMixesPartition p = validate(streams, fn_hi, fn_lo, mixes, chunks);
+    for (std::uint32_t k = 0; k < p.launches.size(); ++k) {
+        ttnn::device_operation::launch<HcMixesDeviceOperation>(
+            HcMixesDeviceOperation::operation_attributes_t{norm_eps, chunks, k},
+            HcMixesDeviceOperation::tensor_args_t{streams, fn_hi, fn_lo, mixes});
+    }
 }
 
 void hc_mixes(

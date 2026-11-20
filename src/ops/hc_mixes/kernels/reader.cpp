@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// ttiom hc_mixes: reader. Per unit u = t·C + c of this core (partition.hpp): the Kc fp32 x tiles of row tile t at K
-// tiles [c·Kc, (c + 1)·Kc) and the same K tiles of fn_hi and fn_lo (one tile per K tile: [20480, 32] kn). On a
-// reducer core (partition.hpp), after its own units: wait until every write it receives has landed in the receive
-// slots (one semaphore increment each, `waits` in all), set the semaphore back to 0 for the next launch or replay, and
-// hand the slots to compute. A split projection reducer hands over its C projection slots first, then, once the
-// square reducer's scale has landed (its own semaphore), the other C, so that its adds overlap the square reducer's.
+// ttiom hc_mixes: reader. Per unit u = t·C + c of this core (partition.hpp; t local to the launch, x pages from the
+// launch's first row tile): the Kc fp32 x tiles of row tile t at K tiles [c·Kc, (c + 1)·Kc) and the same K tiles of
+// fn_hi and fn_lo (one tile per K tile: [20480, 32] kn). On a reducer core (partition.hpp), after its own units: wait
+// until every write it receives has landed in the receive slots (one semaphore increment each, `waits` in all), set the
+// semaphore back to 0 for the next launch or replay, and hand the slots to compute. A split projection reducer hands
+// over its C projection slots first, then, once the square reducer's scale has landed (its own semaphore), the other
+// C, so that its adds overlap the square reducer's.
 #include <cstdint>
 
 #include "api/dataflow/circular_buffer.h"
@@ -18,8 +19,9 @@ void kernel_main() {
     const uint32_t fn_lo_addr = get_arg_val<uint32_t>(2);
     const uint32_t first = get_arg_val<uint32_t>(3);
     const uint32_t count = get_arg_val<uint32_t>(4);
-    const uint32_t waits = get_arg_val<uint32_t>(5);  // 0: not a reducer
-    const uint32_t role = get_arg_val<uint32_t>(6);   // partition.hpp: 1 projection, 2 Σ x², 3 both
+    const uint32_t waits = get_arg_val<uint32_t>(5);      // 0: not a reducer
+    const uint32_t role = get_arg_val<uint32_t>(6);       // partition.hpp: 1 projection, 2 Σ x², 3 both
+    const uint32_t row_tile0 = get_arg_val<uint32_t>(7);  // the launch's first row tile
     constexpr uint32_t cb_x = get_compile_time_arg_val(0);
     constexpr uint32_t cb_fn_hi = get_compile_time_arg_val(1);
     constexpr uint32_t cb_fn_lo = get_compile_time_arg_val(2);
@@ -44,7 +46,7 @@ void kernel_main() {
     CircularBuffer his(cb_fn_hi);
     CircularBuffer los(cb_fn_lo);
     for (uint32_t u = first; u < first + count; ++u) {
-        const uint32_t t = u / chunks;
+        const uint32_t t = row_tile0 + (u / chunks);
         const uint32_t k0 = (u % chunks) * chunk_tiles;
         // x in groups, so that compute's split starts after the first; fn after x, while compute splits.
         for (uint32_t g = 0; g < chunk_tiles; g += x_group) {

@@ -110,9 +110,9 @@ ttiom_add_test(NAME dense_op_hc_mixes_host COMMAND test_ops_hc_mixes --test-case
 # 0.1 MiB.
 ttiom_add_test(NAME dense_op_hc_mixes_rows COMMAND test_ops_hc_mixes --test-case=rows*
                LABEL device TIMEOUT 120 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
-# The device cases, opt-in: golden s2 and the Device Pack's layer 1 (TTIOM_MODEL_DIR), a 168 MB R = 2,048 upload.
-# 1.7 s with a warm kernel cache (load 2.0, io 0.3); writes 0.1 MiB, tt-metal's logs 0.2 MiB and its kernel cache
-# (a cold compile adds its build).
+# The device cases, opt-in: golden s2 and the Device Pack's layer 1 (TTIOM_MODEL_DIR); the largest upload is
+# R = 8,192's 671 MB (three launches, with an fp64 host reference of its rows). 8.2 s with a warm kernel cache (load
+# 10.3, io 6.1); writes 0.1 MiB, tt-metal's logs 0.6 MiB and its kernel cache (a cold compile adds its build).
 #   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^dense_op_hc_mixes_long$'
 ttiom_add_test(NAME dense_op_hc_mixes_long COMMAND test_ops_hc_mixes --test-case=device*
                LABEL long TIMEOUT 180 LOCKS device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)

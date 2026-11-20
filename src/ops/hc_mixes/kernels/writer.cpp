@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// ttiom hc_mixes: writer. Per unit u = t·C + c of this core: its two fp32 partials, Σ x² per element to receive slot
-// C + c of row tile t's square reducer and the projection to slot c of its projection reducer (partition.hpp), then
-// one semaphore increment at each destination once both writes have landed (two on one core when they are the same).
-// The receive CB has the same address on every core of the program, so this core's own base names the reducers'. On
-// a split square reducer: the scale tile to slot C of the projection reducer, and one increment of its scale
-// semaphore. On a projection reducer: mixes page t.
+// ttiom hc_mixes: writer. Per unit u = t·C + c of this core (t local to the launch): its two fp32 partials, Σ x² per
+// element to receive slot C + c of row tile t's square reducer and the projection to slot c of its projection reducer
+// (partition.hpp), then one semaphore increment at each destination once both writes have landed (two on one core when
+// they are the same). The receive CB has the same address on every core of the program, so this core's own base names
+// the reducers'. On a split square reducer: the scale tile to slot C of the projection reducer, and one increment of
+// its scale semaphore. On a projection reducer: mixes page row_tile0 + t.
 #include <cstdint>
 
 #include "api/dataflow/circular_buffer.h"
@@ -18,7 +18,8 @@ void kernel_main() {
     const uint32_t count = get_arg_val<uint32_t>(2);
     const uint32_t role = get_arg_val<uint32_t>(3);  // partition.hpp: 1 projection, 2 Σ x², 3 both
     const uint32_t own_tile = get_arg_val<uint32_t>(4);
-    const uint32_t row_tiles = get_arg_val<uint32_t>(5);
+    const uint32_t row_tiles = get_arg_val<uint32_t>(5);  // the launch's
+    const uint32_t row_tile0 = get_arg_val<uint32_t>(6);  // the launch's first row tile
     constexpr uint32_t cb_part = get_compile_time_arg_val(0);
     constexpr uint32_t cb_out = get_compile_time_arg_val(1);
     constexpr uint32_t cb_recv = get_compile_time_arg_val(2);
@@ -60,7 +61,7 @@ void kernel_main() {
     } else if (role != 0) {
         CircularBuffer out(cb_out);
         out.wait_front(1);
-        noc_async_write_page(own_tile, mixes, out.get_read_ptr());
+        noc_async_write_page(row_tile0 + own_tile, mixes, out.get_read_ptr());
         noc_async_write_barrier();
         out.pop_front(1);
     }

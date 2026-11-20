@@ -32,11 +32,6 @@ HcMixesPartition hc_mixes_partition(
         throw std::invalid_argument("hc_mixes: R = " + std::to_string(rows) + " is not a positive multiple of 32");
     }
     const std::uint32_t row_tiles = rows / 32;
-    if (row_tiles > grid) {
-        throw std::invalid_argument(
-            "hc_mixes: R = " + std::to_string(rows) + " needs " + std::to_string(row_tiles) +
-            " reducer cores, the grid has " + std::to_string(grid));
-    }
     if (chunks == 0) {
         for (std::uint32_t c = std::min(grid, kHcMixesKTiles); c >= 1; --c) {
             if (kHcMixesKTiles % c == 0 && kHcMixesKTiles / c >= kHcMixesMinChunkTiles &&
@@ -65,38 +60,44 @@ HcMixesPartition hc_mixes_partition(
         .chunks = chunks,
         .chunk_tiles = kHcMixesKTiles / chunks,
         .row_tiles = row_tiles,
-        .cores = 0,
-        .split = false,
-        .first = {},
-        .count = {},
+        .launches = {},
         .l1_bytes = hc_mixes_l1_bytes(chunks)};
-    const std::uint32_t units = row_tiles * chunks;
-    p.cores = std::min(grid, units);
-    p.split = 2 * row_tiles <= p.cores;
-    const std::uint32_t base = units / p.cores;
-    const std::uint32_t extra = units % p.cores;
-    for (std::uint32_t i = 0; i < p.cores; ++i) {
-        p.first.push_back((i * base) + std::min(i, extra));
-        p.count.push_back(base + (i < extra ? 1 : 0));
+    for (std::uint32_t t0 = 0; t0 < row_tiles; t0 += grid) {
+        HcMixesLaunch& l = p.launches.emplace_back(HcMixesLaunch{
+            .row_tile0 = t0,
+            .row_tiles = std::min(grid, row_tiles - t0),
+            .cores = 0,
+            .split = false,
+            .first = {},
+            .count = {}});
+        const std::uint32_t units = l.row_tiles * chunks;
+        l.cores = std::min(grid, units);
+        l.split = 2 * l.row_tiles <= l.cores;
+        const std::uint32_t base = units / l.cores;
+        const std::uint32_t extra = units % l.cores;
+        for (std::uint32_t i = 0; i < l.cores; ++i) {
+            l.first.push_back((i * base) + std::min(i, extra));
+            l.count.push_back(base + (i < extra ? 1 : 0));
+        }
     }
     return p;
 }
 
-std::uint32_t hc_mixes_square_reducer(const HcMixesPartition& p, std::uint32_t tile) {
-    return p.split ? p.row_tiles + tile : tile;
+std::uint32_t hc_mixes_square_reducer(const HcMixesLaunch& l, std::uint32_t tile) {
+    return l.split ? l.row_tiles + tile : tile;
 }
 
-HcMixesRole hc_mixes_role(const HcMixesPartition& p, std::uint32_t core) {
-    const std::uint32_t c = p.chunks;
-    if (!p.split) {
-        return core < p.row_tiles ? HcMixesRole{kHcMixesProjection | kHcMixesSquares, core, 2 * c}
+HcMixesRole hc_mixes_role(const HcMixesLaunch& l, std::uint32_t chunks, std::uint32_t core) {
+    const std::uint32_t c = chunks;
+    if (!l.split) {
+        return core < l.row_tiles ? HcMixesRole{kHcMixesProjection | kHcMixesSquares, core, 2 * c}
                                   : HcMixesRole{0, 0, 0};
     }
-    if (core < p.row_tiles) {
+    if (core < l.row_tiles) {
         return {kHcMixesProjection, core, c};
     }
-    if (core < 2 * p.row_tiles) {
-        return {kHcMixesSquares, core - p.row_tiles, c};
+    if (core < 2 * l.row_tiles) {
+        return {kHcMixesSquares, core - l.row_tiles, c};
     }
     return {0, 0, 0};
 }

@@ -3,7 +3,8 @@
 // ttiom::ops::hc_mixes. The `partition: …` cases are host only (dense_op_hc_mixes_host): the K partition and the
 // reducer order of hc_mixes_partition on several grids. The `device: …` cases (dense_op_hc_mixes_long) run the op
 // against a host fp64 reference of the exact fp32 formula and against the composite it replaced
-// (hc_reference::mix_projection), on golden s2 streams of layer 1 and the Device Pack's layer 1 hc_attn_fn / hc_ffn_fn.
+// (hc_reference::mix_projection), on golden s2 streams of layer 1 and the Device Pack's layer 1 hc_attn_fn / hc_ffn_fn,
+// and on random rows up to R = 8,192 (several launches) against fp64 and the hashes of the single-program op's outputs.
 // The `rows: …` case (dense_op_hc_mixes_rows, a default device entry) checks that a row's bits do not depend on its
 // row index.
 
@@ -14,12 +15,14 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -47,6 +50,7 @@ using ttiom::ops::detail::hc_mixes_l1_bytes;
 using ttiom::ops::detail::hc_mixes_partition;
 using ttiom::ops::detail::hc_mixes_role;
 using ttiom::ops::detail::hc_mixes_square_reducer;
+using ttiom::ops::detail::HcMixesLaunch;
 using ttiom::ops::detail::HcMixesPartition;
 using ttiom::ops::detail::HcMixesRole;
 using ttiom::ops::detail::kHcMixesKTiles;
@@ -59,22 +63,46 @@ namespace {
 
 constexpr std::pair<std::uint32_t, std::uint32_t> kGrids[] = {{11, 10}, {13, 10}, {8, 8}, {7, 9}};
 
-// Every unit (t, c) is run once, each core's units are contiguous, and the cores' loads differ by at most one.
-void check_deal(const HcMixesPartition& p, std::uint32_t grid) {
-    REQUIRE(p.first.size() == p.cores);
-    REQUIRE(p.count.size() == p.cores);
-    CHECK(p.cores == std::min(grid, p.row_tiles * p.chunks));
+// One launch: every local unit (t, c) is run once, each core's units are contiguous, and the cores' loads differ by at
+// most one.
+void check_deal(const HcMixesLaunch& l, std::uint32_t chunks, std::uint32_t grid) {
+    REQUIRE(l.first.size() == l.cores);
+    REQUIRE(l.count.size() == l.cores);
+    CHECK(l.cores == std::min(grid, l.row_tiles * chunks));
+    CHECK(l.row_tiles <= l.cores);  // projection reducer t is core t: the launch's row tiles on distinct cores
+    CHECK(l.split == (2 * l.row_tiles <= l.cores));
     std::uint32_t next = 0;
-    std::uint32_t lo = p.count.front(), hi = p.count.front();
-    for (std::uint32_t i = 0; i < p.cores; ++i) {
-        CHECK(p.first[i] == next);
-        next += p.count[i];
-        lo = std::min(lo, p.count[i]);
-        hi = std::max(hi, p.count[i]);
+    std::uint32_t lo = l.count.front(), hi = l.count.front();
+    for (std::uint32_t i = 0; i < l.cores; ++i) {
+        CHECK(l.first[i] == next);
+        next += l.count[i];
+        lo = std::min(lo, l.count[i]);
+        hi = std::max(hi, l.count[i]);
     }
-    CHECK(next == p.row_tiles * p.chunks);
+    CHECK(next == l.row_tiles * chunks);
     CHECK(hi - lo <= 1);
     CHECK(lo >= 1);
+}
+
+// The launches tile row tiles [0, T) in order, each of at most `grid` row tiles, all full but the last, each dealt as
+// check_deal says.
+void check_deal(const HcMixesPartition& p, std::uint32_t grid) {
+    REQUIRE(!p.launches.empty());
+    CHECK(p.launches.size() == (p.row_tiles + grid - 1) / grid);
+    std::uint32_t row_tile = 0;
+    for (std::size_t k = 0; k < p.launches.size(); ++k) {
+        CAPTURE(k);
+        const HcMixesLaunch& l = p.launches[k];
+        CHECK(l.row_tile0 == row_tile);
+        CHECK(l.row_tiles >= 1);
+        CHECK(l.row_tiles <= grid);
+        if (k + 1 < p.launches.size()) {
+            CHECK(l.row_tiles == grid);
+        }
+        row_tile += l.row_tiles;
+        check_deal(l, p.chunks, grid);
+    }
+    CHECK(row_tile == p.row_tiles);
 }
 
 }  // namespace
@@ -99,14 +127,12 @@ TEST_CASE("partition: every unit once, C fixed by the grid, L1 within budget") {
                 break;
             }
         }
-        for (const std::uint32_t rows : {32U, 64U, 2048U}) {
-            if (rows / 32 > grid) {
-                continue;
-            }
+        for (const std::uint32_t rows : {32U, 64U, 2048U, 32 * grid, 32 * (grid + 1), 4096U, 8192U}) {
             CAPTURE(rows);
             const HcMixesPartition p = hc_mixes_partition(rows, gx, gy);
             CHECK(p.chunks == p32.chunks);  // the same chunk boundaries and fold order at every R
             CHECK(p.row_tiles == rows / 32);
+            CHECK(p.l1_bytes == p32.l1_bytes);
             check_deal(p, grid);
         }
     }
@@ -116,74 +142,101 @@ TEST_CASE("partition: 40 chunks of 16 K tiles on the p150a's grids") {
     CHECK(hc_mixes_partition(32, 11, 10).chunks == 40);
     CHECK(hc_mixes_partition(32, 13, 10).chunks == 40);
     const HcMixesPartition p = hc_mixes_partition(32, 11, 10);
-    CHECK(p.cores == 40);
-    CHECK(p.count == std::vector<std::uint32_t>(40, 1));
-    const HcMixesPartition big = hc_mixes_partition(2048, 11, 10);
-    CHECK(big.cores == 110);
+    REQUIRE(p.launches.size() == 1);
+    CHECK(p.launches[0].cores == 40);
+    CHECK(p.launches[0].count == std::vector<std::uint32_t>(40, 1));
+    for (const std::uint32_t rows : {2048U, 3520U}) {  // R <= 32 × 110: one launch, the single program's deal
+        CAPTURE(rows);
+        const HcMixesPartition one = hc_mixes_partition(rows, 11, 10);
+        REQUIRE(one.launches.size() == 1);
+        CHECK(one.launches[0].row_tile0 == 0);
+        CHECK(one.launches[0].row_tiles == rows / 32);
+        CHECK(one.launches[0].cores == 110);
+    }
+    const HcMixesLaunch big = hc_mixes_partition(2048, 11, 10).launches[0];
     CHECK(big.count.front() == 24);  // 2,560 units: 30 cores of 24, 80 of 23
     CHECK(big.count.back() == 23);
+    // 8,192 rows: 256 row tiles in launches of 110, 110 and 36, the last split.
+    const HcMixesPartition rows8k = hc_mixes_partition(8192, 11, 10);
+    REQUIRE(rows8k.launches.size() == 3);
+    CHECK(rows8k.chunks == 40);
+    CHECK(rows8k.launches[0].row_tiles == 110);
+    CHECK(!rows8k.launches[0].split);
+    CHECK(rows8k.launches[1].row_tile0 == 110);
+    CHECK(rows8k.launches[1].row_tiles == 110);
+    CHECK(!rows8k.launches[1].split);
+    CHECK(rows8k.launches[2].row_tile0 == 220);
+    CHECK(rows8k.launches[2].row_tiles == 36);
+    CHECK(rows8k.launches[2].cores == 110);
+    CHECK(rows8k.launches[2].split);
 }
 
 TEST_CASE("partition: the square reducer is a second core when the grid has room") {
-    CHECK(hc_mixes_partition(32, 11, 10).split);
-    CHECK(hc_mixes_square_reducer(hc_mixes_partition(32, 11, 10), 0) == 1);
-    CHECK(hc_mixes_partition(32 * 55, 11, 10).split);
-    CHECK(!hc_mixes_partition(32 * 56, 11, 10).split);
-    CHECK(!hc_mixes_partition(2048, 11, 10).split);
-    CHECK(hc_mixes_square_reducer(hc_mixes_partition(2048, 11, 10), 5) == 5);
+    const auto only = [](std::uint32_t rows) {
+        const HcMixesPartition p = hc_mixes_partition(rows, 11, 10);
+        REQUIRE(p.launches.size() == 1);
+        return p.launches[0];
+    };
+    CHECK(only(32).split);
+    CHECK(hc_mixes_square_reducer(only(32), 0) == 1);
+    CHECK(only(32 * 55).split);
+    CHECK(!only(32 * 56).split);
+    CHECK(!only(2048).split);
+    CHECK(hc_mixes_square_reducer(only(2048), 5) == 5);
 }
 
 TEST_CASE("partition: reducers are distinct cores, each among the cores used") {
-    // Row tile t's projection reducer is core t, its square reducer core T + t when split, else core t
+    // Local row tile t's projection reducer is core t, its square reducer core row_tiles + t when split, else core t
     // (partition.hpp); each waits for one semaphore increment per partial it receives (the scale has its own).
     for (const auto& [gx, gy] : kGrids) {
         const std::uint32_t grid = gx * gy;
-        for (const std::uint32_t rows : {32U, 64U, 2048U, 32 * grid}) {
-            if (rows / 32 > grid) {
-                continue;
-            }
+        for (const std::uint32_t rows : {32U, 64U, 2048U, 32 * grid, 32 * (grid + 1), 8192U}) {
             CAPTURE(gx);
             CAPTURE(gy);
             CAPTURE(rows);
             const HcMixesPartition p = hc_mixes_partition(rows, gx, gy);
             check_deal(p, grid);
-            CHECK(p.split == (2 * p.row_tiles <= p.cores));
-            std::vector<std::uint32_t> projection(p.row_tiles, 0), squares(p.row_tiles, 0);
-            for (std::uint32_t i = 0; i < p.cores; ++i) {
-                CAPTURE(i);
-                const HcMixesRole r = hc_mixes_role(p, i);
-                if (r.role == 0) {
-                    CHECK(r.waits == 0);
-                    continue;
+            for (std::size_t k = 0; k < p.launches.size(); ++k) {
+                CAPTURE(k);
+                const HcMixesLaunch& l = p.launches[k];
+                std::vector<std::uint32_t> projection(l.row_tiles, 0), squares(l.row_tiles, 0);
+                for (std::uint32_t i = 0; i < l.cores; ++i) {
+                    CAPTURE(i);
+                    const HcMixesRole r = hc_mixes_role(l, p.chunks, i);
+                    if (r.role == 0) {
+                        CHECK(r.waits == 0);
+                        continue;
+                    }
+                    REQUIRE(r.tile < l.row_tiles);
+                    if ((r.role & kHcMixesProjection) != 0) {
+                        CHECK(i == r.tile);
+                        ++projection[r.tile];
+                    }
+                    if ((r.role & kHcMixesSquares) != 0) {
+                        CHECK(hc_mixes_square_reducer(l, r.tile) == i);
+                        ++squares[r.tile];
+                    }
+                    if (r.role == (kHcMixesProjection | kHcMixesSquares)) {
+                        CHECK(!l.split);
+                        CHECK(r.waits == 2 * p.chunks);
+                    } else if (r.role == kHcMixesProjection) {
+                        CHECK(l.split);
+                        CHECK(r.waits == p.chunks);  // the C projections; then the scale, on its own semaphore
+                    } else {
+                        CHECK(l.split);
+                        CHECK(r.role == kHcMixesSquares);
+                        CHECK(r.waits == p.chunks);
+                    }
                 }
-                REQUIRE(r.tile < p.row_tiles);
-                if ((r.role & kHcMixesProjection) != 0) {
-                    CHECK(i == r.tile);
-                    ++projection[r.tile];
-                }
-                if ((r.role & kHcMixesSquares) != 0) {
-                    CHECK(hc_mixes_square_reducer(p, r.tile) == i);
-                    ++squares[r.tile];
-                }
-                if (r.role == (kHcMixesProjection | kHcMixesSquares)) {
-                    CHECK(!p.split);
-                    CHECK(r.waits == 2 * p.chunks);
-                } else if (r.role == kHcMixesProjection) {
-                    CHECK(p.split);
-                    CHECK(r.waits == p.chunks);  // the C projections; then the scale, on its own semaphore
-                } else {
-                    CHECK(p.split);
-                    CHECK(r.role == kHcMixesSquares);
-                    CHECK(r.waits == p.chunks);
-                }
+                CHECK(projection == std::vector<std::uint32_t>(l.row_tiles, 1));
+                CHECK(squares == std::vector<std::uint32_t>(l.row_tiles, 1));
             }
-            CHECK(projection == std::vector<std::uint32_t>(p.row_tiles, 1));
-            CHECK(squares == std::vector<std::uint32_t>(p.row_tiles, 1));
         }
-        const HcMixesPartition p = hc_mixes_partition(32 * grid, gx, gy);  // the largest R
-        CHECK(p.row_tiles == grid);
-        CHECK(p.cores == grid);
-        CHECK(!p.split);
+        const HcMixesPartition p = hc_mixes_partition(32 * grid, gx, gy);  // the largest one-launch R
+        REQUIRE(p.launches.size() == 1);
+        CHECK(p.launches[0].row_tiles == grid);
+        CHECK(p.launches[0].cores == grid);
+        CHECK(!p.launches[0].split);
     }
 }
 
@@ -195,14 +248,15 @@ TEST_CASE("partition: overrides that divide 640 and fit the grid") {
         CHECK(p.chunk_tiles == kHcMixesKTiles / c);
         check_deal(p, 110);
         check_deal(hc_mixes_partition(2048, 11, 10, c), 110);
+        check_deal(hc_mixes_partition(8192, 11, 10, c), 110);
     }
 }
 
 TEST_CASE("partition: invalid inputs throw") {
     CHECK_THROWS_AS(hc_mixes_partition(0, 11, 10), std::invalid_argument);
     CHECK_THROWS_AS(hc_mixes_partition(48, 11, 10), std::invalid_argument);
-    CHECK_THROWS_AS(hc_mixes_partition(32 * 111, 11, 10), std::invalid_argument);  // R / 32 > cores
     CHECK_NOTHROW(hc_mixes_partition(32 * 110, 11, 10));
+    CHECK_NOTHROW(hc_mixes_partition(32 * 111, 11, 10));                          // R / 32 > cores: two launches
     CHECK_THROWS_AS(hc_mixes_partition(32, 11, 10, 30), std::invalid_argument);   // does not divide 640
     CHECK_THROWS_AS(hc_mixes_partition(32, 11, 10, 128), std::invalid_argument);  // over the grid's cores
     CHECK_THROWS_AS(hc_mixes_partition(32, 13, 10, 128), std::invalid_argument);  // over the L1 budget
@@ -476,6 +530,40 @@ TEST_CASE("device: random R = 32 against fp64 and the composite") {
     }
 }
 
+namespace {
+
+// FNV-1a 64 over the values' bits.
+std::uint64_t fnv1a(const Floats& v) {
+    std::uint64_t h = 0xCBF29CE484222325ULL;
+    for (const float f : v) {
+        const std::uint32_t b = std::bit_cast<std::uint32_t>(f);
+        for (int i = 0; i < 4; ++i) {
+            h = (h ^ ((b >> (8 * i)) & 0xFFU)) * 0x100000001B3ULL;
+        }
+    }
+    return h;
+}
+
+}  // namespace
+
+// The outputs of the single-program op (one projection reducer core per row tile, R <= 32 × the grid's cores), recorded
+// on the p150a before 005-SSD-STREAMING/OP-HC-MIXES-ROWS split R into launches, at commit 3d2ec94: R <= 3,520 must keep
+// them. 3,520 is the full grid (flat reducers), 1,760 (2T = 110 cores) and 32 split ones.
+TEST_CASE("device: R <= 3,520 outputs are today's op's bits") {
+    const Weight w = host_weight(random_values(std::size_t{kK} * kMix, 0.02f, 7));
+    for (const auto& [rows, hash] :
+         {std::pair{3520U, 0x21DCCC731DB7C33DULL},
+          std::pair{1760U, 0x6C20FFFD08A878F8ULL},
+          std::pair{32U, 0xBFAE1A2E28DF6EA6ULL}}) {
+        CAPTURE(rows);
+        const Floats x = random_values(std::size_t{rows} * kK, 3.0f, 100 + (rows / 32));
+        const std::uint64_t h = fnv1a(Site(x).call(w, 1e-6F));
+        char hex[19];
+        std::snprintf(hex, sizeof hex, "0x%016llX", static_cast<unsigned long long>(h));
+        CHECK_MESSAGE(h == hash, "R = ", rows, ": hash ", hex);
+    }
+}
+
 TEST_CASE("device: golden s2 at R = 32 against fp64 and the composite") {
     const float eps = norm_eps();
     for (const auto& [point, fn] : {std::pair{"in", "hc_attn_fn"}, std::pair{"attn.stream", "hc_ffn_fn"}}) {
@@ -518,6 +606,53 @@ TEST_CASE("device: R = 2048 rows and L1 tensors bitwise equal R = 32 in DRAM") {
     }
     CHECK_MESSAGE(differ == 0, differ, " of the 64 repeats differ from R = 32");
     CHECK(bitwise_equal(Site(x, l1).call(w, eps), once));
+}
+
+// Past 32 × 110 rows the op runs launches of up to 110 row tiles (4,096: 110, 18; 8,192: 110, 110, 36, the last split).
+// Distinct random rows, so that a wrong page offset in a later launch cannot read or write a copy of the right rows;
+// held to the composite's error on the same rows, as the R = 32 random case. One fp64 reference for both R (4,096's
+// rows are 8,192's first). Each Site is freed before the next: 8,192's streams are 671 MB of DRAM.
+TEST_CASE("device: R = 4,096 and 8,192 against fp64, and the same bits as R <= 3,520") {
+    constexpr float eps = 1e-6F;
+    constexpr std::size_t kRows = 8192;
+    const Floats x = random_values(kRows * kK, 3.0f, 31);
+    const Weight w = host_weight(random_values(std::size_t{kK} * kMix, 0.02f, 32));
+    const std::vector<double> want = reference(x, w.fn, eps);
+    const auto rows_of = [](const auto& v, std::size_t row0, std::size_t rows, std::size_t width) {
+        using V = std::decay_t<decltype(v)>;
+        return V(
+            v.begin() + static_cast<std::ptrdiff_t>(row0 * width),
+            v.begin() + static_cast<std::ptrdiff_t>((row0 + rows) * width));
+    };
+    const auto check_site = [&](const std::string& what, const Site& site, const Floats& got) {
+        const std::vector<double> w_rows = rows_of(want, 0, site.rows, kMix);
+        const double op = rel_l2(got, w_rows);
+        const double today = rel_l2(composite(site, w, eps), w_rows);
+        MESSAGE(what, ": rel L2 to fp64 ", op, ", composite's ", today);
+        CHECK_MESSAGE(op <= 1.1 * today, what);
+        if (!(op <= 1.1 * today)) {
+            diagnose(what, got, w_rows);
+        }
+    };
+    {
+        const Site site(rows_of(x, 0, 4096, kK));
+        check_site("R = 4096", site, site.call(w, eps));
+    }
+    Floats got;
+    {
+        const Site site(x);
+        got = site.call(w, eps);
+        const std::size_t entries = device().get_program_cache().num_entries();
+        CHECK(bitwise_equal(site.call(w, eps), got));
+        CHECK(device().get_program_cache().num_entries() == entries);
+        check_site("R = 8192", site, got);
+    }
+    // Each launch's rows as one R <= 3,520 call of their own.
+    for (const auto& [row0, rows] : {std::pair{0U, 3520U}, std::pair{3520U, 3520U}, std::pair{7040U, 1152U}}) {
+        CAPTURE(row0);
+        const Floats part = Site(rows_of(x, row0, rows, kK)).call(w, eps);
+        CHECK(bitwise_equal(rows_of(got, row0, rows, kMix), part));
+    }
 }
 
 TEST_CASE("device: repeated calls, a program-cache hit and a trace replay are bitwise equal") {
@@ -650,7 +785,7 @@ TEST_CASE("mock: the kernels compile") {
                 dtype, tt::tt_metal::PageConfig(ttnn::Layout::TILE), tt::tt_metal::MemoryConfig{}));
     };
     auto& d = ttiom::test::dense::device();
-    for (const std::uint32_t rows : {32U, 2048U}) {
+    for (const std::uint32_t rows : {32U, 2048U, 4096U}) {
         const ttnn::Tensor x = ttnn::create_device_tensor(spec(rows, 20480, ttnn::DataType::FLOAT32), &d);
         const ttnn::Tensor hi = ttnn::create_device_tensor(spec(20480, 24, ttnn::DataType::BFLOAT16), &d);
         const ttnn::Tensor lo = ttnn::create_device_tensor(spec(20480, 24, ttnn::DataType::BFLOAT16), &d);

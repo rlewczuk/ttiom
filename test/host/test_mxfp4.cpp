@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -296,6 +297,28 @@ TEST_SUITE("mxfp4") {
         k->start(0, b.x, 32, b.picks, y, -1, {});
         k->wait();
         CHECK(th::stop_counting_allocations() == 0);
+    }
+
+    // std::stable_sort (devexp's row_sums) gets its buffer from a nothrow new and frees it with a sized delete. Under
+    // ASan an unreplaced nothrow new is libasan's, and the hook's free-based delete of it is a mismatch. Direct calls,
+    // not new-expressions: no compiler may elide them.
+    TEST_CASE("the allocation hook counts and frees every nothrow new form") {
+        th::start_counting_allocations();
+        void* p = ::operator new(64, std::nothrow);
+        CHECK(p != nullptr);
+        ::operator delete(p, 64);
+        p = ::operator new[](64, std::nothrow);
+        CHECK(p != nullptr);
+        ::operator delete[](p, 64);
+        p = ::operator new(64, std::align_val_t{64}, std::nothrow);
+        CHECK(p != nullptr);
+        CHECK(reinterpret_cast<std::uintptr_t>(p) % 64 == 0);
+        ::operator delete(p, 64, std::align_val_t{64});
+        p = ::operator new[](64, std::align_val_t{64}, std::nothrow);
+        CHECK(p != nullptr);
+        CHECK(reinterpret_cast<std::uintptr_t>(p) % 64 == 0);
+        ::operator delete[](p, std::align_val_t{64}, std::nothrow);
+        CHECK(th::stop_counting_allocations() >= 4);
     }
 
     // 64 splits × 3 orders and one wave chain: 193 jobs of 4 rows, each slot poisoned whole (18.8 MB) before its

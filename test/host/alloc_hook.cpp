@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// Replaces the global allocation functions to count allocations while a flag is set.
+// Replaces every global allocation function the standard defines (throwing and nothrow, plain, aligned, sized,
+// array) to count allocations while a flag is set. All of them, nothrow included: under ASan an unreplaced form
+// is libasan's, and freeing its memory through a replaced delete (std::free) is an alloc-dealloc mismatch.
 
 #include "alloc_hook.hpp"
 
@@ -14,7 +16,8 @@ std::atomic<bool> counting{false};
 std::atomic<std::size_t> allocations{0};
 std::atomic<std::size_t> bytes{0};
 
-void* allocate(std::size_t size, std::size_t align) {
+// Counts and allocates; nullptr when out of memory.
+void* try_allocate(std::size_t size, std::size_t align) noexcept {
     if (counting.load(std::memory_order_relaxed)) {
         allocations.fetch_add(1, std::memory_order_relaxed);
         bytes.fetch_add(size, std::memory_order_relaxed);
@@ -22,8 +25,12 @@ void* allocate(std::size_t size, std::size_t align) {
     if (size == 0) {
         size = 1;
     }
-    void* p = align <= alignof(std::max_align_t) ? std::malloc(size)
-                                                 : std::aligned_alloc(align, (size + align - 1) / align * align);
+    return align <= alignof(std::max_align_t) ? std::malloc(size)
+                                              : std::aligned_alloc(align, (size + align - 1) / align * align);
+}
+
+void* allocate(std::size_t size, std::size_t align) {
+    void* p = try_allocate(size, align);
     if (p == nullptr) {
         throw std::bad_alloc();
     }
@@ -55,6 +62,18 @@ void* operator new(std::size_t size, std::align_val_t align) { return allocate(s
 void* operator new[](std::size_t size, std::align_val_t align) {
     return allocate(size, static_cast<std::size_t>(align));
 }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept {
+    return try_allocate(size, alignof(std::max_align_t));
+}
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept {
+    return try_allocate(size, alignof(std::max_align_t));
+}
+void* operator new(std::size_t size, std::align_val_t align, const std::nothrow_t&) noexcept {
+    return try_allocate(size, static_cast<std::size_t>(align));
+}
+void* operator new[](std::size_t size, std::align_val_t align, const std::nothrow_t&) noexcept {
+    return try_allocate(size, static_cast<std::size_t>(align));
+}
 void operator delete(void* p) noexcept { std::free(p); }
 void operator delete[](void* p) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t) noexcept { std::free(p); }
@@ -63,3 +82,7 @@ void operator delete(void* p, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::align_val_t) noexcept { std::free(p); }
 void operator delete(void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
 void operator delete[](void* p, std::size_t, std::align_val_t) noexcept { std::free(p); }
+void operator delete(void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete(void* p, std::align_val_t, const std::nothrow_t&) noexcept { std::free(p); }
+void operator delete[](void* p, std::align_val_t, const std::nothrow_t&) noexcept { std::free(p); }

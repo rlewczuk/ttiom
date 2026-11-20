@@ -18,12 +18,22 @@ ttiom_add_test(NAME cache_fixtures
                LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
                OUTPUT ${fixtures} INPUTS ${loader}/make_fixtures.py ${loader}/fixtures ${TTIOM_PYTHON_INPUTS})
 set_tests_properties(cache_fixtures PROPERTIES FIXTURES_SETUP cache_fixtures)
+# The wide fixture: 3 layers x 4 experts whose matrices are 256 pages (4 Promotion units of 69,632 B), for the
+# several-parts cases. OUTPUT: ~47 MiB (the Device Pack ~22, the Coded Pack ~26), a generated input like the above.
+set(fixtures_wide ${CMAKE_CURRENT_BINARY_DIR}/fixtures-wide)
+ttiom_add_test(NAME cache_fixtures_wide
+               COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/loader/make_fixtures.py
+                       ${fixtures_wide} --layers 3 --experts 4 --hidden 1024 --intermediate 512 --only-pack --coded
+               LABEL host WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}
+               OUTPUT ${fixtures_wide} INPUTS ${loader}/make_fixtures.py ${loader}/fixtures ${TTIOM_PYTHON_INPUTS})
+set_tests_properties(cache_fixtures_wide PROPERTIES FIXTURES_SETUP cache_fixtures_wide)
 
 add_executable(test_cache
         cache_test.hpp
         test_cache.cpp
         test_cache_device.cpp
         test_cache_model.cpp
+        test_cache_parts.cpp
         test_cache_perf.cpp
 )
 
@@ -35,18 +45,19 @@ target_link_libraries(test_cache
         ttiom_dense_test_support
 )
 
-# placement_test.hpp: the Usage Profile writer.
-target_include_directories(test_cache PRIVATE ${PROJECT_SOURCE_DIR}/test/placement)
+# placement_test.hpp: the Usage Profile writer; src/: cache/pipeline.hpp, for the staging ring's allocated bytes.
+target_include_directories(test_cache PRIVATE ${PROJECT_SOURCE_DIR}/test/placement ${PROJECT_SOURCE_DIR}/src)
 
 target_compile_definitions(test_cache
     PRIVATE
         TTIOM_CACHE_FIXTURES="${fixtures}"
+        TTIOM_CACHE_FIXTURES_WIDE="${fixtures_wide}"
         TTIOM_PLACEMENT_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/scratch"
         TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}
 )
 
 ttiom_add_test(NAME host_cache COMMAND test_cache --test-suite=host LABEL host)
-set_tests_properties(host_cache PROPERTIES FIXTURES_REQUIRED cache_fixtures)
+set_tests_properties(host_cache PROPERTIES FIXTURES_REQUIRED "cache_fixtures;cache_fixtures_wide")
 # The 1 ms p99 bound is checked only in a release build without sanitizers, with factor 1.
 ttiom_add_test(NAME host_cache_perf COMMAND test_cache --test-suite=perf LABEL host)
 set_tests_properties(host_cache_perf PROPERTIES FIXTURES_REQUIRED cache_fixtures)

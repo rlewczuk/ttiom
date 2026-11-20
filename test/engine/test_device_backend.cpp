@@ -15,12 +15,15 @@
 #include <thread>
 #include <vector>
 
+#include "engine/memory_ledger.hpp"
 #include "loader_test.hpp"
 #include "moe/adapters.hpp"
+#include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/loader/model_dir.hpp"
+#include "ttiom/reader/reader.hpp"
 
 using ttiom::ExpertCacheConfig;
 using ttiom::MapMode;
@@ -112,13 +115,10 @@ TEST_SUITE("device") {
         CHECK_FALSE(p.cap_mib.has_value());
         CHECK_FALSE(p.cache.budget_mib.has_value());
         CHECK(p.cache.reserve_mib == 600);
-        CHECK(p.cache.staging_bytes == 1 * kMiB);
-        CHECK(p.cache.direct_io);
-        CHECK(p.cache.staging_buffers == 4);
-        CHECK(p.cache.io_threads == 1);
+        CHECK(p.cache.part_bytes == 4 * kMiB);
         CHECK_FALSE(p.cache.verify_checksums);
         CHECK(p.cache.write_bytes == 256 * 1024);
-        CHECK(p.cache.io_cpus == c.get_cpus("cache.io_cpus"));
+        CHECK(p.cache.cpus == c.get_cpus("reader.cpus"));
         CHECK_FALSE(p.cache.warn);
         CHECK(p.reader.cpus == c.get_cpus("reader.cpus"));
         CHECK(p.reader.depth.empty());
@@ -165,13 +165,8 @@ TEST_SUITE("device") {
             "memory.cap_mib=2048",
             "cache.budget_mib=0",
             "cache.reserve_mib=100",
-            "cache.staging_mib=8",
-            "cache.direct_io=false",
-            "cache.staging_buffers=2",
-            "cache.io_threads=2",
             "cache.verify_checksums=true",
             "cache.write_kib=128",
-            "cache.io_cpus=7",
             "reader.cpus=9",
             "reader.depth=nvme0n1=3,nvme2n1=8",
             "reader.part_kib=68",
@@ -205,13 +200,10 @@ TEST_SUITE("device") {
         CHECK(p.cap_mib == std::optional<std::uint64_t>(2048));
         CHECK(p.cache.budget_mib == std::optional<std::uint64_t>(0));
         CHECK(p.cache.reserve_mib == 100);
-        CHECK(p.cache.staging_bytes == 8 * kMiB);
-        CHECK_FALSE(p.cache.direct_io);
-        CHECK(p.cache.staging_buffers == 2);
-        CHECK(p.cache.io_threads == 2);
+        CHECK(p.cache.part_bytes == 69632);
         CHECK(p.cache.verify_checksums);
         CHECK(p.cache.write_bytes == 131072);
-        CHECK(p.cache.io_cpus == std::vector<int>{7});
+        CHECK(p.cache.cpus == std::vector<int>{9});
         CHECK(p.reader.cpus == std::vector<int>{9});
         CHECK(p.reader.depth == std::vector<std::pair<std::string, int>>{{"nvme0n1", 3}, {"nvme2n1", 8}});
         CHECK(p.reader.part_bytes == 69632);
@@ -316,8 +308,20 @@ TEST_SUITE("device") {
         CHECK(restored);
     }
 
+    TEST_CASE("ledger_inputs: the Promotion staging is CACHE's ExpertCache::staging_bytes") {
+        const ModelDir dir = open_fixture("model");
+        for (const char* part : {"reader.part_kib=4096", "reader.part_kib=68", "reader.part_kib=204"}) {
+            CAPTURE(part);
+            const DeviceParams p = device_params(with_sets({"model_dir=/m", part}));
+            CHECK(
+                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir).promotion_staging_bytes ==
+                ttiom::ExpertCache::staging_bytes(p.cache));
+        }
+    }
+
     TEST_CASE("make_backend: constructs") {
         const ModelDir dir = open_fixture("model");
-        CHECK(ttiom::moe::make_backend(dir, fixture_pool(), ExpertCacheConfig{}) != nullptr);
+        ttiom::reader::Reader reader(dir, {});
+        CHECK(ttiom::moe::make_backend(dir, fixture_pool(), ExpertCacheConfig{}, reader) != nullptr);
     }
 }

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Expected values: the test vectors of docs/formats.md § Checksum, and the plain
-// XXH3-128 of one zero byte from python-xxhash (the second piece of 2^28 + 1 zeros).
+// XXH3-128 of one zero byte from python-xxhash (the second piece of 2^28 + 1 zeros); the
+// streaming form against the one-shot checksum() over memory.
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -122,5 +124,51 @@ TEST_SUITE("host") {
         const auto memory = ttiom::checksum(std::as_bytes(std::span(bytes)).subspan(1));
         CHECK(ttiom::checksum(reader, 1, size, buf) == memory);
         CHECK(memory != ttiom::checksum(std::as_bytes(std::span(bytes)).first(size)));
+    }
+
+    TEST_CASE("checksum: streaming equals checksum() under random splits") {
+        std::mt19937_64 rng(11);
+        for (const std::size_t size : {0u, 1u, 4095u, 4096u, 69'632u, 1'000'003u, 3u << 20}) {
+            std::vector<std::byte> bytes(size);
+            for (auto& b : bytes) {
+                b = static_cast<std::byte>(rng());
+            }
+            const Checksum expected = ttiom::checksum(bytes);
+            for (int split = 0; split < 20; ++split) {
+                CAPTURE(size);
+                CAPTURE(split);
+                ttiom::ChecksumStream stream;
+                std::size_t at = 0;
+                while (at < size) {
+                    // Empty spans too: a cut may repeat.
+                    const std::size_t n = std::min<std::size_t>(rng() % (size / 4 + 2), size - at);
+                    stream.update(std::span(bytes).subspan(at, n));
+                    at += n;
+                }
+                stream.update({});
+                CHECK(stream.digest() == expected);
+            }
+        }
+    }
+
+    TEST_CASE("checksum: streaming across the 256 MiB piece boundary") {
+        // 257 MiB of RAM, no disk.
+        std::vector<std::byte> bytes(checksum_piece_bytes + (1u << 20));
+        std::mt19937_64 rng(13);
+        for (std::size_t i = 0; i < bytes.size(); i += 4096) {
+            bytes[i] = static_cast<std::byte>(rng());
+        }
+        const Checksum expected = ttiom::checksum(bytes);
+        for (const std::uint64_t cut : {checksum_piece_bytes - 1, checksum_piece_bytes, checksum_piece_bytes + 1}) {
+            CAPTURE(cut);
+            ttiom::ChecksumStream stream;
+            stream.update(std::span(bytes).first(cut));
+            stream.update(std::span(bytes).subspan(cut));
+            CHECK(stream.digest() == expected);
+        }
+        ttiom::ChecksumStream piece;
+        piece.update(std::span(bytes).first(checksum_piece_bytes));
+        CHECK(piece.digest() == ttiom::checksum(std::span(bytes).first(checksum_piece_bytes)));
+        CHECK(ttiom::ChecksumStream{}.digest().hex() == empty_hex);
     }
 }

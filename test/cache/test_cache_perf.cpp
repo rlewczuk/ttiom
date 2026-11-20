@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// apply() and commit() on the step thread while Promotions are in flight: neither blocks on
-// I/O. The 1 ms p99 bound holds for a release build without sanitizers or a slow wrapper;
+// apply() and commit() on the step thread while Promotions are in flight and queued: neither
+// blocks on I/O. The 1 ms p99 bound holds for a release build without sanitizers or a slow wrapper;
 // elsewhere the p99 is only printed.
 
 #include <doctest/doctest.h>
@@ -37,22 +37,21 @@ double p99(std::vector<double> us) {
 }  // namespace
 
 TEST_SUITE("perf") {
-    TEST_CASE("apply() and commit() take at most 1 ms at p99 while 8 Promotions are in flight on a slow reader") {
+    TEST_CASE(
+        "apply() and commit() take at most 1 ms at p99 with a Promotion in flight and 8 queued on a slow reader") {
         FakeWriter writer;
-        FaultyReader reader;
-        reader.delay = 200ms;  // per chunk, 3 chunks per Promotion
-        auto config = host_config();
-        config.io_threads = 8;
-        ExpertCache cache(coded_pack(), make_placement({4, 4, 4, 4}), config, writer, &reader);
-        std::vector<Promotion> in_flight;
-        in_flight.reserve(8);
-        for (int i = 0; i < 8; ++i) {
-            in_flight.push_back(promotion(1 + i, i % 4, i / 4));
+        FakeReader reader;
+        reader.delay = 500ms;  // per part, 3 parts per Promotion
+        ExpertCache cache(coded_pack(), make_placement({5, 5, 5, 5}), host_config(), writer, reader);
+        std::vector<Promotion> waiting;
+        waiting.reserve(9);
+        for (int i = 0; i < 9; ++i) {
+            waiting.push_back(promotion(1 + i, i % 4, i / 4));
         }
-        cache.apply(promote(in_flight));
-        REQUIRE(reader.wait_reads(8));
+        cache.apply(promote(waiting));
+        REQUIRE(reader.wait_submits(4));  // 1's 3 parts and 2's first fill the ring; 3 to 9 are queued
 
-        // Each apply() queues a Promotion behind the 8 and cancels the one queued before it.
+        // Each apply() queues a Promotion behind the others and cancels the one queued before it.
         std::vector<double> apply_us, commit_us;
         std::uint32_t id = 100;
         for (int i = 0; i < 10'000; ++i, ++id) {
@@ -68,7 +67,7 @@ TEST_SUITE("perf") {
             commit_us.push_back(std::chrono::duration<double, std::micro>(Clock::now() - start).count());
             REQUIRE(results.size() == (i > 0 ? 1u : 0u));
         }
-        CHECK(writer.calls(Call::ready).empty());  // the 8 were in flight throughout
+        CHECK(writer.calls(Call::ready).empty());  // 1 was in flight throughout
         const double apply_p99 = p99(apply_us), commit_p99 = p99(commit_us);
         MESSAGE("p99: apply " << apply_p99 << " us, commit " << commit_p99 << " us");
 #if defined(NDEBUG) && !defined(TTIOM_SANITIZED)

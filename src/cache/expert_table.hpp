@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The Expert Cache's one internal table (docs/architecture.md § 5.3, From the Coded Pack): the
-// cache's checked per-layer view of the Coded Pack. Pipeline, the I/O lanes, the slot tensor
-// allocation and the default ExpertReader read only this.
+// cache's checked per-layer view of the Coded Pack. Pipeline and the slot tensor allocation
+// read only this.
 
 #pragma once
 

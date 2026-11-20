@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Modelled on Strata's swap worker and ready list (ds4_model.cu L6774-6862) and ds4's
-// O_DIRECT staging ring (ds4_cuda.cu L2265-2310, L2389-2430).
+// O_DIRECT staging ring (ds4_cuda.cu L2265-2310, L2389-2430), one thread over an asynchronous
+// reader (docs/architecture.md § 5.3 step 3).
 
 #include "cache/pipeline.hpp"
 
@@ -62,27 +63,31 @@ void WriteGate::stop() {
     open_.notify_all();
 }
 
+std::uint64_t Pipeline::part_unit(std::uint64_t part_bytes) {
+    const std::uint64_t unit = std::lcm<std::uint64_t>(CodedPack::page_bytes, io::AlignedBuffer::alignment);
+    return std::max(unit, part_bytes / unit * unit);
+}
+
 Pipeline::Pipeline(const ExpertCacheConfig& config, SlotWriter& writer, ExpertReader& reader) :
     writer_(writer),
     reader_(reader),
-    staging_bytes_(config.staging_bytes),
+    unit_(part_unit(config.part_bytes)),
     write_bytes_(config.write_bytes),
     verify_(config.verify_checksums),
-    cpus_(config.io_cpus) {
-    const std::uint32_t lanes = std::max<std::uint32_t>(1, config.io_threads);
-    const std::uint32_t buffers = std::max<std::uint32_t>(1, config.staging_buffers);
-    for (std::uint32_t l = 0; l < lanes; ++l) {
-        auto lane = std::make_unique<Lane>();
-        for (std::uint32_t b = 0; b < buffers; ++b) {
-            lane->buffers.emplace_back(round_up(staging_bytes_, io::AlignedBuffer::alignment));
-            lane->free.push_back(static_cast<int>(b));
-        }
-        lanes_.push_back(std::move(lane));
+    cpus_(config.cpus) {
+    for (int b = 0; b < staging_buffers; ++b) {
+        buffers_.emplace_back(unit_);
+        free_.push_back(b);
     }
-    for (auto& lane : lanes_) {
-        lane->writer = std::thread([this, l = lane.get()] { write_loop(*l); });
-        lane->reader = std::thread([this, l = lane.get()] { read_loop(*l); });
+    thread_ = std::thread([this] { run(); });
+}
+
+std::uint64_t Pipeline::allocated_staging_bytes() const {
+    std::uint64_t total = 0;
+    for (const io::AlignedBuffer& b : buffers_) {
+        total += b.size();
     }
+    return total;
 }
 
 Pipeline::~Pipeline() {
@@ -97,31 +102,14 @@ Pipeline::~Pipeline() {
     cv_.notify_all();
     loads_cv_.notify_all();
     gate_.stop();
-    for (auto& lane : lanes_) {
-        {
-            std::lock_guard lock(lane->mu);
-        }
-        lane->cv.notify_all();
-    }
-    for (auto& lane : lanes_) {
-        lane->reader.join();
-        lane->writer.join();
-    }
-    // No I/O thread is left to report: the loads still counted were cancelled here.
+    thread_.join();
+    // No thread is left to report: the loads still counted were cancelled here.
     std::unique_lock lock(mu_);
     if (loads_started_ && !loads_reported_) {
         loads_report_.failed += static_cast<std::uint32_t>(loads_left_);
         loads_left_ = 0;
         report_loads(lock);
     }
-}
-
-std::size_t Pipeline::chunk_bytes(const MatrixSource& matrix) const {
-    if (verify_) {
-        return matrix.bytes.size;  // checked whole; the constructor made sure it fits
-    }
-    const std::size_t unit = std::lcm<std::size_t>(CodedPack::page_bytes, io::AlignedBuffer::alignment);
-    return std::max(unit, staging_bytes_ / unit * unit);
 }
 
 void Pipeline::pin() {
@@ -145,7 +133,7 @@ void Pipeline::pin() {
     if (set_error != 0 || get_error != 0 || !CPU_EQUAL(&set, &got)) {
         std::lock_guard lock(mu_);
         pin_errors_.push_back(
-            "an I/O thread could not be pinned to cache.io_cpus " + listed +
+            "CACHE's thread could not be pinned to reader.cpus " + listed +
             (set_error != 0 ? ": none of them is allowed; it runs unpinned" : ": some of them are not allowed"));
     }
 }
@@ -227,91 +215,169 @@ void Pipeline::report_loads(std::unique_lock<std::mutex>& lock) {
     loads_cv_.notify_all();
 }
 
-int Pipeline::acquire(Lane& lane) {
-    std::unique_lock lock(lane.mu);
-    lane.cv.wait(lock, [&] { return stop_ || !lane.free.empty(); });
-    if (lane.free.empty()) {
-        return -1;
-    }
-    const int buffer = lane.free.front();
-    lane.free.pop_front();
-    return buffer;
-}
-
-void Pipeline::release(Lane& lane, int buffer) {
-    {
-        std::lock_guard lock(lane.mu);
-        lane.free.push_back(buffer);
-    }
-    lane.cv.notify_all();
-}
-
-void Pipeline::hand(Lane& lane, Item item) {
-    {
-        std::lock_guard lock(lane.mu);
-        lane.items.push_back(std::move(item));
-    }
-    lane.cv.notify_all();
-}
-
-void Pipeline::read_loop(Lane& lane) {
+void Pipeline::run() {
     pin();
+    std::shared_ptr<Job> current;  // the job at the submission cursor
     for (;;) {
-        std::shared_ptr<Job> job;
-        {
+        if (stop_.load()) {
+            // A pread in progress ends on its own; every buffer is waited for before it goes.
+            for (const Part& p : parts_) {
+                reader_.cancel(p.ticket);
+            }
+            for (const Part& p : parts_) {
+                try {
+                    reader_.wait(p.ticket);
+                } catch (const std::exception&) {
+                    // Stopping: its job reports nothing, so a failed read needs no cause.
+                    continue;
+                }
+            }
+            return;
+        }
+        top_up(current);
+        if (parts_.empty()) {
             std::unique_lock lock(mu_);
             cv_.wait(lock, [&] { return stop_ || !queue_.empty(); });
-            if (stop_) {
+            continue;
+        }
+        Part part = std::move(parts_.front());
+        parts_.pop_front();
+        arrive(part);
+        free_.push_back(part.buffer);
+        end_if_settled(*part.job);
+    }
+}
+
+void Pipeline::top_up(std::shared_ptr<Job>& current) {
+    while (!free_.empty()) {
+        if (current && (current->stopped || current->matrix == 3)) {
+            current.reset();
+        }
+        if (!current) {
+            std::lock_guard lock(mu_);
+            if (stop_ || queue_.empty()) {
                 return;
             }
-            job = std::move(queue_.front());
+            current = std::move(queue_.front());
             queue_.pop_front();
-            in_flight_.emplace(job->id, job);
+            in_flight_.emplace(current->id, current);
         }
-        job->first_read = Clock::now();
-        auto status = placement::Result::Status::done;
-        std::string cause;
-        for (int m = 0; m < 3 && status == placement::Result::Status::done; ++m) {
-            const MatrixSource& matrix = job->pack->matrices[m];
-            const std::size_t chunk = chunk_bytes(matrix);
-            for (std::uint64_t offset = 0; offset < matrix.bytes.size; offset += chunk) {
-                // A chunk boundary: a cancelled Promotion stops here.
-                if (job->cancel.load()) {
-                    status = placement::Result::Status::cancelled;
-                    break;
-                }
-                const int buffer = acquire(lane);
-                if (buffer < 0) {
-                    status = placement::Result::Status::cancelled;
-                    break;
-                }
-                const std::size_t size = std::min<std::uint64_t>(chunk, matrix.bytes.size - offset);
-                const auto start = Clock::now();
-                std::span<const std::byte> bytes;
-                try {
-                    bytes = reader_.read(matrix.bytes.offset + offset, size, lane.buffers[buffer]);
-                } catch (const std::exception& e) {
-                    cause = std::string("read error in ") + matrix.name + ": " + e.what();
-                }
-                job->read_ms += ms_between(start, Clock::now());
-                if (cause.empty() && bytes.size() != size) {
-                    cause = "short read in " + matrix.name + ": " + std::to_string(bytes.size()) + " of " +
-                            std::to_string(size) + " bytes at offset " + std::to_string(offset);
-                }
-                if (cause.empty() && verify_ &&
-                    (bytes.size() != matrix.bytes.size || checksum(bytes) != matrix.checksum)) {
-                    cause = "checksum mismatch in " + matrix.name;
-                }
-                if (!cause.empty()) {
-                    release(lane, buffer);
-                    status = placement::Result::Status::failed;
-                    break;
-                }
-                hand(lane, Item{job, buffer, m, offset, bytes});
-            }
+        // A part boundary: a cancelled Promotion stops here.
+        if (current->cancel.load()) {
+            stop(*current, placement::Result::Status::cancelled, {});
+            end_if_settled(*current);
+            continue;
         }
-        hand(lane, Item{job, -1, 0, 0, {}, status, std::move(cause)});
+        submit_part(current);
     }
+}
+
+void Pipeline::submit_part(const std::shared_ptr<Job>& job) {
+    const MatrixSource& matrix = job->pack->matrices[job->matrix];
+    const std::uint64_t size = std::min(unit_, matrix.bytes.size - job->offset);
+    const std::uint64_t read_size = round_up(size, io::AlignedBuffer::alignment);
+    const int buffer = free_.back();
+    if (job->first_submit == Clock::time_point{}) {
+        job->first_submit = Clock::now();
+    }
+    Ticket ticket = 0;
+    try {
+        ticket = reader_.submit(matrix.bytes.offset + job->offset, buffers_[buffer].span().first(read_size));
+    } catch (const std::exception& e) {
+        stop(*job, placement::Result::Status::failed, std::string("read error in ") + matrix.name + ": " + e.what());
+        end_if_settled(*job);
+        return;
+    }
+    free_.pop_back();
+    parts_.push_back(Part{job, buffer, job->matrix, job->offset, size, read_size, ticket});
+    ++job->outstanding;
+    job->offset += size;
+    if (job->offset == matrix.bytes.size) {
+        ++job->matrix;
+        job->offset = 0;
+    }
+}
+
+// The front part: waits for its read, checks it, then writes it. A part boundary, before the wait (so a cancel
+// drops the job's unstarted parts at once) and after it.
+void Pipeline::arrive(Part& part) {
+    Job& job = *part.job;
+    const MatrixSource& matrix = job.pack->matrices[part.matrix];
+    if (!job.stopped && job.cancel.load()) {
+        stop(job, placement::Result::Status::cancelled, {});
+        // run() popped this part from parts_ before arrive(), so stop() did not cancel it.
+        reader_.cancel(part.ticket);
+    }
+    PartRead read{0, 0};
+    std::string error;
+    try {
+        read = reader_.wait(part.ticket);
+    } catch (const std::exception& e) {
+        error = std::string("read error in ") + matrix.name + ": " + e.what();
+    }
+    --job.outstanding;
+    job.read_ms += read.read_ms;
+    if (job.stopped) {
+        return;
+    }
+    if (job.cancel.load()) {
+        stop(job, placement::Result::Status::cancelled, {});
+        return;
+    }
+    if (error.empty() && read.bytes < part.read_size) {
+        error = "short read in " + matrix.name + ": " + std::to_string(read.bytes) + " of " +
+                std::to_string(part.read_size) + " bytes at offset " + std::to_string(part.offset);
+    }
+    const std::span<const std::byte> bytes = buffers_[part.buffer].span().first(part.size);
+    if (error.empty() && verify_) {
+        if (part.offset == 0) {
+            job.hash.emplace();
+        }
+        job.hash->update(bytes);
+        if (part.offset + part.size == matrix.bytes.size && job.hash->digest() != matrix.checksum) {
+            error = "checksum mismatch in " + matrix.name;
+        }
+    }
+    if (!error.empty()) {
+        stop(job, placement::Result::Status::failed, std::move(error));
+        return;
+    }
+    write_part(part);
+}
+
+// No more parts of the job are submitted or written; those submitted are cancelled, and still waited for.
+void Pipeline::stop(Job& job, placement::Result::Status status, std::string cause) {
+    job.stopped = true;
+    job.status = status;
+    job.cause = std::move(cause);
+    for (const Part& p : parts_) {
+        if (p.job.get() == &job) {
+            reader_.cancel(p.ticket);
+        }
+    }
+}
+
+// A job with no part outstanding and nothing more to submit finishes: ready after its last write.
+void Pipeline::end_if_settled(Job& job) {
+    if (job.outstanding != 0 || (!job.stopped && job.matrix < 3)) {
+        return;
+    }
+    auto status = job.status;
+    std::string cause = std::move(job.cause);
+    if (status == placement::Result::Status::done && job.cancel.load()) {
+        status = placement::Result::Status::cancelled;
+    }
+    if (status == placement::Result::Status::done) {
+        try {
+            if (!gated([&] { writer_.ready(job.id); })) {
+                status = placement::Result::Status::cancelled;
+            }
+        } catch (const std::exception& e) {
+            status = placement::Result::Status::failed;
+            cause = std::string("E_ready: ") + e.what();
+        }
+    }
+    finish(job, status, std::move(cause));
 }
 
 template <typename F>
@@ -329,92 +395,53 @@ bool Pipeline::gated(F&& f) {
     return true;
 }
 
-void Pipeline::write_chunk(const Item& item) {
-    Job& job = *item.job;
-    if (job.failed || job.cancel.load()) {
-        return;
-    }
+void Pipeline::write_part(const Part& part) {
+    Job& job = *part.job;
+    const auto bytes = buffers_[part.buffer].span().first(part.size);
     try {
         if (!job.fenced) {
             if (!gated([&] { writer_.wait_free(job.layer, job.slot); })) {
-                job.cancel.store(true);
+                stop(job, placement::Result::Status::cancelled, {});
                 return;
             }
             job.fenced = true;
         }
         const std::size_t page = CodedPack::page_bytes;
         const std::size_t call = std::max(page, write_bytes_ / page * page);
-        for (std::size_t pos = 0; pos < item.bytes.size(); pos += call) {
-            const auto bytes = item.bytes.subspan(pos, std::min(call, item.bytes.size() - pos));
+        for (std::size_t pos = 0; pos < bytes.size(); pos += call) {
+            const auto chunk = bytes.subspan(pos, std::min(call, bytes.size() - pos));
             const bool ran = gated([&] {
                 if (!job.uploading) {
                     job.uploading = true;
                     job.upload_start = Clock::now();
                 }
-                writer_.write(job.layer, item.matrix, job.slot, item.offset + pos, bytes);
+                writer_.write(job.layer, part.matrix, job.slot, part.offset + pos, chunk);
                 job.upload_end = Clock::now();
             });
             if (!ran) {
-                job.cancel.store(true);
+                stop(job, placement::Result::Status::cancelled, {});
                 return;
             }
-            job.written += bytes.size();
+            job.written += chunk.size();
         }
     } catch (const std::exception& e) {
-        job.failed = true;
-        job.cause = std::string("write error in ") + job.pack->matrices[item.matrix].name + ": " + e.what();
-    }
-}
-
-void Pipeline::write_loop(Lane& lane) {
-    pin();
-    for (;;) {
-        Item item;
-        {
-            std::unique_lock lock(lane.mu);
-            lane.cv.wait(lock, [&] { return stop_ || !lane.items.empty(); });
-            if (stop_) {
-                return;
-            }
-            item = std::move(lane.items.front());
-            lane.items.pop_front();
-        }
-        if (item.buffer >= 0) {
-            write_chunk(item);
-            release(lane, item.buffer);
-            continue;
-        }
-        Job& job = *item.job;
-        auto status = item.status;
-        std::string cause = std::move(item.cause);
-        if (status == placement::Result::Status::done && job.failed) {
-            status = placement::Result::Status::failed;
-            cause = job.cause;
-        }
-        if (status == placement::Result::Status::done && job.cancel.load()) {
-            status = placement::Result::Status::cancelled;
-        }
-        if (status == placement::Result::Status::done) {
-            try {
-                if (!gated([&] { writer_.ready(job.id); })) {
-                    status = placement::Result::Status::cancelled;
-                }
-            } catch (const std::exception& e) {
-                status = placement::Result::Status::failed;
-                cause = std::string("E_ready: ") + e.what();
-            }
-        }
-        finish(job, status, std::move(cause));
+        stop(
+            job,
+            placement::Result::Status::failed,
+            std::string("write error in ") + job.pack->matrices[part.matrix].name + ": " + e.what());
     }
 }
 
 void Pipeline::finish(Job& job, placement::Result::Status status, std::string cause) {
     const auto now = Clock::now();
+    if (job.first_submit == Clock::time_point{}) {
+        job.first_submit = now;  // stopped before its first part
+    }
     Finished finished{
         job.id,
         status,
         job.written,
-        static_cast<float>(ms_between(job.applied, job.first_read)),
+        static_cast<float>(ms_between(job.applied, job.first_submit)),
         static_cast<float>(job.read_ms),
         job.uploading ? static_cast<float>(ms_between(job.upload_start, job.upload_end)) : 0.0f,
         static_cast<float>(ms_between(job.applied, now)),

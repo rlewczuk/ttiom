@@ -28,6 +28,7 @@
 
 #include "dense/cpu_mask.hpp"
 #include "memory_ledger.hpp"
+#include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
@@ -59,16 +60,13 @@ DeviceParams device_params(const Config& c) {
     p.cap_mib = c.memory_cap_mib();
     p.cache.budget_mib = c.cache_budget_mib();
     p.cache.reserve_mib = static_cast<std::uint64_t>(c.get_int("cache.reserve_mib"));
-    p.cache.staging_bytes = static_cast<std::size_t>(c.get_int("cache.staging_mib")) << 20;
-    p.cache.direct_io = c.get_bool("cache.direct_io");
-    p.cache.staging_buffers = static_cast<std::uint32_t>(c.get_int("cache.staging_buffers"));
-    p.cache.io_threads = static_cast<std::uint32_t>(c.get_int("cache.io_threads"));
     p.cache.verify_checksums = c.get_bool("cache.verify_checksums");
     p.cache.write_bytes = static_cast<std::size_t>(c.get_int("cache.write_kib")) << 10;
-    p.cache.io_cpus = c.get_cpus("cache.io_cpus");
     p.reader.cpus = c.get_cpus("reader.cpus");
     p.reader.depth = reader::parse_depth(c.get_string("reader.depth"));
     p.reader.part_bytes = static_cast<std::uint64_t>(c.get_int("reader.part_kib")) << 10;
+    p.cache.part_bytes = p.reader.part_bytes;
+    p.cache.cpus = p.reader.cpus;
     const auto& engram_depth = c.value("reader.engram_drive_depth");
     p.reader.engram_drive_depth = engram_depth.is_string() ? 0 : engram_depth.get<int>();
     p.placement = c.placement();
@@ -91,14 +89,6 @@ DeviceParams device_params(const Config& c) {
     return p;
 }
 
-namespace {
-
-// A Promotion part is reader.part_kib cut at whole 69,632 B staging units (§ 10.9): 60 units, 4,177,920 B, at the
-// default.
-constexpr std::uint64_t kStagingUnit = 69'632;
-
-}  // namespace
-
 LedgerInputs ledger_inputs(const DeviceParams& p, std::uint64_t cap, CapSource source, const ModelDir& dir) {
     return LedgerInputs{
         .cap = cap,
@@ -106,8 +96,7 @@ LedgerInputs ledger_inputs(const DeviceParams& p, std::uint64_t cap, CapSource s
         .sessions = p.dense.sessions,
         .context_length = p.dense.context_length,
         .chunk_tokens = p.dense.chunk_tokens,
-        .promotion_staging_bytes =
-            std::uint64_t{p.cache.staging_buffers} * (p.reader.part_bytes / kStagingUnit * kStagingUnit),
+        .promotion_staging_bytes = ExpertCache::staging_bytes(p.cache),
         .router_copies = false,  // placement.lookahead.enabled is LOOKAHEAD's
         .layers = static_cast<std::uint16_t>(dir.coded_pack().layers()),
         .experts = static_cast<std::uint16_t>(dir.coded_pack().experts())};
@@ -382,9 +371,10 @@ private:
         at_step("thread pool", [&] { pool_ = make_cold_pool(p_.pool); });
         at_step("trace", [&] { trace_ = placement::open_trace(p_.placement); });
         p_.cache.warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
-        // MoeStep keeps references to p_.placement and p_.cache, which outlive it.
+        // MoeStep keeps references to p_.placement, p_.cache and reader_, which outlive it.
         at_step("moe", [&] {
-            moe_ = std::make_unique<MoeStep>(*dir_, *pool_, p_.placement, *profile_, trace_.get(), p_.cache, p_.moe);
+            moe_ = std::make_unique<MoeStep>(
+                *dir_, *pool_, p_.placement, *profile_, trace_.get(), p_.cache, *reader_, p_.moe);
         });
         at_step("engram", [&] { engram_ = std::make_unique<engram::EngramStage>(dir_->engram(), p_.engram); });
         at_step("device", [&] {
@@ -650,14 +640,14 @@ private:
     std::unique_ptr<host::ThreadPool> pool_;
     std::unique_ptr<placement::UsageProfile> profile_;
     std::unique_ptr<placement::TraceRecorder> trace_;
+    std::unique_ptr<reader::Reader> reader_;  // the Expert Cache's Promotions read through it; closed after moe_
     std::unique_ptr<MoeStep> moe_;
     std::unique_ptr<engram::EngramStage> engram_;
-    std::unique_ptr<reader::Reader> reader_;  // nothing reads through it yet (PROMOTION-READS, HOST-CUTOVER)
     std::shared_ptr<ttnn::MeshDevice> device_;
     std::unique_ptr<dense::LayerStack> stack_;
     std::uint64_t dram_after_open_ = 0;
     bool loads_started_ = false;
-    std::atomic<bool> loads_reported_{false};  // set on an I/O thread
+    std::atomic<bool> loads_reported_{false};  // set on CACHE's thread
     ModelInfo info_{};
     // sessions > 1 (picked once at open): the per-row fields of a step, allocated at open (no allocation in a step).
     bool rows_ = false;

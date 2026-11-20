@@ -81,7 +81,7 @@ bool meets(const std::vector<int>& a, const std::vector<int>& b) {
 void check_masks(pid_t pid, const json& config) {
     const int step_cpu = config.at("threads.step_cpu").get<int>();
     const std::vector<int> host = cpus_of(config, "host.cpus");
-    const std::vector<int> io = cpus_of(config, "cache.io_cpus");
+    const std::vector<int> service = cpus_of(config, "reader.cpus");  // CACHE's thread and the reader's pools
     const std::vector<int> aux = cpus_of(config, "threads.aux_cpus");
     const std::vector<ThreadMask> masks = thread_masks(pid);
     std::vector<int> pool;
@@ -98,7 +98,7 @@ void check_masks(pid_t pid, const json& config) {
             pool.push_back(m.cpus.front());
             continue;
         }
-        CHECK((within(m.cpus, io) || within(m.cpus, aux)));
+        CHECK((within(m.cpus, service) || within(m.cpus, aux)));
     }
     std::sort(pool.begin(), pool.end());
     CHECK(pool == host);  // distinct, together host.cpus (its size too; startup pins the literal)

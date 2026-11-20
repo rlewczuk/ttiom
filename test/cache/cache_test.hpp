@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// What the test_cache sources share: the synthetic Coded Pack that cache_fixtures wrote,
-// its matrices' pages read straight from the file by record.json's coded offsets, a recording
-// SlotWriter, a fault-injecting ExpertReader over the Coded Pack, an in-memory one, and the
+// What the test_cache sources share: the synthetic Coded Packs that cache_fixtures and
+// cache_fixtures_wide wrote, their matrices' pages read straight from the file by record.json's
+// coded offsets, a recording SlotWriter, the real ExpertReader over a Reader with a part hook
+// that logs, holds and injects faults, a fake ExpertReader that serves from memory, and the
 // cache configuration of the host tests.
 
 #pragma once
@@ -18,8 +19,10 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -34,6 +37,7 @@
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/placement/policy.hpp"
+#include "ttiom/reader/reader.hpp"
 
 namespace ttiom::test::cache {
 
@@ -49,14 +53,21 @@ inline std::filesystem::path fixture(const std::filesystem::path& relative) {
     return std::filesystem::path(TTIOM_CACHE_FIXTURES) / relative;
 }
 
+// The wide fixture: 3 layers × 4 experts, every matrix 256 pages (278,528 B = 4 × 69,632 B).
+inline std::filesystem::path wide_fixture(const std::filesystem::path& relative) {
+    return std::filesystem::path(TTIOM_CACHE_FIXTURES_WIDE) / relative;
+}
+
+inline nlohmann::json read_record(const std::filesystem::path& path, const char* test) {
+    std::ifstream f(path);
+    if (!f) {
+        throw std::runtime_error(path.string() + ": cannot open; run the " + test + " test");
+    }
+    return nlohmann::json::parse(f);
+}
+
 inline const nlohmann::json& record() {
-    static const nlohmann::json parsed = [] {
-        std::ifstream f(fixture("record.json"));
-        if (!f) {
-            throw std::runtime_error(fixture("record.json").string() + ": cannot open; run the cache_fixtures test");
-        }
-        return nlohmann::json::parse(f);
-    }();
+    static const nlohmann::json parsed = read_record(fixture("record.json"), "cache_fixtures");
     return parsed;
 }
 
@@ -72,12 +83,25 @@ inline const CodedPack& coded_pack() {
     return opened;
 }
 
+inline constexpr int kWideLayers = 3, kWideExperts = 4;
+
+inline const CodedPack& wide_coded_pack() {
+    static const DevicePack base = DevicePack::open(wide_fixture("model/device-pack.gguf"));
+    static const CodedPack opened = CodedPack::open(wide_fixture(kCodedPackFile), base);
+    return opened;
+}
+
+inline const nlohmann::json& wide_record() {
+    static const nlohmann::json parsed = read_record(wide_fixture("record.json"), "cache_fixtures_wide");
+    return parsed;
+}
+
 // The record's entry of a matrix (0 gate w1, 1 up w3, 2 down w2) in record["coded"].
-inline const nlohmann::json& coded_record(int layer, int expert, int matrix) {
+inline const nlohmann::json& coded_record(int layer, int expert, int matrix, const nlohmann::json& in = record()) {
     static const char* const names[3] = {"w1", "w3", "w2"};
     const std::string name =
         "layers." + std::to_string(layer) + ".ffn.experts." + std::to_string(expert) + "." + names[matrix] + ".weight";
-    for (const auto& t : record()["coded"]["tensors"]) {
+    for (const auto& t : in["coded"]["tensors"]) {
         if (t["name"] == name) {
             return t;
         }
@@ -86,10 +110,10 @@ inline const nlohmann::json& coded_record(int layer, int expert, int matrix) {
 }
 
 // The Coded Pack's pages of the matrix, read from the file by the record's offset and size.
-inline std::vector<std::byte> coded_bytes(int layer, int expert, int matrix) {
-    const auto& t = coded_record(layer, expert, matrix);
+inline std::vector<std::byte> coded_bytes(int layer, int expert, int matrix, bool wide = false) {
+    const auto& t = coded_record(layer, expert, matrix, wide ? wide_record() : record());
     std::vector<std::byte> bytes(t["size"].get<std::size_t>());
-    std::ifstream f(fixture(kCodedPackFile), std::ios::binary);
+    std::ifstream f(wide ? wide_fixture(kCodedPackFile) : fixture(kCodedPackFile), std::ios::binary);
     f.seekg(t["offset"].get<std::streamoff>());
     f.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     return bytes;
@@ -127,17 +151,19 @@ inline Promotion promotion(std::uint32_t id, int layer, int expert, int replaces
 
 inline Decisions promote(std::vector<Promotion> p) { return Decisions{std::move(p), {}, {}, {}}; }
 
-// The host tests' configuration: 69,632-byte staging, 16 KiB write calls, no CPU pinning.
-// 69,632 B = lcm(1,088-byte page, 4,096-byte alignment) is the smallest chunk (Pipeline::
-// chunk_bytes) and a whole fixture matrix: one chunk per matrix, 3 per expert, and a write
+// The host tests' configuration: 69,632-byte parts, 16 KiB write calls, no CPU pinning.
+// 69,632 B = lcm(1,088-byte page, 4,096-byte alignment) is the smallest part (Pipeline::
+// part_unit) and a whole fixture matrix: one part per matrix, 3 per expert, and a write
 // call carries at most 15 pages (16,320 B).
 inline ExpertCacheConfig host_config() {
     ExpertCacheConfig config;
-    config.staging_bytes = 69'632;
+    config.part_bytes = 69'632;
     config.write_bytes = 16 << 10;
-    config.io_cpus = {};
+    config.cpus = {};
     return config;
 }
+
+inline constexpr std::uint64_t kUnit = 69'632;
 
 struct Call {
     enum Kind : std::uint8_t { wait_free, write, ready, freed, made_hot, dropped, finish } kind;
@@ -234,26 +260,172 @@ private:
     std::map<std::tuple<int, int, int>, std::vector<std::byte>> slots_;
 };
 
-// Reads the Coded Pack's file like the cache's own reader, with injected faults for one expert's
-// range, a delay per chunk, and a hold that keeps every read waiting until released.
-class FaultyReader final : public ttiom::cache::ExpertReader {
+enum class Fault : std::uint8_t { none, error, short_read, flip };
+
+// A Reader's part_io hook: logs every part's (offset, size), holds the parts at given offsets
+// until released, and injects an error (throws) or a flipped byte (after the read) into the parts
+// inside a range. Its reads go to the file like the Reader's own.
+class PartHook {
 public:
-    enum class Fault : std::uint8_t { none, error, short_read, flip };
+    struct Seen {
+        std::uint64_t offset, size;
+    };
 
-    FaultyReader() : reader_(fixture(kCodedPackFile), false) {}
-
-    // Faults for the Coded Pack expert's range.
-    void fault(Fault f, int layer, int expert) { fault(f, coded_pack().expert(layer, expert).bytes); }
     void fault(Fault f, const FileRange& range) {
         std::lock_guard lock(mu_);
         fault_ = f;
         target_ = range;
     }
-    void clear_fault() {
+    void fault(Fault f, int layer, int expert) { fault(f, coded_pack().expert(layer, expert).bytes); }
+    void clear_fault() { fault(Fault::none, FileRange{0, 0, 0}); }
+    // The part at offset waits until release(offset).
+    void hold(std::uint64_t offset) {
         std::lock_guard lock(mu_);
-        fault_ = Fault::none;
+        held_.insert(offset);
     }
-    std::chrono::milliseconds delay{0};
+    void release(std::uint64_t offset) {
+        {
+            std::lock_guard lock(mu_);
+            held_.erase(offset);
+        }
+        cv_.notify_all();
+    }
+    void release_all() {
+        {
+            std::lock_guard lock(mu_);
+            held_.clear();
+        }
+        cv_.notify_all();
+    }
+    bool wait_parts(std::size_t n, std::chrono::milliseconds limit = std::chrono::milliseconds(15'000)) {
+        std::unique_lock lock(mu_);
+        return cv_.wait_for(lock, limit, [&] { return seen_.size() >= n; });
+    }
+    std::vector<Seen> parts() const {
+        std::lock_guard lock(mu_);
+        return seen_;
+    }
+
+    std::function<void(const reader::PartRead&)> fn() {
+        return [this](const reader::PartRead& p) {
+            Fault fault = Fault::none;
+            {
+                std::unique_lock lock(mu_);
+                seen_.push_back({p.offset, p.dst.size()});
+                cv_.notify_all();
+                cv_.wait(lock, [&] { return held_.count(p.offset) == 0; });
+                if (p.offset >= target_.offset && p.offset < target_.offset + target_.size) {
+                    fault = fault_;
+                }
+            }
+            if (fault == Fault::error) {
+                throw std::runtime_error("injected read error");
+            }
+            p.file.read(p.offset, p.dst);
+            if (fault == Fault::flip) {
+                p.dst[0] ^= std::byte{0x01};
+            }
+        };
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    Fault fault_ = Fault::none;
+    FileRange target_{0, 0, 0};
+    std::set<std::uint64_t> held_;
+    std::vector<Seen> seen_;
+};
+
+// Forwards to another ExpertReader and counts the cancel calls, which have returned once counted.
+class CancelCount final : public ttiom::cache::ExpertReader {
+public:
+    explicit CancelCount(std::unique_ptr<ttiom::cache::ExpertReader> inner) : inner_(std::move(inner)) {}
+    ttiom::cache::Ticket submit(std::uint64_t offset, std::span<std::byte> dst) override {
+        return inner_->submit(offset, dst);
+    }
+    ttiom::cache::PartRead wait(ttiom::cache::Ticket t) override { return inner_->wait(t); }
+    void cancel(ttiom::cache::Ticket t) override {
+        inner_->cancel(t);
+        {
+            std::lock_guard lock(mu_);
+            ++cancels_;
+        }
+        cv_.notify_all();
+    }
+    bool wait_cancels(std::size_t n, std::chrono::milliseconds limit = std::chrono::milliseconds(15'000)) {
+        std::unique_lock lock(mu_);
+        return cv_.wait_for(lock, limit, [&] { return cancels_ >= n; });
+    }
+
+private:
+    std::unique_ptr<ttiom::cache::ExpertReader> inner_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::size_t cancels_ = 0;
+};
+
+// CACHE's default ExpertReader over a Reader of one Coded Pack file, through a PartHook, its cancels counted;
+// depth > 0 sets the file's drive to that many reads at once. Releases the hook before the Reader goes.
+struct RealReader {
+    PartHook hook;
+    std::optional<reader::Reader> reader;
+    std::unique_ptr<CancelCount> expert;
+
+    explicit RealReader(int depth = 0, const std::filesystem::path& file = fixture(kCodedPackFile)) {
+        reader::ReaderFiles files;
+        files.coded = {file};
+        files.part_io = hook.fn();
+        reader::ReaderConfig config;
+        if (depth > 0) {
+            const reader::Reader probe(files, {});
+            config.depth = {{probe.disk(0), depth}};
+        }
+        reader.emplace(files, config);
+        expert = std::make_unique<CancelCount>(ttiom::cache::make_reader_expert_reader(*reader));
+    }
+    RealReader(const RealReader&) = delete;
+    RealReader& operator=(const RealReader&) = delete;
+    ~RealReader() {
+        hook.release_all();
+        expert.reset();
+        reader.reset();
+    }
+    operator ttiom::cache::ExpertReader&() { return *expert; }
+    std::uint64_t promotion_bytes() const { return reader.value().stats().bytes[1]; }
+    std::uint64_t other_bytes() const {
+        const auto b = reader.value().stats().bytes;
+        return b[0] + b[2] + b[3];
+    }
+};
+
+// An ExpertReader that serves parts from a copy of the whole file, read once (buffered) at construction, so a
+// part costs a memcpy whatever the disk is doing. The copy happens in wait(): a held reader keeps every wait()
+// blocked until released (a cancelled part returns 0 bytes at once); delay is slept per part. It logs every
+// submit, wait return and cancel, and injects faults into the parts inside a range.
+class FakeReader final : public ttiom::cache::ExpertReader {
+public:
+    struct Event {
+        enum Kind : std::uint8_t { submit, wait, cancel } kind;
+        ttiom::cache::Ticket ticket;
+        std::uint64_t offset, size;
+        Clock::time_point at;
+    };
+
+    explicit FakeReader(const std::filesystem::path& path = fixture(kCodedPackFile)) {
+        const io::DirectReader file(path, false);
+        bytes_.resize(file.size());
+        file.read(0, bytes_);
+    }
+
+    std::chrono::microseconds delay{0};
+    void fault(Fault f, const FileRange& range) {
+        std::lock_guard lock(mu_);
+        fault_ = f;
+        target_ = range;
+    }
+    void fault(Fault f, int layer, int expert) { fault(f, coded_pack().expert(layer, expert).bytes); }
+    void clear_fault() { fault(Fault::none, FileRange{0, 0, 0}); }
     void hold() {
         std::lock_guard lock(mu_);
         held_ = true;
@@ -265,75 +437,105 @@ public:
         }
         cv_.notify_all();
     }
-    // Waits until n reads have started.
-    bool wait_reads(std::size_t n, std::chrono::milliseconds limit = std::chrono::milliseconds(15'000)) {
+    bool wait_submits(std::size_t n, std::chrono::milliseconds limit = std::chrono::milliseconds(15'000)) {
         std::unique_lock lock(mu_);
-        return cv_.wait_for(lock, limit, [&] { return reads_.size() >= n; });
+        return cv_.wait_for(lock, limit, [&] { return submits_ >= n; });
     }
-    std::vector<std::pair<Clock::time_point, Clock::time_point>> reads() const {
+    std::vector<Event> events() const {
         std::lock_guard lock(mu_);
-        return reads_;
+        return events_;
+    }
+    std::vector<Event> events(Event::Kind kind) const {
+        std::vector<Event> out;
+        for (const Event& e : events()) {
+            if (e.kind == kind) {
+                out.push_back(e);
+            }
+        }
+        return out;
     }
 
-    std::span<const std::byte> read(std::uint64_t offset, std::size_t size, io::AlignedBuffer& buf) override {
-        const auto start = Clock::now();
+    ttiom::cache::Ticket submit(std::uint64_t offset, std::span<std::byte> dst) override {
+        if (offset % 4096 != 0 || dst.size() % 4096 != 0 || reinterpret_cast<std::uintptr_t>(dst.data()) % 4096 != 0 ||
+            offset + dst.size() > bytes_.size()) {
+            throw std::invalid_argument("FakeReader: a bad part");
+        }
+        std::lock_guard lock(mu_);
+        const ttiom::cache::Ticket t = next_++;
+        parts_.emplace(t, Part{offset, dst, false});
+        ++submits_;
+        events_.push_back({Event::submit, t, offset, dst.size(), Clock::now()});
+        cv_.notify_all();
+        return t;
+    }
+
+    ttiom::cache::PartRead wait(ttiom::cache::Ticket t) override {
+        Part part{};
         Fault fault = Fault::none;
         {
             std::unique_lock lock(mu_);
-            reads_.push_back({start, start});
-            cv_.notify_all();
-            cv_.wait(lock, [&] { return !held_; });
-            if (offset >= target_.offset && offset < target_.offset + target_.size) {
+            cv_.wait(lock, [&] { return !held_ || parts_.at(t).cancelled; });
+            part = parts_.at(t);
+            parts_.erase(t);
+            if (part.cancelled) {
+                events_.push_back({Event::wait, t, part.offset, 0, Clock::now()});
+                return {0, 0};
+            }
+            if (part.offset >= target_.offset && part.offset < target_.offset + target_.size) {
                 fault = fault_;
             }
         }
+        const auto start = Clock::now();
         if (delay.count() > 0) {
             std::this_thread::sleep_for(delay);
         }
         if (fault == Fault::error) {
             throw std::runtime_error("injected read error");
         }
-        auto bytes = reader_.read_into(offset, size, buf);
+        std::copy_n(bytes_.begin() + static_cast<std::ptrdiff_t>(part.offset), part.dst.size(), part.dst.begin());
+        std::uint64_t n = part.dst.size();
         if (fault == Fault::short_read) {
-            bytes = bytes.first(size / 2);
+            n /= 2;
         }
         if (fault == Fault::flip) {
-            buf.data()[bytes.data() - buf.data()] ^= std::byte{0x01};
+            part.dst[0] ^= std::byte{0x01};
         }
-        return bytes;
+        const auto end = Clock::now();
+        std::lock_guard lock(mu_);
+        events_.push_back({Event::wait, t, part.offset, n, end});
+        return {n, std::chrono::duration<double, std::milli>(end - start).count()};
+    }
+
+    // Drops the part: wait() then returns 0 bytes, also while held.
+    void cancel(ttiom::cache::Ticket t) override {
+        {
+            std::lock_guard lock(mu_);
+            auto it = parts_.find(t);
+            if (it != parts_.end()) {
+                it->second.cancelled = true;
+                events_.push_back({Event::cancel, t, it->second.offset, it->second.dst.size(), Clock::now()});
+            }
+        }
+        cv_.notify_all();
     }
 
 private:
-    io::DirectReader reader_;
+    struct Part {
+        std::uint64_t offset;
+        std::span<std::byte> dst;
+        bool cancelled;
+    };
+
+    std::vector<std::byte> bytes_;
     mutable std::mutex mu_;
     std::condition_variable cv_;
     Fault fault_ = Fault::none;
     FileRange target_{0, 0, 0};
     bool held_ = false;
-    std::vector<std::pair<Clock::time_point, Clock::time_point>> reads_;
-};
-
-// Serves reads from a copy of the whole file, read once (buffered) at construction, so that a
-// read costs a memcpy whatever the disk is doing.
-class MemoryReader final : public ttiom::cache::ExpertReader {
-public:
-    explicit MemoryReader(const std::filesystem::path& path) {
-        const io::DirectReader file(path, false);
-        bytes_.resize(file.size());
-        file.read(0, bytes_);
-    }
-
-    std::span<const std::byte> read(std::uint64_t offset, std::size_t size, io::AlignedBuffer& buf) override {
-        if (offset > bytes_.size()) {
-            throw std::out_of_range("MemoryReader: read past the end");
-        }
-        const std::size_t n = std::min<std::size_t>(size, bytes_.size() - offset);
-        std::copy_n(bytes_.begin() + static_cast<std::ptrdiff_t>(offset), n, buf.data());
-        return {buf.data(), n};
-    }
-
-private:
-    std::vector<std::byte> bytes_;
+    ttiom::cache::Ticket next_ = 1;
+    std::size_t submits_ = 0;
+    std::map<ttiom::cache::Ticket, Part> parts_;
+    std::vector<Event> events_;
 };
 
 // Commits until n Results came back or the limit passed; returns them all.

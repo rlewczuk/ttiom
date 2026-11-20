@@ -94,12 +94,11 @@ std::unique_ptr<moe::MoeStepKit> kit_or_skip(const moe::MoeStepOptions& o) {
     }
 }
 
-// initial_load's Promotion pipeline: valid but slower than the defaults (one 4 MiB staging buffer, 64 KiB writes),
-// same budget and code path, so the load spans enough decode steps (TIMING plan, Round 0).
+// initial_load's Promotion pipeline: valid but slower than the defaults (69,632-byte parts, 64 KiB writes), same
+// budget and code path, so the load spans enough decode steps (TIMING plan, Round 0; PROMOTION-READS).
 ttiom::ExpertCacheConfig load_cache() {
     ttiom::ExpertCacheConfig c;
-    c.staging_buffers = 1;
-    c.staging_bytes = std::size_t{4} << 20;
+    c.part_bytes = 69'632;
     c.write_bytes = std::size_t{64} << 10;
     return c;
 }
@@ -369,9 +368,8 @@ TEST_CASE("initial_load") {
         std::exit(77);
     }
     const int load_pool = pools.front();
-    std::cout << "moe_initial_load: start: " << machine_state() << "; pool " << load_pool << ", staging "
-              << load_cache().staging_buffers << " × " << (load_cache().staging_bytes >> 20) << " MiB, writes "
-              << (load_cache().write_bytes >> 10) << " KiB\n";
+    std::cout << "moe_initial_load: start: " << machine_state() << "; pool " << load_pool << ", parts of "
+              << load_cache().part_bytes << " B, writes " << (load_cache().write_bytes >> 10) << " KiB\n";
     std::atomic<bool> done{false};
     std::mutex mu;
     std::optional<ttiom::InitialLoadReport> report;

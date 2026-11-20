@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The Promotion pipeline: the queue, the I/O lanes (one reader and one writer thread each,
-// with a staging ring between them), the write gate, the cancel flags and the finished
-// list. One mutex guards the shared state; it is never held across a read or a writer call.
+// The Promotion pipeline: the queue, CACHE's thread (it submits Promotion parts to the
+// ExpertReader into a ring of 4 staging buffers and writes each part as it arrives), the write
+// gate, the cancel flags and the finished list. One mutex guards the shared state; it is never
+// held across a read or a writer call.
 
 #pragma once
 
@@ -15,6 +16,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
@@ -23,6 +25,8 @@
 
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/cache/slot_writer.hpp"
+#include "ttiom/loader/checksum.hpp"
+#include "ttiom/loader/io.hpp"
 #include "cache/expert_table.hpp"
 #include "ttiom/placement/policy.hpp"
 
@@ -38,12 +42,20 @@ struct Job {
     Clock::time_point applied;
     const ExpertSource* pack;
     std::atomic<bool> cancel{false};
-    // The lane's threads only.
-    Clock::time_point first_read{}, upload_start{}, upload_end{};
+    // CACHE's thread only.
+    Clock::time_point first_submit{}, upload_start{}, upload_end{};
     double read_ms = 0;
     std::uint64_t written = 0;
-    bool fenced = false, uploading = false, failed = false;
+    int matrix = 0;            // the next part to submit: its matrix and offset inside it
+    std::uint64_t offset = 0;  // past the last matrix (matrix 3): every part submitted
+    int outstanding = 0;       // parts submitted and not yet waited for
+    bool fenced = false, uploading = false;
+    bool stopped = false;  // cancelled or failed: no more parts submitted or written
+    placement::Result::Status status = placement::Result::Status::done;
     std::string cause;
+    // Of the current matrix's parts arrived so far; emplaced at a matrix's first part, with
+    // cache.verify_checksums only.
+    std::optional<ChecksumStream> hash;
 };
 
 struct Finished {
@@ -73,20 +85,26 @@ private:
 
 class Pipeline {
 public:
-    // Starts the lanes. Chunks and write calls are whole Coded Form pages.
+    static constexpr int staging_buffers = 4;
+    // The Promotion part: whole Coded Form pages and 4 KiB blocks, part_bytes floored to them.
+    static std::uint64_t part_unit(std::uint64_t part_bytes);
+
+    // Starts CACHE's thread.
     Pipeline(const ExpertCacheConfig&, SlotWriter&, ExpertReader&);
     Pipeline(const Pipeline&) = delete;
     Pipeline& operator=(const Pipeline&) = delete;
-    // Cancels everything and joins the lanes; then runs start_loads' done if it has not run, the
+    // Cancels everything and joins the thread; then runs start_loads' done if it has not run, the
     // loads still counted taken as failed.
     ~Pipeline();
+    // The bytes of the staging buffers this pipeline allocated: ExpertCache::staging_bytes(config).
+    std::uint64_t allocated_staging_bytes() const;
 
     void push(std::shared_ptr<Job>);
     enum class Cancel : std::uint8_t { queued, in_flight, unknown };
-    // queued: removed from the queue (the caller reports it); in_flight: it stops at its next chunk boundary.
+    // queued: removed from the queue (the caller reports it); in_flight: it stops at its next part boundary.
     Cancel cancel(std::uint32_t id);
     std::vector<Finished> take_finished();
-    // Why an I/O thread runs on other CPUs than cache.io_cpus, once per thread.
+    // Why CACHE's thread runs on other CPUs than reader.cpus, at most once.
     std::vector<std::string> take_pin_errors();
 
     // n loads follow (already_failed more were cancelled before); done runs when the last of
@@ -98,43 +116,42 @@ public:
     WriteGate& gate() { return gate_; }
 
 private:
-    struct Item {
+    struct Part {
         std::shared_ptr<Job> job;
-        int buffer = -1;  // -1: the job's end
-        int matrix = 0;
-        std::uint64_t offset = 0;
-        std::span<const std::byte> bytes;
-        placement::Result::Status status = placement::Result::Status::done;  // at the end
-        std::string cause{};
-    };
-    struct Lane {
-        std::vector<io::AlignedBuffer> buffers;
-        std::mutex mu;
-        std::condition_variable cv;
-        std::deque<int> free;
-        std::deque<Item> items;
-        std::thread reader, writer;
+        int buffer;
+        int matrix;
+        std::uint64_t offset;     // inside the matrix
+        std::uint64_t size;       // the matrix's bytes in it
+        std::uint64_t read_size;  // size rounded up to 4 KiB
+        Ticket ticket;
     };
 
-    void read_loop(Lane&);
-    void write_loop(Lane&);
-    int acquire(Lane&);
-    void release(Lane&, int buffer);
-    void hand(Lane&, Item);
-    void write_chunk(const Item&);
+    void run();
+    // Submits parts while a buffer is free and a job has parts left, taking jobs from the queue.
+    void top_up(std::shared_ptr<Job>& current);
+    void submit_part(const std::shared_ptr<Job>&);
+    void arrive(Part&);
+    void stop(Job&, placement::Result::Status, std::string cause);
+    void end_if_settled(Job&);
+    void write_part(const Part&);
     void finish(Job&, placement::Result::Status, std::string cause);
     void loads_progress(bool done, std::unique_lock<std::mutex>&);
     void report_loads(std::unique_lock<std::mutex>&);
     template <typename F>
     bool gated(F&& f);
-    std::size_t chunk_bytes(const MatrixSource&) const;
     void pin();
 
     SlotWriter& writer_;
     ExpertReader& reader_;
-    std::size_t staging_bytes_, write_bytes_;
+    std::uint64_t unit_;
+    std::size_t write_bytes_;
     bool verify_;
     std::vector<int> cpus_;
+
+    // CACHE's thread only.
+    std::vector<io::AlignedBuffer> buffers_;
+    std::vector<int> free_;
+    std::deque<Part> parts_;  // submitted, in submission order
 
     WriteGate gate_;
     std::mutex mu_;
@@ -151,7 +168,7 @@ private:
     InitialLoadReport loads_report_{0, 0, 0};
     Clock::time_point loads_start_{};
     std::function<void(const InitialLoadReport&)> loads_done_;
-    std::vector<std::unique_ptr<Lane>> lanes_;
+    std::thread thread_;  // last: it starts after every member above
 };
 
 }  // namespace ttiom::cache::detail

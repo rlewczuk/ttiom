@@ -98,7 +98,7 @@ struct RunHooks {
 
 // The warnings a model run may give: memory_lock_failed (RLIMIT_MEMLOCK under ~148 GB) and CACHE's two.
 inline bool allowed_warning(std::string_view code) {
-    return code == "memory_lock_failed" || code == "promotion_failed" || code == "io_cpus_ignored";
+    return code == "memory_lock_failed" || code == "promotion_failed" || code == "reader_cpus_ignored";
 }
 
 inline nlohmann::json parse_line(const std::string& text, const char* stream) {

@@ -81,13 +81,14 @@ private:
 
 class RealCache final : public CacheSeam {
 public:
-    // ExpertCache has no move, so it is built in place.
+    // ExpertCache has no move, so it is built in place, after the ExpertReader it reads through.
     RealCache(
         ttnn::MeshDevice& device,
         const CodedPack& pack,
         const placement::Placement& placement,
-        const ExpertCacheConfig& config) :
-        cache_(device, pack, placement, config) {}
+        const ExpertCacheConfig& config,
+        reader::Reader& reader) :
+        reader_(cache::make_reader_expert_reader(reader)), cache_(device, pack, placement, config, *reader_) {}
     int slot(int layer, int expert) const override { return cache_.slot(layer, expert); }
     const SlotTensors& slots(int layer) const override { return cache_.slots(layer); }
     std::vector<placement::Result> commit() override { return cache_.commit(); }
@@ -102,6 +103,7 @@ public:
     ExpertCache* real() override { return &cache_; }
 
 private:
+    std::unique_ptr<cache::ExpertReader> reader_;
     ExpertCache cache_;
 };
 
@@ -172,8 +174,9 @@ private:
 // device work.
 class RealBackend final : public Backend {
 public:
-    RealBackend(const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config) :
-        model_dir_(model_dir), pool_(pool), config_(config), pack_(model_dir.coded_pack()) {}
+    RealBackend(
+        const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config, reader::Reader& reader) :
+        model_dir_(model_dir), pool_(pool), config_(config), reader_(reader), pack_(model_dir.coded_pack()) {}
     void bind(ttnn::MeshDevice& device) override { device_ = &device; }
     std::unique_ptr<HotSeam> make_hot(int max_rows) override { return std::make_unique<RealHot>(device(), max_rows); }
     std::unique_ptr<ColdSeam> make_cold(int max_rows) override {
@@ -181,7 +184,7 @@ public:
     }
     placement::Budgets budgets() override { return ExpertCache::budgets(device(), pack_, config_); }
     std::unique_ptr<CacheSeam> make_cache(const placement::Placement& placement) override {
-        return std::make_unique<RealCache>(device(), pack_, placement, config_);
+        return std::make_unique<RealCache>(device(), pack_, placement, config_, reader_);
     }
     std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens) override {
         return std::make_unique<RealDeviceWork>(device(), decode_rows, chunk_tokens);
@@ -198,6 +201,7 @@ private:
     const ModelDir& model_dir_;
     host::ThreadPool& pool_;
     const ExpertCacheConfig& config_;
+    reader::Reader& reader_;
     const CodedPack& pack_;
     ttnn::MeshDevice* device_ = nullptr;
 };
@@ -209,8 +213,8 @@ std::unique_ptr<ColdSeam> make_cold_seam(std::unique_ptr<host::HostKernel> kerne
 }
 
 std::unique_ptr<Backend> make_backend(
-    const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config) {
-    return std::make_unique<RealBackend>(model_dir, pool, config);
+    const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config, reader::Reader& reader) {
+    return std::make_unique<RealBackend>(model_dir, pool, config, reader);
 }
 
 }  // namespace ttiom::moe

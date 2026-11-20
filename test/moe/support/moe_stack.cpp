@@ -91,8 +91,19 @@ const ModelDir& model_dir() {
     return dir;
 }
 
+namespace {
+
+ExpertCacheConfig kit_cache(ExpertCacheConfig c) {
+    if (c.cpus.empty()) {
+        c.cpus = {1};
+    }
+    return c;
+}
+
+}  // namespace
+
 MoeStepKit::MoeStepKit(const ModelDir& dir, const MoeStepOptions& o, std::vector<int> cpus) :
-    cache_(o.cache),
+    cache_(kit_cache(o.cache)),
     placement_(forced_profile(dir, o.placement)),
     pool_(std::make_unique<host::ThreadPool>(host::ThreadPoolOptions{.cpus = std::move(cpus)})),
     profile_(placement::UsageProfile::load(
@@ -100,7 +111,8 @@ MoeStepKit::MoeStepKit(const ModelDir& dir, const MoeStepOptions& o, std::vector
          .learned = placement_.profile.learned,
          .read_only = true,
          .shipped_only = true})),
-    step_(std::make_unique<MoeStep>(dir, *pool_, placement_, profile_, o.trace, cache_, o.moe)) {}
+    reader_(dir, reader::ReaderConfig{.cpus = {1}}),
+    step_(std::make_unique<MoeStep>(dir, *pool_, placement_, profile_, o.trace, cache_, reader_, o.moe)) {}
 
 MoeStepKit::~MoeStepKit() = default;
 

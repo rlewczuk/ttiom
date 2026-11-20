@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The Expert Cache through its host constructor: a FakeWriter instead of the device and
-// the synthetic Coded Pack's file (002-ENGINE/CACHE spec § Slots and residency, § Promotion
-// pipeline).
+// The Expert Cache through its host constructor: a FakeWriter instead of the device, and
+// the synthetic Coded Pack's file read through a real Reader or served by a FakeReader
+// (002-ENGINE/CACHE spec § Slots and residency, § Promotion pipeline;
+// 005-SSD-STREAMING/HOST-TIER/PROMOTION-READS spec § Pipeline).
 
 #include <doctest/doctest.h>
 
@@ -36,7 +37,8 @@ struct Warnings {
 TEST_SUITE("host") {
     TEST_CASE("an expert becomes Hot only at the commit after its Promotion finished") {
         FakeWriter writer;
-        ExpertCache cache(coded_pack(), make_placement({2, 2, 2, 2}), host_config(), writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), make_placement({2, 2, 2, 2}), host_config(), writer, real);
         cache.apply(promote({promotion(7, 1, 3)}));
         REQUIRE(writer.wait_ready(7));
         CHECK(cache.slot(1, 3) == -1);
@@ -55,7 +57,8 @@ TEST_SUITE("host") {
         FakeWriter writer;
         const auto placement =
             make_placement({4, 3, 1, 0}, {{1, 20}, {0, 5}, {1, 2}, {0, 31}, {2, 7}, {0, 1}, {1, 11}});
-        ExpertCache cache(coded_pack(), placement, host_config(), writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), placement, host_config(), writer, real);
         cache.start_initial_load();
         cache.wait_initial_load();
         CHECK(cache.slot(0, 5) == 0);
@@ -72,7 +75,8 @@ TEST_SUITE("host") {
 
     TEST_CASE("a Promotion with replaces takes the spare, and the outgoing expert's slot becomes the spare") {
         FakeWriter writer;
-        ExpertCache cache(coded_pack(), make_placement({3, 0, 0, 0}, {{0, 5}, {0, 6}}), host_config(), writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), make_placement({3, 0, 0, 0}, {{0, 5}, {0, 6}}), host_config(), writer, real);
         cache.start_initial_load();
         cache.wait_initial_load();
         REQUIRE(cache.commit().size() == 2);
@@ -99,8 +103,8 @@ TEST_SUITE("host") {
     TEST_CASE("rejected decisions give cancelled Results at the next commit, without a warning") {
         Warnings warnings;
         FakeWriter writer;
-        FaultyReader reader;
-        ExpertCache cache(coded_pack(), make_placement({2, 1, 0, 0}, {{0, 5}}), warnings.config(), writer, &reader);
+        FakeReader reader;
+        ExpertCache cache(coded_pack(), make_placement({2, 1, 0, 0}, {{0, 5}}), warnings.config(), writer, reader);
         cache.start_initial_load();
         cache.wait_initial_load();
         REQUIRE(cache.commit().size() == 1);
@@ -138,8 +142,8 @@ TEST_SUITE("host") {
 
     TEST_CASE("cancel: a queued Promotion is dropped, one in flight stops, a finished one is done") {
         FakeWriter writer;
-        FaultyReader reader;
-        ExpertCache cache(coded_pack(), make_placement({3, 2, 0, 0}), host_config(), writer, &reader);
+        FakeReader reader;
+        ExpertCache cache(coded_pack(), make_placement({3, 2, 0, 0}), host_config(), writer, reader);
 
         SUBCASE("finished") {
             cache.apply(promote({promotion(1, 0, 4)}));
@@ -152,32 +156,37 @@ TEST_SUITE("host") {
         }
         SUBCASE("queued and in flight") {
             reader.hold();
-            cache.apply(promote({promotion(1, 0, 4), promotion(2, 0, 5)}));
-            REQUIRE(reader.wait_reads(1));  // 1 is in flight, holding its first read; 2 is queued
-            cache.apply({{}, {}, {}, {2, 1}});
+            // 1's 3 parts and 2's first fill the 4 staging buffers; 3 stays queued.
+            cache.apply(promote({promotion(1, 0, 4), promotion(2, 0, 5), promotion(3, 1, 6)}));
+            REQUIRE(reader.wait_submits(4));
+            cache.apply({{}, {}, {}, {3, 1}});
             auto results = cache.commit();
             REQUIRE(results.size() == 1);
-            CHECK(results[0].id == 2);
+            CHECK(results[0].id == 3);
             CHECK(results[0].status == Status::cancelled);
             reader.release();
-            results = commit_until(cache, 1);
-            REQUIRE(results.size() == 1);
-            CHECK(results[0].id == 1);
-            CHECK(results[0].status == Status::cancelled);
+            results = commit_until(cache, 2);
+            REQUIRE(results.size() == 2);
+            CHECK(find(results, 1)->status == Status::cancelled);
+            CHECK(find(results, 2)->status == Status::done);
             CHECK(cache.slot(0, 4) == -1);
-            CHECK(writer.calls(Call::ready).empty());
-            // Both slots are free again: two more Promotions in the layer take slots 0 and 1.
-            cache.apply(promote({promotion(3, 0, 6), promotion(4, 0, 7)}));
+            CHECK(cache.slot(0, 5) == 1);
+            const auto ready = writer.calls(Call::ready);
+            REQUIRE(ready.size() == 1);
+            CHECK(ready[0].id == 2);
+            // The slots of 1 and 3 are free again: two more Promotions take them.
+            cache.apply(promote({promotion(4, 0, 6), promotion(5, 1, 7)}));
             REQUIRE(commit_until(cache, 2).size() == 2);
             CHECK(cache.slot(0, 6) == 0);
-            CHECK(cache.slot(0, 7) == 1);
+            CHECK(cache.slot(1, 7) == 0);
             CHECK(cache.stats().cancelled == 2);
         }
     }
 
     TEST_CASE("a cancel of an unknown or already reported id is ignored") {
         FakeWriter writer;
-        ExpertCache cache(coded_pack(), make_placement({2, 0, 0, 0}), host_config(), writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), make_placement({2, 0, 0, 0}), host_config(), writer, real);
         cache.apply(promote({promotion(1, 0, 4)}));
         REQUIRE(commit_until(cache, 1).size() == 1);
         cache.apply({{}, {}, {}, {1, 99}});
@@ -187,7 +196,8 @@ TEST_SUITE("host") {
 
     TEST_CASE("a standalone Eviction applies at the next commit; one of a Cold expert is ignored") {
         FakeWriter writer;
-        ExpertCache cache(coded_pack(), make_placement({2, 0, 0, 0}, {{0, 3}}), host_config(), writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), make_placement({2, 0, 0, 0}, {{0, 3}}), host_config(), writer, real);
         cache.start_initial_load();
         cache.wait_initial_load();
         cache.commit();
@@ -201,14 +211,14 @@ TEST_SUITE("host") {
 
     TEST_CASE("freeze cancels everything queued or in flight, and no slot changes afterwards") {
         FakeWriter writer;
-        FaultyReader reader;
-        ExpertCache cache(coded_pack(), make_placement({3, 3, 0, 0}, {{0, 1}}), host_config(), writer, &reader);
+        FakeReader reader;
+        ExpertCache cache(coded_pack(), make_placement({3, 3, 0, 0}, {{0, 1}}), host_config(), writer, reader);
         cache.start_initial_load();
         cache.wait_initial_load();
         cache.commit();
         reader.hold();
         cache.apply(promote({promotion(10, 0, 2), promotion(11, 1, 3)}));
-        REQUIRE(reader.wait_reads(1));
+        REQUIRE(reader.wait_submits(1));
         cache.freeze();
         reader.release();
         const auto before = std::vector<int>(cache.residency(0).begin(), cache.residency(0).end());
@@ -237,21 +247,23 @@ TEST_SUITE("host") {
     TEST_CASE("a failed Promotion leaves the expert Cold with one warning, and the next one in its layer succeeds") {
         Warnings warnings;
         FakeWriter writer;
-        FaultyReader reader;
+        RealReader real;
+        FakeReader fake;  // the short read: the real Reader never returns one (plan decision 3)
+        ttiom::cache::ExpertReader* reader = &static_cast<ttiom::cache::ExpertReader&>(real);
         auto config = warnings.config();
         std::string cause;
         SUBCASE("read error") {
-            reader.fault(FaultyReader::Fault::error, 2, 8);
-            cause = "injected read error";
+            real.hook.fault(Fault::error, 2, 8);
+            cause = "read error in ";
         }
         SUBCASE("short read") {
-            reader.fault(FaultyReader::Fault::short_read, 2, 8);
+            fake.fault(Fault::short_read, 2, 8);
+            reader = &fake;
             cause = "short read";
         }
         SUBCASE("checksum mismatch") {
             config.verify_checksums = true;
-            config.staging_bytes = coded_record(2, 8, 0)["size"].get<std::size_t>();  // a whole matrix, checked whole
-            reader.fault(FaultyReader::Fault::flip, 2, 8);
+            real.hook.fault(Fault::flip, 2, 8);
             cause = "checksum mismatch";
         }
         SUBCASE("write error") {
@@ -262,7 +274,7 @@ TEST_SUITE("host") {
             };
             cause = "injected write error";
         }
-        ExpertCache cache(coded_pack(), make_placement({0, 0, 1, 0}), config, writer, &reader);
+        ExpertCache cache(coded_pack(), make_placement({0, 0, 1, 0}), config, writer, *reader);
         cache.apply(promote({promotion(1, 2, 8)}));
         auto results = commit_until(cache, 1);
         REQUIRE(results.size() == 1);
@@ -274,7 +286,8 @@ TEST_SUITE("host") {
         CHECK(warnings.seen[0].second.find(cause) != std::string::npos);
         CHECK(cache.stats().failed == 1);
 
-        reader.clear_fault();
+        real.hook.clear_fault();
+        fake.clear_fault();
         writer.before_write = nullptr;
         cache.apply(promote({promotion(2, 2, 9)}));  // the layer's only slot is free again
         results = commit_until(cache, 1);
@@ -287,58 +300,40 @@ TEST_SUITE("host") {
         CHECK(warnings.seen.size() == 1);
     }
 
-    TEST_CASE("the read of the next chunk overlaps the write of the previous one") {
-        FakeWriter writer;
-        writer.write_sleep = 5ms;  // each call; a 69,632-byte chunk (one matrix) takes 5 calls of at most 15 pages
-        FaultyReader reader;
-        ExpertCache cache(coded_pack(), make_placement({0, 0, 0, 1}), host_config(), writer, &reader);
-        cache.apply(promote({promotion(1, 3, 0)}));  // one chunk per matrix
-        REQUIRE(commit_until(cache, 1).size() == 1);
-        const auto reads = reader.reads();
-        REQUIRE(reads.size() == 3);
-        const auto writes = writer.calls(Call::write);
-        REQUIRE(!writes.empty());
-        // Matrix 1 is read before matrix 0's last write call returned.
-        Clock::time_point first_matrix_written{};
-        for (const Call& c : writes) {
-            if (c.matrix == 0) {
-                first_matrix_written = std::max(first_matrix_written, c.end);
-            }
-        }
-        CHECK(reads[1].first < first_matrix_written);
-    }
-
     TEST_CASE("a Result carries its bytes and its queue, read and upload times") {
         FakeWriter writer;
         writer.write_sleep = 1ms;
-        FaultyReader reader;
+        FakeReader reader;
         reader.delay = 3ms;
-        ExpertCache cache(coded_pack(), make_placement({0, 2, 0, 0}), host_config(), writer, &reader);
+        ExpertCache cache(coded_pack(), make_placement({0, 3, 0, 0}), host_config(), writer, reader);
         reader.hold();
-        cache.apply(promote({promotion(1, 1, 0), promotion(2, 1, 1)}));
-        REQUIRE(reader.wait_reads(1));
+        // 1's 3 parts and 2's first fill the 4 staging buffers: 3 waits for a free one.
+        cache.apply(promote({promotion(1, 1, 0), promotion(2, 1, 1), promotion(3, 1, 2)}));
+        REQUIRE(reader.wait_submits(4));
         std::this_thread::sleep_for(20ms);
         reader.release();
-        const auto results = commit_until(cache, 2);
-        REQUIRE(results.size() == 2);
+        const auto results = commit_until(cache, 3);
+        REQUIRE(results.size() == 3);
         const Result* second = find(results, 2);
         REQUIRE(second != nullptr);
         CHECK(second->status == Status::done);
         CHECK(second->bytes == expert_payload(1, 1));
-        // One chunk per matrix: 3 reads per Promotion.
+        // One part per matrix: 3 reads per Promotion.
         CHECK(second->read_ms >= 3 * 3.0f);
-        CHECK(second->upload_ms >= 1.0f * static_cast<float>(writer.calls(Call::write).size()) / 2);
-        CHECK(second->queue_ms >= 20.0f);  // it waited for the first
+        CHECK(second->upload_ms >= 1.0f * static_cast<float>(writer.calls(Call::write).size()) / 3 / 2);
+        CHECK(second->queue_ms < 20.0f);             // its first part was submitted at once
+        CHECK(find(results, 3)->queue_ms >= 20.0f);  // it waited for a buffer
         const ExpertCacheStats stats = cache.stats();
-        CHECK(stats.done == 2);
-        CHECK(stats.bytes == expert_payload(1, 0) + expert_payload(1, 1));
-        CHECK(stats.read_ms >= 6 * 3.0);
+        CHECK(stats.done == 3);
+        CHECK(stats.bytes == expert_payload(1, 0) + expert_payload(1, 1) + expert_payload(1, 2));
+        CHECK(stats.read_ms >= 9 * 3.0);
         CHECK(stats.total_ms >= stats.read_ms);
     }
 
     TEST_CASE("each Promotion fences its slot before its first write, and is ready after its last") {
         FakeWriter writer;
-        ExpertCache cache(coded_pack(), make_placement({2, 0, 0, 0}, {{0, 1}}), host_config(), writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), make_placement({2, 0, 0, 0}, {{0, 1}}), host_config(), writer, real);
         cache.start_initial_load();
         cache.wait_initial_load();
         cache.commit();
@@ -375,9 +370,9 @@ TEST_SUITE("host") {
 
     TEST_CASE("start_initial_load returns at once and done runs once, with counts that match stats()") {
         FakeWriter writer;
-        FaultyReader reader;
+        FakeReader reader;
         reader.delay = 2ms;
-        reader.fault(FaultyReader::Fault::error, 1, 4);
+        reader.fault(Fault::error, 1, 4);
         std::mutex mu;
         std::vector<InitialLoadReport> reports;
         std::vector<std::thread::id> threads;
@@ -386,7 +381,7 @@ TEST_SUITE("host") {
             make_placement({2, 2, 0, 0}, {{0, 1}, {1, 4}, {0, 2}, {1, 5}}),
             host_config(),
             writer,
-            &reader);
+            reader);
         const auto start = Clock::now();
         cache.start_initial_load([&](const InitialLoadReport& r) {
             std::this_thread::sleep_for(20ms);  // wait_initial_load() waits for done to return
@@ -411,7 +406,8 @@ TEST_SUITE("host") {
 
     TEST_CASE("with no loads, done runs at once with 0 experts") {
         FakeWriter writer;
-        ExpertCache cache(coded_pack(), make_placement({0, 0, 0, 0}), host_config(), writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), make_placement({0, 0, 0, 0}), host_config(), writer, real);
         int calls = 0;
         cache.start_initial_load([&](const InitialLoadReport& r) {
             ++calls;
@@ -432,13 +428,13 @@ TEST_SUITE("host") {
 
     TEST_CASE("the destructor cancels and joins Promotions in flight, even with writes paused") {
         FakeWriter writer;
-        FaultyReader reader;
+        FakeReader reader;
         reader.delay = 10ms;
         {
-            ExpertCache cache(coded_pack(), make_placement({3, 3, 3, 3}), host_config(), writer, &reader);
+            ExpertCache cache(coded_pack(), make_placement({3, 3, 3, 3}), host_config(), writer, reader);
             cache.apply(promote({promotion(1, 0, 0), promotion(2, 1, 0), promotion(3, 2, 0), promotion(4, 3, 0)}));
-            REQUIRE(writer.wait_ready(1));  // ready, never committed
-            REQUIRE(reader.wait_reads(4));  // 1 read its 3 chunks; 2 is in flight
+            REQUIRE(writer.wait_ready(1));    // ready, never committed
+            REQUIRE(reader.wait_submits(4));  // 1 read its 3 parts; 2 is in flight
             cache.pause_writes();
         }
         // The lanes joined before the writer finished: every call ended before finish(), the last one.
@@ -456,7 +452,8 @@ TEST_SUITE("host") {
 
     TEST_CASE("a Promotion finished but not committed at freeze() is cancelled and never becomes Hot") {
         FakeWriter writer;
-        ExpertCache cache(coded_pack(), make_placement({2, 0, 0, 0}, {{0, 3}}), host_config(), writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), make_placement({2, 0, 0, 0}, {{0, 3}}), host_config(), writer, real);
         cache.start_initial_load();
         cache.wait_initial_load();
         REQUIRE(cache.commit().size() == 1);
@@ -480,10 +477,10 @@ TEST_SUITE("host") {
 
     TEST_CASE("an initial load cancelled or frozen before start_initial_load is never read") {
         FakeWriter writer;
-        FaultyReader reader;
+        FakeReader reader;
         const auto placement = make_placement({2, 0, 0, 0}, {{0, 3}, {0, 4}});
         std::vector<InitialLoadReport> reports;
-        ExpertCache cache(coded_pack(), placement, host_config(), writer, &reader);
+        ExpertCache cache(coded_pack(), placement, host_config(), writer, reader);
         SUBCASE("cancel") {
             cache.apply({{}, {}, {}, {2}});
             auto results = cache.commit();
@@ -509,7 +506,7 @@ TEST_SUITE("host") {
             REQUIRE(reports.size() == 1);
             CHECK(reports[0].experts == 0);
             CHECK(reports[0].failed == 2);
-            CHECK(reader.reads().empty());
+            CHECK(reader.events().empty());
         }
     }
 
@@ -517,7 +514,7 @@ TEST_SUITE("host") {
     // reports before the stack and MoE close, and the destructor then does not run done again.
     TEST_CASE("freeze() with initial loads still queued, then wait_initial_load(): done runs exactly once") {
         FakeWriter writer;
-        FaultyReader reader;
+        FakeReader reader;
         std::mutex mu;
         std::vector<InitialLoadReport> reports;
         {
@@ -526,13 +523,13 @@ TEST_SUITE("host") {
                 make_placement({3, 3, 0, 0}, {{0, 1}, {0, 2}, {0, 3}, {1, 4}, {1, 5}, {1, 6}}),
                 host_config(),
                 writer,
-                &reader);
+                reader);
             reader.hold();
             cache.start_initial_load([&](const InitialLoadReport& r) {
                 std::lock_guard lock(mu);
                 reports.push_back(r);
             });
-            REQUIRE(reader.wait_reads(1));  // the first load is in flight, the others queued
+            REQUIRE(reader.wait_submits(1));  // the first load is in flight, the others queued
             cache.freeze();
             reader.release();
             cache.wait_initial_load();
@@ -548,8 +545,8 @@ TEST_SUITE("host") {
         "the destructor with initial loads queued and in flight runs done once, the cancelled loads counted "
         "as failed") {
         FakeWriter writer;
-        FaultyReader reader;
-        reader.delay = 10ms;  // 3 chunks per load: the loads cannot all end before the scope closes
+        FakeReader reader;
+        reader.delay = 10ms;  // 3 parts per load: the loads cannot all end before the scope closes
         std::mutex mu;
         std::vector<InitialLoadReport> reports;
         std::vector<std::thread::id> threads;
@@ -559,13 +556,13 @@ TEST_SUITE("host") {
                 make_placement({3, 3, 0, 0}, {{0, 1}, {0, 2}, {0, 3}, {1, 4}, {1, 5}, {1, 6}}),
                 host_config(),
                 writer,
-                &reader);
+                reader);
             cache.start_initial_load([&](const InitialLoadReport& r) {
                 std::lock_guard lock(mu);
                 reports.push_back(r);
                 threads.push_back(std::this_thread::get_id());
             });
-            REQUIRE(reader.wait_reads(1));  // the first load is in flight, the others queued
+            REQUIRE(reader.wait_submits(1));  // the first load is in flight, the others queued
         }
         REQUIRE(reports.size() == 1);
         CHECK(reports[0].experts + reports[0].failed == 6);
@@ -575,8 +572,8 @@ TEST_SUITE("host") {
 
     TEST_CASE("apply() refuses Decisions with a bad range or a repeated id before it changes anything") {
         FakeWriter writer;
-        FaultyReader reader;
-        ExpertCache cache(coded_pack(), make_placement({2, 2, 0, 0}), host_config(), writer, &reader);
+        FakeReader reader;
+        ExpertCache cache(coded_pack(), make_placement({2, 2, 0, 0}), host_config(), writer, reader);
         reader.hold();
         CHECK_THROWS_AS(cache.apply(promote({promotion(1, 0, 1), promotion(2, kLayers, 0)})), std::invalid_argument);
         CHECK_THROWS_AS(cache.apply({{promotion(1, 0, 1)}, {Eviction{0, kExperts}}, {}, {}}), std::invalid_argument);
@@ -595,27 +592,28 @@ TEST_SUITE("host") {
         CHECK(cache.slot(0, 2) == 1);
     }
 
-    TEST_CASE("an I/O thread that cannot be pinned to cache.io_cpus gives an io_cpus_ignored warning") {
+    TEST_CASE("CACHE's thread that cannot be pinned to reader.cpus gives one reader_cpus_ignored warning") {
         Warnings warnings;
         FakeWriter writer;
         auto config = warnings.config();
-        config.io_cpus = {100'000};  // past CPU_SETSIZE: no allowed CPU
-        ExpertCache cache(coded_pack(), make_placement({1, 0, 0, 0}), config, writer);
+        config.cpus = {100'000};  // past CPU_SETSIZE: no allowed CPU
+        RealReader real;
+        ExpertCache cache(coded_pack(), make_placement({1, 0, 0, 0}), config, writer, real);
         cache.apply(promote({promotion(1, 0, 0)}));
-        REQUIRE(writer.wait_ready(1));                // both threads of the lane have started
+        REQUIRE(writer.wait_ready(1));                // the thread has started
         const auto results = commit_until(cache, 1);  // ready() comes just before the Result
         REQUIRE(results.size() == 1);
         CHECK(results[0].status == Status::done);
-        REQUIRE(warnings.seen.size() == 2);  // the reader and the writer
-        for (const auto& [code, message] : warnings.seen) {
-            CHECK(code == "io_cpus_ignored");
-            CHECK(message.find("100000") != std::string::npos);
-        }
+        cache.commit();
+        REQUIRE(warnings.seen.size() == 1);
+        CHECK(warnings.seen[0].first == "reader_cpus_ignored");
+        CHECK(warnings.seen[0].second.find("100000") != std::string::npos);
     }
 
     TEST_CASE("wait_initial_load refuses to wait while writes are paused") {
         FakeWriter writer;
-        ExpertCache cache(coded_pack(), make_placement({1, 0, 0, 0}, {{0, 0}}), host_config(), writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), make_placement({1, 0, 0, 0}, {{0, 0}}), host_config(), writer, real);
         CHECK_THROWS_AS(cache.wait_initial_load(), std::logic_error);
         cache.start_initial_load();
         cache.pause_writes();
@@ -628,9 +626,8 @@ TEST_SUITE("host") {
     TEST_CASE("no writer call starts while the write gate is closed, and pause_writes waits for the call in progress") {
         FakeWriter writer;
         writer.write_sleep = 5ms;
-        auto config = host_config();
-        config.io_threads = 2;
-        ExpertCache cache(coded_pack(), make_placement({8, 8, 8, 8}), config, writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), make_placement({8, 8, 8, 8}), host_config(), writer, real);
         std::vector<Promotion> promotions;
         promotions.reserve(16);
         for (int i = 0; i < 16; ++i) {
@@ -711,7 +708,8 @@ TEST_SUITE("host") {
     TEST_CASE("each Hot slot holds the expert's Coded Pack pages, written in whole pages of at most write_kib") {
         FakeWriter writer;
         const auto placement = make_placement({4, 3, 2, 2}, {{1, 20}, {0, 5}, {1, 2}, {0, 31}, {0, 1}});
-        ExpertCache cache(coded_pack(), placement, host_config(), writer);
+        RealReader real;
+        ExpertCache cache(coded_pack(), placement, host_config(), writer, real);
         cache.start_initial_load();
         cache.wait_initial_load();
         CHECK(cache.commit().size() == 5);

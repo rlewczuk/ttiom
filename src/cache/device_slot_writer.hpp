@@ -45,7 +45,7 @@ private:
     ttnn::MeshDevice& device_;
     std::vector<SlotTensors>& tensors_;
     std::vector<std::array<std::uint64_t, 3>> matrix_bytes_;
-    std::mutex mu_;  // the step thread records E_free and takes E_ready; the I/O threads the reverse
+    std::mutex mu_;  // the step thread records E_free and takes E_ready; CACHE's thread the reverse
     std::map<std::pair<std::uint16_t, std::uint16_t>, tt::tt_metal::distributed::MeshEvent> free_;
     std::unordered_map<std::uint32_t, tt::tt_metal::distributed::MeshEvent> ready_;
 };

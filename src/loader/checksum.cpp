@@ -6,6 +6,7 @@
 #include <array>
 #include <charconv>
 #include <cstdio>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -16,10 +17,8 @@
 namespace ttiom {
 namespace {
 
-// The streamed checksum reads this much at a time; a divisor of the piece size,
-// so a chunk never straddles two pieces.
+// The streamed checksum reads this much at a time.
 constexpr std::uint64_t chunk_bytes = 1ull << 24;
-static_assert(checksum_piece_bytes % chunk_bytes == 0);
 
 Checksum from_hash(XXH128_hash_t h) { return {.lo = h.low64, .hi = h.high64}; }
 
@@ -77,22 +76,53 @@ Checksum checksum(std::span<const std::byte> bytes) {
     return combine_pieces(pieces);
 }
 
-Checksum checksum(const io::DirectReader& reader, std::uint64_t offset, std::uint64_t size, io::AlignedBuffer& buf) {
+struct ChecksumStream::State {
+    XXH3_state_t xxh;
+    std::uint64_t open = 0;  // bytes in the piece being hashed
     std::vector<Checksum> pieces;
-    XXH3_state_t state;
-    std::uint64_t done = 0;
-    do {
-        const std::uint64_t piece_end = std::min(size, done + checksum_piece_bytes);
-        XXH3_128bits_reset(&state);
-        while (done < piece_end) {
-            const auto n = static_cast<std::size_t>(std::min(chunk_bytes, piece_end - done));
-            const auto bytes = reader.read_into(offset + done, n, buf);
-            XXH3_128bits_update(&state, bytes.data(), bytes.size());
-            done += n;
+};
+
+ChecksumStream::ChecksumStream() : state_(std::make_unique<State>()) { XXH3_128bits_reset(&state_->xxh); }
+ChecksumStream::~ChecksumStream() = default;
+ChecksumStream::ChecksumStream(ChecksumStream&&) noexcept = default;
+ChecksumStream& ChecksumStream::operator=(ChecksumStream&&) noexcept = default;
+
+void ChecksumStream::update(std::span<const std::byte> bytes) {
+    State& s = *state_;
+    while (!bytes.empty()) {
+        const auto n = static_cast<std::size_t>(std::min<std::uint64_t>(bytes.size(), checksum_piece_bytes - s.open));
+        XXH3_128bits_update(&s.xxh, bytes.data(), n);
+        s.open += n;
+        bytes = bytes.subspan(n);
+        if (s.open == checksum_piece_bytes) {
+            s.pieces.push_back(from_hash(XXH3_128bits_digest(&s.xxh)));
+            XXH3_128bits_reset(&s.xxh);
+            s.open = 0;
         }
-        pieces.push_back(from_hash(XXH3_128bits_digest(&state)));
-    } while (done < size);
+    }
+}
+
+Checksum ChecksumStream::digest() const {
+    const State& s = *state_;
+    if (s.pieces.empty()) {
+        return from_hash(XXH3_128bits_digest(&s.xxh));
+    }
+    if (s.open == 0) {
+        return combine_pieces(s.pieces);
+    }
+    std::vector<Checksum> pieces = s.pieces;
+    pieces.push_back(from_hash(XXH3_128bits_digest(&s.xxh)));
     return combine_pieces(pieces);
+}
+
+Checksum checksum(const io::DirectReader& reader, std::uint64_t offset, std::uint64_t size, io::AlignedBuffer& buf) {
+    ChecksumStream stream;
+    for (std::uint64_t done = 0; done < size;) {
+        const auto n = static_cast<std::size_t>(std::min(chunk_bytes, size - done));
+        stream.update(reader.read_into(offset + done, n, buf));
+        done += n;
+    }
+    return stream.digest();
 }
 
 }  // namespace ttiom

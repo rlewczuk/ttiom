@@ -18,6 +18,7 @@
 #include <filesystem>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <numeric>
 #include <mutex>
 #include <optional>
@@ -41,6 +42,7 @@
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/placement/strata_policy.hpp"
 #include "ttiom/placement/usage_profile.hpp"
+#include "ttiom/reader/reader.hpp"
 
 using namespace ttiom;
 using namespace std::chrono_literals;
@@ -86,7 +88,23 @@ ttnn::Tensor device_tensor(ttnn::DataType dtype, ttnn::Layout layout, const ttnn
         &device());
 }
 
-ExpertCacheConfig model_config() { return ExpertCacheConfig{}; }  // ENGINE's defaults: I/O lane on CPU 1
+// ENGINE's defaults, CACHE's thread and the reader's pools on CPU 1 (a service CPU).
+ExpertCacheConfig model_config() {
+    ExpertCacheConfig config;
+    config.cpus = {1};
+    return config;
+}
+
+// CACHE's default ExpertReader over a Reader of the real Coded Pack, as ENGINE builds it.
+struct ModelReader {
+    reader::Reader reader;
+    std::unique_ptr<cache::ExpertReader> expert;
+
+    ModelReader() :
+        reader(reader::ReaderFiles{.coded = {model_path() / "coded-pack.gguf"}}, reader::ReaderConfig{.cpus = {1}}),
+        expert(cache::make_reader_expert_reader(reader)) {}
+    operator cache::ExpertReader&() { return *expert; }
+};
 
 // 5 slots in every layer, no loads: room for 5 Promotions per layer.
 placement::Placement five_per_layer() {
@@ -104,9 +122,20 @@ placement::Promotion nth(std::uint32_t i, int base) {
 // Leaves the staging buffer's bytes as they are: the pipeline then times its writes alone.
 class StagingOnly final : public cache::ExpertReader {
 public:
-    std::span<const std::byte> read(std::uint64_t, std::size_t size, io::AlignedBuffer& buf) override {
-        return buf.span().first(size);
+    cache::Ticket submit(std::uint64_t, std::span<std::byte> dst) override {
+        sizes_[next_] = dst.size();
+        return next_++;
     }
+    cache::PartRead wait(cache::Ticket t) override {
+        const auto n = sizes_.at(t);
+        sizes_.erase(t);
+        return {n, 0};
+    }
+    void cancel(cache::Ticket) override {}
+
+private:
+    std::map<cache::Ticket, std::uint64_t> sizes_;
+    cache::Ticket next_ = 1;
 };
 
 struct Phase {
@@ -177,7 +206,8 @@ TEST_SUITE("model") {
         }
         MESSAGE(slots << " slots, " << placement.loads.size() << " loads");
 
-        ExpertCache cache(device(), coded_pack(), placement, config);
+        ModelReader model_reader;
+        ExpertCache cache(device(), coded_pack(), placement, config, model_reader);
         std::optional<InitialLoadReport> report;
         std::mutex mu;
         const auto start = Clock::now();
@@ -237,14 +267,14 @@ TEST_SUITE("model") {
     TEST_CASE("promotion: throughput alone and end to end, and beside a decode-like CQ0 loop") {
         const ExpertCacheConfig config = model_config();
 
-        // SSD reads alone, as the pipeline reads them (Pipeline::chunk_bytes): O_DIRECT, one matrix
-        // in chunks of the staging bytes rounded down to whole pages and alignment units.
+        // SSD reads alone, in the pipeline's parts (Pipeline::part_unit) but one at a time: O_DIRECT, one
+        // matrix in parts of part_bytes rounded down to whole pages and alignment units.
         Phase ssd;
         {
             const io::DirectReader reader(model_path() / "coded-pack.gguf", true);
             REQUIRE(reader.direct());
             const std::size_t unit = std::lcm<std::size_t>(CodedPack::page_bytes, io::AlignedBuffer::alignment);
-            const std::size_t chunk = std::max(unit, config.staging_bytes / unit * unit);
+            const std::size_t chunk = std::max<std::size_t>(unit, config.part_bytes / unit * unit);
             io::AlignedBuffer buf(chunk);
             const auto start = Clock::now();
             for (int i = 0; i < 200; ++i) {
@@ -264,7 +294,7 @@ TEST_SUITE("model") {
         Phase writes;
         {
             StagingOnly staging;
-            ExpertCache cache(device(), coded_pack(), five_per_layer(), config, &staging);
+            ExpertCache cache(device(), coded_pack(), five_per_layer(), config, staging);
             writes = promote_all(cache, 5);
         }
 
@@ -273,7 +303,8 @@ TEST_SUITE("model") {
         std::vector<double> latency;
         ExpertCacheStats e2e_stats;
         {
-            ExpertCache cache(device(), coded_pack(), five_per_layer(), config);
+            ModelReader model_reader;
+            ExpertCache cache(device(), coded_pack(), five_per_layer(), config, model_reader);
             e2e = promote_all(cache, 10, &latency);
             e2e_stats = cache.stats();
         }
@@ -419,7 +450,8 @@ TEST_SUITE("model") {
         Phase during;
         int steps_with_cache = 0;
         {
-            ExpertCache cache(device(), coded_pack(), five_per_layer(), config);
+            ModelReader model_reader;
+            ExpertCache cache(device(), coded_pack(), five_per_layer(), config, model_reader);
             std::vector<placement::Promotion> all;
             all.reserve(200);
             for (std::uint32_t i = 0; i < 200; ++i) {

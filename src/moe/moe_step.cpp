@@ -526,9 +526,10 @@ MoeStep::MoeStep(
     placement::UsageProfile& profile,
     placement::TraceRecorder* trace,
     const ExpertCacheConfig& cache_config,
+    reader::Reader& reader,
     MoeOptions options) :
     impl_(std::make_unique<Impl>(
-        moe::make_backend(model_dir, pool, cache_config),
+        moe::make_backend(model_dir, pool, cache_config, reader),
         moe::make_policy(config, options),
         profile,
         trace,

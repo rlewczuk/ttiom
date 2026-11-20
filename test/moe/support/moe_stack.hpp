@@ -25,6 +25,7 @@
 #include "ttiom/placement/policy.hpp"
 #include "ttiom/placement/trace.hpp"
 #include "ttiom/placement/usage_profile.hpp"
+#include "ttiom/reader/reader.hpp"
 
 namespace ttiom::test::dense {
 class RefMoeHook;  // test/dense/support/ref_hooks.hpp
@@ -41,13 +42,13 @@ struct MoeStepOptions {
     placement::Config
         placement{};   // profile.shipped_only and read_only are forced on; empty shipped: the Model Directory's
     MoeOptions moe{};  // STEP
-    ExpertCacheConfig cache{};  // its form is forced: the kit always runs Coded Form
+    ExpertCacheConfig cache{};  // its form is forced: the kit always runs Coded Form; empty cpus: CPU 1, as ENGINE's
     int pool_size = 8;          // the pool's CPUs: the first pool_size CPUs of the affinity other than 0 and 1
     placement::TraceRecorder* trace = nullptr;  // outlives the kit
 };
 
-// A MoeStep and what it refers to (members in this order): the pool and the shipped Usage Profile. Not opened on a
-// stack.
+// A MoeStep and what it refers to (members in this order): the pool, the shipped Usage Profile and the Reader of the
+// Expert Cache's Promotions (on CPU 1, ENGINE's service CPU). Not opened on a stack.
 class MoeStepKit {
 public:
     MoeStepKit(const MoeStepKit&) = delete;
@@ -67,6 +68,7 @@ private:
     placement::Config placement_;
     std::unique_ptr<host::ThreadPool> pool_;
     placement::UsageProfile profile_;
+    reader::Reader reader_;
     std::unique_ptr<MoeStep> step_;
 };
 // The CPUs of the process's affinity besides 0 and 1: the most a pool of the kit can have.

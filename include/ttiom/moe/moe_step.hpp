@@ -23,6 +23,7 @@
 #include "ttiom/placement/policy.hpp"
 #include "ttiom/placement/trace.hpp"
 #include "ttiom/placement/usage_profile.hpp"
+#include "ttiom/reader/reader.hpp"
 
 namespace ttiom {
 
@@ -53,6 +54,7 @@ public:
         placement::UsageProfile&,
         placement::TraceRecorder*,
         const ExpertCacheConfig&,
+        reader::Reader&,  // the Expert Cache's Promotion reads
         MoeOptions);
     ~MoeStep() override;
     MoeStep(const MoeStep&) = delete;

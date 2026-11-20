@@ -159,12 +159,7 @@ const std::set<std::string> engine_keys = {
     "memory.cap_mib",
     "cache.budget_mib",
     "cache.reserve_mib",
-    "cache.staging_mib",
-    "cache.direct_io",
-    "cache.staging_buffers",
-    "cache.io_threads",
     "cache.verify_checksums",
-    "cache.io_cpus",
     "cache.write_kib",
     "reader.cpus",
     "reader.depth",
@@ -286,7 +281,6 @@ TEST_SUITE("config") {
         CHECK(c.get_int("device.trace_region_mib") == 160);
         CHECK(c.get_int("prefill.chunk_tokens") == 2048);
         CHECK(c.get_int("cache.write_kib") == 256);
-        CHECK(c.get_int("cache.staging_mib") == 1);
         CHECK(c.get_int("engram.batch_readers") == 16);
         CHECK(c.get_bool("memory.lock_host_variants"));
         CHECK(c.get_string("log.level") == "info");
@@ -308,7 +302,6 @@ TEST_SUITE("config") {
     TEST_CASE("CPU defaults follow ARCH's rule over the topology") {
         const Config c = with_sets({});
         CHECK(c.get_int("threads.step_cpu") == 0);
-        CHECK(c.get_string("cache.io_cpus") == "1");
         CHECK(c.get_string("host.cpus") == "2-17");  // over 8 cores: also the siblings of cores 0 and 1
         CHECK(c.get_string("threads.aux_cpus") == "18-31");
         CHECK(c.get_string("reader.cpus") == "1");  // the service CPUs: core 1's that the pool does not take
@@ -319,7 +312,6 @@ TEST_SUITE("config") {
         Config z(e);
         z.finish();
         CHECK(z.get_int("threads.step_cpu") == 0);
-        CHECK(z.get_string("cache.io_cpus") == "1");
         CHECK(z.get_string("host.cpus") == "2-7");
         CHECK(z.get_string("threads.aux_cpus") == "8,10-15");
         CHECK(z.get_string("reader.cpus") == "1,9");
@@ -330,7 +322,6 @@ TEST_SUITE("config") {
         Config p(o);
         p.finish();
         CHECK(p.get_int("threads.step_cpu") == 0);
-        CHECK(p.get_string("cache.io_cpus") == "1");
         CHECK(p.get_string("host.cpus") == "2-7");
         CHECK(p.get_string("threads.aux_cpus") == "1-7");
         CHECK(p.get_string("reader.cpus") == "1");
@@ -376,15 +367,15 @@ TEST_SUITE("config") {
     }
 
     TEST_CASE("--set values") {
-        const Config c = with_sets({"cache.budget_mib=auto", "cache.io_cpus=1", "host.cpus=2-15", "model_dir=/x=y"});
+        const Config c = with_sets({"cache.budget_mib=auto", "reader.cpus=1", "host.cpus=2-15", "model_dir=/x=y"});
         CHECK(c.value("cache.budget_mib") == "auto");
         CHECK(c.cache_budget_mib() == std::nullopt);
-        CHECK(c.value("cache.io_cpus") == "1");
-        CHECK(c.get_cpus("cache.io_cpus") == std::vector<int>{1});
+        CHECK(c.value("reader.cpus") == "1");
+        CHECK(c.get_cpus("reader.cpus") == std::vector<int>{1});
         CHECK(c.value("host.cpus") == "2-15");
         CHECK(c.get_string("model_dir") == "/x=y");
         CHECK(with_sets({"cache.budget_mib=0"}).value("cache.budget_mib") == 0);
-        CHECK(with_sets({"cache.io_cpus="}).get_cpus("cache.io_cpus").empty());  // unpinned
+        CHECK(with_sets({"reader.cpus="}).get_cpus("reader.cpus").empty());  // unpinned
         CHECK_FALSE(with_sets({"perf.breakdown=false"}).get_bool("perf.breakdown"));
         CHECK(with_sets({"perf.sync_segments=true"}).get_bool("perf.sync_segments"));
 
@@ -396,6 +387,15 @@ TEST_SUITE("config") {
     TEST_CASE("bad_config names the key: unknown, wrong type, out of range") {
         TempDir dir;
         check_names(set_error("cache.nope=1"), "cache.nope");
+        // Retired by PROMOTION-READS (docs/architecture.md § 10.9).
+        for (const char* retired :
+             {"cache.io_threads", "cache.io_cpus", "cache.direct_io", "cache.staging_mib", "cache.staging_buffers"}) {
+            CAPTURE(retired);
+            const ConfigError e = set_error((std::string(retired) + "=1").c_str());
+            check_names(e, retired);
+            CHECK(std::string(e.what()).find("unknown key") != std::string::npos);
+            CHECK_FALSE(event_of(with_sets({}))["config"].contains(retired));
+        }
         check_names(
             error_of([&] { Config(options()).load_file(dir.write("u.json", R"({"cache": {"nope": 1}})")); }),
             "cache.nope");

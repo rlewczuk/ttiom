@@ -38,17 +38,6 @@ using cache::detail::MatrixKind;
 
 const char* const matrix_names[3] = {"gate", "up", "down"};
 
-class FileReader final : public cache::ExpertReader {
-public:
-    FileReader(const std::filesystem::path& path, bool direct) : reader_(path, direct) {}
-    std::span<const std::byte> read(std::uint64_t offset, std::size_t size, io::AlignedBuffer& buf) override {
-        return reader_.read_into(offset, size, buf);
-    }
-
-private:
-    io::DirectReader reader_;
-};
-
 std::vector<std::uint64_t> slot_bytes_of(const ExpertTable& table) {
     std::vector<std::uint64_t> bytes;
     for (const auto& layer : table.kinds) {
@@ -83,23 +72,12 @@ struct ExpertCache::State {
 
     void check_config() const {
         const std::size_t unit = std::lcm<std::size_t>(CodedPack::page_bytes, io::AlignedBuffer::alignment);
-        if (config.staging_bytes < unit) {
+        if (config.part_bytes < unit) {
             throw std::invalid_argument(
-                "Expert Cache: cache.staging_mib holds less than " + std::to_string(unit) + " bytes");
+                "Expert Cache: reader.part_kib holds less than " + std::to_string(unit) + " bytes");
         }
         if (config.write_bytes < CodedPack::page_bytes) {
             throw std::invalid_argument("Expert Cache: cache.write_kib is smaller than one page");
-        }
-        std::size_t largest = 0;
-        for (const auto& layer : table.kinds) {
-            for (const MatrixKind& k : layer) {
-                largest = std::max<std::size_t>(largest, k.bytes());
-            }
-        }
-        if (config.verify_checksums && config.staging_bytes < largest) {
-            throw std::invalid_argument(
-                "Expert Cache: cache.verify_checksums needs cache.staging_mib to hold a whole matrix (" +
-                std::to_string(largest) + " bytes)");
         }
     }
 
@@ -122,14 +100,9 @@ struct ExpertCache::State {
         }
     }
 
-    void start(cache::SlotWriter& w, cache::ExpertReader* r) {
+    void start(cache::SlotWriter& w, cache::ExpertReader& r) {
         writer = &w;
-        if (r == nullptr) {
-            owned_reader = std::make_unique<FileReader>(table.path, config.direct_io);
-            r = owned_reader.get();
-        }
-        reader = r;
-        pipeline = std::make_unique<cache::detail::Pipeline>(config, *writer, *reader);
+        pipeline = std::make_unique<cache::detail::Pipeline>(config, *writer, r);
     }
 
     void check_range(int layer, int expert) const {
@@ -222,7 +195,7 @@ struct ExpertCache::State {
     void absorb() {
         if (config.warn) {
             for (const std::string& notice : pipeline->take_pin_errors()) {
-                config.warn("io_cpus_ignored", notice);
+                config.warn("reader_cpus_ignored", notice);
             }
         }
         for (const placement::Eviction& e : evictions) {
@@ -277,9 +250,7 @@ struct ExpertCache::State {
     cache::detail::Residency residency;
     std::vector<SlotTensors> tensors;
     std::unique_ptr<cache::SlotWriter> owned_writer;
-    std::unique_ptr<cache::ExpertReader> owned_reader;
     cache::SlotWriter* writer = nullptr;
-    cache::ExpertReader* reader = nullptr;
     std::unordered_map<std::uint32_t, Pending> pending;
     std::vector<placement::Promotion> loads;
     std::vector<placement::Eviction> evictions;
@@ -288,10 +259,15 @@ struct ExpertCache::State {
     bool frozen = false;
     bool loads_started = false;
     std::uint32_t loads_cancelled = 0;                  // before start_initial_load()
-    std::unique_ptr<cache::detail::Pipeline> pipeline;  // declared last: its threads stop first
+    std::unique_ptr<cache::detail::Pipeline> pipeline;  // declared last: its thread stops first
 };
 
 std::vector<std::uint64_t> ExpertCache::slot_bytes(const CodedPack& pack) { return slot_bytes_of(make_table(pack)); }
+
+std::uint64_t ExpertCache::staging_bytes(const ExpertCacheConfig& config) {
+    return std::uint64_t{cache::detail::Pipeline::staging_buffers} *
+           cache::detail::Pipeline::part_unit(config.part_bytes);
+}
 
 placement::Budgets ExpertCache::budgets(
     ttnn::MeshDevice& device, const CodedPack& pack, const ExpertCacheConfig& config) {
@@ -315,7 +291,7 @@ ExpertCache::ExpertCache(
     const CodedPack& pack,
     const placement::Placement& placement,
     const ExpertCacheConfig& config,
-    cache::ExpertReader* reader) :
+    cache::ExpertReader& reader) :
     state_(std::make_unique<State>(make_table(pack), placement, config)) {
     State& s = *state_;
     const int layers = s.table.layers;
@@ -356,7 +332,7 @@ ExpertCache::ExpertCache(
     const placement::Placement& placement,
     const ExpertCacheConfig& config,
     cache::SlotWriter& writer,
-    cache::ExpertReader* reader) :
+    cache::ExpertReader& reader) :
     state_(std::make_unique<State>(make_table(pack), placement, config)) {
     State& s = *state_;
     s.tensors.resize(s.table.layers);

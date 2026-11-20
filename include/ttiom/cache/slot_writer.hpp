@@ -1,22 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The Expert Cache's two seams (002-ENGINE/CACHE): SlotWriter between the Promotion
-// pipeline and the device, ExpertReader between the pipeline and the Coded Pack file.
-// ExpertCache's host constructor takes both, so its rules are tested without a device.
+// pipeline and the device, ExpertReader between the pipeline and the Coded Pack file
+// (by default READER's Reader, 005-SSD-STREAMING/HOST-TIER/PROMOTION-READS). ExpertCache's
+// host constructor takes both, so its rules are tested without a device.
 
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 
-#include "ttiom/loader/io.hpp"
+namespace ttiom::reader {
+class Reader;
+}
 
 namespace ttiom::cache {
 
 // The device side of the Promotion protocol (docs/architecture.md § 5.3). wait_free, write
-// and ready run on an I/O thread, only while the write gate is open, one Promotion at a
-// time per lane; freed and made_hot run on the step thread inside commit(). An exception
+// and ready run on CACHE's thread, only while the write gate is open, one Promotion at a
+// time; freed and made_hot run on the step thread inside commit(). An exception
 // from wait_free, write or ready fails that Promotion.
 class SlotWriter {
 public:
@@ -39,17 +43,31 @@ public:
     virtual void made_hot(std::uint32_t id) = 0;
     // A ready Promotion that never became Hot (freeze, destruction): forget its E_ready.
     virtual void dropped(std::uint32_t /*id*/) {}
-    // The destructor's last call, after the I/O threads stopped: every CQ1 write has landed.
+    // The destructor's last call, after CACHE's thread stopped: every CQ1 write has landed.
     virtual void finish() {}
 };
 
-// Reads a byte range of the Coded Pack's file 0. Called from the I/O threads, concurrently.
+using Ticket = std::uint64_t;
+
+struct PartRead {
+    std::uint64_t bytes;  // fewer than dst's size: a short read; 0 after a cancel that dropped it
+    double read_ms;       // the pread's time
+};
+
+// Asynchronous reads of the Coded Pack's file 0, one per Promotion part. Called on CACHE's
+// thread only.
 class ExpertReader {
 public:
     virtual ~ExpertReader() = default;
-    // Reads [offset, offset + size) into buf (offset 4096-aligned, buf at least size bytes
-    // rounded up to 4096) and returns the bytes read, inside buf; fewer than size is a short read.
-    virtual std::span<const std::byte> read(std::uint64_t offset, std::size_t size, io::AlignedBuffer& buf) = 0;
+    // Starts reading [offset, offset + dst.size()) into dst; offset, dst and its size 4 KiB-aligned.
+    virtual Ticket submit(std::uint64_t offset, std::span<std::byte> dst) = 0;
+    // Once per ticket: blocks until it settled. A read error throws.
+    virtual PartRead wait(Ticket) = 0;
+    // Drops the read if it has not started; wait() is still called for it.
+    virtual void cancel(Ticket) = 0;
 };
+
+// The default: reads through the Reader at Promotion priority and byte class. The Reader outlives it.
+std::unique_ptr<ExpertReader> make_reader_expert_reader(reader::Reader&);
 
 }  // namespace ttiom::cache

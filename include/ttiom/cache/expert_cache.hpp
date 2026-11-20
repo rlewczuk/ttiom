@@ -3,7 +3,7 @@
 // The Expert Cache (002-ENGINE/CACHE): the device slots of the Hot Experts, the residency
 // map, and the Promotion pipeline that streams Coded Form pages from the Coded Pack into
 // the slots in the background. It carries out the Placement Policy's decisions and makes
-// none of its own. Members are called from the step thread; only its I/O threads work in
+// none of its own. Members are called from the step thread; only CACHE's thread works in
 // the background.
 
 #pragma once
@@ -27,20 +27,19 @@
 
 namespace ttiom {
 
-// The cache.* keys (ENGINE parses them). Sizes are in bytes, so that tests can go below
-// the keys' MiB and KiB.
+// The cache.* keys and CACHE's reader.* keys (ENGINE parses them). Sizes are in bytes, so
+// that tests can go below the keys' KiB.
 struct ExpertCacheConfig {
-    std::optional<std::uint64_t> budget_mib;           // cache.budget_mib; nullopt: "auto"; 0: no slots
-    std::uint64_t reserve_mib = 600;                   // cache.reserve_mib, kept free under "auto"
-    std::size_t staging_bytes = std::size_t{1} << 20;  // cache.staging_mib × 2^20
-    bool direct_io = true;                             // cache.direct_io
-    std::uint32_t staging_buffers = 4;                 // cache.staging_buffers, per I/O lane
-    std::uint32_t io_threads = 1;                      // cache.io_threads: lanes of one reader and one writer
+    std::optional<std::uint64_t> budget_mib;  // cache.budget_mib; nullopt: "auto"; 0: no slots
+    std::uint64_t reserve_mib = 600;          // cache.reserve_mib, kept free under "auto"
+    // reader.part_kib × 1024: a Promotion part, floored to whole 69,632-byte units (pages and
+    // 4 KiB blocks); each of the 4 staging buffers holds one.
+    std::uint64_t part_bytes = std::uint64_t{4} << 20;
     bool verify_checksums = false;                     // cache.verify_checksums
     std::size_t write_bytes = std::size_t{256} << 10;  // cache.write_kib × 1024: the most one write call carries
-    std::vector<int> io_cpus{1};                       // cache.io_cpus; empty: the I/O threads are not pinned
+    std::vector<int> cpus{};                           // reader.cpus: CACHE's thread; empty: not pinned
     // Called on the step thread, inside commit() or wait_initial_load(); ENGINE connects its Notices.
-    // Codes: promotion_failed (layer, expert, cause), io_cpus_ignored (an I/O thread not pinned as asked).
+    // Codes: promotion_failed (layer, expert, cause), reader_cpus_ignored (CACHE's thread not pinned as asked).
     std::function<void(std::string_view code, std::string_view message)> warn{};
 };
 
@@ -75,39 +74,41 @@ public:
     static placement::Budgets budgets(ttnn::MeshDevice&, const CodedPack&, const ExpertCacheConfig&);
     // The slot bytes alone, from the pack.
     static std::vector<std::uint64_t> slot_bytes(const CodedPack&);
+    // The host bytes of CACHE's Promotion staging: 4 buffers of one Promotion part, cache.part_bytes floored to
+    // whole 69,632 B units (at least one). The memory ledger's Promotion staging entry (§ 10.8).
+    static std::uint64_t staging_bytes(const ExpertCacheConfig&);
 
     // Allocates placement.slots[l] slots per layer and matrix for the Coded Pack's pages
-    // (docs/architecture.md § 5.2, § 5.3 From the Coded Pack), then starts the I/O threads;
+    // (docs/architecture.md § 5.2, § 5.3 From the Coded Pack), then starts CACHE's thread;
     // writes go through CQ1. Throws std::runtime_error when the experts of a (layer, matrix)
-    // differ in page count or size, or the slots do not fit. Keep the device and the pack
-    // alive while it lives. A null reader reads the pack's file; another one (a benchmark's)
-    // outlives the cache.
+    // differ in page count or size, or the slots do not fit. Keep the device, the pack and
+    // the reader (of the pack's file 0) alive while it lives.
     ExpertCache(
         ttnn::MeshDevice&,
         const CodedPack&,
         const placement::Placement&,
         const ExpertCacheConfig&,
-        cache::ExpertReader* reader = nullptr);
+        cache::ExpertReader& reader);
     // Without a device: the slots exist only in the residency map, and every device call
-    // goes to writer. A null reader reads the pack's file. Both outlive the cache.
+    // goes to writer. Both outlive the cache.
     ExpertCache(
         const CodedPack&,
         const placement::Placement&,
         const ExpertCacheConfig&,
         cache::SlotWriter& writer,
-        cache::ExpertReader* reader = nullptr);
+        cache::ExpertReader& reader);
     ExpertCache(const ExpertCache&) = delete;
     ExpertCache& operator=(const ExpertCache&) = delete;
-    // Cancels everything, joins the I/O threads, runs start_initial_load's done if it has not run
+    // Cancels everything, joins CACHE's thread, runs start_initial_load's done if it has not run
     // yet, then finishes CQ1 before the slots are freed.
     ~ExpertCache();
 
     // Queues Placement::loads in their order, but for loads cancelled (or frozen) before it, and
-    // returns at once. done runs once, on an I/O thread (or on the step thread when the last
+    // returns at once. done runs once, on CACHE's thread (or on the step thread when the last
     // load is cancelled there, or at once with no loads, or in the destructor, which counts the
     // loads it cancels as failed and returns after done has), when every load has finished,
     // failed or been cancelled; it counts the loads cancelled before this call as failed. done
-    // must not throw: it runs on an I/O thread or in a destructor.
+    // must not throw: it runs on CACHE's thread or in a destructor.
     void start_initial_load(std::function<void(const InitialLoadReport&)> done = {});
     // Blocks until every load has finished and done has returned, then commits like commit():
     // the loads, and anything else finished or applied by then. Their Results come with the next
@@ -115,7 +116,7 @@ public:
     // writes are paused (it would never return) or before start_initial_load().
     void wait_initial_load();
 
-    // The write gate: closed, the I/O threads start no tt-metal call; pause_writes() returns
+    // The write gate: closed, CACHE's thread starts no tt-metal call; pause_writes() returns
     // once every call in progress has returned. Open at construction.
     void pause_writes();
     void resume_writes();

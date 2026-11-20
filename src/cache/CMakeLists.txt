@@ -11,6 +11,7 @@ target_sources(libttiom
         expert_table.hpp
         pipeline.cpp
         pipeline.hpp
+        reader_expert_reader.cpp
         residency.cpp
         residency.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/cache/expert_cache.hpp

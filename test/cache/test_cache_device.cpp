@@ -47,7 +47,7 @@ namespace {
 
 ExpertCacheConfig device_config() {
     ExpertCacheConfig config;
-    config.io_cpus = {};
+    config.cpus = {};
     return config;
 }
 
@@ -186,10 +186,12 @@ TEST_SUITE("device") {
             {{0, 0}, {1, 0}, {2, 0}, {3, 0}, {0, 1}, {1, 1}, {2, 1}, {3, 1}, {0, 2}, {1, 2}, {2, 2}, {3, 2}});
         const auto before = allocated();
         // The cache reads the pack from memory, so that it does not wait on O_DIRECT reads of the fixtures' disk
-        // (21.6 s with /v/data2 saturated; 002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO). FileReader stays covered by
-        // host_cache and "the initial load…".
-        MemoryReader reader(fixture(kCodedPackFile));
-        ExpertCache cache(device(), coded_pack(), placement, device_config(), &reader);
+        // (21.6 s with /v/data2 saturated; 002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO). The real Reader stays covered by
+        // host_cache and "the initial load…". For the "Existing rules kept" criterion, the device cases that read the
+        // slots through a real Reader (RealReader) are "the initial load…", "with cache.budget_mib = 0…" and "slot
+        // tensors are UINT32…"; this case, "fence: …" and "repeat child: …" keep this FakeReader for speed.
+        FakeReader reader;
+        ExpertCache cache(device(), coded_pack(), placement, device_config(), reader);
         const auto constructed = allocated();
         CHECK(constructed.first > before.first);
         CHECK(constructed.second == before.second);
@@ -206,7 +208,8 @@ TEST_SUITE("device") {
             }
         }
         const auto placement = make_placement({7, 7, 7, 7}, loads);
-        ExpertCache cache(device(), coded_pack(), placement, device_config());
+        RealReader real;
+        ExpertCache cache(device(), coded_pack(), placement, device_config(), real);
         std::mutex mu;
         std::vector<InitialLoadReport> reports;
         const auto start = Clock::now();
@@ -283,7 +286,8 @@ TEST_SUITE("device") {
         p.spare.resize(kLayers);
 
         const auto before = allocated();
-        ExpertCache cache(device(), coded_pack(), p, config);
+        RealReader real;
+        ExpertCache cache(device(), coded_pack(), p, config, real);
         CHECK(allocated() == before);
         int calls = 0;
         cache.start_initial_load([&](const InitialLoadReport& r) {
@@ -326,8 +330,8 @@ TEST_SUITE("device") {
         constexpr int layer = 3;
         constexpr int needed = 50, most = 200;
         const std::size_t gate_bytes = coded_record(layer, 0, 0)["size"].get<std::size_t>();
-        MemoryReader reader(fixture(kCodedPackFile));
-        ExpertCache cache(device(), coded_pack(), make_placement({0, 0, 0, 1}, {{layer, 0}}), device_config(), &reader);
+        FakeReader reader;
+        ExpertCache cache(device(), coded_pack(), make_placement({0, 0, 0, 1}, {{layer, 0}}), device_config(), reader);
         cache.start_initial_load();
         cache.wait_initial_load();
         REQUIRE(cache.commit().size() == 1);
@@ -418,7 +422,8 @@ TEST_SUITE("device") {
     TEST_CASE("slot tensors are UINT32 ROW_MAJOR [1, S, P, 272] of 1,088-B pages, slot s at s * matrix bytes") {
         // Layer 0: three slots loaded in order; slot s of each matrix is BufferRegion(s * bytes, bytes).
         const auto placement = make_placement({3, 1, 0, 2}, {{0, 7}, {0, 3}, {0, 30}, {1, 4}});
-        ExpertCache cache(device(), coded_pack(), placement, device_config());
+        RealReader real;
+        ExpertCache cache(device(), coded_pack(), placement, device_config(), real);
         cache.start_initial_load();
         cache.wait_initial_load();
         REQUIRE(cache.commit().size() == 4);
@@ -491,10 +496,9 @@ TEST_SUITE("repeat-child") {
             return;
         }
         ExpertCacheConfig config = device_config();
-        config.io_threads = 2;
         // From memory, as in the 500-change case (5.0 s with /v/data2 saturated; 002-ENGINE/TESTS-SLOW-UNDER-DATA2-IO).
-        MemoryReader reader(fixture(kCodedPackFile));
-        ExpertCache cache(device(), coded_pack(), repeat_placement(), config, &reader);
+        FakeReader reader;
+        ExpertCache cache(device(), coded_pack(), repeat_placement(), config, reader);
         cache.start_initial_load();
         cache.wait_initial_load();
         cache.freeze();

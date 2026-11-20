@@ -39,6 +39,7 @@
 #include "ttiom/loader/coded_pack.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/ops/mxfp4_matmul.hpp"
+#include "ttiom/reader/reader.hpp"
 
 using namespace ttiom;
 using namespace ttiom::test::devexp;
@@ -187,7 +188,9 @@ void check_layer(int layer, const std::vector<Call>& layer_calls, Totals& totals
                  static_cast<placement::Expert>(group[i]),
                  -1});
         }
-        ExpertCache cache(device(), coded_pack(), placement, ExpertCacheConfig{});
+        reader::Reader reader(reader::ReaderFiles{.coded = {model_path() / "coded-pack.gguf"}}, {});
+        const auto expert_reader = cache::make_reader_expert_reader(reader);
+        ExpertCache cache(device(), coded_pack(), placement, ExpertCacheConfig{}, *expert_reader);
         cache.start_initial_load();
         const std::map<int, Expert> emu = decode_coded_experts(coded_pack(), layer, group);  // meanwhile
         cache.wait_initial_load();
@@ -390,7 +393,9 @@ TEST_SUITE("model") {
                      -1});
             }
         }
-        ExpertCache cache(device(), coded_pack(), placement, ExpertCacheConfig{});
+        reader::Reader reader(reader::ReaderFiles{.coded = {model_path() / "coded-pack.gguf"}}, {});
+        const auto expert_reader = cache::make_reader_expert_reader(reader);
+        ExpertCache cache(device(), coded_pack(), placement, ExpertCacheConfig{}, *expert_reader);
         cache.start_initial_load();
         cache.wait_initial_load();
         for (const int l : kLossless) {

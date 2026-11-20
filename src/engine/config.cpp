@@ -75,14 +75,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"memory.cap_mib", Kind::budget, "auto", 1},
         {"cache.budget_mib", Kind::budget, "auto"},
         {"cache.reserve_mib", Kind::integer, 600},
-        // 1 MiB reads keep ≤ 8 requests of 128 KiB ahead of a cold Engram row read on the SSD (16 MiB: ≈ 128,
-        // which made a cold Decode step wait ≈ 11 ms for layer 1's rows; docs/PERF.md § Components).
-        {"cache.staging_mib", Kind::integer, 1, 1},
-        {"cache.direct_io", Kind::boolean, true},
-        {"cache.staging_buffers", Kind::integer, 4, 1},
-        {"cache.io_threads", Kind::integer, 1, 1},
         {"cache.verify_checksums", Kind::boolean, false},
-        {"cache.io_cpus", Kind::cpulist, nullptr},
         {"cache.write_kib", Kind::integer, 256, 1},
         {"reader.cpus", Kind::cpulist, nullptr},
         {"reader.depth", Kind::depth_list, "auto"},
@@ -167,7 +160,7 @@ std::string format_cpu_list(std::vector<int> cpus) {
 
 struct CpuDefaults {
     int step_cpu;
-    std::string io_cpus, host_cpus, aux_cpus, engram_cpus, service_cpus;
+    std::string host_cpus, aux_cpus, engram_cpus, service_cpus;
 };
 
 // docs/architecture.md § 2, the rule over the topology.
@@ -183,18 +176,14 @@ CpuDefaults cpu_defaults(const CpuTopology& topology) {
     }
     const bool smt = std::any_of(cores.begin(), cores.end(), [](const auto& c) { return c.size() > 1; });
     const int step = cores[0][0];
-    std::vector<int> io;
-    std::size_t pool_from = 1;
-    if (cores.size() >= 3) {
-        io.push_back(cores[1][0]);
-        pool_from = 2;
-    }
+    // From 3 cores on, core 1 is the service core (below).
+    const std::size_t pool_from = cores.size() >= 3 ? 2 : 1;
     std::vector<int> host, aux, engram;
     for (std::size_t i = pool_from; i < cores.size(); ++i) {
         host.push_back(cores[i][0]);
         engram.insert(engram.end(), cores[i].begin() + 1, cores[i].end());
     }
-    // Over 8 cores the pool also takes the second CPU of the step and I/O cores (prefill's Cold FFN is
+    // Over 8 cores the pool also takes the second CPU of the step and service cores (prefill's Cold FFN is
     // compute-bound); they leave threads.aux_cpus, so CQ0's spinning reader never shares a logical CPU with a worker.
     const std::size_t sibling_cores = smt && cores.size() > 8 ? pool_from : 0;
     for (std::size_t i = 0; i < sibling_cores; ++i) {
@@ -229,13 +218,7 @@ CpuDefaults cpu_defaults(const CpuTopology& topology) {
                 aux, [&](int cpu) { return std::find(service.begin(), service.end(), cpu) != service.end(); });
         }
     }
-    return {
-        step,
-        format_cpu_list(io),
-        format_cpu_list(host),
-        format_cpu_list(aux),
-        format_cpu_list(engram),
-        format_cpu_list(service)};
+    return {step, format_cpu_list(host), format_cpu_list(aux), format_cpu_list(engram), format_cpu_list(service)};
 }
 
 // The reason a raw value does not fit the key's kind, or "" with `raw` coerced to its stored form.
@@ -376,7 +359,6 @@ Config::Config(const ConfigOptions& options) : fake_(options.fake) {
 
     const CpuDefaults cpus = cpu_defaults(options.topology ? *options.topology : read_cpu_topology());
     entries_.at("threads.step_cpu").value = cpus.step_cpu;
-    entries_.at("cache.io_cpus").value = cpus.io_cpus;
     entries_.at("host.cpus").value = cpus.host_cpus;
     entries_.at("threads.aux_cpus").value = cpus.aux_cpus;
     entries_.at("engram.cpus").value = cpus.engram_cpus;

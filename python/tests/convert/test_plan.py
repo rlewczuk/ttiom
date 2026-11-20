@@ -568,7 +568,10 @@ def _hash(ck_dir, ista_dir, profile=None) -> str:
     return plan_mod.plan_hash(plan_mod.make_plan(ck, ista, profile), ck, ista)
 
 
-def test_plan_hash_is_stable(mini_plan, mini_checkpoint, mini_ista, checkpoint, ista):
+def test_plan_hash_is_stable(mini_plan, mini_checkpoint, mini_ista, checkpoint, ista, monkeypatch):
+    # The converter string names git HEAD, which a commit in this checkout may move during the run: pin it here and in
+    # the subprocess, so only the rest of the plan hash is compared across processes and hash seeds.
+    monkeypatch.setattr(plan_mod, "converter", lambda: mini_plan.converter)
     start = time.perf_counter()
     first = _hash(mini_checkpoint, mini_ista)
     elapsed = time.perf_counter() - start
@@ -576,14 +579,14 @@ def test_plan_hash_is_stable(mini_plan, mini_checkpoint, mini_ista, checkpoint, 
     assert plan_mod.plan_hash(mini_plan, checkpoint, ista) == first
     assert elapsed <= 2.0, f"make_plan and plan_hash on the mini sources took {elapsed:.2f} s"
     code = (
-        "import sys; from ttiom.convert.plan import make_plan, plan_hash;"
-        "from ttiom.convert.sources import Checkpoint, Ista;"
+        "import sys; import ttiom.convert.plan as P; from ttiom.convert.plan import make_plan, plan_hash;"
+        "P.converter = lambda: sys.argv[3]; from ttiom.convert.sources import Checkpoint, Ista;"
         "ck, ista = Checkpoint(sys.argv[1]), Ista(sys.argv[2]);"
         "print(plan_hash(make_plan(ck, ista), ck, ista))"
     )
     env = {**os.environ, "PYTHONHASHSEED": "123"}
     out = subprocess.run(
-        [sys.executable, "-c", code, str(mini_checkpoint), str(mini_ista)],
+        [sys.executable, "-c", code, str(mini_checkpoint), str(mini_ista), mini_plan.converter],
         capture_output=True,
         text=True,
         env=env,

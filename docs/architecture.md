@@ -12,21 +12,49 @@ One component per Sub-issue. "Calls" lists the components whose code it calls; e
 
 | Component (Sub-issue) | Namespace | Main classes and functions | Directories | Config keys | Owns | Calls |
 |---|---|---|---|---|---|---|
-| LOADER (`002-ENGINE/LOADER`) | `ttiom`, `ttiom::gguf`, `ttiom::io` | `ttiom::gguf::Reader`, `ttiom::ModelDir`, `DevicePack`, `CodedPack`, `IstaGguf`, `EngramFile`, `ttiom::io::DirectReader`, `io::AlignedBuffer`, `TensixFormat`, `PackTensor` | `include/ttiom/loader/`, `src/loader/` | `model_dir`, `memory.lock_host_variants` (ENGINE's keys, read here) | the Model Directory's files, the mapped and locked Host Variants, direct-I/O reads | — |
+| LOADER (`002-ENGINE/LOADER`) | `ttiom`, `ttiom::gguf`, `ttiom::io` | `ttiom::gguf::Reader`, `ttiom::ModelDir`, `DevicePack`, `CodedPack`, `HostPack`, `IstaGguf`, `EngramFile`, `ttiom::io::DirectReader`, `io::AlignedBuffer`, `TensixFormat`, `PackTensor` | `include/ttiom/loader/`, `src/loader/` | `model_dir` (ENGINE's key, read here) | the Model Directory's files and their checks, the packs' expert ranges, direct-I/O reads; no Host Variant is mapped or locked (§ 10.5) | — |
 | TOKENIZER (`002-ENGINE/TOKENIZER`) | `ttiom` | `ttiom::Tokenizer`, `Tokenizer::Decoder` | `include/ttiom/tokenizer.hpp`, `src/tokenizer/` | — | vocabulary, merges, special tokens | LOADER |
-| HOSTEXP (`002-ENGINE/HOSTEXP`) | `ttiom::host` | `ttiom::host::ThreadPool`, `ttiom::host::ColdExpertFfn`, `ColdPick`, `parse_cpu_list` | `include/ttiom/host/`, `src/host/`, `src/host/ggml/` | `host.*` | the Cold Expert pool and its CPUs; the Host Variant kernels | LOADER |
+| HOSTEXP (`002-ENGINE/HOSTEXP`) | `ttiom::host` | `ttiom::host::ThreadPool`, `ttiom::host::ColdExpertFfn`, `ColdPick`, `parse_cpu_list`; `HostForm`, `HostKernel`, `make_host_form` (§ 10.5) | `include/ttiom/host/`, `src/host/`, `src/host/ggml/` | `host.*` | the Cold Expert pool and its CPUs; the Host-form seam and the Host Forms' kernels over Host Cache slots | LOADER |
 | DENSE (`002-ENGINE/DENSE`) | `ttiom::dense` | `ttiom::dense::LayerStack` with `MoeHook` and `EngramHook`, `Hook`, `Context`, `Step`, `MoeInput`, `MoeDeviceInput`, `Sampling`, `Config`, `DeviceConfig`, `open_device`, `move_other_threads` | `include/ttiom/dense/`, `src/dense/` | `context_length`, `prefill.chunk_tokens`, `device.*` (ENGINE's keys, read here) | device open (§ 1.3), the dense weights, the KV cache, the step's device work and its traces, the MoE hook and Engram hook interfaces, sampling | LOADER, ROUNDING; MOE and ENGRAM through the hooks |
 | ROUNDING (`002-ENGINE/ROUNDING`) | `ttiom::ops` | `ttiom::ops::round_fp8_e4m3`, `ttiom::ops::round_fp4_e2m1`, `Fp4Scale` | `include/ttiom/ops/`, `src/ops/rounding/` | — | the rounding device ops and their kernels | — |
 | POLICY (`002-ENGINE/POLICY`) | `ttiom::placement` | `ttiom::placement::Policy`, `StrataPolicy`, `StaticPolicy`, `UsageProfile`, `TraceRecorder`, `TraceReader`, `Config`, `make_policy` | `include/ttiom/placement/`, `src/placement/` | `placement.*` | Promotion and Eviction decisions, slot counts, the Usage Profile files, the routing trace | — |
-| CACHE (`002-ENGINE/CACHE`) | `ttiom` | `ttiom::ExpertCache`, `ExpertCacheConfig`, `SlotTensors` | `include/ttiom/cache/`, `src/cache/` | `cache.*` | the Expert Cache allocation (the last device allocation), residency, the Promotion pipeline and its I/O thread, CQ1 | LOADER, POLICY (types only) |
+| CACHE (`002-ENGINE/CACHE`) | `ttiom` | `ttiom::ExpertCache`, `ExpertCacheConfig`, `SlotTensors` | `include/ttiom/cache/`, `src/cache/` | `cache.*` | the Expert Cache allocation (the last device allocation), residency, the Promotion pipeline and its I/O thread, whose source is the reader's parts or a pinned Host Cache copy (§ 5.3), CQ1 | LOADER, POLICY (types only); READER (§ 10.4) |
 | DEVEXP (`002-ENGINE/DEVEXP`) | `ttiom` | `ttiom::HotExpertFfn`, `HotPick` (§ 5.4) | `include/ttiom/devexp/`, `src/devexp/` | — | the Hot Expert FFN op and its buffers | CACHE (`SlotTensors`), ROUNDING, MXFP4-MATMUL |
 | MXFP4-MATMUL (`004-IQUANTS/OP-MXFP4-MATMUL`) | `ttiom::ops` | `ttiom::ops::mxfp4_matmul`, `Mxfp4Mode` | `include/ttiom/ops/mxfp4_matmul.hpp`, `src/ops/mxfp4_matmul/` | — | the Coded Form decode-and-matmul op and its kernels | — |
-| MOE (`002-ENGINE/MOE`) | `ttiom` | `ttiom::MoeStep` (implements `MoeHook`), `MoeOptions` | `include/ttiom/moe/`, `src/moe/` | `reproducible` (ENGINE's key, read here) | the Hot/Cold split, the combine order, swap ticks, the `ExpertCache` and `Policy` instances | DENSE (hook types), POLICY, CACHE, DEVEXP, HOSTEXP |
+| MOE (`002-ENGINE/MOE`) | `ttiom` | `ttiom::MoeStep` (implements `MoeHook`), `MoeOptions` | `include/ttiom/moe/`, `src/moe/` | `reproducible`, `prefill.stream_slots` (ENGINE's keys, read here); `moe.*` | the Hot/Host/Offline split and the miss path (§ 10.6), the combine order, swap ticks, the `ExpertCache`, `HostCache` and `Policy` instances (the `HostForm` and the `Reader` are ENGINE's, passed in) | DENSE (hook types), POLICY, CACHE, DEVEXP, HOSTEXP; HOST-CACHE, READER (§ 10) |
 | ENGRAM (`002-ENGINE/ENGRAM`) | `ttiom::engram` | `ttiom::engram::EngramStage` (implements `EngramHook`), `Hasher`, `SessionHashers`, `RowReader`, `Config`, `Timings` | `include/ttiom/engram/`, `src/engram/` | `engram.*` | n-gram hashing, Engram row reads and their threads, the device Engram add | LOADER, ROUNDING, DENSE (hook types) |
-| ENGINE (`002-ENGINE/ENGINE`) | `ttiom::engine` | `ttiom::engine::Backend`, `DeviceBackend`, `FakeBackend`, `Engine`, `Config`, `Codec`; `app/main.cpp` | `include/ttiom/engine/`, `src/engine/`, `app/` | ENGINE's own keys (`model_dir`, `context_length`, `reproducible`, `step_timeout_ms`, `device.*`, `prefill.*`, `memory.*`, `threads.*`, `log.*`) and the key table | the MeshDevice handle, the step thread (main thread) and its loop, startup order, config keys, Usage Profile saves, the step timeout and failure path | TOKENIZER, MOE, ENGRAM, DENSE (`open_device`, `move_other_threads`); through them POLICY, CACHE, HOSTEXP, LOADER |
+| ENGINE (`002-ENGINE/ENGINE`) | `ttiom::engine` | `ttiom::engine::Backend`, `DeviceBackend`, `FakeBackend`, `Engine`, `Config`, `Codec`, `MemoryLedger` (§ 10.8), the hardware-defaults table (§ 10.9); `app/main.cpp` | `include/ttiom/engine/`, `src/engine/`, `app/` | ENGINE's own keys (`model_dir`, `context_length`, `reproducible`, `step_timeout_ms`, `device.*`, `prefill.*`, `memory.*`, `threads.*`, `log.*`) and the key table | the MeshDevice handle, the step thread (main thread) and its loop, startup order, config keys, Usage Profile saves, the step timeout and failure path; the `HostForm` and `Reader` instances, made at startup before the device opens and passed to MOE (§ 10) | TOKENIZER, MOE, ENGRAM, DENSE (`open_device`, `move_other_threads`); through them POLICY, CACHE, HOSTEXP, LOADER; HOSTEXP (`make_host_form`), READER and POLICY (`host_classes`) at startup (§ 10) |
+
+**Three-tier rows** (`005-SSD-STREAMING`, § 10). One row per Sub-issue of `.cswd/issues/005-SSD-STREAMING/plan.md` § Sub-issues and per part of HOST-TIER's § Split. A Sub-issue that extends a component of the table above names it and keeps its namespace and directories, so only READER and HOST-CACHE add header directories. Every callee belongs to a Sub-issue the caller depends on, directly or transitively, HOST-TIER's parts counting as HOST-TIER and ordered by HOST-TIER's § Split; the components of `002-ENGINE` and `004-IQUANTS` are done.
+
+| Sub-issue (component) | Namespace | Main classes and functions | Directories | Config keys | Owns | Calls |
+|---|---|---|---|---|---|---|
+| HOST-TIER/HOST-PACK (extends LOADER; CONVERT) | `ttiom`; Python `ttiom.convert.host` | `ttiom::HostPack` (record ranges, the Host Pack's checks); `ttiom-convert host-pack` | `include/ttiom/loader/host_pack.hpp`, `src/loader/host_pack.cpp`; `python/src/ttiom/convert/host.py` | — | the Host Pack's writer, reader and checks (`docs/formats.md` § Host Pack) | LOADER |
+| HOST-TIER/READER (READER; extends ENGINE, CACHE) | `ttiom::reader` | `Reader`, `ReadRequest`, `ReadResult`, `ReaderConfig`, `Priority`, `ByteClass`, `Pack`; the command `ttiom --calibrate-reader` | `include/ttiom/reader/`, `src/reader/`; `src/engine/`, `src/cache/` | `reader.*` but the Replica keys; `engram.cpus`' default | the drive pools and every O_DIRECT expert read, the calibration files (§ 10.4); ENGINE's startup step `reader`, which makes the `Reader`; CACHE's Promotion reads through it (decision 8) | LOADER |
+| HOST-TIER/REPLICAS (READER) | `ttiom::reader` | `Replicas` | `include/ttiom/reader/replicas.hpp`, `src/reader/` | `reader.replica_dirs`, `reader.replica_choice`, `reader.demand_split` | the Replica check, the copy choice, the shared-link flags | READER, LOADER |
+| HOST-TIER/MEM-LEDGER (extends ENGINE) | `ttiom::engine`; `ttiom::placement` | `engine::MemoryLedger`; `placement::host_classes` | `src/engine/memory_ledger.{hpp,cpp}`; `src/placement/host_classes.cpp` | `memory.cap_mib` | the cap, the ledger and its print, the startup step `memory` (§ 10.8) | POLICY |
+| HOST-TIER/HOST-CACHE (HOST-CACHE) | `ttiom` | `HostCache`, `HostCacheConfig`, `HostSlot`, `HostCacheLoadReport` | `include/ttiom/hostcache/`, `src/hostcache/` | `memory.lock_host_variants` (ENGINE's key, read here) | the region, map, states, flags, reserve and fill, the fill thread (§ 10.3) | READER, POLICY (types) |
+| HOST-TIER/HOST-FORM (extends HOSTEXP, ENGINE) | `ttiom::host` | `HostForm`, `HostKernel`, `make_host_form`; the IQ2_XS form | `include/ttiom/host/host_form.hpp`, `src/host/`, `src/engine/` | — | the seam and the IQ2_XS form on Host Pack records; ENGINE's `make_host_form` call at startup and the form's numbers for the ledger and the Host Cache; the end of the ISTA mapping (§ 10.5) | LOADER, MEM-LEDGER, HOST-CACHE |
+| HOST-TIER/OFFLINE-MISS (extends MOE) | `ttiom`, `ttiom::moe` | the three-way split, leases, demand reads, waves; `moe::HostSeam` and `moe::ReaderSeam` beside `ColdSeam` for fakes; the tier and stall counters | `src/moe/` | — (opens `moe.*`) | the miss path and its counters (§ 10.6) | HOST-CACHE, READER, HOSTEXP |
+| HOST-TIER/MXFP4-KERNEL (extends HOSTEXP) | `ttiom::host` | the MXFP4 form and its kernel | `src/host/` | `host.form` | the MXFP4 Host Form (§ 10.5) | LOADER |
+| HOST-TIER/PROMOTE-FROM-RAM (extends CACHE, MOE) | `ttiom` | `ExpertCache::apply` with pinned Host copies | `src/cache/`, `src/moe/` | — | Promotions uploaded from a Host Cache copy (§ 5.3) | READER, HOST-CACHE |
+| POLICY-IFACE (extends POLICY, MOE) | `ttiom::placement`, `ttiom` | the types of § 10.2; `static` and `strata` in three tiers; trace 2.1 | `include/ttiom/placement/`, `src/placement/`, `src/moe/`, `test/placement/sweep.{hpp,cpp}` | — | the Host Cache's decisions at the tick, the fill order, Reproducible Mode's fill wait | HOST-CACHE, READER, CACHE, POLICY |
+| TRACE-REPLAY (extends POLICY's tests) | `ttiom::placement::sweep` | `sweep::replay`, `placement_sweep`, the oracle's Host Cache emulation | `test/placement/`, `test/data/placement/` | the replay's grid keys `host.bytes`, `host.form`, `host.reserve_floor` (not engine keys) | three-tier replay, felt wait, gate-mass share | POLICY |
+| POLICY-TIERED (extends POLICY) | `ttiom::placement` | `TieredPolicy`, `TieredConfig`; `TieredOracle` | `include/ttiom/placement/`, `src/placement/tiered_policy.cpp`, `test/placement/` | `placement.policy` `tiered`, `placement.tiered.*` | the `tiered` decisions | POLICY |
+| LOOKAHEAD (extends POLICY, MOE) | `ttiom::placement`, `ttiom` | the per-layer Policy entry point, the router copies, the predictor | `include/ttiom/placement/policy.hpp`, `src/placement/`, `src/moe/` | `placement.lookahead.*` | the hints and their prefetches and cancels | POLICY, HOST-CACHE, READER, LOADER |
+| PREFILL-STREAM (extends MOE) | `ttiom` | the chunk-step stream path | `src/moe/`, `src/host/`, `src/cache/` | `prefill.stream_slots` (ENGINE's key, read by MOE) | stream slots and their counters (§ 10.7) | HOST-CACHE, READER, HOSTEXP |
+| PREFILL-WINDOW (extends ENGINE) | `ttiom::engine` | the chunk size per chunk turn | `src/engine/scheduler.{hpp,cpp}`, `src/engine/config.cpp` | `prefill.shared_chunk_tokens`; `prefill.stream_slots`' "auto" rule | chunk growth | MOE |
+| DEVICE-WINDOW (extends CACHE, MOE, DEVEXP) | `ttiom` | the device streaming window | `src/cache/`, `src/moe/`, `src/devexp/tables.{hpp,cpp}` | `prefill.device_window*` | window slots and their in-step fences | CACHE, DEVEXP, HOST-CACHE |
+| LAYER-SKIP (extends DENSE) | `ttiom::dense` | the chunk loop's layer skip | `src/dense/layer_stack.cpp`, `src/dense/step_tables.cpp` | `prefill.layer_skip` | — | MOE |
+| BATCH-STREAM (extends MOE, ENGINE) | `ttiom`, `ttiom::engine` | union reads and waves at 32 rows, per-row tiers, the alternation under streaming | `src/moe/moe_step.cpp`, `src/engine/scheduler.hpp`, `src/engine/engine.cpp`, `python/src/ttiom/eval/batch.py` | — | per-Session tier and stall counters | HOST-CACHE, POLICY |
+| OFFLINE-SKIP (extends MOE, DENSE; EVAL) | `ttiom`; Python `ttiom.eval` | the skip rule and substitution | `src/moe/skip.{hpp,cpp}`, `src/dense/routing.{hpp,cpp}`, `python/src/ttiom/eval/` | `moe.skip.*` | skip sets, teacher-forced NLL | DENSE |
+| BENCH-HARNESS (EVAL) | Python `ttiom.eval` | the cgroup runner, matrix driver, A-B-B-A runner, report tables | `python/src/ttiom/eval/`, `python/src/ttiom/client/` | — (sets the engine's keys) | the benchmark tools | ENGINE (through `ttiom.client`) |
+| POLICY-ADOPT (extends POLICY) | `ttiom::placement` | the adopted `tiered` options | `src/placement/`, `test/data/placement/` | new `placement.tiered.*` options | — | POLICY |
+
+**Decision 20: three-tier code goes into the components it extends, with two new ones.** *Why:* the reader and the Host Cache are new objects with their own headers; everything else (the Host Pack's reader, the forms, the miss path, the ledger, the policies) extends a component whose seam it changes, so its tests stay where that component's are. *Rejected:* one new component per Sub-issue (a header directory per Sub-issue, and the seams of MOE and HOSTEXP split across them).
 
 - **Names.** The interface names of the Epic plan and the sibling Specs are used verbatim. LOADER's Spec puts its headers "under `include/ttiom/`" without a directory: they go in `include/ttiom/loader/` (`gguf.hpp`, `io.hpp`, `model_dir.hpp`, `device_pack.hpp`, `ista.hpp`, `engram_file.hpp`), so no two components share a header directory. `TOKENIZER` keeps the single header its Spec names.
-- **Config key prefixes** are the owners' (`002-ENGINE/plan.md` decision 19): `placement.*` POLICY, `cache.*` CACHE, `host.*` HOSTEXP, `engram.*` ENGRAM, everything else ENGINE. New keys this document adds are under their owner's prefix and listed in `docs/engine.md` by ENGINE: `device.trace_region_mib`, `threads.step_cpu`, `threads.aux_cpus` (ENGINE), `cache.io_cpus`, `cache.write_kib` (CACHE), `engram.cpus` (ENGRAM) (§ 2).
+- **Config key prefixes** are the owners' (`002-ENGINE/plan.md` decision 19): `placement.*` POLICY, `cache.*` CACHE, `host.*` HOSTEXP, `engram.*` ENGRAM, `reader.*` READER and `moe.*` MOE (§ 10.9), everything else ENGINE. New keys this document adds are under their owner's prefix and listed in `docs/engine.md` by ENGINE: `device.trace_region_mib`, `threads.step_cpu`, `threads.aux_cpus` (ENGINE), `cache.io_cpus`, `cache.write_kib` (CACHE), `engram.cpus` (ENGRAM) (§ 2). The three tiers add `reader.*` (READER; the Replica keys REPLICAS's), `moe.*` (MOE), `memory.cap_mib` (ENGINE, MEM-LEDGER), `host.form` (HOSTEXP) and `placement.tiered.*` (POLICY), retire `cache.io_cpus` and four other `cache.*` keys, and give `memory.lock_host_variants` to HOST-CACHE (§ 10.9).
 - **Hooks.** DENSE defines `MoeHook` and `EngramHook`; MOE and ENGRAM implement them. Each hook's per-layer work is split into host phases and device phases, so that DENSE can capture the device phases in its traced segments (§ 1.5). The data crossing them:
   - MoE host phases `route` and `cold` take `MoeInput`: `picks` (rows×6 int32), `weights` (rows×6 fp32) and `x_host()` (rows×5120), all host data. MoE device phases `hot` and `combine` take `MoeDeviceInput`: `x_fp8` `[1,1,R,5120]` bf16 TILE, and for `combine` the output `out` `[1,1,R,5120]` fp32 TILE. R is 32 or the chunk rows.
   - Engram host phase `upload(step, layer)` writes the layer's rows; device phase `add(layer, streams)` updates `streams` `[1,1,R,4·5120]` fp32 TILE in place before blocks 1 and 14.
@@ -39,6 +67,8 @@ One component per Sub-issue. "Calls" lists the components whose code it calls; e
 | CQ0 (compute queue) | the step thread | Only the step thread enqueues on CQ0: DENSE's work, the hooks' device phases and the host phases' writes (§ 1.5). |
 | CQ1 (Promotion queue) | CACHE's I/O thread | Only Promotion writes and the device-side event waits that order them. Nothing on CQ1 is recorded to the host, so CQ1's completion-queue reader never polls (§§ 2, 5.3). |
 | The MeshDevice's API mutex | tt-metal: one per MeshDevice, taken by every call on either queue | Shared by the step thread and the I/O thread on the host, so the I/O thread calls tt-metal only while the write gate is open (§ 2). |
+| Host Cache map, free slots and slot states | HOST-CACHE; changed on the Step Thread only: at startup (`start_fill`), at `MoeStep::begin` (`commit`), in `route` (`touch`, leases, stream slots), in `cold` after the wait (`end_waves`) and at the tick (`apply`) | The fill thread only submits reads into the slots `start_fill` assigned; reader threads only set landed marks; CPU jobs read them (§ 10.3). |
+| Drive pools and their queues | READER | Every O_DIRECT expert read goes through them, in priority order (§ 10.4). |
 | Write gate (`ExpertCache::pause_writes`, `resume_writes`) | CACHE; MOE closes and opens it on the step thread | Open only where the step thread makes no device call that the device waits for: around each layer's Cold Experts and from a step's `end` to the next `begin` (§ 2). |
 | Device allocation | DENSE, then ENGRAM, then MOE (CACHE last) | All in `LayerStack::open` and the hooks' `prepare()`, in that order; nothing inside a step (§ 4.3). |
 | The step loop | ENGINE | One request at a time (up to `sessions` with BATCH, § 8.2.5); `Backend::prefill`, `window`, `sample` on the step thread. |
@@ -46,7 +76,7 @@ One component per Sub-issue. "Calls" lists the components whose code it calls; e
 | Usage Profile files | POLICY | `UsageProfile::save()` called by ENGINE after each step boundary at which a request that reached the backend ended, and at exit (docs/engine.md § Startup). |
 | Step timeout and failure path | ENGINE | The watchdog times each step; a tt-metal error or timeout ends the request with `error`, writes `fatal` and exits non-zero (`002-ENGINE/spec.md` § Engine interface). A failed Promotion stays Cold with a warning (CACHE). |
 
-**Startup order** (ENGINE § Startup): the config event; the Model Directory, tokenizer, Host Variant mapping and Engram File; then `dense::open_device` and `LayerStack::open`, which uploads the dense weights, allocates the KV cache and DENSE's buffers, calls `EngramStage::prepare`, then `MoeStep::prepare` (`HotExpertFfn`'s fixed and `ColdExpertFfn`'s buffers, then `ExpertCache::budgets()`, `Policy::initial()` with the scan-output sizing of § 4.3, the scan outputs, and the `ExpertCache` constructor: the last allocation), and finally captures the traces (§ 6.3); `ready`; then the initial Hot Experts load in the background on CQ1 (`MoeStep::load_initial_experts`). Of the files, startup waits only for the dense weights; the allocations and the capture after them read nothing from disk, and no Hot Expert is waited for (`002-ENGINE/spec.md` § Memory and placement). Host Variant locking runs on its own thread meanwhile.
+**Startup order** (ENGINE § Startup): the config event; the Model Directory (the Host Pack's checks with it; no Host Variant is mapped), tokenizer and Engram File; the Host Form (`host::make_host_form`, § 10.5); the reader (its pools, calibration and Replica check, § 10.4); the memory ledger and its print `memory_ledger` (§ 10.8), before the device opens; then `dense::open_device` and `LayerStack::open`, which uploads the dense weights, allocates the KV cache and DENSE's buffers, calls `EngramStage::prepare`, then `MoeStep::prepare` (`HotExpertFfn`'s fixed buffers and the Host Form's kernel buffers, the Host Cache region, mapped and locked with its reserve slots faulted in now that the dense upload's transient is freed (§ 10.3), then `ExpertCache::budgets()`, `Policy::initial()` with the scan-output sizing of § 4.3, the scan outputs, and the `ExpertCache` constructor: the last allocation), and finally captures the traces (§ 6.3); `ready`; then, in the background, the initial Hot Experts load on CQ1 (`MoeStep::load_initial_experts`) and the Host Cache fill through the reader (§ 10.3), each with its event (`cache_loaded`, `host_cache_loaded`). Of the files, startup waits only for the dense weights; the allocations and the capture after them read nothing from disk, and no Hot Expert or Host Variant is waited for (`002-ENGINE/spec.md` § Memory and placement): an expert not yet loaded is Offline. Reproducible Mode waits for both loads before `ready`.
 
 ### 1.3 Device open
 
@@ -130,10 +160,12 @@ The Ryzen 9 9950X has one NUMA node and two CCDs of 8 cores with 32 MiB of L3 ea
 | Tracy's profiler client (`libtracy.so.0.14.1`, linked by the installed packages), started when the program loads, named `Tracy` | 4 *(E11)* | 18–31, moved there at startup (below) | block (`hrtimer_nanosleep`, `poll`, futex) | a timer, a profiler connection | `threads.aux_cpus` |
 | ENGINE's stdin reader, stdout writer, watchdog, signal thread (`sigwait`) | 4 | 18–31 (the SMT siblings but those of the first two cores) | block | stdin, the output queue, a timer, signals | `threads.aux_cpus` ("18-31") |
 | Cold Expert pool (`ttiom::host::ThreadPool`) | 16 | 2–17 (first CPU of every core except the first two, and the second CPU of those two) | spin after each job, then block: `host.decode_spin_us` (10,000 µs) after a decode or score layer's job, longer than the A_L between two jobs (5–8 ms), so in decode the workers never sleep; `host.spin_us` (2,000 µs) after a prefill chunk's | a job's tasks: up to 4 phases, each phase's tasks claimable once the phase before has ended; `wait` returns at the last task's end, not when every worker has checked in | `host.cpus` ("2-17"), `host.spin_us`, `host.decode_spin_us` |
-| Promotion I/O (CACHE: direct reads into staging buffers, CQ1 writes of at most `cache.write_kib` each) | `cache.io_threads` (1) | 1 (first CPU of the second core) | block (`pread`, condition variable, the write gate while it is closed); a write call spins (`yield()`) only while CQ1's queues are full, on this thread's own CPU | the Promotion queue, the SSD, the write gate, space in CQ1's queues | `cache.io_threads`, `cache.io_cpus` ("1"), `cache.write_kib` (256) |
-| Engram decode readers | `engram.decode_readers` (4) | 18–31 (SMT siblings, never a first CPU) | block | a per-step wake-up, `pread` | `engram.decode_readers`, `engram.cpus` ("18-31") |
-| Engram batch readers (prefill chunks, score windows) | `engram.batch_readers` (16) | 18–31 | block | `pread` | `engram.batch_readers`, `engram.cpus` |
-| Host Variant locking (`IstaGguf::lock`, startup only) | 1 | 18–31 | block (page faults) | — | `memory.lock_host_variants` |
+| Promotion I/O (CACHE: Promotion parts through the reader into staging buffers, or a pinned Host Cache slot, § 5.3; CQ1 writes of at most `cache.write_kib` each) | 1 | the service CPUs: 1 here (§ 10.4's `reader.cpus`) | block (the reader's completions, condition variable, the write gate while it is closed); a write call spins (`yield()`) only while CQ1's queues are full | the Promotion queue, its parts' reads, the write gate, space in CQ1's queues | `reader.cpus`, `cache.write_kib` (256) |
+| Reader pools (READER: one pread pool per drive, § 10.4) | Σ queue depth: 2 per 660p, 8 for the SN3000 | the service CPUs: 1 here | block (`pread`) | the drive's priority queues | `reader.cpus`, `reader.depth`, `reader.engram_drive_depth` |
+| Host Cache fill (HOST-CACHE, from `ready` to the fill's end, § 10.3) | 1 | the service CPUs: 1 here | block | its reads' completions, page faults | — |
+| Engram decode readers | `engram.decode_readers` (4) | the service CPUs: 1 here | block | a per-step wake-up, `pread` | `engram.decode_readers`, `engram.cpus` (the service CPUs) |
+| Engram batch readers (prefill chunks, score windows) | `engram.batch_readers` (16) | the service CPUs: 1 here | block | `pread` | `engram.batch_readers`, `engram.cpus` |
+| Lookahead (LOOKAHEAD, only if built and run off the Step Thread) | its Implementation Plan's | the service CPUs | block | the layer's router input | `placement.lookahead.*` |
 | Usage Profile saves, trace recorder | 0 (on the step thread, after each step boundary at which a request that reached the backend ended, and at exit) | — | — | — | `placement.profile.*`, `placement.trace` |
 
 - **Device dispatch.** The step thread is the only thread that enqueues on CQ0 (DENSE's work and the hooks' phases, § 1.5). CACHE's I/O thread is the only one on CQ1, including the Promotion writes and the event waits that order them. On the device the two queues barely touch: CQ1's writes slowed trace replays queued back to back on CQ0 by 2% *(E3)*. With one card tt-metal's dispatch and reader thread pools are pass-through (`mesh_device.cpp` 103–110): the enqueuing thread does the dispatch work itself.
@@ -168,18 +200,22 @@ The Ryzen 9 9950X has one NUMA node and two CCDs of 8 cores with 32 MiB of L3 ea
   - the step thread on CPU 0, while it waits for the Cold Expert pool and, at a gate close, for the I/O thread's current write call (it waits for readbacks on a condition variable, `wait_for_outstanding_reads`);
   - the Cold Expert pool on CPUs 2–17, one worker per CPU, through a whole decode step (`host.decode_spin_us`);
   - CQ0's completion reader on one CPU of 18–31, during each readback (L1, T). The other threads on 18–31 do not spin:
-    - CQ1's reader, the Engram readers, Host Variant locking, Tracy's threads and ENGINE's auxiliary threads block;
+    - CQ1's reader, Tracy's threads and ENGINE's auxiliary threads block;
     - the Inspector's RPC server sleeps 1 ms between polls (it polls without sleeping only for 10 ms after a client request, i.e. while tt-triage queries it);
     - the JIT workers run only during a compile, while the step thread waits for it and no readback is outstanding.
 
   CQ1's reader never spins, because nothing on CQ1 is recorded to the host (§ 5.3). E_free and E_ready are device-only events, and the slot writes are plain non-blocking writes, which record nothing. In E10's 20 Promotions, CQ1's reader ran for 0.000 ms with a device-only E_ready, and for 6.3 ms (≈ 0.3 ms per Promotion) with an E_ready recorded to the host.
 
+  On the service CPUs the reader pools, the fill thread and the Engram readers block; the Promotion I/O thread spins only while CQ1's queues are full.
+
   So no logical CPU has two spinning threads. A core can have two: the step thread on 0 and the pool worker on its sibling 16 while the step thread waits for the pool, and CQ0's reader may run on the sibling of a pool worker's core, which slows the reader a little during each ≈ 30 µs readback. A logical CPU never has two.
-- **Pinned threads fit:** the step thread, the Promotion I/O thread and 14 pool workers take the 16 first CPUs, and 2 more pool workers the siblings of the first two (16, 17). Every other thread, tt-metal's and Tracy's included, floats on the siblings 18–31, where only CQ0's reader spins.
-- **Decode and prefill use the same Cold Expert pool** of 16 workers: one per core from the third, plus the siblings of the step thread's and the I/O thread's cores, which spin little (the step thread only while it waits for the pool, the I/O thread only while CQ1's queues are full). In decode the kernels are AVX-512/VNNI and weight-bandwidth bound, so a second worker on a pool core adds little, and those siblings stay free for the blocking I/O threads. Prefill's Cold FFN is compute-bound: the two extra workers give it ≈ 5 % at no measurable decode cost, the step thread's own host time rising by ≈ 0.8 ms per decode step with a worker spinning on its sibling (`docs/PERF.md` § Host kernels, Pool size and placement). Strata uses the physical cores minus the host core and two more (`research/strata-engine-facts.md` § 4); ttiom keeps one core for the step thread and one for Promotion I/O.
-- **I/O threads use SMT siblings:** Engram readers and the lock thread mostly sleep in `pread` or page faults, so they share cores with the pool at little cost; the Promotion I/O thread gets its own core because it copies every Promotion byte through the issue ring, ≈ 13 GB/s while the gate is open *(E3)*.
-- The rule over the topology: the step thread takes the first CPU of core 0, the I/O thread the first CPU of core 1, the pool the first CPU of every other core and, with SMT and more than 8 cores, also the second CPU of cores 0 and 1. tt-metal's threads, the threads from before `main` and ENGINE's auxiliary threads take every other sibling (`threads.aux_cpus`), and the Engram readers and the lock thread the siblings of the pool's cores (`engram.cpus`). Without SMT, tt-metal's threads and the auxiliary threads float on every CPU but the step thread's, and the Engram readers share the pool's cores. CQ0's reader may then poll on a pool worker's CPU, which only machines without SMT accept.
-- **On an 8-core/16-thread Zen 5** (one CCD, siblings n + 8) the rule gives the step thread 0, the I/O thread 1, a pool of 6 workers on 2–7, `threads.aux_cpus` 8–15 and `engram.cpus` 10–15, all on one L3; no spinning threads share a logical CPU, as here. With 8 cores the pool takes no siblings, so the step and I/O cores keep theirs for the auxiliary threads, of which there are then only 8. No cap is needed. On this machine a pool of 8 is DRAM-bound like 14 in decode (`cold_ms` +3 %), but prefill's compute-bound Cold FFN loses a third, and the CCD placement of a small pool changes nothing measurable, so the rule stays one worker per core from the third (`docs/PERF.md` § Host kernels, Pool size and placement).
+- **Pinned threads fit:** the step thread, the service CPU (the Promotion I/O thread, the reader pools, the fill and the Engram readers, all blocking) and 14 pool workers take the 16 first CPUs, and 2 more pool workers the siblings of the first two (16, 17). Every other thread, tt-metal's and Tracy's included, floats on the siblings 18–31, where only CQ0's reader spins.
+- **Decode and prefill use the same Cold Expert pool** of 16 workers: one per core from the third, plus the siblings of the step thread's and the service core's CPUs, which spin little (the step thread only while it waits for the pool, the service CPU's threads only while CQ1's queues are full). In decode the kernels are AVX-512/VNNI and weight-bandwidth bound, so a second worker on a pool core adds little, and those siblings stay free for the auxiliary threads. Prefill's Cold FFN is compute-bound: the two extra workers give it ≈ 5 % at no measurable decode cost, the step thread's own host time rising by ≈ 0.8 ms per decode step with a worker spinning on its sibling (`docs/PERF.md` § Host kernels, Pool size and placement). Strata uses the physical cores minus the host core and two more (`research/strata-engine-facts.md` § 4); ttiom keeps one core for the step thread and one for the service CPUs.
+- **The service core** (decision 17 below) holds every blocking I/O thread: the reader pools, the Promotion I/O thread, the fill thread, the Engram readers and lookahead. They mostly sleep in `pread` (≈ 0.017 CPU-s per GB read, `.cswd/issues/005-SSD-STREAMING/research/ssd-throughput.md`), and the Promotion I/O thread copies a Promotion's bytes through the issue ring at ≈ 13 GB/s while the gate is open *(E3)*, so one core takes them all off the pool's cores.
+- The rule over the topology: the step thread takes the first CPU of core 0; core 1 is the **service core**, and its CPUs that the pool does not take are the service CPUs (`reader.cpus`, `engram.cpus`); the pool takes the first CPU of every other core and, with SMT and more than 8 cores, also the second CPU of cores 0 and 1. tt-metal's threads, the threads from before `main` and ENGINE's auxiliary threads take every other CPU (`threads.aux_cpus`). Without SMT, the service CPU is core 1's only CPU, and tt-metal's threads and the auxiliary threads float on every CPU but the step thread's. CQ0's reader may then poll on a pool worker's CPU, which only machines without SMT accept.
+- **On an 8-core/16-thread Zen 5** (one CCD, siblings n + 8) the rule gives the step thread 0, the service CPUs 1 and 9, a pool of 6 workers on 2–7, and `threads.aux_cpus` 8 and 10–15, all on one L3; no spinning threads share a logical CPU, as here. With 8 cores the pool takes no siblings, so the service core keeps both its CPUs. No cap is needed. On this machine a pool of 8 is DRAM-bound like 14 in decode (`cold_ms` +3 %), but prefill's compute-bound Cold FFN loses a third, and the CCD placement of a small pool changes nothing measurable, so the rule stays one worker per core from the third (`docs/PERF.md` § Host kernels, Pool size and placement).
+
+**Decision 17: one service core for every blocking I/O thread, the pool's CPUs a parameter.** The core budget on this machine's 16 cores: Step Thread 0; service CPU 1; pool workers 2–17 (2–15 and the siblings 16, 17 of cores 0 and 1); auxiliary 18–31. On 8 cores: Step Thread 0; service CPUs 1 and 9; pool workers 2–7; auxiliary 8 and 10–15. The worker counts are a parameter (`host.cpus`), whose default MXFP4-KERNEL-BENCH's findings may change per core count and Host Form; this design names none for MXFP4. `reader.cpus` and `engram.cpus` default to the service CPUs; v1's lock thread goes with the ISTA mapping. *Why:* the reader's threads sleep (≈ 0.12 of a core at 7.2 GB/s from three drives, `.cswd/issues/005-SSD-STREAMING/research/ssd-throughput.md` § CPU cost), so one core is enough for them, Engram's readers and the fill (`.cswd/issues/005-SSD-STREAMING/plan.md` decision 7), and the pool keeps every other core. **Risk:** on 16 cores Engram's 20 readers share CPU 1 with the reader pools (≈ 0.1 s of CPU per warm 2,048-row chunk, an estimate); `engram.cpus` stays a key to move them back to the siblings if PERF measures a loss. *Rejected:* a core per drive pool (the pool would lose a core for 2 % of one); the Engram readers on the pool's siblings as in v1 (they would then share cores with the workers that the decode kernels spin on, and the Epic's budget puts them on the service core).
 
 ## 3. Per-layer data flow
 
@@ -206,9 +242,9 @@ The same sequence runs in every mode; D is device work on CQ0 (the step thread e
    4. `hc_post` (attention) into the streams; `hc_mixes` for the FFN; `hc_pre` with the attention's pre-mix; `ffn_norm` → `x` bf16; FP8 rounding → `x_fp8`.
    5. Router scores in fp32: `sqrt(softplus(x · W_gateᵀ))` (HiFi4, fp32 accumulation), unbiased. `x` (bf16) and the scores (fp32) are copied into the row-major **staging tensor** `[R, 2,944]` fp32: `x` fills each row's first 10,240 B through a bf16 view `[R, 5,888]` of the same pages, the scores its last 384 fp32 columns.
 2. **S, transfer L1 (readback):** the step thread reads the step's valid rows of the staging tensor. This is the layer's one blocking round trip.
-3. **H: routing (DENSE) and MoE `route`** (§ 3.4). Top-6 by biased score and gate weights; then MOE's Hot/Cold split by `ExpertCache::slot`, `x` to fp32 and the start of the Cold Experts on the pool (step 5's work, from here on), then **transfer L2 (write): the Hot pick tables** for this layer (slot mask and weight table at the 32-row shape; DEVEXP's grouped-row tables in prefill).
+3. **H: routing (DENSE) and MoE `route`** (§ 3.4). Top-6 by biased score and gate weights; then MOE's Hot/Cold split by `ExpertCache::slot` (with the Host Cache, a split into Hot, Host and Offline, then the skip hook, the leases and the demand reads, § 10.6), `x` to fp32 and the start of the Cold Experts on the pool (step 5's work, from here on), then **transfer L2 (write): the Hot pick tables** for this layer (slot mask and weight table at the 32-row shape; DEVEXP's grouped-row tables in prefill).
 4. **D (segment B): Shared Expert and MoE `hot`.** Shared Expert on `x_fp8` (`w1`, `w3`, `clamped_silu_glu`, FP8 rounding, `w2`), then `HotExpertFfn`'s device part over the slots into the Hot sum (fp32) (§ 5.4).
-5. **H, from step 3 on, while the device runs step 4: the Cold Experts; MoE `cold` waits for them.** The Cold Experts on the Cold Expert pool (started in `route`; `cold` opens CACHE's write gate after B_L's enqueue and waits, § 2) from the staged `x` rows, summed per row in ascending expert id; then **transfer L3 (write): the Cold sum**, the valid rows only, into a row-major fp32 staging tensor `[R, 5120]` (§ 3.7).
+5. **H, from step 3 on, while the device runs step 4: the Cold Experts; MoE `cold` waits for them.** The Cold Experts on the Cold Expert pool (started in `route`; `cold` opens CACHE's write gate after B_L's enqueue and waits, § 2) from the staged `x` rows, summed per row in ascending expert id; the same job computes the Offline Experts as their reads land, in waves when the reserve runs out (§ 10.6), so `cold` still waits once; then **transfer L3 (write): the Cold sum**, the valid rows only, into a row-major fp32 staging tensor `[R, 5120]` (§ 3.7).
 6. **D (segment C, the head of the next layer's segment A): MoE `combine` and `hc_post`.** Tilize the Cold sum staging; routed = Hot + Cold (MOE); FFN output = Shared + routed, in that order (`002-ENGINE/plan.md` decision 11); `hc_post` (FFN) into the streams (DENSE); the FFN `hc_mixes`' pre-mix becomes the next block's attention pre-mix.
 
 After block 39: segment H runs layer 39's step 6, the final `hc_pre` with block 39's FFN pre-mix (`model.py` 1272; there is no separate head mix), `norm`, the head, and sampling or logits (§ 3.6).
@@ -251,9 +287,10 @@ From `inference/config.json`: `compress_ratios` 0 for layers 0–1 (window only)
 
 - **Top-k on the host** *(E8)*. The device computes the fp32 scores; the host adds the router bias (selection only), takes the top 6 by biased score (ties to the lower id), normalizes the unbiased scores of the picks (+1e-20) and scales by 1.5 (`model.py` 794–829). `ttnn::topk` accepts fp32 and 384 columns, but the picks and weights must reach the host anyway (Cold Experts, `MoeInput`, the Placement Policy), the weights need a gather of the unbiased scores, and `topk.hpp`/`gather.hpp` are missing from the installed headers. The scores add 1,536 B per row to a readback that happens anyway.
 - **Picks map to slots on the host** (`ExpertCache::slot`, DEVEXP's `HotPick.slot`, MOE step 1), in MoE `route`. It writes the layer's Hot pick tables into preallocated device tensors (L2): for the 32-row shape the slot mask `[1,1,1,S_l]` bf16 and a weight table `[1,S_l,32,1]` fp32 TILE (slot s, row r: the gate weight of r's pick in s, else 0; one 4 KiB tile per slot, so `ttnn::multiply` broadcasts it over the columns), two writes; for prefill chunks DEVEXP's grouped-row tables (slot ids, row maps, weights). Rejected: a device slot map updated at the swap tick (§ 5.2).
+- **Offline picks** take the same overlap: their leases and demand reads are issued in `route` before the job starts, the job computes them as they land, and `cold`'s one wait covers them (§ 10.6).
 - **Overlap** (after Strata's sync path, `ds4_model.cu` L10142–10325, `research/strata-engine-facts.md` § 4): the device runs the Shared Expert and the Hot Experts (segment B) while the CPU computes the Cold Experts (MoE `cold`); the host then writes the Cold sum (L3) and the combine follows in segment C. The routing weight multiplies h before `w2` on both sides (`model.py` 843–853).
 - **Combine order** (Reproducible Mode, `002-ENGINE/plan.md` decision 11: Hot and Cold outputs combined in a fixed order):
-  - the Cold side sums a row's experts in ascending expert id (HOSTEXP);
+  - the Cold side sums a row's experts in ascending expert id (HOSTEXP), whichever tier supplied their bytes and whatever their arrival order (§ 10.5, decision 12);
   - the Hot side sums in **slot order**: the scan output has one place per slot (`[S_l, 32, 5120]`, E2) and carries no expert order, so DEVEXP reduces over the slot dimension in a fixed order; prefill's grouped rows add in the same slot order;
   - then routed = Hot + Cold; then Shared + routed.
 
@@ -262,7 +299,7 @@ From `inference/config.json`: `compress_ratios` 0 for layers 0–1 (window only)
 
 ### 3.5 Engram
 
-- **CPU, from the step's start:** `EngramStage::begin` hashes the step's tokens (24 rows per token and Engram layer), each with its own Session's last 3 tokens (`SessionHashers`, one `Hasher` per Session; position 0 or `EngramStage::reset(session)` starts a Session over), and issues the row reads for both layers at once, since they need only token IDs; `upload` waits only for its own layer's rows. Readers: § 2; each hints its task's rows with `POSIX_FADV_WILLNEED` before its preads, so a step's uncached rows are read from the SSD at once. Layer 1's rows are due ≈ 2.3 ms after `begin` in Decode; Promotion reads on the same SSD queue ahead of them, which `cache.staging_mib` (1 MiB reads) keeps short (`docs/PERF.md` § Components).
+- **CPU, from the step's start:** `EngramStage::begin` hashes the step's tokens (24 rows per token and Engram layer), each with its own Session's last 3 tokens (`SessionHashers`, one `Hasher` per Session; position 0 or `EngramStage::reset(session)` starts a Session over), and issues the row reads for both layers at once, since they need only token IDs; `upload` waits only for its own layer's rows. Readers: § 2; each hints its task's rows with `POSIX_FADV_WILLNEED` before its preads, so a step's uncached rows are read from the SSD at once. Layer 1's rows are due ≈ 2.3 ms after `begin` in Decode; Promotion reads on the same SSD queue ahead of them, which v1's 1 MiB staging reads kept short (`docs/PERF.md` § Components); with the reader, Engram's drive keeps a lane free of expert reads (`reader.engram_drive_depth`, § 10.4).
 - **Host phase `upload`, before segment A of blocks 1 and 14:** the dequantized rows (bf16 `[rows, 6144]`), the valid rows only, are written into a row-major staging tensor (transfer E).
 - **Device phase `add`, at the head of that segment:** tilize the rows, FP8-round them (ROUNDING), project them by `wkv` into key (4 × 5120) and value (5120), compute the gate per (row, stream) in fp32, and `streams += gate · value` (`model.py` 328–365). After `wkv` it runs one 32-row block (one tile row) at a time: within a tile row each stream of `streams` and each key block of `kv` is a contiguous page range, so the 4 streams are dim 1 of page views (`hc::page_view`) with no slices or concats; the block's 12 row sums (h·h, k·k, h·k·qk per stream) are one reduce over 12 tile rows, and the gate chain and the `addcmul` run on `[1,4,32,·]` views, about 20 programs per block. Rejected: the whole R at once, since past one tile row key and value interleave (slices again) and the fp32 scratch grows with R (≈ 0.7 GB at 2,048 rows, taken from the Expert Cache).
 - **`wkv` runs on the device in bf16** (exact FP8 values; 629 MB for both layers, § 4) at LoFi (§ 3.9), through `ds::Linear` in 2 width-sharded chunks of 12,800 columns (§ 4.2): at R = 32 into page views of the one kv `[32, 25600]`; at R > 32 into two kv parts `[R, 12800]` (a page view cannot cut columns over several tile rows), each 32-row block typecast from both. Rejected: on the CPU, which would read 315 MB of weights per token and layer (≈ 5 ms at 60 GB/s) and add 2 × 0.32 TMAC per 2,048-row chunk to the CPU, the prefill bottleneck; in bfp8_b, which shares one exponent per 16 values and so does not hold the FP8 values exactly (the Epic keeps dense weights exact).
@@ -289,7 +326,7 @@ From `inference/config.json`: `compress_ratios` 0 for layers 0–1 (window only)
 - **Score windows:** readback T of the logits for every valid row, fp32, 517,120 B per row; ENGINE computes the log-softmax in double and the top 64 (`002-ENGINE/ENGINE/spec.md` § Score requests). A device log-softmax in fp32 would not match the Teacher's double precision.
 - **Swap tick and commit** (`002-ENGINE/plan.md` decision 20; MOE § Swap tick):
 
-| Mode | Commit (finished Promotions become Hot) | Swap tick (`Policy::tick` → `ExpertCache::apply`) |
+| Mode | Commit (finished Promotions become Hot; then `HostCache::commit`: landed Host Cache loads become resident) | Swap tick (`Policy::tick` → `HostCache::check` → MOE's pins → `ExpertCache::apply` → `HostCache::apply`, § 10.2) |
 |---|---|---|
 | Decode | `MoeStep::begin`, before the embedding | `MoeStep::end`, after the head is enqueued and before the token readback, so Promotions start while the device finishes the step |
 | Score window | `MoeStep::begin` of the window | `MoeStep::end` of the window |
@@ -486,7 +523,7 @@ The 32-row shape uses the same list at R = 32 without the grouped Hot rows and E
 
 ## 5. Expert Cache slot layout
 
-The slots hold the Coded Pack's Coded Form pages (`docs/formats.md` § Coded Pack), and the Hot path is `HotExpertFfn` on `ttiom::ops::mxfp4_matmul` (§ 5.4). Dense weights, the embedding and the hyperparameters come from the Device Pack; the Cold path reads the Host Variants of the ISTA shards.
+The slots hold the Coded Pack's Coded Form pages (`docs/formats.md` § Coded Pack), and the Hot path is `HotExpertFfn` on `ttiom::ops::mxfp4_matmul` (§ 5.4). Dense weights, the embedding and the hyperparameters come from the Device Pack; the Cold path computes from the Host Variants in the Host Cache (§ 10).
 
 `ModelDir::open` (`src/loader/model_dir.cpp`) requires the Coded Pack: a Model Directory whose manifest lists none, or whose Coded Pack fails the quick check, fails at startup step `model_dir`, before the device opens.
 
@@ -539,18 +576,18 @@ Two passes suffice: 28 subtracted, 26 allocated (28,540,928 B).
 
 ### 5.3 Promotion protocol
 
-A Promotion streams one expert's Coded Form pages from the Coded Pack on the SSD into a slot, on CACHE's I/O thread and CQ1 (§ 2), while steps run on CQ0. An expert is one contiguous range of 18,800,640 B at off(L, E) (`docs/formats.md` § Coded Pack, Expert regions): gate, up and down, 6,266,880 B each. `ExpertCache` takes the `const CodedPack&` (its constructors, `budgets` and `slot_bytes`), and the default `ExpertReader` reads the Coded Pack's file.
+A Promotion streams one expert's Coded Form pages into a slot, from the Coded Pack on the SSD through the reader (§ 10.4) or from a pinned Host Cache copy (decision 15 below), on CACHE's I/O thread and CQ1 (§ 2), while steps run on CQ0. An expert is one contiguous range of 18,800,640 B at off(L, E) (`docs/formats.md` § Coded Pack, Expert regions): gate, up and down, 6,266,880 B each. `ExpertCache` takes the `const CodedPack&` (its constructors, `budgets` and `slot_bytes`), and the default `ExpertReader` submits the Coded Pack's parts to the reader at Promotion priority.
 
-1. **Decide** (step thread, swap tick): `Policy::tick` returns Promotions; `ExpertCache::apply` queues them. A Promotion with `replaces ≥ 0` targets its layer's spare slot. An initial load takes the next slot of its layer in `Placement::loads` order (the i-th load of a layer gets slot i), so the slot of every initially loaded expert depends on the placement alone, which keeps the Hot sum's slot order repeatable (§ 3.4). A refill after a failed load takes any free slot.
+1. **Decide** (step thread, swap tick): `Policy::tick` returns Promotions; `ExpertCache::apply` queues them. When `Budgets.host.copies_feed_promotions` holds and a promoted expert has a resident or lingering Host Cache copy, MOE pins that slot first (after `HostCache::check`, § 10.2's tick order) and passes it to `apply` beside the Decisions (decision 15). A Promotion with `replaces ≥ 0` targets its layer's spare slot. An initial load takes the next slot of its layer in `Placement::loads` order (the i-th load of a layer gets slot i), so the slot of every initially loaded expert depends on the placement alone, which keeps the Hot sum's slot order repeatable (§ 3.4). A refill after a failed load takes any free slot.
 2. **Fence on the freed slot** (I/O thread): before its first write, the I/O thread enqueues `wait_for_mesh_event(CQ1, E_free(s))`, where E_free(s) is the CQ0 event recorded at the commit that made slot s free. E_free is a device-only event (`MeshCommandQueue::enqueue_record_event`, no host notification), so no completion-queue reader polls for it (§ 2). CQ1 then writes only after the device has finished every step enqueued before that commit, the last ones that could read s. A slot never read since startup has no fence.
-3. **Read and write** (I/O thread): `DirectReader::read_into` reads the expert's range in `cache.staging_mib` chunks into page-aligned staging buffers in host RAM. The staging unit is `lcm(1,088, 4096)` = 69,632 B, so every chunk is whole pages and aligned for direct I/O. Each chunk goes to the slot in write calls cut at whole pages, `max(page, write_bytes / page · page)`: 240 pages = 261,120 B at the default `cache.write_kib` of 256 KiB, overlapping the next read. Pages go up unchanged into `BufferRegion(s · 6,266,880, 6,266,880)` of each matrix's slot tensor (§ 5.2).
+3. **Read and write** (I/O thread): with a pinned Host Cache copy, the slot's bytes are the source and nothing is read. Otherwise the reader reads the expert's range in parts of at most `reader.part_kib` into `cache.staging_buffers` page-aligned staging buffers in host RAM, part i + 1 while part i is written (decision 8). The staging unit is `lcm(1,088, 4096)` = 69,632 B, and a part is whole staging units (60 = 4,177,920 B at the default), so every part is whole pages and aligned for direct I/O. Each part, or the Host copy's bytes, goes to the slot in write calls cut at whole pages, `max(page, write_bytes / page · page)`: 240 pages = 261,120 B at the default `cache.write_kib` of 256 KiB, overlapping the next read. Pages go up unchanged into `BufferRegion(s · 6,266,880, 6,266,880)` of each matrix's slot tensor (§ 5.2).
    - Each call is `ttnn::copy_to_device(CQ1, bytes, slot_tensor, BufferRegion(...))`: a non-blocking write through CQ1's issue ring, which records nothing to the host.
    - These calls, like the event calls of steps 2 and 4, are made only while the write gate is open (§ 2).
    - A call copies its bytes into the issue ring at ≈ 13 GB/s (0.5 ms per 6.6 MB, *E3*), so a 256 KiB call holds the API mutex for ≈ 20 µs.
    - The link runs at 6.5 GB/s while CQ0 replays traces *(E3, E5)*. The SSD (≈ 1.8 GB/s) sets the pace, ≈ 10 ms per expert, and the gate's windows kept that pace *(E11)*.
-   - `cache.verify_checksums` checks the Coded Pack's per-matrix checksums. Staging must then hold one matrix, 6,266,880 B, so `cache.staging_mib` ≥ 6.
+   - `cache.verify_checksums` checks the Coded Pack's per-matrix checksums, hashing each matrix across its parts with the streaming XXH3 (`XXH3_128bits_update`).
    - Rejected: tt-metal's pinned transfer (the staging buffer's `experimental::PinnedMemory` attached to the write). Each non-blocking pinned write records a host-notified event (`mesh_command_queue_base.cpp` 288–297) that CQ1's reader polls until the write lands. The issue ring already carries the link's 6.5 GB/s, well above the SSD's rate, and the gate already limits the step thread's wait to one capped call, which is all that a pinned write's shorter hold of the mutex would gain.
-4. **Ready** (I/O thread): when the last chunk's write call has returned, it records E_ready on CQ1 as a device-only event (`MeshCommandQueue::enqueue_record_event`) and puts the Promotion on the ready list. Nothing on CQ1 is recorded to the host, so CQ1's completion reader never polls (§ 2, E10).
+4. **Ready** (I/O thread): when the last part's write call has returned, it records E_ready on CQ1 as a device-only event (`MeshCommandQueue::enqueue_record_event`) and puts the Promotion on the ready list. Nothing on CQ1 is recorded to the host, so CQ1's completion reader never polls (§ 2, E10).
 5. **Commit** (step thread, `MoeStep::begin` → `ExpertCache::commit`, between steps only): for each Promotion on the ready list, map the expert to the slot, evict `replaces` (its slot becomes the layer's new spare and gets E_free recorded on CQ0 now), enqueue `wait_for_mesh_event(CQ0, E_ready)`, and return the Result. The host does not ask whether the writes have landed; CQ0 waits for them on the device before any work enqueued after the commit.
    - **Cost on the device.** CQ0 waits only for Promotion bytes still crossing the link at the commit.
      - With the gate, the I/O thread writes during the Cold Experts and after the step's `end`.
@@ -563,9 +600,11 @@ A Promotion streams one expert's Coded Form pages from the Coded Pack on the SSD
 **Invariant: no slot an in-flight step can read is ever written.** A step reads only slots in the residency map at its `begin`. A slot is written only while it is free (the spare, or empty), and a slot becomes free only at a commit, which removes it from the map before the next step is enqueued; its write waits on the device for E_free, i.e. for every step enqueued before that commit. A written slot enters the map only at a commit after its last write was enqueued on CQ1 with E_ready behind it, and that commit makes CQ0 wait on the device for E_ready before any later work, so the first step that reads the slot starts after the writes have landed (E10: no stale read). Residency never changes inside a step, so all layers of a step see one map.
 
 - **Limits:** a layer has one spare, so at most one swap per layer is in flight; POLICY's `max_inflight` caps the total at 32 (`placement.strata.max_inflight`; Strata's 8, `docs/PERF.md` § Placement sweep; `002-ENGINE/spec.md` § Memory and placement). CACHE rejects a Promotion with no free slot.
-- **Cancellation:** a queued Promotion is dropped; one in flight stops at its next chunk boundary. The slot returns to the free list (it is still the spare, with its old E_free already satisfied), and the Result is `cancelled`.
+- **Cancellation:** a queued Promotion is dropped; one in flight stops at its next part boundary. The slot returns to the free list (it is still the spare, with its old E_free already satisfied), and the Result is `cancelled`.
 - **Failed upload** (read error, short read, checksum mismatch, tt-metal exception): the expert stays Cold, the slot is freed, the Result is `failed`, and CACHE warns `promotion_failed` (`002-ENGINE/spec.md` § Engine interface, Failures).
 - **Initial load and Reproducible Mode** use the same path: `Placement::loads` are Promotions with `replaces = -1` into the empty slots, committed as their last writes are enqueued, while requests run. Reproducible Mode calls `wait_initial_load()` before the first request, which waits on the host until every initial load's writes are enqueued and commits them, then `freeze()`; CQ0's waits on their E_ready events put the first request after the writes. `StaticPolicy` has no spare.
+
+**Decision 15: Promotion from RAM** (PROMOTE-FROM-RAM, `tiered`'s gate G1; § 10). When `copies_feed_promotions` holds and the expert has a resident or lingering copy, MOE pins that slot after `HostCache::check` and before `ExpertCache::apply`, which takes the copies beside the Decisions (a Host eviction of the copy in the same or a later tick stays legal: the pin keeps its bytes until `unpin`, § 10.3, Flags); CACHE's thread writes the slot's pages straight to CQ1 (no read, no staging), under the same write gate, fences and commit as above, and MOE unpins the slot at the Promotion's Result, the commit that returns it. The invariant above, the fences and the gate are unchanged: the copy is a host source like a staging buffer. Without a copy the Promotion reads the Coded Pack through the reader at Promotion priority. The copy then becomes a duplicate (`set_hot` at the commit). *Why:* in MXFP4 mode a Host copy is the Promotion's exact bytes, so the SSD is not read again. *Rejected:* copying the slot into staging first (a 18.8 MB copy for nothing).
 
 ### 5.4 Hot path
 
@@ -956,6 +995,7 @@ Candidate names confirmed: `TTMETAL-TOPK-ROW-RANGE` (replaces `TTMETAL-TOPK-ROW-
   - The Expert Cache is a per-card object: one `ExpertCache` per card, each with its own slot tensors and its own Promotion queue (CQ1 of that card). Each has its own write gate, and MOE pauses and resumes all of them: a MeshDevice of several cards still has one API mutex (§ 2).
 - **Split or replicate** (what multi-card work would do; v1 only avoids blocking it): the attention projections (`wq_b`, `wo_a`, `wo_b`), the Shared Experts and the head split by heads or columns (tensor parallel); norms, router, hyper-connection parameters, compressor and indexer weights replicate; the KV groups split by heads where the op allows (`sparse_sdpa` needs 32 heads per call, so 64 heads split at most 2 ways) or replicate; Routed Experts split by expert (each card's Expert Cache holds different experts).
 - **v1 must not hard-code:** a single `MeshDevice` shape (read it from the device), `ttnn::MeshDevice::get_device(0)`-style access, or a layer's slot tensors living on "the" device; `SlotTensors` belong to an `ExpertCache` instance.
+- **Three tiers** (§ 10). **Decision 21:** one `ExpertCache` per card, one `HostCache` and one `Reader` per host; the card index is the position in `Budgets.cards` and `Placement.cards`, and `Promotion.card` and `Eviction.card` name it; each drive's `Drive::card_links` flags the cards whose PCIe link it shares. Nothing else is built: `static` and `strata` refuse more than one card, and MOE builds one `ExpertCache`. No three-tier type or seam assumes one card. *Why:* the Host Cache and the reader serve the host's RAM and drives, which every card shares, and the Policy sees every card's budget, so a multi-card build adds instances, not types (`spec.md` § Targets and hardware). *Rejected:* a Host Cache per card (each card's Hot set would need its own RAM copies of the same experts).
 
 ## 9. Placement Policy inputs
 
@@ -967,17 +1007,549 @@ The Placement Policy (`ttiom::placement::Policy`) is pure and runs on the step t
 | chunk length (tokens in the step or window) | DENSE (`Step.tokens.size()`) | step begin | `LayerStep.tokens`, `Tick.tokens` |
 | layer | DENSE (`MoeInput.layer`) | each layer's MoE `route` and `cold` | `LayerStep.layer` |
 | picked experts and gate weights | DENSE: router scores on the device, top-6 and weights on the host (§ 3.4) | each layer, after the router readback | `MoeInput.picks`/`weights` → MOE → `Policy::observe(LayerStep{experts, weights})` |
-| residency | CACHE (`ExpertCache::slot`) | each layer, fixed within a step (commits only between steps) | `LayerStep.on_device` (MOE's Hot/Cold split) and the `Result`s of finished Promotions |
-| budgets | CACHE (`ExpertCache::budgets()`: slot bytes per layer, cache bytes from allocator statistics) | startup, after every other allocation | `Policy::initial(Budgets, UsageProfile)` |
-| measured transfer costs | CACHE's I/O thread (`Result.bytes`, `queue_ms`, `read_ms`, `upload_ms`; `upload_ms` ends when the last write call returns and includes the time the write gate was closed, § 5.3) | when a Promotion's last write is enqueued; delivered at the next commit | `Tick.results` |
-| prediction hints (optional) | none in v1 (no lookahead) | — | `Tick.hints`, empty |
+| residency | CACHE (`ExpertCache::slot`); HOST-CACHE (`HostCache::find`, § 10.3) | each layer, fixed within a step (commits only between steps) | `LayerStep.on_device` and, with the Host Cache, `LayerStep.tiers` (MOE's split, § 10.6), and the `Result`s of finished Promotions and Host Cache loads |
+| budgets | CACHE (`ExpertCache::budgets()`: slot bytes per layer, cache bytes from allocator statistics), per card; the ledger and `placement::host_classes` (`Budgets.host`, § 10.8); READER (`Budgets.drives`) | startup, after every other allocation | `Policy::initial(Budgets, UsageProfile)` |
+| measured transfer costs | CACHE's I/O thread (`Result.bytes`, `queue_ms`, `read_ms`, `upload_ms`; `upload_ms` ends when the last write call returns and includes the time the write gate was closed, § 5.3); the Host Cache's loads (`upload_ms` 0) | when a Promotion's last write is enqueued, or a Host load lands; delivered at the next commit | `Tick.results` |
+| Host Cache transients | HOST-CACHE (`HostCache::transients()`) | at the tick | `Tick.transients` |
+| I/O state: unstarted bytes per priority, drive rates | READER (`Reader::snapshot()`) | at the tick | `Tick.io` |
+| prediction hints (optional) | none in v1; LOOKAHEAD's predictor, if built (§ 10.2) | each layer, after `observe` | the per-layer entry point; also `Tick.hints` |
 | Usage Profile counts | POLICY (`UsageProfile`, shipped + learned) | startup | `Policy::initial` |
 | **Promotions** (`Decisions.promote`) | `Policy::tick` | at the swap tick (§ 3.6) | MOE → `ExpertCache::apply` → CQ1 writes → committed at a later step begin (§ 5.3) |
 | **Evictions** (`Decisions.evict`; also `Promotion.replaces`) | `Policy::tick` | at the swap tick | applied at the commit of the replacing Promotion, or the next commit for a standalone Eviction |
-| **prefetch hints** (`Decisions.prefetch`) | `Policy::tick` | at the swap tick | `ExpertCache::apply` ignores them in v1 |
-| **cancellation** (`Decisions.cancel`) | `Policy::tick` | at the swap tick | `ExpertCache::apply`; answered with a `cancelled` or `done` Result |
+| **Host Cache loads** (`Decisions.prefetch`, with ids; the fill: `Placement.host_loads`) | `Policy::tick`, `Policy::initial` (and LOOKAHEAD's entry point) | at the swap tick; the fill after `ready` | `HostCache::apply` → the reader at prefetch priority; answered with a Result (`ExpertCache::apply` ignores them, as in v1) |
+| **cancellation** (`Decisions.cancel`, Promotion or Prefetch ids) | `Policy::tick` | at the swap tick | `ExpertCache::apply` (Promotions), `HostCache::apply` (prefetches); answered with a `cancelled` or `done` Result |
+| **Host Cache admissions, evictions, releases, tail duplicates** (`Decisions.admit`, `host_evict`, `release`, `tail_set`, `tail_clear`) | `Policy::tick` | at the swap tick | `HostCache::apply`, state and flag flips (§ 10.3) |
+| **heat order** (`Policy::heat()`) | the Policy, after `tick` | at the swap tick | `HostCache::set_heat`, the wave reuse order (§ 10.2, decision 3) |
 
-The trace recorder (`TraceRecorder`, POLICY, written in FORMAT's routing trace format) records per step and layer: session, phase, position of the first token (row 0's; with the per-row request numbers, positions and phases when the rows are not uniform, § 8.2.6), token count, layer, picks and gate weights, `on_device` per pick, and the layer timings `cpu_ms` (Cold Experts), `device_ms` (device wait, with `overlap = false`) and `layer_ms`; per tick: phase, tokens, the request number it belongs to, the Results with their transfer costs, and the decisions. MOE calls `step()` for layer L when its `layer_ms` ends, at layer L+1's `route` or at `end` (§ 1.5), and `tick()` at each swap tick; ENGINE calls `flush()` with each profile save: after each step boundary at which a request that reached the backend ended, and at exit.
+The trace recorder (`TraceRecorder`, POLICY, written in FORMAT's routing trace format) records per step and layer: session, phase, position of the first token (row 0's; with the per-row request numbers, positions and phases when the rows are not uniform, § 8.2.6), token count, layer, picks and gate weights, `on_device` per pick, and the layer timings `cpu_ms` (Cold Experts), `device_ms` (device wait, with `overlap = false`) and `layer_ms`; per tick: phase, tokens, the request number it belongs to, the Results with their transfer costs, and the decisions; from routing trace 2.1 also each pick's tier and, per tick, the Host Cache's transients, the I/O snapshot and the Host Cache decisions (§ 10.2, decision 5). MOE calls `step()` for layer L when its `layer_ms` ends, at layer L+1's `route` or at `end` (§ 1.5), and `tick()` at each swap tick; ENGINE calls `flush()` with each profile save: after each step boundary at which a request that reached the backend ended, and at exit.
+
+## 10. Expert tiers
+
+The three-tier expert hierarchy of `005-SSD-STREAMING`: the Expert Cache on the device, the Host Cache in host RAM and the packs on the SSD, with one Placement Policy over both caches. It fixes the types, seams, threads, memory split and config keys that the Epic's impl Sub-issues build on (`.cswd/issues/005-SSD-STREAMING/ARCH/spec.md`); the Host Pack's bytes are in `docs/formats.md` § Host Pack. Issue paths below are under `.cswd/issues/005-SSD-STREAMING/` unless they start with another Epic; `spec.md` is the Epic's.
+
+### 10.1 Tiers and what the Epic fixed
+
+| Tier (`placement::Tier`) | Where the expert's bytes are | Computed by | Enters the tier by |
+|---|---|---|---|
+| `device`: a Hot Expert | an Expert Cache slot, Coded Form (§ 5) | the device, `mxfp4_matmul` (§ 5.4) | a Promotion (§ 5.3) |
+| `host`: a Cold Expert in host RAM | a Host Cache slot, in the run's Host Form (§ 10.3) | the CPU, the Host Form's kernel (§ 10.5) | the fill, a prefetch, an admission, or a lingering transient (§ 10.3) |
+| `offline`: an Offline Expert | the Host Form's pack on a drive: the Model Directory or a Replica (§ 10.4) | the CPU, once a demand read has landed it in a reserve slot (§ 10.6) | — |
+| `skipped` | — | nobody: OFFLINE-SKIP's opt-in rule dropped the pick (§ 10.6) | — |
+
+Fixed by the Epic, restated here and not reopened (each with the section that uses it):
+
+- Hot Experts stay in Coded Form on `mxfp4_matmul`, and a miss never goes to the device (`spec.md` § Scope, § Execution; §§ 5, 10.6).
+- Every configuration uses the Host Cache, and the engine maps no ISTA shard (`spec.md` § Host Cache and memory; ADR "Host Variants always live in a Host Cache"; §§ 10.3, 10.5).
+- The Host Cache is one pinned, mlocked region of fixed slots: one MXFP4 class, seven IQ2_XS classes, capacities fixed at startup; the map changes only on the Step Thread; states free, loading, transient, resident; flags duplicate, tail, pinned; reads land in the slot and admission is a state flip (same §; § 10.3).
+- The reserve is a probation FIFO sized by a miss EMA, between reader lanes + CPU workers and 2 % of the class; waves reuse slots by the heat order published at the last tick (same §; `research/policy-combination.md` § 2, Reserve; §§ 10.3, 10.6).
+- The fill runs in the background in Usage Profile rank, unloaded experts are Offline meanwhile, and Reproducible Mode waits for it (same §; § 10.3).
+- One cap key bounds all host RAM, Engram's included, by default min(RLIMIT_MEMLOCK, MemAvailable − 8 GiB); a static ledger is printed at startup and the Host Cache gets the rest (same §; § 10.8).
+- Duplicates are reclaimed first except each layer's tail duplicate, and in MXFP4 mode a RAM copy feeds the CPU and the Promotions (same §; §§ 10.3, 5.3).
+- The Host-form seam gives a record's location and size per (layer, expert) and a kernel entry over slot memory, with two implementations, not a plugin system (`spec.md` § Host Forms and CPU kernels; § 10.5).
+- The Host Pack holds one 4 KiB-aligned IQ2_XS record (gate + up + down) per expert, with the checkpoint fingerprint, read in one O_DIRECT read and written by `ttiom-convert`; a changed format bumps its version and old files are refused (same §; `docs/formats.md` § Host Pack).
+- The MXFP4 Host Form reads Coded Pack pages unless MXFP4-KERNEL-BENCH picks another source form, and the seam does not depend on that choice (same §; § 10.5).
+- Results are bit-identical whichever tier supplied the bytes: each row sums in ascending expert id (same §, Correctness; § 10.5).
+- One O_DIRECT reader serves every expert read: a pread pool per drive with its depth from calibration, no io_uring; demand > Promotion > prefetch; Promotion and prefetch in parts ≤ 4 MiB only while no demand read is queued; join; cancel of unstarted parts; a depth cap on Engram's drives (`spec.md` § Reader and Replicas; § 10.4).
+- Replicas are configured directories, fingerprint-checked, subsets allowed; reads go to the lowest expected completion time, round robin selectable; the demand split is gated at 15 %; drives sharing the card's link are flagged (same §; § 10.4).
+- The Policy decides both caches at the tick, the demand path is mechanism only, the policies are `static`, `strata` and `tiered`, and `tiered` follows its rules (`spec.md` § Placement Policy; ADR "The Placement Policy decides the RAM tier too"; `research/policy-combination.md` § 2; § 10.2).
+- The miss path's steps 1–5; phase tags per row; chunk steps stream through fixed slots and never displace residents; 32-row steps follow the decode rules; prefill reads each Offline Expert once per chunk in file order; the chunk grows past 2,048 only while no other Session decodes; 32 Sessions use union reads and waves; Reproducible Mode's rules (`spec.md` § Execution; §§ 10.6, 10.7).
+- The core budget: one core for the Step Thread, one service core for the reader, Engram, the fill and lookahead, the rest expert workers (`spec.md` § Execution; `plan.md` decision 7; `research/architecture-consult.md` § B.7; § 2). Stream slots default to reader lanes + CPU workers (`plan.md` decision 8; § 10.7).
+- Dimensions come from the files, no code assumes that every expert fits in RAM, and multi-card is not built but not blocked (`spec.md` § Targets and hardware; §§ 10.2, 8.3).
+- Nothing is built without a measured gain (`exclusions.md`; `research/architecture-consult.md` § B.8): no io_uring, hugepages, transient pool with copies, dynamic memory arbiter or class rebalancing.
+
+### 10.2 Placement Policy types
+
+`include/ttiom/placement/policy.hpp` after POLICY-IFACE. Members not shown keep their v1 meaning (§ 9); `kLayers`, `kExperts` and `kPicks` are gone.
+
+```cpp
+namespace ttiom::placement {
+enum class Tier : std::uint8_t { device, host, offline, skipped };
+
+struct ExpertRef {
+    std::uint16_t layer;
+    Expert expert;
+    bool operator==(const ExpertRef&) const = default;
+};
+
+struct LayerStep {                    // MOE -> observe(): one per step and layer, after routing
+    std::uint32_t session;
+    Phase phase;
+    std::uint64_t pos;
+    std::uint32_t tokens;
+    std::uint16_t layer;
+    std::span<const Expert> experts;            // T x k picks, in router order
+    std::span<const float> weights;             // T x k gate weights as applied
+    std::span<const std::uint8_t> on_device;    // T x k: 1 exactly where the tier is device
+    std::span<const std::uint32_t> sessions{};  // per row, as in v1
+    std::span<const std::uint64_t> positions{};
+    std::span<const Phase> phases{};
+    std::span<const Tier> tiers{};              // T x k; empty: device where on_device is 1, else host
+};
+
+struct CardBudget {                   // one Expert Cache; its card index is its position in Budgets::cards
+    std::uint64_t cache_bytes;
+    std::vector<std::uint64_t> slot_bytes;  // per layer
+};
+struct HostClass {                    // one Host Cache size class (§ 10.3)
+    std::uint64_t slot_bytes;         // its records' bytes rounded up to 4 KiB
+    std::uint32_t slots;              // the reserve included
+    std::uint32_t reserve_floor;      // reader lanes + CPU workers (§ 10.4)
+};
+struct HostBudget {
+    bool copies_feed_promotions = false;     // HostForm::slots_hold_coded_form(): a Host copy uploads as it is
+    std::uint64_t bytes = 0;                 // the ledger's Host Cache entry (§ 10.8)
+    std::vector<HostClass> classes;          // ascending slot_bytes; empty: every Host Variant resident (v1)
+    std::vector<std::uint8_t> record_class;  // per (layer, expert), layer-major: an index into classes
+};
+struct Drive {                        // one drive pool of the reader (§ 10.4)
+    double rate_bps;                  // the calibrated rate at startup
+    std::uint16_t depth;              // the pool's queue depth
+    std::uint32_t card_links;         // bit c: shares card c's PCIe link
+};
+struct Budgets {
+    std::uint16_t layers, experts, picks;    // the Coded Pack's expert.layers and .count, the Device Pack's config
+    std::vector<CardBudget> cards;           // one in v1
+    HostBudget host;
+    std::vector<Drive> drives;
+};
+
+struct Promotion {                    // replaces: evicted when applied; -1: none
+    std::uint32_t id;
+    std::uint16_t layer;
+    Expert expert;
+    Expert replaces;
+    std::uint8_t card = 0;            // index into Budgets::cards
+    bool operator==(const Promotion&) const = default;
+};
+struct Eviction {
+    std::uint16_t layer;
+    Expert expert;
+    std::uint8_t card = 0;
+    bool operator==(const Eviction&) const = default;
+};
+struct Prefetch {                     // a Host Cache load into a free slot of the record's class
+    std::uint32_t id;                 // from the Promotions' id space; answered by a Result with upload_ms 0
+    std::uint16_t layer;
+    Expert expert;
+    bool operator==(const Prefetch&) const = default;
+};
+
+struct IoSnapshot {                   // the reader at the tick (reader::Reader::snapshot)
+    std::array<std::uint64_t, 3> queued{};     // unstarted bytes: demand, Promotion, prefetch (the fill's included)
+    std::span<const double> drive_rate_bps{};  // measured, per Budgets::drives entry
+};
+struct Tick {
+    Phase phase;
+    std::uint32_t tokens;
+    std::span<const Result> results;           // finished Promotions and Host Cache loads
+    std::span<const Hint> hints;
+    std::span<const ExpertRef> transients{};   // the Host Cache's transient slots, in reuse order
+    IoSnapshot io{};
+};
+struct Decisions {
+    std::vector<Promotion> promote;
+    std::vector<Eviction> evict;
+    std::vector<Prefetch> prefetch;            // executed by the Host Cache (v1 ignored them)
+    std::vector<std::uint32_t> cancel;         // Promotion or Prefetch ids
+    std::vector<ExpertRef> admit;              // transient -> resident
+    std::vector<ExpertRef> host_evict;         // resident -> free
+    std::vector<ExpertRef> release;            // transient -> free, lingering until its slot is reused
+    std::vector<ExpertRef> tail_set;           // experts that become tail duplicates (§ 10.3, Flags)
+    std::vector<ExpertRef> tail_clear;         // experts that stop being tail duplicates
+};
+
+struct CardPlacement {                // v1's Placement, per card
+    std::vector<std::uint16_t> slots;
+    std::vector<std::uint8_t> spare;
+    std::vector<Promotion> loads;
+};
+struct Placement {
+    std::vector<CardPlacement> cards;          // in Budgets::cards' order
+    std::vector<Prefetch> host_loads;          // the fill: the Policy's rank in bands of 256, file order inside a band
+};
+
+class Policy {                        // v1's name, initial, observe, tick, plus:
+public:
+    // Per (layer, expert), layer-major, valid until the next tick() or initial(). Empty: the Policy has no heat of its
+    // own, and the Host Cache keeps the scaled Usage Profile.
+    virtual std::span<const float> heat() const { return {}; }
+};
+
+// The Host Cache's class capacities (decision 2): ranks every (layer, expert) by the Usage Profile scaled as
+// StrataPolicy's prior, ties to the lower (layer, expert); gives each class the count of the longest rank prefix whose
+// slots fit in host_bytes − Σ reserve_floor · slot_bytes, plus reserve_floor. slot_bytes: per (layer, expert),
+// layer-major. Throws std::invalid_argument when host_bytes is below the floors (the ledger's startup failure, § 10.8).
+HostBudget host_classes(std::uint64_t host_bytes, std::span<const std::uint64_t> slot_bytes,
+                        std::uint32_t reserve_floor, const UsageProfile&);
+}  // namespace ttiom::placement
+```
+
+- **Contract additions** (thrown before any state changes, as in v1): a `Decisions` whose `admit` and `release` do not name each of the Tick's `transients` exactly once, that admits, Host-evicts or releases an expert that is not in the state it names, that Host-evicts a loading expert or one in the tail set after this `Decisions`' `tail_set` and `tail_clear`, or that names an expert in both `tail_set` and `tail_clear`, is `std::invalid_argument` from `HostCache::check`, the tick's first call after `Policy::tick`, so a violation leaves both caches as they were; `static` and `strata` refuse `Budgets::cards.size() != 1` with `std::invalid_argument`. Every condition is in the Policy's own terms: the transients, loads and tail set are its recorded inputs and decisions, and pins are not among the conditions (§ 10.3, Flags).
+- **Tick order** (Step Thread, `MoeStep::end`, after the head is enqueued, § 3.6): `Policy::tick` → `HostCache::check(decisions)` → MOE pins the Host copies of the promoted experts, when `copies_feed_promotions` holds (§ 5.3, decision 15) → `ExpertCache::apply` (per card) → `HostCache::apply` (tail_set, tail_clear, admit, host_evict, release: flag and state flips only) → the Host Cache's prefetches to the reader, then the cancels → `HostCache::set_heat(Policy::heat())`. **Begin** (`MoeStep::begin`): `ExpertCache::commit`, then `HostCache::commit`; both caches' Results join the next `Tick.results`. Each cache acts on the ids it owns: `ExpertCache` on Promotion ids, the Host Cache on Prefetch ids.
+- **Lookahead's attachment point** (§ 9): MOE calls a second pure Policy entry point in MoE `cold`, right after `observe` of layer L, with the hints for layer L + 1. It returns prefetches and cancels only, which the Host Cache and the reader execute at once, as at the tick. Its default returns nothing, so `static` and `strata` are unchanged; its name and signature are LOOKAHEAD's (`spec.md` § Placement Policy, "Issue point"; `plan.md` decision 19).
+
+**Decision 1: the types extend v1's in place.** *Why:* every field of the Interfaces' ARCH row (`plan.md` § Interfaces) gets one member, and v1's callers and goldens keep their meaning: an empty `tiers` derives the tier from `on_device`, so 2.0 traces and today's goldens replay unchanged, and an empty `host.classes` is today's configuration. `HostBudget` says `copies_feed_promotions`, not the Host Form's name: Promotion from RAM needs a slot that holds Coded Form pages, which holds for MXFP4 only while MXFP4-KERNEL-BENCH keeps Coded Pack pages as the source form, so the type assumes no kernel and no source form. `Decisions.tail_set` and `tail_clear` carry the changes of the Policy's tail duplicates to the Host Cache, whose tail flag (fixed by the Epic) would otherwise have no source; they name experts, not slots, because a tail member may have no Host copy yet (`research/policy-combination.md` § 2, Tail duplicate: it is prefetched), and they carry changes rather than the set, which would cost 160 B per decoded token in the trace (`docs/formats.md` § Size per decoded token). *Rejected:* replacing `on_device` with the tier (breaks 2.0 replay for nothing); a separate Host Cache Policy (ADR "The Placement Policy decides the RAM tier too"); a Host Form enum in `Budgets` (names the kernel's choice).
+
+**Decision 2: the class capacities are a pure function in `ttiom_placement`,** `host_classes`, called by the engine before it allocates the Host Cache region (from the ledger's bytes) and by the replay with the same inputs; its result is `Budgets.host`. The Policy's residency mirror learns the step's transients from `Tick.transients` (the Host Cache's list at the tick), the Host loads from their `Result`s, and the picks' tiers from `LayerStep.tiers`. All three are recorded in the trace (decision 5), so decisions stay a function of recorded inputs. *Rejected:* `Policy::initial()` computing them, as it computes slot counts: capacities would then differ by policy, so A-B runs would compare unequal RAM, and the region must be sized from the ledger before any Policy runs; the Host Cache computing them (the replay could not share the rule); the mirror emulating leases and waves (it would duplicate the mechanism and break on any change to it).
+
+**Decision 3: the heat order is a copy taken at the tick.** After the applies, the Host Cache copies `Policy::heat()` (15,360 floats, 61,440 B) into its own array, and the demand path reads only that copy, so it never calls the Policy. Reuse order: never-used slots first, then the oldest lingering transient, then, inside one step under waves, the step's computed transients coldest first by the copy. Until a Policy supplies `heat()`, the copy is the scaled Usage Profile. *Rejected:* the demand path calling the Policy (it must stay mechanism only); a rank vector in `Decisions` at every tick (the same bytes, and a second contract).
+
+**Decision 4: dimensions come from the files.** `Budgets.layers` and `.experts` are the Coded Pack's `expert.layers` and `expert.count`, `.picks` the Device Pack's config; the Usage Profile and the trace headers carry their own, and a mismatch throws `std::invalid_argument` as in v1. The card index is the position in `Budgets.cards`, which is also `Placement.cards`' and the `card` of `Promotion` and `Eviction`; v1 has one card. *Rejected:* keeping the constants beside the files' values (two sources of one number).
+
+**Decision 5: the trace records the tiers and the Host Cache's inputs and decisions,** as routing trace 2.1, a minor version (`docs/formats.md` § Routing trace): a tier array per step record (flag bit 3), a Host tick record (type 3) after each tick record with `transients`, `io`, `admit`, `host_evict`, `release`, `tail_set`, `tail_clear` and the prefetch ids, and the Promotion's `card` in byte 10. `heat()` is not recorded: it is an output. *Why:* TRACE-REPLAY's recorded mode and the property test "decisions are a function of the recorded inputs" need them; POLICY-IFACE implements them. *Rejected:* a major version (2.0 readers would refuse files they can read); the fields in the tick record's 8 reserved bytes (too few).
+
+### 10.3 Host Cache
+
+`ttiom::HostCache` (HOST-CACHE), `include/ttiom/hostcache/host_cache.hpp` and `src/hostcache/`: one per host, whatever the number of cards (§ 8.3).
+
+```cpp
+namespace ttiom {
+struct HostCacheConfig {
+    bool lock = true;                 // memory.lock_host_variants: mlock2 the region
+    // On the Step Thread; codes: host_load_failed (layer, expert, cause).
+    std::function<void(std::string_view code, std::string_view message)> warn{};
+};
+
+struct HostSlot {                     // data = the class's base + index · slot_bytes
+    std::uint8_t cls;
+    std::uint32_t index;
+    std::byte* data;
+};
+
+struct HostCacheLoadReport {          // the fill's end: event host_cache_loaded
+    double ms;
+    std::uint32_t experts, failed;
+    std::uint64_t bytes;
+};
+
+class HostCache {
+public:
+    enum class State : std::uint8_t { free, loading, transient, resident };
+    enum Flag : std::uint8_t { duplicate = 1, tail = 2, pinned = 4 };
+
+    // records: each (layer, expert)'s range in the Host Form's pack, layer-major (HostForm::locate). Maps the region,
+    // locks it with cfg.lock, and faults in the reserve slots. Throws std::runtime_error ("host_cache: …") when it cannot.
+    HostCache(const placement::HostBudget&, std::span<const FileRange> records, reader::Reader&,
+              const HostCacheConfig&);
+    ~HostCache();  // cancels its reads, waits for those in flight, unmaps
+
+    // Step Thread only.
+    std::optional<HostSlot> find(int layer, int expert) const;  // resident, transient, lingering or loading
+    State state(const HostSlot&) const;
+    std::uint8_t flags(const HostSlot&) const;
+    void touch(const HostSlot&);                                // a lingering transient the split found: a transient
+                                                                // of this step again, out of the lingering FIFO
+    std::optional<HostSlot> lease(int layer, int expert);       // a reserve slot in reuse order; mapped, transient,
+                                                                // its mark cleared, its read not yet submitted;
+                                                                // nullopt: none left
+    void demand(const HostSlot&);                               // submits its read at demand priority, or raises the
+                                                                // read in flight into it (a join)
+    reader::ReadRequest wave_read(const HostSlot&, int layer, int expert) const;  // a later wave's read (§ 10.6)
+    void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last);  // remap: the last wave's
+    void set_hot(int layer, int expert, bool hot);              // after ExpertCache::commit: the duplicate flag
+    std::vector<placement::Result> commit();                    // landed fill and prefetch loads become resident;
+                                                                // failed or cancelled ones free
+    std::span<const placement::ExpertRef> transients() const;  // in reuse order
+    void check(const placement::Decisions&) const;              // § 10.2's contract; throws std::invalid_argument
+    void apply(const placement::Decisions&);                    // tail_set, tail_clear, admit, host_evict, release,
+                                                                // then the prefetches to the reader, then the cancels
+    void set_heat(std::span<const float> heat);                 // copied; empty: the copy stays as it is
+    void start_fill(std::span<const placement::Prefetch> host_loads,  // maps every load to a slot, loading; the
+                    std::function<void(const HostCacheLoadReport&)> done);  // fill thread only submits their reads
+    void wait_fill();                                           // Reproducible Mode, ttiom-eval's runners
+    void pin(const HostSlot&);                                  // an upload reads it outside the step
+    void unpin(const HostSlot&);
+
+    // Any thread.
+    const std::atomic<bool>& landed(const HostSlot&) const;    // set with release order by the read's completion
+};
+}  // namespace ttiom
+```
+
+**States and flags.** The map (layer, expert) → slot, the free slots and every state change are the Step Thread's, and change only where no CPU job reads the slots concerned: at startup (`start_fill`), at `begin` (`commit`), in `route` before the layer's job starts (`touch`, leases, stream slots), in `cold` after the layer's wait (`end_waves`), and at the tick (`apply`, its prefetches and cancels). The fill thread only submits reads into slots `start_fill` gave it, reader threads only set a slot's landed mark, and CPU jobs read the marks, so a job always sees a stable map, as the Expert Cache's residency within a step (§ 5.3). **Landed marks:** every read into a slot clears the slot's mark before it is submitted (`lease`, a stream slot's take, a prefetch, `start_fill` on the Step Thread; the job for a wave read, § 10.6), and its completion sets it.
+
+| State | Holds | Enters it | Leaves it |
+|---|---|---|---|
+| free | nothing; or, while still mapped, a **lingering transient**, which `find` returns until the slot is reused | startup; `release`; `host_evict`; at `commit`, a failed or cancelled read | `touch` → transient, mapped as it was; `lease`, a stream slot, a prefetch or `start_fill`, each dropping a lingering map entry |
+| loading | a fill or prefetch read into it; mapped; a demand for it joins the read | a prefetch; `start_fill` | `commit` once it has landed → resident; at `commit` after a failed or cancelled read → free, with its `Result` |
+| transient | a demand read's record (landed once its mark is set), or a lingering transient taken back by `touch`; mapped | `lease`; `touch` | `admit` → resident; `release` → free (lingering); reuse by a later wave or stream slot of its step, once its expert's last down block is done |
+| resident | a Host Variant the Policy keeps | `commit`, `admit` | `host_evict` → free |
+
+| Flag | Set and cleared by | Meaning |
+|---|---|---|
+| duplicate | `set_hot`, which MOE calls for each expert that entered or left the Expert Cache at a commit | the expert is also Hot; reclaimed first, except a tail (POLICY-TIERED) |
+| tail | `apply`, from `Decisions.tail_set` and `tail_clear`, per expert | a layer's tail duplicate (the copy of its next victim); never Host-evicted. The Host Cache keeps one tail bit per (layer, expert), and a slot's flag is its expert's bit, so an entry for an expert without a Host copy is allowed and takes effect when a prefetch, the fill or an admission gives it one; setting a set bit or clearing a clear one changes nothing |
+| pinned | `pin` and `unpin` | an upload reads it (§ 5.3): its bytes stay until `unpin`, so it is never leased, taken as a stream slot, reused by a wave or read into. A Host eviction or release of it flips its state and map entry as for any slot; the slot counts as a free reserve slot only from `unpin` |
+
+`check` refuses (§ 10.2, Contract additions) a Host eviction of a loading or tail expert. Pins are not a condition of the contract, and the Policy can derive them: MOE pins exactly the resident or lingering Host copy of each expert promoted while `copies_feed_promotions` holds, from that tick to the commit that returns the Promotion's Result (§ 5.3, decision 15), so a `tiered` decision that Host-evicts such a copy, even in the tick that promotes it, is legal and only takes the slot out of the reserve until `unpin`.
+
+**Reserve.** Per class, the free slots (lingering ones included) that demand reads and stream slots take. Its floor is reader lanes (`Reader::lanes` of the Host Form's pack, the pools' depth after the Engram-drive cap, § 10.4) + CPU workers (`HostClass::reserve_floor`); its target lies between the floor and max(floor, 2 % of the class), set by `tiered`'s miss EMA (`placement.tiered.reserve_gain`, `reserve_max`; `research/policy-combination.md` § 2, Reserve), and the Policy keeps it at the tick by its admissions and evictions. A class never has fewer free slots than its floor after a tick (a property test of POLICY-TIERED). **Reuse order** (`lease`, stream slots): never-used free slots in index order; then lingering transients, oldest release first; then, inside one step under waves, the step's computed transients (their expert's last down block done), coldest first by the heat copy (decision 3). `lease` skips pinned and loading slots and the step's transients not yet computed, among them the lingering transients the split took back by `touch` (§ 10.6), so no read lands in a slot a job is computing from. A lingering transient that a pick finds is thus a RAM hit that enters `Tick.transients` again, and the Policy can admit it then (the "free second chance", `research/policy-combination.md` § 2). Until POLICY-IFACE, the Host Cache's defaults (HOST-TIER § Host Cache and memory): the fill in profile rank over every expert, no admission, every transient released at the tick, the reserve at its floor, the reuse order by the profile rank.
+
+**At the tick** `HostCache::check` runs first, before MOE's pins and `ExpertCache::apply`, and `HostCache::apply` right after `ExpertCache::apply`, its prefetches and cancels going to the reader after it; at `MoeStep::begin` `HostCache::commit` follows `ExpertCache::commit` (§ 10.2, Tick order).
+
+**Fill.** `start_fill` takes `Placement.host_loads`, the Policy's rank in bands of 256 read in file order inside a band (`research/policy-combination.md` § 2, Fill). It runs on the Step Thread at startup and assigns every load a free slot of its class outside the reserve floor, mapped and loading, in the loads' order, then starts the fill thread (§ 2) and returns. So the fill and `lease` never take slots from one free list at the same time, and a demand for an expert the fill has not read yet finds it loading and joins. The fill thread submits the assigned reads in order at prefetch priority (byte class `fill`), with at most the reader's lanes in flight. Each slot carries a claim beside its landed mark, an atomic that whoever takes it first owns the slot's read through: the fill thread before it submits; `demand`, which submits an unsubmitted fill read itself at demand priority; and a `cancel` of the load's Prefetch id. So every read is submitted once. A slot stays loading until a `commit` after it landed makes it resident and returns its `Result`; a failed or cancelled one becomes free at that `commit`. An expert not loaded yet is Offline. At the end the fill thread faults in the slots no load reached with `madvise(MADV_POPULATE_WRITE)`, which leaves a present page as it is, so it is safe beside a read into the same slot; then it calls `done`, and the engine writes `host_cache_loaded` {`ms`, `experts`, `bytes`, `failed`} once, as `cache_loaded`. Reproducible Mode calls `wait_fill()` before `ready`, as it waits for the Expert Cache's initial load (§ 5.3).
+
+**Size classes.** A class per distinct record size of the run's Host Form; a slot is the record rounded up to 4 KiB (`docs/formats.md` § Host Pack, § Coded Pack). Slot counts at the default cap of this machine (171,798,691,840 B, 1 Session, § 10.8; floor 17 = the reader lanes of the default Model Directory on `/v/data1`'s 660p, 1, its calibrated depth 2 less 1 for `engram.gguf` on the same drive (§ 10.4), + 16 workers): with IQ2_XS every record is resident and each class adds its floor; with MXFP4 one class holds what fits.
+
+| Host Form | Class | Slot bytes | 4 KiB pages | Record bytes | Layers | Slots at the default cap |
+|---|---|---|---|---|---|---|
+| MXFP4 | 0 | 18,800,640 | 4,590 | 18,800,640 (a Coded Pack expert region, while that is the MXFP4 source form, § 10.5) | all 40 | 8,853 (8,836 + 17) |
+| IQ2_XS | 0 | 9,125,888 | 2,228 | 9,123,840 | 16 | 6,161 (6,144 + 17) |
+| IQ2_XS | 1 | 9,494,528 | 2,318 | 9,492,480 | 6 | 2,321 |
+| IQ2_XS | 2 | 9,863,168 | 2,408 | 9,861,120 | 8 | 3,089 |
+| IQ2_XS | 3 | 10,231,808 | 2,498 | 10,229,760 | 4 | 1,553 |
+| IQ2_XS | 4 | 10,600,448 | 2,588 | 10,598,400 | 3 | 1,169 |
+| IQ2_XS | 5 | 10,969,088 | 2,678 | 10,967,040 | 1 | 401 |
+| IQ2_XS | 6 | 11,337,728 | 2,768 | 11,335,680 | 2 | 785 |
+
+With IQ2_XS at this cap the region is 150,309,363,712 B of the Host Cache entry's 166,449,840,128 B (§ 10.8): the rest is left unallocated, since nothing is Offline.
+
+**Decision 6: `ttiom::HostCache`, one object per host, beside `ExpertCache` in the tick.** Its interface is above: lease from the reserve, `touch` for a lingering hit, landed marks, `check` and `apply` at the tick as state flips only, pin and unpin, the fill with its slots assigned by `start_fill`, and the tick and begin order of § 10.2. *Why:* it carries out the Policy's Host Cache decisions as `ExpertCache` does the Expert Cache's, and its map changes only on the Step Thread, at the five places listed under States and flags, none while a CPU job reads the slots concerned. *Rejected:* the Host Cache inside `ExpertCache` (that one is per card, the Host Cache per host); a thread-safe map (only the Step Thread changes it); `apply` taking prefetch slots in the reader's thread (the map would change off the Step Thread); the fill thread taking free slots as it goes (it would race `lease` for the free slots and the floors); a lingering hit left free (a lease in the same `route` could read into the slot its job computes from, and the Policy could never admit it).
+
+**Decision 7: one region, 4 KiB pages, locked on fault, faulted in before the demand path needs it.** Slot bytes are the record rounded up to 4 KiB (table above). One anonymous private `mmap` holds every class, classes contiguous in class order, slot i of a class at its base + i · slot_bytes. With `memory.lock_host_variants` true (the default) it is locked by `mlock2(MLOCK_ONFAULT)`. `MoeStep::prepare` faults in the reserve slots before `ready`; the fill's O_DIRECT reads fault in the slots they fill, and the fill thread the slots the fill never reaches, after the fill. So no page fault falls on the demand path and nothing delays `ready`. The region is mapped in `MoeStep::prepare`, after `LayerStack::open`'s dense upload has freed its transient (`RSS-BASELINE/findings.md` § Startup peak), so the ledger needs no transient term (§ 10.8). **Failure:** with the lock on, a failed `mmap` or `mlock2` is `startup_failed` at step `host_cache` (inside the device backend's `layer_stack` step, so the message reads `layer_stack: host_cache: …`), naming the region's bytes and `RLIMIT_MEMLOCK`; the default cap is never above that limit (§ 10.8), so this means an explicit cap above it. With the lock off, nothing is locked. *Why 4 KiB pages:* the CPU kernels' rates were measured on them, and hugepages are built only on a measured gain of at least 5 % (`research/architecture-consult.md` § B.8). *Rejected:* `MAP_POPULATE` and `mlock` at startup (≈ 166 GB zeroed before `ready` at the default cap: ≈ 9–18 s at the 9–19 GB/s that `research/architecture-consult.md` § B.8's page-zeroing cost of 1–2 ms per 18.8 MB implies, an estimate); one mapping per class (eight mappings for nothing); the `memory_lock_failed` warning of v1's lock thread (HOST-TIER § Host Forms), since running unlocked past an explicit cap would page the Host Cache out under the cap the run asked for.
+
+### 10.4 Reader and Replicas
+
+`ttiom::reader::Reader` (READER), `include/ttiom/reader/reader.hpp` and `src/reader/`: every O_DIRECT expert read of the engine, the Promotions', the fill's, the prefetches' and the demand reads', goes through one object per host.
+
+```cpp
+namespace ttiom::reader {
+enum class Priority : std::uint8_t { demand, promotion, prefetch };      // served in this order
+enum class ByteClass : std::uint8_t { demand, promotion, prefetch, fill };  // counted apart; fill reads at prefetch
+enum class Pack : std::uint32_t { coded, host };  // FileRange::file: resolved to the pack's copies
+using Ticket = std::uint64_t;
+
+struct ReadResult {
+    Ticket ticket;
+    enum class Status : std::uint8_t { done, failed, cancelled } status;
+    std::uint64_t bytes;
+    double queue_ms, read_ms;         // submit to the first part's start; that start to the last part's end
+};
+struct ReadRequest {
+    FileRange range;                  // offset and size 4 KiB-aligned (the size rounded up)
+    std::span<std::byte> dst;         // 4 KiB-aligned, range.size bytes: a Host Cache slot or CACHE's staging
+    Priority priority;
+    ByteClass cls;
+    std::function<void(const ReadResult&)> done;  // on a pool thread, once; must not block
+};
+struct ReaderConfig {                 // the reader.* keys, parsed by READER (§ 10.9)
+    std::vector<int> cpus;                               // reader.cpus
+    std::vector<std::pair<std::string, int>> depth;      // reader.depth: per whole disk name; empty: calibrated
+    std::uint64_t part_bytes = 4 << 20;                  // reader.part_kib × 1024
+    int engram_drive_depth = 0;                          // reader.engram_drive_depth; 0: "auto"
+    std::vector<std::filesystem::path> replica_dirs;     // reader.replica_dirs (REPLICAS)
+    bool round_robin = false;                            // reader.replica_choice
+    int demand_split = 1;                                // reader.demand_split
+    std::function<void(std::string_view code, std::string_view message)> warn{};  // reader_uncalibrated
+};
+
+class Reader {
+public:
+    // Opens every copy of both packs (the Model Directory's and the Replicas', after the Replica check), groups the
+    // files in one pool per whole disk, reads the calibration and starts the pools. Throws std::runtime_error.
+    Reader(const ModelDir&, const ReaderConfig&);
+    ~Reader();                        // cancels the unstarted parts, waits for the started ones
+
+    // Any thread.
+    Ticket submit(ReadRequest);
+    void raise(Ticket, Priority);     // a join: the read's unstarted parts move up to the priority
+    bool cancel(Ticket);              // drops its unstarted parts; true if a part had started (done still runs)
+    placement::IoSnapshot snapshot() const;               // for Tick.io
+    std::span<const placement::Drive> drives() const;     // for Budgets.drives
+    int lanes(Pack) const;            // "reader lanes": Σ pool depth (after the Engram-drive cap) over the
+                                      // drives holding a copy of the pack
+    double record_latency_ms(int drive, std::uint64_t bytes) const;  // the calibrated single-record latency
+};
+
+class Replicas {                      // REPLICAS: the Replica check, the copies and the choice
+public:
+    static Replicas open(const ModelDir&, std::span<const std::filesystem::path> dirs);  // throws on a mismatch
+};
+}  // namespace ttiom::reader
+```
+
+- **Pools.** One pread pool per drive, with as many threads as its queue depth: the calibrated depth (about 2 for a 660p, 8 for the SN3000, `research/ssd-throughput.md`), a `reader.depth` override, or 2 without a calibration. Every pool thread runs on `reader.cpus`, the service CPUs (§ 2).
+- **Priorities.** Each drive keeps one FIFO per priority; a free thread takes the head of the highest non-empty one. Demand reads go whole (one read per record, or split, below). Promotion, prefetch and fill reads go in parts of at most `reader.part_kib` (4,096 KiB, whole 4 KiB pages; a Promotion's parts are cut at whole 69,632 B staging units, 60 of them = 4,177,920 B, § 5.3), and a part starts on a drive only while no demand read is queued for that drive. A demand read thus waits at most for the parts already started there.
+- **Join.** `raise` moves a read in flight to a higher priority: a demand read for an expert whose prefetch or fill is in flight raises that read instead of reading again (`HostCache::demand`), so no expert is read twice for one miss.
+- **Cancel.** `cancel` drops a read's unstarted parts; its started parts finish into their destination, and `done` reports `cancelled`.
+- **Engram's drive.** On the drive that holds `engram.gguf` the pool's depth is `reader.engram_drive_depth`, by default the calibrated depth − 1 (at least 1), so Engram's buffered reads keep a lane (`spec.md` § Reader and Replicas).
+- **Replicas** (REPLICAS): `reader.replica_dirs` lists directories holding copies of `coded-pack.gguf`, `host-pack.gguf` or both; each read, or each part, goes to the copy whose drive has the lowest expected completion time, (its unstarted bytes at the read's priority or higher + the read's bytes) ÷ the drive's measured rate, ties to the lower drive index; `reader.replica_choice` `round_robin` cycles the copies instead, for comparison. With `reader.demand_split` 2 or 3, a demand read is split into that many parts of at least 4 MiB on distinct copies; it is off (1) unless REPLICAS's gate passes (median demand latency at least 15 % lower).
+- **Calibration** (decision 9) gives each drive its depth, rate and single-record latencies.
+- **Promotions** (decision 8) and the **fill** (§ 10.3) read through it like the demand path.
+- **Byte counters** per class (`ByteClass`) and per drive, and the demand-read latencies, feed OFFLINE-MISS's counters (`plan.md` decision 10).
+
+**Decision 8: one reader for every expert read, which `cache::ExpertReader` uses.** `cache::ExpertReader` (`include/ttiom/cache/slot_writer.hpp`) stays CACHE's test seam; its default implementation submits a Promotion's parts at Promotion priority into CACHE's staging buffers and waits for each. CACHE keeps one thread, which submits part i + 1 while it writes part i through CQ1 under the write gate (§§ 2, 5.3); today's reader thread per I/O lane goes, and `cache.io_threads` retires (§ 10.9). In IQ2_XS mode a Promotion still goes Coded Pack → staging → CQ1, unchanged on the device side. *Why:* the priorities, the join, the Engram cap and the Replica choice hold only if one queue per drive sees every read. *Rejected:* io_uring (excluded by the Epic: the pread pool reaches the drives' rates at 0.017 CPU-s per GB); a second reader for the Promotions (two queues on one drive cannot honour demand > Promotion).
+
+**Decision 9: drives are whole disks, calibrated by a command.** Two files share a pool iff they are on one whole disk: `st_dev` → `/sys/dev/block/MAJ:MIN` → its parent disk for a partition. **Calibration** is a command, never part of startup (HOST-TIER § Reader and Replicas): `ttiom --calibrate-reader` (READER), over the drives that hold the Model Directory's packs and those of `reader.replica_dirs`. Per drive it sweeps queue depths 1, 2, 4, 8 and 16 with random 4 KiB-aligned reads of 18,800,640 B and of the smallest and largest Host Pack slot (9,125,888 and 11,337,728 B), and stores the depth (the shallowest within 90 % of the peak at 18,800,640 B), the rate at that depth, and the queue-depth-1 p50 latency per size in `.ttiom-reader-calibration.json` in each directory that holds a pack, keyed by the drive's model and serial (sysfs). Without an entry for a drive the engine uses depth 2 and writes one warning `reader_uncalibrated`. **Measured rate:** an exponentially weighted mean of bytes ÷ service time over the completed parts, seeded with the calibrated rate, so it follows the SN3000's thermal throttling. **The calibrated single-record latency** (`acceptance.md` § Decode read efficiency) is the queue-depth-1 p50 latency of one record of the run's Host Form on that drive, linear between the calibrated sizes. *Why a command:* a sweep takes minutes and heats the SN3000, and the drives change rarely. *Rejected:* calibrating at every start (it would delay `ready` and disturb the fill); constant rates (the Epic measures each drive).
+
+**Decision 10: a Replica is checked like the quick check, and a shared link is found in sysfs.** Each file of a Replica directory that the reader uses must equal the Model Directory's manifest entry in size and header checksum (bytes [0, D)): the quick check's steps 2 and 3 for that file, generic over `covers: header` entries, so REPLICAS needs no Host Pack parser. A Replica may hold any subset of `coded-pack.gguf` and `host-pack.gguf`; other files there are ignored, and the ISTA shards are never needed. A mismatch is `startup_failed` at step `reader` (ENGINE's startup step for the reader, before the device opens), naming the file. **Shared link:** a drive and a card whose PCI paths share an upstream port below the root complex (here `/v/data2`'s 660p and the card, both behind the chipset's `00:02.1`, `research/ssd-throughput.md` § Topology) set the card's bit in `Drive::card_links`; no key overrides it. The flag is used during Promotion uploads only if REPLICAS measures a gain (HOST-TIER § Reader and Replicas). *Rejected:* ignoring a mismatched Replica with a warning (it would silently change the drive rates a run measures); a full check of every Replica at startup (a 438 GB read, an option of `ttiom-convert verify` instead).
+
+### 10.5 Host-form seam and the row sum
+
+`ttiom::host::HostForm` (HOSTEXP), `include/ttiom/host/host_form.hpp`: where a run's Host Variants live and the CPU kernel over them.
+
+```cpp
+namespace ttiom::host {
+enum class FormKind : std::uint8_t { iq2_xs, mxfp4 };  // host.form
+
+struct ColdPick {                         // v1's row, expert, weight, group, plus:
+    std::int32_t row;
+    std::int32_t expert;
+    float weight;
+    std::int32_t group = 0;
+    const std::byte* record = nullptr;    // the expert's record in its Host Cache slot
+    const std::atomic<bool>* landed = nullptr;  // its read's mark; null: the record is there already
+};
+
+class HostKernel {                        // the form's CPU job over slot memory; start and wait as ColdExpertFfn's
+public:
+    virtual ~HostKernel() = default;
+    virtual void start(int layer, std::span<const float> x, int n_rows, std::span<const ColdPick> picks,
+                       std::span<float> y, int spin_us) = 0;
+    virtual JobTimes wait() = 0;
+};
+
+class HostForm {
+public:
+    virtual ~HostForm() = default;
+    virtual FormKind kind() const = 0;
+    virtual FileRange locate(int layer, int expert) const = 0;           // file: the form's reader::Pack
+    virtual std::uint64_t slot_bytes(int layer, int expert) const = 0;    // locate().size rounded up to 4 KiB
+    bool slots_hold_coded_form() const {              // a slot holds the expert's Coded Pack region as it is:
+        return locate(0, 0).file == static_cast<std::uint32_t>(reader::Pack::coded);  // follows from locate
+    }
+    virtual std::uint64_t scratch_bytes(int max_rows) const = 0;  // host RAM beyond the ledger's prefill-window entry
+    virtual std::unique_ptr<HostKernel> make_kernel(ThreadPool&, int max_rows) const = 0;
+};
+
+// The one choice point: host.form, once at startup, by ENGINE right after ModelDir::open. ENGINE hands the form to
+// the ledger (slot_bytes, scratch_bytes), to the Host Cache (locate, in MoeStep::prepare) and to MOE's RealBackend,
+// whose make_cold calls make_kernel. iq2_xs needs the Host Pack.
+std::unique_ptr<HostForm> make_host_form(FormKind, const ModelDir&);
+}  // namespace ttiom::host
+```
+
+- **IQ2_XS form:** `locate` is the Host Pack's off(L, E) and rec(L) (`docs/formats.md` § Host Pack), `slots_hold_coded_form()` false, `scratch_bytes` 0 (`ColdExpertFfn`'s 61.7 MB at R 2,048 is in the prefill-window entry, § 10.8). Its kernel is today's `ColdExpertFfn`, reading the layer's matrix types (`layer.types`) and its metadata from the Host Pack and each pick's slices at their offsets inside the record; `detail::ExpertSource` (pointers into the ISTA mappings) goes, and so does LOADER's mapping and locking of the shards (HOST-FORM).
+- **MXFP4 form:** `locate` is the Coded Pack's expert region, off(L, E) and 18,800,640 B (`docs/formats.md` § Coded Pack), and `slots_hold_coded_form()` true. Its kernel and `scratch_bytes` are MXFP4-KERNEL's, from MXFP4-KERNEL-BENCH's findings. If those pick another source form, only this form's `locate` changes (and the pack it names, which HOST-PACK then writes); `slots_hold_coded_form()` follows from it.
+- **MOE** reaches a form through `moe::ColdSeam`, which keeps `start` and `wait`; its adapter in `src/moe/adapters.cpp` wraps `HostKernel`, so HOSTEXP never includes MOE and MOE's fakes need no form.
+
+**Decision 11: a small interface with two implementations, chosen once.** *Why:* the record location and size, and the kernel over slot memory, are all that differ between the forms (`spec.md` § Host Forms and CPU kernels); the pool, the job's phases, the slots and the miss path are shared. *Rejected:* a plugin registry (excluded by the Epic); the form inside `moe::ColdSeam` (MOE's test fakes would carry it); a transform on read (identity for both forms, so nothing to build).
+
+**Decision 12: ascending-id sums by an ordered sweep, with no per-pick buffers.** The job keeps today's work units (`src/host/cold_expert_ffn.cpp`): quantize per 4 rows of x; gate + up per (expert, 256 columns of N); down per 64-column block c of the 5,120 outputs, whose loop over `active`, the step's picked experts in ascending id, calls `matmul_rows` with `accumulate` into y once per expert. The sweep turns that loop into one unit per (expert, block):
+- gate + up of expert e become claimable once quantize is done and e's slot has landed (its `ColdPick::landed`);
+- down (e, c) becomes claimable once gate + up of e and down (e′, c) of the previous active expert e′ are done; down of the first active expert zeroes block c first, as today;
+- each down unit is today's `matmul_rows` call with `accumulate`.
+
+So every row adds its experts into y in ascending id, through the same calls in the same order as today, bit for bit, whatever the arrival order. One mechanism serves decode, 32-row steps, waves and chunk steps: a slot can be reused once its expert's last down block is done (§§ 10.6, 10.7). It needs no scratch beyond today's (the ledger is unchanged, § 10.8). Its cost: a resident expert above a missing id waits for it in its down blocks, about its own down time, 0.05–0.3 ms per layer with a miss (an estimate). *Rejected:* per-pick fp32 output buffers and an ordered sum at the end (3,932,160 B at 32 rows and 251,658,240 B at a 2,048-row chunk of scratch, and bit identity would then depend on how `matmul_rows` groups its accumulation); waiting for every arrival before any down (deadlocks waves and stream slots, whose slots free only after their down).
+
+### 10.6 Miss path
+
+The decode, score and 32-row miss path (OFFLINE-MISS), against today's per-layer order (`research/consult-facts.md` § 11; §§ 1.5, 3.2). Chunk steps take the same path with § 10.7's changes.
+
+0. **`begin`:** `cold->wait()` for a leftover job, `pause_writes`, `ExpertCache::commit`, then `HostCache::commit` (landed fill and prefetch loads become resident), then `HostCache::set_hot` for the experts the Expert Cache commit made Hot or evicted.
+1. Engram `upload` before layers 1 and 14 (unchanged).
+2. Segment A, whose head is the previous layer's combine (unchanged).
+3. The L1 readback (unchanged).
+4. Top-6 on the host (unchanged).
+5. **`route`:**
+   1. **The split**, per distinct pick of the step (the union over its rows): Hot (`ExpertCache::slot`), Host (`HostCache::find`: resident, transient, lingering, or loading, which joins its read), Offline. A lingering pick is taken back at once by `HostCache::touch`: a transient of this step, out of the lingering FIFO, so no lease, wave or stream slot of the step can take its slot before its job is done, and it is in the tick's `Tick.transients`. The tiers go into `LayerStep::tiers`.
+   2. **OFFLINE-SKIP's hook**, before any lease or read: a skipped pick gets no slot, no read and no CPU pass, and its tier becomes `skipped` (an empty hook until OFFLINE-SKIP).
+   3. **Leases** for the Offline Experts in ascending id (`HostCache::lease`). When the reserve runs out, the rest go in **waves**, planned here on the Step Thread: the j-th expert of wave k + 1 takes the slot of the j-th of wave k, in reuse order (§ 10.3); its read (`HostCache::wave_read`) is submitted by the job as soon as that slot's expert has done its last down block, without a map change: the job clears the slot's landed mark, then submits the read, and the new expert's gate + up become claimable only after that submit, once the mark is set again, so they never see the previous expert's bytes as landed.
+   4. **Demand reads** (`HostCache::demand`) for the leased slots, and the joins of step 1's loading picks (`Reader::raise`).
+   5. **The Cold job** over the resident and the arriving picks (decision 12) starts on the pool, before the L2 write, as today's `start_cold`.
+   6. The L2 write (unchanged).
+6. Segment B: Shared Expert and Hot (unchanged).
+7. **`cold`:** `resume_writes`, `observe`, the lookahead entry point (§ 10.2), then **the one wait, `cold->wait()`**, for the resident and arriving work alike; `HostCache::end_waves` remaps each wave slot to its last expert, a transient; `pause_writes`; the L3 write.
+8. The tick at `end` (§ 10.2): the transients are admitted or released there.
+
+- **The Step Thread waits** only in `cold->wait()`, in `begin`'s `cold->wait()` for a leftover job, and at the write gate's closes (§ 2). It never waits for the Policy, a Promotion, the fill or a prefetch; a demand read's latency shows up in `cold->wait()` as the stall that OFFLINE-MISS counts (beyond the resident Cold job).
+- **A miss never goes to the device.**
+- **32 Sessions:** the split and the reads cover the union of the step's rows, so each distinct Offline Expert is read once and computed once over all its rows; waves keep the ascending-id order per row (BATCH-STREAM).
+- **Reproducible Mode:** `static` in all three tiers, the fill waited for, every transient released at each tick, no prefetch; waves are planned from the reuse order alone, so the bits depend only on the Hot set and the Host Form.
+
+**Decision 13: the miss path lives in `route` and `cold`, around today's single wait.** *Why:* the split needs the host top-6 (step 4) and must precede the L2 write; the job must start before L2 and segment B to overlap them, as today; and folding the arrivals into the same job keeps one wait per layer, so the device's idle time after B_L grows only by the stall itself. *Rejected:* a second job for the arriving experts (two waits, and the ascending-id order across two jobs needs per-pick buffers); waiting for the demand reads in `route` before starting the job (the resident work and segment B would then wait for the drive).
+
+### 10.7 Prefill streaming
+
+A **chunk step** is a step of more than 32 rows (DENSE's chunk shape, § 3.1); a step of up to 32 rows follows § 10.6's decode rules, whatever its phase. In a chunk step (PREFILL-STREAM):
+- **Stream slots:** `prefill.stream_slots` per class, by default "auto" = reader lanes (`Reader::lanes` of the Host Form's pack, § 10.4) + CPU workers, 17 here. They are the first slots of the reserve in reuse order, taken in each layer's `route` after the split, as leases are but without a map entry (taking a lingering slot drops its entry), so a lingering pick that the split took back by `touch` is never one; and a class's reserve floor is at least `stream_slots`. When fewer free slots are left, the stream runs with those, and with none it reuses the step's computed transients, as waves do.
+- **Reads:** the chunk's Offline Experts (the union over its rows) are read in ascending id, which is file order in both packs, whole records, at demand priority, with at most `stream_slots` in flight: the read-ahead depth. Each is read once per chunk. Its slot is freed when its last down block is done (decision 12), and it gets no map entry.
+- **No displacement:** a chunk step displaces no resident, admits nothing and evicts nothing; the Policy still sees its tiers and counts its heat (`research/policy-combination.md` § 2, Prefill).
+- **Attachment points only:** PREFILL-WINDOW's chunk size is chosen per chunk turn in ENGINE's scheduler (`prefill.shared_chunk_tokens`, growth past 2,048 only while no other Session has a part ready); DEVICE-WINDOW acts in a chunk step's `route`, before the stream reads; LAYER-SKIP in DENSE's chunk loop.
+
+**Decision 14: stream slots from the reserve, in file order.** *Why:* the reserve already holds free slots per class outside the residents, so a chunk cycles a fixed set of them and the residents and the rest of the reserve survive; ascending id is both the sweep's order (decision 12) and the packs' file order, so the reads run near sequentially. *Rejected:* a separate stream pool (bytes taken from the Host Cache for prefill alone); admitting the chunk's reads (a 2,048-row chunk would flush the decode working set).
+
+### 10.8 Host memory ledger
+
+MEM-LEDGER (`engine::MemoryLedger`, `src/engine/memory_ledger.{hpp,cpp}`) splits the cap once at startup, before the device opens, with the entries of `RSS-BASELINE/findings.md` § Ledger table. Its inputs are the cap, the config (R, S, C, lookahead), the slot bytes per (layer, expert), the Host Form's scratch bytes and the reserve floor, all plain numbers: ENGINE takes them from the `HostForm` it made right after `ModelDir::open` (`slot_bytes`, `scratch_bytes`, § 10.5) and from the `Reader` (`lanes`), so MEM-LEDGER includes no HOSTEXP or READER header and needs neither (HOST-TIER § Split). It calls `placement::host_classes` (§ 10.2) for the classes. R = `prefill.chunk_tokens`, S = `sessions`, C = `context_length`; A = (S 1, C 131,072, R 2,048), B = (S 32, C 4,096, R 2,048); both at the default cap of this machine, 171,798,691,840 B (RLIMIT_MEMLOCK binds), IQ2_XS, no lookahead.
+
+| Entry | Kind | Formula | A | B |
+|---|---|---|---|---|
+| Engram allowance | page cache (printed apart) | constant, no key | 1,000,000,000 | 1,000,000,000 |
+| Dense and scratch buffers, fixed | anonymous | RSS-BASELINE's K (1,764.5 MB: the embedding table 1,323,827,200 B, fixed heap ≈ 250.9 MB, other ≈ 189.8 MB) less v1's 4 MiB of Promotion staging | 1,760,305,696 | 1,760,305,696 |
+| Prefill window buffers | anonymous | 170,514 B × R | 349,212,672 | 349,212,672 |
+| Promotion staging | anonymous | `cache.staging_buffers` × one Promotion part: 4 × 4,177,920 B | 16,711,680 | 16,711,680 |
+| Startup transient (dense upload, before `ready`) | anonymous | 0: freed before the Host Cache region is mapped (decision 7); 1,491,599,360 B worst case before that | 0 | 0 |
+| Per-Session host state | anonymous | 470,000 B × S + 239 B × S × C | 31,796,208 | 46,366,208 |
+| tt-metal: host sysmem | hugetlb (printed apart) | one 1 GiB page | 1,073,741,824 | 1,073,741,824 |
+| tt-metal: binary and libraries (its heap, ≈ 22 MB, is in the fixed entry) | page cache, file-mapped | ≈ 81 MB | 81,000,000 | 81,000,000 |
+| Kernel: page tables | kernel | Host Cache / 512, the rest of the cap | 325,100,592 | 325,071,392 |
+| Kernel: slab for page cache | kernel | RSS-BASELINE's 0.16 GB at a 1 GB Engram allowance | 160,000,000 | 160,000,000 |
+| glibc malloc arena slack | anonymous | a margin, estimate | 550,000,000 | 550,000,000 |
+| Host Cache metadata (map, slot states, heat copy) | anonymous | layers × experts × 64 B | 983,040 | 983,040 |
+| Host router copies, only with `placement.lookahead.enabled` | anonymous | 39 × 3,932,160 B (`../LOOKAHEAD/spec.md` § Router copies; RSS-BASELINE's 157,286,400 counted layer 0) | 0 | 0 |
+| Host Form scratch (RSS-BASELINE's "MXFP4 CPU kernel scratch") | anonymous | `HostForm::scratch_bytes(R)` (IQ2_XS: 0) | 0 | 0 |
+| **Host Cache** | anonymous, locked | ⌊(cap − the entries above but the page tables) · 512 / 513⌋, rounded down to 4 KiB | 166,449,840,128 | 166,435,299,328 |
+| **Sum = the cap** | | | 171,798,691,840 | 171,798,691,840 |
+
+- The page-table entry is solved with the Host Cache: the Host Cache gets 512/513 of what the other entries leave, and the page tables the remainder (8 B per 4 KiB page).
+- The region is Σ slots × slot bytes of `host_classes` (§ 10.2), at most the Host Cache entry: 150,309,363,712 B with IQ2_XS here, where every record fits (§ 10.3).
+- **Cap:** `memory.cap_mib`, by default "auto" = min(RLIMIT_MEMLOCK soft limit, MemAvailable − 8 GiB) at startup (`spec.md` § Host Cache and memory).
+- **Print:** event `memory_ledger` {`cap`, `cap_source` (`rlimit_memlock`, `mem_available` or `set`), `entries` [{`name`, `bytes`, `kind` (`anonymous`, `page_cache`, `hugetlb`, `kernel`)}], `host_cache` {`bytes`, `region`, `classes` [{`slot_bytes`, `slots`, `reserve_floor`}]}}, once, before the device opens. BENCH-HARNESS compares the anonymous entries with RSS and adds the hugetlb entry to `MemoryMax` (`plan.md` decision 13).
+- **Failure:** a Host Cache below Σ reserve_floor × slot_bytes over the classes is `startup_failed` at step `memory`, naming the cap, its source and the bytes the floors need. It covers a distribution's default RLIMIT_MEMLOCK of a few MiB (RSS-BASELINE's open question), which "auto" would otherwise turn into a Host Cache of almost nothing.
+
+**Decision 16: one static table, the Host Cache last.** *Why:* every entry but the Host Cache is fixed at startup by the config, so one split suffices (no dynamic arbiter, `spec.md` § Do not overengineer), and printing it lets BENCH-HARNESS check it against RSS. Mapping the region after the dense upload removes the transient term, which would otherwise cost 0.49–1.49 GB of the Host Cache. Counting the hugetlb page keeps the cap honest: it is host RAM the engine holds, though neither `memory.current` nor MemAvailable shows it. *Rejected:* a transient entry (`RSS-BASELINE/findings.md` § Startup peak: 0.49 GB above the Engram allowance); a separate cap per component (several keys for one RAM); leaving the hugetlb page out (`MemoryMax` would then sit 1 GiB below the cap).
+
+### 10.9 Config keys
+
+Under § 1.1's owner-prefix rule; each key goes into `docs/engine.md` with its owner Issue. "Owner" is the component whose code parses it.
+
+| Key | Type, default | Owner (prefix) | Owner Issue |
+|---|---|---|---|
+| `memory.cap_mib` | "auto" or int MiB; "auto" = min(RLIMIT_MEMLOCK soft limit, MemAvailable − 8 GiB) | ENGINE | HOST-TIER/MEM-LEDGER |
+| `memory.lock_host_variants` | bool, true; now locks the Host Cache region (§ 10.3) | ENGINE (read by HOST-CACHE) | HOST-TIER/HOST-CACHE |
+| `host.form` | "iq2_xs" or "mxfp4", "iq2_xs" | HOSTEXP | HOST-TIER/MXFP4-KERNEL |
+| `reader.cpus` | cpulist, by rule the service CPUs (§ 2) | READER | HOST-TIER/READER |
+| `reader.depth` | "auto" or "<disk>=<n>,…" (whole disk names, n ≥ 1): the calibrated depths, or 2 | READER | HOST-TIER/READER |
+| `reader.part_kib` | int, 4,096 (≥ 68, at most 4,096) | READER | HOST-TIER/READER |
+| `reader.engram_drive_depth` | "auto" or int ≥ 1; "auto" = calibrated depth − 1, at least 1 | READER | HOST-TIER/READER |
+| `reader.replica_dirs` | array of paths, [] | READER | HOST-TIER/REPLICAS |
+| `reader.replica_choice` | "expected" or "round_robin", "expected" | READER | HOST-TIER/REPLICAS |
+| `reader.demand_split` | int 1–3, 1 (off) | READER | HOST-TIER/REPLICAS |
+| `prefill.stream_slots` | "auto" or int ≥ 2; "auto" = reader lanes + CPU workers | ENGINE (read by MOE) | PREFILL-STREAM; "auto"'s rule PREFILL-WINDOW |
+| `placement.policy` | gains "tiered"; default "strata" | POLICY | POLICY-TIERED |
+| `placement.tiered.host_margin` | number ≥ 1, 1.0 | POLICY | POLICY-TIERED |
+| `placement.tiered.host_bonus` | number ≥ 0, 1.0 | POLICY | POLICY-TIERED |
+| `placement.tiered.tail_keep` | int 0–2, 1 | POLICY | POLICY-TIERED |
+| `placement.tiered.reserve_gain` | number > 0, 1.5 | POLICY | POLICY-TIERED |
+| `placement.tiered.reserve_max` | number 0–1, 0.02 | POLICY | POLICY-TIERED |
+| `placement.tiered.swap_io_budget` | int B per token ≥ 0, 4,194,304 (the replay's starting value) | POLICY | POLICY-TIERED |
+| `placement.tiered.swap_backlog_records` | int ≥ 0, 2 | POLICY | POLICY-TIERED |
+
+- **Prefixes named for later Issues:** `moe.*`, new, MOE's, with `moe.skip.*` (OFFLINE-SKIP); `prefill.shared_chunk_tokens` (PREFILL-WINDOW); `placement.lookahead.*` (LOOKAHEAD); `prefill.layer_skip` (LAYER-SKIP); `prefill.device_window*` (DEVICE-WINDOW).
+- **Retired or changed** (by READER unless named):
+  - `cache.io_threads` retires: the reads run on the drive pools, and CACHE keeps one thread (decision 8).
+  - `cache.io_cpus` becomes `reader.cpus`, which also pins CACHE's thread.
+  - `cache.direct_io` retires: every expert read is O_DIRECT; `DirectReader`'s fallback to buffered reads stays automatic.
+  - `cache.staging_mib` becomes `reader.part_kib`: a Promotion part is cut at whole 69,632 B staging units (60 = 4,177,920 B at the default), and `cache.verify_checksums` hashes a matrix across its parts with the streaming XXH3 (§ 5.3).
+  - `cache.staging_buffers` becomes the parts in flight per Promotion (4).
+  - `memory.lock_host_variants` changes meaning (HOST-CACHE, above).
+  - `engram.cpus` changes its default to the service CPUs (READER, with § 2's rule).
+- **Interim defaults** (`host.form` "iq2_xs", `placement.policy` "strata", the cap "auto", no Replicas) run today's configuration: every Host Variant fits, with RSS-BASELINE's 14.2 GB margin, until FINAL-BENCH commits its own.
+
+**Decision 18: the keys under their owners' prefixes, with `reader.*` and `moe.*` new.** *Why:* § 1.1's rule (`002-ENGINE/plan.md` decision 19) gives each key the component that parses it, and the reader's keys cover reads that CACHE no longer makes alone. *Rejected:* keeping the `cache.*` I/O keys (they would configure the reader from the Expert Cache's prefix); a `replicas.*` prefix (REPLICAS is part of READER's namespace and pools).
+
+**Decision 19: hardware-dependent defaults come from one compiled-in table.** ENGINE's config (`src/engine/hardware_defaults.{hpp,cpp}`) holds rows keyed by (physical cores in the startup affinity mask, resolved cap); the row is the one with the largest measured core count ≤ the cores and the largest measured cap ≤ the cap. A table value replaces only a built-in default: the file, `--set` and Reproducible Mode win over it, and the `config` event gives its source as `hardware`. Values are per Host Form. Every key FINAL-BENCH tunes uses it, `prefill.chunk_tokens` included, and the CPU lists of § 2 stay a rule over the topology (`../FINAL-BENCH/spec.md` § Hardware defaults; FINAL-BENCH builds and fills it). *Why:* one lookup at config resolution keeps every key's precedence as today, and the table is reviewable in one place. *Rejected:* per-key "auto" rules (each Issue would invent its own); a defaults file in the Model Directory (the defaults belong to the build, not to the model).
 
 ## Experiments
 
@@ -1092,3 +1664,51 @@ The number of Sessions the engine serves at once, the `sessions` key; further re
 
 **Part**:
 A request's rows in one shared 32-row step: a decode row, a Score Window or a prompt tail of at most 32 rows.
+
+**Size Class**:
+The Host Cache slots of one slot size, one per distinct record size of the run's Host Form: one for MXFP4, seven for IQ2_XS.
+
+**Reserve**:
+The free Host Cache slots of a Size Class that demand reads and Stream Slots take, kept between its floor (reader lanes + CPU workers) and 2 % of the class.
+
+**Transient**:
+A Host Cache slot holding an Offline Expert that a Demand Read brought in and that the Placement Policy has not yet admitted or released.
+
+**Lingering Transient**:
+A released Transient whose bytes and map entry stay valid until its slot is reused, so a second pick of the expert is a RAM hit that makes it a Transient again.
+
+**Wave**:
+One round of a layer step's Offline Experts when they outnumber the free Reserve, reusing the slots of the round before as each finishes.
+
+**Demand Read**:
+A read of an Offline Expert that a step waits for, at the reader's highest priority.
+
+**Chunk Step**:
+A step of more than 32 rows, which streams its Offline Experts through Stream Slots and never admits or evicts.
+
+**Stream Slot**:
+One of the fixed Reserve slots through which a Chunk Step reads its Offline Experts, each once per chunk, without making them residents.
+
+**Duplicate**:
+The Host Cache copy of a Hot Expert, reclaimed first when room is needed.
+
+**Tail Duplicate**:
+The Duplicate of a layer's next Eviction victim, kept so that the Eviction leaves the expert in host RAM.
+
+**Fill**:
+The background load of the Host Cache in the Placement Policy's rank order after `ready`.
+
+**Service Core**:
+The core whose CPUs run the reader's pools, the Promotion I/O thread, the Fill and the Engram readers, apart from the Step Thread's and the workers' cores.
+
+**Memory Ledger**:
+The static split of the Host Memory Cap printed at startup, whose remainder is the Host Cache.
+
+**Host Memory Cap**:
+The one configured limit on all host RAM the engine uses, Engram's page cache included.
+
+**Drive Pool**:
+The reader's pread threads of one drive, as many as its queue depth, with one queue per priority.
+
+**Reader Calibration**:
+The command that measures each drive's queue depth, rate and single-record latency and stores them beside the packs.

@@ -14,6 +14,7 @@ The byte-level formats of everything in a Model Directory, and of the routing tr
 |---|---|---|
 | Device Pack | CONVERT | LOADER, CONVERT (`verify`) |
 | Coded Pack | CONVERT | LOADER, CONVERT (`verify`) |
+| Host Pack | CONVERT (`host-pack`) | LOADER, CONVERT (`verify`) |
 | Engram File | CONVERT | LOADER, CONVERT (`verify`) |
 | ISTA shards (copied unchanged) | CONVERT (byte copy) | LOADER, CONVERT (`verify`) |
 | Usage Profile, shipped | PROFILE; CONVERT (`strata-profile` converts Strata's profile, for comparison; and the copy into the Model Directory) | POLICY, PROFILE (`compare`); LOADER (`ModelDir::open`) and CONVERT (`verify`) for the checks of § Manifest |
@@ -21,7 +22,7 @@ The byte-level formats of everything in a Model Directory, and of the routing tr
 | Manifest | CONVERT | LOADER, CONVERT (`verify`) |
 | Routing trace | PROFILE (REF traces), POLICY (`TraceRecorder`, run by the engine) | POLICY (`TraceReader`), PROFILE (`ttiom.ref.traces`), PLACEMENT |
 
-Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row in `plan.md` § Interfaces: CONVERT, LOADER, PROFILE, POLICY and PLACEMENT. CACHE, DENSE, ENGRAM, HOSTEXP, TOKENIZER and ENGINE never parse these files: they read them through LOADER's readers (`DevicePack`, `CodedPack`, `EngramFile`, `IstaGguf`, `ModelDir`) or through POLICY's `UsageProfile` and `TraceRecorder`.
+Every Issue above is under `002-ENGINE/`, but the Host Pack's writer and reader (`005-SSD-STREAMING/HOST-TIER/HOST-PACK`). The readers are those of FORMAT's row in `plan.md` § Interfaces: CONVERT, LOADER, PROFILE, POLICY and PLACEMENT. CACHE, DENSE, ENGRAM, HOSTEXP, TOKENIZER, ENGINE and the three-tier components (READER, HOST-CACHE, `docs/architecture.md` § 10) never parse these files: they read them through LOADER's readers (`DevicePack`, `CodedPack`, `HostPack`, `EngramFile`, `IstaGguf`, `ModelDir`) or through POLICY's `UsageProfile` and `TraceRecorder`.
 
 ## Common rules
 
@@ -31,10 +32,11 @@ Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row 
 |---|---|---|
 | Device Pack | GGUF, `general.architecture` = `ttiom-pack` | keys `ttiom-pack.version_major` = 2, `ttiom-pack.version_minor` = 0 (u32) |
 | Coded Pack | GGUF, `general.architecture` = `ttiom-coded` | keys `ttiom-coded.version_major` = 1, `ttiom-coded.version_minor` = 0 (u32) |
+| Host Pack | GGUF, `general.architecture` = `ttiom-host` | keys `ttiom-host.version_major` = 1, `ttiom-host.version_minor` = 0 (u32) |
 | Engram File | GGUF, `general.architecture` = `ttiom-engram` | keys `ttiom-engram.version_major` = 1, `ttiom-engram.version_minor` = 0 (u32) |
 | Usage Profile | bytes 0–7 = ASCII `TTIOM-UP` | u16 major at byte 8 = 1, u16 minor at byte 10 = 0 |
-| Manifest | `"format": "ttiom-manifest"` | `"version": [1, 1]` (§ Manifest) |
-| Routing trace | bytes 0–7 = ASCII `TTIOM-RT` | u16 major at byte 8 = 2, u16 minor at byte 10 = 0 (REF traces: 1.0, § Step record) |
+| Manifest | `"format": "ttiom-manifest"` | `"version": [1, 2]` (§ Manifest) |
+| Routing trace | bytes 0–7 = ASCII `TTIOM-RT` | u16 major at byte 8 = 2, u16 minor at byte 10 = 1 (REF traces: 1.0, § Step record; 2.0 before the Host tick record, § Host tick record) |
 
 - **Readers** reject a file whose magic or `general.architecture` differs, or whose major version they do not know. They accept any minor version of a major they know, and ignore what they do not understand: unknown GGUF keys, unknown JSON fields, unknown trace record types (skipped by their size), and header bytes beyond the fields they know (every binary header states its own length).
 - **Writers** raise the minor version for additions an older reader can safely ignore. Anything else raises the major version: a field that changes meaning, moves or disappears, a new enumeration value a reader must understand, or a different data offset D.
@@ -51,7 +53,7 @@ Every Issue above is under `002-ENGINE/`. The readers are those of FORMAT's row 
 - `general.alignment` is 4096 in every ttiom GGUF file. It must be a u32 power of two (`gguf.cpp` L622-633).
 - The data section starts at the header end rounded up to the alignment (`gguf.cpp` L781). Tensor infos must be listed in data order, each offset being the sum of the earlier tensors' sizes padded to the alignment (`gguf.cpp` L795-797). So the tensor-info order is the file order, and every tensor starts on a 4 KiB boundary of the file.
 - A file ends with the padding of its last tensor: gguf.cpp sums padded sizes, and gguf-py writes that padding.
-- **Fixed data offset D.** Each ttiom GGUF has a filler key `<arch>.header_pad`: the last key-value pair, a STRING of spaces. Its length makes the header (magic, counts, key-value pairs and tensor infos) exactly D bytes, so the data section starts at D. D is 16 MiB (16,777,216) for the Pack and the Coded Pack, and 64 KiB (65,536) for the Engram File. A writer whose header does not fit stops; a different D is a major version.
+- **Fixed data offset D.** Each ttiom GGUF has a filler key `<arch>.header_pad`: the last key-value pair, a STRING of spaces. Its length makes the header (magic, counts, key-value pairs and tensor infos) exactly D bytes, so the data section starts at D. D is 16 MiB (16,777,216) for the Pack, the Coded Pack and the Host Pack, and 64 KiB (65,536) for the Engram File. A writer whose header does not fit stops; a different D is a major version.
 - **Patching in place.** Values known only after the payloads are written (the per-tensor checksums) are fixed-width arrays. The writer writes them as zeros with the rest of the header, then overwrites their bytes when the payloads are done. The header length never changes.
 
 **Decision:** fix D with a filler key. *Why:* payload offsets then follow from formulas alone (example 2), two builds whose string keys differ in length (converter version, configs) put every tensor at the same offset, and the header can be written before any payload. *Rejected:* D = header end rounded up, which moves every payload whenever a key or a name changes; and an `ARRAY[UINT8]` filler, which gguf-py's reader parses one element at a time.
@@ -88,27 +90,28 @@ One checksum serves every file, tensor and journal entry: **pieced XXH3-128**.
 
 ## Model Directory
 
-One flat directory per model, default `/v/data1/models/ds-41-flash-1017-pack2/` (`TTIOM_MODEL_DIR`). A complete one holds these files:
+One flat directory per model, default `/v/data1/models/ds-41-flash-1017-pack2/` (`TTIOM_MODEL_DIR`). A complete one holds these files; `host-pack.gguf` is optional, and the IQ2_XS Host Form requires it (§ Manifest):
 
 | File | Role | Written by | In the manifest |
 |---|---|---|---|
 | `manifest.json` | the manifest: file list, sizes, checksums, sources, versions | CONVERT, last | — |
 | `device-pack.gguf` | the Device Pack: every weight but the Routed Experts (the dense device weights and the CPU-side embedding), the hyperparameters | CONVERT | yes; the checksum covers the header |
 | `coded-pack.gguf` | the Coded Pack: the Routed Experts in Coded Form, which the engine runs | CONVERT | yes; the checksum covers the header |
+| `host-pack.gguf` | the Host Pack: the Routed Experts' IQ2_XS Host Variants, one record per expert | CONVERT (`host-pack`) | yes, when present; the checksum covers the header |
 | `engram.gguf` | the Engram File: Engram rows and hash tables | CONVERT | yes; the checksum covers the header |
-| `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf` | ISTA shard 1: Host Variants of layers 0–10, the tokenizer, the Engram hash tables | CONVERT (byte copy) | yes; whole file |
-| `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00002-of-00004.gguf` | ISTA shard 2: Host Variants of layers 11–20, layer 21's gate and down | CONVERT (byte copy) | yes; whole file |
-| `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00003-of-00004.gguf` | ISTA shard 3: layer 21's up, layers 22–30, layer 31's gate and down | CONVERT (byte copy) | yes; whole file |
-| `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00004-of-00004.gguf` | ISTA shard 4: layer 31's up, layers 32–39, ISTA's dense tensors | CONVERT (byte copy) | yes; whole file |
+| `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf` | ISTA shard 1: converter input (the IQ2_XS slices of layers 0–10, the Engram hash tables) and the tokenizer | CONVERT (byte copy) | yes; whole file |
+| `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00002-of-00004.gguf` | ISTA shard 2: converter input (the IQ2_XS slices of layers 11–20, layer 21's gate and down) | CONVERT (byte copy) | yes; whole file |
+| `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00003-of-00004.gguf` | ISTA shard 3: converter input (layer 21's up, layers 22–30, layer 31's gate and down) | CONVERT (byte copy) | yes; whole file |
+| `DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00004-of-00004.gguf` | ISTA shard 4: converter input (layer 31's up, layers 32–39); ISTA's dense tensors, which nothing reads | CONVERT (byte copy) | yes; whole file |
 | `usage-profile.shipped` | the shipped Usage Profile | CONVERT (copy of PROFILE's committed file) | yes; whole file |
 | `usage-profile.learned` | the engine's learned counts (`plan.md` decision 6) | the engine (POLICY) | no |
 | `usage-profile.learned.tmp` | the temporary of an atomic save | the engine (POLICY) | no |
-| `.ttiom-*` | tool state, e.g. `.ttiom-convert.journal` | tools | no |
+| `.ttiom-*` | tool state, e.g. `.ttiom-convert.journal`, `.ttiom-host-pack.journal`; `.ttiom-reader-calibration.json`, the reader's calibration (`docs/architecture.md` § 10.4) | tools; the calibration: `ttiom --calibrate-reader` | no |
 
 - The names are fixed; readers open files by these names.
 - The ISTA shards keep their original names and bytes.
 - A directory without `manifest.json` is incomplete. CONVERT writes it last, atomically (written to `.ttiom-manifest.json.tmp`, full-checked as § Full check says, synced, renamed), so a crashed or failed build is never mistaken for a finished one.
-- **Reserved prefix `.ttiom-`.** Files whose names start with `.ttiom-` belong to tools: CONVERT's journal and temporaries, or a future tool's state. No format file will ever use the prefix. The engine, both checks and the manifest ignore these files. They are hidden from `ls`.
+- **Reserved prefix `.ttiom-`.** Files whose names start with `.ttiom-` belong to tools: CONVERT's journal and temporaries, or a future tool's state. No format file will ever use the prefix. Both checks and the manifest ignore these files; the engine reads only `.ttiom-reader-calibration.json` (`docs/architecture.md` § 10.4) and ignores the rest. They are hidden from `ls`.
 - Any other file the manifest does not list is ignored too.
 - **Hyperparameters** come from the Device Pack: the checkpoint's `config.json` and `inference/config.json`, stored verbatim as the string keys `ttiom-pack.config.hf` and `ttiom-pack.config.inference`. The engine parses the second with nlohmann json; its field names are those of `inference/model.py`'s `ModelArgs`.
 - **Tokenizer:** the metadata of ISTA shard 1 (`tokenizer.ggml.*`, pre-tokenizer `joyai-llm`; `plan.md` decision 9).
@@ -124,13 +127,14 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017-pack2/` 
 |---|---|
 | `device-pack.gguf` | 16,780,263,424 |
 | `coded-pack.gguf` | 288,794,607,616 |
+| `host-pack.gguf` | 149,108,555,776 |
 | `engram.gguf` | 209,722,044,416 |
 | the 4 ISTA shards | 155,225,835,328 (39,535,788,064 + 39,494,617,536 + 39,423,838,496 + 36,771,591,232) |
 | `usage-profile.shipped` | 123,008 |
-| `manifest.json` | about 10 KB |
-| **Model Directory** | **670,522,873,792 + the manifest ≈ 670.52 GB (624.5 GiB)** |
+| `manifest.json` | about 16 KB |
+| **Model Directory** | **819,631,429,568 + the manifest ≈ 819.63 GB (763.3 GiB)**; without the Host Pack 670,522,873,792 + the manifest ≈ 670.52 GB (624.5 GiB) |
 
-The engine adds `usage-profile.learned` (123,008 B). The Device Pack, Coded Pack and Engram File sizes are derived in their sections; the Pack's dense part uses the Epic's starting format table, which stands after PRECISION.
+The engine adds `usage-profile.learned` (123,008 B). The Device Pack, Coded Pack, Host Pack and Engram File sizes are derived in their sections; the Pack's dense part uses the Epic's starting format table, which stands after PRECISION.
 
 ## Device Pack
 
@@ -525,9 +529,140 @@ It is the last region, and the file ends at its end.
 
 The regions are exactly the checkpoint's bytes of the experts' `.weight` (5,898,240 B per matrix) and `.scale` (368,640 B per matrix).
 
+## Host Pack
+
+`host-pack.gguf` is one GGUF v3 file holding the 15,360 Routed Experts' IQ2_XS Host Variants, one record per expert, and nothing else. A record is the expert's gate, up and down slices of the ISTA shards (§ Host Variants), byte for byte and back to back, so one O_DIRECT read of the record fills one Host Cache slot (`docs/architecture.md` § 10.3).
+
+- The IQ2_XS Host Form requires it; the MXFP4 Host Form reads the Coded Pack instead (`docs/architecture.md` § 10.5). It is optional in a Model Directory: `ttiom-convert host-pack` adds it to an existing one (§ Manifest, Adding the Host Pack).
+- It follows the Coded Pack's conventions: § Common rules, the fixed data offset D, per-tensor key arrays and the manifest's header checksum.
+- The Epic fixed its content: one 4 KiB-aligned IQ2_XS record (gate + up + down) per expert, with the checkpoint fingerprint, read in one O_DIRECT read; a changed format bumps its version (`.cswd/issues/005-SSD-STREAMING/spec.md` § Host Forms and CPU kernels).
+
+### File layout
+
+| Bytes | Contents |
+|---|---|
+| [0, 16,777,216) | header: 18 key-value pairs and 15,360 tensor infos, filled to D |
+| [16,777,216, 149,108,555,776) | 15,360 records, each padded to 4 KiB, in (layer, expert) order |
+
+The header without the filler is an estimate of ≈ 1.15 MB, from the key and name lengths, made without writing one:
+- the tensor infos take ≈ 0.90 MB, 40 B plus the name each (names of at most 19 B);
+- `tensor.checksum` takes 245,760 B;
+- the config strings and the other keys take ≈ 7 KB.
+
+The filler takes the other ≈ 15.6 MB.
+
+**Decision:** D = 16 MiB, the Device Pack's and the Coded Pack's. *Why:* payload offsets follow from the formula alone, and LOADER's and CONVERT's readers keep one constant for the three packs. *Rejected:* a smaller D, which saves at most 15 MiB of 149 GB.
+
+### Keys
+
+| Key | Type | Value |
+|---|---|---|
+| `general.architecture` | STRING | `ttiom-host` |
+| `general.alignment` | UINT32 | 4096 |
+| `general.name` | STRING | `DeepSeek-V4.1-Flash-1017`, as the Device Pack's |
+| `ttiom-host.version_major` | UINT32 | 1 |
+| `ttiom-host.version_minor` | UINT32 | 0 |
+| `ttiom-host.converter` | STRING | the converter's version, `ttiom-convert <version>+g<commit>` |
+| `ttiom-host.config.hf` | STRING | the Device Pack's `ttiom-pack.config.hf`, byte for byte |
+| `ttiom-host.config.inference` | STRING | the Device Pack's `ttiom-pack.config.inference`, byte for byte |
+| `ttiom-host.expert.layers` | UINT32 | 40 |
+| `ttiom-host.expert.count` | UINT32 | 384 |
+| `ttiom-host.block_count` | UINT32 | ISTA shard 1's `deepseek41.block_count`: 40 |
+| `ttiom-host.expert_used_count` | UINT32 | ISTA shard 1's `deepseek41.expert_used_count`: 6 |
+| `ttiom-host.swiglu_clamp_exp` | ARRAY[FLOAT32], 40 | ISTA shard 1's `deepseek41.swiglu_clamp_exp`, unchanged: the clamp of each layer's SwiGLU |
+| `ttiom-host.layer.types` | ARRAY[UINT32], 3 · layers | the ggml types of layer L's gate, up and down at 3L, 3L + 1 and 3L + 2: 16 IQ2_XXS, 17 IQ2_XS, 18 IQ3_XXS, 22 IQ2_S |
+| `ttiom-host.source.files` | ARRAY[STRING], 4 | the 4 ISTA shard names, in shard order |
+| `ttiom-host.source.checksum` | ARRAY[UINT64], 8 | pieced XXH3-128 of each whole shard, `lo, hi`, in `source.files` order: the fingerprint |
+| `ttiom-host.tensor.checksum` | ARRAY[UINT64], 2n | pieced XXH3-128 of each record's rec(L) bytes, `lo, hi`; zeros until the build finishes, then patched in place (§ Checksum, § Byte order and GGUF rules) |
+| `ttiom-host.header_pad` | STRING | spaces; the last key |
+
+- n = 15,360. Element i of every per-tensor array describes tensor info i. A reader checks each array's length, and that `block_count` equals `expert.layers` and `swiglu_clamp_exp` has `expert.layers` entries.
+- The IQ2_XS kernel reads its metadata here (`block_count`, `expert_used_count`, `swiglu_clamp_exp`, the types), so the engine opens no ISTA header for the experts.
+- A record's checksum covers exactly its rec(L) bytes, not its padding. The manifest's checksum covers the header, bytes [0, D), and so every record through the checksum array (§ Manifest).
+
+**Decision:** a reader checks that the Host Pack belongs to the Device Pack's model and to the Model Directory's ISTA shards (quick check step 3). The **same-model check**:
+- `general.name` is equal to the Device Pack's;
+- `config.hf` and `config.inference` are byte-equal to the Device Pack's;
+- `expert.layers` and `expert.count` are equal to the Device Pack's;
+- each (`source.files[i]`, `source.checksum[i]`) equals the name and checksum of that ISTA shard's manifest entry, whose checksum covers the whole file.
+
+*Why:* the config strings tie it to the Device Pack's model, as § Coded Pack's check does, and the shard checksums tie it to the very ISTA bytes its records were cut from, for the cost of headers the quick check reads anyway: the shards' checksums are in the manifest, so no shard is read. *Rejected:* the Device Pack's header checksum stored in the Host Pack (a Device Pack rebuild would orphan a valid Host Pack, as for the Coded Pack); the shards' sizes alone, as the Coded Pack compares, which a re-quantization with the same types and shard split would match.
+
+### Tensor order and names
+
+The tensor-info order is the file order. Tensor i = 384 · L + E, for L = 0…39 and E = 0…383, is the record of expert E of layer L, named `blk.L.ffn_exps.E` (ISTA's `blk.L.ffn_` prefix; at most 19 bytes).
+
+Each tensor is GGUF type `I8` of shape `[1, rec(L)]` in gguf-py's order (GGUF `ne` = `[rec(L), 1]`): one record of rec(L) bytes.
+
+A matrix of ggml type T takes bytes(T) = N · K / 256 · s(T) = 2,304 · 5,120 / 256 · s(T) = 46,080 · s(T) (s of § Host Variants' table): 3,041,280 B for IQ2_XXS, 3,409,920 for IQ2_XS, 3,778,560 for IQ2_S and 4,515,840 for IQ3_XXS. The record of expert E of layer L, with types (g, u, d) from `layer.types`:
+
+| Record bytes | Content |
+|---|---|
+| [0, bytes(g)) | gate: ISTA's slice E of `blk.L.ffn_gate_exps.weight`, `[N, K]` = `[2304, 5120]`, rows of K / 256 blocks |
+| [bytes(g), bytes(g) + bytes(u)) | up: slice E of `blk.L.ffn_up_exps.weight`, the same shape |
+| [bytes(g) + bytes(u), rec(L)) | down: slice E of `blk.L.ffn_down_exps.weight`, `[5120, 2304]` |
+
+rec(L) = bytes(g) + bytes(u) + bytes(d). The slices are ISTA's bytes unchanged, so the IQ2_XS kernel reads them as it reads the shards today.
+
+**Decision:** one tensor per expert holding its three slices back to back, in (layer, expert) order. *Why:*
+- A record is one contiguous range, so a Host Cache fill or demand read is one read, and the slot holds exactly the record (`docs/architecture.md` § 10.3).
+- Each record keeps one checksum, and one formula finds it.
+
+*Rejected:*
+- three tensors per expert. GGUF pads each tensor to 4 KiB, and every matrix size is an odd multiple of 2,048, so 4,096 B more per expert would sit between the slices: 63 MB over the file and in the slots.
+- ISTA's stacked per-layer tensors, where an expert's three slices sit gigabytes apart and unaligned: three reads per expert, each widened to 4 KiB boundaries.
+
+### Records, offsets and example 2
+
+pad(x) = ⌈x / 4096⌉ · 4096. Every matrix size is an odd multiple of 2,048, so every rec(L) is too, and pad(rec(L)) = rec(L) + 2,048.
+
+| Layers | gate = up / down | rec(L) | pad(rec(L)) |
+|---|---|---|---|
+| 0–7, 13, 15, 19, 20, 33, 35, 36, 37 (16) | IQ2_XXS / IQ2_XXS | 9,123,840 | 9,125,888 |
+| 11, 14, 18, 28, 29, 34 (6) | IQ2_XXS / IQ2_XS | 9,492,480 | 9,494,528 |
+| 8, 10, 16, 21, 22, 32, 39 (7) | IQ2_XXS / IQ2_S | 9,861,120 | 9,863,168 |
+| 31 (1) | IQ2_XS / IQ2_XXS | 9,861,120 | 9,863,168 |
+| 9, 12, 26, 27 (4) | IQ2_XS / IQ2_XS | 10,229,760 | 10,231,808 |
+| 24, 38 (2) | IQ2_XS / IQ2_S | 10,598,400 | 10,600,448 |
+| 30 (1) | IQ2_S / IQ2_XXS | 10,598,400 | 10,600,448 |
+| 17 (1) | IQ2_S / IQ2_XS | 10,967,040 | 10,969,088 |
+| 23 (1) | IQ2_XS / IQ3_XXS | 11,335,680 | 11,337,728 |
+| 25 (1) | IQ2_S / IQ2_S | 11,335,680 | 11,337,728 |
+
+The types are those of the shard headers; the converter reads them there and writes them to `layer.types`, and a reader takes them from `layer.types`, never from this table. Ten type combinations give seven record sizes, the Host Cache's seven IQ2_XS size classes (`docs/architecture.md` § 10.3).
+
+- Expert E of layer L starts at off(L, E) = D + 384 · Σ_{l<L} pad(rec(l)) + E · pad(rec(L)).
+- Its gate is at off(L, E), its up at off + bytes(g) and its down at off + bytes(g) + bytes(u).
+- The GGUF tensor-info offsets are these minus D.
+
+**Example 2:** expert 383 of layer 39, tensor 15,359. Layer 39 is IQ2_XXS / IQ2_S: rec = 3,041,280 + 3,041,280 + 3,778,560 = 9,861,120, pad 9,863,168.
+- Σ_{l<39} pad(rec(l)) = 378,396,672, so off(39, 383) = 16,777,216 + 384 · 378,396,672 + 383 · 9,863,168 = 16,777,216 + 145,304,322,048 + 3,777,593,344 = 149,098,692,608.
+
+| Part | Bytes of the file | From shard 4 (§ Host Variants, example 2) |
+|---|---|---|
+| gate | [149,098,692,608, 149,101,733,888) | [27,990,062,144, 27,993,103,424) |
+| up | [149,101,733,888, 149,104,775,168) | [30,608,880,704, 30,611,921,984) |
+| down | [149,104,775,168, 149,108,553,728) | [29,440,291,904, 29,444,070,464) |
+| padding | [149,108,553,728, 149,108,555,776), zeros | — |
+
+Its tensor-info offset is 149,081,915,392. It is the last record, and the file ends at its padding's end.
+
+### Sizes
+
+| Part | Bytes |
+|---|---|
+| header, D | 16,777,216 |
+| records, 15,360 padded | 149,091,778,560 = 384 · (16 · 9,125,888 + 6 · 9,494,528 + 8 · 9,863,168 + 4 · 10,231,808 + 3 · 10,600,448 + 1 · 10,969,088 + 2 · 11,337,728) |
+| **Host Pack** | **149,108,555,776** |
+
+The records hold exactly ISTA's expert bytes, 149,060,321,280 B (`research/consult-facts.md` § 4 under `.cswd/issues/005-SSD-STREAMING/`), plus 31,457,280 B of padding (2,048 per record).
+
 ## Host Variants: the ISTA shards
 
 - The 4 IQ2_XS shards are copied byte for byte under their original names. ttiom never rewrites them.
+- **They are converter input and the tokenizer's source.** `ttiom-convert host-pack` cuts the Host Pack's records from their expert slices (§ Host Pack), `build` checks the Engram File's hash tables against shard 1's (§ Engram File), and the engine reads shard 1's metadata for the tokenizer (§ Model Directory). The engine maps none of them and reads none of their expert tensors: its IQ2_XS Host Variants come from the Host Pack (`docs/architecture.md` § 10.5). Replicas never hold them (`docs/architecture.md` § 10.4).
+- **Decision:** the shards stay in the Model Directory and its manifest (`.cswd/issues/005-SSD-STREAMING/plan.md` decision 16). *Why:* removing them would mean converting shard 1's tokenizer and hash tables into a ttiom file, ISTA content beyond the Host Pack that the Epic excludes (`.cswd/issues/005-SSD-STREAMING/exclusions.md`). *Rejected:* deleting them once the Host Pack exists, which saves 155 GB but loses the tokenizer and the converter's input.
+- The slice formula below stays: the converter uses it to cut the records.
 - They have no `general.alignment` key, so their alignment is GGUF's default of 32. Expert slices are therefore not 4 KiB-aligned; a direct read covers the enclosing aligned range (LOADER's `read_into`).
 - Each layer has three stacked tensors, `blk.L.ffn_gate_exps.weight`, `blk.L.ffn_up_exps.weight` and `blk.L.ffn_down_exps.weight`. Their GGUF `ne` is `[K, N, 384]`: [5120, 2304, 384] for gate and up, [2304, 5120, 384] for down. Expert E is the E-th `[N, K]` slab.
 - A layer's three tensors may sit in different shards (layers 21 and 31 do). LOADER finds each by name in the 4 headers.
@@ -726,7 +861,7 @@ The result is 123,008 B. Layer 0 starts with the counts 44,694, 21,957, 108,759 
 ```json
 {
   "format": "ttiom-manifest",
-  "version": [1, 1],
+  "version": [1, 2],
   "model": "DeepSeek-V4.1-Flash-1017",
   "created": "2026-11-20T14:03:07Z",
   "converter": "ttiom-convert 0.1.0+g2d49321",
@@ -773,12 +908,21 @@ The result is 123,008 B. Layer 0 starts with the counts 44,694, 21,957, 108,759 
       "sources": [
         {"name": "model-00002-of-00048.safetensors", "size": 1323858272, "checksum": null}
       ]
+    },
+    {
+      "name": "host-pack.gguf", "role": "host-pack", "format": "ttiom-host", "version": [1, 0],
+      "size": 149108555776, "checksum": "0c9d8e7f6a5b4c3d2e1f0a9b8c7d6e5f",
+      "covers": "header", "header_bytes": 16777216,
+      "sources": [
+        {"name": "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-00001-of-00004.gguf", "size": 39535788064,
+         "checksum": "db5b5fab8f4d3e27dda1494c73cf256d"}
+      ]
     }
   ]
 }
 ```
 
-The real manifest has 8 entries in `files` (the other three ISTA shards look like the first). The Pack's `sources` lists the 44 checkpoint shards it reads: 2–43, 47 and 48. The Coded Pack's entry, the last, is shaped like the Pack's; its `sources` lists the checkpoint shards that hold the expert matrices. Written with an indent of 2, it is about 10 KB.
+The real manifest has 9 entries in `files` (the other three ISTA shards look like the first), 8 before the Host Pack is added. The Pack's `sources` lists the 44 checkpoint shards it reads: 2–43, 47 and 48. The Coded Pack's entry is shaped like the Pack's; its `sources` lists the checkpoint shards that hold the expert matrices. The Host Pack's entry, added last, lists the 4 ISTA shards with their checksums, the same values as its `source.files` and `source.checksum` keys. Written with an indent of 2, it is about 16 KB (the real 8-entry manifest is 15,277 B; the Host Pack entry adds about 1.1 KB).
 
 | Field | Meaning |
 |---|---|
@@ -787,16 +931,16 @@ The real manifest has 8 entries in `files` (the other three ISTA shards look lik
 | `created` | UTC creation time, RFC 3339 |
 | `converter` | the converter version, as in the GGUF files' `<arch>.converter` |
 | `checksum.algorithm`, `checksum.piece_bytes` | `xxh3-128` pieced in 268,435,456-byte pieces (§ Checksum) |
-| `files[].name`, `files[].role` | the file name (§ Model Directory) and its role: `device-pack`, `coded-pack`, `engram`, `ista-shard` or `usage-profile` |
-| `files[].format`, `files[].version` | the file's format and its version: `ttiom-pack`, `ttiom-coded`, `ttiom-engram` and `ttiom-usage-profile` with their [major, minor], or `gguf` with [3, 0] for the ISTA shards |
+| `files[].name`, `files[].role` | the file name (§ Model Directory) and its role: `device-pack`, `coded-pack`, `host-pack`, `engram`, `ista-shard` or `usage-profile` |
+| `files[].format`, `files[].version` | the file's format and its version: `ttiom-pack`, `ttiom-coded`, `ttiom-host`, `ttiom-engram` and `ttiom-usage-profile` with their [major, minor], or `gguf` with [3, 0] for the ISTA shards |
 | `files[].size` | the size in bytes |
 | `files[].checksum`, `files[].covers` | the checksum's hex form, over the whole file (`file`) or over bytes [0, `header_bytes`) (`header`) |
 | `files[].header_bytes` | for `covers: header`: the data offset D |
 | `files[].sources[]` | the inputs the file was made from: file name, size, and checksum, or `null` where CONVERT did not compute it |
 
 **What each checksum covers:**
-- **The Device Pack, the Coded Pack and the Engram File:** the manifest's checksum covers the header, bytes [0, D). The header holds every tensor's payload checksum, so the manifest pins every payload through it.
-  - Nothing covers the zero padding between tensors. In the current majors every Pack and Coded Pack tensor is a multiple of 4096 B and has none; the Engram File's four hash tables leave 14,528 B of padding.
+- **The Device Pack, the Coded Pack, the Host Pack and the Engram File:** the manifest's checksum covers the header, bytes [0, D). The header holds every tensor's payload checksum, so the manifest pins every payload through it.
+  - Nothing covers the zero padding between tensors. In the current majors every Pack and Coded Pack tensor is a multiple of 4096 B and has none; the Engram File's four hash tables leave 14,528 B of padding, and every Host Pack record 2,048 B.
 - **The ISTA shards and the shipped Usage Profile:** the whole file.
 - **Sources:** CONVERT computes the checksum of each ISTA shard it copies, and the copy must match it. It also hashes the committed profile it copies. It does not hash the checkpoint shards: they are read by tensor ranges, never whole, and hashing the 44 it reads would add a 501 GB read.
 
@@ -807,15 +951,33 @@ The real manifest has 8 entries in `files` (the other three ISTA shards look lik
 
 *Rejected:* whole-file checksums for these files, which need that second read. A full check would then either read the Pack twice or hash ranges that do not line up with tensors and so cannot name the bad one.
 
-**Decision:** the manifest is version [1, 1], and every reader requires the Coded Pack's entry, as for every other file of § Model Directory. *Why:* [1, 1] is the version of the real manifests already written with the Coded Pack's entry, so they keep opening; a [1, 0] manifest fails only because the entry is missing, never by its minor. *Rejected:* [2, 0], which would refuse that manifest for nothing gained.
+**Decision:** the Coded Pack's entry made the manifest [1, 1], and every reader requires that entry, as for every other file of § Model Directory but the Host Pack. *Why:* [1, 1] is the version of the real manifests already written with the Coded Pack's entry, so they keep opening; a [1, 0] manifest fails only because the entry is missing, never by its minor. *Rejected:* [2, 0], which would refuse that manifest for nothing gained.
+
+**Decision:** the Host Pack's entry makes the manifest [1, 2], a minor version, and the entry is optional. *Why:*
+- Today's readers check an entry whose name they do not know only generically (LOADER's `read_entries` in `src/loader/model_dir.cpp`, CONVERT's `_read_entry` in `verify.py`): the quick check its fields, its existence and its size, the full check its checksum over what `covers` names. So a [1, 1] reader opens a [1, 2] manifest, and § Common rules' minor-version rule holds.
+- The entry is optional because the MXFP4 Host Form needs no Host Pack, and every Model Directory written before it keeps opening.
+- The IQ2_XS Host Form requires it: without the entry, startup fails at step `model_dir`, before the device opens, with `<dir>/host-pack.gguf: not in manifest.json; run ttiom-convert host-pack`. `ModelDir::open` checks the Host Pack whenever the manifest lists it, whatever the Host Form, so LOADER needs no Host Form.
+
+*Rejected:* [2, 0], which would refuse every existing manifest; requiring the entry in every manifest, which would refuse every existing directory until a 149 GB write.
+
+**Adding the Host Pack.** `ttiom-convert host-pack [<dir>]` adds it to an existing Model Directory without rewriting another file, as the Coded Pack was added:
+1. It reads `manifest.json` and checks the 4 ISTA entries and the Device Pack's header (its config strings go into the Host Pack's keys).
+2. It writes `host-pack.gguf`: the header first, with zero checksums, then each record at its planned offset, with its own journal `.ttiom-host-pack.journal`, so an interrupted run resumes; the checksums are patched in last.
+3. It reads the manifest again, adds the Host Pack's entry (header checksum, `sources`), sets `version` to [1, 2] and writes `.ttiom-manifest.json.tmp`.
+4. It runs the full check of the Host Pack (its header and every record) and the quick check of the whole directory with that file in place of `manifest.json`.
+5. It syncs the file, renames it to `manifest.json` and syncs the directory.
+
+`build` runs the same step last, after its own manifest is in place. A failure at any step leaves the old `manifest.json` in place.
+
+**Decision:** a step of its own, outside `build`'s plan. *Why:* the existing directories keep their files and their plan; the step reads only the 4 shards and writes 149 GB. *Rejected:* the Host Pack in `build`'s plan, whose new plan hash would refuse every existing Model Directory until a 670 GB `--restart`; a full check of the whole directory when the Host Pack is added (a 670 GB read for files the step does not touch).
 
 ### Quick check
 
-At engine startup (`ModelDir::open`). It reads about 39 MB of headers (16 MiB each of them the Pack's and the Coded Pack's, 5.3 MB ISTA shard 1's), and no payload:
+At engine startup (`ModelDir::open`). It reads about 56 MB of headers (16 MiB each of them the Pack's, the Coded Pack's and the Host Pack's, 5.3 MB ISTA shard 1's), and no payload:
 
 1. `manifest.json` parses, `format` is `ttiom-manifest`, and its major version is 1.
 2. Every listed file exists as a regular file of the listed `size`.
-3. The Device Pack, the Engram File and the Coded Pack:
+3. The Device Pack, the Engram File, the Coded Pack and, when the manifest lists it, the Host Pack:
    - hash bytes [0, D) and compare with the manifest;
    - parse the header: GGUF v3, the right `general.architecture` and a known major version (equal to the manifest's), `general.alignment` 4096, the data section at D, every tensor inside the file, every per-tensor array of the right length.
    - Pack: every `tensor.format` is 0 or 1; `ttiom-pack.expert.layers` and `.count` are 40 and 384; `embed.weight` is bf16 row-major with C = 5120.
@@ -825,6 +987,12 @@ At engine startup (`ModelDir::open`). It reads about 39 MB of headers (16 MiB ea
      - each (layer, matrix) has one shape over its 384 experts, and each matrix's `[N, K]` is `[2304, 5120]` (`[intermediate, hidden]`) for gate and up and `[5120, 2304]` (`[hidden, intermediate]`) for down;
      - `ttiom-coded.expert.layers` and `.count` equal the Pack's;
      - the same-model check of § Coded Pack, Keys passes.
+   - Host Pack:
+     - tensors 0–15,359 are the records in the order and with the names of § Host Pack, Tensor order and names;
+     - `layer.types` has 3 · `expert.layers` entries, each IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS, gate and up of one type per layer;
+     - each tensor's I8 shape is `[1, rec(L)]` with rec(L) from `layer.types`, and its offset is off(L, E) − D;
+     - `block_count` equals `expert.layers`, `swiglu_clamp_exp` has `expert.layers` entries, `expert.layers` and `.count` equal the Pack's;
+     - the same-model check of § Host Pack, Keys passes.
    - Engram File: the 6 tensors of § Tensors with their names, types and shapes; `row_bytes`, `rows_per_block` and `block_bytes` are 264, 15 and 4096; each table has ⌈rows / 15⌉ · 4096 bytes.
 4. Each ISTA shard's GGUF header parses as GGUF v3.
    - Every shard: `split.count` (UINT16) = 4, `split.no` (UINT16) matching its name (0 for `-00001-of-00004` … 3 for `-00004-of-00004`), `split.tensors.count` (INT32) = 1,008.
@@ -837,24 +1005,24 @@ At engine startup (`ModelDir::open`). It reads about 39 MB of headers (16 MiB ea
 `ttiom-convert verify` and LOADER's `ModelDir::verify_full` run it against `manifest.json`. CONVERT also runs it at the end of every build, against the manifest it is about to write: it writes `.ttiom-manifest.json.tmp`, runs the full check with that file in place of `manifest.json`, and renames it to `manifest.json` only if the check passes.
 
 1. The quick check.
-2. Every tensor of the Device Pack, the Engram File and the Coded Pack: its pieced XXH3-128 equals its entry in the header's checksum array.
+2. Every tensor of the Device Pack, the Engram File, the Coded Pack and the Host Pack: its pieced XXH3-128 equals its entry in the header's checksum array (for the Host Pack, each record's rec(L) bytes).
 3. Every `covers: file` entry (the ISTA shards and the shipped profile): the file's pieced XXH3-128 equals the manifest's checksum.
 
 - The work is split into tasks of one tensor, or one 256 MiB piece of a larger tensor or file, run by `threads` workers with direct reads. Piece digests are combined by the pieced definition.
-- It reads 670.5 GB once, so its time is the SSD's read time.
+- It reads 819.6 GB once (670.5 GB without the Host Pack), so its time is the SSD's read time.
 - It stops at the first mismatch and names the file, and for the ttiom GGUF files the tensor.
 - It never looks at `usage-profile.learned` or the `.ttiom-` files.
 
 ## Routing trace
 
-A routing trace records, per step and layer, what the Placement Policy observed, and every Placement Policy tick with its decisions and the Promotions that finished. POLICY's `TraceRecorder` writes it from the engine (`placement.trace`), PROFILE writes REF traces from the Calibration Set, and POLICY's `TraceReader`, PROFILE's `ttiom.ref.traces` and PLACEMENT read it.
+A routing trace records, per step and layer, what the Placement Policy observed, and every Placement Policy tick with its decisions for both caches and the Promotions and Host Cache loads that finished. POLICY's `TraceRecorder` writes it from the engine (`placement.trace`), PROFILE writes REF traces from the Calibration Set, and POLICY's `TraceReader`, PROFILE's `ttiom.ref.traces` and PLACEMENT read it.
 
 - **Binary and append-only.** A writer creates the file (replacing any old one), writes the header, then appends one record per call in call order and never seeks back.
 - **Records** start with `u32 size` (the whole record in bytes, a multiple of 8) and `u16 type`. Readers skip unknown types by their size. With the 128-byte header, every record starts 8-byte aligned.
 - **Valid records.** A reader stops (or rejects the file) at the first record whose `size`:
   - is below 8 or not a multiple of 8;
   - runs past the end of the file;
-  - or, for a known type, is smaller than the type's fixed part plus the arrays its counts give (40 + 6n, plus n with `on_device`, for a step record, and with flag bit 2 that rounded up to 8 plus 13T; 40 + 32 · n_results + 24 · n_hints + 12 · n_promote + 4 · (n_evict + n_prefetch + n_cancel) for a tick).
+  - or, for a known type, is smaller than the type's fixed part plus the arrays its counts give (40 + 6n, plus n with `on_device`, for a step record, with flag bit 2 that rounded up to 8 plus 13T, and with flag bit 3 that rounded up to 8 plus n; 40 + 32 · n_results + 24 · n_hints + 12 · n_promote + 4 · (n_evict + n_prefetch + n_cancel) for a tick; 48 + 8 · n_drives + 4 · (n_prefetch + n_transients + n_admit + n_host_evict + n_release + n_tail_set + n_tail_clear) for a Host tick).
 - **Crash-safe.** A crash leaves a valid prefix. A truncated last record, a zero-filled tail (`size` 0) and a corrupt `size` all end the trace there. A reader never loops on `size` 0 and never reads past a record.
 - Readable with numpy (`np.frombuffer`, below) and from C++ by copying each fixed part into a packed struct.
 
@@ -864,7 +1032,7 @@ A routing trace records, per step and layer, what the Placement Policy observed,
 |---|---|---|---|
 | 0 | u8[8] | magic | ASCII `TTIOM-RT` |
 | 8 | u16 | version major | engine: 2; REF: 1 |
-| 10 | u16 | version minor | 0 |
+| 10 | u16 | version minor | engine: 1; REF: 0 |
 | 12 | u32 | header_bytes: where the records start | 128 |
 | 16 | u64 | start_unix_ns: wall-clock time at open, nanoseconds since the Unix epoch, UTC; 0 = not recorded | engine: the time; REF: 0 |
 | 24 | u16 | layers | 40 |
@@ -881,10 +1049,10 @@ One per `TraceRecorder::step(LayerStep, LayerTiming)`, that is one per step and 
 
 | Offset | Type | Field |
 |---|---|---|
-| 0 | u32 | size = 40 + 6n, plus n if `on_device` is present, rounded up to 8; with flag bit 2, plus 13T, rounded up to 8 |
+| 0 | u32 | size = 40 + 6n, plus n if `on_device` is present, rounded up to 8; with flag bit 2, plus 13T, rounded up to 8; with flag bit 3, plus n, rounded up to 8 |
 | 4 | u16 | type = 1 |
 | 6 | u8 | phase: 0 prefill, 1 decode, 2 score (POLICY's `Phase`; `plan.md` decision 5) |
-| 7 | u8 | flags: bit 0 = `on_device` present, bit 1 = timings present, bit 2 = per-row arrays present (2.0) |
+| 7 | u8 | flags: bit 0 = `on_device` present, bit 1 = timings present, bit 2 = per-row arrays present (2.0), bit 3 = tiers present (2.1) |
 | 8 | u64 | pos: position of the step's first token |
 | 16 | u32 | session: the engine's request sequence number; REF traces: the document index |
 | 20 | u32 | tokens T: 1 per decode step, ≤ 16 per score window, the chunk length in prefill; up to 32 in a step of several Sessions |
@@ -901,6 +1069,8 @@ One per `TraceRecorder::step(LayerStep, LayerTiming)`, that is one per step and 
 | A + 8T | u32[T] | session: each row's request sequence number; only if flag bit 2 |
 | A + 12T | u8[T] | phase: each row's phase; only if flag bit 2 |
 | … | | zero padding to a multiple of 8 |
+| B = that offset | u8[T][k] | tier: each pick's tier, 0 device, 1 host, 2 offline, 3 skipped (POLICY's `Tier`, `docs/architecture.md` § 10.2); only if flag bit 3 |
+| … | | zero padding to a multiple of 8 |
 
 Without flag bit 2, every row has the scalar session and phase and sits at pos + i (every 1.x record, every REF record, and every one-session engine record).
 
@@ -910,7 +1080,9 @@ Together these are the fields of `spec.md` § Memory and placement: session, pha
 - with bit 0 clear, the `on_device` array is absent and the record is n bytes shorter;
 - with bit 1 clear, the three timing fields hold a quiet NaN (`0x7FC00000`), and readers ignore them.
 
-Flag bits 3–7 are 0. A minor version may use them for data appended after the arrays, which older readers skip through `size`.
+Flag bits 4–7 are 0. A minor version may use them for data appended after the arrays, which older readers skip through `size`.
+
+- **Tiers (2.1).** The engine sets flag bit 3 whenever its `LayerStep` carries tiers, and keeps flag bit 0 with it: `on_device` is 1 exactly where the tier is device, so a 2.0 reader still sees the residency. Without flag bit 3 a reader takes the tier from `on_device`: device where it is 1, host where it is 0, as POLICY does for an empty `LayerStep::tiers`.
 
 **Decision:** the per-row arrays raise the major version to 2. *Why:* a 1.x reader would read every row of a mixed record as row 0's session and phase, so the scalars would change meaning for it (§ Magic and version), and a replay needs the per-row phases (StrataPolicy treats a prefill run apart from decode rows). Readers of 2.0 read 1.x files as 2.0 without flag bit 2. REF's `TraceWriter` keeps writing 1.0, so REF reruns stay byte-identical to the Calibration Set's files. *Rejected:* a minor version with bit 2 data appended, which a 1.x reader would misread silently.
 
@@ -923,7 +1095,7 @@ Flag bits 3–7 are 0. A minor version may use them for data appended after the 
 
 ### Tick record (type 2)
 
-One per `TraceRecorder::tick(Tick, Decisions, session)`. It mirrors POLICY's `Tick` (phase, tokens, results, hints) and `Decisions` (promote, evict, prefetch, cancel), and adds the tick's time and session.
+One per `TraceRecorder::tick(Tick, Decisions, session)`. It mirrors POLICY's `Tick` (phase, tokens, results, hints) and `Decisions` (promote, evict, prefetch, cancel), and adds the tick's time and session. The rest of `Tick` and `Decisions` is in the Host tick record that follows it (2.1).
 
 | Offset | Type | Field |
 |---|---|---|
@@ -946,21 +1118,56 @@ One per `TraceRecorder::tick(Tick, Decisions, session)`. It mirrors POLICY's `Ti
 | | Promotion[n_promote] | 12 B each |
 | | Eviction[n_evict] | 4 B each |
 | | Prefetch[n_prefetch] | 4 B each |
-| | u32[n_cancel] | the withdrawn Promotion ids |
+| | u32[n_cancel] | the withdrawn Promotion and prefetch ids |
 | … | | zero padding to a multiple of 8 |
 
 | Element | Layout (offset: type field) |
 |---|---|
 | Result | 0: u64 bytes, 8: u32 id, 12: f32 queue_ms, 16: f32 read_ms, 20: f32 upload_ms, 24: u8 status (0 done, 1 failed, 2 cancelled), 25–31: zero |
 | Hint | 0: u64 use_pos, 8: f32 confidence, 12: u16 layer, 14: i16 expert, 16: u8 origin, 17–23: zero |
-| Promotion | 0: u32 id, 4: u16 layer, 6: i16 expert, 8: i16 replaces (−1 = none), 10–11: zero |
+| Promotion | 0: u32 id, 4: u16 layer, 6: i16 expert, 8: i16 replaces (−1 = none), 10: u8 card (2.1; 2.0 writes 0, which is card 0), 11: zero |
 | Eviction, Prefetch | 0: u16 layer, 2: i16 expert |
 
-- The Results are the outcomes of finished Promotions with their transfer costs: bytes moved, and time queued, reading and uploading. They are recorded at the tick that received them.
+- The Results are the outcomes of finished Promotions with their transfer costs: bytes moved, and time queued, reading and uploading. They are recorded at the tick that received them. From 2.1 they include the Host Cache's: one per finished prefetch and per fill record (`Placement.host_loads`), with `upload_ms` 0; their ids come from the Promotions' id space, so an id tells which cache it was.
+- An Eviction's `card` is not recorded: v1 has one card. A multi-card writer adds it in a later minor version (a per-Eviction byte array in the Host tick record).
 - Records keep POLICY's call order: the step records of a step's 40 layers, then the tick that follows the step. A tick follows every step with at least one decode or score row, and one tick follows each whole prompt, never one between prefill chunks (POLICY § Policy contract, `docs/architecture.md` § 8.2.6).
 - That order is the replay contract of `research/expert-placement-policies.md` § 5: causal events in engine order, the residency each pick actually had, and each Promotion's measured cost and the tick at which it landed. PLACEMENT can replay other policies without a format change.
 
-**Decision:** one record per (step, layer), mirroring `LayerStep` and `LayerTiming`. *Why:* `TraceRecorder::step` writes what it is given and keeps no state, a reader sees exactly what `observe()` saw, and the size stays under 4 KiB per decoded token. *Rejected:* a per-step record holding session, phase and position for its 40 layer records. It saves 640 B per decoded token but makes records depend on each other; it is the fallback if the budget is ever exceeded.
+### Host tick record (type 3)
+
+One per tick record, right after it, in 2.1 engine traces. It holds the rest of POLICY's `Tick` (`transients`, `io`) and `Decisions` (`admit`, `host_evict`, `release`, `tail_set`, `tail_clear`, the prefetch ids), `docs/architecture.md` § 10.2. A tick record without one after it (2.0) has no Host Cache input or decision.
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u32 | size = 48 + 8 · n_drives + 4 · (n_prefetch + n_transients + n_admit + n_host_evict + n_release + n_tail_set + n_tail_clear), rounded up to 8 |
+| 4 | u16 | type = 3 |
+| 6 | u16 | n_drives |
+| 8 | u64 | `io.queued` demand: unstarted demand bytes |
+| 16 | u64 | `io.queued` Promotion: unstarted Promotion bytes |
+| 24 | u64 | `io.queued` prefetch: unstarted prefetch and fill bytes |
+| 32 | u16 | n_transients |
+| 34 | u16 | n_admit |
+| 36 | u16 | n_host_evict |
+| 38 | u16 | n_release |
+| 40 | u16 | n_prefetch, equal to the tick record's |
+| 42 | u16 | n_tail_set |
+| 44 | u16 | n_tail_clear |
+| 46 | u16 | reserved, 0 |
+| 48 | f64[n_drives] | `io.drive_rate_bps`: each drive's measured rate, B/s, in `Budgets.drives` order |
+| | u32[n_prefetch] | the ids of the tick record's Prefetches, in their order |
+| | ExpertRef[n_transients] | `Tick.transients`, in reuse order |
+| | ExpertRef[n_admit] | `Decisions.admit` |
+| | ExpertRef[n_host_evict] | `Decisions.host_evict` |
+| | ExpertRef[n_release] | `Decisions.release` |
+| | ExpertRef[n_tail_set] | `Decisions.tail_set` |
+| | ExpertRef[n_tail_clear] | `Decisions.tail_clear` |
+| … | | zero padding to a multiple of 8 |
+
+ExpertRef is 4 B: 0: u16 layer, 2: i16 expert. The f64 array starts at 48, so it is 8-byte aligned.
+
+**Decision:** the trace records the tiers and the Host Cache's inputs and decisions, as minor version 2.1. *Why:* TRACE-REPLAY's recorded mode and POLICY-TIERED's property test "decisions are a function of the recorded inputs" need every input the Policy sees, and a 2.0 reader loses nothing: it skips record type 3 by its size, never reaches the tier array (behind its arrays, inside `size`), and reads byte 10 of a Promotion as padding. `heat()` is not recorded: it is an output, recomputed by replay. *Rejected:* a major version, which would make 2.0 readers refuse files they can read; packing the fields into the tick record's reserved bytes, 8 of them, too few for lists.
+
+**Decision:** one record per (step, layer), mirroring `LayerStep` and `LayerTiming`. *Why:* `TraceRecorder::step` writes what it is given and keeps no state, a reader sees exactly what `observe()` saw, and the size stays under 4 KiB for a decoded token with few decisions: in 2.0 one with up to 12 Results and Promotions, in 2.1 one without swaps whose 12 Offline picks are listed and released, or one with a single swap and no Offline pick (§ Size per decoded token). A token with more decisions exceeds it by their bytes, 4 to 32 B each, which only the rare ticks with many swaps or Host Cache decisions carry. *Rejected:* a per-step record holding session, phase and position for its 40 layer records. It saves 640 B per decoded token but makes records depend on each other; it is the fallback if the common token ever exceeds the budget.
 
 **Decision:** binary records framed by size and type. *Why:* append-only and crash-tolerant, read by numpy and plain C++, extensible by new record types. *Rejected:* JSONL, several times larger and slow to parse for 1.8 M tokens × 40 layers; Strata's `DS4_TRACE` records, which have no session, phase, weights, residency or timings.
 
@@ -973,18 +1180,19 @@ With StrataPolicy and its default constants:
 | step record, T = 1, k = 6, both flags: 40 + 24 + 12 + 6 = 82, rounded to 88 | 88 |
 | × 40 layers | 3,520 |
 | tick record: 40, plus 32 per Result and 12 per Promotion | 40 – 1,448 |
-| **per decoded token** | **3,560 – 4,968**; ≤ 4,096 with at most 12 Results and Promotions in its tick |
+| **per decoded token** | **3,560 – 4,968**; ≤ 4,096 with at most 12 Results and Promotions in its tick; 2.1: from 3,936, below |
 
 - StrataPolicy has at most `placement.strata.max_inflight` = 32 Promotions in flight, so a tick carries at most 32 Results and 32 Promotions: 40 + 32 · 32 + 32 · 12 = 1,448. Such ticks are rare: a speed run's 256 decode tokens decide about 2.7 swaps each, and its trace is ≈ 14.7 MB with the 8,192-token prompt. It emits no Evictions, prefetches, cancellations or hints.
 - A token without swaps costs 3,560 B; one with one Result and one Promotion costs 3,608 B.
 - Score windows (T = 16): 712 B per step record, at most 1,805 B per token.
 - A 32-row step of 32 decode rows (32 Sessions, flag bit 2): 1,384 + 416 = 1,800 B per step record, 72,000 B per step, ≈ 2,250 B per token plus the tick.
 - REF traces: 40 + 36 · T bytes per layer record, about 1,440 B per token, so about 2.6 GB for a 1.8 M-token Calibration Set.
-- One exception: the ticks right after startup carry the Results of the initial background load, one per loaded expert, 32 B each.
+- One exception: the ticks right after startup carry the Results of the initial background load, one per loaded expert, 32 B each, and, from 2.1, of the Host Cache fill, one per record.
+- **2.1 engine traces** (flag bit 3 and a Host tick record): a decode step record takes 94, rounded to 96 B, so 3,840 B per token for the 40 layers; the Host tick record takes 56 B with one drive, plus 4 B per prefetch id, transient, admission, Host eviction, release and tail entry, rounded up to 8. A token without swaps or Host Cache decisions costs 3,936 B; one whose 12 Offline picks are listed and released at the tick 4,032 B; that token with one Result and one Promotion besides 4,076 B, and with two of each 4,120 B, past 4 KiB. The tail duplicates cost only their changes, 4 B each, as `tail_set` and `tail_clear` (restating the 40 at every tick would add 160 B to every token). A score window's step record takes 808 B, a 32-row step of 32 decode rows 1,992 B.
 
 ### Python reading example
 
-`read_trace(path)` yields `("step", header, experts, weights, on_device, rows)` and `("tick", header, results, promotions)` in file order, and stops at the first record that is not valid (§ Routing trace).
+`read_trace(path)` reads 1.x, 2.0 and 2.1 files; it skips the Host tick record and ignores the tier array. It yields `("step", header, experts, weights, on_device, rows)` and `("tick", header, results, promotions)` in file order, and stops at the first record that is not valid (§ Routing trace).
 
 - `header` is the record's fixed part as a dict of Python ints and floats. Offsets and sizes computed from its counts therefore never overflow. Under NumPy 2, a NumPy `uint16` count combined with a Python int stays a `uint16`, which wraps or raises `OverflowError` past 65,535.
 - `on_device` is `None` when absent; `rows` is `None` without flag bit 2, else a structured array of (pos, session, phase), one entry per row.

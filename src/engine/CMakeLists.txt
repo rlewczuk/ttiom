@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The engine library (002-ENGINE/ENGINE), part of libttiom: the config key registry, the Backend seam,
-# the codecs, FakeBackend, the request loop (Engine), its score requests and the step watchdog
+# the codecs, FakeBackend, the host memory ledger, the request loop (Engine), its score requests and the step watchdog
 # (Watchdog, TimedBackend), the device backend and the foreign output redirection.
 target_sources(libttiom
     PRIVATE
@@ -14,6 +14,8 @@ target_sources(libttiom
         foreign_output.cpp
         foreign_output.hpp
         generate.cpp
+        memory_ledger.cpp
+        memory_ledger.hpp
         protocol.cpp
         protocol.hpp
         request.hpp

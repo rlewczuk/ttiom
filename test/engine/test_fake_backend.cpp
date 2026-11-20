@@ -67,6 +67,7 @@ struct RecordingNotices final : ttiom::engine::Notices {
     std::vector<std::pair<std::string, std::string>> warnings;
     std::vector<Load> loads;
     std::vector<nlohmann::json> diags;
+    std::vector<nlohmann::json> ledgers;
 
     void warning(std::string_view code, std::string_view message) override {
         const std::lock_guard lock(mutex);
@@ -79,6 +80,10 @@ struct RecordingNotices final : ttiom::engine::Notices {
     void diag(const nlohmann::json& fields) override {
         const std::lock_guard lock(mutex);
         diags.push_back(fields);
+    }
+    void memory_ledger(const nlohmann::json& fields) override {
+        const std::lock_guard lock(mutex);
+        ledgers.push_back(fields);
     }
 };
 
@@ -407,6 +412,7 @@ TEST_SUITE("seam") {
         const std::lock_guard lock(notices.mutex);
         REQUIRE(notices.loads.size() == 2);
         CHECK(notices.loads[1].thread != std::this_thread::get_id());
+        CHECK(notices.ledgers.empty());  // FakeBackend has no memory ledger
     }
 
     TEST_CASE("precondition errors throw std::invalid_argument without taking a step") {

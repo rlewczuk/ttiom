@@ -27,6 +27,7 @@
 #include <tt-metalium/mesh_device.hpp>
 
 #include "dense/cpu_mask.hpp"
+#include "memory_ledger.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
@@ -55,6 +56,7 @@ DeviceParams device_params(const Config& c) {
     p.engram.batch_readers = static_cast<int>(c.get_int("engram.batch_readers"));
     p.engram.cpus = c.get_cpus("engram.cpus");
     p.lock_host_variants = c.get_bool("memory.lock_host_variants");
+    p.cap_mib = c.memory_cap_mib();
     p.cache.budget_mib = c.cache_budget_mib();
     p.cache.reserve_mib = static_cast<std::uint64_t>(c.get_int("cache.reserve_mib"));
     p.cache.staging_bytes = static_cast<std::size_t>(c.get_int("cache.staging_mib")) << 20;
@@ -82,6 +84,29 @@ DeviceParams device_params(const Config& c) {
     p.sync_segments = c.get_bool("perf.sync_segments");
     p.layer_events = c.get_bool("perf.layer_events");
     return p;
+}
+
+namespace {
+
+// One Promotion part at reader.part_kib's default, cut at whole 69,632 B staging units (§ 10.9), until READER adds
+// the key: 60 units, 4,177,920 B.
+constexpr std::uint64_t kPartKibDefault = 4096;
+constexpr std::uint64_t kStagingUnit = 69'632;
+constexpr std::uint64_t kPromotionPart = kPartKibDefault * 1024 / kStagingUnit * kStagingUnit;
+
+}  // namespace
+
+LedgerInputs ledger_inputs(const DeviceParams& p, std::uint64_t cap, CapSource source, const ModelDir& dir) {
+    return LedgerInputs{
+        .cap = cap,
+        .cap_source = source,
+        .sessions = p.dense.sessions,
+        .context_length = p.dense.context_length,
+        .chunk_tokens = p.dense.chunk_tokens,
+        .promotion_staging_bytes = std::uint64_t{p.cache.staging_buffers} * kPromotionPart,
+        .router_copies = false,  // placement.lookahead.enabled is LOOKAHEAD's
+        .layers = static_cast<std::uint16_t>(dir.coded_pack().layers()),
+        .experts = static_cast<std::uint16_t>(dir.coded_pack().experts())};
 }
 
 std::optional<std::string> slot_floor_failure(
@@ -325,9 +350,13 @@ public:
     std::vector<perf::SegmentTimes> take_segments() override { return breakdown_.take_segments(); }
 
 private:
-    // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1).
+    // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1); docs/engine.md § Startup gives the order.
     void open() {
         dir_ = at_step("model_dir", [&] { return ModelDir::open(p_.model_dir, MapMode::map); });
+        at_step("usage profile", [&] {
+            profile_ = std::make_unique<placement::UsageProfile>(placement::UsageProfile::load(p_.profile));
+        });
+        open_memory();
         if (p_.lock_host_variants) {
             at_step("lock thread", [&] {
                 lock_thread_ = std::thread([this] {
@@ -345,9 +374,6 @@ private:
         }
         at_step("tokenizer", [&] { codec_ = std::make_unique<TokenizerCodec>(Tokenizer(dir_->ista().metadata())); });
         at_step("thread pool", [&] { pool_ = make_cold_pool(p_.pool); });
-        at_step("usage profile", [&] {
-            profile_ = std::make_unique<placement::UsageProfile>(placement::UsageProfile::load(p_.profile));
-        });
         at_step("trace", [&] { trace_ = placement::open_trace(p_.placement); });
         p_.cache.warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
         // MoeStep keeps references to p_.placement and p_.cache, which outlive it.
@@ -404,6 +430,21 @@ private:
                 .sessions = p_.dense.sessions,
                 .chunk_tokens = p_.dense.chunk_tokens};
         });
+    }
+
+    // Step memory (docs/architecture.md § 10.8): the cap split once, before the lock thread and the device. The
+    // event comes first also on a failure, so the split shows why.
+    void open_memory() {
+        const auto [cap, source] = at_step("memory", [&] { return resolve_cap(p_.cap_mib, read_memory_limits()); });
+        try {
+            ledger_ = split_memory(ledger_inputs(p_, cap, source, *dir_), *profile_);
+        } catch (const LedgerFailure& f) {
+            notices_.memory_ledger(f.ledger.event());
+            throw DeviceError(f.what());  // already "memory: cap …"
+        } catch (const std::exception& e) {
+            throw DeviceError(std::string("memory: ") + e.what());
+        }
+        notices_.memory_ledger(ledger_.event());
     }
 
     // ARCH § 1.2: the stack, the MoE stage (the Expert Cache), the Engram stage, the device, then the host parts.
@@ -571,6 +612,7 @@ private:
     Notices& notices_;
     perf::Breakdown breakdown_;  // the stages' timers; before them, so it outlives them
     std::optional<ModelDir> dir_;
+    MemoryLedger ledger_;  // HOST-CACHE sizes its region from ledger_.host
     std::thread lock_thread_;
     std::unique_ptr<TokenizerCodec> codec_;
     std::unique_ptr<host::ThreadPool> pool_;

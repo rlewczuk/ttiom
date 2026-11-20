@@ -18,11 +18,17 @@
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
+namespace ttiom {
+class ModelDir;
+}
+
 // The device backend's parameters (002-ENGINE/ENGINE/DEVICE spec § Key mapping): every component's, from the
 // config. make_device_backend (backend.hpp) reads the config only through device_params.
 namespace ttiom::engine {
 
 class Config;
+struct LedgerInputs;                  // src/engine/memory_ledger.hpp
+enum class CapSource : std::uint8_t;  // src/engine/memory_ledger.hpp
 
 struct DeviceParams {
     std::filesystem::path model_dir;
@@ -32,8 +38,9 @@ struct DeviceParams {
     host::ThreadPoolOptions pool;  // host.*
     engram::Config engram;         // engram.*; engram.cpus also masks the lock thread
     bool lock_host_variants = true;
-    ExpertCacheConfig cache;      // cache.*; warn left empty
-    placement::Config placement;  // profile paths resolved
+    std::optional<std::uint64_t> cap_mib;  // memory.cap_mib; nullopt: "auto"
+    ExpertCacheConfig cache;               // cache.*; warn left empty
+    placement::Config placement;           // profile paths resolved
     placement::ProfileOptions profile;
     MoeOptions moe;              // reproducible; overlap
     bool debug = false;          // log.level debug: the close and DRAM diag events
@@ -45,6 +52,10 @@ struct DeviceParams {
 
 // Pure: touches no file. A finished, non-fake Config.
 DeviceParams device_params(const Config&);
+
+// The host memory ledger's inputs (docs/architecture.md § 10.8) from the params and the Coded Pack. Pure. The slot
+// bytes, Host Form scratch and reserve floor keep their defaults (no classes) until HOST-CUTOVER passes them.
+LedgerInputs ledger_inputs(const DeviceParams&, std::uint64_t cap, CapSource, const ModelDir&);
 
 inline constexpr std::uint32_t kSlotFloorPerLayer = 2;  // docs/architecture.md § 8.2.1
 

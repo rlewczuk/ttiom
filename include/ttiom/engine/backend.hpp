@@ -69,7 +69,8 @@ struct Notices {  // the engine implements it; thread-safe; backends call it fro
     virtual ~Notices() = default;
     virtual void warning(std::string_view code, std::string_view message) = 0;
     virtual void cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed) = 0;
-    virtual void diag(const nlohmann::json& fields) = 0;  // a `diag` event with these fields, at any log.level
+    virtual void diag(const nlohmann::json& fields) = 0;           // a `diag` event with these fields, at any log.level
+    virtual void memory_ledger(const nlohmann::json& fields) = 0;  // the `memory_ledger` event (DeviceBackend's step)
 };
 
 class DeviceError : public std::runtime_error {

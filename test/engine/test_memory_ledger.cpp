@@ -1,0 +1,315 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// The host memory ledger (docs/architecture.md § 10.8): columns A and B to the byte, the flags, the region, the
+// event's JSON, the failures and the cap's resolution.
+
+#include <doctest/doctest.h>
+
+#include <sys/resource.h>
+
+#include <cstdint>
+#include <filesystem>
+#include <limits>
+#include <map>
+#include <string>
+#include <vector>
+
+#include "engine/memory_ledger.hpp"
+#include "ttiom/placement/usage_profile.hpp"
+
+using namespace ttiom::engine;
+using ttiom::placement::UsageProfile;
+
+namespace {
+
+constexpr std::uint64_t kCap = 171'798'691'840;  // § 10.8: this machine's RLIMIT_MEMLOCK
+constexpr std::uint64_t kGiB = 1ULL << 30;
+
+// docs/formats.md § Records: pad(rec(L)) per layer of the IQ2_XS Host Pack.
+constexpr std::uint64_t kA = 9'125'888, kB = 9'494'528, kC = 9'863'168, kD = 10'231'808, kE = 10'600'448,
+                        kF = 10'969'088, kG = 11'337'728;
+constexpr std::uint64_t kIq2xsLayer[40] = {
+    kA, kA, kA, kA, kA, kA, kA, kA, kC, kD, kC, kB, kD, kA, kB, kA, kC, kF, kB, kA,
+    kA, kC, kC, kG, kE, kG, kD, kD, kB, kB, kE, kC, kC, kA, kB, kA, kA, kA, kE, kC,
+};
+constexpr std::uint64_t kIq2xsFloors = 17 * (kA + kB + kC + kD + kE + kF + kG);
+
+std::vector<std::uint64_t> iq2xs_slots() {
+    std::vector<std::uint64_t> s;
+    for (const std::uint64_t b : kIq2xsLayer) {
+        s.insert(s.end(), 384, b);
+    }
+    return s;
+}
+
+const UsageProfile& shipped() {
+    static const UsageProfile p = [] {
+        const std::filesystem::path path =
+            std::filesystem::path(TTIOM_SOURCE_DIR) / "data/usage-profile/usage-profile.shipped";
+        return UsageProfile::load(
+            {.shipped = path,
+             .learned = "/nonexistent/usage-profile.learned",
+             .read_only = true,
+             .shipped_only = true});
+    }();
+    return p;
+}
+
+LedgerInputs column_a() {
+    return LedgerInputs{
+        .cap = kCap,
+        .cap_source = CapSource::rlimit_memlock,
+        .sessions = 1,
+        .context_length = 131'072,
+        .chunk_tokens = 2'048,
+        .promotion_staging_bytes = 16'711'680,
+        .layers = 40,
+        .experts = 384};
+}
+
+std::map<std::string, std::uint64_t> by_name(const MemoryLedger& l) {
+    std::map<std::string, std::uint64_t> m;
+    for (const LedgerEntry& e : l.entries) {
+        m[e.name] = e.bytes;
+    }
+    return m;
+}
+
+std::uint64_t total(const MemoryLedger& l) {
+    std::uint64_t sum = l.host.bytes;
+    for (const LedgerEntry& e : l.entries) {
+        sum += e.bytes;
+    }
+    return sum;
+}
+
+std::uint64_t others_but_page_tables(const LedgerInputs& in) {
+    const MemoryLedger l = split_memory(in, shipped());
+    return total(l) - l.host.bytes - by_name(l).at("page_tables");
+}
+
+}  // namespace
+
+TEST_SUITE("memory") {
+    TEST_CASE("column A to the byte") {
+        const MemoryLedger l = split_memory(column_a(), shipped());
+        const std::vector<std::pair<std::string, std::uint64_t>> want = {
+            {"engram_allowance", 1'000'000'000},
+            {"fixed_buffers", 1'760'305'696},
+            {"prefill_window", 349'212'672},
+            {"promotion_staging", 16'711'680},
+            {"startup_transient", 0},
+            {"session_state", 31'796'208},
+            {"ttmetal_sysmem", 1'073'741'824},
+            {"ttmetal_libraries", 81'000'000},
+            {"page_tables", 325'100'592},
+            {"page_cache_slab", 160'000'000},
+            {"malloc_slack", 550'000'000},
+            {"host_cache_metadata", 983'040},
+            {"router_copies", 0},
+            {"host_form_scratch", 0},
+        };
+        REQUIRE(l.entries.size() == want.size());
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CAPTURE(i);
+            CHECK(l.entries[i].name == want[i].first);
+            CHECK(l.entries[i].bytes == want[i].second);
+        }
+        CHECK(l.host.bytes == 166'449'840'128);
+        CHECK(total(l) == kCap);
+        CHECK(l.host.classes.empty());
+        CHECK(l.region == 0);
+        CHECK(l.cap == kCap);
+        CHECK(l.cap_source == CapSource::rlimit_memlock);
+    }
+
+    TEST_CASE("column B to the byte") {
+        LedgerInputs in = column_a();
+        in.sessions = 32;
+        in.context_length = 4'096;
+        const MemoryLedger b = split_memory(in, shipped());
+        const MemoryLedger a = split_memory(column_a(), shipped());
+        auto m = by_name(b);
+        CHECK(m.at("session_state") == 46'366'208);
+        CHECK(m.at("page_tables") == 325'071'392);
+        CHECK(b.host.bytes == 166'435'299'328);
+        CHECK(total(b) == kCap);
+        auto ma = by_name(a);
+        for (const char* same :
+             {"engram_allowance",
+              "fixed_buffers",
+              "prefill_window",
+              "promotion_staging",
+              "ttmetal_sysmem",
+              "ttmetal_libraries",
+              "page_cache_slab",
+              "malloc_slack",
+              "host_cache_metadata",
+              "router_copies",
+              "host_form_scratch"}) {
+            CHECK(m.at(same) == ma.at(same));
+        }
+    }
+
+    TEST_CASE("router copies and Host Form scratch") {
+        LedgerInputs in = column_a();
+        in.router_copies = true;
+        MemoryLedger l = split_memory(in, shipped());
+        CHECK(by_name(l).at("router_copies") == 153'354'240);
+        CHECK(by_name(l).at("page_tables") == 324'801'584);
+        CHECK(l.host.bytes == 166'296'784'896);
+        CHECK(total(l) == kCap);
+
+        in = column_a();
+        in.host_form_scratch = 123'456'789;
+        l = split_memory(in, shipped());
+        CHECK(by_name(l).at("host_form_scratch") == 123'456'789);
+        CHECK(l.host.bytes % 4096 == 0);
+        CHECK(l.host.bytes == 166'326'624'256);
+        CHECK(total(l) == kCap);
+    }
+
+    TEST_CASE("IQ2_XS classes: the region and anonymous()") {
+        LedgerInputs in = column_a();
+        in.slot_bytes = iq2xs_slots();
+        in.reserve_floor = 17;
+        const MemoryLedger l = split_memory(in, shipped());
+        CHECK(l.host.bytes == 166'449'840'128);
+        CHECK(l.host.classes.size() == 7);
+        CHECK(l.region == 150'309'363'712);
+        CHECK(l.anonymous() == 153'018'373'008);
+    }
+
+    TEST_CASE("the event's JSON") {
+        SUBCASE("without slot bytes") {
+            const MemoryLedger l = split_memory(column_a(), shipped());
+            const nlohmann::json j = l.event();
+            CHECK(j.at("cap") == kCap);
+            CHECK(j.at("cap_source") == "rlimit_memlock");
+            REQUIRE(j.at("entries").size() == 14);
+            CHECK(
+                j.at("entries")[0] ==
+                nlohmann::json{{"name", "engram_allowance"}, {"bytes", 1'000'000'000}, {"kind", "page_cache"}});
+            const std::vector<std::string> kinds = {
+                "page_cache",
+                "anonymous",
+                "anonymous",
+                "anonymous",
+                "anonymous",
+                "anonymous",
+                "hugetlb",
+                "page_cache",
+                "kernel",
+                "kernel",
+                "anonymous",
+                "anonymous",
+                "anonymous",
+                "anonymous"};
+            for (std::size_t i = 0; i < kinds.size(); ++i) {
+                CAPTURE(i);
+                CHECK(j.at("entries")[i].at("name") == l.entries[i].name);
+                CHECK(j.at("entries")[i].at("bytes") == l.entries[i].bytes);
+                CHECK(j.at("entries")[i].at("kind") == kinds[i]);
+            }
+            CHECK(
+                j.at("host_cache") ==
+                nlohmann::json{{"bytes", 166'449'840'128}, {"region", 0}, {"classes", nlohmann::json::array()}});
+            CHECK(j.at("anonymous") == 2'709'009'296);
+            CHECK(j.size() == 5);
+        }
+        SUBCASE("with the IQ2_XS classes") {
+            LedgerInputs in = column_a();
+            in.slot_bytes = iq2xs_slots();
+            in.reserve_floor = 17;
+            const nlohmann::json j = split_memory(in, shipped()).event();
+            const nlohmann::json& classes = j.at("host_cache").at("classes");
+            const std::vector<std::uint64_t> bytes = {kA, kB, kC, kD, kE, kF, kG};
+            const std::vector<std::uint32_t> slots = {6'161, 2'321, 3'089, 1'553, 1'169, 401, 785};
+            REQUIRE(classes.size() == 7);
+            for (std::size_t c = 0; c < 7; ++c) {
+                CHECK(
+                    classes[c] == nlohmann::json{{"slot_bytes", bytes[c]}, {"slots", slots[c]}, {"reserve_floor", 17}});
+            }
+            CHECK(j.at("host_cache").at("region") == 150'309'363'712);
+            CHECK(j.at("anonymous") == 153'018'373'008);
+        }
+    }
+
+    TEST_CASE("failures") {
+        SUBCASE("a cap below the other entries") {
+            LedgerInputs in = column_a();
+            in.cap = 1ULL << 30;
+            in.cap_source = CapSource::set;
+            try {
+                (void)split_memory(in, shipped());
+                FAIL("no LedgerFailure");
+            } catch (const LedgerFailure& f) {
+                const std::string m = f.what();
+                CHECK(m.starts_with("memory: cap 1073741824 B (set): "));
+                CHECK(m.find(std::to_string(others_but_page_tables(column_a())) + " B") != std::string::npos);
+                CHECK(m.find("memory.cap_mib") != std::string::npos);
+                CHECK(m.find("RLIMIT_MEMLOCK") != std::string::npos);
+                CHECK(f.ledger.host.bytes == 0);
+                CHECK(f.ledger.entries.size() == 14);
+            }
+        }
+        // Decision 6: the Host Cache and the floors are multiples of 4096, so the smallest passing cap gives a Host
+        // Cache exactly at the floors, and 1 B less a Host Cache 4096 B below them.
+        LedgerInputs in = column_a();
+        in.slot_bytes = iq2xs_slots();
+        in.reserve_floor = 17;
+        const std::uint64_t at_floors = others_but_page_tables(in) + (kIq2xsFloors * 513 + 511) / 512;
+        SUBCASE("a Host Cache exactly at the floors passes") {
+            in.cap = at_floors;
+            const MemoryLedger l = split_memory(in, shipped());
+            CHECK(l.host.bytes == kIq2xsFloors);
+            REQUIRE(l.host.classes.size() == 7);
+            for (const auto& c : l.host.classes) {
+                CHECK(c.slots == 17);
+            }
+            CHECK(total(l) == at_floors);
+        }
+        SUBCASE("a Host Cache below the floors fails") {
+            in.cap = at_floors - 1;
+            in.cap_source = CapSource::mem_available;
+            try {
+                (void)split_memory(in, shipped());
+                FAIL("no LedgerFailure");
+            } catch (const LedgerFailure& f) {
+                const std::string m = f.what();
+                CHECK(m.starts_with("memory: cap " + std::to_string(at_floors - 1) + " B (mem_available): "));
+                CHECK(m.find(std::to_string(kIq2xsFloors) + " B") != std::string::npos);
+                CHECK(m.find(std::to_string(at_floors) + " B") != std::string::npos);
+                CHECK(m.find("memory.cap_mib") != std::string::npos);
+                CHECK(f.ledger.host.classes.empty());
+                CHECK(f.ledger.event().at("host_cache").at("classes").empty());
+            }
+        }
+    }
+
+    TEST_CASE("resolve_cap") {
+        const std::uint64_t inf = std::numeric_limits<std::uint64_t>::max();
+        using R = std::pair<std::uint64_t, CapSource>;
+        CHECK(resolve_cap(std::nullopt, {kCap, 189'791'305'728}) == R{kCap, CapSource::rlimit_memlock});
+        CHECK(resolve_cap(std::nullopt, {kCap, kCap + 8 * kGiB}) == R{kCap, CapSource::rlimit_memlock});
+        CHECK(resolve_cap(std::nullopt, {kCap, kCap + 8 * kGiB - 1}) == R{kCap - 1, CapSource::mem_available});
+        CHECK(resolve_cap(std::nullopt, {inf, 64 * kGiB}) == R{56 * kGiB, CapSource::mem_available});
+        CHECK(resolve_cap(std::nullopt, {inf, 7 * kGiB}) == R{0, CapSource::mem_available});
+        CHECK(resolve_cap(1'024, {8ULL << 20, 64 * kGiB}) == R{1ULL << 30, CapSource::set});
+        CHECK(resolve_cap(200'000, {kCap, 64 * kGiB}) == R{200'000ULL << 20, CapSource::set});
+        LedgerInputs in = column_a();
+        in.cap = 0;
+        in.cap_source = CapSource::mem_available;
+        CHECK_THROWS_AS(split_memory(in, shipped()), LedgerFailure);
+    }
+
+    TEST_CASE("read_memory_limits") {
+        rlimit rl{};
+        REQUIRE(getrlimit(RLIMIT_MEMLOCK, &rl) == 0);
+        const MemoryLimits m = read_memory_limits();
+        CHECK(
+            m.rlimit_memlock_soft ==
+            (rl.rlim_cur == RLIM_INFINITY ? std::numeric_limits<std::uint64_t>::max() : rl.rlim_cur));
+        CHECK(m.mem_available > 0);
+    }
+}

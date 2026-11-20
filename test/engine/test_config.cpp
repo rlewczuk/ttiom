@@ -156,6 +156,7 @@ const std::set<std::string> engine_keys = {
     "engram.batch_readers",
     "engram.cpus",
     "memory.lock_host_variants",
+    "memory.cap_mib",
     "cache.budget_mib",
     "cache.reserve_mib",
     "cache.staging_mib",
@@ -291,6 +292,8 @@ TEST_SUITE("config") {
         CHECK(c.get_int("host.decode_spin_us") == 10000);
         CHECK(c.value("cache.budget_mib") == "auto");
         CHECK(c.cache_budget_mib() == std::nullopt);
+        CHECK(c.value("memory.cap_mib") == "auto");
+        CHECK(c.memory_cap_mib() == std::nullopt);
         CHECK(c.placement() == ttiom::placement::Config{});
         const Config f = with_sets({}, true);
         CHECK(f.get_int("fake.eos_after") == 16);
@@ -378,6 +381,19 @@ TEST_SUITE("config") {
         check_names(set_error("host.cpus="), "host.cpus");
         check_names(set_error("host.cpus=3-x"), "host.cpus");
         check_names(set_error("cache.budget_mib=-1"), "cache.budget_mib");
+    }
+
+    TEST_CASE("memory.cap_mib: \"auto\" or an integer >= 1") {
+        CHECK(with_sets({"memory.cap_mib=auto"}).memory_cap_mib() == std::nullopt);
+        CHECK(with_sets({"memory.cap_mib=1"}).memory_cap_mib() == 1u);
+        CHECK(with_sets({"memory.cap_mib=163840"}).memory_cap_mib() == 163840u);
+        for (const char* bad : {"memory.cap_mib=0", "memory.cap_mib=-1", "memory.cap_mib=x", "memory.cap_mib=1.5"}) {
+            CAPTURE(bad);
+            const ConfigError e = set_error(bad);
+            check_names(e, "memory.cap_mib");
+            CHECK(std::string(e.what()).find("must be \"auto\" or an integer >= 1") != std::string::npos);
+        }
+        CHECK(std::string(set_error("cache.budget_mib=-1").what()).find(">= 0") != std::string::npos);
     }
 
     TEST_CASE("sessions: default 1; 1 and 32 accepted; 0, 33 and 2.0 are bad_config; the config event's sources") {

@@ -2,8 +2,8 @@
 
 // build/ttiom as a process against 002-ENGINE/ENGINE/PROCESS's Spec: the command line, exit codes, signals, EOF,
 // a closed stdout and the step watchdog, each through a subprocess (support/subprocess.hpp); then Watchdog and
-// TimedBackend in-process. Expected codes and orders come from the Spec's tables. Suite startup: the startup failure
-// on a manifest without the Coded Pack, on a copy of $TTIOM_MODEL_DIR.
+// TimedBackend in-process. Expected codes and orders come from the Spec's tables. Suite startup: the startup failures
+// before the device on $TTIOM_MODEL_DIR: a manifest without the Coded Pack (on a copy), a cap below the ledger.
 
 #include <doctest/doctest.h>
 
@@ -265,6 +265,7 @@ struct NoNotices final : ttiom::engine::Notices {
     void warning(std::string_view, std::string_view) override {}
     void cache_loaded(double, std::uint32_t, std::uint32_t) override {}
     void diag(const nlohmann::json&) override {}
+    void memory_ledger(const nlohmann::json&) override {}
 };
 
 // A Backend whose calls each sleep `sleep` (or throw when `throws`).
@@ -585,7 +586,8 @@ TEST_SUITE("process") {
 }
 
 // build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack (host_engine_startup): ModelDir::open
-// refuses its manifest, so it fails at step model_dir, before the device opens.
+// refuses its manifest, so it fails at step model_dir, before the device opens. With memory.cap_mib=1024 on the real
+// directory it fails at step memory, also before the device.
 TEST_SUITE("startup") {
     TEST_CASE(
         "build/ttiom: a Model Directory without the Coded Pack is startup_failed at step model_dir, exit 3, naming "
@@ -615,5 +617,47 @@ TEST_SUITE("startup") {
         // The refusal of every fixed file missing from the manifest: it names the manifest's path and the file.
         CHECK(message.find((copy.dir / "manifest.json").string()) != std::string::npos);
         CHECK(message.find("no entry for coded-pack.gguf") != std::string::npos);
+    }
+
+    TEST_CASE("build/ttiom: memory.cap_mib=1024 writes memory_ledger, then startup_failed at step memory, exit 3") {
+        const char* model = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
+        REQUIRE(model != nullptr);
+        Subprocess p(
+            {TTIOM_BIN,
+             "--model-dir",
+             model,
+             "--set",
+             "memory.cap_mib=1024",
+             "--set",
+             "memory.lock_host_variants=false",
+             "--set",
+             "placement.profile.read_only=true"});
+        p.close_stdin();
+        const Subprocess::Finished f = p.finish(Clock::now() + Subprocess::default_timeout());
+        CHECK_FALSE(f.killed);
+        CHECK(f.exit_code == 3);
+        CHECK(f.out.empty());
+        REQUIRE(f.err.size() == 3);  // nothing between the ledger and the fatal: the device never opened
+        CHECK(json::parse(f.err[0].text)["type"] == "config");
+        const json ledger = json::parse(f.err[1].text);
+        CHECK(ledger["type"] == "memory_ledger");
+        CHECK(ledger["cap"] == 1073741824);
+        CHECK(ledger["cap_source"] == "set");
+        std::map<std::string, std::uint64_t> entries;
+        for (const json& e : ledger.at("entries")) {
+            entries[e.at("name")] = e.at("bytes");
+        }
+        // ledger_inputs on the real Coded Pack and the default config.
+        CHECK(entries.size() == 14);
+        CHECK(entries["promotion_staging"] == 16'711'680);
+        CHECK(entries["host_cache_metadata"] == 983'040);
+        CHECK(entries["session_state"] == 31'796'208);
+        CHECK(ledger.at("host_cache").at("classes").empty());
+        const json fatal = json::parse(f.err[2].text);
+        CHECK(fatal["type"] == "fatal");
+        CHECK(fatal["code"] == "startup_failed");
+        const std::string message = fatal.value("message", "");
+        CAPTURE(message);
+        CHECK(message.starts_with("memory: cap 1073741824 B (set): "));
     }
 }

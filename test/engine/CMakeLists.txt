@@ -14,6 +14,7 @@ add_executable(test_engine
         test_engine_requests.cpp
         test_engine_score.cpp
         test_engine_sessions.cpp
+        test_memory_ledger.cpp
         test_scheduler.cpp
         test_fake_backend.cpp
         test_foreign_output.cpp
@@ -63,9 +64,12 @@ ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device L
 set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
 # build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack: it reads only the real model's manifest and
-# fails at step model_dir, before the device; host like host_engine_passkey. A suite of its own, because host_engine_process
-# runs without the model.
+# fails at step model_dir, before the device; and on the real directory with memory.cap_mib=1024, which fails at step
+# memory, also before the device (no lock, ≈ 1 s). Host like host_engine_passkey. A suite of its own, because
+# host_engine_process runs without the model.
 ttiom_add_test(NAME host_engine_startup COMMAND test_engine --test-suite=startup LABEL host NEEDS TTIOM_MODEL_DIR)
+# The host memory ledger (docs/architecture.md § 10.8): pure, but read_memory_limits' one smoke case.
+ttiom_add_test(NAME host_engine_memory COMMAND test_engine --test-suite=memory LABEL host)
 ttiom_add_test(NAME host_engine_sessions COMMAND test_engine --test-suite=sessions LABEL host)
 # The batch_* model entries' default check (BATCH/TESTS): their four bodies on --fake-backend at sessions=8.
 ttiom_add_test(NAME host_engine_batch COMMAND test_engine --test-suite=batch LABEL host)

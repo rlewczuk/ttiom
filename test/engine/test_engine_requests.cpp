@@ -258,6 +258,23 @@ TEST_SUITE("requests") {
         CHECK(finals[0].at("finish_reason") == "length");
     }
 
+    TEST_CASE("memory_ledger: one stderr line with the fields, type and t; FakeBackend writes none") {
+        EngineHarness h;
+        h.close();
+        h.engine().memory_ledger({{"cap", 1073741824}, {"cap_source", "set"}, {"anonymous", 7}});
+        h.start();
+        CHECK(h.join() == 0);
+        const Lines err = h.err().lines();
+        const Lines ledger = of(err, "memory_ledger");
+        REQUIRE(ledger.size() == 1);
+        CHECK(ledger[0].at("cap") == 1073741824);
+        CHECK(ledger[0].at("cap_source") == "set");
+        CHECK(ledger[0].at("anonymous") == 7);
+        CHECK(ledger[0].at("t").get<double>() >= 0);
+        CHECK(ledger[0].size() == 5);
+        CHECK(err.front().at("type") == "memory_ledger");  // FakeBackend wrote no other
+    }
+
     TEST_CASE("generate: text and tokens give the same ids, pieces, recordings, stats and timings") {
         const Ids prompt = bytes("hello");
         const Ids expected = expected_ids(prompt, 8, greedy, -1);

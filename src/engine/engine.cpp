@@ -845,6 +845,12 @@ void Engine::cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed
     state_->emit(state_->err, {{"type", "cache_loaded"}, {"ms", ms}, {"experts", experts}, {"failed", failed}});
 }
 
+void Engine::memory_ledger(const json& fields) {
+    json j = fields;
+    j["type"] = "memory_ledger";
+    state_->emit(state_->err, std::move(j));
+}
+
 void Engine::diag(const json& fields) {
     json j = fields;
     j["type"] = "diag";

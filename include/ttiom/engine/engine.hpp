@@ -46,6 +46,7 @@ public:
     void warning(std::string_view code, std::string_view message) override;
     void cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed) override;
     void diag(const nlohmann::json& fields) override;
+    void memory_ledger(const nlohmann::json& fields) override;
 
 private:
     std::shared_ptr<detail::EngineState> state_;  // shared with the reader, which may outlive the engine

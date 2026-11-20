@@ -49,6 +49,7 @@ struct Quiet final : ttiom::engine::Notices {
     void warning(std::string_view, std::string_view) override {}
     void cache_loaded(double, std::uint32_t, std::uint32_t) override {}
     void diag(const json&) override {}
+    void memory_ledger(const json&) override {}
 };
 
 // A FakeBackend of its own over fake_config(sets).

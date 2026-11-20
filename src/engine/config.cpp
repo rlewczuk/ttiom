@@ -70,6 +70,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"engram.batch_readers", Kind::integer, 16, 1},
         {"engram.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"memory.lock_host_variants", Kind::boolean, true},
+        {"memory.cap_mib", Kind::budget, "auto", 1},
         {"cache.budget_mib", Kind::budget, "auto"},
         {"cache.reserve_mib", Kind::integer, 600},
         // 1 MiB reads keep ≤ 8 requests of 128 KiB ahead of a cold Engram row read on the SSD (16 MiB: ≈ 128,
@@ -267,10 +268,11 @@ std::string check_value(const KeyDef& def, json& raw) {
             if (raw.is_string() && raw.get<std::string>() == "auto") {
                 return "";
             }
-            if (raw.is_number_integer() && (raw.is_number_unsigned() || raw.get<std::int64_t>() >= 0)) {
+            if (raw.is_number_unsigned() ? raw.get<std::uint64_t>() >= static_cast<std::uint64_t>(def.min)
+                                         : raw.is_number_integer() && raw.get<std::int64_t>() >= def.min) {
                 return "";
             }
-            return "must be \"auto\" or an integer >= 0";
+            return "must be \"auto\" or an integer >= " + std::to_string(def.min);
         case Kind::placement: return "";  // parse_config checks it
     }
     return "unknown kind";
@@ -529,13 +531,17 @@ std::vector<int> Config::get_cpus(std::string_view key) const {
     return host::parse_cpu_list(e.value.get<std::string>());
 }
 
-std::optional<std::uint64_t> Config::cache_budget_mib() const {
-    const Entry& e = entry("cache.budget_mib", "cache_budget_mib");
+std::optional<std::uint64_t> Config::budget(std::string_view key, const char* getter) const {
+    const Entry& e = entry(key, getter);
     if (e.value.is_string()) {
         return std::nullopt;
     }
     return e.value.get<std::uint64_t>();
 }
+
+std::optional<std::uint64_t> Config::cache_budget_mib() const { return budget("cache.budget_mib", "cache_budget_mib"); }
+
+std::optional<std::uint64_t> Config::memory_cap_mib() const { return budget("memory.cap_mib", "memory_cap_mib"); }
 
 const json& Config::value(std::string_view key) const { return entry(key, "value").value; }
 

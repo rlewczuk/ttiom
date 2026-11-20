@@ -4,6 +4,7 @@
 # host only, outside libttiom, linking nothing but nlohmann json.
 add_library(ttiom_placement STATIC
         config.cpp
+        host_classes.cpp
         usage_profile.cpp
         trace.cpp
         strata_policy.cpp

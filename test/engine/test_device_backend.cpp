@@ -109,6 +109,7 @@ TEST_SUITE("device") {
         CHECK(p.engram.batch_readers == 16);
         CHECK(p.engram.cpus == c.get_cpus("engram.cpus"));
         CHECK(p.lock_host_variants);
+        CHECK_FALSE(p.cap_mib.has_value());
         CHECK_FALSE(p.cache.budget_mib.has_value());
         CHECK(p.cache.reserve_mib == 600);
         CHECK(p.cache.staging_bytes == 1 * kMiB);
@@ -155,6 +156,7 @@ TEST_SUITE("device") {
             "engram.batch_readers=8",
             "engram.cpus=24-25",
             "memory.lock_host_variants=false",
+            "memory.cap_mib=2048",
             "cache.budget_mib=0",
             "cache.reserve_mib=100",
             "cache.staging_mib=8",
@@ -190,6 +192,7 @@ TEST_SUITE("device") {
         CHECK(p.engram.batch_readers == 8);
         CHECK(p.engram.cpus == std::vector<int>{24, 25});
         CHECK_FALSE(p.lock_host_variants);
+        CHECK(p.cap_mib == std::optional<std::uint64_t>(2048));
         CHECK(p.cache.budget_mib == std::optional<std::uint64_t>(0));
         CHECK(p.cache.reserve_mib == 100);
         CHECK(p.cache.staging_bytes == 8 * kMiB);

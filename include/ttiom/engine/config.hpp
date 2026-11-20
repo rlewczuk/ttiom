@@ -63,6 +63,7 @@ public:
     std::string get_string(std::string_view key) const;     // strings, paths, enums, cpulists as written
     std::vector<int> get_cpus(std::string_view key) const;  // a cpulist key, parsed
     std::optional<std::uint64_t> cache_budget_mib() const;  // nullopt: "auto"
+    std::optional<std::uint64_t> memory_cap_mib() const;    // nullopt: "auto"
     const nlohmann::json& value(std::string_view key) const;
     Source source(std::string_view key) const;
     const placement::Config& placement() const;              // parse_config of the placement.* keys, nested
@@ -82,6 +83,7 @@ private:
     void reparse_placement(const std::string& key);
     void check_mutable(const char* what);
     const Entry& entry(std::string_view key, const char* getter) const;
+    std::optional<std::uint64_t> budget(std::string_view key, const char* getter) const;  // a Kind::budget key
     void apply_file_object(const nlohmann::json& object, const std::string& prefix);
     bool is_prefix(const std::string& path) const;
 

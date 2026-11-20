@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// serialize(Request), joined(), parse()'s cases outside the golden file, its round trips, and check() against
+// parse(serialize()). Expected lines come from docs/ENGINE-JSONL.md § Requests and § Prompts.
+
+#include <limits>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <string>
+#include <variant>
+#include <vector>
+
+#include "protocol_test.hpp"
+#include "ttiom/protocol/request.hpp"
+
+namespace {
+
+using nlohmann::json;
+using namespace ttiom::protocol;
+
+json wire(const Request& r) {
+    const std::string line = serialize(r);
+    REQUIRE(!line.empty());
+    CHECK(line.back() == '\n');
+    CHECK(line.find('\n') == line.size() - 1);
+    return json::parse(line);
+}
+
+const std::string bos = "<｜begin▁of▁sentence｜>";
+
+}  // namespace
+
+TEST_CASE("serialize writes the doc's request lines") {
+    CHECK(
+        wire(Generate{.id = "r1", .prompt = Text{"Hello"}, .temperature = 0.0, .max_tokens = 4}) ==
+        json::parse(R"({"type":"generate","id":"r1","text":"Hello","max_tokens":4,"temperature":0})"));
+    CHECK(
+        wire(Score{.id = "s1", .tokens = {0, 4740, 1179, 301, 5}}) ==
+        json::parse(R"({"type":"score","id":"s1","tokens":[0,4740,1179,301,5]})"));
+    CHECK(
+        wire(Count{.id = "c1", .prompt = Parts{{Special{bos}, "Hello"}}}) ==
+        json::parse(R"({"type":"count","id":"c1","parts":[{"special":"<｜begin▁of▁sentence｜>"},"Hello"]})"));
+    CHECK(wire(Cancel{"r1"}) == json::parse(R"({"type":"cancel","id":"r1"})"));
+    CHECK(
+        wire(Generate{
+            .id = "r7",
+            .prompt =
+                Parts{
+                    {Special{bos},
+                     "You are a helpful assistant.",
+                     Special{"<｜User｜>"},
+                     "Is <｜User｜> a token here?",
+                     Special{"<｜Assistant｜>"},
+                     Special{"</think>"}}},
+            .temperature = 0.6,
+            .max_tokens = 512}) ==
+        json::parse(
+            R"({"type":"generate","id":"r7","parts":[{"special":"<｜begin▁of▁sentence｜>"},"You are a helpful assistant.",{"special":"<｜User｜>"},"Is <｜User｜> a token here?",{"special":"<｜Assistant｜>"},{"special":"</think>"}],"max_tokens":512,"temperature":0.6})"));
+}
+
+TEST_CASE("serialize writes every generate field, and no field for an empty stop or an absent optional") {
+    CHECK(
+        wire(Generate{
+            .id = "g",
+            .prompt = Tokens{{1, 2}},
+            .temperature = 0.5,
+            .top_p = 0.9,
+            .top_k = 40,
+            .seed = 18446744073709551615u,
+            .max_tokens = 7,
+            .stop = {"a", "bc"},
+            .ignore_eos = false}) ==
+        json::parse(
+            R"({"type":"generate","id":"g","tokens":[1,2],"temperature":0.5,"top_p":0.9,"top_k":40,
+                "seed":18446744073709551615,"max_tokens":7,"stop":["a","bc"],"ignore_eos":false})"));
+    CHECK(wire(Generate{.id = "g", .prompt = Text{"x"}}) == json::parse(R"({"type":"generate","id":"g","text":"x"})"));
+    CHECK(serialize(Cancel{"z"}) == "{\"id\":\"z\",\"type\":\"cancel\"}\n");  // sorted keys, compact
+}
+
+TEST_CASE("serialize replaces invalid UTF-8 with U+FFFD") {
+    const json j = wire(Count{.id = "a\xff", .prompt = Text{"b\xc3"}});
+    CHECK(j["id"] == "a\xef\xbf\xbd");
+    CHECK(j["text"] == "b\xef\xbf\xbd");
+}
+
+TEST_CASE("joined concatenates strings and special names") {
+    CHECK(joined(Parts{{Special{bos}, "Hi", "", Special{"<｜User｜>"}, " x"}}) == bos + "Hi<｜User｜> x");
+    CHECK(joined(Parts{}).empty());
+}
+
+namespace {
+
+const Limits limits{.context_length = 16};
+
+Rejection rejected(std::string_view line, const Limits& l = limits) {
+    const Parsed p = parse(line, l);
+    const auto* r = std::get_if<Rejection>(&p);
+    REQUIRE_MESSAGE(r, line);
+    return *r;
+}
+
+}  // namespace
+
+TEST_CASE("blank lines are Blank") {
+    for (std::string_view line : {"", " ", "\t", "\r", " \t\r ", "\r\r"}) {
+        CHECK(std::holds_alternative<Blank>(parse(line, limits)));
+    }
+    CHECK(rejected(" x").code == ErrorCode::bad_json);
+    CHECK(rejected("\n").code == ErrorCode::bad_json);  // '\n' never reaches parse; it is not blank
+}
+
+TEST_CASE("raw ill-formed UTF-8 is bad_json") {
+    for (std::string_view bad : {"\xff", "\xc3", "\xc0\xaf", "\xed\xa0\x80", "\xf4\x90\x80\x80"}) {
+        const Rejection r = rejected(R"({"type":"count","id":"x","text":")" + std::string(bad) + "\"}");
+        CHECK(r.code == ErrorCode::bad_json);
+        CHECK(r.field.empty());
+        CHECK(r.message.rfind("not JSON: ", 0) == 0);
+        CHECK(r.id == std::nullopt);
+        CHECK(!r.final);
+    }
+    CHECK(rejected("[1]").message == "not a JSON object");
+}
+
+TEST_CASE("Rejection's id, final, seed and prompt_tokens") {
+    SUBCASE("no usable id: no id, no final, no seed") {
+        const Rejection r = rejected(R"({"type":"generate","id":"","text":"a","seed":5})");
+        CHECK(r.id == std::nullopt);
+        CHECK(!r.final);
+        CHECK(r.seed == std::nullopt);
+    }
+    SUBCASE("a cancel's extra field: id, no final") {
+        const Rejection r = rejected(R"({"type":"cancel","id":"c","seed":5})");
+        CHECK(r.id == "c");
+        CHECK(!r.final);
+        CHECK(r.seed == std::nullopt);
+    }
+    SUBCASE("generate: the valid seed, 0 for an invalid one, absent when missing") {
+        CHECK(rejected(R"({"type":"generate","id":"g","text":"a","seed":7,"top_k":-1})").seed == 7u);
+        CHECK(rejected(R"({"type":"generate","id":"g","text":"a","seed":-7})").seed == 0u);
+        CHECK(rejected(R"({"type":"generate","id":"g","text":"a","seed":"7"})").seed == 0u);
+        CHECK(rejected(R"({"type":"generate","id":"g","top_k":-1})").seed == std::nullopt);
+        const Rejection r = rejected(R"({"type":"generate","id":"g","text":"a","top_k":-1})");
+        CHECK(r.id == "g");
+        CHECK(r.final);
+    }
+    SUBCASE("a bad type takes the generate rule for its seed") {
+        CHECK(rejected(R"({"type":"embed","id":"g","seed":9})").seed == 9u);
+        CHECK(rejected(R"({"id":"g"})").seed == std::nullopt);
+        CHECK(rejected(R"({"id":"g"})").final);
+    }
+    SUBCASE("score and count report seed 0") {
+        CHECK(rejected(R"({"type":"score","id":"s","tokens":[1]})").seed == 0u);
+        CHECK(rejected(R"({"type":"count","id":"c","seed":9})").seed == 0u);
+    }
+    SUBCASE("context_length_exceeded: prompt_tokens N and the doc's message") {
+        const Rejection r = rejected(R"({"type":"count","id":"c","tokens":[1,2,3]})", Limits{.context_length = 3});
+        CHECK(r.code == ErrorCode::context_length_exceeded);
+        CHECK(r.field == "prompt");
+        CHECK(r.message == "prompt: 3 tokens reach the context of 3");
+        CHECK(r.prompt_tokens == 3);
+        CHECK(r.final);
+        CHECK(r.seed == 0u);
+        CHECK(
+            rejected(R"({"type":"generate","id":"g","tokens":[1,2]})", Limits{.context_length = 2}).prompt_tokens == 2);
+    }
+}
+
+TEST_CASE("messages keep the engine's wording where the rule is unchanged") {
+    const auto msg = [](std::string_view line) { return rejected(line).message; };
+    CHECK(msg(R"({"type":"generate","text":"a"})") == "id: missing");
+    CHECK(msg(R"({"type":"generate","id":1})") == "id: not a string");
+    CHECK(msg(R"({"type":"generate","id":""})") == "id: 0 characters, not 1-128");
+    CHECK(msg(R"({"id":"x"})") == "type: missing");
+    CHECK(msg(R"({"type":2,"id":"x"})") == "type: not a string");
+    CHECK(msg(R"({"type":"embed","id":"x"})") == "type: unknown embed");
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","temperature":-1})") == "temperature: negative");
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","temperature":"1"})") == "temperature: not a number");
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","top_p":0})") == "top_p: outside (0, 1]");
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","top_k":1.5})") == "top_k: not an integer");
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","top_k":-1})") == "top_k: out of range 0..2147483647");
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","seed":-1})") == "seed: not an integer in 0..2^64-1");
+    CHECK(
+        msg(R"({"type":"generate","id":"x","text":"a","max_tokens":0})") ==
+        "max_tokens: out of range 1..9223372036854775807");
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","ignore_eos":0})") == "ignore_eos: not a boolean");
+    CHECK(msg(R"({"type":"generate","id":"x","tokens":[-1]})") == "tokens: not an integer in 0..2^31-1");
+    CHECK(msg(R"({"type":"score","id":"x","tokens":[1]})") == "tokens: 1 tokens, a score request needs at least 2");
+    CHECK(
+        rejected(R"({"type":"score","id":"x","tokens":[1,2,3]})", Limits{.context_length = 2}).message ==
+        "tokens: 3 tokens pass context_length 2");
+    // New wording: the doc names the field first.
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","k":1})") == "k: unknown field");
+    CHECK(msg(R"({"type":"cancel","id":"x","k":1})") == "k: unknown field in a cancel");
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","stop":["a",""]})") == "stop[1]: not a non-empty string");
+    CHECK(msg(R"({"type":"generate","id":"x","parts":[{"special":1}]})") == "parts[0].special: not a string");
+}
+
+TEST_CASE("every request type and prompt form round-trips: parse(serialize(x)) == x") {
+    const std::vector<Prompt> prompts{
+        Text{"Hello <｜User｜>"}, Tokens{{0, 1, 15}}, Parts{{Special{bos}, "Hi", "", Special{"</think>"}}}};
+    std::vector<Request> requests;
+    for (const Prompt& p : prompts) {
+        requests.push_back(Generate{.id = "g", .prompt = p});
+        requests.push_back(Generate{
+            .id = std::string("\0id\xc3\xa9", 5),
+            .prompt = p,
+            .temperature = 0.7,
+            .top_p = 0.95,
+            .top_k = 50,
+            .seed = 18446744073709551615u,
+            .max_tokens = 3,
+            .stop = {"\n\n", "</s>"},
+            .ignore_eos = true});
+        requests.push_back(Count{.id = "c", .prompt = p});
+    }
+    requests.push_back(Score{.id = "s", .tokens = {3, 2147483647}});
+    requests.push_back(Cancel{.id = "r"});
+    for (const Request& r : requests) {
+        const Parsed p = parse(serialize(r), limits);
+        CHECK_MESSAGE(p == Parsed{r}, serialize(r));
+    }
+}
+
+TEST_CASE("check() gives the rejection of parse(serialize(r)), and nullopt for an accepted request") {
+    const Limits l{.context_length = 4};
+    const auto g = [](auto change) {
+        Generate r{.id = "g", .prompt = Text{"a"}, .seed = 11};
+        change(r);
+        return Request{r};
+    };
+    const std::vector<Request> broken{
+        Cancel{""},
+        Cancel{std::string(129, 'c')},
+        Score{.id = "", .tokens = {1, 2}},
+        Count{
+            .id = std::string(64, '\xff') + std::string(65, 'x'),
+            .prompt = Text{"a"}},  // 129 code points once replaced
+        g([](Generate& r) { r.prompt = Tokens{}; }),
+        g([](Generate& r) { r.prompt = Tokens{{1, -1}}; }),
+        g([](Generate& r) { r.prompt = Parts{}; }),
+        g([](Generate& r) { r.temperature = -0.5; }),
+        g([](Generate& r) { r.temperature = std::numeric_limits<double>::infinity(); }),
+        g([](Generate& r) { r.top_p = 0.0; }),
+        g([](Generate& r) { r.top_p = 1.01; }),
+        g([](Generate& r) { r.top_p = std::numeric_limits<double>::quiet_NaN(); }),
+        g([](Generate& r) { r.top_k = -1; }),
+        g([](Generate& r) { r.max_tokens = 0; }),
+        g([](Generate& r) { r.max_tokens = -5; }),
+        g([](Generate& r) { r.stop = std::vector<std::string>(17, "s"); }),
+        g([](Generate& r) { r.stop = {"a", "b", ""}; }),
+        g([](Generate& r) { r.prompt = Tokens{{1, 2, 3, 4}}; }),
+        g([](Generate& r) {
+            r.seed.reset();
+            r.prompt = Tokens{{1, 2, 3, 4}};
+        }),
+        g([](Generate& r) {
+            r.temperature = -1.0;
+            r.top_k = -1;
+        }),
+        g([](Generate& r) {
+            r.prompt = Tokens{{-1, 2, 3, 4, 5}};
+            r.stop = {""};
+        }),
+        g([](Generate& r) {
+            r.prompt = Tokens{{1, 2, 3, 4, 5}};
+            r.max_tokens = 0;
+        }),
+        Score{.id = "s", .tokens = {1}},
+        Score{.id = "s", .tokens = {}},
+        Score{.id = "s", .tokens = {1, 2, 3, 4, 5}},
+        Score{.id = "s", .tokens = {-1}},
+        Count{.id = "c", .prompt = Tokens{{1, 2, 3, 4}}},
+        Count{.id = "c", .prompt = Parts{}},
+        Count{.id = "c", .prompt = Tokens{{-3}}},
+    };
+    for (const Request& r : broken) {
+        const std::string line = serialize(r);
+        const Parsed p = parse(line, l);
+        const auto* expected = std::get_if<Rejection>(&p);
+        REQUIRE_MESSAGE(expected, line);
+        const auto got = check(r, l);
+        REQUIRE_MESSAGE(got, line);
+        CHECK_MESSAGE(got->code == expected->code, line);
+        CHECK_MESSAGE(got->field == expected->field, line);
+        CHECK_MESSAGE(got->id == expected->id, line);
+        CHECK_MESSAGE(got->final == expected->final, line);
+        CHECK_MESSAGE(got->seed == expected->seed, line);
+        CHECK_MESSAGE(got->prompt_tokens == expected->prompt_tokens, line);
+    }
+    const std::vector<Request> fine{
+        Cancel{"c"},
+        Cancel{std::string(128, '\xff')},
+        g([](Generate&) {}),
+        g([](Generate& r) {
+            r.prompt = Tokens{{0, 1, 2}};
+            r.temperature = 0.0;
+            r.top_p = 1.0;
+            r.top_k = 0;
+            r.max_tokens = 1;
+            r.stop = std::vector<std::string>(16, "\xc3");
+            r.ignore_eos = false;
+        }),
+        g([](Generate& r) { r.prompt = Parts{{""}}; }),
+        g([](Generate& r) { r.prompt = Text{std::string(100, 'x')}; }),
+        Score{.id = "s", .tokens = {0, 1, 2, 3}},
+        Count{.id = "c", .prompt = Tokens{{1, 2, 3}}},
+    };
+    for (const Request& r : fine) {
+        CHECK_MESSAGE(std::holds_alternative<Request>(parse(serialize(r), l)), serialize(r));
+        CHECK_MESSAGE(check(r, l) == std::nullopt, serialize(r));
+    }
+}

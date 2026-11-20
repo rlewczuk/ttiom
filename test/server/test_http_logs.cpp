@@ -81,6 +81,9 @@ TEST_SUITE("http") {
         REQUIRE(c.read_response().status == 404);
         REQUIRE(c.send("GET /events HTTP/1.1\r\n\r\n"));
         REQUIRE(c.read_response().status == 200);
+        // An access line follows its response: wait for the first connection's lines before
+        // starting the second, so the lines below keep their order.
+        REQUIRE(f.wait_log("access", 4).size() == 4);
         {
             TestClient bad(f.port());
             REQUIRE(bad.send("BROKEN\r\n\r\n"));

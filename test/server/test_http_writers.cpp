@@ -165,10 +165,36 @@ TEST_SUITE("http") {
         CHECK(errors[3].at("message") == "late");
         const auto access = f.wait_log("access", 8);
         REQUIRE(access.size() == 8);
-        CHECK(access[6].at("path") == "/throw-after");
-        CHECK(access[6].at("aborted") == true);
-        CHECK(access[7].at("aborted") == true);
-        CHECK_FALSE(access[0].contains("aborted"));
-        CHECK(access[0].at("error_code") == "internal_error");
+        // An access line is logged after its response is written, so lines of different
+        // connections come in any order: match them by path.
+        const auto with_path = [&access](const std::string& path) {
+            std::vector<nlohmann::json> out;
+            for (const auto& a : access) {
+                if (a.at("path") == path) {
+                    out.push_back(a);
+                }
+            }
+            return out;
+        };
+        for (const char* path : {"/throw-after", "/unfinished"}) {
+            CAPTURE(path);
+            const auto lines = with_path(path);
+            REQUIRE(lines.size() == 1);
+            CHECK(lines[0].at("status") == 200);
+            CHECK(lines[0].value("aborted", false));
+        }
+        for (const char* path : {"/nothing", "/throw", "/throw-int"}) {
+            CAPTURE(path);
+            const auto lines = with_path(path);
+            REQUIRE(lines.size() == 1);
+            CHECK(lines[0].at("status") == 500);
+            CHECK(lines[0].at("error_code") == "internal_error");
+            CHECK_FALSE(lines[0].contains("aborted"));
+        }
+        const auto echoes = with_path("/echo");
+        CHECK(echoes.size() == 3);
+        for (const auto& e : echoes) {
+            CHECK_FALSE(e.contains("aborted"));
+        }
     }
 }

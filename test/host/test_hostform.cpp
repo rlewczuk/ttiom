@@ -24,6 +24,7 @@
 #include "host/iq2xs_form.hpp"
 #include "host_test.hpp"
 #include "record_fixture.hpp"
+#include "sweep_harness.hpp"
 #include "synthetic.hpp"
 #include "ttiom/host/cold_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
@@ -87,6 +88,12 @@ std::vector<ColdPick> with_marks(std::vector<ColdPick> picks, Marks& marks) {
     return picks;
 }
 
+// The Slots of RecordModel's layer.
+th::Slots slots_of(int layer) {
+    const auto& model = th::RecordModel::get();
+    return th::Slots({model.rec(layer), [layer](int e) { return th::RecordModel::get().record(layer, e); }}, kExperts);
+}
+
 std::vector<int> experts_of(const th::Batch& b) {
     std::vector<int> e;
     for (const auto& p : b.picks) {
@@ -101,65 +108,6 @@ struct Named {
     const char* name;
     th::Batch batch;
 };
-
-// Host Cache slots of the Offline Experts: one 4 KiB-aligned buffer per expert, poisoned with 0xFF (NaN scales) until
-// its record is copied in, and their landed marks.
-class Slots {
-public:
-    explicit Slots(int layer) : layer_(layer), marks_(false) {
-        for (int e = 0; e < kExperts; ++e) {
-            slot_[static_cast<std::size_t>(e)] = std::make_unique<th::AlignedBytes>(th::RecordModel::get().rec(layer));
-        }
-    }
-    std::byte* slot(int s) { return slot_[static_cast<std::size_t>(s)]->data(); }
-    std::atomic<bool>& mark(int s) { return marks_.m[static_cast<std::size_t>(s)]; }
-    void poison(int s) {
-        std::memset(slot(s), 0xFF, th::RecordModel::get().rec(layer_));
-        mark(s).store(false);
-    }
-    // The expert's record into slot s, then its mark (release).
-    void land(int s, int expert) {
-        const auto& model = th::RecordModel::get();
-        std::memcpy(slot(s), model.record(layer_, expert), model.rec(layer_));
-        mark(s).store(true, std::memory_order_release);
-    }
-
-private:
-    int layer_;
-    std::array<std::unique_ptr<th::AlignedBytes>, kExperts> slot_;
-    Marks marks_;
-};
-
-// The picks of the experts in offline read from their own slot (slot e for expert e, poisoned) with its mark; the
-// rest resident.
-std::vector<ColdPick> split_picks(
-    const std::vector<ColdPick>& resident, Slots& slots, const std::vector<int>& offline) {
-    auto picks = resident;
-    for (const int e : offline) {
-        slots.poison(e);
-    }
-    for (auto& p : picks) {
-        if (std::find(offline.begin(), offline.end(), p.expert) != offline.end()) {
-            p.record = slots.slot(p.expert);
-            p.landed = &slots.mark(p.expert);
-        }
-    }
-    return picks;
-}
-
-// A thread that, once go is set, lands the experts of order into their slots, 0-200 µs apart.
-std::thread arrive(Slots& slots, std::vector<int> order, std::uint64_t seed, const std::atomic<bool>& go) {
-    return std::thread([&slots, order = std::move(order), seed, &go] {
-        th::Rng rng(seed);
-        while (!go.load(std::memory_order_acquire)) {
-            std::this_thread::yield();
-        }
-        for (const int e : order) {
-            std::this_thread::sleep_for(std::chrono::microseconds(rng.below(201)));
-            slots.land(e, e);
-        }
-    });
-}
 
 // 4 rows over the 6 experts 1, 3, 6, 8, 11 and 14, every expert in 1 to 3 rows.
 th::Batch six_experts_batch() {
@@ -182,62 +130,6 @@ th::Batch six_experts_batch() {
     }
     return b;
 }
-
-// The fake Reader behind WaveReads::submit: it records *mark at each call, hands the read to its thread through a
-// fixed array (no allocation, never blocks), and the thread lands read.expert into slot read.token.
-class FakeReader {
-public:
-    static constexpr int kMax = 8;
-    explicit FakeReader(Slots& slots) : slots_(slots), thread_([this] { serve(); }) {}
-    ~FakeReader() {
-        stop_.store(true);
-        thread_.join();
-    }
-    FakeReader(const FakeReader&) = delete;
-    FakeReader& operator=(const FakeReader&) = delete;
-
-    WaveReads hook(std::span<const WaveRead> reads) { return {reads, &FakeReader::submit, this}; }
-    int calls() const { return n_.load(); }
-    bool mark_at_call(int i) const { return mark_at_call_[static_cast<std::size_t>(i)]; }
-    void reset() {
-        for (int i = 0; i < n_.load(); ++i) {
-            queue_[static_cast<std::size_t>(i)].store(nullptr);
-        }
-        served_.store(0);
-        n_.store(0);
-    }
-
-private:
-    static void submit(void* ctx, const WaveRead& read) {
-        auto& r = *static_cast<FakeReader*>(ctx);
-        const int i = r.n_.fetch_add(1);
-        if (i < kMax) {
-            r.mark_at_call_[static_cast<std::size_t>(i)] = read.mark->load();
-            r.queue_[static_cast<std::size_t>(i)].store(&read, std::memory_order_release);
-        }
-    }
-    void serve() {
-        while (!stop_.load()) {
-            const int i = served_.load();
-            const WaveRead* read =
-                i < kMax ? queue_[static_cast<std::size_t>(i)].load(std::memory_order_acquire) : nullptr;
-            if (read == nullptr) {
-                std::this_thread::yield();
-                continue;
-            }
-            served_.store(i + 1);
-            slots_.land(static_cast<int>(read->token), read->expert);
-        }
-    }
-
-    Slots& slots_;
-    std::array<std::atomic<const WaveRead*>, kMax> queue_{};
-    std::array<bool, kMax> mark_at_call_{};
-    std::atomic<int> n_{0};
-    std::atomic<int> served_{0};  // reset only while no job runs
-    std::atomic<bool> stop_{false};
-    std::thread thread_;
-};
 
 }  // namespace
 
@@ -344,7 +236,7 @@ TEST_SUITE("hostform") {
         CHECK(th::same_bits(want, run_cold(layer, b)));
         ThreadPool jittered(ThreadPoolOptions{th::first_cpus(14), 2000, 200});
         auto kj = kernel_on(jittered);
-        Slots slots(layer);
+        th::Slots slots = slots_of(layer);
         th::Rng rng(712);
         for (HostKernel* k : {k14.get(), kj.get()}) {
             int same = 0;
@@ -361,9 +253,9 @@ TEST_SUITE("hostform") {
                     for (std::size_t i = arrival.size(); i > 1; --i) {
                         std::swap(arrival[i - 1], arrival[rng.below(i)]);
                     }
-                    const auto picks = split_picks(resident, slots, offline);
+                    const auto picks = th::split_picks(resident, slots, offline);
                     std::atomic<bool> go{false};
-                    std::thread t = arrive(slots, arrival, rng.next(), go);
+                    std::thread t = th::arrive(slots, arrival, rng.next(), go);
                     std::vector<float> y(want.size(), 123.0F);
                     k->start(layer, b.x, b.n_rows, picks, y, -1, {});
                     go.store(true, std::memory_order_release);
@@ -391,8 +283,8 @@ TEST_SUITE("hostform") {
             std::chrono::milliseconds(50), 4 * (plain.done - plain.start));
 
         const int last = experts_of(b).back();
-        Slots slots(layer);
-        const auto picks = split_picks(resident, slots, {last});
+        th::Slots slots = slots_of(layer);
+        const auto picks = th::split_picks(resident, slots, {last});
         std::chrono::steady_clock::time_point set_at;
         std::vector<float> y(want.size(), 123.0F);
         const auto t0 = std::chrono::steady_clock::now();
@@ -418,8 +310,8 @@ TEST_SUITE("hostform") {
         const auto resident = th::with_records(b.picks, layer);
         auto k = kernel_on(pool_of(14));
         const auto want = run_kernel(*k, layer, b, resident);
-        Slots slots(layer);
-        FakeReader reader(slots);
+        th::Slots slots = slots_of(layer);
+        th::FakeReader reader(slots);
         struct Case {
             const char* name;
             std::vector<std::vector<int>> chains;  // per slot: its experts in order; slot = the first one's id
@@ -465,8 +357,8 @@ TEST_SUITE("hostform") {
         const th::Batch b = six_experts_batch();
         const int layer = 0;
         auto k = kernel_on(pool_of(14));
-        Slots slots(layer);
-        FakeReader reader(slots);
+        th::Slots slots = slots_of(layer);
+        th::FakeReader reader(slots);
         // slot 3 holds 3, then 8
         auto picks = th::with_records(b.picks, layer);
         for (auto& p : picks) {
@@ -513,8 +405,8 @@ TEST_SUITE("hostform") {
         const int layer = 1;
         auto k = kernel_on(pool_of(14));
         const auto resident = th::with_records(b.picks, layer);
-        Slots slots(layer);
-        FakeReader reader(slots);
+        th::Slots slots = slots_of(layer);
+        th::FakeReader reader(slots);
         std::vector<float> y(static_cast<std::size_t>(b.n_rows) * th::hidden);
         const auto want = run_kernel(*k, layer, b, resident);  // warm: the first run's lazy state
 
@@ -523,9 +415,9 @@ TEST_SUITE("hostform") {
         k->wait();
         CHECK(th::stop_counting_allocations() == 0);
 
-        const auto marked = split_picks(resident, slots, {6, 14});
+        const auto marked = th::split_picks(resident, slots, {6, 14});
         std::atomic<bool> go{false};
-        std::thread t = arrive(slots, {14, 6}, 713, go);
+        std::thread t = th::arrive(slots, {14, 6}, 713, go);
         th::start_counting_allocations();
         k->start(layer, b.x, b.n_rows, marked, y, -1, {});
         go.store(true, std::memory_order_release);

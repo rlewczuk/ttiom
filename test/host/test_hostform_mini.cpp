@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The IQ2_XS Host Form on the mini Model Directory's Host Pack (ctest fixture convert_mini_dir): locate and slot sizes
+// The IQ2_XS and MXFP4 Host Forms on the mini Model Directory (ctest fixture convert_mini_dir): locate and slot sizes
 // on real file offsets, and make_host_form's and make_kernel's refusals.
 
 #include <doctest/doctest.h>
@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "host/cpu_features.hpp"
 #include "host_test.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/loader/model_dir.hpp"
@@ -116,7 +117,6 @@ TEST_SUITE("hostform_mini") {
         } catch (const std::invalid_argument& e) {
             CHECK(std::string(e.what()).find("5,120 × 2,304") != std::string::npos);
         }
-        CHECK_THROWS_AS((void)ttiom::host::make_host_form(FormKind::mxfp4, dir), std::runtime_error);
     }
 
     TEST_CASE("make_host_form(iq2_xs) throws std::runtime_error without a Host Pack") {
@@ -127,5 +127,41 @@ TEST_SUITE("hostform_mini") {
             (void)ttiom::host::make_host_form(FormKind::iq2_xs, dir),
             doctest::Contains("iq2_xs needs host-pack.gguf"),
             std::runtime_error);
+    }
+
+    TEST_CASE(
+        "the MXFP4 form locates every Coded Pack region without a Host Pack; make_kernel and the CPU check refuse") {
+        namespace hd = ttiom::host::detail;
+        const NoHostPackDir copy;
+        const ttiom::ModelDir dir = ttiom::ModelDir::open(copy.dir, ttiom::MapMode::none, mini_shape());
+        REQUIRE_FALSE(dir.has_host_pack());
+        const auto form = ttiom::host::make_host_form(FormKind::mxfp4, dir);
+        CHECK(form->kind() == FormKind::mxfp4);
+        CHECK(form->slots_hold_coded_form());
+        const ttiom::CodedPack& pack = dir.coded_pack();
+        int checked = 0;
+        for (int l = 0; l < pack.layers(); ++l) {
+            for (int e = 0; e < pack.experts(); ++e) {
+                const ttiom::CodedExpert& x = pack.expert(l, e);
+                const ttiom::FileRange want{
+                    static_cast<std::uint32_t>(ttiom::reader::Pack::coded), x.bytes.offset, x.bytes.size};
+                checked += form->locate(l, e) == want && form->slot_bytes(l, e) == pad(x.bytes.size) ? 1 : 0;
+            }
+        }
+        CHECK(checked == pack.layers() * pack.experts());
+        CHECK(checked > 0);
+        ThreadPool pool(ThreadPoolOptions{th::first_cpus(1)});
+        CHECK_THROWS_WITH_AS(
+            (void)form->make_kernel(pool, 32), doctest::Contains("5,120 × 2,304"), std::invalid_argument);
+        for (const char* feature : {"AVX512_BF16", "AVX512DQ"}) {
+            CAPTURE(feature);
+            hd::CpuFeatures fake = hd::detect_cpu_features();
+            (std::string(feature) == "AVX512_BF16" ? fake.avx512bf16 : fake.avx512dq) = false;
+            const hd::ScopedCpuFeatures scoped(fake);
+            CHECK_THROWS_WITH_AS(
+                (void)ttiom::host::make_host_form(FormKind::mxfp4, dir),
+                doctest::Contains(feature),
+                std::runtime_error);
+        }
     }
 }

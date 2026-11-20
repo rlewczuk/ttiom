@@ -5,6 +5,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstring>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <vector>
 
@@ -17,7 +20,230 @@ std::chrono::steady_clock::time_point at(std::int64_t ticks) {
     return std::chrono::steady_clock::time_point(std::chrono::steady_clock::duration(ticks));
 }
 
+// The array sizes in member order (row_start_ .. slot_weight_).
+std::array<std::size_t, 14> table_sizes(int max_rows, int max_picks, int max_experts) {
+    const auto mr = static_cast<std::size_t>(max_rows);
+    const auto mp = static_cast<std::size_t>(max_picks);
+    const auto me = static_cast<std::size_t>(max_experts);
+    return {
+        (mr + 1) * sizeof(int),
+        mr * sizeof(std::int32_t),
+        mp * sizeof(int),
+        (me + 1) * sizeof(int),
+        me * sizeof(int),
+        me * sizeof(const std::byte*),
+        me * sizeof(const std::atomic<bool>*),
+        me * sizeof(int),
+        me * sizeof(std::uint8_t),
+        me * sizeof(int),
+        me * sizeof(const std::atomic<bool>*),
+        me * sizeof(SweepWave),
+        mp * sizeof(std::int32_t),
+        mp * sizeof(float)};
+}
+
+std::size_t rounded(std::size_t bytes) { return (std::max<std::size_t>(bytes, 1) + 63) / 64 * 64; }
+
 }  // namespace
+
+Scratch::Scratch(std::size_t bytes) {
+    bytes = rounded(bytes);
+    p_ = ::operator new(bytes, std::align_val_t{64});
+    std::memset(p_, 0, bytes);
+}
+
+Scratch::~Scratch() {
+    if (p_ != nullptr) {
+        ::operator delete(p_, std::align_val_t{64});
+    }
+}
+
+PickTable::PickTable(std::string who, int max_rows, int max_picks, int max_experts) :
+    who_(std::move(who)), max_rows_(max_rows), max_picks_(max_picks), max_experts_(max_experts) {
+    const auto z = table_sizes(max_rows, max_picks, max_experts);
+    Scratch* arrays[] = {
+        &row_start_,
+        &row_group_,
+        &by_row_,
+        &exp_start_,
+        &exp_fill_,
+        &exp_record_,
+        &exp_landed_,
+        &exp_active_,
+        &exp_wave_,
+        &active_,
+        &active_landed_,
+        &waves_,
+        &slot_row_,
+        &slot_weight_};
+    for (std::size_t i = 0; i < z.size(); ++i) {
+        *arrays[i] = Scratch(z[i]);
+        bytes_ += rounded(z[i]);
+    }
+}
+
+std::size_t PickTable::bytes_for(int max_rows, int max_picks, int max_experts) {
+    std::size_t n = 0;
+    for (const std::size_t b : table_sizes(max_rows, max_picks, max_experts)) {
+        n += rounded(b);
+    }
+    return n;
+}
+
+int PickTable::max_picks_for(const std::string& who, int max_rows, int expert_used_count) {
+    const std::int64_t picks = std::int64_t{std::max(max_rows, 1)} * std::max(expert_used_count, 1);
+    if (picks > std::numeric_limits<int>::max()) {
+        throw std::invalid_argument(
+            who + ": max_rows " + std::to_string(max_rows) + " × expert_used_count " +
+            std::to_string(expert_used_count) + " = " + std::to_string(picks) + " picks overflow int");
+    }
+    return static_cast<int>(picks);
+}
+
+void PickTable::invalid(const std::string& what) const { throw std::invalid_argument(who_ + ": " + what); }
+
+int PickTable::prepare(
+    int layer,
+    int n_layers,
+    std::span<const float> x,
+    int n_rows,
+    std::span<const ColdPick> picks,
+    std::span<float> y,
+    int hidden) {
+    if (layer < 0 || layer >= n_layers) {
+        invalid("layer " + std::to_string(layer) + " is out of range");
+    }
+    if (n_rows < 0 || n_rows > max_rows_) {
+        invalid("n_rows " + std::to_string(n_rows) + " is outside [0, " + std::to_string(max_rows_) + "]");
+    }
+    const std::size_t values = static_cast<std::size_t>(n_rows) * static_cast<std::size_t>(hidden);
+    if (x.size() < values || y.size() < values) {
+        invalid("x and y must hold n_rows × " + std::to_string(hidden) + " values");
+    }
+    if (picks.size() > static_cast<std::size_t>(max_picks_)) {
+        invalid(std::to_string(picks.size()) + " picks exceed the capacity of " + std::to_string(max_picks_));
+    }
+    const int n_experts = max_experts_;
+    const int n_picks = static_cast<int>(picks.size());
+    int* rs = row_start_.as<int>();
+    int* es = exp_start_.as<int>();
+    int* fill = exp_fill_.as<int>();
+    int* order = by_row_.as<int>();
+    auto* rg = row_group_.as<std::int32_t>();
+    auto** rec = exp_record_.as<const std::byte*>();
+    auto** landed = exp_landed_.as<const std::atomic<bool>*>();
+    std::fill(rs, rs + n_rows + 1, 0);
+    std::fill(rg, rg + n_rows, -1);
+    std::fill(es, es + n_experts + 1, 0);
+    for (const ColdPick& p : picks) {
+        if (p.row < 0 || p.row >= n_rows) {
+            invalid("pick row " + std::to_string(p.row) + " is outside [0, " + std::to_string(n_rows) + ")");
+        }
+        if (p.expert < 0 || p.expert >= n_experts) {
+            invalid("pick expert " + std::to_string(p.expert) + " is outside [0, " + std::to_string(n_experts) + ")");
+        }
+        if (p.group < 0) {
+            invalid("pick group " + std::to_string(p.group) + " is negative");
+        }
+        if (p.record == nullptr) {
+            invalid(
+                "the pick (row " + std::to_string(p.row) + ", expert " + std::to_string(p.expert) + ") has no record");
+        }
+        if (rg[p.row] < 0) {
+            rg[p.row] = p.group;
+        } else if (rg[p.row] != p.group) {
+            invalid(
+                "row " + std::to_string(p.row) + " has picks of groups " + std::to_string(rg[p.row]) + " and " +
+                std::to_string(p.group));
+        }
+        if (es[p.expert + 1] == 0) {
+            rec[p.expert] = p.record;
+            landed[p.expert] = p.landed;
+        } else if (rec[p.expert] != p.record || landed[p.expert] != p.landed) {
+            invalid("the picks of expert " + std::to_string(p.expert) + " differ in record or landed");
+        }
+        ++rs[p.row + 1];
+        ++es[p.expert + 1];
+    }
+    // Counting sort by row, then a stable one by expert: slots in (expert, row) order.
+    for (int r = 0; r < n_rows; ++r) {
+        rs[r + 1] += rs[r];
+    }
+    for (int i = 0; i < n_picks; ++i) {
+        order[rs[picks[static_cast<std::size_t>(i)].row]++] = i;
+    }
+    for (int e = 0; e < n_experts; ++e) {
+        es[e + 1] += es[e];
+        fill[e] = es[e];
+    }
+    auto* srow = slot_row_.as<std::int32_t>();
+    auto* sweight = slot_weight_.as<float>();
+    for (int i = 0; i < n_picks; ++i) {
+        const ColdPick& p = picks[static_cast<std::size_t>(order[i])];
+        const int s = fill[p.expert]++;
+        if (s > es[p.expert] && srow[s - 1] == p.row) {
+            invalid(
+                "the pick (row " + std::to_string(p.row) + ", expert " + std::to_string(p.expert) +
+                ") is listed twice");
+        }
+        srow[s] = p.row;
+        sweight[s] = p.weight;
+    }
+    n_active_ = 0;
+    int* act = active_.as<int>();
+    int* act_of = exp_active_.as<int>();
+    auto** act_landed = active_landed_.as<const std::atomic<bool>*>();
+    for (int e = 0; e < n_experts; ++e) {
+        act_of[e] = -1;
+        if (es[e + 1] > es[e]) {
+            act_of[e] = n_active_;
+            act_landed[n_active_] = landed[e];
+            act[n_active_++] = e;
+        }
+    }
+    return n_picks;
+}
+
+int PickTable::prepare_waves(const WaveReads& waves) {
+    if (waves.reads.empty()) {
+        return 0;
+    }
+    if (waves.submit == nullptr) {
+        invalid("waves without a submit");
+    }
+    const int* act_of = exp_active_.as<int>();
+    const auto* const* rec = exp_record_.as<const std::byte*>();
+    const auto* const* landed = exp_landed_.as<const std::atomic<bool>*>();
+    auto* used = exp_wave_.as<std::uint8_t>();  // bit 0: an after, bit 1: an expert
+    std::fill(used, used + max_experts_, std::uint8_t{0});
+    auto* out = waves_.as<SweepWave>();
+    int n = 0;
+    for (const WaveRead& w : waves.reads) {
+        const auto what = [&w] {  // only on a refusal: start allocates nothing
+            return "the wave read (after " + std::to_string(w.after) + ", expert " + std::to_string(w.expert) + ") ";
+        };
+        const auto picked = [&](int e) { return e >= 0 && e < max_experts_ && act_of[e] >= 0; };
+        if (!picked(w.after) || !picked(w.expert)) {
+            invalid(what() + "names an expert without picks");
+        }
+        if (w.after >= w.expert) {
+            invalid(what() + "needs after < expert");
+        }
+        if ((used[w.after] & 1U) != 0 || (used[w.expert] & 2U) != 0) {
+            invalid(what() + "repeats an after or an expert");
+        }
+        if (w.mark == nullptr || landed[w.expert] != w.mark) {
+            invalid(what() + "has a mark that is not the expert's landed");
+        }
+        if (rec[w.expert] != rec[w.after]) {
+            invalid(what() + "has an expert whose record is not after's");
+        }
+        used[w.after] |= 1U;
+        used[w.expert] |= 2U;
+        out[n++] = SweepWave{act_of[w.after], act_of[w.expert], &w};
+    }
+    return n;
+}
 
 // Claims: gate + up of active expert a by fetch_add on its next (after its landed mark loads true, acquire, and for a
 // wave's expert its submitted flag first); its gu_done counts the units ended (release). Down: one word per block,

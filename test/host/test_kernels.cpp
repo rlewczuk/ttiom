@@ -9,10 +9,12 @@
 #include <cstring>
 #include <limits>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include "host/cpu_features.hpp"
 #include "host/ggml/iq_vec_dot.h"
 #include "host/kernels.hpp"
 #include "host_test.hpp"
@@ -265,6 +267,37 @@ int vec_dot_mismatches(int type, int k, std::uint64_t seed) {
 }  // namespace
 
 TEST_SUITE("kernels") {
+    TEST_CASE(
+        "the MXFP4 CPU check names the first missing of AVX512 F, BW, DQ, VL and BF16, and not VNNI or VPOPCNTDQ") {
+        hd::CpuFeatures all;
+        all.avx512f = all.avx512bw = all.avx512dq = all.avx512vl = all.avx512bf16 = true;
+        CHECK(hd::missing_mxfp4_cpu_feature(all) == nullptr);
+        const std::pair<bool hd::CpuFeatures::*, const char*> needed[] = {
+            {&hd::CpuFeatures::avx512f, "AVX512F"},
+            {&hd::CpuFeatures::avx512bw, "AVX512BW"},
+            {&hd::CpuFeatures::avx512dq, "AVX512DQ"},
+            {&hd::CpuFeatures::avx512vl, "AVX512VL"},
+            {&hd::CpuFeatures::avx512bf16, "AVX512_BF16"},
+        };
+        for (const auto& [flag, name] : needed) {
+            CAPTURE(name);
+            hd::CpuFeatures f = all;
+            f.*flag = false;
+            REQUIRE(hd::missing_mxfp4_cpu_feature(f) != nullptr);
+            CHECK(std::string(hd::missing_mxfp4_cpu_feature(f)) == name);
+            const hd::ScopedCpuFeatures scoped(f);
+            const std::string want = std::string("who: the CPU lacks ") + name;
+            CHECK_THROWS_WITH_AS(
+                hd::require_mxfp4_cpu_features("who"), doctest::Contains(want.c_str()), std::runtime_error);
+        }
+        hd::CpuFeatures no_bf16 = all;
+        no_bf16.avx512bf16 = false;
+        no_bf16.avx512dq = false;
+        CHECK(std::string(hd::missing_mxfp4_cpu_feature(no_bf16)) == "AVX512DQ");
+        const hd::ScopedCpuFeatures scoped(all);  // no VNNI, VPOPCNTDQ, AVX2
+        CHECK_NOTHROW(hd::require_mxfp4_cpu_features("who"));
+    }
+
     TEST_CASE(
         "the own vec_dot kernels give ggml's vec_dot bits: 1-64 rows, K 256/2304/5120, column ranges, accumulate") {
         for (const int type : all_types) {

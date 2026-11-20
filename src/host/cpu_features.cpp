@@ -48,6 +48,8 @@ CpuFeatures detect_cpu_features() {
         f.fma = fma;
         f.f16c = f16c;
     }
+    unsigned a71 = 0, b71 = 0, c71 = 0, d71 = 0;
+    const bool leaf71 = a7 >= 1 && __get_cpuid_count(7, 1, &a71, &b71, &c71, &d71) != 0;
     if (zmm_saved) {
         f.avx512f = bit(b7, 16);
         f.avx512dq = bit(b7, 17);
@@ -55,6 +57,7 @@ CpuFeatures detect_cpu_features() {
         f.avx512vl = bit(b7, 31);
         f.avx512vnni = bit(c7, 11);
         f.avx512vpopcntdq = bit(c7, 14);
+        f.avx512bf16 = leaf71 && bit(a71, 5);
     }
     return f;
 }
@@ -85,6 +88,29 @@ void require_cpu_features(const char* who) {
     if (const char* missing = missing_cpu_feature(cpu_features())) {
         throw std::runtime_error(
             std::string(who) + ": the CPU lacks " + missing + ", which the Host Variant kernels are compiled for");
+    }
+}
+
+const char* missing_mxfp4_cpu_feature(const CpuFeatures& f) {
+    const std::pair<bool, const char*> needed[] = {
+        {f.avx512f, "AVX512F"},
+        {f.avx512bw, "AVX512BW"},
+        {f.avx512dq, "AVX512DQ"},
+        {f.avx512vl, "AVX512VL"},
+        {f.avx512bf16, "AVX512_BF16"},
+    };
+    for (const auto& [present, name] : needed) {
+        if (!present) {
+            return name;
+        }
+    }
+    return nullptr;
+}
+
+void require_mxfp4_cpu_features(const char* who) {
+    if (const char* missing = missing_mxfp4_cpu_feature(cpu_features())) {
+        throw std::runtime_error(
+            std::string(who) + ": the CPU lacks " + missing + ", which the MXFP4 kernel is compiled for");
     }
 }
 

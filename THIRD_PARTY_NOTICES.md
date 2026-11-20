@@ -323,6 +323,13 @@ https://github.com/ggml-org/llama.cpp
   from `ggml/src/ggml-quants.c` at the same commit, unchanged, as the test
   oracle's weights; `test/host/ggml/ref_dequant.h` declares them from
   `ggml/src/ggml-quants.h`, with C linkage and void pointers for the blocks.
+- `test/host/ggml/ref_mxfp4.c` copies `quantize_row_q8_0_ref` from
+  `ggml/src/ggml-quants.c` and `ggml_vec_dot_mxfp4_q8_0_generic` from
+  `ggml/src/ggml-cpu/quants.c` at the same commit, unchanged, as the reference
+  of the MXFP4 kernel's ggml check, with the helpers they use from `ggml.h`,
+  `ggml-impl.h` (the fp32 to fp16 and E8M0 conversions) and `quants.c`; only the
+  includes differ, and its header names the source lines. `ref_mxfp4.h`
+  declares them with C linkage and void pointers for the blocks.
 - `ggml/src/ggml-quants.c` `quantize_row_q8_K_ref` and `nearest_int`, at the
   same commit → `quantize_q8_k` in `python/src/ttiom/ref/ista.py`: ported to
   torch over blocks of 256 values in float32, without `bsums`.

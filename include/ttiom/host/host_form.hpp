@@ -82,7 +82,8 @@ public:
 };
 
 // The one choice point: host.form, once at startup, right after ModelDir::open. The form refers into dir, which must
-// outlive it. Throws std::runtime_error for iq2_xs without the Host Pack, and for mxfp4 (MXFP4-FFN).
+// outlive it. Throws std::runtime_error for iq2_xs without the Host Pack, and for mxfp4 on a CPU without the MXFP4
+// kernel's set (AVX-512 F, BW, DQ, VL and AVX512_BF16), naming the first missing one.
 std::unique_ptr<HostForm> make_host_form(FormKind kind, const ModelDir& dir);
 
 }  // namespace ttiom::host

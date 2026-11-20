@@ -17,6 +17,7 @@ struct CpuFeatures {
     bool avx512vl = false;
     bool avx512vnni = false;
     bool avx512vpopcntdq = false;
+    bool avx512bf16 = false;
 };
 
 CpuFeatures detect_cpu_features();  // cpuid and xgetbv (the OS must save the registers)
@@ -27,6 +28,10 @@ const char* missing_cpu_feature(const CpuFeatures& f);
 
 // Throws std::runtime_error naming the missing feature when cpu_features() lacks one.
 void require_cpu_features(const char* who);
+
+// The MXFP4 kernel's set (AVX-512 F, BW, DQ, VL and AVX512_BF16): the name of the first f lacks, or null.
+const char* missing_mxfp4_cpu_feature(const CpuFeatures& f);
+void require_mxfp4_cpu_features(const char* who);
 
 // Tests only: cpu_features() returns fake while this object lives. Not thread-safe.
 class ScopedCpuFeatures {

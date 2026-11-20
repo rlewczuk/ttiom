@@ -10,6 +10,8 @@ add_executable(test_hostexp
         ffn_fixture.cpp
         ffn_fixture.hpp
         meta_gguf.hpp
+        mxfp4_fixture.cpp
+        mxfp4_fixture.hpp
         test_determinism.cpp
         test_ffn.cpp
         test_hostform.cpp
@@ -18,17 +20,22 @@ add_executable(test_hostexp
         host_test.hpp
         ggml/ref_dequant.c
         ggml/ref_dequant.h
+        ggml/ref_mxfp4.c
+        ggml/ref_mxfp4.h
         oracle.cpp
         oracle.hpp
         record_fixture.cpp
         record_fixture.hpp
         synthetic.hpp
+        sweep_harness.hpp
         test_kernels.cpp
+        test_mxfp4.cpp
+        test_mxfp4_model.cpp
         test_thread_pool.cpp
 )
 
-# The oracle's copied dequantizers use src/host/ggml's ggml-common.h and shim.
-set_source_files_properties(ggml/ref_dequant.c
+# The oracle's copied dequantizers and the MXFP4 check's reference use src/host/ggml's ggml-common.h and shim.
+set_source_files_properties(ggml/ref_dequant.c ggml/ref_mxfp4.c
     PROPERTIES INCLUDE_DIRECTORIES ${PROJECT_SOURCE_DIR}/src/host/ggml
 )
 
@@ -41,9 +48,17 @@ target_include_directories(test_hostexp
 target_link_libraries(test_hostexp
     PRIVATE
         ttiom_test_main
+        ttiom_devexp_testkit
         libttiom
 )
 
+# No ISA TU of src/host may have a dynamic initializer (cmake/check-no-static-init.cmake).
+get_property(ttiom_host_isa_sources GLOBAL PROPERTY ttiom_host_isa_sources)
+list(JOIN ttiom_host_isa_sources "|" ttiom_host_isa_sources)
+ttiom_add_test(NAME host_isa_static_init
+    COMMAND ${CMAKE_COMMAND} -DNM=${CMAKE_NM} "-DOBJECTS=$<TARGET_OBJECTS:libttiom>"
+        "-DSOURCES=${ttiom_host_isa_sources}" -P ${PROJECT_SOURCE_DIR}/cmake/check-no-static-init.cmake
+    LABEL host)
 ttiom_add_test(NAME host_hostexp_pool COMMAND test_hostexp --test-suite=pool LABEL host)
 ttiom_add_test(NAME host_hostexp_kernels COMMAND test_hostexp --test-suite=kernels LABEL host)
 # ffn and determinism take ~10 and ~8 s, ~10x that under TSan; 300 x fullcheck tsan's
@@ -51,6 +66,7 @@ ttiom_add_test(NAME host_hostexp_kernels COMMAND test_hostexp --test-suite=kerne
 ttiom_add_test(NAME host_hostexp_ffn COMMAND test_hostexp --test-suite=ffn LABEL host TIMEOUT 300)
 ttiom_add_test(NAME host_hostexp_determinism COMMAND test_hostexp --test-suite=determinism LABEL host TIMEOUT 300)
 ttiom_add_test(NAME host_hostexp_hostform COMMAND test_hostexp --test-suite=hostform LABEL host TIMEOUT 300)
+ttiom_add_test(NAME host_hostexp_mxfp4 COMMAND test_hostexp --test-suite=mxfp4 LABEL host TIMEOUT 300)
 # The IQ2_XS form on the mini Model Directory's Host Pack: test/convert's fixture, which it registers only with uv
 # (if(TEST) does not see another directory's tests).
 target_compile_definitions(test_hostexp PRIVATE TTIOM_CONVERT_MINI_DIR="${PROJECT_BINARY_DIR}/test/convert/mini")
@@ -64,6 +80,12 @@ ttiom_add_test(NAME hostexp_ista_fast COMMAND test_hostexp --test-suite=ista --t
                LABEL model LOCKS ram NEEDS TTIOM_ISTA_DIR TTIOM_DATA_DIR)
 ttiom_add_test(NAME hostexp_ista_full COMMAND test_hostexp --test-suite=ista --test-case=*all*
                LABEL model LOCKS ram NEEDS TTIOM_ISTA_DIR TTIOM_DATA_DIR)
+
+# The MXFP4 kernel on 24 real Coded Pack records (451,215,360 B read by O_DIRECT, 0 B written; ≈ 4 GB of RAM):
+#   set -a; . .cswd/machine.env; set +a
+#   scripts/device-run --ram --timeout 600 -- ctest --test-dir build -R hostexp_mxfp4_model --output-on-failure
+ttiom_add_test(NAME hostexp_mxfp4_model COMMAND test_hostexp --test-suite=mxfp4_model
+               LABEL model TIMEOUT 600 LOCKS ram NEEDS TTIOM_MODEL_DIR)
 
 # The throughput benchmark (docs/PERF.md § Host kernels): built, not registered.
 add_executable(hostexp_bench

@@ -12,10 +12,12 @@ namespace {
 
 std::atomic<bool> counting{false};
 std::atomic<std::size_t> allocations{0};
+std::atomic<std::size_t> bytes{0};
 
 void* allocate(std::size_t size, std::size_t align) {
     if (counting.load(std::memory_order_relaxed)) {
         allocations.fetch_add(1, std::memory_order_relaxed);
+        bytes.fetch_add(size, std::memory_order_relaxed);
     }
     if (size == 0) {
         size = 1;
@@ -34,6 +36,7 @@ namespace ttiom::test::host {
 
 void start_counting_allocations() {
     allocations.store(0);
+    bytes.store(0);
     counting.store(true);
 }
 
@@ -41,6 +44,8 @@ std::size_t stop_counting_allocations() {
     counting.store(false);
     return allocations.load();
 }
+
+std::size_t allocated_bytes() { return bytes.load(); }
 
 }  // namespace ttiom::test::host
 

@@ -110,7 +110,7 @@ TEST_SUITE("hostform_mini") {
             layer_start += static_cast<std::uint64_t>(pack.experts()) * pad(rec);
         }
         CHECK(checked == pack.layers() * pack.experts());
-        ThreadPool pool(ThreadPoolOptions{th::first_cpus(1)});
+        ThreadPool pool(th::pool_options(1));
         try {
             (void)form->make_kernel(pool, 32);
             FAIL("make_kernel accepted the mini shape");
@@ -150,7 +150,7 @@ TEST_SUITE("hostform_mini") {
         }
         CHECK(checked == pack.layers() * pack.experts());
         CHECK(checked > 0);
-        ThreadPool pool(ThreadPoolOptions{th::first_cpus(1)});
+        ThreadPool pool(th::pool_options(1));
         CHECK_THROWS_WITH_AS(
             (void)form->make_kernel(pool, 32), doctest::Contains("5,120 × 2,304"), std::invalid_argument);
         for (const char* feature : {"AVX512_BF16", "AVX512DQ"}) {

@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <span>
 #include <set>
@@ -23,7 +24,20 @@ using ttiom::host::ThreadPool;
 using ttiom::host::ThreadPoolOptions;
 using Phase = ttiom::host::ThreadPool::Phase;
 using ttiom::test::host::allowed_cpus;
-using ttiom::test::host::first_cpus;
+
+namespace {
+
+// The last n CPUs of the affinity (fewer if it has fewer). Pinned pools here use the high CPUs: the low ones are where
+// tt-metal's device threads and other pinned jobs sit, and a pinned worker kept off its CPU holds the whole job.
+std::vector<int> last_cpus(std::size_t n) {
+    auto cpus = allowed_cpus();
+    if (cpus.size() > n) {
+        cpus.erase(cpus.begin(), cpus.end() - static_cast<std::ptrdiff_t>(n));
+    }
+    return cpus;
+}
+
+}  // namespace
 
 TEST_SUITE("pool") {
     TEST_CASE("parse_cpu_list reads Linux cpulists") {
@@ -53,7 +67,7 @@ TEST_SUITE("pool") {
     }
 
     TEST_CASE("workers run pinned to their CPUs") {
-        const auto cpus = first_cpus(16);
+        const auto cpus = last_cpus(4);
         ThreadPool pool(ThreadPoolOptions{cpus});
         REQUIRE(pool.size() == static_cast<int>(cpus.size()));
         for (int w = 0; w < pool.size(); ++w) {
@@ -62,7 +76,7 @@ TEST_SUITE("pool") {
         std::vector<std::atomic<int>> wrong(cpus.size());
         std::vector<std::atomic<int>> seen(cpus.size());
         for (int round = 0; round < 20; ++round) {
-            pool.run(1000, [&](std::size_t, int worker) {
+            pool.run(64, [&](std::size_t, int worker) {
                 const auto w = static_cast<std::size_t>(worker);
                 seen[w].fetch_add(1);
                 if (sched_getcpu() != pool.cpu_of(worker)) {
@@ -76,12 +90,12 @@ TEST_SUITE("pool") {
             CHECK(wrong[w].load() == 0);
             total += seen[w].load();
         }
-        CHECK(total == 20 * 1000);
+        CHECK(total == 20 * 64);
     }
 
     TEST_CASE("unpinned workers share the given CPUs' mask and run every task once") {
         // Fewer CPUs than the affinity, so a mask inherited from this thread would differ.
-        const auto cpus = first_cpus(3);
+        const auto cpus = last_cpus(3);
         ThreadPool pool(ThreadPoolOptions{.cpus = cpus, .unpinned = 5});
         REQUIRE(pool.size() == 5);
         for (int w = 0; w < pool.size(); ++w) {
@@ -112,7 +126,7 @@ TEST_SUITE("pool") {
     }
 
     TEST_CASE("every task runs exactly once, also with jitter and after the workers block") {
-        const auto cpus = first_cpus(5);
+        const auto cpus = last_cpus(5);
         for (const int jitter : {0, 50}) {
             CAPTURE(jitter);
             ThreadPool pool(ThreadPoolOptions{cpus, 100, jitter});
@@ -130,7 +144,7 @@ TEST_SUITE("pool") {
     }
 
     TEST_CASE("run with 0 tasks returns at once") {
-        ThreadPool pool(ThreadPoolOptions{first_cpus(2)});
+        ThreadPool pool(ThreadPoolOptions{last_cpus(2)});
         int calls = 0;
         const auto start = std::chrono::steady_clock::now();
         pool.run(0, [&](std::size_t, int) { ++calls; });
@@ -139,7 +153,7 @@ TEST_SUITE("pool") {
     }
 
     TEST_CASE("start/wait: every task of 1-4 phases once, phase by phase, also with jitter and asleep workers") {
-        const auto cpus = first_cpus(5);
+        const auto cpus = last_cpus(5);
         for (const int jitter : {0, 30}) {
             CAPTURE(jitter);
             ThreadPool pool(ThreadPoolOptions{cpus, 100, jitter});
@@ -183,7 +197,7 @@ TEST_SUITE("pool") {
     }
 
     TEST_CASE("wait returns only after the last task has ended") {
-        ThreadPool pool(ThreadPoolOptions{first_cpus(3)});
+        ThreadPool pool(ThreadPoolOptions{last_cpus(3)});
         for (int round = 0; round < 3; ++round) {
             std::atomic<bool> last_ended{false};
             auto slow = [&](std::size_t task, int) {
@@ -206,7 +220,7 @@ TEST_SUITE("pool") {
         for (const int jitter : {0, 2}) {
             CAPTURE(jitter);
             const int jobs = jitter == 0 ? 10'000 : 1'000;  // a jittered task sleeps ≥ 50 µs
-            ThreadPool pool(ThreadPoolOptions{first_cpus(4), 50, jitter});
+            ThreadPool pool(ThreadPoolOptions{last_cpus(4), 50, jitter});
             std::vector<std::atomic<int>> calls(3);
             auto fn = [&](std::size_t task, int) { calls[task].fetch_add(1); };
             auto two = [&](std::size_t, int) { calls[2].fetch_add(1); };
@@ -225,7 +239,7 @@ TEST_SUITE("pool") {
     }
 
     TEST_CASE("start while a job is in flight throws; too many phases or tasks throw; 0 tasks start nothing") {
-        ThreadPool pool(ThreadPoolOptions{first_cpus(2)});
+        ThreadPool pool(ThreadPoolOptions{last_cpus(2)});
         std::atomic<bool> release{false};
         auto block = [&](std::size_t, int) {
             while (!release.load()) {
@@ -253,7 +267,7 @@ TEST_SUITE("pool") {
     }
 
     TEST_CASE("start and wait never allocate") {
-        ThreadPool pool(ThreadPoolOptions{first_cpus(4)});
+        ThreadPool pool(ThreadPoolOptions{last_cpus(4)});
         std::atomic<int> calls{0};
         auto fn = [&](std::size_t, int) { calls.fetch_add(1); };
         const std::array<Phase, 3> phases{Phase::of(10, fn), Phase::of(3, fn), Phase::of(20, fn)};
@@ -275,7 +289,7 @@ TEST_SUITE("pool") {
             ended.fetch_add(1);
         };
         {
-            ThreadPool pool(ThreadPoolOptions{first_cpus(2)});
+            ThreadPool pool(ThreadPoolOptions{last_cpus(2)});
             const Phase phase = Phase::of(4, slow);
             pool.start(std::span(&phase, 1));
         }

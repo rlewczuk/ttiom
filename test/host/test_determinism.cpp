@@ -80,7 +80,7 @@ constexpr std::uint64_t v1_hashes[2][4] = {
 
 TEST_SUITE("determinism") {
     TEST_CASE("a row's y is the same bits alone and among 31 rows of other groups") {
-        ThreadPool pool(ThreadPoolOptions{th::first_cpus(8)});
+        ThreadPool pool(th::pool_options(8));
         const th::Batch b = th::groups_batch(502, 0.4);  // expert 5 has 12 rows
         for (int layer = 0; layer < 4; ++layer) {
             CAPTURE(layer);
@@ -107,7 +107,7 @@ TEST_SUITE("determinism") {
     }
 
     TEST_CASE("one group gives v1's bits") {
-        ThreadPool pool(ThreadPoolOptions{th::first_cpus(8)});
+        ThreadPool pool(th::pool_options(8));
         const auto inputs = batches();
         for (std::size_t i = 0; i < inputs.size(); ++i) {
             const auto& [name, b] = inputs[i];
@@ -138,7 +138,7 @@ TEST_SUITE("determinism") {
             for (const int layer : {0, 2}) {  // the shuffle case takes 1 and 3
                 CAPTURE(name);
                 CAPTURE(layer);
-                ThreadPool one(ThreadPoolOptions{th::first_cpus(1)});
+                ThreadPool one(th::pool_options(1));
                 const auto want = run_ffn(one, layer, b, b.picks);
                 for (const std::size_t size : {2U, 5U, 15U, 16U}) {
                     CAPTURE(size);
@@ -147,7 +147,7 @@ TEST_SUITE("determinism") {
                             false, "skipped pool size " << size << ": the affinity has " << cpus.size() << " CPUs");
                         continue;
                     }
-                    ThreadPool pool(ThreadPoolOptions{th::first_cpus(size)});
+                    ThreadPool pool(th::pool_options(size));
                     CHECK(th::same_bits(run_ffn(pool, layer, b, b.picks), want));
                 }
             }
@@ -158,7 +158,7 @@ TEST_SUITE("determinism") {
     // picks give fewer jittered task orderings (002-ENGINE/HOSTEXP-DETERMINISM-FAST,
     // 002-ENGINE/DETERMINISM-JITTER-UNDER-LOAD).
     TEST_CASE("y is identical bit for bit over 20 runs with jittered task timing") {
-        ThreadPool pool(ThreadPoolOptions{th::first_cpus(16), 2000, 200});
+        ThreadPool pool(th::pool_options(16, 2000, 200));
         for (const auto& [name, b] : batches()) {
             CAPTURE(name);
             ColdExpertFfn ffn(th::SyntheticModel::get().source(), pool, 512);
@@ -175,7 +175,7 @@ TEST_SUITE("determinism") {
     }
 
     TEST_CASE("y is identical bit for bit with the picks shuffled") {
-        ThreadPool pool(ThreadPoolOptions{th::first_cpus(8)});
+        ThreadPool pool(th::pool_options(8));
         for (const auto& [name, b] : batches()) {
             CAPTURE(name);
             for (const int layer : {1, 3}) {
@@ -194,7 +194,7 @@ TEST_SUITE("determinism") {
     }
 
     TEST_CASE("start/wait gives run()'s bits") {
-        ThreadPool pool(ThreadPoolOptions{th::first_cpus(8), 2000, 50});
+        ThreadPool pool(th::pool_options(8, 2000, 50));
         for (const auto& [name, b] : batches()) {
             CAPTURE(name);
             const auto want = run_ffn(pool, 2, b, b.picks);
@@ -210,7 +210,7 @@ TEST_SUITE("determinism") {
     }
 
     TEST_CASE("two FFNs on one pool: each waits for and reports its own run only") {
-        ThreadPool pool(ThreadPoolOptions{th::first_cpus(4), 2000, 50});
+        ThreadPool pool(th::pool_options(4, 2000, 50));
         const auto all = batches();
         const auto& [name, b] = all.front();
         CAPTURE(name);

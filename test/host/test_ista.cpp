@@ -32,7 +32,7 @@ constexpr int max_rows = 1024;
 
 struct Fixture {
     ttiom::IstaGguf gguf{ttiom::test::require_path("TTIOM_ISTA_DIR"), ttiom::MapMode::map};
-    ThreadPool pool{ThreadPoolOptions{th::first_cpus(16)}};
+    ThreadPool pool{th::pool_options(16)};
     ColdExpertFfn ffn{gguf, pool, max_rows};
 };
 

@@ -56,12 +56,25 @@ if(UV_EXECUTABLE)
   # killed) ones when the next starts. RAM: ~1.3 GB while it runs; at rest at most the last failed or killed session.
   # pytest_long stays on the disk: its fixtures would take ~4.5 GB of RAM there (the user's choice).
   set(pytest_fast ${pytest_nosync} -o tmp_path_retention_policy=failed -o tmp_path_retention_count=1)
-  # TIMEOUT 450: the sum of ~860 items, ~70 s at load ~8 and ~120 s under parallel agents (load ~22); on tmpfs
-  # 88.5 s at load ~8 and 82.8 s at load ~56 under a 1 GB/s reader on the disk (002-ENGINE/QUICKCHECK-OVER-BUDGET).
-  ttiom_add_test(NAME pytest_host COMMAND ${pytest_fast} -m "not device and not model and not long"
+  # Two entries, so that the Quickcheck's parallel host phase (ctest -j) overlaps them: pytest_host_convert runs
+  # python/tests/convert, pytest_host the rest; together the old single entry's items. Both in one checkout share
+  # pytest's numbered base dirs safely (each session locks its own; _sweep_dead_sessions keeps live ones).
+  # TIMEOUT 450: each the sum of its items, under the Quickcheck's ctest -j 4 (2026-11-20): pytest_host 738 items,
+  # 57.4 s (items 52.2 s) at load 9.9, io full avg60 3.8, 123.5 s (107.8 s) at load 22.9, io 2.7, and 140.3 s
+  # (119.3 s) at load 22.2-31.5, io 0.0; pytest_host_convert 444 items, 28.1 s (25.6 s), 76.7 s (68.5 s) and 88.0 s
+  # (81.5 s) in the same runs. The single entry before the split, 1182 items: 131-228 s at load 18-22
+  # (003-SERVER/QUICKCHECK-SLOW-UNDER-CPU-LOAD-19).
+  # COST: ctest starts them first, before it has times of its own.
+  set(pytest_host_args ${pytest_fast} -m "not device and not model and not long")
+  ttiom_add_test(NAME pytest_host COMMAND ${pytest_host_args} --ignore=python/tests/convert
                  LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  # Small tensors: torch's all-core threads triple the CPU time and starve under parallel agents.
-  set_property(TEST pytest_host APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4 TTIOM_TMP_FAST=set:1)
+  ttiom_add_test(NAME pytest_host_convert COMMAND ${pytest_host_args} python/tests/convert
+                 LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  foreach(entry pytest_host pytest_host_convert)
+    # Small tensors: torch's all-core threads triple the CPU time and starve under parallel agents.
+    set_property(TEST ${entry} APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4 TTIOM_TMP_FAST=set:1)
+    set_property(TEST ${entry} PROPERTY COST 1000)
+  endforeach()
   ttiom_add_test(NAME pytest_device COMMAND ${pytest} -m "device and not model and not long"
                  LABEL device WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
   # -rs, --durations=0: the summary lists the skipped pytests and why, and each pytest's time.

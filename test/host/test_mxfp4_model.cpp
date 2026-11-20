@@ -57,7 +57,7 @@ TEST_SUITE("mxfp4_model") {
         const ttiom::ModelDir& dir = model_dir();
         const auto form = ttiom::host::make_host_form(FormKind::mxfp4, dir);
         const ttiom::io::DirectReader& reader = dir.coded_pack().reader(0);
-        ThreadPool pool(ThreadPoolOptions{th::first_cpus(16)});
+        ThreadPool pool(th::pool_options(16));
         const auto kernel = form->make_kernel(pool, 32);
         double worst = 0;
         double worst_l2 = 0;

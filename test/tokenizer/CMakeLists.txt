@@ -59,3 +59,4 @@ ttiom_add_test(NAME host_tokenizer_vocab COMMAND test_tokenizer --test-suite=voc
 # quiet machine (load1 under the physical cores, io full avg60 under 5).
 ttiom_add_test(NAME host_tokenizer_speed COMMAND test_tokenizer --test-suite=speed
                LABEL host NEEDS TTIOM_ISTA_DIR)
+set_tests_properties(host_tokenizer_speed PROPERTIES RUN_SERIAL TRUE)  # alone under ctest -j: wall-clock limits

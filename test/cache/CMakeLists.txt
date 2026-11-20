@@ -60,7 +60,7 @@ ttiom_add_test(NAME host_cache COMMAND test_cache --test-suite=host LABEL host)
 set_tests_properties(host_cache PROPERTIES FIXTURES_REQUIRED "cache_fixtures;cache_fixtures_wide")
 # The 1 ms p99 bound is checked only in a release build without sanitizers, with factor 1.
 ttiom_add_test(NAME host_cache_perf COMMAND test_cache --test-suite=perf LABEL host)
-set_tests_properties(host_cache_perf PROPERTIES FIXTURES_REQUIRED cache_fixtures)
+set_tests_properties(host_cache_perf PROPERTIES FIXTURES_REQUIRED cache_fixtures RUN_SERIAL TRUE)  # alone under -j
 ttiom_add_test(NAME device_cache COMMAND test_cache --test-suite=device LABEL device)
 set_tests_properties(device_cache PROPERTIES FIXTURES_REQUIRED cache_fixtures)
 # Two processes, one after the other, each open the device once (~1 s each).

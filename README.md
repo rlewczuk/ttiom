@@ -66,7 +66,7 @@ Machine-specific paths are CMake cache options and environment variables of the 
 | `TTIOM_CHECKPOINT_DIR` | the original checkpoint; development only | PATH |
 | `TTIOM_ISTA_DIR` | the ISTA GSQ-RCO GGUF; development only | PATH |
 | `TTIOM_TMP_DIR` | temp files of the tests and tools; when set, the scripts create `$TTIOM_TMP_DIR/<checkout dir name>` and export it as `TMPDIR` (and as OpenMPI's `OMPI_MCA_btl_sm_backing_directory`), and the pytest conftests apply it, so pytest's `tmp_path` lands there; `scripts/clean-tmp` removes it (`docs/TESTING_MANUAL.md` § Test temp files) | none (environment only) |
-| `TTIOM_TEST_TMP_DIR` | tmpfs temp files of the ctest `pytest_host` entry only (it sets `TTIOM_TMP_FAST=1`): `$TTIOM_TEST_TMP_DIR/<checkout dir name>` instead of `TTIOM_TMP_DIR`'s; it takes RAM, and `scripts/clean-tmp` removes it too | none (environment only) |
+| `TTIOM_TEST_TMP_DIR` | tmpfs temp files of the ctest `pytest_host` and `pytest_host_convert` entries only (they set `TTIOM_TMP_FAST=1`): `$TTIOM_TEST_TMP_DIR/<checkout dir name>` instead of `TTIOM_TMP_DIR`'s; it takes RAM, and `scripts/clean-tmp` removes it too | none (environment only) |
 
 The machine's values live in `.cswd/machine.env` (git-ignored), as `NAME=value` lines; `TTIOM_ENV=<file>` names another file. `scripts/quickcheck`, `scripts/fullcheck` and `scripts/device-run` load it, and variables already in the environment win. For your own shell, load the file or export the values:
 
@@ -318,7 +318,7 @@ ctest --test-dir build-fullcheck/full   # every test, each under its own locks (
 
 The test presets `host`, `device`, `model` and `long` select the same labels, e.g. `ctest --preset host`.
 
-The Python tests live in `python/tests/`; ctest runs them as `pytest_host`, `pytest_device`, `pytest_model` (the `model` items that need no lock), `pytest_model_ram` (the `model` and `ram` items, holding the ram lock; `test_golden_real.py` is a manual check, `docs/TESTING_MANUAL.md` § Manual checks), the two GPU/REF profile pytests in entries of their own (`pytest_model_profile_resume` and `pytest_model_profile_ref`) and `pytest_long`. Directly, with the machine values loaded (§ Path options), so `tmp_path` lands under `TTIOM_TMP_DIR`:
+The Python tests live in `python/tests/`; ctest runs them as `pytest_host` and `pytest_host_convert` (`python/tests/convert`), `pytest_device`, `pytest_model` (the `model` items that need no lock), `pytest_model_ram` (the `model` and `ram` items, holding the ram lock; `test_golden_real.py` is a manual check, `docs/TESTING_MANUAL.md` § Manual checks), the two GPU/REF profile pytests in entries of their own (`pytest_model_profile_resume` and `pytest_model_profile_ref`) and `pytest_long`. Directly, with the machine values loaded (§ Path options), so `tmp_path` lands under `TTIOM_TMP_DIR`:
 
 ```sh
 set -a; . .cswd/machine.env; set +a; uv run --project python pytest

@@ -47,8 +47,8 @@ constexpr int kMaxRows = 512;
 constexpr double x_scale = 0.4;
 
 ThreadPool& pool_of(int workers) {
-    static ThreadPool one(ThreadPoolOptions{th::first_cpus(1)});
-    static ThreadPool many(ThreadPoolOptions{th::first_cpus(14)});
+    static ThreadPool one(th::pool_options(1));
+    static ThreadPool many(th::pool_options(14));
     return workers == 1 ? one : many;
 }
 
@@ -161,14 +161,22 @@ TEST_SUITE("hostform") {
             {"260 rows of one expert", th::skewed_batch(703, x_scale, kExperts)},
             {"32 rows in 32 groups", th::groups_batch(704, x_scale, kExperts)},
         };
+        // ColdExpertFfn's y per batch and layer, computed once for both pools.
+        std::vector<std::vector<float>> wants;
+        for (const auto& named : batches) {
+            for (int layer = 0; layer < 4; ++layer) {
+                wants.push_back(run_cold(layer, named.batch));
+            }
+        }
         for (const int workers : {1, 14}) {
             auto k = kernel_on(pool_of(workers));
+            std::size_t next = 0;
             for (const auto& [name, b] : batches) {
                 for (int layer = 0; layer < 4; ++layer) {
                     CAPTURE(workers);
                     CAPTURE(name);
                     CAPTURE(layer);
-                    const auto want = run_cold(layer, b);
+                    const auto& want = wants[next++];
                     const auto picks = th::with_records(b.picks, layer);
                     CHECK(th::same_bits(run_kernel(*k, layer, b, picks), want));
                     Marks marks;
@@ -234,7 +242,7 @@ TEST_SUITE("hostform") {
         auto k14 = kernel_on(pool_of(14));
         const auto want = run_kernel(*k14, layer, b, resident);
         CHECK(th::same_bits(want, run_cold(layer, b)));
-        ThreadPool jittered(ThreadPoolOptions{th::first_cpus(14), 2000, 200});
+        ThreadPool jittered(th::pool_options(14, 2000, 200));
         auto kj = kernel_on(jittered);
         th::Slots slots = slots_of(layer);
         th::Rng rng(712);

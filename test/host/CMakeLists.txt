@@ -67,6 +67,12 @@ ttiom_add_test(NAME host_hostexp_ffn COMMAND test_hostexp --test-suite=ffn LABEL
 ttiom_add_test(NAME host_hostexp_determinism COMMAND test_hostexp --test-suite=determinism LABEL host TIMEOUT 300)
 ttiom_add_test(NAME host_hostexp_hostform COMMAND test_hostexp --test-suite=hostform LABEL host TIMEOUT 300)
 ttiom_add_test(NAME host_hostexp_mxfp4 COMMAND test_hostexp --test-suite=mxfp4 LABEL host TIMEOUT 300)
+# Under the Quickcheck's ctest -j these run alone (RUN_SERIAL). The big pools' many short jobs (each a phase barrier and
+# a wake) beside the pytest entries took hostform's two longest cases from 5.3 and 2.3 s to 10-15 s, and ffn's
+# "batch: 512 rows" from 3.1 s to 10-38 s, at load 17-31 (003-SERVER/QUICKCHECK-SLOW-UNDER-CPU-LOAD-19); the pool
+# suite has a 10 ms bound on a return without tasks.
+set_tests_properties(host_hostexp_ffn host_hostexp_determinism host_hostexp_hostform host_hostexp_mxfp4
+                     host_hostexp_pool PROPERTIES RUN_SERIAL TRUE)
 # The IQ2_XS form on the mini Model Directory's Host Pack: test/convert's fixture, which it registers only with uv
 # (if(TEST) does not see another directory's tests).
 target_compile_definitions(test_hostexp PRIVATE TTIOM_CONVERT_MINI_DIR="${PROJECT_BINARY_DIR}/test/convert/mini")

@@ -50,7 +50,7 @@ ThreadPool& pool_of(int workers) {
     static std::unique_ptr<ThreadPool> pools[15];
     auto& p = pools[workers];
     if (!p) {
-        p = std::make_unique<ThreadPool>(ThreadPoolOptions{th::first_cpus(static_cast<std::size_t>(workers))});
+        p = std::make_unique<ThreadPool>(th::pool_options(static_cast<std::size_t>(workers)));
     }
     return *p;
 }
@@ -277,7 +277,7 @@ TEST_SUITE("mxfp4") {
 
     TEST_CASE(
         "make_kernel allocates at most scratch_bytes, at R 2,048 on 16 workers at least 95 %; start and wait nothing") {
-        ThreadPool pool(ThreadPoolOptions{th::first_cpus(16)});
+        ThreadPool pool(th::pool_options(16));
         const std::size_t want = hd::mxfp4_scratch_bytes(layout(), kMaxRows);
         th::start_counting_allocations();
         auto k = hd::make_mxfp4_kernel(layout(), pool, kMaxRows);

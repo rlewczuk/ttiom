@@ -63,6 +63,8 @@ ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device L
 # Its make_backend cases open the loader fixtures' Model Directories.
 set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
+# Alone under ctest -j: wall-clock bounds (exit within 2-3 s, cancel within 100-150 ms).
+set_tests_properties(host_engine_process host_engine_requests PROPERTIES RUN_SERIAL TRUE)
 # build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack: it reads only the real model's manifest and
 # fails at step model_dir, before the device; and on the real directory with memory.cap_mib=1024, which fails at step
 # memory, also before the device (no lock, ≈ 1 s). Host like host_engine_passkey. A suite of its own, because

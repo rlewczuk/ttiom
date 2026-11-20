@@ -45,6 +45,7 @@ target_include_directories(test_placement SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/t
 ttiom_add_test(NAME host_placement COMMAND test_placement --test-suite-exclude=golden,perf,sweep LABEL host)
 # The 50 µs bound is checked only in a release build without sanitizers, with factor 1.
 ttiom_add_test(NAME host_placement_perf COMMAND test_placement --test-suite=perf LABEL host)
+set_tests_properties(host_placement_perf PROPERTIES RUN_SERIAL TRUE)  # alone under ctest -j: its bound
 
 # strata_oracle.py regenerates test/data/placement/*.json byte for byte, and writes
 # each scenario's routing trace, shipped profile and final heat into the build tree:

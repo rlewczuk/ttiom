@@ -33,7 +33,7 @@ constexpr std::size_t row_values = th::hidden;
 constexpr double x_scale = 0.4;
 
 ThreadPool& test_pool() {
-    static ThreadPool pool(ThreadPoolOptions{th::first_cpus(8)});
+    static ThreadPool pool(th::pool_options(8));
     return pool;
 }
 

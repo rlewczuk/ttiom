@@ -10,9 +10,11 @@
 #include <bit>
 #include <cstdint>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include "host/kernels.hpp"
+#include "ttiom/host/thread_pool.hpp"
 
 namespace ttiom::test::host {
 
@@ -37,6 +39,15 @@ inline std::vector<int> first_cpus(std::size_t n) {
         cpus.resize(n);
     }
     return cpus;
+}
+
+// A pool of n unpinned workers (fewer if the affinity has fewer) over every allowed CPU. The tests of kernel results
+// use it: pinned to the first CPUs, which every checkout's tests and pinned benchmarks share, a worker preempted on
+// its CPU stalls the job's phase barrier under CPU load. Pinning is tested in test_thread_pool.cpp.
+inline ttiom::host::ThreadPoolOptions pool_options(std::size_t n, int spin_us = 2000, int jitter_us = 0) {
+    auto cpus = allowed_cpus();
+    const auto workers = static_cast<int>(std::min(n, cpus.size()));
+    return {.cpus = std::move(cpus), .spin_us = spin_us, .test_jitter_us = jitter_us, .unpinned = workers};
 }
 
 // Whether a and b hold the same floats bit for bit: -0.0 differs from 0.0, a NaN equals the same NaN.

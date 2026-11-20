@@ -5,13 +5,17 @@
 # `host` tests and the `device` tests, each through scripts/device-run; only the
 # device tests take the device lock. Stops at the first failing step. Target:
 # under 7.5 minutes (docs/TESTING_MANUAL.md § Test duration).
-# Measured 2026-11-05 (002-ENGINE/QUICKCHECK-OVER-BUDGET-UNDER-DATA2-IO): 174 s, lock wait
-# excluded, idle /v/data2 at load 4.4; ~205 s argued under a saturating copy to /v/data2.
+# Measured 2026-11-20 (003-SERVER/QUICKCHECK-SLOW-UNDER-CPU-LOAD-19, -j 4): 252 s less the lock
+# wait (host 63 s, device 187 s) at load 9.9, io full avg60 3.8; ~335 s (host 149 s, device 177 s)
+# at load 22.2-31.5, io 0.0.
 #
 #   scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]
 #
 # --timeout: the limit of each test step (default 900). -R applies to both labels:
 # a label with no matching test is skipped, but no match in either fails.
+# The host tests run in parallel, ctest -j ${TTIOM_QUICKCHECK_JOBS:-4} (machine.env or the
+# environment); entries with wall-clock bounds and the host_hostexp_* suites with big
+# thread pools are RUN_SERIAL.
 #
 # Exit: 0 pass, 1 tests failed (or none matched), 2 configure/build failed,
 # 3 style, 64 usage or environment, 70 device reset failed, 75 device lock busy,
@@ -46,6 +50,8 @@ while [ $# -gt 0 ]; do
     esac
 done
 mkdir -p "$build" || die "cannot create $build"
+jobs=${TTIOM_QUICKCHECK_JOBS:-4}
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || die "TTIOM_QUICKCHECK_JOBS=$jobs is not a positive integer"
 export TT_METAL_LOGS_PATH=${TT_METAL_LOGS_PATH:-$build}
 
 log=$build/quickcheck.log times=$build/quickcheck-times.tsv writes=$build/quickcheck-writes.tsv
@@ -88,12 +94,12 @@ fi
 t_host=0 t_wait=0 t_device=0
 times() { echo "build ${t_build}s, host tests ${t_host}s, device lock wait ${t_wait}s, device tests ${t_device}s, total $((SECONDS - start))s; $(loads)"; }
 
-# run_tests LABEL [DEVICE_RUN_OPTION...]: one test step through device-run. Its log holds
+# run_tests LABEL JOBS [DEVICE_RUN_OPTION...]: one test step through device-run. Its log holds
 # device-run's messages too: on a pipe whose reader has gone, a reset reports failure.
 run_tests() {
-    local label=$1; shift
+    local label=$1 jobs=$2; shift 2
     local cmd=("$here/device-run" "$@" --timeout "$limit" --
-        ctest --test-dir "$build" -L "$label" --output-on-failure --no-tests=error "${filter[@]}")
+        ctest --test-dir "$build" -L "$label" -j "$jobs" --output-on-failure --no-tests=error "${filter[@]}")
     log_step "$log" "$label" "${cmd[@]}"
     "${cmd[@]}" > "$build/quickcheck-$label.log" 2>&1
     local st=$?
@@ -122,7 +128,7 @@ fail() {
 
 if [ "$n_host" -gt 0 ]; then
     t0=$SECONDS
-    run_tests host; st=$?
+    run_tests host "$jobs"; st=$?
     t_host=$((SECONDS - t0))
     [ $st -eq 0 ] || fail host $st
 else
@@ -131,7 +137,7 @@ fi
 
 if [ "$n_device" -gt 0 ]; then
     t0=$SECONDS
-    run_tests device --device; st=$?
+    run_tests device 1 --device; st=$?
     # No "acquired" line: the lock was inherited from an outer device-run, or never came.
     t_wait=$(sed -n 's/^device-run: acquired device\.lock after \([0-9]*\) s$/\1/p' "$build/quickcheck-device.log")
     [ $st -ne 75 ] || t_wait=$((SECONDS - t0))

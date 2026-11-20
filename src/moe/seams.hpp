@@ -17,6 +17,7 @@
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/cold_expert_ffn.hpp"
+#include "ttiom/host/host_form.hpp"
 #include "ttiom/placement/policy.hpp"
 
 namespace ttiom::moe {
@@ -43,6 +44,9 @@ public:
         int spin_us) = 0;
     virtual host::JobTimes wait() = 0;
 };
+
+// A ColdSeam over a Host Form's kernel (src/moe/adapters.cpp): start forwards with no wave reads, wait forwards.
+std::unique_ptr<ColdSeam> make_cold_seam(std::unique_ptr<host::HostKernel> kernel);
 
 class CacheSeam {  // ExpertCache
 public:

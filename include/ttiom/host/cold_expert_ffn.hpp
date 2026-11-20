@@ -6,6 +6,7 @@
 #include <memory>
 #include <span>
 
+#include "ttiom/host/host_form.hpp"  // ColdPick
 #include "ttiom/host/thread_pool.hpp"
 
 namespace ttiom {
@@ -13,13 +14,6 @@ class IstaGguf;
 }
 
 namespace ttiom::host {
-
-struct ColdPick {
-    std::int32_t row;        // row of x
-    std::int32_t expert;     // 0..383
-    float weight;            // the gate weight as the router outputs it (normalized, × 1.5)
-    std::int32_t group = 0;  // the row's session: compared for equality only; ≥ 0
-};
 
 namespace detail {
 struct ExpertSource;  // src/host/expert_weights.hpp, for tests

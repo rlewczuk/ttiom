@@ -13,6 +13,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <variant>
@@ -1118,4 +1119,78 @@ TEST_CASE("MOE: ticks of a frozen Policy promote nothing") {
         CHECK(a.prefetch.empty());
         CHECK(a.cancel.empty());
     }
+}
+
+namespace {
+
+// Records what reaches it; wait returns fixed times.
+class RecordingKernel final : public ::ttiom::host::HostKernel {
+public:
+    struct Calls {
+        int starts = 0, waits = 0;
+        int layer = -1, n_rows = -1, spin_us = 0;
+        const float* x = nullptr;
+        float* y = nullptr;
+        const ::ttiom::host::ColdPick* picks = nullptr;
+        std::size_t n_picks = 0, n_waves = 99;
+        bool submit_null = false;
+    };
+    RecordingKernel(Calls& calls, ::ttiom::host::JobTimes times) : calls_(calls), times_(times) {}
+    void start(
+        int layer,
+        std::span<const float> x,
+        int n_rows,
+        std::span<const ::ttiom::host::ColdPick> picks,
+        std::span<float> y,
+        int spin_us,
+        const ::ttiom::host::WaveReads& waves) override {
+        ++calls_.starts;
+        calls_.layer = layer;
+        calls_.x = x.data();
+        calls_.n_rows = n_rows;
+        calls_.picks = picks.data();
+        calls_.n_picks = picks.size();
+        calls_.y = y.data();
+        calls_.spin_us = spin_us;
+        calls_.n_waves = waves.reads.size();
+        calls_.submit_null = waves.submit == nullptr;
+    }
+    ::ttiom::host::JobTimes wait() override {
+        ++calls_.waits;
+        return times_;
+    }
+
+private:
+    Calls& calls_;
+    ::ttiom::host::JobTimes times_;
+};
+
+}  // namespace
+
+TEST_CASE("MOE: cold seam over a HostKernel forwards start without wave reads, and wait with its times") {
+    using clock = std::chrono::steady_clock;
+    const auto t0 = clock::now();
+    const ::ttiom::host::JobTimes times{
+        t0, t0 + std::chrono::microseconds(1), t0 + std::chrono::microseconds(3), t0 + std::chrono::microseconds(2)};
+    RecordingKernel::Calls calls;
+    const auto seam = ::ttiom::moe::make_cold_seam(std::make_unique<RecordingKernel>(calls, times));
+    std::vector<float> x(2 * 5120), y(2 * 5120);
+    const std::vector<::ttiom::host::ColdPick> picks = {{0, 4, 0.5F}, {1, 7, 0.25F}};
+    seam->start(3, x, 2, picks, y, 150);
+    CHECK(calls.starts == 1);
+    CHECK(calls.layer == 3);
+    CHECK(calls.x == x.data());
+    CHECK(calls.n_rows == 2);
+    CHECK(calls.picks == picks.data());
+    CHECK(calls.n_picks == 2);
+    CHECK(calls.y == y.data());
+    CHECK(calls.spin_us == 150);
+    CHECK(calls.n_waves == 0);
+    CHECK(calls.submit_null);
+    const ::ttiom::host::JobTimes got = seam->wait();
+    CHECK(calls.waits == 1);
+    CHECK(got.start == times.start);
+    CHECK(got.first_task == times.first_task);
+    CHECK(got.done == times.done);
+    CHECK(got.resident_done == times.resident_done);
 }

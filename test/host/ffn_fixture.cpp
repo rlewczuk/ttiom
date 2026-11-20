@@ -69,16 +69,17 @@ std::vector<float> random_x(int n_rows, double scale, Rng& rng) {
 
 }  // namespace
 
-Batch decode_batch(std::uint64_t seed, double x_scale) {
+Batch decode_batch(std::uint64_t seed, double x_scale, int n) {
     Rng rng(seed);
     Batch b;
     b.n_rows = 1;
     b.x = random_x(1, x_scale, rng);
-    std::vector<int> experts(n_experts);
+    std::vector<int> experts(static_cast<std::size_t>(n));
     std::iota(experts.begin(), experts.end(), 0);
     for (int i = 0; i < 6; ++i) {
         std::swap(
-            experts[static_cast<std::size_t>(i)], experts[static_cast<std::size_t>(i) + rng.below(n_experts - i)]);
+            experts[static_cast<std::size_t>(i)],
+            experts[static_cast<std::size_t>(i) + rng.below(static_cast<std::size_t>(n - i))]);
         b.picks.push_back({0, experts[static_cast<std::size_t>(i)], static_cast<float>(rng.uniform(0.05, 0.5))});
     }
     return b;
@@ -116,7 +117,40 @@ Batch prefill_batch(std::uint64_t seed, double x_scale) {
     return b;
 }
 
-Batch skewed_batch(std::uint64_t seed, double x_scale) {
+Batch spread_batch(std::uint64_t seed, double x_scale, int experts) {
+    Rng rng(seed);
+    Batch b;
+    b.n_rows = 512;
+    b.x = random_x(b.n_rows, x_scale, rng);
+    const int usable = b.n_rows - 1;  // row 511 gets no pick
+    std::vector<int> load(static_cast<std::size_t>(usable), 0);
+    std::vector<int> rows(static_cast<std::size_t>(usable));
+    std::vector<std::uint64_t> key(static_cast<std::size_t>(usable));
+    for (int e = experts - 1; e >= 0; --e) {
+        // the least loaded rows, ties broken at random
+        std::iota(rows.begin(), rows.end(), 0);
+        for (auto& k : key) {
+            k = rng.next();
+        }
+        std::sort(rows.begin(), rows.end(), [&](int a, int c) {
+            const auto ua = static_cast<std::size_t>(a);
+            const auto uc = static_cast<std::size_t>(c);
+            return load[ua] != load[uc] ? load[ua] < load[uc] : key[ua] < key[uc];
+        });
+        const int n = e == 0 ? 1 : 4 * e + 4;
+        for (int i = 0; i < n; ++i) {
+            const int r = rows[static_cast<std::size_t>(i)];
+            ++load[static_cast<std::size_t>(r)];
+            b.picks.push_back({r, e, static_cast<float>(rng.uniform(0.05, 0.5))});
+        }
+    }
+    for (std::size_t i = b.picks.size(); i > 1; --i) {
+        std::swap(b.picks[i - 1], b.picks[rng.below(i)]);
+    }
+    return b;
+}
+
+Batch skewed_batch(std::uint64_t seed, double x_scale, int n) {
     constexpr int big = 9;
     Rng rng(seed);
     Batch b;
@@ -131,7 +165,7 @@ Batch skewed_batch(std::uint64_t seed, double x_scale) {
         b.picks.push_back({rows[static_cast<std::size_t>(i)], big, static_cast<float>(rng.uniform(0.05, 0.5))});
     }
     for (int r = 0; r < b.n_rows; ++r) {
-        const int e = static_cast<int>(rng.below(n_experts - 1));
+        const int e = static_cast<int>(rng.below(static_cast<std::size_t>(n - 1)));
         b.picks.push_back({r, e < big ? e : e + 1, static_cast<float>(rng.uniform(0.05, 0.5))});
     }
     for (std::size_t i = b.picks.size(); i > 1; --i) {
@@ -140,14 +174,14 @@ Batch skewed_batch(std::uint64_t seed, double x_scale) {
     return b;
 }
 
-Batch groups_batch(std::uint64_t seed, double x_scale) {
+Batch groups_batch(std::uint64_t seed, double x_scale, int n) {
     constexpr int shared = 5;
     Rng rng(seed);
     Batch b;
     b.n_rows = 32;
     b.x = random_x(b.n_rows, x_scale, rng);
     std::vector<int> others;  // every expert but the shared one
-    for (int e = 0; e < n_experts; ++e) {
+    for (int e = 0; e < n; ++e) {
         if (e != shared) {
             others.push_back(e);
         }

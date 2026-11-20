@@ -332,7 +332,7 @@ struct ColdExpertFfn::Impl {
             throw std::logic_error("ColdExpertFfn::start: a run is in flight");
         }
         const auto t0 = std::chrono::steady_clock::now();
-        times = {t0, t0, t0};
+        times = {t0, t0, t0, t0};
         const int n_picks = prepare(layer, x, rows, picks, y);
         if (n_picks == 0) {
             std::fill(y.begin(), y.begin() + static_cast<std::ptrdiff_t>(rows) * hidden, 0.0F);
@@ -360,6 +360,7 @@ struct ColdExpertFfn::Impl {
             const JobTimes job = pool.last_job();
             times.first_task = job.first_task;
             times.done = job.done;
+            times.resident_done = job.done;
         }
         return times;
     }

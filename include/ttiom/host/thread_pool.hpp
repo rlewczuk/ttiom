@@ -18,9 +18,10 @@ struct ThreadPoolOptions {
     int unpinned = 0;        // > 0: that many workers instead, each with all of cpus as its mask (the OS places them)
 };
 
-// When a job ran (steady_clock): its start call, its first task's claim, its last task's end.
+// When a job ran (steady_clock): its start call, its first task's claim, its last task's end, and the end of its last
+// unit that depends on no arriving record (a HostKernel's job with landed marks; else equal to done).
 struct JobTimes {
-    std::chrono::steady_clock::time_point start, first_task, done;
+    std::chrono::steady_clock::time_point start, first_task, done, resident_done;
 };
 
 // The Cold Expert pool (docs/architecture.md § 2): one pinned worker per CPU (unpinned: hostexp_bench's comparison). A

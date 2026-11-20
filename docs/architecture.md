@@ -34,7 +34,7 @@ One component per Sub-issue. "Calls" lists the components whose code it calls; e
 | HOST-TIER/REPLICAS (READER) | `ttiom::reader` | `Replicas` | `include/ttiom/reader/replicas.hpp`, `src/reader/` | `reader.replica_dirs`, `reader.replica_choice`, `reader.demand_split` | the Replica check, the copy choice, the shared-link flags | READER, LOADER |
 | HOST-TIER/MEM-LEDGER (extends ENGINE) | `ttiom::engine`; `ttiom::placement` | `engine::MemoryLedger`, `split_memory`, `resolve_cap`, `ledger_inputs`; `placement::HostClass`, `HostBudget`, `host_classes`, `host_rank`, `profile_heat` | `src/engine/memory_ledger.{hpp,cpp}`, `src/engine/device_backend.cpp`; `include/ttiom/placement/policy.hpp`, `src/placement/host_classes.cpp` | `memory.cap_mib` | the cap, the ledger and its print, the startup step `memory` (§ 10.8) | POLICY |
 | HOST-TIER/HOST-CACHE (HOST-CACHE) | `ttiom` | `HostCache`, `HostCacheConfig`, `HostSlot`, `HostCacheLoadReport` | `include/ttiom/hostcache/`, `src/hostcache/` | `memory.lock_host_variants` (ENGINE's key, read here) | the region, map, states, flags, reserve and fill, the fill thread (§ 10.3) | READER, POLICY (types) |
-| HOST-TIER/HOST-FORM (extends HOSTEXP, ENGINE) | `ttiom::host` | `HostForm`, `HostKernel`, `make_host_form`; the IQ2_XS form | `include/ttiom/host/host_form.hpp`, `src/host/`, `src/engine/` | — | the seam and the IQ2_XS form on Host Pack records; ENGINE's `make_host_form` call at startup and the form's numbers for the ledger and the Host Cache; the end of the ISTA mapping (§ 10.5) | LOADER, MEM-LEDGER, HOST-CACHE |
+| HOST-TIER/HOST-FORM (extends HOSTEXP, MOE's adapter) | `ttiom::host` | `HostForm`, `HostKernel`, `WaveReads`, `make_host_form`; the IQ2_XS form and kernel, the ordered sweep; `moe::make_cold_seam` | `include/ttiom/host/host_form.hpp`, `src/host/`, `src/moe/adapters.cpp` | — | the seam, the IQ2_XS form on Host Pack records and the ordered sweep (§ 10.5) | LOADER, READER |
 | HOST-TIER/OFFLINE-MISS (extends MOE) | `ttiom`, `ttiom::moe` | the three-way split, leases, demand reads, waves; `moe::HostSeam` and `moe::ReaderSeam` beside `ColdSeam` for fakes; the tier and stall counters | `src/moe/` | — (opens `moe.*`) | the miss path and its counters (§ 10.6) | HOST-CACHE, READER, HOSTEXP |
 | HOST-TIER/MXFP4-KERNEL (extends HOSTEXP) | `ttiom::host` | the MXFP4 form and its kernel | `src/host/` | `host.form` | the MXFP4 Host Form (§ 10.5) | LOADER |
 | HOST-TIER/PROMOTE-FROM-RAM (extends CACHE, MOE) | `ttiom` | `ExpertCache::apply` with pinned Host copies | `src/cache/`, `src/moe/` | — | Promotions uploaded from a Host Cache copy (§ 5.3) | READER, HOST-CACHE |
@@ -1428,12 +1428,24 @@ struct ColdPick {                         // v1's row, expert, weight, group, pl
     const std::atomic<bool>* landed = nullptr;  // its read's mark; null: the record is there already
 };
 
+struct WaveRead {                 // a read into a slot this job frees: a later wave's (§ 10.6 step 5.3) or a stream slot's (§ 10.7)
+    std::int32_t after;           // the picked expert computing from the slot; its last down block frees it
+    std::int32_t expert;          // the expert read into it next; after < expert; its picks' record is after's and their landed is mark
+    std::atomic<bool>* mark;      // the slot's landed mark
+    std::uint64_t token;          // the caller's (e.g. its HostSlot), handed back to submit
+};
+struct WaveReads {
+    std::span<const WaveRead> reads;                             // empty: no slot is reused in this job
+    void (*submit)(void* ctx, const WaveRead&) = nullptr;        // on a pool worker, once per read; must not block
+    void* ctx = nullptr;
+};
+
 class HostKernel {                        // the form's CPU job over slot memory; start and wait as ColdExpertFfn's
 public:
     virtual ~HostKernel() = default;
     virtual void start(int layer, std::span<const float> x, int n_rows, std::span<const ColdPick> picks,
-                       std::span<float> y, int spin_us) = 0;
-    virtual JobTimes wait() = 0;
+                       std::span<float> y, int spin_us, const WaveReads& waves) = 0;
+    virtual JobTimes wait() = 0;          // JobTimes::resident_done: the end of the last unit that needs no arriving record
 };
 
 class HostForm {
@@ -1456,9 +1468,12 @@ std::unique_ptr<HostForm> make_host_form(FormKind, const ModelDir&);
 }  // namespace ttiom::host
 ```
 
-- **IQ2_XS form:** `locate` is the Host Pack's off(L, E) and rec(L) (`docs/formats.md` § Host Pack), `slots_hold_coded_form()` false, `scratch_bytes` 0 (`ColdExpertFfn`'s 61.7 MB at R 2,048 is in the prefill-window entry, § 10.8). Its kernel is today's `ColdExpertFfn`, reading the layer's matrix types (`layer.types`) and its metadata from the Host Pack and each pick's slices at their offsets inside the record; `detail::ExpertSource` (pointers into the ISTA mappings) goes, and so does LOADER's mapping and locking of the shards (HOST-FORM).
+- **The job:** `start` refuses (`std::invalid_argument`, before y is written) a pick without `record`, two picks of one expert with different `record` or `landed`, and `WaveReads` whose `after` or `expert` is unpicked or repeated, with `after ≥ expert`, or whose expert's picks do not carry `after`'s record and `landed == mark`. When `after`'s last down block is done, the worker that ended it clears `*mark`, calls `submit`, and only then may `expert`'s gate + up start, once `*mark` is set again. `resident_done` equals `done` in a job without marks (and in `ThreadPool::last_job` and `ColdExpertFfn`); OFFLINE-MISS's stall ms is measured from it.
+- **The sweep** (decision 12) is `src/host/sweep.{hpp,cpp}`, form-independent: a prologue phase (IQ2_XS: quantize) and `pool.size()` claim loops on today's `ThreadPool`, over the form's unit counts and unit functions.
+
+- **IQ2_XS form:** `locate` is the Host Pack's off(L, E) and rec(L) (`docs/formats.md` § Host Pack), `slots_hold_coded_form()` false, `scratch_bytes` 0 (`ColdExpertFfn`'s 61.7 MB at R 2,048 is in the prefill-window entry, § 10.8). Its kernel (`src/host/iq2xs_form.cpp`) computes as `ColdExpertFfn` does, through the same units and `matmul_rows` calls, reading the layer's matrix types (`layer.types`) and its metadata from the Host Pack and each pick's slices at their offsets inside the record. `ColdExpertFfn` on the ISTA mapping stays the engine's path and the kernel's bit and speed baseline until HOST-CUTOVER, which switches `RealBackend::make_cold` to the form and deletes `ColdExpertFfn`, `detail::ExpertSource` (pointers into the ISTA mappings) and LOADER's mapping and locking of the shards.
 - **MXFP4 form:** `locate` is the Coded Pack's expert region, off(L, E) and 18,800,640 B (`docs/formats.md` § Coded Pack), and `slots_hold_coded_form()` true. Its kernel and `scratch_bytes` are MXFP4-KERNEL's, from MXFP4-KERNEL-BENCH's findings. If those pick another source form, only this form's `locate` changes (and the pack it names, which HOST-PACK then writes); `slots_hold_coded_form()` follows from it.
-- **MOE** reaches a form through `moe::ColdSeam`, which keeps `start` and `wait`; its adapter in `src/moe/adapters.cpp` wraps `HostKernel`, so HOSTEXP never includes MOE and MOE's fakes need no form.
+- **MOE** reaches a form through `moe::ColdSeam`, which keeps `start` and `wait`; its adapter `moe::make_cold_seam` in `src/moe/adapters.cpp` wraps `HostKernel` (with an empty `WaveReads` until OFFLINE-MISS gives `ColdSeam` the waves), so HOSTEXP never includes MOE and MOE's fakes need no form.
 
 **Decision 11: a small interface with two implementations, chosen once.** *Why:* the record location and size, and the kernel over slot memory, are all that differ between the forms (`spec.md` § Host Forms and CPU kernels); the pool, the job's phases, the slots and the miss path are shared. *Rejected:* a plugin registry (excluded by the Epic); the form inside `moe::ColdSeam` (MOE's test fakes would carry it); a transform on read (identity for both forms, so nothing to build).
 
@@ -1481,7 +1496,7 @@ The decode, score and 32-row miss path (OFFLINE-MISS), against today's per-layer
 5. **`route`:**
    1. **The split**, per distinct pick of the step (the union over its rows): Hot (`ExpertCache::slot`), Host (`HostCache::find`: resident, transient, lingering, or loading, which joins its read), Offline. A lingering pick is taken back at once by `HostCache::touch`: a transient of this step, out of the lingering FIFO, so no lease, wave or stream slot of the step can take its slot before its job is done, and it is in the tick's `Tick.transients`. The tiers go into `LayerStep::tiers`.
    2. **OFFLINE-SKIP's hook**, before any lease or read: a skipped pick gets no slot, no read and no CPU pass, and its tier becomes `skipped` (an empty hook until OFFLINE-SKIP).
-   3. **Leases** for the Offline Experts in ascending id (`HostCache::lease`). When the reserve runs out, the rest go in **waves**, planned here on the Step Thread: the j-th expert of wave k + 1 takes the slot of the j-th of wave k, in reuse order (§ 10.3); its read (`HostCache::wave_read`) is submitted by the job as soon as that slot's expert has done its last down block, without a map change: the job clears the slot's landed mark, then submits the read, and the new expert's gate + up become claimable only after that submit, once the mark is set again, so they never see the previous expert's bytes as landed.
+   3. **Leases** for the Offline Experts in ascending id (`HostCache::lease`). When the reserve runs out, the rest go in **waves**, planned here on the Step Thread: the j-th expert of wave k + 1 takes the slot of the j-th of wave k, in reuse order (§ 10.3); its read (`HostCache::wave_read`, a `host::WaveRead` of the job's `host::WaveReads`, § 10.5) is submitted by the job as soon as that slot's expert has done its last down block, without a map change: the job clears the slot's landed mark, then submits the read, and the new expert's gate + up become claimable only after that submit, once the mark is set again, so they never see the previous expert's bytes as landed.
    4. **Demand reads** (`HostCache::demand`) for the leased slots, and the joins of step 1's loading picks (`Reader::raise`).
    5. **The Cold job** over the resident and the arriving picks (decision 12) starts on the pool, before the L2 write, as today's `start_cold`.
    6. The L2 write (unchanged).
@@ -1500,7 +1515,7 @@ The decode, score and 32-row miss path (OFFLINE-MISS), against today's per-layer
 
 A **chunk step** is a step of more than 32 rows (DENSE's chunk shape, § 3.1); a step of up to 32 rows follows § 10.6's decode rules, whatever its phase. In a chunk step (PREFILL-STREAM):
 - **Stream slots:** `prefill.stream_slots` per class, by default "auto" = reader lanes (`Reader::lanes` of the Host Form's pack, § 10.4) + CPU workers, 17 here. They are the first slots of the reserve in reuse order, taken in each layer's `route` after the split, as leases are but without a map entry (taking a lingering slot drops its entry), so a lingering pick that the split took back by `touch` is never one; and a class's reserve floor is at least `stream_slots`. When fewer free slots are left, the stream runs with those, and with none it reuses the step's computed transients, as waves do.
-- **Reads:** the chunk's Offline Experts (the union over its rows) are read in ascending id, which is file order in both packs, whole records, at demand priority, with at most `stream_slots` in flight: the read-ahead depth. Each is read once per chunk. Its slot is freed when its last down block is done (decision 12), and it gets no map entry.
+- **Reads:** the chunk's Offline Experts (the union over its rows) are read in ascending id, which is file order in both packs, whole records, at demand priority, with at most `stream_slots` in flight: the read-ahead depth. Each is read once per chunk. Its slot is freed when its last down block is done (decision 12): the next stream read into it is a `host::WaveRead` of the job's `host::WaveReads` (§ 10.5), submitted by the job. It gets no map entry.
 - **No displacement:** a chunk step displaces no resident, admits nothing and evicts nothing; the Policy still sees its tiers and counts its heat (`research/policy-combination.md` § 2, Prefill).
 - **Attachment points only:** PREFILL-WINDOW's chunk size is chosen per chunk turn in ENGINE's scheduler (`prefill.shared_chunk_tokens`, growth past 2,048 only while no other Session has a part ready); DEVICE-WINDOW acts in a chunk step's `route`, before the stream reads; LAYER-SKIP in DENSE's chunk loop.
 

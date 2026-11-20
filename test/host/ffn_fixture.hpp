@@ -47,17 +47,21 @@ struct Batch {
     std::vector<ttiom::host::ColdPick> picks;
 };
 
+// The batch builders' experts default to the 64 of SyntheticModel; RecordModel's tests pass its 16.
 // 1 row with 6 distinct experts.
-Batch decode_batch(std::uint64_t seed, double x_scale);
+Batch decode_batch(std::uint64_t seed, double x_scale, int experts = n_experts);
 // 512 rows; expert e has e + 1 rows (1 to 64), no row more than 6 picks, and row 511
 // has none. The picks are shuffled.
 Batch prefill_batch(std::uint64_t seed, double x_scale);
+// 512 rows; each of experts (≤ 16) has 1 to 64 rows (expert 0: 1, expert e ≥ 1: 4e + 4), no row more than 6 picks,
+// and row 511 has none. The picks are shuffled.
+Batch spread_batch(std::uint64_t seed, double x_scale, int experts);
 // 300 rows; expert 9 has 260 of them, a second tiled window of 4 rows, and every row
 // has one more pick of another expert. The picks are shuffled.
-Batch skewed_batch(std::uint64_t seed, double x_scale);
+Batch skewed_batch(std::uint64_t seed, double x_scale, int experts = n_experts);
 // 32 rows, row i in group i, 6 distinct experts each: rows 0-11 pick expert 5 and 5 others,
 // rows 12-31 6 experts other than 5.
-Batch groups_batch(std::uint64_t seed, double x_scale);
+Batch groups_batch(std::uint64_t seed, double x_scale, int experts = n_experts);
 // n_rows rows, each with the single pick of expert.
 Batch one_expert_batch(std::uint64_t seed, double x_scale, int n_rows, int expert);
 

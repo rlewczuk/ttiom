@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The Host Variant kernels (ttiom::host), part of libttiom: the copied ggml code in
-# ggml/, ttiom's AVX-512 rows (iq_avx512.cpp) and ttiom's thread pool and Cold Expert FFN.
+# ggml/, ttiom's AVX-512 rows (iq_avx512.cpp) and ttiom's thread pool, Cold Expert FFN, the ordered sweep and the Host Forms.
 target_sources(libttiom
     PRIVATE
         cold_expert_ffn.cpp
@@ -11,9 +11,14 @@ target_sources(libttiom
         expert_weights.hpp
         iq_avx512.cpp
         iq_avx512.hpp
+        iq2xs_form.cpp
+        iq2xs_form.hpp
         kernels.hpp
+        sweep.cpp
+        sweep.hpp
         thread_pool.cpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/host/cold_expert_ffn.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/host/host_form.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/host/thread_pool.hpp
         ggml/ggml-common.h
         ggml/ggml-shim.h

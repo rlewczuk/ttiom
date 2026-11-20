@@ -279,7 +279,7 @@ void ThreadPool::start(std::span<const Phase> phases, int spin_us) {
         total += static_cast<std::uint32_t>(p.n_tasks);
     }
     if (total == 0) {
-        s.times = {t0, t0, t0};
+        s.times = {t0, t0, t0, t0};
         return;
     }
     const std::uint32_t job = ++s.job;
@@ -315,6 +315,7 @@ void ThreadPool::wait() {
     s.in_flight = false;
     s.times.first_task = State::at(s.first_task_ns.load(std::memory_order_relaxed));
     s.times.done = State::at(s.done_ns);
+    s.times.resident_done = s.times.done;
 }
 
 bool ThreadPool::busy() const { return state_->in_flight; }

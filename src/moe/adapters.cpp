@@ -9,6 +9,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/distributed.hpp>
@@ -19,6 +20,7 @@
 
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/cold_expert_ffn.hpp"
+#include "ttiom/host/host_form.hpp"
 
 namespace ttiom::moe {
 namespace {
@@ -57,6 +59,24 @@ public:
 
 private:
     host::ColdExpertFfn ffn_;
+};
+
+class KernelCold final : public ColdSeam {
+public:
+    explicit KernelCold(std::unique_ptr<host::HostKernel> kernel) : kernel_(std::move(kernel)) {}
+    void start(
+        int layer,
+        std::span<const float> x,
+        int n_rows,
+        std::span<const host::ColdPick> picks,
+        std::span<float> y,
+        int spin_us) override {
+        kernel_->start(layer, x, n_rows, picks, y, spin_us, host::WaveReads{});
+    }
+    host::JobTimes wait() override { return kernel_->wait(); }
+
+private:
+    std::unique_ptr<host::HostKernel> kernel_;
 };
 
 class RealCache final : public CacheSeam {
@@ -183,6 +203,10 @@ private:
 };
 
 }  // namespace
+
+std::unique_ptr<ColdSeam> make_cold_seam(std::unique_ptr<host::HostKernel> kernel) {
+    return std::make_unique<KernelCold>(std::move(kernel));
+}
 
 std::unique_ptr<Backend> make_backend(
     const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config) {

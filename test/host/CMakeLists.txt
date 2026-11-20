@@ -12,12 +12,16 @@ add_executable(test_hostexp
         meta_gguf.hpp
         test_determinism.cpp
         test_ffn.cpp
+        test_hostform.cpp
+        test_hostform_mini.cpp
         test_ista.cpp
         host_test.hpp
         ggml/ref_dequant.c
         ggml/ref_dequant.h
         oracle.cpp
         oracle.hpp
+        record_fixture.cpp
+        record_fixture.hpp
         synthetic.hpp
         test_kernels.cpp
         test_thread_pool.cpp
@@ -46,6 +50,14 @@ ttiom_add_test(NAME host_hostexp_kernels COMMAND test_hostexp --test-suite=kerne
 # factor 3 = 900 s.
 ttiom_add_test(NAME host_hostexp_ffn COMMAND test_hostexp --test-suite=ffn LABEL host TIMEOUT 300)
 ttiom_add_test(NAME host_hostexp_determinism COMMAND test_hostexp --test-suite=determinism LABEL host TIMEOUT 300)
+ttiom_add_test(NAME host_hostexp_hostform COMMAND test_hostexp --test-suite=hostform LABEL host TIMEOUT 300)
+# The IQ2_XS form on the mini Model Directory's Host Pack: test/convert's fixture, which it registers only with uv
+# (if(TEST) does not see another directory's tests).
+target_compile_definitions(test_hostexp PRIVATE TTIOM_CONVERT_MINI_DIR="${PROJECT_BINARY_DIR}/test/convert/mini")
+if(UV_EXECUTABLE)
+  ttiom_add_test(NAME host_hostexp_hostform_mini COMMAND test_hostexp --test-suite=hostform_mini LABEL host)
+  set_tests_properties(host_hostexp_hostform_mini PROPERTIES FIXTURES_REQUIRED convert_mini_dir)
+endif()
 
 # REF-ISTA's Host Variant dumps on the real shards (mapped, read through the page cache).
 ttiom_add_test(NAME hostexp_ista_fast COMMAND test_hostexp --test-suite=ista --test-case=*fast*

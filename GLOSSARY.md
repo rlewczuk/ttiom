@@ -112,6 +112,20 @@ A KV source layer together with the later layers that read its compressed KV; la
 Up to 16 teacher-forced rows run in the decode shape, with logits for every row.
 _Avoid_: window (alone; the attention window is another thing)
 
+### Serving
+
+**Session**:
+One of the engine's `sessions` KV sets, with its own positions, KV and look-back; a Request runs in one Session from its admission to its end.
+_Avoid_: slot, agent session
+
+**Request**:
+One API call to the server, served as one engine request.
+_Avoid_: job, session
+
+**Conversation**:
+A harness's multi-turn thread, spread over many Requests; the server does not track it.
+_Avoid_: session, chat
+
 ### Quality
 
 **Teacher**:

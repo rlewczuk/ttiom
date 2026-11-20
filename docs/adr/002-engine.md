@@ -30,6 +30,7 @@ _Issue: 002-ENGINE_
 When a selected Routed Expert is not on the device, the CPU computes it from its Host Variant for that step while its Promotion runs in the background. A step never waits for a Promotion, so output depends on placement in normal use; Reproducible Mode fixes placement for tests.
 
 ## The engine is a JSONL process
+_Amended by: docs/adr/003-server.md, "HTTP serving lives in a separate C++ server process"_
 
 _Issue: 002-ENGINE_
 

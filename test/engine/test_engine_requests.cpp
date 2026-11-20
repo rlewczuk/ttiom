@@ -799,7 +799,8 @@ TEST_SUITE("requests") {
     TEST_CASE("a backend exception: finals error, fatal backend_error, exit 4, no save") {
         EngineHarness h({"fake.throw_at_step=2", "fake.step_ms=10", "fake.eos_after=-1"});
         const json f{{"text", "x"}, {"max_tokens", 10}};
-        h.send(gen("a", f).dump() + "\n" + gen("b", f).dump() + "\n");
+        // Both queued before run(): fail() gives finals to queued requests only, not to lines still unread.
+        REQUIRE(h.queue({gen("a", f), gen("b", f)}));
         h.start();
         CHECK(h.join() == 4);
         const Lines finals = of(h.out().lines(), "final");

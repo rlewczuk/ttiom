@@ -233,6 +233,21 @@ public:
     void send(const std::string& text) { pipe_->write(text); }
     void send(const json& line) { pipe_->write(line.dump() + "\n"); }
     void close() { pipe_->close(); }
+    // Starts the reader alone and sends `lines` plus a sentinel cancel; true once its unknown_cancel warning shows
+    // the reader has read (queued) every line before it. Call before start(); callers REQUIRE the result.
+    bool queue(const std::vector<json>& lines) {
+        engine_->start_input();
+        std::string all;
+        for (const json& l : lines) {
+            all += l.dump() + "\n";
+        }
+        send(all + json{{"type", "cancel"}, {"id", "sentinel"}}.dump() + "\n");
+        return err_sink_.wait_for([](const std::vector<json>& err) {
+            return std::any_of(err.begin(), err.end(), [](const json& e) {
+                return e.at("type") == "warning" && e.at("code") == "unknown_cancel";
+            });
+        });
+    }
     int join() {
         runner_.join();
         return code_;

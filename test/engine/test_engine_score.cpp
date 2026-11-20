@@ -446,7 +446,8 @@ TEST_SUITE("score") {
 
     TEST_CASE("fail: a backend error during a score request reports the rows so far; a queued one 0") {
         EngineHarness h({"fake.throw_at_step=2"});
-        h.send(score("s", sequence(100)).dump() + "\n" + score("q", sequence(10)).dump() + "\n");
+        // Both queued before run(): fail() gives finals to queued requests only, not to lines still unread.
+        REQUIRE(h.queue({score("s", sequence(100)), score("q", sequence(10))}));
         h.close();
         h.start();
         CHECK(h.join() == 4);

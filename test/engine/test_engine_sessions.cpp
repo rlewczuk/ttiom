@@ -132,15 +132,7 @@ bool has_warning(const Lines& err, std::string_view code) {
 
 // Queues `lines` before run() starts (a sentinel cancel's unknown_cancel shows the reader has read them all), so
 // the first boundary admits them in arrival order: the k-th request takes session k while no request has ended.
-void queue_all(EngineHarness& h, const std::vector<json>& lines) {
-    h.engine().start_input();
-    std::string all;
-    for (const json& l : lines) {
-        all += l.dump() + "\n";
-    }
-    h.send(all + cancel("sentinel").dump() + "\n");
-    REQUIRE(h.err().wait_for([](const Lines& l) { return has_warning(l, "unknown_cancel"); }));
-}
+void queue_all(EngineHarness& h, const std::vector<json>& lines) { REQUIRE(h.queue(lines)); }
 
 // queue_all, EOF, run(); run() must return 0. Returns stdout's lines.
 Lines serve(EngineHarness& h, const std::vector<json>& lines) {

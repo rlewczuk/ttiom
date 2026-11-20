@@ -106,6 +106,7 @@ else()
 endif()
 
 add_subdirectory(cache)
+add_subdirectory(chat)
 add_subdirectory(convert)
 add_subdirectory(devexp)
 add_subdirectory(engine)

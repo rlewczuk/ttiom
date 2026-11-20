@@ -26,6 +26,7 @@ if(NOT TARGET TT::Metalium OR NOT TARGET TTNN::TTNN)
 endif()
 
 find_package(nlohmann_json 3.11 CONFIG REQUIRED)
+find_package(OpenSSL 3.0 REQUIRED)
 
 add_library(libttiom STATIC
         src/ttiom.cpp
@@ -144,6 +145,7 @@ add_subdirectory(src/loader)
 add_subdirectory(src/moe)
 add_subdirectory(src/placement)
 add_subdirectory(src/reader)
+add_subdirectory(src/server)
 add_subdirectory(src/tokenizer)
 add_subdirectory(src/ops/rounding)
 add_subdirectory(src/ops/row_write)
@@ -170,6 +172,16 @@ target_include_directories(ttiom
 target_link_libraries(ttiom
     PRIVATE
         libttiom
+)
+
+# build/ttiom-server, the OpenAI-compatible server (003-SERVER): ttiom_server only, never libttiom.
+add_executable(ttiom-server
+        app/server_main.cpp
+)
+
+target_link_libraries(ttiom-server
+    PRIVATE
+        ttiom_server
 )
 
 include(CTest)

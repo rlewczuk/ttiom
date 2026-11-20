@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# The OpenAI-compatible server's library (003-SERVER): host only, outside libttiom, linking nlohmann json and
+# OpenSSL and never libttiom or tt-metal. Headers sit next to the sources, included as "server/<name>.hpp".
+add_library(ttiom_server STATIC
+        command_line.cpp
+        command_line.hpp
+        config.cpp
+        config.hpp
+        log.cpp
+        log.hpp
+        ${PROJECT_SOURCE_DIR}/src/engine/build_info.hpp
+        ${CMAKE_CURRENT_BINARY_DIR}/build_info.cpp
+)
+
+target_include_directories(ttiom_server
+    PUBLIC
+        ${PROJECT_SOURCE_DIR}/src
+)
+
+target_link_libraries(ttiom_server
+    PUBLIC
+        nlohmann_json::nlohmann_json
+        OpenSSL::SSL
+        OpenSSL::Crypto
+)
+
+# The config event's and --version's build info: the engine's script, into this directory (engine/build_info.hpp
+# is header only, so libttiom stays unlinked).
+add_custom_target(ttiom_server_build_info ALL
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/build_info.cpp
+            -DVERSION=${PROJECT_VERSION} -P ${PROJECT_SOURCE_DIR}/cmake/TtiomBuildInfo.cmake
+    BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/build_info.cpp
+    COMMENT "Recording the server's build info"
+    VERBATIM
+)
+add_dependencies(ttiom_server ttiom_server_build_info)

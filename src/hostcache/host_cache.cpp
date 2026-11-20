@@ -2,16 +2,20 @@
 
 #include "ttiom/hostcache/host_cache.hpp"
 
+#include <pthread.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 #ifndef MADV_POPULATE_WRITE
 #define MADV_POPULATE_WRITE 23
@@ -45,7 +49,7 @@ constexpr std::uint32_t kNone = ~0u;
 
 // Per-slot bits (Step Thread); kNamedSlot is end_waves' scratch, clear outside it.
 constexpr Bits kPinned = 1, kComputed = 2, kNeedsRead = 4, kNoRead = 8, kCancelled = 16, kSubmitted = 32,
-               kNamedSlot = 64;
+               kNamedSlot = 64, kFill = 128;  // kFill: a fill load's slot, until its commit
 // Per-expert bits besides HostCache::duplicate and tail: check's and end_waves' scratch, clear outside them.
 constexpr Bits kExpertFlags = HostCache::duplicate | HostCache::tail;
 constexpr Bits kNamed = 8, kTailSet = 16, kTailClear = 32, kEvicted = 64;
@@ -53,41 +57,87 @@ constexpr Bits kNamed = 8, kTailSet = 16, kTailClear = 32, kEvicted = 64;
 // The outcome of a slot's last read (stored before the landed mark).
 enum Outcome : std::uint8_t { pending, done, failed, cancelled };
 
-enum class Kind : std::uint8_t { demand, load, wave };
+// The fill's claim byte per slot (docs/architecture.md § 10.3 § Fill). The owner bits change once, by a CAS from
+// unclaimed; whoever owns them owns the slot's read. Above them: kSub, the fill thread's submit has returned (its
+// ticket is written, or kRefused: the Reader refused it); the requests demand and cancel leave while the fill owns
+// the read but has not published kSub; kFilled, the load ended done (the fill's populate skips the slot).
+using Claim = std::uint8_t;
+constexpr Claim kOwner = 3, kOwnFill = 1, kOwnDemand = 2, kOwnCancelled = 3;
+constexpr Claim kSub = 4, kRaiseReq = 8, kCancelReq = 16, kFilled = 32, kRefused = 64;
+
+// fill: a read the fill thread submitted; fill_demand: a fill load's read that demand submitted.
+enum class Kind : std::uint8_t { demand, load, wave, fill, fill_demand };
+
+bool is_fill(Kind k) { return k == Kind::fill || k == Kind::fill_demand; }
 
 struct Completion {
     SlotIndex slot;
     ExpertIndex expert;
     Kind kind;
     ReadResult result;
+    std::string refused;  // a refused submit: the Reader's reason
 };
 
 // What the reads' done callbacks touch: it outlives the HostCache when a wave read completes late.
 struct Shared {
     explicit Shared(std::size_t slots) :
         landed(std::make_unique<std::atomic<bool>[]>(slots)),
-        outcome(std::make_unique<std::atomic<std::uint8_t>[]>(slots)) {}
+        outcome(std::make_unique<std::atomic<std::uint8_t>[]>(slots)),
+        claim(std::make_unique<std::atomic<Claim>[]>(slots)) {}
     std::unique_ptr<std::atomic<bool>[]> landed;
     std::unique_ptr<std::atomic<std::uint8_t>[]> outcome;
+    std::unique_ptr<std::atomic<Claim>[]> claim;
     std::mutex m;
     std::condition_variable cv;
     std::vector<Completion> completions;  // what commit() acts on: loads, failed demand and wave reads
-    std::uint32_t in_flight = 0;          // demand and prefetch reads whose done has not run
+    std::uint32_t in_flight = 0;          // demand, prefetch and fill reads whose done has not run
+    // The fill's counters: its loads finished (whoever submitted or settled them), of them done, their bytes; the
+    // fill thread's own reads in flight; go (pinned), stop (the destructor), returned (done has returned).
+    std::uint32_t fill_finished = 0, fill_done = 0, fill_own = 0;
+    std::uint64_t fill_bytes = 0;
+    bool fill_go = false, fill_stop = false, fill_returned = false;
 
     void complete(SlotIndex s, ExpertIndex e, Kind kind, const ReadResult& r) {
         const auto o = r.status == ReadResult::Status::done     ? Outcome::done
                        : r.status == ReadResult::Status::failed ? Outcome::failed
                                                                 : Outcome::cancelled;
         outcome[s].store(o, std::memory_order_relaxed);
+        if (is_fill(kind) && o == Outcome::done) {
+            claim[s].fetch_or(kFilled, std::memory_order_relaxed);  // read by the fill thread after m
+        }
         landed[s].store(true, std::memory_order_release);
         const std::lock_guard lock(m);
-        if (kind == Kind::load || o != Outcome::done) {
+        if (kind == Kind::load || is_fill(kind) || o != Outcome::done) {
             completions.push_back({s, e, kind, r});
+        }
+        if (is_fill(kind)) {
+            ++fill_finished;
+            fill_done += o == Outcome::done ? 1 : 0;
+            fill_bytes += o == Outcome::done ? r.bytes : 0;
+            fill_own -= kind == Kind::fill ? 1 : 0;
         }
         if (kind != Kind::wave) {
             --in_flight;
             cv.notify_all();
         }
+    }
+    // A fill load whose submit the Reader refused, its read not counted in flight: failed at the next commit.
+    void settle_refused(SlotIndex s, ExpertIndex e, Kind kind, std::string why) {
+        outcome[s].store(Outcome::failed, std::memory_order_relaxed);
+        landed[s].store(true, std::memory_order_release);
+        const std::lock_guard lock(m);
+        completions.push_back({s, e, kind, {0, ReadResult::Status::failed, 0, 0.0, 0.0}, std::move(why)});
+        ++fill_finished;
+        cv.notify_all();
+    }
+    // A fill load cancelled before anyone submitted it: settled at once, a cancelled load at the next commit.
+    void settle_unsubmitted(SlotIndex s, ExpertIndex e) {
+        outcome[s].store(Outcome::cancelled, std::memory_order_relaxed);
+        landed[s].store(true, std::memory_order_release);
+        const std::lock_guard lock(m);
+        completions.push_back({s, e, Kind::load, {0, ReadResult::Status::cancelled, 0, 0.0, 0.0}});
+        ++fill_finished;
+        cv.notify_all();
     }
 };
 
@@ -150,9 +200,11 @@ struct HostCache::Impl {
         std::uint32_t slots, floor;
         SlotIndex first;       // its first global slot
         std::byte* base;       // its first slot's bytes
-        SlotIndex never_used;  // slots [never_used, slots) were never mapped
+        SlotIndex never_used;  // slots [never_used, slots) were never mapped, but for [fill_lo, fill_hi)
         Fifo freed, lingering;
         std::uint32_t free = 0, pinned_free = 0;  // slots in state free; of them pinned
+        std::uint32_t fill_lo = 0, fill_hi = 0;   // the slots start_fill assigned; never_used jumps over them
+        bool never_used_slot(std::uint32_t i) const { return i >= never_used && (i < fill_lo || i >= fill_hi); }
     };
     std::vector<Class> classes;
     std::byte* region = nullptr;
@@ -179,7 +231,16 @@ struct HostCache::Impl {
 
     mutable std::vector<ExpertRef> transients;
     mutable bool transients_dirty = true;
-    std::vector<placement::Result> rejected;  // the next commit's Results of rejected and refused prefetches
+    // The next commit's Results of rejected and refused prefetches, unassigned fill loads and wait_fill's commit.
+    std::vector<placement::Result> rejected;
+
+    struct FillLoad {
+        SlotIndex slot;
+        ExpertIndex expert;
+    };
+    bool leased = false, fill_started = false;
+    std::vector<FillLoad> fill_loads;  // start_fill's, read by the fill thread only after fill_go
+    std::thread fill_thread;
 
     std::uint32_t slots() const { return static_cast<std::uint32_t>(state.size()); }
 
@@ -285,7 +346,9 @@ struct HostCache::Impl {
     void take_free(SlotIndex s) {
         Class& k = classes[class_of_slot(s)];
         if (s - k.first == k.never_used) {
-            ++k.never_used;
+            if (++k.never_used == k.fill_lo) {
+                k.never_used = k.fill_hi;
+            }
         } else if (lingering(s)) {
             unlink(k.lingering, s);
             unmap(s);
@@ -378,6 +441,38 @@ struct HostCache::Impl {
     }
     void warn(ExpertIndex e, Outcome o) const { warn(e, o == Outcome::failed ? "failed" : "cancelled"); }
 
+    // Cancels a fill load: claimed cancelled and settled if no one owns its read yet, or its read cancelled if the
+    // fill thread owns it; a demand-owned read is the caller's to cancel.
+    void cancel_fill_claim(SlotIndex s) {
+        Claim c = 0;
+        if (shared->claim[s].compare_exchange_strong(c, kOwnCancelled, std::memory_order_acq_rel)) {
+            shared->settle_unsubmitted(s, expert_of[s]);
+        } else if ((c & kOwner) == kOwnFill) {
+            request(s, kCancelReq);
+        }
+    }
+
+    // A demand's raise or a cancel's Reader::cancel of a read the fill thread owns: carried out here if its submit
+    // has returned, else by the fill thread right after it; once per request.
+    void request(SlotIndex s, Claim req) {
+        const Claim prev = shared->claim[s].fetch_or(req, std::memory_order_acq_rel);
+        if ((prev & req) != 0 || (prev & kSub) == 0 || (prev & kRefused) != 0) {
+            return;
+        }
+        if (req == kRaiseReq) {
+            reads->raise(ticket[s], reader::Priority::demand);
+        } else {
+            reads->cancel(ticket[s]);
+        }
+    }
+    void demand_fill(SlotIndex s);
+    void fill_run(
+        const std::vector<FillLoad>& loads,
+        int lanes,
+        const std::function<void(const HostCacheLoadReport&)>& done,
+        std::chrono::steady_clock::time_point t0);
+    void populate_unfilled() const;
+
     void init(const placement::HostBudget&, std::span<const FileRange>, HostReads&, const HostCacheConfig&);
     void prefetch(const placement::Prefetch& p);
     void cancel(std::uint32_t id);
@@ -387,9 +482,10 @@ std::uint64_t HostCache::metadata_bytes(std::uint32_t layers, std::uint32_t expe
     const std::uint64_t per_expert =
         sizeof(Offset) + sizeof(Size) + sizeof(SlotIndex) + sizeof(Heat) + sizeof(ClassIndex) + sizeof(Bits);
     const std::uint64_t per_slot = sizeof(StateByte) + sizeof(Bits) + sizeof(std::atomic<bool>) +
-                                   sizeof(std::atomic<std::uint8_t>) + sizeof(ExpertIndex) + 2 * sizeof(SlotIndex) +
-                                   sizeof(TicketT) + sizeof(PrefetchId) + sizeof(SlotIndex)  // the pending list
-                                   + sizeof(ExpertRef);                                      // transients()
+                                   sizeof(std::atomic<std::uint8_t>) + sizeof(std::atomic<Claim>) +
+                                   sizeof(ExpertIndex) + 2 * sizeof(SlotIndex) + sizeof(TicketT) + sizeof(PrefetchId) +
+                                   sizeof(SlotIndex)     // the pending list
+                                   + sizeof(ExpertRef);  // transients()
     return per_expert * layers * experts + per_slot * slots;
 }
 
@@ -516,6 +612,21 @@ HostCache::~HostCache() {
         return;
     }
     Impl& m = *impl_;
+    if (m.fill_thread.joinable()) {
+        {
+            const std::lock_guard lock(m.shared->m);
+            m.shared->fill_stop = true;
+            m.shared->cv.notify_all();
+        }
+        // Every fill load not yet read: claimed cancelled, or its read cancelled (a demand-submitted one below).
+        for (SlotIndex s = 0; s < m.slots(); ++s) {
+            if ((m.sbits[s] & kFill) == 0 || m.shared->outcome[s].load(std::memory_order_relaxed) != Outcome::pending) {
+                continue;
+            }
+            m.cancel_fill_claim(s);
+        }
+        m.fill_thread.join();  // it waits for its own reads and runs done if it has not run
+    }
     for (SlotIndex s = 0; s < m.slots(); ++s) {
         if ((m.sbits[s] & kSubmitted) != 0 &&
             m.shared->outcome[s].load(std::memory_order_relaxed) == Outcome::pending) {
@@ -578,6 +689,7 @@ std::optional<HostSlot> HostCache::lease(int layer, int expert) {
     if (m.slot_of[e] != kNone) {
         throw std::logic_error("host_cache: lease of an expert that has a slot");
     }
+    m.leased = true;
     const std::uint8_t c = m.cls_of[e];
     SlotIndex s = m.reuse_free(c);
     if (s != kNone) {
@@ -621,7 +733,9 @@ void HostCache::demand(const HostSlot& slot) {
         m.ticket[s] = m.submit(s, m.expert_of[s], reader::Priority::demand, reader::ByteClass::demand, Kind::demand);
         m.sbits[s] &= static_cast<Bits>(~kNeedsRead);
     } else if (m.state[s] == State::loading && m.expert_of[s] != kNone) {
-        if ((m.sbits[s] & kSubmitted) != 0) {
+        if ((m.sbits[s] & kFill) != 0) {
+            m.demand_fill(s);
+        } else if ((m.sbits[s] & kSubmitted) != 0) {
             m.reads->raise(m.ticket[s], reader::Priority::demand);
         }
     } else {
@@ -721,7 +835,7 @@ void HostCache::pin(const HostSlot& slot) {
     if ((m.sbits[s] & kPinned) != 0) {
         throw std::logic_error("host_cache: pin of a pinned slot");
     }
-    if (slot.index >= m.classes[slot.cls].never_used) {
+    if (m.classes[slot.cls].never_used_slot(slot.index)) {
         throw std::logic_error("host_cache: pin of a never-used slot");  // it holds no bytes; tier 1 skips none
     }
     m.sbits[s] |= kPinned;
@@ -914,6 +1028,9 @@ void HostCache::Impl::cancel(std::uint32_t id) {
     if (s == kNone || (sbits[s] & kCancelled) != 0) {
         return;  // not ours: a Promotion id
     }
+    if ((sbits[s] & kFill) != 0) {
+        cancel_fill_claim(s);  // demand-owned: kSubmitted, below
+    }
     if ((sbits[s] & kSubmitted) != 0) {
         reads->cancel(ticket[s]);
     }
@@ -929,7 +1046,7 @@ std::vector<placement::Result> HostCache::commit() {
         list.swap(m.shared->completions);
     }
     std::vector<placement::Result> out;
-    auto finish = [&m, &out](SlotIndex s, Outcome o, const ReadResult* r) {
+    auto finish = [&m, &out](SlotIndex s, Outcome o, const ReadResult* r, const std::string& refused) {
         const bool was_cancelled = (m.sbits[s] & kCancelled) != 0;
         const auto status = was_cancelled          ? placement::Result::Status::cancelled
                             : o == Outcome::done   ? placement::Result::Status::done
@@ -949,16 +1066,27 @@ std::vector<placement::Result> HostCache::commit() {
             return;
         }
         if (!was_cancelled) {
-            m.warn(m.expert_of[s], o);
+            if (refused.empty()) {
+                m.warn(m.expert_of[s], o);
+            } else {
+                m.warn(m.expert_of[s], "failed (" + refused + ")");
+            }
         }
         m.free_to_freed(s);
     };
+    std::vector<Completion> deferred;
     for (const Completion& c : list) {
         const Outcome o = c.result.status == ReadResult::Status::done     ? Outcome::done
                           : c.result.status == ReadResult::Status::failed ? Outcome::failed
                                                                           : Outcome::cancelled;
-        if (c.kind == Kind::load) {
-            finish(c.slot, o, &c.result);
+        // A fill read can complete before its submit returns: the slot is freed or reused only once the fill
+        // thread has written its ticket (kSub), so that write never races the Step Thread.
+        if (c.kind == Kind::fill && (m.shared->claim[c.slot].load(std::memory_order_acquire) & kSub) == 0) {
+            deferred.push_back(c);
+            continue;
+        }
+        if (c.kind == Kind::load || is_fill(c.kind)) {
+            finish(c.slot, o, &c.result, c.refused);
             continue;
         }
         m.warn(c.expert, o);
@@ -969,13 +1097,254 @@ std::vector<placement::Result> HostCache::commit() {
     for (std::size_t i = m.pending.size(); i-- > 0;) {
         const SlotIndex s = m.pending[i];
         if ((m.sbits[s] & kNoRead) != 0) {
-            finish(s, Outcome::done, nullptr);
+            finish(s, Outcome::done, nullptr, {});
         }
+    }
+    if (!deferred.empty()) {
+        const std::lock_guard lock(m.shared->m);
+        m.shared->completions.insert(m.shared->completions.begin(), deferred.begin(), deferred.end());
     }
     out.insert(out.end(), m.rejected.begin(), m.rejected.end());
     m.rejected.clear();
     m.transients_dirty = true;
     return out;
+}
+
+void HostCache::Impl::demand_fill(SlotIndex s) {
+    Claim c = 0;
+    if (shared->claim[s].compare_exchange_strong(c, kOwnDemand, std::memory_order_acq_rel)) {
+        try {
+            ticket[s] = submit(s, expert_of[s], reader::Priority::demand, reader::ByteClass::demand, Kind::fill_demand);
+        } catch (const std::exception& x) {
+            // Refused: the load fails (a failed Result and host_load_failed at the next commit), as a fill submit.
+            shared->settle_refused(s, expert_of[s], Kind::fill_demand, x.what());
+        }
+    } else if ((c & kOwner) == kOwnFill) {
+        request(s, kRaiseReq);
+    }  // demand-owned: already submitted at demand priority
+}
+
+void HostCache::start_fill(
+    std::span<const placement::Prefetch> host_loads, std::function<void(const HostCacheLoadReport&)> done) {
+    Impl& m = *impl_;
+    if (m.fill_started) {
+        throw std::logic_error("host_cache: start_fill called twice");
+    }
+    if (m.leased) {
+        throw std::logic_error("host_cache: start_fill after a lease");
+    }
+    std::vector<std::uint32_t> ids, pending_ids;
+    for (const placement::Prefetch& p : host_loads) {
+        m.expert_index(p.layer, p.expert);
+        ids.push_back(p.id);
+    }
+    for (SlotIndex s : m.pending) {
+        pending_ids.push_back(m.prefetch_id[s]);
+    }
+    std::sort(ids.begin(), ids.end());
+    std::sort(pending_ids.begin(), pending_ids.end());
+    if (const auto it = std::adjacent_find(ids.begin(), ids.end()); it != ids.end()) {
+        throw std::invalid_argument("host_cache: start_fill: Prefetch id " + std::to_string(*it) + " repeats");
+    }
+    for (std::uint32_t id : ids) {
+        if (std::binary_search(pending_ids.begin(), pending_ids.end(), id)) {
+            throw std::invalid_argument(
+                "host_cache: start_fill: Prefetch id " + std::to_string(id) + " is a pending load's");
+        }
+    }
+
+    // The thread first, so that if it cannot start nothing is assigned yet; it reads fill_loads only after fill_go.
+    const int lanes = std::max(1, m.reads->lanes(m.pack));
+    const auto t0 = std::chrono::steady_clock::now();
+    m.fill_thread = std::thread([&m, lanes, done = std::move(done), t0] { m.fill_run(m.fill_loads, lanes, done, t0); });
+    m.fill_started = true;
+
+    // Each class's loads take its never-used slots from max(floor, never_used) up, so the reserve and the slots
+    // below it that earlier prefetches left never-used stay first in reuse order.
+    std::vector<std::uint32_t> next(m.classes.size());
+    for (std::size_t c = 0; c < m.classes.size(); ++c) {
+        next[c] = std::max(m.classes[c].floor, m.classes[c].never_used);
+        m.classes[c].fill_lo = next[c];
+    }
+    std::vector<Impl::FillLoad>& loads = m.fill_loads;
+    for (const placement::Prefetch& p : host_loads) {
+        const ExpertIndex e = m.expert_index(p.layer, p.expert);
+        const std::uint8_t c = m.cls_of[e];
+        Impl::Class& k = m.classes[c];
+        if (m.slot_of[e] != kNone || next[c] >= k.slots) {
+            m.rejected.push_back({p.id, placement::Result::Status::cancelled, 0, 0.0f, 0.0f, 0.0f});
+            continue;
+        }
+        const SlotIndex s = k.first + next[c]++;
+        m.map(s, e);
+        m.set_state(s, State::loading);
+        m.sbits[s] = kFill;
+        m.prefetch_id[s] = p.id;
+        m.begin_read(s);
+        m.shared->claim[s].store(0, std::memory_order_relaxed);
+        m.pending.push_back(s);
+        loads.push_back({s, e});
+    }
+    for (std::size_t c = 0; c < m.classes.size(); ++c) {
+        Impl::Class& k = m.classes[c];
+        k.fill_hi = next[c];
+        if (k.never_used == k.fill_lo) {
+            k.never_used = k.fill_hi;
+        }
+    }
+    m.transients_dirty = true;
+    if (!m.cfg.fill_cpus.empty()) {
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        bool settable = true;
+        for (const int c : m.cfg.fill_cpus) {
+            if (c < 0 || c >= CPU_SETSIZE) {
+                settable = false;
+            } else {
+                CPU_SET(c, &set);
+            }
+        }
+        if ((!settable || pthread_setaffinity_np(m.fill_thread.native_handle(), sizeof set, &set) != 0) && m.cfg.warn) {
+            std::string list;
+            for (const int c : m.cfg.fill_cpus) {
+                list += (list.empty() ? "" : ",") + std::to_string(c);
+            }
+            m.cfg.warn("fill_cpus_ignored", "fill_cpus " + list + " cannot be set; the fill thread runs unpinned");
+        }
+    }
+    const std::lock_guard lock(m.shared->m);
+    m.shared->fill_go = true;
+    m.shared->cv.notify_all();
+}
+
+// The fill thread. It touches the Step Thread's state only through Shared and ticket[s] of the slots it owns, and
+// reads the immutable records and class layout.
+void HostCache::Impl::fill_run(
+    const std::vector<FillLoad>& loads,
+    int lanes,
+    const std::function<void(const HostCacheLoadReport&)>& done,
+    std::chrono::steady_clock::time_point t0) {
+    Shared& sh = *shared;
+    bool stopped = false;
+    {
+        std::unique_lock lock(sh.m);
+        sh.cv.wait(lock, [&sh] { return sh.fill_go || sh.fill_stop; });
+        stopped = !sh.fill_go;  // start_fill threw after the thread started: the loop reads nothing, done runs
+    }
+    for (const FillLoad& l : loads) {
+        const SlotIndex s = l.slot;
+        {
+            // A free lane before the claim: a claimed slot is never left waiting unsubmitted.
+            std::unique_lock lock(sh.m);
+            sh.cv.wait(lock, [&sh, lanes] { return sh.fill_own < static_cast<std::uint32_t>(lanes) || sh.fill_stop; });
+            if (sh.fill_stop) {
+                stopped = true;
+                break;
+            }
+        }
+        Claim c = 0;
+        if (!sh.claim[s].compare_exchange_strong(c, kOwnFill, std::memory_order_acq_rel)) {
+            continue;  // demand submitted it, or a cancel settled it
+        }
+        {
+            std::unique_lock lock(sh.m);
+            if (sh.fill_stop) {
+                lock.unlock();
+                sh.settle_unsubmitted(s, l.expert);
+                stopped = true;
+                break;
+            }
+            ++sh.in_flight;
+            ++sh.fill_own;
+        }
+        reader::ReadRequest q{
+            range(l.expert), dst(s, l.expert), reader::Priority::prefetch, reader::ByteClass::fill, {}};
+        q.done = [sh = shared, s, e = l.expert](const ReadResult& r) { sh->complete(s, e, Kind::fill, r); };
+        std::optional<std::string> refused;
+        TicketT t = 0;
+        try {
+            t = reads->submit(std::move(q));
+        } catch (const std::exception& x) {
+            refused = x.what();
+        }
+        if (refused) {
+            // Its requests are dropped; the load fails (a failed Result and host_load_failed at the next commit).
+            sh.claim[s].fetch_or(kSub | kRefused, std::memory_order_acq_rel);
+            {
+                const std::lock_guard lock(sh.m);
+                --sh.in_flight;
+                --sh.fill_own;
+            }
+            sh.settle_refused(s, l.expert, Kind::fill, std::move(*refused));
+            continue;
+        }
+        ticket[s] = t;
+        const Claim prev = sh.claim[s].fetch_or(kSub, std::memory_order_acq_rel);
+        if ((prev & kRaiseReq) != 0) {
+            reads->raise(t, reader::Priority::demand);
+        }
+        if ((prev & kCancelReq) != 0) {
+            reads->cancel(t);
+        }
+    }
+    if (!stopped) {
+        std::unique_lock lock(sh.m);
+        sh.cv.wait(lock, [&sh, &loads] { return sh.fill_finished == loads.size() || sh.fill_stop; });
+        stopped = sh.fill_stop;
+    }
+    if (stopped) {
+        std::unique_lock lock(sh.m);
+        sh.cv.wait(lock, [&sh] { return sh.fill_own == 0; });
+    } else {
+        populate_unfilled();
+    }
+    HostCacheLoadReport report{};
+    {
+        const std::lock_guard lock(sh.m);
+        report.experts = sh.fill_done;
+        report.bytes = sh.fill_bytes;
+    }
+    report.failed = static_cast<std::uint32_t>(loads.size()) - report.experts;
+    report.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (done) {
+        done(report);
+    }
+    const std::lock_guard lock(sh.m);
+    sh.fill_returned = true;
+    sh.cv.notify_all();
+}
+
+// Faults in every maximal run of slots no fill load filled: those start_fill assigned nothing and those whose load
+// did not end done. A present page stays as it is, so a read into one of them meanwhile is safe; errors are ignored
+// (those pages fault in on first use).
+void HostCache::Impl::populate_unfilled() const {
+    for (const Class& k : classes) {
+        std::uint32_t i = 0;
+        while (i < k.slots) {
+            if ((shared->claim[k.first + i].load(std::memory_order_relaxed) & kFilled) != 0) {
+                ++i;
+                continue;
+            }
+            const std::uint32_t from = i;
+            while (i < k.slots && (shared->claim[k.first + i].load(std::memory_order_relaxed) & kFilled) == 0) {
+                ++i;
+            }
+            madvise(k.base + from * k.slot_bytes, (i - from) * k.slot_bytes, MADV_POPULATE_WRITE);
+        }
+    }
+}
+
+void HostCache::wait_fill() {
+    Impl& m = *impl_;
+    if (!m.fill_started) {
+        throw std::logic_error("host_cache: wait_fill before start_fill");
+    }
+    {
+        std::unique_lock lock(m.shared->m);
+        m.shared->cv.wait(lock, [&m] { return m.shared->fill_returned; });
+    }
+    const std::vector<placement::Result> results = commit();
+    m.rejected.insert(m.rejected.begin(), results.begin(), results.end());
 }
 
 }  // namespace ttiom

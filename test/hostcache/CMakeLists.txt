@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# The Host Cache's tests (005-SSD-STREAMING/HOST-TIER/HOST-CACHE): a fake HostReads completes the reads by hand; the
+# The Host Cache's tests (005-SSD-STREAMING/HOST-TIER/HOST-CACHE, HOST-FILL): a fake HostReads completes the reads by hand; the
 # region is checked through /proc. No files, no device.
 add_executable(test_hostcache
         host_cache_test.hpp
+        test_fill.cpp
         test_reads.cpp
         test_region.cpp
         test_states.cpp

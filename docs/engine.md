@@ -96,6 +96,7 @@ Warning codes:
 | `host_load_failed` | a Host Cache read failed or was cancelled (layer, expert, cause): a prefetch's or the fill's expert stays Offline, a demand or wave read's slot is freed |
 | `reader_cpus_ignored` | the reader could not pin its pool threads, or CACHE its thread, to `reader.cpus`; they run unpinned (one warning from each) |
 | `reader_uncalibrated` | a drive holding a pack has no entry in `.ttiom-reader-calibration.json` (§ Reader calibration); the message names every such disk with the depth it runs at ("auto" falls back to the default depth, `reader.depth` and the Engram cap still apply) |
+| `fill_cpus_ignored` | the Host Cache could not pin its fill thread to `reader.cpus` (`HostCacheConfig::fill_cpus`); it runs unpinned |
 | `profile_save_failed` | `UsageProfile::save()` failed; the engine goes on |
 | `perf_sync_segments` | at startup, `perf.sync_segments` is on: decode is slower, for diagnosis only |
 | `sampling_overridden` | Reproducible Mode replaced a request's sampling fields with greedy, seed 0 |

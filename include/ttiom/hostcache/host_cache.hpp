@@ -2,8 +2,9 @@
 
 // The Host Cache (docs/architecture.md § 10.3): one locked region of fixed slots in size classes, the map
 // (layer, expert) -> slot, the slot states and flags, the reserve and its reuse order, demand reads and joins, and
-// the Policy's Host Cache decisions at the tick. It carries out decisions and makes none of its own. Every member
-// but landed() and the reads' completions runs on the Step Thread.
+// the Policy's Host Cache decisions at the tick, and the background fill (HOST-FILL). It carries out decisions and
+// makes none of its own. Every member but landed(), the reads' completions and the fill thread runs on the Step
+// Thread.
 
 #pragma once
 
@@ -27,9 +28,18 @@ namespace ttiom {
 struct HostCacheConfig {
     std::uint16_t layers = 0, experts = 0;  // Budgets: records, record_class and the heat copy are layers × experts
     bool lock = true;                       // memory.lock_host_variants: mlock2 the region
-    // On the Step Thread, inside commit() or apply(); codes: host_load_failed ("layer L expert E: failed|cancelled",
-    // or "…: failed (<the Reader's refusal>)" from apply).
+    std::vector<int> fill_cpus{};           // the fill thread's CPUs (the caller passes reader.cpus); empty: unpinned
+    // On the Step Thread, inside commit(), apply() or start_fill(); codes: host_load_failed ("layer L expert E:
+    // failed|cancelled", or "…: failed (<the Reader's refusal>)" from apply, or from commit for a fill load),
+    // fill_cpus_ignored (the fill thread could not be pinned to fill_cpus; it runs unpinned).
     std::function<void(std::string_view code, std::string_view message)> warn{};
+};
+
+struct HostCacheLoadReport {  // the fill's end, event host_cache_loaded
+    double ms;                // from start_fill to the call of done
+    std::uint32_t experts;    // assigned loads done
+    std::uint32_t failed;     // assigned loads failed or cancelled
+    std::uint64_t bytes;      // of the done ones, whoever submitted them
 };
 
 struct HostSlot {  // data = the class's base + index · slot_bytes
@@ -68,8 +78,9 @@ public:
     HostCache(const placement::HostBudget&, std::span<const FileRange> records, HostReads&, const HostCacheConfig&);
     HostCache(const HostCache&) = delete;
     HostCache& operator=(const HostCache&) = delete;
-    // Cancels the demand and prefetch reads it submitted, waits until each one's done has run, unmaps. The caller's
-    // wave reads must have completed.
+    // Cancels the demand, prefetch and fill reads it submitted, waits until each one's done has run (and the fill's
+    // done, if it has not run, with the unfinished loads counted failed), unmaps. The caller's wave reads must have
+    // completed.
     ~HostCache();
 
     // Step Thread only. A layer or expert out of range is std::invalid_argument; so is a slot of no class.
@@ -113,6 +124,19 @@ public:
     // An upload reads it outside the step; std::logic_error if pinned or never used (it holds no bytes).
     void pin(const HostSlot&);
     void unpin(const HostSlot&);  // std::logic_error if not pinned
+
+    // Once, before any lease, at startup (docs/architecture.md § 10.3 § Fill): maps each load, in order, to the
+    // first never-used slot of its class at or above its reserve floor, loading, and starts the fill thread, which
+    // submits their reads in order (Priority::prefetch, ByteClass::fill, at most the pack's lanes in flight); returns
+    // at once. A load without such a slot, of an expert already mapped or repeated gets a cancelled Result at the
+    // next commit. done runs once, on the fill thread, after the slots no load filled are faulted in; it must not
+    // throw. std::invalid_argument, nothing changed: a layer or expert out of range, an id that repeats or is a
+    // pending load's. std::logic_error: a second call, or one after a lease.
+    void start_fill(
+        std::span<const placement::Prefetch> host_loads, std::function<void(const HostCacheLoadReport&)> done);
+    // Blocks until the fill's done has returned, then commits like commit(); those Results come with the next
+    // commit(). std::logic_error before start_fill.
+    void wait_fill();
 
     // Any thread.
     const std::atomic<bool>& landed(const HostSlot&) const;  // set with release order by the read's completion

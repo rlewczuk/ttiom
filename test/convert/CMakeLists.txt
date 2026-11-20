@@ -9,8 +9,8 @@ endif()
 
 set(mini_dir ${CMAKE_CURRENT_BINARY_DIR}/mini)
 
-# OUTPUT: ~171 MiB, a generated input in the machine-wide cache: the mini sources and the Model Directory built from
-# them, its Device Pack and Coded Pack at least D (16 MiB) each (the Coded Pack ~22 MiB).
+# OUTPUT: ~181 MiB, a generated input in the machine-wide cache: the mini sources and the Model Directory built from
+# them, its Device Pack, Coded Pack and Host Pack at least D (16 MiB) each (the Coded Pack ~22 MiB).
 ttiom_add_test(NAME convert_mini_dir
                COMMAND ${UV_EXECUTABLE} run --project python --frozen python -B test/convert/make_mini_dir.py ${mini_dir}
                LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR}

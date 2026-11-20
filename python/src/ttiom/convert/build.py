@@ -2,19 +2,16 @@
 """ttiom-convert build: the whole Model Directory in one resumable command (BUILD's spec § Run order). The parent
 plans, keeps the journal and decides everything; spawned worker processes write items and return their digests, so
 neither --jobs, the work order nor a kill can change a byte. step.py holds the items, the worker pool, the progress
-lines and the file helpers."""
+lines, the file helpers and the phases build shares with host-pack (step.Journaled)."""
 
 import argparse
-import contextlib
 import datetime
 import os
 import time
-from collections.abc import Iterator
 from pathlib import Path
-from typing import NoReturn
 
 from ttiom import paths
-from ttiom.convert import coded, engram, journal, pack, plan, step, verify
+from ttiom.convert import coded, engram, host, journal, pack, plan, step, verify
 from ttiom.convert import gguf as ttgguf
 from ttiom.convert.coded import CODED_D, CODED_FILE, CodedPlan
 from ttiom.convert.gguf import Hasher, cs_file
@@ -25,18 +22,17 @@ from ttiom.convert.step import (
     MANIFEST_TMP,
     BuildError,
     Item,
-    Pool,
     Progress,
     Summary,
-    dumps,
     fallocate,
-    rehash,
-    write_synced,
 )
-from ttiom.ref import resources, usage_profile
+from ttiom.ref import usage_profile
 
 MANIFEST = verify.MANIFEST
-PHASES = ("plan", "state", "headers", "rehash", "convert", "patch", "check")
+
+# build runs the host-pack step last (docs/formats.md § Manifest, Adding the Host Pack); tests of build's own logic
+# turn it off, as they set step.START_METHOD.
+HOST_PACK = True
 _COPY_READ = 1 << 24
 
 
@@ -56,6 +52,11 @@ def _tensor(file: str, entry: Entry) -> bytes:
     if file == CODED_FILE:
         return coded.write_tensor(path, entry, _W["checkpoint"])
     return engram.write_tensor(path, entry, _W["checkpoint"], _W["ista"])
+
+
+def _task(item: Item) -> tuple:
+    """The item's worker function and arguments."""
+    return (_tensor, (item.file, item.entry)) if item.entry is not None else (_copy, (item.copy,))
 
 
 def _copy(copy: plan.Copy) -> bytes:
@@ -178,55 +179,17 @@ def _manifest(p: Plan, cp: CodedPlan, model_dir: Path, checkpoint: Checkpoint, d
 # The build.
 
 
-class _Build:
+class _Build(step.Journaled):
     """One build of the Model Directory `dir`: run() goes through the phases, and every method below it is one of
-    them or a part of one."""
+    them or a part of one; step.Journaled has the phases it shares with host-pack."""
+
+    NOUN = "build"
+    RESTART = "rerun with --restart to build it afresh"
 
     def __init__(self, checkpoint_dir, ista_dir, model_dir, jobs: int, profile, summary: Summary, usage):
+        super().__init__(model_dir, journal.NAME, jobs, summary, usage)
         self.checkpoint_dir, self.ista_dir = Path(checkpoint_dir).absolute(), Path(ista_dir).absolute()
-        self.dir, self.jobs, self.profile, self.summary = Path(model_dir).absolute(), jobs, profile, summary
-        self.journal_path = self.dir / journal.NAME
-        self.progress = Progress([], usage)
-        self.pool: Pool | None = None
-        self.lines: list[journal.Line] = []  # the journal's lines after line 1, as on disk
-        self.writer: journal.Writer | None = None
-        self.by_key: dict[tuple, Item] = {}
-
-    @contextlib.contextmanager
-    def phase(self, name: str) -> Iterator[None]:
-        """Times the phase into the summary; its progress line comes first, but for the plan's, which needs the
-        plan's counts and comes last."""
-        if name != "plan":
-            self.progress.set_phase(name)
-        start = time.monotonic()
-        try:
-            yield
-        finally:
-            self.summary.phases[name] = self.summary.phases.get(name, 0.0) + time.monotonic() - start
-
-    @contextlib.contextmanager
-    def appending(self) -> Iterator[None]:
-        self.writer = journal.Writer(self.journal_path)
-        try:
-            yield
-        finally:
-            self.writer.close()
-            self.writer = None
-
-    def append(self, line: journal.Line) -> None:
-        self.writer.append(line)
-        self.lines.append(line)
-
-    @property
-    def digests(self) -> dict[tuple, bytes]:
-        return {line.key: line.digest for line in self.lines if not isinstance(line, Header)}
-
-    def rewrite(self, drop: set[tuple]) -> None:
-        self.lines = [line for line in self.lines if line.key not in drop]
-        journal.rewrite(self.journal_path, self.hash, self.lines)
-
-    def refuse(self, reason: str) -> NoReturn:
-        raise BuildError(f"{self.dir}: {reason}; nothing was changed: rerun with --restart to build it afresh")
+        self.profile = profile
 
     def run(self, restart: bool) -> None:
         with self.phase("plan"):
@@ -245,15 +208,7 @@ class _Build:
                 journal.rewrite(self.journal_path, self.hash, [])
         with self.phase("headers"), self.appending():
             self.headers()
-        # Sized once the state is known: the items left to convert, or the re-hash's tasks if more.
-        rehashes = min(self.jobs, len(self.digests)) if state == "resume" else 0
-        workers = min(self.jobs, max(len(self.items) - len(self.digests), rehashes))
-        self.pool = Pool(workers, (self.checkpoint_dir, self.ista_dir, self.dir), _init)
-        if state == "resume":
-            with self.phase("rehash"):
-                self.rehash()
-        with self.phase("convert"), self.appending():
-            self.convert()
+        self.work(state, (self.checkpoint_dir, self.ista_dir, self.dir), _init, _task)
         with self.phase("patch"):
             self.patch()
         with self.phase("check"):
@@ -288,7 +243,9 @@ class _Build:
         the temporaries and the torn last line."""
         outputs = [PACK_FILE, ENGRAM_FILE, CODED_FILE, *(c.name for c in self.plan.copies)]
         if restart:
-            for name in (MANIFEST, MANIFEST_TMP, journal.NAME, journal.TMP, *outputs):
+            # The Host Pack too: the new shards' mtimes would refuse its journal.
+            host_files = (host.HOST_FILE, host.JOURNAL, host.JOURNAL + ".tmp")
+            for name in (MANIFEST, MANIFEST_TMP, journal.NAME, journal.TMP, *outputs, *host_files):
                 (self.dir / name).unlink(missing_ok=True)
             return "fresh"
         if not self.journal_path.exists():
@@ -296,24 +253,11 @@ class _Build:
             if present:
                 self.refuse(f"{present[0]} is there but no journal {journal.NAME}")
             return "fresh"
-        try:
-            j = journal.read(self.journal_path)
-        except (journal.JournalError, OSError) as e:
-            self.refuse(f"unreadable journal: {e}")
-        if j.plan_hash != self.hash:
-            self.refuse(
-                f"{journal.NAME} is of plan {j.plan_hash}, this build's is {self.hash} "
-                "(a source, the converter or its commit changed)"
-            )
+        j = self.read_journal()
         self.check_lines(j.lines)
-        self.lines = list(j.lines)
         if self.finished():
             return "up to date"
-        for tmp in (MANIFEST_TMP, journal.TMP):
-            (self.dir / tmp).unlink(missing_ok=True)
-        if j.torn:
-            journal.cut_torn(self.journal_path, j)
-        return "resume"
+        return self.resume(j)
 
     def finished(self) -> bool:
         if not (self.dir / MANIFEST).exists():
@@ -370,40 +314,6 @@ class _Build:
                 fallocate(self.dir / file, size)
                 self.append(Header(file))
 
-    def rehash(self) -> None:
-        """Re-hashes the last `jobs` item lines; a mismatch drops the line, so that item is redone."""
-        last = [line for line in self.lines if not isinstance(line, Header)][-self.jobs :]
-        found: dict[tuple, bytes] = {}
-        tasks = []
-        for line in last:
-            item = self.by_key[line.key]
-            tasks.append((item, rehash, (self.dir / item.file, item.offset, item.size)))
-        self.pool.run(tasks, lambda item, digest: found.__setitem__(item.key, digest))
-        bad = {line.key for line in last if found[line.key] != line.digest}
-        self.summary.rehashed, self.summary.mismatches = len(last), len(bad)
-        if bad:
-            self.rewrite(bad)
-
-    def convert(self) -> None:
-        digests = self.digests
-        todo = [i for i in self.items if i.key not in digests]
-        self.summary.skipped = len(self.items) - len(todo)
-        self.progress.to_write = sum(i.size for i in todo)
-        for item in self.items:
-            if item.key in digests:
-                self.progress.item(item, written=False)
-
-        def done(item: Item, digest: bytes) -> None:
-            self.append(item.line(digest))
-            self.summary.converted += 1
-            self.summary.written += item.size
-            self.progress.item(item, written=True)
-
-        def task(item: Item) -> tuple:
-            return (_tensor, (item.file, item.entry)) if item.entry is not None else (_copy, (item.copy,))
-
-        self.pool.run([(i, *task(i)) for i in todo], done)
-
     def patch(self) -> None:
         digests = self.digests
         for file, module in ((PACK_FILE, pack), (ENGRAM_FILE, engram)):
@@ -412,47 +322,25 @@ class _Build:
         tensors = {k[2]: d for k, d in digests.items() if k[0] == "tensor" and k[1] == CODED_FILE}
         coded.patch_checksums(self.dir / CODED_FILE, self.coded, tensors)
 
-    def install(self, manifest: dict) -> None:
-        """manifest written to its temporary, the full check against it, then the rename. A failed item's journal
-        line is dropped, so a rerun redoes it, unless redoing it would give the same bytes: a copy found intact,
-        whose source is wrong."""
-        tmp = self.dir / MANIFEST_TMP
-        write_synced(tmp, dumps(manifest))
-        try:
-            verify.full_check(self.dir, manifest=tmp, shape=self.shape, threads=self.jobs)
-        except verify.VerifyError as e:
-            tmp.unlink()
-            key = ("tensor", e.file, e.tensor) if e.tensor is not None else ("copy", e.file)
-            if key not in self.digests:
-                raise BuildError(f"{e}; rerun with --restart") from e
-            if key[0] == "copy" and cs_file(self.dir / e.file) == self.digests[key]:
-                # Copying again gives the same bytes: the line stays, so a rerun cannot loop on it.
-                raise BuildError(
-                    f"{e}; the file is an intact copy, so its source is wrong: fix it, then rerun with --restart"
-                ) from e
-            self.rewrite({key})
-            raise BuildError(f"{e}; its journal line is dropped, so a rerun redoes it if the file was damaged") from e
-        os.rename(tmp, self.dir / MANIFEST)
-        journal.sync_dir(self.dir)
-
 
 def build(checkpoint_dir, ista_dir, model_dir, jobs: int, restart: bool, *, profile=None) -> Summary:
-    """Builds or resumes the Model Directory model_dir from the checkpoint and ISTA's shards; returns once
-    manifest.json is in place and the full check passed. `profile` replaces the committed Usage Profile (tests
-    only). Raises BuildError (or the PlanError, SourceError or OSError of its cause). Samples the resources of this
-    process and its workers."""
-    if jobs < 1:
-        raise BuildError(f"jobs {jobs}: expected at least 1")
-    summary, start = Summary(), time.monotonic()
-    with resources.sample(interval=0.5, pids=step.children) as usage:
-        b = _Build(checkpoint_dir, ista_dir, model_dir, jobs, profile, summary, usage)
-        try:
-            b.run(restart)
-        finally:
-            if b.pool is not None:
-                b.pool.close()
-    summary.elapsed = time.monotonic() - start
-    summary.peak_rss = usage.peak_rss_anon
+    """Builds or resumes the Model Directory model_dir from the checkpoint and ISTA's shards, then runs the host-pack
+    step (also when the build itself is up to date; HOST_PACK); returns once manifest.json is in place and the checks
+    passed. `profile` replaces the committed Usage Profile (tests only). Raises BuildError (or the PlanError,
+    SourceError or OSError of its cause). Samples the resources of this process and its workers."""
+    start = time.monotonic()
+    summary = step.run_step(
+        lambda summary, usage: _Build(checkpoint_dir, ista_dir, model_dir, jobs, profile, summary, usage), jobs, restart
+    )
+    if HOST_PACK:
+        h = host.host_pack(model_dir, jobs)
+        summary.files |= h.files
+        summary.tensors |= h.tensors
+        summary.phases["host-pack"] = h.elapsed
+        summary.converted, summary.written = summary.converted + h.converted, summary.written + h.written
+        summary.up_to_date = summary.up_to_date and h.up_to_date
+        summary.peak_rss = max(summary.peak_rss, h.peak_rss)
+        summary.elapsed = time.monotonic() - start
     return summary
 
 

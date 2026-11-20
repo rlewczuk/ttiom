@@ -36,6 +36,7 @@ using loader::detail::nk_text;
 constexpr std::string_view manifest_name = "manifest.json";
 constexpr std::string_view profile_name = "usage-profile.shipped";
 constexpr std::string_view learned_name = "usage-profile.learned";
+constexpr std::string_view host_name = "host-pack.gguf";
 constexpr std::uint64_t pack_d = std::uint64_t{16} * 1024 * 1024;  // docs/formats.md § Byte order and GGUF rules
 
 // One files[] entry of the manifest; unknown fields and sources are not read.
@@ -48,11 +49,12 @@ struct Entry {
     std::uint64_t header_bytes = 0;  // covers_header only
 };
 
-// The files every Model Directory lists (docs/formats.md § Model Directory).
+// The files every Model Directory lists (docs/formats.md § Model Directory), and the optional Host Pack.
 struct Fixed {
     std::string name, role, format;
     std::uint64_t major;
     std::uint64_t header_bytes;  // 0: covers the file
+    bool optional = false;       // a directory may lack it
 };
 
 const std::vector<Fixed>& fixed_files() {
@@ -66,6 +68,7 @@ const std::vector<Fixed>& fixed_files() {
         }
         f.push_back({std::string(profile_name), "usage-profile", "ttiom-usage-profile", 1, 0});
         f.push_back({"coded-pack.gguf", "coded-pack", "ttiom-coded", 1, pack_d});
+        f.push_back({std::string(host_name), "host-pack", "ttiom-host", 1, pack_d, true});
         return f;
     }();
     return fixed;
@@ -73,7 +76,7 @@ const std::vector<Fixed>& fixed_files() {
 
 // Indices of fixed_files().
 constexpr std::size_t fixed_pack = 0, fixed_engram = 1, fixed_profile = 2 + IstaGguf::shard_count,
-                      fixed_coded = 3 + IstaGguf::shard_count;
+                      fixed_coded = 3 + IstaGguf::shard_count, fixed_host = 4 + IstaGguf::shard_count;
 
 std::string in_quotes(std::string_view s) { return "\"" + std::string(s) + "\""; }
 
@@ -234,7 +237,7 @@ void check_fixed_entry(const ManifestReader& r, const Entry& e, const Fixed& f, 
 }
 
 // Quick check step 2: the entries, in manifest order; fixed[i] is the index of
-// fixed_files()[i] among them.
+// fixed_files()[i] among them, or the entry count for an optional file not listed.
 std::vector<Entry> read_entries(const ManifestReader& r, const json& manifest, std::vector<std::size_t>& fixed) {
     const json& files = r.field(manifest, "files", "");
     if (!files.is_array()) {
@@ -258,7 +261,7 @@ std::vector<Entry> read_entries(const ManifestReader& r, const json& manifest, s
         entries.push_back(std::move(e));
     }
     for (std::size_t k = 0; k < known.size(); ++k) {
-        if (fixed[k] == files.size()) {
+        if (fixed[k] == files.size() && !known[k].optional) {
             r.fail("files", "no entry for " + known[k].name);
         }
     }
@@ -290,6 +293,29 @@ void check_coded_sources(const ManifestReader& r, const json& manifest, std::siz
                 where,
                 "source " + name + " of size " + std::to_string(size) +
                     " is not among the sources of device-pack.gguf; the Coded Pack belongs to another model");
+        }
+    }
+}
+
+// The Host Pack's same-model check, its manifest part (docs/formats.md § Host Pack, Keys): each
+// (source.files[i], source.checksum[i]) is the name and checksum of ISTA shard i's entry.
+void check_host_sources(
+    const HostPack& host, const std::vector<Entry>& entries, const std::vector<std::size_t>& fixed) {
+    const auto& path = host.metadata().path();
+    for (std::uint32_t i = 0; i < IstaGguf::shard_count; ++i) {
+        const Entry& shard = entries[fixed[2 + i]];
+        if (host.source_files()[i] != shard.name) {
+            throw LoadError(
+                path,
+                "ttiom-host.source.files[" + std::to_string(i) + "] " + host.source_files()[i] +
+                    ", the manifest's ISTA shard " + std::to_string(i + 1) + " is " + shard.name);
+        }
+        if (host.source_checksums()[i] != shard.checksum) {
+            throw LoadError(
+                path,
+                "ttiom-host.source.checksum[" + std::to_string(i) + "] " + host.source_checksums()[i].hex() +
+                    ", the manifest's " + shard.name + " has " + shard.checksum.hex() +
+                    "; the Host Pack was cut from other shards");
         }
     }
 }
@@ -484,6 +510,7 @@ struct ModelDir::State {
     std::unique_ptr<IstaGguf> ista;
     std::unique_ptr<EngramFile> engram;
     std::unique_ptr<CodedPack> coded_pack;
+    std::unique_ptr<HostPack> host_pack;  // null when the manifest lists none
     const PackTensor* embedding = nullptr;
 
     const Entry& fixed_entry(std::size_t k) const { return entries[fixed[k]]; }
@@ -527,6 +554,16 @@ ModelDir ModelDir::open(const std::filesystem::path& dir, MapMode host_variants,
     check_ista_shape(*s->ista, shape);
 
     check_profile(dir / profile_name, s->fixed_entry(fixed_profile), shape);
+
+    // The Host Pack last, as verify.py checks it: its checks need the shape and the shards' entries checked first.
+    if (s->fixed[fixed_host] < s->entries.size()) {
+        const Entry& host = s->fixed_entry(fixed_host);
+        check_header_checksum(dir / host.name, host);
+        s->host_pack =
+            std::make_unique<HostPack>(HostPack::open(dir / host.name, *s->pack, shape.hidden, shape.intermediate));
+        check_version_major(s->host_pack->metadata(), "ttiom-host", host);
+        check_host_sources(*s->host_pack, s->entries, s->fixed);
+    }
     return ModelDir(std::move(s));
 }
 
@@ -534,7 +571,12 @@ void ModelDir::verify_full(
     unsigned threads, const std::function<void(std::string_view file, double done)>& progress) const {
     const State& s = *state_;
     const std::size_t pack_file = s.fixed[fixed_pack], engram_file = s.fixed[fixed_engram],
-                      coded_file = s.fixed[fixed_coded];
+                      coded_file = s.fixed[fixed_coded],
+                      host_file = s.fixed[fixed_host];  // host: entries.size() if none
+    std::vector<std::size_t> ttiom_files{pack_file, engram_file, coded_file};
+    if (s.host_pack) {
+        ttiom_files.push_back(host_file);
+    }
 
     // One range to hash and compare: a tensor, a whole file or an extra entry's header.
     struct Item {
@@ -558,6 +600,15 @@ void ModelDir::verify_full(
     for (const CodedMatrix& t : s.coded_pack->tensors()) {
         items.push_back({coded_file, t.name, t.bytes.offset, t.bytes.size, t.checksum});
     }
+    if (s.host_pack) {  // each record's rec(L) bytes, not its padding (§ Full check)
+        const HostPack& h = *s.host_pack;
+        for (int l = 0; l < h.layers(); ++l) {
+            for (int e = 0; e < h.experts(); ++e) {
+                const FileRange r = h.record(l, e);
+                items.push_back({host_file, h.name(l, e), r.offset, r.size, h.checksum(l, e)});
+            }
+        }
+    }
     const auto& engram_meta = s.engram->metadata();
     const auto engram_sums = engram_meta.get_array<std::uint64_t>("ttiom-engram.tensor.checksum");
     for (std::size_t i = 0; i < engram_meta.tensors().size() && 2 * i + 1 < engram_sums.size(); ++i) {
@@ -566,7 +617,7 @@ void ModelDir::verify_full(
     }
     for (std::size_t f = 0; f < s.entries.size(); ++f) {
         const Entry& e = s.entries[f];
-        if (f == pack_file || f == engram_file || f == coded_file) {
+        if (std::find(ttiom_files.begin(), ttiom_files.end(), f) != ttiom_files.end()) {
             total[f] += e.header_bytes;  // hashed below, before the items
         } else {
             items.push_back({f, {}, 0, e.covers_header ? e.header_bytes : e.size, e.checksum});
@@ -595,7 +646,7 @@ void ModelDir::verify_full(
             progress(s.entries[file].name, fraction);
         }
     };
-    for (const std::size_t f : {pack_file, engram_file, coded_file}) {
+    for (const std::size_t f : ttiom_files) {
         check_header_checksum(s.dir / s.entries[f].name, s.entries[f]);
         done[f] += s.entries[f].header_bytes;
         report(f);
@@ -689,6 +740,13 @@ std::filesystem::path ModelDir::learned_profile() const { return state_->dir / l
 const DevicePack& ModelDir::device_pack() const { return *state_->pack; }
 
 const CodedPack& ModelDir::coded_pack() const { return *state_->coded_pack; }
+bool ModelDir::has_host_pack() const { return state_->host_pack != nullptr; }
+const HostPack& ModelDir::host_pack() const {
+    if (!state_->host_pack) {
+        throw LoadError(state_->dir / host_name, "not in manifest.json; run ttiom-convert host-pack");
+    }
+    return *state_->host_pack;
+}
 const IstaGguf& ModelDir::ista() const { return *state_->ista; }
 const EngramFile& ModelDir::engram() const { return *state_->engram; }
 const PackTensor& ModelDir::embedding() const { return *state_->embedding; }

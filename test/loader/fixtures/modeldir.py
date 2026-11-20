@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Completes OUT/model/ as a Model Directory (docs/formats.md § Model Directory) for ModelDir.
 
-Runs after the ENGRAM, PACK, ISTA and CODED parts, which wrote engram.gguf, device-pack.gguf, the 4 shards and
-coded-pack.gguf there.
+Runs after the ENGRAM, PACK, ISTA, CODED and HOST parts, which wrote engram.gguf, device-pack.gguf, the 4 shards,
+coded-pack.gguf and host-pack.gguf there.
 Adds usage-profile.shipped (§ Usage Profile), the ignored files usage-profile.learned, usage-profile.learned.tmp
 and .ttiom-convert.journal (seeded random bytes no reader parses), and last manifest.json (§ Manifest). Leaves
-the files read only.
+the files read only. OUT/model-no-host/ holds hard links to the same files but the Host Pack, and a manifest
+[1, 1] without its entry: a Model Directory written before the Host Pack.
 
 record["modeldir"]: "shape" (layers, experts, hidden, intermediate, ista_tensors), "files" (per manifest entry:
-name, size, covers, header_bytes for covers header, checksum), "ignored" (the names above).
+name, size, covers, header_bytes for covers header, checksum), "ignored" (the names above), "no_host" (that directory).
 """
 
 import argparse
@@ -19,7 +20,7 @@ from pathlib import Path
 import gguf
 import numpy as np
 
-from . import coded, common, engram, ista, pack
+from . import coded, common, engram, host, ista, pack
 
 PROFILE = "usage-profile.shipped"
 PROFILE_HEADER_BYTES = 128
@@ -80,6 +81,7 @@ def write(args: argparse.Namespace, record: dict) -> None:
         *((ista.shard_name(i), "ista-shard", "gguf", [3, 0], None) for i in range(ista.SHARDS)),
         (PROFILE, "usage-profile", "ttiom-usage-profile", [1, 0], None),
         (coded.NAME, "coded-pack", coded.ARCH, [1, 0], coded.D),
+        (host.NAME, "host-pack", host.ARCH, [1, 0], host.D),
     ]
     entries = []
     files = []
@@ -96,12 +98,14 @@ def write(args: argparse.Namespace, record: dict) -> None:
             entry["header_bytes"] = header_bytes
             described["header_bytes"] = header_bytes
         entry["sources"] = []
+        if name == host.NAME:  # § Manifest: the 4 ISTA shards, as its source.files and source.checksum
+            entry["sources"] = [{k: e[k] for k in ("name", "size", "checksum")} for e in entries[2 : 2 + ista.SHARDS]]
         entries.append(entry)
         files.append(described)
 
     manifest = {
         "format": "ttiom-manifest",
-        "version": [1, 1],
+        "version": [1, 2],
         "model": model,
         "created": CREATED,
         "converter": converter,
@@ -112,6 +116,14 @@ def write(args: argparse.Namespace, record: dict) -> None:
     # Read only: the tests' copies hard-link its large files, and a write through a link fails instead of changing them.
     for path in model_dir.iterdir():
         path.chmod(0o444)
+    no_host = out / "model-no-host"
+    no_host.mkdir()
+    for path in sorted(model_dir.iterdir()):
+        if path.name not in (host.NAME, "manifest.json"):
+            (no_host / path.name).hardlink_to(path)
+    old = {**manifest, "version": [1, 1], "files": [e for e in entries if e["name"] != host.NAME]}
+    (no_host / "manifest.json").write_text(json.dumps(old, indent=2) + "\n", encoding="utf-8")
+    (no_host / "manifest.json").chmod(0o444)
 
     record["modeldir"] = {
         "shape": {
@@ -123,4 +135,5 @@ def write(args: argparse.Namespace, record: dict) -> None:
         },
         "files": files,
         "ignored": IGNORED,
+        "no_host": no_host.relative_to(out).as_posix(),
     }

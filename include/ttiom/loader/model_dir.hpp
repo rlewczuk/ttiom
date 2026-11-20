@@ -12,6 +12,7 @@
 #include "ttiom/loader/coded_pack.hpp"
 #include "ttiom/loader/device_pack.hpp"
 #include "ttiom/loader/engram_file.hpp"
+#include "ttiom/loader/host_pack.hpp"
 #include "ttiom/loader/ista.hpp"
 
 namespace ttiom {
@@ -51,6 +52,10 @@ public:
     const DevicePack& device_pack() const;
     // The Coded Pack, opened and checked at open like the Device Pack.
     const CodedPack& coded_pack() const;
+    // The Host Pack, opened and checked at open whenever the manifest lists it (docs/formats.md § Manifest).
+    bool has_host_pack() const;
+    // Throws LoadError "<dir>/host-pack.gguf: not in manifest.json; run ttiom-convert host-pack" without it.
+    const HostPack& host_pack() const;
     const IstaGguf& ista() const;
     const EngramFile& engram() const;
     const PackTensor& embedding() const;  // the Pack's embed.weight

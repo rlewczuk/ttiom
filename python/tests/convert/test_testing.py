@@ -348,6 +348,7 @@ def test_mini_ista_shard1_keys(mini_ista, mini_checkpoint):
         "deepseek41.embedding_length": ([V.UINT32], 512),
         "deepseek41.expert_feed_forward_length": ([V.UINT32], 256),
         "deepseek41.expert_used_count": ([V.UINT32], 2),
+        "deepseek41.swiglu_clamp_exp": ([V.ARRAY, V.FLOAT32], [args.swiglu_limit] * 4),
         "deepseek41.engram.layer_ids": ([V.ARRAY, V.INT32], [0, 1]),
         "deepseek41.engram.num_embeddings": ([V.ARRAY, V.INT32], list(MiniShape().engram_rows)),
         "deepseek41.engram_n_heads": ([V.UINT32], 8),
@@ -519,3 +520,22 @@ def _write_small(root):
     testing.write_mini_checkpoint(root / "checkpoint", SMALL)
     testing.write_mini_ista(root / "ista", root / "checkpoint")
     return root
+
+
+def test_write_hollow_header_gives_write_headers_bytes_but_the_filler_a_hole(tmp_path):
+    from ttiom.convert import gguf as ttgguf
+    from ttiom.convert.testing import filler_range, hollow_copy, write_hollow_header
+
+    kvs = [("general.name", V.STRING, "x"), ("a.list", V.ARRAY, [1, 2, 3], V.UINT32)]
+    tensors = [("t0", Q.I8, (5000, 1), 5000), ("t1", Q.I8, (4096, 2), 8192)]
+    d = 1 << 20
+    full, hollow = tmp_path / "full.gguf", tmp_path / "hollow.gguf"
+    offsets = ttgguf.write_header(full, "a", d, kvs, tensors)
+    assert write_hollow_header(hollow, "a", d, kvs, tensors) == offsets
+    a, b = filler_range(full, "a")
+    want, got = full.read_bytes(), hollow.read_bytes()
+    assert len(got) == len(want) and b - a > d // 2
+    assert got[:a] == want[:a] and got[b:] == want[b:] and set(want[a:b]) == {0x20} and set(got[a:b]) == {0}
+    assert hollow.stat().st_blocks * 512 < 64 << 10
+    copy = hollow_copy(full, tmp_path / "copy.gguf", "a")
+    assert copy.read_bytes() == got and copy.stat().st_blocks * 512 < 64 << 10

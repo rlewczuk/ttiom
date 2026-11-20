@@ -53,6 +53,7 @@ const std::string pack_name = "device-pack.gguf";
 const std::string engram_name = "engram.gguf";
 const std::string profile_name = "usage-profile.shipped";
 const std::string coded_name = "coded-pack.gguf";
+const std::string host_name = "host-pack.gguf";
 constexpr std::uint64_t pack_d = std::uint64_t{16} * 1024 * 1024;
 constexpr std::uint64_t engram_d = std::uint64_t{64} * 1024;
 
@@ -95,9 +96,9 @@ struct ModelCopy {
         std::filesystem::create_directories(dir);
         for (const auto& file : std::filesystem::directory_iterator(fixture("model"))) {
             const auto name = file.path().filename().string();
-            if (name == coded_name) {
-                // The Coded Pack: a link to the read-only fixture, which a test replaces
-                // (sparse_coded_pack) rather than writes; a symlink, as the fixture is on another file system.
+            if (name == coded_name || name == host_name) {
+                // The Coded and the Host Pack: a link to the read-only fixture, which a test replaces
+                // (sparse_*_pack) rather than writes; a symlink, as the fixture is on another file system.
                 std::filesystem::create_symlink(file.path(), dir / name);
             } else if (file.file_size() > linked_size) {
                 std::filesystem::create_hard_link(scratch_file(name), dir / name);
@@ -207,6 +208,8 @@ std::uint64_t filler_offset(
 // then gets), and the payloads written only with_payloads (~6.4 MiB; the quick check reads none). Writes
 // ~10 KiB, or ~6.4 MiB with the payloads.
 void sparse_coded_pack(const ModelCopy& copy, bool with_payloads);
+// The same for the Host Pack, its records written only with_records (~3.5 MiB).
+void sparse_host_pack(const ModelCopy& copy, bool with_records);
 
 // fn throws LoadError whose message holds every one of parts.
 void require_throws_naming(const std::function<void()>& fn, std::initializer_list<std::string> parts) {
@@ -317,15 +320,17 @@ std::vector<std::byte> as_bytes_vector(std::span<const T> values) {
     return {bytes.begin(), bytes.end()};
 }
 
-void sparse_coded_pack(const ModelCopy& copy, const bool with_payloads) {
-    const auto original = fixture("model") / coded_name;
-    const auto path = copy / coded_name;
+// copy/name a sparse copy of the fixture's ttiom GGUF: its header with the <arch>.header_pad filler a hole, and the
+// given payload ranges; its manifest entry refreshed.
+void sparse_pack(const ModelCopy& copy, const std::string& name, const std::string& arch, const json* payloads) {
+    const auto original = fixture("model") / name;
+    const auto path = copy / name;
     std::string header(pack_d, '\0');
     {
         std::ifstream f(original, std::ios::binary);
         REQUIRE(f.read(header.data(), static_cast<std::streamsize>(pack_d)));
     }
-    const std::string key = "ttiom-coded.header_pad";
+    const std::string key = arch + ".header_pad";
     const auto at = header.find(key);
     REQUIRE(at != std::string::npos);
     std::uint64_t length = 0;
@@ -338,9 +343,9 @@ void sparse_coded_pack(const ModelCopy& copy, const bool with_payloads) {
         f.write(header.data(), static_cast<std::streamsize>(fill));
         f.seekp(static_cast<std::streamoff>(fill_end));
         f.write(header.data() + fill_end, static_cast<std::streamsize>(pack_d - fill_end));
-        if (with_payloads) {
+        if (payloads != nullptr) {
             std::ifstream from(original, std::ios::binary);
-            for (const json& t : record()["coded"]["tensors"]) {
+            for (const json& t : *payloads) {
                 std::vector<char> bytes(t["size"].get<std::size_t>());
                 from.seekg(t["offset"].get<std::streamoff>());
                 REQUIRE(from.read(bytes.data(), static_cast<std::streamsize>(bytes.size())));
@@ -351,7 +356,15 @@ void sparse_coded_pack(const ModelCopy& copy, const bool with_payloads) {
         REQUIRE(f);
     }
     std::filesystem::resize_file(path, std::filesystem::file_size(original));
-    refresh_entry(copy, coded_name);
+    refresh_entry(copy, name);
+}
+
+void sparse_coded_pack(const ModelCopy& copy, const bool with_payloads) {
+    sparse_pack(copy, coded_name, "ttiom-coded", with_payloads ? &record()["coded"]["tensors"] : nullptr);
+}
+
+void sparse_host_pack(const ModelCopy& copy, const bool with_records) {
+    sparse_pack(copy, host_name, "ttiom-host", with_records ? &record()["host"]["records"] : nullptr);
 }
 
 }  // namespace
@@ -363,7 +376,7 @@ TEST_SUITE("host") {
             CAPTURE(static_cast<int>(mode));
             const ModelDir model = ModelDir::open(fixture("model"), mode, shape);
             CHECK(model.manifest()["format"] == "ttiom-manifest");
-            CHECK(model.manifest()["files"].size() == 8);
+            CHECK(model.manifest()["files"].size() == 9);
             CHECK(model.shipped_profile() == fixture("model") / profile_name);
             CHECK(model.learned_profile() == fixture("model") / "usage-profile.learned");
 
@@ -467,6 +480,9 @@ TEST_SUITE("host") {
 
     TEST_CASE("modeldir: each fixed file missing from the manifest throws naming it") {
         for (const std::string& name : listed_names()) {
+            if (name == host_name) {
+                continue;  // optional: "modeldir: host ..." below
+            }
             CAPTURE(name);
             const ModelCopy copy;
             edit_manifest(copy, [&](json& m) {
@@ -820,8 +836,8 @@ TEST_SUITE("host") {
 
     TEST_CASE("modeldir: the directory gives the Coded Pack") {
         const ModelDir model = ModelDir::open(fixture("model"), MapMode::none, shape_from_record());
-        CHECK(model.manifest()["version"] == json::array({1, 1}));
-        CHECK(model.manifest()["files"].size() == 8);
+        CHECK(model.manifest()["version"] == json::array({1, 2}));
+        CHECK(model.manifest()["files"].size() == 9);
         const ttiom::CodedPack& coded = model.coded_pack();
         CHECK(coded.metadata().path() == fixture("model") / coded_name);
         CHECK(coded.layers() == shape_from_record().layers);
@@ -873,6 +889,81 @@ TEST_SUITE("host") {
         check_progress(verify(model, 4), listed_names());  // every payload as the fixture's
         flip(copy / coded_name, t["offset"].get<std::uint64_t>() + 1000);
         require_throws_naming([&] { model.verify_full(4); }, {coded_name, tensor});
+    }
+
+    TEST_CASE("modeldir: host the directory gives the Host Pack, and verify_full hashes each record once") {
+        const ModelDir model = ModelDir::open(fixture("model"), MapMode::none, shape_from_record());
+        REQUIRE(model.has_host_pack());
+        const ttiom::HostPack& h = model.host_pack();
+        CHECK(h.metadata().path() == fixture("model") / host_name);
+        CHECK(h.layers() == shape_from_record().layers);
+        CHECK(h.checksum(0, 1).hex() == record()["host"]["records"][1]["checksum"].get<std::string>());
+        const Progress calls = verify(model, 4);
+        check_progress(calls, listed_names());
+        // The header's report, then one per record: every record hashed once (each is one piece).
+        CHECK(calls.at(host_name).size() == 1 + record()["host"]["records"].size());
+    }
+
+    TEST_CASE("modeldir: host a directory without its entry passes both checks, and host_pack() names the step") {
+        const auto check = [](const std::filesystem::path& dir) {
+            const ModelDir model = ModelDir::open(dir, MapMode::none, shape_from_record());
+            CHECK_FALSE(model.has_host_pack());
+            CHECK(model.manifest()["files"].size() == 8);
+            CHECK_THROWS_WITH_AS(
+                (void)model.host_pack(),
+                ((dir / host_name).string() + ": not in manifest.json; run ttiom-convert host-pack").c_str(),
+                LoadError);
+            model.verify_full(4);
+        };
+        SUBCASE("[1, 1]") { check(fixture(modeldir_record()["no_host"].get<std::string>())); }
+        SUBCASE("[1, 2]") {
+            const ModelCopy copy;
+            edit_manifest(copy, [&](json& m) {
+                json& files = m["files"];
+                files.erase(
+                    std::remove_if(files.begin(), files.end(), [](const json& f) { return f["name"] == host_name; }),
+                    files.end());
+            });
+            std::filesystem::remove(copy / host_name);
+            check(copy.dir);
+        }
+    }
+
+    TEST_CASE("modeldir: host a wrong size, a flipped header byte or other shards throw naming host-pack.gguf") {
+        {
+            const ModelCopy copy;
+            edit_manifest(
+                copy, [&](json& m) { entry(m, host_name)["size"] = entry(m, host_name)["size"].get<int>() + 4096; });
+            require_throws_naming([&] { copy.open(); }, {host_name, "size"});
+        }
+        {
+            const ModelCopy copy;
+            sparse_host_pack(copy, false);
+            REQUIRE_NOTHROW(copy.open());  // the manifest pins the sparse header
+            const std::string pinned = entry_checksum(copy, host_name);
+            flip(copy / host_name, filler_offset(copy / host_name, "ttiom-host.header_pad", pack_d, 0x00));
+            require_throws_naming([&] { copy.open(); }, {host_name, pinned});
+        }
+        {
+            const ModelCopy copy;
+            const std::string shard = shard_name(2);
+            edit_manifest(copy, [&](json& m) { entry(m, shard)["checksum"] = std::string(32, '0'); });
+            require_throws_naming([&] { copy.open(); }, {host_name, "ttiom-host.source.checksum[2]", shard});
+        }
+    }
+
+    TEST_CASE("modeldir: host verify_full names a flipped record byte and passes a flipped padding byte") {
+        const json& records = record()["host"]["records"];
+        const json& first = records[0];
+        const json& other = records[3];
+        const ModelCopy copy;
+        sparse_host_pack(copy, true);
+        const ModelDir model = copy.open();
+        REQUIRE(first["size"].get<std::uint64_t>() % 4096 != 0);
+        flip(copy / host_name, first["offset"].get<std::uint64_t>() + first["size"].get<std::uint64_t>() + 7);
+        model.verify_full(4);  // the padding is not covered
+        flip(copy / host_name, other["offset"].get<std::uint64_t>() + 1000);
+        require_throws_naming([&] { model.verify_full(4); }, {host_name, other["name"].get<std::string>()});
     }
 
     // Last host case of the last test_loader file: no case wrote under the fixture.

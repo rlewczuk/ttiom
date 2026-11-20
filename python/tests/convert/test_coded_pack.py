@@ -53,12 +53,8 @@ def _link_dir(dst: Path, src: Path, copy=(MANIFEST,), skip=()) -> Path:
 
 
 @pytest.fixture(scope="module")
-def base(cached_dir) -> Path:
-    """build_mini_dir at SHAPE: base/checkpoint, base/ista, base/profile and base/model. The converter names the
-    commit and so enters the manifest and the plan hash."""
-    return cached_dir(
-        "coded-base", lambda out: testing.build_mini_dir(out, SHAPE), extra=f"{SHAPE!r} {plan.converter()}"
-    )
+def base(coded_base) -> Path:
+    return coded_base
 
 
 @pytest.fixture(scope="module")

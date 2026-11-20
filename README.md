@@ -132,18 +132,19 @@ Usage: `scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [A
 
 `ttiom-convert build` writes the Model Directory (`docs/formats.md` § Model Directory) from two inputs:
 - the original checkpoint, `TTIOM_CHECKPOINT_DIR` (`--checkpoint-dir`): the source of the Coded Pack (`coded-pack.gguf`, the Routed Experts in Coded Form, which the engine runs), the dense device weights, the embedding and the Engram rows;
-- ISTA's 4 IQ2_XS shards, `TTIOM_ISTA_DIR` (`--ista-dir`): copied byte for byte as the Host Variants, and the source of the Engram hash tables.
+- ISTA's 4 IQ2_XS shards, `TTIOM_ISTA_DIR` (`--ista-dir`): copied byte for byte into the directory, where they are the converter's input for the Host Pack (`host-pack.gguf`, one IQ2_XS record per Routed Expert, the IQ2_XS Host Form's source) and the Engram hash tables, and the tokenizer's source.
 
-It also copies the committed Usage Profile, `data/usage-profile/usage-profile.shipped`, into the directory. The output is `TTIOM_MODEL_DIR` (`--model-dir`), and the manifest names the converter's commit.
+It also copies the committed Usage Profile, `data/usage-profile/usage-profile.shipped`, into the directory. The output is `TTIOM_MODEL_DIR` (`--model-dir`), and the manifest names the converter's commit. Last, `build` runs `ttiom-convert host-pack`, which cuts the Host Pack from the directory's own shards and adds it to the manifest (`docs/formats.md` § Manifest, Adding the Host Pack); run alone, it adds the Host Pack to a directory built before it.
 
 ```sh
 set -a; . .cswd/machine.env; set +a
 uv run --project python ttiom-convert build            # --jobs N: worker processes, default 8
+uv run --project python ttiom-convert host-pack        # only the Host Pack (--jobs, --restart as build's)
 uv run --project python ttiom-convert verify           # the full check (docs/formats.md § Full check)
 ```
 
-- **Disk:** the directory takes ≈ 670.52 GB (624.5 GiB) on its disk, the Coded Pack ≈ 289 GB of it. Before writing anything, the build checks that the disk has room for what is still missing, and refuses otherwise. Nothing large is written elsewhere.
-- **Resuming:** a journal (`.ttiom-convert.journal`) records each finished tensor and copy. A rerun after a crash or kill re-hashes the last `--jobs` finished items (and redoes any that differ), skips the rest and converts only what is left. It refuses (and changes nothing) when a source, the Usage Profile or the converter's commit changed since the journal was started. `--restart` deletes the outputs and the journal and builds afresh, which is also how a refused or damaged directory is rebuilt.
+- **Disk:** the directory takes ≈ 819.63 GB (763.3 GiB) on its disk, the Coded Pack ≈ 289 GB and the Host Pack ≈ 149 GB of it (670.52 GB without the Host Pack). Before writing anything, the build checks that the disk has room for what is still missing, and refuses otherwise. Nothing large is written elsewhere.
+- **Resuming:** a journal (`.ttiom-convert.journal`) records each finished tensor and copy. A rerun after a crash or kill re-hashes the last `--jobs` finished items (and redoes any that differ), skips the rest and converts only what is left. It refuses (and changes nothing) when a source, the Usage Profile or the converter's commit changed since the journal was started. `--restart` deletes the outputs and the journal and builds afresh, which is also how a refused or damaged directory is rebuilt. `host-pack` keeps its own journal, `.ttiom-host-pack.journal`, with the same rules; its `--restart` deletes only `host-pack.gguf` and that journal (and first the manifest's Host Pack entry).
 - **Done:** `manifest.json` is written last, after the build's own full check. A directory without it is incomplete. A rerun of a complete directory prints `up to date`.
 - **Progress** goes to stderr every 10 s (items per kind, GB written, ETA, RSS), and the summary goes to stdout. Early ETAs run high, because the longest items (the Engram tables and the shard copies) start first and only count once they finish.
 
@@ -151,6 +152,11 @@ Measured on this machine (`002-ENGINE/CONVERT/REAL-BUILD`, `--jobs 8`), before `
 - The build took 5,898 s (1 h 38 min) in all. Run 1 ran 3,331 s at a 1-minute load of 9–30 (other agents) until it was killed with 40 % of the Device Variants done. The resumed run 2 took 2,567 s at load 0.5–12, including 560 s of the build's own check.
 - Peak RSS was 5.2–5.4 GB (anonymous, all processes), so the build needs no `ram` lock. With a much higher `--jobs` it would; then run it as `scripts/device-run --ram --timeout 36000 -- uv run --project python ttiom-convert build …`.
 - `ttiom-convert verify` took 692 s (1.14 GB/s) at max RSS 1.5 GB, on the 787 GB without the Coded Pack.
+
+Measured for the Host Pack (`005-SSD-STREAMING/HOST-TIER/HOST-PACK`, `ttiom-convert host-pack --jobs 8` on the existing directory, 2026-11-20, commit `222cb3f`):
+- The step took 1,031 s (17 min 11 s): plan and input check 58 s (headers only), records 863 s (149.06 GB at 172.8 MB/s to `/v/data1`, read from the same drive), patch 1 s, the Host Pack's full check and the directory's quick check 107 s. Load 9–17, I/O pressure (`full avg60`) 0.1 at start and 73 at the end (other agents' I/O too).
+- Peak RSS was 2.7 GB (anonymous, all processes), so it needs no `ram` lock. The other files kept their sizes and mtimes; the manifest gained the one entry (`version` [1, 2], 9 entries).
+- `ttiom-convert verify` then took 686 s (1.20 GB/s) on the 819.55 GB, at max RSS 1.3 GB, load 9–35, I/O pressure 70.
 
 ## Running the engine
 

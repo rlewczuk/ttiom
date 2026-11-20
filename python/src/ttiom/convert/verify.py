@@ -83,18 +83,21 @@ class _Fixed:
     format: str
     major: int
     header_bytes: int  # 0: covers the file
+    optional: bool = False  # a directory may lack it (the Host Pack)
 
 
-# docs/formats.md § Model Directory: the files every Model Directory lists.
+# docs/formats.md § Model Directory: the files every Model Directory lists, and the optional Host Pack.
 FIXED = (
     _Fixed("device-pack.gguf", "device-pack", "ttiom-pack", 2, PACK_D),
     _Fixed("engram.gguf", "engram", "ttiom-engram", 1, ENGRAM_D),
     *(_Fixed(shard_name(i), "ista-shard", "gguf", 3, 0) for i in range(SHARDS)),
     _Fixed("usage-profile.shipped", "usage-profile", "ttiom-usage-profile", 1, 0),
     _Fixed("coded-pack.gguf", "coded-pack", "ttiom-coded", 1, PACK_D),
+    _Fixed("host-pack.gguf", "host-pack", "ttiom-host", 1, PACK_D, optional=True),
 )
-_PACK, _ENGRAM, _PROFILE, _CODED = 0, 1, 2 + SHARDS, 3 + SHARDS
+_PACK, _ENGRAM, _PROFILE, _CODED, _HOST = 0, 1, 2 + SHARDS, 3 + SHARDS, 4 + SHARDS
 CODED_ARCH = FIXED[_CODED].format
+HOST_ARCH = FIXED[_HOST].format
 
 
 @dataclass
@@ -239,7 +242,7 @@ def _check_fixed_entry(r: _Manifest, e: _Entry, f: _Fixed, where: str) -> None:
 
 
 def _read_entries(r: _Manifest, manifest) -> tuple[list[_Entry], list[int]]:
-    """The entries in manifest order, and the index among them of each FIXED file."""
+    """The entries in manifest order, and the index among them of each FIXED file (-1: an optional one not listed)."""
     files = r.field(manifest, "files", "")
     if not isinstance(files, list):
         r.fail("", f"key files: expected an array, found {_json_type(files)}")
@@ -258,7 +261,7 @@ def _read_entries(r: _Manifest, manifest) -> tuple[list[_Entry], list[int]]:
                 fixed[k] = i
         entries.append(e)
     for k, f in enumerate(FIXED):
-        if fixed[k] < 0:
+        if fixed[k] < 0 and not f.optional:
             r.fail("files", f"no entry for {f.name}", f.name)
     return entries, fixed
 
@@ -683,6 +686,110 @@ def _check_version_major(g: _Gguf, arch: str, e: _Entry) -> None:
         g.fail(f"{arch}.version_major {major}, manifest {e.major}")
 
 
+# The Host Pack (docs/formats.md § Quick check step 3, Host Pack bullets).
+
+# § Host Variants' slice table: bytes per 256-value block of each Host Variant type.
+_HOST_BLOCK_BYTES = {_QT.IQ2_XXS: 66, _QT.IQ2_XS: 74, _QT.IQ2_S: 82, _QT.IQ3_XXS: 98}
+
+
+def _pad4096(x: int) -> int:
+    return -(-x // 4096) * 4096
+
+
+def _open_host(g: _Gguf, pack: _Gguf, shape: ModelShape) -> list[_Tensor]:
+    """The header's checks in LOADER's order (HostPack::open): architecture, major, alignment, data offset; the
+    same-model keys against the Device Pack; the record count and the arrays; block_count, the layer types; then the
+    records' names, offsets and shapes, each over all records."""
+
+    def key(name: str) -> str:
+        return f"{HOST_ARCH}.{name}"
+
+    if (found := g.get("general.architecture", _VT.STRING)) != HOST_ARCH:
+        g.fail(f"general.architecture: {found}, expected {HOST_ARCH}")
+    if (major := g.get(key("version_major"), _VT.UINT32)) != FIXED[_HOST].major:
+        g.fail(f"{key('version_major')}: {major}, this reader knows {FIXED[_HOST].major}")
+    if (alignment := g.get("general.alignment", _VT.UINT32)) != 4096:
+        g.fail(f"general.alignment: {alignment}, expected 4096")
+    if g.data_offset != PACK_D:
+        g.fail(f"data section at {g.data_offset}, expected {PACK_D}")
+    if (a := g.get("general.name", _VT.STRING)) != (b := pack.get("general.name", _VT.STRING)):
+        g.fail(f"general.name {a!r}, the Device Pack's is {b!r}")
+    for k in ("config.hf", "config.inference"):
+        if g.get(key(k), _VT.STRING) != pack.get(f"{PACK_ARCH}.{k}", _VT.STRING):
+            g.fail(f"{key(k)} differs from the Device Pack's {PACK_ARCH}.{k}")
+    layers, count = g.get(key("expert.layers"), _VT.UINT32), g.get(key("expert.count"), _VT.UINT32)
+    for k, found in (("expert.layers", layers), ("expert.count", count)):
+        if found != (want := pack.get(f"{PACK_ARCH}.{k}", _VT.UINT32)):
+            g.fail(f"{key(k)} {found}, the Device Pack's {PACK_ARCH}.{k} is {want}")
+    infos = g.tensors
+    n = len(infos)
+    if n != layers * count:
+        g.fail(
+            f"{key('expert.layers')} {layers} and {key('expert.count')} {count} give {layers * count} records, the "
+            f"file has {n} tensors"
+        )
+    for name, vtype, length in (
+        ("tensor.checksum", _VT.UINT64, 2 * n),
+        ("source.files", _VT.STRING, SHARDS),
+        ("source.checksum", _VT.UINT64, 2 * SHARDS),
+        ("layer.types", _VT.UINT32, 3 * layers),
+        ("swiglu_clamp_exp", _VT.FLOAT32, layers),
+    ):
+        if not g.has(key(name), vtype, True, length):
+            g.fail(f"{key(name)}: expected ARRAY[{vtype.name}] of {length} elements, found {g.describe(key(name))}")
+    if (blocks := g.get(key("block_count"), _VT.UINT32)) != layers:
+        g.fail(f"{key('block_count')} {blocks}, expected {key('expert.layers')} {layers}")
+    types = g.array(key("layer.types"), _VT.UINT32).tolist()
+    rec = []
+    for layer in range(layers):
+        three = types[3 * layer : 3 * layer + 3]
+        for m, t in zip(_STACKED, three, strict=True):
+            if t not in {int(x) for x in _HOST_BLOCK_BYTES}:
+                g.fail(f"{key('layer.types')}: layer {layer} {m}: type {t}, not IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS")
+        if three[0] != three[1]:
+            g.fail(f"{key('layer.types')}: layer {layer}: gate {_QT(three[0]).name} and up {_QT(three[1]).name} differ")
+        rec.append(sum(shape.hidden * (shape.intermediate // 256) * _HOST_BLOCK_BYTES[_QT(t)] for t in three))
+    for i, info in enumerate(infos):
+        if info.name != (expected := f"blk.{i // count}.ffn_exps.{i % count}"):
+            g.fail(f"tensor {i} is {info.name}, expected {expected}")
+    at = PACK_D
+    for i, info in enumerate(infos):
+        if int(info.data_offset) != at:
+            g.fail(
+                f"tensor-info offset {int(info.data_offset) - PACK_D}, expected off(L, E) - D = {at - PACK_D}",
+                info.name,
+            )
+        at += _pad4096(rec[i // count])
+    checksums = g.array(key("tensor.checksum"), _VT.UINT64).tolist()
+    tensors = []
+    for i, info in enumerate(infos):
+        r = rec[i // count]
+        ne = info.shape.tolist()
+        if info.tensor_type != _QT.I8 or ne != [r, 1]:
+            g.fail(
+                f"GGUF type {info.tensor_type.name} with ne {ne}, expected I8 with ne [{r}, 1] ([1, rec(L)])", info.name
+            )
+        checksum = _digest(checksums[2 * i], checksums[2 * i + 1])
+        tensors.append(_Tensor(info.name, int(info.data_offset), r, checksum))
+    return tensors
+
+
+def _check_host_sources(g: _Gguf, entries: list[_Entry], fixed: list[int]) -> None:
+    """The same-model check's manifest half (§ Host Pack, Keys): each (source.files[i], source.checksum[i]) is the
+    name and checksum of ISTA shard i's manifest entry."""
+    files = g.array(f"{HOST_ARCH}.source.files", _VT.STRING)
+    sums = g.array(f"{HOST_ARCH}.source.checksum", _VT.UINT64).tolist()
+    for i in range(SHARDS):
+        e = entries[fixed[2 + i]]
+        if files[i] != e.name:
+            g.fail(f"{HOST_ARCH}.source.files[{i}] {files[i]}, the manifest's ISTA shard {i + 1} is {e.name}")
+        if (found := _digest(sums[2 * i], sums[2 * i + 1])) != e.checksum:
+            g.fail(
+                f"{HOST_ARCH}.source.checksum[{i}] {found.hex()}, the manifest's {e.name} has {e.checksum.hex()}; "
+                "the Host Pack was cut from other shards"
+            )
+
+
 # The ISTA shards (LOADER's IstaGguf constructor).
 
 ISTA_ARCH = "deepseek41"
@@ -851,6 +958,7 @@ class _State:
     pack: list[_Tensor]
     engram: list[_Tensor]
     coded: list[_Tensor]
+    host: list[_Tensor] | None  # None: the manifest lists no Host Pack
 
 
 def _quick(dir, manifest, shape: ModelShape) -> _State:
@@ -885,7 +993,16 @@ def _quick(dir, manifest, shape: ModelShape) -> _State:
     _check_coded_shape(g, coded, shape)
     _check_ista_shape(ista, shape)
     _check_profile(dir, entries[fixed[_PROFILE]], shape)
-    return _State(dir, parsed, entries, fixed, opened[_PACK][1], opened[_ENGRAM][1], coded)
+    # The Host Pack last, as LOADER opens it: its checks need the shape and the shards' entries checked first.
+    host = None
+    if fixed[_HOST] >= 0:
+        e = entries[fixed[_HOST]]
+        _check_header_checksum(dir, e)
+        h = _Gguf(dir, e.name)
+        host = _open_host(h, opened[_PACK][0], shape)
+        _check_version_major(h, HOST_ARCH, e)
+        _check_host_sources(h, entries, fixed)
+    return _State(dir, parsed, entries, fixed, opened[_PACK][1], opened[_ENGRAM][1], coded, host)
 
 
 def quick_check(dir, manifest=None, shape: ModelShape = REAL) -> dict:
@@ -953,12 +1070,16 @@ class _Reader:
         self.buffer.close()
 
 
-def _items(s: _State) -> list[_Item]:
-    """In manifest order: the Pack's, the Engram File's and the Coded Pack's tensors, every other entry whole (or its
-    header)."""
+def _items(s: _State, files: set[str] | None = None) -> list[_Item]:
+    """In manifest order: the Pack's, the Engram File's, the Coded Pack's tensors and the Host Pack's records (their
+    rec(L) bytes, not the padding), every other entry whole (or its header); files: only these entries'."""
     items = []
     by_file = {s.fixed[_PACK]: s.pack, s.fixed[_ENGRAM]: s.engram, s.fixed[_CODED]: s.coded}
+    if s.host is not None:
+        by_file[s.fixed[_HOST]] = s.host
     for f, e in enumerate(s.entries):
+        if files is not None and e.name not in files:
+            continue
         if f in by_file:
             items += [_Item(f, t.name, t.offset, t.size, t.checksum) for t in by_file[f]]
         else:
@@ -983,16 +1104,17 @@ def full_check(
     threads: int = 0,
     shape: ModelShape = REAL,
     progress: Callable[[str, float], None] | None = None,
+    files: set[str] | None = None,
 ) -> Report:
-    """quick_check, then every Pack, Engram File and Coded Pack tensor and every covers-file entry hashed in 256 MiB
-    pieces by threads workers (0: os.cpu_count()) with direct reads. Stops at the first mismatch and raises
-    VerifyError.
+    """quick_check, then every Pack, Engram File, Coded Pack and Host Pack tensor and every covers-file entry hashed in
+    256 MiB pieces by threads workers (0: os.cpu_count()) with direct reads. Stops at the first mismatch and raises
+    VerifyError. files: hash only these entries' items (the quick check is always whole).
 
     progress(file, done): done = bytes hashed / the file's item bytes, serialized, never decreasing per file, called
     from the workers; each listed file gets exactly one 1.0 when the check passes."""
     start = time.monotonic()
     s = _quick(dir, manifest, shape)
-    items = _items(s)
+    items = _items(s, files)
     total = [0] * len(s.entries)
     done = [0] * len(s.entries)
     tasks = []  # (item, piece, offset, size)

@@ -132,6 +132,15 @@ class KV(NamedTuple):
 
 _SPLIT_KEYS = ("split.no", "split.count", "split.tensors.count")
 _MATRICES = ("gate", "up", "down")
+# Shard 1's keys the Host Pack copies (docs/formats.md § Host Pack, Keys) and its shape.
+_KEYS = (
+    "deepseek41.block_count",
+    "deepseek41.expert_count",
+    "deepseek41.embedding_length",
+    "deepseek41.expert_feed_forward_length",
+    "deepseek41.expert_used_count",
+    "deepseek41.swiglu_clamp_exp",
+)
 
 
 class Ista:
@@ -145,6 +154,7 @@ class Ista:
         self.files: list[str] = shard_files(self.BUILD)
         self.tensors: dict[str, IstaTensor] = {}
         self.engram_keys: dict[str, KV] = {}
+        self.keys: dict[str, Any] = {}  # shard 1's _KEYS, plain values (the Host Pack's keys)
         self._data_offsets: list[int] = []
         counts = []
         for shard, file in enumerate(self.files):
@@ -174,6 +184,9 @@ class Ista:
                 )
                 self.tensors[t.name] = info
             if shard == 0:
+                for key in _KEYS:
+                    if (field := reader.fields.get(key)) is not None:
+                        self.keys[key] = field.contents()
                 for key, field in reader.fields.items():
                     if key.startswith("deepseek41.engram"):
                         vtype = GGUFValueType(int(field.types[0]))
@@ -192,6 +205,12 @@ class Ista:
         if matrix not in _MATRICES:
             raise KeyError(f"{matrix}: no expert matrix, expected one of {_MATRICES}")
         return self.tensors[f"blk.{layer}.ffn_{matrix}_exps.weight"].type
+
+    def key(self, name: str):
+        """Shard 1's value of `name` (one of _KEYS), as gguf-py's contents() gives it; SourceError if it has none."""
+        if name not in self.keys:
+            raise SourceError(f"{self.files[0]}: no key {name}")
+        return self.keys[name]
 
     def header_bytes(self, shard: int) -> bytes:
         """Bytes [0, data offset) of the shard."""

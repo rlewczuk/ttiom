@@ -19,11 +19,12 @@ import pytest
 
 from ttiom.convert import cli
 from ttiom.convert.gguf import cs_file
-from ttiom.convert.testing import LINKED, restore_blocks
+from ttiom.convert.testing import LINKED, hollow_copy, restore_blocks
 from ttiom.convert.verify import ModelShape, VerifyError, full_check, quick_check
 
 ROOT = Path(__file__).resolve().parents[3]
 PACK, ENGRAM, PROFILE, CODED = "device-pack.gguf", "engram.gguf", "usage-profile.shipped", "coded-pack.gguf"
+HOST = "host-pack.gguf"
 PACK_D, ENGRAM_D = 1 << 24, 1 << 16
 
 
@@ -60,14 +61,14 @@ def shared(out) -> Path:
 
 @pytest.fixture(scope="session")
 def writable(shared, tmp_path_factory) -> tuple[Path, dict[str, bytes]]:
-    """One writable copy of the shared directory's files over LINKED but the Coded Pack, and their bytes: copy links
-    them, and a test may change them in place; restore_blocks undoes it. ~19 MiB once per session (the Pack is at least
-    D, 16 MiB), on its first user, and the same in RAM. No case writes the Coded Pack (another D), so copy symlinks it
-    to the shared read-only file."""
+    """One writable copy of the shared directory's files over LINKED but the Coded Pack and the Host Pack, and their
+    bytes: copy links them, and a test may change them in place; restore_blocks undoes it. ~19 MiB once per session
+    (the Pack is at least D, 16 MiB), on its first user, and the same in RAM. No case writes the Coded or the Host Pack
+    (another D each), so copy symlinks them to the shared read-only files."""
     writable = tmp_path_factory.mktemp("linked")
     original = {}
     for path in shared.iterdir():
-        if path.stat().st_size > LINKED and path.name != CODED:
+        if path.stat().st_size > LINKED and path.name not in (CODED, HOST):
             original[path.name] = path.read_bytes()
             (writable / path.name).write_bytes(original[path.name])
     return writable, original
@@ -85,7 +86,7 @@ def copy(shared, writable, tmp_path):
     for path in shared.iterdir():
         if path.name in original:
             os.link(linked / path.name, copy / path.name)
-        elif path.name == CODED:
+        elif path.name in (CODED, HOST):
             os.symlink(path, copy / path.name)
         else:
             shutil.copyfile(path, copy / path.name)
@@ -229,6 +230,8 @@ def test_quick_check_names_an_old_pack_header_behind_a_2_0_entry_and_both_majors
 def test_quick_check_names_each_fixed_file_missing_from_the_manifest(copy, shape, record):
     original = (copy / "manifest.json").read_text(encoding="utf-8")
     for name in listed(record):
+        if name == HOST:  # optional: the Host Pack cases at the end of this file
+            continue
         (copy / "manifest.json").write_text(original, encoding="utf-8")
         edit_manifest(copy, lambda m, name=name: m.update(files=[e for e in m["files"] if e["name"] != name]))
         raises(lambda: quick_check(copy, shape=shape), name, "manifest.json")
@@ -474,7 +477,7 @@ def ignored_variants(dir: Path, record):
 
 def test_quick_check_never_looks_at_ignored_or_unlisted_files(copy, shape, record):
     for variant in ignored_variants(copy, record):
-        assert len(quick_check(copy, shape=shape)["files"]) == 8, variant
+        assert len(quick_check(copy, shape=shape)["files"]) == 9, variant
 
 
 # full_check.
@@ -500,10 +503,11 @@ def check_progress(calls: dict[str, list[float]], names: list[str]) -> None:
 def test_full_check_passes_with_1_and_8_threads_and_reports_what_it_hashed(shared, shape, record):
     files = record["modeldir"]["files"]
     tensors = record["pack"]["tensors"] + record["engram"]["tensors"] + record["coded"]["tensors"]
+    tensors += record["host"]["records"]  # their rec(L) bytes, not the padding
     whole = sum(f["size"] for f in files if f["covers"] == "file")
     for threads in (1, 8):
         report = full_check(shared, threads=threads, shape=shape)
-        assert (report.files, report.tensors) == (8, len(tensors))
+        assert (report.files, report.tensors) == (9, len(tensors))
         assert report.bytes == sum(t["size"] for t in tensors) + whole
         assert report.seconds > 0
 
@@ -620,7 +624,7 @@ def shape_arg(shape: ModelShape) -> str:
 def test_cli_verify_prints_ok_lines_and_exits_0(copy, shape, record, capsys):
     assert cli.main(["verify", "--model-dir", str(copy), "--shape", shape_arg(shape), "--threads", "4"]) == 0
     captured = capsys.readouterr()
-    assert re.fullmatch(r"verify: ok: 8 files, \d+ tensors, [\d.]+ GB in [\d.]+ s \([\d.]+ GB/s\)\n", captured.out)
+    assert re.fullmatch(r"verify: ok: 9 files, \d+ tensors, [\d.]+ GB in [\d.]+ s \([\d.]+ GB/s\)\n", captured.out)
     assert sorted(captured.err.splitlines()) == sorted(f"verify: {name} ok" for name in listed(record))
 
 
@@ -660,3 +664,91 @@ def test_the_shared_fixture_is_unchanged(shared, record):
         assert path.stat().st_size == f["size"], f["name"]
         covered = f["header_bytes"] if f["covers"] == "header" else f["size"]
         assert cs_file(path, 0, covered).hex() == f["checksum"], f["name"]
+
+
+# The Host Pack (test/loader/fixtures/host.py, cut from the fixture shards by numpy, never by the converter); the cases
+# mirror test/loader/test_host_pack.cpp and test_model_dir.cpp. A case that changes the Host Pack writes a hollow copy
+# of it (its filler a hole, a few hundred KiB).
+
+HOST_D = 1 << 24
+VARIANTS = (
+    "minor arch major0 major2 alignment offset name config layers experts order shape tensor_offset types_length "
+    "types_unknown types_gate_up block_count swiglu checksum_length"
+).split()
+
+
+@pytest.mark.parametrize("case", VARIANTS)
+def test_quick_check_names_the_host_pack_and_the_item_of_each_of_loaders_broken_ones(copy, shape, out, record, case):
+    assert sorted(record["host"]["variants"]) == sorted(VARIANTS)
+    variant = record["host"]["variants"][case]
+    use_instead(copy, HOST, out / variant["file"])
+    if variant["opens"]:  # minor 3 with an unknown key
+        quick_check(copy, shape=shape)
+    else:
+        raises(lambda: quick_check(copy, shape=shape), HOST, variant["message"])
+
+
+def test_quick_check_names_a_wrong_size(copy, shape):
+    edit_manifest(copy, lambda m: entry(m, HOST).update(size=entry(m, HOST)["size"] + 4096))
+    raises(lambda: quick_check(copy, shape=shape), HOST, "size")
+
+
+def _own(copy: Path) -> Path:
+    """copy's Host Pack replaced by a hollow copy of its own, its manifest entry refreshed."""
+    path = copy / HOST
+    source = path.resolve()
+    path.unlink()
+    hollow_copy(source, path, "ttiom-host")
+    return path
+
+
+def test_quick_check_names_a_flipped_header_byte_as_a_manifest_checksum_mismatch(copy, shape):
+    flip(_own(copy), HOST_D - 100)  # in the filler
+    raises(lambda: quick_check(copy, shape=shape), HOST, "checksum", "does not match the manifest's")
+
+
+def test_quick_check_names_a_source_checksum_other_than_its_shards_manifest_checksum(copy, shape, record):
+    shard = record["host"]["source_files"][2]
+    edit_manifest(copy, lambda m: entry(m, shard).update(checksum="0" * 32))
+    raises(lambda: quick_check(copy, shape=shape), HOST, "ttiom-host.source.checksum[2]", shard)
+
+
+def test_full_check_names_the_record_of_a_flipped_byte_and_passes_a_flipped_padding_byte(copy, shape, record):
+    path = _own(copy)
+    refresh_entry(copy, HOST)  # the hollow filler: NUL bytes
+    first, other = record["host"]["records"][0], record["host"]["records"][3]
+    assert first["size"] % 4096
+    flip(path, first["offset"] + first["size"] + 7)  # padding: no checksum covers it
+    full_check(copy, shape=shape, threads=2)
+    flip(path, other["offset"] + other["size"] // 2)
+    quick_check(copy, shape=shape)
+    raises(lambda: full_check(copy, shape=shape, threads=2), HOST, tensor=other["name"])
+
+
+def test_full_check_hashes_each_record_once(shared, shape, record):
+    calls = []
+    full_check(shared, shape=shape, threads=4, progress=lambda f, done: calls.append((f, done)))
+    host = [done for f, done in calls if f == HOST]
+    assert host[-1] == 1.0 and len(host) == len(record["host"]["records"])  # one call per record hashed
+
+
+@pytest.mark.parametrize("version", [[1, 1], [1, 2]])
+def test_a_directory_without_the_host_pack_entry_passes_both_checks(copy, shape, out, record, version):
+    if version == [1, 1]:
+        model = out / record["modeldir"]["no_host"]
+        assert json.loads((model / "manifest.json").read_text())["version"] == [1, 1]
+    else:
+        model = copy
+        edit_manifest(copy, lambda m: m.update(files=[e for e in m["files"] if e["name"] != HOST]))
+        (copy / HOST).unlink()
+    assert len(quick_check(model, shape=shape)["files"]) == 8
+    report = full_check(model, shape=shape, threads=2)
+    assert report.files == 8 and not (model / HOST).exists()
+
+
+def test_the_host_pack_entry_lists_the_shards_with_their_checksums(shared, record):
+    m = json.loads((shared / "manifest.json").read_text())
+    assert m["version"] == [1, 2]
+    sources = entry(m, HOST)["sources"]
+    assert [s["name"] for s in sources] == record["host"]["source_files"]
+    assert [s["checksum"] for s in sources] == [cs_file(shared / s["name"]).hex() for s in sources]

@@ -10,10 +10,11 @@ endif()
 set(fixtures ${CMAKE_CURRENT_BINARY_DIR}/fixtures)
 set(generate ${UV_EXECUTABLE} run --project python --frozen python -B test/loader/make_fixtures.py)
 
-# OUTPUT (here and in the next test): ~358 MiB each, a generated input in the machine-wide cache, written again only
+# OUTPUT (here and in the next test): ~378 MiB each, a generated input in the machine-wide cache, written again only
 # when the generator or ttiom's Python change. That large because the loader reads every format it must handle: the
 # Pack and Coded Pack variants of at least D (16 MiB, fixed by the format) each (~223 and ~67 MiB), the ISTA shards and
-# the Model Directory (its Coded Pack 22 MiB).
+# the Model Directory (its Coded Pack 22 MiB, its Host Pack 20 MiB). The 19 Host Pack variants are hollow (their filler
+# and records file holes): 156 KiB on disk.
 set(generator_inputs ${CMAKE_CURRENT_SOURCE_DIR}/make_fixtures.py ${CMAKE_CURRENT_SOURCE_DIR}/fixtures
     ${TTIOM_PYTHON_INPUTS})
 ttiom_add_test(NAME loader_fixtures
@@ -22,7 +23,7 @@ ttiom_add_test(NAME loader_fixtures
                OUTPUT ${fixtures} INPUTS ${generator_inputs})
 set_tests_properties(loader_fixtures PROPERTIES FIXTURES_SETUP loader_fixtures)
 
-# A second run gives the same bytes as loader_fixtures' run. Its key also covers ${fixtures}' contents (read, ~360 MiB
+# A second run gives the same bytes as loader_fixtures' run. Its key also covers ${fixtures}' contents (read, ~380 MiB
 # hashed, nothing written), so a fixtures/ written again, e.g. after it was lost, is compared again. The determinism is
 # sampled once per change of the generator, ttiom's Python or fixtures/, not in every run. Its entry is left empty once
 # compared: it only marks the check as done, so the cache keeps no second copy.
@@ -52,6 +53,7 @@ add_executable(test_loader
         test_io.cpp
         test_checksum.cpp
         test_coded_pack.cpp
+        test_host_pack.cpp
         test_device_pack.cpp
         test_ista.cpp
         test_model_dir.cpp
@@ -85,6 +87,11 @@ ttiom_add_test(NAME model_loader_ista_lock
 ttiom_add_test(NAME model_loader_modeldir
                COMMAND test_loader --test-suite=model --test-case=modeldir:* --test-case-exclude=*]
                LABEL model NEEDS TTIOM_MODEL_DIR TTIOM_ISTA_DIR TTIOM_CHECKPOINT_DIR)
+# The real Host Pack: open, example 2, 8 records against their ISTA slices; ≤ 60 s, writes nothing. Exits 77 while the
+# manifest lists no host-pack.gguf (ttiom-convert host-pack adds it).
+ttiom_add_test(NAME model_loader_host_pack
+               COMMAND test_loader --test-suite=model --test-case=hostpack:model*
+               LABEL model NEEDS TTIOM_MODEL_DIR)
 ttiom_add_test(NAME model_loader_modeldir_full
                COMMAND test_loader --test-suite=model --test-case=modeldir:*[full]
                LABEL model TIMEOUT 10800 NEEDS TTIOM_MODEL_DIR)

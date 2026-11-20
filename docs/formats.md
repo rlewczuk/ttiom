@@ -614,7 +614,7 @@ rec(L) = bytes(g) + bytes(u) + bytes(d). The slices are ISTA's bytes unchanged, 
 
 ### Records, offsets and example 2
 
-pad(x) = ⌈x / 4096⌉ · 4096. Every matrix size is an odd multiple of 2,048, so every rec(L) is too, and pad(rec(L)) = rec(L) + 2,048.
+pad(x) = ⌈x / 4096⌉ · 4096. At the real shape every matrix size is an odd multiple of 2,048, so every rec(L) is too, and pad(rec(L)) = rec(L) + 2,048. At other shapes, such as the test fixtures' (hidden 512, intermediate 256), the remainders differ, so writers and readers use the general pad.
 
 | Layers | gate = up / down | rec(L) | pad(rec(L)) |
 |---|---|---|---|
@@ -987,7 +987,7 @@ At engine startup (`ModelDir::open`). It reads about 56 MB of headers (16 MiB ea
      - each (layer, matrix) has one shape over its 384 experts, and each matrix's `[N, K]` is `[2304, 5120]` (`[intermediate, hidden]`) for gate and up and `[5120, 2304]` (`[hidden, intermediate]`) for down;
      - `ttiom-coded.expert.layers` and `.count` equal the Pack's;
      - the same-model check of § Coded Pack, Keys passes.
-   - Host Pack:
+   - Host Pack (both readers check it last, after steps 4 and 5, since its checks use the shape and the ISTA shards' entries):
      - tensors 0–15,359 are the records in the order and with the names of § Host Pack, Tensor order and names;
      - `layer.types` has 3 · `expert.layers` entries, each IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS, gate and up of one type per layer;
      - each tensor's I8 shape is `[1, rec(L)]` with rec(L) from `layer.types`, and its offset is off(L, E) − D;

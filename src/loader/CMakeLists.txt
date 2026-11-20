@@ -11,10 +11,12 @@ target_sources(libttiom
         ista.cpp
         model_dir.cpp
         coded_pack.cpp
+        host_pack.cpp
         ttiom_gguf.cpp
         ttiom_gguf.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/coded_pack.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/engram_file.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/loader/host_pack.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/error.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/gguf.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/loader/io.hpp

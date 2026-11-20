@@ -44,7 +44,7 @@ ttiom::ModelShape mini_shape() {
 }  // namespace
 
 TEST_SUITE("host") {
-    TEST_CASE("modeldir: the converter's mini directory opens and passes the full check") {
+    TEST_CASE("modeldir: the converter's mini directory opens with its Host Pack and passes the full check") {
         const std::filesystem::path dir = mini_dir / "model";
         const ttiom::ModelDir model = ttiom::ModelDir::open(dir, ttiom::MapMode::none, mini_shape());
 
@@ -68,6 +68,7 @@ TEST_SUITE("host") {
             CHECK(std::count(values.begin(), values.end(), 1.0) == 1);
         }
         CHECK(reported == listed);
-        CHECK(listed.size() == 8);
+        CHECK(listed.size() == 9);  // with the Host Pack, which build adds last
+        CHECK(model.has_host_pack());
     }
 }

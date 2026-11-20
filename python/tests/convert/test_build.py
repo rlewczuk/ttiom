@@ -48,6 +48,14 @@ MANIFEST = "manifest.json"
 forkserver_workers = forked.forkserver_workers("ttiom.convert.build")
 
 
+@pytest.fixture(scope="module", autouse=True)
+def without_host_pack():
+    """build's own logic, without the host-pack step (test_host.py's): the forked children inherit the switch."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(build, "HOST_PACK", False)
+        yield
+
+
 def _write_sources(root: Path) -> None:
     testing.write_mini_checkpoint(root / "checkpoint", SHAPE)
     testing.write_mini_ista(root / "ista", root / "checkpoint")

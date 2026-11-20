@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The build journal `.ttiom-convert.journal`: text lines, the plan hash first, then one line per finished header,
-tensor or copy. The grammar and the torn-tail rule are BUILD's spec § Journal; build.py decides what a line means
-against the plan. The parent process is the only writer."""
+"""The build journal `.ttiom-convert.journal` (NAME, build's default) and host-pack's `.ttiom-host-pack.journal`
+(host.JOURNAL): text lines, the plan hash first, then one line per finished header, tensor or copy. Every function takes
+the journal's path. The grammar and the torn-tail rule are BUILD's spec § Journal; build.py and host.py decide what a
+line means against their plans. The parent process is the only writer."""
 
 import dataclasses
 import os

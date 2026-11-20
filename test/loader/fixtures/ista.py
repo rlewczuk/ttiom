@@ -5,7 +5,8 @@ Written with gguf-py's split mode, so shards 2-4 hold only the 3 split keys, as 
 Layout (L >= 3 layers, each layer: attn_norm, then gate, down, up as ISTA stores them):
 shard 1 = the 4 engram tensors and layer 0; shard 2 = layer 1's norm, gate and down; shard 3 = layer 1's up
 (the split layer, like real layer 21) and the next (L - 2) // 2 layers; shard 4 = the other layers and
-output.weight. The expert types run round-robin over (layer, matrix) through the 4 ISTA types.
+output.weight. The expert types run round-robin over the layers through the 4 ISTA types, gate and up of one type
+per layer, down the next type (the Host Pack's rule, docs/formats.md § Host Pack).
 
 record["ista"]: "shape" (layers, experts, hidden, intermediate, tensors), "shards" (describe_gguf of each,
 shard 1 with its "kv"), "experts" (per layer and matrix gate, up, down: name, shard, type, ne, offset, size,
@@ -40,7 +41,7 @@ def shard_name(index: int) -> str:
 
 
 def expert_type(layer: int, matrix: str) -> T:
-    return TYPES[(3 * layer + MATRICES.index(matrix)) % len(TYPES)]
+    return TYPES[(layer + (matrix == "down")) % len(TYPES)]
 
 
 def expert_ne(args: argparse.Namespace, matrix: str) -> list[int]:

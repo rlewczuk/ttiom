@@ -19,6 +19,7 @@ from gguf import GGMLQuantizationType, GGUFValueType
 from safetensors.torch import save_file
 from tokenizers import AddedToken, decoders, models, pre_tokenizers
 
+from ttiom.convert.hollow import filler_range, write_hollow_header  # noqa: F401 (the tests' hollow files)
 from ttiom.ref import ista
 from ttiom.ref import tokenizer as ref_tokenizer
 from ttiom.ref.engram import EngramLayout, NgramHash, build_compressed_token_map
@@ -265,6 +266,7 @@ def _ista_kvs(args: ModelArgs, tok: Tokenizer) -> list[tuple]:
         (p + "embedding_length", V.UINT32, args.dim),
         (p + "expert_feed_forward_length", V.UINT32, args.moe_inter_dim),
         (p + "expert_used_count", V.UINT32, args.n_activated_experts),
+        (p + "swiglu_clamp_exp", V.ARRAY, [float(args.swiglu_limit)] * args.n_layers, V.FLOAT32),
         (p + "engram.layer_ids", V.ARRAY, list(args.engram_layer_ids), V.INT32),
         (p + "engram.num_embeddings", V.ARRAY, list(args.engram_num_embeddings), V.INT32),
         (p + "engram_head_dim", V.UINT32, args.engram_head_dim),
@@ -385,9 +387,12 @@ class MiniDir:
     model_shape: dict  # model_shape(shape): VERIFY's and LOADER's ModelShape
 
 
-def build_mini_dir(root: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed: int = 0, jobs: int = 2) -> MiniDir:
+def build_mini_dir(
+    root: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed: int = 0, jobs: int = 2, host_pack: bool = True
+) -> MiniDir:
     """The mini sources in root/checkpoint, root/ista and root/profile/usage-profile.shipped, and the Model
-    Directory ttiom-convert build makes of them in root/model."""
+    Directory ttiom-convert build makes of them in root/model; host_pack False: without its Host Pack (build's
+    HOST_PACK off for this build)."""
     from ttiom.convert import build
 
     root = Path(root)
@@ -402,7 +407,12 @@ def build_mini_dir(root: Path | str, shape: MiniShape = DEFAULT_SHAPE, seed: int
     write_mini_ista(d.ista, d.checkpoint, seed=seed)
     d.profile.parent.mkdir(parents=True, exist_ok=True)
     write_mini_profile(d.profile, shape, seed)
-    build.build(d.checkpoint, d.ista, d.model, jobs, False, profile=d.profile)
+    switch = build.HOST_PACK
+    build.HOST_PACK = host_pack
+    try:
+        build.build(d.checkpoint, d.ista, d.model, jobs, False, profile=d.profile)
+    finally:
+        build.HOST_PACK = switch
     return d
 
 
@@ -423,9 +433,10 @@ def restore_blocks(path: Path | str, want: bytes, block: int = 4096) -> None:
         f.truncate(len(want))
 
 
-def copy_sparse(src: Path | str, dst: Path | str) -> Path:
+def copy_sparse(src: Path | str, dst: Path | str, skip: tuple[int, int] = (0, 0)) -> Path:
     """dst, a copy of src that writes only src's data extents (SEEK_DATA / SEEK_HOLE), so that its holes stay holes: a
-    test's copy of a header written by write_header costs its D bytes, not the file's size."""
+    test's copy of a header written by write_header costs its D bytes, not the file's size. skip: a byte range
+    [start, end) left as a hole too."""
     with open(src, "rb") as f, open(dst, "wb") as g:
         size, at = os.fstat(f.fileno()).st_size, 0
         while at < size:
@@ -436,12 +447,20 @@ def copy_sparse(src: Path | str, dst: Path | str) -> Path:
                     raise
                 break
             end = os.lseek(f.fileno(), start, os.SEEK_HOLE)
-            f.seek(start)
-            g.seek(start)
-            while start < end:
-                chunk = f.read(min(end - start, 1 << 24))
-                g.write(chunk)
-                start += len(chunk)
+            for a, b in (
+                ((start, min(end, skip[0])), (max(start, skip[1]), end)) if skip[0] < skip[1] else ((start, end),)
+            ):
+                f.seek(a)
+                g.seek(a)
+                while a < b:
+                    chunk = f.read(min(b - a, 1 << 24))
+                    g.write(chunk)
+                    a += len(chunk)
             at = end
         g.truncate(size)
     return Path(dst)
+
+
+def hollow_copy(src: Path | str, dst: Path | str, arch: str) -> Path:
+    """dst, a sparse copy of the fixed-D GGUF src (copy_sparse) without its filler's value, left as a hole."""
+    return copy_sparse(src, dst, skip=filler_range(src, arch))

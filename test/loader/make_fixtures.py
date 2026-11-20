@@ -17,6 +17,7 @@ from fixtures import (
     common,
     engram,
     generic,
+    host,
     ista,
     modeldir,
     pack,
@@ -28,6 +29,7 @@ PARTS = [
     pack,
     ista,
     coded,
+    host,
     modeldir,
 ]
 

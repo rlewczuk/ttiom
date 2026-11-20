@@ -24,3 +24,18 @@ def mini_plan(mini_checkpoint, mini_ista):
     from ttiom.convert.sources import Checkpoint, Ista
 
     return make_plan(Checkpoint(mini_checkpoint), Ista(mini_ista))
+
+
+@pytest.fixture(scope="session")
+def coded_base(cached_dir):
+    """build_mini_dir at test_build.py's shape, without its Host Pack: base/checkpoint, base/ista, base/profile and
+    base/model, the base of test_coded_pack.py and of test_host.py's host-result. The converter names the commit and so
+    enters the manifest and the plan hash."""
+    from ttiom.convert import plan
+
+    shape = testing.MiniShape(experts=2, hidden=256, hc_mult=1)
+    return cached_dir(
+        "coded-base",
+        lambda out: testing.build_mini_dir(out, shape, host_pack=False),
+        extra=f"{shape!r} {plan.converter()}",
+    )

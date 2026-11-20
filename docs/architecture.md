@@ -33,7 +33,7 @@ One component per Sub-issue. "Calls" lists the components whose code it calls; e
 | HOST-TIER/READER (READER; extends ENGINE) | `ttiom::reader` | `Reader`, `ReaderFiles`, `ReaderStats`, `ReadRequest`, `ReadResult`, `ReaderConfig`, `Priority`, `ByteClass`, `Pack`, `parse_depth` | `include/ttiom/reader/`, `src/reader/`; `src/engine/` | `reader.cpus`, `reader.depth`, `reader.part_kib`, `reader.engram_drive_depth`; `engram.cpus`' default (the service CPUs) | the drive pools, their priorities, parts, join, cancel, counters and measured rates (§ 10.4); ENGINE's startup step `reader`, which makes the `Reader`. Its parts: the command `ttiom --calibrate-reader`, the calibration files and `record_latency_ms` (HOST-TIER/READER-CALIBRATION); CACHE's Promotion reads through it, decision 8 (HOST-TIER/PROMOTION-READS) | LOADER |
 | HOST-TIER/REPLICAS (READER) | `ttiom::reader` | `Replicas` | `include/ttiom/reader/replicas.hpp`, `src/reader/` | `reader.replica_dirs`, `reader.replica_choice`, `reader.demand_split` | the Replica check, the copy choice, the shared-link flags | READER, LOADER |
 | HOST-TIER/MEM-LEDGER (extends ENGINE) | `ttiom::engine`; `ttiom::placement` | `engine::MemoryLedger`, `split_memory`, `resolve_cap`, `ledger_inputs`; `placement::HostClass`, `HostBudget`, `host_classes`, `host_rank`, `profile_heat` | `src/engine/memory_ledger.{hpp,cpp}`, `src/engine/device_backend.cpp`; `include/ttiom/placement/policy.hpp`, `src/placement/host_classes.cpp` | `memory.cap_mib` | the cap, the ledger and its print, the startup step `memory` (§ 10.8) | POLICY |
-| HOST-TIER/HOST-CACHE (HOST-CACHE) | `ttiom` | `HostCache`, `HostCacheConfig`, `HostSlot`, `HostCacheLoadReport` | `include/ttiom/hostcache/`, `src/hostcache/` | `memory.lock_host_variants` (ENGINE's key, read here) | the region, map, states, flags, reserve and fill, the fill thread (§ 10.3) | READER, POLICY (types) |
+| HOST-TIER/HOST-CACHE (HOST-CACHE) | `ttiom` | `HostCache`, `HostCacheConfig`, `HostSlot`, `HostReads` | `include/ttiom/hostcache/`, `src/hostcache/` | `memory.lock_host_variants` (ENGINE's key, read here) | the region, map, states, flags and reserve, demand reads, and the Policy's Host Cache decisions at the tick (§ 10.3) | READER, POLICY (types) |
 | HOST-TIER/HOST-FORM (extends HOSTEXP, MOE's adapter) | `ttiom::host` | `HostForm`, `HostKernel`, `WaveReads`, `make_host_form`; the IQ2_XS form and kernel, the ordered sweep; `moe::make_cold_seam` | `include/ttiom/host/host_form.hpp`, `src/host/`, `src/moe/adapters.cpp` | — | the seam, the IQ2_XS form on Host Pack records and the ordered sweep (§ 10.5) | LOADER, READER |
 | HOST-TIER/OFFLINE-MISS (extends MOE) | `ttiom`, `ttiom::moe` | the three-way split, leases, demand reads, waves; `moe::HostSeam` and `moe::ReaderSeam` beside `ColdSeam` for fakes; the tier and stall counters | `src/moe/` | — (opens `moe.*`) | the miss path and its counters (§ 10.6) | HOST-CACHE, READER, HOSTEXP |
 | HOST-TIER/MXFP4-FFN (extends HOSTEXP) | `ttiom::host` | the MXFP4 form and its K-BF16 kernel: `detail::make_mxfp4_form`, `make_mxfp4_kernel`, `mxfp4::rows_dot`; the shared `detail::PickTable` | `src/host/mxfp4_form.{hpp,cpp}`, `src/host/mxfp4_kernels.{hpp,cpp}`, `src/host/host_form.cpp` | — | the MXFP4 Host Form over Coded Pack regions and its CPU check (§ 10.5) | LOADER |
@@ -1211,8 +1211,10 @@ HostBudget host_classes(std::uint64_t host_bytes, std::span<const std::uint64_t>
 ```cpp
 namespace ttiom {
 struct HostCacheConfig {
+    std::uint16_t layers = 0, experts = 0;  // Budgets: records, record_class and the heat copy are layers × experts
     bool lock = true;                 // memory.lock_host_variants: mlock2 the region
-    // On the Step Thread; codes: host_load_failed (layer, expert, cause).
+    // On the Step Thread, inside commit() or apply(); codes: host_load_failed ("layer L expert E: failed|cancelled",
+    // or "…: failed (<the Reader's refusal>)" from apply).
     std::function<void(std::string_view code, std::string_view message)> warn{};
 };
 
@@ -1220,9 +1222,19 @@ struct HostSlot {                     // data = the class's base + index · slot
     std::uint8_t cls;
     std::uint32_t index;
     std::byte* data;
+    bool operator==(const HostSlot&) const = default;
 };
 
-struct HostCacheLoadReport {          // the fill's end: event host_cache_loaded
+class HostReads {                     // the reads it submits: reader::Reader's (an owned adapter), or a test's fake
+public:
+    virtual ~HostReads() = default;
+    virtual reader::Ticket submit(reader::ReadRequest) = 0;
+    virtual void raise(reader::Ticket, reader::Priority) = 0;
+    virtual bool cancel(reader::Ticket) = 0;
+    virtual int lanes(reader::Pack) const = 0;
+};
+
+struct HostCacheLoadReport {          // HOST-FILL: the fill's end, event host_cache_loaded
     double ms;
     std::uint32_t experts, failed;
     std::uint64_t bytes;
@@ -1237,12 +1249,15 @@ public:
     // locks it with cfg.lock, and faults in the reserve slots. Throws std::runtime_error ("host_cache: …") when it cannot.
     HostCache(const placement::HostBudget&, std::span<const FileRange> records, reader::Reader&,
               const HostCacheConfig&);
-    ~HostCache();  // cancels its reads, waits for those in flight, unmaps
+    HostCache(const placement::HostBudget&, std::span<const FileRange> records, HostReads&,  // tests, fakes
+              const HostCacheConfig&);
+    ~HostCache();  // cancels its demand and prefetch reads, waits until each one's done has run, unmaps
 
     // Step Thread only.
     std::optional<HostSlot> find(int layer, int expert) const;  // resident, transient, lingering or loading
     State state(const HostSlot&) const;
     std::uint8_t flags(const HostSlot&) const;
+    bool failed(const HostSlot&) const;                         // its last read ended failed or cancelled
     void touch(const HostSlot&);                                // a lingering transient the split found: a transient
                                                                 // of this step again, out of the lingering FIFO
     std::optional<HostSlot> lease(int layer, int expert);       // a reserve slot in reuse order; mapped, transient,
@@ -1250,8 +1265,11 @@ public:
                                                                 // nullopt: none left
     void demand(const HostSlot&);                               // submits its read at demand priority, or raises the
                                                                 // read in flight into it (a join)
-    reader::ReadRequest wave_read(const HostSlot&, int layer, int expert) const;  // a later wave's read (§ 10.6)
-    void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last);  // remap: the last wave's
+    reader::ReadRequest wave_read(const HostSlot&, int layer, int expert) const;  // a later wave's read (§ 10.6);
+                                                                // clears the mark
+    void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last);  // after every layer's wait:
+                                                                // remap to the last wave's expert; marks the step's
+                                                                // transients computed
     void set_hot(int layer, int expert, bool hot);              // after ExpertCache::commit: the duplicate flag
     std::vector<placement::Result> commit();                    // landed fill and prefetch loads become resident;
                                                                 // failed or cancelled ones free
@@ -1263,11 +1281,16 @@ public:
     void start_fill(std::span<const placement::Prefetch> host_loads,  // maps every load to a slot, loading; the
                     std::function<void(const HostCacheLoadReport&)> done);  // fill thread only submits their reads
     void wait_fill();                                           // Reproducible Mode, ttiom-eval's runners
-    void pin(const HostSlot&);                                  // an upload reads it outside the step
+    void pin(const HostSlot&);                                  // an upload reads it outside the step; not a
+                                                                // never-used slot
     void unpin(const HostSlot&);
 
     // Any thread.
-    const std::atomic<bool>& landed(const HostSlot&) const;    // set with release order by the read's completion
+    const std::atomic<bool>& landed(const HostSlot&) const;    // set with release order by every completion,
+                                                                // done, failed or cancelled
+
+    // The map, states, heat copy, FIFOs and reuse lists at their bounds: 891,492 B at 40 × 384 and 15,377 slots.
+    static std::uint64_t metadata_bytes(std::uint32_t layers, std::uint32_t experts, std::uint32_t slots);
 };
 }  // namespace ttiom
 ```
@@ -1276,8 +1299,8 @@ public:
 
 | State | Holds | Enters it | Leaves it |
 |---|---|---|---|
-| free | nothing; or, while still mapped, a **lingering transient**, which `find` returns until the slot is reused | startup; `release`; `host_evict`; at `commit`, a failed or cancelled read | `touch` → transient, mapped as it was; `lease`, a stream slot, a prefetch or `start_fill`, each dropping a lingering map entry |
-| loading | a fill or prefetch read into it; mapped; a demand for it joins the read | a prefetch; `start_fill` | `commit` once it has landed → resident; at `commit` after a failed or cancelled read → free, with its `Result` |
+| free | nothing; or, while still mapped, a **lingering transient**, which `find` returns until the slot is reused | startup; `release` (unmapped if its read was never submitted); `host_evict`; at `commit`, a failed or cancelled read | `touch` → transient, mapped as it was; `lease`, a stream slot, a prefetch or `start_fill`, each dropping a lingering map entry (a lingering expert's own prefetch keeps it) |
+| loading | a fill or prefetch read into it; mapped; a demand for it joins the read | a prefetch (of a lingering expert: its own slot, no read); `start_fill` | `commit` once it has landed → resident; at `commit` after a failed or cancelled read → free, with its `Result` |
 | transient | a demand read's record (landed once its mark is set), or a lingering transient taken back by `touch`; mapped | `lease`; `touch` | `admit` → resident; `release` → free (lingering); reuse by a later wave or stream slot of its step, once its expert's last down block is done |
 | resident | a Host Variant the Policy keeps | `commit`, `admit` | `host_evict` → free |
 
@@ -1292,6 +1315,8 @@ public:
 **Reserve.** Per class, the free slots (lingering ones included) that demand reads and stream slots take. Its floor is reader lanes (`Reader::lanes` of the Host Form's pack, the pools' depth after the Engram-drive cap, § 10.4) + CPU workers (`HostClass::reserve_floor`); its target lies between the floor and max(floor, 2 % of the class), set by `tiered`'s miss EMA (`placement.tiered.reserve_gain`, `reserve_max`; `research/policy-combination.md` § 2, Reserve), and the Policy keeps it at the tick by its admissions and evictions. A class never has fewer free slots than its floor after a tick (a property test of POLICY-TIERED). **Reuse order** (`lease`, stream slots): never-used free slots in index order; then lingering transients, oldest release first; then, inside one step under waves, the step's computed transients (their expert's last down block done), coldest first by the heat copy (decision 3). `lease` skips pinned and loading slots and the step's transients not yet computed, among them the lingering transients the split took back by `touch` (§ 10.6), so no read lands in a slot a job is computing from. A lingering transient that a pick finds is thus a RAM hit that enters `Tick.transients` again, and the Policy can admit it then (the "free second chance", `research/policy-combination.md` § 2). Until POLICY-IFACE, the Host Cache's defaults (HOST-TIER § Host Cache and memory): the fill in profile rank over every expert, no admission, every transient released at the tick, the reserve at its floor, the reuse order by the profile rank.
 
 **At the tick** `HostCache::check` runs first, before MOE's pins and `ExpertCache::apply`, and `HostCache::apply` right after `ExpertCache::apply`, its prefetches and cancels going to the reader after it; at `MoeStep::begin` `HostCache::commit` follows `ExpertCache::commit` (§ 10.2, Tick order).
+
+**Decided by HOST-CACHE.** *Reuse order, tier 1:* the never-used slots in index order, then the free slots without a map entry (Host-evicted, failed, cancelled) in the order they were freed. *Prefetch:* only while its class keeps at least `reserve_floor` unpinned free slots after it; a lingering expert whose last read ended `done` takes its own slot back as loading, no read, and commits resident with 0 bytes; any other unmapped expert takes the first slot of tiers 1–2, mapped and loading, read at prefetch priority; otherwise (resident, transient, loading, or no slot above the floor) a cancelled `Result` at the next `commit`, nothing changed. *Cancel* of a pending load's Prefetch id: `cancel` of its read, the map entry dropped at once (Offline), the slot loading until the read completes, then free with a cancelled `Result` at the next `commit`; ids it does not own are ignored. *Failed reads:* every completion sets the landed mark, whatever its status, so no job waits forever; at `commit` a failed load is freed with a failed `Result` and `host_load_failed`, and a failed demand or wave read gives `host_load_failed` and, if its slot still maps that expert, frees and unmaps it, with no `Result`; what a step does with a failed demand read is OFFLINE-MISS's. *`end_waves`* runs after every layer's wait, also with no waves: it is what makes the step's transients computed (tier 3); it validates every entry before it remaps any. *Never-read transients:* a `release` of a transient whose read was never submitted (no demand, no wave) frees it unmapped, so `touch` never takes back a slot without bytes. *Refused submits:* the constructor refuses every record the Reader would (no pack, offset off 4 KiB, empty, larger than its slot); a prefetch whose submit the Reader still refuses (a range past the pack's end) fails at once inside `apply`: slot free, `host_load_failed`, a failed `Result` at the next `commit`, and `apply` goes on. *`pin`* refuses a never-used slot, which holds no bytes, so tier 1's never-used cursor needs no pinned check. *`check`* also refuses a layer or expert out of range and a Prefetch id that repeats or equals a pending load's.
 
 **Fill.** `start_fill` takes `Placement.host_loads`, the Policy's rank in bands of 256 read in file order inside a band (`research/policy-combination.md` § 2, Fill). It runs on the Step Thread at startup and assigns every load a free slot of its class outside the reserve floor, mapped and loading, in the loads' order, then starts the fill thread (§ 2) and returns. So the fill and `lease` never take slots from one free list at the same time, and a demand for an expert the fill has not read yet finds it loading and joins. The fill thread submits the assigned reads in order at prefetch priority (byte class `fill`), with at most the reader's lanes in flight. Each slot carries a claim beside its landed mark, an atomic that whoever takes it first owns the slot's read through: the fill thread before it submits; `demand`, which submits an unsubmitted fill read itself at demand priority; and a `cancel` of the load's Prefetch id. So every read is submitted once. A slot stays loading until a `commit` after it landed makes it resident and returns its `Result`; a failed or cancelled one becomes free at that `commit`. An expert not loaded yet is Offline. At the end the fill thread faults in the slots no load reached with `madvise(MADV_POPULATE_WRITE)`, which leaves a present page as it is, so it is safe beside a read into the same slot; then it calls `done`, and the engine writes `host_cache_loaded` {`ms`, `experts`, `bytes`, `failed`} once, as `cache_loaded`. Reproducible Mode calls `wait_fill()` before `ready`, as it waits for the Expert Cache's initial load (§ 5.3).
 

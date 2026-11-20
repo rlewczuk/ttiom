@@ -82,6 +82,7 @@ Warning codes:
 |---|---|
 | `memory_lock_failed` | the lock thread's `IstaGguf::lock()` failed (the message names `RLIMIT_MEMLOCK`); the engine runs with the Host Variants unlocked |
 | `promotion_failed` | CACHE could not promote an expert (it stays Cold) |
+| `host_load_failed` | a Host Cache read failed or was cancelled (layer, expert, cause): a prefetch's or the fill's expert stays Offline, a demand or wave read's slot is freed |
 | `reader_cpus_ignored` | the reader could not pin its pool threads to `reader.cpus`; they run unpinned |
 | `io_cpus_ignored` | CACHE could not pin its I/O threads to `cache.io_cpus`; they run unpinned |
 | `profile_save_failed` | `UsageProfile::save()` failed; the engine goes on |

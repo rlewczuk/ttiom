@@ -398,7 +398,7 @@ std::optional<TraceRecord> TraceReader::next() {
                 t.decisions.evict.push_back({get<std::uint16_t>(q), get<std::int16_t>(q + 2)});
             }
             for (std::size_t i = 0; i < n_prefetch; ++i, q += 4) {
-                t.decisions.prefetch.push_back({get<std::uint16_t>(q), get<std::int16_t>(q + 2)});
+                t.decisions.prefetch.push_back({0, get<std::uint16_t>(q), get<std::int16_t>(q + 2)});  // 2.0 has no id
             }
             for (std::size_t i = 0; i < n_cancel; ++i, q += 4) {
                 t.decisions.cancel.push_back(get<std::uint32_t>(q));

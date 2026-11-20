@@ -164,6 +164,11 @@ Replay replay(const Scenario& s, Policy& policy) {
         CHECK(d.evict.empty());
         CHECK(d.prefetch.empty());
         CHECK(d.cancel.empty());
+        CHECK(d.admit.empty());
+        CHECK(d.host_evict.empty());
+        CHECK(d.release.empty());
+        CHECK(d.tail_set.empty());
+        CHECK(d.tail_clear.empty());
         out.promotions += d.promote.size();
         if (strata != nullptr && t % 100 == 0) {
             REQUIRE(next_digest < digests.size());

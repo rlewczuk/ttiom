@@ -25,6 +25,12 @@ class UsageProfile;
 using Expert = std::int16_t;                                 // 0..n_exp-1; -1 = none
 enum class Phase : std::uint8_t { prefill, decode, score };  // StrataPolicy treats score as decode
 
+struct ExpertRef {
+    std::uint16_t layer;
+    Expert expert;
+    bool operator==(const ExpertRef&) const = default;
+};
+
 // The scalars are row 0's. The per-row spans are set together (T entries each) or all empty; empty means every
 // row has `session` and `phase` and sits at pos + i (a uniform step, docs/architecture.md § 8.2.6).
 struct LayerStep {          // MOE -> observe(): one per step and layer, after routing
@@ -81,7 +87,8 @@ struct Eviction {
     Expert expert;
     bool operator==(const Eviction&) const = default;
 };
-struct Prefetch {
+struct Prefetch {      // a Host Cache load into a free slot of the record's class
+    std::uint32_t id;  // from the Promotions' id space; answered by a Result with upload_ms 0
     std::uint16_t layer;
     Expert expert;
     bool operator==(const Prefetch&) const = default;
@@ -116,8 +123,13 @@ struct Tick {
 struct Decisions {
     std::vector<Promotion> promote;
     std::vector<Eviction> evict;
-    std::vector<Prefetch> prefetch;
-    std::vector<std::uint32_t> cancel;
+    std::vector<Prefetch> prefetch;     // executed by the Host Cache
+    std::vector<std::uint32_t> cancel;  // Promotion or Prefetch ids
+    std::vector<ExpertRef> admit;       // transient -> resident
+    std::vector<ExpertRef> host_evict;  // resident -> free
+    std::vector<ExpertRef> release;     // transient -> free, lingering until its slot is reused
+    std::vector<ExpertRef> tail_set;    // experts that become tail duplicates (docs/architecture.md § 10.3, Flags)
+    std::vector<ExpertRef> tail_clear;  // experts that stop being tail duplicates
 };
 
 struct Placement {

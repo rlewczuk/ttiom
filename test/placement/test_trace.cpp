@@ -148,7 +148,7 @@ struct TickInput {
     std::vector<Result> results{
         {5, Result::Status::done, 18'800'640, 0.5f, 11.0f, 3.25f}, {6, Result::Status::cancelled, 0, 1.0f, 0.0f, 0.0f}};
     std::vector<Hint> hints{{12, 300, 0.875f, 2, 4096}};
-    Decisions decisions{{{9, 39, 7, 1}}, {{1, 2}}, {{3, 4}}, {6, 11}};
+    Decisions decisions{{{9, 39, 7, 1}}, {{1, 2}}, {{0, 3, 4}}, {6, 11}};
     Tick view() const { return {phase, tokens, results, hints}; }
 };
 
@@ -372,6 +372,23 @@ TEST_SUITE("trace") {
         CHECK(tick->decisions.cancel == t.decisions.cancel);
         CHECK_FALSE(r.next());
         CHECK_FALSE(r.truncated());
+    }
+
+    TEST_CASE("a 2.0 round trip reads Prefetch id 0") {
+        const fs::path path = trace_path("prefetch-id");
+        TickInput t;
+        t.decisions.prefetch = {{77, 3, 4}, {78, 39, 383}};
+        {
+            auto rec = open_trace(trace_config(path), fixed_clock());
+            REQUIRE(rec);
+            rec->tick(t.view(), t.decisions, 8);
+        }
+        TraceReader r(path);
+        auto rec = r.next();
+        REQUIRE(rec);
+        const auto* tick = std::get_if<TickRecord>(&rec.value());
+        REQUIRE(tick);
+        CHECK(tick->decisions.prefetch == std::vector<Prefetch>{{0, 3, 4}, {0, 39, 383}});
     }
 
     // ~6.9 MiB, seven 1 MiB flushes with records across their ends; 10,000 steps wrote 34 MiB per run

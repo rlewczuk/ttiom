@@ -61,7 +61,8 @@ TEST_CASE("128k") {
     CHECK(r.of("error").empty());
     CHECK(r.of("fatal").empty());
     for (const auto& w : r.of("warning")) {
-        CHECK_MESSAGE(w.value("code", "") == "memory_lock_failed", w.dump());  // the Host Variant lock's only
+        const std::string code = w.value("code", "");  // the Host Variant lock's, or an uncalibrated Model Directory
+        CHECK_MESSAGE((code == "memory_lock_failed" || code == "reader_uncalibrated"), w.dump());
     }
     const json f = r.final_of("k");
     REQUIRE(f.is_object());

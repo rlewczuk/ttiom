@@ -20,4 +20,7 @@ struct WholeDisk {
 // or md device is its own disk.
 WholeDisk whole_disk(dev_t dev, const std::filesystem::path& sysfs);
 
+// stat(2)'s st_dev; throws std::runtime_error naming the path.
+dev_t device_of(const std::filesystem::path&);
+
 }  // namespace ttiom::reader::detail

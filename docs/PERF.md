@@ -326,6 +326,20 @@ CACHE's Promotions read through the reader in 4,177,920 B parts (`reader.part_ki
 - **Engram waits**: B's decode `engram_ms` is ≈ 1 ms per step (0.69–1.31) against A's 0.12–0.15: a cold Engram row now queues behind up to 32 requests of 128 KiB instead of 8. Decode tok/s did not move, so the fallback (`reader.part_kib` 1020, today's 1,044,480 B part) was not needed.
 - Every run: `cache_loaded` with 0 failed, `promotion_failures` 0; B's initial load is ≈ 8% shorter (11.6–12.5 s vs 12.6–12.7 s, A1's 20.6 s under load aside).
 
+### Reader calibration (`005-SSD-STREAMING/HOST-TIER/READER-CALIBRATION`)
+
+`ttiom --calibrate-reader --model-dir "$TTIOM_MODEL_DIR"` (`docs/engine.md` § Reader calibration) on `/v/data1`'s 660p (nvme0n1, INTEL SSDPEKNW020T8), the Model Directory's only drive, over `coded-pack.gguf`; 2026-11-20, ttiom `d3d2ca6`, under `scripts/device-run --device --ram`, 5 s per point, 76 s in all. Before: load 5.06, io full avg60 0.14, nvme0n1 read nothing in the 5 s before; after: load 7.59, io full avg60 39.5, the sweep's own reads (nvme0n1 read 95.1 GB during the run, the sweep's points account for 93.8 GB of kept reads plus the dropped last ones, so nothing else read it). GB/s, p50/p99 ms:
+
+| size | QD 1 | QD 2 | QD 4 | QD 8 | QD 16 |
+|---|---|---|---|---|---|
+| 18,800,640 B | **1.28** (14.6/21.5) | 1.37 (27.4/37.0) | 1.36 (54.7/76.1) | 1.34 (106.8/191.8) | 1.27 (210.9/468.1) |
+| 9,125,888 B | 1.11 (8.3/10.9) | 1.21 (15.0/22.8) | 1.25 (29.1/43.6) | 1.23 (58.9/83.4) | 1.19 (118.1/216.7) |
+| 11,337,728 B | 1.18 (9.5/14.2) | 1.24 (18.3/25.5) | 1.30 (34.8/47.4) | 1.23 (72.7/106.1) | 1.20 (141.3/331.0) |
+
+- **Choice:** depth 1 (1.28 GB/s ≥ 90 % of the 1.37 GB/s peak at QD 2), rate 1,278,443,520 B/s; latencies 8.28, 9.48 and 14.60 ms at 9,125,888, 11,337,728 and 18,800,640 B. The Engram drive's cap keeps depth 1.
+- **Against research** (`ssd-throughput.md`, 8 s points, nvme0n1): 1.28 vs 1.31 GB/s at QD 1 (−2.4 %), 1.37 vs 1.34 at QD 2; inside the 1.31–1.34 GB/s band's 15 %. QD 1 p50 14.6 vs 14.3 ms.
+- The file stays in `$TTIOM_MODEL_DIR`: every later engine run on this machine starts with these values. The next `build/ttiom` start on it (device job, EOF after `ready`, exit 0) gave no `reader_uncalibrated` and the `reader` diag's depth 1.
+
 ## Decode segments (`segment_profile`)
 
 `segment_profile` (`test/perf/segment_profile.cpp`) runs the decode Traced Segments (A_L, B_L, H; `docs/architecture.md` § 6) of the 40-layer stack at `Config{}` (or the `--sessions`/`--context` below), real weights, a zero MoE hook (no Routed Experts) and the real Engram hook (or `--engram zero`), under tt-metal's device profiler, and writes a run directory. `python -m ttiom.perf.segment_report` turns it into one row per op and per segment. The runner records what the profiler measures; all the arithmetic is the summarizer's.

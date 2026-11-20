@@ -10,7 +10,9 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <exception>
@@ -33,11 +35,13 @@
 #include "engine/build_info.hpp"
 #include "engine/foreign_output.hpp"
 #include "engine/protocol.hpp"
+#include "reader/calibration.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/engine.hpp"
 #include "ttiom/engine/watchdog.hpp"
+#include "ttiom/loader/model_dir.hpp"
 
 namespace {
 
@@ -55,7 +59,8 @@ public:
 };
 
 struct Args {
-    bool help = false, version = false, print_config = false, fake = false;
+    bool help = false, version = false, print_config = false, fake = false, calibrate = false;
+    std::optional<double> calibrate_seconds;
     std::optional<std::string> config_file;
     struct Setting {
         bool model_dir;  // --model-dir DIR, else --set KEY=VALUE
@@ -83,6 +88,16 @@ Args parse_args(int argc, char** argv) {
             a.print_config = true;
         } else if (opt == "--fake-backend") {
             a.fake = true;
+        } else if (opt == "--calibrate-reader") {
+            a.calibrate = true;
+        } else if (opt == "--calibrate-seconds") {
+            const std::string v = value();
+            double s = 0;
+            const auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), s);
+            if (ec != std::errc{} || end != v.data() + v.size() || !std::isfinite(s) || s <= 0) {
+                throw BadCommandLine("--calibrate-seconds " + v + ": takes a number of seconds > 0");
+            }
+            a.calibrate_seconds = s;
         } else if (opt == "--config") {
             if (a.config_file) {
                 throw BadCommandLine("--config: given twice");
@@ -101,6 +116,12 @@ Args parse_args(int argc, char** argv) {
         } else {
             throw BadCommandLine(std::string(opt) + ": unexpected argument (see --help)");
         }
+    }
+    if (a.calibrate_seconds && !a.calibrate) {
+        throw BadCommandLine("--calibrate-seconds: only with --calibrate-reader");
+    }
+    if (a.calibrate && a.fake) {
+        throw BadCommandLine("--calibrate-reader: not with --fake-backend (it has no Model Directory)");
     }
     return a;
 }
@@ -140,27 +161,86 @@ int fatal(Clock::time_point start, int exit_code, std::string_view code, std::st
 int bad_config(Clock::time_point start, std::string_view message) { return fatal(start, 2, "bad_config", message); }
 
 void print_help() {
-    std::cout << "Usage: ttiom [--model-dir DIR] [--config FILE] [--set KEY=VALUE]... [--print-config]\n"
-                 "             [--fake-backend] [--version] [--help]\n"
-                 "\n"
-                 "The ttiom engine: generate and score requests as JSON lines on stdin, tokens and results on\n"
-                 "stdout, events on stderr.\n"
-                 "\n"
-                 "  --model-dir DIR    the Model Directory (default: $TTIOM_MODEL_DIR)\n"
-                 "  --config FILE      a JSON object of config keys (prefixes as nested objects)\n"
-                 "  --set KEY=VALUE    one config key; VALUE is JSON, else a string; applied in order\n"
-                 "  --print-config     write the config event to stdout and exit\n"
-                 "  --fake-backend     FakeBackend and ByteCodec: no device, no Model Directory\n"
-                 "  --version          the version and build commits\n"
-                 "  --help             this text\n"
-                 "\n"
-                 "Protocol, config keys and exit codes: docs/engine.md.\n";
+    std::cout
+        << "Usage: ttiom [--model-dir DIR] [--config FILE] [--set KEY=VALUE]... [--print-config]\n"
+           "             [--fake-backend] [--version] [--help]\n"
+           "       ttiom --calibrate-reader [--calibrate-seconds S] [--model-dir DIR] [--config FILE] [--set ...]\n"
+           "\n"
+           "The ttiom engine: generate and score requests as JSON lines on stdin, tokens and results on\n"
+           "stdout, events on stderr.\n"
+           "\n"
+           "  --model-dir DIR    the Model Directory (default: $TTIOM_MODEL_DIR)\n"
+           "  --config FILE      a JSON object of config keys (prefixes as nested objects)\n"
+           "  --set KEY=VALUE    one config key; VALUE is JSON, else a string; applied in order\n"
+           "  --print-config     write the config event to stdout and exit\n"
+           "  --fake-backend     FakeBackend and ByteCodec: no device, no Model Directory\n"
+           "  --calibrate-reader sweep each drive holding a pack, write .ttiom-reader-calibration.json, exit\n"
+           "  --calibrate-seconds S  seconds per sweep point (default 5)\n"
+           "  --version          the version and build commits\n"
+           "  --help             this text\n"
+           "\n"
+           "Protocol, config keys and exit codes: docs/engine.md.\n";
 }
 
-void print_version() {
+std::string version_line() {
     const auto b = ttiom::engine::detail::build_info();
-    std::cout << "ttiom " << b.version << " (" << b.ttiom_commit << (b.ttiom_dirty ? "-dirty" : "") << ", tt-metal "
-              << b.tt_metal_commit << ")\n";
+    return "ttiom " + std::string(b.version) + " (" + std::string(b.ttiom_commit) + (b.ttiom_dirty ? "-dirty" : "") +
+           ", tt-metal " + std::string(b.tt_metal_commit) + ")";
+}
+
+void print_version() { std::cout << version_line() << "\n"; }
+
+// --calibrate-reader (docs/engine.md § Reader calibration): no device, no config event; stderr gets one diag per
+// sweep point, stdout one JSON line per drive. Returns the exit code.
+int calibrate_reader(const Config& cfg, double seconds, Clock::time_point start) {
+    namespace cal = ttiom::reader::calibration;
+    std::optional<ttiom::ModelDir> dir;
+    try {
+        dir.emplace(ttiom::ModelDir::open(cfg.get_string("model_dir"), ttiom::MapMode::none));
+    } catch (const std::exception& e) {
+        return fatal(start, 3, "startup_failed", std::string("model_dir: ") + e.what());
+    }
+    try {
+        const auto diag = [&](nlohmann::json fields) {
+            fields["type"] = "diag";
+            fields["t"] = seconds_since(start);
+            std::cerr << ttiom::engine::protocol::event_line(fields) << std::flush;
+        };
+        const auto runs = cal::run(
+            cal::model_files(*dir), seconds, version_line(), [&](const std::string& disk, const cal::Point& p) {
+                diag(
+                    {{"calibrate",
+                      {{"disk", disk},
+                       {"bytes", p.bytes},
+                       {"depth", p.depth},
+                       {"rate_bps", p.rate_bps},
+                       {"p50_ms", p.p50_ms},
+                       {"p99_ms", p.p99_ms}}}});
+            });
+        for (const auto& r : runs) {
+            if (!r.entry) {
+                diag({{"calibrate", {{"disk", r.disk}, {"skipped", "no device/model or device/serial in sysfs"}}}});
+                continue;
+            }
+            const nlohmann::json entry = cal::to_json(*r.entry);
+            nlohmann::json files = nlohmann::json::array();
+            for (const auto& f : r.files) {
+                files.push_back(f.string());
+            }
+            const nlohmann::json line{
+                {"disk", r.disk},
+                {"model", r.entry->model},
+                {"serial", r.entry->serial},
+                {"depth", r.entry->depth},
+                {"rate_bps", r.entry->rate_bps},
+                {"latency_ms", entry.at("latency_ms")},
+                {"files", std::move(files)}};
+            std::cout << line.dump() << "\n" << std::flush;
+        }
+    } catch (const std::exception& e) {
+        return fatal(start, 3, "startup_failed", e.what());
+    }
+    return 0;
 }
 
 // A protocol stream over an fd with write(2): EINTR is retried; after the first other failure (EPIPE included)
@@ -450,6 +530,7 @@ int serve(const Config& cfg, Clock::time_point start) {
 int run(int argc, char** argv, Clock::time_point start) {
     std::optional<Config> cfg;
     bool print_config = false;
+    std::optional<double> calibrate;
     try {
         const Args args = parse_args(argc, argv);
         if (args.help) {
@@ -461,12 +542,18 @@ int run(int argc, char** argv, Clock::time_point start) {
             return 0;
         }
         print_config = args.print_config;
+        if (args.calibrate) {
+            calibrate = args.calibrate_seconds.value_or(5.0);
+        }
         cfg.emplace(build_config(args));
     } catch (const BadCommandLine& e) {
         return bad_config(start, e.what());
     } catch (const ConfigError& e) {
         // what() starts with the key; a --config file that is not one JSON object has none.
         return bad_config(start, e.key().empty() ? "--config" + std::string(e.what()) : e.what());
+    }
+    if (calibrate) {
+        return calibrate_reader(*cfg, *calibrate, start);
     }
     if (print_config) {
         cfg->write_config_event(std::cout, seconds_since(start));

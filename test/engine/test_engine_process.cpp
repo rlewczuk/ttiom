@@ -170,6 +170,27 @@ Outcome exit3_scenario() {
     return o;
 }
 
+Outcome calibrate_exit3_scenario() {
+    const std::string dir = temp_dir();
+    Outcome o = plain({"--calibrate-reader", "--model-dir", dir})();
+    std::filesystem::remove(dir);
+    return o;
+}
+
+// --calibrate-reader with the test's environment less TTIOM_MODEL_DIR: no model_dir at all.
+Outcome calibrate_no_model_dir_scenario() {
+    std::vector<std::string> env;
+    for (char** e = ::environ; *e != nullptr; ++e) {
+        if (!std::string_view(*e).starts_with("TTIOM_MODEL_DIR=")) {
+            env.emplace_back(*e);
+        }
+    }
+    Subprocess p(ttiom({"--calibrate-reader"}), env);
+    const auto deadline = Clock::now() + Subprocess::default_timeout();
+    p.close_stdin();
+    return collect(p, deadline);
+}
+
 // Every scenario, started at once; the hang first, being the longest.
 std::map<std::string, std::shared_future<Outcome>>& runs() {
     static std::map<std::string, std::shared_future<Outcome>> futures = [] {
@@ -203,6 +224,10 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
             {"version", plain({"--version"})},
             {"help", plain({"--help"})},
             {"exit3", exit3_scenario},
+            {"calibrate_exit3", calibrate_exit3_scenario},
+            {"calibrate_no_model_dir", calibrate_no_model_dir_scenario},
+            {"calibrate_seconds_zero", plain({"--calibrate-reader", "--calibrate-seconds", "0"})},
+            {"calibrate_seconds_alone", plain({"--calibrate-seconds", "5"})},
         };
         std::map<std::string, std::shared_future<Outcome>> f;
         for (const auto& [name, run] : scenarios) {
@@ -478,6 +503,8 @@ TEST_SUITE("process") {
             text += l.text + "\n";
         }
         CHECK(text.find("--fake-backend") != std::string::npos);
+        CHECK(text.find("--calibrate-reader") != std::string::npos);
+        CHECK(text.find("--calibrate-seconds") != std::string::npos);
         CHECK(text.find("docs/engine.md") != std::string::npos);
     }
 
@@ -501,6 +528,19 @@ TEST_SUITE("process") {
         CHECK(o.err[0].value("type", "") == "config");
         CHECK(o.err[1].value("type", "") == "fatal");
         CHECK(o.err[1].value("code", "") == "startup_failed");
+    }
+
+    TEST_CASE("--calibrate-reader: no model_dir or a bad --calibrate-seconds exits 2; an empty directory exits 3") {
+        check_bad_config("calibrate_no_model_dir", "model_dir");
+        check_bad_config("calibrate_seconds_zero", "--calibrate-seconds");
+        check_bad_config("calibrate_seconds_alone", "--calibrate-seconds");
+        const Outcome& o = run("calibrate_exit3");
+        CHECK(o.f.exit_code == 3);
+        CHECK(o.out.empty());
+        REQUIRE(o.err.size() == 1);  // no config event: the mode serves nothing
+        CHECK(o.err[0].value("type", "") == "fatal");
+        CHECK(o.err[0].value("code", "") == "startup_failed");
+        CHECK(o.err[0].value("message", "").starts_with("model_dir: "));
     }
 
     TEST_CASE("watchdog: steps under the timeout never fire") {

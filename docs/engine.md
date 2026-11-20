@@ -8,6 +8,7 @@ The code: `app/main.cpp` (command line, startup, signals, exit codes), `src/engi
 
 ```
 ttiom [--model-dir DIR] [--config FILE] [--set KEY=VALUE]... [--print-config] [--fake-backend] [--version] [--help]
+ttiom --calibrate-reader [--calibrate-seconds S] [--model-dir DIR] [--config FILE] [--set KEY=VALUE]...
 ```
 
 - **Precedence:** built-in defaults, then the `--config` file, then `--model-dir` and each `--set` in command-line order (wherever `--config` stands), then the values Reproducible Mode forces.
@@ -17,10 +18,20 @@ ttiom [--model-dir DIR] [--config FILE] [--set KEY=VALUE]... [--print-config] [-
 - `--model-dir DIR` is `--set model_dir=DIR`. `model_dir` defaults to `$TTIOM_MODEL_DIR`; empty outside fake mode is `bad_config` (exit 2). The engine never reads `TTIOM_CHECKPOINT_DIR` or `TTIOM_ISTA_DIR`.
 - `--fake-backend`: `FakeBackend` and `ByteCodec` (below). No device, no Model Directory, no lock. Only this mode accepts the `fake.*` keys, wherever they appear on the command line.
 - `--print-config`: writes the `config` event to stdout and exits 0. It opens nothing and starts no thread.
+- `--calibrate-reader`: sweeps each drive holding a pack of the Model Directory and writes `.ttiom-reader-calibration.json` (§ Reader calibration), then exits 0. The config is read as for serving (exit 2 on an error); the Model Directory opens unmapped; no device, no `config` event. A pack that cannot be opened or a file that cannot be written is `fatal` `startup_failed`, exit 3. `--calibrate-seconds S` (S > 0, default 5) is the time per sweep point; given without `--calibrate-reader`, or `--calibrate-reader` with `--fake-backend`, is `bad_config`.
 - `--version`: one line `ttiom <version> (<ttiom_commit>[-dirty], tt-metal <tt_metal_commit>)` on stdout, exit 0.
 - `--help`: the usage on stdout, exit 0.
 - `--help` and `--version` act before any config is read, but after the whole command line has passed its syntax check (`--help` wins). An unknown option, a missing option value, `--set` without `=` or a second `--config` is `bad_config`, naming the option.
-- **One process on the card.** `build/ttiom` opens one MeshDevice. Start it under `scripts/device-run --device` (which takes the device lock and resets the device after a failure); the engine takes no lock itself. `--fake-backend`, `--print-config`, `--version` and `--help` never open the device.
+- **One process on the card.** `build/ttiom` opens one MeshDevice. Start it under `scripts/device-run --device` (which takes the device lock and resets the device after a failure); the engine takes no lock itself. `--fake-backend`, `--print-config`, `--calibrate-reader`, `--version` and `--help` never open the device.
+
+### Reader calibration
+
+`ttiom --calibrate-reader` (`docs/architecture.md` § 10.4, decision 9) groups the Model Directory's pack copies by whole disk and sweeps one drive at a time, over its largest pack file: queue depths 1, 2, 4, 8, 16 × read sizes 18,800,640, 9,125,888 and 11,337,728 B, each point `depth` threads of back-to-back O_DIRECT reads at random 4 KiB-aligned offsets for S seconds (15 points × 5 s ≈ 80 s per drive, up to ~110 GB read; run it on a quiet machine). The drive's **depth** is the shallowest whose rate at 18,800,640 B is ≥ 90 % of that size's peak, its **rate** the rate there, its **latencies** the depth-1 p50 per size. Stderr gets one `diag` `{"calibrate": {"disk", "bytes", "depth", "rate_bps", "p50_ms", "p99_ms"}}` per point (and `{"calibrate": {"disk", "skipped"}}` for a drive without a sysfs model or serial: device-mapper, tmpfs), stdout one JSON line per drive `{"disk", "model", "serial", "depth", "rate_bps", "latency_ms", "files"}`.
+
+- **The file** `.ttiom-reader-calibration.json`, in each directory holding a swept pack copy, written through a synced `.tmp` and a rename; another drive's entry in it is kept, this drive's replaced:
+  `{"version": 1, "drives": [{"model", "serial", "disk", "depth", "rate_bps", "latency_ms": [{"bytes", "p50"}], "points": [{"bytes", "depth", "rate_bps", "p50_ms", "p99_ms"}], "seconds", "time", "ttiom"}]}` (`time` UTC ISO 8601, `ttiom` the `--version` line, rates in bytes/s).
+- **Matching:** the reader (step `reader`) reads the file beside each pack copy; a drive takes the first entry whose `model` and `serial` equal its whole disk's `device/model` and `device/serial` in sysfs. `disk` is informative: a renamed `nvmeX` keeps its entry, a directory moved to another drive loses it.
+- **Use:** the entry gives the drive's depth (`reader.depth` "auto"), the Engram drive's cap, the seed of the measured rate and `drives()[i].rate_bps`, and `Reader::record_latency_ms` (linear between the sizes). A drive without an entry has rate 0, and "auto" falls back to the default depth 2 (the Engram drive's cap still applies); it is named, with the depth it runs at, in the one warning `reader_uncalibrated`. A file that is not valid JSON, lacks a field or has another `version` is `startup_failed` at step `reader`, naming it.
 
 ## Protocol
 
@@ -84,6 +95,7 @@ Warning codes:
 | `promotion_failed` | CACHE could not promote an expert (it stays Cold) |
 | `host_load_failed` | a Host Cache read failed or was cancelled (layer, expert, cause): a prefetch's or the fill's expert stays Offline, a demand or wave read's slot is freed |
 | `reader_cpus_ignored` | the reader could not pin its pool threads, or CACHE its thread, to `reader.cpus`; they run unpinned (one warning from each) |
+| `reader_uncalibrated` | a drive holding a pack has no entry in `.ttiom-reader-calibration.json` (§ Reader calibration); the message names every such disk with the depth it runs at ("auto" falls back to the default depth, `reader.depth` and the Engram cap still apply) |
 | `profile_save_failed` | `UsageProfile::save()` failed; the engine goes on |
 | `perf_sync_segments` | at startup, `perf.sync_segments` is on: decode is slower, for diagnosis only |
 | `sampling_overridden` | Reproducible Mode replaced a request's sampling fields with greedy, seed 0 |
@@ -132,9 +144,9 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | `cache.reserve_mib` | int ≥ 0, 600 (device memory kept free under `"auto"`) | CACHE: `ExpertCacheConfig::reserve_mib` |
 | `cache.verify_checksums` | bool, false (each Promotion matrix is hashed across its parts and checked before its last part's write) | CACHE: `ExpertCacheConfig::verify_checksums` |
 | `reader.cpus` | cpulist, may be empty (unpinned), rule: `"1"`, the service CPUs: core 1's CPUs that the pool does not take (`"1,9"` on 8 cores with SMT; empty with fewer than 3 cores) | READER: `ReaderConfig::cpus`, every drive pool's threads; CACHE: `ExpertCacheConfig::cpus`, its one Promotion thread (`reader_cpus_ignored` when a pin fails) |
-| `reader.depth` | `"auto"` or `"<disk>=<n>,…"` (whole-disk names such as `nvme0n1`, n ≥ 1), `"auto"` = 2 per drive until READER-CALIBRATION | READER: `ReaderConfig::depth`, the threads of each drive pool. A disk that matches no drive of the run is `startup_failed` at step `reader`, listing the drives |
+| `reader.depth` | `"auto"` or `"<disk>=<n>,…"` (whole-disk names such as `nvme0n1`, n ≥ 1), `"auto"` = the drive's calibrated depth (§ Reader calibration), 2 without one | READER: `ReaderConfig::depth`, the threads of each drive pool. A disk that matches no drive of the run is `startup_failed` at step `reader`, listing the drives |
 | `reader.part_kib` | int 68–4096, 4096 | READER: `ReaderConfig::part_bytes` (KiB × 2^10, whole 4 KiB pages): the largest part of a Promotion, prefetch or fill read; demand reads go whole. CACHE: `ExpertCacheConfig::part_bytes`, the Promotion part, floored to whole 69,632 B units (4,177,920 B at the default), one read each; CACHE's 4 staging buffers hold one part each |
-| `reader.engram_drive_depth` | `"auto"` or int ≥ 1, `"auto"` = the drive's depth − 1, at least 1 | READER: the depth of the pool on the drive that holds `engram.gguf`, which keeps a lane for Engram's buffered reads |
+| `reader.engram_drive_depth` | `"auto"` or int ≥ 1, `"auto"` = the drive's depth (calibrated, `reader.depth`'s or 2) − 1, at least 1 | READER: the depth of the pool on the drive that holds `engram.gguf`, which keeps a lane for Engram's buffered reads |
 | `cache.write_kib` | int ≥ 1, 256 (whole tiles) | CACHE: `ExpertCacheConfig::write_bytes` (KiB × 2^10), the size of each CQ1 write call |
 | `placement.policy` | `"strata"` or `"static"`, `"strata"` | `placement::parse_config()` (POLICY) |
 | `placement.strata.heat_scale` | number > 0, 512 | POLICY |
@@ -193,7 +205,7 @@ A signal during startup is held: once serving starts, the queued requests end wi
 |---|---|---|
 | 0 | EOF, SIGTERM/SIGINT, or stdout closed | — |
 | 2 | bad command line or config | `bad_config` |
-| 3 | startup failure (Model Directory, weights, device, allocation) | `startup_failed` |
+| 3 | startup failure (Model Directory, weights, device, allocation; `--calibrate-reader`'s reads and file) | `startup_failed` |
 | 4 | an exception from the backend during a request (tt-metal error or other) | `backend_error` |
 | 5 | a step made no progress for `step_timeout_ms` | `step_timeout` |
 

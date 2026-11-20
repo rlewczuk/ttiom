@@ -17,12 +17,13 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
 
+#include "reader/calibration.hpp"
 #include "reader/disks.hpp"
-#include "ttiom/loader/model_dir.hpp"
 
 namespace ttiom::reader {
 
@@ -41,24 +42,6 @@ bool valid_pair(Priority p, ByteClass c) {
         case Priority::prefetch: return c == ByteClass::prefetch || c == ByteClass::fill;
     }
     return false;
-}
-
-dev_t device_of(const std::filesystem::path& path) {
-    struct stat st{};
-    if (::stat(path.c_str(), &st) != 0) {
-        throw std::runtime_error(path.string() + ": cannot stat: " + std::strerror(errno));
-    }
-    return st.st_dev;
-}
-
-ReaderFiles files_of(const ModelDir& dir) {
-    ReaderFiles f;
-    f.coded = {dir.coded_pack().reader(0).path()};
-    if (dir.has_host_pack()) {
-        f.host = {dir.host_pack().reader(0).path()};
-    }
-    f.engram = dir.engram().path();
-    return f;
 }
 
 }  // namespace
@@ -106,6 +89,8 @@ struct Reader::Impl {
     };
     struct Drive {
         std::string disk;
+        std::filesystem::path sysfs_dir;
+        std::vector<calibration::Latency> latency;  // empty: uncalibrated
         int depth = 2;
         std::array<bool, 2> packs{};
         bool engram = false;
@@ -272,7 +257,7 @@ struct Reader::Impl {
     }
 };
 
-Reader::Reader(const ModelDir& dir, const ReaderConfig& cfg) : Reader(files_of(dir), cfg) {}
+Reader::Reader(const ModelDir& dir, const ReaderConfig& cfg) : Reader(calibration::model_files(dir), cfg) {}
 
 Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_unique<Impl>()) {
     Impl& m = *impl_;
@@ -280,15 +265,20 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
     m.now = f.now ? f.now : steady_seconds;
     m.part_bytes = std::max<std::uint64_t>(cfg.part_bytes / kPage * kPage, kPage);
     const auto drive_of = [&](const std::filesystem::path& path) {
-        const std::string name = detail::whole_disk(device_of(path), f.sysfs).name;
+        detail::WholeDisk whole = detail::whole_disk(detail::device_of(path), f.sysfs);
         for (std::size_t i = 0; i < m.drives.size(); ++i) {
-            if (m.drives[i].disk == name) {
+            if (m.drives[i].disk == whole.name) {
                 return static_cast<int>(i);
             }
         }
-        m.drives.emplace_back().disk = name;
+        Impl::Drive& d = m.drives.emplace_back();
+        d.disk = std::move(whole.name);
+        d.sysfs_dir = std::move(whole.sysfs_dir);
         return static_cast<int>(m.drives.size() - 1);
     };
+    // The calibration files beside the pack copies, coded then host order (docs/engine.md § Reader calibration).
+    std::vector<calibration::Entry> entries;
+    std::vector<std::filesystem::path> dirs;
     for (const Pack p : {Pack::coded, Pack::host}) {
         const auto& paths = p == Pack::coded ? f.coded : f.host;
         for (const auto& path : paths) {
@@ -297,6 +287,13 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
             m.drives[static_cast<std::size_t>(d)].packs[static_cast<std::size_t>(p)] = true;
             if (m.pack_drive[static_cast<std::size_t>(p)] < 0) {
                 m.pack_drive[static_cast<std::size_t>(p)] = d;
+            }
+            const std::filesystem::path dir = path.parent_path();
+            if (std::find(dirs.begin(), dirs.end(), dir) == dirs.end()) {
+                dirs.push_back(dir);
+                for (auto& e : calibration::read_file(dir)) {
+                    entries.push_back(std::move(e));
+                }
             }
         }
     }
@@ -312,10 +309,20 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
     }
     std::string engram_disk;
     if (!f.engram.empty()) {
-        engram_disk = detail::whole_disk(device_of(f.engram), f.sysfs).name;
+        engram_disk = detail::whole_disk(detail::device_of(f.engram), f.sysfs).name;
     }
+    std::string uncalibrated;
     for (auto& d : m.drives) {
+        const std::optional<calibration::Key> key = calibration::drive_key(d.sysfs_dir);
+        const calibration::Entry* entry = key ? calibration::find(entries, *key) : nullptr;
         int base = 2;
+        if (entry != nullptr) {
+            base = entry->depth;
+            d.latency = entry->latency;
+            d.rate = entry->rate_bps;  // seeds the measured mean
+            d.rated = true;
+        } else {
+        }
         for (const auto& [name, n] : cfg.depth) {
             if (name == d.disk) {
                 base = n;
@@ -323,9 +330,17 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
         }
         d.engram = d.disk == engram_disk;
         d.depth = !d.engram ? base : cfg.engram_drive_depth > 0 ? cfg.engram_drive_depth : std::max(1, base - 1);
-        m.drive_info.push_back({.rate_bps = 0, .depth = static_cast<std::uint16_t>(d.depth), .card_links = 0});
+        if (entry == nullptr) {
+            uncalibrated += (uncalibrated.empty() ? "" : ", ") + d.disk + " (depth " + std::to_string(d.depth) + ")";
+        }
+        m.drive_info.push_back({.rate_bps = d.rate, .depth = static_cast<std::uint16_t>(d.depth), .card_links = 0});
     }
     m.rate_buf.assign(m.drives.size(), 0.0);
+    if (!uncalibrated.empty() && cfg.warn) {
+        cfg.warn(
+            "reader_uncalibrated",
+            "no calibration for " + uncalibrated + "; run ttiom --calibrate-reader (docs/engine.md)");
+    }
 
     cpu_set_t set;
     CPU_ZERO(&set);
@@ -489,6 +504,10 @@ int Reader::lanes(Pack p) const {
         n += d.packs[static_cast<std::size_t>(p)] ? d.depth : 0;
     }
     return n;
+}
+
+double Reader::record_latency_ms(int drive, std::uint64_t bytes) const {
+    return calibration::interpolate(impl_->drives.at(static_cast<std::size_t>(drive)).latency, bytes);
 }
 
 const std::string& Reader::disk(int drive) const { return impl_->drives.at(static_cast<std::size_t>(drive)).disk; }

@@ -305,7 +305,8 @@ bool wait_cache_loaded(Subprocess& p) {
 
 void check_only_lock_warning(const EngineRun& r) {
     for (const auto& w : r.of("warning")) {
-        CHECK_MESSAGE(w.value("code", "") == "memory_lock_failed", w.dump());
+        const std::string code = w.value("code", "");
+        CHECK_MESSAGE((code == "memory_lock_failed" || code == "reader_uncalibrated"), w.dump());
     }
 }
 

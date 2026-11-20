@@ -53,7 +53,8 @@ struct ReaderConfig {                                 // the reader.* keys (§ 1
     std::vector<std::filesystem::path> replica_dirs;  // reader.replica_dirs (REPLICAS)
     bool round_robin = false;                         // reader.replica_choice (REPLICAS)
     int demand_split = 1;                             // reader.demand_split (REPLICAS)
-    std::function<void(std::string_view code, std::string_view message)> warn{};  // reader_cpus_ignored
+    // reader_cpus_ignored, reader_uncalibrated (a drive without a calibration entry): at most one each per Reader.
+    std::function<void(std::string_view code, std::string_view message)> warn{};
 };
 
 // "auto" -> {}; "<disk>=<n>,…" with n >= 1. Throws std::invalid_argument naming what is malformed.
@@ -90,8 +91,9 @@ class Reader {
 public:
     // Resolves the files (coded copy [0], host-pack.gguf beside it if the manifest lists it, engram.gguf).
     Reader(const ModelDir&, const ReaderConfig&);
-    // Opens every copy, groups the files in one pool per whole disk and starts the pools. Throws std::runtime_error
-    // (a reader.depth disk that matches no drive) or LoadError.
+    // Opens every copy, groups the files in one pool per whole disk, reads the calibration file beside each copy
+    // (docs/engine.md § Reader calibration) and starts the pools. Throws std::runtime_error (a reader.depth disk that
+    // matches no drive, a malformed calibration file, naming it) or LoadError.
     Reader(const ReaderFiles&, const ReaderConfig&);
     ~Reader();  // cancels the unstarted parts and returns after every done ran
     Reader(const Reader&) = delete;
@@ -109,6 +111,9 @@ public:
     const std::string& disk(int drive) const;  // the whole-disk name
     bool holds(int drive, Pack) const;
     int engram_drive() const;  // -1: none
+    // The calibrated queue-depth-1 p50 latency of one read of `bytes`: linear between the two nearest calibrated sizes,
+    // extrapolated past the ends; 0 for an uncalibrated drive.
+    double record_latency_ms(int drive, std::uint64_t bytes) const;
     ReaderStats stats() const;
 
 private:

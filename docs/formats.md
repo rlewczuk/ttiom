@@ -106,7 +106,7 @@ One flat directory per model, default `/v/data1/models/ds-41-flash-1017-pack2/` 
 | `usage-profile.shipped` | the shipped Usage Profile | CONVERT (copy of PROFILE's committed file) | yes; whole file |
 | `usage-profile.learned` | the engine's learned counts (`plan.md` decision 6) | the engine (POLICY) | no |
 | `usage-profile.learned.tmp` | the temporary of an atomic save | the engine (POLICY) | no |
-| `.ttiom-*` | tool state, e.g. `.ttiom-convert.journal`, `.ttiom-host-pack.journal`; `.ttiom-reader-calibration.json`, the reader's calibration (`docs/architecture.md` § 10.4) | tools; the calibration: `ttiom --calibrate-reader` | no |
+| `.ttiom-*` | tool state, e.g. `.ttiom-convert.journal`, `.ttiom-host-pack.journal`; `.ttiom-reader-calibration.json`, the reader's calibration (schema and matching: `docs/engine.md` § Reader calibration) | tools; the calibration: `ttiom --calibrate-reader` | no |
 
 - The names are fixed; readers open files by these names.
 - The ISTA shards keep their original names and bytes.

@@ -161,7 +161,7 @@ add_executable(ttiom
         app/main.cpp
 )
 
-# src/ for the internal engine/build_info.hpp and dense/cpu_mask.hpp.
+# src/ for the internal engine/build_info.hpp, dense/cpu_mask.hpp and reader/calibration.hpp.
 target_include_directories(ttiom
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src

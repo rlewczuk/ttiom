@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "reader/calibration.hpp"
 #include "reader/disks.hpp"
 #include "reader_test.hpp"
 #include "ttiom/loader/io.hpp"
@@ -35,6 +36,9 @@ namespace fs = std::filesystem;
 using namespace ttiom::reader;
 using ttiom::FileRange;
 using ttiom::io::AlignedBuffer;
+using ttiom::test::reader::dev_of;
+using ttiom::test::reader::map_dev;
+using ttiom::test::reader::set_identity;
 using ttiom::test::reader::TempDir;
 using Status = ReadResult::Status;
 
@@ -514,25 +518,27 @@ struct FakeClock {
     }
 };
 
-// <sysfs>/dev/block/<dev> -> a fake disk directory (a partition of <disk> when partition is set).
-void map_dev(const fs::path& sysfs, dev_t dev, const std::string& disk, bool partition) {
-    fs::path dir = sysfs / "devices/virtual" / disk;
-    if (partition) {
-        dir /= disk + "p1";
-        fs::create_directories(dir);
-        std::ofstream(dir / "partition") << "1\n";
-    } else {
-        fs::create_directories(dir);
-    }
-    fs::create_directories(sysfs / "dev/block");
-    fs::create_symlink(dir, sysfs / "dev/block" / (std::to_string(major(dev)) + ":" + std::to_string(minor(dev))));
+ttiom::reader::calibration::Entry calibrated(const std::string& serial, int depth, double rate) {
+    return {
+        .model = "FAKE SSD",
+        .serial = serial,
+        .disk = "nvme7n1",  // informative only: matching is by model and serial
+        .depth = depth,
+        .rate_bps = rate,
+        .latency = {{9'125'888, 8}, {11'337'728, 9}, {18'800'640, 14}},
+        .points = {},
+        .seconds = 5,
+        .time = "2026-11-20T12:00:00Z",
+        .ttiom = "ttiom test"};
 }
 
-dev_t dev_of(const fs::path& p) {
-    struct stat st{};
-    REQUIRE(::stat(p.c_str(), &st) == 0);
-    return st.st_dev;
-}
+// Collects the warn calls' codes and messages.
+struct Warnings {
+    std::vector<std::pair<std::string, std::string>> got;
+    std::function<void(std::string_view, std::string_view)> fn() {
+        return [this](std::string_view code, std::string_view message) { got.emplace_back(code, message); };
+    }
+};
 
 }  // namespace
 
@@ -797,7 +803,11 @@ TEST_SUITE("reader") {
         ReaderConfig c;
         c.cpus = {cpu};
         c.depth = {{disk_of(f.coded[0]), 3}};
-        c.warn = [&](std::string_view code, std::string_view) { warnings.emplace_back(code); };
+        c.warn = [&](std::string_view code, std::string_view) {
+            if (code != "reader_uncalibrated") {  // TMPDIR's drive has no calibration file here
+                warnings.emplace_back(code);
+            }
+        };
         {
             Reader r(f, c);
             Results results;
@@ -829,5 +839,113 @@ TEST_SUITE("reader") {
             const Reader r(f, c);
         }
         CHECK(warnings == std::vector<std::string>{"reader_cpus_ignored"});
+    }
+}
+
+TEST_SUITE("reader") {
+    TEST_CASE("reader: a matching calibration entry gives the depth, the rate, the latencies; reader.depth wins") {
+        namespace cal = ttiom::reader::calibration;
+        TempDir tmp;
+        const fs::path sysfs = tmp.path / "sys";
+        ReaderFiles f;
+        f.coded = {sparse_file(tmp.path, "coded.bin", 1 * MiB)};
+        f.engram = sparse_file(tmp.path, "engram.bin", 1 * MiB);
+        f.sysfs = sysfs;
+        map_dev(sysfs, dev_of(f.coded[0]), "nvme9n1", true);
+        set_identity(sysfs, "nvme9n1", "FAKE SSD", "S1");
+        cal::write_entry(tmp.path, calibrated("S0", 8, 9e9));  // another drive's entry first
+        cal::write_entry(tmp.path, calibrated("S1", 4, 1.5e9));
+        Warnings w;
+        ReaderConfig c;
+        c.warn = w.fn();
+        {
+            const Reader r(f, c);
+            REQUIRE(r.drives().size() == 1);
+            CHECK(r.drives()[0].depth == 3);  // the Engram drive: 4 - 1
+            CHECK(r.drives()[0].rate_bps == 1.5e9);
+            CHECK(r.snapshot().drive_rate_bps[0] == 1.5e9);  // seeded, before any read
+            CHECK(r.record_latency_ms(0, 18'800'640) == 14);
+            CHECK(r.record_latency_ms(0, 15'069'184) == doctest::Approx(11.5).epsilon(1e-9));
+        }
+        f.engram.clear();
+        CHECK(Reader(f, c).drives()[0].depth == 4);
+        c.depth = {{"nvme9n1", 6}};
+        CHECK(Reader(f, c).drives()[0].depth == 6);
+        CHECK(w.got.empty());
+
+        cal::write_entry(tmp.path, calibrated("S1", 1, 1.5e9));  // depth 1 on the Engram drive: still 1
+        f.engram = tmp.path / "engram.bin";
+        CHECK(Reader(f, {}).drives()[0].depth == 1);
+    }
+
+    TEST_CASE(
+        "reader: an uncalibrated drive gets depth 2, rate 0 and one reader_uncalibrated naming it and its depth") {
+        namespace cal = ttiom::reader::calibration;
+        TempDir tmp;
+        const fs::path sysfs = tmp.path / "sys";
+        ReaderFiles f;
+        f.coded = {sparse_file(tmp.path, "coded.bin", 1 * MiB)};
+        f.sysfs = sysfs;
+        map_dev(sysfs, dev_of(f.coded[0]), "nvme9n1", true);
+        set_identity(sysfs, "nvme9n1", "FAKE SSD", "S1");
+        cal::write_entry(tmp.path, calibrated("OTHER", 4, 1.5e9));
+        Warnings w;
+        ReaderConfig c;
+        c.warn = w.fn();
+        {
+            const Reader r(f, c);
+            CHECK(r.drives()[0].depth == 2);
+            CHECK(r.drives()[0].rate_bps == 0);
+            CHECK(r.snapshot().drive_rate_bps[0] == 0);
+            CHECK(r.record_latency_ms(0, 18'800'640) == 0);
+        }
+        REQUIRE(w.got.size() == 1);
+        CHECK(w.got[0].first == "reader_uncalibrated");
+        CHECK_MESSAGE(w.got[0].second.find("nvme9n1 (depth 2)") != std::string::npos, w.got[0].second);
+
+        // The message names the depth the drive runs at: the Engram drive's is one less.
+        f.engram = f.coded[0];
+        w.got.clear();
+        {
+            const Reader r(f, c);
+            CHECK(r.drives()[0].depth == 1);
+        }
+        REQUIRE(w.got.size() == 1);
+        CHECK_MESSAGE(w.got[0].second.find("nvme9n1 (depth 1)") != std::string::npos, w.got[0].second);
+        f.engram.clear();
+
+        const fs::path elsewhere_file = fs::canonical("/proc/self/exe");
+        if (dev_of(elsewhere_file) == dev_of(f.coded[0])) {
+            MESSAGE("TMPDIR and the test binary share a device: the two-drive warning case is skipped");
+            return;
+        }
+        map_dev(sysfs, dev_of(elsewhere_file), "nvme8n1", false);
+        f.host = {elsewhere_file};
+        w.got.clear();
+        {
+            const Reader r(f, c);
+            REQUIRE(r.drives().size() == 2);
+        }
+        REQUIRE(w.got.size() == 1);
+        CHECK(w.got[0].first == "reader_uncalibrated");
+        CHECK(w.got[0].second.find("nvme9n1") != std::string::npos);
+        CHECK(w.got[0].second.find("nvme8n1") != std::string::npos);
+    }
+
+    TEST_CASE("reader: a malformed calibration file or another version throws naming the file") {
+        TempDir tmp;
+        ReaderFiles f;
+        f.coded = {sparse_file(tmp.path, "coded.bin", 1 * MiB)};
+        const fs::path file = tmp.path / ttiom::reader::calibration::kFileName;
+        for (const char* text : {"{oops", R"({"version": 2, "drives": []})"}) {
+            CAPTURE(text);
+            std::ofstream(file, std::ios::trunc) << text;
+            try {
+                const Reader r(f, {});
+                FAIL("no throw");
+            } catch (const std::runtime_error& e) {
+                CHECK_MESSAGE(std::string(e.what()).find(file.string()) != std::string::npos, e.what());
+            }
+        }
     }
 }

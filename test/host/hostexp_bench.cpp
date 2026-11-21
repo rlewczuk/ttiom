@@ -39,6 +39,7 @@
 #include <cstring>
 #include <fstream>
 #include <map>
+#include <exception>
 #include <stdexcept>
 #include <sched.h>
 #include <string>
@@ -326,6 +327,7 @@ public:
         const auto t0 = std::chrono::steady_clock::now();
         std::atomic<std::size_t> next{0};
         std::vector<std::thread> threads;
+        threads.reserve(8);
         for (int t = 0; t < 8; ++t) {
             threads.emplace_back([&] {
                 for (std::size_t i; (i = next++) < list.size();) {
@@ -548,15 +550,16 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
         }
         const Records rec(dir.coded_pack().reader(0), *form, cases, 12'000'000'000ULL);
         if (!rec.loaded()) {
-            std::printf("records: %.2f GB over the budget of 12 GB, not read\n", rec.bytes() / 1e9);
+            std::printf(
+                "records: %.2f GB over the budget of 12 GB, not read\n", static_cast<double>(rec.bytes()) / 1e9);
             return 2;
         }
         std::printf(
             "\nrecords: %zu, %.2f GB read by O_DIRECT from coded-pack.gguf in %.1f s (%.2f GB/s), %s\n\n",
             rec.count(),
-            rec.bytes() / 1e9,
+            static_cast<double>(rec.bytes()) / 1e9,
             rec.load_s(),
-            rec.bytes() / 1e9 / rec.load_s(),
+            static_cast<double>(rec.bytes()) / 1e9 / rec.load_s(),
             rec.locked() ? "mlocked" : "not mlocked");
         for (const Pool& p : pools) {
             ThreadPool pool(p.options);
@@ -622,9 +625,7 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
     std::printf("end: %s\n", machine_load().c_str());
     return 0;
 }
-}  // namespace
-
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     std::vector<std::pair<bool, std::string>> pool_args;  // (unpinned, LIST or N) in command-line order
     double seconds = 2.0;
     std::string kernels = "both";
@@ -776,7 +777,11 @@ int main(int argc, char** argv) {
     }
     std::printf("\n");
     const Records rec(dir.host_pack().reader(0), *iq2, cases, 16'000'000'000ULL);
-    std::printf("records: %zu, %.2f GB (budget %.0f GB)", rec.count(), rec.bytes() / 1e9, rec.max_bytes() / 1e9);
+    std::printf(
+        "records: %zu, %.2f GB (budget %.0f GB)",
+        rec.count(),
+        static_cast<double>(rec.bytes()) / 1e9,
+        static_cast<double>(rec.max_bytes()) / 1e9);
     if (!rec.loaded()) {
         std::printf(": over the budget, not read\n");
         return 2;
@@ -784,7 +789,7 @@ int main(int argc, char** argv) {
     std::printf(
         ", read by O_DIRECT from host-pack.gguf in %.1f s (%.2f GB/s), %s\n\n",
         rec.load_s(),
-        rec.bytes() / 1e9 / rec.load_s(),
+        static_cast<double>(rec.bytes()) / 1e9 / rec.load_s(),
         rec.locked() ? "mlocked" : "not mlocked");
     if (idle_us > 0) {
         return wake_mode(*iq2, rec, pools, idle_us, spin_us, seconds, x, y);
@@ -857,4 +862,15 @@ int main(int argc, char** argv) {
     }
     std::printf("end: %s\n", machine_load().c_str());
     return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        return run(argc, argv);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "hostexp_bench: %s\n", e.what());
+        return 1;
+    }
 }

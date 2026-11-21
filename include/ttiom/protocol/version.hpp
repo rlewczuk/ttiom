@@ -22,8 +22,8 @@ struct Limits {
 
 // Each enum has name(E) and parse_<e>(), which gives `unknown` for any other string. The enumerators run from 0 to
 // `unknown` without gaps.
-enum class FinishReason { stop, length, done, cancel, error, unknown };
-enum class ErrorCode {
+enum class FinishReason : std::uint8_t { stop, length, done, cancel, error, unknown };
+enum class ErrorCode : std::uint8_t {
     bad_json,
     bad_request,
     line_too_long,
@@ -34,7 +34,7 @@ enum class ErrorCode {
     step_timeout,
     unknown
 };
-enum class WarningCode {
+enum class WarningCode : std::uint8_t {
     promotion_failed,
     host_load_failed,
     reader_cpus_ignored,
@@ -47,7 +47,7 @@ enum class WarningCode {
     unknown
 };
 // Never a string on the wire: fatal_code() is its conversion, and name() gives "ok" or the fatal code's name.
-enum class ExitCode : int { ok = 0, bad_config = 2, startup_failed = 3, backend_error = 4, step_timeout = 5 };
+enum class ExitCode : std::uint8_t { ok = 0, bad_config = 2, startup_failed = 3, backend_error = 4, step_timeout = 5 };
 
 std::string_view name(FinishReason);
 std::string_view name(ErrorCode);

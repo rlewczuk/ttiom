@@ -175,7 +175,7 @@ protected:
 private:
     void check_locked() const {
         for (; stream_ && checked_ < lines_.size(); ++checked_) {
-            check_strict(lines_[checked_], *stream_);
+            check_strict(lines_[checked_], stream_);
         }
     }
 

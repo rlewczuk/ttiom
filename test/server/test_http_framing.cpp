@@ -141,7 +141,7 @@ TEST_SUITE("http") {
         Fixture f;
         {
             TestClient c(f.port());
-            REQUIRE(c.send("GET /echo HTTP/1.1\r\nX-Big: " + std::string(65 * 1024, 'a') + "\r\n\r\n"));
+            REQUIRE(c.send("GET /echo HTTP/1.1\r\nX-Big: " + std::string(std::size_t{65} * 1024, 'a') + "\r\n\r\n"));
             const auto r = c.read_response();
             CHECK(r.status == 431);
             CHECK(error_code(r) == "headers_too_large");

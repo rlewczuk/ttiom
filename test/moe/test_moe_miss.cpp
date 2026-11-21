@@ -67,13 +67,14 @@ TEST_CASE("MOE: DemandReads records demand-class results by destination before t
     inner.complete(ta, ReadResult::Status::done, 4000, 0.75, 2.25);
     CHECK(a_done);
     CHECK(a_got.bytes == 4000);
-    const std::optional<ReadResult> r = reads.take(a.data());
-    REQUIRE(r.has_value());
-    CHECK(r->ticket == ta);
-    CHECK(r->status == ReadResult::Status::done);
-    CHECK(r->bytes == 4000);
-    CHECK(r->queue_ms == 0.75);
-    CHECK(r->read_ms == 2.25);
+    const std::optional<ReadResult> r_opt = reads.take(a.data());
+    REQUIRE(r_opt.has_value());
+    const auto& r = *r_opt;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+    CHECK(r.ticket == ta);
+    CHECK(r.status == ReadResult::Status::done);
+    CHECK(r.bytes == 4000);
+    CHECK(r.queue_ms == 0.75);
+    CHECK(r.read_ms == 2.25);
     CHECK_FALSE(reads.take(a.data()).has_value());  // taken once
 
     inner.complete(tb);
@@ -91,7 +92,7 @@ TEST_CASE("MOE: DemandReads records demand-class results by destination before t
     const auto t = reads.submit(std::move(q));
     inner.complete(t, ReadResult::Status::failed);
     REQUIRE(inside.has_value());
-    CHECK(inside->status == ReadResult::Status::failed);
+    CHECK(inside->status == ReadResult::Status::failed);  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
 }
 
 namespace {
@@ -134,7 +135,7 @@ const ObservedStep& observed(const HostRig& rig, int step, int layer) {
 }
 
 // Picks of layers 0 and 39 from `mixed`; every other layer picks expert 10 six times (device).
-Picks edge_layers(std::vector<int> mixed) {
+Picks edge_layers(const std::vector<int>& mixed) {
     return [mixed](int layer, std::int64_t, int j) { return layer == 0 || layer == 39 ? mixed.at(j) : 10; };
 }
 
@@ -159,9 +160,8 @@ TEST_CASE("MOE miss: the rig's fill makes residents; a step over them all reside
     d.run(Mode::Decode, 0, 1);
     for (int l = 0; l < kLayers; ++l) {
         for (int j = 0; j < kK; ++j) {
-            const auto s = rig.cache->find(l, 100 + j);
-            REQUIRE(s.has_value());
-            CHECK(rig.cache->state(*s) == State::resident);
+            const ttiom::HostSlot s = ttiom::test::hostcache::must(rig.cache->find(l, 100 + j));
+            CHECK(rig.cache->state(s) == State::resident);
         }
         CHECK(observed(rig, 0, l).tiers == std::vector<Tier>(kK, Tier::host));
     }
@@ -466,6 +466,7 @@ TEST_CASE("MOE miss: a pick the hook skips gets no Hot entry, Cold pick, lease o
     const ColdRun& run = rig.world.cold_runs.at(3);
     REQUIRE(run.layer == 3);
     std::vector<int> cold;
+    cold.reserve(run.picks.size());
     for (const auto& p : run.picks) {
         cold.push_back(p.expert);
     }
@@ -570,9 +571,8 @@ void check_release(HostRig& rig, Mode mode, std::int64_t pos, int rows) {
     CHECK(rig.world.host_applied.back().admit.empty());
     CHECK(rig.cache->transients().empty());
     for (const auto& r : held) {
-        const auto s = rig.cache->find(r.layer, r.expert);
-        REQUIRE(s.has_value());
-        CHECK(rig.cache->state(*s) == State::free);  // lingering
+        const ttiom::HostSlot s = ttiom::test::hostcache::must(rig.cache->find(r.layer, r.expert));
+        CHECK(rig.cache->state(s) == State::free);  // lingering
     }
 }
 
@@ -621,18 +621,16 @@ TEST_CASE("MOE miss: the next step's leases take the released slots; a lingering
     d.run(Mode::Decode, 0, 1);
     std::vector<ttiom::HostSlot> released;
     for (const int e : {60, 62, 64}) {
-        const auto s = rig.cache->find(39, e);
-        REQUIRE(s.has_value());
-        CHECK(rig.cache->state(*s) == State::free);
-        released.push_back(*s);
+        const ttiom::HostSlot s = ttiom::test::hostcache::must(rig.cache->find(39, e));
+        CHECK(rig.cache->state(s) == State::free);
+        released.push_back(s);
     }
     d.run(Mode::Decode, 1, 1);  // 70, 72, 74: the lingering slots, then the computed transients again
     for (const int e : {70, 72, 74}) {
         const auto s = rig.cache->find(0, e);
         CHECK_FALSE(s.has_value());  // layer 0's slots were reused by later layers
-        const auto t = rig.cache->find(39, e);
-        REQUIRE(t.has_value());
-        CHECK(std::find(released.begin(), released.end(), *t) != released.end());
+        const ttiom::HostSlot t = ttiom::test::hostcache::must(rig.cache->find(39, e));
+        CHECK(std::find(released.begin(), released.end(), t) != released.end());
     }
     for (const int e : {60, 62, 64}) {
         CHECK_FALSE(rig.cache->find(39, e).has_value());  // their slots went to step 2's leases
@@ -665,9 +663,8 @@ TEST_CASE("MOE miss: a chunk step with Offline picks leaves every resident as it
     d.run(Mode::Decode, 0, 1);  // the fill's loads become resident at begin
     std::vector<std::pair<ttiom::HostSlot, State>> before;
     for (const auto& [l, e] : {std::pair{0, 20}, {0, 21}, {5, 22}, {39, 23}}) {
-        const auto s = rig.cache->find(l, e);
-        REQUIRE(s.has_value());
-        before.emplace_back(*s, rig.cache->state(*s));
+        const ttiom::HostSlot s = ttiom::test::hostcache::must(rig.cache->find(l, e));
+        before.emplace_back(s, rig.cache->state(s));
         CHECK(before.back().second == State::resident);
     }
     const std::size_t applied = rig.world.host_applied.size();
@@ -675,10 +672,9 @@ TEST_CASE("MOE miss: a chunk step with Offline picks leaves every resident as it
     d.run(Mode::Prefill, 0, 40);
     std::size_t i = 0;
     for (const auto& [l, e] : {std::pair{0, 20}, {0, 21}, {5, 22}, {39, 23}}) {
-        const auto s = rig.cache->find(l, e);
-        REQUIRE(s.has_value());
-        CHECK(*s == before[i].first);
-        CHECK(rig.cache->state(*s) == State::resident);
+        const ttiom::HostSlot s = ttiom::test::hostcache::must(rig.cache->find(l, e));
+        CHECK(s == before[i].first);
+        CHECK(rig.cache->state(s) == State::resident);
         ++i;
     }
     CHECK(rig.step->counters().offline_picks > 0);

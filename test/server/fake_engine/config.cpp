@@ -2,6 +2,7 @@
 
 #include "config.hpp"
 
+#include <format>
 #include <fstream>
 #include <limits>
 #include <sstream>
@@ -31,7 +32,7 @@ const std::vector<std::pair<std::string, json>>& defaults() {
 // `--config`'s nesting by prefix; fake.script's object is a value, not a prefix.
 void flatten(const json& object, const std::string& prefix, json& out) {
     for (const auto& [key, value] : object.items()) {
-        const std::string name = prefix.empty() ? key : prefix + "." + key;
+        const std::string name = prefix.empty() ? key : std::format("{}.{}", prefix, key);
         if (value.is_object() && name != "fake.script") {
             flatten(value, name, out);
         } else {

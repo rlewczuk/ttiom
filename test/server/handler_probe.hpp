@@ -76,7 +76,7 @@ inline void add_flood_route(ttiom::server::Router& r, Probe& probe) {
     namespace srv = ttiom::server;
     r.add("GET", "/flood", [&probe](const srv::Request&, srv::Response& w) {
         w.start_chunked(200, "application/octet-stream");
-        const std::string piece(64 * 1024, 'f');
+        const std::string piece(std::size_t{64} * 1024, 'f');
         for (int i = 0; i < 1024; ++i) {
             const auto t0 = Clock::now();
             if (!w.write(piece)) {

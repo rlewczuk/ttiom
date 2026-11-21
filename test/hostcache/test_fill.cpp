@@ -148,7 +148,7 @@ TEST_SUITE("host_cache") {
         Decisions d;
         d.prefetch = {{1, 0, 7}};  // takes class 0's slot 0, so slot 1 is a never-used reserve slot
         c.apply(d);
-        REQUIRE(c.find(0, 7)->index == 0);
+        REQUIRE(must(c.find(0, 7)).index == 0);
         const std::vector<Prefetch> loads = {
             {10, 0, 0},
             {11, 1, 0},
@@ -168,11 +168,10 @@ TEST_SUITE("host_cache") {
         for (const auto& [l, e, cls, index] : want) {
             CAPTURE(l);
             CAPTURE(e);
-            const auto s = c.find(l, e);
-            REQUIRE(s);
-            CHECK(s->cls == cls);
-            CHECK(s->index == index);
-            CHECK(c.state(*s) == State::loading);
+            const HostSlot s = must(c.find(l, e));
+            CHECK(s.cls == cls);
+            CHECK(s.index == index);
+            CHECK(c.state(s) == State::loading);
         }
         for (const auto& [l, e] : std::vector<std::pair<int, int>>{{0, 3}, {0, 4}, {1, 2}}) {
             CHECK_FALSE(c.find(l, e));
@@ -193,9 +192,8 @@ TEST_SUITE("host_cache") {
         }
         CHECK_THROWS_AS(c.start_fill({}, {}), std::logic_error);
         // The reserve stays first in reuse order: a lease takes class 0's never-used slot 1.
-        const auto leased = c.lease(0, 5);
-        REQUIRE(leased);
-        CHECK(leased->index == 1);
+        const HostSlot leased = must(c.lease(0, 5));
+        CHECK(leased.index == 1);
 
         f.reads.wait_submitted(7);
         for (const auto& s : f.reads.submitted()) {
@@ -249,12 +247,11 @@ TEST_SUITE("host_cache") {
         for (std::size_t i = 0; i < loads.size(); ++i) {
             CAPTURE(i);
             const int l = loads[i].layer, e = loads[i].expert;
-            const auto s = c.find(l, e);
-            REQUIRE(s);
+            const HostSlot s = must(c.find(l, e));
             const FileRange& rec = f.recs[l * kExperts + e];
-            CHECK(sub[i].range == FileRange{rec.file, rec.offset, f.b.classes[s->cls].slot_bytes});
-            CHECK(sub[i].dst.data() == s->data);
-            CHECK(sub[i].dst.size() == f.b.classes[s->cls].slot_bytes);
+            CHECK(sub[i].range == FileRange{rec.file, rec.offset, f.b.classes[s.cls].slot_bytes});
+            CHECK(sub[i].dst.data() == s.data);
+            CHECK(sub[i].dst.size() == f.b.classes[s.cls].slot_bytes);
             CHECK(sub[i].priority == reader::Priority::prefetch);
             CHECK(sub[i].cls == reader::ByteClass::fill);
         }
@@ -274,6 +271,7 @@ TEST_SUITE("host_cache") {
             HostCache& c = f.c();
             f.reads.set_lanes(lanes);
             std::vector<Prefetch> loads;
+            loads.reserve(24);
             for (std::uint32_t e = 0; e < 24; ++e) {
                 loads.push_back(
                     {e + 1, static_cast<std::uint16_t>(e / kExperts), static_cast<placement::Expert>(e % kExperts)});
@@ -296,7 +294,7 @@ TEST_SUITE("host_cache") {
             const std::vector<Prefetch> loads = {{1, 0, 0}, {2, 0, 1}};
             c.start_fill(loads, log.fn());
             f.reads.wait_submitted(1);  // lanes 1: the fill waits for a lane before it claims (0, 1)
-            const HostSlot b = *c.find(0, 1);
+            const HostSlot b = must(c.find(0, 1));
             c.demand(b);
             const auto mine = into(f.reads, b.data);
             REQUIRE(mine.size() == 1);
@@ -327,7 +325,7 @@ TEST_SUITE("host_cache") {
             const std::vector<Prefetch> loads = {{1, 0, 0}, {2, 0, 1}, {3, 0, 2}};
             c.start_fill(loads, log.fn());
             f.reads.wait_submitted(2);  // (0, 1)'s submit has begun, so (0, 0)'s has returned
-            const HostSlot a = *c.find(0, 0);
+            const HostSlot a = must(c.find(0, 0));
             const Ticket t = into(f.reads, a.data).at(0).ticket;
             c.demand(a);
             c.demand(a);  // a second demand of the same read raises nothing more
@@ -353,7 +351,7 @@ TEST_SUITE("host_cache") {
                 const std::vector<Prefetch> loads = {{1, 0, 0}, {2, 0, 1}};
                 c.start_fill(loads, log.fn());
                 f.reads.wait_submitted(1);
-                const HostSlot b = *c.find(0, 1);
+                const HostSlot b = must(c.find(0, 1));
                 f.reads.hold(b.data);
                 f.reads.complete(f.reads.last());  // a lane frees: the fill submits (0, 1) and blocks inside
                 f.reads.wait_held();
@@ -396,7 +394,7 @@ TEST_SUITE("host_cache") {
         const std::vector<Prefetch> loads = {{1, 0, 0}, {2, 0, 1}};
         c.start_fill(loads, log.fn());
         f.reads.wait_submitted(1);
-        const HostSlot b = *c.find(0, 1);
+        const HostSlot b = must(c.find(0, 1));
         f.reads.hold(b.data);
         f.reads.complete(f.reads.last());  // a lane frees: the fill submits (0, 1) and blocks inside
         f.reads.wait_held();
@@ -422,7 +420,7 @@ TEST_SUITE("host_cache") {
             const std::vector<Prefetch> loads = {{1, 0, 0}, {2, 0, 1}};
             c.start_fill(loads, log.fn());
             f.reads.wait_submitted(1);
-            const HostSlot b = *c.find(0, 1);
+            const HostSlot b = must(c.find(0, 1));
             cancel(c, 2);
             CHECK_FALSE(c.find(0, 1));
             const std::vector<Result> rs = c.commit();
@@ -451,7 +449,7 @@ TEST_SUITE("host_cache") {
             Fixture f({24, 52}, {2, 2}, false, 4, 32);
             HostCache& c = f.c();
             f.reads.set_lanes(1 + run % 4);
-            std::vector<std::uint32_t> experts(4 * 32);
+            std::vector<std::uint32_t> experts(std::size_t{4} * 32);
             for (std::uint32_t e = 0; e < experts.size(); ++e) {
                 experts[e] = e;
             }
@@ -473,7 +471,7 @@ TEST_SUITE("host_cache") {
             c.start_fill(loads, log.fn());
             std::vector<std::byte*> dst(kLoads);
             for (int i = 0; i < kLoads; ++i) {
-                dst[i] = c.find(loads[i].layer, loads[i].expert)->data;
+                dst[i] = must(c.find(loads[i].layer, loads[i].expert)).data;
             }
             std::set<std::uint32_t> cancelled;  // ids
             std::set<std::byte*> demanded;
@@ -543,7 +541,7 @@ TEST_SUITE("host_cache") {
         const std::vector<Prefetch> loads = {{1, 0, 0}, {2, 0, 1}};
         c.start_fill(loads, log.fn());
         f.reads.wait_submitted(2);
-        const HostSlot a = *c.find(0, 0);
+        const HostSlot a = must(c.find(0, 0));
         const auto sub = f.reads.submitted();
         f.reads.complete(sub[0].ticket, Status::failed);
         f.reads.complete(sub[1].ticket);
@@ -592,7 +590,7 @@ TEST_SUITE("host_cache") {
             const std::vector<Prefetch> loads = {{1, 0, 0}, {2, 0, 1}};
             c.start_fill(loads, log.fn());
             f.reads.wait_submitted(1);  // lanes 1: (0, 1) is not claimed yet
-            const HostSlot b = *c.find(0, 1);
+            const HostSlot b = must(c.find(0, 1));
             f.reads.refuse(1);
             c.demand(b);
             const std::vector<Result> rs = c.commit();
@@ -618,7 +616,7 @@ TEST_SUITE("host_cache") {
         const std::vector<Prefetch> loads = {{1, 0, 0}, {2, 1, 0}, {3, 0, 1}};
         c.start_fill(loads, log.fn());
         f.reads.wait_submitted(3);
-        const HostSlot a = *c.find(0, 0), b = *c.find(1, 0), d = *c.find(0, 1);
+        const HostSlot a = must(c.find(0, 0)), b = must(c.find(1, 0)), d = must(c.find(0, 1));
         std::byte* const base = region_base(a, f.b);
         const std::uint64_t bytes = region_bytes(f.b);
         const std::size_t pages = bytes / 4096;
@@ -654,11 +652,12 @@ TEST_SUITE("host_cache") {
         const std::vector<Prefetch> loads = {{1, 0, 0}, {2, 0, 1}, {3, 1, 0}, {4, 1, 1}, {5, 2, 0}};
         c.start_fill(loads, log.fn());
         f.reads.wait_submitted(2);
-        const HostSlot demanded = *c.find(2, 0);
+        const HostSlot demanded = must(c.find(2, 0));
         c.demand(demanded);  // not yet submitted by the fill: submitted here
         std::vector<HostSlot> slots;
+        slots.reserve(loads.size());
         for (const Prefetch& p : loads) {
-            slots.push_back(*c.find(p.layer, p.expert));
+            slots.push_back(must(c.find(p.layer, p.expert)));
         }
         std::uint64_t want = 0;
         std::thread t([&] {

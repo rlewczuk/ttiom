@@ -278,14 +278,15 @@ TEST_CASE("check() gives the rejection of parse(serialize(r)), and nullopt for a
         const Parsed p = parse(line, l);
         const auto* expected = std::get_if<Rejection>(&p);
         REQUIRE_MESSAGE(expected, line);
-        const auto got = check(r, l);
-        REQUIRE_MESSAGE(got, line);
-        CHECK_MESSAGE(got->code == expected->code, line);
-        CHECK_MESSAGE(got->field == expected->field, line);
-        CHECK_MESSAGE(got->id == expected->id, line);
-        CHECK_MESSAGE(got->final == expected->final, line);
-        CHECK_MESSAGE(got->seed == expected->seed, line);
-        CHECK_MESSAGE(got->prompt_tokens == expected->prompt_tokens, line);
+        const auto got_opt = check(r, l);
+        REQUIRE_MESSAGE(got_opt, line);
+        const auto& got = *got_opt;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK_MESSAGE(got.code == expected->code, line);
+        CHECK_MESSAGE(got.field == expected->field, line);
+        CHECK_MESSAGE(got.id == expected->id, line);
+        CHECK_MESSAGE(got.final == expected->final, line);
+        CHECK_MESSAGE(got.seed == expected->seed, line);
+        CHECK_MESSAGE(got.prompt_tokens == expected->prompt_tokens, line);
     }
     const std::vector<Request> fine{
         Cancel{"c"},

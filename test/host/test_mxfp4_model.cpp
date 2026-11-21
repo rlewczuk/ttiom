@@ -68,6 +68,7 @@ TEST_SUITE("mxfp4_model") {
             std::vector<const std::byte*> rec(kExperts);
             std::vector<devexp::Expert> w(kExperts);
             std::vector<std::thread> threads;
+            threads.reserve(static_cast<std::size_t>(kExperts));
             for (int i = 0; i < kExperts; ++i) {
                 threads.emplace_back([&, i] {
                     const ttiom::FileRange r = form->locate(layer, 48 * i);
@@ -110,7 +111,7 @@ TEST_SUITE("mxfp4_model") {
             std::vector<ColdPick> picks;
             std::vector<devexp::Pick> emu;
             for (int i = 1; i < 7; ++i) {
-                const float weight = 0.1F + 0.05F * i;
+                const float weight = 0.1F + 0.05F * static_cast<float>(i);
                 picks.push_back({0, 48 * i, weight, 0, rec[static_cast<std::size_t>(i)], nullptr});
                 emu.push_back({0, 48 * i, weight, &w[static_cast<std::size_t>(i)]});
             }

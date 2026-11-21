@@ -386,7 +386,8 @@ TEST_SUITE("trace") {
         TraceReader r(path);
         auto rec = r.next();
         REQUIRE(rec);
-        const auto* tick = std::get_if<TickRecord>(&rec.value());
+        const auto* tick =
+            std::get_if<TickRecord>(&rec.value());  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
         REQUIRE(tick);
         CHECK(tick->decisions.prefetch == std::vector<Prefetch>{{0, 3, 4}, {0, 39, 383}});
     }

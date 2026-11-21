@@ -21,32 +21,30 @@ TEST_SUITE("host_cache") {
     TEST_CASE("host_cache: demand and join: one submit of the record into the slot, a raise for a loading slot") {
         Fixture f;
         HostCache& c = f.c();
-        const auto s = c.lease(1, 2);  // class 1: 8 KiB slots, 8,096-byte records
-        REQUIRE(s);
+        const HostSlot s = must(c.lease(1, 2));  // class 1: 8 KiB slots, 8,096-byte records
         CHECK(f.reads.submitted().empty());
-        c.demand(*s);
+        c.demand(s);
         const auto sub = f.reads.submitted();
         REQUIRE(sub.size() == 1);
         CHECK(sub[0].range == FileRange{f.recs[10].file, f.recs[10].offset, 8192});
-        CHECK(sub[0].dst.data() == s->data);
+        CHECK(sub[0].dst.data() == s.data);
         CHECK(sub[0].dst.size() == 8192);
         CHECK(sub[0].priority == reader::Priority::demand);
         CHECK(sub[0].cls == reader::ByteClass::demand);
-        CHECK_FALSE(c.landed(*s).load());
+        CHECK_FALSE(c.landed(s).load());
         f.reads.complete(sub[0].ticket);
-        CHECK(c.landed(*s).load());
-        CHECK(s->data[8191] == pattern(f.recs[10].offset));
-        CHECK_FALSE(c.failed(*s));
+        CHECK(c.landed(s).load());
+        CHECK(s.data[8191] == pattern(f.recs[10].offset));
+        CHECK_FALSE(c.failed(s));
 
         Decisions d;
         d.release = {ref(1, 2)};
         d.prefetch = {{4, 1, 4}};
         c.apply(d);
-        const auto p = c.find(1, 4);
-        REQUIRE(p);
-        REQUIRE(c.state(*p) == State::loading);
+        const HostSlot p = must(c.find(1, 4));
+        REQUIRE(c.state(p) == State::loading);
         const auto before = f.reads.submitted().size();
-        c.demand(*p);
+        c.demand(p);
         CHECK(f.reads.submitted().size() == before);
         const auto raised = f.reads.raised();
         REQUIRE(raised.size() == 1);
@@ -81,41 +79,38 @@ TEST_SUITE("host_cache") {
         int e = 0;
         for (Status st : {Status::done, Status::failed, Status::cancelled}) {
             CAPTURE(static_cast<int>(st));
-            const auto s = c.lease(0, e);
-            REQUIRE(s);
-            CHECK_FALSE(c.landed(*s).load());
-            c.demand(*s);
-            CHECK_FALSE(c.landed(*s).load());
+            const HostSlot s = must(c.lease(0, e));
+            CHECK_FALSE(c.landed(s).load());
+            c.demand(s);
+            CHECK_FALSE(c.landed(s).load());
             f.reads.complete(f.reads.last(), st);
-            CHECK(c.landed(*s).load());
-            CHECK(c.failed(*s) == (st != Status::done));
+            CHECK(c.landed(s).load());
+            CHECK(c.failed(s) == (st != Status::done));
             Decisions d;
             d.release = {ref(0, e++)};
             c.apply(d);
             c.commit();  // a failed one is freed here
         }
         // A prefetch clears the mark of the lingering slot it reuses.
-        const auto s = c.lease(0, 3);  // slot 1, freed by the cancelled read
-        REQUIRE(s);
-        c.demand(*s);
+        const HostSlot s = must(c.lease(0, 3));  // slot 1, freed by the cancelled read
+        c.demand(s);
         f.reads.complete(f.reads.last());
         Decisions d;
         d.release = {ref(0, 3)};
         c.apply(d);
-        CHECK(c.landed(*s).load());
+        CHECK(c.landed(s).load());
         d = {};
         d.prefetch = {{1, 0, 4}, {2, 0, 5}};  // lingering slot 0 (e0), then slot 1 (e3, landed)
         c.apply(d);
-        const auto p = c.find(0, 5);
-        REQUIRE(p);
-        CHECK(p->index == s->index);
-        CHECK_FALSE(c.landed(*p).load());
+        const HostSlot p = must(c.find(0, 5));
+        CHECK(p.index == s.index);
+        CHECK_FALSE(c.landed(p).load());
         // Set with release order: another thread completes, this one reads the bytes after the acquire.
         std::thread t([&f] { f.reads.complete(f.reads.last()); });
-        while (!c.landed(*p).load(std::memory_order_acquire)) {
+        while (!c.landed(p).load(std::memory_order_acquire)) {
             std::this_thread::yield();
         }
-        CHECK(p->data[0] == pattern(f.recs[5].offset));
+        CHECK(p.data[0] == pattern(f.recs[5].offset));
         t.join();
     }
 
@@ -123,7 +118,7 @@ TEST_SUITE("host_cache") {
         Fixture f;
         HostCache& c = f.c();
         for (int e = 0; e < 2; ++e) {
-            c.demand(*c.lease(0, e));
+            c.demand(must(c.lease(0, e)));
         }
         Decisions d;
         d.release = {ref(0, 0), ref(0, 1)};

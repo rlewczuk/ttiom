@@ -181,10 +181,10 @@ TEST_SUITE("host") {
             std::uint64_t part_bytes, want;
         };
         const std::vector<Shape> shapes{
-            {ExpertCacheConfig{}.part_bytes, 4 * 4'177'920},  // the default: 60 units per part
+            {ExpertCacheConfig{}.part_bytes, std::uint64_t{4} * 4'177'920},  // the default: 60 units per part
             {kUnit, 4 * kUnit},
-            {3 * kUnit + 4, 4 * 3 * kUnit},  // floored to units
-            {kUnit - 1, 4 * kUnit},          // at least one unit
+            {3 * kUnit + 4, 4 * (3 * kUnit)},  // floored to units
+            {kUnit - 1, 4 * kUnit},            // at least one unit
         };
         for (const Shape& shape : shapes) {
             CAPTURE(shape.part_bytes);

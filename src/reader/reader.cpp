@@ -5,6 +5,7 @@
 
 #include "ttiom/reader/reader.hpp"
 
+#include <format>
 #include <pthread.h>
 #include <sched.h>
 #include <sys/stat.h>
@@ -304,7 +305,7 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
             for (const auto& d : m.drives) {
                 list += (list.empty() ? "" : ", ") + d.disk;
             }
-            throw std::runtime_error("reader.depth: no drive '" + name + "'; drives: " + list);
+            throw std::runtime_error(std::format("reader.depth: no drive '{}'; drives: {}", name, list));
         }
     }
     std::string engram_disk;

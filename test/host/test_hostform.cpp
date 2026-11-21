@@ -96,6 +96,7 @@ th::Slots slots_of(int layer) {
 
 std::vector<int> experts_of(const th::Batch& b) {
     std::vector<int> e;
+    e.reserve(b.picks.size());
     for (const auto& p : b.picks) {
         e.push_back(p.expert);
     }
@@ -209,7 +210,7 @@ TEST_SUITE("hostform") {
         // one expert, two rows: records or marks that differ
         th::Batch two = th::one_expert_batch(706, x_scale, 2, 3);
         const auto two_good = th::with_records(two.picks, 0);
-        std::vector<float> y2(2 * th::hidden, 7.0F);
+        std::vector<float> y2(std::size_t{2} * th::hidden, 7.0F);
         auto other_record = two_good;
         other_record[1].record = th::RecordModel::get().record(0, 4);
         CHECK_THROWS_AS(k->start(0, two.x, 2, other_record, y2, -1, {}), std::invalid_argument);
@@ -387,7 +388,7 @@ TEST_SUITE("hostform") {
             }
         }
         std::vector<float> y(static_cast<std::size_t>(b.n_rows) * th::hidden, 7.0F);
-        const auto refuses = [&](std::vector<WaveRead> reads, std::vector<ColdPick> ps) {
+        const auto refuses = [&](const std::vector<WaveRead>& reads, const std::vector<ColdPick>& ps) {
             CHECK_THROWS_AS(k->start(layer, b.x, b.n_rows, ps, y, -1, reader.hook(reads)), std::invalid_argument);
             CHECK(std::all_of(y.begin(), y.end(), [](float v) { return v == 7.0F; }));
         };

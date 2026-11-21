@@ -16,7 +16,7 @@ namespace ttiom::server {
 // The HTTP layer's settings: limits.*, the API keys, log.access, log.traffic. Plain fields; tests set them.
 struct HttpSettings {
     std::int64_t connections = 128;
-    std::int64_t body_bytes = 32 * 1024 * 1024;
+    std::int64_t body_bytes = std::int64_t{32} * 1024 * 1024;
     std::chrono::duration<double> header_timeout{10}, idle_timeout{30}, send_timeout{30};
     std::vector<std::string> keys;  // empty: auth off
     bool access = true;

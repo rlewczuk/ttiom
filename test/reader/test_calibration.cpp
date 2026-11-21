@@ -38,6 +38,7 @@ constexpr double kSweepSeconds = TTIOM_TEST_TIMEOUT_FACTOR == 1 ? 0.05 : 0.1 * T
 // One 18,800,640 B row of ssd-throughput.md § Results: GB/s at depths 1, 2, 4, 8, 16.
 std::vector<Point> row(const std::vector<double>& gbps) {
     std::vector<Point> out;
+    out.reserve(gbps.size());
     for (std::size_t i = 0; i < gbps.size(); ++i) {
         out.push_back(
             {.bytes = kChoiceBytes, .depth = kDepths[i], .rate_bps = gbps[i] * 1e9, .p50_ms = 1, .p99_ms = 2});
@@ -199,19 +200,21 @@ TEST_SUITE("reader") {
     TEST_CASE("calibration: the drive key is sysfs's model and serial, trimmed; neither gives none") {
         TempDir tmp;
         fake_disk(tmp.path / "a", "INTEL SSDPEKNW020T8", "PHNH1234");
-        const auto a = drive_key(tmp.path / "a");
-        REQUIRE(a);
-        CHECK(a->model == "INTEL SSDPEKNW020T8");
-        CHECK(a->serial == "PHNH1234");
+        const auto a_opt = drive_key(tmp.path / "a");
+        REQUIRE(a_opt);
+        const auto& a = *a_opt;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(a.model == "INTEL SSDPEKNW020T8");
+        CHECK(a.serial == "PHNH1234");
         fake_disk(tmp.path / "b", "", "S1");
-        REQUIRE(drive_key(tmp.path / "b"));
-        CHECK(drive_key(tmp.path / "b")->model.empty());
+        const auto b = drive_key(tmp.path / "b");
+        REQUIRE(b);
+        CHECK(b->model.empty());  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
         fake_disk(tmp.path / "c", "", "");
         CHECK_FALSE(drive_key(tmp.path / "c"));
         CHECK_FALSE(drive_key({}));
         const std::vector<Entry> es = {entry("X", 1), entry("PHNH1234", 4)};
-        REQUIRE(find(es, *a) != nullptr);
-        CHECK(find(es, *a)->depth == 4);
+        REQUIRE(find(es, a) != nullptr);
+        CHECK(find(es, a)->depth == 4);
         CHECK(find(es, {"other model", "PHNH1234"}) == nullptr);
     }
 
@@ -325,11 +328,12 @@ TEST_SUITE("reader") {
         const DriveRun& keyed = runs[0];
         CHECK(keyed.disk == "nvme9n1");
         REQUIRE(keyed.entry);
-        CHECK(keyed.entry->model == "FAKE SSD");
-        CHECK(keyed.entry->serial == "S1");
-        CHECK(keyed.entry->ttiom == "ttiom test");
-        CHECK(keyed.entry->points.size() == kSizes.size() * kDepths.size());  // the largest copy's sweep
-        CHECK(keyed.entry->latency.size() == kSizes.size());
+        const Entry& keyed_entry = *keyed.entry;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(keyed_entry.model == "FAKE SSD");
+        CHECK(keyed_entry.serial == "S1");
+        CHECK(keyed_entry.ttiom == "ttiom test");
+        CHECK(keyed_entry.points.size() == kSizes.size() * kDepths.size());  // the largest copy's sweep
+        CHECK(keyed_entry.latency.size() == kSizes.size());
         CHECK(disks_seen == std::vector<std::string>(kSizes.size() * kDepths.size(), "nvme9n1"));
         CHECK(keyed.files == std::vector<fs::path>{tmp.path / "a" / kFileName, tmp.path / "b" / kFileName});
         for (const char* sub : {"a", "b"}) {
@@ -337,8 +341,8 @@ TEST_SUITE("reader") {
             const std::vector<Entry> es = read_file(tmp.path / sub);
             REQUIRE(es.size() == 1);
             CHECK(es[0].serial == "S1");
-            CHECK(es[0].depth == keyed.entry->depth);
-            CHECK(es[0].points.size() == keyed.entry->points.size());
+            CHECK(es[0].depth == keyed_entry.depth);
+            CHECK(es[0].points.size() == keyed_entry.points.size());
         }
         if (two_disks) {
             CHECK(runs[1].disk == "nvme8n1");

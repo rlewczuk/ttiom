@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <map>
+#include <cstdint>
 #include <sstream>
 #include <string>
 #include <variant>
@@ -68,7 +69,7 @@ std::vector<std::string> utf8_chars(const std::string& s) {
     return out;
 }
 
-enum class Fuse {
+enum class Fuse : std::uint8_t {
     none,       // plain runs cut every n characters
     lt,         // and a `<` or `</` fused to the character before it (the `.</` tokens)
     into_flag,  // and also the last unit before a flagged token fused into its text (the engine's held-text release)
@@ -233,8 +234,12 @@ void check_stream(
             const std::string so_far = value.substr(0, len);
             const std::size_t held = so_far.ends_with("</") ? 2 : so_far.ends_with('<') ? 1 : 0;
             const auto sent_up_to = [&](std::size_t n) {
-                const std::string want = escaped(so_far.substr(0, n));
-                return (want.empty() && mine.empty()) || mine == sep + head + want;
+                std::string want = escaped(so_far.substr(0, n));
+                if (want.empty() && mine.empty()) {
+                    return true;
+                }
+                want.insert(0, head).insert(0, sep);
+                return mine == want;
             };
             const bool ok = sent_up_to(len) || (held > 0 && sent_up_to(len - held));
             CHECK_MESSAGE(ok, "sent: " << mine);
@@ -259,6 +264,9 @@ void check_stream(
     CHECK_FALSE(parser.summary().malformed);
 }
 
+}  // namespace
+
+// The suites stand outside the anonymous namespace: cppcheck 2.13 fails to parse a TEST_SUITE inside one.
 TEST_SUITE("parser_oracle") {
     TEST_CASE("encoding.py's parse_message_from_completion_text cases, every cut") {
         std::istringstream in(read_file(TTIOM_SOURCE_DIR "/test/data/chat/parser_cases.jsonl"));
@@ -286,5 +294,3 @@ TEST_SUITE("parser_oracle") {
         CHECK(n >= 15);
     }
 }
-
-}  // namespace

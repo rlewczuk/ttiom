@@ -33,6 +33,7 @@ Subprocess spawn(const std::vector<std::string>& args) {
 
 std::vector<json> lines_of(const Subprocess::Finished& f) {
     std::vector<json> out;
+    out.reserve(f.out.size());
     for (const auto& l : f.out) {
         out.push_back(json::parse(l.text));
     }
@@ -45,12 +46,13 @@ TEST_SUITE("http") {
     TEST_CASE("http: binary: ttiom-server listens, answers GET /x with 404 and exits 0 on SIGTERM") {
         Subprocess p({TTIOM_SERVER_BIN, "--set", "listen.http=127.0.0.1:0"});
         p.close_stdin();
-        const auto line = p.wait_line(
+        const auto line_opt = p.wait_line(
             Subprocess::Stream::out,
             [](const std::string& l) { return l.find("\"listening\"") != std::string::npos; },
             Subprocess::Clock::now() + Subprocess::default_timeout());
-        REQUIRE(line.has_value());
-        const json listening = json::parse(line->text);
+        REQUIRE(line_opt.has_value());
+        const auto& line = *line_opt;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        const json listening = json::parse(line.text);
         CHECK(listening.at("scheme") == "http");
         const std::string address = listening.at("address");
         REQUIRE(address.rfind("127.0.0.1:", 0) == 0);

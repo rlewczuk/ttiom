@@ -15,6 +15,9 @@ namespace {
 
 using namespace ttiom::test::chat;
 
+}  // namespace
+
+// The suites stand outside the anonymous namespace: cppcheck 2.13 fails to parse a TEST_SUITE inside one.
 TEST_SUITE("oracle") {
     TEST_CASE("encoding.py's oracle cases") {
         std::istringstream in(read_file(TTIOM_SOURCE_DIR "/test/data/chat/encoding_cases.jsonl"));
@@ -30,5 +33,3 @@ TEST_SUITE("oracle") {
         CHECK(n >= 20);
     }
 }
-
-}  // namespace

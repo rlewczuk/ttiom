@@ -27,7 +27,7 @@ namespace {
 
 constexpr double body_rate = 16 * 1024;                // bytes/s: the body deadline's rule (uWebSockets)
 constexpr auto close_drain = std::chrono::seconds(1);  // the close procedure's discard of unread input
-constexpr std::size_t read_size = 16 * 1024;
+constexpr std::size_t read_size = std::size_t{16} * 1024;
 
 Clock::duration ticks(std::chrono::duration<double> d) { return std::chrono::duration_cast<Clock::duration>(d); }
 
@@ -631,6 +631,7 @@ void Server::Impl::overloaded(int fd, const Listener& listener, std::uint64_t co
     (void)::send(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
     ::shutdown(fd, SHUT_WR);
     char tmp[4096];
+    // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection): the caller unlocks before the call, and MSG_DONTWAIT
     while (::recv(fd, tmp, sizeof tmp, MSG_DONTWAIT) > 0) {
     }
     const std::string client = peer_address(fd);

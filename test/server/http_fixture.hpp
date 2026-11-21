@@ -52,7 +52,7 @@ inline srv::HttpSettings test_settings() {
     s.idle_timeout = std::chrono::duration<double>(0.2);
     s.send_timeout = std::chrono::duration<double>(0.3);
     s.connections = 16;
-    s.body_bytes = 1024 * 1024;
+    s.body_bytes = std::int64_t{1024} * 1024;
     return s;
 }
 

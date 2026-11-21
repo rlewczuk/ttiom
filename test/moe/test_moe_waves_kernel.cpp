@@ -189,11 +189,14 @@ std::vector<float> step_y(HostRig& rig, const Picks& picks, std::int64_t pos) {
 std::vector<float> resident_y(std::array<int, kK> set, const Picks& picks, std::int64_t pos) {
     KernelRig k(2 + kK, 2, 1);
     std::vector<ttiom::placement::Prefetch> fill;
-    for (const int e : set) {
+    fill.reserve(set.size());
+    // An index loop, not a range-for: on the range-for's (impossible) empty path clang-analyzer reports a leak inside
+    // doctest's CHECK below.
+    for (std::size_t i = 0; i < kK; ++i) {
         fill.push_back(
-            {.id = static_cast<std::uint32_t>(1 + fill.size()),
+            {.id = static_cast<std::uint32_t>(1 + i),
              .layer = 0,
-             .expert = static_cast<ttiom::placement::Expert>(e)});
+             .expert = static_cast<ttiom::placement::Expert>(set[i])});
     }
     k.rig.world.host_fill_loads = fill;
     k.rig.prepare();

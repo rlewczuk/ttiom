@@ -35,8 +35,8 @@ float bf16r(float v) {
 int nibble(const std::byte* mat, int ct, int n, int k) {
     const int tr = n / 32, tc = k / 32, i = n % 32, j = k % 32;
     const int t = tr * ct + tc;
-    const auto* c =
-        reinterpret_cast<const std::uint8_t*>(mat) + static_cast<std::size_t>(t >> 1) * mx::page_bytes + (t & 1) * 576;
+    const auto* c = reinterpret_cast<const std::uint8_t*>(mat) + static_cast<std::size_t>(t >> 1) * mx::page_bytes +
+                    static_cast<std::ptrdiff_t>(t & 1) * 576;
     const int f = 2 * (i / 16) + j / 16, fr = i % 16, b = (j % 16) / 2;
     const int byte = c[128 * f + 8 * fr + b];
     return (j & 1) != 0 ? byte >> 4 : byte & 15;
@@ -44,7 +44,7 @@ int nibble(const std::byte* mat, int ct, int n, int k) {
 int exp_byte(const std::byte* mat, int ct, int n, int k) {
     const int t = (n / 32) * ct + k / 32;
     return reinterpret_cast<const std::uint8_t*>(
-        mat)[static_cast<std::size_t>(t >> 1) * mx::page_bytes + 512 + (t & 1) * 32 + n % 32];
+        mat)[static_cast<std::size_t>(t >> 1) * mx::page_bytes + 512 + static_cast<std::size_t>(t & 1) * 32 + n % 32];
 }
 
 // Row n of the matrix as ggml block_mxfp4s: e = exp byte − 1, qs[j] = element j | element j + 16 << 4, with the
@@ -71,6 +71,7 @@ template <class F>
 void on_threads(int n, F&& f) {
     std::atomic<int> next{0};
     std::vector<std::thread> threads;
+    threads.reserve(16);
     for (int t = 0; t < 16; ++t) {
         threads.emplace_back([&] {
             for (int i; (i = next.fetch_add(1)) < n;) {
@@ -108,7 +109,8 @@ Mxfp4Records::Mxfp4Records() :
                     const std::size_t head = static_cast<std::size_t>(rt - by) * row_bytes;
                     std::memcpy(dst, pages.data() + static_cast<std::size_t>(by) * row_bytes, head);
                     std::memcpy(dst + head, pages.data(), static_cast<std::size_t>(by) * row_bytes);
-                    devexp::Expert& x = experts_[static_cast<std::size_t>(l * mxfp4_experts + e)];
+                    devexp::Expert& x =
+                        experts_[static_cast<std::size_t>(l) * mxfp4_experts + static_cast<std::size_t>(e)];
                     (m == 0 ? x.gate : m == 1 ? x.up : x.down) = w.shifted(32 * by);
                 }
             });
@@ -124,7 +126,7 @@ const std::byte* Mxfp4Records::record(int layer, int expert) const {
 }
 
 const devexp::Expert& Mxfp4Records::expert(int layer, int e) const {
-    return experts_.at(static_cast<std::size_t>(layer * mxfp4_experts + e));
+    return experts_.at(static_cast<std::size_t>(layer) * mxfp4_experts + static_cast<std::size_t>(e));
 }
 
 std::vector<float> mxfp4_rows(int n_rows, int K, double scale, std::uint64_t seed) {
@@ -161,7 +163,7 @@ GgmlCheck ggml_check(
         std::vector<float*> op(static_cast<std::size_t>(n_rows));
         for (const int tr : tile_rows) {
             for (int r = 0; r < n_rows; ++r) {
-                op[r] = yp[r] + 32 * tr;
+                op[r] = yp[r] + std::ptrdiff_t{32} * tr;
             }
             mx::rows_dot(mat, K / 32, tr, n_rows, ap.data(), op.data());
         }
@@ -208,7 +210,7 @@ GgmlCheck ggml_check(
                 amax = std::max(amax, std::fabs(static_cast<double>(xr[32 * b + j])));
             }
             std::uint16_t dh = 0;
-            std::memcpy(&dh, q8.data() + 34 * b, 2);
+            std::memcpy(&dh, q8.data() + std::size_t{34} * b, 2);
             const auto d = static_cast<double>(static_cast<float>(amax) / 127.0F);
             eps[static_cast<std::size_t>(b)] = e + 0.5 * d + std::fabs(d - fp16_value(dh)) * 127;
         }

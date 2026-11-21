@@ -71,7 +71,8 @@ tests() {
 step_static() {
     local log=$1
     configure_build "$top/build" "$log" || return 2
-    cppcheck --project="$top/build/compile_commands.json" --enable=warning,performance,portability \
+    # --inline-suppr honours the `// cppcheck-suppress <id> // <reason>` comments in the code; it turns nothing off.
+    cppcheck --project="$top/build/compile_commands.json" --enable=warning,performance,portability --inline-suppr \
         --suppress=missingIncludeSystem --suppress='*:/usr/*' --error-exitcode=1 --quiet >> "$log" 2>&1
     local rc=$?
     # forward-declaration-namespace: tt-metal's mesh_device.hpp declares tt::tt_metal::ThreadPool, so every file that

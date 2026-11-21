@@ -76,6 +76,7 @@ Base make_coded_base(int matrix) {
 const Base& coded_base(int matrix) {
     static const std::vector<Base> bases = [] {
         std::vector<std::future<Base>> built;
+        built.reserve(3);
         for (int m = 0; m < 3; ++m) {
             built.push_back(std::async(std::launch::async, make_coded_base, m));
         }

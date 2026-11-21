@@ -1469,6 +1469,7 @@ const std::vector<MxWeights>& mx_weights(const MxShape& m) {
     if (it == cache.end()) {
         std::vector<MxWeights> slots(kMxSlots);
         std::vector<std::future<void>> jobs;
+        jobs.reserve(kMxSlots);
         for (std::uint32_t s = 0; s < kMxSlots; ++s) {
             jobs.push_back(std::async(std::launch::async, [&, s] {
                 const std::uint64_t seed = (std::uint64_t{m.n} * 31) + m.k + (std::uint64_t{1000} * s) +
@@ -1519,6 +1520,7 @@ Tensor mx_mask_tensor(ttnn::MeshDevice& dev, const std::vector<std::uint32_t>& a
 // i · 20 / n for i < n: the prototype's active slots and groups' slots.
 std::vector<std::uint32_t> mx_spread(std::uint32_t n) {
     std::vector<std::uint32_t> v;
+    v.reserve(n);
     for (std::uint32_t i = 0; i < n; ++i) {
         v.push_back(i * kMxSlots / n);
     }
@@ -1543,6 +1545,7 @@ std::vector<float> mx_host_mm(std::span<const float> x, std::size_t rows, const 
     std::vector<float> out(rows * n);
     const std::size_t threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 16);
     std::vector<std::future<void>> jobs;
+    jobs.reserve(threads);
     for (std::size_t t = 0; t < threads; ++t) {
         jobs.push_back(std::async(std::launch::async, [&, t] {
             for (std::size_t j = t; j < n; j += threads) {
@@ -1661,7 +1664,7 @@ void add_mxfp4_matmul(Table& t) {
             return v;
         };
         const auto make = [=](ttnn::MeshDevice& d) {
-            const MxShape &g = kMxShapes[0], &u = kMxShapes[1], &dn = kMxShapes[2];
+            const MxShape g = kMxShapes[0], u = kMxShapes[1], dn = kMxShapes[2];
             const Tensor wg = mx_slots(d, g), wu = mx_slots(d, u), wd = mx_slots(d, dn);
             const auto mask = std::make_shared<Tensor>(mx_mask_tensor(d, mx_spread(n)));
             const Tensor x = mx_x(d, mx_fp8_rows(R, g.k, 1, 1.0F), {1, 1, R, g.k});

@@ -61,7 +61,11 @@ std::string_view name(ExitCode e) {
         case ExitCode::bad_config:
         case ExitCode::startup_failed:
         case ExitCode::backend_error:
-        case ExitCode::step_timeout: return name(*fatal_code(static_cast<int>(e)));
+        case ExitCode::step_timeout:
+            if (const auto code = fatal_code(static_cast<int>(e))) {
+                return name(*code);
+            }
+            break;
     }
     return "unknown";
 }

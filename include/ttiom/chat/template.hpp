@@ -3,6 +3,7 @@
 #pragma once
 
 #include <nlohmann/json.hpp>
+#include <cstdint>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -18,10 +19,10 @@ namespace ttiom::chat {
 
 using ordered_json = nlohmann::ordered_json;
 
-enum class Role { system, developer, user, assistant, tool, latest_reminder };
-enum class Task { action, query, authority, domain, title, read_url };  // golden fidelity only
+enum class Role : std::uint8_t { system, developer, user, assistant, tool, latest_reminder };
+enum class Task : std::uint8_t { action, query, authority, domain, title, read_url };  // golden fidelity only
 struct Block {
-    enum class Kind { text, image } kind = Kind::text;  // image: the placeholder only
+    enum class Kind : std::uint8_t { text, image } kind = Kind::text;  // image: the placeholder only
     std::string text;
 };
 struct ToolCall {
@@ -36,13 +37,13 @@ struct Message {
     ordered_json tools, response_format;   // per message, as encoding.py (null: none); the APIs use Chat's
     std::optional<Task> task;
 };
-enum class Mode { chat, thinking };
+enum class Mode : std::uint8_t { chat, thinking };
 struct ToolChoice {
-    enum class Kind { auto_, none, required, named } kind = Kind::auto_;
+    enum class Kind : std::uint8_t { auto_, none, required, named } kind = Kind::auto_;
     std::string name;  // named: the qualified name (ns::name when namespaced)
 };
 struct ResponseFormat {
-    enum class Kind { text, json_object, json_schema } kind = Kind::text;
+    enum class Kind : std::uint8_t { text, json_object, json_schema } kind = Kind::text;
     ordered_json schema;
 };
 struct Chat {

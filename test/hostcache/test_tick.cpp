@@ -86,16 +86,16 @@ TEST_SUITE("host_cache") {
         Decisions d = Contract::valid();
         d.tail_clear = {ref(1, 1)};
         d.host_evict = {ref(1, 1)};
-        const auto pinned = f.c().find(1, 0);
-        f.c().pin(*pinned);
+        const HostSlot pinned = must(f.c().find(1, 0));
+        f.c().pin(pinned);
         d.host_evict.push_back(ref(1, 0));
         d.cancel = {12345};  // not ours: ignored
         CHECK_NOTHROW(f.c().check(d));
         f.c().apply(d);
         CHECK_FALSE(f.c().find(1, 1));
         CHECK_FALSE(f.c().find(1, 0));
-        CHECK(f.c().state(*pinned) == State::free);
-        CHECK(f.c().flags(*pinned) == HostCache::pinned);
+        CHECK(f.c().state(pinned) == State::free);
+        CHECK(f.c().flags(pinned) == HostCache::pinned);
         CHECK(f.reads.cancelled().empty());
     }
 
@@ -111,11 +111,10 @@ TEST_SUITE("host_cache") {
             CHECK(sub[0].priority == reader::Priority::prefetch);
             CHECK(sub[0].cls == reader::ByteClass::prefetch);
             CHECK(sub[0].range == FileRange{f.recs[3].file, f.recs[3].offset, 4096});
-            const auto s = c.find(0, 3);
-            REQUIRE(s);
-            CHECK(sub[0].dst.data() == s->data);
+            const HostSlot s = must(c.find(0, 3));
+            CHECK(sub[0].dst.data() == s.data);
             CHECK(c.commit().empty());
-            CHECK(c.state(*s) == State::loading);
+            CHECK(c.state(s) == State::loading);
             f.reads.complete(sub[0].ticket, Status::done, 1234, 0.25, 2.5);
             const auto rs = c.commit();
             REQUIRE(rs.size() == 1);
@@ -125,7 +124,7 @@ TEST_SUITE("host_cache") {
             CHECK(rs[0].queue_ms == 0.25f);
             CHECK(rs[0].read_ms == 2.5f);
             CHECK(rs[0].upload_ms == 0.0f);
-            CHECK(c.state(*s) == State::resident);
+            CHECK(c.state(s) == State::resident);
             CHECK(c.commit().empty());
         }
         SUBCASE("a prefetch of a lingering expert: no read, resident with 0 bytes") {
@@ -175,15 +174,14 @@ TEST_SUITE("host_cache") {
             Decisions d;
             d.prefetch = {{12, 1, 3}};
             c.apply(d);
-            const auto s = c.find(1, 3);
-            REQUIRE(s);
+            const HostSlot s = must(c.find(1, 3));
             d = {};
             d.cancel = {12};
             c.apply(d);
             CHECK(f.reads.cancelled() == std::vector<Ticket>{f.reads.last()});
             CHECK_FALSE(c.find(1, 3));
             CHECK(c.commit().empty());
-            CHECK(c.state(*s) == State::loading);
+            CHECK(c.state(s) == State::loading);
             c.apply(d);  // a second cancel of the id: nothing
             CHECK(f.reads.cancelled().size() == 1);
             f.reads.complete(f.reads.last(), Status::done);
@@ -191,7 +189,7 @@ TEST_SUITE("host_cache") {
             REQUIRE(rs.size() == 1);
             CHECK(rs[0].id == 12);
             CHECK(rs[0].status == Result::Status::cancelled);
-            CHECK(c.state(*s) == State::free);
+            CHECK(c.state(s) == State::free);
             CHECK_FALSE(c.find(1, 3));
             CHECK(f.warnings.empty());
         }
@@ -204,37 +202,35 @@ TEST_SUITE("host_cache") {
             Decisions d;
             d.prefetch = {{3, 0, 3}};
             c.apply(d);
-            const auto s = c.find(0, 3);
-            REQUIRE(s);
+            const HostSlot s = must(c.find(0, 3));
             f.reads.complete(f.reads.last(), Status::failed);
             const auto rs = c.commit();
             REQUIRE(rs.size() == 1);
             CHECK(rs[0].id == 3);
             CHECK(rs[0].status == Result::Status::failed);
-            CHECK(c.state(*s) == State::free);
+            CHECK(c.state(s) == State::free);
             CHECK_FALSE(c.find(0, 3));
             REQUIRE(f.warnings.size() == 1);
             CHECK(f.warnings[0].code == "host_load_failed");
             CHECK(f.warnings[0].message == "layer 0 expert 3: failed");
         }
         SUBCASE("a failed demand read") {
-            const auto s = c.lease(1, 5);
-            REQUIRE(s);
-            c.demand(*s);
+            const HostSlot s = must(c.lease(1, 5));
+            c.demand(s);
             f.reads.complete(f.reads.last(), Status::failed);
-            CHECK(c.failed(*s));
+            CHECK(c.failed(s));
             Decisions d;
             d.release = {ref(1, 5)};
             c.apply(d);
-            CHECK(c.find(1, 5) == *s);  // lingering until the commit
+            CHECK(c.find(1, 5) == s);  // lingering until the commit
             CHECK(c.commit().empty());
-            CHECK(c.state(*s) == State::free);
+            CHECK(c.state(s) == State::free);
             CHECK_FALSE(c.find(1, 5));
             REQUIRE(f.warnings.size() == 1);
             CHECK(f.warnings[0].code == "host_load_failed");
             CHECK(f.warnings[0].message == "layer 1 expert 5: failed");
             // Freed, not lingering: a touch is refused, and the slot is leased again before the lingering ones.
-            CHECK_THROWS_AS(c.touch(*s), std::logic_error);
+            CHECK_THROWS_AS(c.touch(s), std::logic_error);
         }
     }
 
@@ -269,11 +265,10 @@ TEST_SUITE("host_cache") {
         d = {};
         d.prefetch = {{7, 1, 0}};
         CHECK_NOTHROW(c.check(d));
-        const auto m = c.lease(0, 3);
-        REQUIRE(m);
-        c.demand(*m);
+        const HostSlot m = must(c.lease(0, 3));
+        c.demand(m);
         f.reads.complete(f.reads.last());
-        CHECK(c.landed(*m).load());
+        CHECK(c.landed(m).load());
         f.reads.complete(subs[0].ticket, Status::cancelled);
         const auto rs2 = c.commit();
         REQUIRE(rs2.size() == 1);

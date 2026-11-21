@@ -180,12 +180,17 @@ struct Rig {
         hook.release_all();
         reader.reset();
     }
+    // The reader, until a case resets it. clang-tidy does not model REQUIRE: its NOLINT is here, once.
+    Reader& r() {
+        REQUIRE(reader);
+        return *reader;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+    }
     std::span<std::byte> buffer(std::uint64_t size) {
         buffers.emplace_back(size);
         return buffers.back().span();
     }
     Ticket read(std::uint64_t offset, std::uint64_t size, Priority p, ByteClass c) {
-        return reader->submit(
+        return r().submit(
             {.range = {0, offset, size}, .dst = buffer(size), .priority = p, .cls = c, .done = results.fn()});
     }
 };
@@ -248,14 +253,14 @@ TEST_SUITE("reader") {
         for (const int depth : {1, 3}) {
             CAPTURE(depth);
             Rig rig(64 * MiB, depth);
-            const auto parts = static_cast<std::uint64_t>(depth + 4);
+            const auto parts = static_cast<std::uint64_t>(depth) + 4;
             rig.read(0, parts * 4 * MiB, Priority::prefetch, ByteClass::prefetch);
             rig.hook.wait_started(static_cast<std::size_t>(depth));
             rig.read(32 * MiB, 16 * MiB, Priority::promotion, ByteClass::promotion);  // 4 parts
             const Ticket d = rig.read(48 * MiB, 4 * MiB, Priority::demand, ByteClass::demand);
-            CHECK(rig.reader->snapshot().queued[0] == 4 * MiB);
-            CHECK(rig.reader->snapshot().queued[1] == 16 * MiB);
-            CHECK(rig.reader->snapshot().queued[2] == 4 * 4 * MiB);
+            CHECK(rig.r().snapshot().queued[0] == 4 * MiB);
+            CHECK(rig.r().snapshot().queued[1] == 16 * MiB);
+            CHECK(rig.r().snapshot().queued[2] == 4 * (4 * MiB));
             rig.hook.release(1);
             rig.hook.wait_started(static_cast<std::size_t>(depth) + 1);
             CHECK(rig.hook.starts()[static_cast<std::size_t>(depth)].ticket == d);
@@ -275,6 +280,7 @@ TEST_SUITE("reader") {
             Priority::promotion,
             Priority::demand};
         std::vector<Ticket> t;
+        t.reserve(6);
         for (int i = 0; i < 6; ++i) {
             t.push_back(rig.read(static_cast<std::uint64_t>(i + 1) * 4096, 4096, ps[i], class_of(ps[i])));
         }
@@ -356,7 +362,7 @@ TEST_SUITE("reader") {
         Rig rig(1 * MiB);
         AlignedBuffer buf(2 * MiB);
         const auto submit = [&](FileRange range, std::span<std::byte> dst, Priority p, ByteClass c) {
-            return rig.reader->submit({.range = range, .dst = dst, .priority = p, .cls = c, .done = {}});
+            return rig.r().submit({.range = range, .dst = dst, .priority = p, .cls = c, .done = {}});
         };
         const auto d = buf.span().first(4096);
         CHECK_THROWS_AS(submit({0, 100, 4096}, d, Priority::demand, ByteClass::demand), std::invalid_argument);
@@ -407,8 +413,8 @@ TEST_SUITE("reader") {
         rig.hook.wait_started(1);
         const Ticket t = rig.read(4 * MiB, 8 * MiB, Priority::prefetch, ByteClass::prefetch);
         const Ticket q = rig.read(12 * MiB, 4 * MiB, Priority::promotion, ByteClass::promotion);
-        CHECK_FALSE(rig.reader->cancel(t));  // never started: queued for settling, the lane is still held
-        CHECK(rig.reader->cancel(blocker));  // in flight: its part settles it
+        CHECK_FALSE(rig.r().cancel(t));  // never started: queued for settling, the lane is still held
+        CHECK(rig.r().cancel(blocker));  // in flight: its part settles it
         std::atomic<bool> closing = false;
         std::thread closer([&] {
             closing = true;
@@ -436,11 +442,11 @@ TEST_SUITE("reader") {
         const Ticket j = rig.read(0, 12 * MiB, Priority::prefetch, ByteClass::prefetch);
         rig.hook.wait_started(1);
         const Ticket p = rig.read(12 * MiB, 4 * MiB, Priority::promotion, ByteClass::promotion);
-        rig.reader->raise(j, Priority::demand);
-        rig.reader->raise(j, Priority::prefetch);    // lower: nothing
-        rig.reader->raise(12345, Priority::demand);  // unknown: nothing
-        CHECK(rig.reader->snapshot().queued[0] == 8 * MiB);
-        CHECK(rig.reader->snapshot().queued[2] == 0);
+        rig.r().raise(j, Priority::demand);
+        rig.r().raise(j, Priority::prefetch);    // lower: nothing
+        rig.r().raise(12345, Priority::demand);  // unknown: nothing
+        CHECK(rig.r().snapshot().queued[0] == 8 * MiB);
+        CHECK(rig.r().snapshot().queued[2] == 0);
         rig.hook.release_all();
         rig.results.wait(2);
         const auto s = rig.hook.starts();
@@ -459,7 +465,7 @@ TEST_SUITE("reader") {
         REQUIRE(r.size() == 1);
         CHECK(r[0].status == Status::done);
         CHECK(r[0].bytes == 12 * MiB);
-        rig.reader->raise(j, Priority::demand);  // finished: nothing
+        rig.r().raise(j, Priority::demand);  // finished: nothing
     }
 
     TEST_CASE("reader: cancel drops the unstarted parts; done once with cancelled") {
@@ -467,15 +473,15 @@ TEST_SUITE("reader") {
         rig.hook.after = [](const PartRead& p, std::size_t) { std::fill(p.dst.begin(), p.dst.end(), std::byte{0xAB}); };
         const Ticket t = rig.read(0, 16 * MiB, Priority::prefetch, ByteClass::prefetch);
         rig.hook.wait_started(1);
-        CHECK(rig.reader->cancel(t));
-        CHECK(rig.reader->snapshot().queued[2] == 0);
+        CHECK(rig.r().cancel(t));
+        CHECK(rig.r().snapshot().queued[2] == 0);
         rig.hook.release_all();
         const auto r = rig.results.wait(1);
         CHECK(r[0].status == Status::cancelled);
         CHECK(r[0].bytes == 4 * MiB);
         const auto* first = rig.buffers[0].data();
         CHECK(std::all_of(first, first + 4 * MiB, [](std::byte b) { return b == std::byte{0xAB}; }));
-        CHECK_FALSE(rig.reader->cancel(t));  // finished
+        CHECK_FALSE(rig.r().cancel(t));  // finished
         rig.reader.reset();
         CHECK(rig.hook.starts().size() == 1);
         CHECK(rig.results.of(t).size() == 1);
@@ -486,7 +492,7 @@ TEST_SUITE("reader") {
         const Ticket blocker = rig.read(0, 4096, Priority::demand, ByteClass::demand);
         rig.hook.wait_started(1);
         const Ticket t = rig.read(4 * MiB, 8 * MiB, Priority::prefetch, ByteClass::prefetch);
-        CHECK_FALSE(rig.reader->cancel(t));
+        CHECK_FALSE(rig.r().cancel(t));
         rig.hook.release_all();
         rig.results.wait(2);
         const auto r = rig.results.of(t);
@@ -548,22 +554,22 @@ TEST_SUITE("reader") {
         const Ticket blocker = rig.read(0, 4096, Priority::prefetch, ByteClass::prefetch);
         rig.hook.wait_started(1);
         rig.read(1 * MiB, 8192, Priority::demand, ByteClass::demand);
-        rig.read(2 * MiB, 3 * 4096, Priority::promotion, ByteClass::promotion);
-        const Ticket p = rig.read(3 * MiB, 5 * 4096, Priority::prefetch, ByteClass::prefetch);
-        rig.read(4 * MiB, 7 * 4096, Priority::prefetch, ByteClass::fill);
-        auto q = rig.reader->snapshot().queued;
+        rig.read(2 * MiB, 3 * (4 * KiB), Priority::promotion, ByteClass::promotion);
+        const Ticket p = rig.read(3 * MiB, 5 * (4 * KiB), Priority::prefetch, ByteClass::prefetch);
+        rig.read(4 * MiB, 7 * (4 * KiB), Priority::prefetch, ByteClass::fill);
+        auto q = rig.r().snapshot().queued;
         CHECK(q[0] == 8192);
         CHECK(q[1] == 3 * 4096);
         CHECK(q[2] == 12 * 4096);  // fill under prefetch
-        rig.reader->raise(p, Priority::promotion);
-        q = rig.reader->snapshot().queued;
+        rig.r().raise(p, Priority::promotion);
+        q = rig.r().snapshot().queued;
         CHECK(q[1] == 8 * 4096);
         CHECK(q[2] == 7 * 4096);
         rig.hook.release_all();
         rig.results.wait(5);
-        CHECK(rig.reader->snapshot().queued == std::array<std::uint64_t, 3>{});
-        const ReaderStats s = rig.reader->stats();
-        const std::array<std::uint64_t, 4> want = {8192, 3 * 4096, 6 * 4096, 7 * 4096};
+        CHECK(rig.r().snapshot().queued == std::array<std::uint64_t, 3>{});
+        const ReaderStats s = rig.r().stats();
+        const std::array<std::uint64_t, 4> want = {8192, 3 * (4 * KiB), 6 * (4 * KiB), 7 * (4 * KiB)};
         CHECK(s.bytes == want);
         REQUIRE(s.drive_bytes.size() == 1);
         CHECK(s.drive_bytes[0] == want);
@@ -927,6 +933,7 @@ TEST_SUITE("reader") {
             REQUIRE(r.drives().size() == 2);
         }
         REQUIRE(w.got.size() == 1);
+        // cppcheck-suppress containerOutOfBounds // Reader's constructor refilled w.got (its warning callback)
         CHECK(w.got[0].first == "reader_uncalibrated");
         CHECK(w.got[0].second.find("nvme9n1") != std::string::npos);
         CHECK(w.got[0].second.find("nvme8n1") != std::string::npos);

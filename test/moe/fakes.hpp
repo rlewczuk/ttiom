@@ -149,7 +149,7 @@ std::unique_ptr<ttiom::moe::Backend> make_backend(World&);
 
 // classes[c] = {slots, floor}; record i's class = class_of(i) over 40 × 384 records; class c's slots (c + 1) · 4 KiB.
 placement::HostBudget hand_budget(
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> classes,
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& classes,
     const std::function<std::uint8_t(std::uint32_t)>& class_of);
 
 struct HostRig;

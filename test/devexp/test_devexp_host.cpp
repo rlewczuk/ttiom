@@ -337,7 +337,7 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("pack_coded refuses off-grid values and scales outside 3-252") {
-        std::vector<float> w(64 * 32, 0.0F);
+        std::vector<float> w(std::size_t{64} * 32, 0.0F);
         w[0] = 6.0F;
         w[1] = 0.75F;  // the block's scale is 1: 0.75 is not E2M1
         CHECK_THROWS_AS(pack_coded(w, 32, 64), std::invalid_argument);

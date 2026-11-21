@@ -160,6 +160,7 @@ TEST_SUITE("host") {
         // y 2-11.
         constexpr std::uint32_t kVx[] = {1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13};
         std::vector<std::pair<std::uint32_t, std::uint32_t>> coords;
+        coords.reserve(kCores);
         for (std::uint32_t i = 0; i < kCores; ++i) {
             coords.emplace_back(kVx[i / 10], 2 + (i % 10));
         }
@@ -330,6 +331,7 @@ std::size_t differing_bits(std::span<const float> got, std::span<const float> wa
     REQUIRE(got.size() == want.size());
     std::size_t d = 0;
     for (std::size_t i = 0; i < got.size(); ++i) {
+        // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact is intended (NaN, +0 and -0 by their bits)
         d += static_cast<std::size_t>(std::memcmp(&got[i], &want[i], sizeof(float)) != 0);
     }
     return d;
@@ -364,6 +366,7 @@ const Weights& weights(const Shape& m, int slot) {
 
 ttnn::Tensor slots_of(const Shape& m) {
     std::vector<std::vector<std::byte>> pages;
+    pages.reserve(static_cast<std::size_t>(kSlots));
     for (int s = 0; s < kSlots; ++s) {
         pages.push_back(weights(m, s).pages);
     }
@@ -387,6 +390,7 @@ std::vector<float> host_mm(std::span<const float> x, std::size_t rows, const Mat
     std::vector<float> out(rows * n);
     const std::size_t threads = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 16);
     std::vector<std::future<void>> jobs;
+    jobs.reserve(threads);
     for (std::size_t t = 0; t < threads; ++t) {
         jobs.push_back(std::async(std::launch::async, [&, t] {
             for (std::size_t j = t; j < n; j += threads) {
@@ -460,6 +464,7 @@ void scan_case(const Shape& m, bool per_slot, bool fp32) {
     const auto x = fp8_rows(std::size_t{xs} * 32, m.k, 7 + m.n, per_slot ? 0.05F : 1.0F);
     const ttnn::Tensor xt = tile_tensor(x, DataType::BFLOAT16, {1, xs, 32, m.k});
     std::vector<std::vector<float>> want;  // per slot: [32, N]
+    want.reserve(static_cast<std::size_t>(kSlots));
     for (int s = 0; s < kSlots; ++s) {
         want.push_back(host_mm(rows_of(x, per_slot ? 32 * s : 0, 32, m.k), 32, weights(m, s).w));
     }
@@ -525,7 +530,7 @@ TEST_SUITE("device") {
             for (const int tile : {0, 1}) {
                 CAPTURE(tile);
                 CAPTURE(dtype == DataType::FLOAT32);
-                std::vector<float> x(32 * 64, 0.0F), want(32 * 32);
+                std::vector<float> x(std::size_t{32} * 64, 0.0F), want(std::size_t{32} * 32);
                 for (int m = 0; m < 32; ++m) {
                     x[(m * 64) + (32 * tile) + m] = 1.0F;
                     for (int n = 0; n < 32; ++n) {
@@ -569,7 +574,7 @@ TEST_SUITE("device") {
         CHECK_THROWS_WITH_AS(
             scan(
                 ttnn::Tensor::from_vector(
-                    std::vector<float>(32 * 64),
+                    std::vector<float>(std::size_t{32} * 64),
                     spec(DataType::BFLOAT16, Layout::ROW_MAJOR, {1, 1, 32, 64}),
                     &device()),
                 w,
@@ -581,7 +586,9 @@ TEST_SUITE("device") {
             scan(
                 x,
                 ttnn::Tensor::from_vector(
-                    std::vector<float>(2 * 272), spec(DataType::FLOAT32, Layout::ROW_MAJOR, {1, 2, 1, 272}), &device()),
+                    std::vector<float>(std::size_t{2} * 272),
+                    spec(DataType::FLOAT32, Layout::ROW_MAJOR, {1, 2, 1, 272}),
+                    &device()),
                 mask,
                 out),
             Has("w is not UINT32"),
@@ -598,7 +605,7 @@ TEST_SUITE("device") {
                 w,
                 mask,
                 ttnn::Tensor::from_vector(
-                    std::vector<float>(2 * 32 * 32),
+                    std::vector<float>(std::size_t{2} * 32 * 32),
                     spec(DataType::FLOAT32, Layout::ROW_MAJOR, {1, 2, 32, 32}),
                     &device())),
             Has("out is not in TILE layout"),
@@ -607,7 +614,7 @@ TEST_SUITE("device") {
             scan(
                 x,
                 ttnn::Tensor::from_vector(
-                    std::vector<std::uint32_t>(2 * 32 * 288),
+                    std::vector<std::uint32_t>(std::size_t{2} * 32 * 288),
                     spec(DataType::UINT32, Layout::TILE, {1, 2, 32, 288}),
                     &device()),
                 mask,
@@ -615,7 +622,7 @@ TEST_SUITE("device") {
             Has("w is not in ROW_MAJOR layout"),
             std::invalid_argument);
         CHECK_THROWS_WITH_AS(
-            scan(x, w, tile_tensor(std::vector<float>(32 * 32), DataType::BFLOAT16, {1, 1, 32, 32}), out),
+            scan(x, w, tile_tensor(std::vector<float>(std::size_t{32} * 32), DataType::BFLOAT16, {1, 1, 32, 32}), out),
             Has("select is not in ROW_MAJOR layout"),
             std::invalid_argument);
         // memory
@@ -625,7 +632,7 @@ TEST_SUITE("device") {
                 w,
                 mask,
                 ttnn::Tensor::from_vector(
-                    std::vector<float>(2 * 32 * 32),
+                    std::vector<float>(std::size_t{2} * 32 * 32),
                     tt::tt_metal::TensorSpec(
                         ttnn::Shape({1, 2, 32, 32}),
                         tt::tt_metal::TensorLayout(
@@ -657,7 +664,7 @@ TEST_SUITE("device") {
             scan(
                 x,
                 ttnn::Tensor::from_vector(
-                    std::vector<std::uint32_t>(2 * 271),
+                    std::vector<std::uint32_t>(std::size_t{2} * 271),
                     spec(DataType::UINT32, Layout::ROW_MAJOR, {1, 2, 1, 271}),
                     &device()),
                 mask,

@@ -18,7 +18,7 @@ using Headers = std::vector<std::pair<std::string, std::string>>;
 
 namespace http {
 
-inline constexpr std::size_t max_header_bytes = 64 * 1024;  // the request line, the fields, the blank line
+inline constexpr std::size_t max_header_bytes = std::size_t{64} * 1024;  // the request line, the fields, the blank line
 inline constexpr std::size_t max_header_fields = 100;
 
 bool iequals(std::string_view a, std::string_view b);

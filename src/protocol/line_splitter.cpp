@@ -24,7 +24,7 @@ void LineSplitter::push(std::string_view bytes, std::vector<Line>& out) {
                 grown.append(buffer_);
                 buffer_.swap(grown);
             }
-            buffer_.append(bytes.data(), keep);
+            buffer_.append(bytes.data(), keep);  // NOLINT(bugprone-suspicious-stringview-data-usage): with its size
         }
         bytes_ += n;
         if (!nl) {

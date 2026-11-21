@@ -1183,13 +1183,13 @@ TEST_CASE("MOE: cold seam over a HostKernel forwards start with its wave reads, 
         t0, t0 + std::chrono::microseconds(1), t0 + std::chrono::microseconds(3), t0 + std::chrono::microseconds(2)};
     RecordingKernel::Calls calls;
     const auto seam = ::ttiom::moe::make_cold_seam(std::make_unique<RecordingKernel>(calls, times));
-    std::vector<float> x(2 * 5120), y(2 * 5120);
+    std::vector<float> x(std::size_t{2} * 5120), y(std::size_t{2} * 5120);
     const std::vector<::ttiom::host::ColdPick> picks = {{0, 4, 0.5F}, {1, 7, 0.25F}};
     std::atomic<bool> mark{true};
     const std::vector<::ttiom::host::WaveRead> reads = {{.after = 4, .expert = 9, .mark = &mark, .token = 77}};
-    int ctx = 0;
+    int context = 0;  // not `ctx`: cppcheck takes `.ctx = &ctx` for an int assigned an address
     const ::ttiom::host::WaveReads waves{
-        .reads = reads, .submit = [](void*, const ::ttiom::host::WaveRead&) {}, .ctx = &ctx};
+        .reads = reads, .submit = [](void*, const ::ttiom::host::WaveRead&) {}, .ctx = &context};
     seam->start(3, x, 2, picks, y, 150, waves);
     CHECK(calls.starts == 1);
     CHECK(calls.layer == 3);
@@ -1202,7 +1202,7 @@ TEST_CASE("MOE: cold seam over a HostKernel forwards start with its wave reads, 
     CHECK(calls.waves == reads.data());
     CHECK(calls.n_waves == 1);
     CHECK(calls.submit == waves.submit);
-    CHECK(calls.ctx == &ctx);
+    CHECK(calls.ctx == &context);
     const ::ttiom::host::JobTimes got = seam->wait();
     CHECK(calls.waits == 1);
     CHECK(got.start == times.start);

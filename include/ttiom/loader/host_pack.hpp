@@ -41,7 +41,7 @@ HostLayout host_layout(
 // out survive a move.
 class HostPack {
 public:
-    static constexpr std::uint64_t data_offset = 16 * 1024 * 1024;  // D
+    static constexpr std::uint64_t data_offset = std::uint64_t{16} * 1024 * 1024;  // D
 
     // Quick check step 3 for the Host Pack (docs/formats.md § Quick check) but its manifest parts: header, version,
     // alignment, D, the same-model check's Device Pack half, the record count, the arrays' lengths, block_count,

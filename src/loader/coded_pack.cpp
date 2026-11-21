@@ -2,6 +2,7 @@
 
 #include "ttiom/loader/coded_pack.hpp"
 
+#include <format>
 #include <array>
 #include <cstddef>
 #include <filesystem>
@@ -124,9 +125,7 @@ CodedPack CodedPack::open(const std::filesystem::path& path, const DevicePack& d
          {std::tuple{key("expert.layers"), layers, device_pack.layers()},
           std::tuple{key("expert.count"), count, device_pack.experts()}}) {
         if (static_cast<std::int64_t>(found) != want) {
-            fail(
-                k + ": " + std::to_string(found) + ", but the Device Pack " + pack_path + " has " +
-                std::to_string(want));
+            fail(std::format("{}: {}, but the Device Pack {} has {}", k, found, pack_path, want));
         }
     }
     loader::detail::check_alignment_and_offset(metadata, loader::detail::pack_data_offset);

@@ -120,6 +120,7 @@ private:
         const int layer = layer_;
         layer_ = -1;  // a throw leaves no run in flight
         std::vector<int> experts;
+        experts.reserve(picks_.size());
         for (const host::ColdPick& p : picks_) {
             experts.push_back(p.expert);
         }
@@ -523,7 +524,7 @@ std::unique_ptr<ttiom::moe::Backend> make_backend(World& w, HostRig& rig) {
 }
 
 placement::HostBudget hand_budget(
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> classes,
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>>& classes,
     const std::function<std::uint8_t(std::uint32_t)>& class_of) {
     placement::HostBudget b;
     for (std::size_t c = 0; c < classes.size(); ++c) {

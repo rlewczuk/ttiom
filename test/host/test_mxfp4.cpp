@@ -155,6 +155,7 @@ double rel_l2(const float* got, const float* want, int n) {
 void check_rows(int layer, const Batch& b) {
     std::vector<float> xq = devexp::act_quant_fp8(std::span<const float>(b.x));
     std::vector<devexp::Pick> picks;
+    picks.reserve(b.picks.size());
     for (const auto& p : b.picks) {
         picks.push_back({p.row, p.expert, p.weight, &th::Mxfp4Records::get().expert(layer, p.expert)});
     }
@@ -247,7 +248,7 @@ TEST_SUITE("mxfp4") {
         }
         auto k = hd::make_mxfp4_kernel(layout(), pool_of(14), kMaxRows);
         const auto y = run(*k, 1, big);
-        CHECK(th::same_bits(std::span<const float>(y).first(32 * kDim), want));
+        CHECK(th::same_bits(std::span<const float>(y).first(std::size_t{32} * kDim), want));
         for (const int r : {0, 2047}) {
             CAPTURE(r);
             const auto alone = run(*k, 1, rows_of(big, r, 1));
@@ -258,7 +259,7 @@ TEST_SUITE("mxfp4") {
     TEST_CASE("start refuses a pick without a record and an expert with two records, before writing y") {
         auto k = hd::make_mxfp4_kernel(layout(), pool_of(14), kMaxRows);
         const Batch b = batch(0, 2, {6}, first_experts(16), 940);
-        std::vector<float> y(2 * kDim, 7.0F);
+        std::vector<float> y(std::size_t{2} * kDim, 7.0F);
         auto none = b.picks;
         none[3].record = nullptr;
         CHECK_THROWS_WITH_AS(
@@ -290,7 +291,7 @@ TEST_SUITE("mxfp4") {
         CHECK(got <= want);
         CHECK(static_cast<double>(got) >= 0.95 * static_cast<double>(want));
         const Batch b = batch(0, 32, {6}, first_experts(16), 950);
-        std::vector<float> y(32 * kDim);
+        std::vector<float> y(std::size_t{32} * kDim);
         k->start(0, b.x, 32, b.picks, y, -1, {});  // warm
         k->wait();
         th::start_counting_allocations();

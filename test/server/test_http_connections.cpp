@@ -37,7 +37,7 @@ TEST_SUITE("http") {
                 c.close();
             }
             REQUIRE(probe.wait_result());
-            CHECK(*probe.result == srv::Wake::gone);
+            CHECK(probe.result == srv::Wake::gone);
             CHECK(duration<double>(probe.returned - t0).count() <= slack_s(0.2));
         }
         {
@@ -47,7 +47,7 @@ TEST_SUITE("http") {
             REQUIRE(probe.wait_entered());
             c.shutdown_write();
             REQUIRE(probe.wait_result());
-            CHECK(*probe.result == srv::Wake::gone);
+            CHECK(probe.result == srv::Wake::gone);
         }
         {
             probe.reset();
@@ -58,7 +58,7 @@ TEST_SUITE("http") {
             const auto t0 = Clock::now();
             std::thread([w = probe.waker] { w->wake(); }).join();
             REQUIRE(probe.wait_result());
-            CHECK(*probe.result == srv::Wake::woken);
+            CHECK(probe.result == srv::Wake::woken);
             CHECK(duration<double>(probe.returned - t0).count() <= slack_s(0.05));
             CHECK(c.read_response().body == "woken");
             const auto stale = probe.waker;
@@ -71,7 +71,7 @@ TEST_SUITE("http") {
             CHECK(probe.waker != stale);
             stale->wake();
             REQUIRE(probe.wait_result());
-            CHECK(*probe.result == srv::Wake::deadline);
+            CHECK(probe.result == srv::Wake::deadline);
             const double took = duration<double>(probe.returned - t1).count();
             CHECK(took >= 0.14);
             CHECK(took <= 0.15 + slack_s(0.1));
@@ -82,7 +82,7 @@ TEST_SUITE("http") {
             TestClient c(f.port());  // pipelined bytes are not a disconnect
             REQUIRE(c.send("GET /wait?0.1 HTTP/1.1\r\n\r\nGET /echo HTTP/1.1\r\n\r\n"));
             REQUIRE(probe.wait_result());
-            CHECK(*probe.result == srv::Wake::deadline);
+            CHECK(probe.result == srv::Wake::deadline);
             CHECK(c.read_response().body == "deadline");
             CHECK(c.read_response().status == 200);
         }
@@ -109,7 +109,7 @@ TEST_SUITE("http") {
         f.server().close_all();
         CHECK(seconds_since(t0) < slack_s(1.0));
         REQUIRE(probe.result.has_value());  // close_all joined the handler's thread
-        CHECK(*probe.result == srv::Wake::gone);
+        CHECK(probe.result == srv::Wake::gone);
     }
 
     TEST_CASE("http: connection cap: a connection over the cap gets 503 and closes; then one is served again") {

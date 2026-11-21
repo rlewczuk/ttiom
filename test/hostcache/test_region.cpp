@@ -69,9 +69,7 @@ std::vector<HostSlot> every_slot(Fixture& f) {
     std::vector<HostSlot> out;
     for (int layer = 0; layer < kLayers; ++layer) {
         for (std::uint32_t i = 0; i < f.b.classes[layer].slots; ++i) {
-            auto s = f.c().lease(layer, static_cast<int>(i));
-            REQUIRE(s);
-            out.push_back(*s);
+            out.push_back(must(f.c().lease(layer, static_cast<int>(i))));
         }
     }
     return out;
@@ -152,7 +150,7 @@ TEST_SUITE("host_cache") {
             MESSAGE("skipped: CAP_IPC_LOCK ignores RLIMIT_MEMLOCK");
             return;
         }
-        const MemlockLimit low(64 * 1024);  // the region is 104 KiB
+        const MemlockLimit low(rlim_t{64} * 1024);  // the region is 104 KiB
         try {
             Fixture f({6, 4, 4}, {1, 1, 1}, true);
             FAIL("no exception");
@@ -171,7 +169,7 @@ TEST_SUITE("host_cache") {
         cfg.layers = kLayers;
         cfg.experts = kExperts;
         cfg.lock = false;
-        auto throws = [&](placement::HostBudget b, std::vector<FileRange> r) {
+        auto throws = [&](const placement::HostBudget& b, std::vector<FileRange> r) {
             CHECK_THROWS_AS(HostCache(b, r, reads, cfg), std::invalid_argument);
         };
         const placement::HostBudget good = budget({2, 2, 2}, {1, 1, 1});

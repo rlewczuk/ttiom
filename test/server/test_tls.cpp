@@ -113,9 +113,9 @@ TEST_SUITE("tls") {
         CHECK(X509_check_ip_asc(x.get(), "127.0.0.2", 0) == 0);
         CHECK(X509_cmp_current_time(X509_get0_notBefore(x.get())) < 0);
         CHECK(X509_cmp_current_time(X509_get0_notAfter(x.get())) > 0);
-        time_t soon = time(nullptr) - 2 * 3600;
+        time_t soon = time(nullptr) - time_t{2} * 3600;
         CHECK(X509_cmp_time(X509_get0_notBefore(x.get()), &soon) > 0);  // not before an hour ago
-        time_t later = time(nullptr) + 2 * 24 * 3600;
+        time_t later = time(nullptr) + time_t{2} * 24 * 3600;
         CHECK(X509_cmp_time(X509_get0_notAfter(x.get()), &later) < 0);  // about a day
         CHECK(c.key_pem.find("-----BEGIN PRIVATE KEY-----") == 0);
     }
@@ -296,7 +296,7 @@ TEST_SUITE("tls") {
             const auto t0 = Clock::now();
             c.close();
             REQUIRE(waiting.wait_result());
-            CHECK(*waiting.result == srv::Wake::gone);
+            CHECK(waiting.result == srv::Wake::gone);
             CHECK(duration<double>(waiting.returned - t0).count() <= slack_s(0.2));
         }
         {
@@ -499,14 +499,15 @@ TEST_SUITE("tls") {
         p.close_stdin();
         std::vector<json> listening;
         for (const std::string scheme : {"\"http\"", "\"https\""}) {
-            const auto line = p.wait_line(
+            const auto line_opt = p.wait_line(
                 Subprocess::Stream::out,
                 [&scheme](const std::string& l) {
                     return l.find("\"listening\"") != std::string::npos && l.find(scheme) != std::string::npos;
                 },
                 Subprocess::Clock::now() + Subprocess::default_timeout());
-            REQUIRE(line.has_value());
-            listening.push_back(json::parse(line->text));
+            REQUIRE(line_opt.has_value());
+            const auto& line = *line_opt;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+            listening.push_back(json::parse(line.text));
         }
         std::map<std::string, std::uint16_t> ports;
         for (const auto& l : listening) {

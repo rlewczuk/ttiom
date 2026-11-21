@@ -295,7 +295,7 @@ void require(bool ok, const std::string& what) {
 
 std::string shape_str(const ttnn::Shape& s) {
     std::string r = "[";
-    for (std::size_t i = 0; i < s.rank(); ++i) {
+    for (std::int32_t i = 0; std::cmp_less(i, s.rank()); ++i) {
         r += (i != 0 ? ", " : "") + std::to_string(s[i]);
     }
     return r + "]";

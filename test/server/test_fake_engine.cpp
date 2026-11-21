@@ -124,7 +124,7 @@ public:
     Clock::time_point wait(Stream s, const std::string& type, const std::string& id = "") {
         const auto line = p_.wait_line(s, [&](const std::string& t) { return is_type(t, type, id); }, deadline_);
         REQUIRE_MESSAGE(line.has_value(), "no " << type << " " << id);
-        return line->at;
+        return line->at;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
     }
     Run finish(const std::set<std::string>& scripted = {}, std::optional<Clock::time_point> deadline = {}) {
         return strict(p_.finish(deadline.value_or(deadline_)), scripted);
@@ -135,12 +135,12 @@ private:
     Clock::time_point deadline_;
 };
 
-json generate(const std::string& id, const std::string& text, json extra = json::object()) {
+json generate(const std::string& id, const std::string& text, const json& extra = json::object()) {
     json g{{"type", "generate"}, {"id", id}, {"text", text}};
     g.update(extra);
     return g;
 }
-json count(const std::string& id, json prompt) {
+json count(const std::string& id, const json& prompt) {
     json c{{"type", "count"}, {"id", id}};
     c.update(prompt);
     return c;
@@ -457,7 +457,7 @@ TEST_SUITE("fake_engine") {
     }
 
     TEST_CASE("startup: ignore_sigterm and ignore_eof keep it up; raw repeat writes one 1.1 MiB line") {
-        const std::int64_t repeat = 110 * 1024;  // "0123456789" x repeat: 1.1 MiB
+        const std::int64_t repeat = std::int64_t{110} * 1024;  // "0123456789" x repeat: 1.1 MiB
         const json rule = {
             {"actions", json::array({{{"at", 1}, {"raw", {{"text", "0123456789"}, {"repeat", repeat}}}}})}};
         const json script = {

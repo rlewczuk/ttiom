@@ -91,7 +91,7 @@ bool truthy(const ordered_json& v) {
 
 // A content block after merge_tool_messages and process_image_messages.
 struct Seg {
-    enum class Kind { text, image, tool_result } kind;
+    enum class Kind : std::uint8_t { text, image, tool_result } kind;
     std::string text;            // text
     std::vector<Block> content;  // tool_result
     std::string tool_use_id;     // tool_result
@@ -218,6 +218,7 @@ std::vector<Turn> merge_tool_messages(std::vector<Item> items) {
         t.request_tools_from = item.request_tools_from;
         if (m.role == Role::user) {
             std::vector<Seg> blocks;
+            blocks.reserve(m.content.size());
             for (Block& b : m.content) {
                 blocks.push_back(
                     Seg{b.kind == Block::Kind::image ? Seg::Kind::image : Seg::Kind::text, std::move(b.text), {}, {}});

@@ -392,9 +392,12 @@ struct RealReader {
         reader.reset();
     }
     operator ttiom::cache::ExpertReader&() { return *expert; }
-    std::uint64_t promotion_bytes() const { return reader.value().stats().bytes[1]; }
+    // reader is emplaced in the constructor and reset only in the destructor.
+    std::uint64_t promotion_bytes() const {
+        return reader.value().stats().bytes[1];  // NOLINT(bugprone-unchecked-optional-access): see above
+    }
     std::uint64_t other_bytes() const {
-        const auto b = reader.value().stats().bytes;
+        const auto b = reader.value().stats().bytes;  // NOLINT(bugprone-unchecked-optional-access): as above
         return b[0] + b[2] + b[3];
     }
 };
@@ -445,6 +448,7 @@ public:
         std::lock_guard lock(mu_);
         return events_;
     }
+    // cppcheck-suppress passedByValue // Event::Kind is an enum
     std::vector<Event> events(Event::Kind kind) const {
         std::vector<Event> out;
         for (const Event& e : events()) {

@@ -13,6 +13,9 @@ namespace {
 
 using namespace ttiom::test::chat;
 
+}  // namespace
+
+// The suites stand outside the anonymous namespace: cppcheck 2.13 fails to parse a TEST_SUITE inside one.
 TEST_SUITE("golden") {
     TEST_CASE("DeepSeek's test pairs") {
         const std::string dir = TTIOM_SOURCE_DIR "/python/tests/client/encoding/";
@@ -26,5 +29,3 @@ TEST_SUITE("golden") {
         }
     }
 }
-
-}  // namespace

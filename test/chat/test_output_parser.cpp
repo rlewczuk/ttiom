@@ -87,6 +87,12 @@ std::vector<OutputEvent> before(const Run& r, std::size_t n) {
 
 const std::string W_CONTENT_DSML = "W:dsml_malformed:DSML outside a calls opener in content";
 
+const std::string OPENER = "↵↵<｜DSML｜ calls>↵";
+const std::string F_OPEN = R"(<｜DSML｜ invoke name="f">↵)";
+
+}  // namespace
+
+// The suites stand outside the anonymous namespace: cppcheck 2.13 fails to parse a TEST_SUITE inside one.
 TEST_SUITE("parser_basic") {
     TEST_CASE("content passes through, one delta per token; EOS dropped") {
         const auto r = run(chat_mode(), {tok("Hello"), tok(" world"), flag(EOS)});
@@ -515,9 +521,6 @@ TEST_SUITE("parser_filter") {
     }
 }
 
-const std::string OPENER = "↵↵<｜DSML｜ calls>↵";
-const std::string F_OPEN = R"(<｜DSML｜ invoke name="f">↵)";
-
 TEST_SUITE("parser_malformed") {
     TEST_CASE("non-whitespace text between tags: the block from its opener on is content") {
         const auto r = run(chat_mode(), cat({{tok("Hi")}, open_calls(), {tok("x"), tok("more"), flag(EOS)}}));
@@ -658,5 +661,3 @@ TEST_SUITE("parser_malformed") {
         CHECK(count_warnings(r.events, "dsml_malformed") == 1);
     }
 }
-
-}  // namespace

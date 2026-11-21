@@ -16,6 +16,9 @@ namespace {
 using ttiom::chat::ordered_json;
 using ttiom::chat::detail::to_json;
 
+}  // namespace
+
+// The suites stand outside the anonymous namespace: cppcheck 2.13 fails to parse a TEST_SUITE inside one.
 TEST_SUITE("python_json") {
     TEST_CASE("separators and key order") {
         const ordered_json v = ordered_json::parse(R"({"b":1,"a":[1,2,{"z":null,"y":true}]})");
@@ -58,5 +61,3 @@ TEST_SUITE("python_json") {
         CHECK(to_json(-std::numeric_limits<double>::infinity()) == "-Infinity");
     }
 }
-
-}  // namespace

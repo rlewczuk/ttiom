@@ -56,6 +56,7 @@ Point measure(const io::DirectReader& file, std::uint64_t bytes, int depth, doub
     std::atomic<bool> failed{false};
     std::string error;
     std::vector<std::thread> threads;
+    threads.reserve(static_cast<std::size_t>(depth));
     for (int k = 0; k < depth; ++k) {
         threads.emplace_back([&, k] {
             io::AlignedBuffer buf(bytes);
@@ -310,6 +311,7 @@ std::optional<Key> drive_key(const fs::path& disk_sysfs_dir) {
 const Entry* find(std::span<const Entry> entries, const Key& k) {
     for (const auto& e : entries) {
         if (e.model == k.model && e.serial == k.serial) {
+            // cppcheck-suppress returnDanglingLifetime // entries is a view of the caller's vector, which outlives it
             return &e;
         }
     }
@@ -363,7 +365,9 @@ void write_entry(const fs::path& dir, const Entry& entry) {
     for (const auto& e : entries) {
         drives.push_back(to_json(e));
     }
-    const std::string text = json{{"version", 1}, {"drives", std::move(drives)}}.dump(2) + "\n";
+    json doc = {{"version", 1}};
+    doc["drives"] = std::move(drives);
+    const std::string text = doc.dump(2) + "\n";
 
     const fs::path p = file_of(dir);
     fs::path tmp = p;

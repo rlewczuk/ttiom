@@ -3,8 +3,10 @@
 #include "ttiom/chat/output_parser.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -24,9 +26,9 @@ constexpr std::size_t k_max_tail = 1024;
 constexpr std::string_view k_invoke_head = " invoke name=\"";
 constexpr std::string_view k_param_head = " parameter name=\"";
 
-enum class Flag { none, think_end, eos, dsml, other };
-enum class State { reasoning, content, block, invoke, value, raw };
-enum class Disposition { returned, not_allowed, dropped };
+enum class Flag : std::uint8_t { none, think_end, eos, dsml, other };
+enum class State : std::uint8_t { reasoning, content, block, invoke, value, raw };
+enum class Disposition : std::uint8_t { returned, not_allowed, dropped };
 
 bool is_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
 
@@ -55,7 +57,7 @@ std::string_view trim(std::string_view s) {
 
 // A complete marker, from its tail (the text after the flagged token, `>` excluded).
 struct Marker {
-    enum class Kind { calls, invoke, parameter } kind;
+    enum class Kind : std::uint8_t { calls, invoke, parameter } kind;
     bool close;
     std::string name;
     bool string = true;
@@ -113,7 +115,6 @@ struct OutputParser::Impl {
     std::vector<OutputEvent>* out = nullptr;
     std::size_t out_start = 0;  // the first event of the current push or finish (merging stops there)
 
-    State state = State::content;
     std::string held;  // content: trailing whitespace and an optional `<`; block, invoke, value: a trailing `<`/`</`
 
     struct Pending {
@@ -126,9 +127,10 @@ struct OutputParser::Impl {
     std::optional<Pending> pending;
 
     // The fallback texts of § Filtering and malformed DSML.
-    std::string fallback;     // from the block opener (or the last invoke close, or the current invoke opener)
-    std::string invoke_raw;   // the current invoke, from its opener
-    bool closed_any = false;  // an invoke of this block closed
+    std::string fallback;          // from the block opener (or the last invoke close, or the current invoke opener)
+    std::string invoke_raw;        // the current invoke, from its opener
+    bool closed_any = false;       // an invoke of this block closed
+    State state = State::content;  // next to the small fields: no padding
 
     // The current invoke.
     Disposition disposition = Disposition::returned;
@@ -358,6 +360,9 @@ struct OutputParser::Impl {
     }
 
     bool tail_viable() const {
+        if (!pending) {
+            throw std::logic_error("OutputParser: no pending marker");
+        }
         const std::string_view t = pending->tail;
         const bool close = pending->close;
         switch (state) {
@@ -375,6 +380,9 @@ struct OutputParser::Impl {
 
     // The pending marker is not one: content and value take its text, a calls block is malformed.
     void rule_out(const char* reason) {
+        if (!pending) {
+            throw std::logic_error("OutputParser: no pending marker");
+        }
         Pending p = std::move(*pending);
         pending.reset();
         switch (state) {
@@ -393,6 +401,9 @@ struct OutputParser::Impl {
     }
 
     void complete_pending() {
+        if (!pending) {
+            throw std::logic_error("OutputParser: no pending marker");
+        }
         const std::string tail = pending->tail.substr(0, pending->tail.size() - 1);
         const auto m = parse_marker(pending->close, tail);
         using K = Marker::Kind;

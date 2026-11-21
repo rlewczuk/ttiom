@@ -8,6 +8,7 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -25,7 +26,7 @@ inline void prefetch_tile(const std::byte* mat, int t, int t_end, int g) {
     if (g == 0 && t + prefetch_tiles < t_end) {
         const char* p = reinterpret_cast<const char*>(mat) +
                         static_cast<std::size_t>((t + prefetch_tiles) >> 1) * page_bytes +
-                        ((t + prefetch_tiles) & 1) * 576;
+                        static_cast<std::ptrdiff_t>((t + prefetch_tiles) & 1) * 576;
         for (int l = 0; l < 576; l += 64) {
             _mm_prefetch(p + l, _MM_HINT_T1);
         }
@@ -34,11 +35,12 @@ inline void prefetch_tile(const std::byte* mat, int t, int t_end, int g) {
 
 // A tile's code bytes and its 32 exponent bytes e = s + 1 (page layout).
 inline const std::uint8_t* tile_codes(const std::byte* mat, int t) {
-    return reinterpret_cast<const std::uint8_t*>(mat) + static_cast<std::size_t>(t >> 1) * page_bytes + (t & 1) * 576;
+    return reinterpret_cast<const std::uint8_t*>(mat) + static_cast<std::size_t>(t >> 1) * page_bytes +
+           static_cast<std::ptrdiff_t>(t & 1) * 576;
 }
 inline const std::uint8_t* tile_exps(const std::byte* mat, int t) {
     return reinterpret_cast<const std::uint8_t*>(mat) + static_cast<std::size_t>(t >> 1) * page_bytes + 512 +
-           (t & 1) * 32;
+           static_cast<std::ptrdiff_t>(t & 1) * 32;
 }
 // W-group g's first code byte in a tile: face 2(g/2) rows 8(g%2)..; the face to its right is 128 bytes on.
 inline int group_offset(int g) { return (g >> 1) * 256 + (g & 1) * 64; }
@@ -46,7 +48,7 @@ inline const std::uint8_t* gcodes(const std::byte* mat, int ct, int tr, int tc, 
     return tile_codes(mat, tr * ct + tc) + group_offset(g);
 }
 inline const std::uint8_t* gexps(const std::byte* mat, int ct, int tr, int tc, int g) {
-    return tile_exps(mat, tr * ct + tc) + 8 * g;
+    return tile_exps(mat, tr * ct + tc) + std::ptrdiff_t{8} * g;
 }
 constexpr int face_b = 128;
 
@@ -150,8 +152,8 @@ void dot_bf16(const std::byte* mat, int ct, int tr, int g, const std::byte* cons
             alignas(64) float va[16], vb[16];
             _mm512_store_ps(va, acc_a[gi][r]);
             _mm512_store_ps(vb, acc_b[gi][r]);
-            float* o = out[r] + 8 * gi;
-            for (int l = 0; l < 4; ++l) {
+            float* o = out[r] + std::ptrdiff_t{8} * gi;
+            for (std::ptrdiff_t l = 0; l < 4; ++l) {
                 o[2 * l] = (va[4 * l] + va[4 * l + 1]) + (va[4 * l + 2] + va[4 * l + 3]);
                 o[2 * l + 1] = (vb[4 * l] + vb[4 * l + 1]) + (vb[4 * l + 2] + vb[4 * l + 3]);
             }
@@ -256,9 +258,9 @@ inline __m512 exp512(__m512 x) {
 void quantize_row(const float* v, int n_vals, std::byte* out) {
     for (int b = 0; b < n_vals / 32; ++b) {
         __m512 y0, y1;
-        fp8_block(v + 32 * b, y0, y1);
+        fp8_block(v + std::ptrdiff_t{32} * b, y0, y1);
         // exact: the upper 16 bits
-        auto* o = reinterpret_cast<std::uint16_t*>(out) + 32 * b;
+        auto* o = reinterpret_cast<std::uint16_t*>(out) + std::ptrdiff_t{32} * b;
         _mm256_storeu_si256(
             reinterpret_cast<__m256i*>(o), _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_castps_si512(y0), 16)));
         _mm256_storeu_si256(
@@ -295,7 +297,7 @@ void rows_dot(const std::byte* mat, int ct, int tr, int n_rows, const std::byte*
         float* og[chunk_rows];
         for (int grp = 0; grp < 4; ++grp) {
             for (int i = 0; i < n; ++i) {
-                og[i] = out[r0 + i] + 8 * grp;
+                og[i] = out[r0 + i] + std::ptrdiff_t{8} * grp;
             }
             group_dot(mat, ct, tr, grp, n, acts + r0, og);
         }
@@ -309,7 +311,7 @@ void matmul_rows(const std::byte* mat, int N, int K, int n_rows, const std::byte
         const int n = std::min(step, n_rows - r0);
         for (int tr = 0; tr < N / 32; ++tr) {
             for (int i = 0; i < n; ++i) {
-                o[i] = out[r0 + i] + 32 * tr;
+                o[i] = out[r0 + i] + std::ptrdiff_t{32} * tr;
             }
             rows_dot(mat, K / 32, tr, n, acts + r0, o);
         }

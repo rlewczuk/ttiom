@@ -87,6 +87,7 @@ ttiom::fake::Script load_script(const ttiom::fake::Config& c, std::int64_t boot)
 
 }  // namespace
 
+// NOLINTNEXTLINE(bugprone-exception-escape): another exception is a bug in the fake: std::terminate shows it
 int main(int argc, char** argv) {
     const auto start = Clock::now();
     // Before any thread: every thread inherits the blocked mask, and the signal thread takes them in sigwait.

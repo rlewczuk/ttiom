@@ -2,6 +2,7 @@
 
 #include "ttiom/loader/host_pack.hpp"
 
+#include <format>
 #include <array>
 #include <cstddef>
 #include <filesystem>
@@ -161,9 +162,7 @@ HostPack HostPack::open(
          {std::tuple{key("expert.layers"), layers, device_pack.layers()},
           std::tuple{key("expert.count"), count, device_pack.experts()}}) {
         if (static_cast<std::int64_t>(found) != want) {
-            fail(
-                k + ": " + std::to_string(found) + ", but the Device Pack " + pack_path + " has " +
-                std::to_string(want));
+            fail(std::format("{}: {}, but the Device Pack {} has {}", k, found, pack_path, want));
         }
     }
 
@@ -201,7 +200,7 @@ HostPack HostPack::open(
     const auto types = m.get_array<std::uint32_t>(key("layer.types"));
     for (std::uint32_t l = 0; l < layers; ++l) {
         s->types.push_back(
-            {static_cast<gguf::Type>(types[3 * l]),
+            {static_cast<gguf::Type>(types[std::size_t{3} * l]),
              static_cast<gguf::Type>(types[3 * l + 1]),
              static_cast<gguf::Type>(types[3 * l + 2])});
     }

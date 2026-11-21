@@ -21,7 +21,7 @@ namespace {
 HostSlot slot(std::uint8_t cls, std::uint32_t index) { return {.cls = cls, .index = index, .data = nullptr}; }
 
 // Heat by expert: 384 entries of `rest`, then the given ones.
-std::vector<float> heat_of(std::vector<std::pair<int, float>> set, float rest = 1.0f) {
+std::vector<float> heat_of(const std::vector<std::pair<int, float>>& set, float rest = 1.0f) {
     std::vector<float> h(384, rest);
     for (const auto& [e, v] : set) {
         h[static_cast<std::size_t>(e)] = v;
@@ -80,9 +80,8 @@ TEST_CASE("waves: heat ties go to the lower id") {
     CHECK(plan({{b, 3}, {a, 1}}, {5, 6, 8}, heat) == want);
     // A tie of the colder pair only: 2 and 3 tie below 1.
     const HostSlot c = slot(0, 2);
-    CHECK(
-        plan({{a, 1}, {b, 3}, {c, 2}}, {7, 8}, heat_of({{1, 0.5f}, {2, 0.1f}, {3, 0.1f}})) ==
-        std::vector<Wave>{{.slot = c, .after = 2, .expert = 7}, {.slot = b, .after = 3, .expert = 8}});
+    const std::vector<Wave> want_tie{{.slot = c, .after = 2, .expert = 7}, {.slot = b, .after = 3, .expert = 8}};
+    CHECK(plan({{a, 1}, {b, 3}, {c, 2}}, {7, 8}, heat_of({{1, 0.5f}, {2, 0.1f}, {3, 0.1f}})) == want_tie);
 }
 
 TEST_CASE("waves: no rest gives no entries; out is appended to") {

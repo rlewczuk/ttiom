@@ -17,7 +17,7 @@ namespace {
 using ttiom::protocol::Line;
 using ttiom::protocol::LineSplitter;
 
-Line whole(std::string text) { return Line{.text = text, .truncated = false, .bytes = text.size()}; }
+Line whole(const std::string& text) { return Line{.text = text, .truncated = false, .bytes = text.size()}; }
 
 std::vector<Line> split(std::string_view input, std::size_t max, std::size_t piece) {
     LineSplitter s(max);

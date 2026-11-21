@@ -27,7 +27,8 @@ namespace ttiom::reader {
 
 enum class Priority : std::uint8_t { demand, promotion, prefetch };         // served in this order
 enum class ByteClass : std::uint8_t { demand, promotion, prefetch, fill };  // counted apart; fill reads at prefetch
-enum class Pack : std::uint32_t { coded, host };                            // FileRange::file
+// NOLINTNEXTLINE(performance-enum-size): the FileRange::file value, cast to Pack unchecked (reader.cpp)
+enum class Pack : std::uint32_t { coded, host };  // FileRange::file
 using Ticket = std::uint64_t;
 
 struct ReadResult {

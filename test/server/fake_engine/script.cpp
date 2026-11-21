@@ -94,7 +94,7 @@ const json& array(const json& v, const std::string& path) {
     if (!v.is_array()) {
         bad(path, "not an array");
     }
-    return v;
+    return v;  // NOLINT(bugprone-return-const-ref-from-parameter): every caller passes an lvalue it holds
 }
 
 int signal_number(const std::string& name, const std::string& path) {

@@ -65,7 +65,7 @@ UsageProfile profile(const std::string& name, const std::vector<std::uint64_t>& 
 
 TEST_SUITE("host_classes") {
     TEST_CASE("MXFP4 at the default cap: one class of 8,853 slots") {
-        const std::vector<std::uint64_t> slots(40 * 384, kMxfp4Slot);
+        const std::vector<std::uint64_t> slots(std::size_t{40} * 384, kMxfp4Slot);
         const HostBudget b = host_classes(kDefaultHostCache, slots, kFloor, shipped());
         CHECK(b.bytes == kDefaultHostCache);
         CHECK_FALSE(b.copies_feed_promotions);
@@ -73,7 +73,7 @@ TEST_SUITE("host_classes") {
         CHECK(b.classes[0].slot_bytes == kMxfp4Slot);
         CHECK(b.classes[0].slots == 8'853);
         CHECK(b.classes[0].reserve_floor == kFloor);
-        CHECK(b.record_class == std::vector<std::uint8_t>(40 * 384, 0));
+        CHECK(b.record_class == std::vector<std::uint8_t>(std::size_t{40} * 384, 0));
     }
 
     TEST_CASE("IQ2_XS at the default cap: § 10.3's seven classes") {
@@ -106,7 +106,7 @@ TEST_SUITE("host_classes") {
 
     TEST_CASE("a host_bytes that holds part of the rank takes the longest fitting prefix") {
         // Distinct counts with ties across layers, so the rank mixes the classes.
-        std::vector<std::uint64_t> counts(40 * 384);
+        std::vector<std::uint64_t> counts(std::size_t{40} * 384);
         for (std::size_t i = 0; i < counts.size(); ++i) {
             counts[i] = (i * 7919) % 1000;
         }
@@ -173,10 +173,12 @@ TEST_SUITE("host_classes") {
     }
 
     TEST_CASE("profile_heat: a layer with no counts gives zeros") {
-        std::vector<std::uint64_t> counts(40 * 384, 5);
-        std::fill_n(counts.begin() + 3 * 384, 384, 0);
+        std::vector<std::uint64_t> counts(std::size_t{40} * 384, 5);
+        std::fill_n(counts.begin() + std::ptrdiff_t{3} * 384, 384, 0);
         const std::vector<float> heat = profile_heat(profile("zero-layer", counts));
-        CHECK(std::all_of(heat.begin() + 3 * 384, heat.begin() + 4 * 384, [](float h) { return h == 0.0f; }));
+        CHECK(std::all_of(heat.begin() + std::ptrdiff_t{3} * 384, heat.begin() + std::ptrdiff_t{4} * 384, [](float h) {
+            return h == 0.0f;
+        }));
         CHECK(heat[0] == static_cast<float>(5.0 * (512.0 / (5.0 * 384))));
     }
 

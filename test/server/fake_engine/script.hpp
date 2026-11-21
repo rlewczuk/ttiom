@@ -141,9 +141,9 @@ struct ScriptToken {
 };
 
 struct Action {
-    enum class At { admission, tokens, final } at = At::admission;
+    enum class At : std::uint8_t { admission, tokens, final } at = At::admission;
     std::int64_t after = 0;  // At::tokens
-    enum class Kind { exit, signal, hang, emit, raw, sleep } kind = Kind::sleep;
+    enum class Kind : std::uint8_t { exit, signal, hang, emit, raw, sleep } kind = Kind::sleep;
     int code = 0;  // exit
     bool finals = true, fatal = true;
     int signo = 0;

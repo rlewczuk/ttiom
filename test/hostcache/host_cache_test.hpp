@@ -118,7 +118,7 @@ public:
             done = take(it);
             s = *std::find_if(submitted_.begin(), submitted_.end(), [t](const auto& x) { return x.ticket == t; });
         }
-        run(s, std::move(done), status, bytes, queue_ms, read_ms);
+        run(s, done, status, bytes, queue_ms, read_ms);
         return true;
     }
     // The next n submits throw std::invalid_argument and record nothing.
@@ -255,7 +255,7 @@ private:
     }
     static void run(
         const Submitted& s,
-        std::function<void(const ReadResult&)> done,
+        const std::function<void(const ReadResult&)>& done,
         ReadResult::Status status,
         std::uint64_t bytes,
         double queue_ms,
@@ -284,7 +284,7 @@ private:
             const Submitted s =
                 *std::find_if(submitted_.begin(), submitted_.end(), [t](const auto& x) { return x.ticket == t; });
             lock.unlock();
-            run(s, std::move(done), ReadResult::Status::done, 0, 0.5, 1.5);
+            run(s, done, ReadResult::Status::done, 0, 0.5, 1.5);
             lock.lock();
         }
     }
@@ -308,6 +308,12 @@ private:
 
 // Class c: (c + 1) · 4 KiB slots; layer L's records are class min(L, last class), record bytes slot − 96, at
 // consecutive 12 KiB.
+// The slot of find() or lease() that must be there. clang-tidy does not model REQUIRE: its NOLINT is here, once.
+inline HostSlot must(const std::optional<HostSlot>& s) {
+    REQUIRE(s);
+    return *s;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+}
+
 inline placement::HostBudget budget(
     std::vector<std::uint32_t> slots,
     std::vector<std::uint32_t> floors,
@@ -325,6 +331,7 @@ inline placement::HostBudget budget(
 
 inline std::vector<FileRange> records(const placement::HostBudget& b) {
     std::vector<FileRange> r;
+    r.reserve(b.record_class.size());
     for (std::uint32_t e = 0; e < b.record_class.size(); ++e) {
         r.push_back(
             {static_cast<std::uint32_t>(reader::Pack::host),
@@ -382,11 +389,10 @@ struct Fixture {
     HostCache& c() { return *cache; }
     // Leases and lands (layer, expert) as a demand read; returns its slot.
     HostSlot leased(int layer, int expert) {
-        auto s = cache->lease(layer, expert);
-        REQUIRE(s);
-        cache->demand(*s);
+        const HostSlot s = must(cache->lease(layer, expert));
+        cache->demand(s);
         reads.complete(reads.last());
-        return *s;
+        return s;
     }
 };
 

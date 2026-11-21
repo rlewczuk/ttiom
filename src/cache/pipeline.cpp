@@ -333,8 +333,10 @@ void Pipeline::arrive(Part& part) {
         if (part.offset == 0) {
             job.hash.emplace();
         }
-        job.hash->update(bytes);
-        if (part.offset + part.size == matrix.bytes.size && job.hash->digest() != matrix.checksum) {
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): emplaced at the matrix's part 0, which comes first
+        auto& hash = *job.hash;
+        hash.update(bytes);
+        if (part.offset + part.size == matrix.bytes.size && hash.digest() != matrix.checksum) {
             error = "checksum mismatch in " + matrix.name;
         }
     }

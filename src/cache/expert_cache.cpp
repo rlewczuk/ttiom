@@ -40,6 +40,7 @@ const char* const matrix_names[3] = {"gate", "up", "down"};
 
 std::vector<std::uint64_t> slot_bytes_of(const ExpertTable& table) {
     std::vector<std::uint64_t> bytes;
+    bytes.reserve(table.kinds.size());
     for (const auto& layer : table.kinds) {
         bytes.push_back(layer[0].bytes() + layer[1].bytes() + layer[2].bytes());
     }

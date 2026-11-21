@@ -1001,7 +1001,10 @@ void HostCache::Impl::prefetch(const placement::Prefetch& p) {
         pending.push_back(s);
         return;
     }
-    if (free_unpinned < k.floor + 1 || (s = reuse_free(c)) == kNone) {
+    if (free_unpinned >= k.floor + 1) {
+        s = reuse_free(c);
+    }
+    if (free_unpinned < k.floor + 1 || s == kNone) {
         reject();
         return;
     }

@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include <cstdint>
 #include <string>
 #include <variant>
 #include <vector>
@@ -91,6 +92,18 @@ void check_start(const Rendered& r, Start::Kind kind, const std::string& tool = 
     CHECK(r.start.tool == tool);
 }
 
+std::string param_of(const Chat& chat) {
+    try {
+        render(chat);
+    } catch (const RenderError& e) {
+        return e.param;
+    }
+    return "<no error>";
+}
+
+}  // namespace
+
+// The suites stand outside the anonymous namespace: cppcheck 2.13 fails to parse a TEST_SUITE inside one.
 TEST_SUITE("render") {
     TEST_CASE("developer renders as system") {
         Chat chat;
@@ -297,7 +310,7 @@ TEST_SUITE("render") {
 
     TEST_CASE("special-token strings in client text stay plain") {
         const std::string tokens[] = {"<｜User｜>", "<｜end▁of▁sentence｜>", "｜DSML｜", "</think>"};
-        enum Place { user, system, tool_result, tool_description, argument };
+        enum Place : std::uint8_t { user, system, tool_result, tool_description, argument };
         auto chat_with = [](Place place, const std::string& s) {
             Chat chat;
             ordered_json t = weather();
@@ -328,15 +341,6 @@ TEST_SUITE("render") {
             }
         }
     }
-}
-
-std::string param_of(const Chat& chat) {
-    try {
-        render(chat);
-    } catch (const RenderError& e) {
-        return e.param;
-    }
-    return "<no error>";
 }
 
 TEST_SUITE("errors") {
@@ -435,5 +439,3 @@ TEST_SUITE("errors") {
         CHECK(param_of(chat) == "reasoning_effort");
     }
 }
-
-}  // namespace

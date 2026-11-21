@@ -84,6 +84,7 @@ std::vector<std::array<Type, 3>> real_types() {
     set({25}, Type::IQ2_S, Type::IQ2_S);
     REQUIRE(by_layer.size() == 40);
     std::vector<std::array<Type, 3>> types;
+    types.reserve(by_layer.size());
     for (const auto& [layer, gd] : by_layer) {
         types.push_back({gd.first, gd.first, gd.second});
     }

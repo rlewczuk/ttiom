@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <condition_variable>
 #include <csignal>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <list>
@@ -258,7 +259,7 @@ struct Running {
     std::int64_t chunks = 0, chunk_done = 0;
     double chunk_ms = 0;
     std::int64_t written = 0, max_tokens = 0;
-    enum class Phase { prefill, decode, final } phase = Phase::prefill;
+    enum class Phase : std::uint8_t { prefill, decode, final } phase = Phase::prefill;
     bool scheduled = false;  // the next op's step has begun; it runs at `due`
     std::deque<const Action*> actions{};
     bool cancel = false;
@@ -350,6 +351,7 @@ private:
     }
 
     [[noreturn]] void fatal_exit(int code, const std::string& message) {
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access): the script's exit codes are 2-5 (script.cpp checks them)
         out_.event(p::FatalEvent{.t = out_.t(), .code = *p::fatal_code(code), .message = message});
         std::_Exit(code);
     }
@@ -816,9 +818,13 @@ private:
     }
 
     bool scripted_tokens(const Running& r) const { return r.q.rule != nullptr && r.q.rule->tokens.has_value(); }
+    // The rule's tokens, where scripted_tokens(r).
+    static const std::vector<ScriptToken>& tokens_of(const Running& r) {
+        return *r.q.rule->tokens;  // NOLINT(bugprone-unchecked-optional-access): the callers check scripted_tokens(r)
+    }
 
     bool has_token(const Running& r) const {
-        return !scripted_tokens(r) || r.written < static_cast<std::int64_t>(r.q.rule->tokens->size());
+        return !scripted_tokens(r) || r.written < static_cast<std::int64_t>(tokens_of(r).size());
     }
 
     std::chrono::nanoseconds token_delay(const Running& r) const {
@@ -827,7 +833,7 @@ private:
             ms = static_cast<double>(*r.q.rule->token_ms);
         }
         if (scripted_tokens(r)) {
-            const auto& t = (*r.q.rule->tokens)[static_cast<std::size_t>(r.written)];
+            const auto& t = tokens_of(r)[static_cast<std::size_t>(r.written)];
             if (t.ms) {
                 ms = static_cast<double>(*t.ms);
             }
@@ -902,8 +908,8 @@ private:
         std::string text;
         bool special = false;
         if (scripted_tokens(r)) {
-            const ScriptToken& s = (*r.q.rule->tokens)[static_cast<std::size_t>(r.written)];
-            t.token = *s.token;
+            const ScriptToken& s = tokens_of(r)[static_cast<std::size_t>(r.written)];
+            t.token = *s.token;  // NOLINT(bugprone-unchecked-optional-access): the script sets every token's id
             text = s.text;
             special = s.special;
         } else if (r.written == eos_after_ && !r.q.g.ignore_eos.value_or(false)) {
@@ -918,7 +924,7 @@ private:
         }
         const std::int64_t n = r.written + 1;
         const bool eos = special && text == eos_text && !r.q.g.ignore_eos.value_or(false);
-        const bool list_end = scripted_tokens(r) && n == static_cast<std::int64_t>(r.q.rule->tokens->size());
+        const bool list_end = scripted_tokens(r) && n == static_cast<std::int64_t>(tokens_of(r).size());
         const bool length = n >= r.max_tokens || r.prompt_tokens + n >= ready_.context_length;
         const bool last = eos || list_end || length;
         if (special) {
@@ -990,6 +996,7 @@ private:
         r.due = Clock::now();
         switch (a.kind) {
             case Action::Kind::exit:
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): 0 (as 4) or 2-5: script.cpp checks a.code
                 fail_locked(a.code, *p::fatal_code(a.code == 0 ? 4 : a.code), "scripted exit", a.finals, a.fatal);
             case Action::Kind::signal: {
                 (void)prctl(PR_SET_DUMPABLE, 0);

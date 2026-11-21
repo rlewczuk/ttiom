@@ -29,8 +29,8 @@ constexpr int gate_up_units = inter / gate_up_cols;
 constexpr int down_cols = 32;  // 1 tile row of down
 constexpr int down_blocks = hidden / down_cols;
 constexpr int quantize_rows = 4;
-constexpr int chunk = 16;                       // slots per rows_dot call
-constexpr std::size_t fixed_bytes = 64 * 1024;  // the kernel object, its Sweep and small vectors
+constexpr int chunk = 16;                                    // slots per rows_dot call
+constexpr std::size_t fixed_bytes = std::size_t{64} * 1024;  // the kernel object, its Sweep and small vectors
 const char* const who = "HostKernel (mxfp4)";
 
 static_assert(x_bytes % 64 == 0 && h_bytes % 64 == 0);

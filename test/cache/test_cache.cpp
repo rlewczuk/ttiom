@@ -748,6 +748,7 @@ TEST_SUITE("host") {
 
         // Reproducible Mode's freeze(): no slot changes afterwards.
         std::vector<std::vector<int>> frozen;
+        frozen.reserve(static_cast<std::size_t>(kLayers));
         for (int l = 0; l < kLayers; ++l) {
             frozen.emplace_back(cache.residency(l).begin(), cache.residency(l).end());
         }

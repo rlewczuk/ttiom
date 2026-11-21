@@ -167,8 +167,8 @@ using Event = std::variant<
 // given, an event of the other stream. In both modes a field of the wrong JSON type, an integer field holding a float
 // and a per-request event (token, score, progress, final) without a string id are a BadLine, as is JSON nested deeper
 // than 256 levels.
-enum class Mode { tolerant, strict };
-enum class Stream { out, err };
+enum class Mode : std::uint8_t { tolerant, strict };
+enum class Stream : std::uint8_t { out, err };
 struct BadLine {
     std::string field{};  // "" when the line is not a JSON object; "type", a key, "timings.queue_ms", "top[3]"
     std::string message{};

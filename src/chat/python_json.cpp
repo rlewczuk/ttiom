@@ -72,9 +72,10 @@ void put_float(std::string& out, double d) {
             out.append(static_cast<std::size_t>(exp + 1 - n), '0');
             out += ".0";
         } else {
-            out += digits.substr(0, static_cast<std::size_t>(exp + 1));
+            const int point = exp + 1;  // digits before the decimal point
+            out += digits.substr(0, static_cast<std::size_t>(point));
             out += '.';
-            out += digits.substr(static_cast<std::size_t>(exp + 1));
+            out += digits.substr(static_cast<std::size_t>(point));
         }
         return;
     }

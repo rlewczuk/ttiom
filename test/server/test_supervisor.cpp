@@ -302,7 +302,7 @@ public:
             }
         }
         rlimit low = old_;
-        low.rlim_cur = static_cast<rlim_t>(top + 1 + extra);
+        low.rlim_cur = static_cast<rlim_t>(top) + 1 + static_cast<rlim_t>(extra);
         REQUIRE(::setrlimit(RLIMIT_NOFILE, &low) == 0);
     }
     ~FdLimit() { restore(); }
@@ -373,14 +373,16 @@ TEST_SUITE("supervisor") {
         CHECK(seen[0].state == EngineState::starting);
         CHECK(seen[1].state == EngineState::ready);
         REQUIRE(seen[1].info);
-        CHECK(seen[1].info->sessions == 2);
-        CHECK(seen[1].info->context_length == 4096);
-        const auto info = h.sup().info();
-        REQUIRE(info);
-        CHECK(info->sessions == 2);
-        CHECK(info->context_length == 4096);
-        CHECK(info->step_timeout_ms == 777);
-        CHECK(info->max_line_bytes == 65536);
+        const auto& seen_info = *seen[1].info;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(seen_info.sessions == 2);
+        CHECK(seen_info.context_length == 4096);
+        const auto info_opt = h.sup().info();
+        REQUIRE(info_opt);
+        const auto& info = *info_opt;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(info.sessions == 2);
+        CHECK(info.context_length == 4096);
+        CHECK(info.step_timeout_ms == 777);
+        CHECK(info.max_line_bytes == 65536);
         CHECK(h.sup().pid() > 0);
         const auto start = h.logs("engine_start");
         REQUIRE(start.size() == 1);
@@ -514,9 +516,10 @@ TEST_SUITE("supervisor") {
 
     TEST_CASE("Parent death") {
         ttiom::test::Subprocess parent({TTIOM_SUPERVISOR_PARENT_BIN, TTIOM_FAKE_ENGINE_BIN, "--fake-backend"});
-        const auto line = parent.wait_line(ttiom::test::Subprocess::Stream::out, {}, Clock::now() + slack(5s));
-        REQUIRE(line);
-        const std::string proc = "/proc/" + line->text;
+        const auto line_opt = parent.wait_line(ttiom::test::Subprocess::Stream::out, {}, Clock::now() + slack(5s));
+        REQUIRE(line_opt);
+        const auto& line = *line_opt;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        const std::string proc = "/proc/" + line.text;
         REQUIRE(std::filesystem::exists(proc));
         parent.signal(SIGKILL);
         (void)parent.finish(Clock::now() + slack(2s));
@@ -560,7 +563,8 @@ TEST_SUITE("supervisor") {
         REQUIRE(cf);
         CHECK(cf->id == "c");
         REQUIRE(cf->error);
-        CHECK(cf->error->code == p::ErrorCode::context_length_exceeded);
+        const auto& cf_error = *cf->error;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(cf_error.code == p::ErrorCode::context_length_exceeded);
         CHECK(cf->prompt_tokens == static_cast<std::int64_t>(big));
         CHECK(c.after_done == 0);
         // The fake's order: progress, then the tokens whose texts run through its reply text, then one final.
@@ -612,7 +616,7 @@ TEST_SUITE("supervisor") {
 
     TEST_CASE("Hygiene") {
         const std::string long_text = "0123456789";
-        const std::int64_t repeat = 110 * 1024;  // 1.1 MiB, over the 1 MiB cap
+        const std::int64_t repeat = std::int64_t{110} * 1024;  // 1.1 MiB, over the 1 MiB cap
         json actions = json::array();
         for (const char* stream : {"stdout", "stderr"}) {
             for (const std::string& text : {std::string("not json"), std::string("[1,2]"), std::string("{\"x\":1}")}) {
@@ -701,7 +705,8 @@ TEST_SUITE("supervisor") {
             const auto* af = final_of(a);
             REQUIRE(af);
             REQUIRE(af->error);
-            CHECK(af->error->code == p::ErrorCode::backend_error);
+            const auto& af_error = *af->error;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+            CHECK(af_error.code == p::ErrorCode::backend_error);
             CHECK(ended_of(b) == std::optional<bool>(false));
             // Regression (Round 1 Review R1-1): b's EngineEnded came before `restarting`, and a requeue from its
             // sink went into the dying engine.

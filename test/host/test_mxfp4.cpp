@@ -332,7 +332,7 @@ TEST_SUITE("mxfp4") {
         auto k = hd::make_mxfp4_kernel(layout(), pool_of(14), kMaxRows);
         const auto want = run(*k, layer, b);
         th::Slots slots(
-            {hd::mxfp4_record_bytes, [layer](int e) { return th::Mxfp4Records::get().record(layer, e); }},
+            {hd::mxfp4_record_bytes, [](int e) { return th::Mxfp4Records::get().record(layer, e); }},
             th::mxfp4_experts);
         th::Rng rng(962);
         int same = 0;

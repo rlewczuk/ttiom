@@ -37,14 +37,14 @@ using TokenFn = std::function<std::int32_t(int stream, std::int64_t position)>;
 class Plan {
 public:
     struct Entry {
-        std::optional<int> reset;  // a reset(session) entry; else a step of `parts`
-        std::vector<Part> parts;
+        std::optional<int> reset{};  // a reset(session) entry; else a step of `parts`
+        std::vector<Part> parts{};
         ttiom::dense::Logits logits = ttiom::dense::Logits::None;
         // The step's per-row fields, owned.
-        std::vector<std::int32_t> tokens, sessions;
-        std::vector<std::int64_t> positions;
-        std::vector<ttiom::dense::Mode> modes;
-        std::vector<std::uint8_t> logit_rows;  // set only under Logits::All with an unmarked row
+        std::vector<std::int32_t> tokens{}, sessions{};
+        std::vector<std::int64_t> positions{};
+        std::vector<ttiom::dense::Mode> modes{};
+        std::vector<std::uint8_t> logit_rows{};  // set only under Logits::All with an unmarked row
     };
 
     explicit Plan(TokenFn tokens) : tokens_(std::move(tokens)) {}
@@ -73,7 +73,7 @@ struct LogitRows {
     Part part;
     std::int64_t first;  // the first row's position
     std::int64_t rows;
-    std::vector<std::uint32_t> bits;
+    std::vector<std::uint32_t> bits{};
 };
 struct Record {
     std::map<int, std::vector<LogitRows>> sessions;  // by Session, in step order

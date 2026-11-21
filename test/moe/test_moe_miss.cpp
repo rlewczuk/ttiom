@@ -617,7 +617,7 @@ TEST_CASE("MOE miss: the next step's leases take the released slots; a lingering
     rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
     rig.prepare();
     Driver d = rig.driver();
-    d.picks = [](int layer, std::int64_t pos, int j) { return (pos == 0 ? 60 : 70) + (2 * (j % 3)); };
+    d.picks = [](int /*layer*/, std::int64_t pos, int j) { return (pos == 0 ? 60 : 70) + (2 * (j % 3)); };
     d.run(Mode::Decode, 0, 1);
     std::vector<ttiom::HostSlot> released;
     for (const int e : {60, 62, 64}) {

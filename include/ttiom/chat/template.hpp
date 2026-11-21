@@ -30,12 +30,12 @@ struct ToolCall {
 };
 struct Message {
     Role role;
-    std::vector<Block> content;            // a string is one text block
-    std::optional<std::string> reasoning;  // assistant; missing and empty render alike
-    std::vector<ToolCall> tool_calls;      // assistant
-    std::string tool_call_id;              // tool
-    ordered_json tools, response_format;   // per message, as encoding.py (null: none); the APIs use Chat's
-    std::optional<Task> task;
+    std::vector<Block> content{};             // a string is one text block
+    std::optional<std::string> reasoning{};   // assistant; missing and empty render alike
+    std::vector<ToolCall> tool_calls{};       // assistant
+    std::string tool_call_id{};               // tool
+    ordered_json tools{}, response_format{};  // per message, as encoding.py (null: none); the APIs use Chat's
+    std::optional<Task> task{};
 };
 enum class Mode : std::uint8_t { chat, thinking };
 struct ToolChoice {

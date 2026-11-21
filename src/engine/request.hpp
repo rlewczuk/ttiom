@@ -31,12 +31,12 @@ enum class Kind : std::uint8_t { generate, score };
 struct Request {
     std::string id;
     Kind kind = Kind::generate;
-    protocol::Prompt prompt;           // a generate's
-    std::vector<std::int32_t> tokens;  // a score's
-    Sampling sampling;
+    protocol::Prompt prompt{};           // a generate's
+    std::vector<std::int32_t> tokens{};  // a score's
+    Sampling sampling{};
     bool asks_sampling = false;  // set temperature != 0, seed != 0, top_p != 1 or top_k != 0 (sampling_overridden)
-    std::optional<std::int64_t> max_tokens;
-    std::vector<std::string> stop;
+    std::optional<std::int64_t> max_tokens{};
+    std::vector<std::string> stop{};
     bool ignore_eos = false;
     Clock::time_point arrived;
 };

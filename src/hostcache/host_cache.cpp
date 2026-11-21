@@ -75,7 +75,7 @@ struct Completion {
     ExpertIndex expert;
     Kind kind;
     ReadResult result;
-    std::string refused;  // a refused submit: the Reader's reason
+    std::string refused{};  // a refused submit: the Reader's reason
 };
 
 // What the reads' done callbacks touch: it outlives the HostCache when a wave read completes late.

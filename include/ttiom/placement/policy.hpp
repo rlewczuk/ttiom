@@ -123,15 +123,15 @@ struct Tick {
 };
 
 struct Decisions {
-    std::vector<Promotion> promote;
-    std::vector<Eviction> evict;
-    std::vector<Prefetch> prefetch;     // executed by the Host Cache
-    std::vector<std::uint32_t> cancel;  // Promotion or Prefetch ids
-    std::vector<ExpertRef> admit;       // transient -> resident
-    std::vector<ExpertRef> host_evict;  // resident -> free
-    std::vector<ExpertRef> release;     // transient -> free, lingering until its slot is reused
-    std::vector<ExpertRef> tail_set;    // experts that become tail duplicates (docs/architecture.md § 10.3, Flags)
-    std::vector<ExpertRef> tail_clear;  // experts that stop being tail duplicates
+    std::vector<Promotion> promote{};
+    std::vector<Eviction> evict{};
+    std::vector<Prefetch> prefetch{};     // executed by the Host Cache
+    std::vector<std::uint32_t> cancel{};  // Promotion or Prefetch ids
+    std::vector<ExpertRef> admit{};       // transient -> resident
+    std::vector<ExpertRef> host_evict{};  // resident -> free
+    std::vector<ExpertRef> release{};     // transient -> free, lingering until its slot is reused
+    std::vector<ExpertRef> tail_set{};    // experts that become tail duplicates (docs/architecture.md § 10.3, Flags)
+    std::vector<ExpertRef> tail_clear{};  // experts that stop being tail duplicates
 };
 
 struct Placement {

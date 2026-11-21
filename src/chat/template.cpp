@@ -100,12 +100,12 @@ struct Seg {
 // A message after merge_tool_messages: user and tool messages carry content_blocks, the others their content.
 struct Turn {
     Role role;
-    std::vector<Seg> blocks;     // user
-    std::vector<Block> content;  // system, assistant, latest_reminder
-    std::optional<std::string> reasoning;
-    std::vector<ToolCall> tool_calls;
-    ordered_json tools, response_format;
-    std::optional<Task> task;
+    std::vector<Seg> blocks{};     // user
+    std::vector<Block> content{};  // system, assistant, latest_reminder
+    std::optional<std::string> reasoning{};
+    std::vector<ToolCall> tool_calls{};
+    ordered_json tools{}, response_format{};
+    std::optional<Task> task{};
     bool tools_gap = true, open = false;
     int index = -1, request_tools_from = -1;
 };

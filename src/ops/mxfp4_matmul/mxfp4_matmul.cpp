@@ -223,7 +223,10 @@ struct Mxfp4MatmulDeviceOperation {
                 p.grouped ? p.select_len : 0U,
                 shared ? 1U : 0U};
             ComputeConfigDescriptor cc{
-                .math_fidelity = MathFidelity::LoFi, .fp32_dest_acc_en = true, .math_approx_mode = false};
+                .math_fidelity = MathFidelity::LoFi,
+                .fp32_dest_acc_en = true,
+                .unpack_to_dest_mode = {},
+                .math_approx_mode = false};
             cc.unpack_to_dest_mode.assign(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
             cc.unpack_to_dest_mode[cb_part] = UnpackToDestMode::UnpackToDestFp32;
             compute.config = cc;

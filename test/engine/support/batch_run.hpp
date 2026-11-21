@@ -164,8 +164,8 @@ struct Rig {
     std::string name;                     // the kept lines' directory prefix
     std::vector<std::string> args;        // the engine's, sessions included
     std::vector<std::string> repro_args;  // added for batch_repro (reproducible=true)
-    std::vector<Ids> prompts;
-    std::vector<double> start_s;
+    std::vector<Ids> prompts{};
+    std::vector<double> start_s{};
     int tokens = 0;        // batch_concurrent and batch_repro
     int short_tokens = 0;  // batch_queue and batch_cancel
     int cancel_after = 0;  // batch_cancel: the cancel follows this many tokens of the cancelled request

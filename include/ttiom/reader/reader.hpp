@@ -46,14 +46,14 @@ struct ReadRequest {
     std::function<void(const ReadResult&)> done;  // on a pool thread, once, when no part is in flight; must not block
 };
 
-struct ReaderConfig {                                 // the reader.* keys (§ 10.9)
-    std::vector<int> cpus;                            // reader.cpus; empty: unpinned
-    std::vector<std::pair<std::string, int>> depth;   // reader.depth: per whole disk name; empty: "auto"
-    std::uint64_t part_bytes = 4 << 20;               // reader.part_kib × 1024, floored to whole 4 KiB pages
-    int engram_drive_depth = 0;                       // reader.engram_drive_depth; 0: "auto"
-    std::vector<std::filesystem::path> replica_dirs;  // reader.replica_dirs (REPLICAS)
-    bool round_robin = false;                         // reader.replica_choice (REPLICAS)
-    int demand_split = 1;                             // reader.demand_split (REPLICAS)
+struct ReaderConfig {                                   // the reader.* keys (§ 10.9)
+    std::vector<int> cpus{};                            // reader.cpus; empty: unpinned
+    std::vector<std::pair<std::string, int>> depth{};   // reader.depth: per whole disk name; empty: "auto"
+    std::uint64_t part_bytes = 4 << 20;                 // reader.part_kib × 1024, floored to whole 4 KiB pages
+    int engram_drive_depth = 0;                         // reader.engram_drive_depth; 0: "auto"
+    std::vector<std::filesystem::path> replica_dirs{};  // reader.replica_dirs (REPLICAS)
+    bool round_robin = false;                           // reader.replica_choice (REPLICAS)
+    int demand_split = 1;                               // reader.demand_split (REPLICAS)
     // reader_cpus_ignored, reader_uncalibrated (a drive without a calibration entry): at most one each per Reader.
     std::function<void(std::string_view code, std::string_view message)> warn{};
 };
@@ -72,8 +72,8 @@ struct PartRead {
 };
 
 struct ReaderFiles {
-    std::vector<std::filesystem::path> coded, host;  // the copies of each pack; host empty without a Host Pack
-    std::filesystem::path engram;                    // engram.gguf; empty: no Engram cap
+    std::vector<std::filesystem::path> coded{}, host{};  // the copies of each pack; host empty without a Host Pack
+    std::filesystem::path engram{};                      // engram.gguf; empty: no Engram cap
     std::filesystem::path sysfs = "/sys";
     // Test seams: the part's I/O on its pool thread (empty: file.read(offset, dst)), and a monotonic clock in seconds
     // (empty: steady_clock) for the latencies and the measured rate.

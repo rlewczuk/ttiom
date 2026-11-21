@@ -243,6 +243,9 @@ TEST_SUITE("hostform") {
     // 64 splits × 3 orders on a plain pool and on a jittered one: 384 jobs of 4 rows, ~ms each, each against the
     // 14-worker pool's bits. 4 workers, not 14: every wait in a job spins without yielding, and under CPU load 14
     // spinners starve the lander thread the job waits on (6.3 s a pool at load 19-27, 2.3 s on 4; ~1.1 s quiet both).
+    // Over 10 s when the CPUs are oversubscribed (2.4-2.7 s quiet; 3.3 s at load 27-32 with free CPUs, 7-8 s beside
+    // 3 spinning test_hostexp, 27-44 s at load 41-52): each job's handoffs (main, lander, workers) wait a scheduler
+    // slice; 2 workers were 1.3-1.6x slower and spin_us 0 no faster (Issue HOSTFORM-ASCENDING-SUMS-SLOW-UNDER-LOAD).
     TEST_CASE("ascending-id sums: every Host/Offline split and arrival order gives the all-resident bits") {
         const th::Batch b = six_experts_batch();
         const std::vector<int> experts = experts_of(b);

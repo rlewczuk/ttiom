@@ -456,6 +456,29 @@ TEST_SUITE("fake_engine") {
         CHECK(r.final_of("a")["finish_reason"] == "cancel");
     }
 
+    TEST_CASE("startup: ignore_sigterm and ignore_eof keep it up; raw repeat writes one 1.1 MiB line") {
+        const std::int64_t repeat = 110 * 1024;  // "0123456789" x repeat: 1.1 MiB
+        const json rule = {
+            {"actions", json::array({{{"at", 1}, {"raw", {{"text", "0123456789"}, {"repeat", repeat}}}}})}};
+        const json script = {
+            {"startup", {{"ignore_sigterm", true}, {"ignore_eof", true}}}, {"rules", json::array({rule})}};
+        Fake f({set_script(script)});
+        f.wait(Stream::err, "ready");
+        f.send(generate("a", "hi"));
+        f.wait(Stream::out, "final", "a");
+        f.close();
+        f.process().signal(SIGTERM);
+        f.process().signal(SIGINT);
+        std::string long_line;
+        for (std::int64_t i = 0; i < repeat; ++i) {
+            long_line += "0123456789";
+        }
+        const Run r = f.finish({long_line}, Clock::now() + 400ms);  // the SIGKILL at the deadline ends it
+        CHECK(r.f.killed);
+        CHECK(r.f.exit_code == -SIGKILL);
+        CHECK(std::count_if(r.f.out.begin(), r.f.out.end(), [&](const auto& l) { return l.text == long_line; }) == 1);
+    }
+
     TEST_CASE("startup: exit 2 and exit 3 (the queued requests failed first)") {
         {
             Fake f({set_script({{"startup", {{"exit", {{"code", 2}, {"message", "bad key"}}}}}})});

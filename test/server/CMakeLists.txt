@@ -37,14 +37,23 @@ add_executable(test_server
         test_tls.cpp
         tls_cert.cpp
         tls_cert.hpp
+        test_supervisor.cpp
 )
 
+# Parent death (test_supervisor.cpp): a process with a Supervisor that the test can SIGKILL.
+add_executable(ttiom_supervisor_parent supervisor_parent.cpp)
+target_link_libraries(ttiom_supervisor_parent PRIVATE ttiom_server)
+# Child setup (test_supervisor.cpp): records the child's /proc status just before it execs the fake.
+add_executable(ttiom_exec_status exec_status.cpp)
+
 # The process cases run build/ttiom-server through test/support/subprocess.hpp (from ttiom_test_main).
-add_dependencies(test_server ttiom-server ttiom_fake_engine)
+add_dependencies(test_server ttiom-server ttiom_fake_engine ttiom_supervisor_parent ttiom_exec_status)
 target_compile_definitions(test_server
     PRIVATE
         TTIOM_SERVER_BIN="$<TARGET_FILE:ttiom-server>"
         TTIOM_FAKE_ENGINE_BIN="$<TARGET_FILE:ttiom_fake_engine>"
+        TTIOM_SUPERVISOR_PARENT_BIN="$<TARGET_FILE:ttiom_supervisor_parent>"
+        TTIOM_EXEC_STATUS_BIN="$<TARGET_FILE:ttiom_exec_status>"
         TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
         TTIOM_PROJECT_VERSION="${PROJECT_VERSION}"
 )
@@ -60,3 +69,7 @@ ttiom_add_test(NAME host_server_config COMMAND test_server --test-suite=config L
 ttiom_add_test(NAME host_server_http COMMAND test_server --test-suite=http LABEL host)
 ttiom_add_test(NAME host_fake_engine COMMAND test_server --test-suite=fake_engine LABEL host)
 ttiom_add_test(NAME host_server_tls COMMAND test_server --test-suite=tls LABEL host)
+ttiom_add_test(NAME host_server_supervisor COMMAND test_server --test-suite=supervisor LABEL host)
+# Its timing bounds go through slack(), which sanitizer builds (TTIOM_TEST_TIMEOUT_FACTOR 3) must widen too.
+set_property(TEST host_server_supervisor APPEND PROPERTY ENVIRONMENT
+        "TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}")

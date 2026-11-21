@@ -38,6 +38,8 @@
 //                          cache_slots, startup_ms, protocol); admission, L and vocab follow them
 //   startup.exit           {"code": 2|3, "after_config": true, "message"}: exit instead of ready, with a fatal; 3
 //                          fails the queued requests first (after ready_ms)
+//   startup.ignore_sigterm SIGTERM and SIGINT are taken and dropped for the whole run, before ready too (false)
+//   startup.ignore_eof     stdin EOF does not end the process, which stays up idle (false)
 //   rules                  tried in order for each generate or count at arrival; the first that matches and is not
 //                          spent applies; no match is the default behaviour
 //
@@ -71,7 +73,7 @@
 //                                                      count and queued cancels; all: no output at all, stdin still
 //                                                      read and transcribed; watchdog: exit 5 after step_timeout_ms
 //   "emit": {"stream", "line": {...}}                  the JSON object written as given, not through serialize
-//   "raw": {"stream", "text"}                          a text line that is not JSON
+//   "raw": {"stream", "text", "repeat": 1}             a text line that is not JSON: text written repeat times
 //   "sleep_ms": n                                      a pause on this request's timeline
 // "stream" is "stdout" (default) or "stderr".
 //
@@ -128,6 +130,7 @@ struct Startup {
     bool never_ready = false;
     json ready = json::object();
     std::optional<StartupExit> exit{};
+    bool ignore_sigterm = false, ignore_eof = false;
 };
 
 struct ScriptToken {
@@ -145,9 +148,10 @@ struct Action {
     bool finals = true, fatal = true;
     int signo = 0;
     bool hang_all = false, watchdog = false;
-    bool to_stdout = true;  // emit, raw
-    json line{};            // emit
-    std::string text{};     // raw
+    bool to_stdout = true;    // emit, raw
+    json line{};              // emit
+    std::string text{};       // raw
+    std::int64_t repeat = 1;  // raw
     std::int64_t sleep_ms = 0;
 };
 

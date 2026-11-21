@@ -201,6 +201,7 @@ Action parse_action(const json& j, const std::string& path) {
             bad(x.at("text"), "not a one-line string");
         }
         a.text = *text;
+        a.repeat = x.integer("repeat", 1).value_or(1);
         x.done();
     }
     if (const auto ms = f.integer("sleep_ms", 0)) {
@@ -363,6 +364,8 @@ Startup parse_startup(const json& j, const std::string& path) {
             x.string("message").value_or("scripted startup exit")};
         x.done();
     }
+    s.ignore_sigterm = f.boolean("ignore_sigterm").value_or(false);
+    s.ignore_eof = f.boolean("ignore_eof").value_or(false);
     f.done();
     return s;
 }

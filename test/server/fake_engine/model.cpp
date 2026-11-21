@@ -362,7 +362,7 @@ private:
             sigaddset(&set, SIGINT);
             for (;;) {
                 int sig = 0;
-                if (sigwait(&set, &sig) == 0) {
+                if (sigwait(&set, &sig) == 0 && !opt_.script.startup.ignore_sigterm) {
                     const std::lock_guard lock(mutex_);
                     if (serving_) {
                         request_stop_locked();
@@ -527,6 +527,9 @@ private:
             if (n <= 0) {
                 break;
             }
+        }
+        if (opt_.script.startup.ignore_eof) {
+            return;
         }
         const std::lock_guard lock(mutex_);
         input_done_ = true;
@@ -1000,7 +1003,15 @@ private:
             }
             case Action::Kind::hang: hang(a.hang_all, a.watchdog); return;
             case Action::Kind::emit: out_.line(a.to_stdout, dump(a.line)); break;
-            case Action::Kind::raw: out_.line(a.to_stdout, a.text); break;
+            case Action::Kind::raw: {
+                std::string text;
+                text.reserve(a.text.size() * static_cast<std::size_t>(a.repeat));
+                for (std::int64_t i = 0; i < a.repeat; ++i) {
+                    text += a.text;
+                }
+                out_.line(a.to_stdout, text);
+                break;
+            }
             case Action::Kind::sleep: r.due += std::chrono::milliseconds(a.sleep_ms); break;
         }
         boundary(r);

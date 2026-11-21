@@ -145,7 +145,7 @@ def test_usage_help_exits_0_with_the_usage_on_stdout(machine, option):
     assert "usage: scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [ARGS...]" in result.stdout
     for text in ("--device", "--ram", "--timeout", "--wait", "3600", "600", "64", "70", "75", "124", "137"):
         assert text in result.stdout
-    for text in ("TTIOM_KILL_GRACE", "default 30 s"):
+    for text in ("TTIOM_KILL_GRACE", "default 30 s", "TTIOM_DEVICE_WAIT"):
         assert text in result.stdout
 
 
@@ -300,6 +300,55 @@ def test_lock_busy_exits_75_without_running_the_job(machine):
     assert not marker.exists()
     assert "device-run: waiting for device.lock" in result.stderr
     assert "device-run: device.lock busy" in result.stderr
+
+
+def busy_run(machine, *options, env=None):
+    """device-run --device with device.lock held elsewhere: (result, elapsed s, whether the job ran)."""
+    marker = machine.tmp / "ran"
+    with hold(machine.locks / "device.lock"):
+        start = time.monotonic()
+        result = machine.run("--device", *options, "--", "touch", str(marker), env=env)
+        elapsed = time.monotonic() - start
+    return result, elapsed, marker.exists()
+
+
+def test_lock_wait_default_comes_from_ttiom_device_wait(machine):
+    result, elapsed, ran = busy_run(machine, env=machine.env | {"TTIOM_DEVICE_WAIT": "1"})
+    assert result.returncode == 75
+    assert elapsed < 1.5
+    assert not ran
+    assert "device-run: waiting for device.lock (up to 1 s)" in result.stderr
+    assert "device-run: device.lock busy for 1 s; job not run" in result.stderr
+
+
+def test_lock_wait_option_wins_over_ttiom_device_wait(machine):
+    result, elapsed, ran = busy_run(machine, "--wait", "1", env=machine.env | {"TTIOM_DEVICE_WAIT": "600"})
+    assert result.returncode == 75
+    assert elapsed < 1.5
+    assert not ran
+    assert "device-run: device.lock busy for 1 s; job not run" in result.stderr
+
+
+@pytest.mark.parametrize(("in_file", "in_env"), [("1", None), ("600", "1")])
+def test_lock_wait_from_the_env_file_is_used_and_the_environment_wins(machine, in_file, in_env):
+    env_file = machine.tmp / "machine.env"
+    env_file.write_text(env_file.read_text() + f"TTIOM_DEVICE_WAIT={in_file}\n")
+    env = machine.env | ({"TTIOM_DEVICE_WAIT": in_env} if in_env else {})
+    result, elapsed, ran = busy_run(machine, env=env)
+    assert result.returncode == 75
+    assert elapsed < 1.5
+    assert not ran
+    assert "device-run: device.lock busy for 1 s; job not run" in result.stderr
+
+
+@pytest.mark.parametrize("wait", ["0", "x", "1.5", "-1"])
+def test_lock_wait_variable_that_is_not_a_positive_integer_exits_64_without_running_the_job(machine, wait):
+    marker = machine.tmp / "ran"
+    result = machine.run("--", "touch", str(marker), env=machine.env | {"TTIOM_DEVICE_WAIT": wait})
+    assert result.returncode == 64
+    assert result.stderr.startswith("device-run: ")
+    assert f"TTIOM_DEVICE_WAIT={wait}" in result.stderr
+    assert not marker.exists()
 
 
 def test_lock_device_is_held_while_waiting_for_ram(machine):

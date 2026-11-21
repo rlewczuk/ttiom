@@ -18,7 +18,8 @@
 # thread pools are RUN_SERIAL.
 #
 # Exit: 0 pass, 1 tests failed (or none matched), 2 configure/build failed,
-# 3 style, 64 usage or environment, 70 device reset failed, 75 device lock busy,
+# 3 style, 64 usage or environment, 70 device reset failed, 75 device lock busy (device-run's
+# wait: $TTIOM_DEVICE_WAIT, from machine.env or the environment, default 600 s),
 # 124 timeout. Full log: <build>/quickcheck.log, which starts with the 1-minute load and
 # the I/O pressure (/proc/pressure/io `full avg60`). Both at the start and at that moment
 # ("load X at start, Y now; io full avg60 A at start, B now", "?" when they cannot be
@@ -110,11 +111,13 @@ run_tests() {
 # fail LABEL STATUS: exit with quickcheck's code for device-run's STATUS. device-run
 # has already reset the device after a failed --device step.
 fail() {
-    local label=$1 st=$2 failed
+    local label=$1 st=$2 failed w
     show_tail 60
     case $st in
         124 | 137) echo "quickcheck: FAIL timeout after ${limit}s in the $label tests ($(times))"; exit 124 ;;
-        75) echo "quickcheck: FAIL device lock busy ($TTIOM_LOCK_DIR/device.lock; $(times))"; exit 75 ;;
+        75) # The wait device-run used, from its own message.
+            w=$(sed -n 's/^device-run: device\.lock busy for \([0-9]*\) s; job not run$/\1/p' "$build/quickcheck-$label.log")
+            echo "quickcheck: FAIL device lock busy for ${w:-?} s ($TTIOM_LOCK_DIR/device.lock; $(times))"; exit 75 ;;
         70) echo "quickcheck: FAIL device reset ($TTIOM_DEVICE_RESET)"; exit 70 ;;
         64) echo "quickcheck: FAIL $label tests: usage or environment (see the device-run: line)"; exit 64 ;;
         127) echo "quickcheck: FAIL $label tests: cannot run ctest"; exit 64 ;;

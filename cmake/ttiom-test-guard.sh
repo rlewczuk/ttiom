@@ -46,7 +46,10 @@
 # itself again through scripts/device-run with the test's locks, --timeout S and
 # --wait $TTIOM_TEST_LOCK_WAIT (default 300 s), so each test holds only its own
 # locks, and a failing device test gets its own reset. A lock that stays busy
-# fails the test (device-run's exit 75).
+# fails the test (device-run's exit 75). That per-test wait is explicit; its job-level
+# counterpart, device-run's default wait (for direct device-run calls, quickcheck and
+# fullcheck's jobs), is $TTIOM_DEVICE_WAIT (default 600 s, .cswd/machine.env or the
+# environment).
 
 set -u
 

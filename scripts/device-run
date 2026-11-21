@@ -14,17 +14,18 @@
 #                group, then SIGKILL after the grace ($TTIOM_KILL_GRACE, default 30 s);
 #                SIGTERM, SIGINT or SIGHUP to device-run stops it the same way; a timer
 #                killed before the limit is restarted for the time left
-#   --wait S     wait up to S seconds for each lock (default 600)
+#   --wait S     wait up to S seconds for each lock (default $TTIOM_DEVICE_WAIT, else 600)
 #   -h, --help   print this text
 #
-# Machine values come from $TTIOM_ENV, or else this checkout's .cswd/machine.env;
-# the environment wins. The job sees TTIOM_LOCKS_HELD (e.g. device,ram). A lock
-# listed there is not taken again, so a device-run inside a job does not wait for
-# its outer one, and only the run that took device.lock resets. When TTIOM_TMP_DIR
-# is set, the job's temp files go to this checkout's own directory: device-run
-# creates $TTIOM_TMP_DIR/<checkout dir name> and the job gets it as TMPDIR and as
-# OpenMPI's OMPI_MCA_btl_sm_backing_directory (unless set); scripts/clean-tmp
-# removes it.
+# Machine values (TTIOM_LOCK_DIR, TTIOM_DEVICE_RESET, TTIOM_KILL_GRACE,
+# TTIOM_DEVICE_WAIT, ...) come from $TTIOM_ENV, or else this checkout's
+# .cswd/machine.env; the environment wins. The job sees TTIOM_LOCKS_HELD (e.g.
+# device,ram). A lock listed there is not taken again, so a device-run inside a
+# job does not wait for its outer one, and only the run that took device.lock
+# resets. When TTIOM_TMP_DIR is set, the job's temp files go to this checkout's
+# own directory: device-run creates $TTIOM_TMP_DIR/<checkout dir name> and the job
+# gets it as TMPDIR and as OpenMPI's OMPI_MCA_btl_sm_backing_directory (unless
+# set); scripts/clean-tmp removes it.
 #
 # Exit: the job's status, or 124 after a timeout, 137 if the job had to be
 # killed, 128+N after signal N to device-run; 64 usage or environment,
@@ -61,7 +62,7 @@ die() { say "$*"; exit 64; }
 usage_line='usage: scripts/device-run [--device] [--ram] [--timeout S] [--wait S] -- CMD [ARGS...]'
 usage_error() { printf 'device-run: %s\n%s\n' "$1" "$usage_line" >&2; exit 64; }
 
-device='' ram='' limit=3600 wait=600
+device='' ram='' limit=3600 wait=''
 while :; do
     [ $# -gt 0 ] || usage_error "missing -- before the command"
     case $1 in
@@ -84,6 +85,10 @@ type -P -- "$1" >/dev/null || { say "cannot run $1: no such executable"; exit 12
 need() { [ -n "${!1:-}" ] || die "$1 is not set (.cswd/machine.env or the environment)"; }
 grace=${TTIOM_KILL_GRACE:-30}
 [[ $grace =~ ^[1-9][0-9]*$ ]] || die "TTIOM_KILL_GRACE=$grace: needs a positive integer of seconds"
+# Checked even when --wait is given, so a bad machine value fails on every call.
+default_wait=${TTIOM_DEVICE_WAIT:-600}
+[[ $default_wait =~ ^[1-9][0-9]*$ ]] || die "TTIOM_DEVICE_WAIT=$default_wait: needs a positive integer of seconds"
+wait=${wait:-$default_wait}
 # Test hook only (python/tests/test_device_run.py): how many ms one of the seconds of --timeout,
 # --wait and the grace lasts. Messages still give the seconds as written.
 second_ms=${TTIOM_DEVICE_RUN_SECOND_MS:-1000}

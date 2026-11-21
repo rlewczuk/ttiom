@@ -165,7 +165,9 @@ ttiom_add_test(NAME engine_cancel COMMAND test_engine_model --test-case=cancel
 # the slot floor (startup_failed).
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_sessions4$'
-# Keeps the default cap and fill until OFFLINE-MISS/LINGERING-HITS-RESERVE: at 16 GiB without the fill run 1 ended in
+# Keeps the default cap and fill for time: at 16 GiB without the fill it passed in 629.0 s, +121 % (2026-11-21, a
+# one-off run with kRun 1300 s; runs 468.3 s, 135.9 s, 24.8 s; load 7.1 -> 13.2, I/O full avg60 3.4 -> 11.4); at
+# kRun 450 s run 1 is killed after 51 of a's 64 tokens. Before OFFLINE-MISS/LINGERING-HITS-RESERVE run 1 ended there in
 # 74 s with "no reserve slot in its class to lease" (b's chunk found every slot of a class taken by its lingering hits,
 # 2026-11-21). 284.3 s of device time at the default (2026-11-21; load 17.1 -> 10.6, I/O full avg60 12.1 -> 19.1);
 # before, 307.3 s (2026-11-21; load up to 68 from other Workers; the Host Cache fill runs beside the requests;

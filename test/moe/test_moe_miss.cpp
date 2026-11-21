@@ -785,3 +785,213 @@ TEST_CASE(
         CHECK(report.get().experts == rig->world.host_fill.size());
     }
 }
+
+namespace {
+
+// Only layer 39 has Cold picks, so its slots linger into the next step; reads complete at the Cold wait.
+void late_only(HostRig& rig) {
+    rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
+    rig.world.slot = [](int layer, int) { return layer < 39 ? 0 : -1; };
+}
+
+// Each row picks `set` rotated by its position.
+Picks set_of(std::array<int, kK> set) {
+    return [set](int, std::int64_t pos, int j) { return set.at(static_cast<std::size_t>((pos + j) % kK)); };
+}
+
+// Runs one step and returns layer 39's Cold rows as written to the staging.
+std::vector<float> late_y(HostRig& rig, const Picks& picks, Mode mode, std::int64_t pos, int rows) {
+    Driver d = rig.driver();
+    d.picks = picks;
+    std::vector<float> y;
+    d.after_cold = [&](int layer) {
+        if (layer == 39) {
+            const auto& s = rig.world.staging.at(rows > kDecodeRows ? kChunk : kDecodeRows);
+            y.assign(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(rows) * kDim));
+        }
+    };
+    d.run(mode, pos, rows);
+    return y;
+}
+
+// The second step's rows of the same two steps with layer 39's experts 56..66 all resident.
+std::vector<float> resident_late_y(const Picks& first, const Picks& second, Mode mode, int rows) {
+    HostRig rig;
+    late_only(rig);
+    rig.world.host_fill_loads =
+        loads({{39, 56}, {39, 58}, {39, 60}, {39, 61}, {39, 62}, {39, 63}, {39, 64}, {39, 65}, {39, 66}});
+    rig.prepare();
+    rig.land_fill(9);
+    late_y(rig, first, Mode::Decode, 0, 1);
+    std::vector<float> y = late_y(rig, second, mode, 1, rows);
+    CHECK(rig.submits(ByteClass::demand) == 0);
+    return y;
+}
+
+// Class 0 (even experts) of 3 slots, floor 1: step 1 leases 60, 62 and 64, which then linger.
+const std::array<int, kK> kFirst{60, 62, 64, 61, 63, 65};
+
+void forget_step(HostRig& rig) {
+    rig.world.log.clear();
+    rig.world.cold_runs.clear();
+    rig.world.end_waves_last.clear();
+}
+
+}  // namespace
+
+TEST_CASE("MOE miss: lingering hits that take every slot of a class: its Offline Expert waves on their slots") {
+    // The Spec's reproduction: step 2's 66 gets no lease; 60, 62 and 64 are this layer's touched host picks.
+    HostRig rig({3, 1}, {12, 2});
+    late_only(rig);
+    rig.prepare();
+    const Picks first = set_of(kFirst), second = set_of({60, 62, 64, 66, 63, 65});
+    late_y(rig, first, Mode::Decode, 0, 1);
+    const ttiom::HostSlot s60 = hc::must(rig.cache->find(39, 60));
+    forget_step(rig);
+    std::vector<float> y;
+    CHECK_NOTHROW(y = late_y(rig, second, Mode::Decode, 1, 1));
+    const auto& log = rig.world.log;
+    REQUIRE(rig.world.cold_runs.size() == 1);
+    const ColdRun& run = rig.world.cold_runs[0];
+    CHECK(run.waves == Pairs{{60, 66}});  // equal heat: ties to 60
+    CHECK(record_of(run, 66) == record_of(run, 60));
+    CHECK(rig.world.count("lease 39 66") == 1);  // it gives none
+    for (const int e : {60, 62, 64}) {
+        CHECK(rig.world.count("touch 39 " + std::to_string(e)) == 1);
+        CHECK(rig.world.count("demand 39 " + std::to_string(e)) == 0);
+    }
+    CHECK(with(log, "wave_read") == std::vector<std::string>{"wave_read 39 66"});
+    CHECK(index_in(log, "down_done 39 60") < index_in(log, "wave_read 39 66"));
+    REQUIRE(rig.world.end_waves_last.size() == kLayers);
+    const auto& last = rig.world.end_waves_last.back();
+    REQUIRE(last.size() == 1);
+    CHECK(last[0].first == s60);
+    CHECK(last[0].second.expert == 66);
+    CHECK_FALSE(rig.cache->find(39, 60).has_value());
+    CHECK(hc::must(rig.cache->find(39, 66)) == s60);
+    const auto& tiers = observed(rig, 1, 39).tiers;
+    CHECK(std::count(tiers.begin(), tiers.end(), Tier::offline) == 1);  // 66; the others are host
+    CHECK(y == resident_late_y(first, second, Mode::Decode, 1));
+}
+
+TEST_CASE("MOE miss: lingering hits that take every slot of a class, none below its Offline Experts: one chain") {
+    ttiom::perf::Breakdown bd({.timed = false, .now = &fake_now});
+    HostRig rig({3, 1}, {12, 2}, ttiom::MoeOptions{.breakdown = &bd});
+    late_only(rig);
+    const Picks first = set_of(kFirst);
+
+    SUBCASE("a decode step: 58 is read into 60's slot as the job starts, then 60 again after 58's last down block") {
+        rig.prepare();
+        late_y(rig, first, Mode::Decode, 0, 1);
+        const ttiom::HostSlot s60 = hc::must(rig.cache->find(39, 60));
+        const std::uint64_t reads = bd.totals().demand_reads;
+        forget_step(rig);
+        const Picks second = set_of({60, 62, 64, 58, 63, 65});
+        const std::vector<float> y = late_y(rig, second, Mode::Decode, 1, 1);
+        const auto& log = rig.world.log;
+        // Taken (its mark cleared) before the job starts, submitted right after its start returns.
+        CHECK(index_in(log, "wave_read 39 58") < index_in(log, "cold_start 39"));
+        CHECK(index_in(log, "cold_start 39") + 1 == index_in(log, "reader_submit 39 58"));
+        REQUIRE(rig.world.cold_runs.size() == 1);
+        const ColdRun& run = rig.world.cold_runs[0];
+        CHECK(run.waves == Pairs{{58, 60}});
+        CHECK(record_of(run, 58) == s60.data);
+        CHECK(record_of(run, 60) == s60.data);
+        CHECK(index_in(log, "down_done 39 58") < index_in(log, "wave_read 39 60"));
+        CHECK(with(log, "wave_read") == std::vector<std::string>{"wave_read 39 58", "wave_read 39 60"});
+        CHECK(with(log, "demand").empty());
+        const auto& tiers = observed(rig, 1, 39).tiers;
+        CHECK(std::count(tiers.begin(), tiers.end(), Tier::offline) == 1);  // 58; 60 stays host
+        CHECK(bd.totals().demand_reads == reads + 2);                       // 58's and 60's re-read
+        const auto& last = rig.world.end_waves_last.back();
+        REQUIRE(last.size() == 1);
+        CHECK(last[0].first == s60);
+        CHECK(last[0].second.expert == 60);
+        CHECK(hc::must(rig.cache->find(39, 60)) == s60);
+        CHECK_FALSE(rig.cache->find(39, 58).has_value());
+        CHECK(y == resident_late_y(first, second, Mode::Decode, 1));
+    }
+    SUBCASE("the job's start throws: the early read of 58 is never submitted, 60's mark is set again") {
+        rig.prepare();
+        late_y(rig, first, Mode::Decode, 0, 1);
+        const ttiom::HostSlot s60 = hc::must(rig.cache->find(39, 60));
+        forget_step(rig);
+        const std::size_t submitted = rig.reads.submitted().size();
+        rig.world.throw_cold_start_at = 39;
+        CHECK_THROWS_AS(late_y(rig, set_of({60, 62, 64, 58, 63, 65}), Mode::Decode, 1, 1), std::invalid_argument);
+        CHECK(rig.world.count("wave_read 39 58") == 1);  // its request was taken, then dropped
+        CHECK(rig.world.count("reader_submit 39 58") == 0);
+        CHECK(rig.world.count("cold_start 39") == 0);
+        CHECK(rig.reads.submitted().size() == submitted);  // nothing in flight into 60's slot or into MoeStep
+        CHECK(rig.cache->landed(s60).load());
+    }
+    SUBCASE("a 32-row step: each Offline Expert read once, plus the one re-read of 60") {
+        rig.prepare();
+        late_y(rig, first, Mode::Decode, 0, 1);
+        forget_step(rig);
+        const Picks second = set_of({60, 62, 64, 56, 58, 66});
+        const std::vector<float> y = late_y(rig, second, Mode::Decode, 1, 32);
+        const auto& log = rig.world.log;
+        // Taken (its mark cleared) before the job starts, submitted right after its start returns.
+        CHECK(index_in(log, "wave_read 39 56") < index_in(log, "cold_start 39"));
+        CHECK(index_in(log, "cold_start 39") + 1 == index_in(log, "reader_submit 39 56"));
+        REQUIRE(rig.world.cold_runs.size() == 1);
+        CHECK(rig.world.cold_runs[0].waves == Pairs{{56, 58}, {58, 60}, {60, 66}});
+        for (const int e : {56, 58, 66}) {
+            CAPTURE(e);
+            const std::string E = "39 " + std::to_string(e);
+            CHECK(rig.world.count("demand " + E) + rig.world.count("wave_read " + E) == 1);
+        }
+        CHECK(rig.world.count("wave_read 39 60") == 1);
+        CHECK(with(log, "wave_read").size() == 4);
+        CHECK(y == resident_late_y(first, second, Mode::Decode, 32));
+    }
+    SUBCASE("a chunk step: no resident changes, nothing admitted") {
+        rig.world.host_fill_loads = loads({{39, 71}});  // class 1
+        rig.prepare();
+        rig.land_fill(1);
+        late_y(rig, first, Mode::Decode, 0, 1);
+        const ttiom::HostSlot s71 = hc::must(rig.cache->find(39, 71));
+        CHECK(rig.cache->state(s71) == State::resident);
+        forget_step(rig);
+        const Picks second = set_of({60, 62, 64, 56, 58, 66});
+        std::vector<float> y;
+        CHECK_NOTHROW(y = late_y(rig, second, Mode::Prefill, 1, 40));
+        CHECK(rig.world.cold_runs.at(0).waves == Pairs{{56, 58}, {58, 60}, {60, 66}});
+        CHECK(hc::must(rig.cache->find(39, 71)) == s71);
+        CHECK(rig.cache->state(s71) == State::resident);
+        CHECK(rig.world.host_applied.back().admit.empty());
+        CHECK(rig.cache->transients().empty());
+        CHECK(y == resident_late_y(first, second, Mode::Prefill, 40));
+    }
+    SUBCASE("a pinned lingering slot is no head: 66 goes after 62") {
+        rig.prepare();
+        late_y(rig, first, Mode::Decode, 0, 1);
+        const ttiom::HostSlot s60 = hc::must(rig.cache->find(39, 60)), s62 = hc::must(rig.cache->find(39, 62));
+        rig.cache->pin(s60);
+        forget_step(rig);
+        const Picks second = set_of({60, 62, 64, 66, 63, 65});
+        const std::vector<float> y = late_y(rig, second, Mode::Decode, 1, 1);
+        CHECK(rig.world.cold_runs.at(0).waves == Pairs{{62, 66}});
+        CHECK(hc::must(rig.cache->find(39, 60)) == s60);
+        CHECK(hc::must(rig.cache->find(39, 66)) == s62);
+        rig.cache->unpin(s60);
+        CHECK(y == resident_late_y(first, second, Mode::Decode, 1));
+    }
+}
+
+TEST_CASE("MOE miss: a class that leases nothing and has no head is still a logic_error naming the expert") {
+    HostRig rig({3, 1}, {12, 2});
+    late_only(rig);
+    rig.prepare();
+    late_y(rig, set_of(kFirst), Mode::Decode, 0, 1);
+    for (const int e : {60, 62, 64}) {
+        rig.cache->pin(hc::must(rig.cache->find(39, e)));
+    }
+    try {
+        late_y(rig, set_of({60, 62, 64, 66, 63, 65}), Mode::Decode, 1, 1);
+        FAIL("no error");
+    } catch (const std::logic_error& err) {
+        CHECK(std::string(err.what()) == "MoeStep: layer 39 expert 66: no reserve slot in its class to lease");
+    }
+}

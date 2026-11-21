@@ -76,6 +76,7 @@ public:
     virtual ~HostSeam() = default;
     virtual std::optional<HostSlot> find(int layer, int expert) const = 0;
     virtual HostCache::State state(const HostSlot&) const = 0;
+    virtual std::uint8_t flags(const HostSlot&) const = 0;
     virtual bool failed(const HostSlot&) const = 0;
     virtual const std::atomic<bool>& landed(const HostSlot&) const = 0;
     virtual void demand(const HostSlot&) = 0;

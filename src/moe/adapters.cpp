@@ -138,6 +138,7 @@ public:
         records_(std::move(records)), experts_(experts), reads_(reads), cache_(budget, records_, reads, config) {}
     std::optional<HostSlot> find(int layer, int expert) const override { return cache_.find(layer, expert); }
     HostCache::State state(const HostSlot& s) const override { return cache_.state(s); }
+    std::uint8_t flags(const HostSlot& s) const override { return cache_.flags(s); }
     bool failed(const HostSlot& s) const override { return cache_.failed(s); }
     const std::atomic<bool>& landed(const HostSlot& s) const override { return cache_.landed(s); }
     void demand(const HostSlot& s) override { cache_.demand(s); }

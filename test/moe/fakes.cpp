@@ -79,6 +79,9 @@ public:
         if (layer_ >= 0) {
             throw std::logic_error("FakeCold: start while a run is in flight");
         }
+        if (layer == w_.throw_cold_start_at) {
+            throw std::invalid_argument("FakeCold: start refuses the plan");  // as HostKernel::start's plan checks
+        }
         w_.add("cold_start " + std::to_string(layer));
         times_.start = times_.first_task = w_.now();
         w_.cold_runs.push_back(
@@ -226,6 +229,7 @@ public:
     std::optional<HostSlot> find(int layer, int expert) const override {
         return w_.host_state(layer, expert) ? std::optional<HostSlot>(fake_slot(layer, expert)) : std::nullopt;
     }
+    std::uint8_t flags(const HostSlot&) const override { return 0; }
     HostCache::State state(const HostSlot& s) const override {
         const std::size_t i = fake_index(s);
         return w_.host_state(static_cast<int>(i / 384), static_cast<int>(i % 384)).value_or(HostCache::State::free);
@@ -360,6 +364,7 @@ public:
     ~LoggingHost() override { rig_.cache = nullptr; }
     std::optional<HostSlot> find(int layer, int expert) const override { return cache_.find(layer, expert); }
     HostCache::State state(const HostSlot& s) const override { return cache_.state(s); }
+    std::uint8_t flags(const HostSlot& s) const override { return cache_.flags(s); }
     bool failed(const HostSlot& s) const override { return cache_.failed(s); }
     const std::atomic<bool>& landed(const HostSlot& s) const override { return cache_.landed(s); }
     void demand(const HostSlot& s) override {

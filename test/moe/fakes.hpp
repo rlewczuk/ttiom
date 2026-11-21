@@ -93,6 +93,7 @@ struct World {
     int cold_run_ms = 0;            // FakeCold's wait sleeps this long
     int throw_write_picks_at = -1;  // FakeHot's write_picks throws at this layer
     int throw_observe_at = -1;      // RecordingPolicy's observe throws at this layer
+    int throw_cold_start_at = -1;   // FakeCold's start throws std::invalid_argument at this layer, before y is written
     std::function<std::chrono::steady_clock::time_point()> now = [] { return std::chrono::steady_clock::now(); };
     std::uint32_t next_result_id = 1;  // each commit() returns one Result with the next id
     bool commit_results = true;

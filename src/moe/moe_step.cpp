@@ -33,6 +33,9 @@ using Clock = std::chrono::steady_clock;
 constexpr std::size_t kDim = 5120;
 constexpr int kMaxPasses = 8;
 constexpr int kSessions = 32;  // docs/architecture.md § 8.2: Session indices 0..31
+// A wave read the Host Cache or the Reader refused: settled as failed, no byte read.
+constexpr reader::ReadResult kRefusedRead{
+    .ticket = 0, .status = reader::ReadResult::Status::failed, .bytes = 0, .queue_ms = 0.0, .read_ms = 0.0};
 
 void check_session(int session, const char* where) {
     if (session < 0 || session >= kSessions) {
@@ -89,13 +92,15 @@ struct MoeStep::Impl {
     std::vector<float> weights;
     std::vector<std::uint8_t> on_device;
     std::vector<placement::Tier> tiers;   // per pick: the split's, then the skip hook's
-    std::vector<std::uint8_t> pick_wait;  // per pick: 1 if its record is not in RAM yet (offline, or host and loading)
+    std::vector<std::uint8_t> pick_wait;  // per pick, the skip hook's: 1 if its record is not in RAM yet
     // The layer's split, per expert (docs/architecture.md § 10.6 step 5.1), reset through `distinct`.
     struct Split {
         placement::Tier tier = placement::Tier::device;
         bool seen = false;
-        bool join = false;    // host and loading: its read is joined
-        bool needed = false;  // a pick of it is not skipped
+        bool join = false;     // host and loading: its read is joined
+        bool touched = false;  // host and lingering: taken back by touch, a transient of this step
+        bool needed = false;   // a pick of it is not skipped
+        bool waits = false;    // its picks wait on its slot's mark: offline, joined, or a head re-read (case B)
         int device_slot = -1;
         HostSlot slot{};  // host: its slot; offline: its lease
     };
@@ -114,6 +119,7 @@ struct MoeStep::Impl {
     // done sets the slot's mark, and read after the wait.
     std::vector<Read> class_first, holders;
     std::vector<int> class_rest;
+    std::vector<Read> early;  // case B's first reads, one per class: read into a head's slot as the job starts
     std::vector<moe::Wave> plan;
     std::vector<host::WaveRead> wave_reads;
     struct WaveSlot {
@@ -121,7 +127,8 @@ struct MoeStep::Impl {
         int layer, expert;
         std::optional<reader::ReadResult> result;
     };
-    std::vector<WaveSlot> waves;
+    std::vector<WaveSlot> waves;  // the plan's reads by token, then from early_from on the early reads
+    std::size_t early_from = 0;
     std::vector<std::pair<HostSlot, placement::ExpertRef>> wave_last;  // each wave slot's last expert, for end_waves
     std::function<void(const dense::MoeInput&, std::span<placement::Tier>, std::span<const std::uint8_t>)>
         skip_observer;
@@ -260,6 +267,7 @@ struct MoeStep::Impl {
         class_rest.reserve(placement::kExperts);
         plan.reserve(placement::kExperts);
         wave_reads.reserve(placement::kExperts);
+        early.reserve(placement::kExperts);
         waves.reserve(placement::kExperts);
         wave_last.reserve(placement::kExperts);
         class_leases.assign(std::max<std::size_t>(1, host_budget.classes.size()), 0);
@@ -439,13 +447,15 @@ struct MoeStep::Impl {
                     x.join = st == HostCache::State::loading;
                     if (st == HostCache::State::free) {
                         host->touch(*h);  // lingering: a transient of this step again (decision 7)
+                        x.touched = true;
                     }
                 } else {
                     x.tier = placement::Tier::offline;
                 }
             }
+            x.waits = x.tier == placement::Tier::offline || x.join;
             tiers[i] = x.tier;
-            pick_wait[i] = x.tier == placement::Tier::offline || x.join ? 1 : 0;
+            pick_wait[i] = x.waits ? 1 : 0;
         }
     }
 
@@ -477,7 +487,7 @@ struct MoeStep::Impl {
             }
             const std::optional<HostSlot> s = host->lease(layer, e);
             if (!s) {
-                if (class_leases[c] == 0) {
+                if (class_leases[c] == 0 && !has_head(c)) {
                     throw std::logic_error(named(layer, e) + ": no reserve slot in its class to lease");
                 }
                 class_out[c] = 1;
@@ -501,12 +511,53 @@ struct MoeStep::Impl {
         }
     }
 
-    // Step 5.3's later waves, per class, over the leased slots: each later expert's picks read its chain's slot.
+    // A chain head of a class that leased nothing (LINGERING-HITS-RESERVE): this layer's touched host pick of the
+    // class, needed, not pinned (§ 10.3 decision 15: a pin keeps the bytes for an upload).
+    bool is_head(const Split& x, std::size_t c) const {
+        return x.touched && x.needed && x.slot.cls == c && (host->flags(x.slot) & HostCache::pinned) == 0;
+    }
+    bool has_head(std::size_t c) const {
+        return std::any_of(
+            distinct.begin(), distinct.end(), [&](int e) { return is_head(split[static_cast<std::size_t>(e)], c); });
+    }
+
+    // The chain heads of class c, which leased nothing, for its Offline Experts class_rest (ascending, not empty).
+    // A: the heads below class_rest's first, each with its own expert as the first wave. B (none below): the
+    // lowest-id head h takes class_rest's first e0 at once (an early read) and h follows in the chain, re-read.
+    void head_chains(std::size_t c) {
+        const int e0 = class_rest.front();
+        int h = -1;
+        for (const int e : distinct) {  // ascending since lease_and_read
+            const Split& x = split[static_cast<std::size_t>(e)];
+            if (!is_head(x, c)) {
+                continue;
+            }
+            h = h < 0 ? e : h;
+            if (e < e0) {
+                class_first.push_back({.slot = x.slot, .expert = e});
+            }
+        }
+        if (!class_first.empty()) {
+            return;
+        }
+        Split& hx = split[static_cast<std::size_t>(h)];
+        hx.waits = true;
+        split[static_cast<std::size_t>(e0)].slot = hx.slot;
+        early.push_back({.slot = hx.slot, .expert = e0});
+        class_first.push_back({.slot = hx.slot, .expert = e0});
+        class_rest.erase(class_rest.begin());
+        class_rest.insert(std::lower_bound(class_rest.begin(), class_rest.end(), h), h);
+    }
+
+    // Step 5.3's later waves, per class, over the leased slots, or over the heads of a class that leased nothing:
+    // each later expert's picks read its chain's slot.
     void plan_layer_waves(int layer) {
         plan.clear();
         wave_reads.clear();
         waves.clear();
         wave_last.clear();
+        early.clear();
+        early_from = 0;
         if (rest.empty()) {
             return;
         }
@@ -528,6 +579,9 @@ struct MoeStep::Impl {
                 if ((host_budget.record_class.empty() ? 0 : host_budget.record_class[record]) == c) {
                     class_rest.push_back(e);
                 }
+            }
+            if (class_first.empty()) {
+                head_chains(c);
             }
             moe::plan_waves(class_first, class_rest, layer_heat, holders, plan);
         }
@@ -551,31 +605,50 @@ struct MoeStep::Impl {
                 it->second = last;
             }
         }
+        early_from = waves.size();
+        for (const Read& r : early) {
+            waves.push_back({.slot = r.slot, .layer = layer, .expert = r.expert, .result = std::nullopt});
+        }
     }
 
-    // WaveReads::submit, on a pool worker once the wave's after has done its last down block: never blocks, never
-    // throws. A refused read settles as failed (its mark set), so the job ends and check_reads reports it.
+    // WaveReads::submit, on a pool worker once the wave's after has done its last down block.
     static void submit_wave(void* ctx, const host::WaveRead& w) {
-        Impl& m = *static_cast<Impl*>(ctx);
-        WaveSlot& v = m.waves[static_cast<std::size_t>(w.token)];
-        const reader::ReadResult failed{
-            .ticket = 0, .status = reader::ReadResult::Status::failed, .bytes = 0, .queue_ms = 0.0, .read_ms = 0.0};
-        std::function<void(const reader::ReadResult&)> done;
+        static_cast<Impl*>(ctx)->submit_read(static_cast<std::size_t>(w.token), *w.mark);
+    }
+
+    // waves[i]'s read: never blocks, never throws. A refused read settles as failed (its mark set), so the job ends
+    // and check_reads reports it.
+    void submit_read(std::size_t i, std::atomic<bool>& mark) {
+        if (std::optional<reader::ReadRequest> q = take_read(i, mark)) {
+            send_read(i, std::move(*q));
+        }
+    }
+
+    // waves[i]'s request; wave_read clears the slot's mark. Refused: waves[i] settles as failed, its mark set.
+    std::optional<reader::ReadRequest> take_read(std::size_t i, std::atomic<bool>& mark) {
+        WaveSlot& v = waves[i];
         try {
-            reader::ReadRequest q = m.host->wave_read(v.slot, v.layer, v.expert);
-            done = std::move(q.done);
+            return host->wave_read(v.slot, v.layer, v.expert);
+        } catch (...) {
+            v.result = kRefusedRead;
+            mark.store(true, std::memory_order_release);
+            return std::nullopt;
+        }
+    }
+
+    // Submits take_read's request q of waves[i]; a refused submit settles it as failed through q's done.
+    void send_read(std::size_t i, reader::ReadRequest q) {
+        WaveSlot& v = waves[i];
+        const std::function<void(const reader::ReadResult&)> done = std::move(q.done);
+        try {
             q.done = [&v, done](const reader::ReadResult& r) {
                 v.result = r;
                 done(r);
             };
-            m.wave_reader->submit(std::move(q));
+            wave_reader->submit(std::move(q));
         } catch (...) {
-            v.result = failed;
-            if (done) {
-                done(failed);
-            } else {
-                w.mark->store(true, std::memory_order_release);
-            }
+            v.result = kRefusedRead;
+            done(kRefusedRead);
         }
     }
 
@@ -632,7 +705,7 @@ struct MoeStep::Impl {
                     case placement::Tier::offline: {
                         host::ColdPick p{
                             .row = r, .expert = e, .weight = w, .group = row_session[r], .record = x.slot.data};
-                        if (pick_wait[i] != 0) {
+                        if (x.waits) {
                             p.landed = &host->landed(x.slot);
                         }
                         cold_picks.push_back(p);
@@ -698,15 +771,38 @@ struct MoeStep::Impl {
             x[i] = static_cast<float>(xh[i]);
         }
         perf::mark(bd(), in.layer, perf::Event::pool_start);
+        // Case B's early reads: wave_read clears the slot's mark before the job can see it (their picks wait on it).
+        // They are submitted only once the job has started, so a start that throws leaves none in flight into the
+        // slot or into waves: their marks are set again, the slots' bytes untouched.
+        std::vector<std::pair<std::size_t, reader::ReadRequest>> taken;
+        taken.reserve(waves.size() - early_from);
+        const auto mark_of = [this](std::size_t i) -> std::atomic<bool>& {
+            return const_cast<std::atomic<bool>&>(host->landed(waves[i].slot));
+        };
+        for (std::size_t i = early_from; i < waves.size(); ++i) {
+            if (std::optional<reader::ReadRequest> q = take_read(i, mark_of(i))) {
+                taken.emplace_back(i, std::move(*q));
+            }
+        }
         const int spin = in.step.mode == dense::Mode::Prefill ? -1 : options.decode_spin_us;
-        cold->start(
-            in.layer,
-            std::span<const float>(x).first(valid),
-            in.rows,
-            cold_picks,
-            std::span(y).first(valid),
-            spin,
-            wave_reads.empty() ? host::WaveReads{} : host::WaveReads{wave_reads, &submit_wave, this});
+        try {
+            cold->start(
+                in.layer,
+                std::span<const float>(x).first(valid),
+                in.rows,
+                cold_picks,
+                std::span(y).first(valid),
+                spin,
+                wave_reads.empty() ? host::WaveReads{} : host::WaveReads{wave_reads, &submit_wave, this});
+        } catch (...) {
+            for (const auto& e : taken) {
+                mark_of(e.first).store(true, std::memory_order_release);
+            }
+            throw;
+        }
+        for (auto& e : taken) {
+            send_read(e.first, std::move(e.second));
+        }
     }
 
     void hot_phase(const dense::MoeDeviceInput& in) {

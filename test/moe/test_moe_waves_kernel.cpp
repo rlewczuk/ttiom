@@ -258,6 +258,51 @@ TEST_CASE("waves on the IQ2_XS kernel: all Offline in waves and lingering hits g
     CHECK(k.rig.world.count("wave_read 0 12") == 1);
 }
 
+TEST_CASE("waves on the IQ2_XS kernel: lingering hits that take every slot of the class are the chain heads") {
+    // Step 1 of a 3-slot class: 1, 3 and 6 leased, then 8, 11 and 14 in waves, which linger. Step 2 touches all three.
+    const std::array<int, kK> first{1, 3, 6, 8, 11, 14};
+    struct Case {
+        std::array<int, kK> second;
+        std::vector<int> reads;                   // the wave reads
+        std::vector<std::pair<int, int>> chains;  // end_waves: (the head's step-1 expert, its slot's last expert)
+    };
+    const std::array<Case, 2> cases{{
+        {{8, 11, 14, 12, 13, 15}, {12, 13, 15}, {{8, 15}, {11, 13}}},  // A: heads 8 and 11 (14 is not below 12)
+        {{8, 11, 14, 2, 5, 9}, {2, 5, 8, 9}, {{8, 9}}},                // B: 2 into 8's slot at once, 8 re-read
+    }};
+    for (const Case& c : cases) {
+        CAPTURE(c.second[3]);
+        const Picks picks = picks_of(first, c.second);
+        const std::vector<float> want = resident_y(c.second, picks, 10);
+        for (const std::uint64_t seed : {31, 32, 33}) {
+            CAPTURE(seed);
+            KernelRig k(3, 1, seed);
+            k.rig.prepare();
+            step_y(k.rig, picks, 0);
+            std::vector<std::pair<int, ttiom::HostSlot>> slots;
+            for (const int e : {8, 11, 14}) {
+                slots.emplace_back(e, ttiom::test::hostcache::must(k.rig.cache->find(0, e)));
+                CHECK(k.rig.cache->state(slots.back().second) == ttiom::HostCache::State::free);  // lingering
+            }
+            k.rig.world.log.clear();
+            CHECK(th::same_bits(step_y(k.rig, picks, 10), want));
+            const auto reads = with_prefix(k.rig.world.log, "wave_read 0 ");
+            CHECK(reads.size() == c.reads.size());
+            for (const int e : c.reads) {
+                CHECK(k.rig.world.count("wave_read 0 " + std::to_string(e)) == 1);
+            }
+            const auto& last = k.rig.world.end_waves_last.at(kLayers);  // step 2's layer 0
+            REQUIRE(last.size() == c.chains.size());
+            for (std::size_t i = 0; i < last.size(); ++i) {
+                const auto head =
+                    std::find_if(slots.begin(), slots.end(), [&](const auto& p) { return p.second == last[i].first; });
+                REQUIRE(head != slots.end());
+                CHECK(std::pair<int, int>{head->first, last[i].second.expert} == c.chains[i]);
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv) {
     if (const char* missing = hd::missing_cpu_feature(hd::detect_cpu_features())) {
         std::cerr << "skipped: the CPU lacks " << missing << ", which the IQ2_XS kernel needs\n";

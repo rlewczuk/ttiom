@@ -645,8 +645,7 @@ TEST_CASE("sessions4") {
     const auto t0 = std::filesystem::file_time_type::clock::now();
     const std::vector<ttiom::TokenId> passage = passage_ids(model_tokenizer(model), passage_text(TTIOM_SOURCE_DIR));
     // Static placement (reproducible): the alone and shared runs have the same Hot set (plan decision 1). The default
-    // cap and fill until OFFLINE-MISS/LINGERING-HITS-RESERVE: at 16 GiB without the fill, b's chunk found every slot of
-    // a class taken by its lingering hits ("no reserve slot in its class to lease").
+    // cap and fill for time: at 16 GiB without the fill run 1 takes ≈ 470 s, past kRun (test/engine/CMakeLists.txt).
     std::vector<std::string> args{
         "--model-dir",
         model.string(),

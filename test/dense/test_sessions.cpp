@@ -215,8 +215,8 @@ TEST_CASE("Plan: case 1's and case 2's plans and their alone plans pass check_st
     CHECK(m2.logit_rows[17] == 0);
 }
 
-// Spec § Case 1. 18.5 s quiet: one 40-layer open (12.8 s), the plan's eager and traced passes (3.4 s) and the four
-// alone runs (2.3 s).
+// Spec § Case 1. 20.2 s at io full avg60 5-9 (2026-11-21): one 40-layer open (14.3 s), the plan's eager and traced
+// passes (3.5 s) and the four alone runs (2.3 s).
 TEST_CASE("Case 1: 4 Sessions in mixed steps: traced = eager, and each Session the same bits as alone in slot 3 - s") {
     Rig rig(4);
     LayerStack& stack = *rig.stack;

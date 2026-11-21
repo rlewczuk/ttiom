@@ -2,6 +2,8 @@
 
 #include <doctest/doctest.h>
 
+#include <array>
+#include <bitset>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -47,6 +49,23 @@ std::vector<Named> batches() {
 th::Batch every_third_expert(th::Batch b) {
     std::erase_if(b.picks, [](const ColdPick& p) { return p.expert % 3 != 0; });
     return b;
+}
+
+// Keeps every 3rd pick of each expert (its 1st, 4th, 7th, ...: 715 of prefill_batch's 2080).
+// Every expert keeps at least one row, so the run has the full batch's tasks per phase
+// (128 quantize, 576 gate/up, 80 down), with a third of the rows in gate/up and down.
+th::Batch every_third_pick_of_each_expert(th::Batch b) {
+    std::array<int, th::n_experts> seen{};
+    std::erase_if(b.picks, [&](const ColdPick& p) { return seen[static_cast<std::size_t>(p.expert)]++ % 3 != 0; });
+    return b;
+}
+
+std::bitset<th::n_experts> experts_of(const th::Batch& b) {
+    std::bitset<th::n_experts> s;
+    for (const ColdPick& p : b.picks) {
+        s.set(static_cast<std::size_t>(p.expert));
+    }
+    return s;
 }
 
 // 64-bit FNV-1a over y's bytes.
@@ -154,13 +173,20 @@ TEST_SUITE("determinism") {
         }
     }
 
-    // ~2.5 s quiet, 1.8-2.1 s in Quickchecks at load 8-12 beside other checkouts' (28.7 s when pinned to the first
-    // CPUs, unpinned since 003-SERVER/QUICKCHECK-SLOW-UNDER-CPU-LOAD-19); fewer runs or picks give fewer jittered
-    // orderings (002-ENGINE/HOSTEXP-DETERMINISM-FAST, 002-ENGINE/DETERMINISM-JITTER-UNDER-LOAD,
-    // 003-SERVER/DETERMINISM-JITTER-28S-IN-QUICKCHECK).
+    // In a Quickcheck 0.9 s at load 8 (io 33), 2.4 s at load 47 (io 0); 1.7-1.8 s in the suite at load 31-40 (io 0);
+    // with every pick 2.9-3.1 s at load 26-35 (io 0), 18.5 s in a Quickcheck at load 19 (io 3.3). Every 3rd pick of
+    // each expert keeps the tasks per phase, the 16 workers, the jitter and the 20 runs, which set the orderings; fewer
+    // runs or tasks give fewer (002-ENGINE/HOSTEXP-DETERMINISM-FAST, 002-ENGINE/DETERMINISM-JITTER-UNDER-LOAD,
+    // 003-SERVER/DETERMINISM-JITTER-28S-IN-QUICKCHECK, 003-SERVER/DETERMINISM-JITTER-18S-AT-LOAD-19).
     TEST_CASE("y is identical bit for bit over 20 runs with jittered task timing") {
         ThreadPool pool(th::pool_options(16, 2000, 200));
-        for (const auto& [name, b] : batches()) {
+        const th::Batch full = th::prefill_batch(501, 0.4);
+        const std::vector<Named> inputs = {
+            {"decode", th::decode_batch(500, 0.4)},
+            {"512 rows, every 3rd pick of each expert", every_third_pick_of_each_expert(full)}};
+        REQUIRE(experts_of(inputs[1].batch) == experts_of(full));
+        REQUIRE(experts_of(full).all());
+        for (const auto& [name, b] : inputs) {
             CAPTURE(name);
             ColdExpertFfn ffn(th::SyntheticModel::get().source(), pool, 512);
             std::vector<float> want(static_cast<std::size_t>(b.n_rows) * th::hidden);

@@ -25,7 +25,7 @@ def engine_bin() -> Path:
 SHORT = """
 import json, sys
 build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
-for event in ({"type": "config", "build": build, "config": {}}, {"type": "cache_loaded", "ms": 0.0},
+for event in ({"type": "config", "protocol": 2, "build": build, "config": {}}, {"type": "cache_loaded", "ms": 0.0},
               {"type": "ready", "startup_ms": 0.0}):
     print(json.dumps(event), file=sys.stderr, flush=True)
 top = [[i, -5.0] for i in range(64)]
@@ -51,7 +51,7 @@ def short_engine(tmp_path) -> Path:
 STUB_HEAD = """
 import json, sys
 build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
-for event in ({"type": "config", "build": build, "config": {}}, {"type": "cache_loaded", "ms": 0.0},
+for event in ({"type": "config", "protocol": 2, "build": build, "config": {}}, {"type": "cache_loaded", "ms": 0.0},
               {"type": "ready", "startup_ms": 0.0}):
     print(json.dumps(event), file=sys.stderr, flush=True)
 """

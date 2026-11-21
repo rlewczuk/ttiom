@@ -425,8 +425,9 @@ TEST_SUITE("sessions") {
             const std::string id = id_of(k);
             CAPTURE(id);
             Lines mine;
-            std::copy_if(
-                out.begin(), out.end(), std::back_inserter(mine), [&](const json& l) { return l.at("id") == id; });
+            std::copy_if(out.begin(), out.end(), std::back_inserter(mine), [&](const json& l) {
+                return l.at("id") == id && l.at("type") != "progress";
+            });
             REQUIRE(mine.size() == 21);
             CHECK(mine.back().at("type") == "final");
             CHECK(mine.back().at("finish_reason") == "length");

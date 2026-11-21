@@ -13,7 +13,7 @@
 #include <system_error>
 #include <utility>
 
-#include "engine/protocol.hpp"
+#include "ttiom/protocol/event.hpp"
 
 namespace ttiom::engine {
 
@@ -169,9 +169,7 @@ void ForeignOutput::drain() {
 }
 
 void write_diag_line(int fd, nlohmann::json fields, double t) {
-    fields["type"] = "diag";
-    fields["t"] = t;
-    const std::string line = protocol::event_line(fields);
+    const std::string line = protocol::serialize(protocol::DiagEvent{.t = t, .body = std::move(fields)});
     for (std::size_t at = 0; at < line.size();) {  // one write in practice: a line under PIPE_BUF is atomic
         const ssize_t n = ::write(fd, line.data() + at, line.size() - at);
         if (n < 0 && errno == EINTR) {

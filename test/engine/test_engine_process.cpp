@@ -37,6 +37,7 @@
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/fake_backend.hpp"
 #include "ttiom/engine/watchdog.hpp"
+#include "ttiom/protocol/event.hpp"
 
 using namespace std::chrono_literals;
 using nlohmann::json;
@@ -55,12 +56,21 @@ struct Outcome {
     std::vector<json> out, err;  // every line parsed
     Clock::time_point event{};   // the scenario's own instant: the signal, the close, the last line before the hang
     std::string parse_error;     // a line that is not JSON
+    std::string strict_error;    // a JSON line that is not a strict protocol line
 };
 
-json parse_line(const std::string& text, std::string& error) {
+// A JSON object, else `o.parse_error` is set; a strict protocol line of `stream`, else `o.strict_error` is set
+// (--print-config's config on stdout is checked without a stream).
+json parse_line(const std::string& text, ttiom::protocol::Stream stream, Outcome& o) {
     json j = json::parse(text, nullptr, false);
     if (j.is_discarded() || !j.is_object()) {
-        error = "not a JSON object: " + text;
+        o.parse_error = "not a JSON object: " + text;
+        return j;
+    }
+    const bool printed_config = stream == ttiom::protocol::Stream::out && j.value("type", "") == "config";
+    if (auto problem =
+            ttiom::test::engine::strict_problem(text, printed_config ? std::nullopt : std::optional(stream))) {
+        o.strict_error = std::move(*problem);
     }
     return j;
 }
@@ -69,10 +79,10 @@ Outcome collect(Subprocess& p, Clock::time_point deadline) {
     Outcome o;
     o.f = p.finish(deadline);
     for (const auto& l : o.f.out) {
-        o.out.push_back(parse_line(l.text, o.parse_error));
+        o.out.push_back(parse_line(l.text, ttiom::protocol::Stream::out, o));
     }
     for (const auto& l : o.f.err) {
-        o.err.push_back(parse_line(l.text, o.parse_error));
+        o.err.push_back(parse_line(l.text, ttiom::protocol::Stream::err, o));
     }
     return o;
 }
@@ -154,6 +164,30 @@ Outcome hang_scenario(const std::vector<std::string>& sets, const std::string& i
     return o;
 }
 
+// A hangs in its first step (step_timeout_ms 1000); once its admission's progress shows, in one write, 240 queued
+// requests and a cancel of each, while stdout is no longer read: the reader blocks on the full pipe holding
+// queue_mutex, the watchdog's fail() waits for it, and only the exit deadline ends the process. The event is the
+// write. (Written before A's admission, the flood would block the reader before any step, and nothing would fail.)
+Outcome deadline_scenario() {
+    Subprocess p(ttiom({"--fake-backend", "--set", "step_timeout_ms=1000", "--set", "fake.hang_at_step=0"}));
+    const auto deadline = Clock::now() + Subprocess::default_timeout();
+    p.write(generate("a", 8));
+    (void)p.wait_line(Subprocess::Stream::out, [](const std::string& l) { return is_type(l, "progress"); }, deadline);
+    p.hold_stdout();
+    std::string input;
+    for (int k = 0; k < 240; ++k) {
+        input += generate("q" + std::to_string(k), 8);
+    }
+    for (int k = 0; k < 240; ++k) {
+        input += json{{"type", "cancel"}, {"id", "q" + std::to_string(k)}}.dump() + "\n";
+    }
+    p.write(input);
+    const auto written = Clock::now();
+    Outcome o = collect(p, deadline);
+    o.event = written;
+    return o;
+}
+
 std::string temp_dir() {
     const char* tmp = std::getenv("TMPDIR");  // NOLINT(concurrency-mt-unsafe): nothing sets it meanwhile
     std::string templ = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/ttiom-process-XXXXXX";
@@ -208,6 +242,7 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
                  }
                  return hang_scenario({"sessions=8", "fake.step_ms=10", "fake.hang_at_step=20"}, input);
              }},
+            {"deadline", deadline_scenario},
             {"sigterm", after_first_token([](Subprocess& p) { p.signal(SIGTERM); })},
             {"stdout_closed", after_first_token([](Subprocess& p) { p.close_stdout(); })},
             {"eof", plain({"--fake-backend"}, generate("a", 4) + generate("b", 4))},
@@ -242,6 +277,7 @@ const Outcome& run(const std::string& name) {
     const Outcome& o = runs().at(name).get();
     MESSAGE(name << ": " << o.f.seconds << " s spawn to exit");
     REQUIRE_MESSAGE(o.parse_error.empty(), o.parse_error);
+    CHECK_MESSAGE(o.strict_error.empty(), o.strict_error);
     REQUIRE_FALSE(o.f.killed);
     return o;
 }
@@ -413,6 +449,15 @@ TEST_SUITE("process") {
         MESSAGE("hang_sessions: exit " << seconds(o.f.exited - o.event) << " s after the last event before the hang");
     }
 
+    TEST_CASE("exit deadline: a fail() blocked behind a full stdout pipe still exits 5, 5-10 s after the last line") {
+        const Outcome& o = run("deadline");
+        CHECK(o.f.exit_code == 5);
+        const double s = seconds(o.f.exited - o.event);
+        MESSAGE("deadline: exit " << s << " s after the write");
+        CHECK(s >= 5.0);
+        CHECK(s <= 10.0);
+    }
+
     TEST_CASE("throw: final error for running and queued requests, fatal backend_error, exit 4") {
         const Outcome& o = run("throw");
         CHECK(o.f.exit_code == 4);
@@ -489,6 +534,7 @@ TEST_SUITE("process") {
         REQUIRE(o.out.size() == 1);
         CHECK(o.out[0].value("type", "") == "config");
         CHECK(o.out[0].at("config").contains("fake.salt"));
+        CHECK(o.out[0].at("config").at("input.max_line_bytes") == 8388608);
     }
 
     TEST_CASE("--version and --help: exit 0, plain text") {
@@ -647,6 +693,9 @@ TEST_SUITE("startup") {
         CHECK(f.exit_code == 3);
         CHECK(f.out.empty());
         REQUIRE(f.err.size() == 2);
+        for (const auto& l : f.err) {
+            ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
+        }
         CHECK(json::parse(f.err[0].text)["type"] == "config");
         const auto fatal = json::parse(f.err[1].text);
         CHECK(fatal["type"] == "fatal");
@@ -678,6 +727,9 @@ TEST_SUITE("startup") {
         CHECK(f.exit_code == 3);
         CHECK(f.out.empty());
         REQUIRE(f.err.size() == 3);  // nothing between the ledger and the fatal: the device never opened
+        for (const auto& l : f.err) {
+            ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
+        }
         CHECK(json::parse(f.err[0].text)["type"] == "config");
         const json ledger = json::parse(f.err[1].text);
         CHECK(ledger["type"] == "memory_ledger");

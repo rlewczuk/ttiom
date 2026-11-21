@@ -11,6 +11,8 @@
 #include <utility>
 
 #include "engine/build_info.hpp"
+#include "ttiom/protocol/event.hpp"
+#include "ttiom/protocol/version.hpp"
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/reader/reader.hpp"
 
@@ -60,6 +62,10 @@ const std::vector<KeyDef>& engine_keys() {
         {"sessions", Kind::integer, 1, 1, 32},
         {"reproducible", Kind::boolean, false},
         {"step_timeout_ms", Kind::integer, 120000, 1000},
+        {"input.max_line_bytes",
+         Kind::integer,
+         static_cast<std::int64_t>(protocol::default_max_line_bytes),
+         4096},  // the doc's bound (docs/ENGINE-JSONL.md § Requests)
         {"device.id", Kind::integer, 0},
         {"device.trace_region_mib", Kind::integer, 160, 16},
         {"prefill.chunk_tokens", Kind::integer, 2048, 32, 131072, {}, false, chunk_rule},
@@ -587,20 +593,18 @@ void Config::write_config_event(std::ostream& os, double t) const {
         config[key] = e.value;
         source[key] = source_name(e.source);
     }
-    const json event = {
-        {"type", "config"},
-        {"t", t},
-        {"protocol", 1},
-        {"version", build.version},
-        {"build",
-         {{"ttiom_commit", build.ttiom_commit},
-          {"ttiom_dirty", build.ttiom_dirty},
-          {"tt_metal_commit", build.tt_metal_commit}}},
-        {"config", std::move(config)},
-        {"source", std::move(source)},
-    };
-    // A path from the command line need not be UTF-8: replace, rather than throw.
-    os << event.dump(-1, ' ', false, json::error_handler_t::replace) << '\n' << std::flush;
+    // A path from the command line need not be UTF-8: serialize() replaces it, rather than throw.
+    os << protocol::serialize(protocol::ConfigEvent{
+              .t = t,
+              .protocol = protocol::version,
+              .version = std::string(build.version),
+              .build =
+                  {{"ttiom_commit", build.ttiom_commit},
+                   {"ttiom_dirty", build.ttiom_dirty},
+                   {"tt_metal_commit", build.tt_metal_commit}},
+              .config = std::move(config),
+              .source = std::move(source)})
+       << std::flush;
 }
 
 }  // namespace ttiom::engine

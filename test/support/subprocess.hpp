@@ -145,6 +145,11 @@ public:
     void close_stdin() { close_fd(in_); }
     // Closes the parent's read end of the child's stdout: its next write fails.
     void close_stdout() { close_fd(fds_[0]); }
+    // Stops reading the child's stdout but keeps the pipe open: its writes block once the pipe is full.
+    void hold_stdout() {
+        held_ = ::fcntl(fds_[0], F_DUPFD_CLOEXEC, 0);
+        close_fd(fds_[0]);
+    }
     void signal(int sig) const { ::kill(pid_, sig); }
 
     // The first line of `stream` so far or until `deadline` for which pred holds (every line when pred is empty).
@@ -269,6 +274,7 @@ private:
         }
     }
     void close_all() {
+        close_fd(held_);
         close_fd(in_);
         close_fd(fds_[0]);
         close_fd(fds_[1]);
@@ -279,6 +285,7 @@ private:
     Clock::time_point started_;
     int in_ = -1;
     int fds_[2] = {-1, -1};  // stdout, stderr
+    int held_ = -1;          // hold_stdout()'s
     std::string partial_[2];
     std::vector<Line> out_, err_;
 };

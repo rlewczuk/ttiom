@@ -17,8 +17,10 @@
 #include <string>
 #include <vector>
 
+#include "support/strict.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/placement/config.hpp"
+#include "ttiom/protocol/event.hpp"
 
 using nlohmann::json;
 using ttiom::engine::Config;
@@ -144,6 +146,7 @@ const std::set<std::string> engine_keys = {
     "sessions",
     "reproducible",
     "step_timeout_ms",
+    "input.max_line_bytes",
     "device.id",
     "device.trace_region_mib",
     "prefill.chunk_tokens",
@@ -278,6 +281,7 @@ TEST_SUITE("config") {
         const Config c = with_sets({});
         CHECK(c.get_int("context_length") == 131072);
         CHECK(c.get_int("step_timeout_ms") == 120000);
+        CHECK(c.get_int("input.max_line_bytes") == 8388608);
         CHECK(c.get_int("device.trace_region_mib") == 160);
         CHECK(c.get_int("prefill.chunk_tokens") == 2048);
         CHECK(c.get_int("cache.write_kib") == 256);
@@ -408,6 +412,8 @@ TEST_SUITE("config") {
         check_names(set_error("context_length=0"), "context_length");
         check_names(set_error("context_length=100.0"), "context_length");
         check_names(set_error("step_timeout_ms=999"), "step_timeout_ms");
+        check_names(set_error("input.max_line_bytes=4095"), "input.max_line_bytes");
+        CHECK(with_sets({"input.max_line_bytes=4096"}).get_int("input.max_line_bytes") == 4096);
         check_names(set_error("prefill.chunk_tokens=48"), "prefill.chunk_tokens");
         check_names(set_error("prefill.chunk_tokens=288"), "prefill.chunk_tokens");
         CHECK(with_sets({"prefill.chunk_tokens=224"}).get_int("prefill.chunk_tokens") == 224);
@@ -527,9 +533,10 @@ TEST_SUITE("config") {
         REQUIRE_FALSE(line.empty());
         CHECK(line.back() == '\n');
         CHECK(line.find('\n') == line.size() - 1);
+        ttiom::test::engine::check_strict(line.substr(0, line.size() - 1), ttiom::protocol::Stream::err);
         const json e = json::parse(line);
         CHECK(e["type"] == "config");
-        CHECK(e["protocol"] == 1);
+        CHECK(e["protocol"] == 2);
         CHECK(e["version"] == TTIOM_VERSION);
         CHECK(e["t"] == 1.25);
         REQUIRE(e["build"]["ttiom_commit"].is_string());

@@ -7,13 +7,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "engine/prompt_check.hpp"
 #include "engine/request.hpp"
 #include "engine/scheduler.hpp"
 
@@ -49,34 +50,20 @@ public:
     bool start() override {
         const Request& q = r_.request;
         limit_ = r_.context_limit();
-        if (q.text) {
-            const auto t0 = Clock::now();
-            prompt_ = r_.codec.encode(*q.text);
-            r_.timings.tokenize_ms = ms_between(t0, Clock::now());
-            if (prompt_.empty()) {
-                r_.reject("text: no tokens");
-                return false;
+        PromptCheck check = check_prompt(q.prompt, r_.codec, r_.info, limit_);
+        r_.timings.tokenize_ms = check.tokenize_ms;
+        if (const auto& no = check.rejection) {
+            if (has_stderr_error(no->code)) {
+                r_.reject(no->message);
+            } else {
+                r_.prompt_tokens = no->prompt_tokens;
+                r_.final(protocol::FinishReason::error, std::nullopt, protocol::FinalError{no->code, no->message});
             }
-        } else {
-            prompt_ = q.tokens;
-            for (const std::int32_t id : prompt_) {
-                if (id >= r_.info.vocab) {
-                    r_.reject(
-                        "tokens: id " + std::to_string(id) + " is outside the vocabulary of " +
-                        std::to_string(r_.info.vocab));
-                    return false;
-                }
-            }
-        }
-        const auto n = static_cast<std::int64_t>(prompt_.size());
-        if (n >= limit_) {
-            r_.reject(
-                std::string(q.text ? "text" : "tokens") + ": " + std::to_string(n) + " tokens reach the context of " +
-                std::to_string(limit_));
             return false;
         }
+        prompt_ = std::move(check.ids);
+        const auto n = static_cast<std::int64_t>(prompt_.size());
         r_.prompt_tokens = n;
-        r_.publish();  // fail() during the prefill reports the prompt length
 
         sampling_ = q.sampling;
         if (r_.reproducible()) {
@@ -88,6 +75,7 @@ public:
         max_tokens_ = q.max_tokens.value_or(limit_ - n);
         split_ = split_prompt(n, r_.chunk_tokens(), r_.sessions());
         decoder_ = r_.codec.decoder();
+        progress();  // admitted; fail() during the prefill reports the prompt length
         return true;
     }
 
@@ -119,6 +107,7 @@ public:
         if (fed_ == prompt_.size()) {
             state_ = State::prompt_due;
         }
+        progress();
     }
 
     bool prompt_due() const override { return state_ == State::prompt_due; }
@@ -158,32 +147,36 @@ public:
         text_ += piece;
         ++r_.completion_tokens;
 
-        std::optional<std::string> reason;
-        nlohmann::json extra = nlohmann::json::object();
+        std::optional<protocol::FinishReason> reason;
+        std::optional<std::string> stop_text;
         if (id == r_.info.eos && !q.ignore_eos) {
-            reason = "stop";
+            reason = protocol::FinishReason::stop;
         } else if (const auto s = piece.empty() ? std::nullopt : find_stop(q.stop, text_, old_len)) {
-            reason = "stop";
-            extra["stop_text"] = *s;
+            reason = protocol::FinishReason::stop;
+            stop_text = *s;
         } else if (r_.completion_tokens == max_tokens_ || r_.prompt_tokens + r_.completion_tokens == limit_) {
-            reason = "length";
+            reason = protocol::FinishReason::length;
         }
         if (reason) {
             piece += decoder_->flush();
         }
         const auto now = Clock::now();
         r_.timings.decode_ms = ms_between(decode_start_, now);
-        nlohmann::json token{
-            {"type", "token"}, {"id", q.id}, {"token", id}, {"text", piece}, {"ms", ms_between(last_event_, now)}};
-        r_.publish({std::move(token)});
+        r_.publish({protocol::TokenEvent{
+            .id = q.id, .token = id, .text = std::move(piece), .ms = ms_between(last_event_, now)}});
         last_event_ = now;
         state_ = State::decode;
         if (reason) {
-            r_.final(*reason, extra);
+            r_.final(*reason, std::move(stop_text));
         }
     }
 
 private:
+    void progress() {
+        r_.publish({protocol::ProgressEvent{
+            .id = r_.request.id, .prompt_tokens = r_.prompt_tokens, .prefilled = static_cast<std::int64_t>(fed_)}});
+    }
+
     // prompt: chunks or the short part to feed; prompt_due: all fed, end_prompt next; sample: a row to sample;
     // decode: the last id to feed.
     enum class State : std::uint8_t { prompt, prompt_due, sample, decode };

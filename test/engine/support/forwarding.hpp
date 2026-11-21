@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <doctest/doctest.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "engine_harness.hpp"
+#include "ttiom/engine/backend.hpp"
+#include "ttiom/engine/codec.hpp"
+#include "ttiom/engine/fake_backend.hpp"
+
+namespace ttiom::test::engine {
+
+// ByteCodec, but encode throws std::runtime_error on a text containing `throw_on`, and on one containing `block_on`
+// signals its entry and waits until release().
+class TestCodec final : public ttiom::engine::Codec {
+public:
+    std::string throw_on = "\x01throw", block_on =
+                                            "\x01"
+                                            "block";
+
+    std::vector<std::int32_t> encode(std::string_view text) const override {
+        if (text.find(throw_on) != std::string_view::npos) {
+            throw std::runtime_error("TestCodec: the throw marker");
+        }
+        if (text.find(block_on) != std::string_view::npos) {
+            std::unique_lock lock(mutex_);
+            entered_ = true;
+            cv_.notify_all();
+            cv_.wait(lock, [this] { return released_; });
+        }
+        return bytes_.encode(text);
+    }
+    std::unique_ptr<ttiom::engine::PieceDecoder> decoder() const override { return bytes_.decoder(); }
+
+    // True once an encode is blocked on the marker; false after the timeout.
+    bool wait_entered(std::chrono::duration<double> timeout = std::chrono::seconds(5)) const {
+        std::unique_lock lock(mutex_);
+        return cv_.wait_for(lock, timeout, [this] { return entered_; });
+    }
+    void release() const {
+        {
+            const std::lock_guard lock(mutex_);
+            released_ = true;
+        }
+        cv_.notify_all();
+    }
+
+private:
+    ttiom::engine::ByteCodec bytes_;
+    mutable std::mutex mutex_;
+    mutable std::condition_variable cv_;
+    mutable bool entered_ = false, released_ = false;
+};
+
+// Forwards every call to the harness's FakeBackend; subclasses replace what a case needs. `codec_override` and the
+// info overrides replace those of FakeBackend. A case that acts in the prefill overrides v1's prefill(ids,
+// Progress), which is virtual here only to keep that case's body as v1 wrote it: it is called once per chunk, with
+// that one chunk's ids (not the whole prompt) and an empty Progress, and its default feeds the chunk alone. An
+// override that forwards to FakeBackend's v1 prefill(ids, Progress) adds an end_prompt per chunk.
+class Forwarding : public ttiom::engine::Backend {
+public:
+    explicit Forwarding(EngineHarness& h) : h_(h), fake_(h.fake()) {}
+    using Backend::reset;
+    using Backend::sample;
+    using Backend::window;
+
+    const ttiom::engine::Codec* codec_override = nullptr;
+    std::optional<std::int32_t> info_sessions;
+    std::optional<std::int64_t> info_max_context;
+
+    ttiom::engine::ModelInfo info() const override {
+        ttiom::engine::ModelInfo i = fake_.info();
+        i.sessions = info_sessions.value_or(i.sessions);
+        i.max_context = info_max_context.value_or(i.max_context);
+        return i;
+    }
+    const ttiom::engine::Codec& codec() const override {
+        return codec_override != nullptr ? *codec_override : fake_.codec();
+    }
+    void load_initial_experts(bool wait) override { fake_.load_initial_experts(wait); }
+    void reset(std::int32_t session) override { fake_.reset(session); }
+    std::int64_t position(std::int32_t session) const override { return fake_.position(session); }
+    virtual bool prefill(std::span<const std::int32_t> chunk, const ttiom::engine::Progress&) {
+        fake_.prefill(0, chunk);
+        return true;
+    }
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
+        REQUIRE(session == 0);
+        (void)prefill(ids, ttiom::engine::Progress{});
+    }
+    void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override {
+        fake_.end_prompt(session, completed, prompt_tokens);
+    }
+    void window(std::span<const ttiom::engine::Part> parts) override { fake_.window(parts); }
+    void sample(std::span<const ttiom::engine::SampleRow> rows, std::span<std::int32_t> out) override {
+        fake_.sample(rows, out);
+    }
+    ttiom::engine::Counters counters() const override { return fake_.counters(); }
+    ttiom::engine::Picks session_picks(std::int32_t session) const override { return fake_.session_picks(session); }
+    bool save_profile() override { return fake_.save_profile(); }
+
+protected:
+    EngineHarness& h_;
+    ttiom::engine::FakeBackend& fake_;
+};
+
+}  // namespace ttiom::test::engine

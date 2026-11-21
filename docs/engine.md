@@ -59,6 +59,7 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | `sessions` | int 1–32, 1 | ENGINE: how many requests run at once (`docs/ENGINE-JSONL.md` § Admission and cancel); DEVICE: `dense::Config::sessions`, the KV per session and the same "auto" budget check as `context_length` |
 | `reproducible` | bool, false | MOE: `MoeOptions::reproducible` (static policy, blocking initial load, freeze); ENGINE (sampling); CONFIG forces `placement.profile.shipped_only` |
 | `step_timeout_ms` | int ≥ 1000, 120000 | the step watchdog |
+| `input.max_line_bytes` | int ≥ 4096, 8388608 | ENGINE: the stdin reader's line cap; a longer line is skipped with an `error` `line_too_long` (`docs/ENGINE-JSONL.md` § Requests) |
 | `device.id` | int ≥ 0, 0 | DENSE: `DeviceConfig::device_id` (`open_device`) |
 | `device.trace_region_mib` | int ≥ 16, 160 | DENSE: `DeviceConfig::trace_region_bytes` (MiB × 2^20) |
 | `prefill.chunk_tokens` | int 32–131072, a multiple of 32 (of 256 above 256), 2048 | DENSE: `dense::Config::chunk_tokens`; the prefill chunks (§ Generation). At `sessions` > 1, 512 is the recommended setting when decode latency matters: a decoding request waits up to one chunk of another's prompt (≈ 25 s at 2048, ≈ 8 s at 512; `docs/architecture.md` § 8.2.5) |

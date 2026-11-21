@@ -13,7 +13,8 @@
 #include <vector>
 
 #include "engine/foreign_output.hpp"
-#include "engine/protocol.hpp"
+#include "support/strict.hpp"
+#include "ttiom/protocol/event.hpp"
 
 using nlohmann::json;
 using ttiom::engine::ForeignOutput;
@@ -102,6 +103,7 @@ TEST_SUITE("device") {
         REQUIRE(!line.empty());
         CHECK(line.back() == '\n');
         CHECK(line.find('\n') == line.size() - 1);
+        ttiom::test::engine::check_strict(line.substr(0, line.size() - 1), ttiom::protocol::Stream::err);
         const json j = json::parse(line);
         CHECK(
             j == json{
@@ -109,6 +111,6 @@ TEST_SUITE("device") {
                      {"t", 1.5},
                      {"source", "stdout"},
                      {"text", "Closing user mode device drivers \xef\xbf\xbd"}});  // invalid UTF-8 replaced
-        CHECK(line == ttiom::engine::protocol::event_line(j));
+        CHECK(line == ttiom::protocol::serialize(ttiom::protocol::DiagEvent{.t = 1.5, .body = j}));
     }
 }

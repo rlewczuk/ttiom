@@ -24,9 +24,11 @@
 #include <system_error>
 #include <vector>
 
+#include "strict.hpp"
 #include "subprocess.hpp"
 #include "test_paths.hpp"
 #include "ttiom/host/thread_pool.hpp"
+#include "ttiom/protocol/event.hpp"
 
 namespace ttiom::test::engine {
 
@@ -59,6 +61,7 @@ struct EngineRun {
     double seconds = 0;
     std::vector<nlohmann::json> out, err;               // every line, parsed, in order
     std::vector<Subprocess::Clock::time_point> out_at;  // when the parent read each out line
+    std::vector<std::string> strict_problems;           // lines that fail the strict parse_event (strict.hpp)
 
     std::vector<nlohmann::json> of(std::string_view type, bool on_err = true) const {
         std::vector<nlohmann::json> r;
@@ -166,9 +169,15 @@ inline EngineRun run_engine(
     for (const auto& l : f.out) {
         run.out.push_back(parse_line(l.text, "stdout"));
         run.out_at.push_back(l.at);
+        if (auto problem = strict_problem(l.text, ttiom::protocol::Stream::out)) {
+            run.strict_problems.push_back(std::move(*problem));
+        }
     }
     for (const auto& l : f.err) {
         run.err.push_back(parse_line(l.text, "stderr"));
+        if (auto problem = strict_problem(l.text, ttiom::protocol::Stream::err)) {
+            run.strict_problems.push_back(std::move(*problem));
+        }
     }
     for (const auto& w : run.of("warning")) {
         CHECK_MESSAGE(allowed_warning(w.value("code", "")), "warning " << w.dump());

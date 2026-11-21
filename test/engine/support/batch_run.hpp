@@ -107,6 +107,10 @@ inline std::vector<std::string> check_streams(const std::vector<nlohmann::json>&
             errors.push_back(id + ": a " + (type + " after its final"));
         } else if (type == "token") {
             ++tokens[id];
+        } else if (type == "progress") {
+            if (tokens[id] > 0) {
+                errors.push_back(id + ": a progress after its first token");
+            }
         } else if (type == "final") {
             finals[id] = j;
         } else {
@@ -255,9 +259,12 @@ inline std::vector<Clock::time_point> write_timed(
 
 inline bool all_finished(const Watch& w, std::size_t n) { return w.finished.size() == n; }
 
-// exit 0, no failure event and a valid stream for every id.
+// exit 0, no failure event, every line a strict protocol line, and a valid stream for every id.
 inline void check_run(const EngineRun& r, const Expected& expected) {
     CHECK(r.exit_code == 0);
+    for (const std::string& problem : r.strict_problems) {
+        CHECK_MESSAGE(false, problem);
+    }
     for (const auto& j : r.err) {
         const std::string type = j.value("type", "");
         CHECK_MESSAGE((type != "fatal" && type != "error" && type != "startup_failed"), j.dump());

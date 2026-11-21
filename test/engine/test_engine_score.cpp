@@ -26,6 +26,7 @@
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/fake_backend.hpp"
+#include "ttiom/protocol/event.hpp"
 
 using nlohmann::json;
 using ttiom::engine::FakeBackend;
@@ -49,6 +50,8 @@ json gen(const std::string& id, const json& fields) {
 }
 
 json cancel(const std::string& id) { return {{"type", "cancel"}, {"id", id}}; }
+
+json written(const ttiom::protocol::ScoreEvent& e) { return json::parse(ttiom::protocol::serialize(e)); }
 
 Lines of(const Lines& lines, std::string_view type, const std::string& id = "") {
     Lines out;
@@ -247,17 +250,16 @@ TEST_SUITE("score") {
     TEST_CASE("score_row: a non-finite row is written as null") {
         const std::vector<float> row{1.0f, std::numeric_limits<float>::quiet_NaN(), 2.0f};
         const ScoreRow r = score_row(row, 0, 1);
-        const json e = score_event("s", 0, 0, r);
-        CHECK(e.at("logp").is_number());
-        CHECK(json::parse(e.dump()).at("logp").is_null());
+        CHECK(std::isnan(score_event("s", 0, 0, r).logp));
+        CHECK(written(score_event("s", 0, 0, r)).at("logp").is_null());
         const std::vector<float> inf{1.0f, std::numeric_limits<float>::infinity()};
-        CHECK(json::parse(score_event("s", 0, 0, score_row(inf, 0, 1)).dump()).at("logp").is_null());
+        CHECK(written(score_event("s", 0, 0, score_row(inf, 0, 1))).at("logp").is_null());
     }
 
     TEST_CASE("score_event: the fields, values as the row's doubles") {
         const std::vector<float> row{0.25f, 1.5f, -3.0f, 0.125f};
         const ScoreRow r = score_row(row, 3, 0);
-        const json e = json::parse(score_event("s", 7, 3, r).dump());
+        const json e = written(score_event("s", 7, 3, r));
         CHECK(e.at("type") == "score");
         CHECK(e.at("id") == "s");
         CHECK(e.at("pos") == 7);
@@ -465,7 +467,8 @@ TEST_SUITE("score") {
         // Regression: the rows' lines were written before positions was published, so a fail() between the two
         // reported fewer positions than the score lines already on stdout.
         EngineHarness h;
-        h.out().slow_next_line(std::chrono::milliseconds(300));  // stdout's first line: the first window's first row
+        // stdout's second line, the first window's first row, after the admission's progress
+        h.out().slow_next_line(std::chrono::milliseconds(300), 1);
         h.start();
         h.send(score("s", sequence(200)));
         REQUIRE(h.out().wait_slow_started());

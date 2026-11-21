@@ -15,16 +15,19 @@ from typing import NamedTuple
 from ttiom import paths
 
 __all__ = [
+    "PROTOCOL",
     "Completion",
     "Engine",
     "EngineError",
     "Generation",
+    "ProtocolError",
     "RequestError",
     "Score",
     "Token",
     "build_command",
 ]
 
+PROTOCOL = 2  # the engine protocol this client speaks: config.protocol must match it exactly
 # A final with one of these error codes means the engine is going down (docs/ENGINE-JSONL.md § Exit codes).
 FATAL_CODES = frozenset({"backend_error", "step_timeout", "startup_failed"})
 _EXIT = object()  # put in every outstanding request's queue when the process has ended
@@ -66,6 +69,16 @@ class EngineError(Exception):
         super().__init__(f"engine exited with {exit_code}{what}")
         self.exit_code = exit_code
         self.events = events
+
+
+class ProtocolError(EngineError):
+    """The engine's config event names another protocol than PROTOCOL (or none)."""
+
+    def __init__(self, protocol, events: list[dict]):
+        Exception.__init__(self, f"engine speaks protocol {protocol}, expected {PROTOCOL}")
+        self.exit_code = None
+        self.events = events
+        self.protocol = protocol
 
 
 def _repo_root() -> Path:
@@ -273,7 +286,12 @@ class Engine:
             return event
 
     def wait_ready(self, timeout: float | None = None) -> dict:
-        return self._wait_for("ready_event", timeout)
+        """The ready event; ProtocolError when config.protocol is not PROTOCOL."""
+        ready = self._wait_for("ready_event", timeout)
+        protocol = (self.config or {}).get("protocol")
+        if protocol != PROTOCOL:
+            raise ProtocolError(protocol, self._stderr[-_EVENTS_KEPT:])
+        return ready
 
     def wait_cache_loaded(self, timeout: float | None = None) -> dict:
         return self._wait_for("cache_loaded_event", timeout)

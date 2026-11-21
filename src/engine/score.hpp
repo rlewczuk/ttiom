@@ -3,11 +3,12 @@
 #pragma once
 
 #include <cstdint>
-#include <nlohmann/json.hpp>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "ttiom/protocol/event.hpp"
 
 // The row math of a score request (002-ENGINE/ENGINE/SCORE spec § Running): the log-softmax of one row of logits in
 // double over the full vocabulary, natural log.
@@ -23,7 +24,7 @@ struct ScoreRow {
 
 ScoreRow score_row(std::span<const float> logits, std::int32_t target, std::int32_t eos);
 
-// The `score` event of position `pos`; values go into the JSON as the row's doubles.
-nlohmann::json score_event(const std::string& id, std::int64_t pos, std::int32_t target, const ScoreRow&);
+// The `score` event of position `pos`.
+protocol::ScoreEvent score_event(const std::string& id, std::int64_t pos, std::int32_t target, const ScoreRow&);
 
 }  // namespace ttiom::engine::detail

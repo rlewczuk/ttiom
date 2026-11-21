@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -21,8 +22,10 @@
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <ostream>
+#include <random>
 #include <set>
 #include <span>
+#include <streambuf>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -32,11 +35,15 @@
 #include <vector>
 
 #include "dense/cpu_mask.hpp"
-#include "engine/protocol.hpp"
+#include "engine/events.hpp"
+#include "engine/prompt_check.hpp"
 #include "engine/request.hpp"
 #include "engine/scheduler.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
+#include "ttiom/protocol/event.hpp"
+#include "ttiom/protocol/line_splitter.hpp"
+#include "ttiom/protocol/request.hpp"
 
 namespace ttiom::engine {
 
@@ -110,13 +117,42 @@ json perf_writes(std::string_view phase, const perf::Totals& t) {
     return j;
 }
 
+// A request's seed when its line has none: drawn at arrival (§ Requests).
+std::uint64_t arrival_seed() {
+    std::random_device rd;
+    return (static_cast<std::uint64_t>(rd()) << 32) | rd();
+}
+
+Request from_generate(protocol::Generate g, Clock::time_point now) {
+    Request r{.id = std::move(g.id), .kind = Kind::generate, .prompt = std::move(g.prompt), .arrived = now};
+    r.sampling.seed = g.seed ? *g.seed : arrival_seed();
+    if (g.temperature) {
+        r.sampling.temperature = static_cast<float>(*g.temperature);
+    }
+    if (g.top_p) {
+        r.sampling.top_p = static_cast<float>(*g.top_p);
+    }
+    if (g.top_k) {
+        r.sampling.top_k = *g.top_k;
+    }
+    r.asks_sampling = (g.temperature && *g.temperature != 0) || (g.top_p && *g.top_p != 1) ||
+                      (g.top_k && *g.top_k != 0) || (g.seed && *g.seed != 0);
+    r.max_tokens = g.max_tokens;
+    r.stop = std::move(g.stop);
+    r.ignore_eos = g.ignore_eos.value_or(false);
+    return r;
+}
+
 }  // namespace
 
 // Everything the reader, the Step Thread and the fail()/request_stop() callers share. Lock order: queue_mutex
 // before out_mutex; neither is held across a Backend or Codec call.
 struct EngineState {
     EngineState(const Config& config, std::istream& in_, std::ostream& out_, std::ostream& err_, Clock::time_point t0) :
-        limits{config.get_int("context_length")},
+        context_length(config.get_int("context_length")),
+        limits{
+            .context_length = context_length,
+            .max_line_bytes = static_cast<std::size_t>(config.get_int("input.max_line_bytes"))},
         sessions(static_cast<std::int32_t>(config.get_int("sessions"))),
         chunk_tokens(config.get_int("prefill.chunk_tokens")),
         reproducible(config.get_bool("reproducible")),
@@ -140,7 +176,8 @@ struct EngineState {
         Timings timings;
     };
 
-    const Limits limits;
+    const std::int64_t context_length;  // the config's; L is min(context_length, info.max_context)
+    protocol::Limits limits;            // parse()'s; queue_mutex
     const std::int32_t sessions;
     const std::int64_t chunk_tokens;
     const bool reproducible, writable, request_diag, breakdown, sync_segments, layer_events;
@@ -156,21 +193,34 @@ struct EngineState {
     std::set<std::string, std::less<>> live;  // queued and running ids
     std::vector<RunningState> running;        // in admission order
     bool reader_started = false, input_done = false;
+    // The hand-off to the reader's count (docs/ENGINE-JSONL.md § stdout): run()'s Codec and ModelInfo, set before
+    // `ready` and revoked before run() returns; L is limits.context_length. `counting` while the reader encodes.
+    const Codec* codec = nullptr;
+    ModelInfo info{};
+    bool counting = false;
 
     std::mutex out_mutex;  // guards writes to out and err, and `silent`
     bool silent = false;   // fail() has written its last line, or the engine is gone
 
     std::atomic<bool> stop{false}, failed{false}, out_bad{false};
+    std::atomic<std::int64_t> exit_deadline_ms{0};  // 0: off
+    std::atomic<bool> deadline_started{false};
     std::atomic<int> fail_code{0};
 
     double t() const { return std::chrono::duration<double>(Clock::now() - start).count(); }
 
-    // One line, flushed; out_mutex held.
-    void write_locked(std::ostream& s, json& j) {
+    // One line, flushed, with `t` on stderr; out_mutex held.
+    void write_locked(std::ostream& s, protocol::Event& e) {
         if (&s == &err) {
-            j["t"] = t();
+            std::visit(
+                [this](auto& x) {
+                    if constexpr (requires { x.t; }) {
+                        x.t = t();
+                    }
+                },
+                e);
         }
-        s << protocol::event_line(j);
+        s << protocol::serialize(e);
         s.flush();
         if (&s == &out && !out.good()) {
             out_bad = true;
@@ -178,10 +228,10 @@ struct EngineState {
     }
 
     // A caller seeing out_bad afterwards calls check_out() once it holds no lock.
-    void emit(std::ostream& s, json j) {
+    void emit(std::ostream& s, protocol::Event e) {
         const std::lock_guard lock(out_mutex);
         if (!silent) {
-            write_locked(s, j);
+            write_locked(s, e);
         }
     }
 
@@ -191,27 +241,24 @@ struct EngineState {
         }
     }
 
-    void error_event(std::string_view code, std::string_view message, const std::optional<std::string>& id) {
-        json j{{"type", "error"}, {"code", code}, {"message", message}};
-        if (id) {
-            j["id"] = *id;
-        }
-        emit(err, std::move(j));
+    void error_event(protocol::ErrorCode code, std::string message, const std::optional<std::string>& id) {
+        emit(err, protocol::ErrorEvent{.code = code, .message = std::move(message), .id = id});
     }
 
     void warning(std::string_view code, std::string_view message) {
-        emit(err, {{"type", "warning"}, {"code", code}, {"message", message}});
+        emit(err, protocol::WarningEvent{.code = std::string(code), .message = std::string(message)});
     }
 
     std::uint64_t reported_seed(std::uint64_t seed) const { return reproducible ? 0 : seed; }
 
     // The final of a request that never started; queue_mutex held.
-    json unstarted_final(const Request& r, std::string_view reason) const {
+    protocol::FinalEvent unstarted_final(const Request& r, protocol::FinishReason reason) const {
         Timings timings;
         timings.queue_ms = ms_since(r.arrived);
-        json f = protocol::final_event(r.id, reason, 0, 0, reported_seed(r.sampling.seed), reproducible, timings, {});
+        protocol::FinalEvent f =
+            final_event(r.id, reason, 0, 0, reported_seed(r.sampling.seed), reproducible, timings, {});
         if (r.kind == Kind::score) {
-            f["positions"] = 0;
+            f.positions = 0;
         }
         return f;
     }
@@ -225,7 +272,7 @@ struct EngineState {
             }
             try {
                 for (const Request& r : queue) {
-                    emit(out, unstarted_final(r, "cancel"));
+                    emit(out, unstarted_final(r, protocol::FinishReason::cancel));
                 }
             } catch (...) {  // NOLINT(bugprone-empty-catch): the finals are lost, the queue still goes
             }
@@ -237,7 +284,17 @@ struct EngineState {
         queue_cv.notify_all();
     }
 
-    void fail(int exit_code, std::string_view code, std::string_view message) noexcept {
+    void fail(int exit_code, protocol::ErrorCode code, std::string_view message) noexcept {
+        // Before any lock: the reader may hold queue_mutex, blocked on a full stdout pipe.
+        if (const std::int64_t ms = exit_deadline_ms; ms > 0 && !deadline_started.exchange(true)) {
+            try {
+                std::thread([ms, exit_code] {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+                    std::_Exit(exit_code);
+                }).detach();
+            } catch (...) {  // NOLINT(bugprone-empty-catch): system_error or bad_alloc: no thread, no deadline
+            }
+        }
         {
             const std::lock_guard queue_lock(queue_mutex);
             const std::lock_guard out_lock(out_mutex);
@@ -268,30 +325,30 @@ struct EngineState {
     }
 
     // fail()'s finals and fatal; both mutexes held.
-    void write_fail_locked(std::string_view code, std::string_view message) {
-        const json error = protocol::error_object(code, message);
+    void write_fail_locked(protocol::ErrorCode code, std::string_view message) {
+        const protocol::FinalError error{.code = code, .message = std::string(message)};
         for (const RunningState& running : running) {
-            json f = protocol::final_event(
+            protocol::FinalEvent f = final_event(
                 running.id,
-                "error",
+                protocol::FinishReason::error,
                 running.prompt_tokens,
                 running.completion_tokens,
                 running.seed,
                 reproducible,
                 running.timings,
                 {});
-            if (running.positions) {
-                f["positions"] = *running.positions;
-            }
-            f["error"] = error;
-            write_locked(out, f);
+            f.positions = running.positions;
+            f.error = error;
+            protocol::Event e = std::move(f);
+            write_locked(out, e);
         }
         for (const Request& r : queue) {
-            json f = unstarted_final(r, "error");
-            f["error"] = error;
-            write_locked(out, f);
+            protocol::FinalEvent f = unstarted_final(r, protocol::FinishReason::error);
+            f.error = error;
+            protocol::Event e = std::move(f);
+            write_locked(out, e);
         }
-        json fatal{{"type", "fatal"}, {"code", code}, {"message", message}};
+        protocol::Event fatal = protocol::FatalEvent{.code = code, .message = std::string(message)};
         write_locked(err, fatal);
         out.flush();
         err.flush();
@@ -303,33 +360,177 @@ struct EngineState {
         return it == running.end() ? nullptr : &*it;
     }
 
-    // One stdin line; queue_mutex held.
-    void handle_locked(const std::string& line) {
-        auto parsed =
-            protocol::parse(line, limits, [this](const std::string& id) { return live.contains(id); }, Clock::now());
-        if (auto* r = std::get_if<protocol::Rejection>(&parsed)) {
-            error_event(r->code, r->message, r->id);
-            if (r->final && r->id) {
-                json f = protocol::final_event(*r->id, "error", 0, 0, reported_seed(r->seed), reproducible, {}, {});
-                f["error"] = protocol::error_object(r->code, r->message);
-                emit(out, std::move(f));
-            }
-        } else if (auto* c = std::get_if<protocol::Cancel>(&parsed)) {
-            const auto it = std::find_if(queue.begin(), queue.end(), [&](const Request& q) { return q.id == c->id; });
-            if (it != queue.end()) {
-                live.erase(it->id);
-                emit(out, unstarted_final(*it, "cancel"));
-                queue.erase(it);
-            } else if (RunningState* r = find_running(c->id)) {
-                r->cancel = true;
-            } else {
-                warning("unknown_cancel", "cancel of " + c->id + ": no queued or running request has it");
-            }
-        } else if (auto* q = std::get_if<Request>(&parsed)) {
-            live.insert(q->id);
-            queue.push_back(std::move(*q));
-            queue_cv.notify_all();
+    // A rejected line's stderr `error` and, when the doc gives it one, its `final`; queue_mutex held.
+    void reject_line(const protocol::Rejection& r) {
+        if (has_stderr_error(r.code)) {
+            error_event(r.code, r.message, r.id);
         }
+        if (r.final && r.id) {
+            protocol::FinalEvent f = final_event(
+                *r.id,
+                protocol::FinishReason::error,
+                r.prompt_tokens.value_or(0),
+                0,
+                reported_seed(r.seed ? *r.seed : arrival_seed()),
+                reproducible,
+                {},
+                {});
+            f.error = protocol::FinalError{.code = r.code, .message = r.message};
+            emit(out, std::move(f));
+        }
+    }
+
+    void reject_live(const std::string& id) {
+        error_event(protocol::ErrorCode::bad_request, "id: a queued or running request has it", id);
+    }
+
+    void queue_request(Request r) {
+        live.insert(r.id);
+        queue.push_back(std::move(r));
+        queue_cv.notify_all();
+    }
+
+    void cancel_locked(const std::string& id) {
+        const auto it = std::find_if(queue.begin(), queue.end(), [&](const Request& q) { return q.id == id; });
+        if (it != queue.end()) {
+            live.erase(it->id);
+            emit(out, unstarted_final(*it, protocol::FinishReason::cancel));
+            queue.erase(it);
+        } else if (RunningState* r = find_running(id)) {
+            r->cancel = true;
+        } else {
+            warning("unknown_cancel", "cancel of " + id + ": no queued or running request has it");
+        }
+    }
+
+    // A count the reader answers once it has released queue_mutex.
+    struct CountJob {
+        std::string id;
+        protocol::Prompt prompt;
+        const Codec* codec;
+        ModelInfo info;
+        std::int64_t limit;
+    };
+
+    // One stdin line; queue_mutex held. ttiom_protocol's parse() makes every check that needs no engine state; the
+    // live id is checked here, before the line's own faults (§ Requests). A count past those checks is returned, with
+    // `counting` set.
+    std::optional<CountJob> handle_locked(const std::string& line) {
+        const auto now = Clock::now();
+        auto parsed = protocol::parse(line, limits);
+        if (auto* r = std::get_if<protocol::Rejection>(&parsed)) {
+            if (r->final && r->id && live.contains(*r->id)) {
+                reject_live(*r->id);
+            } else {
+                reject_line(*r);
+            }
+            return std::nullopt;
+        }
+        auto* request = std::get_if<protocol::Request>(&parsed);
+        if (request == nullptr) {
+            return std::nullopt;  // blank
+        }
+        if (auto* c = std::get_if<protocol::Cancel>(request)) {
+            cancel_locked(c->id);
+            return std::nullopt;
+        }
+        const std::string& id = std::visit([](const auto& x) -> const std::string& { return x.id; }, *request);
+        if (live.contains(id)) {
+            reject_live(id);
+        } else if (auto* g = std::get_if<protocol::Generate>(request)) {
+            queue_request(from_generate(std::move(*g), now));
+        } else if (auto* sc = std::get_if<protocol::Score>(request)) {
+            queue_request(
+                Request{.id = std::move(sc->id), .kind = Kind::score, .tokens = std::move(sc->tokens), .arrived = now});
+        } else if (auto* count = std::get_if<protocol::Count>(request)) {
+            if (codec == nullptr) {
+                reject_line(protocol::Rejection{
+                    .code = protocol::ErrorCode::bad_request,
+                    .message = "count: the engine is not ready",
+                    .id = count->id,
+                    .final = true,
+                    .seed = 0});
+                return std::nullopt;
+            }
+            counting = true;
+            return CountJob{
+                .id = std::move(count->id),
+                .prompt = std::move(count->prompt),
+                .codec = codec,
+                .info = info,
+                .limit = limits.context_length};
+        }
+        return std::nullopt;
+    }
+
+    // The count's prompt check without queue_mutex, then its final (§ stdout, count's final); no diag follows it.
+    void answer(const CountJob& job) {
+        PromptCheck c;
+        try {
+            c = check_prompt(job.prompt, *job.codec, job.info, job.limit);
+        } catch (...) {  // bad_alloc: the reader's failure path, once run() may return
+            end_count();
+            throw;
+        }
+        end_count();
+        Timings timings;
+        timings.tokenize_ms = c.tokenize_ms;
+        const auto n = c.rejection ? c.rejection->prompt_tokens : static_cast<std::int64_t>(c.ids.size());
+        protocol::FinalEvent f = final_event(
+            job.id,
+            c.rejection ? protocol::FinishReason::error : protocol::FinishReason::done,
+            n,
+            0,
+            0,
+            reproducible,
+            timings,
+            {});
+        if (c.rejection) {
+            if (has_stderr_error(c.rejection->code)) {
+                error_event(c.rejection->code, c.rejection->message, job.id);
+            }
+            f.error = protocol::FinalError{.code = c.rejection->code, .message = c.rejection->message};
+        }
+        emit(out, std::move(f));
+    }
+
+    void end_count() {
+        {
+            const std::lock_guard lock(queue_mutex);
+            counting = false;
+        }
+        queue_cv.notify_all();
+    }
+
+    // run()'s end, on every path: no count encodes with the Codec after it, which the caller may destroy.
+    void revoke_codec() {
+        std::unique_lock lock(queue_mutex);
+        codec = nullptr;
+        queue_cv.wait(lock, [this] { return !counting; });
+    }
+
+    // One line from the splitter; false once the engine stops reading.
+    bool handle(const protocol::Line& line) {
+        std::optional<CountJob> count;
+        {
+            const std::lock_guard lock(queue_mutex);
+            if (stop) {
+                return false;
+            }
+            if (line.truncated) {
+                error_event(
+                    protocol::ErrorCode::line_too_long,
+                    "line over input.max_line_bytes (" + std::to_string(limits.max_line_bytes) + " bytes): skipped",
+                    std::nullopt);
+            } else {
+                count = handle_locked(line.text);
+            }
+        }
+        if (count) {
+            answer(*count);
+        }
+        check_out();
+        return true;
     }
 
     void read_input() {
@@ -340,19 +541,35 @@ struct EngineState {
             (void)pthread_setaffinity_np(pthread_self(), sizeof set, &set);
         }
         try {
-            std::string line;
-            while (!stop && std::getline(in, line)) {
-                {
-                    const std::lock_guard lock(queue_mutex);
-                    if (stop) {
+            // Whatever is buffered, never waiting for a full chunk (sgetc waits for data or EOF), into LineSplitter:
+            // a line over the cap is skipped to its newline without being kept.
+            protocol::LineSplitter splitter(limits.max_line_bytes);
+            std::vector<protocol::Line> lines;
+            std::vector<char> chunk(std::size_t{64} << 10);
+            std::streambuf& buf = *in.rdbuf();
+            bool more = true;
+            while (more && !stop) {
+                if (std::char_traits<char>::eq_int_type(buf.sgetc(), std::char_traits<char>::eof())) {
+                    if (auto last = splitter.finish()) {
+                        lines.push_back(std::move(*last));
+                    }
+                    more = false;
+                } else {
+                    const std::streamsize n = buf.sgetn(
+                        chunk.data(),
+                        std::clamp<std::streamsize>(buf.in_avail(), 1, static_cast<std::streamsize>(chunk.size())));
+                    splitter.push(std::string_view(chunk.data(), static_cast<std::size_t>(n)), lines);
+                }
+                for (const protocol::Line& line : lines) {
+                    if (!handle(line)) {
+                        more = false;
                         break;
                     }
-                    handle_locked(line);
                 }
-                check_out();
+                lines.clear();
             }
         } catch (const std::exception& e) {  // bad_alloc on a huge line, random_device: the failure path, not terminate
-            fail(4, "backend_error", std::string("stdin reader: ") + e.what());
+            fail(4, protocol::ErrorCode::backend_error, std::string("stdin reader: ") + e.what());
         }
         {
             const std::lock_guard lock(queue_mutex);
@@ -397,7 +614,7 @@ void Running::charge(Phase phase, const perf::Totals& delta, const std::vector<p
     records.insert(records.end(), segments.begin(), segments.end());
 }
 
-void Running::publish(std::vector<json> events) {
+void Running::publish(std::vector<protocol::Event> events) {
     {
         const std::lock_guard lock(state_.queue_mutex);
         if (EngineState::RunningState* r = state_.find_running(request.id)) {
@@ -406,7 +623,7 @@ void Running::publish(std::vector<json> events) {
             r->positions = positions;
             r->timings = timings;
         }
-        for (json& e : events) {
+        for (protocol::Event& e : events) {
             state_.emit(state_.out, std::move(e));
         }
     }
@@ -415,19 +632,20 @@ void Running::publish(std::vector<json> events) {
     }
 }
 
-void Running::final(std::string_view reason, const json& extra) {
+void Running::final(
+    protocol::FinishReason reason, std::optional<std::string> stop_text, std::optional<protocol::FinalError> error) {
     ended_ = true;
     if (state_.failed) {
         return;
     }
     Counters stats{};
     if (reached_) {
-        stats = protocol::operator-(backend.counters(), before_);
+        stats = backend.counters() - before_;
         const Picks own = backend.session_picks(session);  // shared steps count every session's rows in the totals
         stats.routed_picks = own.routed_picks;
         stats.hot_picks = own.hot_picks;
     }
-    json f = protocol::final_event(
+    protocol::FinalEvent f = final_event(
         request.id,
         reason,
         prompt_tokens,
@@ -436,10 +654,9 @@ void Running::final(std::string_view reason, const json& extra) {
         state_.reproducible,
         timings,
         stats);
-    if (positions) {
-        f["positions"] = *positions;
-    }
-    f.update(extra);
+    f.positions = positions;
+    f.stop_text = std::move(stop_text);
+    f.error = std::move(error);
     {
         const std::lock_guard lock(state_.queue_mutex);
         if (state_.failed) {  // fail() wrote this request's final
@@ -454,33 +671,25 @@ void Running::final(std::string_view reason, const json& extra) {
                                      ? static_cast<double>(stats.hot_picks) / static_cast<double>(stats.routed_picks)
                                      : 0.0;
         if (positions) {
-            state_.emit(
-                state_.err,
-                {{"type", "diag"},
-                 {"id", request.id},
-                 {"positions", *positions},
-                 {"score_rows_s", protocol::per_second(*positions, timings.score_ms)},
+            diag(
+                {{"positions", *positions},
+                 {"score_rows_s", per_second(*positions, timings.score_ms)},
                  {"hot_share", hot_share}});
         } else {
-            state_.emit(
-                state_.err,
-                {{"type", "diag"},
-                 {"id", request.id},
-                 {"prompt_tokens", prompt_tokens},
+            diag(
+                {{"prompt_tokens", prompt_tokens},
                  {"completion_tokens", completion_tokens},
-                 {"prefill_tok_s", protocol::per_second(prompt_tokens, timings.prefill_ms)},
-                 {"decode_tok_s", protocol::per_second(completion_tokens, timings.decode_ms)},
+                 {"prefill_tok_s", per_second(prompt_tokens, timings.prefill_ms)},
+                 {"decode_tok_s", per_second(completion_tokens, timings.decode_ms)},
                  {"hot_share", hot_share}});
         }
     }
     for (const auto& [phase, records] : segments_) {
         if (state_.sync_segments) {
-            state_.emit(
-                state_.err, {{"type", "diag"}, {"id", request.id}, {"perf_layers", perf_layers(phase, records)}});
+            diag({{"perf_layers", perf_layers(phase, records)}});
         }
         if (state_.layer_events) {
-            state_.emit(
-                state_.err, {{"type", "diag"}, {"id", request.id}, {"perf_events", perf_events(phase, records)}});
+            diag({{"perf_events", perf_events(phase, records)}});
         }
     }
     if (state_.request_diag && state_.breakdown) {
@@ -489,8 +698,7 @@ void Running::final(std::string_view reason, const json& extra) {
               std::pair{"decode", &timings.decode},
               std::pair{"score", &timings.score}}) {
             if (t->steps > 0) {
-                state_.emit(
-                    state_.err, {{"type", "diag"}, {"id", request.id}, {"perf_writes", perf_writes(phase, *t)}});
+                diag({{"perf_writes", perf_writes(phase, *t)}});
             }
         }
     }
@@ -498,11 +706,18 @@ void Running::final(std::string_view reason, const json& extra) {
 }
 
 void Running::reject(const std::string& message) {
-    state_.error_event("bad_request", message, request.id);
-    final("error", {{"error", protocol::error_object("bad_request", message)}});
+    state_.error_event(protocol::ErrorCode::bad_request, message, request.id);
+    final(
+        protocol::FinishReason::error,
+        std::nullopt,
+        protocol::FinalError{.code = protocol::ErrorCode::bad_request, .message = message});
 }
 
-std::int64_t Running::context_limit() const { return std::min(state_.limits.context_length, info.max_context); }
+void Running::diag(json body) {
+    state_.emit(state_.err, protocol::DiagEvent{.id = request.id, .body = std::move(body)});
+}
+
+std::int64_t Running::context_limit() const { return std::min(state_.context_length, info.max_context); }
 
 bool Running::reproducible() const { return state_.reproducible; }
 
@@ -563,7 +778,7 @@ int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo&
         call([&] { backend.end_prompt(a.r->session, completed, a.r->prompt_tokens); }, who, phases);
         a.runner->prompt_ended(completed);
     };
-    const auto finish = [&](Active& a, std::string_view reason) {
+    const auto finish = [&](Active& a, protocol::FinishReason reason) {
         a.r->final(reason);
         ended_on_backend = true;
     };
@@ -580,7 +795,7 @@ int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo&
                         return s.fail_exit();
                     }
                 }
-                finish(a, "cancel");
+                finish(a, protocol::FinishReason::cancel);
             }
         }
         std::erase_if(active, [&](const Active& a) {
@@ -632,6 +847,13 @@ int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo&
             a.runner = factory->second(*a.r);
             if (!a.runner->start()) {
                 continue;  // rejected: its final is written, the slot stays free
+            }
+            if (a.r->cancelled()) {  // cancelled during its start checks: no backend call, the slot stays free
+                a.r->final(protocol::FinishReason::cancel);
+                if (s.failed) {
+                    return s.fail_exit();
+                }
+                continue;
             }
             a.r->begin();
             if (s.failed) {
@@ -734,7 +956,7 @@ int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo&
                 continue;
             }
             if (std::find(cut.begin(), cut.end(), a) != cut.end()) {
-                finish(*a, "cancel");
+                finish(*a, protocol::FinishReason::cancel);
                 continue;
             }
             const auto it = std::find(sampled.begin(), sampled.end(), a);
@@ -793,6 +1015,13 @@ void Engine::start_input() {
 int Engine::run(Backend& backend, const Codec& codec) {
     start_input();
     auto& s = *state_;
+    struct Revoke {
+        detail::EngineState& s;
+        explicit Revoke(detail::EngineState& state) : s(state) {}
+        Revoke(const Revoke&) = delete;
+        Revoke& operator=(const Revoke&) = delete;
+        ~Revoke() { s.revoke_codec(); }
+    } const revoke{s};
     const auto save = [&] {
         if (s.writable && !s.failed && !backend.save_profile()) {
             s.warning("profile_save_failed", "save_profile() failed; the engine goes on");
@@ -808,14 +1037,26 @@ int Engine::run(Backend& backend, const Codec& codec) {
                 "perf.sync_segments: a Finish after every segment; decode is slower, for diagnosis only");
         }
         const ModelInfo info = backend.info();
+        const std::int64_t context_length = std::min(s.context_length, info.max_context);
+        // The hand-off to the reader's count, as `ready` is written: a count before it is a bad_request, also during
+        // Reproducible Mode's blocking load.
         const auto ready = [&] {
+            {
+                const std::lock_guard lock(s.queue_mutex);
+                s.limits.context_length = context_length;
+                s.codec = &codec;
+                s.info = info;
+            }
             s.emit(
                 s.err,
-                {{"type", "ready"},
-                 {"startup_ms", detail::ms_since(s.start)},
-                 {"kv_mib", info.kv_mib},
-                 {"cache_slots", info.cache_slots},
-                 {"vocab", info.vocab}});
+                protocol::ReadyEvent{
+                    .protocol = protocol::version,
+                    .startup_ms = detail::ms_since(s.start),
+                    .kv_mib = info.kv_mib,
+                    .cache_slots = info.cache_slots,
+                    .vocab = info.vocab,
+                    .sessions = std::min<std::int64_t>(s.sessions, info.sessions),
+                    .context_length = context_length});
         };
         if (s.reproducible) {
             backend.load_initial_experts(true);
@@ -826,9 +1067,9 @@ int Engine::run(Backend& backend, const Codec& codec) {
         }
         return serve(s, backend, codec, info, save);
     } catch (const std::exception& e) {
-        s.fail(4, "backend_error", e.what());
+        s.fail(4, protocol::ErrorCode::backend_error, e.what());
     } catch (...) {
-        s.fail(4, "backend_error", "an unknown exception");
+        s.fail(4, protocol::ErrorCode::backend_error, "an unknown exception");
     }
     return s.fail_exit();
 }
@@ -836,25 +1077,34 @@ int Engine::run(Backend& backend, const Codec& codec) {
 void Engine::request_stop() noexcept { state_->request_stop(); }
 
 void Engine::fail(int exit_code, std::string_view code, std::string_view message) noexcept {
-    state_->fail(exit_code, code, message);
+    protocol::ErrorCode c = protocol::parse_error_code(code);
+    if (c == protocol::ErrorCode::unknown) {
+        c = protocol::fatal_code(exit_code).value_or(protocol::ErrorCode::backend_error);
+    }
+    state_->fail(exit_code, c, message);
+}
+
+void Engine::arm_exit_deadline(std::chrono::milliseconds deadline) noexcept {
+    state_->exit_deadline_ms = std::max<std::int64_t>(deadline.count(), 1);
 }
 
 void Engine::warning(std::string_view code, std::string_view message) { state_->warning(code, message); }
 
 void Engine::cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed) {
-    state_->emit(state_->err, {{"type", "cache_loaded"}, {"ms", ms}, {"experts", experts}, {"failed", failed}});
+    state_->emit(state_->err, protocol::CacheLoadedEvent{.ms = ms, .experts = experts, .failed = failed});
 }
 
 void Engine::memory_ledger(const json& fields) {
-    json j = fields;
-    j["type"] = "memory_ledger";
-    state_->emit(state_->err, std::move(j));
+    state_->emit(state_->err, protocol::MemoryLedgerEvent{.body = fields});
 }
 
 void Engine::diag(const json& fields) {
-    json j = fields;
-    j["type"] = "diag";
-    state_->emit(state_->err, std::move(j));
+    protocol::DiagEvent d{.body = fields};
+    if (const auto it = d.body.find("id"); it != d.body.end() && it->is_string()) {
+        d.id = it->get<std::string>();
+        d.body.erase(it);
+    }
+    state_->emit(state_->err, std::move(d));
 }
 
 }  // namespace ttiom::engine

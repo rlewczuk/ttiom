@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -25,7 +26,9 @@
 
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/engine.hpp"
+#include "strict.hpp"
 #include "ttiom/engine/fake_backend.hpp"
+#include "ttiom/protocol/event.hpp"
 
 // In-process Engine tests (REQUESTS, SCORE): stdin as a blocking pipe, stdout and stderr as parsed JSON lines,
 // run() on its own thread against FakeBackend.
@@ -74,15 +77,21 @@ private:
     std::array<char, 4096> buffer_{};
 };
 
-// A thread-safe output collecting lines; with fail_after = N, every write after the N-th line fails.
+// A thread-safe output collecting lines; with fail_after = N, every write after the N-th line fails. With a stream,
+// each line read through raw(), lines() or wait_for is checked once with check_strict.
 class LineSink final : public std::streambuf {
 public:
-    explicit LineSink(std::optional<std::size_t> fail_after = std::nullopt) : fail_after_(fail_after) {}
+    explicit LineSink(
+        std::optional<std::size_t> fail_after = std::nullopt,
+        std::optional<ttiom::protocol::Stream> stream = std::nullopt) :
+        stream_(stream), fail_after_(fail_after) {}
 
     // The next line's first character is written only after `delay`, in the writer's thread.
-    void slow_next_line(std::chrono::milliseconds delay) {
+    // With `skip`, the line after the next `skip` lines instead.
+    void slow_next_line(std::chrono::milliseconds delay, std::size_t skip = 0) {
         const std::lock_guard lock(mutex_);
         slow_ = delay;
+        slow_at_ = lines_.size() + skip;
         slow_started_ = false;
     }
     // Waits until a writer is inside the slow line; false after the timeout.
@@ -93,6 +102,7 @@ public:
 
     std::vector<std::string> raw() const {
         const std::lock_guard lock(mutex_);
+        check_locked();
         return lines_;
     }
     std::vector<json> lines() const {
@@ -107,6 +117,7 @@ public:
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         std::unique_lock lock(mutex_);
         for (;;) {
+            check_locked();
             std::vector<json> parsed;
             parsed.reserve(lines_.size());
             for (const std::string& l : lines_) {
@@ -129,7 +140,7 @@ protected:
         std::chrono::milliseconds delay{0};
         {
             const std::lock_guard lock(mutex_);
-            if (slow_ && current_.empty()) {
+            if (slow_ && current_.empty() && lines_.size() == slow_at_) {
                 delay = *slow_;
                 slow_.reset();
                 slow_started_ = true;
@@ -162,13 +173,22 @@ protected:
     }
 
 private:
+    void check_locked() const {
+        for (; stream_ && checked_ < lines_.size(); ++checked_) {
+            check_strict(lines_[checked_], *stream_);
+        }
+    }
+
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::vector<std::string> lines_;
+    std::optional<ttiom::protocol::Stream> stream_;
+    mutable std::size_t checked_ = 0;
     std::string current_;
     std::optional<std::size_t> fail_after_;
     bool failed_ = false;
     std::optional<std::chrono::milliseconds> slow_;
+    std::size_t slow_at_ = 0;  // the index of the slow line
     bool slow_started_ = false;
 };
 
@@ -199,7 +219,8 @@ public:
     explicit EngineHarness(const std::vector<std::string>& sets = {}, Options options = {}) :
         pipe_(std::make_unique<PipeBuf>()),
         in_(std::make_unique<std::istream>(pipe_.get())),
-        out_sink_(options.out_fails_after),
+        out_sink_(options.out_fails_after, ttiom::protocol::Stream::out),
+        err_sink_(std::nullopt, ttiom::protocol::Stream::err),
         out_(&out_sink_),
         err_(&err_sink_),
         config_(fake_config(sets)),
@@ -228,7 +249,10 @@ public:
     // run(backend, backend.codec()) on its own thread; the FakeBackend unless another is given.
     void start(ttiom::engine::Backend* backend = nullptr) {
         ttiom::engine::Backend* b = backend ? backend : fake_.get();
-        runner_ = std::thread([this, b] { code_ = engine_->run(*b, b->codec()); });
+        runner_ = std::thread([this, b] {
+            code_ = engine_->run(*b, b->codec());
+            returned_ = true;
+        });
     }
     void send(const std::string& text) { pipe_->write(text); }
     void send(const json& line) { pipe_->write(line.dump() + "\n"); }
@@ -248,6 +272,7 @@ public:
             });
         });
     }
+    bool returned() const { return returned_; }  // run() has returned
     int join() {
         runner_.join();
         return code_;
@@ -269,6 +294,7 @@ private:
     std::unique_ptr<ttiom::engine::FakeBackend> fake_;  // after the engine: its loader threads call the Notices
     std::thread runner_;
     int code_ = -1;
+    std::atomic<bool> returned_{false};
 };
 
 }  // namespace ttiom::test::engine

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// A score request (002-ENGINE/ENGINE/SCORE spec): parsing, the Score Windows on the Step Thread, the row math.
+// A score request (002-ENGINE/ENGINE/SCORE spec): the Score Windows on the Step Thread, the row math.
 
 #include "engine/score.hpp"
 
@@ -22,52 +22,13 @@
 
 namespace ttiom::engine::detail {
 
-using nlohmann::json;
-
 namespace {
 
 constexpr std::size_t window_rows = 16;
 
-[[noreturn]] void bad_tokens(const std::string& reason) { throw BadField("tokens: " + reason); }
-
 double ms_between(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
 }
-
-}  // namespace
-
-// Only `tokens` gets here: parse() rejects every other field, the sampling fields and `text` included.
-void parse_score(const json& o, Request& r, const Limits& limits) {
-    r.kind = Kind::score;
-    r.sampling.seed = 0;  // decision 3: a score request reports seed 0
-    const auto it = o.find("tokens");
-    if (it == o.end()) {
-        bad_tokens("missing");
-    }
-    if (!it->is_array()) {
-        bad_tokens("not an array");
-    }
-    const auto n = static_cast<std::int64_t>(it->size());
-    if (n < 2) {
-        bad_tokens(std::to_string(n) + " tokens, a score request needs at least 2");
-    }
-    if (n > limits.context_length) {
-        bad_tokens(std::to_string(n) + " tokens pass context_length " + std::to_string(limits.context_length));
-    }
-    r.tokens.reserve(it->size());
-    for (const json& t : *it) {
-        const bool in_range = t.is_number_unsigned()
-                                  ? t.get<std::uint64_t>() <= std::numeric_limits<std::int32_t>::max()
-                                  : t.is_number_integer() && t.get<std::int64_t>() >= 0 &&
-                                        t.get<std::int64_t>() <= std::numeric_limits<std::int32_t>::max();
-        if (!in_range) {
-            bad_tokens("not an integer in 0..2^31-1");
-        }
-        r.tokens.push_back(static_cast<std::int32_t>(t.get<std::int64_t>()));
-    }
-}
-
-namespace {
 
 class Score final : public Runner {
 public:
@@ -92,7 +53,7 @@ public:
             return false;
         }
         r_.prompt_tokens = n_;
-        r_.publish();
+        r_.publish({protocol::ProgressEvent{.id = q.id, .prompt_tokens = n_, .prefilled = 0}});
         logits_.resize(window_rows * static_cast<std::size_t>(r_.info.vocab));
         return true;
     }
@@ -121,7 +82,7 @@ public:
         const bool timed = r_.breakdown_timed();
         double rows_ms = 0;  // score_row's host top-k: the score phase's sampling_ms
         const std::size_t t = rows();
-        std::vector<nlohmann::json> events;
+        std::vector<protocol::Event> events;
         events.reserve(t);
         for (std::size_t row = 0; row < t; ++row) {
             const std::int64_t pos = at_ + static_cast<std::int64_t>(row);
@@ -143,7 +104,7 @@ public:
         r_.timings.score[perf::Part::sampling] += rows_ms;
         r_.publish(std::move(events));
         if (at_ >= n_ - 1) {
-            r_.final("done");
+            r_.final(protocol::FinishReason::done);
         }
     }
 
@@ -196,21 +157,16 @@ ScoreRow score_row(std::span<const float> logits, std::int32_t target, std::int3
     return r;
 }
 
-json score_event(const std::string& id, std::int64_t pos, std::int32_t target, const ScoreRow& r) {
-    json top = json::array();
-    for (const auto& [t, lp] : r.top) {
-        top.push_back(json::array({t, lp}));
-    }
+protocol::ScoreEvent score_event(const std::string& id, std::int64_t pos, std::int32_t target, const ScoreRow& r) {
     return {
-        {"type", "score"},
-        {"id", id},
-        {"pos", pos},
-        {"target", target},
-        {"logp", r.logp},
-        {"argmax", r.argmax},
-        {"logp_argmax", r.logp_argmax},
-        {"logp_eos", r.logp_eos},
-        {"top", std::move(top)}};
+        .id = id,
+        .pos = pos,
+        .target = target,
+        .logp = r.logp,
+        .argmax = r.argmax,
+        .logp_argmax = r.logp_argmax,
+        .logp_eos = r.logp_eos,
+        .top = r.top};
 }
 
 }  // namespace ttiom::engine::detail

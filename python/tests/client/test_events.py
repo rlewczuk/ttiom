@@ -4,7 +4,9 @@
 import json
 import os
 
-from ttiom.client import Engine
+import pytest
+
+from ttiom.client import PROTOCOL, Engine, EngineError
 
 from .conftest import T
 
@@ -17,6 +19,20 @@ def test_cache_loaded_before_ready_stub(stub_engine):
         assert engine.close(timeout=T) == 0
     assert {"type": "client_unparsed", "text": "not json"} in engine.events
     assert engine.events[0]["type"] == "config"
+
+
+def test_protocol_2_against_the_fake_backend(engine_bin):
+    assert PROTOCOL == 2
+    with Engine(engine=engine_bin, fake=True) as engine:
+        assert engine.wait_ready(timeout=T)["protocol"] == 2
+        assert engine.close(timeout=T) == 0
+
+
+def test_wait_ready_raises_on_another_protocol_stub(stub_engine_v1):
+    with Engine(engine=stub_engine_v1, fake=True) as engine:
+        with pytest.raises(EngineError, match="protocol 1, expected 2"):
+            engine.wait_ready(timeout=T)
+        assert engine.close(timeout=T) == 0
 
 
 def test_engine_runs_in_its_own_process_group_stub(stub_engine):

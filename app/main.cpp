@@ -34,7 +34,6 @@
 #include "dense/cpu_mask.hpp"
 #include "engine/build_info.hpp"
 #include "engine/foreign_output.hpp"
-#include "engine/protocol.hpp"
 #include "reader/calibration.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/engine/backend.hpp"
@@ -42,6 +41,7 @@
 #include "ttiom/engine/engine.hpp"
 #include "ttiom/engine/watchdog.hpp"
 #include "ttiom/loader/model_dir.hpp"
+#include "ttiom/protocol/event.hpp"
 
 namespace {
 
@@ -153,8 +153,11 @@ std::ostream* protocol_err = &std::cerr;
 
 // A fatal event written by main itself (no Engine exists, or it failed to start); returns the exit code.
 int fatal(Clock::time_point start, int exit_code, std::string_view code, std::string_view message) {
-    const nlohmann::json event{{"type", "fatal"}, {"t", seconds_since(start)}, {"code", code}, {"message", message}};
-    *protocol_err << ttiom::engine::protocol::event_line(event) << std::flush;
+    *protocol_err << ttiom::protocol::serialize(ttiom::protocol::FatalEvent{
+                         .t = seconds_since(start),
+                         .code = ttiom::protocol::parse_error_code(code),
+                         .message = std::string(message)})
+                  << std::flush;
     return exit_code;
 }
 
@@ -202,9 +205,9 @@ int calibrate_reader(const Config& cfg, double seconds, Clock::time_point start)
     }
     try {
         const auto diag = [&](nlohmann::json fields) {
-            fields["type"] = "diag";
-            fields["t"] = seconds_since(start);
-            std::cerr << ttiom::engine::protocol::event_line(fields) << std::flush;
+            std::cerr << ttiom::protocol::serialize(
+                             ttiom::protocol::DiagEvent{.t = seconds_since(start), .body = std::move(fields)})
+                      << std::flush;
         };
         const auto runs = cal::run(
             cal::model_files(*dir), seconds, version_line(), [&](const std::string& disk, const cal::Point& p) {
@@ -489,6 +492,7 @@ int serve(const Config& cfg, Clock::time_point start) {
     static FdInBuf in_buf;
     static std::istream in(&in_buf);
     auto engine = std::make_unique<Engine>(cfg, in, out, err, start);
+    engine->arm_exit_deadline(std::chrono::seconds(5));  // exits 3-5 end within 5 s of the failure
     engine_slot.store(engine.get());
     foreign_lines->set_engine(engine.get());
     signals->attach(*engine);

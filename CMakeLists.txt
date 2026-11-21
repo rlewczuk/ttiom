@@ -134,6 +134,7 @@ target_link_libraries(libttiom
         TT::Metalium
         TTNN::TTNN
         nlohmann_json::nlohmann_json
+        ttiom_protocol
 )
 
 add_subdirectory(src/cache)

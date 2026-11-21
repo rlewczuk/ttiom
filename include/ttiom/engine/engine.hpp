@@ -36,12 +36,17 @@ public:
     Engine& operator=(const Engine&) = delete;
 
     void start_input();  // startup step 1: the reader starts, requests queue; idempotent
-    // start_input(), ready/cache_loaded, serve until EOF or request_stop(); returns 0, or the fail() code.
+    // start_input(), ready/cache_loaded, serve until EOF or request_stop(); returns 0, or the fail() code. From before
+    // `ready` until it returns, the reader answers `count` lines with the Codec; it waits out a count's encode before
+    // returning, so the Codec may be destroyed after it.
     int run(Backend&, const Codec&);
     void request_stop() noexcept;  // any thread
     // Any thread; the first call wins. Finals `error` for the running and queued requests, then `fatal`; the
     // engine writes nothing afterwards and run() makes no Backend call and returns exit_code.
     void fail(int exit_code, std::string_view code, std::string_view message) noexcept;
+    // Off by default: from then on, the first fail() first starts a thread that ends the process with std::_Exit
+    // (exit_code) after `deadline`, whether or not its lines got written (docs/ENGINE-JSONL.md § Exit codes).
+    void arm_exit_deadline(std::chrono::milliseconds deadline) noexcept;
 
     void warning(std::string_view code, std::string_view message) override;
     void cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed) override;

@@ -25,6 +25,7 @@
 
 #include "dense/sampling.hpp"
 #include "support/engine_harness.hpp"
+#include "support/forwarding.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
@@ -35,6 +36,7 @@ using nlohmann::json;
 using ttiom::engine::FakeBackend;
 using ttiom::engine::Sampling;
 using ttiom::test::engine::EngineHarness;
+using ttiom::test::engine::Forwarding;
 using Ids = std::vector<std::int32_t>;
 using Lines = std::vector<json>;
 
@@ -129,46 +131,6 @@ Lines serve(EngineHarness& h, const std::vector<json>& lines) {
     CHECK(h.join() == 0);
     return h.out().lines();
 }
-
-// Forwards every call to the harness's FakeBackend; subclasses replace what a case needs. A case that acts in the
-// prefill overrides v1's prefill(ids, Progress), which is virtual here only to keep that case's body as v1 wrote
-// it: it is called once per chunk, with that one chunk's ids (not the whole prompt) and an empty Progress, and its
-// default feeds the chunk alone. An override that forwards to FakeBackend's v1 prefill(ids, Progress) adds an
-// end_prompt per chunk.
-class Forwarding : public ttiom::engine::Backend {
-public:
-    explicit Forwarding(EngineHarness& h) : h_(h), fake_(h.fake()) {}
-    using Backend::reset;
-    using Backend::sample;
-    using Backend::window;
-    ttiom::engine::ModelInfo info() const override { return fake_.info(); }
-    const ttiom::engine::Codec& codec() const override { return fake_.codec(); }
-    void load_initial_experts(bool wait) override { fake_.load_initial_experts(wait); }
-    void reset(std::int32_t session) override { fake_.reset(session); }
-    std::int64_t position(std::int32_t session) const override { return fake_.position(session); }
-    virtual bool prefill(std::span<const std::int32_t> chunk, const ttiom::engine::Progress&) {
-        fake_.prefill(0, chunk);
-        return true;
-    }
-    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
-        REQUIRE(session == 0);
-        (void)prefill(ids, ttiom::engine::Progress{});
-    }
-    void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override {
-        fake_.end_prompt(session, completed, prompt_tokens);
-    }
-    void window(std::span<const ttiom::engine::Part> parts) override { fake_.window(parts); }
-    void sample(std::span<const ttiom::engine::SampleRow> rows, std::span<std::int32_t> out) override {
-        fake_.sample(rows, out);
-    }
-    ttiom::engine::Counters counters() const override { return fake_.counters(); }
-    ttiom::engine::Picks session_picks(std::int32_t session) const override { return fake_.session_picks(session); }
-    bool save_profile() override { return fake_.save_profile(); }
-
-protected:
-    EngineHarness& h_;
-    FakeBackend& fake_;
-};
 
 // Records, at each save_profile, the id of the last final on stdout; returns `result`.
 class SaveRecorder final : public Forwarding {
@@ -465,8 +427,6 @@ TEST_SUITE("requests") {
         };
         const auto g = [](const json& fields) { return gen("bad", fields).dump(); };
         const json ok{{"text", "x"}, {"max_tokens", 2}};
-        const std::string long_text(64, 'a');
-        const json long_tokens = bytes(long_text);
         std::vector<std::string> seventeen(17, "s");
         const std::vector<Row> rows = {
             {"invalid JSON", "{\"type\": \"generate\",", false, "bad_json", ""},
@@ -497,13 +457,6 @@ TEST_SUITE("requests") {
             {"max_tokens 0", g({{"text", "x"}, {"max_tokens", 0}}), true, "bad_request", "max_tokens"},
             {"seed -1", g({{"text", "x"}, {"seed", -1}}), true, "bad_request", "seed"},
             {"17 stop strings", g({{"text", "x"}, {"stop", seventeen}}), true, "bad_request", "stop"},
-            {"a 64-token prompt as tokens",
-             g({{"tokens", long_tokens}}),
-             true,
-             "bad_request",
-             "tokens",
-             {"context_length=64"}},
-            {"a 64-token prompt as text", g({{"text", long_text}}), true, "bad_request", "text", {"context_length=64"}},
         };
         for (const Row& row : rows) {
             CAPTURE(row.name);
@@ -597,7 +550,7 @@ TEST_SUITE("requests") {
     }
 
     TEST_CASE("ending: at context_length 131072 a 131,056-token prompt ends with length after 16 tokens") {
-        // engine_128k's request at full size (LONG-CONTEXT); 131,072 tokens reach the context: a bad request.
+        // engine_128k's request at full size (LONG-CONTEXT); 131,072 tokens reach the context.
         EngineHarness h({"context_length=131072"});
         const auto prompt = [](std::size_t n) {
             Ids ids(n);
@@ -620,8 +573,8 @@ TEST_SUITE("requests") {
         const Lines b = of(out, "final", "over");
         REQUIRE(b.size() == 1);
         CHECK(b[0].at("finish_reason") == "error");
-        CHECK(b[0].at("error").at("code") == "bad_request");
-        CHECK(b[0].at("error").at("message").get<std::string>().find("tokens") != std::string::npos);
+        CHECK(b[0].at("error").at("code") == "context_length_exceeded");
+        CHECK(b[0].at("prompt_tokens") == 131'072);
         CHECK(of(out, "token", "over").empty());
     }
 
@@ -771,7 +724,8 @@ TEST_SUITE("requests") {
         // Regression: the token line was written before its count was published, so a fail() between the two
         // (the test thread seeing the line, or the watchdog) reported completion_tokens 0 after one token.
         EngineHarness h({"fake.eos_after=-1"});
-        h.out().slow_next_line(std::chrono::milliseconds(300));  // stdout's first line: a's first token
+        // stdout's third line, a's first token, after its progress at admission and after its one-row prompt
+        h.out().slow_next_line(std::chrono::milliseconds(300), 2);
         h.start();
         h.send(gen("a", {{"text", "x"}, {"max_tokens", 1000}}));
         REQUIRE(h.out().wait_slow_started());

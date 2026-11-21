@@ -11,6 +11,7 @@ add_executable(test_engine
         test_config.cpp
         test_device_backend.cpp
         test_engine_process.cpp
+        test_engine_protocol.cpp
         test_engine_requests.cpp
         test_engine_score.cpp
         test_engine_sessions.cpp
@@ -23,6 +24,8 @@ add_executable(test_engine
         test_engine_batch_host.cpp
         support/batch_run.hpp
         support/engine_harness.hpp
+        support/forwarding.hpp
+        support/strict.hpp
         support/passage.hpp
 )
 
@@ -57,13 +60,14 @@ ttiom_add_test(NAME host_engine_breakdown COMMAND test_engine --test-suite=break
 ttiom_add_test(NAME host_engine_config COMMAND test_engine --test-suite=config LABEL host)
 ttiom_add_test(NAME host_engine_seam COMMAND test_engine --test-suite=seam LABEL host)
 ttiom_add_test(NAME host_engine_requests COMMAND test_engine --test-suite=requests LABEL host)
+ttiom_add_test(NAME host_engine_protocol COMMAND test_engine --test-suite=protocol LABEL host)
 ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
 # Its make_backend cases open the loader fixtures' Model Directories.
 set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
 # Alone under ctest -j: wall-clock bounds (exit within 2-3 s, cancel within 100-150 ms).
-set_tests_properties(host_engine_process host_engine_requests PROPERTIES RUN_SERIAL TRUE)
+set_tests_properties(host_engine_process host_engine_protocol host_engine_requests PROPERTIES RUN_SERIAL TRUE)
 # build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack: it reads only the real model's manifest and
 # fails at step model_dir, before the device; and on the real directory with memory.cap_mib=1024, which fails at step
 # memory, also before the device (no lock, ≈ 1 s). Host like host_engine_passkey. A suite of its own, because

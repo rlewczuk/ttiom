@@ -16,8 +16,10 @@ target_sources(libttiom
         generate.cpp
         memory_ledger.cpp
         memory_ledger.hpp
-        protocol.cpp
-        protocol.hpp
+        prompt_check.cpp
+        prompt_check.hpp
+        events.cpp
+        events.hpp
         request.hpp
         scheduler.cpp
         scheduler.hpp

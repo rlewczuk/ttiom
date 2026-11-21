@@ -808,9 +808,12 @@ TEST_SUITE("supervisor") {
         for (std::size_t i = 0; i < delays.size(); ++i) {
             CAPTURE(i);
             CHECK(restart[i]["delay_ms"] == delays[i]);
-            const double gap = t_of(start[i + 1]) - t_of(exit[i]);
-            // engine_exit is logged after the drain, a little after the exit the delay counts from.
-            CHECK(gap >= delays[i] / 1000.0 - 0.005);
+            // engine_exit's t is after the drain, which under load trails the exit by tens of ms; exit_t is
+            // taken at the reap, at or before the instant the delay counts from. 2 ms: ms rounding of both ends.
+            const double exit_t = exit[i]["exit_t"].get<double>();
+            CHECK(exit_t <= t_of(exit[i]));
+            const double gap = t_of(start[i + 1]) - exit_t;
+            CHECK(gap >= delays[i] / 1000.0 - 0.002);
             CHECK(gap <= delays[i] / 1000.0 + slack_s(0.1));
         }
     }

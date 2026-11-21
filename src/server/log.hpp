@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -9,6 +10,9 @@
 #include <string_view>
 
 namespace ttiom::server {
+
+// A wall-clock time as the log's "t": Unix seconds, rounded to ms.
+double wall_seconds(std::chrono::system_clock::time_point t);
 
 enum class Level : std::uint8_t { warning, info, debug };  // log.level: each adds to the one before
 

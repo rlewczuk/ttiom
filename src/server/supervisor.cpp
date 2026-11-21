@@ -11,6 +11,7 @@
 #include <array>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <csignal>
@@ -167,6 +168,7 @@ struct Live {
 struct End {
     bool persistent = false, reset = false, ready = false;
     Clock::time_point exit_at{}, ready_at{};
+    std::chrono::system_clock::time_point exit_wall{};  // exit_at on the log's clock
 };
 
 struct Supervisor::Impl {
@@ -499,6 +501,7 @@ struct Supervisor::Impl {
         set_state(EngineState::restarting);
         End end;
         end.exit_at = Clock::now();
+        end.exit_wall = std::chrono::system_clock::now();
         return end;
     }
 
@@ -582,7 +585,8 @@ struct Supervisor::Impl {
             ended.swap(live);
             child = nullptr;
         }
-        ordered_json exit{{"type", "engine_exit"}, {"pid", ch.pid}};
+        // The line's t is after the drain; exit_t is the exit itself, which the backoff counts from.
+        ordered_json exit{{"type", "engine_exit"}, {"pid", ch.pid}, {"exit_t", wall_seconds(end.exit_wall)}};
         if (status.signaled()) {
             exit["signal"] = child::signal_name(status.signal);
         } else {
@@ -738,6 +742,7 @@ struct Supervisor::Impl {
         const child::Status status = child::reap(c.pidfd);
         c.pidfd = -1;
         end.exit_at = Clock::now();
+        end.exit_wall = std::chrono::system_clock::now();
         bool config_seen = false;
         {
             const std::lock_guard lock(mutex);

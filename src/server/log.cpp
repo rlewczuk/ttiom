@@ -12,14 +12,13 @@ namespace ttiom::server {
 
 using nlohmann::ordered_json;
 
-namespace {
-
 // Wall clock: the server runs for days and its lines are matched against client logs.
-double now_seconds() {
-    const double ms =
-        std::chrono::duration<double, std::milli>(std::chrono::system_clock::now().time_since_epoch()).count();
+double wall_seconds(std::chrono::system_clock::time_point t) {
+    const double ms = std::chrono::duration<double, std::milli>(t.time_since_epoch()).count();
     return std::round(ms) / 1000.0;
 }
+
+namespace {
 
 ordered_json coded(std::string_view type, std::string_view code, std::string_view message, ordered_json extra) {
     ordered_json event{{"type", type}, {"code", code}, {"message", message}};
@@ -56,7 +55,7 @@ void Log::emit(ordered_json event) {
     if (!event.is_object() || type == event.end()) {
         throw std::logic_error("Log: an event without \"type\"");
     }
-    ordered_json line{{"t", now_seconds()}, {"type", *type}};
+    ordered_json line{{"t", wall_seconds(std::chrono::system_clock::now())}, {"type", *type}};
     for (auto& item : event.items()) {
         if (item.key() != "type") {
             line[item.key()] = std::move(item.value());

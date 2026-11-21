@@ -21,4 +21,10 @@ target_link_libraries(test_reader
         libttiom
 )
 
+# The calibration sweeps' window scales with the build's factor (test_calibration.cpp kSweepSeconds).
+target_compile_definitions(test_reader
+    PRIVATE
+        TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}
+)
+
 ttiom_add_test(NAME host_reader COMMAND test_reader LABEL host)

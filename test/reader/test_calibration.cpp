@@ -28,6 +28,13 @@ using ttiom::test::reader::TempDir;
 
 namespace {
 
+// The sweeps' window S per point. A sweep keeps only reads that end inside S, and a point with none throws. The first
+// read of each thread touches its fresh 18,800,640 B buffer: 11-14 ms at depth 8 and 29-46 ms at depth 16 in the
+// default build, 77-83 ms and 134-166 ms under TSan (2026-11-21, load 15), ~6x and so beyond
+// TTIOM_TEST_TIMEOUT_FACTOR's 3. A sanitizer build (factor > 1) gets 2 x 0.05 s x the factor: 0.3 s under TSan, ≥ 1.8x
+// its worst first read.
+constexpr double kSweepSeconds = TTIOM_TEST_TIMEOUT_FACTOR == 1 ? 0.05 : 0.1 * TTIOM_TEST_TIMEOUT_FACTOR;
+
 // One 18,800,640 B row of ssd-throughput.md § Results: GB/s at depths 1, 2, 4, 8, 16.
 std::vector<Point> row(const std::vector<double>& gbps) {
     std::vector<Point> out;
@@ -171,7 +178,7 @@ TEST_SUITE("reader") {
         const std::vector<int> depths = {1, 2};
         std::vector<Point> seen;
         const std::vector<Point> points =
-            sweep(reader, sizes, depths, 0.05, [&](const Point& p) { seen.push_back(p); });
+            sweep(reader, sizes, depths, kSweepSeconds, [&](const Point& p) { seen.push_back(p); });
         REQUIRE(points.size() == 4);  // 16 MiB > the file: skipped
         CHECK(seen.size() == 4);
         for (std::size_t i = 0; i < points.size(); ++i) {
@@ -184,7 +191,7 @@ TEST_SUITE("reader") {
             CHECK(p.p50_ms > 0);
             CHECK(p.p50_ms <= p.p99_ms);
             // Whole reads only: the rate is a multiple of bytes / S.
-            const double reads = p.rate_bps * 0.05 / static_cast<double>(p.bytes);
+            const double reads = p.rate_bps * kSweepSeconds / static_cast<double>(p.bytes);
             CHECK(reads == doctest::Approx(std::round(reads)));
         }
     }
@@ -275,7 +282,8 @@ TEST_SUITE("reader") {
         CHECK(read_file(tmp.path).size() == 1);
     }
 
-    // Sparse copies (0 bytes written) at S = 0.05: 15 points of the 20 MiB copy, ≈ 0.8 s and a few KB of JSON.
+    // Sparse copies (0 bytes written) at S = kSweepSeconds (0.05 s in the default build): 15 points of the 20 MiB copy,
+    // ≈ 0.8 s and a few KB of JSON.
     TEST_CASE("calibration: run sweeps a drive's largest copy, writes every directory on it, skips an unkeyed disk") {
         TempDir tmp;
         ReaderFiles f;
@@ -301,7 +309,7 @@ TEST_SUITE("reader") {
         int points_seen = 0;
         const auto count = [&](const std::string&, const Point&) { ++points_seen; };
         try {
-            (void)run(f, 0.05, "ttiom test", count);
+            (void)run(f, kSweepSeconds, "ttiom test", count);
             FAIL("no throw");
         } catch (const std::runtime_error& e) {
             CHECK_MESSAGE(std::string(e.what()).find((tmp.path / "b").string()) != std::string::npos, e.what());
@@ -311,8 +319,8 @@ TEST_SUITE("reader") {
         fs::remove(tmp.path / "b" / kFileName);
 
         std::vector<std::string> disks_seen;
-        const std::vector<DriveRun> runs =
-            run(f, 0.05, "ttiom test", [&](const std::string& disk, const Point&) { disks_seen.push_back(disk); });
+        const std::vector<DriveRun> runs = run(
+            f, kSweepSeconds, "ttiom test", [&](const std::string& disk, const Point&) { disks_seen.push_back(disk); });
         REQUIRE(runs.size() == (two_disks ? 2 : 1));
         const DriveRun& keyed = runs[0];
         CHECK(keyed.disk == "nvme9n1");

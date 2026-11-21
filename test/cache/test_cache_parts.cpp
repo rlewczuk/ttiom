@@ -13,9 +13,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <iterator>
 #include <mutex>
+#include <set>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include <sys/types.h>
 
 #include "cache/pipeline.hpp"
 #include "cache_test.hpp"
@@ -27,12 +32,21 @@ using Event = FakeReader::Event;
 
 namespace {
 
-std::size_t process_threads() {
-    std::size_t n = 0;
-    for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
-        ++n;
+// The process's thread ids, from /proc/self/task. A joined thread can still be listed for a moment: pthread_join
+// returns when the kernel clears the thread's tid, before the task leaves its thread group.
+std::set<pid_t> thread_ids() {
+    std::set<pid_t> ids;
+    for (const auto& entry : std::filesystem::directory_iterator("/proc/self/task")) {
+        ids.insert(static_cast<pid_t>(std::stol(entry.path().filename().string())));
     }
-    return n;
+    return ids;
+}
+
+// The thread ids now listed that `before` did not list; threads that only left are ignored.
+std::set<pid_t> added_threads(const std::set<pid_t>& before) {
+    std::set<pid_t> added;
+    std::ranges::set_difference(thread_ids(), before, std::inserter(added, added.end()));
+    return added;
 }
 
 struct MatrixRange {
@@ -188,10 +202,11 @@ TEST_SUITE("host") {
         RealReader real;  // its pools start first
         FakeWriter writer;
         real.hook.hold(matrix_range(0, 0, 0).offset);
-        const std::size_t before = process_threads();
+        const std::set<pid_t> before = thread_ids();
         {
             ExpertCache cache(coded_pack(), make_placement({8, 8, 8, 8}), host_config(), writer, real);
-            CHECK(process_threads() == before + 1);
+            const std::set<pid_t> cache_thread = added_threads(before);
+            CHECK(cache_thread.size() == 1);
             std::vector<placement::Promotion> promotions;
             promotions.reserve(8);
             for (int i = 0; i < 8; ++i) {
@@ -199,12 +214,20 @@ TEST_SUITE("host") {
             }
             cache.apply(promote(promotions));
             REQUIRE(real.hook.wait_parts(1));  // 1 holds its first part; the others are queued or submitted
-            CHECK(process_threads() == before + 1);
+            CHECK(added_threads(before) == cache_thread);
             real.hook.release_all();
             CHECK(commit_until(cache, 8).size() == 8);
-            CHECK(process_threads() == before + 1);
+            CHECK(added_threads(before) == cache_thread);
         }
-        CHECK(process_threads() == before);
+        // The joined thread leaves /proc/self/task a moment after its join; one still there after 5 s was not joined.
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        std::set<pid_t> left = added_threads(before);
+        while (!left.empty() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            left = added_threads(before);
+        }
+        CAPTURE(left.size());
+        CHECK(left.empty());
     }
 
     TEST_CASE("the next part is submitted before a part's writes, at most 4 ahead, across Promotions") {

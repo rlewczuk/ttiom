@@ -821,7 +821,8 @@ TEST_SUITE("host_cache") {
             filled.set_value();
         });
         if (waited.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
-            static_cast<void>(f.release());  // its destructor would race the blocked wait_fill
+            // NOLINTNEXTLINE(bugprone-unused-return-value): leaked on purpose, its destructor would race wait_fill
+            static_cast<void>(f.release());
             waiter.detach();
             FAIL("wait_fill did not return within 10 s after start_fill threw");
         }

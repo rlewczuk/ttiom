@@ -583,8 +583,10 @@ struct EngineState {
 Running::Running(EngineState& state, Request r, Backend& b, const Codec& c, const ModelInfo& i, std::int32_t slot) :
     request(std::move(r)), backend(b), codec(c), info(i), session(slot), state_(state) {}
 
-bool Running::cancelled() const {
-    if (state_.stop || state_.failed) {
+bool Running::cancelled() const { return state_.stop || cancel_asked(); }
+
+bool Running::cancel_asked() const {
+    if (state_.failed) {
         return true;
     }
     const std::lock_guard lock(state_.queue_mutex);
@@ -786,10 +788,13 @@ int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo&
 
     for (;;) {
         // The boundary: cancels and request_stop(), the save, admission.
+        // One read of `stop` per boundary: a request_stop() during the scan (from a final's backend call, or
+        // another thread) then ends every running request at the next boundary, not part of them here.
+        const bool stopping = s.stop;
         for (Active& a : active) {
             if (a.r->ended()) {
                 ended_on_backend = true;
-            } else if (a.r->cancelled()) {
+            } else if (stopping || a.r->cancel_asked()) {
                 if (a.runner->prompt_open()) {
                     end_prompt(a, false);
                     if (s.failed) {

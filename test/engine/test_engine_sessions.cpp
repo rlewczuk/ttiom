@@ -27,6 +27,7 @@
 #include <vector>
 
 #include "support/engine_harness.hpp"
+#include "support/forwarding.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/fake_backend.hpp"
 #include "ttiom/perf/breakdown.hpp"
@@ -38,6 +39,7 @@ using ttiom::engine::Part;
 using ttiom::engine::PartKind;
 using ttiom::engine::SampleRow;
 using ttiom::test::engine::EngineHarness;
+using ttiom::test::engine::Forwarding;
 using Ids = std::vector<std::int32_t>;
 using Lines = std::vector<json>;
 using Row = std::vector<float>;
@@ -604,6 +606,72 @@ TEST_SUITE("sessions") {
         }
         // The stopping boundary's save (the 32 reached the backend) and the exit save.
         CHECK(h.fake().record().saves == 2);
+    }
+
+    TEST_CASE("request_stop during a boundary's cancels: the running requests all end at the next boundary") {
+        // r15's cancel ends it at a boundary; its final calls request_stop() from inside that boundary's scan. The
+        // stop takes effect whole at the next boundary, not for the requests scanned after r15 only.
+        class StopOnFinal final : public Forwarding {
+        public:
+            using Forwarding::Forwarding;
+            void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
+                fake_.prefill(session, ids);
+            }
+            ttiom::engine::Picks session_picks(std::int32_t session) const override {
+                if (session == 15 && !stopped_) {
+                    stopped_ = true;  // the Step Thread, inside Running::final, no lock held
+                    h_.engine().request_stop();
+                }
+                return Forwarding::session_picks(session);
+            }
+
+        private:
+            mutable bool stopped_ = false;
+        };
+        EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"});
+        StopOnFinal backend(h);
+        std::vector<json> requests;
+        requests.reserve(36);
+        for (std::size_t k = 0; k < 36; ++k) {
+            requests.push_back(numbered(k, 2, 1000));
+        }
+        queue_all(h, requests);
+        h.start(&backend);
+        REQUIRE(h.out().wait_for([](const Lines& l) {
+            for (std::size_t k = 0; k < 32; ++k) {
+                if (of(l, "token", id_of(k)).empty()) {
+                    return false;
+                }
+            }
+            return true;
+        }));
+        h.send(cancel(id_of(15)));
+        CHECK(h.join() == 0);  // stdin still open
+        const Lines finals = of(h.out().lines(), "final");
+        REQUIRE(finals.size() == 36);
+        std::vector<std::string> expected;
+        for (std::size_t k = 32; k < 36; ++k) {
+            expected.push_back(id_of(k));  // the queued finals, written by request_stop() before r15's final
+        }
+        expected.push_back(id_of(15));
+        for (std::size_t k = 0; k < 32; ++k) {
+            if (k != 15) {
+                expected.push_back(id_of(k));
+            }
+        }
+        std::vector<std::string> ids;
+        for (const json& f : finals) {
+            ids.push_back(f.at("id").get<std::string>());
+            CHECK(f.at("finish_reason") == "cancel");
+        }
+        std::string order;
+        for (const std::string& id : ids) {
+            order += id + " ";
+        }
+        INFO("finals: ", order);
+        CHECK(ids == expected);
+        // r15's boundary, the stop's boundary and the exit.
+        CHECK(h.fake().record().saves == 3);
     }
 
     TEST_CASE("fail with 32 running and 2 queued: finals error in admission order, then the queue, then fatal") {

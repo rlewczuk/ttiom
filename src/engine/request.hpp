@@ -66,8 +66,9 @@ public:
     std::optional<std::int64_t> positions;  // a score request's rows so far; every final of it carries them
     Timings timings;
 
-    bool cancelled() const;  // its cancel, request_stop() or fail()
-    void begin();            // counters() before, then reset(session): the request reached the backend
+    bool cancelled() const;     // its cancel, request_stop() or fail()
+    bool cancel_asked() const;  // its cancel or fail(), not request_stop()
+    void begin();               // counters() before, then reset(session): the request reached the backend
     bool ended() const { return ended_; }
     // The start of the first backend call that carried its rows.
     std::optional<Clock::time_point> first_call;

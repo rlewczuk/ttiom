@@ -107,6 +107,7 @@ std::vector<int> experts_of(const th::Batch& b) {
 struct Named {
     const char* name;
     th::Batch batch;
+    bool serial;  // also run on the 1-worker pool
 };
 
 // 4 rows over the 6 experts 1, 3, 6, 8, 11 and 14, every expert in 1 to 3 rows.
@@ -153,15 +154,18 @@ TEST_SUITE("hostform") {
         CHECK(none.resident_done == none.done);
     }
 
-    // The criterion's matrix: 4 batches × 4 pairings × pools of 1 and 14, with null marks and marks set before start.
+    // The criterion's matrix: 4 batches × 4 pairings on the 14-worker pool, and the 2 small batches × 4 pairings on
+    // the 1-worker pool, each with null marks and marks set before start. The 1-worker pool adds only the serial order
+    // (one worker reuses its scratch across every expert), which decode and the 32 groups' 16 experts show; the big
+    // batches there were ~85 % of the case's time (~4.3 of 5 s quiet) and repeat the 14-worker pool's units and bits.
     TEST_CASE("bits kept on records: the HostKernel's y equals ColdExpertFfn's on the same bytes") {
         const std::vector<Named> batches = {
-            {"decode", th::decode_batch(701, x_scale, kExperts)},
-            {"512 rows over every expert", th::spread_batch(702, x_scale, kExperts)},
-            {"260 rows of one expert", th::skewed_batch(703, x_scale, kExperts)},
-            {"32 rows in 32 groups", th::groups_batch(704, x_scale, kExperts)},
+            {"decode", th::decode_batch(701, x_scale, kExperts), true},
+            {"512 rows over every expert", th::spread_batch(702, x_scale, kExperts), false},
+            {"260 rows of one expert", th::skewed_batch(703, x_scale, kExperts), false},
+            {"32 rows in 32 groups", th::groups_batch(704, x_scale, kExperts), true},
         };
-        // ColdExpertFfn's y per batch and layer, computed once for both pools.
+        // ColdExpertFfn's y per batch and layer (wants[4 * batch + layer]), computed once for both pools.
         std::vector<std::vector<float>> wants;
         for (const auto& named : batches) {
             for (int layer = 0; layer < 4; ++layer) {
@@ -170,13 +174,16 @@ TEST_SUITE("hostform") {
         }
         for (const int workers : {1, 14}) {
             auto k = kernel_on(pool_of(workers));
-            std::size_t next = 0;
-            for (const auto& [name, b] : batches) {
+            for (std::size_t i = 0; i < batches.size(); ++i) {
+                const auto& [name, b, serial] = batches[i];
+                if (workers == 1 && !serial) {
+                    continue;
+                }
                 for (int layer = 0; layer < 4; ++layer) {
                     CAPTURE(workers);
                     CAPTURE(name);
                     CAPTURE(layer);
-                    const auto& want = wants[next++];
+                    const auto& want = wants[4 * i + static_cast<std::size_t>(layer)];
                     const auto picks = th::with_records(b.picks, layer);
                     CHECK(th::same_bits(run_kernel(*k, layer, b, picks), want));
                     Marks marks;
@@ -232,7 +239,9 @@ TEST_SUITE("hostform") {
 }
 
 TEST_SUITE("hostform") {
-    // 64 splits × 3 orders on a plain pool and on a jittered one: 384 jobs of 4 rows, ~ms each.
+    // 64 splits × 3 orders on a plain pool and on a jittered one: 384 jobs of 4 rows, ~ms each, each against the
+    // 14-worker pool's bits. 4 workers, not 14: every wait in a job spins without yielding, and under CPU load 14
+    // spinners starve the lander thread the job waits on (6.3 s a pool at load 19-27, 2.3 s on 4; ~1.1 s quiet both).
     TEST_CASE("ascending-id sums: every Host/Offline split and arrival order gives the all-resident bits") {
         const th::Batch b = six_experts_batch();
         const std::vector<int> experts = experts_of(b);
@@ -242,11 +251,13 @@ TEST_SUITE("hostform") {
         auto k14 = kernel_on(pool_of(14));
         const auto want = run_kernel(*k14, layer, b, resident);
         CHECK(th::same_bits(want, run_cold(layer, b)));
-        ThreadPool jittered(th::pool_options(14, 2000, 200));
+        ThreadPool plain(th::pool_options(4));
+        ThreadPool jittered(th::pool_options(4, 2000, 200));
+        auto kp = kernel_on(plain);
         auto kj = kernel_on(jittered);
         th::Slots slots = slots_of(layer);
         th::Rng rng(712);
-        for (HostKernel* k : {k14.get(), kj.get()}) {
+        for (HostKernel* k : {kp.get(), kj.get()}) {
             int same = 0;
             int runs = 0;
             for (int split = 0; split < 64; ++split) {

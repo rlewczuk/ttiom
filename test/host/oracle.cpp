@@ -3,6 +3,7 @@
 #include "oracle.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -95,11 +96,18 @@ void oracle_matmul_f64(
     double* out) {
     const int k = k_blocks * hd::qk_k;
     const int n_cols = c1 - c0;
-    const auto columns = [&](int begin, int end) {
+    // Threads claim column blocks from a counter rather than an even split: under load a
+    // preempted thread holds back its call by one block, not by 1/threads of the matrix.
+    // Each column's sum is the same whichever thread computes it.
+    const int n_blocks = (n_cols + column_block - 1) / column_block;
+    std::atomic<int> next_block{0};
+    const auto columns = [&] {
         std::vector<float> wf(static_cast<std::size_t>(k));
         std::vector<double> w(static_cast<std::size_t>(column_block) * static_cast<std::size_t>(k));
-        for (int c = begin; c < end; c += column_block) {
-            const int nb = std::min(column_block, end - c);
+        for (int b = next_block.fetch_add(1, std::memory_order_relaxed); b < n_blocks;
+             b = next_block.fetch_add(1, std::memory_order_relaxed)) {
+            const int c = c0 + b * column_block;
+            const int nb = std::min(column_block, c1 - c);
             for (int j = 0; j < nb; ++j) {
                 dequantize_weight_row(
                     type,
@@ -119,7 +127,7 @@ void oracle_matmul_f64(
     std::vector<std::thread> pool;
     pool.reserve(static_cast<std::size_t>(threads));
     for (int t = 0; t < threads; ++t) {
-        pool.emplace_back(columns, c0 + n_cols * t / threads, c0 + n_cols * (t + 1) / threads);
+        pool.emplace_back(columns);
     }
     for (auto& th : pool) {
         th.join();

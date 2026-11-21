@@ -77,9 +77,10 @@ TEST_SUITE("ffn") {
         }
     }
 
-    // ~3.6 s quiet (load 14-18), up to 6 s at load ~25, in the engine's kernels and the fp64 oracle; no faster
-    // version keeps its coverage, the only multi-expert check at every row count 1-64 with the clamps active
-    // (002-ENGINE/SLOW-UNDER-LOAD-REASONS).
+    // ~3.3 s quiet (load 14-16), 5.5 s at load ~22-29 (7.0 s before the oracle's block claiming), ~21 s at load
+    // 60-80 and 43.7 s once at load ~22 with io full avg60 ~12; the fp64 oracle is ~2/3 of it, the engine's kernels
+    // ~0.5 s; no faster version keeps its coverage, the only multi-expert check at every row count 1-64 with the
+    // clamps active (002-ENGINE/SLOW-UNDER-LOAD-REASONS, 003-SERVER/HOSTEXP-FFN-BATCH-512-43S-AT-LOAD-22).
     TEST_CASE("batch: 512 rows over 64 experts match the fp64 oracle, with the clamps active") {
         ColdExpertFfn ffn(th::SyntheticModel::get().source(), test_pool(), 512);
         for (int layer = 0; layer < 4; ++layer) {

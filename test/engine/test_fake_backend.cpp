@@ -29,6 +29,7 @@
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/fake_backend.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 
 using ttiom::engine::Config;
 using ttiom::engine::ConfigOptions;
@@ -66,6 +67,8 @@ struct RecordingNotices final : ttiom::engine::Notices {
     mutable std::mutex mutex;
     std::vector<std::pair<std::string, std::string>> warnings;
     std::vector<Load> loads;
+    std::vector<ttiom::HostCacheLoadReport> host_loads;
+    std::vector<std::string> order;  // "cache_loaded", "host_cache_loaded"
     std::vector<nlohmann::json> diags;
     std::vector<nlohmann::json> ledgers;
 
@@ -76,6 +79,12 @@ struct RecordingNotices final : ttiom::engine::Notices {
     void cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed) override {
         const std::lock_guard lock(mutex);
         loads.push_back({ms, experts, failed, std::this_thread::get_id()});
+        order.emplace_back("cache_loaded");
+    }
+    void host_cache_loaded(const ttiom::HostCacheLoadReport& r) override {
+        const std::lock_guard lock(mutex);
+        host_loads.push_back(r);
+        order.emplace_back("host_cache_loaded");
     }
     void diag(const nlohmann::json& fields) override {
         const std::lock_guard lock(mutex);
@@ -413,6 +422,16 @@ TEST_SUITE("seam") {
         REQUIRE(notices.loads.size() == 2);
         CHECK(notices.loads[1].thread != std::this_thread::get_id());
         CHECK(notices.ledgers.empty());  // FakeBackend has no memory ledger
+        // host_cache_loaded once per load, all zero, right after its cache_loaded.
+        CHECK(
+            notices.order ==
+            std::vector<std::string>{"cache_loaded", "host_cache_loaded", "cache_loaded", "host_cache_loaded"});
+        for (const ttiom::HostCacheLoadReport& r : notices.host_loads) {
+            CHECK(r.ms == 0.0);
+            CHECK(r.experts == 0);
+            CHECK(r.failed == 0);
+            CHECK(r.bytes == 0);
+        }
     }
 
     TEST_CASE("precondition errors throw std::invalid_argument without taking a step") {

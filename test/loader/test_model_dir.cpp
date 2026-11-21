@@ -35,7 +35,6 @@
 #include "ttiom/loader/model_dir.hpp"
 
 using ttiom::LoadError;
-using ttiom::MapMode;
 using ttiom::Matrix;
 using ttiom::ModelDir;
 using ttiom::ModelShape;
@@ -121,7 +120,7 @@ struct ModelCopy {
         --alive;
     }
     std::filesystem::path operator/(const std::string& name) const { return dir / name; }
-    ModelDir open(MapMode mode = MapMode::none) const { return ModelDir::open(dir, mode, shape_from_record()); }
+    ModelDir open() const { return ModelDir::open(dir, shape_from_record()); }
 };
 
 std::uint8_t get_byte(const std::filesystem::path& path, std::uint64_t offset) {
@@ -370,11 +369,10 @@ void sparse_host_pack(const ModelCopy& copy, const bool with_records) {
 }  // namespace
 
 TEST_SUITE("host") {
-    TEST_CASE("modeldir: the synthetic directory opens with MapMode none and map") {
+    TEST_CASE("modeldir: the synthetic directory opens") {
         const ModelShape shape = shape_from_record();
-        for (const MapMode mode : {MapMode::none, MapMode::map}) {
-            CAPTURE(static_cast<int>(mode));
-            const ModelDir model = ModelDir::open(fixture("model"), mode, shape);
+        {
+            const ModelDir model = ModelDir::open(fixture("model"), shape);
             CHECK(model.manifest()["format"] == "ttiom-manifest");
             CHECK(model.manifest()["files"].size() == 9);
             CHECK(model.shipped_profile() == fixture("model") / profile_name);
@@ -392,14 +390,32 @@ TEST_SUITE("host") {
             CHECK(
                 gate.ne == std::array<std::uint64_t, 3>{
                                shape.hidden, shape.intermediate, static_cast<std::uint64_t>(shape.experts)});
-            CHECK((mode == MapMode::map) == (gate.data != nullptr));
             CHECK(model.engram().path() == fixture("model") / engram_name);
             CHECK(model.engram().token_map().size() == record()["engram"]["token_map"].size());
         }
     }
 
+    TEST_CASE("modeldir: open lists and checks the four ISTA shards but maps none of them") {
+        const ModelDir model = ModelDir::open(fixture("model"), shape_from_record());
+        std::vector<std::string> shards;
+        for (std::uint32_t file = 0; file < ttiom::IstaGguf::shard_count; ++file) {
+            const std::filesystem::path path = fixture("model") / ttiom::IstaGguf::shard_name(file);
+            REQUIRE(std::filesystem::exists(path));
+            CHECK(model.ista().reader(file).size() == std::filesystem::file_size(path));
+            shards.push_back(path.string());
+            shards.push_back(std::filesystem::canonical(path).string());
+        }
+        std::ifstream maps("/proc/self/maps");
+        REQUIRE(maps);
+        for (std::string line; std::getline(maps, line);) {
+            for (const std::string& shard : shards) {
+                CHECK_MESSAGE(line.find(shard) == std::string::npos, line);
+            }
+        }
+    }
+
     TEST_CASE("modeldir: a moved ModelDir keeps its readers") {
-        ModelDir a = ModelDir::open(fixture("model"), MapMode::none, shape_from_record());
+        ModelDir a = ModelDir::open(fixture("model"), shape_from_record());
         const ttiom::DevicePack* pack = &a.device_pack();
         const ttiom::PackTensor* embedding = &a.embedding();
         const ModelDir b = std::move(a);
@@ -663,7 +679,7 @@ TEST_SUITE("host") {
         const ModelShape good = shape_from_record();
         auto check = [](ModelShape shape, const std::string& file, std::uint64_t found, std::uint64_t expected) {
             require_throws_naming(
-                [&] { (void)ModelDir::open(fixture("model"), MapMode::none, shape); },
+                [&] { (void)ModelDir::open(fixture("model"), shape); },
                 {file, std::to_string(found), std::to_string(expected)});
         };
         SUBCASE("layers") {
@@ -697,7 +713,7 @@ TEST_SUITE("host") {
         ModelShape s = good;
         s.intermediate += 256;
         require_throws_naming(
-            [&] { (void)ModelDir::open(fixture("model"), MapMode::none, s); },
+            [&] { (void)ModelDir::open(fixture("model"), s); },
             {coded_name,
              "layers.0.ffn.experts.0.w1.weight",
              nk(good.intermediate, good.hidden),
@@ -724,7 +740,7 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("modeldir: verify_full passes with 1 and 8 threads, reporting every listed file") {
-        const ModelDir model = ModelDir::open(fixture("model"), MapMode::none, shape_from_record());
+        const ModelDir model = ModelDir::open(fixture("model"), shape_from_record());
         for (const unsigned threads : {1u, 8u}) {
             CAPTURE(threads);
             check_progress(verify(model, threads), listed_names());
@@ -835,7 +851,7 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("modeldir: the directory gives the Coded Pack") {
-        const ModelDir model = ModelDir::open(fixture("model"), MapMode::none, shape_from_record());
+        const ModelDir model = ModelDir::open(fixture("model"), shape_from_record());
         CHECK(model.manifest()["version"] == json::array({1, 2}));
         CHECK(model.manifest()["files"].size() == 9);
         const ttiom::CodedPack& coded = model.coded_pack();
@@ -892,7 +908,7 @@ TEST_SUITE("host") {
     }
 
     TEST_CASE("modeldir: host the directory gives the Host Pack, and verify_full hashes each record once") {
-        const ModelDir model = ModelDir::open(fixture("model"), MapMode::none, shape_from_record());
+        const ModelDir model = ModelDir::open(fixture("model"), shape_from_record());
         REQUIRE(model.has_host_pack());
         const ttiom::HostPack& h = model.host_pack();
         CHECK(h.metadata().path() == fixture("model") / host_name);
@@ -906,7 +922,7 @@ TEST_SUITE("host") {
 
     TEST_CASE("modeldir: host a directory without its entry passes both checks, and host_pack() names the step") {
         const auto check = [](const std::filesystem::path& dir) {
-            const ModelDir model = ModelDir::open(dir, MapMode::none, shape_from_record());
+            const ModelDir model = ModelDir::open(dir, shape_from_record());
             CHECK_FALSE(model.has_host_pack());
             CHECK(model.manifest()["files"].size() == 8);
             CHECK_THROWS_WITH_AS(

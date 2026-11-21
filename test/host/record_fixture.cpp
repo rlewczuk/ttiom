@@ -62,8 +62,8 @@ RecordModel::RecordModel() : metadata_(ffn_metadata(4).read()) {
             t.ne = {static_cast<std::uint64_t>(k), static_cast<std::uint64_t>(n), record_experts};
             t.bytes = FileRange{};
             t.slice_size = slice;
-            t.data = buffers_[l][m].data();
             experts_.push_back(t);
+            data_.push_back(buffers_[l][m].data());
             threads.emplace_back([this, l, m, type, slice] {
                 Rng rng(0x2EC0000ULL + static_cast<std::uint64_t>(l) * 3 + static_cast<std::uint64_t>(m));
                 fill_random_blocks(type, buffers_[l][m].data(), slice * record_experts / block_bytes(type), rng);
@@ -86,7 +86,7 @@ RecordModel::RecordModel() : metadata_(ffn_metadata(4).read()) {
     }
 }
 
-hd::ExpertSource RecordModel::source() const { return hd::ExpertSource{&metadata_, experts_}; }
+hd::ExpertSource RecordModel::source() const { return hd::ExpertSource{&metadata_, experts_, data_}; }
 
 std::uint64_t RecordModel::rec(int layer) const { return layout_.layers.at(static_cast<std::size_t>(layer)).rec; }
 

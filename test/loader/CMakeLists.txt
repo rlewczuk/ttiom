@@ -74,13 +74,10 @@ target_compile_definitions(test_loader
 ttiom_add_test(NAME host_loader COMMAND test_loader --test-suite=host LABEL host)
 set_tests_properties(host_loader PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 
-# The model cases on $TTIOM_ISTA_DIR; the [ram] case locks ≈148 GB.
+# The model cases on $TTIOM_ISTA_DIR: headers and 64 slices; 0.8 s (2026-11-20).
 ttiom_add_test(NAME model_loader_ista
                COMMAND test_loader --test-suite=model --test-case=ista:* --test-case-exclude=*]
                LABEL model NEEDS TTIOM_ISTA_DIR)
-ttiom_add_test(NAME model_loader_ista_lock
-               COMMAND test_loader --test-suite=model --test-case=ista:*[ram]
-               LABEL model LOCKS ram NEEDS TTIOM_ISTA_DIR)
 
 # The model cases on $TTIOM_MODEL_DIR; each exits 77 while it has no manifest.json
 # (002-ENGINE/CONVERT builds it). The [full] case reads all 787 GB.

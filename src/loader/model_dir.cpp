@@ -521,7 +521,7 @@ ModelDir::ModelDir(ModelDir&&) noexcept = default;
 ModelDir& ModelDir::operator=(ModelDir&&) noexcept = default;
 ModelDir::~ModelDir() = default;
 
-ModelDir ModelDir::open(const std::filesystem::path& dir, MapMode host_variants, const ModelShape& shape) {
+ModelDir ModelDir::open(const std::filesystem::path& dir, const ModelShape& shape) {
     auto s = std::make_unique<State>();
     s->dir = dir;
 
@@ -547,7 +547,7 @@ ModelDir ModelDir::open(const std::filesystem::path& dir, MapMode host_variants,
     s->engram = std::make_unique<EngramFile>(EngramFile::open(dir / engram.name));
     check_version_major(s->engram->metadata(), "ttiom-engram", engram);
 
-    s->ista = std::make_unique<IstaGguf>(dir, host_variants);
+    s->ista = std::make_unique<IstaGguf>(dir);
 
     s->embedding = &check_pack_shape(*s->pack, shape);
     check_coded_shape(*s->coded_pack, shape);

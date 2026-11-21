@@ -99,11 +99,10 @@ struct RunHooks {
     std::function<void(Subprocess&)> after_finals{};
 };
 
-// The warnings a model run may give: memory_lock_failed (RLIMIT_MEMLOCK under ~148 GB), CACHE's two and
-// reader_uncalibrated (a Model Directory never swept by ttiom --calibrate-reader).
+// The warnings a model run may give: CACHE's two and reader_uncalibrated (a Model Directory never swept by
+// ttiom --calibrate-reader).
 inline bool allowed_warning(std::string_view code) {
-    return code == "memory_lock_failed" || code == "promotion_failed" || code == "reader_cpus_ignored" ||
-           code == "reader_uncalibrated";
+    return code == "promotion_failed" || code == "reader_cpus_ignored" || code == "reader_uncalibrated";
 }
 
 inline nlohmann::json parse_line(const std::string& text, const char* stream) {

@@ -128,6 +128,15 @@ void fields(V& v, CacheLoadedEvent& e) {
 }
 
 template <class V>
+void fields(V& v, HostCacheLoadedEvent& e) {
+    v("t", e.t);
+    v("ms", e.ms);
+    v("experts", e.experts);
+    v("bytes", e.bytes);
+    v("failed", e.failed);
+}
+
+template <class V>
 void fields(V& v, WarningEvent& e) {
     v("t", e.t);
     v("code", e.code);
@@ -173,6 +182,7 @@ TTIOM_EVENT(ConfigEvent, "config", err);
 TTIOM_EVENT(MemoryLedgerEvent, "memory_ledger", err);
 TTIOM_EVENT(ReadyEvent, "ready", err);
 TTIOM_EVENT(CacheLoadedEvent, "cache_loaded", err);
+TTIOM_EVENT(HostCacheLoadedEvent, "host_cache_loaded", err);
 TTIOM_EVENT(WarningEvent, "warning", err);
 TTIOM_EVENT(ErrorEvent, "error", err);
 TTIOM_EVENT(FatalEvent, "fatal", err);
@@ -517,6 +527,7 @@ constexpr auto kinds = kinds_of<
     MemoryLedgerEvent,
     ReadyEvent,
     CacheLoadedEvent,
+    HostCacheLoadedEvent,
     WarningEvent,
     ErrorEvent,
     FatalEvent,

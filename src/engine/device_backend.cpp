@@ -56,7 +56,7 @@ DeviceParams device_params(const Config& c) {
     p.engram.decode_readers = static_cast<int>(c.get_int("engram.decode_readers"));
     p.engram.batch_readers = static_cast<int>(c.get_int("engram.batch_readers"));
     p.engram.cpus = c.get_cpus("engram.cpus");
-    p.lock_host_variants = c.get_bool("memory.lock_host_variants");
+    p.host_cache.lock = c.get_bool("memory.lock_host_variants");
     p.cap_mib = c.memory_cap_mib();
     p.cache.budget_mib = c.cache_budget_mib();
     p.cache.reserve_mib = static_cast<std::uint64_t>(c.get_int("cache.reserve_mib"));
@@ -67,6 +67,7 @@ DeviceParams device_params(const Config& c) {
     p.reader.part_bytes = static_cast<std::uint64_t>(c.get_int("reader.part_kib")) << 10;
     p.cache.part_bytes = p.reader.part_bytes;
     p.cache.cpus = p.reader.cpus;
+    p.host_cache.fill_cpus = p.reader.cpus;
     const auto& engram_depth = c.value("reader.engram_drive_depth");
     p.reader.engram_drive_depth = engram_depth.is_string() ? 0 : engram_depth.get<int>();
     p.placement = c.placement();
@@ -89,7 +90,22 @@ DeviceParams device_params(const Config& c) {
     return p;
 }
 
-LedgerInputs ledger_inputs(const DeviceParams& p, std::uint64_t cap, CapSource source, const ModelDir& dir) {
+LedgerInputs ledger_inputs(
+    const DeviceParams& p,
+    std::uint64_t cap,
+    CapSource source,
+    const ModelDir& dir,
+    const host::HostForm& form,
+    const reader::Reader& reader) {
+    const int layers = dir.coded_pack().layers(), experts = dir.coded_pack().experts();
+    std::vector<std::uint64_t> slot_bytes;
+    slot_bytes.reserve(static_cast<std::size_t>(layers) * static_cast<std::size_t>(experts));
+    for (int l = 0; l < layers; ++l) {
+        for (int e = 0; e < experts; ++e) {
+            slot_bytes.push_back(form.slot_bytes(l, e));
+        }
+    }
+    const auto pack = static_cast<reader::Pack>(form.locate(0, 0).file);
     return LedgerInputs{
         .cap = cap,
         .cap_source = source,
@@ -98,8 +114,46 @@ LedgerInputs ledger_inputs(const DeviceParams& p, std::uint64_t cap, CapSource s
         .chunk_tokens = p.dense.chunk_tokens,
         .promotion_staging_bytes = ExpertCache::staging_bytes(p.cache),
         .router_copies = false,  // placement.lookahead.enabled is LOOKAHEAD's
-        .layers = static_cast<std::uint16_t>(dir.coded_pack().layers()),
-        .experts = static_cast<std::uint16_t>(dir.coded_pack().experts())};
+        .layers = static_cast<std::uint16_t>(layers),
+        .experts = static_cast<std::uint16_t>(experts),
+        .slot_bytes = std::move(slot_bytes),
+        .host_form_scratch = form.scratch_bytes(p.dense.chunk_tokens),
+        .reserve_floor =
+            static_cast<std::uint32_t>(reader.lanes(pack)) + static_cast<std::uint32_t>(p.pool.cpus.size())};
+}
+
+std::unique_ptr<host::HostForm> open_host_form(const ModelDir& dir) {
+    try {
+        return host::make_host_form(host::FormKind::iq2_xs, dir);
+    } catch (const std::exception& e) {
+        throw DeviceError(std::string("host_form: ") + e.what());
+    }
+}
+
+std::optional<std::string> host_fit_failure(const MemoryLedger& l) {
+    const placement::HostBudget& h = l.host;
+    if (h.classes.empty()) {
+        return std::nullopt;
+    }
+    std::vector<std::uint64_t> records(h.classes.size());
+    for (const std::uint8_t c : h.record_class) {
+        ++records.at(c);
+    }
+    bool fits = true;
+    std::uint64_t need = 0, slots = 0;
+    for (std::size_t c = 0; c < h.classes.size(); ++c) {
+        const placement::HostClass& k = h.classes[c];
+        fits = fits && k.slots >= records[c] + k.reserve_floor;
+        need += (records[c] + k.reserve_floor) * k.slot_bytes;
+        slots += k.slots;
+    }
+    if (fits) {
+        return std::nullopt;
+    }
+    return "memory: cap " + std::to_string(l.cap) + " B (" + cap_source_name(l.cap_source) + "): the Host Cache of " +
+           std::to_string(h.bytes) + " B holds " + std::to_string(slots) +
+           " slots, but every record plus the floors (" + std::to_string(h.record_class.size()) + " records) need " +
+           std::to_string(need) + " B: until Offline Experts are served, raise memory.cap_mib or RLIMIT_MEMLOCK";
 }
 
 std::optional<std::string> slot_floor_failure(
@@ -345,36 +399,42 @@ public:
 private:
     // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1); docs/engine.md § Startup gives the order.
     void open() {
-        dir_ = at_step("model_dir", [&] { return ModelDir::open(p_.model_dir, MapMode::map); });
+        dir_ = at_step("model_dir", [&] { return ModelDir::open(p_.model_dir); });
+        form_ = open_host_form(*dir_);
+        at_step("reader", [&] { open_reader(); });
         at_step("usage profile", [&] {
             profile_ = std::make_unique<placement::UsageProfile>(placement::UsageProfile::load(p_.profile));
         });
         open_memory();
-        if (p_.lock_host_variants) {
-            at_step("lock thread", [&] {
-                lock_thread_ = std::thread([this] {
-                    try {
-                        // Off the service CPUs: its page faults would share them with CACHE's I/O thread.
-                        const cpu_set_t set = dense::detail::cpu_set_from(p_.device.metal_thread_cpus, true);
-                        if (!p_.device.metal_thread_cpus.empty()) {
-                            (void)pthread_setaffinity_np(pthread_self(), sizeof set, &set);
-                        }
-                        dir_->ista().lock();
-                    } catch (const std::exception& e) {
-                        notices_.warning("memory_lock_failed", e.what());
-                    }
-                });
-            });
-        }
         at_step("tokenizer", [&] { codec_ = std::make_unique<TokenizerCodec>(Tokenizer(dir_->ista().metadata())); });
-        at_step("reader", [&] { open_reader(); });
         at_step("thread pool", [&] { pool_ = make_cold_pool(p_.pool); });
         at_step("trace", [&] { trace_ = placement::open_trace(p_.placement); });
-        p_.cache.warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
-        // MoeStep keeps references to p_.placement, p_.cache and reader_, which outlive it.
+        const auto warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
+        p_.cache.warn = warn;
+        p_.host_cache.warn = warn;
+        p_.host_cache.layers = static_cast<std::uint16_t>(model_dir().coded_pack().layers());
+        p_.host_cache.experts = static_cast<std::uint16_t>(model_dir().coded_pack().experts());
+        // On the fill thread, also before ready; dropped once close() has begun.
+        p_.moe.host_cache_loaded = [this](const HostCacheLoadReport& r) {
+            if (!closing_.load()) {
+                notices_.host_cache_loaded(r);
+            }
+        };
+        // MoeStep keeps references to form_, p_.placement, p_.cache, reader_, ledger_.host and p_.host_cache, which
+        // outlive it; its prepare() in layer_stack builds the Host Cache.
         at_step("moe", [&] {
             moe_ = std::make_unique<MoeStep>(
-                *dir_, *pool_, p_.placement, *profile_, trace_.get(), p_.cache, *reader_, p_.moe);
+                *dir_,
+                *form_,
+                *pool_,
+                p_.placement,
+                *profile_,
+                trace_.get(),
+                p_.cache,
+                *reader_,
+                ledger_.host,
+                p_.host_cache,
+                p_.moe);
         });
         at_step("engram", [&] { engram_ = std::make_unique<engram::EngramStage>(dir_->engram(), p_.engram); });
         at_step("device", [&] {
@@ -428,10 +488,17 @@ private:
         });
     }
 
+    const ModelDir& model_dir() const {
+        if (!dir_) {
+            throw std::logic_error("DeviceBackend: the Model Directory is not open");
+        }
+        return *dir_;
+    }
+
     // Step reader (docs/architecture.md § 10.4): the drive pools, before the device opens; one diag of the drives.
     void open_reader() {
         p_.reader.warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
-        reader_ = std::make_unique<reader::Reader>(*dir_, p_.reader);
+        reader_ = std::make_unique<reader::Reader>(model_dir(), p_.reader);
         nlohmann::json drives = nlohmann::json::array();
         for (int d = 0; d < static_cast<int>(reader_->drives().size()); ++d) {
             nlohmann::json packs = nlohmann::json::array();
@@ -450,12 +517,12 @@ private:
         notices_.diag({{"reader", {{"drives", std::move(drives)}}}});
     }
 
-    // Step memory (docs/architecture.md § 10.8): the cap split once, before the lock thread and the device. The
-    // event comes first also on a failure, so the split shows why.
+    // Step memory (docs/architecture.md § 10.8): the cap split once, before the device. The event comes first also on
+    // a failure, so the split shows why.
     void open_memory() {
         const auto [cap, source] = at_step("memory", [&] { return resolve_cap(p_.cap_mib, read_memory_limits()); });
         try {
-            ledger_ = split_memory(ledger_inputs(p_, cap, source, *dir_), *profile_);
+            ledger_ = split_memory(ledger_inputs(p_, cap, source, model_dir(), *form_, *reader_), *profile_);
         } catch (const LedgerFailure& f) {
             notices_.memory_ledger(f.ledger.event());
             throw DeviceError(f.what());  // already "memory: cap …"
@@ -463,11 +530,15 @@ private:
             throw DeviceError(std::string("memory: ") + e.what());
         }
         notices_.memory_ledger(ledger_.event());
+        if (const auto failure = host_fit_failure(ledger_)) {
+            throw DeviceError(*failure);
+        }
     }
 
     // ARCH § 1.2: the stack, the MoE stage (the Expert Cache), the Engram stage, the device, then the host parts.
     // Idempotent; also the cleanup of a failed open.
     void close() noexcept {
+        closing_.store(true);
         const auto closed = [this](const char* name) {
             if (p_.debug) {
                 notices_.diag({{"close", name}});
@@ -499,6 +570,7 @@ private:
             reader_.reset();
             closed("reader");
         }
+        form_.reset();
         if (device_) {
             if (p_.debug) {
                 notices_.diag({{"dram_after_open", dram_after_open_}, {"dram_before_close", dram_bytes(*device_)}});
@@ -509,9 +581,6 @@ private:
         pool_.reset();
         profile_.reset();
         trace_.reset();
-        if (lock_thread_.joinable()) {
-            lock_thread_.join();
-        }
         codec_.reset();
         dir_.reset();
     }
@@ -634,8 +703,9 @@ private:
     Notices& notices_;
     perf::Breakdown breakdown_;  // the stages' timers; before them, so it outlives them
     std::optional<ModelDir> dir_;
-    MemoryLedger ledger_;  // HOST-CACHE sizes its region from ledger_.host
-    std::thread lock_thread_;
+    std::unique_ptr<host::HostForm> form_;  // refers into dir_
+    MemoryLedger ledger_;                   // MoeStep's Host Cache takes its classes from ledger_.host
+    std::atomic<bool> closing_{false};      // set first in close(): a late host_cache_loaded is dropped
     std::unique_ptr<TokenizerCodec> codec_;
     std::unique_ptr<host::ThreadPool> pool_;
     std::unique_ptr<placement::UsageProfile> profile_;

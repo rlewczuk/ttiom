@@ -116,9 +116,12 @@ public:
         if (!w_.commit_results) {
             return {};
         }
+        const std::uint32_t id = w_.next_result_id++;
+        const bool failed =
+            std::find(w_.failed_results.begin(), w_.failed_results.end(), id) != w_.failed_results.end();
         return {placement::Result{
-            .id = w_.next_result_id++,
-            .status = placement::Result::Status::done,
+            .id = id,
+            .status = failed ? placement::Result::Status::failed : placement::Result::Status::done,
             .bytes = 1,
             .queue_ms = 0,
             .read_ms = 0,
@@ -138,6 +141,82 @@ public:
 private:
     World& w_;
     SlotTensors none_;
+};
+
+constexpr std::size_t kFakeRecords = std::size_t{40} * 384;
+
+std::byte* fake_records() {
+    static std::vector<std::byte> bytes(kFakeRecords);
+    return bytes.data();
+}
+
+std::size_t fake_index(const HostSlot& s) {
+    const auto i = static_cast<std::size_t>(s.data - fake_records());
+    REQUIRE(i < kFakeRecords);
+    return i;
+}
+
+// HOST-CACHE's contract for MOE's calls: logs make_host, set_heat, "start_fill <n>", host_commit, "demand L E",
+// "set_hot L E 0|1"; find/state/failed from the World; a demand of a slot not loading is std::logic_error.
+class FakeHost final : public ttiom::moe::HostSeam {
+public:
+    explicit FakeHost(World& w) : w_(w), landed_(kFakeRecords) {
+        for (auto& l : landed_) {
+            l.store(true);
+        }
+    }
+    FakeHost(const FakeHost&) = delete;
+    FakeHost& operator=(const FakeHost&) = delete;
+    ~FakeHost() override {
+        if (done_ && w_.fill_done_at_destroy) {
+            done_(*w_.fill_done_at_destroy);
+        }
+    }
+    std::optional<HostSlot> find(int layer, int expert) const override {
+        return w_.host_state(layer, expert) ? std::optional<HostSlot>(fake_slot(layer, expert)) : std::nullopt;
+    }
+    HostCache::State state(const HostSlot& s) const override {
+        const std::size_t i = fake_index(s);
+        return w_.host_state(static_cast<int>(i / 384), static_cast<int>(i % 384)).value_or(HostCache::State::free);
+    }
+    bool failed(const HostSlot& s) const override {
+        const std::size_t i = fake_index(s);
+        return w_.host_failed(static_cast<int>(i / 384), static_cast<int>(i % 384));
+    }
+    const std::atomic<bool>& landed(const HostSlot& s) const override { return landed_[fake_index(s)]; }
+    void demand(const HostSlot& s) override {
+        if (state(s) != HostCache::State::loading) {
+            throw std::logic_error("FakeHost: demand of a slot that is not loading");
+        }
+        const std::size_t i = fake_index(s);
+        w_.add("demand " + std::to_string(i / 384) + " " + std::to_string(i % 384));
+    }
+    void set_hot(int layer, int expert, bool hot) override {
+        w_.add("set_hot " + std::to_string(layer) + " " + std::to_string(expert) + " " + (hot ? "1" : "0"));
+    }
+    std::vector<placement::Result> commit() override {
+        w_.add("host_commit");
+        return {};
+    }
+    void set_heat(std::span<const float> heat) override {
+        w_.add("set_heat");
+        w_.heat.assign(heat.begin(), heat.end());
+    }
+    void start_fill(
+        std::span<const placement::Prefetch> loads, std::function<void(const HostCacheLoadReport&)> done) override {
+        w_.add("start_fill " + std::to_string(loads.size()));
+        w_.host_fill.assign(loads.begin(), loads.end());
+        done_ = std::move(done);
+        if (w_.fill_done_at_start) {
+            done_(*w_.fill_done_at_start);
+        }
+    }
+    std::uint64_t offset(int layer, int expert) const override { return w_.host_offset(layer, expert); }
+
+private:
+    World& w_;
+    std::vector<std::atomic<bool>> landed_;
+    std::function<void(const HostCacheLoadReport&)> done_;
 };
 
 class FakeDeviceWork final : public ttiom::moe::DeviceWork {
@@ -197,6 +276,11 @@ public:
         w_.cache_placement = p;
         return std::make_unique<FakeCache>(w_);
     }
+    std::unique_ptr<ttiom::moe::HostSeam> make_host(const placement::HostBudget& b) override {
+        w_.add("make_host");
+        w_.host_budget = b;
+        return std::make_unique<FakeHost>(w_);
+    }
 
 private:
     World& w_;
@@ -224,6 +308,13 @@ const ttnn::Tensor& host_tensor(int R) {
 std::size_t World::count(const std::string& event) const { return std::count(log.begin(), log.end(), event); }
 
 std::unique_ptr<ttiom::moe::Backend> make_backend(World& w) { return std::make_unique<FakeBackend>(w); }
+
+HostSlot fake_slot(int layer, int expert) {
+    return {
+        .cls = 0,
+        .index = static_cast<std::uint32_t>((layer * 384) + expert),
+        .data = fake_records() + (static_cast<std::ptrdiff_t>(layer) * 384) + expert};
+}
 
 placement::Placement RecordingPolicy::initial(const placement::Budgets& b, const placement::UsageProfile&) {
     world_.add("initial " + std::to_string(b.cache_bytes));
@@ -258,6 +349,9 @@ placement::Decisions RecordingPolicy::tick(const placement::Tick& t) {
         o.result_ids.push_back(r.id);
     }
     ticks.push_back(std::move(o));
+    if (world_.decide) {
+        return world_.decide(ticks.size());
+    }
     placement::Decisions d;
     d.promote.push_back({.id = static_cast<std::uint32_t>(ticks.size()), .layer = 0, .expert = 1, .replaces = -1});
     return d;

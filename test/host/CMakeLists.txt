@@ -81,11 +81,13 @@ if(UV_EXECUTABLE)
   set_tests_properties(host_hostexp_hostform_mini PROPERTIES FIXTURES_REQUIRED convert_mini_dir)
 endif()
 
-# REF-ISTA's Host Variant dumps on the real shards (mapped, read through the page cache).
+# REF-ISTA's Host Variant dumps against the IQ2_XS kernel on the real Host Pack's records (mapped, read through the
+# page cache). fast: 5.9 s warm (load 26.9 -> 9.9, 2026-11-21), 14.9 s cold (load 5.0, io 1.1 -> 14.5; on the ISTA
+# mapping 8.7 s); full: 68.7 s (load 7.7 -> 14.5, io 14.5 -> 52.4; on the ISTA mapping 74.5 s at io 5 -> 48).
 ttiom_add_test(NAME hostexp_ista_fast COMMAND test_hostexp --test-suite=ista --test-case=*fast*
-               LABEL model LOCKS ram NEEDS TTIOM_ISTA_DIR TTIOM_DATA_DIR)
+               LABEL model LOCKS ram NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)
 ttiom_add_test(NAME hostexp_ista_full COMMAND test_hostexp --test-suite=ista --test-case=*all*
-               LABEL model LOCKS ram NEEDS TTIOM_ISTA_DIR TTIOM_DATA_DIR)
+               LABEL model LOCKS ram NEEDS TTIOM_MODEL_DIR TTIOM_DATA_DIR)
 
 # The MXFP4 kernel on 24 real Coded Pack records (451,215,360 B read by O_DIRECT, 0 B written; ≈ 4 GB of RAM):
 #   set -a; . .cswd/machine.env; set +a

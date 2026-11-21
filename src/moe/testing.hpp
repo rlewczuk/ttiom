@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "moe/seams.hpp"
+#include "ttiom/placement/config.hpp"
 #include "ttiom/moe/moe_step.hpp"
 
 namespace ttiom::moe {
@@ -22,20 +23,30 @@ struct Access {
         std::unique_ptr<placement::Policy>,
         placement::UsageProfile&,
         placement::TraceRecorder*,
-        MoeOptions);
+        MoeOptions,
+        const placement::HostBudget&,
+        double heat_scale);
     static void prepare(MoeStep&, int decode_rows, int chunk_tokens);
 };
 }  // namespace detail
 
 namespace testing {
-// A MoeStep over a Backend and Policy of the test's.
+// A MoeStep over a Backend and Policy of the test's; the Host Cache's heat at StrataConfig's default scale.
 inline std::unique_ptr<MoeStep> make(
     std::unique_ptr<Backend> backend,
     std::unique_ptr<placement::Policy> policy,
     placement::UsageProfile& profile,
     placement::TraceRecorder* trace,
-    MoeOptions options) {
-    return detail::Access::make(std::move(backend), std::move(policy), profile, trace, std::move(options));
+    MoeOptions options,
+    const placement::HostBudget& host_budget = {}) {
+    return detail::Access::make(
+        std::move(backend),
+        std::move(policy),
+        profile,
+        trace,
+        std::move(options),
+        host_budget,
+        placement::StrataConfig{}.heat_scale);
 }
 // prepare() without a dense::Context: the same steps, with no device bound into the Backend.
 inline void prepare(MoeStep& step, int decode_rows, int chunk_tokens) {

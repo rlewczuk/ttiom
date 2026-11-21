@@ -13,6 +13,10 @@
 
 #include "ttiom/perf/breakdown.hpp"
 
+namespace ttiom {
+struct HostCacheLoadReport;  // ttiom/hostcache/host_cache.hpp
+}
+
 // The seam between the request loop and the model (002-ENGINE/ENGINE spec § Seam). REQUESTS drives a Backend,
 // DEVICE implements it on the accelerator, FakeBackend (fake_backend.hpp) without one.
 namespace ttiom::engine {
@@ -69,6 +73,7 @@ struct Notices {  // the engine implements it; thread-safe; backends call it fro
     virtual ~Notices() = default;
     virtual void warning(std::string_view code, std::string_view message) = 0;
     virtual void cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed) = 0;
+    virtual void host_cache_loaded(const HostCacheLoadReport&) = 0;  // the Host Cache fill's end, once
     virtual void diag(const nlohmann::json& fields) = 0;           // a `diag` event with these fields, at any log.level
     virtual void memory_ledger(const nlohmann::json& fields) = 0;  // the `memory_ledger` event (DeviceBackend's step)
 };

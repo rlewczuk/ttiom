@@ -42,8 +42,8 @@ SyntheticModel::SyntheticModel() : metadata_(ffn_metadata(4).read()) {
             t.ne = {static_cast<std::uint64_t>(k), static_cast<std::uint64_t>(n), n_experts};
             t.bytes = FileRange{};
             t.slice_size = slice;
-            t.data = buffers_[l][m].data();
             experts_.push_back(t);
+            data_.push_back(buffers_[l][m].data());
             threads.emplace_back([this, l, m, type, slice] {
                 Rng rng(0xC01D0000ULL + static_cast<std::uint64_t>(l) * 3 + static_cast<std::uint64_t>(m));
                 fill_random_blocks(type, buffers_[l][m].data(), slice * n_experts / block_bytes(type), rng);
@@ -55,7 +55,7 @@ SyntheticModel::SyntheticModel() : metadata_(ffn_metadata(4).read()) {
     }
 }
 
-hd::ExpertSource SyntheticModel::source() const { return hd::ExpertSource{&metadata_, experts_}; }
+hd::ExpertSource SyntheticModel::source() const { return hd::ExpertSource{&metadata_, experts_, data_}; }
 
 namespace {
 
@@ -217,6 +217,9 @@ OracleFfn oracle_ffn(int layer, const Batch& batch) {
     const IstaExperts& gate = source.experts[3 * static_cast<std::size_t>(layer)];
     const IstaExperts& up = source.experts[3 * static_cast<std::size_t>(layer) + 1];
     const IstaExperts& down = source.experts[3 * static_cast<std::size_t>(layer) + 2];
+    const std::byte* gate_data = source.data[3 * static_cast<std::size_t>(layer)];
+    const std::byte* up_data = source.data[3 * static_cast<std::size_t>(layer) + 1];
+    const std::byte* down_data = source.data[3 * static_cast<std::size_t>(layer) + 2];
     const double limit = 10.0;
 
     OracleFfn out;
@@ -249,7 +252,7 @@ OracleFfn oracle_ffn(int layer, const Batch& batch) {
         std::vector<double> u(g.size());
         oracle_matmul_f64(
             static_cast<int>(gate.type),
-            gate.data + static_cast<std::size_t>(e) * gate.slice_size,
+            gate_data + static_cast<std::size_t>(e) * gate.slice_size,
             gate.slice_size / inter,
             hidden / hd::qk_k,
             0,
@@ -259,7 +262,7 @@ OracleFfn oracle_ffn(int layer, const Batch& batch) {
             g.data());
         oracle_matmul_f64(
             static_cast<int>(up.type),
-            up.data + static_cast<std::size_t>(e) * up.slice_size,
+            up_data + static_cast<std::size_t>(e) * up.slice_size,
             up.slice_size / inter,
             hidden / hd::qk_k,
             0,
@@ -287,7 +290,7 @@ OracleFfn oracle_ffn(int layer, const Batch& batch) {
         std::vector<double> ye(static_cast<std::size_t>(n) * hidden);
         oracle_matmul_f64(
             static_cast<int>(down.type),
-            down.data + static_cast<std::size_t>(e) * down.slice_size,
+            down_data + static_cast<std::size_t>(e) * down.slice_size,
             down.slice_size / hidden,
             inter / hd::qk_k,
             0,

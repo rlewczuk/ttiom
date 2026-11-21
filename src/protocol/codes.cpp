@@ -24,8 +24,7 @@ constexpr std::array<std::string_view, 9> error_names{
     "backend_error",
     "step_timeout",
     "unknown"};
-constexpr std::array<std::string_view, 11> warning_names{
-    "memory_lock_failed",
+constexpr std::array<std::string_view, 10> warning_names{
     "promotion_failed",
     "host_load_failed",
     "reader_cpus_ignored",

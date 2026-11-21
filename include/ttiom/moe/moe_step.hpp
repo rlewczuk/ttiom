@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // DENSE's MoE hook (002-ENGINE/MOE): the Hot/Cold split of each layer's picks, the Hot Experts on the device, the
-// Cold Experts on the CPU, their combine, and the Expert Cache's allocation, commits and swap ticks
-// (docs/architecture.md §§ 1.5, 2, 3.4, 3.6, 4.3).
+// Cold Experts on the CPU from their Host Cache slots, their combine, the Expert Cache's allocation, commits and swap
+// ticks, and the Host Cache's fill and commits (docs/architecture.md §§ 1.5, 2, 3.4, 3.6, 4.3, 10.3).
 
 #pragma once
 
@@ -16,7 +16,9 @@
 
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/dense/layer_stack.hpp"
+#include "ttiom/host/host_form.hpp"
 #include "ttiom/host/thread_pool.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/perf/breakdown.hpp"
 #include "ttiom/placement/config.hpp"
@@ -37,6 +39,8 @@ struct MoeOptions {
     int decode_spin_us = 10'000;                   // host.decode_spin_us: the pool's spin after decode/score jobs
     std::optional<placement::Placement> forced{};  // instead of Policy::initial(); runs as Reproducible Mode
     perf::Breakdown* breakdown = nullptr;          // the host phases time and count into it; outlives the step
+    // The Host Cache fill's end, once, on the fill thread; never once the step's destruction has begun.
+    std::function<void(const HostCacheLoadReport&)> host_cache_loaded{};
 };
 
 struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; counters(session): since its reset
@@ -46,15 +50,18 @@ struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; co
 // All members on the Step Thread.
 class MoeStep final : public dense::MoeHook {
 public:
-    // All references outlive it. The ModelDir is opened with mapped Host Variants.
+    // All references outlive it. prepare() builds the Host Cache over the HostBudget's classes and starts its fill.
     MoeStep(
         const ModelDir&,
+        const host::HostForm&,  // the Cold Experts' records and kernel
         host::ThreadPool&,
         const placement::Config&,
         placement::UsageProfile&,
         placement::TraceRecorder*,
         const ExpertCacheConfig&,
-        reader::Reader&,  // the Expert Cache's Promotion reads
+        reader::Reader&,  // the Expert Cache's Promotion reads and the Host Cache's reads
+        const placement::HostBudget&,
+        const HostCacheConfig&,
         MoeOptions);
     ~MoeStep() override;
     MoeStep(const MoeStep&) = delete;

@@ -132,6 +132,8 @@ TEST_CASE("every event type round-trips strictly through its stream") {
              .context_length = 131072},
          Stream::err},
         {CacheLoadedEvent{.t = 2, .ms = 10.5, .experts = 589, .failed = 1}, Stream::err},
+        {HostCacheLoadedEvent{.t = 162.2, .ms = 146362.2, .experts = 15360, .bytes = 149091778560, .failed = 0},
+         Stream::err},
         {WarningEvent{.t = 0.2, .code = "unknown_cancel", .message = "cancel of r0"}, Stream::err},
         {ErrorEvent{.t = 12.004, .code = ErrorCode::line_too_long, .message = "line over"}, Stream::err},
         {ErrorEvent{.t = 1, .code = ErrorCode::bad_request, .message = "temperature: negative", .id = "r9"},

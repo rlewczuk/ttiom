@@ -13,7 +13,9 @@
 #include "ttiom/dense/device.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/engram/lookup.hpp"
+#include "ttiom/host/host_form.hpp"
 #include "ttiom/host/thread_pool.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/moe/moe_step.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/usage_profile.hpp"
@@ -29,6 +31,7 @@ namespace ttiom::engine {
 
 class Config;
 struct LedgerInputs;                  // src/engine/memory_ledger.hpp
+struct MemoryLedger;                  // src/engine/memory_ledger.hpp
 enum class CapSource : std::uint8_t;  // src/engine/memory_ledger.hpp
 
 struct DeviceParams {
@@ -38,7 +41,7 @@ struct DeviceParams {
     int step_cpu = 0;              // threads.step_cpu (PROCESS pins the Step Thread)
     host::ThreadPoolOptions pool;  // host.*
     engram::Config engram;         // engram.*
-    bool lock_host_variants = true;
+    HostCacheConfig host_cache;    // lock: memory.lock_host_variants; fill_cpus: reader.cpus; the rest set at open
     std::optional<std::uint64_t> cap_mib;  // memory.cap_mib; nullopt: "auto"
     ExpertCacheConfig cache;               // cache.*; warn left empty
     reader::ReaderConfig reader;           // reader.*; warn left empty
@@ -55,9 +58,18 @@ struct DeviceParams {
 // Pure: touches no file. A finished, non-fake Config.
 DeviceParams device_params(const Config&);
 
-// The host memory ledger's inputs (docs/architecture.md § 10.8) from the params and the Coded Pack. Pure. The slot
-// bytes, Host Form scratch and reserve floor keep their defaults (no classes) until HOST-CUTOVER passes them.
-LedgerInputs ledger_inputs(const DeviceParams&, std::uint64_t cap, CapSource, const ModelDir&);
+// The host memory ledger's inputs (docs/architecture.md § 10.8) from the params, the Coded Pack, the Host Form (slot
+// bytes, scratch at prefill.chunk_tokens) and the reader: reserve floor = the lanes of the form's pack + host.cpus.
+LedgerInputs ledger_inputs(
+    const DeviceParams&, std::uint64_t cap, CapSource, const ModelDir&, const host::HostForm&, const reader::Reader&);
+
+// Step host_form: the IQ2_XS form (host::make_host_form); DeviceError "host_form: …" when it fails.
+std::unique_ptr<host::HostForm> open_host_form(const ModelDir&);
+
+// The interim cap (until OFFLINE-MISS serves Offline Experts): std::nullopt when every class holds all its records
+// plus its reserve floor, else the startup_failed message, starting as split_memory's "memory: cap <cap> B (<source>):
+// " and naming the Host Cache's bytes and the bytes every record plus the floors need. A ledger without classes passes.
+std::optional<std::string> host_fit_failure(const MemoryLedger&);
 
 inline constexpr std::uint32_t kSlotFloorPerLayer = 2;  // docs/architecture.md § 8.2.1
 

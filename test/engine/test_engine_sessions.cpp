@@ -30,6 +30,7 @@
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/fake_backend.hpp"
 #include "ttiom/perf/breakdown.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 
 using nlohmann::json;
 using ttiom::engine::FakeBackend;
@@ -48,6 +49,7 @@ constexpr std::size_t vocab = 259;
 struct Quiet final : ttiom::engine::Notices {
     void warning(std::string_view, std::string_view) override {}
     void cache_loaded(double, std::uint32_t, std::uint32_t) override {}
+    void host_cache_loaded(const ttiom::HostCacheLoadReport&) override {}
     void diag(const json&) override {}
     void memory_ledger(const json&) override {}
 };

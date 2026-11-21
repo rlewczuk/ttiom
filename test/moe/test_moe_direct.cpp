@@ -3,11 +3,11 @@
 // MoeStep's hook phases called directly, without a LayerStack (002-ENGINE/MOE/DIRECT, the Epic's acceptance items 2
 // and 3): golden s2's calls at dense-fast's layers (4 decode steps, a Score Window of the last 16 prompt rows, the
 // 200-row prompt as one prefill chunk), one MoeStep per (layer, placement) with slots only at that layer. Checked:
-// the routed output against separate HotExpertFfn::run and ColdExpertFfn::run calls on the same split; all Hot
-// against the golden routed output, with DEVEXP's emulation on the Coded Pack's experts as the yardstick; all Cold
-// against REF-ISTA's dumps; budget 0 against all Cold, bit for bit. REF-ISTA's full dumps hold the same rows as s2 (the
-// "calls" case), so one call set serves as both. TTIOM_MOE_DIRECT_LAYERS (a comma list) narrows the layers while
-// developing.
+// the routed output against separate HotExpertFfn::run and IQ2_XS HostKernel calls (on the kit's Host Pack records)
+// on the same split; all Hot against the golden routed output, with DEVEXP's emulation on the Coded Pack's experts as
+// the yardstick; all Cold against REF-ISTA's dumps; budget 0 against all Cold, bit for bit. REF-ISTA's full dumps hold
+// the same rows as s2 (the "calls" case), so one call set serves as both. TTIOM_MOE_DIRECT_LAYERS (a comma list)
+// narrows the layers while developing.
 
 #include <doctest/doctest.h>
 
@@ -46,7 +46,7 @@
 #include "ref_dump.hpp"
 #include "test_paths.hpp"
 #include "ttiom/devexp/hot_expert_ffn.hpp"
-#include "ttiom/host/cold_expert_ffn.hpp"
+#include "ttiom/host/host_form.hpp"
 
 namespace moe = ttiom::test::moe;
 namespace devexp = ttiom::test::devexp;
@@ -55,7 +55,6 @@ using ttiom::HotExpertFfn;
 using ttiom::HotPick;
 using ttiom::MoeStep;
 using ttiom::dense::Mode;
-using ttiom::host::ColdExpertFfn;
 using ttiom::host::ColdPick;
 using ttiom::test::dense::before_device_close;
 using ttiom::test::dense::device;
@@ -413,7 +412,8 @@ LayerRun run_placement(int layer, const std::vector<int>& experts, HotExpertFfn*
     m.prepare(context());
     m.load_initial_experts(true);
     times.prepare += seconds_since(t0);
-    ColdExpertFfn cold(moe::model_dir().ista(), k->pool(), kChunk);
+    // The IQ2_XS kernel over the kit's mapped Host Pack records, the MoeStep's Cold path's own.
+    const std::unique_ptr<ttiom::host::HostKernel> cold = k->form().make_kernel(k->pool(), kChunk);
     run.slots = m.cache().slots(layer).count;
     const ttiom::MoeCounters before = m.counters();
     for (const Call& c : calls(layer)) {
@@ -439,7 +439,8 @@ LayerRun run_placement(int layer, const std::vector<int>& experts, HotExpertFfn*
                          .weight = c.weights[i]});
                     ++row_hot[r];
                 } else {
-                    cold_picks.push_back({.row = r, .expert = e, .weight = c.weights[i]});
+                    cold_picks.push_back(
+                        {.row = r, .expert = e, .weight = c.weights[i], .record = k->record(layer, e)});
                     ++row_cold[r];
                 }
             }
@@ -461,7 +462,8 @@ LayerRun run_placement(int layer, const std::vector<int>& experts, HotExpertFfn*
         }
         if (!cold_picks.empty()) {
             std::vector<float> y(n);
-            cold.run(layer, c.x, c.rows, cold_picks, y);
+            cold->start(layer, c.x, c.rows, cold_picks, y, -1, ttiom::host::WaveReads{});
+            cold->wait();
             for (std::size_t i = 0; i < n; ++i) {
                 sum[i] += y[i];
             }

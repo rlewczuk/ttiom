@@ -72,7 +72,7 @@ def write_report(session: Session, configs: list[dict], headline: dict, table: l
         f"- ttiom {summary['ttiom_commit']}{' (dirty)' if summary['ttiom_dirty'] else ''}, "
         f"tt-metal {summary['tt_metal_commit']}",
         f"- model {summary['model_dir'] or '(fake)'}",
-        f"- host {h['cpu']}, {h['ram_gib']} GiB, PCIe {pcie}, memlock {'ok' if h['memlock_ok'] else 'FAILED'}",
+        f"- host {h['cpu']}, {h['ram_gib']} GiB, PCIe {pcie}, Host Cache {'locked' if h['memlock_ok'] else 'unlocked'}",
         f"- overrides: {' '.join(session.overrides) or 'none'}",
         f"- engine: `{summary['engine_cmd']}`",
         "",

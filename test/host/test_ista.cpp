@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// REF-ISTA's Host Variant dumps ($TTIOM_DATA_DIR/ref/ista/experts/) against
-// ColdExpertFfn on the real ISTA shards, every pick taken as Cold.
+// REF-ISTA's Host Variant dumps ($TTIOM_DATA_DIR/ref/ista/experts/) against the IQ2_XS
+// HostKernel on the real Host Pack's records (mapped, read through the page cache), every
+// pick taken as Cold.
 
 #include <doctest/doctest.h>
 
@@ -9,17 +10,18 @@
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
 
+#include "host_pack_map.hpp"
 #include "host_test.hpp"
 #include "ref_dump.hpp"
 #include "test_paths.hpp"
-#include "ttiom/host/cold_expert_ffn.hpp"
-#include "ttiom/loader/ista.hpp"
+#include "ttiom/host/host_form.hpp"
+#include "ttiom/loader/model_dir.hpp"
 
-using ttiom::host::ColdExpertFfn;
 using ttiom::host::ColdPick;
 using ttiom::host::ThreadPool;
 using ttiom::host::ThreadPoolOptions;
@@ -31,9 +33,16 @@ constexpr int hidden = 5120;
 constexpr int max_rows = 1024;
 
 struct Fixture {
-    ttiom::IstaGguf gguf{ttiom::test::require_path("TTIOM_ISTA_DIR"), ttiom::MapMode::map};
+    ttiom::ModelDir dir = ttiom::ModelDir::open(ttiom::test::require_path("TTIOM_MODEL_DIR"));
+    std::unique_ptr<ttiom::host::HostForm> form = ttiom::host::make_host_form(ttiom::host::FormKind::iq2_xs, dir);
+    ttiom::test::HostPackMap map{ttiom::test::require_path("TTIOM_MODEL_DIR")};
     ThreadPool pool{th::pool_options(16)};
-    ColdExpertFfn ffn{gguf, pool, max_rows};
+    std::unique_ptr<ttiom::host::HostKernel> kernel = form->make_kernel(pool, max_rows);
+
+    void run(int layer, std::span<const float> x, int rows, std::span<const ColdPick> picks, std::span<float> y) {
+        kernel->start(layer, x, rows, picks, y, -1, ttiom::host::WaveReads{});
+        kernel->wait();
+    }
 };
 
 double rel_l2(std::span<const float> got, std::span<const float> want) {
@@ -100,12 +109,16 @@ void check_layer(Fixture& f, int layer, const std::filesystem::path& file) {
     for (int r = 0; r < rows; ++r) {
         for (std::size_t j = 0; j < k; ++j) {
             const std::size_t i = static_cast<std::size_t>(r) * k + j;
-            picks.push_back({r, ids[i], gw[i]});
+            picks.push_back(
+                {.row = r,
+                 .expert = ids[i],
+                 .weight = gw[i],
+                 .record = f.map.at(f.form->locate(layer, ids[i]).offset)});
         }
     }
 
     std::vector<float> batched(x.size());
-    f.ffn.run(layer, x, rows, picks, batched);
+    f.run(layer, x, rows, picks, batched);
     std::vector<float> decode(x.size());
     for (int r = 0; r < rows; ++r) {
         std::vector<ColdPick> one(
@@ -115,7 +128,7 @@ void check_layer(Fixture& f, int layer, const std::filesystem::path& file) {
             p.row = 0;
         }
         const auto off = static_cast<std::size_t>(r) * hidden;
-        f.ffn.run(
+        f.run(
             layer,
             std::span<const float>(x).subspan(off, hidden),
             1,

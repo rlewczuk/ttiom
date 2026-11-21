@@ -181,6 +181,7 @@ class Engine:
         self.config: dict | None = None
         self.ready_event: dict | None = None
         self.cache_loaded_event: dict | None = None
+        self.host_cache_loaded_event: dict | None = None  # the Host Cache fill's end
         self._stderr: list[dict] = []
         self._cond = threading.Condition()  # guards everything above and below; notified on each state change
         self._requests: dict[str, _Request] = {}
@@ -242,6 +243,8 @@ class Engine:
                     self.ready_event = event
                 elif kind == "cache_loaded":
                     self.cache_loaded_event = event
+                elif kind == "host_cache_loaded":
+                    self.host_cache_loaded_event = event
                 self._cond.notify_all()
         if self._log is not None:
             self._log.close()
@@ -295,6 +298,9 @@ class Engine:
 
     def wait_cache_loaded(self, timeout: float | None = None) -> dict:
         return self._wait_for("cache_loaded_event", timeout)
+
+    def wait_host_cache_loaded(self, timeout: float | None = None) -> dict:
+        return self._wait_for("host_cache_loaded_event", timeout)
 
     # --- requests
 

@@ -35,7 +35,6 @@ enum class ErrorCode {
     unknown
 };
 enum class WarningCode {
-    memory_lock_failed,
     promotion_failed,
     host_load_failed,
     reader_cpus_ignored,

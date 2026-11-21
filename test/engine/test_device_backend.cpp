@@ -20,13 +20,16 @@
 #include "moe/adapters.hpp"
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/engine/config.hpp"
+#include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/device_backend.hpp"
 #include "ttiom/host/thread_pool.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/loader/model_dir.hpp"
+#include "ttiom/placement/policy.hpp"
+#include "ttiom/placement/usage_profile.hpp"
 #include "ttiom/reader/reader.hpp"
 
 using ttiom::ExpertCacheConfig;
-using ttiom::MapMode;
 using ttiom::ModelDir;
 using ttiom::ModelShape;
 using ttiom::engine::Config;
@@ -72,7 +75,7 @@ ModelDir open_fixture(const char* name) {
         .hidden = s["hidden"].get<std::uint32_t>(),
         .intermediate = s["intermediate"].get<std::uint32_t>(),
         .ista_tensors = s["ista_tensors"].get<std::uint32_t>()};
-    return ModelDir::open(fixture(name), MapMode::none, shape);
+    return ModelDir::open(fixture(name), shape);
 }
 
 // One unpinned worker on the process's first CPU: the Backend only keeps the pool.
@@ -87,6 +90,16 @@ ttiom::host::ThreadPool& fixture_pool() {
         }
         return ttiom::host::ThreadPool({.cpus = {cpu}, .unpinned = 1});
     }();
+    return p;
+}
+
+// The shipped Usage Profile, for host_classes' rank.
+const ttiom::placement::UsageProfile& shipped_profile() {
+    static const ttiom::placement::UsageProfile p = ttiom::placement::UsageProfile::load(
+        {.shipped = std::filesystem::path(TTIOM_SOURCE_DIR) / "data/usage-profile/usage-profile.shipped",
+         .learned = "/nonexistent/usage-profile.learned",
+         .read_only = true,
+         .shipped_only = true});
     return p;
 }
 
@@ -111,7 +124,9 @@ TEST_SUITE("device") {
         CHECK(p.engram.decode_readers == 4);
         CHECK(p.engram.batch_readers == 16);
         CHECK(p.engram.cpus == c.get_cpus("engram.cpus"));
-        CHECK(p.lock_host_variants);
+        CHECK(p.host_cache.lock);
+        CHECK(p.host_cache.fill_cpus == p.reader.cpus);
+        CHECK_FALSE(p.host_cache.fill_cpus.empty());
         CHECK_FALSE(p.cap_mib.has_value());
         CHECK_FALSE(p.cache.budget_mib.has_value());
         CHECK(p.cache.reserve_mib == 600);
@@ -196,7 +211,8 @@ TEST_SUITE("device") {
         CHECK(p.engram.decode_readers == 2);
         CHECK(p.engram.batch_readers == 8);
         CHECK(p.engram.cpus == std::vector<int>{24, 25});
-        CHECK_FALSE(p.lock_host_variants);
+        CHECK_FALSE(p.host_cache.lock);
+        CHECK(p.host_cache.fill_cpus == std::vector<int>{9});
         CHECK(p.cap_mib == std::optional<std::uint64_t>(2048));
         CHECK(p.cache.budget_mib == std::optional<std::uint64_t>(0));
         CHECK(p.cache.reserve_mib == 100);
@@ -310,18 +326,88 @@ TEST_SUITE("device") {
 
     TEST_CASE("ledger_inputs: the Promotion staging is CACHE's ExpertCache::staging_bytes") {
         const ModelDir dir = open_fixture("model");
+        const auto form = ttiom::engine::open_host_form(dir);
+        const ttiom::reader::Reader reader(dir, {});
         for (const char* part : {"reader.part_kib=4096", "reader.part_kib=68", "reader.part_kib=204"}) {
             CAPTURE(part);
             const DeviceParams p = device_params(with_sets({"model_dir=/m", part}));
             CHECK(
-                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir).promotion_staging_bytes ==
-                ttiom::ExpertCache::staging_bytes(p.cache));
+                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir, *form, reader)
+                    .promotion_staging_bytes == ttiom::ExpertCache::staging_bytes(p.cache));
         }
+    }
+
+    TEST_CASE("ledger_inputs: the Host Form's slot bytes and scratch, floor = the Host Pack's lanes + host.cpus") {
+        const ModelDir dir = open_fixture("model");
+        const auto form = ttiom::engine::open_host_form(dir);
+        const ttiom::reader::Reader reader(dir, {});
+        for (const char* cpus : {"host.cpus=4-6", "host.cpus=4-11"}) {
+            CAPTURE(cpus);
+            const DeviceParams p = device_params(with_sets({"model_dir=/m", cpus, "prefill.chunk_tokens=512"}));
+            const ttiom::engine::LedgerInputs in =
+                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir, *form, reader);
+            const int layers = dir.coded_pack().layers(), experts = dir.coded_pack().experts();
+            REQUIRE(in.slot_bytes.size() == static_cast<std::size_t>(layers) * static_cast<std::size_t>(experts));
+            for (int l = 0; l < layers; ++l) {
+                for (int e = 0; e < experts; ++e) {
+                    CHECK(in.slot_bytes[(static_cast<std::size_t>(l) * experts) + e] == form->slot_bytes(l, e));
+                }
+            }
+            CHECK(in.host_form_scratch == form->scratch_bytes(512));
+            CHECK(reader.lanes(ttiom::reader::Pack::host) > 0);
+            CHECK(in.reserve_floor == reader.lanes(ttiom::reader::Pack::host) + p.pool.cpus.size());
+        }
+    }
+
+    TEST_CASE("open_host_form: a Model Directory without the Host Pack names the file and the converter step") {
+        const ModelDir dir = open_fixture("model-no-host");
+        try {
+            (void)ttiom::engine::open_host_form(dir);
+            FAIL("open_host_form did not throw");
+        } catch (const ttiom::engine::DeviceError& e) {
+            const std::string what = e.what();
+            CAPTURE(what);
+            CHECK(what.rfind("host_form: ", 0) == 0);
+            CHECK(what.find("host-pack.gguf") != std::string::npos);
+            CHECK(what.find("ttiom-convert host-pack") != std::string::npos);
+        }
+    }
+
+    TEST_CASE("host_fit_failure: every record of each class plus its floor, at exact bytes and one byte short") {
+        // Two classes of 4 KiB and 8 KiB slots: odd layers' records are the larger.
+        std::vector<std::uint64_t> slot_bytes;
+        std::uint64_t records = 0;
+        for (int l = 0; l < 40; ++l) {
+            slot_bytes.insert(slot_bytes.end(), 384, l % 2 == 0 ? 4096 : 8192);
+            records += std::uint64_t{384} * (l % 2 == 0 ? 4096 : 8192);
+        }
+        constexpr std::uint32_t kFloor = 17;
+        const std::uint64_t exact = records + (std::uint64_t{kFloor} * (4096 + 8192));
+        const auto ledger = [&](std::uint64_t host_bytes) {
+            ttiom::engine::MemoryLedger l;
+            l.cap = 200'000'000;
+            l.cap_source = ttiom::engine::CapSource::set;
+            l.host = ttiom::placement::host_classes(host_bytes, slot_bytes, kFloor, shipped_profile());
+            return l;
+        };
+        CHECK_FALSE(ttiom::engine::host_fit_failure(ledger(exact)).has_value());
+        CHECK_FALSE(ttiom::engine::host_fit_failure(ledger(exact + 4095)).has_value());
+        const std::optional<std::string> failure = ttiom::engine::host_fit_failure(ledger(exact - 1));
+        REQUIRE(failure.has_value());
+        const std::string short_one = failure.value_or("");
+        CAPTURE(short_one);
+        CHECK(short_one.rfind("memory: cap 200000000 B (set): ", 0) == 0);
+        CHECK(short_one.find(std::to_string(exact - 1) + " B") != std::string::npos);  // the Host Cache's bytes
+        CHECK(short_one.find(std::to_string(exact) + " B") != std::string::npos);      // what every record needs
+        CHECK_FALSE(ttiom::engine::host_fit_failure(ttiom::engine::MemoryLedger{}).has_value());  // no classes
     }
 
     TEST_CASE("make_backend: constructs") {
         const ModelDir dir = open_fixture("model");
+        const auto form = ttiom::engine::open_host_form(dir);
         ttiom::reader::Reader reader(dir, {});
-        CHECK(ttiom::moe::make_backend(dir, fixture_pool(), ExpertCacheConfig{}, reader) != nullptr);
+        const ttiom::HostCacheConfig host_config;
+        CHECK(
+            ttiom::moe::make_backend(dir, *form, fixture_pool(), ExpertCacheConfig{}, reader, host_config) != nullptr);
     }
 }

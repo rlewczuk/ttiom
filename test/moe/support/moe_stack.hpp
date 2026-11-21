@@ -18,7 +18,9 @@
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/dense/step.hpp"
+#include "ttiom/host/host_form.hpp"
 #include "ttiom/host/thread_pool.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/loader/model_dir.hpp"
 #include "ttiom/moe/moe_step.hpp"
 #include "ttiom/placement/config.hpp"
@@ -29,6 +31,9 @@
 
 namespace ttiom::test::dense {
 class RefMoeHook;  // test/dense/support/ref_hooks.hpp
+}
+namespace ttiom::test {
+class HostPackMap;  // test/support/host_pack_map.hpp
 }
 
 namespace ttiom::test::moe {
@@ -47,8 +52,9 @@ struct MoeStepOptions {
     placement::TraceRecorder* trace = nullptr;  // outlives the kit
 };
 
-// A MoeStep and what it refers to (members in this order): the pool, the shipped Usage Profile and the Reader of the
-// Expert Cache's Promotions (on CPU 1, ENGINE's service CPU). Not opened on a stack.
+// A MoeStep and what it refers to (members in this order): the pool, the shipped Usage Profile, the Reader of the
+// Expert Cache's Promotions (on CPU 1, ENGINE's service CPU), the IQ2_XS Host Form and the read-only mapping of the
+// Host Pack, whose records are the kit's Host Cache (every expert resident, no fill). Not opened on a stack.
 class MoeStepKit {
 public:
     MoeStepKit(const MoeStepKit&) = delete;
@@ -58,6 +64,8 @@ public:
     MoeStep& step();
     host::ThreadPool& pool();
     placement::UsageProfile& profile();
+    const host::HostForm& form();
+    const std::byte* record(int layer, int expert);  // the expert's record in the mapped Host Pack: the kit's slot data
 
 private:
     friend std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir&, const MoeStepOptions&);
@@ -69,6 +77,9 @@ private:
     std::unique_ptr<host::ThreadPool> pool_;
     placement::UsageProfile profile_;
     reader::Reader reader_;
+    HostCacheConfig host_config_;  // the real Backend's; the kit's Host Cache is the mapping
+    std::unique_ptr<host::HostForm> form_;
+    std::unique_ptr<HostPackMap> map_;
     std::unique_ptr<MoeStep> step_;
 };
 // The CPUs of the process's affinity besides 0 and 1: the most a pool of the kit can have.

@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "fakes.hpp"
+#include "moe/host_fill.hpp"
 #include "moe/testing.hpp"
 #include "ttiom/placement/trace.hpp"
 
@@ -336,7 +337,10 @@ TEST_CASE("MOE: prepare order") {
             "initial 1000000",
             "initial " + std::to_string(1'000'000 - (34 * kScanPerSlot)),
             "allocate_scan",
-            "make_cache"};
+            "make_cache",
+            "make_host",
+            "set_heat",
+            "start_fill 0"};
         CHECK(rig.world.log == want);
         CHECK(rig.world.scan_slots == p2.slots);
         CHECK(rig.world.cache_placement.value_or(Placement{}).slots == p2.slots);
@@ -488,7 +492,7 @@ TEST_CASE("MOE: write gate") {
     rig.world.log.clear();
     Driver d = rig.driver();
     d.run(Mode::Decode, 0, 1);
-    std::vector<std::string> want = {"begin>", "pause", "commit", "<begin"};
+    std::vector<std::string> want = {"begin>", "pause", "commit", "host_commit", "<begin"};
     for (int layer = 0; layer < kLayers; ++layer) {
         const std::string l = std::to_string(layer);
         if (layer % 2 == 1) {
@@ -1193,4 +1197,300 @@ TEST_CASE("MOE: cold seam over a HostKernel forwards start without wave reads, a
     CHECK(got.first_task == times.first_task);
     CHECK(got.done == times.done);
     CHECK(got.resident_done == times.resident_done);
+}
+
+namespace {
+
+constexpr std::uint32_t kRecords = std::uint32_t{placement::kLayers} * placement::kExperts;
+
+// classes[c] = {slots, floor}; record i's class = class_of(i); every slot 4 KiB.
+placement::HostBudget hand_budget(
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> classes,
+    const std::function<std::uint8_t(std::uint32_t)>& class_of) {
+    placement::HostBudget b;
+    for (std::size_t c = 0; c < classes.size(); ++c) {
+        b.classes.push_back(
+            {.slot_bytes = 4096 * (c + 1), .slots = classes[c].first, .reserve_floor = classes[c].second});
+    }
+    b.record_class.resize(kRecords);
+    for (std::uint32_t i = 0; i < kRecords; ++i) {
+        b.record_class[i] = class_of(i);
+    }
+    return b;
+}
+
+std::vector<std::uint32_t> identity_rank() {
+    std::vector<std::uint32_t> r(kRecords);
+    for (std::uint32_t i = 0; i < kRecords; ++i) {
+        r[i] = i;
+    }
+    return r;
+}
+
+std::vector<std::uint32_t> fill_records(const std::vector<placement::Prefetch>& fill) {
+    std::vector<std::uint32_t> out;
+    for (std::size_t i = 0; i < fill.size(); ++i) {
+        CHECK(fill[i].id == i + 1);
+        out.push_back(
+            (std::uint32_t{fill[i].layer} * placement::kExperts) + static_cast<std::uint32_t>(fill[i].expert));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("MOE: default fill takes each class's slots less its floor, in rank order") {
+    // Class 0: even records, 5 slots, floor 2; class 1: odd records, 4 slots, floor 1; class 2: none fit (floor =
+    // slots).
+    const auto b = hand_budget({{5, 2}, {4, 1}, {3, 3}}, [](std::uint32_t i) {
+        return static_cast<std::uint8_t>(i % 2 == 0 ? 0 : (i % 3 == 0 ? 2 : 1));
+    });
+    // Rank: from the highest index down, so the records taken are the hottest, not the lowest.
+    std::vector<std::uint32_t> rank = identity_rank();
+    std::reverse(rank.begin(), rank.end());
+    std::vector<std::uint64_t> offsets(kRecords);
+    for (std::uint32_t i = 0; i < kRecords; ++i) {
+        offsets[i] = std::uint64_t{kRecords - i} * 4096;  // file order = rank order here
+    }
+    const auto fill = ttiom::moe::default_fill(b, rank, offsets);
+    // 15357 (odd, divisible by 3) is class 2's, which takes none.
+    CHECK(fill_records(fill) == std::vector<std::uint32_t>{15359, 15358, 15356, 15355, 15354, 15353});
+    CHECK(fill.front().layer == 39);
+    CHECK(fill.front().expert == 383);
+}
+
+TEST_CASE("MOE: default fill sorts each band of 256 by file offset, bands in rank order") {
+    const auto b = hand_budget({{300, 0}}, [](std::uint32_t) { return std::uint8_t{0}; });
+    const std::vector<std::uint32_t> rank = identity_rank();
+    std::vector<std::uint64_t> offsets(kRecords);
+    for (std::uint32_t i = 0; i < kRecords; ++i) {
+        offsets[i] = std::uint64_t{kRecords - i} * 8192;  // file order is the reverse of the rank
+    }
+    offsets[10] = offsets[11];  // a tie keeps rank order
+    const std::vector<std::uint32_t> got = fill_records(ttiom::moe::default_fill(b, rank, offsets));
+    REQUIRE(got.size() == 300);
+    // Band 1: ranks 0..255 in file order (255 first); band 2: ranks 256..299 (299 first), after all of band 1.
+    CHECK(got[0] == 255);
+    CHECK(got[243] == 12);
+    CHECK(got[244] == 10);  // 10 and 11 tie: rank order
+    CHECK(got[245] == 11);
+    CHECK(got[246] == 9);
+    CHECK(got[255] == 0);
+    CHECK(got[256] == 299);
+    CHECK(got[299] == 256);
+}
+
+TEST_CASE("MOE: default fill of no classes is empty, and bad inputs throw") {
+    const placement::HostBudget none;
+    CHECK(ttiom::moe::default_fill(none, {}, {}).empty());
+    const auto b = hand_budget({{2, 0}}, [](std::uint32_t) { return std::uint8_t{0}; });
+    const std::vector<std::uint32_t> rank = identity_rank();
+    const std::vector<std::uint64_t> offsets(kRecords);
+    CHECK_THROWS_AS(ttiom::moe::default_fill(b, std::span(rank).first(10), offsets), std::invalid_argument);
+    CHECK_THROWS_AS(ttiom::moe::default_fill(b, rank, std::span(offsets).first(10)), std::invalid_argument);
+    auto bad = b;
+    bad.record_class[0] = 1;
+    CHECK_THROWS_AS(ttiom::moe::default_fill(bad, rank, offsets), std::invalid_argument);
+    std::vector<std::uint32_t> out_of_range = rank;
+    out_of_range[0] = kRecords;
+    CHECK_THROWS_AS(ttiom::moe::default_fill(b, out_of_range, offsets), std::invalid_argument);
+}
+
+namespace {
+
+std::size_t index_in(const std::vector<std::string>& log, const std::string& e) {
+    return static_cast<std::size_t>(std::find(log.begin(), log.end(), e) - log.begin());
+}
+
+}  // namespace
+
+TEST_CASE("MOE: Host Cache at prepare: region, heat copy, then the default fill, after the Expert Cache") {
+    World world;
+    placement::UsageProfile profile = load_profile();
+    // One class of 3 slots, floor 1, every record in it: the fill is the 2 hottest in file order.
+    placement::HostBudget budget;
+    budget.classes = {{.slot_bytes = 4096, .slots = 3, .reserve_floor = 1}};
+    budget.record_class.assign(kRecords, 0);
+    world.host_offset = [](int layer, int expert) { return std::uint64_t{1'000'000} - ((layer * 384) + expert); };
+    auto step = ttiom::moe::testing::make(
+        make_backend(world),
+        std::make_unique<RecordingPolicy>(world, std::vector<Placement>{uniform(4)}),
+        profile,
+        nullptr,
+        {},
+        budget);
+    ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+    const auto& log = world.log;
+    CHECK(index_in(log, "make_cache") < index_in(log, "make_host"));
+    CHECK(index_in(log, "make_host") + 1 == index_in(log, "set_heat"));
+    CHECK(index_in(log, "set_heat") + 1 == index_in(log, "start_fill 2"));
+    REQUIRE(world.host_budget.has_value());
+    const placement::HostBudget made = world.host_budget.value_or(placement::HostBudget{});
+    CHECK(made.classes.size() == 1);
+    CHECK(made.record_class.size() == kRecords);
+    const std::vector<float> heat = placement::profile_heat(profile, placement::StrataConfig{}.heat_scale);
+    CHECK(world.heat == heat);
+    std::vector<std::uint64_t> offsets(kRecords);
+    for (std::uint32_t i = 0; i < kRecords; ++i) {
+        offsets[i] = world.host_offset(static_cast<int>(i / 384), static_cast<int>(i % 384));
+    }
+    CHECK(world.host_fill == ttiom::moe::default_fill(budget, placement::host_rank(heat), offsets));
+    CHECK(world.host_fill.size() == 2);
+}
+
+TEST_CASE("MOE: Cold picks carry their Host Cache record; loading ones its landed mark and one demand per expert") {
+    Rig rig({uniform(4)}, {}, nullptr, false);
+    // Odd experts loading, even resident; every row picks experts 0..5, so each expert repeats over the rows.
+    rig.world.host_state = [](int, int expert) {
+        return std::optional<ttiom::HostCache::State>(
+            expert % 2 == 1 ? ttiom::HostCache::State::loading : ttiom::HostCache::State::resident);
+    };
+    ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+    Driver d = rig.driver();
+    d.picks = [](int, std::int64_t, int j) { return j; };
+    d.run(Mode::Prefill, 0, 3);
+    d.run(Mode::Prefill, 3, 2);
+    REQUIRE(rig.world.cold_runs.size() == 2 * kLayers);
+    for (const ColdRun& run : rig.world.cold_runs) {
+        CAPTURE(run.layer);
+        std::map<int, const std::atomic<bool>*> landed;
+        for (const host::ColdPick& p : run.picks) {
+            CAPTURE(p.expert);
+            CHECK(p.record == fake_slot(run.layer, p.expert).data);
+            if (p.expert % 2 == 0) {
+                CHECK(p.landed == nullptr);
+            } else {
+                CHECK(p.landed != nullptr);
+                const auto [it, first] = landed.emplace(p.expert, p.landed);
+                CHECK(it->second == p.landed);  // one mark per expert
+            }
+        }
+    }
+    // Per step and layer, one demand per loading expert (1, 3, 5), however many rows pick it.
+    for (int layer = 0; layer < kLayers; ++layer) {
+        for (const int e : {1, 3, 5}) {
+            CHECK(rig.world.count("demand " + std::to_string(layer) + " " + std::to_string(e)) == 2);
+        }
+        CHECK(rig.world.count("demand " + std::to_string(layer) + " 0") == 0);
+    }
+    // The demands of a layer come in route, before its Cold job starts.
+    const auto& log = rig.world.log;
+    CHECK(index_in(log, "demand 7 5") < index_in(log, "cold_start 7"));
+    CHECK(index_in(log, "cold_start 6") < index_in(log, "demand 7 1"));
+}
+
+TEST_CASE("MOE: a Cold pick without a Host Cache slot is an error naming it") {
+    Rig rig({uniform(4)}, {}, nullptr, false);
+    const int e = default_pick(3, 0, 2);
+    rig.world.host_state = [e](int layer, int expert) {
+        return layer == 3 && expert == e ? std::nullopt
+                                         : std::optional<ttiom::HostCache::State>(ttiom::HostCache::State::resident);
+    };
+    ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+    Driver d = rig.driver();
+    try {
+        d.run(Mode::Decode, 0, 1);
+        FAIL("no error");
+    } catch (const std::runtime_error& err) {
+        CHECK(
+            std::string(err.what()) ==
+            "MoeStep: layer 3 expert " + std::to_string(e) + ": no Host Cache slot (its read failed)");
+    }
+    CHECK(rig.world.count("cold_start 3") == 0);
+}
+
+TEST_CASE("MOE: a failed read a layer joined ends the step after the Cold wait, with no L3 write") {
+    Rig rig({uniform(4)}, {}, nullptr, false);
+    const int e = default_pick(2, 0, 4);
+    rig.world.host_state = [e](int layer, int expert) {
+        return std::optional<ttiom::HostCache::State>(
+            layer == 2 && expert == e ? ttiom::HostCache::State::loading : ttiom::HostCache::State::resident);
+    };
+    rig.world.host_failed = [e](int layer, int expert) { return layer == 2 && expert == e; };
+    ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+    Driver d = rig.driver();
+    try {
+        d.run(Mode::Decode, 0, 1);
+        FAIL("no error");
+    } catch (const std::runtime_error& err) {
+        CHECK(
+            std::string(err.what()) == "MoeStep: layer 2 expert " + std::to_string(e) + ": its Host Cache read failed");
+    }
+    const auto& log = rig.world.log;
+    REQUIRE(log.size() >= 2);
+    CHECK(log[log.size() - 2] == "cold_wait 2");
+    CHECK(log.back() == "pause");                  // the gate closed; no write_cold of layer 2
+    CHECK(rig.world.count("write_cold 32") == 2);  // layers 0 and 1 only
+    // The step after it runs.
+    rig.world.host_failed = [](int, int) { return false; };
+    d.run(Mode::Decode, 1, 1);
+    CHECK(rig.world.count("write_cold 32") == 2 + kLayers);
+}
+
+TEST_CASE("MOE: the Host Cache's commit follows the Expert Cache's; the duplicate flag follows the Promotions") {
+    Placement p = uniform(4);
+    p.loads = {{.id = 1, .layer = 0, .expert = 5, .replaces = -1}, {.id = 2, .layer = 1, .expert = 6, .replaces = -1}};
+    Rig rig({p}, {}, nullptr, false);
+    rig.world.failed_results = {2};
+    rig.world.decide = [](std::size_t n) {
+        placement::Decisions d;
+        if (n == 1) {
+            d.promote = {{.id = 10, .layer = 3, .expert = 9, .replaces = 4}};
+            d.evict = {{.layer = 6, .expert = 2}};
+        }
+        return d;
+    };
+    rig.world.next_result_id = 1;
+    ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+    Driver d = rig.driver();
+    rig.world.log.clear();
+    d.run(Mode::Decode, 0, 1);  // commit: id 1 done (load 0/5); tick: Promotion 10 applied, 6/2 evicted
+    using Log = std::vector<std::string>;
+    const Log first(rig.world.log.begin(), rig.world.log.begin() + 6);
+    CHECK(first == Log{"begin>", "pause", "commit", "host_commit", "set_hot 0 5 1", "<begin"});
+    const auto& log = rig.world.log;
+    CHECK(log[log.size() - 3] == "apply");
+    CHECK(log[log.size() - 2] == "set_hot 6 2 0");
+    CHECK(log.back() == "resume");
+    rig.world.log.clear();
+    d.run(Mode::Decode, 1, 1);  // commit: id 2 failed (load 1/6): no flag
+    CHECK(starts_with(rig.world.log, "set_hot") == 0);
+    rig.world.log.clear();
+    rig.world.next_result_id = 10;
+    d.run(Mode::Decode, 2, 1);  // commit: id 10 done: 3/9 set, 3/4 cleared
+    const Log third(rig.world.log.begin(), rig.world.log.begin() + 7);
+    CHECK(third == Log{"begin>", "pause", "commit", "host_commit", "set_hot 3 9 1", "set_hot 3 4 0", "<begin"});
+    rig.world.log.clear();
+    rig.world.next_result_id = 10;
+    d.run(Mode::Decode, 3, 1);  // a Result of an id already answered, or unknown: nothing
+    CHECK(starts_with(rig.world.log, "set_hot") == 0);
+}
+
+TEST_CASE("MOE: the fill's done reaches host_cache_loaded, but not once the step's destruction began") {
+    int calls = 0;
+    ttiom::HostCacheLoadReport got{};
+    MoeOptions options;
+    options.host_cache_loaded = [&](const ttiom::HostCacheLoadReport& r) {
+        ++calls;
+        got = r;
+    };
+    {
+        Rig rig({uniform(4)}, options, nullptr, false);
+        rig.world.fill_done_at_start = ttiom::HostCacheLoadReport{.ms = 12.5, .experts = 7, .failed = 1, .bytes = 4096};
+        ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+        CHECK(calls == 1);
+        CHECK(got.ms == 12.5);
+        CHECK(got.experts == 7);
+        CHECK(got.failed == 1);
+        CHECK(got.bytes == 4096);
+    }
+    calls = 0;
+    {
+        Rig rig({uniform(4)}, options, nullptr, false);
+        rig.world.fill_done_at_destroy = ttiom::HostCacheLoadReport{.ms = 1, .experts = 1, .failed = 0, .bytes = 1};
+        ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+        CHECK(calls == 0);
+        rig.step.reset();  // the fake Host Cache's destructor runs the fill's done
+    }
+    CHECK(calls == 0);
 }

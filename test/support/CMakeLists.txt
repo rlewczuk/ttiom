@@ -10,6 +10,7 @@ add_library(ttiom_test_main STATIC
         test_paths.hpp
         test_times.hpp
         ref_dump.hpp
+        host_pack_map.hpp
 )
 
 target_include_directories(ttiom_test_main

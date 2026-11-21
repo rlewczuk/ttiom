@@ -29,10 +29,10 @@ def fake_ids(ids: Iterable[int]) -> list[int]:
     return [3 + i % FAKE_VOCAB for i in ids]
 
 
-def memlock_ok(events: Iterable[dict]) -> bool:
-    """False when an event is the warning memory_lock_failed. The lock thread runs in the background, so this is
-    judged on all of a run's events once it has ended."""
-    return not any(e.get("type") == "warning" and e.get("code") == "memory_lock_failed" for e in events)
+def memlock_ok(config: dict) -> bool:
+    """Whether a run's config event has memory.lock_host_variants on: a failed lock of the Host Cache region is
+    startup_failed, so a run that served with it on ran locked."""
+    return config.get("config", {}).get("memory.lock_host_variants") is True
 
 
 def claim_dir(base: Path, name: str) -> Path:
@@ -106,14 +106,16 @@ class Session:
 
     @contextlib.contextmanager
     def engine(self, name: str, keys: Iterable = ()) -> Iterator[Run]:
-        """A fresh engine for configuration `name`, logging to out/name, ready and with its cache loaded; closed at
-        the end, where a non-zero exit is an EngineError. One deadline of budget_s() covers the run."""
+        """A fresh engine for configuration `name`, logging to out/name, ready, with its Expert Cache loaded and its
+        Host Cache filled; closed at the end, where a non-zero exit is an EngineError. One deadline of budget_s()
+        covers the run."""
         deadline = time.monotonic() + self.budget_s()
         engine = Engine(**self._options(keys), log_dir=self.out / name)
         run = Run(name, engine, deadline)
         try:
             engine.wait_ready(run.left())
             engine.wait_cache_loaded(run.left())
+            engine.wait_host_cache_loaded(run.left())
             yield run
         except BaseException:
             engine.close(timeout=0)
@@ -124,4 +126,4 @@ class Session:
         self.records.append(Record(name, engine.cmd, engine.config, engine.events))
 
     def memlock_ok(self) -> bool:
-        return all(memlock_ok(r.events) for r in self.records)
+        return all(memlock_ok(r.config) for r in self.records)

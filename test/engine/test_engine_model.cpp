@@ -188,7 +188,19 @@ TEST_CASE("startup") {
                      "router_copies",
                      "host_form_scratch"});
     CHECK(ledger.at("host_cache").at("bytes").get<std::uint64_t>() > 0);
-    CHECK(ledger.at("host_cache").at("classes").empty());
+    // The IQ2_XS Host Form's 7 slot sizes at the default cap (docs/architecture.md § 10.3's table): every record fits,
+    // with a floor of the Host Pack drive's lane + 16 pool CPUs.
+    std::vector<std::uint32_t> slots;
+    for (const json& c : ledger.at("host_cache").at("classes")) {
+        slots.push_back(c.at("slots").get<std::uint32_t>());
+        CHECK(c.at("reserve_floor") == 17);
+    }
+    if (ledger.at("cap_source") == "rlimit_memlock") {
+        CHECK(slots == std::vector<std::uint32_t>{6161, 2321, 3089, 1553, 1169, 401, 785});
+        CHECK(ledger.at("host_cache").at("region") == 150'309'363'712ULL);
+    } else {
+        CHECK(slots.size() == 7);
+    }
     MESSAGE("memory_ledger: cap ", ledger.at("cap"), " (", ledger.at("cap_source"), ")");
     if (ledger.at("cap_source") == "rlimit_memlock") {
         rlimit rl{};
@@ -202,8 +214,9 @@ TEST_CASE("startup") {
     CHECK(f.at("completion_tokens").get<int>() >= 1);
     CHECK(f.at("finish_reason") != "error");
     CHECK(close_order(r) == std::vector<std::string>{"layer_stack", "moe", "engram", "reader", "device"});
-    // Step reader (docs/architecture.md § 10.4): one diag before the device's first output; this machine's Model
-    // Directory holds both packs and engram.gguf on one 660p, so one pool of depth 2 - 1.
+    // Step reader (docs/architecture.md § 10.4): one diag before memory_ledger (the ledger's floor takes the reader's
+    // lanes) and the device's first output; this machine's Model Directory holds both packs and engram.gguf on one
+    // 660p, so one pool of depth 2 - 1.
     std::size_t reader_at = r.err.size(), device_at = r.err.size();
     for (std::size_t i = 0; i < r.err.size(); ++i) {
         const json& j = r.err[i];
@@ -219,7 +232,7 @@ TEST_CASE("startup") {
     }
     REQUIRE(reader_at < r.err.size());
     CHECK(reader_at < device_at);
-    CHECK(index_of(r, "memory_ledger") < reader_at);
+    CHECK(reader_at < index_of(r, "memory_ledger"));
     const json drives = r.err[reader_at].at("reader").at("drives");
     REQUIRE(drives.size() == 1);
     CHECK(drives[0].at("depth") == 1);
@@ -304,10 +317,10 @@ bool wait_cache_loaded(Subprocess& p) {
         .has_value();
 }
 
-void check_only_lock_warning(const EngineRun& r) {
+void check_only_reader_warning(const EngineRun& r) {
     for (const auto& w : r.of("warning")) {
         const std::string code = w.value("code", "");
-        CHECK_MESSAGE((code == "memory_lock_failed" || code == "reader_uncalibrated"), w.dump());
+        CHECK_MESSAGE(code == "reader_uncalibrated", w.dump());
     }
 }
 
@@ -378,7 +391,7 @@ TEST_CASE("score") {
     CHECK(loaded);
     CHECK(r.exit_code == 0);
     check_no_failure(r);
-    check_only_lock_warning(r);
+    check_only_reader_warning(r);
     const json f = r.final_of("s");
     REQUIRE(f.is_object());
     CHECK(f.at("finish_reason") == "done");
@@ -443,7 +456,7 @@ TEST_CASE("learned") {
         CHECK(loaded);
         CHECK(r.exit_code == 0);
         check_no_failure(r);
-        check_only_lock_warning(r);
+        check_only_reader_warning(r);
         const json f = r.final_of("l");
         REQUIRE(f.is_object());
         const auto fed =
@@ -535,7 +548,7 @@ TEST_CASE("cancel") {
     CHECK(finals);
     CHECK(r.exit_code == 0);
     check_no_failure(r);
-    check_only_lock_warning(r);
+    check_only_reader_warning(r);
     const json fa = r.final_of("a"), fb = r.final_of("b"), fc = r.final_of("c");
     REQUIRE(fa.is_object());
     REQUIRE(fb.is_object());

@@ -9,32 +9,28 @@
 #include "ttiom/host/host_form.hpp"  // ColdPick
 #include "ttiom/host/thread_pool.hpp"
 
-namespace ttiom {
-class IstaGguf;
-}
-
 namespace ttiom::host {
 
 namespace detail {
 struct ExpertSource;  // src/host/expert_weights.hpp, for tests
 }
 
-// The Cold Expert FFN on the CPU, from the Host Variants: for each pick, model.py's
-// Expert.forward with Q8_K activations (ggml's IQ kernels), summed per row in
-// ascending expert ID. Results are identical bit for bit at any pool size. Every row takes
-// the vec_dots (no expert reaches kernels.hpp's tiled_min_rows), so a row's y is the same
-// bits whatever the other rows and their groups (Sessions); the constructor refuses a
-// max_rows that would reach the threshold.
+// The Cold Expert FFN on the CPU over stacked expert tensors (detail::ExpertSource):
+// for each pick, model.py's Expert.forward with Q8_K activations (ggml's IQ kernels),
+// summed per row in ascending expert ID. No engine path uses it: it is the IQ2_XS
+// HostKernel's test oracle (test_hostform, test_ffn, test_determinism). Results are identical bit for bit at any pool
+// size. Every row takes the vec_dots (no expert reaches kernels.hpp's tiled_min_rows), so a row's y is the same bits
+// whatever the other rows and their groups (Sessions); the constructor refuses a max_rows that would reach the
+// threshold.
 class ColdExpertFfn {
 public:
     // max_rows: the most rows one run() takes; at most max_rows × expert_used_count
     // picks. Scratch is allocated here, never in run(). Throws std::runtime_error if
     // the CPU lacks a required instruction set (AVX2, FMA, F16C, AVX-512
-    // F/BW/DQ/VL/VNNI), and std::invalid_argument for weights that are not mapped
-    // (MapMode::none), of another type or shape, a missing deepseek41.swiglu_clamp_exp,
-    // max_rows < 1, max_rows ≥ the tiled threshold (kernels.hpp tiled_min_rows), or
-    // max_rows × expert_used_count over INT_MAX.
-    ColdExpertFfn(const IstaGguf& weights, ThreadPool& pool, int max_rows);
+    // F/BW/DQ/VL/VNNI), and std::invalid_argument for a tensor without data, of another
+    // type or shape, a missing deepseek41.swiglu_clamp_exp, max_rows < 1, max_rows ≥ the
+    // tiled threshold (kernels.hpp tiled_min_rows), or max_rows × expert_used_count over
+    // INT_MAX.
     ColdExpertFfn(const detail::ExpertSource& source, ThreadPool& pool, int max_rows);
     ~ColdExpertFfn();  // waits for a run in flight
     ColdExpertFfn(const ColdExpertFfn&) = delete;

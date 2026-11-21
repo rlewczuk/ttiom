@@ -45,7 +45,7 @@ const ttiom::ModelDir& model_dir() {
             std::cerr << "skipped: no " << (p / "manifest.json").string() << "\n";
             std::exit(77);
         }
-        return ttiom::ModelDir::open(p, ttiom::MapMode::none);
+        return ttiom::ModelDir::open(p);
     }();
     return dir;
 }

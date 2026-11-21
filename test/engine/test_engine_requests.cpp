@@ -823,8 +823,8 @@ TEST_SUITE("requests") {
         EngineHarness h;
         FailInSave backend(h);
         h.start(&backend);
-        // The async cache_loaded must not be the slow line.
-        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "cache_loaded").empty(); }));
+        // The async cache_loaded and host_cache_loaded (FakeBackend's, right after it) must not be the slow line.
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "host_cache_loaded").empty(); }));
         h.close();
         CHECK(h.join() == 5);
         const Lines err = h.err().lines();

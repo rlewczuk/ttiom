@@ -25,8 +25,9 @@ def engine_bin() -> Path:
 SHORT = """
 import json, sys
 build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
-for event in ({"type": "config", "protocol": 2, "build": build, "config": {}}, {"type": "cache_loaded", "ms": 0.0},
-              {"type": "ready", "startup_ms": 0.0}):
+config = {"memory.lock_host_variants": True}
+for event in ({"type": "config", "protocol": 2, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
+              {"type": "ready", "startup_ms": 0.0}, {"type": "host_cache_loaded", "ms": 0.0}):
     print(json.dumps(event), file=sys.stderr, flush=True)
 top = [[i, -5.0] for i in range(64)]
 for line in sys.stdin:
@@ -47,14 +48,18 @@ def short_engine(tmp_path) -> Path:
     return path
 
 
-# The startup events of a stub engine, then its request loop: STUB_HEAD + one of the bodies below.
+# The startup events of a stub engine, then its request loop: STUB_HEAD + one of the bodies below. NO_FILL_HEAD: the
+# same but host_cache_loaded, which never comes.
 STUB_HEAD = """
 import json, sys
 build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
-for event in ({"type": "config", "protocol": 2, "build": build, "config": {}}, {"type": "cache_loaded", "ms": 0.0},
-              {"type": "ready", "startup_ms": 0.0}):
+config = {"memory.lock_host_variants": True}
+for event in ({"type": "config", "protocol": 2, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
+              {"type": "ready", "startup_ms": 0.0}, {"type": "host_cache_loaded", "ms": 0.0}):
     print(json.dumps(event), file=sys.stderr, flush=True)
 """
+NO_FILL_HEAD = STUB_HEAD.replace(', {"type": "host_cache_loaded", "ms": 0.0}', "")
+assert NO_FILL_HEAD != STUB_HEAD
 # Answers every generate with 257 tokens and a well-formed final, then exits 1 at EOF.
 EXIT_1 = """
 stats = {"routed_picks": 2, "hot_picks": 1, "promotions": 0, "promotion_failures": 0, "evictions": 0}
@@ -73,7 +78,7 @@ for line in sys.stdin:
 """
 
 
-def write_stub(path: Path, body: str) -> Path:
-    path.write_text(f"#!{sys.executable}\n{STUB_HEAD}{body}")
+def write_stub(path: Path, body: str, head: str = STUB_HEAD) -> Path:
+    path.write_text(f"#!{sys.executable}\n{head}{body}")
     path.chmod(0o755)
     return path

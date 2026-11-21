@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -17,6 +18,7 @@
 
 #include "dense/embedding.hpp"
 #include "moe/adapters.hpp"
+#include "moe/host_fill.hpp"
 #include "moe/seams.hpp"
 #include "moe/testing.hpp"
 
@@ -60,12 +62,16 @@ struct MoeStep::Impl {
     placement::UsageProfile& profile;
     placement::TraceRecorder* trace;
     MoeOptions options;
+    placement::HostBudget host_budget;
+    double heat_scale;
 
     std::unique_ptr<moe::HotSeam> hot;
     std::unique_ptr<moe::ColdSeam> cold;
     std::unique_ptr<moe::DeviceWork> work;
     std::unique_ptr<moe::CacheSeam> cache;
+    std::unique_ptr<moe::HostSeam> host;
     placement::Placement placement;
+    std::atomic<bool> closing{false};  // set first in ~Impl: the fill's done reports nothing after it
     bool any_slots = false;
     int decode_rows = 0, chunk_tokens = 0;
 
@@ -77,6 +83,19 @@ struct MoeStep::Impl {
     std::vector<placement::Expert> experts;
     std::vector<float> weights;
     std::vector<std::uint8_t> on_device;
+    // The layer's loading Cold experts, each once: the picks joined their reads (route), checked after the wait.
+    struct Joined {
+        HostSlot slot;
+        int expert;
+    };
+    std::vector<Joined> joined;
+    std::vector<std::uint8_t> demanded;  // per expert of the layer in route: 1 once joined
+    struct Applied {  // a Promotion MOE applied, until its Result: the Host Cache's duplicate flags follow it
+        std::uint16_t layer;
+        placement::Expert expert, replaces;
+    };
+    std::map<std::uint32_t, Applied> promotions;
+    std::uint64_t host_results = 0;  // the Host Cache's Results, counted only (counters are OFFLINE-MISS's)
 
     bool cold_started = false;     // route() (or cold() with overlap off) started the layer's Cold job
     std::map<int, int> cold_rows;  // per shape: its staging may be non-zero only in rows below this
@@ -110,12 +129,22 @@ struct MoeStep::Impl {
         std::unique_ptr<placement::Policy> p,
         placement::UsageProfile& prof,
         placement::TraceRecorder* t,
-        MoeOptions o) :
-        backend(std::move(b)), policy(std::move(p)), profile(prof), trace(t), options(std::move(o)) {}
+        MoeOptions o,
+        const placement::HostBudget& hb,
+        double hs) :
+        backend(std::move(b)),
+        policy(std::move(p)),
+        profile(prof),
+        trace(t),
+        options(std::move(o)),
+        host_budget(hb),
+        heat_scale(hs) {}
     ~Impl() {
+        closing.store(true);
         if (cold) {
-            cold->wait();  // before x and y go
+            cold->wait();  // before x and y go, and before the Host Cache's slots the job reads
         }
+        host.reset();  // cancels the fill and waits for its done, which `closing` drops
     }
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
@@ -157,6 +186,34 @@ struct MoeStep::Impl {
         row_pos.resize(n);
         row_phase.resize(n);
         cache = backend->make_cache(placement);
+        for (const placement::Promotion& p : placement.loads) {
+            promotions[p.id] = {.layer = p.layer, .expert = p.expert, .replaces = p.replaces};
+        }
+        prepare_host();
+    }
+
+    // docs/architecture.md § 10.3, Fill: the region, the heat copy, then the default fill, all before ready.
+    void prepare_host() {
+        host = backend->make_host(host_budget);
+        const std::vector<float> heat = placement::profile_heat(profile, heat_scale);
+        host->set_heat(heat);
+        std::vector<placement::Prefetch> fill;
+        if (!host_budget.classes.empty()) {
+            const std::size_t records = host_budget.record_class.size();
+            std::vector<std::uint64_t> offsets(records);
+            for (std::size_t i = 0; i < records; ++i) {
+                offsets[i] =
+                    host->offset(static_cast<int>(i / placement::kExperts), static_cast<int>(i % placement::kExperts));
+            }
+            fill = moe::default_fill(host_budget, placement::host_rank(heat), offsets);
+        }
+        host->start_fill(fill, [this](const HostCacheLoadReport& r) {
+            if (!closing.load() && options.host_cache_loaded) {
+                options.host_cache_loaded(r);
+            }
+        });
+        demanded.assign(placement::kExperts, 0);
+        joined.reserve(placement::kExperts);
     }
 
     // initial() until the largest layer's slot count no longer grows, each pass on the original budget minus the
@@ -278,9 +335,52 @@ struct MoeStep::Impl {
             c.pause_writes();
             std::vector<placement::Result> r = c.commit();
             results.insert(results.end(), r.begin(), r.end());
+            host_results += host->commit().size();
+            follow_duplicates(r);
         }
         pending.reset();
         timings = {};
+    }
+
+    // The Host Cache's duplicate flag (docs/architecture.md § 10.3, Flags) follows the Expert Cache: a done
+    // Promotion sets it on its expert and clears it on the one it replaced.
+    void follow_duplicates(std::span<const placement::Result> done) {
+        for (const placement::Result& r : done) {
+            const auto it = promotions.find(r.id);
+            if (it == promotions.end()) {
+                continue;
+            }
+            const Applied a = it->second;
+            promotions.erase(it);
+            if (r.status != placement::Result::Status::done) {
+                continue;
+            }
+            host->set_hot(a.layer, a.expert, true);
+            if (a.replaces >= 0) {
+                host->set_hot(a.layer, a.replaces, false);
+            }
+        }
+    }
+
+    // A Cold pick's record: its Host Cache slot, joining the read of a loading one (once per expert of the layer).
+    host::ColdPick cold_pick(int layer, int row, std::int32_t e, float w) {
+        const std::optional<HostSlot> slot = host->find(layer, e);
+        if (!slot) {
+            throw std::runtime_error(
+                "MoeStep: layer " + std::to_string(layer) + " expert " + std::to_string(e) +
+                ": no Host Cache slot (its read failed)");
+        }
+        host::ColdPick p{.row = row, .expert = e, .weight = w, .group = row_session[row], .record = slot->data};
+        if (host->state(*slot) != HostCache::State::resident) {
+            p.landed = &host->landed(*slot);
+            std::uint8_t& seen = demanded[static_cast<std::size_t>(e)];
+            if (seen == 0) {
+                seen = 1;
+                host->demand(*slot);
+                joined.push_back({.slot = *slot, .expert = e});
+            }
+        }
+        return p;
     }
 
     // Cold first (docs/architecture.md § 3.2): with overlap on, the Cold job starts here, before the L2 write and
@@ -293,6 +393,10 @@ struct MoeStep::Impl {
         const std::size_t n = static_cast<std::size_t>(in.rows) * in.k;
         hot_picks.clear();
         cold_picks.clear();
+        for (const Joined& j : joined) {
+            demanded[static_cast<std::size_t>(j.expert)] = 0;
+        }
+        joined.clear();
         if (static_cast<std::size_t>(in.rows) > step_rows) {
             throw std::invalid_argument(
                 "MoeStep::route: " + std::to_string(in.rows) + " rows in a step of " + std::to_string(step_rows));
@@ -316,7 +420,7 @@ struct MoeStep::Impl {
                          .weight = w});
                     ++mine.hot_picks;
                 } else {
-                    cold_picks.push_back({.row = r, .expert = e, .weight = w, .group = row_session[r]});
+                    cold_picks.push_back(cold_pick(in.layer, r, e, w));
                 }
             }
         }
@@ -423,8 +527,11 @@ struct MoeStep::Impl {
             perf::mark(bd(), in.layer, perf::Event::pool_first_task, job.first_task);
             perf::mark(bd(), in.layer, perf::Event::pool_done, job.done);
             t.cpu_ms = std::chrono::duration<float, std::milli>(job.done - job.start).count();
-            const perf::Scope gate(bd(), perf::Part::promotion);
-            c.pause_writes();
+            {
+                const perf::Scope gate(bd(), perf::Part::promotion);
+                c.pause_writes();
+            }
+            check_joined(in.layer);
         } else {
             observe(step);
         }
@@ -452,6 +559,18 @@ struct MoeStep::Impl {
         perf::mark(bd(), in.layer, perf::Event::l3_written);
     }
 
+    // A joined read that failed: its slot holds no record, so the layer's Cold sum is never written (Plan decision 3).
+    void check_joined(int layer) {
+        for (const Joined& j : joined) {
+            if (host->failed(j.slot)) {
+                cold_started = false;
+                throw std::runtime_error(
+                    "MoeStep: layer " + std::to_string(layer) + " expert " + std::to_string(j.expert) +
+                    ": its Host Cache read failed");
+            }
+        }
+    }
+
     // The Policy's observe and the Usage Profile's count of the pending layer: host-only, so they run while the
     // write gate is open.
     void observe(const placement::LayerStep& step) {
@@ -470,6 +589,12 @@ struct MoeStep::Impl {
             d = policy->tick(t);
             const perf::Scope apply(bd(), perf::Part::promotion);
             the_cache().apply(d);
+            for (const placement::Promotion& p : d.promote) {
+                promotions[p.id] = {.layer = p.layer, .expert = p.expert, .replaces = p.replaces};
+            }
+            for (const placement::Eviction& e : d.evict) {
+                host->set_hot(e.layer, e.expert, false);
+            }
         }
         if (trace != nullptr) {
             trace->tick(t, d, session);
@@ -521,19 +646,24 @@ struct MoeStep::Impl {
 
 MoeStep::MoeStep(
     const ModelDir& model_dir,
+    const host::HostForm& form,
     host::ThreadPool& pool,
     const placement::Config& config,
     placement::UsageProfile& profile,
     placement::TraceRecorder* trace,
     const ExpertCacheConfig& cache_config,
     reader::Reader& reader,
+    const placement::HostBudget& host_budget,
+    const HostCacheConfig& host_config,
     MoeOptions options) :
     impl_(std::make_unique<Impl>(
-        moe::make_backend(model_dir, pool, cache_config, reader),
+        moe::make_backend(model_dir, form, pool, cache_config, reader, host_config),
         moe::make_policy(config, options),
         profile,
         trace,
-        std::move(options))) {}
+        std::move(options),
+        host_budget,
+        config.strata.heat_scale)) {}
 
 MoeStep::MoeStep(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
@@ -589,9 +719,11 @@ std::unique_ptr<MoeStep> Access::make(
     std::unique_ptr<placement::Policy> policy,
     placement::UsageProfile& profile,
     placement::TraceRecorder* trace,
-    MoeOptions options) {
-    return std::unique_ptr<MoeStep>(new MoeStep(
-        std::make_unique<MoeStep::Impl>(std::move(backend), std::move(policy), profile, trace, std::move(options))));
+    MoeOptions options,
+    const placement::HostBudget& host_budget,
+    double heat_scale) {
+    return std::unique_ptr<MoeStep>(new MoeStep(std::make_unique<MoeStep::Impl>(
+        std::move(backend), std::move(policy), profile, trace, std::move(options), host_budget, heat_scale)));
 }
 
 void Access::prepare(MoeStep& step, int decode_rows, int chunk_tokens) {

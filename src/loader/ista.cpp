@@ -2,20 +2,11 @@
 
 #include "ttiom/loader/ista.hpp"
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/resource.h>
-#include <unistd.h>
-
 #include <array>
-#include <cerrno>
 #include <cstdint>
-#include <cstring>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -68,42 +59,6 @@ std::size_t matrix_index(Matrix matrix) {
 
 }  // namespace
 
-// The 4 shards mmapped whole, read-only, and the lock state of lock().
-struct IstaGguf::Mapping {
-    struct Region {
-        void* base = MAP_FAILED;
-        std::size_t length = 0;
-    };
-    std::array<Region, shard_count> regions;
-    std::mutex mutex;
-    bool locked = false;  // under mutex
-
-    Mapping() = default;
-    Mapping(const Mapping&) = delete;
-    Mapping& operator=(const Mapping&) = delete;
-    ~Mapping() {
-        for (const Region& region : regions) {
-            if (region.base != MAP_FAILED) {
-                ::munmap(region.base, region.length);
-            }
-        }
-    }
-
-    void map(std::uint32_t file, const std::filesystem::path& path, std::uint64_t size) {
-        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd < 0) {
-            throw LoadError(path, std::string("cannot open: ") + std::strerror(errno));
-        }
-        void* base = ::mmap(nullptr, size, PROT_READ, MAP_SHARED, fd, 0);
-        const int error = errno;
-        ::close(fd);  // the mapping keeps the file
-        if (base == MAP_FAILED) {
-            throw LoadError(path, std::string("mmap: ") + std::strerror(error));
-        }
-        regions[file] = {base, size};
-    }
-};
-
 std::filesystem::path IstaGguf::shard_name(std::uint32_t file) {
     if (file >= shard_count) {
         throw std::out_of_range("IstaGguf: file index " + str(file) + " out of range");
@@ -111,7 +66,7 @@ std::filesystem::path IstaGguf::shard_name(std::uint32_t file) {
     return "DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ2_XS-0000" + str(file + 1) + "-of-00004.gguf";
 }
 
-IstaGguf::IstaGguf(const std::filesystem::path& dir, MapMode mode) : dir_(dir) {
+IstaGguf::IstaGguf(const std::filesystem::path& dir) : dir_(dir) {
     // Quick check step 4 (docs/formats.md): headers first, every rule, then the readers.
     headers_.reserve(shard_count);
     for (std::uint32_t file = 0; file < shard_count; ++file) {
@@ -196,26 +151,13 @@ IstaGguf::IstaGguf(const std::filesystem::path& dir, MapMode mode) : dir_(dir) {
             const auto traits = gguf::traits(info->type);
             // size = X * slice holds by construction: gguf::Reader computes size from ne and the type.
             const std::uint64_t slice = ne[1] * (ne[0] / traits.block_elems * traits.block_bytes);
-            tensors_.push_back(
-                {info->type, {ne[0], ne[1], ne[2]}, FileRange{found, info->offset, info->size}, slice, nullptr});
+            tensors_.push_back({info->type, {ne[0], ne[1], ne[2]}, FileRange{found, info->offset, info->size}, slice});
         }
     }
 
     readers_.reserve(shard_count);
     for (std::uint32_t file = 0; file < shard_count; ++file) {
         readers_.emplace_back(dir / shard_name(file));
-    }
-    if (mode != MapMode::none) {
-        mapping_ = std::make_unique<Mapping>();
-        for (std::uint32_t file = 0; file < shard_count; ++file) {
-            mapping_->map(file, readers_[file].path(), readers_[file].size());
-        }
-        for (IstaExperts& t : tensors_) {
-            t.data = static_cast<const std::byte*>(mapping_->regions[t.bytes.file].base) + t.bytes.offset;
-        }
-    }
-    if (mode == MapMode::map_locked) {
-        lock();
     }
 }
 
@@ -224,51 +166,6 @@ IstaGguf& IstaGguf::operator=(IstaGguf&&) noexcept = default;
 IstaGguf::~IstaGguf() = default;
 
 const gguf::Reader& IstaGguf::metadata() const { return headers_.at(0); }
-
-void IstaGguf::lock() const {
-    if (!mapping_) {
-        throw std::logic_error("IstaGguf::lock: " + dir_.string() + " was opened with MapMode::none");
-    }
-    const std::lock_guard guard(mapping_->mutex);
-    if (mapping_->locked) {
-        return;
-    }
-    // Each tensor's range rounded out to pages of its mapping, which starts at file offset 0.
-    struct Range {
-        std::byte* start;
-        std::size_t length;
-    };
-    const auto page = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
-    std::vector<Range> ranges;
-    ranges.reserve(tensors_.size());
-    std::uint64_t needed = 0;
-    for (const IstaExperts& t : tensors_) {
-        const std::uint64_t first = t.bytes.offset / page * page;
-        const std::uint64_t end = (t.bytes.offset + t.bytes.size + page - 1) / page * page;
-        ranges.push_back({static_cast<std::byte*>(mapping_->regions[t.bytes.file].base) + first, end - first});
-        needed += end - first;
-    }
-    rlimit limit{};
-    if (::getrlimit(RLIMIT_MEMLOCK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < needed) {
-        throw LoadError(
-            dir_,
-            "RLIMIT_MEMLOCK soft limit of " + str(limit.rlim_cur) + " bytes is below the " + str(needed) +
-                " bytes needed to lock the expert tensors");
-    }
-    for (std::size_t i = 0; i < ranges.size(); ++i) {
-        if (::mlock(ranges[i].start, ranges[i].length) != 0) {
-            const int error = errno;
-            // A failing mlock may leave part of its own range locked: undo it too.
-            for (std::size_t j = 0; j <= i; ++j) {
-                ::munlock(ranges[j].start, ranges[j].length);
-            }
-            throw LoadError(
-                readers_[tensors_[i].bytes.file].path(),
-                expert_name(i) + ": mlock: " + std::system_category().message(error));
-        }
-    }
-    mapping_->locked = true;
-}
 
 const IstaExperts& IstaGguf::experts(int layer, Matrix matrix) const {
     const std::size_t m = matrix_index(matrix);

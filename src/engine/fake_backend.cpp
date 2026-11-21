@@ -18,6 +18,7 @@
 
 #include "dense/sampling.hpp"
 #include "ttiom/engine/config.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 
 namespace ttiom::engine {
 
@@ -113,11 +114,15 @@ void FakeBackend::load_initial_experts(bool wait) {
         const std::lock_guard lock(mutex_);
         record_.initial_loads.push_back(wait);
         if (!wait) {
-            loaders_.emplace_back([this] { notices_.cache_loaded(0, 0, 0); });
+            loaders_.emplace_back([this] {
+                notices_.cache_loaded(0, 0, 0);
+                notices_.host_cache_loaded({.ms = 0, .experts = 0, .failed = 0, .bytes = 0});
+            });
             return;
         }
     }
     notices_.cache_loaded(0, 0, 0);
+    notices_.host_cache_loaded({.ms = 0, .experts = 0, .failed = 0, .bytes = 0});
 }
 
 FakeBackend::Sequence& FakeBackend::seq(std::int32_t session) {

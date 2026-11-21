@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// MoeStep's narrow seams over the Expert Cache, both Expert FFNs and MOE's own device work, so that its logic runs on
-// the host with fakes (src/moe/testing.hpp); src/moe/adapters.cpp holds the real ones.
+// MoeStep's narrow seams over the Expert Cache, the Host Cache, both Expert FFNs and MOE's own device work, so that its
+// logic runs on the host with fakes (src/moe/testing.hpp); src/moe/adapters.cpp holds the real ones.
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -18,6 +20,7 @@
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/cold_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/placement/policy.hpp"
 
 namespace ttiom::moe {
@@ -63,6 +66,24 @@ public:
     virtual ExpertCache* real() = 0;  // nullptr on fakes
 };
 
+// HostCache's first part (HOST-CUTOVER; OFFLINE-MISS adds leases, waves, touch and the tick's release), plus the
+// record offsets that order the fill. Members as HostCache's.
+class HostSeam {
+public:
+    virtual ~HostSeam() = default;
+    virtual std::optional<HostSlot> find(int layer, int expert) const = 0;
+    virtual HostCache::State state(const HostSlot&) const = 0;
+    virtual bool failed(const HostSlot&) const = 0;
+    virtual const std::atomic<bool>& landed(const HostSlot&) const = 0;
+    virtual void demand(const HostSlot&) = 0;
+    virtual void set_hot(int layer, int expert, bool hot) = 0;
+    virtual std::vector<placement::Result> commit() = 0;
+    virtual void set_heat(std::span<const float> heat) = 0;
+    virtual void start_fill(
+        std::span<const placement::Prefetch> host_loads, std::function<void(const HostCacheLoadReport&)> done) = 0;
+    virtual std::uint64_t offset(int layer, int expert) const = 0;  // the record's offset in its pack
+};
+
 // MOE's own buffers and device work, per shape R (32 or chunk_tokens): the Hot sum (fp32 [1,1,R,5120] TILE) and the
 // Cold staging (fp32 [1,1,R,5120] ROW_MAJOR), both zero-filled at allocation.
 class DeviceWork {
@@ -86,6 +107,7 @@ public:
     virtual std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens) = 0;
     virtual placement::Budgets budgets() = 0;
     virtual std::unique_ptr<CacheSeam> make_cache(const placement::Placement&) = 0;  // the last device allocation
+    virtual std::unique_ptr<HostSeam> make_host(const placement::HostBudget&) = 0;   // the region, locked
 };
 
 }  // namespace ttiom::moe

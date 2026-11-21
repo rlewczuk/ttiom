@@ -129,9 +129,10 @@ Here a request is one `generate`, `score`, `count` or `cancel` line (a server Re
 | `type` | Fields (all also carry `t`, seconds since the process started) |
 |---|---|
 | `config` | `protocol` (2), `version`, `build` {`ttiom_commit`, `ttiom_dirty`, `tt_metal_commit`}, `config` (every key, flat, dotted, `input.max_line_bytes` among them), `source` per key (`default`, `file`, `set`, `reproducible`) |
-| `memory_ledger` | the device backend's step `memory`, once, before the lock thread and the device (`docs/architecture.md` § 10.8): `cap` (B), `cap_source` (`rlimit_memlock`, `mem_available` or `set`), `entries` [{`name`, `bytes`, `kind`}] in the order `engram_allowance`, `fixed_buffers`, `prefill_window`, `promotion_staging`, `startup_transient`, `session_state`, `ttmetal_sysmem`, `ttmetal_libraries`, `page_tables`, `page_cache_slab`, `malloc_slack`, `host_cache_metadata`, `router_copies`, `host_form_scratch` (kinds `anonymous`, `page_cache`, `hugetlb`, `kernel`), `host_cache` {`bytes`, `region`, `classes` [{`slot_bytes`, `slots`, `reserve_floor`}]} (the Host Cache is not among `entries`; the entries and its `bytes` sum to `cap`), `anonymous` (Σ the anonymous entries + `region`: the figure to compare with `VmHWM`). Also written before a `memory` failure. `--fake-backend` writes none |
+| `memory_ledger` | the device backend's step `memory`, once, before the device (`docs/architecture.md` § 10.8): `cap` (B), `cap_source` (`rlimit_memlock`, `mem_available` or `set`), `entries` [{`name`, `bytes`, `kind`}] in the order `engram_allowance`, `fixed_buffers`, `prefill_window`, `promotion_staging`, `startup_transient`, `session_state`, `ttmetal_sysmem`, `ttmetal_libraries`, `page_tables`, `page_cache_slab`, `malloc_slack`, `host_cache_metadata`, `router_copies`, `host_form_scratch` (kinds `anonymous`, `page_cache`, `hugetlb`, `kernel`), `host_cache` {`bytes`, `region`, `classes` [{`slot_bytes`, `slots`, `reserve_floor`}]} (the Host Cache is not among `entries`; the entries and its `bytes` sum to `cap`), `anonymous` (Σ the anonymous entries + `region`: the figure to compare with `VmHWM`). Also written before a `memory` failure. `--fake-backend` writes none |
 | `ready` | `protocol` (2), `startup_ms`, `kv_mib` (the KV of all Sessions, the index keys' TILE copies included: `LayerStack::memory().kv_all()`), `cache_slots`, `vocab`, `sessions` (S = min(`sessions`, the backend's)), `context_length` (L = min(`context_length`, the backend's `max_context`)) |
 | `cache_loaded` | `ms`, `experts`, `failed`; exactly once, also with 0 slots |
+| `host_cache_loaded` | the Host Cache's fill has ended (`HostCacheLoadReport`): `ms` (from its start in `layer_stack`), `experts` (its loads done), `bytes` (of the done loads, demand reads of fill loads included), `failed` (failed or cancelled); once, at any time after `memory_ledger`, also before `ready`; a fill that ends after shutdown began writes none. `--fake-backend` writes it once, all 0, right after `cache_loaded` |
 | `warning` | `code`, `message` |
 | `error` | `code`, `message`, `id` when known (§ Error codes) |
 | `fatal` | `code`, `message`; the last line the engine writes |
@@ -150,7 +151,6 @@ Warning codes:
 
 | Code | Meaning |
 |---|---|
-| `memory_lock_failed` | the lock thread's `IstaGguf::lock()` failed (the message names `RLIMIT_MEMLOCK`); the engine runs with the Host Variants unlocked |
 | `promotion_failed` | CACHE could not promote an expert (it stays Cold) |
 | `host_load_failed` | a Host Cache read failed or was cancelled (layer, expert, cause): a prefetch's or the fill's expert stays Offline, a demand or wave read's slot is freed |
 | `reader_cpus_ignored` | the reader could not pin its pool threads, or CACHE its thread, to `reader.cpus`; they run unpinned (one warning from each) |
@@ -183,7 +183,7 @@ The stderr-only codes are sender bugs: the line gets no `final`, so a request it
 
 - **`config`** is the first stderr line of every run that reads its config. A bad command line or config is exit 2 with only the `fatal`, before any `config`. Exit 2 can still follow `config`: pinning the threads to `threads.aux_cpus` and `threads.step_cpu` (startup step 2) fails as `bad_config` naming the key.
 - **Requests are read from before `ready`.** A `generate` or `score` queues; a `count` is a `bad_request`. A startup failure (exit 3) fails the queued requests, in arrival order, then writes the `fatal`.
-- The device backend writes `memory_ledger` and the reader diag while it is built. Then `ready`; `cache_loaded` comes once, from the background load after it (before `ready` in Reproducible Mode).
+- The device backend writes the reader diag and `memory_ledger` while it is built. Then `ready`; `cache_loaded` comes once, from the background load after it (before `ready` in Reproducible Mode). `host_cache_loaded` comes once when the Host Cache's fill ends, before or after `ready`; requests served before it run slower (their Cold picks join the fill's reads), so timed runs wait for it.
 - **A signal during startup** is held: once serving starts, the queued requests end with `cancel` and the engine exits 0. The startup itself is not interrupted.
 - **EOF on stdin:** the running and queued requests finish, the profile is saved, exit 0. After the engine starts to stop (a signal, stdout closed, a failure), the lines it reads get nothing, not even an `error`.
 - **SIGTERM or SIGINT:** the queued requests end with `cancel` at once, every running one with `cancel` at the next step boundary; the profile is saved, exit 0. A second signal does nothing more. A `cancel` final the driver did not ask for means the engine is stopping.
@@ -261,6 +261,7 @@ stderr:
 {"build":{"tt_metal_commit":"670c211f1e","ttiom_commit":"5b19f3e26e5b98fed5cfa164158024eee28c3ad7","ttiom_dirty":false},"config":{"context_length":131072,"input.max_line_bytes":8388608,"log.level":"info","reproducible":false,"sessions":1,"step_timeout_ms":120000},"protocol":2,"source":{"context_length":"default","input.max_line_bytes":"default","log.level":"default","reproducible":"default","sessions":"default","step_timeout_ms":"default"},"t":0.003949362,"type":"config","version":"0.0.1"}
 {"cache_slots":0,"context_length":131072,"kv_mib":0.0,"protocol":2,"sessions":1,"startup_ms":9.50248,"t":0.009529051,"type":"ready","vocab":259}
 {"experts":0,"failed":0,"ms":0.0,"t":0.009824245,"type":"cache_loaded"}
+{"bytes":0,"experts":0,"failed":0,"ms":0.0,"t":0.009831707,"type":"host_cache_loaded"}
 {"code":"unknown_cancel","message":"cancel of r0: no queued or running request has it","t":0.2362992,"type":"warning"}
 {"completion_tokens":4,"decode_tok_s":9006.372008195798,"hot_share":0.5,"id":"r1","prefill_tok_s":63218.31813986421,"prompt_tokens":5,"t":0.238211386,"type":"diag"}
 {"id":"r1","perf_writes":{"e":0.0,"e0":0.0,"l2":0.0,"l3":0.0,"p":1.0,"phase":"prefill","steps":1},"t":0.238304654,"type":"diag"}

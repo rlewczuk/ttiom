@@ -75,7 +75,8 @@ private:
 };
 
 struct Matrix3 {
-    IstaExperts m[3];  // gate, up, down
+    IstaExperts m[3];          // gate, up, down
+    const std::byte* data[3];  // each tensor's first byte
 };
 
 int type_id(const IstaExperts& t) { return static_cast<int>(t.type); }
@@ -156,6 +157,11 @@ struct ColdExpertFfn::Impl {
                 "expected " + std::to_string(3 * n_layers) + " expert tensors, got " +
                 std::to_string(source.experts.size()));
         }
+        if (source.data.size() != source.experts.size()) {
+            invalid(
+                std::to_string(source.data.size()) + " data pointers for " + std::to_string(source.experts.size()) +
+                " expert tensors");
+        }
         layers.resize(static_cast<std::size_t>(n_layers));
         for (int l = 0; l < n_layers; ++l) {
             auto& lm = layers[static_cast<std::size_t>(l)];
@@ -168,8 +174,9 @@ struct ColdExpertFfn::Impl {
                 if (!supported(t.type)) {
                     invalid(name + " has the unsupported type " + std::string(gguf::type_name(t.type)));
                 }
-                if (t.data == nullptr) {
-                    invalid(name + " is not mapped (open IstaGguf with MapMode::map or map_locked)");
+                const std::byte* data = source.data[3 * static_cast<std::size_t>(l) + static_cast<std::size_t>(m)];
+                if (data == nullptr) {
+                    invalid(name + " has no data");
                 }
                 const std::uint64_t k = m == 2 ? inter : hidden;
                 const std::uint64_t n = m == 2 ? hidden : inter;
@@ -181,6 +188,7 @@ struct ColdExpertFfn::Impl {
                     invalid(name + " has the wrong slice size");
                 }
                 lm.m[m] = t;
+                lm.data[m] = data;
             }
             max_experts = std::max(max_experts, static_cast<int>(lm.m[0].ne[2]));
         }
@@ -391,8 +399,8 @@ struct ColdExpertFfn::Impl {
         const int c0 = b * gate_up_cols;
         const IstaExperts& gate = m.lm->m[0];
         const IstaExperts& up = m.lm->m[1];
-        const std::byte* gate_w = gate.data + static_cast<std::size_t>(e) * gate.slice_size;
-        const std::byte* up_w = up.data + static_cast<std::size_t>(e) * up.slice_size;
+        const std::byte* gate_w = m.lm->data[0] + static_cast<std::size_t>(e) * gate.slice_size;
+        const std::byte* up_w = m.lm->data[1] + static_cast<std::size_t>(e) * up.slice_size;
         const std::size_t gate_row = gate.slice_size / inter;
         const std::size_t up_row = up.slice_size / inter;
         const float limit = m.limit;
@@ -469,7 +477,7 @@ struct ColdExpertFfn::Impl {
             }
             detail::matmul_rows(
                 {type_id(down),
-                 down.data + static_cast<std::size_t>(e) * down.slice_size,
+                 m.lm->data[2] + static_cast<std::size_t>(e) * down.slice_size,
                  down_row,
                  inter_blocks,
                  c0,
@@ -483,28 +491,6 @@ struct ColdExpertFfn::Impl {
         }
     }
 };
-
-namespace {
-
-detail::ExpertSource source_of(const IstaGguf& weights) {
-    detail::ExpertSource source;
-    source.metadata = &weights.metadata();
-    if (!source.metadata->has("deepseek41.block_count")) {
-        return source;  // the Impl names the missing key
-    }
-    const auto n_layers = static_cast<int>(source.metadata->get<std::uint32_t>("deepseek41.block_count"));
-    for (int l = 0; l < n_layers; ++l) {
-        for (const Matrix m : {Matrix::gate, Matrix::up, Matrix::down}) {
-            source.experts.push_back(weights.experts(l, m));
-        }
-    }
-    return source;
-}
-
-}  // namespace
-
-ColdExpertFfn::ColdExpertFfn(const IstaGguf& weights, ThreadPool& pool, int max_rows) :
-    ColdExpertFfn(source_of(weights), pool, max_rows) {}
 
 ColdExpertFfn::ColdExpertFfn(const detail::ExpertSource& source, ThreadPool& pool, int max_rows) :
     impl_(std::make_unique<Impl>(source, pool, max_rows)) {}

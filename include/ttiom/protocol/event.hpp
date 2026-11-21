@@ -104,6 +104,14 @@ struct CacheLoadedEvent {
     std::int64_t failed = 0;
     bool operator==(const CacheLoadedEvent&) const = default;
 };
+struct HostCacheLoadedEvent {  // the Host Cache fill's end
+    double t = 0;
+    double ms = 0;
+    std::int64_t experts = 0;
+    std::int64_t bytes = 0;
+    std::int64_t failed = 0;
+    bool operator==(const HostCacheLoadedEvent&) const = default;
+};
 struct WarningEvent {
     double t = 0;
     std::string code{};  // any code in tolerant mode; parse_warning_code() names the known ones
@@ -146,6 +154,7 @@ using Event = std::variant<
     MemoryLedgerEvent,
     ReadyEvent,
     CacheLoadedEvent,
+    HostCacheLoadedEvent,
     WarningEvent,
     ErrorEvent,
     FatalEvent,

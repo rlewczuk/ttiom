@@ -6,6 +6,8 @@ target_sources(libttiom
     PRIVATE
         adapters.cpp
         adapters.hpp
+        host_fill.cpp
+        host_fill.hpp
         moe_step.cpp
         policy_choice.cpp
         seams.hpp

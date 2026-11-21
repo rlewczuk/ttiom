@@ -41,6 +41,7 @@
 #include "engine/scheduler.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/protocol/event.hpp"
 #include "ttiom/protocol/line_splitter.hpp"
 #include "ttiom/protocol/request.hpp"
@@ -1092,6 +1093,13 @@ void Engine::warning(std::string_view code, std::string_view message) { state_->
 
 void Engine::cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed) {
     state_->emit(state_->err, protocol::CacheLoadedEvent{.ms = ms, .experts = experts, .failed = failed});
+}
+
+void Engine::host_cache_loaded(const HostCacheLoadReport& r) {
+    state_->emit(
+        state_->err,
+        protocol::HostCacheLoadedEvent{
+            .ms = r.ms, .experts = r.experts, .bytes = static_cast<std::int64_t>(r.bytes), .failed = r.failed});
 }
 
 void Engine::memory_ledger(const json& fields) {

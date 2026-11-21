@@ -313,11 +313,14 @@ TEST_SUITE("ffn") {
             std::runtime_error);
     }
 
-    TEST_CASE("construction throws on unmapped weights or a wrong shape") {
+    TEST_CASE("construction throws on a tensor without data or a wrong shape") {
         auto unmapped = th::SyntheticModel::get().source();
-        unmapped.experts[4].data = nullptr;
+        unmapped.data[4] = nullptr;
         CHECK_THROWS_WITH_AS(
-            ColdExpertFfn(unmapped, test_pool(), 4), doctest::Contains("not mapped"), std::invalid_argument);
+            ColdExpertFfn(unmapped, test_pool(), 4), doctest::Contains("has no data"), std::invalid_argument);
+        auto short_data = th::SyntheticModel::get().source();
+        short_data.data.pop_back();
+        CHECK_THROWS_AS(ColdExpertFfn(short_data, test_pool(), 4), std::invalid_argument);
         auto shape = th::SyntheticModel::get().source();
         shape.experts[2].ne[0] = 5120;
         CHECK_THROWS_AS(ColdExpertFfn(shape, test_pool(), 4), std::invalid_argument);

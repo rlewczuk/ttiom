@@ -19,8 +19,8 @@
 #include <ttnn/tensor/tensor.hpp>
 
 #include "ttiom/devexp/hot_expert_ffn.hpp"
-#include "ttiom/host/cold_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 
 namespace ttiom::moe {
 namespace {
@@ -41,24 +41,6 @@ public:
 
 private:
     HotExpertFfn ffn_;
-};
-
-class RealCold final : public ColdSeam {
-public:
-    RealCold(const IstaGguf& ista, host::ThreadPool& pool, int max_rows) : ffn_(ista, pool, max_rows) {}
-    void start(
-        int layer,
-        std::span<const float> x,
-        int n_rows,
-        std::span<const host::ColdPick> picks,
-        std::span<float> y,
-        int spin_us) override {
-        ffn_.start(layer, x, n_rows, picks, y, spin_us);
-    }
-    host::JobTimes wait() override { return ffn_.wait(); }
-
-private:
-    host::ColdExpertFfn ffn_;
 };
 
 class KernelCold final : public ColdSeam {
@@ -105,6 +87,52 @@ public:
 private:
     std::unique_ptr<cache::ExpertReader> reader_;
     ExpertCache cache_;
+};
+
+// Every (layer, expert)'s record in the form's pack, layer-major.
+std::vector<FileRange> records_of(const host::HostForm& form, int layers, int experts) {
+    std::vector<FileRange> r;
+    r.reserve(static_cast<std::size_t>(layers) * static_cast<std::size_t>(experts));
+    for (int l = 0; l < layers; ++l) {
+        for (int e = 0; e < experts; ++e) {
+            r.push_back(form.locate(l, e));
+        }
+    }
+    return r;
+}
+
+class RealHost final : public HostSeam {
+public:
+    RealHost(
+        const placement::HostBudget& budget,
+        std::vector<FileRange> records,
+        int experts,
+        reader::Reader& reader,
+        const HostCacheConfig& config) :
+        records_(std::move(records)), experts_(experts), cache_(budget, records_, reader, config) {}
+    std::optional<HostSlot> find(int layer, int expert) const override { return cache_.find(layer, expert); }
+    HostCache::State state(const HostSlot& s) const override { return cache_.state(s); }
+    bool failed(const HostSlot& s) const override { return cache_.failed(s); }
+    const std::atomic<bool>& landed(const HostSlot& s) const override { return cache_.landed(s); }
+    void demand(const HostSlot& s) override { cache_.demand(s); }
+    void set_hot(int layer, int expert, bool hot) override { cache_.set_hot(layer, expert, hot); }
+    std::vector<placement::Result> commit() override { return cache_.commit(); }
+    void set_heat(std::span<const float> heat) override { cache_.set_heat(heat); }
+    void start_fill(
+        std::span<const placement::Prefetch> loads, std::function<void(const HostCacheLoadReport&)> done) override {
+        cache_.start_fill(loads, std::move(done));
+    }
+    std::uint64_t offset(int layer, int expert) const override {
+        return records_
+            .at((static_cast<std::size_t>(layer) * static_cast<std::size_t>(experts_)) +
+                static_cast<std::size_t>(expert))
+            .offset;
+    }
+
+private:
+    std::vector<FileRange> records_;
+    int experts_;
+    HostCache cache_;
 };
 
 ttnn::Tensor zeros(ttnn::MeshDevice& device, int R, ttnn::Layout layout) {
@@ -170,17 +198,27 @@ private:
     std::vector<std::byte> zero_host_;
 };
 
-// HotExpertFfn over the Coded Pack's pages (docs/architecture.md § 5.4), the Cold Experts' FFN and MOE's own
-// device work.
+// HotExpertFfn over the Coded Pack's pages (docs/architecture.md § 5.4), the Host Form's kernel over the Host Cache's
+// slots and MOE's own device work.
 class RealBackend final : public Backend {
 public:
     RealBackend(
-        const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config, reader::Reader& reader) :
-        model_dir_(model_dir), pool_(pool), config_(config), reader_(reader), pack_(model_dir.coded_pack()) {}
+        const ModelDir& model_dir,
+        const host::HostForm& form,
+        host::ThreadPool& pool,
+        const ExpertCacheConfig& config,
+        reader::Reader& reader,
+        const HostCacheConfig& host_config) :
+        form_(form),
+        pool_(pool),
+        config_(config),
+        reader_(reader),
+        host_config_(host_config),
+        pack_(model_dir.coded_pack()) {}
     void bind(ttnn::MeshDevice& device) override { device_ = &device; }
     std::unique_ptr<HotSeam> make_hot(int max_rows) override { return std::make_unique<RealHot>(device(), max_rows); }
     std::unique_ptr<ColdSeam> make_cold(int max_rows) override {
-        return std::make_unique<RealCold>(model_dir_.ista(), pool_, max_rows);
+        return make_cold_seam(form_.make_kernel(pool_, max_rows));
     }
     placement::Budgets budgets() override { return ExpertCache::budgets(device(), pack_, config_); }
     std::unique_ptr<CacheSeam> make_cache(const placement::Placement& placement) override {
@@ -188,6 +226,10 @@ public:
     }
     std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens) override {
         return std::make_unique<RealDeviceWork>(device(), decode_rows, chunk_tokens);
+    }
+    std::unique_ptr<HostSeam> make_host(const placement::HostBudget& budget) override {
+        const int layers = static_cast<int>(pack_.layers()), experts = static_cast<int>(pack_.experts());
+        return std::make_unique<RealHost>(budget, records_of(form_, layers, experts), experts, reader_, host_config_);
     }
 
 private:
@@ -198,10 +240,11 @@ private:
         return *device_;
     }
 
-    const ModelDir& model_dir_;
+    const host::HostForm& form_;
     host::ThreadPool& pool_;
     const ExpertCacheConfig& config_;
     reader::Reader& reader_;
+    const HostCacheConfig& host_config_;
     const CodedPack& pack_;
     ttnn::MeshDevice* device_ = nullptr;
 };
@@ -213,8 +256,13 @@ std::unique_ptr<ColdSeam> make_cold_seam(std::unique_ptr<host::HostKernel> kerne
 }
 
 std::unique_ptr<Backend> make_backend(
-    const ModelDir& model_dir, host::ThreadPool& pool, const ExpertCacheConfig& config, reader::Reader& reader) {
-    return std::make_unique<RealBackend>(model_dir, pool, config, reader);
+    const ModelDir& model_dir,
+    const host::HostForm& form,
+    host::ThreadPool& pool,
+    const ExpertCacheConfig& config,
+    reader::Reader& reader,
+    const HostCacheConfig& host_config) {
+    return std::make_unique<RealBackend>(model_dir, form, pool, config, reader, host_config);
 }
 
 }  // namespace ttiom::moe

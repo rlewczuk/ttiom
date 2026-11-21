@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The host facts of summary.json from crafted procfs/sysfs files, and memlock_ok from crafted stderr events."""
+"""The host facts of summary.json from crafted procfs/sysfs files, and memlock_ok from crafted config events."""
 
 from ttiom.eval import host
 from ttiom.eval.runs import memlock_ok
@@ -41,11 +41,10 @@ def test_cpu_and_ram(tmp_path):
 
 
 def test_memlock_ok():
-    config = {"type": "config", "config": {}}
-    other = {"type": "warning", "code": "promotion_failed", "message": "x"}
-    failed = {"type": "warning", "code": "memory_lock_failed", "message": "RLIMIT_MEMLOCK"}
-    assert memlock_ok([config, other, {"type": "ready"}])
-    assert memlock_ok([])
-    assert not memlock_ok([config, other, failed])
-    # the code alone is not enough: an error event with it is not the warning
-    assert memlock_ok([{"type": "error", "code": "memory_lock_failed"}])
+    def config(lock):
+        return {"type": "config", "config": {"memory.lock_host_variants": lock, "sessions": 1}}
+
+    assert memlock_ok(config(True))
+    assert not memlock_ok(config(False))
+    assert not memlock_ok({"type": "config", "config": {}})
+    assert not memlock_ok({})

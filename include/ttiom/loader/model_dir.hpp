@@ -32,8 +32,7 @@ class ModelDir {
 public:
     // The quick check (docs/formats.md § Quick check); throws LoadError naming the
     // file, and the manifest entry, key or tensor, with the found and expected values.
-    static ModelDir open(
-        const std::filesystem::path& dir, MapMode host_variants = MapMode::none, const ModelShape& shape = {});
+    static ModelDir open(const std::filesystem::path& dir, const ModelShape& shape = {});
 
     ModelDir(ModelDir&&) noexcept;
     ModelDir& operator=(ModelDir&&) noexcept;

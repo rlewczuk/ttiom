@@ -1,19 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// hostexp_bench: ColdExpertFfn::run() on the ISTA weights of layers 0, 17, 23 and 25,
-// for decode (1 row, 6 experts), batches of R rows per expert over 64 experts, n sessions in
-// decode (G=n: n rows, row i in group i, 6 picks each, shared experts or spread over 384) and a
-// prefill chunk (2,048 rows, layer 0); with --form records|both, the IQ2_XS HostKernel on Host Pack
-// records beside it.
-// Prints a Markdown table: ms per run(), rows/s and GB/s of expert weights read
-// (the 3 slices of each distinct picked expert), per core set and kernel set, and
-// optionally the DRAM read ceiling of the same core set. Built, not registered in
+// hostexp_bench: the IQ2_XS Host Form's HostKernel (the engine's Cold Experts' FFN) on the
+// Host Pack records of layers 0, 17, 23 and 25, for decode (1 row, 6 experts), batches of R
+// rows per expert over 64 experts, n sessions in decode (G=n: n rows, row i in group i, 6 picks
+// each, shared experts or spread over 384) and a prefill chunk (2,048 rows, layer 0).
+// Prints a Markdown table: ms per run, rows/s and GB/s of expert weights read (the record
+// of each distinct picked expert), per core set and kernel set, and optionally the DRAM read
+// ceiling of the same core set. Built, not registered in
 // ctest; run it under `scripts/device-run --device --ram` (timing-sensitive). How to
 // run and read it: docs/PERF.md § Host kernels.
 //
 //   hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--kernels ggml|own|both]
-//                 [--path auto|vec_dot|tiled|both] [--stream] --form ista
-//   hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--form records|both]
+//                 [--path auto|vec_dot|tiled|both] [--stream]
 //   hostexp_bench --idle-us N [--spin-us N] [--cpus LIST | --unpinned N]... [--seconds S]
 //   hostexp_bench --form mxfp4 [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds S] [--stream]
 //
@@ -25,10 +23,8 @@
 // path: by its rows (auto, as the engine), forced to the vec_dots or the tiled kernel, or
 // both in turn for the cases from R=7 on (default; auto below). --stream: each worker reads
 // its share of a 2 GiB buffer with 512-bit loads, best of 5, printed as GB/s.
-// --form (default both): ista, the table above; records, the HostKernel alone; both, ista and records in turn per
-// case (A-B-B-A), for decode, the G cases and chunk, on the own rows by rows. The records are read by O_DIRECT from
-// $TTIOM_MODEL_DIR/host-pack.gguf (only the cases' experts, at most 10 GB). TTIOM_ISTA_DIR names the shards.
-// --form mxfp4: the MXFP4 HostKernel on $TTIOM_MODEL_DIR/coded-pack.gguf's records alone (mxfp4_mode).
+// The records are read by O_DIRECT from $TTIOM_MODEL_DIR/host-pack.gguf (only the cases' experts, at most 16 GB).
+// --form mxfp4: the MXFP4 HostKernel on $TTIOM_MODEL_DIR/coded-pack.gguf's records instead (mxfp4_mode).
 
 #include <immintrin.h>
 #include <sys/mman.h>
@@ -51,12 +47,9 @@
 
 #include "host/kernels.hpp"
 #include "synthetic.hpp"
-#include "ttiom/host/cold_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
-#include "ttiom/loader/ista.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
-using ttiom::host::ColdExpertFfn;
 using ttiom::host::ColdPick;
 using ttiom::host::ThreadPool;
 using ttiom::host::ThreadPoolOptions;
@@ -149,13 +142,8 @@ Case chunk_case() {
     return c;
 }
 
-std::uint64_t layer_bytes(const ttiom::IstaGguf& g, int layer) {
-    std::uint64_t b = 0;
-    for (const auto m : {ttiom::Matrix::gate, ttiom::Matrix::up, ttiom::Matrix::down}) {
-        b += g.experts(layer, m).slice_size;
-    }
-    return b;
-}
+// An expert's record: its gate, up and down slices.
+std::uint64_t layer_bytes(const ttiom::host::HostForm& form, int layer) { return form.locate(layer, 0).size; }
 
 // The 1-minute load and /proc/pressure/io's full avg60.
 std::string machine_load() {
@@ -291,61 +279,6 @@ namespace {
 // The decode case as the engine runs it: start, idle_us of sleep on the caller (A_L), then the wait.
 // Per run: wake = the first task's claim − the start call, cpu = the last task's end − the start call (the trace's
 // cpu_ms), seen = the wait's return − the last task's end. Medians over the runs.
-int wake_mode(
-    const ttiom::IstaGguf& gguf,
-    const std::vector<Pool>& pools,
-    int idle_us,
-    int spin_us,
-    double seconds,
-    std::vector<float>& x,
-    std::vector<float>& y) {
-    const Case c = decode_case();
-    const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
-    const auto median = [](std::vector<double> v) {
-        std::sort(v.begin(), v.end());
-        return v.empty() ? 0.0 : v[v.size() / 2];
-    };
-    std::printf("idle %d us, spin_us %d\n\n", idle_us, spin_us);
-    std::printf(
-        "| core set | threads | placement | runs | wake ms | cpu ms | seen ms |\n|---|---|---|---|---|---|---|\n");
-    for (const Pool& p : pools) {
-        ThreadPoolOptions options = p.options;
-        if (spin_us >= 0) {
-            options.spin_us = spin_us;
-        }
-        ThreadPool pool(options);
-        ColdExpertFfn ffn(gguf, pool, c.n_rows);
-        for (const int l : layers) {
-            ffn.run(l, x, c.n_rows, c.picks, y);
-        }
-        std::vector<double> wake, cpu, seen;
-        const auto start = std::chrono::steady_clock::now();
-        while (ms(std::chrono::steady_clock::now() - start) < seconds * 1e3) {
-            for (const int l : layers) {
-                std::this_thread::sleep_for(std::chrono::microseconds(idle_us));
-                ffn.start(l, x, c.n_rows, c.picks, y);
-                const ttiom::host::JobTimes t = ffn.wait();
-                const auto back = std::chrono::steady_clock::now();
-                wake.push_back(ms(t.first_task - t.start));
-                cpu.push_back(ms(t.done - t.start));
-                seen.push_back(ms(back - t.done));
-            }
-        }
-        std::printf(
-            "| %s | %d | %s | %zu | %.4f | %.4f | %.4f |\n",
-            p.set.c_str(),
-            pool.size(),
-            p.placement.c_str(),
-            cpu.size(),
-            median(wake),
-            median(cpu),
-            median(seen));
-        std::fflush(stdout);
-    }
-    std::printf("\nend: %s\n", machine_load().c_str());
-    return 0;
-}
-
 // The 64-bit FNV-1a of the y bits, chained over calls.
 std::uint64_t fnv1a(std::uint64_t h, const float* y, std::size_t n) {
     const auto* b = reinterpret_cast<const unsigned char*>(y);
@@ -436,134 +369,80 @@ private:
     std::map<std::pair<int, int>, const std::byte*> where_;
 };
 
-// --form records|both: the IQ2_XS HostKernel on Host Pack records against ColdExpertFfn on the ISTA mapping, both on
-// the own rows by rows (the engine's path). both: per case ista, records, records, ista, half the case's seconds each
-// (and ≥ 3 runs), then the medians of each form's runs, their ratio and the hash of each form's y over the case's
-// layers.
-int form_mode(
-    const ttiom::IstaGguf& gguf,
+// The case's picks at layer l with their records.
+std::vector<ColdPick> with_records(const Records& rec, const Case& c, int l) {
+    std::vector<ColdPick> p = c.picks;
+    for (ColdPick& q : p) {
+        q.record = rec.get(l, q.expert);
+    }
+    return p;
+}
+
+// The kernel's run on the case's picks at layer l, their records filled in (Records::picks).
+void run_kernel(
+    ttiom::host::HostKernel& k,
+    int l,
+    const std::vector<float>& x,
+    int rows,
+    const std::vector<ColdPick>& p,
+    std::vector<float>& y) {
+    k.start(l, x, rows, p, y, -1, {});
+    k.wait();
+}
+
+int wake_mode(
+    const ttiom::host::HostForm& form,
+    const Records& rec,
     const std::vector<Pool>& pools,
-    const std::vector<Case>& cases,
-    const std::string& form_arg,
+    int idle_us,
+    int spin_us,
     double seconds,
     std::vector<float>& x,
     std::vector<float>& y) {
-    const char* model = std::getenv("TTIOM_MODEL_DIR");
-    if (model == nullptr || *model == '\0') {
-        std::fprintf(stderr, "hostexp_bench: --form %s needs TTIOM_MODEL_DIR\n", form_arg.c_str());
-        return 64;
-    }
-    const ttiom::ModelDir dir = ttiom::ModelDir::open(model, ttiom::MapMode::none);
-    const auto form = ttiom::host::make_host_form(ttiom::host::FormKind::iq2_xs, dir);
-    const Records rec(dir.host_pack().reader(0), *form, cases, 10'000'000'000ULL);
-    std::printf("records: %zu, %.2f GB (budget %.0f GB)", rec.count(), rec.bytes() / 1e9, rec.max_bytes() / 1e9);
-    if (!rec.loaded()) {
-        std::printf(": over the budget, not read\n");
-        return 2;
-    }
-    std::printf(
-        ", read by O_DIRECT from host-pack.gguf in %.1f s (%.2f GB/s), %s\n\n",
-        rec.load_s(),
-        rec.bytes() / 1e9 / rec.load_s(),
-        rec.locked() ? "mlocked" : "not mlocked");
-    const bool ista = form_arg == "both";
-    int max_rows = 1;
-    for (const auto& c : cases) {
-        max_rows = std::max(max_rows, c.n_rows);
-    }
+    const Case c = decode_case();
     const auto ms = [](auto d) { return std::chrono::duration<double, std::milli>(d).count(); };
     const auto median = [](std::vector<double> v) {
         std::sort(v.begin(), v.end());
         return v.empty() ? 0.0 : v[v.size() / 2];
     };
+    std::printf("idle %d us, spin_us %d\n\n", idle_us, spin_us);
     std::printf(
-        "| core set | threads | placement | case | rows | experts | ms ista | ms records | records / ista | y hash "
-        "ista | "
-        "y hash records |\n|---|---|---|---|---|---|---|---|---|---|---|\n");
+        "| core set | threads | placement | runs | wake ms | cpu ms | seen ms |\n|---|---|---|---|---|---|---|\n");
     for (const Pool& p : pools) {
-        ThreadPool pool(p.options);
-        ColdExpertFfn ffn(gguf, pool, max_rows);
-        const auto kernel = form->make_kernel(pool, max_rows);
-        for (const auto& c : cases) {
-            std::map<int, std::vector<ColdPick>> picks;  // per layer, with the records
-            for (const int l : c.layers) {
-                auto& pl = picks[l];
-                pl = c.picks;
-                for (auto& q : pl) {
-                    q.record = rec.get(l, q.expert);
-                }
-            }
-            const auto run = [&](bool records, int l) {
-                if (records) {
-                    kernel->start(l, x, c.n_rows, picks[l], y, -1, {});
-                    kernel->wait();
-                } else {
-                    ffn.run(l, x, c.n_rows, c.picks, y);
-                }
-            };
-            std::vector<double> times[2];  // ista, records
-            const auto quarter = [&](bool records) {
-                int runs = 0;
-                const auto start = std::chrono::steady_clock::now();
-                do {
-                    for (const int l : c.layers) {
-                        const auto t0 = std::chrono::steady_clock::now();
-                        run(records, l);
-                        times[records ? 1 : 0].push_back(ms(std::chrono::steady_clock::now() - t0));
-                        ++runs;
-                    }
-                } while (ms(std::chrono::steady_clock::now() - start) < seconds * 500 || runs < 3);
-            };
-            for (const int l : c.layers) {  // warm-up
-                run(true, l);
-                if (ista) {
-                    run(false, l);
-                }
-            }
-            if (ista) {
-                quarter(false);
-            }
-            quarter(true);
-            quarter(true);
-            if (ista) {
-                quarter(false);
-            }
-            std::uint64_t hash[2] = {0xcbf29ce484222325ULL, 0xcbf29ce484222325ULL};
-            for (const bool records : {false, true}) {
-                if (!records && !ista) {
-                    continue;
-                }
-                for (const int l : c.layers) {
-                    run(records, l);
-                    hash[records ? 1 : 0] =
-                        fnv1a(hash[records ? 1 : 0], y.data(), static_cast<std::size_t>(c.n_rows) * hidden);
-                }
-            }
-            const double m_ista = median(times[0]);
-            const double m_rec = median(times[1]);
-            char ratio[32] = "-";
-            char h_ista[24] = "-";
-            char t_ista[32] = "-";
-            if (ista) {
-                std::snprintf(t_ista, sizeof t_ista, "%.3f", m_ista);
-                std::snprintf(ratio, sizeof ratio, "%.4f", m_rec / m_ista);
-                std::snprintf(h_ista, sizeof h_ista, "%016llx", static_cast<unsigned long long>(hash[0]));
-            }
-            std::printf(
-                "| %s | %d | %s | %s | %d | %d | %s | %.3f | %s | %s | %016llx |\n",
-                p.set.c_str(),
-                pool.size(),
-                p.placement.c_str(),
-                c.name.c_str(),
-                c.n_rows,
-                c.experts,
-                t_ista,
-                m_rec,
-                ratio,
-                h_ista,
-                static_cast<unsigned long long>(hash[1]));
-            std::fflush(stdout);
+        ThreadPoolOptions options = p.options;
+        if (spin_us >= 0) {
+            options.spin_us = spin_us;
         }
+        ThreadPool pool(options);
+        const auto kernel = form.make_kernel(pool, c.n_rows);
+        std::map<int, std::vector<ColdPick>> picks;
+        for (const int l : layers) {
+            picks[l] = with_records(rec, c, l);
+            run_kernel(*kernel, l, x, c.n_rows, picks[l], y);
+        }
+        std::vector<double> wake, cpu, seen;
+        const auto start = std::chrono::steady_clock::now();
+        while (ms(std::chrono::steady_clock::now() - start) < seconds * 1e3) {
+            for (const int l : layers) {
+                std::this_thread::sleep_for(std::chrono::microseconds(idle_us));
+                kernel->start(l, x, c.n_rows, picks[l], y, -1, {});
+                const ttiom::host::JobTimes t = kernel->wait();
+                const auto back = std::chrono::steady_clock::now();
+                wake.push_back(ms(t.first_task - t.start));
+                cpu.push_back(ms(t.done - t.start));
+                seen.push_back(ms(back - t.done));
+            }
+        }
+        std::printf(
+            "| %s | %d | %s | %zu | %.4f | %.4f | %.4f |\n",
+            p.set.c_str(),
+            pool.size(),
+            p.placement.c_str(),
+            cpu.size(),
+            median(wake),
+            median(cpu),
+            median(seen));
+        std::fflush(stdout);
     }
     std::printf("\nend: %s\n", machine_load().c_str());
     return 0;
@@ -645,7 +524,7 @@ int mxfp4_mode(const std::vector<Pool>& pools, const std::string& cases_arg, dou
         std::fprintf(stderr, "hostexp_bench: --form mxfp4 needs --cases of decode,G,chunk,R\n");
         return 64;
     }
-    const ttiom::ModelDir dir = ttiom::ModelDir::open(model, ttiom::MapMode::none);
+    const ttiom::ModelDir dir = ttiom::ModelDir::open(model);
     const auto form = ttiom::host::make_host_form(ttiom::host::FormKind::mxfp4, dir);
     int max_rows = 1;
     for (const auto& g : groups) {
@@ -753,7 +632,7 @@ int main(int argc, char** argv) {
     bool stream = false;
     int idle_us = 0;   // the wake mode: the decode case only, the caller idle N µs between runs (A_L's ≈ 5,000)
     int spin_us = -1;  // the pool's spin_us (default: ThreadPoolOptions')
-    std::string form = "both";
+    std::string form = "records";
     std::string mx_cases = "decode,G,chunk,R";
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--cpus") == 0 && i + 1 < argc) {
@@ -783,12 +662,11 @@ int main(int argc, char** argv) {
     }
     if ((kernels != "ggml" && kernels != "own" && kernels != "both") ||
         (path != "auto" && path != "vec_dot" && path != "tiled" && path != "both") ||
-        (form != "ista" && form != "records" && form != "both" && form != "mxfp4")) {
+        (form != "records" && form != "mxfp4")) {
         std::fprintf(
             stderr,
             "usage: hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--kernels ggml|own|both]\n"
-            "                     [--path auto|vec_dot|tiled|both] [--stream] --form ista\n"
-            "       hostexp_bench [--cpus LIST | --unpinned N]... [--seconds S] [--form records|both]\n"
+            "                     [--path auto|vec_dot|tiled|both] [--stream]\n"
             "       hostexp_bench --idle-us N [--spin-us N] [--cpus LIST | --unpinned N]... [--seconds S]\n"
             "       hostexp_bench --form mxfp4 [--cases decode,G,chunk,R] [--cpus LIST | --unpinned N]... [--seconds "
             "S] [--stream]\n");
@@ -864,12 +742,13 @@ int main(int argc, char** argv) {
         std::printf("\n");
         return mxfp4_mode(pools, mx_cases, seconds, stream);
     }
-    const char* dir = std::getenv("TTIOM_ISTA_DIR");
-    if (dir == nullptr || *dir == '\0') {
-        std::fprintf(stderr, "hostexp_bench: set TTIOM_ISTA_DIR\n");
+    const char* model = std::getenv("TTIOM_MODEL_DIR");
+    if (model == nullptr || *model == '\0') {
+        std::fprintf(stderr, "hostexp_bench: set TTIOM_MODEL_DIR\n");
         return 64;
     }
-    const ttiom::IstaGguf gguf(dir, ttiom::MapMode::map);
+    const ttiom::ModelDir dir = ttiom::ModelDir::open(model);
+    const auto iq2 = ttiom::host::make_host_form(ttiom::host::FormKind::iq2_xs, dir);
 
     std::vector<Case> cases{decode_case()};
     for (const int r : {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 24, 32, 48, 64, 128, 256}) {
@@ -896,33 +775,38 @@ int main(int argc, char** argv) {
         std::printf("L3 %zu: CPUs %s\n", g, l3_lists[g].c_str());
     }
     std::printf("\n");
+    const Records rec(dir.host_pack().reader(0), *iq2, cases, 16'000'000'000ULL);
+    std::printf("records: %zu, %.2f GB (budget %.0f GB)", rec.count(), rec.bytes() / 1e9, rec.max_bytes() / 1e9);
+    if (!rec.loaded()) {
+        std::printf(": over the budget, not read\n");
+        return 2;
+    }
+    std::printf(
+        ", read by O_DIRECT from host-pack.gguf in %.1f s (%.2f GB/s), %s\n\n",
+        rec.load_s(),
+        rec.bytes() / 1e9 / rec.load_s(),
+        rec.locked() ? "mlocked" : "not mlocked");
     if (idle_us > 0) {
-        return wake_mode(gguf, pools, idle_us, spin_us, seconds, x, y);
+        return wake_mode(*iq2, rec, pools, idle_us, spin_us, seconds, x, y);
     }
-    if (form != "ista") {
-        std::vector<Case> six;
-        for (const auto& c : cases) {
-            if (c.name == "decode" || c.name.rfind("G=", 0) == 0 || c.name == "chunk") {
-                six.push_back(c);
-            }
-        }
-        return form_mode(gguf, pools, six, form, seconds, x, y);
-    }
-    std::printf("| core set | threads | placement | path | kernels | case | rows | ms per run() | rows/s | GB/s |\n");
+    std::printf("| core set | threads | placement | path | kernels | case | rows | ms per run | rows/s | GB/s |\n");
     std::printf("|---|---|---|---|---|---|---|---|---|---|\n");
     std::vector<std::string> ceilings;
     for (const Pool& p : pools) {
         const std::string& set = p.set;
         ThreadPool pool(p.options);
-        ColdExpertFfn ffn(gguf, pool, max_rows);
+        const auto kernel = iq2->make_kernel(pool, max_rows);
         for (const auto& c : cases) {
+            std::map<int, std::vector<ColdPick>> picks;
+            for (const int l : c.layers) {
+                picks[l] = with_records(rec, c, l);
+            }
             for (const auto& [p_tiled, ggml] : variants(c)) {
                 // between runs: no matmul_rows runs
                 ttiom::host::detail::force_path(p_tiled ? Path::tiled : Path::vec_dot);
                 ttiom::host::detail::force_ggml_vec_dots(ggml);
-                // warm-up: fault the slices in, one pass per layer
-                for (const int l : c.layers) {
-                    ffn.run(l, x, c.n_rows, c.picks, y);
+                for (const int l : c.layers) {  // warm-up, one pass per layer
+                    run_kernel(*kernel, l, x, c.n_rows, picks[l], y);
                 }
                 int runs = 0;
                 std::uint64_t bytes = 0;
@@ -930,8 +814,8 @@ int main(int argc, char** argv) {
                 double elapsed = 0;
                 do {
                     for (const int l : c.layers) {
-                        ffn.run(l, x, c.n_rows, c.picks, y);
-                        bytes += layer_bytes(gguf, l) * static_cast<std::uint64_t>(c.experts);
+                        run_kernel(*kernel, l, x, c.n_rows, picks[l], y);
+                        bytes += layer_bytes(*iq2, l) * static_cast<std::uint64_t>(c.experts);
                         ++runs;
                     }
                     elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

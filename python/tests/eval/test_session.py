@@ -8,7 +8,7 @@ import types
 from ttiom.eval import cli, runs
 from ttiom.eval.runs import LOCK_WAIT_S, Session, claim_dir
 
-from .conftest import EXIT_1, SILENT, write_stub
+from .conftest import EXIT_1, NO_FILL_HEAD, SILENT, write_stub
 
 
 def test_budget_adds_the_lock_waits_outside_fake():
@@ -39,6 +39,23 @@ def test_the_run_deadline_ends_a_silent_engine(tmp_path, monkeypatch, capsys):
     assert time.monotonic() - t0 < 3
     assert not (tmp_path / "out" / "summary.json").exists()
     assert not (tmp_path / "data").exists()
+
+
+def test_no_request_before_host_cache_loaded(tmp_path, monkeypatch, capsys):
+    """An engine that writes ready and cache_loaded but never host_cache_loaded: the run's deadline ends it, and no
+    request reached it."""
+    stub = write_stub(
+        tmp_path / "no-fill",
+        'for line in sys.stdin:\n    print("request", file=sys.stderr, flush=True)\n',
+        head=NO_FILL_HEAD,
+    )
+    t0 = time.monotonic()
+    assert _speed(tmp_path, monkeypatch, stub, "--timeout", "1") == 1
+    assert time.monotonic() - t0 < 1 + 2
+    assert "host_cache_loaded" in capsys.readouterr().err
+    log = (tmp_path / "out" / "default" / "engine.stderr.jsonl").read_text()
+    assert "request" not in log.splitlines()
+    assert not (tmp_path / "out" / "summary.json").exists()
 
 
 def test_same_second_sessions_get_distinct_dirs(tmp_path, monkeypatch):

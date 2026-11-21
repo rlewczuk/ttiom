@@ -46,7 +46,7 @@ ttiom::ModelShape mini_shape() {
 TEST_SUITE("host") {
     TEST_CASE("modeldir: the converter's mini directory opens with its Host Pack and passes the full check") {
         const std::filesystem::path dir = mini_dir / "model";
-        const ttiom::ModelDir model = ttiom::ModelDir::open(dir, ttiom::MapMode::none, mini_shape());
+        const ttiom::ModelDir model = ttiom::ModelDir::open(dir, mini_shape());
 
         std::map<std::string, std::vector<double>> calls;
         model.verify_full(0, [&](std::string_view file, double done) { calls[std::string(file)].push_back(done); });

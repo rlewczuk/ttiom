@@ -26,7 +26,7 @@ namespace detail {
 namespace {
 
 // The units of ColdExpertFfn (src/host/cold_expert_ffn.cpp), copied with the weights' addresses inside each pick's
-// record; ColdExpertFfn is the bit and speed baseline until HOST-CUTOVER deletes it.
+// record; ColdExpertFfn stays as this kernel's test oracle (no engine path uses it).
 constexpr int hidden = 5120;  // K of gate and up, N of down
 constexpr int inter = 2304;   // N of gate and up, K of down
 constexpr int hidden_blocks = hidden / qk_k;

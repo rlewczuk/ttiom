@@ -26,6 +26,7 @@
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/fake_backend.hpp"
+#include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/protocol/event.hpp"
 
 using nlohmann::json;
@@ -86,6 +87,7 @@ Lines serve(EngineHarness& h, const std::vector<json>& lines, ttiom::engine::Bac
 struct Quiet final : ttiom::engine::Notices {
     void warning(std::string_view, std::string_view) override {}
     void cache_loaded(double, std::uint32_t, std::uint32_t) override {}
+    void host_cache_loaded(const ttiom::HostCacheLoadReport&) override {}
     void diag(const json&) override {}
     void memory_ledger(const json&) override {}
 };

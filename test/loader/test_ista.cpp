@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <doctest/doctest.h>
-#include <sys/mman.h>
-#include <sys/resource.h>
-#include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -15,12 +11,10 @@
 #include <map>
 #include <random>
 #include <set>
-#include <new>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -33,7 +27,6 @@ using ttiom::FileRange;
 using ttiom::IstaExperts;
 using ttiom::IstaGguf;
 using ttiom::LoadError;
-using ttiom::MapMode;
 using ttiom::Matrix;
 using ttiom::gguf::Type;
 using ttiom::test::loader::fixture;
@@ -79,83 +72,8 @@ std::filesystem::path link_dir(const std::string& name, const std::map<std::uint
     return dir;
 }
 
-// VmLck of /proc/self/status, in bytes.
-std::uint64_t vm_lck() {
-    std::ifstream status("/proc/self/status");
-    for (std::string line; std::getline(status, line);) {
-        if (line.starts_with("VmLck:")) {
-            return std::stoull(line.substr(6)) * 1024;  // "VmLck:     123 kB"
-        }
-    }
-    FAIL("no VmLck in /proc/self/status");
-    return 0;
-}
-
-// Whether mlock reaches the kernel: the sanitizers' interceptors (ASan, TSan) make
-// mlock and munlock no-ops, so VmLck cannot show what lock() did.
-bool mlock_counts() {
-    static const bool counts = [] {
-        const auto page = static_cast<std::size_t>(::sysconf(_SC_PAGESIZE));
-        void* p = ::operator new(page, std::align_val_t{page});
-        const std::uint64_t before = vm_lck();
-        const bool locked = ::mlock(p, page) == 0 && vm_lck() >= before + page;
-        ::munlock(p, page);
-        ::operator delete(p, std::align_val_t{page});
-        return locked;
-    }();
-    if (!counts) {
-        MESSAGE("mlock is a no-op in this build (sanitizer interceptors): the VmLck checks are skipped");
-    }
-    return counts;
-}
-
-// Sets RLIMIT_MEMLOCK's soft limit for the scope; restores it after.
-class SoftLimit {
-public:
-    explicit SoftLimit(rlim_t soft) {
-        REQUIRE(::getrlimit(RLIMIT_MEMLOCK, &saved_) == 0);
-        rlimit changed = saved_;
-        changed.rlim_cur = soft;
-        REQUIRE(::setrlimit(RLIMIT_MEMLOCK, &changed) == 0);
-    }
-    SoftLimit(const SoftLimit&) = delete;
-    SoftLimit& operator=(const SoftLimit&) = delete;
-    ~SoftLimit() { ::setrlimit(RLIMIT_MEMLOCK, &saved_); }
-    const rlimit& saved() const { return saved_; }
-
-private:
-    rlimit saved_{};
-};
-
-rlimit memlock_limit() {
-    rlimit limit{};
-    REQUIRE(::getrlimit(RLIMIT_MEMLOCK, &limit) == 0);
-    return limit;
-}
-
 int layer_count(const IstaGguf& ista_gguf) {
     return static_cast<int>(ista_gguf.metadata().get<std::uint32_t>("deepseek41.block_count"));
-}
-
-// The sum of the expert tensors' sizes, and of their page-rounded ranges (lock()'s bytes needed).
-std::pair<std::uint64_t, std::uint64_t> expert_bytes(const IstaGguf& ista_gguf) {
-    const auto page = static_cast<std::uint64_t>(::sysconf(_SC_PAGESIZE));
-    std::uint64_t sizes = 0;
-    std::uint64_t needed = 0;
-    for (int layer = 0; layer < layer_count(ista_gguf); ++layer) {
-        for (const Matrix m : {Matrix::gate, Matrix::up, Matrix::down}) {
-            const FileRange& bytes = ista_gguf.experts(layer, m).bytes;
-            sizes += bytes.size;
-            needed += (bytes.offset + bytes.size + page - 1) / page * page - bytes.offset / page * page;
-        }
-    }
-    return {sizes, needed};
-}
-
-// Whether lock() of `needed` bytes can succeed under the current soft limit.
-bool limit_allows(std::uint64_t needed) {
-    const rlim_t soft = memlock_limit().rlim_cur;
-    return soft == RLIM_INFINITY || soft >= needed + vm_lck();
 }
 
 std::filesystem::path real_dir() { return ttiom::test::require_path("TTIOM_ISTA_DIR"); }
@@ -223,7 +141,6 @@ TEST_SUITE("host") {
             CHECK(std::vector<std::uint64_t>(t.ne.begin(), t.ne.end()) == e["ne"].get<std::vector<std::uint64_t>>());
             CHECK(t.bytes == FileRange{e["shard"].get<std::uint32_t>(), e["offset"], e["size"]});
             CHECK(t.slice_size == e["slice_bytes"].get<std::uint64_t>());
-            CHECK(t.data == nullptr);
         }
     }
 
@@ -332,140 +249,9 @@ TEST_SUITE("host") {
         const IstaGguf ista_gguf(dir);
         CHECK(ista_gguf.experts(1, Matrix::up).bytes.file == 2);
     }
-
-    TEST_CASE("ista: with MapMode::map the bytes behind data equal the file") {
-        IstaGguf opened(model_dir(), MapMode::map);
-        const IstaGguf ista_gguf(std::move(opened));  // data survives a move
-        for (const auto& e : ista()["experts"]) {
-            CAPTURE(e["name"].get<std::string>());
-            const IstaExperts& t = ista_gguf.experts(e["layer"].get<int>(), matrices.at(e["matrix"]));
-            REQUIRE(t.data != nullptr);
-            const auto size = e["size"].get<std::uint64_t>();
-            CHECK(
-                std::vector<std::byte>(t.data, t.data + size) ==
-                file_bytes(shard_path(e["shard"]), e["offset"].get<std::uint64_t>(), size));
-        }
-    }
-
-    TEST_CASE("ista: lock with MapMode::none throws logic_error") {
-        const IstaGguf ista_gguf(model_dir());
-        CHECK_THROWS_AS(ista_gguf.lock(), std::logic_error);
-    }
-
-    TEST_CASE("ista: map_locked under a 64 KiB RLIMIT_MEMLOCK throws LoadError and locks nothing") {
-        const auto [sizes, needed] = expert_bytes(IstaGguf(model_dir()));
-        const rlimit before = memlock_limit();
-        {
-            const SoftLimit soft(rlim_t{64} * 1024);
-            const std::uint64_t locked = vm_lck();
-            const std::string what = [&] {
-                try {
-                    IstaGguf ista_gguf(model_dir(), MapMode::map_locked);
-                } catch (const LoadError& e) {
-                    return std::string(e.what());
-                }
-                return std::string("no LoadError");
-            }();
-            CHECK(what.find("RLIMIT_MEMLOCK") != std::string::npos);
-            CHECK(what.find(std::to_string(64 * 1024)) != std::string::npos);
-            CHECK(what.find(std::to_string(needed)) != std::string::npos);
-            CHECK(vm_lck() == locked);
-        }
-        CHECK(memlock_limit().rlim_cur == before.rlim_cur);
-        CHECK(memlock_limit().rlim_max == before.rlim_max);
-    }
-
-    TEST_CASE("ista: map_locked and map then lock raise VmLck by the expert tensors") {
-        const SoftLimit soft(memlock_limit().rlim_max);
-        const auto [sizes, needed] = expert_bytes(IstaGguf(model_dir()));
-        const std::uint64_t before = vm_lck();
-        if (!limit_allows(needed)) {
-            MESSAGE("RLIMIT_MEMLOCK's hard limit is below the bytes needed: checking the LoadError instead");
-            CHECK_THROWS_AS(IstaGguf(model_dir(), MapMode::map_locked), LoadError);
-            CHECK(vm_lck() == before);
-            return;
-        }
-        const bool counts = mlock_counts();
-        {
-            const IstaGguf locked(model_dir(), MapMode::map_locked);
-            CHECK((!counts || vm_lck() >= before + sizes));
-            CHECK_NOTHROW(locked.lock());
-        }
-        CHECK(vm_lck() == before);
-        {
-            const IstaGguf mapped(model_dir(), MapMode::map);
-            CHECK(vm_lck() == before);
-            mapped.lock();
-            CHECK((!counts || vm_lck() >= before + sizes));
-            CHECK_NOTHROW(mapped.lock());
-        }
-        CHECK(vm_lck() == before);
-    }
-
-    TEST_CASE("ista: an mlock failing midway unlocks what lock locked") {
-        if (::geteuid() == 0) {
-            MESSAGE("skipped: as root (CAP_IPC_LOCK) the kernel ignores RLIMIT_MEMLOCK, so no mlock fails");
-            return;
-        }
-        if (!mlock_counts()) {
-            return;  // no mlock can fail
-        }
-        const IstaGguf mapped(model_dir(), MapMode::map);
-        const auto [sizes, needed] = expert_bytes(mapped);
-        // 1 MiB locked beforehand: the pre-check (limit = bytes needed) passes, and the kernel's
-        // cumulative count passes the limit at a later tensor. The double-counted neighbour pages
-        // of the bytes needed are far fewer than 1 MiB.
-        constexpr std::size_t held_size = 1 << 20;
-        struct Held {
-            std::byte* p = static_cast<std::byte*>(::operator new(held_size, std::align_val_t{4096}));
-            ~Held() {
-                ::munlock(p, held_size);
-                ::operator delete(p, std::align_val_t{4096});
-            }
-        } held;
-        const std::uint64_t before = vm_lck();
-        REQUIRE(::mlock(held.p, held_size) == 0);
-        const std::uint64_t holding = vm_lck();
-        REQUIRE(holding == before + held_size);
-        {
-            const SoftLimit soft(needed);
-            CHECK_THROWS_WITH_AS(mapped.lock(), doctest::Contains("_exps.weight: mlock: "), LoadError);
-            CHECK(vm_lck() == holding);
-        }
-    }
-
-    TEST_CASE("ista: concurrent lock calls both return, race-free") {
-        const SoftLimit soft(memlock_limit().rlim_max);
-        const IstaGguf mapped(model_dir(), MapMode::map);
-        const auto [sizes, needed] = expert_bytes(mapped);
-        const std::uint64_t before = vm_lck();
-        const bool allowed = limit_allows(needed);
-        std::array<int, 2> errors{};
-        {
-            std::array<std::jthread, 2> threads;
-            for (std::size_t i = 0; i < threads.size(); ++i) {
-                threads[i] = std::jthread([&mapped, &errors, i] {
-                    try {
-                        mapped.lock();
-                    } catch (const LoadError&) {
-                        errors[i] = 1;
-                    }
-                });
-            }
-        }
-        if (allowed) {
-            CHECK(errors == std::array<int, 2>{0, 0});
-            if (mlock_counts()) {
-                CHECK(vm_lck() >= before + sizes);
-            }
-        } else {
-            CHECK(errors == std::array<int, 2>{1, 1});
-            CHECK(vm_lck() == before);
-        }
-    }
 }
 
-// On the real shards: headers and 64 slices only, never whole payloads (except the [ram] case).
+// On the real shards: headers and 64 slices only, never whole payloads.
 TEST_SUITE("model") {
     TEST_CASE("ista: real shards hold 120 expert tensors of the allocation file's types") {
         const IstaGguf ista_gguf(real_dir());
@@ -509,8 +295,8 @@ TEST_SUITE("model") {
             FileRange{3, 29'440'291'904, 29'444'070'464 - 29'440'291'904});
     }
 
-    TEST_CASE("ista: real shards read 64 random slices directly as buffered and as mapped") {
-        const IstaGguf ista_gguf(real_dir(), MapMode::map);
+    TEST_CASE("ista: real shards read 64 random slices directly as buffered") {
+        const IstaGguf ista_gguf(real_dir());
         std::vector<ttiom::io::DirectReader> buffered;
         for (std::uint32_t file = 0; file < IstaGguf::shard_count; ++file) {
             CHECK(ista_gguf.reader(file).direct());
@@ -532,9 +318,6 @@ TEST_SUITE("model") {
             expected.resize(range.size);
             buffered[range.file].read(range.offset, expected);
             CHECK(std::equal(direct.begin(), direct.end(), expected.begin(), expected.end()));
-            const IstaExperts& t = ista_gguf.experts(layer, m);
-            const std::byte* mapped = t.data + (range.offset - t.bytes.offset);
-            CHECK(std::equal(mapped, mapped + range.size, expected.begin(), expected.end()));
         }
     }
 
@@ -557,25 +340,5 @@ TEST_SUITE("model") {
         const std::chrono::duration<double> took = std::chrono::steady_clock::now() - start;
         MESSAGE("second open: " << took.count() << " s");
         CHECK(took.count() <= 2.0);
-    }
-
-    TEST_CASE("ista: real shards lock under map_locked or throw LoadError for RLIMIT_MEMLOCK [ram]") {
-        const auto [sizes, needed] = expert_bytes(IstaGguf(real_dir()));
-        const rlimit limit = memlock_limit();
-        const std::uint64_t before = vm_lck();
-        MESSAGE("expert tensors " << sizes << " B, bytes needed " << needed << " B, VmLck " << before << " B");
-        try {
-            const IstaGguf locked(real_dir(), MapMode::map_locked);
-            CHECK(vm_lck() >= before + sizes);
-        } catch (const LoadError& e) {
-            const std::string what = e.what();
-            MESSAGE(what);
-            REQUIRE(limit.rlim_cur != RLIM_INFINITY);
-            CHECK(limit.rlim_cur < needed);
-            CHECK(what.find("RLIMIT_MEMLOCK") != std::string::npos);
-            CHECK(what.find(std::to_string(limit.rlim_cur)) != std::string::npos);
-            CHECK(what.find(std::to_string(needed)) != std::string::npos);
-            CHECK(vm_lck() == before);
-        }
     }
 }

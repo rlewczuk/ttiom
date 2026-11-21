@@ -199,7 +199,7 @@ int calibrate_reader(const Config& cfg, double seconds, Clock::time_point start)
     namespace cal = ttiom::reader::calibration;
     std::optional<ttiom::ModelDir> dir;
     try {
-        dir.emplace(ttiom::ModelDir::open(cfg.get_string("model_dir"), ttiom::MapMode::none));
+        dir.emplace(ttiom::ModelDir::open(cfg.get_string("model_dir")));
     } catch (const std::exception& e) {
         return fatal(start, 3, "startup_failed", std::string("model_dir: ") + e.what());
     }

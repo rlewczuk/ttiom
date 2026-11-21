@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -52,8 +54,9 @@ public:
         int n_rows,
         std::span<const host::ColdPick> picks,
         std::span<float> y,
-        int spin_us) override {
-        kernel_->start(layer, x, n_rows, picks, y, spin_us, host::WaveReads{});
+        int spin_us,
+        const host::WaveReads& waves) override {
+        kernel_->start(layer, x, n_rows, picks, y, spin_us, waves);
     }
     host::JobTimes wait() override { return kernel_->wait(); }
 
@@ -101,15 +104,37 @@ std::vector<FileRange> records_of(const host::HostForm& form, int layers, int ex
     return r;
 }
 
+// HostReads over reader::Reader.
+class ReaderReads final : public HostReads {
+public:
+    explicit ReaderReads(reader::Reader& r) : r_(r) {}
+    reader::Ticket submit(reader::ReadRequest q) override { return r_.submit(std::move(q)); }
+    void raise(reader::Ticket t, reader::Priority p) override { r_.raise(t, p); }
+    bool cancel(reader::Ticket t) override { return r_.cancel(t); }
+    int lanes(reader::Pack p) const override { return r_.lanes(p); }
+
+private:
+    reader::Reader& r_;
+};
+
+class RealReader final : public ReaderSeam {
+public:
+    explicit RealReader(DemandReads& reads) : reads_(reads) {}
+    reader::Ticket submit(reader::ReadRequest q) override { return reads_.submit(std::move(q)); }
+
+private:
+    DemandReads& reads_;
+};
+
 class RealHost final : public HostSeam {
 public:
     RealHost(
         const placement::HostBudget& budget,
         std::vector<FileRange> records,
         int experts,
-        reader::Reader& reader,
+        DemandReads& reads,
         const HostCacheConfig& config) :
-        records_(std::move(records)), experts_(experts), cache_(budget, records_, reader, config) {}
+        records_(std::move(records)), experts_(experts), reads_(reads), cache_(budget, records_, reads, config) {}
     std::optional<HostSlot> find(int layer, int expert) const override { return cache_.find(layer, expert); }
     HostCache::State state(const HostSlot& s) const override { return cache_.state(s); }
     bool failed(const HostSlot& s) const override { return cache_.failed(s); }
@@ -128,10 +153,21 @@ public:
                 static_cast<std::size_t>(expert))
             .offset;
     }
+    void touch(const HostSlot& s) override { cache_.touch(s); }
+    std::optional<HostSlot> lease(int layer, int expert) override { return cache_.lease(layer, expert); }
+    reader::ReadRequest wave_read(const HostSlot& s, int layer, int expert) const override {
+        return cache_.wave_read(s, layer, expert);
+    }
+    void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last) override { cache_.end_waves(last); }
+    std::span<const placement::ExpertRef> transients() const override { return cache_.transients(); }
+    void check(const placement::Decisions& d) const override { cache_.check(d); }
+    void apply(const placement::Decisions& d) override { cache_.apply(d); }
+    std::optional<reader::ReadResult> demand_result(const HostSlot& s) override { return reads_.take(s.data); }
 
 private:
     std::vector<FileRange> records_;
     int experts_;
+    DemandReads& reads_;
     HostCache cache_;
 };
 
@@ -214,7 +250,9 @@ public:
         config_(config),
         reader_(reader),
         host_config_(host_config),
-        pack_(model_dir.coded_pack()) {}
+        pack_(model_dir.coded_pack()),
+        reads_(reader),
+        demand_reads_(reads_) {}
     void bind(ttnn::MeshDevice& device) override { device_ = &device; }
     std::unique_ptr<HotSeam> make_hot(int max_rows) override { return std::make_unique<RealHot>(device(), max_rows); }
     std::unique_ptr<ColdSeam> make_cold(int max_rows) override {
@@ -229,8 +267,10 @@ public:
     }
     std::unique_ptr<HostSeam> make_host(const placement::HostBudget& budget) override {
         const int layers = static_cast<int>(pack_.layers()), experts = static_cast<int>(pack_.experts());
-        return std::make_unique<RealHost>(budget, records_of(form_, layers, experts), experts, reader_, host_config_);
+        return std::make_unique<RealHost>(
+            budget, records_of(form_, layers, experts), experts, demand_reads_, host_config_);
     }
+    std::unique_ptr<ReaderSeam> make_reader() override { return std::make_unique<RealReader>(demand_reads_); }
 
 private:
     ttnn::MeshDevice& device() const {
@@ -246,10 +286,37 @@ private:
     reader::Reader& reader_;
     const HostCacheConfig& host_config_;
     const CodedPack& pack_;
+    ReaderReads reads_;
+    DemandReads demand_reads_;  // the Host Cache's and the job's reads; outlives both (MoeStep drops them first)
     ttnn::MeshDevice* device_ = nullptr;
 };
 
 }  // namespace
+
+reader::Ticket DemandReads::submit(reader::ReadRequest q) {
+    if (q.cls == reader::ByteClass::demand) {
+        q.done = [this, dst = static_cast<const std::byte*>(q.dst.data()), done = std::move(q.done)](
+                     const reader::ReadResult& r) {
+            {
+                const std::lock_guard lock(m_);
+                done_.insert_or_assign(dst, r);
+            }
+            done(r);
+        };
+    }
+    return inner_.submit(std::move(q));
+}
+
+std::optional<reader::ReadResult> DemandReads::take(const std::byte* dst) {
+    const std::lock_guard lock(m_);
+    const auto it = done_.find(dst);
+    if (it == done_.end()) {
+        return std::nullopt;
+    }
+    const reader::ReadResult r = it->second;
+    done_.erase(it);
+    return r;
+}
 
 std::unique_ptr<ColdSeam> make_cold_seam(std::unique_ptr<host::HostKernel> kernel) {
     return std::make_unique<KernelCold>(std::move(kernel));

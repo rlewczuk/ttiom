@@ -121,6 +121,41 @@ TEST_SUITE("breakdown") {
         CHECK(d.replays == 2);
     }
 
+    TEST_CASE("stall and demand reads: counted untimed too, outside sum_ms, in deltas and sums") {
+        Breakdown b(fake(false));
+        ttiom::perf::count_stall(&b, 6.5);
+        ttiom::perf::count_demand_read(&b, 4096, 0.5, 1.5);
+        const Totals before = b.totals();
+        ttiom::perf::count_stall(&b, 2.0);
+        ttiom::perf::count_demand_read(&b, 8192, 0.25, 2.0);
+        ttiom::perf::count_demand_read(&b, 4096, 1.0, 0.5);
+        ttiom::perf::count_stall(nullptr, 1.0);  // null: nothing
+        ttiom::perf::count_demand_read(nullptr, 1, 1.0, 1.0);
+        const Totals& t = b.totals();
+        CHECK(t.stall_ms == doctest::Approx(8.5));
+        CHECK(t.demand_reads == 3);
+        CHECK(t.demand_bytes == 16384);
+        CHECK(t.demand_queue_ms == doctest::Approx(1.75));
+        CHECK(t.demand_read_ms == doctest::Approx(4.0));
+        CHECK(t.sum_ms() == 0.0);  // stall_ms lies within cold_ms: not a part of its own
+        const Totals d = t - before;
+        CHECK(d.stall_ms == doctest::Approx(2.0));
+        CHECK(d.demand_reads == 2);
+        CHECK(d.demand_bytes == 12288);
+        CHECK(d.demand_queue_ms == doctest::Approx(1.25));
+        CHECK(d.demand_read_ms == doctest::Approx(2.5));
+        const Totals s = d + before;
+        CHECK(s.stall_ms == doctest::Approx(8.5));
+        CHECK(s.demand_reads == 3);
+        CHECK(s.demand_bytes == 16384);
+        CHECK(s.demand_queue_ms == doctest::Approx(1.75));
+        CHECK(s.demand_read_ms == doctest::Approx(4.0));
+        Breakdown timed(fake());
+        timed.stall(3.0);
+        CHECK(timed.totals().stall_ms == doctest::Approx(3.0));
+        CHECK(timed.totals().sum_ms() == 0.0);
+    }
+
     TEST_CASE("sync_segments: one record per step, drained by take_segments") {
         Breakdown off(fake());
         off.step();

@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
+#include <span>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -69,7 +71,9 @@ struct MoeStep::Impl {
     std::unique_ptr<moe::ColdSeam> cold;
     std::unique_ptr<moe::DeviceWork> work;
     std::unique_ptr<moe::CacheSeam> cache;
+    std::unique_ptr<moe::ReaderSeam> wave_reader;  // the job's wave reads (WAVES)
     std::unique_ptr<moe::HostSeam> host;
+    std::vector<float> heat;  // the Host Cache's heat copy: the waves' reuse order (WAVES)
     placement::Placement placement;
     std::atomic<bool> closing{false};  // set first in ~Impl: the fill's done reports nothing after it
     bool any_slots = false;
@@ -83,13 +87,32 @@ struct MoeStep::Impl {
     std::vector<placement::Expert> experts;
     std::vector<float> weights;
     std::vector<std::uint8_t> on_device;
-    // The layer's loading Cold experts, each once: the picks joined their reads (route), checked after the wait.
-    struct Joined {
+    std::vector<placement::Tier> tiers;   // per pick: the split's, then the skip hook's
+    std::vector<std::uint8_t> pick_wait;  // per pick: 1 if its record is not in RAM yet (offline, or host and loading)
+    // The layer's split, per expert (docs/architecture.md § 10.6 step 5.1), reset through `distinct`.
+    struct Split {
+        placement::Tier tier = placement::Tier::device;
+        bool seen = false;
+        bool join = false;    // host and loading: its read is joined
+        bool needed = false;  // a pick of it is not skipped
+        int device_slot = -1;
+        HostSlot slot{};  // host: its slot; offline: its lease
+    };
+    std::vector<Split> split;
+    std::vector<int> distinct;  // the layer's experts, each once, in pick order
+    struct Read {
         HostSlot slot;
         int expert;
     };
-    std::vector<Joined> joined;
-    std::vector<std::uint8_t> demanded;  // per expert of the layer in route: 1 once joined
+    std::vector<Read> leased;  // the layer's leases in ascending id: one demand read each, checked after the wait
+    std::vector<Read> joined;  // its loading Host experts, each once: the picks joined their reads
+    // Per class: leases taken in this layer, and whether the class's reserve ran out. The Offline Experts left over
+    // (ascending id) are WAVES's input with `leased` and `heat`.
+    std::vector<std::uint32_t> class_leases;
+    std::vector<std::uint8_t> class_out;
+    std::vector<int> rest;
+    std::function<void(const dense::MoeInput&, std::span<placement::Tier>, std::span<const std::uint8_t>)>
+        skip_observer;
     struct Applied {  // a Promotion MOE applied, until its Result: the Host Cache's duplicate flags follow it
         std::uint16_t layer;
         placement::Expert expert, replaces;
@@ -181,6 +204,8 @@ struct MoeStep::Impl {
         experts.resize(n * placement::kPicks);
         weights.resize(n * placement::kPicks);
         on_device.resize(n * placement::kPicks);
+        tiers.resize(n * placement::kPicks);
+        pick_wait.resize(n * placement::kPicks);
         row_session.resize(n);
         row_number.resize(n);
         row_pos.resize(n);
@@ -194,8 +219,9 @@ struct MoeStep::Impl {
 
     // docs/architecture.md § 10.3, Fill: the region, the heat copy, then the default fill, all before ready.
     void prepare_host() {
+        wave_reader = backend->make_reader();
         host = backend->make_host(host_budget);
-        const std::vector<float> heat = placement::profile_heat(profile, heat_scale);
+        heat = placement::profile_heat(profile, heat_scale);
         host->set_heat(heat);
         std::vector<placement::Prefetch> fill;
         if (!host_budget.classes.empty()) {
@@ -212,8 +238,13 @@ struct MoeStep::Impl {
                 options.host_cache_loaded(r);
             }
         });
-        demanded.assign(placement::kExperts, 0);
+        split.assign(placement::kExperts, Split{});
+        distinct.reserve(placement::kExperts);
+        leased.reserve(placement::kExperts);
         joined.reserve(placement::kExperts);
+        rest.reserve(placement::kExperts);
+        class_leases.assign(std::max<std::size_t>(1, host_budget.classes.size()), 0);
+        class_out.assign(class_leases.size(), 0);
     }
 
     // initial() until the largest layer's slot count no longer grows, each pass on the original budget minus the
@@ -362,25 +393,98 @@ struct MoeStep::Impl {
         }
     }
 
-    // A Cold pick's record: its Host Cache slot, joining the read of a loading one (once per expert of the layer).
-    host::ColdPick cold_pick(int layer, int row, std::int32_t e, float w) {
-        const std::optional<HostSlot> slot = host->find(layer, e);
-        if (!slot) {
-            throw std::runtime_error(
-                "MoeStep: layer " + std::to_string(layer) + " expert " + std::to_string(e) +
-                ": no Host Cache slot (its read failed)");
+    std::string named(int layer, int expert) const {
+        return "MoeStep: layer " + std::to_string(layer) + " expert " + std::to_string(expert);
+    }
+
+    // Step 5.1: each distinct expert's tier; a lingering slot is taken back at once.
+    void split_layer(const dense::MoeInput& in, std::size_t n) {
+        const moe::CacheSeam& c = the_cache();
+        for (const int e : distinct) {
+            split[static_cast<std::size_t>(e)] = Split{};
         }
-        host::ColdPick p{.row = row, .expert = e, .weight = w, .group = row_session[row], .record = slot->data};
-        if (host->state(*slot) != HostCache::State::resident) {
-            p.landed = &host->landed(*slot);
-            std::uint8_t& seen = demanded[static_cast<std::size_t>(e)];
-            if (seen == 0) {
-                seen = 1;
-                host->demand(*slot);
-                joined.push_back({.slot = *slot, .expert = e});
+        distinct.clear();
+        for (std::size_t i = 0; i < n; ++i) {
+            const int e = in.picks[i];
+            Split& x = split.at(static_cast<std::size_t>(e));
+            if (!x.seen) {
+                x.seen = true;
+                distinct.push_back(e);
+                x.device_slot = c.slot(in.layer, e);
+                if (x.device_slot >= 0) {
+                    x.tier = placement::Tier::device;
+                } else if (const std::optional<HostSlot> h = host->find(in.layer, e)) {
+                    x.tier = placement::Tier::host;
+                    x.slot = *h;
+                    const HostCache::State st = host->state(*h);
+                    x.join = st == HostCache::State::loading;
+                    if (st == HostCache::State::free) {
+                        host->touch(*h);  // lingering: a transient of this step again (decision 7)
+                    }
+                } else {
+                    x.tier = placement::Tier::offline;
+                }
+            }
+            tiers[i] = x.tier;
+            pick_wait[i] = x.tier == placement::Tier::offline || x.join ? 1 : 0;
+        }
+    }
+
+    // Step 5.2, OFFLINE-SKIP's hook: may set picks to skipped, nothing else (empty until OFFLINE-SKIP).
+    void skip_hook(const dense::MoeInput& in, std::span<placement::Tier> t, std::span<const std::uint8_t> wait) {
+        if (skip_observer) {
+            skip_observer(in, t, wait);
+        }
+    }
+
+    // Steps 5.3-5.4: leases per class in ascending id, their demand reads, then the joins.
+    void lease_and_read(int layer) {
+        leased.clear();
+        joined.clear();
+        rest.clear();
+        std::fill(class_leases.begin(), class_leases.end(), 0);
+        std::fill(class_out.begin(), class_out.end(), 0);
+        std::sort(distinct.begin(), distinct.end());
+        for (const int e : distinct) {
+            Split& x = split[static_cast<std::size_t>(e)];
+            if (!x.needed || x.tier != placement::Tier::offline) {
+                continue;
+            }
+            const std::size_t record = (static_cast<std::size_t>(layer) * placement::kExperts) + e;
+            const std::size_t c = host_budget.record_class.empty() ? 0 : host_budget.record_class.at(record);
+            if (class_out.at(c) != 0) {
+                rest.push_back(e);
+                continue;
+            }
+            const std::optional<HostSlot> s = host->lease(layer, e);
+            if (!s) {
+                if (class_leases[c] == 0) {
+                    throw std::logic_error(named(layer, e) + ": no reserve slot in its class to lease");
+                }
+                class_out[c] = 1;
+                rest.push_back(e);
+                continue;
+            }
+            x.slot = *s;
+            ++class_leases[c];
+            leased.push_back({.slot = *s, .expert = e});
+        }
+        if (!rest.empty()) {
+            throw std::runtime_error(
+                named(layer, rest.front()) +
+                ": its class's free reserve is taken by this layer's leases (waves: not "
+                "built)");
+        }
+        for (const Read& r : leased) {
+            host->demand(r.slot);
+        }
+        for (const int e : distinct) {
+            const Split& x = split[static_cast<std::size_t>(e)];
+            if (x.needed && x.join) {
+                host->demand(x.slot);
+                joined.push_back({.slot = x.slot, .expert = e});
             }
         }
-        return p;
     }
 
     // Cold first (docs/architecture.md § 3.2): with overlap on, the Cold job starts here, before the L2 write and
@@ -389,18 +493,29 @@ struct MoeStep::Impl {
         const perf::Scope routing(bd(), perf::Part::routing);
         close_layer();
         layer_start = Clock::now();
-        moe::CacheSeam& c = the_cache();
         const std::size_t n = static_cast<std::size_t>(in.rows) * in.k;
         hot_picks.clear();
         cold_picks.clear();
-        for (const Joined& j : joined) {
-            demanded[static_cast<std::size_t>(j.expert)] = 0;
-        }
-        joined.clear();
         if (static_cast<std::size_t>(in.rows) > step_rows) {
             throw std::invalid_argument(
                 "MoeStep::route: " + std::to_string(in.rows) + " rows in a step of " + std::to_string(step_rows));
         }
+        split_layer(in, n);
+        const std::span<placement::Tier> t = std::span(tiers).first(n);
+        skip_hook(in, t, std::span<const std::uint8_t>(pick_wait).first(n));
+        for (std::size_t i = 0; i < n; ++i) {
+            Split& x = split[static_cast<std::size_t>(in.picks[i])];
+            if (t[i] == placement::Tier::skipped) {
+                continue;
+            }
+            if (t[i] != x.tier) {
+                throw std::logic_error(
+                    named(in.layer, in.picks[i]) + ": the skip hook changed a tier to another than skipped");
+            }
+            x.needed = true;
+        }
+        lease_and_read(in.layer);
+        std::uint64_t host_n = 0, offline_n = 0;
         for (int r = 0; r < in.rows; ++r) {
             MoeCounters& mine = sessions[static_cast<std::size_t>(row_session[r])].counters;
             mine.routed_picks += static_cast<std::uint64_t>(in.k);
@@ -408,24 +523,44 @@ struct MoeStep::Impl {
                 const std::size_t i = (static_cast<std::size_t>(r) * in.k) + j;
                 const std::int32_t e = in.picks[i];
                 const float w = in.weights[i];
-                const int slot = c.slot(in.layer, e);
+                const Split& x = split[static_cast<std::size_t>(e)];
                 experts[i] = static_cast<placement::Expert>(e);
                 weights[i] = w;
-                on_device[i] = slot >= 0 ? 1 : 0;
-                if (slot >= 0) {
-                    hot_picks.push_back(
-                        {.row = r,
-                         .expert = static_cast<std::int16_t>(e),
-                         .slot = static_cast<std::int16_t>(slot),
-                         .weight = w});
-                    ++mine.hot_picks;
-                } else {
-                    cold_picks.push_back(cold_pick(in.layer, r, e, w));
+                on_device[i] = t[i] == placement::Tier::device ? 1 : 0;
+                switch (t[i]) {
+                    case placement::Tier::device:
+                        hot_picks.push_back(
+                            {.row = r,
+                             .expert = static_cast<std::int16_t>(e),
+                             .slot = static_cast<std::int16_t>(x.device_slot),
+                             .weight = w});
+                        ++mine.hot_picks;
+                        break;
+                    case placement::Tier::host:
+                    case placement::Tier::offline: {
+                        host::ColdPick p{
+                            .row = r, .expert = e, .weight = w, .group = row_session[r], .record = x.slot.data};
+                        if (pick_wait[i] != 0) {
+                            p.landed = &host->landed(x.slot);
+                        }
+                        cold_picks.push_back(p);
+                        if (t[i] == placement::Tier::host) {
+                            ++mine.host_picks;
+                            ++host_n;
+                        } else {
+                            ++mine.offline_picks;
+                            ++offline_n;
+                        }
+                        break;
+                    }
+                    case placement::Tier::skipped: break;
                 }
             }
         }
         counters.routed_picks += n;
         counters.hot_picks += hot_picks.size();
+        counters.host_picks += host_n;
+        counters.offline_picks += offline_n;
         perf::mark(bd(), in.layer, perf::Event::split);
         const auto rows = static_cast<std::size_t>(in.rows);
         pending = placement::LayerStep{
@@ -436,7 +571,8 @@ struct MoeStep::Impl {
             .layer = static_cast<std::uint16_t>(in.layer),
             .experts = std::span<const placement::Expert>(experts).first(n),
             .weights = std::span<const float>(weights).first(n),
-            .on_device = std::span<const std::uint8_t>(on_device).first(n)};
+            .on_device = std::span<const std::uint8_t>(on_device).first(n),
+            .tiers = std::span<const placement::Tier>(tiers).first(n)};
         if (!uniform) {
             pending->sessions = std::span<const std::uint32_t>(row_number).first(rows);
             pending->positions = std::span<const std::uint64_t>(row_pos).first(rows);
@@ -472,7 +608,13 @@ struct MoeStep::Impl {
         perf::mark(bd(), in.layer, perf::Event::pool_start);
         const int spin = in.step.mode == dense::Mode::Prefill ? -1 : options.decode_spin_us;
         cold->start(
-            in.layer, std::span<const float>(x).first(valid), in.rows, cold_picks, std::span(y).first(valid), spin);
+            in.layer,
+            std::span<const float>(x).first(valid),
+            in.rows,
+            cold_picks,
+            std::span(y).first(valid),
+            spin,
+            host::WaveReads{});
     }
 
     void hot_phase(const dense::MoeDeviceInput& in) {
@@ -522,7 +664,15 @@ struct MoeStep::Impl {
             }
             const perf::Scope cold_scope(bd(), perf::Part::cold);
             perf::mark(bd(), in.layer, perf::Event::wait_entered);
+            const Clock::time_point entered = bd() != nullptr ? bd()->now() : Clock::time_point{};
             const host::JobTimes job = cold->wait();
+            if (bd() != nullptr) {
+                // The wait past the job's resident work: the arrivals' stall (§ Counters).
+                const Clock::time_point returned = bd()->now();
+                const double stall =
+                    std::chrono::duration<double, std::milli>(returned - std::max(entered, job.resident_done)).count();
+                perf::count_stall(bd(), std::max(0.0, stall));
+            }
             perf::mark(bd(), in.layer, perf::Event::wait_returned);
             perf::mark(bd(), in.layer, perf::Event::pool_first_task, job.first_task);
             perf::mark(bd(), in.layer, perf::Event::pool_done, job.done);
@@ -531,10 +681,11 @@ struct MoeStep::Impl {
                 const perf::Scope gate(bd(), perf::Part::promotion);
                 c.pause_writes();
             }
-            check_joined(in.layer);
+            check_reads(in.layer);
         } else {
             observe(step);
         }
+        host->end_waves({});  // after every layer's wait: the step's transients become computed (§ 10.3)
         // The staging's rows from `dirty` on are 0. A layer without Cold picks only zeroes what is not 0 yet: zeros
         // after zeros write nothing.
         int& dirty = cold_rows[R];
@@ -559,14 +710,25 @@ struct MoeStep::Impl {
         perf::mark(bd(), in.layer, perf::Event::l3_written);
     }
 
-    // A joined read that failed: its slot holds no record, so the layer's Cold sum is never written (Plan decision 3).
-    void check_joined(int layer) {
-        for (const Joined& j : joined) {
+    // A failed demand or joined read: its slot holds no record, so the layer's Cold sum is never written (HOST-CUTOVER
+    // Plan decision 3). The leased reads' results also go to the demand counts.
+    void check_reads(int layer) {
+        for (const Read& r : leased) {
+            const std::optional<reader::ReadResult> got = host->demand_result(r.slot);
+            if (host->failed(r.slot)) {
+                cold_started = false;
+                const bool cancelled = got && got->status == reader::ReadResult::Status::cancelled;
+                throw std::runtime_error(
+                    named(layer, r.expert) + ": its demand read failed (" + (cancelled ? "cancelled" : "failed") + ")");
+            }
+            if (got) {
+                perf::count_demand_read(bd(), got->bytes, got->queue_ms, got->read_ms);
+            }
+        }
+        for (const Read& j : joined) {
             if (host->failed(j.slot)) {
                 cold_started = false;
-                throw std::runtime_error(
-                    "MoeStep: layer " + std::to_string(layer) + " expert " + std::to_string(j.expert) +
-                    ": its Host Cache read failed");
+                throw std::runtime_error(named(layer, j.expert) + ": its Host Cache read failed");
             }
         }
     }
@@ -581,20 +743,34 @@ struct MoeStep::Impl {
         profile.count(step);
     }
 
+    // The step's transients are released (no admission until POLICY-IFACE), so no later lease sees them: checked
+    // before the Expert Cache applies anything (§ 10.2, Tick order), applied after it.
+    void release(placement::Decisions& d) {
+        const std::span<const placement::ExpertRef> t = host->transients();
+        d.release.assign(t.begin(), t.end());
+        host->check(d);
+    }
+
     void tick(placement::Phase phase, std::uint32_t tokens, std::uint32_t session) {
         const placement::Tick t{.phase = phase, .tokens = tokens, .results = results, .hints = {}};
         const perf::Scope routing(bd(), perf::Part::routing);
         placement::Decisions d;
         if (!options.forced) {
             d = policy->tick(t);
+        }
+        release(d);
+        {
             const perf::Scope apply(bd(), perf::Part::promotion);
-            the_cache().apply(d);
-            for (const placement::Promotion& p : d.promote) {
-                promotions[p.id] = {.layer = p.layer, .expert = p.expert, .replaces = p.replaces};
+            if (!options.forced) {
+                the_cache().apply(d);
+                for (const placement::Promotion& p : d.promote) {
+                    promotions[p.id] = {.layer = p.layer, .expert = p.expert, .replaces = p.replaces};
+                }
+                for (const placement::Eviction& e : d.evict) {
+                    host->set_hot(e.layer, e.expert, false);
+                }
             }
-            for (const placement::Eviction& e : d.evict) {
-                host->set_hot(e.layer, e.expert, false);
-            }
+            host->apply(d);
         }
         if (trace != nullptr) {
             trace->tick(t, d, session);
@@ -620,6 +796,13 @@ struct MoeStep::Impl {
         }
         if (ticked > 0) {
             tick(decode ? placement::Phase::decode : placement::Phase::score, ticked, first);
+        } else {
+            // A step that does not tick (a chunk, or prompt rows only) releases its transients all the same.
+            const perf::Scope routing(bd(), perf::Part::routing);
+            placement::Decisions d;
+            release(d);
+            const perf::Scope apply(bd(), perf::Part::promotion);
+            host->apply(d);
         }
         const perf::Scope gate(bd(), perf::Part::promotion);
         the_cache().resume_writes();
@@ -729,6 +912,8 @@ std::unique_ptr<MoeStep> Access::make(
 void Access::prepare(MoeStep& step, int decode_rows, int chunk_tokens) {
     step.impl_->prepare(decode_rows, chunk_tokens);
 }
+
+void Access::set_skip_hook(MoeStep& step, SkipHook hook) { step.impl_->skip_observer = std::move(hook); }
 
 }  // namespace moe::detail
 

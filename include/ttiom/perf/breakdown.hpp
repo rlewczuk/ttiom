@@ -58,6 +58,12 @@ struct Totals {
     std::array<std::uint64_t, kWrites> class_writes{};  // the same, by Write
     std::uint64_t readbacks = 0;                        // blocking device → host reads
     std::uint64_t replays = 0;                          // trace replays
+    // MOE's miss path. stall_ms lies within cold_ms, so it is not in ms[] nor in sum_ms().
+    double stall_ms = 0;             // Σ per layer: the Cold wait past the job's resident work
+    std::uint64_t demand_reads = 0;  // demand reads of leased Host Cache slots
+    std::uint64_t demand_bytes = 0;  // their bytes
+    double demand_queue_ms = 0;      // Σ their reader::ReadResult::queue_ms
+    double demand_read_ms = 0;       // Σ their read_ms
 
     double& operator[](Part p) { return ms[static_cast<std::size_t>(p)]; }
     double operator[](Part p) const { return ms[static_cast<std::size_t>(p)]; }
@@ -82,6 +88,11 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     }
     d.readbacks = a.readbacks - b.readbacks;
     d.replays = a.replays - b.replays;
+    d.stall_ms = a.stall_ms - b.stall_ms;
+    d.demand_reads = a.demand_reads - b.demand_reads;
+    d.demand_bytes = a.demand_bytes - b.demand_bytes;
+    d.demand_queue_ms = a.demand_queue_ms - b.demand_queue_ms;
+    d.demand_read_ms = a.demand_read_ms - b.demand_read_ms;
     return d;
 }
 
@@ -97,6 +108,11 @@ inline Totals operator+(const Totals& a, const Totals& b) {
     }
     s.readbacks = a.readbacks + b.readbacks;
     s.replays = a.replays + b.replays;
+    s.stall_ms = a.stall_ms + b.stall_ms;
+    s.demand_reads = a.demand_reads + b.demand_reads;
+    s.demand_bytes = a.demand_bytes + b.demand_bytes;
+    s.demand_queue_ms = a.demand_queue_ms + b.demand_queue_ms;
+    s.demand_read_ms = a.demand_read_ms + b.demand_read_ms;
     return s;
 }
 
@@ -202,6 +218,14 @@ public:
     }
     void readback() { ++totals_.readbacks; }
     void replay() { ++totals_.replays; }
+    // MOE's counts, timed or not (they are counts, not scopes).
+    void stall(double ms) { totals_.stall_ms += ms; }
+    void demand_read(std::uint64_t bytes, double queue_ms, double read_ms) {
+        ++totals_.demand_reads;
+        totals_.demand_bytes += bytes;
+        totals_.demand_queue_ms += queue_ms;
+        totals_.demand_read_ms += read_ms;
+    }
     // An interval timed outside a scope (the engine's score rows): charged as is when timed.
     void add(Part p, double ms) {
         if (options_.timed) {
@@ -275,6 +299,16 @@ inline void count_readback(Breakdown* b) {
 inline void count_replay(Breakdown* b) {
     if (b != nullptr) {
         b->replay();
+    }
+}
+inline void count_stall(Breakdown* b, double ms) {
+    if (b != nullptr) {
+        b->stall(ms);
+    }
+}
+inline void count_demand_read(Breakdown* b, std::uint64_t bytes, double queue_ms, double read_ms) {
+    if (b != nullptr) {
+        b->demand_read(bytes, queue_ms, read_ms);
     }
 }
 inline void landed(Breakdown* b, int layer) {

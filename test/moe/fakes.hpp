@@ -18,6 +18,8 @@
 
 #include <ttnn/tensor/tensor.hpp>
 
+#include "../hostcache/host_cache_test.hpp"
+#include "moe/adapters.hpp"
 #include "moe/seams.hpp"
 #include "moe/testing.hpp"
 #include "ttiom/dense/step.hpp"
@@ -45,6 +47,7 @@ struct ColdRun {
     int layer, n_rows;
     std::vector<host::ColdPick> picks;
     int spin_us;
+    std::size_t waves;  // the WaveReads' count
 };
 struct ColdWrite {
     int R, first_row, rows;
@@ -62,6 +65,7 @@ struct ObservedStep {  // a LayerStep's copy
     std::vector<std::uint32_t> sessions;  // the per-row spans, empty for a uniform step
     std::vector<std::uint64_t> positions;
     std::vector<placement::Phase> phases;
+    std::vector<placement::Tier> tiers;
 };
 struct ObservedTick {
     placement::Phase phase;
@@ -98,6 +102,19 @@ struct World {
     };
     std::optional<HostCacheLoadReport> fill_done_at_start{};    // start_fill calls done with it at once
     std::optional<HostCacheLoadReport> fill_done_at_destroy{};  // FakeHost's destructor calls done with it
+    // LoggingHost's start_fill starts these loads instead of MoeStep's (which it still records in host_fill).
+    std::optional<std::vector<placement::Prefetch>> host_fill_loads{};
+    // FakeCold's wait: on_cold_wait(layer) runs first (complete reads, advance a clock), then done = now() and
+    // resident_done = resident_done(times), by default done.
+    std::function<void(int layer)> on_cold_wait{};
+    std::function<std::chrono::steady_clock::time_point(const host::JobTimes&)> resident_done{};
+    // FakeHost's lease (logs "lease L E") and demand_result.
+    std::function<std::optional<HostSlot>(int layer, int expert)> host_lease = [](int, int) {
+        return std::optional<HostSlot>{};
+    };
+    std::function<std::optional<reader::ReadResult>(const HostSlot&)> host_demand_result = [](const HostSlot&) {
+        return std::optional<reader::ReadResult>{};
+    };
 
     // Records.
     std::vector<std::uint16_t> scan_slots;
@@ -107,6 +124,7 @@ struct World {
     std::vector<ColdWrite> cold_writes;
     std::map<int, std::vector<float>> staging;  // per R: the Cold staging's host mirror
     std::vector<placement::Decisions> applied;
+    std::vector<placement::Decisions> host_applied;    // LoggingHost's apply
     std::optional<placement::HostBudget> host_budget;  // make_host's
     std::vector<float> heat;                           // set_heat's
     std::vector<placement::Prefetch> host_fill;        // start_fill's
@@ -116,6 +134,16 @@ struct World {
 HostSlot fake_slot(int layer, int expert);
 
 std::unique_ptr<ttiom::moe::Backend> make_backend(World&);
+
+// classes[c] = {slots, floor}; record i's class = class_of(i) over 40 × 384 records; class c's slots (c + 1) · 4 KiB.
+placement::HostBudget hand_budget(
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> classes,
+    const std::function<std::uint8_t(std::uint32_t)>& class_of);
+
+struct HostRig;
+// The fakes, but make_host gives a LoggingHost: the real HostCache over the rig's DemandReads over its FakeReads,
+// logging "touch L E", "lease L E", "demand L E", "end_waves <n>", host_check, host_apply to the World.
+std::unique_ptr<ttiom::moe::Backend> make_backend(World&, HostRig&);
 
 // initial() returns `placements` in turn (the last one again once they run out) and logs "initial <cache_bytes>";
 // observe() and tick() are recorded; tick() returns one Promotion per call.
@@ -175,6 +203,42 @@ struct Driver {
     // The device phases of every segment at R rows, as LayerStack's open runs them before and during its captures
     // (docs/architecture.md § 6.3): per layer combine of the one before, then hot; combine of 39 last. No host phase.
     void open_segments(int R);
+};
+
+// A MoeStep over the fakes and a real HostCache (lock off, 40 × 384 records of hostcache::records) whose budget has
+// two classes, even experts in class 0 and odd ones in class 1, each {slots, floor}. No fill unless
+// world.host_fill_loads is set before prepare; FakeReads lanes 64; no commit Results. The destructor settles the open
+// reads while the step goes, as hostcache::Fixture does.
+struct HostRig {
+    World world;
+    hostcache::FakeReads reads;  // outlives the step
+    ttiom::moe::DemandReads demand{reads};
+    placement::HostBudget budget;
+    std::vector<FileRange> records;
+    placement::UsageProfile profile = load_profile();
+    RecordingPolicy* policy = nullptr;
+    std::unique_ptr<MoeStep> step;
+    HostCache* cache = nullptr;  // LoggingHost's, once prepared
+
+    explicit HostRig(
+        std::pair<std::uint32_t, std::uint32_t> even = {12, 2},
+        std::pair<std::uint32_t, std::uint32_t> odd = {12, 2},
+        MoeOptions options = {});
+    HostRig(const HostRig&) = delete;
+    HostRig& operator=(const HostRig&) = delete;
+    ~HostRig();
+
+    void prepare();
+    Driver driver();
+    // Completes every open read but the fill's, in submit order; returns how many.
+    std::size_t complete_demands(
+        reader::ReadResult::Status status = reader::ReadResult::Status::done,
+        double queue_ms = 0.5,
+        double read_ms = 1.5);
+    // Completes fill reads as they are submitted, until n were: done, landed (resident at the next begin); those
+    // keep(range) holds for stay open (loading).
+    void land_fill(std::size_t n, const std::function<bool(const FileRange&)>& keep = {});
+    std::size_t submits(reader::ByteClass) const;
 };
 
 }  // namespace ttiom::test::moe

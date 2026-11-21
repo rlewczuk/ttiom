@@ -2,7 +2,11 @@
 
 #pragma once
 
+#include <cstddef>
+#include <map>
 #include <memory>
+#include <mutex>
+#include <optional>
 
 #include "moe/seams.hpp"
 #include "ttiom/cache/expert_cache.hpp"
@@ -13,6 +17,24 @@
 #include "ttiom/reader/reader.hpp"
 
 namespace ttiom::moe {
+
+// A HostReads that records each demand-class read's result under its destination before it forwards the done, for
+// HostSeam::demand_result; everything else passes through. The record is guarded: dones run on reader threads.
+class DemandReads final : public HostReads {
+public:
+    explicit DemandReads(HostReads& inner) : inner_(inner) {}
+    reader::Ticket submit(reader::ReadRequest) override;
+    void raise(reader::Ticket t, reader::Priority p) override { inner_.raise(t, p); }
+    bool cancel(reader::Ticket t) override { return inner_.cancel(t); }
+    int lanes(reader::Pack p) const override { return inner_.lanes(p); }
+    // The last demand-class result into dst whose done has run, removed; nullopt: none.
+    std::optional<reader::ReadResult> take(const std::byte* dst);
+
+private:
+    HostReads& inner_;
+    std::mutex m_;
+    std::map<const std::byte*, reader::ReadResult> done_;
+};
 
 // The real Backend: HotExpertFfn and the ExpertCache on the Model Directory's Coded Pack, which ModelDir::open
 // requires (docs/architecture.md § 5), the Host Form's kernel over the HostCache's slots (records: HostForm::locate)

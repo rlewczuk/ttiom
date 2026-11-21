@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <ttnn/device.hpp>
@@ -22,6 +23,7 @@
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/placement/policy.hpp"
+#include "ttiom/reader/reader.hpp"
 
 namespace ttiom::moe {
 
@@ -44,11 +46,12 @@ public:
         int n_rows,
         std::span<const host::ColdPick> picks,
         std::span<float> y,
-        int spin_us) = 0;
+        int spin_us,
+        const host::WaveReads& waves) = 0;
     virtual host::JobTimes wait() = 0;
 };
 
-// A ColdSeam over a Host Form's kernel (src/moe/adapters.cpp): start forwards with no wave reads, wait forwards.
+// A ColdSeam over a Host Form's kernel (src/moe/adapters.cpp): start and wait forward.
 std::unique_ptr<ColdSeam> make_cold_seam(std::unique_ptr<host::HostKernel> kernel);
 
 class CacheSeam {  // ExpertCache
@@ -66,8 +69,8 @@ public:
     virtual ExpertCache* real() = 0;  // nullptr on fakes
 };
 
-// HostCache's first part (HOST-CUTOVER; OFFLINE-MISS adds leases, waves, touch and the tick's release), plus the
-// record offsets that order the fill. Members as HostCache's.
+// HostCache's calls MOE makes, plus the record offsets that order the fill and the demand reads' results. Members as
+// HostCache's.
 class HostSeam {
 public:
     virtual ~HostSeam() = default;
@@ -82,6 +85,22 @@ public:
     virtual void start_fill(
         std::span<const placement::Prefetch> host_loads, std::function<void(const HostCacheLoadReport&)> done) = 0;
     virtual std::uint64_t offset(int layer, int expert) const = 0;  // the record's offset in its pack
+    virtual void touch(const HostSlot&) = 0;
+    virtual std::optional<HostSlot> lease(int layer, int expert) = 0;
+    virtual reader::ReadRequest wave_read(const HostSlot&, int layer, int expert) const = 0;
+    virtual void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last) = 0;
+    virtual std::span<const placement::ExpertRef> transients() const = 0;
+    virtual void check(const placement::Decisions&) const = 0;
+    virtual void apply(const placement::Decisions&) = 0;
+    // The slot's last demand-class read once its done has run, taken once: nullopt before, and after the take.
+    virtual std::optional<reader::ReadResult> demand_result(const HostSlot&) = 0;
+};
+
+// The reads the Cold job submits for later waves (WAVES): reader::Reader's submit.
+class ReaderSeam {
+public:
+    virtual ~ReaderSeam() = default;
+    virtual reader::Ticket submit(reader::ReadRequest) = 0;
 };
 
 // MOE's own buffers and device work, per shape R (32 or chunk_tokens): the Hot sum (fp32 [1,1,R,5120] TILE) and the
@@ -107,7 +126,8 @@ public:
     virtual std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens) = 0;
     virtual placement::Budgets budgets() = 0;
     virtual std::unique_ptr<CacheSeam> make_cache(const placement::Placement&) = 0;  // the last device allocation
-    virtual std::unique_ptr<HostSeam> make_host(const placement::HostBudget&) = 0;   // the region, locked
+    virtual std::unique_ptr<ReaderSeam> make_reader() = 0;
+    virtual std::unique_ptr<HostSeam> make_host(const placement::HostBudget&) = 0;  // the region, locked
 };
 
 }  // namespace ttiom::moe

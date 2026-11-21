@@ -6,6 +6,7 @@ add_subdirectory(support)
 add_executable(test_moe_step_host
         fakes.cpp
         fakes.hpp
+        test_moe_miss.cpp
         test_moe_step_host.cpp
 )
 

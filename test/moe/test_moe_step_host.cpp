@@ -338,6 +338,7 @@ TEST_CASE("MOE: prepare order") {
             "initial " + std::to_string(1'000'000 - (34 * kScanPerSlot)),
             "allocate_scan",
             "make_cache",
+            "make_reader",
             "make_host",
             "set_heat",
             "start_fill 0"};
@@ -501,9 +502,9 @@ TEST_CASE("MOE: write gate") {
         want.push_back("write_picks " + l);
         want.push_back("enqueue " + l);
         if (layer % 2 == 1) {
-            want.insert(want.end(), {"resume", "observe " + l, "cold_wait " + l, "pause"});
+            want.insert(want.end(), {"resume", "observe " + l, "cold_wait " + l, "pause", "end_waves 0"});
         } else {
-            want.push_back("observe " + l);
+            want.insert(want.end(), {"observe " + l, "end_waves 0"});
         }
         // An odd layer writes its Cold sum, an even one zeroes it again; layer 0 finds the staging still zero.
         if (layer > 0) {
@@ -511,7 +512,7 @@ TEST_CASE("MOE: write gate") {
         }
         want.push_back("combine 32");
     }
-    want.insert(want.end(), {"tick", "apply", "resume"});
+    want.insert(want.end(), {"tick", "host_check", "apply", "host_apply", "resume"});
     CHECK(rig.world.log == want);
 }
 
@@ -1137,7 +1138,9 @@ public:
         float* y = nullptr;
         const ::ttiom::host::ColdPick* picks = nullptr;
         std::size_t n_picks = 0, n_waves = 99;
-        bool submit_null = false;
+        const ::ttiom::host::WaveRead* waves = nullptr;
+        void (*submit)(void*, const ::ttiom::host::WaveRead&) = nullptr;
+        void* ctx = nullptr;
     };
     RecordingKernel(Calls& calls, ::ttiom::host::JobTimes times) : calls_(calls), times_(times) {}
     void start(
@@ -1157,7 +1160,9 @@ public:
         calls_.y = y.data();
         calls_.spin_us = spin_us;
         calls_.n_waves = waves.reads.size();
-        calls_.submit_null = waves.submit == nullptr;
+        calls_.waves = waves.reads.data();
+        calls_.submit = waves.submit;
+        calls_.ctx = waves.ctx;
     }
     ::ttiom::host::JobTimes wait() override {
         ++calls_.waits;
@@ -1171,7 +1176,7 @@ private:
 
 }  // namespace
 
-TEST_CASE("MOE: cold seam over a HostKernel forwards start without wave reads, and wait with its times") {
+TEST_CASE("MOE: cold seam over a HostKernel forwards start with its wave reads, and wait with its times") {
     using clock = std::chrono::steady_clock;
     const auto t0 = clock::now();
     const ::ttiom::host::JobTimes times{
@@ -1180,7 +1185,12 @@ TEST_CASE("MOE: cold seam over a HostKernel forwards start without wave reads, a
     const auto seam = ::ttiom::moe::make_cold_seam(std::make_unique<RecordingKernel>(calls, times));
     std::vector<float> x(2 * 5120), y(2 * 5120);
     const std::vector<::ttiom::host::ColdPick> picks = {{0, 4, 0.5F}, {1, 7, 0.25F}};
-    seam->start(3, x, 2, picks, y, 150);
+    std::atomic<bool> mark{true};
+    const std::vector<::ttiom::host::WaveRead> reads = {{.after = 4, .expert = 9, .mark = &mark, .token = 77}};
+    int ctx = 0;
+    const ::ttiom::host::WaveReads waves{
+        .reads = reads, .submit = [](void*, const ::ttiom::host::WaveRead&) {}, .ctx = &ctx};
+    seam->start(3, x, 2, picks, y, 150, waves);
     CHECK(calls.starts == 1);
     CHECK(calls.layer == 3);
     CHECK(calls.x == x.data());
@@ -1189,8 +1199,10 @@ TEST_CASE("MOE: cold seam over a HostKernel forwards start without wave reads, a
     CHECK(calls.n_picks == 2);
     CHECK(calls.y == y.data());
     CHECK(calls.spin_us == 150);
-    CHECK(calls.n_waves == 0);
-    CHECK(calls.submit_null);
+    CHECK(calls.waves == reads.data());
+    CHECK(calls.n_waves == 1);
+    CHECK(calls.submit == waves.submit);
+    CHECK(calls.ctx == &ctx);
     const ::ttiom::host::JobTimes got = seam->wait();
     CHECK(calls.waits == 1);
     CHECK(got.start == times.start);
@@ -1202,22 +1214,6 @@ TEST_CASE("MOE: cold seam over a HostKernel forwards start without wave reads, a
 namespace {
 
 constexpr std::uint32_t kRecords = std::uint32_t{placement::kLayers} * placement::kExperts;
-
-// classes[c] = {slots, floor}; record i's class = class_of(i); every slot 4 KiB.
-placement::HostBudget hand_budget(
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> classes,
-    const std::function<std::uint8_t(std::uint32_t)>& class_of) {
-    placement::HostBudget b;
-    for (std::size_t c = 0; c < classes.size(); ++c) {
-        b.classes.push_back(
-            {.slot_bytes = 4096 * (c + 1), .slots = classes[c].first, .reserve_floor = classes[c].second});
-    }
-    b.record_class.resize(kRecords);
-    for (std::uint32_t i = 0; i < kRecords; ++i) {
-        b.record_class[i] = class_of(i);
-    }
-    return b;
-}
 
 std::vector<std::uint32_t> identity_rank() {
     std::vector<std::uint32_t> r(kRecords);
@@ -1379,7 +1375,7 @@ TEST_CASE("MOE: Cold picks carry their Host Cache record; loading ones its lande
     CHECK(index_in(log, "cold_start 6") < index_in(log, "demand 7 1"));
 }
 
-TEST_CASE("MOE: a Cold pick without a Host Cache slot is an error naming it") {
+TEST_CASE("MOE: an Offline pick whose class leases nothing is a logic_error naming it, before the Cold job") {
     Rig rig({uniform(4)}, {}, nullptr, false);
     const int e = default_pick(3, 0, 2);
     rig.world.host_state = [e](int layer, int expert) {
@@ -1391,11 +1387,12 @@ TEST_CASE("MOE: a Cold pick without a Host Cache slot is an error naming it") {
     try {
         d.run(Mode::Decode, 0, 1);
         FAIL("no error");
-    } catch (const std::runtime_error& err) {
+    } catch (const std::logic_error& err) {
         CHECK(
             std::string(err.what()) ==
-            "MoeStep: layer 3 expert " + std::to_string(e) + ": no Host Cache slot (its read failed)");
+            "MoeStep: layer 3 expert " + std::to_string(e) + ": no reserve slot in its class to lease");
     }
+    CHECK(rig.world.count("lease 3 " + std::to_string(e)) == 1);
     CHECK(rig.world.count("cold_start 3") == 0);
 }
 
@@ -1449,8 +1446,9 @@ TEST_CASE("MOE: the Host Cache's commit follows the Expert Cache's; the duplicat
     const Log first(rig.world.log.begin(), rig.world.log.begin() + 6);
     CHECK(first == Log{"begin>", "pause", "commit", "host_commit", "set_hot 0 5 1", "<begin"});
     const auto& log = rig.world.log;
-    CHECK(log[log.size() - 3] == "apply");
-    CHECK(log[log.size() - 2] == "set_hot 6 2 0");
+    CHECK(log[log.size() - 4] == "apply");
+    CHECK(log[log.size() - 3] == "set_hot 6 2 0");
+    CHECK(log[log.size() - 2] == "host_apply");
     CHECK(log.back() == "resume");
     rig.world.log.clear();
     d.run(Mode::Decode, 1, 1);  // commit: id 2 failed (load 1/6): no flag

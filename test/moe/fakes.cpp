@@ -73,14 +73,19 @@ public:
         int n_rows,
         std::span<const host::ColdPick> cold,
         std::span<float> y,
-        int spin_us) override {
+        int spin_us,
+        const host::WaveReads& waves) override {
         if (layer_ >= 0) {
             throw std::logic_error("FakeCold: start while a run is in flight");
         }
         w_.add("cold_start " + std::to_string(layer));
         times_.start = times_.first_task = w_.now();
         w_.cold_runs.push_back(
-            {.layer = layer, .n_rows = n_rows, .picks = {cold.begin(), cold.end()}, .spin_us = spin_us});
+            {.layer = layer,
+             .n_rows = n_rows,
+             .picks = {cold.begin(), cold.end()},
+             .spin_us = spin_us,
+             .waves = waves.reads.size()});
         std::vector<std::vector<std::pair<int, float>>> rows(static_cast<std::size_t>(n_rows));
         for (const host::ColdPick& p : cold) {
             rows.at(static_cast<std::size_t>(p.row)).emplace_back(p.expert, p.weight);
@@ -92,8 +97,12 @@ public:
     }
     host::JobTimes wait() override {
         if (layer_ >= 0) {
+            if (w_.on_cold_wait) {
+                w_.on_cold_wait(layer_);
+            }
             sleep_ms(w_.cold_run_ms);
             times_.done = w_.now();
+            times_.resident_done = w_.resident_done ? w_.resident_done(times_) : times_.done;
             w_.add("cold_wait " + std::to_string(layer_));
             layer_ = -1;
         }
@@ -157,7 +166,8 @@ std::size_t fake_index(const HostSlot& s) {
 }
 
 // HOST-CACHE's contract for MOE's calls: logs make_host, set_heat, "start_fill <n>", host_commit, "demand L E",
-// "set_hot L E 0|1"; find/state/failed from the World; a demand of a slot not loading is std::logic_error.
+// "set_hot L E 0|1", "touch L E", "lease L E", "end_waves <n>", host_check, host_apply; find/state/failed, lease and
+// demand_result from the World; no transients; a demand of a slot not loading is std::logic_error.
 class FakeHost final : public ttiom::moe::HostSeam {
 public:
     explicit FakeHost(World& w) : w_(w), landed_(kFakeRecords) {
@@ -212,6 +222,24 @@ public:
         }
     }
     std::uint64_t offset(int layer, int expert) const override { return w_.host_offset(layer, expert); }
+    void touch(const HostSlot& s) override {
+        const std::size_t i = fake_index(s);
+        w_.add("touch " + std::to_string(i / 384) + " " + std::to_string(i % 384));
+    }
+    std::optional<HostSlot> lease(int layer, int expert) override {
+        w_.add("lease " + std::to_string(layer) + " " + std::to_string(expert));
+        return w_.host_lease(layer, expert);
+    }
+    reader::ReadRequest wave_read(const HostSlot&, int, int) const override {
+        throw std::logic_error("FakeHost: wave_read");
+    }
+    void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last) override {
+        w_.add("end_waves " + std::to_string(last.size()));
+    }
+    std::span<const placement::ExpertRef> transients() const override { return {}; }
+    void check(const placement::Decisions&) const override { w_.add("host_check"); }
+    void apply(const placement::Decisions&) override { w_.add("host_apply"); }
+    std::optional<reader::ReadResult> demand_result(const HostSlot& s) override { return w_.host_demand_result(s); }
 
 private:
     World& w_;
@@ -252,9 +280,117 @@ private:
     std::map<int, ttnn::Tensor> hot_;
 };
 
+// Logs "reader_submit".
+class FakeReader final : public ttiom::moe::ReaderSeam {
+public:
+    explicit FakeReader(World& w) : w_(w) {}
+    reader::Ticket submit(reader::ReadRequest) override {
+        w_.add("reader_submit");
+        return 0;
+    }
+
+private:
+    World& w_;
+};
+
+// The real HostCache behind the seam, logging MOE's miss-path calls.
+class LoggingHost final : public ttiom::moe::HostSeam {
+public:
+    LoggingHost(World& w, HostRig& rig, const placement::HostBudget& b) :
+        w_(w), rig_(rig), cache_(b, rig.records, rig.demand, config()) {
+        rig_.cache = &cache_;
+    }
+    LoggingHost(const LoggingHost&) = delete;
+    LoggingHost& operator=(const LoggingHost&) = delete;
+    ~LoggingHost() override { rig_.cache = nullptr; }
+    std::optional<HostSlot> find(int layer, int expert) const override { return cache_.find(layer, expert); }
+    HostCache::State state(const HostSlot& s) const override { return cache_.state(s); }
+    bool failed(const HostSlot& s) const override { return cache_.failed(s); }
+    const std::atomic<bool>& landed(const HostSlot& s) const override { return cache_.landed(s); }
+    void demand(const HostSlot& s) override {
+        w_.add("demand " + name(s));
+        cache_.demand(s);
+    }
+    void set_hot(int layer, int expert, bool hot) override { cache_.set_hot(layer, expert, hot); }
+    std::vector<placement::Result> commit() override {
+        w_.add("host_commit");
+        return cache_.commit();
+    }
+    void set_heat(std::span<const float> heat) override {
+        w_.heat.assign(heat.begin(), heat.end());
+        cache_.set_heat(heat);
+    }
+    void start_fill(
+        std::span<const placement::Prefetch> loads, std::function<void(const HostCacheLoadReport&)> done) override {
+        w_.host_fill.assign(loads.begin(), loads.end());
+        const std::vector<placement::Prefetch> mine = w_.host_fill_loads.value_or(std::vector<placement::Prefetch>{});
+        cache_.start_fill(w_.host_fill_loads ? std::span<const placement::Prefetch>(mine) : loads, std::move(done));
+    }
+    std::uint64_t offset(int layer, int expert) const override {
+        return rig_.records.at((static_cast<std::size_t>(layer) * 384) + static_cast<std::size_t>(expert)).offset;
+    }
+    void touch(const HostSlot& s) override {
+        w_.add("touch " + name(s));
+        cache_.touch(s);
+    }
+    std::optional<HostSlot> lease(int layer, int expert) override {
+        w_.add("lease " + std::to_string(layer) + " " + std::to_string(expert));
+        return cache_.lease(layer, expert);
+    }
+    reader::ReadRequest wave_read(const HostSlot& s, int layer, int expert) const override {
+        return cache_.wave_read(s, layer, expert);
+    }
+    void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last) override {
+        w_.add("end_waves " + std::to_string(last.size()));
+        cache_.end_waves(last);
+    }
+    std::span<const placement::ExpertRef> transients() const override { return cache_.transients(); }
+    void check(const placement::Decisions& d) const override {
+        w_.add("host_check");
+        cache_.check(d);
+    }
+    void apply(const placement::Decisions& d) override {
+        w_.add("host_apply");
+        w_.host_applied.push_back(d);
+        cache_.apply(d);
+    }
+    std::optional<reader::ReadResult> demand_result(const HostSlot& s) override { return rig_.demand.take(s.data); }
+
+private:
+    static HostCacheConfig config() {
+        HostCacheConfig c;
+        c.layers = kLayers;
+        c.experts = 384;
+        c.lock = false;
+        return c;
+    }
+    // "L E" of the expert the slot holds: its record's offset is (L · 384 + E) · 12288 (hostcache::records).
+    std::string name(const HostSlot& s) const {
+        for (const auto& [e, slot] : by_slot()) {
+            if (slot == s) {
+                return std::to_string(e / 384) + " " + std::to_string(e % 384);
+            }
+        }
+        return "? ?";
+    }
+    std::vector<std::pair<int, HostSlot>> by_slot() const {
+        std::vector<std::pair<int, HostSlot>> out;
+        for (int e = 0; e < kLayers * 384; ++e) {
+            if (const auto h = cache_.find(e / 384, e % 384)) {
+                out.emplace_back(e, *h);
+            }
+        }
+        return out;
+    }
+
+    World& w_;
+    HostRig& rig_;
+    HostCache cache_;
+};
+
 class FakeBackend final : public ttiom::moe::Backend {
 public:
-    explicit FakeBackend(World& w) : w_(w) {}
+    explicit FakeBackend(World& w, HostRig* rig = nullptr) : w_(w), rig_(rig) {}
     std::unique_ptr<ttiom::moe::HotSeam> make_hot(int max_rows) override {
         w_.add("make_hot");
         return std::make_unique<FakeHot>(w_, max_rows);
@@ -276,14 +412,22 @@ public:
         w_.cache_placement = p;
         return std::make_unique<FakeCache>(w_);
     }
+    std::unique_ptr<ttiom::moe::ReaderSeam> make_reader() override {
+        w_.add("make_reader");
+        return std::make_unique<FakeReader>(w_);
+    }
     std::unique_ptr<ttiom::moe::HostSeam> make_host(const placement::HostBudget& b) override {
         w_.add("make_host");
         w_.host_budget = b;
+        if (rig_ != nullptr) {
+            return std::make_unique<LoggingHost>(w_, *rig_, b);
+        }
         return std::make_unique<FakeHost>(w_);
     }
 
 private:
     World& w_;
+    HostRig* rig_;
 };
 
 // [1,1,R,5120] bf16 on the host, for the device phases' shape.
@@ -308,6 +452,95 @@ const ttnn::Tensor& host_tensor(int R) {
 std::size_t World::count(const std::string& event) const { return std::count(log.begin(), log.end(), event); }
 
 std::unique_ptr<ttiom::moe::Backend> make_backend(World& w) { return std::make_unique<FakeBackend>(w); }
+
+std::unique_ptr<ttiom::moe::Backend> make_backend(World& w, HostRig& rig) {
+    return std::make_unique<FakeBackend>(w, &rig);
+}
+
+placement::HostBudget hand_budget(
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> classes,
+    const std::function<std::uint8_t(std::uint32_t)>& class_of) {
+    placement::HostBudget b;
+    for (std::size_t c = 0; c < classes.size(); ++c) {
+        b.classes.push_back(
+            {.slot_bytes = 4096 * (c + 1), .slots = classes[c].first, .reserve_floor = classes[c].second});
+    }
+    const std::uint32_t records = std::uint32_t{placement::kLayers} * placement::kExperts;
+    b.record_class.resize(records);
+    for (std::uint32_t i = 0; i < records; ++i) {
+        b.record_class[i] = class_of(i);
+    }
+    return b;
+}
+
+HostRig::HostRig(
+    std::pair<std::uint32_t, std::uint32_t> even, std::pair<std::uint32_t, std::uint32_t> odd, MoeOptions options) :
+    budget(hand_budget({even, odd}, [](std::uint32_t i) { return static_cast<std::uint8_t>(i % 2); })),
+    records(hostcache::records(budget)) {
+    reads.set_lanes(64);
+    world.commit_results = false;
+    world.host_fill_loads = std::vector<placement::Prefetch>{};
+    auto p = std::make_unique<RecordingPolicy>(world, std::vector<placement::Placement>{uniform(4)});
+    policy = p.get();
+    step = ttiom::moe::testing::make(
+        make_backend(world, *this), std::move(p), profile, nullptr, std::move(options), budget);
+}
+
+HostRig::~HostRig() {
+    reads.release();
+    std::atomic<bool> gone{false};
+    std::thread settler([this, &gone] {
+        while (!gone.load()) {
+            reads.settle();
+            std::this_thread::yield();
+        }
+    });
+    step.reset();
+    gone = true;
+    settler.join();
+}
+
+void HostRig::prepare() { ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk); }
+
+Driver HostRig::driver() { return Driver{.step = *step, .world = &world}; }
+
+std::size_t HostRig::complete_demands(reader::ReadResult::Status status, double queue_ms, double read_ms) {
+    std::size_t n = 0;
+    for (const auto& q : reads.submitted()) {
+        if (q.cls != reader::ByteClass::fill && reads.try_complete(q.ticket, status, 0, queue_ms, read_ms)) {
+            ++n;
+        }
+    }
+    return n;
+}
+
+void HostRig::land_fill(std::size_t n, const std::function<bool(const FileRange&)>& keep) {
+    for (std::size_t seen = 0;;) {
+        reads.wait_submitted(seen + 1);
+        const auto all = reads.submitted();
+        std::size_t fills = 0;
+        for (const auto& q : all) {
+            if (q.cls == reader::ByteClass::fill) {
+                ++fills;
+                if (!keep || !keep(q.range)) {
+                    reads.try_complete(q.ticket);
+                }
+            }
+        }
+        if (fills >= n) {
+            return;
+        }
+        seen = all.size();
+    }
+}
+
+std::size_t HostRig::submits(reader::ByteClass cls) const {
+    std::size_t n = 0;
+    for (const auto& q : reads.submitted()) {
+        n += q.cls == cls ? 1 : 0;
+    }
+    return n;
+}
 
 HostSlot fake_slot(int layer, int expert) {
     return {
@@ -339,7 +572,8 @@ void RecordingPolicy::observe(const placement::LayerStep& s) {
          .on_device = {s.on_device.begin(), s.on_device.end()},
          .sessions = {s.sessions.begin(), s.sessions.end()},
          .positions = {s.positions.begin(), s.positions.end()},
-         .phases = {s.phases.begin(), s.phases.end()}});
+         .phases = {s.phases.begin(), s.phases.end()},
+         .tiers = {s.tiers.begin(), s.tiers.end()}});
 }
 
 placement::Decisions RecordingPolicy::tick(const placement::Tick& t) {

@@ -45,6 +45,7 @@ struct MoeOptions {
 
 struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; counters(session): since its reset
     std::uint64_t routed_picks = 0, hot_picks = 0;
+    std::uint64_t host_picks = 0, offline_picks = 0;  // Cold picks found in the Host Cache, or read for the step
 };
 
 // All members on the Step Thread.

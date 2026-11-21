@@ -124,6 +124,16 @@ public:
         done({.ms = 0, .experts = 0, .failed = 0, .bytes = 0});
     }
     std::uint64_t offset(int layer, int expert) const override { return form_.locate(layer, expert).offset; }
+    void touch(const HostSlot&) override { throw std::logic_error("MappedHost: every expert is resident"); }
+    std::optional<HostSlot> lease(int, int) override { throw std::logic_error("MappedHost: every expert is resident"); }
+    reader::ReadRequest wave_read(const HostSlot&, int, int) const override {
+        throw std::logic_error("MappedHost: every expert is resident");
+    }
+    void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>>) override {}
+    std::span<const placement::ExpertRef> transients() const override { return {}; }
+    void check(const placement::Decisions&) const override {}
+    void apply(const placement::Decisions&) override {}
+    std::optional<reader::ReadResult> demand_result(const HostSlot&) override { return std::nullopt; }
 
 private:
     const host::HostForm& form_;
@@ -146,6 +156,7 @@ public:
     std::unique_ptr<ttiom::moe::CacheSeam> make_cache(const placement::Placement& p) override {
         return real_->make_cache(p);
     }
+    std::unique_ptr<ttiom::moe::ReaderSeam> make_reader() override { return real_->make_reader(); }
     std::unique_ptr<ttiom::moe::HostSeam> make_host(const placement::HostBudget&) override {
         return std::make_unique<MappedHost>(form_, map_);
     }

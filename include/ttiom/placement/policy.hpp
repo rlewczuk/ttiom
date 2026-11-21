@@ -22,8 +22,9 @@ inline constexpr std::uint16_t kPicks = 6;      // picks per token, k
 struct Config;
 class UsageProfile;
 
-using Expert = std::int16_t;                                 // 0..n_exp-1; -1 = none
-enum class Phase : std::uint8_t { prefill, decode, score };  // StrataPolicy treats score as decode
+using Expert = std::int16_t;                                        // 0..n_exp-1; -1 = none
+enum class Phase : std::uint8_t { prefill, decode, score };         // StrataPolicy treats score as decode
+enum class Tier : std::uint8_t { device, host, offline, skipped };  // where a pick's expert ran from (§ 10.1)
 
 struct ExpertRef {
     std::uint16_t layer;
@@ -45,6 +46,7 @@ struct LayerStep {          // MOE -> observe(): one per step and layer, after r
     std::span<const std::uint32_t> sessions{};  // per row: request sequence numbers
     std::span<const std::uint64_t> positions{};
     std::span<const Phase> phases{};
+    std::span<const Tier> tiers{};  // T x k; empty: device where on_device is 1, else host
 };
 
 struct LayerTiming {  // MOE's measured layer times, recorded by TraceRecorder

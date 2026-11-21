@@ -379,6 +379,47 @@ TEST_SUITE("policy") {
         CHECK(a.promote == b.promote);
     }
 
+    TEST_CASE("tiers are ignored: the same steps with tiers empty and set make the same Decisions") {
+        const UsageProfile p = profile("tiers");
+        const Budgets budgets = uniform(std::uint64_t{80} * 20'000'000 + 10'000'000);  // 2 slots a layer
+        StrataPolicy plain, tiered;
+        const Placement placement = plain.initial(budgets, p);
+        (void)tiered.initial(budgets, p);
+        std::vector<Decisions> a, b;
+        for (std::uint32_t step = 0; step < 6; ++step) {
+            for (std::uint16_t layer = 0; layer < 3; ++layer) {
+                std::vector<Expert> experts;
+                std::vector<std::uint8_t> on_device;
+                std::vector<Tier> tiers;
+                for (std::size_t j = 0; j < 12; ++j) {
+                    experts.push_back(static_cast<Expert>(30 + ((step + j + layer) % 5)));
+                    on_device.push_back(static_cast<std::uint8_t>(j % 4 == 0 ? 1 : 0));
+                    tiers.push_back(on_device.back() == 1 ? Tier::device : (j % 2 == 0 ? Tier::host : Tier::offline));
+                }
+                const std::vector<float> weights(experts.size(), 0.25f);
+                LayerStep s{1, Phase::decode, step, 2, layer, experts, weights, on_device};
+                plain.observe(s);
+                s.tiers = tiers;
+                tiered.observe(s);
+            }
+            const std::vector<Result> loads = step == 0 ? load_results(placement) : std::vector<Result>{};
+            a.push_back(plain.tick({Phase::decode, 2, loads, {}}));
+            b.push_back(tiered.tick({Phase::decode, 2, loads, {}}));
+        }
+        std::size_t promoted = 0;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            CAPTURE(i);
+            CHECK(a[i].promote == b[i].promote);
+            CHECK(a[i].evict == b[i].evict);
+            CHECK(a[i].prefetch == b[i].prefetch);
+            CHECK(a[i].cancel == b[i].cancel);
+            promoted += a[i].promote.size();
+        }
+        CHECK(promoted > 0);  // the steps make Decisions to compare
+        REQUIRE(plain.heat().size() == tiered.heat().size());
+        CHECK(std::memcmp(plain.heat().data(), tiered.heat().data(), plain.heat().size_bytes()) == 0);
+    }
+
     TEST_CASE("per-row spans of another length than tokens, or set in part, throw") {
         Threshold t("per-row-size");
         StrataPolicy strata;

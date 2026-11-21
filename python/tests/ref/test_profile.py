@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttiom-ref profile trace, build, compare and all (002-ENGINE/PROFILE/PIPELINE)."""
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -11,7 +12,9 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 import types
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -413,16 +416,65 @@ def _in_session(sid):
     ]
 
 
-DRIVER = """
-import json, sys
-from pathlib import Path
-from ttiom.ref.profile import golden, tracing
-kw = json.loads(sys.argv[1])
-try:
-    tracing.trace(**{k: Path(v) if k in ("traces", "calibration_dir") else v for k, v in kw.items()})
-except golden.Signalled as e:
-    sys.exit(128 + e.signum)
-"""
+class _Forked:
+    """A forked child, with the Popen calls the signal test makes."""
+
+    def __init__(self, pid):
+        self.pid, self.returncode = pid, None
+
+    def poll(self):
+        if self.returncode is None:
+            pid, status = os.waitpid(self.pid, os.WNOHANG)
+            if pid:
+                self.returncode = os.waitstatus_to_exitcode(status)
+        return self.returncode
+
+    def wait(self, timeout=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired(f"forked driver {self.pid}", timeout)
+            time.sleep(0.02)
+        return self.returncode
+
+    def send_signal(self, sig):
+        os.kill(self.pid, sig)
+
+    def kill(self):
+        self.send_signal(signal.SIGKILL)
+
+
+def _fork_driver(kw, err=None):
+    """tracing.trace(**kw) in a child forked from this process, so it does not import torch again (~0.65 s quiet, 2-4
+    s under load or cold, in a fresh interpreter): its own process and main thread, golden.signals() as in the CLI,
+    exit 128 + signum on a signal, 0 on return, 70 on any other error (traceback to err). Stdout and stderr go to
+    err, or are dropped (python/tests/convert/forked.py fork_cli does the same for ttiom-convert)."""
+    # The idle BLAS and OpenMP pools of this process make Python warn; the child never enters them.
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", "This process .* is multi-threaded", DeprecationWarning)
+        pid = os.fork()
+    if pid:
+        return _Forked(pid)
+    code = 70
+    try:
+        target = os.open(err or os.devnull, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        for fd in (1, 2):
+            os.dup2(target, fd)
+        os.close(target)
+        sys.stdout, sys.stderr = open(1, "w", closefd=False), open(2, "w", closefd=False)
+        try:
+            tracing.trace(**kw)
+            code = 0
+        except golden.Signalled as e:
+            code = 128 + e.signum
+    except BaseException:
+        with contextlib.suppress(BaseException):
+            traceback.print_exc()
+    finally:
+        with contextlib.suppress(BaseException):
+            sys.stdout.flush()
+            sys.stderr.flush()
+        os._exit(code)  # never back into pytest
 
 
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
@@ -430,9 +482,8 @@ def test_a_signal_during_batch_1_of_3_kills_its_processes_and_a_restart_complete
     opts = _three(tmp_path)
     fake["sleep"] = {"1": 60}
     fake.save()
-    kw = {k: str(v) for k, v in opts.items() if k == "traces"} | {k: v for k, v in opts.items() if k != "traces"}
-    kw |= {"calibration_dir": str(tmp_path / "cal"), "golden_cmd": FAKE, "kill_after_s": 5}
-    driver = subprocess.Popen([sys.executable, "-c", DRIVER, json.dumps(kw)], stderr=subprocess.DEVNULL)
+    kw = opts | {"calibration_dir": tmp_path / "cal", "golden_cmd": FAKE, "kill_after_s": 5}
+    driver = _fork_driver(kw)
     deadline = time.monotonic() + 90
     while not fake.children() and time.monotonic() < deadline:
         time.sleep(0.05)

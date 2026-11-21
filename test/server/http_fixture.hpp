@@ -13,6 +13,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "server/http_server.hpp"
@@ -91,17 +92,26 @@ class Fixture {
 public:
     explicit Fixture(
         srv::HttpSettings settings = test_settings(), const std::function<void(srv::Router&)>& routes = {}) :
+        Fixture(std::move(settings), routes, [](srv::Log&) { return std::vector<srv::ListenerSpec>{}; }) {}
+
+    // listeners: made with the Fixture's Log (which outlives the Server); none: one HTTP listener.
+    Fixture(
+        srv::HttpSettings settings,
+        const std::function<void(srv::Router&)>& routes,
+        const std::function<std::vector<srv::ListenerSpec>(srv::Log&)>& listeners) :
         os_(&buf_), log_(os_, srv::Level::debug) {
         srv::Router router;
         add_test_routes(router);
         if (routes) {
             routes(router);
         }
-        srv::ListenerSpec spec{
-            "http", srv::ListenAddress{"127.0.0.1", 0}, [](int fd, srv::Deadline) { return srv::tcp_transport(fd); }};
-        std::vector<srv::ListenerSpec> listeners;
-        listeners.push_back(std::move(spec));
-        server_ = std::make_unique<srv::Server>(log_, std::move(settings), std::move(router), std::move(listeners));
+        std::vector<srv::ListenerSpec> specs = listeners(log_);
+        if (specs.empty()) {
+            specs.push_back({"http", srv::ListenAddress{"127.0.0.1", 0}, [](int fd, srv::Deadline) {
+                                 return srv::tcp_transport(fd);
+                             }});
+        }
+        server_ = std::make_unique<srv::Server>(log_, std::move(settings), std::move(router), std::move(specs));
         server_->start();
         port_ = server_->bound().at(0).second;
     }
@@ -109,7 +119,15 @@ public:
     Fixture(const Fixture&) = delete;
     Fixture& operator=(const Fixture&) = delete;
 
-    std::uint16_t port() const { return port_; }
+    std::uint16_t port() const { return port_; }  // the first listener's
+    std::uint16_t port(const std::string& scheme) const {
+        for (const auto& [sch, port] : server_->bound()) {
+            if (sch == scheme) {
+                return port;
+            }
+        }
+        return 0;
+    }
     srv::Server& server() { return *server_; }
     std::string log_text() { return buf_.text(); }
 

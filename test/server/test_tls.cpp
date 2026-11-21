@@ -1,0 +1,502 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// HTTPS (003-SERVER/TLS spec): TlsContext::load's config errors, the TLS transport under the in-process Server
+// over real sockets with a test certificate, and build/ttiom-server with both listeners.
+
+#include <doctest/doctest.h>
+#include <openssl/bio.h>
+#include <openssl/pem.h>
+#include <openssl/tls1.h>
+#include <openssl/x509.h>
+#include <openssl/x509v3.h>
+
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "handler_probe.hpp"
+#include "http_fixture.hpp"
+#include "server/config.hpp"
+#include "server/tls.hpp"
+#include "subprocess.hpp"
+#include "temp_dir.hpp"
+#include "tls_cert.hpp"
+
+using namespace ttiom::test::server;  // NOLINT(google-build-using-namespace): the test's own support
+namespace srv = ttiom::server;
+using nlohmann::json;
+using std::chrono::duration;
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+using ttiom::test::Subprocess;
+using ttiom::test::TempDir;
+
+namespace {
+
+struct X509Free {
+    void operator()(X509* x) const { X509_free(x); }
+};
+
+// The ConfigError of TlsContext::load as "<key>|<what>", or "" when it loads.
+std::string load_error(const std::string& cert, const std::string& key) {
+    try {
+        (void)srv::TlsContext::load(cert, key);
+    } catch (const srv::ConfigError& e) {
+        return e.key() + "|" + e.what();
+    }
+    return "";
+}
+
+// A test certificate and the TlsContext loaded from it; the files live as long as this.
+struct Tls {
+    TempDir dir;
+    TestCert cert = make_test_cert(dir);
+    srv::TlsContext ctx = srv::TlsContext::load(cert.cert_path, cert.key_path);
+
+    TlsClient client() const { return TlsClient{cert.cert_path}; }
+};
+
+// An HTTPS listener (the Fixture's port()), and an HTTP one after it when `http`.
+std::function<std::vector<srv::ListenerSpec>(srv::Log&)> tls_listeners(const Tls& tls, bool http = false) {
+    return [&tls, http](srv::Log& log) {
+        std::vector<srv::ListenerSpec> specs;
+        specs.push_back({"https", srv::ListenAddress{"127.0.0.1", 0}, tls.ctx.transport_factory(log)});
+        if (http) {
+            specs.push_back({"http", srv::ListenAddress{"127.0.0.1", 0}, [](int fd, srv::Deadline) {
+                                 return srv::tcp_transport(fd);
+                             }});
+        }
+        return specs;
+    };
+}
+
+// A verified client gets GET /echo answered within 2 s (retrying while a closing connection holds the slot).
+bool served_soon(const Fixture& f, const Tls& tls) {
+    const auto until = Clock::now() + slack(seconds(2));
+    for (;;) {
+        TestClient c(f.port(), tls.client());
+        if (c.connected() && c.send("GET /echo HTTP/1.1\r\n\r\n") && c.read_response().status == 200) {
+            return true;
+        }
+        if (Clock::now() >= until) {
+            return false;
+        }
+        std::this_thread::sleep_for(milliseconds(10));
+    }
+}
+
+}  // namespace
+
+TEST_SUITE("tls") {
+    TEST_CASE("tls: test cert: OpenSSL reads it back with the SAN and the validity window") {
+        const TempDir dir;
+        const TestCert c = make_test_cert(dir);
+        BIO* bio = BIO_new_mem_buf(c.cert_pem.data(), static_cast<int>(c.cert_pem.size()));
+        const std::unique_ptr<X509, X509Free> x(PEM_read_bio_X509(bio, nullptr, nullptr, nullptr));
+        BIO_free(bio);
+        REQUIRE(x != nullptr);
+        CHECK(X509_get_version(x.get()) == 2);
+        CHECK(X509_check_host(x.get(), "localhost", 0, 0, nullptr) == 1);
+        CHECK(X509_check_ip_asc(x.get(), "127.0.0.1", 0) == 1);
+        CHECK(X509_check_ip_asc(x.get(), "127.0.0.2", 0) == 0);
+        CHECK(X509_cmp_current_time(X509_get0_notBefore(x.get())) < 0);
+        CHECK(X509_cmp_current_time(X509_get0_notAfter(x.get())) > 0);
+        time_t soon = time(nullptr) - 2 * 3600;
+        CHECK(X509_cmp_time(X509_get0_notBefore(x.get()), &soon) > 0);  // not before an hour ago
+        time_t later = time(nullptr) + 2 * 24 * 3600;
+        CHECK(X509_cmp_time(X509_get0_notAfter(x.get()), &later) < 0);  // about a day
+        CHECK(c.key_pem.find("-----BEGIN PRIVATE KEY-----") == 0);
+    }
+
+    TEST_CASE("tls: bad config: missing, non-PEM, mismatching and encrypted files are ConfigErrors") {
+        const TempDir dir;
+        const TestCert c = make_test_cert(dir);
+        const TestCert other = make_test_cert(dir, "other");
+        CHECK(load_error(c.cert_path, c.key_path).empty());
+        const std::string missing = dir.path("missing.crt");
+        const std::string not_pem = dir.write("not-pem.crt", "hello, not a certificate\n").string();
+        const auto has = [](const std::string& e, const std::string& part) {
+            return e.find(part) != std::string::npos;
+        };
+
+        std::string e = load_error(missing, c.key_path);
+        CHECK(e.rfind("tls.cert|", 0) == 0);
+        CHECK(has(e, "cannot read " + missing));
+        e = load_error(not_pem, c.key_path);
+        CHECK(e.rfind("tls.cert|", 0) == 0);
+        CHECK(has(e, "not a PEM certificate"));
+        e = load_error(c.cert_path, dir.path("missing.key"));
+        CHECK(e.rfind("tls.key|", 0) == 0);
+        CHECK(has(e, "cannot read"));
+        e = load_error(c.cert_path, not_pem);
+        CHECK(e.rfind("tls.key|", 0) == 0);
+        CHECK(has(e, "not a PEM private key"));
+        e = load_error(c.cert_path, other.key_path);
+        CHECK(e.rfind("tls.key|", 0) == 0);
+        CHECK(has(e, "does not match tls.cert"));
+        e = load_error(c.cert_path, write_encrypted_key(dir, c));
+        CHECK(e.rfind("tls.key|", 0) == 0);
+        CHECK(has(e, "encrypted keys are not supported"));
+    }
+
+    TEST_CASE("tls: https: GET /nope is HTTP's 404 over a verified connection, keep-alive and ALPN http/1.1") {
+        const Tls tls;
+        Fixture f(test_settings(), {}, tls_listeners(tls, true));
+        TestClient plain(f.port("http"));
+        REQUIRE(plain.send("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n"));
+        const auto expected = plain.read_response();
+        REQUIRE(expected.status == 404);
+
+        TestClient c(f.port("https"), tls.client());
+        REQUIRE_MESSAGE(c.connected(), c.tls_error());
+        CHECK(c.alpn() == "http/1.1");
+        REQUIRE(c.send("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n"));
+        const auto r = c.read_response();
+        CHECK(r.status == 404);
+        CHECK(r.header("Content-Type") == "application/json");
+        CHECK(r.body == expected.body);
+        CHECK(
+            r.body ==
+            R"js({"error":{"message":"Invalid URL (GET /nope)","type":"invalid_request_error","param":null,"code":"not_found"}})js");
+        REQUIRE(c.send("POST /echo HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello"));
+        const auto again = c.read_response();
+        CHECK(again.status == 200);
+        CHECK(again.body == "hello");
+        {
+            TestClient strict(f.port("https"), TlsClient{.ca_path = tls.cert.cert_path, .strict_eof = true});
+            REQUIRE_MESSAGE(strict.connected(), strict.tls_error());
+            REQUIRE(strict.send("GET /echo HTTP/1.1\r\nConnection: close\r\n\r\n"));
+            CHECK(strict.read_response().status == 200);
+            CHECK(strict.wait_closed(slack(seconds(2))) == Closed::eof);  // a bare FIN would be a reset
+            CHECK(strict.close_notify());                                 // close_write() sent it before the FIN
+        }
+
+        TestClient old_tls(f.port("https"), TlsClient{.ca_path = tls.cert.cert_path, .max_version = TLS1_1_VERSION});
+        CHECK_FALSE(old_tls.connected());  // TLS 1.2 minimum
+        CHECK(old_tls.tls_error().rfind("handshake", 0) == 0);
+
+        TestClient h2(f.port("https"), TlsClient{tls.cert.cert_path, "h2"});
+        REQUIRE_MESSAGE(h2.connected(), h2.tls_error());
+        CHECK(h2.alpn().empty());  // no http/1.1 offered: no ALPN answer
+        TestClient none(f.port("https"), TlsClient{tls.cert.cert_path, ""});
+        REQUIRE_MESSAGE(none.connected(), none.tls_error());
+        CHECK(none.alpn().empty());
+    }
+
+    TEST_CASE("tls: both listeners: one request on each, listening and access lines with their schemes") {
+        const Tls tls;
+        Fixture f(test_settings(), {}, tls_listeners(tls, true));
+        const auto bound = f.server().bound();
+        REQUIRE(bound.size() == 2);
+        CHECK(bound[0].first == "https");
+        CHECK(bound[1].first == "http");
+        CHECK(bound[0].second != bound[1].second);
+        {
+            TestClient c(f.port("https"), tls.client());
+            REQUIRE_MESSAGE(c.connected(), c.tls_error());
+            REQUIRE(c.send("GET /inspect HTTP/1.1\r\n\r\n"));
+            const auto r = c.read_response();
+            REQUIRE(r.status == 200);
+            CHECK(body_json(r)["scheme"] == "https");
+        }
+        {
+            TestClient c(f.port("http"));
+            REQUIRE(c.send("GET /inspect HTTP/1.1\r\n\r\n"));
+            const auto r = c.read_response();
+            REQUIRE(r.status == 200);
+            CHECK(body_json(r)["scheme"] == "http");
+        }
+        const auto listening = f.log_of("listening");
+        REQUIRE(listening.size() == 2);
+        CHECK(listening[0].at("scheme") == "https");
+        CHECK(listening[0].at("address") == "127.0.0.1:" + std::to_string(bound[0].second));
+        CHECK(listening[1].at("scheme") == "http");
+        CHECK(listening[1].at("address") == "127.0.0.1:" + std::to_string(bound[1].second));
+        const auto access = f.wait_log("access", 2);
+        REQUIRE(access.size() == 2);
+        // Lines of different connections come in any order.
+        std::vector<std::string> schemes{
+            access[0].at("scheme").get<std::string>(), access[1].at("scheme").get<std::string>()};
+        std::sort(schemes.begin(), schemes.end());
+        CHECK(schemes == std::vector<std::string>{"http", "https"});
+    }
+
+    TEST_CASE("tls: streaming: 100 SSE events in order then the last-chunk; abort() ends with no last-chunk") {
+        const Tls tls;
+        Fixture f(
+            test_settings(),
+            [](srv::Router& r) {
+                r.add("GET", "/sse100", [](const srv::Request&, srv::Response& w) {
+                    CHECK(w.start_sse());
+                    for (int i = 0; i < 100; ++i) {
+                        CHECK(w.sse_event(std::to_string(i)));
+                    }
+                    CHECK(w.finish());
+                });
+                r.add("GET", "/abort", [](const srv::Request&, srv::Response& w) {
+                    CHECK(w.start_chunked(200, "text/plain"));
+                    CHECK(w.write("x"));
+                    w.abort();
+                });
+            },
+            tls_listeners(tls));
+        {
+            TestClient c(f.port(), tls.client());
+            REQUIRE_MESSAGE(c.connected(), c.tls_error());
+            REQUIRE(c.send("GET /sse100 HTTP/1.1\r\n\r\n"));
+            const auto r = c.read_response();
+            CHECK(r.status == 200);
+            CHECK(r.header("Content-Type") == "text/event-stream");
+            CHECK(r.complete);  // the last-chunk came
+            std::string expected;
+            for (int i = 0; i < 100; ++i) {
+                expected += "data: " + std::to_string(i) + "\n\n";
+            }
+            CHECK(r.body == expected);
+            CHECK(r.chunks.size() == 100);
+        }
+        {
+            TestClient c(f.port(), tls.client());
+            REQUIRE_MESSAGE(c.connected(), c.tls_error());
+            REQUIRE(c.send("GET /abort HTTP/1.1\r\n\r\n"));
+            CHECK(
+                c.read_raw(seconds(3)) ==
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n");
+        }
+    }
+
+    TEST_CASE("tls: disconnect: wait() sees a TLS client's close; a client that never reads fails a write") {
+        const Tls tls;
+        Probe waiting, flood;
+        Fixture f(
+            test_settings(),
+            [&](srv::Router& r) {
+                add_wait_route(r, waiting);
+                add_flood_route(r, flood);
+            },
+            tls_listeners(tls));
+        {
+            TestClient c(f.port(), tls.client());
+            REQUIRE_MESSAGE(c.connected(), c.tls_error());
+            REQUIRE(c.send("GET /wait HTTP/1.1\r\n\r\n"));
+            REQUIRE(waiting.wait_entered());
+            std::this_thread::sleep_for(milliseconds(20));  // into wait()
+            const auto t0 = Clock::now();
+            c.close();
+            REQUIRE(waiting.wait_result());
+            CHECK(*waiting.result == srv::Wake::gone);
+            CHECK(duration<double>(waiting.returned - t0).count() <= slack_s(0.2));
+        }
+        {
+            TestClient c(f.port(), tls.client(), 4096);
+            REQUIRE_MESSAGE(c.connected(), c.tls_error());
+            REQUIRE(c.send("GET /flood HTTP/1.1\r\n\r\n"));
+            REQUIRE(flood.wait_result());
+            CHECK(flood.failing_write_s >= 0.29);
+            CHECK(flood.failing_write_s <= 0.3 + slack_s(0.2));
+        }
+    }
+
+    TEST_CASE("tls: handshake failures: silence, plain HTTP and an untrusted cert drop the connection, not the slot") {
+        const Tls tls;
+        const TempDir other_dir;
+        const TestCert other = make_test_cert(other_dir, "other");
+        auto s = test_settings();
+        s.connections = 1;  // a leaked slot would refuse the next client
+        Fixture f(s, {}, tls_listeners(tls));
+        // Each probe retries while the slot is still held by the connection before it: then the answer is
+        // HTTP's plain-text 503, sent before any TLS.
+        const auto until = Clock::now() + slack(seconds(2));
+        const auto busy = [&until](const std::string& got) {
+            return got.rfind("HTTP/1.1 503", 0) == 0 && Clock::now() < until;
+        };
+        for (;;) {
+            TestClient silent(f.port());
+            REQUIRE(silent.connected());
+            const auto t0 = Clock::now();
+            const std::string got = silent.read_raw(slack(seconds(2)));  // until the server closes
+            const double took = seconds_since(t0);
+            if (busy(got)) {
+                continue;
+            }
+            CAPTURE(took);
+            CHECK(got.empty());
+            CHECK(took >= 0.19);
+            CHECK(took <= 0.2 + slack_s(0.1));
+            break;
+        }
+        CHECK(served_soon(f, tls));
+        for (;;) {
+            TestClient plain(f.port());
+            REQUIRE(plain.send("GET /echo HTTP/1.1\r\nHost: x\r\n\r\n"));
+            const std::string got = plain.read_raw(slack(seconds(2)));  // a TLS alert at most, then the close
+            if (busy(got)) {
+                continue;
+            }
+            CHECK(got.find("HTTP/") == std::string::npos);
+            CHECK(plain.wait_closed(slack(seconds(1))) != Closed::open);
+            break;
+        }
+        CHECK(served_soon(f, tls));
+        for (;;) {
+            TestClient wrong(f.port(), TlsClient{other.cert_path});
+            CHECK_FALSE(wrong.connected());
+            if (wrong.tls_error().find("wrong version number") != std::string::npos && Clock::now() < until) {
+                continue;  // the plain-text 503 of a busy slot
+            }
+            CHECK(wrong.tls_error().find("certificate verify failed") != std::string::npos);
+            break;
+        }
+        CHECK(served_soon(f, tls));
+
+        const auto failed = f.wait_log("tls_handshake_failed", 3);
+        REQUIRE(failed.size() >= 3);
+        CHECK(failed[0].at("reason") == "timeout");
+        for (const auto& l : failed) {
+            CHECK(l.at("client").get<std::string>().rfind("127.0.0.1:", 0) == 0);
+            CHECK_FALSE(l.at("reason").get<std::string>().empty());
+        }
+        for (const auto& a : f.log_of("access")) {  // only the served clients' (and a busy slot's 503s)
+            if (a.at("status") == 503) {
+                CHECK(a.at("error_code") == "server_is_overloaded");
+            } else {
+                CHECK(a.at("path") == "/echo");
+                CHECK(a.at("status") == 200);
+            }
+        }
+    }
+
+    TEST_CASE("tls: stop: close_all() during a TLS stream and during a pending handshake returns within 1 s") {
+        const Tls tls;
+        {
+            Probe probe;
+            Fixture f(
+                test_settings(),
+                [&probe](srv::Router& r) {
+                    r.add("GET", "/forever", [&probe](const srv::Request&, srv::Response& w) {
+                        w.start_sse();
+                        probe.enter(w);
+                        for (int i = 0; i < 2000 && w.sse_event("tick"); ++i) {  // bounded at 20 s
+                            std::this_thread::sleep_for(milliseconds(10));
+                        }
+                        probe.done(srv::Wake::gone);
+                    });
+                },
+                tls_listeners(tls));
+            TestClient c(f.port(), tls.client());
+            REQUIRE_MESSAGE(c.connected(), c.tls_error());
+            REQUIRE(c.send("GET /forever HTTP/1.1\r\n\r\n"));
+            REQUIRE(probe.wait_entered());
+            CHECK(c.read_response(milliseconds(300)).status == 200);
+            const auto t0 = Clock::now();
+            f.server().close_all();
+            CHECK(seconds_since(t0) < slack_s(1.0));
+            CHECK(probe.result.has_value());  // close_all joined the handler's thread
+        }
+        {
+            auto s = test_settings();
+            s.header_timeout = duration<double>(5);  // only the interrupt can end the handshake in time
+            Fixture f(s, {}, tls_listeners(tls));
+            TestClient silent(f.port());
+            REQUIRE(silent.connected());
+            std::this_thread::sleep_for(milliseconds(50));  // into SSL_accept
+            const auto t0 = Clock::now();
+            f.server().close_all();
+            CHECK(seconds_since(t0) < slack_s(1.0));
+            CHECK(silent.wait_closed(slack(seconds(1))) != Closed::open);
+            CHECK(f.log_of("tls_handshake_failed").empty());  // an interrupt is not a failure
+        }
+    }
+
+    TEST_CASE("tls: binary: ttiom-server with listen.http and listen.https answers on both, exits 0 on SIGTERM") {
+        const TempDir dir;
+        const TestCert cert = make_test_cert(dir);
+        Subprocess p(
+            {TTIOM_SERVER_BIN,
+             "--set",
+             "listen.http=127.0.0.1:0",
+             "--set",
+             "listen.https=127.0.0.1:0",
+             "--set",
+             "tls.cert=" + cert.cert_path,
+             "--set",
+             "tls.key=" + cert.key_path});
+        p.close_stdin();
+        std::vector<json> listening;
+        for (const std::string scheme : {"\"http\"", "\"https\""}) {
+            const auto line = p.wait_line(
+                Subprocess::Stream::out,
+                [&scheme](const std::string& l) {
+                    return l.find("\"listening\"") != std::string::npos && l.find(scheme) != std::string::npos;
+                },
+                Subprocess::Clock::now() + Subprocess::default_timeout());
+            REQUIRE(line.has_value());
+            listening.push_back(json::parse(line->text));
+        }
+        std::map<std::string, std::uint16_t> ports;
+        for (const auto& l : listening) {
+            const std::string address = l.at("address");
+            REQUIRE(address.rfind("127.0.0.1:", 0) == 0);
+            ports[l.at("scheme")] = static_cast<std::uint16_t>(std::stoi(address.substr(10)));
+        }
+        REQUIRE(ports.size() == 2);
+        {
+            TestClient c(ports.at("https"), TlsClient{cert.cert_path});
+            REQUIRE_MESSAGE(c.connected(), c.tls_error());
+            REQUIRE(c.send("GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            const auto r = c.read_response();
+            CHECK(r.status == 404);
+            CHECK(json::parse(r.body)["error"]["code"] == "not_found");
+        }
+        {
+            TestClient c(ports.at("http"));
+            REQUIRE(c.send("GET /x HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+            CHECK(c.read_response().status == 404);
+        }
+        const auto signalled = Subprocess::Clock::now();
+        p.signal(SIGTERM);
+        const auto f = p.finish(Subprocess::Clock::now() + Subprocess::default_timeout());
+        REQUIRE_FALSE(f.killed);
+        CHECK(f.exit_code == 0);
+        CHECK(f.exited - signalled <= slack(seconds(1)));
+        std::vector<std::string> schemes;
+        for (const auto& l : f.out) {
+            const json j = json::parse(l.text);
+            if (j.at("type") == "access") {
+                schemes.push_back(j.at("scheme"));
+            }
+        }
+        std::sort(schemes.begin(), schemes.end());
+        CHECK(schemes == std::vector<std::string>{"http", "https"});
+    }
+
+    TEST_CASE("tls: binary: a tls.key not matching tls.cert is bad_config, exit 2") {
+        const TempDir dir;
+        const TestCert cert = make_test_cert(dir);
+        const TestCert other = make_test_cert(dir, "other");
+        Subprocess p(
+            {TTIOM_SERVER_BIN,
+             "--set",
+             "listen.https=127.0.0.1:0",
+             "--set",
+             "tls.cert=" + cert.cert_path,
+             "--set",
+             "tls.key=" + other.key_path});
+        p.close_stdin();
+        const auto f = p.finish(Subprocess::Clock::now() + Subprocess::default_timeout());
+        REQUIRE_FALSE(f.killed);
+        CHECK(f.exit_code == 2);
+        REQUIRE(f.out.size() == 2);
+        const json e = json::parse(f.out[1].text);
+        CHECK(e.at("type") == "error");
+        CHECK(e.at("code") == "bad_config");
+        CHECK(e.at("key") == "tls.key");
+    }
+}

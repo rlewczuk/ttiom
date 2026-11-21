@@ -19,10 +19,6 @@ namespace {
 
 constexpr double p_s = 0.2;  // test_settings(): header and idle timeouts
 
-double seconds_since(Clock::time_point t) { return duration<double>(Clock::now() - t).count(); }
-
-double slack_s(double s) { return duration<double>(slack(duration<double>(s))).count(); }
-
 }  // namespace
 
 TEST_SUITE("http") {

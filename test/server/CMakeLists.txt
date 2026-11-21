@@ -18,6 +18,7 @@ target_link_libraries(ttiom_fake_engine PRIVATE ttiom_protocol nlohmann_json::nl
 
 # The server's tests (003-SERVER), one executable shared by every server Sub-issue.
 add_executable(test_server
+        handler_probe.hpp
         http_fixture.hpp
         spec_keys.hpp
         test_client.cpp
@@ -33,6 +34,9 @@ add_executable(test_server
         test_http_server.cpp
         test_http_writers.cpp
         test_log.cpp
+        test_tls.cpp
+        tls_cert.cpp
+        tls_cert.hpp
 )
 
 # The process cases run build/ttiom-server through test/support/subprocess.hpp (from ttiom_test_main).
@@ -55,3 +59,4 @@ target_link_libraries(test_server
 ttiom_add_test(NAME host_server_config COMMAND test_server --test-suite=config LABEL host)
 ttiom_add_test(NAME host_server_http COMMAND test_server --test-suite=http LABEL host)
 ttiom_add_test(NAME host_fake_engine COMMAND test_server --test-suite=fake_engine LABEL host)
+ttiom_add_test(NAME host_server_tls COMMAND test_server --test-suite=tls LABEL host)

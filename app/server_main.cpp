@@ -17,6 +17,7 @@
 #include "server/config.hpp"
 #include "server/http_server.hpp"
 #include "server/log.hpp"
+#include "server/tls.hpp"
 
 namespace {
 
@@ -88,6 +89,15 @@ int run(int argc, char** argv, Log& fatal) {
         fatal.error("bad_config", e.what(), {{"key", e.key()}});
         return 2;
     }
+    std::optional<ttiom::server::TlsContext> tls;  // outlives the Server
+    if (!config->get_string("listen.https").empty()) {
+        try {
+            tls.emplace(ttiom::server::TlsContext::load(config->get_string("tls.cert"), config->get_string("tls.key")));
+        } catch (const ttiom::server::ConfigError& e) {
+            fatal.error("bad_config", e.what(), {{"key", e.key()}});
+            return 2;
+        }
+    }
     // Blocked before any thread exists, so every thread inherits the mask and only sigwait below takes them.
     sigset_t stop_signals;
     sigemptyset(&stop_signals);
@@ -96,7 +106,13 @@ int run(int argc, char** argv, Log& fatal) {
     pthread_sigmask(SIG_BLOCK, &stop_signals, nullptr);
     std::optional<ttiom::server::Server> server;
     try {
-        server.emplace(log, std::move(settings), ttiom::server::Router{}, ttiom::server::http_listeners(*config));
+        auto listeners = ttiom::server::http_listeners(*config);
+        if (tls) {
+            for (auto& l : ttiom::server::https_listeners(*config, *tls, log)) {
+                listeners.push_back(std::move(l));
+            }
+        }
+        server.emplace(log, std::move(settings), ttiom::server::Router{}, std::move(listeners));
     } catch (const ttiom::server::BindError& e) {
         log.error("bind_failed", e.what(), {{"address", e.address()}});
         return 1;

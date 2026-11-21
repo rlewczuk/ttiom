@@ -22,6 +22,8 @@ add_library(ttiom_server STATIC
         response.hpp
         router.cpp
         router.hpp
+        tls.cpp
+        tls.hpp
         transport.cpp
         transport.hpp
         ${PROJECT_SOURCE_DIR}/src/engine/build_info.hpp

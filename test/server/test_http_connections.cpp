@@ -6,13 +6,11 @@
 #include <doctest/doctest.h>
 
 #include <chrono>
-#include <condition_variable>
 #include <memory>
-#include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
 
+#include "handler_probe.hpp"
 #include "http_fixture.hpp"
 
 using namespace ttiom::test::server;  // NOLINT(google-build-using-namespace): the test's own support
@@ -20,65 +18,6 @@ namespace srv = ttiom::server;
 using std::chrono::duration;
 using std::chrono::milliseconds;
 using std::chrono::seconds;
-
-namespace {
-
-double seconds_since(Clock::time_point t) { return duration<double>(Clock::now() - t).count(); }
-double slack_s(double s) { return duration<double>(slack(duration<double>(s))).count(); }
-
-// A handler's progress, shared with the test thread.
-struct Probe {
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool entered = false;
-    std::shared_ptr<srv::Waker> waker;
-    std::optional<srv::Wake> result;
-    Clock::time_point returned;
-    double failing_write_s = -1;
-    bool wrote_false = false;
-
-    void enter(srv::Response& w) {
-        const std::lock_guard<std::mutex> lock(mutex);
-        entered = true;
-        waker = w.waker();
-        cv.notify_all();
-    }
-    void done(srv::Wake w) {
-        const std::lock_guard<std::mutex> lock(mutex);
-        result = w;
-        returned = Clock::now();
-        cv.notify_all();
-    }
-    bool wait_entered() {
-        std::unique_lock<std::mutex> lock(mutex);
-        return cv.wait_for(lock, slack(seconds(3)), [&] { return entered; });
-    }
-    bool wait_result() {
-        std::unique_lock<std::mutex> lock(mutex);
-        return cv.wait_for(lock, slack(seconds(12)), [&] { return result.has_value(); });
-    }
-    void reset() {
-        const std::lock_guard<std::mutex> lock(mutex);
-        entered = false;
-        waker.reset();
-        result.reset();
-    }
-};
-
-// GET /wait?<seconds>: wait(now + seconds), then a short reply unless gone.
-void add_wait_route(srv::Router& r, Probe& probe) {
-    r.add("GET", "/wait", [&probe](const srv::Request& q, srv::Response& w) {
-        probe.enter(w);
-        const double s = q.query.empty() ? 10.0 : std::stod(q.query);
-        const auto res = w.wait(Clock::now() + std::chrono::duration_cast<Clock::duration>(duration<double>(s)));
-        probe.done(res);
-        if (res != srv::Wake::gone) {
-            w.send(200, "text/plain", res == srv::Wake::woken ? "woken" : "deadline");
-        }
-    });
-}
-
-}  // namespace
 
 TEST_SUITE("http") {
     TEST_CASE("http: disconnect: wait() sees a close or reset, a wake and its deadline") {
@@ -151,22 +90,7 @@ TEST_SUITE("http") {
 
     TEST_CASE("http: disconnect: a write to a client that never reads fails within send_timeout_s") {
         Probe probe;
-        Fixture f(test_settings(), [&](srv::Router& r) {
-            r.add("GET", "/flood", [&probe](const srv::Request&, srv::Response& w) {
-                w.start_chunked(200, "application/octet-stream");
-                const std::string piece(64 * 1024, 'f');
-                for (int i = 0; i < 1024; ++i) {  // bounded at 64 MiB
-                    const auto t0 = Clock::now();
-                    if (!w.write(piece)) {
-                        const std::lock_guard<std::mutex> lock(probe.mutex);
-                        probe.failing_write_s = seconds_since(t0);
-                        probe.wrote_false = true;
-                        break;
-                    }
-                }
-                probe.done(srv::Wake::gone);
-            });
-        });
+        Fixture f(test_settings(), [&](srv::Router& r) { add_flood_route(r, probe); });
         TestClient c(f.port(), 4096);
         REQUIRE(c.send("GET /flood HTTP/1.1\r\n\r\n"));
         REQUIRE(probe.wait_result());

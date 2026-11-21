@@ -302,19 +302,25 @@ TEST_CASE("smoke") {
 }
 
 // MODEL's cases (002-ENGINE/ENGINE/MODEL acceptance.md, Model entries): each waits for cache_loaded before its
-// first request and accepts only the Host Variant lock's warning.
+// first request (cancel also for host_cache_loaded) and accepts only the Host Variant lock's warning.
 namespace {
 
-bool wait_cache_loaded(Subprocess& p) {
+// The stderr event `type` so far or until `deadline` (wait_line rescans every line kept, so waits in a row may come
+// in any order).
+bool wait_err_event(Subprocess& p, const std::string& type, Subprocess::Clock::time_point deadline) {
     return p
         .wait_line(
             Subprocess::Stream::err,
-            [](const std::string& t) {
+            [&](const std::string& t) {
                 const json j = json::parse(t, nullptr, false);
-                return j.is_object() && j.value("type", "") == "cache_loaded";
+                return j.is_object() && j.value("type", "") == type;
             },
-            Subprocess::Clock::now() + std::chrono::seconds(1200))
+            deadline)
         .has_value();
+}
+
+bool wait_cache_loaded(Subprocess& p) {
+    return wait_err_event(p, "cache_loaded", Subprocess::Clock::now() + std::chrono::seconds(1200));
 }
 
 void check_only_reader_warning(const EngineRun& r) {
@@ -489,6 +495,8 @@ TEST_CASE("learned") {
 
 // Run (test/engine/CMakeLists.txt has its time and bytes): TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv \
 //   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_cancel$'
+// MODEL's cancel mid-prefill (ends within 1.5 chunks, 0 tokens, before P), timed from B's own first chunk rather than
+// P/2 of A's: A's prefill is cold (kernel compiles, page cache), about 2.3x B's, so a P/2 timer came after B's end.
 TEST_CASE("cancel") {
     const std::filesystem::path model = model_dir_or_skip();
     const auto t0 = std::filesystem::file_time_type::clock::now();
@@ -499,42 +507,73 @@ TEST_CASE("cancel") {
     json a{{"type", "generate"}, {"id", "a"}, {"tokens", prompt}, {"temperature", 0}, {"max_tokens", 1}};
     json b = a;
     b["id"] = "b";  // Decision 5: a late cancel ends B after 1 token, not at the context end
-    bool loaded = false, b_before_cancel = false, finals = false;
-    double prefill_ms = 0, chunk_ms = 0, after_cancel_ms = 0, after_b_ms = 0;
-    const EngineRun r =
-        run_engine({"--model-dir", model.string()}, {}, kept.dir, kRunTimeout, {.before_requests = [&](Subprocess& p) {
-                       const auto chunk = config_of(p).at("prefill.chunk_tokens").get<std::int64_t>();
-                       const std::int64_t chunks = (8192 + chunk - 1) / chunk;
-                       loaded = wait_cache_loaded(p);
-                       p.write(a.dump() + "\n");
-                       const auto fa = wait_final(p, "a", deadline);
-                       if (!fa) {
-                           return;
-                       }
-                       prefill_ms = json::parse(fa->text).value("/timings/prefill_ms"_json_pointer, 0.0);
-                       chunk_ms = prefill_ms / static_cast<double>(chunks);
-                       const auto tb = Subprocess::Clock::now();
-                       p.write(b.dump() + "\n");
-                       const auto half = std::chrono::duration_cast<Subprocess::Clock::duration>(
-                           std::chrono::duration<double, std::milli>(prefill_ms / 2));
-                       b_before_cancel = wait_final(p, "b", tb + half).has_value();  // drains both pipes while it waits
-                       const auto tc = Subprocess::Clock::now();
-                       p.write(json{{"type", "cancel"}, {"id", "b"}}.dump() + "\n");
-                       const auto fb = wait_final(p, "b", deadline);
-                       if (!fb) {
-                           return;
-                       }
-                       after_cancel_ms = ms_between(tc, fb->at);
-                       after_b_ms = ms_between(tb, fb->at);
-                       p.write(greedy("c", 16).dump() + "\n");
-                       finals = wait_final(p, "c", deadline).has_value();
-                   }});
+    // B's progress line: its admission one (prefilled 0) or its first after a prefill chunk (prefilled > 0).
+    const auto b_progress = [&](Subprocess& p, bool after_chunk) {
+        return p.wait_line(
+            Subprocess::Stream::out,
+            [&](const std::string& t) {
+                const json j = json::parse(t, nullptr, false);
+                if (!j.is_object() || j.value("type", "") != "progress" || j.value("id", "") != "b") {
+                    return false;
+                }
+                return after_chunk == (j.value("prefilled", std::int64_t{0}) > 0);
+            },
+            deadline);
+    };
+    bool loaded = false, b_admitted = false, b_before_cancel = false, finals = false;
+    std::int64_t chunks = 0, b_prefilled = 0, b_prompt_tokens = 0;
+    double prefill_ms = 0, chunk_a_ms = 0, chunk_ms = 0, after_cancel_ms = 0, after_b_ms = 0;
+    const EngineRun r = run_engine(
+        {"--model-dir", model.string()}, {}, kept.dir, kRunTimeout, {.before_requests = [&](Subprocess& p) {
+            const auto chunk = config_of(p).at("prefill.chunk_tokens").get<std::int64_t>();
+            chunks = (8192 + chunk - 1) / chunk;
+            // A's prefill must not join the Host Cache's fill (docs/engine.md § Startup, step 6).
+            loaded = wait_err_event(p, "cache_loaded", deadline) && wait_err_event(p, "host_cache_loaded", deadline);
+            p.write(a.dump() + "\n");
+            const auto fa = wait_final(p, "a", deadline);
+            if (!fa) {
+                return;
+            }
+            prefill_ms = json::parse(fa->text).value("/timings/prefill_ms"_json_pointer, 0.0);
+            chunk_a_ms = prefill_ms / static_cast<double>(chunks);  // cold: kernel compiles, page cache
+            const auto tb = Subprocess::Clock::now();
+            p.write(b.dump() + "\n");
+            // The cancel goes in as soon as B's first chunk is out, so it lands while the next one runs
+            // (the engine checks cancels at step boundaries); C is that first, warm, chunk of B's own.
+            const auto admitted = b_progress(p, false);
+            const auto first = b_progress(p, true);
+            if (!admitted || !first) {
+                return;
+            }
+            const auto tc = Subprocess::Clock::now();
+            p.write(json{{"type", "cancel"}, {"id", "b"}}.dump() + "\n");
+            b_admitted = true;
+            const json fj = json::parse(first->text);
+            b_prefilled = fj.at("prefilled").get<std::int64_t>();
+            b_prompt_tokens = fj.at("prompt_tokens").get<std::int64_t>();
+            chunk_ms = ms_between(admitted->at, first->at);
+            const auto fb = wait_final(p, "b", deadline);
+            if (!fb) {
+                return;
+            }
+            b_before_cancel = fb->at < tc;
+            after_cancel_ms = ms_between(tc, fb->at);
+            after_b_ms = ms_between(tb, fb->at);
+            p.write(greedy("c", 16).dump() + "\n");
+            finals = wait_final(p, "c", deadline).has_value();
+        }});
     MESSAGE(
         "engine_cancel: P ",
         prefill_ms,
-        " ms, C ",
+        " ms, C_A ",
+        chunk_a_ms,
+        " ms (A's P / ",
+        chunks,
+        "), C ",
         chunk_ms,
-        " ms; B's final ",
+        " ms (B's first chunk, to prefilled ",
+        b_prefilled,
+        "); B's final ",
         after_cancel_ms,
         " ms after the cancel, ",
         after_b_ms,
@@ -544,11 +583,15 @@ TEST_CASE("cancel") {
         r.seconds,
         " s");
     CHECK(loaded);
+    CHECK(b_admitted);
+    CHECK(b_prefilled > 0);
+    CHECK(b_prefilled < b_prompt_tokens);  // the cancel came mid-prompt
+    CHECK(chunks >= 3);
     CHECK_FALSE(b_before_cancel);
     CHECK(finals);
     CHECK(r.exit_code == 0);
     check_no_failure(r);
-    check_only_reader_warning(r);
+    check_only_reader_warning(r);  // a late cancel's unknown_cancel fails here
     const json fa = r.final_of("a"), fb = r.final_of("b"), fc = r.final_of("c");
     REQUIRE(fa.is_object());
     REQUIRE(fb.is_object());

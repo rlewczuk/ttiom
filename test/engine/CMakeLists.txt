@@ -142,14 +142,12 @@ ttiom_add_test(NAME engine_score COMMAND test_engine_model --test-case=score
 # 002-ENGINE/ENGINE/TEST-WRITES-NEGATIVE-ENTRY.
 ttiom_add_test(NAME engine_learned COMMAND test_engine_model --test-case=learned
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
-# MODEL: A, B cancelled at P/2 of its 8,192-token prefill, then C.
+# MODEL: A after host_cache_loaded, B cancelled as soon as its first prefill chunk is out, then C.
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_cancel$'
-# 250.9 s of device time (2026-11-08; A's prefill 121 s with cold kernel compiles, C 30.4 s, B's final 27.8 s
-# after the cancel; load 0.5-11.1, I/O full avg60 3.9 at start, up to 19 from the run's own model reads), 76 MiB
-# written: 0 by the case, 56 MiB of a cold kernel compile's temporaries, 31 MiB of tt-metal's kernel cache,
-# 3.0 MiB of its logs, by the accounting before 002-ENGINE/ENGINE/TEST-WRITES-NEGATIVE-ENTRY, whose
-# kernel-compile line also held build/ttiom's logs: these figures count the logs twice.
+# 273.2 s of device time (2026-11-21; warm kernel cache; A's prefill 69.9 s, B's first chunk C 15.9 s, B's final
+# 14.3 s after the cancel; load 11.8-12.9, I/O full avg60 1.4 at start, 4.9 at the end), 5.0 MiB written: 0.7 MiB
+# by the case, 4.3 MiB of tt-metal's logs.
 ttiom_add_test(NAME engine_cancel COMMAND test_engine_model --test-case=cancel
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # DEVICE-BACKEND: four staggered requests at sessions=4 × 16K, the 1,000-token one alone, then 32 × 128K under

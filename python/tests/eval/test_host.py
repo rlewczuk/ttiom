@@ -48,3 +48,38 @@ def test_memlock_ok():
     assert not memlock_ok(config(False))
     assert not memlock_ok({"type": "config", "config": {}})
     assert not memlock_ok({})
+
+
+def _write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def test_load1_and_io_full(tmp_path):
+    _write(tmp_path / "loadavg", "15.99 12.00 10.50 3/1200 4242\n")
+    _write(
+        tmp_path / "pressure" / "io",
+        "some avg10=7.00 avg60=6.00 avg300=1.00 total=100\nfull avg10=2.50 avg60=4.99 avg300=0.50 total=50\n",
+    )
+    assert host.load1(tmp_path) == 15.99
+    assert host.io_full(tmp_path) == (2.5, 4.99)
+    assert host.load1(tmp_path / "missing") is None
+    assert host.io_full(tmp_path / "missing") == (None, None)
+    _write(tmp_path / "pressure" / "io", "some avg10=7.00 avg60=6.00 avg300=1.00 total=100\n")
+    assert host.io_full(tmp_path) == (None, None)
+
+
+def test_meminfo_in_bytes(tmp_path):
+    _write(tmp_path / "meminfo", "MemTotal:       1000 kB\nCached:          250 kB\nHugePages_Total:       4\n")
+    assert host.meminfo(tmp_path) == {"MemTotal": 1024000, "Cached": 256000, "HugePages_Total": 4}
+    assert host.meminfo(tmp_path / "missing") is None
+
+
+def test_nvme_temps_per_controller(tmp_path):
+    _write(tmp_path / "class" / "nvme" / "nvme1" / "hwmon3" / "temp1_input", "51850\n")
+    _write(tmp_path / "class" / "nvme" / "nvme0" / "hwmon2" / "temp1_input", "44850\n")
+    (tmp_path / "class" / "nvme" / "nvme2").mkdir()  # no hwmon
+    temps = host.nvme_temps(tmp_path)
+    assert temps == {"nvme0": 44.85, "nvme1": 51.85}
+    assert list(temps) == ["nvme0", "nvme1"]
+    assert host.nvme_temps(tmp_path / "missing") is None

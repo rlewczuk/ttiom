@@ -45,10 +45,37 @@ def host_facts(memlock_ok: bool) -> dict:
     }
 
 
+def machine(session: Session, name: str) -> dict | None:
+    """The machine states of config `name`'s engine runs: the first run's start, the last run's end, and each run's."""
+    runs = [r.machine for r in session.records if r.name == name and r.machine is not None]
+    if not runs:
+        return None
+    return {"start": runs[0]["start"], "end": runs[-1]["end"], "per_run": runs}
+
+
+def _machine_line(name: str, m: dict) -> str:
+    start, end = m["start"], m["end"]
+
+    def pair(key: str, fmt: str, scale: float = 1) -> str:
+        return "→".join("n/a" if s.get(key) is None else format(s[key] / scale, fmt) for s in (start, end))
+
+    def hottest(s: dict) -> str:
+        temps = s.get("nvme_temp_c")
+        return f"{max(temps.values()):.0f}" if temps else "n/a"
+
+    wait = "n/a" if start.get("gate_wait_s") is None else f"{start['gate_wait_s']:.1f}"
+    return (
+        f"- machine {name}: load1 {pair('load1', '.2f')}, io full avg60 {pair('io_full_avg60', '.2f')}, "
+        f"Cached {pair('cached', '.1f', 2**30)} GiB, NVMe max {hottest(start)}→{hottest(end)} °C, "
+        f"cold {'true' if start.get('cold') else 'false'}, gate wait {wait} s"
+    )
+
+
 def write_report(session: Session, configs: list[dict], headline: dict, table: list[str]) -> dict:
     """configs: [{name, config, results}]; headline: the history line's numbers; table: the kind's summary.md lines.
     Commits come from the first engine run's config event. Returns the summary."""
     build = session.records[0].config["build"]
+    configs = [{**c, "machine": machine(session, c["name"])} for c in configs]
     summary = {
         "kind": session.kind,
         "started": session.started.isoformat(),
@@ -75,6 +102,7 @@ def write_report(session: Session, configs: list[dict], headline: dict, table: l
         f"- host {h['cpu']}, {h['ram_gib']} GiB, PCIe {pcie}, Host Cache {'locked' if h['memlock_ok'] else 'unlocked'}",
         f"- overrides: {' '.join(session.overrides) or 'none'}",
         f"- engine: `{summary['engine_cmd']}`",
+        *(_machine_line(c["name"], c["machine"]) for c in configs if c["machine"] is not None),
         "",
         *table,
     ]

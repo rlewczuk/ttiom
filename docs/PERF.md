@@ -73,6 +73,18 @@ SYNC's runs (2026-11-09, ttiom on the RelWithDebInfo packages 9d0df20ca0, one en
 | `20261109-073759-speed` | L2 from preallocated bytes | 0.687 | 9.15 | 80 | 40 | 1 | 2 | 132.15 | 3.52 |
 | `20261109-074333-speed` | L2 and L3 skip | 0.638 | 9.15 | 61.58 | 40 | 1 | 2 | 113.73 | 3.52 |
 
+## Benchmark harness (`ttiom-eval matrix`, `abba`)
+
+### Cold cache and the quiet gate
+
+`--cold` (every `ttiom-eval` command; `matrix` and `abba` always) prepares each engine start (`python/src/ttiom/eval/hygiene.py`):
+
+- **Gate first.** It waits for a quiet machine: `load1` < 16, `/proc/pressure/io` `full avg60` < 5 (an unreadable value is not quiet) and no busy process, polled every 30 s with a `ttiom-eval: gate: waiting (…)` line on stderr at the first busy check and every 5 min. After 30 min without a quiet check it gives up: `ttiom-eval: error: gate_timeout: …` (the last load, I/O pressure and first busy process), exit 1, no engine started, no report.
+- **Candidates**, by `/proc/<pid>/cmdline`: argv[0] under a directory named `build*`, `cmake --build`, or a program named `ttiom-eval`, `device-run`, `quickcheck`, `fullcheck`, `ctest`, `pytest`, `ninja`, `cc1plus`, `clang++`, `g++`, `c++`, `ttiom-convert`, `apt-get` or `dpkg` (argv[1]'s name when argv[0] is `sh`, `bash`, `env` or `python*`). The tool's own ancestors and descendants never count. A candidate is **busy** unless every process of its tree is neither running (`R`) nor in disk sleep (`D`) and is a wrapper (`sh`, `bash`, `uv`, `python`, `python3`, `ttiom-eval`, `device-run`, `quickcheck`, `fullcheck`, `ctest`, `flock`, `sleep`, `timeout`): a `device-run` waiting in `flock` is idle, a `build/ttiom` or `ninja` is busy even when sleeping.
+- **Then the drop.** `POSIX_FADV_DONTNEED` on every regular file under the Model Directory (each inode once, directory symlinks not followed), so pages another job read during the wait go too. Unprivileged: no `drop_caches`, and pages of files elsewhere (the build, the checkout) stay. Under `--fake` nothing is dropped.
+- The gate and the drop come before the run's deadline, so a wait never eats `--timeout`.
+- **`machine`**, per config in `summary.json`: `start` (the first run's), `end` (the last run's) and `per_run` [{`start`, `end`}]. Each state has `time`, `load1`, `io_full_avg10`, `io_full_avg60`, `cached` (bytes, `/proc/meminfo` `Cached`) and `nvme_temp_c` ({`nvme0`: °C, …}), null when unread; `start` adds `cold`, `gate_wait_s`, `fadvised_files` and `fadvised_bytes` (null without `--cold`). `end` is read after the engine's exit. `summary.md` has one `- machine <config>:` line with the start→end values. Only these two states are recorded: a run that becomes noisy midway is not detected.
+
 ## Overlap gap (`scripts/overlap-gap`)
 
 _Measured the retired Native Form Hot path (RETIRE-NATIVE)._

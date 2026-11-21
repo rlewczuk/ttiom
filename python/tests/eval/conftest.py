@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from ttiom.eval import hygiene
+
 ROOT = Path(__file__).resolve().parents[3]
 ENGINE = ROOT / "build" / "ttiom"
 SKIP_REASON = "build/ttiom is missing: build it first"
@@ -71,6 +73,19 @@ for line in sys.stdin:
                       "completion_tokens": 257, "timings": {"prefill_tok_s": 1.0}, "stats": stats}), flush=True)
 sys.exit(1)
 """
+# Answers every generate as `ttiom-eval speed` needs (257 tokens, a final with timings and a minimal breakdown), then
+# exits 0 at EOF.
+SPEED = """
+stats = {"routed_picks": 2, "hot_picks": 1, "promotions": 0, "promotion_failures": 0, "evictions": 0}
+breakdown = {"prefill": {"total_ms": 10.0, "steps": 1}, "decode": {"total_ms": 256.0, "steps": 256}}
+for line in sys.stdin:
+    req = json.loads(line)
+    for i in range(257):
+        print(json.dumps({"type": "token", "id": req["id"], "token": 3, "text": "a", "ms": 1.0}), flush=True)
+    print(json.dumps({"type": "final", "id": req["id"], "finish_reason": "length", "prompt_tokens": len(req["tokens"]),
+                      "completion_tokens": 257, "timings": {"prefill_tok_s": 1.0, "breakdown": breakdown},
+                      "stats": stats}), flush=True)
+"""
 # Never answers a request.
 SILENT = """
 for line in sys.stdin:
@@ -82,3 +97,14 @@ def write_stub(path: Path, body: str, head: str = STUB_HEAD) -> Path:
     path.write_text(f"#!{sys.executable}\n{head}{body}")
     path.chmod(0o755)
     return path
+
+
+def marker_head(marker: Path) -> str:
+    """STUB_HEAD that first creates `marker`, to show the stub was started."""
+    return f"open({str(marker)!r}, 'w').close()\n{STUB_HEAD}"
+
+
+@pytest.fixture
+def quiet_machine(monkeypatch):
+    """hygiene.check always quiet, with no busy process, so --cold tests do not depend on the machine's load."""
+    monkeypatch.setattr(hygiene, "check", lambda proc=None, sys=None, pid=None: hygiene.Check(True, {}, []))

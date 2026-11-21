@@ -9,7 +9,7 @@ from pathlib import Path
 
 from ttiom import paths
 from ttiom.client import EngineError, RequestError
-from ttiom.eval import batch, quality, repro, speed
+from ttiom.eval import batch, hygiene, quality, repro, speed
 from ttiom.eval.runs import RunError
 
 
@@ -62,6 +62,9 @@ def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int) -> No
         help=f"per engine job (device-run's limit; lock waits come on top; default {timeout_s})",
     )
     parser.add_argument("--fake", action="store_true", help="the fake backend, without device-run (tests)")
+    parser.add_argument(
+        "--cold", action="store_true", help="before each engine: wait for a quiet machine, drop the model's pages"
+    )
 
 
 COMMANDS: dict[str, Command] = {
@@ -116,6 +119,7 @@ def main(argv: list[str] | None = None) -> int:
         return e.code if isinstance(e.code, int) else 2
     try:
         return COMMANDS[args.command].run(args)
-    except (EngineError, RequestError, RunError, ValueError, OSError, paths.PathNotSet) as e:  # OSError: TimeoutError
+    # OSError: TimeoutError too
+    except (EngineError, RequestError, RunError, ValueError, OSError, paths.PathNotSet, hygiene.GateTimeout) as e:
         print(f"ttiom-eval: error: {e}", file=sys.stderr)
         return 1

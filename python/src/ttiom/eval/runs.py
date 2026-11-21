@@ -12,12 +12,15 @@ from pathlib import Path
 
 from ttiom import paths
 from ttiom.client import Engine, EngineError, build_command
+from ttiom.eval import hygiene
 
 FAKE_VOCAB = 256  # the fake backend's byte ids, after its 3 special tokens
 # Last on every command line, so that neither --set nor --config turns it off (later --set wins).
 FIXED = ("placement.profile.shipped_only", True)
 # device-run waits up to its --wait (600 s) for each of its two locks before its --timeout starts.
 LOCK_WAIT_S = 2 * 600
+# The start state's hygiene keys of a run without --cold.
+NOT_COLD = {"cold": False, "gate_wait_s": None, "fadvised_files": None, "fadvised_bytes": None}
 
 
 class RunError(Exception):
@@ -69,6 +72,7 @@ class Record:
     argv: list[str]
     config: dict  # its config event
     events: list[dict]
+    machine: dict | None = None  # {start, end}: hygiene.prepare's or machine_state's, and machine_state after the exit
 
 
 class Session:
@@ -84,6 +88,7 @@ class Session:
         self.out = args.out or claim_dir(paths.data_dir() / "eval", f"{self.started:%Y%m%d-%H%M%S}-{kind}")
         self.overrides = list(args.set)
         self.timeout_s = args.timeout
+        self.cold = args.cold
         self.records: list[Record] = []
 
     def _options(self, keys: Iterable) -> dict:
@@ -95,6 +100,10 @@ class Session:
             "fake": self.fake,
             "timeout_s": self.timeout_s,
         }
+
+    def hygiene_dirs(self) -> list[Path]:
+        """The directories whose pages --cold drops before each engine: none under --fake."""
+        return [] if self.fake else [self.model_dir]
 
     def budget_s(self) -> int:
         """The client-side deadline of one engine run: --timeout, plus device-run's lock waits outside --fake."""
@@ -108,7 +117,8 @@ class Session:
     def engine(self, name: str, keys: Iterable = ()) -> Iterator[Run]:
         """A fresh engine for configuration `name`, logging to out/name, ready, with its Expert Cache loaded and its
         Host Cache filled; closed at the end, where a non-zero exit is an EngineError. One deadline of budget_s()
-        covers the run."""
+        covers the run; under --cold the quiet gate and the page drop come before it (hygiene.prepare)."""
+        start = hygiene.prepare(self.hygiene_dirs()) if self.cold else hygiene.machine_state() | NOT_COLD
         deadline = time.monotonic() + self.budget_s()
         engine = Engine(**self._options(keys), log_dir=self.out / name)
         run = Run(name, engine, deadline)
@@ -123,7 +133,8 @@ class Session:
         code = engine.close(timeout=run.left())
         if code != 0:
             raise EngineError(code, engine.events[-20:])
-        self.records.append(Record(name, engine.cmd, engine.config, engine.events))
+        end = hygiene.machine_state()
+        self.records.append(Record(name, engine.cmd, engine.config, engine.events, {"start": start, "end": end}))
 
     def memlock_ok(self) -> bool:
         return all(memlock_ok(r.config) for r in self.records)

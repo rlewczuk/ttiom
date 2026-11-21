@@ -322,8 +322,10 @@ TEST_SUITE("mxfp4") {
         CHECK(th::stop_counting_allocations() >= 4);
     }
 
-    // 64 splits × 3 orders and one wave chain: 193 jobs of 4 rows, each slot poisoned whole (18.8 MB) before its
-    // arrival.
+    // 64 splits × 3 orders on a 4-worker pool and one wave chain: 193 jobs of 4 rows, each slot poisoned whole
+    // (18.8 MB) before its arrival, each against the 14-worker pool's all-resident bits. 4 workers, not 14: every wait
+    // in a job spins without yielding, and under CPU load 14 spinners starve the lander thread the job waits on
+    // (6.1-6.9 s at load 28-32 on 14, 3.7-4.8 s on 4; ~1.8 s quiet both).
     TEST_CASE(
         "ascending-id sums: every Host/Offline split and arrival order, and a wave chain, give the all-resident bits") {
         const int layer = 1;
@@ -331,6 +333,7 @@ TEST_SUITE("mxfp4") {
         const std::vector<int> experts = {1, 3, 6, 8, 11, 14};
         auto k = hd::make_mxfp4_kernel(layout(), pool_of(14), kMaxRows);
         const auto want = run(*k, layer, b);
+        auto k4 = hd::make_mxfp4_kernel(layout(), pool_of(4), kMaxRows);
         th::Slots slots(
             {hd::mxfp4_record_bytes, [](int e) { return th::Mxfp4Records::get().record(layer, e); }},
             th::mxfp4_experts);
@@ -353,9 +356,9 @@ TEST_SUITE("mxfp4") {
                 std::atomic<bool> go{false};
                 std::thread t = th::arrive(slots, arrival, rng.next(), go);
                 std::vector<float> y(want.size(), 123.0F);
-                k->start(layer, b.x, b.n_rows, picks, y, -1, {});
+                k4->start(layer, b.x, b.n_rows, picks, y, -1, {});
                 go.store(true, std::memory_order_release);
-                k->wait();
+                k4->wait();
                 t.join();
                 same += th::same_bits(y, want) ? 1 : 0;
                 ++runs;

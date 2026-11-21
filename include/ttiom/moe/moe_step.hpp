@@ -42,6 +42,10 @@ struct MoeOptions {
     perf::Breakdown* breakdown = nullptr;          // the host phases time and count into it; outlives the step
     // The Host Cache fill's end, once, on the fill thread; never once the step's destruction has begun.
     std::function<void(const HostCacheLoadReport&)> host_cache_loaded{};
+    // On the Step Thread, while a layer's Cold wait waits on Host Cache fill reads it joined: once per poll in which
+    // more of them have landed (the step watchdog's progress mark, STEP-WATCHDOG-FILL-JOINS). Never for a layer
+    // without joins.
+    std::function<void()> join_progress{};
 };
 
 struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; counters(session): since its reset

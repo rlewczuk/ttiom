@@ -56,6 +56,12 @@ void Watchdog::begin(const char* call) noexcept {
 
 void Watchdog::end() noexcept { since_ns_.store(0); }
 
+void Watchdog::progress() noexcept {
+    if (since_ns_.load() != 0) {  // only the timed thread stores since_ns_, so no begin or end runs in between
+        since_ns_.store(now_ns());
+    }
+}
+
 void Watchdog::loop(std::vector<int> cpus) {
     // Best effort, as the stdin reader's (REQUESTS decision 9): a narrower cpuset may reject the list.
     if (!cpus.empty() && std::all_of(cpus.begin(), cpus.end(), [](int c) { return c >= 0 && c < CPU_SETSIZE; })) {

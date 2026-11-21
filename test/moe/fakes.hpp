@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -105,6 +106,13 @@ struct World {
         return std::optional<HostCache::State>(HostCache::State::resident);
     };
     std::function<bool(int layer, int expert)> host_failed = [](int, int) { return false; };
+    // FakeHost's landed marks, one per record (40 × 384), all set: a test may clear one and set it later, from any
+    // thread.
+    std::unique_ptr<std::atomic<bool>[]> landed_marks = all_landed();
+    std::atomic<bool>& host_landed(int layer, int expert) {
+        return landed_marks[(static_cast<std::size_t>(layer) * 384) + static_cast<std::size_t>(expert)];
+    }
+    static std::unique_ptr<std::atomic<bool>[]> all_landed();
     std::function<std::uint64_t(int layer, int expert)> host_offset = [](int layer, int expert) {
         return (std::uint64_t{static_cast<std::uint32_t>(layer)} * 384) + static_cast<std::uint32_t>(expert);
     };

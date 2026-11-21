@@ -59,6 +59,11 @@ void fields(V& v, ProgressEvent& e) {
 }
 
 template <class V>
+void fields(V& v, BusyEvent& e) {
+    v("ms", e.ms);
+}
+
+template <class V>
 void fields(V& v, Timings& e) {
     v("queue_ms", e.queue_ms);
     v("tokenize_ms", e.tokenize_ms);
@@ -178,6 +183,7 @@ TTIOM_EVENT(TokenEvent, "token", out);
 TTIOM_EVENT(ScoreEvent, "score", out);
 TTIOM_EVENT(ProgressEvent, "progress", out);
 TTIOM_EVENT(FinalEvent, "final", out);
+TTIOM_EVENT(BusyEvent, "busy", out);
 TTIOM_EVENT(ConfigEvent, "config", err);
 TTIOM_EVENT(MemoryLedgerEvent, "memory_ledger", err);
 TTIOM_EVENT(ReadyEvent, "ready", err);
@@ -523,6 +529,7 @@ constexpr auto kinds = kinds_of<
     ScoreEvent,
     ProgressEvent,
     FinalEvent,
+    BusyEvent,
     ConfigEvent,
     MemoryLedgerEvent,
     ReadyEvent,

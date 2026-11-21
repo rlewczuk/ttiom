@@ -103,3 +103,14 @@ def test_ids(engine):
         engine.generate()
     with pytest.raises(ValueError, match="exactly one"):
         engine.generate(text="x", tokens=[3])
+
+
+def test_busy_lines_during_a_long_step_are_kept_in_events(engine_bin):
+    # step 0 joins 4 fake fill reads 400 ms apart under the smallest step_timeout_ms: the engine writes busy lines
+    # (id-less) between them, and the request still gets its tokens.
+    sets = ("step_timeout_ms=1000", "fake.join_at_step=0", "fake.join_marks=4", "fake.join_every_ms=400")
+    with Engine(engine=engine_bin, fake=True, sets=sets) as engine:
+        done = engine.complete(**PROMPT, timeout=T)
+        assert done.final["finish_reason"] == "length" and len(done.tokens) == 12
+        assert any(e.get("type") == "busy" for e in engine.events)
+        assert engine.close(timeout=T) == 0

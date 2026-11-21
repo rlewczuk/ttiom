@@ -16,6 +16,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -34,6 +35,7 @@ using ::ttiom::HotPick;
 using ::ttiom::InitialLoadReport;
 using ::ttiom::MoeOptions;
 namespace host = ::ttiom::host;
+using namespace std::chrono_literals;
 
 // One MoeStep over the fakes, prepared at 32 and kChunk rows unless prepare is false.
 struct Rig {
@@ -1422,6 +1424,51 @@ TEST_CASE("MOE: a failed read a layer joined ends the step after the Cold wait, 
     rig.world.host_failed = [](int, int) { return false; };
     d.run(Mode::Decode, 1, 1);
     CHECK(rig.world.count("write_cold 32") == 2 + kLayers);
+}
+
+TEST_CASE("MOE: a layer's joined reads landing mark join progress while its Cold wait lasts; no joins, no marks") {
+    using clock = std::chrono::steady_clock;
+    std::vector<clock::time_point> marks;  // join_progress's calls, on the Step Thread
+    MoeOptions options;
+    options.join_progress = [&marks] { marks.push_back(clock::now()); };
+    Rig rig({uniform(4)}, std::move(options), nullptr, false);
+    // Layer 2's first five picks of the one decode row are loading; every other record is resident.
+    std::vector<int> loading;
+    for (int j = 0; j < 5; ++j) {
+        loading.push_back(default_pick(2, 0, j));
+    }
+    rig.world.host_state = [loading](int layer, int expert) {
+        const bool joins = layer == 2 && std::find(loading.begin(), loading.end(), expert) != loading.end();
+        return std::optional<ttiom::HostCache::State>(
+            joins ? ttiom::HostCache::State::loading : ttiom::HostCache::State::resident);
+    };
+    for (const int e : loading) {
+        rig.world.host_landed(2, e).store(false);
+    }
+    ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+    clock::time_point last_landed;
+    std::thread lander([&] {
+        for (const int e : loading) {
+            std::this_thread::sleep_for(50ms);
+            last_landed = clock::now();
+            rig.world.host_landed(2, e).store(true, std::memory_order_release);
+        }
+    });
+    Driver d = rig.driver();
+    d.run(Mode::Decode, 0, 1);
+    lander.join();
+    CHECK(rig.world.count("write_cold 32") == kLayers);  // the step completed
+    CHECK(marks.size() >= 1);
+    CHECK(marks.size() <= 5);
+    REQUIRE_FALSE(marks.empty());
+    CHECK(marks.back() >= last_landed);
+    // A step without joins marks nothing.
+    rig.world.host_state = [](int, int) {
+        return std::optional<ttiom::HostCache::State>(ttiom::HostCache::State::resident);
+    };
+    const std::size_t before = marks.size();
+    d.run(Mode::Decode, 1, 1);
+    CHECK(marks.size() == before);
 }
 
 TEST_CASE("MOE: the Host Cache's commit follows the Expert Cache's; the duplicate flag follows the Promotions") {

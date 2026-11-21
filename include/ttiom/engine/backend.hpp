@@ -80,6 +80,9 @@ struct Notices {  // the engine implements it; thread-safe; backends call it fro
     virtual void host_cache_loaded(const HostCacheLoadReport&) = 0;  // the Host Cache fill's end, once
     virtual void diag(const nlohmann::json& fields) = 0;           // a `diag` event with these fields, at any log.level
     virtual void memory_ledger(const nlohmann::json& fields) = 0;  // the `memory_ledger` event (DeviceBackend's step)
+    // The Step Thread only, inside a timed Backend call: the call is making progress (a Host Cache fill join landed).
+    // The engine restarts the step watchdog's clock and may write `busy` (docs/ENGINE-JSONL.md § Lifecycle).
+    virtual void step_progress() {}
 };
 
 class DeviceError : public std::runtime_error {

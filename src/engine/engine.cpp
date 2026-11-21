@@ -41,6 +41,7 @@
 #include "engine/scheduler.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
+#include "ttiom/engine/watchdog.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/protocol/event.hpp"
 #include "ttiom/protocol/line_splitter.hpp"
@@ -155,6 +156,7 @@ struct EngineState {
             .context_length = context_length,
             .max_line_bytes = static_cast<std::size_t>(config.get_int("input.max_line_bytes"))},
         sessions(static_cast<std::int32_t>(config.get_int("sessions"))),
+        beat(std::min<std::int64_t>(config.get_int("step_timeout_ms") / 2, 10'000)),
         chunk_tokens(config.get_int("prefill.chunk_tokens")),
         reproducible(config.get_bool("reproducible")),
         writable(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
@@ -166,7 +168,8 @@ struct EngineState {
         in(in_),
         out(out_),
         err(err_),
-        start(t0) {}
+        start(t0),
+        last_out(t0) {}
 
     struct RunningState {  // a running request as fail() reports it: its counts and timings so far
         std::string id;
@@ -180,6 +183,9 @@ struct EngineState {
     const std::int64_t context_length;  // the config's; L is min(context_length, info.max_context)
     protocol::Limits limits;            // parse()'s; queue_mutex
     const std::int32_t sessions;
+    // step_progress()'s `busy` after this much stdout silence: with a mark at least every step_timeout_ms, stdout is
+    // silent for at most beat + step_timeout_ms, under the Liveness guarantee's step_timeout_ms + 30 s.
+    const std::chrono::milliseconds beat;
     const std::int64_t chunk_tokens;
     const bool reproducible, writable, request_diag, breakdown, sync_segments, layer_events;
     const std::vector<int> aux_cpus;
@@ -200,8 +206,9 @@ struct EngineState {
     ModelInfo info{};
     bool counting = false;
 
-    std::mutex out_mutex;  // guards writes to out and err, and `silent`
-    bool silent = false;   // fail() has written its last line, or the engine is gone
+    std::mutex out_mutex;        // guards writes to out and err, and `silent`
+    bool silent = false;         // fail() has written its last line, or the engine is gone
+    Clock::time_point last_out;  // the last stdout line's write (out_mutex)
 
     std::atomic<bool> stop{false}, failed{false}, out_bad{false};
     std::atomic<std::int64_t> exit_deadline_ms{0};  // 0: off
@@ -223,8 +230,11 @@ struct EngineState {
         }
         s << protocol::serialize(e);
         s.flush();
-        if (&s == &out && !out.good()) {
-            out_bad = true;
+        if (&s == &out) {
+            last_out = Clock::now();
+            if (!out.good()) {
+                out_bad = true;
+            }
         }
     }
 
@@ -1111,6 +1121,24 @@ void Engine::host_cache_loaded(const HostCacheLoadReport& r) {
 
 void Engine::memory_ledger(const json& fields) {
     state_->emit(state_->err, protocol::MemoryLedgerEvent{.body = fields});
+}
+
+void Engine::step_progress() {
+    if (watchdog_ != nullptr) {
+        watchdog_->progress();
+    }
+    auto& s = *state_;
+    {
+        const std::lock_guard lock(s.out_mutex);
+        const Clock::time_point now = Clock::now();
+        if (s.silent || now - s.last_out < s.beat) {
+            return;
+        }
+        protocol::Event e =
+            protocol::BusyEvent{.ms = std::chrono::duration<double, std::milli>(now - s.last_out).count()};
+        s.write_locked(s.out, e);
+    }
+    s.check_out();
 }
 
 void Engine::diag(const json& fields) {

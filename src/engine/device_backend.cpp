@@ -408,6 +408,8 @@ private:
                 notices_.host_cache_loaded(r);
             }
         };
+        // On the Step Thread inside a timed call: a layer's joined fill reads landed (STEP-WATCHDOG-FILL-JOINS).
+        p_.moe.join_progress = [this] { notices_.step_progress(); };
         // MoeStep keeps references to form_, p_.placement, p_.cache, reader_, ledger_.host and p_.host_cache, which
         // outlive it; its prepare() in layer_stack builds the Host Cache.
         at_step("moe", [&] {

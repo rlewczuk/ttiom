@@ -16,12 +16,13 @@
 #include "ttiom/engine/backend.hpp"
 
 // The step watchdog (002-ENGINE/ENGINE/PROCESS spec § Watchdog): TimedBackend marks each backend call's start and
-// end; the Watchdog's thread fires once when a call goes `timeout` without a mark.
+// end, and the backend may mark progress inside a call (a Host Cache fill join landing, STEP-WATCHDOG-FILL-JOINS);
+// the Watchdog's thread fires once when a call goes `timeout` without a mark.
 namespace ttiom::engine {
 
 class Watchdog {
 public:
-    // call: the backend method timed; ms: the time since its start.
+    // call: the backend method timed; ms: the time since its start or its last progress mark.
     using OnTimeout = std::function<void(std::string_view call, std::int64_t ms)>;
 
     // Starts the thread, which first sets its mask to `cpus` (best effort; empty: unchanged). It checks every
@@ -34,6 +35,8 @@ public:
     // From the timed thread. `call` must outlive the step (a string literal).
     void begin(const char* call) noexcept;
     void end() noexcept;
+    // From the timed thread, inside a call: restarts the call's clock. Outside a call it does nothing.
+    void progress() noexcept;
 
 private:
     void loop(std::vector<int> cpus);
@@ -41,7 +44,7 @@ private:
     std::chrono::milliseconds timeout_, period_;
     OnTimeout on_timeout_;
     std::atomic<const char*> call_{nullptr};
-    std::atomic<std::int64_t> since_ns_{0};  // steady_clock ns of the call's start; 0: no call
+    std::atomic<std::int64_t> since_ns_{0};  // steady_clock ns of the call's start or last mark; 0: no call
     std::mutex mutex_;
     std::condition_variable cv_;
     bool stopping_ = false;  // guarded by mutex_

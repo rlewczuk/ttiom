@@ -209,16 +209,24 @@ std::size_t fake_index(const HostSlot& s) {
     return i;
 }
 
+}  // namespace
+
+std::unique_ptr<std::atomic<bool>[]> World::all_landed() {
+    auto marks = std::make_unique<std::atomic<bool>[]>(kFakeRecords);
+    for (std::size_t i = 0; i < kFakeRecords; ++i) {
+        marks[i].store(true);
+    }
+    return marks;
+}
+
+namespace {
+
 // HOST-CACHE's contract for MOE's calls: logs make_host, set_heat, "start_fill <n>", host_commit, "demand L E",
 // "set_hot L E 0|1", "touch L E", "lease L E", "end_waves <n>", host_check, host_apply; find/state/failed, lease and
 // demand_result from the World; no transients; a demand of a slot not loading is std::logic_error.
 class FakeHost final : public ttiom::moe::HostSeam {
 public:
-    explicit FakeHost(World& w) : w_(w), landed_(kFakeRecords) {
-        for (auto& l : landed_) {
-            l.store(true);
-        }
-    }
+    explicit FakeHost(World& w) : w_(w) {}
     FakeHost(const FakeHost&) = delete;
     FakeHost& operator=(const FakeHost&) = delete;
     ~FakeHost() override {
@@ -238,7 +246,7 @@ public:
         const std::size_t i = fake_index(s);
         return w_.host_failed(static_cast<int>(i / 384), static_cast<int>(i % 384));
     }
-    const std::atomic<bool>& landed(const HostSlot& s) const override { return landed_[fake_index(s)]; }
+    const std::atomic<bool>& landed(const HostSlot& s) const override { return w_.landed_marks[fake_index(s)]; }
     void demand(const HostSlot& s) override {
         if (state(s) != HostCache::State::loading) {
             throw std::logic_error("FakeHost: demand of a slot that is not loading");
@@ -288,7 +296,6 @@ public:
 
 private:
     World& w_;
-    std::vector<std::atomic<bool>> landed_;
     std::function<void(const HostCacheLoadReport&)> done_;
 };
 

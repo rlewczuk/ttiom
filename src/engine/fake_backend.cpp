@@ -50,6 +50,10 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     hang_at_(config.get_int("fake.hang_at_step")),
     throw_at_(config.get_int("fake.throw_at_step")),
     warn_at_(config.get_int("fake.warn_at_step")),
+    join_at_(config.get_int("fake.join_at_step")),
+    join_marks_(config.get_int("fake.join_marks")),
+    join_every_ms_(config.get_int("fake.join_every_ms")),
+    join_stall_(config.get_bool("fake.join_stall")),
     chunk_(static_cast<std::size_t>(config.get_int("prefill.chunk_tokens"))),
     max_context_(config.get_int("context_length")),
     sessions_(static_cast<std::int32_t>(config.get_int("sessions"))),
@@ -170,6 +174,16 @@ std::uint64_t FakeBackend::begin_step() {
     if (n == hang_at_) {
         std::unique_lock lock(mutex_);
         hang_cv_.wait(lock, [this] { return hang_released_; });
+    }
+    if (n == join_at_) {  // joined reads landing every join_every_ms, each a progress mark; then a stall, if asked
+        for (std::int64_t k = 0; k < join_marks_; ++k) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(join_every_ms_));
+            notices_.step_progress();
+        }
+        if (join_stall_) {
+            std::unique_lock lock(mutex_);
+            hang_cv_.wait(lock, [this] { return hang_released_; });
+        }
     }
     if (n == throw_at_) {
         throw DeviceError("fake.throw_at_step " + std::to_string(n));

@@ -133,6 +133,8 @@ private:
     std::int64_t eos_after_;
     bool tie_;
     std::int64_t step_ms_, hang_at_, throw_at_, warn_at_;
+    std::int64_t join_at_, join_marks_, join_every_ms_;  // fake.join_*: a step's fake fill joins
+    bool join_stall_;
     std::size_t chunk_;
     std::int64_t max_context_;
     std::int32_t sessions_;

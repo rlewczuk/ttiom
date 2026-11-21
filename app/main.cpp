@@ -506,6 +506,7 @@ int serve(const Config& cfg, Clock::time_point start) {
     // still be in it.
     auto engine = std::make_unique<Engine>(cfg, protocol_streams->in, out, err, start);
     engine->arm_exit_deadline(std::chrono::seconds(5));  // exits 3-5 end within 5 s of the failure
+    engine->attach_watchdog(watchdog);                   // a backend's step_progress() restarts its clock
     engine_slot.store(engine.get());
     foreign_lines->set_engine(engine.get());
     signals->attach(*engine);

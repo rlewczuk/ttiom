@@ -20,6 +20,7 @@ add_executable(test_engine
         test_fake_backend.cpp
         test_foreign_output.cpp
         test_passkey.cpp
+        test_watchdog.cpp
         test_engine_passage.cpp
         test_engine_batch_host.cpp
         support/batch_run.hpp
@@ -59,6 +60,7 @@ add_dependencies(test_engine ttiom)
 ttiom_add_test(NAME host_engine_breakdown COMMAND test_engine --test-suite=breakdown LABEL host)
 ttiom_add_test(NAME host_engine_config COMMAND test_engine --test-suite=config LABEL host)
 ttiom_add_test(NAME host_engine_seam COMMAND test_engine --test-suite=seam LABEL host)
+ttiom_add_test(NAME host_engine_watchdog COMMAND test_engine --test-suite=watchdog LABEL host)
 ttiom_add_test(NAME host_engine_requests COMMAND test_engine --test-suite=requests LABEL host)
 ttiom_add_test(NAME host_engine_protocol COMMAND test_engine --test-suite=protocol LABEL host)
 ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LABEL host)

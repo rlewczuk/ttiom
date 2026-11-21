@@ -45,6 +45,12 @@ struct ProgressEvent {
     std::int64_t prefilled = 0;
     bool operator==(const ProgressEvent&) const = default;
 };
+// Id-less: the engine is inside a backend call that is making progress (a Host Cache fill join), and stdout has been
+// silent for `ms`.
+struct BusyEvent {
+    double ms = 0;
+    bool operator==(const BusyEvent&) const = default;
+};
 struct Timings {
     double queue_ms = 0, tokenize_ms = 0, prefill_ms = 0, decode_ms = 0, score_ms = 0, prefill_tok_s = 0,
            decode_tok_s = 0;
@@ -150,6 +156,7 @@ using Event = std::variant<
     ScoreEvent,
     ProgressEvent,
     FinalEvent,
+    BusyEvent,
     ConfigEvent,
     MemoryLedgerEvent,
     ReadyEvent,

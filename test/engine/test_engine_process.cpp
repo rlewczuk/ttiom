@@ -165,6 +165,25 @@ Outcome hang_scenario(const std::vector<std::string>& sets, const std::string& i
     return o;
 }
 
+// One 4-token request whose step 0 joins fake fill reads (step_timeout_ms 1000); `close`: stdin closes after it. The
+// event is the write.
+Outcome join_scenario(const std::vector<std::string>& sets, bool close) {
+    std::vector<std::string> args{"--fake-backend", "--set", "step_timeout_ms=1000", "--set", "fake.join_at_step=0"};
+    for (const std::string& s : sets) {
+        args.insert(args.end(), {"--set", s});
+    }
+    Subprocess p(ttiom(args));
+    const auto deadline = Clock::now() + Subprocess::default_timeout();
+    p.write(generate("a", 4));
+    const auto written = Clock::now();
+    if (close) {
+        p.close_stdin();
+    }
+    Outcome o = collect(p, deadline);
+    o.event = written;
+    return o;
+}
+
 // A hangs in its first step (step_timeout_ms 1000); once its admission's progress shows, in one write, 240 queued
 // requests and a cancel of each, while stdout is no longer read: the reader blocks on the full pipe holding
 // queue_mutex, the watchdog's fail() waits for it, and only the exit deadline ends the process. The event is the
@@ -243,6 +262,10 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
                  }
                  return hang_scenario({"sessions=8", "fake.step_ms=10", "fake.hang_at_step=20"}, input);
              }},
+            // 15 marks 200 ms apart: a 3 s step under a 1,000 ms timeout.
+            {"join", [] { return join_scenario({}, true); }},
+            // 5 marks 200 ms apart, then the step blocks: the watchdog fires 1,000 ms after the last mark.
+            {"join_stall", [] { return join_scenario({"fake.join_marks=5", "fake.join_stall=true"}, false); }},
             {"deadline", deadline_scenario},
             {"sigterm", after_first_token([](Subprocess& p) { p.signal(SIGTERM); })},
             {"stdout_closed", after_first_token([](Subprocess& p) { p.close_stdout(); })},
@@ -453,6 +476,44 @@ TEST_SUITE("process") {
         CHECK(o.err.back().value("code", "") == "step_timeout");
         CHECK(seconds(o.f.exited - o.event) <= 3.0);
         MESSAGE("hang_sessions: exit " << seconds(o.f.exited - o.event) << " s after the last event before the hang");
+    }
+
+    TEST_CASE("fill joins: a step that keeps landing joined reads outlives step_timeout_ms; busy keeps stdout alive") {
+        const Outcome& o = run("join");
+        CHECK(o.f.exit_code == 0);
+        CHECK(of_type(o.err, "fatal").empty());
+        const auto finals = of_type(o.out, "final");
+        REQUIRE(finals.size() == 1);
+        CHECK(finals[0].value("finish_reason", "") == "length");
+        CHECK(finals[0].value("completion_tokens", 0) == 4);
+        CHECK(seconds(o.f.exited - o.event) >= 3.0);  // the joins alone took 15 × 200 ms
+        CHECK(of_type(o.out, "busy").size() >= 2);
+        // From the write to the first token, stdout is never silent for step_timeout_ms.
+        Clock::time_point last = o.event;
+        bool token = false;
+        for (std::size_t i = 0; i < o.out.size() && !token; ++i) {
+            CHECK_MESSAGE(seconds(o.f.out[i].at - last) < 1.0, o.f.out[i].text);
+            last = o.f.out[i].at;
+            token = o.out[i].value("type", "") == "token";
+        }
+        CHECK(token);
+    }
+
+    TEST_CASE("fill joins: a join that stops landing ends with step_timeout 1,000 ms after its last mark, exit 5") {
+        const Outcome& o = run("join_stall");
+        CHECK(o.f.exit_code == 5);
+        const auto finals = of_type(o.out, "final");
+        REQUIRE(finals.size() == 1);
+        CHECK(finals[0].value("finish_reason", "") == "error");
+        CHECK(finals[0]["error"].value("code", "") == "step_timeout");
+        REQUIRE(!o.err.empty());
+        CHECK(o.err.back().value("type", "") == "fatal");
+        CHECK(o.err.back().value("code", "") == "step_timeout");
+        // 5 marks (1.0 s), then the timeout (1.0 s) and the watchdog's period (0.1 s), plus slack.
+        const double s = seconds(o.f.exited - o.event);
+        CHECK(s >= 2.0);
+        CHECK(s <= 2.0 + 0.1 + 1.0);
+        MESSAGE("join_stall: exit " << s << " s after the write");
     }
 
     TEST_CASE("exit deadline: a fail() blocked behind a full stdout pipe still exits 5, 5-10 s after the last line") {

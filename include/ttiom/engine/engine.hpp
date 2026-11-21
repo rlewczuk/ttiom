@@ -19,6 +19,7 @@ namespace ttiom::engine {
 
 class Config;
 class Codec;
+class Watchdog;
 
 namespace detail {
 struct EngineState;
@@ -47,14 +48,19 @@ public:
     // Off by default: from then on, the first fail() first starts a thread that ends the process with std::_Exit
     // (exit_code) after `deadline`, whether or not its lines got written (docs/ENGINE-JSONL.md § Exit codes).
     void arm_exit_deadline(std::chrono::milliseconds deadline) noexcept;
+    // Before run(): step_progress() restarts this watchdog's clock. It must outlive run().
+    void attach_watchdog(Watchdog& watchdog) noexcept { watchdog_ = &watchdog; }
 
     void warning(std::string_view code, std::string_view message) override;
     void cache_loaded(double ms, std::uint32_t experts, std::uint32_t failed) override;
     void host_cache_loaded(const HostCacheLoadReport&) override;
     void diag(const nlohmann::json& fields) override;
     void memory_ledger(const nlohmann::json& fields) override;
+    // Watchdog::progress(), then `busy` when stdout has been silent for min(step_timeout_ms / 2, 10 s).
+    void step_progress() override;
 
 private:
+    Watchdog* watchdog_ = nullptr;
     std::shared_ptr<detail::EngineState> state_;  // shared with the reader, which may outlive the engine
     std::thread reader_;
 };

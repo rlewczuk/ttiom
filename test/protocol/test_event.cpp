@@ -84,6 +84,7 @@ TEST_CASE("every event type round-trips strictly through its stream") {
              .top = {{4, -0.5}, {9, -1.25}}},
          Stream::out},
         {ProgressEvent{.id = "r1", .prompt_tokens = 5000, .prefilled = 2048}, Stream::out},
+        {BusyEvent{.ms = 10000.5}, Stream::out},
         {FinalEvent{
              .id = "r1",
              .finish_reason = FinishReason::stop,
@@ -171,6 +172,16 @@ TEST_CASE("serialize writes t only on stderr events, special only when true, and
         json::parse(serialize(MemoryLedgerEvent{.t = 1, .body = {{"cap", 1}}})) ==
         json{{"type", "memory_ledger"}, {"t", 1.0}, {"cap", 1}});
     CHECK(json::parse(serialize(TokenEvent{.id = "a", .text = "\xc3"}))["text"] == "\xef\xbf\xbd");
+}
+
+TEST_CASE("busy: id-less on stdout, no t; strict rejects an unknown field or stderr") {
+    CHECK(
+        serialize(BusyEvent{.ms = 1200}) == R"({"ms":1200.0,"type":"busy"})"
+                                            "\n");
+    CHECK(as<BusyEvent>(R"({"type":"busy","ms":600.25})", Mode::strict).ms == 600.25);
+    CHECK(tolerated<BusyEvent>(R"({"type":"busy","ms":1,"x":2})", "x").ms == 1);
+    CHECK(bad(parse_event(R"({"type":"busy","ms":1})", Mode::strict, Stream::err)) != nullptr);
+    rejected(R"({"type":"busy","ms":"1"})", "ms");
 }
 
 TEST_CASE("serialize throws for an unknown enum and for an UnknownEvent") {

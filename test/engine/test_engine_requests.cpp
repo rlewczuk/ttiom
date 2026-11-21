@@ -156,6 +156,19 @@ private:
 
 std::size_t count_tokens(const Lines& out) { return of(out, "token").size(); }
 
+// Waits until pred() holds, polling; false after the timeout.
+template <class Pred>
+bool poll(Pred pred, std::chrono::seconds timeout = std::chrono::seconds(10)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!pred()) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    return true;
+}
+
 // final.timings.breakdown's `phase`: every field, total_ms the phase's timings value, other_ms the remainder;
 // returns the phase object.
 json check_phase(const json& final_line, const std::string& phase) {
@@ -365,7 +378,9 @@ TEST_SUITE("requests") {
     }
 
     TEST_CASE("cancel: in an 8,192-token prefill of 256-token chunks it ends within 2 chunks; the next runs") {
-        // engine_cancel's default check (002-ENGINE/ENGINE/MODEL): 50 ms per chunk, the cancel 125 ms in.
+        // Like engine_cancel's default check (002-ENGINE/ENGINE/MODEL): 50 ms per chunk, the cancel after a's first
+        // chunk. The cancel follows an observed chunk, not a fixed delay: sent too early (a late wake of the Step
+        // Thread under load), it would find "a" queued or in its start checks, with no prefill at all.
         EngineHarness h({"prefill.chunk_tokens=256", "fake.step_ms=50", "fake.eos_after=-1"});
         Ids prompt(8192);
         for (std::size_t i = 0; i < prompt.size(); ++i) {
@@ -374,16 +389,19 @@ TEST_SUITE("requests") {
         json a = gen("a", {{"temperature", 0}, {"max_tokens", 1000}});
         a["tokens"] = prompt;
         h.start();
-        const auto sent = std::chrono::steady_clock::now();
         h.send(a);
-        std::this_thread::sleep_until(sent + std::chrono::milliseconds(125));
+        REQUIRE(poll([&] { return !h.fake().record().chunks.empty(); }));
         const auto cancelled = std::chrono::steady_clock::now();
+        // The bound counts from when the reader handled the cancel, not from the send: a late wake of the test or
+        // reader thread under load adds chunks in between. The sentinel's unknown_cancel shows "a" was handled.
         h.send(cancel("a"));
+        h.send(cancel("sentinel"));
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "warning").empty(); }));
+        const std::size_t read_at = h.fake().record().chunks.size();
         REQUIRE(h.out().wait_for([](const Lines& l) { return has_final(l, "a"); }));
         const double ms =
             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - cancelled).count();
-        MESSAGE("final 'a' ", ms, " ms after the cancel");
-        CHECK(ms <= 100.0 * TTIOM_TEST_TIMEOUT_FACTOR);  // 2 chunks; scaled for sanitizer builds
+        MESSAGE("final 'a' ", ms, " ms after the cancel, ", read_at, " chunks when it was read");
         h.send(gen("b", {{"text", "x"}, {"max_tokens", 1}}));
         h.close();
         CHECK(h.join() == 0);
@@ -403,8 +421,12 @@ TEST_SUITE("requests") {
         REQUIRE(prefills.size() == 2);
         CHECK(prefills[0].tokens == 8192);
         CHECK_FALSE(prefills[0].completed);
-        CHECK(prefills[0].chunks <= 5);
+        CHECK(prefills[0].chunks >= 1);
+        CHECK(prefills[0].chunks <= read_at + 2);
         CHECK(prefills[1].completed);
+        const Lines warnings = of(h.err().lines(), "warning");
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings[0].at("code") == "unknown_cancel");
     }
 
     TEST_CASE("cancel: an unknown id gives unknown_cancel and changes nothing") {

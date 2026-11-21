@@ -522,6 +522,7 @@ struct Supervisor::Impl {
             }
         } ends;
         child::Spawned s;
+        Clock::time_point forked;
         try {
             c = std::make_unique<Child>();
             const child::Pipe in = child::make_pipe();
@@ -537,6 +538,9 @@ struct Supervisor::Impl {
                 log.warning("engine_pipe_size", std::string("F_SETPIPE_SZ: ") + std::strerror(errno));
             }
             (void)::fcntl(c->in, F_SETFL, O_NONBLOCK);
+            // The child's startup cannot begin before the fork, so engine_ready's ms, counted from here, covers
+            // all of it; spawn() returns only after the exec, when the startup may already be under way.
+            forked = Clock::now();
             s = child::spawn(o.argv, ends.in, ends.out, ends.err);
         } catch (const std::system_error& e) {
             return spawn_failed(e);
@@ -551,7 +555,7 @@ struct Supervisor::Impl {
         }
         c->pid = s.pid;
         c->pidfd = s.pidfd;
-        const auto spawned = Clock::now();
+        const auto spawned = Clock::now();  // the startup timeout counts from here, as from engine_start
         log.write(Level::info, {{"type", "engine_start"}, {"pid", s.pid}, {"argv", o.argv}, {"attempt", attempt}});
         Child& ch = *c;
         try {
@@ -577,7 +581,7 @@ struct Supervisor::Impl {
             c->last_out = c->inflight_since = spawned;
         }
 
-        const child::Status status = monitor(ch, spawned, end);
+        const child::Status status = monitor(ch, forked, spawned, end);
         drain(ch, end.exit_at);
         std::map<std::string, Live, std::less<>> ended;
         {
@@ -604,7 +608,7 @@ struct Supervisor::Impl {
     std::string cause_;  // of the current child's end; control thread only
 
     // Watches the child until it is reaped: its handshake, the kills and the stop sequence.
-    child::Status monitor(Child& c, Clock::time_point spawned, End& end) {
+    child::Status monitor(Child& c, Clock::time_point forked, Clock::time_point spawned, End& end) {
         cause_.clear();
         std::optional<Clock::time_point> term_at, stop_at;
         bool killed = false;
@@ -673,7 +677,7 @@ struct Supervisor::Impl {
                      {"pid", c.pid},
                      {"sessions", i.sessions},
                      {"context_length", i.context_length},
-                     {"ms", ms_since(spawned, now)}});
+                     {"ms", ms_since(forked, now)}});
                 set_state(EngineState::ready, &i);
             }
             if (desync && cause_.empty()) {

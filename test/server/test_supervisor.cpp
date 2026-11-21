@@ -392,6 +392,7 @@ TEST_SUITE("supervisor") {
         const auto ready = h.wait_logs("engine_ready");
         CHECK(ready[0]["sessions"] == 2);
         CHECK(ready[0]["context_length"] == 4096);
+        // ms counts from before the fork, so it covers the fake's whole ready_ms at any load.
         CHECK(ready[0]["ms"].get<double>() >= 300);
         h.sup().stop();
         CHECK(transcript_lines(transcript).empty());  // the early send wrote nothing

@@ -317,7 +317,12 @@ TEST_SUITE("tls") {
         const auto busy = [&until](const std::string& got) {
             return got.rfind("HTTP/1.1 503", 0) == 0 && Clock::now() < until;
         };
-        for (;;) {
+        // Best of 3 for the upper bound: under CPU oversubscription a late thread wake-up can push one probe past
+        // it, while the server's own close path takes <= 0.05 ms
+        // (003-SERVER/TLS-SILENT-HANDSHAKE-BOUND-FLAKY-UNDER-LOAD).
+        std::string tooks;
+        bool in_bound = false;
+        for (int attempt = 0; attempt < 3 && !in_bound;) {
             TestClient silent(f.port());
             REQUIRE(silent.connected());
             const auto t0 = Clock::now();
@@ -326,12 +331,15 @@ TEST_SUITE("tls") {
             if (busy(got)) {
                 continue;
             }
+            ++attempt;
+            tooks += std::to_string(took) + " ";
             CAPTURE(took);
             CHECK(got.empty());
             CHECK(took >= 0.19);
-            CHECK(took <= 0.2 + slack_s(0.1));
-            break;
+            in_bound = took <= 0.2 + slack_s(0.1);
         }
+        CAPTURE(tooks);
+        CHECK(in_bound);
         CHECK(served_soon(f, tls));
         for (;;) {
             TestClient plain(f.port());

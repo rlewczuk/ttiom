@@ -12,8 +12,11 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <ttnn/tensor/tensor.hpp>
@@ -47,7 +50,7 @@ struct ColdRun {
     int layer, n_rows;
     std::vector<host::ColdPick> picks;
     int spin_us;
-    std::size_t waves;  // the WaveReads' count
+    std::vector<std::pair<int, int>> waves;  // the WaveReads' (after, expert)
 };
 struct ColdWrite {
     int R, first_row, rows;
@@ -76,8 +79,12 @@ struct ObservedTick {
 // What the fakes do and what they saw.
 struct World {
     std::vector<std::string> log;  // "make_hot", "budgets", "initial", "write_picks 3", "commit", ...
-    void add(std::string event) { log.push_back(std::move(event)); }
+    void add(std::string event) {  // any thread: the job's wave reads log from pool workers
+        const std::lock_guard lock(log_m);
+        log.push_back(std::move(event));
+    }
     std::size_t count(const std::string& event) const;
+    mutable std::mutex log_m;
 
     // Configuration.
     std::function<int(int layer, int expert)> slot = [](int, int) { return -1; };
@@ -108,6 +115,10 @@ struct World {
     // resident_done = resident_done(times), by default done.
     std::function<void(int layer)> on_cold_wait{};
     std::function<std::chrono::steady_clock::time_point(const host::JobTimes&)> resident_done{};
+    // FakeCold's wait with waves walks the picked experts in ascending id: an expert whose landed mark is not set
+    // gets on_arrival(layer, expert) first (HostRig's: complete_demands()), then its mark must be set; it logs
+    // "down_done L E", then clears the mark of the wave whose after is E and submits it.
+    std::function<void(int layer, int expert)> on_arrival{};
     // FakeHost's lease (logs "lease L E") and demand_result.
     std::function<std::optional<HostSlot>(int layer, int expert)> host_lease = [](int, int) {
         return std::optional<HostSlot>{};
@@ -124,10 +135,11 @@ struct World {
     std::vector<ColdWrite> cold_writes;
     std::map<int, std::vector<float>> staging;  // per R: the Cold staging's host mirror
     std::vector<placement::Decisions> applied;
-    std::vector<placement::Decisions> host_applied;    // LoggingHost's apply
-    std::optional<placement::HostBudget> host_budget;  // make_host's
-    std::vector<float> heat;                           // set_heat's
-    std::vector<placement::Prefetch> host_fill;        // start_fill's
+    std::vector<placement::Decisions> host_applied;                                      // LoggingHost's apply
+    std::optional<placement::HostBudget> host_budget;                                    // make_host's
+    std::vector<float> heat;                                                             // set_heat's
+    std::vector<placement::Prefetch> host_fill;                                          // start_fill's
+    std::vector<std::vector<std::pair<HostSlot, placement::ExpertRef>>> end_waves_last;  // LoggingHost's end_waves
 };
 
 // FakeHost's slot of (layer, expert): data at layer · 384 + expert into one buffer, cls 0.
@@ -141,8 +153,10 @@ placement::HostBudget hand_budget(
     const std::function<std::uint8_t(std::uint32_t)>& class_of);
 
 struct HostRig;
-// The fakes, but make_host gives a LoggingHost: the real HostCache over the rig's DemandReads over its FakeReads,
-// logging "touch L E", "lease L E", "demand L E", "end_waves <n>", host_check, host_apply to the World.
+// The fakes, but make_host gives a LoggingHost: the real HostCache over the rig's DemandReads over its HostReads,
+// logging "touch L E", "lease L E", "demand L E", "wave_read L E", "end_waves <n>", host_check, host_apply to the
+// World; make_reader gives a reader that logs "reader_submit L E" and submits into the rig's HostReads (not demand);
+// make_cold gives the rig's cold factory's, if set.
 std::unique_ptr<ttiom::moe::Backend> make_backend(World&, HostRig&);
 
 // initial() returns `placements` in turn (the last one again once they run out) and logs "initial <cache_bytes>";
@@ -197,6 +211,7 @@ struct Driver {
     Picks picks = default_pick;
     std::function<void(int layer)> after_route{};
     std::function<void(int layer)> after_cold{};
+    std::function<float(int row, std::size_t col)> x{};  // x of every layer; unset: 1.0
     void run(dense::Mode mode, std::int64_t start_pos, int rows);
     // A step with Step's per-row fields set from `rows`; row r's picks are picks(layer, rows[r].pos, j).
     void run_rows(const std::vector<Row>& rows);
@@ -207,14 +222,24 @@ struct Driver {
 
 // A MoeStep over the fakes and a real HostCache (lock off, 40 × 384 records of hostcache::records) whose budget has
 // two classes, even experts in class 0 and odd ones in class 1, each {slots, floor}. No fill unless
-// world.host_fill_loads is set before prepare; FakeReads lanes 64; no commit Results. The destructor settles the open
-// reads while the step goes, as hostcache::Fixture does.
+// world.host_fill_loads is set before prepare; FakeReads lanes 64; no commit Results; world.on_arrival completes the
+// open demand reads. The destructor settles the open reads while the step goes, as hostcache::Fixture does.
 struct HostRig {
+    struct Setup {  // any budget and records (40 × 384), over any HostReads (null: the rig's FakeReads)
+        placement::HostBudget budget;
+        std::vector<FileRange> records;
+        HostReads* reads = nullptr;
+        std::function<std::unique_ptr<ttiom::moe::ColdSeam>(int max_rows)> cold{};  // unset: FakeCold
+        MoeOptions options{};
+    };
+
     World world;
     hostcache::FakeReads reads;  // outlives the step
-    ttiom::moe::DemandReads demand{reads};
+    HostReads& inner;            // reads, or the Setup's
+    ttiom::moe::DemandReads demand{inner};
     placement::HostBudget budget;
     std::vector<FileRange> records;
+    std::function<std::unique_ptr<ttiom::moe::ColdSeam>(int max_rows)> cold;
     placement::UsageProfile profile = load_profile();
     RecordingPolicy* policy = nullptr;
     std::unique_ptr<MoeStep> step;
@@ -224,6 +249,7 @@ struct HostRig {
         std::pair<std::uint32_t, std::uint32_t> even = {12, 2},
         std::pair<std::uint32_t, std::uint32_t> odd = {12, 2},
         MoeOptions options = {});
+    explicit HostRig(Setup);
     HostRig(const HostRig&) = delete;
     HostRig& operator=(const HostRig&) = delete;
     ~HostRig();
@@ -239,6 +265,7 @@ struct HostRig {
     // keep(range) holds for stay open (loading).
     void land_fill(std::size_t n, const std::function<bool(const FileRange&)>& keep = {});
     std::size_t submits(reader::ByteClass) const;
+    std::string named(std::uint64_t offset) const;  // "L E" of the first record at offset
 };
 
 }  // namespace ttiom::test::moe

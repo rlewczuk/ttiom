@@ -19,7 +19,9 @@
 namespace ttiom::moe {
 
 // A HostReads that records each demand-class read's result under its destination before it forwards the done, for
-// HostSeam::demand_result; everything else passes through. The record is guarded: dones run on reader threads.
+// HostSeam::demand_result; everything else passes through. The record is guarded: dones run on reader threads. It
+// keeps one result per destination, the last, so a later read into the same slot would overwrite a leased read's:
+// the job's wave reads bypass it (ReaderSeam), and MOE records their results itself.
 class DemandReads final : public HostReads {
 public:
     explicit DemandReads(HostReads& inner) : inner_(inner) {}

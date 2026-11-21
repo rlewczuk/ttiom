@@ -1,5 +1,30 @@
 # SPDX-License-Identifier: Apache-2.0
 
+# The synthetic records (RecordModel) and FFN fixture with what they need, for test_hostexp and MOE's
+# test_moe_waves_kernel.
+add_library(ttiom_host_records OBJECT
+        ffn_fixture.cpp
+        ffn_fixture.hpp
+        meta_gguf.hpp
+        record_fixture.cpp
+        record_fixture.hpp
+        synthetic.hpp
+        sweep_harness.hpp
+        ggml/ref_dequant.c
+        ggml/ref_dequant.h
+        oracle.cpp
+        oracle.hpp
+)
+target_include_directories(ttiom_host_records
+    PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(ttiom_host_records
+    PUBLIC
+        libttiom
+)
+
 # HOSTEXP's tests: test_hostexp, one ctest entry per suite so ctest can run them in
 # parallel. The kernel suites exit 77 on a CPU without the kernels' instruction sets
 # (main.cpp).
@@ -7,9 +32,6 @@ add_executable(test_hostexp
         main.cpp
         alloc_hook.cpp
         alloc_hook.hpp
-        ffn_fixture.cpp
-        ffn_fixture.hpp
-        meta_gguf.hpp
         mxfp4_fixture.cpp
         mxfp4_fixture.hpp
         test_determinism.cpp
@@ -18,16 +40,8 @@ add_executable(test_hostexp
         test_hostform_mini.cpp
         test_ista.cpp
         host_test.hpp
-        ggml/ref_dequant.c
-        ggml/ref_dequant.h
         ggml/ref_mxfp4.c
         ggml/ref_mxfp4.h
-        oracle.cpp
-        oracle.hpp
-        record_fixture.cpp
-        record_fixture.hpp
-        synthetic.hpp
-        sweep_harness.hpp
         test_kernels.cpp
         test_mxfp4.cpp
         test_mxfp4_model.cpp
@@ -47,6 +61,7 @@ target_include_directories(test_hostexp
 
 target_link_libraries(test_hostexp
     PRIVATE
+        ttiom_host_records
         ttiom_test_main
         ttiom_devexp_testkit
         libttiom

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// MOE's miss path without waves (005-SSD-STREAMING/HOST-TIER/OFFLINE-MISS/LEASES): the split, the skip hook, leases,
-// demand reads, end_waves, the release and the counters, over the real HostCache behind a logging seam (HostRig).
+// MOE's miss path (005-SSD-STREAMING/HOST-TIER/OFFLINE-MISS/LEASES, WAVES): the split, the skip hook, leases, demand
+// reads, waves, end_waves, the release and the counters, over the real HostCache behind a logging seam (HostRig).
 
 #include <doctest/doctest.h>
 
@@ -259,24 +259,181 @@ TEST_CASE("MOE miss: a 32-row step leases its Offline Experts in ascending id, o
     CHECK(rig.step->counters().offline_picks == 32 * kK * kLayers);
 }
 
-TEST_CASE("MOE miss: an Offline Expert past its class's free reserve is 'waves: not built'") {
-    HostRig rig({3, 1}, {12, 2});
+namespace {
+
+using Pairs = std::vector<std::pair<int, int>>;
+
+// The record each expert's Cold picks carry at a run, by expert.
+const std::byte* record_of(const ColdRun& run, int expert) {
+    const auto it =
+        std::find_if(run.picks.begin(), run.picks.end(), [expert](const auto& p) { return p.expert == expert; });
+    REQUIRE(it != run.picks.end());
+    return it->record;
+}
+
+// Every layer's waves of `want` (after, expert): in the job's WaveReads, each wave's picks on its after's record and
+// read after its after's last down block, then submitted; end_waves with `last` (expert, its chain's first expert).
+void check_waves(const HostRig& rig, const Pairs& want, const Pairs& last) {
+    const auto& log = rig.world.log;
+    REQUIRE(rig.world.cold_runs.size() == kLayers);
+    REQUIRE(rig.world.end_waves_last.size() == kLayers);
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        const ColdRun& run = rig.world.cold_runs[static_cast<std::size_t>(l)];
+        CHECK(run.waves == want);
+        const std::string L = std::to_string(l) + " ";
+        for (const auto& [after, expert] : want) {
+            CAPTURE(expert);
+            CHECK(record_of(run, expert) == record_of(run, after));
+            CHECK(rig.world.count("wave_read " + L + std::to_string(expert)) == 1);
+            const std::size_t down = index_in(log, "down_done " + L + std::to_string(after));
+            const std::size_t read = index_in(log, "wave_read " + L + std::to_string(expert));
+            const std::size_t submit = index_in(log, "reader_submit " + L + std::to_string(expert));
+            CHECK(down < read);
+            CHECK(read < submit);
+            CHECK(submit < log.size());
+        }
+        const auto& got = rig.world.end_waves_last[static_cast<std::size_t>(l)];
+        REQUIRE(got.size() == last.size());
+        for (std::size_t i = 0; i < last.size(); ++i) {
+            CHECK(got[i].second.layer == l);
+            CHECK(got[i].second.expert == last[i].first);
+            CHECK(got[i].first.data == record_of(run, last[i].second));
+        }
+    }
+    CHECK(with(log, "wave_read").size() == want.size() * kLayers);
+    CHECK(with(log, "reader_submit").size() == want.size() * kLayers);
+}
+
+}  // namespace
+
+TEST_CASE("MOE miss: waves read each later expert into the slot its after frees, after its last down block") {
+    SUBCASE("one class: a 2-slot reserve for 6 Offline Experts, ties to the lower id") {
+        HostRig rig({2, 2}, {12, 2});
+        rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
+        rig.prepare();
+        Driver d = rig.driver();
+        d.picks = [](int, std::int64_t, int j) { return 60 - (2 * j); };  // 50 .. 60, class 0
+        d.run(Mode::Decode, 0, 1);
+        // The profile's heat is all equal: wave 1 is 50, 52; wave 2 54 -> 50's slot, 56 -> 52's; wave 3 58, 60.
+        check_waves(rig, {{50, 54}, {52, 56}, {54, 58}, {56, 60}}, {{58, 50}, {60, 52}});
+        // 54's lease gives none: it and the rest go in waves.
+        CHECK(with(rig.world.log, "lease 0 ") == std::vector<std::string>{"lease 0 50", "lease 0 52", "lease 0 54"});
+        CHECK(rig.submits(ByteClass::demand) == 6 * kLayers);
+        CHECK(rig.step->counters().offline_picks == kK * kLayers);
+    }
+    SUBCASE("two classes, each planned alone; a first-wave slot no wave reuses is not in end_waves") {
+        HostRig rig({3, 3}, {1, 1});
+        rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
+        rig.prepare();
+        Driver d = rig.driver();
+        d.picks = [](int, std::int64_t, int j) { return std::array{53, 56, 50, 51, 54, 52}.at(j); };
+        d.run(Mode::Decode, 0, 1);
+        // Class 0 leases 50, 52, 54 and reads 56 into 50's slot; class 1 leases 51 and reads 53 into it.
+        check_waves(rig, {{50, 56}, {51, 53}}, {{56, 50}, {53, 51}});
+    }
+}
+
+TEST_CASE("MOE miss: a 32-row step with waves reads each distinct Offline Expert once") {
+    HostRig rig({3, 3}, {3, 3});
+    rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
     rig.prepare();
     Driver d = rig.driver();
-    d.picks = [](int, std::int64_t, int j) { return 50 + (2 * j); };  // six even experts, class 0 of 3 slots
+    d.picks = [](int, std::int64_t pos, int j) { return 209 - static_cast<int>((pos + j) % 10); };  // 200..209
+    d.run(Mode::Decode, 0, 32);
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        const std::string L = std::to_string(l) + " ";
+        for (int e = 200; e < 210; ++e) {
+            const std::string E = L + std::to_string(e);
+            CHECK(rig.world.count("wave_read " + E) <= 1);
+            CHECK(rig.world.count("demand " + E) + rig.world.count("reader_submit " + E) == 1);
+        }
+        CHECK(
+            rig.world.cold_runs.at(static_cast<std::size_t>(l)).waves ==
+            Pairs{{200, 206}, {202, 208}, {201, 207}, {203, 209}});
+    }
+    CHECK(rig.submits(ByteClass::demand) == 10 * kLayers);
+    CHECK(rig.step->counters().offline_picks == 32 * kK * kLayers);
+}
+
+TEST_CASE("MOE miss: a failed wave read ends the step after the layer's wait, before any L3 write") {
+    for (const auto status : {ReadResult::Status::failed, ReadResult::Status::cancelled}) {
+        CAPTURE(static_cast<int>(status));
+        HostRig rig({2, 2}, {12, 2});
+        rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
+        rig.world.on_arrival = [&rig, status](int layer, int) {
+            for (const auto& q : rig.reads.submitted()) {  // 58's wave read fails at layer 2; the others land
+                const bool bad = layer == 2 && q.range.offset == offset_of(2, 58);
+                rig.reads.try_complete(q.ticket, bad ? status : ReadResult::Status::done);
+            }
+        };
+        rig.prepare();
+        Driver d = rig.driver();
+        d.picks = [](int, std::int64_t, int j) { return 50 + (2 * j); };
+        try {
+            d.run(Mode::Decode, 0, 1);
+            FAIL("no error");
+        } catch (const std::runtime_error& e) {
+            CHECK(
+                std::string(e.what()) == std::string("MoeStep: layer 2 expert 58: its demand read failed (") +
+                                             (status == ReadResult::Status::failed ? "failed" : "cancelled") + ")");
+        }
+        const auto& log = rig.world.log;
+        REQUIRE(log.size() >= 2);
+        CHECK(log[log.size() - 2] == "cold_wait 2");
+        CHECK(log.back() == "pause");  // no end_waves, no write_cold of layer 2
+        CHECK(rig.world.count("write_cold 32") == 2);
+        CHECK(rig.world.count("end_waves 2") == 2);
+    }
+}
+
+TEST_CASE("MOE miss: a failed leased read is reported when the wave read into its slot lands") {
+    HostRig rig({2, 2}, {12, 2});
+    rig.world.on_cold_wait = [&rig](int layer) {
+        for (const auto& q : rig.reads.submitted()) {  // 50's read fails at layer 2; 54's into its slot lands
+            const bool bad = layer == 2 && q.range.offset == offset_of(2, 50);
+            rig.reads.try_complete(q.ticket, bad ? ReadResult::Status::failed : ReadResult::Status::done);
+        }
+    };
+    rig.prepare();
+    Driver d = rig.driver();
+    d.picks = [](int, std::int64_t, int j) { return 50 + (2 * j); };
     try {
         d.run(Mode::Decode, 0, 1);
         FAIL("no error");
     } catch (const std::runtime_error& e) {
-        CHECK(
-            std::string(e.what()) ==
-            "MoeStep: layer 0 expert 56: its class's free reserve is taken by this layer's leases (waves: not built)");
+        CHECK(std::string(e.what()) == "MoeStep: layer 2 expert 50: its demand read failed (failed)");
     }
-    CHECK(
-        with(rig.world.log, "lease") ==
-        std::vector<std::string>{"lease 0 50", "lease 0 52", "lease 0 54", "lease 0 56"});
-    CHECK(with(rig.world.log, "demand").empty());
-    CHECK(rig.world.count("cold_start 0") == 0);
+    CHECK(rig.world.count("wave_read 2 54") == 1);
+    CHECK(rig.world.log.back() == "pause");
+}
+
+namespace {
+
+ttiom::perf::Breakdown::Clock::time_point g_wave_now{};
+ttiom::perf::Breakdown::Clock::time_point fake_wave_now() { return g_wave_now; }
+
+}  // namespace
+
+TEST_CASE("MOE miss: the demand counts include every wave read") {
+    ttiom::perf::Breakdown bd({.timed = false, .now = &fake_wave_now});
+    HostRig rig({2, 2}, {12, 2}, ttiom::MoeOptions{.breakdown = &bd});
+    rig.world.now = [] { return g_wave_now; };
+    rig.world.slot = [](int layer, int) { return layer == 39 ? -1 : 0; };  // layer 39 alone has a Cold job
+    rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(ReadResult::Status::done, 0.25, 3.5); };
+    rig.world.on_arrival = [&rig](int, int) { rig.complete_demands(ReadResult::Status::done, 0.75, 2.0); };
+    rig.prepare();
+    Driver d = rig.driver();
+    d.picks = [](int, std::int64_t, int j) { return 50 + (2 * j); };
+    d.run(Mode::Decode, 0, 1);
+    REQUIRE(rig.world.cold_runs.size() == 1);
+    CHECK(rig.world.cold_runs[0].waves.size() == 4);
+    const ttiom::perf::Totals& t = bd.totals();
+    CHECK(t.demand_reads == 6);         // 2 leased, 4 in waves
+    CHECK(t.demand_bytes == 6 * 4096);  // class 0's whole 4 KiB slots
+    CHECK(t.demand_queue_ms == doctest::Approx((2 * 0.25) + (4 * 0.75)));
+    CHECK(t.demand_read_ms == doctest::Approx((2 * 3.5) + (4 * 2.0)));
 }
 
 TEST_CASE("MOE miss: a pick the hook skips gets no Hot entry, Cold pick, lease or read; other tiers are refused") {
@@ -373,6 +530,10 @@ TEST_CASE("MOE miss: end_waves with an empty span once per layer, also with no O
     rig.world.slot = [](int layer, int) { return layer % 3 == 0 ? 0 : -1; };  // every third layer has no Cold job
     d.run(Mode::Decode, 0, 1);
     CHECK(rig.world.count("end_waves 0") == kLayers);
+    CHECK(rig.world.cold_runs.size() == kLayers - 14);
+    for (const ColdRun& run : rig.world.cold_runs) {
+        CHECK(run.waves.empty());  // within the free reserve: no wave reads
+    }
     const auto& log = rig.world.log;
     for (int l = 0; l < kLayers; l += 3) {
         const std::size_t observe = index_in(log, "observe " + std::to_string(l));

@@ -12,6 +12,8 @@ target_sources(libttiom
         policy_choice.cpp
         seams.hpp
         testing.hpp
+        waves.cpp
+        waves.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/moe/moe_step.hpp
 )
 

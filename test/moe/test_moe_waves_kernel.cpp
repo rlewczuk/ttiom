@@ -1,0 +1,265 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// MoeStep's waves on HOST-FORM's real IQ2_XS HostKernel (005-SSD-STREAMING/HOST-TIER/OFFLINE-MISS/WAVES): layer 0's
+// Cold picks over test/host's synthetic records in a real HostCache behind the fake seams, its reads served in a
+// seeded random order by a thread, against the same picks all resident, bit for bit. Exits 77 on a CPU without the
+// IQ2_XS kernel's instruction sets. Nothing is written to disk.
+
+#define DOCTEST_CONFIG_IMPLEMENT
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <iterator>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "fakes.hpp"
+#include "host/cpu_features.hpp"
+#include "host/iq2xs_form.hpp"
+#include "host_test.hpp"
+#include "record_fixture.hpp"
+#include "synthetic.hpp"
+#include "test_times.hpp"
+
+namespace {
+
+namespace th = ttiom::test::host;
+namespace hd = ttiom::host::detail;
+using namespace ttiom::test::moe;
+using Mode = ::ttiom::dense::Mode;
+using Tier = ttiom::placement::Tier;
+using ttiom::reader::ReadRequest;
+using ttiom::reader::ReadResult;
+
+constexpr int kRows = 3;
+constexpr int kCold = th::record_experts;  // layer 0's experts 0..15 have records
+
+std::uint64_t pad() { return th::RecordModel::get().pad_rec(0); }
+
+// Layer 0's 16 records at their RecordModel offsets; every other (layer, expert) at one dummy 4 KiB range past them.
+std::vector<ttiom::FileRange> model_records() {
+    const auto host = static_cast<std::uint32_t>(ttiom::reader::Pack::host);
+    std::vector<ttiom::FileRange> r(std::size_t{kLayers} * 384, {host, kCold * pad(), 4096});
+    for (int e = 0; e < kCold; ++e) {
+        r[static_cast<std::size_t>(e)] = {host, e * pad(), th::RecordModel::get().rec(0)};
+    }
+    return r;
+}
+
+// One class of slots of the largest record stride.
+ttiom::placement::HostBudget one_class(std::uint32_t slots, std::uint32_t floor) {
+    std::uint64_t bytes = 0;
+    for (int l = 0; l < 4; ++l) {
+        bytes = std::max(bytes, th::RecordModel::get().pad_rec(l));
+    }
+    ttiom::placement::HostBudget b;
+    b.classes.push_back({.slot_bytes = bytes, .slots = slots, .reserve_floor = floor});
+    b.record_class.assign(std::size_t{kLayers} * 384, 0);
+    return b;
+}
+
+// The Reader: a thread serves the open reads in a seeded random order, 0-200 µs apart, copying layer 0's record of
+// the read's offset (zeros for the dummy range) into dst.
+class RecordReads final : public ttiom::HostReads {
+public:
+    explicit RecordReads(std::uint64_t seed) : rng_(seed), thread_([this] { serve(); }) {}
+    RecordReads(const RecordReads&) = delete;
+    RecordReads& operator=(const RecordReads&) = delete;
+    ~RecordReads() override {
+        {
+            const std::lock_guard lock(m_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        thread_.join();
+    }
+    ttiom::reader::Ticket submit(ReadRequest q) override {
+        const std::lock_guard lock(m_);
+        const ttiom::reader::Ticket t = next_++;
+        open_.emplace_back(t, std::move(q));
+        cv_.notify_all();
+        return t;
+    }
+    void raise(ttiom::reader::Ticket, ttiom::reader::Priority) override {}
+    bool cancel(ttiom::reader::Ticket) override { return false; }  // each read completes on its own
+    int lanes(ttiom::reader::Pack) const override { return 4; }
+
+private:
+    void serve() {
+        std::unique_lock lock(m_);
+        for (;;) {
+            cv_.wait(lock, [this] { return stop_ || !open_.empty(); });
+            if (open_.empty()) {
+                return;
+            }
+            const std::size_t i = rng_.below(open_.size());
+            auto [t, q] = std::move(open_[i]);
+            open_.erase(open_.begin() + static_cast<std::ptrdiff_t>(i));
+            const auto wait = std::chrono::microseconds(rng_.below(201));
+            lock.unlock();
+            std::this_thread::sleep_for(wait);
+            const std::uint64_t at = q.range.offset;
+            if (at < kCold * pad()) {
+                std::memcpy(q.dst.data(), th::RecordModel::get().record(0, static_cast<int>(at / pad())), q.range.size);
+            } else {
+                std::memset(q.dst.data(), 0, q.range.size);
+            }
+            q.done({t, ReadResult::Status::done, q.range.size, 0.1, 0.2});
+            lock.lock();
+        }
+    }
+
+    std::mutex m_;
+    std::condition_variable cv_;
+    th::Rng rng_;
+    ttiom::reader::Ticket next_ = 1;
+    bool stop_ = false;
+    std::vector<std::pair<ttiom::reader::Ticket, ReadRequest>> open_;
+    std::thread thread_;
+};
+
+ttiom::host::ThreadPool& pool() {
+    static ttiom::host::ThreadPool p(th::pool_options(4));
+    return p;
+}
+
+// A HostRig over the records, the reads and the real kernel; only layer 0 has Cold picks.
+struct KernelRig {
+    RecordReads reads;  // outlives the rig
+    HostRig rig;
+    KernelRig(std::uint32_t slots, std::uint32_t floor, std::uint64_t seed) :
+        reads(seed),
+        rig(HostRig::Setup{
+            .budget = one_class(slots, floor),
+            .records = model_records(),
+            .reads = &reads,
+            .cold =
+                [](int max_rows) {
+                    return ttiom::moe::make_cold_seam(
+                        hd::make_iq2xs_kernel(th::RecordModel::get().layout(), pool(), max_rows));
+                },
+            .options = {}}) {
+        rig.world.slot = [](int layer, int) { return layer == 0 ? -1 : 0; };
+    }
+};
+
+// Each row picks `set` rotated by its position: every expert in every row, with another weight in each.
+Picks picks_of(std::array<int, kK> first, std::array<int, kK> second) {
+    return [first, second](int layer, std::int64_t pos, int j) {
+        if (layer != 0) {
+            return default_pick(layer, pos, j);
+        }
+        const auto& set = pos < 10 ? first : second;
+        return set.at(static_cast<std::size_t>((pos + j) % kK));
+    };
+}
+
+float x_of(int row, std::size_t col) {
+    return 0.05f * static_cast<float>(static_cast<int>((static_cast<std::size_t>(row) * 131 + col * 7) % 41) - 20);
+}
+
+// Runs a decode step of kRows rows from pos and returns layer 0's Cold rows as written to the staging.
+std::vector<float> step_y(HostRig& rig, const Picks& picks, std::int64_t pos) {
+    Driver d = rig.driver();
+    d.picks = picks;
+    d.x = x_of;
+    std::vector<float> y;
+    d.after_cold = [&](int layer) {
+        if (layer == 0) {
+            const auto& s = rig.world.staging.at(kDecodeRows);
+            y.assign(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(kRows * kDim));
+        }
+    };
+    d.run(Mode::Decode, pos, kRows);
+    return y;
+}
+
+// The same picks with every expert of `set` resident (the fill's, landed).
+std::vector<float> resident_y(std::array<int, kK> set, const Picks& picks, std::int64_t pos) {
+    KernelRig k(2 + kK, 2, 1);
+    std::vector<ttiom::placement::Prefetch> fill;
+    for (const int e : set) {
+        fill.push_back(
+            {.id = static_cast<std::uint32_t>(1 + fill.size()),
+             .layer = 0,
+             .expert = static_cast<ttiom::placement::Expert>(e)});
+    }
+    k.rig.world.host_fill_loads = fill;
+    k.rig.prepare();
+    k.rig.cache->wait_fill();
+    std::vector<float> y = step_y(k.rig, picks, pos);
+    const auto& tiers = k.rig.policy->observed.at(0).tiers;
+    CHECK(tiers == std::vector<Tier>(static_cast<std::size_t>(kRows) * kK, Tier::host));
+    CHECK(k.rig.world.count("lease 0 " + std::to_string(set[0])) == 0);
+    return y;
+}
+
+std::vector<std::string> with_prefix(const std::vector<std::string>& log, const std::string& prefix) {
+    std::vector<std::string> out;
+    std::copy_if(
+        log.begin(), log.end(), std::back_inserter(out), [&](const std::string& e) { return e.rfind(prefix, 0) == 0; });
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("waves on the IQ2_XS kernel: all Offline in waves and lingering hits give the all-resident y") {
+    const std::array<int, kK> first{1, 3, 6, 8, 11, 14}, second{3, 8, 2, 5, 9, 12};
+    const Picks picks = picks_of(first, second);
+    const std::vector<float> want = resident_y(first, picks, 0);
+    REQUIRE(want.size() == std::size_t{kRows} * kDim);
+    CHECK(std::any_of(want.begin(), want.end(), [](float v) { return v != 0.0f; }));
+
+    for (const std::uint64_t seed : {11, 12, 13}) {
+        CAPTURE(seed);
+        // A 2-slot reserve for 6 Offline Experts: 1 and 3 leased, then 6, 8, 11 and 14 in two waves.
+        KernelRig k(2, 2, seed);
+        k.rig.prepare();
+        CHECK(th::same_bits(step_y(k.rig, picks, 0), want));
+        CHECK(k.rig.policy->observed.at(0).tiers == std::vector<Tier>(std::size_t{kRows} * kK, Tier::offline));
+        for (const int e : {6, 8, 11, 14}) {
+            CHECK(k.rig.world.count("wave_read 0 " + std::to_string(e)) == 1);
+            CHECK(k.rig.world.count("reader_submit 0 " + std::to_string(e)) == 1);
+        }
+        CHECK(k.rig.world.end_waves_last.at(0).size() == 2);
+    }
+
+    // Step 1 leaves 11, 14, 6 and 8 lingering in a 4-slot class (1 and 3's slots reused by 11 and 14); step 2 touches
+    // 8, leases 2, 3 and 5 into the other three, and reads 9 and 12 in a wave.
+    const std::vector<float> want2 = resident_y(second, picks, 10);
+    KernelRig k(4, 4, 21);
+    k.rig.prepare();
+    CHECK(th::same_bits(step_y(k.rig, picks, 0), want));
+    k.rig.world.log.clear();
+    CHECK(th::same_bits(step_y(k.rig, picks, 10), want2));
+    const auto& tiers = k.rig.policy->observed.at(kLayers).tiers;
+    for (std::size_t i = 0; i < tiers.size(); ++i) {
+        const int e = picks(0, 10 + static_cast<std::int64_t>(i / kK), static_cast<int>(i % kK));
+        CAPTURE(e);
+        CHECK(tiers[i] == (e == 8 ? Tier::host : Tier::offline));
+    }
+    CHECK(k.rig.world.count("touch 0 8") == 1);
+    CHECK(with_prefix(k.rig.world.log, "lease 0 ").size() == 4);  // 2, 3, 5; 9's gives none
+    CHECK(k.rig.world.count("wave_read 0 9") == 1);
+    CHECK(k.rig.world.count("wave_read 0 12") == 1);
+}
+
+int main(int argc, char** argv) {
+    if (const char* missing = hd::missing_cpu_feature(hd::detect_cpu_features())) {
+        std::cerr << "skipped: the CPU lacks " << missing << ", which the IQ2_XS kernel needs\n";
+        return 77;
+    }
+    doctest::Context context(argc, argv);
+    return context.run();
+}

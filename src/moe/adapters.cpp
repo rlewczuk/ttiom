@@ -117,13 +117,14 @@ private:
     reader::Reader& r_;
 };
 
+// The job's wave reads go around DemandReads: MOE records their results itself (they share the leased read's dst).
 class RealReader final : public ReaderSeam {
 public:
-    explicit RealReader(DemandReads& reads) : reads_(reads) {}
+    explicit RealReader(HostReads& reads) : reads_(reads) {}
     reader::Ticket submit(reader::ReadRequest q) override { return reads_.submit(std::move(q)); }
 
 private:
-    DemandReads& reads_;
+    HostReads& reads_;
 };
 
 class RealHost final : public HostSeam {
@@ -270,7 +271,7 @@ public:
         return std::make_unique<RealHost>(
             budget, records_of(form_, layers, experts), experts, demand_reads_, host_config_);
     }
-    std::unique_ptr<ReaderSeam> make_reader() override { return std::make_unique<RealReader>(demand_reads_); }
+    std::unique_ptr<ReaderSeam> make_reader() override { return std::make_unique<RealReader>(reads_); }
 
 private:
     ttnn::MeshDevice& device() const {
@@ -287,7 +288,7 @@ private:
     const HostCacheConfig& host_config_;
     const CodedPack& pack_;
     ReaderReads reads_;
-    DemandReads demand_reads_;  // the Host Cache's and the job's reads; outlives both (MoeStep drops them first)
+    DemandReads demand_reads_;  // the Host Cache's reads; outlives it (MoeStep drops it first)
     ttnn::MeshDevice* device_ = nullptr;
 };
 

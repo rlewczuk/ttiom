@@ -8,6 +8,7 @@ add_executable(test_moe_step_host
         fakes.hpp
         test_moe_miss.cpp
         test_moe_step_host.cpp
+        test_moe_waves.cpp
 )
 
 # src/moe/testing.hpp and its seams.
@@ -26,6 +27,27 @@ target_link_libraries(test_moe_step_host
 target_compile_definitions(test_moe_step_host PRIVATE TTIOM_PLACEMENT_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/scratch")
 
 ttiom_add_test(NAME moe_step_host COMMAND test_moe_step_host LABEL host)
+
+# MoeStep's waves on HOST-FORM's real IQ2_XS kernel over test/host's synthetic records (≈ 1.4 GB of RAM, a Host Cache
+# region of ≤ 8 slots, lock off; nothing written): all resident, all Offline in waves, lingering hits, 3 arrival
+# orders, bit for bit. Exits 77 on a CPU without the kernel's instruction sets; a mark never set would hang the job.
+add_executable(test_moe_waves_kernel
+        fakes.cpp
+        fakes.hpp
+        test_moe_waves_kernel.cpp
+)
+target_include_directories(test_moe_waves_kernel
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_moe_waves_kernel
+    PRIVATE
+        ttiom_host_records
+        ttiom_test_main
+        libttiom
+)
+target_compile_definitions(test_moe_waves_kernel PRIVATE TTIOM_PLACEMENT_SCRATCH="${CMAKE_CURRENT_BINARY_DIR}/scratch")
+ttiom_add_test(NAME moe_waves_kernel COMMAND test_moe_waves_kernel LABEL host TIMEOUT 60)
 
 # The device case of MoeStep with real stages at two layers: a forced mixed placement, no allocation inside a step,
 # and no buffer in a capture's transients; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json.

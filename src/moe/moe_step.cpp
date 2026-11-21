@@ -23,6 +23,7 @@
 #include "moe/host_fill.hpp"
 #include "moe/seams.hpp"
 #include "moe/testing.hpp"
+#include "moe/waves.hpp"
 
 namespace ttiom {
 
@@ -100,17 +101,28 @@ struct MoeStep::Impl {
     };
     std::vector<Split> split;
     std::vector<int> distinct;  // the layer's experts, each once, in pick order
-    struct Read {
-        HostSlot slot;
-        int expert;
-    };
+    using Read = moe::SlotExpert;
     std::vector<Read> leased;  // the layer's leases in ascending id: one demand read each, checked after the wait
     std::vector<Read> joined;  // its loading Host experts, each once: the picks joined their reads
     // Per class: leases taken in this layer, and whether the class's reserve ran out. The Offline Experts left over
-    // (ascending id) are WAVES's input with `leased` and `heat`.
+    // (ascending id, all classes) go in waves.
     std::vector<std::uint32_t> class_leases;
     std::vector<std::uint8_t> class_out;
     std::vector<int> rest;
+    // The layer's waves (§ 10.6 step 5.3), class by class: the planner's scratch, its plan, the job's reads (the job
+    // keeps pointers into them), and per read its slot and result. A result is written on a reader thread before the
+    // done sets the slot's mark, and read after the wait.
+    std::vector<Read> class_first, holders;
+    std::vector<int> class_rest;
+    std::vector<moe::Wave> plan;
+    std::vector<host::WaveRead> wave_reads;
+    struct WaveSlot {
+        HostSlot slot;
+        int layer, expert;
+        std::optional<reader::ReadResult> result;
+    };
+    std::vector<WaveSlot> waves;
+    std::vector<std::pair<HostSlot, placement::ExpertRef>> wave_last;  // each wave slot's last expert, for end_waves
     std::function<void(const dense::MoeInput&, std::span<placement::Tier>, std::span<const std::uint8_t>)>
         skip_observer;
     struct Applied {  // a Promotion MOE applied, until its Result: the Host Cache's duplicate flags follow it
@@ -243,6 +255,13 @@ struct MoeStep::Impl {
         leased.reserve(placement::kExperts);
         joined.reserve(placement::kExperts);
         rest.reserve(placement::kExperts);
+        class_first.reserve(placement::kExperts);
+        holders.reserve(placement::kExperts);
+        class_rest.reserve(placement::kExperts);
+        plan.reserve(placement::kExperts);
+        wave_reads.reserve(placement::kExperts);
+        waves.reserve(placement::kExperts);
+        wave_last.reserve(placement::kExperts);
         class_leases.assign(std::max<std::size_t>(1, host_budget.classes.size()), 0);
         class_out.assign(class_leases.size(), 0);
     }
@@ -469,12 +488,7 @@ struct MoeStep::Impl {
             ++class_leases[c];
             leased.push_back({.slot = *s, .expert = e});
         }
-        if (!rest.empty()) {
-            throw std::runtime_error(
-                named(layer, rest.front()) +
-                ": its class's free reserve is taken by this layer's leases (waves: not "
-                "built)");
-        }
+        plan_layer_waves(layer);
         for (const Read& r : leased) {
             host->demand(r.slot);
         }
@@ -483,6 +497,84 @@ struct MoeStep::Impl {
             if (x.needed && x.join) {
                 host->demand(x.slot);
                 joined.push_back({.slot = x.slot, .expert = e});
+            }
+        }
+    }
+
+    // Step 5.3's later waves, per class, over the leased slots: each later expert's picks read its chain's slot.
+    void plan_layer_waves(int layer) {
+        plan.clear();
+        wave_reads.clear();
+        waves.clear();
+        wave_last.clear();
+        if (rest.empty()) {
+            return;
+        }
+        const std::span<const float> layer_heat = std::span<const float>(heat).subspan(
+            static_cast<std::size_t>(layer) * placement::kExperts, placement::kExperts);
+        for (std::size_t c = 0; c < class_out.size(); ++c) {
+            if (class_out[c] == 0) {
+                continue;
+            }
+            class_first.clear();
+            class_rest.clear();
+            for (const Read& r : leased) {
+                if (r.slot.cls == c) {
+                    class_first.push_back(r);
+                }
+            }
+            for (const int e : rest) {
+                const std::size_t record = (static_cast<std::size_t>(layer) * placement::kExperts) + e;
+                if ((host_budget.record_class.empty() ? 0 : host_budget.record_class[record]) == c) {
+                    class_rest.push_back(e);
+                }
+            }
+            moe::plan_waves(class_first, class_rest, layer_heat, holders, plan);
+        }
+        for (const moe::Wave& w : plan) {
+            split[static_cast<std::size_t>(w.expert)].slot = w.slot;
+            // The atomic is the Host Cache's; the job clears it before the submit (host_form.hpp).
+            auto* mark = const_cast<std::atomic<bool>*>(&host->landed(w.slot));
+            wave_reads.push_back(
+                {.after = w.after,
+                 .expert = w.expert,
+                 .mark = mark,
+                 .token = static_cast<std::uint64_t>(waves.size())});
+            waves.push_back({.slot = w.slot, .layer = layer, .expert = w.expert, .result = std::nullopt});
+            const placement::ExpertRef last{
+                .layer = static_cast<std::uint16_t>(layer), .expert = static_cast<placement::Expert>(w.expert)};
+            const auto it =
+                std::find_if(wave_last.begin(), wave_last.end(), [&w](const auto& p) { return p.first == w.slot; });
+            if (it == wave_last.end()) {
+                wave_last.emplace_back(w.slot, last);
+            } else {
+                it->second = last;
+            }
+        }
+    }
+
+    // WaveReads::submit, on a pool worker once the wave's after has done its last down block: never blocks, never
+    // throws. A refused read settles as failed (its mark set), so the job ends and check_reads reports it.
+    static void submit_wave(void* ctx, const host::WaveRead& w) {
+        Impl& m = *static_cast<Impl*>(ctx);
+        WaveSlot& v = m.waves[static_cast<std::size_t>(w.token)];
+        const reader::ReadResult failed{
+            .ticket = 0, .status = reader::ReadResult::Status::failed, .bytes = 0, .queue_ms = 0.0, .read_ms = 0.0};
+        std::function<void(const reader::ReadResult&)> done;
+        try {
+            reader::ReadRequest q = m.host->wave_read(v.slot, v.layer, v.expert);
+            done = std::move(q.done);
+            q.done = [&v, done](const reader::ReadResult& r) {
+                v.result = r;
+                done(r);
+            };
+            m.wave_reader->submit(std::move(q));
+        } catch (...) {
+            v.result = failed;
+            if (done) {
+                done(failed);
+            } else {
+                w.mark->store(true, std::memory_order_release);
             }
         }
     }
@@ -614,7 +706,7 @@ struct MoeStep::Impl {
             cold_picks,
             std::span(y).first(valid),
             spin,
-            host::WaveReads{});
+            wave_reads.empty() ? host::WaveReads{} : host::WaveReads{wave_reads, &submit_wave, this});
     }
 
     void hot_phase(const dense::MoeDeviceInput& in) {
@@ -685,7 +777,8 @@ struct MoeStep::Impl {
         } else {
             observe(step);
         }
-        host->end_waves({});  // after every layer's wait: the step's transients become computed (§ 10.3)
+        host->end_waves(wave_last);  // after every layer's wait: the step's transients become computed (§ 10.3)
+        wave_last.clear();
         // The staging's rows from `dirty` on are 0. A layer without Cold picks only zeroes what is not 0 yet: zeros
         // after zeros write nothing.
         int& dirty = cold_rows[R];
@@ -710,20 +803,30 @@ struct MoeStep::Impl {
         perf::mark(bd(), in.layer, perf::Event::l3_written);
     }
 
-    // A failed demand or joined read: its slot holds no record, so the layer's Cold sum is never written (HOST-CUTOVER
-    // Plan decision 3). The leased reads' results also go to the demand counts.
+    // A failed demand, wave or joined read: its slot holds no record, so the layer's Cold sum is never written
+    // (HOST-CUTOVER Plan decision 3). The leased and wave reads' results also go to the demand counts. A leased read
+    // is judged by its own result: failed() is its slot's last read, which a later wave's may be.
+    [[noreturn]] void demand_failed(int layer, int expert, const std::optional<reader::ReadResult>& got) {
+        cold_started = false;
+        const bool cancelled = got && got->status == reader::ReadResult::Status::cancelled;
+        throw std::runtime_error(
+            named(layer, expert) + ": its demand read failed (" + (cancelled ? "cancelled" : "failed") + ")");
+    }
     void check_reads(int layer) {
         for (const Read& r : leased) {
             const std::optional<reader::ReadResult> got = host->demand_result(r.slot);
-            if (host->failed(r.slot)) {
-                cold_started = false;
-                const bool cancelled = got && got->status == reader::ReadResult::Status::cancelled;
-                throw std::runtime_error(
-                    named(layer, r.expert) + ": its demand read failed (" + (cancelled ? "cancelled" : "failed") + ")");
+            if (got ? got->status != reader::ReadResult::Status::done : host->failed(r.slot)) {
+                demand_failed(layer, r.expert, got);
             }
             if (got) {
                 perf::count_demand_read(bd(), got->bytes, got->queue_ms, got->read_ms);
             }
+        }
+        for (const WaveSlot& w : waves) {
+            if (!w.result || w.result->status != reader::ReadResult::Status::done) {
+                demand_failed(layer, w.expert, w.result);
+            }
+            perf::count_demand_read(bd(), w.result->bytes, w.result->queue_ms, w.result->read_ms);
         }
         for (const Read& j : joined) {
             if (host->failed(j.slot)) {

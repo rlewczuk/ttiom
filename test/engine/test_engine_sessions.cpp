@@ -520,18 +520,27 @@ TEST_SUITE("sessions") {
     }
 
     TEST_CASE("cancel one of 32: it ends within 2 more tokens, the others as alone; a cancel in a prefill") {
+        // The counts at the cancel are taken once the reader has handled it (the unknown cancel's warning), with
+        // the backend hung at a later step, so the bound does not depend on how soon the threads run. r7 has 3
+        // tokens after step 3.
         const std::vector<std::string> sets{"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"};
         std::vector<json> requests;
         requests.reserve(32);
         for (std::size_t k = 0; k < 32; ++k) {
             requests.push_back(numbered(k, 1 + k % 3, 20));
         }
-        EngineHarness h(sets);
+        std::vector<std::string> hang = sets;
+        hang.emplace_back("fake.hang_at_step=8");
+        EngineHarness h(hang);
         queue_all(h, requests);
         h.start();
         REQUIRE(h.out().wait_for([](const Lines& l) { return of(l, "token", "r7").size() >= 3; }));
-        const std::size_t seen = of(h.out().lines(), "token", "r7").size();
         h.send(cancel("r7"));
+        h.send(cancel("sentinel"));
+        REQUIRE(h.err().wait_for([](const Lines& l) { return has_warning(l, "unknown_cancel"); }));
+        const std::size_t seen = of(h.out().lines(), "token", "r7").size();
+        CHECK(seen >= 3);
+        h.fake().release_hang();
         h.close();
         CHECK(h.join() == 0);
         const Lines out = h.out().lines();
@@ -549,19 +558,25 @@ TEST_SUITE("sessions") {
             CHECK(token_ids(out, id_of(k)) == token_ids(alone(quick, requests[k]).out, id_of(k)));
         }
 
-        // A cancel during session 1's prefill of 32 chunks, while session 0 decodes.
-        EngineHarness p({"sessions=4", "fake.eos_after=-1", "fake.step_ms=5", "prefill.chunk_tokens=256"});
+        // A cancel during session 1's prefill of 32 chunks, while session 0 decodes: its chunks are at the odd
+        // steps, its 4th at step 7.
+        EngineHarness p(
+            {"sessions=4", "fake.eos_after=-1", "fake.step_ms=5", "prefill.chunk_tokens=256", "fake.hang_at_step=7"});
         json longer = numbered(1, 8192, 4);
         queue_all(p, {numbered(0, 3, 400), longer});
         p.start();
-        REQUIRE(poll([&] {
+        const auto chunks_of_1 = [&] {
             const auto r = p.fake().record();
-            return std::count_if(r.chunks.begin(), r.chunks.end(), [](const auto& c) { return c.session == 1; }) >= 3;
-        }));
-        const auto r0 = p.fake().record();
-        const auto chunks_at_cancel = static_cast<std::size_t>(
-            std::count_if(r0.chunks.begin(), r0.chunks.end(), [](const auto& c) { return c.session == 1; }));
+            return static_cast<std::size_t>(
+                std::count_if(r.chunks.begin(), r.chunks.end(), [](const auto& c) { return c.session == 1; }));
+        };
+        REQUIRE(poll([&] { return chunks_of_1() >= 3; }));
         p.send(cancel("r1"));
+        p.send(cancel("sentinel"));
+        REQUIRE(p.err().wait_for([](const Lines& l) { return has_warning(l, "unknown_cancel"); }));
+        const std::size_t chunks_at_cancel = chunks_of_1();
+        CHECK(chunks_at_cancel >= 3);
+        p.fake().release_hang();
         REQUIRE(p.out().wait_for([](const Lines& l) { return !of(l, "final", "r1").empty(); }));
         p.send(cancel("r0"));
         p.close();

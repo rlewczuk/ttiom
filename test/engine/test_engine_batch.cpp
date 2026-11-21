@@ -22,8 +22,11 @@ namespace {
 
 Rig model_rig() {
     const std::filesystem::path model = model_dir_or_skip();
+    // The default cap and fill (test/engine/CMakeLists.txt): at 16 GiB without the fill the 32 prompts' chunk steps
+    // alone would pass the 22.5-min device-job rule.
     std::vector<std::string> args = {
         "--model-dir", model.string(), "--set", "sessions=32", "--set", "context_length=4096"};
+    args.insert(args.end(), kDefaultCapAndFill.begin(), kDefaultCapAndFill.end());
     const PromptSet set = read_prompt_set(TTIOM_SOURCE_DIR);
     return {
         .name = "batch",

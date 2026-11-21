@@ -647,6 +647,8 @@ void Running::final(
         const Picks own = backend.session_picks(session);  // shared steps count every session's rows in the totals
         stats.routed_picks = own.routed_picks;
         stats.hot_picks = own.hot_picks;
+        stats.host_picks = own.host_picks;
+        stats.offline_picks = own.offline_picks;
     }
     protocol::FinalEvent f = final_event(
         request.id,

@@ -185,9 +185,13 @@ json check_phase(const json& final_line, const std::string& phase) {
         sum += v;
     }
     CHECK(std::abs(p.at("other_ms").get<double>() - (p.at("total_ms").get<double>() - sum)) <= 1e-6);
-    for (const char* k : {"steps", "writes", "readbacks", "replays"}) {
+    for (const char* k : {"steps", "writes", "readbacks", "replays", "demand_reads", "demand_bytes"}) {
         CAPTURE(k);
         CHECK(p.at(k).is_number_unsigned());
+    }
+    for (const char* k : {"stall_ms", "demand_queue_ms", "demand_read_ms"}) {  // stall_ms is within cold_ms
+        CAPTURE(k);
+        CHECK(p.at(k).is_number());
     }
     return p;
 }
@@ -286,6 +290,26 @@ TEST_SUITE("requests") {
             CHECK(st.at("promotion_failures") == c.promotion_failures);
             CHECK(st.at("evictions") == c.evictions);
             CHECK(c.routed_picks > 0);
+            for (const char* k :
+                 {"host_picks",
+                  "offline_picks",
+                  "ssd_demand_bytes",
+                  "ssd_promotion_bytes",
+                  "ssd_prefetch_bytes",
+                  "ssd_fill_bytes",
+                  "stall_ms"}) {
+                CAPTURE(k);
+                CHECK(st.at(k) == 0);  // FakeBackend has no Host Cache and no reader
+            }
+            for (const char* phase : {"prefill", "decode", "score"}) {
+                CAPTURE(phase);
+                const json p = check_phase(f, phase);
+                for (const char* k :
+                     {"stall_ms", "demand_reads", "demand_bytes", "demand_queue_ms", "demand_read_ms"}) {
+                    CAPTURE(k);
+                    CHECK(p.at(k) == 0);
+                }
+            }
             for (const char* k :
                  {"queue_ms", "tokenize_ms", "prefill_ms", "decode_ms", "score_ms", "prefill_tok_s", "decode_tok_s"}) {
                 CAPTURE(k);
@@ -966,6 +990,116 @@ TEST_SUITE("requests") {
             CHECK(p.at("steps") == 0);
             CHECK(p.at("other_ms") == 0.0);
         }
+    }
+
+    TEST_CASE("stats and breakdown: the miss path's counters as request deltas, picks per Session, stall per phase") {
+        // Totals that grow with every prefill and window call, from a non-zero start: counters() as the engine's
+        // lifetime totals (other Sessions' rows included), session_picks() as this Session's since its reset.
+        class Scripted final : public Forwarding {
+        public:
+            using Forwarding::Forwarding;
+            using Forwarding::prefill;
+            using Forwarding::window;
+            void reset(std::int32_t session) override {
+                Forwarding::reset(session);
+                own_calls_ = 0;
+            }
+            void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
+                Forwarding::prefill(session, ids);
+                bump(prefill_step());
+            }
+            void window(std::span<const ttiom::engine::Part> parts) override {
+                Forwarding::window(parts);
+                bump(window_step());
+            }
+            ttiom::engine::Counters counters() const override {
+                ttiom::engine::Counters c = fake_.counters();
+                c.host_picks = 5000 + (100 * calls_);
+                c.offline_picks = 7000 + (50 * calls_);
+                c.ssd_demand_bytes = 1'000'000 + (4096 * calls_);
+                c.ssd_promotion_bytes = 2'000'000 + (8192 * calls_);
+                c.ssd_prefetch_bytes = 3'000'000 + (16384 * calls_);
+                c.ssd_fill_bytes = 4'000'000 + (32768 * calls_);
+                return c;
+            }
+            ttiom::engine::Picks session_picks(std::int32_t session) const override {
+                ttiom::engine::Picks p = fake_.session_picks(session);
+                p.host_picks = 7 * own_calls_;
+                p.offline_picks = 3 * own_calls_;
+                return p;
+            }
+            ttiom::perf::Totals breakdown() const override { return fake_.breakdown() + extra_; }
+
+            static ttiom::perf::Totals prefill_step() {
+                ttiom::perf::Totals t;
+                t.stall_ms = 2.5;
+                t.demand_reads = 3;
+                t.demand_bytes = 12288;
+                t.demand_queue_ms = 0.5;
+                t.demand_read_ms = 1.25;
+                return t;
+            }
+            static ttiom::perf::Totals window_step() {
+                ttiom::perf::Totals t;
+                t.stall_ms = 1.0;
+                t.demand_reads = 1;
+                t.demand_bytes = 4096;
+                t.demand_queue_ms = 0.25;
+                t.demand_read_ms = 0.75;
+                return t;
+            }
+
+        private:
+            void bump(const ttiom::perf::Totals& t) {
+                ++calls_;
+                ++own_calls_;
+                extra_ = extra_ + t;
+            }
+            std::uint64_t calls_ = 1, own_calls_ = 0;  // calls_ from 1: the totals start non-zero
+            ttiom::perf::Totals extra_ = prefill_step();
+        };
+
+        EngineHarness h({"fake.eos_after=-1"});
+        Scripted scripted(h);
+        h.send(gen("g", {{"tokens", Ids{5, 6, 7}}, {"max_tokens", 4}}));       // 1 chunk, then 3 decode windows
+        h.send(json{{"type", "score"}, {"id", "s"}, {"tokens", Ids(20, 9)}});  // 2 score windows
+        h.close();
+        h.start(&scripted);
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines();
+
+        const auto check_final = [](const json& f, std::uint64_t calls, double stall) {
+            const json& st = f.at("stats");
+            CHECK(st.at("host_picks") == 7 * calls);
+            CHECK(st.at("offline_picks") == 3 * calls);
+            CHECK(st.at("ssd_demand_bytes") == 4096 * calls);
+            CHECK(st.at("ssd_promotion_bytes") == 8192 * calls);
+            CHECK(st.at("ssd_prefetch_bytes") == 16384 * calls);
+            CHECK(st.at("ssd_fill_bytes") == 32768 * calls);
+            CHECK(st.at("stall_ms").get<double>() == doctest::Approx(stall));
+        };
+        const auto check_counts = [](const json& p, std::uint64_t steps, const ttiom::perf::Totals& one) {
+            CHECK(p.at("stall_ms").get<double>() == doctest::Approx(one.stall_ms * static_cast<double>(steps)));
+            CHECK(p.at("demand_reads") == one.demand_reads * steps);
+            CHECK(p.at("demand_bytes") == one.demand_bytes * steps);
+            CHECK(
+                p.at("demand_queue_ms").get<double>() ==
+                doctest::Approx(one.demand_queue_ms * static_cast<double>(steps)));
+            CHECK(
+                p.at("demand_read_ms").get<double>() ==
+                doctest::Approx(one.demand_read_ms * static_cast<double>(steps)));
+        };
+
+        const json g = of(out, "final", "g").at(0);
+        check_final(g, 4, 2.5 + (3 * 1.0));
+        check_counts(check_phase(g, "prefill"), 1, Scripted::prefill_step());  // other_ms = total - Σ parts
+        check_counts(check_phase(g, "decode"), 3, Scripted::window_step());
+        check_counts(check_phase(g, "score"), 0, Scripted::window_step());
+
+        const json sc = of(out, "final", "s").at(0);
+        check_final(sc, 2, 2 * 1.0);
+        check_counts(check_phase(sc, "prefill"), 0, Scripted::prefill_step());
+        check_counts(check_phase(sc, "score"), 2, Scripted::window_step());
     }
 
     TEST_CASE("breakdown: perf.breakdown=false leaves every component 0, other_ms the total; counts still count") {

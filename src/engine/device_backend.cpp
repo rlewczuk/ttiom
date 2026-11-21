@@ -83,6 +83,7 @@ DeviceParams device_params(const Config& c) {
     p.moe.reproducible = c.get_bool("reproducible");
     p.moe.overlap = true;
     p.moe.decode_spin_us = static_cast<int>(c.get_int("host.decode_spin_us"));
+    p.moe.host_fill = c.get_bool("moe.host_fill");
     p.debug = c.get_string("log.level") == "debug";
     p.breakdown = c.get_bool("perf.breakdown");
     p.sync_segments = c.get_bool("perf.sync_segments");
@@ -128,32 +129,6 @@ std::unique_ptr<host::HostForm> open_host_form(const ModelDir& dir) {
     } catch (const std::exception& e) {
         throw DeviceError(std::string("host_form: ") + e.what());
     }
-}
-
-std::optional<std::string> host_fit_failure(const MemoryLedger& l) {
-    const placement::HostBudget& h = l.host;
-    if (h.classes.empty()) {
-        return std::nullopt;
-    }
-    std::vector<std::uint64_t> records(h.classes.size());
-    for (const std::uint8_t c : h.record_class) {
-        ++records.at(c);
-    }
-    bool fits = true;
-    std::uint64_t need = 0, slots = 0;
-    for (std::size_t c = 0; c < h.classes.size(); ++c) {
-        const placement::HostClass& k = h.classes[c];
-        fits = fits && k.slots >= records[c] + k.reserve_floor;
-        need += (records[c] + k.reserve_floor) * k.slot_bytes;
-        slots += k.slots;
-    }
-    if (fits) {
-        return std::nullopt;
-    }
-    return "memory: cap " + std::to_string(l.cap) + " B (" + cap_source_name(l.cap_source) + "): the Host Cache of " +
-           std::to_string(h.bytes) + " B holds " + std::to_string(slots) +
-           " slots, but every record plus the floors (" + std::to_string(h.record_class.size()) + " records) need " +
-           std::to_string(need) + " B: until Offline Experts are served, raise memory.cap_mib or RLIMIT_MEMLOCK";
 }
 
 std::optional<std::string> slot_floor_failure(
@@ -372,18 +347,31 @@ public:
     Picks session_picks(std::int32_t session) const override {
         check_session(session);
         const MoeCounters m = moe_->counters(session);
-        return {.routed_picks = m.routed_picks, .hot_picks = m.hot_picks};
+        return {
+            .routed_picks = m.routed_picks,
+            .hot_picks = m.hot_picks,
+            .host_picks = m.host_picks,
+            .offline_picks = m.offline_picks};
     }
 
     Counters counters() const override {
         const MoeCounters m = moe_->counters();
         const ExpertCacheStats c = moe_->cache().stats();
+        const auto bytes = [r = reader_->stats()](reader::ByteClass k) {
+            return r.bytes.at(static_cast<std::size_t>(k));
+        };
         return {
             .routed_picks = m.routed_picks,
             .hot_picks = m.hot_picks,
             .promotions = c.done,
             .promotion_failures = c.failed,
-            .evictions = c.evictions};
+            .evictions = c.evictions,
+            .host_picks = m.host_picks,
+            .offline_picks = m.offline_picks,
+            .ssd_demand_bytes = bytes(reader::ByteClass::demand),
+            .ssd_promotion_bytes = bytes(reader::ByteClass::promotion),
+            .ssd_prefetch_bytes = bytes(reader::ByteClass::prefetch),
+            .ssd_fill_bytes = bytes(reader::ByteClass::fill)};
     }
 
     bool save_profile() override {
@@ -530,9 +518,6 @@ private:
             throw DeviceError(std::string("memory: ") + e.what());
         }
         notices_.memory_ledger(ledger_.event());
-        if (const auto failure = host_fit_failure(ledger_)) {
-            throw DeviceError(*failure);
-        }
     }
 
     // ARCH § 1.2: the stack, the MoE stage (the Expert Cache), the Engram stage, the device, then the host parts.

@@ -66,11 +66,6 @@ LedgerInputs ledger_inputs(
 // Step host_form: the IQ2_XS form (host::make_host_form); DeviceError "host_form: …" when it fails.
 std::unique_ptr<host::HostForm> open_host_form(const ModelDir&);
 
-// The interim cap (until OFFLINE-MISS serves Offline Experts): std::nullopt when every class holds all its records
-// plus its reserve floor, else the startup_failed message, starting as split_memory's "memory: cap <cap> B (<source>):
-// " and naming the Host Cache's bytes and the bytes every record plus the floors need. A ledger without classes passes.
-std::optional<std::string> host_fit_failure(const MemoryLedger&);
-
 inline constexpr std::uint32_t kSlotFloorPerLayer = 2;  // docs/architecture.md § 8.2.1
 
 // The slot floor's verdict on a Placement's slots per layer: std::nullopt when it may start, else the startup_failed

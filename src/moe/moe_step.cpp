@@ -236,7 +236,7 @@ struct MoeStep::Impl {
         heat = placement::profile_heat(profile, heat_scale);
         host->set_heat(heat);
         std::vector<placement::Prefetch> fill;
-        if (!host_budget.classes.empty()) {
+        if (options.host_fill && !host_budget.classes.empty()) {
             const std::size_t records = host_budget.record_class.size();
             std::vector<std::uint64_t> offsets(records);
             for (std::size_t i = 0; i < records; ++i) {

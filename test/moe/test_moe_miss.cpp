@@ -10,8 +10,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <initializer_list>
 #include <iterator>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -722,5 +724,64 @@ TEST_CASE("MOE miss: stall and demand counts from the job and read times; joins 
         CHECK(rig.step->counters().offline_picks == 4);
         CHECK(rig.step->counters(0).host_picks == 2);
         CHECK(rig.step->counters(0).offline_picks == 4);
+    }
+}
+
+TEST_CASE(
+    "MOE miss: moe.host_fill=false starts no loads, reports the fill at once, and every non-Hot pick is Offline") {
+    // Only layer 39 has Cold picks, so its slots linger into the next step.
+    const auto run = [](bool fill) {
+        ttiom::MoeOptions options{.host_fill = fill};
+        auto loaded = std::make_shared<std::promise<ttiom::HostCacheLoadReport>>();
+        options.host_cache_loaded = [loaded](const ttiom::HostCacheLoadReport& r) { loaded->set_value(r); };
+        auto rig = std::make_unique<HostRig>(
+            std::pair<std::uint32_t, std::uint32_t>{12, 2},
+            std::pair<std::uint32_t, std::uint32_t>{12, 2},
+            std::move(options));
+        rig->world.host_fill_loads.reset();  // the real HostCache runs MoeStep's own fill
+        rig->world.on_cold_wait = [r = rig.get()](int) { r->complete_demands(); };
+        rig->world.slot = [](int layer, int e) { return layer < 39 || e == 10 ? 0 : -1; };
+        auto report = loaded->get_future();
+        rig->prepare();
+        return std::pair{std::move(rig), std::move(report)};
+    };
+
+    SUBCASE("false") {
+        auto [rig, report] = run(false);
+        CHECK(rig->world.host_fill.empty());
+        REQUIRE(report.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+        const ttiom::HostCacheLoadReport r = report.get();
+        CHECK(r.experts == 0);
+        CHECK(r.failed == 0);
+        CHECK(r.bytes == 0);
+        CHECK(rig->submits(ByteClass::fill) == 0);
+
+        Driver d = rig->driver();
+        d.picks = [](int, std::int64_t, int j) { return std::array{10, 30, 31, 32, 33, 34}.at(j); };
+        d.run(Mode::Decode, 0, 1);
+        CHECK(
+            observed(*rig, 0, 39).tiers ==
+            std::vector<Tier>{Tier::device, Tier::offline, Tier::offline, Tier::offline, Tier::offline, Tier::offline});
+        for (const int e : {30, 31, 32, 33, 34}) {
+            CHECK(rig->world.count("demand 39 " + std::to_string(e)) == 1);
+        }
+        CHECK(rig->submits(ByteClass::demand) == 5);
+        CHECK(rig->step->counters().offline_picks == 5);
+        CHECK(rig->step->counters().host_picks == 0);
+
+        d.run(Mode::Decode, 1, 1);
+        CHECK(
+            observed(*rig, 1, 39).tiers ==
+            std::vector<Tier>{Tier::device, Tier::host, Tier::host, Tier::host, Tier::host, Tier::host});
+        CHECK(rig->submits(ByteClass::demand) == 5);  // no read
+        CHECK(rig->step->counters().offline_picks == 5);
+        CHECK(rig->step->counters().host_picks == 5);
+    }
+    SUBCASE("true: MoeStep's default fill") {
+        auto [rig, report] = run(true);
+        CHECK_FALSE(rig->world.host_fill.empty());
+        rig->land_fill(rig->world.host_fill.size());
+        REQUIRE(report.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        CHECK(report.get().experts == rig->world.host_fill.size());
     }
 }

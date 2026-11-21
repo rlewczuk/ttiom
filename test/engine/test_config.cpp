@@ -160,6 +160,7 @@ const std::set<std::string> engine_keys = {
     "engram.cpus",
     "memory.lock_host_variants",
     "memory.cap_mib",
+    "moe.host_fill",
     "cache.budget_mib",
     "cache.reserve_mib",
     "cache.verify_checksums",
@@ -296,6 +297,7 @@ TEST_SUITE("config") {
         CHECK(c.cache_budget_mib() == std::nullopt);
         CHECK(c.value("memory.cap_mib") == "auto");
         CHECK(c.memory_cap_mib() == std::nullopt);
+        CHECK(c.get_bool("moe.host_fill"));
         CHECK(c.placement() == ttiom::placement::Config{});
         const Config f = with_sets({}, true);
         CHECK(f.get_int("fake.eos_after") == 16);

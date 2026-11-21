@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -84,7 +85,7 @@ const ModelDir& model_dir() {
             std::exit(77);
         }
         if (under_valgrind()) {
-            // Its address space (128 GB in 3.22) is smaller than the Host Pack (≈ 149 GB), so the kit's mmap fails.
+            // Its address space (128 GB in 3.22) is smaller than the Host Pack (≈ 149 GB), which record() maps.
             std::cerr << "skipped: valgrind cannot map the Host Pack the kit's Cold Experts read\n";
             std::exit(77);
         }
@@ -102,74 +103,67 @@ ExpertCacheConfig kit_cache(ExpertCacheConfig c) {
     return c;
 }
 
-// The Host Cache of the kit (Plan decision 1): every expert resident, its record in place in the read-only mapping,
-// so the model tests read through the page cache as the ISTA mapping did, not ≈ 149 GB by O_DIRECT per kit.
-class MappedHost final : public ttiom::moe::HostSeam {
-public:
-    MappedHost(const host::HostForm& form, const HostPackMap& map) : form_(form), map_(map) {}
-    std::optional<HostSlot> find(int layer, int expert) const override {
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast): HostSlot::data is writable; the kernel only reads it
-        auto* data = const_cast<std::byte*>(map_.at(form_.locate(layer, expert).offset));
-        return HostSlot{.cls = 0, .index = static_cast<std::uint32_t>((layer * kExperts) + expert), .data = data};
-    }
-    HostCache::State state(const HostSlot&) const override { return HostCache::State::resident; }
-    bool failed(const HostSlot&) const override { return false; }
-    const std::atomic<bool>& landed(const HostSlot&) const override { return landed_; }
-    void demand(const HostSlot&) override { throw std::logic_error("MappedHost: every expert is resident"); }
-    void set_hot(int, int, bool) override {}
-    std::vector<placement::Result> commit() override { return {}; }
-    void set_heat(std::span<const float>) override {}
-    void start_fill(
-        std::span<const placement::Prefetch>, std::function<void(const HostCacheLoadReport&)> done) override {
-        done({.ms = 0, .experts = 0, .failed = 0, .bytes = 0});
-    }
-    std::uint64_t offset(int layer, int expert) const override { return form_.locate(layer, expert).offset; }
-    void touch(const HostSlot&) override { throw std::logic_error("MappedHost: every expert is resident"); }
-    std::optional<HostSlot> lease(int, int) override { throw std::logic_error("MappedHost: every expert is resident"); }
-    reader::ReadRequest wave_read(const HostSlot&, int, int) const override {
-        throw std::logic_error("MappedHost: every expert is resident");
-    }
-    void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>>) override {}
-    std::span<const placement::ExpertRef> transients() const override { return {}; }
-    void check(const placement::Decisions&) const override {}
-    void apply(const placement::Decisions&) override {}
-    std::optional<reader::ReadResult> demand_result(const HostSlot&) override { return std::nullopt; }
+constexpr std::uint64_t kSmallHostBytes = std::uint64_t{8} << 30;  // KitHost::small: 8 GiB
 
-private:
-    const host::HostForm& form_;
-    const HostPackMap& map_;
-    std::atomic<bool> landed_{true};
-};
+// The kit's Host Cache classes over the form's slot bytes, floor = the Host Pack's reader lanes + the pool's CPUs (as
+// ENGINE's ledger_inputs): 8 GiB, or (full) every record plus each class's floor. Any size above the floors gives the
+// same outputs; only the test time depends on it.
+placement::HostBudget kit_budget(
+    KitHost host,
+    const ModelDir& dir,
+    const host::HostForm& form,
+    const reader::Reader& reader,
+    std::size_t pool_size,
+    const placement::UsageProfile& profile) {
+    const int layers = dir.coded_pack().layers(), experts = dir.coded_pack().experts();
+    std::vector<std::uint64_t> slot_bytes;
+    slot_bytes.reserve(static_cast<std::size_t>(layers) * static_cast<std::size_t>(experts));
+    for (int l = 0; l < layers; ++l) {
+        for (int e = 0; e < experts; ++e) {
+            slot_bytes.push_back(form.slot_bytes(l, e));
+        }
+    }
+    const auto pack = static_cast<reader::Pack>(form.locate(0, 0).file);
+    const auto floor = static_cast<std::uint32_t>(reader.lanes(pack)) + static_cast<std::uint32_t>(pool_size);
+    std::uint64_t bytes = kSmallHostBytes;
+    if (host == KitHost::full) {
+        const std::set<std::uint64_t> sizes(slot_bytes.begin(), slot_bytes.end());
+        bytes = 0;
+        for (const std::uint64_t b : slot_bytes) {
+            bytes += b;
+        }
+        for (const std::uint64_t b : sizes) {
+            bytes += std::uint64_t{floor} * b;
+        }
+    }
+    return placement::host_classes(bytes, slot_bytes, floor, profile);
+}
 
-// The real Backend but for make_host, which gives a MappedHost.
-class MappedBackend final : public ttiom::moe::Backend {
-public:
-    MappedBackend(std::unique_ptr<ttiom::moe::Backend> real, const host::HostForm& form, const HostPackMap& map) :
-        real_(std::move(real)), form_(form), map_(map) {}
-    void bind(ttnn::MeshDevice& device) override { real_->bind(device); }
-    std::unique_ptr<ttiom::moe::HotSeam> make_hot(int max_rows) override { return real_->make_hot(max_rows); }
-    std::unique_ptr<ttiom::moe::ColdSeam> make_cold(int max_rows) override { return real_->make_cold(max_rows); }
-    std::unique_ptr<ttiom::moe::DeviceWork> make_device_work(int decode_rows, int chunk_tokens) override {
-        return real_->make_device_work(decode_rows, chunk_tokens);
-    }
-    placement::Budgets budgets() override { return real_->budgets(); }
-    std::unique_ptr<ttiom::moe::CacheSeam> make_cache(const placement::Placement& p) override {
-        return real_->make_cache(p);
-    }
-    std::unique_ptr<ttiom::moe::ReaderSeam> make_reader() override { return real_->make_reader(); }
-    std::unique_ptr<ttiom::moe::HostSeam> make_host(const placement::HostBudget&) override {
-        return std::make_unique<MappedHost>(form_, map_);
-    }
+HostCacheConfig kit_host_config(const ModelDir& dir) {
+    return {
+        .layers = static_cast<std::uint16_t>(dir.coded_pack().layers()),
+        .experts = static_cast<std::uint16_t>(dir.coded_pack().experts()),
+        .lock = false,
+        .fill_cpus = {1}};
+}
 
-private:
-    std::unique_ptr<ttiom::moe::Backend> real_;
-    const host::HostForm& form_;
-    const HostPackMap& map_;
-};
+// KitHost::small runs the miss path (HOST-TIER § Tests and runs): no fill, so every non-Hot expert starts Offline.
+// The caller's host_cache_loaded runs, then `loaded` is set.
+MoeOptions kit_moe(MoeOptions o, KitHost host, const std::shared_ptr<std::promise<void>>& loaded) {
+    o.host_fill = host == KitHost::full;
+    o.host_cache_loaded = [inner = std::move(o.host_cache_loaded), loaded](const HostCacheLoadReport& r) {
+        if (inner) {
+            inner(r);
+        }
+        loaded->set_value();
+    };
+    return o;
+}
 
 }  // namespace
 
 MoeStepKit::MoeStepKit(const ModelDir& dir, const MoeStepOptions& o, std::vector<int> cpus) :
+    dir_(dir),
     cache_(kit_cache(o.cache)),
     placement_(forced_profile(dir, o.placement)),
     pool_(std::make_unique<host::ThreadPool>(host::ThreadPoolOptions{.cpus = std::move(cpus)})),
@@ -179,15 +173,17 @@ MoeStepKit::MoeStepKit(const ModelDir& dir, const MoeStepOptions& o, std::vector
          .read_only = true,
          .shipped_only = true})),
     reader_(dir, reader::ReaderConfig{.cpus = {1}}),
+    host_config_(kit_host_config(dir)),
     form_(host::make_host_form(host::FormKind::iq2_xs, dir)),
-    map_(std::make_unique<HostPackMap>(dir.host_pack().reader(0).path().parent_path())),
+    host_(o.host),
+    host_budget_(kit_budget(o.host, dir, *form_, reader_, static_cast<std::size_t>(pool_->size()), profile_)),
     step_(ttiom::moe::testing::make(
-        std::make_unique<MappedBackend>(
-            ttiom::moe::make_backend(dir, *form_, *pool_, cache_, reader_, host_config_), *form_, *map_),
+        ttiom::moe::make_backend(dir, *form_, *pool_, cache_, reader_, host_config_),
         ttiom::moe::make_policy(placement_, o.moe),
         profile_,
         o.trace,
-        o.moe)) {}
+        kit_moe(o.moe, o.host, loaded_),
+        host_budget_)) {}
 
 MoeStepKit::~MoeStepKit() = default;
 
@@ -195,7 +191,14 @@ MoeStep& MoeStepKit::step() { return *step_; }
 host::ThreadPool& MoeStepKit::pool() { return *pool_; }
 placement::UsageProfile& MoeStepKit::profile() { return profile_; }
 const host::HostForm& MoeStepKit::form() { return *form_; }
-const std::byte* MoeStepKit::record(int layer, int expert) { return map_->at(form_->locate(layer, expert).offset); }
+KitHost MoeStepKit::host() const { return host_; }
+void MoeStepKit::wait_host_cache_loaded() { loaded_future_.wait(); }
+const std::byte* MoeStepKit::record(int layer, int expert) {
+    if (!map_) {
+        map_ = std::make_unique<HostPackMap>(dir_.host_pack().reader(0).path().parent_path());
+    }
+    return map_->at(form_->locate(layer, expert).offset);
+}
 
 int pool_cpus_available() {
     cpu_set_t set;
@@ -312,6 +315,9 @@ MoeStack::MoeStack(
         hook,
         nullptr,
         testing::OpenOptions{.weight_layers = options.weight_layers, .top_weights = options.top_weights});
+    if (kit_->host() == KitHost::full) {
+        kit_->wait_host_cache_loaded();  // every record resident before the first step
+    }
     if (options.initial_load == InitialLoad::Wait) {
         kit_->step().load_initial_experts(true);
     }

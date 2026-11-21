@@ -36,7 +36,17 @@ TEST_CASE("128k") {
     const EngineRun r = run_engine(
         // The watchdog restarts per prefill chunk, and a 2048-token chunk near 128K positions may take over the
         // 120 s default; the run's deadline and ctest's TIMEOUT bound a hang.
-        {"--model-dir", model.string(), "--set", "context_length=131072", "--set", "step_timeout_ms=3600000"},
+        // The default cap and fill (test/engine/CMakeLists.txt): 64 chunks at 16 GiB without the fill would take hours.
+        {"--model-dir",
+         model.string(),
+         "--set",
+         "context_length=131072",
+         "--set",
+         "step_timeout_ms=3600000",
+         "--set",
+         "memory.cap_mib=auto",
+         "--set",
+         "moe.host_fill=true"},
         {{{"type", "generate"},
           {"id", "k"},
           {"tokens", prompt.tokens},

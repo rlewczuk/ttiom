@@ -678,7 +678,7 @@ TEST_SUITE("process") {
 }
 
 // build/ttiom on symlinks to $TTIOM_MODEL_DIR's files without the Coded Pack (host_engine_startup): ModelDir::open
-// refuses its manifest, so it fails at step model_dir, before the device opens. With memory.cap_mib=1024 or 65536 on
+// refuses its manifest, so it fails at step model_dir, before the device opens. With memory.cap_mib=1024 on
 // the real directory it fails at step memory, also before the device.
 TEST_SUITE("startup") {
     TEST_CASE(
@@ -760,42 +760,5 @@ TEST_SUITE("startup") {
         const std::string message = fatal.value("message", "");
         CAPTURE(message);
         CHECK(message.starts_with("memory: cap 1073741824 B (set): "));
-    }
-
-    // The interim cap (until OFFLINE-MISS): 64 GiB holds classes, but not every record plus the floors.
-    TEST_CASE("build/ttiom: memory.cap_mib=65536 is startup_failed at step memory, naming the Host Cache's bytes") {
-        const char* model = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
-        REQUIRE(model != nullptr);
-        Subprocess p(
-            {TTIOM_BIN,
-             "--model-dir",
-             model,
-             "--set",
-             "memory.cap_mib=65536",
-             "--set",
-             "placement.profile.read_only=true"});
-        p.close_stdin();
-        const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
-        CHECK_FALSE(f.killed);
-        CHECK(f.exit_code == 3);
-        CHECK(f.out.empty());
-        REQUIRE(f.err.size() == 4);
-        const json ledger = json::parse(f.err[2].text);
-        CHECK(ledger["type"] == "memory_ledger");
-        const json& host = ledger.at("host_cache");
-        CHECK(host.at("classes").size() == 7);
-        std::uint64_t need = 0;
-        for (const json& c : host.at("classes")) {
-            CHECK(c.at("reserve_floor").get<std::uint32_t>() > 0);
-            need += c.at("reserve_floor").get<std::uint64_t>() * c.at("slot_bytes").get<std::uint64_t>();
-        }
-        const json fatal = json::parse(f.err[3].text);
-        CHECK(fatal["code"] == "startup_failed");
-        const std::string message = fatal.value("message", "");
-        CAPTURE(message);
-        CHECK(message.starts_with("memory: cap 68719476736 B (set): the Host Cache of "));
-        CHECK(message.find(std::to_string(host.at("bytes").get<std::uint64_t>()) + " B") != std::string::npos);
-        // The bytes every record plus the floors need: the 15,360 records' slot bytes (§ 10.3) plus the floors.
-        CHECK(message.find(std::to_string(149'091'778'560ULL + need) + " B") != std::string::npos);
     }
 }

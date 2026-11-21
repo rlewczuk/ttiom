@@ -22,7 +22,8 @@ COMPONENTS = (
     "device_a_ms device_b_ms device_h_ms dispatch_ms cold_ms promotion_ms engram_ms sync_ms routing_ms sampling_ms "
     "other_ms"
 ).split()
-BREAKDOWN_KEYS = {"total_ms", *COMPONENTS, "writes", "readbacks", "replays"}
+MISS_PATH = ("stall_ms", "demand_reads", "demand_bytes", "demand_queue_ms", "demand_read_ms")
+BREAKDOWN_KEYS = {"total_ms", *COMPONENTS, "writes", "readbacks", "replays", *MISS_PATH}
 
 
 def _speed(engine_bin, tmp, *extra) -> tuple[int, dict]:
@@ -69,8 +70,9 @@ def test_report_tree_and_history(one):
     md = (out / "summary.md").read_text()
     assert "prefill tok/s" in md and "Hot share" in md and "PCIe" in md
     assert "| component | prefill ms | % | decode ms/step | % |" in md
-    for name in [*COMPONENTS, "total_ms", "writes", "readbacks", "replays"]:
+    for name in [*COMPONENTS, "total_ms", "writes", "readbacks", "replays", *MISS_PATH]:
         assert f"| {name} |" in md, name
+    assert "| stall_ms | 0.0 | |" in md  # no share of the total: it lies within cold_ms
 
 
 def test_results_recomputed_from_events(one):

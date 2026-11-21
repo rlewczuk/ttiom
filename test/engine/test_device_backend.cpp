@@ -25,8 +25,6 @@
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/loader/model_dir.hpp"
-#include "ttiom/placement/policy.hpp"
-#include "ttiom/placement/usage_profile.hpp"
 #include "ttiom/reader/reader.hpp"
 
 using ttiom::ExpertCacheConfig;
@@ -93,16 +91,6 @@ ttiom::host::ThreadPool& fixture_pool() {
     return p;
 }
 
-// The shipped Usage Profile, for host_classes' rank.
-const ttiom::placement::UsageProfile& shipped_profile() {
-    static const ttiom::placement::UsageProfile p = ttiom::placement::UsageProfile::load(
-        {.shipped = std::filesystem::path(TTIOM_SOURCE_DIR) / "data/usage-profile/usage-profile.shipped",
-         .learned = "/nonexistent/usage-profile.learned",
-         .read_only = true,
-         .shipped_only = true});
-    return p;
-}
-
 }  // namespace
 
 TEST_SUITE("device") {
@@ -151,6 +139,7 @@ TEST_SUITE("device") {
         CHECK_FALSE(p.profile.shipped_only);
         CHECK_FALSE(p.moe.reproducible);
         CHECK(p.moe.overlap);
+        CHECK(p.moe.host_fill);
         CHECK_FALSE(p.moe.forced.has_value());
         CHECK_FALSE(p.debug);
         CHECK(p.breakdown);
@@ -178,6 +167,7 @@ TEST_SUITE("device") {
             "engram.cpus=24-25",
             "memory.lock_host_variants=false",
             "memory.cap_mib=2048",
+            "moe.host_fill=false",
             "cache.budget_mib=0",
             "cache.reserve_mib=100",
             "cache.verify_checksums=true",
@@ -235,6 +225,7 @@ TEST_SUITE("device") {
         CHECK(p.profile.shipped_only);  // forced by reproducible
         CHECK(p.moe.reproducible);
         CHECK(p.moe.overlap);
+        CHECK_FALSE(p.moe.host_fill);
         CHECK(p.debug);
         CHECK_FALSE(p.breakdown);
         CHECK(p.sync_segments);
@@ -371,35 +362,6 @@ TEST_SUITE("device") {
             CHECK(what.find("host-pack.gguf") != std::string::npos);
             CHECK(what.find("ttiom-convert host-pack") != std::string::npos);
         }
-    }
-
-    TEST_CASE("host_fit_failure: every record of each class plus its floor, at exact bytes and one byte short") {
-        // Two classes of 4 KiB and 8 KiB slots: odd layers' records are the larger.
-        std::vector<std::uint64_t> slot_bytes;
-        std::uint64_t records = 0;
-        for (int l = 0; l < 40; ++l) {
-            slot_bytes.insert(slot_bytes.end(), 384, l % 2 == 0 ? 4096 : 8192);
-            records += std::uint64_t{384} * (l % 2 == 0 ? 4096 : 8192);
-        }
-        constexpr std::uint32_t kFloor = 17;
-        const std::uint64_t exact = records + (std::uint64_t{kFloor} * (4096 + 8192));
-        const auto ledger = [&](std::uint64_t host_bytes) {
-            ttiom::engine::MemoryLedger l;
-            l.cap = 200'000'000;
-            l.cap_source = ttiom::engine::CapSource::set;
-            l.host = ttiom::placement::host_classes(host_bytes, slot_bytes, kFloor, shipped_profile());
-            return l;
-        };
-        CHECK_FALSE(ttiom::engine::host_fit_failure(ledger(exact)).has_value());
-        CHECK_FALSE(ttiom::engine::host_fit_failure(ledger(exact + 4095)).has_value());
-        const std::optional<std::string> failure = ttiom::engine::host_fit_failure(ledger(exact - 1));
-        REQUIRE(failure.has_value());
-        const std::string short_one = failure.value_or("");
-        CAPTURE(short_one);
-        CHECK(short_one.rfind("memory: cap 200000000 B (set): ", 0) == 0);
-        CHECK(short_one.find(std::to_string(exact - 1) + " B") != std::string::npos);  // the Host Cache's bytes
-        CHECK(short_one.find(std::to_string(exact) + " B") != std::string::npos);      // what every record needs
-        CHECK_FALSE(ttiom::engine::host_fit_failure(ttiom::engine::MemoryLedger{}).has_value());  // no classes
     }
 
     TEST_CASE("make_backend: constructs") {

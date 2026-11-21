@@ -374,8 +374,13 @@ TEST_CASE("initial_load") {
     std::mutex mu;
     std::optional<ttiom::InitialLoadReport> report;
 
-    auto kit =
-        kit_or_skip({.moe = {.reproducible = false, .overlap = true}, .cache = load_cache(), .pool_size = load_pool});
+    // KitHost::full: on the small Host Cache every step's demand reads go before the load's Promotion reads on the one
+    // drive, so the load never ended within the entry's timeout (OFFLINE-MISS/ENGINE-CAPS).
+    auto kit = kit_or_skip(
+        {.moe = {.reproducible = false, .overlap = true},
+         .cache = load_cache(),
+         .pool_size = load_pool,
+         .host = moe::KitHost::full});
     ObservingHook obs(kit->step(), done);
     const auto t_open = Clock::now();
     moe::MoeStack stack(

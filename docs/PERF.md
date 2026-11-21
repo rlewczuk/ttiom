@@ -32,7 +32,9 @@ Each timer is a scope on the Step Thread; an inner scope pauses the outer one, s
 - **A speed run repeated back to back finds its rows cached** (the greedy tokens are the same up to step ≈ 140–190), so its `engram_ms` is ≈ 0 whatever the reads cost. New prompts read new rows: a run after a file-scoped `POSIX_FADV_DONTNEED` on `engram.gguf` is the honest one. Prefill `engram_ms` tells them apart: ≈ 15 ms when the prompt's rows are cached, hundreds of ms when they are not.
 - **`cold_ms` and the pool size.** Decode `cold_ms` is DRAM-bound from 8 workers up: 44.7 ms per step at 14, 46.1 at 8, 48–49 at 6, 65–66 at 4 (ac0c34b), 42.0 at the default 16 against 42.7 at 14 (64fa5a7); prefill's scales with the workers (§ Host kernels, Pool size and placement).
 
-Counts beside them: `writes`, `readbacks` (blocking reads) and `replays`. A decode step makes 81 replays (40 A, 40 B, H), 41 readbacks (40 L1, one T), and at most 16 P + 1 E0 + 2 E + 40 × (2 L2 + 1 L3) = 139 writes (no L2 for a layer without slots); the P, L2 and L3 writes whose bytes the device already holds are skipped (§ Transfers).
+- **`stall_ms`** (MOE's miss path, `docs/engine.md` § Request statistics) lies inside `cold_ms`: the part of each layer's Cold wait spent past the job's resident work, waiting for Offline Experts' reads. It is not a component of its own, so `other_ms` does not subtract it; `cold_ms` − `stall_ms` is the wait the Cold Experts' compute alone would give. At the default cap with the fill done it is ≈ 0.
+
+Counts beside them: `writes`, `readbacks` (blocking reads) and `replays`. A decode step makes 81 replays (40 A, 40 B, H), 41 readbacks (40 L1, one T), and at most 16 P + 1 E0 + 2 E + 40 × (2 L2 + 1 L3) = 139 writes (no L2 for a layer without slots); the P, L2 and L3 writes whose bytes the device already holds are skipped (§ Transfers). The miss path's counts are `demand_reads` and `demand_bytes` (MOE's demand and wave reads of Offline Experts), with `demand_queue_ms` and `demand_read_ms`: sums over the reads of each read's queue and service time, so they are not shares of the wall time (reads overlap each other and the step). `demand_read_ms` ÷ `demand_reads` is the mean service time, which the drive's calibrated `record_latency_ms` at `demand_bytes` ÷ `demand_reads` bounds.
 
 ### Reading the numbers
 
@@ -1132,3 +1134,35 @@ HOST-TIER's no-regression gate, A-B-B-A by hand on 2026-11-20, each build with i
 - Bits kept (`reproducible=true`, a 2,048-id generate of 64 tokens and a 257-id score): every `token` and `score` line equal to the old build's, both after `host_cache_loaded` and sent right after `ready` (the first token then came at 132 s, `host_cache_loaded` at 162 s: the prefill joined the fill's reads; its one 2,048-row chunk took ≈ 100 s, under `step_timeout_ms`).
 - Cap honoured (one engine, `VmHWM` every 5 s): `VmHWM` 152,536,219,648–153,219,760,128 B against the ledger's `anonymous` 153,018,373,008 B (within 0.4 %), below the cap less the page-cache entries (170,717,691,840 B). The old build's `VmHWM` was 149,872,361,472 B.
 - No shard mapping: `/proc/<pid>/maps` of a serving engine names none of the four shards (the old build's names all four).
+
+## Offline miss path (005-SSD-STREAMING/HOST-TIER/OFFLINE-MISS/ENGINE-CAPS)
+
+Measurements of the miss path (`docs/architecture.md` § 10.6) at caps below every record, 2026-11-21: one `ttiom-eval speed --runs 1 --set memory.cap_mib=<cap> --set placement.profile.read_only=true` each (8,192-id prompt in four 2,048-row chunks, 256 decode steps), IQ2_XS, 1 drive (`nvme0n1`, depth 1), the default fill (the hottest records per class that fit), timed after `host_cache_loaded`. Build: `bf392ca`'s engine (`ttiom_dirty` true from uncommitted test edits; its `src/`, `include/` and `app/` equal `92b5999`'s). `VmHWM` polled every 5 s from `/proc/<pid>/status`; the analysis script is `$TTIOM_TMP_DIR/offline-miss-engine-caps-read-eff.py`.
+
+| cap | run directory (`$TTIOM_DATA_DIR/eval/`) | load (1-min) start → end, io full avg60 | engine wall | fill (`host_cache_loaded`) | prefill tok/s | decode tok/s |
+|---|---|---|---|---|---|---|
+| 64 GiB | `offline-miss-engine-caps-64g-20261121-135530` | 13.4 → 30.8, 3.3 → 1.2 | 489 s | 6,423 experts, 62.3 GB, 68 s | 31.4 | 1.84 |
+| 128 GiB | `offline-miss-engine-caps-128g-20261121-140518` | 14.7 → 20.1, 1.7 → 1.4 | 261 s | 13,485 experts, 130.9 GB, 121 s | 95.4 | 7.97 |
+
+- **Decode read efficiency** (64 GiB, decode phase): 14,328 demand reads (56 per step) of 9,545,085 B on average; mean `read_ms` 7.23 ms against the drive's calibrated `record_latency_ms` 8.51 ms at that size (0.85×, bound 1.25×); mean `demand_queue_ms` 5.79 ms (reported, not bounded: a layer's reads queue on the one lane). Decode `stall_ms` 114.7 s of `cold_ms` 122.0 s: decode is bound by the reads (≈ 0.53 GB per step at ≈ 1.3 GB/s). At 128 GiB: 760 reads (3 per step), mean `read_ms` 7.79 ms (0.92× of 8.45 ms), mean `demand_queue_ms` 1.33 ms, decode `stall_ms` 6.4 s of `cold_ms` 15.8 s.
+- **SSD bytes per decoded token** (the request's `ssd_*_bytes` ÷ 257 tokens, prefill included): 64 GiB demand 1,626 MB, promotion 70.5 MB, prefetch 0, fill 0 (the fill ended before the request); the decode phase alone reads 534 MB of demand per step (its `demand_bytes` ÷ 256), the prefill 281 GB in its 4 chunks. 128 GiB: demand 207 MB, promotion 68.3 MB per token; the decode phase 28 MB of demand per step, the prefill 46 GB.
+- **Counters:** `final.stats` carries all eight fields; `hot_picks + host_picks + offline_picks = routed_picks` (64 GiB: 162,353 + 911,569 + 953,598 = 2,027,520; 128 GiB: 160,802 + 1,749,995 + 116,723); `stall_ms` ≤ `cold_ms` in every phase.
+- **Cap honoured:** 64 GiB: `VmHWM` 65,866,293,248 B (last of 97 polls) ≤ cap − page-cache entries 67,638,476,736 B; the ledger's `anonymous` 66,270,966,672 B is 1.006× `VmHWM`; 14 entries, slots per class 2,602 / 956 / 1,294 / 695 / 479 / 169 / 347 (region 63,561,957,376 B). 128 GiB: `VmHWM` 134,461,018,112 B ≤ 136,357,953,472 B; `anonymous` 134,863,713,168 B, 1.003×; slots 5,386 / 2,046 / 2,695 / 1,386 / 1,026 / 370 / 695 (region 132,154,703,872 B).
+- Other Workers' jobs raised the load during the 64 GiB run (to 30.8 at its end); its decode is read-bound, so the figures above are service times of the reads, not CPU-bound timings.
+
+### No-regression gate
+
+HOST-TIER's gate re-run over the three OFFLINE-MISS parts, A-B-B-A by hand on 2026-11-21, each build with its own `ttiom-eval` inside an outer `scripts/device-run --wait 1800` (batch-speed's engines take the locks themselves): the old build `65a83da` (main before HOST-TIER's first part) and this build `91c049b` (`ttiom_dirty` false), default cap (`rlimit_memlock`), every job started under the quiet rule. Run directories `$TTIOM_DATA_DIR/eval/offline-miss-engine-caps-<round>-<build>-<kind>-<time>`. Pre-gate pair (`speed --runs 1`): old 9.95, new 9.75 decode tok/s (0.980×, above the 0.97 diagnosis line).
+
+| round | build | speed: decode tok/s (median of 3) | prefill tok/s | `batch-speed` 32-Session aggregate | `quality` `default` KL | 1-min load at the jobs' starts → ends |
+|---|---|---|---|---|---|---|
+| A1 | old | 9.985 | 130.13 | (26.10: invalid, load to 25) | 0.08046 | 3.4 → 14.5; 10.4 → 20.8; 15.4 → 25.0 |
+| B1 | new | 9.828 | 129.58 | 34.10 | 0.08168 | 14.9 → 15.6; 2.9 → 56.1; 15.4 → 16.1 |
+| B2 | new | 9.884 | 130.56 | 32.54 | 0.08162 | 11.8 → 11.8; 1.2 → 13.5; 1.3 → 16.3 |
+| A2 | old | (6.99: invalid, load to 37) | (84.53) | 33.25 | 0.08097 | 12.2 → 37.4; 13.9 → 36.6; 14.8 → 16.0 |
+| A3 | old | 9.970 | 129.80 | 32.80 | | 12.8 → 14.6; 1.4 → 22.2 |
+| B3 | new | 9.790 | 129.40 | | | 2.2 → 12.2 |
+| **new / old** (B1, B2 against A1, A3; batch A2, A3) | | **0.988×** | 1.001× | 1.009× | +0.0009 | |
+
+- Every clause passes: decode, prefill and the 32-Session aggregate ≥ 0.98×, KL ≤ old + 0.002; `test/placement`'s goldens pass unchanged in the Quickcheck. A1's batch-speed and A2's speed ran under other Workers' load (1-min load 25 and 37) and were re-run quiet as A3; B3, an extra new-build speed job, gives 0.986× over all three new runs. I/O pressure (`full avg60`) was under 5 at every job's start (0.0–16.0 at the ends, the runs' own reads).
+- Bits kept (`reproducible=true`, `placement.profile.read_only=true`, the speed prompt's first 2,048 ids as a 64-token greedy generate with `ignore_eos`, then a 257-id score, sent right after the start, so the new build's prefill joined its fill): all 64 `token` and 256 `score` lines equal to the old build's (stdin `$TTIOM_TMP_DIR/offline-miss-engine-caps-bits.jsonl`, compared by `offline-miss-engine-caps-bits-compare.py`).

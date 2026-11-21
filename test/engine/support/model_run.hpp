@@ -112,9 +112,16 @@ inline nlohmann::json parse_line(const std::string& text, const char* stream) {
     return ok ? j : nlohmann::json::object();
 }
 
-// Spawns TTIOM_BIN with args and placement.profile.learned in `dir`, runs hooks.before_requests, writes every
-// request at once, waits for each request's final, then closes stdin and waits for the exit; kills the child at
-// `timeout`. Checks every line is a JSON object with a type and every warning is allowed.
+// The model runs' miss-path setting (HOST-TIER § Tests and runs), which run_engine puts before the test's args: a
+// 16 GiB cap and no Host Cache fill, so every non-Hot expert starts Offline.
+inline const std::vector<std::string> kSmallCapNoFill{"--set", "memory.cap_mib=16384", "--set", "moe.host_fill=false"};
+// Appended to a run's args by a test that keeps the default cap and fill (later --sets win), with the reason at its
+// registration.
+inline const std::vector<std::string> kDefaultCapAndFill{"--set", "memory.cap_mib=auto", "--set", "moe.host_fill=true"};
+
+// Spawns TTIOM_BIN with placement.profile.learned in `dir`, kSmallCapNoFill, then args; runs hooks.before_requests,
+// writes every request at once, waits for each request's final, then closes stdin and waits for the exit; kills the
+// child at `timeout`. Checks every line is a JSON object with a type and every warning is allowed.
 inline EngineRun run_engine(
     const std::vector<std::string>& args,
     const std::vector<nlohmann::json>& requests,
@@ -122,6 +129,7 @@ inline EngineRun run_engine(
     std::chrono::seconds timeout,
     const RunHooks& hooks = {}) {
     std::vector<std::string> argv{TTIOM_BIN, "--set", "placement.profile.learned=" + (dir.path / "learned").string()};
+    argv.insert(argv.end(), kSmallCapNoFill.begin(), kSmallCapNoFill.end());
     argv.insert(argv.end(), args.begin(), args.end());
     const auto deadline = Subprocess::Clock::now() + timeout;
     Subprocess p(argv);

@@ -79,6 +79,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"engram.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"memory.lock_host_variants", Kind::boolean, true},
         {"memory.cap_mib", Kind::budget, "auto", 1},
+        {"moe.host_fill", Kind::boolean, true},
         {"cache.budget_mib", Kind::budget, "auto"},
         {"cache.reserve_mib", Kind::integer, 600},
         {"cache.verify_checksums", Kind::boolean, false},

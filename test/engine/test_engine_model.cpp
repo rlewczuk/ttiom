@@ -137,20 +137,19 @@ TEST_CASE("startup") {
     const auto t0 = std::filesystem::file_time_type::clock::now();
     const RunDir dir;
     bool masks = false;
-    const EngineRun r = run_engine(
-        {"--model-dir", model.string(), "--set", "log.level=debug"},
-        {greedy("s1", 4)},
-        dir,
-        kRunTimeout,
-        {.after_finals = [&](Subprocess& p) {
-            const json config = config_of(p);
-            // acceptance's literal masks: the main thread exactly {0}, the pool together {2..17}. They hold
-            // through the default config on this machine, which check_masks then compares against.
-            CHECK(config.at("threads.step_cpu") == 0);
-            CHECK(config.at("host.cpus") == "2-17");
-            check_masks(p.pid(), config);
-            masks = true;
-        }});
+    // The default cap and fill: the case checks the default cap's ledger (the small cap's start is the other cases').
+    std::vector<std::string> args{"--model-dir", model.string(), "--set", "log.level=debug"};
+    args.insert(args.end(), kDefaultCapAndFill.begin(), kDefaultCapAndFill.end());
+    const EngineRun r = run_engine(args, {greedy("s1", 4)}, dir, kRunTimeout, {.after_finals = [&](Subprocess& p) {
+                                       const json config = config_of(p);
+                                       // acceptance's literal masks: the main thread exactly {0}, the pool together
+                                       // {2..17}. They hold through the default config on this machine, which
+                                       // check_masks then compares against.
+                                       CHECK(config.at("threads.step_cpu") == 0);
+                                       CHECK(config.at("host.cpus") == "2-17");
+                                       check_masks(p.pid(), config);
+                                       masks = true;
+                                   }});
     CHECK(masks);
     CHECK(r.exit_code == 0);
     check_no_failure(r);
@@ -388,8 +387,11 @@ TEST_CASE("score") {
     const std::size_t n = ids.size();
     const KeptRunDir kept("score");
     bool loaded = false;
+    // The default cap and fill (test/engine/CMakeLists.txt: 4.1x at 16 GiB without the fill).
+    std::vector<std::string> args{"--model-dir", model.string()};
+    args.insert(args.end(), kDefaultCapAndFill.begin(), kDefaultCapAndFill.end());
     const EngineRun r = run_engine(
-        {"--model-dir", model.string()},
+        args,
         {{{"type", "score"}, {"id", "s"}, {"tokens", ids}}},
         kept.dir,
         kRunTimeout,
@@ -523,8 +525,11 @@ TEST_CASE("cancel") {
     bool loaded = false, b_admitted = false, b_before_cancel = false, finals = false;
     std::int64_t chunks = 0, b_prefilled = 0, b_prompt_tokens = 0;
     double prefill_ms = 0, chunk_a_ms = 0, chunk_ms = 0, after_cancel_ms = 0, after_b_ms = 0;
+    // The default cap and fill (test/engine/CMakeLists.txt: +59 % at 16 GiB without the fill).
+    std::vector<std::string> args{"--model-dir", model.string()};
+    args.insert(args.end(), kDefaultCapAndFill.begin(), kDefaultCapAndFill.end());
     const EngineRun r = run_engine(
-        {"--model-dir", model.string()}, {}, kept.dir, kRunTimeout, {.before_requests = [&](Subprocess& p) {
+        args, {}, kept.dir, kRunTimeout, {.before_requests = [&](Subprocess& p) {
             const auto chunk = config_of(p).at("prefill.chunk_tokens").get<std::int64_t>();
             chunks = (8192 + chunk - 1) / chunk;
             // A's prefill must not join the Host Cache's fill (docs/engine.md § Startup, step 6).
@@ -639,8 +644,10 @@ TEST_CASE("sessions4") {
     const std::filesystem::path model = model_dir_or_skip();
     const auto t0 = std::filesystem::file_time_type::clock::now();
     const std::vector<ttiom::TokenId> passage = passage_ids(model_tokenizer(model), passage_text(TTIOM_SOURCE_DIR));
-    // Static placement (reproducible): the alone and shared runs have the same Hot set (plan decision 1).
-    const std::vector<std::string> args{
+    // Static placement (reproducible): the alone and shared runs have the same Hot set (plan decision 1). The default
+    // cap and fill until OFFLINE-MISS/LINGERING-HITS-RESERVE: at 16 GiB without the fill, b's chunk found every slot of
+    // a class taken by its lingering hits ("no reserve slot in its class to lease").
+    std::vector<std::string> args{
         "--model-dir",
         model.string(),
         "--set",
@@ -649,6 +656,7 @@ TEST_CASE("sessions4") {
         "context_length=16384",
         "--set",
         "reproducible=true"};
+    args.insert(args.end(), kDefaultCapAndFill.begin(), kDefaultCapAndFill.end());
     const std::vector<std::string> ids{"a", "b", "c", "d"};
     const std::vector<std::size_t> lengths{50, 300, 1000, 2500};  // d: over one chunk of 2,048
     std::vector<json> requests;
@@ -722,8 +730,10 @@ TEST_CASE("sessions4") {
 
     // Last: § 8.2.1's ✗ cell, 32 × 131,072, whose KV allocates but leaves layers under 2 slots.
     const KeptRunDir kept3("sessions4-floor");
-    const EngineRun r3 = run_engine(
-        {"--model-dir", model.string(), "--set", "sessions=32", "--set", "context_length=131072"}, {}, kept3.dir, kRun);
+    std::vector<std::string> floor_args{
+        "--model-dir", model.string(), "--set", "sessions=32", "--set", "context_length=131072"};
+    floor_args.insert(floor_args.end(), kDefaultCapAndFill.begin(), kDefaultCapAndFill.end());
+    const EngineRun r3 = run_engine(floor_args, {}, kept3.dir, kRun);
     CHECK(r3.exit_code == 3);
     const std::vector<json> fatal = r3.of("fatal");
     REQUIRE(fatal.size() == 1);

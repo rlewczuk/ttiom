@@ -16,7 +16,13 @@ Counters operator-(const Counters& a, const Counters& b) {
         .hot_picks = a.hot_picks - b.hot_picks,
         .promotions = a.promotions - b.promotions,
         .promotion_failures = a.promotion_failures - b.promotion_failures,
-        .evictions = a.evictions - b.evictions};
+        .evictions = a.evictions - b.evictions,
+        .host_picks = a.host_picks - b.host_picks,
+        .offline_picks = a.offline_picks - b.offline_picks,
+        .ssd_demand_bytes = a.ssd_demand_bytes - b.ssd_demand_bytes,
+        .ssd_promotion_bytes = a.ssd_promotion_bytes - b.ssd_promotion_bytes,
+        .ssd_prefetch_bytes = a.ssd_prefetch_bytes - b.ssd_prefetch_bytes,
+        .ssd_fill_bytes = a.ssd_fill_bytes - b.ssd_fill_bytes};
 }
 
 double per_second(std::int64_t n, double ms) { return ms > 0 ? static_cast<double>(n) * 1000.0 / ms : 0.0; }
@@ -30,6 +36,11 @@ json phase_breakdown(const perf::Totals& t, double total_ms) {
     j["writes"] = t.writes;
     j["readbacks"] = t.readbacks;
     j["replays"] = t.replays;
+    j["stall_ms"] = t.stall_ms;  // within cold_ms: not part of other_ms's subtraction
+    j["demand_reads"] = t.demand_reads;
+    j["demand_bytes"] = t.demand_bytes;
+    j["demand_queue_ms"] = t.demand_queue_ms;
+    j["demand_read_ms"] = t.demand_read_ms;
     return j;
 }
 
@@ -66,7 +77,15 @@ protocol::FinalEvent final_event(
             {"hot_picks", stats.hot_picks},
             {"promotions", stats.promotions},
             {"promotion_failures", stats.promotion_failures},
-            {"evictions", stats.evictions}}};
+            {"evictions", stats.evictions},
+            {"host_picks", stats.host_picks},
+            {"offline_picks", stats.offline_picks},
+            {"ssd_demand_bytes", stats.ssd_demand_bytes},
+            {"ssd_promotion_bytes", stats.ssd_promotion_bytes},
+            {"ssd_prefetch_bytes", stats.ssd_prefetch_bytes},
+            {"ssd_fill_bytes", stats.ssd_fill_bytes},
+            // The steps that carried the request's rows (Timings: each step's delta charged to every request in it).
+            {"stall_ms", t.prefill.stall_ms + t.decode.stall_ms + t.score.stall_ms}}};
 }
 
 }  // namespace ttiom::engine::detail

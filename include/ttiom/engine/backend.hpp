@@ -41,6 +41,9 @@ struct Sampling {
 
 struct Counters {  // totals since construction
     std::uint64_t routed_picks, hot_picks, promotions, promotion_failures, evictions;
+    std::uint64_t host_picks = 0, offline_picks = 0;  // Cold picks found in the Host Cache, or read for their step
+    // The reader's completed bytes per reader::ByteClass, every request's together.
+    std::uint64_t ssd_demand_bytes = 0, ssd_promotion_bytes = 0, ssd_prefetch_bytes = 0, ssd_fill_bytes = 0;
 };
 
 // Called at every chunk boundary of the v1 prefill; false cancels.
@@ -67,6 +70,7 @@ struct SampleRow {
 
 struct Picks {  // one session's, since its reset
     std::uint64_t routed_picks, hot_picks;
+    std::uint64_t host_picks = 0, offline_picks = 0;
 };
 
 struct Notices {  // the engine implements it; thread-safe; backends call it from any thread

@@ -26,7 +26,9 @@ KEYS = (
     "hot_share",
 )
 PHASES = ("prefill", "decode")
-COUNTS = ("writes", "readbacks", "replays")
+COUNTS = ("writes", "readbacks", "replays", "demand_reads", "demand_bytes")
+# The miss path's times: stall_ms lies within cold_ms, the demand ones are sums over reads; none is a share of the wall.
+MISS_MS = ("stall_ms", "demand_queue_ms", "demand_read_ms")
 
 
 def _runs(text: str) -> int:
@@ -97,15 +99,21 @@ def _breakdown_table(b: dict) -> list[str]:
     def pct(part: dict, k: str) -> str:
         return f"{100 * part[k] / part['total_ms']:.1f}" if part["total_ms"] else "n/a"
 
-    components = [k for k in pre if k.endswith("_ms") and k != "total_ms"]
+    components = [k for k in pre if k.endswith("_ms") and k != "total_ms" and k not in MISS_MS]
     rows = [
         "| component | prefill ms | % | decode ms/step | % |",
         "|---|---|---|---|---|",
         *(f"| {k} | {pre[k]:.1f} | {pct(pre, k)} | {dec[k]:.3f} | {pct(dec, k)} |" for k in components),
         f"| total_ms | {pre['total_ms']:.1f} | 100 | {dec['total_ms']:.3f} | 100 |",
-        *(f"| {k} | {pre[k]:.0f} | | {dec[k]:.2f} | |" for k in COUNTS),
+        *(f"| {k} | {pre[k]:.1f} | | {dec[k]:.3f} | |" for k in MISS_MS if k in pre),
+        *(f"| {k} | {pre[k]:.0f} | | {dec[k]:.2f} | |" for k in COUNTS if k in pre),
     ]
-    return ["", "Breakdown (median over runs; decode per step; counts are numbers, not ms):", "", *rows]
+    return [
+        "",
+        "Breakdown (median over runs; decode per step; counts are numbers, not ms; stall_ms is within cold_ms):",
+        "",
+        *rows,
+    ]
 
 
 def _make_ids(args: argparse.Namespace) -> int:

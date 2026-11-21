@@ -112,22 +112,29 @@ add_dependencies(test_engine_model ttiom)
 
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_startup$'
-# 32.0 s of device time (2026-11-21; load 10.7 at start, 13.3 at end, I/O full avg60 0.3 to 6.0; warm kernel cache;
-# the run ends before the Host Cache fill does), 2.8 MiB written (2.4 MiB of it tt-metal's logs; 2026-11-18), by the
+# The model runs go through run_engine at memory.cap_mib=16384 with moe.host_fill=false (support/model_run.hpp, the
+# miss path; OFFLINE-MISS/ENGINE-CAPS) unless the case appends kDefaultCapAndFill, with the reason here.
+# engine_startup keeps the default cap and fill: it checks the default cap's ledger (7 classes, the 150,309,363,712 B
+# region); the small cap's start is the other entries'. 32.2 s of device time (2026-11-21; load 12.9 -> 9.7, I/O full
+# avg60 1.6 -> 10.4; before: 32.0 s at load 10.7 -> 13.3; warm kernel cache; the run ends before the Host Cache fill
+# does), 2.8 MiB written (2.4 MiB of it tt-metal's logs; 2026-11-18), by the
 # accounting of 002-ENGINE/TEST-WRITES-TTMETAL-LOGS.
 ttiom_add_test(NAME engine_startup COMMAND test_engine_model --test-case=startup
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_smoke$'
-# Two build/ttiom runs: 65.2 s of device time (2026-11-21; the Host Cache fill, ≈ 150 s, runs beside the requests;
-# warm kernel cache), 5.1 MiB written (2.0 MiB of it tt-metal's logs; 2026-11-18), same accounting.
+# Two build/ttiom runs at 16 GiB, no fill: 65.4 s of device time (2026-11-21; load 26.1 -> 16.0, I/O full avg60 0.2
+# -> 8.9; 79.1 s at load 11.0 -> 38.6; a decode step ≈ 0.8 s with ≈ 92 demand reads; warm kernel cache); before, at the
+# default cap, 65.2 s (2026-11-21, the fill beside the requests), 5.1 MiB written (2.0 MiB of it tt-metal's logs; 2026-11-18), same accounting.
 ttiom_add_test(NAME engine_smoke COMMAND test_engine_model --test-case=smoke
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # MODEL: one score request of the passage's 1,064 tokens.
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_score$'
-# 139.3 s of device time (2026-11-21; load up to 15; startup and cache_loaded, then the score windows beside the Host
-# Cache fill; ppl 1.08, the chapter is memorised), 6.4 MiB written (2026-11-08): 1.5 MiB by the case (its stdout
+# Keeps the default cap and fill: at 16 GiB without the fill it took 567.9 s, 4.1x (2026-11-21; load 5.1 -> 22.7;
+# score_ms 537 s, ≈ 8 s per 16-row Score Window reading its Offline Experts; ppl 1.066). 138.3 s of device time at
+# the default (2026-11-21; load 10.6 -> 15.0, I/O full avg60 19.1 -> 8.4); before, 139.3 s (2026-11-21; load up to
+# 15; startup and cache_loaded, then the score windows beside the Host Cache fill; ppl 1.08, the chapter is memorised), 6.4 MiB written (2026-11-08): 1.5 MiB by the case (its stdout
 # lines), 2.6 MiB of kernel-compile temporaries, 2.3 MiB of
 # tt-metal's logs, by the accounting before 002-ENGINE/ENGINE/TEST-WRITES-NEGATIVE-ENTRY, whose kernel-compile
 # line also held build/ttiom's logs: these figures count the logs twice.
@@ -136,7 +143,8 @@ ttiom_add_test(NAME engine_score COMMAND test_engine_model --test-case=score
 # MODEL: one 16-token greedy request, then the learned profile read back.
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_learned$'
-# 45.6 s of device time (2026-11-21; warm kernel cache; the Host Cache fill runs beside the request), 2.7 MiB written
+# At 16 GiB, no fill: 42.0 s of device time (2026-11-21; load 9.7 -> 5.1, I/O full avg60 10.4 -> 21.7; before, at
+# the default cap, 45.6 s; warm kernel cache), 2.7 MiB written
 # (2026-11-08): 0.4 MiB
 # by the case (build/ttiom's writes besides its logs), 2.3 MiB of tt-metal's logs, by the accounting of
 # 002-ENGINE/ENGINE/TEST-WRITES-NEGATIVE-ENTRY.
@@ -145,8 +153,11 @@ ttiom_add_test(NAME engine_learned COMMAND test_engine_model --test-case=learned
 # MODEL: A after host_cache_loaded, B cancelled as soon as its first prefill chunk is out, then C.
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_cancel$'
-# 273.2 s of device time (2026-11-21; warm kernel cache; A's prefill 69.9 s, B's first chunk C 15.9 s, B's final
-# 14.3 s after the cancel; load 11.8-12.9, I/O full avg60 1.4 at start, 4.9 at the end), 5.0 MiB written: 0.7 MiB
+# Keeps the default cap and fill: at 16 GiB without the fill it took 435.1 s, +59 % (2026-11-21; load 22.7 -> 18.2;
+# A's prefill 259.5 s, ≈ 65 s per 2,048-row chunk reading its Offline Experts). 279.6 s of device time at the default
+# (2026-11-21; load 15.0 -> 25.9, I/O full avg60 8.4 -> 6.7); before, 273.2 s (2026-11-21; warm kernel cache; A's
+# prefill 69.9 s, B's first chunk C 15.9 s, B's final 14.3 s after the cancel; load 11.8-12.9, I/O full avg60 1.4 at
+# start, 4.9 at the end), 5.0 MiB written: 0.7 MiB
 # by the case, 4.3 MiB of tt-metal's logs.
 ttiom_add_test(NAME engine_cancel COMMAND test_engine_model --test-case=cancel
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
@@ -154,13 +165,18 @@ ttiom_add_test(NAME engine_cancel COMMAND test_engine_model --test-case=cancel
 # the slot floor (startup_failed).
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_sessions4$'
-# 307.3 s of device time (2026-11-21; load up to 68 from other Workers; the Host Cache fill runs beside the requests;
+# Keeps the default cap and fill until OFFLINE-MISS/LINGERING-HITS-RESERVE: at 16 GiB without the fill run 1 ended in
+# 74 s with "no reserve slot in its class to lease" (b's chunk found every slot of a class taken by its lingering hits,
+# 2026-11-21). 284.3 s of device time at the default (2026-11-21; load 17.1 -> 10.6, I/O full avg60 12.1 -> 19.1);
+# before, 307.3 s (2026-11-21; load up to 68 from other Workers; the Host Cache fill runs beside the requests;
 # ready kv_mib 331.74, cache_slots 840; run 3: 50 slots, 1 in layer 1), 2.6 MiB written (2026-11-18): 0 by the case,
 # 2.6 MiB of tt-metal's logs, besides a cold compile's 102.1 MiB of temporaries and 70.0 MiB of its kernel cache.
 ttiom_add_test(NAME engine_sessions4 COMMAND test_engine_model --test-case=sessions4
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^engine_128k$'
+# Keeps the default cap and fill, not run at 16 GiB: its 64 prefill chunks at ≈ 65 s each there (engine_cancel's
+# 2,048-row chunk, 2026-11-21) would take ≈ 70 min of prefill alone.
 # LONG-CONTEXT: one 130,022-token prefill at context_length 131072: 1718 s of device time (2026-11-08;
 # prefill 1673 s, 78 tok/s; decode 2.6 tok/s; load 6.7-10.4, I/O full avg60 0.00-1.73; cold kernel compile
 # at the new shapes), 529 MiB written: 0 by the case, 384 MiB of a cold kernel compile's temporaries,
@@ -171,7 +187,10 @@ ttiom_add_test(NAME engine_128k COMMAND test_engine_model --test-case=128k
                LABEL model TIMEOUT 21600 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 
 # BATCH/TESTS: the 32 committed prompts at sessions=32 × context_length 4096 (support/batch_run.hpp; default check
-# host_engine_batch).
+# host_engine_batch). batch_concurrent, batch_queue, batch_cancel and batch_repro keep the default cap and fill
+# (test_engine_batch.cpp), not run at 16 GiB: each prompt (100-2,000 ids, 33,585 in all) is at least one chunk step,
+# ≈ 65 s per 2,048-row chunk there (engine_cancel, 2026-11-21), so the prompts alone would take ≈ 25-35 min, over the
+# 22.5-min device-job rule.
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram -- ctest --preset model -R '^batch_concurrent$'
 # 656.5 s of device time (2026-11-21; load up to 82 from other Workers; the Host Cache fill runs beside the requests;

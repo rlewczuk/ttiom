@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <span>
@@ -43,18 +44,25 @@ namespace placement = ::ttiom::placement;  // not ttiom::test::placement
 const ModelDir& model_dir();  // $TTIOM_MODEL_DIR, opened once; std::exit(77) (ctest's skip) without manifest.json
                               // or under valgrind
 
+// The kit's Host Cache: small, 8 GiB with no fill (the model tests' miss path); full, every record plus the floors
+// with the fill on (≈ 150 GB of anonymous region, unlocked: only for tests with the ram lock), and MoeStack waits for
+// host_cache_loaded before its initial load.
+enum class KitHost : std::uint8_t { small, full };
+
 struct MoeStepOptions {
     placement::Config
         placement{};   // profile.shipped_only and read_only are forced on; empty shipped: the Model Directory's
-    MoeOptions moe{};  // STEP
+    MoeOptions moe{};  // STEP; host_fill is forced false
     ExpertCacheConfig cache{};  // its form is forced: the kit always runs Coded Form; empty cpus: CPU 1, as ENGINE's
     int pool_size = 8;          // the pool's CPUs: the first pool_size CPUs of the affinity other than 0 and 1
     placement::TraceRecorder* trace = nullptr;  // outlives the kit
+    KitHost host = KitHost::small;
 };
 
 // A MoeStep and what it refers to (members in this order): the pool, the shipped Usage Profile, the Reader of the
-// Expert Cache's Promotions (on CPU 1, ENGINE's service CPU), the IQ2_XS Host Form and the read-only mapping of the
-// Host Pack, whose records are the kit's Host Cache (every expert resident, no fill). Not opened on a stack.
+// Expert Cache's Promotions and the Host Cache's reads (on CPU 1, ENGINE's service CPU), the IQ2_XS Host Form and a
+// real Host Cache of 8 GiB (unlocked, fill thread on CPU 1) with no fill (MoeOptions::host_fill forced false), so
+// every non-Hot expert is Offline until a step reads it. Not opened on a stack.
 class MoeStepKit {
 public:
     MoeStepKit(const MoeStepKit&) = delete;
@@ -65,21 +73,29 @@ public:
     host::ThreadPool& pool();
     placement::UsageProfile& profile();
     const host::HostForm& form();
-    const std::byte* record(int layer, int expert);  // the expert's record in the mapped Host Pack: the kit's slot data
+    KitHost host() const;
+    void wait_host_cache_loaded();  // MoeOptions::host_cache_loaded's call, once prepare() started the fill
+    // The expert's record in the Host Pack, mapped read-only on first use.
+    const std::byte* record(int layer, int expert);
 
 private:
     friend std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir&, const MoeStepOptions&);
     MoeStepKit(const ModelDir&, const MoeStepOptions&, std::vector<int> cpus);
 
+    const ModelDir& dir_;
     // MoeStep keeps references to both configs (src/moe/adapters.cpp), so the kit owns copies.
     ExpertCacheConfig cache_;
     placement::Config placement_;
     std::unique_ptr<host::ThreadPool> pool_;
     placement::UsageProfile profile_;
     reader::Reader reader_;
-    HostCacheConfig host_config_;  // the real Backend's; the kit's Host Cache is the mapping
+    HostCacheConfig host_config_;
     std::unique_ptr<host::HostForm> form_;
-    std::unique_ptr<HostPackMap> map_;
+    KitHost host_;
+    std::shared_ptr<std::promise<void>> loaded_ = std::make_shared<std::promise<void>>();
+    std::shared_future<void> loaded_future_ = loaded_->get_future().share();
+    placement::HostBudget host_budget_;
+    std::unique_ptr<HostPackMap> map_;  // record()'s, made on first use
     std::unique_ptr<MoeStep> step_;
 };
 // The CPUs of the process's affinity besides 0 and 1: the most a pool of the kit can have.

@@ -4,7 +4,7 @@ One-time settings on the machine that runs the engine and the tests. Each needs 
 
 ## Locked-memory limit (memlock)
 
-The engine locks its Host Cache region in RAM (`memory.lock_host_variants`, on by default): about 150 GB at this machine's default cap, which `memory.cap_mib` "auto" keeps at or below `RLIMIT_MEMLOCK` (`docs/architecture.md` § 10.8). A limit too small for every Host Variant fails the start at step `memory` (until Offline Experts are served); an explicit `memory.cap_mib` above the limit fails the lock, `startup_failed` `layer_stack: host_cache: …` naming the region's bytes and `RLIMIT_MEMLOCK`. The steps below set the limit to 160 GiB.
+The engine locks its Host Cache region in RAM (`memory.lock_host_variants`, on by default): about 150 GB at this machine's default cap, which `memory.cap_mib` "auto" keeps at or below `RLIMIT_MEMLOCK` (`docs/architecture.md` § 10.8). A limit too small for every Host Variant gives a smaller Host Cache, whose missing Host Variants are read from the SSD on demand (slower), and one below the Host Cache's reserve floors fails the start at step `memory`; an explicit `memory.cap_mib` above the limit fails the lock, `startup_failed` `layer_stack: host_cache: …` naming the region's bytes and `RLIMIT_MEMLOCK`. The steps below set the limit to 160 GiB.
 
 Check the current limit, in KiB:
 

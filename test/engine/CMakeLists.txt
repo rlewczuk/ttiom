@@ -24,7 +24,6 @@ add_executable(test_engine
         support/batch_run.hpp
         support/engine_harness.hpp
         support/passage.hpp
-        support/subprocess.hpp
 )
 
 # The codec tests use TOKENIZER's tiny vocabulary (test/tokenizer/tiny_gguf.hpp includes tokenizer/unicode.h);
@@ -92,7 +91,6 @@ add_executable(test_engine_model
         support/batch_run.hpp
         support/model_run.hpp
         support/passage.hpp
-        support/subprocess.hpp
 )
 target_link_libraries(test_engine_model
     PRIVATE

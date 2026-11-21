@@ -19,6 +19,7 @@
 
 using nlohmann::json;
 using namespace ttiom::test::engine;
+using ttiom::test::Subprocess;
 
 // Run (test/engine/CMakeLists.txt has its time and bytes): TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv \
 //   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^engine_128k$'

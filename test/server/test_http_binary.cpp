@@ -18,7 +18,7 @@
 #include "test_client.hpp"
 
 using nlohmann::json;
-using ttiom::test::engine::Subprocess;
+using ttiom::test::Subprocess;
 using ttiom::test::server::ClientResponse;
 using ttiom::test::server::slack;
 using ttiom::test::server::TestClient;

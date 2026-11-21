@@ -1,0 +1,867 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// build/test/server/ttiom-fake-engine through a subprocess, one case per feature of 003-SERVER/FAKE-ENGINE's spec.
+// Every line it writes, but the scripted emit, raw and before_config ones, passes the strict parse_event.
+// Expected values come from the spec's tables and docs/ENGINE-JSONL.md. Timing: lower bounds strictly, upper bounds
+// with >= 3x slack times TTIOM_TEST_TIMEOUT_FACTOR.
+
+#include <doctest/doctest.h>
+#include <sys/wait.h>
+
+#include <algorithm>
+#include <chrono>
+#include <csignal>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <nlohmann/json.hpp>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <variant>
+#include <vector>
+
+#include "subprocess.hpp"
+#include "temp_dir.hpp"
+#include "test_client.hpp"
+#include "ttiom/protocol/event.hpp"
+
+using namespace std::chrono_literals;
+using nlohmann::json;
+using ttiom::test::Subprocess;
+using ttiom::test::TempDir;
+using ttiom::test::server::slack;
+using Clock = Subprocess::Clock;
+using Stream = Subprocess::Stream;
+namespace p = ttiom::protocol;
+
+namespace {
+
+double seconds(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double>(b - a).count(); }
+
+std::string read_file(const std::string& path) {
+    std::ifstream in(path);
+    std::stringstream s;
+    s << in.rdbuf();
+    return s.str();
+}
+
+bool is_type(const std::string& text, const std::string& type, const std::string& id = "") {
+    const json j = json::parse(text, nullptr, false);
+    return j.is_object() && j.value("type", "") == type && (id.empty() || j.value("id", "") == id);
+}
+
+// The lines of a finished run, parsed; every line not in `scripted` passed the strict parse_event.
+struct Run {
+    Subprocess::Finished f;
+    std::vector<json> out, err;  // null for a line that is not JSON
+
+    std::vector<json> of(Stream s, const std::string& type, const std::string& id = "") const {
+        std::vector<json> r;
+        for (const json& j : s == Stream::out ? out : err) {
+            if (j.is_object() && j.value("type", "") == type && (id.empty() || j.value("id", "") == id)) {
+                r.push_back(j);
+            }
+        }
+        return r;
+    }
+    json final_of(const std::string& id) const {
+        const auto f = of(Stream::out, "final", id);
+        REQUIRE_MESSAGE(f.size() == 1, "finals of " << id << ": " << f.size());
+        return f[0];
+    }
+    std::string text_of(const std::string& id) const {
+        std::string t;
+        for (const json& j : of(Stream::out, "token", id)) {
+            t += j["text"].get<std::string>();
+        }
+        return t;
+    }
+};
+
+Run strict(Subprocess::Finished f, const std::set<std::string>& scripted = {}) {
+    Run r;
+    for (const auto stream : {Stream::out, Stream::err}) {
+        for (const auto& line : stream == Stream::out ? f.out : f.err) {
+            const json j = json::parse(line.text, nullptr, false);
+            (stream == Stream::out ? r.out : r.err).push_back(j.is_discarded() ? json() : j);
+            if (scripted.contains(line.text)) {
+                continue;
+            }
+            const auto parsed =
+                p::parse_event(line.text, p::Mode::strict, stream == Stream::out ? p::Stream::out : p::Stream::err);
+            const auto* bad = std::get_if<p::BadLine>(&parsed);
+            CHECK_MESSAGE(bad == nullptr, "not strict: " << line.text << " (" << (bad ? bad->message : "") << ")");
+        }
+    }
+    r.f = std::move(f);
+    return r;
+}
+
+std::vector<std::string> args_of(const std::vector<std::string>& sets, std::vector<std::string> extra = {}) {
+    std::vector<std::string> a{TTIOM_FAKE_ENGINE_BIN, "--fake-backend"};
+    for (const auto& s : sets) {
+        a.insert(a.end(), {"--set", s});
+    }
+    a.insert(a.end(), extra.begin(), extra.end());
+    return a;
+}
+
+std::string set_script(const json& script) { return "fake.script=" + script.dump(); }
+
+class Fake {
+public:
+    explicit Fake(const std::vector<std::string>& sets, std::vector<std::string> extra = {}) :
+        p_(args_of(sets, std::move(extra))), deadline_(Clock::now() + Subprocess::default_timeout()) {}
+    Subprocess& process() { return p_; }
+    void send(const json& line) { p_.write(line.dump() + "\n"); }
+    void send_raw(const std::string& text) { p_.write(text); }
+    void close() { p_.close_stdin(); }
+    // The first line of the type (and id) on the stream; REQUIREd within the deadline.
+    Clock::time_point wait(Stream s, const std::string& type, const std::string& id = "") {
+        const auto line = p_.wait_line(s, [&](const std::string& t) { return is_type(t, type, id); }, deadline_);
+        REQUIRE_MESSAGE(line.has_value(), "no " << type << " " << id);
+        return line->at;
+    }
+    Run finish(const std::set<std::string>& scripted = {}, std::optional<Clock::time_point> deadline = {}) {
+        return strict(p_.finish(deadline.value_or(deadline_)), scripted);
+    }
+
+private:
+    Subprocess p_;
+    Clock::time_point deadline_;
+};
+
+json generate(const std::string& id, const std::string& text, json extra = json::object()) {
+    json g{{"type", "generate"}, {"id", id}, {"text", text}};
+    g.update(extra);
+    return g;
+}
+json count(const std::string& id, json prompt) {
+    json c{{"type", "count"}, {"id", id}};
+    c.update(prompt);
+    return c;
+}
+json cancel(const std::string& id) { return {{"type", "cancel"}, {"id", id}}; }
+
+// Runs the requests after ready, closes stdin and waits for the exit.
+Run serve(const std::vector<std::string>& sets, const std::vector<json>& lines, std::vector<std::string> extra = {}) {
+    Fake f(sets, std::move(extra));
+    f.wait(Stream::err, "ready");
+    for (const json& l : lines) {
+        f.send(l);
+    }
+    f.close();
+    return f.finish();
+}
+
+// The index of the first line of the type (and id) on the stream; -1 when none.
+long index_of(const std::vector<json>& lines, const std::string& type, const std::string& id = "") {
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        if (lines[i].is_object() && lines[i].value("type", "") == type &&
+            (id.empty() || lines[i].value("id", "") == id)) {
+            return static_cast<long>(i);
+        }
+    }
+    return -1;
+}
+
+void check_failure_finals(const Run& r, int code, const std::string& error) {
+    CHECK(r.f.exit_code == code);
+    const auto finals = r.of(Stream::out, "final");
+    REQUIRE(finals.size() == 2);
+    CHECK(finals[0]["id"] == "a");  // running first
+    CHECK(finals[1]["id"] == "b");
+    for (const json& f : finals) {
+        CHECK(f["finish_reason"] == "error");
+        CHECK(f["error"]["code"] == error);
+    }
+    CHECK(finals[0]["completion_tokens"] == r.of(Stream::out, "token", "a").size());
+    CHECK(finals[1]["completion_tokens"] == 0);
+    REQUIRE(!r.err.empty());
+    CHECK(r.err.back()["type"] == "fatal");
+    CHECK(r.err.back()["code"] == error);
+}
+
+}  // namespace
+
+TEST_SUITE("fake_engine") {
+    TEST_CASE("default startup: config, then ready with the --set values, then one cache_loaded") {
+        Fake f({"sessions=3", "context_length=4096", "some.other_key=x"});
+        f.close();
+        const Run r = f.finish();
+        CHECK(r.f.exit_code == 0);
+        REQUIRE(r.err.size() == 3);
+        CHECK(r.err[0]["type"] == "config");
+        CHECK(r.err[0]["protocol"] == p::version);
+        CHECK(r.err[0]["config"]["sessions"] == 3);
+        CHECK(r.err[0]["source"]["sessions"] == "set");
+        CHECK(r.err[0]["config"]["some.other_key"] == "x");
+        CHECK(r.err[0]["source"]["step_timeout_ms"] == "default");
+        CHECK(r.err[1]["type"] == "ready");
+        CHECK(r.err[1]["protocol"] == p::version);
+        CHECK(r.err[1]["sessions"] == 3);
+        CHECK(r.err[1]["context_length"] == 4096);
+        CHECK(r.err[1]["vocab"] == 259);
+        CHECK(r.err[2]["type"] == "cache_loaded");
+        CHECK(r.out.empty());
+    }
+
+    TEST_CASE("a command-line syntax error is fatal bad_config, exit 2, before any config") {
+        for (const auto& extra : std::vector<std::vector<std::string>>{{"--set", "novalue"}, {"--bogus"}, {"--set"}}) {
+            Fake f({}, extra);
+            const Run r = f.finish();
+            CHECK(r.f.exit_code == 2);
+            REQUIRE(r.err.size() == 1);
+            CHECK(r.err[0]["type"] == "fatal");
+            CHECK(r.err[0]["code"] == "bad_config");
+        }
+    }
+
+    TEST_CASE("default generate of hello: progress 0 first, 16 plain tokens and the EOS, final stop 5 + 17") {
+        const Run r = serve({}, {generate("r1", "hello")});
+        CHECK(r.f.exit_code == 0);
+        const auto progress = r.of(Stream::out, "progress", "r1");
+        REQUIRE(!progress.empty());
+        CHECK(progress.front()["prefilled"] == 0);
+        CHECK(progress.back()["prefilled"] == 5);
+        CHECK(index_of(r.out, "progress", "r1") < index_of(r.out, "token", "r1"));
+        const auto tokens = r.of(Stream::out, "token", "r1");
+        REQUIRE(tokens.size() == 17);
+        for (std::size_t i = 0; i < 16; ++i) {
+            CHECK(!tokens[i].contains("special"));
+            CHECK(tokens[i]["token"].get<int>() >= 3);
+        }
+        CHECK(tokens[16]["special"] == true);
+        CHECK(tokens[16]["token"] == 1);
+        CHECK(tokens[16]["text"] == "<｜end▁of▁sentence｜>");
+        const json fin = r.final_of("r1");
+        CHECK(fin["finish_reason"] == "stop");
+        CHECK(fin["prompt_tokens"] == 5);
+        CHECK(fin["completion_tokens"] == 17);
+        CHECK(r.of(Stream::err, "diag", "r1").size() == 1);
+    }
+
+    TEST_CASE("count: text, parts, the context limit, an unknown special") {
+        const Run r = serve(
+            {"context_length=8"},
+            {count("c1", {{"text", "hello"}}),
+             count("c2", {{"parts", json::array({"a", {{"special", "<｜User｜>"}}})}}),
+             count("c3", {{"text", "hello world"}}),
+             count("c4", {{"parts", json::array({"a", {{"special", "<nope>"}}})}})});
+        CHECK(r.final_of("c1")["finish_reason"] == "done");
+        CHECK(r.final_of("c1")["prompt_tokens"] == 5);
+        CHECK(r.final_of("c2")["prompt_tokens"] == 2);
+        CHECK(r.final_of("c3")["error"]["code"] == "context_length_exceeded");
+        CHECK(r.final_of("c3")["prompt_tokens"] == 11);
+        CHECK(r.final_of("c4")["error"]["code"] == "bad_request");
+        CHECK(r.of(Stream::err, "error", "c4").size() == 1);
+        CHECK(r.of(Stream::err, "error", "c3").empty());
+        CHECK(r.of(Stream::err, "diag").empty());
+    }
+
+    TEST_CASE("count before ready is bad_request with prompt_tokens 0") {
+        Fake f({set_script({{"startup", {{"ready_ms", 500}}}})});
+        f.wait(Stream::err, "config");
+        f.send(count("c1", {{"text", "hello"}}));
+        f.wait(Stream::out, "final", "c1");
+        f.close();
+        const Run r = f.finish();
+        CHECK(r.final_of("c1")["error"]["code"] == "bad_request");
+        CHECK(r.final_of("c1")["prompt_tokens"] == 0);
+        CHECK(index_of(r.err, "error", "c1") < index_of(r.err, "ready"));
+    }
+
+    TEST_CASE("rejections: an unknown field, bad JSON, a duplicate live id, a line over input.max_line_bytes") {
+        Fake f({"fake.step_ms=20", "input.max_line_bytes=4096"});
+        f.wait(Stream::err, "ready");
+        f.send(generate("r1", "hi", {{"max_tokens", 1000}, {"ignore_eos", true}}));  // live until its cancel
+        f.wait(Stream::out, "progress", "r1");
+        f.send(generate("x1", "hi", {{"bogus", 1}}));
+        f.send({{"type", "score"}, {"id", "s1"}, {"tokens", {3, 4}}});
+        f.send_raw("{not json\n");
+        f.send(generate("r1", "again"));
+        f.send_raw(std::string(4097, 'a') + "\n");
+        f.send(cancel("r1"));
+        f.close();
+        const Run r = f.finish();
+        const auto errors = r.of(Stream::err, "error");
+        REQUIRE(errors.size() == 5);
+        CHECK(errors[0]["code"] == "bad_request");
+        CHECK(errors[0]["id"] == "x1");
+        CHECK(errors[1]["id"] == "s1");  // score is not modelled
+        CHECK(errors[2]["code"] == "bad_json");
+        CHECK(!errors[2].contains("id"));
+        CHECK(errors[3]["code"] == "bad_request");
+        CHECK(errors[3]["id"] == "r1");
+        CHECK(errors[3]["message"] == "id: a queued or running request has it");
+        CHECK(errors[4]["code"] == "line_too_long");
+        CHECK(!errors[4].contains("id"));
+        CHECK(r.final_of("s1")["error"]["code"] == "bad_request");
+        CHECK(r.final_of("x1")["error"]["code"] == "bad_request");
+        CHECK(r.final_of("r1")["finish_reason"] == "cancel");  // one final only: the duplicate got none
+        CHECK(r.of(Stream::out, "final").size() == 3);
+    }
+
+    TEST_CASE("cancel of a queued, a running and an unknown id, and a repeated cancel") {
+        Fake f({"fake.step_ms=20"});
+        f.wait(Stream::err, "ready");
+        f.send(generate("a", "hi", {{"max_tokens", 1000}, {"ignore_eos", true}}));
+        f.send(generate("b", "hi"));
+        f.wait(Stream::out, "token", "a");
+        f.send(cancel("b"));
+        f.wait(Stream::out, "final", "b");
+        f.send_raw(cancel("a").dump() + "\n" + cancel("a").dump() + "\n");
+        f.send(cancel("zz"));
+        f.wait(Stream::err, "warning");
+        f.close();
+        const Run r = f.finish();
+        CHECK(r.final_of("b")["finish_reason"] == "cancel");
+        CHECK(r.final_of("b")["completion_tokens"] == 0);
+        CHECK(r.final_of("a")["finish_reason"] == "cancel");
+        CHECK(r.final_of("a")["completion_tokens"] == r.of(Stream::out, "token", "a").size());
+        CHECK(r.final_of("a")["completion_tokens"].get<int>() < 1000);
+        CHECK(index_of(r.out, "final", "b") < index_of(r.out, "final", "a"));
+        CHECK(r.of(Stream::err, "diag", "b").empty());
+        CHECK(r.of(Stream::err, "diag", "a").size() == 1);
+        const auto warnings = r.of(Stream::err, "warning");
+        REQUIRE(warnings.size() == 1);  // the repeated cancel is silent
+        CHECK(warnings[0]["code"] == "unknown_cancel");
+        CHECK(warnings[0]["message"] == "cancel of zz: no queued or running request has it");
+    }
+
+    TEST_CASE("fake.throw_at_step: exit 4, finals of the running then the queued, the fatal last") {
+        // b is queued within the ~3 steps of 30 ms before the throw: one write, read after a is handed over.
+        Fake f({"fake.throw_at_step=3", "fake.warn_at_step=1", "fake.step_ms=30"});
+        f.wait(Stream::err, "ready");
+        f.send_raw(generate("a", "hi").dump() + "\n" + generate("b", "hi").dump() + "\n");
+        const Run r = f.finish();
+        check_failure_finals(r, 4, "backend_error");
+        const auto warnings = r.of(Stream::err, "warning");
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings[0]["code"] == "promotion_failed");
+        CHECK(warnings[0]["message"] == "fake.warn_at_step 1");
+        CHECK(r.of(Stream::out, "token", "a").size() == 3);  // step 0: the chunk (token 1 with it), token j: step j - 1
+    }
+
+    TEST_CASE("fake.hang_at_step with step_timeout_ms 300: exit 5 after the timeout") {
+        Fake f({"fake.hang_at_step=2", "step_timeout_ms=300"});
+        const auto t0 = f.wait(Stream::err, "ready");
+        f.send_raw(generate("a", "hi").dump() + "\n" + generate("b", "hi").dump() + "\n");
+        const Run r = f.finish();
+        check_failure_finals(r, 5, "step_timeout");
+        CHECK(r.of(Stream::out, "token", "a").size() == 2);
+        CHECK(seconds(t0, r.f.exited) >= 0.3);
+        CHECK(r.f.exited - t0 < 300ms + slack(3s));
+    }
+
+    TEST_CASE("exit 5 with stdout unread: 400 queued requests, the process ends within step_timeout_ms + 6 s") {
+        Fake f({"fake.hang_at_step=0", "step_timeout_ms=300"});
+        std::string lines;
+        for (int i = 0; i < 400; ++i) {
+            lines += generate("r" + std::to_string(i), "hi").dump() + "\n";
+        }
+        const auto t0 = Clock::now();
+        f.send_raw(lines);
+        const auto deadline = t0 + 300ms + slack(6s);
+        siginfo_t info{};
+        for (;;) {
+            info.si_pid = 0;
+            const int rc = ::waitid(P_PID, f.process().pid(), &info, WEXITED | WNOHANG | WNOWAIT);
+            REQUIRE(rc == 0);
+            if (info.si_pid != 0 || Clock::now() >= deadline) {
+                break;
+            }
+            std::this_thread::sleep_for(20ms);
+        }
+        CHECK_MESSAGE(info.si_pid != 0, "still running " << seconds(t0, Clock::now()) << " s after the requests");
+        const Run r = f.finish();
+        CHECK(r.f.exit_code == 5);
+        CHECK(!r.f.killed);
+    }
+
+    TEST_CASE("EOF drains the queue, then exit 0") {
+        const Run r = serve({"fake.step_ms=1"}, {generate("a", "hi"), generate("b", "hi")});
+        CHECK(r.f.exit_code == 0);
+        CHECK(r.final_of("a")["finish_reason"] == "stop");
+        CHECK(r.final_of("b")["finish_reason"] == "stop");
+    }
+
+    TEST_CASE("SIGTERM or SIGINT with one running and one queued request: two cancel finals, then exit 0 within 2 s") {
+        for (const int sig : {SIGTERM, SIGINT}) {
+            CAPTURE(sig);
+            Fake f({"fake.step_ms=20"});
+            f.wait(Stream::err, "ready");
+            f.send(generate("a", "hi", {{"max_tokens", 1000}, {"ignore_eos", true}}));
+            f.send(generate("b", "hi"));
+            f.send(count("c", {{"text", "x"}}));
+            f.wait(Stream::out, "token", "a");
+            f.wait(Stream::out, "final", "c");  // the reader answers c after queueing b
+            const auto t0 = Clock::now();
+            f.process().signal(sig);
+            const Run r = f.finish();
+            CHECK(r.f.exit_code == 0);
+            CHECK(r.f.exited - t0 < slack(2s));
+            CHECK(r.final_of("a")["finish_reason"] == "cancel");
+            CHECK(r.final_of("b")["finish_reason"] == "cancel");
+            CHECK(index_of(r.out, "final", "b") < index_of(r.out, "final", "a"));
+        }
+    }
+
+    TEST_CASE("a stop string completed over two tokens: held text, the text before the match, stop_text") {
+        // The reply starts "The quick": "h" may begin "he" and is held; "e" completes it.
+        const Run r = serve({}, {generate("r1", "hi", {{"stop", json::array({"xyz", "he"})}})});
+        const auto tokens = r.of(Stream::out, "token", "r1");
+        REQUIRE(tokens.size() == 3);
+        CHECK(tokens[0]["text"] == "T");
+        CHECK(tokens[1]["text"] == "");
+        CHECK(tokens[2]["text"] == "");
+        CHECK(r.text_of("r1") == "T");
+        CHECK(r.final_of("r1")["finish_reason"] == "stop");
+        CHECK(r.final_of("r1")["stop_text"] == "he");
+        CHECK(r.final_of("r1")["completion_tokens"] == 3);
+    }
+
+    TEST_CASE("startup: before_config, protocol 1, ready overrides") {
+        const json script = {
+            {"startup",
+             {{"before_config", json::array({"device-run: lock", {{"stream", "stdout"}, {"text", "raw out"}}})},
+              {"protocol", 1},
+              {"ready", {{"sessions", 3}}}}}};
+        Fake f({set_script(script)});
+        f.close();
+        const Run r = f.finish({"device-run: lock", "raw out"});
+        REQUIRE(r.err.size() == 4);
+        CHECK(r.f.err[0].text == "device-run: lock");
+        CHECK(r.f.out[0].text == "raw out");
+        CHECK(r.err[1]["type"] == "config");
+        CHECK(r.err[1]["protocol"] == 1);
+        CHECK(r.err[2]["protocol"] == 1);
+        CHECK(r.err[2]["sessions"] == 3);
+    }
+
+    TEST_CASE("startup: ready_ms null never sends ready; SIGTERM still ends it") {
+        Fake f({set_script({{"startup", {{"ready_ms", nullptr}}}})});
+        f.wait(Stream::err, "config");
+        f.send(generate("a", "hi"));
+        f.send(count("c", {{"text", "x"}}));
+        f.wait(Stream::out, "final", "c");  // bad_request before ready, answered after queueing a
+        f.process().signal(SIGTERM);
+        const Run r = f.finish();
+        CHECK(r.f.exit_code == 0);
+        CHECK(r.of(Stream::err, "ready").empty());
+        CHECK(r.final_of("a")["finish_reason"] == "cancel");
+    }
+
+    TEST_CASE("startup: exit 2 and exit 3 (the queued requests failed first)") {
+        {
+            Fake f({set_script({{"startup", {{"exit", {{"code", 2}, {"message", "bad key"}}}}}})});
+            const Run r = f.finish();
+            CHECK(r.f.exit_code == 2);
+            REQUIRE(r.err.size() == 2);
+            CHECK(r.err[0]["type"] == "config");
+            CHECK(r.err[1]["code"] == "bad_config");
+            CHECK(r.err[1]["message"] == "bad key");
+        }
+        {
+            Fake f({set_script({{"startup", {{"exit", {{"code", 2}, {"after_config", false}}}}}})});
+            const Run r = f.finish();
+            CHECK(r.f.exit_code == 2);
+            REQUIRE(r.err.size() == 1);
+            CHECK(r.err[0]["type"] == "fatal");
+        }
+        {
+            Fake f({set_script({{"startup", {{"ready_ms", 200}, {"exit", {{"code", 3}}}}}})});
+            f.wait(Stream::err, "config");
+            f.send(generate("a", "hi"));
+            const Run r = f.finish();
+            CHECK(r.f.exit_code == 3);
+            CHECK(r.final_of("a")["error"]["code"] == "startup_failed");
+            CHECK(r.err.back()["type"] == "fatal");
+            CHECK(r.err.back()["code"] == "startup_failed");
+            CHECK(r.of(Stream::err, "ready").empty());
+        }
+    }
+
+    TEST_CASE("a bad script is fatal bad_config, exit 2, naming the field") {
+        Fake f(
+            {set_script({{"rules", json::array({{{"actions", json::array({{{"at", "never"}, {"sleep_ms", 1}}})}}})}})});
+        const Run r = f.finish();
+        CHECK(r.f.exit_code == 2);
+        REQUIRE(r.err.size() == 1);
+        CHECK(r.err[0]["code"] == "bad_config");
+        CHECK(r.err[0]["message"].get<std::string>().starts_with("fake.script: rules[0].actions[0].at: "));
+    }
+
+    TEST_CASE("a rule with a flagged </think>, token_ms, and progress 4 over prefill_ms 200") {
+        const json rule = {
+            {"tokens", json::array({"Hm", {{"special", "</think>"}}, {{"text", "ok"}, {"token", 77}}})},
+            {"token_ms", 20},
+            {"progress", 4},
+            {"prefill_ms", 200}};
+        Fake f({set_script({{"rules", json::array({rule})}})});
+        f.wait(Stream::err, "ready");
+        f.send(generate("r1", "hello"));
+        f.close();
+        const Run r = f.finish();
+        const auto progress = r.of(Stream::out, "progress", "r1");
+        REQUIRE(progress.size() == 5);
+        CHECK(progress[0]["prefilled"] == 0);
+        CHECK(progress[4]["prefilled"] == 5);
+        for (std::size_t i = 1; i < progress.size(); ++i) {
+            CHECK(progress[i]["prefilled"].get<int>() >= progress[i - 1]["prefilled"].get<int>());
+        }
+        const auto tokens = r.of(Stream::out, "token", "r1");
+        REQUIRE(tokens.size() == 3);
+        CHECK(!tokens[0].contains("special"));
+        CHECK(tokens[0]["token"] == 1000);
+        CHECK(tokens[1]["special"] == true);
+        CHECK(tokens[1]["text"] == "</think>");
+        CHECK(tokens[1]["token"] == 8);  // its index in the fake's special list
+        CHECK(!tokens[2].contains("special"));
+        CHECK(tokens[2]["token"] == 77);
+        CHECK(tokens[0]["ms"].get<double>() >= 200 + 20 - 1);  // since the prefill started
+        CHECK(tokens[1]["ms"].get<double>() >= 19);
+        const json fin = r.final_of("r1");
+        CHECK(fin["finish_reason"] == "stop");
+        CHECK(fin["completion_tokens"] == 3);
+        CHECK(fin["timings"]["prefill_ms"].get<double>() >= 199);
+    }
+
+    TEST_CASE("rules matched by when.contains and when.index; a spent times falls back to the default") {
+        const json rules = json::array(
+            {{{"when", {{"contains", "alpha"}}}, {"tokens", json::array({"A"})}},
+             {{"when", {{"index", 2}}}, {"tokens", json::array({"I"})}},
+             {{"when", {{"contains", "beta"}}}, {"times", 1}, {"tokens", json::array({"B"})}}});
+        const Run r = serve(
+            {set_script({{"rules", rules}})},
+            {generate("g0", "alpha"), generate("g1", "beta"), generate("g2", "zzz"), generate("g3", "beta")});
+        CHECK(r.text_of("g0") == "A");
+        CHECK(r.text_of("g1") == "B");
+        CHECK(r.text_of("g2") == "I");
+        CHECK(r.final_of("g3")["completion_tokens"] == 17);
+    }
+
+    TEST_CASE("rule error and final overrides") {
+        const json rules = json::array(
+            {{{"when", {{"contains", "err"}}}, {"error", {{"code", "backend_error"}, {"message", "scripted"}}}},
+             {{"when", {{"contains", "fin"}}},
+              {"tokens", json::array({"x"})},
+              {"final", {{"stats", {{"routed_picks", 7}}}}}},
+             {{"type", "count"},
+              {"when", {{"contains", "cerr"}}},
+              {"error", {{"code", "backend_error"}, {"message", "scripted"}}}},
+             {{"type", "count"}, {"prompt_tokens", 4242}}});
+        const Run r = serve(
+            {set_script({{"rules", rules}})},
+            {generate("e", "err"),
+             generate("f", "fin"),
+             count("c", {{"text", "x"}}),
+             count("ce", {{"text", "cerr"}}),
+             count("cb", {{"parts", json::array({"cerr", {{"special", "<nope>"}}})}})});
+        CHECK(r.final_of("e")["finish_reason"] == "error");
+        CHECK(r.final_of("e")["error"]["code"] == "backend_error");
+        CHECK(r.final_of("e")["error"]["message"] == "scripted");
+        CHECK(r.of(Stream::out, "progress", "e").empty());
+        CHECK(r.final_of("f")["stats"]["routed_picks"] == 7);
+        CHECK(r.final_of("f")["finish_reason"] == "stop");
+        CHECK(r.final_of("c")["prompt_tokens"] == 4242);
+        CHECK(r.final_of("ce")["error"]["code"] == "backend_error");
+        CHECK(r.final_of("cb")["error"]["code"] == "bad_request");  // the count's own checks come first
+    }
+
+    TEST_CASE("a count rule's delay_ms delays the answer, and EOF waits for it before exit 0") {
+        const json rule = {{"type", "count"}, {"delay_ms", 200}};
+        Fake f({set_script({{"rules", json::array({rule})}})});
+        f.wait(Stream::err, "ready");
+        const auto t0 = Clock::now();
+        f.send(count("c", {{"text", "hi"}}));
+        f.close();
+        const Run r = f.finish();
+        CHECK(r.f.exit_code == 0);
+        CHECK(r.final_of("c")["finish_reason"] == "done");
+        CHECK(r.final_of("c")["prompt_tokens"] == 2);
+        CHECK(seconds(t0, r.f.out.at(0).at) >= 0.2);
+    }
+
+    TEST_CASE("sessions 2: a and b run together, c is admitted only after one of them ends") {
+        Fake f({"sessions=2", "fake.step_ms=20"});
+        f.wait(Stream::err, "ready");
+        std::string lines;
+        for (const char* id : {"a", "b", "c"}) {
+            lines += generate(id, "hi", {{"max_tokens", 1000}, {"ignore_eos", true}}).dump() + "\n";
+        }
+        f.send_raw(lines);
+        f.wait(Stream::out, "token", "b");  // a and b cannot end by themselves
+        f.send(cancel("a"));
+        f.wait(Stream::out, "token", "c");
+        f.send_raw(cancel("b").dump() + "\n" + cancel("c").dump() + "\n");
+        f.close();
+        const Run r = f.finish();
+        CHECK(r.f.exit_code == 0);
+        const long a_final = index_of(r.out, "final", "a");
+        CHECK(index_of(r.out, "token", "a") < index_of(r.out, "token", "b"));  // FIFO
+        CHECK(index_of(r.out, "token", "b") < a_final);                        // concurrent
+        CHECK(index_of(r.out, "progress", "c") > a_final);                     // at most sessions in flight
+        for (const char* id : {"a", "b", "c"}) {
+            CHECK(r.final_of(id)["finish_reason"] == "cancel");
+        }
+    }
+
+    TEST_CASE("the context limit ends a reply with length: P + n >= L, with a rule's prompt_tokens and ready's L") {
+        // L comes from startup.ready (context_length stays at its default); Decision 13: ignore_eos with an EOS item.
+        const json rules = json::array(
+            {{{"when", {{"contains", "p8"}}}, {"prompt_tokens", 8}},
+             {{"when", {{"contains", "eos"}}},
+              {"tokens", json::array({"x", {{"special", "<｜end▁of▁sentence｜>"}}, "y"})}}});
+        const json script = {{"startup", {{"ready", {{"context_length", 10}}}}}, {"rules", rules}};
+        const Run r = serve(
+            {set_script(script)},
+            {generate("p", "p8"),
+             generate("h", "hello"),
+             {{"type", "generate"}, {"id", "t"}, {"tokens", json::array({3, 4, 5})}},
+             generate("e", "eos", {{"ignore_eos", true}})});
+        CHECK(r.f.exit_code == 0);
+        CHECK(r.of(Stream::out, "progress", "p").front()["prompt_tokens"] == 8);
+        CHECK(r.of(Stream::out, "progress", "p").back()["prefilled"] == 8);
+        CHECK(r.final_of("p")["prompt_tokens"] == 8);
+        CHECK(r.final_of("p")["completion_tokens"] == 2);
+        CHECK(r.final_of("p")["finish_reason"] == "length");
+        CHECK(r.final_of("h")["completion_tokens"] == 5);
+        CHECK(r.final_of("h")["finish_reason"] == "length");
+        CHECK(r.final_of("t")["prompt_tokens"] == 3);
+        CHECK(r.final_of("t")["completion_tokens"] == 7);
+        const auto eos = r.of(Stream::out, "token", "e");
+        REQUIRE(eos.size() == 3);
+        CHECK(eos[1]["special"] == true);
+        CHECK(r.final_of("e")["finish_reason"] == "stop");
+    }
+
+    TEST_CASE("actions: exit 4 with and without finals, exit 0") {
+        // b must be queued before a's first token fires the exit: one write, and a's 100 ms prefill for the reader
+        // to parse b's line after handing a over.
+        const auto run = [](const json& exit) {
+            const json rule = {{"prefill_ms", 100}, {"actions", json::array({{{"at", 1}, {"exit", exit}}})}};
+            Fake f({set_script({{"rules", json::array({rule})}})});
+            f.wait(Stream::err, "ready");
+            f.send_raw(generate("a", "hi").dump() + "\n" + generate("b", "hi").dump() + "\n");
+            return f.finish();
+        };
+        {
+            const Run r = run({{"code", 4}});
+            check_failure_finals(r, 4, "backend_error");
+            CHECK(r.of(Stream::out, "token", "a").size() == 1);
+        }
+        {
+            const Run r = run({{"code", 4}, {"finals", false}});
+            CHECK(r.f.exit_code == 4);
+            CHECK(r.of(Stream::out, "final").empty());
+            CHECK(r.err.back()["type"] == "fatal");
+        }
+        {
+            const Run r = run({{"code", 0}});
+            CHECK(r.f.exit_code == 0);
+            CHECK(r.of(Stream::out, "final").empty());
+            CHECK(r.of(Stream::err, "fatal").empty());
+        }
+    }
+
+    TEST_CASE("actions: at final replaces the final; sleep_ms and a token's ms delay the next token") {
+        const json note = {{"type", "note"}};
+        const json rules = json::array(
+            {{{"when", {{"contains", "nofinal"}}},
+              {"tokens", json::array({"x"})},
+              {"actions", json::array({{{"at", "final"}, {"emit", {{"line", note}}}}})}},
+             {{"when", {{"contains", "slow"}}},
+              {"tokens", json::array({"x", "y", {{"text", "z"}, {"ms", 80}}})},
+              {"actions", json::array({{{"at", 1}, {"sleep_ms", 150}}})}}});
+        Fake f({set_script({{"rules", rules}})});
+        f.wait(Stream::err, "ready");
+        f.send(generate("n", "nofinal"));
+        f.send(generate("s", "slow"));
+        f.close();
+        const Run r = f.finish({note.dump()});
+        CHECK(r.f.exit_code == 0);
+        CHECK(r.of(Stream::out, "final", "n").empty());
+        CHECK(index_of(r.out, "note") > index_of(r.out, "token", "n"));
+        const auto tokens = r.of(Stream::out, "token", "s");
+        REQUIRE(tokens.size() == 3);
+        CHECK(tokens[1]["ms"].get<double>() >= 150 - 1);
+        CHECK(tokens[2]["ms"].get<double>() >= 80 - 1);
+        CHECK(r.final_of("s")["finish_reason"] == "stop");
+    }
+
+    TEST_CASE("actions: hang with watchdog true: exit 5 after step_timeout_ms, finals and the fatal last") {
+        const json rule = {{"actions", json::array({{{"at", 1}, {"hang", {{"scope", "step"}, {"watchdog", true}}}}})}};
+        Fake f({set_script({{"rules", json::array({rule})}}), "step_timeout_ms=200"});
+        f.wait(Stream::err, "ready");
+        f.send_raw(generate("a", "hi").dump() + "\n" + generate("b", "hi").dump() + "\n");
+        const auto t0 = f.wait(Stream::out, "token", "a");
+        const Run r = f.finish();
+        check_failure_finals(r, 5, "step_timeout");
+        CHECK(r.of(Stream::out, "token", "a").size() == 1);
+        CHECK(seconds(t0, r.f.exited) >= 0.2);
+    }
+
+    TEST_CASE("actions: signal SIGKILL and SIGSEGV end the process by that signal") {
+        for (const auto& [name, sig] :
+             std::vector<std::pair<std::string, int>>{{"SIGKILL", SIGKILL}, {"SIGSEGV", SIGSEGV}}) {
+            const json rule = {{"actions", json::array({{{"at", "admission"}, {"signal", name}}})}};
+            const Run r = serve({set_script({{"rules", json::array({rule})}})}, {generate("a", "hi")});
+            CHECK(r.f.exit_code == -sig);
+            CHECK(r.of(Stream::out, "final").empty());
+        }
+    }
+
+    TEST_CASE("actions: hang step still answers count; hang all writes nothing for 1 s") {
+        {
+            const json rule = {
+                {"when", {{"contains", "hang"}}},
+                {"actions", json::array({{{"at", 1}, {"hang", {{"scope", "step"}}}}})}};
+            Fake f({set_script({{"rules", json::array({rule})}})});
+            f.wait(Stream::err, "ready");
+            f.send(generate("a", "hang"));
+            f.wait(Stream::out, "token", "a");
+            f.send(count("c", {{"text", "hello"}}));
+            f.wait(Stream::out, "final", "c");
+            f.close();
+            const Run r = f.finish({}, Clock::now() + 300ms);
+            CHECK(r.f.killed);
+            CHECK(r.final_of("c")["prompt_tokens"] == 5);
+            CHECK(r.of(Stream::out, "token", "a").size() == 1);
+            CHECK(r.of(Stream::out, "final", "a").empty());
+        }
+        {
+            const json rule = {{"actions", json::array({{{"at", "admission"}, {"hang", {{"scope", "all"}}}}})}};
+            TempDir dir;
+            const std::string transcript = dir.path("t.jsonl");
+            Fake f({set_script({{"rules", json::array({rule})}}), "fake.transcript=" + transcript});
+            f.wait(Stream::err, "ready");
+            f.send(generate("a", "hi"));
+            f.wait(Stream::out, "progress", "a");
+            f.send(count("c", {{"text", "hello"}}));
+            const Run r = f.finish({}, Clock::now() + 1s);
+            CHECK(r.f.killed);
+            CHECK(r.f.out.size() == 1);  // the admission progress, before the hang
+            CHECK(r.err.size() == 3);    // config, ready, cache_loaded
+            CHECK(read_file(transcript).find("\\\"c\\\"") != std::string::npos);  // stdin still read
+        }
+    }
+
+    TEST_CASE("actions: emit an error without id, raw on stdout") {
+        const json error_line = {{"type", "error"}, {"t", 1.5}, {"code", "bad_json"}, {"message", "desync"}};
+        const json rule = {
+            {"actions",
+             json::array(
+                 {{{"at", 1}, {"emit", {{"stream", "stderr"}, {"line", error_line}}}},
+                  {{"at", 1}, {"raw", {{"text", "not json"}}}}})}};
+        Fake f({set_script({{"rules", json::array({rule})}})});
+        f.wait(Stream::err, "ready");
+        f.send(generate("a", "hi"));
+        f.close();
+        const Run r = f.finish({error_line.dump(), "not json"});
+        CHECK(r.f.exit_code == 0);
+        const auto errors = r.of(Stream::err, "error");
+        REQUIRE(errors.size() == 1);
+        CHECK(!errors[0].contains("id"));
+        CHECK(errors[0]["message"] == "desync");
+        const long raw =
+            std::find_if(r.f.out.begin(), r.f.out.end(), [](const auto& l) { return l.text == "not json"; }) -
+            r.f.out.begin();
+        CHECK(raw < static_cast<long>(r.f.out.size()));
+        CHECK(raw > index_of(r.out, "token", "a"));
+        CHECK(r.final_of("a")["finish_reason"] == "stop");
+    }
+
+    TEST_CASE("boots with fake.boot_file: boot 0 crashes, boot 1 serves") {
+        TempDir dir;
+        const json script = {
+            {"boots",
+             json::array(
+                 {{{"rules",
+                    json::array({{{"actions", json::array({{{"at", "admission"}, {"signal", "SIGKILL"}}})}}})}},
+                  json::object()})}};
+        const std::vector<std::string> sets{set_script(script), "fake.boot_file=" + dir.path("boot")};
+        const Run first = serve(sets, {generate("a", "hi")});
+        CHECK(first.f.exit_code == -SIGKILL);
+        const Run second = serve(sets, {generate("a", "hi")});
+        CHECK(second.f.exit_code == 0);
+        CHECK(second.final_of("a")["finish_reason"] == "stop");
+        CHECK(read_file(dir.path("boot")) == "2\n");
+    }
+
+    TEST_CASE("fake.transcript: the argv line, then one line per stdin line in order") {
+        TempDir dir;
+        const std::string path = dir.path("t.jsonl");
+        const Run r =
+            serve({"fake.transcript=" + path}, {count("c1", {{"text", "x"}}), generate("g", "hi"), cancel("g")});
+        CHECK(r.f.exit_code == 0);
+        std::istringstream in(read_file(path));
+        std::vector<json> lines;
+        for (std::string l; std::getline(in, l);) {
+            lines.push_back(json::parse(l));
+        }
+        REQUIRE(lines.size() == 4);
+        CHECK(lines[0]["t"] == 0);
+        CHECK(lines[0]["boot"] == 0);
+        CHECK(lines[0]["argv"][0] == TTIOM_FAKE_ENGINE_BIN);
+        CHECK(lines[0]["pid"] == lines[1]["pid"]);
+        CHECK(json::parse(lines[1]["line"].get<std::string>())["id"] == "c1");
+        CHECK(json::parse(lines[2]["line"].get<std::string>())["id"] == "g");
+        CHECK(json::parse(lines[3]["line"].get<std::string>())["type"] == "cancel");
+        CHECK(lines[3]["t"].get<double>() >= lines[1]["t"].get<double>());
+    }
+
+    TEST_CASE("fake.script from a --config file, inline --set and a path, all used alike") {
+        TempDir dir;
+        const json script = {{"rules", json::array({{{"tokens", json::array({"Z"})}}})}};
+        const std::string config = dir.write("c.json", json{{"fake", {{"script", script}}}}.dump());
+        const std::string path = dir.write("s.json", script.dump());
+        const std::vector<std::pair<std::vector<std::string>, std::vector<std::string>>> forms = {
+            {{}, {"--config", config}}, {{set_script(script)}, {}}, {{"fake.script=" + path}, {}}};
+        for (const auto& [sets, extra] : forms) {
+            const Run r = serve(sets, {generate("a", "hi")}, extra);
+            CHECK(r.text_of("a") == "Z");
+            CHECK(r.final_of("a")["completion_tokens"] == 1);
+        }
+    }
+
+    TEST_CASE("the script.hpp example parses and runs") {
+        std::istringstream header(read_file(std::string(TTIOM_SOURCE_DIR) + "/test/server/fake_engine/script.hpp"));
+        std::string example;
+        bool in = false;
+        for (std::string l; std::getline(header, l);) {
+            if (l == "// example end") {
+                break;
+            }
+            if (in) {
+                example += l.substr(std::min<std::size_t>(3, l.size())) + "\n";
+            }
+            in = in || l == "// example begin";
+        }
+        TempDir dir;
+        const std::string path = dir.write("example.json", example);
+        const std::vector<std::string> sets{"fake.script=" + path, "fake.boot_file=" + dir.path("boot")};
+        {
+            Fake f(sets);
+            const Run r = f.finish();
+            CHECK(r.f.exit_code == 3);
+            CHECK(r.err.back()["code"] == "startup_failed");
+        }
+        Fake f(sets);
+        f.wait(Stream::err, "ready");
+        f.send(count("c", {{"text", "big"}}));
+        f.send(generate("t", "think"));
+        f.close();
+        const Run r = f.finish({"device-run: lock taken"});
+        CHECK(r.f.exit_code == 0);
+        CHECK(r.f.err[0].text == "device-run: lock taken");
+        CHECK(r.of(Stream::err, "ready")[0]["sessions"] == 2);
+        CHECK(r.final_of("c")["prompt_tokens"] == 9000);
+        CHECK(r.text_of("t") == "<think>Hm</think>Yes<｜end▁of▁sentence｜>");
+        CHECK(r.final_of("t")["stats"]["routed_picks"] == 7);
+    }
+}

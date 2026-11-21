@@ -1,0 +1,189 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// ttiom-fake-engine: the script format reference.
+//
+// Command line: ttiom-fake-engine [--fake-backend] [--model-dir DIR] [--config FILE] [--set KEY=VALUE]...
+// The syntax is ttiom's; --fake-backend and --model-dir are accepted and ignored. Every key is accepted and listed in
+// the config event; these have an effect:
+//   sessions (1), context_length (131072)   the ready values, admission and the length checks
+//   step_timeout_ms (120000)                the watchdog of a hung step (exit 5); any value >= 1
+//   prefill.chunk_tokens (2048)             the prefill chunks: one progress and one step each
+//   input.max_line_bytes (8388608)          the line limit (line_too_long)
+//   fake.step_ms (0), fake.eos_after (16)   the time per step; the reply length before the EOS
+//   fake.hang_at_step, fake.throw_at_step, fake.warn_at_step (-1)
+//                                           as FakeBackend's: exit 5, exit 4, the warning promotion_failed
+//   fake.script                             a script file path (string), or the script inline (object)
+//   fake.boot_file                          the boot counter file (see boots)
+//   fake.transcript                         the JSONL transcript file
+//
+// Without a script the fake behaves as `ttiom --fake-backend`: ByteCodec counts (one token per byte, its three
+// special texts one token each in `text`; in `parts` one per special item, ByteCodec's or DeepSeek's), a reply of
+// fake.eos_after plain tokens (ids 3 + byte of a fixed ASCII text) and the EOS, stop strings with held text, steps
+// numbered as FakeBackend's at sessions 1 (chunk k is step k, token j >= 2 is step chunks + j - 2).
+//
+// Transcript (fake.transcript): one appended, flushed JSON line per stdin line, before acting on it:
+//   {"t": <s since start>, "boot": n, "pid": p, "line": "<raw text>"}, after the first line
+//   {"t": 0, "boot": n, "pid": p, "argv": [...]}.
+//
+// Script: a JSON object, or {"boots": [s0, s1, ...]}: boot n runs boots[min(n, len - 1)]. n is read from
+// fake.boot_file and incremented under flock at start; a missing file is 0, and without the key every start is boot
+// 0. Every field is optional; what a script does not set keeps the default behaviour. A bad script is fatal
+// bad_config, exit 2, naming the field ("rules[2].actions[0].at: ...").
+//
+//   startup.before_config  lines written raw before config: strings (stderr) or {"stream": "stdout"|"stderr", "text"}
+//   startup.protocol       the protocol of config and ready (default 2)
+//   startup.ready_ms       the delay from config to ready (default 0); null never sends ready (SIGTERM still ends
+//                          the process with exit 0, cancelling what is queued)
+//   startup.ready          fields overriding the computed ready (sessions, context_length, vocab, kv_mib,
+//                          cache_slots, startup_ms, protocol); admission, L and vocab follow them
+//   startup.exit           {"code": 2|3, "after_config": true, "message"}: exit instead of ready, with a fatal; 3
+//                          fails the queued requests first (after ready_ms)
+//   rules                  tried in order for each generate or count at arrival; the first that matches and is not
+//                          spent applies; no match is the default behaviour
+//
+// Rule fields:
+//   type            "generate" (default) or "count"
+//   when.contains   a substring of the prompt as text (parts joined, specials as their text; tokens never match)
+//   when.index      the n-th line of this type in this boot, from 0
+//   times           uses before the rule is spent (default unlimited)
+//   prompt_tokens   P instead of the counted one: the length check, progress and the final
+//   error           {"code", "message"}: the request's final is this error, at admission after its start checks
+//                   (no progress, no diag); for count, its answer
+//   delay_ms        count only: the answer's delay
+//   prefill_ms      the prefill time (default chunks x fake.step_ms), split evenly over the chunks
+//   progress        the progress events after the admission one (default ceil(P / prefill.chunk_tokens)), evenly
+//                   spaced, the last at prefilled P
+//   tokens          the reply: "text" (a plain token), {"special": "</think>"} (a flagged token), or
+//                   {"text"|"special", "token", "ms"}. An id is the given token, else a special's index in the fake's
+//                   list (ByteCodec's 3, then DeepSeek's), else 1000 + its position. The list ends with stop; an EOS
+//                   item ends it with stop too, unless ignore_eos (then it is an ordinary flagged token)
+//   token_ms        the delay before each token (default: the first with the last chunk, then fake.step_ms)
+//   final           fields merged (JSON merge patch) into the computed final
+//   actions         [{"at": "admission" | n | "final", <one action>}]: at admission is right after the admission
+//                   progress; n after n tokens were written (0: after the prefill); "final" in place of the final
+//                   (the request then gets none unless an action ends the process)
+//
+// Actions:
+//   "exit": {"code", "finals": true, "fatal": true}   the failure path with code 2-5, optionally without the
+//                                                      courtesy finals or the fatal; code 0 exits at once
+//   "signal": "SIGKILL" | "SIGSEGV" | ...              raised with its default disposition (no core dump)
+//   "hang": {"scope": "step"|"all", "watchdog": false} step: no request progresses, while the reader still answers
+//                                                      count and queued cancels; all: no output at all, stdin still
+//                                                      read and transcribed; watchdog: exit 5 after step_timeout_ms
+//   "emit": {"stream", "line": {...}}                  the JSON object written as given, not through serialize
+//   "raw": {"stream", "text"}                          a text line that is not JSON
+//   "sleep_ms": n                                      a pause on this request's timeline
+// "stream" is "stdout" (default) or "stderr".
+//
+// Example (test_fake_engine.cpp runs it):
+// example begin
+// {
+//   "boots": [
+//     {"startup": {"exit": {"code": 3, "message": "the device is gone"}}},
+//     {
+//       "startup": {"before_config": ["device-run: lock taken"], "ready_ms": 10, "ready": {"sessions": 2}},
+//       "rules": [
+//         {"type": "count", "when": {"contains": "big"}, "prompt_tokens": 9000, "delay_ms": 5},
+//         {"when": {"contains": "think"}, "times": 1, "progress": 2, "prefill_ms": 20, "token_ms": 5,
+//          "tokens": [{"special": "<think>"}, "Hm", {"special": "</think>"}, "Yes", {"special":
+//          "<｜end▁of▁sentence｜>"}], "final": {"stats": {"routed_picks": 7}}},
+//         {"when": {"index": 3}, "error": {"code": "backend_error", "message": "scripted"}},
+//         {"when": {"contains": "crash"}, "actions": [{"at": 2, "raw": {"stream": "stderr", "text": "oops"}},
+//                                                     {"at": 2, "signal": "SIGKILL"}]}
+//       ]
+//     }
+//   ]
+// }
+// example end
+
+#pragma once
+
+#include <cstdint>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "ttiom/protocol/version.hpp"
+
+namespace ttiom::fake {
+
+using nlohmann::json;
+
+struct RawLine {
+    bool to_stdout = false;
+    std::string text{};
+};
+
+struct StartupExit {
+    int code = 3;
+    bool after_config = true;
+    std::string message{};
+};
+
+struct Startup {
+    std::vector<RawLine> before_config{};
+    std::optional<std::int64_t> protocol{};
+    std::int64_t ready_ms = 0;
+    bool never_ready = false;
+    json ready = json::object();
+    std::optional<StartupExit> exit{};
+};
+
+struct ScriptToken {
+    std::string text{};
+    bool special = false;
+    std::optional<std::int32_t> token{};
+    std::optional<std::int64_t> ms{};
+};
+
+struct Action {
+    enum class At { admission, tokens, final } at = At::admission;
+    std::int64_t after = 0;  // At::tokens
+    enum class Kind { exit, signal, hang, emit, raw, sleep } kind = Kind::sleep;
+    int code = 0;  // exit
+    bool finals = true, fatal = true;
+    int signo = 0;
+    bool hang_all = false, watchdog = false;
+    bool to_stdout = true;  // emit, raw
+    json line{};            // emit
+    std::string text{};     // raw
+    std::int64_t sleep_ms = 0;
+};
+
+struct ScriptError {
+    protocol::ErrorCode code{};
+    std::string message{};
+};
+
+struct Rule {
+    bool count = false;
+    std::optional<std::string> contains{};
+    std::optional<std::int64_t> index{};
+    std::optional<std::int64_t> times{};
+    std::optional<std::int64_t> prompt_tokens{};
+    std::optional<ScriptError> error{};
+    std::int64_t delay_ms = 0;
+    std::optional<std::int64_t> prefill_ms{}, progress{};
+    std::optional<std::vector<ScriptToken>> tokens{};
+    std::optional<std::int64_t> token_ms{};
+    json final = json::object();
+    std::vector<Action> actions{};
+};
+
+struct Script {
+    Startup startup{};
+    std::vector<Rule> rules{};
+};
+
+// The script object of boot n (the object itself without "boots"). Throws std::invalid_argument.
+json boot_script(const json& script, std::int64_t boot);
+// Throws std::invalid_argument "<field>: <reason>".
+Script parse_script(const json& script);
+
+// The fake's special tokens: ByteCodec's three (ids 0-2), then DeepSeek's (ENGINE-JSONL § Prompts).
+const std::vector<std::string>& specials();
+inline constexpr std::size_t byte_codec_specials = 3;
+inline const std::string eos_text = "<｜end▁of▁sentence｜>";
+
+}  // namespace ttiom::fake

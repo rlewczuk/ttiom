@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // build/ttiom as a process against 002-ENGINE/ENGINE/PROCESS's Spec: the command line, exit codes, signals, EOF,
-// a closed stdout and the step watchdog, each through a subprocess (support/subprocess.hpp); then Watchdog and
+// a closed stdout and the step watchdog, each through a subprocess (test/support/subprocess.hpp); then Watchdog and
 // TimedBackend in-process. Expected codes and orders come from the Spec's tables. Suite startup: the startup failures
 // before the device on $TTIOM_MODEL_DIR: a manifest without the Coded Pack (on a copy), a cap below the ledger.
 
@@ -32,7 +32,7 @@
 #include <vector>
 
 #include "support/engine_harness.hpp"
-#include "support/subprocess.hpp"
+#include "subprocess.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/fake_backend.hpp"
@@ -43,7 +43,7 @@ using nlohmann::json;
 using ttiom::engine::Backend;
 using ttiom::engine::TimedBackend;
 using ttiom::engine::Watchdog;
-using ttiom::test::engine::Subprocess;
+using ttiom::test::Subprocess;
 using Clock = Subprocess::Clock;
 
 namespace {

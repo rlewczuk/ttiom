@@ -4,7 +4,6 @@
 // (003-SERVER/SERVER-BASE spec § Command line and process).
 
 #include <doctest/doctest.h>
-#include <stdlib.h>  // mkdtemp
 
 #include <csignal>
 #include <cstdlib>
@@ -19,6 +18,7 @@
 #include "server/config.hpp"
 #include "spec_keys.hpp"
 #include "subprocess.hpp"
+#include "temp_dir.hpp"
 
 using nlohmann::json;
 using ttiom::server::build_config;
@@ -27,7 +27,8 @@ using ttiom::server::CommandLineError;
 using ttiom::server::ConfigOptions;
 using ttiom::server::parse_command_line;
 using ttiom::server::Source;
-using ttiom::test::engine::Subprocess;
+using ttiom::test::Subprocess;
+using ttiom::test::TempDir;
 
 namespace {
 
@@ -51,33 +52,6 @@ std::string parse_error(const std::vector<std::string>& args) {
     FAIL("no CommandLineError for " << json(args).dump());
     return "";
 }
-
-class TempDir {
-public:
-    TempDir() {
-        const char* tmp = std::getenv("TMPDIR");  // NOLINT(concurrency-mt-unsafe): nothing sets it meanwhile
-        std::string templ = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/ttiom-server-XXXXXX";
-        if (mkdtemp(templ.data()) == nullptr) {
-            throw std::runtime_error("mkdtemp " + templ);
-        }
-        path_ = templ;
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-
-    std::string write(const std::string& name, const std::string& text) const {
-        const auto p = path_ / name;
-        std::ofstream(p) << text;
-        return p.string();
-    }
-
-private:
-    std::filesystem::path path_;
-};
 
 struct Run {
     int exit_code = 0;

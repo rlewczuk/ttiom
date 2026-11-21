@@ -3,7 +3,6 @@
 // ttiom::server::Config against 003-SERVER/SERVER-BASE's Spec § Keys, in-process, server_dir injected.
 
 #include <doctest/doctest.h>
-#include <stdlib.h>  // mkdtemp
 
 #include <algorithm>
 #include <cstdlib>
@@ -19,6 +18,7 @@
 
 #include "server/config.hpp"
 #include "spec_keys.hpp"
+#include "temp_dir.hpp"
 
 using nlohmann::json;
 using ttiom::server::Config;
@@ -27,6 +27,7 @@ using ttiom::server::ConfigOptions;
 using ttiom::server::ListenAddress;
 using ttiom::server::parse_listen_address;
 using ttiom::server::Source;
+using ttiom::test::TempDir;
 
 namespace {
 
@@ -37,34 +38,6 @@ ConfigOptions options() {
     o.server_dir = server_dir;
     return o;
 }
-
-// A per-case directory under $TMPDIR, removed with its files at the end of the case.
-class TempDir {
-public:
-    TempDir() {
-        const char* tmp = std::getenv("TMPDIR");  // NOLINT(concurrency-mt-unsafe): nothing sets it meanwhile
-        std::string templ = std::string(tmp != nullptr && *tmp != '\0' ? tmp : "/tmp") + "/ttiom-server-XXXXXX";
-        if (mkdtemp(templ.data()) == nullptr) {
-            throw std::runtime_error("mkdtemp " + templ);
-        }
-        path_ = templ;
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path_, ec);
-    }
-    TempDir(const TempDir&) = delete;
-    TempDir& operator=(const TempDir&) = delete;
-
-    std::filesystem::path write(const std::string& name, const std::string& text) const {
-        const auto p = path_ / name;
-        std::ofstream(p) << text;
-        return p;
-    }
-
-private:
-    std::filesystem::path path_;
-};
 
 Config finished(const std::vector<std::string>& sets, const std::optional<json>& file = std::nullopt) {
     const TempDir dir;

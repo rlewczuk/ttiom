@@ -24,10 +24,10 @@
 #include <system_error>
 #include <vector>
 
-// A child process with stdin, stdout and stderr on pipes (PROCESS's tests of build/ttiom; DEVICE's model harness).
+// A child process with stdin, stdout and stderr on pipes (the engine, protocol and server tests).
 // One thread drives each Subprocess. Every wait has a deadline, and finish() kills the child at its deadline,
 // so no case can hang.
-namespace ttiom::test::engine {
+namespace ttiom::test {
 
 class Subprocess {
 public:
@@ -283,4 +283,4 @@ private:
     std::vector<Line> out_, err_;
 };
 
-}  // namespace ttiom::test::engine
+}  // namespace ttiom::test

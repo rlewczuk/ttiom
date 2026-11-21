@@ -1,5 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 
+find_package(Threads REQUIRED)
+
+# The scripted fake engine (FAKE-ENGINE): build/test/server/ttiom-fake-engine, on ttiom_protocol only.
+add_executable(ttiom_fake_engine
+        fake_engine/config.cpp
+        fake_engine/config.hpp
+        fake_engine/main.cpp
+        fake_engine/model.cpp
+        fake_engine/model.hpp
+        fake_engine/script.cpp
+        fake_engine/script.hpp
+)
+set_target_properties(ttiom_fake_engine PROPERTIES OUTPUT_NAME ttiom-fake-engine)
+target_compile_definitions(ttiom_fake_engine PRIVATE TTIOM_PROJECT_VERSION="${PROJECT_VERSION}")
+target_link_libraries(ttiom_fake_engine PRIVATE ttiom_protocol nlohmann_json::nlohmann_json Threads::Threads)
+
 # The server's tests (003-SERVER), one executable shared by every server Sub-issue.
 add_executable(test_server
         http_fixture.hpp
@@ -8,6 +24,7 @@ add_executable(test_server
         test_client.hpp
         test_command_line.cpp
         test_config.cpp
+        test_fake_engine.cpp
         test_http_binary.cpp
         test_http_connections.cpp
         test_http_framing.cpp
@@ -18,12 +35,13 @@ add_executable(test_server
         test_log.cpp
 )
 
-# The process cases run build/ttiom-server through the engine tests' Subprocess (header only).
-target_include_directories(test_server PRIVATE ${PROJECT_SOURCE_DIR}/test/engine/support)
-add_dependencies(test_server ttiom-server)
+# The process cases run build/ttiom-server through test/support/subprocess.hpp (from ttiom_test_main).
+add_dependencies(test_server ttiom-server ttiom_fake_engine)
 target_compile_definitions(test_server
     PRIVATE
         TTIOM_SERVER_BIN="$<TARGET_FILE:ttiom-server>"
+        TTIOM_FAKE_ENGINE_BIN="$<TARGET_FILE:ttiom_fake_engine>"
+        TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
         TTIOM_PROJECT_VERSION="${PROJECT_VERSION}"
 )
 
@@ -31,7 +49,9 @@ target_link_libraries(test_server
     PRIVATE
         ttiom_test_main
         ttiom_server
+        ttiom_protocol
 )
 
 ttiom_add_test(NAME host_server_config COMMAND test_server --test-suite=config LABEL host)
 ttiom_add_test(NAME host_server_http COMMAND test_server --test-suite=http LABEL host)
+ttiom_add_test(NAME host_fake_engine COMMAND test_server --test-suite=fake_engine LABEL host)

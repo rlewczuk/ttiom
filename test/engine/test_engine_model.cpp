@@ -31,6 +31,7 @@
 
 using nlohmann::json;
 using namespace ttiom::test::engine;
+using ttiom::test::Subprocess;
 
 namespace {
 

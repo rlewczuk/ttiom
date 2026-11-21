@@ -3,7 +3,7 @@
 The base directory (build_mini_dir) is written once per machine (cached_dir); every scenario works in a directory of
 symlinks to its read-only files, copying only what it writes. Expected values come from docs/formats.md § Coded Pack,
 the checkpoint read directly and the tests' own decoder (coded_decode.py), never from coded.py. The build's journal,
-resume, restart and manifest are test_build.py's."""
+resume, restart and manifest are test_build.py's, and so is a resume that fails on a scale byte of 253."""
 
 import json
 import os
@@ -14,11 +14,11 @@ import gguf
 import numpy as np
 import pytest
 
-from ttiom.convert import build, journal, plan, quant, testing, verify
+from ttiom.convert import plan, quant, testing, verify
 from ttiom.convert.gguf import cs, cs_file
 from ttiom.convert.sources import Checkpoint
 
-from . import coded_decode, forked
+from . import coded_decode
 
 # test_build.py's shape: two experts, hidden and intermediate 256, so each matrix is 32 pages of 34,816 B, padded to
 # 36,864 B in the file (pad4096 exercised). The Coded Pack is D + 24 × 36,864 B ≈ 16.8 MiB, its header D most of it.
@@ -32,9 +32,6 @@ N_TENSORS = 3 * SHAPE.layers * SHAPE.experts
 
 def _pad4096(n: int) -> int:
     return -(-n // 4096) * 4096
-
-
-forkserver_workers = forked.forkserver_workers("ttiom.convert.build")
 
 
 def _link_dir(dst: Path, src: Path, copy=(MANIFEST,), skip=()) -> Path:
@@ -255,38 +252,3 @@ def test_a_coded_pack_of_another_model_fails_the_same_model_check(writable):
     with pytest.raises(verify.VerifyError, match="not among|Device Pack's has") as e:
         verify.quick_check(writable, shape=_shape())
     assert e.value.file == CODED
-
-
-def test_a_scale_byte_of_253_fails_the_build_naming_the_tensor_and_range(base, tmp_path, checkpoint):
-    # A resume that redoes one Coded Pack tensor from a checkpoint with one scale byte 253: the copied shard keeps its
-    # size and mtime, so the plan hash holds. The worker checks the scales before any write, so the model directory's
-    # files stay symlinks to the read-only cache; only the journal is copied.
-    tensor = "layers.1.ffn.experts.1.w3.scale"
-    weight = tensor.removesuffix("scale") + "weight"
-    own = tmp_path / "sources"
-    (own / "checkpoint").mkdir(parents=True)
-    for p in sorted((base / "checkpoint").iterdir()):
-        os.symlink(p.resolve(), own / "checkpoint" / p.name)
-    for d in ("ista", "profile"):
-        os.symlink((base / d).resolve(), own / d)
-    shard = own / "checkpoint" / checkpoint.tensors[tensor].file
-    shard.unlink()
-    shutil.copyfile(base / "checkpoint" / shard.name, shard)
-    info = checkpoint.tensors[tensor]
-    with open(shard, "r+b") as f:
-        f.seek(info.offset + 7)
-        f.write(bytes([253]))
-    st = (base / "checkpoint" / shard.name).stat()
-    os.utime(shard, ns=(st.st_atime_ns, st.st_mtime_ns))
-
-    model = _link_dir(tmp_path / "model", base / "model", copy=(journal.NAME,), skip=(MANIFEST,))
-    lines = (model / journal.NAME).read_text().splitlines(keepends=True)
-    (line,) = [x for x in lines if x.startswith(f"tensor {CODED} ") and f" {weight} " in x]
-    lines.remove(line)
-    (model / journal.NAME).write_text("".join(lines))
-    lo = int(checkpoint.read(tensor).min())
-    with pytest.raises(ValueError, match=rf"layers\.1\.ffn\.experts\.1\.w3\.weight: scale bytes {lo}\.\.253"):
-        build.build(
-            own / "checkpoint", own / "ista", model, 2, False, profile=own / "profile" / "usage-profile.shipped"
-        )
-    assert not (model / MANIFEST).exists() and not (model / build.MANIFEST_TMP).exists()

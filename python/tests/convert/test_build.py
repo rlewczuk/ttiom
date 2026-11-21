@@ -665,6 +665,42 @@ def test_the_rehash_finds_the_last_tensor_overwritten_and_reconverts_it(sources,
     _assert_reference(model, ref_bytes)
 
 
+def test_a_scale_byte_of_253_fails_the_build_naming_the_tensor_and_range(sources, copy_of, tmp_path):
+    # A resume that redoes one Coded Pack tensor from a checkpoint with one scale byte 253: the copied shard keeps its
+    # size and mtime, so the plan hash holds. The worker checks the scales before any write, so the Model Directory's
+    # files (hard links to the reference's, which copy_of's teardown would quietly restore) stay as they were.
+    tensor = "layers.1.ffn.experts.1.w3.scale"
+    weight = tensor.removesuffix("scale") + "weight"
+    checkpoint = Checkpoint(sources / "checkpoint")
+    own = tmp_path / "sources"
+    (own / "checkpoint").mkdir(parents=True)
+    for p in sorted((sources / "checkpoint").iterdir()):
+        os.symlink(p.resolve(), own / "checkpoint" / p.name)
+    for d in ("ista", "profile"):
+        os.symlink((sources / d).resolve(), own / d)
+    info = checkpoint.tensors[tensor]
+    shard = own / "checkpoint" / info.file
+    shard.unlink()
+    shutil.copyfile(sources / "checkpoint" / info.file, shard)
+    with open(shard, "r+b") as f:
+        f.seek(info.offset + 7)
+        f.write(bytes([253]))
+    st = (sources / "checkpoint" / info.file).stat()
+    os.utime(shard, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+    model = copy_of(manifest=False)
+    lines = _journal_lines(model)
+    (line,) = [x for x in lines if x.startswith(f"tensor {CODED_FILE} ") and f" {weight} " in x]
+    lines.remove(line)
+    (model / journal.NAME).write_text("".join(lines))
+    before = {k: v for k, v in _snapshot(model).items() if k != journal.NAME}
+    lo = int(checkpoint.read(tensor).min())
+    with pytest.raises(ValueError, match=rf"layers\.1\.ffn\.experts\.1\.w3\.weight: scale bytes {lo}\.\.253"):
+        _build(own, model)
+    assert {k: v for k, v in _snapshot(model).items() if k != journal.NAME} == before
+    assert not (model / MANIFEST).exists() and not (model / build.MANIFEST_TMP).exists()
+
+
 def test_an_early_tensor_overwritten_fails_the_check_then_a_rerun_redoes_it(sources, ref_bytes, copy_of):
     model = copy_of(manifest=False)
     lines = _journal_lines(model)

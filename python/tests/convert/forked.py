@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """ttiom-convert's CLI in a forked child, for the tests that kill a run, and the forkserver of the in-process builds
-(test_build.py, test_coded_pack.py)."""
+(test_build.py, test_host.py)."""
 
 import _multiprocessing
 import contextlib

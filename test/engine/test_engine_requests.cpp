@@ -383,12 +383,21 @@ TEST_SUITE("requests") {
         h.send(gen("a", {{"text", "x"}, {"max_tokens", 1000}}));
         REQUIRE(h.out().wait_for([](const Lines& l) { return count_tokens(l) >= 1; }));
         const std::size_t before = count_tokens(h.out().lines());
+        // The bound counts from when the reader handled the cancel, not from the send: a late wake of the test or
+        // reader thread under load adds steps in between. The sentinel's unknown_cancel shows "a" was handled.
         h.send(cancel("a"));
+        h.send(cancel("sentinel"));
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "warning").empty(); }));
+        const std::size_t read_at = count_tokens(h.out().lines());
         REQUIRE(h.out().wait_for([](const Lines& l) { return !of(l, "final").empty(); }));
         h.close();
         CHECK(h.join() == 0);
         const Lines out = h.out().lines();
-        CHECK(count_tokens(out) <= before + 2);
+        CHECK(count_tokens(out) >= before);
+        CHECK(count_tokens(out) <= read_at + 2);
+        const Lines warnings = of(h.err().lines(), "warning");
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings[0].at("code") == "unknown_cancel");
         CHECK(of(out, "final")[0].at("finish_reason") == "cancel");
         CHECK(of(out, "final")[0].at("completion_tokens") == count_tokens(out));
     }

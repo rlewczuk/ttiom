@@ -36,23 +36,35 @@ log_step() {
 # first use, then build. ccache's settings are in the launcher, not the environment, so they
 # live in the build dir and a plain `cmake --build` compiles as the scripts do: one __FILE__
 # form (relative to the build dir) for every object, which doctest's file order relies on.
-# base_dir=$main and hash_dir=false share the cache across Worktrees. A build dir with an
-# older ccache launcher is reconfigured once (ninja then recompiles all, as ccache hits).
+# base_dir=$main and hash_dir=false share the cache across Worktrees; max_size=$TTIOM_CCACHE_SIZE
+# (machine.env) when set, so the shared cache keeps the objects other Worktrees built. It links
+# with mold when ${TTIOM_MOLD-$(command -v mold)} names one (the variable is a test hook; "" is
+# no mold): every libttiom change relinks ~80 test executables. A build dir with an older ccache
+# launcher, or without a linker type while mold is there, is reconfigured once (ninja then
+# recompiles all, as ccache hits, and relinks).
 configure_build() {
     local build=$1 log=$2; shift 2
-    local launcher=
-    command -v ccache >/dev/null && launcher="ccache;base_dir=$main;hash_dir=false"
+    local launcher= mold=${TTIOM_MOLD-$(command -v mold)}
+    if command -v ccache >/dev/null; then
+        launcher="ccache;base_dir=$main;hash_dir=false"
+        [ -n "${TTIOM_CCACHE_SIZE:-}" ] && launcher+=";max_size=$TTIOM_CCACHE_SIZE"
+    fi
     if [ ! -f "$build/CMakeCache.txt" ]; then
         local cmd=(cmake -S "$top" --preset default -B "$build")
         [ -n "$launcher" ] && cmd+=(-DCMAKE_CXX_COMPILER_LAUNCHER="$launcher")
+        [ -n "$mold" ] && cmd+=(-DCMAKE_LINKER_TYPE=MOLD)
         cmd+=("$@")
         log_step "$log" configure "${cmd[@]}"
         "${cmd[@]}" >> "$log" 2>&1 || return 1
-    elif [ -n "$launcher" ]; then
-        local cached
+    else
+        local changes=() cached
         cached=$(sed -n 's/^CMAKE_CXX_COMPILER_LAUNCHER:[^=]*=//p' "$build/CMakeCache.txt")
-        if [[ $cached == ccache* && $cached != "$launcher" ]]; then
-            local cmd=(cmake -S "$top" -B "$build" -DCMAKE_CXX_COMPILER_LAUNCHER="$launcher")
+        [[ -n $launcher && $cached == ccache* && $cached != "$launcher" ]] &&
+            changes+=(-DCMAKE_CXX_COMPILER_LAUNCHER="$launcher")
+        [[ -n $mold ]] && ! grep -q '^CMAKE_LINKER_TYPE:[^=]*=.' "$build/CMakeCache.txt" &&
+            changes+=(-DCMAKE_LINKER_TYPE=MOLD)
+        if [ ${#changes[@]} -gt 0 ]; then
+            local cmd=(cmake -S "$top" -B "$build" "${changes[@]}")
             log_step "$log" reconfigure "${cmd[@]}"
             "${cmd[@]}" >> "$log" 2>&1 || return 1
         fi

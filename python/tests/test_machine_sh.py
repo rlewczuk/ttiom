@@ -131,6 +131,8 @@ def test_io_full60_reads_proc_pressure_io_by_default(tmp_path):
 
 # configure_build's ccache launcher carries ccache's settings, so a plain `cmake --build build` compiles as the
 # scripts do: one __FILE__ form per build dir, which doctest's file order relies on (0_blocks.cpp in dense_blocks).
+# It links with mold when TTIOM_MOLD (default: `command -v mold`) names one, and the launcher carries max_size when
+# the machine value TTIOM_CCACHE_SIZE is set.
 MAIN = Path(
     subprocess.run(
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
@@ -141,10 +143,21 @@ MAIN = Path(
     ).stdout.strip()
 ).parent
 LAUNCHER = f"-DCMAKE_CXX_COMPILER_LAUNCHER=ccache;base_dir={MAIN};hash_dir=false"
+SIZED_LAUNCHER = f"{LAUNCHER};max_size=30G"
+MOLD = "-DCMAKE_LINKER_TYPE=MOLD"
 
 
-def configure(tmp_path, cache=None):
-    """Runs configure_build with a fake cmake and ccache first on PATH; returns (result, cmake's argument lines)."""
+def cached(launcher_arg):
+    """The CMakeCache.txt line of a launcher given as its -D argument."""
+    return f"CMAKE_CXX_COMPILER_LAUNCHER:UNINITIALIZED={launcher_arg.split('=', 1)[1]}\n"
+
+
+LINKER_MOLD = "CMAKE_LINKER_TYPE:UNINITIALIZED=MOLD\n"
+
+
+def configure(tmp_path, cache=None, mold="/usr/bin/mold", env_line=""):
+    """Runs configure_build with a fake cmake and ccache first on PATH and TTIOM_MOLD=mold ("" for no mold);
+    returns (result, cmake's argument lines, the build dir)."""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     calls = tmp_path / "cmake-calls"
@@ -158,16 +171,25 @@ def configure(tmp_path, cache=None):
         (build / "CMakeCache.txt").write_text(cache)
     result = source(
         tmp_path,
-        "",
+        env_line,
         then=f"configure_build {build} {tmp_path / 'log'} -DX=1",
-        extra_env={"PATH": f"{bin_dir}:{os.environ['PATH']}"},
+        extra_env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "TTIOM_MOLD": mold},
     )
     lines = calls.read_text().splitlines() if calls.exists() else []
     return result, [line.rstrip("|").split("|") for line in lines], build
 
 
-def test_configure_build_of_a_fresh_dir_sets_the_launcher_with_ccaches_settings(tmp_path):
+def test_configure_build_of_a_fresh_dir_sets_the_launcher_with_ccaches_settings_and_mold(tmp_path):
     result, calls, build = configure(tmp_path)
+    assert result.returncode == 0, result.stderr
+    assert calls == [
+        ["-S", str(ROOT), "--preset", "default", "-B", str(build), LAUNCHER, MOLD, "-DX=1"],
+        ["--build", str(build), "--parallel"],
+    ]
+
+
+def test_configure_build_of_a_fresh_dir_without_mold_keeps_the_default_linker(tmp_path):
+    result, calls, build = configure(tmp_path, mold="")
     assert result.returncode == 0, result.stderr
     assert calls == [
         ["-S", str(ROOT), "--preset", "default", "-B", str(build), LAUNCHER, "-DX=1"],
@@ -175,20 +197,52 @@ def test_configure_build_of_a_fresh_dir_sets_the_launcher_with_ccaches_settings(
     ]
 
 
-def test_configure_build_reconfigures_a_bare_ccache_launcher_once(tmp_path):
-    result, calls, build = configure(tmp_path, "FOO:BOOL=ON\nCMAKE_CXX_COMPILER_LAUNCHER:UNINITIALIZED=ccache\n")
+def test_configure_build_of_a_fresh_dir_puts_the_machines_ccache_size_in_the_launcher(tmp_path):
+    result, calls, build = configure(tmp_path, env_line="TTIOM_CCACHE_SIZE=30G\n")
     assert result.returncode == 0, result.stderr
-    assert calls == [["-S", str(ROOT), "-B", str(build), LAUNCHER], ["--build", str(build), "--parallel"]]
+    assert calls[0] == ["-S", str(ROOT), "--preset", "default", "-B", str(build), SIZED_LAUNCHER, MOLD, "-DX=1"]
+
+
+@pytest.mark.parametrize(
+    "cache, mold, env_line, args",
+    [
+        (
+            "FOO:BOOL=ON\nCMAKE_CXX_COMPILER_LAUNCHER:UNINITIALIZED=ccache\n" + LINKER_MOLD,
+            "/usr/bin/mold",
+            "",
+            [LAUNCHER],
+        ),
+        ("CMAKE_CXX_COMPILER_LAUNCHER:UNINITIALIZED=ccache\n", "", "", [LAUNCHER]),
+        (cached(LAUNCHER), "/usr/bin/mold", "", [MOLD]),
+        ("CMAKE_CXX_COMPILER_LAUNCHER:UNINITIALIZED=ccache\n", "/usr/bin/mold", "", [LAUNCHER, MOLD]),
+        (cached(LAUNCHER) + LINKER_MOLD, "/usr/bin/mold", "TTIOM_CCACHE_SIZE=30G\n", [SIZED_LAUNCHER]),
+        (cached(SIZED_LAUNCHER) + LINKER_MOLD, "/usr/bin/mold", "", [LAUNCHER]),
+    ],
+    ids=["bare-launcher", "bare-launcher-no-mold", "no-linker-type", "both-in-one-call", "size-added", "size-removed"],
+)
+def test_configure_build_reconfigures_an_older_launcher_or_a_missing_linker_type_once(
+    tmp_path, cache, mold, env_line, args
+):
+    result, calls, build = configure(tmp_path, cache, mold=mold, env_line=env_line)
+    assert result.returncode == 0, result.stderr
+    assert calls == [["-S", str(ROOT), "-B", str(build), *args], ["--build", str(build), "--parallel"]]
     assert "reconfigure" in (tmp_path / "log").read_text()
 
 
 @pytest.mark.parametrize(
-    "cache",
-    [f"CMAKE_CXX_COMPILER_LAUNCHER:UNINITIALIZED={LAUNCHER.split('=', 1)[1]}\n", "FOO:BOOL=ON\n"],
-    ids=["wanted-launcher", "no-launcher"],
+    "cache, mold, env_line",
+    [
+        (cached(LAUNCHER) + LINKER_MOLD, "/usr/bin/mold", ""),
+        (cached(SIZED_LAUNCHER) + LINKER_MOLD, "/usr/bin/mold", "TTIOM_CCACHE_SIZE=30G\n"),
+        ("FOO:BOOL=ON\n" + LINKER_MOLD, "/usr/bin/mold", ""),
+        (cached(LAUNCHER), "", ""),
+        ("FOO:BOOL=ON\n", "", ""),
+        (cached(LAUNCHER) + "CMAKE_LINKER_TYPE:STRING=BFD\n", "/usr/bin/mold", ""),
+    ],
+    ids=["wanted", "wanted-sized", "no-launcher", "no-mold", "no-launcher-no-mold", "other-linker-type"],
 )
-def test_configure_build_with_the_wanted_or_no_launcher_only_builds(tmp_path, cache):
-    result, calls, build = configure(tmp_path, cache)
+def test_configure_build_with_the_wanted_settings_or_ones_it_does_not_own_only_builds(tmp_path, cache, mold, env_line):
+    result, calls, build = configure(tmp_path, cache, mold=mold, env_line=env_line)
     assert result.returncode == 0, result.stderr
     assert calls == [["--build", str(build), "--parallel"]]
 

@@ -5,9 +5,10 @@
 # `host` tests and the `device` tests, each through scripts/device-run; only the
 # device tests take the device lock. Stops at the first failing step. Target:
 # under 7.5 minutes (docs/TESTING_MANUAL.md § Test duration).
-# Measured 2026-11-20 (003-SERVER/QUICKCHECK-SLOW-UNDER-CPU-LOAD-19, -j 4): 252 s less the lock
-# wait (host 63 s, device 187 s) at load 9.9, io full avg60 3.8; ~335 s (host 149 s, device 177 s)
-# at load 22.2-31.5, io 0.0.
+# Measured 2026-11-21 (003-SERVER/QUICKCHECK-469S-AT-LOAD-11-AFTER-REBASE-BUILD, -j 4, mold):
+# warm 282 s less the lock wait (build 0 s, host 88 s, device 192 s) at load 7.5, io full avg60 2.0;
+# after a rebase that recompiles 105 TUs for real, 326 s (build 38 s, host 89 s, device 197 s) at
+# load 7.4, io 7.0. Earlier (QUICKCHECK-SLOW-UNDER-CPU-LOAD-19): ~335 s warm at load 22.2-31.5.
 #
 #   scripts/quickcheck [--build-dir DIR] [-R REGEX] [--timeout SECONDS]
 #

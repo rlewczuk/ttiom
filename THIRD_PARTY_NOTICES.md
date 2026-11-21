@@ -38,7 +38,7 @@ DeepSeek-V4.1-Flash-1017's `inference/` and `encoding/` code ships with the
 checkpoint (Hugging Face `deepseek-ai/DeepSeek-V4.1-Flash-1017`) and has no git
 commit, so each file is named by its sha256. ttiom ports the `inference/` files
 to plain CPU torch, naming the parts copied unchanged, copies the `encoding/`
-files and ports `encoding/encoding.py`'s rendering to C++, as listed below.
+files and ports `encoding/encoding.py`'s rendering (and follows its parser) in C++, as listed below.
 
 - `inference/kernel.py` (sha256
   `1236c3507019ed176f5dba5e04bcea58867cf654818c6cf138ed4845398c2455`) →
@@ -88,7 +88,9 @@ files and ports `encoding/encoding.py`'s rendering to C++, as listed below.
   `python/src/ttiom/client/encoding.py`: unchanged, with a header added; and
   `src/chat/template.cpp`: a C++ port of its rendering (`encode_messages` and
   the functions it calls, without `context` and the parsers), with
-  `src/chat/python_json.cpp` its `to_json` (Python's `json.dumps`).
+  `src/chat/python_json.cpp` its `to_json` (Python's `json.dumps`); and
+  `src/chat/output_parser.cpp`, an incremental parser written to its
+  `parse_tool_calls` / `decode_dsml_to_arguments` grammar and arguments format.
 - `encoding/test_encoding.py` (sha256
   `288b79c9ea7d018ae03b0dd3e54a8220cc3a2df1ff97f59907e75ed8112765d6`) →
   `python/tests/client/encoding/test_encoding.py`: a header added, its two

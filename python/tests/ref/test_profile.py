@@ -477,17 +477,42 @@ def _fork_driver(kw, err=None):
         os._exit(code)  # never back into pytest
 
 
+def _wait_for_child(driver, fake, err, timeout=90):
+    """Wait until the fake logs a child (batch 1 started). If the driver exits first or the deadline passes, stop
+    the driver (its signal handler kills the batch session) and fail with its exit status, stderr tail, the fake's
+    log and the elapsed time."""
+    start = time.monotonic()
+    while not fake.children() and driver.poll() is None and time.monotonic() - start < timeout:
+        time.sleep(0.05)
+    if fake.children():
+        return
+    elapsed = time.monotonic() - start
+    rc = driver.poll()
+    if rc is None:
+        driver.send_signal(signal.SIGTERM)
+        try:
+            driver.wait(45)
+        except subprocess.TimeoutExpired:
+            driver.kill()
+            driver.wait()
+    log = Path(fake["log"])
+    pytest.fail(
+        f"batch 1 never started after {elapsed:.1f} s; driver "
+        + ("still running (stopped now)" if rc is None else f"exited {rc}")
+        + f"\n--- driver stderr (tail) ---\n{err.read_text()[-2000:] if err.exists() else '(none)'}"
+        + f"\n--- fake log ---\n{log.read_text() if log.exists() else '(none)'}"
+    )
+
+
 @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
 def test_a_signal_during_batch_1_of_3_kills_its_processes_and_a_restart_completes_the_run(tmp_path, fake, signum):
     opts = _three(tmp_path)
     fake["sleep"] = {"1": 60}
     fake.save()
     kw = opts | {"calibration_dir": tmp_path / "cal", "golden_cmd": FAKE, "kill_after_s": 5}
-    driver = _fork_driver(kw)
-    deadline = time.monotonic() + 90
-    while not fake.children() and time.monotonic() < deadline:
-        time.sleep(0.05)
-    assert fake.children(), "batch 1 never started"
+    err = tmp_path / "driver.err"
+    driver = _fork_driver(kw, err)
+    _wait_for_child(driver, fake, err)
     traces = opts["traces"]
     before = {p.name: (p.stat().st_ino, p.stat().st_mtime_ns, p.read_bytes()) for p in traces.glob("0000.*")}
     driver.send_signal(signum)

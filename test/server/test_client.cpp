@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509_vfy.h>
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
 
@@ -31,6 +33,75 @@ bool iequals(std::string_view a, std::string_view b) {
 
 Clock::time_point after(std::chrono::duration<double> d) {
     return Clock::now() + std::chrono::duration_cast<Clock::duration>(d);
+}
+
+// The TLS client's socket BIO: send(MSG_NOSIGNAL), since OpenSSL's own socket BIO writes with write(), whose
+// SIGPIPE on a reset peer would end the test process. Blocking (handshake) or non-blocking; the fd stays ours.
+int fd_of(BIO* b) { return static_cast<int>(reinterpret_cast<std::intptr_t>(BIO_get_data(b))); }  // NOLINT
+
+int bio_write(BIO* b, const char* data, int len) {
+    BIO_clear_retry_flags(b);
+    const ssize_t n = ::send(fd_of(b), data, static_cast<std::size_t>(len), MSG_NOSIGNAL);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        BIO_set_retry_write(b);
+    }
+    return static_cast<int>(n);
+}
+
+int bio_read(BIO* b, char* data, int len) {
+    BIO_clear_retry_flags(b);
+    const ssize_t n = ::recv(fd_of(b), data, static_cast<std::size_t>(len), 0);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        BIO_set_retry_read(b);
+    } else if (n == 0) {
+        BIO_set_flags(b, BIO_FLAGS_IN_EOF);  // for SSL_OP_IGNORE_UNEXPECTED_EOF and strict_eof
+    }
+    return static_cast<int>(n);
+}
+
+long bio_ctrl(BIO* b, int cmd, long num, void* ptr) {
+    switch (cmd) {
+        case BIO_CTRL_FLUSH: return 1;
+        case BIO_CTRL_EOF: return BIO_test_flags(b, BIO_FLAGS_IN_EOF) != 0 ? 1 : 0;
+        case BIO_CTRL_GET_CLOSE: return BIO_get_shutdown(b);
+        case BIO_CTRL_SET_CLOSE: BIO_set_shutdown(b, static_cast<int>(num)); return 1;
+        case BIO_C_GET_FD:
+            if (ptr != nullptr) {
+                *static_cast<int*>(ptr) = fd_of(b);
+            }
+            return fd_of(b);
+        default: return 0;
+    }
+}
+
+int bio_create(BIO* b) {
+    BIO_set_shutdown(b, BIO_NOCLOSE);
+    return 1;
+}
+
+BIO_METHOD* socket_method() {
+    static BIO_METHOD* const method = [] {
+        BIO_METHOD* m = BIO_meth_new(BIO_get_new_index() | BIO_TYPE_SOURCE_SINK | BIO_TYPE_DESCRIPTOR, "test socket");
+        if (m != nullptr) {
+            BIO_meth_set_write(m, bio_write);
+            BIO_meth_set_read(m, bio_read);
+            BIO_meth_set_ctrl(m, bio_ctrl);
+            BIO_meth_set_create(m, bio_create);
+        }
+        return m;
+    }();
+    return method;
+}
+
+// A socket BIO on `fd` (not closing it), or nullptr.
+BIO* socket_bio(int fd) {
+    BIO_METHOD* const m = socket_method();
+    BIO* const b = m == nullptr ? nullptr : BIO_new(m);
+    if (b != nullptr) {
+        BIO_set_data(b, reinterpret_cast<void*>(static_cast<std::intptr_t>(fd)));  // NOLINT
+        BIO_set_init(b, 1);
+    }
+    return b;
 }
 
 }  // namespace
@@ -105,11 +176,13 @@ TestClient::TestClient(std::uint16_t port, const TlsClient& tls, std::optional<i
         SSL_CTX_set_min_proto_version(ctx_, 0);
     }
     ssl_ = SSL_new(ctx_);
-    if (ssl_ == nullptr || SSL_set_fd(ssl_, fd_) != 1 ||
-        X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_), "127.0.0.1") != 1) {
+    BIO* const bio = ssl_ == nullptr ? nullptr : socket_bio(fd_);
+    if (bio == nullptr || X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl_), "127.0.0.1") != 1) {
+        BIO_free(bio);
         fail("SSL setup");
         return;
     }
+    SSL_set_bio(ssl_, bio, bio);  // owned by ssl_ from here
     if (!tls.alpn.empty()) {
         std::string wire(1, static_cast<char>(tls.alpn.size()));
         wire += tls.alpn;

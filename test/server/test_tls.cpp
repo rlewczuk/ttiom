@@ -3,12 +3,16 @@
 // HTTPS (003-SERVER/TLS spec): TlsContext::load's config errors, the TLS transport under the in-process Server
 // over real sockets with a test certificate, and build/ttiom-server with both listeners.
 
+#include <arpa/inet.h>
 #include <doctest/doctest.h>
+#include <netinet/in.h>
 #include <openssl/bio.h>
 #include <openssl/pem.h>
 #include <openssl/tls1.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -17,6 +21,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -302,6 +307,61 @@ TEST_SUITE("tls") {
             CHECK(flood.failing_write_s >= 0.29);
             CHECK(flood.failing_write_s <= 0.3 + slack_s(0.2));
         }
+    }
+
+    TEST_CASE("tls: client: a TestClient write to a peer that closed and reset fails, the process lives") {
+        // SIGPIPE at its default, whatever an earlier Subprocess set: a write() to the reset peer would end us.
+        struct SigpipeDefault {
+            void (*old)(int) = std::signal(SIGPIPE, SIG_DFL);
+            ~SigpipeDefault() { std::signal(SIGPIPE, old); }
+        } const sigpipe;
+        const Tls tls;
+        // A one-shot TLS peer, not the Fixture: the Server's close drains for a while and would absorb the writes.
+        const int lfd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        REQUIRE(lfd >= 0);
+        sockaddr_in a{};
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        socklen_t len = sizeof a;
+        // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast)
+        REQUIRE(::bind(lfd, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0);
+        REQUIRE(::listen(lfd, 1) == 0);
+        REQUIRE(::getsockname(lfd, reinterpret_cast<sockaddr*>(&a), &len) == 0);
+        // NOLINTEND(cppcoreguidelines-pro-type-reinterpret-cast)
+        std::ostringstream log_text;
+        srv::Log log(log_text, srv::Level::debug);
+        srv::Io peer_read = srv::Io::failed;
+        std::thread peer([&] {
+            const int fd = ::accept4(lfd, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
+            if (fd < 0) {
+                return;
+            }
+            auto t = tls.ctx.transport_factory(log)(fd, Clock::now() + slack(seconds(2)));
+            if (t == nullptr) {
+                return;
+            }
+            char buf[64];
+            std::size_t got = 0;
+            peer_read = t->read(buf, got, Clock::now() + slack(seconds(2)));  // the handshake and the client's "x"
+            t.reset();  // a FIN without close_notify; the fd is gone, so the client's next bytes draw an RST
+        });
+        TestClient c(ntohs(a.sin_port), tls.client());
+        const bool sent = c.connected() && c.send("x");
+        peer.join();
+        ::close(lfd);
+        REQUIRE_MESSAGE(c.connected(), c.tls_error());
+        REQUIRE(sent);
+        REQUIRE(peer_read == srv::Io::ok);
+        CHECK(c.wait_closed(slack(seconds(2))) == Closed::eof);
+        // The first write after the close draws the RST; the next one fails with EPIPE, a SIGPIPE under write().
+        const auto until = Clock::now() + slack(seconds(2));
+        bool failed = false;
+        while (!failed && Clock::now() < until) {
+            failed = !c.send("y");
+            std::this_thread::sleep_for(milliseconds(10));
+        }
+        CHECK(failed);
+        CHECK_FALSE(c.send("z"));
     }
 
     TEST_CASE("tls: handshake failures: silence, plain HTTP and an untrusted cert drop the connection, not the slot") {

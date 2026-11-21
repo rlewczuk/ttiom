@@ -15,7 +15,9 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <random>
 #include <set>
@@ -74,6 +76,16 @@ bool eventually(const std::function<bool()>& pred) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
     return true;
+}
+
+// A CPU below CPU_SETSIZE that is not configured, or -1.
+int unconfigured_cpu() {
+    for (int k = CPU_SETSIZE - 1; k >= 0; --k) {
+        if (!std::filesystem::exists("/sys/devices/system/cpu/cpu" + std::to_string(k))) {
+            return k;
+        }
+    }
+    return -1;
 }
 
 std::vector<FakeReads::Submitted> into(const FakeReads& r, const std::byte* dst) {
@@ -756,12 +768,7 @@ TEST_SUITE("host_cache") {
                 CHECK(s.cpus == std::vector<int>{cpu});
             }
         }
-        int offline = -1;  // a CPU below CPU_SETSIZE that is not configured
-        for (int k = CPU_SETSIZE - 1; k >= 0 && offline < 0; --k) {
-            if (!std::filesystem::exists("/sys/devices/system/cpu/cpu" + std::to_string(k))) {
-                offline = k;
-            }
-        }
+        const int offline = unconfigured_cpu();
         REQUIRE(offline >= 0);
         {
             DoneLog log;
@@ -773,5 +780,59 @@ TEST_SUITE("host_cache") {
             CHECK(f.warnings[0].code == "fill_cpus_ignored");
             CHECK(log.last().experts == 2);
         }
+    }
+
+    TEST_CASE(
+        "host_cache: fill: Pinning: a throwing fill_cpus_ignored warning propagates from start_fill, the fill "
+        "still runs") {
+        struct WarnThrown : std::runtime_error {
+            using std::runtime_error::runtime_error;
+        };
+        const int offline = unconfigured_cpu();
+        REQUIRE(offline >= 0);
+        const std::vector<Prefetch> loads = {{1, 0, 0}, {2, 0, 1}};
+        DoneLog log;
+        auto f = std::make_unique<Fixture>(
+            std::vector<std::uint32_t>{6, 4, 4},
+            std::vector<std::uint32_t>{1, 1, 1},
+            false,
+            kLayers,
+            kExperts,
+            std::vector<int>{offline});
+        HostCacheConfig cfg;
+        cfg.layers = kLayers;
+        cfg.experts = kExperts;
+        cfg.lock = false;
+        cfg.fill_cpus = {offline};
+        cfg.warn = [](std::string_view code, std::string_view) {
+            if (code == "fill_cpus_ignored") {
+                throw WarnThrown("fill_cpus_ignored");
+            }
+        };
+        f->cache = std::make_unique<HostCache>(f->b, f->recs, f->reads, cfg);
+        f->reads.start_completer(2);
+        CHECK_THROWS_AS(f->c().start_fill(loads, log.fn()), WarnThrown);
+
+        // Bounded: before the fix wait_fill blocks forever.
+        std::promise<void> filled;
+        std::future<void> waited = filled.get_future();
+        std::thread waiter([&f, &filled] {
+            f->c().wait_fill();
+            filled.set_value();
+        });
+        if (waited.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+            static_cast<void>(f.release());  // its destructor would race the blocked wait_fill
+            waiter.detach();
+            FAIL("wait_fill did not return within 10 s after start_fill threw");
+        }
+        waiter.join();
+        CHECK(log.count() == 1);
+        CHECK(log.last().experts == 2);
+        const std::vector<Result> rs = f->c().commit();
+        for (const std::uint32_t id : {1u, 2u}) {
+            REQUIRE(result_of(rs, id) != nullptr);
+            CHECK(result_of(rs, id)->status == Result::Status::done);
+        }
+        CHECK_THROWS_AS(f->c().start_fill(loads, log.fn()), std::logic_error);
     }
 }

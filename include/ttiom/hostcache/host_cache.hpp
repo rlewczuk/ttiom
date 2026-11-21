@@ -131,7 +131,9 @@ public:
     // at once. A load without such a slot, of an expert already mapped or repeated gets a cancelled Result at the
     // next commit. done runs once, on the fill thread, after the slots no load filled are faulted in; it must not
     // throw. std::invalid_argument, nothing changed: a layer or expert out of range, an id that repeats or is a
-    // pending load's. std::logic_error: a second call, or one after a lease.
+    // pending load's. std::logic_error: a second call, or one after a lease. A throw from the fill_cpus_ignored
+    // warning propagates with the fill started: wait_fill and the destructor work, a second call is a
+    // std::logic_error.
     void start_fill(
         std::span<const placement::Prefetch> host_loads, std::function<void(const HostCacheLoadReport&)> done);
     // Blocks until the fill's done has returned, then commits like commit(); those Results come with the next

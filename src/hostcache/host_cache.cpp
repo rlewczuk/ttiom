@@ -1156,17 +1156,26 @@ void HostCache::start_fill(
         }
     }
 
-    // The thread first, so that if it cannot start nothing is assigned yet; it reads fill_loads only after fill_go.
+    // Each class's loads take its never-used slots from max(floor, never_used) up, so the reserve and the slots
+    // below it that earlier prefetches left never-used stay first in reuse order. Everything that allocates comes
+    // before the thread starts, where a throw changes nothing visible (only capacities grow): from the thread start
+    // to fill_go nothing throws, allocates or calls back, so fill_go is always set once the thread runs.
+    std::vector<std::uint32_t> next(m.classes.size());
+    for (std::size_t c = 0; c < m.classes.size(); ++c) {
+        next[c] = std::max(m.classes[c].floor, m.classes[c].never_used);
+    }
+    m.fill_loads.reserve(host_loads.size());
+    m.pending.reserve(m.pending.size() + host_loads.size());
+    m.rejected.reserve(m.rejected.size() + host_loads.size());
+
+    // The thread before any state changes, so that if it cannot start nothing is assigned yet; it reads fill_loads
+    // only after fill_go.
     const int lanes = std::max(1, m.reads->lanes(m.pack));
     const auto t0 = std::chrono::steady_clock::now();
     m.fill_thread = std::thread([&m, lanes, done = std::move(done), t0] { m.fill_run(m.fill_loads, lanes, done, t0); });
     m.fill_started = true;
 
-    // Each class's loads take its never-used slots from max(floor, never_used) up, so the reserve and the slots
-    // below it that earlier prefetches left never-used stay first in reuse order.
-    std::vector<std::uint32_t> next(m.classes.size());
     for (std::size_t c = 0; c < m.classes.size(); ++c) {
-        next[c] = std::max(m.classes[c].floor, m.classes[c].never_used);
         m.classes[c].fill_lo = next[c];
     }
     std::vector<Impl::FillLoad>& loads = m.fill_loads;
@@ -1196,6 +1205,8 @@ void HostCache::start_fill(
         }
     }
     m.transients_dirty = true;
+    // Pinned before its first submit (it waits for fill_go); only the warning waits until after fill_go.
+    bool pin_failed = false;
     if (!m.cfg.fill_cpus.empty()) {
         cpu_set_t set;
         CPU_ZERO(&set);
@@ -1207,17 +1218,20 @@ void HostCache::start_fill(
                 CPU_SET(c, &set);
             }
         }
-        if ((!settable || pthread_setaffinity_np(m.fill_thread.native_handle(), sizeof set, &set) != 0) && m.cfg.warn) {
-            std::string list;
-            for (const int c : m.cfg.fill_cpus) {
-                list += (list.empty() ? "" : ",") + std::to_string(c);
-            }
-            m.cfg.warn("fill_cpus_ignored", "fill_cpus " + list + " cannot be set; the fill thread runs unpinned");
-        }
+        pin_failed = !settable || pthread_setaffinity_np(m.fill_thread.native_handle(), sizeof set, &set) != 0;
     }
-    const std::lock_guard lock(m.shared->m);
-    m.shared->fill_go = true;
-    m.shared->cv.notify_all();
+    {
+        const std::lock_guard lock(m.shared->m);
+        m.shared->fill_go = true;
+        m.shared->cv.notify_all();
+    }
+    if (pin_failed && m.cfg.warn) {
+        std::string list;
+        for (const int c : m.cfg.fill_cpus) {
+            list += (list.empty() ? "" : ",") + std::to_string(c);
+        }
+        m.cfg.warn("fill_cpus_ignored", "fill_cpus " + list + " cannot be set; the fill thread runs unpinned");
+    }
 }
 
 // The fill thread. It touches the Step Thread's state only through Shared and ticket[s] of the slots it owns, and
@@ -1232,7 +1246,9 @@ void HostCache::Impl::fill_run(
     {
         std::unique_lock lock(sh.m);
         sh.cv.wait(lock, [&sh] { return sh.fill_go || sh.fill_stop; });
-        stopped = !sh.fill_go;  // start_fill threw after the thread started: the loop reads nothing, done runs
+        // Defensive: only the destructor before fill_go gets here, which cannot happen while nothing between
+        // start_fill's thread start and fill_go throws. The loop then reads nothing, and done runs.
+        stopped = !sh.fill_go;
     }
     for (const FillLoad& l : loads) {
         const SlotIndex s = l.slot;

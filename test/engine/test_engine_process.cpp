@@ -408,6 +408,10 @@ struct NoCodedPackCopy {
     }
 };
 
+// The deadline of the startup cases on the real Model Directory: steps model_dir and reader O_DIRECT-read ~49 MiB of
+// its pack headers, which wait behind other jobs' disk I/O (20 s killed one at io full avg10 59; < 1 s quiet).
+Clock::duration startup_deadline() { return 3 * Subprocess::default_timeout(); }
+
 }  // namespace
 
 TEST_SUITE("process") {
@@ -724,7 +728,7 @@ TEST_SUITE("startup") {
              "--set",
              "placement.profile.read_only=true"});
         p.close_stdin();
-        const Subprocess::Finished f = p.finish(Clock::now() + Subprocess::default_timeout());
+        const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
         CHECK_FALSE(f.killed);
         CHECK(f.exit_code == 3);
         CHECK(f.out.empty());
@@ -771,7 +775,7 @@ TEST_SUITE("startup") {
              "--set",
              "placement.profile.read_only=true"});
         p.close_stdin();
-        const Subprocess::Finished f = p.finish(Clock::now() + Subprocess::default_timeout());
+        const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
         CHECK_FALSE(f.killed);
         CHECK(f.exit_code == 3);
         CHECK(f.out.empty());

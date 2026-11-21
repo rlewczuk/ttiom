@@ -414,10 +414,26 @@ struct ForeignLines {
     }
 };
 
+// The protocol's streams over fd 0 and the protocol fds of stdout and stderr. Leaked, never function-local statics:
+// exit() destroys those while threads that outlive serve() may still call into them (the stdin reader
+// Engine::~Engine detaches, in sgetc()/underflow(); late writers through protocol_err). ~streambuf and ~ostream
+// neither flush nor close, so nothing is lost. Held by a global so LeakSanitizer does not count them as leaks.
+struct ProtocolStreams {
+    explicit ProtocolStreams(const ttiom::engine::ForeignOutput& foreign) :
+        out_buf(foreign.protocol_fd(0)), err_buf(foreign.protocol_fd(1)) {}
+    FdOutBuf out_buf;
+    std::ostream out{&out_buf};
+    FdOutBuf err_buf;
+    std::ostream err{&err_buf};
+    FdInBuf in_buf;
+    std::istream in{&in_buf};
+};
+
 // NOLINTBEGIN(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-owning-memory): live until the
-// process exits, so the at-exit drain finds them
+// process exits, so the at-exit drain and the threads that outlive serve() find them
 ForeignLines* foreign_lines = nullptr;
 ttiom::engine::ForeignOutput* foreign_output = nullptr;
+ProtocolStreams* protocol_streams = nullptr;
 // NOLINTEND(cppcoreguidelines-avoid-non-const-global-variables,cppcoreguidelines-owning-memory)
 
 // Registered before the device is first used, so it runs after tt-metal's static destructors: their text too
@@ -434,11 +450,9 @@ int serve(const Config& cfg, Clock::time_point start) {
         {{1, "stdout"}, {2, "stderr"}}, [](const nlohmann::json& fields) { foreign_lines->line(fields); });
     ttiom::engine::ForeignOutput& foreign = *foreign_output;
     std::atexit(drain_foreign_output);
-    // stdout and stderr stay valid for a stdin reader the engine detaches at exit.
-    static FdOutBuf out_buf(foreign.protocol_fd(0));
-    static std::ostream out(&out_buf);
-    static FdOutBuf err_buf(foreign.protocol_fd(1));
-    static std::ostream err(&err_buf);
+    protocol_streams = new ProtocolStreams(foreign);  // NOLINT(cppcoreguidelines-owning-memory): see above
+    std::ostream& out = protocol_streams->out;
+    std::ostream& err = protocol_streams->err;
     protocol_err = &err;
     foreign_lines->err_fd.store(foreign.protocol_fd(1));
     cfg.write_config_event(err, seconds_since(start));
@@ -488,10 +502,9 @@ int serve(const Config& cfg, Clock::time_point start) {
         },
         aux);
 
-    // Step 4. stdin stays valid for a stdin reader the engine detaches at exit.
-    static FdInBuf in_buf;
-    static std::istream in(&in_buf);
-    auto engine = std::make_unique<Engine>(cfg, in, out, err, start);
+    // Step 4. stdin is protocol_streams->in, never destroyed: the stdin reader the engine detaches at exit may
+    // still be in it.
+    auto engine = std::make_unique<Engine>(cfg, protocol_streams->in, out, err, start);
     engine->arm_exit_deadline(std::chrono::seconds(5));  // exits 3-5 end within 5 s of the failure
     engine_slot.store(engine.get());
     foreign_lines->set_engine(engine.get());

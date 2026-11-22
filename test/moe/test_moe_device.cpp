@@ -325,6 +325,10 @@ TEST_CASE("Open: residency equals the forced placement; open and load times") {
     CHECK(cache.stats().done == 2 * kHotPerLayer);
 }
 
+// One 100-row chunk on the miss path reads its ≈ 24k Offline picks' experts by O_DIRECT (no Host Cache fill): 3.8 s
+// (load 14.7, io full avg60 2.7, 2026-11-22), 11.3 s next to another Quickcheck's I/O (load 2.2-5.7, io full avg60
+// 5.3-2.8); the prompt is the next case's chunk warm-up, so a shorter one only moves the reads
+// (005-SSD-STREAMING/BENCH-HARNESS/MOE-DEVICE-REAL-PICKS-11S).
 TEST_CASE("Real picks at the opened layers; Hot and Cold in each step; counters agree with the recorder") {
     Shared& s = shared();
     moe::MoeStack& stack = *s.stack;

@@ -4,9 +4,12 @@
 
 #include <doctest/doctest.h>
 #include <stdlib.h>  // mkdtemp
+#include <sys/wait.h>
 
 #include <array>
+#include <cerrno>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <initializer_list>
@@ -124,19 +127,42 @@ void check_names(const ConfigError& e, const std::string& key) {
     CHECK(std::string(e.what()).rfind(key + ": ", 0) == 0);
 }
 
-std::string run(const std::string& cmd) {
+// One shell command's result: stdout and stderr (trailing newlines cut) and its exit status, 128 + N when
+// signal N killed it, as the shell reports one.
+struct RunResult {
     std::string out;
-    FILE* p = popen(cmd.c_str(), "r");
-    REQUIRE(p != nullptr);
+    int status = 0;
+    std::string err;
+};
+
+std::string trimmed(std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) {
+        s.pop_back();
+    }
+    return s;
+}
+
+// Runs cmd through sh. stderr goes to a temp file, not into out, so a warning cannot corrupt a compared value.
+// Fails the case when popen or pclose themselves fail (with errno).
+RunResult run(const std::string& cmd) {
+    TempDir dir;
+    const std::filesystem::path err_path = dir.path / "stderr";
+    const std::string sh = "{ " + cmd + "\n} 2>'" + err_path.string() + "'";
+    FILE* p = popen(sh.c_str(), "r");
+    REQUIRE_MESSAGE(p != nullptr, "popen(", cmd, "): ", std::strerror(errno));
+    RunResult r;
     std::array<char, 256> buf{};
     while (fgets(buf.data(), buf.size(), p) != nullptr) {
-        out += buf.data();
+        r.out += buf.data();
     }
-    pclose(p);
-    while (!out.empty() && (out.back() == '\n' || out.back() == '\r')) {
-        out.pop_back();
-    }
-    return out;
+    const int st = pclose(p);
+    REQUIRE_MESSAGE(st != -1, "pclose(", cmd, "): ", std::strerror(errno));
+    r.status = WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+    std::ostringstream err;
+    err << std::ifstream(err_path).rdbuf();
+    r.out = trimmed(r.out);
+    r.err = trimmed(err.str());
+    return r;
 }
 
 // ../spec.md § Configuration keys, placement.* expanded to POLICY's to_json keys, and ARCH's six.
@@ -576,6 +602,18 @@ TEST_SUITE("config") {
         CHECK_THROWS_AS(broken.finish(), std::logic_error);
     }
 
+    TEST_CASE("run() reports a failing command: exit status, stdout and stderr") {
+        const RunResult r = run("echo out; echo err >&2; exit 3");
+        CHECK(r.status == 3);
+        CHECK(r.out == "out");
+        CHECK(r.err == "err");
+        CHECK(run("kill -TERM $$").status == 128 + 15);
+        const RunResult ok = run("echo hello");
+        CHECK(ok.status == 0);
+        CHECK(ok.out == "hello");
+        CHECK(ok.err.empty());
+    }
+
     TEST_CASE("the config event") {
         std::ostringstream os;
         with_sets({}).write_config_event(os, 1.25);
@@ -593,7 +631,19 @@ TEST_SUITE("config") {
         REQUIRE(e["build"]["tt_metal_commit"].is_string());
         CHECK_FALSE(e["build"]["tt_metal_commit"].get<std::string>().empty());
         CHECK(e["build"]["ttiom_dirty"].is_boolean());
-        // The build's commit is this source tree's HEAD (the build info is regenerated at every build).
-        CHECK(e["build"]["ttiom_commit"] == run("git -C '" TTIOM_SOURCE_DIR "' rev-parse HEAD"));
+        // The build's commit is this source tree's HEAD (the build info is regenerated at every build, so a commit
+        // or rebase after the build, e.g. while scripts/fullcheck runs the tests, leaves it stale). Compared as two
+        // std::strings: doctest prints a std::string compared with a json as nothing, which once read as "git
+        // printed nothing".
+        const RunResult head = run("git -C '" TTIOM_SOURCE_DIR "' rev-parse HEAD");
+        REQUIRE_MESSAGE(head.status == 0, "git rev-parse HEAD: status ", head.status, ", stderr: ", head.err);
+        const std::string built = e["build"]["ttiom_commit"].get<std::string>();
+        std::string why;
+        if (built != head.out) {
+            why = run("git -C '" TTIOM_SOURCE_DIR "' cat-file -e '" + built + "^{commit}'").status == 0
+                      ? "the build recorded an older commit of this tree: HEAD moved after the build; rebuild"
+                      : "the build's commit is not a commit of this repository";
+        }
+        CHECK_MESSAGE(built == head.out, why);
     }
 }

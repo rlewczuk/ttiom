@@ -168,6 +168,8 @@ One command runs them: `scripts/fullcheck [STEP...]`, all steps when none are gi
 | `clang` | ~1 min | warnings from a second compiler (clang-20, `-Wall -Wextra -Werror`) | any C++ change |
 | `full` | ~2.5 h (the REF = hook pytest ~40 min of it, `pytest_model_ram` ~75 min holding only `ram`); up to ~9 h when other Workers hold the locks long | every test, including labels `model` and `long`, each with its own locks | before a release; model-path changes; new tt-metal packages |
 
+Don't commit or rebase in a tree while its `scripts/fullcheck` runs: the build records HEAD when it starts, so the tests that run later see a stale build info, and `host_engine_config` "the config event" fails ("HEAD moved after the build; rebuild").
+
 **REF against the golden sets** (`python/tests/ref/test_golden_real.py`, `docs/REFDATA.md` § Accuracy assessment) is in no ctest entry, so `full` leaves it out: ~6.2 h of REF on the CPU, which publishes a report per commit. Run one group at a time, from a clean commit, by its docstring command: `scripts/device-run --ram --timeout 129600 -- uv run --project python pytest -m model -s python/tests/ref/test_golden_real.py -k <per_layer|chain|forced|free>`.
 
 ### Reading the results

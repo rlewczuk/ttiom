@@ -7,11 +7,14 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -50,6 +53,75 @@ enum class Write : std::uint8_t { p, l2, l3, e0, e };
 inline constexpr std::size_t kWrites = 5;
 inline constexpr std::array<std::string_view, kWrites> kWriteNames{"p", "l2", "l3", "e0", "e"};
 
+// Demand latencies in ms, log-spaced bins; summable, like Totals' other fields. Bin 0 holds values below kMinMs
+// (NaN and negatives too), the last bin those at or above kMaxMs, bin i in between [kMinMs·2^((i−1)/32),
+// kMinMs·2^(i/32)). p50 reports the bin's geometric midpoint: within 2^(1/64) (±1.1 %) of the true median.
+struct LatencyHistogram {
+    static constexpr int kPerOctave = 32;                       // bin width 2^(1/32), ≈ 2.2 %
+    static constexpr double kMinMs = 1.0 / 16, kMaxMs = 65536;  // 20 octaves
+    static constexpr int kInner = 20 * kPerOctave;              // bins 1 .. kInner
+    std::array<std::uint64_t, kInner + 2> bins{};               // [0]: < kMinMs; [last]: ≥ kMaxMs
+
+    void add(double ms) {
+        std::size_t i = 0;
+        if (!(ms >= kMinMs)) {
+            i = 0;
+        } else if (ms >= kMaxMs) {
+            i = kInner + 1;
+        } else {
+            const double k = std::floor(kPerOctave * std::log2(ms / kMinMs));
+            i = 1 + static_cast<std::size_t>(std::clamp(k, 0.0, static_cast<double>(kInner - 1)));
+        }
+        ++bins[i];
+    }
+    std::uint64_t count() const {
+        std::uint64_t n = 0;
+        for (const std::uint64_t b : bins) {
+            n += b;
+        }
+        return n;
+    }
+    // The geometric midpoint of the bin holding sample ⌈n/2⌉ (1-based); the end bins give their bounds.
+    std::optional<double> p50() const {
+        const std::uint64_t n = count();
+        if (n == 0) {
+            return std::nullopt;
+        }
+        const std::uint64_t rank = (n + 1) / 2;
+        std::uint64_t seen = 0;
+        std::size_t i = 0;
+        for (; i < bins.size(); ++i) {
+            seen += bins[i];
+            if (seen >= rank) {
+                break;
+            }
+        }
+        if (i == 0) {
+            return kMinMs;
+        }
+        if (i == bins.size() - 1) {
+            return kMaxMs;
+        }
+        return kMinMs * std::exp2((static_cast<double>(i) - 0.5) / kPerOctave);
+    }
+};
+
+inline LatencyHistogram operator+(const LatencyHistogram& a, const LatencyHistogram& b) {
+    LatencyHistogram s;
+    for (std::size_t i = 0; i < s.bins.size(); ++i) {
+        s.bins[i] = a.bins[i] + b.bins[i];
+    }
+    return s;
+}
+
+inline LatencyHistogram operator-(const LatencyHistogram& a, const LatencyHistogram& b) {
+    LatencyHistogram d;
+    for (std::size_t i = 0; i < d.bins.size(); ++i) {
+        d.bins[i] = a.bins[i] - b.bins[i];
+    }
+    return d;
+}
+
 // Totals since construction; the engine takes deltas around each phase.
 struct Totals {
     std::array<double, kParts> ms{};  // by Part
@@ -64,6 +136,7 @@ struct Totals {
     std::uint64_t demand_bytes = 0;  // their bytes
     double demand_queue_ms = 0;      // Σ their reader::ReadResult::queue_ms
     double demand_read_ms = 0;       // Σ their read_ms
+    LatencyHistogram demand_ms;      // their latencies, queue_ms + read_ms each
 
     double& operator[](Part p) { return ms[static_cast<std::size_t>(p)]; }
     double operator[](Part p) const { return ms[static_cast<std::size_t>(p)]; }
@@ -93,6 +166,7 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     d.demand_bytes = a.demand_bytes - b.demand_bytes;
     d.demand_queue_ms = a.demand_queue_ms - b.demand_queue_ms;
     d.demand_read_ms = a.demand_read_ms - b.demand_read_ms;
+    d.demand_ms = a.demand_ms - b.demand_ms;
     return d;
 }
 
@@ -113,6 +187,7 @@ inline Totals operator+(const Totals& a, const Totals& b) {
     s.demand_bytes = a.demand_bytes + b.demand_bytes;
     s.demand_queue_ms = a.demand_queue_ms + b.demand_queue_ms;
     s.demand_read_ms = a.demand_read_ms + b.demand_read_ms;
+    s.demand_ms = a.demand_ms + b.demand_ms;
     return s;
 }
 
@@ -225,6 +300,7 @@ public:
         totals_.demand_bytes += bytes;
         totals_.demand_queue_ms += queue_ms;
         totals_.demand_read_ms += read_ms;
+        totals_.demand_ms.add(queue_ms + read_ms);
     }
     // An interval timed outside a scope (the engine's score rows): charged as is when timed.
     void add(Part p, double ms) {

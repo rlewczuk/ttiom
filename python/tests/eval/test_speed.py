@@ -9,7 +9,7 @@ import pytest
 
 from ttiom.eval import cli, telemetry
 from ttiom.eval.runs import RunError
-from ttiom.eval.speed import decode_stats
+from ttiom.eval.speed import decode_stats, run_breakdown
 
 from .test_quality import COMMON
 
@@ -169,3 +169,23 @@ def test_decode_stats_leave_out_the_first_token():
 def test_decode_stats_need_257_tokens():
     with pytest.raises(RunError, match="256 tokens"):
         decode_stats([1.0] * 256)
+
+
+def test_run_breakdown_leaves_out_demand_ms_p50():
+    # A latency, not a per-step sum: not divided by the steps; null in one run and a number in another
+    # would not take a median over runs[0]'s keys.
+    phase = {"steps": 4, "total_ms": 8.0, "demand_read_ms": 2.0, "drives": []}
+    final = {
+        "timings": {
+            "breakdown": {
+                "prefill": {**phase, "demand_ms_p50": None},
+                "decode": {**phase, "demand_ms_p50": 1.5},
+                "score": {**phase, "demand_ms_p50": None},
+            }
+        }
+    }
+    b = run_breakdown(final)
+    assert b == {
+        "prefill": {"total_ms": 8.0, "demand_read_ms": 2.0},
+        "decode": {"total_ms": 2.0, "demand_read_ms": 0.5},
+    }

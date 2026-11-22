@@ -447,6 +447,8 @@ public:
             .ssd_prefetch_bytes = bytes(reader::ByteClass::prefetch),
             .ssd_fill_bytes = bytes(reader::ByteClass::fill),
             .promotions_from_host = c.from_host,
+            .promotion_bytes = c.bytes,
+            .promotion_upload_ms = c.upload_ms,
             .skipped_picks = m.skipped_picks,
             .substituted_picks = m.substituted_picks,
             .drives = std::move(drives)};

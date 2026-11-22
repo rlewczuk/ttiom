@@ -1372,3 +1372,36 @@ MXFP4 at the default cap (`rlimit_memlock`, 160 GiB), 2026-11-22: one `ttiom-eva
 - **Duplicates:** every done Promotion with a copy has `duplicate` true after its begin; of the 127 `ssd` ones, 1 had a Host slot (flagged), the rest none.
 - **Decode:** 633.8 ms per step (1.58 tok/s), prefill 29.1 tok/s (4 × 2,048 rows, 282 s); both read-bound (decode `stall_ms` 136.1 s of `cold_ms` 146.3 s, 741 MB of demand reads per step). MXFP4-KERNEL recorded only the 64 GiB cap (1.66 s per step), so there is no figure at this cap to compare with.
 - `VmHWM` 168,688,648,192 B (last of 123 polls), no ISTA shard mapped.
+
+### Replicas (005-SSD-STREAMING/HOST-TIER/REPLICAS)
+
+The Replica copies of the Model Directory's packs (`reader.replica_dirs`, `docs/engine.md` § Configuration keys) on this machine; `.cswd/machine.env` gives the list as `TTIOM_REPLICA_DIRS` (`--set reader.replica_dirs="$TTIOM_REPLICA_DIRS"`). Depth, rate and latency are the drives' `.ttiom-reader-calibration.json` entries of 2026-11-22 (below).
+
+| disk | model | mount | directory | packs | depth | calibrated rate | latency at 18,800,640 B |
+|---|---|---|---|---|---|---|---|
+| nvme0n1 | INTEL SSDPEKNW020T8 (660p) | `/v/data1` | `/v/data1/models/ds-41-flash-1017-pack2` (the Model Directory; also `engram.gguf`) | coded, host | 1 | 1,289,723,904 B/s | 14.59 ms |
+| nvme1n1 | WD Green SN3000 2TB | `/` | `/data/models/ds-41-flash-1017-pack2-replica` | coded, host | 1 | 4,339,187,712 B/s | 4.32 ms |
+
+**Copy** (005-SSD-STREAMING/HOST-TIER/REPLICAS/SETUP), 2026-11-22, 22:17:23–23:01:18 CET, by `$TTIOM_TMP_DIR/replicas-setup-copy.sh` (log `replicas-setup-copy.log` beside it): `df` avail on `/` before 1,061,802,807,296 B (≥ the 472,262,901,760 B asked), after 610,407,550,976 B. One `dd bs=64M iflag=direct oflag=direct conv=fsync` per file, both exit 0, sizes equal to the sources', then mode 0444; 437,903,163,392 B written, nothing deleted or moved.
+
+- `coded-pack.gguf` 288,794,607,616 B: 22:17:23–22:48:44, 1,880.9 s, 153.5 MB/s.
+- `host-pack.gguf` 149,108,555,776 B: 22:48:44–23:01:18, 754.7 s, 197.5 MB/s.
+- Write-bound on the SN3000 (QLC past its SLC cache, and hot): ≈ 450 MB/s for the first seconds, then 60–200 MB/s. Controller `temp2` 74.85 °C at the start, at or above the drive's 89.85 °C `temp1_max` from ≈ 22:27 on, peak 92.85 °C; the composite `temp1` 58.85 → peak 77.85 °C.
+- Load: 1-minute load 0.06 and io full avg60 0.00 at the start; the copy itself kept io full avg60 at 65–80. This Issue's focused host builds and tests ran 22:18–22:27 (load up to ≈ 68 while compiling); no Quickcheck, device test or measurement ran in this checkout during the copy. Other Workers' Quickcheck runs overlapping the copy and the verify (22:17:23–23:06:04) are repeated, not captured.
+
+**Verify:** `ttiom-convert verify --replica /data/models/ds-41-flash-1017-pack2-replica`, 23:04:20–23:06:04, exit 0: `2 files, 61440 tensors, 437.838 GB in 96.2 s (4.55 GB/s)`, 104 s with startup. Load 0.06, io full avg60 4.0 at its start (the copy's tail); `temp2` 82.85 → 96.85 °C.
+
+**Calibration** after 15 min idle past the verify (23:21:41–23:24:13, 152 s): `scripts/device-run --device --ram --wait 1800 --timeout 1800 -- build/ttiom --calibrate-reader --model-dir "$TTIOM_MODEL_DIR" --set reader.replica_dirs='["/data/models/ds-41-flash-1017-pack2-replica"]'`, ttiom at this Issue's branch (`5165db0`, built from `default`), 5 s per point. Before: load 0.15, io full avg60 0.00, `temp1`/`temp2` 60.85/75.85 °C; after: load 6.35, io full avg60 60.5 (the sweep's own reads: nvme0n1 read 94.7 GB and nvme1n1 340.2 GB during the run), 70.85/90.85 °C. GB/s, p50/p99 ms:
+
+| drive, size | QD 1 | QD 2 | QD 4 | QD 8 | QD 16 |
+|---|---|---|---|---|---|
+| nvme1n1, 18,800,640 B | **4.34** (4.3/4.6) | 4.61 (8.1/10.4) | 4.63 (16.2/22.4) | 4.63 (32.3/40.5) | 4.57 (61.5/104.3) |
+| nvme1n1, 9,125,888 B | 4.11 (2.2/2.4) | 4.52 (4.0/5.3) | 4.62 (7.9/12.1) | 4.61 (15.6/24.0) | 4.59 (31.4/41.2) |
+| nvme1n1, 11,337,728 B | 4.19 (2.7/2.9) | 4.56 (5.0/6.4) | 4.64 (9.8/14.4) | 4.61 (19.3/28.7) | 4.56 (39.2/55.1) |
+| nvme0n1, 18,800,640 B | **1.29** (14.6/18.7) | 1.38 (27.0/36.9) | 1.38 (53.8/73.2) | 1.27 (118.9/187.3) | 1.23 (235.3/493.1) |
+| nvme0n1, 9,125,888 B | 1.12 (8.1/10.8) | 1.19 (15.2/20.8) | 1.25 (29.1/44.0) | 1.24 (58.8/82.9) | 1.18 (117.8/243.3) |
+| nvme0n1, 11,337,728 B | 1.19 (9.5/12.7) | 1.25 (18.1/24.9) | 1.29 (35.1/46.7) | 1.23 (71.2/124.1) | 1.17 (153.4/289.5) |
+
+- **nvme1n1:** depth 1 (4.34 GB/s ≥ 90 % of the 4.63 GB/s peak at QD 4), rate 4,339,187,712 B/s; latencies 2.22, 2.70 and 4.32 ms at 9,125,888, 11,337,728 and 18,800,640 B. Written to `/data/models/ds-41-flash-1017-pack2-replica/.ttiom-reader-calibration.json`. No throttling showed in the points (QD 2–16 within 1 % of each other) though `temp2` ended at 90.85 °C.
+- **nvme0n1** was swept again (the calibration sweeps every used drive) and its entry in the Model Directory's file replaced: depth 1 → 1, rate 1,278,443,520 → 1,289,723,904 B/s (+0.9 %), latencies 8.28/9.48/14.60 → 8.10/9.46/14.59 ms. The old file is kept as `$TTIOM_TMP_DIR/replicas-setup-calibration-before.json`.
+- **Start check:** `build/ttiom --set reader.replica_dirs="$TTIOM_REPLICA_DIRS" --set placement.profile.read_only=true` under `scripts/device-run --device --ram`, EOF after `ready` (startup 16.9 s), exit 0, no `reader_uncalibrated`. Its `reader` diag: nvme0n1 (depth 1, `rate_bps` 1,289,723,904, coded and host, `engram` true) and nvme1n1 (depth 1, `rate_bps` 4,339,187,712, coded and host from the Replica directory), `choice` `expected`.

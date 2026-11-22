@@ -82,12 +82,15 @@ def _table(r: dict) -> list[str]:
 
 def run_breakdown(final: dict) -> dict:
     """final.timings.breakdown as a run reports it: prefill over the whole prompt, decode per step (÷ its steps); the
-    numbers only (not the per-drive `drives`)."""
+    numbers only (not the per-drive `drives`, nor `demand_ms_p50`: a latency, not a sum, and null without demand
+    reads)."""
     bd = final["timings"]["breakdown"]
     steps = bd["decode"]["steps"]
 
     def numbers(phase: str) -> dict:
-        return {k: v for k, v in bd[phase].items() if k != "steps" and isinstance(v, int | float)}
+        return {
+            k: v for k, v in bd[phase].items() if k not in ("steps", "demand_ms_p50") and isinstance(v, int | float)
+        }
 
     pre = numbers("prefill")
     dec = {k: (v / steps if steps else 0.0) for k, v in numbers("decode").items()}

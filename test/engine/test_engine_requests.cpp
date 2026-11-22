@@ -15,6 +15,7 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <span>
@@ -213,6 +214,8 @@ json check_phase(const json& final_line, const std::string& phase) {
         CAPTURE(k);
         CHECK(p.at(k).is_number());
     }
+    REQUIRE(p.contains("demand_ms_p50"));  // null without demand reads
+    CHECK((p.at("demand_ms_p50").is_number() || p.at("demand_ms_p50").is_null()));
     return p;
 }
 
@@ -380,6 +383,8 @@ TEST_SUITE("requests") {
                   "skipped_picks",
                   "substituted_picks",
                   "promotions_from_host",
+                  "promotion_bytes",
+                  "promotion_upload_ms",
                   "ssd_demand_bytes",
                   "ssd_promotion_bytes",
                   "ssd_prefetch_bytes",
@@ -396,6 +401,7 @@ TEST_SUITE("requests") {
                     CAPTURE(k);
                     CHECK(p.at(k) == 0);
                 }
+                CHECK(p.at("demand_ms_p50").is_null());  // no demand reads
             }
             for (const char* k :
                  {"queue_ms", "tokenize_ms", "prefill_ms", "decode_ms", "score_ms", "prefill_tok_s", "decode_tok_s"}) {
@@ -1310,6 +1316,8 @@ TEST_SUITE("requests") {
                 c.ssd_prefetch_bytes = 3'000'000 + (16384 * calls_);
                 c.ssd_fill_bytes = 4'000'000 + (32768 * calls_);
                 c.promotions_from_host = 9000 + (3 * calls_);
+                c.promotion_bytes = 5'000'000 + (65536 * calls_);
+                c.promotion_upload_ms = 100.0 + (0.5 * static_cast<double>(calls_));
                 c.skipped_picks = 11000 + calls_;  // engine-wide: finals take the session's own
                 c.substituted_picks = 13000 + calls_;
                 return c;
@@ -1333,6 +1341,9 @@ TEST_SUITE("requests") {
                 t.demand_bytes = 12288;
                 t.demand_queue_ms = 0.5;
                 t.demand_read_ms = 1.25;
+                for (const double ms : {0.3, 0.55, 0.9}) {  // the three reads' latencies, Σ queue + read
+                    t.demand_ms.add(ms);
+                }
                 return t;
             }
             static ttiom::perf::Totals window_step() {
@@ -1342,6 +1353,7 @@ TEST_SUITE("requests") {
                 t.demand_bytes = 4096;
                 t.demand_queue_ms = 0.25;
                 t.demand_read_ms = 0.75;
+                t.demand_ms.add(1.0);
                 return t;
             }
 
@@ -1390,7 +1402,21 @@ TEST_SUITE("requests") {
             CHECK(st.at("ssd_prefetch_bytes") == 16384 * calls);
             CHECK(st.at("ssd_fill_bytes") == 32768 * calls);
             CHECK(st.at("promotions_from_host") == 3 * calls);
+            CHECK(st.at("promotion_bytes") == 65536 * calls);  // lifetime deltas, as promotions
+            CHECK(st.at("promotion_upload_ms").get<double>() == doctest::Approx(0.5 * static_cast<double>(calls)));
             CHECK(st.at("stall_ms").get<double>() == doctest::Approx(stall));
+        };
+        // demand_ms_p50: within 2^(1/64) of the phase's median (sample ceil(n/2)), null without demand reads.
+        const auto check_p50 = [](const json& p, std::optional<double> median) {
+            const json& v = p.at("demand_ms_p50");
+            if (!median) {
+                CHECK(v.is_null());
+                return;
+            }
+            REQUIRE(v.is_number());
+            const double tol = std::pow(2.0, 1.0 / 64) * (1 + 1e-12);
+            CHECK(v.get<double>() <= *median * tol);
+            CHECK(v.get<double>() >= *median / tol);
         };
         const auto check_counts = [](const json& p, std::uint64_t steps, const ttiom::perf::Totals& one) {
             CHECK(p.at("stall_ms").get<double>() == doctest::Approx(one.stall_ms * static_cast<double>(steps)));
@@ -1409,6 +1435,9 @@ TEST_SUITE("requests") {
         check_counts(check_phase(g, "prefill"), 2, Scripted::prefill_step());  // other_ms = total - Σ parts
         check_counts(check_phase(g, "decode"), 3, Scripted::window_step());
         check_counts(check_phase(g, "score"), 0, Scripted::window_step());
+        check_p50(check_phase(g, "prefill"), 0.55);  // {0.3, 0.3, 0.55, 0.55, 0.9, 0.9}: sample 3
+        check_p50(check_phase(g, "decode"), 1.0);
+        check_p50(check_phase(g, "score"), std::nullopt);
         check_phase_sums(g, true);
         CHECK(phase_counts(g, "prefill") == expected(40, 2, 2));  // 2 chunks, then end_prompt
         CHECK(phase_counts(g, "decode") == expected(3, 3, 3));    // 4 samples and 3 windows
@@ -1418,6 +1447,9 @@ TEST_SUITE("requests") {
         check_final(sc, 2, 2 * 1.0);
         check_counts(check_phase(sc, "prefill"), 0, Scripted::prefill_step());
         check_counts(check_phase(sc, "score"), 2, Scripted::window_step());
+        check_p50(check_phase(sc, "prefill"), std::nullopt);
+        check_p50(check_phase(sc, "decode"), std::nullopt);
+        check_p50(check_phase(sc, "score"), 1.0);
         check_phase_sums(sc, true);
         CHECK(phase_counts(sc, "prefill") == kNoCounts);
         CHECK(phase_counts(sc, "decode") == kNoCounts);

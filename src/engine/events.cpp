@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,6 +29,8 @@ Counters operator-(const Counters& a, const Counters& b) {
         .ssd_prefetch_bytes = a.ssd_prefetch_bytes - b.ssd_prefetch_bytes,
         .ssd_fill_bytes = a.ssd_fill_bytes - b.ssd_fill_bytes,
         .promotions_from_host = a.promotions_from_host - b.promotions_from_host,
+        .promotion_bytes = a.promotion_bytes - b.promotion_bytes,
+        .promotion_upload_ms = a.promotion_upload_ms - b.promotion_upload_ms,
         .skipped_picks = a.skipped_picks - b.skipped_picks,
         .substituted_picks = a.substituted_picks - b.substituted_picks,
         .drives = drive_delta(a.drives, b.drives)};
@@ -110,6 +113,8 @@ json phase_breakdown(const perf::Totals& t, const PhaseCounts& c, double total_m
     j["demand_bytes"] = t.demand_bytes;
     j["demand_queue_ms"] = t.demand_queue_ms;
     j["demand_read_ms"] = t.demand_read_ms;
+    const std::optional<double> p50 = t.demand_ms.p50();  // queue + read per demand read; null without one
+    j["demand_ms_p50"] = p50 ? json(*p50) : json(nullptr);
     j["routed_picks"] = c.routed_picks;
     j["hot_picks"] = c.hot_picks;
     j["host_picks"] = c.host_picks;
@@ -155,6 +160,8 @@ protocol::FinalEvent final_event(
             {"hot_picks", stats.hot_picks},
             {"promotions", stats.promotions},
             {"promotions_from_host", stats.promotions_from_host},
+            {"promotion_bytes", stats.promotion_bytes},
+            {"promotion_upload_ms", stats.promotion_upload_ms},
             {"promotion_failures", stats.promotion_failures},
             {"evictions", stats.evictions},
             {"host_picks", stats.host_picks},

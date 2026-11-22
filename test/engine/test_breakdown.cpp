@@ -5,16 +5,19 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "ttiom/perf/breakdown.hpp"
 
 using ttiom::perf::Breakdown;
 using ttiom::perf::Event;
+using ttiom::perf::LatencyHistogram;
 using ttiom::perf::Part;
 using ttiom::perf::Scope;
 using ttiom::perf::Totals;
@@ -154,6 +157,87 @@ TEST_SUITE("breakdown") {
         timed.stall(3.0);
         CHECK(timed.totals().stall_ms == doctest::Approx(3.0));
         CHECK(timed.totals().sum_ms() == 0.0);
+    }
+
+    TEST_CASE("LatencyHistogram: p50 within 2^(1/64) of the exact median (sample ceil(n/2))") {
+        // Values off the bin edges; the exact median is the sorted samples' element ceil(n/2) (1-based).
+        const double tol = std::pow(2.0, 1.0 / 64) * (1 + 1e-12);
+        const auto check_p50 = [&](std::vector<double> samples) {
+            LatencyHistogram h;
+            for (const double v : samples) {
+                h.add(v);
+            }
+            CHECK(h.count() == samples.size());
+            std::sort(samples.begin(), samples.end());
+            const double median = samples[(samples.size() + 1) / 2 - 1];
+            const auto p50 = h.p50();
+            REQUIRE(p50.has_value());
+            CHECK(*p50 <= median * tol);
+            CHECK(*p50 >= median / tol);
+        };
+        check_p50({14.3});                                              // one value
+        check_p50({3.7, 0.91, 22.4, 7.3, 150.2});                       // odd count
+        check_p50({9.9, 1.13, 2.71, 41.5, 0.33, 120.7});                // even count: sample n/2
+        check_p50({0.2, 0.7, 3.3, 5.1, 12.9, 33.3, 80.1, 400.6, 2.1});  // > 3 octaves (0.2 .. 400 ms)
+        check_p50({1000.3, 1000.3, 1000.3, 0.07});                      // repeated values
+    }
+
+    TEST_CASE("LatencyHistogram: empty gives nullopt; end bins take under- and overflow and report their bounds") {
+        LatencyHistogram h;
+        CHECK(h.count() == 0);
+        CHECK_FALSE(h.p50().has_value());
+        h.add(0.01);
+        h.add(-1.0);
+        h.add(std::nan(""));
+        CHECK(h.bins.front() == 3);
+        CHECK(h.p50() == LatencyHistogram::kMinMs);
+        LatencyHistogram big;
+        big.add(LatencyHistogram::kMaxMs);
+        big.add(1e9);
+        CHECK(big.bins.back() == 2);
+        CHECK(big.p50() == LatencyHistogram::kMaxMs);
+        LatencyHistogram edges;  // just inside both ends: inner bins
+        edges.add(LatencyHistogram::kMinMs * 1.0001);
+        edges.add(LatencyHistogram::kMaxMs * 0.9999);
+        CHECK(edges.bins.front() == 0);
+        CHECK(edges.bins.back() == 0);
+        CHECK(edges.count() == 2);
+    }
+
+    TEST_CASE("LatencyHistogram: (a + b) - b is a bin by bin; two steps summed equal one histogram of all") {
+        LatencyHistogram a, b, all;
+        for (const double v : {0.5, 3.1, 3.1, 77.7}) {
+            a.add(v);
+            all.add(v);
+        }
+        for (const double v : {0.02, 12.5, 4000.1}) {
+            b.add(v);
+            all.add(v);
+        }
+        CHECK(((a + b) - b).bins == a.bins);
+        CHECK((a + b).bins == all.bins);
+        CHECK((a + b).count() == 7);
+    }
+
+    TEST_CASE("demand_ms: count_demand_read adds queue + read; Totals' deltas and sums carry it") {
+        Breakdown b(fake(false));
+        ttiom::perf::count_demand_read(&b, 4096, 0.5, 1.5);  // 2.0 ms
+        const Totals before = b.totals();
+        ttiom::perf::count_demand_read(&b, 4096, 3.0, 5.2);    // 8.2 ms
+        ttiom::perf::count_demand_read(&b, 4096, 10.0, 20.3);  // 30.3 ms
+        ttiom::perf::count_demand_read(&b, 4096, 0.1, 6.0);    // 6.1 ms
+        const Totals& t = b.totals();
+        CHECK(t.demand_ms.count() == 4);
+        const Totals d = t - before;
+        CHECK(d.demand_ms.count() == 3);
+        const double tol = std::pow(2.0, 1.0 / 64) * (1 + 1e-12);
+        REQUIRE(d.demand_ms.p50().has_value());
+        CHECK(*d.demand_ms.p50() <= 8.2 * tol);  // median of {6.1, 8.2, 30.3}
+        CHECK(*d.demand_ms.p50() >= 8.2 / tol);
+        LatencyHistogram one;
+        one.add(2.0);
+        CHECK(before.demand_ms.bins == one.bins);
+        CHECK((d + before).demand_ms.bins == t.demand_ms.bins);
     }
 
     TEST_CASE("sync_segments: one record per step, drained by take_segments") {

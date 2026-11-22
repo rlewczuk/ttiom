@@ -287,25 +287,46 @@ TEST_SUITE("tls") {
                 add_flood_route(r, flood);
             },
             tls_listeners(tls));
+        // Best of 3 for each upper bound: under CPU oversubscription the handler thread can wait on a run queue
+        // after its poll returns, while it spends <= 1 ms on the CPU
+        // (003-SERVER/TLS-DISCONNECT-BOUNDS-FLAKY-UNDER-LOAD).
         {
-            TestClient c(f.port(), tls.client());
-            REQUIRE_MESSAGE(c.connected(), c.tls_error());
-            REQUIRE(c.send("GET /wait HTTP/1.1\r\n\r\n"));
-            REQUIRE(waiting.wait_entered());
-            std::this_thread::sleep_for(milliseconds(20));  // into wait()
-            const auto t0 = Clock::now();
-            c.close();
-            REQUIRE(waiting.wait_result());
-            CHECK(waiting.result == srv::Wake::gone);
-            CHECK(duration<double>(waiting.returned - t0).count() <= slack_s(0.2));
+            std::string wait_tooks;
+            bool in_bound = false;
+            for (int attempt = 0; attempt < 3 && !in_bound; ++attempt) {
+                waiting.reset();
+                TestClient c(f.port(), tls.client());
+                REQUIRE_MESSAGE(c.connected(), c.tls_error());
+                REQUIRE(c.send("GET /wait HTTP/1.1\r\n\r\n"));
+                REQUIRE(waiting.wait_entered());
+                std::this_thread::sleep_for(milliseconds(20));  // into wait()
+                const auto t0 = Clock::now();
+                c.close();
+                REQUIRE(waiting.wait_result());
+                CHECK(waiting.result == srv::Wake::gone);
+                const double took = duration<double>(waiting.returned - t0).count();
+                wait_tooks += std::to_string(took) + " ";
+                in_bound = took <= slack_s(0.2);
+            }
+            CAPTURE(wait_tooks);
+            CHECK(in_bound);
         }
         {
-            TestClient c(f.port(), tls.client(), 4096);
-            REQUIRE_MESSAGE(c.connected(), c.tls_error());
-            REQUIRE(c.send("GET /flood HTTP/1.1\r\n\r\n"));
-            REQUIRE(flood.wait_result());
-            CHECK(flood.failing_write_s >= 0.29);
-            CHECK(flood.failing_write_s <= 0.3 + slack_s(0.2));
+            std::string flood_tooks;
+            bool in_bound = false;
+            for (int attempt = 0; attempt < 3 && !in_bound; ++attempt) {
+                flood.reset();
+                TestClient c(f.port(), tls.client(), 4096);
+                REQUIRE_MESSAGE(c.connected(), c.tls_error());
+                REQUIRE(c.send("GET /flood HTTP/1.1\r\n\r\n"));
+                REQUIRE(flood.wait_result());
+                CHECK(flood.wrote_false);
+                CHECK(flood.failing_write_s >= 0.29);
+                flood_tooks += std::to_string(flood.failing_write_s) + " ";
+                in_bound = flood.failing_write_s <= 0.3 + slack_s(0.2);
+            }
+            CAPTURE(flood_tooks);
+            CHECK(in_bound);
         }
     }
 

@@ -52,6 +52,8 @@ struct Probe {
         entered = false;
         waker.reset();
         result.reset();
+        failing_write_s = -1;
+        wrote_false = false;
     }
 };
 

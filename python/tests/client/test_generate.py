@@ -23,7 +23,9 @@ def engine(engine_bin):
 
 
 def _raw_tokens(engine_bin, **fields):
-    line = json.dumps({"type": "generate", "id": "raw", **PROMPT, **fields})
+    """fields override PROMPT's; a None drops that field."""
+    request = {k: v for k, v in {"type": "generate", "id": "raw", **PROMPT, **fields}.items() if v is not None}
+    line = json.dumps(request)
     run = subprocess.run(
         [engine_bin, "--fake-backend"], input=line + "\n", capture_output=True, text=True, timeout=T, check=True
     )
@@ -125,3 +127,45 @@ def test_busy_lines_during_a_long_step_are_kept_in_events(engine_bin):
         assert done.final["finish_reason"] == "length" and len(done.tokens) == 12
         assert any(e.get("type") == "busy" for e in engine.events)
         assert engine.close(timeout=T) == 0
+
+
+# A protocol-2 parts prompt: a special item, then text holding a special token's text, which stays plain text.
+PARTS = [{"special": "<｜begin▁of▁sentence｜>"}, "Hello <｜User｜>", {"special": "<｜User｜>"}, "there"]
+
+
+def test_parts_generate_matches_raw_and_count_agrees(engine, engine_bin):
+    raw = _raw_tokens(engine_bin, text=None, parts=PARTS)
+    done = engine.complete(parts=PARTS, max_tokens=12, temperature=0, timeout=T)
+    assert done.tokens == [e["token"] for e in raw]
+    counted = engine.count(parts=PARTS, timeout=T)
+    assert counted["finish_reason"] == "done" and counted["completion_tokens"] == 0
+    assert counted["prompt_tokens"] == done.final["prompt_tokens"] > 0
+    assert counted["timings"]["tokenize_ms"] >= 0
+    # The text form parses the special token's text: one token fewer than the parts form's plain text of it.
+    assert engine.count(text="Hello <｜User｜>", timeout=T)["prompt_tokens"] < len("Hello <｜User｜>".encode())
+
+
+def test_eos_token_is_special(engine):
+    # The fake ends with EOS once fake.eos_after (16) tokens were generated.
+    generation = engine.generate(text="Hello", max_tokens=40, temperature=0, timeout=T)
+    tokens = list(generation)
+    assert generation.final["finish_reason"] == "stop" and len(tokens) == 17
+    assert [t.special for t in tokens] == [False] * 16 + [True]
+
+
+def test_count_over_context_raises_request_error(engine_bin):
+    with Engine(engine=engine_bin, fake=True, sets=("context_length=8",)) as small:
+        with pytest.raises(RequestError) as caught:
+            small.count(text="a longer prompt than eight bytes", timeout=T)
+        final = caught.value.final
+        assert final["error"]["code"] == "context_length_exceeded" and final["prompt_tokens"] > 8
+        assert small.count(text="abc", timeout=T)["prompt_tokens"] == 3
+        assert small.close(timeout=T) == 0
+
+
+def test_prompt_forms_exactly_one(engine):
+    for kwargs in ({}, {"text": "x", "parts": ["x"]}, {"tokens": [3], "parts": ["x"]}):
+        with pytest.raises(ValueError, match="exactly one"):
+            engine.count(**kwargs)
+        with pytest.raises(ValueError, match="exactly one"):
+            engine.generate(**kwargs)

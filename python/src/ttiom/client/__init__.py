@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Client of the engine process build/ttiom (docs/ENGINE-JSONL.md): starts it, sends generate, score and cancel
-requests, and routes its events back to them."""
+"""Client of the engine process build/ttiom (docs/ENGINE-JSONL.md): starts it, sends generate, score, count and
+cancel requests, and routes its events back to them."""
 
 import json
 import queue
@@ -38,6 +38,7 @@ class Token(NamedTuple):
     token: int
     text: str
     ms: float
+    special: bool = False  # a special token (EOS included): the event's special flag
 
 
 class Completion(NamedTuple):
@@ -146,6 +147,15 @@ def build_command(
     if fake:
         argv.append("--fake-backend")
     return argv
+
+
+def _prompt(text, tokens, parts) -> dict:
+    """The request's one prompt form (docs/ENGINE-JSONL.md § Prompts)."""
+    given = {k: v for k, v in (("text", text), ("tokens", tokens), ("parts", parts)) if v is not None}
+    if len(given) != 1:
+        raise ValueError("a prompt takes exactly one of text, tokens or parts")
+    [(key, value)] = given.items()
+    return {key: value if key == "text" else list(value)}
 
 
 def _deadline(timeout: float | None) -> float | None:
@@ -395,6 +405,7 @@ class Engine:
         text: str | None = None,
         tokens: Iterable[int] | None = None,
         *,
+        parts: Iterable[str | dict] | None = None,
         temperature: float | None = None,
         top_p: float | None = None,
         top_k: int | None = None,
@@ -407,13 +418,7 @@ class Engine:
     ) -> "Generation":
         """Sends a generate request (only the fields given; the engine's defaults apply otherwise). timeout bounds
         each wait of the iteration for the next event."""
-        if (text is None) == (tokens is None):
-            raise ValueError("generate takes exactly one of text or tokens")
-        message = {"type": "generate"}
-        if text is not None:
-            message["text"] = text
-        else:
-            message["tokens"] = list(tokens)
+        message = {"type": "generate", **_prompt(text, tokens, parts)}
         fields = {
             "temperature": temperature,
             "top_p": top_p,
@@ -458,6 +463,30 @@ class Engine:
         self._check_final(event, deadline)
         events.sort(key=lambda e: e["pos"])
         return Score(events, event)
+
+    def count(
+        self,
+        text: str | None = None,
+        tokens: Iterable[int] | None = None,
+        *,
+        parts: Iterable[str | dict] | None = None,
+        id: str | None = None,  # noqa: A002
+        timeout: float | None = None,
+    ) -> dict:
+        """The count request's final (prompt_tokens, timings.tokenize_ms); context_length_exceeded is a RequestError,
+        as a generate's is."""
+        message = {"type": "count", **_prompt(text, tokens, parts)}
+        deadline = _deadline(timeout)
+        request = self._register(id)
+        self._send(request, {**message, "id": request.id})
+        try:
+            while (event := self._next_event(request, deadline)).get("type") != "final":
+                pass
+        except TimeoutError:
+            self._abandon(request)
+            raise
+        self._check_final(event, deadline)
+        return event
 
     def _abandon(self, request: _Request) -> None:
         """A request whose caller gave up: cancelled, and its later events go to events. It stays registered until
@@ -537,7 +566,7 @@ class Generation:
             event = self._engine._next_event(self._request, deadline)
             kind = event.get("type")
             if kind == "token":
-                token = Token(event["token"], event["text"], event["ms"])
+                token = Token(event["token"], event["text"], event["ms"], event.get("special") is True)
                 self.tokens.append(token)
                 return token
             if kind == "final":

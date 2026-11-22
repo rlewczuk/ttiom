@@ -110,9 +110,12 @@ def _memory_line(name: str, m: dict) -> str:
     )
 
 
-def write_report(session: Session, configs: list[dict], headline: dict, table: list[str]) -> dict:
-    """configs: [{name, config, results}]; headline: the history line's numbers; table: the kind's summary.md lines.
-    Commits come from the first engine run's config event. Returns the summary."""
+def write_report(
+    session: Session, configs: list[dict], headline: dict, table: list[str], extra: dict | None = None
+) -> dict:
+    """configs: [{name, config, results}]; headline: the history line's numbers; table: the kind's summary.md lines;
+    extra: the kind's own summary.json keys, after the common ones. Commits come from the first engine run's config
+    event. Returns the summary."""
     build = session.records[0].config["build"]
     configs = [{**c, "machine": machine(session, c["name"]), "memory": memory(session, c["name"])} for c in configs]
     summary = {
@@ -127,6 +130,7 @@ def write_report(session: Session, configs: list[dict], headline: dict, table: l
         "overrides": session.overrides,
         "out": str(session.out),
         "configs": configs,
+        **(extra or {}),
     }
     write_text(session.out / "summary.json", json.dumps(summary, indent=1) + "\n")
     md = [

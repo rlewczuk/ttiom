@@ -199,6 +199,36 @@ The TTFT, aggregate, KL, top-1 and NLL columns are `n/a` because only `speed` ra
 - Re-run: decode `gain` +0.0828, `noise` 0.1416; prefill `gain` +0.0029, `noise` 0.2441; `beyond_noise` false for both, so |`gain`| ≤ max(`noise`, 0.02). The noise is the load's, not the engine's. No OOM kill; peak RSS 125.2 GiB of the 128 GiB cap in every run. The telemetry's pick rates and SSD bytes are `n/a` until HOST-TIER/PHASE-COUNTERS; demand read 7.65–8.16 ms, queue 1.32–2.16 ms per read.
 - So on a shared machine the gate at the start does not keep a run quiet. Read an `abba` only together with its runs' end load, and re-run when any end load1 is ≥ 16.
 
+## Server overhead (`ttiom-eval server-speed`)
+
+`python/src/ttiom/eval/server_speed.py` measures what `build/ttiom-server` adds over the engine driven directly over JSONL (`docs/SERVER.md`, `docs/ENGINE-JSONL.md`):
+
+```sh
+uv run --project python ttiom-eval server-speed --fake --runs 5        # host: the wiring only
+scripts/device-run --device --ram --timeout 3000 -- uv run --project python ttiom-eval server-speed --runs 5 --out DIR
+```
+
+- **One Request**, committed as `python/src/ttiom/eval/data/server-speed-request.json`: a 990-token user message (a passage of the speed prompt and a request to continue it), chat mode, `temperature` 0, `seed` 1, `max_tokens` 257, streaming with `include_usage`. A run counts only if both sides finish `length` with 257 completion tokens.
+- **The same prompt:** first a fake host server with `log.traffic` `all` gets the Request; its engine `generate` line, without the id, is `DIR/capture/generate-line.json`, and the direct side sends it.
+- **Phases S1 D1 D2 S2**, each a fresh engine with the same keys (`Session.command()`, so `placement.profile.shipped_only` last), 1 warm-up and `--runs` measured Requests one at a time. S: the server (`DIR/<phase>/ttiom-server.json`: `docs/SERVER.md` § On this machine with port 0, one random API key, `log.engine` `all` so the phase waits for `host_cache_loaded` as a direct run does, `log.traffic` `off`), a new connection per Request. D: `ttiom.client.Engine`, then `--runs` `count` requests of the same prompt. The outer device-run holds the device lock over all four, so no other job runs between them; each phase's engine has its own 600 s limit (`--timeout`).
+- **Timestamps** are `time.monotonic()` at sending and at each SSE line or engine line as it arrives. TTFT: to the first non-empty content delta (S) or the first `token` with non-empty, non-special text (D). Decode tok/s: (completion_tokens − 1) / (t_end − t_first), t_first the TTFT instant, t_end the chunk with `finish_reason` (S) or the `final` (D). S's TTFT includes the TCP connect and the server's `count` before dispatch (`docs/SERVER.md` § Scheduling and timing).
+- **`summary.md`:** the start and end load and I/O pressure; the two criterion lines, over the medians of the 2 × N pooled runs per side (decode: server ≥ 0.98 × direct; TTFT: server − direct ≤ median `count` ms + 100 ms), each PASS only when every run counted; the `prompt_tokens` line (`agree` or `DIFFER` over both sides and the counts); each S phase's server exit and stop time; one row per run with the engine's own queue, prefill and decode ms (S: the `access` line's, D: `final.timings`), so engine variance shows apart from the server's overhead; the `count` times. `summary.json` adds `criterion`, `prompt_tokens_agree` and per phase `results` {`warmup`, `runs`, `counts` or `server_exit`, `stop_s`}. Raw data: `DIR/<phase>/runs.jsonl` (per run the timed SSE events or tokens), `server.jsonl`, `engine.stderr.jsonl`.
+- Under `--fake` the decode line is meaningless (the fake decodes in µs, so the server's per-token cost dominates).
+
+### Device run (2026-11-22)
+
+efb497a, N = 5, `--timeout 600` per phase (357, 354, 369, 351 s), load1 2.8 at the start, up to 17 during D2 (other jobs); 990-token Request, 994 prompt tokens on both sides and in every count.
+
+| phase | TTFT ms (median) | decode tok/s | engine prefill ms |
+|---|---|---|---|
+| S1 | 8269.9 | 10.553 | 8255.3 |
+| D1 | 7881.9 | 10.565 | 7868.7 |
+| D2 | 8281.2 | 10.610 | 8268.2 |
+| S2 | 7806.7 | 10.549 | 7791.1 |
+
+- Decode: server 10.551 tok/s vs direct 10.573 (pooled medians), ratio 0.998 ≥ 0.98: PASS.
+- TTFT: server 8033.9 ms − direct 7942.7 ms = 91.2 ms ≤ `count` 1.1 ms + 100 ms: PASS. The gap is the engine's prefill variance between phases (its own prefill medians differ by 89 ms); TTFT minus the engine's queue and prefill ms is 12.8 ms through the server and 13.1 ms direct, and the server's count before dispatch shows as 2.1 ms of `queue_ms`. With a margin this thin, a rerun on a busier machine can fail the TTFT line on prefill noise alone: compare the engine columns before blaming the server.
+
 ## Overlap gap (`scripts/overlap-gap`)
 
 _Measured the retired Native Form Hot path (RETIRE-NATIVE)._

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ttiom import paths
 from ttiom.client import EngineError, RequestError
-from ttiom.eval import abba, batch, hygiene, matrix, quality, repro, scope, speed
+from ttiom.eval import abba, batch, hygiene, matrix, quality, repro, scope, server_speed, speed
 from ttiom.eval.runs import RunError
 
 
@@ -132,6 +132,13 @@ COMMANDS: dict[str, Command] = {
         matrix.run,
         None,
         cell=False,
+    ),
+    "server-speed": Command(
+        "the server's overhead: one chat Request through build/ttiom-server and its generate line sent directly, "
+        "phases S D D S",
+        server_speed.add_arguments,
+        server_speed.run,
+        600,
     ),
     "batch-quality": Command(
         "the Teacher's segments scored at sessions=1, and at sessions=32 idle and while 31 requests generate",

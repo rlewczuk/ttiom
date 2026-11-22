@@ -69,7 +69,7 @@ public:
     bool sse_event(std::string_view data, std::string_view event = {});
     bool sse_comment(std::string_view text);
     bool finish();  // the last-chunk
-    void abort();   // no last-chunk; the connection closes
+    void abort();   // no last-chunk (before any response: status 499, nothing written); the connection closes
     bool headers_sent() const { return state_ != State::none; }
     bool gone();                   // peer closed or reset, a write failed, interrupted
     Wake wait(Deadline deadline);  // until wake(), the deadline or gone

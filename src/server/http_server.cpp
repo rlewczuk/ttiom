@@ -453,7 +453,11 @@ bool Connection::serve_one(Clock::time_point header_deadline, bool& drain) {
         failure = "an unknown exception";
     }
     if (failure.empty() && response.state() == Response::State::none) {
-        failure = "the handler returned without a response";
+        if (response.gone()) {
+            response.abort();  // a disconnect before any response is normal operation, not a handler bug
+        } else {
+            failure = "the handler returned without a response";
+        }
     }
     if (!failure.empty()) {
         s_.log.error("handler_failed", failure, {{"conn", id_}, {"method", request.method}, {"path", request.path}});

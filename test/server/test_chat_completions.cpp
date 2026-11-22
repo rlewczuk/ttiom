@@ -41,6 +41,7 @@ using ttiom::test::server::parse_sse;
 using ttiom::test::server::request;
 using ttiom::test::server::roundtrip;
 using ttiom::test::server::script;
+using ttiom::test::server::send_and_close;
 using ttiom::test::server::slack;
 using ttiom::test::server::TestClient;
 using ttiom::test::server::wait_healthy;
@@ -1141,6 +1142,18 @@ TEST_SUITE("chat_completions_e2e") {
         check_stream_error(post_chat_failing(p, chat("badreq", with_usage)), "internal_error");
         check_abort(post_chat(p, chat("badreq")));
         CHECK(s.logs("access").size() >= 6);
+    }
+
+    TEST_CASE("a client that disconnects while parked before any header is logged 499 aborted, no error") {
+        InProcess s({}, {script({{"startup", {{"ready_ms", nullptr}}}})});  // never ready: the request parks
+        send_and_close(s.port(), request("POST", "/v1/chat/completions", chat("hi").dump()), 150ms);
+        s.wait_log("access");
+        const json a = s.logs("access").at(0);
+        CHECK(a["path"] == "/v1/chat/completions");
+        CHECK(a["status"] == 499);
+        CHECK(a.value("aborted", false));
+        CHECK_FALSE(a.contains("error_code"));
+        CHECK(s.logs("error").empty());
     }
 
     TEST_CASE("errors after headers: queue.timeout_s; streaming and not") {

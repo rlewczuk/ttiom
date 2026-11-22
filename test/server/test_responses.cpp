@@ -43,6 +43,7 @@ using ttiom::test::server::parse_sse;
 using ttiom::test::server::request;
 using ttiom::test::server::roundtrip;
 using ttiom::test::server::script;
+using ttiom::test::server::send_and_close;
 using ttiom::test::server::slack;
 using ttiom::test::server::TestClient;
 using ttiom::test::server::wait_healthy;
@@ -1347,6 +1348,18 @@ TEST_SUITE("responses_e2e") {
             check_error(
                 roundtrip(p, request(method, path, "")), 404, "invalid_request_error", "not_found", std::nullopt);
         }
+    }
+
+    TEST_CASE("input_tokens: a client that disconnects while the count is parked is logged 499 aborted, no error") {
+        InProcess s({}, {script({{"startup", {{"ready_ms", nullptr}}}})});  // never ready: the count parks
+        send_and_close(s.port(), request("POST", "/v1/responses/input_tokens", resp("hi").dump()), 150ms);
+        s.wait_log("access");
+        const json a = s.logs("access").at(0);
+        CHECK(a["path"] == "/v1/responses/input_tokens");
+        CHECK(a["status"] == 499);
+        CHECK(a.value("aborted", false));
+        CHECK_FALSE(a.contains("error_code"));
+        CHECK(s.logs("error").empty());
     }
 
     TEST_CASE("errors before headers: request rows, model, HTTP rows, prompt too long, engine rows") {

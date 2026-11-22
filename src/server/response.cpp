@@ -244,6 +244,9 @@ void Response::abort() {
     if (state_ == State::streaming) {
         traffic_end("aborted");
     }
+    if (state_ == State::none) {
+        status_ = 499;  // client closed before any response: nothing is written, the access line says so
+    }
     if (state_ != State::finished && state_ != State::sent) {
         state_ = State::aborted;
     }

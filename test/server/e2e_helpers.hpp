@@ -41,6 +41,14 @@ inline ClientResponse roundtrip(
     return r;
 }
 
+// One request on a new connection that the client closes after `after`, unanswered.
+inline void send_and_close(std::uint16_t port, const std::string& bytes, std::chrono::milliseconds after) {
+    TestClient c(port);
+    REQUIRE(c.connected());
+    REQUIRE(c.send(bytes));
+    std::this_thread::sleep_for(after);
+}
+
 // An error before any header: status, type, code, param, Retry-After.
 inline void check_error(
     const ClientResponse& r,

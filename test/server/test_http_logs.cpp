@@ -230,6 +230,30 @@ TEST_SUITE("http") {
         CHECK(t.back().at("end") == "aborted");
     }
 
+    TEST_CASE("http: logs: a handler that returns without a response after a disconnect logs 499 aborted, no error") {
+        std::promise<bool> returned;
+        Fixture f(test_settings(), [&returned](srv::Router& r) {
+            r.add("GET", "/gone-return", [&returned](const srv::Request&, srv::Response& w) {
+                const srv::Wake why = w.wait(Clock::now() + std::chrono::seconds(10));
+                returned.set_value(why == srv::Wake::gone);
+            });
+        });
+        {
+            TestClient c(f.port());
+            REQUIRE(c.send("GET /gone-return HTTP/1.1\r\n\r\n"));
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));  // into wait()
+        }
+        auto done = returned.get_future();
+        REQUIRE(done.wait_for(slack(std::chrono::seconds(5))) == std::future_status::ready);
+        CHECK(done.get());
+        const auto access = f.wait_log("access", 1);
+        REQUIRE(access.size() == 1);
+        CHECK(access[0].at("status") == 499);
+        CHECK(access[0].value("aborted", false));
+        CHECK_FALSE(access[0].contains("error_code"));
+        CHECK(f.log_of("error").empty());
+    }
+
     TEST_CASE("http: logs: no line ever contains the API key or an Authorization header") {
         auto s = test_settings();
         s.keys = {"sk-logged-never-1"};

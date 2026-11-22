@@ -42,12 +42,18 @@ ordered_json message_item(std::string_view id, std::string_view text, std::strin
 }
 
 Responder::Responder(
-    const WireRequest& wire, std::string model, std::int64_t created_at, Dialect dialect, NewId new_id) :
+    const WireRequest& wire,
+    std::string model,
+    std::int64_t created_at,
+    Dialect dialect,
+    NewId new_id,
+    bool compress_reasoning) :
     wire_(wire),
     model_(std::move(model)),
     created_at_(created_at),
     dialect_(dialect),
     new_id_(std::move(new_id)),
+    compress_reasoning_(compress_reasoning),
     incomplete_details_(nullptr),
     error_(nullptr) {
     id_ = new_id_("resp_");
@@ -167,7 +173,7 @@ void Responder::close(std::vector<Event>& out, std::string_view status, std::str
             if (reasoning) {
                 item["content"] = ordered_json::array({part(o.kind, o.text)});
                 if (wire_.include_encrypted) {
-                    item["encrypted_content"] = encode_reasoning(o.text);
+                    item["encrypted_content"] = encode_reasoning(o.text, compress_reasoning_);
                 }
             }
             const std::string done = !reasoning                    ? "response.output_text.done"

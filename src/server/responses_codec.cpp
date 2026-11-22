@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <stdexcept>
 
 #include "server/http_parser.hpp"
 
@@ -116,9 +117,24 @@ std::optional<std::string> base64_decode(std::string_view text) {
     return out;
 }
 
-std::string encode_reasoning(std::string_view text) {
-    std::string bytes(1, '\0');
-    bytes += text;
+std::string encode_reasoning(std::string_view text, bool compress) {
+    if (!compress) {
+        std::string bytes(1, '\0');
+        bytes += text;
+        return base64_encode(bytes);
+    }
+    uLongf n = compressBound(static_cast<uLong>(text.size()));
+    std::string bytes(1 + n, '\x01');
+    const int rc = compress2(
+        reinterpret_cast<Bytef*>(bytes.data() + 1),
+        &n,
+        reinterpret_cast<const Bytef*>(text.data()),
+        static_cast<uLong>(text.size()),
+        Z_DEFAULT_COMPRESSION);
+    if (rc != Z_OK) {  // cannot happen with a compressBound buffer; never write a tag that cannot be read
+        throw std::runtime_error("encode_reasoning: compress2 failed");
+    }
+    bytes.resize(1 + n);
     return base64_encode(bytes);
 }
 

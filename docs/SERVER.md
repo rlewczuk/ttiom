@@ -118,6 +118,7 @@ Every key, from `--print-config`. Seconds are numbers (fractions allowed). A lis
 | `nonstream.keepalive_s` | seconds > 0, 60 | non-streaming: the headers after this long without a result, then one whitespace byte each such interval (§ Scheduling and timing) |
 | `queue.max` | int 0–100000, 64 | the Requests that may wait (not yet sent to the engine); one more gets 429. 0 refuses every Request |
 | `queue.timeout_s` | seconds ≥ 0, 0 (off) | a Request still waiting this long after its arrival gets 503 `server_is_overloaded` |
+| `responses.compress_reasoning` | bool, false | `encrypted_content` of reasoning items is written as tag 1 (zlib) instead of tag 0 (§ Generation) |
 | `responses.dialect` | `openai`, `openresponses`; `openai` | the reasoning event names of `/v1/responses` streams (§ Endpoints) |
 | `sampling.thinking_overrides` | bool, true | in thinking mode, the client's `temperature` is replaced by `defaults.temperature` and `top_p` is raised to at least 0.95 |
 | `server.shutdown_grace_s` | seconds ≥ 0, 30 | how long running Requests may finish after the first SIGTERM or SIGINT |
@@ -245,7 +246,7 @@ The rules both APIs share (`src/server/generation.cpp`).
 - **Tool calls out.** The engine's DSML is parsed from flagged markers only, as the tokens arrive. A `string="true"` parameter streams as JSON-escaped argument fragments token by token (`{"k": "` with the first fragment, `"` at the close); a `string="false"` one is sent whole at its close. Call ids are `call_` plus 24 letters and digits. Malformed DSML becomes its raw text as content, `finish_reason` `stop` (`warning` `dsml_malformed`).
 - **Reasoning out.** Chat Completions: `reasoning_content`. Responses: a `reasoning` item. `reasoning_tokens` counts the tokens before `</think>`.
 - **Reasoning and tool calls back in.** Prior turns are rendered by DeepSeek's `encoding.py` rules (`ttiom_chat`): assistant `tool_calls` and the tool results that follow, reasoning from `reasoning_content`, `reasoning` or Responses reasoning items. Reasoning before the last user turn is dropped unless tools are declared. Missing or empty reasoning is never an error.
-- **`encrypted_content`** (Responses, with `include: ["reasoning.encrypted_content"]`): base64 of a 1-byte tag plus the reasoning text, tag 0 (raw UTF-8). Reading also takes tag 1 (zlib). An undecodable one is skipped (debug `reasoning_undecodable`).
+- **`encrypted_content`** (Responses, with `include: ["reasoning.encrypted_content"]`): base64 of a 1-byte tag plus the reasoning text: tag 0 (raw UTF-8) by default, tag 1 (zlib) with `responses.compress_reasoning`. Reading takes both, whatever the key. An undecodable one is skipped (debug `reasoning_undecodable`).
 
 ## Errors
 

@@ -205,6 +205,7 @@ TEST_SUITE("config") {
             "log.traffic=all",
             "log.engine=off",
             "responses.dialect=openresponses",
+            "responses.compress_reasoning=true",
             "listen.https=\"\"",
         };
         for (const auto& s : good) {
@@ -243,6 +244,8 @@ TEST_SUITE("config") {
             "log.traffic=on",
             "log.engine=some",
             "responses.dialect=anthropic",
+            "responses.compress_reasoning=1",
+            "responses.compress_reasoning=\"yes\"",
         };
         for (const auto& s : bad) {
             CAPTURE(s);

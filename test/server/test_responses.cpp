@@ -238,6 +238,26 @@ TEST_SUITE("responses") {
         CHECK(!rs::base64_decode("TW=u"));
     }
 
+    TEST_CASE("codec: tag 1 round trip") {
+        std::string big;
+        while (big.size() < (std::size_t{1} << 20)) {
+            big += "The model weighs each option before it answers the question. ";
+        }
+        big.resize(std::size_t{1} << 20);
+        for (const std::string& text : std::vector<std::string>{"plain ASCII", "ünïcode → 推理", "", big}) {
+            CAPTURE(text.size());
+            const std::string e = rs::encode_reasoning(text, true);
+            const auto raw = rs::base64_decode(e);
+            REQUIRE(raw);
+            REQUIRE(raw->size() >= 2);                             // NOLINT(bugprone-unchecked-optional-access)
+            CHECK(raw->front() == '\x01');                         // NOLINT(bugprone-unchecked-optional-access)
+            CHECK(static_cast<unsigned char>((*raw)[1]) == 0x78);  // NOLINT(bugprone-unchecked-optional-access)
+            CHECK(rs::decode_reasoning(e) == text);
+            CHECK(rs::encode_reasoning(text, false) == rs::encode_reasoning(text));
+        }
+        CHECK(rs::encode_reasoning(big, true).size() < rs::encode_reasoning(big).size() / 2);
+    }
+
     TEST_CASE("codec: the committed tag-1 fixture") { CHECK(rs::decode_reasoning(tag1_fixture()) == tag1_text); }
 
     TEST_CASE("codec: undecodable reasoning and compaction are none") {
@@ -811,6 +831,18 @@ TEST_SUITE("responses") {
         CHECK(ev[2].data["response"]["output"].empty());
     }
 
+    TEST_CASE("render: compress_reasoning writes the reasoning item's encrypted_content as tag 1") {
+        const rs::WireRequest w = ok(body({{"include", {"reasoning.encrypted_content"}}}));
+        rs::Responder r(w, "m", 1, rs::Dialect::openai, counter(), true);
+        std::vector<rs::Event> all = r.reasoning("Hm so");
+        append(all, r.finish(gen::Finish::stop, {}, 2));
+        const std::string enc = json::parse(r.response_json().dump())["output"][0]["encrypted_content"];
+        const auto raw = rs::base64_decode(enc);
+        REQUIRE(raw);
+        CHECK(raw->front() == '\x01');  // NOLINT(bugprone-unchecked-optional-access)
+        CHECK(rs::decode_reasoning(enc) == "Hm so");
+    }
+
     TEST_CASE("render: length → the open item incomplete, then response.incomplete") {
         const rs::WireRequest w = ok(body());
         rs::Responder r(w, "m", 1, rs::Dialect::openai, counter());
@@ -1083,6 +1115,18 @@ json scripted_rules() {
           {{"when", {{"contains", "custom"}}}, {"tokens", custom}}}}};
 }
 
+// The prompts of the generate lines the engine got (needs log.traffic=all).
+std::vector<std::string> generate_prompts(InProcess& s) {
+    std::vector<std::string> out;
+    for (const json& l : s.logs("engine_traffic")) {
+        const json q = json::parse(l["line"].get<std::string>(), nullptr, false);
+        if (q.is_object() && q.value("type", "") == "generate") {
+            out.push_back(q.at("parts").dump());
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 TEST_SUITE("responses_e2e") {
@@ -1270,17 +1314,7 @@ TEST_SUITE("responses_e2e") {
             check_rstream(post(p, resp("ponder", {{"stream", true}, {"include", {"reasoning.encrypted_content"}}})));
         CHECK(st.final["output"][0]["encrypted_content"] == enc);
 
-        // The prompts of the generate lines the engine got.
-        const auto prompts = [&] {
-            std::vector<std::string> out;
-            for (const json& l : s.logs("engine_traffic")) {
-                const json q = json::parse(l["line"].get<std::string>(), nullptr, false);
-                if (q.is_object() && q.value("type", "") == "generate") {
-                    out.push_back(q.at("parts").dump());
-                }
-            }
-            return out;
-        };
+        const auto prompts = [&] { return generate_prompts(s); };
         for (const std::string& e : {enc, tag1_fixture()}) {
             json back = resp(
                 {{{"role", "user"}, {"content", "first question"}},
@@ -1303,6 +1337,35 @@ TEST_SUITE("responses_e2e") {
              {{"type", "message"}, {"role", "assistant"}, {"content", "a"}},
              {{"role", "user"}, {"content", "q2"}}});
         body_of(post(p, garbage));
+    }
+
+    TEST_CASE(
+        "encrypted_content: responses.compress_reasoning=true writes tag 1, and it sent back reaches the prompt") {
+        InProcess s({"log.traffic=all", "responses.compress_reasoning=true"}, {script(scripted_rules())});
+        wait_healthy(s.port());
+        const auto p = s.port();
+        const json b = body_of(post(p, resp("ponder", {{"include", {"reasoning.encrypted_content"}}})));
+        const std::string enc = b["output"][0]["encrypted_content"];
+        const auto raw = rs::base64_decode(enc);
+        REQUIRE(raw);
+        CHECK(raw->front() == '\x01');  // NOLINT(bugprone-unchecked-optional-access)
+        CHECK(rs::decode_reasoning(enc) == "Hm so");
+        const RStream st =
+            check_rstream(post(p, resp("ponder", {{"stream", true}, {"include", {"reasoning.encrypted_content"}}})));
+        CHECK(st.final["output"][0]["encrypted_content"] == enc);
+
+        json back = resp(
+            {{{"role", "user"}, {"content", "first question"}},
+             {{"type", "reasoning"}, {"id", "rs_1"}, {"summary", json::array()}, {"encrypted_content", enc}},
+             {{"type", "message"}, {"role", "assistant"}, {"content", {{{"type", "output_text"}, {"text", "answer"}}}}},
+             {{"role", "user"}, {"content", "second"}}});
+        back["tools"] = tools_fg;
+        const std::size_t before = generate_prompts(s).size();
+        body_of(post(p, back));
+        const auto after = generate_prompts(s);
+        REQUIRE(after.size() == before + 1);
+        CAPTURE(after.back());
+        CHECK(after.back().find("Hm so") != std::string::npos);
     }
 
     TEST_CASE("input_tokens: the count, also over the context; the stateless routes") {

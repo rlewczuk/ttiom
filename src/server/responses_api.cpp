@@ -134,30 +134,35 @@ void add_routes(Router& router, gen::Generation& generation, const Config& confi
     const std::string model_id = config.get_string("model.id");
     const Dialect dialect =
         config.get_string("responses.dialect") == "openresponses" ? Dialect::openresponses : Dialect::openai;
+    const bool compress_reasoning = config.get_bool("responses.compress_reasoning");
 
-    router.add("POST", "/v1/responses", [&generation, &log, ids, model_id, dialect](const Request& q, Response& r) {
-        const std::int64_t created = std::time(nullptr);
-        const std::string id = ids->next("resp_");
-        auto w = wire_request(q, r, log, id);
-        if (!w) {
-            return;
-        }
-        bool first = true;  // the response's own id is the log id
-        Responder responder(*w, w->model.value_or(model_id), created, dialect, [&](std::string_view prefix) {
-            if (first) {
-                first = false;
-                return id;
+    router.add(
+        "POST",
+        "/v1/responses",
+        [&generation, &log, ids, model_id, dialect, compress_reasoning](const Request& q, Response& r) {
+            const std::int64_t created = std::time(nullptr);
+            const std::string id = ids->next("resp_");
+            auto w = wire_request(q, r, log, id);
+            if (!w) {
+                return;
             }
-            return ids->next(prefix);
-        });
-        if (w->request.stream) {
-            StreamSink sink(r, responder);
+            bool first = true;  // the response's own id is the log id
+            const NewId new_id = [&](std::string_view prefix) {
+                if (first) {
+                    first = false;
+                    return id;
+                }
+                return ids->next(prefix);
+            };
+            Responder responder(*w, w->model.value_or(model_id), created, dialect, new_id, compress_reasoning);
+            if (w->request.stream) {
+                StreamSink sink(r, responder);
+                generation.generate(w->request, sink, &r, &r.access());
+                return;
+            }
+            HeldSink sink(r, responder);
             generation.generate(w->request, sink, &r, &r.access());
-            return;
-        }
-        HeldSink sink(r, responder);
-        generation.generate(w->request, sink, &r, &r.access());
-    });
+        });
 
     router.add("POST", "/v1/responses/input_tokens", [&generation, &log, ids](const Request& q, Response& r) {
         const std::string id = ids->next("resp_");

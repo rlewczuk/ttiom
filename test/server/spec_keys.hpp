@@ -47,6 +47,7 @@ inline std::vector<std::pair<std::string, nlohmann::json>> spec_defaults(const s
         {"engine.startup_timeout_s", 600},
         {"engine.stop_timeout_s", 60},
         {"server.shutdown_grace_s", 30},
+        {"responses.compress_reasoning", false},
         {"responses.dialect", "openai"},
         {"log.level", "info"},
         {"log.access", true},

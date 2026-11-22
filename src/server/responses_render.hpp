@@ -35,7 +35,14 @@ nlohmann::ordered_json message_item(std::string_view id, std::string_view text, 
 // another item closes it (its .done events and output_item.done) first.
 class Responder {
 public:
-    Responder(const WireRequest& wire, std::string model, std::int64_t created_at, Dialect dialect, NewId new_id);
+    // compress_reasoning: encrypted_content as tag 1 (zlib) instead of tag 0 (responses.compress_reasoning).
+    Responder(
+        const WireRequest& wire,
+        std::string model,
+        std::int64_t created_at,
+        Dialect dialect,
+        NewId new_id,
+        bool compress_reasoning = false);
 
     std::vector<Event> reasoning(std::string_view text);
     std::vector<Event> content(std::string_view text);
@@ -72,6 +79,7 @@ private:
     std::int64_t created_at_;
     Dialect dialect_;
     NewId new_id_;
+    bool compress_reasoning_;
     int sequence_ = 0;
     bool started_ = false;
     std::string status_ = "in_progress";

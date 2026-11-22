@@ -113,6 +113,7 @@ const std::vector<KeyDef>& server_keys() {
         seconds_over_0("engine.startup_timeout_s", 600),
         seconds_over_0("engine.stop_timeout_s", 60),
         number("server.shutdown_grace_s", 30, 0, false),
+        boolean("responses.compress_reasoning", false),
         enumeration("responses.dialect", "openai", {"openai", "openresponses"}),
         enumeration("log.level", "info", {"warning", "info", "debug"}),
         boolean("log.access", true),

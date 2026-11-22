@@ -161,6 +161,13 @@ TEST_SUITE("config") {
             CHECK(e.at("config").at(key) == def);
             CHECK(e.at("source").at(key) == "default");
         }
+
+        const Run on = run_server({"--print-config", "--set", "responses.compress_reasoning=true"});
+        CHECK(on.exit_code == 0);
+        REQUIRE(on.out.size() == 1);
+        const json o = json::parse(on.out[0]);
+        CHECK(o.at("config").at("responses.compress_reasoning") == true);
+        CHECK(o.at("source").at("responses.compress_reasoning") == "set");
     }
 
     TEST_CASE("ttiom-server: auth.keys never reach stdout; the startup config line, exit 0") {
@@ -215,6 +222,9 @@ TEST_SUITE("config") {
         const json unknown = bad_config({"--set", "listen.ftp=1"});
         CHECK(unknown.at("key") == "listen.ftp");
         CHECK(unknown.at("message").get<std::string>().find("listen.ftp") != std::string::npos);
+
+        const json not_bool = bad_config({"--set", "responses.compress_reasoning=1"});
+        CHECK(not_bool.at("key") == "responses.compress_reasoning");
 
         const json no_listener = bad_config({"--set", "listen.http=\"\""});  // a finish() check
         CHECK(no_listener.at("key") == "listen.http");

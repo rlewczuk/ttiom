@@ -20,7 +20,9 @@ inline constexpr std::size_t max_reasoning_bytes = std::size_t{32} << 20;
 std::string base64_encode(std::string_view bytes);
 std::optional<std::string> base64_decode(std::string_view text);
 
-std::string encode_reasoning(std::string_view text);  // tag 0
+// Tag 0 by default; with `compress` tag 1, a zlib stream (compress2 at Z_DEFAULT_COMPRESSION) of the text, even when
+// it is not shorter (responses.compress_reasoning).
+std::string encode_reasoning(std::string_view text, bool compress = false);
 std::optional<std::string> decode_reasoning(std::string_view encrypted);
 std::string encode_compaction(std::string_view text);
 std::optional<std::string> decode_compaction(std::string_view encrypted);

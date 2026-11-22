@@ -4,6 +4,8 @@
 # ttiom_chat, nlohmann json and OpenSSL and never libttiom or tt-metal. Headers sit next to the sources, included as
 # "server/<name>.hpp".
 add_library(ttiom_server STATIC
+        chat_completions.cpp
+        chat_completions.hpp
         command_line.cpp
         command_line.hpp
         config.cpp
@@ -26,6 +28,8 @@ add_library(ttiom_server STATIC
         json_fence.hpp
         log.cpp
         log.hpp
+        models_api.cpp
+        models_api.hpp
         request.hpp
         response.cpp
         response.hpp

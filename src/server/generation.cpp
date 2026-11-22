@@ -422,6 +422,7 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
         return out;
     }
     const Prepared& pr = std::get<Prepared>(prepared);
+    out.thinking = pr.thinking;
     Handle handle = scheduler_.submit(pr.generate, {r.stream, disconnect, access});
 
     chat::OutputParser parser({pr.start, pr.allowed, pr.single_call});

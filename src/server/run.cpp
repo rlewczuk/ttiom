@@ -13,7 +13,10 @@
 #include <string>
 #include <utility>
 
+#include "server/chat_completions.hpp"
+#include "server/generation.hpp"
 #include "server/http_settings.hpp"
+#include "server/models_api.hpp"
 #include "server/tls.hpp"
 #include "server/transport.hpp"
 
@@ -67,6 +70,7 @@ int run(const Config& config, Log& log) {
 }
 
 int run(const Config& config, Log& log, SignalSource& signals, const RunHooks& hooks) {
+    const std::int64_t created = std::time(nullptr);  // the Models' created
     HttpSettings settings;
     std::optional<TlsContext> tls;  // outlives the Server
     try {
@@ -90,8 +94,12 @@ int run(const Config& config, Log& log, SignalSource& signals, const RunHooks& h
     scheduler.emplace(SchedulerOptions::from(config), supervisor, log);
     const ms grace = SchedulerOptions::from(config).shutdown_grace;
 
+    generation::Generation generation(config, *scheduler, log);  // before the Server: outlives its threads
+
     Router router;
     scheduler->add_routes(router);
+    chat_completions::add_routes(router, generation, log);
+    models_api::add_routes(router, config, created);
     if (hooks.routes) {
         hooks.routes(router, *scheduler);
     }

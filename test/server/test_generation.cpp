@@ -21,6 +21,7 @@
 #include <variant>
 #include <vector>
 
+#include "fake_scripts.hpp"
 #include "http_fixture.hpp"
 #include "server/json_fence.hpp"
 #include "server/log.hpp"
@@ -33,7 +34,14 @@ using namespace std::chrono_literals;
 using nlohmann::json;
 using nlohmann::ordered_json;
 using ttiom::test::TempDir;
+using ttiom::test::server::call;
+using ttiom::test::server::cat;
+using ttiom::test::server::close_calls;
+using ttiom::test::server::DSML;
+using ttiom::test::server::EOS;
 using ttiom::test::server::LockedBuf;
+using ttiom::test::server::open_calls;
+using ttiom::test::server::script;
 using ttiom::test::server::slack;
 namespace p = ttiom::protocol;
 namespace srv = ttiom::server;
@@ -255,39 +263,6 @@ private:
     std::unique_ptr<gen::Generation> generation_;
     srv::Supervisor sup_;  // after the Scheduler: stopped by ~Bench, destroyed first
 };
-
-std::string script(const json& s) { return "fake.script=" + s.dump(); }
-
-// The tokenizer's split of DeepSeek's DSML: plain `<`/`</`, the flagged ｜DSML｜, the plain tail.
-const json DSML = {{"special", "｜DSML｜"}};
-const json EOS = {{"special", "<｜end▁of▁sentence｜>"}};
-json cat(std::initializer_list<json> parts) {
-    json out = json::array();
-    for (const json& x : parts) {
-        for (const json& t : x) {
-            out.push_back(t);
-        }
-    }
-    return out;
-}
-json open_calls() { return json::array({"\n\n<", DSML, " calls>\n"}); }
-json close_calls() { return json::array({"</", DSML, " calls>"}); }
-json call(const std::string& name, const std::string& param, const std::string& value) {
-    return json::array(
-        {"<",
-         DSML,
-         " invoke name=\"" + name + "\">\n",
-         "<",
-         DSML,
-         " parameter name=\"" + param + "\" string=\"true\">",
-         value,
-         "</",
-         DSML,
-         " parameter>\n",
-         "</",
-         DSML,
-         " invoke>\n"});
-}
 
 // Records every sink call as a line; false from the n-th output call when fail_at is set.
 class RecordingSink : public gen::Sink {
@@ -868,6 +843,7 @@ TEST_SUITE("generation") {
         CHECK(s.usage.reasoning == 2);
         CHECK(s.usage.cached == 0);
         CHECK(o.finish == gen::Finish::stop);
+        CHECK(o.thinking);
         CHECK(o.usage.prompt == s.usage.prompt);
         CHECK(access.prompt_tokens == s.usage.prompt);
         CHECK(access.completion_tokens == 5);

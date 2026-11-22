@@ -19,10 +19,14 @@ target_link_libraries(ttiom_fake_engine PRIVATE ttiom_protocol nlohmann_json::nl
 # The server's tests (003-SERVER), one executable shared by every server Sub-issue.
 add_executable(test_server
         fake_engine_command.hpp
+        fake_scripts.hpp
         handler_probe.hpp
         http_fixture.hpp
+        run_fixture.hpp
         scheduler_route.hpp
         spec_keys.hpp
+        sse.hpp
+        test_chat_completions.cpp
         test_client.cpp
         test_client.hpp
         test_command_line.cpp
@@ -52,9 +56,11 @@ target_link_libraries(ttiom_supervisor_parent PRIVATE ttiom_server)
 add_executable(ttiom_exec_status exec_status.cpp)
 
 # The process cases run build/ttiom-server through test/support/subprocess.hpp (from ttiom_test_main).
-add_dependencies(test_server ttiom-server ttiom_fake_engine ttiom_supervisor_parent ttiom_exec_status)
+# build/ttiom --fake-backend: three Chat Completions cases (test_chat_completions.cpp).
+add_dependencies(test_server ttiom ttiom-server ttiom_fake_engine ttiom_supervisor_parent ttiom_exec_status)
 target_compile_definitions(test_server
     PRIVATE
+        TTIOM_BIN="$<TARGET_FILE:ttiom>"
         TTIOM_SERVER_BIN="$<TARGET_FILE:ttiom-server>"
         TTIOM_FAKE_ENGINE_BIN="$<TARGET_FILE:ttiom_fake_engine>"
         TTIOM_SUPERVISOR_PARENT_BIN="$<TARGET_FILE:ttiom_supervisor_parent>"
@@ -78,6 +84,9 @@ ttiom_add_test(NAME host_server_supervisor COMMAND test_server --test-suite=supe
 ttiom_add_test(NAME host_server_scheduler COMMAND test_server --test-suite=scheduler LABEL host)
 ttiom_add_test(NAME host_server_run COMMAND test_server --test-suite=run LABEL host)
 ttiom_add_test(NAME host_server_generation COMMAND test_server --test-suite=generation LABEL host)
+ttiom_add_test(NAME host_server_chat_completions COMMAND test_server --test-suite=chat_completions LABEL host)
+ttiom_add_test(NAME host_server_chat_completions_e2e COMMAND test_server --test-suite=chat_completions_e2e LABEL host)
 # Their timing bounds go through slack(), which sanitizer builds (TTIOM_TEST_TIMEOUT_FACTOR 3) must widen too.
-set_property(TEST host_server_supervisor host_server_scheduler host_server_run host_server_generation APPEND PROPERTY ENVIRONMENT
+set_property(TEST host_server_supervisor host_server_scheduler host_server_run host_server_generation
+        host_server_chat_completions host_server_chat_completions_e2e APPEND PROPERTY ENVIRONMENT
         "TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}")

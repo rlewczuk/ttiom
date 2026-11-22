@@ -121,6 +121,7 @@ struct Outcome {
     std::optional<Finish> finish;
     std::string error_code;  // "" unless an error ended it
     Usage usage;
+    bool thinking = false;  // the resolved mode, once prepare succeeded
     double queue_ms = 0, prefill_ms = 0, decode_ms = 0;
     bool client_gone = false;  // a sink call returned false, or the client disconnected
 };

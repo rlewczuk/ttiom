@@ -476,29 +476,41 @@ TEST_SUITE("tls") {
     TEST_CASE("tls: stop: close_all() during a TLS stream and during a pending handshake returns within 1 s") {
         const Tls tls;
         {
-            Probe probe;
-            Fixture f(
-                tls_settings(),
-                [&probe](srv::Router& r) {
-                    r.add("GET", "/forever", [&probe](const srv::Request&, srv::Response& w) {
-                        w.start_sse();
-                        probe.enter(w);
-                        for (int i = 0; i < 2000 && w.sse_event("tick"); ++i) {  // bounded at 20 s
-                            std::this_thread::sleep_for(milliseconds(10));
-                        }
-                        probe.done(srv::Wake::gone);
-                    });
-                },
-                tls_listeners(tls));
-            TestClient c(f.port(), tls.client());
-            REQUIRE_MESSAGE(c.connected(), c.tls_error());
-            REQUIRE(c.send("GET /forever HTTP/1.1\r\n\r\n"));
-            REQUIRE(probe.wait_entered());
-            CHECK(c.read_response(milliseconds(300)).status == 200);
-            const auto t0 = Clock::now();
-            f.server().close_all();
-            CHECK(seconds_since(t0) < slack_s(1.0));
-            CHECK(probe.result.has_value());  // close_all joined the handler's thread
+            // Best of up to 8 for the bound: under CPU oversubscription one thread's wake-up (the accept thread's
+            // after stop_fd, or the handler's from its 10 ms tick) can be ~1 s late, while the close path itself
+            // takes <= 0.2 ms (003-SERVER/TLS-STOP-CLOSE-ALL-BOUND-UNDER-LOAD); a regression is late in all.
+            const auto until = Clock::now() + slack(seconds(4));
+            std::ostringstream tooks;  // per attempt: close_all's time (the handler's return), in s
+            bool in_bound = false;
+            for (int attempt = 0; attempt < 8 && !in_bound && Clock::now() < until; ++attempt) {
+                Probe probe;  // close_all() is final for a Server: each attempt has its own Fixture
+                Fixture f(
+                    tls_settings(),
+                    [&probe](srv::Router& r) {
+                        r.add("GET", "/forever", [&probe](const srv::Request&, srv::Response& w) {
+                            w.start_sse();
+                            probe.enter(w);
+                            for (int i = 0; i < 2000 && w.sse_event("tick"); ++i) {  // bounded at 20 s
+                                std::this_thread::sleep_for(milliseconds(10));
+                            }
+                            probe.done(srv::Wake::gone);
+                        });
+                    },
+                    tls_listeners(tls));
+                TestClient c(f.port(), tls.client());
+                REQUIRE_MESSAGE(c.connected(), c.tls_error());
+                REQUIRE(c.send("GET /forever HTTP/1.1\r\n\r\n"));
+                REQUIRE(probe.wait_entered());
+                CHECK(c.read_response(milliseconds(300)).status == 200);
+                const auto t0 = Clock::now();
+                f.server().close_all();
+                const double took = seconds_since(t0);
+                REQUIRE(probe.result.has_value());  // close_all joined the handler's thread
+                tooks << ' ' << took << " (" << std::chrono::duration<double>(probe.returned - t0).count() << ')';
+                in_bound = took < slack_s(1.0);
+            }
+            CAPTURE(tooks.str());
+            CHECK(in_bound);
         }
         {
             auto s = test_settings();

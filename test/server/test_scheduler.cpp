@@ -1,0 +1,901 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// ttiom::server::Scheduler on a real Supervisor over the fake engine, one case per Acceptance Criterion of
+// 003-SERVER/SCHEDULER, named after its label: direct calls for the queue, and the test route POST /test/generate
+// (scheduler_route.hpp) over a real socket for the header rule, keep-alives, disconnect and /health. What the engine
+// got comes from the fake's transcript and the engine_traffic log. Timing: lower bounds strictly, upper bounds
+// through slack() (TTIOM_TEST_TIMEOUT_FACTOR).
+
+#include "server/scheduler.hpp"
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <csignal>
+#include <fstream>
+#include <functional>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <set>
+#include <sstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "http_fixture.hpp"
+#include "scheduler_route.hpp"
+#include "server/held_response.hpp"
+#include "server/log.hpp"
+#include "server/supervisor.hpp"
+#include "temp_dir.hpp"
+#include "test_client.hpp"
+#include "ttiom/protocol/request.hpp"
+
+using namespace std::chrono_literals;
+using nlohmann::json;
+using ttiom::server::Counted;
+using ttiom::server::Disconnected;
+using ttiom::server::EngineInfo;
+using ttiom::server::EngineState;
+using ttiom::server::error_for;
+using ttiom::server::Failure;
+using ttiom::server::Handle;
+using ttiom::server::HeadersDue;
+using ttiom::server::KeepaliveDue;
+using ttiom::server::Level;
+using ttiom::server::Log;
+using ttiom::server::ms;
+using ttiom::server::RequestEvent;
+using ttiom::server::Scheduler;
+using ttiom::server::SchedulerOptions;
+using ttiom::server::Supervisor;
+using ttiom::server::SupervisorOptions;
+using ttiom::test::TempDir;
+using ttiom::test::server::Clock;
+using ttiom::test::server::event_name;
+using ttiom::test::server::LockedBuf;
+using ttiom::test::server::slack;
+using ttiom::test::server::slack_s;
+using ttiom::test::server::TestClient;
+namespace p = ttiom::protocol;
+namespace srv = ttiom::server;
+
+namespace {
+
+double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
+double slack_ms(double m) { return slack_s(m / 1000.0) * 1000.0; }
+
+std::string read_file(const std::string& path) {
+    std::ifstream in(path);
+    std::stringstream s;
+    s << in.rdbuf();
+    return s.str();
+}
+
+SchedulerOptions fast(std::int64_t queue_max = 64) {
+    SchedulerOptions o;
+    o.queue_max = queue_max;
+    o.stream_keepalive = 300ms;
+    o.nonstream_keepalive = 300ms;
+    o.shutdown_grace = 1000ms;
+    return o;
+}
+
+// A Supervisor on the fake (transcript on, engine_traffic logged) with a Scheduler as its listener.
+class Bench {
+public:
+    explicit Bench(const std::vector<std::string>& sets, SchedulerOptions so = fast()) :
+        os_(&buf_),
+        log_(os_, Level::info),
+        sup_(supervisor_options(sets), log_, [this](EngineState s, const EngineInfo* i) {
+            scheduler_->on_engine_state(s, i);
+            const std::lock_guard lock(mutex_);
+            states_.push_back(s);
+            cv_.notify_all();
+        }) {
+        scheduler_ = std::make_unique<Scheduler>(so, sup_, log_);
+    }
+    ~Bench() { sup_.stop(); }
+    Bench(const Bench&) = delete;
+    Bench& operator=(const Bench&) = delete;
+
+    Supervisor& sup() { return sup_; }
+    Scheduler& sched() { return *scheduler_; }
+    void start() { sup_.start(); }
+    void wait_state(EngineState s, std::size_t n = 1, std::chrono::duration<double> timeout = 5s) {
+        std::unique_lock lock(mutex_);
+        const bool ok = cv_.wait_for(lock, slack(timeout), [&] {
+            return static_cast<std::size_t>(std::count(states_.begin(), states_.end(), s)) >= n;
+        });
+        REQUIRE_MESSAGE(ok, "state " << static_cast<int>(s) << " x" << n << " not seen");
+    }
+    void ready() {
+        start();
+        wait_state(EngineState::ready);
+    }
+
+    std::vector<json> logs(const std::string& type) {
+        std::vector<json> r;
+        std::istringstream in(buf_.text());
+        for (std::string line; std::getline(in, line);) {
+            json j = json::parse(line);
+            if (j["type"] == type) {
+                r.push_back(std::move(j));
+            }
+        }
+        return r;
+    }
+    // The request lines the engine got (engine_traffic in), parsed, in order.
+    std::vector<json> engine_in() {
+        std::vector<json> r;
+        for (const json& j : logs("engine_traffic")) {
+            if (j["dir"] == "in") {
+                r.push_back(json::parse(j["line"].get<std::string>()));
+            }
+        }
+        return r;
+    }
+    // The fake's transcript request lines: {t, boot, line (parsed)}.
+    std::vector<json> transcript() {
+        std::vector<json> r;
+        std::istringstream in(read_file(dir_.path("t.jsonl")));
+        for (std::string line; std::getline(in, line);) {
+            json j = json::parse(line, nullptr, false);
+            if (!j.is_discarded() && j.contains("line")) {
+                j["req"] = json::parse(j["line"].get<std::string>(), nullptr, false);
+                r.push_back(std::move(j));
+            }
+        }
+        return r;
+    }
+    std::vector<json> sent(const std::string& type, const std::string& text = "") {
+        std::vector<json> r;
+        for (json& j : transcript()) {
+            const json& q = j["req"];
+            if (q.is_object() && q.value("type", "") == type &&
+                (text.empty() || q.value("text", "").find(text) != std::string::npos)) {
+                r.push_back(std::move(j));
+            }
+        }
+        return r;
+    }
+    // Until pred() holds; REQUIREd within the timeout.
+    static void until(const std::function<bool()>& pred, std::chrono::duration<double> timeout, const char* what) {
+        const auto deadline = Clock::now() + slack(timeout);
+        while (!pred()) {
+            REQUIRE_MESSAGE(Clock::now() < deadline, what);
+            std::this_thread::sleep_for(2ms);
+        }
+    }
+    void wait_sent(const std::string& type, const std::string& text, std::size_t n = 1) {
+        until([&] { return sent(type, text).size() >= n; }, 5s, "the engine did not get the line");
+    }
+    std::string boot_file() { return dir_.path("boot"); }
+    std::string log_text() { return buf_.text(); }
+
+private:
+    SupervisorOptions supervisor_options(const std::vector<std::string>& sets) {
+        SupervisorOptions o;
+        o.argv = {TTIOM_FAKE_ENGINE_BIN, "--fake-backend", "--set", "fake.transcript=" + dir_.path("t.jsonl")};
+        for (const auto& s : sets) {
+            o.argv.insert(o.argv.end(), {"--set", s == "BOOT" ? "fake.boot_file=" + dir_.path("boot") : s});
+        }
+        o.startup_timeout = 5000ms;
+        o.stop_timeout = 200ms;
+        o.backoff_base = 20ms;
+        o.backoff_cap = 200ms;
+        o.drain = 200ms;
+        o.reset_timeout = 5000ms;
+        o.traffic = true;
+        return o;
+    }
+
+    TempDir dir_;
+    LockedBuf buf_;
+    std::ostream os_;
+    Log log_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<EngineState> states_;
+    std::unique_ptr<Scheduler> scheduler_;
+    Supervisor sup_;  // after the Scheduler: stopped by ~Bench, destroyed first
+};
+
+std::string script(const json& s) { return "fake.script=" + s.dump(); }
+
+p::Generate gen(const std::string& text) {
+    p::Generate g;
+    g.prompt = p::Text{text};
+    return g;
+}
+
+struct Got {
+    RequestEvent event;
+    double ms = 0;  // since submit
+    const char* name() const { return event_name(event); }
+};
+
+// One Handle's consumer thread, recording every event with its time.
+class Consumer {
+public:
+    Consumer(Scheduler& s, const std::string& text, bool stream = false) :
+        start_(Clock::now()), handle_(s.submit(gen(text), {stream, nullptr, nullptr})) {
+        thread_ = std::thread([this] {
+            for (;;) {
+                RequestEvent e = handle_.next();
+                const bool end = std::holds_alternative<p::FinalEvent>(e) || std::holds_alternative<Failure>(e) ||
+                                 std::holds_alternative<Disconnected>(e);
+                const std::lock_guard lock(mutex_);
+                got_.push_back({std::move(e), ms_since(start_)});
+                done_ = end;
+                cv_.notify_all();
+                if (end) {
+                    return;
+                }
+            }
+        });
+    }
+    ~Consumer() {
+        handle_.cancel();
+        thread_.join();
+    }
+    Consumer(const Consumer&) = delete;
+    Consumer& operator=(const Consumer&) = delete;
+
+    std::vector<Got> got() {
+        const std::lock_guard lock(mutex_);
+        return got_;
+    }
+    std::vector<Got> wait(std::chrono::duration<double> timeout = 5s) {
+        std::unique_lock lock(mutex_);
+        REQUIRE_MESSAGE(cv_.wait_for(lock, slack(timeout), [&] { return done_; }), "no ending event");
+        return got_;
+    }
+    bool done() {
+        const std::lock_guard lock(mutex_);
+        return done_;
+    }
+    const Got& last() {
+        const std::lock_guard lock(mutex_);
+        return got_.back();
+    }
+    Clock::time_point start() const { return start_; }
+
+private:
+    Clock::time_point start_;
+    Handle handle_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    std::vector<Got> got_;
+    bool done_ = false;
+    std::thread thread_;
+};
+
+std::vector<std::string> names(const std::vector<Got>& g) {
+    std::vector<std::string> r;
+    r.reserve(g.size());
+    for (const auto& x : g) {
+        r.emplace_back(x.name());
+    }
+    return r;
+}
+const Failure* failure_of(const Got& g) { return std::get_if<Failure>(&g.event); }
+const p::FinalEvent* final_of(const Got& g) { return std::get_if<p::FinalEvent>(&g.event); }
+
+void check_error(const Failure& f, int status, const std::string& code) {
+    const auto r = error_for(f);
+    CHECK(r.status == status);
+    CHECK(r.code == code);
+    REQUIRE(r.headers.size() == 1);
+    CHECK(r.headers[0].first == "Retry-After");
+    CHECK(r.headers[0].second == "10");
+    CHECK(!r.message.empty());
+}
+
+// A Fixture serving the scheduler's routes and the test route.
+std::unique_ptr<ttiom::test::server::Fixture> serve(Scheduler& s, std::vector<std::string> keys = {}) {
+    auto settings = ttiom::test::server::test_settings();
+    settings.keys = std::move(keys);
+    settings.send_timeout = std::chrono::duration<double>(2);
+    return std::make_unique<ttiom::test::server::Fixture>(settings, [&s](srv::Router& r) {
+        s.add_routes(r);
+        ttiom::test::server::add_scheduler_test_route(r, s);
+    });
+}
+std::string post(const json& body) {
+    const std::string b = body.dump();
+    return "POST /test/generate HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " +
+           std::to_string(b.size()) + "\r\n\r\n" + b;
+}
+const std::string get_health = "GET /health HTTP/1.1\r\nHost: x\r\n\r\n";
+
+// The SSE data lines of a streaming test-route response, with the client's arrival time of each chunk.
+struct Line {
+    json j;
+    double client_ms;
+};
+std::vector<Line> sse_lines(const ttiom::test::server::ClientResponse& r, Clock::time_point t0) {
+    std::vector<Line> out;
+    for (const auto& c : r.chunks) {
+        std::istringstream in(c.data);
+        for (std::string l; std::getline(in, l);) {
+            if (l.rfind("data: ", 0) == 0) {
+                out.push_back({json::parse(l.substr(6)), std::chrono::duration<double, std::milli>(c.at - t0).count()});
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_SUITE("scheduler") {
+    TEST_CASE("Errors") {
+        Failure full{Failure::Kind::queue_full};
+        full.queue_max = 2;
+        check_error(full, 429, "rate_limit_exceeded");
+        CHECK(error_for(full).type == "requests");
+        CHECK(error_for(full).message == "The server's queue is full (queue.max 2); retry later.");
+        Failure timeout{Failure::Kind::queue_timeout};
+        timeout.queue_timeout_s = 0.3;
+        check_error(timeout, 503, "server_is_overloaded");
+        CHECK(
+            error_for(timeout).message ==
+            "Waited longer than queue.timeout_s (0.3 s) in the server's queue; retry later.");
+        check_error(Failure{Failure::Kind::engine_restarting}, 503, "engine_restarting");
+        CHECK(error_for(Failure{Failure::Kind::engine_restarting}).type == "server_error");
+        CHECK_THROWS_AS(error_for(Failure{Failure::Kind::context_length_exceeded}), std::logic_error);
+    }
+
+    TEST_CASE("Dispatch ≤ sessions, FIFO") {
+        Bench b({"sessions=2", script({{"rules", {{{"prefill_ms", 100}}}}})});
+        b.ready();
+        std::vector<std::unique_ptr<Consumer>> c;
+        c.reserve(6);
+        for (int i = 0; i < 6; ++i) {
+            c.push_back(std::make_unique<Consumer>(b.sched(), "req" + std::to_string(i)));
+        }
+        for (auto& x : c) {
+            const auto g = x->wait();
+            REQUIRE(final_of(g.back()) != nullptr);
+            CHECK(names(g).front() == "counted");
+        }
+        // The engine's stdin and stdout in order: at most 2 generates without a final, sent in submission order.
+        std::set<std::string> generates, open;
+        std::size_t most = 0;
+        std::vector<std::string> order;
+        for (const json& j : b.logs("engine_traffic")) {
+            const json l = json::parse(j["line"].get<std::string>(), nullptr, false);
+            if (!l.is_object()) {
+                continue;
+            }
+            if (j["dir"] == "in" && l["type"] == "generate") {
+                generates.insert(l["id"]);
+                open.insert(l["id"]);
+                order.push_back(l["text"]);
+                most = std::max(most, open.size());
+            } else if (j["dir"] == "out" && l["type"] == "final") {
+                open.erase(l["id"].get<std::string>());
+            }
+        }
+        CHECK(most == 2);
+        CHECK(order == std::vector<std::string>{"req0", "req1", "req2", "req3", "req4", "req5"});
+    }
+
+    TEST_CASE("Queue full") {
+        Bench b(
+            {"sessions=1", script({{"rules", {{{"when", {{"contains", "long"}}}, {"prefill_ms", 3000}}}}})}, fast(2));
+        b.ready();
+        Consumer a(b.sched(), "long A");
+        Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
+        Consumer w1(b.sched(), "wait 1"), w2(b.sched(), "wait 2");
+        Consumer d(b.sched(), "over D");
+        const auto g = d.wait(1s);
+        REQUIRE(g.size() == 1);
+        const Failure* f = failure_of(g[0]);
+        REQUIRE(f != nullptr);
+        CHECK(f->kind == Failure::Kind::queue_full);
+        CHECK(g[0].ms < slack_ms(100));
+        CHECK(b.sched().active().queued == 2);
+        const auto r = error_for(*f);
+        CHECK(r.status == 429);
+        CHECK(r.code == "rate_limit_exceeded");
+        CHECK(r.headers == srv::Headers{{"Retry-After", "10"}});
+        CHECK(b.sent("count", "over").empty());
+        CHECK(b.sent("generate", "over").empty());
+        CHECK(!w1.done());
+    }
+
+    TEST_CASE("Queue timeout") {
+        SchedulerOptions o = fast();
+        o.queue_timeout = 300ms;
+        Bench b({"sessions=1", script({{"rules", {{{"when", {{"contains", "long"}}}, {"prefill_ms", 600}}}}})}, o);
+        b.ready();
+        Consumer a(b.sched(), "long A");
+        Consumer w(b.sched(), "behind");
+        const auto g = w.wait();
+        const Failure* f = failure_of(g.back());
+        REQUIRE(f != nullptr);
+        CHECK(f->kind == Failure::Kind::queue_timeout);
+        CHECK(g.back().ms >= 300);
+        CHECK(g.back().ms < 300 + slack_ms(100));
+        const auto r = error_for(*f);
+        CHECK(r.status == 503);
+        CHECK(r.code == "server_is_overloaded");
+        CHECK(r.headers == srv::Headers{{"Retry-After", "10"}});
+        const auto ga = a.wait();
+        REQUIRE(final_of(ga.back()) != nullptr);  // sent before 300 ms: it runs past them
+        CHECK(ga.back().ms >= 600);
+        CHECK(b.sent("generate", "behind").empty());
+    }
+
+    TEST_CASE("Arrival checks") {
+        Bench b(
+            {"sessions=2",
+             "context_length=4096",
+             "input.max_line_bytes=4096",
+             script({{"rules", {{{"type", "count"}, {"when", {{"contains", "big"}}}, {"prompt_tokens", 9000}}}}})});
+        b.ready();
+        Consumer longer(b.sched(), std::string(5000, 'x'));
+        const auto gl = longer.wait();
+        REQUIRE(gl.size() == 1);
+        const Failure* fl = failure_of(gl[0]);
+        REQUIRE(fl != nullptr);
+        CHECK(fl->kind == Failure::Kind::context_length_exceeded);
+        CHECK(!fl->prompt_tokens);
+        CHECK(fl->line_bytes > 5000);
+        CHECK(fl->max_line_bytes == 4096);
+        CHECK(fl->context_length == 4096);
+        CHECK(b.transcript().empty());  // no engine line at all
+
+        Consumer big(b.sched(), "a big one");
+        const auto gb = big.wait();
+        REQUIRE(gb.size() == 1);
+        const Failure* fb = failure_of(gb[0]);
+        REQUIRE(fb != nullptr);
+        CHECK(fb->kind == Failure::Kind::context_length_exceeded);
+        CHECK(fb->prompt_tokens == 9000);
+        CHECK(fb->context_length == 4096);
+        CHECK(b.sent("count", "big").size() == 1);
+        CHECK(b.sent("generate", "big").empty());
+
+        Consumer ok(b.sched(), "fine");
+        const auto go = ok.wait();
+        REQUIRE(go.size() >= 2);
+        const auto* counted = std::get_if<Counted>(&go[0].event);
+        REQUIRE(counted != nullptr);
+        REQUIRE(final_of(go.back()) != nullptr);
+        CHECK(counted->prompt_tokens == final_of(go.back())->prompt_tokens);
+        // The count's final came back before the generate went out.
+        const auto traffic = b.logs("engine_traffic");
+        std::optional<std::size_t> count_final, generate_sent;
+        std::string count_id;
+        for (std::size_t i = 0; i < traffic.size(); ++i) {
+            const json l = json::parse(traffic[i]["line"].get<std::string>(), nullptr, false);
+            if (!l.is_object()) {
+                continue;
+            }
+            if (traffic[i]["dir"] == "in" && l["type"] == "count" && l["text"] == "fine") {
+                count_id = l["id"];
+            } else if (traffic[i]["dir"] == "out" && l["type"] == "final" && l["id"] == count_id) {
+                count_final = i;
+            } else if (traffic[i]["dir"] == "in" && l["type"] == "generate" && l["text"] == "fine") {
+                generate_sent = i;
+            }
+        }
+        REQUIRE(count_final);
+        REQUIRE(generate_sent);
+        CHECK(*count_final < *generate_sent);  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+    }
+
+    TEST_CASE("Parking") {
+        Bench b({"sessions=1", script({{"startup", {{"ready_ms", 400}}}})});
+        auto fixture = serve(b.sched());
+        b.start();
+        b.wait_state(EngineState::starting);
+        {
+            TestClient c(fixture->port());
+            c.send(get_health);
+            const auto r = c.read_response();
+            CHECK(r.status == 503);
+            CHECK(ttiom::test::server::body_json(r)["status"] == "starting");
+        }
+        std::vector<std::unique_ptr<Consumer>> c;
+        c.reserve(3);
+        for (int i = 0; i < 3; ++i) {
+            c.push_back(std::make_unique<Consumer>(b.sched(), "park" + std::to_string(i), true));
+        }
+        std::vector<std::string> counts;
+        for (auto& x : c) {
+            const auto g = x->wait();
+            REQUIRE(final_of(g.back()) != nullptr);
+            // Before ready only the due keep-alive events (the headers and keep-alive 1 at 300 ms).
+            std::size_t i = 0;
+            for (; i < g.size() && std::string(g[i].name()) != "counted"; ++i) {
+                CHECK((g[i].name() == std::string("headers") || g[i].name() == std::string("keepalive")));
+                CHECK(g[i].ms >= 300);
+            }
+            REQUIRE(i < g.size());
+            CHECK(g[i].ms >= 400);
+        }
+        for (const json& j : b.sent("count")) {
+            counts.push_back(j["req"]["text"]);
+        }
+        CHECK(counts == std::vector<std::string>{"park0", "park1", "park2"});
+        std::vector<std::string> generates;
+        for (const json& j : b.sent("generate")) {
+            generates.push_back(j["req"]["text"]);
+        }
+        CHECK(generates == std::vector<std::string>{"park0", "park1", "park2"});
+        TestClient h(fixture->port());
+        h.send(get_health);
+        const auto r = h.read_response();
+        CHECK(r.status == 200);
+        CHECK(ttiom::test::server::body_json(r)["status"] == "ready");
+    }
+
+    TEST_CASE("Requeue once") {
+        SUBCASE("killed before progress once, after progress, and a waiting Request") {
+            // Boot 0: A hangs the step at its admission, so B is sent but never admitted and C waits (sessions 2).
+            const json hang{
+                {"when", {{"contains", "hold"}}}, {"actions", {{{"at", "admission"}, {"hang", {{"scope", "step"}}}}}}};
+            Bench b({"sessions=2", "BOOT", script({{"boots", {{{"rules", {hang}}}, json::object()}}})});
+            b.ready();
+            Consumer a(b.sched(), "hold A");
+            b.wait_sent("generate", "hold");
+            Consumer bb(b.sched(), "beta B");
+            Consumer c(b.sched(), "gamma C");
+            b.wait_sent("generate", "beta");
+            Bench::until(
+                [&] { return !a.got().empty() && std::string(a.got().back().name()) == "progress"; },
+                5s,
+                "A not admitted");
+            ::kill(b.sup().pid(), SIGKILL);
+            const auto ga = a.wait();
+            const Failure* fa = failure_of(ga.back());
+            REQUIRE(fa != nullptr);
+            CHECK(fa->kind == Failure::Kind::engine_restarting);
+            const auto gb = bb.wait();
+            REQUIRE(final_of(gb.back()) != nullptr);
+            const auto gc = c.wait();
+            REQUIRE(final_of(gc.back()) != nullptr);
+            const auto beta = b.sent("generate", "beta");
+            REQUIRE(beta.size() == 2);
+            CHECK(beta[0]["boot"] == 0);
+            CHECK(beta[1]["boot"] == 1);
+            CHECK(beta[0]["req"]["id"] != beta[1]["req"]["id"]);
+            std::vector<json> requeued;
+            for (const json& j : b.logs("warning")) {
+                if (j["code"] == "requeued") {
+                    requeued.push_back(j);
+                }
+            }
+            REQUIRE(requeued.size() == 1);
+            CHECK(requeued[0]["id"] == beta[0]["req"]["id"]);
+            CHECK(requeued[0]["new_id"] == beta[1]["req"]["id"]);
+            // Requeued at the head: B before C after the restart.
+            const auto gamma = b.sent("generate", "gamma");
+            REQUIRE(gamma.size() == 1);
+            CHECK(gamma[0]["boot"] == 1);
+            CHECK(gamma[0]["t"].get<double>() >= beta[1]["t"].get<double>());
+            check_error(*fa, 503, "engine_restarting");
+        }
+        SUBCASE("killed before progress twice") {
+            const json hang{
+                {"when", {{"contains", "hold"}}}, {"actions", {{{"at", "admission"}, {"hang", {{"scope", "step"}}}}}}};
+            const json hang_b1{
+                {"when", {{"contains", "b1"}}}, {"actions", {{{"at", "admission"}, {"hang", {{"scope", "step"}}}}}}};
+            Bench b(
+                {"sessions=3",
+                 "BOOT",
+                 script({{"boots", {{{"rules", {hang}}}, {{"rules", {hang_b1}}}, json::object()}}})});
+            b.ready();
+            Consumer a(b.sched(), "hold A");
+            b.wait_sent("generate", "hold");
+            Consumer b1(b.sched(), "b1"), b2(b.sched(), "b2");
+            b.wait_sent("generate", "b2");
+            Bench::until(
+                [&] { return !a.got().empty() && std::string(a.got().back().name()) == "progress"; },
+                5s,
+                "A not admitted");
+            ::kill(b.sup().pid(), SIGKILL);
+            b.wait_sent("generate", "b2", 2);
+            Bench::until(
+                [&] { return !b1.got().empty() && std::string(b1.got().back().name()) == "progress"; },
+                5s,
+                "B1 not admitted");
+            ::kill(b.sup().pid(), SIGKILL);
+            for (Consumer* x : {&a, &b1, &b2}) {
+                const auto g = x->wait();
+                const Failure* f = failure_of(g.back());
+                REQUIRE(f != nullptr);
+                CHECK(f->kind == Failure::Kind::engine_restarting);
+            }
+            CHECK(b.sent("generate", "b2").size() == 2);
+        }
+    }
+
+    TEST_CASE("Unrequested cancel") {
+        Bench b({script({{"rules", {{{"tokens", {"a", "b"}}, {"final", {{"finish_reason", "cancel"}}}}}}})});
+        b.ready();
+        Consumer c(b.sched(), "x");
+        const auto g = c.wait();
+        const Failure* f = failure_of(g.back());
+        REQUIRE(f != nullptr);
+        CHECK(f->kind == Failure::Kind::engine_restarting);
+        const auto n = names(g);
+        CHECK(std::find(n.begin(), n.end(), "progress") != n.end());
+    }
+
+    TEST_CASE("Disconnect") {
+        Bench b({"sessions=1", script({{"rules", {{{"when", {{"contains", "long"}}}, {"prefill_ms", 1000}}}}})});
+        auto fixture = serve(b.sched());
+        b.ready();
+        {  // waiting: removed, never sent
+            Consumer a(b.sched(), "long A");
+            Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
+            auto c = std::make_unique<TestClient>(fixture->port());
+            c->send(post({{"prompt", "gone W"}}));
+            Bench::until([&] { return b.sched().active().queued == 1; }, 5s, "W not queued");
+            const auto closed = Clock::now();
+            c->close();
+            Bench::until([&] { return b.sched().active().queued == 0; }, 1s, "W not removed");
+            CHECK(ms_since(closed) < slack_ms(300));
+            a.wait();
+            CHECK(b.sent("generate", "gone").empty());
+        }
+        {  // sent: one cancel; the next waiting Request only after its final
+            auto c = std::make_unique<TestClient>(fixture->port());
+            c->send(post({{"prompt", "long S"}}));
+            b.wait_sent("generate", "long S");
+            Consumer next(b.sched(), "next N");
+            const auto closed = Clock::now();
+            c->close();
+            Bench::until([&] { return !b.sent("cancel").empty(); }, 1s, "no cancel");
+            CHECK(ms_since(closed) < slack_ms(300));
+            const auto g = next.wait();
+            REQUIRE(final_of(g.back()) != nullptr);
+            CHECK(b.sent("cancel").size() == 1);
+            const std::string sid = b.sent("generate", "long S")[0]["req"]["id"];
+            std::optional<std::size_t> final_at, next_at;
+            const auto traffic = b.logs("engine_traffic");
+            for (std::size_t i = 0; i < traffic.size(); ++i) {
+                const json l = json::parse(traffic[i]["line"].get<std::string>(), nullptr, false);
+                if (traffic[i]["dir"] == "out" && l.is_object() && l["type"] == "final" && l["id"] == sid) {
+                    final_at = i;
+                } else if (
+                    traffic[i]["dir"] == "in" && l.is_object() && l["type"] == "generate" && l["text"] == "next N") {
+                    next_at = i;
+                }
+            }
+            REQUIRE(final_at);
+            REQUIRE(next_at);
+            CHECK(*final_at < *next_at);  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        }
+    }
+
+    TEST_CASE("Header rule, streaming") {
+        SUBCASE("passing, keep-alives until the output") {
+            const json tokens = json::array(
+                {{{"text", "a"}, {"ms", 1000}}, {{"text", "b"}, {"ms", 300}}, {{"text", "c"}, {"ms", 300}}});
+            Bench b({script({{"rules", {{{"tokens", tokens}}}}})});
+            auto fixture = serve(b.sched());
+            b.ready();
+            TestClient c(fixture->port());
+            const auto t0 = Clock::now();
+            c.send(post({{"prompt", "s"}, {"stream", true}}));
+            const auto r = c.read_response();
+            REQUIRE(r.status == 200);
+            const auto lines = sse_lines(r, t0);
+            REQUIRE(lines.size() >= 3);
+            CHECK(lines[0].j["event"] == "counted");
+            CHECK(lines[1].j["event"] == "headers");
+            CHECK(lines[1].j["ms"].get<double>() < slack_ms(100));
+            CHECK(lines[1].client_ms < slack_ms(100));
+            std::vector<double> ka;
+            bool output = false;
+            for (const auto& l : lines) {
+                if (l.j["event"] == "token") {
+                    output = true;
+                }
+                if (l.j["event"] == "keepalive") {
+                    CHECK(!output);
+                    CHECK(l.j["n"] == static_cast<int>(ka.size()) + 1);
+                    ka.push_back(l.j["ms"].get<double>());
+                    CHECK(l.client_ms >= 300.0 * static_cast<double>(ka.size()));
+                }
+            }
+            REQUIRE(ka.size() == 3);
+            for (std::size_t i = 0; i < 3; ++i) {
+                const double due = 300.0 * static_cast<double>(i + 1);
+                CHECK(ka[i] >= due);
+                CHECK(ka[i] < due + slack_ms(100));
+            }
+            CHECK(lines.back().j["event"] == "final");
+        }
+        SUBCASE("parked: headers at the first keep-alive, then a too-long count in-stream") {
+            Bench b(
+                {"context_length=4096",
+                 script(
+                     {{"startup", {{"ready_ms", 500}}},
+                      {"rules", {{{"type", "count"}, {"when", {{"contains", "big"}}}, {"prompt_tokens", 9000}}}}})});
+            auto fixture = serve(b.sched());
+            b.start();
+            TestClient c(fixture->port());
+            const auto t0 = Clock::now();
+            c.send(post({{"prompt", "big"}, {"stream", true}}));
+            const auto r = c.read_response();
+            REQUIRE(r.status == 200);
+            const auto lines = sse_lines(r, t0);
+            REQUIRE(lines.size() == 3);
+            CHECK(lines[0].j["event"] == "headers");
+            CHECK(lines[0].client_ms >= 300);
+            CHECK(lines[0].j["ms"].get<double>() < 300 + slack_ms(100));
+            CHECK(lines[1].j["event"] == "keepalive");
+            CHECK(lines[2].j["event"] == "failure");
+            CHECK(lines[2].j["kind"] == "context_length_exceeded");
+            CHECK(lines[2].j["prompt_tokens"] == 9000);
+        }
+    }
+
+    TEST_CASE("Header rule, non-streaming") {
+        const json kill100{
+            {"when", {{"contains", "die early"}}},
+            {"tokens", {{{"text", "a"}, {"ms", 100}}}},
+            {"actions", {{{"at", 1}, {"signal", "SIGKILL"}}}}};
+        const json kill1000{
+            {"when", {{"contains", "die late"}}},
+            {"tokens", {{{"text", "a"}, {"ms", 1000}}}},
+            {"actions", {{{"at", 1}, {"signal", "SIGKILL"}}}}};
+        Bench b({script(
+            {{"rules",
+              {kill100,
+               kill1000,
+               {{"when", {{"contains", "quick"}}}, {"prefill_ms", 100}},
+               {{"when", {{"contains", "slow"}}}, {"prefill_ms", 1000}}}}})});
+        auto fixture = serve(b.sched());
+        b.ready();
+        {
+            TestClient c(fixture->port());
+            c.send(post({{"prompt", "quick"}}));
+            const auto r = c.read_response();
+            CHECK(r.status == 200);
+            CHECK(r.header("content-length"));
+            CHECK(!r.header("transfer-encoding"));
+            CHECK(ttiom::test::server::body_json(r)["final"] == "stop");
+        }
+        {
+            TestClient c(fixture->port());
+            const auto t0 = Clock::now();
+            c.send(post({{"prompt", "slow"}}));
+            const auto r = c.read_response();
+            CHECK(r.status == 200);
+            CHECK(r.header("transfer-encoding") == "chunked");
+            CHECK(r.complete);
+            REQUIRE(r.chunks.size() == 4);
+            for (std::size_t i = 0; i < 3; ++i) {
+                CHECK(r.chunks[i].data == "\n");
+                const double at = std::chrono::duration<double, std::milli>(r.chunks[i].at - t0).count();
+                CHECK(at >= 300.0 * static_cast<double>(i + 1));
+                CHECK(at < 300.0 * static_cast<double>(i + 1) + slack_ms(100));
+            }
+            CHECK(json::parse(r.body)["final"] == "stop");
+        }
+        {
+            TestClient c(fixture->port());
+            c.send(post({{"prompt", "die late"}}));
+            const auto r = c.read_response();
+            CHECK(r.status == 200);
+            CHECK(!r.complete);
+            CHECK(r.closed);
+        }
+        b.wait_state(EngineState::ready, 2);
+        {
+            TestClient c(fixture->port());
+            c.send(post({{"prompt", "die early"}}));
+            const auto r = c.read_response();
+            CHECK(r.status == 503);
+            CHECK(ttiom::test::server::error_code(r) == "engine_restarting");
+            CHECK(r.header("retry-after") == "10");
+        }
+    }
+
+    TEST_CASE("Health") {
+        const json slow{{"when", {{"contains", "slow"}}}, {"prefill_ms", 2000}};
+        Bench b({"sessions=2", "BOOT", script({{"boots", {{{"rules", {slow}}}, {{"startup", {{"ready_ms", 300}}}}}}})});
+        auto fixture = serve(b.sched(), {"sk-test"});
+        b.ready();
+        Consumer s1(b.sched(), "slow 1"), s2(b.sched(), "slow 2"), s3(b.sched(), "slow 3");
+        Bench::until(
+            [&] { return b.sched().active().running == 2 && b.sched().active().queued == 1; },
+            5s,
+            "not 2 running and 1 queued");
+        const auto health = [&] {
+            TestClient c(fixture->port());
+            c.send(get_health);
+            return c.read_response();
+        };
+        {
+            const auto r = health();
+            CHECK(r.status == 200);
+            CHECK(
+                ttiom::test::server::body_json(r) ==
+                json{{"status", "ready"}, {"sessions", 2}, {"running", 2}, {"queued", 1}});
+        }
+        ::kill(b.sup().pid(), SIGKILL);
+        b.wait_state(EngineState::restarting);
+        {
+            const auto r = health();
+            CHECK(r.status == 503);
+            CHECK(ttiom::test::server::body_json(r)["status"] == "restarting");
+        }
+        b.wait_state(EngineState::ready, 2);
+        const auto r = health();
+        CHECK(r.status == 200);
+        CHECK(ttiom::test::server::body_json(r)["status"] == "ready");
+    }
+
+    TEST_CASE("count()") {
+        Bench b(
+            {"context_length=4096",
+             "input.max_line_bytes=4096",
+             "BOOT",
+             script(
+                 {{"boots",
+                   {{{"rules",
+                      {{{"type", "count"}, {"when", {{"contains", "big"}}}, {"prompt_tokens", 9000}},
+                       {{"type", "count"}, {"when", {{"contains", "crash"}}}, {"delay_ms", 2000}}}}},
+                    json::object()}}})});
+        b.ready();
+        const auto ok = b.sched().count(p::Text{"hello"}, nullptr);
+        REQUIRE(std::holds_alternative<Counted>(ok));
+        CHECK(std::get<Counted>(ok).prompt_tokens > 0);
+        const auto big = b.sched().count(p::Text{"big"}, nullptr);
+        REQUIRE(std::holds_alternative<Failure>(big));
+        CHECK(std::get<Failure>(big).kind == Failure::Kind::context_length_exceeded);
+        CHECK(std::get<Failure>(big).prompt_tokens == 9000);
+        const auto line = b.sched().count(p::Text{std::string(5000, 'y')}, nullptr);
+        REQUIRE(std::holds_alternative<Failure>(line));
+        CHECK(!std::get<Failure>(line).prompt_tokens);
+        // Across a restart: the lost count is sent again after the next ready.
+        std::thread killer([&] {
+            b.wait_sent("count", "crash");
+            ::kill(b.sup().pid(), SIGKILL);
+        });
+        const auto across = b.sched().count(p::Text{"crash"}, nullptr);
+        killer.join();
+        REQUIRE(std::holds_alternative<Counted>(across));
+        CHECK(b.sent("count", "crash").size() == 2);
+    }
+
+    TEST_CASE("Shutdown hooks") {
+        Bench b({"sessions=1", script({{"rules", {{{"when", {{"contains", "long"}}}, {"prefill_ms", 3000}}}}})});
+        b.ready();
+        Consumer a(b.sched(), "long A");
+        Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
+        Consumer w(b.sched(), "wait W");
+        Bench::until([&] { return b.sched().active().queued == 1; }, 5s, "W not queued");
+        b.sched().begin_shutdown();
+        Consumer late(b.sched(), "late");
+        const auto gl = late.wait();
+        REQUIRE(gl.size() == 1);
+        REQUIRE(failure_of(gl[0]) != nullptr);
+        CHECK(failure_of(gl[0])->kind == Failure::Kind::engine_restarting);
+        CHECK(std::holds_alternative<Failure>(b.sched().count(p::Text{"c"}, nullptr)));
+        CHECK(b.sched().fail_all() == 1);
+        for (Consumer* x : {&a, &w}) {
+            const auto g = x->wait();
+            REQUIRE(failure_of(g.back()) != nullptr);
+            CHECK(failure_of(g.back())->kind == Failure::Kind::engine_restarting);
+        }
+        Bench::until([&] { return b.sent("cancel").size() == 1; }, 5s, "no cancel");
+    }
+}

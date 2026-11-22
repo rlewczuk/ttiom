@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <variant>
+
+#include "server/config.hpp"
+#include "server/http_parser.hpp"
+#include "server/log.hpp"
+#include "server/request.hpp"
+#include "server/response.hpp"
+#include "server/router.hpp"
+#include "server/supervisor.hpp"
+#include "ttiom/protocol/event.hpp"
+#include "ttiom/protocol/request.hpp"
+
+// The server's Request FIFO in front of the Supervisor's engine (003-SERVER spec § Scheduler and timing, SCHEDULER
+// spec): arrival checks, parking while the engine is not ready, dispatch of at most `sessions` generates, requeue once
+// after an engine end, cancel on disconnect, the header rule and keep-alive clock, and GET /health.
+namespace ttiom::server {
+
+// HTTP's disconnect signal is the Response itself: only gone() is called, on the consumer's thread.
+using DisconnectSignal = Response;
+
+struct HeadersDue {};  // send the headers now
+struct KeepaliveDue {  // the n-th keep-alive is due (one per next(), the latest when several are)
+    int n = 0;
+};
+struct Counted {
+    std::int64_t prompt_tokens = 0;
+};
+struct Failure {
+    enum class Kind : std::uint8_t { queue_full, queue_timeout, engine_restarting, context_length_exceeded } kind{};
+    std::optional<std::int64_t> prompt_tokens;        // N; none from the line pre-check
+    int context_length = 0;                           // L, from EngineInfo
+    std::int64_t line_bytes = 0, max_line_bytes = 0;  // the line pre-check: B (without '\n') and M
+    std::int64_t queue_max = 0;                       // queue_full: Q
+    double queue_timeout_s = 0;                       // queue_timeout: T
+};
+struct Disconnected {};
+using RequestEvent = std::variant<
+    HeadersDue,
+    KeepaliveDue,
+    Counted,
+    protocol::ProgressEvent,
+    protocol::TokenEvent,
+    protocol::FinalEvent,
+    Failure,
+    Disconnected>;
+
+struct SubmitOptions {
+    bool stream = false;
+    DisconnectSignal* disconnect = nullptr;  // nullptr: never disconnects
+    AccessRecord* access = nullptr;          // queue_ms and id, written by next()
+};
+
+struct SchedulerOptions {
+    std::int64_t queue_max = 64;  // waiting Requests (parked, counting or counted; not sent)
+    ms queue_timeout{0};          // 0: off
+    ms stream_keepalive{15'000}, nonstream_keepalive{60'000}, shutdown_grace{30'000};
+    static SchedulerOptions from(const Config&);
+};
+
+class Handle;
+
+class Scheduler {
+public:
+    Scheduler(SchedulerOptions options, Supervisor& supervisor, Log& log);
+    ~Scheduler();
+    Scheduler(const Scheduler&) = delete;
+    Scheduler& operator=(const Scheduler&) = delete;
+
+    Handle submit(protocol::Generate request, const SubmitOptions& options);  // request.id is ignored
+    // A count outside the FIFO and queue.max, parked like a Request; on the caller's thread.
+    std::variant<Counted, Failure, protocol::FinalEvent, Disconnected> count(
+        protocol::Prompt prompt, DisconnectSignal* disconnect);
+    void on_engine_state(EngineState state, const EngineInfo* info);  // the Supervisor's listener
+    void add_routes(Router& router);                                  // GET /health
+
+    // For run's shutdown sequence.
+    struct Active {
+        std::size_t running = 0, queued = 0;  // sent generates; waiting Requests and counts
+    };
+    void begin_shutdown();  // submit and count → Failure{engine_restarting}; dispatch goes on
+    Active active() const;
+    std::size_t fail_all();  // waiting → Failure; sent → one cancel and Failure; returns how many were cancelled
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+// One Request's events, for one consumer thread. The Scheduler must outlive its Handles.
+class Handle {
+public:
+    Handle(Handle&&) noexcept;
+    Handle& operator=(Handle&&) noexcept;
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    ~Handle();  // cancel() unless ended
+
+    // Blocks until the next event; Final, Failure and Disconnected end the Request (a later call is a logic_error).
+    RequestEvent next();
+    void output_started();  // ends the streaming keep-alives
+    void cancel();          // idempotent: waiting → removed; sent → one engine cancel; next() → Disconnected
+    std::optional<std::int64_t> prompt_tokens() const;
+
+    struct Entry;
+
+private:
+    friend class Scheduler;
+    Handle(std::shared_ptr<Entry> entry, Scheduler::Impl* scheduler);
+    std::shared_ptr<Entry> entry_;
+    Scheduler::Impl* scheduler_ = nullptr;
+};
+
+// The HTTP error of a scheduler-raised Failure (queue_full, queue_timeout, engine_restarting), Retry-After: 10.
+struct ErrorReply {
+    int status = 0;
+    std::string type, code;
+    std::optional<std::string> param;
+    std::string message;
+    Headers headers;
+};
+ErrorReply error_for(const Failure& failure);  // a logic_error for context_length_exceeded
+void send_error(Response& response, const ErrorReply& reply);
+
+}  // namespace ttiom::server

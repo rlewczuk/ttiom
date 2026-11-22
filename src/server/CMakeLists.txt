@@ -10,6 +10,8 @@ add_library(ttiom_server STATIC
         engine_child.cpp
         engine_child.hpp
         http_error.cpp
+        held_response.cpp
+        held_response.hpp
         http_error.hpp
         http_parser.cpp
         http_parser.hpp
@@ -24,6 +26,10 @@ add_library(ttiom_server STATIC
         response.hpp
         router.cpp
         router.hpp
+        run.cpp
+        run.hpp
+        scheduler.cpp
+        scheduler.hpp
         supervisor.cpp
         supervisor.hpp
         tls.cpp

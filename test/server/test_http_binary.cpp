@@ -7,6 +7,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <chrono>
 #include <csignal>
 #include <nlohmann/json.hpp>
@@ -14,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "fake_engine_command.hpp"
 #include "subprocess.hpp"
 #include "test_client.hpp"
 
@@ -44,7 +46,12 @@ std::vector<json> lines_of(const Subprocess::Finished& f) {
 
 TEST_SUITE("http") {
     TEST_CASE("http: binary: ttiom-server listens, answers GET /x with 404 and exits 0 on SIGTERM") {
-        Subprocess p({TTIOM_SERVER_BIN, "--set", "listen.http=127.0.0.1:0"});
+        Subprocess p(
+            {TTIOM_SERVER_BIN,
+             "--set",
+             "listen.http=127.0.0.1:0",
+             "--set",
+             ttiom::test::server::fake_engine_command()});
         p.close_stdin();
         const auto line_opt = p.wait_line(
             Subprocess::Stream::out,
@@ -75,8 +82,10 @@ TEST_SUITE("http") {
         REQUIRE(lines.size() >= 3);
         CHECK(lines[0].at("type") == "config");
         CHECK(lines[1].at("type") == "listening");
-        CHECK(lines[2].at("type") == "access");
-        CHECK(lines[2].at("path") == "/x");
+        const auto access =
+            std::find_if(lines.begin(), lines.end(), [](const json& j) { return j.at("type") == "access"; });
+        REQUIRE(access != lines.end());
+        CHECK(access->at("path") == "/x");
     }
 
     TEST_CASE("http: binary: a port already in use is bind_failed, exit 1") {

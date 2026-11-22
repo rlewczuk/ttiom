@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "fake_engine_command.hpp"
 #include "server/command_line.hpp"
 #include "server/config.hpp"
 #include "spec_keys.hpp"
@@ -71,7 +72,7 @@ Run run_server(const std::vector<std::string>& args) {
 
 // Runs the server until its listening line, then SIGTERM.
 Run run_server_until_listening(const std::vector<std::string>& args) {
-    std::vector<std::string> argv{TTIOM_SERVER_BIN};
+    std::vector<std::string> argv{TTIOM_SERVER_BIN, "--set", ttiom::test::server::fake_engine_command()};
     argv.insert(argv.end(), args.begin(), args.end());
     Subprocess p(argv);
     p.close_stdin();

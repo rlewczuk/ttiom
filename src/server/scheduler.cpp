@@ -1,0 +1,605 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include "server/scheduler.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+#include <vector>
+
+#include "server/http_error.hpp"
+
+namespace ttiom::server {
+
+namespace p = ttiom::protocol;
+using Clock = std::chrono::steady_clock;
+
+namespace {
+
+// The disconnect poll of next() and count() (the Spec's bound is 250 ms).
+constexpr ms disconnect_poll{100};
+
+ms seconds_to_ms(double s) { return ms(std::llround(s * 1000.0)); }
+
+bool ending(const RequestEvent& e) {
+    return std::holds_alternative<p::FinalEvent>(e) || std::holds_alternative<Failure>(e) ||
+           std::holds_alternative<Disconnected>(e);
+}
+
+std::int64_t line_bytes(const std::string& line) {
+    return static_cast<std::int64_t>(line.size()) - (!line.empty() && line.back() == '\n' ? 1 : 0);
+}
+
+}  // namespace
+
+SchedulerOptions SchedulerOptions::from(const Config& c) {
+    SchedulerOptions o;
+    o.queue_max = c.get_int("queue.max");
+    o.queue_timeout = seconds_to_ms(c.get_number("queue.timeout_s"));
+    o.stream_keepalive = seconds_to_ms(c.get_number("stream.keepalive_s"));
+    o.nonstream_keepalive = seconds_to_ms(c.get_number("nonstream.keepalive_s"));
+    o.shutdown_grace = seconds_to_ms(c.get_number("server.shutdown_grace_s"));
+    return o;
+}
+
+// Every field is guarded by the Scheduler's mutex, but `access`, which only the consumer's thread touches.
+struct Handle::Entry {
+    // parked: waiting for ready and its count; counting: its count sent; counted: waiting for a Session; sent: its
+    // generate holds a Session; done: nothing more from the engine is used.
+    enum class Phase : std::uint8_t { parked, counting, counted, sent, done };
+
+    bool is_count = false;  // Scheduler::count(): outside the FIFO
+    bool stream = false;
+    p::Generate request;  // count(): only the prompt
+    DisconnectSignal* disconnect = nullptr;
+    AccessRecord* access = nullptr;
+    Clock::time_point arrival;
+    std::uint64_t seq = 0;  // arrival order
+
+    Phase phase = Phase::parked;
+    std::string count_id, engine_id, next_id;  // next_id: the requeued generate's
+    bool retried = false;                      // the one retry after an engine end is used
+    bool cancel_sent = false;                  // the Scheduler sent the engine a cancel for engine_id
+    bool closed = false;                       // an ending event is queued, or cancelled: nothing more is queued
+    bool cancelled = false;                    // cancel() or a disconnect: next() returns Disconnected
+    bool ended = false;                        // the consumer got its ending event
+    bool output_started = false, headers_sent = false, counted_seen = false;
+    int keepalives = 0;  // the last KeepaliveDue's n
+    std::optional<std::int64_t> prompt_tokens;
+    std::optional<double> queue_ms;
+    std::deque<RequestEvent> events;
+    std::condition_variable cv;
+
+    bool waiting() const { return phase == Phase::parked || phase == Phase::counting || phase == Phase::counted; }
+};
+
+struct Scheduler::Impl {
+    using Entry = Handle::Entry;
+    using EntryPtr = std::shared_ptr<Entry>;
+
+    SchedulerOptions o;
+    Supervisor& sup;
+    Log& log;
+
+    mutable std::mutex mutex;
+    std::deque<EntryPtr> fifo;     // waiting Requests, in arrival order (a requeued one by its arrival)
+    std::vector<EntryPtr> counts;  // waiting count() calls, in arrival order
+    std::set<EntryPtr> running;    // sent generates without a final or EngineEnded
+    EngineState state = EngineState::starting;
+    std::optional<EngineInfo> info;  // from the last ready
+    bool shutting_down = false;
+    std::uint64_t seq = 0;
+
+    Impl(SchedulerOptions options, Supervisor& s, Log& l) : o(options), sup(s), log(l) {}
+
+    Failure failure(Failure::Kind kind) const {
+        Failure f;
+        f.kind = kind;
+        f.context_length = info ? info->context_length : 0;
+        f.queue_max = o.queue_max;
+        f.queue_timeout_s = static_cast<double>(o.queue_timeout.count()) / 1000.0;
+        return f;
+    }
+    bool unavailable() const { return shutting_down || state == EngineState::failed || state == EngineState::stopped; }
+
+    void push(Entry& e, RequestEvent event) {
+        if (e.closed) {
+            return;
+        }
+        e.closed = ending(event);
+        e.events.push_back(std::move(event));
+        e.cv.notify_all();
+    }
+    void remove_waiting(Entry& e) {
+        const auto same = [&](const EntryPtr& x) { return x.get() == &e; };
+        if (e.is_count) {
+            std::erase_if(counts, same);
+        } else {
+            std::erase_if(fifo, same);
+        }
+    }
+    // A waiting Request's end with `f` (or another ending event).
+    void end_waiting(Entry& e, RequestEvent event) {
+        remove_waiting(e);
+        e.phase = Entry::Phase::done;
+        push(e, std::move(event));
+    }
+
+    void cancel(Entry& e) {
+        if (e.ended || e.cancelled) {
+            return;
+        }
+        e.cancelled = true;
+        if (e.waiting()) {
+            remove_waiting(e);
+            e.phase = Entry::Phase::done;  // a pending count's final is ignored
+        } else if (e.phase == Entry::Phase::sent && !e.cancel_sent) {
+            e.cancel_sent = true;
+            sup.cancel(e.engine_id);
+        }
+        e.closed = true;
+        e.cv.notify_all();
+        dispatch();
+    }
+
+    // The line pre-check; false: the entry failed.
+    bool line_fits(Entry& e, const EngineInfo& engine) {
+        std::string line;
+        if (e.is_count) {
+            line = p::serialize(p::Request{p::Count{sup.new_id(), e.request.prompt}});
+        } else {
+            p::Generate g = e.request;
+            g.id = sup.new_id();
+            line = p::serialize(p::Request{g});
+        }
+        const std::int64_t bytes = line_bytes(line);
+        if (bytes <= engine.max_line_bytes) {
+            return true;
+        }
+        Failure f = failure(Failure::Kind::context_length_exceeded);
+        f.line_bytes = bytes;
+        f.max_line_bytes = engine.max_line_bytes;
+        end_waiting(e, f);
+        return false;
+    }
+
+    // Arrival checks for parked Requests, then generates while a Session is free and the head is counted.
+    void dispatch() {
+        if (state != EngineState::ready || !info) {
+            return;
+        }
+        const EngineInfo engine = *info;
+        std::vector<EntryPtr> parked;
+        for (const auto& e : fifo) {
+            if (e->phase == Entry::Phase::parked) {
+                parked.push_back(e);
+            }
+        }
+        for (const auto& e : counts) {
+            if (e->phase == Entry::Phase::parked) {
+                parked.push_back(e);
+            }
+        }
+        std::sort(parked.begin(), parked.end(), [](const EntryPtr& a, const EntryPtr& b) { return a->seq < b->seq; });
+        for (const auto& e : parked) {
+            if (!line_fits(*e, engine)) {
+                continue;
+            }
+            std::string id = sup.new_id();
+            std::string line = p::serialize(p::Request{p::Count{id, e->request.prompt}});
+            e->count_id = id;
+            if (!sup.send(std::move(id), std::move(line), count_sink(e))) {
+                break;
+            }
+            e->phase = Entry::Phase::counting;
+        }
+        while (!fifo.empty() && fifo.front()->phase == Entry::Phase::counted &&
+               std::cmp_less(running.size(), engine.sessions)) {
+            const EntryPtr e = fifo.front();
+            std::string id = e->next_id.empty() ? sup.new_id() : e->next_id;
+            p::Generate g = e->request;
+            g.id = id;
+            if (!sup.send(id, p::serialize(p::Request{g}), generate_sink(e, id))) {
+                e->next_id = id;
+                break;
+            }
+            fifo.pop_front();
+            e->next_id.clear();
+            e->engine_id = std::move(id);
+            e->phase = Entry::Phase::sent;
+            e->queue_ms = std::chrono::duration<double, std::milli>(Clock::now() - e->arrival).count();
+            running.insert(e);
+        }
+    }
+
+    EventSink count_sink(const EntryPtr& entry) {
+        return [this, entry, id = entry->count_id](EngineEvent&& event) {
+            const std::lock_guard lock(mutex);
+            Entry& e = *entry;
+            if (e.phase != Entry::Phase::counting || e.count_id != id) {
+                return;  // removed meanwhile
+            }
+            if (const auto* f = std::get_if<p::FinalEvent>(&event)) {
+                if (f->finish_reason == p::FinishReason::done) {
+                    e.prompt_tokens = f->prompt_tokens;
+                    if (e.is_count) {
+                        end_waiting(e, Counted{f->prompt_tokens});
+                    } else {
+                        e.phase = Entry::Phase::counted;
+                        push(e, Counted{f->prompt_tokens});
+                    }
+                } else if (f->error && f->error->code == p::ErrorCode::context_length_exceeded) {
+                    Failure x = failure(Failure::Kind::context_length_exceeded);
+                    x.prompt_tokens = f->prompt_tokens;
+                    end_waiting(e, x);
+                } else {
+                    end_waiting(e, *f);
+                }
+            } else if (std::holds_alternative<EngineEnded>(event)) {
+                if (e.retried) {
+                    end_waiting(e, failure(Failure::Kind::engine_restarting));
+                } else {
+                    e.retried = true;
+                    e.phase = Entry::Phase::parked;  // counted again after the next ready
+                }
+            }
+            dispatch();
+        };
+    }
+
+    EventSink generate_sink(const EntryPtr& entry, std::string id) {
+        return [this, entry, id = std::move(id)](EngineEvent&& event) {
+            const std::lock_guard lock(mutex);
+            Entry& e = *entry;
+            if (e.phase != Entry::Phase::sent || e.engine_id != id) {
+                return;
+            }
+            const bool dropped = e.cancel_sent || e.closed;
+            if (const auto* f = std::get_if<p::FinalEvent>(&event)) {
+                running.erase(entry);
+                e.phase = Entry::Phase::done;
+                if (!dropped) {
+                    if (f->finish_reason == p::FinishReason::cancel) {  // a cancel the server did not ask for
+                        push(e, failure(Failure::Kind::engine_restarting));
+                    } else {
+                        push(e, *f);
+                    }
+                }
+                dispatch();
+            } else if (const auto* end = std::get_if<EngineEnded>(&event)) {
+                running.erase(entry);
+                if (dropped) {
+                    e.phase = Entry::Phase::done;
+                } else if (!end->admitted && !e.retried) {
+                    e.retried = true;
+                    e.phase = Entry::Phase::counted;
+                    e.next_id = sup.new_id();
+                    log.warning(
+                        "requeued",
+                        "the engine ended before admitting the request; it is sent again",
+                        {{"id", e.engine_id}, {"new_id", e.next_id}});
+                    const auto at =
+                        std::find_if(fifo.begin(), fifo.end(), [&](const EntryPtr& x) { return x->seq > e.seq; });
+                    fifo.insert(at, entry);
+                } else {
+                    e.phase = Entry::Phase::done;
+                    push(e, failure(Failure::Kind::engine_restarting));
+                }
+                dispatch();
+            } else if (!dropped) {
+                if (const auto* progress = std::get_if<p::ProgressEvent>(&event)) {
+                    push(e, *progress);
+                } else if (const auto* token = std::get_if<p::TokenEvent>(&event)) {
+                    push(e, *token);
+                }
+            }
+        };
+    }
+
+    // Disconnect and queue timeout, for next() and count(); the lock is released around gone().
+    void check(std::unique_lock<std::mutex>& lock, Entry& e, Clock::time_point now) {
+        if (!e.cancelled && e.disconnect != nullptr) {
+            lock.unlock();
+            const bool gone = e.disconnect->gone();
+            lock.lock();
+            if (gone) {
+                cancel(e);
+            }
+        }
+        if (!e.cancelled && e.waiting() && o.queue_timeout.count() > 0 && now >= e.arrival + o.queue_timeout) {
+            end_waiting(e, failure(Failure::Kind::queue_timeout));
+            dispatch();
+        }
+    }
+    Clock::time_point wake_at(const Entry& e, Clock::time_point now, Clock::time_point due) const {
+        Clock::time_point at = std::min(now + disconnect_poll, due);
+        if (e.waiting() && o.queue_timeout.count() > 0) {
+            at = std::min(at, e.arrival + o.queue_timeout);
+        }
+        return at;
+    }
+
+    RequestEvent next(Entry& e) {
+        std::unique_lock lock(mutex);
+        if (e.ended) {
+            throw std::logic_error("Handle::next after the Request ended");
+        }
+        const ms interval = e.stream ? o.stream_keepalive : o.nonstream_keepalive;
+        for (;;) {
+            const auto now = Clock::now();
+            check(lock, e, now);
+            if (e.access != nullptr) {
+                if (e.queue_ms) {
+                    e.access->queue_ms = e.queue_ms;
+                }
+                if (!e.engine_id.empty()) {
+                    e.access->id = e.engine_id;
+                }
+            }
+            if (e.cancelled) {
+                e.ended = true;
+                return Disconnected{};
+            }
+            const bool ending_pending = !e.events.empty() && ending(e.events.front());
+            if (!e.headers_sent && !ending_pending && ((e.stream && e.counted_seen) || now >= e.arrival + interval)) {
+                e.headers_sent = true;
+                return HeadersDue{};
+            }
+            const bool keepalives = !e.stream || !e.output_started;
+            const auto due = e.arrival + interval * (e.keepalives + 1);
+            if (e.headers_sent && keepalives && now >= due) {
+                e.keepalives = static_cast<int>((now - e.arrival) / interval);
+                return KeepaliveDue{e.keepalives};
+            }
+            if (!e.events.empty()) {
+                RequestEvent event = std::move(e.events.front());
+                e.events.pop_front();
+                if (std::holds_alternative<Counted>(event)) {
+                    e.counted_seen = true;
+                }
+                e.ended = ending(event);
+                return event;
+            }
+            const auto wake = (e.headers_sent && !keepalives) ? Clock::time_point::max() : due;
+            e.cv.wait_until(lock, wake_at(e, now, wake));
+        }
+    }
+
+    std::variant<Counted, Failure, p::FinalEvent, Disconnected> count(const EntryPtr& entry) {
+        Entry& e = *entry;
+        std::unique_lock lock(mutex);
+        if (unavailable()) {
+            return failure(Failure::Kind::engine_restarting);
+        }
+        e.seq = ++seq;
+        counts.push_back(entry);
+        dispatch();
+        for (;;) {
+            const auto now = Clock::now();
+            check(lock, e, now);
+            if (e.cancelled) {
+                return Disconnected{};
+            }
+            if (!e.events.empty()) {
+                RequestEvent event = std::move(e.events.front());
+                e.events.pop_front();
+                if (auto* c = std::get_if<Counted>(&event)) {
+                    return *c;
+                }
+                if (auto* f = std::get_if<Failure>(&event)) {
+                    return *f;
+                }
+                if (auto* f = std::get_if<p::FinalEvent>(&event)) {
+                    return std::move(*f);
+                }
+                continue;
+            }
+            e.cv.wait_until(lock, wake_at(e, now, Clock::time_point::max()));
+        }
+    }
+};
+
+// ---- Handle ----
+
+Handle::Handle(std::shared_ptr<Entry> entry, Scheduler::Impl* scheduler) :
+    entry_(std::move(entry)), scheduler_(scheduler) {}
+Handle::Handle(Handle&& other) noexcept :
+    entry_(std::move(other.entry_)), scheduler_(std::exchange(other.scheduler_, nullptr)) {}
+Handle& Handle::operator=(Handle&& other) noexcept {
+    if (this != &other) {
+        cancel();
+        entry_ = std::move(other.entry_);
+        scheduler_ = std::exchange(other.scheduler_, nullptr);
+    }
+    return *this;
+}
+Handle::~Handle() { cancel(); }
+
+RequestEvent Handle::next() { return scheduler_->next(*entry_); }
+
+void Handle::output_started() {
+    const std::lock_guard lock(scheduler_->mutex);
+    entry_->output_started = true;
+}
+
+void Handle::cancel() {
+    if (!entry_ || scheduler_ == nullptr) {
+        return;
+    }
+    const std::lock_guard lock(scheduler_->mutex);
+    scheduler_->cancel(*entry_);
+}
+
+std::optional<std::int64_t> Handle::prompt_tokens() const {
+    const std::lock_guard lock(scheduler_->mutex);
+    return entry_->prompt_tokens;
+}
+
+// ---- Scheduler ----
+
+Scheduler::Scheduler(SchedulerOptions options, Supervisor& supervisor, Log& log) :
+    impl_(std::make_unique<Impl>(options, supervisor, log)) {}
+Scheduler::~Scheduler() = default;
+
+Handle Scheduler::submit(protocol::Generate request, const SubmitOptions& options) {
+    auto e = std::make_shared<Handle::Entry>();
+    e->stream = options.stream;
+    e->request = std::move(request);
+    e->request.id.clear();
+    e->disconnect = options.disconnect;
+    e->access = options.access;
+    e->arrival = Clock::now();
+    const std::lock_guard lock(impl_->mutex);
+    e->seq = ++impl_->seq;
+    if (impl_->unavailable()) {
+        e->phase = Handle::Entry::Phase::done;
+        impl_->push(*e, impl_->failure(Failure::Kind::engine_restarting));
+    } else if (std::cmp_greater_equal(impl_->fifo.size(), impl_->o.queue_max)) {
+        e->phase = Handle::Entry::Phase::done;
+        impl_->push(*e, impl_->failure(Failure::Kind::queue_full));
+    } else {
+        impl_->fifo.push_back(e);
+        impl_->dispatch();
+    }
+    return {std::move(e), impl_.get()};
+}
+
+std::variant<Counted, Failure, protocol::FinalEvent, Disconnected> Scheduler::count(
+    protocol::Prompt prompt, DisconnectSignal* disconnect) {
+    auto e = std::make_shared<Handle::Entry>();
+    e->is_count = true;
+    e->request.prompt = std::move(prompt);
+    e->disconnect = disconnect;
+    e->arrival = Clock::now();
+    auto result = impl_->count(e);
+    const std::lock_guard lock(impl_->mutex);
+    impl_->remove_waiting(*e);
+    e->phase = Handle::Entry::Phase::done;  // a late final is ignored
+    return result;
+}
+
+void Scheduler::on_engine_state(EngineState state, const EngineInfo* info) {
+    const std::lock_guard lock(impl_->mutex);
+    impl_->state = state;
+    if (state == EngineState::ready && info != nullptr) {
+        impl_->info = *info;
+    }
+    impl_->dispatch();
+}
+
+void Scheduler::add_routes(Router& router) {
+    router.add("GET", "/health", [this](const Request&, Response& response) {
+        nlohmann::ordered_json body;
+        int status = 503;
+        {
+            const std::lock_guard lock(impl_->mutex);
+            const char* name = "starting";
+            switch (impl_->state) {
+                case EngineState::starting: name = "starting"; break;
+                case EngineState::ready:
+                    name = "ready";
+                    status = 200;
+                    break;
+                case EngineState::restarting: name = "restarting"; break;
+                case EngineState::failed:
+                case EngineState::stopped: name = "failed"; break;
+            }
+            body["status"] = name;
+            body["sessions"] = impl_->info ? impl_->info->sessions : 0;
+            body["running"] = impl_->running.size();
+            body["queued"] = impl_->fifo.size();
+        }
+        response.send(status, "application/json", body.dump());
+    });
+}
+
+void Scheduler::begin_shutdown() {
+    const std::lock_guard lock(impl_->mutex);
+    impl_->shutting_down = true;
+}
+
+Scheduler::Active Scheduler::active() const {
+    const std::lock_guard lock(impl_->mutex);
+    return {impl_->running.size(), impl_->fifo.size() + impl_->counts.size()};
+}
+
+std::size_t Scheduler::fail_all() {
+    const std::lock_guard lock(impl_->mutex);
+    const Failure f = impl_->failure(Failure::Kind::engine_restarting);
+    for (const auto& e : impl_->fifo) {
+        e->phase = Handle::Entry::Phase::done;
+        impl_->push(*e, f);
+    }
+    impl_->fifo.clear();
+    for (const auto& e : impl_->counts) {
+        e->phase = Handle::Entry::Phase::done;
+        impl_->push(*e, f);
+    }
+    impl_->counts.clear();
+    std::size_t cancelled = 0;
+    for (const auto& e : impl_->running) {
+        if (e->cancel_sent || e->closed) {
+            continue;
+        }
+        e->cancel_sent = true;
+        impl_->sup.cancel(e->engine_id);
+        impl_->push(*e, f);
+        ++cancelled;
+    }
+    return cancelled;
+}
+
+// ---- errors ----
+
+ErrorReply error_for(const Failure& failure) {
+    ErrorReply r;
+    r.headers = {{"Retry-After", "10"}};
+    switch (failure.kind) {
+        case Failure::Kind::queue_full:
+            r.status = 429;
+            r.type = "requests";
+            r.code = "rate_limit_exceeded";
+            r.message =
+                "The server's queue is full (queue.max " + std::to_string(failure.queue_max) + "); retry later.";
+            break;
+        case Failure::Kind::queue_timeout: {
+            std::ostringstream t;
+            t << failure.queue_timeout_s;
+            r.status = 503;
+            r.type = "server_error";
+            r.code = "server_is_overloaded";
+            r.message = "Waited longer than queue.timeout_s (" + t.str() + " s) in the server's queue; retry later.";
+            break;
+        }
+        case Failure::Kind::engine_restarting:
+            r.status = 503;
+            r.type = "server_error";
+            r.code = "engine_restarting";
+            r.message = "The engine is restarting; retry later.";
+            break;
+        case Failure::Kind::context_length_exceeded:
+            throw std::logic_error("error_for: context_length_exceeded is GENERATION's");
+    }
+    return r;
+}
+
+void send_error(Response& response, const ErrorReply& reply) {
+    error_response(
+        response,
+        reply.status,
+        reply.type,
+        reply.code,
+        reply.param ? std::optional<std::string_view>(*reply.param) : std::nullopt,
+        reply.message,
+        reply.headers);
+}
+
+}  // namespace ttiom::server

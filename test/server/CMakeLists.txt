@@ -18,8 +18,10 @@ target_link_libraries(ttiom_fake_engine PRIVATE ttiom_protocol nlohmann_json::nl
 
 # The server's tests (003-SERVER), one executable shared by every server Sub-issue.
 add_executable(test_server
+        fake_engine_command.hpp
         handler_probe.hpp
         http_fixture.hpp
+        scheduler_route.hpp
         spec_keys.hpp
         test_client.cpp
         test_client.hpp
@@ -34,6 +36,8 @@ add_executable(test_server
         test_http_server.cpp
         test_http_writers.cpp
         test_log.cpp
+        test_run.cpp
+        test_scheduler.cpp
         test_tls.cpp
         tls_cert.cpp
         tls_cert.hpp
@@ -70,6 +74,8 @@ ttiom_add_test(NAME host_server_http COMMAND test_server --test-suite=http LABEL
 ttiom_add_test(NAME host_fake_engine COMMAND test_server --test-suite=fake_engine LABEL host)
 ttiom_add_test(NAME host_server_tls COMMAND test_server --test-suite=tls LABEL host)
 ttiom_add_test(NAME host_server_supervisor COMMAND test_server --test-suite=supervisor LABEL host)
-# Its timing bounds go through slack(), which sanitizer builds (TTIOM_TEST_TIMEOUT_FACTOR 3) must widen too.
-set_property(TEST host_server_supervisor APPEND PROPERTY ENVIRONMENT
+ttiom_add_test(NAME host_server_scheduler COMMAND test_server --test-suite=scheduler LABEL host)
+ttiom_add_test(NAME host_server_run COMMAND test_server --test-suite=run LABEL host)
+# Their timing bounds go through slack(), which sanitizer builds (TTIOM_TEST_TIMEOUT_FACTOR 3) must widen too.
+set_property(TEST host_server_supervisor host_server_scheduler host_server_run APPEND PROPERTY ENVIRONMENT
         "TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}")

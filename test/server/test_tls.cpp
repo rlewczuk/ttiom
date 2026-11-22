@@ -26,6 +26,7 @@
 #include <thread>
 #include <vector>
 
+#include "fake_engine_command.hpp"
 #include "handler_probe.hpp"
 #include "http_fixture.hpp"
 #include "server/config.hpp"
@@ -599,6 +600,8 @@ TEST_SUITE("tls") {
         const TestCert cert = make_test_cert(dir);
         Subprocess p(
             {TTIOM_SERVER_BIN,
+             "--set",
+             ttiom::test::server::fake_engine_command(),
              "--set",
              "listen.http=127.0.0.1:0",
              "--set",

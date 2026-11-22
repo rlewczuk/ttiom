@@ -594,6 +594,9 @@ TEST_CASE("Ring copy: Session 2's ring into the chunk ring and back, the other S
     }
 }
 
+// Carries the binary's one stack open (layers 2, 20, 24 at 4 Sessions, shared with Logits and Chunk): 4.9 s quiet
+// (load 3-7, io full avg60 3.5-4.8), 4.9-5.1 s at io 6-44; 13.3 s at load 1.9-12, io 46. No faster version keeps the
+// three cases' coverage (Issue 005-SSD-STREAMING/HOST-TIER/REPLICAS/DENSE-ROWS-COMPRESSOR-13S).
 TEST_CASE("Compressor: layer 2's compressed rows, index keys and state slots of each Session are those alone") {
     LayerStack& st = stack();
     for (int s = 0; s < kSessions; ++s) {

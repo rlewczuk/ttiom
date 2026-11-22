@@ -517,11 +517,13 @@ private:
             } else {
                 splitter.push(std::string_view(buf.data(), static_cast<std::size_t>(n)), lines);
             }
+            // One lock for all the lines of a read: at step_ms 0 the step loop holds the lock across its steps, so
+            // a line handed over under a lock of its own may come only after the steps (and a throw) have run.
+            const std::lock_guard lock(mutex_);
             for (const p::Line& line : lines) {
                 if (opt_.transcript != nullptr) {
                     opt_.transcript->write({{"line", line.text}});
                 }
-                const std::lock_guard lock(mutex_);
                 if (!stop_) {
                     handle_locked(line);
                 }

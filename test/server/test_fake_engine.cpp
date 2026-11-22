@@ -6,6 +6,8 @@
 // with >= 3x slack times TTIOM_TEST_TIMEOUT_FACTOR.
 
 #include <doctest/doctest.h>
+#include <pthread.h>
+#include <sched.h>
 #include <sys/wait.h>
 
 #include <algorithm>
@@ -16,6 +18,7 @@
 #include <fstream>
 #include <functional>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -168,6 +171,31 @@ long index_of(const std::vector<json>& lines, const std::string& type, const std
     }
     return -1;
 }
+
+// Pins the calling thread to the last CPU of its affinity while alive, so a process spawned meanwhile inherits it.
+class PinnedToOneCpu {
+public:
+    PinnedToOneCpu() {
+        REQUIRE(pthread_getaffinity_np(pthread_self(), sizeof saved_, &saved_) == 0);
+        int last = -1;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &saved_)) {
+                last = c;
+            }
+        }
+        REQUIRE(last >= 0);
+        cpu_set_t one;
+        CPU_ZERO(&one);
+        CPU_SET(last, &one);
+        REQUIRE(pthread_setaffinity_np(pthread_self(), sizeof one, &one) == 0);
+    }
+    ~PinnedToOneCpu() { pthread_setaffinity_np(pthread_self(), sizeof saved_, &saved_); }
+    PinnedToOneCpu(const PinnedToOneCpu&) = delete;
+    PinnedToOneCpu& operator=(const PinnedToOneCpu&) = delete;
+
+private:
+    cpu_set_t saved_{};
+};
 
 void check_failure_finals(const Run& r, int code, const std::string& error) {
     CHECK(r.f.exit_code == code);
@@ -345,6 +373,28 @@ TEST_SUITE("fake_engine") {
         CHECK(warnings[0]["code"] == "promotion_failed");
         CHECK(warnings[0]["message"] == "fake.warn_at_step 1");
         CHECK(r.of(Stream::out, "token", "a").size() == 3);  // step 0: the chunk (token 1 with it), token j: step j - 1
+    }
+
+    TEST_CASE("the lines of one write are handed over together: throw_at_step 2, step_ms 0, finals of a and b") {
+        // At step_ms 0 the step loop runs steps 0-2 and the throw without releasing the lock; were b handed over
+        // under a lock of its own, the loop could take the lock between a and b and write a's final only. Pinned to
+        // one CPU that happened in ~40 % of runs, so 20 runs miss it with p < 1e-4.
+        for (int i = 0; i < 20; ++i) {
+            CAPTURE(i);
+            std::optional<Fake> f;
+            {
+                const PinnedToOneCpu pin;
+                f.emplace(std::vector<std::string>{"fake.throw_at_step=2"});
+            }
+            f->wait(Stream::err, "ready");
+            json a = generate("a", "hi");
+            json b = generate("b", "hi");
+            for (json* g : {&a, &b}) {
+                g->update({{"ignore_eos", true}, {"max_tokens", 1000}});  // as the conformance driver's endless()
+            }
+            f->send_raw(a.dump() + "\n" + b.dump() + "\n");
+            check_failure_finals(f->finish(), 4, "backend_error");
+        }
     }
 
     TEST_CASE("fake.hang_at_step with step_timeout_ms 300: exit 5 after the timeout") {

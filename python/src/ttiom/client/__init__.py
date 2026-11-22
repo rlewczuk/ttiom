@@ -430,7 +430,8 @@ class Engine:
         return Generation(self, request, timeout)
 
     def complete(self, text: str | None = None, tokens: Iterable[int] | None = None, *, timeout=None, **kwargs):
-        """generate's arguments; drains it. text is cut just before the first stop_text."""
+        """generate's arguments; drains it. text is the join of the token texts: the engine trims it at a stop
+        string."""
         deadline = _deadline(timeout)
         generation = self.generate(text, tokens, **kwargs)
         try:
@@ -439,12 +440,8 @@ class Engine:
         except TimeoutError:
             self._abandon(generation._request)
             raise
-        final = generation.final
-        pieces = "".join(t.text for t in generation.tokens)
-        stop_text = final.get("stop_text")
-        if stop_text and (at := pieces.find(stop_text)) >= 0:
-            pieces = pieces[:at]
-        return Completion([t.token for t in generation.tokens], pieces, final)
+        text = "".join(t.text for t in generation.tokens)
+        return Completion([t.token for t in generation.tokens], text, generation.final)
 
     def score(self, tokens: Iterable[int], id: str | None = None, timeout: float | None = None) -> Score:  # noqa: A002
         deadline = _deadline(timeout)

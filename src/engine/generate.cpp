@@ -17,6 +17,7 @@
 #include "engine/prompt_check.hpp"
 #include "engine/request.hpp"
 #include "engine/scheduler.hpp"
+#include "ttiom/protocol/stop.hpp"
 
 namespace ttiom::engine::detail {
 
@@ -24,23 +25,6 @@ namespace {
 
 double ms_between(Clock::time_point a, Clock::time_point b) {
     return std::chrono::duration<double, std::milli>(b - a).count();
-}
-
-// The stop string whose match ends first in `text`, ties by request order. A match must end past `old_len`, since
-// the text before held none: each search starts at old_len − |s| + 1.
-std::optional<std::string> find_stop(
-    const std::vector<std::string>& stops, const std::string& text, std::size_t old_len) {
-    std::optional<std::string> best;
-    std::size_t best_end = 0;
-    for (const std::string& s : stops) {
-        const std::size_t from = old_len + 1 > s.size() ? old_len + 1 - s.size() : 0;
-        const std::size_t at = text.find(s, from);
-        if (at != std::string::npos && (!best || at + s.size() < best_end)) {
-            best = s;
-            best_end = at + s.size();
-        }
-    }
-    return best;
 }
 
 class Generate final : public Runner {
@@ -75,6 +59,7 @@ public:
         max_tokens_ = q.max_tokens.value_or(limit_ - n);
         split_ = split_prompt(n, r_.chunk_tokens(), r_.sessions());
         decoder_ = r_.codec.decoder();
+        stop_.emplace(q.stop);
         progress();  // admitted; fail() during the prefill reports the prompt length
         return true;
     }
@@ -142,32 +127,33 @@ public:
         const Request& q = r_.request;
         const std::int32_t id = *sampled;
         previous_ = id;
+        const bool special = r_.codec.is_special(id);
         std::string piece = decoder_->push(id);
-        const std::size_t old_len = text_.size();
-        text_ += piece;
         ++r_.completion_tokens;
 
+        // The trim at stop strings (docs/ENGINE-JSONL.md § Stop strings and held text): EOS wins, after the held
+        // text; at a match the decoder's held bytes are dropped; at length the held text and bytes come out.
         std::optional<protocol::FinishReason> reason;
         std::optional<std::string> stop_text;
+        std::string text;
         if (id == r_.info.eos && !q.ignore_eos) {
             reason = protocol::FinishReason::stop;
-        } else if (const auto s = piece.empty() ? std::nullopt : find_stop(q.stop, text_, old_len)) {
-            reason = protocol::FinishReason::stop;
-            stop_text = *s;
-        } else if (r_.completion_tokens == max_tokens_ || r_.prompt_tokens + r_.completion_tokens == limit_) {
-            reason = protocol::FinishReason::length;
-        }
-        if (reason) {
-            piece += decoder_->flush();
+            text = stop_->release() + piece + decoder_->flush();
+        } else {
+            protocol::StopMatcher::Step step = stop_->push(piece, special);
+            text = std::move(step.text);
+            if (step.stop) {
+                reason = protocol::FinishReason::stop;
+                stop_text = std::move(step.stop);
+            } else if (r_.completion_tokens == max_tokens_ || r_.prompt_tokens + r_.completion_tokens == limit_) {
+                reason = protocol::FinishReason::length;
+                text += stop_->release() + decoder_->flush();
+            }
         }
         const auto now = Clock::now();
         r_.timings.decode_ms = ms_between(decode_start_, now);
         r_.publish({protocol::TokenEvent{
-            .id = q.id,
-            .token = id,
-            .text = std::move(piece),
-            .ms = ms_between(last_event_, now),
-            .special = r_.codec.is_special(id)}});
+            .id = q.id, .token = id, .text = std::move(text), .ms = ms_between(last_event_, now), .special = special}});
         last_event_ = now;
         state_ = State::decode;
         if (reason) {
@@ -192,7 +178,7 @@ private:
     std::size_t next_chunk_ = 0, fed_ = 0;
     Sampling sampling_;
     std::unique_ptr<PieceDecoder> decoder_;
-    std::string text_;  // the pieces pushed so far, without the final flush (decision 7)
+    std::optional<protocol::StopMatcher> stop_;  // built in start()
     std::int32_t previous_ = 0;
     Clock::time_point decode_start_, last_event_;
 };

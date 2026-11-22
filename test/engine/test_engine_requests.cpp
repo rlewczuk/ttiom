@@ -257,6 +257,33 @@ double parts_ms(const json& p) {
     return sum;
 }
 
+// The texts of `id`'s token events, in order.
+std::vector<std::string> texts(const Lines& out, const std::string& id) {
+    std::vector<std::string> t;
+    for (const json& e : of(out, "token", id)) {
+        t.push_back(e.at("text").get<std::string>());
+    }
+    return t;
+}
+
+// The first n ids are printable ASCII bytes, one character each.
+bool printable(const Ids& ids, std::size_t n) {
+    return std::all_of(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(n), [](std::int32_t id) {
+        return id >= 3 + 32 && id < 3 + 127;
+    });
+}
+
+// A request stopped at `stop`: its token texts join to the unstopped text before the stop's first occurrence, and
+// no event contains the stop.
+void check_trimmed(const Lines& out, const std::string& id, const std::string& unstopped, const std::string& stop) {
+    const std::size_t at = unstopped.find(stop);
+    REQUIRE(at != std::string::npos);
+    CHECK(token_text(out, id) == unstopped.substr(0, at));
+    for (const std::string& t : texts(out, id)) {
+        CHECK(t.find(stop) == std::string::npos);
+    }
+}
+
 }  // namespace
 
 TEST_SUITE("requests") {
@@ -705,6 +732,26 @@ TEST_SUITE("requests") {
                 CHECK(e.at("special") == true);
             }
         }
+        {
+            // The engine passes the flag to the stop matcher: a special piece is never searched, so a stop of its
+            // text never matches, and each event carries the piece whole.
+            EngineHarness h({"fake.eos_after=0"});
+            const Lines out = serve(
+                h,
+                {gen(
+                    "a",
+                    {{"text", "x"},
+                     {"temperature", 0},
+                     {"ignore_eos", true},
+                     {"max_tokens", 5},
+                     {"stop", {"<｜end▁of▁sentence｜>"}}})});
+            const std::vector<std::string> t = texts(out, "a");
+            REQUIRE(t.size() == 5);
+            for (const std::string& e : t) {
+                CHECK(e.ends_with("<｜end▁of▁sentence｜>"));
+            }
+            CHECK(of(out, "final", "a")[0].at("finish_reason") == "length");
+        }
     }
 
     TEST_CASE("bad requests: an arrival reject's final reports the request's seed, or one drawn at arrival") {
@@ -803,15 +850,15 @@ TEST_SUITE("requests") {
     }
 
     TEST_CASE("ending: a stop string spanning the 3rd and 4th tokens ends the run after the 4th") {
-        // The prompt whose greedy tokens 1-4 are printable ASCII, so each piece is one character.
+        // The prompt whose greedy tokens 1-4 are printable ASCII, so each piece is one character, with tokens 1-2
+        // neither the stop's first character nor "never"'s, so neither is held.
         Ids prompt;
         for (char c = 'a'; c <= 'z' && prompt.empty(); ++c) {
             const Ids p = bytes(std::string("stop ") + c);
             const Ids ids = expected_ids(p, 8, greedy, -1);
             const std::string text = decode({ids.begin(), ids.begin() + 4});
-            const bool printable =
-                std::all_of(ids.begin(), ids.begin() + 4, [](std::int32_t id) { return id >= 3 + 32 && id < 3 + 127; });
-            if (printable && text.find(text.substr(2, 2)) == 2) {
+            if (printable(ids, 4) && text.find(text.substr(2, 2)) == 2 &&
+                text.find_first_of(std::string{text[2], 'n'}) == 2) {
                 prompt = p;
             }
         }
@@ -822,9 +869,59 @@ TEST_SUITE("requests") {
         const Lines out = serve(
             h, {gen("a", {{"tokens", prompt}, {"temperature", 0}, {"stop", {"never", stop}}, {"max_tokens", 8}})});
         CHECK(token_ids(out, "a") == Ids(ids.begin(), ids.begin() + 4));
+        CHECK(texts(out, "a") == std::vector<std::string>{decode({ids[0]}), decode({ids[1]}), "", ""});
+        check_trimmed(out, "a", decode(ids), stop);
         const json f = of(out, "final", "a")[0];
         CHECK(f.at("finish_reason") == "stop");
         CHECK(f.at("stop_text") == stop);
+    }
+
+    TEST_CASE("stop: a held prefix that fails comes out with the next token, the held tail at length") {
+        // Greedy tokens 1-4 printable, token 3's character not among tokens 1-2 and not token 4's; `x` a printable
+        // character absent from the 8 tokens' text, so a stop of a character plus `x` is only ever held, never matched.
+        Ids prompt;
+        for (char c = 'a'; c <= 'z' && prompt.empty(); ++c) {
+            for (char d = 'a'; d <= 'z' && prompt.empty(); ++d) {
+                const Ids p = bytes(std::string("stop ") + c + d);
+                const Ids ids = expected_ids(p, 8, greedy, -1);
+                const std::string text = decode(ids);
+                if (printable(ids, 4) && text.find(text[2]) == 2 && text[3] != text[2]) {
+                    prompt = p;
+                }
+            }
+        }
+        REQUIRE_FALSE(prompt.empty());
+        const Ids ids = expected_ids(prompt, 8, greedy, -1);
+        const std::string text = decode(ids);
+        char x = '!';
+        while (text.find(x) != std::string::npos) {
+            ++x;
+        }
+        REQUIRE(x < 127);
+        {
+            EngineHarness h({"fake.eos_after=-1"});
+            const std::string stop = text.substr(2, 1) + x;
+            const Lines out =
+                serve(h, {gen("a", {{"tokens", prompt}, {"temperature", 0}, {"stop", {stop}}, {"max_tokens", 8}})});
+            const std::vector<std::string> t = texts(out, "a");
+            REQUIRE(t.size() == 8);
+            CHECK(t[0] == decode({ids[0]}));
+            CHECK(t[1] == decode({ids[1]}));
+            CHECK(t[2].empty());
+            CHECK(t[3] == decode({ids[2], ids[3]}));
+            CHECK(token_text(out, "a") == text);
+            CHECK(of(out, "final", "a")[0].at("finish_reason") == "length");
+        }
+        {
+            constexpr std::size_t n = 4;  // tokens 1-n are one character each
+            EngineHarness h({"fake.eos_after=-1"});
+            const std::string stop = text.substr(n - 1, 1) + x;
+            const Lines out =
+                serve(h, {gen("a", {{"tokens", prompt}, {"temperature", 0}, {"stop", {stop}}, {"max_tokens", n}})});
+            CHECK(texts(out, "a").size() == n);
+            CHECK(token_text(out, "a") == decode({ids.begin(), ids.begin() + n}));
+            CHECK(of(out, "final", "a")[0].at("finish_reason") == "length");
+        }
     }
 
     TEST_CASE("reproducible mode: greedy with seed 0, one sampling_overridden, blocking load before ready, no save") {

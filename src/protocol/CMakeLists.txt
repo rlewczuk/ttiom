@@ -7,10 +7,12 @@ add_library(ttiom_protocol STATIC
         event.cpp
         line_splitter.cpp
         request.cpp
+        stop.cpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/protocol/event.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/protocol/line_splitter.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/protocol/request.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/protocol/version.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/protocol/stop.hpp
 )
 
 target_include_directories(ttiom_protocol

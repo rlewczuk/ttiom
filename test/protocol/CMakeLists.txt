@@ -11,6 +11,7 @@ add_executable(test_protocol
         test_line_splitter.cpp
         test_never_throws.cpp
         test_request.cpp
+        test_stop.cpp
 )
 
 target_link_libraries(test_protocol

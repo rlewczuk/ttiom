@@ -22,15 +22,25 @@ def engine(engine_bin):
         assert engine.close(timeout=T) == 0
 
 
-@pytest.fixture(scope="module")
-def raw(engine_bin):
-    """The engine's own token events for PROMPT, from a run without the client."""
-    line = json.dumps({"type": "generate", "id": "raw", **PROMPT})
+def _raw_tokens(engine_bin, **fields):
+    line = json.dumps({"type": "generate", "id": "raw", **PROMPT, **fields})
     run = subprocess.run(
         [engine_bin, "--fake-backend"], input=line + "\n", capture_output=True, text=True, timeout=T, check=True
     )
     events = [json.loads(out) for out in run.stdout.splitlines()]
     return [e for e in events if e["type"] == "token"]
+
+
+@pytest.fixture(scope="module")
+def raw(engine_bin):
+    """The engine's own token events for PROMPT, from a run without the client."""
+    return _raw_tokens(engine_bin)
+
+
+@pytest.fixture(scope="module")
+def raw_stop(engine_bin):
+    """The engine's own token events for PROMPT with stop [STOP]."""
+    return _raw_tokens(engine_bin, stop=[STOP])
 
 
 def test_complete_matches_raw_token_events(engine, raw):
@@ -40,16 +50,17 @@ def test_complete_matches_raw_token_events(engine, raw):
     assert done.final["finish_reason"] == "length" and done.final["completion_tokens"] == len(raw)
 
 
-def test_complete_cuts_text_before_stop(engine, raw):
+def test_complete_text_ends_before_stop(engine, raw, raw_stop):
     text = "".join(e["text"] for e in raw)
     at = text.index(STOP)
     assert 0 < at < len(text) - 1
     done = engine.complete(**PROMPT, stop=[STOP], timeout=T)
     assert done.final["finish_reason"] == "stop" and done.final["stop_text"] == STOP
-    assert done.text == text[:at]
+    # The engine trims its own token events; the client joins them as they are.
+    assert "".join(e["text"] for e in raw_stop) == text[:at] == done.text
     # The tokens are kept whole: up to the one whose text completed the stop string.
     n = next(i for i in range(len(raw)) if STOP in "".join(e["text"] for e in raw[: i + 1])) + 1
-    assert done.tokens == [e["token"] for e in raw[:n]]
+    assert done.tokens == [e["token"] for e in raw_stop] == [e["token"] for e in raw[:n]]
 
 
 def test_generate_iterates_tokens_then_final(engine, raw):

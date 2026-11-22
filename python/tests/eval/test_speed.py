@@ -69,6 +69,7 @@ def test_report_tree_and_history(one):
     [line] = (tmp / "data" / "eval" / "history.jsonl").read_text().splitlines()
     h = json.loads(line)
     assert h["kind"] == "speed"
+    assert (h["engines"], h["fake"]) == (1, True) and isinstance(h["wall_s"], int) and h["wall_s"] >= 0
     assert summary["out"] == str(out) == h["out"]
     assert h["headline"] == {k: c["results"][k] for k in ("prefill_tok_s", "decode_tok_s_median")}
     md = (out / "summary.md").read_text()

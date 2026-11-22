@@ -258,6 +258,8 @@ def test_abba_speed_end_to_end(engine_bin, tmp_path, monkeypatch, quiet_machine,
     assert any(line.startswith("- arm B: ") and "host.decode_spin_us=5000" in line for line in md)
     history = _history(tmp_path)
     assert [h["kind"] for h in history] == ["speed"] * 4 + ["abba"]
+    assert [(h["engines"], h["fake"]) for h in history] == [(1, True)] * 4 + [(4, True)]
+    assert all(isinstance(h["wall_s"], int) and h["wall_s"] >= 0 for h in history)
     assert set(history[-1]["headline"]) == {"decode_tok_s_median", "prefill_tok_s"}
     assert set(history[-1]["headline"]["prefill_tok_s"]) == {"gain", "noise", "beyond_noise"}
 

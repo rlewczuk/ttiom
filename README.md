@@ -202,6 +202,7 @@ uv run --project python ttiom-eval speed --timeout 1350     # ≈ 4 min
 - `quality --configs NAME,…` runs only the named configurations (`default`, `cpu-repro`; default both).
 - `batch-speed --sessions N,…` runs only the named Session counts (1, 8, 32; default all).
 - `abba --kind speed|batch-speed|quality [--rounds N] [--a K=V]… [--b K=V]…` runs the kind as A, B, B, A per round (each a fresh cold engine; `--a-engine`, `--b-engine`, `--a-model-dir`, `--b-model-dir` per arm) and reports each run and the paired `gain` of B over A with the same-arm `noise` (`docs/PERF.md` § [A-B-B-A runner](docs/PERF.md#a-b-b-a-runner-abba)).
+- `matrix [--cores 8,16] [--caps 64,128,default] [--host-forms iq2_xs,mxfp4] [--kinds …] [--cells C:CAP:FORM,…] [--speed-runs N] [--dry-run]` runs `speed`, `batch-speed` and `quality` in every cell of cores × cap × Host Form (each its own `--cold` kind report under `<out>/<cell>/<kind>/`), resumes an existing `--out`, and writes one row per cell (`docs/PERF.md` § [Matrix driver](docs/PERF.md#matrix-driver-matrix)); `--dry-run` prints the plan, its engine count and an estimate.
 
 **Results** (PERF's Acceptance runs, 2026-11-12). ttiom `d73b56491637` (`ttiom_commit`), tt-metal `ttiom/main` `21dfb03a74` (`tt_metal_commit`); RelWithDebInfo build of ttiom on the RelWithDebInfo `tt-metalium` packages; AMD Ryzen 9 9950X, 186 GiB, PCIe 16.0 GT/s x4, `memlock_ok` true. Targets: prefill ≥ 50 tok/s, decode ≥ 10 tok/s.
 

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ttiom import paths
 from ttiom.eval import telemetry
-from ttiom.eval.report import BUILD_KEYS, append_history, header_lines, history_line, write_text
+from ttiom.eval.report import append_history, header_from, header_lines, history_line, write_text
 from ttiom.eval.runs import claim_dir
 
 # cli imports this module for COMMANDS, so cli is imported inside the functions that need it.
@@ -252,22 +252,6 @@ def _statistics_table(statistics_: dict) -> list[str]:
     return lines
 
 
-def _header(kinds: list[dict]) -> dict:
-    """The common header's keys from the first completed run's summary.json; host.memlock_ok the AND over the runs.
-    All None when no run completed."""
-    if not kinds:
-        return {"engine_cmd": None, **dict.fromkeys(BUILD_KEYS), "model_dir": None, "manifest": None, "host": None}
-    first = kinds[0]
-    host = {**first["host"], "memlock_ok": all(k["host"]["memlock_ok"] for k in kinds)}
-    return {
-        "engine_cmd": first["engine_cmd"],
-        **{k: first.get(k) for k in BUILD_KEYS},
-        "model_dir": first["model_dir"],
-        "manifest": first["manifest"],
-        "host": host,
-    }
-
-
 def run(args: argparse.Namespace) -> int:
     from ttiom.eval import cli
 
@@ -289,7 +273,7 @@ def run(args: argparse.Namespace) -> int:
         "kind": "abba",
         "started": started.isoformat(),
         "finished": _now().isoformat(),
-        **_header(kinds),
+        **header_from(kinds),
         "overrides": list(args.set),
         "out": str(out),
         "abba": {"kind": args.kind, "rounds": args.rounds, "arms": arms(args), "cell": cell},
@@ -317,5 +301,5 @@ def run(args: argparse.Namespace) -> int:
     if not ok:
         return 1
     headline = {m: {k: s[k] for k in ("gain", "noise", "beyond_noise")} for m, s in statistics_.items()}
-    append_history(history_line(summary, headline))
+    append_history(history_line(summary, headline, engines=4 * args.rounds, fake=args.fake))
     return 0

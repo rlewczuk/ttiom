@@ -123,6 +123,50 @@ P is `prefill` or `decode`, `bd[P]` is `timings.breakdown[P]`; the order is that
 
 **Device check** (2026-11-22, RUNNER, `ttiom-eval speed --cap-gib 128 --cores 8 --timeout 2700`, no `--cold`, load1 ≈ 7, report `$TTIOM_DATA_DIR/eval/20261122-012214-speed`): `memory.tsv` 345 rows at a median interval of 1.00 s, the scope found at the 27th (device-run's start before it), `procs` 1 in every row while the engine lived (0 in the last, after its exit); `memory_max` 137,438,953,472; the `config` event shows `memory.cap_mib` 131072 (`set`) and step CPU 0, `host.cpus` "2-7", `threads.aux_cpus` "16,18-23", `reader.cpus`/`engram.cpus` "1,17". `memory`: peak RSS 125.2 GiB (97.8 % of the cap), peak anon 125.1 GiB, `ledger_total` 125.6 GiB, `ledger_ratio` 1.003, no OOM kill, `cap_honoured` true; `HugetlbPages` 1 GiB apart. Prefill 55.9 tok/s, decode 7.91 tok/s on 6 pool workers.
 
+### Matrix driver (`matrix`)
+
+`ttiom-eval matrix [--cores 8,16] [--caps 64,128,default] [--host-forms iq2_xs,mxfp4] [--kinds speed,batch-speed,quality] [--cells C:CAP:FORM,…] [--speed-runs N] [--dry-run]` plus the common options but `--cap-gib` and `--cores` (`python/src/ttiom/eval/matrix.py`) runs each kind over cells of cores × cap × Host Form:
+
+- **Cells.** The defaults give 12 cells × 3 kinds, ordered by cores, then cap, then form (in the lists' order), each cell's kinds in `--kinds` order. A cell is named `<cores>c-<cap>-<form>` (`8c-64-iq2_xs`, `16c-default-mxfp4`). `--cells 8:64:iq2_xs,16:default:mxfp4` lists them in its order and excludes `--cores`, `--caps` and `--host-forms`. A malformed or repeated cell, a core count other than 8 or 16, a cap other than a positive integer or `default`, an unknown form or kind, or `--cap-gib` is a usage error (exit 2).
+- **Runs.** Each cell × kind is the kind's own code in process (`cli.run_kind`, shared with `abba`): `<kind> --out <out>/<cell>/<kind> --cold` with `speed --runs <speed-runs>` (default 3), `quality --configs default` or `batch-speed` as it is, then `--cap-gib <cap> --cores <c>`, the common options, every `--set`, and `--set host.form=mxfp4` last for an `mxfp4` cell (none for `iq2_xs`). Engines per cell: `speed` N, `batch-speed` 3, `quality` 1 (84 by default). `--timeout` given applies to every engine job; omitted, each kind's own.
+- **Failures and resume.** A failed cell × kind (`oom_killed`, `gate_timeout`, `error`) leaves its `failed.json` and the next one runs; the exit is 1 after all have run, 0 when all are `ok`. With an existing `--out`, a cell × kind that has `summary.json` is skipped and its numbers read; any other existing `<kind>/` directory is renamed `<kind>.failed-<n>` (first free n) before it runs again. Nothing is deleted.
+- **`--dry-run`** prints each cell × kind with its directory, the engine count and, per kind, an estimate: the median `wall_s` ÷ `engines` of that kind's non-`fake` lines in `$TTIOM_DATA_DIR/eval/history.jsonl` times the plan's engines of the kind ("no estimate" without such lines). It starts no engine and writes nothing. Every history line has `wall_s` (the report's finished − started, s), `engines` (the invocation's engine runs) and `fake`.
+- **Report.** `<out>/summary.json` and `summary.md` are rebuilt from the cell directories after every cell × kind, so a stopped matrix keeps its partial report and a resumed one reads the same. `summary.json`: the common header (from the first `ok` kind's report), `plan` {`cells`, `kinds`, `speed_runs`, `engines`} and `cells` [{`name`, `cores`, `cap`, `host_form`, `kinds` {kind: {`status` (`ok`, a failure, or `not_run`), `reason`, `out`, `wall_s`}}, `row`, `telemetry` (`speed`'s median, the 21 fields)}]. One `history.jsonl` line at the end, also on exit 1: `kind` `matrix`, headline per cell `decode_tok_s` and `status`. `summary.md` has one row per cell, then one line per kind that is not `ok`; a value whose kind did not run, failed, or lacks the field is `n/a`:
+
+| Column (`row` name) | Source |
+|:--|:--|
+| cores, cap, Host Form | the cell |
+| decode tok/s (`decode_tok_s`), prefill tok/s (`prefill_tok_s`) | `speed` `decode_tok_s_median`, `prefill_tok_s` |
+| TTFT p50 s at 1 and 32 (`ttft_ms_p50_1`, `ttft_ms_p50_32`), aggregate tok/s at 32 (`aggregate_tok_s_32`) | `batch-speed` `sessions-1`, `sessions-32` |
+| KL, top-1, NLL (`kl`, `top1`, `nll`) | `quality` `default`; NLL once OFFLINE-SKIP adds `nll` |
+| Hot, Host Cache, Offline | telemetry `decode_<tier>_rate` (`prefill_<tier>_rate`) |
+| SSD MB/tok demand, Promotion, prefetch | telemetry `decode_ssd_<class>_bytes_per_token` |
+| stall ms/step (prefill s) | `decode_stall_ms_per_step` (`prefill_stall_ms` ÷ 1000) |
+| demand read ms (queue ms) | `decode_demand_read_ms_mean` (`decode_demand_queue_ms_mean`): the read efficiency; queue time is reported, not bounded |
+| peak RSS ÷ cap (`peak_rss_ratio`) | max over the cell's per-config `memory` objects of `peak_rss` ÷ `cap_bytes` |
+| ledger ratio (`ledger_ratio`) | the value farthest from 1 |
+| cap honoured (`cap_honoured`) | yes if every `memory` says true, no if any says false, else `n/a` |
+| OOM kills (`oom_kills`) | `oom_killed` runs, the `failed.json` of the current and the `.failed-<n>` directories included |
+| max drive °C (`max_drive_temp_c`) | max over the current directories' `memory.tsv` `<nvmeN>_temp` and the `machine` states |
+| max end load1 (`load1_end_max`) | max `load1` at the end of the cell's engine runs (`machine.per_run`): a cell is valid when it is < 16 |
+| wall min (`wall_s`) | Σ the cell's kinds' `wall_s` |
+| status (`status`) | `ok`, or each kind that is not, with its status |
+
+#### Device run 1 (2026-11-22)
+
+`set -a; . .cswd/machine.env; set +a; export TTIOM_TEST_LOCK_WAIT=1800 TTIOM_DEVICE_WAIT=1800; uv run --project python ttiom-eval matrix --cells 8:128:iq2_xs,16:default:iq2_xs --kinds speed --out /v/data1/ttiom/eval/20261122-053004-matrix`, ttiom 085d81be (clean; this Issue's head before its rebase, with the same engine source as the merged commit), tt-metal 670c211f1e, model `ds-41-flash-1017-pack2`, 3 speed runs per cell. Report `/v/data1/ttiom/eval/20261122-053004-matrix/summary.md`.
+
+- **Invocations.** Five invocations on the same `--out`: the gate timed out (30 min) on a busy machine until invocation 4 ran 16c-default and invocation 5 resumed 8c-128 (exit 0); the `.failed-<n>` directories are kept.
+- **Load.** Another session (003-SERVER and its fixes' `fullcheck`/`quickcheck`) was active throughout, so the machine was not quiet. Per-run load1 at engine start → end: 16c-default 2.3 → 13.8, 8.5 → 13.3, 5.7 → 13.4 (io full avg60 up to 15.5 at its end). 8c-128 4.3 → 18.1, 1.5 → 7.8, 2.5 → 16.8.
+- **Validity.** 16c-default is valid by the load rule (max end load1 13.79 < 16), but its I/O pressure at the end was high. **8c-128 breaks the quiet rule** (max end load1 18.14, two of three runs ≥ 16), so its numbers are indicative only; the planned single rerun of 8c-128 was skipped because another session kept the machine loaded. FINAL-BENCH reruns both on a quiet machine.
+
+| cores | cap | Host Form | decode tok/s | prefill tok/s | Hot | Host Cache | Offline | SSD MB/tok demand | SSD MB/tok Promotion | SSD MB/tok prefetch | stall ms/step (prefill s) | demand read ms (queue ms) | peak RSS ÷ cap | ledger ratio | cap honoured | OOM kills | max drive °C | max end load1 | wall min | status |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 8 | 128 | iq2_xs | 7.69 | 53.5 | 37.7% (7.0%) | 60.9% (87.6%) | 1.4% (5.3%) | 31.7 MB | 69.7 MB | 0.0 MB | 28.04 ms (52.21 s) | 7.84 ms (1.40 ms) | 0.978 | 1.003 | yes | 0 | 73 | 18.14 | 48.9 | ok |
+| 16 | default | iq2_xs | 9.85 | 128.8 | 35.6% (7.0%) | 64.4% (93.0%) | 0.0% (0.0%) | 0.0 MB | 66.3 MB | 0.0 MB | 0.02 ms (0.00 s) | n/a | 0.888 | 1.003 | yes | 0 | 69 | 13.79 | 25.3 | ok |
+
+The TTFT, aggregate, KL, top-1 and NLL columns are `n/a` because only `speed` ran, and they are left out above. 16c-default's demand read ms is `n/a` because it had no demand read (Offline 0 %). The decode and prefill hit-rate triples sum to 100.0 % in both cells (from `summary.json` telemetry).
+
 ### A-B-B-A runner (`abba`)
 
 `ttiom-eval abba --kind speed|batch-speed|quality [--rounds N] [--a K=V]… [--b K=V]… [--a-engine F] [--b-engine F] [--a-model-dir D] [--b-model-dir D]` plus the common options (`python/src/ttiom/eval/abba.py`) measures arm B against arm A on one kind:

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ttiom import paths
 from ttiom.client import EngineError, RequestError
-from ttiom.eval import abba, batch, hygiene, quality, repro, scope, speed
+from ttiom.eval import abba, batch, hygiene, matrix, quality, repro, scope, speed
 from ttiom.eval.runs import RunError
 
 
@@ -20,7 +20,8 @@ class Command:
     help: str
     add_arguments: Callable[[argparse.ArgumentParser], None]
     run: Callable[[argparse.Namespace], int]  # the exit code
-    timeout_s: int | None  # --timeout's default; None: not passed on (abba: each kind's own)
+    timeout_s: int | None  # --timeout's default; None: not passed on (abba, matrix: each kind's own)
+    cell: bool = True  # whether it takes --cap-gib and --cores (matrix has its own lists)
 
 
 def _seconds(text: str) -> int:
@@ -48,8 +49,8 @@ def _key_value(text: str) -> str:
     return text
 
 
-def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int | None) -> None:
-    """The options of every subcommand (Epic spec § ttiom-eval)."""
+def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int | None, cell: bool = True) -> None:
+    """The options of every subcommand (Epic spec § ttiom-eval); without `cell`, no --cap-gib and --cores."""
     parser.add_argument("--model-dir", metavar="DIR", type=Path, help="default: $TTIOM_MODEL_DIR")
     parser.add_argument("--engine", metavar="FILE", type=Path, help="default: build/ttiom")
     parser.add_argument(
@@ -80,6 +81,8 @@ def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int | None
     parser.add_argument(
         "--cold", action="store_true", help="before each engine: wait for a quiet machine, drop the model's pages"
     )
+    if not cell:
+        return
     parser.add_argument(
         "--cap-gib",
         metavar="N|default",
@@ -123,6 +126,13 @@ COMMANDS: dict[str, Command] = {
         abba.run,
         None,
     ),
+    "matrix": Command(
+        "speed, batch-speed and quality over cells of cores x cap x Host Form, one row per cell",
+        matrix.add_arguments,
+        matrix.run,
+        None,
+        cell=False,
+    ),
     "batch-quality": Command(
         "the Teacher's segments scored at sessions=1, and at sessions=32 idle and while 31 requests generate",
         batch.add_quality_arguments,
@@ -138,7 +148,7 @@ def parser() -> argparse.ArgumentParser:
     for name, command in COMMANDS.items():
         s = sub.add_parser(name, help=command.help, description=command.help)
         command.add_arguments(s)
-        add_common(s, name, command.timeout_s)
+        add_common(s, name, command.timeout_s, command.cell)
     return p
 
 

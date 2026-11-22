@@ -137,8 +137,24 @@ def write_report(session: Session, configs: list[dict], headline: dict, table: l
         *table,
     ]
     write_text(session.out / "summary.md", "\n".join(md) + "\n")
-    append_history(history_line(summary, headline))
+    append_history(history_line(summary, headline, engines=len(session.records), fake=session.fake))
     return summary
+
+
+def header_from(kinds: list[dict]) -> dict:
+    """The common header's keys from the first completed kind run's summary.json (abba, matrix); host.memlock_ok the
+    AND over the runs. All None when no run completed."""
+    if not kinds:
+        return {"engine_cmd": None, **dict.fromkeys(BUILD_KEYS), "model_dir": None, "manifest": None, "host": None}
+    first = kinds[0]
+    host = {**first["host"], "memlock_ok": all(k["host"]["memlock_ok"] for k in kinds)}
+    return {
+        "engine_cmd": first["engine_cmd"],
+        **{k: first.get(k) for k in BUILD_KEYS},
+        "model_dir": first["model_dir"],
+        "manifest": first["manifest"],
+        "host": host,
+    }
 
 
 def header_lines(summary: dict) -> list[str]:
@@ -164,13 +180,23 @@ def header_lines(summary: dict) -> list[str]:
     ]
 
 
-def history_line(summary: dict, headline: dict) -> dict:
+def wall_s(summary: dict) -> int:
+    """A summary's finished - started, in whole seconds."""
+    started, finished = (datetime.datetime.fromisoformat(summary[k]) for k in ("started", "finished"))
+    return int((finished - started).total_seconds())
+
+
+def history_line(summary: dict, headline: dict, *, engines: int, fake: bool) -> dict:
+    """engines: the engine runs of the invocation; with wall_s, what matrix --dry-run's estimate reads."""
     return {
         "kind": summary["kind"],
         "started": summary["started"],
         **{k: summary[k] for k in BUILD_KEYS},
         "overrides": summary["overrides"],
         "out": summary["out"],
+        "wall_s": wall_s(summary),
+        "engines": engines,
+        "fake": fake,
         "headline": headline,
     }
 

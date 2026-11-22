@@ -973,10 +973,11 @@ TEST_SUITE("generation") {
             const char* code;
             int status;
             const char* api_code;
+            const char* shown = nullptr;  // the code's name in the message, when not `code`
         };
         for (const Row& row : {
                  Row{"bad_request", 500, "internal_error"},
-                 Row{"bad_config", 500, "internal_error"},  // any other code; a truly unknown one: the unit case
+                 Row{"gpu_melted", 500, "internal_error", "unknown"},  // a code the protocol does not know
                  Row{"backend_error", 503, "engine_restarting"},
                  Row{"step_timeout", 503, "engine_restarting"},
                  Row{"startup_failed", 503, "engine_restarting"},
@@ -995,7 +996,9 @@ TEST_SUITE("generation") {
                 REQUIRE(s.err);
                 CHECK(s.err->status == row.status);
                 CHECK(s.err->code == row.api_code);
-                CHECK(s.err->message.find(std::string(row.code) + ": scripted") != std::string::npos);
+                CHECK(
+                    s.err->message.find(std::string(row.shown ? row.shown : row.code) + ": scripted") !=
+                    std::string::npos);
                 CHECK(s.err->retry_after_s == (row.status == 503 ? std::optional<int>(10) : std::nullopt));
                 CHECK(s.joined('C') == (after ? "Hello there" : ""));
                 CHECK(o.error_code == row.api_code);

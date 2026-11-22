@@ -85,13 +85,14 @@ struct Run {
     }
 };
 
-Run strict(Subprocess::Finished f, const std::set<std::string>& scripted = {}) {
+// `exempt` names the lines that need not pass the strict parse (the set form: by exact text).
+Run strict(Subprocess::Finished f, const std::function<bool(const std::string&)>& exempt) {
     Run r;
     for (const auto stream : {Stream::out, Stream::err}) {
         for (const auto& line : stream == Stream::out ? f.out : f.err) {
             const json j = json::parse(line.text, nullptr, false);
             (stream == Stream::out ? r.out : r.err).push_back(j.is_discarded() ? json() : j);
-            if (scripted.contains(line.text)) {
+            if (exempt(line.text)) {
                 continue;
             }
             const auto parsed =
@@ -102,6 +103,9 @@ Run strict(Subprocess::Finished f, const std::set<std::string>& scripted = {}) {
     }
     r.f = std::move(f);
     return r;
+}
+Run strict(Subprocess::Finished f, const std::set<std::string>& scripted = {}) {
+    return strict(std::move(f), [&](const std::string& t) { return scripted.contains(t); });
 }
 
 std::vector<std::string> args_of(const std::vector<std::string>& sets, std::vector<std::string> extra = {}) {
@@ -132,6 +136,7 @@ public:
     Run finish(const std::set<std::string>& scripted = {}, std::optional<Clock::time_point> deadline = {}) {
         return strict(p_.finish(deadline.value_or(deadline_)), scripted);
     }
+    Run finish(const std::function<bool(const std::string&)>& exempt) { return strict(p_.finish(deadline_), exempt); }
 
 private:
     Subprocess p_;
@@ -644,6 +649,24 @@ TEST_SUITE("fake_engine") {
         CHECK(r.final_of("c")["prompt_tokens"] == 4242);
         CHECK(r.final_of("ce")["error"]["code"] == "backend_error");
         CHECK(r.final_of("cb")["error"]["code"] == "bad_request");  // the count's own checks come first
+    }
+
+    TEST_CASE("rule final with an error code the protocol does not know is written as merged, with the id") {
+        const json rule = {
+            {"when", {{"contains", "unk"}}},
+            {"final", {{"finish_reason", "error"}, {"error", {{"code", "gpu_melted"}, {"message", "scripted"}}}}}};
+        Fake f({set_script({{"rules", json::array({rule})}})});
+        f.wait(Stream::err, "ready");
+        f.send(generate("u", "unk"));
+        f.send(generate("a", "hi"));
+        f.close();
+        const Run r = f.finish([](const std::string& t) { return is_type(t, "final", "u"); });
+        CHECK(r.f.exit_code == 0);
+        const json fin = r.final_of("u");
+        CHECK(fin["finish_reason"] == "error");
+        CHECK(fin["error"]["code"] == "gpu_melted");
+        CHECK(fin["error"]["message"] == "scripted");
+        CHECK(r.final_of("a")["finish_reason"] == "stop");
     }
 
     TEST_CASE("a count rule's delay_ms delays the answer, and EOF waits for it before exit 0") {

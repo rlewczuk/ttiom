@@ -19,6 +19,7 @@
 #include <optional>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -435,7 +436,8 @@ private:
                 {"hot_share", 0.0}}});
     }
 
-    // The computed final with a rule's `final` merged in.
+    // The computed final with a rule's `final` merged in. A merge that does not parse back, or that serialize
+    // refuses (an error code or finish_reason the protocol does not know), is written as the merged JSON.
     void write_final(const p::FinalEvent& f, const Rule* rule) {
         if (rule == nullptr || rule->final.empty()) {
             out_.event(f);
@@ -445,10 +447,13 @@ private:
         j.merge_patch(rule->final);
         auto parsed = p::parse_event(dump(j), p::Mode::tolerant);
         if (const auto* e = std::get_if<p::Event>(&parsed)) {
-            out_.event(*e);
-        } else {
-            out_.line(true, dump(j));
+            try {
+                out_.line(on_stdout(*e), p::serialize(*e));
+                return;
+            } catch (const std::invalid_argument&) {  // an unknown enum: fall through to the merged JSON
+            }
         }
+        out_.line(true, dump(j));
     }
 
     // ---- stop and failure ----

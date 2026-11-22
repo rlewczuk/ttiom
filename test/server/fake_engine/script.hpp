@@ -50,7 +50,7 @@
 //   times           uses before the rule is spent (default unlimited)
 //   prompt_tokens   P instead of the counted one: the length check, progress and the final
 //   error           {"code", "message"}: the request's final is this error, at admission after its start checks
-//                   (no progress, no diag); for count, its answer
+//                   (no progress, no diag); for count, its answer. Known codes only: an unknown one goes in final
 //   delay_ms        count only: the answer's delay
 //   prefill_ms      the prefill time (default chunks x fake.step_ms), split evenly over the chunks
 //   progress        the progress events after the admission one (default ceil(P / prefill.chunk_tokens)), evenly
@@ -60,7 +60,10 @@
 //                   list (ByteCodec's 3, then DeepSeek's), else 1000 + its position. The list ends with stop; an EOS
 //                   item ends it with stop too, unless ignore_eos (then it is an ordinary flagged token)
 //   token_ms        the delay before each token (default: the first with the last chunk, then fake.step_ms)
-//   final           fields merged (JSON merge patch) into the computed final
+//   final           fields merged (JSON merge patch) into the computed final, which carries the request's id; a
+//                   merge the protocol cannot serialize (an error code or finish_reason it does not know, e.g.
+//                   {"finish_reason": "error", "error": {"code": "gpu_melted", "message": "..."}}) is written as
+//                   the merged JSON
 //   actions         [{"at": "admission" | n | "final", <one action>}]: at admission is right after the admission
 //                   progress; n after n tokens were written (0: after the prefill); "final" in place of the final
 //                   (the request then gets none unless an action ends the process)

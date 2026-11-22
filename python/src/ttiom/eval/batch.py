@@ -217,7 +217,7 @@ def run_speed(args: argparse.Namespace) -> int:
     session = Session("batch-speed", args)
     prompts = _cut_prompts(args.fake)
     configs = []
-    for n, context in SPEED_CONFIGS:
+    for n, context in (c for c in SPEED_CONFIGS if c[0] in args.sessions):
         name = f"sessions-{n}"
         with session.engine(name, (("sessions", n), ("context_length", context))) as r:
             requests = [
@@ -418,8 +418,30 @@ def run_quality(args: argparse.Namespace) -> int:
     return 0
 
 
+def sessions_arg(text: str) -> tuple[int, ...]:
+    """--sessions N,...: Session counts of SPEED_CONFIGS, none unknown or repeated; returned in SPEED_CONFIGS order."""
+    known = [n for n, _ in SPEED_CONFIGS]
+    try:
+        values = [int(v) for v in text.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a comma list of integers") from None
+    for v in values:
+        if v not in known:
+            raise argparse.ArgumentTypeError(f"{v} is not one of {', '.join(map(str, known))}")
+    if len(set(values)) != len(values):
+        raise argparse.ArgumentTypeError(f"a repeated value in {text!r}")
+    return tuple(n for n in known if n in values)
+
+
 def add_speed_arguments(parser: argparse.ArgumentParser) -> None:
-    del parser  # the common options only
+    known = [n for n, _ in SPEED_CONFIGS]
+    parser.add_argument(
+        "--sessions",
+        metavar="N,...",
+        type=sessions_arg,
+        default=tuple(known),
+        help=f"the configurations to run, in this order: {','.join(map(str, known))} (default all)",
+    )
 
 
 def add_quality_arguments(parser: argparse.ArgumentParser) -> None:

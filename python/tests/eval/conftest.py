@@ -29,7 +29,7 @@ def engine_bin() -> Path:
 SHORT = """
 import json, sys
 build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
-config = {"memory.lock_host_variants": True}
+config = {"memory.lock_host_variants": True, "moe.host_fill": True}
 for event in ({"type": "config", "protocol": 2, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
               {"type": "ready", "startup_ms": 0.0}, {"type": "host_cache_loaded", "ms": 0.0}):
     print(json.dumps(event), file=sys.stderr, flush=True)
@@ -53,17 +53,20 @@ def short_engine(tmp_path) -> Path:
 
 
 # The startup events of a stub engine, then its request loop: STUB_HEAD + one of the bodies below. NO_FILL_HEAD: the
-# same but host_cache_loaded, which never comes.
+# same but host_cache_loaded, which never comes. OLD_HEAD: a build before the Host Cache fill, whose config has no
+# moe.host_fill and which writes no host_cache_loaded.
 STUB_HEAD = """
 import json, sys
 build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
-config = {"memory.lock_host_variants": True}
+config = {"memory.lock_host_variants": True, "moe.host_fill": True}
 for event in ({"type": "config", "protocol": 2, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
               {"type": "ready", "startup_ms": 0.0}, {"type": "host_cache_loaded", "ms": 0.0}):
     print(json.dumps(event), file=sys.stderr, flush=True)
 """
 NO_FILL_HEAD = STUB_HEAD.replace(', {"type": "host_cache_loaded", "ms": 0.0}', "")
 assert NO_FILL_HEAD != STUB_HEAD
+OLD_HEAD = NO_FILL_HEAD.replace(', "moe.host_fill": True', "")
+assert OLD_HEAD != NO_FILL_HEAD
 # Answers every generate with 257 tokens and a well-formed final, then exits 1 at EOF.
 EXIT_1 = """
 stats = {"routed_picks": 2, "hot_picks": 1, "promotions": 0, "promotion_failures": 0, "evictions": 0}

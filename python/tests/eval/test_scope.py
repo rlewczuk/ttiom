@@ -297,14 +297,15 @@ def test_real_scope_oom_is_detected(tmp_path):
 
 def test_every_command_takes_cap_and_cores():
     for name in cli.COMMANDS:
-        args = cli.parser().parse_args([name, "--fake", "--cap-gib", "64", "--cores", "8"])
+        cmd = [name, "--kind", "speed"] if name == "abba" else [name]
+        args = cli.parser().parse_args([*cmd, "--fake", "--cap-gib", "64", "--cores", "8"])
         assert (args.cap_gib, args.cores) == (64, 8), name
-        args = cli.parser().parse_args([name, "--fake", "--cap-gib", "default"])
+        args = cli.parser().parse_args([*cmd, "--fake", "--cap-gib", "default"])
         assert (args.cap_gib, args.cores) == ("default", 16), name
-        args = cli.parser().parse_args([name, "--fake"])
+        args = cli.parser().parse_args([*cmd, "--fake"])
         assert (args.cap_gib, args.cores) == (None, 16), name
         for bad in (["--cap-gib", "0"], ["--cap-gib", "x"], ["--cores", "12"]):
-            assert cli.main([name, "--fake", *bad]) == 2, (name, bad)
+            assert cli.main([*cmd, "--fake", *bad]) == 2, (name, bad)
 
 
 @pytest.fixture

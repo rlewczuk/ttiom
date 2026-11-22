@@ -147,8 +147,9 @@ class Session:
     @contextlib.contextmanager
     def engine(self, name: str, keys: Iterable = ()) -> Iterator[Run]:
         """A fresh engine for configuration `name`, logging to out/name, ready, with its Expert Cache loaded and its
-        Host Cache filled; closed at the end, where a non-zero exit is an EngineError. One deadline of budget_s()
-        covers the run; under --cold the quiet gate and the page drop come before it (hygiene.prepare)."""
+        Host Cache filled (when its config event lists moe.host_fill; an older build has no fill); closed at the end,
+        where a non-zero exit is an EngineError. One deadline of budget_s() covers the run; under --cold the quiet gate
+        and the page drop come before it (hygiene.prepare)."""
         start = hygiene.prepare(self.hygiene_dirs()) if self.cold else hygiene.machine_state() | NOT_COLD
         self._runs += 1
         self._runs_of[name] += 1
@@ -168,7 +169,9 @@ class Session:
             try:
                 engine.wait_ready(run.left())
                 engine.wait_cache_loaded(run.left())
-                engine.wait_host_cache_loaded(run.left())
+                # A build before the Host Cache fill (no moe.host_fill key) never writes host_cache_loaded.
+                if "moe.host_fill" in engine.config.get("config", {}):
+                    engine.wait_host_cache_loaded(run.left())
                 if sampler is not None:
                     sampler.mark_fill()
                 yield run

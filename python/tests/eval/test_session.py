@@ -10,7 +10,7 @@ import pytest
 from ttiom.eval import cli, runs
 from ttiom.eval.runs import Session, claim_dir, lock_wait_s
 
-from .conftest import EXIT_1, NO_FILL_HEAD, SILENT, write_stub
+from .conftest import EXIT_1, NO_FILL_HEAD, OLD_HEAD, SILENT, SPEED, write_stub
 
 
 def test_budget_adds_the_lock_waits_outside_fake(monkeypatch):
@@ -72,6 +72,14 @@ def test_no_request_before_host_cache_loaded(tmp_path, monkeypatch, capsys):
     log = (tmp_path / "out" / "default" / "engine.stderr.jsonl").read_text()
     assert "request" not in log.splitlines()
     assert not (tmp_path / "out" / "summary.json").exists()
+
+
+def test_an_older_build_is_served_without_host_cache_loaded(tmp_path, monkeypatch):
+    """A build whose config event has no moe.host_fill (before the Host Cache fill) never writes host_cache_loaded:
+    it is served after cache_loaded."""
+    stub = write_stub(tmp_path / "old", SPEED, head=OLD_HEAD)
+    assert _speed(tmp_path, monkeypatch, stub, "--timeout", "5") == 0
+    assert (tmp_path / "out" / "summary.json").is_file()
 
 
 def test_same_second_sessions_get_distinct_dirs(tmp_path, monkeypatch):

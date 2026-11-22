@@ -198,6 +198,8 @@ uv run --project python ttiom-eval speed --timeout 1350     # ≈ 4 min
 - Many sessions (BATCH): `batch-speed` reports aggregate and per-session decode tok/s, decode ms and time to first token for 1, 8 and 32 concurrent requests (one fresh engine each, at `context_length` 131072, 16384 and 4096), with `kv_mib`, `cache_slots` and the Hot share; `batch-quality` scores TEACHER's segments at `sessions=1`, and at `sessions=32` idle and while 31 other requests generate. Their ctest entries are `batch_bench` and `batch_quality` (label `model`).
 - Telemetry: `speed` (per run and the median) and `batch-speed` (per configuration, its requests pooled) add a table of Hot, Host and Offline pick rates, SSD bytes per token, mean demand read and queue times and stall times, from each `final`'s counters (`docs/PERF.md` § [Telemetry](docs/PERF.md#telemetry)).
 - `quality --configs NAME,…` runs only the named configurations (`default`, `cpu-repro`; default both).
+- `batch-speed --sessions N,…` runs only the named Session counts (1, 8, 32; default all).
+- `abba --kind speed|batch-speed|quality [--rounds N] [--a K=V]… [--b K=V]…` runs the kind as A, B, B, A per round (each a fresh cold engine; `--a-engine`, `--b-engine`, `--a-model-dir`, `--b-model-dir` per arm) and reports each run and the paired `gain` of B over A with the same-arm `noise` (`docs/PERF.md` § [A-B-B-A runner](docs/PERF.md#a-b-b-a-runner-abba)).
 
 **Results** (PERF's Acceptance runs, 2026-11-12). ttiom `d73b56491637` (`ttiom_commit`), tt-metal `ttiom/main` `21dfb03a74` (`tt_metal_commit`); RelWithDebInfo build of ttiom on the RelWithDebInfo `tt-metalium` packages; AMD Ryzen 9 9950X, 186 GiB, PCIe 16.0 GT/s x4, `memlock_ok` true. Targets: prefill ≥ 50 tok/s, decode ≥ 10 tok/s.
 

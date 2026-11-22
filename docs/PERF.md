@@ -123,6 +123,34 @@ P is `prefill` or `decode`, `bd[P]` is `timings.breakdown[P]`; the order is that
 
 **Device check** (2026-11-22, RUNNER, `ttiom-eval speed --cap-gib 128 --cores 8 --timeout 2700`, no `--cold`, load1 ≈ 7, report `$TTIOM_DATA_DIR/eval/20261122-012214-speed`): `memory.tsv` 345 rows at a median interval of 1.00 s, the scope found at the 27th (device-run's start before it), `procs` 1 in every row while the engine lived (0 in the last, after its exit); `memory_max` 137,438,953,472; the `config` event shows `memory.cap_mib` 131072 (`set`) and step CPU 0, `host.cpus` "2-7", `threads.aux_cpus` "16,18-23", `reader.cpus`/`engram.cpus` "1,17". `memory`: peak RSS 125.2 GiB (97.8 % of the cap), peak anon 125.1 GiB, `ledger_total` 125.6 GiB, `ledger_ratio` 1.003, no OOM kill, `cap_honoured` true; `HugetlbPages` 1 GiB apart. Prefill 55.9 tok/s, decode 7.91 tok/s on 6 pool workers.
 
+### A-B-B-A runner (`abba`)
+
+`ttiom-eval abba --kind speed|batch-speed|quality [--rounds N] [--a K=V]… [--b K=V]… [--a-engine F] [--b-engine F] [--a-model-dir D] [--b-model-dir D]` plus the common options (`python/src/ttiom/eval/abba.py`) measures arm B against arm A on one kind:
+
+- **Runs.** Round k runs slots 1–4 as A, B, B, A (default 2 rounds), each the kind's own code in process (`cli.run_kind`, shared with `matrix`) on one fresh engine: `<kind> --out <out>/r<k>-<slot>-<arm> --cold` with `speed --runs 1`, `batch-speed --sessions 32` or `quality --configs default`, the cell and common options passed through, the arm's `--engine` and `--model-dir` (default: the common ones), every common `--set`, then the arm's keys as `--set` (last, so they win). With neither `--a` nor `--b` the arms are equal: an A-A check. `--timeout` given applies to every engine job; omitted, each kind's own. Each run directory is an ordinary kind report, and the kinds' own `history.jsonl` lines stay.
+- **Metrics** (direction d: +1 higher is better, −1 lower): `speed` `decode_tok_s_median` and `prefill_tok_s` (+1); `batch-speed` `sessions-32` `aggregate_tok_s` (+1); `quality` `default` `kl` (−1) and `top1` (+1).
+- **Statistic.** Per round r = ((B₁ + B₂) ÷ (A₁ + A₂))^d (A₁ slot 1, B₁ slot 2, B₂ slot 3, A₂ slot 4); `gain` = median of the rounds' r − 1, positive when B is better; `noise` = the largest |X₁ − X₂| ÷ ((X₁ + X₂) ÷ 2) over both arms of every round; `beyond_noise` = |`gain`| > `noise`. Example: A 10.0, 10.2 and B 10.6, 10.5 give r = 21.1 ÷ 20.2 = 1.04455, `gain` +0.0446, `noise` 0.2 ÷ 10.1 = 0.0198, `beyond_noise` true. A metric missing or `null` in any run of a complete round has null statistics.
+- **A failed run** (`oom_killed`, `gate_timeout`, `error`, with its `failed.json`) ends the invocation: no later run starts, the report has the runs so far and statistics over complete rounds only, no `abba` history line, exit 1.
+- **Older builds.** A build whose `config` event lacks `moe.host_fill` (before the Host Cache fill) is served after `cache_loaded`, without waiting for `host_cache_loaded`. It has no cap key and no affinity-mask topology, so it runs only at `--cap-gib default --cores 16`; its telemetry fields are `n/a`.
+- **Report.** `summary.json`: the common header (from the first run's), `abba` {`kind`, `rounds`, `arms` {`A`, `B`: {`engine`, `model_dir`, `keys`}}, `cell`}, `runs` [{`round`, `slot`, `arm`, `out`, `status`, `reason`, `started`, `finished`, `metrics`, `telemetry` (the 21 fields; not for `quality`), `memory`, `machine`}] and `statistics` {metric: {`direction`, `ratios`, `gain`, `noise`, `beyond_noise`}}. `summary.md`: the runs in order with start time, load1 start→end, status, the metrics and (not for `quality`) the decode Hot / Host Cache / Offline rates, stall ms per step, prefill stall, demand read and queue means and SSD bytes per decode token by class; then one row per metric. One `history.jsonl` line, `kind` `abba`, headline per metric `gain`, `noise`, `beyond_noise`.
+
+**Device run 2** (2026-11-22, an A-A check: `export TTIOM_TEST_LOCK_WAIT=1800 TTIOM_DEVICE_WAIT=1800; uv run --project python ttiom-eval abba --kind speed --rounds 1 --cap-gib 128 --cores 8`, ttiom `cb8d0d62fb74` clean, tt-metal `670c211f1e`, Model Directory `ds-41-flash-1017-pack2`). Each run started quiet (load1 < 16, io full avg60 < 5), but other Workers' Quickchecks arrived after the gate in both invocations (load1 at the end ≥ 16), so the spec's re-run was taken and both are recorded. A first attempt (`20261122-024527-abba`) ended `gate_timeout` before any engine, with four Quickchecks running.
+
+| invocation | run | decode tok/s | prefill tok/s | load1 start→end |
+|---|---|---|---|---|
+| `$TTIOM_DATA_DIR/eval/20261122-032137-abba` | r1-1-A | 7.71 | 56.35 | 13.68→7.68 |
+| | r1-2-B | 7.34 | 41.39 | 4.77→48.54 |
+| | r1-3-B | 7.54 | 40.39 | 7.46→44.82 |
+| | r1-4-A | 7.22 | 53.61 | 12.78→12.31 |
+| `$TTIOM_DATA_DIR/eval/20261122-040702-abba` (the re-run) | r1-1-A | 6.74 | 44.88 | 6.76→70.04 |
+| | r1-2-B | 7.68 | 55.09 | 6.91→8.06 |
+| | r1-3-B | 6.66 | 43.11 | 8.06→120.98 |
+| | r1-4-A | 6.50 | 53.03 | 11.35→36.19 |
+
+- First invocation: decode `gain` −0.0033, `noise` 0.0662; prefill `gain` −0.2562, `noise` 0.0498, `beyond_noise` true. Both B runs ran under the load of a build that arrived after their gate, and it took a quarter of prefill: the same-arm `noise` cannot see load that falls on one arm's pair.
+- Re-run: decode `gain` +0.0828, `noise` 0.1416; prefill `gain` +0.0029, `noise` 0.2441; `beyond_noise` false for both, so |`gain`| ≤ max(`noise`, 0.02). The noise is the load's, not the engine's. No OOM kill; peak RSS 125.2 GiB of the 128 GiB cap in every run. The telemetry's pick rates and SSD bytes are `n/a` until HOST-TIER/PHASE-COUNTERS; demand read 7.65–8.16 ms, queue 1.32–2.16 ms per read.
+- So on a shared machine the gate at the start does not keep a run quiet. Read an `abba` only together with its runs' end load, and re-run when any end load1 is ≥ 16.
+
 ## Overlap gap (`scripts/overlap-gap`)
 
 _Measured the retired Native Form Hot path (RETIRE-NATIVE)._

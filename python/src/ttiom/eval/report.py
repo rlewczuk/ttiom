@@ -129,34 +129,55 @@ def write_report(session: Session, configs: list[dict], headline: dict, table: l
         "configs": configs,
     }
     write_text(session.out / "summary.json", json.dumps(summary, indent=1) + "\n")
-    h = summary["host"]
-    pcie = "unknown" if h["pcie_speed"] is None else f"{h['pcie_speed']} x{h['pcie_width']}"
     md = [
-        f"# ttiom-eval {session.kind}",
-        "",
-        f"- started {summary['started']}, finished {summary['finished']}",
-        f"- ttiom {summary['ttiom_commit']}{' (dirty)' if summary['ttiom_dirty'] else ''}, "
-        f"tt-metal {summary['tt_metal_commit']}",
-        f"- model {summary['model_dir'] or '(fake)'}",
-        f"- host {h['cpu']}, {h['ram_gib']} GiB, PCIe {pcie}, Host Cache {'locked' if h['memlock_ok'] else 'unlocked'}",
-        f"- overrides: {' '.join(session.overrides) or 'none'}",
-        f"- engine: `{summary['engine_cmd']}`",
+        *header_lines(summary),
         *(_machine_line(c["name"], c["machine"]) for c in configs if c["machine"] is not None),
         *(_memory_line(c["name"], c["memory"]) for c in configs if c["memory"] is not None),
         "",
         *table,
     ]
     write_text(session.out / "summary.md", "\n".join(md) + "\n")
-    line = {
-        "kind": session.kind,
+    append_history(history_line(summary, headline))
+    return summary
+
+
+def header_lines(summary: dict) -> list[str]:
+    """summary.md's first lines from a summary's header keys; a summary without an engine run (abba's whose first run
+    failed) has host and engine_cmd None."""
+    h = summary["host"]
+    if h is None:
+        host_line = "- host unknown (no run completed)"
+    else:
+        pcie = "unknown" if h["pcie_speed"] is None else f"{h['pcie_speed']} x{h['pcie_width']}"
+        locked = "locked" if h["memlock_ok"] else "unlocked"
+        host_line = f"- host {h['cpu']}, {h['ram_gib']} GiB, PCIe {pcie}, Host Cache {locked}"
+    return [
+        f"# ttiom-eval {summary['kind']}",
+        "",
+        f"- started {summary['started']}, finished {summary['finished']}",
+        f"- ttiom {summary['ttiom_commit']}{' (dirty)' if summary['ttiom_dirty'] else ''}, "
+        f"tt-metal {summary['tt_metal_commit']}",
+        f"- model {summary['model_dir'] or '(fake)'}",
+        host_line,
+        f"- overrides: {' '.join(summary['overrides']) or 'none'}",
+        f"- engine: `{summary['engine_cmd']}`",
+    ]
+
+
+def history_line(summary: dict, headline: dict) -> dict:
+    return {
+        "kind": summary["kind"],
         "started": summary["started"],
         **{k: summary[k] for k in BUILD_KEYS},
-        "overrides": session.overrides,
-        "out": str(session.out),
+        "overrides": summary["overrides"],
+        "out": summary["out"],
         "headline": headline,
     }
+
+
+def append_history(line: dict) -> None:
+    """One line of $TTIOM_DATA_DIR/eval/history.jsonl."""
     history = paths.data_dir() / "eval" / "history.jsonl"
     history.parent.mkdir(parents=True, exist_ok=True)
     with open(history, "a") as f:
         f.write(json.dumps(line) + "\n")
-    return summary

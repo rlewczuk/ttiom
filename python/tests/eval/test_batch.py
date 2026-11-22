@@ -2,6 +2,7 @@
 """ttiom-eval batch-speed and batch-quality (002-ENGINE/BATCH/TESTS): the committed prompt set against spec § Prompts,
 the speed arithmetic on hand-made timestamps, and both reports --fake against build/ttiom --fake-backend."""
 
+import argparse
 import hashlib
 import json
 from collections import Counter
@@ -153,6 +154,28 @@ def test_batch_speed_report(speed):
     assert md[head - 2] == "Telemetry (each configuration's requests pooled):"
     columns = [(c["name"], c["results"]["telemetry"]) for c in summary["configs"]]
     assert md[head : head + 23] == telemetry.table(columns)
+
+
+def test_batch_speed_sessions_selects_configurations(engine_bin, tmp_path):
+    out = tmp_path / "out"
+    argv = ["batch-speed", "--fake", "--engine", str(engine_bin), "--out", str(out), "--set", "fake.step_ms=1"]
+    assert _cli(tmp_path, [*argv, "--sessions", "1"]) == 0
+    summary = json.loads((out / "summary.json").read_text())
+    assert [c["name"] for c in summary["configs"]] == ["sessions-1"]
+    assert sorted(p.name for p in out.iterdir() if p.is_dir()) == ["sessions-1"]
+    assert "| field | sessions-1 |" in (out / "summary.md").read_text()
+
+
+def test_batch_speed_sessions_argument():
+    assert batch.sessions_arg("32,1") == (1, 32)  # in SPEED_CONFIGS order
+    assert batch.sessions_arg("8") == (8,)
+    for bad in ("4", "1,1", "", "x", "1,"):
+        with pytest.raises(argparse.ArgumentTypeError):
+            batch.sessions_arg(bad)
+    from ttiom.eval import cli
+
+    for bad in ("4", "1,1"):
+        assert cli.main(["batch-speed", "--fake", "--sessions", bad]) == 2
 
 
 def _ids_file(path):

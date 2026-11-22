@@ -3,13 +3,15 @@
 
 import argparse
 import dataclasses
+import datetime
+import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
 from ttiom import paths
 from ttiom.client import EngineError, RequestError
-from ttiom.eval import batch, hygiene, quality, repro, speed
+from ttiom.eval import abba, batch, hygiene, quality, repro, scope, speed
 from ttiom.eval.runs import RunError
 
 
@@ -18,7 +20,7 @@ class Command:
     help: str
     add_arguments: Callable[[argparse.ArgumentParser], None]
     run: Callable[[argparse.Namespace], int]  # the exit code
-    timeout_s: int  # --timeout's default
+    timeout_s: int | None  # --timeout's default; None: not passed on (abba: each kind's own)
 
 
 def _seconds(text: str) -> int:
@@ -46,7 +48,7 @@ def _key_value(text: str) -> str:
     return text
 
 
-def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int) -> None:
+def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int | None) -> None:
     """The options of every subcommand (Epic spec § ttiom-eval)."""
     parser.add_argument("--model-dir", metavar="DIR", type=Path, help="default: $TTIOM_MODEL_DIR")
     parser.add_argument("--engine", metavar="FILE", type=Path, help="default: build/ttiom")
@@ -71,7 +73,8 @@ def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int) -> No
         metavar="S",
         type=_seconds,
         default=timeout_s,
-        help=f"per engine job (device-run's limit; lock waits come on top; default {timeout_s})",
+        help="per engine job (device-run's limit; lock waits come on top; default "
+        + ("each kind's own)" if timeout_s is None else f"{timeout_s})"),
     )
     parser.add_argument("--fake", action="store_true", help="the fake backend, without device-run (tests)")
     parser.add_argument(
@@ -114,6 +117,12 @@ COMMANDS: dict[str, Command] = {
         batch.run_speed,
         3600,
     ),
+    "abba": Command(
+        "one kind as A, B, B, A per round, each a fresh cold engine; the paired gain of B over A and the noise",
+        abba.add_arguments,
+        abba.run,
+        None,
+    ),
     "batch-quality": Command(
         "the Teacher's segments scored at sessions=1, and at sessions=32 idle and while 31 requests generate",
         batch.add_quality_arguments,
@@ -133,6 +142,10 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+# The failures main reports as exit 1 (OSError: TimeoutError too).
+ERRORS = (EngineError, RequestError, RunError, ValueError, OSError, paths.PathNotSet, hygiene.GateTimeout)
+
+
 def main(argv: list[str] | None = None) -> int:
     """Exit codes: 0 the tool completed (whatever the numbers), 1 a tool or engine failure, 2 a usage error."""
     try:
@@ -141,7 +154,55 @@ def main(argv: list[str] | None = None) -> int:
         return e.code if isinstance(e.code, int) else 2
     try:
         return COMMANDS[args.command].run(args)
-    # OSError: TimeoutError too
-    except (EngineError, RequestError, RunError, ValueError, OSError, paths.PathNotSet, hygiene.GateTimeout) as e:
+    except ERRORS as e:
         print(f"ttiom-eval: error: {e}", file=sys.stderr)
         return 1
+
+
+@dataclasses.dataclass(frozen=True)
+class Outcome:
+    """A kind run by run_kind. status: ok, oom_killed, gate_timeout or error; reason: the failure's one-line message,
+    None on ok; started, finished: ISO local times in seconds."""
+
+    status: str
+    reason: str | None
+    started: str
+    finished: str
+
+
+def _now() -> str:
+    return datetime.datetime.now().astimezone().replace(microsecond=0).isoformat()
+
+
+def run_kind(argv: list[str], out: Path) -> Outcome:
+    """One kind's run in process, from its argv (whose --out is `out`), classified (MATRIX spec § Running a cell ×
+    kind): ok when it returned 0 and wrote out/summary.json. A failure is printed as main prints it and written to
+    out/failed.json {reason (the status), message, started, finished}."""
+    started = _now()
+    status, reason = "error", None
+    try:
+        args = parser().parse_args(argv)
+        code = COMMANDS[args.command].run(args)
+        if code != 0:
+            reason = f"exit {code}"
+        elif not (out / "summary.json").is_file():
+            reason = f"the kind returned 0 but wrote no summary.json in {out}"
+        else:
+            status = "ok"
+    except SystemExit as e:
+        reason = f"usage error (exit {e.code})"
+    except scope.OomKilled as e:  # before ERRORS: an EngineError
+        status, reason = "oom_killed", str(e)
+    except hygiene.GateTimeout as e:
+        status, reason = "gate_timeout", str(e)
+    except ERRORS as e:
+        reason = str(e)
+    finished = _now()
+    if status == "ok":
+        return Outcome(status, None, started, finished)
+    reason = " ".join(reason.split())  # one line
+    print(f"ttiom-eval: error: {reason}", file=sys.stderr)
+    out.mkdir(parents=True, exist_ok=True)
+    failed = {"reason": status, "message": reason, "started": started, "finished": finished}
+    (out / "failed.json").write_text(json.dumps(failed, indent=1) + "\n")
+    return Outcome(status, reason, started, finished)

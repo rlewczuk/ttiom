@@ -176,6 +176,7 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
             l);
     }
     l.host = placement::host_classes(host, in.slot_bytes, in.reserve_floor, profile);
+    l.host.copies_feed_promotions = in.copies_feed_promotions;
     for (const placement::HostClass& c : l.host.classes) {
         l.region += std::uint64_t{c.slots} * c.slot_bytes;
     }

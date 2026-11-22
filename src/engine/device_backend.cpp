@@ -84,6 +84,7 @@ DeviceParams device_params(const Config& c) {
     p.moe.overlap = true;
     p.moe.decode_spin_us = static_cast<int>(c.get_int("host.decode_spin_us"));
     p.moe.host_fill = c.get_bool("moe.host_fill");
+    p.host_form = c.get_string("host.form") == "mxfp4" ? host::FormKind::mxfp4 : host::FormKind::iq2_xs;
     p.debug = c.get_string("log.level") == "debug";
     p.breakdown = c.get_bool("perf.breakdown");
     p.sync_segments = c.get_bool("perf.sync_segments");
@@ -120,14 +121,15 @@ LedgerInputs ledger_inputs(
         .slot_bytes = std::move(slot_bytes),
         .host_form_scratch = form.scratch_bytes(p.dense.chunk_tokens),
         .reserve_floor =
-            static_cast<std::uint32_t>(reader.lanes(pack)) + static_cast<std::uint32_t>(p.pool.cpus.size())};
+            static_cast<std::uint32_t>(reader.lanes(pack)) + static_cast<std::uint32_t>(p.pool.cpus.size()),
+        .copies_feed_promotions = form.slots_hold_coded_form()};
 }
 
-std::unique_ptr<host::HostForm> open_host_form(const ModelDir& dir) {
+std::unique_ptr<host::HostForm> open_host_form(const ModelDir& dir, host::FormKind kind) {
     try {
-        return host::make_host_form(host::FormKind::iq2_xs, dir);
+        return host::make_host_form(kind, dir);
     } catch (const std::exception& e) {
-        throw DeviceError(std::string("host_form: ") + e.what());
+        throw DeviceError(std::string("host_form: ") + e.what());  // host:: messages carry no step name
     }
 }
 
@@ -388,7 +390,7 @@ private:
     // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1); docs/engine.md § Startup gives the order.
     void open() {
         dir_ = at_step("model_dir", [&] { return ModelDir::open(p_.model_dir); });
-        form_ = open_host_form(*dir_);
+        form_ = open_host_form(*dir_, p_.host_form);
         at_step("reader", [&] { open_reader(); });
         at_step("usage profile", [&] {
             profile_ = std::make_unique<placement::UsageProfile>(placement::UsageProfile::load(p_.profile));

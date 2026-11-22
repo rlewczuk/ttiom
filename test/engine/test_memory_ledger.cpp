@@ -180,6 +180,26 @@ TEST_SUITE("memory") {
         CHECK(l.anonymous() == 153'018'373'008);
     }
 
+    TEST_CASE("MXFP4 classes: one class of 18,800,640 B slots, the scratch entry, copies_feed_promotions carried") {
+        LedgerInputs in = column_a();
+        constexpr std::uint64_t kMxfp4Slot = 18'800'640;  // docs/formats.md § Expert regions: 3 × 6,266,880 B
+        in.slot_bytes.assign(std::size_t{40} * 384, kMxfp4Slot);
+        in.host_form_scratch = 77'846'016;
+        in.reserve_floor = 17;
+        in.copies_feed_promotions = true;
+        const MemoryLedger l = split_memory(in, shipped());
+        CHECK(by_name(l).at("host_form_scratch") == 77'846'016);
+        REQUIRE(l.host.classes.size() == 1);
+        CHECK(l.host.classes[0].slot_bytes == kMxfp4Slot);
+        CHECK(l.host.classes[0].slots == l.host.bytes / kMxfp4Slot);
+        CHECK(l.region == std::uint64_t{l.host.classes[0].slots} * kMxfp4Slot);
+        CHECK(l.host.copies_feed_promotions);
+        CHECK(total(l) == kCap);
+
+        in.copies_feed_promotions = false;
+        CHECK_FALSE(split_memory(in, shipped()).host.copies_feed_promotions);
+    }
+
     TEST_CASE("the event's JSON") {
         SUBCASE("without slot bytes") {
             const MemoryLedger l = split_memory(column_a(), shipped());

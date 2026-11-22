@@ -128,6 +128,14 @@ struct World {
     // gets on_arrival(layer, expert) first (HostRig's: complete_demands()), then its mark must be set; it logs
     // "down_done L E", then clears the mark of the wave whose after is E and submits it.
     std::function<void(int layer, int expert)> on_arrival{};
+    // FakeCold runs the waves on a thread of its own from start, as the pool does while MoeStep's wait_cold polls:
+    // the walk above, except that an expert whose mark is not set is waited for (not on_arrival'd), up to 5 s, then
+    // wait() throws std::logic_error "…its landed mark is never set". The reads must land from another thread.
+    bool cold_async_waves = false;
+    // LoggingHost's landed() returns a mark that is always set (a test's rescue of a hung poll).
+    std::atomic<bool> force_landed{false};
+    // LoggingHost's wave_read throws std::runtime_error for these, before the Host Cache sees it (a refused read).
+    std::function<bool(int layer, int expert)> refuse_wave_read{};
     // FakeHost's lease (logs "lease L E") and demand_result.
     std::function<std::optional<HostSlot>(int layer, int expert)> host_lease = [](int, int) {
         return std::optional<HostSlot>{};

@@ -6,6 +6,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1471,6 +1472,104 @@ TEST_CASE("MOE: a layer's joined reads landing mark join progress while its Cold
     const std::size_t before = marks.size();
     d.run(Mode::Decode, 1, 1);
     CHECK(marks.size() == before);
+}
+
+TEST_CASE("MOE: a layer's leased demand reads landing mark join progress; a stalled one gives no mark") {
+    // MXFP4-KERNEL plan decision 4: a 2,048-row MXFP4 chunk is minutes of demand reads, so the miss path's own reads
+    // mark progress as the joined fill reads do.
+    using clock = std::chrono::steady_clock;
+    std::vector<clock::time_point> marks;  // join_progress's calls, on the Step Thread
+    std::atomic<std::size_t> mark_count{0};
+    MoeOptions options;
+    options.join_progress = [&marks, &mark_count] {
+        marks.push_back(clock::now());
+        mark_count.fetch_add(1, std::memory_order_release);
+    };
+    Rig rig({uniform(4)}, std::move(options), nullptr, false);
+    // Layer 2's first five picks of the one decode row are Offline; each leases the slot of the record after it
+    // (never picked), which is loading. Every other record is resident.
+    constexpr int kOffline = 5;
+    std::vector<int> offline;
+    offline.reserve(kOffline);
+    for (int j = 0; j < kOffline; ++j) {
+        offline.push_back(default_pick(2, 0, j));
+    }
+    const auto is_offline = [offline](int layer, int expert) {
+        return layer == 2 && std::find(offline.begin(), offline.end(), expert) != offline.end();
+    };
+    rig.world.host_state = [is_offline](int layer, int expert) {
+        if (is_offline(layer, expert)) {
+            return std::optional<ttiom::HostCache::State>{};
+        }
+        return std::optional<ttiom::HostCache::State>(
+            is_offline(layer, expert - 1) ? ttiom::HostCache::State::loading : ttiom::HostCache::State::resident);
+    };
+    rig.world.host_lease = [](int layer, int expert) {
+        return std::optional<ttiom::HostSlot>(fake_slot(layer, expert + 1));
+    };
+    const auto clear_marks = [&] {
+        for (const int e : offline) {
+            rig.world.host_landed(2, e + 1).store(false);
+        }
+    };
+    clear_marks();
+    ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
+    Driver d = rig.driver();
+    d.picks = [](int layer, std::int64_t, int j) { return default_pick(layer, 0, j); };  // every step pos 0's
+    {
+        clock::time_point last_landed;
+        std::thread lander([&] {
+            for (const int e : offline) {
+                std::this_thread::sleep_for(50ms);
+                last_landed = clock::now();
+                rig.world.host_landed(2, e + 1).store(true, std::memory_order_release);
+            }
+        });
+        d.run(Mode::Decode, 0, 1);
+        lander.join();
+        CHECK(rig.world.count("write_cold 32") == kLayers);  // the step completed
+        for (const int e : offline) {
+            CHECK(rig.world.count("lease 2 " + std::to_string(e)) == 1);
+        }
+        CHECK(marks.size() >= 2);  // the landings 50 ms apart are seen apart
+        CHECK(marks.size() <= kOffline);
+        REQUIRE_FALSE(marks.empty());
+        CHECK(marks.back() >= last_landed);
+    }
+    // One read stalls: the marks stop at the landings before it, and the wait lasts until it lands.
+    clear_marks();
+    marks.clear();
+    mark_count.store(0);
+    clock::time_point stall_start, stall_end;
+    std::thread lander([&] {
+        for (std::size_t i = 0; i + 1 < offline.size(); ++i) {
+            rig.world.host_landed(2, offline[i] + 1).store(true, std::memory_order_release);
+        }
+        // The poll saw them (scans ≈ 1 ms apart); bounded, so a broken poll fails the checks instead of hanging.
+        const clock::time_point give_up = clock::now() + 10s;
+        while (mark_count.load(std::memory_order_acquire) == 0 && clock::now() < give_up) {
+            std::this_thread::sleep_for(1ms);
+        }
+        std::this_thread::sleep_for(20ms);
+        stall_start = clock::now();
+        std::this_thread::sleep_for(200ms);
+        stall_end = clock::now();
+        rig.world.host_landed(2, offline.back() + 1).store(true, std::memory_order_release);
+    });
+    d.run(Mode::Decode, 1, 1);
+    lander.join();
+    REQUIRE(marks.size() >= 2);
+    CHECK(std::none_of(marks.begin(), marks.end(), [&](clock::time_point m) {
+        return m > stall_start && m < stall_end;  // no mark while the read stalls
+    }));
+    CHECK(marks.back() >= stall_end);
+    // A step without Offline picks or joins marks nothing.
+    rig.world.host_state = [](int, int) {
+        return std::optional<ttiom::HostCache::State>(ttiom::HostCache::State::resident);
+    };
+    marks.clear();
+    d.run(Mode::Decode, 2, 1);
+    CHECK(marks.empty());
 }
 
 TEST_CASE("MOE: the Host Cache's commit follows the Expert Cache's; the duplicate flag follows the Promotions") {

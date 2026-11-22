@@ -5,18 +5,14 @@
 
 #include <doctest/doctest.h>
 
-#include <unistd.h>
-
-#include <algorithm>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
-#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
 
 #include "host/cpu_features.hpp"
 #include "host_test.hpp"
+#include "mini_model_dir.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/loader/model_dir.hpp"
 
@@ -30,51 +26,12 @@ namespace {
 
 const fs::path mini_dir{TTIOM_CONVERT_MINI_DIR};
 
-nlohmann::json read_json(const fs::path& path) {
-    std::ifstream f(path);
-    if (!f) {
-        throw std::runtime_error(path.string() + ": cannot open; run the convert_mini_dir test");
-    }
-    return nlohmann::json::parse(f);
-}
-
-ttiom::ModelShape mini_shape() {
-    const nlohmann::json s = read_json(mini_dir / "model_shape.json");
-    return {
-        .layers = s["layers"].get<int>(),
-        .experts = s["experts"].get<int>(),
-        .hidden = s["hidden"].get<std::uint32_t>(),
-        .intermediate = s["intermediate"].get<std::uint32_t>(),
-        .ista_tensors = s["ista_tensors"].get<std::uint32_t>()};
-}
+ttiom::ModelShape mini_shape() { return ttiom::test::mini::shape(mini_dir); }
 
 std::uint64_t pad(std::uint64_t x) { return (x + 4095) / 4096 * 4096; }
 
-// The mini directory without the Host Pack: symlinks to its files under TMPDIR, the manifest without the entry.
-// Removed on destruction; only the manifest's KiB are written.
-struct NoHostPackDir {
-    fs::path dir = fs::temp_directory_path() / ("ttiom-hostform-mini-" + std::to_string(::getpid()));
-    NoHostPackDir() {
-        fs::remove_all(dir);
-        fs::create_directories(dir);
-        const fs::path src = mini_dir / "model";
-        for (const auto& entry : fs::directory_iterator(src)) {
-            const auto name = entry.path().filename();
-            if (name != "manifest.json" && name != "host-pack.gguf") {
-                fs::create_symlink(fs::absolute(entry.path()), dir / name);
-            }
-        }
-        nlohmann::json m = read_json(src / "manifest.json");
-        nlohmann::json& files = m["files"];
-        files.erase(
-            std::remove_if(
-                files.begin(), files.end(), [](const nlohmann::json& f) { return f["name"] == "host-pack.gguf"; }),
-            files.end());
-        std::ofstream(dir / "manifest.json") << m.dump(2);
-    }
-    ~NoHostPackDir() { fs::remove_all(dir); }
-    NoHostPackDir(const NoHostPackDir&) = delete;
-    NoHostPackDir& operator=(const NoHostPackDir&) = delete;
+struct NoHostPackDir : ttiom::test::mini::NoHostPackDir {
+    NoHostPackDir() : ttiom::test::mini::NoHostPackDir(mini_dir) {}
 };
 
 }  // namespace
@@ -125,7 +82,7 @@ TEST_SUITE("hostform_mini") {
         REQUIRE_FALSE(dir.has_host_pack());
         CHECK_THROWS_WITH_AS(
             (void)ttiom::host::make_host_form(FormKind::iq2_xs, dir),
-            doctest::Contains("iq2_xs needs host-pack.gguf"),
+            doctest::Contains("HostForm (iq2_xs): needs host-pack.gguf"),
             std::runtime_error);
     }
 

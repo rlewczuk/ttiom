@@ -6,12 +6,14 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <map>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <doctest/doctest.h>
@@ -64,7 +66,8 @@ private:
 
 // HOSTEXP's contract: y = 0 for rows without picks, else cold_value of the row's picks in every column. start
 // computes y and logs "cold_start L"; wait sleeps cold_run_ms and logs "cold_wait L" (nothing without a job). With
-// waves, wait first runs them on the Step Thread as World::on_arrival says.
+// waves, wait first runs them on the Step Thread as World::on_arrival says, or, with World::cold_async_waves, start
+// runs them on a thread of its own and wait joins it.
 class FakeCold final : public ttiom::moe::ColdSeam {
 public:
     explicit FakeCold(World& w) : w_(w) {}
@@ -99,13 +102,36 @@ public:
             std::fill_n(y.begin() + static_cast<std::ptrdiff_t>(r * kDim), kDim, cold_value(rows[r]));
         }
         layer_ = layer;
+        if (w_.cold_async_waves && !waves_.reads.empty()) {
+            job_failure_ = nullptr;
+            job_ = std::thread([this, layer] {
+                try {
+                    walk(layer, true);
+                } catch (...) {
+                    job_failure_ = std::current_exception();
+                }
+            });
+        }
+    }
+    FakeCold(const FakeCold&) = delete;
+    FakeCold& operator=(const FakeCold&) = delete;
+    ~FakeCold() override {
+        if (job_.joinable()) {
+            job_.join();
+        }
     }
     host::JobTimes wait() override {
         if (layer_ >= 0) {
             if (w_.on_cold_wait) {
                 w_.on_cold_wait(layer_);
             }
-            if (!waves_.reads.empty()) {
+            if (job_.joinable()) {
+                job_.join();
+                if (job_failure_) {
+                    layer_ = -1;
+                    std::rethrow_exception(std::exchange(job_failure_, nullptr));
+                }
+            } else if (!waves_.reads.empty()) {
                 run_waves();
             }
             sleep_ms(w_.cold_run_ms);
@@ -122,6 +148,11 @@ private:
     void run_waves() {
         const int layer = layer_;
         layer_ = -1;  // a throw leaves no run in flight
+        walk(layer, false);
+        layer_ = layer;
+    }
+    // On the Step Thread (on_arrival for a mark not set) or, async, on job_ (waits up to 5 s for it).
+    void walk(int layer, bool async) {
         std::vector<int> experts;
         experts.reserve(picks_.size());
         for (const host::ColdPick& p : picks_) {
@@ -132,7 +163,12 @@ private:
         for (const int e : experts) {
             const auto p = std::find_if(picks_.begin(), picks_.end(), [e](const auto& q) { return q.expert == e; });
             if (p->landed != nullptr && !p->landed->load(std::memory_order_acquire)) {
-                if (w_.on_arrival) {
+                if (async) {
+                    const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                    while (!p->landed->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < give_up) {
+                        std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    }
+                } else if (w_.on_arrival) {
                     w_.on_arrival(layer, e);
                 }
                 if (!p->landed->load(std::memory_order_acquire)) {
@@ -149,7 +185,6 @@ private:
                 }
             }
         }
-        layer_ = layer;
     }
 
     World& w_;
@@ -157,6 +192,8 @@ private:
     int layer_ = -1;  // the run in flight
     std::vector<host::ColdPick> picks_;
     host::WaveReads waves_;
+    std::thread job_;  // World::cold_async_waves' walk, from start to wait
+    std::exception_ptr job_failure_;
 };
 
 class FakeCache final : public ttiom::moe::CacheSeam {
@@ -373,7 +410,10 @@ public:
     HostCache::State state(const HostSlot& s) const override { return cache_.state(s); }
     std::uint8_t flags(const HostSlot& s) const override { return cache_.flags(s); }
     bool failed(const HostSlot& s) const override { return cache_.failed(s); }
-    const std::atomic<bool>& landed(const HostSlot& s) const override { return cache_.landed(s); }
+    const std::atomic<bool>& landed(const HostSlot& s) const override {
+        static const std::atomic<bool> set{true};
+        return w_.force_landed.load(std::memory_order_acquire) ? set : cache_.landed(s);
+    }
     void demand(const HostSlot& s) override {
         w_.add("demand " + name(s));
         cache_.demand(s);
@@ -406,6 +446,9 @@ public:
     }
     reader::ReadRequest wave_read(const HostSlot& s, int layer, int expert) const override {
         w_.add("wave_read " + std::to_string(layer) + " " + std::to_string(expert));
+        if (w_.refuse_wave_read && w_.refuse_wave_read(layer, expert)) {
+            throw std::runtime_error("LoggingHost: wave_read refused");
+        }
         return cache_.wave_read(s, layer, expert);
     }
     void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last) override {

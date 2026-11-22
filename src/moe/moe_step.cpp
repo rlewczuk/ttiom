@@ -109,7 +109,7 @@ struct MoeStep::Impl {
     using Read = moe::SlotExpert;
     std::vector<Read> leased;  // the layer's leases in ascending id: one demand read each, checked after the wait
     std::vector<Read> joined;  // its loading Host experts, each once: the picks joined their reads
-    std::vector<std::uint8_t> join_seen;  // per joined read: its landed mark was seen set (wait_cold)
+    std::vector<std::uint8_t> join_seen;  // per leased, then joined read: its landed mark was seen set (wait_cold)
     // Per class: leases taken in this layer, and whether the class's reserve ran out. The Offline Experts left over
     // (ascending id, all classes) go in waves.
     std::vector<std::uint32_t> class_leases;
@@ -855,7 +855,7 @@ struct MoeStep::Impl {
             const perf::Scope cold_scope(bd(), perf::Part::cold);
             perf::mark(bd(), in.layer, perf::Event::wait_entered);
             const Clock::time_point entered = bd() != nullptr ? bd()->now() : Clock::time_point{};
-            const host::JobTimes job = wait_cold();
+            const host::JobTimes job = wait_cold(in.step.mode);
             if (bd() != nullptr) {
                 // The wait past the job's resident work: the arrivals' stall (§ Counters).
                 const Clock::time_point returned = bd()->now();
@@ -901,18 +901,26 @@ struct MoeStep::Impl {
         perf::mark(bd(), in.layer, perf::Event::l3_written);
     }
 
-    // The Cold job's wait. With joins and a join_progress callback, it first polls the joined reads' landed marks
-    // until each was seen set, calling join_progress whenever more have landed, so the step watchdog times only the
-    // wait without a landing (STEP-WATCHDOG-FILL-JOINS). The job cannot end before they land: their picks wait on
-    // the marks, which every completion sets, failed or not. A mark seen set counts even if it is cleared later.
-    host::JobTimes wait_cold() {
-        if (!joined.empty() && options.join_progress) {
-            join_seen.assign(joined.size(), 0);
+    // The Cold job's wait. With leased or joined reads and a join_progress callback, it first polls their slots'
+    // landed marks until each was seen set, calling join_progress whenever more have landed, so the step watchdog
+    // times only the wait without a landing (STEP-WATCHDOG-FILL-JOINS; MXFP4-KERNEL: a 2,048-row MXFP4 chunk is
+    // minutes of demand reads). The job cannot end before they land: their picks wait on the marks, which every
+    // completion sets, failed or not. A mark seen set counts even if it is cleared later (a wave reuses the slot); one
+    // missed that way is seen once the slot's last read lands. The waves after the leases' reads are the tail that
+    // cold->wait() times. The scans are ~20 µs apart in a decode step, whose job ends one expert's FFN after its last
+    // landing, and ~1 ms apart in a chunk or score step, whose wait can be minutes.
+    host::JobTimes wait_cold(dense::Mode mode) {
+        const std::size_t n = leased.size() + joined.size();
+        if (n > 0 && options.join_progress) {
+            const auto slot = [this](std::size_t i) -> const HostSlot& {
+                return i < leased.size() ? leased[i].slot : joined[i - leased.size()].slot;
+            };
+            join_seen.assign(n, 0);
             std::size_t seen = 0;
             while (true) {
                 std::size_t now = seen;
-                for (std::size_t i = 0; i < joined.size(); ++i) {
-                    if (join_seen[i] == 0 && host->landed(joined[i].slot).load(std::memory_order_acquire)) {
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (join_seen[i] == 0 && host->landed(slot(i)).load(std::memory_order_acquire)) {
                         join_seen[i] = 1;
                         ++now;
                     }
@@ -921,11 +929,13 @@ struct MoeStep::Impl {
                     seen = now;
                     options.join_progress();
                 }
-                if (seen == joined.size()) {
+                if (seen == n) {
                     break;
                 }
-                // About 1 ms between scans; the Step Thread spins here as the pool's wait does.
-                const Clock::time_point until = Clock::now() + std::chrono::milliseconds(1);
+                // The Step Thread spins here as the pool's wait does.
+                const Clock::time_point until =
+                    Clock::now() +
+                    (mode == dense::Mode::Decode ? std::chrono::microseconds(20) : std::chrono::microseconds(1000));
                 while (Clock::now() < until) {
                     for (int k = 0; k < 64; ++k) {
                         __builtin_ia32_pause();

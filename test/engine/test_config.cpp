@@ -155,6 +155,7 @@ const std::set<std::string> engine_keys = {
     "host.cpus",
     "host.spin_us",
     "host.decode_spin_us",
+    "host.form",
     "engram.decode_readers",
     "engram.batch_readers",
     "engram.cpus",
@@ -309,6 +310,22 @@ TEST_SUITE("config") {
         CHECK_FALSE(f.get_bool("fake.tie_logits"));
     }
 
+    TEST_CASE("host.form: iq2_xs by default (source default), mxfp4 by --set or file") {
+        const Config d = with_sets({});
+        CHECK(d.get_string("host.form") == "iq2_xs");
+        const json e = event_of(d);
+        CHECK(e["config"]["host.form"] == "iq2_xs");
+        CHECK(e["source"]["host.form"] == "default");
+        CHECK(with_sets({"host.form=mxfp4"}).get_string("host.form") == "mxfp4");
+        CHECK(with_sets({"host.form=iq2_xs"}).get_string("host.form") == "iq2_xs");
+        TempDir dir;
+        Config f(options());
+        f.load_file(dir.write("c.json", R"({"host": {"form": "mxfp4"}})"));
+        f.finish();
+        CHECK(f.get_string("host.form") == "mxfp4");
+        CHECK(event_of(f)["source"]["host.form"] == "file");
+    }
+
     TEST_CASE("CPU defaults follow ARCH's rule over the topology") {
         const Config c = with_sets({});
         CHECK(c.get_int("threads.step_cpu") == 0);
@@ -449,6 +466,8 @@ TEST_SUITE("config") {
         check_names(set_error("prefill.chunk_tokens=288"), "prefill.chunk_tokens");
         CHECK(with_sets({"prefill.chunk_tokens=224"}).get_int("prefill.chunk_tokens") == 224);
         check_names(set_error("log.level=loud"), "log.level");
+        check_names(set_error("host.form=q4"), "host.form");
+        check_names(set_error("host.form=\"MXFP4\""), "host.form");
         check_names(set_error("host.cpus="), "host.cpus");
         check_names(set_error("host.cpus=3-x"), "host.cpus");
         check_names(set_error("cache.budget_mib=-1"), "cache.budget_mib");

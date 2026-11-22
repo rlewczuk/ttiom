@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -118,6 +119,23 @@ json config_of(Subprocess& p) {
     return json::parse(line->text).at("config");  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
 }
 
+// The memory_ledger event's entries, in docs/architecture.md § 10.8's order.
+const std::vector<std::string> kLedgerEntries{
+    "engram_allowance",
+    "fixed_buffers",
+    "prefill_window",
+    "promotion_staging",
+    "startup_transient",
+    "session_state",
+    "ttmetal_sysmem",
+    "ttmetal_libraries",
+    "page_tables",
+    "page_cache_slab",
+    "malloc_slack",
+    "host_cache_metadata",
+    "router_copies",
+    "host_form_scratch"};
+
 std::vector<std::string> close_order(const EngineRun& r) {
     std::vector<std::string> names;
     for (const auto& j : r.of("diag")) {
@@ -170,22 +188,7 @@ TEST_CASE("startup") {
     for (const json& e : ledger.at("entries")) {
         names.push_back(e.at("name"));
     }
-    CHECK(
-        names == std::vector<std::string>{
-                     "engram_allowance",
-                     "fixed_buffers",
-                     "prefill_window",
-                     "promotion_staging",
-                     "startup_transient",
-                     "session_state",
-                     "ttmetal_sysmem",
-                     "ttmetal_libraries",
-                     "page_tables",
-                     "page_cache_slab",
-                     "malloc_slack",
-                     "host_cache_metadata",
-                     "router_copies",
-                     "host_form_scratch"});
+    CHECK(names == kLedgerEntries);
     CHECK(ledger.at("host_cache").at("bytes").get<std::uint64_t>() > 0);
     // The IQ2_XS Host Form's 7 slot sizes at the default cap (docs/architecture.md § 10.3's table): every record fits,
     // with a floor of the Host Pack drive's lane + 16 pool CPUs.
@@ -743,4 +746,112 @@ TEST_CASE("sessions4") {
     CHECK(message.find("sessions=32") != std::string::npos);
     CHECK(message.find("context_length=131072") != std::string::npos);
     check_unchanged_since(model, t0);
+}
+
+namespace {
+
+// The ISTA shard paths in /proc/<pid>/maps (MXFP4-KERNEL: none while the engine serves).
+std::vector<std::string> mapped_shards(pid_t pid) {
+    std::ifstream maps("/proc/" + std::to_string(pid) + "/maps");
+    REQUIRE(maps);
+    std::vector<std::string> found;
+    std::string line;
+    while (std::getline(maps, line)) {
+        for (std::uint32_t f = 0; f < ttiom::IstaGguf::shard_count; ++f) {
+            if (line.find(ttiom::IstaGguf::shard_name(f)) != std::string::npos) {
+                found.push_back(line);
+            }
+        }
+    }
+    return found;
+}
+
+}  // namespace
+
+// MXFP4-KERNEL: host.form=mxfp4 at 16 GiB with the fill, no Host Pack read: the ledger's one class of 18,800,640 B
+// slots and no ISTA shard mapped after ready and after the request.
+// Run (test/engine/CMakeLists.txt has its time and bytes): TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv \
+//   scripts/device-run --device --ram --timeout 900 -- ctest --preset model -R '^engine_mxfp4$'
+TEST_CASE("mxfp4") {
+    const std::filesystem::path model = model_dir_or_skip();
+    const auto t0 = std::filesystem::file_time_type::clock::now();
+    std::vector<ttiom::TokenId> ids = passage_ids(model_tokenizer(model), passage_text(TTIOM_SOURCE_DIR));
+    REQUIRE(ids.size() > 16);
+    ids.resize(16);
+    const RunDir dir;
+    bool loaded = false, after_ready = false, after_request = false;
+    const std::vector<std::string> args{
+        "--model-dir",
+        model.string(),
+        "--set",
+        "host.form=mxfp4",
+        "--set",
+        "moe.host_fill=true",
+        "--set",
+        "placement.profile.read_only=true"};
+    const json request{{"type", "generate"}, {"id", "m"}, {"tokens", ids}, {"max_tokens", 8}, {"temperature", 0}};
+    const EngineRun r = run_engine(
+        args,
+        {request},
+        dir,
+        kRunTimeout,
+        {.before_requests =
+             [&](Subprocess& p) {
+                 const auto deadline = Subprocess::Clock::now() + std::chrono::seconds(600);
+                 loaded = wait_err_event(p, "ready", deadline) && wait_err_event(p, "host_cache_loaded", deadline);
+                 const std::vector<std::string> shards = mapped_shards(p.pid());
+                 CHECK_MESSAGE(shards.empty(), "mapped after ready: ", shards.empty() ? "" : shards.front());
+                 after_ready = true;
+             },
+         .after_finals =
+             [&](Subprocess& p) {
+                 const std::vector<std::string> shards = mapped_shards(p.pid());
+                 CHECK_MESSAGE(shards.empty(), "mapped after the request: ", shards.empty() ? "" : shards.front());
+                 after_request = true;
+             }});
+    CHECK(loaded);
+    CHECK(after_ready);
+    CHECK(after_request);
+    CHECK(r.exit_code == 0);
+    check_no_failure(r);
+    check_only_reader_warning(r);
+    REQUIRE(r.of("config").size() == 1);
+    CHECK(r.of("config")[0].at("config").at("host.form") == "mxfp4");
+    REQUIRE(r.of("memory_ledger").size() == 1);
+    const json ledger = r.of("memory_ledger")[0];
+    std::vector<std::string> names;
+    std::uint64_t scratch = 0;
+    for (const json& e : ledger.at("entries")) {
+        names.push_back(e.at("name"));
+        if (e.at("name") == "host_form_scratch") {
+            scratch = e.at("bytes").get<std::uint64_t>();
+        }
+    }
+    CHECK(names == kLedgerEntries);
+    CHECK(scratch > 0);
+    const json& classes = ledger.at("host_cache").at("classes");
+    REQUIRE(classes.size() == 1);
+    CHECK(classes[0].at("slot_bytes") == 18'800'640);
+    CHECK(classes[0].at("reserve_floor") == 17);
+    const json f = r.final_of("m");
+    REQUIRE(f.is_object());
+    const std::string reason = f.at("finish_reason");
+    CHECK((f.at("completion_tokens") == 8 || reason == "stop"));
+    CHECK(reason != "error");
+    const std::vector<json> host_loaded = r.of("host_cache_loaded");
+    REQUIRE(host_loaded.size() == 1);
+    MESSAGE(
+        "engine_mxfp4: ledger ",
+        ledger.at("host_cache").dump(),
+        ", scratch ",
+        scratch,
+        " B; fill ",
+        host_loaded[0].dump(),
+        "; \"",
+        r.text("m"),
+        "\" in ",
+        r.seconds,
+        " s");
+    check_unchanged_since(model, t0);
+    dir.remove();
 }

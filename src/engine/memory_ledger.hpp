@@ -41,6 +41,7 @@ struct LedgerInputs {  // all plain numbers; the last three keep their defaults 
     std::vector<std::uint64_t> slot_bytes{};  // per (layer, expert), layer-major; empty: no classes
     std::uint64_t host_form_scratch = 0;      // HostForm::scratch_bytes(R)
     std::uint32_t reserve_floor = 0;          // reader lanes + CPU workers
+    bool copies_feed_promotions = false;      // HostForm::slots_hold_coded_form(); into MemoryLedger::host
 };
 
 struct LedgerEntry {

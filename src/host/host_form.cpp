@@ -18,12 +18,12 @@ std::unique_ptr<HostForm> make_host_form(FormKind kind, const ModelDir& dir) {
         case FormKind::iq2_xs:
             if (!dir.has_host_pack()) {
                 throw std::runtime_error(
-                    "host_form: iq2_xs needs host-pack.gguf in the Model Directory; run ttiom-convert host-pack");
+                    "HostForm (iq2_xs): needs host-pack.gguf in the Model Directory; run ttiom-convert host-pack");
             }
             return detail::make_iq2xs_form(dir.host_pack());
         case FormKind::mxfp4: return detail::make_mxfp4_form(dir.coded_pack());
     }
-    throw std::invalid_argument("host_form: unknown form");
+    throw std::invalid_argument("make_host_form: unknown form");
 }
 
 }  // namespace ttiom::host

@@ -219,7 +219,7 @@ private:
 class Mxfp4Form final : public HostForm {
 public:
     explicit Mxfp4Form(const CodedPack& pack) : pack_(pack) {
-        require_mxfp4_cpu_features("host_form (mxfp4)");
+        require_mxfp4_cpu_features("HostForm (mxfp4)");
         const auto args = dense::ModelArgs::parse(pack.metadata().get<std::string>("ttiom-coded.config.inference"));
         layout_.layers = pack.layers();
         layout_.experts = pack.experts();

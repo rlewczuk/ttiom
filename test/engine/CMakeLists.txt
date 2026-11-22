@@ -10,6 +10,7 @@ add_executable(test_engine
         test_codec.cpp
         test_config.cpp
         test_device_backend.cpp
+        test_host_form_mini.cpp
         test_engine_process.cpp
         test_engine_protocol.cpp
         test_engine_requests.cpp
@@ -67,6 +68,12 @@ ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LAB
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
 # Its make_backend cases open the loader fixtures' Model Directories.
 set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)
+# The step host_form in both forms and its ledger inputs, on the mini Model Directory without the Host Pack.
+target_compile_definitions(test_engine PRIVATE TTIOM_CONVERT_MINI_DIR="${PROJECT_BINARY_DIR}/test/convert/mini")
+if(UV_EXECUTABLE)
+  ttiom_add_test(NAME host_engine_form_mini COMMAND test_engine --test-suite=form_mini LABEL host)
+  set_tests_properties(host_engine_form_mini PROPERTIES FIXTURES_REQUIRED convert_mini_dir)
+endif()
 ttiom_add_test(NAME host_engine_process COMMAND test_engine --test-suite=process LABEL host)
 # Alone under ctest -j: wall-clock bounds (exit within 2-3 s, cancel within 100-150 ms).
 set_tests_properties(host_engine_process host_engine_protocol host_engine_requests PROPERTIES RUN_SERIAL TRUE)
@@ -177,6 +184,15 @@ ttiom_add_test(NAME engine_cancel COMMAND test_engine_model --test-case=cancel
 # 2.6 MiB of tt-metal's logs, besides a cold compile's 102.1 MiB of temporaries and 70.0 MiB of its kernel cache.
 ttiom_add_test(NAME engine_sessions4 COMMAND test_engine_model --test-case=sessions4
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# MXFP4-KERNEL: host.form=mxfp4 at 16 GiB with the fill (≈ 11.6 GB, waited for), a 16-token prompt and 8 greedy
+# tokens; the memory_ledger's one class of 18,800,640 B slots and no ISTA shard in /proc/<pid>/maps.
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram --timeout 900 -- ctest --preset model -R '^engine_mxfp4$'
+# Budget: ≤ 5 min of device time, < 1 MiB written by the case. 90.1 s of device time (2026-11-22; load 33.4 -> 30.1,
+# I/O full avg60 27.1 -> 14.2, not quiet; fill 624 experts, 11.7 GB in 21.8 s; 641 slots of 18,800,640 B; warm kernel
+# cache), 0.1 MiB written by the case, 2.4 MiB of tt-metal's logs.
+ttiom_add_test(NAME engine_mxfp4 COMMAND test_engine_model --test-case=mxfp4
+               LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^engine_128k$'
 # Keeps the default cap and fill, not run at 16 GiB: its 64 prefill chunks at ≈ 65 s each there (engine_cancel's

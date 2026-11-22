@@ -1244,3 +1244,42 @@ HOST-TIER's gate re-run over the three OFFLINE-MISS parts, A-B-B-A by hand on 20
 
 - Every clause passes: decode, prefill and the 32-Session aggregate ≥ 0.98×, KL ≤ old + 0.002; `test/placement`'s goldens pass unchanged in the Quickcheck. A1's batch-speed and A2's speed ran under other Workers' load (1-min load 25 and 37) and were re-run quiet as A3; B3, an extra new-build speed job, gives 0.986× over all three new runs. I/O pressure (`full avg60`) was under 5 at every job's start (0.0–16.0 at the ends, the runs' own reads).
 - Bits kept (`reproducible=true`, `placement.profile.read_only=true`, the speed prompt's first 2,048 ids as a 64-token greedy generate with `ignore_eos`, then a 257-id score, sent right after the start, so the new build's prefill joined its fill): all 64 `token` and 256 `score` lines equal to the old build's (stdin `$TTIOM_TMP_DIR/offline-miss-engine-caps-bits.jsonl`, compared by `offline-miss-engine-caps-bits-compare.py`).
+
+### MXFP4 at 64 GB (005-SSD-STREAMING/HOST-TIER/MXFP4-KERNEL)
+
+The Epic's "bigger than VRAM + RAM" case: the 289 GB Coded Pack served with `host.form` mxfp4 at a 64 GiB cap, 2026-11-22, ttiom `748bccb` (`ttiom_dirty` false), tt-metal `670c211f1e`, `build/ttiom` from `default`, Model Directory `ds-41-flash-1017-pack2` on `/v/data1` alone (`nvme0n1`, depth 1), 1 Session, no Replicas. Each run: `ttiom-eval <kind> --config <c> [--cold]` with `{"host": {"form": "mxfp4"}, "memory": {"cap_mib": 65536}, "placement": {"profile": {"read_only": true}}}`, inside one outer `scripts/device-run --device --ram --wait 1800`, `VmHWM` and the ISTA shards in `/proc/<pid>/maps` polled every 5 s; the harness is `$TTIOM_TMP_DIR/mxfp4-kernel-{leg.sh,vmhwm.sh,read-eff.py,config.json}`. Ledger: one class of 3,377 slots of 18,800,640 B (region 63,489,761,280 B, reserve floor 17), `host_form_scratch` 77,846,016 B; the fill took the 3,360 hottest records.
+
+| run | run directory (`$TTIOM_DATA_DIR/eval/`) | 1-min load start → end, io full avg60 | wall (device hold) | startup (`ready`) | fill | prefill (4 × 2,048 rows) | decode, 256 steps |
+|---|---|---|---|---|---|---|---|
+| speed 1 | `mxfp4-kernel-speed64-20261122-061627` | 2.2 → **19.4** (not quiet at the end), 4.0 → 3.5 | 1,033 s (17.2 min) | 16.4 s | 3,360 experts, 63.2 GB, 66.2 s | 525.4 s, 15.6 tok/s | 424.2 s, 1.66 s per token (p50 1.58 s) |
+| speed 2 (`--cold`, the re-run) | `mxfp4-kernel-speed64-r2-20261122-063652` | 2.4 → **21.6** (not quiet at the end), 4.5 → 3.3 | 1,026 s (17.1 min) | 16.5 s | 3,360 experts, 63.2 GB, 66.9 s | 517.2 s, 15.8 tok/s | 424.6 s, 1.66 s per token (p50 1.57 s) |
+| quality (`--configs default --cold`) | `mxfp4-kernel-quality64-20261122-070024` | 9.9 → **18.5** (not quiet at the end), 0.2 → 4.5 | 79.0 min of engine (81.1 min device hold with the 2.0 min gate wait) | 17.0 s | 3,360 experts, 63.2 GB, 66.5 s | EVAL `default`: 4,995 positions (≈ 313 windows of 16 rows), ≈ 15 s per window, ≈ 6.5 TB read | |
+
+**Quality:** KL **0.02570** on EVAL `default` (bound ≤ 0.0788; p99 0.306), top-1 94.11 %, PPL 3.172 (Teacher 3.157), with no lossy option; per segment KL 0.021–0.028. The IQ2_XS default gives ≈ 0.082 (§ No-regression gate): MXFP4 is the lossless Cold form, so the remaining KL is the Hot Experts' and the dense path's. The run's `VmHWM` was 65,734,094,848 B (last of 944 polls), and no poll found an ISTA shard mapped.
+
+- **Quiet rule:** every run started quiet (load1 < 16, io full avg60 < 5); another session's jobs raised the load during each, so speed 1 was re-run once (speed 2), which the load broke again. Both are recorded. Both are read-bound (below), and they agree within 2 %.
+- **Per phase** (speed 1; speed 2 in parentheses where it differs):
+
+  | phase | picks Hot / Host Cache / Offline | SSD demand | Promotion | prefetch | fill | stall ms | demand reads, mean `read_ms`, mean queue ms |
+  |---|---|---|---|---|---|---|---|
+  | prefill | 7.1 / 20.2 / 72.8 % (139,209 / 396,468 / 1,430,403) | 755.4 GB, 92.2 MB per prompt token | 0 | 0 | 0 | 503.9 s of `cold_ms` 504.7 s (496.5 s) | 40,179; 12.86 ms (12.66); 123.3 ms |
+  | decode | 37.7 / 16.2 / 46.2 % (38.4 / 16.3 / 45.4 %) | 2,082 MB per token (2,047) | 71.8 MB per token (70.2) | 0 | 0 | 1,583 ms per step (1,578) | 28,355 (27,868), 111 per step; 13.96 ms (14.01); 17.9 ms (17.6) |
+
+  The fill's 63.2 GB ended before the request (`ssd_fill_bytes` 0 in both phases).
+- **Decode read efficiency:** mean `read_ms` 13.96 ms against the drive's calibrated `record_latency_ms` 14.60 ms at 18,800,640 B (0.96×). Queue time is reported, not bounded: a layer's reads queue on the one lane, and in prefill a layer's ≈ 250 reads queue behind each other (123 ms mean).
+- **Read-bound:** decode `stall_ms` is 99 % of `cold_ms` and the drive delivers ≈ 1.31 GB/s (2.08 GB in 1.66 s per token); prefill likewise (755 GB in 504 s of Cold wait, 1.50 GB/s of 18.8 MB reads with the waves' reads in flight). Each 2,048-row chunk is one backend call of ≈ 130 s, over `step_timeout_ms`' 120 s: the leased demand reads' progress marks (`MoeStep::wait_cold`, this Issue) kept the watchdog from ending it.
+- **Cap honoured** (speed 1; speed 2 the same within 2 MB): `VmHWM` 65,811,656,704 B (last of 205 polls) ≤ cap − page-cache entries 67,638,476,736 B (margin 1.70 GiB); the ledger's `anonymous` 66,276,616,592 B is 1.007× `VmHWM`; 14 entries, one class of 3,377 slots.
+- **No shard mapping:** every poll of both speed runs (205 and 204, from the engine's start to its exit) found no ISTA shard in `/proc/<pid>/maps`; `ready` came, so the Model Directory opened with its four shards listed in the manifest.
+- **Device hold:** each run is one outer `device-run` job, alone on the device (the lock serialised it with the other Workers' jobs): 17.1–17.2 min per speed run, 81.1 min for the quality run. Like `engine_128k`, these are one-off measurements over the 22.5-min device-hold limit for tests (HOST-TIER spec § Tests and runs), not tests.
+- **Estimate** (`.cswd/issues/005-SSD-STREAMING/HOST-TIER/MXFP4-KERNEL/research/estimate.md`, calibrated on OFFLINE-MISS's IQ2_XS runs) beside the measurement:
+
+  | | estimate (raw → calibrated) | measured (speed 1) |
+  |---|---|---|
+  | fill | 3,360 records, 63.2 GB, ≈ 69 s | 3,360 records, 63.2 GB, 66.2 s |
+  | prefill | 899 → 737 GB, 686 → 563 s | 755 GB, 525 s |
+  | decode | 2.48 → 1.79 GB per token, 485 → 349 s | 2.08 GB per token, 424 s |
+  | Promotions | ≈ 70 MB per token | 71.8 MB per token |
+  | speed total | ≈ 22 → 17 min | 17.2 min |
+  | quality total | ≈ 2.4 h → 57 min, 4.3–11.3 TB | 79 min, ≈ 6.5 TB |
+
+  The calibration (0.72 for decode, 0.82 for prefill, 0.38 for score windows, from IQ2_XS) under-predicts MXFP4's misses: more experts stay Offline at 3,377 slots of 18.8 MB than at IQ2_XS's 6,542 slots of 9–11 MB.

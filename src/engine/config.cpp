@@ -77,6 +77,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.spin_us", Kind::integer, 2000},
         {"host.decode_spin_us", Kind::integer, 10000},
+        {"host.form", Kind::enumeration, "iq2_xs", 0, 0, {"iq2_xs", "mxfp4"}},
         {"engram.decode_readers", Kind::integer, 4, 1},
         {"engram.batch_readers", Kind::integer, 16, 1},
         {"engram.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},

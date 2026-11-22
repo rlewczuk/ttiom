@@ -7,9 +7,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <future>
 #include <initializer_list>
 #include <iterator>
@@ -18,6 +21,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -436,6 +440,75 @@ TEST_CASE("MOE miss: the demand counts include every wave read") {
     CHECK(t.demand_bytes == 6 * 4096);  // class 0's whole 4 KiB slots
     CHECK(t.demand_queue_ms == doctest::Approx((2 * 0.25) + (4 * 0.75)));
     CHECK(t.demand_read_ms == doctest::Approx((2 * 3.5) + (4 * 2.0)));
+}
+
+TEST_CASE("MOE miss: with join_progress, waves reusing the leased slots under async reads end the poll and mark") {
+    // MXFP4-KERNEL R1-1: wait_cold polls the leased slots' marks while the job's waves clear and set them again (a
+    // 2-slot reserve for 6 Offline Experts at every layer), the reads landing from FakeReads' completer threads and the
+    // waves running on FakeCold's own thread, as on the pool. A poll that never ends is rescued after 10 s (the marks
+    // read as set), so a broken poll fails the checks instead of hanging; one still running 5 s later aborts.
+    for (const bool refused : {false, true}) {
+        CAPTURE(refused);
+        std::atomic<std::size_t> marks{0};
+        HostRig rig({2, 2}, {12, 2}, ttiom::MoeOptions{.join_progress = [&marks] { marks.fetch_add(1); }});
+        rig.world.cold_async_waves = true;
+        rig.world.on_arrival = nullptr;
+        if (refused) {
+            rig.world.refuse_wave_read = [](int layer, int expert) { return layer == 2 && expert == 58; };
+        }
+        rig.reads.start_completer(refused ? 42 : 41);
+        rig.prepare();
+        Driver d = rig.driver();
+        d.picks = [](int, std::int64_t, int j) { return 60 - (2 * j); };  // 50 .. 60, class 0
+        std::atomic<bool> ended{false};
+        bool rescued = false;
+        std::thread rescue([&] {
+            const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!ended.load() && std::chrono::steady_clock::now() < give_up) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!ended.load()) {
+                rescued = true;
+                rig.world.force_landed.store(true);
+            }
+            // A poll the set marks do not end (it waits for more landings than its marks can show) cannot be
+            // rescued: end the process with the reason rather than hang until ctest's timeout.
+            const auto last = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!ended.load() && std::chrono::steady_clock::now() < last) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!ended.load()) {
+                std::fputs("MOE miss: the step never ended: wait_cold's poll hangs\n", stderr);
+                std::abort();
+            }
+        });
+        std::string error;
+        try {
+            d.run(Mode::Decode, 0, 1);
+        } catch (const std::exception& e) {
+            error = e.what();
+        }
+        ended = true;
+        rescue.join();
+        CHECK_FALSE(rescued);
+        const int layers = refused ? 3 : kLayers;                 // a refused wave ends the step after its layer's wait
+        CHECK(marks.load() >= static_cast<std::size_t>(layers));  // each layer's poll saw its leased reads land
+        if (refused) {
+            CHECK(error == "MoeStep: layer 2 expert 58: its demand read failed (failed)");
+            CHECK(rig.world.count("write_cold 32") == 2);
+        } else {
+            CHECK(error.empty());
+            CHECK(rig.world.count("write_cold 32") == kLayers);
+            CHECK(rig.submits(ByteClass::demand) == 6 * kLayers);
+        }
+        for (int l = 0; l < layers; ++l) {
+            CAPTURE(l);
+            for (const int e : {54, 56, 58, 60}) {
+                CHECK(rig.world.count("wave_read " + std::to_string(l) + " " + std::to_string(e)) == 1);
+            }
+        }
+        rig.reads.stop_completer();
+    }
 }
 
 TEST_CASE("MOE miss: a pick the hook skips gets no Hot entry, Cold pick, lease or read; other tiers are refused") {

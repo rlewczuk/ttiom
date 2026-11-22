@@ -108,6 +108,7 @@ TEST_SUITE("device") {
         CHECK(p.pool.cpus == c.get_cpus("host.cpus"));
         CHECK(p.pool.spin_us == 2000);
         CHECK(p.moe.decode_spin_us == 10000);
+        CHECK(p.host_form == ttiom::host::FormKind::iq2_xs);
         CHECK(p.pool.test_jitter_us == 0);
         CHECK(p.engram.decode_readers == 4);
         CHECK(p.engram.batch_readers == 16);
@@ -183,10 +184,12 @@ TEST_SUITE("device") {
             "placement.profile.read_only=true",
             "placement.trace=/tmp/t",
             "log.level=debug",
+            "host.form=mxfp4",
             "perf.breakdown=false",
             "perf.sync_segments=true",
         });
         const DeviceParams p = device_params(c);
+        CHECK(p.host_form == ttiom::host::FormKind::mxfp4);
         CHECK(p.model_dir == std::filesystem::path("/m"));
         CHECK(p.dense.context_length == 4096);
         CHECK(p.dense.chunk_tokens == 512);
@@ -317,7 +320,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("ledger_inputs: the Promotion staging is CACHE's ExpertCache::staging_bytes") {
         const ModelDir dir = open_fixture("model");
-        const auto form = ttiom::engine::open_host_form(dir);
+        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs);
         const ttiom::reader::Reader reader(dir, {});
         for (const char* part : {"reader.part_kib=4096", "reader.part_kib=68", "reader.part_kib=204"}) {
             CAPTURE(part);
@@ -330,7 +333,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("ledger_inputs: the Host Form's slot bytes and scratch, floor = the Host Pack's lanes + host.cpus") {
         const ModelDir dir = open_fixture("model");
-        const auto form = ttiom::engine::open_host_form(dir);
+        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs);
         const ttiom::reader::Reader reader(dir, {});
         for (const char* cpus : {"host.cpus=4-6", "host.cpus=4-11"}) {
             CAPTURE(cpus);
@@ -347,18 +350,20 @@ TEST_SUITE("device") {
             CHECK(in.host_form_scratch == form->scratch_bytes(512));
             CHECK(reader.lanes(ttiom::reader::Pack::host) > 0);
             CHECK(in.reserve_floor == reader.lanes(ttiom::reader::Pack::host) + p.pool.cpus.size());
+            CHECK_FALSE(in.copies_feed_promotions);  // IQ2_XS slots hold the Host Form, not the Coded Form
         }
     }
 
     TEST_CASE("open_host_form: a Model Directory without the Host Pack names the file and the converter step") {
         const ModelDir dir = open_fixture("model-no-host");
         try {
-            (void)ttiom::engine::open_host_form(dir);
+            (void)ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs);
             FAIL("open_host_form did not throw");
         } catch (const ttiom::engine::DeviceError& e) {
             const std::string what = e.what();
             CAPTURE(what);
             CHECK(what.rfind("host_form: ", 0) == 0);
+            CHECK(what.find("host_form", 1) == std::string::npos);  // the step's name once: open_host_form's
             CHECK(what.find("host-pack.gguf") != std::string::npos);
             CHECK(what.find("ttiom-convert host-pack") != std::string::npos);
         }
@@ -366,7 +371,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("make_backend: constructs") {
         const ModelDir dir = open_fixture("model");
-        const auto form = ttiom::engine::open_host_form(dir);
+        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs);
         ttiom::reader::Reader reader(dir, {});
         const ttiom::HostCacheConfig host_config;
         CHECK(

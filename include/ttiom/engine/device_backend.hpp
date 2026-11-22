@@ -52,6 +52,8 @@ struct DeviceParams {
     bool breakdown = true;       // perf.breakdown
     bool sync_segments = false;  // perf.sync_segments
     bool layer_events = false;   // perf.layer_events
+    // host.form: the form of step host_form (open_host_form)
+    host::FormKind host_form = host::FormKind::iq2_xs;
     // dense.breakdown, engram.breakdown and moe.breakdown stay null here: the backend points them at its own.
 };
 
@@ -63,8 +65,9 @@ DeviceParams device_params(const Config&);
 LedgerInputs ledger_inputs(
     const DeviceParams&, std::uint64_t cap, CapSource, const ModelDir&, const host::HostForm&, const reader::Reader&);
 
-// Step host_form: the IQ2_XS form (host::make_host_form); DeviceError "host_form: …" when it fails.
-std::unique_ptr<host::HostForm> open_host_form(const ModelDir&);
+// Step host_form: host.form's form (host::make_host_form), with the MXFP4 CPU check; DeviceError "host_form…" when it
+// fails.
+std::unique_ptr<host::HostForm> open_host_form(const ModelDir&, host::FormKind);
 
 inline constexpr std::uint32_t kSlotFloorPerLayer = 2;  // docs/architecture.md § 8.2.1
 

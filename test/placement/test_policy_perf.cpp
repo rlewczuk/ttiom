@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <numeric>
 #include <vector>
 
 #include "placement_test.hpp"
@@ -48,6 +49,7 @@ Expert pick(std::uint64_t seed) {
 }  // namespace
 
 TEST_SUITE("perf") {
+    // Three tiers (POLICY-IFACE): a capped seven-class Host budget, each pick's tier set, 12 transients per tick.
     TEST_CASE("40 observe() calls and one tick() per decode step take at most 50 us (median)") {
         ProfileFile file;
         for (std::uint64_t l = 0; l < 40; ++l) {
@@ -61,9 +63,15 @@ TEST_SUITE("perf") {
             UsageProfile::load({.shipped = path, .learned = path.string() + ".learned", .shipped_only = true});
         // docs/architecture.md § 5.1's example budget (strata_oracle.py's CACHE_5_1).
         const std::uint64_t slot = 18'800'640;
-        const Budgets budgets{15'163'661'312, std::vector<std::uint64_t>(40, slot)};
+        Budgets budgets = one_card(15'163'661'312, std::vector<std::uint64_t>(40, slot));
+        const std::vector<std::uint64_t> host_slots = iq2xs_slots();
+        budgets.host = host_classes(
+            std::accumulate(host_slots.begin(), host_slots.end(), std::uint64_t{0}) / 2, host_slots, 17, profile);
+        REQUIRE(budgets.host.classes.size() == 7);
         StrataPolicy policy;
-        const Placement placement = policy.initial(budgets, profile);
+        const CardPlacement placement = policy.initial(budgets, profile).cards.at(0);
+        std::vector<ExpertRef> transients(12);
+        std::vector<Tier> tiers(6);
 
         // The Expert Cache, emulated: every Promotion is done at the next tick.
         std::vector<std::uint8_t> resident(std::size_t{40} * 384, 0);
@@ -88,11 +96,18 @@ TEST_SUITE("perf") {
                 for (std::size_t i = 0; i < 6; ++i) {
                     experts[i] = pick(std::uint64_t{step} * 240 + std::uint64_t{l} * 6 + i);
                     on_device[i] = resident[l * 384 + experts[i]];
+                    tiers[i] = on_device[i] != 0 ? Tier::device : (experts[i] % 4 == 0 ? Tier::offline : Tier::host);
                 }
-                policy.observe({1, Phase::decode, step, 1, l, experts, weights, on_device});
+                LayerStep s{1, Phase::decode, step, 1, l, experts, weights, on_device};
+                s.tiers = tiers;
+                policy.observe(s);
             }
-            const Decisions decided = policy.tick({Phase::decode, 1, results, {}});
+            for (std::size_t j = 0; j < transients.size(); ++j) {
+                transients[j] = {static_cast<std::uint16_t>((step + j) % 40), pick(std::uint64_t{step} * 12 + j)};
+            }
+            const Decisions decided = policy.tick({Phase::decode, 1, results, {}, transients, {}});
             us.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count());
+            REQUIRE(decided.release.size() == transients.size());
             queued = decided.promote;
             promotions += queued.size();
         }

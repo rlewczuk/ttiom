@@ -23,6 +23,7 @@
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/placement/policy.hpp"
+#include "ttiom/placement/trace.hpp"
 #include "ttiom/reader/reader.hpp"
 
 namespace ttiom::moe {
@@ -85,6 +86,7 @@ public:
     virtual void set_heat(std::span<const float> heat) = 0;
     virtual void start_fill(
         std::span<const placement::Prefetch> host_loads, std::function<void(const HostCacheLoadReport&)> done) = 0;
+    virtual void wait_fill() = 0;                                   // Reproducible Mode, before ready
     virtual std::uint64_t offset(int layer, int expert) const = 0;  // the record's offset in its pack
     virtual std::uint64_t size(int layer, int expert) const = 0;    // the record's size: a HostCopy's bytes
     virtual void pin(const HostSlot&) = 0;
@@ -125,11 +127,16 @@ class Backend {
 public:
     virtual ~Backend() = default;
     virtual void bind(ttnn::MeshDevice& /*device*/) {}  // the public prepare(), before the rest
+    // The Coded Pack's expert layers and count, and the picks per token (k) of its inference config.
+    virtual placement::TraceDims dims() const = 0;
     virtual std::unique_ptr<HotSeam> make_hot(int max_rows) = 0;
     virtual std::unique_ptr<ColdSeam> make_cold(int max_rows) = 0;
     virtual std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens) = 0;
-    virtual placement::Budgets budgets() = 0;
-    virtual std::unique_ptr<CacheSeam> make_cache(const placement::Placement&) = 0;  // the last device allocation
+    virtual placement::CardBudget budgets() = 0;
+    virtual std::vector<placement::Drive> drives() const = 0;  // Budgets.drives: the reader's (Reader::drives)
+    // Tick.io: the reader's snapshot, on the Step Thread only; drive_rate_bps is valid until the next call.
+    virtual placement::IoSnapshot io() = 0;
+    virtual std::unique_ptr<CacheSeam> make_cache(const placement::CardPlacement&) = 0;  // the last device allocation
     virtual std::unique_ptr<ReaderSeam> make_reader() = 0;
     virtual std::unique_ptr<HostSeam> make_host(const placement::HostBudget&) = 0;  // the region, locked
 };

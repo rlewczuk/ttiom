@@ -47,9 +47,9 @@ using Clock = std::chrono::steady_clock;
 // expires only after a helper has failed. The thrown read error ends the Promotion, so a lost release fails the
 // case instead of leaving ~Pipeline joining a thread that nobody wakes.
 constexpr std::chrono::seconds kHoldLimit{30};
+using placement::CardPlacement;
 using placement::Decisions;
 using placement::Eviction;
-using placement::Placement;
 using placement::Promotion;
 using placement::Result;
 using Status = Result::Status;
@@ -133,8 +133,9 @@ inline std::uint64_t expert_payload(int layer, int expert) {
 }
 
 // slots per layer, a spare where 2 <= slots, and the loads in order with ids from 1.
-inline Placement make_placement(std::vector<std::uint16_t> slots, const std::vector<std::pair<int, int>>& loads = {}) {
-    Placement p;
+inline CardPlacement make_placement(
+    std::vector<std::uint16_t> slots, const std::vector<std::pair<int, int>>& loads = {}) {
+    CardPlacement p;
     p.slots = std::move(slots);
     for (std::uint16_t s : p.slots) {
         p.spare.push_back(s >= 2 ? 1 : 0);

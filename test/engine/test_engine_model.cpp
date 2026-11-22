@@ -19,6 +19,7 @@
 #include <set>
 #include <string>
 #include <system_error>
+#include <variant>
 #include <vector>
 
 #include "support/model_run.hpp"
@@ -27,6 +28,7 @@
 #include "ttiom/loader/gguf.hpp"
 #include "ttiom/loader/ista.hpp"
 #include "ttiom/placement/policy.hpp"
+#include "ttiom/placement/trace.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 #include "ttiom/tokenizer.hpp"
 
@@ -367,7 +369,7 @@ FileStat stat_of(const std::filesystem::path& p) {
 
 std::uint64_t total_counts(const ttiom::placement::UsageProfile& u) {
     std::uint64_t n = 0;
-    for (std::uint16_t l = 0; l < ttiom::placement::kLayers; ++l) {
+    for (std::uint16_t l = 0; l < u.layers(); ++l) {
         for (const std::uint64_t c : u.counts(l)) {
             n += c;
         }
@@ -492,7 +494,7 @@ TEST_CASE("learned") {
             " learned picks, ",
             r.seconds,
             " s");
-        CHECK(learned == std::uint64_t{ttiom::placement::kPicks} * ttiom::placement::kLayers * fed);
+        CHECK(learned == std::uint64_t{6} * 40 * fed);  // k picks × 40 layers per token
     }
     CHECK_FALSE(std::filesystem::exists(run_path));
     CHECK(stat_of(model_learned) == before);
@@ -975,5 +977,184 @@ TEST_CASE("skip") {
     CHECK(stat_of(d, "d", "substituted_picks") > 0);
     CHECK(stat_of(e, "d", "skipped_picks") == 0);
     CHECK(demand_per_token(d, "d") < demand_per_token(e, "d"));
+    check_unchanged_since(model, t0);
+}
+
+// POLICY-IFACE: tier independence and Reproducible Mode. One build/ttiom per cap (64 GB, 128 GB and the cap key's
+// default, auto, which resolves from RLIMIT_MEMLOCK on this machine), each in Reproducible Mode with the IQ2_XS Host
+// Form and the fill waited for; the 64 GB one serves the requests twice. At sessions 2 the generate prompt is a
+// short-prompt part of a 32-row step and decode runs in 32-row steps, not prefill chunks (those, with Offline
+// Experts, are PREFILL-STREAM's); context_length 65536 keeps the KV, and so the auto Expert Cache budget, of one
+// default session. The score rows' top and argmax and the generated ids must be
+// bit-identical across caps and repeats; the routing traces show the Offline share and that nothing moves after the
+// fill. With TTIOM_TIER_TRACE_DIR set the traces are kept there (TRACE-REPLAY validates against them).
+// Run: see engine_tier_caps' registration (test/engine/CMakeLists.txt).
+namespace {
+
+struct TraceFacts {
+    std::uint64_t picks = 0, offline = 0;
+    std::size_t ticks = 0, last_fill_tick = 0;  // 1-based; 0: no fill Result
+    std::size_t moved_after_fill = 0;           // ticks from the fill's last Result on with admit, host_evict,
+                                                // prefetch or promote
+};
+
+TraceFacts trace_facts(const std::filesystem::path& path) {
+    TraceFacts f;
+    std::vector<ttiom::placement::TickRecord> ticks;
+    ttiom::placement::TraceReader reader(path);
+    CHECK(reader.header().minor == 1);
+    while (const auto rec = reader.next()) {
+        if (const auto* s = std::get_if<ttiom::placement::StepRecord>(&*rec)) {
+            CHECK(s->tiers.size() == s->experts.size());
+            for (const ttiom::placement::Tier t : s->tiers) {
+                ++f.picks;
+                f.offline += t == ttiom::placement::Tier::offline ? 1 : 0;
+            }
+            continue;
+        }
+        ticks.push_back(std::get<ttiom::placement::TickRecord>(*rec));
+        CHECK(ticks.back().host);
+        for (const ttiom::placement::Result& r : ticks.back().results) {
+            if (r.id >= ttiom::placement::kFirstPrefetchId) {
+                f.last_fill_tick = ticks.size();
+            }
+        }
+    }
+    CHECK_FALSE(reader.truncated());
+    f.ticks = ticks.size();
+    for (std::size_t t = f.last_fill_tick == 0 ? 0 : f.last_fill_tick - 1; t < ticks.size(); ++t) {
+        const ttiom::placement::Decisions& d = ticks[t].decisions;
+        if (!d.admit.empty() || !d.host_evict.empty() || !d.prefetch.empty() || !d.promote.empty()) {
+            ++f.moved_after_fill;
+        }
+    }
+    return f;
+}
+
+// Each score row's argmax and top, in order.
+std::vector<json> score_rows(const EngineRun& r, const std::string& id) {
+    std::vector<json> v;
+    for (const auto& j : r.of("score", false)) {
+        if (j.value("id", "") == id) {
+            v.push_back({j.at("argmax"), j.at("top")});
+        }
+    }
+    return v;
+}
+
+}  // namespace
+
+TEST_CASE("tier_caps") {
+    const std::filesystem::path model = model_dir_or_skip();
+    const auto t0 = std::filesystem::file_time_type::clock::now();
+    const std::vector<ttiom::TokenId> passage = passage_ids(model_tokenizer(model), passage_text(TTIOM_SOURCE_DIR));
+    REQUIRE(passage.size() >= 256);
+    const std::vector<ttiom::TokenId> scored(passage.begin(), passage.begin() + 256);
+    const std::vector<ttiom::TokenId> prompt(passage.begin(), passage.begin() + 24);  // a part of one 32-row step
+    const auto requests = [&](const std::string& n) {
+        return std::vector<json>{
+            {{"type", "score"}, {"id", "s" + n}, {"tokens", scored}},
+            {{"type", "generate"},
+             {"id", "g" + n},
+             {"tokens", prompt},
+             {"max_tokens", 64},
+             {"temperature", 0},
+             {"ignore_eos", true}}};
+    };
+    const char* kept = std::getenv("TTIOM_TIER_TRACE_DIR");  // NOLINT(concurrency-mt-unsafe): before any thread
+    constexpr auto kRun = std::chrono::seconds(420);         // three runs within the entry's 1350 s
+
+    struct Cap {
+        std::string name, mib;
+        bool repeat;
+        double min_offline;  // the least share of the picks Offline; 0: none Offline
+    };
+    const std::vector<Cap> caps{
+        {"64g", "65536", true, 0.01}, {"128g", "131072", false, 0.005}, {"auto", "auto", false, 0.0}};
+    std::vector<EngineRun> runs;
+    for (const Cap& cap : caps) {
+        CAPTURE(cap.name);
+        const KeptRunDir dir("tier-caps-" + cap.name);
+        const std::filesystem::path trace =
+            (kept != nullptr && *kept != '\0' ? std::filesystem::path(kept) : dir.dir.path) /
+            ("tier-caps-" + cap.name + ".trace");
+        std::filesystem::create_directories(trace.parent_path());
+        const std::vector<std::string> args{
+            "--model-dir",
+            model.string(),
+            "--set",
+            "reproducible=true",
+            "--set",
+            "sessions=2",
+            "--set",
+            "context_length=65536",
+            "--set",
+            "moe.host_fill=true",
+            "--set",
+            "host.form=iq2_xs",
+            "--set",
+            "memory.cap_mib=" + cap.mib,
+            "--set",
+            "placement.trace=" + trace.string(),
+            "--set",
+            "placement.profile.read_only=true"};
+        std::vector<json> reqs = requests("1");
+        if (cap.repeat) {
+            const std::vector<json> again = requests("2");
+            reqs.insert(reqs.end(), again.begin(), again.end());
+        }
+        EngineRun r = run_engine(args, reqs, dir.dir, kRun);
+        CHECK(r.exit_code == 0);
+        check_no_failure(r);
+        CHECK(r.strict_problems.empty());
+        REQUIRE(r.of("memory_ledger").size() == 1);
+        const json ledger = r.of("memory_ledger")[0];
+        const TraceFacts f = trace_facts(trace);
+        const double share = f.picks > 0 ? static_cast<double>(f.offline) / static_cast<double>(f.picks) : 0.0;
+        MESSAGE(
+            "engine_tier_caps ",
+            cap.name,
+            ": cap ",
+            ledger.at("cap").dump(),
+            " B (",
+            ledger.at("cap_source").get<std::string>(),
+            "), ",
+            r.seconds,
+            " s, Offline ",
+            f.offline,
+            " of ",
+            f.picks,
+            " picks (",
+            100.0 * share,
+            " %), ",
+            f.ticks,
+            " ticks, the fill's last Result at tick ",
+            f.last_fill_tick,
+            ", trace ",
+            std::filesystem::file_size(trace),
+            " B");
+        CHECK(f.last_fill_tick > 0);
+        CHECK(f.moved_after_fill == 0);
+        if (cap.min_offline > 0) {
+            CHECK_MESSAGE(share >= cap.min_offline, "cap ", ledger.at("cap").dump());
+        } else {
+            CHECK_MESSAGE(f.offline == 0, "the auto cell's cap ", ledger.at("cap").dump(), " B");
+        }
+        for (const char* id : {"s1", "g1"}) {
+            CHECK(r.final_of(id).is_object());
+        }
+        CHECK(score_rows(r, "s1").size() == scored.size() - 1);
+        CHECK(token_ids(r, "g1").size() == 64);
+        if (cap.repeat) {
+            CHECK(score_rows(r, "s2") == score_rows(r, "s1"));
+            CHECK(token_ids(r, "g2") == token_ids(r, "g1"));
+        }
+        runs.push_back(std::move(r));
+    }
+    for (std::size_t i = 1; i < runs.size(); ++i) {
+        CAPTURE(caps[i].name);
+        CHECK(score_rows(runs[i], "s1") == score_rows(runs[0], "s1"));
+        CHECK(token_ids(runs[i], "g1") == token_ids(runs[0], "g1"));
+    }
     check_unchanged_since(model, t0);
 }

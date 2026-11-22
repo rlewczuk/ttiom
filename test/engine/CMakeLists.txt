@@ -205,6 +205,20 @@ ttiom_add_test(NAME engine_mxfp4 COMMAND test_engine_model --test-case=mxfp4
 # five processes (≈ 2.5 MiB each; the logs' estimate, 2.4 MiB, counts one set).
 ttiom_add_test(NAME engine_skip COMMAND test_engine_model --test-case=skip
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# POLICY-IFACE: tier independence and Reproducible Mode: three build/ttiom runs in Reproducible Mode (IQ2_XS, the fill
+# waited for) at caps of 64 GB, 128 GB and the cap key's default, auto (here 171,798,691,840 B from RLIMIT_MEMLOCK);
+# sessions 2 at context_length 65536, so the generate prompt runs as part of a 32-row step, not a prefill chunk. The
+# 64 GB one serves its score request (passage.txt's first 256 positions) and generate request (24 prompt tokens, 64
+# greedy) twice. Its fast default checks: moe_step_host's Reproducible fill wait and host_placement's static over capped budgets.
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv [TTIOM_TIER_TRACE_DIR=<dir>]
+#   scripts/device-run --device --ram --wait 1800 --timeout 1500 -- ctest --preset model -R '^engine_tier_caps$'
+# Budget: <= 15 min of device time, <= 16 MiB written by the case. 664.3 s of device time (2026-11-22; load 1.8 ->
+# 5.8, I/O full avg60 6.6 -> 49.5, not quiet; 64 GB 338.7 s with the repeats, Offline 45.7 % of picks; 128 GB
+# 164.6 s, Offline 0.78 % (its check: >= 0.5 %; the 64 GB cell's >= 1 %); auto 160.5 s, Offline 0; every fill's
+# Results at tick 1; warm kernel cache; an earlier run the same day, 660.4 s, gave the same shares), 13.9 MiB written
+# by the case (its three traces 1.4-2.1 MiB each, plus 2.5 MiB of tt-metal's logs per process).
+ttiom_add_test(NAME engine_tier_caps COMMAND test_engine_model --test-case=tier_caps
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^engine_128k$'
 # Keeps the default cap and fill, not run at 16 GiB: its 64 prefill chunks at ≈ 65 s each there (engine_cancel's

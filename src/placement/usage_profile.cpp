@@ -21,7 +21,6 @@ namespace ttiom::placement {
 namespace {
 
 constexpr std::size_t kHeaderBytes = 128;
-constexpr std::size_t kCells = std::size_t{kLayers} * kExperts;
 constexpr const char* kModel = "DeepSeek-V4.1-Flash-1017";
 
 template <typename T>
@@ -45,12 +44,14 @@ struct ProfileData {
     std::uint32_t k = 0;
     std::uint64_t tokens = 0;
     std::string model;
-    std::vector<std::uint64_t> counts;  // rows 0-39, layer-major
+    std::uint16_t layers = 0, experts = 0;  // the rows used
+    std::vector<std::uint64_t> counts;      // rows 0…layers−1, layer-major
 };
 
-// The file at `path`, or the reason it is not a Usage Profile for this model.
+// The file at `path`, or the reason it is not a Usage Profile of `layers` × `experts` (0: the file's).
 // nullopt with an empty reason: the file does not exist.
-std::optional<ProfileData> read_profile(const std::filesystem::path& path, std::string& reason) {
+std::optional<ProfileData> read_profile(
+    const std::filesystem::path& path, std::uint16_t want_layers, std::uint16_t want_experts, std::string& reason) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
         std::error_code ec;
@@ -81,8 +82,12 @@ std::optional<ProfileData> read_profile(const std::filesystem::path& path, std::
         reason = "header_bytes " + std::to_string(header);
         return std::nullopt;
     }
-    if (layers < kLayers || experts != kExperts) {
-        reason = std::to_string(layers) + " x " + std::to_string(experts) + " counts, want >= 40 x 384";
+    const std::uint32_t use_layers = want_layers == 0 ? layers : want_layers;
+    const std::uint32_t use_experts = want_experts == 0 ? experts : want_experts;
+    if (layers < use_layers || experts != use_experts || use_layers == 0 || use_layers > 0xffff || use_experts == 0 ||
+        use_experts > 0x7fff) {
+        reason = std::to_string(layers) + " x " + std::to_string(experts) +
+                 " counts, want >= " + std::to_string(use_layers) + " x " + std::to_string(use_experts);
         return std::nullopt;
     }
     if (get<std::uint32_t>(b, 24) != 1) {
@@ -98,8 +103,11 @@ std::optional<ProfileData> read_profile(const std::filesystem::path& path, std::
     d.k = get<std::uint32_t>(b, 28);
     d.tokens = get<std::uint64_t>(b, 32);
     d.model = text(b, 96, 32);
-    d.counts.resize(kCells);
-    std::memcpy(d.counts.data(), b.data() + header, kCells * 8);
+    d.layers = static_cast<std::uint16_t>(use_layers);
+    d.experts = static_cast<std::uint16_t>(use_experts);
+    const std::size_t cells = std::size_t{use_layers} * use_experts;
+    d.counts.resize(cells);
+    std::memcpy(d.counts.data(), b.data() + header, cells * 8);
     return d;
 }
 
@@ -129,21 +137,23 @@ UsageProfile UsageProfile::load(const ProfileOptions& options) {
     UsageProfile p;
     p.options_ = options;
     std::string reason;
-    std::optional<ProfileData> shipped = read_profile(options.shipped, reason);
+    std::optional<ProfileData> shipped = read_profile(options.shipped, options.layers, options.experts, reason);
     if (!shipped) {
         throw std::runtime_error(
             "usage profile: " + options.shipped.string() + ": " + (reason.empty() ? "no such file" : reason));
     }
     p.k_ = shipped->k;
     p.model_ = shipped->model;
+    p.layers_ = shipped->layers;
+    p.experts_ = shipped->experts;
     p.combined_ = std::move(shipped->counts);
-    p.learned_.assign(kCells, 0);
+    p.learned_.assign(p.combined_.size(), 0);
     if (!options.shipped_only) {
-        std::optional<ProfileData> learned = read_profile(options.learned, reason);
+        std::optional<ProfileData> learned = read_profile(options.learned, p.layers_, p.experts_, reason);
         if (learned) {
             p.learned_ = std::move(learned->counts);
             p.learned_tokens_ = learned->tokens;
-            for (std::size_t i = 0; i < kCells; ++i) {
+            for (std::size_t i = 0; i < p.combined_.size(); ++i) {
                 p.combined_[i] += p.learned_[i];
             }
         } else if (!reason.empty()) {
@@ -154,25 +164,25 @@ UsageProfile UsageProfile::load(const ProfileOptions& options) {
 }
 
 std::span<const std::uint64_t> UsageProfile::counts(std::uint16_t layer) const {
-    if (layer >= kLayers) {
+    if (layer >= layers_) {
         throw std::invalid_argument("usage profile: layer " + std::to_string(layer) + " out of range");
     }
-    return std::span<const std::uint64_t>(combined_).subspan(std::size_t{layer} * kExperts, kExperts);
+    return std::span<const std::uint64_t>(combined_).subspan(std::size_t{layer} * experts_, experts_);
 }
 
 void UsageProfile::count(const LayerStep& step) {
     if (options_.shipped_only) {
         return;
     }
-    if (step.layer >= kLayers) {
+    if (step.layer >= layers_) {
         throw std::invalid_argument("usage profile: layer " + std::to_string(step.layer) + " out of range");
     }
-    const std::size_t row = std::size_t{step.layer} * kExperts;
+    const std::size_t row = std::size_t{step.layer} * experts_;
     for (const Expert e : step.experts) {
         if (e < 0) {
             continue;
         }
-        if (e >= kExperts) {
+        if (e >= experts_) {
             throw std::invalid_argument("usage profile: expert " + std::to_string(e) + " out of range");
         }
         ++learned_[row + static_cast<std::size_t>(e)];
@@ -187,20 +197,21 @@ bool UsageProfile::save() const {
     if (options_.read_only || options_.shipped_only) {
         return true;
     }
-    std::vector<std::uint8_t> b(kHeaderBytes + kCells * 8, 0);
+    const std::size_t cells = learned_.size();
+    std::vector<std::uint8_t> b(kHeaderBytes + cells * 8, 0);
     std::memcpy(b.data(), "TTIOM-UP", 8);
     put<std::uint16_t>(b, 8, 1);
     put<std::uint16_t>(b, 10, 0);
     put<std::uint32_t>(b, 12, kHeaderBytes);
-    put<std::uint32_t>(b, 16, kLayers);
-    put<std::uint32_t>(b, 20, kExperts);
+    put<std::uint32_t>(b, 16, layers_);
+    put<std::uint32_t>(b, 20, experts_);
     put<std::uint32_t>(b, 24, 1);
     put<std::uint32_t>(b, 28, k_);
     put<std::uint64_t>(b, 32, learned_tokens_);
     std::memcpy(b.data() + 40, "learned", 7);
     const std::string model = model_.empty() ? kModel : model_;
     std::memcpy(b.data() + 96, model.data(), std::min<std::size_t>(model.size(), 32));
-    std::memcpy(b.data() + kHeaderBytes, learned_.data(), kCells * 8);
+    std::memcpy(b.data() + kHeaderBytes, learned_.data(), cells * 8);
 
     const std::filesystem::path& path = options_.learned;
     const std::string tmp = path.string() + ".tmp";

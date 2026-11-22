@@ -12,7 +12,9 @@
 #include <string>
 #include <unordered_map>
 #include <variant>
+#include <vector>
 
+#include "ttiom/placement/policy.hpp"
 #include "ttiom/placement/strata_policy.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
@@ -66,6 +68,9 @@ Trace load_trace(const std::filesystem::path& path) {
             continue;
         }
         auto& tick = std::get<TickRecord>(*record);
+        // Only the Expert Cache's Results: the Host Cache's (ids from kFirstPrefetchId) wait for TRACE-REPLAY's
+        // three-tier replay.
+        std::erase_if(tick.results, [](const Result& r) { return r.id >= kFirstPrefetchId; });
         const double t = ms_of(tick.t_ns);
         place(seg, t);
         previous_tick_ms = t;
@@ -109,11 +114,12 @@ public:
         const Config& config,
         const Options& options) :
         trace_(trace), budgets_(budgets), options_(options), policy_(make_policy(config)) {
-        const Placement p = policy_->initial(budgets, profile);
+        check_dims();
+        const CardPlacement p = policy_->initial(budgets, profile).cards.at(0);
         m_.slots = p.slots;
-        m_.layer_decode_picks.assign(kLayers, 0);
-        m_.layer_decode_hot.assign(kLayers, 0);
-        resident_.assign(std::size_t{kLayers} * kExperts, 0);
+        m_.layer_decode_picks.assign(budgets.layers, 0);
+        m_.layer_decode_hot.assign(budgets.layers, 0);
+        resident_.assign(std::size_t{budgets.layers} * budgets.experts, 0);
         for (const Promotion& load : p.loads) {
             known_[load.id] = {load.layer, load.expert, -1, true};
             if (options_.model == CacheModel::emulated) {
@@ -145,15 +151,34 @@ public:
 private:
     void submit(std::uint32_t id, double at_ms) {
         const IoModel& io = options_.io;
-        const double mib = static_cast<double>(budgets_.slot_bytes.at(known_.at(id).layer)) / 1048576.0;
+        const double mib = static_cast<double>(budgets_.cards[0].slot_bytes.at(known_.at(id).layer)) / 1048576.0;
         const double finish = std::max(at_ms + io.latency_ms, last_finish_ + mib * io.ms_per_mib);
         last_finish_ = finish;
         queue_.push_back({id, finish});
     }
 
+    void check_dims() const {
+        const TraceHeader& h = trace_.header;
+        const auto refuse = [&](const std::string& what) {
+            throw std::invalid_argument("sweep: the trace's " + what + " differ from the budgets'");
+        };
+        if (h.layers != budgets_.layers || h.experts != budgets_.experts) {
+            refuse(std::to_string(h.layers) + " x " + std::to_string(h.experts) + " experts");
+        }
+        for (const Segment& seg : trace_.segments) {
+            for (const TraceStep& s : seg.steps) {
+                for (const StepRecord& r : s.layers) {
+                    if (r.k != budgets_.picks) {
+                        refuse(std::to_string(r.k) + " picks per token");
+                    }
+                }
+            }
+        }
+    }
+
     void make_resident(std::uint32_t id, bool decode) {
         const Known& k = known_.at(id);
-        const std::size_t row = std::size_t{k.layer} * kExperts;
+        const std::size_t row = std::size_t{k.layer} * budgets_.experts;
         resident_[row + static_cast<std::size_t>(k.expert)] = 1;
         if (k.replaces >= 0) {
             resident_[row + static_cast<std::size_t>(k.replaces)] = 0;
@@ -167,7 +192,7 @@ private:
             const std::uint32_t id = queue_.front().id;
             queue_.pop_front();
             make_resident(id, phase != Phase::prefill);
-            const std::uint64_t bytes = budgets_.slot_bytes.at(known_.at(id).layer);
+            const std::uint64_t bytes = budgets_.cards[0].slot_bytes.at(known_.at(id).layer);
             results_.push_back({id, Result::Status::done, bytes, 0.0f, 0.0f, 0.0f});
         }
     }
@@ -194,7 +219,7 @@ private:
             ++m_.decode_steps;
         }
         for (const StepRecord& rec : s.layers) {
-            const std::size_t row = std::size_t{rec.layer} * kExperts;
+            const std::size_t row = std::size_t{rec.layer} * budgets_.experts;
             on_device_.assign(rec.experts.size(), 0);
             const bool compare = (rec.flags & 1) != 0;
             for (std::size_t i = 0; i < rec.experts.size(); ++i) {
@@ -285,10 +310,30 @@ Metrics replay(
     return Replayer(trace, profile, budgets, placement, options).run();
 }
 
+Budgets budgets_of(const Trace& trace, std::uint64_t cache_bytes, std::vector<std::uint64_t> slot_bytes) {
+    std::uint16_t picks = 0;
+    for (const Segment& seg : trace.segments) {
+        if (!seg.steps.empty() && !seg.steps.front().layers.empty()) {
+            picks = seg.steps.front().layers.front().k;
+            break;
+        }
+    }
+    return {
+        .layers = trace.header.layers,
+        .experts = trace.header.experts,
+        .picks = picks,
+        .cards = {{cache_bytes, std::move(slot_bytes)}}};
+}
+
 std::vector<std::uint16_t> slot_counts(
     std::uint64_t cache_bytes, const std::vector<std::uint64_t>& slot_bytes, const UsageProfile& profile) {
     StrataPolicy policy;
-    return policy.initial({cache_bytes, slot_bytes}, profile).slots;
+    const Budgets budgets{
+        .layers = profile.layers(),
+        .experts = profile.experts(),
+        .picks = static_cast<std::uint16_t>(profile.k()),
+        .cards = {{cache_bytes, slot_bytes}}};
+    return policy.initial(budgets, profile).cards.at(0).slots;
 }
 
 std::vector<std::uint64_t> table_5_1() { return std::vector<std::uint64_t>(40, 18'800'640); }
@@ -378,7 +423,8 @@ std::uint64_t cache_bytes_for_total(
         const std::vector<std::uint16_t> s = slot_counts(b, slot_bytes, profile);
         return std::accumulate(s.begin(), s.end(), 0u);
     };
-    std::uint64_t lo = 0, hi = std::accumulate(slot_bytes.begin(), slot_bytes.end(), std::uint64_t{0}) * kExperts;
+    std::uint64_t lo = 0,
+                  hi = std::accumulate(slot_bytes.begin(), slot_bytes.end(), std::uint64_t{0}) * profile.experts();
     while (lo < hi) {
         const std::uint64_t mid = lo + (hi - lo) / 2;
         if (sum(mid) >= total) {

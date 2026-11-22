@@ -28,7 +28,8 @@ bool in_class(SkipCandidates c, PickClass p) {
 SkipRule rule_of(const SkipConfig& c, int layer) {
     return {
         .candidates = c.candidates,
-        .threshold = c.threshold.at(static_cast<std::size_t>(layer)),
+        .threshold =
+            static_cast<std::size_t>(layer) < c.threshold.size() ? c.threshold[static_cast<std::size_t>(layer)] : 0.0f,
         .mass_budget = c.mass_budget,
         .min_keep = c.min_keep,
         .renormalize = c.renormalize,

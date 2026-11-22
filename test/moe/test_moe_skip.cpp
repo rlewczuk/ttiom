@@ -89,10 +89,10 @@ TEST_SUITE("skip") {
 
     TEST_CASE("skip rule: the threshold rule, a per-layer override above and below the global value") {
         ttiom::SkipConfig c{.candidates = SkipCandidates::cold, .min_keep = 1};
-        c.threshold.fill(0.1f);  // global: 1/16 and both 1/32
-        c.threshold[3] = 0.2f;   // above: 1/8 too
-        c.threshold[7] = 0.04f;  // below: both 1/32 only
-        c.threshold[9] = 0.0f;   // off
+        c.threshold.assign(40, 0.1f);  // global: 1/16 and both 1/32
+        c.threshold[3] = 0.2f;         // above: 1/8 too
+        c.threshold[7] = 0.04f;        // below: both 1/32 only
+        c.threshold[9] = 0.0f;         // off
         const std::array<PickClass, 6> all{O, O, O, O, O, O};
         CHECK(run(ttiom::moe::rule_of(c, 0), all).skipped == skips({3, 4, 5}));
         CHECK(run(ttiom::moe::rule_of(c, 3), all).skipped == skips({2, 3, 4, 5}));

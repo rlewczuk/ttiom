@@ -1193,7 +1193,7 @@ With StrataPolicy and its default constants:
 
 ### Python reading example
 
-`read_trace(path)` reads 1.x, 2.0 and 2.1 files; it skips the Host tick record and ignores the tier array. It yields `("step", header, experts, weights, on_device, rows)` and `("tick", header, results, promotions)` in file order, and stops at the first record that is not valid (§ Routing trace).
+`read_trace(path)` reads 1.x, 2.0 and 2.1 files; it skips the Host tick record and ignores the tier array, but checks that the tier array fits its record. It yields `("step", header, experts, weights, on_device, rows)` and `("tick", header, results, promotions)` in file order, and stops at the first record that is not valid (§ Routing trace).
 
 - `header` is the record's fixed part as a dict of Python ints and floats. Offsets and sizes computed from its counts therefore never overflow. Under NumPy 2, a NumPy `uint16` count combined with a Python int stays a `uint16`, which wraps or raises `OverflowError` past 65,535.
 - `on_device` is `None` when absent; `rows` is `None` without flag bit 2, else a structured array of (pos, session, phase), one entry per row.
@@ -1223,6 +1223,8 @@ def read_trace(path):
             end, t = 40 + 6 * n + n * (h["flags"] & 1), h["tokens"]
             a, per_row = (end + 7) // 8 * 8, major >= 2 and h["flags"] & 4  # A: the per-row arrays
             if size < end or (per_row and size < a + 13 * t): break  # arrays past the record: corrupt
+            tiers = (a + 13 * t + 7) // 8 * 8 if per_row else a  # B: the tier array (2.1, flag bit 3), not read here
+            if major >= 2 and h["flags"] & 8 and size < tiers + n: break
             w = np.frombuffer(b, "<f4", n, off + 40).reshape(-1, k)
             e = np.frombuffer(b, "<i2", n, off + 40 + 4 * n).reshape(-1, k)
             on = np.frombuffer(b, "u1", n, off + 40 + 6 * n).reshape(-1, k) if h["flags"] & 1 else None

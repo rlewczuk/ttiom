@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// What the test_placement sources share: a per-process scratch directory, a
-// Usage Profile writer built field by field from docs/formats.md, and a capture
-// of std::cerr.
+// What the test_placement sources share: a per-process scratch directory, the
+// model's dimensions and one-card budgets, a Usage Profile writer built field by
+// field from docs/formats.md, and a capture of std::cerr.
 
 #pragma once
 
@@ -20,7 +20,22 @@
 #include <system_error>
 #include <vector>
 
+#include "ttiom/placement/policy.hpp"
+#include "ttiom/placement/trace.hpp"
+
 namespace ttiom::test::placement {
+
+// DeepSeek-V4.1-Flash's: 40 Backbone layers, 384 Routed Experts, 6 picks per token.
+inline constexpr ttiom::placement::TraceDims kDims{40, 384, 6};
+
+// Budgets of one card at the model's dimensions, no Host Cache classes (every Host Variant resident).
+inline ttiom::placement::Budgets one_card(std::uint64_t cache_bytes, std::vector<std::uint64_t> slot_bytes) {
+    return {
+        .layers = kDims.layers,
+        .experts = kDims.experts,
+        .picks = kDims.picks,
+        .cards = {{cache_bytes, std::move(slot_bytes)}}};
+}
 
 // <build>/test/placement/scratch/<pid>/, made on first use and removed at exit.
 inline const std::filesystem::path& scratch_dir() {
@@ -36,6 +51,25 @@ inline const std::filesystem::path& scratch_dir() {
     };
     static const Dir dir;
     return dir.path;
+}
+
+// docs/formats.md § Records: pad(rec(L)) per layer of the IQ2_XS Host Pack.
+inline constexpr std::uint64_t kA = 9'125'888, kB = 9'494'528, kC = 9'863'168, kD = 10'231'808, kE = 10'600'448,
+                               kF = 10'969'088, kG = 11'337'728;
+inline constexpr std::uint64_t kIq2xsLayer[40] = {
+    kA, kA, kA, kA, kA, kA, kA, kA, kC, kD,  // 0-9
+    kC, kB, kD, kA, kB, kA, kC, kF, kB, kA,  // 10-19
+    kA, kC, kC, kG, kE, kG, kD, kD, kB, kB,  // 20-29
+    kE, kC, kC, kA, kB, kA, kA, kA, kE, kC,  // 30-39
+};
+
+// The IQ2_XS Host Pack's slot bytes per (layer, expert), layer-major.
+inline std::vector<std::uint64_t> iq2xs_slots() {
+    std::vector<std::uint64_t> s;
+    for (const std::uint64_t b : kIq2xsLayer) {
+        s.insert(s.end(), 384, b);
+    }
+    return s;
 }
 
 // Little-endian field writers.

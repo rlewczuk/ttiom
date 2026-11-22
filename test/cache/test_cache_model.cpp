@@ -107,8 +107,8 @@ struct ModelReader {
 };
 
 // 5 slots in every layer, no loads: room for 5 Promotions per layer.
-placement::Placement five_per_layer() {
-    placement::Placement p;
+placement::CardPlacement five_per_layer() {
+    placement::CardPlacement p;
     p.slots.assign(kLayers, 5);
     p.spare.assign(kLayers, 1);
     return p;
@@ -190,7 +190,7 @@ TEST_SUITE("model") {
         const ttnn::Tensor others = device_tensor(
             ttnn::DataType::BFLOAT16, ttnn::Layout::TILE, ttnn::Shape({1, 1, 18'240'815'104 / 2048 * 32, 32}));
         const ExpertCacheConfig config = model_config();
-        const placement::Budgets budgets = ExpertCache::budgets(device(), coded_pack(), config);
+        const placement::CardBudget budgets = ExpertCache::budgets(device(), coded_pack(), config);
         MESSAGE("auto budget " << budgets.cache_bytes << " B (ARCH § 4.2: 15,174,552,576 B)");
         CHECK(budgets.cache_bytes >= 15'174'552'576ull * 99 / 100);
         CHECK(budgets.cache_bytes <= 15'174'552'576ull * 101 / 100);
@@ -199,7 +199,9 @@ TEST_SUITE("model") {
              .learned = ttiom::test::placement::scratch_dir() / "unused.learned",
              .shipped_only = true});
         placement::StrataPolicy policy;
-        const placement::Placement placement = policy.initial(budgets, profile);
+        const placement::CardPlacement placement =
+            policy.initial(ttiom::test::placement::one_card(budgets.cache_bytes, budgets.slot_bytes), profile)
+                .cards.at(0);
         std::size_t slots = 0;
         for (std::uint16_t s : placement.slots) {
             slots += s;

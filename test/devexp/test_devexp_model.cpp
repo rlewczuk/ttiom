@@ -177,7 +177,7 @@ void check_layer(int layer, const std::vector<Call>& layer_calls, Totals& totals
         const std::vector<int> group(
             experts.begin() + static_cast<std::ptrdiff_t>(g0),
             experts.begin() + static_cast<std::ptrdiff_t>(std::min(experts.size(), g0 + kSlots)));
-        placement::Placement placement;
+        placement::CardPlacement placement;
         placement.slots.assign(kLayers, 0);
         placement.slots[layer] = kSlots;
         placement.spare.assign(kLayers, 0);
@@ -380,7 +380,7 @@ TEST_SUITE("model") {
         // two layers the Device Pack's format scan resolved to (004-IQUANTS/CODED-FFN).
         constexpr int kLossless[] = {0, 9};
         constexpr int kExperts = 2;  // experts 0 and 1, in slots 0 and 1
-        placement::Placement placement;
+        placement::CardPlacement placement;
         placement.slots.assign(kLayers, 0);
         placement.spare.assign(kLayers, 0);
         for (const int l : kLossless) {

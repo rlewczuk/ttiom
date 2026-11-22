@@ -263,7 +263,8 @@ namespace {
 
 // HOST-CACHE's contract for MOE's calls: logs make_host, set_heat, "start_fill <n>", host_commit, "demand L E",
 // "set_hot L E 0|1", "touch L E", "lease L E", "end_waves <n>", host_check, host_apply; find/state/failed, lease and
-// demand_result from the World; no transients; a demand of a slot not loading is std::logic_error.
+// demand_result from the World; transients and commit's Results as the World scripts them; apply's Decisions into
+// host_applied; a demand of a slot not loading is std::logic_error.
 class FakeHost final : public ttiom::moe::HostSeam {
 public:
     explicit FakeHost(World& w) : w_(w) {}
@@ -301,7 +302,12 @@ public:
     }
     std::vector<placement::Result> commit() override {
         w_.add("host_commit");
-        return {};
+        if (w_.host_commit_results.empty()) {
+            return {};
+        }
+        std::vector<placement::Result> r = std::move(w_.host_commit_results.front());
+        w_.host_commit_results.pop_front();
+        return r;
     }
     void set_heat(std::span<const float> heat) override {
         w_.add("set_heat");
@@ -316,6 +322,7 @@ public:
             done_(*w_.fill_done_at_start);
         }
     }
+    void wait_fill() override { w_.add("wait_fill"); }
     std::uint64_t offset(int layer, int expert) const override { return w_.host_offset(layer, expert); }
     std::uint64_t size(int, int) const override { return w_.host_size; }
     void pin(const HostSlot& s) override {
@@ -346,9 +353,12 @@ public:
     void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last) override {
         w_.add("end_waves " + std::to_string(last.size()));
     }
-    std::span<const placement::ExpertRef> transients() const override { return {}; }
+    std::span<const placement::ExpertRef> transients() const override { return w_.host_transients; }
     void check(const placement::Decisions&) const override { w_.add("host_check"); }
-    void apply(const placement::Decisions&) override { w_.add("host_apply"); }
+    void apply(const placement::Decisions& d) override {
+        w_.add("host_apply");
+        w_.host_applied.push_back(d);
+    }
     std::optional<reader::ReadResult> demand_result(const HostSlot& s) override { return w_.host_demand_result(s); }
 
 private:
@@ -454,6 +464,10 @@ public:
         const std::vector<placement::Prefetch> mine = w_.host_fill_loads.value_or(std::vector<placement::Prefetch>{});
         cache_.start_fill(w_.host_fill_loads ? std::span<const placement::Prefetch>(mine) : loads, std::move(done));
     }
+    void wait_fill() override {
+        w_.add("wait_fill");
+        cache_.wait_fill();
+    }
     std::uint64_t offset(int layer, int expert) const override {
         return rig_.records.at((static_cast<std::size_t>(layer) * 384) + static_cast<std::size_t>(expert)).offset;
     }
@@ -550,11 +564,14 @@ public:
         w_.add("make_device_work");
         return std::make_unique<FakeDeviceWork>(w_, decode_rows, chunk_tokens);
     }
-    placement::Budgets budgets() override {
+    placement::TraceDims dims() const override { return {.layers = kLayers, .experts = 384, .picks = kK}; }
+    std::vector<placement::Drive> drives() const override { return w_.drives; }
+    placement::IoSnapshot io() override { return {.queued = w_.io_queued, .drive_rate_bps = w_.io_rates}; }
+    placement::CardBudget budgets() override {
         w_.add("budgets");
         return {.cache_bytes = w_.cache_bytes, .slot_bytes = std::vector<std::uint64_t>(kLayers, kSlotBytes)};
     }
-    std::unique_ptr<ttiom::moe::CacheSeam> make_cache(const placement::Placement& p) override {
+    std::unique_ptr<ttiom::moe::CacheSeam> make_cache(const placement::CardPlacement& p) override {
         w_.add("make_cache");
         w_.cache_placement = p;
         return std::make_unique<FakeCache>(w_);
@@ -618,7 +635,7 @@ placement::HostBudget hand_budget(
         b.classes.push_back(
             {.slot_bytes = 4096 * (c + 1), .slots = classes[c].first, .reserve_floor = classes[c].second});
     }
-    const std::uint32_t records = std::uint32_t{placement::kLayers} * placement::kExperts;
+    const std::uint32_t records = std::uint32_t{kLayers} * 384;
     b.record_class.resize(records);
     for (std::uint32_t i = 0; i < records; ++i) {
         b.record_class[i] = class_of(i);
@@ -655,7 +672,7 @@ HostRig::HostRig(Setup s) :
     if (&inner == &reads) {
         world.on_arrival = [this](int, int) { complete_demands(); };
     }
-    auto p = std::make_unique<RecordingPolicy>(world, std::vector<placement::Placement>{uniform(4)});
+    auto p = std::make_unique<RecordingPolicy>(world, std::vector<placement::CardPlacement>{uniform(4)});
     policy = p.get();
     step = ttiom::moe::testing::make(
         make_backend(world, *this), std::move(p), profile, nullptr, std::move(s.options), budget);
@@ -739,10 +756,10 @@ HostSlot fake_slot(int layer, int expert) {
 }
 
 placement::Placement RecordingPolicy::initial(const placement::Budgets& b, const placement::UsageProfile&) {
-    world_.add("initial " + std::to_string(b.cache_bytes));
-    const placement::Placement& p = placements_.at(std::min(next_, placements_.size() - 1));
+    world_.add("initial " + std::to_string(b.cards.at(0).cache_bytes));
+    const placement::CardPlacement& p = placements_.at(std::min(next_, placements_.size() - 1));
     ++next_;
-    return p;
+    return {.cards = {p}, .host_loads = world_.policy_host_loads};
 }
 
 void RecordingPolicy::observe(const placement::LayerStep& s) {
@@ -767,27 +784,37 @@ void RecordingPolicy::observe(const placement::LayerStep& s) {
 
 placement::Decisions RecordingPolicy::tick(const placement::Tick& t) {
     world_.add("tick");
-    ObservedTick o{.phase = t.phase, .tokens = t.tokens, .result_ids = {}};
+    ObservedTick o{
+        .phase = t.phase,
+        .tokens = t.tokens,
+        .result_ids = {},
+        .transients = {t.transients.begin(), t.transients.end()},
+        .queued = t.io.queued,
+        .drive_rate_bps = {t.io.drive_rate_bps.begin(), t.io.drive_rate_bps.end()}};
     for (const placement::Result& r : t.results) {
         o.result_ids.push_back(r.id);
     }
     ticks.push_back(std::move(o));
-    if (world_.decide) {
-        return world_.decide(ticks.size());
-    }
     placement::Decisions d;
-    d.promote.push_back({.id = static_cast<std::uint32_t>(ticks.size()), .layer = 0, .expert = 1, .replaces = -1});
+    if (world_.decide) {
+        d = world_.decide(ticks.size());
+    } else {
+        d.promote.push_back({.id = static_cast<std::uint32_t>(ticks.size()), .layer = 0, .expert = 1, .replaces = -1});
+    }
+    if (d.admit.empty() && d.release.empty()) {
+        d.release.assign(t.transients.begin(), t.transients.end());
+    }
     return d;
 }
 
-placement::Placement placement_of(std::vector<std::uint16_t> slots) {
-    placement::Placement p;
+placement::CardPlacement placement_of(std::vector<std::uint16_t> slots) {
+    placement::CardPlacement p;
     p.spare.assign(slots.size(), 0);
     p.slots = std::move(slots);
     return p;
 }
 
-placement::Placement uniform(std::uint16_t slots, std::size_t layers) {
+placement::CardPlacement uniform(std::uint16_t slots, std::size_t layers) {
     return placement_of(std::vector<std::uint16_t>(layers, slots));
 }
 

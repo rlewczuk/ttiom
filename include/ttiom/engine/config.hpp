@@ -100,6 +100,8 @@ private:
     placement::Config placement_;
 };
 
+inline constexpr int kSkipLayers = 40;  // moe.skip.layer_thresholds' layers: the model's Backbone layers
+
 // moe.skip.layer_thresholds: "" or "L:v,L:v" (L 0..39, each once; v in [0, 1]), in the written order. ConfigError
 // naming the key otherwise.
 std::vector<std::pair<int, double>> parse_layer_thresholds(std::string_view);

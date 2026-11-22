@@ -236,7 +236,7 @@ void chunk(moe::MoeStack& stack) {
 // shared embedding table).
 TEST_CASE("Two \"auto\" opens in one process: the same cache budget and slot counts") {
     struct Round {
-        placement::Budgets budgets;
+        placement::CardBudget budgets;
         std::vector<int> slots;
         std::size_t dram_after_close = 0;
         double open_s = 0;
@@ -285,7 +285,7 @@ TEST_CASE("Two \"auto\" opens in one process: the same cache budget and slot cou
 TEST_CASE("forced_placement: 40 layers of distinct experts in 0..383, load i to slot i") {
     std::vector<std::vector<int>> hot(kLayers);
     hot[2] = {7, 3, 383};
-    const placement::Placement p = moe::forced_placement(hot);
+    const placement::CardPlacement p = moe::forced_placement(hot);
     CHECK(p.slots[2] == 3);
     CHECK(p.slots[0] == 0);
     CHECK(p.spare == std::vector<std::uint8_t>(kLayers, 0));

@@ -72,7 +72,7 @@ public:
     // Slot bytes per layer (one expert's gate, up and down pages) and the cache bytes:
     // cache.budget_mib, or under "auto" the device's free DRAM minus cache.reserve_mib.
     // Called after every other device buffer is allocated.
-    static placement::Budgets budgets(ttnn::MeshDevice&, const CodedPack&, const ExpertCacheConfig&);
+    static placement::CardBudget budgets(ttnn::MeshDevice&, const CodedPack&, const ExpertCacheConfig&);
     // The slot bytes alone, from the pack.
     static std::vector<std::uint64_t> slot_bytes(const CodedPack&);
     // The host bytes of CACHE's Promotion staging: 4 buffers of one Promotion part, cache.part_bytes floored to
@@ -87,14 +87,14 @@ public:
     ExpertCache(
         ttnn::MeshDevice&,
         const CodedPack&,
-        const placement::Placement&,
+        const placement::CardPlacement&,
         const ExpertCacheConfig&,
         cache::ExpertReader& reader);
     // Without a device: the slots exist only in the residency map, and every device call
     // goes to writer. Both outlive the cache.
     ExpertCache(
         const CodedPack&,
-        const placement::Placement&,
+        const placement::CardPlacement&,
         const ExpertCacheConfig&,
         cache::SlotWriter& writer,
         cache::ExpertReader& reader);

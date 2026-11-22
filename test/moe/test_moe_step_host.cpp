@@ -25,13 +25,14 @@
 #include "moe/host_fill.hpp"
 #include "moe/testing.hpp"
 #include "ttiom/placement/trace.hpp"
+#include "ttiom/placement/strata_policy.hpp"
 
 namespace ttiom::test::moe {
 namespace {
 
 using dense::Mode;
+using placement::CardPlacement;
 using placement::Phase;
-using placement::Placement;
 using ::ttiom::HotPick;
 using ::ttiom::InitialLoadReport;
 using ::ttiom::MoeOptions;
@@ -46,7 +47,7 @@ struct Rig {
     std::unique_ptr<MoeStep> step;
 
     explicit Rig(
-        std::vector<Placement> placements = {uniform(4)},
+        std::vector<CardPlacement> placements = {uniform(4)},
         MoeOptions options = {},
         placement::TraceRecorder* trace = nullptr,
         bool prepare = true) {
@@ -71,7 +72,7 @@ std::size_t starts_with(const std::vector<std::string>& log, const std::string& 
         std::count_if(log.begin(), log.end(), [&](const std::string& e) { return e.rfind(prefix, 0) == 0; }));
 }
 
-std::uint64_t sum_slots(const Placement& p) {
+std::uint64_t sum_slots(const CardPlacement& p) {
     std::uint64_t n = 0;
     for (const std::uint16_t s : p.slots) {
         n += s;
@@ -81,7 +82,7 @@ std::uint64_t sum_slots(const Placement& p) {
 
 // The cache's placement fits the original budget together with the scan outputs of its own largest layer.
 bool fits(const Rig& rig) {
-    const Placement p = rig.world.cache_placement.value_or(Placement{});
+    const CardPlacement p = rig.world.cache_placement.value_or(CardPlacement{});
     const std::uint16_t largest = p.slots.empty() ? 0 : *std::max_element(p.slots.begin(), p.slots.end());
     return (kScanPerSlot * largest) + (sum_slots(p) * kSlotBytes) <= rig.world.cache_bytes;
 }
@@ -326,7 +327,7 @@ TEST_CASE("MOE: cold sum rows") {
 
 TEST_CASE("MOE: prepare order") {
     SUBCASE("the largest layer settles") {
-        Placement p1 = uniform(3), p2 = uniform(3), p3 = uniform(3);
+        CardPlacement p1 = uniform(3), p2 = uniform(3), p3 = uniform(3);
         p1.slots[0] = 34;
         p2.slots[0] = 32;
         p2.slots[1] = 2;   // the second pass's slots differ from the first's below the largest
@@ -347,12 +348,12 @@ TEST_CASE("MOE: prepare order") {
             "start_fill 0"};
         CHECK(rig.world.log == want);
         CHECK(rig.world.scan_slots == p2.slots);
-        CHECK(rig.world.cache_placement.value_or(Placement{}).slots == p2.slots);
+        CHECK(rig.world.cache_placement.value_or(CardPlacement{}).slots == p2.slots);
         CHECK(fits(rig));
     }
     // 002-ENGINE/MOE/REPRO: a process's second open measured 33, 31, 32, 31, ... and never settled.
     SUBCASE("a 2-cycle settles on the smaller count") {
-        std::vector<Placement> ps;
+        std::vector<CardPlacement> ps;
         for (const std::uint16_t largest : {33, 31, 32, 31, 32}) {
             ps.push_back(uniform(3));
             ps.back().slots[0] = largest;
@@ -363,11 +364,11 @@ TEST_CASE("MOE: prepare order") {
         ttiom::moe::testing::prepare(*rig.step, kDecodeRows, kChunk);
         CHECK(starts_with(rig.world.log, "initial ") == 2);
         CHECK(rig.world.scan_slots == ps[1].slots);
-        CHECK(rig.world.cache_placement.value_or(Placement{}).slots == ps[1].slots);
+        CHECK(rig.world.cache_placement.value_or(CardPlacement{}).slots == ps[1].slots);
         CHECK(fits(rig));
     }
     SUBCASE("a growing count throws after 8 passes") {
-        std::vector<Placement> ps;
+        std::vector<CardPlacement> ps;
         ps.reserve(9);
         for (int i = 0; i < 9; ++i) {
             ps.push_back(uniform(static_cast<std::uint16_t>(10 + i)));
@@ -392,7 +393,7 @@ TEST_CASE("MOE: prepare order") {
         CHECK(rig.world.count("combine 64") == 40);
     }
     SUBCASE("a 0-slot layer zeroes the Hot sum while others have slots") {
-        Placement p = uniform(0);
+        CardPlacement p = uniform(0);
         p.slots[0] = 2;
         Rig rig({p});
         Driver d = rig.driver();
@@ -408,7 +409,7 @@ TEST_CASE("MOE: prepare order") {
 // LayerStack's open runs hot and combine of every layer, the chunk shape first, before any begin or route
 // (002-ENGINE/MOE/DEVICE: DEVEXP's prefill tables held no layer's picks, so the open threw).
 TEST_CASE("MOE: open's warm-up: hot and combine at both shapes before any begin or route") {
-    Placement p = uniform(0);
+    CardPlacement p = uniform(0);
     p.slots[2] = 4;
     p.slots[3] = 4;
     Rig rig({p});
@@ -436,11 +437,11 @@ TEST_CASE("MOE: open's warm-up: hot and combine at both shapes before any begin 
 }
 
 TEST_CASE("MOE: forced") {
-    const Placement forced = uniform(2);
+    const CardPlacement forced = uniform(2);
     SUBCASE("never calls the Policy") {
         Rig rig({uniform(4)}, {.forced = forced});
         CHECK(rig.world.scan_slots == forced.slots);
-        CHECK(rig.world.cache_placement.value_or(Placement{}).slots == forced.slots);
+        CHECK(rig.world.cache_placement.value_or(CardPlacement{}).slots == forced.slots);
         Driver d = rig.driver();
         d.run(Mode::Prefill, 0, 8);
         rig.step->end_prompt(0);
@@ -477,8 +478,12 @@ TEST_CASE("MOE: reproducible") {
         return rig.world.log;
     };
     using Log = std::vector<std::string>;
-    CHECK(load_calls({.reproducible = true}, false) == Log{"start_initial_load", "wait_initial_load", "freeze"});
-    CHECK(load_calls({.forced = uniform(1)}, false) == Log{"start_initial_load", "wait_initial_load", "freeze"});
+    CHECK(
+        load_calls({.reproducible = true}, false) ==
+        Log{"start_initial_load", "wait_initial_load", "wait_fill", "freeze"});
+    CHECK(
+        load_calls({.forced = uniform(1)}, false) ==
+        Log{"start_initial_load", "wait_initial_load", "wait_fill", "freeze"});
     CHECK(load_calls({}, false) == Log{"start_initial_load"});
     CHECK(load_calls({}, true) == Log{"start_initial_load", "wait_initial_load"});
 
@@ -613,6 +618,31 @@ TEST_CASE("MOE: a Cold job is never left running past an exception") {
     }
 }
 
+TEST_CASE("MOE: route refuses a k or layer outside Backend::dims()") {
+    Rig rig;
+    const std::vector<std::int32_t> tokens{1};
+    const ttiom::dense::Step s{
+        .mode = Mode::Decode, .tokens = tokens, .start_pos = 0, .logits = ttiom::dense::Logits::None};
+    const std::vector<std::int32_t> picks{0, 1, 2, 3, 4, 5, 6};
+    const std::vector<float> weights(picks.size(), 0.1f);
+    const std::vector<bfloat16> x(kDim, bfloat16(1.0f));
+    const auto input = [&](int layer, int k) {
+        return ttiom::dense::MoeInput{
+            .step = s,
+            .layer = layer,
+            .rows = 1,
+            .k = k,
+            .picks = std::span(picks).first(static_cast<std::size_t>(k)),
+            .weights = std::span(weights).first(static_cast<std::size_t>(k)),
+            .x_host = [&x] { return std::span<const bfloat16>(x); }};
+    };
+    rig.step->begin(s);
+    CHECK_THROWS_AS(rig.step->route(input(0, kK + 1)), std::invalid_argument);
+    CHECK_THROWS_AS(rig.step->route(input(0, kK - 1)), std::invalid_argument);
+    CHECK_THROWS_AS(rig.step->route(input(kLayers, kK)), std::invalid_argument);
+    CHECK_THROWS_AS(rig.step->route(input(-1, kK)), std::invalid_argument);
+}
+
 TEST_CASE("MOE: usage counts") {
     Rig rig;
     std::vector<std::vector<std::uint64_t>> before;
@@ -659,7 +689,7 @@ TEST_CASE("MOE: trace and timings") {
     const auto mixed = [](int, int e) { return e % 2 == 0 ? 0 : -1; };
 
     SUBCASE("overlap off") {
-        auto trace = placement::open_trace(config);
+        auto trace = placement::open_trace(config, {40, 384, 6});
         REQUIRE(trace);
         Rig rig({uniform(4)}, {.overlap = false}, trace.get());
         rig.world.slot = mixed;
@@ -979,7 +1009,7 @@ TEST_CASE("MOE: one tick per step with decode or score rows, one prefill tick pe
     const std::filesystem::path path = scratch_dir() / "sessions-trace.bin";
     placement::Config config;
     config.trace = path;
-    auto trace = placement::open_trace(config);
+    auto trace = placement::open_trace(config, {40, 384, 6});
     REQUIRE(trace);
     Rig rig({uniform(4)}, {}, trace.get());
     Driver d = rig.driver();
@@ -1041,13 +1071,13 @@ TEST_CASE("MOE: one tick per step with decode or score rows, one prefill tick pe
     const WantRows rows_a = want_rows(a, {{3, 1}, {4, 2}, {0, 3}, {1, 4}, {2, 5}});
     for (std::size_t l = 0; l < 40; ++l) {
         CAPTURE(l);
-        CHECK(steps[l].flags == 7);
+        CHECK(steps[l].flags == 15);  // on_device, timings, per-row arrays, tiers
         CHECK(steps[l].session == 1);
         CHECK(steps[l].phase == Phase::prefill);
         CHECK(steps[l].sessions == rows_a.sessions);
         CHECK(steps[l].positions == rows_a.positions);
         CHECK(steps[l].phases == rows_a.phases);
-        CHECK(steps[40 + l].flags == 3);
+        CHECK(steps[40 + l].flags == 11);  // no per-row arrays
         CHECK(steps[40 + l].sessions.empty());
         CHECK(steps[40 + l].pos == 20);
     }
@@ -1216,57 +1246,59 @@ TEST_CASE("MOE: cold seam over a HostKernel forwards start with its wave reads, 
 
 namespace {
 
-constexpr std::uint32_t kRecords = std::uint32_t{placement::kLayers} * placement::kExperts;
-
-std::vector<std::uint32_t> identity_rank() {
-    std::vector<std::uint32_t> r(kRecords);
-    for (std::uint32_t i = 0; i < kRecords; ++i) {
-        r[i] = i;
-    }
-    return r;
-}
+constexpr std::uint32_t kRecords = std::uint32_t{kLayers} * 384;
 
 std::vector<std::uint32_t> fill_records(const std::vector<placement::Prefetch>& fill) {
     std::vector<std::uint32_t> out;
-    for (std::size_t i = 0; i < fill.size(); ++i) {
-        CHECK(fill[i].id == i + 1);
+    for (const placement::Prefetch& p : fill) {
+        out.push_back((std::uint32_t{p.layer} * 384) + static_cast<std::uint32_t>(p.expert));
+    }
+    return out;
+}
+
+// Loads of records first, first + 1, … with ids from kFirstPrefetchId, in that (rank) order.
+std::vector<placement::Prefetch> ranked_loads(std::uint32_t first, std::uint32_t n) {
+    std::vector<placement::Prefetch> out;
+    for (std::uint32_t i = 0; i < n; ++i) {
+        const std::uint32_t r = first + i;
         out.push_back(
-            (std::uint32_t{fill[i].layer} * placement::kExperts) + static_cast<std::uint32_t>(fill[i].expert));
+            {placement::kFirstPrefetchId + i,
+             static_cast<std::uint16_t>(r / 384),
+             static_cast<placement::Expert>(r % 384)});
     }
     return out;
 }
 
 }  // namespace
 
-TEST_CASE("MOE: default fill takes each class's slots less its floor, in rank order") {
+TEST_CASE("MOE: the forced fill takes each class's slots less its floor, in rank order (placement::host_loads)") {
     // Class 0: even records, 5 slots, floor 2; class 1: odd records, 4 slots, floor 1; class 2: none fit (floor =
     // slots).
     const auto b = hand_budget({{5, 2}, {4, 1}, {3, 3}}, [](std::uint32_t i) {
         return static_cast<std::uint8_t>(i % 2 == 0 ? 0 : (i % 3 == 0 ? 2 : 1));
     });
-    // Rank: from the highest index down, so the records taken are the hottest, not the lowest.
-    std::vector<std::uint32_t> rank = identity_rank();
-    std::reverse(rank.begin(), rank.end());
-    std::vector<std::uint64_t> offsets(kRecords);
+    // Heat rising with the index, so the records taken are the hottest, not the lowest.
+    std::vector<float> heat(kRecords);
     for (std::uint32_t i = 0; i < kRecords; ++i) {
-        offsets[i] = std::uint64_t{kRecords - i} * 4096;  // file order = rank order here
+        heat[i] = static_cast<float>(i);
     }
-    const auto fill = ttiom::moe::default_fill(b, rank, offsets);
+    const auto fill = placement::host_loads(b, heat, {}, 384);
     // 15357 (odd, divisible by 3) is class 2's, which takes none.
     CHECK(fill_records(fill) == std::vector<std::uint32_t>{15359, 15358, 15356, 15355, 15354, 15353});
-    CHECK(fill.front().layer == 39);
-    CHECK(fill.front().expert == 383);
+    for (std::size_t i = 0; i < fill.size(); ++i) {
+        CHECK(fill[i].id == placement::kFirstPrefetchId + i);
+    }
 }
 
-TEST_CASE("MOE: default fill sorts each band of 256 by file offset, bands in rank order") {
-    const auto b = hand_budget({{300, 0}}, [](std::uint32_t) { return std::uint8_t{0}; });
-    const std::vector<std::uint32_t> rank = identity_rank();
+TEST_CASE("MOE: fill_order sorts each band of 256 by file offset, bands in rank order, ids kept") {
+    const std::vector<placement::Prefetch> loads = ranked_loads(0, 300);
     std::vector<std::uint64_t> offsets(kRecords);
     for (std::uint32_t i = 0; i < kRecords; ++i) {
         offsets[i] = std::uint64_t{kRecords - i} * 8192;  // file order is the reverse of the rank
     }
     offsets[10] = offsets[11];  // a tie keeps rank order
-    const std::vector<std::uint32_t> got = fill_records(ttiom::moe::default_fill(b, rank, offsets));
+    const std::vector<placement::Prefetch> fill = ttiom::moe::fill_order(loads, offsets, 384);
+    const std::vector<std::uint32_t> got = fill_records(fill);
     REQUIRE(got.size() == 300);
     // Band 1: ranks 0..255 in file order (255 first); band 2: ranks 256..299 (299 first), after all of band 1.
     CHECK(got[0] == 255);
@@ -1277,22 +1309,20 @@ TEST_CASE("MOE: default fill sorts each band of 256 by file offset, bands in ran
     CHECK(got[255] == 0);
     CHECK(got[256] == 299);
     CHECK(got[299] == 256);
+    for (const placement::Prefetch& p : fill) {  // each keeps the Policy's id
+        CHECK(
+            p.id ==
+            placement::kFirstPrefetchId + (std::uint32_t{p.layer} * 384) + static_cast<std::uint32_t>(p.expert));
+    }
 }
 
-TEST_CASE("MOE: default fill of no classes is empty, and bad inputs throw") {
-    const placement::HostBudget none;
-    CHECK(ttiom::moe::default_fill(none, {}, {}).empty());
-    const auto b = hand_budget({{2, 0}}, [](std::uint32_t) { return std::uint8_t{0}; });
-    const std::vector<std::uint32_t> rank = identity_rank();
+TEST_CASE("MOE: fill_order of no loads is empty, and a load past the records throws") {
     const std::vector<std::uint64_t> offsets(kRecords);
-    CHECK_THROWS_AS(ttiom::moe::default_fill(b, std::span(rank).first(10), offsets), std::invalid_argument);
-    CHECK_THROWS_AS(ttiom::moe::default_fill(b, rank, std::span(offsets).first(10)), std::invalid_argument);
-    auto bad = b;
-    bad.record_class[0] = 1;
-    CHECK_THROWS_AS(ttiom::moe::default_fill(bad, rank, offsets), std::invalid_argument);
-    std::vector<std::uint32_t> out_of_range = rank;
-    out_of_range[0] = kRecords;
-    CHECK_THROWS_AS(ttiom::moe::default_fill(b, out_of_range, offsets), std::invalid_argument);
+    CHECK(ttiom::moe::fill_order({}, offsets, 384).empty());
+    const std::vector<placement::Prefetch> past{{placement::kFirstPrefetchId, 40, 0}};
+    CHECK_THROWS_AS(ttiom::moe::fill_order(past, offsets, 384), std::invalid_argument);
+    const std::vector<placement::Prefetch> expert{{placement::kFirstPrefetchId, 0, 384}};
+    CHECK_THROWS_AS(ttiom::moe::fill_order(expert, offsets, 384), std::invalid_argument);
 }
 
 namespace {
@@ -1303,38 +1333,64 @@ std::size_t index_in(const std::vector<std::string>& log, const std::string& e) 
 
 }  // namespace
 
-TEST_CASE("MOE: Host Cache at prepare: region, heat copy, then the default fill, after the Expert Cache") {
+TEST_CASE("MOE: Host Cache at prepare: region, heat copy, then the Policy's host_loads band-sorted, ids kept") {
     World world;
     placement::UsageProfile profile = load_profile();
-    // One class of 3 slots, floor 1, every record in it: the fill is the 2 hottest in file order.
     placement::HostBudget budget;
-    budget.classes = {{.slot_bytes = 4096, .slots = 3, .reserve_floor = 1}};
+    budget.classes = {{.slot_bytes = 4096, .slots = 400, .reserve_floor = 1}};
     budget.record_class.assign(kRecords, 0);
     world.host_offset = [](int layer, int expert) { return std::uint64_t{1'000'000} - ((layer * 384) + expert); };
+    world.policy_host_loads = ranked_loads(100, 300);
+    world.drives = {{.rate_bps = 2.5e9, .depth = 4, .card_links = 1}};
+    auto* policy = new RecordingPolicy(world, std::vector<CardPlacement>{uniform(4)});
     auto step = ttiom::moe::testing::make(
-        make_backend(world),
-        std::make_unique<RecordingPolicy>(world, std::vector<Placement>{uniform(4)}),
-        profile,
-        nullptr,
-        {},
-        budget);
+        make_backend(world), std::unique_ptr<RecordingPolicy>(policy), profile, nullptr, {}, budget);
     ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
     const auto& log = world.log;
     CHECK(index_in(log, "make_cache") < index_in(log, "make_host"));
     CHECK(index_in(log, "make_host") + 1 == index_in(log, "set_heat"));
-    CHECK(index_in(log, "set_heat") + 1 == index_in(log, "start_fill 2"));
+    CHECK(index_in(log, "set_heat") + 1 == index_in(log, "start_fill 300"));
     REQUIRE(world.host_budget.has_value());
     const placement::HostBudget made = world.host_budget.value_or(placement::HostBudget{});
     CHECK(made.classes.size() == 1);
     CHECK(made.record_class.size() == kRecords);
     const std::vector<float> heat = placement::profile_heat(profile, placement::StrataConfig{}.heat_scale);
-    CHECK(world.heat == heat);
+    CHECK(world.heat == heat);  // the Host Cache's copy until the Policy publishes heat
     std::vector<std::uint64_t> offsets(kRecords);
     for (std::uint32_t i = 0; i < kRecords; ++i) {
         offsets[i] = world.host_offset(static_cast<int>(i / 384), static_cast<int>(i % 384));
     }
-    CHECK(world.host_fill == ttiom::moe::default_fill(budget, placement::host_rank(heat), offsets));
-    CHECK(world.host_fill.size() == 2);
+    CHECK(world.host_fill == ttiom::moe::fill_order(world.policy_host_loads, offsets, 384));
+    // File order is the reverse of the rank: the first band starts at its last load, ids kept.
+    REQUIRE(world.host_fill.size() == 300);
+    CHECK(world.host_fill[0] == world.policy_host_loads[255]);
+    CHECK(world.host_fill[256] == world.policy_host_loads[299]);
+}
+
+TEST_CASE("MOE: a forced placement fills by the profile rank over every expert, ids from kFirstPrefetchId") {
+    World world;
+    placement::UsageProfile profile = load_profile();
+    const auto budget = hand_budget({{6, 2}, {5, 1}}, [](std::uint32_t i) { return static_cast<std::uint8_t>(i % 2); });
+    world.policy_host_loads = ranked_loads(0, 3);  // not asked: a forced placement runs no initial()
+    MoeOptions o;
+    o.forced = uniform(2);
+    auto step = ttiom::moe::testing::make(
+        make_backend(world),
+        std::make_unique<RecordingPolicy>(world, std::vector<CardPlacement>{uniform(4)}),
+        profile,
+        nullptr,
+        std::move(o),
+        budget);
+    ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+    const std::vector<float> heat = placement::profile_heat(profile, placement::StrataConfig{}.heat_scale);
+    const std::vector<placement::Prefetch> want = placement::host_loads(budget, heat, {}, 384);
+    REQUIRE(want.size() == 8);
+    std::vector<std::uint64_t> offsets(kRecords);
+    for (std::uint32_t i = 0; i < kRecords; ++i) {
+        offsets[i] = world.host_offset(static_cast<int>(i / 384), static_cast<int>(i % 384));
+    }
+    CHECK(world.host_fill == ttiom::moe::fill_order(want, offsets, 384));
+    CHECK(world.count("initial 1000000") == 0);
 }
 
 TEST_CASE("MOE: Cold picks carry their Host Cache record; loading ones its landed mark and one demand per expert") {
@@ -1573,7 +1629,7 @@ TEST_CASE("MOE: a layer's leased demand reads landing mark join progress; a stal
 }
 
 TEST_CASE("MOE: the Host Cache's commit follows the Expert Cache's; the duplicate flag follows the Promotions") {
-    Placement p = uniform(4);
+    CardPlacement p = uniform(4);
     p.loads = {{.id = 1, .layer = 0, .expert = 5, .replaces = -1}, {.id = 2, .layer = 1, .expert = 6, .replaces = -1}};
     Rig rig({p}, {}, nullptr, false);
     rig.world.failed_results = {2};
@@ -1639,4 +1695,213 @@ TEST_CASE("MOE: the fill's done reaches host_cache_loaded, but not once the step
         rig.step.reset();  // the fake Host Cache's destructor runs the fill's done
     }
     CHECK(calls == 0);
+}
+
+namespace {
+
+// A MoeStep over the fakes with a Host budget (no classes) whose copies feed the Promotions, prepared.
+struct TickRig {
+    World world;
+    placement::UsageProfile profile = load_profile();
+    RecordingPolicy* policy = nullptr;
+    std::unique_ptr<ttiom::MoeStep> step;
+    explicit TickRig(MoeOptions options = {}, const std::function<void(World&)>& setup = {}) {
+        if (setup) {
+            setup(world);
+        }
+        auto p = std::make_unique<RecordingPolicy>(world, std::vector<CardPlacement>{uniform(4)});
+        policy = p.get();
+        placement::HostBudget budget;
+        budget.copies_feed_promotions = true;
+        step =
+            ttiom::moe::testing::make(make_backend(world), std::move(p), profile, nullptr, std::move(options), budget);
+        ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+    }
+    Driver driver() { return Driver{.step = *step, .world = &world}; }
+};
+
+std::vector<std::string> after(const std::vector<std::string>& log, const std::string& from) {
+    const auto it = std::find(log.begin(), log.end(), from);
+    return {it, log.end()};
+}
+
+}  // namespace
+
+TEST_CASE("MOE: the tick runs Policy::tick, HostCache::check, the pins, both applies, then publishes heat") {
+    TickRig rig({}, [](World& w) {
+        w.policy_heat.assign(std::size_t{kLayers} * 384, 2.5f);
+        w.decide = [](std::size_t) {
+            placement::Decisions d;
+            d.promote = {{.id = 7, .layer = 2, .expert = 9, .replaces = -1}};
+            d.evict = {{.layer = 6, .expert = 2}};
+            return d;
+        };
+    });
+    rig.world.log.clear();
+    rig.driver().run(Mode::Decode, 0, 1);
+    using Log = std::vector<std::string>;
+    CHECK(
+        after(rig.world.log, "tick") ==
+        Log{"tick", "host_check", "pin 2 9", "apply", "set_hot 6 2 0", "host_apply", "set_heat", "resume"});
+    CHECK(rig.world.heat == rig.world.policy_heat);  // the Host Cache's copy is the Policy's heat
+    const std::size_t sets = rig.world.count("set_heat");
+    rig.driver().run(Mode::Decode, 1, 1);
+    rig.driver().run(Mode::Score, 2, 4);
+    CHECK(rig.world.count("set_heat") == sets + 2);  // at every tick
+}
+
+TEST_CASE("MOE: a Policy without heat leaves the Host Cache's copy as it is") {
+    TickRig rig;
+    const std::vector<float> before = rig.world.heat;
+    rig.world.log.clear();
+    rig.driver().run(Mode::Decode, 0, 1);
+    CHECK(rig.world.count("set_heat") == 0);
+    CHECK(rig.world.heat == before);
+}
+
+TEST_CASE("MOE: Host Cache Results reach the next tick after the Expert Cache's") {
+    TickRig rig({}, [](World& w) {
+        w.host_commit_results = {
+            {{placement::kFirstPrefetchId, placement::Result::Status::done, 4096, 0.0f, 1.0f, 0.0f},
+             {placement::kFirstPrefetchId + 1, placement::Result::Status::cancelled, 0, 0.0f, 0.0f, 0.0f}},
+            {},
+            {{placement::kFirstPrefetchId + 2, placement::Result::Status::failed, 0, 0.0f, 0.0f, 0.0f}}};
+    });
+    Driver d = rig.driver();
+    d.run(Mode::Decode, 0, 1);
+    d.run(Mode::Decode, 1, 1);
+    d.run(Mode::Decode, 2, 1);
+    REQUIRE(rig.policy->ticks.size() == 3);
+    using Ids = std::vector<std::uint32_t>;
+    CHECK(rig.policy->ticks[0].result_ids == Ids{1, placement::kFirstPrefetchId, placement::kFirstPrefetchId + 1});
+    CHECK(rig.policy->ticks[1].result_ids == Ids{2});
+    CHECK(rig.policy->ticks[2].result_ids == Ids{3, placement::kFirstPrefetchId + 2});
+}
+
+TEST_CASE("MOE: Tick.transients and Tick.io are the Host Cache's and the reader's; the Policy's release is applied") {
+    TickRig rig({}, [](World& w) {
+        w.host_transients = {{3, 4}, {5, 6}, {7, 8}};
+        w.io_queued = {100, 200, 300};
+        w.io_rates = {1.5e9, 2.5e9};
+        w.drives = {{.rate_bps = 1e9, .depth = 1, .card_links = 0}, {.rate_bps = 2e9, .depth = 8, .card_links = 1}};
+        w.decide = [](std::size_t n) {
+            placement::Decisions d;
+            if (n == 2) {
+                d.admit = {{5, 6}};
+                d.release = {{3, 4}, {7, 8}};
+            }
+            return d;
+        };
+    });
+    Driver d = rig.driver();
+    d.run(Mode::Decode, 0, 1);
+    d.run(Mode::Decode, 1, 1);
+    REQUIRE(rig.policy->ticks.size() == 2);
+    const std::vector<placement::ExpertRef> want{{3, 4}, {5, 6}, {7, 8}};
+    CHECK(rig.policy->ticks[0].transients == want);
+    CHECK(rig.policy->ticks[0].queued == std::array<std::uint64_t, 3>{100, 200, 300});
+    CHECK(rig.policy->ticks[0].drive_rate_bps == std::vector<double>{1.5e9, 2.5e9});
+    REQUIRE(rig.world.host_applied.size() == 2);
+    CHECK(rig.world.host_applied[0].release == want);  // RecordingPolicy's default: release them all
+    CHECK(rig.world.host_applied[1].admit == std::vector<placement::ExpertRef>{{5, 6}});  // MOE keeps the Policy's
+    CHECK(rig.world.host_applied[1].release == std::vector<placement::ExpertRef>{{3, 4}, {7, 8}});
+}
+
+TEST_CASE("MOE: a forced placement and a step that does not tick release every transient") {
+    const std::vector<placement::ExpertRef> want{{1, 2}, {3, 4}};
+    SUBCASE("forced") {
+        TickRig rig({.forced = uniform(2)}, [&](World& w) { w.host_transients = want; });
+        rig.driver().run(Mode::Decode, 0, 1);
+        CHECK(rig.world.count("tick") == 0);
+        REQUIRE(rig.world.host_applied.size() == 1);
+        CHECK(rig.world.host_applied[0].release == want);
+        CHECK(rig.world.host_applied[0].admit.empty());
+    }
+    SUBCASE("a prefill chunk") {
+        TickRig rig({}, [&](World& w) { w.host_transients = want; });
+        rig.driver().run(Mode::Prefill, 0, 8);
+        CHECK(rig.world.count("tick") == 0);
+        REQUIRE(rig.world.host_applied.size() == 1);
+        CHECK(rig.world.host_applied[0].release == want);
+    }
+}
+
+namespace {
+
+// The real StaticPolicy, its ticks' Result ids and Decisions recorded.
+class RecordedStatic final : public placement::Policy {
+public:
+    std::string_view name() const override { return "static"; }
+    placement::Placement initial(const placement::Budgets& b, const placement::UsageProfile& p) override {
+        placement = inner_.initial(b, p);
+        return placement;
+    }
+    void observe(const placement::LayerStep& s) override { inner_.observe(s); }
+    placement::Decisions tick(const placement::Tick& t) override {
+        std::vector<std::uint32_t> ids;
+        for (const placement::Result& r : t.results) {
+            ids.push_back(r.id);
+        }
+        result_ids.push_back(std::move(ids));
+        decided.push_back(inner_.tick(t));
+        return decided.back();
+    }
+    std::span<const float> heat() const override { return inner_.heat(); }
+
+    placement::Placement placement;
+    std::vector<std::vector<std::uint32_t>> result_ids;
+    std::vector<placement::Decisions> decided;
+
+private:
+    placement::StaticPolicy inner_;
+};
+
+}  // namespace
+
+TEST_CASE("MOE: Reproducible Mode waits for the fill before the first step; static then only releases") {
+    World world;
+    placement::UsageProfile profile = load_profile();
+    const auto budget = hand_budget({{6, 2}, {5, 1}}, [](std::uint32_t i) { return static_cast<std::uint8_t>(i % 2); });
+    world.host_transients = {{0, 300}, {39, 301}, {5, 302}};
+    auto policy = std::make_unique<RecordedStatic>();
+    RecordedStatic* fixed = policy.get();
+    auto step = ttiom::moe::testing::make(
+        make_backend(world), std::move(policy), profile, nullptr, {.reproducible = true}, budget);
+    ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);
+    const std::vector<placement::Prefetch>& loads = fixed->placement.host_loads;
+    REQUIRE(loads.size() == 4 + 4);
+    CHECK(world.host_fill.size() == loads.size());
+    std::vector<placement::Result> fill;
+    for (const placement::Prefetch& p : loads) {
+        fill.push_back({p.id, placement::Result::Status::done, 4096, 0.0f, 1.0f, 0.0f});
+    }
+    world.host_commit_results = {fill};  // wait_fill's commit: its Results come with the first begin's commit
+    world.log.clear();
+    step->load_initial_experts(false, [](const InitialLoadReport&) {});
+    using Log = std::vector<std::string>;
+    CHECK(world.log == Log{"start_initial_load", "wait_initial_load", "wait_fill", "freeze"});
+
+    Driver d{.step = *step, .world = &world};
+    d.run(Mode::Prefill, 0, 8);
+    step->end_prompt(0);
+    for (std::int64_t pos = 8; pos < 17; ++pos) {
+        d.run(Mode::Decode, pos, 1);
+    }
+    REQUIRE(fixed->decided.size() == 10);
+    std::vector<std::uint32_t> first = fixed->result_ids[0];
+    for (const placement::Prefetch& p : loads) {
+        CHECK(std::find(first.begin(), first.end(), p.id) != first.end());  // the fill's Results at the first tick
+    }
+    for (const placement::Decisions& x : fixed->decided) {
+        CHECK(x.release == world.host_transients);
+        CHECK(x.promote.empty());
+        CHECK(x.evict.empty());
+        CHECK(x.prefetch.empty());
+        CHECK(x.cancel.empty());
+        CHECK(x.admit.empty());
+        CHECK(x.host_evict.empty());
+        CHECK(x.tail_set.empty());
+        CHECK(x.tail_clear.empty());
+    }
+    CHECK(world.count("tick") == 0);  // not RecordingPolicy's
 }

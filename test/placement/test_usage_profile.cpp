@@ -254,7 +254,8 @@ TEST_SUITE("usage_profile") {
         const fs::path dir = case_dir("bad-shipped");
         const auto message = [](const fs::path& shipped) -> std::string {
             try {
-                (void)UsageProfile::load({.shipped = shipped, .learned = shipped.string() + ".learned"});
+                (void)UsageProfile::load(
+                    {.shipped = shipped, .learned = shipped.string() + ".learned", .layers = 40, .experts = 384});
             } catch (const std::runtime_error& e) {
                 return e.what();
             }
@@ -270,6 +271,25 @@ TEST_SUITE("usage_profile") {
         wide.counts.resize(std::size_t{40} * 256);
         write_file(dir / "wide", wide.bytes());
         CHECK(message(dir / "wide").find((dir / "wide").string()) != std::string::npos);
+        ProfileFile short_rows = shipped_file();
+        short_rows.layers = 39;
+        short_rows.counts.resize(std::size_t{39} * 384);
+        write_file(dir / "short", short_rows.bytes());
+        CHECK(message(dir / "short").find("39 x 384 counts, want >= 40 x 384") != std::string::npos);
+    }
+
+    TEST_CASE("without dimensions in the options the file's are used") {
+        const fs::path dir = case_dir("file-dims");
+        ProfileFile p = shipped_file();
+        p.layers = 3;
+        p.experts = 5;
+        p.counts.assign(15, 2);
+        write_file(dir / "s", p.bytes());
+        const UsageProfile u = UsageProfile::load({.shipped = dir / "s", .learned = dir / "l", .shipped_only = true});
+        CHECK(u.layers() == 3);
+        CHECK(u.experts() == 5);
+        CHECK(u.counts(2).size() == 5);
+        CHECK_THROWS_AS((void)u.counts(3), std::invalid_argument);
     }
 
     TEST_CASE("rows past the Backbone are accepted and ignored") {
@@ -278,7 +298,8 @@ TEST_SUITE("usage_profile") {
         p.layers = 43;
         p.counts.resize(std::size_t{43} * 384, 9);
         write_file(dir / "s", p.bytes());
-        const UsageProfile u = UsageProfile::load({.shipped = dir / "s", .learned = dir / "l"});
+        const UsageProfile u =
+            UsageProfile::load({.shipped = dir / "s", .learned = dir / "l", .layers = 40, .experts = 384});
         CHECK(u.layers() == 40);
         CHECK(shipped_only_equal_to_shipped(u));
     }

@@ -50,7 +50,7 @@ UsageProfile profile(const std::string& name, std::vector<std::uint64_t> counts 
 }
 
 Budgets uniform(std::uint64_t cache_bytes, std::uint64_t slot = 20'000'000) {
-    return {cache_bytes, std::vector<std::uint64_t>(40, slot)};
+    return one_card(cache_bytes, std::vector<std::uint64_t>(40, slot));
 }
 
 // Layer 0: expert 0 counts 384 and expert 1 counts 128, so their heat is exactly 384 and 128;
@@ -86,7 +86,7 @@ struct Picks {
 };
 
 // The Results of all of a Placement's loads, done except those listed.
-std::vector<Result> load_results(const Placement& p, std::vector<std::uint32_t> failed = {}) {
+std::vector<Result> load_results(const CardPlacement& p, std::vector<std::uint32_t> failed = {}) {
     std::vector<Result> out;
     for (const Promotion& load : p.loads) {
         const bool fail = std::find(failed.begin(), failed.end(), load.id) != failed.end();
@@ -106,7 +106,7 @@ TEST_SUITE("policy") {
         const UsageProfile p = profile("table");
         // strata_oracle.py's CACHE_5_1: § 5.1's free DRAM less 28 slots' scan outputs.
         StrataPolicy strata;
-        const Placement s = strata.initial({15'163'661'312, slot_bytes}, p);
+        const CardPlacement s = strata.initial(one_card(15'163'661'312, slot_bytes), p).cards.at(0);
         std::vector<std::uint16_t> want(40, 20);
         want[0] = 26;
         CHECK(s.slots == want);
@@ -114,7 +114,7 @@ TEST_SUITE("policy") {
         CHECK(s.loads.size() == 766);
 
         StaticPolicy fixed;
-        const Placement f = fixed.initial({15'163'661'312, slot_bytes}, p);
+        const CardPlacement f = fixed.initial(one_card(15'163'661'312, slot_bytes), p).cards.at(0);
         CHECK(f.slots == want);
         CHECK(f.spare == std::vector<std::uint8_t>(40, 0));
         CHECK(f.loads.size() == 806);
@@ -126,7 +126,7 @@ TEST_SUITE("policy") {
         std::vector<std::uint64_t> slot_bytes(40, 20'000'000);
         std::fill_n(slot_bytes.begin(), 20, 30'000'000);
         StrataPolicy strata;
-        const Placement s = strata.initial({12'345'678'901, slot_bytes}, profile("synthetic"));
+        const CardPlacement s = strata.initial(one_card(12'345'678'901, slot_bytes), profile("synthetic")).cards.at(0);
         std::vector<std::uint16_t> want(40, 12);
         want[0] = 23;
         CHECK(s.slots == want);
@@ -135,7 +135,7 @@ TEST_SUITE("policy") {
 
     TEST_CASE("a budget of 0 gives no slots and no loads") {
         StrataPolicy strata;
-        const Placement s = strata.initial(uniform(0), profile("zero"));
+        const CardPlacement s = strata.initial(uniform(0), profile("zero")).cards.at(0);
         CHECK(s.slots == std::vector<std::uint16_t>(40, 0));
         CHECK(s.spare == std::vector<std::uint8_t>(40, 0));
         CHECK(s.loads.empty());
@@ -143,7 +143,8 @@ TEST_SUITE("policy") {
 
     TEST_CASE("one slot per layer keeps no spare and loads the most-counted expert") {
         StrataPolicy strata;
-        const Placement s = strata.initial(uniform(std::uint64_t{40} * 20'000'000 + 10'000'000), profile("one"));
+        const CardPlacement s =
+            strata.initial(uniform(std::uint64_t{40} * 20'000'000 + 10'000'000), profile("one")).cards.at(0);
         CHECK(s.slots == std::vector<std::uint16_t>(40, 1));
         CHECK(s.spare == std::vector<std::uint8_t>(40, 0));
         REQUIRE(s.loads.size() == 40);
@@ -155,7 +156,8 @@ TEST_SUITE("policy") {
 
     TEST_CASE("two slots per layer keep one spare") {
         StrataPolicy strata;
-        const Placement s = strata.initial(uniform(std::uint64_t{80} * 20'000'000 + 10'000'000), profile("two"));
+        const CardPlacement s =
+            strata.initial(uniform(std::uint64_t{80} * 20'000'000 + 10'000'000), profile("two")).cards.at(0);
         CHECK(s.slots == std::vector<std::uint16_t>(40, 2));
         CHECK(s.spare == std::vector<std::uint8_t>(40, 1));
         CHECK(s.loads.size() == 40);
@@ -164,7 +166,8 @@ TEST_SUITE("policy") {
     TEST_CASE("whole leftover slots go to the lowest layer first, never more than fit") {
         StrataPolicy strata;
         // 1.5 slots per layer: 1 each, then the 20 left over to layer 0.
-        const Placement s = strata.initial(uniform(std::uint64_t{60} * 20'000'000), profile("leftover"));
+        const CardPlacement s =
+            strata.initial(uniform(std::uint64_t{60} * 20'000'000), profile("leftover")).cards.at(0);
         CHECK(s.slots[0] == 21);
         CHECK(s.slots[1] == 1);
         CHECK(total(s.slots) == 60);
@@ -172,7 +175,8 @@ TEST_SUITE("policy") {
 
     TEST_CASE("every expert fits: 384 slots per layer, no spare") {
         StrataPolicy strata;
-        const Placement s = strata.initial(uniform(std::uint64_t{400} * 40 * 20'000'000), profile("full"));
+        const CardPlacement s =
+            strata.initial(uniform(std::uint64_t{400} * 40 * 20'000'000), profile("full")).cards.at(0);
         CHECK(s.slots == std::vector<std::uint16_t>(40, 384));
         CHECK(s.spare == std::vector<std::uint8_t>(40, 0));
         CHECK(s.loads.size() == 40 * 384);
@@ -189,8 +193,8 @@ TEST_SUITE("policy") {
         counts[384 + 9] = 50;
         StrataPolicy strata;
         // 3 slots per layer: 2 Hot Experts and a spare.
-        const Placement s =
-            strata.initial(uniform(std::uint64_t{120} * 20'000'000 + 10'000'000), profile("fill", counts));
+        const CardPlacement s =
+            strata.initial(uniform(std::uint64_t{120} * 20'000'000 + 10'000'000), profile("fill", counts)).cards.at(0);
         REQUIRE(s.loads.size() == 80);
         // Layer 0's heat: 300·512/500 = 307.2, 100·512/500 = 102.4; layer 1's: 256 each.
         // Load order by heat: (0, 7), (1, 2), (1, 9), (0, 3); then the zero-heat layers 2-39,
@@ -212,22 +216,83 @@ TEST_SUITE("policy") {
         const UsageProfile p = profile("again");
         StrataPolicy strata;
         (void)strata.initial(uniform(std::uint64_t{80} * 20'000'000 + 10'000'000), p);
-        const Placement s = strata.initial(uniform(std::uint64_t{120} * 20'000'000 + 10'000'000), p);
+        const CardPlacement s = strata.initial(uniform(std::uint64_t{120} * 20'000'000 + 10'000'000), p).cards.at(0);
         REQUIRE(s.loads.size() == 80);
         CHECK(s.loads.front().id == 1);
         CHECK(s.loads.back().id == 80);
         StaticPolicy fixed;
         (void)fixed.initial(uniform(std::uint64_t{80} * 20'000'000 + 10'000'000), p);
-        CHECK(fixed.initial(uniform(std::uint64_t{80} * 20'000'000 + 10'000'000), p).loads.front().id == 1);
+        CHECK(fixed.initial(uniform(std::uint64_t{80} * 20'000'000 + 10'000'000), p).cards.at(0).loads.front().id == 1);
     }
 
     TEST_CASE("budgets whose layer count differs from the profile's are refused") {
         StrataPolicy strata;
         CHECK_THROWS_AS(
-            strata.initial({1'000'000'000, std::vector<std::uint64_t>(39, 1)}, profile("39")), std::invalid_argument);
+            strata.initial(one_card(1'000'000'000, std::vector<std::uint64_t>(39, 1)), profile("39")),
+            std::invalid_argument);
         StaticPolicy fixed;
         CHECK_THROWS_AS(
-            fixed.initial({1'000'000'000, std::vector<std::uint64_t>(41, 1)}, profile("41")), std::invalid_argument);
+            fixed.initial(one_card(1'000'000'000, std::vector<std::uint64_t>(41, 1)), profile("41")),
+            std::invalid_argument);
+    }
+
+    TEST_CASE("budgets with other than one card are refused") {
+        const UsageProfile p = profile("cards");
+        Budgets none = uniform(std::uint64_t{80} * 20'000'000);
+        none.cards.clear();
+        Budgets two = uniform(std::uint64_t{80} * 20'000'000);
+        two.cards.push_back(two.cards[0]);
+        for (const Budgets* b : {&none, &two}) {
+            CAPTURE(b->cards.size());
+            StrataPolicy strata;
+            CHECK_THROWS_AS(strata.initial(*b, p), std::invalid_argument);
+            StaticPolicy fixed;
+            CHECK_THROWS_AS(fixed.initial(*b, p), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("a profile whose layers or experts differ from the budgets' is refused") {
+        const Budgets budgets = uniform(std::uint64_t{80} * 20'000'000);
+        for (const auto& [layers, experts] :
+             std::vector<std::pair<std::uint32_t, std::uint32_t>>{{41, 384}, {40, 383}}) {
+            CAPTURE(layers);
+            CAPTURE(experts);
+            ProfileFile f;
+            f.layers = layers;
+            f.experts = experts;
+            const fs::path path =
+                scratch_dir() / ("policy-dims-" + std::to_string(layers) + "x" + std::to_string(experts));
+            write_file(path, f.bytes());
+            const UsageProfile p =
+                UsageProfile::load({.shipped = path, .learned = path.string() + ".learned", .shipped_only = true});
+            StrataPolicy strata;
+            CHECK_THROWS_AS(strata.initial(budgets, p), std::invalid_argument);
+            StaticPolicy fixed;
+            CHECK_THROWS_AS(fixed.initial(budgets, p), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("observe() refuses a step at other dimensions than the budgets'") {
+        const UsageProfile p = profile("observe-dims");
+        const Budgets budgets = uniform(std::uint64_t{80} * 20'000'000);
+        StrataPolicy strata;
+        StaticPolicy fixed;
+        (void)strata.initial(budgets, p);
+        (void)fixed.initial(budgets, p);
+        const std::vector<Expert> five{1, 2, 3, 4, 5};  // one token of 5 picks
+        const std::vector<float> w5(5, 0.2f);
+        const std::vector<std::uint8_t> on5(5, 0);
+        const std::vector<Expert> six{1, 2, 3, 4, 5, 6};
+        const std::vector<Expert> past{1, 2, 3, 4, 5, 384};
+        const std::vector<float> w6(6, 0.2f);
+        const std::vector<std::uint8_t> on6(6, 0);
+        for (Policy* policy : std::initializer_list<Policy*>{&strata, &fixed}) {
+            CAPTURE(policy->name());
+            CHECK_THROWS_AS(policy->observe({1, Phase::decode, 0, 1, 0, five, w5, on5}), std::invalid_argument);
+            CHECK_THROWS_AS(policy->observe({1, Phase::decode, 0, 1, 40, six, w6, on6}), std::invalid_argument);
+            CHECK_THROWS_AS(policy->observe({1, Phase::decode, 0, 1, 0, past, w6, on6}), std::invalid_argument);
+            CHECK_NOTHROW(policy->observe({1, Phase::decode, 0, 1, 39, six, w6, on6}));
+        }
     }
 
     TEST_CASE("make_policy makes the policy that placement.policy names") {
@@ -240,7 +305,7 @@ TEST_SUITE("policy") {
     TEST_CASE("a candidate exactly at heat_victim x 1.25 + 1 is not promoted; one above is") {
         Threshold t("threshold");
         StrataPolicy strata;
-        const Placement p = strata.initial(t.budgets, t.profile);
+        const CardPlacement p = strata.initial(t.budgets, t.profile).cards.at(0);
         REQUIRE(p.loads.front() == Promotion{1, 0, 0, -1});
         strata.observe(Picks(1, 353).view(Phase::prefill));  // 128 + 353 = 481 = 384 x 1.25 + 1
         const std::vector<Result> loads = load_results(p);
@@ -255,7 +320,7 @@ TEST_SUITE("policy") {
         c.bonus = 1.0f - std::ldexp(1.0f, -15);  // 384 x 1.25 + bonus: the float just below 481
         REQUIRE(384.0f * c.margin + c.bonus == std::nextafter(481.0f, 0.0f));
         StrataPolicy strata(c);
-        const Placement p = strata.initial(t.budgets, t.profile);
+        const CardPlacement p = strata.initial(t.budgets, t.profile).cards.at(0);
         strata.observe(Picks(1, 352).view(Phase::prefill));  // 480: below
         const std::vector<Result> loads = load_results(p);
         CHECK(strata.tick({Phase::prefill, 59, loads, {}}).promote.empty());
@@ -266,7 +331,7 @@ TEST_SUITE("policy") {
     TEST_CASE("an empty slot left by a failed load is the victim, with replaces -1") {
         Threshold t("empty-slot");
         StrataPolicy strata;
-        const Placement p = strata.initial(t.budgets, t.profile);
+        const CardPlacement p = strata.initial(t.budgets, t.profile).cards.at(0);
         strata.observe(Picks(1, 1).view(Phase::decode));  // 129 > 0 x 1.25 + 1
         const std::vector<Result> loads = load_results(p, {1});
         CHECK(strata.tick({Phase::decode, 1, loads, {}}).promote == std::vector<Promotion>{{41, 0, 1, -1}});
@@ -275,7 +340,7 @@ TEST_SUITE("policy") {
     TEST_CASE("a layer does not swap before all its loads have Results") {
         Threshold t("gated");
         StrataPolicy strata;
-        const Placement p = strata.initial(t.budgets, t.profile);
+        const CardPlacement p = strata.initial(t.budgets, t.profile).cards.at(0);
         strata.observe(Picks(1, 1000).view(Phase::prefill));
         CHECK(strata.tick({Phase::prefill, 167, {}, {}}).promote.empty());
         strata.observe(Picks(1, 1).view(Phase::decode));
@@ -286,7 +351,7 @@ TEST_SUITE("policy") {
     TEST_CASE("an unknown or repeated Result id throws") {
         Threshold t("unknown-id");
         StrataPolicy strata;
-        const Placement p = strata.initial(t.budgets, t.profile);
+        const CardPlacement p = strata.initial(t.budgets, t.profile).cards.at(0);
         const std::vector<Result> unknown{{999, Result::Status::done, 0, 0, 0, 0}};
         CHECK_THROWS_AS(strata.tick({Phase::decode, 1, unknown, {}}), std::logic_error);
         const std::vector<Result> first{{1, Result::Status::done, 0, 0, 0, 0}};
@@ -349,7 +414,7 @@ TEST_SUITE("policy") {
         const Budgets budgets = uniform(std::uint64_t{80} * 20'000'000 + 10'000'000);  // 2 slots a layer
 
         StrataPolicy mixed;
-        const Placement placement = mixed.initial(budgets, p);
+        const CardPlacement placement = mixed.initial(budgets, p).cards.at(0);
         for (std::uint16_t layer = 0; layer < 2; ++layer) {
             LayerStep s{2, Phase::decode, 9, static_cast<std::uint32_t>(rows), layer, experts, weights, on_device};
             s.sessions = sessions;
@@ -383,7 +448,7 @@ TEST_SUITE("policy") {
         const UsageProfile p = profile("tiers");
         const Budgets budgets = uniform(std::uint64_t{80} * 20'000'000 + 10'000'000);  // 2 slots a layer
         StrataPolicy plain, tiered;
-        const Placement placement = plain.initial(budgets, p);
+        const CardPlacement placement = plain.initial(budgets, p).cards.at(0);
         (void)tiered.initial(budgets, p);
         std::vector<Decisions> a, b;
         for (std::uint32_t step = 0; step < 6; ++step) {

@@ -326,6 +326,68 @@ def test_read_trace_reads_engine_2_0_per_row_arrays_as_the_doc_does(tmp_path):
     assert len(_assert_same_records(short, count=1)) == 1
 
 
+def _with_tiers(step):
+    """A 2.0 step record as 2.1 writes it: flag bit 3 and a u8[T][k] tier array after its arrays, padded to 8."""
+    size, flags, tokens, k = *struct.unpack_from("<I", step), step[7], *struct.unpack_from("<IHH", step, 20)[::2]
+    n = tokens * k
+    tiers = bytes((i * 7) % 4 for i in range(n))  # device, host, offline, skipped
+    new = (size + n + 7) // 8 * 8
+    out = bytearray((step + tiers).ljust(new, b"\0"))
+    struct.pack_into("<I", out, 0, new)
+    out[7] = flags | 8
+    return bytes(out)
+
+
+def _host_tick(drives=(1.5e9,), prefetch_ids=(), refs=((3, 1), (4, 2), (5, 3))):
+    """A Host tick record (type 3) of docs/formats.md § Host tick record: drives, prefetch ids, then transients,
+    admit, host_evict, release, tail_set and tail_clear, here `refs` as transients and release."""
+    lists = [refs, (), (), refs, (), ()]
+    counts = [len(x) for x in lists]
+    body = b"".join(struct.pack("<d", r) for r in drives) + b"".join(struct.pack("<I", i) for i in prefetch_ids)
+    body += b"".join(struct.pack("<Hh", *r) for x in lists for r in x)
+    size = (48 + len(body) + 7) // 8 * 8
+    fixed = struct.pack("<IHHQQQ8H", size, 3, len(drives), 7, 8, 9, *counts[:4], len(prefetch_ids), *counts[4:], 0)
+    return (fixed + body).ljust(size, b"\0")
+
+
+def _without(header, *keys):
+    return {k: v for k, v in header.items() if k not in keys}
+
+
+def test_read_trace_reads_a_2_1_file_as_its_2_0_file(tmp_path):
+    rng = np.random.default_rng(11)
+    experts = rng.integers(0, 384, (5, 6)).astype(np.int16)
+    weights = rng.random((5, 6)).astype(np.float32)
+    on_device = rng.integers(0, 2, (5, 6))
+    rows = [(r, 4, 0) for r in range(3)] + [(77, 5, 1), (41, 6, 1)]
+    steps = [
+        _engine_step(100, 0, experts[:1], weights[:1], on_device[:1]),
+        _engine_rows_step(1, experts, weights, on_device, rows),
+    ]
+    tick = _tick([(26_738_688, 41, 0.5, 3.25, 1.75, 0)], [(42, 1, 17, -1)])
+    (tmp_path / "v20.rt").write_bytes(_file_header(major=2) + b"".join(steps) + tick)
+    (tmp_path / "v21.rt").write_bytes(
+        _file_header(major=2, minor=1) + b"".join(_with_tiers(s) for s in steps) + tick + _host_tick()
+    )
+    v20 = _assert_same_records(tmp_path / "v20.rt", count=3)
+    v21 = _assert_same_records(tmp_path / "v21.rt", count=3)
+    assert traces.read_header(tmp_path / "v21.rt")["version"] == (2, 1)
+    for a, b in zip(v20, v21, strict=True):
+        assert a[0] == b[0]
+        if a[0] == "step":
+            assert _without(a[1], "size", "flags") == _without(b[1], "size", "flags")
+            assert b[1]["flags"] == a[1]["flags"] | 8
+        else:
+            assert a[1] == b[1]
+        np.testing.assert_equal(a[2:], b[2:])
+
+    data = bytearray((tmp_path / "v21.rt").read_bytes())
+    first = _record_offsets(data)[0]
+    struct.pack_into("<I", data, first, struct.unpack_from("<I", data, first)[0] - 8)  # the tiers past the record
+    (tmp_path / "short.rt").write_bytes(bytes(data[: first + struct.unpack_from("<I", data, first)[0]]))
+    assert list(traces.read_trace(tmp_path / "short.rt")) == []
+
+
 @pytest.mark.parametrize("module", [traces, usage_profile], ids=lambda m: m.__name__)
 def test_codecs_import_only_numpy_and_the_standard_library(module):
     """tools/golden and CONVERT import them without torch or the rest of ttiom."""

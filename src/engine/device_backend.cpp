@@ -29,6 +29,7 @@
 #include "dense/cpu_mask.hpp"
 #include "engine/events.hpp"
 #include "memory_ledger.hpp"
+#include "moe/adapters.hpp"
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/dense/layer_stack.hpp"
 #include "ttiom/engine/backend.hpp"
@@ -40,6 +41,10 @@
 #include "ttiom/tokenizer.hpp"
 
 namespace ttiom::engine {
+
+namespace {
+constexpr int kRouterPicks = 6;  // k: moe.skip.substitute_top counts the picks among its alternates
+}  // namespace
 
 DeviceParams device_params(const Config& c) {
     DeviceParams p;
@@ -92,7 +97,8 @@ DeviceParams device_params(const Config& c) {
     skip.candidates = candidates == "cold"      ? SkipCandidates::cold
                       : candidates == "offline" ? SkipCandidates::offline
                                                 : SkipCandidates::off;
-    skip.threshold.fill(static_cast<float>(c.get_number("moe.skip.threshold")));
+    skip.threshold.assign(
+        static_cast<std::size_t>(kSkipLayers), static_cast<float>(c.get_number("moe.skip.threshold")));
     for (const auto& [layer, v] : parse_layer_thresholds(c.get_string("moe.skip.layer_thresholds"))) {
         skip.threshold.at(static_cast<std::size_t>(layer)) = static_cast<float>(v);
     }
@@ -102,7 +108,7 @@ DeviceParams device_params(const Config& c) {
     skip.substitute = c.get_bool("moe.skip.substitute");
     // The router sorts to substitute_top only when stand-ins can run (Spec: off computes no alternates).
     p.dense.alternates = skip.candidates != SkipCandidates::off && skip.substitute
-                             ? static_cast<int>(c.get_int("moe.skip.substitute_top")) - placement::kPicks
+                             ? static_cast<int>(c.get_int("moe.skip.substitute_top")) - kRouterPicks
                              : 0;
     p.host_form = c.get_string("host.form") == "mxfp4" ? host::FormKind::mxfp4 : host::FormKind::iq2_xs;
     p.debug = c.get_string("log.level") == "debug";
@@ -463,12 +469,14 @@ private:
         form_ = open_host_form(*dir_, p_.host_form);
         at_step("reader", [&] { open_reader(); });
         at_step("usage profile", [&] {
+            p_.profile.layers = static_cast<std::uint16_t>(dir_->coded_pack().layers());
+            p_.profile.experts = static_cast<std::uint16_t>(dir_->coded_pack().experts());
             profile_ = std::make_unique<placement::UsageProfile>(placement::UsageProfile::load(p_.profile));
         });
         open_memory();
         at_step("tokenizer", [&] { codec_ = std::make_unique<TokenizerCodec>(Tokenizer(dir_->ista().metadata())); });
         at_step("thread pool", [&] { pool_ = make_cold_pool(p_.pool); });
-        at_step("trace", [&] { trace_ = placement::open_trace(p_.placement); });
+        at_step("trace", [&] { trace_ = placement::open_trace(p_.placement, moe::pack_dims(dir_->coded_pack())); });
         const auto warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
         p_.cache.warn = warn;
         p_.host_cache.warn = warn;

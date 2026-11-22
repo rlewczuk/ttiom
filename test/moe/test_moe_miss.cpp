@@ -813,7 +813,9 @@ TEST_CASE(
             std::pair<std::uint32_t, std::uint32_t>{12, 2},
             std::pair<std::uint32_t, std::uint32_t>{12, 2},
             std::move(options));
-        rig->world.host_fill_loads.reset();  // the real HostCache runs MoeStep's own fill
+        rig->world.host_fill_loads.reset();  // the real HostCache runs the Policy's fill, strata's here
+        rig->world.policy_host_loads =
+            ttiom::placement::host_loads(rig->budget, ttiom::placement::profile_heat(rig->profile), {}, 384);
         rig->world.on_cold_wait = [r = rig.get()](int) { r->complete_demands(); };
         rig->world.slot = [](int layer, int e) { return layer < 39 || e == 10 ? 0 : -1; };
         auto report = loaded->get_future();
@@ -852,7 +854,7 @@ TEST_CASE(
         CHECK(rig->step->counters().offline_picks == 5);
         CHECK(rig->step->counters().host_picks == 5);
     }
-    SUBCASE("true: MoeStep's default fill") {
+    SUBCASE("true: the Policy's fill") {
         auto [rig, report] = run(true);
         CHECK_FALSE(rig->world.host_fill.empty());
         rig->land_fill(rig->world.host_fill.size());

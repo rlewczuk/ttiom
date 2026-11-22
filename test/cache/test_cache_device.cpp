@@ -101,7 +101,7 @@ void check_hot_slots(const ExpertCache& cache, const std::vector<std::set<int>>&
 }
 
 // The initial loads, then at least 500 random Promotions and Evictions (some cancelled); returns the Hot experts.
-std::vector<std::set<int>> random_changes(ExpertCache& cache, const Placement& placement) {
+std::vector<std::set<int>> random_changes(ExpertCache& cache, const CardPlacement& placement) {
     cache.start_initial_load();
     cache.wait_initial_load();
     std::vector<std::set<int>> hot(kLayers);
@@ -262,22 +262,26 @@ TEST_SUITE("device") {
     TEST_CASE("with cache.budget_mib = 0 there are no slots: every expert is Cold and nothing is allocated") {
         ExpertCacheConfig config = device_config();
         config.budget_mib = 0;
-        placement::Budgets budgets = ExpertCache::budgets(device(), coded_pack(), config);
+        placement::CardBudget budgets = ExpertCache::budgets(device(), coded_pack(), config);
         CHECK(budgets.cache_bytes == 0);
         REQUIRE(budgets.slot_bytes.size() == kLayers);
         CHECK(budgets.slot_bytes == ExpertCache::slot_bytes(coded_pack()));
         // The policy's shape is 40 Backbone layers; the fixture's 4 repeat.
-        while (budgets.slot_bytes.size() < placement::kLayers) {
+        while (budgets.slot_bytes.size() < ttiom::test::placement::kDims.layers) {
             const std::uint64_t bytes = budgets.slot_bytes[budgets.slot_bytes.size() % kLayers];
             budgets.slot_bytes.push_back(bytes);
         }
         ttiom::test::placement::ProfileFile file;
-        file.counts.assign(std::size_t{placement::kLayers} * placement::kExperts, 1);
+        file.counts.assign(
+            std::size_t{ttiom::test::placement::kDims.layers} * ttiom::test::placement::kDims.experts, 1);
         const auto path = ttiom::test::placement::scratch_dir() / "budget0.profile";
         ttiom::test::placement::write_file(path, file.bytes());
         const auto profile = placement::UsageProfile::load(
             {.shipped = path, .learned = path.string() + ".learned", .shipped_only = true});
-        placement::Placement p = placement::StrataPolicy().initial(budgets, profile);
+        placement::CardPlacement p =
+            placement::StrataPolicy()
+                .initial(ttiom::test::placement::one_card(budgets.cache_bytes, budgets.slot_bytes), profile)
+                .cards.at(0);
         for (std::uint16_t s : p.slots) {
             CHECK(s == 0);
         }
@@ -309,7 +313,7 @@ TEST_SUITE("device") {
 
     TEST_CASE("under \"auto\" the budget is the free DRAM minus cache.reserve_mib") {
         const ExpertCacheConfig config = device_config();
-        const placement::Budgets budgets = ExpertCache::budgets(device(), coded_pack(), config);
+        const placement::CardBudget budgets = ExpertCache::budgets(device(), coded_pack(), config);
         // ARCH § 4.1 (E4): 8 banks of 4,272,341,376 B after open, less the default trace region
         const std::uint64_t usable =
             (8 * std::uint64_t{4'272'341'376}) - ttiom::dense::DeviceConfig{}.trace_region_bytes;
@@ -461,7 +465,7 @@ TEST_SUITE("device") {
 namespace {
 
 // The Placement of the two-process repeat: 40 loads over the 4 layers in a fixed shuffled order.
-placement::Placement repeat_placement() {
+placement::CardPlacement repeat_placement() {
     std::vector<std::pair<int, int>> loads;
     std::mt19937 rng(20);
     for (int l = 0; l < kLayers; ++l) {

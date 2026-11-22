@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -75,6 +76,9 @@ struct ObservedTick {
     placement::Phase phase;
     std::uint32_t tokens;
     std::vector<std::uint32_t> result_ids;
+    std::vector<placement::ExpertRef> transients{};
+    std::array<std::uint64_t, 3> queued{};
+    std::vector<double> drive_rate_bps{};
 };
 
 // What the fakes do and what they saw.
@@ -101,8 +105,18 @@ struct World {
     bool commit_results = true;
     std::vector<std::uint32_t> failed_results;                         // ids whose Result is failed, not done
     std::map<std::uint32_t, placement::Result::Status> result_status;  // ids whose Result has this status
-    // tick() returns decide(n) at its n-th call (from 1) when set, else one Promotion of id n.
+    // tick() returns decide(n) at its n-th call (from 1) when set, else one Promotion of id n; either way with the
+    // tick's transients released when the Decisions name none of them in admit or release.
     std::function<placement::Decisions(std::size_t n)> decide{};
+    std::vector<placement::Prefetch> policy_host_loads{};  // RecordingPolicy's initial() returns them
+    std::vector<float> policy_heat{};                      // RecordingPolicy's heat()
+    // The fake backend's drives() and io(): io_rates is what io().drive_rate_bps views.
+    std::vector<placement::Drive> drives{};
+    std::array<std::uint64_t, 3> io_queued{};
+    std::vector<double> io_rates{};
+    // FakeHost's commit() returns the front entry (then drops it), else nothing.
+    std::deque<std::vector<placement::Result>> host_commit_results{};
+    std::vector<placement::ExpertRef> host_transients{};  // FakeHost's transients()
     // The fake Host Cache: each expert's slot state (nullopt: no slot), its read's failed bit, its record offset.
     std::function<std::optional<HostCache::State>(int layer, int expert)> host_state = [](int, int) {
         return std::optional<HostCache::State>(HostCache::State::resident);
@@ -149,7 +163,7 @@ struct World {
 
     // Records.
     std::vector<std::uint16_t> scan_slots;
-    std::optional<placement::Placement> cache_placement;
+    std::optional<placement::CardPlacement> cache_placement;
     std::vector<WritePicks> write_picks;
     std::vector<ColdRun> cold_runs;
     std::vector<ColdWrite> cold_writes;
@@ -186,7 +200,8 @@ std::unique_ptr<ttiom::moe::Backend> make_backend(World&, HostRig&);
 // observe() and tick() are recorded; tick() returns one Promotion per call.
 class RecordingPolicy final : public placement::Policy {
 public:
-    RecordingPolicy(World& world, std::vector<placement::Placement> placements) :
+    std::span<const float> heat() const override { return world_.policy_heat; }
+    RecordingPolicy(World& world, std::vector<placement::CardPlacement> placements) :
         world_(world), placements_(std::move(placements)) {}
     std::string_view name() const override { return "recording"; }
     placement::Placement initial(const placement::Budgets&, const placement::UsageProfile&) override;
@@ -198,13 +213,13 @@ public:
 
 private:
     World& world_;
-    std::vector<placement::Placement> placements_;
+    std::vector<placement::CardPlacement> placements_;
     std::size_t next_ = 0;
 };
 
 // A Placement with `slots` per layer (40 layers unless given), no loads.
-placement::Placement placement_of(std::vector<std::uint16_t> slots);
-placement::Placement uniform(std::uint16_t slots, std::size_t layers = kLayers);
+placement::CardPlacement placement_of(std::vector<std::uint16_t> slots);
+placement::CardPlacement uniform(std::uint16_t slots, std::size_t layers = kLayers);
 
 // A Usage Profile over a test-written shipped file of zeros, counting in memory (read_only).
 placement::UsageProfile load_profile();

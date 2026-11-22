@@ -56,8 +56,8 @@ std::vector<Scenario> scenarios() {
 }
 
 Budgets budgets_of(const json& j) {
-    return {
-        j["budgets"]["cache_bytes"].get<std::uint64_t>(), j["budgets"]["slot_bytes"].get<std::vector<std::uint64_t>>()};
+    return ttiom::test::placement::one_card(
+        j["budgets"]["cache_bytes"].get<std::uint64_t>(), j["budgets"]["slot_bytes"].get<std::vector<std::uint64_t>>());
 }
 
 UsageProfile profile_of(const Scenario& s) {
@@ -189,7 +189,7 @@ TEST_SUITE("golden") {
         for (const Scenario& s : scenarios()) {
             CAPTURE(s.name);
             const std::unique_ptr<Policy> policy = make_policy(parse_config(s.expected["config"]));
-            const Placement p = policy->initial(budgets_of(s.expected), profile_of(s));
+            const CardPlacement p = policy->initial(budgets_of(s.expected), profile_of(s)).cards.at(0);
             const json& want = s.expected["placement"];
             CHECK(p.slots == want["slots"].get<std::vector<std::uint16_t>>());
             CHECK(p.spare == want["spare"].get<std::vector<std::uint8_t>>());
@@ -237,6 +237,40 @@ TEST_SUITE("golden") {
             }
             CHECK(heat_digest(got) == s.expected["final_heat_digest"].get<std::string>());
         }
+    }
+
+    TEST_CASE("every strata scenario replays the same under a capped seven-class Host budget") {
+        // The IQ2_XS Host Pack's classes at about half its records' bytes: Offline Experts exist, the Expert Cache's
+        // decisions must not change (Promotion ids stay below kFirstPrefetchId).
+        const std::vector<std::uint64_t> slots = ttiom::test::placement::iq2xs_slots();
+        const std::uint64_t half = std::accumulate(slots.begin(), slots.end(), std::uint64_t{0}) / 2;
+        std::size_t n = 0;
+        for (const Scenario& s : scenarios()) {
+            const std::unique_ptr<Policy> policy = make_policy(parse_config(s.expected["config"]));
+            if (policy->name() != "strata") {
+                continue;
+            }
+            CAPTURE(s.name);
+            ++n;
+            const UsageProfile profile = profile_of(s);
+            Budgets budgets = budgets_of(s.expected);
+            budgets.host = host_classes(half, slots, 17, profile);
+            REQUIRE(budgets.host.classes.size() == 7);
+            const Placement p = policy->initial(budgets, profile);
+            CHECK_FALSE(p.host_loads.empty());
+            CHECK(p.host_loads.size() < std::size_t{40} * 384);
+            const Replay r = replay(s, *policy);
+            const json& totals = s.expected["totals"];
+            CHECK(r.promotions == totals["promotions"].get<std::size_t>());
+            for (const char* status : {"done", "failed", "cancelled"}) {
+                const auto it = r.results.find(status);
+                CHECK((it == r.results.end() ? 0 : it->second) == totals[status].get<std::uint64_t>());
+            }
+            CHECK(
+                heat_digest(dynamic_cast<const StrataPolicy&>(*policy).heat()) ==
+                s.expected["final_heat_digest"].get<std::string>());
+        }
+        CHECK(n >= 10);
     }
 
     TEST_CASE("the golden scenarios pin Strata's constants, the six config scenarios each move one") {

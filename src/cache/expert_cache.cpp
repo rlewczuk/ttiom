@@ -57,12 +57,12 @@ struct ExpertCache::State {
         bool load;
     };
 
-    State(ExpertTable t, const placement::Placement& placement, const ExpertCacheConfig& c) :
+    State(ExpertTable t, const placement::CardPlacement& placement, const ExpertCacheConfig& c) :
         table(std::move(t)), config(c), residency(check(placement, table), table.experts) {
         check_config();
     }
 
-    static std::span<const std::uint16_t> check(const placement::Placement& placement, const ExpertTable& table) {
+    static std::span<const std::uint16_t> check(const placement::CardPlacement& placement, const ExpertTable& table) {
         if (placement.slots.size() != static_cast<std::size_t>(table.layers)) {
             throw std::invalid_argument(
                 "Expert Cache: the Placement has " + std::to_string(placement.slots.size()) +
@@ -82,7 +82,7 @@ struct ExpertCache::State {
         }
     }
 
-    void take_loads(const placement::Placement& placement) {
+    void take_loads(const placement::CardPlacement& placement) {
         std::vector<std::uint16_t> next(residency.layers(), 0);
         for (const placement::Promotion& p : placement.loads) {
             check_range(p.layer, p.expert);
@@ -292,9 +292,9 @@ std::uint64_t ExpertCache::staging_bytes(const ExpertCacheConfig& config) {
            cache::detail::Pipeline::part_unit(config.part_bytes);
 }
 
-placement::Budgets ExpertCache::budgets(
+placement::CardBudget ExpertCache::budgets(
     ttnn::MeshDevice& device, const CodedPack& pack, const ExpertCacheConfig& config) {
-    placement::Budgets budgets{0, slot_bytes(pack)};
+    placement::CardBudget budgets{0, slot_bytes(pack)};
     if (config.budget_mib) {
         budgets.cache_bytes = *config.budget_mib << 20;
         return budgets;
@@ -312,7 +312,7 @@ placement::Budgets ExpertCache::budgets(
 ExpertCache::ExpertCache(
     ttnn::MeshDevice& device,
     const CodedPack& pack,
-    const placement::Placement& placement,
+    const placement::CardPlacement& placement,
     const ExpertCacheConfig& config,
     cache::ExpertReader& reader) :
     state_(std::make_unique<State>(make_table(pack), placement, config)) {
@@ -352,7 +352,7 @@ ExpertCache::ExpertCache(
 
 ExpertCache::ExpertCache(
     const CodedPack& pack,
-    const placement::Placement& placement,
+    const placement::CardPlacement& placement,
     const ExpertCacheConfig& config,
     cache::SlotWriter& writer,
     cache::ExpertReader& reader) :

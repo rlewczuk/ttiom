@@ -13,7 +13,9 @@ import numpy as np
 
 MAGIC = b"TTIOM-RT"
 VERSION_MAJOR, VERSION_MINOR = 1, 0  # what TraceWriter writes: REF traces stay 1.0, byte for byte
-READABLE_MAJORS = (1, 2)  # 2.0 adds the per-row arrays (step flag bit 2); a 1.x file reads as 2.0 without them
+# 2.0 adds the per-row arrays (step flag bit 2), a 1.x file reads as 2.0 without them; 2.1 adds the tier array (flag
+# bit 3, ignored) and the Host tick record (type 3, skipped), so a 2.1 file reads as 2.0.
+READABLE_MAJORS = (1, 2)
 HEADER_BYTES = 128
 STEP_TYPE, TICK_TYPE = 1, 2
 PREFILL, DECODE = 0, 1
@@ -199,8 +201,11 @@ def _records(data: bytes, off: int, major: int) -> Iterator[tuple]:
             arrays_end = _FIXED_BYTES + 6 * n + n * (h["flags"] & 1)
             per_row = major >= 2 and h["flags"] & 4
             rows_at = (arrays_end + 7) // 8 * 8
+            tiers_at = (rows_at + 13 * h["tokens"] + 7) // 8 * 8 if per_row else rows_at  # 2.1, flag bit 3: B
             if size < arrays_end or (per_row and size < rows_at + 13 * h["tokens"]):
                 return
+            if major >= 2 and h["flags"] & 8 and size < tiers_at + n:
+                return  # the tier array (ignored here) runs past the record
             arrays = off + _FIXED_BYTES
             w = np.frombuffer(data, "<f4", n, arrays).reshape(-1, k)
             e = np.frombuffer(data, "<i2", n, arrays + 4 * n).reshape(-1, k)

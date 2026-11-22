@@ -29,24 +29,6 @@ constexpr std::uint64_t kDefaultHostCache = 166'449'840'128;  // § 10.8, column
 constexpr std::uint32_t kFloor = 17;                          // § 10.3
 constexpr std::uint64_t kMxfp4Slot = 18'800'640;              // § 10.3's MXFP4 class
 
-// docs/formats.md § Records: pad(rec(L)) per layer of the IQ2_XS Host Pack.
-constexpr std::uint64_t kA = 9'125'888, kB = 9'494'528, kC = 9'863'168, kD = 10'231'808, kE = 10'600'448,
-                        kF = 10'969'088, kG = 11'337'728;
-constexpr std::uint64_t kIq2xsLayer[40] = {
-    kA, kA, kA, kA, kA, kA, kA, kA, kC, kD,  // 0-9
-    kC, kB, kD, kA, kB, kA, kC, kF, kB, kA,  // 10-19
-    kA, kC, kC, kG, kE, kG, kD, kD, kB, kB,  // 20-29
-    kE, kC, kC, kA, kB, kA, kA, kA, kE, kC,  // 30-39
-};
-
-std::vector<std::uint64_t> iq2xs_slots() {
-    std::vector<std::uint64_t> s;
-    for (const std::uint64_t b : kIq2xsLayer) {
-        s.insert(s.end(), 384, b);
-    }
-    return s;
-}
-
 UsageProfile shipped() {
     const std::filesystem::path path = TTIOM_SHIPPED_PROFILE;
     return UsageProfile::load(
@@ -158,8 +140,7 @@ TEST_SUITE("host_classes") {
     TEST_CASE("profile_heat equals StrataPolicy's initial heat on the shipped profile, bit for bit") {
         const UsageProfile prof = shipped();
         StrataPolicy strata(StrataConfig{.heat_scale = 512});
-        (void)strata.initial(
-            Budgets{.cache_bytes = 1ULL << 34, .slot_bytes = std::vector<std::uint64_t>(40, kMxfp4Slot)}, prof);
+        (void)strata.initial(one_card(1ULL << 34, std::vector<std::uint64_t>(40, kMxfp4Slot)), prof);
         const std::vector<float> heat = profile_heat(prof);
         const std::span<const float> want = strata.heat();
         REQUIRE(heat.size() == want.size());

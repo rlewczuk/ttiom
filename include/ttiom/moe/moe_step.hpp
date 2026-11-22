@@ -49,20 +49,20 @@ struct PromotionReport {
 enum class SkipCandidates : std::uint8_t { off, offline, cold };  // cold: every pick that is not Hot
 struct SkipConfig {
     SkipCandidates candidates = SkipCandidates::off;
-    std::array<float, placement::kLayers> threshold{};  // per layer, overrides resolved; 0: off
-    double mass_budget = 0.0;                           // 0: off
+    std::vector<float> threshold{};  // per layer, overrides resolved; 0: off; a layer past its end: 0
+    double mass_budget = 0.0;        // 0: off
     int min_keep = 2;
     bool renormalize = false;
     bool substitute = false;  // stand-ins from MoeInput::alternates
 };
 
 struct MoeOptions {
-    bool reproducible = false;                     // StaticPolicy, a blocking initial load, then freeze()
-    bool overlap = true;                           // false: cold waits for the device first and measures device_ms
-    int decode_spin_us = 10'000;                   // host.decode_spin_us: the pool's spin after decode/score jobs
-    bool host_fill = true;                         // moe.host_fill: false starts the Host Cache fill with no loads
-    std::optional<placement::Placement> forced{};  // instead of Policy::initial(); runs as Reproducible Mode
-    perf::Breakdown* breakdown = nullptr;          // the host phases time and count into it; outlives the step
+    bool reproducible = false;                         // StaticPolicy, a blocking initial load, then freeze()
+    bool overlap = true;                               // false: cold waits for the device first and measures device_ms
+    int decode_spin_us = 10'000;                       // host.decode_spin_us: the pool's spin after decode/score jobs
+    bool host_fill = true;                             // moe.host_fill: false starts the Host Cache fill with no loads
+    std::optional<placement::CardPlacement> forced{};  // instead of Policy::initial(); runs as Reproducible Mode
+    perf::Breakdown* breakdown = nullptr;              // the host phases time and count into it; outlives the step
     // The Host Cache fill's end, once, on the fill thread; never once the step's destruction has begun.
     std::function<void(const HostCacheLoadReport&)> host_cache_loaded{};
     // On the Step Thread, while a layer's Cold wait waits on Host Cache fill reads it joined: once per poll in which
@@ -120,7 +120,7 @@ public:
     ExpertCache& cache();  // after prepare(); std::logic_error before, and on the fakes
     MoeCounters counters() const;
     MoeCounters counters(int session) const;
-    std::span<const placement::LayerTiming> last_step() const;  // 40 entries, of the last step that reached end()
+    std::span<const placement::LayerTiming> last_step() const;  // per layer, of the last step that reached end()
 
 private:
     struct Impl;

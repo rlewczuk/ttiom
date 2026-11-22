@@ -57,7 +57,7 @@ placement::Phase phase_of(dense::Mode mode) {
     throw std::invalid_argument("MoeStep: unknown step mode");
 }
 
-int largest(const placement::Placement& p) {
+int largest(const placement::CardPlacement& p) {
     return p.slots.empty() ? 0 : *std::max_element(p.slots.begin(), p.slots.end());
 }
 
@@ -79,10 +79,12 @@ struct MoeStep::Impl {
     std::unique_ptr<moe::ReaderSeam> wave_reader;  // the job's wave reads (WAVES)
     std::unique_ptr<moe::HostSeam> host;
     std::vector<float> heat;  // the Host Cache's heat copy: the waves' reuse order (WAVES)
-    placement::Placement placement;
-    std::atomic<bool> closing{false};  // set first in ~Impl: the fill's done reports nothing after it
+    placement::CardPlacement placement;
+    std::vector<placement::Prefetch> host_loads;  // the Policy's fill, in its rank
+    std::atomic<bool> closing{false};             // set first in ~Impl: the fill's done reports nothing after it
     bool any_slots = false;
     int decode_rows = 0, chunk_tokens = 0;
+    placement::TraceDims dims{};  // the backend's, from prepare()
 
     // Host buffers, sized in prepare(): the layer's MoE input and Cold sum, its split, and MOE's copies of its picks
     // (DENSE's spans are overwritten by the next layer's router before layer L's trace record is written).
@@ -160,7 +162,7 @@ struct MoeStep::Impl {
         std::optional<HostSlot> pinned{};  // that copy's slot, pinned until the Result
     };
     std::map<std::uint32_t, Applied> promotions;
-    std::uint64_t host_results = 0;  // the Host Cache's Results, counted only (counters are OFFLINE-MISS's)
+    std::vector<placement::ExpertRef> tick_transients;  // the Host Cache's at the tick: what Tick.transients views
 
     bool cold_started = false;     // route() (or cold() with overlap off) started the layer's Cold job
     std::map<int, int> cold_rows;  // per shape: its staging may be non-zero only in rows below this
@@ -186,7 +188,7 @@ struct MoeStep::Impl {
     // The step in progress.
     std::optional<placement::LayerStep> pending;  // the layer whose layer_ms runs; its record is written when it ends
     Clock::time_point layer_start;
-    std::array<placement::LayerTiming, placement::kLayers> timings{};
+    std::vector<placement::LayerTiming> timings;  // per layer
     std::vector<placement::LayerTiming> last;
 
     Impl(
@@ -232,27 +234,29 @@ struct MoeStep::Impl {
         }
         decode_rows = decode_rows_;
         chunk_tokens = chunk_tokens_;
+        dims = backend->dims();
+        timings.assign(dims.layers, placement::LayerTiming{});
         hot = backend->make_hot(chunk_tokens);
         cold = backend->make_cold(chunk_tokens);
         work = backend->make_device_work(decode_rows, chunk_tokens);
-        const placement::Budgets budgets = backend->budgets();
+        const placement::CardBudget budgets = backend->budgets();
         placement = options.forced ? check_forced(*options.forced, budgets) : settle(budgets);
         any_slots = largest(placement) > 0;
         hot->allocate_scan(placement.slots);
         const auto n = static_cast<std::size_t>(chunk_tokens);
         x.resize(n * kDim);
         y.resize(n * kDim);
-        hot_picks.reserve(n * placement::kPicks);
-        cold_picks.reserve(n * placement::kPicks);
-        experts.resize(n * placement::kPicks);
-        weights.resize(n * placement::kPicks);
-        on_device.resize(n * placement::kPicks);
-        tiers.resize(n * placement::kPicks);
-        pick_wait.resize(n * placement::kPicks);
-        run_tiers.resize(n * placement::kPicks);
-        run_weights.resize(n * placement::kPicks);
-        stand_expert.resize(n * placement::kPicks);
-        stand_weight.resize(n * placement::kPicks);
+        hot_picks.reserve(n * dims.picks);
+        cold_picks.reserve(n * dims.picks);
+        experts.resize(n * dims.picks);
+        weights.resize(n * dims.picks);
+        on_device.resize(n * dims.picks);
+        tiers.resize(n * dims.picks);
+        pick_wait.resize(n * dims.picks);
+        run_tiers.resize(n * dims.picks);
+        run_weights.resize(n * dims.picks);
+        stand_expert.resize(n * dims.picks);
+        stand_weight.resize(n * dims.picks);
         row_session.resize(n);
         row_number.resize(n);
         row_pos.resize(n);
@@ -264,41 +268,44 @@ struct MoeStep::Impl {
         prepare_host();
     }
 
-    // docs/architecture.md § 10.3, Fill: the region, the heat copy, then the default fill, all before ready.
+    // docs/architecture.md § 10.3, Fill: the region, the heat copy, then the Policy's fill (a forced placement's:
+    // the profile rank over every expert) in bands read in file order, all before ready.
     void prepare_host() {
         wave_reader = backend->make_reader();
         host = backend->make_host(host_budget);
         heat = placement::profile_heat(profile, heat_scale);
         host->set_heat(heat);
+        if (options.forced) {
+            host_loads = placement::host_loads(host_budget, heat, {}, dims.experts);
+        }
         std::vector<placement::Prefetch> fill;
-        if (options.host_fill && !host_budget.classes.empty()) {
-            const std::size_t records = host_budget.record_class.size();
+        if (options.host_fill && !host_loads.empty()) {
+            const std::size_t records = std::size_t{dims.layers} * dims.experts;
             std::vector<std::uint64_t> offsets(records);
             for (std::size_t i = 0; i < records; ++i) {
-                offsets[i] =
-                    host->offset(static_cast<int>(i / placement::kExperts), static_cast<int>(i % placement::kExperts));
+                offsets[i] = host->offset(static_cast<int>(i / dims.experts), static_cast<int>(i % dims.experts));
             }
-            fill = moe::default_fill(host_budget, placement::host_rank(heat), offsets);
+            fill = moe::fill_order(host_loads, offsets, dims.experts);
         }
         host->start_fill(fill, [this](const HostCacheLoadReport& r) {
             if (!closing.load() && options.host_cache_loaded) {
                 options.host_cache_loaded(r);
             }
         });
-        split.assign(placement::kExperts, Split{});
-        distinct.reserve(placement::kExperts);
-        leased.reserve(placement::kExperts);
-        joined.reserve(placement::kExperts);
-        join_seen.reserve(placement::kExperts);
-        rest.reserve(placement::kExperts);
-        class_first.reserve(placement::kExperts);
-        holders.reserve(placement::kExperts);
-        class_rest.reserve(placement::kExperts);
-        plan.reserve(placement::kExperts);
-        wave_reads.reserve(placement::kExperts);
-        early.reserve(placement::kExperts);
-        waves.reserve(placement::kExperts);
-        wave_last.reserve(placement::kExperts);
+        split.assign(dims.experts, Split{});
+        distinct.reserve(dims.experts);
+        leased.reserve(dims.experts);
+        joined.reserve(dims.experts);
+        join_seen.reserve(dims.experts);
+        rest.reserve(dims.experts);
+        class_first.reserve(dims.experts);
+        holders.reserve(dims.experts);
+        class_rest.reserve(dims.experts);
+        plan.reserve(dims.experts);
+        wave_reads.reserve(dims.experts);
+        early.reserve(dims.experts);
+        waves.reserve(dims.experts);
+        wave_last.reserve(dims.experts);
         class_leases.assign(std::max<std::size_t>(1, host_budget.classes.size()), 0);
         class_out.assign(class_leases.size(), 0);
     }
@@ -306,28 +313,36 @@ struct MoeStep::Impl {
     // initial() until the largest layer's slot count no longer grows, each pass on the original budget minus the
     // scan outputs of the previous pass's largest layer (docs/architecture.md § 4.3, sizing the scan outputs). The
     // last pass fits since its scan outputs are no larger than those subtracted.
-    placement::Placement settle(const placement::Budgets& budgets) {
+    placement::CardPlacement settle(const placement::CardBudget& card) {
+        placement::Budgets budgets{
+            .layers = dims.layers,
+            .experts = dims.experts,
+            .picks = dims.picks,
+            .cards = {card},
+            .host = host_budget,
+            .drives = backend->drives()};
         placement::Placement p = policy->initial(budgets, profile);
         for (int pass = 2; pass <= kMaxPasses; ++pass) {
-            const std::uint64_t scan = hot->scan_bytes(largest(p));
-            placement::Budgets reduced = budgets;
-            reduced.cache_bytes = scan >= budgets.cache_bytes ? 0 : budgets.cache_bytes - scan;
-            placement::Placement next = policy->initial(reduced, profile);
-            const bool settled = largest(next) <= largest(p);
+            const std::uint64_t scan = hot->scan_bytes(largest(p.cards.at(0)));
+            budgets.cards[0].cache_bytes = scan >= card.cache_bytes ? 0 : card.cache_bytes - scan;
+            placement::Placement next = policy->initial(budgets, profile);
+            const bool settled = largest(next.cards.at(0)) <= largest(p.cards.at(0));
             p = std::move(next);
             if (settled) {
-                return p;
+                host_loads = std::move(p.host_loads);
+                return std::move(p.cards[0]);
             }
         }
         throw std::runtime_error(
             "MoeStep: the largest layer's slot count kept growing for " + std::to_string(kMaxPasses) + " passes");
     }
 
-    placement::Placement check_forced(const placement::Placement& forced, const placement::Budgets& budgets) const {
-        if (forced.slots.size() != placement::kLayers || budgets.slot_bytes.size() != placement::kLayers) {
+    placement::CardPlacement check_forced(
+        const placement::CardPlacement& forced, const placement::CardBudget& budgets) const {
+        if (forced.slots.size() != dims.layers || budgets.slot_bytes.size() != dims.layers) {
             throw std::invalid_argument(
                 "MoeStep: the forced placement has " + std::to_string(forced.slots.size()) + " layers, not " +
-                std::to_string(placement::kLayers));
+                std::to_string(dims.layers));
         }
         std::uint64_t sum = hot->scan_bytes(largest(forced));
         for (std::size_t l = 0; l < forced.slots.size(); ++l) {
@@ -423,11 +438,12 @@ struct MoeStep::Impl {
             std::vector<placement::Result> r = c.commit();
             results.insert(results.end(), r.begin(), r.end());
             unpin_copies(r);
-            host_results += host->commit().size();
+            const std::vector<placement::Result> h = host->commit();
             follow_duplicates(r);
+            results.insert(results.end(), h.begin(), h.end());  // both caches' Results reach the next tick
         }
         pending.reset();
-        timings = {};
+        std::fill(timings.begin(), timings.end(), placement::LayerTiming{});
     }
 
     // A Result ends its copy's upload: the slot is unpinned before the Host Cache's commit (§ 10.2, Tick order).
@@ -670,7 +686,7 @@ struct MoeStep::Impl {
             if (!x.needed || x.tier != placement::Tier::offline) {
                 continue;
             }
-            const std::size_t record = (static_cast<std::size_t>(layer) * placement::kExperts) + e;
+            const std::size_t record = (static_cast<std::size_t>(layer) * dims.experts) + e;
             const std::size_t c = host_budget.record_class.empty() ? 0 : host_budget.record_class.at(record);
             if (class_out.at(c) != 0) {
                 rest.push_back(e);
@@ -752,8 +768,8 @@ struct MoeStep::Impl {
         if (rest.empty()) {
             return;
         }
-        const std::span<const float> layer_heat = std::span<const float>(heat).subspan(
-            static_cast<std::size_t>(layer) * placement::kExperts, placement::kExperts);
+        const std::span<const float> layer_heat =
+            std::span<const float>(heat).subspan(static_cast<std::size_t>(layer) * dims.experts, dims.experts);
         for (std::size_t c = 0; c < class_out.size(); ++c) {
             if (class_out[c] == 0) {
                 continue;
@@ -766,7 +782,7 @@ struct MoeStep::Impl {
                 }
             }
             for (const int e : rest) {
-                const std::size_t record = (static_cast<std::size_t>(layer) * placement::kExperts) + e;
+                const std::size_t record = (static_cast<std::size_t>(layer) * dims.experts) + e;
                 if ((host_budget.record_class.empty() ? 0 : host_budget.record_class[record]) == c) {
                     class_rest.push_back(e);
                 }
@@ -846,6 +862,13 @@ struct MoeStep::Impl {
     // Cold first (docs/architecture.md § 3.2): with overlap on, the Cold job starts here, before the L2 write and
     // B_L's enqueue, with the write gate still closed; cold() opens the gate, waits for it and closes the gate.
     void route(const dense::MoeInput& in) {
+        // The buffers are sized from Backend::dims(); DENSE's k and layer come from the Device Pack.
+        if (in.k != dims.picks || in.layer < 0 || in.layer >= dims.layers) {
+            throw std::invalid_argument(
+                "MoeStep::route: k " + std::to_string(in.k) + " at layer " + std::to_string(in.layer) +
+                ", the backend's dims are " + std::to_string(dims.picks) + " picks and " + std::to_string(dims.layers) +
+                " layers");
+        }
         const perf::Scope routing(bd(), perf::Part::routing);
         close_layer();
         layer_start = Clock::now();
@@ -1185,22 +1208,35 @@ struct MoeStep::Impl {
         profile.count(step);
     }
 
-    // The step's transients are released (no admission until POLICY-IFACE), so no later lease sees them: checked
-    // before the Expert Cache applies anything (§ 10.2, Tick order), applied after it.
+    // Where the Policy does not decide (a forced placement, a step that does not tick: chunk steps never admit), the
+    // step's transients are released, so no later lease sees them. Checked before the Expert Cache applies anything
+    // (§ 10.2, Tick order), applied after it.
     void release(placement::Decisions& d) {
         const std::span<const placement::ExpertRef> t = host->transients();
         d.release.assign(t.begin(), t.end());
         host->check(d);
     }
 
+    // § 10.2, Tick order: Policy::tick, HostCache::check, the pins, ExpertCache::apply, the duplicate flags,
+    // HostCache::apply (its prefetches and cancels to the reader), then the heat copy for the waves.
     void tick(placement::Phase phase, std::uint32_t tokens, std::uint32_t session) {
-        const placement::Tick t{.phase = phase, .tokens = tokens, .results = results, .hints = {}};
+        const std::span<const placement::ExpertRef> now = host->transients();
+        tick_transients.assign(now.begin(), now.end());
+        const placement::Tick t{
+            .phase = phase,
+            .tokens = tokens,
+            .results = results,
+            .hints = {},
+            .transients = tick_transients,
+            .io = backend->io()};
         const perf::Scope routing(bd(), perf::Part::routing);
         placement::Decisions d;
-        if (!options.forced) {
+        if (options.forced) {
+            release(d);
+        } else {
             d = policy->tick(t);
+            host->check(d);
         }
-        release(d);
         {
             const perf::Scope apply(bd(), perf::Part::promotion);
             if (!options.forced) {
@@ -1227,10 +1263,28 @@ struct MoeStep::Impl {
             }
             host->apply(d);
         }
+        if (!options.forced) {
+            publish_heat();
+        }
         if (trace != nullptr) {
             trace->tick(t, d, session);
         }
         results.clear();
+    }
+
+    // The Host Cache's and the waves' copy of the Policy's heat (§ 10.2 decision 3); none: the copy stays.
+    void publish_heat() {
+        const std::span<const float> h = policy->heat();
+        if (h.empty()) {
+            return;
+        }
+        if (h.size() != heat.size()) {
+            throw std::logic_error(
+                "MoeStep: the Policy's heat has " + std::to_string(h.size()) + " values, not " +
+                std::to_string(heat.size()));
+        }
+        std::copy(h.begin(), h.end(), heat.begin());
+        host->set_heat(heat);
     }
 
     // docs/architecture.md § 8.2.6: prompt rows wait for their Session's end_prompt(); a step with decode or score
@@ -1277,6 +1331,9 @@ struct MoeStep::Impl {
             c.wait_initial_load();
         }
         if (fixed()) {
+            // Reproducible Mode: both caches' initial contents are in before the first step (the fill's Results come
+            // with the first begin's commit), then the Expert Cache freezes; static decides nothing but releases.
+            host->wait_fill();
             c.freeze();
         }
     }

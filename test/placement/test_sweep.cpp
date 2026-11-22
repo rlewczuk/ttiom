@@ -21,6 +21,7 @@
 #include "placement_test.hpp"
 #include "sweep.hpp"
 #include "ttiom/placement/config.hpp"
+#include "ttiom/placement/policy.hpp"
 #include "ttiom/placement/trace.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
@@ -87,9 +88,9 @@ TEST_SUITE("sweep") {
         REQUIRE_MESSAGE(fs::exists(inputs / "prompt-decode.trace"), "run the placement_oracle test");
         const UsageProfile profile = UsageProfile::load(
             {.shipped = inputs / "prompt-decode.profile", .learned = "unused.learned", .shipped_only = true});
-        const Budgets budgets{
+        const Budgets budgets = one_card(
             expected["budgets"]["cache_bytes"].get<std::uint64_t>(),
-            expected["budgets"]["slot_bytes"].get<std::vector<std::uint64_t>>()};
+            expected["budgets"]["slot_bytes"].get<std::vector<std::uint64_t>>());
 
         // The trace's own residency, read independently of the replay.
         std::uint64_t picks = 0, hot = 0;
@@ -132,6 +133,92 @@ TEST_SUITE("sweep") {
         }
     }
 
+    TEST_CASE("a tick's Host Cache Results are left out: recorded mode replays prompt-decode's first ticks alike") {
+        const fs::path inputs(TTIOM_PLACEMENT_INPUTS);
+        std::ifstream f(fs::path(TTIOM_PLACEMENT_GOLDEN) / "prompt-decode.json");
+        const json expected = json::parse(f);
+        REQUIRE_MESSAGE(fs::exists(inputs / "prompt-decode.trace"), "run the placement_oracle test");
+        // Of 2,003 ticks: the 3,072-token prompt and the first 33 Promotions, about 5.5 MB written, not the whole 21
+        // MB.
+        constexpr std::size_t kTicks = 100;
+
+        // prompt-decode.trace's records up to its kTicks-th tick, rewritten as 2.1 with a Host fill Result in every
+        // tick's Results.
+        std::vector<TraceRecord> records;
+        std::vector<std::uint64_t> tick_ns;
+        std::uint16_t picks = 0;
+        TraceReader reader(inputs / "prompt-decode.trace");
+        while (tick_ns.size() < kTicks) {
+            auto r = reader.next();
+            REQUIRE(r);
+            if (const auto* t = std::get_if<TickRecord>(&*r)) {
+                tick_ns.push_back(t->t_ns);
+            } else {
+                picks = std::get<StepRecord>(*r).k;
+            }
+            records.push_back(std::move(*r));
+        }
+        auto calls = std::make_shared<std::size_t>(0);
+        const TraceClock clock{
+            [] { return std::uint64_t{0}; },
+            [calls, tick_ns] {
+                const std::size_t i = (*calls)++;
+                return i == 0 ? 0 : tick_ns.at(i - 1);
+            }};
+        const fs::path path = scratch_dir() / "sweep-host-results.trace";
+        Config c;
+        c.trace = path;
+        {
+            auto rec = open_trace(c, {reader.header().layers, reader.header().experts, picks}, clock);
+            REQUIRE(rec);
+            std::uint32_t id = kFirstPrefetchId;
+            for (const TraceRecord& r : records) {
+                if (const auto* s = std::get_if<StepRecord>(&r)) {
+                    rec->step(s->view(), s->timing);
+                    continue;
+                }
+                TickRecord t = std::get<TickRecord>(r);
+                t.results.push_back({id++, Result::Status::done, 4096, 0.0f, 1.0f, 0.0f});
+                rec->tick(t.view(), t.decisions, t.session);
+            }
+        }
+        CHECK(fs::file_size(path) <= std::uintmax_t{6} << 20);
+
+        const sw::Trace trace = sw::load_trace(path);
+        REQUIRE(trace.segments.size() == kTicks);
+        for (const sw::Segment& seg : trace.segments) {
+            REQUIRE(seg.tick);
+            for (const Result& r : seg.tick->results) {
+                CHECK(r.id < kFirstPrefetchId);  // what placement_sweep's load count and I/O fit read
+            }
+        }
+        // The same ticks of the golden trace, without Host Results, give the same replay.
+        sw::Trace plain = sw::load_trace(inputs / "prompt-decode.trace");
+        plain.segments.resize(kTicks);
+        const UsageProfile profile = UsageProfile::load(
+            {.shipped = inputs / "prompt-decode.profile", .learned = "unused.learned", .shipped_only = true});
+        const Budgets budgets = one_card(
+            expected["budgets"]["cache_bytes"].get<std::uint64_t>(),
+            expected["budgets"]["slot_bytes"].get<std::vector<std::uint64_t>>());
+        const auto run = [&](const sw::Trace& t) {
+            return sw::replay(
+                t,
+                profile,
+                budgets,
+                parse_config(expected["config"]),
+                {.model = sw::CacheModel::recorded, .keep_promotions = true});
+        };
+        const sw::Metrics m = run(trace);
+        const sw::Metrics want = run(plain);
+        CHECK(m.diverged_tick == 0);
+        CHECK(m.ticks == kTicks);
+        CHECK(m.mismatches == 0);
+        CHECK(m.promotions > 0);
+        CHECK(m.promotions == want.promotions);
+        CHECK(m.decided == want.decided);
+        CHECK(m.slots == want.slots);
+    }
+
     TEST_CASE("emulated: the FIFO queue, commits at the next step's begin, Results at that step's tick") {
         // 2 slots per layer: expert 0 loaded, one spare. heat_scale 1, margin 1, bonus 0: an expert
         // picked twice (heat 2) beats expert 0 (heat 1). Loads: id = layer + 1, all entering at 0 ms;
@@ -140,7 +227,7 @@ TEST_SUITE("sweep") {
         Config c;
         c.trace = path;
         {
-            auto rec = open_trace(c, tick_clock({50, 100, 400, 430, 440, 500}));
+            auto rec = open_trace(c, kDims, tick_clock({50, 100, 400, 430, 440, 500}));
             REQUIRE(rec);
             for (std::uint64_t s = 0; s < 6; ++s) {
                 for (std::uint16_t l = 0; l < 2; ++l) {
@@ -158,8 +245,8 @@ TEST_SUITE("sweep") {
         c.strata.heat_scale = 1.0;
         c.strata.margin = 1.0f;
         c.strata.bonus = 0.0f;
-        const Budgets budgets{
-            (2 * 40 * 2 + 1) * std::uint64_t{20'000'000} / 2, std::vector<std::uint64_t>(40, 20'000'000)};
+        const Budgets budgets =
+            one_card((2 * 40 * 2 + 1) * std::uint64_t{20'000'000} / 2, std::vector<std::uint64_t>(40, 20'000'000));
         const sw::IoModel io{.loads_start_ms = 0, .latency_ms = 25, .ms_per_mib = 10.0 / (20e6 / 1048576.0)};
         const sw::Metrics m = sw::replay(
             trace,
@@ -185,12 +272,41 @@ TEST_SUITE("sweep") {
         CHECK(m.mismatches == 3);  // the trace says Cold throughout
     }
 
+    TEST_CASE("a trace whose layers, experts or picks differ from the budgets' is refused") {
+        const Budgets budgets = one_card(std::uint64_t{80} * 20'000'000, std::vector<std::uint64_t>(40, 20'000'000));
+        const auto refused = [&](const std::string& name, TraceDims dims) {
+            const fs::path path = scratch_dir() / ("sweep-dims-" + name + ".trace");
+            Config c;
+            c.trace = path;
+            {
+                auto rec = open_trace(c, dims, tick_clock({50}));
+                REQUIRE(rec);
+                std::vector<Expert> experts(dims.picks);
+                for (std::size_t j = 0; j < experts.size(); ++j) {
+                    experts[j] = static_cast<Expert>(j);
+                }
+                record_step(*rec, Phase::decode, 0, 1, 0, experts, 1.0f);
+                record_tick(*rec, Phase::decode, 1);
+            }
+            c.trace.clear();
+            const sw::Trace trace = sw::load_trace(path);
+            CHECK_THROWS_AS(sw::replay(trace, expert0_profile(), budgets, c), std::invalid_argument);
+            const Budgets own = sw::budgets_of(trace, budgets.cards[0].cache_bytes, budgets.cards[0].slot_bytes);
+            CHECK(own.layers == dims.layers);
+            CHECK(own.experts == dims.experts);
+            CHECK(own.picks == dims.picks);
+        };
+        refused("layers", {41, 384, 6});
+        refused("experts", {40, 383, 6});
+        refused("picks", {40, 384, 5});
+    }
+
     TEST_CASE("load_trace places a prompt's chunks back from its tick by their layer_ms") {
         const fs::path path = scratch_dir() / "sweep-chunks.trace";
         Config c;
         c.trace = path;
         {
-            auto rec = open_trace(c, tick_clock({100, 150}));
+            auto rec = open_trace(c, kDims, tick_clock({100, 150}));
             REQUIRE(rec);
             for (std::uint64_t chunk = 0; chunk < 2; ++chunk) {
                 for (std::uint16_t l = 0; l < 2; ++l) {

@@ -20,6 +20,8 @@
 #include <ttnn/operations/eltwise/binary/binary.hpp>
 #include <ttnn/tensor/tensor.hpp>
 
+#include <nlohmann/json.hpp>
+
 #include "ttiom/devexp/hot_expert_ffn.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
@@ -70,7 +72,7 @@ public:
     RealCache(
         ttnn::MeshDevice& device,
         const CodedPack& pack,
-        const placement::Placement& placement,
+        const placement::CardPlacement& placement,
         const ExpertCacheConfig& config,
         reader::Reader& reader) :
         reader_(cache::make_reader_expert_reader(reader)), cache_(device, pack, placement, config, *reader_) {}
@@ -147,6 +149,7 @@ public:
     void set_hot(int layer, int expert, bool hot) override { cache_.set_hot(layer, expert, hot); }
     std::vector<placement::Result> commit() override { return cache_.commit(); }
     void set_heat(std::span<const float> heat) override { cache_.set_heat(heat); }
+    void wait_fill() override { cache_.wait_fill(); }
     void start_fill(
         std::span<const placement::Prefetch> loads, std::function<void(const HostCacheLoadReport&)> done) override {
         cache_.start_fill(loads, std::move(done));
@@ -261,12 +264,18 @@ public:
         reads_(reader),
         demand_reads_(reads_) {}
     void bind(ttnn::MeshDevice& device) override { device_ = &device; }
+    placement::TraceDims dims() const override { return pack_dims(pack_); }
     std::unique_ptr<HotSeam> make_hot(int max_rows) override { return std::make_unique<RealHot>(device(), max_rows); }
     std::unique_ptr<ColdSeam> make_cold(int max_rows) override {
         return make_cold_seam(form_.make_kernel(pool_, max_rows));
     }
-    placement::Budgets budgets() override { return ExpertCache::budgets(device(), pack_, config_); }
-    std::unique_ptr<CacheSeam> make_cache(const placement::Placement& placement) override {
+    placement::CardBudget budgets() override { return ExpertCache::budgets(device(), pack_, config_); }
+    std::vector<placement::Drive> drives() const override {
+        const std::span<const placement::Drive> d = reader_.drives();
+        return {d.begin(), d.end()};
+    }
+    placement::IoSnapshot io() override { return reader_.snapshot(); }
+    std::unique_ptr<CacheSeam> make_cache(const placement::CardPlacement& placement) override {
         return std::make_unique<RealCache>(device(), pack_, placement, config_, reader_);
     }
     std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens) override {
@@ -327,6 +336,14 @@ std::optional<reader::ReadResult> DemandReads::take(const std::byte* dst) {
 
 std::unique_ptr<ColdSeam> make_cold_seam(std::unique_ptr<host::HostKernel> kernel) {
     return std::make_unique<KernelCold>(std::move(kernel));
+}
+
+placement::TraceDims pack_dims(const CodedPack& pack) {
+    const auto config = nlohmann::json::parse(pack.metadata().get<std::string>("ttiom-coded.config.inference"));
+    return {
+        .layers = static_cast<std::uint16_t>(pack.layers()),
+        .experts = static_cast<std::uint16_t>(pack.experts()),
+        .picks = config.at("n_activated_experts").get<std::uint16_t>()};
 }
 
 std::unique_ptr<Backend> make_backend(

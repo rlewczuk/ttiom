@@ -114,7 +114,7 @@ std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir&, const MoeStepOptions&
 
 // For MoeOptions::forced: layer l's slots hold hot[l] in load order (load i → slot i), no spare, Promotion ids from 1.
 // std::invalid_argument unless hot has 40 entries, each of distinct experts in 0..383.
-placement::Placement forced_placement(const std::vector<std::vector<int>>& hot);
+placement::CardPlacement forced_placement(const std::vector<std::vector<int>>& hot);
 
 // Wait: load_initial_experts(true) ends the constructor; None: the caller loads.
 enum class InitialLoad : std::uint8_t { Wait, None };

@@ -138,7 +138,7 @@ OverlapRun run_overlap(bool overlap, const std::filesystem::path& trace_path) {
     {
         placement::Config cfg;
         cfg.trace = trace_path;
-        std::unique_ptr<placement::TraceRecorder> rec = placement::open_trace(cfg);
+        std::unique_ptr<placement::TraceRecorder> rec = placement::open_trace(cfg, {40, 384, 6});
         REQUIRE(rec != nullptr);
         {
             const auto t0 = Clock::now();

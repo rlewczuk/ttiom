@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The Host Cache's class capacities (docs/architecture.md § 10.2, decision 2) and the rank they use.
+// The Host Cache's class capacities (docs/architecture.md § 10.2, decision 2), the rank they use, and the fill the
+// policies give in that rank.
 
 #include <algorithm>
 #include <cstdint>
@@ -39,6 +40,45 @@ std::vector<std::uint32_t> host_rank(std::span<const float> heat) {
     std::iota(rank.begin(), rank.end(), 0U);
     std::stable_sort(rank.begin(), rank.end(), [&](std::uint32_t a, std::uint32_t b) { return heat[a] > heat[b]; });
     return rank;
+}
+
+std::vector<Prefetch> host_loads(
+    const HostBudget& budget,
+    std::span<const float> heat,
+    std::span<const std::uint8_t> skip,
+    std::uint16_t experts,
+    std::uint32_t first_id) {
+    std::vector<Prefetch> out;
+    if (budget.classes.empty()) {
+        return out;
+    }
+    const std::size_t records = budget.record_class.size();
+    if (heat.size() != records || (!skip.empty() && skip.size() != records) || experts == 0) {
+        throw std::invalid_argument(
+            "host_loads: " + std::to_string(heat.size()) + " heat values and " + std::to_string(skip.size()) +
+            " skip marks for " + std::to_string(records) + " records of " + std::to_string(experts) + " experts");
+    }
+    std::vector<std::uint32_t> left(budget.classes.size());
+    for (std::size_t c = 0; c < left.size(); ++c) {
+        const HostClass& k = budget.classes[c];
+        left[c] = k.slots > k.reserve_floor ? k.slots - k.reserve_floor : 0;
+    }
+    for (const std::uint32_t i : host_rank(heat)) {
+        const std::uint8_t c = budget.record_class[i];
+        if (c >= left.size()) {
+            throw std::invalid_argument(
+                "host_loads: record " + std::to_string(i) + " of class " + std::to_string(c) + " out of range");
+        }
+        if ((!skip.empty() && skip[i] != 0) || left[c] == 0) {
+            continue;
+        }
+        --left[c];
+        out.push_back(
+            {.id = first_id + static_cast<std::uint32_t>(out.size()),
+             .layer = static_cast<std::uint16_t>(i / experts),
+             .expert = static_cast<Expert>(i % experts)});
+    }
+    return out;
 }
 
 HostBudget host_classes(

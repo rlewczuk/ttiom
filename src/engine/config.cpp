@@ -400,7 +400,7 @@ std::vector<std::pair<int, double>> parse_layer_thresholds(std::string_view text
         const auto bad = [&](const std::string& why) {
             return ConfigError(
                 key,
-                "item \"" + item + "\": " + why + " (\"L:v,L:v\", L 0.." + std::to_string(placement::kLayers - 1) +
+                "item \"" + item + "\": " + why + " (\"L:v,L:v\", L 0.." + std::to_string(kSkipLayers - 1) +
                     ", v 0..1)");
         };
         if (colon == std::string::npos) {
@@ -426,7 +426,7 @@ std::vector<std::pair<int, double>> parse_layer_thresholds(std::string_view text
         } catch (const std::exception&) {
             throw bad("the value is not a number");
         }
-        if (l < 0 || l >= placement::kLayers) {
+        if (l < 0 || l >= kSkipLayers) {
             throw bad("the layer is out of range");
         }
         if (!(v >= 0.0 && v <= 1.0)) {

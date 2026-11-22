@@ -45,7 +45,7 @@ struct Trace {
 // The whole trace in memory. A step begins at the previous tick's t_ns; the steps of
 // a segment of several (a prompt's chunks) are placed back from its tick by their
 // summed layer_ms, never before the previous tick. Throws std::runtime_error on a
-// truncated trace.
+// truncated trace. A tick keeps only the Expert Cache's Results (ids below kFirstPrefetchId).
 Trace load_trace(const std::filesystem::path&);
 
 // The emulated Expert Cache: one FIFO queue on the trace clock. A Promotion decided at
@@ -90,7 +90,11 @@ struct Metrics {
     }
 };
 
+// Throws std::invalid_argument when the trace's layers, experts or picks per token differ from the budgets'.
 Metrics replay(const Trace&, const UsageProfile&, const Budgets&, const Config& placement, const Options& = {});
+
+// One card's budgets at the trace's dimensions: the header's layers and experts, the first step record's picks.
+Budgets budgets_of(const Trace&, std::uint64_t cache_bytes, std::vector<std::uint64_t> slot_bytes);
 
 // docs/architecture.md § 5.1: the slot bytes per layer, 3 × 5,760 pages × 1,088 B.
 std::vector<std::uint64_t> table_5_1();

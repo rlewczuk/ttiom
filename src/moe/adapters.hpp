@@ -38,6 +38,10 @@ private:
     std::map<const std::byte*, reader::ReadResult> done_;
 };
 
+// The Coded Pack's layers and experts, and k from its ttiom-coded.config.inference (n_activated_experts): the real
+// Backend's dims(), and the engine's routing trace's.
+placement::TraceDims pack_dims(const CodedPack&);
+
 // The real Backend: HotExpertFfn and the ExpertCache on the Model Directory's Coded Pack, which ModelDir::open
 // requires (docs/architecture.md § 5), the Host Form's kernel over the HostCache's slots (records: HostForm::locate)
 // and MOE's TTNN buffers on the device that bind() gives; both caches read through the Reader. References outlive it.

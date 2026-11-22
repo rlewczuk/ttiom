@@ -24,8 +24,10 @@ constexpr std::size_t kFlushBytes = std::size_t{1} << 20;
 constexpr std::size_t kFixed = 40;  // the fixed part of a step or tick record
 constexpr std::uint16_t kStep = 1;
 constexpr std::uint16_t kTick = 2;
-constexpr std::uint16_t kMajor = 2;
-constexpr std::uint8_t kOnDevice = 1, kTimings = 2, kRows = 4;  // step record flags
+constexpr std::uint16_t kHostTick = 3;
+constexpr std::size_t kHostFixed = 48;  // the fixed part of a Host tick record
+constexpr std::uint16_t kMajor = 2, kMinor = 1;
+constexpr std::uint8_t kOnDevice = 1, kTimings = 2, kRows = 4, kTiers = 8;  // step record flags
 
 std::size_t round8(std::size_t n) { return (n + 7) / 8 * 8; }
 
@@ -78,7 +80,7 @@ TraceClock TraceClock::real() {
         }};
 }
 
-std::unique_ptr<TraceRecorder> open_trace(const Config& config, TraceClock clock) {
+std::unique_ptr<TraceRecorder> open_trace(const Config& config, TraceDims dims, TraceClock clock) {
     if (config.trace.empty()) {
         return nullptr;
     }
@@ -87,17 +89,17 @@ std::unique_ptr<TraceRecorder> open_trace(const Config& config, TraceClock clock
         warn("cannot open the routing trace", config.trace, std::strerror(errno));
         return nullptr;
     }
-    std::unique_ptr<TraceRecorder> rec(new TraceRecorder(fd, config.trace, std::move(clock)));
+    std::unique_ptr<TraceRecorder> rec(new TraceRecorder(fd, config.trace, dims, std::move(clock)));
     rec->start_ns_ = rec->clock_.steady_ns();
     std::vector<std::uint8_t> h;
     const std::string magic = "TTIOM-RT";
     h.insert(h.end(), magic.begin(), magic.end());
     put<std::uint16_t>(h, kMajor);
-    put<std::uint16_t>(h, 0);
+    put<std::uint16_t>(h, kMinor);
     put<std::uint32_t>(h, kHeaderBytes);
     put<std::uint64_t>(h, rec->clock_.unix_ns());
-    put<std::uint16_t>(h, kLayers);
-    put<std::uint16_t>(h, kExperts);
+    put<std::uint16_t>(h, dims.layers);
+    put<std::uint16_t>(h, dims.experts);
     put<std::uint32_t>(h, 0);
     put_text(h, "DeepSeek-V4.1-Flash-1017", 32);
     put_text(h, "ttiom " TTIOM_PROJECT_VERSION " placement.policy=" + config.policy, 64);
@@ -105,8 +107,8 @@ std::unique_ptr<TraceRecorder> open_trace(const Config& config, TraceClock clock
     return rec;
 }
 
-TraceRecorder::TraceRecorder(int fd, std::filesystem::path path, TraceClock clock) :
-    fd_(fd), path_(std::move(path)), clock_(std::move(clock)) {
+TraceRecorder::TraceRecorder(int fd, std::filesystem::path path, TraceDims dims, TraceClock clock) :
+    fd_(fd), path_(std::move(path)), dims_(dims), clock_(std::move(clock)) {
     buffer_.reserve(kFlushBytes + std::size_t{64} * 1024);
 }
 
@@ -141,11 +143,12 @@ void TraceRecorder::flush() {
 }
 
 void TraceRecorder::step(const LayerStep& s, const LayerTiming& t) {
-    const std::size_t n = std::size_t{s.tokens} * kPicks;
-    if (s.experts.size() != n || s.weights.size() != n || (!s.on_device.empty() && s.on_device.size() != n)) {
+    const std::size_t n = std::size_t{s.tokens} * dims_.picks;
+    if (s.experts.size() != n || s.weights.size() != n || (!s.on_device.empty() && s.on_device.size() != n) ||
+        (!s.tiers.empty() && s.tiers.size() != n)) {
         throw std::invalid_argument(
             "routing trace: a step of " + std::to_string(s.tokens) + " tokens needs " + std::to_string(n) +
-            " picks, weights and on_device flags");
+            " picks, weights, on_device flags and tiers");
     }
     const bool rows = !s.sessions.empty() || !s.positions.empty() || !s.phases.empty();
     if (rows && (s.sessions.size() != s.tokens || s.positions.size() != s.tokens || s.phases.size() != s.tokens)) {
@@ -154,18 +157,20 @@ void TraceRecorder::step(const LayerStep& s, const LayerTiming& t) {
             "phases, or none");
     }
     const std::size_t arrays = round8(kFixed + 6 * n + s.on_device.size());
-    const std::size_t size = rows ? round8(arrays + 13 * std::size_t{s.tokens}) : arrays;
+    const std::size_t rows_end = rows ? round8(arrays + 13 * std::size_t{s.tokens}) : arrays;
+    const std::size_t size = s.tiers.empty() ? rows_end : round8(rows_end + n);
     std::vector<std::uint8_t> r;
     r.reserve(size);
     put<std::uint32_t>(r, static_cast<std::uint32_t>(size));
     put<std::uint16_t>(r, kStep);
     put<std::uint8_t>(r, static_cast<std::uint8_t>(s.phase));
-    put<std::uint8_t>(r, kTimings | (s.on_device.empty() ? 0 : kOnDevice) | (rows ? kRows : 0));
+    put<std::uint8_t>(
+        r, kTimings | (s.on_device.empty() ? 0 : kOnDevice) | (rows ? kRows : 0) | (s.tiers.empty() ? 0 : kTiers));
     put<std::uint64_t>(r, s.pos);
     put<std::uint32_t>(r, s.session);
     put<std::uint32_t>(r, s.tokens);
     put<std::uint16_t>(r, s.layer);
-    put<std::uint16_t>(r, kPicks);
+    put<std::uint16_t>(r, dims_.picks);
     put<float>(r, t.cpu_ms);
     put<float>(r, t.device_ms);
     put<float>(r, t.layer_ms);
@@ -189,6 +194,10 @@ void TraceRecorder::step(const LayerStep& s, const LayerTiming& t) {
         }
         pad8(r);
     }
+    for (const Tier t : s.tiers) {
+        put<std::uint8_t>(r, static_cast<std::uint8_t>(t));
+    }
+    pad8(r);
     append(r);
 }
 
@@ -231,7 +240,8 @@ void TraceRecorder::tick(const Tick& t, const Decisions& d, std::uint32_t sessio
         put<std::uint16_t>(r, p.layer);
         put<std::int16_t>(r, p.expert);
         put<std::int16_t>(r, p.replaces);
-        zeros(r, 2);
+        put<std::uint8_t>(r, p.card);
+        zeros(r, 1);
     }
     for (const Eviction& e : d.evict) {
         put<std::uint16_t>(r, e.layer);
@@ -248,13 +258,129 @@ void TraceRecorder::tick(const Tick& t, const Decisions& d, std::uint32_t sessio
     const auto size = static_cast<std::uint32_t>(r.size());
     std::memcpy(r.data(), &size, 4);
     append(r);
+    host_tick(t, d);
+}
+
+void TraceRecorder::host_tick(const Tick& t, const Decisions& d) {
+    std::vector<std::uint8_t> r;
+    const auto count = [](std::size_t n) {
+        if (n > 0xffff) {
+            throw std::invalid_argument("routing trace: more than 65,535 entries in one tick");
+        }
+        return static_cast<std::uint16_t>(n);
+    };
+    put<std::uint32_t>(r, 0);  // size, set below
+    put<std::uint16_t>(r, kHostTick);
+    put<std::uint16_t>(r, count(t.io.drive_rate_bps.size()));
+    for (const std::uint64_t q : t.io.queued) {
+        put<std::uint64_t>(r, q);
+    }
+    for (const std::size_t n :
+         {t.transients.size(),
+          d.admit.size(),
+          d.host_evict.size(),
+          d.release.size(),
+          d.prefetch.size(),
+          d.tail_set.size(),
+          d.tail_clear.size()}) {
+        put<std::uint16_t>(r, count(n));
+    }
+    put<std::uint16_t>(r, 0);
+    for (const double rate : t.io.drive_rate_bps) {
+        put<double>(r, rate);
+    }
+    for (const Prefetch& p : d.prefetch) {
+        put<std::uint32_t>(r, p.id);
+    }
+    const auto refs = [&r](std::span<const ExpertRef> list) {
+        for (const ExpertRef& x : list) {
+            put<std::uint16_t>(r, x.layer);
+            put<std::int16_t>(r, x.expert);
+        }
+    };
+    refs(t.transients);
+    refs(d.admit);
+    refs(d.host_evict);
+    refs(d.release);
+    refs(d.tail_set);
+    refs(d.tail_clear);
+    pad8(r);
+    const auto size = static_cast<std::uint32_t>(r.size());
+    std::memcpy(r.data(), &size, 4);
+    append(r);
 }
 
 LayerStep StepRecord::view() const {
-    return {session, phase, pos, tokens, layer, experts, weights, on_device, sessions, positions, phases};
+    return {session, phase, pos, tokens, layer, experts, weights, on_device, sessions, positions, phases, tiers};
 }
 
-Tick TickRecord::view() const { return {phase, tokens, results, hints}; }
+Tick TickRecord::view() const {
+    return {
+        .phase = phase,
+        .tokens = tokens,
+        .results = results,
+        .hints = hints,
+        .transients = transients,
+        .io = {.queued = queued, .drive_rate_bps = drive_rate_bps}};
+}
+
+bool TraceReader::merge_host(TickRecord& t) {
+    std::uint8_t frame[8];
+    if (offset_ == size_) {
+        return true;
+    }
+    if (size_ - offset_ < 8 || !in_.read(reinterpret_cast<char*>(frame), 8)) {
+        return false;
+    }
+    const std::uint32_t size = get<std::uint32_t>(frame);
+    if (get<std::uint16_t>(frame + 4) != kHostTick) {
+        in_.seekg(static_cast<std::streamoff>(offset_));  // not ours: the next call reads it
+        return true;
+    }
+    if (size < kHostFixed || size % 8 != 0 || size > size_ - offset_) {
+        return false;
+    }
+    std::vector<std::uint8_t> r(size);
+    std::memcpy(r.data(), frame, 8);
+    if (!in_.read(reinterpret_cast<char*>(r.data() + 8), size - 8)) {
+        return false;
+    }
+    offset_ += size;
+    const std::uint8_t* p = r.data();
+    const std::size_t n_drives = get<std::uint16_t>(p + 6);
+    std::array<std::size_t, 7> n{};  // transients, admit, host_evict, release, prefetch, tail_set, tail_clear
+    for (std::size_t i = 0; i < n.size(); ++i) {
+        n[i] = get<std::uint16_t>(p + 32 + 2 * i);
+    }
+    const std::size_t refs = n[0] + n[1] + n[2] + n[3] + n[5] + n[6];
+    if (size < kHostFixed + 8 * n_drives + 4 * (n[4] + refs) || n[4] != t.decisions.prefetch.size()) {
+        return false;
+    }
+    t.host = true;
+    for (std::size_t i = 0; i < 3; ++i) {
+        t.queued[i] = get<std::uint64_t>(p + 8 + 8 * i);
+    }
+    const std::uint8_t* q = p + kHostFixed;
+    for (std::size_t i = 0; i < n_drives; ++i, q += 8) {
+        t.drive_rate_bps.push_back(get<double>(q));
+    }
+    for (Prefetch& x : t.decisions.prefetch) {
+        x.id = get<std::uint32_t>(q);
+        q += 4;
+    }
+    const auto read_refs = [&q](std::size_t count, std::vector<ExpertRef>& out) {
+        for (std::size_t i = 0; i < count; ++i, q += 4) {
+            out.push_back({get<std::uint16_t>(q), get<std::int16_t>(q + 2)});
+        }
+    };
+    read_refs(n[0], t.transients);
+    read_refs(n[1], t.decisions.admit);
+    read_refs(n[2], t.decisions.host_evict);
+    read_refs(n[3], t.decisions.release);
+    read_refs(n[5], t.decisions.tail_set);
+    read_refs(n[6], t.decisions.tail_clear);
+    return true;
+}
 
 TraceReader::TraceReader(const std::filesystem::path& path) : path_(path), in_(path, std::ios::binary) {
     const auto fail = [&](const std::string& reason) {
@@ -330,7 +456,10 @@ std::optional<TraceRecord> TraceReader::next() {
             const std::uint64_t arrays_end = kFixed + 6 * n + ((s.flags & kOnDevice) != 0 ? n : 0);
             const std::uint64_t rows_at = (arrays_end + 7) / 8 * 8;
             const bool rows = header_.major >= 2 && (s.flags & kRows) != 0;
-            if (size < arrays_end || (rows && size < rows_at + 13 * std::uint64_t{s.tokens})) {
+            const bool tiers = header_.major >= 2 && (s.flags & kTiers) != 0;
+            const std::uint64_t tiers_at = rows ? (rows_at + 13 * std::uint64_t{s.tokens} + 7) / 8 * 8 : rows_at;
+            if (size < arrays_end || (rows && size < rows_at + 13 * std::uint64_t{s.tokens}) ||
+                (tiers && size < tiers_at + n)) {
                 break;  // the arrays run past the record
             }
             s.weights.resize(n);
@@ -349,6 +478,12 @@ std::optional<TraceRecord> TraceReader::next() {
                 s.phases.resize(s.tokens);
                 for (std::size_t i = 0; i < s.tokens; ++i) {
                     s.phases[i] = static_cast<Phase>(q[12 * std::size_t{s.tokens} + i]);
+                }
+            }
+            if (tiers) {
+                s.tiers.resize(n);
+                for (std::size_t i = 0; i < n; ++i) {
+                    s.tiers[i] = static_cast<Tier>(p[tiers_at + i]);
                 }
             }
             return s;
@@ -392,7 +527,8 @@ std::optional<TraceRecord> TraceReader::next() {
                     {get<std::uint32_t>(q),
                      get<std::uint16_t>(q + 4),
                      get<std::int16_t>(q + 6),
-                     get<std::int16_t>(q + 8)});
+                     get<std::int16_t>(q + 8),
+                     q[10]});
             }
             for (std::size_t i = 0; i < n_evict; ++i, q += 4) {
                 t.decisions.evict.push_back({get<std::uint16_t>(q), get<std::int16_t>(q + 2)});
@@ -403,12 +539,16 @@ std::optional<TraceRecord> TraceReader::next() {
             for (std::size_t i = 0; i < n_cancel; ++i, q += 4) {
                 t.decisions.cancel.push_back(get<std::uint32_t>(q));
             }
+            if (!merge_host(t)) {
+                done_ = true;
+                truncated_ = true;
+            }
             return t;
         }
         if (type == kStep || type == kTick) {
             break;  // smaller than its fixed part
         }
-        // An unknown type: skipped by its size.
+        // An unknown type, or a Host tick record after no tick record: skipped by its size.
     }
     if (!done_) {
         done_ = true;

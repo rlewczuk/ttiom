@@ -15,12 +15,12 @@
 
 namespace ttiom::placement {
 
-inline constexpr std::uint16_t kLayers = 40;    // Backbone layers
-inline constexpr std::uint16_t kExperts = 384;  // Routed Experts per layer
-inline constexpr std::uint16_t kPicks = 6;      // picks per token, k
-
 struct Config;
 class UsageProfile;
+
+// Prefetch ids (the fill's and the prefetches') count up from here; Promotion ids from 1 stay below it, so an id
+// tells its cache, and Promotion ids do not depend on the Host budget.
+inline constexpr std::uint32_t kFirstPrefetchId = 0x8000'0001;
 
 using Expert = std::int16_t;                                        // 0..n_exp-1; -1 = none
 enum class Phase : std::uint8_t { prefill, decode, score };         // StrataPolicy treats score as decode
@@ -55,9 +55,9 @@ struct LayerTiming {  // MOE's measured layer times, recorded by TraceRecorder
     float layer_ms;
 };
 
-struct Budgets {  // per layer; fixed per run in v1
+struct CardBudget {  // one Expert Cache; its card index is its position in Budgets::cards
     std::uint64_t cache_bytes;
-    std::vector<std::uint64_t> slot_bytes;
+    std::vector<std::uint64_t> slot_bytes;  // per layer
 };
 
 struct HostClass {                // one Host Cache size class (docs/architecture.md § 10.3)
@@ -76,17 +76,26 @@ struct Drive {                 // one drive pool of the reader (§ 10.4)
     std::uint16_t depth;       // the pool's queue depth
     std::uint32_t card_links;  // bit c: shares card c's PCIe link
 };
+struct Budgets {
+    // The Coded Pack's expert.layers and .count, and its picks per token (k, config.inference's n_activated_experts).
+    std::uint16_t layers = 0, experts = 0, picks = 0;
+    std::vector<CardBudget> cards;  // one in v1
+    HostBudget host{};
+    std::vector<Drive> drives{};
+};
 
 struct Promotion {  // replaces: evicted when applied; -1: none
     std::uint32_t id;
     std::uint16_t layer;
     Expert expert;
     Expert replaces;
+    std::uint8_t card = 0;  // index into Budgets::cards
     bool operator==(const Promotion&) const = default;
 };
 struct Eviction {
     std::uint16_t layer;
     Expert expert;
+    std::uint8_t card = 0;
     bool operator==(const Eviction&) const = default;
 };
 struct Prefetch {      // a Host Cache load into a free slot of the record's class
@@ -118,8 +127,10 @@ struct IoSnapshot {                            // the reader at the tick (reader
 struct Tick {
     Phase phase;
     std::uint32_t tokens;
-    std::span<const Result> results;
+    std::span<const Result> results;  // finished Promotions and Host Cache loads
     std::span<const Hint> hints;
+    std::span<const ExpertRef> transients{};  // the Host Cache's transient slots at the tick, in reuse order
+    IoSnapshot io{};
 };
 
 struct Decisions {
@@ -134,15 +145,20 @@ struct Decisions {
     std::vector<ExpertRef> tail_clear{};  // experts that stop being tail duplicates
 };
 
-struct Placement {
+struct CardPlacement {                 // one Expert Cache's
     std::vector<std::uint16_t> slots;  // per layer, the spare included
     std::vector<std::uint8_t> spare;   // 1: one slot of the layer is kept free for swaps
     std::vector<Promotion> loads;      // the initial Hot Experts, replaces = -1, in load order
 };
+struct Placement {
+    std::vector<CardPlacement> cards;  // in Budgets::cards' order
+    std::vector<Prefetch> host_loads;  // the Host Cache fill, in the Policy's rank (MOE sorts bands by file offset)
+};
 
 // Contract violations throw: an unknown or repeated Result id, or tick()/observe()
-// before initial(), std::logic_error; a layer or expert out of range, or budgets
-// whose layer count differs from the profile's, std::invalid_argument.
+// before initial(), std::logic_error; a layer or expert out of range, a step whose
+// picks are not tokens · picks, budgets with other than one card, or a profile whose
+// layers or experts differ from the budgets', std::invalid_argument.
 class Policy {
 public:
     virtual ~Policy() = default;
@@ -151,6 +167,9 @@ public:
     virtual Placement initial(const Budgets&, const UsageProfile&) = 0;
     virtual void observe(const LayerStep&) = 0;
     virtual Decisions tick(const Tick&) = 0;
+    // Per (layer, expert), layer-major, valid until the next tick() or initial(): the Host Cache's wave reuse order.
+    // Empty: the Policy has no heat of its own, and the Host Cache keeps the scaled Usage Profile.
+    virtual std::span<const float> heat() const { return {}; }
 };
 
 // The policy that `placement.policy` names.
@@ -161,6 +180,16 @@ std::unique_ptr<Policy> make_policy(const Config&);
 std::vector<float> profile_heat(const UsageProfile&, double heat_scale = 512.0);
 // Indices layer · experts + expert, hottest first, ties to the lower index (the lower (layer, expert)).
 std::vector<std::uint32_t> host_rank(std::span<const float> heat);
+// The Host Cache fill of static and strata (and MOE's forced placement): per class, the first slots − reserve_floor
+// (layer, expert) of host_rank(heat) that `skip` does not mark (skip: empty, or 1 per (layer, expert) to leave out),
+// in rank order, with ids first_id, first_id + 1, …. Empty when budget.classes is. std::invalid_argument when heat,
+// skip (if given) and budget.record_class differ in length, experts is 0, or a record's class is out of range.
+std::vector<Prefetch> host_loads(
+    const HostBudget& budget,
+    std::span<const float> heat,
+    std::span<const std::uint8_t> skip,
+    std::uint16_t experts,
+    std::uint32_t first_id = kFirstPrefetchId);
 // The Host Cache's class capacities (docs/architecture.md § 10.2): one class per distinct slot_bytes, ascending; each
 // class's count of the longest prefix of host_rank(profile_heat(profile)) whose slot bytes fit host_bytes −
 // Σ_classes reserve_floor · slot_bytes, plus reserve_floor; bytes = host_bytes. slot_bytes: per (layer, expert),

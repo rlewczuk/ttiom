@@ -263,7 +263,7 @@ TEST_SUITE("skip_step") {
 
     TEST_CASE("MOE skip: candidates off does no skip work, whatever the other keys; outputs as without them") {
         ttiom::MoeOptions o;
-        o.skip.threshold.fill(1.0f);
+        o.skip.threshold.assign(kLayers, 1.0f);
         o.skip.mass_budget = 1.0;
         o.skip.substitute = true;
         Rig a(o);

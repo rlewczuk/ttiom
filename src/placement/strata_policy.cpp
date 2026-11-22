@@ -29,9 +29,19 @@ namespace ttiom::placement {
 
 namespace detail {
 
-InitialPlacement place(const Budgets& budgets, const UsageProfile& profile, double heat_scale, bool keep_spare) {
+InitialPlacement place(const Budgets& all, const UsageProfile& profile, double heat_scale, bool keep_spare) {
+    if (all.cards.size() != 1) {
+        throw std::invalid_argument(
+            "placement: budgets for " + std::to_string(all.cards.size()) + " cards, the policies run one");
+    }
+    const CardBudget& budgets = all.cards[0];
     const std::size_t layers = profile.layers();
     const int n_exp = profile.experts();
+    if (all.layers != layers || all.experts != n_exp) {
+        throw std::invalid_argument(
+            "placement: budgets for " + std::to_string(all.layers) + " x " + std::to_string(all.experts) +
+            " experts, the profile has " + std::to_string(layers) + " x " + std::to_string(n_exp));
+    }
     if (budgets.slot_bytes.size() != layers) {
         throw std::invalid_argument(
             "placement: budgets for " + std::to_string(budgets.slot_bytes.size()) + " layers, the profile has " +
@@ -109,19 +119,41 @@ InitialPlacement place(const Budgets& budgets, const UsageProfile& profile, doub
     return out;
 }
 
+void check_step(
+    const char* who, const LayerStep& step, std::uint16_t layers, std::uint16_t experts, std::uint16_t picks) {
+    if (step.layer >= layers) {
+        throw std::invalid_argument(std::string(who) + ": layer " + std::to_string(step.layer) + " out of range");
+    }
+    if (step.experts.size() != std::size_t{step.tokens} * picks) {
+        throw std::invalid_argument(
+            std::string(who) + ": " + std::to_string(step.experts.size()) + " picks for " +
+            std::to_string(step.tokens) + " tokens of " + std::to_string(picks));
+    }
+    for (const Expert e : step.experts) {
+        if (e >= experts) {
+            throw std::invalid_argument(std::string(who) + ": expert " + std::to_string(e) + " out of range");
+        }
+    }
+}
+
 }  // namespace detail
 
 StrataPolicy::StrataPolicy(const StrataConfig& config) : config_(config) {}
 
 Placement StrataPolicy::initial(const Budgets& budgets, const UsageProfile& profile) {
     detail::InitialPlacement p = detail::place(budgets, profile, config_.heat_scale, true);
+    layers_ = budgets.layers;
+    experts_ = budgets.experts;
+    picks_ = budgets.picks;
     heat_ = std::move(p.heat);
     hot_.assign(heat_.size(), 0);  // Cold until its load's Result
     spare_ = p.placement.spare;
-    empty_.assign(kLayers, 0);
-    loads_left_.assign(kLayers, 0);
-    pending_.assign(kLayers, 0);
-    candidates_.assign(kLayers, {});
+    empty_.assign(layers_, 0);
+    loads_left_.assign(layers_, 0);
+    pending_.assign(layers_, 0);
+    candidates_.assign(layers_, {});
+    chunk_picks_.assign(experts_, 0);
+    chunk_on_cpu_.assign(experts_, 0);
     promotions_.clear();
     for (const Promotion& load : p.placement.loads) {
         promotions_[load.id] = {load.layer, load.expert, -1, true};
@@ -130,24 +162,23 @@ Placement StrataPolicy::initial(const Budgets& budgets, const UsageProfile& prof
     inflight_ = 0;
     counter_ = 0;
     next_id_ = static_cast<std::uint32_t>(p.placement.loads.size()) + 1;
+    // The rank over every expert, Hot ones included, so a demoted Hot Expert keeps its RAM copy.
+    Placement out{.cards = {std::move(p.placement)}, .host_loads = host_loads(budgets.host, heat_, {}, experts_)};
+    host_outstanding_.assign(out.host_loads.size(), 1);
     started_ = true;
-    return std::move(p.placement);
+    return out;
 }
 
 void StrataPolicy::observe(const LayerStep& step) {
     if (!started_) {
         throw std::logic_error("StrataPolicy: observe() before initial()");
     }
-    if (step.layer >= kLayers) {
-        throw std::invalid_argument("StrataPolicy: layer " + std::to_string(step.layer) + " out of range");
-    }
+    detail::check_step("StrataPolicy", step, layers_, experts_, picks_);
     if (step.on_device.size() != step.experts.size()) {
         throw std::invalid_argument("StrataPolicy: on_device needs one flag per pick");
     }
-    for (const Expert e : step.experts) {
-        if (e >= kExperts) {
-            throw std::invalid_argument("StrataPolicy: expert " + std::to_string(e) + " out of range");
-        }
+    if (!step.tiers.empty() && step.tiers.size() != step.experts.size()) {
+        throw std::invalid_argument("StrataPolicy: tiers needs one entry per pick, or none");
     }
     if (step.sessions.empty() && step.positions.empty() && step.phases.empty()) {
         observe_rows(step.layer, step.phase, step.experts, step.on_device);  // a uniform step: one run
@@ -179,13 +210,15 @@ void StrataPolicy::observe(const LayerStep& step) {
 
 void StrataPolicy::observe_rows(
     std::uint16_t layer, Phase phase, std::span<const Expert> experts, std::span<const std::uint8_t> on_device) {
-    float* heat = heat_.data() + std::size_t{layer} * kExperts;
+    float* heat = heat_.data() + std::size_t{layer} * experts_;
     std::vector<Expert>& candidates = candidates_[layer];
     if (phase == Phase::prefill) {
         // L8176-8184: per expert with c > 0 picks in the chunk, in ascending id: heat += c; a
         // CPU hit once if any of its picks ran on the CPU.
-        std::array<std::uint32_t, kExperts> picks{};
-        std::array<std::uint8_t, kExperts> on_cpu{};
+        std::vector<std::uint32_t>& picks = chunk_picks_;
+        std::vector<std::uint8_t>& on_cpu = chunk_on_cpu_;
+        std::fill(picks.begin(), picks.end(), 0);
+        std::fill(on_cpu.begin(), on_cpu.end(), 0);
         for (std::size_t i = 0; i < experts.size(); ++i) {
             const Expert e = experts[i];
             if (e >= 0) {
@@ -193,7 +226,7 @@ void StrataPolicy::observe_rows(
                 on_cpu[static_cast<std::size_t>(e)] |= on_device[i] == 0 ? 1 : 0;
             }
         }
-        for (std::size_t e = 0; e < kExperts; ++e) {
+        for (std::size_t e = 0; e < experts_; ++e) {
             if (picks[e] > 0) {
                 heat[e] += static_cast<float>(picks[e]);
                 if (on_cpu[e] != 0) {
@@ -218,13 +251,21 @@ void StrataPolicy::observe_rows(
 }
 
 void StrataPolicy::apply(const Result& r) {
+    if (r.id >= kFirstPrefetchId) {  // a Host Cache load: never admits, evicts or prefetches, so nothing follows
+        const std::uint64_t i = r.id - kFirstPrefetchId;
+        if (i >= host_outstanding_.size() || host_outstanding_[i] == 0) {
+            throw std::logic_error("StrataPolicy: unknown or repeated Result id " + std::to_string(r.id));
+        }
+        host_outstanding_[i] = 0;
+        return;
+    }
     const auto it = promotions_.find(r.id);
     if (it == promotions_.end()) {
         throw std::logic_error("StrataPolicy: unknown or repeated Result id " + std::to_string(r.id));
     }
     const Pending p = it->second;
     promotions_.erase(it);
-    const std::size_t row = std::size_t{p.layer} * kExperts;
+    const std::size_t row = std::size_t{p.layer} * experts_;
     const bool done = r.status == Result::Status::done;
     if (p.load) {  // ttiom: a failed or cancelled load leaves an empty slot
         --loads_left_[p.layer];
@@ -265,13 +306,14 @@ Decisions StrataPolicy::tick(const Tick& tick) {
         }
     }
     Decisions out;
-    for (std::uint16_t l = 0; l < kLayers; ++l) {  // L7086-7107
+    out.release.assign(tick.transients.begin(), tick.transients.end());
+    for (std::uint16_t l = 0; l < layers_; ++l) {  // L7086-7107
         std::vector<Expert>& hits = candidates_[l];
         if (hits.empty()) {
             continue;
         }
-        const float* heat = heat_.data() + std::size_t{l} * kExperts;
-        const std::uint8_t* hot = hot_.data() + std::size_t{l} * kExperts;
+        const float* heat = heat_.data() + std::size_t{l} * experts_;
+        const std::uint8_t* hot = hot_.data() + std::size_t{l} * experts_;
         int best = -1;  // the hottest hit still Cold, the first on ties
         for (const Expert e : hits) {
             if (hot[e] == 0 && (best < 0 || heat[e] > heat[best])) {
@@ -285,7 +327,7 @@ Decisions StrataPolicy::tick(const Tick& tick) {
         float cold_heat = 0.0f;  // ttiom: an empty slot is a Hot Expert of heat 0, chosen first
         int cold = -1;
         if (empty_[l] == 0) {
-            for (int e = 0; e < kExperts; ++e) {  // the coldest Hot Expert, the lowest id on ties
+            for (int e = 0; e < experts_; ++e) {  // the coldest Hot Expert, the lowest id on ties
                 if (hot[e] != 0 && (cold < 0 || heat[e] < heat[cold])) {
                     cold = e;
                 }

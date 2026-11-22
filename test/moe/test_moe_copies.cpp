@@ -21,7 +21,7 @@ namespace ttiom::test::moe {
 namespace {
 
 using dense::Mode;
-using placement::Placement;
+using placement::CardPlacement;
 using Status = placement::Result::Status;
 using ::ttiom::MoeOptions;
 using ::ttiom::PromotionReport;
@@ -38,7 +38,7 @@ struct CopyRig {
         world.commit_results = false;
         placement::HostBudget budget;
         budget.copies_feed_promotions = feed;
-        auto p = std::make_unique<RecordingPolicy>(world, std::vector<Placement>{uniform(4)});
+        auto p = std::make_unique<RecordingPolicy>(world, std::vector<CardPlacement>{uniform(4)});
         step =
             ttiom::moe::testing::make(make_backend(world), std::move(p), profile, nullptr, std::move(options), budget);
         ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk);

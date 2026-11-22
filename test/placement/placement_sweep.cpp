@@ -270,11 +270,13 @@ std::vector<Row> rows_of(const Setup& s, const sw::Settings& base, const fs::pat
             const auto it = keys.find(k);
             return it == keys.end() ? fallback : it->second;
         };
-        rows.push_back(
-            Row{keys,
-                sw::config_of(keys),
-                {budget_for(s, get("prefill.chunk_tokens", kDefaultChunk), get("cache.reserve_mib", kDefaultReserve)),
-                 s.slot_bytes}});
+        rows.push_back(Row{
+            keys,
+            sw::config_of(keys),
+            sw::budgets_of(
+                s.trace,
+                budget_for(s, get("prefill.chunk_tokens", kDefaultChunk), get("cache.reserve_mib", kDefaultReserve)),
+                s.slot_bytes)});
     }
     return rows;
 }

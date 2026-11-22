@@ -236,12 +236,12 @@ std::unique_ptr<MoeStepKit> make_moe_step(const ModelDir& dir, const MoeStepOpti
     return std::unique_ptr<MoeStepKit>(new MoeStepKit(dir, options, pool_cpus(options.pool_size)));
 }
 
-placement::Placement forced_placement(const std::vector<std::vector<int>>& hot) {
+placement::CardPlacement forced_placement(const std::vector<std::vector<int>>& hot) {
     if (hot.size() != kLayers) {
         throw std::invalid_argument(
             "forced_placement: " + std::to_string(hot.size()) + " layers, not " + std::to_string(kLayers));
     }
-    placement::Placement p;
+    placement::CardPlacement p;
     p.spare.assign(kLayers, 0);
     std::uint32_t id = 1;
     for (int l = 0; l < kLayers; ++l) {

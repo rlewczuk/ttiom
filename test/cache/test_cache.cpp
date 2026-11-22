@@ -697,15 +697,20 @@ TEST_SUITE("host") {
         const std::uint64_t slot = 3ull * 5760 * 1088;
         const std::uint64_t cache_bytes = 15'495'353'344ull;
         REQUIRE(slot == 18'800'640ull);
-        const placement::Budgets budgets{cache_bytes, std::vector<std::uint64_t>(placement::kLayers, slot)};
+        const placement::CardBudget budgets{
+            cache_bytes, std::vector<std::uint64_t>(ttiom::test::placement::kDims.layers, slot)};
         ttiom::test::placement::ProfileFile file;
-        file.counts.assign(std::size_t{placement::kLayers} * placement::kExperts, 1);
+        file.counts.assign(
+            std::size_t{ttiom::test::placement::kDims.layers} * ttiom::test::placement::kDims.experts, 1);
         const auto path = ttiom::test::placement::scratch_dir() / "coded-slots.profile";
         ttiom::test::placement::write_file(path, file.bytes());
         const auto profile = placement::UsageProfile::load(
             {.shipped = path, .learned = path.string() + ".learned", .shipped_only = true});
-        const placement::Placement p = placement::StrataPolicy().initial(budgets, profile);
-        REQUIRE(p.slots.size() == placement::kLayers);
+        const placement::CardPlacement p =
+            placement::StrataPolicy()
+                .initial(ttiom::test::placement::one_card(budgets.cache_bytes, budgets.slot_bytes), profile)
+                .cards.at(0);
+        REQUIRE(p.slots.size() == ttiom::test::placement::kDims.layers);
         std::uint64_t total = 0;
         for (std::size_t l = 0; l < p.slots.size(); ++l) {
             CAPTURE(l);

@@ -43,7 +43,7 @@ using Lines = std::vector<json>;
 
 namespace {
 
-constexpr std::size_t vocab = 259;
+constexpr std::size_t vocab = ttiom::engine::FakeBackend::vocab;
 const Sampling greedy{.temperature = 0.0f};
 
 json gen(const std::string& id, const json& fields = json::object()) {
@@ -281,7 +281,7 @@ TEST_SUITE("requests") {
         const Lines err = h.err().lines();
         const Lines ready = of(err, "ready");
         REQUIRE(ready.size() == 1);
-        CHECK(ready[0].at("vocab") == 259);
+        CHECK(ready[0].at("vocab") == 266);
         CHECK(ready[0].at("startup_ms").get<double>() >= 0);
         CHECK(ready[0].at("kv_mib") == 96.5);
         CHECK(ready[0].at("cache_slots") == 48);
@@ -554,7 +554,22 @@ TEST_SUITE("requests") {
             {"text and tokens", g({{"text", "x"}, {"tokens", {3}}}), true, "bad_request", "text"},
             {"neither text nor tokens", g(json::object()), true, "bad_request", "text"},
             {"empty tokens", g({{"tokens", json::array()}}), true, "bad_request", "tokens"},
-            {"token id 259", g({{"tokens", {3, 259}}}), true, "bad_request", "tokens"},
+            {"token id 266", g({{"tokens", {3, 266}}}), true, "bad_request", "tokens"},
+            {"parts: an unknown special name",
+             g({{"parts", json::array({"a", json{{"special", "<｜Foo｜>"}}})}}),
+             true,
+             "bad_request",
+             "parts[1]"},
+            {"parts: a normal token's text as a special name",
+             g({{"parts", json::array({"a", json{{"special", "a"}}})}}),
+             true,
+             "bad_request",
+             "parts[1]"},
+            {"parts: only empty strings",
+             g({{"parts", json::array({"", ""})}}),
+             true,
+             "bad_request",
+             "parts: no tokens"},
             {"temperature -0.1", g({{"text", "x"}, {"temperature", -0.1}}), true, "bad_request", "temperature"},
             {"top_p 0", g({{"text", "x"}, {"top_p", 0}}), true, "bad_request", "top_p"},
             {"top_p 1.5", g({{"text", "x"}, {"top_p", 1.5}}), true, "bad_request", "top_p"},
@@ -584,7 +599,111 @@ TEST_SUITE("requests") {
             }
             CHECK(finals.back().at("id") == "ok");
             CHECK(finals.back().at("finish_reason") == "length");
+            CHECK(of(out, "token", "bad").empty());
             CHECK(h.fake().record().resets == 1);  // rejected requests never reach the backend
+        }
+    }
+
+    TEST_CASE("parts: the same token events and prompt_tokens as the equivalent tokens or text prompt") {
+        const json user{{"special", "<｜User｜>"}};
+        // {parts prompt, the equivalent prompt}
+        const std::vector<std::pair<json, json>> cases = {
+            {{{"parts", json::array({"a", user, "b"})}}, {{"tokens", {100, 259, 101}}}},
+            {{{"parts", json::array({"<｜User｜>"})}}, {{"tokens", bytes("<｜User｜>")}}},
+            {{{"parts", json::array({"He", "llo"})}}, {{"text", "Hello"}}},
+            {{{"parts", json::array({"Hello"})}}, {{"text", "Hello"}}},
+        };
+        EngineHarness h({"fake.eos_after=-1"});
+        std::vector<json> lines;
+        for (std::size_t i = 0; i < cases.size(); ++i) {
+            for (const auto& [prefix, prompt] : {std::pair{"p", cases[i].first}, std::pair{"r", cases[i].second}}) {
+                json f{{"temperature", 0}, {"max_tokens", 5}};
+                f.update(prompt);
+                lines.push_back(gen(prefix + std::to_string(i), f));
+            }
+        }
+        const Lines out = serve(h, lines);
+        const auto events = [&](const std::string& id) {
+            std::vector<std::pair<std::int32_t, std::string>> e;
+            for (const json& t : of(out, "token", id)) {
+                e.emplace_back(t.at("token").get<std::int32_t>(), t.at("text").get<std::string>());
+            }
+            return e;
+        };
+        for (std::size_t i = 0; i < cases.size(); ++i) {
+            CAPTURE(cases[i].first.dump());
+            const std::string p = "p" + std::to_string(i), r = "r" + std::to_string(i);
+            REQUIRE(of(out, "final", p).size() == 1);
+            CHECK(of(out, "final", p)[0].at("finish_reason") == "length");
+            CHECK(events(p).size() == 5);
+            CHECK(events(p) == events(r));
+            CHECK(of(out, "final", p)[0].at("prompt_tokens") == of(out, "final", r)[0].at("prompt_tokens"));
+        }
+        CHECK(of(out, "final", "p1")[0].at("prompt_tokens") == 12);
+        CHECK(of(out, "final", "p0")[0].at("prompt_tokens") == 3);
+    }
+
+    TEST_CASE("parts: count answers the generate's prompt_tokens, or the same bad_request") {
+        const json user{{"special", "<｜User｜>"}};
+        const std::vector<json> prompts = {
+            json::array({"a", user, "b"}),
+            json::array({"<｜User｜>"}),
+            json::array({"He", "llo"}),
+            json::array({"Hello"}),
+            json::array({"a", json{{"special", "<｜Foo｜>"}}}),
+            json::array({"a", json{{"special", "a"}}}),
+            json::array({"", ""}),
+        };
+        EngineHarness h({"fake.eos_after=-1"});
+        h.start();
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "ready").empty(); }));
+        std::string all;
+        for (std::size_t i = 0; i < prompts.size(); ++i) {
+            all += json{{"type", "count"}, {"id", "c" + std::to_string(i)}, {"parts", prompts[i]}}.dump() + "\n";
+            all += gen("g" + std::to_string(i), {{"parts", prompts[i]}, {"max_tokens", 1}}).dump() + "\n";
+        }
+        h.send(all);
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines();
+        for (std::size_t i = 0; i < prompts.size(); ++i) {
+            CAPTURE(prompts[i].dump());
+            const json c = of(out, "final", "c" + std::to_string(i)).at(0);
+            const json g = of(out, "final", "g" + std::to_string(i)).at(0);
+            CHECK(c.at("prompt_tokens") == g.at("prompt_tokens"));
+            if (i < 4) {
+                CHECK(c.at("finish_reason") == "done");
+                CHECK(g.at("finish_reason") == "length");
+            } else {
+                CHECK(c.at("finish_reason") == "error");
+                CHECK(c.at("error") == g.at("error"));
+                CHECK(c.at("error").at("code") == "bad_request");
+            }
+        }
+        CHECK(of(h.err().lines(), "error").size() == 6);  // one per rejected count and generate
+    }
+
+    TEST_CASE("special flag: on EOS token events only, absent on byte tokens") {
+        {
+            EngineHarness h({"fake.eos_after=2"});
+            const Lines out = serve(h, {gen("a", {{"text", "x"}, {"temperature", 0}})});
+            const Lines t = of(out, "token", "a");
+            REQUIRE(t.size() == 3);
+            CHECK_FALSE(t[0].contains("special"));
+            CHECK_FALSE(t[1].contains("special"));
+            CHECK(t[2].at("token") == 1);
+            CHECK(t[2].at("special") == true);
+        }
+        {
+            EngineHarness h({"fake.eos_after=0"});
+            const Lines out =
+                serve(h, {gen("a", {{"text", "x"}, {"temperature", 0}, {"ignore_eos", true}, {"max_tokens", 5}})});
+            const Lines t = of(out, "token", "a");
+            REQUIRE(t.size() == 5);
+            for (const json& e : t) {
+                CHECK(e.at("token") == 1);
+                CHECK(e.at("special") == true);
+            }
         }
     }
 

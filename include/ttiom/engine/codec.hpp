@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -27,14 +28,25 @@ public:
     virtual ~Codec() = default;
     // Special texts become their ids; no BOS. std::invalid_argument on invalid UTF-8.
     virtual std::vector<std::int32_t> encode(std::string_view text) const = 0;
+    // No special text is matched; no BOS. std::invalid_argument on invalid UTF-8.
+    virtual std::vector<std::int32_t> encode_plain(std::string_view text) const = 0;
+    // The id of the special token whose text is exactly `text`.
+    virtual std::optional<std::int32_t> special(std::string_view text) const = 0;
+    // std::out_of_range outside the vocabulary.
+    virtual bool is_special(std::int32_t id) const = 0;
     virtual std::unique_ptr<PieceDecoder> decoder() const = 0;
 };
 
 // FakeBackend's codec: ids 0, 1, 2 are <｜begin▁of▁sentence｜>, <｜end▁of▁sentence｜>, <｜▁pad▁｜> (the real
-// model's), id 3 + b is byte b; vocabulary 259.
+// model's), id 3 + b is byte b, ids 259-265 are <｜User｜>, <｜Assistant｜>, <｜System｜>, <｜latest_reminder｜>,
+// <think>, </think>, ｜DSML｜ (the chat template's); these ten are its special tokens.
 class ByteCodec final : public Codec {
 public:
+    static constexpr std::int32_t vocab = 266;
     std::vector<std::int32_t> encode(std::string_view text) const override;
+    std::vector<std::int32_t> encode_plain(std::string_view text) const override;
+    std::optional<std::int32_t> special(std::string_view text) const override;
+    bool is_special(std::int32_t id) const override;
     std::unique_ptr<PieceDecoder> decoder() const override;
 };
 
@@ -43,6 +55,9 @@ public:
     explicit TokenizerCodec(Tokenizer);
     const Tokenizer& tokenizer() const { return tokenizer_; }
     std::vector<std::int32_t> encode(std::string_view text) const override;
+    std::vector<std::int32_t> encode_plain(std::string_view text) const override;
+    std::optional<std::int32_t> special(std::string_view text) const override;  // an added token of either type
+    bool is_special(std::int32_t id) const override;                            // Tokenizer::is_added
     std::unique_ptr<PieceDecoder> decoder() const override;
 
 private:

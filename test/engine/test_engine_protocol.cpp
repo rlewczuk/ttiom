@@ -26,6 +26,7 @@
 #include "support/forwarding.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
+#include "ttiom/engine/fake_backend.hpp"
 #include "ttiom/protocol/request.hpp"
 
 using nlohmann::json;
@@ -410,7 +411,12 @@ TEST_SUITE("protocol") {
     TEST_CASE("check_prompt: ids, codes, messages and tokenize_ms") {
         const ttiom::engine::ByteCodec bytes;
         const ttiom::engine::ModelInfo info{
-            .vocab = 259, .bos = 0, .eos = 1, .max_context = 1 << 20, .kv_mib = 0, .cache_slots = 0};
+            .vocab = ttiom::engine::FakeBackend::vocab,
+            .bos = 0,
+            .eos = 1,
+            .max_context = 1 << 20,
+            .kv_mib = 0,
+            .cache_slots = 0};
         using ttiom::protocol::ErrorCode;
         const auto text = [](std::string t) { return ttiom::protocol::Prompt{ttiom::protocol::Text{std::move(t)}}; };
         const auto ids = [](std::vector<std::int32_t> v) {
@@ -434,9 +440,9 @@ TEST_SUITE("protocol") {
         };
         rejected(check_prompt(text(""), bytes, info, 64), ErrorCode::bad_request, "text: no tokens", 0);
         rejected(
-            check_prompt(ids({5, 259}), bytes, info, 64),
+            check_prompt(ids({5, 266}), bytes, info, 64),
             ErrorCode::bad_request,
-            "tokens: id 259 is outside the vocabulary of 259",
+            "tokens: id 266 is outside the vocabulary of 266",
             0);
         rejected(
             check_prompt(text(std::string(64, 'a')), bytes, info, 64),
@@ -455,11 +461,59 @@ TEST_SUITE("protocol") {
             ErrorCode::bad_request,
             "text: TestCodec: the throw marker",
             0);
+    }
+
+    TEST_CASE("check_prompt: parts concatenate string runs, name specials, and reject unknown names") {
+        using ttiom::protocol::ErrorCode;
+        using ttiom::protocol::Part;
+        using ttiom::protocol::Special;
+        const ttiom::engine::ByteCodec bytes;
+        const ttiom::engine::ModelInfo info{
+            .vocab = ttiom::engine::FakeBackend::vocab,
+            .bos = 0,
+            .eos = 1,
+            .max_context = 1 << 20,
+            .kv_mib = 0,
+            .cache_slots = 0};
+        const auto parts = [](std::vector<Part> v) {
+            return ttiom::protocol::Prompt{ttiom::protocol::Parts{std::move(v)}};
+        };
+
+        PromptCheck c = check_prompt(parts({"a", Special{"<｜User｜>"}, "b", "c"}), bytes, info, 64);
+        CHECK_FALSE(c.rejection);
+        CHECK(c.ids == std::vector<std::int32_t>{3 + 'a', 259, 3 + 'b', 3 + 'c'});
+        CHECK(c.tokenize_ms >= 0);
+        c = check_prompt(parts({"<think>x", Special{"</think>"}}), bytes, info, 64);
+        CHECK_FALSE(c.rejection);
+        std::vector<std::int32_t> expected = bytes.encode_plain("<think>x");  // the text stays bytes
+        expected.push_back(264);
+        CHECK(c.ids == expected);
+
+        const auto rejected = [](const PromptCheck& p, ErrorCode code, const std::string& message) {
+            REQUIRE(p.rejection);
+            CHECK(p.rejection->code == code);
+            CHECK(p.rejection->message == message);
+            CHECK(p.rejection->prompt_tokens == 0);
+        };
         rejected(
-            check_prompt(ttiom::protocol::Prompt{ttiom::protocol::Parts{{std::string("hi")}}}, bytes, info, 64),
+            check_prompt(parts({"a", Special{"<｜Foo｜>"}}), bytes, info, 64),
             ErrorCode::bad_request,
-            "parts: not supported",
-            0);
+            "parts[1]: \"<｜Foo｜>\" is not a special token");
+        rejected(
+            check_prompt(parts({Special{"a"}}), bytes, info, 64),
+            ErrorCode::bad_request,
+            "parts[0]: \"a\" is not a special token");
+        rejected(check_prompt(parts({"", ""}), bytes, info, 64), ErrorCode::bad_request, "parts: no tokens");
+        rejected(check_prompt(parts({}), bytes, info, 64), ErrorCode::bad_request, "parts: no tokens");
+        rejected(
+            check_prompt(parts({Special{"<｜User｜>"}, "x", "y\xff"}), bytes, info, 64),
+            ErrorCode::bad_request,
+            "parts[1]: ByteCodec::encode_plain: invalid UTF-8 at byte 2");
+        c = check_prompt(parts({std::string(63, 'a'), Special{"<｜User｜>"}}), bytes, info, 64);
+        REQUIRE(c.rejection);
+        const auto& r = *c.rejection;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(r.code == ErrorCode::context_length_exceeded);
+        CHECK(r.prompt_tokens == 64);
     }
 
     TEST_CASE("line cap: at 4096, a 4097-byte line is one error line_too_long, no id, no final; 4096 bytes are read") {
@@ -486,22 +540,5 @@ TEST_SUITE("protocol") {
         CHECK(of(out, "final", "over").empty());
         REQUIRE(of(out, "final", "ok").size() == 1);
         CHECK(of(out, "final", "ok")[0].at("finish_reason") == "length");
-    }
-
-    TEST_CASE("parts: a final bad_request \"parts: not supported\", the next request served") {
-        EngineHarness h;
-        serve(
-            h,
-            {gen("p", {{"parts", json::array({"hi"})}, {"max_tokens", 1}}),
-             gen("t", {{"text", "hi"}, {"max_tokens", 1}})});
-        const Lines out = h.out().lines();
-        const Lines p = of(out, "final", "p");
-        REQUIRE(p.size() == 1);
-        CHECK(p[0].at("finish_reason") == "error");
-        CHECK(p[0].at("error").at("code") == "bad_request");
-        CHECK(p[0].at("error").at("message") == "parts: not supported");
-        const Lines t = of(out, "final", "t");
-        REQUIRE(t.size() == 1);
-        CHECK(t[0].at("finish_reason") == "length");
     }
 }

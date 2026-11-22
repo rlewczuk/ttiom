@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "../tokenizer/tiny_gguf.hpp"
@@ -79,6 +80,46 @@ TEST_SUITE("seam") {
         CHECK_THROWS_AS((void)codec.encode("a\xC3"), std::invalid_argument);
     }
 
+    TEST_CASE("ByteCodec: the ten special texts, vocabulary 266") {
+        const ByteCodec codec;
+        CHECK(ByteCodec::vocab == 266);
+        const std::vector<std::pair<std::string, std::int32_t>> table = {
+            {"<｜begin▁of▁sentence｜>", 0},
+            {"<｜end▁of▁sentence｜>", 1},
+            {"<｜▁pad▁｜>", 2},
+            {"<｜User｜>", 259},
+            {"<｜Assistant｜>", 260},
+            {"<｜System｜>", 261},
+            {"<｜latest_reminder｜>", 262},
+            {"<think>", 263},
+            {"</think>", 264},
+            {"｜DSML｜", 265},
+        };
+        for (const auto& [text, id] : table) {
+            CAPTURE(text);
+            CHECK(codec.special(text) == id);
+            CHECK(codec.encode(text) == Ids{id});
+            CHECK(codec.encode_plain(text) == byte_ids(text));
+            CHECK(pieces(codec, {id}) == Pieces{text, ""});
+        }
+        CHECK_FALSE(codec.special("<｜Foo｜>").has_value());
+        CHECK_FALSE(codec.special("a").has_value());
+        CHECK_FALSE(codec.special("").has_value());
+        for (std::int32_t id = 0; id < ByteCodec::vocab; ++id) {
+            CAPTURE(id);
+            CHECK(codec.is_special(id) == (id <= 2 || id >= 259));
+        }
+        CHECK_THROWS_AS((void)codec.is_special(ByteCodec::vocab), std::out_of_range);
+        CHECK_THROWS_AS((void)codec.is_special(-1), std::out_of_range);
+
+        CHECK(codec.encode_plain("<｜User｜>").size() == 12);
+        CHECK(codec.encode("<｜User｜>") == Ids{259});
+        CHECK(codec.encode("a<｜User｜>b</think>") == Ids{100, 259, 101, 264});
+        CHECK(codec.encode_plain("a<｜User｜>b") == byte_ids("a<｜User｜>b"));
+        CHECK(codec.encode_plain("").empty());
+        CHECK_THROWS_AS((void)codec.encode_plain("\xff"), std::invalid_argument);
+    }
+
     TEST_CASE("ByteCodec decode: complete characters piece by piece") {
         const ByteCodec codec;
         const std::string text = "aé€😀";
@@ -126,7 +167,7 @@ TEST_SUITE("seam") {
     TEST_CASE("ByteCodec decode: an id outside the vocabulary throws std::out_of_range") {
         const ByteCodec codec;
         const auto d = codec.decoder();
-        CHECK_THROWS_AS((void)d->push(259), std::out_of_range);
+        CHECK_THROWS_AS((void)d->push(ByteCodec::vocab), std::out_of_range);
         CHECK_THROWS_AS((void)d->push(-1), std::out_of_range);
         CHECK(d->push(3 + 'a') == "a");
     }
@@ -149,5 +190,26 @@ TEST_SUITE("seam") {
 
         const auto d = codec.decoder();
         CHECK_THROWS_AS((void)d->push(tiny::size), std::out_of_range);
+    }
+
+    TEST_CASE("TokenizerCodec: special, is_special and encode_plain follow the Tokenizer") {
+        namespace tiny = ttiom::test::tokenizer::tiny;
+        const ttiom::Tokenizer reference = ttiom::test::tokenizer::tiny_vocab().tokenizer();
+        const TokenizerCodec codec(ttiom::test::tokenizer::tiny_vocab().tokenizer());
+        CHECK(codec.special("<s>") == tiny::bos);         // CONTROL
+        CHECK(codec.special("</s>") == tiny::eos);        // CONTROL
+        CHECK(codec.special("<think>") == tiny::think);   // USER_DEFINED
+        CHECK_FALSE(codec.special("abc").has_value());    // a normal token
+        CHECK_FALSE(codec.special("<foo>").has_value());  // no token
+        for (std::int32_t id = 0; id < tiny::size; ++id) {
+            CAPTURE(id);
+            CHECK(codec.is_special(id) == reference.is_added(id));
+        }
+        CHECK_THROWS_AS((void)codec.is_special(tiny::size), std::out_of_range);
+        for (const char* text : {"abc<think> the</s>", "<s>ab", ""}) {
+            CAPTURE(text);
+            CHECK(codec.encode_plain(text) == reference.encode_plain(text));
+        }
+        CHECK_THROWS_AS((void)codec.encode_plain("\xff"), std::invalid_argument);
     }
 }

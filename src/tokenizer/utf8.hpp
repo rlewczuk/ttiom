@@ -3,8 +3,11 @@
 #pragma once
 
 #include <cstddef>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+
+#include "tokenizer/unicode.h"
 
 namespace ttiom::tokenizer_detail {
 
@@ -55,6 +58,19 @@ inline std::size_t append_lossy_utf8(std::string_view in, std::string& out, bool
         i += n;
     }
     return i;
+}
+
+// Throws std::invalid_argument("<caller>: invalid UTF-8 at byte <offset>") at the
+// first sequence unicode_cpt_from_utf8 rejects.
+inline void check_utf8(std::string_view text, const char* caller) {
+    for (std::size_t offset = 0; offset < text.size();) {
+        const std::size_t at = offset;
+        try {
+            unicode_cpt_from_utf8(text, offset);
+        } catch (const std::invalid_argument&) {
+            throw std::invalid_argument(std::string(caller) + ": invalid UTF-8 at byte " + std::to_string(at));
+        }
+    }
 }
 
 }  // namespace ttiom::tokenizer_detail

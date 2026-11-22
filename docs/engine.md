@@ -125,7 +125,15 @@ The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_b
 | `fake.warn_at_step` | int ≥ −1, −1 (off) | that step reports `promotion_failed` |
 | `fake.tie_logits` | bool, false | rounds the logits to integers, to make ties |
 
-`FakeBackend` has a 259-id vocabulary matching `ByteCodec`: ids 0/1/2 are BOS/EOS/pad with the real model's special texts, ids 3–258 the bytes (invalid UTF-8 decodes to U+FFFD). BOS and pad sit at −30.
+`FakeBackend` has a 266-id vocabulary matching `ByteCodec`, whose ten special tokens have the real model's texts: BOS, EOS, pad and the seven other texts the chat template writes into a prompt (no task or image tokens):
+
+| Ids | Texts |
+|:--|:--|
+| 0, 1, 2 | `<｜begin▁of▁sentence｜>` (BOS), `<｜end▁of▁sentence｜>` (EOS), `<｜▁pad▁｜>` |
+| 3 + b | byte b (invalid UTF-8 decodes to U+FFFD) |
+| 259–265 | `<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>`, `<｜latest_reminder｜>`, `<think>`, `</think>`, `｜DSML｜` |
+
+BOS, pad and ids 259–265 sit at −30, so the only special token it generates is EOS.
 
 ## Startup, Usage Profile saves, shutdown
 

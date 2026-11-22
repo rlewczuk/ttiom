@@ -3,7 +3,9 @@
 #include "engine/prompt_check.hpp"
 
 #include <chrono>
+#include <cstddef>
 #include <exception>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -33,7 +35,52 @@ PromptCheck check_prompt(
     } else if (const auto* ids = std::get_if<protocol::Tokens>(&prompt)) {
         c.ids = ids->ids;
     } else {
-        return bad("parts: not supported");  // until 003-SERVER/PROMPT-PARTS
+        // Each run of adjacent strings is encoded as one plain text, so where a sender splits a string never
+        // changes the ids; only special items become special tokens.
+        const auto& parts = std::get<protocol::Parts>(prompt).parts;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::string run;
+        std::size_t run_start = 0;
+        const auto flush = [&]() -> std::optional<std::string> {
+            if (run.empty()) {
+                return std::nullopt;
+            }
+            try {
+                const auto ids = codec.encode_plain(run);
+                c.ids.insert(c.ids.end(), ids.begin(), ids.end());
+            } catch (const std::exception& e) {
+                return "parts[" + std::to_string(run_start) + "]: " + e.what();
+            } catch (...) {
+                return "parts[" + std::to_string(run_start) + "]: an unknown exception";
+            }
+            run.clear();
+            return std::nullopt;
+        };
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            if (const auto* str = std::get_if<std::string>(&parts[i])) {
+                if (run.empty()) {
+                    run_start = i;
+                }
+                run += *str;
+                continue;
+            }
+            if (auto error = flush()) {
+                return bad(std::move(*error));
+            }
+            const auto& name = std::get<protocol::Special>(parts[i]).name;
+            const auto id = codec.special(name);
+            if (!id) {
+                return bad("parts[" + std::to_string(i) + "]: \"" + name + "\" is not a special token");
+            }
+            c.ids.push_back(*id);
+        }
+        if (auto error = flush()) {
+            return bad(std::move(*error));
+        }
+        c.tokenize_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (c.ids.empty()) {
+            return bad("parts: no tokens");
+        }
     }
     for (const std::int32_t id : c.ids) {
         if (id >= info.vocab) {

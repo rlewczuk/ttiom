@@ -57,7 +57,7 @@ Here a request is one `generate`, `score`, `count` or `cancel` line (a server Re
 
 - **`text`**: a string, encoded with special-token parsing: the text of a special token becomes that token. No BOS is added.
 - **`tokens`**: a non-empty array of token ids, each an integer in 0 .. `vocab` − 1.
-- **`parts`**: a non-empty array of strings and objects. A string is plain text, encoded without special-token parsing, so a special token's text in it stays text. An object has exactly the key `special`, whose value is the text of one special token. Each maximal run of adjacent strings is encoded as one text, so splitting a string never changes the tokens; an empty string adds nothing. No BOS is added: a prompt that wants one starts with `{"special":"<｜begin▁of▁sentence｜>"}`. A bad item is named as `parts[i]` (from 0).
+- **`parts`**: a non-empty array of strings and objects. A string is plain text, encoded without special-token parsing: it matches no special token of either type (CONTROL or USER_DEFINED), so a special token's text in it stays text. An object has exactly the key `special`, whose value is the text of one special token. Each maximal run of adjacent strings is encoded as one text, so splitting a string never changes the tokens; an empty string adds nothing. No BOS is added: a prompt that wants one starts with `{"special":"<｜begin▁of▁sentence｜>"}`. A bad item is named as `parts[i]` (from 0).
 
 ```
 {"type":"generate","id":"r7","parts":[{"special":"<｜begin▁of▁sentence｜>"},"You are a helpful assistant.",{"special":"<｜User｜>"},"Is <｜User｜> a token here?",{"special":"<｜Assistant｜>"},{"special":"</think>"}],"max_tokens":512,"temperature":0.6}
@@ -74,7 +74,7 @@ Here a request is one `generate`, `score`, `count` or `cancel` line (a server Re
   | N ≥ L | `context_length_exceeded`, `final.prompt_tokens` N |
 
   A `generate` that fails a check gets its `final` without taking a step and gets no `progress`; the request's other fields are those of any rejection.
-- **Special tokens** are the vocabulary's added tokens (GGUF token type CONTROL or USER_DEFINED): the ones `text` parsing recognises and `special` items name. The chat format uses `<｜begin▁of▁sentence｜>`, `<｜end▁of▁sentence｜>` (EOS), `<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>`, `<｜latest_reminder｜>`, `<think>`, `</think>`, `｜DSML｜`, `<｜deepseek_image｜>` and the task tokens `<｜action｜>`, `<｜title｜>`, `<｜query｜>`, `<｜authority｜>`, `<｜domain｜>`, `<｜read_url｜>`. Under `--fake-backend` they are ByteCodec's (`docs/engine.md`, `fake.*` keys).
+- **Special tokens** are the vocabulary's added tokens (GGUF token type CONTROL or USER_DEFINED): the ones `text` parsing recognises and `special` items name. The chat format uses `<｜begin▁of▁sentence｜>`, `<｜end▁of▁sentence｜>` (EOS), `<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>`, `<｜latest_reminder｜>`, `<think>`, `</think>`, `｜DSML｜`, `<｜deepseek_image｜>` and the task tokens `<｜action｜>`, `<｜title｜>`, `<｜query｜>`, `<｜authority｜>`, `<｜domain｜>`, `<｜read_url｜>`. Under `--fake-backend` they are ByteCodec's ten: BOS, EOS, pad and the seven from `<｜User｜>` to `｜DSML｜` above, no image or task token (`docs/engine.md`, `fake.*` keys).
 
 ## Admission and cancel
 
@@ -91,7 +91,7 @@ Here a request is one `generate`, `score`, `count` or `cancel` line (a server Re
 
 | `type` | Fields |
 |---|---|
-| `token` | `id`, `token`, `text` (the incremental UTF-8 piece, possibly empty; see below), `ms` (the time since this request's previous `token` line; for the first token, since its prefill started; `progress` lines do not reset it), `special` (`true` on a special token, EOS included; absent otherwise) |
+| `token` | `id`, `token`, `text` (the incremental UTF-8 piece, possibly empty; see below), `ms` (the time since this request's previous `token` line; for the first token, since its prefill started; `progress` lines do not reset it), `special` (`true` on a special token of either type, CONTROL or USER_DEFINED, EOS included; absent otherwise) |
 | `score` | `id`, `pos`, `target`, `logp`, `argmax`, `logp_argmax`, `logp_eos`, `top` (64 × `[id, logp]`); `docs/engine.md` § Score requests |
 | `progress` | `id`, `prompt_tokens` (N), `prefilled` (the prompt rows fed so far) |
 | `busy` | `ms` (the stdout silence it ends); no `id`: a backend call is still running and making progress (§ Lifecycle, step watchdog) |
@@ -261,7 +261,7 @@ stderr:
 
 ```
 {"build":{"tt_metal_commit":"670c211f1e","ttiom_commit":"5b19f3e26e5b98fed5cfa164158024eee28c3ad7","ttiom_dirty":false},"config":{"context_length":131072,"input.max_line_bytes":8388608,"log.level":"info","reproducible":false,"sessions":1,"step_timeout_ms":120000},"protocol":2,"source":{"context_length":"default","input.max_line_bytes":"default","log.level":"default","reproducible":"default","sessions":"default","step_timeout_ms":"default"},"t":0.003949362,"type":"config","version":"0.0.1"}
-{"cache_slots":0,"context_length":131072,"kv_mib":0.0,"protocol":2,"sessions":1,"startup_ms":9.50248,"t":0.009529051,"type":"ready","vocab":259}
+{"cache_slots":0,"context_length":131072,"kv_mib":0.0,"protocol":2,"sessions":1,"startup_ms":9.50248,"t":0.009529051,"type":"ready","vocab":266}
 {"experts":0,"failed":0,"ms":0.0,"t":0.009824245,"type":"cache_loaded"}
 {"bytes":0,"experts":0,"failed":0,"ms":0.0,"t":0.009831707,"type":"host_cache_loaded"}
 {"code":"unknown_cancel","message":"cancel of r0: no queued or running request has it","t":0.2362992,"type":"warning"}

@@ -163,7 +163,11 @@ public:
         const auto now = Clock::now();
         r_.timings.decode_ms = ms_between(decode_start_, now);
         r_.publish({protocol::TokenEvent{
-            .id = q.id, .token = id, .text = std::move(piece), .ms = ms_between(last_event_, now)}});
+            .id = q.id,
+            .token = id,
+            .text = std::move(piece),
+            .ms = ms_between(last_event_, now),
+            .special = r_.codec.is_special(id)}});
         last_event_ = now;
         state_ = State::decode;
         if (reason) {

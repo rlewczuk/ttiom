@@ -93,10 +93,10 @@ public:
     FakeRecord record() const;  // a copy, from any thread
     void release_hang();        // ends a fake.hang_at_step block, and every later one; from any thread
 
-    static constexpr std::int32_t vocab = 259;
-    // The row at position p fed token x, after g samples since the last reset: byte ids
-    // (h >> 40) · 2^-24 · 16 − 8, h = splitmix64 chained over (salt, p, x, id); ids 0 and 2 −30; id 1 +30 when
-    // eos_after >= 0 and g >= eos_after, else −30; `tie` rounds every value to an integer. row.size() == vocab.
+    static constexpr std::int32_t vocab = ByteCodec::vocab;
+    // The row at position p fed token x, after g samples since the last reset: byte ids 3..258
+    // (h >> 40) · 2^-24 · 16 − 8, h = splitmix64 chained over (salt, p, x, id); ids 0, 2 and 259..265 −30; id 1 +30
+    // when eos_after >= 0 and g >= eos_after, else −30; `tie` rounds every value to an integer. row.size() == vocab.
     static void logits(
         std::uint64_t salt,
         std::int64_t eos_after,

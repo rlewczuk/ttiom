@@ -24,15 +24,15 @@ struct PromptRejection {
 struct PromptCheck {
     std::vector<std::int32_t> ids;  // the prompt's tokens when it passes
     std::optional<PromptRejection> rejection;
-    double tokenize_ms = 0;  // the encode's, 0 for a tokens prompt
+    double tokenize_ms = 0;  // the encoding's, 0 for a tokens prompt
 };
 
 // Whether a request's rejection with `code` writes a stderr `error` beside its final: every code but
 // context_length_exceeded, which is a final only (docs/ENGINE-JSONL.md § Error codes).
 inline bool has_stderr_error(protocol::ErrorCode code) { return code != protocol::ErrorCode::context_length_exceeded; }
 
-// Encodes a text prompt, checks the ids against info.vocab and N against `limit` (L); never throws for a bad prompt
-// (an exception from encode is a bad_request naming the field).
+// Encodes a text or parts prompt, checks the ids against info.vocab and N against `limit` (L); never throws for a bad
+// prompt (an exception from encode is a bad_request naming the field).
 PromptCheck check_prompt(const protocol::Prompt&, const Codec&, const ModelInfo&, std::int64_t limit);
 
 }  // namespace ttiom::engine::detail

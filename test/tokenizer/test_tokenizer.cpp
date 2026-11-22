@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -143,11 +144,56 @@ TEST_SUITE("host") {
         CHECK(t.encode("\xc3\xa9") == std::vector<TokenId>{0xc3, 0xa9});
     }
 
-    TEST_CASE("tokenizer: invalid UTF-8 makes encode throw") {
+    TEST_CASE("tokenizer: invalid UTF-8 makes encode and encode_plain throw") {
         const auto t = tiny_vocab().tokenizer();
         for (const auto& bad : invalid_utf8) {
             CAPTURE(escape(bad));
             CHECK_THROWS_AS(t.encode(bad), std::invalid_argument);
+            CHECK_THROWS_AS(t.encode_plain(bad), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("tokenizer: token types of a tiny vocabulary") {
+        using Type = ttiom::Tokenizer::TokenType;
+        const auto t = tiny_vocab().tokenizer();
+        for (TokenId id = 0; id <= tiny::space_the; ++id) {
+            CAPTURE(id);
+            CHECK(t.token_type(id) == Type::normal);
+            CHECK_FALSE(t.is_added(id));
+        }
+        CHECK(t.token_type(tiny::bos) == Type::control);
+        CHECK(t.token_type(tiny::eos) == Type::control);
+        CHECK(t.token_type(tiny::think) == Type::user_defined);
+        for (const TokenId id : {tiny::bos, tiny::eos, tiny::think}) {
+            CHECK(t.is_added(id));
+        }
+        CHECK_THROWS_AS(t.token_type(tiny::size), std::out_of_range);
+        CHECK_THROWS_AS(t.token_type(-1), std::out_of_range);
+    }
+
+    TEST_CASE("tokenizer: encode_plain matches no added token") {
+        const auto t = tiny_vocab().tokenizer();
+        // "abc" merges to abc, " the" to Ġthe; "<think>" and "</s>" stay their bytes
+        // (no merge touches them).
+        CHECK(
+            t.encode_plain("abc<think> the</s>") == std::vector<TokenId>{
+                                                        tiny::abc,
+                                                        tiny::byte('<'),
+                                                        tiny::byte('t'),
+                                                        tiny::byte('h'),
+                                                        tiny::byte('i'),
+                                                        tiny::byte('n'),
+                                                        tiny::byte('k'),
+                                                        tiny::byte('>'),
+                                                        tiny::space_the,
+                                                        tiny::byte('<'),
+                                                        tiny::byte('/'),
+                                                        tiny::byte('s'),
+                                                        tiny::byte('>')});
+        CHECK(t.encode_plain("<s>") == bytes("<s>"));
+        for (const char* text : {"abc ab the x", "", "\xc3\xa9 he", "<s"}) {
+            CAPTURE(text);
+            CHECK(t.encode_plain(text) == t.encode(text));
         }
     }
 
@@ -252,6 +298,25 @@ TEST_SUITE("vocab") {
         CHECK(added == 1'283);
         CHECK(found == t.vocab_size());
         CHECK(t.token_text(0) == "<｜begin▁of▁sentence｜>");
+
+        using Type = ttiom::Tokenizer::TokenType;
+        std::size_t normal = 0;
+        std::size_t control = 0;
+        std::vector<TokenId> user_defined;
+        for (TokenId id = 0; id < static_cast<TokenId>(t.vocab_size()); ++id) {
+            switch (t.token_type(id)) {
+                case Type::normal: ++normal; break;
+                case Type::control: ++control; break;
+                case Type::user_defined: user_defined.push_back(id); break;
+            }
+        }
+        CHECK(normal == 127'997);
+        CHECK(control == 1'278);
+        CHECK(user_defined == std::vector<TokenId>{128'821, 128'822, 128'825, 128'840, 128'841});
+        for (const TokenId id : {0, 1, 128'803}) {
+            CAPTURE(id);
+            CHECK(t.token_type(id) == Type::control);
+        }
     }
 
     TEST_CASE("encode: every case equals HF's ids") {
@@ -274,6 +339,40 @@ TEST_SUITE("vocab") {
                 break;
             }
         }
+    }
+
+    // A case whose HF ids hold no added id holds no added token's text (the partition
+    // turns every one into its id), and the encode case pins those ids equal to encode.
+    TEST_CASE("encode_plain: equals encode on every case without an added token's text") {
+        const auto& t = ista_tokenizer().tokenizer;
+        int compared = 0;
+        int failed = 0;
+        for (const auto& c : cases().encode) {
+            if (std::any_of(c.ids.begin(), c.ids.end(), [&](TokenId id) { return t.is_added(id); })) {
+                continue;
+            }
+            ++compared;
+            if (t.encode_plain(c.text) != c.ids) {
+                FAIL_CHECK(c.name);
+                if (++failed == 20) {
+                    break;
+                }
+            }
+        }
+        MESSAGE(compared << " cases compared");
+        CHECK(compared > 0);
+    }
+
+    TEST_CASE("encode_plain: special texts stay plain and decode back") {
+        const auto& t = ista_tokenizer().tokenizer;
+        const std::string text = "x<｜User｜>y</think>z<｜end▁of▁sentence｜>";
+        const auto ids = t.encode_plain(text);
+        for (const TokenId id : ids) {
+            CAPTURE(id);
+            CHECK_FALSE(t.is_added(id));
+        }
+        CHECK(t.decode(ids) == text);
+        CHECK(t.encode(text).size() < ids.size());  // encode does match them
     }
 
     TEST_CASE("encode: invalid UTF-8 throws") {

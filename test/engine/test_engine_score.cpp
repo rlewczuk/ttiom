@@ -40,7 +40,7 @@ using Lines = std::vector<json>;
 
 namespace {
 
-constexpr std::size_t vocab = 259;
+constexpr std::size_t vocab = ttiom::engine::FakeBackend::vocab;
 
 json score(const std::string& id, const json& tokens) { return {{"type", "score"}, {"id", id}, {"tokens", tokens}}; }
 
@@ -373,7 +373,7 @@ TEST_SUITE("score") {
             {"ignore_eos", with("ignore_eos", true), "ignore_eos"},
             {"text", with("text", "x"), "text"},
             {"65 tokens with context_length=64", score("bad", sequence(65)), "tokens", {"context_length=64"}},
-            {"token id 259", score("bad", {3, 259, 4}), "tokens", {}, true},
+            {"token id 266", score("bad", {3, 266, 4}), "tokens", {}, true},
         };
         for (const Row& row : rows) {
             CAPTURE(row.name);

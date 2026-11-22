@@ -90,7 +90,9 @@ void FakeBackend::logits(
     }
     const std::uint64_t base =
         splitmix64(splitmix64(splitmix64(salt) ^ static_cast<std::uint64_t>(p)) ^ static_cast<std::uint64_t>(x));
-    for (std::int32_t id = 3; id < vocab; ++id) {
+    constexpr std::int32_t first_byte = 3;
+    constexpr std::int32_t end_byte = first_byte + 256;
+    for (std::int32_t id = first_byte; id < end_byte; ++id) {
         const std::uint64_t h = splitmix64(base ^ static_cast<std::uint64_t>(id));
         // 24 bits times 2^-20 minus 8: exact in fp32.
         const float v = static_cast<float>(static_cast<double>(h >> 40) * 0x1p-24 * 16 - 8);
@@ -99,6 +101,7 @@ void FakeBackend::logits(
     row[0] = -30.0f;
     row[1] = eos_after >= 0 && g >= static_cast<std::uint64_t>(eos_after) ? 30.0f : -30.0f;
     row[2] = -30.0f;
+    std::fill(row.begin() + end_byte, row.end(), -30.0f);  // the chat template's special tokens
 }
 
 ModelInfo FakeBackend::info() const {

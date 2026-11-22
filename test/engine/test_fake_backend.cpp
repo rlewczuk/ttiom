@@ -96,7 +96,7 @@ struct RecordingNotices final : ttiom::engine::Notices {
     }
 };
 
-constexpr std::size_t vocab = 259;
+constexpr std::size_t vocab = ttiom::engine::ByteCodec::vocab;
 const Sampling greedy{.temperature = 0.0f};
 using dense_sampling = ttiom::dense::Sampling;
 
@@ -163,10 +163,10 @@ TEST_SUITE("seam") {
         CHECK_THROWS_AS((void)ttiom::engine::make_device_backend(config, notices), DeviceError);
     }
 
-    TEST_CASE("fake info: 259 ids, BOS 0, EOS 1, max_context from context_length; a ByteCodec") {
+    TEST_CASE("fake info: 266 ids, BOS 0, EOS 1, max_context from context_length; a ByteCodec") {
         const Fake f({"context_length=64"});
         const auto info = f->info();
-        CHECK(info.vocab == 259);
+        CHECK(info.vocab == 266);
         CHECK(info.bos == 0);
         CHECK(info.eos == 1);
         CHECK(info.max_context == 64);
@@ -182,8 +182,11 @@ TEST_SUITE("seam") {
         CHECK(row[0] == -30.0f);
         CHECK(row[1] == -30.0f);
         CHECK(row[2] == -30.0f);
-        for (std::size_t id = 3; id < vocab; ++id) {
+        for (std::size_t id = 3; id < 259; ++id) {
             CHECK((row[id] >= -8.0f && row[id] < 8.0f));
+        }
+        for (std::size_t id = 259; id < vocab; ++id) {  // the chat template's special tokens
+            CHECK(row[id] == -30.0f);
         }
         CHECK(expected_row(7, 3, false, 5, 100, 2)[1] == -30.0f);
         CHECK(expected_row(7, 3, false, 5, 100, 3)[1] == 30.0f);
@@ -192,7 +195,7 @@ TEST_SUITE("seam") {
         for (std::size_t id = 0; id < vocab; ++id) {
             CHECK(tied[id] == std::round(row[id]));
         }
-        Row short_row(258);
+        Row short_row(vocab - 1);
         CHECK_THROWS_AS(FakeBackend::logits(7, -1, false, 5, 100, 0, short_row), std::invalid_argument);
     }
 

@@ -42,7 +42,7 @@ std::runtime_error bad_vocab(const gguf::Reader& shard, const std::string& reaso
 
 struct Tokenizer::Impl {
     Vocab vocab;
-    std::vector<bool> added;
+    std::vector<TokenType> types;
     std::vector<std::string> bytes;  // what each token stands for
     TokenId bos = 0;
     TokenId eos = 0;
@@ -74,13 +74,13 @@ Tokenizer::Tokenizer(const gguf::Reader& shard) {
     }
 
     vocab.text_to_id.reserve(n);
-    impl->added.resize(n);
+    impl->types.resize(n);
     for (std::size_t id = 0; id < n; ++id) {
         if (!vocab.text_to_id.emplace(vocab.id_to_text[id], static_cast<TokenId>(id)).second) {
             throw bad_vocab(shard, "token " + std::to_string(id) + " repeats an earlier token's text");
         }
         if (types[id] == TYPE_CONTROL || types[id] == TYPE_USER_DEFINED) {
-            impl->added[id] = true;
+            impl->types[id] = types[id] == TYPE_CONTROL ? TokenType::control : TokenType::user_defined;
             vocab.special_ids.push_back(static_cast<TokenId>(id));
         } else if (types[id] != TYPE_NORMAL) {
             throw bad_vocab(shard, "token " + std::to_string(id) + " has type " + std::to_string(types[id]));
@@ -122,7 +122,7 @@ Tokenizer::Tokenizer(const gguf::Reader& shard) {
     for (std::size_t id = 0; id < n; ++id) {
         const std::string& text = vocab.id_to_text[id];
         std::string& out = impl->bytes[id];
-        if (!impl->added[id]) {
+        if (impl->types[id] == TokenType::normal) {
             try {
                 for (std::size_t offset = 0; offset < text.size();) {
                     out += static_cast<char>(
@@ -151,14 +151,7 @@ Tokenizer::Tokenizer(Tokenizer&&) noexcept = default;
 Tokenizer& Tokenizer::operator=(Tokenizer&&) noexcept = default;
 
 std::vector<TokenId> Tokenizer::encode(std::string_view text) const {
-    for (std::size_t offset = 0; offset < text.size();) {
-        const std::size_t at = offset;
-        try {
-            tokenizer_detail::unicode_cpt_from_utf8(text, offset);
-        } catch (const std::invalid_argument&) {
-            throw std::invalid_argument("Tokenizer::encode: invalid UTF-8 at byte " + std::to_string(at));
-        }
-    }
+    tokenizer_detail::check_utf8(text, "Tokenizer::encode");
 
     std::forward_list<fragment_buffer_variant> fragments;
     fragments.emplace_front(0, static_cast<std::int64_t>(text.size()));
@@ -174,6 +167,13 @@ std::vector<TokenId> Tokenizer::encode(std::string_view text) const {
                 text.substr(static_cast<std::size_t>(fragment.offset), static_cast<std::size_t>(fragment.length)), ids);
         }
     }
+    return ids;
+}
+
+std::vector<TokenId> Tokenizer::encode_plain(std::string_view text) const {
+    tokenizer_detail::check_utf8(text, "Tokenizer::encode_plain");
+    std::vector<TokenId> ids;
+    tokenizer_detail::llm_tokenizer_bpe_session(impl_->vocab).tokenize(text, ids);
     return ids;
 }
 
@@ -219,10 +219,12 @@ std::string_view Tokenizer::token_text(TokenId id) const {
     return impl_->vocab.id_to_text[static_cast<std::size_t>(id)];
 }
 
-bool Tokenizer::is_added(TokenId id) const {
+Tokenizer::TokenType Tokenizer::token_type(TokenId id) const {
     impl_->check_id(id);
-    return impl_->added[static_cast<std::size_t>(id)];
+    return impl_->types[static_cast<std::size_t>(id)];
 }
+
+bool Tokenizer::is_added(TokenId id) const { return token_type(id) != TokenType::normal; }
 
 std::optional<TokenId> Tokenizer::find(std::string_view text) const {
     const TokenId id = impl_->vocab.text_to_token(text);

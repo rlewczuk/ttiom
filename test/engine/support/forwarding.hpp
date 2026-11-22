@@ -43,6 +43,9 @@ public:
         }
         return bytes_.encode(text);
     }
+    std::vector<std::int32_t> encode_plain(std::string_view text) const override { return bytes_.encode_plain(text); }
+    std::optional<std::int32_t> special(std::string_view text) const override { return bytes_.special(text); }
+    bool is_special(std::int32_t id) const override { return bytes_.is_special(id); }
     std::unique_ptr<ttiom::engine::PieceDecoder> decoder() const override { return bytes_.decoder(); }
 
     // True once an encode is blocked on the marker; false after the timeout.

@@ -48,7 +48,7 @@ using Row = std::vector<float>;
 
 namespace {
 
-constexpr std::size_t vocab = 259;
+constexpr std::size_t vocab = ttiom::engine::FakeBackend::vocab;
 
 struct Quiet final : ttiom::engine::Notices {
     void warning(std::string_view, std::string_view) override {}

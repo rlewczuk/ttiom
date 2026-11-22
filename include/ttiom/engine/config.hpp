@@ -35,8 +35,12 @@ struct CpuTopology {
     std::vector<std::vector<int>> cores;  // each core's logical CPUs ascending; cores by first CPU
 };
 
-// /sys/devices/system/cpu/cpu*/topology/thread_siblings_list of the online CPUs.
+// /sys/devices/system/cpu/cpu*/topology/thread_siblings_list of the online CPUs, limited to the process's
+// affinity mask (sched_getaffinity; unfiltered when that call fails).
 CpuTopology read_cpu_topology();
+
+// The CPUs of `topology` that are in `allowed`; cores left without a CPU are dropped, the order is kept.
+CpuTopology mask_cpu_topology(const CpuTopology& topology, const std::vector<int>& allowed);
 
 struct ConfigOptions {
     bool fake = false;                         // --fake-backend: the fake.* keys exist, model_dir may be empty

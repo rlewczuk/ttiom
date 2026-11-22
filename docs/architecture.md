@@ -155,7 +155,7 @@ class EngramHook : public Hook {
 
 ## 2. Threads and cores
 
-The Ryzen 9 9950X has one NUMA node and two CCDs of 8 cores with 32 MiB of L3 each. Logical CPUs 0–7 are CCD0's cores and 8–15 CCD1's; the SMT sibling of CPU n is n + 16. The engine reads the topology at startup (`/sys/devices/system/cpu/cpu*/topology/{core_id,thread_siblings_list}`) and derives the defaults below by rule; on this machine the rule gives the CPU IDs shown.
+The Ryzen 9 9950X has one NUMA node and two CCDs of 8 cores with 32 MiB of L3 each. Logical CPUs 0–7 are CCD0's cores and 8–15 CCD1's; the SMT sibling of CPU n is n + 16. The engine reads the topology at startup (`/sys/devices/system/cpu/cpu*/topology/{core_id,thread_siblings_list}`), limits it to the CPUs of its affinity mask (`sched_getaffinity`), and derives the defaults below by rule; on this machine, unpinned, the rule gives the CPU IDs shown. Under `taskset -c 0-7,16-23` (`ttiom-eval --cores 8`) it gives step CPU 0, `host.cpus` "2-7", `threads.aux_cpus` "16,18-23" and `reader.cpus`/`engram.cpus` "1,17".
 
 | Thread or pool | Count | CPUs (this machine; rule) | Spin or block | Waits on | Config key |
 |---|---|---|---|---|---|

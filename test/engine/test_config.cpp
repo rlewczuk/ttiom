@@ -345,6 +345,31 @@ TEST_SUITE("config") {
         CHECK(t.get_string("engram.cpus") == "3");
     }
 
+    TEST_CASE("mask_cpu_topology keeps the affinity mask's CPUs") {
+        std::vector<int> mask;
+        for (int c = 0; c < 8; ++c) {
+            mask.push_back(c);
+            mask.push_back(c + 16);
+        }
+        const CpuTopology masked = ttiom::engine::mask_cpu_topology(smt16(), mask);
+        REQUIRE(masked.cores.size() == 8);
+        for (int c = 0; c < 8; ++c) {
+            CHECK(masked.cores[c] == std::vector<int>{c, c + 16});
+        }
+        const CpuTopology partial = ttiom::engine::mask_cpu_topology(smt16(), {0, 1, 17});
+        CHECK(partial.cores == std::vector<std::vector<int>>{{0}, {1, 17}});
+
+        ConfigOptions o = options();  // `taskset -c 0-7,16-23` on this machine
+        o.topology = masked;
+        Config m(o);
+        m.finish();
+        CHECK(m.get_int("threads.step_cpu") == 0);
+        CHECK(m.get_string("host.cpus") == "2-7");
+        CHECK(m.get_string("threads.aux_cpus") == "16,18-23");
+        CHECK(m.get_string("reader.cpus") == "1,17");
+        CHECK(m.get_string("engram.cpus") == "1,17");
+    }
+
     TEST_CASE("reader.* keys: defaults and checks") {
         const Config c = with_sets({});
         CHECK(c.value("reader.depth") == "auto");

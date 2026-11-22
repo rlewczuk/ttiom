@@ -71,11 +71,50 @@ def _machine_line(name: str, m: dict) -> str:
     )
 
 
+def memory(session: Session, name: str) -> dict | None:
+    """The memory objects of config `name`'s engine runs folded: the max peaks, the first run's ledger total, the
+    ledger ratio farthest from 1, any OOM kill, cap_honoured false if any is, else null if any is, else true."""
+    runs = [r.memory for r in session.records if r.name == name and r.memory is not None]
+    if not runs:
+        return None
+
+    def peak(key: str):
+        return max((r[key] for r in runs if r[key] is not None), default=None)
+
+    ratios = [r["ledger_ratio"] for r in runs if r["ledger_ratio"] is not None]
+    honoured = [r["cap_honoured"] for r in runs]
+    return {
+        "cap_bytes": runs[0]["cap_bytes"],
+        "memory_max": runs[0]["memory_max"],
+        "peak_rss": peak("peak_rss"),
+        "peak_anon": peak("peak_anon"),
+        "ledger_total": runs[0]["ledger_total"],
+        "ledger_ratio": max(ratios, key=lambda x: abs(x - 1), default=None),
+        "oom_killed": any(r["oom_killed"] for r in runs),
+        "cap_honoured": False if False in honoured else None if None in honoured else True,
+        "per_run": runs,
+    }
+
+
+def _memory_line(name: str, m: dict) -> str:
+    def gib(value) -> str:
+        return "n/a" if value is None else f"{value / 2**30:.1f} GiB"
+
+    share = "n/a" if m["peak_rss"] is None or not m["cap_bytes"] else f"{100 * m['peak_rss'] / m['cap_bytes']:.1f}%"
+    ratio = "n/a" if m["ledger_ratio"] is None else f"{m['ledger_ratio']:.3f}"
+    honoured = "n/a" if m["cap_honoured"] is None else str(m["cap_honoured"]).lower()
+    return (
+        f"- memory {name}: cap {gib(m['cap_bytes'])}, peak RSS {gib(m['peak_rss'])} ({share} of cap), "
+        f"peak anon {gib(m['peak_anon'])}, ledger ratio {ratio}, OOM {str(m['oom_killed']).lower()}, "
+        f"cap honoured {honoured}"
+    )
+
+
 def write_report(session: Session, configs: list[dict], headline: dict, table: list[str]) -> dict:
     """configs: [{name, config, results}]; headline: the history line's numbers; table: the kind's summary.md lines.
     Commits come from the first engine run's config event. Returns the summary."""
     build = session.records[0].config["build"]
-    configs = [{**c, "machine": machine(session, c["name"])} for c in configs]
+    configs = [{**c, "machine": machine(session, c["name"]), "memory": memory(session, c["name"])} for c in configs]
     summary = {
         "kind": session.kind,
         "started": session.started.isoformat(),
@@ -103,6 +142,7 @@ def write_report(session: Session, configs: list[dict], headline: dict, table: l
         f"- overrides: {' '.join(session.overrides) or 'none'}",
         f"- engine: `{summary['engine_cmd']}`",
         *(_machine_line(c["name"], c["machine"]) for c in configs if c["machine"] is not None),
+        *(_memory_line(c["name"], c["memory"]) for c in configs if c["memory"] is not None),
         "",
         *table,
     ]

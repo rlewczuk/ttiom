@@ -1,4 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
+import os
+import shlex
 import sys
 from pathlib import Path
 
@@ -108,3 +110,30 @@ def marker_head(marker: Path) -> str:
 def quiet_machine(monkeypatch):
     """hygiene.check always quiet, with no busy process, so --cold tests do not depend on the machine's load."""
     monkeypatch.setattr(hygiene, "check", lambda proc=None, sys=None, pid=None: hygiene.Check(True, {}, []))
+
+
+# The systemd tools of the scope runner, as /bin/sh shims in $DIR first on PATH. Each appends its argv to $DIR/calls.
+SYSTEMD_SHIMS = {
+    "systemd-run": 'while [ $# -gt 0 ]; do a=$1; shift; [ "$a" = -- ] && exec "$@"; done\nexit 1\n',
+    "systemctl": 'for a in "$@"; do\n    [ "$a" = show ] && { cat "$d/show"; exit "$(cat "$d/show_rc")"; }\ndone\n',
+    "journalctl": 'cat "$d/journal"\n',
+}
+
+
+@pytest.fixture
+def fake_systemd(tmp_path, monkeypatch) -> Path:
+    """systemd-run (execs the command after --), systemctl and journalctl shimmed first on PATH. Returns their
+    directory, where `show` (systemctl show's stdout), `show_rc` (its exit code) and `journal` (journalctl's stdout)
+    set the answers and `calls` logs every call's argv."""
+    d = tmp_path / "systemd"
+    d.mkdir()
+    (d / "show").write_text("Result=success\nActiveState=inactive\n")
+    (d / "show_rc").write_text("0\n")
+    (d / "journal").write_text("")
+    (d / "calls").write_text("")
+    for name, body in SYSTEMD_SHIMS.items():
+        shim = d / name
+        shim.write_text(f'#!/bin/sh\nd={shlex.quote(str(d))}\necho "{name} $*" >> "$d/calls"\n{body}')
+        shim.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{d}{os.pathsep}{os.environ['PATH']}")
+    return d

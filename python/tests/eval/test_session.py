@@ -5,18 +5,34 @@ import datetime
 import time
 import types
 
+import pytest
+
 from ttiom.eval import cli, runs
-from ttiom.eval.runs import LOCK_WAIT_S, Session, claim_dir
+from ttiom.eval.runs import Session, claim_dir, lock_wait_s
 
 from .conftest import EXIT_1, NO_FILL_HEAD, SILENT, write_stub
 
 
-def test_budget_adds_the_lock_waits_outside_fake():
+def test_budget_adds_the_lock_waits_outside_fake(monkeypatch):
+    monkeypatch.delenv("TTIOM_DEVICE_WAIT", raising=False)
     device = Session("speed", cli.parser().parse_args(["speed", "--model-dir", "/m", "--out", "/o"]))
     fake = Session("speed", cli.parser().parse_args(["speed", "--fake", "--out", "/o", "--timeout", "7"]))
-    assert (device.timeout_s, device.budget_s()) == (3600, 3600 + LOCK_WAIT_S)
-    assert LOCK_WAIT_S == 1200
+    assert (device.timeout_s, device.budget_s()) == (3600, 3600 + 1200)
     assert fake.budget_s() == 7
+    monkeypatch.setenv("TTIOM_DEVICE_WAIT", "1800")
+    assert device.budget_s() == 3600 + 3600
+    assert fake.budget_s() == 7
+
+
+def test_lock_wait_s(monkeypatch):
+    monkeypatch.delenv("TTIOM_DEVICE_WAIT", raising=False)
+    assert lock_wait_s() == 1200
+    monkeypatch.setenv("TTIOM_DEVICE_WAIT", "1800")
+    assert lock_wait_s() == 3600
+    for bad in ("0", "x", "", "-5", "07"):
+        monkeypatch.setenv("TTIOM_DEVICE_WAIT", bad)
+        with pytest.raises(ValueError):
+            lock_wait_s()
 
 
 def _speed(tmp_path, monkeypatch, engine, *extra) -> int:

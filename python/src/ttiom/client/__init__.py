@@ -112,10 +112,15 @@ def build_command(
     device_run=True,
     timeout_s=None,
     log_dir=None,
+    scope_unit=None,
+    memory_max=None,
+    cpus=None,
 ) -> list[str]:
-    """The argv Engine runs: [device-run --device --ram [--timeout S] --] ENGINE [--model-dir D] [--config F]
-    [--set K=V]... [--fake-backend]. With fake, neither device-run nor a Model Directory. log_dir is Engine's and
-    does not change the argv."""
+    """The argv Engine runs: [device-run --device --ram [--timeout S] --] [SCOPE] [taskset -c CPUS] ENGINE
+    [--model-dir D] [--config F] [--set K=V]... [--fake-backend]. With fake, neither device-run nor a Model Directory.
+    With scope_unit, SCOPE is `systemd-run --user --scope --quiet --unit=<scope_unit> -p MemoryMax=<memory_max> --`:
+    the engine alone in a memory-capped user scope (systemd-run and taskset exec in place, so the engine keeps the
+    PID device-run started). log_dir is Engine's and does not change the argv."""
     root = _repo_root()
     argv = []
     if not fake and device_run:
@@ -125,6 +130,13 @@ def build_command(
                 raise ValueError(f"timeout_s {timeout_s!r}: device-run takes a positive integer of seconds")
             argv += ["--timeout", str(timeout_s)]
         argv.append("--")
+    if scope_unit is not None:
+        if type(memory_max) is not int or memory_max < 1:
+            raise ValueError(f"memory_max {memory_max!r}: a scope takes a positive integer of bytes")
+        argv += ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope_unit}", "-p", f"MemoryMax={memory_max}"]
+        argv.append("--")
+    if cpus is not None:
+        argv += ["taskset", "-c", str(cpus)]
     argv.append(str(engine if engine is not None else root / "build" / "ttiom"))
     if not fake:
         argv += ["--model-dir", str(model_dir if model_dir is not None else paths.model_dir())]
@@ -166,6 +178,9 @@ class Engine:
         device_run=True,
         timeout_s=None,
         log_dir=None,
+        scope_unit=None,
+        memory_max=None,
+        cpus=None,
     ):
         self.cmd = build_command(
             model_dir,
@@ -175,6 +190,9 @@ class Engine:
             fake=fake,
             device_run=device_run,
             timeout_s=timeout_s,
+            scope_unit=scope_unit,
+            memory_max=memory_max,
+            cpus=cpus,
         )
         # stderr events, unparsable lines, and stdout events of no outstanding request or of an abandoned one
         self.events: list[dict] = []

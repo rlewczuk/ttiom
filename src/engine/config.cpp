@@ -2,9 +2,12 @@
 
 #include "ttiom/engine/config.hpp"
 
+#include <sched.h>
+
 #include <algorithm>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <sstream>
@@ -347,7 +350,32 @@ CpuTopology read_cpu_topology() {
     }
     CpuTopology t;
     t.cores.assign(cores.begin(), cores.end());  // std::set orders the vectors by their first CPU
-    return t;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    if (sched_getaffinity(0, sizeof set, &set) != 0) {
+        return t;
+    }
+    std::vector<int> allowed;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (CPU_ISSET(cpu, &set)) {
+            allowed.push_back(cpu);
+        }
+    }
+    return mask_cpu_topology(t, allowed);
+}
+
+CpuTopology mask_cpu_topology(const CpuTopology& topology, const std::vector<int>& allowed) {
+    const std::set<int> is_allowed(allowed.begin(), allowed.end());
+    CpuTopology masked;
+    for (const auto& core : topology.cores) {
+        std::vector<int> kept;
+        std::copy_if(
+            core.begin(), core.end(), std::back_inserter(kept), [&](int cpu) { return is_allowed.count(cpu) != 0; });
+        if (!kept.empty()) {
+            masked.cores.push_back(std::move(kept));
+        }
+    }
+    return masked;
 }
 
 Config::Config(const ConfigOptions& options) : fake_(options.fake) {

@@ -126,6 +126,10 @@ _Avoid_: job, session
 A harness's multi-turn thread, spread over many Requests; the server does not track it.
 _Avoid_: session, chat
 
+**Output Constraint**:
+The grammar a Request's output must follow after its reasoning: a tool-call block, a JSON value, or both as alternatives.
+_Avoid_: guided decoding, structured output
+
 ### Quality
 
 **Teacher**:

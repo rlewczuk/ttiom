@@ -23,3 +23,15 @@ The HTTP server runs one thread per connection with blocking OpenSSL reads and w
 _Issue: 003-SERVER_
 
 The server sends a rendered prompt as `parts`: plain strings that the engine encodes without special-token parsing, and explicit special-token items; the engine flags control tokens in its output. A user message or tool result containing `<｜end▁of▁sentence｜>` or `<｜User｜>` (this repository has such files) stays text, and the server reads `</think>`, DSML markers and EOS only from flagged tokens. Rejected: flat `text` scanned for special tokens (template injection, as in ds4) and a tokenizer in the server.
+
+## The engine runs a server-built grammar and knows no chat format
+
+_Issue: 003-SERVER/CONSTRAINED-DECODING_
+
+Constrained decoding has to cover DSML tool calls (declared names, typed arguments, one or several invokes) as well as JSON Schema output, and it has to start after the reasoning. So the server builds one grammar per Request (JSON Schema converted, the DSML block, the free reasoning up to `</think>`) and sends it as `generate.grammar` in protocol 3. The engine only compiles and matches it, which keeps chat formatting out of the engine, as "HTTP serving lives in a separate C++ server process" intends. Rejected: a JSON Schema field with a start trigger (it cannot express tool calls), and DSML or mode knowledge in the engine.
+
+## Our own minimal grammar engine, no vendored grammar library
+
+_Issue: 003-SERVER/CONSTRAINED-DECODING_
+
+The engine needs only a small GBNF-like matcher over bytes and special tokens, with a per-token mask built from a vocabulary byte trie. Decode runs at about 10 tok/s, so a mask of a few ms hardly matters, and there are no JIT or precomputed masks unless a profile shows a need. We write it in C++ ourselves and may adapt license-compatible code (such as llama.cpp's, MIT) if it brings few dependencies. Rejected: llguidance and outlines-core (Rust: no languages beyond C/C++ in the build), and XGrammar (a universal engine with its own dependencies, more than the project needs).

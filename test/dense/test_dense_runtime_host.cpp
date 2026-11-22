@@ -187,7 +187,14 @@ struct FakeStage : ttiom::dense::Stage {
 struct FakeRouter : ttiom::dense::RouterStage {
     FakeRouter(Calls& calls, bool real) : calls(calls), real(real) {}
     void run(int layer) override { calls[{layer, real}].insert("router"); }
-    void pick(int layer, std::span<const float>, int, std::span<std::int32_t>, std::span<float>) override {
+    void pick(
+        int layer,
+        std::span<const float>,
+        int,
+        std::span<std::int32_t>,
+        std::span<float>,
+        std::span<std::int32_t>,
+        std::span<float>) override {
         calls[{layer, real}].insert("pick");
     }
     Calls& calls;
@@ -234,7 +241,7 @@ Calls drive(bool has_top, const std::set<int>& weighted, bool identity_stages) {
         stages.attention(L).run(L);
         stages.hc_ffn(L).run(L);
         stages.router(L).run(L);
-        stages.router(L).pick(L, {}, 1, picks, weights);
+        stages.router(L).pick(L, {}, 1, picks, weights, {}, {});
         stages.shared_expert(L).run(L);
         stages.ffn_add(L).run(L);
         stages.ffn_hc_post(L).run(L);

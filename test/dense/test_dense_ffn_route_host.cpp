@@ -7,10 +7,12 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -207,4 +209,63 @@ TEST_CASE("route_rows: sizes that do not fit throw std::invalid_argument") {
     const std::vector<float> wide(kWidth + 1, 0.0f);
     CHECK_THROWS_AS(route_rows(s.data, 2, wide, kParams, picks, weights), std::invalid_argument);
     CHECK_THROWS_AS(route_rows(s.data, 2, std::span(bias).first(5), kParams, picks, weights), std::invalid_argument);
+}
+
+TEST_CASE("route_rows: alternates (M = 12) leave picks and weights bitwise as M = k; ranks 7-12 by a full sort") {
+    // Scores and bias on a coarse grid, so many biased scores tie and the lower-id rule decides.
+    std::mt19937 rng(20261122);
+    std::uniform_int_distribution<int> grid(0, 7);
+    const int rows = 32;
+    Staging s(rows);
+    std::vector<float> bias(kExperts);
+    for (float& b : bias) {
+        b = 0.25f * static_cast<float>(grid(rng) % 3);
+    }
+    for (int r = 0; r < rows; ++r) {
+        for (int id = 0; id < kExperts; ++id) {
+            s.score(r, id) = 0.125f * static_cast<float>(1 + grid(rng));
+        }
+    }
+    const Routed plain = route(s, bias);
+    constexpr int kAlt = 6;
+    std::vector<std::int32_t> picks(plain.picks.size(), -1), alts(static_cast<std::size_t>(rows) * kAlt, -1);
+    std::vector<float> weights(plain.weights.size(), -1.0f), alt_w(alts.size(), -1.0f);
+    route_rows(s.data, rows, bias, kParams, picks, weights, alts, alt_w);
+    CHECK(picks == plain.picks);
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        CHECK(std::bit_cast<std::uint32_t>(weights[i]) == std::bit_cast<std::uint32_t>(plain.weights[i]));
+    }
+    for (int r = 0; r < rows; ++r) {
+        CAPTURE(r);
+        std::vector<int> order(kExperts);
+        for (int id = 0; id < kExperts; ++id) {
+            order[static_cast<std::size_t>(id)] = id;
+        }
+        const auto biased = [&](int id) { return s.score(r, id) + bias[static_cast<std::size_t>(id)]; };
+        std::sort(order.begin(), order.end(), [&](int a, int b) {
+            return biased(a) > biased(b) || (biased(a) == biased(b) && a < b);
+        });
+        float sum = 0.0f;
+        for (int j = 0; j < kParams.k; ++j) {
+            CHECK(picks[(static_cast<std::size_t>(r) * kParams.k) + j] == order[static_cast<std::size_t>(j)]);
+            sum += s.score(r, order[static_cast<std::size_t>(j)]);
+        }
+        for (int j = 0; j < kAlt; ++j) {
+            const int id = order[static_cast<std::size_t>(kParams.k + j)];
+            const std::size_t at = (static_cast<std::size_t>(r) * kAlt) + j;
+            CHECK(alts[at] == id);
+            const float want = s.score(r, id) / (sum + 1e-20f) * kParams.route_scale;
+            CHECK(std::bit_cast<std::uint32_t>(alt_w[at]) == std::bit_cast<std::uint32_t>(want));
+        }
+    }
+    // Alternates that do not fit: a ragged count, mismatched weights, M past the scores.
+    std::vector<std::int32_t> ragged(static_cast<std::size_t>(rows) * kAlt + 1);
+    std::vector<float> ragged_w(ragged.size());
+    CHECK_THROWS_AS(route_rows(s.data, rows, bias, kParams, picks, weights, ragged, ragged_w), std::invalid_argument);
+    CHECK_THROWS_AS(
+        route_rows(s.data, rows, bias, kParams, picks, weights, alts, std::span(alt_w).first(1)),
+        std::invalid_argument);
+    std::vector<std::int32_t> all(static_cast<std::size_t>(rows) * (kExperts - kParams.k + 1));
+    std::vector<float> all_w(all.size());
+    CHECK_THROWS_AS(route_rows(s.data, rows, bias, kParams, picks, weights, all, all_w), std::invalid_argument);
 }

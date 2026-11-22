@@ -25,4 +25,17 @@ void route_rows(
     std::span<std::int32_t> picks,
     std::span<float> weights);
 
+// The same, and rows × A alternates (A = alternates.size() / rows, k + A ≤ the scores): ranks k+1 … k+A in the
+// same order, each weighted as a pick, over the picks' sum (the skip rule's stand-ins, OFFLINE-SKIP). The picks and
+// their weights are bitwise those of the overload above. Empty spans: that overload.
+void route_rows(
+    std::span<const float> staging,
+    int rows,
+    std::span<const float> bias,
+    const RouterParams&,
+    std::span<std::int32_t> picks,
+    std::span<float> weights,
+    std::span<std::int32_t> alternates,
+    std::span<float> alternate_weights);
+
 }  // namespace ttiom::dense

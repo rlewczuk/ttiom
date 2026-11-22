@@ -32,6 +32,8 @@ struct Config {
     int chunk_tokens = 2048;  // a multiple of 32 of at least 32, and of 256 when over 256 (the indexer's score blocks)
     perf::Breakdown* breakdown = nullptr;  // run(), logits() and sample() time and count into it; outlives the stack
     int sessions = 1;  // the Sessions that share the stack's KV, 1 .. kMaxSessions (docs/architecture.md § 8.2)
+    // The router's alternates per row for MOE's skip-rule stand-ins (MoeInput::alternates), 0 .. 384 − k; 0: none.
+    int alternates = 0;
 };
 
 }  // namespace ttiom::dense

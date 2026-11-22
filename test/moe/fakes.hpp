@@ -234,7 +234,11 @@ struct Driver {
     Picks picks = default_pick;
     std::function<void(int layer)> after_route{};
     std::function<void(int layer)> after_cold{};
-    std::function<float(int row, std::size_t col)> x{};  // x of every layer; unset: 1.0
+    std::function<float(int row, std::size_t col)> x{};                  // x of every layer; unset: 1.0
+    std::function<float(int layer, std::int64_t pos, int j)> weights{};  // unset: pick_weight(j)
+    // MoeInput's alternates: alternates_n per row, alternate a's (expert, weight); none while alternates_n is 0.
+    int alternates_n = 0;
+    std::function<std::pair<int, float>(int layer, std::int64_t pos, int a)> alternate{};
     void run(dense::Mode mode, std::int64_t start_pos, int rows);
     // A step with Step's per-row fields set from `rows`; row r's picks are picks(layer, rows[r].pos, j).
     void run_rows(const std::vector<Row>& rows);

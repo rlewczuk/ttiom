@@ -528,10 +528,11 @@ TEST_CASE("MOE miss: a pick the hook skips gets no Hot entry, Cold pick, lease o
             }
         });
     d.run(Mode::Decode, 0, 1);
+    // observe and the trace see the split's true tiers (OFFLINE-SKIP Decision 1).
     CHECK(
         observed(rig, 0, 3).tiers ==
-        std::vector<Tier>{Tier::skipped, Tier::skipped, Tier::skipped, Tier::offline, Tier::offline, Tier::offline});
-    CHECK(observed(rig, 0, 3).on_device == std::vector<std::uint8_t>(kK, 0));
+        std::vector<Tier>{Tier::device, Tier::offline, Tier::offline, Tier::offline, Tier::offline, Tier::offline});
+    CHECK(observed(rig, 0, 3).on_device == std::vector<std::uint8_t>{1, 0, 0, 0, 0, 0});
     CHECK(rig.world.count("lease 3 41") == 0);
     CHECK(rig.world.count("lease 3 40") == 1);  // its other pick is not skipped
     CHECK(rig.world.count("lease 4 41") == 1);
@@ -550,6 +551,7 @@ TEST_CASE("MOE miss: a pick the hook skips gets no Hot entry, Cold pick, lease o
     CHECK(c.routed_picks == kLayers * kK);
     CHECK(c.hot_picks == kLayers - 1);
     CHECK(c.offline_picks == (kLayers * 5) - 2);
+    CHECK(c.skipped_picks == 3);  // hot + host + offline + skipped = routed
 
     ttiom::moe::detail::Access::set_skip_hook(
         *rig.step, [](const ttiom::dense::MoeInput&, std::span<Tier> t, auto) { t[1] = Tier::host; });

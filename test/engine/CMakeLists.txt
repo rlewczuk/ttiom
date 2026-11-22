@@ -193,6 +193,18 @@ ttiom_add_test(NAME engine_sessions4 COMMAND test_engine_model --test-case=sessi
 # cache), 0.1 MiB written by the case, 2.4 MiB of tt-metal's logs.
 ttiom_add_test(NAME engine_mxfp4 COMMAND test_engine_model --test-case=mxfp4
                LABEL model TIMEOUT 600 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# OFFLINE-SKIP: the skip rule on real routing; five build/ttiom runs: three Reproducible at the default cap and fill
+# (Reproducible's tiers are static: the rule at budget 0 is bitwise the rule off), two live at 16 GiB without the
+# fill (the demand bytes per decode token with and without skipping).
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram --wait 1800 --timeout 1500 -- ctest --preset model -R '^engine_skip$'
+# Budget: ≤ 15 min of device time, ≤ 8 MiB written by the case. 368.7 s of device time (2026-11-22; load 13.3 ->
+# 12.4, I/O full avg60 10.2 -> 14.3, not quiet; runs A-C 86.7, 89.9, 89.5 s with the waited fill, D 45.6 s, E 56.6 s;
+# A skipped 2,269 of 11,280 decode picks; D 418 MB of demand reads per decode token, E 806 MB; warm kernel cache).
+# 15.2 MiB counted for the case: ≈ 0.6 MiB its own lines, the rest tt-metal's generated/ logs rewritten by each of the
+# five processes (≈ 2.5 MiB each; the logs' estimate, 2.4 MiB, counts one set).
+ttiom_add_test(NAME engine_skip COMMAND test_engine_model --test-case=skip
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^engine_128k$'
 # Keeps the default cap and fill, not run at 16 GiB: its 64 prefill chunks at ≈ 65 s each there (engine_cancel's

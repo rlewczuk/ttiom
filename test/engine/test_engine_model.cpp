@@ -855,3 +855,125 @@ TEST_CASE("mxfp4") {
     check_unchanged_since(model, t0);
     dir.remove();
 }
+
+// OFFLINE-SKIP: the opt-in skip rule on real routing. A, B, C in Reproducible Mode at the default cap and fill (its
+// tiers are static, so B against C is bitwise): A skips (cold, budget 0.2), B has the rule on at budget 0, C off;
+// each a prompt-only request, a 32-token greedy decode and a 64-token score request. D, E live at 16 GiB without the
+// fill (every non-Hot expert starts Offline): D skips Offline picks with stand-ins, E is off; the same decode each.
+// Run: see engine_skip's registration (test/engine/CMakeLists.txt).
+namespace {
+
+std::uint64_t stat_of(const EngineRun& r, const std::string& id, const char* field) {
+    const json f = r.final_of(id);
+    REQUIRE_MESSAGE(f.is_object(), id);
+    return f.at("stats").at(field).get<std::uint64_t>();
+}
+
+std::vector<json> logps_of(const EngineRun& r, const std::string& id) {
+    std::vector<json> v;
+    for (const auto& j : r.of("score", false)) {
+        if (j.value("id", "") == id) {
+            v.push_back(j.at("logp"));
+        }
+    }
+    return v;
+}
+
+// ssd_demand_bytes per decode step of a request's decode phase.
+double demand_per_token(const EngineRun& r, const std::string& id) {
+    const json f = r.final_of(id);
+    REQUIRE_MESSAGE(f.is_object(), id);
+    const json& d = f.at("timings").at("breakdown").at("decode");
+    const auto steps = d.at("steps").get<double>();
+    return steps > 0 ? d.at("ssd_demand_bytes").get<double>() / steps : 0.0;
+}
+
+}  // namespace
+
+TEST_CASE("skip") {
+    const std::filesystem::path model = model_dir_or_skip();
+    const auto t0 = std::filesystem::file_time_type::clock::now();
+    const std::vector<ttiom::TokenId> passage = passage_ids(model_tokenizer(model), passage_text(TTIOM_SOURCE_DIR));
+    REQUIRE(passage.size() >= 80);
+    const std::vector<ttiom::TokenId> prompt(passage.begin(), passage.begin() + 72);
+    const std::vector<ttiom::TokenId> scored(passage.begin() + 72, passage.begin() + 136);
+    json decode = greedy("d", 32);
+    decode["ignore_eos"] = true;  // 32 decode steps, whatever the answer's length
+    const std::vector<json> repro_requests{
+        {{"type", "generate"}, {"id", "p"}, {"tokens", prompt}, {"max_tokens", 1}, {"temperature", 0}},
+        decode,
+        {{"type", "score"}, {"id", "s"}, {"tokens", scored}}};
+    constexpr auto kRun = std::chrono::seconds(240);  // five runs within the entry's 1350 s
+
+    const auto repro = [&](const std::string& name, std::vector<std::string> skip) {
+        std::vector<std::string> args{"--model-dir", model.string(), "--set", "reproducible=true"};
+        args.insert(args.end(), kDefaultCapAndFill.begin(), kDefaultCapAndFill.end());
+        args.insert(args.end(), skip.begin(), skip.end());
+        const KeptRunDir kept("skip-" + name);
+        EngineRun r = run_engine(args, repro_requests, kept.dir, kRun);
+        CHECK(r.exit_code == 0);
+        check_no_failure(r);
+        CHECK(r.strict_problems.empty());
+        MESSAGE(name, ": ", r.seconds, " s; d \"", r.text("d"), "\"");
+        return r;
+    };
+    const EngineRun a = repro("a", {"--set", "moe.skip.candidates=cold", "--set", "moe.skip.mass_budget=0.2"});
+    const EngineRun b = repro("b", {"--set", "moe.skip.candidates=cold"});
+    const EngineRun c = repro("c", {});
+
+    CHECK(stat_of(a, "p", "skipped_picks") == 0);  // prefill rows only
+    CHECK(stat_of(a, "d", "skipped_picks") > 0);
+    CHECK(stat_of(a, "s", "skipped_picks") > 0);
+    for (const char* id : {"p", "d", "s"}) {
+        CAPTURE(id);
+        CHECK(
+            stat_of(a, id, "hot_picks") + stat_of(a, id, "host_picks") + stat_of(a, id, "offline_picks") +
+                stat_of(a, id, "skipped_picks") ==
+            stat_of(a, id, "routed_picks"));
+        CHECK(stat_of(b, id, "skipped_picks") == 0);
+        CHECK(stat_of(c, id, "skipped_picks") == 0);
+    }
+    MESSAGE(
+        "A skipped ",
+        stat_of(a, "d", "skipped_picks"),
+        " of ",
+        stat_of(a, "d", "routed_picks"),
+        " decode picks, ",
+        stat_of(a, "s", "skipped_picks"),
+        " of ",
+        stat_of(a, "s", "routed_picks"),
+        " score picks");
+    const std::vector<json> la = logps_of(a, "s"), lb = logps_of(b, "s"), lc = logps_of(c, "s");
+    REQUIRE(lc.size() == scored.size() - 1);
+    CHECK(la.size() == lc.size());
+    CHECK(la != lc);  // skipping changes the logits
+    CHECK(lb == lc);  // the rule at budget 0 changes nothing, bit for bit
+    CHECK(token_ids(b, "d") == token_ids(c, "d"));
+    CHECK(token_ids(b, "p") == token_ids(c, "p"));
+    CHECK(c.final_of("d").at("completion_tokens") == token_ids(c, "d").size());
+
+    const auto live = [&](const std::string& name, std::vector<std::string> skip) {
+        std::vector<std::string> args{"--model-dir", model.string()};  // run_engine's kSmallCapNoFill
+        args.insert(args.end(), skip.begin(), skip.end());
+        const KeptRunDir kept("skip-" + name);
+        EngineRun r = run_engine(args, {decode}, kept.dir, kRun);
+        CHECK(r.exit_code == 0);
+        check_no_failure(r);
+        MESSAGE(name, ": ", r.seconds, " s; ", demand_per_token(r, "d"), " demand B per decode token");
+        return r;
+    };
+    const EngineRun d = live(
+        "d",
+        {"--set",
+         "moe.skip.candidates=offline",
+         "--set",
+         "moe.skip.mass_budget=0.2",
+         "--set",
+         "moe.skip.substitute=true"});
+    const EngineRun e = live("e", {});
+    CHECK(stat_of(d, "d", "skipped_picks") > 0);
+    CHECK(stat_of(d, "d", "substituted_picks") > 0);
+    CHECK(stat_of(e, "d", "skipped_picks") == 0);
+    CHECK(demand_per_token(d, "d") < demand_per_token(e, "d"));
+    check_unchanged_since(model, t0);
+}

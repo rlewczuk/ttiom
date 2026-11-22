@@ -4,6 +4,7 @@
 import argparse
 import contextlib
 import io
+import math
 from pathlib import Path
 
 from ttiom import paths
@@ -20,7 +21,7 @@ CONFIGS = {
     "cpu-repro": (("reproducible", True), ("cache.budget_mib", 0)),  # Epic plan decision 12
 }
 STRATA_KL = 0.107  # Strata's KL on the same set, shown for information
-KEYS = ("positions", "kl", "top1", "ppl", "ppl_teacher")
+KEYS = ("positions", "kl", "top1", "ppl", "ppl_teacher", "nll", "nll_teacher")
 
 
 def configs_arg(text: str) -> tuple[str, ...]:
@@ -46,17 +47,23 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _results(c: dict) -> dict:
-    """metrics.compare's result in summary.json's names."""
+def _results(c: dict, finals: list[dict] | None = None) -> dict:
+    """metrics.compare's result in summary.json's names, with the teacher-forced NLL (mean nats per position: ln of
+    the PPL, which compare takes as exp of that mean; Strata's compare has no NLL field), and with finals the shares
+    of the routed picks the skip rule skipped and substituted over them (0.0 when nothing was routed)."""
 
     def keys(v: dict) -> dict:
-        return {k: v["ppl_ref" if k == "ppl_teacher" else k] for k in KEYS}
+        v = {**v, "ppl_teacher": v["ppl_ref"], "nll": math.log(v["ppl"]), "nll_teacher": math.log(v["ppl_ref"])}
+        return {k: v[k] for k in KEYS}
 
-    return {
-        **keys(c["all"]),
-        "kl_p99": c["all"]["kl_p99"],
-        "segments": {name: keys(v) for name, v in c.items() if name != "all"},
-    }
+    out = {**keys(c["all"]), "kl_p99": c["all"]["kl_p99"]}
+    if finals is not None:
+        routed = sum(f["stats"]["routed_picks"] for f in finals)
+        for field in ("skipped", "substituted"):
+            n = sum(f["stats"][f"{field}_picks"] for f in finals)
+            out[f"{field}_share"] = n / routed if routed else 0.0
+    out["segments"] = {name: keys(v) for name, v in c.items() if name != "all"}
+    return out
 
 
 def _compare_text(teacher: Path, rows: Path) -> str:
@@ -70,21 +77,17 @@ def _compare_text(teacher: Path, rows: Path) -> str:
 
 
 def _table(configs: list[dict]) -> list[str]:
-    nll = any("nll" in c["results"] for c in configs)  # OFFLINE-SKIP's key; a column only when some config has it
     lines = [
-        "| config | KL | KL p99 | top-1 | PPL | PPL Teacher |" + (" NLL |" if nll else ""),
-        "|---|---|---|---|---|---|" + ("---|" if nll else ""),
+        "| config | KL | KL p99 | top-1 | PPL | PPL Teacher | NLL | NLL Teacher | skipped |",
+        "|---|---|---|---|---|---|---|---|---|",
     ]
     for c in configs:
         r = c["results"]
         kl = f"{r['kl']:.5f}" + (f" (Strata {STRATA_KL})" if c["name"] == "default" else "")
-        line = (
+        lines.append(
             f"| {c['name']} | {kl} | {r['kl_p99']:.4f} | {100 * r['top1']:.2f}% | {r['ppl']:.3f} | "
-            f"{r['ppl_teacher']:.3f} |"
+            f"{r['ppl_teacher']:.3f} | {r['nll']:.4f} | {r['nll_teacher']:.4f} | {100 * r['skipped_share']:.2f}% |"
         )
-        if nll:
-            line += f" {r['nll']:.4f} |" if "nll" in r else " n/a |"
-        lines.append(line)
     return lines
 
 
@@ -98,20 +101,24 @@ def run(args: argparse.Namespace) -> int:
     teacher = read_rows(teacher_path)  # before any engine starts: a missing Teacher fails at once
     configs = []
     for name in args.configs:
+        finals: list[dict] = []
         with session.engine(name, CONFIGS[name]) as r:
-            rows = score_segments(r.engine, segments, timeout=r.left())
+            rows = score_segments(r.engine, segments, timeout=r.left(), finals=finals)
             config = r.engine.config["config"]
         if (n := sum(len(x) for x in rows.values())) != expected:
             raise RunError(f"{name}: {n} rows, expected {expected}")
         path = session.out / name / "run.tsv"
         write_rows(path, rows)
-        results = _results(compare(teacher, read_rows(path)))
+        results = _results(compare(teacher, read_rows(path)), finals)
         (session.out / name / "compare.txt").write_text(_compare_text(teacher_path, path))
         configs.append({"name": name, "config": config, "results": results})
     headline = {c["name"]: {"kl": c["results"]["kl"], "top1": c["results"]["top1"]} for c in configs}
     summary = write_report(session, configs, headline, _table(configs))
     for c in summary["configs"]:
         r = c["results"]
-        print(f"{c['name']:10s} KL {r['kl']:.5f}  top-1 {100 * r['top1']:.2f}%  PPL {r['ppl']:.3f}")
+        print(
+            f"{c['name']:10s} KL {r['kl']:.5f}  top-1 {100 * r['top1']:.2f}%  PPL {r['ppl']:.3f}  NLL {r['nll']:.4f}"
+            f"  skipped {100 * r['skipped_share']:.2f}%"
+        )
     print(f"wrote {session.out}")
     return 0

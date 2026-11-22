@@ -45,6 +45,8 @@ struct Counters {  // totals since construction
     // The reader's completed bytes per reader::ByteClass, every request's together.
     std::uint64_t ssd_demand_bytes = 0, ssd_promotion_bytes = 0, ssd_prefetch_bytes = 0, ssd_fill_bytes = 0;
     std::uint64_t promotions_from_host = 0;  // done Promotions uploaded from a Host copy, not read
+    // The skip rule's router picks not computed, and its stand-ins (MoeCounters); 0 on the fake backend.
+    std::uint64_t skipped_picks = 0, substituted_picks = 0;
 };
 
 // Called at every chunk boundary of the v1 prefill; false cancels.
@@ -72,6 +74,7 @@ struct SampleRow {
 struct Picks {  // one session's, since its reset
     std::uint64_t routed_picks, hot_picks;
     std::uint64_t host_picks = 0, offline_picks = 0;
+    std::uint64_t skipped_picks = 0, substituted_picks = 0;
 };
 
 struct Notices {  // the engine implements it; thread-safe; backends call it from any thread

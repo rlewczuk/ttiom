@@ -276,6 +276,8 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
             {"unknown_key", plain({"--fake-backend", "--set", "no.such_key=1"})},
             {"wrong_type", plain({"--fake-backend", "--set", "context_length=\"x\""})},
             {"out_of_range", plain({"--fake-backend", "--set", "context_length=131073"})},
+            {"skip_inactive", plain({"--fake-backend", "--set", "moe.skip.mass_budget=0.2"}, generate("a", 4))},
+            {"skip_out_of_range", plain({"--fake-backend", "--set", "moe.skip.threshold=1.5"})},
             {"bogus", plain({"--fake-backend", "--bogus"})},
             {"set_without_eq", plain({"--fake-backend", "--set", "context_length"})},
             {"config_without_value", plain({"--fake-backend", "--config"})},
@@ -552,6 +554,17 @@ TEST_SUITE("process") {
         CHECK((reason == "stop" || reason == "length"));
     }
 
+    TEST_CASE("skip_inactive: once at startup for a rule key set while candidates is off; none at the defaults") {
+        const Outcome& o = run("skip_inactive");
+        CHECK(o.f.exit_code == 0);
+        const auto warnings = of_type(o.err, "warning");
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings[0].value("code", "") == "skip_inactive");
+        CHECK(warnings[0].value("message", "").find("moe.skip.mass_budget") != std::string::npos);
+        CHECK(of_type(o.out, "final").size() == 1);
+        CHECK(of_type(run("eof").err, "warning").empty());
+    }
+
     TEST_CASE("EOF: both requests finish, then exit 0; the config event is the first stderr line") {
         const Outcome& o = run("eof");
         CHECK(o.f.exit_code == 0);
@@ -589,6 +602,7 @@ TEST_SUITE("process") {
         check_bad_config("unknown_key", "no.such_key");
         check_bad_config("wrong_type", "context_length");
         check_bad_config("out_of_range", "context_length");
+        check_bad_config("skip_out_of_range", "moe.skip.threshold");
         check_bad_config("bogus", "--bogus");
         check_bad_config("set_without_eq", "--set");
         check_bad_config("config_without_value", "--config");

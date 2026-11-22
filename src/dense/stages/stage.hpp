@@ -76,13 +76,16 @@ public:
 
 class RouterStage : public Stage {
 public:
-    // Host: from staging_rows (rows × (dim/2 + 384) fp32, the readback), picks and weights, rows × k each.
+    // Host: from staging_rows (rows × (dim/2 + 384) fp32, the readback), picks and weights, rows × k each, and
+    // rows × A alternates with their weights (route_rows; empty spans: none).
     virtual void pick(
         int layer,
         std::span<const float> staging_rows,
         int rows,
         std::span<std::int32_t> picks,
-        std::span<float> weights) = 0;
+        std::span<float> weights,
+        std::span<std::int32_t> alternates,
+        std::span<float> alternate_weights) = 0;
 };
 
 class HeadStage : public Stage {

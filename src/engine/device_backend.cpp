@@ -85,6 +85,23 @@ DeviceParams device_params(const Config& c) {
     p.moe.overlap = true;
     p.moe.decode_spin_us = static_cast<int>(c.get_int("host.decode_spin_us"));
     p.moe.host_fill = c.get_bool("moe.host_fill");
+    const std::string candidates = c.get_string("moe.skip.candidates");
+    SkipConfig& skip = p.moe.skip;
+    skip.candidates = candidates == "cold"      ? SkipCandidates::cold
+                      : candidates == "offline" ? SkipCandidates::offline
+                                                : SkipCandidates::off;
+    skip.threshold.fill(static_cast<float>(c.get_number("moe.skip.threshold")));
+    for (const auto& [layer, v] : parse_layer_thresholds(c.get_string("moe.skip.layer_thresholds"))) {
+        skip.threshold.at(static_cast<std::size_t>(layer)) = static_cast<float>(v);
+    }
+    skip.mass_budget = c.get_number("moe.skip.mass_budget");
+    skip.min_keep = static_cast<int>(c.get_int("moe.skip.min_keep"));
+    skip.renormalize = c.get_bool("moe.skip.renormalize");
+    skip.substitute = c.get_bool("moe.skip.substitute");
+    // The router sorts to substitute_top only when stand-ins can run (Spec: off computes no alternates).
+    p.dense.alternates = skip.candidates != SkipCandidates::off && skip.substitute
+                             ? static_cast<int>(c.get_int("moe.skip.substitute_top")) - placement::kPicks
+                             : 0;
     p.host_form = c.get_string("host.form") == "mxfp4" ? host::FormKind::mxfp4 : host::FormKind::iq2_xs;
     p.debug = c.get_string("log.level") == "debug";
     p.breakdown = c.get_bool("perf.breakdown");
@@ -354,7 +371,9 @@ public:
             .routed_picks = m.routed_picks,
             .hot_picks = m.hot_picks,
             .host_picks = m.host_picks,
-            .offline_picks = m.offline_picks};
+            .offline_picks = m.offline_picks,
+            .skipped_picks = m.skipped_picks,
+            .substituted_picks = m.substituted_picks};
     }
 
     Counters counters() const override {
@@ -375,7 +394,9 @@ public:
             .ssd_promotion_bytes = bytes(reader::ByteClass::promotion),
             .ssd_prefetch_bytes = bytes(reader::ByteClass::prefetch),
             .ssd_fill_bytes = bytes(reader::ByteClass::fill),
-            .promotions_from_host = c.from_host};
+            .promotions_from_host = c.from_host,
+            .skipped_picks = m.skipped_picks,
+            .substituted_picks = m.substituted_picks};
     }
 
     bool save_profile() override {

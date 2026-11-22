@@ -47,6 +47,11 @@ struct MoeInput {  // host phases: one layer of one step
     std::span<const int32_t> picks;  // rows×k expert ids, biased score descending, ties to the lower id
     std::span<const float> weights;  // rows×k gate weights (unbiased, normalized, ×1.5)
     std::function<std::span<const bfloat16>()> x_host;  // rows×5120, from the staging readback
+    // The router's alternates for the skip rule's stand-ins (OFFLINE-SKIP), rows × (M − k): ranks k+1 … M in
+    // biased-score order (ties to the lower id), and their unbiased scores over the picks' sum, ×1.5. Empty unless
+    // Config::alternates > 0.
+    std::span<const int32_t> alternates{};
+    std::span<const float> alternate_weights{};
 };
 
 struct MoeDeviceInput {  // device phases: device tensors only

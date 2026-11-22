@@ -25,7 +25,9 @@ Counters operator-(const Counters& a, const Counters& b) {
         .ssd_promotion_bytes = a.ssd_promotion_bytes - b.ssd_promotion_bytes,
         .ssd_prefetch_bytes = a.ssd_prefetch_bytes - b.ssd_prefetch_bytes,
         .ssd_fill_bytes = a.ssd_fill_bytes - b.ssd_fill_bytes,
-        .promotions_from_host = a.promotions_from_host - b.promotions_from_host};
+        .promotions_from_host = a.promotions_from_host - b.promotions_from_host,
+        .skipped_picks = a.skipped_picks - b.skipped_picks,
+        .substituted_picks = a.substituted_picks - b.substituted_picks};
 }
 
 json promotion_diag(const PromotionReport& r) {
@@ -107,6 +109,8 @@ protocol::FinalEvent final_event(
             {"evictions", stats.evictions},
             {"host_picks", stats.host_picks},
             {"offline_picks", stats.offline_picks},
+            {"skipped_picks", stats.skipped_picks},
+            {"substituted_picks", stats.substituted_picks},
             {"ssd_demand_bytes", stats.ssd_demand_bytes},
             {"ssd_promotion_bytes", stats.ssd_promotion_bytes},
             {"ssd_prefetch_bytes", stats.ssd_prefetch_bytes},

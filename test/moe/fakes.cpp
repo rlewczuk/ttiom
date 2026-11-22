@@ -857,17 +857,31 @@ void drive(Driver& d, const dense::Step& s, std::span<const std::int64_t> pos) {
     if (d.world != nullptr) {
         d.world->add("<begin");
     }
+    const auto m = static_cast<std::size_t>(d.alternates_n);
+    std::vector<std::int32_t> alts(static_cast<std::size_t>(rows) * m);
+    std::vector<float> alt_w(alts.size());
     for (int layer = 0; layer < kLayers; ++layer) {
         for (int r = 0; r < rows; ++r) {
             for (int j = 0; j < kK; ++j) {
                 p[(r * kK) + j] = d.picks(layer, pos[r], j);
-                w[(r * kK) + j] = pick_weight(j);
+                w[(r * kK) + j] = d.weights ? d.weights(layer, pos[r], j) : pick_weight(j);
+            }
+            for (std::size_t a = 0; a < m; ++a) {
+                const auto [e, aw] = d.alternate(layer, pos[r], static_cast<int>(a));
+                alts[(static_cast<std::size_t>(r) * m) + a] = e;
+                alt_w[(static_cast<std::size_t>(r) * m) + a] = aw;
             }
         }
         const dense::MoeInput in{
-            .step = s, .layer = layer, .rows = rows, .k = kK, .picks = p, .weights = w, .x_host = [&x] {
-                return std::span<const bfloat16>(x);
-            }};
+            .step = s,
+            .layer = layer,
+            .rows = rows,
+            .k = kK,
+            .picks = p,
+            .weights = w,
+            .x_host = [&x] { return std::span<const bfloat16>(x); },
+            .alternates = alts,
+            .alternate_weights = alt_w};
         const dense::MoeDeviceInput dev{.layer = layer, .x_fp8 = host_tensor(R)};
         d.step.route(in);
         if (d.after_route) {

@@ -8,6 +8,8 @@ add_executable(test_moe_step_host
         fakes.hpp
         test_moe_copies.cpp
         test_moe_miss.cpp
+        test_moe_skip.cpp
+        test_moe_skip_step.cpp
         test_moe_step_host.cpp
         test_moe_waves.cpp
 )

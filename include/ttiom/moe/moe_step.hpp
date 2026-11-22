@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -44,6 +45,17 @@ struct PromotionReport {
     bool duplicate;  // the expert's Host slot's duplicate flag after this begin's set_hot calls; false without a slot
 };
 
+// The opt-in skip rule's keys (moe.skip.*, docs/engine.md; 005-SSD-STREAMING/OFFLINE-SKIP). off: no skip work.
+enum class SkipCandidates : std::uint8_t { off, offline, cold };  // cold: every pick that is not Hot
+struct SkipConfig {
+    SkipCandidates candidates = SkipCandidates::off;
+    std::array<float, placement::kLayers> threshold{};  // per layer, overrides resolved; 0: off
+    double mass_budget = 0.0;                           // 0: off
+    int min_keep = 2;
+    bool renormalize = false;
+    bool substitute = false;  // stand-ins from MoeInput::alternates
+};
+
 struct MoeOptions {
     bool reproducible = false;                     // StaticPolicy, a blocking initial load, then freeze()
     bool overlap = true;                           // false: cold waits for the device first and measures device_ms
@@ -60,11 +72,15 @@ struct MoeOptions {
     // On the Step Thread in begin(), after its set_hot calls: once per Result of a Promotion a tick applied (not the
     // initial loads').
     std::function<void(const PromotionReport&)> promotion_result{};
+    SkipConfig skip{};
 };
 
 struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; counters(session): since its reset
     std::uint64_t routed_picks = 0, hot_picks = 0;
     std::uint64_t host_picks = 0, offline_picks = 0;  // Cold picks found in the Host Cache, or read for the step
+    // The skip rule's (OFFLINE-SKIP): router picks not computed, and stand-ins computed in their place. The tier
+    // counters count only router picks that ran: hot + host + offline + skipped = routed.
+    std::uint64_t skipped_picks = 0, substituted_picks = 0;
 };
 
 // All members on the Step Thread.

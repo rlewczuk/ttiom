@@ -505,6 +505,13 @@ int serve(const Config& cfg, Clock::time_point start) {
     // Step 4. stdin is protocol_streams->in, never destroyed: the stdin reader the engine detaches at exit may
     // still be in it.
     auto engine = std::make_unique<Engine>(cfg, protocol_streams->in, out, err, start);
+    if (const std::vector<std::string> keys = ttiom::engine::inactive_skip_keys(cfg); !keys.empty()) {
+        std::string list;
+        for (const std::string& k : keys) {
+            list += (list.empty() ? "" : ", ") + k;
+        }
+        engine->warning("skip_inactive", list + " set while moe.skip.candidates is off: no expert is skipped");
+    }
     engine->arm_exit_deadline(std::chrono::seconds(5));  // exits 3-5 end within 5 s of the failure
     engine->attach_watchdog(watchdog);                   // a backend's step_progress() restarts its clock
     engine_slot.store(engine.get());

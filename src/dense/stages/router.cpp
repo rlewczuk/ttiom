@@ -101,8 +101,18 @@ public:
         std::span<const float> staging_rows,
         int rows,
         std::span<std::int32_t> picks,
-        std::span<float> weights) override {
-        route_rows(staging_rows, rows, bias_.at(static_cast<std::size_t>(layer)), params_, picks, weights);
+        std::span<float> weights,
+        std::span<std::int32_t> alternates,
+        std::span<float> alternate_weights) override {
+        route_rows(
+            staging_rows,
+            rows,
+            bias_.at(static_cast<std::size_t>(layer)),
+            params_,
+            picks,
+            weights,
+            alternates,
+            alternate_weights);
     }
 
 private:

@@ -123,6 +123,10 @@ P is `prefill` or `decode`, `bd[P]` is `timings.breakdown[P]`; the order is that
 
 **Device check** (2026-11-22, RUNNER, `ttiom-eval speed --cap-gib 128 --cores 8 --timeout 2700`, no `--cold`, load1 ≈ 7, report `$TTIOM_DATA_DIR/eval/20261122-012214-speed`): `memory.tsv` 345 rows at a median interval of 1.00 s, the scope found at the 27th (device-run's start before it), `procs` 1 in every row while the engine lived (0 in the last, after its exit); `memory_max` 137,438,953,472; the `config` event shows `memory.cap_mib` 131072 (`set`) and step CPU 0, `host.cpus` "2-7", `threads.aux_cpus` "16,18-23", `reader.cpus`/`engram.cpus` "1,17". `memory`: peak RSS 125.2 GiB (97.8 % of the cap), peak anon 125.1 GiB, `ledger_total` 125.6 GiB, `ledger_ratio` 1.003, no OOM kill, `cap_honoured` true; `HugetlbPages` 1 GiB apart. Prefill 55.9 tok/s, decode 7.91 tok/s on 6 pool workers.
 
+### Quality fields (`quality`)
+
+`ttiom-eval quality [--configs default,cpu-repro]` (`python/src/ttiom/eval/quality.py`) scores TEACHER's segments per config (`--configs` picks a subset, in that order; an unknown or repeated name is a usage error, exit 2) and compares them with the Teacher rows. Per config, `summary.json` `results` holds, for `all` and under `segments` for each segment, `positions`, `kl`, `top1`, `ppl`, `ppl_teacher`, and `nll` and `nll_teacher`: the mean teacher-forced NLL per position in nats (ln of the PPLs), the measure skip calibration reads besides KL; `all` adds `kl_p99`, and `skipped_share` and `substituted_share`, Σ `stats.skipped_picks` or `substituted_picks` over Σ `routed_picks` of the config's score finals (0 with skipping off). `--set moe.skip.…` applies to every config run. The table shows NLL and the skipped share beside KL and PPL.
+
 ### Matrix driver (`matrix`)
 
 `ttiom-eval matrix [--cores 8,16] [--caps 64,128,default] [--host-forms iq2_xs,mxfp4] [--kinds speed,batch-speed,quality] [--cells C:CAP:FORM,…] [--speed-runs N] [--dry-run]` plus the common options but `--cap-gib` and `--cores` (`python/src/ttiom/eval/matrix.py`) runs each kind over cells of cores × cap × Host Form:
@@ -138,7 +142,7 @@ P is `prefill` or `decode`, `bd[P]` is `timings.breakdown[P]`; the order is that
 | cores, cap, Host Form | the cell |
 | decode tok/s (`decode_tok_s`), prefill tok/s (`prefill_tok_s`) | `speed` `decode_tok_s_median`, `prefill_tok_s` |
 | TTFT p50 s at 1 and 32 (`ttft_ms_p50_1`, `ttft_ms_p50_32`), aggregate tok/s at 32 (`aggregate_tok_s_32`) | `batch-speed` `sessions-1`, `sessions-32` |
-| KL, top-1, NLL (`kl`, `top1`, `nll`) | `quality` `default`; NLL once OFFLINE-SKIP adds `nll` |
+| KL, top-1, NLL (`kl`, `top1`, `nll`) | `quality` `default` |
 | Hot, Host Cache, Offline | telemetry `decode_<tier>_rate` (`prefill_<tier>_rate`) |
 | SSD MB/tok demand, Promotion, prefetch | telemetry `decode_ssd_<class>_bytes_per_token` |
 | stall ms/step (prefill s) | `decode_stall_ms_per_step` (`prefill_stall_ms` ÷ 1000) |

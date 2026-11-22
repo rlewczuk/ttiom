@@ -18,6 +18,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "support/strict.hpp"
@@ -188,6 +189,14 @@ const std::set<std::string> engine_keys = {
     "memory.lock_host_variants",
     "memory.cap_mib",
     "moe.host_fill",
+    "moe.skip.candidates",
+    "moe.skip.threshold",
+    "moe.skip.layer_thresholds",
+    "moe.skip.mass_budget",
+    "moe.skip.min_keep",
+    "moe.skip.renormalize",
+    "moe.skip.substitute",
+    "moe.skip.substitute_top",
     "cache.budget_mib",
     "cache.reserve_mib",
     "cache.verify_checksums",
@@ -497,6 +506,82 @@ TEST_SUITE("config") {
         check_names(set_error("host.cpus="), "host.cpus");
         check_names(set_error("host.cpus=3-x"), "host.cpus");
         check_names(set_error("cache.budget_mib=-1"), "cache.budget_mib");
+    }
+
+    TEST_CASE("moe.skip.*: defaults (off) in the config event; values; out-of-range values name the key") {
+        const Config d = with_sets({});
+        CHECK(d.get_string("moe.skip.candidates") == "off");
+        CHECK(d.get_number("moe.skip.threshold") == 0.0);
+        CHECK(d.get_string("moe.skip.layer_thresholds").empty());
+        CHECK(d.get_number("moe.skip.mass_budget") == 0.0);
+        CHECK(d.get_int("moe.skip.min_keep") == 2);
+        CHECK_FALSE(d.get_bool("moe.skip.renormalize"));
+        CHECK_FALSE(d.get_bool("moe.skip.substitute"));
+        CHECK(d.get_int("moe.skip.substitute_top") == 12);
+        const json e = event_of(d);
+        CHECK(e["config"]["moe.skip.candidates"] == "off");
+        CHECK(e["config"]["moe.skip.threshold"] == 0.0);
+        CHECK(e["config"]["moe.skip.layer_thresholds"] == "");
+        CHECK(e["config"]["moe.skip.mass_budget"] == 0.0);
+        CHECK(e["config"]["moe.skip.min_keep"] == 2);
+        CHECK(e["config"]["moe.skip.renormalize"] == false);
+        CHECK(e["config"]["moe.skip.substitute"] == false);
+        CHECK(e["config"]["moe.skip.substitute_top"] == 12);
+        CHECK(e["source"]["moe.skip.mass_budget"] == "default");
+        CHECK(ttiom::engine::inactive_skip_keys(d).empty());
+
+        const Config c = with_sets(
+            {"moe.skip.candidates=cold",
+             "moe.skip.threshold=0.05",
+             "moe.skip.layer_thresholds=3:0.1,39:0",
+             "moe.skip.mass_budget=1",
+             "moe.skip.min_keep=6",
+             "moe.skip.substitute_top=384"});
+        CHECK(c.get_string("moe.skip.candidates") == "cold");
+        CHECK(c.get_number("moe.skip.threshold") == 0.05);
+        CHECK(c.get_number("moe.skip.mass_budget") == 1.0);
+        CHECK(c.get_int("moe.skip.min_keep") == 6);
+        CHECK(c.get_int("moe.skip.substitute_top") == 384);
+        CHECK(
+            ttiom::engine::parse_layer_thresholds(c.get_string("moe.skip.layer_thresholds")) ==
+            std::vector<std::pair<int, double>>{{3, 0.1}, {39, 0.0}});
+        CHECK(ttiom::engine::inactive_skip_keys(c).empty());  // candidates on
+        CHECK(with_sets({"moe.skip.candidates=offline"}).get_string("moe.skip.candidates") == "offline");
+
+        for (const char* bad :
+             {"moe.skip.candidates=all",
+              "moe.skip.threshold=1.5",
+              "moe.skip.threshold=-0.1",
+              "moe.skip.threshold=x",
+              "moe.skip.mass_budget=1.01",
+              "moe.skip.layer_thresholds=40:0.1",
+              "moe.skip.layer_thresholds=3:x",
+              "moe.skip.layer_thresholds=3:1.5",
+              "moe.skip.layer_thresholds=3",
+              "moe.skip.layer_thresholds=3:0.1,,4:0.1",
+              "moe.skip.layer_thresholds=3:0.1,3:0.2",
+              "moe.skip.layer_thresholds=-1:0.1",
+              "moe.skip.layer_thresholds=5",
+              "moe.skip.min_keep=0",
+              "moe.skip.min_keep=7",
+              "moe.skip.substitute_top=6",
+              "moe.skip.substitute_top=385",
+              "moe.skip.renormalize=1"}) {
+            CAPTURE(bad);
+            const std::string set = bad;
+            check_names(set_error(bad), set.substr(0, set.find('=')));
+        }
+        CHECK_THROWS_AS(ttiom::engine::parse_layer_thresholds("3"), ConfigError);  // --set reads 3 as a number
+        CHECK_THROWS_AS(ttiom::engine::parse_layer_thresholds("3:0.1,"), ConfigError);
+        CHECK(ttiom::engine::parse_layer_thresholds("").empty());
+    }
+
+    TEST_CASE("moe.skip.*: inactive_skip_keys lists the non-default rule keys while candidates is off") {
+        CHECK(
+            ttiom::engine::inactive_skip_keys(with_sets({"moe.skip.mass_budget=0.2", "moe.skip.substitute=true"})) ==
+            std::vector<std::string>{"moe.skip.mass_budget", "moe.skip.substitute"});
+        // A value equal to the default is not listed, whatever its source.
+        CHECK(ttiom::engine::inactive_skip_keys(with_sets({"moe.skip.threshold=0", "moe.skip.min_keep=2"})).empty());
     }
 
     TEST_CASE("memory.cap_mib: \"auto\" or an integer >= 1") {

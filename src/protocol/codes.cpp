@@ -24,7 +24,7 @@ constexpr std::array<std::string_view, 9> error_names{
     "backend_error",
     "step_timeout",
     "unknown"};
-constexpr std::array<std::string_view, 10> warning_names{
+constexpr std::array<std::string_view, 11> warning_names{
     "promotion_failed",
     "host_load_failed",
     "reader_cpus_ignored",
@@ -34,6 +34,7 @@ constexpr std::array<std::string_view, 10> warning_names{
     "perf_sync_segments",
     "sampling_overridden",
     "unknown_cancel",
+    "skip_inactive",
     "unknown"};
 
 template <class E, std::size_t N>

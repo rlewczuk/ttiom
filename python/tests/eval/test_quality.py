@@ -4,6 +4,7 @@
 import contextlib
 import io
 import json
+import math
 import shlex
 from pathlib import Path
 
@@ -91,13 +92,18 @@ def test_compare_txt_and_results(run, summary):
         assert (out / c["name"] / "compare.txt").read_text() == text.getvalue()
         ref = compare(read_rows(teacher), read_rows(rows))
         a = ref["all"]
+        nll = {s: (c["results"] if s == "all" else c["results"]["segments"][s]) for s in ref}
         assert c["results"] == {
             "positions": a["positions"],
             "kl": a["kl"],
             "top1": a["top1"],
             "ppl": a["ppl"],
             "ppl_teacher": a["ppl_ref"],
+            "nll": nll["all"]["nll"],
+            "nll_teacher": nll["all"]["nll_teacher"],
             "kl_p99": a["kl_p99"],
+            "skipped_share": 0.0,  # the fake backend skips nothing
+            "substituted_share": 0.0,
             "segments": {
                 s: {
                     "positions": v["positions"],
@@ -105,11 +111,16 @@ def test_compare_txt_and_results(run, summary):
                     "top1": v["top1"],
                     "ppl": v["ppl"],
                     "ppl_teacher": v["ppl_ref"],
+                    "nll": nll[s]["nll"],
+                    "nll_teacher": nll[s]["nll_teacher"],
                 }
                 for s, v in ref.items()
                 if s != "all"
             },
         }
+        for s, v in ref.items():  # the teacher-forced NLL: ln PPL, for `all` and each segment
+            assert abs(nll[s]["nll"] - math.log(v["ppl"])) <= 1e-12 and nll[s]["nll"] > 0, s
+            assert abs(nll[s]["nll_teacher"] - math.log(v["ppl_ref"])) <= 1e-12, s
         assert list(c["results"]["segments"]) == list(SEGMENTS)
         assert a["positions"] == 5 * 59 and a["kl"] > 0  # salt 7 against the Teacher's salt 0
 
@@ -185,15 +196,28 @@ def test_configs_run_in_configs_order():
 
 
 def _config(name, **extra) -> dict:
-    return {"name": name, "results": {"kl": 0.08, "kl_p99": 0.9, "top1": 0.88, "ppl": 3.3, "ppl_teacher": 3.2, **extra}}
+    results = {"kl": 0.08, "kl_p99": 0.9, "top1": 0.88, "ppl": 3.3, "ppl_teacher": 3.2, "nll": 1.23456}
+    return {"name": name, "results": {**results, "nll_teacher": 1.16325, "skipped_share": 0.0, **extra}}
 
 
-def test_table_nll_column_only_with_nll():
-    lines = quality._table([_config("default"), _config("cpu-repro")])
-    assert "NLL" not in lines[0] and len(lines) == 4
-    assert lines[2] == "| default | 0.08000 (Strata 0.107) | 0.9000 | 88.00% | 3.300 | 3.200 |"
-    lines = quality._table([_config("default", nll=1.23456), _config("cpu-repro")])
-    assert lines[0] == "| config | KL | KL p99 | top-1 | PPL | PPL Teacher | NLL |"
-    assert lines[1] == "|---|---|---|---|---|---|---|"
-    assert lines[2].endswith("| 3.200 | 1.2346 |")
-    assert lines[3].endswith("| 3.200 | n/a |")
+def test_table_shows_nll_and_the_skipped_share():
+    lines = quality._table([_config("default"), _config("cpu-repro", skipped_share=0.12345)])
+    assert lines[0] == "| config | KL | KL p99 | top-1 | PPL | PPL Teacher | NLL | NLL Teacher | skipped |"
+    assert lines[1] == "|---|---|---|---|---|---|---|---|---|"
+    assert (
+        lines[2] == "| default | 0.08000 (Strata 0.107) | 0.9000 | 88.00% | 3.300 | 3.200 | 1.2346 | 1.1632 | 0.00% |"
+    )
+    assert lines[3].endswith("| 1.2346 | 1.1632 | 12.35% |")
+
+
+def test_shares_over_the_finals_routed_picks():
+    c = {"all": {"positions": 1, "kl": 0.0, "top1": 1.0, "kl_p99": 0.0, "ppl": 2.0, "ppl_ref": 2.0}}
+    finals = [
+        {"stats": {"routed_picks": 600, "skipped_picks": 30, "substituted_picks": 6}},
+        {"stats": {"routed_picks": 400, "skipped_picks": 20, "substituted_picks": 4}},
+    ]
+    r = quality._results(c, finals)
+    assert r["skipped_share"] == 0.05 and r["substituted_share"] == 0.01
+    assert r["nll"] == math.log(2.0)
+    zero = [{"stats": {"routed_picks": 0, "skipped_picks": 0, "substituted_picks": 0}}]
+    assert quality._results(c, zero)["skipped_share"] == 0.0 and quality._results(c, [])["substituted_share"] == 0.0

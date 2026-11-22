@@ -22,6 +22,7 @@
 #include "moe/adapters.hpp"
 #include "moe/host_fill.hpp"
 #include "moe/seams.hpp"
+#include "moe/skip.hpp"
 #include "moe/testing.hpp"
 #include "moe/waves.hpp"
 
@@ -91,8 +92,26 @@ struct MoeStep::Impl {
     std::vector<placement::Expert> experts;
     std::vector<float> weights;
     std::vector<std::uint8_t> on_device;
-    std::vector<placement::Tier> tiers;   // per pick: the split's, then the skip hook's
+    std::vector<placement::Tier> tiers;   // per pick: the split's, the true tiers observe and the trace see
     std::vector<std::uint8_t> pick_wait;  // per pick, the skip hook's: 1 if its record is not in RAM yet
+    // Per pick, what runs: the split's tier or skipped (the skip rule's, then the test hook's), the weight it is
+    // computed at, and the stand-in computed in a skipped pick's place (-1: none) at stand_weight.
+    std::vector<placement::Tier> run_tiers;
+    std::vector<float> run_weights;
+    std::vector<std::int32_t> stand_expert;
+    std::vector<float> stand_weight;
+    // One row's skip_row scratch: the picks' and alternates' classes, its outputs, and per alternate its slots.
+    struct Alternate {
+        moe::PickClass cls = moe::PickClass::offline;
+        int device_slot = -1;
+        HostSlot slot{};
+    };
+    std::vector<moe::PickClass> row_classes;
+    std::vector<Alternate> row_alts;
+    std::vector<moe::PickClass> alt_classes;
+    std::vector<std::uint8_t> row_skipped;
+    std::vector<std::int32_t> row_stand;
+    std::vector<float> row_weight;
     // The layer's split, per expert (docs/architecture.md § 10.6 step 5.1), reset through `distinct`.
     struct Split {
         placement::Tier tier = placement::Tier::device;
@@ -230,6 +249,10 @@ struct MoeStep::Impl {
         on_device.resize(n * placement::kPicks);
         tiers.resize(n * placement::kPicks);
         pick_wait.resize(n * placement::kPicks);
+        run_tiers.resize(n * placement::kPicks);
+        run_weights.resize(n * placement::kPicks);
+        stand_expert.resize(n * placement::kPicks);
+        stand_weight.resize(n * placement::kPicks);
         row_session.resize(n);
         row_number.resize(n);
         row_pos.resize(n);
@@ -530,10 +553,107 @@ struct MoeStep::Impl {
         }
     }
 
-    // Step 5.2, OFFLINE-SKIP's hook: may set picks to skipped, nothing else (empty until OFFLINE-SKIP).
-    void skip_hook(const dense::MoeInput& in, std::span<placement::Tier> t, std::span<const std::uint8_t> wait) {
+    // Step 5.2: the opt-in skip rule over the decode and score rows (OFFLINE-SKIP), then the test's observer, which
+    // may set more picks to skipped. Only run_tiers, run_weights and the stand-ins change.
+    void skip_hook(const dense::MoeInput& in, std::size_t n) {
+        std::copy_n(tiers.begin(), n, run_tiers.begin());
+        std::copy_n(in.weights.begin(), n, run_weights.begin());
+        std::fill_n(stand_expert.begin(), n, -1);
+        if (options.skip.candidates != SkipCandidates::off) {
+            skip_layer(in);
+        }
         if (skip_observer) {
-            skip_observer(in, t, wait);
+            skip_observer(in, std::span(run_tiers).first(n), std::span<const std::uint8_t>(pick_wait).first(n));
+        }
+    }
+
+    moe::PickClass class_of(const Split& x) const {
+        if (x.tier == placement::Tier::device) {
+            return moe::PickClass::hot;
+        }
+        return x.tier == placement::Tier::host && !x.join ? moe::PickClass::resident : moe::PickClass::offline;
+    }
+
+    // An alternate's tier without side effects: one of this layer's picks by its split; else a device slot, or a
+    // Host slot in state resident (a lingering slot would need a touch, a loading one is a join: decision 4).
+    Alternate alternate_of(int layer, int e) const {
+        const Split& x = split.at(static_cast<std::size_t>(e));
+        if (x.seen) {
+            return {.cls = class_of(x), .device_slot = x.device_slot, .slot = x.slot};
+        }
+        if (const int d = the_cache().slot(layer, e); d >= 0) {
+            return {.cls = moe::PickClass::hot, .device_slot = d};
+        }
+        if (const std::optional<HostSlot> h = host->find(layer, e);
+            h && host->state(*h) == HostCache::State::resident) {
+            return {.cls = moe::PickClass::resident, .slot = *h};
+        }
+        return {};
+    }
+
+    void skip_layer(const dense::MoeInput& in) {
+        const auto k = static_cast<std::size_t>(in.k);
+        const moe::SkipRule rule = moe::rule_of(options.skip, in.layer);
+        const std::size_t m = in.rows > 0 ? in.alternates.size() / static_cast<std::size_t>(in.rows) : 0;
+        row_classes.resize(k);
+        row_skipped.resize(k);
+        row_stand.resize(k);
+        row_weight.resize(k);
+        for (int r = 0; r < in.rows; ++r) {
+            if (row_phase[static_cast<std::size_t>(r)] == placement::Phase::prefill) {
+                continue;
+            }
+            const std::size_t at = static_cast<std::size_t>(r) * k;
+            for (std::size_t j = 0; j < k; ++j) {
+                row_classes[j] = class_of(split[static_cast<std::size_t>(in.picks[at + j])]);
+            }
+            row_alts.clear();
+            alt_classes.clear();
+            if (rule.substitute && m > 0 && std::any_of(row_classes.begin(), row_classes.end(), [&](moe::PickClass c) {
+                    return c == moe::PickClass::offline ||
+                           (c == moe::PickClass::resident && rule.candidates == SkipCandidates::cold);
+                })) {
+                for (std::size_t a = 0; a < m; ++a) {
+                    row_alts.push_back(alternate_of(in.layer, in.alternates[(static_cast<std::size_t>(r) * m) + a]));
+                    alt_classes.push_back(row_alts.back().cls);
+                }
+            }
+            const std::span<const float> alt_w = alt_classes.empty()
+                                                     ? std::span<const float>{}
+                                                     : in.alternate_weights.subspan(static_cast<std::size_t>(r) * m, m);
+            if (moe::skip_row(
+                    rule,
+                    in.weights.subspan(at, k),
+                    row_classes,
+                    alt_w,
+                    alt_classes,
+                    {.skipped = row_skipped, .stand_in = row_stand, .weight = row_weight}) == 0) {
+                continue;
+            }
+            for (std::size_t j = 0; j < k; ++j) {
+                run_weights[at + j] = row_weight[j];
+                if (row_skipped[j] == 0) {
+                    continue;
+                }
+                run_tiers[at + j] = placement::Tier::skipped;
+                if (row_stand[j] < 0) {
+                    continue;
+                }
+                const auto a = static_cast<std::size_t>(row_stand[j]);
+                const std::int32_t e = in.alternates[(static_cast<std::size_t>(r) * m) + a];
+                stand_expert[at + j] = e;
+                stand_weight[at + j] = row_weight[j];
+                Split& x = split[static_cast<std::size_t>(e)];
+                if (!x.seen) {
+                    x = Split{};
+                    x.seen = true;
+                    x.tier = row_alts[a].cls == moe::PickClass::hot ? placement::Tier::device : placement::Tier::host;
+                    x.device_slot = row_alts[a].device_slot;
+                    x.slot = row_alts[a].slot;
+                    distinct.push_back(e);
+                }
+                x.needed = true;
+            }
         }
     }
 
@@ -737,8 +857,8 @@ struct MoeStep::Impl {
                 "MoeStep::route: " + std::to_string(in.rows) + " rows in a step of " + std::to_string(step_rows));
         }
         split_layer(in, n);
-        const std::span<placement::Tier> t = std::span(tiers).first(n);
-        skip_hook(in, t, std::span<const std::uint8_t>(pick_wait).first(n));
+        skip_hook(in, n);
+        const std::span<const placement::Tier> t = std::span(run_tiers).first(n);
         for (std::size_t i = 0; i < n; ++i) {
             Split& x = split[static_cast<std::size_t>(in.picks[i])];
             if (t[i] == placement::Tier::skipped) {
@@ -751,52 +871,50 @@ struct MoeStep::Impl {
             x.needed = true;
         }
         lease_and_read(in.layer);
-        std::uint64_t host_n = 0, offline_n = 0;
+        MoeCounters layer_n;
+        // A computed pick (a router pick that is not skipped, or a stand-in) into the Hot table or the Cold job.
+        const auto add = [&](int r, std::int32_t e, float w) {
+            const Split& x = split[static_cast<std::size_t>(e)];
+            if (x.tier == placement::Tier::device) {
+                hot_picks.push_back(
+                    {.row = r,
+                     .expert = static_cast<std::int16_t>(e),
+                     .slot = static_cast<std::int16_t>(x.device_slot),
+                     .weight = w});
+                return;
+            }
+            host::ColdPick p{.row = r, .expert = e, .weight = w, .group = row_session[r], .record = x.slot.data};
+            if (x.waits) {
+                p.landed = &host->landed(x.slot);
+            }
+            cold_picks.push_back(p);
+        };
         for (int r = 0; r < in.rows; ++r) {
             MoeCounters& mine = sessions[static_cast<std::size_t>(row_session[r])].counters;
-            mine.routed_picks += static_cast<std::uint64_t>(in.k);
+            MoeCounters row_n{.routed_picks = static_cast<std::uint64_t>(in.k)};
             for (int j = 0; j < in.k; ++j) {
                 const std::size_t i = (static_cast<std::size_t>(r) * in.k) + j;
                 const std::int32_t e = in.picks[i];
-                const float w = in.weights[i];
-                const Split& x = split[static_cast<std::size_t>(e)];
                 experts[i] = static_cast<placement::Expert>(e);
-                weights[i] = w;
-                on_device[i] = t[i] == placement::Tier::device ? 1 : 0;
+                weights[i] = in.weights[i];
+                on_device[i] = tiers[i] == placement::Tier::device ? 1 : 0;
                 switch (t[i]) {
-                    case placement::Tier::device:
-                        hot_picks.push_back(
-                            {.row = r,
-                             .expert = static_cast<std::int16_t>(e),
-                             .slot = static_cast<std::int16_t>(x.device_slot),
-                             .weight = w});
-                        ++mine.hot_picks;
-                        break;
-                    case placement::Tier::host:
-                    case placement::Tier::offline: {
-                        host::ColdPick p{
-                            .row = r, .expert = e, .weight = w, .group = row_session[r], .record = x.slot.data};
-                        if (x.waits) {
-                            p.landed = &host->landed(x.slot);
-                        }
-                        cold_picks.push_back(p);
-                        if (t[i] == placement::Tier::host) {
-                            ++mine.host_picks;
-                            ++host_n;
-                        } else {
-                            ++mine.offline_picks;
-                            ++offline_n;
-                        }
-                        break;
-                    }
-                    case placement::Tier::skipped: break;
+                    case placement::Tier::device: ++row_n.hot_picks; break;
+                    case placement::Tier::host: ++row_n.host_picks; break;
+                    case placement::Tier::offline: ++row_n.offline_picks; break;
+                    case placement::Tier::skipped: ++row_n.skipped_picks; break;
+                }
+                if (t[i] != placement::Tier::skipped) {
+                    add(r, e, run_weights[i]);
+                } else if (stand_expert[i] >= 0) {
+                    add(r, stand_expert[i], stand_weight[i]);
+                    ++row_n.substituted_picks;
                 }
             }
+            add_counters(mine, row_n);
+            add_counters(layer_n, row_n);
         }
-        counters.routed_picks += n;
-        counters.hot_picks += hot_picks.size();
-        counters.host_picks += host_n;
-        counters.offline_picks += offline_n;
+        add_counters(counters, layer_n);
         perf::mark(bd(), in.layer, perf::Event::split);
         const auto rows = static_cast<std::size_t>(in.rows);
         pending = placement::LayerStep{
@@ -827,6 +945,15 @@ struct MoeStep::Impl {
             throw;
         }
         perf::mark(bd(), in.layer, perf::Event::l2_written);
+    }
+
+    static void add_counters(MoeCounters& to, const MoeCounters& n) {
+        to.routed_picks += n.routed_picks;
+        to.hot_picks += n.hot_picks;
+        to.host_picks += n.host_picks;
+        to.offline_picks += n.offline_picks;
+        to.skipped_picks += n.skipped_picks;
+        to.substituted_picks += n.substituted_picks;
     }
 
     // x to fp32 and the Cold job's start, if the layer has Cold picks.

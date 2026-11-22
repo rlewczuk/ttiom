@@ -376,6 +376,8 @@ TEST_SUITE("requests") {
             for (const char* k :
                  {"host_picks",
                   "offline_picks",
+                  "skipped_picks",
+                  "substituted_picks",
                   "promotions_from_host",
                   "ssd_demand_bytes",
                   "ssd_promotion_bytes",
@@ -1307,6 +1309,8 @@ TEST_SUITE("requests") {
                 c.ssd_prefetch_bytes = 3'000'000 + (16384 * calls_);
                 c.ssd_fill_bytes = 4'000'000 + (32768 * calls_);
                 c.promotions_from_host = 9000 + (3 * calls_);
+                c.skipped_picks = 11000 + calls_;  // engine-wide: finals take the session's own
+                c.substituted_picks = 13000 + calls_;
                 return c;
             }
             ttiom::engine::Picks session_picks(std::int32_t session) const override {
@@ -1314,6 +1318,8 @@ TEST_SUITE("requests") {
                 const std::uint64_t own = own_calls_.at(static_cast<std::size_t>(session));
                 p.host_picks = 7 * own;
                 p.offline_picks = 3 * own;
+                p.skipped_picks = 2 * own;
+                p.substituted_picks = own;
                 p.hot_picks = p.routed_picks - p.host_picks - p.offline_picks;  // ≥ 240 routed per own call
                 return p;
             }
@@ -1376,6 +1382,8 @@ TEST_SUITE("requests") {
             const json& st = f.at("stats");
             CHECK(st.at("host_picks") == 7 * calls);
             CHECK(st.at("offline_picks") == 3 * calls);
+            CHECK(st.at("skipped_picks") == 2 * calls);
+            CHECK(st.at("substituted_picks") == calls);
             CHECK(st.at("ssd_demand_bytes") == 4096 * calls);
             CHECK(st.at("ssd_promotion_bytes") == 8192 * calls);
             CHECK(st.at("ssd_prefetch_bytes") == 16384 * calls);

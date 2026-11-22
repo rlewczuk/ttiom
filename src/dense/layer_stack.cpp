@@ -87,7 +87,8 @@ struct Shape {
         KvState& kv,
         const StageChoice& choice,
         std::map<std::string, ttnn::Tensor, std::less<>>& shared,
-        int R) :
+        int R,
+        int alternates_per_row) :
         R(R),
         buffers(device, R, args.dim, kv),
         tables(device, R, layers.sessions()),
@@ -109,7 +110,9 @@ struct Shape {
         staging_host(R * staging_width),
         x_host(static_cast<std::size_t>(R) * args.dim),
         picks(static_cast<std::size_t>(R) * args.n_activated_experts),
-        weights(picks.size()) {}
+        weights(picks.size()),
+        alternates(static_cast<std::size_t>(R) * static_cast<std::size_t>(alternates_per_row)),
+        alternate_weights(alternates.size()) {}
     Shape(const Shape&) = delete;
     Shape& operator=(const Shape&) = delete;
 
@@ -129,6 +132,8 @@ struct Shape {
     bool x_host_ready = false;
     std::vector<std::int32_t> picks;
     std::vector<float> weights;
+    std::vector<std::int32_t> alternates;  // rows × Config::alternates
+    std::vector<float> alternate_weights;
 };
 
 struct Runtime {
@@ -239,7 +244,8 @@ Runtime::Runtime(
     report.activations = measure(device, [&] {
         for (int R : {kDecodeRows, config.chunk_tokens}) {
             if (shapes.empty() || shapes.back()->R != R) {
-                shapes.push_back(std::make_unique<Shape>(device, args, *weights, layers, kv, choice, shared, R));
+                shapes.push_back(
+                    std::make_unique<Shape>(device, args, *weights, layers, kv, choice, shared, R, config.alternates));
             }
         }
     });
@@ -519,6 +525,7 @@ void Runtime::run(const Step& step) {
     const int k = args.n_activated_experts;
     const auto picks = std::span<const std::int32_t>(s.picks).first(static_cast<std::size_t>(rows) * k);
     const auto weights_ = std::span<const float>(s.weights).first(picks.size());
+    const std::size_t alts = static_cast<std::size_t>(rows) * static_cast<std::size_t>(config.alternates);
     const auto x_host = [&s, rows, dim = static_cast<std::size_t>(args.dim)] {
         const std::size_t n = rows * dim;
         if (!s.x_host_ready) {
@@ -580,11 +587,21 @@ void Runtime::run(const Step& step) {
                 std::span<const float>(s.staging_host).first(rows * s.staging_width),
                 rows,
                 std::span(s.picks).first(picks.size()),
-                std::span(s.weights).first(picks.size()));
+                std::span(s.weights).first(picks.size()),
+                std::span(s.alternates).first(alts),
+                std::span(s.alternate_weights).first(alts));
         }
         perf::mark(bd, layer, perf::Event::picks);
         const MoeInput in{
-            .step = step, .layer = layer, .rows = rows, .k = k, .picks = picks, .weights = weights_, .x_host = x_host};
+            .step = step,
+            .layer = layer,
+            .rows = rows,
+            .k = k,
+            .picks = picks,
+            .weights = weights_,
+            .x_host = x_host,
+            .alternates = std::span<const std::int32_t>(s.alternates).first(alts),
+            .alternate_weights = std::span<const float>(s.alternate_weights).first(alts)};
         moe.route(in);
         run_segment({.kind = SegmentId::Kind::B, .layer = layer});
         perf::mark(bd, layer, perf::Event::b_enqueued);
@@ -744,6 +761,11 @@ void check_open(const Config& config, const ModelArgs& args) {
         throw std::invalid_argument(
             "LayerStack: sessions " + std::to_string(config.sessions) + " is outside [1, " +
             std::to_string(kMaxSessions) + "]");
+    }
+    if (config.alternates < 0 || config.alternates > args.n_routed_experts - args.n_activated_experts) {
+        throw std::invalid_argument(
+            "LayerStack: alternates " + std::to_string(config.alternates) + " is outside [0, " +
+            std::to_string(args.n_routed_experts - args.n_activated_experts) + "]");
     }
 }
 

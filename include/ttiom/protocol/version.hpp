@@ -44,6 +44,7 @@ enum class WarningCode : std::uint8_t {
     perf_sync_segments,
     sampling_overridden,
     unknown_cancel,
+    skip_inactive,
     unknown
 };
 // Never a string on the wire: fatal_code() is its conversion, and name() gives "ok" or the fatal code's name.

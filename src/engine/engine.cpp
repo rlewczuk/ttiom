@@ -694,6 +694,8 @@ void Running::final(
         stats.hot_picks = own.hot_picks;
         stats.host_picks = own.host_picks;
         stats.offline_picks = own.offline_picks;
+        stats.skipped_picks = own.skipped_picks;
+        stats.substituted_picks = own.substituted_picks;
     }
     protocol::FinalEvent f = final_event(
         request.id,

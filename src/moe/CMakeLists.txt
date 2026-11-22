@@ -11,6 +11,8 @@ target_sources(libttiom
         moe_step.cpp
         policy_choice.cpp
         seams.hpp
+        skip.cpp
+        skip.hpp
         testing.hpp
         waves.cpp
         waves.hpp

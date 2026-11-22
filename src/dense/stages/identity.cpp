@@ -38,7 +38,8 @@ private:
     StageEnv& env_;
 };
 
-// router: x_fp8 = x; staging = x ‖ the zero scores of allocation; picks 0..k-1, each weighted route_scale / k.
+// router: x_fp8 = x; staging = x ‖ the zero scores of allocation; picks 0..k-1, each weighted route_scale / k;
+// alternates k, k+1, ... at weight 0.
 class Router : public RouterStage {
 public:
     explicit Router(StageEnv& env) : env_(env) {}
@@ -56,15 +57,22 @@ public:
         std::span<const float> /*staging_rows*/,
         int rows,
         std::span<std::int32_t> picks,
-        std::span<float> weights) override {
+        std::span<float> weights,
+        std::span<std::int32_t> alternates,
+        std::span<float> alternate_weights) override {
         const int k = env_.args.n_activated_experts;
         const auto weight = static_cast<float>(env_.args.route_scale / k);
+        const int a = rows > 0 ? static_cast<int>(alternates.size()) / rows : 0;
         for (int i = 0; i < rows; ++i) {
             for (int j = 0; j < k; ++j) {
                 picks[(i * k) + j] = j;
             }
+            for (int j = 0; j < a; ++j) {
+                alternates[(i * a) + j] = k + j;
+            }
         }
         std::fill_n(weights.begin(), static_cast<std::ptrdiff_t>(rows) * k, weight);
+        std::fill(alternate_weights.begin(), alternate_weights.end(), 0.0f);
     }
 
 private:

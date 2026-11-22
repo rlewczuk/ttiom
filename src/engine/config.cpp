@@ -5,6 +5,7 @@
 #include <sched.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -17,6 +18,7 @@
 #include "ttiom/protocol/event.hpp"
 #include "ttiom/protocol/version.hpp"
 #include "ttiom/host/thread_pool.hpp"
+#include "ttiom/placement/policy.hpp"
 #include "ttiom/reader/reader.hpp"
 
 namespace ttiom::engine {
@@ -26,7 +28,20 @@ using nlohmann::json;
 namespace {
 
 // depth_list: reader.depth, checked by reader::parse_depth.
-enum class Kind : std::uint8_t { boolean, integer, string, path, enumeration, cpulist, budget, depth_list, placement };
+// number: a JSON number in [num_min, num_max]. layer_values: moe.skip.layer_thresholds, parse_layer_thresholds.
+enum class Kind : std::uint8_t {
+    boolean,
+    integer,
+    number,
+    string,
+    path,
+    enumeration,
+    cpulist,
+    budget,
+    depth_list,
+    layer_values,
+    placement
+};
 
 constexpr std::int64_t int32_max = std::numeric_limits<std::int32_t>::max();
 
@@ -41,6 +56,7 @@ struct Config::KeyDef {
     std::vector<std::string_view> choices = {};    // enumeration
     bool non_empty = false;                        // cpulist
     const char* (*check)(std::int64_t) = nullptr;  // an integer's extra rule: the reason it fails, or nullptr
+    double num_min = 0.0, num_max = 1.0;           // number
 };
 
 namespace {
@@ -84,6 +100,16 @@ const std::vector<KeyDef>& engine_keys() {
         {"memory.lock_host_variants", Kind::boolean, true},
         {"memory.cap_mib", Kind::budget, "auto", 1},
         {"moe.host_fill", Kind::boolean, true},
+        // The opt-in skip rule (005-SSD-STREAMING/OFFLINE-SKIP); min_keep's bound is k = 6, substitute_top's the
+        // 384 experts.
+        {"moe.skip.candidates", Kind::enumeration, "off", 0, 0, {"off", "offline", "cold"}},
+        {"moe.skip.threshold", Kind::number, 0.0},
+        {"moe.skip.layer_thresholds", Kind::layer_values, ""},
+        {"moe.skip.mass_budget", Kind::number, 0.0},
+        {"moe.skip.min_keep", Kind::integer, 2, 1, 6},
+        {"moe.skip.renormalize", Kind::boolean, false},
+        {"moe.skip.substitute", Kind::boolean, false},
+        {"moe.skip.substitute_top", Kind::integer, 12, 7, 384},
         {"cache.budget_mib", Kind::budget, "auto"},
         {"cache.reserve_mib", Kind::integer, 600},
         {"cache.verify_checksums", Kind::boolean, false},
@@ -236,6 +262,12 @@ CpuDefaults cpu_defaults(const CpuTopology& topology) {
     return {step, format_cpu_list(host), format_cpu_list(aux), format_cpu_list(engram), format_cpu_list(service)};
 }
 
+std::string format_number(double v) {
+    std::ostringstream s;
+    s << v;
+    return s.str();
+}
+
 // The reason a raw value does not fit the key's kind, or "" with `raw` coerced to its stored form.
 std::string check_value(const KeyDef& def, json& raw) {
     switch (def.kind) {
@@ -257,6 +289,24 @@ std::string check_value(const KeyDef& def, json& raw) {
             }
             return "";
         }
+        case Kind::number: {
+            const std::string range = "a number in " + format_number(def.num_min) + ".." + format_number(def.num_max);
+            if (!raw.is_number()) {
+                return "must be " + range;
+            }
+            const double v = raw.get<double>();
+            return v >= def.num_min && v <= def.num_max ? "" : "out of range: must be " + range;
+        }
+        case Kind::layer_values:
+            if (!raw.is_string()) {
+                return "must be a string \"L:v,L:v\"";
+            }
+            try {
+                (void)parse_layer_thresholds(raw.get<std::string>());
+            } catch (const ConfigError& e) {
+                return std::string(e.what()).substr(e.key().size() + 2);
+            }
+            return "";
         case Kind::string:
         case Kind::path: return raw.is_string() ? "" : "must be a string";
         case Kind::enumeration: {
@@ -319,6 +369,77 @@ std::string check_value(const KeyDef& def, json& raw) {
 
 ConfigError::ConfigError(std::string key, const std::string& reason) :
     std::runtime_error(key + ": " + reason), key_(std::move(key)) {}
+
+std::vector<std::pair<int, double>> parse_layer_thresholds(std::string_view text) {
+    constexpr const char* key = "moe.skip.layer_thresholds";
+    std::vector<std::pair<int, double>> out;
+    if (text.empty()) {
+        return out;
+    }
+    std::set<int> seen;
+    std::size_t at = 0;
+    while (true) {
+        const std::size_t comma = text.find(',', at);
+        const std::string item(text.substr(at, comma == std::string_view::npos ? std::string_view::npos : comma - at));
+        const std::size_t colon = item.find(':');
+        const auto bad = [&](const std::string& why) {
+            return ConfigError(
+                key,
+                "item \"" + item + "\": " + why + " (\"L:v,L:v\", L 0.." + std::to_string(placement::kLayers - 1) +
+                    ", v 0..1)");
+        };
+        if (colon == std::string::npos) {
+            throw bad("no ':'");
+        }
+        const std::string layer = item.substr(0, colon), value = item.substr(colon + 1);
+        std::size_t used = 0;
+        int l = -1;
+        double v = -1.0;
+        try {
+            l = std::stoi(layer, &used);
+            if (used != layer.size() || layer.empty() || !std::isdigit(static_cast<unsigned char>(layer[0]))) {
+                throw std::invalid_argument("layer");
+            }
+        } catch (const std::exception&) {
+            throw bad("the layer is not an integer");
+        }
+        try {
+            v = std::stod(value, &used);
+            if (used != value.size() || value.empty() || std::isspace(static_cast<unsigned char>(value[0]))) {
+                throw std::invalid_argument("value");
+            }
+        } catch (const std::exception&) {
+            throw bad("the value is not a number");
+        }
+        if (l < 0 || l >= placement::kLayers) {
+            throw bad("the layer is out of range");
+        }
+        if (!(v >= 0.0 && v <= 1.0)) {
+            throw bad("the value is out of range");
+        }
+        if (!seen.insert(l).second) {
+            throw bad("layer " + std::to_string(l) + " given twice");
+        }
+        out.emplace_back(l, v);
+        if (comma == std::string_view::npos) {
+            return out;
+        }
+        at = comma + 1;
+    }
+}
+
+std::vector<std::string> inactive_skip_keys(const Config& c) {
+    std::vector<std::string> keys;
+    if (c.get_string("moe.skip.candidates") != "off") {
+        return keys;
+    }
+    for (const auto& def : engine_keys()) {
+        if (def.key.rfind("moe.skip.", 0) == 0 && def.key != "moe.skip.candidates" && c.value(def.key) != def.def) {
+            keys.emplace_back(def.key);
+        }
+    }
+    return keys;
+}
 
 CpuTopology read_cpu_topology() {
     const std::filesystem::path sys = "/sys/devices/system/cpu";
@@ -575,6 +696,14 @@ std::int64_t Config::get_int(std::string_view key) const {
         wrong_getter("get_int", key);
     }
     return e.value.get<std::int64_t>();
+}
+
+double Config::get_number(std::string_view key) const {
+    const Entry& e = entry(key, "get_number");
+    if (e.def->kind != Kind::number) {
+        wrong_getter("get_number", key);
+    }
+    return e.value.get<double>();
 }
 
 std::string Config::get_string(std::string_view key) const {

@@ -12,6 +12,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "ttiom/placement/config.hpp"
@@ -64,6 +65,7 @@ public:
     bool fake() const { return fake_; }
     bool get_bool(std::string_view key) const;
     std::int64_t get_int(std::string_view key) const;
+    double get_number(std::string_view key) const;          // a number key (moe.skip.threshold, mass_budget)
     std::string get_string(std::string_view key) const;     // strings, paths, enums, cpulists as written
     std::vector<int> get_cpus(std::string_view key) const;  // a cpulist key, parsed
     std::optional<std::uint64_t> cache_budget_mib() const;  // nullopt: "auto"
@@ -96,5 +98,13 @@ private:
     std::map<std::string, Entry, std::less<>> entries_;
     placement::Config placement_;
 };
+
+// moe.skip.layer_thresholds: "" or "L:v,L:v" (L 0..39, each once; v in [0, 1]), in the written order. ConfigError
+// naming the key otherwise.
+std::vector<std::pair<int, double>> parse_layer_thresholds(std::string_view);
+
+// The moe.skip.* keys other than candidates that are not at their default while candidates is off: the
+// skip_inactive warning's (docs/engine.md). Empty when candidates is on.
+std::vector<std::string> inactive_skip_keys(const Config&);
 
 }  // namespace ttiom::engine

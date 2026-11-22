@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 
 from ttiom import paths
-from ttiom.eval import prompt
+from ttiom.eval import prompt, telemetry
 from ttiom.eval.report import write_report, write_text
 from ttiom.eval.runs import RunError, Session, fake_ids
 
@@ -155,16 +155,21 @@ def run(args: argparse.Namespace) -> int:
                 **decode_stats([t.ms for t in gen.tokens]),
                 "hot_share": _hot_share(final["stats"]),
                 "breakdown": run_breakdown(final),
+                "telemetry": telemetry.telemetry(final),
             }
         )
     results = {k: _median([p[k] for p in per_run]) for k in KEYS}
     results["prompt_tokens"] = int(results["prompt_tokens"])
     results["decode_steps"] = DECODE_STEPS
     results["breakdown"] = _breakdown_median([p["breakdown"] for p in per_run])
+    results["telemetry"] = telemetry.median([p["telemetry"] for p in per_run])
     results["per_run"] = per_run
     configs = [{"name": "default", "config": config, "results": results}]
     headline = {k: results[k] for k in ("prefill_tok_s", "decode_tok_s_median")}
-    write_report(session, configs, headline, [*_table(results), *_breakdown_table(results["breakdown"])])
+    columns = [(f"run {n}", p["telemetry"]) for n, p in enumerate(per_run, 1)] + [("median", results["telemetry"])]
+    lines = [*_table(results), *_breakdown_table(results["breakdown"])]
+    lines += ["", "Telemetry (per run and median):", "", *telemetry.table(columns)]
+    write_report(session, configs, headline, lines)
     print(
         f"prefill {results['prefill_tok_s']:.1f} tok/s  decode {results['decode_tok_s_median']:.2f} tok/s "
         f"(median of {args.runs})"

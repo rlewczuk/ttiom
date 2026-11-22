@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from ttiom.client import Engine
-from ttiom.eval import cli
+from ttiom.eval import cli, quality
 from ttiom.eval.runs import fake_ids
 from ttiom.eval.scoring import score_segments
 from ttiom.quality import cli as quality_cli
@@ -153,3 +153,47 @@ def test_short_answer_fails(run, short_engine, tmp_path, monkeypatch, capsys):
     assert "score rows" in capsys.readouterr().err
     assert not (tmp_path / "data").exists()
     assert not (out / "summary.json").exists()
+
+
+def test_configs_default_alone(run, engine_bin, tmp_path, monkeypatch):
+    _, _, ids, teacher, _ = run
+    monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
+    out = tmp_path / "out"
+    argv = ["quality", "--fake", "--engine", str(engine_bin), "--ids", str(ids), "--teacher", str(teacher)]
+    assert cli.main([*argv, "--out", str(out), "--configs", "default"]) == 0
+    summary = json.loads((out / "summary.json").read_text())
+    assert [c["name"] for c in summary["configs"]] == ["default"]
+    [h] = (tmp_path / "data" / "eval" / "history.jsonl").read_text().splitlines()
+    assert list(json.loads(h)["headline"]) == ["default"]
+    stderr = (out / "default" / "engine.stderr.jsonl").read_text().splitlines()
+    assert sum(json.loads(line)["type"] == "ready" for line in stderr) == 1
+    assert not (out / "cpu-repro").exists()
+
+
+@pytest.mark.parametrize("names", ["nope", "default,default", "", "default,", "cpu-repro,nope"])
+def test_configs_usage_errors(names, tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
+    out = tmp_path / "out"
+    assert cli.main(["quality", "--fake", "--out", str(out), "--configs", names]) == 2
+    assert "--configs" in capsys.readouterr().err
+    assert not (out / "summary.json").exists() and not (tmp_path / "data").exists()
+
+
+def test_configs_run_in_configs_order():
+    assert quality.configs_arg("cpu-repro,default") == ("default", "cpu-repro")
+    assert quality.configs_arg("cpu-repro") == ("cpu-repro",)
+
+
+def _config(name, **extra) -> dict:
+    return {"name": name, "results": {"kl": 0.08, "kl_p99": 0.9, "top1": 0.88, "ppl": 3.3, "ppl_teacher": 3.2, **extra}}
+
+
+def test_table_nll_column_only_with_nll():
+    lines = quality._table([_config("default"), _config("cpu-repro")])
+    assert "NLL" not in lines[0] and len(lines) == 4
+    assert lines[2] == "| default | 0.08000 (Strata 0.107) | 0.9000 | 88.00% | 3.300 | 3.200 |"
+    lines = quality._table([_config("default", nll=1.23456), _config("cpu-repro")])
+    assert lines[0] == "| config | KL | KL p99 | top-1 | PPL | PPL Teacher | NLL |"
+    assert lines[1] == "|---|---|---|---|---|---|---|"
+    assert lines[2].endswith("| 3.200 | 1.2346 |")
+    assert lines[3].endswith("| 3.200 | n/a |")

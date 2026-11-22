@@ -196,6 +196,8 @@ uv run --project python ttiom-eval speed --timeout 1350     # ≈ 4 min
 - `--cores 8|16`: 8 pins the engine with `taskset` to the first 8 cores of CPU 0's L3 and their SMT siblings (`0-7,16-23` here); the engine's CPU keys then follow their rule over those CPUs. 16 (the default) pins nothing.
 - Exit 0 means the tool completed, whatever the numbers; 1 a tool or engine failure; 2 a usage error.
 - Many sessions (BATCH): `batch-speed` reports aggregate and per-session decode tok/s, decode ms and time to first token for 1, 8 and 32 concurrent requests (one fresh engine each, at `context_length` 131072, 16384 and 4096), with `kv_mib`, `cache_slots` and the Hot share; `batch-quality` scores TEACHER's segments at `sessions=1`, and at `sessions=32` idle and while 31 other requests generate. Their ctest entries are `batch_bench` and `batch_quality` (label `model`).
+- Telemetry: `speed` (per run and the median) and `batch-speed` (per configuration, its requests pooled) add a table of Hot, Host and Offline pick rates, SSD bytes per token, mean demand read and queue times and stall times, from each `final`'s counters (`docs/PERF.md` § [Telemetry](docs/PERF.md#telemetry)).
+- `quality --configs NAME,…` runs only the named configurations (`default`, `cpu-repro`; default both).
 
 **Results** (PERF's Acceptance runs, 2026-11-12). ttiom `d73b56491637` (`ttiom_commit`), tt-metal `ttiom/main` `21dfb03a74` (`tt_metal_commit`); RelWithDebInfo build of ttiom on the RelWithDebInfo `tt-metalium` packages; AMD Ryzen 9 9950X, 186 GiB, PCIe 16.0 GT/s x4, `memlock_ok` true. Targets: prefill ≥ 50 tok/s, decode ≥ 10 tok/s.
 

@@ -7,7 +7,7 @@ import json
 import numpy as np
 import pytest
 
-from ttiom.eval import cli
+from ttiom.eval import cli, telemetry
 from ttiom.eval.runs import RunError
 from ttiom.eval.speed import decode_stats
 
@@ -61,7 +61,7 @@ def test_report_tree_and_history(one):
     assert set(COMMON) <= set(summary) and summary["kind"] == "speed"
     [c] = summary["configs"]
     assert c["name"] == "default" and c["config"]["placement.profile.shipped_only"] is True
-    assert list(c["results"]) == [*RESULTS, "breakdown", "per_run"]
+    assert list(c["results"]) == [*RESULTS, "breakdown", "telemetry", "per_run"]
     [line] = (tmp / "data" / "eval" / "history.jsonl").read_text().splitlines()
     h = json.loads(line)
     assert h["kind"] == "speed"
@@ -96,7 +96,7 @@ def test_results_recomputed_from_events(one):
     assert r["prefill_tok_s"] == final["timings"]["prefill_tok_s"]
     assert final["stats"]["routed_picks"] > 0
     assert r["hot_share"] == final["stats"]["hot_picks"] / final["stats"]["routed_picks"]
-    assert r["per_run"] == [{**{k: r[k] for k in RESULTS}, "breakdown": r["breakdown"]}]
+    assert r["per_run"] == [{**{k: r[k] for k in RESULTS}, "breakdown": r["breakdown"], "telemetry": r["telemetry"]}]
 
 
 def test_breakdown_from_the_final(one):
@@ -132,6 +132,25 @@ def test_three_runs_report_their_medians(three):
         for k in BREAKDOWN_KEYS:
             want = np.median([p["breakdown"][phase][k] for p in r["per_run"]])
             assert r["breakdown"][phase][k] == want, (phase, k)
+
+
+def test_telemetry_per_run_and_median(three):
+    _, out, summary = three
+    r = summary["configs"][0]["results"]
+    finals = [e for e in _events(out) if e["type"] == "final"]
+    assert len(finals) == len(r["per_run"]) == 3
+    for p, final in zip(r["per_run"], finals, strict=True):
+        assert list(p["telemetry"]) == list(telemetry.FIELDS)
+        assert p["telemetry"] == telemetry.telemetry(final)
+        assert p["telemetry"]["hot_rate"] == p["hot_share"]
+    assert list(r["telemetry"]) == list(telemetry.FIELDS)
+    assert r["telemetry"] == telemetry.median([p["telemetry"] for p in r["per_run"]])
+    md = (out / "summary.md").read_text().splitlines()
+    head = md.index("| field | run 1 | run 2 | run 3 | median |")
+    assert md[head - 2] == "Telemetry (per run and median):"
+    columns = [(f"run {n}", p["telemetry"]) for n, p in enumerate(r["per_run"], 1)] + [("median", r["telemetry"])]
+    assert md[head : head + 23] == telemetry.table(columns)
+    assert "| decode_demand_read_ms_mean | n/a | n/a | n/a | n/a |" in md  # the fake makes no demand reads
 
 
 def test_decode_stats_leave_out_the_first_token():

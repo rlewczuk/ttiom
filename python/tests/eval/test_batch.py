@@ -8,7 +8,7 @@ from collections import Counter
 
 import pytest
 
-from ttiom.eval import batch, prompt
+from ttiom.eval import batch, prompt, telemetry
 from ttiom.eval.batch import Timeline
 from ttiom.eval.runs import RunError
 
@@ -104,7 +104,7 @@ def test_hot_share():
 
 # --- the reports --fake
 
-SPEED_RESULTS = [*batch.SPEED_KEYS, "per_session"]
+SPEED_RESULTS = [*batch.SPEED_KEYS, "per_session", "telemetry"]
 QUALITY_RESULTS = {*batch.QUALITY_KEYS, "segments"}
 
 
@@ -142,10 +142,17 @@ def test_batch_speed_report(speed):
         assert r["decode_ms_p10"] <= r["decode_ms_p50"] <= r["decode_ms_p90"]
         assert r["ttft_ms_p50"] <= r["ttft_ms_max"] and r["aggregate_tok_s"] > 0
         assert 0 <= r["hot_share"] <= 1
+        assert list(r["telemetry"]) == list(telemetry.FIELDS)
+        assert r["telemetry"]["hot_rate"] == r["hot_share"]  # both Σ hot ÷ Σ routed over the requests
         assert (out / c["name"] / "engine.stderr.jsonl").is_file()
     [line] = (tmp / "data" / "eval" / "history.jsonl").read_text().splitlines()
     assert json.loads(line)["kind"] == "batch-speed"
-    assert "| 32 | 4096 |" in (out / "summary.md").read_text()
+    md = (out / "summary.md").read_text().splitlines()
+    assert "| 32 | 4096 |" in "\n".join(md)
+    head = md.index("| field | sessions-1 | sessions-8 | sessions-32 |")
+    assert md[head - 2] == "Telemetry (each configuration's requests pooled):"
+    columns = [(c["name"], c["results"]["telemetry"]) for c in summary["configs"]]
+    assert md[head : head + 23] == telemetry.table(columns)
 
 
 def _ids_file(path):

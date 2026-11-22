@@ -75,6 +75,30 @@ SYNC's runs (2026-11-09, ttiom on the RelWithDebInfo packages 9d0df20ca0, one en
 
 ## Benchmark harness (`ttiom-eval matrix`, `abba`)
 
+### Telemetry
+
+`python/src/ttiom/eval/telemetry.py` turns a `final` event's streaming counters (`docs/ENGINE-JSONL.md` § stdout: `stats` and `timings.breakdown`, with HOST-TIER/PHASE-COUNTERS' per-phase picks and bytes) into 21 flat fields; `matrix` and `abba` print them with its `table` and `fmt`. In `summary.json`: `speed` `results.per_run[i].telemetry` and `results.telemetry` (their median); `batch-speed` `results.telemetry` per configuration (its finals pooled). `summary.md` shows them as one row per field, one column per run (and the median) or per configuration.
+
+P is `prefill` or `decode`, `bd[P]` is `timings.breakdown[P]`; the order is that of the table.
+
+| Field | Value | Unit (`fmt`) |
+|:--|:--|:--|
+| `hot_rate`, `host_rate`, `offline_rate` | `stats.hot_picks`, `host_picks`, `offline_picks` ÷ `stats.routed_picks` (the request, all phases) | % |
+| `decode_hot_rate`, `decode_host_rate`, `decode_offline_rate` | `bd.decode.hot_picks`, `host_picks`, `offline_picks` ÷ `bd.decode.routed_picks` | % |
+| `decode_ssd_demand_bytes_per_token`, `decode_ssd_promotion_bytes_per_token`, `decode_ssd_prefetch_bytes_per_token` | `bd.decode.ssd_<class>_bytes` ÷ `bd.decode.steps` | MB (10⁶ B) |
+| `decode_demand_read_ms_mean`, `decode_demand_queue_ms_mean` | `bd.decode.demand_read_ms`, `demand_queue_ms` ÷ `bd.decode.demand_reads`: mean service and queue time per demand read | ms |
+| `prefill_hot_rate`, `prefill_host_rate`, `prefill_offline_rate` | as decode's, from `bd.prefill` | % |
+| `prefill_ssd_demand_bytes_per_token`, `prefill_ssd_promotion_bytes_per_token`, `prefill_ssd_prefetch_bytes_per_token` | `bd.prefill.ssd_<class>_bytes` ÷ `prompt_tokens` | MB |
+| `prefill_demand_read_ms_mean`, `prefill_demand_queue_ms_mean` | as decode's, from `bd.prefill` | ms |
+| `decode_stall_ms_per_step` | `bd.decode.stall_ms` ÷ `bd.decode.steps` | ms |
+| `prefill_stall_ms` | `bd.prefill.stall_ms` (the whole prompt's) | ms |
+
+- **`n/a`** (`null` in `summary.json`): an input field is absent from the `final` (an older build; the per-phase picks and bytes before PHASE-COUNTERS), or the divisor is 0 (a phase that did not run, no routed pick, no demand read). A median over runs is `n/a` when any run's is.
+- **Read efficiency** is `decode_demand_read_ms_mean`, the service time per read; the queue time is reported, not bounded (a layer's reads queue on one lane).
+- **Pooled** (`batch-speed`): the 9 rate fields from the configuration's summed picks (Σ numerator ÷ Σ divisor over its requests), every other field the median of the per-request values.
+- **Shared steps:** bytes, stall and read times count a step whole in each request it carries, so at N Sessions a `*_bytes_per_token` figure is per step of N tokens; it is not divided by N. At 1 Session it is per token.
+- The existing `hot_share` keys stay; `hot_rate` equals them.
+
 ### Cold cache and the quiet gate
 
 `--cold` (every `ttiom-eval` command; `matrix` and `abba` always) prepares each engine start (`python/src/ttiom/eval/hygiene.py`):

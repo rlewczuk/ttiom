@@ -23,9 +23,27 @@ STRATA_KL = 0.107  # Strata's KL on the same set, shown for information
 KEYS = ("positions", "kl", "top1", "ppl", "ppl_teacher")
 
 
+def configs_arg(text: str) -> tuple[str, ...]:
+    """--configs NAME,...: names of CONFIGS, none unknown, empty or repeated; returned in CONFIGS order."""
+    names = text.split(",")
+    for name in names:
+        if name not in CONFIGS:
+            raise argparse.ArgumentTypeError(f"{name!r} is not one of {', '.join(CONFIGS)}")
+    if len(set(names)) != len(names):
+        raise argparse.ArgumentTypeError(f"a repeated name in {text!r}")
+    return tuple(name for name in CONFIGS if name in names)
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ids", metavar="FILE", type=Path, default=ids.TEXTS_DIR / "set.ids.json", help="the ids file")
     parser.add_argument("--teacher", metavar="FILE", type=Path, help="default: $TTIOM_DATA_DIR/teacher/teacher.tsv")
+    parser.add_argument(
+        "--configs",
+        metavar="NAME,...",
+        type=configs_arg,
+        default=tuple(CONFIGS),
+        help=f"the configurations to run, in this order: {', '.join(CONFIGS)} (default all)",
+    )
 
 
 def _results(c: dict) -> dict:
@@ -52,14 +70,21 @@ def _compare_text(teacher: Path, rows: Path) -> str:
 
 
 def _table(configs: list[dict]) -> list[str]:
-    lines = ["| config | KL | KL p99 | top-1 | PPL | PPL Teacher |", "|---|---|---|---|---|---|"]
+    nll = any("nll" in c["results"] for c in configs)  # OFFLINE-SKIP's key; a column only when some config has it
+    lines = [
+        "| config | KL | KL p99 | top-1 | PPL | PPL Teacher |" + (" NLL |" if nll else ""),
+        "|---|---|---|---|---|---|" + ("---|" if nll else ""),
+    ]
     for c in configs:
         r = c["results"]
         kl = f"{r['kl']:.5f}" + (f" (Strata {STRATA_KL})" if c["name"] == "default" else "")
-        lines.append(
+        line = (
             f"| {c['name']} | {kl} | {r['kl_p99']:.4f} | {100 * r['top1']:.2f}% | {r['ppl']:.3f} | "
             f"{r['ppl_teacher']:.3f} |"
         )
+        if nll:
+            line += f" {r['nll']:.4f} |" if "nll" in r else " n/a |"
+        lines.append(line)
     return lines
 
 
@@ -72,8 +97,8 @@ def run(args: argparse.Namespace) -> int:
     teacher_path = args.teacher or paths.data_dir() / "teacher" / "teacher.tsv"
     teacher = read_rows(teacher_path)  # before any engine starts: a missing Teacher fails at once
     configs = []
-    for name, keys in CONFIGS.items():
-        with session.engine(name, keys) as r:
+    for name in args.configs:
+        with session.engine(name, CONFIGS[name]) as r:
             rows = score_segments(r.engine, segments, timeout=r.left())
             config = r.engine.config["config"]
         if (n := sum(len(x) for x in rows.values())) != expected:

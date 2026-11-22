@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 from ttiom import paths
-from ttiom.eval import prompt
+from ttiom.eval import prompt, telemetry
 from ttiom.eval.quality import _compare_text, _results
 from ttiom.eval.report import write_report
 from ttiom.eval.runs import RunError, Session, fake_ids
@@ -240,9 +240,12 @@ def run_speed(args: argparse.Namespace) -> int:
         }
         results = {k: results[k] for k in SPEED_KEYS}
         results["per_session"] = figures["per_session"]
+        results["telemetry"] = telemetry.pooled([t.final for t in timelines])
         configs.append({"name": name, "config": config, "results": results})
     headline = {c["name"]: {k: c["results"][k] for k in ("aggregate_tok_s", "session_tok_s_median")} for c in configs}
-    write_report(session, configs, headline, _speed_table(configs))
+    columns = [(c["name"], c["results"]["telemetry"]) for c in configs]
+    lines = [*_speed_table(configs), "", "Telemetry (each configuration's requests pooled):", ""]
+    write_report(session, configs, headline, [*lines, *telemetry.table(columns)])
     for c in configs:
         r = c["results"]
         print(

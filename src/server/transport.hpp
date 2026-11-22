@@ -55,7 +55,7 @@ std::unique_ptr<Transport> tcp_transport(int fd);
 using TransportFactory = std::function<std::unique_ptr<Transport>(int fd, Deadline handshake)>;  // nullptr: dropped
 
 struct ListenerSpec {
-    std::string scheme;  // "http", "https"
+    std::string scheme;  // "http", "https"; over the connection cap only "http" gets the plain 503, others a close
     ListenAddress address;
     TransportFactory wrap;
 };

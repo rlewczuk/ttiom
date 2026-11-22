@@ -395,6 +395,48 @@ TEST_SUITE("tls") {
         CHECK_FALSE(c.send("z"));
     }
 
+    TEST_CASE(
+        "tls: connection cap: a client over the cap on HTTPS is closed before the handshake, with no plain-text "
+        "bytes") {
+        const Tls tls;
+        auto s = tls_settings();
+        s.connections = 1;
+        Fixture f(s, {}, tls_listeners(tls));
+        auto holder = std::make_unique<TestClient>(f.port(), tls.client());  // keep-alive, idle: holds the slot
+        REQUIRE_MESSAGE(holder->connected(), holder->tls_error());
+        REQUIRE(holder->send("GET /echo HTTP/1.1\r\n\r\n"));
+        REQUIRE(holder->read_response().status == 200);
+        {
+            const TestClient verified(f.port(), tls.client());
+            CHECK_FALSE(verified.connected());
+            CAPTURE(verified.tls_error());
+            CHECK(verified.tls_error().find("wrong version number") == std::string::npos);  // not HTTP bytes
+        }
+        // Silent raw clients, back to back: each is closed with nothing sent, well before the 5 s handshake
+        // deadline, so the accept thread never waits on one.
+        for (int i = 0; i < 2; ++i) {
+            CAPTURE(i);
+            const auto t0 = Clock::now();
+            TestClient silent(f.port());
+            REQUIRE(silent.connected());
+            CHECK(silent.read_raw(slack(seconds(1))).empty());
+            CHECK(silent.wait_closed(slack(seconds(1))) != Closed::open);
+            CHECK(seconds_since(t0) < slack_s(1.0));
+        }
+        const auto access = f.wait_log("access", 4);  // the holder's 200, then the three 503s
+        int overloaded = 0;
+        for (const auto& a : access) {
+            if (a.at("status") == 503) {
+                ++overloaded;
+                CHECK(a.at("error_code") == "server_is_overloaded");
+                CHECK(a.at("scheme") == "https");
+            }
+        }
+        CHECK(overloaded >= 2);
+        holder.reset();
+        CHECK(served_soon(f, tls));
+    }
+
     TEST_CASE("tls: handshake failures: silence, plain HTTP and an untrusted cert drop the connection, not the slot") {
         const Tls tls;
         const TempDir other_dir;
@@ -402,11 +444,33 @@ TEST_SUITE("tls") {
         auto s = test_settings();
         s.connections = 1;  // a leaked slot would refuse the next client
         Fixture f(s, {}, tls_listeners(tls));
-        // Each probe retries while the slot is still held by the connection before it: then the answer is
-        // HTTP's plain-text 503, sent before any TLS.
+        // Each probe retries while the slot is still held by the connection before it: then the server closes it
+        // with nothing sent, before any TLS. The server's log tells which: a new 503 access line (over the cap) or a
+        // new tls_handshake_failed line (the probe reached the handshake).
         const auto until = Clock::now() + slack(seconds(6));  // the silent probes' 4 s, then 2 s for the rest
-        const auto busy = [&until](const std::string& got) {
-            return got.rfind("HTTP/1.1 503", 0) == 0 && Clock::now() < until;
+        struct Seen {
+            std::size_t overloaded = 0, failed = 0;
+        };
+        const auto seen = [&f] {
+            Seen n;
+            for (const auto& l : f.log_lines()) {
+                n.overloaded += l.at("type") == "access" && l.at("status") == 503 ? 1 : 0;
+                n.failed += l.at("type") == "tls_handshake_failed" ? 1 : 0;
+            }
+            return n;
+        };
+        const auto busy = [&until, &seen](const Seen& before) {
+            const auto wait_until = Clock::now() + slack(seconds(2));
+            for (;;) {
+                const Seen now = seen();
+                if (now.overloaded > before.overloaded) {
+                    return Clock::now() < until;
+                }
+                if (now.failed > before.failed || Clock::now() >= wait_until) {
+                    return false;
+                }
+                std::this_thread::sleep_for(milliseconds(2));
+            }
         };
         // Best of up to 8 for the upper bound: under CPU oversubscription a thread's wake-up can be ~1 s late, in
         // several probes in a row (003-SERVER/TLS-SILENT-HANDSHAKE-BOUND-STILL-FLAKY); a regression is late in all.
@@ -414,12 +478,13 @@ TEST_SUITE("tls") {
         std::string tooks;
         bool in_bound = false;
         for (int attempt = 0; attempt < 8 && !in_bound && Clock::now() < probe_until;) {
+            const Seen before = seen();
             TestClient silent(f.port());
             REQUIRE(silent.connected());
             const auto t0 = Clock::now();
             const std::string got = silent.read_raw(slack(seconds(2)));  // until the server closes
             const double took = seconds_since(t0);
-            if (busy(got)) {
+            if (busy(before)) {
                 continue;
             }
             ++attempt;
@@ -433,10 +498,11 @@ TEST_SUITE("tls") {
         CHECK(in_bound);
         CHECK(served_soon(f, tls));
         for (;;) {
+            const Seen before = seen();
             TestClient plain(f.port());
             REQUIRE(plain.send("GET /echo HTTP/1.1\r\nHost: x\r\n\r\n"));
             const std::string got = plain.read_raw(slack(seconds(2)));  // a TLS alert at most, then the close
-            if (busy(got)) {
+            if (busy(before)) {
                 continue;
             }
             CHECK(got.find("HTTP/") == std::string::npos);
@@ -445,10 +511,11 @@ TEST_SUITE("tls") {
         }
         CHECK(served_soon(f, tls));
         for (;;) {
+            const Seen before = seen();
             TestClient wrong(f.port(), TlsClient{other.cert_path});
             CHECK_FALSE(wrong.connected());
-            if (wrong.tls_error().find("wrong version number") != std::string::npos && Clock::now() < until) {
-                continue;  // the plain-text 503 of a busy slot
+            if (busy(before)) {
+                continue;
             }
             CAPTURE(wrong.tls_error());
             CHECK(wrong.tls_error().find("certificate verify failed") != std::string::npos);

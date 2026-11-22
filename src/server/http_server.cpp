@@ -620,15 +620,21 @@ void Server::Impl::reap() {
     }
 }
 
+// Over limits.connections, on the accept thread: an `http` listener sends the plain 503; any other scheme (TLS) is
+// closed with nothing sent, since the accept thread never handshakes and plain bytes would only break the client's
+// handshake ("wrong version number"). Either way the access line records the 503.
 void Server::Impl::overloaded(int fd, const Listener& listener, std::uint64_t conn) {
-    const std::string body =
-        error_object(
-            "server_error", "server_is_overloaded", std::nullopt, "The server is overloaded: too many connections")
-            .dump();
-    const std::string bytes = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: " +
-                              std::to_string(body.size()) + "\r\nConnection: close\r\nRetry-After: 1\r\n\r\n" + body;
-    // Once, without blocking: the accept thread never waits on a client.
-    (void)::send(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+    if (listener.spec.scheme == "http") {
+        const std::string body =
+            error_object(
+                "server_error", "server_is_overloaded", std::nullopt, "The server is overloaded: too many connections")
+                .dump();
+        const std::string bytes =
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: " +
+            std::to_string(body.size()) + "\r\nConnection: close\r\nRetry-After: 1\r\n\r\n" + body;
+        // Once, without blocking: the accept thread never waits on a client.
+        (void)::send(fd, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+    }
     ::shutdown(fd, SHUT_WR);
     char tmp[4096];
     // NOLINTNEXTLINE(clang-analyzer-unix.BlockInCriticalSection): the caller unlocks before the call, and MSG_DONTWAIT

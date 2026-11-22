@@ -1327,3 +1327,14 @@ The Epic's "bigger than VRAM + RAM" case: the 289 GB Coded Pack served with `hos
   | quality total | ≈ 2.4 h → 57 min, 4.3–11.3 TB | 79 min, ≈ 6.5 TB |
 
   The calibration (0.72 for decode, 0.82 for prefill, 0.38 for score windows, from IQ2_XS) under-predicts MXFP4's misses: more experts stay Offline at 3,377 slots of 18.8 MB than at IQ2_XS's 6,542 slots of 9–11 MB.
+
+### Promotions from RAM (005-SSD-STREAMING/HOST-TIER/PROMOTE-FROM-RAM)
+
+MXFP4 at the default cap (`rlimit_memlock`, 160 GiB), 2026-11-22: one `ttiom-eval speed --runs 1 --cold` with `{"host": {"form": "mxfp4"}, "placement": {"profile": {"read_only": true}}, "log": {"level": "debug"}}`, ttiom `5dd4887` (`ttiom_dirty` false), tt-metal `670c211f1e`, `build/ttiom` from `default`, Model Directory on `/v/data1` alone (`nvme0n1`, depth 1), 1 Session, inside one outer `scripts/device-run --device --ram --wait 1800 --timeout 1800`. Run directory `$TTIOM_DATA_DIR/eval/promote-from-ram-default-20261122-105033`; the harness and the check are `$TTIOM_TMP_DIR/promote-from-ram-{leg.sh,vmhwm.sh,config.json,check.py}`. Ledger: one class of 8,849 slots of 18,800,640 B; the fill took 8,832 records (166.0 GB, 155 s), 784 initial Hot loads.
+
+- **Load:** 1-min load 2.3 at the start, 15.5 at the end (MATRIX's jobs shared the machine); io full avg60 4.5 → 2.9. Engine wall 10.4 min (device hold 10.4 min after a 72 s lock wait).
+- **Promotions** (the request's 964 Results, every one with its `promotion` diag): 964 done, 0 failed, 0 cancelled; 837 (86.8 %) had a landed Host copy and were uploaded from it (`source` `host`), 127 were read from the Coded Pack. `final.stats.promotions_from_host` 837; `promotions` 1,748 = the 964 + the 784 initial loads, whose Results the request's first begin commits.
+- **SSD bytes:** the reader's Promotion class read 2,387,681,280 B = 127 × 18,800,640 B, exactly the done `ssd` Promotions (both bounds of the AC coincide: no Promotion was left without a Result, so no last-tick boundary effect); the 837 copies added 0 B. 9.3 MB per decoded token instead of ≈ 70 MB at 64 GiB.
+- **Duplicates:** every done Promotion with a copy has `duplicate` true after its begin; of the 127 `ssd` ones, 1 had a Host slot (flagged), the rest none.
+- **Decode:** 633.8 ms per step (1.58 tok/s), prefill 29.1 tok/s (4 × 2,048 rows, 282 s); both read-bound (decode `stall_ms` 136.1 s of `cold_ms` 146.3 s, 741 MB of demand reads per step). MXFP4-KERNEL recorded only the 64 GiB cap (1.66 s per step), so there is no figure at this cap to compare with.
+- `VmHWM` 168,688,648,192 B (last of 123 polls), no ISTA shard mapped.

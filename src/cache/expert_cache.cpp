@@ -114,7 +114,8 @@ struct ExpertCache::State {
         }
     }
 
-    std::shared_ptr<cache::detail::Job> job(std::uint32_t id, const Pending& p, bool load) const {
+    std::shared_ptr<cache::detail::Job> job(
+        std::uint32_t id, const Pending& p, bool load, std::span<const std::byte> copy = {}) const {
         auto j = std::make_shared<cache::detail::Job>();
         j->id = id;
         j->layer = p.layer;
@@ -122,11 +123,12 @@ struct ExpertCache::State {
         j->load = load;
         j->applied = Clock::now();
         j->pack = &table.expert(p.layer, p.expert);
+        j->copy = copy;
         return j;
     }
 
-    // Every check of apply() before any change: ranges, and ids not already pending or repeated.
-    void validate(const placement::Decisions& d) const {
+    // Every check of apply() before any change: ranges, ids not already pending or repeated, and the copies.
+    void validate(const placement::Decisions& d, std::span<const cache::HostCopy> copies) const {
         for (std::size_t i = 0; i < d.promote.size(); ++i) {
             const placement::Promotion& p = d.promote[i];
             check_range(p.layer, p.expert);
@@ -144,6 +146,25 @@ struct ExpertCache::State {
         for (const placement::Eviction& e : d.evict) {
             check_range(e.layer, e.expert);
         }
+        for (std::size_t i = 0; i < copies.size(); ++i) {
+            const cache::HostCopy& c = copies[i];
+            const auto p =
+                std::find_if(d.promote.begin(), d.promote.end(), [&](const auto& q) { return q.id == c.id; });
+            const std::string what = "Expert Cache: the copy of Promotion " + std::to_string(c.id);
+            if (p == d.promote.end()) {
+                throw std::invalid_argument(what + " names no Promotion of these Decisions");
+            }
+            for (std::size_t j = 0; j < i; ++j) {
+                if (copies[j].id == c.id) {
+                    throw std::invalid_argument(what + " is given twice");
+                }
+            }
+            const std::uint64_t size = table.expert(p->layer, p->expert).region.size;
+            if (c.bytes.size() != size) {
+                throw std::invalid_argument(
+                    what + " has " + std::to_string(c.bytes.size()) + " bytes, its region " + std::to_string(size));
+            }
+        }
     }
 
     void reject(std::uint32_t id) {
@@ -151,7 +172,7 @@ struct ExpertCache::State {
         ++stats.rejected;
     }
 
-    void promote(const placement::Promotion& p) {
+    void promote(const placement::Promotion& p, std::span<const std::byte> copy) {
         if (frozen || residency.hot(p.layer, p.expert) || residency.promoting(p.layer, p.expert) ||
             (p.replaces >= 0 && !residency.hot(p.layer, p.replaces))) {
             reject(p.id);
@@ -165,7 +186,7 @@ struct ExpertCache::State {
         residency.set_promoting(p.layer, p.expert, true);
         const Pending entry{p.layer, p.expert, p.replaces, *slot, false};
         pending.emplace(p.id, entry);
-        pipeline->push(job(p.id, entry, false));
+        pipeline->push(job(p.id, entry, false, copy));
     }
 
     // A queued Promotion is dropped and reported now; one in flight reports itself when it stops.
@@ -225,6 +246,7 @@ struct ExpertCache::State {
                 writer->made_hot(f.id);
                 ++stats.done;
                 stats.bytes += f.bytes;
+                stats.from_host += f.from_host ? 1 : 0;
                 stats.read_ms += f.read_ms;
                 stats.upload_ms += f.upload_ms;
                 stats.total_ms += f.total_ms;
@@ -396,16 +418,17 @@ void ExpertCache::freeze() {
     }
 }
 
-void ExpertCache::apply(const placement::Decisions& decisions) {
+void ExpertCache::apply(const placement::Decisions& decisions, std::span<const cache::HostCopy> copies) {
     State& s = *state_;
-    s.validate(decisions);
+    s.validate(decisions, copies);
     if (!s.frozen) {
         for (std::uint32_t id : decisions.cancel) {
             s.cancel(id);
         }
     }
     for (const placement::Promotion& p : decisions.promote) {
-        s.promote(p);
+        const auto c = std::find_if(copies.begin(), copies.end(), [&](const auto& h) { return h.id == p.id; });
+        s.promote(p, c == copies.end() ? std::span<const std::byte>{} : c->bytes);
     }
     if (!s.frozen) {
         s.evictions.insert(s.evictions.end(), decisions.evict.begin(), decisions.evict.end());

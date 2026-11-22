@@ -27,6 +27,7 @@
 #include <tt-metalium/mesh_device.hpp>
 
 #include "dense/cpu_mask.hpp"
+#include "engine/events.hpp"
 #include "memory_ledger.hpp"
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/dense/layer_stack.hpp"
@@ -373,7 +374,8 @@ public:
             .ssd_demand_bytes = bytes(reader::ByteClass::demand),
             .ssd_promotion_bytes = bytes(reader::ByteClass::promotion),
             .ssd_prefetch_bytes = bytes(reader::ByteClass::prefetch),
-            .ssd_fill_bytes = bytes(reader::ByteClass::fill)};
+            .ssd_fill_bytes = bytes(reader::ByteClass::fill),
+            .promotions_from_host = c.from_host};
     }
 
     bool save_profile() override {
@@ -412,6 +414,9 @@ private:
         };
         // On the Step Thread inside a timed call: a layer's joined fill reads landed (STEP-WATCHDOG-FILL-JOINS).
         p_.moe.join_progress = [this] { notices_.step_progress(); };
+        if (p_.debug) {  // On the Step Thread in begin: the Promotion-from-RAM run's record (PROMOTE-FROM-RAM).
+            p_.moe.promotion_result = [this](const PromotionReport& r) { notices_.diag(detail::promotion_diag(r)); };
+        }
         // MoeStep keeps references to form_, p_.placement, p_.cache, reader_, ledger_.host and p_.host_cache, which
         // outlive it; its prepare() in layer_stack builds the Host Cache.
         at_step("moe", [&] {

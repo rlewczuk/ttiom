@@ -44,6 +44,7 @@ struct Counters {  // totals since construction
     std::uint64_t host_picks = 0, offline_picks = 0;  // Cold picks found in the Host Cache, or read for their step
     // The reader's completed bytes per reader::ByteClass, every request's together.
     std::uint64_t ssd_demand_bytes = 0, ssd_promotion_bytes = 0, ssd_prefetch_bytes = 0, ssd_fill_bytes = 0;
+    std::uint64_t promotions_from_host = 0;  // done Promotions uploaded from a Host copy, not read
 };
 
 // Called at every chunk boundary of the v1 prefill; false cancels.

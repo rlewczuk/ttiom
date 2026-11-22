@@ -77,7 +77,9 @@ public:
     int slot(int layer, int expert) const override { return cache_.slot(layer, expert); }
     const SlotTensors& slots(int layer) const override { return cache_.slots(layer); }
     std::vector<placement::Result> commit() override { return cache_.commit(); }
-    void apply(const placement::Decisions& d) override { cache_.apply(d); }
+    void apply(const placement::Decisions& d, std::span<const cache::HostCopy> copies) override {
+        cache_.apply(d, copies);
+    }
     void pause_writes() override { cache_.pause_writes(); }
     void resume_writes() override { cache_.resume_writes(); }
     void start_initial_load(std::function<void(const InitialLoadReport&)> done) override {
@@ -149,12 +151,10 @@ public:
         std::span<const placement::Prefetch> loads, std::function<void(const HostCacheLoadReport&)> done) override {
         cache_.start_fill(loads, std::move(done));
     }
-    std::uint64_t offset(int layer, int expert) const override {
-        return records_
-            .at((static_cast<std::size_t>(layer) * static_cast<std::size_t>(experts_)) +
-                static_cast<std::size_t>(expert))
-            .offset;
-    }
+    std::uint64_t offset(int layer, int expert) const override { return record(layer, expert).offset; }
+    std::uint64_t size(int layer, int expert) const override { return record(layer, expert).size; }
+    void pin(const HostSlot& s) override { cache_.pin(s); }
+    void unpin(const HostSlot& s) override { cache_.unpin(s); }
     void touch(const HostSlot& s) override { cache_.touch(s); }
     std::optional<HostSlot> lease(int layer, int expert) override { return cache_.lease(layer, expert); }
     reader::ReadRequest wave_read(const HostSlot& s, int layer, int expert) const override {
@@ -167,6 +167,11 @@ public:
     std::optional<reader::ReadResult> demand_result(const HostSlot& s) override { return reads_.take(s.data); }
 
 private:
+    const FileRange& record(int layer, int expert) const {
+        return records_.at(
+            (static_cast<std::size_t>(layer) * static_cast<std::size_t>(experts_)) + static_cast<std::size_t>(expert));
+    }
+
     std::vector<FileRange> records_;
     int experts_;
     DemandReads& reads_;

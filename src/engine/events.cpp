@@ -6,6 +6,8 @@
 #include <cstdint>
 #include <string>
 
+#include "ttiom/moe/moe_step.hpp"
+
 namespace ttiom::engine::detail {
 
 using nlohmann::json;
@@ -22,7 +24,23 @@ Counters operator-(const Counters& a, const Counters& b) {
         .ssd_demand_bytes = a.ssd_demand_bytes - b.ssd_demand_bytes,
         .ssd_promotion_bytes = a.ssd_promotion_bytes - b.ssd_promotion_bytes,
         .ssd_prefetch_bytes = a.ssd_prefetch_bytes - b.ssd_prefetch_bytes,
-        .ssd_fill_bytes = a.ssd_fill_bytes - b.ssd_fill_bytes};
+        .ssd_fill_bytes = a.ssd_fill_bytes - b.ssd_fill_bytes,
+        .promotions_from_host = a.promotions_from_host - b.promotions_from_host};
+}
+
+json promotion_diag(const PromotionReport& r) {
+    const char* status = r.status == placement::Result::Status::done     ? "done"
+                         : r.status == placement::Result::Status::failed ? "failed"
+                                                                         : "cancelled";
+    return {
+        {"promotion",
+         {{"id", r.id},
+          {"layer", r.layer},
+          {"expert", r.expert},
+          {"copy", r.copy},
+          {"source", r.from_host ? "host" : "ssd"},
+          {"status", status},
+          {"duplicate", r.duplicate}}}};
 }
 
 double per_second(std::int64_t n, double ms) { return ms > 0 ? static_cast<double>(n) * 1000.0 / ms : 0.0; }
@@ -84,6 +102,7 @@ protocol::FinalEvent final_event(
             {"routed_picks", stats.routed_picks},
             {"hot_picks", stats.hot_picks},
             {"promotions", stats.promotions},
+            {"promotions_from_host", stats.promotions_from_host},
             {"promotion_failures", stats.promotion_failures},
             {"evictions", stats.evictions},
             {"host_picks", stats.host_picks},

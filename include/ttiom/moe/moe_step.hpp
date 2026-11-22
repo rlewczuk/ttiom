@@ -33,6 +33,17 @@ namespace moe::detail {
 struct Access;  // src/moe/testing.hpp
 }
 
+// A Promotion's Result as MOE saw it (005-SSD-STREAMING/HOST-TIER/PROMOTE-FROM-RAM): ENGINE's debug diag.
+struct PromotionReport {
+    std::uint32_t id;
+    std::uint16_t layer;
+    placement::Expert expert;
+    bool copy;       // a landed Host copy existed at its tick
+    bool from_host;  // MOE passed that copy to the Expert Cache
+    placement::Result::Status status;
+    bool duplicate;  // the expert's Host slot's duplicate flag after this begin's set_hot calls; false without a slot
+};
+
 struct MoeOptions {
     bool reproducible = false;                     // StaticPolicy, a blocking initial load, then freeze()
     bool overlap = true;                           // false: cold waits for the device first and measures device_ms
@@ -46,6 +57,9 @@ struct MoeOptions {
     // more of them have landed (the step watchdog's progress mark, STEP-WATCHDOG-FILL-JOINS). Never for a layer
     // without joins.
     std::function<void()> join_progress{};
+    // On the Step Thread in begin(), after its set_hot calls: once per Result of a Promotion a tick applied (not the
+    // initial loads').
+    std::function<void(const PromotionReport&)> promotion_result{};
 };
 
 struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; counters(session): since its reset

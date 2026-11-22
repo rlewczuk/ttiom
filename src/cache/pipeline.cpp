@@ -222,9 +222,14 @@ void Pipeline::run() {
         if (stop_.load()) {
             // A pread in progress ends on its own; every buffer is waited for before it goes.
             for (const Part& p : parts_) {
-                reader_.cancel(p.ticket);
+                if (p.buffer >= 0) {
+                    reader_.cancel(p.ticket);
+                }
             }
             for (const Part& p : parts_) {
+                if (p.buffer < 0) {
+                    continue;
+                }
                 try {
                     reader_.wait(p.ticket);
                 } catch (const std::exception&) {
@@ -243,7 +248,9 @@ void Pipeline::run() {
         Part part = std::move(parts_.front());
         parts_.pop_front();
         arrive(part);
-        free_.push_back(part.buffer);
+        if (part.buffer >= 0) {
+            free_.push_back(part.buffer);
+        }
         end_if_settled(*part.job);
     }
 }
@@ -268,8 +275,27 @@ void Pipeline::top_up(std::shared_ptr<Job>& current) {
             end_if_settled(*current);
             continue;
         }
+        if (!current->copy.empty()) {
+            queue_copy(current);
+            continue;
+        }
         submit_part(current);
     }
+}
+
+// All of a copy's parts at once, on submit_part's grid: no buffer, no read, so they cost nothing to queue.
+void Pipeline::queue_copy(const std::shared_ptr<Job>& job) {
+    job->first_submit = Clock::now();
+    for (int m = 0; m < 3; ++m) {
+        const std::uint64_t matrix_size = job->pack->matrices[m].bytes.size;
+        for (std::uint64_t offset = 0; offset < matrix_size; offset += unit_) {
+            const std::uint64_t size = std::min(unit_, matrix_size - offset);
+            parts_.push_back(Part{job, -1, m, offset, size, size, 0});
+            ++job->outstanding;
+        }
+    }
+    job->matrix = 3;
+    job->offset = 0;
 }
 
 void Pipeline::submit_part(const std::shared_ptr<Job>& job) {
@@ -303,17 +329,22 @@ void Pipeline::submit_part(const std::shared_ptr<Job>& job) {
 void Pipeline::arrive(Part& part) {
     Job& job = *part.job;
     const MatrixSource& matrix = job.pack->matrices[part.matrix];
+    const bool copy = part.buffer < 0;
     if (!job.stopped && job.cancel.load()) {
         stop(job, placement::Result::Status::cancelled, {});
         // run() popped this part from parts_ before arrive(), so stop() did not cancel it.
-        reader_.cancel(part.ticket);
+        if (!copy) {
+            reader_.cancel(part.ticket);
+        }
     }
-    PartRead read{0, 0};
+    PartRead read{copy ? part.read_size : 0, 0};
     std::string error;
-    try {
-        read = reader_.wait(part.ticket);
-    } catch (const std::exception& e) {
-        error = std::string("read error in ") + matrix.name + ": " + e.what();
+    if (!copy) {
+        try {
+            read = reader_.wait(part.ticket);
+        } catch (const std::exception& e) {
+            error = std::string("read error in ") + matrix.name + ": " + e.what();
+        }
     }
     --job.outstanding;
     job.read_ms += read.read_ms;
@@ -328,7 +359,9 @@ void Pipeline::arrive(Part& part) {
         error = "short read in " + matrix.name + ": " + std::to_string(read.bytes) + " of " +
                 std::to_string(part.read_size) + " bytes at offset " + std::to_string(part.offset);
     }
-    const std::span<const std::byte> bytes = buffers_[part.buffer].span().first(part.size);
+    const std::span<const std::byte> bytes =
+        copy ? job.copy.subspan(matrix.bytes.offset - job.pack->region.offset + part.offset, part.size)
+             : std::span<const std::byte>(buffers_[part.buffer].span().first(part.size));
     if (error.empty() && verify_) {
         if (part.offset == 0) {
             job.hash.emplace();
@@ -344,7 +377,7 @@ void Pipeline::arrive(Part& part) {
         stop(job, placement::Result::Status::failed, std::move(error));
         return;
     }
-    write_part(part);
+    write_part(part, bytes);
 }
 
 // No more parts of the job are submitted or written; those submitted are cancelled, and still waited for.
@@ -353,7 +386,7 @@ void Pipeline::stop(Job& job, placement::Result::Status status, std::string caus
     job.status = status;
     job.cause = std::move(cause);
     for (const Part& p : parts_) {
-        if (p.job.get() == &job) {
+        if (p.job.get() == &job && p.buffer >= 0) {
             reader_.cancel(p.ticket);
         }
     }
@@ -397,9 +430,9 @@ bool Pipeline::gated(F&& f) {
     return true;
 }
 
-void Pipeline::write_part(const Part& part) {
+void Pipeline::write_part(const Part& part, std::span<const std::byte> bytes) {
     Job& job = *part.job;
-    const auto bytes = buffers_[part.buffer].span().first(part.size);
+    const bool copy = !job.copy.empty();
     try {
         if (!job.fenced) {
             if (!gated([&] { writer_.wait_free(job.layer, job.slot); })) {
@@ -412,6 +445,11 @@ void Pipeline::write_part(const Part& part) {
         const std::size_t call = std::max(page, write_bytes_ / page * page);
         for (std::size_t pos = 0; pos < bytes.size(); pos += call) {
             const auto chunk = bytes.subspan(pos, std::min(call, bytes.size() - pos));
+            // A copy's call boundary: with no reads to wait for, its parts take no time to arrive.
+            if (copy && job.cancel.load()) {
+                stop(job, placement::Result::Status::cancelled, {});
+                return;
+            }
             const bool ran = gated([&] {
                 if (!job.uploading) {
                     job.uploading = true;
@@ -447,7 +485,8 @@ void Pipeline::finish(Job& job, placement::Result::Status status, std::string ca
         static_cast<float>(job.read_ms),
         job.uploading ? static_cast<float>(ms_between(job.upload_start, job.upload_end)) : 0.0f,
         static_cast<float>(ms_between(job.applied, now)),
-        std::move(cause)};
+        std::move(cause),
+        !job.copy.empty()};
     std::unique_lock lock(mu_);
     in_flight_.erase(job.id);
     finished_.push_back(std::move(finished));

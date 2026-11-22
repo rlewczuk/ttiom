@@ -60,7 +60,7 @@ public:
     virtual int slot(int layer, int expert) const = 0;
     virtual const SlotTensors& slots(int layer) const = 0;
     virtual std::vector<placement::Result> commit() = 0;
-    virtual void apply(const placement::Decisions&) = 0;
+    virtual void apply(const placement::Decisions&, std::span<const cache::HostCopy> copies) = 0;
     virtual void pause_writes() = 0;
     virtual void resume_writes() = 0;
     virtual void start_initial_load(std::function<void(const InitialLoadReport&)> done) = 0;
@@ -86,6 +86,9 @@ public:
     virtual void start_fill(
         std::span<const placement::Prefetch> host_loads, std::function<void(const HostCacheLoadReport&)> done) = 0;
     virtual std::uint64_t offset(int layer, int expert) const = 0;  // the record's offset in its pack
+    virtual std::uint64_t size(int layer, int expert) const = 0;    // the record's size: a HostCopy's bytes
+    virtual void pin(const HostSlot&) = 0;
+    virtual void unpin(const HostSlot&) = 0;
     virtual void touch(const HostSlot&) = 0;
     virtual std::optional<HostSlot> lease(int layer, int expert) = 0;
     virtual reader::ReadRequest wave_read(const HostSlot&, int layer, int expert) const = 0;

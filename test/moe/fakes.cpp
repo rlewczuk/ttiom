@@ -8,6 +8,7 @@
 #include <chrono>
 #include <exception>
 #include <map>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -209,17 +210,19 @@ public:
         const std::uint32_t id = w_.next_result_id++;
         const bool failed =
             std::find(w_.failed_results.begin(), w_.failed_results.end(), id) != w_.failed_results.end();
-        return {placement::Result{
-            .id = id,
-            .status = failed ? placement::Result::Status::failed : placement::Result::Status::done,
-            .bytes = 1,
-            .queue_ms = 0,
-            .read_ms = 0,
-            .upload_ms = 0}};
+        auto status = failed ? placement::Result::Status::failed : placement::Result::Status::done;
+        if (const auto it = w_.result_status.find(id); it != w_.result_status.end()) {
+            status = it->second;
+        }
+        return {placement::Result{.id = id, .status = status, .bytes = 1, .queue_ms = 0, .read_ms = 0, .upload_ms = 0}};
     }
-    void apply(const placement::Decisions& d) override {
+    void apply(const placement::Decisions& d, std::span<const cache::HostCopy> copies) override {
         w_.add("apply");
+        if (w_.throw_apply) {
+            throw std::invalid_argument("FakeCache: apply refused");
+        }
         w_.applied.push_back(d);
+        w_.applied_copies.emplace_back(copies.begin(), copies.end());
     }
     void pause_writes() override { w_.add("pause"); }
     void resume_writes() override { w_.add("resume"); }
@@ -274,7 +277,9 @@ public:
     std::optional<HostSlot> find(int layer, int expert) const override {
         return w_.host_state(layer, expert) ? std::optional<HostSlot>(fake_slot(layer, expert)) : std::nullopt;
     }
-    std::uint8_t flags(const HostSlot&) const override { return 0; }
+    std::uint8_t flags(const HostSlot& s) const override {
+        return pinned_.contains(fake_index(s)) ? HostCache::pinned : 0;
+    }
     HostCache::State state(const HostSlot& s) const override {
         const std::size_t i = fake_index(s);
         return w_.host_state(static_cast<int>(i / 384), static_cast<int>(i % 384)).value_or(HostCache::State::free);
@@ -312,6 +317,21 @@ public:
         }
     }
     std::uint64_t offset(int layer, int expert) const override { return w_.host_offset(layer, expert); }
+    std::uint64_t size(int, int) const override { return w_.host_size; }
+    void pin(const HostSlot& s) override {
+        const std::size_t i = fake_index(s);
+        if (!pinned_.insert(i).second) {
+            throw std::logic_error("FakeHost: pin of a pinned slot");
+        }
+        w_.add("pin " + std::to_string(i / 384) + " " + std::to_string(i % 384));
+    }
+    void unpin(const HostSlot& s) override {
+        const std::size_t i = fake_index(s);
+        if (pinned_.erase(i) == 0) {
+            throw std::logic_error("FakeHost: unpin of a slot not pinned");
+        }
+        w_.add("unpin " + std::to_string(i / 384) + " " + std::to_string(i % 384));
+    }
     void touch(const HostSlot& s) override {
         const std::size_t i = fake_index(s);
         w_.add("touch " + std::to_string(i / 384) + " " + std::to_string(i % 384));
@@ -334,6 +354,7 @@ public:
 private:
     World& w_;
     std::function<void(const HostCacheLoadReport&)> done_;
+    std::set<std::size_t> pinned_;
 };
 
 class FakeDeviceWork final : public ttiom::moe::DeviceWork {
@@ -435,6 +456,17 @@ public:
     }
     std::uint64_t offset(int layer, int expert) const override {
         return rig_.records.at((static_cast<std::size_t>(layer) * 384) + static_cast<std::size_t>(expert)).offset;
+    }
+    std::uint64_t size(int layer, int expert) const override {
+        return rig_.records.at((static_cast<std::size_t>(layer) * 384) + static_cast<std::size_t>(expert)).size;
+    }
+    void pin(const HostSlot& s) override {
+        w_.add("pin " + name(s));
+        cache_.pin(s);
+    }
+    void unpin(const HostSlot& s) override {
+        w_.add("unpin " + name(s));
+        cache_.unpin(s);
     }
     void touch(const HostSlot& s) override {
         w_.add("touch " + name(s));

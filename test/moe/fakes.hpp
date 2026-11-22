@@ -94,11 +94,13 @@ struct World {
     int cold_run_ms = 0;            // FakeCold's wait sleeps this long
     int throw_write_picks_at = -1;  // FakeHot's write_picks throws at this layer
     int throw_observe_at = -1;      // RecordingPolicy's observe throws at this layer
+    bool throw_apply = false;       // FakeCache's apply throws std::invalid_argument, after it logged "apply"
     int throw_cold_start_at = -1;   // FakeCold's start throws std::invalid_argument at this layer, before y is written
     std::function<std::chrono::steady_clock::time_point()> now = [] { return std::chrono::steady_clock::now(); };
     std::uint32_t next_result_id = 1;  // each commit() returns one Result with the next id
     bool commit_results = true;
-    std::vector<std::uint32_t> failed_results;  // ids whose Result is failed, not done
+    std::vector<std::uint32_t> failed_results;                         // ids whose Result is failed, not done
+    std::map<std::uint32_t, placement::Result::Status> result_status;  // ids whose Result has this status
     // tick() returns decide(n) at its n-th call (from 1) when set, else one Promotion of id n.
     std::function<placement::Decisions(std::size_t n)> decide{};
     // The fake Host Cache: each expert's slot state (nullopt: no slot), its read's failed bit, its record offset.
@@ -116,6 +118,7 @@ struct World {
     std::function<std::uint64_t(int layer, int expert)> host_offset = [](int layer, int expert) {
         return (std::uint64_t{static_cast<std::uint32_t>(layer)} * 384) + static_cast<std::uint32_t>(expert);
     };
+    std::uint64_t host_size = 1;                                // FakeHost's size() of every record
     std::optional<HostCacheLoadReport> fill_done_at_start{};    // start_fill calls done with it at once
     std::optional<HostCacheLoadReport> fill_done_at_destroy{};  // FakeHost's destructor calls done with it
     // LoggingHost's start_fill starts these loads instead of MoeStep's (which it still records in host_fill).
@@ -152,14 +155,17 @@ struct World {
     std::vector<ColdWrite> cold_writes;
     std::map<int, std::vector<float>> staging;  // per R: the Cold staging's host mirror
     std::vector<placement::Decisions> applied;
-    std::vector<placement::Decisions> host_applied;                                      // LoggingHost's apply
-    std::optional<placement::HostBudget> host_budget;                                    // make_host's
-    std::vector<float> heat;                                                             // set_heat's
-    std::vector<placement::Prefetch> host_fill;                                          // start_fill's
+    std::vector<std::vector<cache::HostCopy>> applied_copies;  // FakeCache's apply, beside applied
+    std::vector<placement::Decisions> host_applied;            // LoggingHost's apply
+    std::optional<placement::HostBudget> host_budget;          // make_host's
+    std::vector<float> heat;                                   // set_heat's
+    std::vector<placement::Prefetch> host_fill;                // start_fill's
     std::vector<std::vector<std::pair<HostSlot, placement::ExpertRef>>> end_waves_last;  // LoggingHost's end_waves
 };
 
-// FakeHost's slot of (layer, expert): data at layer · 384 + expert into one buffer, cls 0.
+// FakeHost's slot of (layer, expert): data at layer · 384 + expert into one buffer, cls 0. FakeHost logs
+// "pin L E" and "unpin L E"; its flags() are the pinned bit, and a second pin or an unpin of an unpinned slot is a
+// std::logic_error, as in HostCache.
 HostSlot fake_slot(int layer, int expert);
 
 std::unique_ptr<ttiom::moe::Backend> make_backend(World&);

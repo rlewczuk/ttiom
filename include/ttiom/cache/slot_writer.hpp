@@ -67,6 +67,13 @@ public:
     virtual void cancel(Ticket) = 0;
 };
 
+// A Promotion's source in RAM (005-SSD-STREAMING/HOST-TIER/PROMOTE-FROM-RAM): the pipeline writes these bytes
+// instead of reading the Coded Pack. They stay valid and unchanged until that Promotion's Result is returned.
+struct HostCopy {
+    std::uint32_t id;                  // the Promotion's id in the same Decisions
+    std::span<const std::byte> bytes;  // the expert's Coded Pack region as stored: gate, up, down, in its order
+};
+
 // The default: reads through the Reader at Promotion priority and byte class. The Reader outlives it.
 std::unique_ptr<ExpertReader> make_reader_expert_reader(reader::Reader&);
 

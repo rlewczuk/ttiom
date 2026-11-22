@@ -26,6 +26,7 @@ struct MatrixSource {
 
 struct ExpertSource {
     std::array<MatrixSource, 3> matrices;  // gate, up, down
+    FileRange region;                      // gate's start to down's payload end: what a HostCopy holds
 };
 
 // One (layer, matrix)'s slot, the same for every expert of the layer: P pages of

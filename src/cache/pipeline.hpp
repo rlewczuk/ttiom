@@ -41,6 +41,8 @@ struct Job {
     bool load;
     Clock::time_point applied;
     const ExpertSource* pack;
+    // A HostCopy's bytes (pack->region): its parts are cut like read ones but skip the reader; empty: read.
+    std::span<const std::byte> copy;
     std::atomic<bool> cancel{false};
     // CACHE's thread only.
     Clock::time_point first_submit{}, upload_start{}, upload_end{};
@@ -64,6 +66,7 @@ struct Finished {
     std::uint64_t bytes;  // written to the slot
     float queue_ms, read_ms, upload_ms, total_ms;
     std::string cause;  // why it failed
+    bool from_host;     // uploaded from a HostCopy
 };
 
 // Dekker-style with seq_cst atomics: a writer marks itself busy, then checks open; close()
@@ -101,7 +104,8 @@ public:
 
     void push(std::shared_ptr<Job>);
     enum class Cancel : std::uint8_t { queued, in_flight, unknown };
-    // queued: removed from the queue (the caller reports it); in_flight: it stops at its next part boundary.
+    // queued: removed from the queue (the caller reports it); in_flight: it stops at its next part boundary (a
+    // copy's: at its next write call).
     Cancel cancel(std::uint32_t id);
     std::vector<Finished> take_finished();
     // Why CACHE's thread runs on other CPUs than reader.cpus, at most once.
@@ -118,7 +122,7 @@ public:
 private:
     struct Part {
         std::shared_ptr<Job> job;
-        int buffer;
+        int buffer;  // -1: a copy's part, no buffer and no ticket
         int matrix;
         std::uint64_t offset;     // inside the matrix
         std::uint64_t size;       // the matrix's bytes in it
@@ -130,10 +134,11 @@ private:
     // Submits parts while a buffer is free and a job has parts left, taking jobs from the queue.
     void top_up(std::shared_ptr<Job>& current);
     void submit_part(const std::shared_ptr<Job>&);
+    void queue_copy(const std::shared_ptr<Job>&);
     void arrive(Part&);
     void stop(Job&, placement::Result::Status, std::string cause);
     void end_if_settled(Job&);
-    void write_part(const Part&);
+    void write_part(const Part&, std::span<const std::byte>);
     void finish(Job&, placement::Result::Status, std::string cause);
     void loads_progress(bool done, std::unique_lock<std::mutex>&);
     void report_loads(std::unique_lock<std::mutex>&);

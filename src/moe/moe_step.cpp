@@ -136,6 +136,9 @@ struct MoeStep::Impl {
     struct Applied {  // a Promotion MOE applied, until its Result: the Host Cache's duplicate flags follow it
         std::uint16_t layer;
         placement::Expert expert, replaces;
+        bool load = false;                 // an initial load: no PromotionReport
+        bool copy = false;                 // uploaded from its Host copy
+        std::optional<HostSlot> pinned{};  // that copy's slot, pinned until the Result
     };
     std::map<std::uint32_t, Applied> promotions;
     std::uint64_t host_results = 0;  // the Host Cache's Results, counted only (counters are OFFLINE-MISS's)
@@ -187,7 +190,8 @@ struct MoeStep::Impl {
         if (cold) {
             cold->wait();  // before x and y go, and before the Host Cache's slots the job reads
         }
-        host.reset();  // cancels the fill and waits for its done, which `closing` drops
+        cache.reset();  // CACHE's thread may still read a pinned Host copy (§ 5.3 decision 15)
+        host.reset();   // cancels the fill and waits for its done, which `closing` drops
     }
     Impl(const Impl&) = delete;
     Impl& operator=(const Impl&) = delete;
@@ -232,7 +236,7 @@ struct MoeStep::Impl {
         row_phase.resize(n);
         cache = backend->make_cache(placement);
         for (const placement::Promotion& p : placement.loads) {
-            promotions[p.id] = {.layer = p.layer, .expert = p.expert, .replaces = p.replaces};
+            promotions[p.id] = {.layer = p.layer, .expert = p.expert, .replaces = p.replaces, .load = true};
         }
         prepare_host();
     }
@@ -395,6 +399,7 @@ struct MoeStep::Impl {
             c.pause_writes();
             std::vector<placement::Result> r = c.commit();
             results.insert(results.end(), r.begin(), r.end());
+            unpin_copies(r);
             host_results += host->commit().size();
             follow_duplicates(r);
         }
@@ -402,9 +407,24 @@ struct MoeStep::Impl {
         timings = {};
     }
 
+    // A Result ends its copy's upload: the slot is unpinned before the Host Cache's commit (§ 10.2, Tick order).
+    void unpin_copies(std::span<const placement::Result> done) {
+        for (const placement::Result& r : done) {
+            const auto it = promotions.find(r.id);
+            if (it != promotions.end() && it->second.pinned) {
+                host->unpin(*std::exchange(it->second.pinned, std::nullopt));
+            }
+        }
+    }
+
     // The Host Cache's duplicate flag (docs/architecture.md § 10.3, Flags) follows the Expert Cache: a done
-    // Promotion sets it on its expert and clears it on the one it replaced.
+    // Promotion sets it on its expert and clears it on the one it replaced. Then the reports, after every set_hot.
     void follow_duplicates(std::span<const placement::Result> done) {
+        struct Ended {
+            placement::Result::Status status;
+            Applied a;
+        };
+        std::vector<std::pair<std::uint32_t, Ended>> ended;
         for (const placement::Result& r : done) {
             const auto it = promotions.find(r.id);
             if (it == promotions.end()) {
@@ -412,6 +432,9 @@ struct MoeStep::Impl {
             }
             const Applied a = it->second;
             promotions.erase(it);
+            if (!a.load && options.promotion_result) {
+                ended.push_back({r.id, {r.status, a}});
+            }
             if (r.status != placement::Result::Status::done) {
                 continue;
             }
@@ -419,6 +442,52 @@ struct MoeStep::Impl {
             if (a.replaces >= 0) {
                 host->set_hot(a.layer, a.replaces, false);
             }
+        }
+        for (const auto& [id, e] : ended) {
+            const std::optional<HostSlot> slot = host->find(e.a.layer, e.a.expert);
+            options.promotion_result(PromotionReport{
+                .id = id,
+                .layer = e.a.layer,
+                .expert = e.a.expert,
+                .copy = e.a.copy,
+                .from_host = e.a.copy,
+                .status = e.status,
+                .duplicate = slot && (host->flags(*slot) & HostCache::duplicate) != 0});
+        }
+    }
+
+    // § 5.3 decision 15: a promoted expert whose Host slot holds its landed bytes (resident, transient or lingering,
+    // read without failure, not already pinned) is uploaded from that slot, pinned until the Promotion's Result.
+    std::vector<std::pair<std::uint32_t, HostSlot>> pin_copies(
+        const placement::Decisions& d, std::vector<cache::HostCopy>& copies) {
+        std::vector<std::pair<std::uint32_t, HostSlot>> pins;
+        if (!host_budget.copies_feed_promotions) {
+            return pins;
+        }
+        try {
+            for (const placement::Promotion& p : d.promote) {
+                const std::optional<HostSlot> h = host->find(p.layer, p.expert);
+                if (!h || host->state(*h) == HostCache::State::loading ||
+                    !host->landed(*h).load(std::memory_order_acquire) || host->failed(*h) ||
+                    (host->flags(*h) & HostCache::pinned) != 0) {
+                    continue;
+                }
+                host->pin(*h);
+                pins.emplace_back(p.id, *h);
+                copies.push_back(
+                    {p.id,
+                     std::span<const std::byte>(h->data, static_cast<std::size_t>(host->size(p.layer, p.expert)))});
+            }
+        } catch (...) {
+            unpin_all(pins);
+            throw;
+        }
+        return pins;
+    }
+
+    void unpin_all(std::span<const std::pair<std::uint32_t, HostSlot>> pins) {
+        for (const auto& [id, slot] : pins) {
+            host->unpin(slot);
         }
     }
 
@@ -1008,9 +1077,22 @@ struct MoeStep::Impl {
         {
             const perf::Scope apply(bd(), perf::Part::promotion);
             if (!options.forced) {
-                the_cache().apply(d);
+                std::vector<cache::HostCopy> copies;
+                const auto pins = pin_copies(d, copies);
+                try {
+                    the_cache().apply(d, copies);
+                } catch (...) {
+                    unpin_all(pins);  // apply changed nothing: no Result will come
+                    throw;
+                }
                 for (const placement::Promotion& p : d.promote) {
-                    promotions[p.id] = {.layer = p.layer, .expert = p.expert, .replaces = p.replaces};
+                    Applied& a = promotions[p.id] = {.layer = p.layer, .expert = p.expert, .replaces = p.replaces};
+                    for (const auto& [id, slot] : pins) {
+                        if (id == p.id) {
+                            a.pinned = slot;
+                            a.copy = true;
+                        }
+                    }
                 }
                 for (const placement::Eviction& e : d.evict) {
                     host->set_hot(e.layer, e.expert, false);

@@ -42,6 +42,7 @@ ExpertTable make_table(const CodedPack& pack) {
                 const CodedMatrix& t = pack.expert(l, e).matrices[m];
                 source.matrices[m] = {t.name, t.bytes, t.checksum};
             }
+            source.region = pack.expert(l, e).bytes;
             table.sources.push_back(std::move(source));
         }
     }

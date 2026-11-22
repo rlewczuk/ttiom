@@ -25,12 +25,14 @@
 #include <vector>
 
 #include "dense/sampling.hpp"
+#include "engine/events.hpp"
 #include "support/engine_harness.hpp"
 #include "support/forwarding.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/fake_backend.hpp"
+#include "ttiom/moe/moe_step.hpp"
 #include "ttiom/perf/breakdown.hpp"
 
 using nlohmann::json;
@@ -374,6 +376,7 @@ TEST_SUITE("requests") {
             for (const char* k :
                  {"host_picks",
                   "offline_picks",
+                  "promotions_from_host",
                   "ssd_demand_bytes",
                   "ssd_promotion_bytes",
                   "ssd_prefetch_bytes",
@@ -1303,6 +1306,7 @@ TEST_SUITE("requests") {
                 c.ssd_promotion_bytes = 2'000'000 + (8192 * calls_);
                 c.ssd_prefetch_bytes = 3'000'000 + (16384 * calls_);
                 c.ssd_fill_bytes = 4'000'000 + (32768 * calls_);
+                c.promotions_from_host = 9000 + (3 * calls_);
                 return c;
             }
             ttiom::engine::Picks session_picks(std::int32_t session) const override {
@@ -1376,6 +1380,7 @@ TEST_SUITE("requests") {
             CHECK(st.at("ssd_promotion_bytes") == 8192 * calls);
             CHECK(st.at("ssd_prefetch_bytes") == 16384 * calls);
             CHECK(st.at("ssd_fill_bytes") == 32768 * calls);
+            CHECK(st.at("promotions_from_host") == 3 * calls);
             CHECK(st.at("stall_ms").get<double>() == doctest::Approx(stall));
         };
         const auto check_counts = [](const json& p, std::uint64_t steps, const ttiom::perf::Totals& one) {
@@ -1576,5 +1581,45 @@ TEST_SUITE("requests") {
             CHECK(p.at("layers").at("split")[39].get<double>() == doctest::Approx(1.39));
             CHECK(p.at("median").at("a_next_enqueued").get<double>() == doctest::Approx(10.195).epsilon(1e-4));
         }
+    }
+}
+
+TEST_SUITE("requests") {
+    TEST_CASE("promotion_diag: the debug diag of a Promotion's Result") {
+        using Status = ttiom::placement::Result::Status;
+        const ttiom::PromotionReport host{
+            .id = 7,
+            .layer = 3,
+            .expert = 41,
+            .copy = true,
+            .from_host = true,
+            .status = Status::done,
+            .duplicate = true};
+        CHECK(
+            ttiom::engine::detail::promotion_diag(host) == json{
+                                                               {"promotion",
+                                                                {{"id", 7},
+                                                                 {"layer", 3},
+                                                                 {"expert", 41},
+                                                                 {"copy", true},
+                                                                 {"source", "host"},
+                                                                 {"status", "done"},
+                                                                 {"duplicate", true}}}});
+        const ttiom::PromotionReport ssd{
+            .id = 8,
+            .layer = 0,
+            .expert = 2,
+            .copy = false,
+            .from_host = false,
+            .status = Status::cancelled,
+            .duplicate = false};
+        const json j = ttiom::engine::detail::promotion_diag(ssd).at("promotion");
+        CHECK(j.at("source") == "ssd");
+        CHECK(j.at("status") == "cancelled");
+        CHECK(j.at("copy") == false);
+        CHECK(j.at("duplicate") == false);
+        ttiom::PromotionReport failed = ssd;
+        failed.status = Status::failed;
+        CHECK(ttiom::engine::detail::promotion_diag(failed).at("promotion").at("status") == "failed");
     }
 }

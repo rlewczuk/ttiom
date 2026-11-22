@@ -55,6 +55,7 @@ struct ExpertCacheStats {
     std::uint64_t rejected = 0;   // cancelled Results of rejected decisions, not counted in cancelled
     std::uint64_t evictions = 0;  // experts that left the map (standalone Evictions and replaces)
     std::uint64_t bytes = 0;      // of the done Promotions
+    std::uint64_t from_host = 0;  // done Promotions uploaded from a HostCopy (read_ms 0)
     double read_ms = 0, upload_ms = 0, total_ms = 0;  // sums over the done Promotions; total: apply to ready
 };
 
@@ -124,9 +125,11 @@ public:
     // Cancels everything queued or in flight; every later decision is rejected.
     void freeze();
     // Queues Promotions, Evictions and cancellations; prefetches are ignored. Never blocks on I/O.
-    // Throws std::invalid_argument, before any change, for a layer or expert out of range or a
-    // Promotion id that repeats or is still without a Result.
-    void apply(const placement::Decisions&);
+    // A Promotion with a copy is written from its bytes, not read from the pack.
+    // Throws std::invalid_argument, before any change, for a layer or expert out of range, a
+    // Promotion id that repeats or is still without a Result, or a copy whose id is no Promotion of
+    // these Decisions, repeats, or whose size is not the expert's Coded Pack region's.
+    void apply(const placement::Decisions&, std::span<const cache::HostCopy> copies = {});
     // Between steps only: finished Promotions become Hot and evict their replaces, Evictions
     // apply. Returns every Result since the previous commit, rejections included.
     std::vector<placement::Result> commit();

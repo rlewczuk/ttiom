@@ -31,6 +31,7 @@ set_tests_properties(cache_fixtures_wide PROPERTIES FIXTURES_SETUP cache_fixture
 add_executable(test_cache
         cache_test.hpp
         test_cache.cpp
+        test_cache_copy.cpp
         test_cache_device.cpp
         test_cache_model.cpp
         test_cache_parts.cpp

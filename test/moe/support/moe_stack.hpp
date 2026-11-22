@@ -30,6 +30,9 @@
 #include "ttiom/placement/usage_profile.hpp"
 #include "ttiom/reader/reader.hpp"
 
+namespace ttiom::dense {
+class EmbeddingTable;  // src/dense/embedding.hpp
+}
 namespace ttiom::test::dense {
 class RefMoeHook;  // test/dense/support/ref_hooks.hpp
 }
@@ -123,6 +126,7 @@ struct StackOptions {
     ttiom::dense::MoeHook* hook = nullptr;  // null: the stack's hook is the MoeStep; else the caller's, which
                                             // forwards to it (LAYERS, moe_device's recorder); outlives the stack
     InitialLoad initial_load = InitialLoad::Wait;
+    std::shared_ptr<const ttiom::dense::EmbeddingTable> embedding{};  // null: open reads embed.weight itself
 };
 
 // The MoE hook of a per-layer run (LAYERS, REPRO): `layer`'s route/hot/cold/combine go to `moe`, every other layer's

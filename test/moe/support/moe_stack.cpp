@@ -314,7 +314,10 @@ MoeStack::MoeStack(
         options.config,
         hook,
         nullptr,
-        testing::OpenOptions{.weight_layers = options.weight_layers, .top_weights = options.top_weights});
+        testing::OpenOptions{
+            .weight_layers = options.weight_layers,
+            .top_weights = options.top_weights,
+            .embedding = options.embedding});
     if (kit_->host() == KitHost::full) {
         kit_->wait_host_cache_loaded();  // every record resident before the first step
     }

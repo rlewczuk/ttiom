@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <numeric>
@@ -23,6 +24,7 @@
 #include <vector>
 
 #include "alloc_check.hpp"
+#include "dense/embedding.hpp"
 #include "dense/testing.hpp"
 #include "device_fixture.hpp"
 #include "moe_stack.hpp"
@@ -155,10 +157,24 @@ struct Shared {
     }
 };
 
+// The embedding table, read once for every stack of the file (1.26 GiB of host RAM, which the device's budget does not
+// see). The first call starts the read; call it before the device opens, which leaves the disk idle.
+using Table = std::shared_ptr<const ttiom::dense::EmbeddingTable>;
+const std::shared_future<Table>& embedding_read() {
+    static const std::shared_future<Table> f =
+        std::async(std::launch::async, [] {
+            const auto& d = moe::model_dir();
+            return std::make_shared<const ttiom::dense::EmbeddingTable>(d.device_pack(), d.embedding());
+        }).share();
+    return f;
+}
+Table embedding() { return embedding_read().get(); }
+
 std::unique_ptr<Shared> shared_state;
 
 Shared& shared() {
     if (!shared_state) {
+        (void)embedding_read();
         auto s = std::make_unique<Shared>();
         s->hot = top_hot();
         s->allocations = AllocationLog::install(device());
@@ -175,7 +191,8 @@ Shared& shared() {
                 .weight_layers = kOpened,
                 .top_weights = true,
                 .hook = &s->recorder,
-                .initial_load = moe::InitialLoad::None});
+                .initial_load = moe::InitialLoad::None,
+                .embedding = embedding()});
         s->open_s = seconds_since(t0);
         const auto t1 = Clock::now();
         s->stack->moe().load_initial_experts(true);
@@ -214,7 +231,9 @@ void chunk(moe::MoeStack& stack) {
 
 // 002-ENGINE/MOE/REOPEN-DRAM: closing a stack leaves the device's free DRAM as before its open, so a second "auto"
 // open in the process gets the same budget and placement. First in the file: no other stack may be alive. Two opens
-// with the 81 captures each (≈ 2 × 5 s); none shorter reaches the captures that compile after the budget.
+// with the 81 captures each; none shorter reaches the captures that compile after the budget. 8.1-8.8 s at load
+// 14-17, io full avg60 2.2-2.9 (9.7-10.2 s, the 10.09 s of a Quickcheck at load 1.5-3.3, io 6.4-3.7, before the
+// shared embedding table).
 TEST_CASE("Two \"auto\" opens in one process: the same cache budget and slot counts") {
     struct Round {
         placement::Budgets budgets;
@@ -222,6 +241,7 @@ TEST_CASE("Two \"auto\" opens in one process: the same cache budget and slot cou
         std::size_t dram_after_close = 0;
         double open_s = 0;
     };
+    (void)embedding_read();
     const std::size_t dram_before = ttiom::test::dense::alloc_totals(device()).dram;
     std::vector<Round> rounds;
     for (int round = 0; round < 2; ++round) {
@@ -244,7 +264,8 @@ TEST_CASE("Two \"auto\" opens in one process: the same cache budget and slot cou
                     .weight_layers = kOpened,
                     .top_weights = true,
                     .hook = &probe,
-                    .initial_load = moe::InitialLoad::None});
+                    .initial_load = moe::InitialLoad::None,
+                    .embedding = embedding()});
             r.open_s = seconds_since(t0);
             for (int l = 0; l < kLayers; ++l) {
                 r.slots.push_back(stack.moe().cache().slots(l).count);

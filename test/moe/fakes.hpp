@@ -270,8 +270,11 @@ struct HostRig {
         reader::ReadResult::Status status = reader::ReadResult::Status::done,
         double queue_ms = 0.5,
         double read_ms = 1.5);
-    // Completes fill reads as they are submitted, until n were: done, landed (resident at the next begin); those
-    // keep(range) holds for stay open (loading).
+    // Completes fill reads as they are submitted, until n were: done; those keep(range) holds for stay open
+    // (loading). Without keep, n must be all the fill's loads: it returns once the fill has ended (wait_fill), so
+    // every load is resident at the next begin. With keep, a completed load is resident at the next begin only if a
+    // later load was submitted after it (e.g. the kept ones are last): commit defers a fill completion until its
+    // submit has returned.
     void land_fill(std::size_t n, const std::function<bool(const FileRange&)>& keep = {});
     std::size_t submits(reader::ByteClass) const;
     std::string named(std::uint64_t offset) const;  // "L E" of the first record at offset

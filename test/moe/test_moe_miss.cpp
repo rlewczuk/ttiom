@@ -781,7 +781,8 @@ TEST_CASE(
         auto [rig, report] = run(true);
         CHECK_FALSE(rig->world.host_fill.empty());
         rig->land_fill(rig->world.host_fill.size());
-        REQUIRE(report.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        // land_fill without keep returns only once the fill has ended, so every load is resident at the next begin
+        REQUIRE(report.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
         CHECK(report.get().experts == rig->world.host_fill.size());
     }
 }

@@ -628,9 +628,14 @@ void HostRig::land_fill(std::size_t n, const std::function<bool(const FileRange&
             }
         }
         if (fills >= n) {
-            return;
+            break;
         }
         seen = all.size();
+    }
+    if (!keep) {
+        // A completed fill read is committed only once the fill thread's submit has returned (kSub): wait for the
+        // fill to end, so the last load is resident at the next begin too.
+        cache->wait_fill();
     }
 }
 

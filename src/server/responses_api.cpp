@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: Apache-2.0
+
+#include "server/responses_api.hpp"
+
+#include <ctime>
+#include <memory>
+#include <utility>
+
+#include "server/held_response.hpp"
+#include "server/http_error.hpp"
+#include "server/responses_render.hpp"
+#include "server/responses_request.hpp"
+#include "server/scheduler.hpp"
+#include "server/wire_json.hpp"
+
+namespace ttiom::server::responses {
+
+namespace gen = ttiom::server::generation;
+using nlohmann::ordered_json;
+using namespace ttiom::server::wire;  // the shared accessors (wire_json.hpp)
+
+namespace {
+
+class StreamSink : public gen::Sink {
+public:
+    StreamSink(Response& r, Responder& responder) : r_(r), responder_(responder) {}
+
+    bool headers() override { return r_.headers_sent() || r_.start_sse(); }
+    bool keepalive(std::int64_t) override { return r_.sse_comment("keep-alive"); }
+    bool reasoning(std::string_view t) override { return send(responder_.reasoning(t)); }
+    bool content(std::string_view t) override { return send(responder_.content(t)); }
+    bool tool_call_start(const gen::ToolCallStart& s) override { return send(responder_.tool_call_start(s)); }
+    bool tool_call_arguments(int i, std::string_view d) override { return send(responder_.tool_call_arguments(i, d)); }
+    bool tool_call_done(int i, std::string_view input) override { return send(responder_.tool_call_done(i, input)); }
+    void finish(gen::Finish f, const gen::Usage& u) override {
+        if (send(responder_.finish(f, u, std::time(nullptr)))) {
+            r_.finish();
+        }
+    }
+    void error(const gen::ApiError& e, bool) override {
+        const gen::ApiError w = wire_error(e);
+        if (!r_.headers_sent()) {
+            send_error(r_, reply_of(w));
+            return;
+        }
+        r_.access().error_code = w.code;
+        if (send(responder_.error(w))) {
+            r_.finish();
+        }
+        r_.abort();  // after finish: only the close
+    }
+
+private:
+    bool send(const std::vector<Event>& events) {
+        if (events.empty()) {
+            return true;
+        }
+        if (!headers()) {
+            return false;
+        }
+        for (const Event& e : events) {
+            if (!r_.sse_event(dump(e.data), e.type)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    Response& r_;
+    Responder& responder_;
+};
+
+class HeldSink : public gen::Sink {
+public:
+    HeldSink(Response& r, Responder& responder) : held_(r), responder_(responder) {}
+
+    bool headers() override { return held_.on_headers_due(); }
+    bool keepalive(std::int64_t) override { return held_.on_keepalive_due(); }
+    bool reasoning(std::string_view t) override { return keep(responder_.reasoning(t)); }
+    bool content(std::string_view t) override { return keep(responder_.content(t)); }
+    bool tool_call_start(const gen::ToolCallStart& s) override { return keep(responder_.tool_call_start(s)); }
+    bool tool_call_arguments(int i, std::string_view d) override { return keep(responder_.tool_call_arguments(i, d)); }
+    bool tool_call_done(int i, std::string_view input) override { return keep(responder_.tool_call_done(i, input)); }
+    void finish(gen::Finish f, const gen::Usage& u) override {
+        responder_.finish(f, u, std::time(nullptr));
+        held_.finish(dump(responder_.response_json()));
+    }
+    void error(const gen::ApiError& e, bool) override { held_.fail(reply_of(wire_error(e))); }
+
+private:
+    static bool keep(const std::vector<Event>&) { return true; }  // the body is rendered at the end
+
+    HeldResponse held_;
+    Responder& responder_;
+};
+
+void request_error(Log& log, Response& r, const gen::ApiError& e, const std::string& id) {
+    log.write(
+        Level::info,
+        {{"type", "request_error"}, {"code", e.code}, {"status", e.status}, {"message", e.message}, {"id", id}});
+    send_error(r, reply_of(e));
+}
+
+// The body built, its notes logged; none after a 400 was sent.
+std::optional<WireRequest> wire_request(const Request& q, Response& r, Log& log, const std::string& id) {
+    auto body = parse_body(q.body);
+    if (const auto* e = std::get_if<gen::ApiError>(&body)) {
+        request_error(log, r, *e, id);
+        return std::nullopt;
+    }
+    auto built = build_request(std::get<ordered_json>(body));
+    if (const auto* e = std::get_if<gen::ApiError>(&built)) {
+        request_error(log, r, *e, id);
+        return std::nullopt;
+    }
+    WireRequest& w = std::get<WireRequest>(built);
+    for (const Note& n : w.notes) {
+        log.write(Level::debug, {{"type", n.what}, {"detail", n.detail}, {"id", id}});
+    }
+    w.request.log_id = id;
+    return std::move(w);
+}
+
+void stateless(const Request&, Response& r) {
+    error_response(
+        r, 404, "invalid_request_error", "not_found", std::nullopt, "This server keeps no responses (stateless).");
+}
+
+}  // namespace
+
+void add_routes(Router& router, gen::Generation& generation, const Config& config, Log& log) {
+    auto ids = std::make_shared<Ids>();
+    const std::string model_id = config.get_string("model.id");
+    const Dialect dialect =
+        config.get_string("responses.dialect") == "openresponses" ? Dialect::openresponses : Dialect::openai;
+
+    router.add("POST", "/v1/responses", [&generation, &log, ids, model_id, dialect](const Request& q, Response& r) {
+        const std::int64_t created = std::time(nullptr);
+        const std::string id = ids->next("resp_");
+        auto w = wire_request(q, r, log, id);
+        if (!w) {
+            return;
+        }
+        bool first = true;  // the response's own id is the log id
+        Responder responder(*w, w->model.value_or(model_id), created, dialect, [&](std::string_view prefix) {
+            if (first) {
+                first = false;
+                return id;
+            }
+            return ids->next(prefix);
+        });
+        if (w->request.stream) {
+            StreamSink sink(r, responder);
+            generation.generate(w->request, sink, &r, &r.access());
+            return;
+        }
+        HeldSink sink(r, responder);
+        generation.generate(w->request, sink, &r, &r.access());
+    });
+
+    router.add("POST", "/v1/responses/input_tokens", [&generation, &log, ids](const Request& q, Response& r) {
+        const std::string id = ids->next("resp_");
+        auto w = wire_request(q, r, log, id);
+        if (!w) {
+            return;
+        }
+        auto n = generation.count(w->request, &r);
+        if (const auto* e = std::get_if<gen::ApiError>(&n)) {
+            if (e->status != 499) {  // 499: the client is gone
+                send_error(r, reply_of(wire_error(*e)));
+            }
+            return;
+        }
+        r.send(
+            200,
+            "application/json",
+            dump({{"object", "response.input_tokens"}, {"input_tokens", std::get<std::int64_t>(n)}}));
+    });
+
+    for (const char* method : {"GET", "DELETE"}) {
+        router.add(method, "/v1/responses/{id}", stateless);
+    }
+    router.add("POST", "/v1/responses/{id}/cancel", stateless);
+    router.add("GET", "/v1/responses/{id}/input_items", stateless);
+}
+
+}  // namespace ttiom::server::responses

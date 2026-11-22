@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The OpenAI-compatible server's library (003-SERVER): host only, outside libttiom, linking ttiom_protocol,
-# ttiom_chat, nlohmann json and OpenSSL and never libttiom or tt-metal. Headers sit next to the sources, included as
+# ttiom_chat, nlohmann json, OpenSSL and zlib and never libttiom or tt-metal. Headers sit next to the sources, included as
 # "server/<name>.hpp".
 add_library(ttiom_server STATIC
         chat_completions.cpp
@@ -33,6 +33,14 @@ add_library(ttiom_server STATIC
         request.hpp
         response.cpp
         response.hpp
+        responses_api.cpp
+        responses_api.hpp
+        responses_codec.cpp
+        responses_codec.hpp
+        responses_render.cpp
+        responses_render.hpp
+        responses_request.cpp
+        responses_request.hpp
         router.cpp
         router.hpp
         run.cpp
@@ -45,6 +53,8 @@ add_library(ttiom_server STATIC
         tls.hpp
         transport.cpp
         transport.hpp
+        wire_json.cpp
+        wire_json.hpp
         ${PROJECT_SOURCE_DIR}/src/engine/build_info.hpp
         ${CMAKE_CURRENT_BINARY_DIR}/build_info.cpp
 )
@@ -55,6 +65,7 @@ target_include_directories(ttiom_server
 )
 
 find_package(Threads REQUIRED)
+find_package(ZLIB REQUIRED)  # reading tag-1 encrypted_content
 target_link_libraries(ttiom_server
     PUBLIC
         ttiom_protocol
@@ -63,6 +74,7 @@ target_link_libraries(ttiom_server
         nlohmann_json::nlohmann_json
         OpenSSL::SSL
         OpenSSL::Crypto
+        ZLIB::ZLIB
 )
 
 # The config event's and --version's build info: the engine's script, into this directory (engine/build_info.hpp

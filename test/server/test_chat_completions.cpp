@@ -18,6 +18,7 @@
 #include <variant>
 #include <vector>
 
+#include "e2e_helpers.hpp"
 #include "fake_scripts.hpp"
 #include "http_fixture.hpp"
 #include "run_fixture.hpp"
@@ -29,15 +30,20 @@ using nlohmann::json;
 using nlohmann::ordered_json;
 using ttiom::test::server::call;
 using ttiom::test::server::cat;
+using ttiom::test::server::check_abort;
+using ttiom::test::server::check_error;
 using ttiom::test::server::ClientResponse;
 using ttiom::test::server::close_calls;
 using ttiom::test::server::EOS;
 using ttiom::test::server::InProcess;
 using ttiom::test::server::open_calls;
 using ttiom::test::server::parse_sse;
+using ttiom::test::server::request;
+using ttiom::test::server::roundtrip;
 using ttiom::test::server::script;
 using ttiom::test::server::slack;
 using ttiom::test::server::TestClient;
+using ttiom::test::server::wait_healthy;
 namespace srv = ttiom::server;
 namespace gen = ttiom::server::generation;
 namespace cc = ttiom::server::chat_completions;
@@ -86,26 +92,6 @@ const std::string fn_tool = R"({"type":"function","function":{"name":"f","parame
 // ---- e2e helpers ----
 
 const std::string model_id = "deepseek-v4.1-flash";
-
-std::string request(
-    const std::string& method, const std::string& path, const std::string& body, const std::string& extra = "") {
-    return method + " " + path + " HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n" + extra +
-           "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
-}
-
-// One request on a new connection. wait_close: a complete response's `closed` says whether the server closed the
-// connection right after it.
-ClientResponse roundtrip(
-    std::uint16_t port, const std::string& bytes, std::chrono::duration<double> timeout = 5s, bool wait_close = false) {
-    TestClient c(port);
-    REQUIRE(c.connected());
-    REQUIRE(c.send(bytes));
-    ClientResponse r = c.read_response(slack(timeout));
-    if (wait_close && r.complete && !r.closed) {
-        r.closed = c.wait_closed(slack(1s)) != ttiom::test::server::Closed::open;
-    }
-    return r;
-}
 
 json chat(const std::string& text, const json& extra = json::object()) {
     json b{{"model", model_id}, {"messages", {{{"role", "user"}, {"content", text}}}}};
@@ -235,32 +221,6 @@ Stream check_stream(const ClientResponse& r, bool include_usage) {
     return s;
 }
 
-// An error before any header: status, type, code, param, Retry-After.
-void check_error(
-    const ClientResponse& r,
-    int status,
-    const std::string& type,
-    const std::string& code,
-    const std::optional<std::string>& param,
-    bool retry_after = false) {
-    CAPTURE(r.raw);
-    REQUIRE(r.status == status);
-    CHECK(r.header("Content-Type") == "application/json");
-    const json e = json::parse(r.body).at("error");
-    CHECK(e["type"] == type);
-    CHECK(e["code"] == code);
-    CHECK(e["param"] == (param ? json(*param) : json(nullptr)));
-    CHECK(e["message"].is_string());
-    if (retry_after) {
-        const auto ra = r.header("Retry-After");
-        REQUIRE(ra);
-        CHECK(std::stoi(*ra) > 0);  // NOLINT(bugprone-unchecked-optional-access)
-        CHECK(std::stoi(*ra) <= 60);
-    } else {
-        CHECK(!r.header("Retry-After"));
-    }
-}
-
 // After the headers, streaming: one data: {"error":…} last, the stream ended, no [DONE], no finish_reason.
 json check_stream_error(const ClientResponse& r, const std::string& code) {
     CAPTURE(r.raw);
@@ -289,26 +249,6 @@ json check_stream_error(const ClientResponse& r, const std::string& code) {
     CHECK(last["error"].contains("type"));
     CHECK(last["error"].contains("param"));
     return last["error"];
-}
-
-// After the headers, non-streaming: 200 chunked, then the connection closed with no complete body.
-void check_abort(const ClientResponse& r) {
-    CAPTURE(r.raw);
-    CHECK(r.status == 200);
-    CHECK(!r.complete);
-    CHECK(r.closed);
-}
-
-void wait_healthy(std::uint16_t port) {
-    const auto deadline = ttiom::test::server::Clock::now() + slack(5s);
-    for (;;) {
-        TestClient c(port);
-        if (c.connected() && c.send("GET /health HTTP/1.1\r\nHost: x\r\n\r\n") && c.read_response().status == 200) {
-            return;
-        }
-        REQUIRE_MESSAGE(ttiom::test::server::Clock::now() < deadline, "/health never 200");
-        std::this_thread::sleep_for(10ms);
-    }
 }
 
 }  // namespace

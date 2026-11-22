@@ -17,6 +17,7 @@
 #include "server/generation.hpp"
 #include "server/http_settings.hpp"
 #include "server/models_api.hpp"
+#include "server/responses_api.hpp"
 #include "server/tls.hpp"
 #include "server/transport.hpp"
 
@@ -99,6 +100,7 @@ int run(const Config& config, Log& log, SignalSource& signals, const RunHooks& h
     Router router;
     scheduler->add_routes(router);
     chat_completions::add_routes(router, generation, log);
+    responses::add_routes(router, generation, config, log);
     models_api::add_routes(router, config, created);
     if (hooks.routes) {
         hooks.routes(router, *scheduler);

@@ -57,7 +57,7 @@ build/ttiom-server --config ttiom-server.json
 
 - **The device lock** is held for as long as the server runs, from the engine's first start to the shutdown. Other device jobs wait for it.
 - **A busy lock** makes device-run exit 75 after its `--wait` (`TTIOM_DEVICE_WAIT`, else 600 s) without running the engine. The server counts that as a transient engine failure: `/health` says `restarting`, queued Requests stay queued, and it retries with backoff (§ Health and supervision). The lock wait is part of the engine's startup, so a wait longer than `engine.startup_timeout_s` (600 s) is cut by the startup timeout and retried the same way.
-- The engine starts in ≈ 35 s on the device (longer on a cold kernel compile); `/health` is `starting` until its `ready`. device-run's own messages (`device-run: …` on stderr) appear in the log as `engine` `text` lines.
+- The engine starts in ≈ 17 s on the device (longer on a cold kernel compile); `/health` is `starting` until its `ready`. device-run's own messages (`device-run: …` on stderr) appear in the log as `engine` `text` lines.
 
 ## Production
 
@@ -425,6 +425,8 @@ providers:
 
 ### openai Python SDK
 
+Tested 2026-11-22 at ttiom 8ae6661 with openai 3.57.0: every check of `tools/server-acceptance/sdk_check.py` passed on the device.
+
 The defaults suffice: the SDK's read timeout (600 s, connect 5 s) also bounds the time to headers, and every byte resets it, the SSE comments and the non-streaming whitespace bytes included. Two retries on 408, 409, 429, 5xx and connection errors, honouring `Retry-After`. A timeout before the headers is retried, and the retry prefills the prompt again.
 
 ```python
@@ -456,6 +458,8 @@ print(response.output_text, response.usage)
 ```
 
 ### curl
+
+Tested 2026-11-22 at ttiom 8ae6661 with curl 8.5.0: each example below, run as written against the device server (`sdk_check.py`'s `curl` stage), got the status in its comment and the shape shown.
 
 With `--fake-backend` as the engine the text is random bytes; the shapes are as shown. Each example's comment gives the status it gets.
 

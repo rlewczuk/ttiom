@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: Apache-2.0
+# The server's device acceptance scripts (003-SERVER/ACCEPTANCE): serverrun.py runs build/ttiom-server from
+# docs/SERVER.md's sample config; sdk_check.py, crash_check.py and or_suite.py check it. Its own project, so
+# the pinned openai SDK stays out of python/'s lock. Run a script from the checkout's root:
+#   uv run --project tools/server-acceptance python tools/server-acceptance/<script>.py [--fake]
+[project]
+name = "ttiom-server-acceptance"
+version = "0.0.1"
+description = "Device acceptance runs of ttiom-server: openai SDK, crash recovery, Open Responses suite"
+requires-python = ">=3.12"
+dependencies = ["openai==3.57.0"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]

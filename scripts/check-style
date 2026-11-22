@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Style check: the dev group's clang-format (with .clang-format) on the tracked
-# C++ files, then ruff check and ruff format on python/, tools/golden/,
+# C++ files, then ruff check and ruff format on python/, tools/golden/, tools/server-acceptance/,
 # test/loader/, test/ops/, test/placement/, test/tokenizer/ and test/chat/. Runs every check
 # and names each failing tool on stderr. Works from any directory.
 #
@@ -43,11 +43,11 @@ if [ ${#cpp[@]} -gt 0 ]; then
 fi
 
 if [ -n "$fix" ]; then
-    tool ruff check --fix python tools/golden test/loader test/ops test/placement test/tokenizer test/chat || fail "ruff check"
-    tool ruff format python tools/golden test/loader test/ops test/placement test/tokenizer test/chat || fail "ruff format"
+    tool ruff check --fix python tools/golden tools/server-acceptance test/loader test/ops test/placement test/tokenizer test/chat || fail "ruff check"
+    tool ruff format python tools/golden tools/server-acceptance test/loader test/ops test/placement test/tokenizer test/chat || fail "ruff format"
 else
-    tool ruff check python tools/golden test/loader test/ops test/placement test/tokenizer test/chat || fail "ruff check"
-    tool ruff format --check python tools/golden test/loader test/ops test/placement test/tokenizer test/chat || fail "ruff format"
+    tool ruff check python tools/golden tools/server-acceptance test/loader test/ops test/placement test/tokenizer test/chat || fail "ruff check"
+    tool ruff format --check python tools/golden tools/server-acceptance test/loader test/ops test/placement test/tokenizer test/chat || fail "ruff format"
 fi
 
 exit $failed

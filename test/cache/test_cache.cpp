@@ -156,8 +156,15 @@ TEST_SUITE("host") {
         }
         SUBCASE("queued and in flight") {
             reader.hold();
+            // The interleaving that hung: CACHE's thread takes 1 before 2 and 3 are queued. Without the submit
+            // hold it then waited in 1's held read with 2 and 3 queued behind it, and only 3 parts were submitted.
+            // Held in 1's first submit, it finds 2 queued when it tops up the ring after 1's parts.
+            reader.hold_submits();
+            cache.apply(promote({promotion(1, 0, 4)}));
+            REQUIRE(reader.wait_held_submit());
+            cache.apply(promote({promotion(2, 0, 5), promotion(3, 1, 6)}));
+            reader.release_submits();
             // 1's 3 parts and 2's first fill the 4 staging buffers; 3 stays queued.
-            cache.apply(promote({promotion(1, 0, 4), promotion(2, 0, 5), promotion(3, 1, 6)}));
             REQUIRE(reader.wait_submits(4));
             cache.apply({{}, {}, {}, {3, 1}});
             auto results = cache.commit();
@@ -307,8 +314,12 @@ TEST_SUITE("host") {
         reader.delay = 3ms;
         ExpertCache cache(coded_pack(), make_placement({0, 3, 0, 0}), host_config(), writer, reader);
         reader.hold();
+        // Held in 1's first submit until all 3 are queued (else the thread can wait in 1's held read first).
+        reader.hold_submits();
         // 1's 3 parts and 2's first fill the 4 staging buffers: 3 waits for a free one.
         cache.apply(promote({promotion(1, 1, 0), promotion(2, 1, 1), promotion(3, 1, 2)}));
+        REQUIRE(reader.wait_held_submit());
+        reader.release_submits();
         REQUIRE(reader.wait_submits(4));
         std::this_thread::sleep_for(20ms);
         reader.release();

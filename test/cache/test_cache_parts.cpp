@@ -235,7 +235,11 @@ TEST_SUITE("host") {
         FakeReader reader;
         reader.hold();
         ExpertCache cache(coded_pack(), make_placement({0, 0, 2, 2}), host_config(), writer, reader);
+        // Held in 1's first submit until both are queued (else the thread can wait in 1's held read first).
+        reader.hold_submits();
         cache.apply(promote({promotion(1, 2, 3), promotion(2, 3, 4)}));  // 3 parts each, one per matrix
+        REQUIRE(reader.wait_held_submit());
+        reader.release_submits();
         REQUIRE(reader.wait_submits(4));
         CHECK(reader.events(Event::submit).size() == 4);  // the ring is full; nothing has arrived
         reader.release();
@@ -294,7 +298,9 @@ TEST_SUITE("host") {
             std::unique_lock lock(mu);
             writing = true;
             cv.notify_all();
-            cv.wait(lock, [&] { return cancelled; });
+            if (!cv.wait_for(lock, kHoldLimit, [&] { return cancelled; })) {
+                throw std::runtime_error("before_write: held for over 30 s");
+            }
         };
         ExpertCache cache(coded_pack(), make_placement({0, 2, 0, 0}), host_config(), writer, real);
         cache.apply(promote({promotion(1, 1, 2)}));

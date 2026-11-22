@@ -42,6 +42,11 @@
 namespace ttiom::test::cache {
 
 using Clock = std::chrono::steady_clock;
+
+// The longest a fixture holds a part (or a submit) before it throws: longer than the helpers' 15 s waits, so it
+// expires only after a helper has failed. The thrown read error ends the Promotion, so a lost release fails the
+// case instead of leaving ~Pipeline joining a thread that nobody wakes.
+constexpr std::chrono::seconds kHoldLimit{30};
 using placement::Decisions;
 using placement::Eviction;
 using placement::Placement;
@@ -313,7 +318,9 @@ public:
                 std::unique_lock lock(mu_);
                 seen_.push_back({p.offset, p.dst.size()});
                 cv_.notify_all();
-                cv_.wait(lock, [&] { return held_.count(p.offset) == 0; });
+                if (!cv_.wait_for(lock, kHoldLimit, [&] { return held_.count(p.offset) == 0; })) {
+                    throw std::runtime_error("PartHook: held for over 30 s");
+                }
                 if (p.offset >= target_.offset && p.offset < target_.offset + target_.size) {
                     fault = fault_;
                 }
@@ -440,6 +447,24 @@ public:
         }
         cv_.notify_all();
     }
+    // While submits are held, submit() waits (before it counts) until release_submits(): this stops CACHE's thread
+    // in its first submit, so a case can finish its apply() calls before the thread takes the next job.
+    void hold_submits() {
+        std::lock_guard lock(mu_);
+        submits_held_ = true;
+    }
+    void release_submits() {
+        {
+            std::lock_guard lock(mu_);
+            submits_held_ = false;
+        }
+        cv_.notify_all();
+    }
+    // Waits until a submit() is waiting in the submit hold.
+    bool wait_held_submit(std::chrono::milliseconds limit = std::chrono::milliseconds(15'000)) {
+        std::unique_lock lock(mu_);
+        return cv_.wait_for(lock, limit, [&] { return held_submits_ > 0; });
+    }
     bool wait_submits(std::size_t n, std::chrono::milliseconds limit = std::chrono::milliseconds(15'000)) {
         std::unique_lock lock(mu_);
         return cv_.wait_for(lock, limit, [&] { return submits_ >= n; });
@@ -464,7 +489,16 @@ public:
             offset + dst.size() > bytes_.size()) {
             throw std::invalid_argument("FakeReader: a bad part");
         }
-        std::lock_guard lock(mu_);
+        std::unique_lock lock(mu_);
+        if (submits_held_) {
+            ++held_submits_;
+            cv_.notify_all();
+            const bool released = cv_.wait_for(lock, kHoldLimit, [&] { return !submits_held_; });
+            --held_submits_;
+            if (!released) {
+                throw std::runtime_error("FakeReader: submit held for over 30 s");
+            }
+        }
         const ttiom::cache::Ticket t = next_++;
         parts_.emplace(t, Part{offset, dst, false});
         ++submits_;
@@ -478,7 +512,9 @@ public:
         Fault fault = Fault::none;
         {
             std::unique_lock lock(mu_);
-            cv_.wait(lock, [&] { return !held_ || parts_.at(t).cancelled; });
+            if (!cv_.wait_for(lock, kHoldLimit, [&] { return !held_ || parts_.at(t).cancelled; })) {
+                throw std::runtime_error("FakeReader: held for over 30 s");
+            }
             part = parts_.at(t);
             parts_.erase(t);
             if (part.cancelled) {
@@ -536,6 +572,8 @@ private:
     Fault fault_ = Fault::none;
     FileRange target_{0, 0, 0};
     bool held_ = false;
+    bool submits_held_ = false;
+    std::size_t held_submits_ = 0;
     ttiom::cache::Ticket next_ = 1;
     std::size_t submits_ = 0;
     std::map<ttiom::cache::Ticket, Part> parts_;

@@ -22,6 +22,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 // A child process with stdin, stdout and stderr on pipes (the engine, protocol and server tests).
@@ -145,7 +146,8 @@ public:
     void close_stdin() { close_fd(in_); }
     // Closes the parent's read end of the child's stdout: its next write fails.
     void close_stdout() { close_fd(fds_[0]); }
-    // Stops reading the child's stdout but keeps the pipe open: its writes block once the pipe is full.
+    // Stops reading the child's stdout but keeps the pipe open: its writes block once the pipe is full. finish()
+    // reads what the pipe holds only after the reap, so those lines are stamped after `exited`.
     void hold_stdout() {
         held_ = ::fcntl(fds_[0], F_DUPFD_CLOEXEC, 0);
         close_fd(fds_[0]);
@@ -200,6 +202,12 @@ public:
         f.exited = Clock::now();
         f.seconds = std::chrono::duration<double>(f.exited - started_).count();
         f.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : WIFSIGNALED(status) ? -WTERMSIG(status) : -1000;
+        if (held_ >= 0) {  // the child is gone, so the held pipe ends at what it holds
+            fds_[0] = std::exchange(held_, -1);
+            while (fds_[0] >= 0) {
+                read_some(0);
+            }
+        }
         close_all();
         flush_partial();
         f.out = out_;

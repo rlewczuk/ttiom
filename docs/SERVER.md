@@ -365,6 +365,8 @@ The configs were read from omp 19.0.1, opencode 1.19.6 and the openai Python SDK
 
 ### opencode
 
+Tested 2026-11-22 at ttiom 43a346c with opencode 1.19.6: the agent task, the long write (a 4,586-token write call, 479 s of decode) and the long prefill (103,549 tokens, 740 s of prefill) of `tools/server-acceptance/agent_task.py` passed on the device with this config and no timeout set.
+
 `~/.config/opencode/opencode.json` (Chat Completions through `@ai-sdk/openai-compatible`):
 
 ```json
@@ -384,8 +386,11 @@ The configs were read from omp 19.0.1, opencode 1.19.6 and the openai Python SDK
 
 - No timeout is needed: opencode's `headerTimeout` (300 s to headers) is met by the header rule, and its `chunkTimeout` (300 s between chunks) is reset by any byte, so the SSE comments and the usage keep-alive chunks reset it every `stream.keepalive_s`. opencode always sends `stream_options.include_usage`, and its keep-alive chunks carry the stream's own id and model, as opencode needs.
 - With an id containing "deepseek" opencode resends prior reasoning as `reasoning_content`, which the server renders by DeepSeek's rules.
+- A turn over the context less `limit.output` (131,072 − 32,768 = 98,304 tokens) makes opencode compact the session after its answer: one more Request that prefills the whole history again (≈ 10 min at 100k tokens).
 
 ### omp
+
+Tested 2026-11-22 at ttiom 43a346c with omp 19.0.1: the agent task, the long write (a 4,560-token write call, 488 s of decode) and the long prefill (103,012 tokens, 733 s of prefill) of `tools/server-acceptance/agent_task.py` passed on the device with this config and no timeout set; so did the long prefill of both non-local cases below, at the machine's host name with their `compat` settings (768 s of prefill each).
 
 `~/.omp/agent/models.yml`, Chat Completions mode:
 
@@ -405,6 +410,7 @@ providers:
 
 - No timeout is needed on a local host (localhost, 127.0.0.1, 0.0.0.0, `::1`, 10.x, 192.168.x, 172.16–31.x, `*.local`), in Chat Completions or Responses mode: omp then has no timeout on headers or before its first progress event, and a 300 s idle timeout after it that only progress events reset. omp sends `stream_options.include_usage`, and it counts a chunk with a top-level `usage` as progress, so the usage keep-alive chunk resets its idle timer every `stream.keepalive_s` until the first token; SSE comments do not count.
 - omp resends prior reasoning as `reasoning_content` on every assistant turn, and parses DSML leaking into content back into tool calls.
+- omp's built-in `llama.cpp` provider probes `127.0.0.1:8080` at startup with `GET /models` and `GET /props`, without a key; with `auth.keys` set these get 401 (`invalid_api_key` in the `access` lines), which is harmless. `disabledProviders: [llama.cpp]` in `~/.omp/agent/config.yml` stops the probes.
 
 **Two non-local cases need settings.** Both use values that cover the longest prefill at the full context: 131,072 tokens at ≈ 128 tokens/s ≈ 17 min, so 1,800,000 ms. Each is set in the model's `compat` (it wins), or with the environment variables `PI_STREAM_FIRST_EVENT_TIMEOUT_MS=1800000` and `PI_STREAM_IDLE_TIMEOUT_MS=1800000` in omp's environment.
 

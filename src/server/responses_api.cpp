@@ -8,6 +8,7 @@
 
 #include "server/held_response.hpp"
 #include "server/http_error.hpp"
+#include "server/responses_compact.hpp"
 #include "server/responses_render.hpp"
 #include "server/responses_request.hpp"
 #include "server/scheduler.hpp"
@@ -176,6 +177,8 @@ void add_routes(Router& router, gen::Generation& generation, const Config& confi
             "application/json",
             dump({{"object", "response.input_tokens"}, {"input_tokens", std::get<std::int64_t>(n)}}));
     });
+
+    add_compact_route(router, generation, log, ids);
 
     for (const char* method : {"GET", "DELETE"}) {
         router.add(method, "/v1/responses/{id}", stateless);

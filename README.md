@@ -65,6 +65,8 @@ Machine-specific paths are CMake cache options and environment variables of the 
 | `TTIOM_DEVICE_RESET` | the device reset command | FILEPATH |
 | `TTIOM_CHECKPOINT_DIR` | the original checkpoint; development only | PATH |
 | `TTIOM_ISTA_DIR` | the ISTA GSQ-RCO GGUF; development only | PATH |
+| `TTIOM_OPENRESPONSES_DIR` | the Open Responses checkout, for the opt-in OR compliance test (`server_or_compliance`) | PATH |
+| `TTIOM_BUN` | bun, for the opt-in OR compliance test | FILEPATH |
 | `TTIOM_TMP_DIR` | temp files of the tests and tools; when set, the scripts create `$TTIOM_TMP_DIR/<checkout dir name>` and export it as `TMPDIR` (and as OpenMPI's `OMPI_MCA_btl_sm_backing_directory`), and the pytest conftests apply it, so pytest's `tmp_path` lands there; `scripts/clean-tmp` removes it (`docs/TESTING_MANUAL.md` § Test temp files) | none (environment only) |
 | `TTIOM_TEST_TMP_DIR` | tmpfs temp files of the ctest `pytest_host` and `pytest_host_convert` entries only (they set `TTIOM_TMP_FAST=1`): `$TTIOM_TEST_TMP_DIR/<checkout dir name>` instead of `TTIOM_TMP_DIR`'s; it takes RAM, and `scripts/clean-tmp` removes it too | none (environment only) |
 

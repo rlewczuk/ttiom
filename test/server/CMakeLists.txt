@@ -30,6 +30,7 @@ add_executable(test_server
         e2e_helpers.hpp
         responses_keys.hpp
         test_responses.cpp
+        test_responses_compact.cpp
         test_client.cpp
         test_client.hpp
         test_command_line.cpp
@@ -91,8 +92,22 @@ ttiom_add_test(NAME host_server_chat_completions COMMAND test_server --test-suit
 ttiom_add_test(NAME host_server_chat_completions_e2e COMMAND test_server --test-suite=chat_completions_e2e LABEL host)
 ttiom_add_test(NAME host_server_responses COMMAND test_server --test-suite=responses LABEL host)
 ttiom_add_test(NAME host_server_responses_e2e COMMAND test_server --test-suite=responses_e2e LABEL host)
+ttiom_add_test(NAME host_server_responses_compact COMMAND test_server --test-suite=responses_compact LABEL host)
 # Their timing bounds go through slack(), which sanitizer builds (TTIOM_TEST_TIMEOUT_FACTOR 3) must widen too.
 set_property(TEST host_server_supervisor host_server_scheduler host_server_run host_server_generation
         host_server_chat_completions host_server_chat_completions_e2e host_server_responses host_server_responses_e2e
+        host_server_responses_compact
         APPEND PROPERTY ENVIRONMENT
         "TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}")
+
+# The Open Responses compliance suite (003-SERVER/COMPACT): its 9 host tests against ttiom-server on the fake engine,
+# opt-in (bun and the OR checkout, path options). Run:
+#   set -a; . .cswd/machine.env; set +a; ctest --test-dir build -R '^server_or_compliance$' --output-on-failure
+# Budgets: the first run (installing node_modules in the OR checkout) <= 5 min and <= 1 GiB written, later runs
+# <= 60 s and <= 16 MiB. Measured 2026-11-22 at load 9.5, io full avg60 2.6: the first run 2.0 s and 553 MiB
+# (bun's cache ~/.bun/install/cache 78 -> 538 MiB, the rest node_modules), a later run 0.14 s and 8 KiB.
+ttiom_add_test(NAME server_or_compliance
+        COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/or_compliance.sh --server $<TARGET_FILE:ttiom-server>
+                --fake $<TARGET_FILE:ttiom_fake_engine>
+                --script ${PROJECT_SOURCE_DIR}/test/data/server/or_compliance.script.json
+        LABEL long TIMEOUT 600 NEEDS TTIOM_OPENRESPONSES_DIR TTIOM_BUN)

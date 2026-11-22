@@ -37,6 +37,8 @@ add_library(ttiom_server STATIC
         responses_api.hpp
         responses_codec.cpp
         responses_codec.hpp
+        responses_compact.cpp
+        responses_compact.hpp
         responses_render.cpp
         responses_render.hpp
         responses_request.cpp

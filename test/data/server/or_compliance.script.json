@@ -1,0 +1,48 @@
+{
+ "rules": [
+  {
+   "tokens": [
+    "Thinking",
+    " it over.",
+    {
+     "special": "</think>"
+    },
+    "Hello from the fake engine.",
+    "\n\n<",
+    {
+     "special": "｜DSML｜"
+    },
+    " calls>\n",
+    "<",
+    {
+     "special": "｜DSML｜"
+    },
+    " invoke name=\"get_weather\">\n",
+    "<",
+    {
+     "special": "｜DSML｜"
+    },
+    " parameter name=\"location\" string=\"true\">",
+    "San Francisco, CA",
+    "</",
+    {
+     "special": "｜DSML｜"
+    },
+    " parameter>\n",
+    "</",
+    {
+     "special": "｜DSML｜"
+    },
+    " invoke>\n",
+    "</",
+    {
+     "special": "｜DSML｜"
+    },
+    " calls>",
+    {
+     "special": "<｜end▁of▁sentence｜>"
+    }
+   ]
+  }
+ ]
+}

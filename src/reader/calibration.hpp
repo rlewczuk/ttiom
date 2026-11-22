@@ -20,10 +20,6 @@
 #include "ttiom/loader/io.hpp"
 #include "ttiom/reader/reader.hpp"
 
-namespace ttiom {
-class ModelDir;
-}
-
 namespace ttiom::reader::calibration {
 
 // One MXFP4 record, the smallest and the largest IQ2_XS Host Pack slot (decision 9). kChoiceBytes chooses the depth.
@@ -96,9 +92,6 @@ std::vector<Entry> read_file(const std::filesystem::path& dir);
 // Replaces the entry of the same model and serial (another drive's stays) through a synced .tmp and a rename.
 // Throws std::runtime_error naming the file; the old file is then unchanged.
 void write_entry(const std::filesystem::path& dir, const Entry&);
-
-// The Model Directory's pack copies and engram.gguf, as Reader(const ModelDir&, …) reads them.
-ReaderFiles model_files(const ModelDir&);
 
 struct DriveRun {
     std::string disk;

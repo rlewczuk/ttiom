@@ -27,7 +27,7 @@ using nlohmann::json;
 
 namespace {
 
-// depth_list: reader.depth, checked by reader::parse_depth.
+// depth_list: reader.depth, checked by reader::parse_depth. path_list: a JSON array of non-empty strings.
 // number: a JSON number in [num_min, num_max]. layer_values: moe.skip.layer_thresholds, parse_layer_thresholds.
 enum class Kind : std::uint8_t {
     boolean,
@@ -35,6 +35,7 @@ enum class Kind : std::uint8_t {
     number,
     string,
     path,
+    path_list,
     enumeration,
     cpulist,
     budget,
@@ -118,6 +119,8 @@ const std::vector<KeyDef>& engine_keys() {
         {"reader.depth", Kind::depth_list, "auto"},
         {"reader.part_kib", Kind::integer, 4096, 68, 4096},
         {"reader.engram_drive_depth", Kind::budget, "auto", 1},
+        {"reader.replica_dirs", Kind::path_list, json::array()},
+        {"reader.replica_choice", Kind::enumeration, "expected", 0, 0, {"expected", "round_robin"}},
         {"log.level", Kind::enumeration, "info", 0, 0, {"warning", "info", "debug"}},
         {"perf.breakdown", Kind::boolean, true},
         {"perf.sync_segments", Kind::boolean, false},
@@ -309,6 +312,18 @@ std::string check_value(const KeyDef& def, json& raw) {
             return "";
         case Kind::string:
         case Kind::path: return raw.is_string() ? "" : "must be a string";
+        case Kind::path_list: {
+            const char* why = "must be a JSON array of non-empty path strings, such as [\"/a\", \"/b\"]";
+            if (!raw.is_array()) {
+                return why;
+            }
+            for (const auto& item : raw) {
+                if (!item.is_string() || item.get<std::string>().empty()) {
+                    return why;
+                }
+            }
+            return "";
+        }
         case Kind::enumeration: {
             if (raw.is_string()) {
                 const auto s = raw.get<std::string>();
@@ -720,6 +735,18 @@ std::vector<int> Config::get_cpus(std::string_view key) const {
         wrong_getter("get_cpus", key);
     }
     return host::parse_cpu_list(e.value.get<std::string>());
+}
+
+std::vector<std::filesystem::path> Config::get_paths(std::string_view key) const {
+    const Entry& e = entry(key, "get_paths");
+    if (e.def->kind != Kind::path_list) {
+        wrong_getter("get_paths", key);
+    }
+    std::vector<std::filesystem::path> out;
+    for (const auto& item : e.value) {
+        out.emplace_back(item.get<std::string>());
+    }
+    return out;
 }
 
 std::optional<std::uint64_t> Config::budget(std::string_view key, const char* getter) const {

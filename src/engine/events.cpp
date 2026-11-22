@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "ttiom/moe/moe_step.hpp"
 
@@ -27,8 +29,55 @@ Counters operator-(const Counters& a, const Counters& b) {
         .ssd_fill_bytes = a.ssd_fill_bytes - b.ssd_fill_bytes,
         .promotions_from_host = a.promotions_from_host - b.promotions_from_host,
         .skipped_picks = a.skipped_picks - b.skipped_picks,
-        .substituted_picks = a.substituted_picks - b.substituted_picks};
+        .substituted_picks = a.substituted_picks - b.substituted_picks,
+        .drives = drive_delta(a.drives, b.drives)};
 }
+
+std::vector<DriveCounters> drive_delta(const std::vector<DriveCounters>& a, const std::vector<DriveCounters>& b) {
+    std::vector<DriveCounters> out = a;  // disk and rate_bps: the later value's
+    for (std::size_t i = 0; i < out.size() && i < b.size(); ++i) {
+        out[i].demand -= b[i].demand;
+        out[i].promotion -= b[i].promotion;
+        out[i].prefetch -= b[i].prefetch;
+        out[i].fill -= b[i].fill;
+    }
+    return out;
+}
+
+void add_drive_bytes(std::vector<DriveCounters>& sum, const std::vector<DriveCounters>& delta) {
+    if (sum.size() < delta.size()) {
+        sum.resize(delta.size());
+    }
+    for (std::size_t i = 0; i < delta.size(); ++i) {
+        sum[i].disk = delta[i].disk;
+        sum[i].demand += delta[i].demand;
+        sum[i].promotion += delta[i].promotion;
+        sum[i].prefetch += delta[i].prefetch;
+        sum[i].fill += delta[i].fill;
+    }
+}
+
+namespace {
+
+// final.stats.drives (with rate_bps) or a phase's drives.
+json drives_json(const std::vector<DriveCounters>& drives, bool rate) {
+    json out = json::array();
+    for (const DriveCounters& d : drives) {
+        json j{
+            {"disk", d.disk},
+            {"demand", d.demand},
+            {"promotion", d.promotion},
+            {"prefetch", d.prefetch},
+            {"fill", d.fill}};
+        if (rate) {
+            j["rate_bps"] = d.rate_bps;
+        }
+        out.push_back(std::move(j));
+    }
+    return out;
+}
+
+}  // namespace
 
 json promotion_diag(const PromotionReport& r) {
     const char* status = r.status == placement::Result::Status::done     ? "done"
@@ -69,6 +118,7 @@ json phase_breakdown(const perf::Totals& t, const PhaseCounts& c, double total_m
     j["ssd_promotion_bytes"] = c.ssd_promotion_bytes;
     j["ssd_prefetch_bytes"] = c.ssd_prefetch_bytes;
     j["ssd_fill_bytes"] = c.ssd_fill_bytes;
+    j["drives"] = drives_json(c.drives, false);
     return j;
 }
 
@@ -115,6 +165,7 @@ protocol::FinalEvent final_event(
             {"ssd_promotion_bytes", stats.ssd_promotion_bytes},
             {"ssd_prefetch_bytes", stats.ssd_prefetch_bytes},
             {"ssd_fill_bytes", stats.ssd_fill_bytes},
+            {"drives", drives_json(stats.drives, true)},
             // The steps that carried the request's rows (Timings: each step's delta charged to every request in it).
             {"stall_ms", t.prefill.stall_ms + t.decode.stall_ms + t.score.stall_ms}}};
 }

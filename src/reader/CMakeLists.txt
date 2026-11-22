@@ -5,8 +5,13 @@ target_sources(libttiom
     PRIVATE
         calibration.cpp
         calibration.hpp
+        choice.cpp
+        choice.hpp
         disks.cpp
         disks.hpp
         reader.cpp
+        replica_check.hpp
+        replicas.cpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/reader/reader.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/reader/replicas.hpp
 )

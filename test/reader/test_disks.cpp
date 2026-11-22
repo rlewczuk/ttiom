@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// reader::detail::whole_disk on a fake sysfs tree (spec § Drives and pools).
+// reader::detail::whole_disk on a fake sysfs tree (spec § Drives and pools) and disk_for with and without disk_of.
 
 #include <doctest/doctest.h>
 #include <sys/sysmacros.h>
@@ -12,6 +12,7 @@
 #include "reader_test.hpp"
 
 namespace fs = std::filesystem;
+using ttiom::reader::detail::disk_for;
 using ttiom::reader::detail::whole_disk;
 
 namespace {
@@ -55,5 +56,21 @@ TEST_SUITE("reader") {
         const auto tmpfs = whole_disk(makedev(0, 45), sysfs);
         CHECK(tmpfs.name == "dev-0:45");
         CHECK(tmpfs.sysfs_dir.empty());
+    }
+
+    TEST_CASE("disks: disk_for takes disk_of's name and <sysfs>/block/<name>; without it, the disk of st_dev") {
+        ttiom::test::reader::TempDir tmp;
+        const fs::path sysfs = tmp.path / "sys";
+        const fs::path file = tmp.path / "f.bin";
+        std::ofstream(file) << "x";
+        const auto faked =
+            disk_for(file, sysfs, [](const fs::path& p) { return p.filename() == "f.bin" ? "fake1n1" : ""; });
+        CHECK(faked.name == "fake1n1");
+        CHECK(faked.sysfs_dir == sysfs / "block/fake1n1");
+
+        ttiom::test::reader::map_dev(sysfs, ttiom::test::reader::dev_of(file), "nvme9n1", true);
+        const auto real = disk_for(file, sysfs, {});
+        CHECK(real.name == "nvme9n1");
+        CHECK(real.sysfs_dir == fs::canonical(sysfs / "devices/virtual/nvme9n1"));
     }
 }

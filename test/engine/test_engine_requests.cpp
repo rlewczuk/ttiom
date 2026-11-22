@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -1478,6 +1479,116 @@ TEST_SUITE("requests") {
         CHECK(b.at("decode").at("ssd_fill_bytes") == 0);
         CHECK(phase_counts(g, "score") == kNoCounts);
         CHECK(g.at("stats").at("ssd_promotion_bytes") == 11000);
+    }
+
+    // 005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES: the reader's bytes per drive, every lines read checked strictly.
+    TEST_CASE("breakdown: per-drive bytes in final.stats.drives and each phase's drives sum to the ssd_* fields") {
+        // Two drives whose bytes grow at each counters() read; the second's rate stays, the first's changes.
+        class TwoDrives final : public Forwarding {
+        public:
+            using Forwarding::Forwarding;
+            ttiom::engine::Counters counters() const override {
+                ttiom::engine::Counters c = fake_.counters();
+                const std::uint64_t n = ++reads_;
+                c.drives = {
+                    {.disk = "fake0n1",
+                     .demand = 100 * n,
+                     .promotion = 200 * n,
+                     .prefetch = 300 * n,
+                     .fill = 400 * n,
+                     .rate_bps = 1e9 + static_cast<double>(n)},
+                    {.disk = "fake1n1",
+                     .demand = 1 * n,
+                     .promotion = 2 * n,
+                     .prefetch = 3 * n,
+                     .fill = 4 * n,
+                     .rate_bps = 2e9}};
+                c.ssd_demand_bytes = 101 * n;
+                c.ssd_promotion_bytes = 202 * n;
+                c.ssd_prefetch_bytes = 303 * n;
+                c.ssd_fill_bytes = 404 * n;
+                return c;
+            }
+            std::uint64_t reads() const { return reads_; }
+
+        private:
+            mutable std::uint64_t reads_ = 0;
+        };
+        constexpr std::array<std::pair<const char*, const char*>, 4> kClasses = {
+            {{"demand", "ssd_demand_bytes"},
+             {"promotion", "ssd_promotion_bytes"},
+             {"prefetch", "ssd_prefetch_bytes"},
+             {"fill", "ssd_fill_bytes"}}};
+        // Per class, the drives' bytes sum to the ssd_<class>_bytes beside them; each entry has exactly `keys`.
+        const auto check_drives = [&](const json& at, const std::set<std::string>& keys) {
+            const json& drives = at.at("drives");
+            REQUIRE(drives.is_array());
+            for (const json& d : drives) {
+                std::set<std::string> got;
+                for (const auto& item : d.items()) {
+                    got.insert(item.key());
+                }
+                CHECK(got == keys);
+            }
+            for (const auto& [cls, field] : kClasses) {
+                CAPTURE(cls);
+                std::uint64_t sum = 0;
+                for (const json& d : drives) {
+                    sum += d.at(cls).get<std::uint64_t>();
+                }
+                CHECK(sum == at.at(field).get<std::uint64_t>());
+            }
+        };
+        const std::set<std::string> stats_keys{"disk", "demand", "promotion", "prefetch", "fill", "rate_bps"};
+        const std::set<std::string> phase_keys{"disk", "demand", "promotion", "prefetch", "fill"};
+
+        EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32"});
+        TwoDrives two(h);
+        h.send(gen("g", {{"tokens", Ids(40, 5)}, {"max_tokens", 4}}));
+        h.send(json{{"type", "score"}, {"id", "s"}, {"tokens", Ids(20, 9)}});
+        h.close();
+        h.start(&two);
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines();
+        for (const char* id : {"g", "s"}) {
+            CAPTURE(id);
+            const json f = of(out, "final", id).at(0);
+            const json& st = f.at("stats");
+            REQUIRE(st.at("drives").size() == 2);
+            CHECK(st.at("drives")[0].at("disk") == "fake0n1");
+            CHECK(st.at("drives")[1].at("disk") == "fake1n1");
+            CHECK(st.at("drives")[1].at("rate_bps") == 2e9);
+            CHECK(st.at("drives")[0].at("rate_bps").get<double>() > 1e9);  // the later read's
+            CHECK(st.at("ssd_demand_bytes").get<std::uint64_t>() > 0);
+            check_drives(st, stats_keys);
+            check_phase_sums(f, false);
+            const json& b = f.at("timings").at("breakdown");
+            for (const char* phase : {"prefill", "decode", "score"}) {
+                CAPTURE(phase);
+                check_drives(b.at(phase), phase_keys);
+            }
+            // Per drive and class, the three phases sum to stats.
+            for (std::size_t d = 0; d < 2; ++d) {
+                for (const auto& [cls, field] : kClasses) {
+                    std::uint64_t sum = 0;
+                    for (const char* phase : {"prefill", "decode", "score"}) {
+                        const json& pd = b.at(phase).at("drives");
+                        sum += pd.size() > d ? pd[d].at(cls).get<std::uint64_t>() : 0;
+                    }
+                    CHECK(sum == st.at("drives")[d].at(cls).get<std::uint64_t>());
+                }
+            }
+        }
+        CHECK(two.reads() > 2);
+
+        // FakeBackend has no drives: [] everywhere.
+        EngineHarness plain({"fake.eos_after=-1"});
+        const Lines none = serve(plain, {gen("p", {{"tokens", Ids{5, 6}}, {"max_tokens", 2}})});
+        const json f = of(none, "final", "p").at(0);
+        CHECK(f.at("stats").at("drives") == json::array());
+        for (const char* phase : {"prefill", "decode", "score"}) {
+            CHECK(f.at("timings").at("breakdown").at(phase).at("drives") == json::array());
+        }
     }
 
     TEST_CASE("breakdown: perf.breakdown=false leaves every component 0, other_ms the total; counts still count") {

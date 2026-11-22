@@ -24,7 +24,6 @@
 #include <thread>
 
 #include "reader/disks.hpp"
-#include "ttiom/loader/model_dir.hpp"
 
 namespace ttiom::reader::calibration {
 
@@ -399,16 +398,6 @@ void write_entry(const fs::path& dir, const Entry& entry) {
     }
 }
 
-ReaderFiles model_files(const ModelDir& dir) {
-    ReaderFiles f;
-    f.coded = {dir.coded_pack().reader(0).path()};
-    if (dir.has_host_pack()) {
-        f.host = {dir.host_pack().reader(0).path()};
-    }
-    f.engram = dir.engram().path();
-    return f;
-}
-
 std::vector<DriveRun> run(
     const ReaderFiles& files,
     double seconds,
@@ -421,7 +410,7 @@ std::vector<DriveRun> run(
     std::vector<Group> groups;
     for (const auto* paths : {&files.coded, &files.host}) {
         for (const auto& path : *paths) {
-            detail::WholeDisk d = detail::whole_disk(detail::device_of(path), files.sysfs);
+            detail::WholeDisk d = detail::disk_for(path, files.sysfs, files.disk_of);
             auto g = std::find_if(groups.begin(), groups.end(), [&](const Group& x) { return x.disk.name == d.name; });
             if (g == groups.end()) {
                 groups.push_back({std::move(d), {}, {}});

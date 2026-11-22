@@ -1087,7 +1087,7 @@ def _items(s: _State, files: set[str] | None = None) -> list[_Item]:
     return items
 
 
-def _mismatch(s: _State, item: _Item, found: bytes) -> VerifyError:
+def _mismatch(s: _State, item: _Item, found: bytes, root: Path) -> VerifyError:
     e = s.entries[item.file]
     if item.tensor is not None:
         reason = f"checksum {found.hex()}, expected {item.expected.hex()}"
@@ -1095,7 +1095,12 @@ def _mismatch(s: _State, item: _Item, found: bytes) -> VerifyError:
         reason = f"header [0, {item.size}) checksum {found.hex()} does not match the manifest's {item.expected.hex()}"
     else:
         reason = f"checksum {found.hex()}, manifest {item.expected.hex()}"
-    return VerifyError(e.name, item.tensor, reason)
+    return VerifyError(_label(s, root, e.name), item.tensor, reason)
+
+
+def _label(s: _State, root: Path, name: str) -> str:
+    """A file as a VerifyError names it: its name in the Model Directory, root/name in a Replica."""
+    return name if root == s.dir else str(root / name)
 
 
 def full_check(
@@ -1115,6 +1120,16 @@ def full_check(
     start = time.monotonic()
     s = _quick(dir, manifest, shape)
     items = _items(s, files)
+    hashed = _hash_items(s, items, s.dir, threads, progress)
+    tensors = sum(1 for i in items if i.tensor is not None)
+    return Report(len(s.entries), tensors, hashed, time.monotonic() - start)
+
+
+def _hash_items(
+    s: _State, items: list[_Item], root: Path, threads: int, progress: Callable[[str, float], None] | None
+) -> int:
+    """Hashes the items from root/<name> in 256 MiB pieces by threads workers; raises the first mismatch's
+    VerifyError; returns the bytes hashed. progress as full_check's, for the items' files."""
     total = [0] * len(s.entries)
     done = [0] * len(s.entries)
     tasks = []  # (item, piece, offset, size)
@@ -1152,11 +1167,12 @@ def full_check(
         i, piece, offset, size = task
         item = items[i]
         name = s.entries[item.file].name
+        label = _label(s, root, name)
         try:
-            digest = reader().hash(s.dir / name, offset, size)
+            digest = reader().hash(root / name, offset, size)
             if isinstance(digest, int):
                 raise VerifyError(
-                    name, item.tensor, f"read of [{offset}, {offset + size}) ended at {digest}: the file shrank"
+                    label, item.tensor, f"read of [{offset}, {offset + size}) ended at {digest}: the file shrank"
                 )
             with lock:
                 if stop.is_set():
@@ -1165,13 +1181,13 @@ def full_check(
                 done[item.file] += size
                 remaining[i] -= 1
                 if remaining[i] == 0 and (found := combine_pieces(digests[i])) != item.expected:
-                    errors.append(_mismatch(s, item, found))
+                    errors.append(_mismatch(s, item, found, root))
                     stop.set()
                     return
                 if size and progress is not None:
-                    progress(name, done[item.file] / total[item.file])
+                    progress(label, done[item.file] / total[item.file])
         except OSError as e:
-            fail(VerifyError(name, item.tensor, f"read of [{offset}, {offset + size}): {e}"))
+            fail(VerifyError(label, item.tensor, f"read of [{offset}, {offset + size}): {e}"))
         except BaseException as e:  # stored, and raised in the caller's thread
             fail(e)
 
@@ -1190,12 +1206,50 @@ def full_check(
             r.close()
     if errors:
         raise errors[0]
-    if progress is not None:
+    if progress is not None and root == s.dir:
         for f, e in enumerate(s.entries):
             if total[f] == 0:
                 progress(e.name, 1.0)
-    tensors = sum(1 for i in items if i.tensor is not None)
-    return Report(len(s.entries), tensors, sum(total), time.monotonic() - start)
+    return sum(total)
+
+
+def replica_check(
+    dir,
+    replicas,
+    manifest=None,
+    threads: int = 0,
+    shape: ModelShape = REAL,
+    progress: Callable[[str, float], None] | None = None,
+) -> list[Report]:
+    """docs/formats.md § Full check of Replicas: the quick check of dir once; then, for each Replica directory in
+    order, the packs the manifest lists that it holds (at least one) must have the manifest's sizes, and their
+    full_check items are hashed from the Replica's files. dir's own files are not hashed. Raises VerifyError naming
+    the Replica's file (or the Replica) and the tensor; returns one Report per Replica."""
+    s = _quick(dir, manifest, shape)
+    packs = [s.entries[s.fixed[k]] for k in (_CODED, _HOST) if s.fixed[k] >= 0]
+    reports = []
+    for replica in map(Path, replicas):
+        start = time.monotonic()
+        try:
+            names = set(os.listdir(replica))
+        except OSError as e:
+            raise VerifyError(str(replica), None, f"cannot open the directory: {e.strerror}") from e
+        held = [e for e in packs if e.name in names]
+        if not held:
+            listed = ", ".join(e.name for e in packs)
+            raise VerifyError(str(replica), None, f"holds no pack the manifest lists ({listed})")
+        for e in held:
+            try:
+                size = (replica / e.name).stat().st_size
+            except OSError as x:
+                raise VerifyError(str(replica / e.name), None, f"cannot open: {x.strerror}") from x
+            if size != e.size:
+                raise VerifyError(str(replica / e.name), None, f"size {size} B, manifest {e.size} B")
+        items = _items(s, {e.name for e in held})
+        hashed = _hash_items(s, items, replica, threads, progress)
+        tensors = sum(1 for i in items if i.tensor is not None)
+        reports.append(Report(len(held), tensors, hashed, time.monotonic() - start))
+    return reports
 
 
 # ttiom-convert verify.
@@ -1230,6 +1284,14 @@ def add_parser(subparsers) -> argparse.ArgumentParser:
     parser.add_argument("--model-dir", type=Path, help="the Model Directory (default: $TTIOM_MODEL_DIR)")
     parser.add_argument("--threads", type=_threads, default=0, help="hashing threads (default 0: one per CPU)")
     parser.add_argument(
+        "--replica",
+        type=Path,
+        action="append",
+        metavar="DIR",
+        help="check the packs in a Replica directory against the Model Directory's manifest instead of hashing the "
+        "Model Directory's files (repeatable)",
+    )
+    parser.add_argument(
         "--shape",
         type=_shape,
         default=REAL,
@@ -1261,6 +1323,15 @@ class _Progress:
 
 def run(args: argparse.Namespace) -> int:
     dir = args.model_dir if args.model_dir is not None else paths.model_dir()
+    if args.replica:
+        reports = replica_check(dir, args.replica, threads=args.threads, shape=args.shape, progress=_Progress())
+        for replica, r in zip(args.replica, reports, strict=True):
+            gb = r.bytes / 1e9
+            print(
+                f"verify: ok: replica {replica}: {r.files} files, {r.tensors} tensors, {gb:.3f} GB in "
+                f"{r.seconds:.1f} s ({gb / max(r.seconds, 1e-9):.2f} GB/s)"
+            )
+        return 0
     r = full_check(dir, threads=args.threads, shape=args.shape, progress=_Progress())
     gb = r.bytes / 1e9
     print(

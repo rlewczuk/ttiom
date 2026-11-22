@@ -386,4 +386,38 @@ TEST_SUITE("reader") {
         }
         CHECK_FALSE(fs::exists(tmp.path / "a" / kFileName));
     }
+
+    // Two fake disks through disk_of (005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES acceptance "Calibration over
+    // Replicas"): a Model Directory copy and a Replica copy, sparse; ≈ 1.6 s, a few KB of JSON.
+    TEST_CASE(
+        "calibration: run over Replicas groups by disk_of, sweeps each disk once, writes each directory its own") {
+        TempDir tmp;
+        ReaderFiles f;
+        const fs::path model = sparse_copy(tmp.path, "model", 20 * MiB);
+        const fs::path replica = sparse_copy(tmp.path, "replica", 20 * MiB);
+        f.coded = {model, replica};
+        f.sysfs = tmp.path / "sys";
+        f.disk_of = [&](const fs::path& p) { return p.parent_path() == tmp.path / "model" ? "fake0n1" : "fake1n1"; };
+        fake_disk(f.sysfs / "block/fake0n1", "FAKE SSD", "S0");
+        fake_disk(f.sysfs / "block/fake1n1", "FAKE SSD", "S1");
+        std::vector<std::string> disks_seen;
+        const std::vector<DriveRun> runs =
+            run(f, kSweepSeconds, "ttiom test", [&](const std::string& disk, const Point&) {
+                if (disks_seen.empty() || disks_seen.back() != disk) {
+                    disks_seen.push_back(disk);
+                }
+            });
+        CHECK(disks_seen == std::vector<std::string>{"fake0n1", "fake1n1"});  // each disk swept once
+        REQUIRE(runs.size() == 2);
+        for (std::size_t i = 0; i < 2; ++i) {
+            const std::string sub = i == 0 ? "model" : "replica";
+            CAPTURE(sub);
+            CHECK(runs[i].disk == (i == 0 ? "fake0n1" : "fake1n1"));
+            CHECK(runs[i].files == std::vector<fs::path>{tmp.path / sub / kFileName});
+            const std::vector<Entry> es = read_file(tmp.path / sub);
+            REQUIRE(es.size() == 1);
+            CHECK(es[0].serial == (i == 0 ? "S0" : "S1"));
+            CHECK(es[0].disk == runs[i].disk);
+        }
+    }
 }

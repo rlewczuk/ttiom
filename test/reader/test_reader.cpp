@@ -77,6 +77,8 @@ std::string disk_of(const fs::path& p) {
 struct Started {
     Ticket ticket;
     std::uint64_t offset, size;
+    int drive = 0;
+    fs::path file{};
 };
 
 // The part-I/O hook: records each start in order and holds the part until released (by start index).
@@ -93,7 +95,7 @@ struct Hook {
         return [this](const PartRead& p) {
             std::unique_lock lk(mu);
             const std::size_t i = started.size();
-            started.push_back({p.ticket, p.offset, p.dst.size()});
+            started.push_back({p.ticket, p.offset, p.dst.size(), p.drive, p.file.path()});
             cv.notify_all();
             cv.wait(lk, [&] { return !hold || i < released; });
             auto a = after;
@@ -954,5 +956,226 @@ TEST_SUITE("reader") {
                 CHECK_MESSAGE(std::string(e.what()).find(file.string()) != std::string::npos, e.what());
             }
         }
+    }
+}
+
+namespace {
+
+// Two copies of one coded file on two fake disks (disk_of): <tmp>/a/coded.bin on fake0n1, the symlink <tmp>/b/coded.bin
+// to it on fake1n1; one lane each, the hook on every part, 1 MiB parts (005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES).
+struct Copies {
+    TempDir tmp;
+    std::array<fs::path, 2> file;
+    Hook hook;
+    Results results;
+    std::optional<Reader> reader;
+    std::vector<AlignedBuffer> buffers;
+
+    explicit Copies(bool round_robin, std::uint64_t size = 8 * MiB) {
+        fs::create_directories(tmp.path / "a");
+        fs::create_directories(tmp.path / "b");
+        file[0] = sparse_file(tmp.path / "a", "coded.bin", size);
+        file[1] = tmp.path / "b" / "coded.bin";
+        fs::create_symlink(file[0], file[1]);
+        ReaderFiles f;
+        f.coded = {file[0], file[1]};
+        f.sysfs = tmp.path / "sys";
+        f.disk_of = [a = tmp.path / "a"](const fs::path& p) { return p.parent_path() == a ? "fake0n1" : "fake1n1"; };
+        f.part_io = hook.fn();
+        ReaderConfig c;
+        c.depth = {{"fake0n1", 1}, {"fake1n1", 1}};
+        c.part_bytes = 1 * MiB;
+        c.round_robin = round_robin;
+        reader.emplace(f, c);
+    }
+    Copies(const Copies&) = delete;
+    Copies& operator=(const Copies&) = delete;
+    ~Copies() {
+        hook.release_all();
+        reader.reset();
+    }
+    Reader& r() {
+        REQUIRE(reader);
+        return *reader;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+    }
+    Ticket read(std::uint64_t offset, std::uint64_t size, Priority p, ByteClass c) {
+        buffers.emplace_back(size);
+        return r().submit(
+            {.range = {0, offset, size}, .dst = buffers.back().span(), .priority = p, .cls = c, .done = results.fn()});
+    }
+    // The starts on one drive, in order.
+    std::vector<Started> on(int drive) {
+        std::vector<Started> out;
+        for (const auto& s : hook.starts()) {
+            if (s.drive == drive) {
+                out.push_back(s);
+            }
+        }
+        return out;
+    }
+};
+
+}  // namespace
+
+TEST_SUITE("reader") {
+    TEST_CASE("reader copies: a 3-part prefetch on two empty drives of equal rate uses both, each its own copy") {
+        Copies c(false);
+        c.hook.release_all();
+        const Ticket t = c.read(0, 3 * MiB, Priority::prefetch, ByteClass::prefetch);
+        const auto r = c.results.wait(1);
+        CHECK(r[0].ticket == t);
+        CHECK(r[0].status == Status::done);
+        CHECK(r[0].bytes == 3 * MiB);
+        REQUIRE(c.r().drives().size() == 2);
+        CHECK(c.r().disk(0) == "fake0n1");
+        CHECK(c.r().disk(1) == "fake1n1");
+        CHECK(c.r().lanes(Pack::coded) == 2);
+        // Placed one by one: drive 0 (a tie), drive 1 (drive 0 has 1 MiB queued), drive 0 (a tie again).
+        const auto s0 = c.on(0), s1 = c.on(1);
+        REQUIRE(s0.size() == 2);
+        REQUIRE(s1.size() == 1);
+        CHECK(s0[0].offset == 0);
+        CHECK(s1[0].offset == 1 * MiB);
+        CHECK(s0[1].offset == 2 * MiB);
+        for (const auto& s : s0) {
+            CHECK(s.file == c.file[0]);
+        }
+        CHECK(s1[0].file == c.file[1]);
+        const auto stats = c.r().stats();
+        REQUIRE(stats.drive_bytes.size() == 2);
+        CHECK(stats.drive_bytes[0][static_cast<std::size_t>(ByteClass::prefetch)] == 2 * MiB);
+        CHECK(stats.drive_bytes[1][static_cast<std::size_t>(ByteClass::prefetch)] == 1 * MiB);
+        CHECK(stats.drive_rate_bps.size() == 2);
+        CHECK(c.r().snapshot().queued == std::array<std::uint64_t, 3>{});
+    }
+
+    TEST_CASE("reader copies: raise moves a read's parts on both drives before a Promotion queued earlier on each") {
+        Copies c(
+            true);  // round robin: blocker 0 -> 0, blocker 1 -> 1, Promotion -> 0, 1, the prefetch's parts 0, 1, 0, 1
+        const Ticket b0 = c.read(0, 4096, Priority::demand, ByteClass::demand);
+        const Ticket b1 = c.read(0, 4096, Priority::demand, ByteClass::demand);
+        c.hook.wait_started(2);
+        const Ticket p = c.read(4 * MiB, 2 * MiB, Priority::promotion, ByteClass::promotion);
+        const Ticket j = c.read(0, 4 * MiB, Priority::prefetch, ByteClass::prefetch);
+        CHECK(c.r().snapshot().queued[2] == 4 * MiB);
+        c.r().raise(j, Priority::demand);
+        CHECK(c.r().snapshot().queued[0] == 4 * MiB);
+        CHECK(c.r().snapshot().queued[2] == 0);
+        c.hook.release_all();
+        c.results.wait(4);
+        for (const int d : {0, 1}) {
+            CAPTURE(d);
+            const auto s = c.on(d);
+            REQUIRE(s.size() == 4);
+            CHECK(s[0].ticket == (d == 0 ? b0 : b1));
+            CHECK(s[1].ticket == j);
+            CHECK(s[2].ticket == j);
+            CHECK(s[3].ticket == p);
+        }
+        const auto r = c.results.of(j);
+        REQUIRE(r.size() == 1);
+        CHECK(r[0].status == Status::done);
+        CHECK(r[0].bytes == 4 * MiB);
+        CHECK(c.results.of(p).size() == 1);
+        CHECK(c.r().snapshot().queued == std::array<std::uint64_t, 3>{});
+    }
+
+    TEST_CASE("reader copies: a cancel starts none of its unstarted parts on any drive; done once") {
+        SUBCASE("none started") {
+            Copies c(true);
+            const Ticket b0 = c.read(0, 4096, Priority::demand, ByteClass::demand);
+            const Ticket b1 = c.read(0, 4096, Priority::demand, ByteClass::demand);
+            c.hook.wait_started(2);
+            const Ticket j = c.read(0, 4 * MiB, Priority::prefetch, ByteClass::prefetch);
+            CHECK_FALSE(c.r().cancel(j));
+            CHECK(c.r().snapshot().queued == std::array<std::uint64_t, 3>{});
+            c.hook.release_all();
+            c.results.wait(3);
+            c.reader.reset();
+            CHECK(c.hook.starts().size() == 2);
+            const auto r = c.results.of(j);
+            REQUIRE(r.size() == 1);
+            CHECK(r[0].status == Status::cancelled);
+            CHECK(r[0].bytes == 0);
+            CHECK(c.results.of(b0).size() == 1);
+            CHECK(c.results.of(b1).size() == 1);
+        }
+        SUBCASE("one part in flight on the other drive") {
+            Copies c(true);
+            const Ticket b = c.read(0, 4096, Priority::demand, ByteClass::demand);  // drive 0
+            c.hook.wait_started(1);
+            const Ticket j = c.read(0, 4 * MiB, Priority::prefetch, ByteClass::prefetch);  // drives 1, 0, 1, 0
+            c.hook.wait_started(2);
+            CHECK(c.hook.starts()[1].drive == 1);
+            CHECK(c.r().cancel(j));
+            CHECK(c.r().snapshot().queued == std::array<std::uint64_t, 3>{});
+            c.hook.release_all();
+            c.results.wait(2);
+            c.reader.reset();
+            CHECK(c.hook.starts().size() == 2);
+            const auto r = c.results.of(j);
+            REQUIRE(r.size() == 1);
+            CHECK(r[0].status == Status::cancelled);
+            CHECK(r[0].bytes == 1 * MiB);
+            CHECK(c.results.of(b).size() == 1);
+        }
+    }
+
+    TEST_CASE("reader copies: a failed part on one drive stops the read's unstarted parts on the other; done once") {
+        Copies c(true);
+        std::mutex mu;
+        std::condition_variable cv;
+        bool go = false;
+        Ticket b = 0, j = 0;
+        c.hook.after = [&](const PartRead& p, std::size_t) {
+            std::unique_lock lk(mu);
+            if (p.ticket == b) {
+                cv.wait(lk, [&] { return go; });  // holds drive 0's lane until the read has failed
+            } else if (p.ticket == j) {
+                throw std::runtime_error("injected");
+            }
+        };
+        {
+            const std::lock_guard lk(mu);
+            b = c.read(0, 4096, Priority::demand, ByteClass::demand);  // drive 0
+        }
+        c.hook.release_all();
+        c.hook.wait_started(1);
+        {
+            const std::lock_guard lk(mu);
+            j = c.read(0, 4 * MiB, Priority::prefetch, ByteClass::prefetch);  // drives 1, 0, 1, 0
+        }
+        const auto r = c.results.wait(1);
+        CHECK(r[0].ticket == j);
+        CHECK(r[0].status == Status::failed);
+        CHECK(r[0].bytes == 0);
+        CHECK(c.r().snapshot().queued == std::array<std::uint64_t, 3>{});
+        {
+            const std::lock_guard lk(mu);
+            go = true;
+        }
+        cv.notify_all();
+        c.results.wait(2);
+        c.reader.reset();
+        CHECK(c.hook.starts().size() == 2);
+        CHECK(c.results.of(j).size() == 1);
+        CHECK(c.results.of(b).size() == 1);
+    }
+
+    TEST_CASE("reader copies: the destructor with parts queued on both drives runs every done once") {
+        Copies c(true);
+        const Ticket b0 = c.read(0, 4096, Priority::demand, ByteClass::demand);
+        const Ticket b1 = c.read(0, 4096, Priority::demand, ByteClass::demand);
+        c.hook.wait_started(2);
+        const Ticket j = c.read(0, 4 * MiB, Priority::prefetch, ByteClass::prefetch);
+        const Ticket k = c.read(0, 2 * MiB, Priority::promotion, ByteClass::promotion);
+        CHECK_FALSE(c.r().cancel(k));
+        std::thread closer([&] { c.reader.reset(); });
+        c.hook.release_all();
+        closer.join();
+        for (const Ticket x : {b0, b1, j, k}) {
+            CHECK(c.results.of(x).size() == 1);
+        }
+        CHECK(c.results.got.size() == 4);
     }
 }

@@ -66,35 +66,40 @@ struct PartRead {
     Ticket ticket;
     Pack pack;
     int drive;
-    const io::DirectReader& file;  // copy [0] of the pack
+    const io::DirectReader& file;  // the pack's copy on this drive
     std::uint64_t offset;
     std::span<std::byte> dst;
 };
 
 struct ReaderFiles {
-    std::vector<std::filesystem::path> coded{}, host{};  // the copies of each pack; host empty without a Host Pack
-    std::filesystem::path engram{};                      // engram.gguf; empty: no Engram cap
+    // The copies of each pack (host empty without a Host Pack), all of one size; a drive reads its first copy of a
+    // pack.
+    std::vector<std::filesystem::path> coded{}, host{};
+    std::filesystem::path engram{};  // engram.gguf; empty: no Engram cap
     std::filesystem::path sysfs = "/sys";
     // Test seams: the part's I/O on its pool thread (empty: file.read(offset, dst)), and a monotonic clock in seconds
     // (empty: steady_clock) for the latencies and the measured rate.
     std::function<void(const PartRead&)> part_io{};
     std::function<double()> now{};
+    // Test seam: a file's whole-disk name, its sysfs directory then <sysfs>/block/<name>; empty: the disk of st_dev.
+    std::function<std::string(const std::filesystem::path&)> disk_of{};
 };
 
 struct ReaderStats {
     std::array<std::uint64_t, 4> bytes{};                   // completed parts' bytes per ByteClass
     std::vector<std::array<std::uint64_t, 4>> drive_bytes;  // the same per drive
+    std::vector<double> drive_rate_bps;                     // each drive's rate: the calibrated seed, then measured
     std::uint64_t demand_reads = 0;                         // demand reads ended `done`
     double demand_ms_sum = 0, demand_ms_max = 0;            // their latencies, submit to done
 };
 
 class Reader {
 public:
-    // Resolves the files (coded copy [0], host-pack.gguf beside it if the manifest lists it, engram.gguf).
+    // Reads Replicas::open(dir, cfg.replica_dirs).files(): throws its check failures.
     Reader(const ModelDir&, const ReaderConfig&);
-    // Opens every copy, groups the files in one pool per whole disk, reads the calibration file beside each copy
-    // (docs/engine.md § Reader calibration) and starts the pools. Throws std::runtime_error (a reader.depth disk that
-    // matches no drive, a malformed calibration file, naming it) or LoadError.
+    // Opens each drive's first copy of each pack, groups them in one pool per whole disk, reads the calibration file
+    // beside each copy (docs/engine.md § Reader calibration) and starts the pools. Throws std::runtime_error (a
+    // reader.depth disk that matches no drive, a malformed calibration file, naming it) or LoadError.
     Reader(const ReaderFiles&, const ReaderConfig&);
     ~Reader();  // cancels the unstarted parts and returns after every done ran
     Reader(const Reader&) = delete;
@@ -108,8 +113,10 @@ public:
     // snapshot().drive_rate_bps spans a buffer the next snapshot() call refreshes: call it from one thread.
     placement::IoSnapshot snapshot() const;
     std::span<const placement::Drive> drives() const;
-    int lanes(Pack) const;                     // Σ depth over the drives holding a copy of the pack
-    const std::string& disk(int drive) const;  // the whole-disk name
+    int lanes(Pack) const;                        // Σ depth over the drives holding a copy of the pack
+    const std::string& disk(int drive) const;     // the whole-disk name
+    const std::string& model(int drive) const;    // sysfs device/model, trimmed; "" without
+    double calibrated_rate_bps(int drive) const;  // the calibration entry's rate; 0 without one
     bool holds(int drive, Pack) const;
     int engram_drive() const;  // -1: none
     // The calibrated queue-depth-1 p50 latency of one read of `bytes`: linear between the two nearest calibrated sizes,

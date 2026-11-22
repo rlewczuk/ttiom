@@ -66,6 +66,8 @@ DeviceParams device_params(const Config& c) {
     p.reader.cpus = c.get_cpus("reader.cpus");
     p.reader.depth = reader::parse_depth(c.get_string("reader.depth"));
     p.reader.part_bytes = static_cast<std::uint64_t>(c.get_int("reader.part_kib")) << 10;
+    p.reader.replica_dirs = c.get_paths("reader.replica_dirs");
+    p.reader.round_robin = c.get_string("reader.replica_choice") == "round_robin";
     p.cache.part_bytes = p.reader.part_bytes;
     p.cache.cpus = p.reader.cpus;
     p.host_cache.fill_cpus = p.reader.cpus;
@@ -204,6 +206,40 @@ auto at_step(std::string_view step, F&& f) {
         throw DeviceError(std::string(step) + ": " + e.what());
     }
 }
+
+}  // namespace
+
+nlohmann::json reader_diag(const reader::Reader& r, const reader::Replicas& replicas, bool round_robin) {
+    nlohmann::json drives = nlohmann::json::array();
+    for (int d = 0; d < static_cast<int>(r.drives().size()); ++d) {
+        nlohmann::json packs = nlohmann::json::array();
+        nlohmann::json copies = nlohmann::json::array();
+        for (const reader::Pack p : {reader::Pack::coded, reader::Pack::host}) {
+            const char* name = p == reader::Pack::coded ? "coded" : "host";
+            if (r.holds(d, p)) {
+                packs.push_back(name);
+            }
+            for (const reader::Copy& c : replicas.copies(p)) {
+                if (c.disk == r.disk(d)) {
+                    copies.push_back({{"pack", name}, {"path", c.path.string()}});
+                }
+            }
+        }
+        const double rate = r.calibrated_rate_bps(d);
+        drives.push_back(
+            {{"disk", r.disk(d)},
+             {"model", r.model(d).empty() ? nlohmann::json(nullptr) : nlohmann::json(r.model(d))},
+             {"depth", r.drives()[static_cast<std::size_t>(d)].depth},
+             {"rate_bps", rate > 0 ? nlohmann::json(rate) : nlohmann::json(nullptr)},
+             {"card_links", 0},  // SHARED-LINK fills it from sysfs
+             {"packs", std::move(packs)},
+             {"engram", r.engram_drive() == d},
+             {"copies", std::move(copies)}});
+    }
+    return {{"reader", {{"choice", round_robin ? "round_robin" : "expected"}, {"drives", std::move(drives)}}}};
+}
+
+namespace {
 
 class DeviceBackend final : public Backend {
 public:
@@ -379,9 +415,19 @@ public:
     Counters counters() const override {
         const MoeCounters m = moe_->counters();
         const ExpertCacheStats c = moe_->cache().stats();
-        const auto bytes = [r = reader_->stats()](reader::ByteClass k) {
-            return r.bytes.at(static_cast<std::size_t>(k));
-        };
+        const reader::ReaderStats r = reader_->stats();
+        const auto bytes = [&r](reader::ByteClass k) { return r.bytes.at(static_cast<std::size_t>(k)); };
+        std::vector<DriveCounters> drives;
+        for (std::size_t d = 0; d < r.drive_bytes.size(); ++d) {
+            const auto& b = r.drive_bytes[d];
+            drives.push_back(
+                {.disk = reader_->disk(static_cast<int>(d)),
+                 .demand = b[static_cast<std::size_t>(reader::ByteClass::demand)],
+                 .promotion = b[static_cast<std::size_t>(reader::ByteClass::promotion)],
+                 .prefetch = b[static_cast<std::size_t>(reader::ByteClass::prefetch)],
+                 .fill = b[static_cast<std::size_t>(reader::ByteClass::fill)],
+                 .rate_bps = r.drive_rate_bps.at(d)});
+        }
         return {
             .routed_picks = m.routed_picks,
             .hot_picks = m.hot_picks,
@@ -396,7 +442,8 @@ public:
             .ssd_fill_bytes = bytes(reader::ByteClass::fill),
             .promotions_from_host = c.from_host,
             .skipped_picks = m.skipped_picks,
-            .substituted_picks = m.substituted_picks};
+            .substituted_picks = m.substituted_picks,
+            .drives = std::move(drives)};
     }
 
     bool save_profile() override {
@@ -514,25 +561,12 @@ private:
     }
 
     // Step reader (docs/architecture.md § 10.4): the drive pools, before the device opens; one diag of the drives.
+    // The Replica check (reader.replica_dirs) runs first.
     void open_reader() {
         p_.reader.warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
-        reader_ = std::make_unique<reader::Reader>(model_dir(), p_.reader);
-        nlohmann::json drives = nlohmann::json::array();
-        for (int d = 0; d < static_cast<int>(reader_->drives().size()); ++d) {
-            nlohmann::json packs = nlohmann::json::array();
-            if (reader_->holds(d, reader::Pack::coded)) {
-                packs.push_back("coded");
-            }
-            if (reader_->holds(d, reader::Pack::host)) {
-                packs.push_back("host");
-            }
-            drives.push_back(
-                {{"disk", reader_->disk(d)},
-                 {"depth", reader_->drives()[static_cast<std::size_t>(d)].depth},
-                 {"packs", std::move(packs)},
-                 {"engram", reader_->engram_drive() == d}});
-        }
-        notices_.diag({{"reader", {{"drives", std::move(drives)}}}});
+        replicas_.emplace(reader::Replicas::open(model_dir(), p_.reader.replica_dirs));
+        reader_ = std::make_unique<reader::Reader>(replicas_->files(), p_.reader);
+        notices_.diag(reader_diag(*reader_, *replicas_, p_.reader.round_robin));
     }
 
     // Step memory (docs/architecture.md § 10.8): the cap split once, before the device. The event comes first also on
@@ -725,7 +759,8 @@ private:
     std::unique_ptr<host::ThreadPool> pool_;
     std::unique_ptr<placement::UsageProfile> profile_;
     std::unique_ptr<placement::TraceRecorder> trace_;
-    std::unique_ptr<reader::Reader> reader_;  // the Expert Cache's Promotions read through it; closed after moe_
+    std::optional<reader::Replicas> replicas_;  // the reader's copies, for its diag
+    std::unique_ptr<reader::Reader> reader_;    // the Expert Cache's Promotions read through it; closed after moe_
     std::unique_ptr<MoeStep> moe_;
     std::unique_ptr<engram::EngramStage> engram_;
     std::shared_ptr<ttnn::MeshDevice> device_;

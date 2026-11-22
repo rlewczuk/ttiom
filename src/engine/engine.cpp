@@ -624,6 +624,7 @@ void add_bytes(PhaseCounts& c, const Counters& since, const Counters& now) {
     c.ssd_promotion_bytes += now.ssd_promotion_bytes - since.ssd_promotion_bytes;
     c.ssd_prefetch_bytes += now.ssd_prefetch_bytes - since.ssd_prefetch_bytes;
     c.ssd_fill_bytes += now.ssd_fill_bytes - since.ssd_fill_bytes;
+    add_drive_bytes(c.drives, drive_delta(now.drives, since.drives));
 }
 
 }  // namespace

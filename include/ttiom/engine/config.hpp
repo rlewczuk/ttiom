@@ -68,8 +68,9 @@ public:
     double get_number(std::string_view key) const;          // a number key (moe.skip.threshold, mass_budget)
     std::string get_string(std::string_view key) const;     // strings, paths, enums, cpulists as written
     std::vector<int> get_cpus(std::string_view key) const;  // a cpulist key, parsed
-    std::optional<std::uint64_t> cache_budget_mib() const;  // nullopt: "auto"
-    std::optional<std::uint64_t> memory_cap_mib() const;    // nullopt: "auto"
+    std::vector<std::filesystem::path> get_paths(std::string_view key) const;  // a path_list key, as given
+    std::optional<std::uint64_t> cache_budget_mib() const;                     // nullopt: "auto"
+    std::optional<std::uint64_t> memory_cap_mib() const;                       // nullopt: "auto"
     const nlohmann::json& value(std::string_view key) const;
     Source source(std::string_view key) const;
     const placement::Config& placement() const;              // parse_config of the placement.* keys, nested

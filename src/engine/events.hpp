@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <vector>
 
 #include "engine/request.hpp"
 #include "ttiom/engine/backend.hpp"
@@ -29,7 +30,11 @@ protocol::FinalEvent final_event(
     const Timings&,
     const Counters& stats);
 
-Counters operator-(const Counters& a, const Counters& b);
+Counters operator-(const Counters& a, const Counters& b);  // drives: as drive_delta
+// Per drive index: a's bytes less b's (an entry b lacks counts 0); disk and rate_bps are a's.
+std::vector<DriveCounters> drive_delta(const std::vector<DriveCounters>& a, const std::vector<DriveCounters>& b);
+// Adds delta's bytes to sum per index, growing it; disk is delta's.
+void add_drive_bytes(std::vector<DriveCounters>& sum, const std::vector<DriveCounters>& delta);
 double per_second(std::int64_t n, double ms);  // 0 when ms is 0
 // One phase of final.timings.breakdown: steps, total_ms, every component, other_ms = total_ms − their sum, counts,
 // then the phase's picks and reader bytes.

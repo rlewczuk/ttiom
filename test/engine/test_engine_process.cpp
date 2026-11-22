@@ -836,4 +836,67 @@ TEST_SUITE("startup") {
         CAPTURE(message);
         CHECK(message.starts_with("memory: cap 1073741824 B (set): "));
     }
+
+    // 005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES: the mini Model Directory stops at step model_dir (its shape is not
+    // the model's), so the case reads the real directory, read-only, and stops at step reader before the device.
+    TEST_CASE("build/ttiom: a missing reader.replica_dirs directory is startup_failed at step reader, exit 3") {
+        const char* model = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
+        REQUIRE(model != nullptr);
+        const std::string missing =
+            (std::filesystem::temp_directory_path() / ("ttiom-no-replica-" + std::to_string(::getpid()))).string();
+        Subprocess p(
+            {TTIOM_BIN,
+             "--model-dir",
+             model,
+             "--set",
+             "reader.replica_dirs=[\"" + missing + "\"]",
+             "--set",
+             "memory.lock_host_variants=false",
+             "--set",
+             "placement.profile.read_only=true"});
+        p.close_stdin();
+        const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
+        CHECK_FALSE(f.killed);
+        CHECK(f.exit_code == 3);
+        CHECK(f.out.empty());
+        REQUIRE(f.err.size() == 2);  // no reader diag: the check runs before the Reader
+        for (const auto& l : f.err) {
+            ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
+        }
+        CHECK(json::parse(f.err[0].text)["type"] == "config");
+        const json fatal = json::parse(f.err[1].text);
+        CHECK(fatal["type"] == "fatal");
+        CHECK(fatal["code"] == "startup_failed");
+        const std::string message = fatal.value("message", "");
+        CAPTURE(message);
+        CHECK(message.starts_with("reader: replica " + missing + ": cannot open the directory: "));
+    }
+
+    TEST_CASE(
+        "--calibrate-reader: a missing reader.replica_dirs directory is startup_failed before any sweep, exit 3") {
+        const char* model = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
+        REQUIRE(model != nullptr);
+        const std::string missing =
+            (std::filesystem::temp_directory_path() / ("ttiom-no-replica-" + std::to_string(::getpid()))).string();
+        Subprocess p(
+            {TTIOM_BIN,
+             "--calibrate-reader",
+             "--model-dir",
+             model,
+             "--set",
+             "reader.replica_dirs=[\"" + missing + "\"]"});
+        p.close_stdin();
+        const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
+        CHECK_FALSE(f.killed);
+        CHECK(f.exit_code == 3);
+        CHECK(f.out.empty());
+        REQUIRE(f.err.size() == 1);  // no calibrate diag: no sweep point ran
+        ttiom::test::engine::check_strict(f.err[0].text, ttiom::protocol::Stream::err);
+        const json fatal = json::parse(f.err[0].text);
+        CHECK(fatal["type"] == "fatal");
+        CHECK(fatal["code"] == "startup_failed");
+        const std::string message = fatal.value("message", "");
+        CAPTURE(message);
+        CHECK(message.starts_with("reader: replica " + missing + ": cannot open the directory: "));
+    }
 }

@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -39,6 +40,12 @@ struct Sampling {
     std::uint64_t seed = 0;
 };
 
+struct DriveCounters {  // one reader drive's completed bytes per reader::ByteClass, in reader drive order
+    std::string disk;
+    std::uint64_t demand = 0, promotion = 0, prefetch = 0, fill = 0;
+    double rate_bps = 0;  // its rate now (the calibrated seed, then measured); not a total
+};
+
 struct Counters {  // totals since construction
     std::uint64_t routed_picks, hot_picks, promotions, promotion_failures, evictions;
     std::uint64_t host_picks = 0, offline_picks = 0;  // Cold picks found in the Host Cache, or read for their step
@@ -47,6 +54,7 @@ struct Counters {  // totals since construction
     std::uint64_t promotions_from_host = 0;  // done Promotions uploaded from a Host copy, not read
     // The skip rule's router picks not computed, and its stand-ins (MoeCounters); 0 on the fake backend.
     std::uint64_t skipped_picks = 0, substituted_picks = 0;
+    std::vector<DriveCounters> drives{};  // per drive, summing to the ssd_* bytes; none without a reader
 };
 
 // Called at every chunk boundary of the v1 prefill; false cancels.

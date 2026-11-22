@@ -20,6 +20,7 @@
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 #include "ttiom/reader/reader.hpp"
+#include "ttiom/reader/replicas.hpp"
 
 namespace ttiom {
 class ModelDir;
@@ -83,5 +84,9 @@ std::optional<std::string> slot_floor_failure(
 // The Cold Expert pool, built on the Step Thread: ThreadPool takes only CPUs in its caller's mask, and PROCESS has
 // pinned that thread to threads.step_cpu, so the caller holds the pool's CPUs while it builds it, then its own.
 std::unique_ptr<host::ThreadPool> make_cold_pool(const host::ThreadPoolOptions&);
+
+// Step reader's diag (docs/engine.md § Startup): {"reader": {"choice", "drives": [{disk, model, depth, rate_bps,
+// card_links, packs, engram, copies}]}}; a drive's copies are the Replicas' copies on its disk.
+nlohmann::json reader_diag(const reader::Reader&, const reader::Replicas&, bool round_robin);
 
 }  // namespace ttiom::engine

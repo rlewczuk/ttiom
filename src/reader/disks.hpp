@@ -7,6 +7,7 @@
 #include <sys/types.h>
 
 #include <filesystem>
+#include <functional>
 #include <string>
 
 namespace ttiom::reader::detail {
@@ -22,5 +23,12 @@ WholeDisk whole_disk(dev_t dev, const std::filesystem::path& sysfs);
 
 // stat(2)'s st_dev; throws std::runtime_error naming the path.
 dev_t device_of(const std::filesystem::path&);
+
+// The whole disk of a file: with disk_of set (ReaderFiles::disk_of, a test seam), {disk_of(path),
+// <sysfs>/block/<name>}; else whole_disk(device_of(path), sysfs), which follows a symlink to its target's disk.
+WholeDisk disk_for(
+    const std::filesystem::path& path,
+    const std::filesystem::path& sysfs,
+    const std::function<std::string(const std::filesystem::path&)>& disk_of);
 
 }  // namespace ttiom::reader::detail

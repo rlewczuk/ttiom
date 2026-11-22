@@ -19,8 +19,8 @@ import pytest
 
 from ttiom.convert import cli
 from ttiom.convert.gguf import cs_file
-from ttiom.convert.testing import LINKED, hollow_copy, restore_blocks
-from ttiom.convert.verify import ModelShape, VerifyError, full_check, quick_check
+from ttiom.convert.testing import LINKED, copy_sparse, hollow_copy, restore_blocks
+from ttiom.convert.verify import ModelShape, VerifyError, full_check, quick_check, replica_check
 
 ROOT = Path(__file__).resolve().parents[3]
 PACK, ENGRAM, PROFILE, CODED = "device-pack.gguf", "engram.gguf", "usage-profile.shipped", "coded-pack.gguf"
@@ -653,6 +653,104 @@ def test_cli_help_lists_verify(capsys, monkeypatch):
     assert cli.main(["--help"]) == 0
     assert "verify" in capsys.readouterr().out
     assert cli.main(["verify", "--help"]) == 0
+
+
+# verify --replica (005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES).
+
+
+def linked_replica(shared: Path, dir: Path, names=(CODED, HOST)) -> Path:
+    """dir, a Replica of symlinks to the shared directory's packs."""
+    dir.mkdir()
+    for name in names:
+        (dir / name).symlink_to(shared / name)
+    return dir
+
+
+@pytest.fixture(scope="session")
+def coded_replica(shared, tmp_path_factory) -> tuple[Path, bytes]:
+    """A Replica holding a real copy of the Coded Pack, for in-place flips (restore_blocks undoes each), and its bytes.
+    copy_sparse writes its data extents once per session: ~17 MiB, over 8 MiB because the header alone is D = 16 MiB
+    of non-zero bytes and a flipped byte must be in a file of the Replica's own."""
+    dir = tmp_path_factory.mktemp("coded-replica")
+    copy_sparse(shared / CODED, dir / CODED)
+    return dir, (dir / CODED).read_bytes()
+
+
+def test_replica_check_of_symlinks_hashes_the_replicas_packs_only(shared, shape, record, tmp_path):
+    both = linked_replica(shared, tmp_path / "both")
+    coded = linked_replica(shared, tmp_path / "coded", (CODED,))
+    calls: dict[str, list[float]] = {}
+    reports = replica_check(
+        shared, [both, coded], threads=4, shape=shape, progress=lambda f, d: calls.setdefault(f, []).append(d)
+    )
+    assert [(r.files, r.tensors) for r in reports] == [
+        (2, len(record["coded"]["tensors"]) + len(record["host"]["records"])),
+        (1, len(record["coded"]["tensors"])),
+    ]
+    assert reports[1].bytes == sum(t["size"] for t in record["coded"]["tensors"])
+    assert set(calls) == {str(both / CODED), str(both / HOST), str(coded / CODED)}  # no Model Directory file
+
+
+def test_cli_verify_replica_prints_an_ok_line_per_replica_and_exits_0(shared, shape, tmp_path, capsys):
+    a, b = linked_replica(shared, tmp_path / "a"), linked_replica(shared, tmp_path / "b", (HOST,))
+    argv = ["verify", "--model-dir", str(shared), "--shape", shape_arg(shape), "--replica", str(a), "--replica", str(b)]
+    assert cli.main(argv) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2
+    for line, dir, files in ((lines[0], a, 2), (lines[1], b, 1)):
+        rest = r" tensors, [\d.]+ GB in [\d.]+ s \([\d.]+ GB/s\)"
+        pattern = rf"verify: ok: replica {re.escape(str(dir))}: {files} files, \d+" + rest
+        assert re.fullmatch(pattern, line), line
+
+
+def test_replica_check_names_the_replicas_file_and_tensor_of_a_flipped_payload_byte(
+    shared, shape, record, coded_replica, capsys
+):
+    dir, original = coded_replica
+    t = record["coded"]["tensors"][len(record["coded"]["tensors"]) // 2]
+    flip(dir / CODED, t["offset"] + t["size"] // 2)
+    try:
+        found = cs_file(dir / CODED, t["offset"], t["size"]).hex()
+        raises(
+            lambda: replica_check(shared, [dir], threads=2, shape=shape),
+            str(dir / CODED),
+            t["checksum"],
+            found,
+            tensor=t["name"],
+        )
+        argv = ["verify", "--model-dir", str(shared), "--shape", shape_arg(shape), "--replica", str(dir)]
+        assert cli.main(argv) == 1
+        assert f"ttiom-convert: error: {dir / CODED}: {t['name']}: " in capsys.readouterr().err
+    finally:
+        restore_blocks(dir / CODED, original)
+    assert len(replica_check(shared, [dir], shape=shape)) == 1
+
+
+def test_replica_check_names_a_wrong_size_pack_and_both_sizes(shared, shape, record, tmp_path):
+    dir = tmp_path / "r"
+    dir.mkdir()
+    (dir / CODED).symlink_to(shared / PACK)
+    sizes = {f["name"]: f["size"] for f in record["modeldir"]["files"]}
+    raises(
+        lambda: replica_check(shared, [dir], shape=shape),
+        str(dir / CODED),
+        f"size {sizes[PACK]} B, manifest {sizes[CODED]} B",
+    )
+
+
+def test_replica_check_names_a_missing_replica_and_one_holding_no_listed_pack(shared, shape, tmp_path):
+    missing = tmp_path / "missing"
+    raises(lambda: replica_check(shared, [missing], shape=shape), str(missing), "cannot open the directory")
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    (empty / "notes.txt").write_text("x")
+    raises(
+        lambda: replica_check(shared, [empty], shape=shape),
+        str(empty),
+        f"holds no pack the manifest lists ({CODED}, {HOST})",
+    )
+    good = linked_replica(shared, tmp_path / "good")
+    raises(lambda: replica_check(shared, [good, missing], shape=shape), str(missing))  # in order: the first failure
 
 
 # Last case of the file: no case wrote under the shared fixture output.

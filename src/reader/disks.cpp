@@ -10,6 +10,7 @@
 #include <stdexcept>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace ttiom::reader::detail {
 
@@ -32,6 +33,18 @@ dev_t device_of(const std::filesystem::path& path) {
         throw std::runtime_error(path.string() + ": cannot stat: " + std::strerror(errno));
     }
     return st.st_dev;
+}
+
+WholeDisk disk_for(
+    const std::filesystem::path& path,
+    const std::filesystem::path& sysfs,
+    const std::function<std::string(const std::filesystem::path&)>& disk_of) {
+    if (disk_of) {
+        std::string name = disk_of(path);
+        std::filesystem::path dir = sysfs / "block" / name;
+        return {std::move(name), std::move(dir)};
+    }
+    return whole_disk(device_of(path), sysfs);
 }
 
 }  // namespace ttiom::reader::detail

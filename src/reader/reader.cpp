@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The reader (docs/architecture.md § 10.4). One mutex guards the tickets and every drive's FIFOs; a pool thread holds
-// it only to pick a part and to settle it, never across the pread or a done callback.
+// it only to pick a part and to settle it, never across the pread or a done callback. A read's parts are placed on the
+// drives holding a copy of its pack at submit, one by one (detail::choose), and stay on their drive.
 
 #include "ttiom/reader/reader.hpp"
+
+#include "ttiom/reader/replicas.hpp"
 
 #include <format>
 #include <pthread.h>
@@ -24,6 +27,7 @@
 #include <unordered_map>
 
 #include "reader/calibration.hpp"
+#include "reader/choice.hpp"
 #include "reader/disks.hpp"
 
 namespace ttiom::reader {
@@ -94,9 +98,13 @@ struct Reader::Impl {
         std::vector<calibration::Latency> latency;  // empty: uncalibrated
         int depth = 2;
         std::array<bool, 2> packs{};
+        std::array<int, 2> copy{-1, -1};  // index into files[pack]; -1: no copy on this drive
         bool engram = false;
+        std::string model;           // sysfs device/model; "" without
+        double calibrated_rate = 0;  // 0: uncalibrated
         std::array<std::deque<QueuedPart>, 3> fifo;
-        std::deque<Ticket> notify;  // tickets to settle with no part in flight (cancelled before a start)
+        std::array<std::uint64_t, 3> queued{};  // the FIFOs' bytes per priority
+        std::deque<Ticket> notify;              // tickets to settle with no part in flight (cancelled before a start)
         std::condition_variable cv;
         std::vector<std::thread> threads;
         bool rated = false, ended = false;
@@ -109,18 +117,18 @@ struct Reader::Impl {
         ByteClass cls;
         Priority priority;
         Pack pack;
-        int drive;
+        std::vector<int> drives;  // holding its parts, in placement order; settled through drives[0]'s notify
         std::uint32_t unstarted = 0, in_flight = 0, started = 0;
         std::uint64_t bytes = 0;
         bool cancelled = false, failed = false;
         double submit_t = 0, first_start = -1, last_end = 0;
     };
 
-    std::array<std::vector<io::DirectReader>, 2> files;
-    std::array<int, 2> pack_drive{-1, -1};  // the drive of copy [0]
+    std::array<std::vector<io::DirectReader>, 2> files;  // the used copies: one per drive holding the pack
     std::function<void(const PartRead&)> part_io;
     std::function<double()> now;
     std::uint64_t part_bytes = 0;
+    bool round_robin = false;
 
     mutable std::mutex mu;
     std::deque<Drive> drives;  // stable addresses
@@ -128,24 +136,57 @@ struct Reader::Impl {
     mutable std::vector<double> rate_buf;
     std::unordered_map<Ticket, TicketState> tickets;
     Ticket next = 1;
-    std::array<std::uint64_t, 3> queued{};
+    std::array<std::uint64_t, 3> queued{};  // Σ over the drives' queued
+    std::array<std::uint64_t, 2> rr{};      // round robin's counter per pack
+    std::vector<detail::Candidate> candidates;
     std::array<std::uint64_t, 4> bytes{};
     std::uint64_t demand_reads = 0;
     double demand_ms_sum = 0, demand_ms_max = 0;
     bool stopping = false;
 
-    // Removes t's unstarted parts from its FIFO; under mu.
-    void drop_unstarted(TicketState& ts, Ticket t) {
-        auto& q = drives[static_cast<std::size_t>(ts.drive)].fifo[static_cast<std::size_t>(ts.priority)];
-        for (auto it = q.begin(); it != q.end();) {
-            if (it->ticket == t) {
-                queued[static_cast<std::size_t>(ts.priority)] -= it->size;
-                it = q.erase(it);
-            } else {
-                ++it;
+    // The queued bytes, reader-wide and per drive, change only here; under mu.
+    void count_queued(Drive& d, Priority p, std::uint64_t n, bool add) {
+        const auto i = static_cast<std::size_t>(p);
+        if (add) {
+            queued[i] += n;
+            d.queued[i] += n;
+        } else {
+            queued[i] -= n;
+            d.queued[i] -= n;
+        }
+    }
+
+    // Moves t's unstarted parts at ts.priority, on every drive of the ticket, to `to` (nullopt: drops them); under mu.
+    void move_unstarted(TicketState& ts, Ticket t, std::optional<Priority> to) {
+        for (const int di : ts.drives) {
+            Drive& d = drives[static_cast<std::size_t>(di)];
+            auto& q = d.fifo[static_cast<std::size_t>(ts.priority)];
+            for (auto it = q.begin(); it != q.end();) {
+                if (it->ticket == t) {
+                    count_queued(d, ts.priority, it->size, false);
+                    if (to) {
+                        count_queued(d, *to, it->size, true);
+                        d.fifo[static_cast<std::size_t>(*to)].push_back(*it);
+                    }
+                    it = q.erase(it);
+                } else {
+                    ++it;
+                }
             }
         }
+    }
+
+    // Removes t's unstarted parts from its drives' FIFOs; under mu.
+    void drop_unstarted(TicketState& ts, Ticket t) {
+        move_unstarted(ts, t, std::nullopt);
         ts.unstarted = 0;
+    }
+
+    // Queues a ticket with nothing in flight for settling on its first drive; under mu.
+    void notify(const TicketState& ts, Ticket t) {
+        Drive& d = drives[static_cast<std::size_t>(ts.drives.front())];
+        d.notify.push_back(t);
+        d.cv.notify_one();
     }
 
     // Settles a ticket with no part in flight and none unstarted: removes it, counts it, runs done unlocked.
@@ -193,7 +234,7 @@ struct Reader::Impl {
             }
             const QueuedPart part = q->front();
             q->pop_front();
-            queued[static_cast<std::size_t>(q - d.fifo.begin())] -= part.size;
+            count_queued(d, static_cast<Priority>(q - d.fifo.begin()), part.size, false);
             TicketState& ts = tickets.at(part.ticket);
             --ts.unstarted;
             ++ts.in_flight;
@@ -202,7 +243,8 @@ struct Reader::Impl {
                 .ticket = part.ticket,
                 .pack = ts.pack,
                 .drive = index,
-                .file = files[static_cast<std::size_t>(ts.pack)][0],
+                .file = files[static_cast<std::size_t>(ts.pack)]
+                             [static_cast<std::size_t>(d.copy[static_cast<std::size_t>(ts.pack)])],
                 .offset = part.offset,
                 .dst = ts.dst.subspan(part.dst_offset, part.size)};
             lk.unlock();
@@ -258,15 +300,17 @@ struct Reader::Impl {
     }
 };
 
-Reader::Reader(const ModelDir& dir, const ReaderConfig& cfg) : Reader(calibration::model_files(dir), cfg) {}
+Reader::Reader(const ModelDir& dir, const ReaderConfig& cfg) :
+    Reader(Replicas::open(dir, cfg.replica_dirs).files(), cfg) {}
 
 Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_unique<Impl>()) {
     Impl& m = *impl_;
     m.part_io = f.part_io;
     m.now = f.now ? f.now : steady_seconds;
     m.part_bytes = std::max<std::uint64_t>(cfg.part_bytes / kPage * kPage, kPage);
+    m.round_robin = cfg.round_robin;
     const auto drive_of = [&](const std::filesystem::path& path) {
-        detail::WholeDisk whole = detail::whole_disk(detail::device_of(path), f.sysfs);
+        detail::WholeDisk whole = detail::disk_for(path, f.sysfs, f.disk_of);
         for (std::size_t i = 0; i < m.drives.size(); ++i) {
             if (m.drives[i].disk == whole.name) {
                 return static_cast<int>(i);
@@ -283,11 +327,12 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
     for (const Pack p : {Pack::coded, Pack::host}) {
         const auto& paths = p == Pack::coded ? f.coded : f.host;
         for (const auto& path : paths) {
-            m.files[static_cast<std::size_t>(p)].emplace_back(path);
-            const int d = drive_of(path);
-            m.drives[static_cast<std::size_t>(d)].packs[static_cast<std::size_t>(p)] = true;
-            if (m.pack_drive[static_cast<std::size_t>(p)] < 0) {
-                m.pack_drive[static_cast<std::size_t>(p)] = d;
+            Impl::Drive& d = m.drives[static_cast<std::size_t>(drive_of(path))];
+            auto& files = m.files[static_cast<std::size_t>(p)];
+            if (d.copy[static_cast<std::size_t>(p)] < 0) {  // a drive's first copy of the pack is the one it reads
+                d.copy[static_cast<std::size_t>(p)] = static_cast<int>(files.size());
+                d.packs[static_cast<std::size_t>(p)] = true;
+                files.emplace_back(path);
             }
             const std::filesystem::path dir = path.parent_path();
             if (std::find(dirs.begin(), dirs.end(), dir) == dirs.end()) {
@@ -310,19 +355,20 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
     }
     std::string engram_disk;
     if (!f.engram.empty()) {
-        engram_disk = detail::whole_disk(detail::device_of(f.engram), f.sysfs).name;
+        engram_disk = detail::disk_for(f.engram, f.sysfs, f.disk_of).name;
     }
     std::string uncalibrated;
     for (auto& d : m.drives) {
         const std::optional<calibration::Key> key = calibration::drive_key(d.sysfs_dir);
         const calibration::Entry* entry = key ? calibration::find(entries, *key) : nullptr;
+        d.model = key ? key->model : "";
         int base = 2;
         if (entry != nullptr) {
             base = entry->depth;
             d.latency = entry->latency;
             d.rate = entry->rate_bps;  // seeds the measured mean
+            d.calibrated_rate = entry->rate_bps;
             d.rated = true;
-        } else {
         }
         for (const auto& [name, n] : cfg.depth) {
             if (name == d.disk) {
@@ -337,6 +383,7 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
         m.drive_info.push_back({.rate_bps = d.rate, .depth = static_cast<std::uint16_t>(d.depth), .card_links = 0});
     }
     m.rate_buf.assign(m.drives.size(), 0.0);
+    m.candidates.resize(m.drives.size());
     if (!uncalibrated.empty() && cfg.warn) {
         cfg.warn(
             "reader_uncalibrated",
@@ -384,7 +431,7 @@ Reader::~Reader() {
                 m.drop_unstarted(ts, t);
                 ts.cancelled = true;
                 if (ts.in_flight == 0) {
-                    m.drives[static_cast<std::size_t>(ts.drive)].notify.push_back(t);
+                    m.drives[static_cast<std::size_t>(ts.drives.front())].notify.push_back(t);
                 }
             }
         }
@@ -422,24 +469,34 @@ Ticket Reader::submit(ReadRequest r) {
     const double t0 = m.now();
     const std::lock_guard lk(m.mu);
     const Ticket t = m.next++;
-    const int drive = m.pack_drive[r.range.file];
     Impl::TicketState& ts = m.tickets[t];
     ts.dst = r.dst;
     ts.done = std::move(r.done);
     ts.cls = r.cls;
     ts.priority = r.priority;
     ts.pack = pack;
-    ts.drive = drive;
     ts.submit_t = t0;
-    Impl::Drive& d = m.drives[static_cast<std::size_t>(drive)];
+    // Each part goes to its chosen drive's FIFO, and counts in that drive's queued bytes before the next is placed.
     const std::uint64_t step = r.priority == Priority::demand ? r.range.size : m.part_bytes;
     for (std::uint64_t at = 0; at < r.range.size; at += step) {
         const std::uint64_t n = std::min(step, r.range.size - at);
+        for (std::size_t i = 0; i < m.drives.size(); ++i) {
+            const Impl::Drive& d = m.drives[i];
+            m.candidates[i] = {
+                .holds = d.copy[r.range.file] >= 0, .avoid = false, .queued = d.queued, .rate_bps = d.rate};
+        }
+        const int di = detail::choose(m.candidates, m.round_robin, r.priority, n, m.rr[r.range.file]);
+        Impl::Drive& d = m.drives[static_cast<std::size_t>(di)];
         d.fifo[static_cast<std::size_t>(r.priority)].push_back({t, r.range.offset + at, n, at});
-        m.queued[static_cast<std::size_t>(r.priority)] += n;
+        m.count_queued(d, r.priority, n, true);
         ++ts.unstarted;
+        if (std::find(ts.drives.begin(), ts.drives.end(), di) == ts.drives.end()) {
+            ts.drives.push_back(di);
+        }
     }
-    d.cv.notify_all();
+    for (const int di : ts.drives) {
+        m.drives[static_cast<std::size_t>(di)].cv.notify_all();
+    }
     return t;
 }
 
@@ -454,19 +511,7 @@ void Reader::raise(Ticket t, Priority p) {
     if (p >= ts.priority || ts.cancelled || ts.failed) {
         return;
     }
-    Impl::Drive& d = m.drives[static_cast<std::size_t>(ts.drive)];
-    auto& from = d.fifo[static_cast<std::size_t>(ts.priority)];
-    auto& to = d.fifo[static_cast<std::size_t>(p)];
-    for (auto q = from.begin(); q != from.end();) {
-        if (q->ticket == t) {
-            m.queued[static_cast<std::size_t>(ts.priority)] -= q->size;
-            m.queued[static_cast<std::size_t>(p)] += q->size;
-            to.push_back(*q);
-            q = from.erase(q);
-        } else {
-            ++q;
-        }
-    }
+    m.move_unstarted(ts, t, p);  // where they are queued: never chosen again
     ts.priority = p;
 }
 
@@ -481,9 +526,7 @@ bool Reader::cancel(Ticket t) {
     m.drop_unstarted(ts, t);
     ts.cancelled = true;
     if (ts.in_flight == 0) {
-        Impl::Drive& d = m.drives[static_cast<std::size_t>(ts.drive)];
-        d.notify.push_back(t);
-        d.cv.notify_one();
+        m.notify(ts, t);
     }
     return ts.started > 0;
 }
@@ -517,6 +560,12 @@ bool Reader::holds(int drive, Pack p) const {
     return impl_->drives.at(static_cast<std::size_t>(drive)).packs[static_cast<std::size_t>(p)];
 }
 
+const std::string& Reader::model(int drive) const { return impl_->drives.at(static_cast<std::size_t>(drive)).model; }
+
+double Reader::calibrated_rate_bps(int drive) const {
+    return impl_->drives.at(static_cast<std::size_t>(drive)).calibrated_rate;
+}
+
 int Reader::engram_drive() const {
     for (std::size_t i = 0; i < impl_->drives.size(); ++i) {
         if (impl_->drives[i].engram) {
@@ -533,6 +582,7 @@ ReaderStats Reader::stats() const {
     s.bytes = m.bytes;
     for (const auto& d : m.drives) {
         s.drive_bytes.push_back(d.bytes);
+        s.drive_rate_bps.push_back(d.rate);
     }
     s.demand_reads = m.demand_reads;
     s.demand_ms_sum = m.demand_ms_sum;

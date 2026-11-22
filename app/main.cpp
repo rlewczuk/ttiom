@@ -35,6 +35,7 @@
 #include "engine/build_info.hpp"
 #include "engine/foreign_output.hpp"
 #include "reader/calibration.hpp"
+#include "ttiom/reader/replicas.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/config.hpp"
@@ -203,14 +204,21 @@ int calibrate_reader(const Config& cfg, double seconds, Clock::time_point start)
     } catch (const std::exception& e) {
         return fatal(start, 3, "startup_failed", std::string("model_dir: ") + e.what());
     }
+    // The Replicas' check first: a failure sweeps nothing (docs/engine.md § Reader calibration).
+    std::optional<ttiom::reader::Replicas> replicas;
+    try {
+        replicas.emplace(ttiom::reader::Replicas::open(*dir, cfg.get_paths("reader.replica_dirs")));
+    } catch (const std::exception& e) {
+        return fatal(start, 3, "startup_failed", std::string("reader: ") + e.what());
+    }
     try {
         const auto diag = [&](nlohmann::json fields) {
             std::cerr << ttiom::protocol::serialize(
                              ttiom::protocol::DiagEvent{.t = seconds_since(start), .body = std::move(fields)})
                       << std::flush;
         };
-        const auto runs = cal::run(
-            cal::model_files(*dir), seconds, version_line(), [&](const std::string& disk, const cal::Point& p) {
+        const auto runs =
+            cal::run(replicas->files(), seconds, version_line(), [&](const std::string& disk, const cal::Point& p) {
                 diag(
                     {{"calibrate",
                       {{"disk", disk},

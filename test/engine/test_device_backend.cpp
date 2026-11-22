@@ -7,7 +7,11 @@
 #include <pthread.h>
 #include <sched.h>
 
+#include <stdlib.h>  // mkdtemp
+
 #include <cstdint>
+#include <fstream>
+#include <nlohmann/json.hpp>
 #include <filesystem>
 #include <initializer_list>
 #include <optional>
@@ -25,7 +29,9 @@
 #include "ttiom/host/thread_pool.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/loader/model_dir.hpp"
+#include "reader/calibration.hpp"
 #include "ttiom/reader/reader.hpp"
+#include "ttiom/reader/replicas.hpp"
 
 using ttiom::ExpertCacheConfig;
 using ttiom::ModelDir;
@@ -129,6 +135,7 @@ TEST_SUITE("device") {
         CHECK(p.reader.part_bytes == 4 * kMiB);
         CHECK(p.reader.engram_drive_depth == 0);
         CHECK(p.reader.replica_dirs.empty());
+        CHECK_FALSE(p.reader.round_robin);
         CHECK_FALSE(p.reader.warn);
         CHECK(p.placement.policy == "strata");
         CHECK(p.placement.profile.shipped == std::filesystem::path("/nonexistent/m/usage-profile.shipped"));
@@ -177,6 +184,8 @@ TEST_SUITE("device") {
             "reader.depth=nvme0n1=3,nvme2n1=8",
             "reader.part_kib=68",
             "reader.engram_drive_depth=2",
+            R"(reader.replica_dirs=["/r1","/r2"])",
+            "reader.replica_choice=round_robin",
             "placement.policy=static",
             "placement.strata.margin=2.0",
             "placement.profile.shipped=",
@@ -217,6 +226,8 @@ TEST_SUITE("device") {
         CHECK(p.reader.depth == std::vector<std::pair<std::string, int>>{{"nvme0n1", 3}, {"nvme2n1", 8}});
         CHECK(p.reader.part_bytes == 69632);
         CHECK(p.reader.engram_drive_depth == 2);
+        CHECK(p.reader.replica_dirs == std::vector<std::filesystem::path>{"/r1", "/r2"});
+        CHECK(p.reader.round_robin);
         CHECK(p.placement.policy == "static");
         CHECK(p.placement.strata.margin == doctest::Approx(2.0));
         CHECK(p.placement.profile.shipped == std::filesystem::path("/m/usage-profile.shipped"));
@@ -367,6 +378,70 @@ TEST_SUITE("device") {
             CHECK(what.find("host-pack.gguf") != std::string::npos);
             CHECK(what.find("ttiom-convert host-pack") != std::string::npos);
         }
+    }
+
+    // 005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES: a Replica of symlinks on a fake, calibrated disk (disk_of).
+    TEST_CASE(
+        "reader_diag: the choice and each drive's disk, model, depth, rate_bps, card_links, packs, engram, copies") {
+        namespace fs = std::filesystem;
+        using nlohmann::json;
+        const ModelDir dir = open_fixture("model");
+        REQUIRE(dir.has_host_pack());
+        std::string tmpl = (fs::temp_directory_path() / "ttiom-reader-diag-XXXXXX").string();
+        REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+        const fs::path tmp = tmpl;
+        const fs::path rep = tmp / "replica", sysfs = tmp / "sys";
+        fs::create_directories(rep);
+        const fs::path coded = dir.coded_pack().reader(0).path(), host = dir.host_pack().reader(0).path();
+        fs::create_symlink(fs::absolute(coded), rep / "coded-pack.gguf");
+        fs::create_symlink(fs::absolute(host), rep / "host-pack.gguf");
+        fs::create_directories(sysfs / "block/fake1n1/device");
+        std::ofstream(sysfs / "block/fake1n1/device/model") << "FAKE SSD\n";
+        std::ofstream(sysfs / "block/fake1n1/device/serial") << "S1\n";
+        ttiom::reader::calibration::write_entry(
+            rep,
+            {.model = "FAKE SSD",
+             .serial = "S1",
+             .disk = "fake1n1",
+             .depth = 3,
+             .rate_bps = 2.5e9,
+             .latency = {{9'125'888, 8}},
+             .points = {},
+             .seconds = 5,
+             .time = "2026-11-22T12:00:00Z",
+             .ttiom = "ttiom test"});
+        {
+            const std::vector<fs::path> dirs{rep};
+            const auto reps = ttiom::reader::Replicas::open(
+                dir, dirs, sysfs, [&](const fs::path& p) { return p.parent_path() == rep ? "fake1n1" : "fake0n1"; });
+            const ttiom::reader::Reader r(reps.files(), {});
+            const json d = ttiom::engine::reader_diag(r, reps, false);
+            REQUIRE(d.size() == 1);
+            CHECK(d["reader"]["choice"] == "expected");
+            const json want = json::array(
+                {{{"disk", "fake0n1"},
+                  {"model", nullptr},
+                  {"depth", 1},  // the Engram drive: 2 - 1
+                  {"rate_bps", nullptr},
+                  {"card_links", 0},
+                  {"packs", {"coded", "host"}},
+                  {"engram", true},
+                  {"copies",
+                   {{{"pack", "coded"}, {"path", coded.string()}}, {{"pack", "host"}, {"path", host.string()}}}}},
+                 {{"disk", "fake1n1"},
+                  {"model", "FAKE SSD"},
+                  {"depth", 3},
+                  {"rate_bps", 2.5e9},
+                  {"card_links", 0},
+                  {"packs", {"coded", "host"}},
+                  {"engram", false},
+                  {"copies",
+                   {{{"pack", "coded"}, {"path", (rep / "coded-pack.gguf").string()}},
+                    {{"pack", "host"}, {"path", (rep / "host-pack.gguf").string()}}}}}});
+            CHECK(d["reader"]["drives"] == want);
+            CHECK(ttiom::engine::reader_diag(r, reps, true)["reader"]["choice"] == "round_robin");
+        }
+        fs::remove_all(tmp);
     }
 
     TEST_CASE("make_backend: constructs") {

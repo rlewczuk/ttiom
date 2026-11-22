@@ -205,6 +205,8 @@ const std::set<std::string> engine_keys = {
     "reader.depth",
     "reader.part_kib",
     "reader.engram_drive_depth",
+    "reader.replica_dirs",
+    "reader.replica_choice",
     "log.level",
     "perf.breakdown",
     "perf.sync_segments",
@@ -440,6 +442,33 @@ TEST_SUITE("config") {
         check_names(set_error("reader.engram_drive_depth=0"), "reader.engram_drive_depth");
         check_names(set_error("reader.engram_drive_depth=x"), "reader.engram_drive_depth");
         check_names(set_error("reader.cpus=1-x"), "reader.cpus");
+    }
+
+    TEST_CASE("reader.replica_dirs: [] by default, a JSON array of non-empty strings; reader.replica_choice") {
+        const Config c = with_sets({});
+        CHECK(c.value("reader.replica_dirs") == json::array());
+        CHECK(c.get_paths("reader.replica_dirs").empty());
+        CHECK(c.source("reader.replica_dirs") == ttiom::engine::Source::default_value);
+        CHECK(
+            with_sets({R"(reader.replica_dirs=["/a","/b"])"}).get_paths("reader.replica_dirs") ==
+            std::vector<std::filesystem::path>{"/a", "/b"});
+        CHECK(with_sets({"reader.replica_dirs=[]"}).get_paths("reader.replica_dirs").empty());
+        for (const char* bad :
+             {"reader.replica_dirs=/a",
+              R"(reader.replica_dirs="/a")",
+              "reader.replica_dirs=3",
+              R"(reader.replica_dirs=["/a",1])",
+              R"(reader.replica_dirs=["/a",""])"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), "reader.replica_dirs");
+        }
+        CHECK(c.get_string("reader.replica_choice") == "expected");
+        CHECK(with_sets({"reader.replica_choice=round_robin"}).get_string("reader.replica_choice") == "round_robin");
+        check_names(set_error("reader.replica_choice=random"), "reader.replica_choice");
+        // DEMAND-SPLIT's key is not COPIES'.
+        const ConfigError split = set_error("reader.demand_split=2");
+        check_names(split, "reader.demand_split");
+        CHECK(std::string(split.what()).find("unknown key") != std::string::npos);
     }
 
     TEST_CASE("read_cpu_topology finds this machine's cores") {

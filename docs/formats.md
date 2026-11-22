@@ -1012,6 +1012,7 @@ At engine startup (`ModelDir::open`). It reads about 56 MB of headers (16 MiB ea
 - It reads 819.6 GB once (670.5 GB without the Host Pack), so its time is the SSD's read time.
 - It stops at the first mismatch and names the file, and for the ttiom GGUF files the tensor.
 - It never looks at `usage-profile.learned` or the `.ttiom-` files.
+- **Replicas.** `ttiom-convert verify --replica DIR` (repeatable) checks Replica directories (`reader.replica_dirs`, `docs/engine.md`) instead of the Model Directory's files: the quick check of the Model Directory once, then per DIR, in order: it must open and hold at least one pack the manifest lists (`coded-pack.gguf`, `host-pack.gguf`); each such pack must have the manifest's size; then step 2's items of those packs are hashed from `DIR/<name>`. A failure names `DIR/<name>` (or DIR) and the tensor, exit 1; a pass prints one `verify: ok: replica DIR: …` line per DIR. The engine checks only sizes and header checksums at startup, so run it after copying a pack.
 
 ## Routing trace
 

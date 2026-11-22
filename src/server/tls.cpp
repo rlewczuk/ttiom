@@ -192,7 +192,7 @@ public:
                 return w;
             }
         }
-        return interrupted() ? Io::failed : Io::ok;
+        return Io::ok;
     }
 
     void close_write() override {

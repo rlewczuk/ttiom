@@ -31,6 +31,7 @@ public:
     Transport& operator=(const Transport&) = delete;
 
     virtual Io read(std::span<char> into, std::size_t& got, Deadline deadline) = 0;  // ok: got >= 1
+    // ok once every byte went out, even if interrupt() came meanwhile: only a later call sees it.
     virtual Io write_all(std::span<const char> bytes, Deadline deadline) = 0;
     virtual void close_write() = 0;
 

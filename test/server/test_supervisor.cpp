@@ -633,6 +633,9 @@ TEST_SUITE("supervisor") {
         const auto* f = final_of(a);
         REQUIRE(f);
         CHECK(f->finish_reason == p::FinishReason::stop);
+        // stderr has its own reader, so its lines may be logged after the stdout final.
+        h.wait_logs("warning", 3, 5s, [](const json& j) { return j["stream"] == "stderr"; });
+        h.wait_logs("engine", 1, 5s, [](const json& j) { return j.value("text", "") == "not json"; });
         const auto bad = h.logs("warning");
         std::map<std::string, int> per_stream;
         for (const json& w : bad) {

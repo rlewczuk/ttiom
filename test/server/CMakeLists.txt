@@ -28,6 +28,7 @@ add_executable(test_server
         test_command_line.cpp
         test_config.cpp
         test_fake_engine.cpp
+        test_generation.cpp
         test_http_binary.cpp
         test_http_connections.cpp
         test_http_framing.cpp
@@ -76,6 +77,7 @@ ttiom_add_test(NAME host_server_tls COMMAND test_server --test-suite=tls LABEL h
 ttiom_add_test(NAME host_server_supervisor COMMAND test_server --test-suite=supervisor LABEL host)
 ttiom_add_test(NAME host_server_scheduler COMMAND test_server --test-suite=scheduler LABEL host)
 ttiom_add_test(NAME host_server_run COMMAND test_server --test-suite=run LABEL host)
+ttiom_add_test(NAME host_server_generation COMMAND test_server --test-suite=generation LABEL host)
 # Their timing bounds go through slack(), which sanitizer builds (TTIOM_TEST_TIMEOUT_FACTOR 3) must widen too.
-set_property(TEST host_server_supervisor host_server_scheduler host_server_run APPEND PROPERTY ENVIRONMENT
+set_property(TEST host_server_supervisor host_server_scheduler host_server_run host_server_generation APPEND PROPERTY ENVIRONMENT
         "TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}")

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# The OpenAI-compatible server's library (003-SERVER): host only, outside libttiom, linking ttiom_protocol, nlohmann
-# json and OpenSSL and never libttiom or tt-metal. Headers sit next to the sources, included as "server/<name>.hpp".
+# The OpenAI-compatible server's library (003-SERVER): host only, outside libttiom, linking ttiom_protocol,
+# ttiom_chat, nlohmann json and OpenSSL and never libttiom or tt-metal. Headers sit next to the sources, included as
+# "server/<name>.hpp".
 add_library(ttiom_server STATIC
         command_line.cpp
         command_line.hpp
@@ -9,6 +10,8 @@ add_library(ttiom_server STATIC
         config.hpp
         engine_child.cpp
         engine_child.hpp
+        generation.cpp
+        generation.hpp
         http_error.cpp
         held_response.cpp
         held_response.hpp
@@ -19,6 +22,8 @@ add_library(ttiom_server STATIC
         http_server.hpp
         http_settings.cpp
         http_settings.hpp
+        json_fence.cpp
+        json_fence.hpp
         log.cpp
         log.hpp
         request.hpp
@@ -49,6 +54,7 @@ find_package(Threads REQUIRED)
 target_link_libraries(ttiom_server
     PUBLIC
         ttiom_protocol
+        ttiom_chat
         Threads::Threads
         nlohmann_json::nlohmann_json
         OpenSSL::SSL

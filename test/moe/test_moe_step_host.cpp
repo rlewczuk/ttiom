@@ -1433,8 +1433,10 @@ TEST_CASE("MOE: a layer's joined reads landing mark join progress while its Cold
     options.join_progress = [&marks] { marks.push_back(clock::now()); };
     Rig rig({uniform(4)}, std::move(options), nullptr, false);
     // Layer 2's first five picks of the one decode row are loading; every other record is resident.
+    constexpr int kLoading = 5;
     std::vector<int> loading;
-    for (int j = 0; j < 5; ++j) {
+    loading.reserve(kLoading);
+    for (int j = 0; j < kLoading; ++j) {
         loading.push_back(default_pick(2, 0, j));
     }
     rig.world.host_state = [loading](int layer, int expert) {

@@ -74,9 +74,11 @@ TEST_SUITE("watchdog") {
             wd.end();
         }
         REQUIRE(fired.count == 1);
-        CHECK(fired.fire->call == "prefill");
-        CHECK(fired.fire->ms >= 1000);
-        const auto after_last = std::chrono::duration_cast<std::chrono::milliseconds>(fired.fire->at - last);
+        REQUIRE(fired.fire.has_value());
+        const Fire& fire = *fired.fire;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(fire.call == "prefill");
+        CHECK(fire.ms >= 1000);
+        const auto after_last = std::chrono::duration_cast<std::chrono::milliseconds>(fire.at - last);
         CHECK(after_last >= 1000ms);
         CHECK(after_last <= 1000ms + 100ms + 300ms);  // the period (100 ms) and slack
     }
@@ -95,7 +97,9 @@ TEST_SUITE("watchdog") {
             wd.end();
         }
         REQUIRE(fired.count == 1);
-        CHECK(fired.fire->call == "window");
-        CHECK(fired.fire->at - began >= 300ms);
+        REQUIRE(fired.fire.has_value());
+        const Fire& fire = *fired.fire;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(fire.call == "window");
+        CHECK(fire.at - began >= 300ms);
     }
 }

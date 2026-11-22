@@ -3,9 +3,8 @@
 // MoeStep's waves on HOST-FORM's real IQ2_XS HostKernel (005-SSD-STREAMING/HOST-TIER/OFFLINE-MISS/WAVES): layer 0's
 // Cold picks over test/host's synthetic records in a real HostCache behind the fake seams, its reads served in a
 // seeded random order by a thread, against the same picks all resident, bit for bit. Exits 77 on a CPU without the
-// IQ2_XS kernel's instruction sets. Nothing is written to disk.
+// IQ2_XS kernel's instruction sets (waves_kernel_main.cpp). Nothing is written to disk.
 
-#define DOCTEST_CONFIG_IMPLEMENT
 #include <doctest/doctest.h>
 
 #include <algorithm>
@@ -15,7 +14,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <iostream>
 #include <iterator>
 #include <memory>
 #include <mutex>
@@ -25,12 +23,10 @@
 #include <vector>
 
 #include "fakes.hpp"
-#include "host/cpu_features.hpp"
 #include "host/iq2xs_form.hpp"
 #include "host_test.hpp"
 #include "record_fixture.hpp"
 #include "synthetic.hpp"
-#include "test_times.hpp"
 
 namespace {
 
@@ -301,13 +297,4 @@ TEST_CASE("waves on the IQ2_XS kernel: lingering hits that take every slot of th
             }
         }
     }
-}
-
-int main(int argc, char** argv) {
-    if (const char* missing = hd::missing_cpu_feature(hd::detect_cpu_features())) {
-        std::cerr << "skipped: the CPU lacks " << missing << ", which the IQ2_XS kernel needs\n";
-        return 77;
-    }
-    doctest::Context context(argc, argv);
-    return context.run();
 }

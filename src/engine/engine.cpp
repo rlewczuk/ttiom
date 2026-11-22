@@ -200,20 +200,21 @@ struct EngineState {
     std::set<std::string, std::less<>> live;  // queued and running ids
     std::vector<RunningState> running;        // in admission order
     bool reader_started = false, input_done = false;
+    bool counting = false;  // while the reader encodes with the hand-off below
     // The hand-off to the reader's count (docs/ENGINE-JSONL.md § stdout): run()'s Codec and ModelInfo, set before
-    // `ready` and revoked before run() returns; L is limits.context_length. `counting` while the reader encodes.
+    // `ready` and revoked before run() returns; L is limits.context_length.
     const Codec* codec = nullptr;
     ModelInfo info{};
-    bool counting = false;
 
     std::mutex out_mutex;        // guards writes to out and err, and `silent`
-    bool silent = false;         // fail() has written its last line, or the engine is gone
     Clock::time_point last_out;  // the last stdout line's write (out_mutex)
+    bool silent = false;         // fail() has written its last line, or the engine is gone
 
+    // Grouped by size, not meaning, against padding.
     std::atomic<bool> stop{false}, failed{false}, out_bad{false};
-    std::atomic<std::int64_t> exit_deadline_ms{0};  // 0: off
     std::atomic<bool> deadline_started{false};
     std::atomic<int> fail_code{0};
+    std::atomic<std::int64_t> exit_deadline_ms{0};  // 0: off
 
     double t() const { return std::chrono::duration<double>(Clock::now() - start).count(); }
 

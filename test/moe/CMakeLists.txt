@@ -35,6 +35,7 @@ add_executable(test_moe_waves_kernel
         fakes.cpp
         fakes.hpp
         test_moe_waves_kernel.cpp
+        waves_kernel_main.cpp
 )
 target_include_directories(test_moe_waves_kernel
     PRIVATE

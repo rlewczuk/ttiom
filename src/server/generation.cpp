@@ -223,7 +223,11 @@ ApiError api_error(const p::FinalEvent& f) {
 // ---- Generation ----
 
 Generation::Generation(const Config& config, Scheduler& scheduler, Log& log) :
-    config_(config), scheduler_(scheduler), log_(log), rng_(std::random_device{}()) {}
+    config_(config),
+    scheduler_(scheduler),
+    log_(log),
+    log_text_(config.get_string("log.traffic") != "off"),
+    rng_(std::random_device{}()) {}
 
 std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
     // Model.
@@ -544,10 +548,11 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
                     return out;
                 }
                 if (!end.valid) {
-                    log_.warning(
-                        "response_format_invalid",
-                        "the output is not valid JSON",
-                        {{"id", r.log_id}, {"output", end.content}});
+                    nlohmann::ordered_json fields = {{"id", r.log_id}};
+                    if (log_text_) {  // output text is logged only with log.traffic http or all
+                        fields["output"] = end.content;
+                    }
+                    log_.warning("response_format_invalid", "the output is not valid JSON", std::move(fields));
                 }
             }
             out.finish = length ? Finish::length : any_done ? Finish::tool_calls : Finish::stop;

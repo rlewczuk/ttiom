@@ -221,6 +221,8 @@ struct Supervisor::Impl {
 
     // ---- logs ----
 
+    // The one log line with engine text at any log.traffic: the protocol asks for bad lines to be logged
+    // (docs/SERVER.md § Health and supervision, Desync), so it keeps their first bad_text_bytes.
     void bad_line(const char* stream, std::string_view text, std::string_view reason) {
         log.warning(
             "engine_bad_line",
@@ -301,8 +303,10 @@ struct Supervisor::Impl {
             desync = c.desync;
         }
         traffic("out", line.text);
+        // engine_unrouted lines carry no text: engine lines may hold token text, which is logged only by
+        // engine_traffic above (log.traffic all).
         if (desync) {  // the engine's output is no longer trusted: its live ids end with the process
-            log.write(Level::debug, {{"type", "engine_unrouted"}, {"line", line.text}});
+            log.write(Level::debug, {{"type", "engine_unrouted"}, {"cause", "desync"}});
             return;
         }
         if (line.truncated) {
@@ -324,7 +328,7 @@ struct Supervisor::Impl {
             const std::string id = t->id;
             route(id, std::move(*t), false);
         } else {
-            log.write(Level::debug, {{"type", "engine_unrouted"}, {"line", line.text}});
+            log.write(Level::debug, {{"type", "engine_unrouted"}, {"cause", "unrouted"}});
         }
     }
 

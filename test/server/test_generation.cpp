@@ -177,8 +177,12 @@ srv::SchedulerOptions fast(std::int64_t queue_max = 64) {
 
 class Bench {
 public:
-    explicit Bench(const std::vector<std::string>& sets, srv::SchedulerOptions so = fast(), bool wait_ready = true) :
-        cfg_(config()),
+    explicit Bench(
+        const std::vector<std::string>& sets,
+        srv::SchedulerOptions so = fast(),
+        bool wait_ready = true,
+        const std::vector<std::string>& server_sets = {}) :
+        cfg_(config(server_sets)),
         os_(&buf_),
         log_(os_, srv::Level::info),
         sup_(supervisor_options(sets), log_, [this](srv::EngineState s, const srv::EngineInfo* i) {
@@ -200,6 +204,7 @@ public:
     Bench& operator=(const Bench&) = delete;
 
     gen::Generation& g() { return *generation_; }
+    std::string text() { return buf_.text(); }
 
     std::vector<json> logs(const std::string& type) {
         std::vector<json> r;
@@ -927,10 +932,11 @@ TEST_SUITE("generation") {
     }
 
     TEST_CASE("generate: response_format json_object") {
-        Bench b({script(
+        const json rules = script(
             {{"rules",
               {{{"when", {{"contains", "fenced"}}}, {"tokens", {"``", "`json\n{\"a\"", ": 1}\n`", "``", EOS}}},
-               {{"when", {{"contains", "prose"}}}, {"tokens", {"not ", "json", EOS}}}}}})});
+               {{"when", {{"contains", "prose"}}}, {"tokens", {"not ", "json", EOS}}}}}});
+        Bench b({rules});
         gen::Request r = chat_req("fenced");
         r.response_format.kind = gen::ResponseFormat::Kind::json_object;
         RecordingSink s;
@@ -947,7 +953,19 @@ TEST_SUITE("generation") {
         CHECK(bad.finished == gen::Finish::stop);
         const auto w = b.warnings("response_format_invalid");
         REQUIRE(w.size() == 1);
-        CHECK(w[0]["output"] == "not json");
+        // log.traffic off (the default): the warning names the request, the output text is in no log line.
+        CHECK(w[0]["id"] == r.log_id);
+        CHECK(w[0].contains("message"));
+        CHECK_FALSE(w[0].contains("output"));
+        CHECK(b.text().find("not json") == std::string::npos);
+
+        // log.traffic http: text may be logged, and the warning carries the stripped output.
+        Bench t({rules}, fast(), true, {"log.traffic=http"});
+        RecordingSink bad2;
+        t.g().generate(r, bad2, nullptr, nullptr);
+        const auto w2 = t.warnings("response_format_invalid");
+        REQUIRE(w2.size() == 1);
+        CHECK(w2[0]["output"] == "not json");
     }
 
     TEST_CASE("generate: engine finals with an error, before any output and after content") {

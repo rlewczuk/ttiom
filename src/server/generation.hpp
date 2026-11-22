@@ -148,6 +148,7 @@ private:
     const Config& config_;
     Scheduler& scheduler_;
     Log& log_;
+    const bool log_text_;  // log.traffic != off: log lines may carry prompt and output text
     std::mutex rng_mutex_;
     std::mt19937_64 rng_;
 };

@@ -921,7 +921,7 @@ TEST_SUITE("supervisor") {
         const json error_line = {{"type", "error"}, {"t", 1.5}, {"code", "bad_json"}, {"message", "lost sync"}};
         const json rule = {
             {"actions", json::array({{{"at", 1}, {"emit", {{"stream", "stderr"}, {"line", error_line}}}}})}};
-        Harness h(options({"fake.step_ms=20", script({{"rules", json::array({rule})}})}));
+        Harness h(options({"fake.step_ms=20", script({{"rules", json::array({rule})}})}), Level::debug);
         h.sup().start();
         h.wait_state(EngineState::ready);
         REQUIRE(h.send("a", generate("a", "hi", 1000)));
@@ -931,6 +931,11 @@ TEST_SUITE("supervisor") {
         CHECK(exit[0]["cause"] == "desync");
         CHECK(h.wait_logs("engine_kill")[0]["cause"] == "desync");
         h.wait_state(EngineState::ready, 2);
+        // Lines after the desync are dropped without their text (it is engine_traffic's, with log.traffic all).
+        for (const json& u : h.logs("engine_unrouted")) {
+            CHECK_FALSE(u.contains("line"));
+            CHECK(u["cause"] == "desync");
+        }
     }
 
     TEST_CASE("Persistent errors") {

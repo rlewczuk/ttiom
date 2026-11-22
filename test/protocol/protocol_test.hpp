@@ -31,14 +31,15 @@ inline std::vector<std::string> lines_of(const std::string& text) {
     return out;
 }
 
-// Every line between a pair of ``` fences of the doc.
+// Every line of the doc's ``` blocks but ```gbnf ones (grammar examples, not protocol lines).
 inline std::vector<std::string> fenced_lines() {
     std::vector<std::string> out;
-    bool inside = false;
+    bool inside = false, grammar = false;
     for (const std::string& line : lines_of(doc())) {
         if (line.rfind("```", 0) == 0) {
+            grammar = !inside && line == "```gbnf";
             inside = !inside;
-        } else if (inside && !line.empty()) {
+        } else if (inside && !grammar && !line.empty()) {
             out.push_back(line);
         }
     }

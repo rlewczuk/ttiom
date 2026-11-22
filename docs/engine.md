@@ -46,6 +46,7 @@ Score requests are teacher-forced; the rows follow Strata's `--score`.
 
 - At `sessions` = 1 the prompt goes through `Backend::prefill` in chunks of `prefill.chunk_tokens`, then `end_prompt` and one sample. At `sessions` > 1 a prompt of P tokens runs ⌊P / `prefill.chunk_tokens`⌋ full chunks, then its tail: a chunk if over 32 tokens, else a short-prompt part of a 32-row step. Each later token is one decode row of 1 token in a 32-row step, then one sample.
 - Temperature 0 is greedy (argmax, ties by lower id). `seed` plus the step index fixes the draw.
+- With `generate.grammar`, the logits are masked first: the tokens the grammar does not allow are removed before temperature, `top_k` and `top_p` (`docs/ENGINE-JSONL.md` § Grammars).
 - Reproducible Mode (`reproducible=true`) forces greedy sampling with seed 0 (`sampling_overridden` when a request asked otherwise) and `placement.profile.shipped_only=true` (source `reproducible`). MOE and CACHE apply the rest: the `static` policy, a blocking initial load and Host Cache fill, all three tiers frozen after them, fixed-order reductions.
 
 ## Request statistics

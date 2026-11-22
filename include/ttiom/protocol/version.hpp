@@ -32,6 +32,7 @@ enum class ErrorCode : std::uint8_t {
     startup_failed,
     backend_error,
     step_timeout,
+    unsupported_grammar,
     unknown
 };
 enum class WarningCode : std::uint8_t {

@@ -7,6 +7,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include <string_view>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "support/engine_harness.hpp"
@@ -632,16 +634,25 @@ TEST_SUITE("sessions") {
             void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
                 fake_.prefill(session, ids);
             }
+            ttiom::engine::Counters counters() const override {
+                after_counters_ = true;
+                return Forwarding::counters();
+            }
+            // Running::final reads counters(), then its own session_picks(). Every backend call reads them too
+            // (session_picks before and after it, counters() after), but session 15 is never the first of a
+            // 32-request decode window, so its read right after counters() is its final's once armed.
             ttiom::engine::Picks session_picks(std::int32_t session) const override {
-                if (session == 15 && !stopped_) {
+                const bool first = std::exchange(after_counters_, false);
+                if (session == 15 && first && armed.load() && !stopped_) {
                     stopped_ = true;  // the Step Thread, inside Running::final, no lock held
                     h_.engine().request_stop();
                 }
                 return Forwarding::session_picks(session);
             }
+            std::atomic<bool> armed{false};  // set before r15's cancel is sent
 
         private:
-            mutable bool stopped_ = false;
+            mutable bool stopped_ = false, after_counters_ = false;
         };
         EngineHarness h({"sessions=32", "fake.eos_after=-1", "fake.step_ms=5"});
         StopOnFinal backend(h);
@@ -660,6 +671,7 @@ TEST_SUITE("sessions") {
             }
             return true;
         }));
+        backend.armed = true;
         h.send(cancel(id_of(15)));
         CHECK(h.join() == 0);  // stdin still open
         const Lines finals = of(h.out().lines(), "final");

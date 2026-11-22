@@ -217,6 +217,21 @@ TEST_SUITE("protocol") {
             CHECK(f.at("timings").at("queue_ms") == 0.0);
             CHECK(f.at("timings").at("prefill_ms") == 0.0);
             CHECK(f.at("stats").at("routed_picks") == 0);
+            for (const auto& [phase, p] : f.at("timings").at("breakdown").items()) {  // the eight counts too
+                CAPTURE(phase);
+                for (const char* k :
+                     {"routed_picks",
+                      "hot_picks",
+                      "host_picks",
+                      "offline_picks",
+                      "ssd_demand_bytes",
+                      "ssd_promotion_bytes",
+                      "ssd_prefetch_bytes",
+                      "ssd_fill_bytes"}) {
+                    CAPTURE(k);
+                    CHECK(p.at(k) == 0);
+                }
+            }
         }
         CHECK(of(out, "final", "ct").at(0).at("prompt_tokens") == 11);
         check_exceeded(of(out, "final", "c64"), 64);

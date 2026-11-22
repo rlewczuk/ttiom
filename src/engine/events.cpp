@@ -27,7 +27,7 @@ Counters operator-(const Counters& a, const Counters& b) {
 
 double per_second(std::int64_t n, double ms) { return ms > 0 ? static_cast<double>(n) * 1000.0 / ms : 0.0; }
 
-json phase_breakdown(const perf::Totals& t, double total_ms) {
+json phase_breakdown(const perf::Totals& t, const PhaseCounts& c, double total_ms) {
     json j{{"steps", t.steps}, {"total_ms", total_ms}};
     for (std::size_t i = 0; i < perf::kParts; ++i) {
         j[std::string(perf::kPartNames[i])] = t.ms[i];
@@ -41,6 +41,14 @@ json phase_breakdown(const perf::Totals& t, double total_ms) {
     j["demand_bytes"] = t.demand_bytes;
     j["demand_queue_ms"] = t.demand_queue_ms;
     j["demand_read_ms"] = t.demand_read_ms;
+    j["routed_picks"] = c.routed_picks;
+    j["hot_picks"] = c.hot_picks;
+    j["host_picks"] = c.host_picks;
+    j["offline_picks"] = c.offline_picks;
+    j["ssd_demand_bytes"] = c.ssd_demand_bytes;
+    j["ssd_promotion_bytes"] = c.ssd_promotion_bytes;
+    j["ssd_prefetch_bytes"] = c.ssd_prefetch_bytes;
+    j["ssd_fill_bytes"] = c.ssd_fill_bytes;
     return j;
 }
 
@@ -69,9 +77,9 @@ protocol::FinalEvent final_event(
              .prefill_tok_s = per_second(prompt_tokens, t.prefill_ms),
              .decode_tok_s = per_second(completion_tokens, t.decode_ms),
              .breakdown =
-                 {{"prefill", phase_breakdown(t.prefill, t.prefill_ms)},
-                  {"decode", phase_breakdown(t.decode, t.decode_ms)},
-                  {"score", phase_breakdown(t.score, t.score_ms)}}},
+                 {{"prefill", phase_breakdown(t.prefill, t.prefill_counts, t.prefill_ms)},
+                  {"decode", phase_breakdown(t.decode, t.decode_counts, t.decode_ms)},
+                  {"score", phase_breakdown(t.score, t.score_counts, t.score_ms)}}},
         .stats = {
             {"routed_picks", stats.routed_picks},
             {"hot_picks", stats.hot_picks},

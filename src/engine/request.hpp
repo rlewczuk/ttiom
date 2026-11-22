@@ -41,10 +41,18 @@ struct Request {
     Clock::time_point arrived;
 };
 
+// One phase's tier picks (the request's own rows) and reader bytes by class (engine-wide), named as the JSON fields.
+struct PhaseCounts {
+    std::uint64_t routed_picks = 0, hot_picks = 0, host_picks = 0, offline_picks = 0;
+    std::uint64_t ssd_demand_bytes = 0, ssd_promotion_bytes = 0, ssd_prefetch_bytes = 0, ssd_fill_bytes = 0;
+};
+
 struct Timings {  // ms
     double queue_ms = 0, tokenize_ms = 0, prefill_ms = 0, decode_ms = 0, score_ms = 0;
     // Backend::breakdown() deltas over the same intervals as prefill_ms, decode_ms and score_ms.
     perf::Totals prefill, decode, score;
+    // The picks and bytes charged to each phase; the three sum to stats' fields of the same names.
+    PhaseCounts prefill_counts, decode_counts, score_counts;
 };
 
 struct EngineState;
@@ -72,8 +80,15 @@ public:
     bool ended() const { return ended_; }
     // The start of the first backend call that carried its rows.
     std::optional<Clock::time_point> first_call;
-    // A backend call that carried its rows: its breakdown delta and segment records belong to `phase`.
-    void charge(Phase, const perf::Totals& delta, const std::vector<perf::SegmentTimes>& segments);
+    // A backend call that carried its rows: its breakdown delta, segment records and `own` picks (its Session's
+    // session_picks() delta over the call) belong to `phase`, and so do the reader's bytes from its previous charged
+    // call (from begin() for the first) to `now`, the counters() read after the call.
+    void charge(
+        Phase,
+        const perf::Totals& delta,
+        const std::vector<perf::SegmentTimes>& segments,
+        const Picks& own,
+        const Counters& now);
     // The counts and timings so far, for fail(), and the stdout `events` they count, in one section: a fail()
     // final counts exactly the token and score lines written before it.
     void publish(std::vector<protocol::Event> events = {});
@@ -97,7 +112,8 @@ private:
 
     EngineState& state_;
     std::vector<std::pair<std::string_view, std::vector<perf::SegmentTimes>>> segments_;
-    Counters before_{};
+    Counters before_{}, last_{};         // counters() at begin(), and at the last charged call
+    std::optional<Phase> last_phase_{};  // the last charged call's: the final's remainder of bytes goes there
     bool reached_ = false, ended_ = false;
 };
 

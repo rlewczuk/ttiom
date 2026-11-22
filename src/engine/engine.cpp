@@ -606,16 +606,45 @@ bool Running::cancel_asked() const {
 
 void Running::begin() {
     before_ = backend.counters();
+    last_ = before_;
     (void)backend.take_segments();  // an earlier request's, left by a failure
     reached_ = true;
     backend.reset(session);
 }
 
-void Running::charge(Phase phase, const perf::Totals& delta, const std::vector<perf::SegmentTimes>& segments) {
+namespace {
+
+PhaseCounts& counts_of(Timings& t, Phase phase) {
+    return phase == Phase::prefill ? t.prefill_counts : phase == Phase::decode ? t.decode_counts : t.score_counts;
+}
+
+void add_bytes(PhaseCounts& c, const Counters& since, const Counters& now) {
+    c.ssd_demand_bytes += now.ssd_demand_bytes - since.ssd_demand_bytes;
+    c.ssd_promotion_bytes += now.ssd_promotion_bytes - since.ssd_promotion_bytes;
+    c.ssd_prefetch_bytes += now.ssd_prefetch_bytes - since.ssd_prefetch_bytes;
+    c.ssd_fill_bytes += now.ssd_fill_bytes - since.ssd_fill_bytes;
+}
+
+}  // namespace
+
+void Running::charge(
+    Phase phase,
+    const perf::Totals& delta,
+    const std::vector<perf::SegmentTimes>& segments,
+    const Picks& own,
+    const Counters& now) {
     perf::Totals& t = phase == Phase::prefill  ? timings.prefill
                       : phase == Phase::decode ? timings.decode
                                                : timings.score;
     t = t + delta;
+    PhaseCounts& c = counts_of(timings, phase);
+    c.routed_picks += own.routed_picks;
+    c.hot_picks += own.hot_picks;
+    c.host_picks += own.host_picks;
+    c.offline_picks += own.offline_picks;
+    add_bytes(c, last_, now);
+    last_ = now;
+    last_phase_ = phase;
     if (segments.empty()) {
         return;
     }
@@ -653,7 +682,12 @@ void Running::final(
     }
     Counters stats{};
     if (reached_) {
-        stats = backend.counters() - before_;
+        const Counters now = backend.counters();  // one read: the remainder and stats agree exactly
+        stats = now - before_;
+        if (last_phase_) {
+            add_bytes(counts_of(timings, *last_phase_), last_, now);
+            last_ = now;
+        }
         const Picks own = backend.session_picks(session);  // shared steps count every session's rows in the totals
         stats.routed_picks = own.routed_picks;
         stats.hot_picks = own.hot_picks;
@@ -779,12 +813,24 @@ int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo&
                 a->r->first_call = t0;
             }
         }
+        std::vector<Picks> picks;  // each request's own, before the call
+        picks.reserve(who.size());
+        for (Active* a : who) {
+            picks.push_back(backend.session_picks(a->r->session));
+        }
         const perf::Totals before = backend.breakdown();
         f();
         const perf::Totals delta = backend.breakdown() - before;
         const std::vector<perf::SegmentTimes> segments = backend.take_segments();
+        const Counters now = backend.counters();  // bytes: from each request's previous charged call
         for (std::size_t i = 0; i < who.size(); ++i) {
-            who[i]->r->charge(phases[i], delta, segments);
+            const Picks after = backend.session_picks(who[i]->r->session);
+            const Picks own{
+                .routed_picks = after.routed_picks - picks[i].routed_picks,
+                .hot_picks = after.hot_picks - picks[i].hot_picks,
+                .host_picks = after.host_picks - picks[i].host_picks,
+                .offline_picks = after.offline_picks - picks[i].offline_picks};
+            who[i]->r->charge(phases[i], delta, segments, own, now);
         }
     };
     const auto end_prompt = [&](Active& a, bool completed) {

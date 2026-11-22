@@ -7,6 +7,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -169,6 +170,17 @@ bool poll(Pred pred, std::chrono::seconds timeout = std::chrono::seconds(10)) {
     return true;
 }
 
+// The request's tier picks and the reader's bytes by class, in each phase of final.timings.breakdown and in stats.
+constexpr const char* kPhaseCounts[] = {
+    "routed_picks",
+    "hot_picks",
+    "host_picks",
+    "offline_picks",
+    "ssd_demand_bytes",
+    "ssd_promotion_bytes",
+    "ssd_prefetch_bytes",
+    "ssd_fill_bytes"};
+
 // final.timings.breakdown's `phase`: every field, total_ms the phase's timings value, other_ms the remainder;
 // returns the phase object.
 json check_phase(const json& final_line, const std::string& phase) {
@@ -189,12 +201,53 @@ json check_phase(const json& final_line, const std::string& phase) {
         CAPTURE(k);
         CHECK(p.at(k).is_number_unsigned());
     }
+    for (const char* k : kPhaseCounts) {
+        CAPTURE(k);
+        REQUIRE(p.contains(k));
+        CHECK(p.at(k).is_number_unsigned());
+    }
     for (const char* k : {"stall_ms", "demand_queue_ms", "demand_read_ms"}) {  // stall_ms is within cold_ms
         CAPTURE(k);
         CHECK(p.at(k).is_number());
     }
     return p;
 }
+
+// For each of kPhaseCounts, the three phases sum to stats' field; with `tiers`, hot + host + offline = routed per
+// phase (a backend whose picks add up: FakeBackend's do not, it has no Host Cache).
+void check_phase_sums(const json& final_line, bool tiers) {
+    const json& b = final_line.at("timings").at("breakdown");
+    for (const char* k : kPhaseCounts) {
+        CAPTURE(k);
+        std::uint64_t sum = 0;
+        for (const char* phase : {"prefill", "decode", "score"}) {
+            sum += b.at(phase).at(k).get<std::uint64_t>();
+        }
+        CHECK(sum == final_line.at("stats").at(k).get<std::uint64_t>());
+    }
+    if (tiers) {
+        for (const char* phase : {"prefill", "decode", "score"}) {
+            CAPTURE(phase);
+            const json& p = b.at(phase);
+            CHECK(
+                p.at("hot_picks").get<std::uint64_t>() + p.at("host_picks").get<std::uint64_t>() +
+                    p.at("offline_picks").get<std::uint64_t>() ==
+                p.at("routed_picks").get<std::uint64_t>());
+        }
+    }
+}
+
+// A phase's eight counts, in kPhaseCounts' order.
+std::vector<std::uint64_t> phase_counts(const json& final_line, const std::string& phase) {
+    const json& p = final_line.at("timings").at("breakdown").at(phase);
+    std::vector<std::uint64_t> v;
+    for (const char* k : kPhaseCounts) {
+        v.push_back(p.at(k).get<std::uint64_t>());
+    }
+    return v;
+}
+
+const std::vector<std::uint64_t> kNoCounts(std::size(kPhaseCounts), 0);
 
 double parts_ms(const json& p) {
     double sum = 0;
@@ -290,6 +343,7 @@ TEST_SUITE("requests") {
             CHECK(st.at("promotion_failures") == c.promotion_failures);
             CHECK(st.at("evictions") == c.evictions);
             CHECK(c.routed_picks > 0);
+            check_phase_sums(f, false);
             for (const char* k :
                  {"host_picks",
                   "offline_picks",
@@ -370,6 +424,11 @@ TEST_SUITE("requests") {
         CHECK(finals[0].at("finish_reason") == "cancel");
         CHECK(finals[0].at("completion_tokens") == 0);
         CHECK(finals[0].at("prompt_tokens") == 0);
+        for (const char* phase : {"prefill", "decode", "score"}) {  // never started
+            CAPTURE(phase);
+            check_phase(finals[0], phase);
+            CHECK(phase_counts(finals[0], phase) == kNoCounts);
+        }
         CHECK(token_ids(out, "b").empty());
         CHECK(finals[1].at("id") == "a");
         CHECK(finals[1].at("finish_reason") == "length");
@@ -975,6 +1034,7 @@ TEST_SUITE("requests") {
         CHECK(none.at("steps") == 0);
         CHECK(none.at("total_ms") == 0.0);
         CHECK(parts_ms(none) == 0.0);
+        check_phase_sums(g, false);
 
         const json sc = of(out, "final", "s").at(0);
         CHECK(check_phase(sc, "prefill").at("steps") == 0);
@@ -982,6 +1042,7 @@ TEST_SUITE("requests") {
         const json score = check_phase(sc, "score");
         CHECK(score.at("steps") == 2);                     // 19 rows in windows of 16
         CHECK(score.at("sampling_ms").get<double>() > 0);  // the engine's score rows
+        check_phase_sums(sc, false);
 
         const json r = of(out, "final", "r").at(0);  // rejected before the backend
         for (const char* phase : {"prefill", "decode", "score"}) {
@@ -989,12 +1050,14 @@ TEST_SUITE("requests") {
             const json p = check_phase(r, phase);
             CHECK(p.at("steps") == 0);
             CHECK(p.at("other_ms") == 0.0);
+            CHECK(phase_counts(r, phase) == kNoCounts);
         }
     }
 
-    TEST_CASE("stats and breakdown: the miss path's counters as request deltas, picks per Session, stall per phase") {
+    TEST_CASE("stats and breakdown: the miss path's counters as request deltas; picks, bytes and stall per phase") {
         // Totals that grow with every prefill and window call, from a non-zero start: counters() as the engine's
-        // lifetime totals (other Sessions' rows included), session_picks() as this Session's since its reset.
+        // lifetime totals (other Sessions' rows included), session_picks() as this Session's since its reset, its
+        // tiers adding up to routed_picks. end_prompt and sample are charged calls that change nothing.
         class Scripted final : public Forwarding {
         public:
             using Forwarding::Forwarding;
@@ -1002,14 +1065,18 @@ TEST_SUITE("requests") {
             using Forwarding::window;
             void reset(std::int32_t session) override {
                 Forwarding::reset(session);
-                own_calls_ = 0;
+                own_calls_.at(static_cast<std::size_t>(session)) = 0;
             }
             void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
                 Forwarding::prefill(session, ids);
+                ++own_calls_.at(static_cast<std::size_t>(session));
                 bump(prefill_step());
             }
             void window(std::span<const ttiom::engine::Part> parts) override {
                 Forwarding::window(parts);
+                for (const ttiom::engine::Part& p : parts) {  // one part per Session
+                    ++own_calls_.at(static_cast<std::size_t>(p.session));
+                }
                 bump(window_step());
             }
             ttiom::engine::Counters counters() const override {
@@ -1024,8 +1091,10 @@ TEST_SUITE("requests") {
             }
             ttiom::engine::Picks session_picks(std::int32_t session) const override {
                 ttiom::engine::Picks p = fake_.session_picks(session);
-                p.host_picks = 7 * own_calls_;
-                p.offline_picks = 3 * own_calls_;
+                const std::uint64_t own = own_calls_.at(static_cast<std::size_t>(session));
+                p.host_picks = 7 * own;
+                p.offline_picks = 3 * own;
+                p.hot_picks = p.routed_picks - p.host_picks - p.offline_picks;  // ≥ 240 routed per own call
                 return p;
             }
             ttiom::perf::Totals breakdown() const override { return fake_.breakdown() + extra_; }
@@ -1052,21 +1121,36 @@ TEST_SUITE("requests") {
         private:
             void bump(const ttiom::perf::Totals& t) {
                 ++calls_;
-                ++own_calls_;
                 extra_ = extra_ + t;
             }
-            std::uint64_t calls_ = 1, own_calls_ = 0;  // calls_ from 1: the totals start non-zero
+            std::uint64_t calls_ = 1;  // from 1: the totals start non-zero
+            std::array<std::uint64_t, 2> own_calls_{};
             ttiom::perf::Totals extra_ = prefill_step();
         };
 
-        EngineHarness h({"fake.eos_after=-1"});
+        EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32"});
         Scripted scripted(h);
-        h.send(gen("g", {{"tokens", Ids{5, 6, 7}}, {"max_tokens", 4}}));       // 1 chunk, then 3 decode windows
+        h.send(gen("g", {{"tokens", Ids(40, 5)}, {"max_tokens", 4}}));         // 2 chunks, then 3 decode windows
         h.send(json{{"type", "score"}, {"id", "s"}, {"tokens", Ids(20, 9)}});  // 2 score windows
         h.close();
         h.start(&scripted);
         CHECK(h.join() == 0);
         const Lines out = h.out().lines();
+
+        // A phase's eight counts from the script: `rows` of the request's own rows and `own` of its bumping calls,
+        // `calls` bumping calls in all (every Session's) since its previous charged call, each `one` step.
+        const auto expected = [](std::uint64_t rows, std::uint64_t own, std::uint64_t calls) {
+            const std::uint64_t routed = 240 * rows, host = 7 * own, offline = 3 * own;
+            return std::vector<std::uint64_t>{
+                routed,
+                routed - host - offline,
+                host,
+                offline,
+                4096 * calls,
+                8192 * calls,
+                16384 * calls,
+                32768 * calls};
+        };
 
         const auto check_final = [](const json& f, std::uint64_t calls, double stall) {
             const json& st = f.at("stats");
@@ -1091,15 +1175,80 @@ TEST_SUITE("requests") {
         };
 
         const json g = of(out, "final", "g").at(0);
-        check_final(g, 4, 2.5 + (3 * 1.0));
-        check_counts(check_phase(g, "prefill"), 1, Scripted::prefill_step());  // other_ms = total - Σ parts
+        check_final(g, 5, (2 * 2.5) + (3 * 1.0));
+        check_counts(check_phase(g, "prefill"), 2, Scripted::prefill_step());  // other_ms = total - Σ parts
         check_counts(check_phase(g, "decode"), 3, Scripted::window_step());
         check_counts(check_phase(g, "score"), 0, Scripted::window_step());
+        check_phase_sums(g, true);
+        CHECK(phase_counts(g, "prefill") == expected(40, 2, 2));  // 2 chunks, then end_prompt
+        CHECK(phase_counts(g, "decode") == expected(3, 3, 3));    // 4 samples and 3 windows
+        CHECK(phase_counts(g, "score") == kNoCounts);
 
         const json sc = of(out, "final", "s").at(0);
         check_final(sc, 2, 2 * 1.0);
         check_counts(check_phase(sc, "prefill"), 0, Scripted::prefill_step());
         check_counts(check_phase(sc, "score"), 2, Scripted::window_step());
+        check_phase_sums(sc, true);
+        CHECK(phase_counts(sc, "prefill") == kNoCounts);
+        CHECK(phase_counts(sc, "decode") == kNoCounts);
+        CHECK(phase_counts(sc, "score") == expected(19, 2, 2));
+
+        // Two requests in shared steps: each its own picks per phase; each step's bytes whole in both.
+        EngineHarness h2({"sessions=2", "fake.eos_after=-1"});
+        Scripted shared(h2);
+        h2.send(gen("a", {{"tokens", Ids{5, 6, 7}}, {"max_tokens", 4}}));  // prompt parts: in a window
+        h2.send(gen("b", {{"tokens", Ids{8, 9}}, {"max_tokens", 4}}));
+        h2.close();
+        h2.start(&shared);
+        CHECK(h2.join() == 0);
+        const Lines out2 = h2.out().lines();
+        for (const auto& [id, prompt] : {std::pair{"a", 3}, std::pair{"b", 2}}) {
+            CAPTURE(id);
+            const json f = of(out2, "final", id).at(0);
+            check_final(f, 4, 4 * 1.0);  // the prompt part and 3 decode rows, in 4 windows shared by both
+            check_phase_sums(f, true);
+            CHECK(phase_counts(f, "prefill") == expected(prompt, 1, 1));
+            CHECK(phase_counts(f, "decode") == expected(3, 3, 3));
+            CHECK(phase_counts(f, "score") == kNoCounts);
+        }
+    }
+
+    TEST_CASE("breakdown: reader bytes between calls go to the next call's phase, those after the last to the last") {
+        // counters() grows by itself: the Host Cache fill at reset() (before the first call) and a Promotion
+        // completed before each read (between calls, and before the final's).
+        class Drifting final : public Forwarding {
+        public:
+            using Forwarding::Forwarding;
+            void reset(std::int32_t session) override {
+                Forwarding::reset(session);
+                fill_ += 777;
+            }
+            ttiom::engine::Counters counters() const override {
+                ttiom::engine::Counters c = fake_.counters();
+                c.ssd_promotion_bytes = 1000 * ++reads_;
+                c.ssd_fill_bytes = fill_;
+                return c;
+            }
+
+        private:
+            mutable std::uint64_t reads_ = 0;
+            std::uint64_t fill_ = 5;
+        };
+        EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32"});
+        Drifting drifting(h);
+        h.send(gen("g", {{"tokens", Ids(40, 5)}, {"max_tokens", 4}}));
+        h.close();
+        h.start(&drifting);
+        CHECK(h.join() == 0);
+        const json g = of(h.out().lines(), "final", "g").at(0);
+        check_phase_sums(g, false);
+        const json& b = g.at("timings").at("breakdown");
+        CHECK(b.at("prefill").at("ssd_fill_bytes") == 777);        // since begin(): in the first call's phase
+        CHECK(b.at("prefill").at("ssd_promotion_bytes") == 3000);  // 2 chunks and end_prompt, one read each
+        CHECK(b.at("decode").at("ssd_promotion_bytes") == 8000);   // 4 samples, 3 windows and the final's read
+        CHECK(b.at("decode").at("ssd_fill_bytes") == 0);
+        CHECK(phase_counts(g, "score") == kNoCounts);
+        CHECK(g.at("stats").at("ssd_promotion_bytes") == 11000);
     }
 
     TEST_CASE("breakdown: perf.breakdown=false leaves every component 0, other_ms the total; counts still count") {
@@ -1115,7 +1264,10 @@ TEST_SUITE("requests") {
             CHECK(p.at("other_ms").get<double>() == p.at("total_ms").get<double>());
             CHECK(p.at("total_ms").get<double>() > 0);
             CHECK(p.at("steps").get<int>() >= 1);
+            CHECK(p.at("routed_picks").get<std::uint64_t>() > 0);  // the per-phase counts do not depend on the flag
         }
+        check_phase_sums(of(out, "final", "g").at(0), false);
+        check_phase_sums(of(out, "final", "s").at(0), false);
         CHECK(of(h.err().lines(), "diag").size() == 2);  // the request diags only: no perf_layers, no perf_writes
     }
 

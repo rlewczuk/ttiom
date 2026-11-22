@@ -23,7 +23,11 @@ COMPONENTS = (
     "other_ms"
 ).split()
 MISS_PATH = ("stall_ms", "demand_reads", "demand_bytes", "demand_queue_ms", "demand_read_ms")
-BREAKDOWN_KEYS = {"total_ms", *COMPONENTS, "writes", "readbacks", "replays", *MISS_PATH}
+PHASE_COUNTS = (
+    "routed_picks hot_picks host_picks offline_picks ssd_demand_bytes ssd_promotion_bytes ssd_prefetch_bytes "
+    "ssd_fill_bytes"
+).split()
+BREAKDOWN_KEYS = {"total_ms", *COMPONENTS, "writes", "readbacks", "replays", *MISS_PATH, *PHASE_COUNTS}
 
 
 def _speed(engine_bin, tmp, *extra) -> tuple[int, dict]:

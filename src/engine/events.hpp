@@ -27,7 +27,8 @@ protocol::FinalEvent final_event(
 
 Counters operator-(const Counters& a, const Counters& b);
 double per_second(std::int64_t n, double ms);  // 0 when ms is 0
-// One phase of final.timings.breakdown: steps, total_ms, every component, other_ms = total_ms − their sum, counts.
-nlohmann::json phase_breakdown(const perf::Totals&, double total_ms);
+// One phase of final.timings.breakdown: steps, total_ms, every component, other_ms = total_ms − their sum, counts,
+// then the phase's picks and reader bytes.
+nlohmann::json phase_breakdown(const perf::Totals&, const PhaseCounts&, double total_ms);
 
 }  // namespace ttiom::engine::detail

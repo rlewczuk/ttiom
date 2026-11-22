@@ -1,0 +1,587 @@
+# The ttiom server
+
+`build/ttiom-server` serves DeepSeek-V4.1-Flash to agent harnesses over HTTP/1.1 and HTTPS, through the OpenAI Chat Completions, Models and Responses APIs (Responses in the OpenAI and the Open Responses dialect). It is one of two processes (`docs/adr/003-server.md`): the server starts `build/ttiom` as a supervised child and drives it over the engine's JSONL protocol 2 (`docs/ENGINE-JSONL.md`); it never links the engine. The server renders each chat into a `parts` prompt, queues Requests, runs at most the engine's `sessions` of them at once, parses the engine's tokens back into reasoning, content and tool calls, and restarts the engine when it fails. The engine's own command line, keys and lifecycle are in `docs/engine.md`.
+
+The code: `app/server_main.cpp` (command line, exit codes), `src/server/` (`ttiom_server`: HTTP and TLS, config and log, supervisor, scheduler, the API-neutral generation core, the Chat Completions, Responses and Models endpoints), `src/protocol/` (`ttiom_protocol`, the protocol's types, shared with the engine), `src/chat/` (`ttiom_chat`: the chat template and the output parser). Tests: `test/server/`.
+
+Terms: a **Request** is one API call, served as one engine request; it runs in one **Session** of the engine; a **Conversation** spreads over many Requests, and the server does not track it (`GLOSSARY.md`).
+
+## Building and running
+
+```sh
+cmake --build build --target ttiom ttiom-server
+build/ttiom-server [--config FILE] [--set KEY=VALUE]... [--print-config] [--version] [--help]
+```
+
+- `--config FILE`: one JSON object of config keys; prefixes are nested objects (`{"listen": {"http": "127.0.0.1:9000"}}` is `--set listen.http=127.0.0.1:9000`). At most once.
+- `--set KEY=VALUE`: one key; the value is parsed as JSON, else taken as a plain string (`--set log.level=debug`, `--set 'engine.set=["sessions=2"]'`). Options take their value as the next argument.
+- **Precedence:** the defaults, then the `--config` file, then each `--set` in command-line order (wherever `--config` stands).
+- `--print-config`: writes the `config` line (§ Logs) to stdout and exits 0. It opens no socket and starts no engine; files named by keys (`tls.*`, `auth.keys_file`) are not read.
+- `--version`: `ttiom-server <version> <commit>[ dirty]` on stdout, exit 0.
+- `--help`: the usage on stdout, exit 0. `--help` and `--version` act after the command line's syntax check and before any config is read.
+- The server runs in the foreground until SIGTERM or SIGINT (§ Health and supervision). Its log is JSON lines on stdout (§ Logs); it writes nothing else there. `engine.reset_command`'s output goes to the server's stderr.
+
+| Exit | When |
+|:--|:--|
+| 0 | after SIGTERM or SIGINT and the shutdown sequence; `--help`, `--version`, `--print-config` |
+| 1 | a fatal error: a listener cannot bind (`error` `bind_failed`); the engine failed for good (`engine_not_executable`, `engine_bad_config`, `engine_protocol_mismatch`, § Health and supervision); an unexpected exception at startup (`startup_failed`) |
+| 2 | `bad_config`: an unknown option or key, a missing option value, `--set` without `=`, a second `--config`, a value of the wrong type or range, a config file that is not a JSON object, an unreadable `auth.keys_file`, a `tls.cert` or `tls.key` that does not load. The `error` line names the `key` |
+
+## On this machine
+
+The engine runs on the card under `scripts/device-run` (AGENTS.md § Build and test), which takes the device lock, applies a time limit and resets the device after a failure. Save this as `ttiom-server.json` and start the server from the checkout's root, since the paths in `engine.command` are relative to the server's working directory:
+
+```json
+{
+  "listen": {"http": "127.0.0.1:8080"},
+  "engine": {
+    "command": ["scripts/device-run", "--device", "--ram", "--timeout", "604800", "--", "build/ttiom"],
+    "reset_command": [],
+    "stop_timeout_s": 360
+  }
+}
+```
+
+- `listen.http`: the local listener; local clients need no timeout settings (§ Clients).
+- `engine.command`: the engine under device-run, for up to a week (`--timeout 604800`); `--ram`: the engine locks more than 16 GB of RAM (as `ttiom.client.build_command` does).
+- `engine.reset_command` empty: device-run holds the lock and resets the device itself after a failed job; the server takes no lock.
+- `engine.stop_timeout_s` 360: covers device-run's kill grace (`TTIOM_KILL_GRACE`, 30 s) plus its reset (up to 300 s). The server sends SIGTERM to the wrapper's process group, and SIGKILL only after this timeout (§ Health and supervision); a SIGKILL of device-run would skip its reset.
+- The Model Directory: `TTIOM_MODEL_DIR`, which device-run exports from `.cswd/machine.env`, or an `engine.set` entry `model_dir=DIR`. Other engine keys go the same way (`"set": ["sessions=2"]`, `docs/engine.md` § Configuration keys).
+
+The full start command:
+
+```sh
+cmake --build build --target ttiom ttiom-server
+build/ttiom-server --config ttiom-server.json
+```
+
+- **The device lock** is held for as long as the server runs, from the engine's first start to the shutdown. Other device jobs wait for it.
+- **A busy lock** makes device-run exit 75 after its `--wait` (`TTIOM_DEVICE_WAIT`, else 600 s) without running the engine. The server counts that as a transient engine failure: `/health` says `restarting`, queued Requests stay queued, and it retries with backoff (§ Health and supervision). The lock wait is part of the engine's startup, so a wait longer than `engine.startup_timeout_s` (600 s) is cut by the startup timeout and retried the same way.
+- The engine starts in ≈ 35 s on the device (longer on a cold kernel compile); `/health` is `starting` until its `ready`. device-run's own messages (`device-run: …` on stderr) appear in the log as `engine` `text` lines.
+
+## Production
+
+- `engine.command` is `ttiom` (the default, `ttiom` beside `ttiom-server`, or `["ttiom"]` from `PATH`), and `engine.reset_command` the site's device reset; the server takes no device lock.
+- For example, HTTPS only, with API keys:
+
+```json
+{
+  "listen": {"http": "", "https": "0.0.0.0:8443"},
+  "tls": {"cert": "/etc/ttiom/server.crt", "key": "/etc/ttiom/server.key"},
+  "auth": {"keys_file": "/etc/ttiom/keys"},
+  "engine": {
+    "command": ["ttiom"],
+    "set": ["model_dir=/srv/ttiom/model"],
+    "reset_command": ["/usr/local/sbin/reset-tt-device"]
+  }
+}
+```
+
+```sh
+ttiom-server --config /etc/ttiom/server.json
+```
+
+## Configuration
+
+Every key, from `--print-config`. Seconds are numbers (fractions allowed). A list key takes a JSON array of strings, or one string as a one-element list. An address is `<IPv4>:<port>`, `[<IPv6>]:<port>`, `localhost:<port>` or `""` (off); port 0 takes a free port, which the `listening` line names.
+
+| Key | Type, default | Effect |
+|:--|:--|:--|
+| `auth.keys` | list of non-empty strings, `[]` | bearer API keys (§ TLS and API keys); with none here and none in `auth.keys_file`, auth is off. The `config` line shows each as `[redacted]` |
+| `auth.keys_file` | path, `""` | a file of more keys, read once at startup (§ TLS and API keys) |
+| `defaults.effort` | `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`; `high` | the effort of a thinking-mode Request that names none (§ Generation) |
+| `defaults.max_tokens.chat` | int ≥ 1, 8192 | `max_tokens` of a chat-mode Request that gives none |
+| `defaults.max_tokens.max` | int ≥ 1, 131072 | the same, thinking mode at effort 100 (`max`, `ultra`) |
+| `defaults.max_tokens.thinking` | int ≥ 1, 65536 | the same, thinking mode at effort 50 or 75 |
+| `defaults.temperature` | number 0–2, 1.0 | `temperature` when the client gives none, and always in thinking mode (`sampling.thinking_overrides`) |
+| `defaults.thinking` | bool, true | thinking mode for a Request that asks for neither mode nor effort |
+| `defaults.top_p` | number in (0, 1], 1.0 | `top_p` when the client gives none |
+| `engine.command` | list, non-empty; `ttiom` beside `ttiom-server` | the engine's argv. A bare name is looked up in `PATH`, a relative path is relative to the server's working directory. `--print-config` shows the absolute path of the default |
+| `engine.config` | path, `""` | when set, `--config FILE` is appended to the engine's argv |
+| `engine.reset_command` | list, `[]` | run after an engine end by a non-zero exit, a signal or a kill, before the restart; stdin `/dev/null`, output to the server's stderr; killed after 300 s. A failure is a `warning` `reset_failed`, and the restart goes on. Empty: no reset |
+| `engine.set` | list of `KEY=VALUE`, `[]` | one `--set` each, appended to the engine's argv after `engine.config` |
+| `engine.startup_timeout_s` | seconds > 0, 600 | an engine not `ready` this long after its start is killed and restarted (§ Health and supervision) |
+| `engine.stop_timeout_s` | seconds > 0, 60 | at shutdown, the wait after closing the engine's stdin before SIGTERM, and after SIGTERM before SIGKILL; after a fault the server decided (liveness, startup timeout, desync), the wait after SIGTERM before SIGKILL |
+| `limits.body_bytes` | int ≥ 1, 33554432 (32 MiB) | the largest request body; larger gets 413 |
+| `limits.connections` | int 1–4096, 128 | open connections, both listeners together; one more is refused (§ Limits) |
+| `limits.header_timeout_s` | seconds > 0, 10 | a request's header block (and a new connection's TLS handshake) must arrive within it; the body within it, extended by it each time 16 KiB × this many bytes arrive (at least 16 KiB/s). Else 408 |
+| `limits.idle_timeout_s` | seconds > 0, 30 | an idle keep-alive connection is closed after it |
+| `limits.send_timeout_s` | seconds > 0, 30 | a socket write that cannot finish within it counts as a client disconnect |
+| `listen.http` | address, `127.0.0.1:8080` | the plain HTTP listener. At least one of the two listeners must be on |
+| `listen.https` | address, `""` | the HTTPS listener; needs `tls.cert` and `tls.key`, and a different address than `listen.http` |
+| `log.access` | bool, true | one `access` line per Request (§ Logs) |
+| `log.engine` | `all`, `warnings`, `off`; `warnings` | which engine stderr lines are re-emitted (§ Logs) |
+| `log.level` | `warning`, `info`, `debug`; `info` | which server lines are written (§ Logs) |
+| `log.traffic` | `off`, `http`, `all`; `off` | `http`: request and response bodies and SSE data; `all` adds every engine protocol line (§ Logs) |
+| `model.aliases` | list of non-empty strings, `[]` | more model names the server answers to; distinct, none equal to `model.id` |
+| `model.id` | non-empty string, `deepseek-v4.1-flash` | the model name; any name not this or an alias is 404 `model_not_found` |
+| `nonstream.keepalive_s` | seconds > 0, 60 | non-streaming: the headers after this long without a result, then one whitespace byte each such interval (§ Scheduling and timing) |
+| `queue.max` | int 0–100000, 64 | the Requests that may wait (not yet sent to the engine); one more gets 429. 0 refuses every Request |
+| `queue.timeout_s` | seconds ≥ 0, 0 (off) | a Request still waiting this long after its arrival gets 503 `server_is_overloaded` |
+| `responses.dialect` | `openai`, `openresponses`; `openai` | the reasoning event names of `/v1/responses` streams (§ Endpoints) |
+| `sampling.thinking_overrides` | bool, true | in thinking mode, the client's `temperature` is replaced by `defaults.temperature` and `top_p` is raised to at least 0.95 |
+| `server.shutdown_grace_s` | seconds ≥ 0, 30 | how long running Requests may finish after the first SIGTERM or SIGINT |
+| `stream.keepalive_s` | seconds > 0, 15 | streaming: the headers after this long without the count, and a keep-alive each such interval until the first output |
+| `tls.cert` | path, `""` | PEM certificate chain of the HTTPS listener (read only when `listen.https` is set) |
+| `tls.key` | path, `""` | its PEM private key, unencrypted |
+
+`sessions` and `context_length` are the engine's (`engine.set`, `docs/engine.md`); the server takes them from the engine's `ready` and never from its own config.
+
+## Endpoints
+
+| Method and path | Answer |
+|:--|:--|
+| `POST /v1/chat/completions` | a `chat.completion`, or a stream of `chat.completion.chunk` |
+| `POST /v1/responses` | a `response`, or a stream of Responses events |
+| `POST /v1/responses/compact` | a `response.compaction` |
+| `POST /v1/responses/input_tokens` | `{"object": "response.input_tokens", "input_tokens": N}` |
+| `GET /v1/models` | `{"object": "list", "data": [model…]}`: `model.id`, then the aliases |
+| `GET /v1/models/{id}` | the bare model `{"id", "object": "model", "created", "owned_by": "ttiom"}` (`created`: the server's start); 404 `model_not_found` for another id |
+| `GET`, `DELETE /v1/responses/{id}`; `POST /v1/responses/{id}/cancel`; `GET /v1/responses/{id}/input_items` | 404 `not_found`: the server keeps no Responses |
+| `GET /health` | § Health and supervision; needs no API key |
+| any other method or path | 404 `not_found` |
+
+Request fields are marked **honoured** (used as the API defines it), **mapped** (turned into the engine's terms, § Generation), **ignored** (accepted, no effect) or **rejected** (400, with its code; `param` names the field). Unknown fields are ignored; a field set to `null` counts as absent. A wrong type or a value out of range is 400 `invalid_value` with `param`.
+
+### Chat Completions
+
+| Field | Class | Note |
+|:--|:--|:--|
+| `model` | honoured | required; `model.id` or an alias, else 404 `model_not_found` |
+| `messages` | mapped | roles `system`, `developer` (as `system`), `user`, `assistant` (`content`, `tool_calls`, `reasoning_content` or `reasoning`), `tool` (`tool_call_id`); `content` a string or `text` parts (and `refusal` parts in assistant content), joined; non-empty |
+| `messages[].content` parts `image_url`, `input_audio`, `file` | rejected | 400 `unsupported_value` |
+| `tools` | mapped | `function` tools; a `custom` tool becomes a function with one string parameter `input`; other types are dropped (debug `tool_dropped`) |
+| `tool_choice` | mapped | `auto`, `none`, `required`, `{type: function|custom, …: {name}}`, `{type: allowed_tools, allowed_tools: {mode, tools}}`; another object type: 400 `unsupported_tool` |
+| `parallel_tool_calls` | mapped | default true |
+| `reasoning_effort` | mapped | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra` |
+| `thinking` | mapped | `{type: enabled|disabled}`; wins over `reasoning_effort` for the mode |
+| `max_completion_tokens`, `max_tokens` | honoured | ≥ 1; `max_completion_tokens` wins |
+| `temperature`, `top_p` | mapped | 0–2, 0–1; the thinking-mode rule of § Generation |
+| `presence_penalty`, `frequency_penalty`, `logit_bias` | ignored | the engine has no penalties (debug `penalties_ignored`) |
+| `stop` | honoured | a string or up to 16 strings (empty ones dropped); more: 400 `invalid_value` |
+| `seed` | honoured | passed to the engine |
+| `response_format` | mapped | `text`, `json_object`, `json_schema` (best effort, § Generation) |
+| `stream`, `stream_options.include_usage` | honoured | § Chat Completions output |
+| `n` | rejected | > 1: 400 `unsupported_value` |
+| `logprobs`, `top_logprobs` | rejected | `true`, > 0: 400 `unsupported_value` |
+| `audio` | rejected | 400 `unsupported_parameter` |
+| `modalities` | rejected | anything but `["text"]`: 400 `unsupported_value` |
+| `store`, `metadata`, `user`, `service_tier`, `prompt_cache_key`, `safety_identifier`, `verbosity` | ignored | |
+
+**Output, non-streaming:** `{"id": "chatcmpl-…", "object": "chat.completion", "created", "model", "choices": [{"index": 0, "message": {"role": "assistant", "content", "reasoning_content", "tool_calls", "refusal": null}, "logprobs": null, "finish_reason"}], "usage"}`.
+
+- `content` is `null` when the answer is only tool calls; `reasoning_content` is present in thinking mode only; `tool_calls` lists the complete calls (`{id: "call_…", type: "function", function: {name, arguments}}`, or `{id, type: "custom", custom: {name, input}}`); a call cut off by `length` is left out.
+- `finish_reason`: `stop`, `length`, or `tool_calls` when a call completed.
+- `usage`: `prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens` (always 0), `completion_tokens_details.reasoning_tokens` (the tokens before `</think>`).
+
+**Output, streaming** (`text/event-stream`, `data:` lines):
+
+1. Keep-alives until the first output (§ Scheduling and timing): with `include_usage`, `{"id", "object": "chat.completion.chunk", "created", "model", "choices": [], "usage": {"prompt_tokens": N, "completion_tokens": 0, "total_tokens": N}}` with the stream's own id, created and model and N from the count; else an SSE comment `: keep-alive`.
+2. Output chunks `{"id", "object": "chat.completion.chunk", "created", "model", "choices": [{"index": 0, "delta", "logprobs": null, "finish_reason": null}]}`, the first delta with `role: "assistant"`. Deltas: `reasoning_content`, `content`, and `tool_calls` fragments by `index`: first `{index, id, type: "function", function: {name, arguments: ""}}`, then `{index, function: {arguments}}` as the arguments arrive. A custom call comes whole in one fragment `{index, id, type: "custom", custom: {name, input}}` when it closes.
+3. A chunk with an empty `delta` and the `finish_reason`.
+4. With `include_usage`: every chunk above has `"usage": null`, and then the usage chunk (`choices: []`, the full `usage`).
+5. `data: [DONE]`.
+
+### Responses
+
+`POST /v1/responses`; stateless: every Request carries its whole input.
+
+| Field | Class | Note |
+|:--|:--|:--|
+| `model` | honoured | optional (default `model.id`); another name: 404 `model_not_found` |
+| `input` | mapped | a string (one user message) or items: `message` (all roles, `developer` as `system`; `phase` accepted; `input_text`, `output_text`, `refusal` parts), `function_call`, `custom_tool_call`, `function_call_output`, `custom_tool_call_output`, `reasoning` (`content` `reasoning_text`, else `encrypted_content`), `compaction` (its decoded summary as a user message). Consecutive assistant-side items fold into one assistant turn. Other item types are ignored (debug `item_ignored`) |
+| `input` parts `input_image`, `input_file`, `input_audio`; items `item_reference` | rejected | 400 `unsupported_value` |
+| `instructions` | mapped | the first system message |
+| `tools` | mapped | `function` and `custom` (`format` not enforced) as in Chat Completions; hosted tools are dropped (debug `tool_dropped`) |
+| `tool_choice` | mapped | `auto`, `none`, `required`, `{type: function|custom, name}`, `{type: allowed_tools, mode, tools}` (hosted entries skipped); another type: 400 `unsupported_tool` |
+| `parallel_tool_calls` | mapped | default true |
+| `reasoning.effort` | mapped | as `reasoning_effort` |
+| `reasoning.summary` | ignored | `summary` stays empty |
+| `max_output_tokens` | honoured | ≥ 1 |
+| `max_tool_calls` | ignored | echoed |
+| `temperature`, `top_p` | mapped | as in Chat Completions |
+| `presence_penalty`, `frequency_penalty` | ignored | echoed |
+| `top_logprobs` | rejected | > 0: 400 `unsupported_value` |
+| `text.format` | mapped | `text`, `json_object`, `json_schema` (best effort) |
+| `include` | honoured | `reasoning.encrypted_content` adds `encrypted_content` to reasoning items; other values ignored |
+| `stream` | honoured | |
+| `previous_response_id` | rejected | 400 `previous_response_not_found` |
+| `background` | rejected | `true`: 400 `unsupported_value` |
+| `conversation` | rejected | 400 `unsupported_parameter` |
+| `store`, `truncation`, `metadata`, `service_tier`, `safety_identifier`, `prompt_cache_key`, `user`, `prompt`, `context_management`, `client_metadata` | ignored | `truncation`, `metadata`, `safety_identifier` and `prompt_cache_key` are echoed; `store` is echoed `false` |
+
+**Output, non-streaming:** the full response object, every key present: `id` (`resp_…`), `object: "response"`, `created_at`, `completed_at`, `status` (`completed`, `incomplete`), `incomplete_details` (`{"reason": "max_output_tokens"}` on the token limit, which is not an error), `model`, `previous_response_id: null`, `instructions`, `output`, `error`, the echoed `tools`, `tool_choice`, `truncation`, `parallel_tool_calls`, `text`, `top_p`, `presence_penalty`, `frequency_penalty`, `top_logprobs`, `temperature`, `reasoning`, `max_output_tokens`, `max_tool_calls`, `metadata`, `safety_identifier`, `prompt_cache_key`, then `store: false`, `background: false`, `service_tier: "default"`, and `usage` (`input_tokens`, `output_tokens`, `total_tokens`, `input_tokens_details.cached_tokens` 0, `output_tokens_details.reasoning_tokens`).
+
+Output items, each with `id`, `type` and `status`: `reasoning` (`rs_…`, `summary: []`, `content: [{type: "reasoning_text", text}]`, `encrypted_content` with the include), `message` (`msg_…`, `role: "assistant"`, `content: [{type: "output_text", text, annotations: [], logprobs: []}]`), `function_call` (`fc_…`, `call_id`, `name`, `arguments`), `custom_tool_call` (`ctc_…`, `call_id`, `name`, `input`). The item cut off by the token limit is last, with status `incomplete`.
+
+**Output, streaming** (`event:` = `type`, monotonic `sequence_number`, no `[DONE]`):
+
+1. SSE comments `: keep-alive` until the first output.
+2. `response.created` and `response.in_progress`, held until just before the first output.
+3. Per item: `response.output_item.added`; for reasoning and messages `response.content_part.added`, the deltas, the done event, `response.content_part.done`; `response.output_item.done`.
+   - reasoning: `response.reasoning_text.delta` / `.done` (`responses.dialect` `openai`) or `response.reasoning.delta` / `.done` (`openresponses`);
+   - message: `response.output_text.delta` / `.done`;
+   - function call: `response.function_call_arguments.delta` as the arguments arrive, then `.done`;
+   - custom call: one `response.custom_tool_call_input.delta` and `.done` when it closes.
+4. The end: `response.completed`, `response.incomplete` (token limit), or `error` then `response.failed` (§ Errors).
+
+### Compact and input_tokens
+
+- **`POST /v1/responses/compact`** reads `model` (required: 400 `missing_required_parameter`), `input`, `instructions` and `previous_response_id` (400 as above); every other field is ignored. It runs one Request: the input plus a summarization instruction, with the default mode and effort, and returns `{"id", "object": "response.compaction", "created_at", "output": [{"id": "cmp_…", "type": "compaction", "encrypted_content"}], "usage"}`. `encrypted_content` is the base64 of the summary text, prefixed with a line saying it summarizes the earlier conversation; sent back as an input item, it becomes that text. Reasoning is not part of it; tool calls are dropped (`warning` `compact_tool_calls_dropped`); a summary cut by the token limit is kept (`warning` `compact_summary_truncated`); an empty one is 500 `empty_summary`. Never streamed.
+- **`POST /v1/responses/input_tokens`** takes the body of `/v1/responses` with the same rejections (`stream` ignored) and returns the engine's count of the rendered prompt. A count over the context is still returned (200); only a prompt line over the engine's `input.max_line_bytes` is 400 `context_length_exceeded`. It waits outside `queue.max` and needs no Session.
+
+## Generation
+
+The rules both APIs share (`src/server/generation.cpp`).
+
+- **Mode and effort.** `thinking.type` (Chat Completions) sets the mode; else `reasoning_effort` / `reasoning.effort` (`none` is chat mode, any other value thinking); else `defaults.thinking`. Effort in thinking mode: the given effort (other than `none`), else `defaults.effort`. Effort lines (`research/deepseek-api.md`): `minimal`, `low` → 50; `medium`, `high`, `xhigh` → 75; `max`, `ultra` → 100.
+- **Forced tool calls run in chat mode**: `tool_choice` `required`, a named tool, or `allowed_tools` with mode `required` (debug `forced_chat_mode`); the prompt then ends with the DSML opening (and the named tool's invoke).
+- **Sampling.** The client's `temperature` and `top_p`, else `defaults.*`. In thinking mode with `sampling.thinking_overrides`, `temperature` is `defaults.temperature` and `top_p` at least 0.95. `top_p` 0 is greedy (temperature 0). Penalties are ignored. `seed` (Chat Completions) passes through; without one the engine draws its own.
+- **`max_tokens`.** The client's value, else `defaults.max_tokens.chat` (chat mode), `.max` (effort 100) or `.thinking`. It is sent as is: the engine ends with `length` when prompt plus output reach `context_length`, which caps every value at the context left.
+- **`stop`**: up to 16 strings, matched by the engine in reasoning and content, the match not sent (`docs/ENGINE-JSONL.md` § Stop strings and held text).
+- **`tool_choice`.** `auto`: the default. `none`: the tools are still rendered, with an instruction not to call them, so the prompt prefix stays the same; a call then becomes text. `allowed_tools`: a call outside the set becomes text (`warning` `tool_not_allowed`). A name in `tool_choice` or `allowed_tools` that no tool declares is 400 `invalid_value`.
+- **`parallel_tool_calls: false`**: an instruction to call one tool at a time; calls after the first are dropped (`warning` `extra_tool_call_dropped`). True or absent: every call is returned.
+- **`response_format` / `text.format`** `json_object`, `json_schema`: best effort. The schema and a JSON-only instruction go into the prompt; a code fence around the output is stripped; output that does not parse is returned as it is (`warning` `response_format_invalid`). The engine does not constrain decoding.
+- **Tool calls out.** The engine's DSML is parsed from flagged markers only, as the tokens arrive. A `string="true"` parameter streams as JSON-escaped argument fragments token by token (`{"k": "` with the first fragment, `"` at the close); a `string="false"` one is sent whole at its close. Call ids are `call_` plus 24 letters and digits. Malformed DSML becomes its raw text as content, `finish_reason` `stop` (`warning` `dsml_malformed`).
+- **Reasoning out.** Chat Completions: `reasoning_content`. Responses: a `reasoning` item. `reasoning_tokens` counts the tokens before `</think>`.
+- **Reasoning and tool calls back in.** Prior turns are rendered by DeepSeek's `encoding.py` rules (`ttiom_chat`): assistant `tool_calls` and the tool results that follow, reasoning from `reasoning_content`, `reasoning` or Responses reasoning items. Reasoning before the last user turn is dropped unless tools are declared. Missing or empty reasoning is never an error.
+- **`encrypted_content`** (Responses, with `include: ["reasoning.encrypted_content"]`): base64 of a 1-byte tag plus the reasoning text, tag 0 (raw UTF-8). Reading also takes tag 1 (zlib). An undecodable one is skipped (debug `reasoning_undecodable`).
+
+## Errors
+
+The error object is OpenAI's: `{"error": {"message", "type", "param", "code"}}`. The forms:
+
+- **Before headers:** the status with the error object (and `Retry-After` where shown).
+- **After headers, Chat Completions stream:** `data: {"error": {…}}`, then the connection closes, with no `[DONE]`.
+- **After headers, Responses stream:** an `error` event `{"type": "error", "sequence_number", "code", "message", "param", "error": {"type", "code", "message", "param"}}`, then `response.failed` whose `response.error` is `{code, message}`.
+- **After headers, non-streaming** (§ Scheduling and timing): the connection is aborted without the last chunk.
+
+| Condition | Before headers | After headers |
+|:--|:--|:--|
+| body not JSON or not an object, a bad field or value | 400 `invalid_request_error` `invalid_value` (`param` the field) | — |
+| body not valid UTF-8 | 400 `invalid_request_error` `invalid_value` | — |
+| `n` > 1, `logprobs`, `top_logprobs` > 0, `background: true`, image, audio or file input, `item_reference`, `modalities` | 400 `invalid_request_error` `unsupported_value` | — |
+| `audio`, `conversation` | 400 `invalid_request_error` `unsupported_parameter` | — |
+| `tool_choice` forcing a hosted tool | 400 `invalid_request_error` `unsupported_tool` | — |
+| `previous_response_id` | 400 `invalid_request_error` `previous_response_not_found` | — |
+| prompt too long: `count`, the line pre-check, `generate` | 400 `invalid_request_error` `context_length_exceeded` (`param` `messages` or `input`) | in-stream |
+| missing or wrong API key | 401 `authentication_error` `invalid_api_key` | — |
+| unknown model | 404 `invalid_request_error` `model_not_found` (`param` `model`) | — |
+| unknown path, `/v1/responses/{id}` | 404 `invalid_request_error` `not_found` | — |
+| body over `limits.body_bytes` | 413 `invalid_request_error` `request_too_large` | — |
+| WebSocket upgrade | 426 `invalid_request_error` `websocket_not_supported` | — |
+| queue full (`queue.max`) | 429 `requests` `rate_limit_exceeded`, `Retry-After: 10` | — |
+| waited over `queue.timeout_s` | 503 `server_error` `server_is_overloaded`, `Retry-After: 10` | in-stream |
+| engine `backend_error`, `step_timeout`, `startup_failed`; engine end without a `final`; a `cancel` the server did not ask for; the server failed or shutting down | 503 `server_error` `engine_restarting`, `Retry-After: 10` | in-stream |
+| engine `bad_request` (a server bug), an unknown engine code, a handler exception | 500 `server_error` `internal_error` | in-stream |
+
+- The `context_length_exceeded` message is OpenAI's: "This model's maximum context length is L tokens. However, your messages resulted in N tokens. Please reduce the length of the messages." For the line pre-check it names the line's bytes and the engine's limit instead of N.
+- HTTP-level errors, all `invalid_request_error`: 400 `invalid_request` (malformed request or chunked body), 408 `request_timeout` (§ Configuration, `limits.header_timeout_s`), 431 `headers_too_large`. They close the connection; 401 and 404 keep it.
+- `POST /v1/responses/compact` adds 400 `missing_required_parameter` and 500 `server_error` `empty_summary`.
+
+## Scheduling and timing
+
+- **On arrival**, before any header: the body is validated and the chat rendered (the 400s). Then the Request joins the FIFO: 503 `engine_restarting` when the engine has failed for good or the server is shutting down, 429 when `queue.max` Requests already wait.
+- **Parking.** While the engine starts or restarts, Requests wait; once it is `ready` they are checked and counted in arrival order. Only a client disconnect and `queue.timeout_s` bound the wait. Waiting Requests survive an engine restart.
+- **The count.** Each Request's `generate` line must fit the engine's `input.max_line_bytes` (else 400 `context_length_exceeded`), then a `count` gets its prompt tokens N, or `context_length_exceeded`. N feeds the keep-alive usage and the `access` line.
+- **Dispatch.** The head of the FIFO goes to the engine once it is counted and a Session is free; at most `sessions` (from `ready`) run at once, so the engine's own queue stays empty.
+- **The header rule.** Headers wait for the outcome, or until the first keep-alive is due, whichever comes first. Streaming: the outcome is the count (then `200 text/event-stream` at once) or an early error; the keep-alive is due `stream.keepalive_s` after arrival. Non-streaming: the outcome is the whole response; the keep-alive is due `nonstream.keepalive_s` after arrival. So 401, 404, 429 and validation 400s always get their real status, and a `context_length_exceeded` found after a parked streaming Request's headers arrives in-stream.
+- **Streaming keep-alives**, every `stream.keepalive_s` from arrival until the first output: the usage chunk (Chat Completions with `include_usage`) or `: keep-alive` (other Chat Completions streams, and Responses, whose `response.created` is held until the first output).
+- **Non-streaming keep-alives:** after `nonstream.keepalive_s`, `200` with chunked `application/json`, then one `\n` every `nonstream.keepalive_s`, then the JSON. A failure after that aborts the connection without the last chunk.
+- **Disconnect → cancel.** While a Request waits, the server polls its socket for EOF every 100 ms; a failed write, or one over `limits.send_timeout_s`, is a disconnect too. A waiting Request is dropped; a running one gets one engine `cancel`, and its Session stays busy until the engine's `final`.
+- **Engine end.** Requests sent but not yet admitted (no `progress`) go back to their place in the FIFO, once (`warning` `requeued`); a pending count is sent again, once. Other running Requests fail with 503 `engine_restarting` (or in-stream).
+
+## TLS and API keys
+
+- **HTTPS:** set `listen.https`, `tls.cert` (a PEM certificate chain) and `tls.key` (a PEM private key without passphrase). TLS 1.2 or later; the handshake counts against `limits.header_timeout_s`; a failed one is a debug `tls_handshake_failed`. Both listeners may run at once and serve the same routes, keys and limits. A self-signed pair for a local test:
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 365 -subj /CN=localhost -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -keyout server.key -out server.crt
+```
+
+- **API keys:** `auth.keys` and the lines of `auth.keys_file` together. The file has one key per line; blank lines and lines starting with `#` are skipped, and surrounding whitespace is trimmed. It is read once, at startup.
+- With any key set, every path but `/health` needs `Authorization: Bearer <key>`; a missing or wrong key gets 401 `authentication_error` `invalid_api_key` (compared in constant time). With no key, auth is off and the header is ignored.
+- `Authorization` and `Proxy-Authorization` headers are never logged.
+
+```sh
+curl -s -i http://127.0.0.1:8080/v1/models   # 401 with keys set: no Authorization header
+```
+
+## Logs
+
+One JSON object per line on stdout, flushed, each `{"t": <Unix seconds, ms resolution>, "type", …}`. `log.level` filters the lines marked info and debug below (`warning` < `info` < `debug`, each adding to the one before); `warning` lines are written at every level; `config`, `error`, `access`, `traffic`, `engine_traffic` and `engine` lines are never filtered by it.
+
+| `type` | Level | Fields |
+|:--|:--|:--|
+| `config` | always | `version`, `build` (`ttiom_commit`, `ttiom_dirty`), `config` (every key, `auth.keys` redacted), `source` (each key's `default`, `file` or `set`) |
+| `listening` | info | `scheme` (`http`, `https`), `address` (the bound port) |
+| `engine_start` | info | `pid`, `argv`, `attempt` (from 1) |
+| `engine_ready` | info | `pid`, `sessions`, `context_length`, `ms` (from the fork) |
+| `engine_kill` | info | `pid`, `signal` (`SIGTERM`, `SIGKILL`, to the process group), `cause` |
+| `engine_exit` | info | `pid`, `exit_t` (the exit's time), `exit` or `signal`, `cause` (`crash`, `stop`, `startup_timeout`, `liveness`, `desync`, `protocol_mismatch`), `ended` (the Requests and counts it ended) |
+| `restart` | info | `delay_ms` (the backoff), `reset` (whether `engine.reset_command` ran) |
+| `shutdown` | info | `phase` `signal` with `signal`, `running`, `queued`; `phase` `cancel` with `cancelled` |
+| `access` | always, with `log.access` | `conn`, `id` (the engine request id, once sent), `method`, `path`, `status`, `client` (address:port), `scheme`, `ms` (from the end of the headers); when they apply: `aborted`, `queue_ms`, `prefill_ms`, `decode_ms`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `finish_reason`, `error_code`. A connection over `limits.connections` gets a line with empty `method` and `path`, status 503 |
+| `request_error` | info | `code`, `status`, `message`, `id` (the response id, `chatcmpl-…` or `resp_…`): a Request answered with a 4xx |
+| `warning` | warning | `code`, `message`, and per code: `id` (the response id) for a Request's warnings; 5xx answers (`engine_restarting`, `server_is_overloaded`, `internal_error`, `empty_summary`) with `status`; `requeued` (`id`, `new_id`: engine ids), `dsml_malformed`, `tool_not_allowed`, `extra_tool_call_dropped`, `bad_json_parameter`, `response_format_invalid` (`output`), `compact_tool_calls_dropped` (`count`), `compact_summary_truncated`; the engine's `engine_bad_line` (`stream`, `text`: its first 256 bytes), `engine_desync`, `engine_spawn_failed`, `engine_pipe_size`, `engine_poll`, `reset_failed`; HTTP's `transport_failed`, `accept_failed`, `tls_failed` (`conn` where known) |
+| `error` | always | `code`, `message`: `bad_config` (`key`), `bind_failed` (`address`), `startup_failed`, `engine_not_executable`, `engine_bad_config`, `engine_protocol_mismatch`, `handler_failed` (`conn`, `method`, `path`), `connection_failed` (`conn`), `accept_failed` (`scheme`) |
+| `engine` | always, by `log.engine` | `event`: an engine stderr event as the engine wrote it; or `text`: a stderr line that is not JSON (a wrapper's, such as `device-run: …`) |
+| `traffic` | always, with `log.traffic` `http` or `all` | `conn`, `dir`; in: `method`, `path`, `headers` (`[name, value]` pairs), `body`; out: `status`, `headers`, `body` (not for streams), then `data` per written piece (SSE events, keep-alives) and `end` (`finished`, `aborted`) |
+| `engine_traffic` | always, with `log.traffic` `all` | `dir` (`in` to stdin, `out` from stdout, `err` from stderr), `line` |
+| `tool_dropped`, `item_ignored`, `compaction_undecodable`, `reasoning_undecodable` | debug | `id`; Chat Completions `tool_type`, Responses `detail` |
+| `forced_chat_mode`, `penalties_ignored` | debug | `id` |
+| `tls_handshake_failed` | debug | `reason`, `client` |
+| `engine_unknown_id`, `engine_unrouted` | debug | `id`; `line` (an engine stdout line with no live Request, or after a desync) |
+
+- **`log.engine`:** `warnings` re-emits the engine's `warning`, `error` and `fatal` events plus `config`, `ready` and `cache_loaded`, and non-JSON lines; `all` re-emits every stderr line (`diag` too); `off` none. The engine's `unknown_cancel` warning is written at debug.
+- **Text:** prompt and output text appear in `traffic` and `engine_traffic` lines, and in `response_format_invalid`'s `output`, the debug `engine_unrouted` lines and `engine_bad_line`'s first bytes. `request_error` messages name fields, not their text.
+- The `access` `id` is the engine's request id (`<boot>-<counter>`, also in `engine_traffic`); `request_error` and the Request warnings carry the response id.
+
+## Health and supervision
+
+`GET /health` (no API key): `{"status", "sessions", "running", "queued"}`, 200 when `ready`, else 503.
+
+| `status` | When |
+|:--|:--|
+| `starting` | the first engine has not sent `ready` yet |
+| `ready` | the engine is ready; `sessions` from its `ready`, `running` the Requests sent to it, `queued` those waiting |
+| `restarting` | after an engine end, until the next `ready` |
+| `failed` | the engine failed for good, or it was stopped by the shutdown |
+
+- **Spawn.** `engine.command`, then `--config <engine.config>`, then one `--set` per `engine.set` entry. The child gets its own process group and dies with the server (`PR_SET_PDEATHSIG` SIGTERM). The server scans its stderr for the `config` event (a wrapper may print first) and is ready on `ready`, whose protocol must be 2.
+- **Startup timeout.** An engine not `ready` within `engine.startup_timeout_s` is killed (`cause` `startup_timeout`) and restarted: a transient failure.
+- **Liveness.** While any Request or count is in flight, the engine must write a stdout line within its `step_timeout_ms` (from its `config`, default 120000) plus 30 s; else it is killed (`cause` `liveness`).
+- **Desync.** An engine `error` without an id: the server stops trusting its output, kills it (`cause` `desync`) and restarts it. Lines that are not JSON objects, or have no `type`, are logged (`engine_bad_line`) and never fatal; stdout and stderr lines are capped at 1 MiB.
+- **Kills** go to the engine's process group: SIGTERM, then SIGKILL after `engine.stop_timeout_s`.
+- **The failure path:** read both pipes to EOF (at most 1 s after the exit) and log `engine_exit`; requeue Requests never admitted, once, and fail the other running ones with 503 `engine_restarting`; run `engine.reset_command` after a non-zero exit, a signal or a kill (an unrequested exit 0 restarts without a reset); restart after 1 s × 2ⁿ (n: the ends since the engine was last ready for 10 min), at most 60 s.
+- **Failures that stop the server** (state `failed`, exit 1): the engine's protocol is not 2; the engine exits 2 (bad config) before `ready`; the command cannot be executed, or exits 64, 126 or 127 before its `config` event (device-run's usage and command-not-found codes). Every other failure is logged and retried, never stopping the server.
+- **Shutdown** on SIGTERM or SIGINT (`shutdown` lines): stop accepting connections, and answer new Requests with 503 `engine_restarting`; let running and waiting Requests finish for `server.shutdown_grace_s`; fail the rest (one `cancel` each for those running); close the engine's stdin and wait `engine.stop_timeout_s` for it to exit; then SIGTERM, and SIGKILL after another `engine.stop_timeout_s`, followed by the reset when the engine was killed or exited non-zero; read its pipes to EOF; close the connections; exit 0. A second signal skips the rest of the grace; later ones are only logged.
+
+## Clients
+
+The configs were read from omp 19.0.1, opencode 1.19.6 and the openai Python SDK 3.57.0 (`research/clients.md` of the 003-SERVER Epic). They assume the server on `127.0.0.1:8080` and the API key, if any, in `TTIOM_API_KEY`.
+
+**Local clients need no timeout settings.** Headers come as soon as the count is done (within `stream.keepalive_s` when the engine is not ready), and keep-alives flow every `stream.keepalive_s` until the first token; after that the engine writes ≈ 10 tokens/s, reasoning included.
+
+### opencode
+
+`~/.config/opencode/opencode.json` (Chat Completions through `@ai-sdk/openai-compatible`):
+
+```json
+{
+  "provider": {
+    "ttiom": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "ttiom",
+      "options": {"baseURL": "http://127.0.0.1:8080/v1", "apiKey": "{env:TTIOM_API_KEY}"},
+      "models": {
+        "deepseek-v4.1-flash": {"reasoning": true, "tool_call": true, "limit": {"context": 131072, "output": 32768}}
+      }
+    }
+  }
+}
+```
+
+- No timeout is needed: opencode's `headerTimeout` (300 s to headers) is met by the header rule, and its `chunkTimeout` (300 s between chunks) is reset by any byte, so the SSE comments and the usage keep-alive chunks reset it every `stream.keepalive_s`. opencode always sends `stream_options.include_usage`, and its keep-alive chunks carry the stream's own id and model, as opencode needs.
+- With an id containing "deepseek" opencode resends prior reasoning as `reasoning_content`, which the server renders by DeepSeek's rules.
+
+### omp
+
+`~/.omp/agent/models.yml`, Chat Completions mode:
+
+```yaml
+providers:
+  ttiom:
+    baseUrl: http://127.0.0.1:8080/v1
+    apiKey: TTIOM_API_KEY        # an environment variable's name, else the key itself
+    api: openai-completions
+    models:
+      - id: deepseek-v4.1-flash
+        reasoning: true
+        input: [text]
+        contextWindow: 131072
+        maxTokens: 32768
+```
+
+- No timeout is needed on a local host (localhost, 127.0.0.1, 0.0.0.0, `::1`, 10.x, 192.168.x, 172.16–31.x, `*.local`), in Chat Completions or Responses mode: omp then has no timeout on headers or before its first progress event, and a 300 s idle timeout after it that only progress events reset. omp sends `stream_options.include_usage`, and it counts a chunk with a top-level `usage` as progress, so the usage keep-alive chunk resets its idle timer every `stream.keepalive_s` until the first token; SSE comments do not count.
+- omp resends prior reasoning as `reasoning_content` on every assistant turn, and parses DSML leaking into content back into tool calls.
+
+**Two non-local cases need settings.** Both use values that cover the longest prefill at the full context: 131,072 tokens at ≈ 128 tokens/s ≈ 17 min, so 1,800,000 ms. Each is set in the model's `compat` (it wins), or with the environment variables `PI_STREAM_FIRST_EVENT_TIMEOUT_MS=1800000` and `PI_STREAM_IDLE_TIMEOUT_MS=1800000` in omp's environment.
+
+1. **Responses mode off the local host** (`api: openai-responses`, a non-local `baseUrl` as in case 2). Why: off the local host omp waits at most 300 s for its first progress event, and in Responses mode none comes during the queue wait and prefill: the server's Responses keep-alives are SSE comments, which omp drops, `response.created` is held until the first output, and Responses has no usage keep-alive chunk. A queue wait plus prefill over 300 s ends the Request. On a local host omp's local-host rule turns this timeout off in Responses mode too, so a local Responses-mode omp needs no setting. omp also always sends `include: ["reasoning.encrypted_content"]`, which the server honours. Setting, in the model entry:
+
+   ```yaml
+       api: openai-responses
+       models:
+         - id: deepseek-v4.1-flash
+           reasoning: true
+           input: [text]
+           contextWindow: 131072
+           maxTokens: 32768
+           compat: { streamFirstEventTimeoutMs: 1800000, streamIdleTimeoutMs: 1800000 }
+   ```
+
+2. **A DNS name or a Tailscale address** (`baseUrl: http://<host>:8080/v1`, with `listen.http` on that interface). Why: off the local host omp waits at most 300 s for headers and for its first progress event, and its idle timeout of 300 s goes on. Headers come at once and the usage keep-alive chunk counts as progress, but only while omp sends `include_usage`; without it the keep-alives are SSE comments, which omp drops, and a queue wait plus prefill over 300 s ends the Request, whose retry then prefills again. Setting: the same `compat: { streamFirstEventTimeoutMs: 1800000, streamIdleTimeoutMs: 1800000 }` on the model (or the two `PI_*` variables).
+
+### openai Python SDK
+
+The defaults suffice: the SDK's read timeout (600 s, connect 5 s) also bounds the time to headers, and every byte resets it, the SSE comments and the non-streaming whitespace bytes included. Two retries on 408, 409, 429, 5xx and connection errors, honouring `Retry-After`. A timeout before the headers is retried, and the retry prefills the prompt again.
+
+```python
+import os
+from openai import OpenAI
+
+client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key=os.environ.get("TTIOM_API_KEY", "none"))
+
+stream = client.chat.completions.create(
+    model="deepseek-v4.1-flash",
+    messages=[{"role": "user", "content": "Name three prime numbers."}],
+    reasoning_effort="high",
+    stream=True,
+    stream_options={"include_usage": True},
+)
+for chunk in stream:
+    if chunk.choices:
+        delta = chunk.choices[0].delta
+        print(getattr(delta, "reasoning_content", None) or delta.content or "", end="")
+    elif chunk.usage:
+        print("\n", chunk.usage)
+
+response = client.responses.create(
+    model="deepseek-v4.1-flash",
+    input="Name three prime numbers.",
+    reasoning={"effort": "low"},
+)
+print(response.output_text, response.usage)
+```
+
+### curl
+
+With `--fake-backend` as the engine the text is random bytes; the shapes are as shown. Each example's comment gives the status it gets.
+
+```sh
+curl -s http://127.0.0.1:8080/health   # 200 when ready, 503 otherwise
+```
+
+```json
+{"status":"ready","sessions":1,"running":0,"queued":0}
+```
+
+```sh
+curl -s http://127.0.0.1:8080/v1/models -H "Authorization: Bearer $TTIOM_API_KEY"   # 200
+```
+
+```json
+{"object":"list","data":[{"id":"deepseek-v4.1-flash","object":"model","created":1795345628,"owned_by":"ttiom"}]}
+```
+
+Non-streaming Chat Completions, in chat mode:
+
+```sh
+curl -s http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $TTIOM_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Hello"}],"thinking":{"type":"disabled"},"max_tokens":64}'   # 200
+```
+
+```json
+{"id":"chatcmpl-…","object":"chat.completion","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! How can I help?","refusal":null},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":8,"total_tokens":17,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
+```
+
+Streaming Chat Completions, in thinking mode, with usage:
+
+```sh
+curl -sN http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $TTIOM_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"Hello"}],"reasoning_effort":"low","max_tokens":64,"stream":true,"stream_options":{"include_usage":true}}'   # 200
+```
+
+```
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"The user"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{"content":"Hello!"},"logprobs":null,"finish_reason":null}],"usage":null}
+
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}],"usage":null}
+
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12,"total_tokens":72,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":5}}}
+
+data: [DONE]
+```
+
+Streaming Responses:
+
+```sh
+curl -sN http://127.0.0.1:8080/v1/responses -H "Authorization: Bearer $TTIOM_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4.1-flash","input":"Hello","reasoning":{"effort":"none"},"max_output_tokens":64,"stream":true}'   # 200
+```
+
+```
+event: response.created
+data: {"type":"response.created","sequence_number":0,"response":{"id":"resp_…","object":"response","status":"in_progress",…}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","sequence_number":1,"response":{…}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","sequence_number":2,"output_index":0,"item":{"id":"msg_…","type":"message","status":"in_progress","role":"assistant","content":[]}}
+
+event: response.content_part.added
+data: {"type":"response.content_part.added","sequence_number":3,"item_id":"msg_…","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","sequence_number":4,"item_id":"msg_…","output_index":0,"content_index":0,"delta":"Hello!","logprobs":[]}
+
+event: response.output_text.done
+…
+event: response.content_part.done
+…
+event: response.output_item.done
+…
+event: response.completed
+data: {"type":"response.completed","sequence_number":8,"response":{"id":"resp_…","status":"completed",…,"usage":{"input_tokens":9,"output_tokens":3,"total_tokens":12,…}}}
+```
+
+Counting a Responses input:
+
+```sh
+curl -s http://127.0.0.1:8080/v1/responses/input_tokens -H "Authorization: Bearer $TTIOM_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-v4.1-flash","input":"Hello"}'   # 200
+```
+
+```json
+{"object":"response.input_tokens","input_tokens":101}
+```
+
+An unknown model:
+
+```sh
+curl -s http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $TTIOM_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"model":"gpt-4o","messages":[{"role":"user","content":"Hello"}]}'   # 404
+```
+
+```json
+{"error":{"message":"The model `gpt-4o` does not exist or you do not have access to it.","type":"invalid_request_error","param":"model","code":"model_not_found"}}
+```
+
+Over HTTPS, with the self-signed pair of § TLS and API keys:
+
+```sh
+curl -s --cacert server.crt https://127.0.0.1:8443/health   # 200 when ready
+```
+
+## Troubleshooting
+
+- **Client timeouts.** A local Chat Completions client needs none (§ Clients). A client that gives up before the output starts usually has a timeout on headers or between events shorter than the queue wait plus prefill; omp off the local host needs the settings of § omp, in either mode. A client timeout before headers makes the SDKs retry, and the retry prefills again.
+- **Long prefill.** The engine prefills ≈ 128 tokens/s at 1 Session (decode ≈ 10 tokens/s), so a 45k-token prompt takes ≈ 350 s before the first token, and a full 131,072-token context ≈ 17 min. The `access` line's `prefill_ms` and `prompt_tokens` show it.
+- **Every Request prefills its whole prompt again.** There is no KV reuse yet: each Request of a Conversation runs its full history through prefill, so turns get slower as the Conversation grows. Compact the Conversation (`/v1/responses/compact`, or the harness's own compaction) when the prefill gets too long.
+- **429 `rate_limit_exceeded`** with `Retry-After: 10`: `queue.max` Requests already wait. Raise `queue.max`, or run more Sessions (`engine.set` `sessions=N`, within the device's memory).
+- **503 `engine_restarting`:** the engine is restarting after a failure (see `engine_exit` and its `cause`, and the `engine` lines before it), the server is shutting down, or the engine failed for good (`/health` `failed`, an `error` line). Clients retry after `Retry-After`.
+- **503 `server_is_overloaded`:** a Request waited longer than `queue.timeout_s`, or an HTTP connection came over `limits.connections` (`Retry-After: 1`). On the HTTPS listener a connection over `limits.connections` is closed before the TLS handshake, with no 503: clients see a connection error, which they retry. The `access` line still says 503.
+- **A busy device lock:** device-run exits 75 and the server restarts the engine with backoff (`engine_exit` with `exit` 75, `restart`); `/health` stays `restarting` while another device job holds the lock. The lock is `$TTIOM_LOCK_DIR/device.lock`; the server's own engine holds it as long as it runs, so a second server on the same card never gets ready.
+- **400 `context_length_exceeded`:** the rendered prompt has `context_length` tokens or more (the message gives L and N). Shorten or compact the Conversation, or start the engine with a larger `context_length` (at most 131072). In a stream whose headers were already sent (a parked Request), it arrives in-stream.
+- **No log line for a Request:** `log.access` off, or the client disconnected before its headers were complete. `log.level=debug` and `log.traffic=http` show more; `log.traffic=all` shows every engine line.
+
+## Limits
+
+- **Connections:** `limits.connections` (128) across both listeners; the next one gets 503 `server_is_overloaded` (HTTP) or is closed (HTTPS).
+- **HTTP:** a header block of at most 64 KiB and 100 fields (431); headers within `limits.header_timeout_s`, the body at 16 KiB/s or more (408); a body of at most `limits.body_bytes` (413), valid UTF-8 (400); keep-alive connections idle up to `limits.idle_timeout_s`; writes within `limits.send_timeout_s`. HTTP/1.1 with keep-alive, chunked bodies and `Expect: 100-continue`.
+- **Queue:** `queue.max` (64) waiting Requests (429 above it), optionally `queue.timeout_s`; `/v1/responses/input_tokens` counts are outside it.
+- **Engine:** `sessions` Requests at once and `context_length` tokens of prompt plus output (from the engine's `ready`; `docs/engine.md`); the `generate` line at most the engine's `input.max_line_bytes` (8 MiB by default); `stop` at most 16 strings; engine output lines at most 1 MiB (longer ones are skipped and logged).
+- **Unsupported** (the 003-SERVER Epic's exclusions): the Anthropic Messages API, legacy `/v1/completions`, embeddings and scoring over HTTP; HTTP/2, WebSocket (426), CORS; `/metrics`; image and audio input, `n` > 1, logprobs, reasoning summaries; stored Responses (`previous_response_id`, background Responses, `GET`/`DELETE`/`cancel`/`input_items`); KV reuse (`cached_tokens` is always 0); constrained decoding for `json_object` and `json_schema` (best effort only); more than one model per server and rate limits per key.

@@ -82,6 +82,16 @@ std::function<std::vector<srv::ListenerSpec>(srv::Log&)> tls_listeners(const Tls
     };
 }
 
+// test_settings() with 5 s header and idle deadlines, for the cases that test neither deadline: the server's
+// handshake deadline is accept + header_timeout, and under CPU load a TLS handshake plus the first request's headers
+// do not fit 0.2 s (003-SERVER/TLS-FIRST-REQUEST-EPIPE-UNDER-LOAD). Teardown interrupts, so this costs no time.
+srv::HttpSettings tls_settings() {
+    auto s = test_settings();
+    s.header_timeout = duration<double>(5);
+    s.idle_timeout = duration<double>(5);
+    return s;
+}
+
 // A verified client gets GET /echo answered within 2 s (retrying while a closing connection holds the slot).
 bool served_soon(const Fixture& f, const Tls& tls) {
     const auto until = Clock::now() + slack(seconds(2));
@@ -153,7 +163,7 @@ TEST_SUITE("tls") {
 
     TEST_CASE("tls: https: GET /nope is HTTP's 404 over a verified connection, keep-alive and ALPN http/1.1") {
         const Tls tls;
-        Fixture f(test_settings(), {}, tls_listeners(tls, true));
+        Fixture f(tls_settings(), {}, tls_listeners(tls, true));
         TestClient plain(f.port("http"));
         REQUIRE(plain.send("GET /nope HTTP/1.1\r\nHost: x\r\n\r\n"));
         const auto expected = plain.read_response();
@@ -197,7 +207,7 @@ TEST_SUITE("tls") {
 
     TEST_CASE("tls: both listeners: one request on each, listening and access lines with their schemes") {
         const Tls tls;
-        Fixture f(test_settings(), {}, tls_listeners(tls, true));
+        Fixture f(tls_settings(), {}, tls_listeners(tls, true));
         const auto bound = f.server().bound();
         REQUIRE(bound.size() == 2);
         CHECK(bound[0].first == "https");
@@ -236,7 +246,7 @@ TEST_SUITE("tls") {
     TEST_CASE("tls: streaming: 100 SSE events in order then the last-chunk; abort() ends with no last-chunk") {
         const Tls tls;
         Fixture f(
-            test_settings(),
+            tls_settings(),
             [](srv::Router& r) {
                 r.add("GET", "/sse100", [](const srv::Request&, srv::Response& w) {
                     CHECK(w.start_sse());
@@ -281,7 +291,7 @@ TEST_SUITE("tls") {
         const Tls tls;
         Probe waiting, flood;
         Fixture f(
-            test_settings(),
+            tls_settings(),
             [&](srv::Router& r) {
                 add_wait_route(r, waiting);
                 add_flood_route(r, flood);
@@ -467,7 +477,7 @@ TEST_SUITE("tls") {
         {
             Probe probe;
             Fixture f(
-                test_settings(),
+                tls_settings(),
                 [&probe](srv::Router& r) {
                     r.add("GET", "/forever", [&probe](const srv::Request&, srv::Response& w) {
                         w.start_sse();

@@ -404,16 +404,16 @@ TEST_SUITE("tls") {
         Fixture f(s, {}, tls_listeners(tls));
         // Each probe retries while the slot is still held by the connection before it: then the answer is
         // HTTP's plain-text 503, sent before any TLS.
-        const auto until = Clock::now() + slack(seconds(2));
+        const auto until = Clock::now() + slack(seconds(6));  // the silent probes' 4 s, then 2 s for the rest
         const auto busy = [&until](const std::string& got) {
             return got.rfind("HTTP/1.1 503", 0) == 0 && Clock::now() < until;
         };
-        // Best of 3 for the upper bound: under CPU oversubscription a late thread wake-up can push one probe past
-        // it, while the server's own close path takes <= 0.05 ms
-        // (003-SERVER/TLS-SILENT-HANDSHAKE-BOUND-FLAKY-UNDER-LOAD).
+        // Best of up to 8 for the upper bound: under CPU oversubscription a thread's wake-up can be ~1 s late, in
+        // several probes in a row (003-SERVER/TLS-SILENT-HANDSHAKE-BOUND-STILL-FLAKY); a regression is late in all.
+        const auto probe_until = Clock::now() + slack(seconds(4));
         std::string tooks;
         bool in_bound = false;
-        for (int attempt = 0; attempt < 3 && !in_bound;) {
+        for (int attempt = 0; attempt < 8 && !in_bound && Clock::now() < probe_until;) {
             TestClient silent(f.port());
             REQUIRE(silent.connected());
             const auto t0 = Clock::now();
@@ -450,6 +450,7 @@ TEST_SUITE("tls") {
             if (wrong.tls_error().find("wrong version number") != std::string::npos && Clock::now() < until) {
                 continue;  // the plain-text 503 of a busy slot
             }
+            CAPTURE(wrong.tls_error());
             CHECK(wrong.tls_error().find("certificate verify failed") != std::string::npos);
             break;
         }

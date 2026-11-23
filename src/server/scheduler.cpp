@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <sstream>
@@ -150,19 +151,34 @@ struct Scheduler::Impl {
         dispatch();
     }
 
-    // The line pre-check; false: the entry failed.
+    // The line pre-check; false: the entry failed. A generate over the limit only because of its grammar is sent
+    // without it (the grammar is the server's, not the client's).
     bool line_fits(Entry& e, const EngineInfo& engine) {
         std::string line;
+        std::optional<p::Generate> g;
         if (e.is_count) {
             line = p::serialize(p::Request{p::Count{sup.new_id(), e.request.prompt}});
         } else {
-            p::Generate g = e.request;
-            g.id = sup.new_id();
-            line = p::serialize(p::Request{g});
+            g = e.request;
+            g->id = sup.new_id();
+            line = p::serialize(p::Request{*g});
         }
-        const std::int64_t bytes = line_bytes(line);
+        std::int64_t bytes = line_bytes(line);
         if (bytes <= engine.max_line_bytes) {
             return true;
+        }
+        if (g && g->grammar) {
+            g->grammar.reset();
+            const std::int64_t without = line_bytes(p::serialize(p::Request{*g}));
+            if (without <= engine.max_line_bytes) {
+                e.request.grammar.reset();
+                log.warning(
+                    "grammar_fallback",
+                    "the generate line is over the engine's limit with its grammar; it is sent without it",
+                    {{"reason", "line_too_long"}, {"line_bytes", bytes}, {"max_line_bytes", engine.max_line_bytes}});
+                return true;
+            }
+            bytes = without;
         }
         Failure f = failure(Failure::Kind::context_length_exceeded);
         f.line_bytes = bytes;
@@ -255,6 +271,12 @@ struct Scheduler::Impl {
         };
     }
 
+    // A sent generate back into the FIFO by its arrival.
+    void requeue(const EntryPtr& entry) {
+        const auto at = std::find_if(fifo.begin(), fifo.end(), [&](const EntryPtr& x) { return x->seq > entry->seq; });
+        fifo.insert(at, entry);
+    }
+
     EventSink generate_sink(const EntryPtr& entry, std::string id) {
         return [this, entry, id = std::move(id)](EngineEvent&& event) {
             const std::lock_guard lock(mutex);
@@ -265,6 +287,20 @@ struct Scheduler::Impl {
             const bool dropped = e.cancel_sent || e.closed;
             if (const auto* f = std::get_if<p::FinalEvent>(&event)) {
                 running.erase(entry);
+                if (!dropped && f->error && f->error->code == p::ErrorCode::unsupported_grammar && e.request.grammar) {
+                    // Refused at arrival, before admission: the same prompt again without grammar, at its place by
+                    // arrival, with no new count and the engine-end retry budget untouched.
+                    e.request.grammar.reset();
+                    e.phase = Entry::Phase::counted;
+                    e.next_id = sup.new_id();
+                    log.warning(
+                        "grammar_fallback",
+                        f->error->message,
+                        {{"id", e.engine_id}, {"new_id", e.next_id}, {"reason", "unsupported_grammar"}});
+                    requeue(entry);
+                    dispatch();
+                    return;
+                }
                 e.phase = Entry::Phase::done;
                 if (!dropped) {
                     if (f->finish_reason == p::FinishReason::cancel) {  // a cancel the server did not ask for
@@ -286,9 +322,7 @@ struct Scheduler::Impl {
                         "requeued",
                         "the engine ended before admitting the request; it is sent again",
                         {{"id", e.engine_id}, {"new_id", e.next_id}});
-                    const auto at =
-                        std::find_if(fifo.begin(), fifo.end(), [&](const EntryPtr& x) { return x->seq > e.seq; });
-                    fifo.insert(at, entry);
+                    requeue(entry);
                 } else {
                     e.phase = Entry::Phase::done;
                     push(e, failure(Failure::Kind::engine_restarting));

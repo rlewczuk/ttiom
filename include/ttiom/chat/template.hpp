@@ -10,6 +10,7 @@
 #include <utility>
 #include <vector>
 
+#include "ttiom/chat/output_constraint.hpp"
 #include "ttiom/chat/start.hpp"
 #include "ttiom/protocol/request.hpp"
 
@@ -54,12 +55,16 @@ struct Chat {
     int effort = 75;  // 1..100, rendered in thinking mode only
     bool drop_thinking = true;
     ToolChoice tool_choice;
-    bool parallel_tool_calls = true;
     ResponseFormat response_format;
+    // Set when the Request's Output Constraint covers them (the grammar enforces what the prompt then leaves out):
+    // calls: no tool_choice none sentence, forced calls keep the mode and get no DSML opener; json: no JSON-only
+    // sentence, and json_object gets its Response Format block.
+    bool constrain_calls = false, constrain_json = false;
 };
 struct Rendered {
     protocol::Prompt prompt;  // in its parts form
     Start start;
+    std::vector<ConstraintTool> tools;  // every declared tool, in render order, as `invoke name` names it
 };
 struct RenderError : std::invalid_argument {
     RenderError(std::string param, const std::string& message) :

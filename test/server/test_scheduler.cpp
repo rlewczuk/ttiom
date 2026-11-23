@@ -226,8 +226,9 @@ struct Got {
 // One Handle's consumer thread, recording every event with its time.
 class Consumer {
 public:
-    Consumer(Scheduler& s, const std::string& text, bool stream = false) :
-        start_(Clock::now()), handle_(s.submit(gen(text), {stream, nullptr, nullptr})) {
+    Consumer(Scheduler& s, const std::string& text, bool stream = false) : Consumer(s, gen(text), nullptr, stream) {}
+    Consumer(Scheduler& s, p::Generate g, srv::AccessRecord* access, bool stream = false) :
+        start_(Clock::now()), handle_(s.submit(std::move(g), {stream, nullptr, access})) {
         thread_ = std::thread([this] {
             for (;;) {
                 RequestEvent e = handle_.next();
@@ -620,6 +621,98 @@ TEST_SUITE("scheduler") {
                 CHECK(f->kind == Failure::Kind::engine_restarting);
             }
             CHECK(b.sent("generate", "b2").size() == 2);
+        }
+    }
+
+    TEST_CASE("Grammar fallback") {
+        // The fake refuses fb's grammar, and answers fb without one with the scripted tokens.
+        const json refuse{{"when", {{"contains", "fb"}}}, {"refuse_grammar", {{"message", "m"}}}};
+        const json reply{{"when", {{"contains", "fb"}, {"grammar", false}}}, {"tokens", {"x", "y"}}};
+        const json long_a{{"when", {{"contains", "long"}}}, {"prefill_ms", 300}};
+        const auto with_grammar = [](const std::string& text) {
+            p::Generate g = gen(text);
+            g.grammar = "root ::= \"x\"\n";
+            return g;
+        };
+        // Exactly two generates of F with equal prompts, the first with grammar; one count; one warning.
+        const auto check_fallback = [](Bench& b) {
+            const auto fb = b.sent("generate", "fb");
+            REQUIRE(fb.size() == 2);
+            CHECK(fb[0]["req"].contains("grammar"));
+            CHECK(!fb[1]["req"].contains("grammar"));
+            CHECK(fb[0]["req"]["text"] == fb[1]["req"]["text"]);
+            CHECK(fb[0]["req"]["id"] != fb[1]["req"]["id"]);
+            CHECK(b.sent("count", "fb").size() == 1);
+            std::vector<json> w;
+            for (const json& j : b.logs("warning")) {
+                if (j["code"] == "grammar_fallback") {
+                    w.push_back(j);
+                }
+            }
+            REQUIRE(w.size() == 1);
+            CHECK(w[0]["id"] == fb[0]["req"]["id"]);
+            CHECK(w[0]["new_id"] == fb[1]["req"]["id"]);
+            CHECK(w[0]["reason"] == "unsupported_grammar");
+            CHECK(w[0]["message"] == "m");
+            return fb;
+        };
+        SUBCASE("re-sent without grammar, no new count, the scripted reply") {
+            Bench b({script({{"rules", {refuse, reply}}})});
+            b.ready();
+            srv::AccessRecord rec;
+            Consumer f(b.sched(), with_grammar("fb 1"), &rec);
+            const auto g = f.wait();
+            const p::FinalEvent* fin = final_of(g.back());
+            REQUIRE(fin != nullptr);
+            CHECK(fin->finish_reason == p::FinishReason::stop);
+            const auto n = names(g);
+            CHECK(std::count(n.begin(), n.end(), "counted") == 1);
+            check_fallback(b);
+            CHECK(rec.queue_ms.has_value());
+        }
+        SUBCASE("queue.max 1 with the queue full: queue_ms from the first arrival") {
+            Bench b({"sessions=1", script({{"rules", {long_a, refuse, reply}}})}, fast(1));
+            b.ready();
+            Consumer a(b.sched(), "long A");
+            Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
+            srv::AccessRecord rec;
+            Consumer f(b.sched(), with_grammar("fb F"), &rec);
+            Consumer over(b.sched(), "over X");
+            const auto go = over.wait(1s);
+            const Failure* full = failure_of(go.back());
+            REQUIRE(full != nullptr);
+            CHECK(full->kind == Failure::Kind::queue_full);
+            REQUIRE(final_of(a.wait().back()) != nullptr);
+            const auto g = f.wait();
+            REQUIRE(final_of(g.back()) != nullptr);
+            CHECK(final_of(g.back())->finish_reason == p::FinishReason::stop);
+            check_fallback(b);
+            REQUIRE(rec.queue_ms.has_value());
+            // F arrived just after A's 300 ms prefill began: measured from the first arrival, not the re-send.
+            CHECK(*rec.queue_ms >= 250);
+        }
+        SUBCASE("a second Request waiting: the fallback keeps its place ahead of it") {
+            Bench b({"sessions=1", script({{"rules", {long_a, refuse, reply}}})}, fast(2));
+            b.ready();
+            Consumer a(b.sched(), "long A");
+            Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
+            Consumer f(b.sched(), with_grammar("fb F"), nullptr);
+            b.wait_sent("count", "fb");
+            Consumer bb(b.sched(), "beta B");
+            REQUIRE(final_of(f.wait().back()) != nullptr);
+            REQUIRE(final_of(bb.wait().back()) != nullptr);
+            const auto fb = check_fallback(b);
+            const auto beta = b.sent("generate", "beta");
+            REQUIRE(beta.size() == 1);
+            CHECK(fb[1]["t"].get<double>() <= beta[0]["t"].get<double>());
+            // In the engine's stdin order too.
+            std::vector<std::string> order;
+            for (const json& l : b.engine_in()) {
+                if (l.value("type", "") == "generate") {
+                    order.push_back(l["text"]);
+                }
+            }
+            CHECK(order == std::vector<std::string>{"long A", "fb F", "fb F", "beta B"});
         }
     }
 

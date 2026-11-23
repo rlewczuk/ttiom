@@ -17,6 +17,7 @@
 #include "server/log.hpp"
 #include "server/request.hpp"
 #include "server/scheduler.hpp"
+#include "ttiom/chat/output_constraint.hpp"
 #include "ttiom/chat/start.hpp"
 #include "ttiom/protocol/event.hpp"
 #include "ttiom/protocol/request.hpp"
@@ -115,8 +116,9 @@ struct Prepared {
     std::optional<std::set<std::string>> allowed;
     bool single_call = false, json_output = false;
     bool thinking = false;
-    int effort = 0;                      // 50, 75 or 100; 0 in chat mode
-    std::set<std::string> custom_tools;  // names whose calls get no argument deltas
+    int effort = 0;                                    // 50, 75 or 100; 0 in chat mode
+    std::set<std::string> custom_tools;                // names whose calls get no argument deltas
+    std::optional<chat::OutputConstraint> constraint;  // nullopt: no grammar; else generate.grammar is its grammar
 };
 struct Outcome {
     std::optional<Finish> finish;

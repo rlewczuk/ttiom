@@ -389,7 +389,21 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
     }
     const bool forced = choice.kind == ToolChoice::Kind::required || choice.kind == ToolChoice::Kind::named ||
                         (choice.kind == ToolChoice::Kind::allowed && choice.allowed_required);
-    if (forced && thinking) {
+
+    // The Output Constraint's parts (spec § Selection): none after an open prefix; calls with tools declared (after
+    // the allowed_tools filter); json when no unconstrained call can occur.
+    const auto rendered_tool = [&](const Tool& t) {
+        return choice.kind != ToolChoice::Kind::allowed ||
+               std::find(choice.allowed.begin(), choice.allowed.end(), t.name) != choice.allowed.end();
+    };
+    const bool open_prefix = r.messages.back().role == Role::assistant && r.messages.back().prefix;
+    const bool tools_declared = std::any_of(r.tools.begin(), r.tools.end(), rendered_tool);
+    const bool calls_on = config_.get_bool("constraints.tool_calls") && !open_prefix && tools_declared;
+    const bool json_on = config_.get_bool("constraints.response_format") && !open_prefix &&
+                         r.response_format.kind != ResponseFormat::Kind::text &&
+                         (!tools_declared || choice.kind == ToolChoice::Kind::none || calls_on);
+
+    if (forced && thinking && !calls_on) {
         thinking = false;
         log_.write(Level::debug, {{"type", "forced_chat_mode"}, {"id", r.log_id}});
     }
@@ -405,8 +419,8 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
     double temperature = r.temperature.value_or(default_t);
     double top_p = r.top_p.value_or(default_p);
     if (thinking && config_.get_bool("sampling.thinking_overrides")) {
-        temperature = default_t;
-        top_p = std::max(top_p, 0.95);
+        temperature = config_.get_number("sampling.thinking.temperature");
+        top_p = std::max(top_p, config_.get_number("sampling.thinking.min_top_p"));
     }
     if (top_p == 0) {  // the engine takes (0, 1]
         temperature = 0;
@@ -438,8 +452,7 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
     }
     for (const Tool& t : r.tools) {
         // allowed_tools: the prompt lists only the allowed tools; a call outside the set is still caught on output.
-        if (choice.kind != ToolChoice::Kind::allowed ||
-            std::find(choice.allowed.begin(), choice.allowed.end(), t.name) != choice.allowed.end()) {
+        if (rendered_tool(t)) {
             c.tools.push_back(chat_tool(t));
         }
         if (t.custom) {
@@ -465,7 +478,6 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
             break;
     }
     out.single_call = r.parallel_tool_calls == false;
-    c.parallel_tool_calls = !out.single_call;
     switch (r.response_format.kind) {
         case ResponseFormat::Kind::text: break;
         case ResponseFormat::Kind::json_object: c.response_format.kind = chat::ResponseFormat::Kind::json_object; break;
@@ -474,14 +486,57 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
             break;
     }
     out.json_output = r.response_format.kind != ResponseFormat::Kind::text;
+    c.constrain_calls = calls_on;
+    c.constrain_json = json_on;
 
+    chat::Rendered rendered;
     try {
-        chat::Rendered rendered = chat::render(c);
-        g.prompt = std::move(rendered.prompt);
-        out.start = std::move(rendered.start);
+        rendered = chat::render(c);
     } catch (const chat::RenderError& e) {
         return invalid_value(e.param, e.what());
     }
+    g.prompt = std::move(rendered.prompt);
+    out.start = std::move(rendered.start);
+    if (!calls_on && !json_on) {
+        return out;
+    }
+
+    chat::OutputConstraint k;
+    k.reasoning = out.start.kind == chat::Start::Kind::reasoning;
+    if (json_on) {
+        k.json = r.response_format.kind == ResponseFormat::Kind::json_object ? ordered_json{{"type", "object"}}
+                                                                             : std::move(c.response_format.schema);
+    }
+    if (calls_on) {
+        switch (choice.kind) {
+            case ToolChoice::Kind::auto_: k.calls = chat::OutputConstraint::Calls::optional; break;
+            case ToolChoice::Kind::none: k.calls = chat::OutputConstraint::Calls::none; break;
+            case ToolChoice::Kind::required:
+            case ToolChoice::Kind::named: k.calls = chat::OutputConstraint::Calls::required; break;
+            case ToolChoice::Kind::allowed:
+                k.calls = choice.allowed_required ? chat::OutputConstraint::Calls::required
+                                                  : chat::OutputConstraint::Calls::optional;
+                break;
+        }
+    }
+    if (k.calls != chat::OutputConstraint::Calls::none) {
+        // The parser's allowed set, so the grammar admits no call that would come back as text.
+        for (chat::ConstraintTool& t : rendered.tools) {
+            if (!out.allowed || out.allowed->contains(t.name)) {
+                k.tools.push_back(std::move(t));
+            }
+        }
+    }
+    if (k.calls != chat::OutputConstraint::Calls::none && choice.kind == ToolChoice::Kind::named) {
+        k.first_tool = choice.name;
+    }
+    k.single_invoke = out.single_call;
+    try {
+        g.grammar = chat::output_grammar(k);
+    } catch (const std::invalid_argument& e) {
+        return invalid_value(k.json ? "response_format" : "tools", e.what());
+    }
+    out.constraint = std::move(k);
     return out;
 }
 

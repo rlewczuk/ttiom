@@ -533,15 +533,19 @@ void PartsBuilder::tmpl(std::string_view text) {
     }
 }
 
-std::vector<std::string> tool_names(const Item& item) {
-    std::vector<std::string> names;
+std::vector<ConstraintTool> constraint_tools(const Item& item) {
+    std::vector<ConstraintTool> tools;
     if (!truthy(item.msg.tools)) {
-        return names;
+        return tools;
     }
-    for (const ordered_json& f : tools_from_openai_format(item.msg.tools, item.index, item.request_tools_from)) {
-        names.push_back(f["name"].get<std::string>());
+    for (ordered_json& f : tools_from_openai_format(item.msg.tools, item.index, item.request_tools_from)) {
+        ordered_json parameters;
+        if (const auto it = f.find("parameters"); it != f.end()) {
+            parameters = std::move(*it);
+        }
+        tools.push_back(ConstraintTool{f["name"].get<std::string>(), std::move(parameters)});
     }
-    return names;
+    return tools;
 }
 
 void encode(PartsBuilder& out, std::vector<Item> items, Mode mode, int effort, bool drop_thinking) {
@@ -613,24 +617,26 @@ Rendered render(const Chat& chat) {
     // thinking is dropped, the message counts as the last user turn of _drop_thinking_messages, so an in-progress
     // assistant turn after the last real user message loses its reasoning, as encoding.py itself does.
     std::vector<std::string> sentences;
-    if (chat.tool_choice.kind == ToolChoice::Kind::none && has_tools) {
+    if (chat.tool_choice.kind == ToolChoice::Kind::none && has_tools && !chat.constrain_calls) {
         sentences.emplace_back("Do not call any tools in your next reply; answer directly.");
     }
-    if (!chat.parallel_tool_calls && has_tools) {
-        sentences.emplace_back("Call at most one tool in your next reply.");
-    }
-    if (chat.response_format.kind != ResponseFormat::Kind::text) {
+    if (chat.response_format.kind != ResponseFormat::Kind::text && !chat.constrain_json) {
         sentences.emplace_back("Reply with one valid JSON value only, with no other text and no code fences.");
     }
-    if (!sentences.empty()) {
+    // The Response Format block: json_schema's schema; json_object's under the constraint, as DeepSeek's toolkit.
+    ordered_json format_block;
+    if (chat.response_format.kind == ResponseFormat::Kind::json_schema) {
+        format_block = chat.response_format.schema;
+    } else if (chat.response_format.kind == ResponseFormat::Kind::json_object && chat.constrain_json) {
+        format_block = ordered_json{{"type", "json_object"}};
+    }
+    if (!sentences.empty() || !format_block.is_null()) {
         std::string text;
         for (const std::string& s : sentences) {
             text += (text.empty() ? "" : "\n\n") + s;
         }
         Item instructions{Message{Role::system, {Block{Block::Kind::text, std::move(text)}}}};
-        if (chat.response_format.kind == ResponseFormat::Kind::json_schema) {
-            instructions.msg.response_format = chat.response_format.schema;
-        }
+        instructions.msg.response_format = std::move(format_block);
         items.insert(open_prefix ? items.end() - 1 : items.end(), std::move(instructions));
     }
 
@@ -656,28 +662,26 @@ Rendered render(const Chat& chat) {
         }
     }
 
-    // Forced calls: chat mode, and a declared tool.
+    std::vector<ConstraintTool> tools;
+    for (const Item& it : items) {
+        if (it.msg.role == Role::system) {
+            for (ConstraintTool& t : detail::constraint_tools(it)) {
+                tools.push_back(std::move(t));
+            }
+        }
+    }
+
+    // Forced calls: a declared tool; without the call constraint, chat mode and the DSML opener.
     const ToolChoice& choice = chat.tool_choice;
     const bool forced = choice.kind == ToolChoice::Kind::required || choice.kind == ToolChoice::Kind::named;
-    Mode mode = chat.mode;
-    if (forced) {
-        mode = Mode::chat;
-        std::vector<std::string> names;
-        for (const Item& it : items) {
-            if (it.msg.role != Role::system) {
-                continue;
-            }
-            for (std::string& n : detail::tool_names(it)) {
-                names.push_back(std::move(n));
-            }
-        }
-        if (choice.kind == ToolChoice::Kind::required && names.empty()) {
-            throw RenderError("tool_choice", "tool_choice required needs tools");
-        }
-        if (choice.kind == ToolChoice::Kind::named &&
-            std::find(names.begin(), names.end(), choice.name) == names.end()) {
-            throw RenderError("tool_choice", "tool_choice names an undeclared tool: " + choice.name);
-        }
+    const bool opener = forced && !chat.constrain_calls;
+    const Mode mode = opener ? Mode::chat : chat.mode;
+    if (choice.kind == ToolChoice::Kind::required && tools.empty()) {
+        throw RenderError("tool_choice", "tool_choice required needs tools");
+    }
+    if (choice.kind == ToolChoice::Kind::named &&
+        std::none_of(tools.begin(), tools.end(), [&](const ConstraintTool& t) { return t.name == choice.name; })) {
+        throw RenderError("tool_choice", "tool_choice names an undeclared tool: " + choice.name);
     }
 
     if (open_prefix) {
@@ -695,7 +699,7 @@ Rendered render(const Chat& chat) {
     }
 
     Start start{Start::Kind::content, {}};
-    if (forced) {
+    if (opener) {
         out.tmpl("\n\n<｜DSML｜ calls>\n");
         start.kind = Start::Kind::calls;
         if (choice.kind == ToolChoice::Kind::named) {
@@ -708,7 +712,7 @@ Rendered render(const Chat& chat) {
                !p.empty() && p.back() == protocol::Part{protocol::Special{"<think>"}}) {
         start.kind = Start::Kind::reasoning;
     }
-    return Rendered{out.take(), std::move(start)};
+    return Rendered{out.take(), std::move(start), std::move(tools)};
 }
 
 }  // namespace ttiom::chat

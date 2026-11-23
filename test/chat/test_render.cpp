@@ -34,7 +34,6 @@ const Special DSML{"｜DSML｜"};
 const std::string EFFORT_75 =
     "Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n";
 const std::string NO_TOOLS = "Do not call any tools in your next reply; answer directly.";
-const std::string ONE_TOOL = "Call at most one tool in your next reply.";
 const std::string JSON_ONLY = "Reply with one valid JSON value only, with no other text and no code fences.";
 const std::string RESPONSE_FORMAT =
     "\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n";
@@ -166,38 +165,25 @@ TEST_SUITE("render") {
                                  "<｜User｜>Hi<｜System｜>" + NO_TOOLS + "<｜Assistant｜></think>"));
             check_start(r, Start::Kind::content);
         }
-        SUBCASE("parallel_tool_calls false with tools") {
-            chat.messages.insert(chat.messages.begin(), msg(Role::system, "S"));
-            chat.tools = ordered_json::array({weather()});
-            chat.parallel_tool_calls = false;
-            const Rendered r = render(chat);
-            CHECK(
-                prompt(r) == text_parts(
-                                 "<｜begin▁of▁sentence｜><｜System｜>S\n\n" + tools_block({WEATHER_SCHEMA}) +
-                                 "<｜User｜>Hi<｜System｜>" + ONE_TOOL + "<｜Assistant｜></think>"));
-            check_start(r, Start::Kind::content);
-        }
         SUBCASE("json_object") {
             chat.response_format.kind = ResponseFormat::Kind::json_object;
             const Rendered r = render(chat);
             CHECK(prompt(r) == parts({BOS, USER, "Hi", SYSTEM, JSON_ONLY, ASSISTANT, END_THINK}));
             check_start(r, Start::Kind::content);
         }
-        SUBCASE("none and parallel_tool_calls without tools add nothing") {
+        SUBCASE("none without tools adds nothing") {
             chat.tool_choice.kind = ToolChoice::Kind::none;
-            chat.parallel_tool_calls = false;
             const Rendered r = render(chat);
             CHECK(prompt(r) == parts({BOS, USER, "Hi", ASSISTANT, END_THINK}));
             check_start(r, Start::Kind::content);
         }
     }
 
-    TEST_CASE("all three turn instructions with a json_schema block") {
+    TEST_CASE("both turn instructions with a json_schema block") {
         Chat chat;
         chat.mode = Mode::thinking;
         chat.tools = ordered_json::array({weather()});
         chat.tool_choice.kind = ToolChoice::Kind::none;
-        chat.parallel_tool_calls = false;
         chat.response_format.kind = ResponseFormat::Kind::json_schema;
         chat.response_format.schema =
             ordered_json::parse(R"({"type": "object", "properties": {"a": {"type": "integer"}}})");
@@ -207,7 +193,7 @@ TEST_SUITE("render") {
             prompt(r) ==
             text_parts(
                 "<｜begin▁of▁sentence｜><｜System｜>" + EFFORT_75 + "S\n\n" + tools_block({WEATHER_SCHEMA}) +
-                "<｜User｜>Hi<｜System｜>" + NO_TOOLS + "\n\n" + ONE_TOOL + "\n\n" + JSON_ONLY + RESPONSE_FORMAT +
+                "<｜User｜>Hi<｜System｜>" + NO_TOOLS + "\n\n" + JSON_ONLY + RESPONSE_FORMAT +
                 R"({"type": "object", "properties": {"a": {"type": "integer"}}})" + "<｜Assistant｜><think>"));
         check_start(r, Start::Kind::reasoning);
     }
@@ -488,6 +474,112 @@ TEST_SUITE("errors") {
         CHECK(param_of(chat) == "tool_choice");
         chat.tool_choice.name = "wx::get_weather";
         CHECK(param_of(chat) == "tool_choice");
+    }
+
+    TEST_CASE("constrain_calls: no none sentence, forced calls keep thinking mode without an opener") {
+        Chat chat;
+        chat.mode = Mode::thinking;
+        chat.tools = ordered_json::array({weather()});
+        chat.messages = {msg(Role::system, "S"), msg(Role::user, "Hi")};
+        chat.constrain_calls = true;
+        const std::string thinking = "<｜begin▁of▁sentence｜><｜System｜>" + EFFORT_75 + "S\n\n" +
+                                     tools_block({WEATHER_SCHEMA}) + "<｜User｜>Hi<｜Assistant｜><think>";
+
+        chat.tool_choice.kind = ToolChoice::Kind::none;
+        Rendered r = render(chat);
+        CHECK(prompt(r) == text_parts(thinking));
+        check_start(r, Start::Kind::reasoning);
+
+        chat.tool_choice.kind = ToolChoice::Kind::required;
+        r = render(chat);
+        CHECK(prompt(r) == text_parts(thinking));
+        check_start(r, Start::Kind::reasoning);
+
+        chat.tool_choice = ToolChoice{ToolChoice::Kind::named, "get_weather"};
+        r = render(chat);
+        CHECK(prompt(r) == text_parts(thinking));
+        check_start(r, Start::Kind::reasoning);
+
+        chat.mode = Mode::chat;
+        r = render(chat);
+        CHECK(
+            prompt(r) == text_parts(
+                             "<｜begin▁of▁sentence｜><｜System｜>S\n\n" + tools_block({WEATHER_SCHEMA}) +
+                             "<｜User｜>Hi<｜Assistant｜></think>"));
+        check_start(r, Start::Kind::content);
+
+        // The forced-call errors stay.
+        chat.tool_choice.name = "get_time";
+        CHECK(param_of(chat) == "tool_choice");
+        chat.tools = ordered_json::array();
+        chat.tool_choice.kind = ToolChoice::Kind::required;
+        CHECK(param_of(chat) == "tool_choice");
+    }
+
+    TEST_CASE("constrain_json: no JSON sentence; the Response Format block on an empty system message") {
+        Chat chat;
+        chat.mode = Mode::chat;
+        chat.messages = {msg(Role::user, "Hi")};
+        chat.constrain_json = true;
+
+        chat.response_format.kind = ResponseFormat::Kind::json_object;
+        Rendered r = render(chat);
+        // encoding.py's system message: its content (empty), then "\n\n## Response Format:…" and the schema.
+        CHECK(
+            prompt(r) ==
+            text_parts("<｜begin▁of▁sentence｜><｜User｜>Hi<｜System｜>\n\n## Response Format:\n\nYou MUST "
+                       "strictly adhere to the following schema to reply:\n{\"type\": \"json_object\"}"
+                       "<｜Assistant｜></think>"));
+        check_start(r, Start::Kind::content);
+
+        chat.response_format = {
+            ResponseFormat::Kind::json_schema,
+            ordered_json::parse(R"({"type": "object", "properties": {"a": {"type": "integer"}}})")};
+        r = render(chat);
+        CHECK(
+            prompt(r) ==
+            text_parts(
+                "<｜begin▁of▁sentence｜><｜User｜>Hi<｜System｜>" + RESPONSE_FORMAT +
+                R"({"type": "object", "properties": {"a": {"type": "integer"}}})" + "<｜Assistant｜></think>"));
+
+        // With tools and none, the none sentence stays unless the calls are constrained too.
+        chat.tools = ordered_json::array({weather()});
+        chat.tool_choice.kind = ToolChoice::Kind::none;
+        r = render(chat);
+        CHECK(
+            prompt(r) ==
+            text_parts(
+                "<｜begin▁of▁sentence｜><｜System｜>\n\n" + tools_block({WEATHER_SCHEMA}) + "<｜User｜>Hi<｜System｜>" +
+                NO_TOOLS + RESPONSE_FORMAT + R"({"type": "object", "properties": {"a": {"type": "integer"}}})" +
+                "<｜Assistant｜></think>"));
+    }
+
+    TEST_CASE("Rendered::tools: every declared tool in render order, qualified, with its parameters") {
+        Chat chat;
+        chat.mode = Mode::chat;
+        ordered_json wx = weather();
+        wx["namespace"] = "wx";
+        ordered_json bare = ordered_json::parse(R"({"type": "function", "function": {"name": "now"}})");
+        chat.tools = ordered_json::array({wx, bare});
+        Message system = msg(Role::system, "S");
+        system.tools = ordered_json::array(
+            {ordered_json::parse(R"({"type": "function", "function": {"name": "sys", "parameters": {"type": "object",)"
+                                 R"( "properties": {"q": {"type": "string"}}}}})")});
+        chat.messages = {system, msg(Role::user, "Hi")};
+        const Rendered r = render(chat);
+        REQUIRE(r.tools.size() == 3);
+        CHECK(r.tools[0].name == "sys");
+        CHECK(
+            r.tools[0].parameters ==
+            ordered_json::parse(R"({"type": "object", "properties": {"q": {"type": "string"}}})"));
+        CHECK(r.tools[1].name == "wx::get_weather");
+        CHECK(r.tools[1].parameters == ordered_json::parse(R"({"type": "object"})"));
+        CHECK(r.tools[2].name == "now");
+        CHECK(r.tools[2].parameters.is_null());
+
+        chat.tools = ordered_json::array();
+        chat.messages = {msg(Role::user, "Hi")};
+        CHECK(render(chat).tools.empty());
     }
 
     TEST_CASE("effort outside 1..100") {

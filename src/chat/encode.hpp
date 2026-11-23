@@ -42,7 +42,8 @@ struct Item {
 void encode(PartsBuilder& out, std::vector<Item> items, Mode mode, int effort, bool drop_thinking);
 protocol::Parts encode_messages(const std::vector<Message>& messages, Mode mode, int effort, bool drop_thinking);
 
-// The qualified names (ns::name) tools_from_openai_format gives the item's tools. Throws RenderError.
-std::vector<std::string> tool_names(const Item& item);
+// The item's tools as tools_from_openai_format gives them: qualified name (ns::name) and parameters (null when
+// absent). Throws RenderError.
+std::vector<ConstraintTool> constraint_tools(const Item& item);
 
 }  // namespace ttiom::chat::detail

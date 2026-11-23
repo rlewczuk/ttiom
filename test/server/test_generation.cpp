@@ -13,6 +13,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -531,16 +532,30 @@ TEST_SUITE("generation") {
             CHECK(u.ok(r).generate.temperature == 1.0);
             CHECK(u.ok(r).generate.top_p == 1.0);
         }
-        SUBCASE("thinking mode with sampling.thinking_overrides") {
+        SUBCASE("thinking mode with sampling.thinking_overrides: the defaults") {
             const Unit u({"defaults.temperature=0.6"});
             gen::Request r = req();
             r.thinking = true;
             r.temperature = 0.3;
             r.top_p = 0.5;
-            CHECK(u.ok(r).generate.temperature == 0.6);
+            CHECK(u.ok(r).generate.temperature == 1.0);
             CHECK(u.ok(r).generate.top_p == 0.95);
             r.top_p = 0.97;
             CHECK(u.ok(r).generate.top_p == 0.97);
+        }
+        SUBCASE("thinking mode with sampling.thinking.temperature and min_top_p") {
+            const Unit u(
+                {"sampling.thinking.temperature=0.6", "sampling.thinking.min_top_p=0.9", "defaults.temperature=0.3"});
+            gen::Request r = req();
+            r.thinking = true;
+            r.temperature = 1.5;
+            r.top_p = 0.5;
+            CHECK(u.ok(r).generate.temperature == 0.6);
+            CHECK(u.ok(r).generate.top_p == 0.9);
+            r.top_p = 0.97;
+            CHECK(u.ok(r).generate.top_p == 0.97);
+            r.temperature.reset();
+            CHECK(u.ok(r).generate.temperature == 0.6);
         }
         SUBCASE("thinking mode without the override") {
             const Unit u({"sampling.thinking_overrides=false"});
@@ -595,27 +610,43 @@ TEST_SUITE("generation") {
         }
         SUBCASE("none") {
             r.tool_choice.kind = gen::ToolChoice::Kind::none;
-            const auto pr = u.ok(r);
+            auto pr = u.ok(r);
             CHECK(pr.allowed == std::set<std::string>{});
+            CHECK(prompt_text(pr).find("Do not call any tools") == std::string::npos);
+            pr = Unit({"constraints.tool_calls=false"}).ok(r);
             CHECK(prompt_text(pr).find("Do not call any tools") != std::string::npos);
         }
-        SUBCASE("required") {
+        SUBCASE("required: thinking kept under the constraint, chat mode with the opener without it") {
             r.tool_choice.kind = gen::ToolChoice::Kind::required;
-            const auto pr = u.ok(r);
+            r.thinking = true;
+            auto pr = u.ok(r);
+            CHECK(pr.thinking);
+            CHECK(pr.effort == 75);
+            CHECK(effort_line(pr) == 75);
+            CHECK(pr.generate.max_tokens == 65536);
+            CHECK(!pr.allowed);
+            CHECK(pr.start.kind == ttiom::chat::Start::Kind::reasoning);
+            CHECK(prompt_text(pr).ends_with("<｜Assistant｜><think>"));
+            CHECK(u.buf.text().find("forced_chat_mode") == std::string::npos);
+
+            Unit off({"constraints.tool_calls=false"});
+            pr = off.ok(r);
             CHECK(!pr.thinking);
             CHECK(!effort_line(pr));
             CHECK(pr.generate.max_tokens == 8192);
-            CHECK(!pr.allowed);
             CHECK(pr.start.kind == ttiom::chat::Start::Kind::calls);
-            CHECK(prompt_text(pr).ends_with("<｜DSML｜ calls>\n"));
-            CHECK(u.buf.text().find("forced_chat_mode") != std::string::npos);
+            CHECK(prompt_text(pr).ends_with("</think>\n\n<｜DSML｜ calls>\n"));
+            CHECK(off.buf.text().find("forced_chat_mode") != std::string::npos);
         }
         SUBCASE("named") {
             r.tool_choice.kind = gen::ToolChoice::Kind::named;
             r.tool_choice.name = "g";
-            const auto pr = u.ok(r);
-            CHECK(!pr.thinking);
+            auto pr = u.ok(r);
+            CHECK(pr.thinking);
             CHECK(pr.allowed == std::set<std::string>{"g"});
+            CHECK(pr.start.kind == ttiom::chat::Start::Kind::reasoning);
+            pr = Unit({"constraints.tool_calls=false"}).ok(r);
+            CHECK(!pr.thinking);
             CHECK(pr.start.kind == ttiom::chat::Start::Kind::invoke);
             CHECK(pr.start.tool == "g");
             CHECK(prompt_text(pr).ends_with("<｜DSML｜ invoke name=\"g\">\n"));
@@ -629,6 +660,9 @@ TEST_SUITE("generation") {
             CHECK(pr.start.kind == ttiom::chat::Start::Kind::reasoning);
             r.tool_choice.allowed_required = true;
             pr = u.ok(r);
+            CHECK(pr.thinking);
+            CHECK(pr.start.kind == ttiom::chat::Start::Kind::reasoning);
+            pr = Unit({"constraints.tool_calls=false"}).ok(r);
             CHECK(!pr.thinking);
             CHECK(pr.start.kind == ttiom::chat::Start::Kind::calls);
         }
@@ -675,13 +709,169 @@ TEST_SUITE("generation") {
         CHECK(!u.ok(r).single_call);
         r.parallel_tool_calls = false;
         CHECK(u.ok(r).single_call);
-        CHECK(prompt_text(u.ok(r)).find("Call at most one tool") != std::string::npos);
+        CHECK(prompt_text(u.ok(r)).find("Call at most one tool") == std::string::npos);
         CHECK(!u.ok(r).json_output);
         r.response_format.kind = gen::ResponseFormat::Kind::json_schema;
         r.response_format.schema = ordered_json::parse(R"({"type": "object", "required": ["z", "a"]})");
         const auto pr = u.ok(r);
         CHECK(pr.json_output);
         CHECK(prompt_text(pr).find(R"({"type": "object", "required": ["z", "a"]})") != std::string::npos);
+    }
+
+    TEST_CASE("constraint selection") {
+        using K = ttiom::chat::OutputConstraint;
+        using Calls = K::Calls;
+        const Unit u;
+        const ordered_json params =
+            ordered_json::parse(R"({"type": "object", "properties": {"k": {"type": "string"}}})");
+        const ttiom::chat::ConstraintTool f{"f", params}, g{"g", params};
+        const ordered_json schema =
+            ordered_json::parse(R"({"type": "object", "properties": {"a": {"type": "integer"}}})");
+        const auto with_tools = [](gen::ToolChoice::Kind kind) {
+            gen::Request r = req();
+            r.tools = {tool("f"), tool("g")};
+            r.tool_choice.kind = kind;
+            return r;
+        };
+        const auto none = [&](const Unit& unit, const gen::Request& r) {
+            const auto pr = unit.ok(r);
+            CHECK(!pr.constraint);
+            CHECK(!pr.generate.grammar);
+            CHECK(json::parse(p::serialize(p::Request{pr.generate})).count("grammar") == 0);
+        };
+        const auto expect = [&](const Unit& unit, const gen::Request& r, const K& want) {
+            const auto pr = unit.ok(r);
+            REQUIRE(pr.constraint);
+            const K& got = *pr.constraint;
+            CHECK(got.reasoning == want.reasoning);
+            CHECK(got.json == want.json);
+            CHECK(got.calls == want.calls);
+            REQUIRE(got.tools.size() == want.tools.size());
+            for (std::size_t i = 0; i < want.tools.size(); ++i) {
+                CHECK(got.tools[i].name == want.tools[i].name);
+                CHECK(got.tools[i].parameters == want.tools[i].parameters);
+            }
+            CHECK(got.first_tool == want.first_tool);
+            CHECK(got.single_invoke == want.single_invoke);
+            CHECK(pr.generate.grammar == ttiom::chat::output_grammar(want));
+        };
+
+        SUBCASE("no tools, no format: no grammar, thinking and chat") {
+            none(u, req());
+            none(u, chat_req("Hi"));
+        }
+        SUBCASE("tools: auto in thinking and chat mode") {
+            gen::Request r = with_tools(gen::ToolChoice::Kind::auto_);
+            expect(u, r, K{.reasoning = true, .calls = Calls::optional, .tools = {f, g}});
+            r.thinking = false;
+            expect(u, r, K{.calls = Calls::optional, .tools = {f, g}});
+        }
+        SUBCASE("tools: none is content only") {
+            expect(u, with_tools(gen::ToolChoice::Kind::none), K{.reasoning = true});
+        }
+        SUBCASE("tools: required and named") {
+            expect(
+                u,
+                with_tools(gen::ToolChoice::Kind::required),
+                K{.reasoning = true, .calls = Calls::required, .tools = {f, g}});
+            gen::Request r = with_tools(gen::ToolChoice::Kind::named);
+            r.tool_choice.name = "g";
+            expect(u, r, K{.reasoning = true, .calls = Calls::required, .tools = {g}, .first_tool = "g"});
+        }
+        SUBCASE("tools: allowed, auto and required") {
+            gen::Request r = with_tools(gen::ToolChoice::Kind::allowed);
+            r.tool_choice.allowed = {"g"};
+            expect(u, r, K{.reasoning = true, .calls = Calls::optional, .tools = {g}});
+            r.tool_choice.allowed_required = true;
+            expect(u, r, K{.reasoning = true, .calls = Calls::required, .tools = {g}});
+            r.tool_choice.allowed = {};
+            r.tool_choice.allowed_required = false;
+            none(u, r);  // nothing declared after the filter
+        }
+        SUBCASE("parallel_tool_calls false: a single invoke") {
+            gen::Request r = with_tools(gen::ToolChoice::Kind::auto_);
+            r.parallel_tool_calls = false;
+            expect(u, r, K{.reasoning = true, .calls = Calls::optional, .tools = {f, g}, .single_invoke = true});
+        }
+        SUBCASE("json_object and json_schema without tools") {
+            gen::Request r = req();
+            r.response_format.kind = gen::ResponseFormat::Kind::json_object;
+            expect(u, r, K{.reasoning = true, .json = ordered_json{{"type", "object"}}});
+            r.thinking = false;
+            r.response_format = {gen::ResponseFormat::Kind::json_schema, "s", "", schema, false};
+            expect(u, r, K{.json = schema});
+        }
+        SUBCASE("json_schema with tools: auto, none, and with the calls constraint off") {
+            gen::Request r = with_tools(gen::ToolChoice::Kind::auto_);
+            r.response_format = {gen::ResponseFormat::Kind::json_schema, "s", "", schema, false};
+            expect(u, r, K{.reasoning = true, .json = schema, .calls = Calls::optional, .tools = {f, g}});
+            const Unit calls_off({"constraints.tool_calls=false"});
+            none(calls_off, r);  // an unconstrained call could occur
+            r.tool_choice.kind = gen::ToolChoice::Kind::none;
+            expect(calls_off, r, K{.reasoning = true, .json = schema});
+            const Unit json_off({"constraints.response_format=false"});
+            expect(json_off, r, K{.reasoning = true});
+        }
+        SUBCASE("a trailing assistant message: none when open, normal selection when closed") {
+            gen::Request r = with_tools(gen::ToolChoice::Kind::required);
+            r.messages.push_back(msg(gen::Role::assistant, "The answer is"));
+            expect(u, r, K{.reasoning = true, .calls = Calls::required, .tools = {f, g}});
+            r.messages.back().prefix = true;
+            r.tool_choice.kind = gen::ToolChoice::Kind::auto_;
+            r.response_format.kind = gen::ResponseFormat::Kind::json_object;
+            none(u, r);
+        }
+    }
+
+    TEST_CASE("switches off: generate lines equal the fixture") {
+        const Unit u({"constraints.tool_calls=false", "constraints.response_format=false"});
+        const auto with_tools = [](gen::ToolChoice::Kind kind) {
+            gen::Request r = req();
+            r.tools = {tool("f"), tool("g")};
+            r.tool_choice.kind = kind;
+            return r;
+        };
+        std::vector<gen::Request> cases;
+        cases.push_back(req());  // no tools, no format, thinking
+        cases.push_back(chat_req("Hi"));
+        cases.push_back(with_tools(gen::ToolChoice::Kind::auto_));
+        cases.push_back(with_tools(gen::ToolChoice::Kind::none));
+        cases.push_back(with_tools(gen::ToolChoice::Kind::required));
+        cases.back().thinking = true;
+        cases.push_back(with_tools(gen::ToolChoice::Kind::named));
+        cases.back().tool_choice.name = "g";
+        cases.push_back(with_tools(gen::ToolChoice::Kind::allowed));
+        cases.back().tool_choice.allowed = {"g"};
+        cases.push_back(cases.back());
+        cases.back().tool_choice.allowed_required = true;
+        cases.push_back(with_tools(gen::ToolChoice::Kind::auto_));
+        cases.back().parallel_tool_calls = false;
+        cases.push_back(req());
+        cases.back().response_format.kind = gen::ResponseFormat::Kind::json_object;
+        const ordered_json schema =
+            ordered_json::parse(R"({"type": "object", "properties": {"a": {"type": "integer"}}})");
+        cases.push_back(req());
+        cases.back().response_format = {gen::ResponseFormat::Kind::json_schema, "s", "", schema, false};
+        cases.push_back(with_tools(gen::ToolChoice::Kind::auto_));
+        cases.back().response_format = {gen::ResponseFormat::Kind::json_schema, "s", "", schema, false};
+        cases.push_back(with_tools(gen::ToolChoice::Kind::none));
+        cases.back().response_format.kind = gen::ResponseFormat::Kind::json_object;
+        cases.push_back(req("Q"));
+        cases.back().messages.push_back(msg(gen::Role::assistant, "The answer is"));
+        cases.back().messages.back().prefix = true;
+
+        std::string lines;
+        for (std::size_t i = 0; i < cases.size(); ++i) {
+            p::Generate g = u.ok(cases[i]).generate;
+            g.id = "fx-" + std::to_string(i + 1);
+            lines += p::serialize(p::Request{g});  // one line, with its newline
+        }
+        // TTIOM_WRITE_FIXTURE=<path> writes the lines there instead of comparing (regenerating the fixture).
+        if (const char* out = std::getenv("TTIOM_WRITE_FIXTURE")) {  // NOLINT(concurrency-mt-unsafe): read only
+            std::ofstream(out) << lines;
+            return;
+        }
+        CHECK(lines == read_file(std::string(TTIOM_SOURCE_DIR) + "/test/data/server/constraints_off.jsonl"));
     }
 
     TEST_CASE("custom tools, history calls and roles") {
@@ -856,6 +1046,14 @@ TEST_SUITE("generation") {
             "internal_error",
             std::nullopt,
             "The engine rejected the request (bad_request: stop[0]: empty).",
+            std::nullopt);
+        check_body(  // the server's fallback keeps it from clients; were one to reach here, the internal row
+            gen::api_error(final_error(p::ErrorCode::unsupported_grammar, "no")),
+            500,
+            "server_error",
+            "internal_error",
+            std::nullopt,
+            "The engine rejected the request (unsupported_grammar: no).",
             std::nullopt);
         check_body(
             gen::api_error(final_error(p::ErrorCode::unknown, "what")),
@@ -1206,6 +1404,88 @@ TEST_SUITE("generation") {
             CHECK(!s.err_headers_sent);
         }
         CHECK(b.logs("request_error").size() == 3);  // 4xx: info, once each
+    }
+
+    TEST_CASE("generate: a grammar over the line limit is dropped; a prompt too long without it still fails") {
+        // The limit from the lines themselves: between this Request's generate line without and with its grammar.
+        const auto tools_req = [](const std::string& text) {
+            gen::Request r = chat_req(text);
+            r.tools = {tool("f"), tool("g")};
+            return r;
+        };
+        const auto bytes = [](p::Generate g, bool grammar) {
+            g.id = "0123456789-1";  // longer than any id of the Bench's Supervisor
+            if (!grammar) {
+                g.grammar.reset();
+            }
+            return static_cast<std::int64_t>(p::serialize(p::Request{g}).size());
+        };
+        const Unit u;
+        const p::Generate fits = u.ok(tools_req("calls")).generate;
+        REQUIRE(fits.grammar);
+        const std::int64_t limit = bytes(fits, false) + 64;
+        REQUIRE(bytes(fits, true) > limit + 64);
+        const p::Generate over = u.ok(tools_req("calls " + std::string(200, 'y'))).generate;
+
+        Bench b({"input.max_line_bytes=" + std::to_string(limit)});
+        {
+            RecordingSink s;
+            b.g().generate(tools_req("calls"), s, nullptr, nullptr);
+            CHECK(!s.err);
+            CHECK(s.finished);
+            const auto gens = b.sent("generate");
+            REQUIRE(gens.size() == 1);
+            CHECK(!gens[0].contains("grammar"));
+            const auto w = b.warnings("grammar_fallback");
+            REQUIRE(w.size() == 1);
+            CHECK(w[0]["reason"] == "line_too_long");
+            CHECK(w[0]["max_line_bytes"] == limit);
+            CHECK(w[0]["line_bytes"].get<std::int64_t>() > limit);
+            CHECK(!w[0].contains("id"));
+        }
+        {
+            RecordingSink s;
+            b.g().generate(tools_req("calls " + std::string(200, 'y')), s, nullptr, nullptr);
+            REQUIRE(s.err);
+            CHECK(s.err->code == "context_length_exceeded");
+            // The bytes of the line without its grammar.
+            const std::string marker = "a prompt line of ";
+            const auto at = s.err->message.find(marker);
+            REQUIRE(at != std::string::npos);
+            const std::int64_t shown = std::stoll(s.err->message.substr(at + marker.size()));
+            CHECK(shown > limit);
+            CHECK(shown <= bytes(over, false));
+            CHECK(b.sent("generate").size() == 1);
+            CHECK(b.warnings("grammar_fallback").size() == 1);
+        }
+    }
+
+    TEST_CASE("generate: an unsupported_grammar refusal is re-sent without grammar") {
+        Bench b({script(
+            {{"rules",
+              {{{"when", {{"contains", "fb"}}}, {"refuse_grammar", {{"message", "m"}}}},
+               {{"when", {{"contains", "fb"}, {"grammar", false}}}, {"tokens", {"Hello", " there", EOS}}}}}})});
+        gen::Request r = chat_req("fb");
+        r.tools = {tool("f")};  // a grammar: the calls constraint
+        srv::AccessRecord access;
+        RecordingSink s;
+        const gen::Outcome o = b.g().generate(r, s, nullptr, &access);
+        CHECK(s.outputs() == std::vector<std::string>{"C:Hello", "C: there", "F:stop"});
+        CHECK(o.finish == gen::Finish::stop);
+        const auto gens = b.sent("generate");
+        REQUIRE(gens.size() == 2);
+        CHECK(gens[0].contains("grammar"));
+        CHECK(!gens[1].contains("grammar"));
+        CHECK(gens[0]["parts"] == gens[1]["parts"]);
+        CHECK(b.sent("count").size() == 1);
+        const auto w = b.warnings("grammar_fallback");
+        REQUIRE(w.size() == 1);
+        CHECK(w[0]["reason"] == "unsupported_grammar");
+        CHECK(w[0]["id"] == gens[0]["id"]);
+        CHECK(w[0]["new_id"] == gens[1]["id"]);
+        CHECK(access.queue_ms.has_value());
+        CHECK(access.id == gens[1]["id"].get<std::string>());
+        CHECK(access.finish_reason == "stop");
     }
 
     TEST_CASE("generate: queue full and queue.timeout_s") {

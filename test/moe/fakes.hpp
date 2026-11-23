@@ -53,6 +53,7 @@ struct ColdRun {
     std::vector<host::ColdPick> picks;
     int spin_us;
     std::vector<std::pair<int, int>> waves;  // the WaveReads' (after, expert)
+    bool downs_first = false;                // the WaveReads'
 };
 struct ColdWrite {
     int R, first_row, rows;
@@ -149,6 +150,10 @@ struct World {
     // the walk above, except that an expert whose mark is not set is waited for (not on_arrival'd), up to 5 s, then
     // wait() throws std::logic_error "…its landed mark is never set". The reads must land from another thread.
     bool cold_async_waves = false;
+    // FakeCold's walk holds each wave's submit until it next finds a mark not set, or ends, and then submits the held
+    // ones in descending expert id: a layer's wave reads reach MOE out of their ascending order, as two pool
+    // workers' submits can.
+    bool cold_waves_held = false;
     // LoggingHost's landed() returns a mark that is always set (a test's rescue of a hung poll).
     std::atomic<bool> force_landed{false};
     // LoggingHost's wave_read throws std::runtime_error for these, before the Host Cache sees it (a refused read).
@@ -175,6 +180,10 @@ struct World {
     std::vector<float> heat;                                   // set_heat's
     std::vector<placement::Prefetch> host_fill;                // start_fill's
     std::vector<std::vector<std::pair<HostSlot, placement::ExpertRef>>> end_waves_last;  // LoggingHost's end_waves
+    std::vector<std::vector<HostSlot>> end_stream_slots;                                 // LoggingHost's end_stream
+    // LoggingHost's stream_slot and stream_head throw std::logic_error when a class would have more stream slots
+    // out than this (0: unchecked; HostRig sets its MoeOptions::stream_slots).
+    int max_stream_slots = 0;
 };
 
 // FakeHost's slot of (layer, expert): data at layer · 384 + expert into one buffer, cls 0. FakeHost logs
@@ -191,7 +200,8 @@ placement::HostBudget hand_budget(
 
 struct HostRig;
 // The fakes, but make_host gives a LoggingHost: the real HostCache over the rig's DemandReads over its HostReads,
-// logging "touch L E", "lease L E", "demand L E", "wave_read L E", "end_waves <n>", host_check, host_apply to the
+// logging "touch L E", "lease L E", "stream <cls>", "end_stream <n>", "demand L E", "wave_read L E", "end_waves <n>",
+// host_check, host_apply to the
 // World; make_reader gives a reader that logs "reader_submit L E" and submits into the rig's HostReads (not demand);
 // make_cold gives the rig's cold factory's, if set.
 std::unique_ptr<ttiom::moe::Backend> make_backend(World&, HostRig&);

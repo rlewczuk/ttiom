@@ -45,6 +45,9 @@ struct WaveReads {
     std::span<const WaveRead> reads;                       // empty: no slot is reused in this job
     void (*submit)(void* ctx, const WaveRead&) = nullptr;  // on a pool worker, once per read; must not block
     void* ctx = nullptr;
+    // A chunk step's stream (docs/architecture.md § 10.7): a worker claims a down unit before a gate + up one, so a
+    // slot frees as soon as its expert is done. Off: today's order (gate + up first), as 32-row steps keep it.
+    bool downs_first = false;
 };
 
 // The form's CPU job over slot memory: start and wait as ColdExpertFfn's. Each row's experts are summed into y in

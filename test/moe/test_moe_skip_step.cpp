@@ -185,7 +185,7 @@ TEST_SUITE("skip_step") {
         r.rig.world.log.clear();
         r.d.run(Mode::Prefill, 0, kChunk);
         CHECK(r.rig.step->counters().skipped_picks == total.skipped_picks);
-        CHECK(demands(r.rig, 0, offline(1, 2)) == 1);
+        CHECK(r.rig.world.count("wave_read 0 " + std::to_string(offline(1, 2))) == 1);  // streamed (§ 10.7)
     }
 
     TEST_CASE("MOE skip: candidates cold skip Host-resident picks too; renormalised weights") {

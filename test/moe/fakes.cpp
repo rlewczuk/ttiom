@@ -89,7 +89,12 @@ public:
         w_.add("cold_start " + std::to_string(layer));
         times_.start = times_.first_task = w_.now();
         w_.cold_runs.push_back(
-            {.layer = layer, .n_rows = n_rows, .picks = {cold.begin(), cold.end()}, .spin_us = spin_us, .waves = {}});
+            {.layer = layer,
+             .n_rows = n_rows,
+             .picks = {cold.begin(), cold.end()},
+             .spin_us = spin_us,
+             .waves = {},
+             .downs_first = waves.downs_first});
         for (const host::WaveRead& r : waves.reads) {
             w_.cold_runs.back().waves.emplace_back(r.after, r.expert);
         }
@@ -161,9 +166,18 @@ private:
         }
         std::sort(experts.begin(), experts.end());
         experts.erase(std::unique(experts.begin(), experts.end()), experts.end());
+        std::vector<const host::WaveRead*> held;  // World::cold_waves_held's
+        const auto release = [&] {
+            std::sort(held.begin(), held.end(), [](const auto* a, const auto* b) { return a->expert > b->expert; });
+            for (const host::WaveRead* r : held) {
+                waves_.submit(waves_.ctx, *r);
+            }
+            held.clear();
+        };
         for (const int e : experts) {
             const auto p = std::find_if(picks_.begin(), picks_.end(), [e](const auto& q) { return q.expert == e; });
             if (p->landed != nullptr && !p->landed->load(std::memory_order_acquire)) {
+                release();
                 if (async) {
                     const auto give_up = std::chrono::steady_clock::now() + std::chrono::seconds(5);
                     while (!p->landed->load(std::memory_order_acquire) && std::chrono::steady_clock::now() < give_up) {
@@ -182,10 +196,15 @@ private:
             for (const host::WaveRead& r : waves_.reads) {
                 if (r.after == e) {
                     r.mark->store(false);
-                    waves_.submit(waves_.ctx, r);
+                    if (w_.cold_waves_held) {
+                        held.push_back(&r);
+                    } else {
+                        waves_.submit(waves_.ctx, r);
+                    }
                 }
             }
         }
+        release();
     }
 
     World& w_;
@@ -262,9 +281,9 @@ std::unique_ptr<std::atomic<bool>[]> World::all_landed() {
 namespace {
 
 // HOST-CACHE's contract for MOE's calls: logs make_host, set_heat, "start_fill <n>", host_commit, "demand L E",
-// "set_hot L E 0|1", "touch L E", "lease L E", "end_waves <n>", host_check, host_apply; find/state/failed, lease and
-// demand_result from the World; transients and commit's Results as the World scripts them; apply's Decisions into
-// host_applied; a demand of a slot not loading is std::logic_error.
+// "set_hot L E 0|1", "touch L E", "lease L E", "stream <cls>" (giving none), "end_stream <n>", "end_waves <n>",
+// host_check, host_apply; find/state/failed, lease and demand_result from the World; transients and commit's Results as
+// the World scripts them; apply's Decisions into host_applied; a demand of a slot not loading is std::logic_error.
 class FakeHost final : public ttiom::moe::HostSeam {
 public:
     explicit FakeHost(World& w) : w_(w) {}
@@ -347,6 +366,16 @@ public:
         w_.add("lease " + std::to_string(layer) + " " + std::to_string(expert));
         return w_.host_lease(layer, expert);
     }
+    std::optional<HostSlot> stream_slot(std::uint8_t cls) override {  // none: MOE's stream path needs a LoggingHost
+        w_.add("stream " + std::to_string(cls));
+        return std::nullopt;
+    }
+    void stream_head(const HostSlot& s) override {
+        const std::size_t i = fake_index(s);
+        w_.add("stream_head " + std::to_string(i / 384) + " " + std::to_string(i % 384));
+    }
+    void end_stream(std::span<const HostSlot> slots) override { w_.add("end_stream " + std::to_string(slots.size())); }
+    HostCache::Digest resident_digest() const override { return {}; }
     reader::ReadRequest wave_read(const HostSlot&, int, int) const override {
         throw std::logic_error("FakeHost: wave_read");
     }
@@ -490,6 +519,30 @@ public:
         w_.add("lease " + std::to_string(layer) + " " + std::to_string(expert));
         return cache_.lease(layer, expert);
     }
+    std::optional<HostSlot> stream_slot(std::uint8_t cls) override {
+        w_.add("stream " + std::to_string(cls));
+        const std::optional<HostSlot> s = cache_.stream_slot(cls);
+        if (s) {
+            hand_out(*s);
+        }
+        return s;
+    }
+    void stream_head(const HostSlot& s) override {
+        w_.add("stream_head " + name(s));
+        cache_.stream_head(s);
+        hand_out(s);
+    }
+    HostCache::Digest resident_digest() const override { return cache_.resident_digest(); }
+    void end_stream(std::span<const HostSlot> slots) override {
+        w_.add("end_stream " + std::to_string(slots.size()));
+        w_.end_stream_slots.emplace_back(slots.begin(), slots.end());
+        cache_.end_stream(slots);
+        if (w_.max_stream_slots > 0) {
+            for (const HostSlot& s : slots) {
+                --streams_.at(s.cls);
+            }
+        }
+    }
     reader::ReadRequest wave_read(const HostSlot& s, int layer, int expert) const override {
         w_.add("wave_read " + std::to_string(layer) + " " + std::to_string(expert));
         if (w_.refuse_wave_read && w_.refuse_wave_read(layer, expert)) {
@@ -540,10 +593,22 @@ private:
         }
         return out;
     }
+    // A stream slot handed out: its class's outstanding ones never exceed World::max_stream_slots.
+    void hand_out(const HostSlot& s) {
+        if (streams_.size() <= s.cls) {
+            streams_.resize(s.cls + std::size_t{1}, 0);
+        }
+        if (w_.max_stream_slots > 0 && ++streams_[s.cls] > w_.max_stream_slots) {
+            throw std::logic_error(
+                "LoggingHost: more than " + std::to_string(w_.max_stream_slots) + " stream slots of class " +
+                std::to_string(s.cls) + " out");
+        }
+    }
 
     World& w_;
     HostRig& rig_;
     HostCache cache_;
+    std::vector<int> streams_;  // per class: stream slots handed out and not ended
 };
 
 class FakeBackend final : public ttiom::moe::Backend {
@@ -667,6 +732,7 @@ HostRig::HostRig(Setup s) :
     records(std::move(s.records)),
     cold(std::move(s.cold)) {
     reads.set_lanes(64);
+    world.max_stream_slots = s.options.stream_slots;
     world.commit_results = false;
     world.host_fill_loads = std::vector<placement::Prefetch>{};
     if (&inner == &reads) {

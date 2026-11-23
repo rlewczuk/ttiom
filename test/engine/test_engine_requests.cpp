@@ -210,7 +210,11 @@ json check_phase(const json& final_line, const std::string& phase) {
         REQUIRE(p.contains(k));
         CHECK(p.at(k).is_number_unsigned());
     }
-    for (const char* k : {"stall_ms", "demand_queue_ms", "demand_read_ms"}) {  // stall_ms is within cold_ms
+    for (const char* k : {"stream_reads", "stream_bytes", "stream_offline_bytes", "stream_joins"}) {
+        CAPTURE(k);
+        CHECK(p.at(k).is_number_unsigned());
+    }
+    for (const char* k : {"stall_ms", "demand_queue_ms", "demand_read_ms", "stream_stall_ms", "stream_span_ms"}) {
         CAPTURE(k);
         CHECK(p.at(k).is_number());
     }
@@ -1337,6 +1341,12 @@ TEST_SUITE("requests") {
             static ttiom::perf::Totals prefill_step() {
                 ttiom::perf::Totals t;
                 t.stall_ms = 2.5;
+                t.stream_reads = 2;
+                t.stream_bytes = 8192;
+                t.stream_offline_bytes = 8192;
+                t.stream_joins = 1;
+                t.stream_stall_ms = 1.5;
+                t.stream_span_ms = 6.0;
                 t.demand_reads = 3;
                 t.demand_bytes = 12288;
                 t.demand_queue_ms = 0.5;
@@ -1420,6 +1430,16 @@ TEST_SUITE("requests") {
             CHECK(v.get<double>() >= *median / tol);
         };
         const auto check_counts = [](const json& p, std::uint64_t steps, const ttiom::perf::Totals& one) {
+            CHECK(p.at("stream_reads") == one.stream_reads * steps);
+            CHECK(p.at("stream_bytes") == one.stream_bytes * steps);
+            CHECK(p.at("stream_offline_bytes") == one.stream_offline_bytes * steps);
+            CHECK(p.at("stream_joins") == one.stream_joins * steps);
+            CHECK(
+                p.at("stream_stall_ms").get<double>() ==
+                doctest::Approx(one.stream_stall_ms * static_cast<double>(steps)));
+            CHECK(
+                p.at("stream_span_ms").get<double>() ==
+                doctest::Approx(one.stream_span_ms * static_cast<double>(steps)));
             CHECK(p.at("stall_ms").get<double>() == doctest::Approx(one.stall_ms * static_cast<double>(steps)));
             CHECK(p.at("demand_reads") == one.demand_reads * steps);
             CHECK(p.at("demand_bytes") == one.demand_bytes * steps);

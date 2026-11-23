@@ -223,6 +223,19 @@ ttiom_add_test(NAME engine_skip COMMAND test_engine_model --test-case=skip
 # by the case (its three traces 1.4-2.1 MiB each, plus 2.5 MiB of tt-metal's logs per process).
 ttiom_add_test(NAME engine_tier_caps COMMAND test_engine_model --test-case=tier_caps
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# PREFILL-STREAM: the MXFP4 Host Form at a 64 GB cap in Reproducible Mode, a 2,048-token prompt (one chunk step) and
+# 64 greedy tokens, on one drive and on the three Replicas of TTIOM_REPLICA_DIRS (machine.env; the case fails when it
+# is unset): the same ids, the chunk's demand bytes <= 1.02 x its streamed Offline bytes, the resident set unchanged
+# by the chunk. Its fast default checks: moe_step_host's "MOE stream" cases and moe_waves_kernel's stream cases.
+# Run: export TTIOM_TEST_LOCK_WAIT=1800 TTIOM_DEVICE_WAIT=1800; set -a; . .cswd/machine.env; set +a;
+#   TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv scripts/device-run --device --ram --wait 1800 --timeout 1500 --
+#   ctest --preset model -R '^engine_prefill_stream$'
+# Budget: <= 15 min of device time, <= 64 MiB written by the case. 519.1 s (2026-11-23; load 23.5 -> 50.1 from other
+# Workers, I/O full avg60 25.2 -> 0.4, not quiet; one drive 364.1 s, its chunk 107.7 s, stream 1.49 GB/s; three
+# Replicas 153.6 s, chunk 29.3 s, 5.96 GB/s; demand / streamed Offline bytes 1.00 in both; 64 equal ids), 4.4 MiB
+# written (4.0 MiB of it tt-metal's logs).
+ttiom_add_test(NAME engine_prefill_stream COMMAND test_engine_model --test-case=prefill_stream
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^engine_128k$'
 # Keeps the default cap and fill, not run at 16 GiB: its 64 prefill chunks at ≈ 65 s each there (engine_cancel's

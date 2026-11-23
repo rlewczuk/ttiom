@@ -199,6 +199,30 @@ The TTFT, aggregate, KL, top-1 and NLL columns are `n/a` because only `speed` ra
 - Re-run: decode `gain` +0.0828, `noise` 0.1416; prefill `gain` +0.0029, `noise` 0.2441; `beyond_noise` false for both, so |`gain`| ≤ max(`noise`, 0.02). The noise is the load's, not the engine's. No OOM kill; peak RSS 125.2 GiB of the 128 GiB cap in every run. The telemetry's pick rates and SSD bytes are `n/a` until HOST-TIER/PHASE-COUNTERS; demand read 7.65–8.16 ms, queue 1.32–2.16 ms per read.
 - So on a shared machine the gate at the start does not keep a run quiet. Read an `abba` only together with its runs' end load, and re-run when any end load1 is ≥ 16.
 
+## Streaming prefill (`005-SSD-STREAMING/PREFILL-STREAM`)
+
+A chunk step's Offline Experts are read through `prefill.stream_slots` stream slots in ascending id, once each (`docs/architecture.md` § 10.7). Four `ttiom-eval speed` runs (8,192-token prompt, 4 chunks of 2,048, 257 tokens; the fill waited for; no `--cold`), 2026-11-23, build stamp `cf036ce` with `ttiom_dirty` true (the uncommitted fullcheck fixes, so the engine code is this Issue's Round 1 head; Round 2 changed only the fallback of a class with no free reserve slot, which these single-prompt runs do not reach, the 32-row steps' claim order back to gate + up first, and the watchdog's marks), one 660p (`nvme0n1`, `/v/data1`) unless noted, `prefill.stream_slots` "auto". Command (`/v/data2/tmp/prefill-stream-runs.sh` runs all four, `/v/data2/tmp/prefill-stream-read-eff.py <run dir> [--compute-bound T] [--replicas]` computes the figures):
+
+```sh
+uv run --project python ttiom-eval speed --timeout 1350 --cap-gib <N|default> --cores <8|16> --set host.form=<form> \
+    [--set reader.replica_dirs="$TTIOM_REPLICA_DIRS"]
+```
+
+The bound is min(compute-bound rate, chunk tokens × drive rate ÷ the chunk's Offline bytes, averaged over the chunks); the drive rate is the `reader` diag's calibrated rate at start, summed over the drives holding the form's pack. IQ2_XS's compute-bound rate is run (1)'s; MXFP4's is prompt tokens ÷ (prefill wall − `stream_stall_ms`). The span gap is prefill wall − Σ `stream_span_ms` (the time between layers' read spans).
+
+| Run | Form, cap, cores | Drive rate | Prefill tok/s | Bound tok/s | Ratio (≥ 0.8) | demand ÷ Offline bytes | `stream_stall_ms` | `stream_span_ms` | Span gap | Read ms mean (queue) | Decode tok/s | Load, io full avg60 (start → end) |
+|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|--:|:--|
+| (1) | IQ2_XS, default (every Host Variant resident), 8 | 1.29 GB/s | 59.85 | (compute-bound) | — | — (no Offline) | 0 | 0 | — | — | 9.58 | 25.2 → 7.4, 2.2 → 3.1 |
+| (2) | IQ2_XS, 64 GiB, 8 | 1.29 GB/s | 40.84 | 37.74 (disk) | 1.08 | 1.00 (279.2 GB) | 75,357 | 191,950 | 4.3 % | 6.46 (31.8) | 1.83 | 7.4 → 8.4, 3.1 → 7.5 |
+| (3) | MXFP4, 64 GiB, 8 | 1.29 GB/s | 16.79 | 13.96 (disk; compute 93.4) | 1.20 | 1.00 (754.7 GB) | 400,116 | 479,360 | 1.7 % | 11.93 (68.7) | 0.64 | 8.4 → 7.9, 7.5 → 9.9 |
+| (4) | MXFP4, 64 GiB, 16, three Replicas | 1.29 + 4.34 + 1.32 = 6.95 GB/s | 65.63 | 75.34 (disk; compute 157.9) | 0.87 | 1.00 (755.5 GB) | 72,924 | 116,643 | 6.6 % | 8.57 (37.9) | 1.92 | 7.4 → 18.5, 9.6 → 3.0 |
+
+- **Read efficiency:** the measured rates exceed the calibrated ones on the 660p (stream bytes ÷ spans 1.45 GB/s in (2), 1.57 GB/s in (3)), so (2) and (3) lie above their disk bound. Each Offline Expert is read once per chunk: `ssd_demand_bytes` = `stream_bytes` = `stream_offline_bytes`.
+- **Three Replicas (4):** `stream_bytes ÷ stream_span_ms` = 6.48 GB/s = 0.932 × the 6.95 GB/s calibrated sum (≥ 0.85). Bytes per drive 155.1 GB (660p `/v/data1`), 449.1 GB (SN3000 `/`), 151.3 GB (660p `/v/data2`). The SN3000's rate as the reader measured it, 4.25 GB/s, is 2 % below its calibrated 4.34 GB/s: no throttling, no repeat (`spec.md` § Measurements). NVMe temperatures at start 48, 65, 47 °C.
+- **No read-ahead follow-up:** the span gaps (4.3 %, 1.7 %, 6.6 % of the prefill wall) stay under the 10 % that `exclusions.md` sets for capturing read-ahead into the next layer.
+- Memory: every capped run `cap_honoured` true, peak RSS 61.3-62.0 GiB at 64 GiB.
+- Reports: `$TTIOM_DATA_DIR/eval/prefill-stream-run{1,2,3,4}-20261123-*`.
+
 ## Server overhead (`ttiom-eval server-speed`)
 
 `python/src/ttiom/eval/server_speed.py` measures what `build/ttiom-server` adds over the engine driven directly over JSONL (`docs/SERVER.md`, `docs/ENGINE-JSONL.md`):

@@ -148,10 +148,22 @@ struct MoeStep::Impl {
         HostSlot slot;
         int layer, expert;
         std::optional<reader::ReadResult> result;
+        Clock::time_point sent{}, landed{};  // its submit, and its done (before the mark), for the stream's span
     };
     std::vector<WaveSlot> waves;  // the plan's reads by token, then from early_from on the early reads
     std::size_t early_from = 0;
     std::vector<std::pair<HostSlot, placement::ExpertRef>> wave_last;  // each wave slot's last expert, for end_waves
+    // A chunk step's stream (docs/architecture.md § 10.7): per class its stream slots, chained into ascending waves
+    // over a zero heat, returned by end_stream after the layer's wait. The layer's reads are sent in ascending expert
+    // id (the ordered issue): a read made ready is sent by whoever finds it next in order, so nobody waits.
+    std::uint64_t stream_offline = 0;    // the layer's streamed Offline Experts' records, in whole 4 KiB pages
+    std::vector<HostSlot> stream_slots;  // stream_slot's, and in a class that got none the chain heads' (stream_head)
+    std::vector<float> zero_heat;
+    std::vector<std::size_t> issue_order;                       // waves indices by ascending expert
+    std::vector<std::size_t> issue_pos;                         // by waves index: its place in issue_order
+    std::vector<std::optional<reader::ReadRequest>> issue_req;  // by place: a ready read (none: refused)
+    std::unique_ptr<std::atomic<bool>[]> issue_ready;           // by place
+    std::atomic<std::size_t> issue_next{0};  // the first place not sent; changed only while issuing is held
     std::function<void(const dense::MoeInput&, std::span<placement::Tier>, std::span<const std::uint8_t>)>
         skip_observer;
     struct Applied {  // a Promotion MOE applied, until its Result: the Host Cache's duplicate flags follow it
@@ -164,8 +176,10 @@ struct MoeStep::Impl {
     std::map<std::uint32_t, Applied> promotions;
     std::vector<placement::ExpertRef> tick_transients;  // the Host Cache's at the tick: what Tick.transients views
 
-    bool cold_started = false;     // route() (or cold() with overlap off) started the layer's Cold job
-    std::map<int, int> cold_rows;  // per shape: its staging may be non-zero only in rows below this
+    bool cold_started = false;         // route() (or cold() with overlap off) started the layer's Cold job
+    bool streaming = false;            // the layer is a chunk step's: its reads go through the ordered issue
+    std::atomic<bool> issuing{false};  // the ordered issue's send flag
+    std::map<int, int> cold_rows;      // per shape: its staging may be non-zero only in rows below this
     struct Session {
         std::uint32_t number = 0;  // its request sequence number, the trace's session
         bool reset = true;         // a never-reset Session counts as reset once
@@ -271,6 +285,17 @@ struct MoeStep::Impl {
     // docs/architecture.md § 10.3, Fill: the region, the heat copy, then the Policy's fill (a forced placement's:
     // the profile rank over every expert) in bands read in file order, all before ready.
     void prepare_host() {
+        if (options.stream_slots < 2) {
+            throw std::invalid_argument(
+                "MoeStep: stream_slots " + std::to_string(options.stream_slots) + " is below 2");
+        }
+        for (std::size_t c = 0; c < host_budget.classes.size(); ++c) {
+            if (host_budget.classes[c].slots < static_cast<std::uint32_t>(options.stream_slots)) {
+                throw std::runtime_error(
+                    "prefill.stream_slots " + std::to_string(options.stream_slots) + ": Host Cache class " +
+                    std::to_string(c) + " has " + std::to_string(host_budget.classes[c].slots) + " slots");
+            }
+        }
         wave_reader = backend->make_reader();
         host = backend->make_host(host_budget);
         heat = placement::profile_heat(profile, heat_scale);
@@ -308,6 +333,12 @@ struct MoeStep::Impl {
         wave_last.reserve(dims.experts);
         class_leases.assign(std::max<std::size_t>(1, host_budget.classes.size()), 0);
         class_out.assign(class_leases.size(), 0);
+        stream_slots.reserve(class_leases.size() * static_cast<std::size_t>(options.stream_slots));
+        zero_heat.assign(dims.experts, 0.0f);
+        issue_order.reserve(dims.experts);
+        issue_pos.reserve(dims.experts);
+        issue_req.resize(dims.experts);
+        issue_ready = std::make_unique<std::atomic<bool>[]>(dims.experts);
     }
 
     // initial() until the largest layer's slot count no longer grows, each pass on the original budget minus the
@@ -439,6 +470,9 @@ struct MoeStep::Impl {
             results.insert(results.end(), r.begin(), r.end());
             unpin_copies(r);
             const std::vector<placement::Result> h = host->commit();
+            if (options.host_residents) {
+                options.host_residents(host->resident_digest());
+            }
             follow_duplicates(r);
             results.insert(results.end(), h.begin(), h.end());  // both caches' Results reach the next tick
         }
@@ -673,11 +707,14 @@ struct MoeStep::Impl {
         }
     }
 
-    // Steps 5.3-5.4: leases per class in ascending id, their demand reads, then the joins.
-    void lease_and_read(int layer) {
+    // Steps 5.3-5.4: leases per class in ascending id, their demand reads, then the joins. A chunk step leases
+    // nothing: every Offline Expert goes to the stream (§ 10.7), planned with the waves.
+    void lease_and_read(int layer, bool chunk) {
         leased.clear();
         joined.clear();
         rest.clear();
+        streaming = chunk;
+        stream_offline = 0;
         std::fill(class_leases.begin(), class_leases.end(), 0);
         std::fill(class_out.begin(), class_out.end(), 0);
         std::sort(distinct.begin(), distinct.end());
@@ -688,7 +725,9 @@ struct MoeStep::Impl {
             }
             const std::size_t record = (static_cast<std::size_t>(layer) * dims.experts) + e;
             const std::size_t c = host_budget.record_class.empty() ? 0 : host_budget.record_class.at(record);
-            if (class_out.at(c) != 0) {
+            if (chunk || class_out.at(c) != 0) {
+                class_out.at(c) = 1;
+                stream_offline += chunk ? (host->size(layer, e) + 4095) / 4096 * 4096 : 0;  // its read: whole pages
                 rest.push_back(e);
                 continue;
             }
@@ -731,8 +770,13 @@ struct MoeStep::Impl {
     // The chain heads of class c, which leased nothing, for its Offline Experts class_rest (ascending, not empty).
     // A: the heads below class_rest's first, each with its own expert as the first wave. B (none below): the
     // lowest-id head h takes class_rest's first e0 at once (an early read) and h follows in the chain, re-read.
+    // A chunk step whose class got no stream slot takes at most stream_slots heads (A's lowest), and each becomes a
+    // stream slot (stream_head): its lingering hit leaves the map, and end_stream frees it after the layer's wait,
+    // so no streamed expert keeps a map entry and no other lingering slot changes (§ 10.7).
     void head_chains(std::size_t c) {
         const int e0 = class_rest.front();
+        const std::size_t most =
+            streaming ? std::min(class_rest.size(), static_cast<std::size_t>(options.stream_slots)) : dims.experts;
         int h = -1;
         for (const int e : distinct) {  // ascending since lease_and_read
             const Split& x = split[static_cast<std::size_t>(e)];
@@ -740,8 +784,20 @@ struct MoeStep::Impl {
                 continue;
             }
             h = h < 0 ? e : h;
-            if (e < e0) {
+            if (e < e0 && class_first.size() < most) {
                 class_first.push_back({.slot = x.slot, .expert = e});
+            }
+        }
+        if (streaming) {
+            const auto to_stream = [this](const HostSlot& s) {
+                host->stream_head(s);
+                stream_slots.push_back(s);
+            };
+            if (class_first.empty()) {
+                to_stream(split[static_cast<std::size_t>(h)].slot);
+            }
+            for (const Read& r : class_first) {
+                to_stream(r.slot);
             }
         }
         if (!class_first.empty()) {
@@ -765,6 +821,8 @@ struct MoeStep::Impl {
         wave_last.clear();
         early.clear();
         early_from = 0;
+        stream_slots.clear();
+        issue_order.clear();
         if (rest.empty()) {
             return;
         }
@@ -787,10 +845,22 @@ struct MoeStep::Impl {
                     class_rest.push_back(e);
                 }
             }
+            if (streaming) {
+                take_stream(layer, c);
+            }
             if (class_first.empty()) {
+                if (streaming && !has_head(c)) {
+                    throw std::logic_error(
+                        named(layer, class_rest.front()) + ": no reserve slot in its class to stream into");
+                }
                 head_chains(c);
             }
-            moe::plan_waves(class_first, class_rest, layer_heat, holders, plan);
+            moe::plan_waves(
+                class_first,
+                class_rest,
+                streaming ? std::span<const float>(zero_heat).first(dims.experts) : layer_heat,
+                holders,
+                plan);
         }
         for (const moe::Wave& w : plan) {
             split[static_cast<std::size_t>(w.expert)].slot = w.slot;
@@ -804,6 +874,9 @@ struct MoeStep::Impl {
             waves.push_back({.slot = w.slot, .layer = layer, .expert = w.expert, .result = std::nullopt});
             const placement::ExpertRef last{
                 .layer = static_cast<std::uint16_t>(layer), .expert = static_cast<placement::Expert>(w.expert)};
+            if (std::find(stream_slots.begin(), stream_slots.end(), w.slot) != stream_slots.end()) {
+                continue;  // no map entry: end_stream frees it
+            }
             const auto it =
                 std::find_if(wave_last.begin(), wave_last.end(), [&w](const auto& p) { return p.first == w.slot; });
             if (it == wave_last.end()) {
@@ -816,6 +889,41 @@ struct MoeStep::Impl {
         for (const Read& r : early) {
             waves.push_back({.slot = r.slot, .layer = layer, .expert = r.expert, .result = std::nullopt});
         }
+        if (streaming) {
+            issue_order.resize(waves.size());
+            issue_pos.resize(waves.size());
+            for (std::size_t i = 0; i < waves.size(); ++i) {
+                issue_order[i] = i;
+            }
+            std::sort(issue_order.begin(), issue_order.end(), [this](std::size_t a, std::size_t b) {
+                return waves[a].expert < waves[b].expert;
+            });
+            for (std::size_t k = 0; k < issue_order.size(); ++k) {
+                issue_pos[issue_order[k]] = k;
+                issue_ready[k].store(false, std::memory_order_relaxed);
+                issue_req[k].reset();
+            }
+            issue_next.store(0, std::memory_order_relaxed);
+        }
+    }
+
+    // A chunk step's stream slots of class c for its Offline Experts class_rest (ascending): up to stream_slots of
+    // them, each the first wave of its chain, read as the job starts (§ 10.7).
+    void take_stream(int layer, std::size_t c) {
+        const std::size_t want = std::min(class_rest.size(), static_cast<std::size_t>(options.stream_slots));
+        std::size_t k = 0;
+        for (; k < want; ++k) {
+            const std::optional<HostSlot> s = host->stream_slot(static_cast<std::uint8_t>(c));
+            if (!s) {
+                break;
+            }
+            const int e = class_rest[k];
+            split[static_cast<std::size_t>(e)].slot = *s;
+            class_first.push_back({.slot = *s, .expert = e});
+            early.push_back({.slot = *s, .expert = e});
+            stream_slots.push_back(*s);
+        }
+        class_rest.erase(class_rest.begin(), class_rest.begin() + static_cast<std::ptrdiff_t>(k));
     }
 
     // WaveReads::submit, on a pool worker once the wave's after has done its last down block.
@@ -826,8 +934,35 @@ struct MoeStep::Impl {
     // waves[i]'s read: never blocks, never throws. A refused read settles as failed (its mark set), so the job ends
     // and check_reads reports it.
     void submit_read(std::size_t i, std::atomic<bool>& mark) {
-        if (std::optional<reader::ReadRequest> q = take_read(i, mark)) {
+        std::optional<reader::ReadRequest> q = take_read(i, mark);
+        if (streaming) {
+            issue(i, std::move(q));
+        } else if (q) {
             send_read(i, std::move(*q));
+        }
+    }
+
+    // The ordered issue: waves[i]'s read q (none: refused, settled) is ready; then the ready reads are sent in
+    // ascending expert id by whoever holds `issuing`. One that finds it held leaves: the holder checks again after
+    // it lets go (seq_cst on both sides), so a ready read is never left behind. Never blocks.
+    void issue(std::size_t i, std::optional<reader::ReadRequest> q) {
+        const std::size_t k = issue_pos[i];
+        issue_req[k] = std::move(q);
+        issue_ready[k].store(true);
+        const std::size_t n = issue_order.size();
+        while (!issuing.exchange(true)) {
+            std::size_t next = issue_next.load(std::memory_order_relaxed);
+            for (; next < n && issue_ready[next].load(std::memory_order_acquire); ++next) {
+                if (std::optional<reader::ReadRequest>& r = issue_req[next]) {
+                    send_read(issue_order[next], std::move(*r));
+                    r.reset();
+                }
+            }
+            issue_next.store(next, std::memory_order_relaxed);
+            issuing.store(false);
+            if (next >= n || !issue_ready[next].load()) {
+                return;
+            }
         }
     }
 
@@ -850,8 +985,10 @@ struct MoeStep::Impl {
         try {
             q.done = [&v, done](const reader::ReadResult& r) {
                 v.result = r;
+                v.landed = Clock::now();
                 done(r);
             };
+            v.sent = Clock::now();
             wave_reader->submit(std::move(q));
         } catch (...) {
             v.result = kRefusedRead;
@@ -893,7 +1030,7 @@ struct MoeStep::Impl {
             }
             x.needed = true;
         }
-        lease_and_read(in.layer);
+        lease_and_read(in.layer, in.rows > decode_rows);
         MoeCounters layer_n;
         // A computed pick (a router pick that is not skipped, or a stand-in) into the Hot table or the Cold job.
         const auto add = [&](int r, std::int32_t e, float w) {
@@ -995,15 +1132,14 @@ struct MoeStep::Impl {
         // Case B's early reads: wave_read clears the slot's mark before the job can see it (their picks wait on it).
         // They are submitted only once the job has started, so a start that throws leaves none in flight into the
         // slot or into waves: their marks are set again, the slots' bytes untouched.
-        std::vector<std::pair<std::size_t, reader::ReadRequest>> taken;
+        // A chunk step's first stream reads are such early reads too, all sent through the ordered issue.
+        std::vector<std::pair<std::size_t, std::optional<reader::ReadRequest>>> taken;
         taken.reserve(waves.size() - early_from);
         const auto mark_of = [this](std::size_t i) -> std::atomic<bool>& {
             return const_cast<std::atomic<bool>&>(host->landed(waves[i].slot));
         };
         for (std::size_t i = early_from; i < waves.size(); ++i) {
-            if (std::optional<reader::ReadRequest> q = take_read(i, mark_of(i))) {
-                taken.emplace_back(i, std::move(*q));
-            }
+            taken.emplace_back(i, take_read(i, mark_of(i)));
         }
         const int spin = in.step.mode == dense::Mode::Prefill ? -1 : options.decode_spin_us;
         try {
@@ -1014,7 +1150,10 @@ struct MoeStep::Impl {
                 cold_picks,
                 std::span(y).first(valid),
                 spin,
-                wave_reads.empty() ? host::WaveReads{} : host::WaveReads{wave_reads, &submit_wave, this});
+                wave_reads.empty()
+                    ? host::WaveReads{}
+                    : host::WaveReads{
+                          .reads = wave_reads, .submit = &submit_wave, .ctx = this, .downs_first = streaming});
         } catch (...) {
             for (const auto& e : taken) {
                 mark_of(e.first).store(true, std::memory_order_release);
@@ -1022,7 +1161,11 @@ struct MoeStep::Impl {
             throw;
         }
         for (auto& e : taken) {
-            send_read(e.first, std::move(e.second));
+            if (streaming) {
+                issue(e.first, std::move(e.second));
+            } else if (e.second) {
+                send_read(e.first, std::move(*e.second));
+            }
         }
     }
 
@@ -1090,12 +1233,17 @@ struct MoeStep::Impl {
                 const perf::Scope gate(bd(), perf::Part::promotion);
                 c.pause_writes();
             }
+            end_stream();  // first: a failed read below throws, and the stream slots hold no map entry to keep
             check_reads(in.layer);
+            if (streaming) {
+                count_stream(job);
+            }
         } else {
             observe(step);
         }
         host->end_waves(wave_last);  // after every layer's wait: the step's transients become computed (§ 10.3)
         wave_last.clear();
+        end_stream();
         // The staging's rows from `dirty` on are 0. A layer without Cold picks only zeroes what is not 0 yet: zeros
         // after zeros write nothing.
         int& dirty = cold_rows[R];
@@ -1129,10 +1277,16 @@ struct MoeStep::Impl {
     // cold->wait() times. The scans are ~20 µs apart in a decode step, whose job ends one expert's FFN after its last
     // landing, and ~1 ms apart in a chunk or score step, whose wait can be minutes.
     host::JobTimes wait_cold(dense::Mode mode) {
-        const std::size_t n = leased.size() + joined.size();
+        // A 32-row step's early reads (case B) are wave tail as its other waves are; a chunk step's are its first
+        // stream reads.
+        const std::size_t n = leased.size() + joined.size() + (streaming ? early.size() : 0);
         if (n > 0 && options.join_progress) {
             const auto slot = [this](std::size_t i) -> const HostSlot& {
-                return i < leased.size() ? leased[i].slot : joined[i - leased.size()].slot;
+                if (i < leased.size()) {
+                    return leased[i].slot;
+                }
+                i -= leased.size();
+                return i < joined.size() ? joined[i].slot : early[i - joined.size()].slot;
             };
             join_seen.assign(n, 0);
             std::size_t seen = 0;
@@ -1197,6 +1351,33 @@ struct MoeStep::Impl {
                 throw std::runtime_error(named(layer, j.expert) + ": its Host Cache read failed");
             }
         }
+    }
+
+    // The layer's stream slots back to free, unmapped: the chunk displaces nothing (§ 10.7).
+    void end_stream() {
+        if (!stream_slots.empty()) {
+            host->end_stream(stream_slots);
+            stream_slots.clear();
+        }
+    }
+
+    // A chunk-step layer's stream counts (§ Counters): its reads are the layer's waves, all of them stream reads.
+    void count_stream(const host::JobTimes& job) const {
+        perf::Breakdown::StreamLayer n{
+            .reads = waves.size(),
+            .offline_bytes = stream_offline,
+            .joins = joined.size(),
+            .stall_ms = std::chrono::duration<double, std::milli>(job.starved).count()};
+        if (!waves.empty()) {
+            Clock::time_point first = waves.front().sent, last = waves.front().landed;
+            for (const WaveSlot& w : waves) {
+                n.bytes += w.result ? w.result->bytes : 0;
+                first = std::min(first, w.sent);
+                last = std::max(last, w.landed);
+            }
+            n.span_ms = std::chrono::duration<double, std::milli>(last - first).count();
+        }
+        perf::count_stream(bd(), n);
     }
 
     // The Policy's observe and the Usage Profile's count of the pending layer: host-only, so they run while the

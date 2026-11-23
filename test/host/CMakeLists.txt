@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# The synthetic records (RecordModel) and FFN fixture with what they need, for test_hostexp and MOE's
+# The synthetic records (RecordModel, Mxfp4Records) and FFN fixture with what they need, for test_hostexp and MOE's
 # test_moe_waves_kernel.
 add_library(ttiom_host_records OBJECT
         ffn_fixture.cpp
         ffn_fixture.hpp
         meta_gguf.hpp
+        mxfp4_fixture.cpp
+        mxfp4_fixture.hpp
+        ggml/ref_mxfp4.c
+        ggml/ref_mxfp4.h
         record_fixture.cpp
         record_fixture.hpp
         synthetic.hpp
@@ -22,6 +26,7 @@ target_include_directories(ttiom_host_records
 )
 target_link_libraries(ttiom_host_records
     PUBLIC
+        ttiom_devexp_testkit
         libttiom
 )
 
@@ -32,16 +37,12 @@ add_executable(test_hostexp
         main.cpp
         alloc_hook.cpp
         alloc_hook.hpp
-        mxfp4_fixture.cpp
-        mxfp4_fixture.hpp
         test_determinism.cpp
         test_ffn.cpp
         test_hostform.cpp
         test_hostform_mini.cpp
         test_ista.cpp
         host_test.hpp
-        ggml/ref_mxfp4.c
-        ggml/ref_mxfp4.h
         test_kernels.cpp
         test_mxfp4.cpp
         test_mxfp4_model.cpp

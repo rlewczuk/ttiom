@@ -159,6 +159,36 @@ TEST_SUITE("breakdown") {
         CHECK(timed.totals().sum_ms() == 0.0);
     }
 
+    TEST_CASE("stream counts: per layer, counted untimed too, outside sum_ms, in deltas and sums") {
+        Breakdown b(fake(false));
+        ttiom::perf::count_stream(
+            &b, {.reads = 3, .bytes = 300, .offline_bytes = 300, .joins = 1, .stall_ms = 2.5, .span_ms = 7.0});
+        const Totals before = b.totals();
+        ttiom::perf::count_stream(
+            &b, {.reads = 2, .bytes = 200, .offline_bytes = 150, .joins = 0, .stall_ms = 0.5, .span_ms = 4.0});
+        ttiom::perf::count_stream(nullptr, {.reads = 9});
+        const Totals& t = b.totals();
+        CHECK(t.stream_reads == 5);
+        CHECK(t.stream_bytes == 500);
+        CHECK(t.stream_offline_bytes == 450);
+        CHECK(t.stream_joins == 1);
+        CHECK(t.stream_stall_ms == doctest::Approx(3.0));
+        CHECK(t.stream_span_ms == doctest::Approx(11.0));
+        CHECK(t.sum_ms() == 0.0);
+        CHECK(t.demand_reads == 0);  // MOE counts its stream reads as demand reads itself
+        const Totals d = t - before;
+        CHECK(d.stream_reads == 2);
+        CHECK(d.stream_bytes == 200);
+        CHECK(d.stream_offline_bytes == 150);
+        CHECK(d.stream_joins == 0);
+        CHECK(d.stream_stall_ms == doctest::Approx(0.5));
+        CHECK(d.stream_span_ms == doctest::Approx(4.0));
+        const Totals s = d + before;
+        CHECK(s.stream_reads == 5);
+        CHECK(s.stream_offline_bytes == 450);
+        CHECK(s.stream_span_ms == doctest::Approx(11.0));
+    }
+
     TEST_CASE("LatencyHistogram: p50 within 2^(1/64) of the exact median (sample ceil(n/2))") {
         // Values off the bin edges; the exact median is the sorted samples' element ceil(n/2) (1-based).
         const double tol = std::pow(2.0, 1.0 / 64) * (1 + 1e-12);

@@ -94,6 +94,19 @@ public:
     // A reserve slot of the expert's class in reuse order: mapped, transient, its mark cleared, its read not yet
     // submitted; nullopt: none left. std::logic_error if find(layer, expert) returns a slot.
     std::optional<HostSlot> lease(int layer, int expert);
+    // A chunk step's stream slot of class cls (docs/architecture.md § 10.7): the slot lease would take, its map entry
+    // dropped, in state transient but unmapped and in no list, so nothing else leases, reuses or lists it; its mark
+    // cleared, no read submitted (wave_read serves its reads). Counts as a lease for start_fill. nullopt: none left.
+    // std::invalid_argument for a class out of range.
+    std::optional<HostSlot> stream_slot(std::uint8_t cls);
+    // A chunk step's chain head (§ 10.7's fallback when stream_slot gives none): a touched lingering transient, not
+    // pinned, becomes a stream slot: its map entry dropped, out of the transient list, bytes and mark unchanged, so
+    // its own expert is still computed from it and end_stream frees it. std::logic_error for any other slot.
+    void stream_head(const HostSlot&);
+    // After the layer's wait: each stream slot back to free, unmapped, at the back of its class's freed FIFO in the
+    // span's order. Validated first: std::logic_error for a slot not taken by stream_slot or stream_head or named
+    // twice.
+    void end_stream(std::span<const HostSlot> slots);
     // A leased slot: submits its read at demand priority; a loading slot: raises its read (a join). Else
     // std::logic_error.
     void demand(const HostSlot&);
@@ -107,6 +120,12 @@ public:
     // transient, a slot or expert named twice, an expert mapped to a slot not in last.
     void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last);
     void set_hot(int layer, int expert, bool hot);  // the duplicate flag
+    struct Digest {
+        std::uint32_t count = 0;  // resident slots
+        std::uint64_t hash = 0;   // of every resident (layer, expert, class, index), in slot order; no bytes
+        bool operator==(const Digest&) const = default;
+    };
+    Digest resident_digest() const;
     // Landed loads become resident, failed or cancelled ones free, each with its Result; a failed demand or wave
     // read's slot is unmapped and freed, with a warning and no Result. Returns these and the rejected prefetches
     // since the last commit.

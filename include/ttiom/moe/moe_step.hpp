@@ -65,14 +65,20 @@ struct MoeOptions {
     perf::Breakdown* breakdown = nullptr;              // the host phases time and count into it; outlives the step
     // The Host Cache fill's end, once, on the fill thread; never once the step's destruction has begun.
     std::function<void(const HostCacheLoadReport&)> host_cache_loaded{};
-    // On the Step Thread, while a layer's Cold wait waits on Host Cache fill reads it joined: once per poll in which
-    // more of them have landed (the step watchdog's progress mark, STEP-WATCHDOG-FILL-JOINS). Never for a layer
-    // without joins.
+    // On the Step Thread, while a layer's Cold wait waits on its demand reads, a chunk step's first stream reads, or
+    // Host Cache fill reads it joined: once per poll in which more of them have landed (the step watchdog's
+    // progress mark, STEP-WATCHDOG-FILL-JOINS). Never for a layer without such reads.
     std::function<void()> join_progress{};
     // On the Step Thread in begin(), after its set_hot calls: once per Result of a Promotion a tick applied (not the
     // initial loads').
     std::function<void(const PromotionReport&)> promotion_result{};
     SkipConfig skip{};
+    // On the Step Thread in begin(), after HostCache::commit: the Host Cache's resident set (a debug diag; the
+    // model test's view of "no displacement").
+    std::function<void(const HostCache::Digest&)> host_residents{};
+    // prefill.stream_slots, resolved (ENGINE): a chunk step's stream slots per Host Cache class, ≥ 2
+    // (docs/architecture.md § 10.7). prepare() throws std::runtime_error when a class has fewer slots.
+    int stream_slots = 2;
 };
 
 struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; counters(session): since its reset

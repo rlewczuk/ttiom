@@ -109,6 +109,7 @@ public:
     }
     int calls() const { return n_.load(); }
     bool mark_at_call(int i) const { return mark_at_call_[static_cast<std::size_t>(i)]; }
+    std::chrono::steady_clock::time_point at_call(int i) const { return at_call_[static_cast<std::size_t>(i)]; }
     void reset() {
         for (int i = 0; i < n_.load(); ++i) {
             queue_[static_cast<std::size_t>(i)].store(nullptr);
@@ -123,6 +124,7 @@ private:
         const int i = r.n_.fetch_add(1);
         if (i < kMax) {
             r.mark_at_call_[static_cast<std::size_t>(i)] = read.mark->load();
+            r.at_call_[static_cast<std::size_t>(i)] = std::chrono::steady_clock::now();
             r.queue_[static_cast<std::size_t>(i)].store(&read, std::memory_order_release);
         }
     }
@@ -143,6 +145,7 @@ private:
     Slots& slots_;
     std::array<std::atomic<const ttiom::host::WaveRead*>, kMax> queue_{};
     std::array<bool, kMax> mark_at_call_{};
+    std::array<std::chrono::steady_clock::time_point, kMax> at_call_{};
     std::atomic<int> n_{0};
     std::atomic<int> served_{0};  // reset only while no job runs
     std::atomic<bool> stop_{false};

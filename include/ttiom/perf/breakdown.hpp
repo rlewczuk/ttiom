@@ -138,6 +138,14 @@ struct Totals {
     double demand_read_ms = 0;             // Σ their read_ms
     LatencyHistogram demand_ms;            // their latencies, queue_ms + read_ms each
     LatencyHistogram demand_ms_uploading;  // the same, of the reads submitted during an upload (SHARED-LINK)
+    // Chunk steps' stream (PREFILL-STREAM, docs/architecture.md § 10.7); its reads are in demand_* too.
+    std::uint64_t stream_reads = 0;  // stream reads
+    std::uint64_t stream_bytes = 0;  // their bytes
+    std::uint64_t stream_offline_bytes =
+        0;                           // the distinct Offline Experts' records the chunk steps streamed (4 KiB pages)
+    std::uint64_t stream_joins = 0;  // loading Host experts a chunk step joined
+    double stream_stall_ms = 0;      // Σ per layer: every Cold worker idle with units left (JobTimes::starved)
+    double stream_span_ms = 0;       // Σ per layer: first stream read sent → last one landed
 
     double& operator[](Part p) { return ms[static_cast<std::size_t>(p)]; }
     double operator[](Part p) const { return ms[static_cast<std::size_t>(p)]; }
@@ -169,6 +177,12 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     d.demand_read_ms = a.demand_read_ms - b.demand_read_ms;
     d.demand_ms = a.demand_ms - b.demand_ms;
     d.demand_ms_uploading = a.demand_ms_uploading - b.demand_ms_uploading;
+    d.stream_reads = a.stream_reads - b.stream_reads;
+    d.stream_bytes = a.stream_bytes - b.stream_bytes;
+    d.stream_offline_bytes = a.stream_offline_bytes - b.stream_offline_bytes;
+    d.stream_joins = a.stream_joins - b.stream_joins;
+    d.stream_stall_ms = a.stream_stall_ms - b.stream_stall_ms;
+    d.stream_span_ms = a.stream_span_ms - b.stream_span_ms;
     return d;
 }
 
@@ -191,6 +205,12 @@ inline Totals operator+(const Totals& a, const Totals& b) {
     s.demand_read_ms = a.demand_read_ms + b.demand_read_ms;
     s.demand_ms = a.demand_ms + b.demand_ms;
     s.demand_ms_uploading = a.demand_ms_uploading + b.demand_ms_uploading;
+    s.stream_reads = a.stream_reads + b.stream_reads;
+    s.stream_bytes = a.stream_bytes + b.stream_bytes;
+    s.stream_offline_bytes = a.stream_offline_bytes + b.stream_offline_bytes;
+    s.stream_joins = a.stream_joins + b.stream_joins;
+    s.stream_stall_ms = a.stream_stall_ms + b.stream_stall_ms;
+    s.stream_span_ms = a.stream_span_ms + b.stream_span_ms;
     return s;
 }
 
@@ -309,6 +329,19 @@ public:
             totals_.demand_ms_uploading.add(queue_ms + read_ms);
         }
     }
+    // One chunk-step layer's stream.
+    struct StreamLayer {
+        std::uint64_t reads = 0, bytes = 0, offline_bytes = 0, joins = 0;
+        double stall_ms = 0, span_ms = 0;
+    };
+    void stream(const StreamLayer& s) {
+        totals_.stream_reads += s.reads;
+        totals_.stream_bytes += s.bytes;
+        totals_.stream_offline_bytes += s.offline_bytes;
+        totals_.stream_joins += s.joins;
+        totals_.stream_stall_ms += s.stall_ms;
+        totals_.stream_span_ms += s.span_ms;
+    }
     // An interval timed outside a scope (the engine's score rows): charged as is when timed.
     void add(Part p, double ms) {
         if (options_.timed) {
@@ -393,6 +426,11 @@ inline void count_demand_read(
     Breakdown* b, std::uint64_t bytes, double queue_ms, double read_ms, bool during_upload = false) {
     if (b != nullptr) {
         b->demand_read(bytes, queue_ms, read_ms, during_upload);
+    }
+}
+inline void count_stream(Breakdown* b, const Breakdown::StreamLayer& s) {
+    if (b != nullptr) {
+        b->stream(s);
     }
 }
 inline void landed(Breakdown* b, int layer) {

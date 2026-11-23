@@ -160,6 +160,10 @@ public:
     void unpin(const HostSlot& s) override { cache_.unpin(s); }
     void touch(const HostSlot& s) override { cache_.touch(s); }
     std::optional<HostSlot> lease(int layer, int expert) override { return cache_.lease(layer, expert); }
+    std::optional<HostSlot> stream_slot(std::uint8_t cls) override { return cache_.stream_slot(cls); }
+    void stream_head(const HostSlot& s) override { cache_.stream_head(s); }
+    HostCache::Digest resident_digest() const override { return cache_.resident_digest(); }
+    void end_stream(std::span<const HostSlot> slots) override { cache_.end_stream(slots); }
     reader::ReadRequest wave_read(const HostSlot& s, int layer, int expert) const override {
         return cache_.wave_read(s, layer, expert);
     }

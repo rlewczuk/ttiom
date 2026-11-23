@@ -342,6 +342,8 @@ struct HostCache::Impl {
         slot_of[e] = s;
     }
     bool lingering(SlotIndex s) const { return state[s] == State::free && expert_of[s] != kNone; }
+    // A stream slot: transient without a map entry, in no list (every other transient is mapped).
+    bool stream(SlotIndex s) const { return state[s] == State::transient && expert_of[s] == kNone; }
     // Takes a free slot out of its list (tier 1 or 2), dropping a lingering map entry.
     void take_free(SlotIndex s) {
         Class& k = classes[class_of_slot(s)];
@@ -473,6 +475,7 @@ struct HostCache::Impl {
         std::chrono::steady_clock::time_point t0);
     void populate_unfilled() const;
 
+    SlotIndex take_reusable(std::uint8_t c);
     void init(const placement::HostBudget&, std::span<const FileRange>, HostReads&, const HostCacheConfig&);
     void prefetch(const placement::Prefetch& p);
     void cancel(std::uint32_t id);
@@ -683,34 +686,43 @@ void HostCache::touch(const HostSlot& slot) {
     m.push(m.transient_list, s);
 }
 
+// The first slot of class c's reuse order (tiers 1–3), taken out of its list and unmapped, in state transient;
+// kNone: none left. The sorted transients stay valid: a tier-3 slot's expert leaves them.
+SlotIndex HostCache::Impl::take_reusable(std::uint8_t c) {
+    leased = true;
+    SlotIndex s = reuse_free(c);
+    if (s != kNone) {
+        take_free(s);
+        set_state(s, State::transient);
+        return s;
+    }
+    refresh_transients();
+    const auto it = std::find_if(transients.begin(), transients.end(), [this, c](const ExpertRef& r) {
+        const SlotIndex t = slot_of[expert_index(r)];
+        return class_of_slot(t) == c && (sbits[t] & (kComputed | kPinned)) == kComputed;
+    });
+    if (it == transients.end()) {
+        return kNone;
+    }
+    s = slot_of[expert_index(*it)];
+    transients.erase(it);
+    unlink(transient_list, s);
+    unmap(s);
+    return s;
+}
+
 std::optional<HostSlot> HostCache::lease(int layer, int expert) {
     Impl& m = *impl_;
     const ExpertIndex e = m.expert_index(layer, expert);
     if (m.slot_of[e] != kNone) {
         throw std::logic_error("host_cache: lease of an expert that has a slot");
     }
-    m.leased = true;
-    const std::uint8_t c = m.cls_of[e];
-    SlotIndex s = m.reuse_free(c);
-    if (s != kNone) {
-        m.take_free(s);
-        m.map(s, e);
-        m.set_state(s, State::transient);
-    } else {
-        // Tier 3: the sorted list stays valid; the taken expert leaves it and the leased one enters it.
-        m.refresh_transients();
-        const auto it = std::find_if(m.transients.begin(), m.transients.end(), [&m, c](const ExpertRef& r) {
-            const SlotIndex t = m.slot_of[m.expert_index(r)];
-            return m.class_of_slot(t) == c && (m.sbits[t] & (kComputed | kPinned)) == kComputed;
-        });
-        if (it == m.transients.end()) {
-            return std::nullopt;
-        }
-        s = m.slot_of[m.expert_index(*it)];
-        m.transients.erase(it);
-        m.unlink(m.transient_list, s);
-        m.unmap(s);
-        m.map(s, e);
+    const SlotIndex s = m.take_reusable(m.cls_of[e]);
+    if (s == kNone) {
+        return std::nullopt;
+    }
+    m.map(s, e);
+    if (!m.transients_dirty) {  // tier 3: the sorted list stays valid with the leased expert in it
         const ExpertRef r = m.ref(e);
         m.transients.insert(
             std::upper_bound(
@@ -724,6 +736,51 @@ std::optional<HostSlot> HostCache::lease(int layer, int expert) {
     m.begin_read(s);
     m.push(m.transient_list, s);
     return m.handle(s);
+}
+
+std::optional<HostSlot> HostCache::stream_slot(std::uint8_t cls) {
+    Impl& m = *impl_;
+    if (cls >= m.classes.size()) {
+        throw std::invalid_argument("host_cache: stream_slot of no class");
+    }
+    const SlotIndex s = m.take_reusable(cls);
+    if (s == kNone) {
+        return std::nullopt;
+    }
+    m.sbits[s] &= kPinned;
+    m.begin_read(s);
+    return m.handle(s);
+}
+
+void HostCache::stream_head(const HostSlot& slot) {
+    Impl& m = *impl_;
+    const SlotIndex s = m.slot_index(slot);
+    if (m.state[s] != State::transient || m.expert_of[s] == kNone ||
+        (m.sbits[s] & (kPinned | kComputed | kNeedsRead | kSubmitted)) != 0) {
+        throw std::logic_error("host_cache: stream_head of a slot that is not a touched, unpinned transient");
+    }
+    m.unlink(m.transient_list, s);
+    m.unmap(s);
+    m.transients_dirty = true;
+}
+
+void HostCache::end_stream(std::span<const HostSlot> slots) {
+    Impl& m = *impl_;
+    for (std::size_t i = 0; i < slots.size(); ++i) {
+        if (!m.stream(m.slot_index(slots[i]))) {
+            throw std::logic_error("host_cache: end_stream of a slot that is not a stream slot");
+        }
+        if (std::find(slots.begin(), slots.begin() + static_cast<std::ptrdiff_t>(i), slots[i]) !=
+            slots.begin() + static_cast<std::ptrdiff_t>(i)) {
+            throw std::logic_error("host_cache: end_stream names a slot twice");
+        }
+    }
+    for (const HostSlot& h : slots) {
+        const SlotIndex s = m.slot_index(h);
+        m.set_state(s, State::free);
+        m.sbits[s] &= kPinned;
+        m.push(m.classes[h.cls].freed, s);
+    }
 }
 
 void HostCache::demand(const HostSlot& slot) {
@@ -809,6 +866,22 @@ void HostCache::end_waves(std::span<const std::pair<HostSlot, ExpertRef>> last) 
         m.sbits[s] |= kComputed;
     }
     m.transients_dirty = true;
+}
+
+HostCache::Digest HostCache::resident_digest() const {
+    const Impl& m = *impl_;
+    Digest d{.count = 0, .hash = 1469598103934665603ULL};  // FNV-1a over 64-bit words
+    for (SlotIndex s = 0; s < m.slots(); ++s) {
+        if (m.state[s] != State::resident) {
+            continue;
+        }
+        ++d.count;
+        const HostSlot h = m.handle(s);
+        for (const std::uint64_t w : {std::uint64_t{m.expert_of[s]}, std::uint64_t{h.cls}, std::uint64_t{h.index}}) {
+            d.hash = (d.hash ^ w) * 1099511628211ULL;
+        }
+    }
+    return d;
 }
 
 void HostCache::set_hot(int layer, int expert, bool hot) {

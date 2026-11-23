@@ -23,6 +23,7 @@
 
 #include "support/strict.hpp"
 #include "ttiom/engine/config.hpp"
+#include "ttiom/engine/device_backend.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/protocol/event.hpp"
 
@@ -177,6 +178,7 @@ const std::set<std::string> engine_keys = {
     "device.id",
     "device.trace_region_mib",
     "prefill.chunk_tokens",
+    "prefill.stream_slots",
     "threads.step_cpu",
     "threads.aux_cpus",
     "host.cpus",
@@ -614,6 +616,23 @@ TEST_SUITE("config") {
             std::vector<std::string>{"moe.skip.mass_budget", "moe.skip.substitute"});
         // A value equal to the default is not listed, whatever its source.
         CHECK(ttiom::engine::inactive_skip_keys(with_sets({"moe.skip.threshold=0", "moe.skip.min_keep=2"})).empty());
+    }
+
+    TEST_CASE("prefill.stream_slots: \"auto\" or an integer >= 2") {
+        CHECK(with_sets({}).value("prefill.stream_slots") == "auto");
+        CHECK(ttiom::engine::device_params(with_sets({"model_dir=/m"})).stream_slots == std::nullopt);
+        CHECK(ttiom::engine::device_params(with_sets({"model_dir=/m", "prefill.stream_slots=2"})).stream_slots == 2);
+        CHECK(ttiom::engine::device_params(with_sets({"model_dir=/m", "prefill.stream_slots=40"})).stream_slots == 40);
+        for (const char* bad :
+             {"prefill.stream_slots=1",
+              "prefill.stream_slots=2.5",
+              "prefill.stream_slots=x",
+              "prefill.stream_slots=0"}) {
+            CAPTURE(bad);
+            const ConfigError e = set_error(bad);
+            check_names(e, "prefill.stream_slots");
+            CHECK(std::string(e.what()).find("must be \"auto\" or an integer >= 2") != std::string::npos);
+        }
     }
 
     TEST_CASE("memory.cap_mib: \"auto\" or an integer >= 1") {

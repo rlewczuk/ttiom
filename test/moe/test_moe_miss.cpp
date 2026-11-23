@@ -329,14 +329,14 @@ TEST_CASE("MOE miss: waves read each later expert into the slot its after frees,
         CHECK(rig.step->counters().offline_picks == kK * kLayers);
     }
     SUBCASE("two classes, each planned alone; a first-wave slot no wave reuses is not in end_waves") {
-        HostRig rig({3, 3}, {1, 1});
+        HostRig rig({2, 2}, {2, 2});
         rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
         rig.prepare();
         Driver d = rig.driver();
-        d.picks = [](int, std::int64_t, int j) { return std::array{53, 56, 50, 51, 54, 52}.at(j); };
+        d.picks = [](int, std::int64_t, int j) { return std::array{53, 54, 50, 51, 55, 52}.at(j); };
         d.run(Mode::Decode, 0, 1);
-        // Class 0 leases 50, 52, 54 and reads 56 into 50's slot; class 1 leases 51 and reads 53 into it.
-        check_waves(rig, {{50, 56}, {51, 53}}, {{56, 50}, {53, 51}});
+        // Class 0 leases 50, 52 and reads 54 into 50's slot; class 1 leases 51, 53 and reads 55 into 51's.
+        check_waves(rig, {{50, 54}, {51, 55}}, {{54, 50}, {55, 51}});
     }
 }
 
@@ -358,6 +358,7 @@ TEST_CASE("MOE miss: a 32-row step with waves reads each distinct Offline Expert
         CHECK(
             rig.world.cold_runs.at(static_cast<std::size_t>(l)).waves ==
             Pairs{{200, 206}, {202, 208}, {201, 207}, {203, 209}});
+        CHECK_FALSE(rig.world.cold_runs.at(static_cast<std::size_t>(l)).downs_first);  // gate + up first, as before
     }
     CHECK(rig.submits(ByteClass::demand) == 10 * kLayers);
     CHECK(rig.step->counters().offline_picks == 32 * kK * kLayers);
@@ -674,12 +675,12 @@ TEST_CASE("MOE miss: transients are released at every end, ticking or not") {
         CHECK(rig.world.count("tick") == 0);
         CHECK(rig.world.count("apply") == 0);
     }
-    SUBCASE("a chunk step and a 32-row step of prompt rows only, then end_prompt's tick releases nothing") {
+    SUBCASE("a 32-row step of prompt rows only and a chunk step, then end_prompt's tick releases nothing") {
         HostRig rig;
         rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
         rig.prepare();
-        check_release(rig, Mode::Prefill, 0, 40);
-        check_release(rig, Mode::Prefill, 40, 32);
+        check_release(rig, Mode::Prefill, 0, 32);
+        check_release(rig, Mode::Prefill, 32, 40);  // its transients: the lingering hits it took back
         CHECK(rig.world.count("tick") == 0);
         rig.step->end_prompt(0);
         CHECK(rig.world.count("tick") == 1);

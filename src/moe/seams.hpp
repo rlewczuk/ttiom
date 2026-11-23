@@ -93,6 +93,10 @@ public:
     virtual void unpin(const HostSlot&) = 0;
     virtual void touch(const HostSlot&) = 0;
     virtual std::optional<HostSlot> lease(int layer, int expert) = 0;
+    virtual std::optional<HostSlot> stream_slot(std::uint8_t cls) = 0;
+    virtual void stream_head(const HostSlot&) = 0;
+    virtual HostCache::Digest resident_digest() const = 0;
+    virtual void end_stream(std::span<const HostSlot> slots) = 0;
     virtual reader::ReadRequest wave_read(const HostSlot&, int layer, int expert) const = 0;
     virtual void end_waves(std::span<const std::pair<HostSlot, placement::ExpertRef>> last) = 0;
     virtual std::span<const placement::ExpertRef> transients() const = 0;

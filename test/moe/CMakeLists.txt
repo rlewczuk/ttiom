@@ -11,6 +11,7 @@ add_executable(test_moe_step_host
         test_moe_skip.cpp
         test_moe_skip_step.cpp
         test_moe_step_host.cpp
+        test_moe_stream.cpp
         test_moe_waves.cpp
 )
 
@@ -31,12 +32,15 @@ target_compile_definitions(test_moe_step_host PRIVATE TTIOM_PLACEMENT_SCRATCH="$
 
 ttiom_add_test(NAME moe_step_host COMMAND test_moe_step_host LABEL host)
 
-# MoeStep's waves on HOST-FORM's real IQ2_XS kernel over test/host's synthetic records (≈ 1.4 GB of RAM, a Host Cache
-# region of ≤ 8 slots, lock off; nothing written): all resident, all Offline in waves, lingering hits, 3 arrival
-# orders, bit for bit. Exits 77 on a CPU without the kernel's instruction sets; a mark never set would hang the job.
+# MoeStep's waves on HOST-FORM's real IQ2_XS kernel over test/host's synthetic records (a Host Cache region of ≤ 8
+# slots, lock off; nothing written): all resident, all Offline in waves, lingering hits, 3 arrival orders, bit for bit;
+# and PREFILL-STREAM's chunk steps on both forms' kernels (Mxfp4Records' 0.6 GB too: 2.6 GB of RAM in all), bits,
+# reads and counts. 2.1 s (load ≈ 13, 2026-11-23). Exits 77 on a CPU without either kernel's instruction sets; a mark
+# never set would hang the job.
 add_executable(test_moe_waves_kernel
         fakes.cpp
         fakes.hpp
+        test_moe_stream_kernel.cpp
         test_moe_waves_kernel.cpp
         waves_kernel_main.cpp
 )

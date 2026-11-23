@@ -365,6 +365,25 @@ TEST_SUITE("device") {
             CHECK(in.reserve_floor == reader.lanes(ttiom::reader::Pack::host) + p.pool.cpus.size());
             CHECK_FALSE(in.copies_feed_promotions);  // IQ2_XS slots hold the Host Form, not the Coded Form
         }
+        // An explicit prefill.stream_slots above lanes + workers raises the floor; one below leaves it.
+        for (const auto& [slots, raised] :
+             {std::pair{"prefill.stream_slots=40", true}, {"prefill.stream_slots=2", false}}) {
+            CAPTURE(slots);
+            const DeviceParams p = device_params(with_sets({"model_dir=/m", "host.cpus=4-6", slots}));
+            const ttiom::engine::LedgerInputs in =
+                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir, *form, reader);
+            CHECK(in.reserve_floor == (raised ? 40u : reader.lanes(ttiom::reader::Pack::host) + 3u));
+        }
+    }
+
+    TEST_CASE("resolve_stream_slots: \"auto\" is reader lanes + Cold Expert workers; an explicit value as it is") {
+        using ttiom::engine::resolve_stream_slots;
+        CHECK(resolve_stream_slots(std::nullopt, 1, 6) == 7);  // one drive of depth 1 (the 660p), 6 workers
+        CHECK(resolve_stream_slots(std::nullopt, 1, 14) == 15);
+        CHECK(resolve_stream_slots(std::nullopt, 9, 6) == 15);  // three Replicas: 1 + 4 + 4 lanes
+        CHECK(resolve_stream_slots(std::nullopt, 9, 14) == 23);
+        CHECK(resolve_stream_slots(std::nullopt, 1, 0) == 2);  // never below 2
+        CHECK(resolve_stream_slots(5, 9, 14) == 5);
     }
 
     TEST_CASE("open_host_form: a Model Directory without the Host Pack names the file and the converter step") {

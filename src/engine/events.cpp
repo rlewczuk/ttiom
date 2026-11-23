@@ -117,6 +117,12 @@ json phase_breakdown(const perf::Totals& t, const PhaseCounts& c, double total_m
     j["demand_ms_p50"] = p50 ? json(*p50) : json(nullptr);
     const std::optional<double> up50 = t.demand_ms_uploading.p50();  // the reads submitted during an upload
     j["demand_ms_p50_uploading"] = up50 ? json(*up50) : json(nullptr);
+    j["stream_reads"] = t.stream_reads;  // chunk steps (PREFILL-STREAM); their reads are in demand_* too
+    j["stream_bytes"] = t.stream_bytes;
+    j["stream_offline_bytes"] = t.stream_offline_bytes;
+    j["stream_joins"] = t.stream_joins;
+    j["stream_stall_ms"] = t.stream_stall_ms;
+    j["stream_span_ms"] = t.stream_span_ms;
     j["routed_picks"] = c.routed_picks;
     j["hot_picks"] = c.hot_picks;
     j["host_picks"] = c.host_picks;

@@ -19,9 +19,12 @@ struct ThreadPoolOptions {
 };
 
 // When a job ran (steady_clock): its start call, its first task's claim, its last task's end, and the end of its last
-// unit that depends on no arriving record (a HostKernel's job with landed marks; else equal to done).
+// unit that depends on no arriving record (a HostKernel's job with landed marks; else equal to done); and in a
+// HostKernel's job the time every claim loop found nothing to claim with units left (the sweep's all-idle time;
+// else 0).
 struct JobTimes {
     std::chrono::steady_clock::time_point start, first_task, done, resident_done;
+    std::chrono::nanoseconds starved{0};
 };
 
 // The Cold Expert pool (docs/architecture.md § 2): one pinned worker per CPU (unpinned: hostexp_bench's comparison). A

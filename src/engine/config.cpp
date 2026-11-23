@@ -89,6 +89,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"device.id", Kind::integer, 0},
         {"device.trace_region_mib", Kind::integer, 160, 16},
         {"prefill.chunk_tokens", Kind::integer, 2048, 32, 131072, {}, false, chunk_rule},
+        {"prefill.stream_slots", Kind::budget, "auto", 2},
         {"threads.step_cpu", Kind::integer, nullptr, 0, 1023},
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},

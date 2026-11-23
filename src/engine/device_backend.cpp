@@ -64,6 +64,9 @@ DeviceParams device_params(const Config& c) {
     p.engram.cpus = c.get_cpus("engram.cpus");
     p.host_cache.lock = c.get_bool("memory.lock_host_variants");
     p.cap_mib = c.memory_cap_mib();
+    if (const auto& s = c.value("prefill.stream_slots"); !s.is_string()) {
+        p.stream_slots = s.get<int>();
+    }
     p.cache.budget_mib = c.cache_budget_mib();
     p.cache.reserve_mib = static_cast<std::uint64_t>(c.get_int("cache.reserve_mib"));
     p.cache.verify_checksums = c.get_bool("cache.verify_checksums");
@@ -119,6 +122,10 @@ DeviceParams device_params(const Config& c) {
     return p;
 }
 
+int resolve_stream_slots(std::optional<int> explicit_slots, int lanes, int workers) {
+    return explicit_slots ? *explicit_slots : std::max(2, lanes + workers);
+}
+
 LedgerInputs ledger_inputs(
     const DeviceParams& p,
     std::uint64_t cap,
@@ -135,6 +142,8 @@ LedgerInputs ledger_inputs(
         }
     }
     const auto pack = static_cast<reader::Pack>(form.locate(0, 0).file);
+    const int lanes = reader.lanes(pack), workers = static_cast<int>(p.pool.cpus.size());
+    const int floor = std::max(lanes + workers, resolve_stream_slots(p.stream_slots, lanes, workers));
     return LedgerInputs{
         .cap = cap,
         .cap_source = source,
@@ -147,8 +156,7 @@ LedgerInputs ledger_inputs(
         .experts = static_cast<std::uint16_t>(experts),
         .slot_bytes = std::move(slot_bytes),
         .host_form_scratch = form.scratch_bytes(p.dense.chunk_tokens),
-        .reserve_floor =
-            static_cast<std::uint32_t>(reader.lanes(pack)) + static_cast<std::uint32_t>(p.pool.cpus.size()),
+        .reserve_floor = static_cast<std::uint32_t>(floor),
         .copies_feed_promotions = form.slots_hold_coded_form()};
 }
 
@@ -501,6 +509,10 @@ private:
         p_.moe.join_progress = [this] { notices_.step_progress(); };
         if (p_.debug) {  // On the Step Thread in begin: the Promotion-from-RAM run's record (PROMOTE-FROM-RAM).
             p_.moe.promotion_result = [this](const PromotionReport& r) { notices_.diag(detail::promotion_diag(r)); };
+            // At every step's begin (PREFILL-STREAM's model test): the resident set, map entries only.
+            p_.moe.host_residents = [this](const HostCache::Digest& d) {
+                notices_.diag(nlohmann::json{{"host_residents", {{"count", d.count}, {"hash", d.hash}}}});
+            };
         }
         // MoeStep keeps references to form_, p_.placement, p_.cache, reader_, ledger_.host and p_.host_cache, which
         // outlive it; its prepare() in layer_stack builds the Host Cache.
@@ -592,6 +604,10 @@ private:
         const auto [cap, source] = at_step("memory", [&] { return resolve_cap(p_.cap_mib, read_memory_limits()); });
         try {
             ledger_ = split_memory(ledger_inputs(p_, cap, source, model_dir(), *form_, *reader_), *profile_);
+            p_.moe.stream_slots = resolve_stream_slots(
+                p_.stream_slots,
+                reader_->lanes(static_cast<reader::Pack>(form_->locate(0, 0).file)),
+                static_cast<int>(p_.pool.cpus.size()));
         } catch (const LedgerFailure& f) {
             notices_.memory_ledger(f.ledger.event());
             throw DeviceError(f.what());  // already "memory: cap …"

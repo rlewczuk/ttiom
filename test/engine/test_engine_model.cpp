@@ -1158,3 +1158,85 @@ TEST_CASE("tier_caps") {
     }
     check_unchanged_since(model, t0);
 }
+
+// PREFILL-STREAM: one 2,048-token prompt (one chunk step at the default prefill.chunk_tokens) and 64 greedy tokens in
+// Reproducible Mode with the MXFP4 Host Form at a 64 GB cap, the fill waited for, once on the Model Directory alone
+// and once with the Replicas of $TTIOM_REPLICA_DIRS (a failure without them): the same ids; the chunk step's demand
+// bytes within 1.02 × the distinct Offline bytes it streamed; the Host Cache's resident set (the debug
+// host_residents diag at each step's begin) the same at the first decode step as at the chunk step.
+// Run: see engine_prefill_stream's registration (test/engine/CMakeLists.txt).
+TEST_CASE("prefill_stream") {
+    const std::filesystem::path model = model_dir_or_skip();
+    const auto t0 = std::filesystem::file_time_type::clock::now();
+    std::vector<ttiom::TokenId> prompt =
+        cancel_prompt(passage_ids(model_tokenizer(model), passage_text(TTIOM_SOURCE_DIR)));
+    REQUIRE(prompt.size() >= 2048);
+    prompt.resize(2048);
+    const char* replicas = std::getenv("TTIOM_REPLICA_DIRS");  // NOLINT(concurrency-mt-unsafe): before any thread
+    std::vector<std::pair<std::string, std::string>> cells{{"one drive", "[]"}};
+    if (replicas != nullptr && *replicas != '\0') {
+        cells.emplace_back("replicas", replicas);
+    } else {
+        // The criterion compares the two runs' ids: without the Replicas the case runs the one-drive cell and fails.
+        FAIL_CHECK(
+            "engine_prefill_stream: TTIOM_REPLICA_DIRS is unset (source .cswd/machine.env): no three-Replica run");
+    }
+    constexpr auto kRun = std::chrono::seconds(600);  // two runs within the entry's 1350 s
+    std::vector<std::vector<std::int32_t>> ids;
+    for (const auto& [name, dirs] : cells) {
+        CAPTURE(name);
+        const KeptRunDir dir("prefill-stream");
+        const std::vector<std::string> args{"--model-dir", model.string(),
+                                            "--set",       "reproducible=true",
+                                            "--set",       "sessions=1",
+                                            "--set",       "context_length=4096",
+                                            "--set",       "host.form=mxfp4",
+                                            "--set",       "moe.host_fill=true",
+                                            "--set",       "memory.cap_mib=65536",
+                                            "--set",       "log.level=debug",
+                                            "--set",       "reader.replica_dirs=" + dirs,
+                                            "--set",       "placement.profile.read_only=true"};
+        const json request{
+            {"type", "generate"},
+            {"id", "p"},
+            {"tokens", prompt},
+            {"max_tokens", 64},
+            {"temperature", 0},
+            {"ignore_eos", true}};
+        const EngineRun r = run_engine(args, {request}, dir.dir, kRun);
+        CHECK(r.exit_code == 0);
+        check_no_failure(r);
+        const json f = r.final_of("p");
+        REQUIRE(f.is_object());
+        const json& pre = f.at("timings").at("breakdown").at("prefill");
+        const auto demand = pre.at("ssd_demand_bytes").get<double>();
+        const auto offline = pre.at("stream_offline_bytes").get<double>();
+        std::vector<json> residents;
+        for (const auto& j : r.of("diag")) {
+            if (j.contains("host_residents")) {
+                residents.push_back(j.at("host_residents"));
+            }
+        }
+        MESSAGE(
+            "engine_prefill_stream ",
+            name,
+            ": ",
+            r.seconds,
+            " s; prefill ",
+            pre.dump(),
+            "; residents at the chunk step ",
+            residents.empty() ? "?" : residents.front().dump());
+        CHECK(pre.at("steps") == 1);
+        CHECK(offline > 0);
+        CHECK(demand <= 1.02 * offline);
+        REQUIRE(residents.size() >= 2);  // the chunk step's begin, then the first decode step's
+        CHECK(residents[0].at("count").get<std::uint64_t>() > 0);
+        CHECK(residents[1] == residents[0]);
+        ids.push_back(token_ids(r, "p"));
+        CHECK(ids.back().size() == 64);
+    }
+    for (std::size_t i = 1; i < ids.size(); ++i) {
+        CHECK(ids[i] == ids[0]);
+    }
+    check_unchanged_since(model, t0);
+}

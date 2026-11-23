@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iterator>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -374,6 +375,69 @@ TEST_SUITE("hostform") {
                 }
             }
         }
+    }
+
+    TEST_CASE("wave reads: downs_first claims downs first, so a slot frees before the residents' gate + up") {
+        // One worker: expert 1 (landed, slot 1) then 14 read into its slot; 3, 6, 8 and 11 resident above 1. Gate +
+        // up first runs every resident's before 1's downs (a 32-row step's order); downs first (a chunk step's)
+        // submits 14's read right after 1's gate + up.
+        const th::Batch b = six_experts_batch();
+        const int layer = 0;
+        const auto resident = th::with_records(b.picks, layer);
+        auto k = kernel_on(pool_of(1));
+        const auto want = run_kernel(*k, layer, b, resident);
+        for (const bool downs_first : {true, false}) {
+            CAPTURE(downs_first);
+            th::Slots slots = slots_of(layer);
+            th::FakeReader reader(slots);
+            slots.poison(1);
+            slots.land(1, 1);
+            auto picks = resident;
+            for (auto& p : picks) {
+                if (p.expert == 1 || p.expert == 14) {
+                    p.record = slots.slot(1);
+                    p.landed = &slots.mark(1);
+                }
+            }
+            const std::vector<WaveRead> reads{{1, 14, &slots.mark(1), 1}};
+            WaveReads hook = reader.hook(reads);
+            hook.downs_first = downs_first;
+            std::vector<float> y(want.size(), 123.0F);
+            k->start(layer, b.x, b.n_rows, picks, y, -1, hook);
+            const JobTimes t = k->wait();
+            REQUIRE(reader.calls() == 1);
+            CHECK((reader.at_call(0) < t.resident_done) == downs_first);
+            CHECK(th::same_bits(y, want));
+        }
+    }
+
+    TEST_CASE("job times: starved is the time every worker found nothing to claim") {
+        const th::Batch b = six_experts_batch();
+        const int layer = 1;
+        const auto resident = th::with_records(b.picks, layer);
+        std::vector<ColdPick> one;
+        std::copy_if(
+            resident.begin(), resident.end(), std::back_inserter(one), [](const ColdPick& p) { return p.expert == 6; });
+        auto k = kernel_on(pool_of(14));
+        std::vector<float> y(static_cast<std::size_t>(b.n_rows) * th::hidden);
+        k->start(layer, b.x, b.n_rows, one, y, -1, {});
+        CHECK(k->wait().starved.count() == 0);  // resident: never all idle long enough to count much
+        th::Slots slots = slots_of(layer);
+        const auto picks = th::split_picks(one, slots, {6});
+        constexpr auto late = std::chrono::milliseconds(50);
+        std::thread lander([&] {
+            std::this_thread::sleep_for(late);
+            slots.land(6, 6);
+        });
+        k->start(layer, b.x, b.n_rows, picks, y, -1, {});
+        const JobTimes t = k->wait();
+        lander.join();
+        const double ms = std::chrono::duration<double, std::milli>(t.starved).count();
+        const double wall = std::chrono::duration<double, std::milli>(t.done - t.start).count();
+        CHECK(ms > 45.0);  // the 50 ms wait less the quantize
+        // ≈ 50 ms; a loaded or sanitized pool can be slow to claim after the landing (72.6 ms under TSan at load 46),
+        // but the stall never exceeds the job.
+        CHECK(ms < std::max(55.0, wall));
     }
 
     TEST_CASE("start refuses each invalid WaveReads before writing y") {

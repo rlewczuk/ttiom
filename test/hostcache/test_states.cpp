@@ -203,6 +203,103 @@ TEST_SUITE("host_cache") {
         CHECK_FALSE(c.lease(0, 2));  // e0 pinned, e7 loading, the rest leased since end_waves
     }
 
+    TEST_CASE("host_cache: stream slots: reuse order without a map entry, out of every list, back to freed") {
+        Fixture f;  // class 0: 6 slots, layer 0's 8 experts
+        HostCache& c = f.c();
+        for (int e = 0; e < 4; ++e) {
+            f.leased(0, e);
+        }
+        c.apply(admit_release({ref(0, 3)}, {ref(0, 2), ref(0, 0), ref(0, 1)}));
+        // Now: never used 4, 5; lingering 2, 0, 1 (slots of e2, e0, e1); slot 3 resident.
+        const std::size_t submits = f.reads.submitted().size();
+        const HostSlot s4 = must(c.stream_slot(0));
+        const HostSlot s5 = must(c.stream_slot(0));
+        const HostSlot s2 = must(c.stream_slot(0));  // the oldest lingering: its entry goes
+        CHECK(std::vector<std::uint32_t>{s4.index, s5.index, s2.index} == std::vector<std::uint32_t>{4, 5, 2});
+        CHECK_FALSE(c.find(0, 2));
+        CHECK_FALSE(c.landed(s2).load());
+        CHECK(c.state(s2) == State::transient);
+        CHECK(c.transients().empty());
+        CHECK(f.reads.submitted().size() == submits);             // no read submitted
+        CHECK_THROWS_AS(c.demand(s4), std::logic_error);          // not leased
+        CHECK(must(c.lease(0, 6)).index == 0);                    // the next lingering, not a stream slot
+        CHECK_THROWS_AS(c.start_fill({}, {}), std::logic_error);  // a stream slot counts as a lease
+        // Its reads are wave reads; a failed one leaves the commit nothing to free.
+        ReadRequest q = c.wave_read(s4, 0, 7);
+        CHECK_FALSE(c.landed(s4).load());
+        f.reads.complete(f.reads.add(std::move(q)), ReadResult::Status::failed);
+        CHECK(c.landed(s4).load());
+        // Refusals change nothing.
+        CHECK_THROWS_AS(c.end_stream(std::vector<HostSlot>{s4, must(c.find(0, 6))}), std::logic_error);
+        CHECK_THROWS_AS(c.end_stream(std::vector<HostSlot>{s4, s4}), std::logic_error);
+        CHECK_THROWS_AS((void)c.stream_slot(3), std::invalid_argument);
+        CHECK(c.state(s4) == State::transient);
+        c.end_waves({});
+        c.end_stream(std::vector<HostSlot>{s5, s4, s2});
+        for (const HostSlot& h : {s4, s5, s2}) {
+            CHECK(c.state(h) == State::free);
+        }
+        CHECK_THROWS_AS(c.end_stream(std::vector<HostSlot>{s4}), std::logic_error);  // already free
+        (void)c.commit();
+        CHECK(c.state(s4) == State::free);
+        CHECK(f.warnings.size() == 1);  // host_load_failed of 0 7
+        // The freed FIFO in end_stream's order, then the lingering e1, then the computed transient e6.
+        CHECK(must(c.stream_slot(0)).index == 5);
+        CHECK(must(c.lease(0, 4)).index == 4);
+        CHECK(must(c.stream_slot(0)).index == 2);
+        CHECK(must(c.stream_slot(0)).index == 1);
+        CHECK_FALSE(c.find(0, 1));
+        const HostSlot t = must(c.stream_slot(0));  // tier 3: e6's slot, computed at end_waves
+        CHECK(t.index == 0);
+        CHECK_FALSE(c.find(0, 6));
+        CHECK(c.transients().size() == 1);  // e4 only
+        CHECK_FALSE(c.stream_slot(0));      // e4 not computed, slot 3 resident
+    }
+
+    TEST_CASE("host_cache: stream head: a touched lingering slot becomes a stream slot, bytes and mark kept") {
+        Fixture f;  // class 0: 6 slots, layer 0's 8 experts
+        HostCache& c = f.c();
+        const HostSlot a = f.leased(0, 0);
+        const HostSlot b = f.leased(0, 1);
+        c.apply(admit_release({}, {ref(0, 0), ref(0, 1)}));
+        c.touch(a);
+        CHECK_THROWS_AS(c.stream_head(b), std::logic_error);  // lingering, not touched
+        const HostSlot l = must(c.lease(0, 2));
+        CHECK_THROWS_AS(c.stream_head(l), std::logic_error);  // leased, its read not done
+        c.stream_head(a);
+        CHECK_FALSE(c.find(0, 0));
+        CHECK(c.state(a) == State::transient);
+        CHECK(c.landed(a).load());
+        CHECK(a.data[0] == pattern(f.recs[0].offset));
+        CHECK_FALSE(lists(c.transients(), ref(0, 0)));        // e0 left the transients
+        CHECK_THROWS_AS(c.stream_head(a), std::logic_error);  // already a stream slot
+        c.end_waves({});
+        c.end_stream(std::vector<HostSlot>{a});
+        CHECK(c.state(a) == State::free);
+        CHECK_FALSE(c.find(0, 0));
+        CHECK(must(c.find(0, 1)).index == b.index);  // the other lingering slot is unchanged
+    }
+
+    TEST_CASE("host_cache: resident digest: the resident map entries only") {
+        Fixture f;
+        HostCache& c = f.c();
+        const HostCache::Digest empty = c.resident_digest();
+        CHECK(empty.count == 0);
+        f.leased(0, 0);
+        f.leased(0, 1);
+        CHECK(c.resident_digest() == empty);  // transients do not count
+        c.apply(admit_release({ref(0, 1)}, {ref(0, 0)}));
+        const HostCache::Digest one = c.resident_digest();
+        CHECK(one.count == 1);
+        CHECK(one.hash != empty.hash);
+        (void)must(c.stream_slot(0));  // the lingering e0's slot is not resident: no change
+        CHECK(c.resident_digest() == one);
+        Decisions d;
+        d.host_evict = {ref(0, 1)};
+        c.apply(d);
+        CHECK(c.resident_digest() == empty);
+    }
+
     TEST_CASE("host_cache: lingering hit: touch keeps bytes and mark, leaves the FIFO, waits for end_waves") {
         Fixture f({2, 1, 1});
         HostCache& c = f.c();

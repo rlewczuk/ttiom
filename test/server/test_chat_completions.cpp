@@ -413,6 +413,20 @@ TEST_SUITE("chat_completions") {
             "messages[0].reasoning_content");
     }
 
+    TEST_CASE("request: an assistant message's prefix") {
+        const auto w = ok(with_messages(
+            {{{"role", "user"}, {"content", "x"}},
+             {{"role", "assistant"}, {"content", "a"}},
+             {{"role", "assistant"}, {"content", "b"}, {"prefix", true}}}));
+        CHECK(!w.request.messages[1].prefix);
+        CHECK(w.request.messages[2].prefix);
+        check_400(
+            bad(with_messages(
+                {{{"role", "user"}, {"content", "x"}}, {{"role", "assistant"}, {"content", "b"}, {"prefix", 1}}})),
+            "invalid_value",
+            "messages[1].prefix");
+    }
+
     TEST_CASE("request: tools") {
         const auto w = ok(base(
             {{"tools",

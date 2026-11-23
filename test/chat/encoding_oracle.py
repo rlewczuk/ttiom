@@ -262,6 +262,15 @@ CASES = {
             assistant("no"),
         ],
     },
+    # render()'s request tools without a leading system message: an empty system message carries them.
+    "request_tools_empty_system_chat": {
+        "messages": [{"role": "system", "content": "", "tools": [WEATHER]}, user("Hi")],
+    },
+    "request_tools_empty_system_thinking": {
+        "thinking_mode": "thinking",
+        "reasoning_effort": 50,
+        "messages": [{"role": "system", "content": "", "tools": [WEATHER]}, user("Hi")],
+    },
     "ends_with_assistant": {
         "thinking_mode": "thinking",
         "messages": [SYSTEM, user("Hi"), assistant("Hello there", "Greet back.")],

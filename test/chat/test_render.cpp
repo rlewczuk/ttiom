@@ -137,7 +137,7 @@ TEST_SUITE("render") {
         const Rendered c = render(chat);
         CHECK(
             prompt(c) == text_parts(
-                             "<｜begin▁of▁sentence｜><｜System｜>" + tools_block({WEATHER_SCHEMA}) +
+                             "<｜begin▁of▁sentence｜><｜System｜>\n\n" + tools_block({WEATHER_SCHEMA}) +
                              "<｜User｜>Hi<｜Assistant｜></think>"));
         check_start(c, Start::Kind::content);
 
@@ -145,8 +145,8 @@ TEST_SUITE("render") {
         const Rendered r = render(chat);
         CHECK(
             prompt(r) == text_parts(
-                             "<｜begin▁of▁sentence｜><｜System｜>" + EFFORT_75 + tools_block({WEATHER_SCHEMA}) +
-                             "<｜User｜>Hi<｜Assistant｜><think>"));
+                             "<｜begin▁of▁sentence｜><｜System｜>" + EFFORT_75 + "\n\n" +
+                             tools_block({WEATHER_SCHEMA}) + "<｜User｜>Hi<｜Assistant｜><think>"));
         check_start(r, Start::Kind::reasoning);
     }
 
@@ -212,21 +212,35 @@ TEST_SUITE("render") {
         check_start(r, Start::Kind::reasoning);
     }
 
-    TEST_CASE("turn instructions go before a trailing assistant message, which stays open") {
+    TEST_CASE("turn instructions go before an open trailing assistant message") {
         Chat chat;
         chat.mode = Mode::chat;
         chat.response_format.kind = ResponseFormat::Kind::json_object;
         chat.messages = {msg(Role::user, "Hi"), msg(Role::assistant, "{\"a\": ")};
+        chat.messages.back().prefix = true;
         const Rendered r = render(chat);
         CHECK(prompt(r) == parts({BOS, USER, "Hi", SYSTEM, JSON_ONLY, ASSISTANT, END_THINK, "{\"a\": "}));
         check_start(r, Start::Kind::content);
     }
 
-    TEST_CASE("a trailing assistant message is rendered without EOS") {
+    TEST_CASE("turn instructions follow a closed trailing assistant message") {
+        Chat chat;
+        chat.mode = Mode::chat;
+        chat.response_format.kind = ResponseFormat::Kind::json_object;
+        chat.messages = {msg(Role::user, "Hi"), msg(Role::assistant, "Hello")};
+        const Rendered r = render(chat);
+        CHECK(
+            prompt(r) ==
+            parts({BOS, USER, "Hi", ASSISTANT, END_THINK, "Hello", EOS, SYSTEM, JSON_ONLY, ASSISTANT, END_THINK}));
+        check_start(r, Start::Kind::content);
+    }
+
+    TEST_CASE("a trailing assistant message with prefix is rendered without EOS") {
         Chat chat;
         chat.mode = Mode::thinking;
         Message prefix = msg(Role::assistant, "The answer is");
         prefix.reasoning = "Think.";
+        prefix.prefix = true;
         chat.messages = {msg(Role::user, "Q"), prefix};
         const Rendered r = render(chat);
         CHECK(
@@ -240,12 +254,42 @@ TEST_SUITE("render") {
         check_start(c, Start::Kind::content);
     }
 
+    TEST_CASE("a trailing assistant message without prefix is closed and a new assistant turn follows") {
+        Chat chat;
+        chat.mode = Mode::thinking;
+        Message closed = msg(Role::assistant, "The answer is");
+        closed.reasoning = "Think.";
+        chat.messages = {msg(Role::user, "Q"), closed};
+        const Rendered r = render(chat);
+        CHECK(
+            prompt(r) == parts(
+                             {BOS,
+                              SYSTEM,
+                              EFFORT_75,
+                              USER,
+                              "Q",
+                              ASSISTANT,
+                              THINK,
+                              "Think.",
+                              END_THINK,
+                              "The answer is",
+                              EOS,
+                              ASSISTANT,
+                              THINK}));
+        check_start(r, Start::Kind::reasoning);
+
+        chat.mode = Mode::chat;
+        const Rendered c = render(chat);
+        CHECK(prompt(c) == parts({BOS, USER, "Q", ASSISTANT, END_THINK, "The answer is", EOS, ASSISTANT, END_THINK}));
+        check_start(c, Start::Kind::content);
+    }
+
     TEST_CASE("forced calls render in chat mode") {
         Chat chat;
         chat.mode = Mode::thinking;
         chat.tools = ordered_json::array({weather()});
         chat.messages = {msg(Role::user, "Hi")};
-        const std::string head = "<｜begin▁of▁sentence｜><｜System｜>" + tools_block({WEATHER_SCHEMA}) +
+        const std::string head = "<｜begin▁of▁sentence｜><｜System｜>\n\n" + tools_block({WEATHER_SCHEMA}) +
                                  "<｜User｜>Hi<｜Assistant｜></think>\n\n<｜DSML｜ calls>\n";
 
         chat.tool_choice.kind = ToolChoice::Kind::required;
@@ -267,7 +311,8 @@ TEST_SUITE("render") {
         chat.mode = Mode::thinking;
         chat.tools = ordered_json::array({weather()});
         chat.messages = {msg(Role::user, "Hi"), msg(Role::assistant, "Let me check.")};
-        const std::string head = "<｜begin▁of▁sentence｜><｜System｜>" + tools_block({WEATHER_SCHEMA}) +
+        chat.messages.back().prefix = true;
+        const std::string head = "<｜begin▁of▁sentence｜><｜System｜>\n\n" + tools_block({WEATHER_SCHEMA}) +
                                  "<｜User｜>Hi<｜Assistant｜></think>Let me check.\n\n<｜DSML｜ calls>\n";
 
         chat.tool_choice.kind = ToolChoice::Kind::required;
@@ -279,6 +324,21 @@ TEST_SUITE("render") {
         r = render(chat);
         CHECK(prompt(r) == text_parts(head + "<｜DSML｜ invoke name=\"get_weather\">\n"));
         check_start(r, Start::Kind::invoke, "get_weather");
+    }
+
+    TEST_CASE("a forced call after a closed assistant message opens a new chat-mode turn") {
+        Chat chat;
+        chat.mode = Mode::thinking;
+        chat.tools = ordered_json::array({weather()});
+        chat.messages = {msg(Role::user, "Hi"), msg(Role::assistant, "Let me check.")};
+        chat.tool_choice.kind = ToolChoice::Kind::required;
+        const Rendered r = render(chat);
+        CHECK(
+            prompt(r) == text_parts(
+                             "<｜begin▁of▁sentence｜><｜System｜>\n\n" + tools_block({WEATHER_SCHEMA}) +
+                             "<｜User｜>Hi<｜Assistant｜></think>Let me check.<｜end▁of▁sentence｜><｜Assistant｜>"
+                             "</think>\n\n<｜DSML｜ calls>\n"));
+        check_start(r, Start::Kind::calls);
     }
 
     TEST_CASE("a named call matches a namespaced tool by its qualified name") {

@@ -106,7 +106,7 @@ struct Turn {
     std::vector<ToolCall> tool_calls{};
     ordered_json tools{}, response_format{};
     std::optional<Task> task{};
-    bool tools_gap = true, open = false;
+    bool open = false;
     int index = -1, request_tools_from = -1;
 };
 
@@ -212,7 +212,6 @@ std::vector<Turn> merge_tool_messages(std::vector<Item> items) {
         t.tools = std::move(m.tools);
         t.response_format = std::move(m.response_format);
         t.task = m.task;
-        t.tools_gap = item.tools_gap;
         t.open = item.open;
         t.index = item.index;
         t.request_tools_from = item.request_tools_from;
@@ -391,9 +390,7 @@ void render_message(
             }
             put_blocks(out, msg.content);
             if (!tools.empty()) {
-                if (msg.tools_gap) {
-                    out.tmpl("\n\n");
-                }
+                out.tmpl("\n\n");
                 render_tools(out, tools);
             }
             if (truthy(msg.response_format)) {
@@ -607,8 +604,12 @@ Rendered render(const Chat& chat) {
                                return it.msg.role == Role::system && truthy(it.msg.tools);
                            });
 
-    // Turn instructions: one mid-conversation system message after the last message (before a trailing assistant
-    // message), so every earlier prefix is unchanged. Exception (review R1-5, awaiting a Spec decision): when
+    // A trailing assistant message with prefix is an open prefix (DeepSeek's prefix completion); without it, it is a
+    // closed history turn and a new assistant turn follows.
+    const bool open_prefix = !items.empty() && items.back().msg.role == Role::assistant && items.back().msg.prefix;
+
+    // Turn instructions: one mid-conversation system message after the last message (before an open trailing
+    // assistant message), so every earlier prefix is unchanged. Exception (review R1-5, awaiting a Spec decision): when
     // thinking is dropped, the message counts as the last user turn of _drop_thinking_messages, so an in-progress
     // assistant turn after the last real user message loses its reasoning, as encoding.py itself does.
     std::vector<std::string> sentences;
@@ -630,11 +631,11 @@ Rendered render(const Chat& chat) {
         if (chat.response_format.kind == ResponseFormat::Kind::json_schema) {
             instructions.msg.response_format = chat.response_format.schema;
         }
-        const bool trailing_assistant = !items.empty() && items.back().msg.role == Role::assistant;
-        items.insert(trailing_assistant ? items.end() - 1 : items.end(), std::move(instructions));
+        items.insert(open_prefix ? items.end() - 1 : items.end(), std::move(instructions));
     }
 
-    // Request tools: on a leading system message, else on a system message of their own at index 0.
+    // Request tools: on a leading system message, else on an empty system message of their own at index 0, as
+    // DeepSeek's toolkit renders them.
     if (truthy(chat.tools)) {
         if (!items.empty() && items.front().msg.role == Role::system) {
             ordered_json& tools = items.front().msg.tools;
@@ -650,7 +651,6 @@ Rendered render(const Chat& chat) {
         } else {
             Item tools_message{Message{Role::system}};
             tools_message.msg.tools = chat.tools;
-            tools_message.tools_gap = false;
             tools_message.request_tools_from = 0;
             items.insert(items.begin(), std::move(tools_message));
         }
@@ -680,13 +680,19 @@ Rendered render(const Chat& chat) {
         }
     }
 
-    // A trailing assistant message is an open prefix (DeepSeek's prefix completion).
-    if (!items.empty() && items.back().msg.role == Role::assistant) {
+    if (open_prefix) {
         items.back().open = true;
     }
+    // encoding.py emits the generation header only after user and system turns: after a closed assistant turn it is
+    // the recipe's render_conversation header.
+    const bool closed_assistant = !open_prefix && !items.empty() && items.back().msg.role == Role::assistant;
 
     detail::PartsBuilder out;
     detail::encode(out, std::move(items), mode, chat.effort, chat.drop_thinking);
+    if (closed_assistant) {
+        out.tmpl("<｜Assistant｜>");
+        out.tmpl(mode == Mode::thinking ? "<think>" : "</think>");
+    }
 
     Start start{Start::Kind::content, {}};
     if (forced) {

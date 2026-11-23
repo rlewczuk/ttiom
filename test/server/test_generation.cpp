@@ -7,9 +7,12 @@
 #include "server/generation.hpp"
 
 #include <doctest/doctest.h>
+#include <openssl/evp.h>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstdio>
 #include <fstream>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -113,6 +116,19 @@ struct Unit {
         return std::get<gen::ApiError>(x);
     }
 };
+
+std::string sha256_hex(const std::string& s) {
+    std::array<unsigned char, 32> md{};
+    unsigned int n = 0;
+    REQUIRE(EVP_Digest(s.data(), s.size(), md.data(), &n, EVP_sha256(), nullptr) == 1);
+    std::string hex;
+    for (unsigned int i = 0; i < n; ++i) {
+        std::array<char, 3> b{};
+        std::snprintf(b.data(), b.size(), "%02x", md[i]);
+        hex += b.data();
+    }
+    return hex;
+}
 
 std::string prompt_text(const gen::Prepared& pr) { return p::joined(std::get<p::Parts>(pr.generate.prompt)); }
 std::optional<int> effort_line(const gen::Prepared& pr) {
@@ -616,6 +632,40 @@ TEST_SUITE("generation") {
             CHECK(!pr.thinking);
             CHECK(pr.start.kind == ttiom::chat::Start::Kind::calls);
         }
+        SUBCASE("allowed_tools renders only the allowed tools") {
+            r.tool_choice.kind = gen::ToolChoice::Kind::allowed;
+            r.tool_choice.allowed = {"g"};
+            const std::string text = prompt_text(u.ok(r));
+            CHECK(text.find(R"({"name": "g", "description": "Tool g")") != std::string::npos);
+            CHECK(text.find(R"("name": "f")") == std::string::npos);
+            CHECK(text.find("Tool f") == std::string::npos);
+
+            r.tool_choice.allowed = {};
+            CHECK(prompt_text(u.ok(r)).find("## Tools") == std::string::npos);
+            r.tool_choice.allowed_required = true;
+            check_invalid(u.error(r), "tool_choice");  // required with nothing to call
+        }
+    }
+
+    TEST_CASE("a trailing assistant message: open with prefix, else closed with a new assistant turn") {
+        const Unit u;
+        gen::Request r = req("Q");
+        r.messages.push_back(msg(gen::Role::assistant, "The answer is"));
+        SUBCASE("thinking") {
+            const auto closed = u.ok(r);
+            CHECK(prompt_text(closed).ends_with("The answer is<｜end▁of▁sentence｜><｜Assistant｜><think>"));
+            CHECK(closed.start.kind == ttiom::chat::Start::Kind::reasoning);
+            r.messages.back().prefix = true;
+            const auto open = u.ok(r);
+            CHECK(prompt_text(open).ends_with("</think>The answer is"));
+            CHECK(open.start.kind == ttiom::chat::Start::Kind::content);
+        }
+        SUBCASE("chat") {
+            r.thinking = false;
+            CHECK(prompt_text(u.ok(r)).ends_with("The answer is<｜end▁of▁sentence｜><｜Assistant｜></think>"));
+            r.messages.back().prefix = true;
+            CHECK(prompt_text(u.ok(r)).ends_with("<｜Assistant｜></think>The answer is"));
+        }
     }
 
     TEST_CASE("parallel_tool_calls false, response_format") {
@@ -662,9 +712,7 @@ TEST_SUITE("generation") {
                {{"name", "patch"},
                 {"description", "Tool patch"},
                 {"parameters",
-                 {{"type", "object"},
-                  {"properties", {{"input", {{"type", "string"}, {"description", "Tool patch"}}}}},
-                  {"required", {"input"}}}}}}}});
+                 {{"type", "object"}, {"properties", {{"input", {{"type", "string"}}}}}, {"required", {"input"}}}}}}}});
         chat.messages = {
             c::Message{c::Role::system, {c::Block{c::Block::Kind::text, "Be brief."}}},
             c::Message{c::Role::user, {c::Block{c::Block::Kind::text, "Fix it"}}},
@@ -678,6 +726,46 @@ TEST_SUITE("generation") {
         chat.messages.push_back(ct);
         CHECK(pr.generate.prompt == c::render(chat).prompt);
         CHECK(prompt_text(pr).find("<｜System｜>") != std::string::npos);
+        // The description once, on the function; the input parameter has none.
+        const std::string text = prompt_text(pr);
+        const auto first = text.find("Tool patch");
+        REQUIRE(first != std::string::npos);
+        CHECK(text.find("Tool patch", first + 1) == std::string::npos);
+        CHECK(text.find(R"("properties": {"input": {"type": "string"}})") != std::string::npos);
+    }
+
+    TEST_CASE("Codex's apply_patch custom tool renders DeepSeek's fixed definition") {
+        const Unit u;
+        gen::Request r = req();
+        r.tools = {tool("apply_patch", true), tool("other", true)};
+        r.tools[0].description = "The client's own description.";
+        for (const bool thinking : {true, false}) {
+            CAPTURE(thinking);
+            r.thinking = thinking;
+            const auto pr = u.ok(r);
+            CHECK(pr.custom_tools == std::set<std::string>{"apply_patch", "other"});
+            const std::string text = prompt_text(pr);
+            CHECK(text.find("The client's own description.") == std::string::npos);
+            const auto at = text.find(R"({"name": "apply_patch")");
+            REQUIRE(at != std::string::npos);
+            const ordered_json f = ordered_json::parse(text.substr(at, text.find('\n', at) - at));
+            const std::string d = f.at("description");
+            CHECK(d.starts_with("Use the `apply_patch` tool to edit files.\n"));
+            CHECK(d.ends_with("NEVER ABSOLUTE.\n"));
+            CHECK(d.size() == 2904);
+            // deepseek-recipe 935817c's text, decoded from its Rust source (research/recipe-rendering.md).
+            CHECK(sha256_hex(d) == "61ba80c17ce57a268eb51183c72d8edd5b71cfacacaf10e2bc6196e0cf1a842c");
+            CHECK(
+                f.at("parameters").dump() ==
+                R"({"type":"object","additionalProperties":false,"properties":{"input":{"type":"string",)"
+                R"("description":"The entire contents of the apply_patch command (the *** Begin Patch ... *** End )"
+                R"(Patch envelope)."}},"required":["input"]})");
+            // Another custom tool keeps the generic form.
+            CHECK(
+                text.find(R"({"name": "other", "description": "Tool other", "parameters": {"type": "object", )"
+                          R"("properties": {"input": {"type": "string"}}, "required": ["input"]}})") !=
+                std::string::npos);
+        }
     }
 
     // ---- error rows ----
@@ -901,6 +989,23 @@ TEST_SUITE("generation") {
         CHECK(one.finished == gen::Finish::tool_calls);
         CHECK(b.warnings("extra_tool_call_dropped").size() == 1);
         CHECK(b.warnings("extra_tool_call_dropped")[0]["id"] == "req-1");
+    }
+
+    TEST_CASE("generate: a call outside allowed_tools becomes text and is logged") {
+        const json tokens = cat({open_calls(), call("f", "k", "v1"), close_calls(), json{EOS}});
+        Bench b({script({{"rules", {{{"when", {{"contains", "outside"}}}, {"tokens", tokens}}}}})});
+        gen::Request r = chat_req("call outside");
+        r.tools = {tool("f"), tool("g")};
+        r.tool_choice.kind = gen::ToolChoice::Kind::allowed;
+        r.tool_choice.allowed = {"g"};
+        RecordingSink s;
+        b.g().generate(r, s, nullptr, nullptr);
+        CHECK(s.starts.empty());
+        CHECK(s.joined('C').find("invoke name=\"f\"") != std::string::npos);
+        CHECK(s.finished == gen::Finish::stop);
+        CHECK(b.warnings("tool_not_allowed").size() == 1);
+        const auto prompt = b.sent("generate").at(0)["parts"].dump();
+        CHECK(prompt.find(R"(\"name\": \"f\")") == std::string::npos);
     }
 
     TEST_CASE("generate: a custom call has no argument deltas and its raw input") {

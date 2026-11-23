@@ -32,7 +32,6 @@ private:
 // A message with the flags only render() sets.
 struct Item {
     Message msg;
-    bool tools_gap = true;        // false: no "\n\n" before "## Tools" (a system message inserted for request tools)
     bool open = false;            // no EOS after an assistant message (encoding.py's wo_eos)
     int index = -1;               // the position in Chat::messages, for RenderError::param; -1 for inserted messages
     int request_tools_from = -1;  // msg.tools[j] for j >= this are Chat::tools[j - this]

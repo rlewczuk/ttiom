@@ -40,6 +40,7 @@ struct Message {
     std::string content, reasoning;  // content: text parts already joined
     std::vector<ToolCall> tool_calls;
     std::string tool_call_id;
+    bool prefix = false;  // assistant, Chat Completions only: the last message is an open prefix to continue
 };
 struct Tool {
     std::string name, description;

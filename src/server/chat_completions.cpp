@@ -124,6 +124,7 @@ gen::Message message_of(const ordered_json& m, const std::string& p) {
         } else if (auto alt = string_of(m, "reasoning", p)) {
             out.reasoning = std::move(*alt);
         }
+        out.prefix = bool_of(m, "prefix", p).value_or(false);
     }
     if (*r == gen::Role::tool) {
         out.tool_call_id = required_string(m, "tool_call_id", p);

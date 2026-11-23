@@ -36,6 +36,7 @@ struct Message {
     std::string tool_call_id{};               // tool
     ordered_json tools{}, response_format{};  // per message, as encoding.py (null: none); the APIs use Chat's
     std::optional<Task> task{};
+    bool prefix = false;  // assistant, last message only: an open prefix to continue (DeepSeek's prefix completion)
 };
 enum class Mode : std::uint8_t { chat, thinking };
 struct ToolChoice {

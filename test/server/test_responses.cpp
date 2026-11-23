@@ -1339,6 +1339,24 @@ TEST_SUITE("responses_e2e") {
         body_of(post(p, garbage));
     }
 
+    TEST_CASE("a trailing assistant message item is always a closed turn, prefix or not") {
+        InProcess s({"log.traffic=all"}, {script(scripted_rules())});
+        wait_healthy(s.port());
+        for (const bool prefix : {false, true}) {
+            CAPTURE(prefix);
+            json item = {{"type", "message"}, {"role", "assistant"}, {"content", "ponder"}};
+            if (prefix) {
+                item["prefix"] = true;
+            }
+            body_of(post(s.port(), resp({{{"role", "user"}, {"content", "q"}}, item})));
+            const auto prompts = generate_prompts(s);
+            REQUIRE(!prompts.empty());
+            CAPTURE(prompts.back());
+            CHECK(prompts.back().ends_with(
+                R"(ponder",{"special":"<｜end▁of▁sentence｜>"},{"special":"<｜Assistant｜>"},{"special":"<think>"}])"));
+        }
+    }
+
     TEST_CASE(
         "encrypted_content: responses.compress_reasoning=true writes tag 1, and it sent back reaches the prompt") {
         InProcess s({"log.traffic=all", "responses.compress_reasoning=true"}, {script(scripted_rules())});

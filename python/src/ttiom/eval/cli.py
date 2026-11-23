@@ -11,7 +11,7 @@ from pathlib import Path
 
 from ttiom import paths
 from ttiom.client import EngineError, RequestError
-from ttiom.eval import abba, batch, hygiene, matrix, quality, repro, scope, server_speed, speed
+from ttiom.eval import abba, batch, constrained_speed, hygiene, matrix, quality, repro, scope, server_speed, speed
 from ttiom.eval.runs import RunError
 
 
@@ -139,6 +139,13 @@ COMMANDS: dict[str, Command] = {
         server_speed.add_arguments,
         server_speed.run,
         600,
+    ),
+    "constrained-speed": Command(
+        "the cost of constrained decode: two captured generate lines with and without their grammar, U C C U at 1 "
+        "Session, and the mask's ms per row at 1, 8 and 32",
+        constrained_speed.add_arguments,
+        constrained_speed.run,
+        2400,
     ),
     "batch-quality": Command(
         "the Teacher's segments scored at sessions=1, and at sessions=32 idle and while 31 requests generate",

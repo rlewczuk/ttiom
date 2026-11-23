@@ -1,0 +1,58 @@
+{
+ "model": "deepseek-v4.1-flash",
+ "messages": [
+  {
+   "role": "user",
+   "content": "List the 10 most populous cities of Europe, with their country, their population in millions and whether each is its country's capital. Answer with JSON only."
+  }
+ ],
+ "thinking": {
+  "type": "disabled"
+ },
+ "temperature": 0,
+ "seed": 1,
+ "max_tokens": 512,
+ "stream": true,
+ "response_format": {
+  "type": "json_schema",
+  "json_schema": {
+   "name": "cities",
+   "schema": {
+    "type": "object",
+    "properties": {
+     "cities": {
+      "type": "array",
+      "items": {
+       "type": "object",
+       "properties": {
+        "name": {
+         "type": "string"
+        },
+        "country": {
+         "type": "string"
+        },
+        "population_millions": {
+         "type": "number"
+        },
+        "capital": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "name",
+        "country",
+        "population_millions",
+        "capital"
+       ],
+       "additionalProperties": false
+      }
+     }
+    },
+    "required": [
+     "cities"
+    ],
+    "additionalProperties": false
+   }
+  }
+ }
+}

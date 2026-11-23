@@ -278,6 +278,34 @@ efb497a, N = 5, `--timeout 600` per phase (357, 354, 369, 351 s), load1 2.8 at t
 - Decode: server 10.551 tok/s vs direct 10.573 (pooled medians), ratio 0.998 ≥ 0.98: PASS.
 - TTFT: server 8033.9 ms − direct 7942.7 ms = 91.2 ms ≤ `count` 1.1 ms + 100 ms: PASS. The gap is the engine's prefill variance between phases (its own prefill medians differ by 89 ms); TTFT minus the engine's queue and prefill ms is 12.8 ms through the server and 13.1 ms direct, and the server's count before dispatch shows as 2.1 ms of `queue_ms`. With a margin this thin, a rerun on a busier machine can fail the TTFT line on prefill noise alone: compare the engine columns before blaming the server.
 
+## Constrained decoding (`ttiom-eval constrained-speed`)
+
+`python/src/ttiom/eval/constrained_speed.py` measures what an Output Constraint's grammar (`docs/ENGINE-JSONL.md` § Grammars) costs in decode, on the engine driven directly, so the constrained (C) and unconstrained (U) sides have exactly the same prompt:
+
+```sh
+uv run --project python ttiom-eval constrained-speed --fake --runs 1 --out DIR      # host: the wiring only
+scripts/device-run --device --ram --timeout 3600 -- uv run --project python ttiom-eval constrained-speed --runs 3 --out DIR
+```
+
+- **Two Requests**, committed as `python/src/ttiom/eval/data/constrained-speed-{tool,json}.json`. `tool`: thinking mode (`reasoning_effort` low; the server's sampling defaults, temperature 1, `top_p` 0.95), three agent-like tools and a task that leads to a call. `json`: chat mode, temperature 0 (so constrained rows take the greedy readback path, `docs/architecture.md` § 3.6), a `json_schema` asking for an array of 10 objects. Both `seed` 1 and `max_tokens` 512 (a raise is a change to the committed file).
+- **Capture:** a fake host server gets each Request once; its `generate` line, without the id, is `DIR/capture/<name>-line.json`. C sends it as it is, U without `grammar`. A line without a grammar fails the run.
+- **1 Session** (`sessions-1`, one engine): per Request one uncounted U warm-up of 32 tokens, then the phases U C C U, `--runs` Requests each. A run counts with ≥ 64 completion tokens. **Criterion per Request:** median C `final.timings.decode_tok_s` ≥ 0.95 × median U, over ≥ 2 counted runs per side.
+- **Mask ms per row:** one engine per K = 1, 8, 32 (`sessions` K, `context_length` as `batch-speed`'s), K concurrent copies of `json` at temperature 1 with seeds 1..K, first without the grammar (U), then with it (C). For each C Request `mask_ms` / completion tokens; the table gives their median and p90, and K × median, the mask's host ms per step (masks run one row after another on the Step Thread). The aggregate decode tok/s of each batch (decode tokens over first token to last final) is context, with no criterion.
+- **`summary.md`:** the start and end load and I/O pressure; the two criterion lines; how many `tool` C runs reached `</think>` and the DSML calls block (below that, the mask was timed on the reasoning's any-text fast path only, and `max_tokens` must be raised); one row per run with `decode_tok_s`, completion tokens, finish, `mask_ms`, `grammar_ms`, the decode breakdown's `sampling_ms`, `sync_ms` and `device_h_ms`, and the special tokens seen; the mask table beside GRAMMAR's host figure. `summary.json` adds `criterion`, `mask`, `aggregate_tok_s` and per engine `results`. Raw data: `DIR/sessions-1/runs.jsonl` (each run's sent fields, tokens and final), `DIR/sessions-K/batch-finals.jsonl`, the engines' `engine.stderr.jsonl`.
+- **Reading it:** C − U per token, against `mask_ms` / completion tokens, says how much of the gap the mask itself is; the rest shows in `sampling_ms` (the masked sampling) and, on the greedy path, `sync_ms` and `device_h_ms` (a constrained greedy row reads its logits back instead of the device's argmax). Under `--fake` the numbers mean nothing (the fake decodes in µs).
+
+### Device run (2026-11-23)
+
+c7c6216 (clean), `--runs 3`, one outer device-run (`--timeout 3600`; 1843 s from the lock to the exit, three engines at `--timeout 2400` each); load1 13.1 at the start and 13.8 at the end (other Issues' host jobs), io full avg60 13.6 → 0.0. Report `$TTIOM_DATA_DIR/server-acceptance/20261123T212457Z-constrained-speed`.
+
+| Request | completion tokens | U decode tok/s (median) | C decode tok/s (median) | ratio | C `mask_ms` / token | C − U `sampling_ms` / token | C − U `device_h_ms` / token |
+|---|---|---|---|---|---|---|---|
+| `tool` | 79–86 | 10.554 | 10.626 | 1.007: PASS | 0.013 | −0.68 | ≈ 0 |
+| `json` | 225–226 | 10.465 | 10.200 | 0.975: PASS | 3.49 | +0.16 | −0.77 |
+
+- **The 5 % line holds on both** (6/6 counted per side). Every `tool` C run reached `</think>` and the calls block within 512 tokens (`max_tokens` unchanged). `tool`'s mask is nearly free: the reasoning and the DSML structure are on the any-text fast path or pruned at once, and its masked sampling is cheaper than the unconstrained top_p walk (`sampling_ms` 28 vs 82 per run). `json`'s 3.5 ms per token fits the JSON-string trie walk (GRAMMAR's 10.3 ms per string-state mask) on about a third of the tokens; it is ≈ 3.6 % of a ≈ 95 ms step. A constrained greedy row also waits ≈ 0.8 ms per token less in `device_h_ms` (no device argmax) and pays a little in `sync_ms` (the 517,120 B logits readback, +0.14 ms per token).
+- **Mask ms per row** (`json` at temperature 1): K = 1: 3.50 (one Request); K = 8: median 3.02, p90 3.25, 24.1 ms per step; K = 32: median 2.85, p90 3.06, 91.3 ms per step. Aggregate decode tok/s U → C: 10.56 → 10.36 at 1, 19.67 → 18.71 at 8, 27.32 → 25.01 at 32 (context, no criterion; masks run one row after another on the Step Thread, so at 32 constrained JSON rows the mask is a visible share of the step).
+
 ## Overlap gap (`scripts/overlap-gap`)
 
 _Measured the retired Native Form Hot path (RETIRE-NATIVE)._

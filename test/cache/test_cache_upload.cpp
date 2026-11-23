@@ -32,8 +32,8 @@ struct Uploads {
         std::size_t writes, readies;
     };
     FakeWriter& writer;
-    std::mutex mu;
-    std::vector<Seen> seen;
+    std::mutex mu{};
+    std::vector<Seen> seen{};
 
     ExpertCacheConfig config(ExpertCacheConfig c = host_config()) {
         c.upload = [this](bool on) {

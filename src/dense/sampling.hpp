@@ -46,14 +46,16 @@ struct SampleReads {
     }
 };
 
-// For a step of `rows` rows whose head row is h_row (`chunk`: a prefill chunk, more than 32 rows). Greedy entries all
-// on h_row read argmax_out; any other greedy entry runs the rows argmax, and then every greedy entry reads argmax_rows.
+// For a step of `rows` rows whose head row is h_row (`chunk`: a prefill chunk, more than 32 rows). Unconstrained greedy
+// entries all on h_row read argmax_out; any other unconstrained greedy entry runs the rows argmax, and then every
+// unconstrained greedy entry reads argmax_rows. Every other entry (drawn, or with a mask) reads its logits row.
 // std::invalid_argument, per entry in list order: a row outside [0, rows), a chunk's row other than rows - 1, then
 // check_sampling's errors.
 SampleReads plan_sample_reads(std::span<const RowSample>, int rows, int h_row, bool chunk);
 
-// out[i] for entries[i]: a greedy entry ids[row - id_first], any other sample_logits of logits row row - logit_first
-// (logits: rows of `vocab`, vocab = logits.size() / the read count) at its position. Row after row, in list order.
+// out[i] for entries[i]: an unconstrained greedy entry ids[row - id_first], any other sample_logits of logits row
+// row - logit_first (logits: rows of `vocab`, vocab = logits.size() / the read count) at its position, with its mask.
+// Row after row, in list order.
 void sample_rows(
     std::span<const RowSample> entries,
     std::span<const std::uint32_t> ids,

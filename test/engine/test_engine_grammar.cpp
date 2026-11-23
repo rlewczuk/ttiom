@@ -213,27 +213,6 @@ TEST_SUITE("grammar") {
         CHECK(tokens == token_ids(after.out().lines(), "g"));
     }
 
-    TEST_CASE("a backend without masked sampling refuses every grammar, on the reader and at admission") {
-        const std::string message = "grammar: the backend has no masked sampling";
-        EngineHarness h;
-        Forwarding plain(h);
-        plain.info_masked_sampling = false;
-        REQUIRE(h.queue({gen("early", {{"text", "hello"}, {"grammar", "root ::= \"a\""}})}));
-        start_ready(h, &plain);
-        send_all(
-            h,
-            {gen("late", {{"text", "hi"}, {"grammar", "root ::= .*"}}),
-             gen("bad", {{"text", "hi"}, {"grammar", unparsable}}),
-             gen("free", {{"text", "hi"}, {"max_tokens", 1}})});
-        h.close();
-        CHECK(h.join() == 0);
-        const Lines out = h.out().lines(), err = h.err().lines();
-        check_refusal(out, err, "early", 5, message, true);
-        check_refusal(out, err, "late", 2, message);
-        check_refusal(out, err, "bad", 2, message);
-        CHECK(of(out, "final", "free").at(0).at("finish_reason") == "length");
-    }
-
     TEST_CASE("fake.special_logit 30: an unconstrained greedy request's first token is 259") {
         const Lines out = run_fake(
             {"fake.special_logit=30", "fake.eos_after=-1"},

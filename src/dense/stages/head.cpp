@@ -5,9 +5,11 @@
 // argmax of the step's last valid row only, which write_rows copies into a one-row buffer by head_row. A prefill chunk
 // runs the hc_pre and the norm over its R rows and moves the norm's last valid row into row 0 of that path, the other
 // rows zero, so its programs depend on R only; its argmax row is row 0. The host methods read rows back (no device
-// allocation) and sample on the host (sampling.hpp) unless the temperature is 0. A greedy row other than the step's
-// head row takes its id from the rows argmax over all 32 rows of logits_rm, an eager op outside segment H: it costs
-// ≈ 1.5 ms against 50 µs for one row, which every one-session step would pay inside H (docs/architecture.md § 3.6).
+// allocation) and sample on the host (sampling.hpp) except an unconstrained greedy row; a constrained row (with a mask)
+// reads its logits and is sampled or argmaxed on the host with its mask. An unconstrained greedy row other than the
+// step's head row takes its id from the rows argmax over all 32 rows of logits_rm, an eager op outside segment H: it
+// costs ≈ 1.5 ms against 50 µs for one row, which every one-session step would pay inside H (docs/architecture.md
+// § 3.6).
 
 #include <algorithm>
 #include <array>

@@ -508,7 +508,7 @@ struct EngineState {
             c = check_prompt(job.prompt, *job.codec, job.info, job.limit);
             if (job.generate && job.generate->grammar && !c.rejection) {
                 // NOLINTNEXTLINE(bugprone-unchecked-optional-access): a generate job has the Vocabulary
-                g = check_grammar(*job.generate->grammar, *job.vocabulary, job.info.masked_sampling);
+                g = check_grammar(*job.generate->grammar, *job.vocabulary);
             }
         } catch (...) {  // bad_alloc: the reader's failure path, once run() may return
             end_count();

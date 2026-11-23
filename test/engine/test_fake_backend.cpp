@@ -301,9 +301,8 @@ TEST_SUITE("seam") {
         CHECK(generate(*top, prompt(5), 1) == Ids{259});
     }
 
-    TEST_CASE("masked sampling: info says so, and sample passes SampleRow::allowed to sample_logits") {
+    TEST_CASE("masked sampling: sample passes SampleRow::allowed to sample_logits") {
         const Fake f({"fake.eos_after=-1", "fake.salt=3"});
-        CHECK(f->info().masked_sampling);
         const Ids ids = prompt(4);
         REQUIRE(f->prefill(ids, {}));
         const Row last = expected_row(3, -1, false, 3, ids[3], 0);

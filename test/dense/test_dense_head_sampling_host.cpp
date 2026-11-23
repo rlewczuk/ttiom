@@ -698,6 +698,108 @@ TEST_SUITE("head sampling") {
         CHECK(r.logit_first - r.device_offset == 0);
     }
 
+    TEST_CASE("plan_sample_reads: masked entries read logits") {
+        const Sampling greedy{.temperature = 0.0f};
+        const Sampling drawn{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1};
+        const std::vector<std::uint64_t> all((kVocab + 63) / 64, ~std::uint64_t{0});
+        const std::span<const std::uint64_t> m = all;
+
+        // Constrained greedy on the H row: its logits row, no ids.
+        SampleReads r = plan_sample_reads(std::vector<RowSample>{{31, greedy, 7, m}}, 32, 31, false);
+        CHECK(r.ids_from == SampleReads::From::none);
+        CHECK_FALSE(r.rows_argmax);
+        CHECK(r.id_bytes() == 0);
+        CHECK(r.logit_first == 31);
+        CHECK(r.logit_count == 1);
+        CHECK(r.logit_bytes(kVocab) == 517'120);
+
+        // Constrained greedy on 5 beside unconstrained greedy on the H row: argmax_out for 31 only.
+        r = plan_sample_reads(std::vector<RowSample>{{5, greedy, 7, m}, {31, greedy, 7}}, 32, 31, false);
+        CHECK(r.ids_from == SampleReads::From::argmax_out);
+        CHECK_FALSE(r.rows_argmax);
+        CHECK(r.id_first == 31);
+        CHECK(r.id_count == 1);
+        CHECK(r.logit_first == 5);
+        CHECK(r.logit_count == 1);
+
+        // Unconstrained greedy on 5 beside constrained greedy on the H row: the rows argmax for 5 only.
+        r = plan_sample_reads(std::vector<RowSample>{{5, greedy, 7}, {31, greedy, 7, m}}, 32, 31, false);
+        CHECK(r.rows_argmax);
+        CHECK(r.ids_from == SampleReads::From::argmax_rows);
+        CHECK(r.id_first == 5);
+        CHECK(r.id_count == 1);
+        CHECK(r.logit_first == 31);
+        CHECK(r.logit_count == 1);
+
+        // Rows 2, 9, 20, 30: unconstrained greedy, constrained greedy, drawn, constrained drawn.
+        r = plan_sample_reads(
+            std::vector<RowSample>{{2, greedy, 0}, {9, greedy, 0, m}, {20, drawn, 0}, {30, drawn, 0, m}},
+            32,
+            31,
+            false);
+        CHECK(r.rows_argmax);
+        CHECK(r.ids_from == SampleReads::From::argmax_rows);
+        CHECK(r.id_first == 2);
+        CHECK(r.id_count == 1);
+        CHECK(r.logit_first == 9);
+        CHECK(r.logit_count == 22);
+
+        // After a 100-row chunk: constrained greedy on its last row reads that row's logits.
+        r = plan_sample_reads(std::vector<RowSample>{{99, greedy, 0, m}}, 100, 99, true);
+        CHECK(r.ids_from == SampleReads::From::none);
+        CHECK_FALSE(r.rows_argmax);
+        CHECK(r.logit_first == 99);
+        CHECK(r.logit_count == 1);
+        CHECK(r.device_offset == 99);
+    }
+
+    TEST_CASE("sample_rows: masked entries equal sample_logits with their mask") {
+        const std::vector<float> logits = rows_logits();
+        const auto row_of = [&logits](int row) {
+            return std::span<const float>(logits).subspan(static_cast<std::size_t>(row) * kVocab, kVocab);
+        };
+        // Per row: every id but the row's unmasked argmax (constrained greedy and drawn alike).
+        std::vector<std::vector<std::uint64_t>> masks(32);
+        for (int row = 0; row < 32; ++row) {
+            masks[static_cast<std::size_t>(row)].assign((kVocab + 63) / 64, ~std::uint64_t{0});
+            const auto a = static_cast<std::size_t>(argmax(row_of(row)));
+            masks[static_cast<std::size_t>(row)][a / 64] &= ~(std::uint64_t{1} << (a % 64));
+        }
+        std::vector<RowSample> list;
+        list.reserve(32);
+        for (int row = 0; row < 32; ++row) {
+            // By row % 4: unconstrained greedy, unconstrained drawn, constrained greedy, constrained drawn.
+            const bool masked = row % 4 >= 2;
+            const auto seed = std::uint64_t{1} + static_cast<std::uint64_t>(row);
+            const Sampling s = row % 2 == 0 ? Sampling{.temperature = 0.0f, .seed = seed}
+                                            : Sampling{.temperature = 0.8f, .top_p = 0.95f, .seed = seed};
+            list.push_back(RowSample{
+                .row = row,
+                .sampling = s,
+                .position = 1'000 + row,
+                .allowed = masked ? std::span<const std::uint64_t>(masks[static_cast<std::size_t>(row)])
+                                  : std::span<const std::uint64_t>{}});
+        }
+        std::vector<std::int32_t> want;
+        want.reserve(list.size());
+        for (const RowSample& e : list) {
+            want.push_back(sample_logits(row_of(e.row), e.sampling, e.position, e.allowed));
+        }
+        for (const int row : {2, 6, 10}) {  // constrained greedy: the masked argmax, not the row's argmax
+            CAPTURE(row);
+            CHECK(want[static_cast<std::size_t>(row)] != argmax(row_of(row)));
+        }
+        CHECK(want[0] == argmax(row_of(0)));
+        CHECK(want[4] == 3);  // unconstrained greedy tie to the lower id, as before
+        CHECK(sample_list(logits, list) == want);
+        for (const RowSample& e : list) {
+            CAPTURE(e.row);
+            CHECK(
+                sample_list(logits, std::span(&e, 1)) ==
+                std::vector<std::int32_t>{want[static_cast<std::size_t>(e.row)]});
+        }
+    }
+
     TEST_CASE("plan_sample_reads: invalid lists throw before any read") {
         const Sampling greedy{.temperature = 0.0f};
         const auto plan = [](const std::vector<RowSample>& list, int rows, bool chunk) {

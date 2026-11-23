@@ -32,8 +32,6 @@ struct ModelInfo {
     std::uint32_t cache_slots;
     std::int32_t sessions = 1;         // slots served: the `sessions` key
     std::int64_t chunk_tokens = 2048;  // a prefill chunk's limit: prefill.chunk_tokens
-    // sample honours SampleRow::allowed; without it the engine refuses every grammar (interim, until DEVICE-MASK).
-    bool masked_sampling = false;
 };
 
 struct Sampling {
@@ -134,8 +132,7 @@ public:
     virtual void window(std::span<const Part> parts) = 0;
     // One id per row into out (out.size() == rows.size()), rows of distinct sessions, each from its session's last
     // fed row. Temperature 0: argmax, ties to the lower id. A row's `allowed` masks its draw as dense::sample_logits
-    // does (masked ids count as −∞ before temperature, top_k and top_p); std::invalid_argument for a mask when
-    // info().masked_sampling is false.
+    // does (masked ids count as −∞ before temperature, top_k and top_p).
     virtual void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) = 0;
     virtual Counters counters() const = 0;
     virtual Picks session_picks(std::int32_t session) const = 0;

@@ -45,9 +45,9 @@ struct GrammarCheck {
     double ms = 0;  // grammar_ms
 };
 
-// The compile after the prompt checks (docs/ENGINE-JSONL.md § Grammars), on the reader or at admission. Without
-// masked sampling nothing is compiled. Throws only what is not a GrammarError.
-GrammarCheck check_grammar(std::string_view text, const grammar::Vocabulary&, bool masked_sampling);
+// The compile after the prompt checks (docs/ENGINE-JSONL.md § Grammars), on the reader or at admission. Throws only
+// what is not a GrammarError.
+GrammarCheck check_grammar(std::string_view text, const grammar::Vocabulary&);
 
 // The Vocabulary of ids 0 .. info.vocab − 1 (token_bytes, is_special) with info.eos.
 grammar::Vocabulary make_vocabulary(const Codec&, const ModelInfo&);

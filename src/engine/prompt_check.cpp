@@ -99,17 +99,13 @@ PromptCheck check_prompt(
     return c;
 }
 
-GrammarCheck check_grammar(std::string_view text, const grammar::Vocabulary& vocabulary, bool masked_sampling) {
+GrammarCheck check_grammar(std::string_view text, const grammar::Vocabulary& vocabulary) {
     const auto t0 = std::chrono::steady_clock::now();
     GrammarCheck c;
-    if (!masked_sampling) {
-        c.refusal = "grammar: the backend has no masked sampling";
-    } else {
-        try {
-            c.grammar = grammar::compile(text, vocabulary);
-        } catch (const grammar::GrammarError& e) {
-            c.refusal = std::string("grammar: ") + e.what() + " at byte " + std::to_string(e.offset());
-        }
+    try {
+        c.grammar = grammar::compile(text, vocabulary);
+    } catch (const grammar::GrammarError& e) {
+        c.refusal = std::string("grammar: ") + e.what() + " at byte " + std::to_string(e.offset());
     }
     c.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     return c;

@@ -115,8 +115,7 @@ ModelInfo FakeBackend::info() const {
         .kv_mib = 0,
         .cache_slots = 0,
         .sessions = sessions_,
-        .chunk_tokens = static_cast<std::int64_t>(chunk_),
-        .masked_sampling = true};
+        .chunk_tokens = static_cast<std::int64_t>(chunk_)};
 }
 
 void FakeBackend::load_initial_experts(bool wait) {

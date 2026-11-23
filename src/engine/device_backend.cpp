@@ -376,17 +376,12 @@ public:
             throw std::invalid_argument(
                 "sample: " + std::to_string(out.size()) + " outputs for " + std::to_string(rows.size()) + " rows");
         }
-        for (const SampleRow& r : rows) {  // until DEVICE-MASK: info().masked_sampling is false
-            if (!r.allowed.empty()) {
-                throw std::invalid_argument("sample: masked sampling is not implemented on the device");
-            }
-        }
         if (!rows_) {
             if (rows.size() != 1) {
                 throw std::invalid_argument("sample: one row at sessions = 1");
             }
             check_session(rows[0].session);
-            out[0] = stack_->sample(dense_sampling(rows[0].sampling));
+            out[0] = stack_->sample(dense_sampling(rows[0].sampling), rows[0].allowed);
             return;
         }
         if (rows.empty() || rows.size() > samples_.size()) {
@@ -405,7 +400,10 @@ public:
                 throw std::logic_error("sample: session " + std::to_string(s) + " has no row in the last step");
             }
             samples_[i] = dense::RowSample{
-                .row = row, .sampling = dense_sampling(rows[i].sampling), .position = stack_->position(s)};
+                .row = row,
+                .sampling = dense_sampling(rows[i].sampling),
+                .position = stack_->position(s),
+                .allowed = rows[i].allowed};
         }
         const std::vector<std::int32_t> ids =
             stack_->sample(std::span<const dense::RowSample>(samples_).first(rows.size()));

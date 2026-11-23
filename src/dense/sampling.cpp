@@ -202,7 +202,7 @@ SampleReads plan_sample_reads(std::span<const RowSample> entries, int rows, int 
                 std::to_string(rows - 1) + " has logits");
         }
         check_sampling(e.sampling);
-        if (e.sampling.temperature == 0) {
+        if (e.sampling.temperature == 0 && e.allowed.empty()) {
             id_min = std::min(id_min, e.row);
             id_max = std::max(id_max, e.row);
             r.rows_argmax = r.rows_argmax || e.row != h_row;
@@ -233,11 +233,14 @@ void sample_rows(
     std::size_t vocab) {
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const RowSample& e = entries[i];
-        if (e.sampling.temperature == 0) {
+        if (e.sampling.temperature == 0 && e.allowed.empty()) {
             out[i] = static_cast<std::int32_t>(ids[static_cast<std::size_t>(e.row - id_first)]);
         } else {
             out[i] = sample_logits(
-                logits.subspan(static_cast<std::size_t>(e.row - logit_first) * vocab, vocab), e.sampling, e.position);
+                logits.subspan(static_cast<std::size_t>(e.row - logit_first) * vocab, vocab),
+                e.sampling,
+                e.position,
+                e.allowed);
         }
     }
 }

@@ -95,13 +95,11 @@ public:
     const ttiom::engine::Codec* codec_override = nullptr;
     std::optional<std::int32_t> info_sessions;
     std::optional<std::int64_t> info_max_context;
-    std::optional<bool> info_masked_sampling;
 
     ttiom::engine::ModelInfo info() const override {
         ttiom::engine::ModelInfo i = fake_.info();
         i.sessions = info_sessions.value_or(i.sessions);
         i.max_context = info_max_context.value_or(i.max_context);
-        i.masked_sampling = info_masked_sampling.value_or(i.masked_sampling);
         return i;
     }
     const ttiom::engine::Codec& codec() const override {

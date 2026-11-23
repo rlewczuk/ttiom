@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cstdint>
 #include <fstream>
+#include <random>
 #include <string>
 #include <utility>
 #include <algorithm>
@@ -223,6 +224,111 @@ TEST_SUITE("head") {
             const RowSample last{.row = 31, .sampling = s, .position = c->stack.position()};
             CHECK(c->stack.sample(s) == c->stack.sample(std::span(&last, 1))[0]);
         }
+    }
+
+    // Constrained rows (spec DEVICE-MASK), after a traced 32-row Prefill on s2: by row % 4 unconstrained greedy,
+    // unconstrained drawn, constrained greedy (all ids but the row's argmax in logits_rm), constrained drawn (a fixed
+    // random 1,000-id mask); against host references over logits_rm, the one-entry lists, all-ones masks against the
+    // device argmax, sample(s, allowed), and wrong mask sizes refused before any readback.
+    TEST_CASE("HEAD: masked rows equal that row masked on the host") {
+        BlocksCase c;
+        Timed t("HEAD: masked rows equal that row masked on the host");
+        c->ref_moe.use(c->s2);
+        c->ref_engram.use(c->s2);
+        c->stack.run(golden_step(c->s2, Mode::Prefill, 0, 32));
+        constexpr std::size_t kWords = (kVocab + 63) / 64;
+        const std::vector<float> all = testing::buffers(c->stack, 32).get("logits_rm").to_vector<float>();
+        const auto row_of = [&all](int row) {
+            return std::span<const float>(all).subspan(static_cast<std::size_t>(row) * kVocab, kVocab);
+        };
+        const std::vector<std::uint64_t> ones(kWords, ~std::uint64_t{0});
+        std::vector<std::uint64_t> random(kWords, 0);
+        {
+            std::mt19937 gen(11);
+            std::uniform_int_distribution<std::size_t> id(0, kVocab - 1);
+            for (std::size_t n = 0; n < 1'000;) {
+                const std::size_t i = id(gen);
+                const std::uint64_t b = std::uint64_t{1} << (i % 64);
+                n += (random[i / 64] & b) == 0 ? 1 : 0;
+                random[i / 64] |= b;
+            }
+        }
+        std::vector<std::vector<std::uint64_t>> but_argmax(32);
+        std::vector<RowSample> list;
+        list.reserve(32);
+        for (int row = 0; row < 32; ++row) {
+            RowSample e{
+                .row = row,
+                .sampling = row % 2 == 0 ? Sampling{.temperature = 0.0f} : drawn_settings(row),
+                .position = 1'000 + row};
+            if (row % 4 == 2) {
+                std::vector<std::uint64_t>& m = but_argmax[static_cast<std::size_t>(row)];
+                m = ones;
+                const auto a = static_cast<std::size_t>(argmax(row_of(row)));
+                m[a / 64] &= ~(std::uint64_t{1} << (a % 64));
+                e.allowed = m;
+            } else if (row % 4 == 3) {
+                e.allowed = random;
+            }
+            list.push_back(e);
+        }
+        const std::vector<std::int32_t> got = c->stack.sample(list);
+        REQUIRE(got.size() == 32);
+        for (const RowSample& e : list) {
+            const auto i = static_cast<std::size_t>(e.row);
+            CAPTURE(e.row);
+            if (e.sampling.temperature == 0 && e.allowed.empty()) {
+                CHECK(got[i] == argmax(row_of(e.row)));
+            } else {
+                CHECK(got[i] == ttiom::dense::sample_logits(row_of(e.row), e.sampling, e.position, e.allowed));
+            }
+            if (e.row % 4 == 2) {
+                CHECK(got[i] != argmax(row_of(e.row)));
+            }
+            CHECK(c->stack.sample(std::span(&e, 1)) == std::vector<std::int32_t>{got[i]});
+        }
+
+        // All-ones masks: the host's masked argmax equals the device's argmax, rows argmax and argmax_out.
+        std::vector<RowSample> greedy, greedy_ones;
+        for (int row = 0; row < 32; ++row) {
+            greedy.push_back(RowSample{.row = row, .sampling = Sampling{.temperature = 0.0f}, .position = row});
+            greedy_ones.push_back(greedy.back());
+            greedy_ones.back().allowed = ones;
+        }
+        const std::vector<std::int32_t> device = c->stack.sample(greedy);
+        CHECK(c->stack.sample(greedy_ones) == device);
+        const std::vector<std::uint32_t> out =
+            testing::buffers(c->stack, 32).get("argmax_out").to_vector<std::uint32_t>();
+        REQUIRE(out.size() == 1);
+        CHECK(device[31] == static_cast<std::int32_t>(out[0]));
+
+        // sample(s, allowed) is the one-entry list on row 31.
+        for (const Sampling& s : {Sampling{.temperature = 0.0f}, drawn_settings(1)}) {
+            CAPTURE(s.temperature);
+            const RowSample last{.row = 31, .sampling = s, .position = c->stack.position(), .allowed = random};
+            const std::int32_t one = c->stack.sample(s, random);
+            CHECK(one == c->stack.sample(std::span(&last, 1))[0]);
+            CHECK(one == ttiom::dense::sample_logits(row_of(31), s, last.position, random));
+        }
+
+        // A mask of the wrong size throws before any readback (the unconstrained entry would read argmax_out).
+        ttiom::perf::Breakdown bd;
+        testing::set_breakdown(c->stack, &bd);
+        for (const std::size_t words : {kWords - 1, kWords + 1}) {
+            CAPTURE(words);
+            const std::vector<std::uint64_t> bad(words, ~std::uint64_t{0});
+            const std::uint64_t before = bd.totals().readbacks;
+            const std::vector<RowSample> pair{
+                {.row = 31, .sampling = Sampling{.temperature = 0.0f}, .position = 0},
+                {.row = 30, .sampling = Sampling{.temperature = 0.0f}, .position = 0, .allowed = bad}};
+            CHECK_THROWS_AS((void)c->stack.sample(pair), std::invalid_argument);
+            CHECK_THROWS_AS((void)c->stack.sample(Sampling{.temperature = 0.0f}, bad), std::invalid_argument);
+            CHECK(bd.totals().readbacks == before);
+        }
+        const std::uint64_t before = bd.totals().readbacks;
+        (void)c->stack.sample(Sampling{.temperature = 0.0f});
+        CHECK(bd.totals().readbacks > before);  // the counter sees the id read
+        testing::set_breakdown(c->stack, nullptr);
     }
 
     // docs/architecture.md § 3.6's row-sampling times: after a fresh traced 32-row Prefill each time (so the logits are

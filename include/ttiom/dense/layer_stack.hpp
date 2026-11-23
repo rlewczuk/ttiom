@@ -87,6 +87,9 @@ struct RowSample {  // one row of the last step to sample
     int row;        // 0 .. rows-1 of that step; after a prefill chunk (> 32 rows) only rows-1
     Sampling sampling;
     int64_t position;  // the sampled token's position: the draw's key with sampling.seed
+    // Vocab bits as engine::SampleRow::allowed (id i allowed iff bit i % 64 of word i / 64), empty = unconstrained;
+    // valid during sample. A masked row reads its logits back and is sampled (or argmaxed) on the host.
+    std::span<const uint64_t> allowed = {};
 };
 
 namespace detail {
@@ -108,9 +111,11 @@ public:
     // row order
     std::span<const float> logits();
     // One id per entry, in order, each as if sampled alone (docs/architecture.md § 3.6). std::logic_error before any
-    // step; std::invalid_argument for a row outside [0, rows), a chunk's row other than rows-1, or invalid settings.
+    // step; std::invalid_argument, before any readback, for a mask of other than ⌈vocab / 64⌉ words, a row outside
+    // [0, rows), a chunk's row other than rows-1, or invalid settings.
     std::vector<int32_t> sample(std::span<const RowSample>);
-    int32_t sample(const Sampling&);  // sample({{rows-1, s, position(the last row's Session)}})[0]
+    // sample({{rows-1, s, position(the last row's Session), allowed}})[0]
+    int32_t sample(const Sampling&, std::span<const uint64_t> allowed = {});
     // Session `session`'s empty sequence: its compressor state and position (its KV rows are hidden by the counts).
     // std::invalid_argument for a session outside [0, sessions).
     void reset(int session);

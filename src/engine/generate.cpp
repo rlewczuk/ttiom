@@ -58,7 +58,7 @@ public:
         const auto n = static_cast<std::int64_t>(prompt_.size());
         r_.prompt_tokens = n;
         if (q.grammar && !q.compiled) {  // read before `ready`: compiled at admission, before any step (§ Grammars)
-            GrammarCheck g = check_grammar(*q.grammar, r_.vocabulary, r_.info.masked_sampling);
+            GrammarCheck g = check_grammar(*q.grammar, r_.vocabulary);
             r_.timings.grammar_ms = g.ms;
             if (!g.grammar) {
                 r_.refuse({.code = protocol::ErrorCode::unsupported_grammar, .message = std::move(g.refusal)});

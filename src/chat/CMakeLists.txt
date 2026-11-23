@@ -4,10 +4,16 @@
 # and the output parser reading its output. Host only, linking nothing but ttiom_protocol and nlohmann json.
 add_library(ttiom_chat STATIC
         encode.hpp
+        grammar_writer.cpp
+        grammar_writer.hpp
+        json_schema_grammar.cpp
+        json_schema_grammar.hpp
+        output_constraint.cpp
         output_parser.cpp
         python_json.cpp
         python_json.hpp
         template.cpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/chat/output_constraint.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/chat/output_parser.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/chat/start.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/chat/template.hpp

@@ -21,12 +21,12 @@ struct ConstraintTool {
 };
 
 struct OutputConstraint {
-    bool reasoning = false;            // free text, then the special `</think>`, before the rest
-    std::optional<ordered_json> json;  // content: nullopt free text, else this JSON Schema
+    bool reasoning = false;              // free text, then the special `</think>`, before the rest
+    std::optional<ordered_json> json{};  // content: nullopt free text, else this JSON Schema
     enum class Calls : std::uint8_t { none, optional, required } calls = Calls::none;
-    std::vector<ConstraintTool> tools;      // the invoke names; non-empty unless calls is none
-    std::optional<std::string> first_tool;  // a fixed first invoke, one of tools
-    bool single_invoke = false;             // at most one invoke
+    std::vector<ConstraintTool> tools{};      // the invoke names; non-empty unless calls is none
+    std::optional<std::string> first_tool{};  // a fixed first invoke, one of tools
+    bool single_invoke = false;               // at most one invoke
 };
 
 // The grammar text (protocol 3, docs/ENGINE-JSONL.md); the same constraint gives the same text, byte for byte.

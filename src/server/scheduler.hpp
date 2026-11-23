@@ -36,7 +36,7 @@ struct Counted {
 };
 struct Failure {
     enum class Kind : std::uint8_t { queue_full, queue_timeout, engine_restarting, context_length_exceeded } kind{};
-    std::optional<std::int64_t> prompt_tokens;        // N; none from the line pre-check
+    std::optional<std::int64_t> prompt_tokens{};      // N; none from the line pre-check
     int context_length = 0;                           // L, from EngineInfo
     std::int64_t line_bytes = 0, max_line_bytes = 0;  // the line pre-check: B (without '\n') and M
     std::int64_t queue_max = 0;                       // queue_full: Q

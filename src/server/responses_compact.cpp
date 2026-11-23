@@ -50,7 +50,8 @@ public:
     void finish(gen::Finish f, const gen::Usage& u) override {
         const std::string_view summary = trimmed(content_);
         if (summary.empty()) {
-            const gen::ApiError e{500, "server_error", "empty_summary", std::nullopt, "The model wrote no summary."};
+            const gen::ApiError e{
+                500, "server_error", "empty_summary", std::nullopt, "The model wrote no summary.", std::nullopt};
             log_.warning(e.code, e.message, {{"id", id_}, {"status", e.status}});
             held_.fail(reply_of(e));
             return;
@@ -116,7 +117,8 @@ void add_compact_route(Router& router, gen::Generation& generation, Log& log, st
                  "invalid_request_error",
                  "missing_required_parameter",
                  "model",
-                 "Missing required parameter: 'model'."},
+                 "Missing required parameter: 'model'.",
+                 std::nullopt},
                 id);
             return;
         }

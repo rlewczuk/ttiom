@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "engine_harness.hpp"
@@ -24,7 +25,7 @@
 namespace ttiom::test::engine {
 
 // ByteCodec, but encode throws std::runtime_error on a text containing `throw_on`, and on one containing `block_on`
-// signals its entry and waits until release().
+// signals its entry and waits until release(). Every encode records its thread.
 class TestCodec final : public ttiom::engine::Codec {
 public:
     std::string throw_on = "\x01throw", block_on =
@@ -32,6 +33,10 @@ public:
                                             "block";
 
     std::vector<std::int32_t> encode(std::string_view text) const override {
+        {
+            const std::lock_guard lock(mutex_);
+            threads_.push_back(std::this_thread::get_id());
+        }
         if (text.find(throw_on) != std::string_view::npos) {
             throw std::runtime_error("TestCodec: the throw marker");
         }
@@ -60,9 +65,15 @@ public:
         }
         cv_.notify_all();
     }
+    // The thread of every encode call so far, in call order.
+    std::vector<std::thread::id> encode_threads() const {
+        const std::lock_guard lock(mutex_);
+        return threads_;
+    }
 
 private:
     ttiom::engine::ByteCodec bytes_;
+    mutable std::vector<std::thread::id> threads_;
     mutable std::mutex mutex_;
     mutable std::condition_variable cv_;
     mutable bool entered_ = false, released_ = false;

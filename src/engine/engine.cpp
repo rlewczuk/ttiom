@@ -202,7 +202,7 @@ struct EngineState {
     std::vector<RunningState> running;        // in admission order
     bool reader_started = false, input_done = false;
     bool counting = false;  // while the reader encodes with the hand-off below
-    // The hand-off to the reader's arrival checks (a count, a generate with grammar; docs/ENGINE-JSONL.md § stdout):
+    // The hand-off to the reader's arrival checks (a count, every generate; docs/ENGINE-JSONL.md § Prompts):
     // run()'s Codec and ModelInfo, set before `ready` and revoked before run() returns; L is limits.context_length.
     const Codec* codec = nullptr;
     ModelInfo info{};
@@ -416,20 +416,20 @@ struct EngineState {
         }
     }
 
-    // A line the reader answers once it has released queue_mutex: a count, or a generate with grammar read from
-    // `ready` on (§ Grammars), which is never queued.
+    // A line whose prompt the reader checks once it has released queue_mutex: a count, or a generate read from
+    // `ready` on (§ Prompts), queued only once it passes.
     struct ArrivalJob {
         std::string id;
         protocol::Prompt prompt;
         const Codec* codec;
         ModelInfo info;
         std::int64_t limit;
-        std::optional<std::uint64_t> seed{};  // a generate's reported seed; nullopt for a count
+        std::optional<Request> generate{};  // its prompt moved to `prompt`; nullopt for a count
     };
 
     // One stdin line; queue_mutex held. ttiom_protocol's parse() makes every check that needs no engine state; the
-    // live id is checked here, before the line's own faults (§ Requests). A count, or a generate with grammar once the
-    // Codec is known, past those checks is returned, with `counting` set.
+    // live id is checked here, before the line's own faults (§ Requests). A count, or a generate once the Codec is
+    // known, past those checks is returned, with `counting` set.
     std::optional<ArrivalJob> handle_locked(const std::string& line) {
         const auto now = Clock::now();
         auto parsed = protocol::parse(line, limits);
@@ -453,17 +453,20 @@ struct EngineState {
         if (live.contains(id)) {
             reject_live(id);
         } else if (auto* g = std::get_if<protocol::Generate>(request)) {
-            if (g->grammar && codec != nullptr) {
-                counting = true;
-                return ArrivalJob{
-                    .id = std::move(g->id),
-                    .prompt = std::move(g->prompt),
-                    .codec = codec,
-                    .info = info,
-                    .limit = limits.context_length,
-                    .seed = reported_seed(g->seed ? *g->seed : arrival_seed())};
+            Request r = from_generate(std::move(*g), now);
+            if (codec == nullptr) {
+                queue_request(std::move(r));  // checked at admission
+                return std::nullopt;
             }
-            queue_request(from_generate(std::move(*g), now));
+            counting = true;
+            ArrivalJob job{
+                .id = r.id,
+                .prompt = std::exchange(r.prompt, {}),
+                .codec = codec,
+                .info = info,
+                .limit = limits.context_length};
+            job.generate = std::move(r);
+            return job;
         } else if (auto* sc = std::get_if<protocol::Score>(request)) {
             queue_request(
                 Request{.id = std::move(sc->id), .kind = Kind::score, .tokens = std::move(sc->tokens), .arrived = now});
@@ -488,9 +491,10 @@ struct EngineState {
         return std::nullopt;
     }
 
-    // The job's prompt check without queue_mutex, then its final, with no diag: a count's (§ stdout, count's final),
-    // or a generate's as its admission would write a failed prompt check, else the grammar's refusal (§ Grammars).
-    void answer(const ArrivalJob& job) {
+    // The job's prompt check without queue_mutex. A generate that passes it without grammar is queued with its ids;
+    // every other job gets its final, with no diag: a count's (§ stdout, count's final), or a generate's as its
+    // admission would write a failed prompt check, else the grammar's refusal (§ Grammars).
+    void answer(ArrivalJob job) {
         PromptCheck c;
         try {
             c = check_prompt(job.prompt, *job.codec, job.info, job.limit);
@@ -498,17 +502,21 @@ struct EngineState {
             end_count();
             throw;
         }
+        const bool count = !job.generate;
+        if (!count && !c.rejection && !job.generate->grammar) {
+            queue_checked(std::move(*job.generate), std::move(c));
+            return;
+        }
         end_count();
         Timings timings;
         timings.tokenize_ms = c.tokenize_ms;
         const auto n = c.rejection ? c.rejection->prompt_tokens : static_cast<std::int64_t>(c.ids.size());
-        const bool count = !job.seed;
         protocol::FinalEvent f = final_event(
             job.id,
             c.rejection || !count ? protocol::FinishReason::error : protocol::FinishReason::done,
             n,
             0,
-            job.seed.value_or(0),
+            count ? 0 : reported_seed(job.generate->sampling.seed),
             reproducible,
             timings,
             {});
@@ -525,6 +533,23 @@ struct EngineState {
         emit(out, std::move(f));
     }
 
+    // Ends the reader's window in the same section that queues `r`, so request_stop() either finds it queued or the
+    // reader finds `stop` set: one cancel final either way. After fail(), nothing.
+    void queue_checked(Request r, PromptCheck c) {
+        {
+            const std::lock_guard lock(queue_mutex);
+            counting = false;
+            r.arrived = Clock::now();  // queue_ms starts after the check
+            if (stop && !failed) {
+                emit(out, unstarted_final(r, protocol::FinishReason::cancel));
+            } else if (!stop) {
+                r.checked = Request::CheckedPrompt{.ids = std::move(c.ids), .tokenize_ms = c.tokenize_ms};
+                queue_request(std::move(r));
+            }
+        }
+        queue_cv.notify_all();
+    }
+
     void end_count() {
         {
             const std::lock_guard lock(queue_mutex);
@@ -533,7 +558,7 @@ struct EngineState {
         queue_cv.notify_all();
     }
 
-    // run()'s end, on every path: no count encodes with the Codec after it, which the caller may destroy.
+    // run()'s end, on every path: no arrival check encodes with the Codec after it, which the caller may destroy.
     void revoke_codec() {
         std::unique_lock lock(queue_mutex);
         codec = nullptr;
@@ -542,7 +567,7 @@ struct EngineState {
 
     // One line from the splitter; false once the engine stops reading.
     bool handle(const protocol::Line& line) {
-        std::optional<ArrivalJob> count;
+        std::optional<ArrivalJob> job;
         {
             const std::lock_guard lock(queue_mutex);
             if (stop) {
@@ -554,11 +579,11 @@ struct EngineState {
                     "line over input.max_line_bytes (" + std::to_string(limits.max_line_bytes) + " bytes): skipped",
                     std::nullopt);
             } else {
-                count = handle_locked(line.text);
+                job = handle_locked(line.text);
             }
         }
-        if (count) {
-            answer(*count);
+        if (job) {
+            answer(std::move(*job));
         }
         check_out();
         return true;

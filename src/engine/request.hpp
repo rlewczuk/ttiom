@@ -39,7 +39,14 @@ struct Request {
     std::vector<std::string> stop{};
     bool ignore_eos = false;
     std::optional<std::string> grammar{};
-    Clock::time_point arrived;
+    // A generate's passed prompt checks, made by the reader from the Codec's hand-off on; admission checks only
+    // without them (a line read before the hand-off).
+    struct CheckedPrompt {
+        std::vector<std::int32_t> ids;
+        double tokenize_ms = 0;
+    };
+    std::optional<CheckedPrompt> checked{};
+    Clock::time_point arrived;  // queue_ms's start: the end of the reader's prompt checks when it made them
 };
 
 // One phase's tier picks (the request's own rows) and reader bytes by class (engine-wide), named as the JSON fields.

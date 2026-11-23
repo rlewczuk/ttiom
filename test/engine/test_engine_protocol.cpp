@@ -14,7 +14,9 @@
 #include <functional>
 #include <iterator>
 #include <mutex>
+#include <set>
 #include <nlohmann/json.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -136,6 +138,39 @@ void check_refused(const Lines& out, const Lines& err, const std::string& id, st
     CHECK(of(out, "token", id).empty());
     CHECK(of(err, "error", id).empty());
     CHECK(of(err, "diag", id).empty());
+}
+
+// Forwarding at any session count, recording the threads of its prefill and window calls: the Step Thread's.
+class StepThreads final : public Forwarding {
+public:
+    using Forwarding::Forwarding;
+    using Forwarding::prefill;
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
+        record();
+        fake_.prefill(session, ids);
+    }
+    void window(std::span<const ttiom::engine::Part> parts) override {
+        record();
+        fake_.window(parts);
+    }
+    std::set<std::thread::id> threads() const {
+        const std::lock_guard lock(mutex_);
+        return threads_;
+    }
+
+private:
+    void record() {
+        const std::lock_guard lock(mutex_);
+        threads_.insert(std::this_thread::get_id());
+    }
+    mutable std::mutex mutex_;
+    std::set<std::thread::id> threads_;
+};
+
+// How many of `ids` encoded on one of `threads`.
+std::size_t on(const std::vector<std::thread::id>& ids, const std::set<std::thread::id>& threads) {
+    return static_cast<std::size_t>(
+        std::count_if(ids.begin(), ids.end(), [&](std::thread::id t) { return threads.contains(t); }));
 }
 
 }  // namespace
@@ -423,14 +458,18 @@ TEST_SUITE("protocol") {
         TestCodec codec;
         Forwarding backend(h);
         backend.codec_override = &codec;
+        // Read before the Codec is handed, so B is encoded at its admission, on the Step Thread.
+        REQUIRE(h.queue(
+            {gen("A", {{"text", "hi"}, {"max_tokens", 2}}),
+             gen("B", {{"text", "b" + codec.block_on}, {"max_tokens", 2}})}));
         h.start(&backend);
-        h.send(gen("A", {{"text", "hi"}, {"max_tokens", 2}}));
-        h.send(gen("B", {{"text", "b" + codec.block_on}, {"max_tokens", 2}}));
         REQUIRE(codec.wait_entered());  // B admitted, inside its encode
         const auto before = h.fake().record();
         h.send(json{{"type", "cancel"}, {"id", "B"}});
         h.send(json{{"type", "cancel"}, {"id", "unknown"}});
-        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "warning").empty(); }));  // B's cancel is read
+        REQUIRE(h.err().wait_for([](const Lines& l) {  // B's cancel is read: the sentinel's and unknown's warnings
+            return of(l, "warning").size() == 2;
+        }));
         codec.release();
         h.close();
         CHECK(h.join() == 0);
@@ -444,6 +483,121 @@ TEST_SUITE("protocol") {
         CHECK(after.resets == before.resets);  // no reset, chunk or window for B's session
         CHECK(after.chunks.size() == before.chunks.size());
         CHECK(after.windows.size() == before.windows.size());
+    }
+
+    TEST_CASE("arrival: generates written after ready encode on the reader, never on the Step Thread") {
+        EngineHarness h({"sessions=2"});
+        TestCodec codec;
+        StepThreads backend(h);
+        backend.codec_override = &codec;
+        h.start(&backend);
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "ready").empty(); }));
+        std::string all;
+        for (const json& l :
+             {gen("a", {{"text", "hello"}, {"max_tokens", 2}}),
+              gen("b", {{"text", "world"}, {"max_tokens", 2}}),
+              json{{"type", "count"}, {"id", "c"}, {"text", "hi"}},
+              gen("d", {{"text", "again"}, {"max_tokens", 2}})}) {
+            all += l.dump() + "\n";
+        }
+        h.send(all);
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines();
+        for (const std::string id : {"a", "b", "d"}) {
+            CAPTURE(id);
+            REQUIRE(of(out, "final", id).size() == 1);
+            CHECK(of(out, "final", id).at(0).at("finish_reason") == "length");
+            CHECK(of(out, "final", id).at(0).at("prompt_tokens") == 5);
+        }
+        CHECK(of(out, "final", "c").at(0).at("finish_reason") == "done");
+        const auto encodes = codec.encode_threads();
+        CHECK(encodes.size() == 4);
+        REQUIRE_FALSE(backend.threads().empty());
+        CHECK(on(encodes, backend.threads()) == 0);
+    }
+
+    TEST_CASE("arrival fallback: a generate read before the Codec is handed is encoded at admission, and served") {
+        EngineHarness h;
+        TestCodec codec;
+        StepThreads backend(h);
+        backend.codec_override = &codec;
+        REQUIRE(h.queue({gen("f", {{"text", "hello"}, {"max_tokens", 2}})}));
+        h.close();
+        h.start(&backend);
+        CHECK(h.join() == 0);
+        const Lines f = of(h.out().lines(), "final", "f");
+        REQUIRE(f.size() == 1);
+        CHECK(f[0].at("finish_reason") == "length");
+        CHECK(f[0].at("prompt_tokens") == 5);
+        const auto encodes = codec.encode_threads();
+        REQUIRE(encodes.size() == 1);
+        CHECK(on(encodes, backend.threads()) == 1);
+    }
+
+    TEST_CASE(
+        "arrival: N >= L during a 2 s step is ended by the reader within 0.5 s, queue_ms 0, no progress or diag") {
+        EngineHarness h({"context_length=64", "fake.step_ms=2000", "log.level=info"});
+        h.start();
+        h.send(gen("g", {{"text", "hi"}, {"max_tokens", 1}}));
+        REQUIRE(poll([&] { return h.fake().record().steps >= 1; }));  // inside g's first step
+        const auto sent = std::chrono::steady_clock::now();
+        h.send(gen("x", {{"text", std::string(64, 'a')}, {"max_tokens", 1}}));
+        REQUIRE(h.out().wait_for([](const Lines& l) { return !of(l, "final", "x").empty(); }));
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - sent).count();
+        MESSAGE("final " << s << " s after its line");
+        CHECK(s <= 0.5);
+        CHECK(of(h.out().lines(), "final", "g").empty());  // the step was still running
+        h.send(json{{"type", "cancel"}, {"id", "g"}});
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines();
+        const Lines x = of(out, "final", "x");
+        check_exceeded(x, 64);
+        CHECK(x[0].at("timings").at("queue_ms") == 0.0);
+        CHECK(x[0].at("timings").at("tokenize_ms").get<double>() > 0.0);
+        CHECK(of(out, "progress", "x").empty());
+        CHECK(of(h.err().lines(), "diag", "x").empty());
+        CHECK(of(h.err().lines(), "error").empty());
+    }
+
+    TEST_CASE("arrival: tokenize_ms is the encode's, and queue_ms starts after it") {
+        EngineHarness h;
+        TestCodec codec;
+        Forwarding backend(h);
+        backend.codec_override = &codec;
+        h.start(&backend);
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "ready").empty(); }));
+        h.send(gen("t", {{"text", "x" + codec.block_on}, {"max_tokens", 1}}));
+        REQUIRE(codec.wait_entered());
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        codec.release();
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines t = of(h.out().lines(), "final", "t");
+        REQUIRE(t.size() == 1);
+        CHECK(t[0].at("finish_reason") == "length");
+        CHECK(t[0].at("timings").at("tokenize_ms").get<double>() >= 200.0);
+        CHECK(t[0].at("timings").at("queue_ms").get<double>() < 200.0);  // an idle engine admits it at once
+    }
+
+    TEST_CASE("arrival: request_stop() during a generate's encode on the reader gives it one final, cancel") {
+        EngineHarness h;
+        TestCodec codec;
+        Forwarding backend(h);
+        backend.codec_override = &codec;
+        h.start(&backend);
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "ready").empty(); }));
+        h.send(gen("s", {{"text", "x" + codec.block_on}, {"max_tokens", 1}}));
+        REQUIRE(codec.wait_entered());
+        h.engine().request_stop();
+        codec.release();
+        CHECK(h.join() == 0);
+        const Lines s = of(h.out().lines(), "final", "s");
+        REQUIRE(s.size() == 1);
+        CHECK(s[0].at("finish_reason") == "cancel");
+        CHECK(s[0].at("completion_tokens") == 0);
+        CHECK(h.fake().record().resets == 0);
     }
 
     TEST_CASE("check_prompt: ids, codes, messages and tokenize_ms") {

@@ -34,18 +34,23 @@ public:
     bool start() override {
         const Request& q = r_.request;
         limit_ = r_.context_limit();
-        PromptCheck check = check_prompt(q.prompt, r_.codec, r_.info, limit_);
-        r_.timings.tokenize_ms = check.tokenize_ms;
-        if (const auto& no = check.rejection) {
-            if (has_stderr_error(no->code)) {
-                r_.reject(no->message);
-            } else {
-                r_.prompt_tokens = no->prompt_tokens;
-                r_.final(protocol::FinishReason::error, std::nullopt, protocol::FinalError{no->code, no->message});
+        if (q.checked) {  // checked on the reader at arrival
+            prompt_ = q.checked->ids;
+            r_.timings.tokenize_ms = q.checked->tokenize_ms;
+        } else {
+            PromptCheck check = check_prompt(q.prompt, r_.codec, r_.info, limit_);
+            r_.timings.tokenize_ms = check.tokenize_ms;
+            if (const auto& no = check.rejection) {
+                if (has_stderr_error(no->code)) {
+                    r_.reject(no->message);
+                } else {
+                    r_.prompt_tokens = no->prompt_tokens;
+                    r_.final(protocol::FinishReason::error, std::nullopt, protocol::FinalError{no->code, no->message});
+                }
+                return false;
             }
-            return false;
+            prompt_ = std::move(check.ids);
         }
-        prompt_ = std::move(check.ids);
         const auto n = static_cast<std::int64_t>(prompt_.size());
         r_.prompt_tokens = n;
         if (q.grammar) {  // read before `ready`: refused at admission, before any step (§ Grammars)

@@ -136,6 +136,7 @@ TEST_SUITE("device") {
         CHECK(p.reader.engram_drive_depth == 0);
         CHECK(p.reader.replica_dirs.empty());
         CHECK_FALSE(p.reader.round_robin);
+        CHECK(p.reader.cards == std::vector<int>{0});
         CHECK_FALSE(p.reader.warn);
         CHECK(p.placement.policy == "strata");
         CHECK(p.placement.profile.shipped == std::filesystem::path("/nonexistent/m/usage-profile.shipped"));
@@ -203,6 +204,7 @@ TEST_SUITE("device") {
         CHECK(p.dense.context_length == 4096);
         CHECK(p.dense.chunk_tokens == 512);
         CHECK(p.device.device_id == 1);
+        CHECK(p.reader.cards == std::vector<int>{1});
         CHECK(p.device.trace_region_bytes == 176 * kMiB);
         CHECK(p.device.command_queues == 2);
         CHECK(p.device.metal_thread_cpus == std::vector<int>{20, 21, 22, 23});

@@ -15,7 +15,7 @@
 namespace ttiom::reader::detail {
 
 struct Candidate {                          // one per Reader drive, in drive order
-    bool holds = false, avoid = false;      // holds a used copy of the pack; avoid: set by SHARED-LINK
+    bool holds = false, avoid = false;      // holds a used copy; avoid: never set (SHARED-LINK not adopted)
     std::array<std::uint64_t, 3> queued{};  // this drive's unstarted bytes per Priority
     double rate_bps = 0;                    // measured; 0: unrated
 };

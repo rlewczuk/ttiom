@@ -171,16 +171,16 @@ def test_decode_stats_need_257_tokens():
         decode_stats([1.0] * 256)
 
 
-def test_run_breakdown_leaves_out_demand_ms_p50():
+def test_run_breakdown_leaves_out_demand_ms_p50_and_uploading():
     # A latency, not a per-step sum: not divided by the steps; null in one run and a number in another
     # would not take a median over runs[0]'s keys.
     phase = {"steps": 4, "total_ms": 8.0, "demand_read_ms": 2.0, "drives": []}
     final = {
         "timings": {
             "breakdown": {
-                "prefill": {**phase, "demand_ms_p50": None},
-                "decode": {**phase, "demand_ms_p50": 1.5},
-                "score": {**phase, "demand_ms_p50": None},
+                "prefill": {**phase, "demand_ms_p50": None, "demand_ms_p50_uploading": None},
+                "decode": {**phase, "demand_ms_p50": 1.5, "demand_ms_p50_uploading": 2.5},
+                "score": {**phase, "demand_ms_p50": None, "demand_ms_p50_uploading": None},
             }
         }
     }

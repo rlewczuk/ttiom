@@ -36,6 +36,7 @@ add_executable(test_cache
         test_cache_model.cpp
         test_cache_parts.cpp
         test_cache_perf.cpp
+        test_cache_upload.cpp
 )
 
 target_link_libraries(test_cache

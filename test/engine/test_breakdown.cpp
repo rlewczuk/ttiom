@@ -240,6 +240,33 @@ TEST_SUITE("breakdown") {
         CHECK((d + before).demand_ms.bins == t.demand_ms.bins);
     }
 
+    TEST_CASE("demand_ms_uploading: only the flagged reads, p50 near their median; deltas and sums carry it") {
+        Breakdown b(fake(false));
+        ttiom::perf::count_demand_read(&b, 4096, 0.5, 1.5);  // 2.0 ms, not flagged
+        CHECK(b.totals().demand_ms_uploading.count() == 0);
+        CHECK_FALSE(b.totals().demand_ms_uploading.p50().has_value());
+        ttiom::perf::count_demand_read(&b, 4096, 1.0, 2.0, true);  // 3.0 ms
+        const Totals before = b.totals();
+        ttiom::perf::count_demand_read(&b, 4096, 4.0, 7.0, true);    // 11.0 ms
+        ttiom::perf::count_demand_read(&b, 4096, 0.2, 0.3);          // 0.5 ms, not flagged
+        ttiom::perf::count_demand_read(&b, 4096, 20.0, 25.0, true);  // 45.0 ms
+        ttiom::perf::count_demand_read(&b, 4096, 1.0, 4.0, true);    // 5.0 ms
+        ttiom::perf::count_demand_read(nullptr, 1, 1.0, 1.0, true);
+        const Totals& t = b.totals();
+        CHECK(t.demand_ms.count() == 6);
+        CHECK(t.demand_ms_uploading.count() == 4);
+        const double tol = std::pow(2.0, 1.0 / 64) * (1 + 1e-12);
+        REQUIRE(t.demand_ms_uploading.p50().has_value());
+        CHECK(*t.demand_ms_uploading.p50() <= 5.0 * tol);  // {3, 5, 11, 45}: sample ceil(4/2) = 5.0
+        CHECK(*t.demand_ms_uploading.p50() >= 5.0 / tol);
+        const Totals d = t - before;
+        CHECK(d.demand_ms_uploading.count() == 3);
+        REQUIRE(d.demand_ms_uploading.p50().has_value());
+        CHECK(*d.demand_ms_uploading.p50() <= 11.0 * tol);  // {5, 11, 45}
+        CHECK(*d.demand_ms_uploading.p50() >= 11.0 / tol);
+        CHECK((d + before).demand_ms_uploading.bins == t.demand_ms_uploading.bins);
+    }
+
     TEST_CASE("sync_segments: one record per step, drained by take_segments") {
         Breakdown off(fake());
         off.step();

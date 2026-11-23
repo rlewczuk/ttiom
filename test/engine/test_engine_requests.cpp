@@ -1354,6 +1354,7 @@ TEST_SUITE("requests") {
                 t.demand_queue_ms = 0.25;
                 t.demand_read_ms = 0.75;
                 t.demand_ms.add(1.0);
+                t.demand_ms_uploading.add(1.0);  // submitted during an upload
                 return t;
             }
 
@@ -1407,8 +1408,8 @@ TEST_SUITE("requests") {
             CHECK(st.at("stall_ms").get<double>() == doctest::Approx(stall));
         };
         // demand_ms_p50: within 2^(1/64) of the phase's median (sample ceil(n/2)), null without demand reads.
-        const auto check_p50 = [](const json& p, std::optional<double> median) {
-            const json& v = p.at("demand_ms_p50");
+        const auto check_p50 = [](const json& p, std::optional<double> median, const char* key = "demand_ms_p50") {
+            const json& v = p.at(key);
             if (!median) {
                 CHECK(v.is_null());
                 return;
@@ -1438,6 +1439,8 @@ TEST_SUITE("requests") {
         check_p50(check_phase(g, "prefill"), 0.55);  // {0.3, 0.3, 0.55, 0.55, 0.9, 0.9}: sample 3
         check_p50(check_phase(g, "decode"), 1.0);
         check_p50(check_phase(g, "score"), std::nullopt);
+        check_p50(check_phase(g, "prefill"), std::nullopt, "demand_ms_p50_uploading");  // no flagged reads
+        check_p50(check_phase(g, "decode"), 1.0, "demand_ms_p50_uploading");
         check_phase_sums(g, true);
         CHECK(phase_counts(g, "prefill") == expected(40, 2, 2));  // 2 chunks, then end_prompt
         CHECK(phase_counts(g, "decode") == expected(3, 3, 3));    // 4 samples and 3 windows
@@ -1450,6 +1453,7 @@ TEST_SUITE("requests") {
         check_p50(check_phase(sc, "prefill"), std::nullopt);
         check_p50(check_phase(sc, "decode"), std::nullopt);
         check_p50(check_phase(sc, "score"), 1.0);
+        check_p50(check_phase(sc, "score"), 1.0, "demand_ms_p50_uploading");
         check_phase_sums(sc, true);
         CHECK(phase_counts(sc, "prefill") == kNoCounts);
         CHECK(phase_counts(sc, "decode") == kNoCounts);

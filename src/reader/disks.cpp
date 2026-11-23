@@ -5,8 +5,11 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 
+#include <cctype>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
+#include <iterator>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -45,6 +48,50 @@ WholeDisk disk_for(
         return {std::move(name), std::move(dir)};
     }
     return whole_disk(device_of(path), sysfs);
+}
+
+namespace {
+
+bool is_root_complex(const std::string& c) {  // pci<dddd>:<bb>, hex digits
+    if (c.size() != 10 || !c.starts_with("pci") || c[7] != ':') {
+        return false;
+    }
+    for (std::size_t i = 3; i < c.size(); ++i) {
+        if (i != 7 && std::isxdigit(static_cast<unsigned char>(c[i])) == 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The root complex and the first PCI function below it; empty if the path has no root complex followed by one.
+std::pair<std::string, std::string> upstream(const std::filesystem::path& p) {
+    for (auto it = p.begin(); it != p.end(); ++it) {
+        if (is_root_complex(it->string())) {
+            const auto next = std::next(it);
+            if (next == p.end()) {
+                return {};
+            }
+            return {it->string(), next->string()};
+        }
+    }
+    return {};
+}
+
+}  // namespace
+
+std::uint32_t card_links(const std::filesystem::path& drive, std::span<const std::filesystem::path> cards) {
+    const auto d = upstream(drive);
+    std::uint32_t bits = 0;
+    if (d.first.empty()) {
+        return bits;
+    }
+    for (std::size_t c = 0; c < cards.size() && c < 32; ++c) {
+        if (upstream(cards[c]) == d) {
+            bits |= std::uint32_t{1} << c;
+        }
+    }
+    return bits;
 }
 
 }  // namespace ttiom::reader::detail

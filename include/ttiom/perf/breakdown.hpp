@@ -131,12 +131,13 @@ struct Totals {
     std::uint64_t readbacks = 0;                        // blocking device → host reads
     std::uint64_t replays = 0;                          // trace replays
     // MOE's miss path. stall_ms lies within cold_ms, so it is not in ms[] nor in sum_ms().
-    double stall_ms = 0;             // Σ per layer: the Cold wait past the job's resident work
-    std::uint64_t demand_reads = 0;  // demand reads of leased Host Cache slots
-    std::uint64_t demand_bytes = 0;  // their bytes
-    double demand_queue_ms = 0;      // Σ their reader::ReadResult::queue_ms
-    double demand_read_ms = 0;       // Σ their read_ms
-    LatencyHistogram demand_ms;      // their latencies, queue_ms + read_ms each
+    double stall_ms = 0;                   // Σ per layer: the Cold wait past the job's resident work
+    std::uint64_t demand_reads = 0;        // demand reads of leased Host Cache slots
+    std::uint64_t demand_bytes = 0;        // their bytes
+    double demand_queue_ms = 0;            // Σ their reader::ReadResult::queue_ms
+    double demand_read_ms = 0;             // Σ their read_ms
+    LatencyHistogram demand_ms;            // their latencies, queue_ms + read_ms each
+    LatencyHistogram demand_ms_uploading;  // the same, of the reads submitted during an upload (SHARED-LINK)
 
     double& operator[](Part p) { return ms[static_cast<std::size_t>(p)]; }
     double operator[](Part p) const { return ms[static_cast<std::size_t>(p)]; }
@@ -167,6 +168,7 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     d.demand_queue_ms = a.demand_queue_ms - b.demand_queue_ms;
     d.demand_read_ms = a.demand_read_ms - b.demand_read_ms;
     d.demand_ms = a.demand_ms - b.demand_ms;
+    d.demand_ms_uploading = a.demand_ms_uploading - b.demand_ms_uploading;
     return d;
 }
 
@@ -188,6 +190,7 @@ inline Totals operator+(const Totals& a, const Totals& b) {
     s.demand_queue_ms = a.demand_queue_ms + b.demand_queue_ms;
     s.demand_read_ms = a.demand_read_ms + b.demand_read_ms;
     s.demand_ms = a.demand_ms + b.demand_ms;
+    s.demand_ms_uploading = a.demand_ms_uploading + b.demand_ms_uploading;
     return s;
 }
 
@@ -295,12 +298,16 @@ public:
     void replay() { ++totals_.replays; }
     // MOE's counts, timed or not (they are counts, not scopes).
     void stall(double ms) { totals_.stall_ms += ms; }
-    void demand_read(std::uint64_t bytes, double queue_ms, double read_ms) {
+    // during_upload: reader::ReadResult::during_upload.
+    void demand_read(std::uint64_t bytes, double queue_ms, double read_ms, bool during_upload = false) {
         ++totals_.demand_reads;
         totals_.demand_bytes += bytes;
         totals_.demand_queue_ms += queue_ms;
         totals_.demand_read_ms += read_ms;
         totals_.demand_ms.add(queue_ms + read_ms);
+        if (during_upload) {
+            totals_.demand_ms_uploading.add(queue_ms + read_ms);
+        }
     }
     // An interval timed outside a scope (the engine's score rows): charged as is when timed.
     void add(Part p, double ms) {
@@ -382,9 +389,10 @@ inline void count_stall(Breakdown* b, double ms) {
         b->stall(ms);
     }
 }
-inline void count_demand_read(Breakdown* b, std::uint64_t bytes, double queue_ms, double read_ms) {
+inline void count_demand_read(
+    Breakdown* b, std::uint64_t bytes, double queue_ms, double read_ms, bool during_upload = false) {
     if (b != nullptr) {
-        b->demand_read(bytes, queue_ms, read_ms);
+        b->demand_read(bytes, queue_ms, read_ms, during_upload);
     }
 }
 inline void landed(Breakdown* b, int layer) {

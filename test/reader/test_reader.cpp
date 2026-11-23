@@ -971,7 +971,11 @@ struct Copies {
     std::optional<Reader> reader;
     std::vector<AlignedBuffer> buffers;
 
-    explicit Copies(bool round_robin, std::uint64_t size = 8 * MiB) {
+    // tweak: changes the files and config before the reader is built.
+    explicit Copies(
+        bool round_robin,
+        std::uint64_t size = 8 * MiB,
+        const std::function<void(ReaderFiles&, ReaderConfig&)>& tweak = {}) {
         fs::create_directories(tmp.path / "a");
         fs::create_directories(tmp.path / "b");
         file[0] = sparse_file(tmp.path / "a", "coded.bin", size);
@@ -986,6 +990,9 @@ struct Copies {
         c.depth = {{"fake0n1", 1}, {"fake1n1", 1}};
         c.part_bytes = 1 * MiB;
         c.round_robin = round_robin;
+        if (tweak) {
+            tweak(f, c);
+        }
         reader.emplace(f, c);
     }
     Copies(const Copies&) = delete;
@@ -1015,9 +1022,85 @@ struct Copies {
     }
 };
 
+// A fake sysfs PCI tree under <sysfs> for Copies' disks (005-SSD-STREAMING/HOST-TIER/REPLICAS/SHARED-LINK § Flag):
+// fake0n1's controller below 00:01.4, fake1n1's and card 0's below 00:02.1; with_card: the tenstorrent class link.
+void fake_links(const fs::path& sysfs, bool with_card) {
+    const fs::path root = sysfs / "devices/pci0000:00";
+    const fs::path nvme0 = root / "0000:00:01.4/0000:02:00.0/nvme/nvme0";
+    const fs::path nvme1 = root / "0000:00:02.1/0000:04:00.0/0000:05:00.0/nvme/nvme1";
+    const fs::path card = root / "0000:00:02.1/0000:04:00.0/0000:05:08.0/0000:0b:00.0";
+    for (const auto& d : {nvme0, nvme1, card}) {
+        fs::create_directories(d);
+    }
+    fs::create_directories(sysfs / "block/fake0n1");
+    fs::create_directories(sysfs / "block/fake1n1");
+    fs::create_symlink(nvme0, sysfs / "block/fake0n1/device");
+    fs::create_symlink(nvme1, sysfs / "block/fake1n1/device");
+    if (with_card) {
+        fs::create_directories(sysfs / "class/tenstorrent/tenstorrent!0");
+        fs::create_symlink(card, sysfs / "class/tenstorrent/tenstorrent!0/device");
+    }
+}
+
+// Copies with fake_links and cfg.cards = cards.
+auto linked(bool with_card, std::vector<int> cards) {
+    return [with_card, cards = std::move(cards)](ReaderFiles& f, ReaderConfig& c) {
+        fake_links(f.sysfs, with_card);
+        c.cards = cards;
+    };
+}
+
 }  // namespace
 
 TEST_SUITE("reader") {
+    TEST_CASE("reader shared link: card_links from sysfs; none without the card class or cards; > 32 cards throw") {
+        {
+            Copies c(false, 8 * MiB, linked(true, {0}));
+            REQUIRE(c.r().drives().size() == 2);
+            CHECK(c.r().drives()[0].card_links == 0);
+            CHECK(c.r().drives()[1].card_links == 1);
+        }
+        {
+            Copies c(false, 8 * MiB, linked(false, {0}));
+            CHECK(c.r().drives()[0].card_links == 0);
+            CHECK(c.r().drives()[1].card_links == 0);
+        }
+        {
+            Copies c(false, 8 * MiB, linked(true, {}));
+            CHECK(c.r().drives()[0].card_links == 0);
+            CHECK(c.r().drives()[1].card_links == 0);
+        }
+        CHECK_THROWS_AS(Copies(false, 8 * MiB, linked(true, std::vector<int>(33, 0))), std::invalid_argument);
+    }
+
+    TEST_CASE("reader shared link: during_upload at submit follows card 0's count; uploading checks the card") {
+        Copies c(false, 8 * MiB, linked(true, {0}));
+        const Ticket before = c.read(0, 4096, Priority::demand, ByteClass::demand);  // held until after the true
+        c.hook.wait_started(1);
+        c.r().uploading(0, true);
+        c.hook.release(1);
+        const Ticket on1 = c.read(0, 4096, Priority::demand, ByteClass::demand);
+        c.r().uploading(0, true);
+        c.r().uploading(0, false);
+        const Ticket on2 = c.read(0, 4096, Priority::demand, ByteClass::demand);
+        c.r().uploading(0, false);
+        const Ticket off = c.read(0, 4096, Priority::demand, ByteClass::demand);
+        c.hook.release_all();
+        c.results.wait(4);
+        const auto flag = [&](Ticket t) {
+            const auto r = c.results.of(t);
+            REQUIRE(r.size() == 1);
+            CHECK(r[0].status == Status::done);
+            return r[0].during_upload;
+        };
+        CHECK_FALSE(flag(before));
+        CHECK(flag(on1));
+        CHECK(flag(on2));
+        CHECK_FALSE(flag(off));
+        CHECK_THROWS_AS(c.r().uploading(1, true), std::out_of_range);
+        CHECK_THROWS_AS(c.r().uploading(-1, true), std::out_of_range);
+    }
+
     TEST_CASE("reader copies: a 3-part prefetch on two empty drives of equal rate uses both, each its own copy") {
         Copies c(false);
         c.hook.release_all();

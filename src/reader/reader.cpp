@@ -14,6 +14,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <system_error>
 #include <thread>
 #include <unordered_map>
 
@@ -120,7 +122,7 @@ struct Reader::Impl {
         std::vector<int> drives;  // holding its parts, in placement order; settled through drives[0]'s notify
         std::uint32_t unstarted = 0, in_flight = 0, started = 0;
         std::uint64_t bytes = 0;
-        bool cancelled = false, failed = false;
+        bool cancelled = false, failed = false, during_upload = false;
         double submit_t = 0, first_start = -1, last_end = 0;
     };
 
@@ -129,6 +131,8 @@ struct Reader::Impl {
     std::function<double()> now;
     std::uint64_t part_bytes = 0;
     bool round_robin = false;
+    std::size_t cards = 0;
+    std::array<std::atomic<int>, 32> uploads{};  // per card: uploads in progress (several jobs interleave)
 
     mutable std::mutex mu;
     std::deque<Drive> drives;  // stable addresses
@@ -201,7 +205,8 @@ struct Reader::Impl {
                                      : ReadResult::Status::done,
             .bytes = ts.bytes,
             .queue_ms = ts.started > 0 ? (ts.first_start - ts.submit_t) * 1e3 : 0.0,
-            .read_ms = ts.started > 0 ? (ts.last_end - ts.first_start) * 1e3 : 0.0};
+            .read_ms = ts.started > 0 ? (ts.last_end - ts.first_start) * 1e3 : 0.0,
+            .during_upload = ts.during_upload};
         if (ts.cls == ByteClass::demand && r.status == ReadResult::Status::done) {
             const double ms = (end - ts.submit_t) * 1e3;
             ++demand_reads;
@@ -304,11 +309,15 @@ Reader::Reader(const ModelDir& dir, const ReaderConfig& cfg) :
     Reader(Replicas::open(dir, cfg.replica_dirs).files(), cfg) {}
 
 Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_unique<Impl>()) {
+    if (cfg.cards.size() > 32) {
+        throw std::invalid_argument(std::format("reader: {} cards, at most 32", cfg.cards.size()));
+    }
     Impl& m = *impl_;
     m.part_io = f.part_io;
     m.now = f.now ? f.now : steady_seconds;
     m.part_bytes = std::max<std::uint64_t>(cfg.part_bytes / kPage * kPage, kPage);
     m.round_robin = cfg.round_robin;
+    m.cards = cfg.cards.size();
     const auto drive_of = [&](const std::filesystem::path& path) {
         detail::WholeDisk whole = detail::disk_for(path, f.sysfs, f.disk_of);
         for (std::size_t i = 0; i < m.drives.size(); ++i) {
@@ -357,6 +366,16 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
     if (!f.engram.empty()) {
         engram_disk = detail::disk_for(f.engram, f.sysfs, f.disk_of).name;
     }
+    // Each card's and drive's PCI device, resolved in sysfs (decision 10); empty where it does not resolve.
+    const auto resolved = [](const std::filesystem::path& p) {
+        std::error_code ec;
+        std::filesystem::path out = std::filesystem::canonical(p, ec);
+        return ec ? std::filesystem::path{} : out;
+    };
+    std::vector<std::filesystem::path> cards;
+    for (const int id : cfg.cards) {
+        cards.push_back(resolved(f.sysfs / "class/tenstorrent" / ("tenstorrent!" + std::to_string(id)) / "device"));
+    }
     std::string uncalibrated;
     for (auto& d : m.drives) {
         const std::optional<calibration::Key> key = calibration::drive_key(d.sysfs_dir);
@@ -380,7 +399,10 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
         if (entry == nullptr) {
             uncalibrated += (uncalibrated.empty() ? "" : ", ") + d.disk + " (depth " + std::to_string(d.depth) + ")";
         }
-        m.drive_info.push_back({.rate_bps = d.rate, .depth = static_cast<std::uint16_t>(d.depth), .card_links = 0});
+        m.drive_info.push_back(
+            {.rate_bps = d.rate,
+             .depth = static_cast<std::uint16_t>(d.depth),
+             .card_links = detail::card_links(resolved(f.sysfs / "block" / d.disk / "device"), cards)});
     }
     m.rate_buf.assign(m.drives.size(), 0.0);
     m.candidates.resize(m.drives.size());
@@ -476,6 +498,9 @@ Ticket Reader::submit(ReadRequest r) {
     ts.priority = r.priority;
     ts.pack = pack;
     ts.submit_t = t0;
+    for (std::size_t c = 0; c < m.cards; ++c) {
+        ts.during_upload = ts.during_upload || m.uploads[c].load(std::memory_order_relaxed) > 0;
+    }
     // Each part goes to its chosen drive's FIFO, and counts in that drive's queued bytes before the next is placed.
     const std::uint64_t step = r.priority == Priority::demand ? r.range.size : m.part_bytes;
     for (std::uint64_t at = 0; at < r.range.size; at += step) {
@@ -529,6 +554,14 @@ bool Reader::cancel(Ticket t) {
         m.notify(ts, t);
     }
     return ts.started > 0;
+}
+
+void Reader::uploading(int card, bool on) {
+    Impl& m = *impl_;
+    if (card < 0 || static_cast<std::size_t>(card) >= m.cards) {
+        throw std::out_of_range(std::format("reader uploading: card {}, {} cards", card, m.cards));
+    }
+    m.uploads[static_cast<std::size_t>(card)].fetch_add(on ? 1 : -1, std::memory_order_relaxed);
 }
 
 placement::IoSnapshot Reader::snapshot() const {

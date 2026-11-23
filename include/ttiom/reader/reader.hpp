@@ -36,6 +36,7 @@ struct ReadResult {
     enum class Status : std::uint8_t { done, failed, cancelled } status;
     std::uint64_t bytes;       // of the parts that completed
     double queue_ms, read_ms;  // submit to the first part's start; that start to the last part's end; 0 if none started
+    bool during_upload = false;  // some card's upload count was > 0 at its submit (SHARED-LINK)
 };
 
 struct ReadRequest {
@@ -54,6 +55,7 @@ struct ReaderConfig {                                   // the reader.* keys (§
     std::vector<std::filesystem::path> replica_dirs{};  // reader.replica_dirs (REPLICAS)
     bool round_robin = false;                           // reader.replica_choice (REPLICAS)
     int demand_split = 1;                               // reader.demand_split (REPLICAS)
+    std::vector<int> cards{};  // card index c's device.id, at most 32; empty: every Drive::card_links 0 (SHARED-LINK)
     // reader_cpus_ignored, reader_uncalibrated (a drive without a calibration entry): at most one each per Reader.
     std::function<void(std::string_view code, std::string_view message)> warn{};
 };
@@ -109,6 +111,8 @@ public:
     Ticket submit(ReadRequest);
     void raise(Ticket, Priority);  // a join: the unstarted parts move to a higher priority; else nothing
     bool cancel(Ticket);           // drops the unstarted parts; true if a part had started (done still runs)
+    // Any thread, non-blocking: card's upload count +1 (on) or −1. Throws std::out_of_range for card >= cards.size().
+    void uploading(int card, bool on);
 
     // snapshot().drive_rate_bps spans a buffer the next snapshot() call refreshes: call it from one thread.
     placement::IoSnapshot snapshot() const;

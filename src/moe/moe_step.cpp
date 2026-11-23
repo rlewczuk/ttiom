@@ -1181,14 +1181,15 @@ struct MoeStep::Impl {
                 demand_failed(layer, r.expert, got);
             }
             if (got) {
-                perf::count_demand_read(bd(), got->bytes, got->queue_ms, got->read_ms);
+                perf::count_demand_read(bd(), got->bytes, got->queue_ms, got->read_ms, got->during_upload);
             }
         }
         for (const WaveSlot& w : waves) {
             if (!w.result || w.result->status != reader::ReadResult::Status::done) {
                 demand_failed(layer, w.expert, w.result);
             }
-            perf::count_demand_read(bd(), w.result->bytes, w.result->queue_ms, w.result->read_ms);
+            perf::count_demand_read(
+                bd(), w.result->bytes, w.result->queue_ms, w.result->read_ms, w.result->during_upload);
         }
         for (const Read& j : joined) {
             if (host->failed(j.slot)) {

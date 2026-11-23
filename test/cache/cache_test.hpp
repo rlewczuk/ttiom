@@ -186,6 +186,8 @@ public:
     std::chrono::microseconds write_sleep{0};
     // Throws to fail a write; called with (layer, slot).
     std::function<void(int, int)> before_write;
+    // Throws to fail a ready (E_ready); called with the id.
+    std::function<void(std::uint32_t)> before_ready;
 
     void wait_free(std::uint16_t layer, std::uint16_t slot) override {
         log({Call::wait_free, layer, -1, slot, 0, 0, 0, Clock::now(), Clock::now()});
@@ -213,7 +215,12 @@ public:
         }
         log({Call::write, layer, matrix, slot, offset, bytes.size(), 0, start, Clock::now()});
     }
-    void ready(std::uint32_t id) override { log({Call::ready, -1, -1, -1, 0, 0, id, Clock::now(), Clock::now()}); }
+    void ready(std::uint32_t id) override {
+        if (before_ready) {
+            before_ready(id);
+        }
+        log({Call::ready, -1, -1, -1, 0, 0, id, Clock::now(), Clock::now()});
+    }
     void freed(std::uint16_t layer, std::uint16_t slot) override {
         log({Call::freed, layer, -1, slot, 0, 0, 0, Clock::now(), Clock::now()});
     }

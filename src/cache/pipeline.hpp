@@ -152,6 +152,7 @@ private:
     std::size_t write_bytes_;
     bool verify_;
     std::vector<int> cpus_;
+    std::function<void(bool)> upload_;
 
     // CACHE's thread only.
     std::vector<io::AlignedBuffer> buffers_;

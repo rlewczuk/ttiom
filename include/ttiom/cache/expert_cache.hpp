@@ -41,6 +41,9 @@ struct ExpertCacheConfig {
     // Called on the step thread, inside commit() or wait_initial_load(); ENGINE connects its Notices.
     // Codes: promotion_failed (layer, expert, cause), reader_cpus_ignored (CACHE's thread not pinned as asked).
     std::function<void(std::string_view code, std::string_view message)> warn{};
+    // Called on CACHE's I/O thread; must not block. true before a job's first write call (Promotions and initial
+    // loads alike), then one false once it ends, after ready for a done job: ENGINE's reader shared-link signal.
+    std::function<void(bool uploading)> upload{};
 };
 
 struct InitialLoadReport {

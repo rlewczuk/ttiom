@@ -73,6 +73,7 @@ DeviceParams device_params(const Config& c) {
     p.reader.part_bytes = static_cast<std::uint64_t>(c.get_int("reader.part_kib")) << 10;
     p.reader.replica_dirs = c.get_paths("reader.replica_dirs");
     p.reader.round_robin = c.get_string("reader.replica_choice") == "round_robin";
+    p.reader.cards = {p.device.device_id};  // card index 0 is the one card (§ 8.3 decision 21)
     p.cache.part_bytes = p.reader.part_bytes;
     p.cache.cpus = p.reader.cpus;
     p.host_cache.fill_cpus = p.reader.cpus;
@@ -237,7 +238,7 @@ nlohmann::json reader_diag(const reader::Reader& r, const reader::Replicas& repl
              {"model", r.model(d).empty() ? nlohmann::json(nullptr) : nlohmann::json(r.model(d))},
              {"depth", r.drives()[static_cast<std::size_t>(d)].depth},
              {"rate_bps", rate > 0 ? nlohmann::json(rate) : nlohmann::json(nullptr)},
-             {"card_links", 0},  // SHARED-LINK fills it from sysfs
+             {"card_links", r.drives()[static_cast<std::size_t>(d)].card_links},
              {"packs", std::move(packs)},
              {"engram", r.engram_drive() == d},
              {"copies", std::move(copies)}});
@@ -481,6 +482,9 @@ private:
         at_step("trace", [&] { trace_ = placement::open_trace(p_.placement, moe::pack_dims(dir_->coded_pack())); });
         const auto warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
         p_.cache.warn = warn;
+        // CACHE's I/O thread: card 0's uploads, for the reader's shared-link flag (SHARED-LINK); reader_ outlives the
+        // cache.
+        p_.cache.upload = [r = reader_.get()](bool on) { r->uploading(0, on); };
         p_.host_cache.warn = warn;
         p_.host_cache.layers = static_cast<std::uint16_t>(model_dir().coded_pack().layers());
         p_.host_cache.experts = static_cast<std::uint16_t>(model_dir().coded_pack().experts());

@@ -115,6 +115,8 @@ json phase_breakdown(const perf::Totals& t, const PhaseCounts& c, double total_m
     j["demand_read_ms"] = t.demand_read_ms;
     const std::optional<double> p50 = t.demand_ms.p50();  // queue + read per demand read; null without one
     j["demand_ms_p50"] = p50 ? json(*p50) : json(nullptr);
+    const std::optional<double> up50 = t.demand_ms_uploading.p50();  // the reads submitted during an upload
+    j["demand_ms_p50_uploading"] = up50 ? json(*up50) : json(nullptr);
     j["routed_picks"] = c.routed_picks;
     j["hot_picks"] = c.hot_picks;
     j["host_picks"] = c.host_picks;

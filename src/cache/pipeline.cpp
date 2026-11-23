@@ -74,7 +74,8 @@ Pipeline::Pipeline(const ExpertCacheConfig& config, SlotWriter& writer, ExpertRe
     unit_(part_unit(config.part_bytes)),
     write_bytes_(config.write_bytes),
     verify_(config.verify_checksums),
-    cpus_(config.cpus) {
+    cpus_(config.cpus),
+    upload_(config.upload) {
     for (int b = 0; b < staging_buffers; ++b) {
         buffers_.emplace_back(unit_);
         free_.push_back(b);
@@ -236,6 +237,17 @@ void Pipeline::run() {
                     // Stopping: its job reports nothing, so a failed read needs no cause.
                     continue;
                 }
+            }
+            // No finish runs for the jobs in flight: their uploads end here.
+            std::size_t uploading = 0;
+            {
+                std::lock_guard lock(mu_);
+                for (const auto& [id, job] : in_flight_) {
+                    uploading += job->uploading ? 1 : 0;
+                }
+            }
+            for (std::size_t i = 0; i < uploading && upload_; ++i) {
+                upload_(false);
             }
             return;
         }
@@ -454,6 +466,9 @@ void Pipeline::write_part(const Part& part, std::span<const std::byte> bytes) {
                 if (!job.uploading) {
                     job.uploading = true;
                     job.upload_start = Clock::now();
+                    if (upload_) {
+                        upload_(true);
+                    }
                 }
                 writer_.write(job.layer, part.matrix, job.slot, part.offset + pos, chunk);
                 job.upload_end = Clock::now();
@@ -473,6 +488,9 @@ void Pipeline::write_part(const Part& part, std::span<const std::byte> bytes) {
 }
 
 void Pipeline::finish(Job& job, placement::Result::Status status, std::string cause) {
+    if (job.uploading && upload_) {
+        upload_(false);
+    }
     const auto now = Clock::now();
     if (job.first_submit == Clock::time_point{}) {
         job.first_submit = now;  // stopped before its first part

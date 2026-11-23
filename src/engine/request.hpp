@@ -169,7 +169,7 @@ public:
     // At admission, before the backend: tokenization and start checks; false after reject().
     virtual bool start() = 0;
     virtual std::optional<Feed> feed() = 0;  // nullopt: nothing to feed now
-    virtual void fed() = 0;                  // its feed() ran
+    virtual void fed(std::size_t rows) = 0;  // its feed() ran, with its first `rows` ids (a chunk the chooser cut)
     // Its prompt is all fed and end_prompt is due (after the cancel check).
     virtual bool prompt_due() const { return false; }
     // Prompt rows fed without end_prompt: a cancel ends the prompt with completed false.

@@ -78,7 +78,6 @@ public:
             }
         }
         max_tokens_ = q.max_tokens.value_or(limit_ - n);
-        split_ = split_prompt(n, r_.chunk_tokens(), r_.sessions());
         decoder_ = r_.codec.decoder();
         stop_.emplace(q.stop);
         progress();  // admitted; fail() during the prefill reports the prompt length
@@ -88,28 +87,28 @@ public:
     std::optional<Feed> feed() override {
         const std::span<const std::int32_t> prompt(prompt_);
         switch (state_) {
-            case State::prompt:
-                if (next_chunk_ < split_.chunks.size()) {
-                    const auto n = static_cast<std::size_t>(split_.chunks[next_chunk_]);
-                    return Feed{.chunk = true, .kind = PartKind::prompt, .ids = prompt.subspan(fed_, n), .logits = {}};
-                }
-                return Feed{.chunk = false, .kind = PartKind::prompt, .ids = prompt.subspan(fed_), .logits = {}};
+            case State::prompt: {
+                // The largest chunk it may take now; the loop feeds the rows the chooser gives it.
+                const PromptFeed f =
+                    prompt_feed(static_cast<std::int64_t>(prompt_.size() - fed_), r_.chunk_tokens(), r_.sessions());
+                return Feed{
+                    .chunk = f.chunk,
+                    .kind = PartKind::prompt,
+                    .ids = prompt.subspan(fed_, static_cast<std::size_t>(f.rows)),
+                    .logits = {}};
+            }
             case State::decode:
                 return Feed{.chunk = false, .kind = PartKind::decode, .ids = std::span(&previous_, 1), .logits = {}};
             default: return std::nullopt;
         }
     }
 
-    void fed() override {
+    void fed(std::size_t rows) override {
         if (state_ == State::decode) {
             state_ = State::sample;
             return;
         }
-        if (next_chunk_ < split_.chunks.size()) {
-            fed_ += static_cast<std::size_t>(split_.chunks[next_chunk_++]);
-        } else {
-            fed_ = prompt_.size();
-        }
+        fed_ += rows;
         if (fed_ == prompt_.size()) {
             state_ = State::prompt_due;
         }
@@ -230,8 +229,7 @@ private:
     State state_ = State::prompt;
     std::int64_t limit_ = 0, max_tokens_ = 0;
     std::vector<std::int32_t> prompt_;
-    PromptSplit split_;
-    std::size_t next_chunk_ = 0, fed_ = 0;
+    std::size_t fed_ = 0;
     Sampling sampling_;
     std::unique_ptr<PieceDecoder> decoder_;
     std::optional<protocol::StopMatcher> stop_;  // built in start()

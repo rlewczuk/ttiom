@@ -27,13 +27,13 @@ namespace {
 
 const std::filesystem::path mini_dir{TTIOM_CONVERT_MINI_DIR};
 
-engine::DeviceParams params(const char* form, const char* cpus) {
+engine::DeviceParams params(const char* form, const char* cpus, const char* chunk = "prefill.chunk_tokens=512") {
     engine::ConfigOptions o;
     o.model_dir_env = "/env/model";
     engine::Config c(o);
     c.apply_set(std::string("host.form=") + form);
     c.apply_set(cpus);
-    c.apply_set("prefill.chunk_tokens=512");
+    c.apply_set(chunk);
     c.finish();
     return engine::device_params(c);
 }
@@ -66,6 +66,18 @@ TEST_SUITE("form_mini") {
             (void)engine::open_host_form(dir, FormKind::iq2_xs),
             doctest::Contains("host-pack.gguf"),
             engine::DeviceError);
+    }
+
+    TEST_CASE("host.form=mxfp4 at a grown chunk: R and the Host Form's scratch at the resolved R") {
+        const ttiom::test::mini::NoHostPackDir copy(mini_dir, "engine-form-mini");
+        const ttiom::ModelDir dir = ttiom::ModelDir::open(copy.dir, ttiom::test::mini::shape(mini_dir));
+        const ttiom::reader::Reader reader(dir, {});
+        const engine::DeviceParams p = params("mxfp4", "host.cpus=4-6", "prefill.chunk_tokens=8192");
+        const auto form = engine::open_host_form(dir, p.host_form);
+        const engine::LedgerInputs in = engine::ledger_inputs(p, 0, engine::CapSource::set, dir, *form, reader);
+        CHECK(in.chunk_tokens == 8192);  // split_memory's prefill_window: 170,514 B × R (test_memory_ledger)
+        CHECK(in.host_form_scratch == form->scratch_bytes(8192));
+        CHECK(in.host_form_scratch > form->scratch_bytes(2048));
     }
 
     TEST_CASE("host.form=mxfp4: the CPU check fails the step, naming the missing feature once under host_form") {

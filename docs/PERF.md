@@ -223,6 +223,31 @@ The bound is min(compute-bound rate, chunk tokens × drive rate ÷ the chunk's O
 - Memory: every capped run `cap_honoured` true, peak RSS 61.3-62.0 GiB at 64 GiB.
 - Reports: `$TTIOM_DATA_DIR/eval/prefill-stream-run{1,2,3,4}-20261123-*`.
 
+## Prefill chunk growth (`005-SSD-STREAMING/PREFILL-WINDOW`)
+
+A grown chunk (`prefill.chunk_tokens` > 2,048, the R shape at open) reads each Offline Expert once per more rows, at the cost of Expert Cache slots; at `sessions` > 1 a chunk takes at most `prefill.shared_chunk_tokens` rows while another request has a part ready (`docs/engine.md` § Generation). Five `ttiom-eval speed` runs as in § Streaming prefill (8,192-token prompt, 257 tokens, the fill waited for, no `--cold`, one 660p `nvme0n1`, 8 cores, `prefill.stream_slots` "auto", `sessions` 1), 2026-11-23/24, build stamp `b0a06c0` (`ttiom_dirty` false), one device job each, 5.1–16.4 min of engine time; each wrote under 0.3 MiB (its report; `placement.profile.shipped_only`, so no Usage Profile save). Command (`/v/data2/tmp/prefill-window-runs.sh <worktree> [a b c d r]` runs them, `/v/data2/tmp/prefill-stream-read-eff.py <run dir> [--compute-bound T]` computes the figures):
+
+```sh
+uv run --project python ttiom-eval speed --timeout 1350 --cap-gib <64|default> --cores 8 --set host.form=<form> \
+    --set prefill.chunk_tokens=<R>
+```
+
+Bound and ratio as in § Streaming prefill. IQ2_XS's compute-bound rate is run (r)'s at 4,096 and PREFILL-STREAM's run (1), 59.85, at 2,048; MXFP4's is prompt tokens ÷ (prefill wall − `stream_stall_ms`). TTFT is `prefill_ms` (the first sample adds < 0.1 s).
+
+| Run | Form, cap, chunk | `cache_slots` (reserve MiB) | Prefill tok/s | TTFT s | Bound tok/s | Ratio (≥ 0.8) | demand ÷ Offline bytes | `stream_stall_ms` | Span gap | Decode tok/s | Peak RSS (cap honoured) | Load, io full avg60 (start → end) |
+|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|:--|:--|
+| (a) | IQ2_XS, 64 GiB, 2,048 | 824 (600) | 40.95 | 200.1 | 37.74 (disk) | 1.09 | 1.00 (279.2 GB) | 80,538 | 4.3 % | 1.85 | 61.4 GiB (yes) | 2.0 → 7.4, 3.6 → 8.4 |
+| (b) | IQ2_XS, 64 GiB, **4,096** | 737 (600) | **61.22** | 133.8 | 63.2 (compute, (r)) | **0.97** | 1.00 (157.4 GB) | 5,641 | 8.8 % | 1.84 | 61.4 GiB (yes) | 7.4 → 7.4, 8.1 → 8.4 |
+| (c) | MXFP4, 64 GiB, 2,048 | 824 (600) | 16.98 | 482.4 | 13.96 (disk; compute 105.3) | 1.22 | 1.00 (754.7 GB) | 404,580 | 1.6 % | 0.63 | 61.3 GiB (yes) | 7.4 → 7.8, 8.4 → 9.9 |
+| (d) | MXFP4, 64 GiB, **8,192** | 533 (1,112) | **57.60** | 142.2 | 48.46 (disk; compute 124.0) | **1.19** | 1.00 (217.4 GB) | 76,153 | 5.4 % | 0.57 | 61.4 GiB (yes) | 7.8 → 7.4, 9.9 → 10.4 |
+| (r) | IQ2_XS, default (every Host Variant resident), 4,096 | 737 (600) | 63.2 | 129.7 | (compute-bound) | — | — (no Offline) | 0 | — | 10.03 | 141.9 GiB (yes) | 7.4 → 6.6, 10.4 → 6.3 |
+
+- **Drive rate** 1.29 GB/s calibrated at start in every run. No allocation failure; every run's `cap_honoured` true.
+- **Against PREFILL-MEASURE's no-window model** (findings § No-window predictions): (b) 61.2 against 60.9 predicted, (d) 57.6 against 50.8; slots 737 and 533 against 738 and ≈ 537. A grown chunk is worth 1.5× at IQ2_XS / 64 GB (40.9 → 61.2) and 3.4× at MXFP4 / 64 GB (17.0 → 57.6), for 87 and 291 Expert Cache slots, which shows in decode (MXFP4 0.63 → 0.57 tok/s).
+- **Layer-major sweep (Spec § Layer-major sweep, SSD-bound when prefill < 0.9 × compute-bound):** IQ2_XS at 4,096 is not SSD-bound (61.2 ≥ 0.9 × 63.2 = 56.9); MXFP4 at 8,192 is (57.6 < 0.9 × 124.0 = 111.6; disk share 0.95, `stream_stall_ms` 54 % of the wall), captured as `005-SSD-STREAMING/LAYER-MAJOR-SWEEP`.
+- **All resident at 8,192 (8 cores):** IQ2_XS at the default cap opens at `cache.reserve_mib` 1,112 (533 slots) and completes at 62.6 tok/s (`--set step_timeout_ms=300000`). With the default 120 s the first chunk is `step_timeout`: a chunk step marks progress only by Host Cache reads (`docs/ENGINE-JSONL.md` § Lifecycle), and an all-resident 8,192-row chunk takes ≈ 131 s on 8 cores.
+- Reports: `$TTIOM_DATA_DIR/eval/prefill-window-run{a,b,c,d,r}-2026112*`, the all-resident 8,192 run `prefill-window-runs1-20261123-231209`.
+
 ## Server overhead (`ttiom-eval server-speed`)
 
 `python/src/ttiom/eval/server_speed.py` measures what `build/ttiom-server` adds over the engine driven directly over JSONL (`docs/SERVER.md`, `docs/ENGINE-JSONL.md`):

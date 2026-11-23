@@ -389,6 +389,15 @@ ttiom_add_test(NAME dense_stack COMMAND test_dense_stack LABEL device TIMEOUT 30
 #   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_stack_full$'
 ttiom_dense_full_test(stack TIMEOUT 600 test_stack_full.cpp stack_cases.cpp stack_cases.hpp)
 
+# PREFILL-WINDOW: the dense stack at a grown chunk shape: STACK's per-layer check on s2 and c1 at dense-fast's 9 layers
+# over their schedules with a Chunk segment, opened with Config{4096, 4096} (the chunks run at R = 4,096 with padding
+# rows). ≈ 75 s as a job (open 15.0 s, the case 59.9 s; 2026-11-23, load 19.9 → 2.6, io full avg60 4.3 → 1.7), every
+# worst rel. L2 the same as at Config{4096, 2048}; writes ≈ 2 MiB of its own (a first run at R = 4,096 compiles its
+# kernels, ≈ 430 MB into tt-metal's kernel cache). Opt-in (`long`), though under 2 minutes, while the Quickcheck's
+# device phase is over its 180 s (docs/TESTING_MANUAL.md § Recorded exceptions).
+#   scripts/device-run --device --wait 1800 --timeout 1350 -- ctest --test-dir build -R '^dense_chunk4096_full$'
+ttiom_dense_full_test(chunk4096 TIMEOUT 1200 test_chunk4096_full.cpp stack_cases.cpp stack_cases.hpp)
+
 # DRAM-SHARDED: the weights' host planning and page remap (src/dense/dram_sharded.hpp).
 add_executable(test_dense_dram_sharded_host
         test_dense_dram_sharded_host.cpp

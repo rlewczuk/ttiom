@@ -89,6 +89,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"device.id", Kind::integer, 0},
         {"device.trace_region_mib", Kind::integer, 160, 16},
         {"prefill.chunk_tokens", Kind::integer, 2048, 32, 131072, {}, false, chunk_rule},
+        {"prefill.shared_chunk_tokens", Kind::integer, 2048, 32, 131072, {}, false, chunk_rule},
         {"prefill.stream_slots", Kind::budget, "auto", 2},
         {"threads.step_cpu", Kind::integer, nullptr, 0, 1023},
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
@@ -673,6 +674,15 @@ void Config::finish() {
         e.value = true;
         e.source = Source::reproducible;
         reparse_placement("placement.profile.shipped_only");
+    }
+    // The effective sizes, so the engine, the config event and --print-config agree: the shared chunk at most the
+    // chunk; the device reserve's default covers the step's transient peak at R, 131,072 B × R = R / 8 MiB
+    // (005-SSD-STREAMING/PREFILL-MEASURE findings § A), with the 88 MiB of headroom it keeps at 4,096.
+    const std::int64_t chunk = entries_.at("prefill.chunk_tokens").value.get<std::int64_t>();
+    Entry& shared = entries_.at("prefill.shared_chunk_tokens");
+    shared.value = std::min(shared.value.get<std::int64_t>(), chunk);
+    if (Entry& reserve = entries_.at("cache.reserve_mib"); reserve.source == Source::default_value) {
+        reserve.value = std::max<std::int64_t>(600, chunk / 8 + 88);
     }
     if (!fake_ && entries_.at("model_dir").value.get<std::string>().empty()) {
         throw ConfigError("model_dir", "empty: give --model-dir, --set model_dir=DIR or TTIOM_MODEL_DIR");

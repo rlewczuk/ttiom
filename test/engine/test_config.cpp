@@ -178,6 +178,7 @@ const std::set<std::string> engine_keys = {
     "device.id",
     "device.trace_region_mib",
     "prefill.chunk_tokens",
+    "prefill.shared_chunk_tokens",
     "prefill.stream_slots",
     "threads.step_cpu",
     "threads.aux_cpus",
@@ -330,6 +331,8 @@ TEST_SUITE("config") {
         CHECK(c.get_int("input.max_line_bytes") == 8388608);
         CHECK(c.get_int("device.trace_region_mib") == 160);
         CHECK(c.get_int("prefill.chunk_tokens") == 2048);
+        CHECK(c.get_int("prefill.shared_chunk_tokens") == 2048);
+        CHECK(c.get_int("cache.reserve_mib") == 600);
         CHECK(c.get_int("cache.write_kib") == 256);
         CHECK(c.get_int("engram.batch_readers") == 16);
         CHECK(c.get_bool("memory.lock_host_variants"));
@@ -540,6 +543,27 @@ TEST_SUITE("config") {
         check_names(set_error("host.cpus="), "host.cpus");
         check_names(set_error("host.cpus=3-x"), "host.cpus");
         check_names(set_error("cache.budget_mib=-1"), "cache.budget_mib");
+    }
+
+    TEST_CASE("prefill.shared_chunk_tokens: the chunk's int rule, clamped to the chunk; the reserve follows R") {
+        check_names(set_error("prefill.shared_chunk_tokens=1000"), "prefill.shared_chunk_tokens");
+        check_names(set_error("prefill.shared_chunk_tokens=31"), "prefill.shared_chunk_tokens");
+        check_names(set_error("prefill.shared_chunk_tokens=2336"), "prefill.shared_chunk_tokens");
+        CHECK(with_sets({"prefill.chunk_tokens=8192"}).get_int("prefill.shared_chunk_tokens") == 2048);
+        CHECK(with_sets({"prefill.shared_chunk_tokens=512"}).get_int("prefill.shared_chunk_tokens") == 512);
+        // Above the chunk: the config event shows the effective size, with the source the user set.
+        const Config c = with_sets({"prefill.chunk_tokens=2048", "prefill.shared_chunk_tokens=4096"});
+        CHECK(c.get_int("prefill.shared_chunk_tokens") == 2048);
+        const json e = event_of(c);
+        CHECK(e["config"]["prefill.shared_chunk_tokens"] == 2048);
+        CHECK(e["source"]["prefill.shared_chunk_tokens"] == "set");
+        // cache.reserve_mib's default: max(600, R / 8 + 88) MiB; an explicit value wins.
+        CHECK(with_sets({"prefill.chunk_tokens=2048"}).get_int("cache.reserve_mib") == 600);
+        CHECK(with_sets({"prefill.chunk_tokens=4096"}).get_int("cache.reserve_mib") == 600);
+        const Config grown = with_sets({"prefill.chunk_tokens=8192"});
+        CHECK(grown.get_int("cache.reserve_mib") == 1112);
+        CHECK(event_of(grown)["source"]["cache.reserve_mib"] == "default");
+        CHECK(with_sets({"prefill.chunk_tokens=8192", "cache.reserve_mib=700"}).get_int("cache.reserve_mib") == 700);
     }
 
     TEST_CASE("moe.skip.*: defaults (off) in the config event; values; out-of-range values name the key") {

@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <vector>
@@ -16,14 +17,14 @@ namespace ttiom::engine::detail {
 
 inline constexpr std::size_t step_rows = 32;  // a 32-row step's rows, and a short prompt's at most
 
-// A prompt's calls (rule 5): its chunks in order, then a short-prompt part of `part` rows (0: none). At
-// sessions = 1 every prompt goes in chunks (v1); above, ⌊P / chunk⌋ full chunks, then the tail as a chunk if over
-// 32 rows, else as a part. A function of the configuration only (rule 6).
-struct PromptSplit {
-    std::vector<std::int64_t> chunks;
-    std::int64_t part = 0;
+// A prompt's next call (rule 5), at each of its turns: with `left` rows still to feed, a chunk of at most `rows`
+// (min(left, chunk_tokens); the chooser may cut it, rule 1) if over 32 rows are left or at sessions = 1 (v1), else
+// its tail as a short-prompt part of `rows` = left.
+struct PromptFeed {
+    bool chunk;
+    std::int64_t rows;
 };
-PromptSplit split_prompt(std::int64_t tokens, std::int64_t chunk_tokens, std::int32_t sessions);
+PromptFeed prompt_feed(std::int64_t left, std::int64_t chunk_tokens, std::int32_t sessions);
 
 // The lowest free session (rule 3); -1 when every one is used.
 std::int32_t lowest_free(const std::vector<bool>& used);
@@ -34,7 +35,8 @@ struct ReadyPart {
     std::uint64_t since;  // the step count at which the part became ready
 };
 
-// A running request as the chooser sees it: prefilling (its next chunk's length), with a part ready, or neither.
+// A running request as the chooser sees it: prefilling (the most rows its next chunk may take), with a part ready,
+// or neither.
 struct Lane {
     std::uint64_t admission;  // increasing in admission order
     std::int64_t chunk = 0;   // > 0: prefilling
@@ -42,20 +44,35 @@ struct Lane {
 };
 
 struct StepChoice {
-    std::optional<std::size_t> chunk;  // the lane whose chunk runs, or
+    std::optional<std::size_t> chunk;  // the lane whose chunk runs, with
+    std::int64_t rows = 0;             // the chunk's rows; or
     std::vector<std::size_t> parts;    // the lanes of a 32-row step, in row order
     bool empty() const { return !chunk && parts.empty(); }
 };
 
+// The chunk sizes (rule 1): a chunk takes at most `chunk` rows (prefill.chunk_tokens) while no other lane has a part
+// ready, else at most `shared` (prefill.shared_chunk_tokens, <= chunk); always at most `shared` when
+// `always_shared` (Reproducible Mode at sessions > 1, so a request's calls stay a function of the configuration).
+struct ChunkRule {
+    std::int64_t chunk, shared;
+    bool always_shared;
+};
+
 // Chooses each next step (rules 1 and 2). Rule 1: while a lane has a part ready and another is prefilling, chunks
 // and 32-row steps alternate (a 32-row step first); chunk turns go round-robin in admission order, one chunk a
-// turn. Rule 2: parts oldest-ready first (ties in admission order) while their rows fit in 32, stopping at the
-// first that does not fit; rows placed score, then prompt, then decode parts, each in admission order.
+// turn; the chunk's rows are min(the lane's chunk, the rule's size for what is ready at this choice). Rule 2: parts
+// oldest-ready first (ties in admission order) while their rows fit in 32, stopping at the first that does not fit;
+// rows placed score, then prompt, then decode parts, each in admission order.
 class StepChooser {
+    static constexpr std::int64_t no_cut = std::numeric_limits<std::int64_t>::max();
+
 public:
+    // The default never cuts a lane's chunk.
+    explicit StepChooser(ChunkRule rule = {.chunk = no_cut, .shared = no_cut, .always_shared = false}) : rule_(rule) {}
     StepChoice next(std::span<const Lane> lanes);
 
 private:
+    ChunkRule rule_;
     enum class Ran : std::uint8_t { nothing, chunk, window };
     Ran last_ = Ran::nothing;
     std::optional<std::uint64_t> last_chunk_;  // the admission of the last chunk's lane

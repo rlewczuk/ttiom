@@ -5,20 +5,22 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <map>
+#include <numeric>
 #include <optional>
 #include <vector>
 
 #include "engine/scheduler.hpp"
 
 using ttiom::engine::PartKind;
+using ttiom::engine::detail::ChunkRule;
 using ttiom::engine::detail::Lane;
 using ttiom::engine::detail::lowest_free;
-using ttiom::engine::detail::PromptSplit;
+using ttiom::engine::detail::prompt_feed;
+using ttiom::engine::detail::PromptFeed;
 using ttiom::engine::detail::ReadyPart;
-using ttiom::engine::detail::split_prompt;
 using ttiom::engine::detail::StepChoice;
 using ttiom::engine::detail::StepChooser;
 using Sizes = std::vector<std::int64_t>;
@@ -41,32 +43,54 @@ std::vector<std::uint64_t> admissions(const std::vector<Lane>& lanes, const Step
     return out;
 }
 
-// A request in a small simulation of the loop: a prompt split, then `parts` decode parts.
+// A request in a small simulation of the loop: a prompt of `prompt` tokens fed by prompt_feed and the chooser's
+// rows, then `parts` parts of `part_rows` rows of `kind` (decode rows or score windows); it arrives at step `from`.
 struct Sim {
-    PromptSplit split;
-    std::size_t decodes;
-    std::size_t next_chunk = 0;
-    bool part_done = false;
+    std::int64_t prompt;
+    std::size_t parts;
+    PartKind kind = PartKind::decode;
+    std::size_t part_rows = 1;
+    std::uint64_t from = 0;
+    std::int64_t fed = 0;
     std::vector<std::int64_t> sizes{};  // its calls: +n a chunk of n, -n a part of n rows
 };
 
-// Runs the requests from the same start through the chooser; returns each one's calls.
-std::vector<Sizes> simulate(std::vector<Sim> sims) {
-    StepChooser chooser;
-    std::vector<std::uint64_t> since(sims.size(), 0);
+struct Run {
+    std::vector<Sizes> sizes;  // each request's calls
+    Sizes steps;               // every step: +n a chunk of n rows, -n a 32-row step of n rows
+    std::vector<bool> ready;   // every step: whether a lane had a part ready at its choice
+};
+
+// Runs the requests through the chooser under `rule` at `sessions`; returns each one's calls and the steps.
+Run simulate(std::vector<Sim> sims, ChunkRule rule, std::int32_t sessions) {
+    StepChooser chooser(rule);
+    Run run;
+    std::vector<std::uint64_t> since;
+    since.reserve(sims.size());
+    for (const Sim& s : sims) {
+        since.push_back(s.from);
+    }
     for (std::uint64_t step = 0;; ++step) {
         std::vector<Lane> lanes;
         std::vector<std::size_t> of;
+        bool waiting = false;
         for (std::size_t r = 0; r < sims.size(); ++r) {
             Sim& s = sims[r];
+            if (step < s.from) {
+                waiting = true;
+                continue;
+            }
             Lane l{.admission = r};
-            if (s.next_chunk < s.split.chunks.size()) {
-                l.chunk = s.split.chunks[s.next_chunk];
-            } else if (s.split.part > 0 && !s.part_done) {
-                l.part = ReadyPart{
-                    .kind = PartKind::prompt, .rows = static_cast<std::size_t>(s.split.part), .since = since[r]};
-            } else if (s.decodes > 0) {
-                l.part = ReadyPart{.kind = PartKind::decode, .rows = 1, .since = since[r]};
+            if (s.fed < s.prompt) {
+                const PromptFeed f = prompt_feed(s.prompt - s.fed, rule.chunk, sessions);
+                if (f.chunk) {
+                    l.chunk = f.rows;
+                } else {
+                    l.part = ReadyPart{
+                        .kind = PartKind::prompt, .rows = static_cast<std::size_t>(f.rows), .since = since[r]};
+                }
+            } else if (s.parts > 0) {
+                l.part = ReadyPart{.kind = s.kind, .rows = s.part_rows, .since = since[r]};
             } else {
                 continue;
             }
@@ -74,34 +98,61 @@ std::vector<Sizes> simulate(std::vector<Sim> sims) {
             of.push_back(r);
         }
         if (lanes.empty()) {
+            if (waiting) {
+                run.steps.push_back(0);  // an idle step until the next arrival
+                run.ready.push_back(false);
+                continue;
+            }
             break;
         }
         const StepChoice c = chooser.next(lanes);
         REQUIRE_FALSE(c.empty());
+        run.ready.push_back(std::any_of(lanes.begin(), lanes.end(), [](const Lane& l) { return l.part.has_value(); }));
         if (c.chunk) {
             Sim& s = sims[of[*c.chunk]];
-            s.sizes.push_back(s.split.chunks[s.next_chunk++]);
+            REQUIRE(c.rows > 0);
+            REQUIRE(c.rows <= lanes[*c.chunk].chunk);
+            s.sizes.push_back(c.rows);
+            s.fed += c.rows;
             since[of[*c.chunk]] = step + 1;
+            run.steps.push_back(c.rows);
         }
+        std::int64_t rows = 0;
         for (const std::size_t i : c.parts) {
             Sim& s = sims[of[i]];
             const ReadyPart& p = *lanes[i].part;  // NOLINT(bugprone-unchecked-optional-access): a chosen part is ready
             s.sizes.push_back(-static_cast<std::int64_t>(p.rows));
+            rows += static_cast<std::int64_t>(p.rows);
             if (p.kind == PartKind::prompt) {
-                s.part_done = true;
+                s.fed = s.prompt;
             } else {
-                --s.decodes;
+                --s.parts;
             }
             since[of[i]] = step + 1;
         }
+        if (!c.parts.empty()) {
+            run.steps.push_back(-rows);
+        }
     }
-    std::vector<Sizes> out;
-    out.reserve(sims.size());
+    run.sizes.reserve(sims.size());
     for (const Sim& s : sims) {
-        out.push_back(s.sizes);
+        run.sizes.push_back(s.sizes);
+    }
+    return run;
+}
+
+// A prompt's calls alone at `sessions`: each turn's prompt_feed, its chunk uncut.
+Sizes alone(std::int64_t p, std::int64_t chunk, std::int32_t sessions) {
+    Sizes out;
+    for (std::int64_t left = p; left > 0;) {
+        const PromptFeed f = prompt_feed(left, chunk, sessions);
+        out.push_back(f.chunk ? f.rows : -f.rows);
+        left -= f.rows;
     }
     return out;
 }
+
+constexpr ChunkRule grown{.chunk = 8192, .shared = 2048, .always_shared = false};
 
 }  // namespace
 
@@ -195,42 +246,126 @@ TEST_SUITE("sessions") {
         CHECK(c.next(later).chunk == std::optional<std::size_t>(0));
     }
 
-    TEST_CASE("step choice, rule 5: chunk boundaries equal those alone; short prompts are one part") {
-        const auto check =
-            [](std::int64_t p, std::int64_t chunk, std::int32_t sessions, const Sizes& chunks, std::int64_t part) {
-                CAPTURE(p);
-                CAPTURE(chunk);
-                CAPTURE(sessions);
-                const PromptSplit s = split_prompt(p, chunk, sessions);
-                CHECK(s.chunks == chunks);
-                CHECK(s.part == part);
-            };
-        check(1, 256, 32, {}, 1);
-        check(32, 256, 32, {}, 32);
-        check(33, 256, 32, {33}, 0);
-        check(256, 256, 32, {256}, 0);
-        check(512, 256, 32, {256, 256}, 0);
-        check(256 + 32, 256, 32, {256}, 32);
-        check(256 + 33, 256, 32, {256, 33}, 0);
-        check(1000, 256, 32, {256, 256, 256, 232}, 0);
-        check(2 * 32 + 5, 32, 4, {32, 32}, 5);
+    TEST_CASE("step choice, rule 5: the tail rule at each turn; short prompts are one part") {
+        // A prompt's calls alone: +n a chunk of n, -n a short-prompt part of n rows.
+        const auto check = [](std::int64_t p, std::int64_t chunk, std::int32_t sessions, const Sizes& calls) {
+            CAPTURE(p);
+            CAPTURE(chunk);
+            CAPTURE(sessions);
+            CHECK(alone(p, chunk, sessions) == calls);
+        };
+        check(1, 256, 32, {-1});
+        check(32, 256, 32, {-32});
+        check(33, 256, 32, {33});
+        check(256, 256, 32, {256});
+        check(512, 256, 32, {256, 256});
+        check(256 + 32, 256, 32, {256, -32});
+        check(256 + 33, 256, 32, {256, 33});
+        check(1000, 256, 32, {256, 256, 256, 232});
+        check(2 * 32 + 5, 32, 4, {32, 32, -5});
         // sessions = 1: v1, every prompt in chunks.
-        check(5, 256, 1, {5}, 0);
-        check(256 + 32, 256, 1, {256, 32}, 0);
-        check(512, 256, 1, {256, 256}, 0);
+        check(5, 256, 1, {5});
+        check(256 + 32, 256, 1, {256, 32});
+        check(512, 256, 1, {256, 256});
+        // The tail rule judged on the rows left at the turn, after a chunk the chooser cut.
+        CHECK(prompt_feed(2048 + 20, 8192, 4).rows == 2048 + 20);
+        CHECK(prompt_feed(20, 8192, 4).chunk == false);
+        CHECK(prompt_feed(20, 8192, 1).chunk == true);
     }
 
     TEST_CASE("step choice, rule 6: a request's chunk and part sizes are the same alone and with other requests") {
-        const auto sim = [](std::int64_t p, std::size_t decodes) {
-            return Sim{.split = split_prompt(p, 256, 32), .decodes = decodes};
-        };
+        const auto sim = [](std::int64_t p, std::size_t decodes) { return Sim{.prompt = p, .parts = decodes}; };
         const std::vector<Sim> all = {sim(1000, 5), sim(20, 8), sim(300, 3), sim(32, 4), sim(600, 2), sim(1, 6)};
-        const std::vector<Sizes> together = simulate(all);
-        for (std::size_t r = 0; r < all.size(); ++r) {
-            CAPTURE(r);
-            CHECK(together[r] == simulate({all[r]})[0]);
+        // Under shared = chunk, and under always_shared with a grown chunk (Reproducible Mode at sessions > 1).
+        for (const ChunkRule rule :
+             {ChunkRule{.chunk = 256, .shared = 256, .always_shared = false},
+              ChunkRule{.chunk = 8192, .shared = 256, .always_shared = true}}) {
+            CAPTURE(rule.chunk);
+            const std::vector<Sizes> together = simulate(all, rule, 32).sizes;
+            for (std::size_t r = 0; r < all.size(); ++r) {
+                CAPTURE(r);
+                CHECK(together[r] == simulate({all[r]}, rule, 32).sizes[0]);
+            }
+            CHECK(together[0] == Sizes{256, 256, 256, 232, -1, -1, -1, -1, -1});
+            CHECK(together[1].front() == -20);
         }
-        CHECK(together[0] == Sizes{256, 256, 256, 232, -1, -1, -1, -1, -1});
-        CHECK(together[1].front() == -20);
+    }
+
+    TEST_CASE("step choice, chunk rule: a lone prefilling lane takes the whole chunk, its tail by rule 5") {
+        // 20,000 = 2 × 8,192 + 3,616 at sessions 1 and 4.
+        CHECK(simulate({Sim{.prompt = 20000, .parts = 0}}, grown, 1).sizes[0] == Sizes{8192, 8192, 3616});
+        CHECK(simulate({Sim{.prompt = 20000, .parts = 0}}, grown, 4).sizes[0] == Sizes{8192, 8192, 3616});
+        // A tail of <= 32 rows: a chunk at sessions 1, a short-prompt part at 4.
+        CHECK(simulate({Sim{.prompt = 8192 + 20, .parts = 0}}, grown, 1).sizes[0] == Sizes{8192, 20});
+        CHECK(simulate({Sim{.prompt = 8192 + 20, .parts = 0}}, grown, 4).sizes[0] == Sizes{8192, -20});
+    }
+
+    TEST_CASE(
+        "step choice, chunk rule: while another lane has a part ready, chunks take the shared size and alternate") {
+        // Beside a 20,000-row prompt: a decoding request, one with score windows of 16, or two short prompts of 20
+        // rows (the second waits a step: 40 rows do not fit in 32).
+        const std::vector<std::vector<Sim>> others = {
+            {Sim{.prompt = 1, .parts = 40}},
+            {Sim{.prompt = 0, .parts = 40, .kind = PartKind::score, .part_rows = 16}},
+            {Sim{.prompt = 20, .parts = 0}, Sim{.prompt = 20, .parts = 0}},
+        };
+        for (std::size_t o = 0; o < others.size(); ++o) {
+            CAPTURE(o);
+            std::vector<Sim> sims = {Sim{.prompt = 20000, .parts = 0}};
+            sims.insert(sims.end(), others[o].begin(), others[o].end());
+            const Run run = simulate(sims, grown, 4);
+            // Every chunk chosen while a part is ready is at most 2,048, with a 32-row step before it.
+            std::size_t shared = 0;
+            for (std::size_t k = 0; k < run.steps.size(); ++k) {
+                CAPTURE(k);
+                if (run.steps[k] > 0 && run.ready[k]) {
+                    ++shared;
+                    CHECK(run.steps[k] <= 2048);
+                    REQUIRE(k > 0);
+                    CHECK(run.steps[k - 1] < 0);
+                }
+            }
+            CHECK(shared > 0);
+            const Sizes& chunks = run.sizes[0];
+            CHECK(chunks.front() == 2048);
+            CHECK(std::accumulate(chunks.begin(), chunks.end(), std::int64_t{0}) == 20000);
+        }
+        // Exactly, with a request decoding 3 rows after its 1-token prompt: its prompt part, then each chunk at
+        // 2,048 with a decode step between; after its last decode the rest alone: 20,000 - 3 × 2,048 = 8,192 + 5,664.
+        const Run run = simulate({Sim{.prompt = 20000, .parts = 0}, Sim{.prompt = 1, .parts = 3}}, grown, 4);
+        CHECK(run.sizes[0] == Sizes{2048, 2048, 2048, 8192, 5664});
+        CHECK(run.steps == Sizes{-1, 2048, -1, 2048, -1, 2048, -1, 8192, 5664});
+    }
+
+    TEST_CASE("step choice, chunk rule: a part ready during a chunk shrinks the next chunk, never that one") {
+        // The other arrives at step 2 with a short prompt: it became ready during step 1's chunk.
+        const Run run =
+            simulate({Sim{.prompt = 30000, .parts = 0}, Sim{.prompt = 20, .parts = 2, .from = 2}}, grown, 4);
+        REQUIRE(run.steps.size() > 4);
+        CHECK(run.steps[0] == 8192);
+        CHECK(run.steps[1] == 8192);  // the chunk chosen at k - 1 = 1
+        CHECK(run.steps[2] == -20);   // the part at k = 2
+        CHECK(run.steps[3] == 2048);  // the chunk at k + 1
+    }
+
+    TEST_CASE("step choice, chunk rule: two prefilling lanes with nothing ready take whole-chunk turns round-robin") {
+        const Run run = simulate({Sim{.prompt = 20000, .parts = 0}, Sim{.prompt = 17000, .parts = 0}}, grown, 4);
+        CHECK(run.steps == Sizes{8192, 8192, 8192, 8192, 3616, 616});
+        CHECK(run.sizes[0] == Sizes{8192, 8192, 3616});
+        CHECK(run.sizes[1] == Sizes{8192, 8192, 616});
+    }
+
+    TEST_CASE("step choice, chunk rule: always_shared keeps every chunk at the shared size whatever the others do") {
+        const ChunkRule reproducible{.chunk = 8192, .shared = 2048, .always_shared = true};
+        const Run lone = simulate({Sim{.prompt = 20000, .parts = 0}}, reproducible, 4);
+        CHECK(lone.sizes[0] == Sizes{2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 2048, 1568});
+        const Run mixed = simulate(
+            {Sim{.prompt = 20000, .parts = 0}, Sim{.prompt = 1, .parts = 3}, Sim{.prompt = 9000, .parts = 1}},
+            reproducible,
+            4);
+        for (const std::int64_t n : mixed.steps) {
+            CHECK(n <= 2048);
+        }
+        CHECK(mixed.sizes[0] == lone.sizes[0]);
     }
 }

@@ -465,6 +465,43 @@ TEST_SUITE("sessions") {
         CHECK(slots.size() == 32);  // the 32 ran at once, one session each
     }
 
+    TEST_CASE("chunk growth at sessions=2: shared-size chunks while another request decodes, whole ones after") {
+        // A decodes 4 tokens after its 10-token prompt part; B's 20,000-token prompt prefills beside it.
+        const std::vector<std::string> sets{
+            "sessions=2", "prefill.chunk_tokens=8192", "prefill.shared_chunk_tokens=2048", "fake.eos_after=-1"};
+        json a = gen("a", {{"max_tokens", 4}});
+        a["tokens"] = sequence(10);
+        json b = gen("b", {{"max_tokens", 1}});
+        b["tokens"] = sequence(20000, 1);
+        EngineHarness h(sets);
+        const Lines out = serve(h, {a, b});
+        CHECK(of(out, "final", "a").at(0).at("completion_tokens") == 4);
+        CHECK(of(out, "final", "b").at(0).at("prompt_tokens") == 20000);
+        const auto rec = h.fake().record();
+        std::uint64_t a_last = 0;  // A's last window step: its last decode row
+        std::vector<std::uint64_t> a_steps;
+        for (const auto& w : rec.windows) {
+            if (w.session == 0) {
+                a_steps.push_back(w.step);
+                a_last = std::max(a_last, w.step);
+            }
+        }
+        // A's prompt part, then a decode row at every other step: windows and chunks alternate.
+        CHECK(a_steps == std::vector<std::uint64_t>{0, 2, 4, 6});
+        std::vector<std::size_t> lengths;
+        for (const auto& c : rec.chunks) {
+            REQUIRE(c.session == 1);
+            CAPTURE(c.step);
+            CHECK(c.length == (c.step < a_last ? 2048 : c.step == rec.chunks.back().step ? 5664 : 8192));
+            lengths.push_back(c.length);
+        }
+        // 3 × 2,048 while A decodes, then 8,192 and the 5,664-row tail once A's final is out.
+        CHECK(lengths == std::vector<std::size_t>{2048, 2048, 2048, 8192, 5664});
+        REQUIRE(rec.prefills.size() == 2);
+        CHECK(rec.prefills[1].tokens == 20000);
+        CHECK(rec.prefills[1].chunks == 5);
+    }
+
     TEST_CASE("score with generates at sessions=4: pos 0-198 in order, values and ids equal alone") {
         const std::vector<std::string> sets{"sessions=4", "fake.eos_after=-1", "prefill.chunk_tokens=32"};
         const json score{{"type", "score"}, {"id", "s"}, {"tokens", sequence(200, 9)}};

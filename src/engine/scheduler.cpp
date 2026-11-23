@@ -10,19 +10,11 @@
 
 namespace ttiom::engine::detail {
 
-PromptSplit split_prompt(std::int64_t tokens, std::int64_t chunk_tokens, std::int32_t sessions) {
-    PromptSplit s;
-    std::int64_t left = tokens;
-    while (left >= chunk_tokens) {
-        s.chunks.push_back(chunk_tokens);
-        left -= chunk_tokens;
+PromptFeed prompt_feed(std::int64_t left, std::int64_t chunk_tokens, std::int32_t sessions) {
+    if (left > static_cast<std::int64_t>(step_rows) || sessions == 1) {
+        return {.chunk = true, .rows = std::min(left, chunk_tokens)};
     }
-    if (left > static_cast<std::int64_t>(step_rows) || (left > 0 && sessions == 1)) {
-        s.chunks.push_back(left);
-    } else {
-        s.part = left;
-    }
-    return s;
+    return {.chunk = false, .rows = left};
 }
 
 std::int32_t lowest_free(const std::vector<bool>& used) {
@@ -69,6 +61,8 @@ StepChoice StepChooser::next(std::span<const Lane> lanes) {
             }
         }
         c.chunk = *it;
+        const std::int64_t size = ready.empty() && !rule_.always_shared ? rule_.chunk : rule_.shared;
+        c.rows = std::min(lanes[*it].chunk, size);
         last_chunk_ = lanes[*it].admission;
         last_ = Ran::chunk;
         return c;

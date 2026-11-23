@@ -160,6 +160,7 @@ struct EngineState {
         sessions(static_cast<std::int32_t>(config.get_int("sessions"))),
         beat(std::min<std::int64_t>(config.get_int("step_timeout_ms") / 2, 10'000)),
         chunk_tokens(config.get_int("prefill.chunk_tokens")),
+        shared_chunk_tokens(config.get_int("prefill.shared_chunk_tokens")),
         reproducible(config.get_bool("reproducible")),
         writable(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
         request_diag(config.get_string("log.level") != "warning"),
@@ -188,7 +189,7 @@ struct EngineState {
     // step_progress()'s `busy` after this much stdout silence: with a mark at least every step_timeout_ms, stdout is
     // silent for at most beat + step_timeout_ms, under the Liveness guarantee's step_timeout_ms + 30 s.
     const std::chrono::milliseconds beat;
-    const std::int64_t chunk_tokens;
+    const std::int64_t chunk_tokens, shared_chunk_tokens;  // the shared size clamped to the chunk (Config::finish)
     const bool reproducible, writable, request_diag, breakdown, sync_segments, layer_events;
     const std::vector<int> aux_cpus;
     std::istream& in;
@@ -895,7 +896,13 @@ int serve(
         throw std::logic_error("the request loop: the backend serves no session");
     }
     std::vector<bool> used(static_cast<std::size_t>(std::min(info.sessions, s.sessions)));
-    StepChooser chooser;
+    // Reproducible Mode at sessions > 1: every chunk at the shared size, so a request's calls stay a function of the
+    // configuration (rule 6).
+    StepChooser chooser({
+        .chunk = s.chunk_tokens,
+        .shared = s.shared_chunk_tokens,
+        .always_shared = s.reproducible && s.sessions > 1,
+    });
     std::uint64_t steps = 0, admissions = 0;
     bool ended_on_backend = false;  // a request that reached the backend ended since the last save
 
@@ -1058,7 +1065,10 @@ int serve(
             const auto& f = feed.second;
             who.push_back(a);
             phases.push_back(Phase::prefill);
-            call([&] { backend.prefill(a->r->session, f.ids); }, who, phases);
+            call(
+                [&] { backend.prefill(a->r->session, f.ids.first(static_cast<std::size_t>(choice.rows))); },
+                who,
+                phases);
         } else {
             std::vector<Part> parts;
             for (const std::size_t i : choice.parts) {
@@ -1076,7 +1086,8 @@ int serve(
         std::sort(who.begin(), who.end(), [](const Active* x, const Active* y) { return x->admission < y->admission; });
         for (Active* a : who) {
             a->since = steps;
-            a->runner->fed();
+            const auto f = std::find_if(feeds.begin(), feeds.end(), [&](const auto& e) { return e.first == a; });
+            a->runner->fed(choice.chunk ? static_cast<std::size_t>(choice.rows) : f->second.ids.size());
         }
         // A prompt all fed: the cancel check, then end_prompt; a cancelled one's final comes in admission order below.
         std::vector<Active*> cut;

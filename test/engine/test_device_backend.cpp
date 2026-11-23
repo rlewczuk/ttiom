@@ -384,6 +384,10 @@ TEST_SUITE("device") {
         CHECK(resolve_stream_slots(std::nullopt, 9, 14) == 23);
         CHECK(resolve_stream_slots(std::nullopt, 1, 0) == 2);  // never below 2
         CHECK(resolve_stream_slots(5, 9, 14) == 5);
+        // PREFILL-MEASURE findings § E: "auto" covers the largest need, 23 (MXFP4, three Replicas, 8 cores, chunk
+        // 3,328), as 12 lanes + 12 workers.
+        CHECK(resolve_stream_slots(std::nullopt, 12, 12) == 24);
+        CHECK(resolve_stream_slots(std::nullopt, 12, 12) >= 23);
     }
 
     TEST_CASE("open_host_form: a Model Directory without the Host Pack names the file and the converter step") {

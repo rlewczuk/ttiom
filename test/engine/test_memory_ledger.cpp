@@ -169,6 +169,14 @@ TEST_SUITE("memory") {
         CHECK(total(l) == kCap);
     }
 
+    TEST_CASE("a grown chunk: prefill_window at the resolved R") {
+        LedgerInputs in = column_a();
+        in.chunk_tokens = 8'192;
+        const MemoryLedger l = split_memory(in, shipped());
+        CHECK(by_name(l).at("prefill_window") == 1'396'850'688);  // 170,514 B × 8,192
+        CHECK(total(l) == kCap);
+    }
+
     TEST_CASE("IQ2_XS classes: the region and anonymous()") {
         LedgerInputs in = column_a();
         in.slot_bytes = iq2xs_slots();

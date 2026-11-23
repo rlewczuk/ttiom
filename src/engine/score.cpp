@@ -70,7 +70,7 @@ public:
             .logits = std::span(logits_).subspan(0, t * static_cast<std::size_t>(r_.info.vocab))};
     }
 
-    void fed() override { ran_ = true; }
+    void fed(std::size_t /*rows*/) override { ran_ = true; }
 
     void after_step(std::optional<std::int32_t> /*sampled*/) override {
         if (!ran_) {

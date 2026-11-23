@@ -30,7 +30,7 @@ bool is_request_type(const json& j) {
 
 TEST_CASE("every fenced line of the doc parses strictly and re-serializes JSON-equal") {
     const auto lines = test::fenced_lines();
-    CHECK(lines.size() >= 25);  // 29 when written
+    CHECK(lines.size() >= 31);  // 34 when written
     for (const std::string& line : lines) {
         const json original = json::parse(line);
         std::string again;

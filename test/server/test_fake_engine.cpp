@@ -960,4 +960,108 @@ TEST_SUITE("fake_engine") {
         CHECK(r.text_of("t") == "<think>Hm</think>Yes<｜end▁of▁sentence｜>");
         CHECK(r.final_of("t")["stats"]["routed_picks"] == 7);
     }
+
+    TEST_CASE("grammar: no root line is refused at arrival after the prompt checks; a root grammar is served as none") {
+        const Run r = serve(
+            {"context_length=64"},
+            {generate("n", "hello", {{"grammar", "not a grammar"}, {"seed", 5}}),
+             generate("n", "hello"),  // the same id at once: the refusal left it free
+             generate("r", "hello", {{"grammar", "  root ::= \"a\"\n"}}),
+             generate("w", "hello"),
+             generate("cr", "hello", {{"grammar", "# a comment\r\n\troot\t::= x\r\n"}}),
+             generate("long", std::string(64, 'a'), {{"grammar", "not a grammar"}})});
+        const auto n = r.of(Stream::out, "final", "n");
+        REQUIRE(n.size() == 2);
+        CHECK(n[0]["finish_reason"] == "error");
+        CHECK(n[0]["error"]["code"] == "unsupported_grammar");
+        CHECK(n[0]["error"]["message"] == "grammar: no root rule");
+        CHECK(n[0]["prompt_tokens"] == 5);
+        CHECK(n[0]["completion_tokens"] == 0);
+        CHECK(n[0]["seed"] == 5);
+        for (const char* k : {"queue_ms", "prefill_ms", "decode_ms", "grammar_ms", "mask_ms"}) {
+            CAPTURE(k);
+            CHECK(n[0]["timings"][k] == 0.0);
+        }
+        CHECK(n[1]["finish_reason"] == "stop");
+        CHECK(r.of(Stream::out, "progress", "n").size() == r.of(Stream::out, "progress", "w").size());  // the served
+        CHECK(index_of(r.out, "final", "n") < index_of(r.out, "progress", "n"));
+        CHECK(r.of(Stream::err, "error", "n").empty());
+        CHECK(r.text_of("r") == r.text_of("w"));
+        CHECK(r.final_of("r")["completion_tokens"] == r.final_of("w")["completion_tokens"]);
+        CHECK(r.final_of("cr")["finish_reason"] == "stop");
+        CHECK(r.final_of("long")["error"]["code"] == "context_length_exceeded");  // the prompt checks win
+        for (const json& f : r.of(Stream::out, "final")) {
+            CHECK(f["timings"]["grammar_ms"] == 0.0);
+            CHECK(f["timings"]["mask_ms"] == 0.0);
+        }
+    }
+
+    TEST_CASE("grammar read before ready: refused at admission, no progress") {
+        Fake f({set_script({{"startup", {{"ready_ms", 100}}}})});
+        f.wait(Stream::err, "config");
+        f.send(generate("n", "hello", {{"grammar", "x ::= \"a\""}}));
+        f.close();
+        const Run r = f.finish();
+        CHECK(index_of(r.err, "ready") >= 0);
+        CHECK(r.final_of("n")["error"]["code"] == "unsupported_grammar");
+        CHECK(r.final_of("n")["prompt_tokens"] == 5);
+        CHECK(r.final_of("n")["timings"]["queue_ms"] == 0.0);
+        CHECK(r.of(Stream::out, "progress", "n").empty());
+    }
+
+    TEST_CASE("rules: when.grammar true and false") {
+        const json rules = json::array(
+            {{{"when", {{"grammar", true}}}, {"tokens", json::array({"G"})}},
+             {{"when", {{"grammar", false}}}, {"tokens", json::array({"N"})}}});
+        const Run r = serve(
+            {set_script({{"rules", rules}})},
+            {generate("g", "hi", {{"grammar", "root ::= .*"}}), generate("p", "hi"), count("c", {{"text", "hi"}})});
+        CHECK(r.text_of("g") == "G");
+        CHECK(r.text_of("p") == "N");
+        CHECK(r.final_of("c")["finish_reason"] == "done");  // generate rules do not match a count
+    }
+
+    TEST_CASE("rules: refuse_grammar while another request runs, before its final, never live, no progress") {
+        const json rules = json::array(
+            {{{"refuse_grammar", {{"message", "grammar: scripted"}}}, {"final", {{"stats", {{"routed_picks", 3}}}}}}});
+        Fake f({"sessions=2", "fake.step_ms=20", set_script({{"rules", rules}})});
+        f.wait(Stream::err, "ready");
+        f.send(generate("a", "hi", {{"max_tokens", 1000}, {"ignore_eos", true}}));
+        f.wait(Stream::out, "token", "a");
+        f.send_raw(
+            generate("x", "hello", {{"grammar", "root ::= .*"}}).dump() + "\n" + generate("x", "hello").dump() + "\n");
+        f.wait(Stream::out, "token", "x");  // the second x is served
+        f.send(cancel("a"));
+        f.send(cancel("x"));
+        f.close();
+        const Run r = f.finish();
+        const auto x = r.of(Stream::out, "final", "x");
+        REQUIRE(x.size() == 2);
+        CHECK(x[0]["error"]["code"] == "unsupported_grammar");
+        CHECK(x[0]["error"]["message"] == "grammar: scripted");
+        CHECK(x[0]["stats"]["routed_picks"] == 3);  // the rule's final patch applies
+        CHECK(x[1]["finish_reason"] == "cancel");
+        CHECK(index_of(r.out, "final", "x") < index_of(r.out, "final", "a"));
+        CHECK(index_of(r.out, "final", "x") < index_of(r.out, "progress", "x"));  // the progress is the second x's
+        CHECK(r.of(Stream::out, "progress", "x").size() == r.of(Stream::out, "progress", "a").size());  // the second's
+    }
+
+    TEST_CASE("a bad grammar rule is fatal bad_config naming the field") {
+        const auto message = [](const json& rule) {
+            Fake f({set_script({{"rules", json::array({rule})}})});
+            const Run r = f.finish();
+            CHECK(r.f.exit_code == 2);
+            REQUIRE(r.err.size() == 1);
+            return r.err[0]["message"].get<std::string>();
+        };
+        CHECK(message({{"type", "count"}, {"when", {{"grammar", true}}}})
+                  .starts_with("fake.script: rules[0].when.grammar: "));
+        CHECK(message({{"when", {{"grammar", 1}}}}).starts_with("fake.script: rules[0].when.grammar: "));
+        CHECK(message({{"type", "count"}, {"refuse_grammar", {{"message", "m"}}}})
+                  .starts_with("fake.script: rules[0].refuse_grammar: "));
+        CHECK(message({{"when", {{"grammar", false}}}, {"refuse_grammar", {{"message", "m"}}}})
+                  .starts_with("fake.script: rules[0].refuse_grammar: "));
+        CHECK(message({{"refuse_grammar", json::object()}})
+                  .starts_with("fake.script: rules[0].refuse_grammar.message: "));
+    }
 }

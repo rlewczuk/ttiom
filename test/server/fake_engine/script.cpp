@@ -257,6 +257,10 @@ Rule parse_rule(const json& j, const std::string& path) {
         Fields w(*when, f.at("when"));
         r.contains = w.string("contains");
         r.index = w.integer("index", 0);
+        r.grammar = w.boolean("grammar");
+        if (r.grammar && r.count) {
+            bad(w.at("grammar"), "not on a count rule");
+        }
         w.done();
     }
     r.times = f.integer("times", 0);
@@ -270,6 +274,20 @@ Rule parse_rule(const json& j, const std::string& path) {
         }
         r.error = ScriptError{c, x.string("message").value_or("scripted error")};
         x.done();
+    }
+    if (const json* g = f.get("refuse_grammar")) {
+        Fields x(*g, f.at("refuse_grammar"));
+        r.refuse_grammar = x.string("message");
+        if (!r.refuse_grammar) {
+            bad(x.at("message"), "missing");
+        }
+        x.done();
+        if (r.count) {
+            bad(f.at("refuse_grammar"), "not on a count rule");
+        }
+        if (r.grammar == false) {
+            bad(f.at("refuse_grammar"), "not with when.grammar false");
+        }
     }
     r.delay_ms = f.integer("delay_ms", 0).value_or(0);
     r.prefill_ms = f.integer("prefill_ms", 0);

@@ -169,3 +169,15 @@ def test_prompt_forms_exactly_one(engine):
             engine.count(**kwargs)
         with pytest.raises(ValueError, match="exactly one"):
             engine.generate(**kwargs)
+
+
+def test_grammar_is_sent_and_unsupported_grammar_is_a_request_error(engine):
+    # Refused by the engine before and after ENGINE-MASK: it does not parse and has no root rule.
+    with pytest.raises(RequestError) as caught:
+        list(engine.generate("Hello", grammar="not a grammar", timeout=T))
+    assert caught.value.final["error"]["code"] == "unsupported_grammar"
+    assert caught.value.final["prompt_tokens"] == 5
+    with pytest.raises(RequestError) as caught:
+        engine.complete("Hello", grammar="not a grammar", timeout=T)
+    assert caught.value.final["error"]["code"] == "unsupported_grammar"
+    assert engine.complete(**PROMPT, timeout=T).final["finish_reason"] in ("stop", "length")  # still usable

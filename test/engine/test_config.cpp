@@ -738,7 +738,7 @@ TEST_SUITE("config") {
         ttiom::test::engine::check_strict(line.substr(0, line.size() - 1), ttiom::protocol::Stream::err);
         const json e = json::parse(line);
         CHECK(e["type"] == "config");
-        CHECK(e["protocol"] == 2);
+        CHECK(e["protocol"] == 3);
         CHECK(e["version"] == TTIOM_VERSION);
         CHECK(e["t"] == 1.25);
         REQUIRE(e["build"]["ttiom_commit"].is_string());

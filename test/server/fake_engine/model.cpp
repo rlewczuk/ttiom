@@ -245,6 +245,33 @@ private:
     std::string held_;
 };
 
+// Whether a line of the grammar matches ^[ \t]*root[ \t]*::=: what the fake takes for a
+// grammar ttiom would compile, so that its default refusal agrees with ttiom's before and after ENGINE-MASK.
+bool has_root_line(std::string_view grammar) {
+    std::size_t start = 0;
+    for (;;) {
+        const std::size_t end = std::min(grammar.find('\n', start), grammar.size());
+        std::string_view line = grammar.substr(start, end - start);
+        const auto skip = [&] {
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+                line.remove_prefix(1);
+            }
+        };
+        skip();
+        if (line.starts_with("root")) {
+            line.remove_prefix(4);
+            skip();
+            if (line.starts_with("::=")) {
+                return true;
+            }
+        }
+        if (end == grammar.size()) {
+            return false;
+        }
+        start = end + 1;
+    }
+}
+
 struct Queued {
     std::string id{};
     p::Generate g{};
@@ -547,12 +574,15 @@ private:
 
     bool live(const std::string& id) const { return live_.contains(id); }
 
-    const Rule* match(bool count, const p::Prompt& prompt) {
+    const Rule* match(bool count, const p::Prompt& prompt, bool grammar = false) {
         const std::int64_t index = count ? count_index_++ : generate_index_++;
         const auto text = prompt_text(prompt);
         for (std::size_t i = 0; i < opt_.script.rules.size(); ++i) {
             const Rule& r = opt_.script.rules[i];
             if (r.count != count || (r.index && *r.index != index) || (r.times && uses_[i] >= *r.times)) {
+                continue;
+            }
+            if ((r.grammar && *r.grammar != grammar) || (r.refuse_grammar && !grammar)) {
                 continue;
             }
             if (r.contains && (!text || text->find(*r.contains) == std::string::npos)) {
@@ -614,10 +644,13 @@ private:
             auto& g = std::get<p::Generate>(request);
             Queued q;
             q.id = g.id;
-            q.rule = match(false, g.prompt);
+            q.rule = match(false, g.prompt, g.grammar.has_value());
             q.arrived = Clock::now();
             q.seed = g.seed ? *g.seed : rng_();
             q.g = std::move(g);
+            if (q.g.grammar && serving_ && !start_checks(q)) {  // ended at arrival, never live (§ Grammars)
+                return;
+            }
             live_.insert(q.id);
             queue_.push_back(std::move(q));
             cv_.notify_all();
@@ -746,20 +779,8 @@ private:
             Queued q = std::move(queue_.front());
             queue_.pop_front();
             const Rule* rule = q.rule;
-            const Counted counted = count_prompt(q.g.prompt, ready_.vocab);
-            const bool scripted_n = rule != nullptr && rule->prompt_tokens.has_value();
-            const std::int64_t n = scripted_n ? *rule->prompt_tokens : counted.tokens;
-            if (counted.problem && !scripted_n) {
-                live_.erase(q.id);
-                bad_request_final(q.id, *counted.problem, q.seed, 0);
-                continue;
-            }
-            if (n >= ready_.context_length) {
-                live_.erase(q.id);
-                p::FinalEvent f = unstarted(q, p::FinishReason::error);
-                f.prompt_tokens = n;
-                f.error = length_error(n);
-                out_.event(f);
+            std::int64_t n = 0;
+            if (!start_checks(q, &n)) {
                 continue;
             }
             if (rule != nullptr && rule->error) {
@@ -787,6 +808,53 @@ private:
                 return;
             }
         }
+    }
+
+    // Admission's prompt checks, then a grammar's refusal (doc § Grammars: line, prompt, compile): at arrival for a
+    // grammar read while serving, else at admission. Writes the final and returns false when the request ends there;
+    // `n` gets the prompt's tokens.
+    bool start_checks(const Queued& q, std::int64_t* n = nullptr) {
+        const Rule* rule = q.rule;
+        const auto t0 = Clock::now();
+        const Counted counted = count_prompt(q.g.prompt, ready_.vocab);
+        const double tokenize_ms = ms_between(t0, Clock::now());
+        const bool scripted_n = rule != nullptr && rule->prompt_tokens.has_value();
+        const std::int64_t tokens = scripted_n ? *rule->prompt_tokens : counted.tokens;
+        if (n != nullptr) {
+            *n = tokens;
+        }
+        if (counted.problem && !scripted_n) {
+            live_.erase(q.id);
+            bad_request_final(q.id, *counted.problem, q.seed, 0);
+            return false;
+        }
+        if (tokens >= ready_.context_length) {
+            live_.erase(q.id);
+            p::FinalEvent f = unstarted(q, p::FinishReason::error);
+            f.prompt_tokens = tokens;
+            f.error = length_error(tokens);
+            out_.event(f);
+            return false;
+        }
+        if (!q.g.grammar) {
+            return true;
+        }
+        std::optional<std::string> refusal;
+        if (rule != nullptr && rule->refuse_grammar) {
+            refusal = *rule->refuse_grammar;
+        } else if (!has_root_line(*q.g.grammar)) {
+            refusal = "grammar: no root rule";
+        }
+        if (!refusal) {
+            return true;
+        }
+        live_.erase(q.id);
+        p::FinalEvent f = final_event(q.id, p::FinishReason::error, q.seed);  // every timing but tokenize_ms 0
+        f.prompt_tokens = tokens;
+        f.timings.tokenize_ms = tokenize_ms;
+        f.error = p::FinalError{.code = p::ErrorCode::unsupported_grammar, .message = std::move(*refusal)};
+        write_final(f, rule);
+        return false;
     }
 
     void queue_actions(Running& r, Action::At at, std::int64_t after) {

@@ -46,6 +46,7 @@ struct Generate {
     std::optional<std::int64_t> max_tokens{};
     std::vector<std::string> stop{};
     std::optional<bool> ignore_eos{};
+    std::optional<std::string> grammar{};  // the grammar text (§ Grammars)
     bool operator==(const Generate&) const = default;
 };
 struct Score {

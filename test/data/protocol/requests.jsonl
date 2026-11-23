@@ -111,3 +111,8 @@
 {"line": "{\"type\":\"generate\",\"id\":\"x\",\"text\":\"a\",\"tokens\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}", "code": "bad_request", "field": "prompt"}
 {"line": "{\"type\":\"generate\",\"id\":\"x\",\"tokens\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],\"max_tokens\":0}", "code": "bad_request", "field": "max_tokens"}
 {"line": "{\"type\":\"count\",\"id\":\"x\",\"text\":\"a\",\"tokens\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}", "code": "bad_request", "field": "prompt"}
+{"line": "{\"type\":\"generate\",\"id\":\"g9\",\"text\":\"x\",\"grammar\":\"root ::= \\\"a\\\" [^\\\\n]*\\n\",\"ignore_eos\":false}", "code": null, "field": ""}
+{"line": "{\"type\":\"generate\",\"id\":\"g10\",\"text\":\"x\",\"grammar\":7}", "code": "bad_request", "field": "grammar"}
+{"line": "{\"type\":\"generate\",\"id\":\"g11\",\"text\":\"x\",\"grammar\":\"\"}", "code": "bad_request", "field": "grammar"}
+{"line": "{\"type\":\"generate\",\"id\":\"g12\",\"text\":\"x\",\"grammar\":\"root ::= \\\"a\\\"\",\"ignore_eos\":true}", "code": "bad_request", "field": "grammar"}
+{"line": "{\"type\":\"count\",\"id\":\"c9\",\"text\":\"x\",\"grammar\":\"root ::= \\\"a\\\"\"}", "code": "bad_request", "field": "grammar"}

@@ -213,6 +213,12 @@ TEST_CASE("every request type and prompt form round-trips: parse(serialize(x)) =
             .ignore_eos = true});
         requests.push_back(Count{.id = "c", .prompt = p});
     }
+    requests.push_back(Generate{
+        .id = "gr",
+        .prompt = Text{"x"},
+        .ignore_eos = false,
+        .grammar = "root ::= \"a\\\"b\" [^\\n]*\n# \xc3\xa9 \xe2\x80\x94 \t\x01\n  | <\"</think>\">"});
+    requests.push_back(Generate{.id = "gr2", .prompt = Tokens{{1}}, .grammar = "root ::= .*"});
     requests.push_back(Score{.id = "s", .tokens = {3, 2147483647}});
     requests.push_back(Cancel{.id = "r"});
     for (const Request& r : requests) {
@@ -272,6 +278,20 @@ TEST_CASE("check() gives the rejection of parse(serialize(r)), and nullopt for a
         Count{.id = "c", .prompt = Tokens{{1, 2, 3, 4}}},
         Count{.id = "c", .prompt = Parts{}},
         Count{.id = "c", .prompt = Tokens{{-3}}},
+        g([](Generate& r) { r.grammar = ""; }),
+        g([](Generate& r) {
+            r.grammar = "root ::= \"a\"";
+            r.ignore_eos = true;
+        }),
+        g([](Generate& r) {
+            r.grammar = "root ::= \"a\"";
+            r.ignore_eos = true;
+            r.prompt = Tokens{{1, 2, 3, 4}};
+        }),
+        g([](Generate& r) {
+            r.grammar = "";
+            r.temperature = -1.0;
+        }),
     };
     for (const Request& r : broken) {
         const std::string line = serialize(r);
@@ -302,6 +322,10 @@ TEST_CASE("check() gives the rejection of parse(serialize(r)), and nullopt for a
             r.ignore_eos = false;
         }),
         g([](Generate& r) { r.prompt = Parts{{""}}; }),
+        g([](Generate& r) {
+            r.grammar = "root ::= \"a\"";
+            r.ignore_eos = false;
+        }),
         g([](Generate& r) { r.prompt = Text{std::string(100, 'x')}; }),
         Score{.id = "s", .tokens = {0, 1, 2, 3}},
         Count{.id = "c", .prompt = Tokens{{1, 2, 3}}},
@@ -310,4 +334,33 @@ TEST_CASE("check() gives the rejection of parse(serialize(r)), and nullopt for a
         CHECK_MESSAGE(std::holds_alternative<Request>(parse(serialize(r), l)), serialize(r));
         CHECK_MESSAGE(check(r, l) == std::nullopt, serialize(r));
     }
+}
+
+TEST_CASE("grammar: a non-empty string of generate only, not with ignore_eos") {
+    CHECK(
+        wire(Generate{.id = "g", .prompt = Text{"x"}, .grammar = "root ::= \"a\""}) ==
+        json::parse(R"({"type":"generate","id":"g","text":"x","grammar":"root ::= \"a\""})"));
+    const auto bad = [](std::string_view line) {
+        const Rejection r = rejected(line);
+        CHECK_MESSAGE(r.code == ErrorCode::bad_request, line);
+        CHECK_MESSAGE(r.field == "grammar", line);
+        CHECK_MESSAGE(r.final, line);
+        return r.message;
+    };
+    CHECK(bad(R"({"type":"generate","id":"x","text":"a","grammar":7})") == "grammar: not a string");
+    CHECK(bad(R"({"type":"generate","id":"x","text":"a","grammar":null})") == "grammar: not a string");
+    CHECK(bad(R"({"type":"generate","id":"x","text":"a","grammar":""})") == "grammar: empty");
+    CHECK(
+        bad(R"({"type":"generate","id":"x","text":"a","grammar":"root ::= \"a\"","ignore_eos":true})") ==
+        "grammar: not with ignore_eos");
+    CHECK(
+        bad(R"({"type":"generate","id":"x","ignore_eos":true,"grammar":"root ::= \"a\"","text":"a"})") ==
+        "grammar: not with ignore_eos");
+    CHECK(bad(R"({"type":"count","id":"x","text":"a","grammar":"root ::= \"a\""})") == "grammar: unknown field");
+    // Checked once both fields are valid on their own: a bad ignore_eos is named first.
+    CHECK(
+        rejected(R"({"type":"generate","id":"x","text":"a","grammar":"root ::= \"a\"","ignore_eos":1})").field ==
+        "ignore_eos");
+    CHECK(std::holds_alternative<Request>(
+        parse(R"({"type":"generate","id":"x","text":"a","grammar":"root ::= \"a\"","ignore_eos":false})", limits)));
 }

@@ -53,7 +53,7 @@ struct BusyEvent {
 };
 struct Timings {
     double queue_ms = 0, tokenize_ms = 0, prefill_ms = 0, decode_ms = 0, score_ms = 0, prefill_tok_s = 0,
-           decode_tok_s = 0;
+           decode_tok_s = 0, grammar_ms = 0, mask_ms = 0;
     json breakdown = json::object();
     bool operator==(const Timings&) const = default;
 };

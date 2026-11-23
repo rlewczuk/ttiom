@@ -30,7 +30,7 @@ SHORT = """
 import json, sys
 build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
 config = {"memory.lock_host_variants": True, "moe.host_fill": True}
-for event in ({"type": "config", "protocol": 2, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
+for event in ({"type": "config", "protocol": 3, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
               {"type": "ready", "startup_ms": 0.0}, {"type": "host_cache_loaded", "ms": 0.0}):
     print(json.dumps(event), file=sys.stderr, flush=True)
 top = [[i, -5.0] for i in range(64)]
@@ -59,7 +59,7 @@ STUB_HEAD = """
 import json, sys
 build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
 config = {"memory.lock_host_variants": True, "moe.host_fill": True}
-for event in ({"type": "config", "protocol": 2, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
+for event in ({"type": "config", "protocol": 3, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
               {"type": "ready", "startup_ms": 0.0}, {"type": "host_cache_loaded", "ms": 0.0}):
     print(json.dumps(event), file=sys.stderr, flush=True)
 """

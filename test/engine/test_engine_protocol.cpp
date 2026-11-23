@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The engine's protocol 2 against 003-SERVER/ENGINE-PROTOCOL's Spec and docs/ENGINE-JSONL.md, through Engine with
+// The engine's protocol 3 against 003-SERVER/ENGINE-PROTOCOL's Spec and docs/ENGINE-JSONL.md, through Engine with
 // FakeBackend and ByteCodec (support/engine_harness.hpp), every line read checked strictly. Expected values come
 // from the doc's tables and from ByteCodec's one token per byte.
 
@@ -100,10 +100,48 @@ void check_exceeded(const Lines& finals, std::int64_t n, std::int64_t limit = 64
         "prompt: " + std::to_string(n) + " tokens reach the context of " + std::to_string(limit));
 }
 
+// One unsupported_grammar refusal of § Grammars: final error only, prompt_tokens n, every timing but tokenize_ms 0, and
+// no progress, token, stderr error or diag with its id.
+void check_refused(const Lines& out, const Lines& err, const std::string& id, std::int64_t n) {
+    CAPTURE(id);
+    const Lines finals = of(out, "final", id);
+    REQUIRE(finals.size() == 1);
+    const json& f = finals[0];
+    CHECK(f.at("finish_reason") == "error");
+    CHECK(f.at("error").at("code") == "unsupported_grammar");
+    CHECK(f.at("error").at("message") == "grammar: this engine supports no grammar");
+    CHECK(f.at("prompt_tokens") == n);
+    CHECK(f.at("completion_tokens") == 0);
+    const json& t = f.at("timings");
+    CHECK(t.at("tokenize_ms").get<double>() >= 0.0);
+    for (const char* k :
+         {"queue_ms",
+          "prefill_ms",
+          "decode_ms",
+          "score_ms",
+          "prefill_tok_s",
+          "decode_tok_s",
+          "grammar_ms",
+          "mask_ms"}) {
+        CAPTURE(k);
+        CHECK(t.at(k) == 0.0);
+    }
+    for (const auto& [phase, p] : t.at("breakdown").items()) {
+        CAPTURE(phase);
+        CHECK(p.at("steps") == 0);
+        CHECK(p.at("total_ms") == 0.0);
+    }
+    CHECK(f.at("stats").at("routed_picks") == 0);
+    CHECK(of(out, "progress", id).empty());
+    CHECK(of(out, "token", id).empty());
+    CHECK(of(err, "error", id).empty());
+    CHECK(of(err, "diag", id).empty());
+}
+
 }  // namespace
 
 TEST_SUITE("protocol") {
-    TEST_CASE("ready: protocol 2, sessions and context_length the effective values") {
+    TEST_CASE("ready: the protocol version, sessions and context_length the effective values") {
         EngineHarness h({"sessions=4", "context_length=4096"});
         Forwarding backend(h);
         backend.info_sessions = 2;
@@ -111,7 +149,7 @@ TEST_SUITE("protocol") {
         serve(h, {}, &backend);
         const Lines ready = of(h.err().lines(), "ready");
         REQUIRE(ready.size() == 1);
-        CHECK(ready[0].at("protocol") == 2);
+        CHECK(ready[0].at("protocol") == 3);
         CHECK(ready[0].at("sessions") == 2);
         CHECK(ready[0].at("context_length") == 1024);
     }
@@ -540,5 +578,83 @@ TEST_SUITE("protocol") {
         CHECK(of(out, "final", "over").empty());
         REQUIRE(of(out, "final", "ok").size() == 1);
         CHECK(of(out, "final", "ok")[0].at("finish_reason") == "length");
+    }
+
+    TEST_CASE("grammar after ready: refused on the reader after its prompt checks, never live") {
+        EngineHarness h({"context_length=64", "log.level=info"});
+        h.start();
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "ready").empty(); }));
+        const std::string grammar = "root ::= \"a\"";
+        std::string all;
+        for (const json& l :
+             {gen("g", {{"text", "hello"}, {"seed", 7}, {"grammar", grammar}}),
+              gen("g", {{"text", "hello"}, {"max_tokens", 1}}),  // the same id at once, without grammar
+              gen("long", {{"text", std::string(64, 'a')}, {"grammar", grammar}}),
+              gen("vocab", {{"tokens", {300}}, {"seed", 9}, {"grammar", grammar}})}) {
+            all += l.dump() + "\n";
+        }
+        h.send(all);
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines(), err = h.err().lines();
+        const Lines g = of(out, "final", "g");
+        REQUIRE(g.size() == 2);
+        CHECK(g[0].at("error").at("code") == "unsupported_grammar");
+        CHECK(g[0].at("seed") == 7);
+        CHECK(g[1].at("finish_reason") == "length");    // served: the refusal left its id free
+        REQUIRE(of(out, "progress", "g").size() >= 1);  // the served one's
+        check_refused({g[0]}, {}, "g", 5);
+        CHECK(of(err, "error", "g").empty());
+        // The prompt checks come first, written as admission writes them.
+        check_exceeded(of(out, "final", "long"), 64);
+        CHECK(of(err, "error", "long").empty());
+        const Lines vocab = of(out, "final", "vocab");
+        REQUIRE(vocab.size() == 1);
+        CHECK(vocab[0].at("error").at("code") == "bad_request");
+        CHECK(vocab[0].at("seed") == 9);
+        CHECK(of(err, "error", "vocab").size() == 1);
+        for (const std::string id : {"long", "vocab"}) {
+            CAPTURE(id);
+            CHECK(of(out, "progress", id).empty());
+            CHECK(of(err, "diag", id).empty());
+        }
+        CHECK(of(err, "diag", "g").size() >= 1);  // the served one's: diags are on
+    }
+
+    TEST_CASE(
+        "grammar read before ready: refused at admission after its prompt checks, no step, no progress, no diag") {
+        EngineHarness h({"context_length=64", "log.level=info"});
+        REQUIRE(h.queue(
+            {gen("r", {{"text", "hello"}, {"grammar", "root ::= \"a\""}, {"seed", 3}}),
+             gen("long", {{"text", std::string(64, 'a')}, {"grammar", "root ::= \"a\""}}),
+             gen("n", {{"text", "hi"}, {"max_tokens", 1}})}));
+        h.close();
+        h.start();
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines(), err = h.err().lines();
+        check_refused(out, err, "r", 5);
+        CHECK(of(out, "final", "r").at(0).at("seed") == 3);
+        check_exceeded(of(out, "final", "long"), 64);
+        CHECK(of(out, "final", "n").at(0).at("finish_reason") == "length");
+        CHECK(of(err, "diag", "n").size() >= 1);  // an ordinary request's diag is still written
+        CHECK(h.fake().record().resets == 1);     // only n reached the backend
+    }
+
+    TEST_CASE("grammar during a 0.9 s step: its refusal within 0.5 s, before the running request's final") {
+        EngineHarness h({"fake.step_ms=900", "log.level=info"});
+        h.start();
+        h.send(gen("A", {{"text", "hi"}, {"max_tokens", 1}}));
+        REQUIRE(poll([&] { return h.fake().record().steps >= 1; }));  // inside A's first step
+        const auto sent = std::chrono::steady_clock::now();
+        h.send(gen("r", {{"text", "hello"}, {"grammar", "root ::= .*"}}));
+        REQUIRE(h.out().wait_for([](const Lines& l) { return !of(l, "final", "r").empty(); }));
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - sent).count();
+        MESSAGE("refusal " << s << " s after its line");
+        CHECK(s <= 0.5);
+        CHECK(of(h.out().lines(), "final", "A").empty());
+        h.send(json{{"type", "cancel"}, {"id", "A"}});
+        h.close();
+        CHECK(h.join() == 0);
+        check_refused(h.out().lines(), h.err().lines(), "r", 5);
     }
 }

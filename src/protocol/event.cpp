@@ -72,6 +72,8 @@ void fields(V& v, Timings& e) {
     v("score_ms", e.score_ms);
     v("prefill_tok_s", e.prefill_tok_s);
     v("decode_tok_s", e.decode_tok_s);
+    v("grammar_ms", e.grammar_ms);
+    v("mask_ms", e.mask_ms);
     v("breakdown", e.breakdown);
 }
 

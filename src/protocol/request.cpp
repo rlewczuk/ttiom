@@ -65,6 +65,7 @@ json to_json(const Generate& g) {
         o["stop"] = g.stop;
     }
     write_optional(o, "ignore_eos", g.ignore_eos);
+    write_optional(o, "grammar", g.grammar);
     return o;
 }
 
@@ -157,6 +158,19 @@ void check_stop_count(std::size_t n) {
 void check_stop_item(std::size_t i, const std::string& s) {
     if (s.empty()) {
         bad("stop[" + std::to_string(i) + "]", "not a non-empty string");
+    }
+}
+
+void check_grammar(const std::string& grammar) {
+    if (grammar.empty()) {
+        bad("grammar", "empty");
+    }
+}
+
+// Once grammar and ignore_eos are valid on their own (§ Requests).
+void check_grammar_with(const Generate& g) {
+    if (g.grammar && g.ignore_eos == true) {
+        bad("grammar", "not with ignore_eos");
     }
 }
 
@@ -322,6 +336,14 @@ Generate read_generate(const json& o, std::string id, const Limits& limits) {
         }
         g.ignore_eos = it->get<bool>();
     }
+    if (const auto it = o.find("grammar"); it != o.end()) {
+        if (!it->is_string()) {
+            bad("grammar", "not a string");
+        }
+        g.grammar = it->get<std::string>();
+        check_grammar(*g.grammar);
+    }
+    check_grammar_with(g);
     check_forms(forms);
     check_length(g.prompt, limits);
     return g;
@@ -356,7 +378,17 @@ struct Kind {
 const std::array<Kind, 3> kinds{
     Kind{
         "generate",
-        {"text", "tokens", "parts", "temperature", "top_p", "top_k", "seed", "max_tokens", "stop", "ignore_eos"}},
+        {"text",
+         "tokens",
+         "parts",
+         "temperature",
+         "top_p",
+         "top_k",
+         "seed",
+         "max_tokens",
+         "stop",
+         "ignore_eos",
+         "grammar"}},
     Kind{"score", {"tokens"}},
     Kind{"count", {"text", "tokens", "parts"}}};
 
@@ -506,6 +538,10 @@ std::optional<Rejection> check(const Request& request, const Limits& limits) {
                     for (std::size_t i = 0; i < x.stop.size(); ++i) {
                         check_stop_item(i, x.stop[i]);
                     }
+                    if (x.grammar) {
+                        check_grammar(*x.grammar);
+                    }
+                    check_grammar_with(x);
                     check_length(x.prompt, limits);
                 },
                 [&](const Score& x) {

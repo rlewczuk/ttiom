@@ -19,7 +19,12 @@
 // Without a script the fake behaves as `ttiom --fake-backend`: ByteCodec counts (one token per byte, its three
 // special texts one token each in `text`; in `parts` one per special item, ByteCodec's or DeepSeek's), a reply of
 // fake.eos_after plain tokens (ids 3 + byte of a fixed ASCII text) and the EOS, stop strings with held text, steps
-// numbered as FakeBackend's at sessions 1 (chunk k is step k, token j >= 2 is step chunks + j - 2).
+// numbered as FakeBackend's at sessions 1 (chunk k is step k, token j >= 2 is step chunks + j - 2). A generate's
+// `grammar` does not change the reply, with one exception, which keeps the fake in step with ttiom before and after
+// ENGINE-MASK: a grammar with no line matching ^[ \t]*root[ \t]*::= is refused after its prompt checks with the final
+// error unsupported_grammar "grammar: no root rule" (prompt_tokens N, tokenize_ms measured, every other timing 0, no
+// progress or diag), at arrival on the reader once ready (never queued, so its id is never live), at admission
+// before. grammar_ms and mask_ms are 0 in every final.
 //
 // Transcript (fake.transcript): one appended, flushed JSON line per stdin line, before acting on it:
 //   {"t": <s since start>, "boot": n, "pid": p, "line": "<raw text>"}, after the first line
@@ -31,7 +36,7 @@
 // bad_config, exit 2, naming the field ("rules[2].actions[0].at: ...").
 //
 //   startup.before_config  lines written raw before config: strings (stderr) or {"stream": "stdout"|"stderr", "text"}
-//   startup.protocol       the protocol of config and ready (default 2)
+//   startup.protocol       the protocol of config and ready (default protocol::version, 3)
 //   startup.ready_ms       the delay from config to ready (default 0); null never sends ready (SIGTERM still ends
 //                          the process with exit 0, cancelling what is queued)
 //   startup.ready          fields overriding the computed ready (sessions, context_length, vocab, kv_mib,
@@ -47,10 +52,14 @@
 //   type            "generate" (default) or "count"
 //   when.contains   a substring of the prompt as text (parts joined, specials as their text; tokens never match)
 //   when.index      the n-th line of this type in this boot, from 0
+//   when.grammar    true: only a generate with grammar; false: only one without (generate rules only)
 //   times           uses before the rule is spent (default unlimited)
 //   prompt_tokens   P instead of the counted one: the length check, progress and the final
 //   error           {"code", "message"}: the request's final is this error, at admission after its start checks
 //                   (no progress, no diag); for count, its answer. Known codes only: an unknown one goes in final
+//   refuse_grammar  {"message"}: a generate with grammar (implied when.grammar true) is refused as the default
+//                   refusal above, with this message (the whole message), in its place and after the same prompt
+//                   checks; a rule's final patch still applies. Not on a count rule or with when.grammar false
 //   delay_ms        count only: the answer's delay
 //   prefill_ms      the prefill time (default chunks x fake.step_ms), split evenly over the chunks
 //   progress        the progress events after the admission one (default ceil(P / prefill.chunk_tokens)), evenly
@@ -167,9 +176,11 @@ struct Rule {
     bool count = false;
     std::optional<std::string> contains{};
     std::optional<std::int64_t> index{};
+    std::optional<bool> grammar{};  // when.grammar
     std::optional<std::int64_t> times{};
     std::optional<std::int64_t> prompt_tokens{};
     std::optional<ScriptError> error{};
+    std::optional<std::string> refuse_grammar{};  // its message
     std::int64_t delay_ms = 0;
     std::optional<std::int64_t> prefill_ms{}, progress{};
     std::optional<std::vector<ScriptToken>> tokens{};

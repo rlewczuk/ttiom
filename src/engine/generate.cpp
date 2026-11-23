@@ -48,6 +48,10 @@ public:
         prompt_ = std::move(check.ids);
         const auto n = static_cast<std::int64_t>(prompt_.size());
         r_.prompt_tokens = n;
+        if (q.grammar) {  // read before `ready`: refused at admission, before any step (§ Grammars)
+            r_.refuse({.code = protocol::ErrorCode::unsupported_grammar, .message = std::string(no_grammar_support)});
+            return false;
+        }
 
         sampling_ = q.sampling;
         if (r_.reproducible()) {

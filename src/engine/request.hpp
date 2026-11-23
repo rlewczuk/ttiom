@@ -38,6 +38,7 @@ struct Request {
     std::optional<std::int64_t> max_tokens{};
     std::vector<std::string> stop{};
     bool ignore_eos = false;
+    std::optional<std::string> grammar{};
     Clock::time_point arrived;
 };
 
@@ -101,6 +102,8 @@ public:
         std::optional<protocol::FinalError> error = std::nullopt);
     // A start-time check failed: stderr `error` and final `error` (bad_request).
     void reject(const std::string& message);
+    // The grammar is refused at admission: the final `error` alone, with no diag and every timing but tokenize_ms 0.
+    void refuse(protocol::FinalError);
     std::int64_t context_limit() const;  // L = min(context_length, info.max_context)
     bool reproducible() const;
     void warning(std::string_view code, std::string_view message);
@@ -115,7 +118,7 @@ private:
     std::vector<std::pair<std::string_view, std::vector<perf::SegmentTimes>>> segments_;
     Counters before_{}, last_{};         // counters() at begin(), and at the last charged call
     std::optional<Phase> last_phase_{};  // the last charged call's: the final's remainder of bytes goes there
-    bool reached_ = false, ended_ = false;
+    bool reached_ = false, ended_ = false, quiet_ = false;  // quiet_: no diags after the final
 };
 
 // The rows a request feeds next: a prefill chunk, or a part of a 32-row step.

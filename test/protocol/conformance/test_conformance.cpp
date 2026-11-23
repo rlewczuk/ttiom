@@ -392,6 +392,45 @@ Outcome exit5_unread(const Engine& e) {
     return r.finish(run_deadline);
 }
 
+// Only what holds before and after ENGINE-MASK: "not a grammar" does not parse and has no root line, so both engines
+// refuse it; the line checks of grammar are ttiom_protocol's.
+Outcome grammar(const Engine& e) {
+    Run r(e, {"sessions=1", "fake.step_ms=50"});
+    if (r.wait(Stream::err, ready, 10, "ready")) {
+        p::Generate refused = gen("g1");
+        refused.grammar = "not a grammar";
+        p::Generate again = gen("g1");
+        again.max_tokens = 1;                                     // served in one step
+        r.send_raw(p::serialize(refused) + p::serialize(again));  // the same id at once
+        const Pred second = [n = 0](const json& j) mutable {
+            return j.value("type", "") == "final" && j.value("id", "") == "g1" && ++n == 2;
+        };
+        (void)r.wait(Stream::out, second, 10, "g1's second final");
+        p::Generate a = gen("a");
+        a.ignore_eos = true;
+        a.max_tokens = 20;
+        r.send(a);
+        if (r.wait(Stream::out, token_of("a"), 10, "a's first token")) {
+            refused.id = "g2";
+            r.send(refused);
+        }
+        (void)r.wait(Stream::out, final_of_id("a"), 10, "a's final");
+        r.send_raw(R"({"type":"generate","id":"b1","text":"hello","grammar":7})"
+                   "\n");
+        p::Generate empty = gen("b2");
+        empty.grammar = "";
+        p::Generate eos = gen("b3");
+        eos.grammar = "root ::= \"a\"";
+        eos.ignore_eos = true;
+        r.send_raw(p::serialize(empty) + p::serialize(eos));
+        r.send_raw(R"({"type":"count","id":"b4","text":"hello","grammar":"root ::= \"a\""})"
+                   "\n");
+        (void)r.wait(Stream::out, final_of_id("b4"), 10, "b4's final");
+    }
+    r.close_stdin();
+    return r.finish(run_deadline);
+}
+
 using Scenario = std::function<Outcome(const Engine&)>;
 
 const std::vector<std::pair<std::string, Scenario>>& scenarios() {
@@ -414,6 +453,7 @@ const std::vector<std::pair<std::string, Scenario>>& scenarios() {
         {"exit 4", exit4},
         {"exit 5", exit5},
         {"exit 5, stdout unread", exit5_unread},
+        {"grammar", grammar},
     };
     return s;
 }
@@ -716,6 +756,47 @@ void check_exit5_unread(const Outcome& o) {
     CHECK((fatal == -1 || fatal == std::ssize(o.err) - 1));
 }
 
+// The refusal of § Grammars: a final error unsupported_grammar for 5 prompt tokens, and nothing else for its id before
+// it (no progress, token or stderr error).
+void check_refused(const Outcome& o, const std::string& id) {
+    CAPTURE(id);
+    const auto finals = select(o.out, final_of_id(id));
+    REQUIRE(!finals.empty());
+    const Line* f = finals[0];
+    CHECK(reason(f) == "error");
+    CHECK(error_code(f) == "unsupported_grammar");
+    CHECK(field(f, "prompt_tokens") == 5);
+    CHECK(field(f, "completion_tokens") == 0);
+    for (std::ptrdiff_t i = 0; i < index_in(o.out, f); ++i) {
+        const json& j = o.out[static_cast<std::size_t>(i)].j;
+        CHECK_MESSAGE(j.value("id", "") != id, o.out[static_cast<std::size_t>(i)].text);
+    }
+    CHECK(count(o.err, has({{"type", "error"}, {"id", id}})) == 0);
+}
+
+void check_grammar(const Outcome& o) {
+    check_refused(o, "g1");
+    const auto g1 = select(o.out, final_of_id("g1"));
+    REQUIRE(g1.size() == 2);
+    const std::string again = reason(g1[1]);
+    CHECK((again == "stop" || again == "length"));
+    check_refused(o, "g2");
+    CHECK(tokens_of(o.out, "g2").empty());
+    CHECK(index_in(o.out, final_of(o.out, "g2")) < index_in(o.out, final_of(o.out, "a")));
+    CHECK(reason(final_of(o.out, "a")) == "length");
+    for (const auto& [id, message] : std::vector<std::pair<std::string, std::string>>{
+             {"b1", "grammar: "},
+             {"b2", "grammar: "},
+             {"b3", "grammar: not with ignore_eos"},
+             {"b4", "grammar: unknown field"}}) {
+        CAPTURE(id);
+        const Line* f = final_of(o.out, id);
+        REQUIRE(f != nullptr);
+        CHECK(error_code(f) == "bad_request");
+        CHECK(f->j["error"].value("message", "").starts_with(message));
+    }
+}
+
 }  // namespace
 
 // One case per scenario in each suite; the case name names the engine.
@@ -742,3 +823,4 @@ CONFORMANCE_CASE("SIGTERM", check_sigterm)
 CONFORMANCE_CASE("exit 4", check_exit4)
 CONFORMANCE_CASE("exit 5", check_exit5)
 CONFORMANCE_CASE("exit 5, stdout unread", check_exit5_unread)
+CONFORMANCE_CASE("grammar", check_grammar)

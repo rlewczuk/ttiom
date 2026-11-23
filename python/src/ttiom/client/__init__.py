@@ -27,7 +27,7 @@ __all__ = [
     "build_command",
 ]
 
-PROTOCOL = 2  # the engine protocol this client speaks: config.protocol must match it exactly
+PROTOCOL = 3  # the engine protocol this client speaks: config.protocol must match it exactly
 # A final with one of these error codes means the engine is going down (docs/ENGINE-JSONL.md § Exit codes).
 FATAL_CODES = frozenset({"backend_error", "step_timeout", "startup_failed"})
 _EXIT = object()  # put in every outstanding request's queue when the process has ended
@@ -413,6 +413,7 @@ class Engine:
         max_tokens: int | None = None,
         stop: Iterable[str] | None = None,
         ignore_eos: bool | None = None,
+        grammar: str | None = None,
         id: str | None = None,  # noqa: A002 -- the protocol's name
         timeout: float | None = None,
     ) -> "Generation":
@@ -427,6 +428,7 @@ class Engine:
             "max_tokens": max_tokens,
             "stop": None if stop is None else list(stop),
             "ignore_eos": ignore_eos,
+            "grammar": grammar,
         }
         message.update({k: v for k, v in fields.items() if v is not None})
         request = self._register(id)

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# Engine JSONL protocol 2 (docs/ENGINE-JSONL.md) as C++ types, parsing and serialization (003-SERVER/PROTOCOL-LIB):
+# Engine JSONL protocol 3 (docs/ENGINE-JSONL.md) as C++ types, parsing and serialization (003-SERVER/PROTOCOL-LIB):
 # host only, shared by the engine and build/ttiom-server, linking nothing but nlohmann json.
 add_library(ttiom_protocol STATIC
         codes.cpp

@@ -21,16 +21,16 @@ def test_cache_loaded_before_ready_stub(stub_engine):
     assert engine.events[0]["type"] == "config"
 
 
-def test_protocol_2_against_the_fake_backend(engine_bin):
-    assert PROTOCOL == 2
+def test_protocol_3_against_the_fake_backend(engine_bin):
+    assert PROTOCOL == 3
     with Engine(engine=engine_bin, fake=True) as engine:
-        assert engine.wait_ready(timeout=T)["protocol"] == 2
+        assert engine.wait_ready(timeout=T)["protocol"] == 3
         assert engine.close(timeout=T) == 0
 
 
 def test_wait_ready_raises_on_another_protocol_stub(stub_engine_v1):
     with Engine(engine=stub_engine_v1, fake=True) as engine:
-        with pytest.raises(EngineError, match="protocol 1, expected 2"):
+        with pytest.raises(EngineError, match="protocol 1, expected 3"):
             engine.wait_ready(timeout=T)
         assert engine.close(timeout=T) == 0
 

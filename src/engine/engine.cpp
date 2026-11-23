@@ -142,6 +142,7 @@ Request from_generate(protocol::Generate g, Clock::time_point now) {
     r.max_tokens = g.max_tokens;
     r.stop = std::move(g.stop);
     r.ignore_eos = g.ignore_eos.value_or(false);
+    r.grammar = std::move(g.grammar);
     return r;
 }
 
@@ -201,8 +202,8 @@ struct EngineState {
     std::vector<RunningState> running;        // in admission order
     bool reader_started = false, input_done = false;
     bool counting = false;  // while the reader encodes with the hand-off below
-    // The hand-off to the reader's count (docs/ENGINE-JSONL.md § stdout): run()'s Codec and ModelInfo, set before
-    // `ready` and revoked before run() returns; L is limits.context_length.
+    // The hand-off to the reader's arrival checks (a count, a generate with grammar; docs/ENGINE-JSONL.md § stdout):
+    // run()'s Codec and ModelInfo, set before `ready` and revoked before run() returns; L is limits.context_length.
     const Codec* codec = nullptr;
     ModelInfo info{};
 
@@ -415,19 +416,21 @@ struct EngineState {
         }
     }
 
-    // A count the reader answers once it has released queue_mutex.
-    struct CountJob {
+    // A line the reader answers once it has released queue_mutex: a count, or a generate with grammar read from
+    // `ready` on (§ Grammars), which is never queued.
+    struct ArrivalJob {
         std::string id;
         protocol::Prompt prompt;
         const Codec* codec;
         ModelInfo info;
         std::int64_t limit;
+        std::optional<std::uint64_t> seed{};  // a generate's reported seed; nullopt for a count
     };
 
     // One stdin line; queue_mutex held. ttiom_protocol's parse() makes every check that needs no engine state; the
-    // live id is checked here, before the line's own faults (§ Requests). A count past those checks is returned, with
-    // `counting` set.
-    std::optional<CountJob> handle_locked(const std::string& line) {
+    // live id is checked here, before the line's own faults (§ Requests). A count, or a generate with grammar once the
+    // Codec is known, past those checks is returned, with `counting` set.
+    std::optional<ArrivalJob> handle_locked(const std::string& line) {
         const auto now = Clock::now();
         auto parsed = protocol::parse(line, limits);
         if (auto* r = std::get_if<protocol::Rejection>(&parsed)) {
@@ -450,6 +453,16 @@ struct EngineState {
         if (live.contains(id)) {
             reject_live(id);
         } else if (auto* g = std::get_if<protocol::Generate>(request)) {
+            if (g->grammar && codec != nullptr) {
+                counting = true;
+                return ArrivalJob{
+                    .id = std::move(g->id),
+                    .prompt = std::move(g->prompt),
+                    .codec = codec,
+                    .info = info,
+                    .limit = limits.context_length,
+                    .seed = reported_seed(g->seed ? *g->seed : arrival_seed())};
+            }
             queue_request(from_generate(std::move(*g), now));
         } else if (auto* sc = std::get_if<protocol::Score>(request)) {
             queue_request(
@@ -465,7 +478,7 @@ struct EngineState {
                 return std::nullopt;
             }
             counting = true;
-            return CountJob{
+            return ArrivalJob{
                 .id = std::move(count->id),
                 .prompt = std::move(count->prompt),
                 .codec = codec,
@@ -475,8 +488,9 @@ struct EngineState {
         return std::nullopt;
     }
 
-    // The count's prompt check without queue_mutex, then its final (§ stdout, count's final); no diag follows it.
-    void answer(const CountJob& job) {
+    // The job's prompt check without queue_mutex, then its final, with no diag: a count's (§ stdout, count's final),
+    // or a generate's as its admission would write a failed prompt check, else the grammar's refusal (§ Grammars).
+    void answer(const ArrivalJob& job) {
         PromptCheck c;
         try {
             c = check_prompt(job.prompt, *job.codec, job.info, job.limit);
@@ -488,15 +502,20 @@ struct EngineState {
         Timings timings;
         timings.tokenize_ms = c.tokenize_ms;
         const auto n = c.rejection ? c.rejection->prompt_tokens : static_cast<std::int64_t>(c.ids.size());
+        const bool count = !job.seed;
         protocol::FinalEvent f = final_event(
             job.id,
-            c.rejection ? protocol::FinishReason::error : protocol::FinishReason::done,
+            c.rejection || !count ? protocol::FinishReason::error : protocol::FinishReason::done,
             n,
             0,
-            0,
+            job.seed.value_or(0),
             reproducible,
             timings,
             {});
+        if (!count && !c.rejection) {
+            f.error = protocol::FinalError{
+                .code = protocol::ErrorCode::unsupported_grammar, .message = std::string(no_grammar_support)};
+        }
         if (c.rejection) {
             if (has_stderr_error(c.rejection->code)) {
                 error_event(c.rejection->code, c.rejection->message, job.id);
@@ -523,7 +542,7 @@ struct EngineState {
 
     // One line from the splitter; false once the engine stops reading.
     bool handle(const protocol::Line& line) {
-        std::optional<CountJob> count;
+        std::optional<ArrivalJob> count;
         {
             const std::lock_guard lock(queue_mutex);
             if (stop) {
@@ -719,6 +738,10 @@ void Running::final(
         state_.live.erase(request.id);
         state_.emit(state_.out, std::move(f));
     }
+    if (quiet_) {
+        state_.check_out();
+        return;
+    }
     if (state_.request_diag) {
         const double hot_share = stats.routed_picks > 0
                                      ? static_cast<double>(stats.hot_picks) / static_cast<double>(stats.routed_picks)
@@ -756,6 +779,14 @@ void Running::final(
         }
     }
     state_.check_out();
+}
+
+void Running::refuse(protocol::FinalError error) {
+    quiet_ = true;
+    const double tokenize_ms = timings.tokenize_ms;
+    timings = {};
+    timings.tokenize_ms = tokenize_ms;
+    final(protocol::FinishReason::error, std::nullopt, std::move(error));
 }
 
 void Running::reject(const std::string& message) {

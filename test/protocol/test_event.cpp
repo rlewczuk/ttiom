@@ -60,6 +60,8 @@ Timings timings() {
         .score_ms = 0,
         .prefill_tok_s = 1000.5,
         .decode_tok_s = 20,
+        .grammar_ms = 0.5,
+        .mask_ms = 0.125,
         .breakdown = json{{"prefill", {{"steps", 1}, {"total_ms", 3.0}}}}};
 }
 
@@ -208,14 +210,23 @@ TEST_CASE("tolerant accepts what strict rejects") {
         const auto f = tolerated<FinalEvent>(
             R"({"type":"final","id":"r","finish_reason":"cancel","prompt_tokens":0,"completion_tokens":0,"seed":0,
                 "reproducible":false,"timings":{"queue_ms":1,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,
-                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"breakdown":{},"new_ms":3},"stats":{}})",
+                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{},"new_ms":3},"stats":{}})",
             "timings.new_ms");
         CHECK(f.timings.queue_ms == 1);
         tolerated<FinalEvent>(
             R"({"type":"final","id":"r","finish_reason":"cancel","prompt_tokens":0,"completion_tokens":0,"seed":0,
                 "reproducible":false,"timings":{"queue_ms":1,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,
-                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"breakdown":{}},"stats":{},"cached_tokens":4})",
+                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{}},"stats":{},"cached_tokens":4})",
             "cached_tokens");
+    }
+    SUBCASE("a final without mask_ms: strict names it, tolerant reads 0") {
+        const auto f = tolerated<FinalEvent>(
+            R"({"type":"final","id":"r","finish_reason":"stop","prompt_tokens":1,"completion_tokens":1,"seed":0,
+                "reproducible":false,"timings":{"queue_ms":0,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,
+                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":2,"breakdown":{}},"stats":{}})",
+            "timings.mask_ms");
+        CHECK(f.timings.grammar_ms == 2);
+        CHECK(f.timings.mask_ms == 0);
     }
     SUBCASE("missing fields take 0, empty or absent") {
         CHECK(
@@ -239,7 +250,7 @@ TEST_CASE("tolerant accepts what strict rejects") {
         tolerated<FinalEvent>(
             R"({"type":"final","id":"r","finish_reason":"error","prompt_tokens":0,"completion_tokens":0,"seed":0,
                 "reproducible":false,"timings":{"queue_ms":0,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,
-                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"breakdown":{}},"stats":{},"error":{"code":"backend_error"}})",
+                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{}},"stats":{},"error":{"code":"backend_error"}})",
             "error.message");
     }
     SUBCASE("an unknown enum string becomes unknown") {
@@ -258,7 +269,7 @@ TEST_CASE("tolerant accepts what strict rejects") {
         const auto f = tolerated<FinalEvent>(
             R"({"type":"final","id":"r","finish_reason":"error","prompt_tokens":0,"completion_tokens":0,"seed":0,
                 "reproducible":false,"timings":{"queue_ms":0,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,
-                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"breakdown":{}},"stats":{},
+                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{}},"stats":{},
                 "error":{"code":"oops","message":"m"}})",
             "error.code");
         CHECK(f.error == FinalError{ErrorCode::unknown, "m"});
@@ -272,7 +283,7 @@ TEST_CASE("tolerant accepts what strict rejects") {
         const std::string head =
             R"({"type":"final","id":"r","prompt_tokens":0,"completion_tokens":0,"seed":0,"reproducible":false,)"
             R"("timings":{"queue_ms":0,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,"score_ms":0,)"
-            R"("prefill_tok_s":0,"decode_tok_s":0,"breakdown":{}},"stats":{},)";
+            R"("prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{}},"stats":{},)";
         CHECK(as<FinalEvent>(head + R"("finish_reason":"stop","stop_text":"x"})", Mode::strict).stop_text == "x");
         CHECK(as<FinalEvent>(head + R"("finish_reason":"stop"})", Mode::strict).stop_text == std::nullopt);
         CHECK(

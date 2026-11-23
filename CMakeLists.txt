@@ -137,6 +137,9 @@ target_link_libraries(libttiom
         ttiom_protocol
 )
 
+# The engine compiles grammars and masks sampling (src/engine/); no public header includes ttiom/grammar/.
+target_link_libraries(libttiom PRIVATE ttiom_grammar)
+
 add_subdirectory(src/cache)
 add_subdirectory(src/devexp)
 add_subdirectory(src/engine)

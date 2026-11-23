@@ -46,6 +46,7 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     salt_(static_cast<std::uint64_t>(config.get_int("fake.salt"))),
     eos_after_(config.get_int("fake.eos_after")),
     tie_(config.get_bool("fake.tie_logits")),
+    special_logit_(static_cast<float>(config.get_number("fake.special_logit"))),
     step_ms_(config.get_int("fake.step_ms")),
     hang_at_(config.get_int("fake.hang_at_step")),
     throw_at_(config.get_int("fake.throw_at_step")),
@@ -83,7 +84,8 @@ void FakeBackend::logits(
     std::int64_t p,
     std::int32_t x,
     std::uint64_t g,
-    std::span<float> row) {
+    std::span<float> row,
+    float special_logit) {
     if (row.size() != static_cast<std::size_t>(vocab)) {
         throw std::invalid_argument(
             "FakeBackend::logits: the row has " + std::to_string(row.size()) + " values, not " + std::to_string(vocab));
@@ -101,7 +103,7 @@ void FakeBackend::logits(
     row[0] = -30.0f;
     row[1] = eos_after >= 0 && g >= static_cast<std::uint64_t>(eos_after) ? 30.0f : -30.0f;
     row[2] = -30.0f;
-    std::fill(row.begin() + end_byte, row.end(), -30.0f);  // the chat template's special tokens
+    std::fill(row.begin() + end_byte, row.end(), special_logit);  // the chat template's special tokens
 }
 
 ModelInfo FakeBackend::info() const {
@@ -113,7 +115,8 @@ ModelInfo FakeBackend::info() const {
         .kv_mib = 0,
         .cache_slots = 0,
         .sessions = sessions_,
-        .chunk_tokens = static_cast<std::int64_t>(chunk_)};
+        .chunk_tokens = static_cast<std::int64_t>(chunk_),
+        .masked_sampling = true};
 }
 
 void FakeBackend::load_initial_experts(bool wait) {
@@ -231,7 +234,7 @@ std::uint64_t FakeBackend::begin_step() {
 }
 
 void FakeBackend::row(const Sequence& s, std::int64_t p, std::int32_t x, std::span<float> out) const {
-    logits(salt_, eos_after_, tie_, p, x, s.generated, out);
+    logits(salt_, eos_after_, tie_, p, x, s.generated, out, special_logit_);
 }
 
 void FakeBackend::count_rows(std::int32_t session, std::size_t rows) {
@@ -399,7 +402,7 @@ void FakeBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_t
             .top_p = r.sampling.top_p,
             .top_k = r.sampling.top_k,
             .seed = r.sampling.seed};
-        out[i] = dense::sample_logits(s.last_row, d, static_cast<std::int64_t>(r.step));
+        out[i] = dense::sample_logits(s.last_row, d, static_cast<std::int64_t>(r.step), r.allowed);
         ++s.generated;
     }
     const std::lock_guard lock(mutex_);

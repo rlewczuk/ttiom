@@ -47,6 +47,9 @@ Score requests are teacher-forced; the rows follow Strata's `--score`.
 - At `sessions` = 1 the prompt goes through `Backend::prefill` in chunks of `prefill.chunk_tokens`, then `end_prompt` and one sample. At `sessions` > 1 a prompt of P tokens runs ⌊P / `prefill.chunk_tokens`⌋ full chunks, then its tail: a chunk if over 32 tokens, else a short-prompt part of a 32-row step. Each later token is one decode row of 1 token in a 32-row step, then one sample.
 - Temperature 0 is greedy (argmax, ties by lower id). `seed` plus the step index fixes the draw.
 - With `generate.grammar`, the logits are masked first: the tokens the grammar does not allow are removed before temperature, `top_k` and `top_p` (`docs/ENGINE-JSONL.md` § Grammars).
+  - The grammar Vocabulary (`ttiom_grammar`, from the Codec's `token_bytes` and `is_special` of every id) is built once at startup, before `ready` (in `startup_ms`).
+  - A grammar is compiled on the stdin reader, after the prompt checks, for a line read from `ready` on; one read before the hand-off (`Engine::start_input()` before `run()`) is compiled at its admission, in `Generate::start`. There is no grammar cache. A backend whose `ModelInfo::masked_sampling` is false (the device backend, until DEVICE-MASK) refuses every grammar with `grammar: the backend has no masked sampling`.
+  - Per token, on the Step Thread: the Request's `grammar::Matcher` gives the mask, the engine sets EOS's bit iff the Matcher is accepting or nothing else is allowed, `Backend::sample` draws within the mask (`SampleRow::allowed`), and the Matcher accepts the id. A masked id from the backend is the failure path (`fatal` `backend_error`, exit 4).
 - Reproducible Mode (`reproducible=true`) forces greedy sampling with seed 0 (`sampling_overridden` when a request asked otherwise) and `placement.profile.shipped_only=true` (source `reproducible`). MOE and CACHE apply the rest: the `static` policy, a blocking initial load and Host Cache fill, all three tiers frozen after them, fixed-order reductions.
 
 ## Request statistics
@@ -142,6 +145,7 @@ The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_b
 | `fake.throw_at_step` | int ≥ −1, −1 (off) | that step throws `DeviceError` |
 | `fake.warn_at_step` | int ≥ −1, −1 (off) | that step reports `promotion_failed` |
 | `fake.tie_logits` | bool, false | rounds the logits to integers, to make ties |
+| `fake.special_logit` | number in −30..30, −30 | the logit of ids 259–265 (`</think>`, `｜DSML｜`, …); BOS and pad stay at −30, and EOS follows `fake.eos_after` alone, so a grammar decides where EOS is allowed and `fake.eos_after` how much the fake model wants it there |
 
 `FakeBackend` has a 266-id vocabulary matching `ByteCodec`, whose ten special tokens have the real model's texts: BOS, EOS, pad and the seven other texts the chat template writes into a prompt (no task or image tokens):
 
@@ -151,7 +155,7 @@ The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_b
 | 3 + b | byte b (invalid UTF-8 decodes to U+FFFD) |
 | 259–265 | `<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>`, `<｜latest_reminder｜>`, `<think>`, `</think>`, `｜DSML｜` |
 
-BOS, pad and ids 259–265 sit at −30, so the only special token it generates is EOS.
+BOS and pad sit at −30, and ids 259–265 at `fake.special_logit` (−30 by default, when the only special token it generates is EOS).
 
 ## Startup, Usage Profile saves, shutdown
 

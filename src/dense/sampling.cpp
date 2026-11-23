@@ -3,6 +3,7 @@
 #include "dense/sampling.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <numeric>
@@ -28,6 +29,21 @@ struct Scratch {
     std::vector<std::int32_t> kept;  // the top_p prefix, sorted by id for its sum
 };
 
+// The allowed ids of a mask over n ids, ascending, into `ids`.
+void allowed_ids(std::span<const std::uint64_t> allowed, std::size_t n, std::vector<std::int32_t>& ids) {
+    ids.clear();
+    for (std::size_t w = 0; w < allowed.size(); ++w) {
+        std::uint64_t bits = allowed[w];
+        if (w == n / 64) {
+            bits &= (std::uint64_t{1} << (n % 64)) - 1;  // past the logits (n % 64 is 0 only past the last word)
+        }
+        while (bits != 0) {
+            ids.push_back(static_cast<std::int32_t>((w * 64) + static_cast<std::size_t>(std::countr_zero(bits))));
+            bits &= bits - 1;
+        }
+    }
+}
+
 }  // namespace
 
 std::uint64_t sample_key(std::uint64_t seed, std::int64_t position) {
@@ -46,12 +62,18 @@ void check_sampling(const Sampling& s) {
     }
 }
 
-std::int32_t sample_logits(std::span<const float> logits, const Sampling& s, std::int64_t position) {
+std::int32_t sample_logits(
+    std::span<const float> logits, const Sampling& s, std::int64_t position, std::span<const std::uint64_t> allowed) {
     check_sampling(s);
     if (logits.empty()) {
         throw std::runtime_error("sampling: no logits");
     }
     const std::size_t n = logits.size();
+    const bool masked = !allowed.empty();
+    if (masked && allowed.size() != (n + 63) / 64) {
+        throw std::invalid_argument(
+            "sampling: a mask of " + std::to_string(allowed.size()) + " words for " + std::to_string(n) + " logits");
+    }
     std::size_t best = 0;
     for (std::size_t i = 0; i < n; ++i) {
         if (!std::isfinite(logits[i])) {
@@ -59,26 +81,47 @@ std::int32_t sample_logits(std::span<const float> logits, const Sampling& s, std
         }
         best = logits[i] > logits[best] ? i : best;
     }
-    if (s.temperature == 0) {
-        return static_cast<std::int32_t>(best);
-    }
 
     thread_local Scratch scratch;
-    std::vector<double>& v = scratch.v;
     std::vector<std::int32_t>& ids = scratch.ids;
+    if (masked) {
+        allowed_ids(allowed, n, ids);
+        if (ids.empty()) {
+            throw std::invalid_argument("sampling: the mask allows no id");
+        }
+    }
+    if (s.temperature == 0) {
+        if (!masked) {
+            return static_cast<std::int32_t>(best);
+        }
+        std::int32_t masked_best = ids.front();
+        for (const std::int32_t i : ids) {
+            masked_best =
+                logits[static_cast<std::size_t>(i)] > logits[static_cast<std::size_t>(masked_best)] ? i : masked_best;
+        }
+        return masked_best;
+    }
+
+    std::vector<double>& v = scratch.v;
     v.resize(n);
     const double t = s.temperature;
-    for (std::size_t i = 0; i < n; ++i) {
-        v[i] = static_cast<double>(logits[i]) / t;
+    if (masked) {
+        for (const std::int32_t i : ids) {
+            v[static_cast<std::size_t>(i)] = static_cast<double>(logits[static_cast<std::size_t>(i)]) / t;
+        }
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            v[i] = static_cast<double>(logits[i]) / t;
+        }
+        ids.resize(n);
+        std::iota(ids.begin(), ids.end(), 0);
     }
-    ids.resize(n);
-    std::iota(ids.begin(), ids.end(), 0);
     // (v desc, id asc): l for the top_k cut, then p for the prefix and the draw.
     const auto first = [&v](std::int32_t a, std::int32_t b) {
         const double va = v[static_cast<std::size_t>(a)], vb = v[static_cast<std::size_t>(b)];
         return va > vb || (va == vb && a < b);
     };
-    if (s.top_k > 0 && static_cast<std::size_t>(s.top_k) < n) {
+    if (s.top_k > 0 && static_cast<std::size_t>(s.top_k) < ids.size()) {
         const auto k = static_cast<std::ptrdiff_t>(s.top_k);
         std::nth_element(ids.begin(), ids.begin() + (k - 1), ids.end(), first);
         ids.resize(static_cast<std::size_t>(k));

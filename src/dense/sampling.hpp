@@ -22,7 +22,12 @@ void check_sampling(const Sampling&);
 // softmax (max subtracted, summed in id order), the shortest (p desc, id asc) prefix reaching top_p, and the first id
 // in that order whose cumulative p exceeds u · Σp, u = (splitmix64(sample_key(seed, position)) >> 11) · 2^-53.
 // Ties go to the lower id. check_sampling's errors; std::runtime_error for a non-finite logit or no logits.
-std::int32_t sample_logits(std::span<const float> logits, const Sampling&, std::int64_t position);
+// `allowed` (empty: every id) masks the draw: ⌈logits.size() / 64⌉ words, id i allowed iff bit i % 64 of word i / 64
+// is set; masked ids count as l = −∞ before temperature, top_k and top_p, bits past the logits are ignored, and the
+// draw's u is unchanged, so an all-ones mask gives the unmasked id. std::invalid_argument for another word count or
+// no allowed id; the non-finite check covers every logit.
+std::int32_t sample_logits(
+    std::span<const float> logits, const Sampling&, std::int64_t position, std::span<const std::uint64_t> allowed = {});
 
 // What LayerStack::sample(span) reads back for a list of rows (docs/architecture.md § 3.6): at most one span of ids and
 // one span of logits rows, each [min, max] of its entries' rows. Rows are the step's; the head's device row of

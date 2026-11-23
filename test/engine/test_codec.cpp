@@ -120,6 +120,30 @@ TEST_SUITE("seam") {
         CHECK_THROWS_AS((void)codec.encode_plain("\xff"), std::invalid_argument);
     }
 
+    TEST_CASE("ByteCodec token_bytes: byte b at 3 + b, the specials' texts") {
+        const ByteCodec codec;
+        for (int b = 0; b < 256; ++b) {
+            CAPTURE(b);
+            CHECK(codec.token_bytes(3 + b) == std::string(1, static_cast<char>(b)));
+        }
+        CHECK(codec.token_bytes(0) == "<｜begin▁of▁sentence｜>");
+        CHECK(codec.token_bytes(1) == "<｜end▁of▁sentence｜>");
+        CHECK(codec.token_bytes(2) == "<｜▁pad▁｜>");
+        const std::vector<std::string> templates = {
+            "<｜User｜>",
+            "<｜Assistant｜>",
+            "<｜System｜>",
+            "<｜latest_reminder｜>",
+            "<think>",
+            "</think>",
+            "｜DSML｜"};
+        for (std::int32_t id = 259; id < 266; ++id) {
+            CHECK(codec.token_bytes(id) == templates[static_cast<std::size_t>(id - 259)]);
+        }
+        CHECK_THROWS_AS((void)codec.token_bytes(-1), std::out_of_range);
+        CHECK_THROWS_AS((void)codec.token_bytes(266), std::out_of_range);
+    }
+
     TEST_CASE("ByteCodec decode: complete characters piece by piece") {
         const ByteCodec codec;
         const std::string text = "aé€😀";
@@ -211,5 +235,10 @@ TEST_SUITE("seam") {
             CHECK(codec.encode_plain(text) == reference.encode_plain(text));
         }
         CHECK_THROWS_AS((void)codec.encode_plain("\xff"), std::invalid_argument);
+        for (std::int32_t id = 0; id < tiny::size; ++id) {
+            CAPTURE(id);
+            CHECK(codec.token_bytes(id) == reference.token_bytes(id));
+        }
+        CHECK_THROWS_AS((void)codec.token_bytes(tiny::size), std::out_of_range);
     }
 }

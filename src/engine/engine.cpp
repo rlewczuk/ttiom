@@ -42,6 +42,7 @@
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/watchdog.hpp"
+#include "ttiom/grammar/grammar.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/protocol/event.hpp"
 #include "ttiom/protocol/line_splitter.hpp"
@@ -201,11 +202,13 @@ struct EngineState {
     std::set<std::string, std::less<>> live;  // queued and running ids
     std::vector<RunningState> running;        // in admission order
     bool reader_started = false, input_done = false;
-    bool counting = false;  // while the reader encodes with the hand-off below
+    bool counting = false;  // while the reader encodes or compiles with the hand-off below
     // The hand-off to the reader's arrival checks (a count, every generate; docs/ENGINE-JSONL.md § Prompts):
-    // run()'s Codec and ModelInfo, set before `ready` and revoked before run() returns; L is limits.context_length.
+    // run()'s Codec, ModelInfo and Vocabulary, set before `ready` and revoked before run() returns; L is
+    // limits.context_length.
     const Codec* codec = nullptr;
     ModelInfo info{};
+    std::optional<grammar::Vocabulary> vocabulary;
 
     std::mutex out_mutex;        // guards writes to out and err, and `silent`
     Clock::time_point last_out;  // the last stdout line's write (out_mutex)
@@ -417,14 +420,16 @@ struct EngineState {
     }
 
     // A line whose prompt the reader checks once it has released queue_mutex: a count, or a generate read from
-    // `ready` on (§ Prompts), queued only once it passes.
+    // `ready` on (§ Prompts), queued only once it passes its prompt checks and, with grammar, its compile
+    // (§ Grammars).
     struct ArrivalJob {
         std::string id;
         protocol::Prompt prompt;
         const Codec* codec;
         ModelInfo info;
         std::int64_t limit;
-        std::optional<Request> generate{};  // its prompt moved to `prompt`; nullopt for a count
+        std::optional<Request> generate{};                // its prompt moved to `prompt`; nullopt for a count
+        std::optional<grammar::Vocabulary> vocabulary{};  // a generate's
     };
 
     // One stdin line; queue_mutex held. ttiom_protocol's parse() makes every check that needs no engine state; the
@@ -455,7 +460,7 @@ struct EngineState {
         } else if (auto* g = std::get_if<protocol::Generate>(request)) {
             Request r = from_generate(std::move(*g), now);
             if (codec == nullptr) {
-                queue_request(std::move(r));  // checked at admission
+                queue_request(std::move(r));  // checked and compiled at admission
                 return std::nullopt;
             }
             counting = true;
@@ -466,6 +471,7 @@ struct EngineState {
                 .info = info,
                 .limit = limits.context_length};
             job.generate = std::move(r);
+            job.vocabulary = vocabulary;
             return job;
         } else if (auto* sc = std::get_if<protocol::Score>(request)) {
             queue_request(
@@ -491,25 +497,38 @@ struct EngineState {
         return std::nullopt;
     }
 
-    // The job's prompt check without queue_mutex. A generate that passes it without grammar is queued with its ids;
-    // every other job gets its final, with no diag: a count's (§ stdout, count's final), or a generate's as its
-    // admission would write a failed prompt check, else the grammar's refusal (§ Grammars).
+    // The job's prompt check, and a generate's compile when it has grammar, without queue_mutex (§ Prompts,
+    // § Grammars). A generate that passes both is queued with them; every other job gets its final, with no diag
+    // and queue_ms 0: a count's (§ stdout, count's final), or a generate's as its admission would write a failed
+    // prompt check, else the grammar's refusal.
     void answer(ArrivalJob job) {
         PromptCheck c;
+        GrammarCheck g;
         try {
             c = check_prompt(job.prompt, *job.codec, job.info, job.limit);
+            if (job.generate && job.generate->grammar && !c.rejection) {
+                // NOLINTNEXTLINE(bugprone-unchecked-optional-access): a generate job has the Vocabulary
+                g = check_grammar(*job.generate->grammar, *job.vocabulary, job.info.masked_sampling);
+            }
         } catch (...) {  // bad_alloc: the reader's failure path, once run() may return
             end_count();
             throw;
         }
         const bool count = !job.generate;
-        if (!count && !c.rejection && !job.generate->grammar) {
-            queue_checked(std::move(*job.generate), std::move(c));
+        if (!count && !c.rejection && (!job.generate->grammar || g.grammar)) {
+            queue_checked(
+                std::move(*job.generate),
+                Compiled{
+                    .ids = std::move(c.ids),
+                    .grammar = std::move(g.grammar),
+                    .tokenize_ms = c.tokenize_ms,
+                    .grammar_ms = g.ms});
             return;
         }
         end_count();
         Timings timings;
         timings.tokenize_ms = c.tokenize_ms;
+        timings.grammar_ms = g.ms;
         const auto n = c.rejection ? c.rejection->prompt_tokens : static_cast<std::int64_t>(c.ids.size());
         protocol::FinalEvent f = final_event(
             job.id,
@@ -521,8 +540,7 @@ struct EngineState {
             timings,
             {});
         if (!count && !c.rejection) {
-            f.error = protocol::FinalError{
-                .code = protocol::ErrorCode::unsupported_grammar, .message = std::string(no_grammar_support)};
+            f.error = protocol::FinalError{.code = protocol::ErrorCode::unsupported_grammar, .message = g.refusal};
         }
         if (c.rejection) {
             if (has_stderr_error(c.rejection->code)) {
@@ -535,15 +553,15 @@ struct EngineState {
 
     // Ends the reader's window in the same section that queues `r`, so request_stop() either finds it queued or the
     // reader finds `stop` set: one cancel final either way. After fail(), nothing.
-    void queue_checked(Request r, PromptCheck c) {
+    void queue_checked(Request r, Compiled c) {
         {
             const std::lock_guard lock(queue_mutex);
             counting = false;
-            r.arrived = Clock::now();  // queue_ms starts after the check
+            r.arrived = Clock::now();  // queue_ms starts after the checks
             if (stop && !failed) {
                 emit(out, unstarted_final(r, protocol::FinishReason::cancel));
             } else if (!stop) {
-                r.checked = Request::CheckedPrompt{.ids = std::move(c.ids), .tokenize_ms = c.tokenize_ms};
+                r.compiled = std::move(c);
                 queue_request(std::move(r));
             }
         }
@@ -562,6 +580,7 @@ struct EngineState {
     void revoke_codec() {
         std::unique_lock lock(queue_mutex);
         codec = nullptr;
+        vocabulary.reset();
         queue_cv.wait(lock, [this] { return !counting; });
     }
 
@@ -635,8 +654,15 @@ struct EngineState {
     }
 };
 
-Running::Running(EngineState& state, Request r, Backend& b, const Codec& c, const ModelInfo& i, std::int32_t slot) :
-    request(std::move(r)), backend(b), codec(c), info(i), session(slot), state_(state) {}
+Running::Running(
+    EngineState& state,
+    Request r,
+    Backend& b,
+    const Codec& c,
+    const ModelInfo& i,
+    const grammar::Vocabulary& v,
+    std::int32_t slot) :
+    request(std::move(r)), backend(b), codec(c), info(i), vocabulary(v), session(slot), state_(state) {}
 
 bool Running::cancelled() const { return state_.stop || cancel_asked(); }
 
@@ -808,9 +834,11 @@ void Running::final(
 
 void Running::refuse(protocol::FinalError error) {
     quiet_ = true;
-    const double tokenize_ms = timings.tokenize_ms;
-    timings = {};
-    timings.tokenize_ms = tokenize_ms;
+    Timings kept;
+    kept.queue_ms = timings.queue_ms;
+    kept.tokenize_ms = timings.tokenize_ms;
+    kept.grammar_ms = timings.grammar_ms;
+    timings = std::move(kept);
     final(protocol::FinishReason::error, std::nullopt, std::move(error));
 }
 
@@ -854,7 +882,13 @@ struct Active {
 // admission; then one step chosen by StepChooser, then each request's results in admission order. Returns run()'s
 // code; throws what the backend throws.
 template <class Save>
-int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo& info, const Save& save) {
+int serve(
+    EngineState& s,
+    Backend& backend,
+    const Codec& codec,
+    const ModelInfo& info,
+    const grammar::Vocabulary& vocabulary,
+    const Save& save) {
     std::vector<Active> active;  // in admission order
     // Slots: the sessions key, bounded by those the backend serves.
     if (info.sessions < 1) {
@@ -962,7 +996,7 @@ int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo&
                     .timings = timings});
             }
             Active a{
-                .r = std::make_unique<Running>(s, std::move(*next), backend, codec, info, slot),
+                .r = std::make_unique<Running>(s, std::move(*next), backend, codec, info, vocabulary, slot),
                 .admission = admissions++,
                 .since = steps};
             a.r->timings.queue_ms = timings.queue_ms;
@@ -1063,7 +1097,11 @@ int serve(EngineState& s, Backend& backend, const Codec& codec, const ModelInfo&
         std::vector<Active*> sampled;
         for (Active* a : who) {
             if (const auto want = a->r->ended() ? std::nullopt : a->runner->sample()) {
-                rows.push_back({.session = a->r->session, .sampling = want->first, .step = want->second});
+                rows.push_back(
+                    {.session = a->r->session,
+                     .sampling = want->sampling,
+                     .step = want->step,
+                     .allowed = want->allowed});
                 sampled.push_back(a);
             }
         }
@@ -1162,6 +1200,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
         }
         const ModelInfo info = backend.info();
         const std::int64_t context_length = std::min(s.context_length, info.max_context);
+        const grammar::Vocabulary vocabulary = detail::make_vocabulary(codec, info);  // in startup_ms
         // The hand-off to the reader's count, as `ready` is written: a count before it is a bad_request, also during
         // Reproducible Mode's blocking load.
         const auto ready = [&] {
@@ -1170,6 +1209,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
                 s.limits.context_length = context_length;
                 s.codec = &codec;
                 s.info = info;
+                s.vocabulary = vocabulary;
             }
             s.emit(
                 s.err,
@@ -1189,7 +1229,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
             ready();
             backend.load_initial_experts(false);
         }
-        return serve(s, backend, codec, info, save);
+        return serve(s, backend, codec, info, vocabulary, save);
     } catch (const std::exception& e) {
         s.fail(4, protocol::ErrorCode::backend_error, e.what());
     } catch (...) {

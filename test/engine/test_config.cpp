@@ -237,6 +237,7 @@ const std::set<std::string> fake_keys = {
     "fake.throw_at_step",
     "fake.warn_at_step",
     "fake.tie_logits",
+    "fake.special_logit",
 };
 
 std::set<std::string> keys_of(const json& object) {
@@ -345,6 +346,8 @@ TEST_SUITE("config") {
         CHECK(f.get_int("fake.eos_after") == 16);
         CHECK(f.get_int("fake.hang_at_step") == -1);
         CHECK_FALSE(f.get_bool("fake.tie_logits"));
+        CHECK(f.get_number("fake.special_logit") == -30.0);
+        CHECK(event_of(f)["config"]["fake.special_logit"] == -30.0);
     }
 
     TEST_CASE("host.form: iq2_xs by default (source default), mxfp4 by --set or file") {
@@ -654,6 +657,13 @@ TEST_SUITE("config") {
         check_names(set_error("fake.salt=1"), "fake.salt");
         CHECK(std::string(set_error("fake.salt=1").what()).find("--fake-backend") != std::string::npos);
         CHECK(with_sets({"fake.salt=1"}, true).get_int("fake.salt") == 1);
+        check_names(set_error("fake.special_logit=5"), "fake.special_logit");
+        for (const char* bad : {"fake.special_logit=-30.5", "fake.special_logit=30.5"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad, true), "fake.special_logit");
+        }
+        CHECK(with_sets({"fake.special_logit=-30"}, true).get_number("fake.special_logit") == -30.0);
+        CHECK(with_sets({"fake.special_logit=30"}, true).get_number("fake.special_logit") == 30.0);
 
         ConfigOptions o = options();
         o.model_dir_env = "";

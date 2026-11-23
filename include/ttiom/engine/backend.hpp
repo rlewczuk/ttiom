@@ -32,6 +32,8 @@ struct ModelInfo {
     std::uint32_t cache_slots;
     std::int32_t sessions = 1;         // slots served: the `sessions` key
     std::int64_t chunk_tokens = 2048;  // a prefill chunk's limit: prefill.chunk_tokens
+    // sample honours SampleRow::allowed; without it the engine refuses every grammar (interim, until DEVICE-MASK).
+    bool masked_sampling = false;
 };
 
 struct Sampling {
@@ -75,11 +77,14 @@ struct Part {
     std::span<float> logits;
 };
 
-// One id to sample from `session`'s last fed row; `step` is its completion index (0 first).
+// One id to sample from `session`'s last fed row; `step` is its completion index (0 first). `allowed` empty:
+// unconstrained; else ⌈vocab / 64⌉ words, id i allowed iff bit i % 64 of word i / 64 is set (grammar::Matcher::mask's
+// layout), valid during the sample call only.
 struct SampleRow {
     std::int32_t session;
     Sampling sampling;
     std::uint64_t step;
+    std::span<const std::uint64_t> allowed = {};
 };
 
 struct Picks {  // one session's, since its reset
@@ -128,7 +133,9 @@ public:
     // 1-32. One tick at its end iff it has a decode or score part (docs/architecture.md § 8.2.6).
     virtual void window(std::span<const Part> parts) = 0;
     // One id per row into out (out.size() == rows.size()), rows of distinct sessions, each from its session's last
-    // fed row. Temperature 0: argmax, ties to the lower id.
+    // fed row. Temperature 0: argmax, ties to the lower id. A row's `allowed` masks its draw as dense::sample_logits
+    // does (masked ids count as −∞ before temperature, top_k and top_p); std::invalid_argument for a mask when
+    // info().masked_sampling is false.
     virtual void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) = 0;
     virtual Counters counters() const = 0;
     virtual Picks session_picks(std::int32_t session) const = 0;

@@ -13,6 +13,7 @@ add_executable(test_engine
         test_host_form_mini.cpp
         test_engine_process.cpp
         test_engine_protocol.cpp
+        test_engine_grammar.cpp
         test_engine_requests.cpp
         test_engine_score.cpp
         test_engine_sessions.cpp
@@ -27,6 +28,7 @@ add_executable(test_engine
         support/batch_run.hpp
         support/engine_harness.hpp
         support/forwarding.hpp
+        support/grammar.hpp
         support/strict.hpp
         support/passage.hpp
 )
@@ -44,6 +46,7 @@ target_link_libraries(test_engine
         ttiom_test_main
         libttiom
         ttiom_engine_passkey
+        ttiom_grammar
 )
 
 # The build-info case runs git in the source tree and checks the version against the project's; the process cases
@@ -64,6 +67,7 @@ ttiom_add_test(NAME host_engine_seam COMMAND test_engine --test-suite=seam LABEL
 ttiom_add_test(NAME host_engine_watchdog COMMAND test_engine --test-suite=watchdog LABEL host)
 ttiom_add_test(NAME host_engine_requests COMMAND test_engine --test-suite=requests LABEL host)
 ttiom_add_test(NAME host_engine_protocol COMMAND test_engine --test-suite=protocol LABEL host)
+ttiom_add_test(NAME host_engine_grammar COMMAND test_engine --test-suite=grammar LABEL host)
 ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
 # Its make_backend cases open the loader fixtures' Model Directories.

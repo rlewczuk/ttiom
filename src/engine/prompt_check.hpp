@@ -10,6 +10,7 @@
 
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
+#include "ttiom/grammar/grammar.hpp"
 #include "ttiom/protocol/request.hpp"
 #include "ttiom/protocol/version.hpp"
 
@@ -34,11 +35,21 @@ inline bool has_stderr_error(protocol::ErrorCode code) {
     return code != protocol::ErrorCode::context_length_exceeded && code != protocol::ErrorCode::unsupported_grammar;
 }
 
-// Until the engine compiles grammars, it refuses every one after the prompt checks (§ Grammars).
-inline constexpr std::string_view no_grammar_support = "grammar: this engine supports no grammar";
-
 // Encodes a text or parts prompt, checks the ids against info.vocab and N against `limit` (L); never throws for a bad
 // prompt (an exception from encode is a bad_request naming the field).
 PromptCheck check_prompt(const protocol::Prompt&, const Codec&, const ModelInfo&, std::int64_t limit);
+
+struct GrammarCheck {
+    std::optional<grammar::Grammar> grammar;  // compiled; else `refusal` is the unsupported_grammar message
+    std::string refusal;
+    double ms = 0;  // grammar_ms
+};
+
+// The compile after the prompt checks (docs/ENGINE-JSONL.md § Grammars), on the reader or at admission. Without
+// masked sampling nothing is compiled. Throws only what is not a GrammarError.
+GrammarCheck check_grammar(std::string_view text, const grammar::Vocabulary&, bool masked_sampling);
+
+// The Vocabulary of ids 0 .. info.vocab − 1 (token_bytes, is_special) with info.eos.
+grammar::Vocabulary make_vocabulary(const Codec&, const ModelInfo&);
 
 }  // namespace ttiom::engine::detail

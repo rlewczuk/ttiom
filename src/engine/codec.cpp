@@ -142,6 +142,11 @@ bool ByteCodec::is_special(std::int32_t id) const {
     return !is_byte_id(id);
 }
 
+std::string ByteCodec::token_bytes(std::int32_t id) const {
+    check_byte_id(id);
+    return is_byte_id(id) ? std::string(1, static_cast<char>(id - byte_offset)) : std::string(special_text(id));
+}
+
 std::unique_ptr<PieceDecoder> ByteCodec::decoder() const { return std::make_unique<BytePieceDecoder>(); }
 
 TokenizerCodec::TokenizerCodec(Tokenizer tokenizer) : tokenizer_(std::move(tokenizer)) {}
@@ -158,6 +163,8 @@ std::optional<std::int32_t> TokenizerCodec::special(std::string_view text) const
 }
 
 bool TokenizerCodec::is_special(std::int32_t id) const { return tokenizer_.is_added(id); }
+
+std::string TokenizerCodec::token_bytes(std::int32_t id) const { return tokenizer_.token_bytes(id); }
 
 std::unique_ptr<PieceDecoder> TokenizerCodec::decoder() const {
     return std::make_unique<TokenizerPieceDecoder>(tokenizer_);

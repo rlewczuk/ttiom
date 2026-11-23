@@ -276,6 +276,54 @@ TEST_SUITE("seam") {
         }
     }
 
+    TEST_CASE("fake.special_logit: ids 259-265 at its value, BOS and pad at -30, EOS by fake.eos_after alone") {
+        Row row(vocab);
+        FakeBackend::logits(7, 3, false, 5, 100, 2, row, 5.0f);
+        for (std::size_t id = 259; id < vocab; ++id) {
+            CHECK(row[id] == 5.0f);
+        }
+        CHECK(row[0] == -30.0f);
+        CHECK(row[2] == -30.0f);
+        CHECK(row[1] == -30.0f);
+        FakeBackend::logits(7, 3, false, 5, 100, 3, row, 5.0f);
+        CHECK(row[1] == 30.0f);
+        const Row plain = expected_row(7, 3, false, 5, 100, 3);
+        CHECK(bitwise_equal(std::span(row).subspan(3, 256), std::span(plain).subspan(3, 256)));
+
+        const Fake f({"fake.special_logit=5", "fake.eos_after=-1", "fake.salt=7"});
+        const Ids ids = prompt(3);
+        const Row rows = window_rows(*f, ids);
+        Row want(vocab);
+        FakeBackend::logits(7, -1, false, 2, ids[2], 0, want, 5.0f);
+        CHECK(bitwise_equal(std::span(rows).subspan(2 * vocab, vocab), want));
+
+        const Fake top({"fake.special_logit=30", "fake.eos_after=-1"});
+        CHECK(generate(*top, prompt(5), 1) == Ids{259});
+    }
+
+    TEST_CASE("masked sampling: info says so, and sample passes SampleRow::allowed to sample_logits") {
+        const Fake f({"fake.eos_after=-1", "fake.salt=3"});
+        CHECK(f->info().masked_sampling);
+        const Ids ids = prompt(4);
+        REQUIRE(f->prefill(ids, {}));
+        const Row last = expected_row(3, -1, false, 3, ids[3], 0);
+        std::vector<std::uint64_t> allowed((vocab + 63) / 64);
+        for (std::int32_t id : {3 + 'q', 3 + 'z', 260}) {
+            allowed[static_cast<std::size_t>(id) / 64] |= std::uint64_t{1} << (id % 64);
+        }
+        const Sampling s{.temperature = 1.0f, .seed = 11};
+        for (std::uint64_t step = 0; step < 20; ++step) {
+            CAPTURE(step);
+            const ttiom::engine::SampleRow r{.session = 0, .sampling = s, .step = step, .allowed = allowed};
+            std::int32_t out = -1;
+            f->sample(std::span(&r, 1), std::span(&out, 1));
+            CHECK(
+                out == ttiom::dense::sample_logits(
+                           last, {s.temperature, s.top_p, s.top_k, s.seed}, static_cast<std::int64_t>(step), allowed));
+            CHECK((out == 3 + 'q' || out == 3 + 'z' || out == 260));
+        }
+    }
+
     TEST_CASE("steps: prefill chunks, Progress and cancel") {
         const Fake f({"prefill.chunk_tokens=32"});
         int calls = 0;

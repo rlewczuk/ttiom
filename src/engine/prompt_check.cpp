@@ -9,6 +9,7 @@
 #include <string>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace ttiom::engine::detail {
 
@@ -96,6 +97,31 @@ PromptCheck check_prompt(
             .prompt_tokens = n};
     }
     return c;
+}
+
+GrammarCheck check_grammar(std::string_view text, const grammar::Vocabulary& vocabulary, bool masked_sampling) {
+    const auto t0 = std::chrono::steady_clock::now();
+    GrammarCheck c;
+    if (!masked_sampling) {
+        c.refusal = "grammar: the backend has no masked sampling";
+    } else {
+        try {
+            c.grammar = grammar::compile(text, vocabulary);
+        } catch (const grammar::GrammarError& e) {
+            c.refusal = std::string("grammar: ") + e.what() + " at byte " + std::to_string(e.offset());
+        }
+    }
+    c.ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return c;
+}
+
+grammar::Vocabulary make_vocabulary(const Codec& codec, const ModelInfo& info) {
+    std::vector<grammar::Token> tokens;
+    tokens.reserve(static_cast<std::size_t>(info.vocab));
+    for (std::int32_t id = 0; id < info.vocab; ++id) {
+        tokens.push_back({.bytes = codec.token_bytes(id), .special = codec.is_special(id)});
+    }
+    return {std::move(tokens), info.eos};
 }
 
 }  // namespace ttiom::engine::detail

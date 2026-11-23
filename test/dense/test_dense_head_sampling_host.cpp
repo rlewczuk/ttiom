@@ -45,16 +45,22 @@ std::vector<float> tie(std::size_t n, std::size_t a, std::size_t b) {
 
 // The exact distribution of § Sampling, from the definition: a full sort by (l desc, id asc) for top_k, the
 // normalized softmax, a full sort by (p desc, id asc) for top_p, renormalized. Probabilities by id.
-std::vector<double> exact_distribution(std::span<const float> logits, const Sampling& s) {
+// With `allowed` (one flag per id), only the allowed ids take part, as if the others were −∞.
+std::vector<double> exact_distribution(
+    std::span<const float> logits, const Sampling& s, const std::vector<bool>& allowed = {}) {
     const std::size_t n = logits.size();
     std::vector<double> l(n);
     for (std::size_t i = 0; i < n; ++i) {
         l[i] = static_cast<double>(logits[i]) / s.temperature;
     }
-    std::vector<std::size_t> ids(n);
-    std::iota(ids.begin(), ids.end(), std::size_t{0});
+    std::vector<std::size_t> ids;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (allowed.empty() || allowed[i]) {
+            ids.push_back(i);
+        }
+    }
     std::sort(ids.begin(), ids.end(), [&](std::size_t a, std::size_t b) { return l[a] != l[b] ? l[a] > l[b] : a < b; });
-    if (s.top_k > 0 && static_cast<std::size_t>(s.top_k) < n) {
+    if (s.top_k > 0 && static_cast<std::size_t>(s.top_k) < ids.size()) {
         ids.resize(static_cast<std::size_t>(s.top_k));
     }
     const double max = l[ids.front()];
@@ -152,26 +158,67 @@ ChiSquare chi_square(std::span<const std::int64_t> counts, std::span<const doubl
     return {x, df, df == 0 ? 1.0 : gamma_q(df / 2.0, x / 2.0)};  // one bin: nothing to test
 }
 
-// Counts by id of sample_logits at positions [0, draws), on min(16, hardware_concurrency) threads, each a slice.
-std::vector<std::int64_t> draw_counts(std::span<const float> logits, const Sampling& s, std::int64_t draws) {
-    std::vector<std::int32_t> ids(static_cast<std::size_t>(draws));
-    const auto n = static_cast<std::int64_t>(std::clamp(std::thread::hardware_concurrency(), 1U, 16U));
-    {
-        std::vector<std::jthread> pool;
-        pool.reserve(static_cast<std::size_t>(n));
-        for (std::int64_t t = 0; t < n; ++t) {
-            pool.emplace_back([&, t] {
-                for (std::int64_t p = draws * t / n; p < draws * (t + 1) / n; ++p) {
-                    ids[static_cast<std::size_t>(p)] = sample_logits(logits, s, p);
-                }
-            });
-        }
+// out[i] = f(i) for i in [0, n), on min(16, hardware_concurrency) threads, each a slice.
+template <class F>
+std::vector<std::int32_t> parallel_ids(std::int64_t n, F f) {
+    std::vector<std::int32_t> ids(static_cast<std::size_t>(n));
+    const auto threads = static_cast<std::int64_t>(std::clamp(std::thread::hardware_concurrency(), 1U, 16U));
+    std::vector<std::jthread> pool;
+    pool.reserve(static_cast<std::size_t>(threads));
+    for (std::int64_t t = 0; t < threads; ++t) {
+        pool.emplace_back([&, t] {
+            for (std::int64_t i = n * t / threads; i < n * (t + 1) / threads; ++i) {
+                ids[static_cast<std::size_t>(i)] = f(i);
+            }
+        });
     }
+    pool.clear();  // joins
+    return ids;
+}
+
+// Counts by id of sample_logits at positions [0, draws), masked by `allowed` (empty: unconstrained).
+std::vector<std::int64_t> draw_counts(
+    std::span<const float> logits, const Sampling& s, std::int64_t draws, std::span<const std::uint64_t> allowed = {}) {
+    const std::vector<std::int32_t> ids =
+        parallel_ids(draws, [&](std::int64_t p) { return sample_logits(logits, s, p, allowed); });
     std::vector<std::int64_t> counts(logits.size(), 0);
     for (const std::int32_t id : ids) {
         ++counts.at(static_cast<std::size_t>(id));
     }
     return counts;
+}
+
+// The mask of SampleRow::allowed over n ids: bit i % 64 of word i / 64 for each listed id.
+std::vector<std::uint64_t> mask_of(std::size_t n, std::span<const std::size_t> ids) {
+    std::vector<std::uint64_t> m((n + 63) / 64, 0);
+    for (const std::size_t i : ids) {
+        m[i / 64] |= std::uint64_t{1} << (i % 64);
+    }
+    return m;
+}
+
+bool bit(std::span<const std::uint64_t> m, std::int32_t id) {
+    const auto i = static_cast<std::size_t>(id);
+    return ((m[i / 64] >> (i % 64)) & 1U) != 0;
+}
+
+std::vector<bool> flags(std::size_t n, std::span<const std::uint64_t> m) {
+    std::vector<bool> f(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        f[i] = bit(m, static_cast<std::int32_t>(i));
+    }
+    return f;
+}
+
+// Synthetic logits over the full vocabulary: normal, sd 3, seeded.
+std::vector<float> synthetic_logits(std::uint32_t seed) {
+    std::vector<float> v(kVocab);
+    std::mt19937 gen(seed);
+    std::normal_distribution<float> d(0.0f, 3.0f);
+    for (float& x : v) {
+        x = d(gen);
+    }
+    return v;
 }
 
 // Golden s2 logits at a prefill position.
@@ -190,14 +237,20 @@ const std::vector<float>& s2_last_logits() { return s2_logits(199); }
 // The Acceptance's row, s2's last prefill position 199, is all but one-hot (p ≈ 1 − 2e-6 at T = 1), so its test has
 // one bin and df 0. Position 100 (top p ≈ 0.45, 52 ids of expected count >= 5 at T = 1) is the one that tests the
 // draw's distribution.
-void check_chi_square(const char* what, const Sampling& s) {
+// With `allowed`, the draws are masked and the distribution is renormalized over the allowed ids.
+void check_chi_square(
+    const char* what,
+    const Sampling& s,
+    std::span<const std::int64_t> positions = std::array<std::int64_t, 2>{199, 100},
+    std::span<const std::uint64_t> allowed = {}) {
     constexpr std::int64_t draws = 10'000;
-    for (const std::int64_t position : {std::int64_t{199}, std::int64_t{100}}) {
+    for (const std::int64_t position : positions) {
         CAPTURE(position);
         const std::vector<float>& logits = s2_logits(position);
         REQUIRE(logits.size() == std::size_t{kVocab});
-        const std::vector<double> prob = exact_distribution(logits, s);
-        const std::vector<std::int64_t> counts = draw_counts(logits, s, draws);
+        const std::vector<double> prob =
+            exact_distribution(logits, s, allowed.empty() ? std::vector<bool>{} : flags(kVocab, allowed));
+        const std::vector<std::int64_t> counts = draw_counts(logits, s, draws, allowed);
         for (std::size_t i = 0; i < prob.size(); ++i) {
             if (prob[i] == 0) {
                 REQUIRE_MESSAGE(counts[i] == 0, what, ": id ", i, " drawn outside the support");
@@ -396,6 +449,150 @@ TEST_SUITE("head sampling") {
 
     TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9") {
         check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1});
+    }
+
+    TEST_CASE("sample_logits mask: empty and all-ones masks give today's ids") {
+        // 3 settings × 1,000 (seed, position) pairs × 2 full-vocabulary draws, on threads. The empty mask is the
+        // parameter's default, so the unmasked call is it.
+        const std::vector<float> logits = synthetic_logits(11);
+        const std::vector<std::uint64_t> ones(kVocab / 64, ~std::uint64_t{0});
+        REQUIRE(kVocab % 64 == 0);
+        for (const Sampling& base :
+             {Sampling{.temperature = 0.0f},
+              Sampling{.temperature = 1.0f},
+              Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40}}) {
+            CAPTURE(base.temperature);
+            const auto setting = [&](std::int64_t i) {
+                Sampling s = base;
+                s.seed = 1 + static_cast<std::uint64_t>(i);
+                return s;
+            };
+            const std::vector<std::int32_t> all = parallel_ids(
+                1'000, [&](std::int64_t i) { return sample_logits(logits, setting(i), (i * 37) - 5, ones); });
+            const std::vector<std::int32_t> unmasked =
+                parallel_ids(1'000, [&](std::int64_t i) { return sample_logits(logits, setting(i), (i * 37) - 5); });
+            CHECK(all == unmasked);
+        }
+    }
+
+    TEST_CASE("sample_logits mask: a masked id is never drawn") {
+        const std::vector<float> logits = synthetic_logits(12);
+        std::vector<std::size_t> half;
+        std::mt19937 gen(3);
+        for (std::size_t i = 0; i < kVocab; ++i) {
+            if ((gen() & 1U) != 0) {
+                half.push_back(i);
+            }
+        }
+        std::vector<std::size_t> word(64);
+        std::iota(word.begin(), word.end(), std::size_t{64 * 1'000});
+        const std::vector<std::vector<std::size_t>> sets{{77'777}, {5, kVocab - 1}, word, half};
+        for (const std::vector<std::size_t>& ids : sets) {
+            CAPTURE(ids.size());
+            const std::vector<std::uint64_t> m = mask_of(kVocab, ids);
+            const std::vector<std::int32_t> got = parallel_ids(1'000, [&](std::int64_t p) {
+                return sample_logits(logits, Sampling{.temperature = 1.0f, .seed = 9}, p, m);
+            });
+            for (const std::int32_t id : got) {
+                REQUIRE(bit(m, id));
+            }
+        }
+        // One allowed id is the only answer at every temperature.
+        const std::vector<std::uint64_t> one = mask_of(kVocab, std::vector<std::size_t>{77'777});
+        for (const Sampling& s :
+             {Sampling{.temperature = 0.0f},
+              Sampling{.temperature = 0.3f, .seed = 2},
+              Sampling{.temperature = 1.0f, .seed = 3},
+              Sampling{.temperature = 4.0f, .top_p = 0.5f, .top_k = 3, .seed = 4}}) {
+            CAPTURE(s.temperature);
+            for (std::int64_t p = 0; p < 16; ++p) {
+                CHECK(sample_logits(logits, s, p, one) == 77'777);
+            }
+        }
+    }
+
+    TEST_CASE("sample_logits mask: temperature 0 is the masked argmax, ties to the lower id") {
+        std::vector<float> logits(kVocab, -1.0f);
+        logits[10] = 9.0f;      // masked, the highest
+        logits[500] = 4.0f;     // allowed, tied
+        logits[90'000] = 4.0f;  // allowed, tied
+        logits[600] = 3.0f;     // allowed
+        const std::vector<std::uint64_t> m = mask_of(kVocab, std::vector<std::size_t>{90'000, 600, 500, 7});
+        CHECK(sample_logits(logits, Sampling{.temperature = 0.0f}, 0, m) == 500);
+        CHECK(sample_logits(logits, Sampling{.temperature = 0.0f}, 0) == 10);
+        // Against a brute-force masked argmax over synthetic logits and a random half mask.
+        const std::vector<float> synth = synthetic_logits(13);
+        std::vector<std::size_t> half;
+        std::mt19937 gen(4);
+        for (std::size_t i = 0; i < kVocab; ++i) {
+            if ((gen() & 1U) != 0) {
+                half.push_back(i);
+            }
+        }
+        const std::vector<std::uint64_t> hm = mask_of(kVocab, half);
+        std::size_t want = half.front();
+        for (const std::size_t i : half) {
+            want = synth[i] > synth[want] ? i : want;
+        }
+        CHECK(sample_logits(synth, Sampling{.temperature = 0.0f}, 0, hm) == static_cast<std::int32_t>(want));
+    }
+
+    TEST_CASE("sample_logits mask: top_k is cut over the allowed ids") {
+        // 10 allowed ids; the top 3 by (logit desc, id asc) are 40 (5), 30 and 90'000 (4, tied with 95'000, which
+        // loses on its id); masked ids around them are higher still.
+        std::vector<float> logits(kVocab, 0.0f);
+        const std::vector<std::size_t> ids{3, 30, 40, 41, 300, 3'000, 50'000, 90'000, 95'000, 120'000};
+        for (const auto [id, l] : std::vector<std::pair<std::size_t, float>>{
+                 {40, 5.0f}, {30, 4.0f}, {90'000, 4.0f}, {95'000, 4.0f}, {3, 3.0f}, {41, 3.5f}}) {
+            logits[id] = l;
+        }
+        for (const std::size_t masked : {std::size_t{1}, std::size_t{31}, std::size_t{89'999}}) {
+            logits[masked] = 8.0f;
+        }
+        const std::vector<std::uint64_t> m = mask_of(kVocab, ids);
+        const std::vector<std::int32_t> got = parallel_ids(1'000, [&](std::int64_t p) {
+            return sample_logits(logits, Sampling{.temperature = 1.0f, .top_k = 3, .seed = 5}, p, m);
+        });
+        std::map<std::int32_t, int> seen;
+        for (const std::int32_t id : got) {
+            ++seen[id];
+        }
+        CHECK(seen.size() == 3);
+        CHECK(seen.contains(40));
+        CHECK(seen.contains(30));
+        CHECK(seen.contains(90'000));
+    }
+
+    // 10,000 draws over 43,094 allowed ids each, on threads.
+    TEST_CASE("chi-square mask: every third id, renormalized over the allowed ids") {
+        std::vector<std::size_t> thirds;
+        for (std::size_t i = 0; i < kVocab; i += 3) {
+            thirds.push_back(i);
+        }
+        const std::vector<std::uint64_t> m = mask_of(kVocab, thirds);
+        const std::array<std::int64_t, 1> at100{100};
+        check_chi_square("masked, temperature 1", Sampling{.seed = 1}, at100, m);
+        // With top_p 0.9 the masked row keeps one id (df 0), so the cut is tested with top_k alone.
+        check_chi_square(
+            "masked, temperature 0.7, top_k 40", Sampling{.temperature = 0.7f, .top_k = 40, .seed = 1}, at100, m);
+    }
+
+    TEST_CASE("sample_logits mask: a mask of the wrong size or with no allowed id throws") {
+        const std::vector<float> logits(100, 0.0f);  // 2 words; bits 100-127 lie past the logits
+        for (const Sampling& s : {Sampling{.temperature = 0.0f}, Sampling{.seed = 1}}) {
+            CAPTURE(s.temperature);
+            CHECK_THROWS_AS(sample_logits(logits, s, 0, std::vector<std::uint64_t>{1}), std::invalid_argument);
+            CHECK_THROWS_AS(sample_logits(logits, s, 0, std::vector<std::uint64_t>{1, 0, 0}), std::invalid_argument);
+            CHECK_THROWS_AS(sample_logits(logits, s, 0, std::vector<std::uint64_t>{0, 0}), std::invalid_argument);
+            CHECK_THROWS_AS(
+                sample_logits(logits, s, 0, std::vector<std::uint64_t>{0, ~std::uint64_t{0} << 36}),
+                std::invalid_argument);
+            // Bits past the logits are ignored: id 99 is the only allowed one.
+            CHECK(sample_logits(logits, s, 0, std::vector<std::uint64_t>{0, ~std::uint64_t{0} << 35}) == 99);
+            std::vector<float> nan = logits;
+            nan[7] = std::numeric_limits<float>::quiet_NaN();  // masked
+            CHECK_THROWS_AS(sample_logits(nan, s, 0, std::vector<std::uint64_t>{1, 0}), std::runtime_error);
+        }
     }
 
     TEST_CASE("sample_rows: each row's id equals that row sampled alone") {

@@ -376,6 +376,11 @@ public:
             throw std::invalid_argument(
                 "sample: " + std::to_string(out.size()) + " outputs for " + std::to_string(rows.size()) + " rows");
         }
+        for (const SampleRow& r : rows) {  // until DEVICE-MASK: info().masked_sampling is false
+            if (!r.allowed.empty()) {
+                throw std::invalid_argument("sample: masked sampling is not implemented on the device");
+            }
+        }
         if (!rows_) {
             if (rows.size() != 1) {
                 throw std::invalid_argument("sample: one row at sessions = 1");

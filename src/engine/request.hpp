@@ -16,6 +16,7 @@
 
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
+#include "ttiom/grammar/grammar.hpp"
 #include "ttiom/perf/breakdown.hpp"
 #include "ttiom/protocol/event.hpp"
 #include "ttiom/protocol/request.hpp"
@@ -28,6 +29,14 @@ using Clock = std::chrono::steady_clock;
 
 enum class Kind : std::uint8_t { generate, score };
 
+// A generate's passed prompt checks (§ Prompts) and, with grammar, its compile (§ Grammars), made on the reader:
+// admission neither tokenizes nor compiles it again.
+struct Compiled {
+    std::vector<std::int32_t> ids;
+    std::optional<grammar::Grammar> grammar;  // a generate with grammar's
+    double tokenize_ms = 0, grammar_ms = 0;
+};
+
 struct Request {
     std::string id;
     Kind kind = Kind::generate;
@@ -39,14 +48,10 @@ struct Request {
     std::vector<std::string> stop{};
     bool ignore_eos = false;
     std::optional<std::string> grammar{};
-    // A generate's passed prompt checks, made by the reader from the Codec's hand-off on; admission checks only
-    // without them (a line read before the hand-off).
-    struct CheckedPrompt {
-        std::vector<std::int32_t> ids;
-        double tokenize_ms = 0;
-    };
-    std::optional<CheckedPrompt> checked{};
-    Clock::time_point arrived;  // queue_ms's start: the end of the reader's prompt checks when it made them
+    // Set by the reader from the Codec's hand-off on; admission checks and compiles only without it (a line read
+    // before the hand-off).
+    std::optional<Compiled> compiled{};
+    Clock::time_point arrived;  // queue_ms's start: the end of the reader's checks when it made them
 };
 
 // One phase's tier picks (the request's own rows) and reader bytes by class (engine-wide), named as the JSON fields.
@@ -57,7 +62,7 @@ struct PhaseCounts {
 };
 
 struct Timings {  // ms
-    double queue_ms = 0, tokenize_ms = 0, prefill_ms = 0, decode_ms = 0, score_ms = 0;
+    double queue_ms = 0, tokenize_ms = 0, prefill_ms = 0, decode_ms = 0, score_ms = 0, grammar_ms = 0, mask_ms = 0;
     // Backend::breakdown() deltas over the same intervals as prefill_ms, decode_ms and score_ms.
     perf::Totals prefill, decode, score;
     // The picks and bytes charged to each phase; the three sum to stats' fields of the same names.
@@ -72,13 +77,21 @@ enum class Phase : std::uint8_t { prefill, decode, score };
 // final.
 class Running {
 public:
-    Running(EngineState&, Request, Backend&, const Codec&, const ModelInfo&, std::int32_t session);
+    Running(
+        EngineState&,
+        Request,
+        Backend&,
+        const Codec&,
+        const ModelInfo&,
+        const grammar::Vocabulary&,
+        std::int32_t session);
 
     const Request request;
     Backend& backend;
     const Codec& codec;
     const ModelInfo info;
-    const std::int32_t session;  // its slot
+    const grammar::Vocabulary& vocabulary;  // run()'s, for a compile at admission
+    const std::int32_t session;             // its slot
     std::int64_t prompt_tokens = 0, completion_tokens = 0;
     std::optional<std::int64_t> positions;  // a score request's rows so far; every final of it carries them
     Timings timings;
@@ -109,7 +122,8 @@ public:
         std::optional<protocol::FinalError> error = std::nullopt);
     // A start-time check failed: stderr `error` and final `error` (bad_request).
     void reject(const std::string& message);
-    // The grammar is refused at admission: the final `error` alone, with no diag and every timing but tokenize_ms 0.
+    // The grammar is refused at admission: the final `error` alone, with no diag and every timing but queue_ms,
+    // tokenize_ms and grammar_ms 0.
     void refuse(protocol::FinalError);
     std::int64_t context_limit() const;  // L = min(context_length, info.max_context)
     bool reproducible() const;
@@ -162,8 +176,14 @@ public:
     virtual bool prompt_open() const { return false; }
     // end_prompt ran, completed or cut short: the prefill's wall time ends here either way.
     virtual void prompt_ended(bool /*completed*/) {}
-    // The sample its rows of this step need: the settings and the completion index.
-    virtual std::optional<std::pair<Sampling, std::uint64_t>> sample() const { return std::nullopt; }
+    // The sample its rows of this step need: the settings, the completion index and its mask (empty: none), valid
+    // until after_step.
+    struct SampleWant {
+        Sampling sampling;
+        std::uint64_t step;
+        std::span<const std::uint64_t> allowed;
+    };
+    virtual std::optional<SampleWant> sample() { return std::nullopt; }
     // The step it took part in is done: its events, and its final if it ends; `id` the sample it asked for.
     virtual void after_step(std::optional<std::int32_t> id) = 0;
 

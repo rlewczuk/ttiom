@@ -153,6 +153,8 @@ protocol::FinalEvent final_event(
              .score_ms = t.score_ms,
              .prefill_tok_s = per_second(prompt_tokens, t.prefill_ms),
              .decode_tok_s = per_second(completion_tokens, t.decode_ms),
+             .grammar_ms = t.grammar_ms,
+             .mask_ms = t.mask_ms,
              .breakdown =
                  {{"prefill", phase_breakdown(t.prefill, t.prefill_counts, t.prefill_ms)},
                   {"decode", phase_breakdown(t.decode, t.decode_counts, t.decode_ms)},

@@ -34,9 +34,13 @@ public:
     bool start() override {
         const Request& q = r_.request;
         limit_ = r_.context_limit();
-        if (q.checked) {  // checked on the reader at arrival
-            prompt_ = q.checked->ids;
-            r_.timings.tokenize_ms = q.checked->tokenize_ms;
+        if (q.compiled) {  // checked, and compiled with grammar, on the reader at arrival
+            prompt_ = q.compiled->ids;
+            if (q.compiled->grammar) {
+                matcher_.emplace(*q.compiled->grammar);
+            }
+            r_.timings.tokenize_ms = q.compiled->tokenize_ms;
+            r_.timings.grammar_ms = q.compiled->grammar_ms;
         } else {
             PromptCheck check = check_prompt(q.prompt, r_.codec, r_.info, limit_);
             r_.timings.tokenize_ms = check.tokenize_ms;
@@ -53,9 +57,17 @@ public:
         }
         const auto n = static_cast<std::int64_t>(prompt_.size());
         r_.prompt_tokens = n;
-        if (q.grammar) {  // read before `ready`: refused at admission, before any step (§ Grammars)
-            r_.refuse({.code = protocol::ErrorCode::unsupported_grammar, .message = std::string(no_grammar_support)});
-            return false;
+        if (q.grammar && !q.compiled) {  // read before `ready`: compiled at admission, before any step (§ Grammars)
+            GrammarCheck g = check_grammar(*q.grammar, r_.vocabulary, r_.info.masked_sampling);
+            r_.timings.grammar_ms = g.ms;
+            if (!g.grammar) {
+                r_.refuse({.code = protocol::ErrorCode::unsupported_grammar, .message = std::move(g.refusal)});
+                return false;
+            }
+            matcher_.emplace(*g.grammar);
+        }
+        if (matcher_) {
+            bits_.assign(r_.vocabulary.words(), 0);
         }
 
         sampling_ = q.sampling;
@@ -121,11 +133,28 @@ public:
         }
     }
 
-    std::optional<std::pair<Sampling, std::uint64_t>> sample() const override {
+    std::optional<SampleWant> sample() override {
         if (state_ != State::sample) {
             return std::nullopt;
         }
-        return std::pair{sampling_, static_cast<std::uint64_t>(r_.completion_tokens)};
+        const SampleWant want{
+            .sampling = sampling_, .step = static_cast<std::uint64_t>(r_.completion_tokens), .allowed = {}};
+        if (!matcher_) {
+            return want;
+        }
+        // The EOS rule (§ Grammars): the engine owns EOS's bit, set in an accepting state or when nothing else is
+        // allowed (forced).
+        const auto t0 = Clock::now();
+        matcher_->mask(bits_);
+        const auto eos = static_cast<std::size_t>(r_.info.eos);
+        const std::uint64_t eos_bit = std::uint64_t{1} << (eos % 64);
+        bits_[eos / 64] &= ~eos_bit;
+        const bool other = std::any_of(bits_.begin(), bits_.end(), [](std::uint64_t w) { return w != 0; });
+        if (!other || matcher_->accepting()) {
+            bits_[eos / 64] |= eos_bit;
+        }
+        r_.timings.mask_ms += ms_between(t0, Clock::now());
+        return SampleWant{.sampling = want.sampling, .step = want.step, .allowed = bits_};
     }
 
     void after_step(std::optional<std::int32_t> sampled) override {
@@ -135,6 +164,9 @@ public:
         }
         const Request& q = r_.request;
         const std::int32_t id = *sampled;
+        if (matcher_) {
+            advance(id);
+        }
         previous_ = id;
         const bool special = r_.codec.is_special(id);
         std::string piece = decoder_->push(id);
@@ -171,6 +203,21 @@ public:
     }
 
 private:
+    // The matcher past the sampled id; a masked or unaccepted id is the backend's fault (the failure path).
+    void advance(std::int32_t id) {
+        const auto t0 = Clock::now();
+        const auto i = static_cast<std::size_t>(id);
+        if (id < 0 || i / 64 >= bits_.size() || (bits_[i / 64] >> (i % 64) & 1U) == 0) {
+            throw std::logic_error(
+                "generate " + r_.request.id + ": the backend sampled masked id " + std::to_string(id));
+        }
+        if (id != r_.info.eos && !matcher_->accept(id)) {
+            throw std::logic_error(
+                "generate " + r_.request.id + ": the grammar does not accept sampled id " + std::to_string(id));
+        }
+        r_.timings.mask_ms += ms_between(t0, Clock::now());
+    }
+
     void progress() {
         r_.publish({protocol::ProgressEvent{
             .id = r_.request.id, .prompt_tokens = r_.prompt_tokens, .prefilled = static_cast<std::int64_t>(fed_)}});
@@ -190,6 +237,8 @@ private:
     std::optional<protocol::StopMatcher> stop_;  // built in start()
     std::int32_t previous_ = 0;
     Clock::time_point decode_start_, last_event_;
+    std::optional<grammar::Matcher> matcher_;  // with a grammar
+    std::vector<std::uint64_t> bits_;          // its mask, then the EOS rule
 };
 
 }  // namespace

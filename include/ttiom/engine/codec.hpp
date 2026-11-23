@@ -34,6 +34,9 @@ public:
     virtual std::optional<std::int32_t> special(std::string_view text) const = 0;
     // std::out_of_range outside the vocabulary.
     virtual bool is_special(std::int32_t id) const = 0;
+    // The bytes the id stands for (possibly partial UTF-8), a special token's text; std::out_of_range outside the
+    // vocabulary.
+    virtual std::string token_bytes(std::int32_t id) const = 0;
     virtual std::unique_ptr<PieceDecoder> decoder() const = 0;
 };
 
@@ -47,6 +50,7 @@ public:
     std::vector<std::int32_t> encode_plain(std::string_view text) const override;
     std::optional<std::int32_t> special(std::string_view text) const override;
     bool is_special(std::int32_t id) const override;
+    std::string token_bytes(std::int32_t id) const override;
     std::unique_ptr<PieceDecoder> decoder() const override;
 };
 
@@ -58,6 +62,7 @@ public:
     std::vector<std::int32_t> encode_plain(std::string_view text) const override;
     std::optional<std::int32_t> special(std::string_view text) const override;  // an added token of either type
     bool is_special(std::int32_t id) const override;                            // Tokenizer::is_added
+    std::string token_bytes(std::int32_t id) const override;                    // Tokenizer::token_bytes
     std::unique_ptr<PieceDecoder> decoder() const override;
 
 private:

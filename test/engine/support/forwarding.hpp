@@ -51,6 +51,7 @@ public:
     std::vector<std::int32_t> encode_plain(std::string_view text) const override { return bytes_.encode_plain(text); }
     std::optional<std::int32_t> special(std::string_view text) const override { return bytes_.special(text); }
     bool is_special(std::int32_t id) const override { return bytes_.is_special(id); }
+    std::string token_bytes(std::int32_t id) const override { return bytes_.token_bytes(id); }
     std::unique_ptr<ttiom::engine::PieceDecoder> decoder() const override { return bytes_.decoder(); }
 
     // True once an encode is blocked on the marker; false after the timeout.
@@ -94,11 +95,13 @@ public:
     const ttiom::engine::Codec* codec_override = nullptr;
     std::optional<std::int32_t> info_sessions;
     std::optional<std::int64_t> info_max_context;
+    std::optional<bool> info_masked_sampling;
 
     ttiom::engine::ModelInfo info() const override {
         ttiom::engine::ModelInfo i = fake_.info();
         i.sessions = info_sessions.value_or(i.sessions);
         i.max_context = info_max_context.value_or(i.max_context);
+        i.masked_sampling = info_masked_sampling.value_or(i.masked_sampling);
         return i;
     }
     const ttiom::engine::Codec& codec() const override {

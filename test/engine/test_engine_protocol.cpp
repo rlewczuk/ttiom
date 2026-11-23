@@ -26,6 +26,7 @@
 #include "support/engine_harness.hpp"
 #include "engine/prompt_check.hpp"
 #include "support/forwarding.hpp"
+#include "support/grammar.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/fake_backend.hpp"
@@ -34,8 +35,10 @@
 using nlohmann::json;
 using ttiom::engine::detail::check_prompt;
 using ttiom::engine::detail::PromptCheck;
+using ttiom::test::engine::check_refusal;
 using ttiom::test::engine::EngineHarness;
 using ttiom::test::engine::Forwarding;
+using ttiom::test::engine::grammar_refusal;
 using ttiom::test::engine::TestCodec;
 using Lines = std::vector<json>;
 
@@ -102,43 +105,8 @@ void check_exceeded(const Lines& finals, std::int64_t n, std::int64_t limit = 64
         "prompt: " + std::to_string(n) + " tokens reach the context of " + std::to_string(limit));
 }
 
-// One unsupported_grammar refusal of § Grammars: final error only, prompt_tokens n, every timing but tokenize_ms 0, and
-// no progress, token, stderr error or diag with its id.
-void check_refused(const Lines& out, const Lines& err, const std::string& id, std::int64_t n) {
-    CAPTURE(id);
-    const Lines finals = of(out, "final", id);
-    REQUIRE(finals.size() == 1);
-    const json& f = finals[0];
-    CHECK(f.at("finish_reason") == "error");
-    CHECK(f.at("error").at("code") == "unsupported_grammar");
-    CHECK(f.at("error").at("message") == "grammar: this engine supports no grammar");
-    CHECK(f.at("prompt_tokens") == n);
-    CHECK(f.at("completion_tokens") == 0);
-    const json& t = f.at("timings");
-    CHECK(t.at("tokenize_ms").get<double>() >= 0.0);
-    for (const char* k :
-         {"queue_ms",
-          "prefill_ms",
-          "decode_ms",
-          "score_ms",
-          "prefill_tok_s",
-          "decode_tok_s",
-          "grammar_ms",
-          "mask_ms"}) {
-        CAPTURE(k);
-        CHECK(t.at(k) == 0.0);
-    }
-    for (const auto& [phase, p] : t.at("breakdown").items()) {
-        CAPTURE(phase);
-        CHECK(p.at("steps") == 0);
-        CHECK(p.at("total_ms") == 0.0);
-    }
-    CHECK(f.at("stats").at("routed_picks") == 0);
-    CHECK(of(out, "progress", id).empty());
-    CHECK(of(out, "token", id).empty());
-    CHECK(of(err, "error", id).empty());
-    CHECK(of(err, "diag", id).empty());
-}
+// A grammar GRAMMAR refuses.
+const std::string bad_grammar = "not a grammar";
 
 // Forwarding at any session count, recording the threads of its prefill and window calls: the Step Thread's.
 class StepThreads final : public Forwarding {
@@ -738,7 +706,7 @@ TEST_SUITE("protocol") {
         EngineHarness h({"context_length=64", "log.level=info"});
         h.start();
         REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "ready").empty(); }));
-        const std::string grammar = "root ::= \"a\"";
+        const std::string grammar = bad_grammar;
         std::string all;
         for (const json& l :
              {gen("g", {{"text", "hello"}, {"seed", 7}, {"grammar", grammar}}),
@@ -757,7 +725,7 @@ TEST_SUITE("protocol") {
         CHECK(g[0].at("seed") == 7);
         CHECK(g[1].at("finish_reason") == "length");    // served: the refusal left its id free
         REQUIRE(of(out, "progress", "g").size() >= 1);  // the served one's
-        check_refused({g[0]}, {}, "g", 5);
+        check_refusal({g[0]}, {}, "g", 5, grammar_refusal(bad_grammar));
         CHECK(of(err, "error", "g").empty());
         // The prompt checks come first, written as admission writes them.
         check_exceeded(of(out, "final", "long"), 64);
@@ -779,14 +747,14 @@ TEST_SUITE("protocol") {
         "grammar read before ready: refused at admission after its prompt checks, no step, no progress, no diag") {
         EngineHarness h({"context_length=64", "log.level=info"});
         REQUIRE(h.queue(
-            {gen("r", {{"text", "hello"}, {"grammar", "root ::= \"a\""}, {"seed", 3}}),
+            {gen("r", {{"text", "hello"}, {"grammar", bad_grammar}, {"seed", 3}}),
              gen("long", {{"text", std::string(64, 'a')}, {"grammar", "root ::= \"a\""}}),
              gen("n", {{"text", "hi"}, {"max_tokens", 1}})}));
         h.close();
         h.start();
         CHECK(h.join() == 0);
         const Lines out = h.out().lines(), err = h.err().lines();
-        check_refused(out, err, "r", 5);
+        check_refusal(out, err, "r", 5, grammar_refusal(bad_grammar), true);
         CHECK(of(out, "final", "r").at(0).at("seed") == 3);
         check_exceeded(of(out, "final", "long"), 64);
         CHECK(of(out, "final", "n").at(0).at("finish_reason") == "length");
@@ -800,7 +768,7 @@ TEST_SUITE("protocol") {
         h.send(gen("A", {{"text", "hi"}, {"max_tokens", 1}}));
         REQUIRE(poll([&] { return h.fake().record().steps >= 1; }));  // inside A's first step
         const auto sent = std::chrono::steady_clock::now();
-        h.send(gen("r", {{"text", "hello"}, {"grammar", "root ::= .*"}}));
+        h.send(gen("r", {{"text", "hello"}, {"grammar", bad_grammar}}));
         REQUIRE(h.out().wait_for([](const Lines& l) { return !of(l, "final", "r").empty(); }));
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - sent).count();
         MESSAGE("refusal " << s << " s after its line");
@@ -809,6 +777,6 @@ TEST_SUITE("protocol") {
         h.send(json{{"type", "cancel"}, {"id", "A"}});
         h.close();
         CHECK(h.join() == 0);
-        check_refused(h.out().lines(), h.err().lines(), "r", 5);
+        check_refusal(h.out().lines(), h.err().lines(), "r", 5, grammar_refusal(bad_grammar));
     }
 }

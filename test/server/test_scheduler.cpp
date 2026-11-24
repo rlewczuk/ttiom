@@ -181,7 +181,8 @@ public:
         return r;
     }
     // Until pred() holds; REQUIREd within the timeout.
-    static void until(const std::function<bool()>& pred, std::chrono::duration<double> timeout, const char* what) {
+    static void until(
+        const std::function<bool()>& pred, std::chrono::duration<double> timeout, const std::string& what) {
         const auto deadline = Clock::now() + slack(timeout);
         while (!pred()) {
             REQUIRE_MESSAGE(Clock::now() < deadline, what);
@@ -189,7 +190,10 @@ public:
         }
     }
     void wait_sent(const std::string& type, const std::string& text, std::size_t n = 1) {
-        until([&] { return sent(type, text).size() >= n; }, 5s, "the engine did not get the line");
+        until(
+            [&] { return sent(type, text).size() >= n; },
+            5s,
+            "the engine did not get " + type + " " + text + " x" + std::to_string(n));
     }
     std::string boot_file() { return dir_.path("boot"); }
     std::string log_text() { return buf_.text(); }
@@ -302,6 +306,11 @@ std::vector<std::string> names(const std::vector<Got>& g) {
         r.emplace_back(x.name());
     }
     return r;
+}
+// Whether g has an event named name. A Request's last event can't stand for "it got there": the keep-alives
+// follow on their own grid from arrival.
+bool has(const std::vector<Got>& g, const char* name) {
+    return std::any_of(g.begin(), g.end(), [&](const Got& x) { return std::string(x.name()) == name; });
 }
 const Failure* failure_of(const Got& g) { return std::get_if<Failure>(&g.event); }
 const p::FinalEvent* final_of(const Got& g) { return std::get_if<p::FinalEvent>(&g.event); }
@@ -567,15 +576,13 @@ TEST_SUITE("scheduler") {
                 {"when", {{"contains", "hold"}}}, {"actions", {{{"at", "admission"}, {"hang", {{"scope", "step"}}}}}}};
             Bench b({"sessions=2", "BOOT", script({{"boots", {{{"rules", {hang}}}, json::object()}}})});
             b.ready();
+            // B and C only after A's progress: the fake writes it and freezes the step in one stretch, so B can't
+            // be admitted alongside A.
             Consumer a(b.sched(), "hold A");
-            b.wait_sent("generate", "hold");
+            Bench::until([&] { return has(a.got(), "progress"); }, 5s, "A not admitted");
             Consumer bb(b.sched(), "beta B");
             Consumer c(b.sched(), "gamma C");
             b.wait_sent("generate", "beta");
-            Bench::until(
-                [&] { return !a.got().empty() && std::string(a.got().back().name()) == "progress"; },
-                5s,
-                "A not admitted");
             ::kill(b.sup().pid(), SIGKILL);
             const auto ga = a.wait();
             const Failure* fa = failure_of(ga.back());
@@ -616,20 +623,15 @@ TEST_SUITE("scheduler") {
                  "BOOT",
                  script({{"boots", {{{"rules", {hang}}}, {{"rules", {hang_b1}}}, json::object()}}})});
             b.ready();
+            // b1 and b2 only after A's progress, as above: neither is admitted in boot 0.
             Consumer a(b.sched(), "hold A");
-            b.wait_sent("generate", "hold");
+            Bench::until([&] { return has(a.got(), "progress"); }, 5s, "A not admitted");
             Consumer b1(b.sched(), "b1"), b2(b.sched(), "b2");
             b.wait_sent("generate", "b2");
-            Bench::until(
-                [&] { return !a.got().empty() && std::string(a.got().back().name()) == "progress"; },
-                5s,
-                "A not admitted");
+            CHECK(!has(b1.got(), "progress"));
             ::kill(b.sup().pid(), SIGKILL);
             b.wait_sent("generate", "b2", 2);
-            Bench::until(
-                [&] { return !b1.got().empty() && std::string(b1.got().back().name()) == "progress"; },
-                5s,
-                "B1 not admitted");
+            Bench::until([&] { return has(b1.got(), "progress"); }, 5s, "B1 not admitted");
             ::kill(b.sup().pid(), SIGKILL);
             for (Consumer* x : {&a, &b1, &b2}) {
                 const auto g = x->wait();
@@ -637,6 +639,8 @@ TEST_SUITE("scheduler") {
                 REQUIRE(f != nullptr);
                 CHECK(f->kind == Failure::Kind::engine_restarting);
             }
+            // b2 was killed before its progress both times.
+            CHECK(!has(b2.got(), "progress"));
             CHECK(b.sent("generate", "b2").size() == 2);
         }
     }

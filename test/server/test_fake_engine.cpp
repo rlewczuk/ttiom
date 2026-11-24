@@ -847,6 +847,21 @@ TEST_SUITE("fake_engine") {
         }
     }
 
+    TEST_CASE("actions: at admission run before the next admission") {
+        // a and b in one read, so one admit() takes both: a's hang must stop b's admission.
+        const json rule = {
+            {"when", {{"contains", "hold"}}},
+            {"actions", json::array({{{"at", "admission"}, {"hang", {{"scope", "step"}}}}})}};
+        Fake f({set_script({{"rules", json::array({rule})}}), "sessions=2"});
+        f.wait(Stream::err, "ready");
+        f.send_raw(generate("a", "hold").dump() + "\n" + generate("b", "hi").dump() + "\n");
+        f.wait(Stream::out, "progress", "a");
+        const Run r = f.finish({}, Clock::now() + 300ms);
+        CHECK(r.f.killed);
+        CHECK(r.of(Stream::out, "progress", "a").size() == 1);
+        CHECK(r.of(Stream::out, "progress", "b").empty());
+    }
+
     TEST_CASE("actions: emit an error without id, raw on stdout") {
         const json error_line = {{"type", "error"}, {"t", 1.5}, {"code", "bad_json"}, {"message", "desync"}};
         const json rule = {

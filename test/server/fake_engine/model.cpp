@@ -804,6 +804,13 @@ private:
             r.chunk_ms = static_cast<double>(prefill_ms) / static_cast<double>(r.chunks);
             out_.event(p::ProgressEvent{.id = r.q.id, .prompt_tokens = n, .prefilled = 0});
             queue_actions(r, Action::At::admission, 0);
+            // At admission is right after the admission progress, so before the next admission: a hang there stops
+            // the requests read with this one. A sleep leaves the rest to advance().
+            while (!r.actions.empty() && !frozen_ && Clock::now() >= r.due) {
+                const Action* a = r.actions.front();
+                r.actions.pop_front();
+                run_action(r, *a);
+            }
             boundary(r);
             if (frozen_) {
                 return;

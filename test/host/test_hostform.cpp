@@ -422,22 +422,37 @@ TEST_SUITE("hostform") {
         std::vector<float> y(static_cast<std::size_t>(b.n_rows) * th::hidden);
         k->start(layer, b.x, b.n_rows, one, y, -1, {});
         CHECK(k->wait().starved.count() == 0);  // resident: never all idle long enough to count much
-        th::Slots slots = slots_of(layer);
-        const auto picks = th::split_picks(one, slots, {6});
-        constexpr auto late = std::chrono::milliseconds(50);
-        std::thread lander([&] {
-            std::this_thread::sleep_for(late);
-            slots.land(6, 6);
-        });
-        k->start(layer, b.x, b.n_rows, picks, y, -1, {});
-        const JobTimes t = k->wait();
-        lander.join();
-        const double ms = std::chrono::duration<double, std::milli>(t.starved).count();
-        const double wall = std::chrono::duration<double, std::milli>(t.done - t.start).count();
-        CHECK(ms > 45.0);  // the 50 ms wait less the quantize
-        // ≈ 50 ms; a loaded or sanitized pool can be slow to claim after the landing (72.6 ms under TSan at load 46),
-        // but the stall never exceeds the job.
-        CHECK(ms < std::max(55.0, wall));
+        // The stall is counted only once all 14 claim loops are idle, so a pinned worker descheduled or woken late
+        // under load takes its late entry off (43.2 ms of 50 at load 45-87, 0 at times with a busy loop on every
+        // CPU). The bound is relative to the measured wait, and a try whose count a late worker cut retries with a
+        // longer wait: a stall that is never counted fails every try.
+        double ms = 0;
+        double waited = 0;
+        for (const int late_ms : {50, 150, 450}) {
+            th::Slots slots = slots_of(layer);
+            const auto picks = th::split_picks(one, slots, {6});
+            std::chrono::steady_clock::time_point landed_at;  // read after the join
+            std::thread lander([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(late_ms));
+                landed_at = std::chrono::steady_clock::now();
+                slots.land(6, 6);
+            });
+            k->start(layer, b.x, b.n_rows, picks, y, -1, {});
+            const JobTimes t = k->wait();
+            lander.join();
+            ms = std::chrono::duration<double, std::milli>(t.starved).count();
+            const double wall = std::chrono::duration<double, std::milli>(t.done - t.start).count();
+            // No resident unit: resident_done is the first claim-loop entry after the quantize.
+            waited = std::chrono::duration<double, std::milli>(landed_at - t.resident_done).count();
+            REQUIRE(waited > 0.5 * late_ms);  // the quantize ended well before the landing
+            // ≈ the wait; a loaded or sanitized pool can be slow to claim after the landing (72.6 ms of 50 under TSan
+            // at load 46), but the stall never exceeds the job.
+            CHECK(ms < std::max(55.0, wall));
+            if (ms > 0.5 * waited) {
+                break;
+            }
+        }
+        CHECK(ms > 0.5 * waited);  // the stall waiting for the landing is counted
     }
 
     TEST_CASE("start refuses each invalid WaveReads before writing y") {

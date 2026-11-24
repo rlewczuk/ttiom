@@ -7,8 +7,8 @@
 # (transients.hpp), HARNESS's golden hooks and drivers
 # (ref_hooks.hpp, drivers.hpp) over TESTKIT's readers, BLOCKS-ENTRY's
 # padding hooks (padding_hooks.hpp), the model benchmarks' 40-layer stack
-# (model_stack.hpp), and ROWS' plans over several Sessions and their runs alone
-# (sessions.hpp).
+# (model_stack.hpp), ROWS' plans over several Sessions and their runs alone
+# (sessions.hpp), and the Prefill Sweep's fake hooks (sweep_hooks.hpp).
 
 add_library(ttiom_dense_test_support STATIC
         alloc_check.cpp
@@ -29,6 +29,8 @@ add_library(ttiom_dense_test_support STATIC
         replay_check.hpp
         sessions.cpp
         sessions.hpp
+        sweep_hooks.cpp
+        sweep_hooks.hpp
         threads.cpp
         threads.hpp
         transients.cpp

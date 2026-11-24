@@ -158,6 +158,80 @@ TEST_CASE("open's first check refuses a Config or a model DENSE does not run") {
     CHECK_THROWS_AS(check_open(Config{}, dim), std::invalid_argument);
 }
 
+TEST_CASE("open's first check: sweep_tokens 0 or a multiple of chunk_tokens, above it only past 32-row chunks") {
+    const ModelArgs args = ModelArgs::parse(kModelConfigJson);
+    CHECK(Config{}.sweep_tokens == 0);
+    CHECK(ttiom::dense::sweep_rows(Config{}) == 2'048);
+    CHECK(ttiom::dense::sweep_rows(Config{.chunk_tokens = 128, .sweep_tokens = 512}) == 512);
+    for (const Config& c : {
+             Config{.chunk_tokens = 128, .sweep_tokens = 128},
+             Config{.chunk_tokens = 128, .sweep_tokens = 512},
+             Config{.chunk_tokens = 2'048, .sweep_tokens = 32'768},
+             Config{.context_length = 16, .chunk_tokens = 32, .sweep_tokens = 32},
+         }) {
+        CAPTURE(c.chunk_tokens);
+        CAPTURE(c.sweep_tokens);
+        CHECK_NOTHROW(check_open(c, args));
+    }
+    for (const Config& c : {
+             Config{.chunk_tokens = 128, .sweep_tokens = 64},                          // below the chunk
+             Config{.chunk_tokens = 128, .sweep_tokens = 320},                         // not a multiple
+             Config{.chunk_tokens = 128, .sweep_tokens = -128},                        // negative
+             Config{.chunk_tokens = 32, .sweep_tokens = 64},                           // a sweep needs the chunk shape
+             Config{.context_length = 256, .chunk_tokens = 128, .sweep_tokens = 512},  // past the context
+         }) {
+        CAPTURE(c.chunk_tokens);
+        CAPTURE(c.sweep_tokens);
+        CHECK_THROWS_AS(check_open(c, args), std::invalid_argument);
+    }
+}
+
+namespace {
+
+// Hooks that override only what a chunk-step hook overrides.
+struct PlainMoe : ttiom::dense::MoeHook {
+    void route(const ttiom::dense::MoeInput&) override {}
+    void hot(const ttiom::dense::MoeDeviceInput&) override {}
+    void cold(const ttiom::dense::MoeInput&) override {}
+    void combine(const ttiom::dense::MoeDeviceInput&, ttnn::Tensor&) override {}
+};
+struct PlainEngram : ttiom::dense::EngramHook {
+    std::vector<std::pair<std::size_t, int>> uploads;  // (Step rows, layer)
+    void upload(const ttiom::dense::Step& step, int layer) override { uploads.emplace_back(step.tokens.size(), layer); }
+    void add(int, ttnn::Tensor&) override {}
+};
+
+}  // namespace
+
+TEST_CASE("Hook defaults: cold_sum throws, the row-range upload forwards a whole Step and throws for a part") {
+    using ttiom::dense::Mode;
+    using ttiom::dense::MoeInput;
+    using ttiom::dense::Step;
+    const std::vector<std::int32_t> tokens(300, 7);
+    const Step step{.mode = Mode::Prefill, .tokens = tokens, .start_pos = 0, .logits = ttiom::dense::Logits::None};
+    PlainMoe moe;
+    const MoeInput in{
+        .step = step,
+        .layer = 3,
+        .rows = 128,
+        .k = 6,
+        .picks = {},
+        .weights = {},
+        .x_host = {},
+        .chunk = 1,
+        .chunks = 3,
+        .first_row = 128};
+    CHECK(MoeInput{.step = step, .layer = 0, .rows = 1, .k = 6, .picks = {}, .weights = {}, .x_host = {}}.chunks == 1);
+    CHECK_THROWS_AS(moe.cold_sum(in), std::logic_error);
+    PlainEngram plain;
+    ttiom::dense::EngramHook& engram = plain;  // as DENSE calls it: PlainEngram's upload hides the overload
+    engram.upload(step, 1, 0, 300);
+    CHECK(plain.uploads == std::vector<std::pair<std::size_t, int>>{{300, 1}});
+    CHECK_THROWS_AS(engram.upload(step, 14, 128, 128), std::logic_error);
+    CHECK_THROWS_AS(engram.upload(step, 14, 0, 128), std::logic_error);
+    CHECK(plain.uploads.size() == 1);
+}
+
 TEST_CASE("open's first check: sessions outside [1, 32] throw, 2 to 32 pass") {
     const ModelArgs args = ModelArgs::parse(kModelConfigJson);
     CHECK(Config{}.sessions == 1);

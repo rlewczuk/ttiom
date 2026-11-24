@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -21,6 +22,7 @@
 #include <tt-metalium/buffer.hpp>
 #include <tt-metalium/distributed.hpp>
 #include <tt-metalium/mesh_device.hpp>
+#include <ttnn/operations/data_movement/copy/copy.hpp>
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "dense/buffers.hpp"
@@ -43,6 +45,21 @@
 #include "dense/weights.hpp"
 
 namespace ttiom::dense {
+
+void MoeHook::cold_sum(const MoeInput& in) {
+    throw std::logic_error(
+        "MoeHook::cold_sum: this hook runs no Prefill Sweep (layer " + std::to_string(in.layer) + ", chunk " +
+        std::to_string(in.chunk) + " of " + std::to_string(in.chunks) + ")");
+}
+
+void EngramHook::upload_rows(const Step& step, int layer, int first_row, int rows) {
+    if (first_row != 0 || static_cast<std::size_t>(rows) != step.tokens.size()) {
+        throw std::logic_error(
+            "EngramHook::upload: this hook uploads whole Steps only, not rows " + std::to_string(first_row) + " .. " +
+            std::to_string(first_row + rows - 1) + " of " + std::to_string(step.tokens.size()));
+    }
+    upload(step, layer);
+}
 
 namespace {
 
@@ -134,6 +151,9 @@ struct Shape {
     std::vector<float> weights;
     std::vector<std::int32_t> alternates;  // rows × Config::alternates
     std::vector<float> alternate_weights;
+    // A Prefill Sweep's per-chunk host tables (docs/architecture.md § 3.2): their non-blocking writes read them, so
+    // they live until the next sweep rewrites them, after its blocking readbacks.
+    std::vector<HostStepTables> sweep_tables;
 };
 
 struct Runtime {
@@ -170,17 +190,33 @@ struct Runtime {
     std::vector<std::uint8_t> last_logit_rows;
     Step last_step{};
     Shape* last_shape = nullptr;
+    int last_first_row = 0;  // the row of last_step where last_shape's tables start: a sweep's last chunk's
     bool replay_on = true;
+    // The Prefill Sweep's chunk whose tensor set is bound, of `chunks` (1 outside a sweep): the device phases' chunk
+    // and the carry copies' switch.
+    int chunk = 0, chunks = 1;
     Traces traces{device};  // last: its destructor releases the traces before any buffer goes
 
     Shape& shape(int R);
     bool runs(int layer) const { return sink == nullptr || sink->runs_layer(layer); }
+    // A layer whose stages leave `streams` as it is, so `streams` carries a chunk's rows to the next layer
+    // (docs/architecture.md § 4.4 Carry layers): an identity layer or one the point sink skips.
+    bool carry(int layer) const { return !runs(layer) || !choice.layer(layer); }
     bool engram_layer(int layer) const {
         return engram != nullptr && std::find(args.engram_layer_ids.begin(), args.engram_layer_ids.end(), layer) !=
                                         args.engram_layer_ids.end();
     }
 
     void run(const Step&);
+    // A Step of more than R rows (docs/architecture.md § 3.2 Prefill Sweep), after run's begins.
+    void sweep(const Step&, Shape&, bool ring, int chunk_session);
+    void run_segment(Shape&, SegmentId, bool replay);
+    // The host routing of the `rows` staged rows into the shape's picks, weights and alternates.
+    void route_rows(Shape&, int layer, int rows);
+    // Layer `layer`'s MoeInput of `rows` rows from the shape's host buffers: with picks, weights, alternates and the
+    // staged x rows when `picked`, else empty ones (a sweep's cold_sum); chunk, chunks and first_row as MoeInput's.
+    MoeInput moe_input(
+        const Step&, Shape&, int layer, int rows, bool picked = true, int chunk = 0, int chunks = 1, int first_row = 0);
     void reset(int s);
     void write_e0(Shape&, std::span<const std::int32_t> tokens);
     void read_staging(Shape&, int rows);
@@ -249,6 +285,11 @@ Runtime::Runtime(
             }
         }
     });
+    // The Prefill Sweep's store (docs/architecture.md § 4.4): W_max − 1 more chunk sets, before the hooks' prepare so
+    // that MOE's "auto" budget sees them.
+    report.sweep_store = measure(device, [&] {
+        shape(config.chunk_tokens).buffers.add_chunk_sets((sweep_rows(config) / config.chunk_tokens) - 1);
+    });
 
     context.emplace(Context{
         .device = device,
@@ -270,7 +311,8 @@ Runtime::Runtime(
                     throw std::out_of_range("upload_sharded: the Device Pack has no tensor " + std::string(name));
                 }
                 return upload_sharded(device, pack, *t);
-            }});
+            },
+        .sweep_tokens = sweep_rows(config)});
     if (engram != nullptr) {
         report.hooks.emplace_back("engram", measure(device, [&] { engram->prepare(*context); }));
     }
@@ -394,7 +436,7 @@ void Runtime::ffn_post(Shape& s, int layer) {
     Buffers& b = s.buffers;
     {
         ZoneScopedN("ttiom.stage.moe_combine");
-        moe.combine(MoeDeviceInput{.layer = layer, .x_fp8 = b.x_fp8}, b.moe_out);
+        moe.combine(MoeDeviceInput{.layer = layer, .x_fp8 = b.x_fp8, .chunk = chunk}, b.moe_out);
     }
     s.env.point("routed.out", layer, b.moe_out);
     if (runs(layer)) {
@@ -406,6 +448,9 @@ void Runtime::ffn_post(Shape& s, int layer) {
             ZoneScopedN("ttiom.stage.ffn_hc_post");
             s.stages.ffn_hc_post(layer).run(layer);
         }
+    }
+    if (chunks > 1 && carry(layer)) {
+        ttnn::copy(b.streams_mid, b.streams);  // the chunk's rows, parked at the end of its segment A
     }
     s.env.point("out", layer, b.streams);
 }
@@ -420,7 +465,7 @@ void Runtime::segment_a(Shape& s, int layer) {
     } else {
         ffn_post(s, layer - 1);
     }
-    if (engram_layer(layer)) {
+    if (engram != nullptr && engram_layer(layer)) {  // engram_layer checks it too; the analyzer loses that
         s.env.point("engram.in", layer, b.streams);
         {
             ZoneScopedN("ttiom.stage.engram");
@@ -446,6 +491,10 @@ void Runtime::segment_a(Shape& s, int layer) {
             s.stages.router(layer).run(layer);
         }
     }
+    if (chunks > 1 && carry(layer)) {
+        // The next chunk's segment A rewrites `streams`; no stage of a carry layer writes streams_mid (§ 4.4).
+        ttnn::copy(b.streams, b.streams_mid);
+    }
 }
 
 void Runtime::segment_b(Shape& s, int layer) {
@@ -457,7 +506,7 @@ void Runtime::segment_b(Shape& s, int layer) {
     }
     {
         ZoneScopedN("ttiom.stage.moe_hot");
-        moe.hot(MoeDeviceInput{.layer = layer, .x_fp8 = s.buffers.x_fp8});
+        moe.hot(MoeDeviceInput{.layer = layer, .x_fp8 = s.buffers.x_fp8, .chunk = chunk});
     }
 }
 
@@ -507,110 +556,50 @@ void Runtime::run(const Step& step) {
     }
     moe.begin(step);
 
-    {
-        const perf::Scope upload(bd, perf::Part::sync);
+    last_first_row = 0;
+    if (rows > R) {
+        sweep(step, s, ring, chunk_session);
+    } else {
+        {
+            const perf::Scope upload(bd, perf::Part::sync);
+            if (ring) {
+                write_ring_tables(positions[static_cast<std::size_t>(chunk_session)], rows);
+            }
+            s.host_tables = compute_step_tables(layers, step, R);
+            perf::count_writes(bd, perf::Write::p, s.tables.write(s.host_tables));
+            write_e0(s, step.tokens);
+        }
+        s.env.point("embed", -1, s.buffers.embed_rows);
+        s.env.kv.chunk_session = chunk_session;
         if (ring) {
-            write_ring_tables(positions[static_cast<std::size_t>(chunk_session)], rows);
+            copy_into_chunk_ring(layers, kv, chunk_session);
         }
-        s.host_tables = compute_step_tables(layers, step, R);
-        perf::count_writes(bd, perf::Write::p, s.tables.write(s.host_tables));
-        write_e0(s, step.tokens);
-    }
-    s.env.point("embed", -1, s.buffers.embed_rows);
-    s.env.kv.chunk_session = chunk_session;
-    if (ring) {
-        copy_into_chunk_ring(layers, kv, chunk_session);
-    }
 
-    const int k = args.n_activated_experts;
-    const auto picks = std::span<const std::int32_t>(s.picks).first(static_cast<std::size_t>(rows) * k);
-    const auto weights_ = std::span<const float>(s.weights).first(picks.size());
-    const std::size_t alts = static_cast<std::size_t>(rows) * static_cast<std::size_t>(config.alternates);
-    const auto x_host = [&s, rows, dim = static_cast<std::size_t>(args.dim)] {
-        const std::size_t n = rows * dim;
-        if (!s.x_host_ready) {
-            for (std::size_t i = 0; i < static_cast<std::size_t>(rows); ++i) {
-                std::memcpy(&s.x_host[i * dim], &s.staging_host[i * s.staging_width], dim * sizeof(bfloat16));
+        // A point sink is the eager mode: its points and runs_layer are host calls inside the segments.
+        const bool replay = replays(R, replay_on, sink != nullptr);
+        for (int layer = 0; layer < args.n_layers; ++layer) {
+            if (engram_layer(layer)) {
+                engram->upload(step, layer);
             }
-            s.x_host_ready = true;
-        }
-        return std::span<const bfloat16>(s.x_host).first(n);
-    };
-    // A point sink is the eager mode: its points and runs_layer are host calls inside the segments.
-    const bool replay = replays(R, replay_on, sink != nullptr);
-    const bool sync_segments = bd != nullptr && bd->sync_segments();
-    auto& queue = device.mesh_command_queue(0);
-    // Under sync_segments a Finish after every segment, its device time per kind and per layer.
-    const auto run_segment = [&](SegmentId id) {
-        const auto t0 = sync_segments ? bd->now() : perf::Breakdown::Clock::time_point{};
-        {
-            const perf::Scope dispatch(bd, perf::Part::dispatch);
-            if (replay) {
-                traces.replay(id);
-                perf::count_replay(bd);
-            } else {
-                segment(s, id);
+            run_segment(s, {.kind = SegmentId::Kind::A, .layer = layer}, replay);
+            if (layer > 0) {
+                perf::mark(bd, layer - 1, perf::Event::a_next_enqueued);
             }
+            read_staging(s, rows);
+            perf::landed(bd, layer);
+            route_rows(s, layer, rows);
+            perf::mark(bd, layer, perf::Event::picks);
+            const MoeInput in = moe_input(step, s, layer, rows);
+            moe.route(in);
+            run_segment(s, {.kind = SegmentId::Kind::B, .layer = layer}, replay);
+            perf::mark(bd, layer, perf::Event::b_enqueued);
+            moe.cold(in);
         }
-        if (!sync_segments) {
-            return;
+        run_segment(s, {.kind = SegmentId::Kind::H, .layer = args.n_layers}, replay);
+        perf::mark(bd, args.n_layers - 1, perf::Event::a_next_enqueued);
+        if (ring) {
+            copy_out_of_chunk_ring(layers, kv, chunk_session);
         }
-        const perf::Part kind = id.kind == SegmentId::Kind::A   ? perf::Part::device_a
-                                : id.kind == SegmentId::Kind::B ? perf::Part::device_b
-                                                                : perf::Part::device_h;
-        {
-            const perf::Scope wait(bd, kind);
-            tt::tt_metal::distributed::Finish(queue);
-        }
-        const double ms = std::chrono::duration<double, std::milli>(bd->now() - t0).count();
-        perf::SegmentTimes& times = bd->segments();
-        switch (id.kind) {
-            case SegmentId::Kind::A: times.a_ms.at(static_cast<std::size_t>(id.layer)) = ms; break;
-            case SegmentId::Kind::B: times.b_ms.at(static_cast<std::size_t>(id.layer)) = ms; break;
-            case SegmentId::Kind::H: times.h_ms = ms; break;
-        }
-    };
-    for (int layer = 0; layer < args.n_layers; ++layer) {
-        if (engram_layer(layer)) {
-            engram->upload(step, layer);
-        }
-        run_segment({.kind = SegmentId::Kind::A, .layer = layer});
-        if (layer > 0) {
-            perf::mark(bd, layer - 1, perf::Event::a_next_enqueued);
-        }
-        read_staging(s, rows);
-        perf::landed(bd, layer);
-        {
-            const perf::Scope routing(bd, perf::Part::routing);
-            s.stages.router(layer).pick(
-                layer,
-                std::span<const float>(s.staging_host).first(rows * s.staging_width),
-                rows,
-                std::span(s.picks).first(picks.size()),
-                std::span(s.weights).first(picks.size()),
-                std::span(s.alternates).first(alts),
-                std::span(s.alternate_weights).first(alts));
-        }
-        perf::mark(bd, layer, perf::Event::picks);
-        const MoeInput in{
-            .step = step,
-            .layer = layer,
-            .rows = rows,
-            .k = k,
-            .picks = picks,
-            .weights = weights_,
-            .x_host = x_host,
-            .alternates = std::span<const std::int32_t>(s.alternates).first(alts),
-            .alternate_weights = std::span<const float>(s.alternate_weights).first(alts)};
-        moe.route(in);
-        run_segment({.kind = SegmentId::Kind::B, .layer = layer});
-        perf::mark(bd, layer, perf::Event::b_enqueued);
-        moe.cold(in);
-    }
-    run_segment({.kind = SegmentId::Kind::H, .layer = args.n_layers});
-    perf::mark(bd, args.n_layers - 1, perf::Event::a_next_enqueued);
-    if (ring) {
-        copy_out_of_chunk_ring(layers, kv, chunk_session);
     }
     if (engram != nullptr) {
         engram->end(step);
@@ -635,6 +624,186 @@ void Runtime::run(const Step& step) {
         .modes = last_modes,
         .logit_rows = last_logit_rows};
     last_shape = &s;
+}
+
+// Under sync_segments a Finish after every segment, its device time per kind and per layer.
+void Runtime::run_segment(Shape& s, SegmentId id, bool replay) {
+    perf::Breakdown* bd = config.breakdown;
+    const bool sync_segments = bd != nullptr && bd->sync_segments();
+    const auto t0 = sync_segments ? bd->now() : perf::Breakdown::Clock::time_point{};
+    {
+        const perf::Scope dispatch(bd, perf::Part::dispatch);
+        if (replay) {
+            traces.replay(id);
+            perf::count_replay(bd);
+        } else {
+            segment(s, id);
+        }
+    }
+    if (!sync_segments) {
+        return;
+    }
+    const perf::Part kind = id.kind == SegmentId::Kind::A   ? perf::Part::device_a
+                            : id.kind == SegmentId::Kind::B ? perf::Part::device_b
+                                                            : perf::Part::device_h;
+    {
+        const perf::Scope wait(bd, kind);
+        tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
+    }
+    const double ms = std::chrono::duration<double, std::milli>(bd->now() - t0).count();
+    perf::SegmentTimes& times = bd->segments();
+    switch (id.kind) {
+        case SegmentId::Kind::A: times.a_ms.at(static_cast<std::size_t>(id.layer)) = ms; break;
+        case SegmentId::Kind::B: times.b_ms.at(static_cast<std::size_t>(id.layer)) = ms; break;
+        case SegmentId::Kind::H: times.h_ms = ms; break;
+    }
+}
+
+void Runtime::route_rows(Shape& s, int layer, int rows) {
+    const perf::Scope routing(config.breakdown, perf::Part::routing);
+    const std::size_t p = static_cast<std::size_t>(rows) * static_cast<std::size_t>(args.n_activated_experts);
+    const std::size_t alts = static_cast<std::size_t>(rows) * static_cast<std::size_t>(config.alternates);
+    s.stages.router(layer).pick(
+        layer,
+        std::span<const float>(s.staging_host).first(rows * s.staging_width),
+        rows,
+        std::span(s.picks).first(p),
+        std::span(s.weights).first(p),
+        std::span(s.alternates).first(alts),
+        std::span(s.alternate_weights).first(alts));
+}
+
+MoeInput Runtime::moe_input(
+    const Step& step, Shape& s, int layer, int rows, bool picked, int chunk_, int chunks_, int first_row) {
+    const int k = args.n_activated_experts;
+    const std::size_t p = picked ? static_cast<std::size_t>(rows) * static_cast<std::size_t>(k) : 0;
+    const std::size_t alts = picked ? static_cast<std::size_t>(rows) * static_cast<std::size_t>(config.alternates) : 0;
+    std::function<std::span<const bfloat16>()> x_host;
+    if (picked) {
+        // The staged x rows, copied out of the readback on first use (valid until the next readback).
+        x_host = [&s, rows, dim = static_cast<std::size_t>(args.dim)] {
+            if (!s.x_host_ready) {
+                for (std::size_t i = 0; i < static_cast<std::size_t>(rows); ++i) {
+                    std::memcpy(&s.x_host[i * dim], &s.staging_host[i * s.staging_width], dim * sizeof(bfloat16));
+                }
+                s.x_host_ready = true;
+            }
+            return std::span<const bfloat16>(s.x_host).first(rows * dim);
+        };
+    }
+    return MoeInput{
+        .step = step,
+        .layer = layer,
+        .rows = rows,
+        .k = k,
+        .picks = std::span<const std::int32_t>(s.picks).first(p),
+        .weights = std::span<const float>(s.weights).first(p),
+        .x_host = std::move(x_host),
+        .alternates = std::span<const std::int32_t>(s.alternates).first(alts),
+        .alternate_weights = std::span<const float>(s.alternate_weights).first(alts),
+        .chunk = chunk_,
+        .chunks = chunks_,
+        .first_row = first_row};
+}
+
+// docs/architecture.md § 3.2 Prefill Sweep, steps 1-5: per layer every chunk's tables, E0 or Cold sum, Engram rows,
+// segment A, readback and route; then every chunk's segment B; then the layer's one `cold`. After layer 39 only the
+// last chunk's Cold sum and segment H. Each chunk runs on its own tensor set (§ 4.4), with the host tables, E0 rows
+// and Engram rows of its chunk step.
+void Runtime::sweep(const Step& step, Shape& s, bool ring, int chunk_session) {
+    perf::Breakdown* bd = config.breakdown;
+    const int R = s.R;
+    const int n = static_cast<int>(step.tokens.size());
+    const std::vector<SweepChunk> cut = sweep_chunks(step, R);  // views of `step`: this call only
+    const int W = static_cast<int>(cut.size());
+    if (W > s.buffers.chunk_sets()) {
+        throw std::logic_error(
+            "LayerStack: a sweep of " + std::to_string(W) + " chunks, " + std::to_string(s.buffers.chunk_sets()) +
+            " chunk sets");
+    }
+    {
+        const perf::Scope upload(bd, perf::Part::sync);
+        if (ring) {
+            write_ring_tables(positions[static_cast<std::size_t>(chunk_session)], n);
+        }
+        s.sweep_tables.resize(static_cast<std::size_t>(W));
+        for (int c = 0; c < W; ++c) {
+            s.sweep_tables[static_cast<std::size_t>(c)] =
+                compute_step_tables(layers, cut[static_cast<std::size_t>(c)].step, R);
+        }
+    }
+    s.env.kv.chunk_session = chunk_session;
+    if (ring) {
+        copy_into_chunk_ring(layers, kv, chunk_session);
+    }
+    // Chunk 0's set and no carry copies again when the call ends, by an exception too.
+    struct Unbind {
+        Runtime& r;
+        Shape& s;
+        ~Unbind() {
+            s.buffers.bind_chunk(0);
+            r.chunk = 0;
+            r.chunks = 1;
+        }
+    } unbind{*this, s};
+    chunks = W;
+    const auto bind = [&](int c) {
+        s.buffers.bind_chunk(c);
+        chunk = c;
+        s.env.rows = cut[static_cast<std::size_t>(c)].rows;
+    };
+    // Chunk c's MoeInput: with picks only after its routing, which the next chunk's overwrites.
+    const auto chunk_input = [&](int layer, int c, bool picked) {
+        const SweepChunk& ch = cut[static_cast<std::size_t>(c)];
+        return moe_input(step, s, layer, ch.rows, picked, c, W, ch.first_row);
+    };
+
+    for (int layer = 0; layer < args.n_layers; ++layer) {
+        for (int c = 0; c < W; ++c) {
+            const SweepChunk& ch = cut[static_cast<std::size_t>(c)];
+            bind(c);
+            {
+                const perf::Scope upload(bd, perf::Part::sync);
+                perf::count_writes(bd, perf::Write::p, s.tables.write(s.sweep_tables[static_cast<std::size_t>(c)]));
+                if (layer == 0) {
+                    write_e0(s, ch.step.tokens);
+                }
+            }
+            if (layer == 0) {
+                s.env.point("embed", -1, s.buffers.embed_rows);
+            } else {
+                moe.cold_sum(chunk_input(layer - 1, c, false));
+            }
+            if (engram_layer(layer)) {
+                engram->upload(step, layer, ch.first_row, ch.rows);
+            }
+            run_segment(s, {.kind = SegmentId::Kind::A, .layer = layer}, false);
+            if (layer > 0) {
+                perf::mark(bd, layer - 1, perf::Event::a_next_enqueued);
+            }
+            read_staging(s, ch.rows);
+            perf::landed(bd, layer);
+            route_rows(s, layer, ch.rows);
+            perf::mark(bd, layer, perf::Event::picks);
+            moe.route(chunk_input(layer, c, true));
+        }
+        for (int c = 0; c < W; ++c) {
+            bind(c);
+            run_segment(s, {.kind = SegmentId::Kind::B, .layer = layer}, false);
+        }
+        perf::mark(bd, layer, perf::Event::b_enqueued);
+        moe.cold(chunk_input(layer, W - 1, true));
+    }
+    // The other chunks' layer-39 output reaches nothing: no logits, and attention wrote their KV rows.
+    bind(W - 1);
+    moe.cold_sum(chunk_input(args.n_layers - 1, W - 1, false));
+    run_segment(s, {.kind = SegmentId::Kind::H, .layer = args.n_layers}, false);
+    perf::mark(bd, args.n_layers - 1, perf::Event::a_next_enqueued);
+    if (ring) {
+        copy_out_of_chunk_ring(layers, kv, chunk_session);
+    }
+    s.host_tables = s.sweep_tables.back();  // head_row: the sweep's last row
+    last_first_row = cut.back().first_row;
 }
 
 }  // namespace detail
@@ -688,7 +857,8 @@ std::vector<int32_t> LayerStack::sample(std::span<const RowSample> entries) {
     }
     const auto rows = static_cast<int>(r.last_step.tokens.size());
     const std::vector<std::uint32_t>& head_row = r.last_shape->host_tables.head_row;
-    const auto h_row = static_cast<int>(std::find(head_row.begin(), head_row.end(), 0u) - head_row.begin());
+    const auto h_row =
+        r.last_first_row + static_cast<int>(std::find(head_row.begin(), head_row.end(), 0u) - head_row.begin());
     const SampleReads reads = plan_sample_reads(entries, rows, h_row, r.last_shape->R != kDecodeRows);
     {
         const perf::Scope wait(r.config.breakdown, perf::Part::device_h);
@@ -772,6 +942,23 @@ void check_open(const Config& config, const ModelArgs& args) {
         throw std::invalid_argument(
             "LayerStack: sessions " + std::to_string(config.sessions) + " is outside [1, " +
             std::to_string(kMaxSessions) + "]");
+    }
+    const int sweep = config.sweep_tokens;
+    if (sweep != 0 && (sweep < config.chunk_tokens || sweep % config.chunk_tokens != 0)) {
+        throw std::invalid_argument(
+            "LayerStack: sweep_tokens " + std::to_string(sweep) + " is not 0 or a multiple of chunk_tokens " +
+            std::to_string(config.chunk_tokens) + " of at least it");
+    }
+    if (sweep_rows(config) > config.chunk_tokens && config.chunk_tokens <= kDecodeRows) {
+        // A sweep runs at the chunk shape, which a 32-row chunk_tokens does not have.
+        throw std::invalid_argument(
+            "LayerStack: sweep_tokens " + std::to_string(sweep) + " needs chunk_tokens over 32, not " +
+            std::to_string(config.chunk_tokens));
+    }
+    if (sweep_rows(config) > config.chunk_tokens && sweep_rows(config) > config.context_length) {
+        throw std::invalid_argument(
+            "LayerStack: sweep_tokens " + std::to_string(sweep) + " exceeds context_length " +
+            std::to_string(config.context_length));
     }
     if (config.alternates < 0 || config.alternates > args.n_routed_experts - args.n_activated_experts) {
         throw std::invalid_argument(

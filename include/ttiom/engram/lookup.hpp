@@ -187,6 +187,9 @@ public:
     const Timings& timings() const;
     // SessionHashers::reset; between steps only.
     void reset(int session);
+    // Buffers for steps of up to `rows` rows (at first kChunkRows), so begin allocates nothing below them; they only
+    // grow. Between steps only.
+    void reserve(std::size_t rows);
 
 private:
     friend struct detail::LookupAccess;

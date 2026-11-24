@@ -815,6 +815,91 @@ TEST_CASE("check_step returns R and rejects bad steps") {
     CHECK_THROWS_AS(r_of(Mode::Prefill, 2'048, 0, Logits::All), std::invalid_argument);
 }
 
+TEST_CASE("check_step rule 4: a prefill Step of one Session has up to sweep_tokens rows, at the chunk shape") {
+    const Config config{.context_length = 8'192, .chunk_tokens = 128, .sweep_tokens = 512};
+    const int vocab = 129'280;
+    const auto r_of = [&](int rows, std::int64_t start_pos = 0) {
+        const std::vector<std::int32_t> tokens(rows, 7);
+        return check_step(Step{Mode::Prefill, tokens, start_pos, Logits::Last}, start_pos, config, vocab);
+    };
+    CHECK(r_of(129) == 128);
+    CHECK(r_of(429) == 128);
+    CHECK(r_of(512, 100) == 128);
+    CHECK_THROWS_AS(r_of(513), std::invalid_argument);
+    // No sweep: 0 and chunk_tokens both cap at chunk_tokens.
+    for (const int sweep : {0, 128}) {
+        CAPTURE(sweep);
+        const Config chunk{.context_length = 8'192, .chunk_tokens = 128, .sweep_tokens = sweep};
+        const std::vector<std::int32_t> tokens(129, 7);
+        CHECK_THROWS_AS(
+            check_step(Step{Mode::Prefill, tokens, 0, Logits::Last}, 0, chunk, vocab), std::invalid_argument);
+    }
+    // A score window and a decode row keep their caps.
+    const std::vector<std::int32_t> two(2, 7), seventeen(17, 7);
+    CHECK_THROWS_AS(check_step(Step{Mode::Decode, two, 0, Logits::Last}, 0, config, vocab), std::invalid_argument);
+    CHECK_THROWS_AS(check_step(Step{Mode::Score, seventeen, 0, Logits::Last}, 0, config, vocab), std::invalid_argument);
+}
+
+TEST_CASE("sweep_chunks cuts a Step into the chunk steps of R rows") {
+    using ttiom::dense::sweep_chunks;
+    std::vector<std::int32_t> tokens(3 * 128 + 45);
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        tokens[i] = static_cast<std::int32_t>(1'000 + i);
+    }
+    const Step sweep{.mode = Mode::Prefill, .tokens = tokens, .start_pos = 50, .logits = Logits::Last};
+    const auto chunks = sweep_chunks(sweep, 128);
+    REQUIRE(chunks.size() == 4);
+    for (std::size_t c = 0; c < chunks.size(); ++c) {
+        CAPTURE(c);
+        const auto& ch = chunks[c];
+        const int first = static_cast<int>(c) * 128;
+        const int rows = c < 3 ? 128 : 45;
+        CHECK(ch.first_row == first);
+        CHECK(ch.rows == rows);
+        CHECK(ch.step.mode == Mode::Prefill);
+        CHECK(ch.step.start_pos == 50 + first);
+        CHECK(ch.step.logits == (c == 3 ? Logits::Last : Logits::None));
+        REQUIRE(ch.step.tokens.size() == static_cast<std::size_t>(rows));
+        CHECK(ch.step.tokens.data() == tokens.data() + first);
+        CHECK(ch.step.sessions.empty());
+        CHECK(ch.step.positions.empty());
+        CHECK(ch.step.modes.empty());
+    }
+    // A Step of up to R rows is its own one chunk.
+    const auto one = sweep_chunks(
+        Step{.mode = Mode::Prefill, .tokens = std::span(tokens).first(100), .start_pos = 0, .logits = Logits::None},
+        128);
+    REQUIRE(one.size() == 1);
+    CHECK(one[0].rows == 100);
+    CHECK(one[0].step.start_pos == 0);
+
+    // Per-row fields: the chunk's rows of each, its first row's position as start_pos.
+    const int n = 300;
+    const std::vector<std::int32_t> sessions(n, 2);
+    std::vector<std::int64_t> positions(n);
+    for (int i = 0; i < n; ++i) {
+        positions[static_cast<std::size_t>(i)] = 7 + i;
+    }
+    const std::vector<Mode> modes(n, Mode::Prefill);
+    const Step rows{
+        .mode = Mode::Prefill,
+        .tokens = std::span(tokens).first(n),
+        .start_pos = 7,
+        .logits = Logits::None,
+        .sessions = sessions,
+        .positions = positions,
+        .modes = modes};
+    const auto per_row = sweep_chunks(rows, 128);
+    REQUIRE(per_row.size() == 3);
+    CHECK(per_row[2].rows == 44);
+    CHECK(per_row[2].step.start_pos == 7 + 256);
+    CHECK(per_row[2].step.logits == Logits::None);
+    CHECK(per_row[1].step.positions.data() == positions.data() + 128);
+    CHECK(per_row[1].step.sessions.size() == 128);
+    CHECK(per_row[1].step.modes.size() == 128);
+    CHECK_THROWS_AS(sweep_chunks(rows, 0), std::invalid_argument);
+}
+
 namespace {
 
 // A step with per-row fields, built one Session's part at a time; start_pos and mode are row 0's.
@@ -1687,6 +1772,21 @@ TEST_CASE("Ring copy tables follow docs/architecture.md § 8.2.1's formulas") {
             CHECK(in_distinct);
             CHECK(out_distinct);
             CHECK(back_distinct);
+        }
+    }
+    // A Prefill Sweep's rows span several chunks of the chunk ring's R = S − 128 (R = 128 here): in from p, out the
+    // last 128 before p + rows, as for one chunk of those rows.
+    for (const auto& [p, rows] : std::vector<std::pair<std::int64_t, std::int64_t>>{{50, 429}, {0, 429}, {300, 512}}) {
+        CAPTURE(p);
+        CAPTURE(rows);
+        const auto t = ring_copy_tables(p, rows, 256);
+        const std::int64_t e = p + rows;
+        for (std::int64_t k = 0; k < 160; ++k) {
+            CHECK(t.in160[k] == ring_entry(k, 160, p - std::min<std::int64_t>(127, p), p, 256));
+            CHECK(t.back160[k] == ring_entry(k, 160, e - 128, e, 160));
+        }
+        for (std::int64_t j = 0; j < 256; ++j) {
+            CHECK(t.out_rows[j] == ring_entry(j, 256, e - 128, e, 160));
         }
     }
     CHECK_THROWS_AS(ring_copy_tables(-1, 0, 2'176), std::invalid_argument);

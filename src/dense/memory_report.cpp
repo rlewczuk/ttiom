@@ -34,6 +34,7 @@ void MemoryReport::print(std::ostream& out) const {
     line(out, "kv_session", kv_session);
     line(out, "kv_shared", kv_shared);
     line(out, "activations", activations);
+    line(out, "sweep_store", sweep_store);
     for (const auto& [name, bytes] : hooks) {
         line(out, "hook " + name, bytes);
     }

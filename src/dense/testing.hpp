@@ -47,7 +47,8 @@ const TraceStats& trace_stats(const LayerStack&);                    // the capt
 const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack&);  // theirs, in segment_order()
 
 // open's first check: std::invalid_argument for a Config or model DENSE does not run (chunk_tokens: a multiple of 32
-// of at least 32, and of 256 when over 256; sessions in [1, kMaxSessions]).
+// of at least 32, and of 256 when over 256; sessions in [1, kMaxSessions]; sweep_tokens 0 or a multiple of
+// chunk_tokens of at least it, and above it only with chunk_tokens over 32 and up to context_length).
 void check_open(const Config&, const ModelArgs&);
 
 }  // namespace ttiom::dense::testing

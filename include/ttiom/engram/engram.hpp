@@ -42,6 +42,7 @@ public:
     void prepare(const ttiom::dense::Context&) override;
     void begin(const ttiom::dense::Step&) override;              // source.begin(step)
     void upload(const ttiom::dense::Step&, int layer) override;  // source.wait(layer) → the layer's staging
+    using EngramHook::upload;
     void add(int layer, ttnn::Tensor& streams) override;
 
     // The last step's Lookup timings; all zeros for a stage over a plain RowSource.
@@ -56,6 +57,12 @@ private:
     RowSource& source_;
     Lookup* lookup_ = nullptr;  // owned_'s, for timings() and reset()
     std::unique_ptr<detail::State> state_;
+
+protected:
+    // Rows first_row .. first_row + rows − 1 of source.wait(layer) into the staging's rows 0 .. rows − 1 of the
+    // Step's shape (a Prefill Sweep's chunk, docs/architecture.md § 3.2); the rows the last upload wrote past them
+    // zeroed. std::invalid_argument for a range outside the Step or over the shape's rows.
+    void upload_rows(const ttiom::dense::Step&, int layer, int first_row, int rows) override;
 };
 
 }  // namespace ttiom::engram

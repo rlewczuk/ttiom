@@ -34,6 +34,12 @@ struct Config {
     int sessions = 1;  // the Sessions that share the stack's KV, 1 .. kMaxSessions (docs/architecture.md § 8.2)
     // The router's alternates per row for MOE's skip-rule stand-ins (MoeInput::alternates), 0 .. 384 − k; 0: none.
     int alternates = 0;
+    // A prefill Step of one Session may have up to this many rows, run as a Prefill Sweep of chunks of chunk_tokens
+    // (docs/architecture.md § 3.2): a multiple of chunk_tokens, at least chunk_tokens. 0 or chunk_tokens: no sweep.
+    int sweep_tokens = 0;
 };
+
+// Config::sweep_tokens resolved: chunk_tokens when 0.
+inline int sweep_rows(const Config& c) { return c.sweep_tokens == 0 ? c.chunk_tokens : c.sweep_tokens; }
 
 }  // namespace ttiom::dense

@@ -6,11 +6,13 @@
 
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <functional>
 #include <filesystem>
@@ -280,6 +282,48 @@ TEST_SUITE("engram") {
             }
         }
     }
+    // A Prefill Sweep's chunk (docs/architecture.md § 3.2): the Step's rows 20 .. 49 into the staging's rows 0 .. 29,
+    // after a whole upload left 60 rows, so rows 30 .. 59 turn into zeros.
+    TEST_CASE("ENGRAM: upload of a row range writes those rows") {
+        EngramCase c;
+        c->golden_rows.use(c->s2);
+        const std::vector<std::int32_t>& tokens = c->s2.tokens();
+        const Step step{
+            .mode = Mode::Prefill,
+            .tokens = std::span(tokens).first(60),
+            .start_pos = 0,
+            .logits = ttiom::dense::Logits::None};
+        const int R = c->ref_moe.chunk_tokens();
+        constexpr std::size_t kRow = 6'144;
+        const ttnn::Tensor& staging = ttiom::engram::detail::Access::state(c->stage).shape(R).staging.at(1);
+        const auto staged = [&] {
+            std::vector<bfloat16> v(60 * kRow);
+            ttnn::copy_to_host(
+                staging.device()->mesh_command_queue(0),
+                staging,
+                reinterpret_cast<std::byte*>(v.data()),
+                tt::tt_metal::BufferRegion(0, v.size() * sizeof(bfloat16)));
+            return v;
+        };
+        const auto bits = [](std::span<const bfloat16> v) {
+            std::vector<std::uint16_t> out(v.size());
+            std::memcpy(out.data(), v.data(), v.size_bytes());
+            return out;
+        };
+        c->stage.begin(step);
+        const std::span<const bfloat16> source = c->source.wait(1);
+        REQUIRE(source.size() == 60 * kRow);
+        c->stage.upload(step, 1);
+        CHECK(bits(staged()) == bits(source));
+        c->stage.upload(step, 1, 20, 30);
+        const std::vector<bfloat16> after = staged();
+        CHECK(bits(std::span(after).first(30 * kRow)) == bits(source.subspan(20 * kRow, 30 * kRow)));
+        CHECK(std::all_of(
+            after.begin() + (30 * kRow), after.end(), [](bfloat16 x) { return std::bit_cast<std::uint16_t>(x) == 0; }));
+        CHECK_THROWS_AS(c->stage.upload(step, 1, 40, 30), std::invalid_argument);
+        c->stage.upload(step, 1);  // the whole Step again: the default state for the next case
+    }
+
     // docs/architecture.md § 8.2.7: a row's add does not depend on its row index. One real row of golden s2 (its
     // engram.in streams and engram.rows) in all 32 rows of a step: every row's streams and gates have row 0's bits.
     // Real rows: crafted data need not show a different fp32 summation tree (BATCH/REPRO-SESSIONS-DIVERGE).

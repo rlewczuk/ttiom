@@ -184,6 +184,9 @@ void EngramStage::prepare(const ttiom::dense::Context& ctx) {
     st.kv32 = zeros(ctx.device, ttnn::Shape({1, 1, 32, kKvWidth}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
     st.P = zeros(ctx.device, ttnn::Shape({1, 3 * kStreams, 32, kDim}), ttnn::DataType::FLOAT32, ttnn::Layout::TILE);
     st.zeros.assign(static_cast<std::size_t>(std::max(ctx.decode_rows, ctx.chunk_tokens)) * kRowBytes, std::byte{0});
+    if (lookup_ != nullptr) {
+        lookup_->reserve(static_cast<std::size_t>(ctx.sweep_tokens));  // a sweep's begin hashes all its rows
+    }
 }
 
 void EngramStage::begin(const ttiom::dense::Step& step) {
@@ -192,23 +195,33 @@ void EngramStage::begin(const ttiom::dense::Step& step) {
 }
 
 void EngramStage::upload(const ttiom::dense::Step& step, int layer) {
+    upload_rows(step, layer, 0, static_cast<int>(step.tokens.size()));
+}
+
+void EngramStage::upload_rows(const ttiom::dense::Step& step, int layer, int first_row, int rows) {
     detail::State& st = *state_;
-    const int rows = static_cast<int>(step.tokens.size());
-    detail::Shape& s = st.shape(ttiom::dense::step_shape(rows, st.chunk_tokens));  // the R add gets
+    const int n = static_cast<int>(step.tokens.size());
+    detail::Shape& s = st.shape(ttiom::dense::step_shape(n, st.chunk_tokens));  // the R add gets
+    if (first_row < 0 || rows < 0 || first_row + rows > n || rows > s.R) {
+        throw std::invalid_argument(
+            "EngramStage::upload: rows " + std::to_string(first_row) + " + " + std::to_string(rows) + " of a " +
+            std::to_string(n) + "-row step at " + std::to_string(s.R) + " rows");
+    }
     ttnn::Tensor& staging = s.staging.at(layer);
     const std::span<const bfloat16> src = [&] {
         const perf::Scope wait(st.breakdown, perf::Part::engram);
         return source_.wait(layer);
     }();
-    if (src.size() != static_cast<std::size_t>(rows) * kRowWidth) {
+    if (src.size() != static_cast<std::size_t>(n) * kRowWidth) {
         throw std::invalid_argument(
             "EngramStage::upload: layer " + std::to_string(layer) + " rows hold " + std::to_string(src.size()) +
-            " values, not " + std::to_string(rows) + " × 6144");
+            " values, not " + std::to_string(n) + " × 6144");
     }
     // The writes copy their bytes into CQ0's issue queue; the stack's blocking staging readback after segment A_L
     // comes before the next begin in any case, so `src` outlives them.
     auto& queue = st.device->mesh_command_queue(0);
-    const auto* bytes = reinterpret_cast<const std::byte*>(src.data());
+    const auto* bytes =
+        reinterpret_cast<const std::byte*>(src.data()) + (static_cast<std::size_t>(first_row) * kRowBytes);
     int& staged = s.staged_rows.at(layer);
     const perf::Scope write(st.breakdown, perf::Part::sync);
     const std::vector<ttiom::dense::E0Region> regions = ttiom::dense::e0_regions(staged, rows);

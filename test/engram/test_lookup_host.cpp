@@ -287,7 +287,7 @@ TEST_CASE("LOOKUP: hash golden ids in any step shape") {
         const auto expected = golden_ids(g);
         const std::span<const std::int32_t> tokens = g.tokens();
         for (const auto& [rows, score] : std::vector<std::pair<std::size_t, bool>>{
-                 {tokens.size(), false}, {32, false}, {7, false}, {1, false}, {16, true}}) {
+                 {tokens.size(), false}, {128, false}, {32, false}, {7, false}, {1, false}, {16, true}}) {
             INFO(set << ", steps of " << rows << (score ? " (score)" : ""));
             Hasher hasher(ista_tables());
             CHECK(hash_in_steps(hasher, tokens, rows, score) == expected);
@@ -577,6 +577,35 @@ TEST_CASE("LOOKUP: rows by mode") {
         }
         CHECK(lookup.timings().rows == step.tokens.size() * kTables * kColumns);
         CHECK(lookup.timings().unique_rows == unique);
+    }
+}
+
+// A Prefill Sweep's begin hashes its n rows in one Lookup step (docs/architecture.md § 3.2 ENGRAM over a sweep): its
+// rows are those of the same tokens as consecutive chunk steps, bitwise.
+TEST_CASE("LOOKUP: one step of a sweep's rows equals its chunks as consecutive steps") {
+    const auto& file = synthetic();
+    constexpr std::size_t kChunk = 2'048, kRows = (2 * kChunk) + 300;
+    const auto tokens = random_tokens(kRows, 29);
+    const std::span<const std::int32_t> all(tokens);
+    Lookup sweep(file, Config{});
+    sweep.reserve(kRows);
+    sweep.begin(Step{Mode::Prefill, all, 0, ttiom::dense::Logits::None});
+    std::array<std::vector<bfloat16>, kTables> whole;
+    for (int t = 0; t < kTables; ++t) {
+        const auto rows = sweep.wait(file.layers()[t]);
+        REQUIRE(rows.size() == kRows * kTokenValues);
+        whole[t].assign(rows.begin(), rows.end());
+    }
+    Lookup chunks(file, Config{});
+    for (std::size_t first = 0; first < kRows; first += kChunk) {
+        const std::size_t n = std::min(kChunk, kRows - first);
+        INFO("chunk at " << first);
+        chunks.begin(
+            Step{Mode::Prefill, all.subspan(first, n), static_cast<std::int64_t>(first), ttiom::dense::Logits::None});
+        for (int t = 0; t < kTables; ++t) {
+            const auto rows = chunks.wait(file.layers()[t]);
+            CHECK(same_bits(rows, std::span<const bfloat16>(whole[t]).subspan(first * kTokenValues, n * kTokenValues)));
+        }
     }
 }
 

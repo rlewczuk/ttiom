@@ -436,6 +436,31 @@ target_link_libraries(test_dense_rows
 
 ttiom_add_test(NAME dense_rows COMMAND test_dense_rows LABEL device NEEDS TTIOM_MODEL_DIR)
 
+# SWEEP-DENSE: a Prefill Sweep against the chunk steps it replaces, bitwise, with fake hooks (R = 128, W = 3-4): the
+# store's bytes, the phase order, dense_blocks' layers, a sink that skips layers, identity_stages; exits 77 while
+# $TTIOM_MODEL_DIR holds no manifest.json. Writes nothing. dense_sweep_sessions is the same binary's 4-Session
+# chunk-ring case, opt-in (its own open):
+#   scripts/device-run --device --timeout 600 -- ctest --test-dir build -R '^dense_sweep_sessions$'
+add_executable(test_dense_sweep
+        test_dense_sweep.cpp
+)
+
+target_include_directories(test_dense_sweep
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/blocks
+)
+
+target_link_libraries(test_dense_sweep
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_sweep COMMAND test_dense_sweep --test-suite-exclude=sweep-sessions LABEL device
+               NEEDS TTIOM_MODEL_DIR)
+ttiom_add_test(NAME dense_sweep_sessions COMMAND test_dense_sweep --test-suite=sweep-sessions LABEL long LOCKS device
+               TIMEOUT 600 NEEDS TTIOM_MODEL_DIR)
+
 # SESSIONS-TEST (BATCH/ROWS): the 40-layer stack, every stage real, zero MoE and Engram under the Padding hooks, at 4
 # Sessions (each Session's logits and state rows bitwise those alone in another slot; traced = eager) and at 32 (the
 # trace region, no allocation in a step); a host case checks the plans first. Exits 77 while $TTIOM_MODEL_DIR holds no

@@ -152,6 +152,8 @@ const Timings& Lookup::timings() const { return state_->timings; }
 
 void Lookup::reset(int session) { state_->hashers.reset(session); }
 
+void Lookup::reserve(std::size_t rows) { state_->reserve(rows); }
+
 std::array<std::chrono::steady_clock::time_point, kTables> detail::LookupAccess::issued(const Lookup& l) {
     return l.state_->issued;
 }

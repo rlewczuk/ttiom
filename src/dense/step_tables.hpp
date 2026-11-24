@@ -109,6 +109,19 @@ std::vector<int> restarted_sessions(const Step&);
 // per-row fields positions[0] = start_pos + rows.
 void advance_positions(const Step&, std::span<std::int64_t> positions);
 
+// One chunk of a Prefill Sweep (docs/architecture.md § 3.2): the sweep's rows first_row .. first_row + rows − 1 as
+// the Step of the chunk step that would run them, its spans views of the sweep's.
+struct SweepChunk {
+    Step step;
+    int first_row = 0;
+    int rows = 0;
+};
+
+// A Step cut into W = ⌈rows / R⌉ chunks of R rows, the last one possibly shorter. Each chunk's Step has the sweep's
+// mode and per-row fields over its rows, start_pos its first row's position, and Logits::None but on the last chunk,
+// which keeps the sweep's. std::invalid_argument for R < 1.
+std::vector<SweepChunk> sweep_chunks(const Step&, int R);
+
 // A step's shape R: 32 when rows <= 32, else chunk_tokens (docs/architecture.md § 3.1).
 inline int step_shape(std::int64_t rows, int chunk_tokens) { return rows <= 32 ? 32 : chunk_tokens; }
 

@@ -678,7 +678,8 @@ TEST_CASE("hc::page_view of an L1-interleaved tensor: the same pages as of a DRA
 TEST_CASE("The memory report at open: every class, weights, the default uploads' bound, the hook lines") {
     Shared& s = shared();
     const auto& report = testing::memory_report(*s.stack);
-    for (const char* line : {"weights", "kv", "activations", "hook engram", "hook moe", "trace_region", "free_dram"}) {
+    for (const char* line :
+         {"weights", "kv", "activations", "sweep_store", "hook engram", "hook moe", "trace_region", "free_dram"}) {
         CAPTURE(line);
         CHECK(s.open_log.find(std::string("dense memory: ") + line + " ") != std::string::npos);
     }
@@ -696,6 +697,7 @@ TEST_CASE("The memory report at open: every class, weights, the default uploads'
     CHECK(std::abs(engram - static_cast<std::int64_t>(kEngramPrepareBytes)) <= 64 * 1024);
     CHECK(report.trace_region == ttiom::dense::DeviceConfig{}.trace_region_bytes);
     CHECK(report.free_dram > 0);
+    CHECK(report.sweep_store == 0);  // sweep_tokens = chunk_tokens: no Prefill Sweep, no store
 
     // The hooks' prepare ran once each, Engram first, after every DENSE buffer; the MoE hook allocates nothing.
     std::vector<std::string> prepares;

@@ -6,6 +6,7 @@
 #include <map>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include <ttnn/device.hpp>
 #include <ttnn/tensor/tensor.hpp>
@@ -40,9 +41,25 @@ public:
     void add(std::string name, ttnn::Tensor);  // tensors shared by one part's stages; std::invalid_argument if taken
     ttnn::Tensor& get(std::string_view name);  // std::out_of_range if absent
 
+    // A Prefill Sweep's per-chunk tensor sets (docs/architecture.md § 4.4): the entries as allocated are set 0;
+    // `extra` more sets of streams_mid, x_fp8, ffn_mix_post, ffn_mix_comb, pre_mix, shared_out, one top-512 that
+    // every attn.topk512.<g> binds to, and attn.candidates where present, each of set 0's spec and contents (copied
+    // on CQ0). After the stages are made, once; std::logic_error otherwise.
+    void add_chunk_sets(int extra);
+    int chunk_sets() const { return static_cast<int>(sets_.size()); }  // 1 + extra; 1 before add_chunk_sets
+    // Assigns set c's tensors to the entries; a stage holding a reference to an entry sees them. bind_chunk(0) is
+    // the entries as allocated. std::out_of_range for c outside [0, chunk_sets()).
+    void bind_chunk(int c);
+    // Set c's tensors, one per bound entry (the top-512 names of an extra set share one); std::out_of_range as
+    // bind_chunk.
+    const std::vector<ttnn::Tensor>& chunk_set(int c) const { return sets_.at(static_cast<std::size_t>(c)); }
+
 private:
     int R_;
     std::map<std::string, ttnn::Tensor, std::less<>> shared_;
+    std::vector<ttnn::Tensor*> roles_;             // the entries bind_chunk assigns
+    std::vector<std::vector<ttnn::Tensor>> sets_;  // sets_[c][i] binds to roles_[i]
+    int bound_ = 0;
 };
 
 }  // namespace ttiom::dense

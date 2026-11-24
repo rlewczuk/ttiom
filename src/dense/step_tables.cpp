@@ -524,8 +524,10 @@ void check_uniform_step(const Step& step, std::int64_t position, const Config& c
             }
             break;
         case Mode::Prefill:
-            if (rows > config.chunk_tokens) {
-                step_fail(std::to_string(rows) + " rows exceed chunk_tokens");
+            if (rows > sweep_rows(config)) {
+                step_fail(
+                    std::to_string(rows) + " rows exceed " +
+                    (sweep_rows(config) > config.chunk_tokens ? "sweep_tokens" : "chunk_tokens"));
             }
             break;
     }
@@ -615,7 +617,7 @@ void check_row_step(const Step& step, std::span<const std::int64_t> session_posi
         if (mode[s] == Mode::Score && count[s] > 16) {
             step_fail(session() + ": a score window has at most 16 rows, not " + std::to_string(count[s]));
         }
-        const std::int64_t prefill_max = sessions > 1 ? 32 : config.chunk_tokens;
+        const std::int64_t prefill_max = sessions > 1 ? 32 : sweep_rows(config);
         if (mode[s] == Mode::Prefill && count[s] > prefill_max) {
             step_fail(
                 session() + ": a prefill of " + std::to_string(count[s]) + " rows exceeds " +
@@ -671,6 +673,36 @@ int check_step(const Step& step, std::span<const std::int64_t> positions, const 
         step_fail("Logits::All needs the 32-row shape");
     }
     return R;
+}
+
+std::vector<SweepChunk> sweep_chunks(const Step& step, int R) {
+    if (R < 1) {
+        throw std::invalid_argument("sweep_chunks: R must be at least 1");
+    }
+    const auto n = static_cast<int>(step.tokens.size());
+    const auto sub = [](auto span, int first, int rows) {
+        return span.empty() ? span : span.subspan(static_cast<std::size_t>(first), static_cast<std::size_t>(rows));
+    };
+    std::vector<SweepChunk> out;
+    for (int first = 0; first < n; first += R) {
+        const int rows = std::min(R, n - first);
+        const bool last = first + rows == n;
+        out.push_back(SweepChunk{
+            .step =
+                Step{
+                    .mode = step.modes.empty() ? step.mode : step.modes[static_cast<std::size_t>(first)],
+                    .tokens = sub(step.tokens, first, rows),
+                    .start_pos = step.positions.empty() ? step.start_pos + first
+                                                        : step.positions[static_cast<std::size_t>(first)],
+                    .logits = last ? step.logits : Logits::None,
+                    .sessions = sub(step.sessions, first, rows),
+                    .positions = sub(step.positions, first, rows),
+                    .modes = sub(step.modes, first, rows),
+                    .logit_rows = sub(step.logit_rows, first, rows)},
+            .first_row = first,
+            .rows = rows});
+    }
+    return out;
 }
 
 std::vector<int> restarted_sessions(const Step& step) {

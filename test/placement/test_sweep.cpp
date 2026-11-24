@@ -151,12 +151,13 @@ TEST_SUITE("sweep") {
         while (tick_ns.size() < kTicks) {
             auto r = reader.next();
             REQUIRE(r);
-            if (const auto* t = std::get_if<TickRecord>(&*r)) {
+            TraceRecord& record = *r;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+            if (const auto* t = std::get_if<TickRecord>(&record)) {
                 tick_ns.push_back(t->t_ns);
             } else {
-                picks = std::get<StepRecord>(*r).k;
+                picks = std::get<StepRecord>(record).k;
             }
-            records.push_back(std::move(*r));
+            records.push_back(std::move(record));
         }
         auto calls = std::make_shared<std::size_t>(0);
         const TraceClock clock{
@@ -188,7 +189,8 @@ TEST_SUITE("sweep") {
         REQUIRE(trace.segments.size() == kTicks);
         for (const sw::Segment& seg : trace.segments) {
             REQUIRE(seg.tick);
-            for (const Result& r : seg.tick->results) {
+            const auto& tick = *seg.tick;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+            for (const Result& r : tick.results) {
                 CHECK(r.id < kFirstPrefetchId);  // what placement_sweep's load count and I/O fit read
             }
         }

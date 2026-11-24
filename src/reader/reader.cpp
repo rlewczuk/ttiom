@@ -373,6 +373,7 @@ Reader::Reader(const ReaderFiles& f, const ReaderConfig& cfg) : impl_(std::make_
         return ec ? std::filesystem::path{} : out;
     };
     std::vector<std::filesystem::path> cards;
+    cards.reserve(cfg.cards.size());
     for (const int id : cfg.cards) {
         cards.push_back(resolved(f.sysfs / "class/tenstorrent" / ("tenstorrent!" + std::to_string(id)) / "device"));
     }

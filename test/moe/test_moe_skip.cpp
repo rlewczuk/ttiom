@@ -33,8 +33,8 @@ struct Row {
 Row run(
     const SkipRule& rule,
     std::array<PickClass, 6> classes,
-    std::vector<float> alt_weights = {},
-    std::vector<PickClass> alt_classes = {},
+    const std::vector<float>& alt_weights = {},
+    const std::vector<PickClass>& alt_classes = {},
     std::array<float, 6> weights = kWeights) {
     Row r;
     r.n = ttiom::moe::skip_row(

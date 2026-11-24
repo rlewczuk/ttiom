@@ -434,7 +434,7 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
 
     // max_tokens, stop, seed.
     if (r.max_tokens) {
-        g.max_tokens = *r.max_tokens;
+        g.max_tokens = r.max_tokens;
     } else if (!thinking) {
         g.max_tokens = config_.get_int("defaults.max_tokens.chat");
     } else {

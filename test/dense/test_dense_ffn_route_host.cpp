@@ -251,7 +251,7 @@ TEST_CASE("route_rows: alternates (M = 12) leave picks and weights bitwise as M 
             sum += s.score(r, order[static_cast<std::size_t>(j)]);
         }
         for (int j = 0; j < kAlt; ++j) {
-            const int id = order[static_cast<std::size_t>(kParams.k + j)];
+            const int id = order[static_cast<std::size_t>(kParams.k) + static_cast<std::size_t>(j)];
             const std::size_t at = (static_cast<std::size_t>(r) * kAlt) + j;
             CHECK(alts[at] == id);
             const float want = s.score(r, id) / (sum + 1e-20f) * kParams.route_scale;

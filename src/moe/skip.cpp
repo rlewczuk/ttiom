@@ -70,7 +70,8 @@ int skip_row(
         }
     }
     std::sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(n), [&](std::size_t a, std::size_t b) {
-        return mass[a] < mass[b] || (mass[a] == mass[b] && a > b);
+        const double ma = mass[a], mb = mass[b];
+        return ma < mb || (ma == mb && a > b);
     });
     // The threshold set, then the budget's additions in skip order while the set's mass stays within the budget.
     double skipped_mass = 0.0;

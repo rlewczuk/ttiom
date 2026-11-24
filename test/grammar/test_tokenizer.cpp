@@ -44,6 +44,7 @@ Real load() {
     const ttiom::gguf::Reader shard(ttiom::test::require_path("TTIOM_ISTA_DIR") / ttiom::IstaGguf::shard_name(0));
     ttiom::Tokenizer tok(shard);
     std::vector<Token> tokens;
+    tokens.reserve(tok.vocab_size());
     for (std::int32_t id = 0; id < static_cast<std::int32_t>(tok.vocab_size()); ++id) {
         tokens.push_back({tok.token_bytes(id), tok.is_added(id)});
     }

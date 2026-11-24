@@ -485,7 +485,7 @@ TEST_SUITE("head sampling") {
             }
         }
         std::vector<std::size_t> word(64);
-        std::iota(word.begin(), word.end(), std::size_t{64 * 1'000});
+        std::iota(word.begin(), word.end(), std::size_t{64} * 1'000);
         const std::vector<std::vector<std::size_t>> sets{{77'777}, {5, kVocab - 1}, word, half};
         for (const std::vector<std::size_t>& ids : sets) {
             CAPTURE(ids.size());

@@ -218,7 +218,7 @@ std::vector<Event> Responder::reasoning(std::string_view text) {
              {"summary", ordered_json::array()},
              {"content", ordered_json::array()}});
     }
-    open_->text += text;
+    open_->text += text;  // NOLINT(bugprone-unchecked-optional-access): open, or opened just above
     emit(
         out,
         dialect_ == Dialect::openai ? "response.reasoning_text.delta" : "response.reasoning.delta",
@@ -237,7 +237,7 @@ std::vector<Event> Responder::content(std::string_view text) {
         item["content"] = ordered_json::array();  // output_item.added carries no part yet
         open(out, Kind::message, std::move(item));
     }
-    open_->text += text;
+    open_->text += text;  // NOLINT(bugprone-unchecked-optional-access): open, or opened just above
     emit(
         out,
         "response.output_text.delta",

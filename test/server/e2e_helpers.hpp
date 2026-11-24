@@ -68,8 +68,9 @@ inline void check_error(
     if (retry_after) {
         const auto ra = r.header("Retry-After");
         REQUIRE(ra);
-        CHECK(std::stoi(*ra) > 0);  // NOLINT(bugprone-unchecked-optional-access)
-        CHECK(std::stoi(*ra) <= 60);
+        const int seconds = std::stoi(*ra);  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(seconds > 0);
+        CHECK(seconds <= 60);
     } else {
         CHECK(!r.header("Retry-After"));
     }

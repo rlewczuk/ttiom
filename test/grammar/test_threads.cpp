@@ -31,6 +31,7 @@ TEST_CASE("threads: compile and match on 4 threads, all masks agree") {
     std::vector<std::vector<std::vector<std::uint64_t>>> masks(n), own(n);
     std::vector<char> ok(n, 1);  // not vector<bool>: its elements share words, so writes from threads would race
     std::vector<std::thread> threads;
+    threads.reserve(n);
     for (int t = 0; t < n; ++t) {
         threads.emplace_back([&, t] {
             const Grammar mine = compile(tg::json_grammar, v);

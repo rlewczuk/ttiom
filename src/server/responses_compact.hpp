@@ -23,6 +23,7 @@ inline constexpr std::string_view summary_prefix =
     "Summary of the earlier conversation, written when its context was compacted:";
 
 // Called by add_routes, sharing its response ids.
-void add_compact_route(Router& router, generation::Generation& generation, Log& log, std::shared_ptr<wire::Ids> ids);
+void add_compact_route(
+    Router& router, generation::Generation& generation, Log& log, const std::shared_ptr<wire::Ids>& ids);
 
 }  // namespace ttiom::server::responses

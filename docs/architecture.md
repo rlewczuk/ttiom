@@ -1396,7 +1396,6 @@ struct ReaderConfig {                 // the reader.* keys, parsed by READER (§
     int engram_drive_depth = 0;                          // reader.engram_drive_depth; 0: "auto"
     std::vector<std::filesystem::path> replica_dirs;     // reader.replica_dirs (REPLICAS)
     bool round_robin = false;                            // reader.replica_choice
-    int demand_split = 1;                                // unused (DEMAND-SPLIT measured, not adopted)
     std::vector<int> cards;                              // card index c's device.id, ≤ 32 (ENGINE: {device.id})
     std::function<void(std::string_view code, std::string_view message)> warn{};  // reader_cpus_ignored, reader_uncalibrated
 };

@@ -54,7 +54,6 @@ struct ReaderConfig {                                   // the reader.* keys (§
     int engram_drive_depth = 0;                         // reader.engram_drive_depth; 0: "auto"
     std::vector<std::filesystem::path> replica_dirs{};  // reader.replica_dirs (REPLICAS)
     bool round_robin = false;                           // reader.replica_choice (REPLICAS)
-    int demand_split = 1;                               // reader.demand_split (REPLICAS)
     std::vector<int> cards{};  // card index c's device.id, at most 32; empty: every Drive::card_links 0 (SHARED-LINK)
     // reader_cpus_ignored, reader_uncalibrated (a drive without a calibration entry): at most one each per Reader.
     std::function<void(std::string_view code, std::string_view message)> warn{};

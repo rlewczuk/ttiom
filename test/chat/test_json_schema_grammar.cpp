@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <format>
 #include <string>
 #include <vector>
 
@@ -254,7 +255,7 @@ TEST_SUITE("output_grammar_json") {
         const auto nested = [](int n, const std::string& leaf) {
             std::string doc = leaf;
             for (int i = 0; i < n; ++i) {
-                doc = i % 2 ? "[" + doc + "]" : "{\"k\": " + doc + "}";
+                doc = i % 2 ? std::format("[{}]", doc) : std::format("{{\"k\": {}}}", doc);
             }
             return doc;
         };
@@ -347,7 +348,7 @@ TEST_SUITE("output_grammar_json") {
         // A type array that names object twice, nested.
         std::string schema = R"({"type":"integer"})";
         for (int i = 0; i < levels; ++i) {
-            schema = R"({"type":["object","object"],"properties":{"a":)" + schema + "}}";
+            schema = std::format(R"({{"type":["object","object"],"properties":{{"a":{}}}}})", schema);
         }
         t0 = std::chrono::steady_clock::now();
         const auto m = matcher_for(json_content(ordered_json::parse(schema)));

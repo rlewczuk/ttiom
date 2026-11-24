@@ -21,6 +21,7 @@ namespace ttiom::test::engine {
 inline ttiom::grammar::Vocabulary byte_vocabulary() {
     const ttiom::engine::ByteCodec codec;
     std::vector<ttiom::grammar::Token> tokens;
+    tokens.reserve(ttiom::engine::ByteCodec::vocab);
     for (std::int32_t id = 0; id < ttiom::engine::ByteCodec::vocab; ++id) {
         tokens.push_back({.bytes = codec.token_bytes(id), .special = codec.is_special(id)});
     }

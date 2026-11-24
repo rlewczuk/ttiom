@@ -1324,8 +1324,9 @@ TEST_SUITE("generation") {
                 b.g().generate(chat_req("x"), s, nullptr, nullptr);
                 CHECK(s.ends() == 1);
                 REQUIRE(s.err);
+                const auto& err = *s.err;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
                 check_body(
-                    *s.err,
+                    err,
                     503,
                     "server_error",
                     "engine_restarting",
@@ -1346,8 +1347,9 @@ TEST_SUITE("generation") {
                 b.g().generate(chat_req("x"), s, nullptr, nullptr);
                 CHECK(s.ends() == 1);
                 REQUIRE(s.err);
-                CHECK(s.err->code == "engine_restarting");
-                CHECK(s.err->status == 503);
+                const auto& err = *s.err;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+                CHECK(err.code == "engine_restarting");
+                CHECK(err.status == 503);
                 CHECK(s.joined('C') == (after ? "Hello there" : ""));
             }
         }
@@ -1367,8 +1369,9 @@ TEST_SUITE("generation") {
             RecordingSink s;
             b.g().generate(chat_req("bigcount"), s, nullptr, nullptr);
             REQUIRE(s.err);
+            const auto& err = *s.err;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
             check_body(
-                *s.err,
+                err,
                 400,
                 "invalid_request_error",
                 "context_length_exceeded",
@@ -1381,8 +1384,9 @@ TEST_SUITE("generation") {
             RecordingSink s;
             b.g().generate(chat_req("biggen"), s, nullptr, nullptr);
             REQUIRE(s.err);
+            const auto& err = *s.err;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
             check_body(
-                *s.err,
+                err,
                 400,
                 "invalid_request_error",
                 "context_length_exceeded",
@@ -1395,11 +1399,12 @@ TEST_SUITE("generation") {
             RecordingSink s;
             b.g().generate(chat_req(std::string(5000, 'y')), s, nullptr, nullptr);
             REQUIRE(s.err);
-            CHECK(s.err->status == 400);
-            CHECK(s.err->code == "context_length_exceeded");
-            CHECK(s.err->param == "messages");
-            CHECK(s.err->message.starts_with(head + "a prompt line of "));
-            CHECK(s.err->message.ends_with(
+            const auto& err = *s.err;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+            CHECK(err.status == 400);
+            CHECK(err.code == "context_length_exceeded");
+            CHECK(err.param == "messages");
+            CHECK(err.message.starts_with(head + "a prompt line of "));
+            CHECK(err.message.ends_with(
                 " bytes, over the engine's limit of 4096 bytes. Please reduce the length of the messages."));
             CHECK(!s.err_headers_sent);
         }
@@ -1447,12 +1452,13 @@ TEST_SUITE("generation") {
             RecordingSink s;
             b.g().generate(tools_req("calls " + std::string(200, 'y')), s, nullptr, nullptr);
             REQUIRE(s.err);
-            CHECK(s.err->code == "context_length_exceeded");
+            const auto& err = *s.err;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+            CHECK(err.code == "context_length_exceeded");
             // The bytes of the line without its grammar.
             const std::string marker = "a prompt line of ";
-            const auto at = s.err->message.find(marker);
+            const auto at = err.message.find(marker);
             REQUIRE(at != std::string::npos);
-            const std::int64_t shown = std::stoll(s.err->message.substr(at + marker.size()));
+            const std::int64_t shown = std::stoll(err.message.substr(at + marker.size()));
             CHECK(shown > limit);
             CHECK(shown <= bytes(over, false));
             CHECK(b.sent("generate").size() == 1);
@@ -1494,8 +1500,9 @@ TEST_SUITE("generation") {
             RecordingSink s;
             b.g().generate(chat_req("x"), s, nullptr, nullptr);
             REQUIRE(s.err);
+            const auto& err = *s.err;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
             check_body(
-                *s.err,
+                err,
                 429,
                 "requests",
                 "rate_limit_exceeded",
@@ -1511,8 +1518,9 @@ TEST_SUITE("generation") {
             RecordingSink s;
             b.g().generate(chat_req("x"), s, nullptr, nullptr);
             REQUIRE(s.err);
+            const auto& err = *s.err;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
             check_body(
-                *s.err,
+                err,
                 503,
                 "server_error",
                 "server_is_overloaded",

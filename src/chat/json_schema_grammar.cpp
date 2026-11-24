@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -183,7 +184,7 @@ std::string other_key(GrammarWriter& w, const std::vector<std::string>& keys) {
                     cls += class_char(item);
                 }
             }
-            alt(cls + "] " + rest);
+            alt(std::format("{}] {}", cls, rest));
             if (!node.next.contains("\\")) {
                 alt(R"("\\" )" + esc);
             }
@@ -192,17 +193,17 @@ std::string other_key(GrammarWriter& w, const std::vector<std::string>& keys) {
             }
         } else if (node.state == -1) {
             if (const std::string cls = others("\"\\/bfnrt"); !cls.empty()) {
-                alt("[" + cls + "] " + rest);
+                alt(std::format("[{}] {}", cls, rest));
             }
             if (!node.next.contains("u")) {
-                alt(std::string(R"("u" )") + hex + " " + hex + " " + hex + " " + hex + " " + rest);
+                alt(std::format(R"("u" {0} {0} {0} {0} {1})", hex, rest));
             }
         } else if (const std::string cls = others("0123456789abcdefABCDEF"); !cls.empty()) {
             std::string tail;
             for (int k = 1; k < node.state; ++k) {
                 tail += std::string(hex) + " ";
             }
-            alt("[" + cls + "] " + tail + rest);
+            alt(std::format("[{}] {}{}", cls, tail, rest));
         }
         names[i] = w.rule(body);
     }
@@ -214,7 +215,7 @@ std::string other_key(GrammarWriter& w, const std::vector<std::string>& keys) {
 std::string jws(GrammarWriter& w) {
     std::string spaces;
     for (int k = 0; k < jws_spaces; ++k) {
-        spaces = "( [ \\t]" + (spaces.empty() ? "" : " " + spaces) + " )?";
+        spaces = spaces.empty() ? std::string(R"(( [ \t] )?)") : std::format(R"(( [ \t] {} )?)", spaces);
     }
     return w.named("jws", "\"\\n\"? " + spaces);
 }
@@ -395,9 +396,9 @@ std::string SchemaConverter::object(const ordered_json& schema) {
     for (std::size_t j = members.size(); j-- > 0;) {
         const Member& m = members[j];
         const std::string next = tail[j + 1];
-        const std::string one = "\",\" " + ws + " " + m.text + " " + next;
+        const std::string one = std::format(R"("," {} {} {})", ws, m.text, next);
         tail[j] = m.required ? w_.rule(one, {Alt{{m.value, next}}})
-                             : w_.rule(one + " | " + next, {Alt{{m.value, next}}, Alt{{next}}});
+                             : w_.rule(std::format("{} | {}", one, next), {Alt{{m.value, next}}, Alt{{next}}});
     }
     // The first member: any declared one up to and including the first required one; with none required, also an
     // additional member or no member at all.
@@ -423,7 +424,8 @@ std::string SchemaConverter::object(const ordered_json& schema) {
 
 std::string SchemaConverter::array(const ordered_json& schema) {
     const GuardReset reset(guard_);
-    const std::string ws = jws(w_), any = jany(w_);
+    const std::string ws = jws(w_);
+    jany(w_);  // named before the items' rules, so the base rules keep their order
     const ordered_json* items = member(schema, "items");
     if (!items || !items->is_object()) {
         return "jarr";
@@ -498,7 +500,7 @@ std::string SchemaConverter::ref(const std::string& pointer) {
 }
 
 SchemaConverter::Forms SchemaConverter::forms(const ordered_json& schema) {
-    const Forms both{true, true, std::nullopt};
+    Forms both{true, true, std::nullopt};
     if (!schema.is_object() || depth_ >= max_schema_depth) {
         return both;
     }

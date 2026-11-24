@@ -119,6 +119,7 @@ std::optional<WireRequest> wire_request(const Request& q, Response& r, Log& log,
         log.write(Level::debug, {{"type", n.what}, {"detail", n.detail}, {"id", id}});
     }
     w.request.log_id = id;
+    // cppcheck-suppress returnStdMoveLocal // w is a reference into built, which only the move does not copy
     return std::move(w);
 }
 
@@ -150,6 +151,7 @@ void add_routes(Router& router, gen::Generation& generation, const Config& confi
             const NewId new_id = [&](std::string_view prefix) {
                 if (first) {
                     first = false;
+                    // NOLINTNEXTLINE(performance-no-automatic-move): a copy of the captured id, which is used again
                     return id;
                 }
                 return ids->next(prefix);

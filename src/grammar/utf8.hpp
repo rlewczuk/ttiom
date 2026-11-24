@@ -108,6 +108,7 @@ inline Pending pending_of_class(int c) {
     static constexpr std::uint8_t leads[pending_classes] = {0, 0xC2, 0xE1, 0xE0, 0xED, 0xF1, 0xF0, 0xF4};
     Pending p;
     if (c > 0) {
+        // cppcheck-suppress arrayIndexOutOfBoundsCond // c is a class index below pending_classes; class 0 has no lead
         step_utf8(p, leads[c]);
     }
     return p;

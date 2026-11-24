@@ -75,6 +75,7 @@ std::vector<Prefetch> expected_fill(
         return counts[x] != counts[y] ? counts[x] > counts[y] : x < y;
     });
     std::vector<std::uint32_t> left;
+    left.reserve(b.classes.size());
     for (const HostClass& c : b.classes) {
         left.push_back(c.slots - c.reserve_floor);
     }
@@ -114,6 +115,7 @@ std::vector<Result> done_results(const Placement& p) {
 // 0…12 transients for tick t, distinct, as the Host Cache lists them.
 std::vector<ExpertRef> transients_at(std::uint32_t t) {
     std::vector<ExpertRef> out;
+    out.reserve(t % 13);
     for (std::uint32_t j = 0; j < t % 13; ++j) {
         out.push_back({static_cast<std::uint16_t>((t + j) % 40), static_cast<Expert>((t * 31 + j * 29) % 384)});
     }
@@ -260,6 +262,7 @@ TEST_SUITE("three_tier") {
             promotions += d.promote.size();
             // Promotions answer at the next tick, done.
             std::vector<Result> next;
+            next.reserve(d.promote.size());
             for (const Promotion& x : d.promote) {
                 next.push_back({x.id, Result::Status::done, 0, 0, 0, 0});
             }

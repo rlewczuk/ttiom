@@ -56,6 +56,7 @@ bool complete_trailing(std::string_view s) { return s.size() >= 3 && s.substr(0,
 
 }  // namespace
 
+// cppcheck-suppress passedByValue // text is returned, so a by-value parameter moves where a const& would copy
 std::string JsonFence::release(std::string text) {
     out_ += text;
     return text;

@@ -1253,6 +1253,7 @@ constexpr std::uint32_t kRecords = std::uint32_t{kLayers} * 384;
 
 std::vector<std::uint32_t> fill_records(const std::vector<placement::Prefetch>& fill) {
     std::vector<std::uint32_t> out;
+    out.reserve(fill.size());
     for (const placement::Prefetch& p : fill) {
         out.push_back((std::uint32_t{p.layer} * 384) + static_cast<std::uint32_t>(p.expert));
     }
@@ -1621,6 +1622,7 @@ TEST_CASE("MOE: a layer's leased demand reads landing mark join progress; a stal
     CHECK(std::none_of(marks.begin(), marks.end(), [&](clock::time_point m) {
         return m > stall_start && m < stall_end;  // no mark while the read stalls
     }));
+    // cppcheck-suppress containerOutOfBounds // REQUIREd above: the step's progress callback fills marks
     CHECK(marks.back() >= stall_end);
     // A step without Offline picks or joins marks nothing.
     rig.world.host_state = [](int, int) {
@@ -1977,6 +1979,7 @@ TEST_CASE("MOE: Reproducible Mode waits for the fill before the first step; stat
     REQUIRE(loads.size() == 4 + 4);
     CHECK(world.host_fill.size() == loads.size());
     std::vector<placement::Result> fill;
+    fill.reserve(loads.size());
     for (const placement::Prefetch& p : loads) {
         fill.push_back({p.id, placement::Result::Status::done, 4096, 0.0f, 1.0f, 0.0f});
     }

@@ -112,17 +112,19 @@ Replicas Replicas::open(
         std::string listed;
         bool any = false;
         for (std::size_t p = 0; p < entries.size(); ++p) {
-            if (!entries[p]) {
+            const auto& entry = entries[p];
+            if (!entry) {
                 continue;  // not in the manifest: a file of that name in a Replica is ignored
             }
-            listed += (listed.empty() ? "" : ", ") + entries[p]->name;
-            const fs::path file = d / entries[p]->name;
+            listed += listed.empty() ? "" : ", ";
+            listed += entry->name;
+            const fs::path file = d / entry->name;
             std::error_code ec;
             if (!fs::exists(fs::symlink_status(file, ec))) {
                 continue;
             }
             any = true;
-            detail::check_copy(file, *entries[p]);
+            detail::check_copy(file, *entry);
             add(static_cast<Pack>(p), file);
         }
         if (!any) {

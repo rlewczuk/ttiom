@@ -238,7 +238,7 @@ TEST_SUITE("skip_step") {
                 CHECK(std::count(s.experts.begin(), s.experts.end(), kResAlt) == 0);
             }
             const std::uint64_t per_row = offline_class ? 2 : 1;
-            CHECK(r.rig.step->counters().substituted_picks == 2 * kLayers * per_row);
+            CHECK(r.rig.step->counters().substituted_picks == std::uint64_t{2} * kLayers * per_row);
             CHECK(r.rig.step->counters(0).substituted_picks == kLayers * per_row);
             CHECK(r.rig.step->counters(2).substituted_picks == 0);
             CHECK(r.rig.step->counters().skipped_picks == 2 * kLayers * 2);

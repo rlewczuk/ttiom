@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdlib>
+#include <format>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -389,7 +390,7 @@ ConfigError::ConfigError(std::string key, const std::string& reason) :
     std::runtime_error(key + ": " + reason), key_(std::move(key)) {}
 
 std::vector<std::pair<int, double>> parse_layer_thresholds(std::string_view text) {
-    constexpr const char* key = "moe.skip.layer_thresholds";
+    static constexpr const char* key = "moe.skip.layer_thresholds";
     std::vector<std::pair<int, double>> out;
     if (text.empty()) {
         return out;
@@ -402,9 +403,7 @@ std::vector<std::pair<int, double>> parse_layer_thresholds(std::string_view text
         const std::size_t colon = item.find(':');
         const auto bad = [&](const std::string& why) {
             return ConfigError(
-                key,
-                "item \"" + item + "\": " + why + " (\"L:v,L:v\", L 0.." + std::to_string(kSkipLayers - 1) +
-                    ", v 0..1)");
+                key, std::format("item \"{}\": {} (\"L:v,L:v\", L 0..{}, v 0..1)", item, why, kSkipLayers - 1));
         };
         if (colon == std::string::npos) {
             throw bad("no ':'");

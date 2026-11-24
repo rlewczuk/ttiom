@@ -477,7 +477,8 @@ private:
             try {
                 out_.line(on_stdout(*e), p::serialize(*e));
                 return;
-            } catch (const std::invalid_argument&) {  // an unknown enum: fall through to the merged JSON
+            } catch (const std::invalid_argument&) {  // NOLINT(bugprone-empty-catch): an unknown enum falls through
+                // to the merged JSON below
             }
         }
         out_.line(true, dump(j));

@@ -121,7 +121,10 @@ private:
         if (props && props->is_object()) {
             for (const auto& [key, sub] : props->items()) {
                 const std::string forms = value_forms(conv, sub);
-                names += (names.empty() ? "" : " | ") + literal(key + "\" string=\"") + " " + forms;
+                names += names.empty() ? "" : " | ";
+                names += literal(key + "\" string=\"");
+                names += " ";
+                names += forms;
                 alts.push_back(Alt{{forms}});
             }
         } else if (!(add && add->is_boolean() && !add->get<bool>())) {

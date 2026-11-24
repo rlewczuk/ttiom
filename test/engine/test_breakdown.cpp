@@ -262,8 +262,9 @@ TEST_SUITE("breakdown") {
         CHECK(d.demand_ms.count() == 3);
         const double tol = std::pow(2.0, 1.0 / 64) * (1 + 1e-12);
         REQUIRE(d.demand_ms.p50().has_value());
-        CHECK(*d.demand_ms.p50() <= 8.2 * tol);  // median of {6.1, 8.2, 30.3}
-        CHECK(*d.demand_ms.p50() >= 8.2 / tol);
+        const double p50 = *d.demand_ms.p50();  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(p50 <= 8.2 * tol);                // median of {6.1, 8.2, 30.3}
+        CHECK(p50 >= 8.2 / tol);
         LatencyHistogram one;
         one.add(2.0);
         CHECK(before.demand_ms.bins == one.bins);
@@ -287,13 +288,15 @@ TEST_SUITE("breakdown") {
         CHECK(t.demand_ms_uploading.count() == 4);
         const double tol = std::pow(2.0, 1.0 / 64) * (1 + 1e-12);
         REQUIRE(t.demand_ms_uploading.p50().has_value());
-        CHECK(*t.demand_ms_uploading.p50() <= 5.0 * tol);  // {3, 5, 11, 45}: sample ceil(4/2) = 5.0
-        CHECK(*t.demand_ms_uploading.p50() >= 5.0 / tol);
+        const double t_p50 = *t.demand_ms_uploading.p50();  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(t_p50 <= 5.0 * tol);                          // {3, 5, 11, 45}: sample ceil(4/2) = 5.0
+        CHECK(t_p50 >= 5.0 / tol);
         const Totals d = t - before;
         CHECK(d.demand_ms_uploading.count() == 3);
         REQUIRE(d.demand_ms_uploading.p50().has_value());
-        CHECK(*d.demand_ms_uploading.p50() <= 11.0 * tol);  // {5, 11, 45}
-        CHECK(*d.demand_ms_uploading.p50() >= 11.0 / tol);
+        const double d_p50 = *d.demand_ms_uploading.p50();  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(d_p50 <= 11.0 * tol);                         // {5, 11, 45}
+        CHECK(d_p50 >= 11.0 / tol);
         CHECK((d + before).demand_ms_uploading.bins == t.demand_ms_uploading.bins);
     }
 

@@ -48,6 +48,7 @@ inline constexpr std::int32_t byte_eos = 1;
 // test grammar) and EOS.
 inline std::vector<Token> hand_tokens() {
     std::vector<Token> t;
+    t.reserve(256);
     for (int b = 0; b < 256; ++b) {
         t.push_back({std::string(1, static_cast<char>(b)), false});
     }

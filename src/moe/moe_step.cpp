@@ -484,8 +484,13 @@ struct MoeStep::Impl {
     void unpin_copies(std::span<const placement::Result> done) {
         for (const placement::Result& r : done) {
             const auto it = promotions.find(r.id);
-            if (it != promotions.end() && it->second.pinned) {
-                host->unpin(*std::exchange(it->second.pinned, std::nullopt));
+            if (it == promotions.end()) {
+                continue;
+            }
+            if (std::optional<HostSlot>& pinned = it->second.pinned; pinned) {
+                const HostSlot slot = *pinned;
+                pinned.reset();
+                host->unpin(slot);
             }
         }
     }

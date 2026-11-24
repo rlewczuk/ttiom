@@ -191,7 +191,7 @@ TEST_CASE("compile: valid grammars, every construct and the doc's example") {
         "hex    ::= [0-9a-fA-F]\n"
         "ws     ::= [ \\t\\n]+\n",
     };
-    for (const std::string text : valid) {
+    for (const std::string& text : valid) {
         CAPTURE(text);
         CHECK(refusal(text) == std::string::npos);
     }

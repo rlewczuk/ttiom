@@ -164,7 +164,7 @@ public:
         const Request& q = r_.request;
         const std::int32_t id = *sampled;
         if (matcher_) {
-            advance(id);
+            advance(*matcher_, id);
         }
         previous_ = id;
         const bool special = r_.codec.is_special(id);
@@ -173,21 +173,22 @@ public:
 
         // The trim at stop strings (docs/ENGINE-JSONL.md § Stop strings and held text): EOS wins, after the held
         // text; at a match the decoder's held bytes are dropped; at length the held text and bytes come out.
+        protocol::StopMatcher& stop = *stop_;  // NOLINT(bugprone-unchecked-optional-access): start() emplaced it
         std::optional<protocol::FinishReason> reason;
         std::optional<std::string> stop_text;
         std::string text;
         if (id == r_.info.eos && !q.ignore_eos) {
             reason = protocol::FinishReason::stop;
-            text = stop_->release() + piece + decoder_->flush();
+            text = stop.release() + piece + decoder_->flush();
         } else {
-            protocol::StopMatcher::Step step = stop_->push(piece, special);
+            protocol::StopMatcher::Step step = stop.push(piece, special);
             text = std::move(step.text);
             if (step.stop) {
                 reason = protocol::FinishReason::stop;
                 stop_text = std::move(step.stop);
             } else if (r_.completion_tokens == max_tokens_ || r_.prompt_tokens + r_.completion_tokens == limit_) {
                 reason = protocol::FinishReason::length;
-                text += stop_->release() + decoder_->flush();
+                text += stop.release() + decoder_->flush();
             }
         }
         const auto now = Clock::now();
@@ -203,14 +204,14 @@ public:
 
 private:
     // The matcher past the sampled id; a masked or unaccepted id is the backend's fault (the failure path).
-    void advance(std::int32_t id) {
+    void advance(grammar::Matcher& matcher, std::int32_t id) {
         const auto t0 = Clock::now();
         const auto i = static_cast<std::size_t>(id);
         if (id < 0 || i / 64 >= bits_.size() || (bits_[i / 64] >> (i % 64) & 1U) == 0) {
             throw std::logic_error(
                 "generate " + r_.request.id + ": the backend sampled masked id " + std::to_string(id));
         }
-        if (id != r_.info.eos && !matcher_->accept(id)) {
+        if (id != r_.info.eos && !matcher.accept(id)) {
             throw std::logic_error(
                 "generate " + r_.request.id + ": the grammar does not accept sampled id " + std::to_string(id));
         }

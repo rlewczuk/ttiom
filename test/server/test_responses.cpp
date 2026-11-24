@@ -167,6 +167,7 @@ rs::NewId counter() {
 }
 std::vector<std::string> types(const std::vector<rs::Event>& events) {
     std::vector<std::string> out;
+    out.reserve(events.size());
     for (const auto& e : events) {
         out.push_back(e.type);
     }
@@ -593,6 +594,7 @@ TEST_SUITE("responses") {
                                             {"assistant", "a2", tag1_text + "text wins", json::array(), ""},
                                             {"user", "the summary", "", json::array(), ""}});
         std::vector<std::string> notes;
+        notes.reserve(w.notes.size());
         for (const auto& n : w.notes) {
             notes.push_back(n.what + " " + n.detail);
         }
@@ -624,6 +626,7 @@ TEST_SUITE("responses") {
                                             {"user", "q2", "", json::array(), ""},
                                             {"user", "q3", "", json::array(), ""}});
         std::vector<std::string> notes;
+        notes.reserve(w.notes.size());
         for (const auto& n : w.notes) {
             notes.push_back(n.what + " " + n.detail);
         }

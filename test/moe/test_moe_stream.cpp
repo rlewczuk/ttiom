@@ -171,7 +171,9 @@ TEST_SUITE("stream") {
         rig.world.log.clear();
         rig.world.cold_waves_held = true;
         Driver d = rig.driver();
-        d.picks = [](int, std::int64_t pos, int j) { return 100 + static_cast<int>((pos + (2 * j)) % 12); };
+        d.picks = [](int, std::int64_t pos, int j) {
+            return 100 + static_cast<int>((pos + (std::int64_t{2} * j)) % 12);
+        };
         d.run(Mode::Prefill, 0, kChunk);
         const std::vector<std::string> offline{"100", "101", "102", "103", "105", "106", "107", "108", "109", "111"};
         for (int l = 0; l < kLayers; ++l) {

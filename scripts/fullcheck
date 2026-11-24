@@ -18,7 +18,7 @@ here=$(dirname "$(realpath "$0")")
 
 all_steps=(static asan tsan memcheck watcher clang full)
 declare -A about=(
-    [static]="cppcheck + clang-tidy-20 on src, app, test (~1.5 min)"
+    [static]="cppcheck + clang-tidy-20 on src, app, test (~9 min, ~17 on a loaded machine)"
     [asan]="ASan + UBSan build, tests except model and long (~1 min)"
     [tsan]="TSan build, tests except model and long (~20 min; a cold TSan build adds its compile time)"
     [memcheck]="valgrind memcheck on the test executables except model and long (~30 min)"

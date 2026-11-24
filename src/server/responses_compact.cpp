@@ -100,7 +100,7 @@ void request_error(Log& log, Response& r, const gen::ApiError& e, const std::str
 
 }  // namespace
 
-void add_compact_route(Router& router, gen::Generation& generation, Log& log, std::shared_ptr<Ids> ids) {
+void add_compact_route(Router& router, gen::Generation& generation, Log& log, const std::shared_ptr<Ids>& ids) {
     router.add("POST", "/v1/responses/compact", [&generation, &log, ids](const Request& q, Response& r) {
         const std::string id = ids->next("resp_");
         auto parsed = parse_body(q.body);

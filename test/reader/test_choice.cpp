@@ -17,7 +17,7 @@ using ttiom::reader::detail::expected_s;
 
 namespace {
 
-constexpr std::uint64_t MiB = 1024 * 1024;
+constexpr std::uint64_t MiB = std::uint64_t{1024} * 1024;
 
 Candidate holder(std::uint64_t demand, std::uint64_t promotion, std::uint64_t prefetch, double rate) {
     return {.holds = true, .avoid = false, .queued = {demand, promotion, prefetch}, .rate_bps = rate};

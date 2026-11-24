@@ -215,9 +215,9 @@ TEST_SUITE("output_grammar") {
         CHECK_FALSE(accepts(json, "Text.\n\n" + block({paris})));
         // encoding.py's exact layout inside the block.
         std::string spaced = block({paris});
-        CHECK_FALSE(accepts(req, spaced.replace(spaced.find("\n"), 1, " \n")));
+        CHECK_FALSE(accepts(req, spaced.replace(spaced.find('\n'), 1, " \n")));
         std::string newline = block({paris});
-        CHECK_FALSE(accepts(req, newline.replace(newline.find("\n"), 1, "\n\n")));
+        CHECK_FALSE(accepts(req, newline.replace(newline.find('\n'), 1, "\n\n")));
         std::string between = block({paris, paris});
         CHECK_FALSE(accepts(req, between.replace(between.find("invoke>\n") + 7, 1, "\n\n")));
         std::string inner = block({paris});

@@ -689,7 +689,7 @@ TEST_SUITE("scheduler") {
             check_fallback(b);
             REQUIRE(rec.queue_ms.has_value());
             // F arrived just after A's 300 ms prefill began: measured from the first arrival, not the re-send.
-            CHECK(*rec.queue_ms >= 250);
+            CHECK(*rec.queue_ms >= 250);  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
         }
         SUBCASE("a second Request waiting: the fallback keeps its place ahead of it") {
             Bench b({"sessions=1", script({{"rules", {long_a, refuse, reply}}})}, fast(2));

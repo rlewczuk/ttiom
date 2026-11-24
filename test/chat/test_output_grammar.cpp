@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "grammar_check.hpp"
+#include "time_bound.hpp"
 #include "ttiom/chat/output_constraint.hpp"
 
 namespace {
@@ -260,7 +261,7 @@ TEST_SUITE("output_grammar") {
         const auto m = ttiom::test::chat::matcher_for_text(text);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         MESSAGE("build and compile: " << s * 1000 << " ms, " << text.size() << " bytes");
-        CHECK(s < 1.0);
+        CHECK(s < 1.0 * ttiom::test::time_scale());
         CHECK(text.size() < 1'048'576);  // the exact grammar is over 1 MiB
         const auto ok = [&](const std::string& out) { return refusal(m, out).empty(); };
         const auto calls = [](const std::vector<std::string>& params) {

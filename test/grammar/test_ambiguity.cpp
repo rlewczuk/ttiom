@@ -12,6 +12,7 @@
 
 #include "check.hpp"
 #include "grammars.hpp"
+#include "time_bound.hpp"
 #include "ttiom/grammar/grammar.hpp"
 #include "vocab.hpp"
 
@@ -103,7 +104,7 @@ TEST_CASE("parse-stack cap: an initial set over 4096 stacks is refused at compil
         CAPTURE(n);
         const auto start = Clock::now();
         CHECK_THROWS_WITH_AS(compile(doubling_chain(n), v), doctest::Contains("4096"), GrammarError);
-        CHECK(ms_since(start) < 50.0);
+        CHECK(ms_since(start) < 50.0 * ttiom::test::time_scale());
     }
     // n = 12: exactly 4096 stacks, not capped.
     Matcher m(compile(doubling_chain(12), v));
@@ -124,11 +125,11 @@ TEST_CASE("parse-stack cap: a set growing with the output is pruned, the mask st
         CAPTURE(level);
         auto start = Clock::now();
         REQUIRE(m.accept(open));
-        CHECK(ms_since(start) < 50.0);
+        CHECK(ms_since(start) < 50.0 * ttiom::test::time_scale());
         CHECK(m.pruned() == (level >= 11));
         start = Clock::now();
         const auto bits = tg::mask_of(m, v);
-        CHECK(ms_since(start) < 50.0);
+        CHECK(ms_since(start) < 50.0 * ttiom::test::time_scale());
         CHECK(tg::count(bits) > 0);
         if (level == 11 || level == 20 || level == 40) {
             CHECK(bits == tg::brute_mask(m, v));

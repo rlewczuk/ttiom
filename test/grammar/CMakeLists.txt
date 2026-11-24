@@ -24,6 +24,7 @@ target_link_libraries(test_grammar
 )
 
 ttiom_add_test(NAME host_grammar COMMAND test_grammar --test-suite-exclude=tokenizer LABEL host)
+set_tests_properties(host_grammar PROPERTIES RUN_SERIAL TRUE)  # alone under ctest -j: wall-clock bounds
 # On the vocabulary of $TTIOM_ISTA_DIR's shard 1 (its header only, a few MB): the real trie and the mask costs.
 ttiom_add_test(NAME host_grammar_tokenizer COMMAND test_grammar --test-suite=tokenizer
                LABEL host NEEDS TTIOM_ISTA_DIR)

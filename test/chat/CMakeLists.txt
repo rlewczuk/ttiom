@@ -39,3 +39,4 @@ target_compile_definitions(test_chat
 )
 
 ttiom_add_test(NAME host_chat COMMAND test_chat LABEL host)
+set_tests_properties(host_chat PROPERTIES RUN_SERIAL TRUE)  # alone under ctest -j: wall-clock bounds

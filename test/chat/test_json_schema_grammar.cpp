@@ -14,6 +14,7 @@
 
 #include "grammar/vocab.hpp"
 #include "grammar_check.hpp"
+#include "time_bound.hpp"
 #include "ttiom/chat/output_constraint.hpp"
 
 namespace {
@@ -338,7 +339,7 @@ TEST_SUITE("output_grammar_json") {
         CHECK(refusal(matcher_for(json_content(chain_schema)), "40") == "");
         CHECK_FALSE(refusal(matcher_for(json_content(chain_schema)), "41").empty());
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        CHECK(s < 1.0);
+        CHECK(s < 1.0 * ttiom::test::time_scale());
     }
 
     // An additional member's key is any string in dump()'s spelling but the declared keys, also where they hold
@@ -445,7 +446,7 @@ TEST_SUITE("output_grammar_json") {
         m.mask(bits);
         const double s = seconds_since(t0);
         MESSAGE("accept and mask at depth " << depth << ": " << s * 1000 << " ms");
-        CHECK(s < 0.5);
+        CHECK(s < 0.5 * ttiom::test::time_scale());
         CHECK(refusal(matcher_for(c), nest(depth, R"({"c": )", R"({"x": {}})", "}")) == "");
         CHECK_FALSE(refusal(matcher_for(c), nest(depth, R"({"c": )", R"({"x": {}, "c": {}})", "}")).empty());
     }
@@ -465,7 +466,7 @@ TEST_SUITE("output_grammar_json") {
         auto t0 = std::chrono::steady_clock::now();
         const OutputConstraint tool = with_calls(OutputConstraint::Calls::required, {{"f", params}});
         matcher_for(tool);
-        CHECK(seconds_since(t0) < 0.5);
+        CHECK(seconds_since(t0) < 0.5 * ttiom::test::time_scale());
         OutputConstraint content = json_content(params);
         CHECK(refusal(matcher_for(content), R"({"p": "y"})") == "");
         CHECK_FALSE(refusal(matcher_for(content), R"({"p": "z"})").empty());
@@ -476,7 +477,7 @@ TEST_SUITE("output_grammar_json") {
         }
         t0 = std::chrono::steady_clock::now();
         const auto m = matcher_for(json_content(ordered_json::parse(schema)));
-        CHECK(seconds_since(t0) < 0.5);
+        CHECK(seconds_since(t0) < 0.5 * ttiom::test::time_scale());
         CHECK(refusal(m, nest(levels, R"({"a": )", "1", "}")) == "");
         CHECK_FALSE(refusal(m, nest(levels, R"({"a": )", "\"1\"", "}")).empty());
     }
@@ -512,6 +513,6 @@ TEST_SUITE("output_grammar_json") {
         CHECK(accepts(json_content(ordered_json::parse(R"({"const":)" + nest(deep, "[", "1", "]") + "}")), "{}"));
         const double s = seconds_since(t0);
         MESSAGE("10k-deep schemas: " << s * 1000 << " ms");
-        CHECK(s < 1.0);
+        CHECK(s < 1.0 * ttiom::test::time_scale());
     }
 }

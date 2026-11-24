@@ -36,7 +36,7 @@ bool class_meets(const Ranges& r, std::uint32_t lo, std::uint32_t hi) {
     return it != r.end() && it->first <= hi;
 }
 
-void expand(const GrammarImpl& g, StackSet& work, StackSet& out) {
+bool expand(const GrammarImpl& g, StackSet& work, StackSet& out) {
     // n ambiguous nullable items in a row lead 2^n paths to the same stacks. Past the first few expansions (the
     // usual case never gets there, and pays no hashing), a stack this call has already reached is dropped.
     constexpr std::size_t dedup_after = 64;
@@ -78,9 +78,14 @@ void expand(const GrammarImpl& g, StackSet& work, StackSet& out) {
             cur.push_back(rule.alts[0]);
         }
         if (!dropped && !reached_before(cur)) {
+            if (out.n == max_stacks) {
+                work.n = 0;
+                return true;
+            }
             std::swap(out.push(), cur);
         }
     }
+    return false;
 }
 
 void sort_unique(StackSet& stacks) {
@@ -113,9 +118,15 @@ const Elem* top(const GrammarImpl& g, const Stack& s) { return s.empty() ? nullp
 
 // One byte: the stacks of `in` that survive it, and `p` the new pending state; empty when none does or the byte
 // is invalid UTF-8 (`p` is then unspecified). The result is `in` itself when a pending byte drops no stack,
-// otherwise `out`'s stacks.
+// otherwise `out`'s stacks. Sets `capped` (never clears it) when the expansion stopped at max_stacks.
 std::span<const Stack> step_byte(
-    const GrammarImpl& g, std::span<const Stack> in, Pending& p, std::uint8_t b, StackSet& out, StackSet& work) {
+    const GrammarImpl& g,
+    std::span<const Stack> in,
+    Pending& p,
+    std::uint8_t b,
+    StackSet& out,
+    StackSet& work,
+    bool& capped) {
     const ByteResult r = step_utf8(p, b);
     if (!r.ok) {
         return {};
@@ -131,7 +142,9 @@ std::span<const Stack> step_byte(
                 ++c.back();
             }
         }
-        expand(g, work, out);
+        if (expand(g, work, out)) {
+            capped = true;
+        }
         sort_unique(out);
         return out.view();
     }
@@ -169,7 +182,8 @@ struct Walker {
         for (std::uint32_t e = n.edge_begin; e < n.edge_end; ++e) {
             const TrieEdge& edge = v.edges[e];
             Pending q = p;
-            const std::span<const Stack> after = step_byte(g, set, q, edge.byte, next, work);
+            bool capped = false;  // accept of the same bytes reaches the same capped set and records it
+            const std::span<const Stack> after = step_byte(g, set, q, edge.byte, next, work, capped);
             if (after.empty()) {
                 continue;
             }
@@ -242,9 +256,10 @@ bool Matcher::accept_bytes(std::string_view bytes) {
     detail::StackSet sets[2], work;
     std::span<const detail::Stack> cur = stacks_;
     int k = 0;
+    bool capped = false;
     for (const char c : bytes) {
         const std::span<const detail::Stack> next =
-            detail::step_byte(g, cur, p, static_cast<std::uint8_t>(c), sets[k], work);
+            detail::step_byte(g, cur, p, static_cast<std::uint8_t>(c), sets[k], work, capped);
         if (next.empty()) {
             return false;
         }
@@ -255,6 +270,7 @@ bool Matcher::accept_bytes(std::string_view bytes) {
     }
     stacks_ = std::vector<detail::Stack>(cur.begin(), cur.end());
     pending_ = p;
+    pruned_ = pruned_ || capped;
     return true;
 }
 
@@ -281,7 +297,9 @@ bool Matcher::accept_special_id(std::int32_t id) {
     if (work.n == 0) {
         return false;
     }
-    detail::expand(g, work, out);
+    if (detail::expand(g, work, out)) {
+        pruned_ = true;
+    }
     detail::sort_unique(out);
     stacks_.assign(out.items.begin(), out.items.begin() + static_cast<std::ptrdiff_t>(out.n));
     return true;

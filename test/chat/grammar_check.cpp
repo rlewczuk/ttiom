@@ -50,6 +50,7 @@ std::string refusal(ttiom::grammar::Matcher m, const std::string& output) {
             return "item " + std::to_string(i) + " refused: special " + std::get<protocol::Special>(parts[i]).name;
         }
     }
+    CHECK(!m.pruned());  // GRAMMAR-BUILD's grammars stay under the parse-stack cap
     return m.accepting() ? "" : "not accepting";
 }
 

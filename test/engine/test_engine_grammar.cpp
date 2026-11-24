@@ -270,6 +270,55 @@ TEST_SUITE("grammar") {
         CHECK(thinks >= 1);
     }
 
+    TEST_CASE("parse-stack cap: refused at the start, pruned mid-request with one grammar_pruned warning") {
+        // GRAMMAR's r-002 R2-1 at n = 30: 2^30 stacks at the start.
+        std::string chain = "root ::= a0\n";
+        for (int i = 0; i < 30; ++i) {
+            const std::string next = "a" + std::to_string(i + 1);
+            chain += "a" + std::to_string(i) + " ::= " + next + " \"x\" | " + next + " \"y\"\n";
+        }
+        chain += "a30 ::= \"z\"\n";
+        const std::string refusal = grammar_refusal(chain);
+        CHECK(refusal.find("4096") != std::string::npos);
+        {
+            EngineHarness h({});
+            serve(h, {gen("cap", {{"text", "hi"}, {"grammar", chain}})});
+            check_refusal(h.out().lines(), h.err().lines(), "cap", 2, refusal, true);
+            CHECK(h.fake().record().samples.empty());
+            CHECK(h.fake().record().prefills.empty());
+        }
+        // 12 forced doubling levels (4096 stacks after 11 tokens, not capped), then e: the 12th token caps the set
+        // whatever the fake samples (plan decision 3).
+        std::string deep = "root ::= d0\n";
+        for (int i = 0; i < 12; ++i) {
+            const std::string next = "d" + std::to_string(i + 1);
+            deep += "d" + std::to_string(i) + " ::= \"(\" " + next + " \")\" \"x\" | \"(\" " + next + " \")\" \"y\"\n";
+        }
+        deep += "d12 ::= e\ne ::= \"(\" e \")\" \"x\" | \"(\" e \")\" \"y\" | \"z\"\n";
+        EngineHarness h({"fake.eos_after=0"});
+        serve(
+            h,
+            {gen("deep", {{"text", "go"}, {"grammar", deep}, {"seed", 3}, {"temperature", 1}, {"max_tokens", 512}})});
+        const Lines out = h.out().lines();
+        const Lines warnings = of(h.err().lines(), "warning");
+        REQUIRE(warnings.size() == 1);
+        CHECK(warnings[0].at("code") == "grammar_pruned");
+        CHECK(warnings[0].at("message").get<std::string>().starts_with("deep: "));
+        CHECK(final_of(out, "deep").at("finish_reason") == "stop");
+        const std::vector<std::int32_t> ids = token_ids(out, "deep");
+        REQUIRE(ids.size() > 12);
+        CHECK(ids.back() == eos);
+        const ttiom::grammar::Grammar compiled = ttiom::grammar::compile(deep, ttiom::test::engine::byte_vocabulary());
+        ttiom::grammar::Matcher m(compiled);
+        const ttiom::engine::ByteCodec codec;
+        for (std::size_t i = 0; i + 1 < ids.size(); ++i) {
+            CAPTURE(i);
+            REQUIRE(m.accept_bytes(codec.token_bytes(ids[i])));
+        }
+        CHECK(m.accepting());
+        CHECK(m.pruned());
+    }
+
     TEST_CASE("other ends: a stop string inside the grammar's output, max_tokens") {
         const Lines out = run_fake(
             {"fake.eos_after=-1"},

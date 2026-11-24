@@ -126,7 +126,7 @@ As a request line:
   4. puts `*` or `+` on an item that can match the empty text (`("a"?)*`, `(.*)+`);
   5. has a rule that matches no finite text (`a ::= "x" a`), or a class that matches no code point;
   6. names in `<"…">` a text that is not a special token of the engine's vocabulary (§ Prompts), or EOS's text `<｜end▁of▁sentence｜>`;
-  7. exceeds a limit: a text over 1,048,576 bytes, over 16,384 rules, or groups nested over 64 deep.
+  7. exceeds a limit: a text over 1,048,576 bytes, over 16,384 rules, groups nested over 64 deep, or an initial parse-stack set over 4,096 stacks (ambiguity that nests at the start, e.g. `a ::= b "x" | b "y"` chained).
 
   Rules 1–6 apply to every rule defined, used or not. The engine refuses every grammar that breaks a rule or a limit, and it may refuse others too: a driver handles `unsupported_grammar` for any grammar. Rules 3–5 also guarantee that every state an accepted grammar reaches can still complete `root`, since both vocabularies hold a token for every single byte (ByteCodec's 256 byte tokens, the real vocabulary's 256 byte-level tokens); so the allowed set (below) is never empty.
 - **Compile at arrival.**
@@ -146,6 +146,7 @@ A grammar with no `root`, and its refusal:
 - **Masked sampling.**
   - At each sampled token, the allowed set A holds the plain tokens whose bytes keep the output a prefix of a text of `root`'s language, the special tokens that a next `<"…">` names, and EOS when the output so far is a complete `root`.
   - **Order:** the tokens outside A are removed before temperature. Temperature 0 is the argmax over A (ties by lower id). Otherwise the sampling rule of `docs/engine.md` § Generation runs over A only: `top_k` among A, the softmax over A, the `top_p` prefix, the same draw.
+  - **Parse-stack cap:** when a step's parse stacks would exceed 4,096, the engine keeps a deterministic subset of them. A is then a non-empty subset of the exact set (EOS may be left out where only a dropped stack was complete), the output still matches the grammar, and the engine writes `warning` `grammar_pruned` once for the request.
   - **EOS** is allowed exactly in an accepting state. When A is {EOS}, EOS is written (forced) and the request ends with `finish_reason` `stop`, as at any EOS. The decode step still runs.
   - Stop strings, `max_tokens`, the context limit and cancel end the request as they end any other, possibly with the output cut short of a complete `root`. Held text works as without a grammar (§ stdout).
   - The same prompt, fields, `seed` and `grammar` under the same config give the same tokens. In Reproducible Mode the `grammar` stays: `sampling_overridden` replaces only the sampling fields. A `generate` without `grammar` is sampled with no mask.
@@ -241,6 +242,7 @@ Warning codes:
 | `sampling_overridden` | Reproducible Mode replaced a request's sampling fields with greedy, seed 0 |
 | `unknown_cancel` | a cancel of an id that is neither queued nor running |
 | `skip_inactive` | at startup, a `moe.skip.*` rule key is not at its default while `moe.skip.candidates` is `off`: nothing is skipped; the message names the keys |
+| `grammar_pruned` | a step's parse stacks reached 4,096 and the engine kept a subset (§ Grammars, Masked sampling); once per request, the message names its id |
 
 ## Error codes
 

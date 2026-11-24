@@ -216,6 +216,12 @@ private:
                 "generate " + r_.request.id + ": the grammar does not accept sampled id " + std::to_string(id));
         }
         r_.timings.mask_ms += ms_between(t0, Clock::now());
+        if (!pruned_warned_ && matcher.pruned()) {  // § Grammars, Masked sampling: once per request
+            pruned_warned_ = true;
+            r_.warning(
+                "grammar_pruned",
+                r_.request.id + ": the grammar's parse stacks reached 4096; some continuations are no longer allowed");
+        }
     }
 
     void progress() {
@@ -238,6 +244,7 @@ private:
     Clock::time_point decode_start_, last_event_;
     std::optional<grammar::Matcher> matcher_;  // with a grammar
     std::vector<std::uint64_t> bits_;          // its mask, then the EOS rule
+    bool pruned_warned_ = false;
 };
 
 }  // namespace

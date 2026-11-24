@@ -138,6 +138,11 @@ TEST_CASE("every event type round-trips strictly through its stream") {
         {HostCacheLoadedEvent{.t = 162.2, .ms = 146362.2, .experts = 15360, .bytes = 149091778560, .failed = 0},
          Stream::err},
         {WarningEvent{.t = 0.2, .code = "unknown_cancel", .message = "cancel of r0"}, Stream::err},
+        {WarningEvent{
+             .t = 0.3,
+             .code = "grammar_pruned",
+             .message = "r1: the grammar's parse stacks reached 4096; some continuations are no longer allowed"},
+         Stream::err},
         {ErrorEvent{.t = 12.004, .code = ErrorCode::line_too_long, .message = "line over"}, Stream::err},
         {ErrorEvent{.t = 1, .code = ErrorCode::bad_request, .message = "temperature: negative", .id = "r9"},
          Stream::err},

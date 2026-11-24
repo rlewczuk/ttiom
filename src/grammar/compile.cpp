@@ -257,7 +257,9 @@ Grammar compile(std::string_view text, const Vocabulary& vocabulary) {
     for (const std::uint32_t start : g->rules[root].alts) {
         work.push() = Stack{start};
     }
-    expand(*g, work, expanded);
+    if (expand(*g, work, expanded)) {
+        fail(g->rules[root].offset, "more than " + std::to_string(max_stacks) + " parse stacks at the start");
+    }
     sort_unique(expanded);
     g->initial.assign(expanded.items.begin(), expanded.items.begin() + static_cast<std::ptrdiff_t>(expanded.n));
     Grammar out;

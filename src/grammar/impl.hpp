@@ -95,11 +95,16 @@ struct StackSet {
     std::span<const Stack> view() const { return {items.data(), n}; }
 };
 
+// The most stacks one set holds (docs/ENGINE-JSONL.md § Grammars: refusal 7 at the start, Masked sampling's
+// deterministic subset later): ambiguity that nests (a ::= b "x" | b "y", chained) doubles them per level.
+constexpr std::size_t max_stacks = 4096;
+
 // Replaces every Ref/End top of the stacks in `work` by what they expand to and appends the results (terminal
 // tops, or the empty stack) to `out`. Empties `work`. A stack reached again in the same call is dropped (past a
 // few expansions), so the work is bounded by the distinct stacks, not by the paths to them; `out` may still hold
-// duplicates, which sort_unique removes.
-void expand(const GrammarImpl& g, StackSet& work, StackSet& out);
+// duplicates, which sort_unique removes. Returns true when it stopped at the cap: `out` already held max_stacks
+// results (raw, duplicates counted) and another was reached; the rest of `work` is dropped.
+[[nodiscard]] bool expand(const GrammarImpl& g, StackSet& work, StackSet& out);
 void sort_unique(StackSet& stacks);
 
 }  // namespace ttiom::grammar::detail

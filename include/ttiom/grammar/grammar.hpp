@@ -90,6 +90,10 @@ public:
     bool accept_special(std::string_view text);
     // The items so far are a complete root: EOS is allowed here.
     bool accepting() const;
+    // A step of this Matcher hit the parse-stack cap (docs/ENGINE-JSONL.md § Grammars, Masked sampling): its sets
+    // are then a deterministic subset, the masks a non-empty subset of the exact ones. Sticky; copied with the
+    // Matcher.
+    bool pruned() const { return pruned_; }
 
 private:
     bool accept_special_id(std::int32_t id);
@@ -97,6 +101,7 @@ private:
     Grammar grammar_;
     std::vector<detail::Stack> stacks_;  // sorted, deduplicated; the empty stack is a complete root
     detail::Pending pending_;
+    bool pruned_ = false;
 };
 
 }  // namespace ttiom::grammar

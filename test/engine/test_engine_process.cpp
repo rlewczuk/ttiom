@@ -264,8 +264,12 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
              }},
             // 15 marks 200 ms apart: a 3 s step under a 1,000 ms timeout.
             {"join", [] { return join_scenario({}, true); }},
-            // 5 marks 200 ms apart, then the step blocks: the watchdog fires 1,000 ms after the last mark.
-            {"join_stall", [] { return join_scenario({"fake.join_marks=5", "fake.join_stall=true"}, false); }},
+            // 3 marks 600 ms apart (1.8 s, longer than the timeout), then the step blocks: the watchdog fires 1,000 ms
+            // after the last mark. 600 ms is above the 500 ms beat, so every mark writes a busy line.
+            {"join_stall",
+             [] {
+                 return join_scenario({"fake.join_marks=3", "fake.join_every_ms=600", "fake.join_stall=true"}, false);
+             }},
             {"deadline", deadline_scenario},
             {"sigterm", after_first_token([](Subprocess& p) { p.signal(SIGTERM); })},
             {"stdout_closed", after_first_token([](Subprocess& p) { p.close_stdout(); })},
@@ -511,11 +515,24 @@ TEST_SUITE("process") {
         REQUIRE(!o.err.empty());
         CHECK(o.err.back().value("type", "") == "fatal");
         CHECK(o.err.back().value("code", "") == "step_timeout");
-        // 5 marks (1.0 s), then the timeout (1.0 s) and the watchdog's period (0.1 s), plus slack.
-        const double s = seconds(o.f.exited - o.event);
-        CHECK(s >= 2.0);
-        CHECK(s <= 2.0 + 0.1 + 1.0);
-        MESSAGE("join_stall: exit " << s << " s after the write");
+        // The process's startup is not in any budget and has no upper limit under load, so the upper bound starts at
+        // the last mark, seen as its busy line (a late read of it only shortens the span): then the timeout (1.0 s)
+        // and the watchdog's period (0.1 s), plus slack. The lower bound stays on the write: 3 marks (1.8 s) and
+        // the timeout (1.0 s); load only lengthens it.
+        Clock::time_point last_busy{};
+        int busy = 0;
+        for (std::size_t i = 0; i < o.out.size(); ++i) {
+            if (o.out[i].value("type", "") == "busy") {
+                ++busy;
+                last_busy = o.f.out[i].at;
+            }
+        }
+        REQUIRE(busy == 3);  // every mark seen, so the last busy line is the last mark
+        const double from_write = seconds(o.f.exited - o.event);
+        const double from_mark = seconds(o.f.exited - last_busy);
+        MESSAGE("join_stall: exit " << from_write << " s after the write, " << from_mark << " s after the last mark");
+        CHECK(from_write >= 3 * 0.6 + 1.0);
+        CHECK(from_mark <= 1.0 + 0.1 + 1.0);
     }
 
     TEST_CASE("exit deadline: a fail() blocked behind a full stdout pipe still exits 5, 5-10 s after the last line") {

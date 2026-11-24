@@ -418,7 +418,8 @@ TEST_SUITE("errors") {
         };
         // The deepest array opens at depth 255: rendered, its value written with to_json (as encoding.py).
         std::string text;
-        for (const Part& part : prompt(render(with_args(R"({"a":)" + nest(255) + "}"))).parts) {
+        const Parts rendered = prompt(render(with_args(R"({"a":)" + nest(255) + "}")));
+        for (const Part& part : rendered.parts) {
             if (const auto* s = std::get_if<std::string>(&part)) {
                 text += *s;
             }

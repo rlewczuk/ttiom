@@ -237,7 +237,14 @@ std::string other_key(GrammarWriter& w, const std::vector<std::string>& keys) {
             }
             if (!others.empty()) {
                 const std::string t = tail(step.to);
-                alt(byte_class(others) + (t.empty() ? "" : " " + t) + " " + rest);
+                std::string choice = byte_class(others);
+                if (!t.empty()) {
+                    choice += ' ';
+                    choice += t;
+                }
+                choice += ' ';
+                choice += rest;
+                alt(choice);
             }
         }
         names[i] = w.rule(body);

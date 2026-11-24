@@ -35,7 +35,13 @@ std::string doubling_chain(int n) {
     std::string g = "root ::= a0\n";
     for (int i = 0; i < n; ++i) {
         const std::string next = "a" + std::to_string(i + 1);
-        g += "a" + std::to_string(i) + " ::= " + next + " \"x\" | " + next + " \"y\"\n";
+        g += 'a';
+        g += std::to_string(i);
+        g += " ::= ";
+        g += next;
+        g += " \"x\" | ";
+        g += next;
+        g += " \"y\"\n";
     }
     return g + "a" + std::to_string(n) + " ::= \"z\"\n";
 }

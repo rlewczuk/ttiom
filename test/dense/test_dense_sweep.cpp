@@ -317,7 +317,7 @@ std::vector<std::byte> masked(std::vector<std::byte> a, std::size_t row, const s
     return a;
 }
 
-void compare(const Result& sweep, const Result& chunks, Compare what) {
+void compare(const Result& sweep, const Result& chunks, const Compare& what) {
     REQUIRE(sweep.logits.size() == chunks.logits.size());
     for (std::size_t i = 0; i < sweep.logits.size(); ++i) {
         CAPTURE(i);

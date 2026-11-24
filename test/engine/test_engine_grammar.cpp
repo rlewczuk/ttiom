@@ -275,7 +275,13 @@ TEST_SUITE("grammar") {
         std::string chain = "root ::= a0\n";
         for (int i = 0; i < 30; ++i) {
             const std::string next = "a" + std::to_string(i + 1);
-            chain += "a" + std::to_string(i) + " ::= " + next + " \"x\" | " + next + " \"y\"\n";
+            chain += 'a';
+            chain += std::to_string(i);
+            chain += " ::= ";
+            chain += next;
+            chain += " \"x\" | ";
+            chain += next;
+            chain += " \"y\"\n";
         }
         chain += "a30 ::= \"z\"\n";
         const std::string refusal = grammar_refusal(chain);
@@ -292,7 +298,13 @@ TEST_SUITE("grammar") {
         std::string deep = "root ::= d0\n";
         for (int i = 0; i < 12; ++i) {
             const std::string next = "d" + std::to_string(i + 1);
-            deep += "d" + std::to_string(i) + " ::= \"(\" " + next + " \")\" \"x\" | \"(\" " + next + " \")\" \"y\"\n";
+            deep += 'd';
+            deep += std::to_string(i);
+            deep += " ::= \"(\" ";
+            deep += next;
+            deep += " \")\" \"x\" | \"(\" ";
+            deep += next;
+            deep += " \")\" \"y\"\n";
         }
         deep += "d12 ::= e\ne ::= \"(\" e \")\" \"x\" | \"(\" e \")\" \"y\" | \"z\"\n";
         EngineHarness h({"fake.eos_after=0"});

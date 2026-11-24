@@ -755,7 +755,8 @@ def test_signal_to_device_run_stops_the_job_and_resets_once(machine, sig, option
 @pytest.mark.parametrize(
     ("args", "status"),
     [
-        (["--timeout", "1", "--", "sh", "-c", "echo $$ >{pid}; exec sleep 30"], 124),
+        # 1 s at SECOND_MS: the job writes its pid before the timeout, even on a loaded machine.
+        (["--timeout", "5", "--", "sh", "-c", "echo $$ >{pid}; exec sleep 30"], 124),
         # The job keeps the default SIGPIPE: it dies of its own write, as it would without device-run.
         (["--", "sh", "-c", "echo $$ >{pid}; echo lost >&2; exit 3"], 141),
     ],

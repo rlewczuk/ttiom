@@ -49,6 +49,9 @@ public:
     std::vector<Event> tool_call_start(const generation::ToolCallStart& start);
     std::vector<Event> tool_call_arguments(int index, std::string_view delta);
     std::vector<Event> tool_call_done(int index, std::string_view input);
+    // A call the parser ended incomplete: its item closes with status incomplete, keeping the arguments (or input)
+    // so far; the response's status still follows finish().
+    std::vector<Event> tool_call_incomplete(int index, std::string_view input);
     // completed, or incomplete for length (the open item closed with status incomplete).
     std::vector<Event> finish(generation::Finish finish, const generation::Usage& usage, std::int64_t completed_at);
     // The error event, then response.failed (an open item marked incomplete, without its .done events).

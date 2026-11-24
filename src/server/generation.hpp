@@ -106,6 +106,9 @@ struct Sink {
     virtual bool tool_call_start(const ToolCallStart&) = 0;
     virtual bool tool_call_arguments(int index, std::string_view delta) = 0;
     virtual bool tool_call_done(int index, std::string_view input) = 0;  // input: custom calls only
+    // A started call the parser ended incomplete (malformed DSML, or the token limit inside the block); its raw text
+    // follows as content. input: a custom call's input so far. Only Responses marks it; the default ignores it.
+    virtual bool tool_call_incomplete(int /*index*/, std::string_view /*input*/) { return true; }
     virtual void finish(Finish, const Usage&) = 0;
     virtual void error(const ApiError&, bool headers_sent) = 0;  // terminal
 };

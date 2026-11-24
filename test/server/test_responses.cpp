@@ -35,6 +35,7 @@ using ttiom::test::server::check_abort;
 using ttiom::test::server::check_error;
 using ttiom::test::server::ClientResponse;
 using ttiom::test::server::close_calls;
+using ttiom::test::server::DSML;
 using ttiom::test::server::EOS;
 using ttiom::test::server::InProcess;
 using ttiom::test::server::Keys;
@@ -896,6 +897,70 @@ TEST_SUITE("responses") {
         CHECK(types(none.tool_call_done(7, "")).empty());
     }
 
+    TEST_CASE("render: an incomplete call → its item incomplete, then the next item") {
+        const rs::WireRequest w = ok(body());
+        rs::Responder r(w, "m", 1, rs::Dialect::openai, counter());
+        std::vector<rs::Event> all = r.tool_call_start({0, "c", "f", false});
+        append(all, r.tool_call_arguments(0, "{\"tags\": [\""));
+        append(all, r.tool_call_arguments(0, "\"\n"));
+        append(all, r.tool_call_incomplete(0, ""));
+        append(all, r.content("raw"));
+        append(all, r.finish(gen::Finish::stop, {}, 2));
+        CHECK(
+            types(all) == std::vector<std::string>{
+                              "response.created",
+                              "response.in_progress",
+                              "response.output_item.added",
+                              "response.function_call_arguments.delta",
+                              "response.function_call_arguments.delta",
+                              "response.function_call_arguments.done",
+                              "response.output_item.done",
+                              "response.output_item.added",
+                              "response.content_part.added",
+                              "response.output_text.delta",
+                              "response.output_text.done",
+                              "response.content_part.done",
+                              "response.output_item.done",
+                              "response.completed"});
+        const std::string fragment = "{\"tags\": [\"\"\n";
+        CHECK(all[5].data["arguments"] == fragment);
+        CHECK(all[6].data["item"]["status"] == "incomplete");
+        CHECK(all[6].data["item"]["arguments"] == fragment);
+        const json resp = json::parse(all.back().data.dump())["response"];
+        check_response(resp);
+        CHECK(resp["status"] == "completed");
+        CHECK(resp["output"][0]["status"] == "incomplete");
+        CHECK(resp["output"][0]["arguments"] == fragment);
+        CHECK(resp["output"][1]["type"] == "message");
+        CHECK(resp["output"][1]["status"] == "completed");
+        CHECK(resp["output"][1]["content"][0]["text"] == "raw");
+
+        rs::Responder custom(w, "m", 1, rs::Dialect::openai, counter());
+        custom.tool_call_start({0, "c", "patch", true});
+        CHECK(types(custom.tool_call_incomplete(1, "x")).empty());  // not the open call
+        const auto done = custom.tool_call_incomplete(0, "*** par");
+        CHECK(
+            types(done) == std::vector<std::string>{
+                               "response.custom_tool_call_input.delta",
+                               "response.custom_tool_call_input.done",
+                               "response.output_item.done"});
+        CHECK(done[0].data["delta"] == "*** par");
+        CHECK(done[1].data["input"] == "*** par");
+        CHECK(done[2].data["item"]["status"] == "incomplete");
+        CHECK(done[2].data["item"]["input"] == "*** par");
+
+        rs::Responder cut(w, "m", 1, rs::Dialect::openai, counter());
+        cut.tool_call_start({0, "c", "f", false});
+        cut.tool_call_arguments(0, "{\"k\":\"v");
+        cut.tool_call_incomplete(0, "");
+        const auto end = cut.finish(gen::Finish::length, {}, 2);
+        CHECK(types(end) == std::vector<std::string>{"response.incomplete"});
+        const json cut_resp = json::parse(end.back().data.dump())["response"];
+        CHECK(cut_resp["status"] == "incomplete");
+        CHECK(cut_resp["output"][0]["status"] == "incomplete");
+        CHECK(cut_resp["output"][0]["arguments"] == "{\"k\":\"v");
+    }
+
     TEST_CASE("render: the error form, with and without output before it") {
         const rs::WireRequest w = ok(body());
         const gen::ApiError e{503, "server_error", "engine_restarting", std::nullopt, "retry", 10};
@@ -1318,6 +1383,89 @@ TEST_SUITE("responses_e2e") {
         plain.erase("stream");
         const json nb = body_of(post(s.port(), plain));
         CHECK(normalized(nb) == normalized(f));
+    }
+
+    TEST_CASE("an incomplete call (malformed DSML, length): its item incomplete, streaming and not") {
+        // An invoke closed by </calls> without </invoke>: a close that does not match.
+        const auto broken = [](const std::string& name, const std::string& param, const std::string& value) {
+            return cat(
+                {open_calls(),
+                 json::array({"<", DSML, " invoke name=\"" + name + "\">\n"}),
+                 json::array({"<", DSML, " parameter name=\"" + param + "\" string=\"true\">", value}),
+                 json::array({"</", DSML, " parameter>\n"}),
+                 close_calls(),
+                 json{EOS}});
+        };
+        const json rules{
+            {"rules",
+             {{{"when", {{"contains", "broken function"}}}, {"tokens", broken("f", "k", "v1")}},
+              {{"when", {{"contains", "broken custom"}}}, {"tokens", broken("patch", "input", "*** raw\nedit ***")}},
+              {{"when", {{"contains", "cut"}}},
+               {"tokens", cat({open_calls(), call("f", "k", "a long value"), close_calls(), json{EOS}})}}}}};
+        InProcess s({}, {script(rules)});
+        wait_healthy(s.port());
+        const auto p = s.port();
+
+        // The call's item done (incomplete), the raw-text message after it, the response completed; the same body
+        // without streaming.
+        const auto malformed = [&](const std::string& input,
+                                   const std::string& type,
+                                   const std::string& field,
+                                   const std::string& so_far) {
+            CAPTURE(input);
+            json b = resp(input, chat_mode);
+            b["tools"] = tools_fg;
+            json sb = b;
+            sb["stream"] = true;
+            const RStream st = check_rstream(post(p, sb));
+            const auto o = outline(st);
+            const auto done = std::find(o.begin(), o.end(), "done " + type);
+            REQUIRE(done != o.end());
+            CHECK(std::find(done, o.end(), "added message") != o.end());
+            json item;
+            for (std::size_t i = 0; i < st.events.size(); ++i) {
+                if (st.types[i] == "response.output_item.done" && st.events[i]["item"]["type"] == type) {
+                    item = st.events[i]["item"];
+                }
+            }
+            CHECK(item["status"] == "incomplete");
+            CHECK(item[field] == so_far);
+            const json& f = st.final;
+            CHECK(f["status"] == "completed");
+            std::size_t at = 0;
+            while (at < f["output"].size() && f["output"][at]["type"] != type) {
+                ++at;
+            }
+            REQUIRE(at + 1 < f["output"].size());
+            CHECK(f["output"][at] == item);
+            const json& msg = f["output"][at + 1];
+            CHECK(msg["type"] == "message");
+            CHECK(msg["status"] == "completed");
+            CHECK(msg["content"][0]["text"].get<std::string>().find("invoke name=") != std::string::npos);
+            CHECK(normalized(body_of(post(p, b))) == normalized(f));
+        };
+        malformed("broken function", "function_call", "arguments", "{\"k\": \"v1\"");
+        malformed("broken custom", "custom_tool_call", "input", "*** raw\nedit ***");
+
+        // Length inside the value: the call's item incomplete with its fragment, the response incomplete.
+        json b = resp("cut", {{"max_output_tokens", 10}, {"reasoning", {{"effort", "none"}}}});  // the value: token 10
+        b["tools"] = tools_fg;
+        json sb = b;
+        sb["stream"] = true;
+        const RStream st = check_rstream(post(p, sb), "response.incomplete");
+        const json& f = st.final;
+        CHECK(f["status"] == "incomplete");
+        CHECK(f["incomplete_details"] == json{{"reason", "max_output_tokens"}});
+        json call_item;
+        for (const json& it : f["output"]) {
+            if (it["type"] == "function_call") {
+                call_item = it;
+            }
+        }
+        CHECK(call_item["status"] == "incomplete");
+        const std::string args = call_item["arguments"];
+        CHECK(args.starts_with("{\"k\": \""));
+        CHECK(normalized(body_of(post(p, b))) == normalized(f));
     }
 
     TEST_CASE("encrypted_content: only with the include; tag 0 and tag 1 sent back reach the prompt; garbage is 200") {

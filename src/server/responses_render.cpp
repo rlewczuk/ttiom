@@ -299,6 +299,14 @@ std::vector<Event> Responder::tool_call_done(int index, std::string_view input) 
     return out;
 }
 
+std::vector<Event> Responder::tool_call_incomplete(int index, std::string_view input) {
+    std::vector<Event> out;
+    if (open_ && open_->call_index == index) {
+        close(out, "incomplete", input);
+    }
+    return out;
+}
+
 std::vector<Event> Responder::finish(gen::Finish finish, const gen::Usage& usage, std::int64_t completed_at) {
     std::vector<Event> out;
     start(out);

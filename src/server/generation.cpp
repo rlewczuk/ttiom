@@ -206,6 +206,20 @@ std::string custom_input(const std::string& arguments) {
     return arguments;
 }
 
+// An incomplete custom call's input so far: its arguments fragment closed with `}` or `"}` (the parser's fragments
+// never end mid-escape), then as custom_input.
+std::string partial_custom_input(const std::string& arguments) {
+    for (const char* tail : {"}", "\"}"}) {
+        const auto j = nlohmann::json::parse(arguments + tail, nullptr, false);
+        if (j.is_object()) {
+            if (const auto it = j.find("input"); it != j.end() && it->is_string()) {
+                return it->get<std::string>();
+            }
+        }
+    }
+    return custom_input(arguments);
+}
+
 // L from the engine's context_length_exceeded message, "prompt: N tokens reach the context of L"
 // (docs/ENGINE-JSONL.md § Error codes): the final carries no other copy of it.
 int context_from_message(const std::string& message) {
@@ -641,6 +655,9 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
                 if (d->complete) {
                     any_done = true;
                     ok = alive(sink.tool_call_done(call.index, call.custom ? custom_input(d->arguments) : ""));
+                } else {
+                    ok = alive(
+                        sink.tool_call_incomplete(call.index, call.custom ? partial_custom_input(d->arguments) : ""));
                 }
             } else if (auto* w = std::get_if<chat::Warning>(&ev)) {
                 log_.warning(w->code, w->detail, {{"id", r.log_id}});

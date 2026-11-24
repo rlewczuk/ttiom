@@ -311,6 +311,9 @@ public:
     bool tool_call_done(int i, std::string_view input) override {
         return output("D" + std::to_string(i) + ":" + std::string(input));
     }
+    bool tool_call_incomplete(int i, std::string_view input) override {
+        return output("I" + std::to_string(i) + ":" + std::string(input));
+    }
     void finish(gen::Finish f, const gen::Usage& u) override {
         finished = f;
         usage = u;
@@ -1218,6 +1221,56 @@ TEST_SUITE("generation") {
         CHECK(s.starts[0].custom);
     }
 
+    TEST_CASE("generate: malformed DSML after a started call → an incomplete call, then its raw text") {
+        // An invoke closed by </calls> without </invoke>: a close that does not match.
+        const auto broken = [](const std::string& name, const std::string& param, const std::string& value) {
+            return cat(
+                {open_calls(),
+                 json::array({"<", DSML, " invoke name=\"" + name + "\">\n"}),
+                 json::array({"<", DSML, " parameter name=\"" + param + "\" string=\"true\">", value}),
+                 json::array({"</", DSML, " parameter>\n"}),
+                 close_calls(),
+                 json{EOS}});
+        };
+        Bench b({script(
+            {{"rules",
+              {{{"when", {{"contains", "broken function"}}}, {"tokens", broken("f", "k", "v1")}},
+               {{"when", {{"contains", "broken custom"}}},
+                {"tokens", broken("patch", "input", "*** raw\nedit ***")}}}}})});
+        gen::Request r = chat_req("broken function");
+        r.tools = {tool("f")};
+        RecordingSink s;
+        b.g().generate(r, s, nullptr, nullptr);
+        const auto outs = s.outputs();
+        REQUIRE(outs.size() >= 4);
+        CHECK(outs.front() == "S0:f");
+        std::string args;
+        std::size_t i = 1;
+        for (; i < outs.size() && outs[i].starts_with("A0:"); ++i) {
+            args += outs[i].substr(3);
+        }
+        CHECK(args == "{\"k\": \"v1\"");
+        REQUIRE(i + 1 < outs.size());
+        CHECK(outs[i] == "I0:");
+        CHECK(outs[i + 1].starts_with("C:"));
+        CHECK(s.joined('C').find("invoke name=\"f\"") != std::string::npos);
+        CHECK(outs.back() == "F:stop");
+        for (const auto& c : outs) {
+            CHECK(!c.starts_with("D"));
+        }
+
+        r = chat_req("broken custom");
+        r.tools = {tool("patch", true)};
+        RecordingSink custom;
+        b.g().generate(r, custom, nullptr, nullptr);
+        const auto couts = custom.outputs();
+        REQUIRE(couts.size() >= 3);
+        CHECK(couts[0] == "S0:patch:custom");
+        CHECK(couts[1] == "I0:*** raw\nedit ***");
+        CHECK(couts[2].starts_with("C:"));
+        CHECK(couts.back() == "F:stop");
+    }
+
     TEST_CASE("generate: length in the middle of a call") {
         const json tokens = cat({open_calls(), call("f", "k", "a long value"), close_calls(), json{EOS}});
         Bench b({script({{"rules", {{{"when", {{"contains", "cut"}}}, {"tokens", tokens}}}}})});
@@ -1231,6 +1284,7 @@ TEST_SUITE("generation") {
         for (const auto& c : s.calls) {
             CHECK(!c.starts_with("D"));
         }
+        CHECK(std::count(s.calls.begin(), s.calls.end(), "I0:") == 1);
         CHECK(s.usage.completion == 8);
     }
 

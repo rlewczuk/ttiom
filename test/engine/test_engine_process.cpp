@@ -165,13 +165,45 @@ Outcome hang_scenario(const std::vector<std::string>& sets, const std::string& i
     return o;
 }
 
-// One 4-token request whose step 0 joins fake fill reads (step_timeout_ms 1000); `close`: stdin closes after it. The
-// event is the write.
-Outcome join_scenario(const std::vector<std::string>& sets, bool close) {
-    std::vector<std::string> args{"--fake-backend", "--set", "step_timeout_ms=1000", "--set", "fake.join_at_step=0"};
-    for (const std::string& s : sets) {
-        args.insert(args.end(), {"--set", s});
-    }
+// The fill-join scenarios: step 0's fake joined reads land `marks` times, `every_ms` apart, each a progress mark;
+// then, with `stall`, the step blocks. Their step_timeout_ms is 3,000, not the hang scenarios' 1,000: the fake's step
+// thread is not pinned, and at load 36-55 it got no mark out for 1.0-1.06 s (no progress for 1016, 1041 and 1064 ms,
+// the watchdog on time), which a 1,000 ms timeout over 200-600 ms marks did not survive (exit 5).
+constexpr std::int64_t join_timeout_ms = 3000;
+constexpr double join_timeout_s = join_timeout_ms / 1000.0;
+constexpr double join_beat_s = join_timeout_s / 2;  // engine.cpp's beat: step_timeout_ms / 2 (under 10 s)
+constexpr double watchdog_period_s = 0.1;           // Watchdog: min(timeout / 10, 100 ms)
+
+struct Join {
+    std::int64_t marks;
+    std::int64_t every_ms;
+    bool stall;
+    [[nodiscard]] constexpr double every_s() const { return static_cast<double>(every_ms) / 1000.0; }
+    [[nodiscard]] constexpr double marks_s() const { return static_cast<double>(marks) * every_s(); }
+};
+// 25 marks 200 ms apart: a 5 s step under the 3 s timeout; a mark may come 2.8 s late.
+constexpr Join join_long{.marks = 25, .every_ms = 200, .stall = false};
+// 4 marks 800 ms apart (3.2 s, longer than the timeout), then the step blocks: the watchdog fires one timeout after
+// the last mark. A mark may come 2.2 s late.
+constexpr Join join_stalled{.marks = 4, .every_ms = 800, .stall = true};
+static_assert(join_long.marks * join_long.every_ms > join_timeout_ms);
+static_assert(join_stalled.marks * join_stalled.every_ms > join_timeout_ms);
+
+// One 4-token request whose step 0 joins fake fill reads as `j` says; `close`: stdin closes after it. The event is
+// the write.
+Outcome join_scenario(const Join& j, bool close) {
+    std::vector<std::string> args{
+        "--fake-backend",
+        "--set",
+        "step_timeout_ms=" + std::to_string(join_timeout_ms),
+        "--set",
+        "fake.join_at_step=0",
+        "--set",
+        "fake.join_marks=" + std::to_string(j.marks),
+        "--set",
+        "fake.join_every_ms=" + std::to_string(j.every_ms),
+        "--set",
+        std::string("fake.join_stall=") + (j.stall ? "true" : "false")};
     Subprocess p(ttiom(args));
     const auto deadline = Clock::now() + Subprocess::default_timeout();
     p.write(generate("a", 4));
@@ -262,14 +294,8 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
                  }
                  return hang_scenario({"sessions=8", "fake.step_ms=10", "fake.hang_at_step=20"}, input);
              }},
-            // 15 marks 200 ms apart: a 3 s step under a 1,000 ms timeout.
-            {"join", [] { return join_scenario({}, true); }},
-            // 3 marks 600 ms apart (1.8 s, longer than the timeout), then the step blocks: the watchdog fires 1,000 ms
-            // after the last mark. 600 ms is above the 500 ms beat, so every mark writes a busy line.
-            {"join_stall",
-             [] {
-                 return join_scenario({"fake.join_marks=3", "fake.join_every_ms=600", "fake.join_stall=true"}, false);
-             }},
+            {"join", [] { return join_scenario(join_long, true); }},
+            {"join_stall", [] { return join_scenario(join_stalled, false); }},
             {"deadline", deadline_scenario},
             {"sigterm", after_first_token([](Subprocess& p) { p.signal(SIGTERM); })},
             {"stdout_closed", after_first_token([](Subprocess& p) { p.close_stdout(); })},
@@ -492,27 +518,31 @@ TEST_SUITE("process") {
         REQUIRE(finals.size() == 1);
         CHECK(finals[0].value("finish_reason", "") == "length");
         CHECK(finals[0].value("completion_tokens", 0) == 4);
-        CHECK(seconds(o.f.exited - o.event) >= 3.0);  // the joins alone took 15 × 200 ms
+        CHECK(seconds(o.f.exited - o.event) >= join_long.marks_s());  // the joins alone
         // Engine side (a late read cannot change ms): each busy line ends a silence of at least the beat
         // (step_timeout_ms / 2) and, by the Liveness guarantee, under the beat plus step_timeout_ms. Not under
         // step_timeout_ms alone: a late wakeup of the backend's thread under load delays a mark, and the silence from
-        // the admission's progress also holds the step's start (a busy line with ms 1,037 at load 55).
+        // the admission's progress also holds the step's start (a busy line with ms 1,037 at a 500 ms beat, load 55).
         const auto busy = of_type(o.out, "busy");
-        CHECK(busy.size() >= 2);  // the 3 s step, at under 1.5 s of silence per line (on time: one every 600 ms)
+        // On time one line every 8 marks (1.6 s), 3 in the step; 2 need the first by 3.5 s, 1.9 s of mark delay.
+        CHECK(busy.size() >= 2);
         for (const json& b : busy) {
-            CHECK_MESSAGE(b.value("ms", 0.0) >= 500.0, b.dump());
-            CHECK_MESSAGE(b.value("ms", 0.0) < 500.0 + 1000.0, b.dump());
+            CHECK_MESSAGE(b.value("ms", 0.0) >= join_beat_s * 1000.0, b.dump());
+            CHECK_MESSAGE(b.value("ms", 0.0) < (join_beat_s + join_timeout_s) * 1000.0, b.dump());
         }
         // Read side: the busy lines reach the driver while the step runs, not at its end. The walk starts at the
         // first stdout line, as the process's startup is in no guarantee and has no upper limit under load. The bound
-        // is the engine's 1.5 s plus 1.0 s for the reader's own delay on a loaded machine (a busy line with ms 604
-        // was read 1.365 s after the line before it at load 80); without busy the step is silent for >= 3.0 s.
+        // is the beat plus one mark period (on time) plus 2.0 s for a late mark and the reader's own delay on a loaded
+        // machine (a mark 1.06 s late at load 36; a busy line read 1.365 s after the line before it at load 80); it
+        // stays under the >= 5.0 s the step would be silent without busy.
+        constexpr double gap_bound = join_beat_s + join_long.every_s() + 2.0;
+        static_assert(gap_bound < join_long.marks_s());
         double max_gap = 0;
         double max_late = 0;  // read gap - ms over the busy lines: the delivery delay
         bool token = false;
         for (std::size_t i = 1; i < o.out.size() && !token; ++i) {
             const double gap = seconds(o.f.out[i].at - o.f.out[i - 1].at);
-            CHECK_MESSAGE(gap < 1.5 + 1.0, o.f.out[i].text);
+            CHECK_MESSAGE(gap < gap_bound, o.f.out[i].text);
             max_gap = std::max(max_gap, gap);
             if (o.out[i].value("type", "") == "busy") {
                 max_late = std::max(max_late, gap - o.out[i].value("ms", 0.0) / 1000.0);
@@ -525,7 +555,9 @@ TEST_SUITE("process") {
                      << " s");
     }
 
-    TEST_CASE("fill joins: a join that stops landing ends with step_timeout 1,000 ms after its last mark, exit 5") {
+    TEST_CASE(
+        "fill joins: a join that stops landing ends with step_timeout one step_timeout_ms after its last mark, exit "
+        "5") {
         const Outcome& o = run("join_stall");
         CHECK(o.f.exit_code == 5);
         const auto finals = of_type(o.out, "final");
@@ -533,26 +565,37 @@ TEST_SUITE("process") {
         CHECK(finals[0].value("finish_reason", "") == "error");
         CHECK(finals[0]["error"].value("code", "") == "step_timeout");
         REQUIRE(!o.err.empty());
-        CHECK(o.err.back().value("type", "") == "fatal");
-        CHECK(o.err.back().value("code", "") == "step_timeout");
-        // The process's startup is not in any budget and has no upper limit under load, so the upper bound starts at
-        // the last mark, seen as its busy line (a late read of it only shortens the span): then the timeout (1.0 s)
-        // and the watchdog's period (0.1 s), plus slack. The lower bound stays on the write: 3 marks (1.8 s) and
-        // the timeout (1.0 s); load only lengthens it.
-        Clock::time_point last_busy{};
-        int busy = 0;
-        for (std::size_t i = 0; i < o.out.size(); ++i) {
-            if (o.out[i].value("type", "") == "busy") {
-                ++busy;
-                last_busy = o.f.out[i].at;
-            }
-        }
-        REQUIRE(busy == 3);  // every mark seen, so the last busy line is the last mark
+        const json& fatal = o.err.back();
+        CHECK(fatal.value("type", "") == "fatal");
+        CHECK(fatal.value("code", "") == "step_timeout");
+        // Engine side, as under load the marks no longer all cross the beat (a busy line per mark would need a
+        // period over the 1.5 s beat, under 2x headroom against the timeout). Ends one timeout after its last mark:
+        // the fatal's N, the watchdog's idle since the last mark, is the timeout plus at most its period, plus 1.0 s
+        // for the watchdog thread's own wakeup under load.
+        const std::string message = fatal.value("message", "");
+        std::smatch m;
+        REQUIRE_MESSAGE(std::regex_search(message, m, std::regex("made no progress for ([0-9]+) ms")), message);
+        const double idle_s = std::stod(m[1].str()) / 1000.0;
+        CHECK(idle_s >= join_timeout_s);
+        CHECK(idle_s <= join_timeout_s + watchdog_period_s + 1.0);
+        // The marks kept the call alive past the timeout: without them resetting the watchdog, the fatal would come
+        // one timeout after the step's start. Both on the engine clock; load only lengthens the span.
+        const auto ready = of_type(o.err, "ready");
+        REQUIRE(ready.size() == 1);
+        const double ready_to_fatal = fatal.value("t", 0.0) - ready[0].value("t", 0.0);
+        CHECK(ready_to_fatal >= join_stalled.marks_s() + join_timeout_s);
+        // The marks show on stdout: the 3rd mark comes at >= 2.4 s, past the beat, so at least one busy line.
+        CHECK(!of_type(o.out, "busy").empty());
+        // The lower bound on the write: the marks and the timeout; load only lengthens it. The exit follows the
+        // fatal promptly (_Exit after the fail; a late read of the fatal only shortens the span; 1.0 s of slack for
+        // the reaping under load).
         const double from_write = seconds(o.f.exited - o.event);
-        const double from_mark = seconds(o.f.exited - last_busy);
-        MESSAGE("join_stall: exit " << from_write << " s after the write, " << from_mark << " s after the last mark");
-        CHECK(from_write >= 3 * 0.6 + 1.0);
-        CHECK(from_mark <= 1.0 + 0.1 + 1.0);
+        const double from_fatal = seconds(o.f.exited - o.f.err.back().at);
+        MESSAGE(
+            "join_stall: exit " << from_write << " s after the write, " << from_fatal << " s after the fatal's read, "
+                                << idle_s << " s idle, " << ready_to_fatal << " s ready to fatal");
+        CHECK(from_write >= join_stalled.marks_s() + join_timeout_s);
+        CHECK(from_fatal <= 1.0);
     }
 
     TEST_CASE("exit deadline: a fail() blocked behind a full stdout pipe still exits 5, 5-10 s after the last line") {

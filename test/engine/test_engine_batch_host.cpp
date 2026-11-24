@@ -24,7 +24,8 @@ namespace {
 // last write (0.35 s) and the last first token, so every request is still running then. The reproducible runs take
 // 50 ms a step (A and B share their configuration): an 8-token request (≈ 0.45 s) still outlasts the last write, so
 // run A's 8 streams interleave, all 8 in flight at once (2026-11-15: 62 id changes), as on the device; at 0 ms each
-// ended before the next was written. The case takes ≈ 3.2 s (B's 2 × 4 requests one at a time ≈ 1.9 s).
+// ended before the next was written. A and B's two engines run side by side (each engine's start and exit under load
+// is paid once, not twice): the case takes ≈ 1.9 s, B's 2 × 4 requests one at a time (2026-11-24, was 2.9 s serial).
 Rig host_rig() {
     Rig rig{
         .name = "host-batch",
@@ -35,7 +36,7 @@ Rig host_rig() {
         .cancel_after = 2,
         .cancel_index = 7,
         .b_engines = 2,
-        .parallel_b = true,
+        .parallel_runs = true,
         .timeout = std::chrono::seconds(30)};
     for (std::size_t k = 0; k < 8; ++k) {
         Ids p;

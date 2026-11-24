@@ -39,7 +39,7 @@ Rig model_rig() {
         .cancel_after = 16,
         .cancel_index = 7,
         .b_engines = 2,
-        .parallel_b = false,                     // one device
+        .parallel_runs = false,                  // one device
         .timeout = std::chrono::seconds(1200)};  // within the 22.5-min device-job rule
 }
 

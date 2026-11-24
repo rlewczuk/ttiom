@@ -171,7 +171,7 @@ struct Rig {
     int cancel_after = 0;  // batch_cancel: the cancel follows this many tokens of the cancelled request
     std::size_t cancel_index = 7;
     std::size_t b_engines = 2;        // batch_repro's run B
-    bool parallel_b = false;          // run B's engines in parallel threads (host only)
+    bool parallel_runs = false;       // batch_repro: run A's and B's engines at once, in threads (host only)
     std::chrono::seconds timeout{0};  // per engine
 };
 
@@ -449,9 +449,11 @@ inline nlohmann::json repro(const Rig& rig) {
     const std::vector<nlohmann::json> requests = requests_of(rig, rig.tokens);
 
     const KeptRunDir kept_a(rig.name + "-repro-a");
-    std::vector<Clock::time_point> written;
-    const EngineRun a = run_timed(rig, args, requests, kept_a.dir, written);
-    check_run(a, expect_all(rig, rig.tokens));
+    std::optional<EngineRun> run_a;
+    const auto start_a = [&] {
+        std::vector<Clock::time_point> written;
+        run_a = run_timed(rig, args, requests, kept_a.dir, written);
+    };
 
     const std::size_t per = (n + rig.b_engines - 1) / rig.b_engines;
     std::vector<std::optional<EngineRun>> b(rig.b_engines);
@@ -471,9 +473,10 @@ inline nlohmann::json repro(const Rig& rig) {
                               }
                           }});
     };
-    if (rig.parallel_b) {
+    if (rig.parallel_runs) {
         std::vector<std::thread> threads;
-        threads.reserve(rig.b_engines);
+        threads.reserve(1 + rig.b_engines);
+        threads.emplace_back(start_a);
         for (std::size_t e = 0; e < rig.b_engines; ++e) {
             threads.emplace_back(run_b, e);
         }
@@ -481,10 +484,14 @@ inline nlohmann::json repro(const Rig& rig) {
             t.join();
         }
     } else {
+        start_a();
         for (std::size_t e = 0; e < rig.b_engines; ++e) {
             run_b(e);
         }
     }
+    REQUIRE(run_a.has_value());
+    const EngineRun& a = *run_a;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+    check_run(a, expect_all(rig, rig.tokens));
 
     const nlohmann::json config_a = comparable_config(a);
     CHECK_FALSE(config_a.is_null());

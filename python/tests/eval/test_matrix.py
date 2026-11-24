@@ -269,20 +269,27 @@ def test_row_from_fixture_files(tmp_path):
 
 
 @pytest.fixture
-def data(engine_bin, tmp_path, monkeypatch):
-    """$TTIOM_DATA_DIR with a fake Teacher, and a small set.ids.json for quality's default --ids."""
+def data_dir(tmp_path, monkeypatch):
+    """$TTIOM_DATA_DIR, and a small set.ids.json for quality's default --ids; no Teacher (no engine started)."""
     d = tmp_path / "data"
     monkeypatch.setenv("TTIOM_DATA_DIR", str(d))
     texts = tmp_path / "texts"
     texts.mkdir()
-    ids = _ids_file(texts / "set.ids.json")
+    _ids_file(texts / "set.ids.json")
     monkeypatch.setattr(quality_ids, "TEXTS_DIR", texts)
-    (d / "teacher").mkdir(parents=True)
+    return d
+
+
+@pytest.fixture
+def data(engine_bin, data_dir, tmp_path):
+    """data_dir with a fake Teacher, for the quality kind."""
+    (data_dir / "teacher").mkdir(parents=True)
+    ids = tmp_path / "texts" / "set.ids.json"
     segments = {s["name"]: fake_ids(s["ids"]) for s in json.loads(ids.read_text())["segments"]}
     with Engine(engine=engine_bin, fake=True) as engine:
         engine.wait_ready(T)
-        write_rows(d / "teacher" / "teacher.tsv", score_segments(engine, segments, timeout=T))
-    return d
+        write_rows(data_dir / "teacher" / "teacher.tsv", score_segments(engine, segments, timeout=T))
+    return data_dir
 
 
 def _matrix(engine_bin, tmp_path, *argv) -> tuple[int, object]:
@@ -310,33 +317,30 @@ def _counting(monkeypatch, kind: str, before=None) -> list:
     return calls
 
 
-def test_matrix_end_to_end(engine_bin, tmp_path, data, quiet_machine, fake_systemd):
+def test_matrix_end_to_end(engine_bin, tmp_path, data_dir, quiet_machine, fake_systemd):
     from ttiom.eval import telemetry
 
     cells = "8:64:iq2_xs,16:default:iq2_xs"
-    code, out = _matrix(engine_bin, tmp_path, "--cells", cells, "--kinds", "speed,quality", "--speed-runs", "1")
+    code, out = _matrix(engine_bin, tmp_path, "--cells", cells, "--kinds", "speed", "--speed-runs", "1")
     assert code == 0
     names = ["8c-64-iq2_xs", "16c-default-iq2_xs"]
     assert sorted(p.name for p in out.iterdir()) == sorted([*names, "summary.json", "summary.md"])
     for name in names:
-        for kind in ("speed", "quality"):
-            s = json.loads((out / name / kind / "summary.json").read_text())
-            assert s["kind"] == kind and s["configs"][0]["machine"]["start"]["cold"] is True
-        [q] = json.loads((out / name / "quality" / "summary.json").read_text())["configs"]
-        assert q["name"] == "default" and q["results"]["positions"] == 5 * 59  # the small set reached the kind
+        s = json.loads((out / name / "speed" / "summary.json").read_text())
+        assert s["kind"] == "speed" and s["configs"][0]["machine"]["start"]["cold"] is True
     summary = json.loads((out / "summary.json").read_text())
     assert summary["kind"] == "matrix" and summary["ttiom_commit"] is not None and summary["host"] is not None
-    assert summary["plan"] == {"cells": names, "kinds": ["speed", "quality"], "speed_runs": 1, "engines": 4}
+    assert summary["plan"] == {"cells": names, "kinds": ["speed"], "speed_runs": 1, "engines": 2}
     c8, c16 = summary["cells"]
     assert (c8["name"], c8["cores"], c8["cap"], c8["host_form"]) == ("8c-64-iq2_xs", 8, 64, "iq2_xs")
     assert (c16["cores"], c16["cap"]) == (16, "default")
     for c in summary["cells"]:
         assert list(c["row"]) == ROW and c["row"]["status"] == "ok"
-        assert set(c["kinds"]) == {"speed", "quality"}
-        for kind, k in c["kinds"].items():
-            assert k["status"] == "ok" and k["reason"] is None and k["out"] == str(out / c["name"] / kind)
-            assert isinstance(k["wall_s"], int)
-        assert c["row"]["decode_tok_s"] > 0 and c["row"]["kl"] is not None
+        assert set(c["kinds"]) == {"speed"}
+        k = c["kinds"]["speed"]
+        assert k["status"] == "ok" and k["reason"] is None and k["out"] == str(out / c["name"] / "speed")
+        assert isinstance(k["wall_s"], int)
+        assert c["row"]["decode_tok_s"] > 0
         assert c["row"]["cap_honoured"] is None  # --fake has no memory_ledger
         assert c["row"]["oom_kills"] == 0 and c["row"]["load1_end_max"] is not None
         assert list(c["telemetry"]) == list(telemetry.FIELDS)
@@ -346,15 +350,34 @@ def test_matrix_end_to_end(engine_bin, tmp_path, data, quiet_machine, fake_syste
     assert [line.split(" | ")[:3] for line in md[head + 2 : head + 4]] == [["| 8", "64", "iq2_xs"],
                                                                         ["| 16", "default", "iq2_xs"]]  # fmt: skip
     assert len(md) == head + 4  # one row per cell, no failures below
-    history = _history(data)
-    assert [h["kind"] for h in history] == ["speed", "quality"] * 2 + ["matrix"]
+    history = _history(data_dir)
+    assert [h["kind"] for h in history] == ["speed", "speed", "matrix"]
     assert all({"wall_s", "engines", "fake"} <= set(h) and h["fake"] is True for h in history)
-    assert history[-1]["engines"] == 4
+    assert history[-1]["engines"] == 2
     assert history[-1]["headline"] == {n: {"decode_tok_s": c["row"]["decode_tok_s"], "status": "ok"}
                                        for n, c in zip(names, summary["cells"], strict=True)}  # fmt: skip
 
 
-def test_matrix_resume(engine_bin, tmp_path, data, quiet_machine, fake_systemd):
+def test_matrix_end_to_end_speed_and_quality(engine_bin, tmp_path, data, quiet_machine, fake_systemd):
+    # One cell × both kinds; two cells × two kinds follow the plan's order (test_cells_and_kinds_keep_their_order).
+    code, out = _matrix(engine_bin, tmp_path, "--cells", "8:64:iq2_xs", "--kinds", "speed,quality", "--speed-runs", "1")
+    assert code == 0
+    for kind in ("speed", "quality"):
+        s = json.loads((out / "8c-64-iq2_xs" / kind / "summary.json").read_text())
+        assert s["kind"] == kind and s["configs"][0]["machine"]["start"]["cold"] is True
+    [q] = json.loads((out / "8c-64-iq2_xs" / "quality" / "summary.json").read_text())["configs"]
+    assert q["name"] == "default" and q["results"]["positions"] == 5 * 59  # the small set reached the kind
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["plan"]["kinds"] == ["speed", "quality"] and summary["plan"]["engines"] == 2
+    [c] = summary["cells"]
+    assert {kind: k["status"] for kind, k in c["kinds"].items()} == {"speed": "ok", "quality": "ok"}
+    assert c["row"]["status"] == "ok" and c["row"]["decode_tok_s"] > 0 and c["row"]["kl"] is not None
+    history = _history(data)
+    assert [h["kind"] for h in history] == ["speed", "quality", "matrix"]
+    assert history[-1]["engines"] == 2
+
+
+def test_matrix_resume(engine_bin, tmp_path, data_dir, quiet_machine, fake_systemd):
     argv = ["--cells", "16:default:iq2_xs", "--kinds", "speed", "--speed-runs", "1"]
     code, out = _matrix(engine_bin, tmp_path, *argv)
     assert code == 0
@@ -371,12 +394,12 @@ def test_matrix_resume(engine_bin, tmp_path, data, quiet_machine, fake_systemd):
     assert sorted(p.name for p in cell.iterdir()) == ["speed", "speed.failed-1"]
     assert (cell / "speed.failed-1" / "summary.md").is_file()  # the old directory kept as it was
     assert (cell / "speed" / "summary.json").is_file()
-    assert [h["kind"] for h in _history(data)] == ["speed", "matrix", "matrix", "speed", "matrix"]
-    assert [h["engines"] for h in _history(data) if h["kind"] == "matrix"] == [1, 0, 1]
+    assert [h["kind"] for h in _history(data_dir)] == ["speed", "matrix", "matrix", "speed", "matrix"]
+    assert [h["engines"] for h in _history(data_dir) if h["kind"] == "matrix"] == [1, 0, 1]
 
 
 def test_matrix_failing_cell_then_the_next(
-    engine_bin, tmp_path, data, monkeypatch, capsys, quiet_machine, fake_systemd
+    engine_bin, tmp_path, data_dir, monkeypatch, capsys, quiet_machine, fake_systemd
 ):
     # The first cell's engine fails at startup for real (an unknown key, bad_config); the mxfp4 cell after it runs
     # (host.form is known since HOST-TIER/MXFP4-KERNEL).
@@ -402,8 +425,8 @@ def test_matrix_failing_cell_then_the_next(
     assert mx["kinds"]["speed"]["status"] == "ok" and mx["row"]["status"] == "ok"
     md = (out / "summary.md").read_text()
     assert "| speed: error |" in md and "- 16c-default-iq2_xs speed: error: " in md
-    assert [h["kind"] for h in _history(data)] == ["speed", "matrix"]  # the line also on exit 1
-    assert _history(data)[-1]["headline"]["16c-default-iq2_xs"] == {"decode_tok_s": None, "status": "speed: error"}
+    assert [h["kind"] for h in _history(data_dir)] == ["speed", "matrix"]  # the line also on exit 1
+    assert _history(data_dir)[-1]["headline"]["16c-default-iq2_xs"] == {"decode_tok_s": None, "status": "speed: error"}
 
 
 @pytest.mark.parametrize(
@@ -414,7 +437,7 @@ def test_matrix_failing_cell_then_the_next(
     ],
 )
 def test_matrix_oom_and_gate_timeout(
-    engine_bin, tmp_path, data, monkeypatch, quiet_machine, fake_systemd, error, status
+    engine_bin, tmp_path, data_dir, monkeypatch, quiet_machine, fake_systemd, error, status
 ):
     def first_fails(n):
         if n == 1:
@@ -430,7 +453,7 @@ def test_matrix_oom_and_gate_timeout(
 
 
 def test_matrix_every_cell_gate_timeout_exits_1_also_on_resume(
-    engine_bin, tmp_path, data, monkeypatch, quiet_machine, fake_systemd
+    engine_bin, tmp_path, data_dir, monkeypatch, quiet_machine, fake_systemd
 ):
     # every cell × kind gate_timeout exits 1, on a fresh and on a resumed --out
     def always(n):

@@ -59,7 +59,8 @@ ttiom_add_test(NAME moe_waves_kernel COMMAND test_moe_waves_kernel LABEL host TI
 
 # The device case of MoeStep with real stages at two layers: a forced mixed placement, no allocation inside a step,
 # and no buffer in a capture's transients; exits 77 while $TTIOM_MODEL_DIR holds no manifest.json. The kit's 8 GiB
-# Host Cache with no fill (OFFLINE-MISS/ENGINE-CAPS): every Cold pick read on demand; 22.5 s (load 26.7 -> 20.0, io full
+# Host Cache with no fill (OFFLINE-MISS/ENGINE-CAPS): every Cold pick read on demand; 23.0-23.9 s (load 2.5-14.3, io full
+# avg60 2.9-6.4, 2026-11-24, 003-SERVER/CONSTRAINED-DECODING/DEVICE-TESTS-212S), 22.5 s (load 26.7 -> 20.0, io full
 # avg60 0.09 -> 0.71, 2026-11-21); before, on the mapped Host Pack,
 # 14.6-16.4 s (load 7.0-11.6, io full avg60 1.1-5.5, 2026-11-18; the 100-row chunk's graph dram peak 82 MiB,
 # 85983232 B, against the 600 MiB transient reserve). Its three 2-layer opens and the Open case's initial load read the

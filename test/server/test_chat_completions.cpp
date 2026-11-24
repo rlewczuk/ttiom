@@ -851,6 +851,7 @@ TEST_SUITE("chat_completions_e2e") {
     TEST_CASE("happy paths: reasoning and content, two calls, a custom call; streaming and not") {
         const json two = cat({open_calls(), call("f", "k", "v1"), call("g", "k", "v2"), close_calls(), json{EOS}});
         const json custom = cat({open_calls(), call("patch", "input", "*** raw\nedit ***"), close_calls(), json{EOS}});
+        const json repeat = cat({open_calls(), call("f", {{"k", "v1"}, {"k", "v2"}}), close_calls(), json{EOS}});
         InProcess s(
             {},
             {script(
@@ -858,7 +859,8 @@ TEST_SUITE("chat_completions_e2e") {
                   {{{"when", {{"contains", "ponder"}}},
                     {"tokens", {"Hm", " so", {{"special", "</think>"}}, "Yes", " indeed", EOS}}},
                    {{"when", {{"contains", "twice"}}}, {"tokens", two}},
-                   {{"when", {{"contains", "custom"}}}, {"tokens", custom}}}}})});
+                   {{"when", {{"contains", "custom"}}}, {"tokens", custom}},
+                   {{"when", {{"contains", "repeat"}}}, {"tokens", repeat}}}}})});
         wait_healthy(s.port());
 
         SUBCASE("reasoning and content") {
@@ -930,6 +932,27 @@ TEST_SUITE("chat_completions_e2e") {
             const json c = json::parse(r.body)["choices"][0]["message"]["tool_calls"][0];
             CHECK(c["type"] == "custom");
             CHECK(c["custom"] == json{{"name", "patch"}, {"input", "*** raw\nedit ***"}});
+        }
+        SUBCASE("a repeated parameter: both pairs in order, JSON readers keep the last") {
+            const std::string text = R"({"k": "v1", "k": "v2"})";
+            json body = chat("call repeat", chat_mode);
+            body["tools"] = tools_fg;
+            body.merge_patch(streaming);
+            const Stream st = check_stream(post_chat(s.port(), body), false);
+            CHECK(st.finish == "tool_calls");
+            REQUIRE(st.calls.size() == 1);
+            CHECK(st.calls.at(0).arguments == text);
+            CHECK(json::parse(st.calls.at(0).arguments) == json{{"k", "v2"}});
+
+            body.erase("stream");
+            const auto r = post_chat(s.port(), body);
+            REQUIRE(r.status == 200);
+            const json b = json::parse(r.body);
+            CHECK(b["choices"][0]["finish_reason"] == "tool_calls");
+            const json& calls = b["choices"][0]["message"]["tool_calls"];
+            REQUIRE(calls.size() == 1);
+            CHECK(calls[0]["function"]["arguments"] == text);
+            CHECK(json::parse(calls[0]["function"]["arguments"].get<std::string>()) == json{{"k", "v2"}});
         }
     }
 

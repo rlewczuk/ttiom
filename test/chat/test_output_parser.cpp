@@ -548,26 +548,48 @@ TEST_SUITE("parser_malformed") {
                                    R"(C"v")"}));
         CHECK(r.summary.malformed);
     }
-    TEST_CASE("a duplicate parameter name: the started call ends incomplete") {
-        const auto r =
-            run(chat_mode(),
-                cat(
-                    {open_calls(),
-                     invoke("f"),
-                     param("k", false, {tok("1")}),
-                     {tok("<"), flag(DSML), tok(" parameter name=\"k\" string=\"false\">2")}}));
-        CHECK(
-            show(r.events) ==
-            lines(
-                {"S0:f:",
-                 R"(A0"{"k": 1")",
-                 R"(D0-"{"k": 1")",
-                 "C\"" + OPENER + F_OPEN +
-                     R"(<｜DSML｜ parameter name="k" string="false">1</｜DSML｜ parameter>↵<｜DSML｜ parameter name="k" string="false">")",
-                 "W:dsml_malformed:duplicate parameter name \"k\"",
-                 R"(C"2")"}));
-        CHECK(r.summary.malformed);
-        CHECK(r.summary.complete_calls == 0);
+    TEST_CASE("a repeated parameter name: one complete call with both pairs in order") {
+        // Not malformed: the grammar allows repeats (Epic § Tool arguments). JSON readers keep the last pair.
+        SUBCASE("string=\"false\"") {
+            const auto r =
+                run(chat_mode(),
+                    cat(
+                        {open_calls(),
+                         call("f", cat({param("k", false, {tok("1")}), param("k", false, {tok("2")})})),
+                         close_calls(),
+                         {flag(EOS)}}));
+            CHECK(
+                show(r.events) ==
+                lines({"S0:f:", R"(A0"{"k": 1")", R"(A0", "k": 2")", R"(A0"}")", R"(D0+"{"k": 1, "k": 2}")"}));
+            CHECK(r.summary.complete_calls == 1);
+            CHECK_FALSE(r.summary.malformed);
+            CHECK(count_warnings(r.events, "dsml_malformed") == 0);
+            const auto& done = std::get<ttiom::chat::CallDone>(r.events.back());
+            CHECK(nlohmann::json::parse(done.arguments) == nlohmann::json{{"k", 2}});
+        }
+        SUBCASE("string=\"true\"") {
+            const auto r =
+                run(chat_mode(),
+                    cat(
+                        {open_calls(),
+                         call("f", cat({param("k", true, {tok("a")}), param("k", true, {tok("b")})})),
+                         close_calls(),
+                         {flag(EOS)}}));
+            CHECK(
+                show(r.events) == lines(
+                                      {"S0:f:",
+                                       R"(A0"{"k": "a")",
+                                       R"(A0""")",
+                                       R"(A0", "k": "b")",
+                                       R"(A0""")",
+                                       R"(A0"}")",
+                                       R"(D0+"{"k": "a", "k": "b"}")"}));
+            CHECK(r.summary.complete_calls == 1);
+            CHECK_FALSE(r.summary.malformed);
+            CHECK(count_warnings(r.events, "dsml_malformed") == 0);
+            const auto& done = std::get<ttiom::chat::CallDone>(r.events.back());
+            CHECK(nlohmann::json::parse(done.arguments) == nlohmann::json{{"k", "b"}});
+        }
     }
     TEST_CASE("a close that does not match") {
         const auto r = run(chat_mode(), cat({open_calls(), invoke("f"), param("k", true, {tok("ab")}), close_calls()}));

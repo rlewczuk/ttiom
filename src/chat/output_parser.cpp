@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -137,7 +136,7 @@ struct OutputParser::Impl {
     std::string invoke_name;
     int index = -1;
     std::string args;
-    std::set<std::string> params;
+    bool any_param = false;  // a parameter in this invoke yet: "{" or ", " before the next, "}" or "{}" at the close
     bool call_open = false;  // CallStart sent, CallDone not yet
     bool forced_start = false;
 
@@ -457,10 +456,6 @@ struct OutputParser::Impl {
             case State::invoke:
                 if (m && !m->close && m->kind == K::parameter) {
                     pending.reset();
-                    if (params.count(m->name)) {
-                        malformed("duplicate parameter name \"" + m->name + "\"");
-                        return;
-                    }
                     start_value(m->name, m->string);
                     return;
                 }
@@ -541,7 +536,7 @@ struct OutputParser::Impl {
 
     void start_call(const std::string& qualified, bool check) {
         invoke_name = qualified;
-        params.clear();
+        any_param = false;
         args.clear();
         if (check && opt.allowed_tools && !opt.allowed_tools->count(qualified)) {
             disposition = Disposition::not_allowed;
@@ -565,7 +560,7 @@ struct OutputParser::Impl {
 
     void end_invoke() {
         if (disposition == Disposition::returned) {
-            send_args(params.empty() ? "{}" : "}");
+            send_args(any_param ? "}" : "{}");
             emit(CallDone{index, args, true});
             call_open = false;
             ++sum.complete_calls;
@@ -581,8 +576,8 @@ struct OutputParser::Impl {
     }
 
     void start_value(const std::string& key, bool string) {
-        value_prefix = (params.empty() ? "{" : ", ") + quote(key) + ": ";
-        params.insert(key);
+        value_prefix = (any_param ? ", " : "{") + quote(key) + ": ";
+        any_param = true;
         value_string = string;
         value_sent = false;
         value.clear();

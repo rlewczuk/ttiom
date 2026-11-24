@@ -8,6 +8,8 @@
 #include <initializer_list>
 #include <nlohmann/json.hpp>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace ttiom::test::server {
 
@@ -29,21 +31,28 @@ inline json cat(std::initializer_list<json> parts) {
 }
 inline json open_calls() { return json::array({"\n\n<", DSML, " calls>\n"}); }
 inline json close_calls() { return json::array({"</", DSML, " calls>"}); }
+// One invoke with string="true" parameters in the given order (a name may repeat).
+inline json call(const std::string& name, const std::vector<std::pair<std::string, std::string>>& params) {
+    json out = json::array({"<", DSML, " invoke name=\"" + name + "\">\n"});
+    for (const auto& [param, value] : params) {
+        for (const json& t :
+             {json("<"),
+              DSML,
+              json(" parameter name=\"" + param + "\" string=\"true\">"),
+              json(value),
+              json("</"),
+              DSML,
+              json(" parameter>\n")}) {
+            out.push_back(t);
+        }
+    }
+    for (const json& t : {json("</"), DSML, json(" invoke>\n")}) {
+        out.push_back(t);
+    }
+    return out;
+}
 inline json call(const std::string& name, const std::string& param, const std::string& value) {
-    return json::array(
-        {"<",
-         DSML,
-         " invoke name=\"" + name + "\">\n",
-         "<",
-         DSML,
-         " parameter name=\"" + param + "\" string=\"true\">",
-         value,
-         "</",
-         DSML,
-         " parameter>\n",
-         "</",
-         DSML,
-         " invoke>\n"});
+    return call(name, {{param, value}});
 }
 
 }  // namespace ttiom::test::server

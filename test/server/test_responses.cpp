@@ -1115,7 +1115,9 @@ json scripted_rules() {
         {"rules",
          {{{"when", {{"contains", "ponder"}}}, {"tokens", ponder_tokens}},
           {{"when", {{"contains", "tooly"}}}, {"tokens", tool}},
-          {{"when", {{"contains", "custom"}}}, {"tokens", custom}}}}};
+          {{"when", {{"contains", "custom"}}}, {"tokens", custom}},
+          {{"when", {{"contains", "repeat"}}},
+           {"tokens", cat({open_calls(), call("f", {{"k", "v1"}, {"k", "v2"}}), close_calls(), json{EOS}})}}}}};
 }
 
 // The prompts of the generate lines the engine got (needs log.traffic=all).
@@ -1236,6 +1238,19 @@ TEST_SUITE("responses_e2e") {
             CHECK(std::string(c["id"]).starts_with("ctc_"));
             b.erase("stream");
             CHECK(normalized(body_of(post(p, b))) == normalized(st.final));
+        }
+        SUBCASE("a repeated parameter: both pairs in order, JSON readers keep the last") {
+            const std::string text = R"({"k": "v1", "k": "v2"})";
+            json b = resp("call repeat", {{"reasoning", {{"effort", "none"}}}});
+            b["tools"] = tools_fg;
+            const json f = body_of(post(p, b));
+            CHECK(f["status"] == "completed");
+            REQUIRE(f["output"].size() == 1);
+            const json& call = f["output"][0];
+            CHECK(call["type"] == "function_call");
+            CHECK(call["name"] == "f");
+            CHECK(call["arguments"] == text);
+            CHECK(json::parse(call["arguments"].get<std::string>()) == json{{"k", "v2"}});
         }
     }
 

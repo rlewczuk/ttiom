@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 namespace ttiom::placement::sweep {
 
@@ -129,7 +130,7 @@ void HostEmu::drop_transient(std::uint32_t s) {
 
 bool HostEmu::colder(std::uint32_t a, std::uint32_t b) const {
     const auto ea = static_cast<std::size_t>(expert_of_[a]), eb = static_cast<std::size_t>(expert_of_[b]);
-    return heat_[ea] < heat_[eb] || (heat_[ea] == heat_[eb] && ea < eb);
+    return std::tie(heat_[ea], ea) < std::tie(heat_[eb], eb);
 }
 
 // Out of its tier-1 or tier-2 list, a lingering map entry dropped.

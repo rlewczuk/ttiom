@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // placement_sweep: replays a routing trace (placement.trace of a speed run) through
-// make_policy() over a grid of Placement Policy constants, cache reserves and chunk
-// sizes, with an emulated Expert Cache. Host only, no device. How to run and read it:
-// docs/PERF.md § Placement sweep.
+// make_policy() over a grid of Placement Policy keys, cache reserves, chunk sizes and Host
+// Cache budgets, with an emulated Expert Cache and, with host.bytes, an emulated Host Cache
+// and MOE route. Host only, no device. How to run and read it: docs/PERF.md § Placement sweep.
 //
 //   placement_sweep --trace T --slots N [--profile P] --summarize
-//   placement_sweep --trace T --slots N [--profile P] [--set K=V ...] [--grid G.json] [--mode emulated|recorded]
-//                   [--io LOADS_START,LATENCY,MS_PER_MIB] [--threads 8] [--out F.tsv]
+//   placement_sweep --trace T --slots N [--profile P] [--model-dir D] [--set K=V ...] [--grid G.json]
+//                   [--mode emulated|recorded] [--io LOADS_START,LATENCY,MS_PER_MIB] [--threads 8] [--out F.tsv]
 //
 // --slots: the run's ready.cache_slots; the Placement's per-layer counts and cache_bytes
 // follow from it (docs/architecture.md § 5.1's slot bytes, Strata's rule). --profile:
@@ -15,9 +15,12 @@
 // only). --set: the traced run's own overrides of the keys below, as ttiom-eval took them;
 // they are the base row (first) and what the grid's rows override. --io: the emulated queue;
 // without it, fitted to the trace's Results (fit_io). --grid: a JSON object of lists per key
-// (Cartesian product): the keys of placement.strata, prefill.chunk_tokens and cache.reserve_mib.
+// (Cartesian product): every parse_config key (placement.policy, placement.strata.*, ...),
+// prefill.chunk_tokens, cache.reserve_mib and host.bytes, host.form, host.reserve_floor.
+// --model-dir (default $TTIOM_MODEL_DIR): its host-pack.gguf gives the IQ2_XS record sizes.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -37,6 +40,7 @@
 #include <vector>
 
 #include "sweep.hpp"
+#include "ttiom/loader/gguf.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
@@ -52,6 +56,8 @@ constexpr std::uint64_t kActivations2048 = 1'346'768'896;    // `dense memory: a
 constexpr std::uint64_t kRingBytesPerRow = 40ull * 512 * 2;  // KV window rings: 40 layers x 512 bf16 per slot
 constexpr double kDefaultChunk = 2048;                       // prefill.chunk_tokens's default
 constexpr double kDefaultReserve = 600;                      // cache.reserve_mib's default
+constexpr std::uint64_t kMxfp4Slot = 18'800'640;             // the MXFP4 Host Form's slot bytes
+constexpr double kDefaultFloor = 18;                         // host.reserve_floor's default
 
 [[noreturn]] void usage(const std::string& why) {
     std::cerr
@@ -62,7 +68,7 @@ constexpr double kDefaultReserve = 600;                      // cache.reserve_mi
 }
 
 struct Args {
-    fs::path trace, profile, grid, out;
+    fs::path trace, profile, model_dir, grid, out;
     std::uint32_t slots = 0;
     sw::Settings base;  // --set
     bool summarize = false;
@@ -95,6 +101,8 @@ Args parse(int argc, char** argv) {
             a.trace = value();
         } else if (k == "--profile") {
             a.profile = value();
+        } else if (k == "--model-dir") {
+            a.model_dir = value();
         } else if (k == "--grid") {
             a.grid = value();
         } else if (k == "--out") {
@@ -129,12 +137,15 @@ Args parse(int argc, char** argv) {
     if (a.trace.empty() || a.slots == 0) {
         usage("--trace and --slots are required");
     }
+    const char* dir = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): before any thread
+    if (a.model_dir.empty() && dir != nullptr) {
+        a.model_dir = dir;
+    }
     if (a.profile.empty()) {
-        const char* dir = std::getenv("TTIOM_MODEL_DIR");
-        if (dir == nullptr) {
-            usage("--profile or TTIOM_MODEL_DIR is required");
+        if (a.model_dir.empty()) {
+            usage("--profile, --model-dir or TTIOM_MODEL_DIR is required");
         }
-        a.profile = fs::path(dir) / "usage-profile.shipped";
+        a.profile = a.model_dir / "usage-profile.shipped";
     }
     return a;
 }
@@ -147,11 +158,13 @@ struct TraceFacts {
     std::map<std::uint32_t, std::uint32_t> result_at;   // swap id -> tick
     std::map<int, std::uint64_t> delays;                // Result tick - decision tick - 1
     double decode_seconds = 0;                          // first to last decode tick
-    std::vector<std::uint64_t> layer_picks = std::vector<std::uint64_t>(40), layer_hot = std::vector<std::uint64_t>(40);
+    std::vector<std::uint64_t> layer_picks, layer_hot;  // per layer of the trace header
 };
 
 TraceFacts facts_of(const sw::Trace& t) {
     TraceFacts f;
+    f.layer_picks.assign(t.header.layers, 0);
+    f.layer_hot.assign(t.header.layers, 0);
     std::uint32_t r = 0;
     double first_decode = -1, last_decode = 0;
     for (const sw::Segment& seg : t.segments) {
@@ -201,7 +214,7 @@ TraceFacts facts_of(const sw::Trace& t) {
 }
 
 struct Row {
-    std::map<std::string, double> keys;  // the grid's keys and values
+    sw::Settings keys;  // the grid's keys and values
     Config config;
     Budgets budgets;
 };
@@ -215,6 +228,8 @@ struct Setup {
     double chunk = kDefaultChunk, reserve_mib = kDefaultReserve;  // the trace's (--set)
     sw::ColdFit cold{};
     TraceFacts facts{};
+    fs::path model_dir;
+    std::vector<std::uint64_t> iq2_slot_bytes{};  // per (layer, expert), read once when a row needs them
 };
 
 std::uint32_t total(const std::vector<std::uint16_t>& s) { return std::accumulate(s.begin(), s.end(), 0u); }
@@ -254,8 +269,52 @@ std::uint64_t budget_for(const Setup& s, double chunk, double reserve_mib) {
     return sw::settle(raw, kScanBytesPerSlot, s.slot_bytes, s.profile);
 }
 
+// The IQ2_XS Host Form's slot bytes per (layer, expert): the Host Pack's tensor infos, one per record in
+// layer-major order (docs/formats.md § Host Pack, Records), rounded up to 4 KiB.
+std::vector<std::uint64_t> host_pack_slot_bytes(const fs::path& model_dir, std::size_t records) {
+    if (model_dir.empty()) {
+        usage("host.form iq2_xs needs --model-dir or TTIOM_MODEL_DIR (its host-pack.gguf)");
+    }
+    const ttiom::gguf::Reader pack(model_dir / "host-pack.gguf");
+    const auto tensors = pack.tensors();
+    if (tensors.size() != records) {
+        throw std::runtime_error(
+            (model_dir / "host-pack.gguf").string() + " has " + std::to_string(tensors.size()) + " records, not " +
+            std::to_string(records));
+    }
+    std::vector<std::uint64_t> out;
+    out.reserve(records);
+    for (const ttiom::gguf::TensorInfo& t : tensors) {
+        out.push_back((t.size + 4095) / 4096 * 4096);
+    }
+    return out;
+}
+
+// A row's Host budget from host.bytes, host.form and host.reserve_floor; none without host.bytes.
+HostBudget host_of(Setup& s, const sw::Settings& keys) {
+    const auto it = keys.find("host.bytes");
+    if (it == keys.end()) {
+        return {};
+    }
+    const auto form = keys.find("host.form");
+    const bool mxfp4 = form != keys.end() && form->second == "mxfp4";
+    const auto floor = keys.find("host.reserve_floor");
+    const std::size_t records = std::size_t{s.trace.header.layers} * s.trace.header.experts;
+    if (!mxfp4 && s.iq2_slot_bytes.empty()) {
+        s.iq2_slot_bytes = host_pack_slot_bytes(s.model_dir, records);
+    }
+    const std::vector<std::uint64_t> mx(mxfp4 ? records : 0, kMxfp4Slot);
+    HostBudget h = host_classes(
+        it->second.get<std::uint64_t>(),
+        mxfp4 ? mx : s.iq2_slot_bytes,
+        static_cast<std::uint32_t>(floor == keys.end() ? kDefaultFloor : floor->second.get<double>()),
+        s.profile);
+    h.copies_feed_promotions = mxfp4;  // HostForm::slots_hold_coded_form()
+    return h;
+}
+
 // Row 0 is the base (the trace's own configuration, --set); the grid's rows override it.
-std::vector<Row> rows_of(const Setup& s, const sw::Settings& base, const fs::path& grid_path) {
+std::vector<Row> rows_of(Setup& s, const sw::Settings& base, const fs::path& grid_path) {
     json grid;
     if (!grid_path.empty()) {
         std::ifstream f(grid_path);
@@ -268,7 +327,7 @@ std::vector<Row> rows_of(const Setup& s, const sw::Settings& base, const fs::pat
     for (const sw::Settings& keys : sw::grid_rows(base, grid)) {
         auto get = [&](const char* k, double fallback) {
             const auto it = keys.find(k);
-            return it == keys.end() ? fallback : it->second;
+            return it == keys.end() ? fallback : it->second.get<double>();
         };
         rows.push_back(Row{
             keys,
@@ -277,6 +336,7 @@ std::vector<Row> rows_of(const Setup& s, const sw::Settings& base, const fs::pat
                 s.trace,
                 budget_for(s, get("prefill.chunk_tokens", kDefaultChunk), get("cache.reserve_mib", kDefaultReserve)),
                 s.slot_bytes)});
+        rows.back().budgets.host = host_of(s, keys);
     }
     return rows;
 }
@@ -352,7 +412,7 @@ void print_summary(const Setup& s) {
         s.cold.b,
         static_cast<unsigned long long>(s.cold.n));
     std::printf("decode hit rate per layer:");
-    for (std::size_t l = 0; l < 40; ++l) {
+    for (std::size_t l = 0; l < f.layer_picks.size(); ++l) {
         std::printf(
             " %.3f",
             f.layer_picks[l] ? static_cast<double>(f.layer_hot[l]) / static_cast<double>(f.layer_picks[l]) : 0.0);
@@ -369,13 +429,14 @@ static int run(int argc, char** argv) {
     Setup s{
         sw::load_trace(args.trace),
         UsageProfile::load({.shipped = args.profile, .learned = "unused.learned", .shipped_only = true})};
+    s.model_dir = args.model_dir;
     s.cache_bytes = sw::cache_bytes_for_total(args.slots, s.slot_bytes, s.profile);
     s.raw_budget = raw_budget_of(s, args.slots);
     if (const auto it = args.base.find("prefill.chunk_tokens"); it != args.base.end()) {
-        s.chunk = it->second;
+        s.chunk = it->second.get<double>();
     }
     if (const auto it = args.base.find("cache.reserve_mib"); it != args.base.end()) {
-        s.reserve_mib = it->second;
+        s.reserve_mib = it->second.get<double>();
     }
     s.cold = sw::fit_cold(s.trace);
     s.facts = facts_of(s.trace);
@@ -439,6 +500,26 @@ static int run(int argc, char** argv) {
         static_cast<unsigned long long>(within),
         static_cast<unsigned long long>(matched),
         per(base.mismatches, base.compared));
+    if (base.host) {
+        const HostBudget& h = rows[0].budgets.host;
+        std::fprintf(
+            stderr, "host: %llu B in %zu classes:", static_cast<unsigned long long>(h.bytes), h.classes.size());
+        for (const HostClass& c : h.classes) {
+            std::fprintf(
+                stderr,
+                " %llu x %u (floor %u)",
+                static_cast<unsigned long long>(c.slot_bytes),
+                c.slots,
+                c.reserve_floor);
+        }
+        std::fprintf(
+            stderr,
+            "\nbase vs trace: tier mismatches %llu of %llu picks compared, transients mismatches %llu of %llu ticks\n",
+            static_cast<unsigned long long>(base.tier_mismatches),
+            static_cast<unsigned long long>(base.tier_compared),
+            static_cast<unsigned long long>(base.transients_mismatches),
+            static_cast<unsigned long long>(base.transients_compared));
+    }
 
     std::ostringstream tsv;
     std::set<std::string> keys;
@@ -453,27 +534,51 @@ static int run(int argc, char** argv) {
     tsv << "slots\tslots_l0\thot_share\tdecode_hot_share\tpromotions_per_token\tdecode_promotions_per_token"
            "\tevictions_per_token\tdecode_evictions_per_token\tdecode_promotions_per_s\tdecode_cold_picks_per_step"
            "\tpred_decode_cpu_ms\tpred_delta_ms\tdiverged_tick";
-    for (int l = 0; l < 40; ++l) {
+    const std::size_t layers = s.trace.header.layers;
+    for (std::size_t l = 0; l < layers; ++l) {
         tsv << "\thit_l" << l;
     }
-    tsv << '\n';
+    tsv << "\tdevice_share\thost_share\toffline_share\tdecode_device_share\tdecode_host_share\tdecode_offline_share"
+           "\tdecode_offline_distinct_per_layer_step\tadmissions_per_token\thost_evictions_per_token\tgate_mass_share"
+           "\ttier_mismatches\ttransients_mismatches\n";
     auto cold_per_step = [](const sw::Metrics& m) { return per(m.decode_picks - m.decode_hot, m.decode_steps); };
-    auto pred = [&](const sw::Metrics& m) { return 40 * s.cold.a + s.cold.b * cold_per_step(m); };
+    auto pred = [&](const sw::Metrics& m) {
+        return static_cast<double>(layers) * s.cold.a + s.cold.b * cold_per_step(m);
+    };
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const sw::Metrics& m = out[i];
         for (const std::string& k : keys) {
             const auto it = rows[i].keys.find(k);
-            tsv << (it == rows[i].keys.end() ? std::string("-") : json(it->second).dump()) << '\t';
+            const bool none = it == rows[i].keys.end();
+            tsv << (none                     ? std::string("-")
+                    : it->second.is_string() ? it->second.get<std::string>()
+                                             : it->second.dump())
+                << '\t';
         }
         tsv << total(m.slots) << '\t' << m.slots[0] << '\t' << m.hot_share() << '\t' << m.decode_hot_share() << '\t'
             << per(m.promotions, m.tokens) << '\t' << per(m.decode_promotions, m.decode_tokens) << '\t'
             << per(m.evictions, m.tokens) << '\t' << per(m.decode_evictions, m.decode_tokens) << '\t'
             << (f.decode_seconds > 0 ? static_cast<double>(m.decode_promotions) / f.decode_seconds : 0.0) << '\t'
             << cold_per_step(m) << '\t' << pred(m) << '\t' << pred(m) - pred(base) << '\t' << m.diverged_tick;
-        for (std::size_t l = 0; l < 40; ++l) {
+        for (std::size_t l = 0; l < layers; ++l) {
             tsv << '\t' << per(m.layer_decode_hot[l], m.layer_decode_picks[l]);
         }
-        tsv << '\n';
+        if (!m.host) {
+            for (int c = 0; c < 12; ++c) {
+                tsv << "\t-";
+            }
+            tsv << '\n';
+            continue;
+        }
+        const auto sum = [](const std::array<std::uint64_t, 4>& a) { return a[0] + a[1] + a[2] + a[3]; };
+        for (const auto* a : {&m.tier_picks, &m.decode_tier_picks}) {
+            for (std::size_t t = 0; t < 3; ++t) {
+                tsv << '\t' << per((*a)[t], sum(*a));
+            }
+        }
+        tsv << '\t' << per(m.decode_offline_distinct, m.decode_layer_steps) << '\t' << per(m.admissions, m.tokens)
+            << '\t' << per(m.host_evictions, m.tokens) << '\t' << m.gate_mass_share() << '\t' << m.tier_mismatches
+            << '\t' << m.transients_mismatches << '\n';
     }
     if (args.out.empty()) {
         std::cout << tsv.str();

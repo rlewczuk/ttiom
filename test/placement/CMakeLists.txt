@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The Placement sweep's replay (docs/PERF.md § Placement sweep), shared by its test and placement_sweep.
-add_library(ttiom_placement_sweep STATIC sweep.cpp sweep.hpp)
+add_library(ttiom_placement_sweep STATIC sweep.cpp sweep.hpp host_emu.cpp host_emu.hpp)
 target_include_directories(ttiom_placement_sweep PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(ttiom_placement_sweep PUBLIC ttiom_placement)
 
-# placement_sweep: a manual tool (host only, no device), not a test.
+# placement_sweep: a manual tool (host only, no device), not a test. It alone links libttiom, for the Host Pack's
+# record sizes (gguf::Reader); ttiom_placement_sweep and test_placement stay free of it.
 add_executable(placement_sweep placement_sweep.cpp)
-target_link_libraries(placement_sweep PRIVATE ttiom_placement_sweep)
+target_link_libraries(placement_sweep PRIVATE ttiom_placement_sweep libttiom)
 
 # The placement tests (002-ENGINE/POLICY). host_placement needs no generated data.
 add_executable(test_placement

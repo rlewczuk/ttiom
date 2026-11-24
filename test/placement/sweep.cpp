@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
+#include <span>
 #include <deque>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -14,6 +16,7 @@
 #include <variant>
 #include <vector>
 
+#include "host_emu.hpp"
 #include "ttiom/placement/policy.hpp"
 #include "ttiom/placement/strata_policy.hpp"
 #include "ttiom/placement/usage_profile.hpp"
@@ -68,9 +71,13 @@ Trace load_trace(const std::filesystem::path& path) {
             continue;
         }
         auto& tick = std::get<TickRecord>(*record);
-        // Only the Expert Cache's Results: the Host Cache's (ids from kFirstPrefetchId) wait for TRACE-REPLAY's
-        // three-tier replay.
-        std::erase_if(tick.results, [](const Result& r) { return r.id >= kFirstPrefetchId; });
+        // tick.results keeps the Expert Cache's Results; the Host Cache's (ids from kFirstPrefetchId) go apart.
+        const auto host = [](const Result& r) { return r.id >= kFirstPrefetchId; };
+        if (std::any_of(tick.results.begin(), tick.results.end(), host)) {
+            seg.all_results = tick.results;
+            std::copy_if(tick.results.begin(), tick.results.end(), std::back_inserter(seg.host_results), host);
+            std::erase_if(tick.results, host);
+        }
         const double t = ms_of(tick.t_ns);
         place(seg, t);
         previous_tick_ms = t;
@@ -105,17 +112,36 @@ struct Queued {
     double finish_ms;
 };
 
+bool same_decisions(const Decisions& a, const Decisions& b) {
+    return a.promote == b.promote && a.evict == b.evict && a.prefetch == b.prefetch && a.cancel == b.cancel &&
+           a.admit == b.admit && a.host_evict == b.host_evict && a.release == b.release && a.tail_set == b.tail_set &&
+           a.tail_clear == b.tail_clear;
+}
+
+// Whether a step ticks: it has a decode or score row (docs/architecture.md § 8.2.6).
+bool ticks(const TraceStep& s) {
+    if (s.layers.empty()) {
+        return false;
+    }
+    const StepRecord& r = s.layers.front();
+    if (r.phases.empty()) {
+        return r.phase != Phase::prefill;
+    }
+    return std::any_of(r.phases.begin(), r.phases.end(), [](Phase p) { return p != Phase::prefill; });
+}
+
 class Replayer {
 public:
     Replayer(
         const Trace& trace,
         const UsageProfile& profile,
         const Budgets& budgets,
-        const Config& config,
+        Policy& policy,
         const Options& options) :
-        trace_(trace), budgets_(budgets), options_(options), policy_(make_policy(config)) {
+        trace_(trace), budgets_(budgets), options_(options), policy_(policy) {
         check_dims();
-        const CardPlacement p = policy_->initial(budgets, profile).cards.at(0);
+        const Placement placement = policy_.initial(budgets, profile);
+        const CardPlacement& p = placement.cards.at(0);
         m_.slots = p.slots;
         m_.layer_decode_picks.assign(budgets.layers, 0);
         m_.layer_decode_hot.assign(budgets.layers, 0);
@@ -126,22 +152,34 @@ public:
                 submit(load.id, options_.io.loads_start_ms);
             }
         }
+        // Recorded, a 2.0 trace has no Host Results to commit: no Host side, as without Host classes.
+        const TraceHeader& h = trace.header;
+        const bool host_results = h.major > 2 || (h.major == 2 && h.minor >= 1);
+        if (!budgets.host.classes.empty() && (options_.model == CacheModel::emulated || host_results)) {
+            m_.host = true;
+            m_.coded_form = budgets.host.copies_feed_promotions;
+            host_ = std::make_unique<HostEmu>(
+                budgets.host, budgets.layers, budgets.experts, profile_heat(profile, options_.heat_scale));
+            route_ = std::make_unique<MoeRoute>(*host_, budgets.host.classes[0].reserve_floor, budgets.experts);
+            host_->start_fill(fill_order(placement.host_loads, budgets.experts));
+        }
     }
 
     Metrics run() {
         std::uint32_t r = 0;
         for (const Segment& seg : trace_.segments) {
             ++r;
-            if (options_.model == CacheModel::recorded && seg.tick && !commit_recorded(*seg.tick, r)) {
+            if (options_.model == CacheModel::recorded && seg.tick && !commit_recorded(seg, r)) {
                 break;
             }
             for (const TraceStep& s : seg.steps) {
                 if (options_.model == CacheModel::emulated) {
                     commit_emulated(s.begin_ms, s.phase);
+                    land_host_loads(s);
                 }
                 step(s);
             }
-            if (seg.tick && !tick(*seg.tick, r)) {
+            if (seg.tick && !tick(seg, r)) {
                 break;
             }
         }
@@ -197,8 +235,18 @@ private:
         }
     }
 
+    // The one rule of when a Host load (fill, prefetch) lands: here every load submitted before step s lands at its
+    // begin, after the Expert Cache's commit, its Result to the next tick. REPLAY-TIMING replaces it with the reader.
+    void land_host_loads(const TraceStep& /*s*/) {
+        if (host_) {
+            const std::vector<Result> h = host_->commit();
+            results_.insert(results_.end(), h.begin(), h.end());
+        }
+    }
+
     // The Results of tick r, committed before its segment's steps.
-    bool commit_recorded(const TickRecord& tick, std::uint32_t r) {
+    bool commit_recorded(const Segment& seg, std::uint32_t r) {
+        const TickRecord& tick = *seg.tick;  // NOLINT(bugprone-unchecked-optional-access): the caller's check
         for (const Result& res : tick.results) {
             if (!known_.contains(res.id)) {
                 m_.diverged_tick = r;
@@ -206,6 +254,14 @@ private:
             }
             if (res.status == Result::Status::done) {
                 make_resident(res.id, tick.phase != Phase::prefill);
+            }
+        }
+        if (host_) {
+            for (const Result& res : seg.host_results) {
+                if (!host_->commit_recorded(res)) {
+                    m_.diverged_tick = r;
+                    return false;
+                }
             }
         }
         return true;
@@ -218,6 +274,7 @@ private:
             m_.decode_tokens += s.tokens;
             ++m_.decode_steps;
         }
+        const bool ticking = ticks(s);
         for (const StepRecord& rec : s.layers) {
             const std::size_t row = std::size_t{rec.layer} * budgets_.experts;
             on_device_.assign(rec.experts.size(), 0);
@@ -248,24 +305,98 @@ private:
             }
             LayerStep view = rec.view();
             view.on_device = on_device_;
-            policy_->observe(view);
+            if (host_) {
+                view.tiers = route(rec, row, ticking);
+            }
+            policy_.observe(view);
+        }
+        if (host_ && !ticking) {  // a step that does not tick releases its transients without the Policy
+            Decisions d;
+            d.release = host_->transients();
+            host_->apply(d);
         }
     }
 
-    bool tick(const TickRecord& rec, std::uint32_t r) {
+    // The layer step through MOE's route: the tiers the Policy sees (the trace's, recorded), counted.
+    std::span<const Tier> route(const StepRecord& rec, std::size_t row, bool ticking) {
+        const bool recorded = options_.model == CacheModel::recorded && !rec.tiers.empty();
+        skip_.clear();
+        if (recorded) {
+            for (const Tier t : rec.tiers) {
+                skip_.push_back(t == Tier::skipped ? 1 : 0);
+            }
+        }
+        route_->layer(
+            rec.layer,
+            rec.experts,
+            skip_,
+            std::span<const std::uint8_t>(resident_).subspan(row, budgets_.experts),
+            rec.tokens,
+            tiers_);
+        const std::vector<Tier>& used = recorded ? rec.tiers : tiers_;
+        const std::size_t k = rec.k;
+        for (std::size_t i = 0; i < rec.experts.size(); ++i) {
+            if (rec.experts[i] < 0) {
+                continue;
+            }
+            if (!rec.tiers.empty()) {
+                ++m_.tier_compared;
+                m_.tier_mismatches += tiers_[i] != rec.tiers[i] ? 1 : 0;
+            }
+            const Tier t = used[i];
+            ++m_.tier_picks[static_cast<std::size_t>(t)];
+            const Phase phase = rec.phases.empty() ? rec.phase : rec.phases[i / k];
+            if (phase != Phase::prefill) {
+                ++m_.decode_tier_picks[static_cast<std::size_t>(t)];
+                const double w = rec.weights[i];
+                m_.decode_weight += w;
+                m_.decode_device_weight += t == Tier::device ? w : 0.0;
+                m_.decode_skipped_weight += t == Tier::skipped ? w : 0.0;
+            }
+        }
+        if (ticking) {
+            ++m_.decode_layer_steps;
+            m_.decode_offline_distinct += route_->offline_distinct();
+        }
+        if (options_.keep_detail) {
+            m_.layer_tiers.push_back(used);
+        }
+        return used;
+    }
+
+    bool tick(const Segment& seg, std::uint32_t r) {
+        const TickRecord& rec = *seg.tick;  // NOLINT(bugprone-unchecked-optional-access): the caller's check
         ++m_.ticks;
         Tick t = rec.view();
-        if (options_.model == CacheModel::emulated) {
+        const bool recorded = options_.model == CacheModel::recorded;
+        if (!recorded) {
             t.results = results_;
+            if (host_) {
+                t.io = {};  // the replay's own I/O state: no time model yet (REPLAY-TIMING fills it)
+            }
+        } else if (host_ && !seg.all_results.empty()) {
+            t.results = seg.all_results;
+        }
+        std::vector<ExpertRef> emulated;
+        bool transients_differ = false;
+        if (host_) {
+            emulated = host_->transients();
+            if (recorded && rec.host) {
+                ++m_.transients_compared;
+                transients_differ = emulated != rec.transients;
+                m_.transients_mismatches += transients_differ ? 1 : 0;
+            } else {
+                t.transients = emulated;
+            }
         }
         if (options_.keep_promotions) {
             for (const Result& res : t.results) {
-                if (!known_.at(res.id).load) {
+                if (res.id < kFirstPrefetchId && !known_.at(res.id).load) {
                     m_.results.emplace_back(r, res.id);
                 }
             }
         }
-        const Decisions d = policy_->tick(t);
+        const Decisions d = policy_.tick(t);
         results_.clear();
         const bool decode = rec.phase != Phase::prefill;
         for (const Promotion& p : d.promote) {
@@ -279,7 +410,22 @@ private:
                 submit(p.id, ms_of(rec.t_ns));
             }
         }
-        if (options_.model == CacheModel::recorded && d.promote != rec.decisions.promote) {
+        if (host_) {
+            m_.admissions += d.admit.size();
+            m_.host_evictions += d.host_evict.size();
+            if (transients_differ) {  // the trace's transients are not the emulation's: release the emulation's
+                Decisions own;
+                own.release = emulated;
+                host_->apply(own);
+            } else {
+                host_->apply(d);
+            }
+            host_->set_heat(policy_.heat());
+        }
+        if (options_.keep_detail) {
+            m_.tick_log.push_back({{t.transients.begin(), t.transients.end()}, d});
+        }
+        if (recorded && (rec.host ? !same_decisions(d, rec.decisions) : d.promote != rec.decisions.promote)) {
             m_.diverged_tick = r;
             return false;
         }
@@ -289,7 +435,7 @@ private:
     const Trace& trace_;
     const Budgets& budgets_;
     Options options_;
-    std::unique_ptr<Policy> policy_;
+    Policy& policy_;
     Metrics m_;
     std::vector<std::uint8_t> resident_;
     std::vector<std::uint8_t> on_device_;
@@ -297,9 +443,18 @@ private:
     std::deque<Queued> queue_;
     double last_finish_ = 0;
     std::vector<Result> results_;  // emulated: committed since the last tick
+    std::unique_ptr<HostEmu> host_;
+    std::unique_ptr<MoeRoute> route_;
+    std::vector<std::uint8_t> skip_;
+    std::vector<Tier> tiers_;
 };
 
 }  // namespace
+
+Metrics replay(
+    const Trace& trace, const UsageProfile& profile, const Budgets& budgets, Policy& policy, const Options& options) {
+    return Replayer(trace, profile, budgets, policy, options).run();
+}
 
 Metrics replay(
     const Trace& trace,
@@ -307,7 +462,10 @@ Metrics replay(
     const Budgets& budgets,
     const Config& placement,
     const Options& options) {
-    return Replayer(trace, profile, budgets, placement, options).run();
+    const std::unique_ptr<Policy> policy = make_policy(placement);
+    Options o = options;
+    o.heat_scale = placement.strata.heat_scale;  // MOE's: the config's (moe_step.cpp)
+    return replay(trace, profile, budgets, *policy, o);
 }
 
 Budgets budgets_of(const Trace& trace, std::uint64_t cache_bytes, std::vector<std::uint64_t> slot_bytes) {
@@ -341,50 +499,112 @@ std::vector<std::uint64_t> table_5_1() { return std::vector<std::uint64_t>(40, 1
 namespace {
 
 const std::vector<std::string> kStrataKeys = {"heat_scale", "decay", "decay_tokens", "margin", "bonus", "max_inflight"};
+const std::vector<std::string> kSweepKeys = {
+    "prefill.chunk_tokens", "cache.reserve_mib", "host.bytes", "host.form", "host.reserve_floor"};
 
+bool is_strata(const std::string& k) {
+    return std::find(kStrataKeys.begin(), kStrataKeys.end(), k) != kStrataKeys.end();
+}
+
+// The canonical key: a strata key without its prefix, any other key as it is.
 std::string key_of(const std::string& key) {
     const std::string k = key.starts_with("placement.strata.") ? key.substr(17) : key;
-    if (std::find(kStrataKeys.begin(), kStrataKeys.end(), k) == kStrataKeys.end() && k != "prefill.chunk_tokens" &&
-        k != "cache.reserve_mib") {
+    if (!is_strata(k) && !k.starts_with("placement.") &&
+        std::find(kSweepKeys.begin(), kSweepKeys.end(), k) == kSweepKeys.end()) {
         throw std::invalid_argument("sweep: unknown key " + key);
     }
     return k;
 }
 
+// The `placement` object with k (canonical) set to v.
+void put(nlohmann::json& placement, const std::string& k, const nlohmann::json& v) {
+    std::string path = is_strata(k) ? "strata." + k : k.substr(10);
+    nlohmann::json* at = &placement;
+    for (std::size_t dot = path.find('.'); dot != std::string::npos; dot = path.find('.')) {
+        at = &(*at)[path.substr(0, dot)];
+        path = path.substr(dot + 1);
+    }
+    (*at)[path] = v;
+}
+
+// Throws std::invalid_argument naming the key unless v is a value k takes.
+void check(const std::string& k, const nlohmann::json& v) {
+    if (!v.is_primitive() || v.is_null()) {
+        throw std::invalid_argument("sweep: " + k + ": " + v.dump() + " is not a number, string or boolean");
+    }
+    if (is_strata(k) || k.starts_with("placement.")) {
+        nlohmann::json placement = nlohmann::json::object();
+        put(placement, k, v);
+        (void)parse_config(placement);  // names the dotted key
+        return;
+    }
+    if (k == "host.form") {
+        if (!v.is_string() || (v != "iq2_xs" && v != "mxfp4")) {
+            throw std::invalid_argument("sweep: host.form is iq2_xs or mxfp4, not " + v.dump());
+        }
+        return;
+    }
+    const bool number = v.is_number();
+    const double x = number ? v.get<double>() : 0;
+    // The whole numbers are read as integers: at most 2^53 (exact in a double), host.reserve_floor a uint32.
+    const double most = k == "host.reserve_floor" ? 4294967295.0 : 9007199254740992.0;
+    const bool ok = k == "cache.reserve_mib" ? number && x >= 0 : number && x >= 1 && x <= most && x == std::floor(x);
+    if (!ok) {
+        throw std::invalid_argument(
+            "sweep: " + k + " takes a " +
+            (k == "cache.reserve_mib" ? std::string("number from 0")
+                                      : "whole number from 1 to " + std::to_string(static_cast<std::uint64_t>(most))) +
+            ", not " + v.dump());
+    }
+}
+
 }  // namespace
 
-std::pair<std::string, double> parse_setting(const std::string& kv) {
+std::pair<std::string, nlohmann::json> parse_setting(const std::string& kv) {
     const std::size_t eq = kv.find('=');
     if (eq == std::string::npos) {
         throw std::invalid_argument("sweep: " + kv + " is not K=V");
     }
     const std::string k = key_of(kv.substr(0, eq)), v = kv.substr(eq + 1);
     std::size_t used = 0;
-    double value = 0;
+    double number = 0;
     try {
-        value = std::stod(v, &used);
+        number = std::stod(v, &used);
     } catch (const std::logic_error&) {
         used = 0;
     }
-    if (v.empty() || used != v.size() || !std::isfinite(value)) {
-        throw std::invalid_argument("sweep: " + kv + ": the value is not a number");
+    nlohmann::json value;
+    if (!v.empty() && used == v.size() && std::isfinite(number)) {
+        constexpr double kExact = 9007199254740992.0;  // 2^53: whole numbers below it print without a fraction
+        if (number == std::floor(number) && std::abs(number) < kExact) {
+            value = static_cast<std::int64_t>(number);
+        } else {
+            value = number;
+        }
+    } else if (v == "true" || v == "false") {
+        value = v == "true";
+    } else {
+        value = v;
     }
+    check(k, value);
     return {k, value};
 }
 
 std::vector<Settings> grid_rows(const Settings& base, const nlohmann::json& grid) {
-    std::vector<std::pair<std::string, std::vector<double>>> axes;
+    std::vector<std::pair<std::string, std::vector<nlohmann::json>>> axes;
     if (!grid.is_null()) {
         if (!grid.is_object()) {
             throw std::invalid_argument("sweep: the grid is not a JSON object");
         }
         for (const auto& [key, values] : grid.items()) {
-            const bool numbers = values.is_array() &&
-                                 std::all_of(values.begin(), values.end(), [](const auto& v) { return v.is_number(); });
-            if (!numbers) {
-                throw std::invalid_argument("sweep: grid key " + key + " is not a list of numbers");
+            if (!values.is_array()) {
+                throw std::invalid_argument("sweep: grid key " + key + " is not a list");
             }
-            axes.emplace_back(key_of(key), values.get<std::vector<double>>());
+            const std::string k = key_of(key);
+            for (const nlohmann::json& v : values) {
+                check(k, v);
+            }
+            axes.emplace_back(k, values.get<std::vector<nlohmann::json>>());
         }
     }
     std::vector<Settings> rows{base};
@@ -408,13 +628,13 @@ std::vector<Settings> grid_rows(const Settings& base, const nlohmann::json& grid
 }
 
 Config config_of(const Settings& row) {
-    nlohmann::json strata = nlohmann::json::object();
+    nlohmann::json placement = {{"strata", nlohmann::json::object()}};
     for (const auto& [k, v] : row) {
-        if (std::find(kStrataKeys.begin(), kStrataKeys.end(), k) != kStrataKeys.end()) {
-            strata[k] = v;  // parse_config checks the range and, for the counts, that it is whole
+        if (is_strata(k) || k.starts_with("placement.")) {
+            put(placement, k, v);  // parse_config checks the range and, for the counts, that it is whole
         }
     }
-    return parse_config({{"strata", strata}});
+    return parse_config(placement);
 }
 
 std::uint64_t cache_bytes_for_total(

@@ -493,16 +493,36 @@ TEST_SUITE("process") {
         CHECK(finals[0].value("finish_reason", "") == "length");
         CHECK(finals[0].value("completion_tokens", 0) == 4);
         CHECK(seconds(o.f.exited - o.event) >= 3.0);  // the joins alone took 15 × 200 ms
-        CHECK(of_type(o.out, "busy").size() >= 2);
-        // From the write to the first token, stdout is never silent for step_timeout_ms.
-        Clock::time_point last = o.event;
+        // Engine side (a late read cannot change ms): each busy line ends a silence of at least the beat
+        // (step_timeout_ms / 2) and, by the Liveness guarantee, under the beat plus step_timeout_ms. Not under
+        // step_timeout_ms alone: a late wakeup of the backend's thread under load delays a mark, and the silence from
+        // the admission's progress also holds the step's start (a busy line with ms 1,037 at load 55).
+        const auto busy = of_type(o.out, "busy");
+        CHECK(busy.size() >= 2);  // the 3 s step, at under 1.5 s of silence per line (on time: one every 600 ms)
+        for (const json& b : busy) {
+            CHECK_MESSAGE(b.value("ms", 0.0) >= 500.0, b.dump());
+            CHECK_MESSAGE(b.value("ms", 0.0) < 500.0 + 1000.0, b.dump());
+        }
+        // Read side: the busy lines reach the driver while the step runs, not at its end. The walk starts at the
+        // first stdout line, as the process's startup is in no guarantee and has no upper limit under load. The bound
+        // is the engine's 1.5 s plus 1.0 s for the reader's own delay on a loaded machine (a busy line with ms 604
+        // was read 1.365 s after the line before it at load 80); without busy the step is silent for >= 3.0 s.
+        double max_gap = 0;
+        double max_late = 0;  // read gap - ms over the busy lines: the delivery delay
         bool token = false;
-        for (std::size_t i = 0; i < o.out.size() && !token; ++i) {
-            CHECK_MESSAGE(seconds(o.f.out[i].at - last) < 1.0, o.f.out[i].text);
-            last = o.f.out[i].at;
+        for (std::size_t i = 1; i < o.out.size() && !token; ++i) {
+            const double gap = seconds(o.f.out[i].at - o.f.out[i - 1].at);
+            CHECK_MESSAGE(gap < 1.5 + 1.0, o.f.out[i].text);
+            max_gap = std::max(max_gap, gap);
+            if (o.out[i].value("type", "") == "busy") {
+                max_late = std::max(max_late, gap - o.out[i].value("ms", 0.0) / 1000.0);
+            }
             token = o.out[i].value("type", "") == "token";
         }
         CHECK(token);
+        MESSAGE(
+            "join: " << busy.size() << " busy, max read gap " << max_gap << " s, max read gap - ms " << max_late
+                     << " s");
     }
 
     TEST_CASE("fill joins: a join that stops landing ends with step_timeout 1,000 ms after its last mark, exit 5") {

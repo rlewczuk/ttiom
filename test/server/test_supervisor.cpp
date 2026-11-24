@@ -813,6 +813,7 @@ TEST_SUITE("supervisor") {
         const auto exit = h.wait_logs("engine_exit", 6);
         const auto restart = h.wait_logs("restart", 6);
         const std::vector<int> delays = {50, 100, 200, 200, 200, 50};
+        double min_cap_excess = 1e9;  // over the three cap gaps (i = 2, 3, 4)
         for (std::size_t i = 0; i < delays.size(); ++i) {
             CAPTURE(i);
             CHECK(restart[i]["delay_ms"] == delays[i]);
@@ -822,8 +823,17 @@ TEST_SUITE("supervisor") {
             CHECK(exit_t <= t_of(exit[i]));
             const double gap = t_of(start[i + 1]) - exit_t;
             CHECK(gap >= delays[i] / 1000.0 - 0.002);
-            CHECK(gap <= delays[i] / 1000.0 + slack_s(0.1));
+            // Between the reap and engine_start lie the control thread's wake-up from the delay's sleep and the
+            // next spawn (pipes, fork, exec of the engine): unbounded under CPU or I/O starvation (120 ms over
+            // seen at load 76). Same 0.5 s as Liveness; it still catches a delay counted from much later.
+            CHECK(gap <= delays[i] / 1000.0 + slack_s(0.5));
+            if (i >= 2 && i <= 4) {
+                min_cap_excess = std::min(min_cap_excess, gap - delays[i] / 1000.0);
+            }
         }
+        // A doubled delay, or one counted after the drain and reset, overshoots every cap gap; load noise
+        // must hit all three for a false failure.
+        CHECK(min_cap_excess <= slack_s(0.1));
     }
 
     TEST_CASE("Startup timeout") {

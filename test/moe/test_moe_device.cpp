@@ -327,10 +327,13 @@ TEST_CASE("Open: residency equals the forced placement; open and load times") {
     CHECK(cache.stats().done == 2 * kHotPerLayer);
 }
 
-// One 100-row chunk on the miss path reads its ≈ 24k Offline picks' experts by O_DIRECT (no Host Cache fill): 3.8 s
-// (load 14.7, io full avg60 2.7, 2026-11-22), 11.3 s next to another Quickcheck's I/O (load 2.2-5.7, io full avg60
-// 5.3-2.8); the prompt is the next case's chunk warm-up, so a shorter one only moves the reads
-// (005-SSD-STREAMING/BENCH-HARNESS/MOE-DEVICE-REAL-PICKS-11S).
+// The miss path: 7.7 GB of Offline reads by O_DIRECT (no Host Cache fill; the chunk streams its experts, so the first
+// decode reads the identity layers' again) and the Cold Experts on the kit's 8 pinned pool CPUs. 5.8-6.7 s quiet (load
+// 2.3-2.9, io full avg60 3.9-4.5, 2026-11-24), 11.3 s next to another Quickcheck's I/O (load 2.2-5.7, io 5.3-2.8),
+// 11.2 s with 18 artificial CPU burners on CPUs 1-9 (load 6.4-15, io 1.4: the reads as quiet, the Cold Experts on a
+// third of their CPUs) and 21.0 s in a Quickcheck at load 0.38-49 (io 0.00-1.09), the pool's CPUs shared; the prompt is
+// the next case's chunk warm-up, so a shorter one only moves the reads (005-SSD-STREAMING/BENCH-HARNESS/
+// MOE-DEVICE-REAL-PICKS-11S, 005-SSD-STREAMING/MOE-DEVICE-REAL-PICKS-21S-AT-LOAD-49).
 TEST_CASE("Real picks at the opened layers; Hot and Cold in each step; counters agree with the recorder") {
     Shared& s = shared();
     moe::MoeStack& stack = *s.stack;

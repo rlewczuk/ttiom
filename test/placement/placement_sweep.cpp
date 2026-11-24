@@ -228,7 +228,7 @@ struct Setup {
     double chunk = kDefaultChunk, reserve_mib = kDefaultReserve;  // the trace's (--set)
     sw::ColdFit cold{};
     TraceFacts facts{};
-    fs::path model_dir;
+    fs::path model_dir{};
     std::vector<std::uint64_t> iq2_slot_bytes{};  // per (layer, expert), read once when a row needs them
 };
 

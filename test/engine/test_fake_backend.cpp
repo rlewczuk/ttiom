@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -322,7 +323,7 @@ TEST_SUITE("seam") {
         for (std::size_t id = 3; id < 259; ++id) {
             if (!is_markup(id)) {
                 CAPTURE(id);
-                CHECK(std::memcmp(&row[id], &plain[id], sizeof(float)) == 0);
+                CHECK(std::bit_cast<std::uint32_t>(row[id]) == std::bit_cast<std::uint32_t>(plain[id]));
             }
         }
 

@@ -84,7 +84,7 @@ TEST_SUITE("output_grammar_json") {
         // Exact (type number), any value (jany) and the loosened grammar of a schema with no finite instance.
         for (const char* s : {R"({"type":"number"})", "{}", infinite}) {
             CAPTURE(s);
-            for (const std::string n :
+            for (const std::string& n :
                  {std::string("9999999999999999999"),
                   std::string("-1234567890123456789"),
                   std::string("1e99"),
@@ -127,7 +127,7 @@ TEST_SUITE("output_grammar_json") {
         for (const std::string& i : ints) {
             for (const std::string& f : fracs) {
                 for (const std::string& e : exps) {
-                    const std::string n = i + f + e;
+                    const std::string n = std::string(i).append(f).append(e);
                     CAPTURE(n);
                     const std::size_t int_digits = i.size() - (i.starts_with('-') ? 1 : 0);
                     const std::size_t exp_digits = e.empty() ? 0 : e.size() - ((e[1] == '+' || e[1] == '-') ? 2 : 1);

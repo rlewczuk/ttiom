@@ -39,7 +39,8 @@ namespace doctest {
 template <>
 struct StringMaker<ExpertRef> {
     static String convert(const ExpertRef& r) {
-        return ("(" + std::to_string(r.layer) + "," + std::to_string(r.expert) + ")").c_str();
+        const std::string s = "(" + std::to_string(r.layer) + "," + std::to_string(r.expert) + ")";
+        return String(s.c_str());
     }
 };
 }  // namespace doctest
@@ -201,6 +202,7 @@ sw::Trace hand_trace(
     c.trace = path;
     {
         std::vector<std::uint64_t> ms;
+        ms.reserve(steps.size());
         for (std::size_t i = 0; i < steps.size(); ++i) {
             ms.push_back(10 * (i + 1));
         }
@@ -738,6 +740,7 @@ TEST_SUITE("sweep") {
         const UsageProfile profile = small_profile("chunk", 1, 16);
         const Budgets budgets = small_budgets(1, 16, 6, 2);
         std::vector<Expert> chunk;
+        chunk.reserve(66);
         for (std::size_t i = 0; i < 66; ++i) {
             chunk.push_back(static_cast<Expert>(i < 64 ? i % 11 : 10));
         }
@@ -794,6 +797,7 @@ TEST_SUITE("sweep") {
         using S = Result::Status;
         const auto results = [](const std::vector<Result>& r) {
             std::vector<std::tuple<std::uint32_t, S, std::uint64_t>> out;
+            out.reserve(r.size());
             for (const Result& x : r) {
                 out.emplace_back(x.id, x.status, x.bytes);
             }
@@ -925,15 +929,15 @@ TEST_SUITE("sweep") {
         REQUIRE(trace.segments.size() == 2);
         const auto ids = [](const std::vector<Result>& r) {
             std::vector<std::uint32_t> out;
+            out.reserve(r.size());
             for (const Result& x : r) {
                 out.push_back(x.id);
             }
             return out;
         };
         REQUIRE(trace.segments[0].tick);
-        CHECK(
-            ids(trace.segments[0].tick->results) ==
-            std::vector<std::uint32_t>{1, 2});  // NOLINT(bugprone-unchecked-optional-access)
+        const auto& tick0 = *trace.segments[0].tick;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(ids(tick0.results) == std::vector<std::uint32_t>{1, 2});
         CHECK(
             ids(trace.segments[0].host_results) == std::vector<std::uint32_t>{kFirstPrefetchId + 1, kFirstPrefetchId});
         CHECK(ids(trace.segments[0].all_results) == ids(results));
@@ -966,7 +970,9 @@ TEST_SUITE("sweep") {
                1,
                0,
                {record(Phase::decode, 1, {0, 0, 0, 0, 0, 0}, 99.0f), record(Phase::decode, 2, {}, 99.0f)}}},
-             std::nullopt});
+             std::nullopt,
+             {},
+             {}});
         const sw::ColdFit fit = sw::fit_cold(t);
         CHECK(fit.n == 3);
         CHECK(fit.b == doctest::Approx(0.75));

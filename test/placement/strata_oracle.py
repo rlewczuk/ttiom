@@ -792,7 +792,8 @@ class HostCacheEmu:
 
     def commit(self, now: int | None = None) -> list[tuple]:
         """Landed loads resident, failed or cancelled ones freed, each with its Result (id, status, bytes, queue_ms,
-        read_ms, upload_ms 0); then the take-backs, then the rejected prefetches and fill loads."""
+        read_ms, upload_ms 0); then the take-backs (done, or cancelled and freed when their id was cancelled), then the
+        rejected prefetches and fill loads."""
         if now is not None:
             self.now = now
         out = []
@@ -820,8 +821,8 @@ class HostCacheEmu:
             elif ld.due <= self.now:
                 done = ld.status == DONE
                 finish(s, ld.status, self.record_bytes[ld.expert] if done else 0, ld.queue_ms, ld.read_ms)
-        for s in [s for s in reversed(self.load) if self.noread[s]]:
-            finish(s, DONE, 0, 0.0, 0.0)
+        for s in [s for s in reversed(self.load) if self.noread[s]]:  # a cancelled one ends cancelled, freed
+            finish(s, CANCELLED if self.cancelled[s] else DONE, 0, 0.0, 0.0)
         out += self.rejected
         self.rejected = []
         return out

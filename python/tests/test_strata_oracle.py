@@ -241,6 +241,21 @@ def test_prefetch_take_back_rejections_cancel():  # test_tick.cpp:102
     assert [(r[0], r[1]) for r in c.commit()] == [(12, o.CANCELLED)] and c.state[t] == o.FREE
 
 
+def test_cancelled_take_back_ends_cancelled_and_frees_its_slot():  # host_cache.cpp commit: kNoRead via finish
+    c = fixture((6, 4, 4), (1, 1, 3))
+    a = leased(c, 0, 1)
+    release(c, [], [(0, 1)])
+    k = c.classes[c.class_of_slot[a]]
+    free_before = k.free
+    c.apply(o.Decisions(prefetch=[(8, 0, 1)]))  # lingering: its own slot back, no read
+    assert c.noread[a] and c.state[a] == o.LOADING
+    c.apply(o.Decisions(cancel=[8]))
+    assert c.commit() == [(8, o.CANCELLED, 0, 0, 0, 0)]
+    assert c.state[a] == o.FREE and c.find(0, 1) is None and a in k.freed and k.free == free_before
+    assert [idx(c, leased(c, 0, e)) for e in range(2, 7)] == [1, 2, 3, 4, 5]  # the never-used slots first
+    assert leased(c, 0, 7) == a  # then the freed one: the class keeps all its slots
+
+
 def test_fill_assignment_from_each_floor():  # test_fill.cpp:155
     c = fixture((5, 6), (2, 3))  # layer 0: class 0; layers 1 and 2: class 1
     c.apply(o.Decisions(prefetch=[(1, 0, 7)]))

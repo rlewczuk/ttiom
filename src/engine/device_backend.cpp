@@ -506,7 +506,7 @@ private:
             }
         };
         // On the Step Thread inside a timed call: a layer's joined fill reads landed (STEP-WATCHDOG-FILL-JOINS).
-        p_.moe.join_progress = [this] { notices_.step_progress(); };
+        p_.moe.step_progress = [this] { notices_.step_progress(); };
         if (p_.debug) {  // On the Step Thread in begin: the Promotion-from-RAM run's record (PROMOTE-FROM-RAM).
             p_.moe.promotion_result = [this](const PromotionReport& r) { notices_.diag(detail::promotion_diag(r)); };
             // At every step's begin (PREFILL-STREAM's model test): the resident set, map entries only.

@@ -1266,10 +1266,16 @@ struct MoeStep::Impl {
             work->write_cold(R, region.first_row, region.rows, src);
         }
         perf::mark(bd(), in.layer, perf::Event::l3_written);
+        // The step watchdog's layer mark (STEP-WATCHDOG-GROWN-CHUNK): an all-resident 8,192-row chunk has no reads
+        // to mark and lasts minutes. route()'s readback proved the device ran this layer, so a hung device stops
+        // the marks.
+        if (in.rows > decode_rows && options.step_progress) {
+            options.step_progress();
+        }
     }
 
-    // The Cold job's wait. With leased or joined reads and a join_progress callback, it first polls their slots'
-    // landed marks until each was seen set, calling join_progress whenever more have landed, so the step watchdog
+    // The Cold job's wait. With leased or joined reads and a step_progress callback, it first polls their slots'
+    // landed marks until each was seen set, calling step_progress whenever more have landed, so the step watchdog
     // times only the wait without a landing (STEP-WATCHDOG-FILL-JOINS; MXFP4-KERNEL: a 2,048-row MXFP4 chunk is
     // minutes of demand reads). The job cannot end before they land: their picks wait on the marks, which every
     // completion sets, failed or not. A mark seen set counts even if it is cleared later (a wave reuses the slot); one
@@ -1280,7 +1286,7 @@ struct MoeStep::Impl {
         // A 32-row step's early reads (case B) are wave tail as its other waves are; a chunk step's are its first
         // stream reads.
         const std::size_t n = leased.size() + joined.size() + (streaming ? early.size() : 0);
-        if (n > 0 && options.join_progress) {
+        if (n > 0 && options.step_progress) {
             const auto slot = [this](std::size_t i) -> const HostSlot& {
                 if (i < leased.size()) {
                     return leased[i].slot;
@@ -1300,7 +1306,7 @@ struct MoeStep::Impl {
                 }
                 if (now > seen) {
                     seen = now;
-                    options.join_progress();
+                    options.step_progress();
                 }
                 if (seen == n) {
                     break;

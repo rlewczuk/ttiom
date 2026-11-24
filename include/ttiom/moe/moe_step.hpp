@@ -67,8 +67,10 @@ struct MoeOptions {
     std::function<void(const HostCacheLoadReport&)> host_cache_loaded{};
     // On the Step Thread, while a layer's Cold wait waits on its demand reads, a chunk step's first stream reads, or
     // Host Cache fill reads it joined: once per poll in which more of them have landed (the step watchdog's
-    // progress mark, STEP-WATCHDOG-FILL-JOINS). Never for a layer without such reads.
-    std::function<void()> join_progress{};
+    // progress mark, STEP-WATCHDOG-FILL-JOINS); and in a chunk step (more rows than decode_rows), once at the end of
+    // each layer's cold(), after its write_cold (STEP-WATCHDOG-GROWN-CHUNK). Never for a layer without such reads in
+    // a step of at most decode_rows rows.
+    std::function<void()> step_progress{};
     // On the Step Thread in begin(), after its set_hot calls: once per Result of a Promotion a tick applied (not the
     // initial loads').
     std::function<void(const PromotionReport&)> promotion_result{};

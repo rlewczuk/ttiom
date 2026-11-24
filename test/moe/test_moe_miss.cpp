@@ -443,7 +443,7 @@ TEST_CASE("MOE miss: the demand counts include every wave read") {
     CHECK(t.demand_read_ms == doctest::Approx((2 * 3.5) + (4 * 2.0)));
 }
 
-TEST_CASE("MOE miss: with join_progress, waves reusing the leased slots under async reads end the poll and mark") {
+TEST_CASE("MOE miss: with step_progress, waves reusing the leased slots under async reads end the poll and mark") {
     // MXFP4-KERNEL R1-1: wait_cold polls the leased slots' marks while the job's waves clear and set them again (a
     // 2-slot reserve for 6 Offline Experts at every layer), the reads landing from FakeReads' completer threads and the
     // waves running on FakeCold's own thread, as on the pool. A poll that never ends is rescued after 10 s (the marks
@@ -451,7 +451,7 @@ TEST_CASE("MOE miss: with join_progress, waves reusing the leased slots under as
     for (const bool refused : {false, true}) {
         CAPTURE(refused);
         std::atomic<std::size_t> marks{0};
-        HostRig rig({2, 2}, {12, 2}, ttiom::MoeOptions{.join_progress = [&marks] { marks.fetch_add(1); }});
+        HostRig rig({2, 2}, {12, 2}, ttiom::MoeOptions{.step_progress = [&marks] { marks.fetch_add(1); }});
         rig.world.cold_async_waves = true;
         rig.world.on_arrival = nullptr;
         if (refused) {

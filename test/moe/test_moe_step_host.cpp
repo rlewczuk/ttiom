@@ -14,9 +14,11 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <variant>
 #include <vector>
@@ -25,6 +27,7 @@
 #include "moe/host_fill.hpp"
 #include "moe/testing.hpp"
 #include "ttiom/placement/trace.hpp"
+#include "ttiom/engine/watchdog.hpp"
 #include "ttiom/placement/strata_policy.hpp"
 
 namespace ttiom::test::moe {
@@ -1485,9 +1488,9 @@ TEST_CASE("MOE: a failed read a layer joined ends the step after the Cold wait, 
 
 TEST_CASE("MOE: a layer's joined reads landing mark join progress while its Cold wait lasts; no joins, no marks") {
     using clock = std::chrono::steady_clock;
-    std::vector<clock::time_point> marks;  // join_progress's calls, on the Step Thread
+    std::vector<clock::time_point> marks;  // step_progress's calls, on the Step Thread
     MoeOptions options;
-    options.join_progress = [&marks] { marks.push_back(clock::now()); };
+    options.step_progress = [&marks] { marks.push_back(clock::now()); };
     Rig rig({uniform(4)}, std::move(options), nullptr, false);
     // Layer 2's first five picks of the one decode row are loading; every other record is resident.
     constexpr int kLoading = 5;
@@ -1534,10 +1537,10 @@ TEST_CASE("MOE: a layer's leased demand reads landing mark join progress; a stal
     // MXFP4-KERNEL plan decision 4: a 2,048-row MXFP4 chunk is minutes of demand reads, so the miss path's own reads
     // mark progress as the joined fill reads do.
     using clock = std::chrono::steady_clock;
-    std::vector<clock::time_point> marks;  // join_progress's calls, on the Step Thread
+    std::vector<clock::time_point> marks;  // step_progress's calls, on the Step Thread
     std::atomic<std::size_t> mark_count{0};
     MoeOptions options;
-    options.join_progress = [&marks, &mark_count] {
+    options.step_progress = [&marks, &mark_count] {
         marks.push_back(clock::now());
         mark_count.fetch_add(1, std::memory_order_release);
     };
@@ -1626,6 +1629,108 @@ TEST_CASE("MOE: a layer's leased demand reads landing mark join progress; a stal
     marks.clear();
     d.run(Mode::Decode, 2, 1);
     CHECK(marks.empty());
+}
+
+// STEP-WATCHDOG-GROWN-CHUNK: every record resident, so a chunk step has Cold picks but no reads, joins or leases; its
+// only marks are the layer marks.
+TEST_CASE("MOE: a chunk step marks progress once per layer, after the layer's write_cold; a decode step does not") {
+    World* world = nullptr;
+    MoeOptions options;
+    options.step_progress = [&world] { world->add("mark"); };
+    Rig rig({uniform(4)}, std::move(options));
+    world = &rig.world;
+    Driver d = rig.driver();
+    std::vector<int> cold_layers;  // after_cold: the layer whose cold() just returned
+    d.after_cold = [&](int layer) {
+        cold_layers.push_back(layer);
+        rig.world.add("after_cold " + std::to_string(layer));
+    };
+    rig.world.log.clear();
+    d.run(Mode::Prefill, 0, kChunk);
+    CHECK(rig.world.count("mark") == kLayers);
+    CHECK(rig.world.count("cold_start " + std::to_string(kLayers - 1)) == 1);  // Cold picks, so a Cold job, per layer
+    // Each layer: its write_cold(s), then its one mark, then cold() returns.
+    const auto& log = rig.world.log;
+    int layer = 0;
+    bool written = false, marked = false;
+    for (const std::string& e : log) {
+        if (e.starts_with("write_cold")) {
+            CHECK_FALSE(marked);
+            written = true;
+        } else if (e == "mark") {
+            CAPTURE(layer);
+            CHECK(written);
+            CHECK_FALSE(marked);
+            marked = true;
+        } else if (e.starts_with("after_cold ")) {
+            CHECK(e == "after_cold " + std::to_string(layer));
+            CHECK(marked);
+            ++layer;
+            written = marked = false;
+        }
+    }
+    CHECK(layer == kLayers);
+    // A decode step marks nothing.
+    rig.world.log.clear();
+    d.run(Mode::Decode, kChunk, 1);
+    CHECK(rig.world.count("write_cold 32") == kLayers);
+    CHECK(rig.world.count("mark") == 0);
+}
+
+TEST_CASE("MOE: a chunk step whose layers advance outlasts the step watchdog; a stalled layer fires it") {
+    // A real Watchdog of 1,000 ms (it checks every 100 ms) over a chunk step that lasts longer.
+    using clock = std::chrono::steady_clock;
+    constexpr auto kTimeout = 1000ms;
+    struct Fire {
+        int count = 0;
+        std::int64_t ms = 0;
+        clock::time_point at;
+    };
+    std::mutex m;
+    Fire fire;
+    ttiom::engine::Watchdog watchdog(kTimeout, [&](std::string_view, std::int64_t ms) {
+        const std::lock_guard lock(m);
+        ++fire.count;
+        fire.ms = ms;
+        fire.at = clock::now();
+    });
+    std::vector<clock::time_point> marks;  // on the Step Thread
+    MoeOptions options;
+    options.step_progress = [&] {
+        marks.push_back(clock::now());
+        watchdog.progress();
+    };
+    Rig rig({uniform(4)}, std::move(options));
+    Driver d = rig.driver();
+    SUBCASE("layers advancing: 40 × 40 ms ≈ 1.6 s, no fire") {
+        rig.world.cold_run_ms = 40;
+        const auto t0 = clock::now();
+        watchdog.begin("prefill");
+        d.run(Mode::Prefill, 0, kChunk);
+        watchdog.end();
+        CHECK(clock::now() - t0 > kTimeout);  // the call outlasts the timeout
+        CHECK(marks.size() == kLayers);
+        const std::lock_guard lock(m);
+        CHECK(fire.count == 0);
+    }
+    SUBCASE("layer 10 stalls 1,500 ms: one fire, timed from layer 9's mark; the step still completes") {
+        rig.world.on_cold_wait = [](int layer) {
+            if (layer == 10) {
+                std::this_thread::sleep_for(1500ms);
+            }
+        };
+        watchdog.begin("prefill");
+        d.run(Mode::Prefill, 0, kChunk);
+        watchdog.end();
+        CHECK(marks.size() == kLayers);
+        REQUIRE(marks.size() > 9);
+        const std::lock_guard lock(m);
+        REQUIRE(fire.count == 1);
+        CHECK(fire.ms >= 1000);
+        const auto after = std::chrono::duration_cast<std::chrono::milliseconds>(fire.at - marks[9]).count();
+        CHECK(after >= 1000);
+        CHECK(after <= 1000 + 100 + 300);  // the period, and slack
+    }
 }
 
 TEST_CASE("MOE: the Host Cache's commit follows the Expert Cache's; the duplicate flag follows the Promotions") {

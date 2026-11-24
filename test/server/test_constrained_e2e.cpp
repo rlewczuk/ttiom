@@ -492,6 +492,7 @@ TEST_SUITE("constrained_e2e") {
         // The shared keys. Largest completion_tokens 241 (of 4,096).
         const Keys k;
         std::vector<Req> reqs;
+        reqs.reserve(n_seeds);
         for (int i = 0; i < n_seeds; ++i) {
             reqs.push_back(
                 r(8192, {{"text", {{"format", {{"type", "json_schema"}, {"name", "s"}, {"schema", schema_s}}}}}}));

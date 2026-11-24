@@ -63,7 +63,8 @@ Result check_keywords(const json& schema, const std::string& at) {
                 return fail(here, k + " is not an object");
             }
             for (const auto& [name, s] : sub.items()) {
-                if ((r = check_keywords(s, here + "/" + escape(name)))) {
+                r = check_keywords(s, here + "/" + escape(name));
+                if (r) {
                     return r;
                 }
             }

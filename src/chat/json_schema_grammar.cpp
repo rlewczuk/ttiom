@@ -2,6 +2,8 @@
 
 #include "chat/json_schema_grammar.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <format>
@@ -98,30 +100,67 @@ std::string class_char(const std::string& c) {
     return c == "\x7F" ? "\\x7F" : c;
 }
 
-constexpr const char* hex = "[0-9a-fA-F]";
-
-// The rest of a JSON string after its opening quote, and after a backslash in it.
-std::string jrest(GrammarWriter& w) {
-    return w.named(
-        "jrest",
-        R"(( [^"\\\x00-\x1F] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* "\"")");
+// nlohmann's spelling inside a JSON string (dump(), ensure_ascii false) as states: between characters, after a
+// backslash, then after \u, \u0, \u00, \u000 and \u001. From a state past the backslash, each step names the bytes
+// that lead to its next state; the steps of a state are disjoint. So the escapes are \", \\, \b, \f, \n, \r, \t, and
+// \u00XX in lowercase hex only for the controls without a short one: no \/, no \u for any other character.
+enum State : std::uint8_t { text, esc, u1, u2, u3, u4a, u4b };
+struct Step {
+    std::string_view bytes;
+    State to;
+};
+const std::vector<Step>& steps(State s) {
+    static const std::array<std::vector<Step>, 7> table{{
+        {},
+        {{"\"\\bfnrt", text}, {"u", u1}},
+        {{"0", u2}},
+        {{"0", u3}},
+        {{"0", u4a}, {"1", u4b}},
+        {{"01234567bef", text}},
+        {{"0123456789abcdef", text}},
+    }};
+    return table[s];
 }
-std::string jesc(GrammarWriter& w) {
-    const std::string rest = jrest(w);
-    return w.named("jesc", R"(( ["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )" + rest);
+
+// These bytes as a grammar item: a literal for one, else a character class.
+std::string byte_class(std::string_view bytes) {
+    if (bytes.size() == 1) {
+        return literal(bytes);
+    }
+    std::string cls;
+    for (const char c : bytes) {
+        cls += class_char(std::string(1, c));
+    }
+    return "[" + cls + "]";
 }
 
-// The key of an additional member: a JSON string spelled unlike every declared key, since additionalProperties
-// covers only the keys outside properties. (Were it any string, a declared key would open two paths, the declared
-// member and an additional one, which a recursive schema multiplies per level of the output, and duplicate or
-// mistyped declared members would pass.) A trie over the declared keys' texts as nlohmann writes them, one rule per
-// node. The alternatives of a node start with disjoint terminals: the next byte of a declared key, or any other
-// one followed by the rest of a string, or the closing quote where no declared key ends. So one stack goes through
-// a key. An escaped spelling of a declared key (`"a"` for `"a"`) is another text and goes the additional way.
+// The rest of an escape from state s, as grammar text ending in no space; empty from text.
+std::string tail(State s) {
+    std::string body;
+    for (const Step& step : steps(s)) {
+        body += (body.empty() ? "" : " | ") + byte_class(step.bytes) + (step.to == text ? "" : " " + tail(step.to));
+    }
+    return steps(s).size() > 1 ? "( " + body + " )" : body;
+}
+
+// The rest of a JSON string in nlohmann's spelling after its opening quote, and an escape after its backslash.
+std::string jkesc(GrammarWriter& w) { return w.named("jkesc", tail(esc)); }
+std::string jkrest(GrammarWriter& w) {
+    const std::string e = jkesc(w);
+    return w.named("jkrest", R"(( [^"\\\x00-\x1F] | "\\" )" + e + R"( )* "\"")");
+}
+
+// The key of an additional member: a JSON string in nlohmann's spelling (`steps`), other than the declared keys,
+// since additionalProperties covers only the keys outside properties. (Were it any string, a declared key would
+// open two paths, the declared member and an additional one, which a recursive schema multiplies per level of the
+// output, and duplicate or mistyped declared members would pass.) Every key has one such spelling, the one dump()
+// gives the declared keys, so an escaped spelling of a declared key (`"\u0061"` for `"a"`) is no key at all here.
+// A trie over the declared keys' texts, one rule per node. The alternatives of a node start with disjoint
+// terminals: the next byte of a declared key, or any other byte the spelling allows there followed by the rest of
+// a string, or the closing quote where no declared key ends. So one stack goes through a key.
 std::string other_key(GrammarWriter& w, const std::vector<std::string>& keys) {
-    // Where a node is in a string: between characters (0), after a backslash (-1), or k hex digits left.
     struct Node {
-        int state = 0;
+        State state = text;
         bool end = false;
         std::map<std::string, std::size_t> next;  // item: a character, or one byte of an escape
     };
@@ -130,20 +169,24 @@ std::string other_key(GrammarWriter& w, const std::vector<std::string>& keys) {
         const std::string_view body = std::string_view(key).substr(1, key.size() - 2);
         std::size_t at = 0;
         for (std::size_t i = 0; i < body.size();) {
-            const int state = nodes[at].state;
+            const State state = nodes[at].state;
             std::size_t n = 1;
-            int to = 0;
-            if (state == 0) {
+            State to = text;
+            if (state == text) {
                 if (body[i] == '\\') {
-                    to = -1;
+                    to = esc;
                 } else {
                     const auto c = static_cast<std::uint8_t>(body[i]);
                     n = c < 0x80 ? 1 : c < 0xE0 ? 2 : c < 0xF0 ? 3 : 4;  // dump() writes valid UTF-8
                 }
-            } else if (state == -1) {
-                to = body[i] == 'u' ? 4 : 0;
             } else {
-                to = state - 1;
+                const auto& ss = steps(state);
+                const auto step = std::ranges::find_if(
+                    ss, [&](const Step& s) { return s.bytes.find(body[i]) != std::string_view::npos; });
+                if (step == ss.end()) {
+                    throw std::logic_error("other_key: a declared key not in dump()'s spelling");
+                }
+                to = step->to;
             }
             const std::string item(body.substr(i, n));
             i += n;
@@ -158,7 +201,7 @@ std::string other_key(GrammarWriter& w, const std::vector<std::string>& keys) {
         }
         nodes[at].end = true;
     }
-    const std::string rest = jrest(w), esc = jesc(w);
+    const std::string rest = jkrest(w), esc_rule = jkesc(w);
     // Children are made after their parents: name them first.
     std::vector<std::string> names(nodes.size());
     for (std::size_t i = nodes.size(); i-- > 0;) {
@@ -168,16 +211,7 @@ std::string other_key(GrammarWriter& w, const std::vector<std::string>& keys) {
         for (const auto& [item, k] : node.next) {
             alt(literal(item) + " " + names[k]);
         }
-        const auto others = [&](std::string_view set) {
-            std::string cls;
-            for (const char c : set) {
-                if (!node.next.contains(std::string(1, c))) {
-                    cls += class_char(std::string(1, c));
-                }
-            }
-            return cls;
-        };
-        if (node.state == 0) {
+        if (node.state == text) {
             std::string cls = R"([^"\\\x00-\x1F)";
             for (const auto& [item, k] : node.next) {
                 if (item != "\\") {
@@ -186,24 +220,25 @@ std::string other_key(GrammarWriter& w, const std::vector<std::string>& keys) {
             }
             alt(std::format("{}] {}", cls, rest));
             if (!node.next.contains("\\")) {
-                alt(R"("\\" )" + esc);
+                alt(std::format(R"("\\" {} {})", esc_rule, rest));
             }
             if (!node.end) {
                 alt(R"("\"")");
             }
-        } else if (node.state == -1) {
-            if (const std::string cls = others("\"\\/bfnrt"); !cls.empty()) {
-                alt(std::format("[{}] {}", cls, rest));
+            names[i] = w.rule(body);
+            continue;
+        }
+        for (const Step& step : steps(node.state)) {
+            std::string others;
+            for (const char c : step.bytes) {
+                if (!node.next.contains(std::string(1, c))) {
+                    others += c;
+                }
             }
-            if (!node.next.contains("u")) {
-                alt(std::format(R"("u" {0} {0} {0} {0} {1})", hex, rest));
+            if (!others.empty()) {
+                const std::string t = tail(step.to);
+                alt(byte_class(others) + (t.empty() ? "" : " " + t) + " " + rest);
             }
-        } else if (const std::string cls = others("0123456789abcdefABCDEF"); !cls.empty()) {
-            std::string tail;
-            for (int k = 1; k < node.state; ++k) {
-                tail += std::string(hex) + " ";
-            }
-            alt(std::format("[{}] {}{}", cls, tail, rest));
         }
         names[i] = w.rule(body);
     }

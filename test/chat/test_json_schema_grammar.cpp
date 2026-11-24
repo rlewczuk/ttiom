@@ -341,8 +341,8 @@ TEST_SUITE("output_grammar_json") {
         CHECK(s < 1.0);
     }
 
-    // An additional member's key is any string but the declared keys, also where they hold escapes, controls and
-    // non-ASCII characters (nlohmann's spellings: \", \\, \u0001).
+    // An additional member's key is any string in dump()'s spelling but the declared keys, also where they hold
+    // escapes, controls and non-ASCII characters (nlohmann's spellings: \", \\, \u0001).
     TEST_CASE("additional members' keys exclude the declared keys") {
         const char* s = R"({"type":"object","properties":{"a\"b\\":{"type":"integer"},"\u0001":{"type":"integer"},
                             "中":{"type":"integer"},"ab":{"type":"integer"}},"additionalProperties":{"type":"string"}})";
@@ -357,7 +357,6 @@ TEST_SUITE("output_grammar_json") {
               R"("a\"b")",
               R"("a\"b\\\\")",
               R"("a\"c")",
-              R"("a\u0022b\\")",
               R"("\u0002")",
               R"("\u00011")",
               R"("\u0001\n")",
@@ -371,8 +370,63 @@ TEST_SUITE("output_grammar_json") {
             CHECK(ok(s, std::string("{") + key + R"(: "x"})"));
             CHECK_FALSE(ok(s, std::string("{") + key + ": 1}"));
         }
+        CHECK_FALSE(ok(s, R"({"a\u0022b\\": "x"})"));  // an escaped spelling of a declared key
         CHECK_FALSE(ok(s, R"({"ab": 4, "ab": 5})"));
         CHECK_FALSE(ok(s, R"({"ab": 4, "ab": "x"})"));
+    }
+
+    // nlohmann's spelling of a key (dump(), ensure_ascii false): raw but for ", \ and controls; \", \\, \b, \f, \n,
+    // \r, \t; \u00XX in lowercase hex for the other controls. An additional key is written so, and unlike every
+    // declared key, so no declared member appears twice or mistyped in any spelling.
+    TEST_CASE("additional members' keys are in dump()'s spelling") {
+        const char* s = R"({"type":"object","properties":{"a":{"type":"integer"},"a/b":{"type":"integer"},
+                            "é":{"type":"integer"},"\"":{"type":"integer"},"\n":{"type":"integer"},
+                            "\u0001":{"type":"integer"}},"additionalProperties":{"type":"string"}})";
+        const auto both_refused = [&](const std::string& key) {
+            CAPTURE(key);
+            CHECK_FALSE(ok(s, "{" + key + R"(: "x"})"));
+            CHECK_FALSE(ok(s, "{" + key + ": 1}"));
+        };
+        // Escaped spellings of the declared keys.
+        for (const char* key :
+             {R"("\u0061")", R"("a\/b")", R"("\u00e9")", R"("\u00E9")", R"("\u0022")", R"("\u000a")", R"("\u000A")"}) {
+            both_refused(key);
+        }
+        for (const char* key : {R"("a")", R"("a/b")", R"("é")", R"("\"")", R"("\n")", R"("\u0001")"}) {
+            CAPTURE(std::string(key));
+            CHECK(ordered_json::parse(key).dump() == key);
+            CHECK(ok(s, std::string("{") + key + ": 1}"));
+            CHECK_FALSE(ok(s, std::string("{") + key + R"(: "x"})"));
+        }
+        CHECK_FALSE(ok(s, R"({"a": 1, "\u0061": 2})"));
+        CHECK_FALSE(ok(s, R"({"\u0061": "x"})"));
+        const char* any = R"({"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":true})";
+        CHECK_FALSE(ok(any, R"({"a": 1, "\u0061": 2})"));  // r-004 R4-1
+        CHECK_FALSE(ok(any, R"({"\u0061": "x"})"));
+        for (const char* key :
+             {R"("b")",
+              R"("ab")",
+              R"("a/")",
+              R"("éé")",
+              R"("\\")",
+              R"("\t")",
+              R"("\u000b")",
+              R"("\u001f")",
+              R"("中")",
+              R"("😀")",
+              R"("")"}) {
+            CAPTURE(std::string(key));
+            CHECK(ordered_json::parse(key).dump() == key);
+            CHECK(ok(s, std::string("{") + key + R"(: "x"})"));
+            CHECK_FALSE(ok(s, std::string("{") + key + ": 1}"));
+        }
+        // Undeclared keys in another spelling.
+        for (const char* key : {R"("\u0062")", R"("\/")", R"("\u000B")", R"("\u0009")", R"("\ud83d\ude00")"}) {
+            both_refused(key);
+        }
+        // Unchanged: keys of an object without declared keys, and string values.
+        CHECK(ok(R"({"type":"object","additionalProperties":{"type":"integer"}})", R"({"\u0061": 1, "\/": 2})"));
+        CHECK(ok(s, R"({"a": 1, "b": "\u00E9\/"})"));
     }
 
     // r-002 R2-1: were an additional member's key any string, the declared key "c" would open two paths per level

@@ -22,6 +22,8 @@ add_executable(test_server
         fake_scripts.hpp
         handler_probe.hpp
         http_fixture.hpp
+        json_schema_check.cpp
+        json_schema_check.hpp
         run_fixture.hpp
         scheduler_route.hpp
         spec_keys.hpp
@@ -35,6 +37,7 @@ add_executable(test_server
         test_client.hpp
         test_command_line.cpp
         test_config.cpp
+        test_constrained_e2e.cpp
         test_fake_engine.cpp
         test_generation.cpp
         test_http_binary.cpp
@@ -44,6 +47,7 @@ add_executable(test_server
         test_http_logs.cpp
         test_http_server.cpp
         test_http_writers.cpp
+        test_json_schema_check.cpp
         test_log.cpp
         test_run.cpp
         test_scheduler.cpp
@@ -78,6 +82,7 @@ target_link_libraries(test_server
         ttiom_test_main
         ttiom_server
         ttiom_protocol
+        ttiom_grammar
 )
 
 ttiom_add_test(NAME host_server_config COMMAND test_server --test-suite=config LABEL host)
@@ -93,10 +98,12 @@ ttiom_add_test(NAME host_server_chat_completions_e2e COMMAND test_server --test-
 ttiom_add_test(NAME host_server_responses COMMAND test_server --test-suite=responses LABEL host)
 ttiom_add_test(NAME host_server_responses_e2e COMMAND test_server --test-suite=responses_e2e LABEL host)
 ttiom_add_test(NAME host_server_responses_compact COMMAND test_server --test-suite=responses_compact LABEL host)
+ttiom_add_test(NAME host_server_constrained_e2e COMMAND test_server --test-suite=constrained_e2e,json_schema_check
+        LABEL host)
 # Their timing bounds go through slack(), which sanitizer builds (TTIOM_TEST_TIMEOUT_FACTOR 3) must widen too.
 set_property(TEST host_server_supervisor host_server_scheduler host_server_run host_server_generation
         host_server_chat_completions host_server_chat_completions_e2e host_server_responses host_server_responses_e2e
-        host_server_responses_compact
+        host_server_responses_compact host_server_constrained_e2e
         APPEND PROPERTY ENVIRONMENT
         "TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}")
 

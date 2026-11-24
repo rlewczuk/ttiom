@@ -166,9 +166,10 @@ struct Rig {
     std::vector<std::string> repro_args;  // added for batch_repro (reproducible=true)
     std::vector<Ids> prompts{};
     std::vector<double> start_s{};
-    int tokens = 0;        // batch_concurrent and batch_repro
-    int short_tokens = 0;  // batch_queue and batch_cancel
-    int cancel_after = 0;  // batch_cancel: the cancel follows this many tokens of the cancelled request
+    int tokens = 0;         // batch_concurrent and batch_repro
+    int short_tokens = 0;   // batch_queue and batch_cancel
+    int cancel_after = 0;   // batch_cancel: the cancel follows this many tokens of the cancelled request
+    int cancel_tokens = 0;  // batch_cancel: the cancelled request's max_tokens (0: short_tokens)
     std::size_t cancel_index = 7;
     std::size_t b_engines = 2;        // batch_repro's run B
     bool parallel_runs = false;       // batch_repro: run A's and B's engines at once, in threads (host only)
@@ -395,11 +396,13 @@ inline void queue(const Rig& rig) {
 }
 
 // batch_cancel: the n requests at their start_s; a cancel of request cancel_index after its cancel_after-th token
-// ends it with cancel and cancel_after <= completion_tokens < short_tokens; the others end length.
+// ends it with cancel and cancel_after <= completion_tokens < cancel_tokens (its max_tokens); the others end length.
 inline void cancel(const Rig& rig) {
     const std::size_t n = rig.prompts.size();
     const std::string victim = rid(rig.cancel_index);
-    const std::vector<nlohmann::json> requests = requests_of(rig, rig.short_tokens);
+    const int victim_tokens = rig.cancel_tokens > 0 ? rig.cancel_tokens : rig.short_tokens;
+    std::vector<nlohmann::json> requests = requests_of(rig, rig.short_tokens);
+    requests[rig.cancel_index]["max_tokens"] = victim_tokens;
     const KeptRunDir kept(rig.name + "-cancel");
     bool reached = false;
     const EngineRun r =
@@ -415,7 +418,7 @@ inline void cancel(const Rig& rig) {
     e[victim] = {
         .prompt_tokens = rig.prompts[rig.cancel_index].size(),
         .min_tokens = rig.cancel_after,
-        .max_tokens = rig.short_tokens - 1,
+        .max_tokens = victim_tokens - 1,
         .finish_reason = "cancel"};
     check_run(r, e);
     CHECK(reached);

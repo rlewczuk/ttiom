@@ -26,6 +26,9 @@ namespace {
 // run A's 8 streams interleave, all 8 in flight at once (2026-11-15: 62 id changes), as on the device; at 0 ms each
 // ended before the next was written. A and B's two engines run side by side (each engine's start and exit under load
 // is paid once, not twice): the case takes ≈ 1.9 s, B's 2 × 4 requests one at a time (2026-11-24, was 2.9 s serial).
+// batch_cancel's victim asks for 64 tokens, so the cancel, written once the test has read its 2nd token, still lands
+// before its end when the test process is descheduled for up to ≈ 6 s under load (2026-11-24: 8 tokens left a 0.6 s
+// window, lost at load 50-95).
 Rig host_rig() {
     Rig rig{
         .name = "host-batch",
@@ -34,6 +37,7 @@ Rig host_rig() {
         .tokens = 8,
         .short_tokens = 8,
         .cancel_after = 2,
+        .cancel_tokens = 64,
         .cancel_index = 7,
         .b_engines = 2,
         .parallel_runs = true,

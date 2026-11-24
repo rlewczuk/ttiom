@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""ttiom-eval speed: prefill and decode speed on the 8,192-id speed prompt, one fresh engine per run."""
+"""ttiom-eval speed: prefill and decode speed on the 8,192- or 32,768-id speed prompt, one fresh engine per run."""
 
 import argparse
 import json
@@ -42,8 +42,25 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--runs", metavar="N", type=_runs, default=1, help="engines, one run each (default 1)")
     parser.add_argument("--make-ids", action="store_true", help="write the --ids file from --text; no engine runs")
     parser.add_argument("--tokenizer", metavar="FILE", type=Path, help="default: $TTIOM_CHECKPOINT_DIR/tokenizer.json")
-    parser.add_argument("--text", metavar="FILE", type=Path, default=prompt.TEXT, help="the prompt text (--make-ids)")
-    parser.add_argument("--ids", metavar="FILE", type=Path, default=prompt.IDS, help="the prompt's ids file")
+    parser.add_argument(
+        "--prompt-tokens",
+        type=int,
+        choices=sorted(prompt.PAIRS),
+        default=prompt.TOKENS,
+        help=f"the committed speed prompt pair to use (default {prompt.TOKENS})",
+    )
+    parser.add_argument(
+        "--text", metavar="FILE", type=Path, help="the prompt text (--make-ids; default: the --prompt-tokens pair's)"
+    )
+    parser.add_argument(
+        "--ids", metavar="FILE", type=Path, help="the prompt's ids file (default: the --prompt-tokens pair's)"
+    )
+
+
+def prompt_files(args: argparse.Namespace) -> tuple[Path, Path]:
+    """(text, ids file): --text and --ids when given, else the --prompt-tokens pair's."""
+    text, ids = prompt.PAIRS[args.prompt_tokens]
+    return args.text or text, args.ids or ids
 
 
 def decode_stats(ms: list[float]) -> dict:
@@ -127,9 +144,10 @@ def _breakdown_table(b: dict) -> list[str]:
 
 def _make_ids(args: argparse.Namespace) -> int:
     tokenizer = args.tokenizer or paths.checkpoint_dir() / "tokenizer.json"
-    data = prompt.make_ids(tokenizer, args.text, paths.data_dir())
-    write_text(args.ids, json.dumps(data) + "\n")
-    print(f"wrote {args.ids}")
+    text, ids = prompt_files(args)
+    data = prompt.make_ids(tokenizer, text, paths.data_dir(), tokens=args.prompt_tokens)
+    write_text(ids, json.dumps(data) + "\n")
+    print(f"wrote {ids}")
     return 0
 
 
@@ -137,7 +155,7 @@ def run(args: argparse.Namespace) -> int:
     if args.make_ids:
         return _make_ids(args)
     session = Session("speed", args)
-    tokens = prompt.read_prompt(args.ids)
+    tokens = prompt.read_prompt(prompt_files(args)[1])
     if args.fake:
         tokens = fake_ids(tokens)
     out = session.out / "default"

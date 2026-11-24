@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The speed prompt (EVAL spec § speed): data/speed-prompt.txt, its ids file data/speed-prompt.ids.json, and the
-check that its text shares no 32-id window with the Teacher's set.ids.json or the Calibration Set."""
+"""The speed prompts (EVAL spec § speed): the 8,192-id pair data/speed-prompt.txt and its ids file
+data/speed-prompt.ids.json, the 32,768-id pair data/speed-prompt-32k.{txt,ids.json}, and the check that a text shares
+no 32-id window with the Teacher's set.ids.json or the Calibration Set."""
 
 import hashlib
 import json
@@ -16,8 +17,11 @@ from ttiom.ref.calibration.overlap import Grams
 DATA = Path(__file__).resolve().parent / "data"
 TEXT = DATA / "speed-prompt.txt"
 IDS = DATA / "speed-prompt.ids.json"
+TEXT_32K = DATA / "speed-prompt-32k.txt"
+IDS_32K = DATA / "speed-prompt-32k.ids.json"
 GRAM = 32  # the Epic's rule: no shared 32-id window
 TOKENS = 8192
+PAIRS = {TOKENS: (TEXT, IDS), 32768: (TEXT_32K, IDS_32K)}  # prompt tokens -> (text, ids file)
 BOS = 0
 
 
@@ -54,16 +58,16 @@ def calibration(data_dir: Path) -> tuple[np.ndarray, str]:
     return np.frombuffer(raw, "<u4"), want
 
 
-def make_ids(tokenizer: Path, text: Path, data_dir: Path) -> dict:
-    """The ids file's content: BOS, then the text's ids (add_special_tokens=False), cut to TOKENS. Fewer than
-    TOKENS - 1 text ids is a ValueError; a window shared with the Teacher's set or the Calibration Set is a RunError
+def make_ids(tokenizer: Path, text: Path, data_dir: Path, tokens: int = TOKENS) -> dict:
+    """The ids file's content: BOS, then the text's ids (add_special_tokens=False), cut to `tokens`. Fewer than
+    tokens - 1 text ids is a ValueError; a window shared with the Teacher's set or the Calibration Set is a RunError
     naming the set and position."""
     raw_tok = Path(tokenizer).read_bytes()  # an OSError when missing; tokenizers raises a bare Exception
     raw_text = Path(text).read_bytes()
     text_ids = Tokenizer.from_str(raw_tok.decode()).encode(raw_text.decode(), add_special_tokens=False).ids
-    if len(text_ids) < TOKENS - 1:
-        raise ValueError(f"{text}: only {len(text_ids)} ids (< {TOKENS - 1})")
-    text_ids = text_ids[: TOKENS - 1]
+    if len(text_ids) < tokens - 1:
+        raise ValueError(f"{text}: only {len(text_ids)} ids (< {tokens - 1})")
+    text_ids = text_ids[: tokens - 1]
     cal, cal_sha = calibration(data_dir)
     if found := overlaps(text_ids, {**teacher_sets(), "calibration": cal}):
         raise RunError(
@@ -72,7 +76,7 @@ def make_ids(tokenizer: Path, text: Path, data_dir: Path) -> dict:
         )
     return {
         "version": "v1",
-        "tokens": TOKENS,
+        "tokens": tokens,
         "tokenizer": hashlib.sha256(raw_tok).hexdigest(),
         "text_sha256": hashlib.sha256(raw_text).hexdigest(),
         "calibration_ids_sha256": cal_sha,

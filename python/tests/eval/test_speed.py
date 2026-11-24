@@ -81,6 +81,14 @@ def test_report_tree_and_history(one):
     assert "| stall_ms | 0.0 | |" in md  # no share of the total: it lies within cold_ms
 
 
+def test_prompt_tokens_32768_reaches_the_engine_whole(engine_bin, tmp_path):
+    code, out = _speed(engine_bin, tmp_path, "--prompt-tokens", "32768")
+    assert code == 0
+    r = json.loads((out / "summary.json").read_text())["configs"][0]["results"]
+    [final] = [e for e in _events(out) if e["type"] == "final"]
+    assert r["prompt_tokens"] == 32768 == final["prompt_tokens"]
+
+
 def test_results_recomputed_from_events(one):
     _, out, summary = one
     r = summary["configs"][0]["results"]

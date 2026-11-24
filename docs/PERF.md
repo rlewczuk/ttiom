@@ -232,6 +232,8 @@ uv run --project python ttiom-eval speed --timeout 1350 --cap-gib <64|default> -
     --set prefill.chunk_tokens=<R>
 ```
 
+For a longer prompt add `--prompt-tokens 32768`: the 32,768-id pair (`python/src/ttiom/eval/data/speed-prompt-32k.ids.json`), `005-SSD-STREAMING/LAYER-MAJOR-SWEEP`'s cell.
+
 Bound and ratio as in § Streaming prefill. IQ2_XS's compute-bound rate is run (r)'s at 4,096 and PREFILL-STREAM's run (1), 59.85, at 2,048; MXFP4's is prompt tokens ÷ (prefill wall − `stream_stall_ms`). TTFT is `prefill_ms` (the first sample adds < 0.1 s).
 
 | Run | Form, cap, chunk | `cache_slots` (reserve MiB) | Prefill tok/s | TTFT s | Bound tok/s | Ratio (≥ 0.8) | demand ÷ Offline bytes | `stream_stall_ms` | Span gap | Decode tok/s | Peak RSS (cap honoured) | Load, io full avg60 (start → end) |

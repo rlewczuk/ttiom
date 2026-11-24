@@ -269,6 +269,8 @@ TEST_SUITE("output_grammar") {
         CHECK(refusal(m, calls({param("v", false, R"({"any": [1, "x"]})")})) == "");
         CHECK(ok(calls({param("v", true, "not-a-value"), param("v", false, "0")})));
         CHECK(ok(calls({param("n", false, R"("text")")})));
+        CHECK(ok(calls({param("n", false, "1e99")})));  // a loosened number keeps its bounds
+        CHECK_FALSE(ok(calls({param("n", false, "1e100")})));
         CHECK(ok(R"({"a": null})"));  // the content schema too
         CHECK_FALSE(ok("\n\n" + block({invoke("other")})));
         CHECK_FALSE(ok(calls({param("w", false, "1")})));

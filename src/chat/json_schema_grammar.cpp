@@ -210,6 +210,18 @@ std::string other_key(GrammarWriter& w, const std::vector<std::string>& keys) {
     return w.rule(R"("\"" )" + names[0]);
 }
 
+// Up to n more digits, nested as optionals ([0-9] ( [0-9] … )? )?) like jws, so that they are one stack.
+std::string more_digits(int n) {
+    std::string more;
+    for (int k = 0; k < n; ++k) {
+        more = more.empty() ? std::string("( [0-9] )?") : std::format("( [0-9] {} )?", more);
+    }
+    return more;
+}
+
+// A JSON number's integer part, without its sign: "0", or 1 to json_int_digits digits with no leading zero.
+std::string jint_part() { return R"(( "0" | [1-9] )" + more_digits(json_int_digits - 1) + " )"; }
+
 }  // namespace
 
 std::string jws(GrammarWriter& w) {
@@ -229,7 +241,10 @@ std::string jstr(GrammarWriter& w) {
 std::string jany(GrammarWriter& w) {
     const std::string ws = jws(w), s = jstr(w);
     // jany is named before jobj and jarr use it, so the base rules come out in one order.
-    w.named("jnum", R"("-"? ( "0" | [1-9] [0-9]* ) ( "." [0-9]+ )? ( [eE] [+\-]? [0-9]+ )?)");
+    w.named(
+        "jnum",
+        R"("-"? )" + jint_part() + R"( ( "." [0-9]+ )? ( [eE] [+\-]? [0-9] )" + more_digits(json_exp_digits - 1) +
+            " )?");
     w.named("jbool", R"("true" | "false")");
     jnull(w);
     w.named("jany", "jobj | jarr | jstr | jnum | jbool | jnull");
@@ -329,7 +344,7 @@ std::string SchemaConverter::type(const ordered_json& schema, const std::string&
         return t == "number" ? "jnum" : t == "boolean" ? "jbool" : "jnull";
     }
     if (t == "integer") {
-        return w_.named("jint", R"("-"? ( "0" | [1-9] [0-9]* ))");
+        return w_.named("jint", R"("-"? )" + jint_part());
     }
     if (t == "object" || t == "array") {
         const std::pair key(&schema, t == "object");

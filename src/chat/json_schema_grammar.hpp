@@ -21,6 +21,12 @@ namespace ttiom::chat::detail {
 inline constexpr int jws_spaces = 20;
 static_assert(jws_spaces + 2 < max_group_nesting, "jws's nesting stays within the grammar's group limit");
 
+// Bounds of a JSON number's integer part and exponent (the fraction is unbounded): the largest value is < 1e119,
+// under double's 1.8e308, so nlohmann's parse (the server's check of constrained output) never refuses one.
+inline constexpr int json_int_digits = 19;
+inline constexpr int json_exp_digits = 2;
+static_assert(json_int_digits + 2 < max_group_nesting, "a number's nesting stays within the grammar's group limit");
+
 // Schemas nested deeper than this (through $refs too) are any JSON value below it: the converter recurses once per
 // level, and so do copying and dump() of a json value (src/protocol/event.cpp's max_depth).
 inline constexpr int max_schema_depth = 256;

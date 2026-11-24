@@ -78,6 +78,76 @@ TEST_SUITE("output_grammar_json") {
         CHECK_FALSE(ok(R"({"type":"integer"})", "1e3"));
     }
 
+    TEST_CASE("numbers are bounded to what nlohmann's parse accepts: 19 integer digits, 2 exponent digits") {
+        const std::string long_fraction = "0." + std::string(400, '0') + "1";
+        const char* infinite = R"({"type":"object","properties":{"a":{"$ref":"#"}},"required":["a"]})";
+        // Exact (type number), any value (jany) and the loosened grammar of a schema with no finite instance.
+        for (const char* s : {R"({"type":"number"})", "{}", infinite}) {
+            CAPTURE(s);
+            for (const std::string n :
+                 {std::string("9999999999999999999"),
+                  std::string("-1234567890123456789"),
+                  std::string("1e99"),
+                  std::string("-1.5E-99"),
+                  std::string("1E+99"),
+                  long_fraction,
+                  std::string("1.5e-0")}) {
+                CAPTURE(n);
+                CHECK(ok(s, n));
+            }
+            for (const char* n :
+                 {"12345678901234567890",
+                  "12345678901234567890.5",
+                  "12345678901234567890e1",
+                  "1e100",
+                  "1e+123",
+                  "-6e89485",
+                  "4e+3736",
+                  "1e309",
+                  "-3E3084292924"}) {
+                CAPTURE(n);
+                CHECK_FALSE(ok(s, n));
+            }
+        }
+        CHECK(ok("{}", "[1e99]"));
+        CHECK_FALSE(ok("{}", "[1e100]"));
+        CHECK_FALSE(ok("{}", R"({"a": 1e100})"));
+        CHECK(ok(R"({"type":"integer"})", "9999999999999999999"));
+        CHECK(ok(R"({"type":"integer"})", "-9999999999999999999"));
+        CHECK_FALSE(ok(R"({"type":"integer"})", "12345678901234567890"));
+        CHECK_FALSE(ok(R"({"type":"integer"})", "-12345678901234567890"));
+    }
+
+    TEST_CASE("every number the grammar accepts parses with nlohmann") {
+        const std::string nines(19, '9');
+        const std::vector<std::string> ints = {"0", "-0", "7", nines, "-" + nines, "12345678901234567890"};
+        const std::vector<std::string> fracs = {"", ".5", "." + std::string(400, '3')};
+        const std::vector<std::string> exps = {"", "e0", "E+99", "e-99", "e100", "e-100", "e+999"};
+        int accepted = 0, refused = 0;
+        for (const std::string& i : ints) {
+            for (const std::string& f : fracs) {
+                for (const std::string& e : exps) {
+                    const std::string n = i + f + e;
+                    CAPTURE(n);
+                    const std::size_t int_digits = i.size() - (i.starts_with('-') ? 1 : 0);
+                    const std::size_t exp_digits = e.empty() ? 0 : e.size() - ((e[1] == '+' || e[1] == '-') ? 2 : 1);
+                    const bool in_bounds = int_digits <= 19 && exp_digits <= 2;
+                    if (ok(R"({"type":"number"})", n)) {
+                        ++accepted;
+                        CHECK(in_bounds);
+                        CHECK(ordered_json::accept(n));
+                        CHECK_NOTHROW((void)ordered_json::parse(n));
+                    } else {
+                        ++refused;
+                        CHECK_FALSE(in_bounds);
+                    }
+                }
+            }
+        }
+        CHECK(accepted > 0);
+        CHECK(refused > 0);
+    }
+
     TEST_CASE("properties and required: declared order, required mandatory, no member twice") {
         const char* s = R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string"},
                             "c":{"type":"boolean"}},"required":["a","c","missing"]})";

@@ -18,6 +18,7 @@
 #include <stdexcept>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -299,6 +300,52 @@ TEST_SUITE("seam") {
 
         const Fake top({"fake.special_logit=30", "fake.eos_after=-1"});
         CHECK(generate(*top, prompt(5), 1) == Ids{259});
+    }
+
+    TEST_CASE("fake.markup_logit: ids of '<', '/', '\"' and DSML at its value; 259-264 keep fake.special_logit") {
+        const std::vector<std::size_t> markup{3 + 0x3C, 3 + 0x2F, 3 + 0x22, 265};
+        const auto is_markup = [&](std::size_t id) {
+            return std::find(markup.begin(), markup.end(), id) != markup.end();
+        };
+        Row row(vocab);
+        FakeBackend::logits(7, 3, false, 5, 100, 3, row, 5.0f, 10.0f);
+        for (const std::size_t id : markup) {
+            CHECK(row[id] == 10.0f);
+        }
+        for (std::size_t id = 259; id < 265; ++id) {
+            CHECK(row[id] == 5.0f);
+        }
+        CHECK(row[0] == -30.0f);
+        CHECK(row[1] == 30.0f);
+        CHECK(row[2] == -30.0f);
+        const Row plain = expected_row(7, 3, false, 5, 100, 3);
+        for (std::size_t id = 3; id < 259; ++id) {
+            if (!is_markup(id)) {
+                CAPTURE(id);
+                CHECK(std::memcmp(&row[id], &plain[id], sizeof(float)) == 0);
+            }
+        }
+
+        FakeBackend::logits(7, -1, true, 5, 100, 0, row, 5.0f, 9.6f);
+        for (const std::size_t id : markup) {
+            CHECK(row[id] == 10.0f);
+        }
+        FakeBackend::logits(7, -1, true, 5, 100, 0, row, 5.0f, -2.5f);
+        for (const std::size_t id : markup) {
+            CHECK(row[id] == -3.0f);
+        }
+
+        Row off(vocab);
+        FakeBackend::logits(7, 3, false, 5, 100, 3, row, 5.0f);
+        FakeBackend::logits(7, 3, false, 5, 100, 3, off, 5.0f, std::nullopt);
+        CHECK(bitwise_equal(row, off));
+
+        const Fake f({"fake.markup_logit=10", "fake.special_logit=5", "fake.salt=7", "fake.eos_after=-1"});
+        const Ids ids = prompt(3);
+        const Row rows = window_rows(*f, ids);
+        Row want(vocab);
+        FakeBackend::logits(7, -1, false, 2, ids[2], 0, want, 5.0f, 10.0f);
+        CHECK(bitwise_equal(std::span(rows).subspan(2 * vocab, vocab), want));
     }
 
     TEST_CASE("masked sampling: sample passes SampleRow::allowed to sample_logits") {

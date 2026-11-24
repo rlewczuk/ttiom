@@ -52,7 +52,7 @@ constexpr std::int64_t int32_max = std::numeric_limits<std::int32_t>::max();
 struct Config::KeyDef {
     std::string_view key;
     Kind kind;
-    json def;  // null: computed by the constructor (CPU rule, model_dir)
+    json def;  // null: computed by the constructor (CPU rule, model_dir), or off (fake.markup_logit)
     std::int64_t min = 0;
     std::int64_t max = int32_max;
     std::vector<std::string_view> choices = {};    // enumeration
@@ -147,6 +147,7 @@ const std::vector<KeyDef>& fake_keys() {
         {"fake.warn_at_step", Kind::integer, -1, -1},
         {"fake.tie_logits", Kind::boolean, false},
         {"fake.special_logit", Kind::number, -30.0, 0, int32_max, {}, false, nullptr, -30.0, 30.0},
+        {"fake.markup_logit", Kind::number, nullptr, 0, int32_max, {}, false, nullptr, -30.0, 30.0},
     };
     return keys;
 }

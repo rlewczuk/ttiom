@@ -241,6 +241,7 @@ const std::set<std::string> fake_keys = {
     "fake.warn_at_step",
     "fake.tie_logits",
     "fake.special_logit",
+    "fake.markup_logit",
 };
 
 std::set<std::string> keys_of(const json& object) {
@@ -353,6 +354,8 @@ TEST_SUITE("config") {
         CHECK_FALSE(f.get_bool("fake.tie_logits"));
         CHECK(f.get_number("fake.special_logit") == -30.0);
         CHECK(event_of(f)["config"]["fake.special_logit"] == -30.0);
+        CHECK(f.value("fake.markup_logit").is_null());
+        CHECK(event_of(f)["config"]["fake.markup_logit"].is_null());
     }
 
     TEST_CASE("host.form: iq2_xs by default (source default), mxfp4 by --set or file") {
@@ -707,6 +710,13 @@ TEST_SUITE("config") {
         }
         CHECK(with_sets({"fake.special_logit=-30"}, true).get_number("fake.special_logit") == -30.0);
         CHECK(with_sets({"fake.special_logit=30"}, true).get_number("fake.special_logit") == 30.0);
+        check_names(set_error("fake.markup_logit=10"), "fake.markup_logit");
+        for (const char* bad : {"fake.markup_logit=-30.5", "fake.markup_logit=30.5", "fake.markup_logit=\"x\""}) {
+            CAPTURE(bad);
+            check_names(set_error(bad, true), "fake.markup_logit");
+        }
+        CHECK(with_sets({"fake.markup_logit=-30"}, true).get_number("fake.markup_logit") == -30.0);
+        CHECK(with_sets({"fake.markup_logit=30"}, true).get_number("fake.markup_logit") == 30.0);
 
         ConfigOptions o = options();
         o.model_dir_env = "";

@@ -149,6 +149,7 @@ The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_b
 | `fake.warn_at_step` | int ≥ −1, −1 (off) | that step reports `promotion_failed` |
 | `fake.tie_logits` | bool, false | rounds the logits to integers, to make ties |
 | `fake.special_logit` | number in −30..30, −30 | the logit of ids 259–265 (`</think>`, `｜DSML｜`, …); BOS and pad stay at −30, and EOS follows `fake.eos_after` alone, so a grammar decides where EOS is allowed and `fake.eos_after` how much the fake model wants it there |
+| `fake.markup_logit` | number in −30..30, off (null) | when set, the logit of the bytes `<`, `/` and `"` and of `｜DSML｜` (id 265), which leaves `fake.special_logit` with ids 259–264, so DSML and JSON markup can open and close at a chosen rate; `fake.tie_logits` rounds it |
 
 `FakeBackend` has a 266-id vocabulary matching `ByteCodec`, whose ten special tokens have the real model's texts: BOS, EOS, pad and the seven other texts the chat template writes into a prompt (no task or image tokens):
 
@@ -158,7 +159,7 @@ The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_b
 | 3 + b | byte b (invalid UTF-8 decodes to U+FFFD) |
 | 259–265 | `<｜User｜>`, `<｜Assistant｜>`, `<｜System｜>`, `<｜latest_reminder｜>`, `<think>`, `</think>`, `｜DSML｜` |
 
-BOS and pad sit at −30, and ids 259–265 at `fake.special_logit` (−30 by default, when the only special token it generates is EOS).
+BOS and pad sit at −30, and ids 259–265 at `fake.special_logit` (−30 by default, when the only special token it generates is EOS), except `｜DSML｜`, which is at `fake.markup_logit` when that is set (and so are the bytes `<`, `/` and `"`).
 
 ## Startup, Usage Profile saves, shutdown
 

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <thread>
 #include <vector>
@@ -97,7 +98,8 @@ public:
     // The row at position p fed token x, after g samples since the last reset: byte ids 3..258
     // (h >> 40) · 2^-24 · 16 − 8, h = splitmix64 chained over (salt, p, x, id); ids 0 and 2 −30, ids 259..265
     // special_logit; id 1 +30 when eos_after >= 0 and g >= eos_after, else −30; `tie` rounds every value to an
-    // integer. row.size() == vocab.
+    // integer but special_logit. When markup_logit is set, the bytes '<', '/', '"' and ｜DSML｜ (id 265) are at
+    // it instead (rounded under `tie`). row.size() == vocab.
     static void logits(
         std::uint64_t salt,
         std::int64_t eos_after,
@@ -106,7 +108,8 @@ public:
         std::int32_t x,
         std::uint64_t g,
         std::span<float> row,
-        float special_logit = -30.0f);
+        float special_logit = -30.0f,
+        std::optional<float> markup_logit = std::nullopt);
 
 private:
     struct Sequence {  // one session's
@@ -135,6 +138,7 @@ private:
     std::int64_t eos_after_;
     bool tie_;
     float special_logit_;
+    std::optional<float> markup_logit_;
     std::int64_t step_ms_, hang_at_, throw_at_, warn_at_;
     std::int64_t join_at_, join_marks_, join_every_ms_;  // fake.join_*: a step's fake fill joins
     bool join_stall_;

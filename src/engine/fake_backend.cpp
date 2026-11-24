@@ -3,12 +3,14 @@
 #include "ttiom/engine/fake_backend.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -39,6 +41,17 @@ constexpr std::size_t max_part = 16;    // decode and score parts
 constexpr std::size_t max_prompt = 32;  // a short prompt's part
 constexpr std::size_t max_rows = 32;    // a window's rows
 
+// The ids fake.markup_logit sets: the bytes '<', '/', '"' (byte b is id 3 + b) and ｜DSML｜.
+constexpr std::array<std::size_t, 4> markup_ids{3 + '<', 3 + '/', 3 + '"', 265};
+
+std::optional<float> read_markup_logit(const Config& config) {
+    const auto& v = config.value("fake.markup_logit");
+    if (v.is_null()) {
+        return std::nullopt;
+    }
+    return static_cast<float>(v.get<double>());
+}
+
 }  // namespace
 
 FakeBackend::FakeBackend(const Config& config, Notices& notices) :
@@ -47,6 +60,7 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     eos_after_(config.get_int("fake.eos_after")),
     tie_(config.get_bool("fake.tie_logits")),
     special_logit_(static_cast<float>(config.get_number("fake.special_logit"))),
+    markup_logit_(read_markup_logit(config)),
     step_ms_(config.get_int("fake.step_ms")),
     hang_at_(config.get_int("fake.hang_at_step")),
     throw_at_(config.get_int("fake.throw_at_step")),
@@ -85,7 +99,8 @@ void FakeBackend::logits(
     std::int32_t x,
     std::uint64_t g,
     std::span<float> row,
-    float special_logit) {
+    float special_logit,
+    std::optional<float> markup_logit) {
     if (row.size() != static_cast<std::size_t>(vocab)) {
         throw std::invalid_argument(
             "FakeBackend::logits: the row has " + std::to_string(row.size()) + " values, not " + std::to_string(vocab));
@@ -104,6 +119,11 @@ void FakeBackend::logits(
     row[1] = eos_after >= 0 && g >= static_cast<std::uint64_t>(eos_after) ? 30.0f : -30.0f;
     row[2] = -30.0f;
     std::fill(row.begin() + end_byte, row.end(), special_logit);  // the chat template's special tokens
+    if (markup_logit) {
+        for (const std::size_t id : markup_ids) {
+            row[id] = tie ? std::round(*markup_logit) : *markup_logit;
+        }
+    }
 }
 
 ModelInfo FakeBackend::info() const {
@@ -233,7 +253,7 @@ std::uint64_t FakeBackend::begin_step() {
 }
 
 void FakeBackend::row(const Sequence& s, std::int64_t p, std::int32_t x, std::span<float> out) const {
-    logits(salt_, eos_after_, tie_, p, x, s.generated, out, special_logit_);
+    logits(salt_, eos_after_, tie_, p, x, s.generated, out, special_logit_, markup_logit_);
 }
 
 void FakeBackend::count_rows(std::int32_t session, std::size_t rows) {

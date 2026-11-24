@@ -2,7 +2,10 @@
 """generate, complete and score against build/ttiom --fake-backend. One engine serves the module's cases: a fake
 start is ~0.3 s (loading the binary), and these cases leave it usable."""
 
+import contextlib
 import json
+import os
+import signal
 import subprocess
 
 import pytest
@@ -31,6 +34,18 @@ def _raw_tokens(engine_bin, **fields):
     )
     events = [json.loads(out) for out in run.stdout.splitlines()]
     return [e for e in events if e["type"] == "token"]
+
+
+@contextlib.contextmanager
+def _stopped(engine):
+    """The engine process stopped (SIGSTOP, and waited for: every thread is stopped), continued on exit."""
+    os.kill(engine.pid, signal.SIGSTOP)
+    try:
+        _, status = os.waitpid(engine.pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status)
+        yield
+    finally:
+        os.kill(engine.pid, signal.SIGCONT)
 
 
 @pytest.fixture(scope="module")
@@ -104,9 +119,11 @@ def test_bad_request_raises_and_engine_goes_on(engine):
 
 
 def test_ids(engine):
-    generation = engine.generate(text="x", max_tokens=2, id="mine", timeout=T)
-    with pytest.raises(ValueError, match="outstanding"):
-        engine.generate(text="y", max_tokens=2, id="mine")
+    # A running engine can finish the 2-token request (and free its id) before the second call; a stopped one cannot.
+    with _stopped(engine):
+        generation = engine.generate(text="x", max_tokens=2, id="mine", timeout=T)
+        with pytest.raises(ValueError, match="outstanding"):
+            engine.generate(text="y", max_tokens=2, id="mine")
     list(generation)
     assert generation.final["id"] == "mine"
     for bad in ("", "x" * 129):

@@ -144,6 +144,9 @@ void check_chunk_add(Engram& e, const Step& step, long long step_peak) {
 }  // namespace
 
 TEST_SUITE("engram") {
+    // ~4.0 s quiet (load 7.8-2.6, io full avg60 2.5-4.6), up to 15.7 s in a Quickcheck at load 1.5-49.6 (io full
+    // avg60 8.67-3.56); no faster version keeps its coverage: it pays the entry's one shared open (the device, the
+    // embedding table, layers {1, 14}) (005-SSD-STREAMING/DEVICE-CASES-OVER-10S-AT-LOAD-50).
     TEST_CASE("ENGRAM: open") {
         EngramCase c;
         std::clog << "ENGRAM: open took " << engram_open_seconds() << " s\n";

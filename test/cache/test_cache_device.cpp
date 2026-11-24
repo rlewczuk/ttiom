@@ -518,7 +518,10 @@ TEST_SUITE("repeat-child") {
 }
 
 TEST_SUITE("repeat") {
-    // The parent never opens the device, so that each child can.
+    // The parent never opens the device, so that each child can. ~1.8 s quiet (load 7.8-2.6, io full avg60 2.5-4.6;
+    // one child 1.1 s wall, the device open and close), up to 10.3 s in a Quickcheck at load 1.5-49.6 (io full avg60
+    // 8.67-3.56); no faster version keeps its coverage: two separate processes each opening the device
+    // (002-ENGINE/CACHE acceptance) (005-SSD-STREAMING/DEVICE-CASES-OVER-10S-AT-LOAD-50).
     TEST_CASE("wait_initial_load() then freeze() give the same residency map in two processes") {
         const std::filesystem::path exe = std::filesystem::read_symlink("/proc/self/exe");
         std::vector<std::string> maps;

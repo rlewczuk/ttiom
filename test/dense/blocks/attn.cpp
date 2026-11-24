@@ -153,7 +153,9 @@ std::vector<std::string> device_ops(ttnn::MeshDevice& device, const std::functio
 
 TEST_SUITE("attn") {
     // Reads golden_run at 1 (block_checks.hpp), with HC's and FFN's probes; it pays for the run, which HC: golden s2
-    // at 1 reads too.
+    // at 1 reads too. ~2.2 s quiet (load 7.8-2.6, io full avg60 2.5-4.6), up to 11.2 s in a Quickcheck at load
+    // 1.5-49.6 (io full avg60 8.67-3.56); no faster version keeps its coverage: the layer-1 golden run HC's case shares
+    // (005-SSD-STREAMING/DEVICE-CASES-OVER-10S-AT-LOAD-50).
     TEST_CASE("ATTN: golden s2 at 1") {
         BlocksCase c;
         attn_golden::shared_golden_case(

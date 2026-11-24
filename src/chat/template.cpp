@@ -13,6 +13,7 @@
 
 #include "chat/encode.hpp"
 #include "chat/python_json.hpp"
+#include "ttiom/chat/client_json.hpp"
 #include "ttiom/chat/template.hpp"
 
 namespace ttiom::chat {
@@ -326,16 +327,23 @@ void render_tools(PartsBuilder& out, const std::vector<ordered_json>& functions)
     out.tmpl(tools_tail);
 }
 
-void encode_arguments_to_dsml(PartsBuilder& out, const std::string& raw) {
+// param: the call's, messages[i].tool_calls[j].
+void encode_arguments_to_dsml(PartsBuilder& out, const std::string& raw, const std::string& param) {
     // Tolerate JSON strings, including double-encoded ones. Accepted divergences from json.loads: NaN and Infinity
-    // are rejected, a duplicate key keeps nlohmann's choice, integers beyond 64 bits become floats.
+    // are rejected, a duplicate key keeps nlohmann's choice, integers beyond 64 bits become floats. Too deep is an
+    // error, not text: to_json recurses once per level.
     ordered_json args = raw;
     for (int i = 0; i < 2 && args.is_string(); ++i) {
-        ordered_json parsed = ordered_json::parse(args.get<std::string>(), nullptr, false);
-        if (parsed.is_discarded()) {
+        ParsedJson parsed = parse_json(args.get<std::string>());
+        if (parsed.too_deep) {
+            throw RenderError(
+                param + ".function.arguments",
+                "arguments are nested deeper than " + std::to_string(max_json_depth) + " levels");
+        }
+        if (parsed.value.is_discarded()) {
             break;
         }
-        args = std::move(parsed);
+        args = std::move(parsed.value);
     }
     if (!args.is_object()) {
         args = ordered_json{{"arguments", raw}};
@@ -438,7 +446,10 @@ void render_message(
                     out.tmpl("<｜DSML｜ invoke name=\"");
                     out.plain(call_names[j]);
                     out.tmpl("\">\n");
-                    encode_arguments_to_dsml(out, msg.tool_calls[j].arguments);
+                    encode_arguments_to_dsml(
+                        out,
+                        msg.tool_calls[j].arguments,
+                        message_param(msg.index) + ".tool_calls[" + std::to_string(j) + "]");
                     out.tmpl("\n</｜DSML｜ invoke>");
                 }
                 out.tmpl("\n</｜DSML｜ calls>");

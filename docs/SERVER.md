@@ -266,7 +266,7 @@ The error object is OpenAI's: `{"error": {"message", "type", "param", "code"}}`.
 
 | Condition | Before headers | After headers |
 |:--|:--|:--|
-| body not JSON or not an object, a bad field or value | 400 `invalid_request_error` `invalid_value` (`param` the field) | — |
+| body not JSON or not an object, nested deeper than 256 levels, a bad field or value (also a tool call's `arguments` nested deeper than 256 levels) | 400 `invalid_request_error` `invalid_value` (`param` the field; null for the body) | — |
 | body not valid UTF-8 | 400 `invalid_request_error` `invalid_value` | — |
 | `n` > 1, `logprobs`, `top_logprobs` > 0, `background: true`, image, audio or file input, `item_reference`, `modalities` | 400 `invalid_request_error` `unsupported_value` | — |
 | `audio`, `conversation` | 400 `invalid_request_error` `unsupported_parameter` | — |
@@ -600,7 +600,7 @@ curl -s --cacert server.crt https://127.0.0.1:8443/health   # 200 when ready
 ## Limits
 
 - **Connections:** `limits.connections` (128) across both listeners; the next one gets 503 `server_is_overloaded` (HTTP) or is closed (HTTPS).
-- **HTTP:** a header block of at most 64 KiB and 100 fields (431); headers within `limits.header_timeout_s`, the body at 16 KiB/s or more (408); a body of at most `limits.body_bytes` (413), valid UTF-8 (400); keep-alive connections idle up to `limits.idle_timeout_s`; writes within `limits.send_timeout_s`. HTTP/1.1 with keep-alive, chunked bodies and `Expect: 100-continue`.
+- **HTTP:** a header block of at most 64 KiB and 100 fields (431); headers within `limits.header_timeout_s`, the body at 16 KiB/s or more (408); a body of at most `limits.body_bytes` (413), valid UTF-8 (400); client JSON (the body and tool-call `arguments`) nests at most 256 levels (400); keep-alive connections idle up to `limits.idle_timeout_s`; writes within `limits.send_timeout_s`. HTTP/1.1 with keep-alive, chunked bodies and `Expect: 100-continue`.
 - **Queue:** `queue.max` (64) waiting Requests (429 above it), optionally `queue.timeout_s`; `/v1/responses/input_tokens` counts are outside it.
 - **Engine:** `sessions` Requests at once and `context_length` tokens of prompt plus output (from the engine's `ready`; `docs/engine.md`); the `generate` line at most the engine's `input.max_line_bytes` (8 MiB by default); `stop` at most 16 strings; engine output lines at most 1 MiB (longer ones are skipped and logged).
 - **Unsupported** (the 003-SERVER Epic's exclusions): the Anthropic Messages API, legacy `/v1/completions`, embeddings and scoring over HTTP; HTTP/2, WebSocket (426), CORS; `/metrics`; image and audio input, `n` > 1, logprobs, reasoning summaries; stored Responses (`previous_response_id`, background Responses, `GET`/`DELETE`/`cancel`/`input_items`); KV reuse (`cached_tokens` is always 0); validating output against a `json_schema` (constrained decoding covers the JSON Schema subset of `ttiom::chat::output_grammar`, and loosens what it does not support); more than one model per server and rate limits per key.

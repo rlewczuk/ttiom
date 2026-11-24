@@ -358,18 +358,12 @@ ordered_json tool_call_fragment(int index) { return ordered_json{{"index", index
 }  // namespace
 
 std::variant<WireRequest, gen::ApiError> parse_request(std::string_view body) {
-    const ordered_json b = ordered_json::parse(body, nullptr, false);
-    if (b.is_discarded() || !b.is_object()) {
-        return gen::ApiError{
-            400,
-            "invalid_request_error",
-            "invalid_value",
-            std::nullopt,
-            b.is_discarded() ? "The body is not valid JSON." : "The body must be a JSON object.",
-            std::nullopt};
+    auto b = parse_body_object(body);
+    if (auto* e = std::get_if<gen::ApiError>(&b)) {
+        return std::move(*e);
     }
     try {
-        return parse(b);
+        return parse(std::get<ordered_json>(b));
     } catch (const Fail& f) {
         return f.error;
     }

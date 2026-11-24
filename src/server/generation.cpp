@@ -197,6 +197,7 @@ chat::Message chat_message(const Message& m) {
 
 // A custom call's input from its buffered arguments: the string `input`, else the raw text.
 std::string custom_input(const std::string& arguments) {
+    // Model output, not client JSON: only a top-level member is read (no copy, no dump), destruction is iterative.
     const auto j = nlohmann::json::parse(arguments, nullptr, false);
     if (j.is_object()) {
         if (const auto it = j.find("input"); it != j.end() && it->is_string()) {
@@ -210,6 +211,7 @@ std::string custom_input(const std::string& arguments) {
 // never end mid-escape), then as custom_input.
 std::string partial_custom_input(const std::string& arguments) {
     for (const char* tail : {"}", "\"}"}) {
+        // Model output: as custom_input, no unbounded recursion over the value.
         const auto j = nlohmann::json::parse(arguments + tail, nullptr, false);
         if (j.is_object()) {
             if (const auto it = j.find("input"); it != j.end() && it->is_string()) {

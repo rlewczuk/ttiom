@@ -10,6 +10,7 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <variant>
 
 #include "server/generation.hpp"
 #include "server/scheduler.hpp"
@@ -20,6 +21,9 @@ namespace ttiom::server::wire {
 
 // dump() for wire bodies: compact, invalid UTF-8 replaced.
 std::string dump(const nlohmann::ordered_json& j);
+
+// A request body: a JSON object nested at most chat::max_json_depth levels, else 400 invalid_value.
+std::variant<nlohmann::ordered_json, generation::ApiError> parse_body_object(std::string_view body);
 
 // ---- request parsing: every rule violation throws Fail, caught once by the leaf's builder ----
 

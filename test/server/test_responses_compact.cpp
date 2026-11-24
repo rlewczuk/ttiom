@@ -27,6 +27,7 @@ using ttiom::test::server::close_calls;
 using ttiom::test::server::EOS;
 using ttiom::test::server::InProcess;
 using ttiom::test::server::Keys;
+using ttiom::test::server::nest;
 using ttiom::test::server::open_calls;
 using ttiom::test::server::request;
 using ttiom::test::server::roundtrip;
@@ -223,6 +224,16 @@ TEST_SUITE("responses_compact") {
         CHECK(s.logs("warning").back().value("count", 0) == 1);
         CHECK(compacted(post(p, body("cutoff"))) == expected("Cut off"));
         CHECK(warnings(s, "compact_summary_truncated") == 1);
+    }
+
+    TEST_CASE("compact: a body nested 300,000 levels is a 400, then a valid compact succeeds") {
+        InProcess s({}, {"context_length=4096", script(rules())}, false);  // default limits.body_bytes
+        wait_healthy(s.port());
+        const std::string deep = R"({"model":")" + model_id + R"(","input":"x","metadata":)" + nest(300000) + "}";
+        const auto r = roundtrip(s.port(), request("POST", "/v1/responses/compact", deep));
+        check_error(r, 400, ire, "invalid_value", std::nullopt);
+        CHECK(json::parse(r.body)["error"]["message"] == "The body is nested deeper than 256 levels.");
+        CHECK(post(s.port(), body(conversation)).status == 200);
     }
 
     TEST_CASE("compact: an engine crash after the first keep-alive aborts the connection") {

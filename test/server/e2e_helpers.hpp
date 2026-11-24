@@ -6,6 +6,7 @@
 // error checks before and after headers, waiting for /health.
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -20,6 +21,9 @@
 namespace ttiom::test::server {
 
 using namespace std::chrono_literals;
+
+// JSON text nested n levels: `[` × n then `]` × n. Deep bodies stay text: a deep json value's copy would recurse.
+inline std::string nest(std::size_t n) { return std::string(n, '[') + std::string(n, ']'); }
 
 inline std::string request(
     const std::string& method, const std::string& path, const std::string& body, const std::string& extra = "") {

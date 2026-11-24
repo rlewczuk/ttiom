@@ -36,6 +36,7 @@ using ttiom::test::server::ClientResponse;
 using ttiom::test::server::close_calls;
 using ttiom::test::server::EOS;
 using ttiom::test::server::InProcess;
+using ttiom::test::server::nest;
 using ttiom::test::server::open_calls;
 using ttiom::test::server::parse_sse;
 using ttiom::test::server::request;
@@ -260,6 +261,12 @@ TEST_SUITE("chat_completions") {
     TEST_CASE("request: bad JSON, not an object, null is absent, unknown and ignored fields") {
         check_400(bad_text("{\"model\": "), "invalid_value", std::nullopt);
         check_400(bad_text("[1, 2]"), "invalid_value", std::nullopt);
+        // The unknown field's deepest array opens at depth 255 (accepted), then at 256 (refused).
+        const std::string head = R"({"model":"m","messages":[{"role":"user","content":"Hi"}],"x":)";
+        CHECK(std::holds_alternative<cc::WireRequest>(cc::parse_request(head + nest(255) + "}")));
+        const auto deep = bad_text(head + nest(256) + "}");
+        check_400(deep, "invalid_value", std::nullopt);
+        CHECK(deep.message == "The body is nested deeper than 256 levels.");
         const auto w = ok(base(
             {{"temperature", nullptr},
              {"tools", nullptr},
@@ -983,6 +990,41 @@ TEST_SUITE("chat_completions_e2e") {
         }
         CHECK(plain.keepalives.empty());
         CHECK(plain.reasoning == "Hi");  // thinking mode by default
+    }
+
+    TEST_CASE("errors before headers: JSON nested 300,000 levels, then a valid request") {
+        // Default limits.body_bytes (32 MiB), so the 600 KB bodies reach the parser; the bodies stay text.
+        InProcess s({}, {script({{"rules", {{{"tokens", {"Hi", EOS}}}}}})}, false);
+        wait_healthy(s.port());
+        const auto p = s.port();
+        const std::string path = "/v1/chat/completions";
+        const std::string deep = nest(300000);
+        const std::string head = R"({"model":")" + model_id + R"(","messages":[{"role":"user","content":"x"}],)";
+        const std::vector<std::string> bodies{
+            head + R"("tools":[{"type":"function","function":{"name":"f","parameters":)" + deep + "}}]}",
+            head + R"("response_format":{"type":"json_schema","json_schema":{"name":"s","schema":)" + deep + "}}}",
+            head + R"("surprise":)" + deep + "}"};
+        for (const std::string& body : bodies) {
+            const auto r = roundtrip(p, request("POST", path, body));
+            check_error(r, 400, "invalid_request_error", "invalid_value", std::nullopt);
+            CHECK(json::parse(r.body)["error"]["message"] == "The body is nested deeper than 256 levels.");
+        }
+        // History: the depth hides in a call's arguments string.
+        const std::string history = R"({"model":")" + model_id +
+                                    R"(","messages":[{"role":"assistant","content":"","tool_calls":[{"id":"c1",)"
+                                    R"("type":"function","function":{"name":"f","arguments":")" +
+                                    deep +
+                                    R"("}}]},{"role":"tool","tool_call_id":"c1","content":"r"},)"
+                                    R"({"role":"user","content":"x"}]})";
+        check_error(
+            roundtrip(p, request("POST", path, history)),
+            400,
+            "invalid_request_error",
+            "invalid_value",
+            "messages[0].tool_calls[0].function.arguments");
+        const auto r = post_chat(p, chat("x", chat_mode));
+        CHECK(r.status == 200);
+        CHECK(json::parse(r.body)["choices"][0]["message"]["content"] == "Hi");
     }
 
     TEST_CASE("errors before headers: request rows, model, HTTP rows, prompt too long, engine rows") {

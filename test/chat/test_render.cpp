@@ -5,6 +5,7 @@
 
 #include <doctest/doctest.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <variant>
@@ -404,6 +405,30 @@ TEST_SUITE("errors") {
         call.tool_calls = {ToolCall{"c1", "ok", "", "{}"}, ToolCall{"c2", "b::f", "a", "{}"}};
         call_chat.messages = {msg(Role::user, "Hi"), call};
         CHECK(param_of(call_chat) == "messages[1].tool_calls[1]");
+    }
+
+    TEST_CASE("tool-call arguments nested too deep") {
+        const auto nest = [](std::size_t n) { return std::string(n, '[') + std::string(n, ']'); };
+        const auto with_args = [](const std::string& arguments) {
+            Chat chat;
+            Message call = msg(Role::assistant, "");
+            call.tool_calls = {ToolCall{"c1", "f", "", arguments}};
+            chat.messages = {msg(Role::user, "Hi"), call};
+            return chat;
+        };
+        // The deepest array opens at depth 255: rendered, its value written with to_json (as encoding.py).
+        std::string text;
+        for (const Part& part : prompt(render(with_args(R"({"a":)" + nest(255) + "}"))).parts) {
+            if (const auto* s = std::get_if<std::string>(&part)) {
+                text += *s;
+            }
+        }
+        CHECK(text.find(nest(255) + "</") != std::string::npos);
+
+        const std::string param = "messages[1].tool_calls[0].function.arguments";
+        CHECK(param_of(with_args(R"({"a":)" + nest(256) + "}")) == param);
+        CHECK(param_of(with_args(nest(300000))) == param);
+        CHECK(param_of(with_args(ordered_json(nest(300000)).dump())) == param);  // double-encoded
     }
 
     TEST_CASE("'::' in a bare name") {

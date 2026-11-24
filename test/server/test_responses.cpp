@@ -39,6 +39,7 @@ using ttiom::test::server::DSML;
 using ttiom::test::server::EOS;
 using ttiom::test::server::InProcess;
 using ttiom::test::server::Keys;
+using ttiom::test::server::nest;
 using ttiom::test::server::open_calls;
 using ttiom::test::server::parse_sse;
 using ttiom::test::server::request;
@@ -291,6 +292,12 @@ TEST_SUITE("responses") {
         const auto e = std::get<gen::ApiError>(rs::parse_body("nope"));
         CHECK(e.code == "invalid_value");
         CHECK(!e.param);
+        // The unknown field's deepest array opens at depth 255 (accepted), then at 256 (refused).
+        const std::string head = R"({"model":"m","input":"Hi","x":)";
+        CHECK(std::holds_alternative<ordered_json>(rs::parse_body(head + nest(255) + "}")));
+        const auto deep = std::get<gen::ApiError>(rs::parse_body(head + nest(256) + "}"));
+        check_400(deep, "invalid_value", std::nullopt);
+        CHECK(deep.message == "The body is nested deeper than 256 levels.");
 
         const auto w = ok(body(
             {{"instructions", "Be brief."},
@@ -1607,6 +1614,49 @@ TEST_SUITE("responses_e2e") {
         CHECK(a.value("aborted", false));
         CHECK_FALSE(a.contains("error_code"));
         CHECK(s.logs("error").empty());
+    }
+
+    TEST_CASE("errors before headers: JSON nested 300,000 levels, then a valid request") {
+        // Default limits.body_bytes (32 MiB), so the 600 KB bodies reach the parser; the bodies stay text.
+        InProcess s(
+            {},
+            {script(
+                {{"rules",
+                  {{{"type", "count"}, {"prompt_tokens", 12}},
+                   {{"tokens", {{{"special", "</think>"}}, "Hi", EOS}}}}}})},
+            false);
+        wait_healthy(s.port());
+        const auto p = s.port();
+        const std::string deep = nest(300000);
+        const std::string head = R"({"model":")" + model_id + R"(","input":"x",)";
+        const std::vector<std::string> bodies{
+            head + R"("tools":[{"type":"function","name":"f","parameters":)" + deep + "}]}",
+            head + R"("text":{"format":{"type":"json_schema","name":"s","schema":)" + deep + "}}}",
+            head + R"("tool_choice":)" + deep + "}",
+            head + R"("metadata":)" + deep + "}"};
+        for (const char* path : {"/v1/responses", "/v1/responses/input_tokens"}) {
+            CAPTURE(path);
+            for (const std::string& body : bodies) {
+                const auto r = roundtrip(p, request("POST", path, body));
+                check_error(r, 400, "invalid_request_error", "invalid_value", std::nullopt);
+                CHECK(json::parse(r.body)["error"]["message"] == "The body is nested deeper than 256 levels.");
+            }
+        }
+        // History: the depth hides in a function_call item's arguments string.
+        const std::string history = R"({"model":")" + model_id +
+                                    R"(","input":[{"role":"user","content":"go"},{"type":"function_call",)"
+                                    R"("call_id":"c1","name":"f","arguments":")" +
+                                    deep + R"("},{"type":"function_call_output","call_id":"c1","output":"r"}]})";
+        check_error(
+            roundtrip(p, request("POST", "/v1/responses", history)),
+            400,
+            "invalid_request_error",
+            "invalid_value",
+            "input");
+        const auto r = post(p, resp("x"));
+        CAPTURE(r.raw);
+        REQUIRE(r.status == 200);
+        CHECK(json::parse(r.body)["status"] == "completed");
     }
 
     TEST_CASE("errors before headers: request rows, model, HTTP rows, prompt too long, engine rows") {

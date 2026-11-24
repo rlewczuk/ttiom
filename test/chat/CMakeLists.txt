@@ -10,6 +10,7 @@ add_executable(test_chat
         grammar_check.hpp
         parser_stream.cpp
         parser_stream.hpp
+        test_client_json.cpp
         test_golden.cpp
         test_grammar_oracle.cpp
         test_json_schema_grammar.cpp

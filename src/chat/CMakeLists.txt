@@ -3,6 +3,7 @@
 # The chat side of the OpenAI-compatible server (003-SERVER): DeepSeek's chat template rendering `parts` prompts
 # and the output parser reading its output. Host only, linking nothing but ttiom_protocol and nlohmann json.
 add_library(ttiom_chat STATIC
+        client_json.cpp
         encode.hpp
         grammar_writer.cpp
         grammar_writer.hpp
@@ -13,6 +14,7 @@ add_library(ttiom_chat STATIC
         python_json.cpp
         python_json.hpp
         template.cpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/chat/client_json.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/chat/output_constraint.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/chat/output_parser.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/chat/start.hpp

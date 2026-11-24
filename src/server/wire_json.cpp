@@ -4,12 +4,29 @@
 
 #include <utility>
 
+#include "ttiom/chat/client_json.hpp"
+
 namespace ttiom::server::wire {
 
 namespace gen = ttiom::server::generation;
 using nlohmann::ordered_json;
 
 std::string dump(const ordered_json& j) { return j.dump(-1, ' ', false, ordered_json::error_handler_t::replace); }
+
+std::variant<ordered_json, generation::ApiError> parse_body_object(std::string_view body) {
+    chat::ParsedJson b = chat::parse_json(body);
+    std::string message;
+    if (b.too_deep) {
+        message = "The body is nested deeper than " + std::to_string(chat::max_json_depth) + " levels.";
+    } else if (b.value.is_discarded()) {
+        message = "The body is not valid JSON.";
+    } else if (!b.value.is_object()) {
+        message = "The body must be a JSON object.";
+    } else {
+        return std::move(b.value);
+    }
+    return generation::ApiError{400, "invalid_request_error", "invalid_value", std::nullopt, message, std::nullopt};
+}
 
 void invalid(const std::string& param, const std::string& message) {
     throw Fail{gen::invalid_value(param, param + ": " + message)};

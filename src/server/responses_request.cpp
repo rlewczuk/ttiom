@@ -405,19 +405,7 @@ WireRequest build(const ordered_json& b, const ordered_json& history) {
 
 }  // namespace
 
-std::variant<ordered_json, gen::ApiError> parse_body(std::string_view body) {
-    ordered_json b = ordered_json::parse(body, nullptr, false);
-    if (b.is_discarded() || !b.is_object()) {
-        return gen::ApiError{
-            400,
-            "invalid_request_error",
-            "invalid_value",
-            std::nullopt,
-            b.is_discarded() ? "The body is not valid JSON." : "The body must be a JSON object.",
-            std::nullopt};
-    }
-    return b;
-}
+std::variant<ordered_json, gen::ApiError> parse_body(std::string_view body) { return parse_body_object(body); }
 
 std::variant<WireRequest, gen::ApiError> build_request(const ordered_json& body, const ordered_json& history) {
     try {

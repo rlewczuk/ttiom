@@ -374,7 +374,8 @@ struct Supervisor::Impl {
             bad_line("stderr", line.text, "over " + std::to_string(max_line_bytes) + " bytes");
             return;
         }
-        // Text that is not JSON is a wrapper's or a runtime's message (device-run: lines), not a bad event line.
+        // Text that is not JSON is a wrapper's or a runtime's message (device-run: lines), not a bad event line. Only
+        // is_discarded is read here; parse_event below caps the depth of what is used.
         ordered_json object = ordered_json::parse(line.text, nullptr, false);
         if (object.is_discarded()) {
             if (o.log_engine != EngineLog::off) {

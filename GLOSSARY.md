@@ -112,6 +112,10 @@ A KV source layer together with the later layers that read its compressed KV; la
 Up to 16 teacher-forced rows run in the decode shape, with logits for every row.
 _Avoid_: window (alone; the attention window is another thing)
 
+**Prefill Sweep**:
+One prefill call that runs several chunks of a prompt layer by layer, so each layer's Cold Experts run in one job over all its rows, and each Offline Expert is read once per sweep. The Hot Experts still run chunk by chunk.
+_Avoid_: window (alone), prefill window (the host memory entry), layer-major chunk
+
 ### Serving
 
 **Session**:

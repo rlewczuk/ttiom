@@ -360,6 +360,46 @@ std::vector<Line> sse_lines(const ttiom::test::server::ClientResponse& r, Clock:
     return out;
 }
 
+// Best of kTimingTries for the checks that compare event times with the 300 ms keep-alive grid. At 1-minute load
+// 78-97 (16 cores; 005-SSD-STREAMING/SCHEDULER-WALLCLOCK-AT-LOAD-90) the fake's count or start, the generate or the
+// client's read came hundreds of ms late, so the header rule took its other branch, more keep-alives came or a
+// chunk was read 758 ms late. A late Scheduler is late on every attempt; a stalled thread rarely twice.
+constexpr int kTimingTries = 3;
+
+std::string loadavg() {
+    std::ifstream in("/proc/loadavg");
+    std::string one, five, fifteen;
+    in >> one >> five >> fifteen;
+    return one + " " + five + " " + fifteen;
+}
+
+// An attempt CHECKs its load-independent facts itself and returns its timing facts that failed as misses.
+using Misses = std::vector<std::string>;
+void miss(Misses& m, bool ok, const std::string& what) {
+    if (!ok) {
+        m.push_back(what);
+    }
+}
+
+// Runs attempt() until it returns no misses, kTimingTries times at most, with a MESSAGE naming each missed attempt,
+// its misses and the load; the last attempt's misses fail.
+template <typename Attempt>
+void best_of(const std::string& what, Attempt attempt) {
+    for (int i = 1;; ++i) {
+        const Misses m = attempt();
+        std::string text;
+        for (const auto& x : m) {
+            text += (text.empty() ? "" : "; ") + x;
+        }
+        if (m.empty() || i == kTimingTries) {
+            CHECK_MESSAGE(m.empty(), what << ": attempt " << i << " missed: " << text);
+            return;
+        }
+        MESSAGE(what << ": attempt " << i << " of " << kTimingTries << " missed (" << text << "), load " << loadavg());
+    }
+}
+std::string str(double x) { return std::to_string(x); }
+
 }  // namespace
 
 TEST_SUITE("scheduler") {
@@ -423,12 +463,14 @@ TEST_SUITE("scheduler") {
         Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
         Consumer w1(b.sched(), "wait 1"), w2(b.sched(), "wait 2");
         Consumer d(b.sched(), "over D");
-        const auto g = d.wait(1s);
+        const auto g = d.wait();
         REQUIRE(g.size() == 1);
         const Failure* f = failure_of(g[0]);
         REQUIRE(f != nullptr);
         CHECK(f->kind == Failure::Kind::queue_full);
-        CHECK(g[0].ms < slack_ms(100));
+        // Rejected in submit(), so before A's 3 s prefill freed the slot (not a time: g[0].ms counts the Consumer
+        // thread's start and wake, 110 ms at load ~90).
+        CHECK(!a.done());
         CHECK(b.sched().active().queued == 2);
         const auto r = error_for(*f);
         CHECK(r.status == 429);
@@ -803,60 +845,92 @@ TEST_SUITE("scheduler") {
             Bench b({script({{"rules", {{{"tokens", tokens}}}}})});
             auto fixture = serve(b.sched());
             b.ready();
-            TestClient c(fixture->port());
-            const auto t0 = Clock::now();
-            c.send(post({{"prompt", "s"}, {"stream", true}}));
-            const auto r = c.read_response();
-            REQUIRE(r.status == 200);
-            const auto lines = sse_lines(r, t0);
-            REQUIRE(lines.size() >= 3);
-            CHECK(lines[0].j["event"] == "counted");
-            CHECK(lines[1].j["event"] == "headers");
-            CHECK(lines[1].j["ms"].get<double>() < slack_ms(100));
-            CHECK(lines[1].client_ms < slack_ms(100));
-            std::vector<double> ka;
-            bool output = false;
-            for (const auto& l : lines) {
-                if (l.j["event"] == "token") {
-                    output = true;
+            best_of("passing", [&] {
+                Misses m;
+                TestClient c(fixture->port());
+                const auto t0 = Clock::now();
+                c.send(post({{"prompt", "s"}, {"stream", true}}));
+                const auto r = c.read_response();
+                REQUIRE(r.status == 200);
+                const auto lines = sse_lines(r, t0);
+                REQUIRE(lines.size() >= 3);
+                // Headers at the count, not by the keep-alive timer: a count later than 300 ms takes the other branch.
+                miss(
+                    m,
+                    lines[0].j["event"] == "counted" && lines[1].j["event"] == "headers",
+                    "first " + lines[0].j["event"].dump() + " " + lines[1].j["event"].dump());
+                for (const auto& l : lines) {
+                    if (l.j["event"] == "headers") {
+                        miss(m, l.j["ms"].get<double>() < slack_ms(100), "headers ms " + l.j["ms"].dump());
+                        miss(m, l.client_ms < slack_ms(100), "headers client_ms " + str(l.client_ms));
+                    }
                 }
-                if (l.j["event"] == "keepalive") {
-                    CHECK(!output);
-                    CHECK(l.j["n"] == static_cast<int>(ka.size()) + 1);
-                    ka.push_back(l.j["ms"].get<double>());
-                    CHECK(l.client_ms >= 300.0 * static_cast<double>(ka.size()));
+                std::size_t ka = 0;
+                bool output = false;
+                for (const auto& l : lines) {
+                    if (l.j["event"] == "token") {
+                        output = true;
+                    }
+                    if (l.j["event"] == "keepalive") {
+                        CHECK(!output);
+                        ++ka;
+                        const int n = l.j["n"];
+                        const double due = 300.0 * n;
+                        miss(
+                            m,
+                            n == static_cast<int>(ka),
+                            "keepalive " + std::to_string(ka) + " n " + std::to_string(n));
+                        CHECK(l.client_ms >= due);
+                        CHECK(l.j["ms"].get<double>() >= due);
+                        miss(m, l.j["ms"].get<double>() < due + slack_ms(100), "keepalive ms " + l.j["ms"].dump());
+                    }
                 }
-            }
-            REQUIRE(ka.size() == 3);
-            for (std::size_t i = 0; i < 3; ++i) {
-                const double due = 300.0 * static_cast<double>(i + 1);
-                CHECK(ka[i] >= due);
-                CHECK(ka[i] < due + slack_ms(100));
-            }
-            CHECK(lines.back().j["event"] == "final");
+                // A generate started late lets the token at +1000 ms pass the 4th grid point.
+                miss(m, ka == 3, "keepalives " + std::to_string(ka));
+                CHECK(lines.back().j["event"] == "final");
+                return m;
+            });
         }
         SUBCASE("parked: headers at the first keep-alive, then a too-long count in-stream") {
-            Bench b(
-                {"context_length=4096",
-                 script(
-                     {{"startup", {{"ready_ms", 500}}},
-                      {"rules", {{{"type", "count"}, {"when", {{"contains", "big"}}}, {"prompt_tokens", 9000}}}}})});
-            auto fixture = serve(b.sched());
-            b.start();
-            TestClient c(fixture->port());
-            const auto t0 = Clock::now();
-            c.send(post({{"prompt", "big"}, {"stream", true}}));
-            const auto r = c.read_response();
-            REQUIRE(r.status == 200);
-            const auto lines = sse_lines(r, t0);
-            REQUIRE(lines.size() == 3);
-            CHECK(lines[0].j["event"] == "headers");
-            CHECK(lines[0].client_ms >= 300);
-            CHECK(lines[0].j["ms"].get<double>() < 300 + slack_ms(100));
-            CHECK(lines[1].j["event"] == "keepalive");
-            CHECK(lines[2].j["event"] == "failure");
-            CHECK(lines[2].j["kind"] == "context_length_exceeded");
-            CHECK(lines[2].j["prompt_tokens"] == 9000);
+            // A fresh Bench per attempt: the case needs a starting engine. Late only adds keep-alives (the fake's
+            // start + ready_ms 500 + the count ran past 900 ms at load ~90), so their number is k >= 1.
+            best_of("parked", [&] {
+                Misses m;
+                Bench b(
+                    {"context_length=4096",
+                     script(
+                         {{"startup", {{"ready_ms", 500}}},
+                          {"rules",
+                           {{{"type", "count"}, {"when", {{"contains", "big"}}}, {"prompt_tokens", 9000}}}}})});
+                auto fixture = serve(b.sched());
+                b.start();
+                TestClient c(fixture->port());
+                const auto t0 = Clock::now();
+                c.send(post({{"prompt", "big"}, {"stream", true}}));
+                const auto r = c.read_response();
+                REQUIRE(r.status == 200);
+                const auto lines = sse_lines(r, t0);
+                REQUIRE(lines.size() >= 3);
+                CHECK(lines[0].j["event"] == "headers");
+                CHECK(lines[0].client_ms >= 300);
+                miss(m, lines[0].j["ms"].get<double>() < 300 + slack_ms(100), "headers ms " + lines[0].j["ms"].dump());
+                for (std::size_t i = 1; i + 1 < lines.size(); ++i) {
+                    CHECK(lines[i].j["event"] == "keepalive");
+                    miss(
+                        m,
+                        lines[i].j["n"] == static_cast<int>(i),
+                        "keepalive " + std::to_string(i) + " " + lines[i].j.dump());
+                }
+                const Line& f = lines.back();
+                CHECK(f.j["event"] == "failure");
+                CHECK(f.j["kind"] == "context_length_exceeded");
+                CHECK(f.j["prompt_tokens"] == 9000);
+                // Counted once the engine was ready, so after it.
+                const auto f_at = t0 + std::chrono::duration_cast<Clock::duration>(
+                                           std::chrono::duration<double, std::milli>(f.client_ms));
+                CHECK(f_at >= b.state_at(EngineState::ready));
+                return m;
+            });
         }
     }
 
@@ -869,39 +943,30 @@ TEST_SUITE("scheduler") {
             {"when", {{"contains", "die late"}}},
             {"tokens", {{{"text", "a"}, {"ms", 1000}}}},
             {"actions", {{{"at", 1}, {"signal", "SIGKILL"}}}}};
-        Bench b({script(
-            {{"rules",
-              {kill1000,
-               {{"when", {{"contains", "quick"}}}, {"prefill_ms", 100}},
-               {{"when", {{"contains", "slow"}}}, {"prefill_ms", 1000}}}}})});
+        Bench b({script({{"rules", {kill1000, {{"when", {{"contains", "slow"}}}, {"prefill_ms", 1000}}}}})});
         auto fixture = serve(b.sched());
         b.ready();
-        {
-            TestClient c(fixture->port());
-            c.send(post({{"prompt", "quick"}}));
-            const auto r = c.read_response();
-            CHECK(r.status == 200);
-            CHECK(r.header("content-length"));
-            CHECK(!r.header("transfer-encoding"));
-            CHECK(ttiom::test::server::body_json(r)["final"] == "stop");
-        }
-        {
+        best_of("slow", [&] {
+            Misses m;
             TestClient c(fixture->port());
             const auto t0 = Clock::now();
             c.send(post({{"prompt", "slow"}}));
             const auto r = c.read_response();
             CHECK(r.status == 200);
             CHECK(r.header("transfer-encoding") == "chunked");
-            CHECK(r.complete);
-            REQUIRE(r.chunks.size() == 4);
-            for (std::size_t i = 0; i < 3; ++i) {
+            REQUIRE(r.complete);  // so the next attempt finds the Session free
+            REQUIRE(!r.chunks.empty());
+            miss(m, r.chunks.size() == 4, "chunks " + std::to_string(r.chunks.size()));
+            for (std::size_t i = 0; i + 1 < r.chunks.size(); ++i) {
                 CHECK(r.chunks[i].data == "\n");
+                const double due = 300.0 * static_cast<double>(i + 1);
                 const double at = std::chrono::duration<double, std::milli>(r.chunks[i].at - t0).count();
-                CHECK(at >= 300.0 * static_cast<double>(i + 1));
-                CHECK(at < 300.0 * static_cast<double>(i + 1) + slack_ms(100));
+                CHECK(at >= due);
+                miss(m, at < due + slack_ms(100), "chunk " + std::to_string(i) + " at " + str(at));
             }
             CHECK(json::parse(r.body)["final"] == "stop");
-        }
+            return m;
+        });
         {
             TestClient c(fixture->port());
             c.send(post({{"prompt", "die late"}}));
@@ -911,13 +976,23 @@ TEST_SUITE("scheduler") {
             CHECK(r.closed);
         }
         b.wait_state(EngineState::ready, 2);
-        // Die early: the death must beat the header deadline at any load, so the deadline is the production
-        // 60 s; the case ends at the death, so it costs no time.
+        // Quick and die early: the outcome must beat the header deadline at any load (the 100 ms prefill, count and
+        // round trips raced 300 ms at load ~90), so the deadline is the production 60 s; both end at their outcome,
+        // so it costs no time.
         SchedulerOptions o = fast();
         o.nonstream_keepalive = 60'000ms;
-        Bench d({script({{"rules", {kill100}}})}, o);
+        Bench d({script({{"rules", {kill100, {{"when", {{"contains", "quick"}}}, {"prefill_ms", 100}}}}})}, o);
         auto fixture_d = serve(d.sched());
         d.ready();
+        {
+            TestClient c(fixture_d->port());
+            c.send(post({{"prompt", "quick"}}));
+            const auto r = c.read_response();
+            CHECK(r.status == 200);
+            CHECK(r.header("content-length"));
+            CHECK(!r.header("transfer-encoding"));
+            CHECK(ttiom::test::server::body_json(r)["final"] == "stop");
+        }
         {
             TestClient c(fixture_d->port());
             c.send(post({{"prompt", "die early"}}));

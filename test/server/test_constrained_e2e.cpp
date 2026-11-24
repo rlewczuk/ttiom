@@ -10,7 +10,8 @@
 // from `fake.eos_after` tokens on, allowed only where the grammar accepts.
 //
 // The keys' defaults (struct Keys) and why; a case's other values, with their reasons and its largest
-// completion_tokens (over seeds 1–20; for the R rows, over 120 engine-drawn seeds), sit at the case:
+// completion_tokens (over seeds 1–20; for J4, over 120 engine-drawn seeds; for T8, the tail over 5,000 seeds of its
+// grammar and keys), sit at the case:
 // - markup 10: in JSON, `"` ends strings and keys, so strings stay short and the object closes; in DSML, `<`, `/`
 //   and ｜DSML｜ open the calls block and its invoke and parameter loops, and close them.
 // - special -30 in chat mode (no special is ever allowed); 5 in thinking mode: </think> comes, ending the reasoning,
@@ -657,12 +658,13 @@ TEST_SUITE("constrained_e2e") {
     }
 
     TEST_CASE("T8: Responses, tools A, B, C, auto: T1's grammar") {
-        // eos_after 100: late EOS, so a call comes in 19 or 20 of 20 Requests (>= 95 %). Largest
-        // completion_tokens 2,527 (of 4,096).
+        // eos_after 100: late EOS, so a call comes in ~97 % of Requests (>= 95 %). max_output_tokens 32,768: the
+        // engine-drawn seeds' lengths have an exponential tail (scale ~494 tokens past 1,000; over 5,000 seeds the
+        // largest was 3,887, one run saw 4,258) that reaches half of 8,192 in ~0.5 % of runs, half of 32,768 in ~1e-13.
         const Keys k{.eos_after = 100};
         std::vector<Req> reqs{cc(1, false, 8192, {{"tools", cc_tools()}})};  // T1's Request, for its grammar
         for (int i = 0; i < n_seeds; ++i) {
-            reqs.push_back(r(8192, {{"tools", r_tools()}}));
+            reqs.push_back(r(32768, {{"tools", r_tools()}}));
         }
         const auto outs = run(k, reqs);
         int some = 0;

@@ -6,7 +6,6 @@
 
 #include <doctest/doctest.h>
 
-#include <chrono>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -256,11 +255,11 @@ TEST_SUITE("output_grammar") {
             "pick", {{"type", "object"}, {"properties", {{"v", {{"enum", values}}}, {"n", {{"type", "integer"}}}}}}};
         OutputConstraint c = with_calls(Calls::optional, {big});
         c.json = schema(R"({"type":"integer"})");
-        const auto t0 = std::chrono::steady_clock::now();
+        const ttiom::test::CpuTimer cpu;
         const std::string text = output_grammar(c);
         const auto m = ttiom::test::chat::matcher_for_text(text);
-        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-        MESSAGE("build and compile: " << s * 1000 << " ms, " << text.size() << " bytes");
+        const double s = cpu.seconds();
+        MESSAGE("build and compile: " << s * 1000 << " ms CPU, " << text.size() << " bytes");
         CHECK(s < 1.0 * ttiom::test::time_scale());
         CHECK(text.size() < 1'048'576);  // the exact grammar is over 1 MiB
         const auto ok = [&](const std::string& out) { return refusal(m, out).empty(); };

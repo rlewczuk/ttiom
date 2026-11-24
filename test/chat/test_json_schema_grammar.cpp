@@ -6,7 +6,6 @@
 
 #include <doctest/doctest.h>
 
-#include <chrono>
 #include <cstdint>
 #include <format>
 #include <string>
@@ -30,10 +29,6 @@ std::string check(const char* schema, const std::string& doc) {
     return refusal(matcher_for(json_content(ordered_json::parse(schema))), doc);
 }
 bool ok(const char* schema, const std::string& doc) { return check(schema, doc).empty(); }
-
-double seconds_since(std::chrono::steady_clock::time_point t0) {
-    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-}
 
 // `open` n times, then `leaf`, then `close` n times.
 std::string nest(int n, const std::string& open, const std::string& leaf, const std::string& close) {
@@ -330,7 +325,7 @@ TEST_SUITE("output_grammar_json") {
             }
             return doc;
         };
-        const auto t0 = std::chrono::steady_clock::now();
+        const ttiom::test::CpuTimer cpu;
         CHECK(refusal(matcher_for(json_content(nested_schema)), nested(levels, "7")) == "");
         CHECK_FALSE(refusal(matcher_for(json_content(nested_schema)), nested(levels, "\"7\"")).empty());
         CHECK_FALSE(refusal(matcher_for(json_content(nested_schema)), nested(levels - 1, "7")).empty());
@@ -338,7 +333,7 @@ TEST_SUITE("output_grammar_json") {
         CHECK(refusal(matcher_for(json_content(chain_schema)), "17") == "");
         CHECK(refusal(matcher_for(json_content(chain_schema)), "40") == "");
         CHECK_FALSE(refusal(matcher_for(json_content(chain_schema)), "41").empty());
-        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double s = cpu.seconds();
         CHECK(s < 1.0 * ttiom::test::time_scale());
     }
 
@@ -437,15 +432,15 @@ TEST_SUITE("output_grammar_json") {
             R"({"type":"object","properties":{"c":{"$ref":"#"}},"additionalProperties":{"$ref":"#"}})"));
         constexpr int depth = 30;
         auto m = matcher_for(c);
-        const auto t0 = std::chrono::steady_clock::now();
+        const ttiom::test::CpuTimer cpu;
         for (int i = 0; i < depth; ++i) {
             REQUIRE(m.accept_bytes(R"({"c": )"));
         }
         const ttiom::grammar::Vocabulary v(ttiom::test::grammar::byte_tokens(), ttiom::test::grammar::byte_eos);
         std::vector<std::uint64_t> bits(v.words());
         m.mask(bits);
-        const double s = seconds_since(t0);
-        MESSAGE("accept and mask at depth " << depth << ": " << s * 1000 << " ms");
+        const double s = cpu.seconds();
+        MESSAGE("accept and mask at depth " << depth << ": " << s * 1000 << " ms CPU");
         CHECK(s < 0.5 * ttiom::test::time_scale());
         CHECK(refusal(matcher_for(c), nest(depth, R"({"c": )", R"({"x": {}})", "}")) == "");
         CHECK_FALSE(refusal(matcher_for(c), nest(depth, R"({"c": )", R"({"x": {}, "c": {}})", "}")).empty());
@@ -463,10 +458,10 @@ TEST_SUITE("output_grammar_json") {
         defs["d" + std::to_string(levels)] = {{"enum", {"x", "y"}}};
         const ordered_json params = {
             {"type", "object"}, {"properties", {{"p", {{"$ref", "#/$defs/d0"}}}}}, {"$defs", defs}};
-        auto t0 = std::chrono::steady_clock::now();
+        ttiom::test::CpuTimer cpu;
         const OutputConstraint tool = with_calls(OutputConstraint::Calls::required, {{"f", params}});
         matcher_for(tool);
-        CHECK(seconds_since(t0) < 0.5 * ttiom::test::time_scale());
+        CHECK(cpu.seconds() < 0.5 * ttiom::test::time_scale());
         OutputConstraint content = json_content(params);
         CHECK(refusal(matcher_for(content), R"({"p": "y"})") == "");
         CHECK_FALSE(refusal(matcher_for(content), R"({"p": "z"})").empty());
@@ -475,9 +470,9 @@ TEST_SUITE("output_grammar_json") {
         for (int i = 0; i < levels; ++i) {
             schema = std::format(R"({{"type":["object","object"],"properties":{{"a":{}}}}})", schema);
         }
-        t0 = std::chrono::steady_clock::now();
+        cpu = {};
         const auto m = matcher_for(json_content(ordered_json::parse(schema)));
-        CHECK(seconds_since(t0) < 0.5 * ttiom::test::time_scale());
+        CHECK(cpu.seconds() < 0.5 * ttiom::test::time_scale());
         CHECK(refusal(m, nest(levels, R"({"a": )", "1", "}")) == "");
         CHECK_FALSE(refusal(m, nest(levels, R"({"a": )", "\"1\"", "}")).empty());
     }
@@ -489,7 +484,7 @@ TEST_SUITE("output_grammar_json") {
     TEST_CASE("a 10k-deep schema builds, and below the depth cap any value is accepted") {
         constexpr int deep = 10'000;
         const std::string any_of_text = nest(deep, R"({"anyOf":[)", R"({"type":"string"})", "]}");
-        const auto t0 = std::chrono::steady_clock::now();
+        const ttiom::test::CpuTimer cpu;
         const auto m = matcher_for(
             json_content(ordered_json::parse(nest(deep, R"({"type":"array","items":)", R"({"type":"integer"})", "}"))));
         CHECK(refusal(m, "[[], []]") == "");
@@ -511,8 +506,8 @@ TEST_SUITE("output_grammar_json") {
         matcher_for(with_calls(OutputConstraint::Calls::required, std::move(tools)));
         CHECK(accepts(json_content(ordered_json::parse(any_of_text)), "[1]"));
         CHECK(accepts(json_content(ordered_json::parse(R"({"const":)" + nest(deep, "[", "1", "]") + "}")), "{}"));
-        const double s = seconds_since(t0);
-        MESSAGE("10k-deep schemas: " << s * 1000 << " ms");
+        const double s = cpu.seconds();
+        MESSAGE("10k-deep schemas: " << s * 1000 << " ms CPU");
         CHECK(s < 1.0 * ttiom::test::time_scale());
     }
 }

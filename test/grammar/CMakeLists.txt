@@ -10,6 +10,7 @@ add_executable(test_grammar
         test_language.cpp
         test_mask.cpp
         test_threads.cpp
+        test_time_bound.cpp
         test_tokenizer.cpp
         test_utf8.cpp
         test_vocabulary.cpp

@@ -5,7 +5,6 @@
 
 #include <doctest/doctest.h>
 
-#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -23,12 +22,6 @@ using ttiom::grammar::Vocabulary;
 namespace tg = ttiom::test::grammar;
 
 namespace {
-
-using Clock = std::chrono::steady_clock;
-
-double ms_since(Clock::time_point start) {
-    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-}
 
 // GRAMMAR's r-002 R2-1: ambiguity nested in the left corner, 2^n stacks at the start.
 std::string doubling_chain(int n) {
@@ -108,9 +101,9 @@ TEST_CASE("parse-stack cap: an initial set over 4096 stacks is refused at compil
     const Vocabulary v(tokens, tg::byte_eos);
     for (const int n : {13, 30, 60}) {
         CAPTURE(n);
-        const auto start = Clock::now();
+        const ttiom::test::CpuTimer cpu;
         CHECK_THROWS_WITH_AS(compile(doubling_chain(n), v), doctest::Contains("4096"), GrammarError);
-        CHECK(ms_since(start) < 50.0 * ttiom::test::time_scale());
+        CHECK(cpu.ms() < 50.0 * ttiom::test::time_scale());
     }
     // n = 12: exactly 4096 stacks, not capped.
     Matcher m(compile(doubling_chain(12), v));
@@ -129,13 +122,13 @@ TEST_CASE("parse-stack cap: a set growing with the output is pruned, the mask st
     const std::int32_t open = tg::id_of(tokens, "(");
     for (int level = 1; level <= 40; ++level) {
         CAPTURE(level);
-        auto start = Clock::now();
+        const ttiom::test::CpuTimer accept_cpu;
         REQUIRE(m.accept(open));
-        CHECK(ms_since(start) < 50.0 * ttiom::test::time_scale());
+        CHECK(accept_cpu.ms() < 50.0 * ttiom::test::time_scale());
         CHECK(m.pruned() == (level >= 11));
-        start = Clock::now();
+        const ttiom::test::CpuTimer mask_cpu;
         const auto bits = tg::mask_of(m, v);
-        CHECK(ms_since(start) < 50.0 * ttiom::test::time_scale());
+        CHECK(mask_cpu.ms() < 50.0 * ttiom::test::time_scale());
         CHECK(tg::count(bits) > 0);
         if (level == 11 || level == 20 || level == 40) {
             CHECK(bits == tg::brute_mask(m, v));

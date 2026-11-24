@@ -654,16 +654,21 @@ def wait_for_pid(pid_file):
     return int(pid_file.read_text())
 
 
-def kill_timer(proc):
-    """SIGTERM to device-run's timer: its only direct child named sleep (the job's sleeps are the job's own)."""
-    for _ in range(50):
+def kill_timer(proc, within=1.5):
+    """SIGTERM to device-run's timer: its only direct child named sleep (the job's sleeps are the job's own).
+
+    Polls against a deadline, not a count, so that pgrep's own start time on a loaded machine
+    does not shorten the wait."""
+    deadline = time.monotonic() + within
+    while True:
         found = subprocess.run(["pgrep", "-P", str(proc.pid), "-x", "sleep"], capture_output=True, text=True)
         pids = found.stdout.split()
         if len(pids) == 1:
             os.kill(int(pids[0]), signal.SIGTERM)
             return
+        if time.monotonic() >= deadline:
+            pytest.fail(f"no single timer under device-run: {pids}")
         time.sleep(0.02)
-    pytest.fail(f"no single timer under device-run: {pids}")
 
 
 EARLY_TIMER = "device-run: timer ended early (status 143, SIGTERM) with "
@@ -699,9 +704,13 @@ def test_timeout_timer_killed_early_still_stops_the_job_at_the_limit(machine):
     pid_file = machine.tmp / "pid"
     # A loop, not `exec sleep`, so that the timer stays device-run's only direct child named sleep.
     job = f"echo $$ >{pid_file}; while :; do sleep 0.02; done"
+    # 2 s at SECOND_MS: the timer is still running when kill_timer looks for it, even on a loaded
+    # machine (at 0.6 s it ran out first under load 88).
+    limit = 10
+    wall = limit * SECOND_MS / 1000
     start = time.monotonic()
     proc = subprocess.Popen(
-        [SCRIPT, "--timeout", "3", "--", "sh", "-c", job],
+        [SCRIPT, "--timeout", str(limit), "--", "sh", "-c", job],
         env=machine.env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -712,9 +721,11 @@ def test_timeout_timer_killed_early_still_stops_the_job_at_the_limit(machine):
     _, stderr = proc.communicate(timeout=15)
     elapsed = time.monotonic() - start
     assert proc.returncode == 124
-    assert 0.6 <= elapsed < 1.5
+    # Slack for a loaded machine: device-run's start and its stop of the job took 3.3 s more at load
+    # 42. A job never stopped still fails communicate's 15 s.
+    assert wall <= elapsed < wall + 5
     assert EARLY_TIMER in stderr
-    assert "device-run: timeout after 3 s" in stderr
+    assert f"device-run: timeout after {limit} s" in stderr
     assert not running(job_pid)
 
 

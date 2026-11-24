@@ -30,7 +30,7 @@ void parallel_for(int n, Fn&& fn) {
 }
 
 // sum_k a[k] b[k] in fp32, 16 partial sums added in a fixed order.
-float dot(const float* a, const float* b, int n) {
+[[gnu::always_inline]] inline float dot(const float* a, const float* b, int n) {
     float acc[16] = {};
     int k = 0;
     for (; k + 16 <= n; k += 16) {
@@ -48,17 +48,22 @@ float dot(const float* a, const float* b, int n) {
     return sum;
 }
 
+// gemm's columns [begin, end), with dot inlined. Cloned for AVX-512 and AVX2 (~4x the SSE2 build's speed): dot's 16
+// partial sums are 16 independent lanes and nothing is contracted (-ffp-contract=off), so each clone gives the bits
+// of the "default" one, which runs on CPUs without them and under valgrind.
+__attribute__((target_clones("avx512f", "avx2", "default"))) void gemm_columns(
+    const float* in, int m, const Matrix& w, float* out, int begin, int end) {
+    for (int n = begin; n < end; ++n) {
+        const float* wn = w.row(n);
+        for (int r = 0; r < m; ++r) {
+            out[static_cast<std::size_t>(r) * w.rows + n] = dot(in + static_cast<std::size_t>(r) * w.cols, wn, w.cols);
+        }
+    }
+}
+
 // out[r, n] = sum_k in[r, k] W[n, k] for the m rows of in, on threads over n.
 void gemm(const float* in, int m, const Matrix& w, float* out) {
-    parallel_for(w.rows, [&](int begin, int end) {
-        for (int n = begin; n < end; ++n) {
-            const float* wn = w.row(n);
-            for (int r = 0; r < m; ++r) {
-                out[static_cast<std::size_t>(r) * w.rows + n] =
-                    dot(in + static_cast<std::size_t>(r) * w.cols, wn, w.cols);
-            }
-        }
-    });
+    parallel_for(w.rows, [&](int begin, int end) { gemm_columns(in, m, w, out, begin, end); });
 }
 
 float silu(float v) { return v / (1.0F + std::exp(-v)); }

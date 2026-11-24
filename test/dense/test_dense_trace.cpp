@@ -347,6 +347,9 @@ Snapshot hook_accumulators(Shared& s) {
 
 }  // namespace
 
+// ~1.5 s quiet (load 3-19, io full avg60 5.3-6.9), up to 11.4 s in a Quickcheck at load 51-76 (io full avg60 0.00); no
+// faster version keeps its coverage: the lazy device open (0.6 s) and the shared open's 81 captures (0.9 s), which the
+// case checks and every later case reuses (005-SSD-STREAMING/DEVICE-CASES-OVER-10S-AT-LOAD-76).
 TEST_CASE("Capture: open captures 81 segments, each > 0 bytes, within the trace region, and prints one line") {
     Shared& s = shared();
     const ttiom::dense::TraceStats& stats = testing::trace_stats(*s.stack);

@@ -302,6 +302,10 @@ TEST_SUITE("device") {
         }
     }
 
+    // ~0.65 s quiet (load 4-8, io full avg60 5.5-9.5); before the emulation's AVX-512 clone 1.45 s (load 3-19, io
+    // 5.3-6.9) and up to 14.6 s in a Quickcheck at load 51-76 (io full avg60 0.00); no faster version keeps its
+    // coverage: the host fp32 emulation of 768 picks at 4 layers of distinct slot counts (8/7/6/6: 4, 4 and 3 passes),
+    // the independent reference (005-SSD-STREAMING/DEVICE-CASES-OVER-10S-AT-LOAD-76).
     TEST_CASE("prefill chunk: 128 rows with 6 picks each, in several passes") {
         // Layer 0 has 8 slots: every slot gets 96 of the 128 rows, 2 groups of 128 rows fit a pass (2R = 256): 4
         // passes; layers 1-3 have 6 or 7.

@@ -384,6 +384,10 @@ TEST_CASE("Real picks at the opened layers; Hot and Cold in each step; counters 
     CHECK(after.hot_picks - before.hot_picks == hot);
 }
 
+// ~2.7 s quiet (load 3-19, io full avg60 5.3-6.9), up to 17.2 s in a Quickcheck at load 51-76 (io full avg60 0.00); no
+// faster version keeps its coverage: the shared stack's three measured steps under graph capture (decode 0.1 s, Score
+// Window 0.4 s, the 100-row chunk 2.3 s), the chunk with real Cold Experts at 38 identity layers on the kit's 8-CPU
+// pool, every Cold pick read on demand (005-SSD-STREAMING/DEVICE-CASES-OVER-10S-AT-LOAD-76).
 TEST_CASE("No allocation inside a Decode step, a Score Window and a 100-row chunk; the graph capture's peak") {
     Shared& s = shared();
     moe::MoeStack& stack = *s.stack;

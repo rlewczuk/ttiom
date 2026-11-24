@@ -231,9 +231,11 @@ void chunk(moe::MoeStack& stack) {
 
 // 002-ENGINE/MOE/REOPEN-DRAM: closing a stack leaves the device's free DRAM as before its open, so a second "auto"
 // open in the process gets the same budget and placement. First in the file: no other stack may be alive. Two opens
-// with the 81 captures each; none shorter reaches the captures that compile after the budget. 8.1-8.8 s at load
-// 14-17, io full avg60 2.2-2.9 (9.7-10.2 s, the 10.09 s of a Quickcheck at load 1.5-3.3, io 6.4-3.7, before the
-// shared embedding table).
+// with the 81 captures each; none shorter reaches the captures that compile after the budget. ~8.1-8.9 s quiet (load
+// 14-17, io full avg60 2.2-2.9; 8.9 s at load 48-29, io 0.2), up to 11.0 s at load 81-89 (io full avg60 0.18-0.00)
+// and 13.1 s in a Quickcheck at load 13-27 (io 0.1-3.8, beside another checkout's runs); no faster version keeps its
+// coverage: two full "auto" opens, each with the 81 captures compiled after the budget
+// (005-SSD-STREAMING/MOE-DEVICE-TWO-AUTO-OPENS-10S-AT-LOAD-70).
 TEST_CASE("Two \"auto\" opens in one process: the same cache budget and slot counts") {
     struct Round {
         placement::CardBudget budgets;

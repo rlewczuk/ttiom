@@ -8,11 +8,13 @@
 #include <doctest/doctest.h>
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <nlohmann/json.hpp>
 #include <numeric>
 #include <string>
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include "placement_test.hpp"
+#include "reader_emu.hpp"
 #include "sweep.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/policy.hpp"
@@ -193,6 +196,8 @@ struct HandStep {
     std::vector<std::vector<float>> weights{};
     bool tick = true;
     std::array<std::uint64_t, 3> queued{};  // the tick's I/O snapshot, with one drive rate when not all 0
+    std::vector<LayerTiming> times{};       // per layer; empty: 1 ms layers
+    std::uint64_t tick_ms = 0;              // its tick's time; 0: 10 ms per step index
 };
 
 sw::Trace hand_trace(
@@ -204,7 +209,7 @@ sw::Trace hand_trace(
         std::vector<std::uint64_t> ms;
         ms.reserve(steps.size());
         for (std::size_t i = 0; i < steps.size(); ++i) {
-            ms.push_back(10 * (i + 1));
+            ms.push_back(steps[i].tick_ms != 0 ? steps[i].tick_ms : 10 * (i + 1));
         }
         auto rec = open_trace(c, {layers, experts, kPicks}, tick_clock(ms));
         REQUIRE(rec);
@@ -218,7 +223,7 @@ sw::Trace hand_trace(
                 if (!s.tiers.empty()) {
                     v.tiers = s.tiers.at(l);
                 }
-                rec->step(v, {0.0f, 0.0f, 1.0f});
+                rec->step(v, s.times.empty() ? LayerTiming{0.0f, 0.0f, 1.0f} : s.times.at(l));
             }
             pos += s.rows;
             if (s.tick) {
@@ -241,6 +246,34 @@ std::vector<Tier> tiers_of(std::initializer_list<char> t) {  // d, h, o, s
         out.push_back(c == 'd' ? Tier::device : c == 'h' ? Tier::host : c == 'o' ? Tier::offline : Tier::skipped);
     }
     return out;
+}
+
+// The time model's hand cases: one drive of 4,096 B per ms and 1 ms latency (a 4 KiB record reads in 2 ms), a link
+// of 1,024 B per ms (a 4 KiB upload: 4 ms).
+sw::ReaderModel hand_reader(std::uint64_t part_bytes = 4'194'304) {
+    sw::ReaderModel r;
+    r.drives = {{4.096e6, 1.0}};
+    r.link_bps = 1.024e6;
+    r.part_bytes = part_bytes;
+    return r;
+}
+
+sw::Options timed(const sw::ReaderModel& r, sw::ColdFit cold = {}) {
+    sw::Options o;
+    o.keep_detail = true;
+    o.reader = r;
+    o.cold = cold;
+    return o;
+}
+
+const sw::ReadEnd& read_of(const sw::Metrics& m, std::uint32_t tag) {
+    for (const sw::ReadEnd& e : m.read_log) {
+        if (e.tag == tag) {
+            return e;
+        }
+    }
+    FAIL("no read of tag " << tag);
+    throw std::logic_error("unreachable");
 }
 
 }  // namespace
@@ -605,6 +638,624 @@ TEST_SUITE("sweep") {
         CHECK(sw::parse_setting("host.reserve_floor=4294967295").second == json(4294967295.0));
         refused([] { sw::grid_rows({}, json::parse(R"({"host.form": ["fp16"]})")); }, "host.form");
         refused([] { sw::grid_rows({}, json::parse(R"({"placement.policy": [["static"]]})")); }, "placement.policy");
+
+        // The reader's keys: io.drives a string of RATE_GBPS:LATENCY_MS joined by +, the rest numbers.
+        CHECK(sw::parse_setting("io.drives=1.47:1.74+1.47:1.01").second == json("1.47:1.74+1.47:1.01"));
+        CHECK(sw::parse_setting("io.link_gbps=3.25").second == json(3.25));
+        CHECK(sw::parse_setting("io.free_swaps=1").second == json(1));
+        CHECK(sw::parse_setting("io.fill=0").second == json(0));
+        const std::vector<sw::DriveModel> two = sw::parse_drives("1.47:1.74+2:0.5");
+        REQUIRE(two.size() == 2);
+        CHECK(two[0].rate_bps == doctest::Approx(1.47e9));
+        CHECK(two[0].latency_ms == doctest::Approx(1.74));
+        CHECK(two[1].rate_bps == doctest::Approx(2e9));
+        CHECK(two[1].latency_ms == doctest::Approx(0.5));
+        const sw::ReaderModel d = sw::reader_of({});
+        CHECK(d.drives.size() == 1);
+        CHECK(d.drives[0].rate_bps == doctest::Approx(1.47e9));
+        CHECK(d.drives[0].latency_ms == doctest::Approx(1.73));
+        CHECK(d.link_bps == doctest::Approx(6.5e9));
+        CHECK_FALSE(d.free_swaps);
+        CHECK_FALSE(d.fill);
+        CHECK(d.part_bytes == 4'194'304);
+        CHECK(d.promotion_part_bytes == 4'177'920);
+        const sw::ReaderModel r = sw::reader_of(
+            {sw::parse_setting("io.drives=2:1+1:3"),
+             sw::parse_setting("io.link_gbps=1"),
+             sw::parse_setting("io.free_swaps=1"),
+             sw::parse_setting("io.fill=1")});
+        CHECK(r.drives.size() == 2);
+        CHECK(r.link_bps == doctest::Approx(1e9));
+        CHECK(r.free_swaps);
+        CHECK(r.fill);
+        for (const char* bad :
+             {"io.drives=1.47",
+              "io.drives=0:1",
+              "io.drives=1:-1",
+              "io.drives=1:1+",
+              "io.drives=a:b",
+              "io.drives=1:1x",
+              "io.drives=3"}) {
+            CAPTURE(bad);
+            refused([bad] { sw::parse_setting(bad); }, "io.drives");
+        }
+        refused([] { sw::parse_setting("io.link_gbps=0"); }, "io.link_gbps");
+        refused([] { sw::parse_setting("io.link_gbps=fast"); }, "io.link_gbps");
+        refused([] { sw::parse_setting("io.free_swaps=2"); }, "io.free_swaps");
+        refused([] { sw::parse_setting("io.fill=0.5"); }, "io.fill");
+        refused([] { sw::grid_rows({}, json::parse(R"({"io.drives": [1.5]})")); }, "io.drives");
+    }
+
+    TEST_CASE("drive fit: the default io.drives is the least-squares fit to the /v/data1 660p's queue-depth-1 rows") {
+        // .cswd/issues/005-SSD-STREAMING/research/ssd-throughput.md § Results, nvme0n1 (/v/data1), QD 1: GB/s per
+        // read size. A row's time is its bytes / its throughput (the mean service time at depth 1).
+        const std::array<std::pair<double, double>, 4> rows = {
+            {{1'048'576, 0.50}, {4'194'304, 0.86}, {10'485'760, 1.15}, {18'800'640, 1.31}}};
+        double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+        for (const auto& [bytes, gbps] : rows) {
+            const double ms = bytes / (gbps * 1e9) * 1e3;
+            n += 1;
+            sx += bytes;
+            sy += ms;
+            sxx += bytes * bytes;
+            sxy += bytes * ms;
+        }
+        const double slope = (n * sxy - sx * sy) / (n * sxx - sx * sx);  // ms per byte
+        const double latency = (sy - slope * sx) / n;
+        const double rate_gbps = 1.0 / slope / 1e6;
+        CHECK(rate_gbps == doctest::Approx(1.469).epsilon(0.001));
+        CHECK(latency == doctest::Approx(1.735).epsilon(0.001));
+        const std::vector<sw::DriveModel> d = sw::parse_drives(sw::kDefaultDrives);
+        REQUIRE(d.size() == 1);
+        CHECK(d[0].rate_bps / 1e9 == doctest::Approx(std::round(rate_gbps * 100) / 100));
+        CHECK(d[0].latency_ms == doctest::Approx(std::round(latency * 100) / 100));
+        for (const auto& [bytes, gbps] : rows) {  // the rounded default's residual on each row
+            CAPTURE(bytes);
+            const double ms = bytes / (gbps * 1e9) * 1e3;
+            const double model = d[0].latency_ms + bytes / d[0].rate_bps * 1e3;
+            CHECK(std::abs(model - ms) <= 0.25 * ms);
+        }
+    }
+
+    // --- The emulated reader alone: drives of 1 MB per ms (1e9 B/s) and 1 ms latency unless said otherwise, so a
+    // 4,000,000 B part takes 5 ms.
+
+    TEST_CASE("reader: a demand read waits for the part in service, and no part starts while a demand read is queued") {
+        const std::vector<sw::DriveModel> one = {{1e9, 1.0}};
+        sw::ReaderEmu r(one);
+        using C = sw::ByteClass;
+        // A 12 MB prefetch in three 4 MB parts at 0: part 1 runs 0-5. Demand reads at 2 (1 MB, 2 ms) and 3 (2 MB,
+        // 3 ms) wait for it: 5-7 and 7-10. Parts 2 and 3 only after them: 10-15, 15-20.
+        const std::uint32_t pf = r.submit(0, 12'000'000, C::prefetch, 4'000'000, 7);
+        const std::uint32_t a = r.submit(2, 1'000'000, C::demand);
+        const std::uint32_t b = r.submit(3, 2'000'000, C::demand);
+        CHECK(r.demand_end(a) == doctest::Approx(7.0));
+        CHECK(r.demand_end(b) == doctest::Approx(10.0));
+        CHECK(r.queued() == std::array<std::uint64_t, 3>{3'000'000, 0, 8'000'000});
+        CHECK(r.ticket_of(7) == pf);
+        const std::vector<sw::ReadEnd> early = r.advance(9);
+        REQUIRE(early.size() == 1);
+        CHECK(early[0].ticket == a);
+        CHECK(early[0].start_ms == doctest::Approx(5.0));
+        CHECK(early[0].end_ms == doctest::Approx(7.0));
+        CHECK(r.queued() == std::array<std::uint64_t, 3>{0, 0, 8'000'000});  // b runs from 7
+        const std::vector<sw::ReadEnd> rest = r.advance(100);
+        REQUIRE(rest.size() == 2);
+        CHECK(rest[0].ticket == b);
+        CHECK(rest[0].end_ms == doctest::Approx(10.0));
+        CHECK(rest[1].ticket == pf);
+        CHECK(rest[1].tag == 7);
+        CHECK(rest[1].submit_ms == 0.0);
+        CHECK(rest[1].start_ms == 0.0);
+        CHECK(rest[1].end_ms == doctest::Approx(20.0));
+        CHECK(rest[1].bytes == 12'000'000);
+        CHECK_FALSE(rest[1].cancelled);
+        CHECK(r.bytes() == std::array<std::uint64_t, 4>{3'000'000, 0, 12'000'000, 0});
+        CHECK_FALSE(r.ticket_of(7));
+        // Promotion parts go before prefetch parts, after demand reads.
+        sw::ReaderEmu p(one);
+        const std::uint32_t low = p.submit(0, 8'000'000, C::prefetch, 4'000'000);   // 0-5, then after the Promotion
+        const std::uint32_t mid = p.submit(1, 4'000'000, C::promotion, 4'000'000);  // 5-10
+        const std::vector<sw::ReadEnd> e = p.advance(100);
+        REQUIRE(e.size() == 2);
+        CHECK(e[0].ticket == mid);
+        CHECK(e[0].end_ms == doctest::Approx(10.0));
+        CHECK(e[1].ticket == low);
+        CHECK(e[1].end_ms == doctest::Approx(15.0));
+        CHECK(p.bytes() == std::array<std::uint64_t, 4>{0, 4'000'000, 8'000'000, 0});
+    }
+
+    TEST_CASE("reader: a cancel drops the unstarted parts, the part in service finishes; raise moves them up") {
+        const std::vector<sw::DriveModel> one = {{1e9, 1.0}};
+        using C = sw::ByteClass;
+        sw::ReaderEmu r(one);
+        const std::uint32_t first = r.submit(0, 12'000'000, C::prefetch, 4'000'000);  // part 1 runs 0-5
+        const std::uint32_t second = r.submit(0, 8'000'000, C::prefetch, 4'000'000);  // queued behind it
+        r.cancel(first, 2);
+        r.cancel(second, 2);
+        CHECK(r.queued() == std::array<std::uint64_t, 3>{});
+        const std::vector<sw::ReadEnd> e = r.advance(100);
+        REQUIRE(e.size() == 2);
+        CHECK(e[0].ticket == second);  // nothing started: ends at the cancel
+        CHECK(e[0].end_ms == 2.0);
+        CHECK(e[0].start_ms == 2.0);
+        CHECK(e[0].bytes == 0);
+        CHECK(e[0].cancelled);
+        CHECK(e[1].ticket == first);  // its part in service ends at 5
+        CHECK(e[1].end_ms == doctest::Approx(5.0));
+        CHECK(e[1].bytes == 4'000'000);
+        CHECK(e[1].cancelled);
+        CHECK(r.bytes()[2] == 4'000'000);
+
+        // raise: a prefetch's unstarted parts join the demand queue behind the demand reads already in it.
+        sw::ReaderEmu s(one);
+        const std::uint32_t pf = s.submit(0, 12'000'000, C::prefetch, 4'000'000);  // 0-5
+        const std::uint32_t d = s.submit(1, 1'000'000, C::demand);                 // 5-7
+        s.raise(pf, 1);                                                            // parts 2, 3: 7-12, 12-17
+        CHECK(s.demand_end(d) == doctest::Approx(7.0));
+        CHECK(s.demand_end(pf) == doctest::Approx(17.0));
+        CHECK(s.queued() == std::array<std::uint64_t, 3>{9'000'000, 0, 0});
+        const std::uint32_t later = s.submit(2, 1'000'000, C::demand);  // after them: 17-19
+        CHECK(s.demand_end(later) == doctest::Approx(19.0));
+        const std::vector<sw::ReadEnd> f = s.advance(100);
+        REQUIRE(f.size() == 3);
+        CHECK(f[1].ticket == pf);
+        CHECK(f[1].end_ms == doctest::Approx(17.0));
+    }
+
+    TEST_CASE("reader: each read or part goes to the drive with the lowest expected completion, ties to the lower") {
+        // Drive 0: 1e9 B/s, drive 1: 0.5e9 B/s, both 1 ms: a 4 MB read takes 5 and 9 ms.
+        const std::vector<sw::DriveModel> two = {{1e9, 1.0}, {0.5e9, 1.0}};
+        using C = sw::ByteClass;
+        sw::ReaderEmu r(two);
+        // At 0: A to 0 (5 < 9), B to 1 (10 > 9), C to 0 (10 < 18), D to 0 (15 < 18).
+        std::vector<std::uint32_t> t;
+        for (int i = 0; i < 4; ++i) {
+            t.push_back(r.submit(0, 4'000'000, C::demand));
+        }
+        CHECK(r.demand_end(t[0]) == doctest::Approx(5.0));
+        CHECK(r.demand_end(t[1]) == doctest::Approx(9.0));
+        CHECK(r.demand_end(t[2]) == doctest::Approx(10.0));
+        CHECK(r.demand_end(t[3]) == doctest::Approx(15.0));
+        // A two-part prefetch at 100, both idle: part 1 to 0 (105 < 109), part 2 to 1 (110 > 109); ends at 109.
+        const std::uint32_t pf = r.submit(100, 8'000'000, C::prefetch, 4'000'000);
+        std::vector<sw::ReadEnd> e = r.advance(200);
+        REQUIRE(e.size() == 5);
+        CHECK(e[0].drives == 1u);
+        CHECK(e[1].drives == 2u);
+        CHECK(e[2].drives == 1u);
+        CHECK(e[3].drives == 1u);
+        CHECK(e[4].ticket == pf);
+        CHECK(e[4].drives == 3u);
+        CHECK(e[4].start_ms == doctest::Approx(100.0));
+        CHECK(e[4].end_ms == doctest::Approx(109.0));
+        // Two equal drives: the tie goes to drive 0, the next read to drive 1.
+        const std::vector<sw::DriveModel> same = {{1e9, 1.0}, {1e9, 1.0}};
+        sw::ReaderEmu q(same);
+        q.submit(0, 4'000'000, C::demand);
+        q.submit(0, 4'000'000, C::demand);
+        e = q.advance(10);
+        REQUIRE(e.size() == 2);
+        CHECK(e[0].drives == 1u);
+        CHECK(e[1].drives == 2u);
+        CHECK(e[1].end_ms == doctest::Approx(5.0));
+    }
+
+    TEST_CASE("reader: the fill, a window of reads in order, each the next when one ends; claims and cancels") {
+        const std::vector<sw::DriveModel> one = {{1e9, 1.0}};
+        using C = sw::ByteClass;
+        sw::ReaderEmu r(one);
+        // Four 4 MB fill reads, window 1, from 0: 1 runs 0-5. At 1 a claim of 3 (not yet submitted) reads it whole at
+        // demand priority, after the part in service: 5-10; a claim of 1 (in flight) has nothing left to raise. 2:
+        // 10-15. At 12 a cancel drops 4, not yet submitted: it ends at 12 with nothing read.
+        const std::vector<std::pair<std::uint32_t, std::uint64_t>> fill = {
+            {1, 4'000'000}, {2, 4'000'000}, {3, 4'000'000}, {4, 4'000'000}};
+        r.start_fill(0, fill, 1, 4'000'000);
+        CHECK(r.queued() == std::array<std::uint64_t, 3>{});
+        const std::optional<std::uint32_t> c3 = r.claim(3, 1);
+        REQUIRE(c3);
+        CHECK(r.demand_end(*c3) == doctest::Approx(10.0));
+        const std::optional<std::uint32_t> c1 = r.claim(1, 1);
+        REQUIRE(c1);
+        CHECK(r.demand_end(*c1) == doctest::Approx(5.0));
+        CHECK_FALSE(r.claim(99, 1));
+        r.cancel_tag(4, 12);
+        const std::vector<sw::ReadEnd> e = r.advance(100);
+        REQUIRE(e.size() == 4);
+        CHECK(e[0].tag == 1);
+        CHECK(e[0].end_ms == doctest::Approx(5.0));
+        CHECK(e[0].cls == C::fill);
+        CHECK(e[1].tag == 3);
+        CHECK(e[1].end_ms == doctest::Approx(10.0));
+        CHECK(e[1].cls == C::demand);
+        CHECK(e[2].tag == 4);
+        CHECK(e[2].end_ms == 12.0);
+        CHECK(e[2].cancelled);
+        CHECK(e[3].tag == 2);
+        CHECK(e[3].start_ms == doctest::Approx(10.0));
+        CHECK(e[3].end_ms == doctest::Approx(15.0));
+        CHECK(r.bytes() == std::array<std::uint64_t, 4>{4'000'000, 0, 0, 8'000'000});
+    }
+
+    // --- The time model on hand-timed traces (Options::reader). Steps begin at the previous tick's trace time (10
+    // ms per step index) plus the felt wait so far.
+
+    TEST_CASE("time: the felt-wait formula on two layers, the replay clock carrying layer 0's wait into layer 1") {
+        // Two layers of 8 experts, one class of 4 slots. a = 0.5, b = 1. Step 1: layer 0 reads 0 and 1 at 0 (0-2,
+        // 2-4): t_land 4, n_off 2, h = max(device 3, 0.5) = 3: felt 4 + 2 - 3 = 3. Layer 1 starts at 0 + 1 (layer 0's
+        // layer_ms) + 3 = 4, reads 2 and 3 (4-6, 6-8): h = max(0.5, 0.5): felt 8 - 4 + 2 - 0.5 = 5.5; W = 8.5.
+        // Step 2 at 10 + 8.5: layer 0 picks 0 (lingering: host) and 4 (18.5-20.5): n_off 1, h = max(0, 0.5 + 1 x 1
+        // host pick) = 1.5: felt 2 + 1 - 1.5 = 1.5. Layer 1 at 10 + 1 + 10 = 21 picks 2 (host) and 5 (21-23): 1.5.
+        const UsageProfile profile = small_profile("felt", 2, 8);
+        const sw::Trace trace = hand_trace(
+            "felt",
+            2,
+            8,
+            {{Phase::decode, 1, {{0, 1}, {2, 3}}, {}, {}, true, {}, {{0.0f, 3.0f, 1.0f}, {0.0f, 0.5f, 1.0f}}},
+             {Phase::decode, 1, {{0, 4}, {2, 5}}, {}, {}, true, {}, {{0.0f, 0.0f, 1.0f}, {0.0f, 0.0f, 1.0f}}}});
+        ScriptedPolicy policy;
+        const sw::Metrics m =
+            sw::replay(trace, profile, small_budgets(2, 8, 4, 2), policy, timed(hand_reader(), {0.5, 1.0, 0}));
+        CHECK(m.timed);
+        REQUIRE(m.layer_felt.size() == 4);
+        CHECK(m.layer_felt[0] == doctest::Approx(3.0));
+        CHECK(m.layer_felt[1] == doctest::Approx(5.5));
+        CHECK(m.layer_felt[2] == doctest::Approx(1.5));
+        CHECK(m.layer_felt[3] == doctest::Approx(1.5));
+        CHECK(m.layer_tiers[2] == tiers_of({'h', 'o'}));
+        CHECK(m.felt_ms[static_cast<std::size_t>(Phase::decode)] == doctest::Approx(11.5));
+        CHECK(m.felt_tokens[static_cast<std::size_t>(Phase::decode)] == 2);
+        CHECK(m.felt_per_token(Phase::decode) == doctest::Approx(5.75));
+        CHECK(m.felt_per_token(Phase::score) == 0.0);
+        REQUIRE(m.read_log.size() == 6);
+        CHECK(m.read_log[3].start_ms == doctest::Approx(6.0));  // the replay clock: layer 1's second read
+        CHECK(m.read_log[5].start_ms == doctest::Approx(21.0));
+        CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{6 * 4096, 0, 0, 0});
+        // Without the reader nothing of it: no felt wait, no reads.
+        ScriptedPolicy plain;
+        const sw::Metrics u = sw::replay(trace, profile, small_budgets(2, 8, 4, 2), plain, {.keep_detail = true});
+        CHECK_FALSE(u.timed);
+        CHECK(u.layer_felt.empty());
+        CHECK(u.felt_ms == std::array<double, 3>{});
+        CHECK(u.ssd_bytes == std::array<std::uint64_t, 4>{});
+        CHECK(u.layer_tiers == m.layer_tiers);
+    }
+
+    TEST_CASE("time: a demand read waits for the prefetch part in service; a join takes the prefetch's end") {
+        // One layer of 8 experts, 6 slots, floor 1; prefetch parts of 2,048 B (1.5 ms). Step 1 reads 0 and 1 (0-2,
+        // 2-4; W = 4). Tick 1 at 10 + 4 = 14 prefetches 5: parts 14-15.5, 15.5-17.
+        const UsageProfile profile = small_profile("part-wait", 1, 8);
+        const Budgets budgets = small_budgets(1, 8, 6, 1);
+        constexpr std::uint32_t f = kFirstPrefetchId;
+        const auto run = [&](const std::string& name, std::vector<Expert> second) {
+            const sw::Trace trace = hand_trace(
+                name, 1, 8, {{Phase::decode, 1, {{0, 1}}}, {Phase::decode, 1, {second}}, {Phase::decode, 1, {{0, 1}}}});
+            ScriptedPolicy policy;
+            policy.script.resize(1);
+            policy.script[0].prefetch = {{f, 0, 5}};
+            sw::Metrics m = sw::replay(trace, profile, budgets, policy, timed(hand_reader(2048)));
+            return std::make_pair(std::move(m), std::move(policy.seen));
+        };
+        {
+            // Step 2 at 14 reads 6, behind the part in service: 15.5-17.5, felt 3.5; part 2 only after it: 17.5-19.
+            const auto [m, seen] = run("part-wait", {6, 0});
+            REQUIRE(m.layer_felt.size() == 3);
+            CHECK(m.layer_felt[1] == doctest::Approx(3.5));
+            CHECK(m.layer_tiers[1] == tiers_of({'o', 'h'}));
+            const sw::ReadEnd& pf = read_of(m, f);
+            CHECK(pf.cls == sw::ByteClass::prefetch);
+            CHECK(pf.start_ms == doctest::Approx(14.0));
+            CHECK(pf.end_ms == doctest::Approx(19.0));
+            // Landed at 19, committed at step 3's begin (20 + 7.5), its Result at tick 3 with its read time.
+            REQUIRE(seen.size() == 3);
+            CHECK(seen[1].results.empty());
+            REQUIRE(seen[2].results.size() == 1);
+            CHECK(seen[2].results[0].id == f);
+            CHECK(seen[2].results[0].status == Result::Status::done);
+            CHECK(seen[2].results[0].queue_ms == doctest::Approx(0.0));
+            CHECK(seen[2].results[0].read_ms == doctest::Approx(5.0));
+            CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{3 * 4096, 0, 4096, 0});
+        }
+        {
+            // Step 2 at 14 picks 5, loading: a join, tier host, no read of its own; its unstarted part is raised and
+            // the layer waits for the prefetch's end, 17: felt 3.
+            const auto [m, seen] = run("join", {5, 0});
+            CHECK(m.layer_tiers[1] == tiers_of({'h', 'h'}));
+            CHECK(m.layer_felt[1] == doctest::Approx(3.0));
+            CHECK(m.read_log.size() == 3);  // step 1's two and the prefetch
+            CHECK(read_of(m, f).end_ms == doctest::Approx(17.0));
+            CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2 * 4096, 0, 4096, 0});
+            CHECK(m.wasted_prefetch_bytes == 0);
+        }
+    }
+
+    TEST_CASE("time: a cancel drops the unstarted parts, the part in service finishes; Tick.io at the ticks") {
+        // As above with parts of 256 B (1.0625 ms): the prefetch of 5 runs from 14, 16 parts. Step 2 picks 0 and 1,
+        // lingering: no read. Tick 2 at 20 + 4 = 24 sees parts 1-9 done (to 23.5625) and part 10 in service (to
+        // 24.625): 6 x 256 B unstarted; it cancels: part 10 finishes, 2,560 B read, all wasted (never picked). It
+        // lands after step 3's begin (24): committed at step 4's (34), its Result at tick 4.
+        const UsageProfile profile = small_profile("cancel", 1, 8);
+        constexpr std::uint32_t f = kFirstPrefetchId;
+        const sw::Trace trace = hand_trace(
+            "cancel",
+            1,
+            8,
+            {{Phase::decode, 1, {{0, 1}}},
+             {Phase::decode, 1, {{0, 1}}},
+             {Phase::decode, 1, {{0, 1}}},
+             {Phase::decode, 1, {{0, 1}}}});
+        ScriptedPolicy policy;
+        policy.script.resize(2);
+        policy.script[0].prefetch = {{f, 0, 5}};
+        policy.script[1].cancel = {f};
+        const sw::Metrics m = sw::replay(trace, profile, small_budgets(1, 8, 6, 1), policy, timed(hand_reader(256)));
+        REQUIRE(policy.seen.size() == 4);
+        CHECK(policy.seen[0].queued == std::array<std::uint64_t, 3>{});
+        CHECK(policy.seen[0].drive_rates == 1);
+        CHECK(policy.seen[1].queued == std::array<std::uint64_t, 3>{0, 0, 6 * 256});
+        CHECK(policy.seen[2].queued == std::array<std::uint64_t, 3>{});
+        const sw::ReadEnd& pf = read_of(m, f);
+        CHECK(pf.cancelled);
+        CHECK(pf.end_ms == doctest::Approx(24.625));
+        CHECK(pf.bytes == 2560);
+        CHECK(policy.seen[2].results.empty());
+        REQUIRE(policy.seen[3].results.size() == 1);  // cancelled, no bytes
+        CHECK(policy.seen[3].results[0].status == Result::Status::cancelled);
+        CHECK(policy.seen[3].results[0].bytes == 0);
+        CHECK(m.ssd_bytes[static_cast<std::size_t>(sw::ByteClass::prefetch)] == 2560);
+        CHECK(m.wasted_prefetch_bytes == 2560);
+    }
+
+    TEST_CASE("time: two drives of different rates take a layer's reads by lowest expected completion") {
+        // Drive 0: 2 ms per record, drive 1 (2,048 B per ms): 3 ms. A 2-row score step reads 0, 1, 2, 3 at 0: 0 to
+        // drive 0 (2), 1 to drive 1 (3 < 4), 2 to drive 0 (4 < 6), 3 to drive 0 (6, tied with drive 1: the lower).
+        const UsageProfile profile = small_profile("two-drives", 1, 8);
+        const sw::Trace trace = hand_trace("two-drives", 1, 8, {{Phase::score, 2, {{0, 1, 2, 3}}}});
+        sw::ReaderModel r = hand_reader();
+        r.drives.push_back({2.048e6, 1.0});
+        ScriptedPolicy policy;
+        const sw::Metrics m = sw::replay(trace, profile, small_budgets(1, 8, 6, 1), policy, timed(r));
+        REQUIRE(m.read_log.size() == 4);
+        CHECK(m.read_log[0].drives == 1u);
+        CHECK(m.read_log[0].end_ms == doctest::Approx(2.0));
+        CHECK(m.read_log[1].drives == 2u);
+        CHECK(m.read_log[1].end_ms == doctest::Approx(3.0));
+        CHECK(m.read_log[2].drives == 1u);
+        CHECK(m.read_log[2].end_ms == doctest::Approx(4.0));
+        CHECK(m.read_log[3].drives == 1u);
+        CHECK(m.read_log[3].end_ms == doctest::Approx(6.0));
+        CHECK(m.felt_ms[static_cast<std::size_t>(Phase::score)] == doctest::Approx(6.0));
+        CHECK(m.felt_tokens[static_cast<std::size_t>(Phase::score)] == 2);
+        CHECK(m.felt_per_token(Phase::score) == doctest::Approx(3.0));
+    }
+
+    TEST_CASE("time: io.fill 1, the startup fill in order from t = 0, one read per drive, a demand pick claiming one") {
+        // One layer of 8 experts, 6 slots, floor 1; the fill 2, 3, 4, 5 (fill_order: by place in the pack). Fill 2
+        // runs 0-2. Step 1 at 0 reads 0, behind it (2-4), and picks 5, loading and not yet submitted: claimed, read
+        // whole at demand priority (4-6), tier host; felt 6. Fill 3: 6-8, fill 4: 8-10. All land before step 2
+        // (10 + 6): committed there in start order, their Results at tick 2.
+        const UsageProfile profile = small_profile("fill", 1, 8);
+        constexpr std::uint32_t f = kFirstPrefetchId;
+        const sw::Trace trace = hand_trace("fill", 1, 8, {{Phase::decode, 1, {{0, 5}}}, {Phase::decode, 1, {{0, 3}}}});
+        ScriptedPolicy policy;
+        policy.fill = {{f, 0, 4}, {f + 1, 0, 2}, {f + 2, 0, 5}, {f + 3, 0, 3}};
+        sw::ReaderModel r = hand_reader();
+        r.fill = true;
+        const sw::Metrics m = sw::replay(trace, profile, small_budgets(1, 8, 6, 1), policy, timed(r));
+        CHECK(m.layer_tiers[0] == tiers_of({'o', 'h'}));
+        CHECK(m.layer_felt[0] == doctest::Approx(6.0));
+        const std::vector<std::tuple<std::uint32_t, double, double, sw::ByteClass>> want = {
+            {f + 1, 0.0, 2.0, sw::ByteClass::fill},
+            {f + 2, 4.0, 6.0, sw::ByteClass::demand},
+            {f + 3, 6.0, 8.0, sw::ByteClass::fill},
+            {f, 8.0, 10.0, sw::ByteClass::fill}};
+        for (const auto& [tag, start, end, cls] : want) {
+            CAPTURE(tag);
+            const sw::ReadEnd& e = read_of(m, tag);
+            CHECK(e.start_ms == doctest::Approx(start));
+            CHECK(e.end_ms == doctest::Approx(end));
+            CHECK(e.cls == cls);
+        }
+        REQUIRE(policy.seen.size() == 2);
+        CHECK(policy.seen[0].results.empty());
+        std::vector<std::uint32_t> ids;
+        for (const Result& x : policy.seen[1].results) {
+            ids.push_back(x.id);
+        }
+        CHECK(ids == std::vector<std::uint32_t>{f + 1, f + 3, f, f + 2});   // the fill's start order: 2, 3, 4, 5
+        CHECK(policy.seen[1].results[1].queue_ms == doctest::Approx(4.0));  // fill 3: submitted at 2, started at 6
+        CHECK(m.layer_tiers[1] == tiers_of({'h', 'h'}));
+        CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2 * 4096, 0, 0, 3 * 4096});
+        // io.fill 0: no fill reads; everything landed at step 1, its Results at tick 1.
+        ScriptedPolicy filled;
+        filled.fill = policy.fill;
+        const sw::Metrics z = sw::replay(trace, profile, small_budgets(1, 8, 6, 1), filled, timed(hand_reader()));
+        CHECK(z.layer_tiers[0] == tiers_of({'o', 'h'}));
+        CHECK(z.layer_felt[0] == doctest::Approx(2.0));
+        CHECK(filled.seen[0].results.size() == 4);
+        CHECK(z.ssd_bytes == std::array<std::uint64_t, 4>{4096, 0, 0, 0});
+    }
+
+    TEST_CASE("time: Promotions read their SSD part unless a Host copy feeds them (MXFP4), then the link's FIFO") {
+        // One layer of 8 experts, 6 slots, floor 1, Expert Cache slots of 4 KiB. Step 1 reads 0 and 1 (W = 4). Tick 1
+        // at 14 promotes 0 (its bytes lingering in the Host Cache) and 3 (none). Ticks 2, 3 at 17 and 30.
+        const UsageProfile profile = small_profile("promote", 1, 8);
+        std::vector<HandStep> steps = {
+            {Phase::decode, 1, {{0, 1}}},
+            {Phase::decode, 1, {{0, 1}}},
+            {Phase::decode, 1, {{0, 1}}},
+            {Phase::decode, 1, {{0, 1}}}};
+        steps[1].tick_ms = 17;
+        steps[2].tick_ms = 30;
+        steps[3].tick_ms = 40;
+        const sw::Trace trace = hand_trace("promote", 1, 8, steps);
+        const auto run = [&](bool mxfp4, const sw::ReaderModel& r) {
+            Budgets b = small_budgets(1, 8, 6, 1);
+            b.host.copies_feed_promotions = mxfp4;
+            ScriptedPolicy policy;
+            policy.script.resize(1);
+            policy.script[0].promote = {{1, 0, 0, -1}, {2, 0, 3, -1}};
+            sw::Metrics m = sw::replay(trace, profile, b, policy, timed(r));
+            return std::make_pair(std::move(m), std::move(policy.seen));
+        };
+        const auto at = [](const std::vector<ScriptedPolicy::Seen>& seen, std::uint32_t id) {
+            for (std::size_t t = 0; t < seen.size(); ++t) {
+                for (const Result& x : seen[t].results) {
+                    if (x.id == id) {
+                        return std::make_pair(t + 1, x);
+                    }
+                }
+            }
+            FAIL("no Result " << id);
+            throw std::logic_error("unreachable");
+        };
+        {
+            // MXFP4: 0 uploads its Host copy at once (14-18); 3 reads (14-16), then waits for the link: 18-22. Step 3
+            // begins at 17 + 4 = 21: 0 committed, its Result at tick 3; 3 at step 4 (34), tick 4.
+            const auto [m, seen] = run(true, hand_reader());
+            CHECK(m.ssd_bytes[static_cast<std::size_t>(sw::ByteClass::promotion)] == 4096);
+            const auto [t1, r1] = at(seen, 1);
+            const auto [t2, r2] = at(seen, 2);
+            CHECK(t1 == 3);
+            CHECK(r1.read_ms == 0.0f);
+            CHECK(r1.upload_ms == doctest::Approx(4.0));
+            CHECK(r1.bytes == 4096);
+            CHECK(t2 == 4);
+            CHECK(r2.read_ms == doctest::Approx(2.0));
+            CHECK(r2.upload_ms == doctest::Approx(4.0));
+        }
+        {
+            // IQ2_XS: both read: 0 at 14-16, uploads 16-20; 3 at 16-18, uploads 20-24. Ticks 3 and 4 again.
+            const auto [m, seen] = run(false, hand_reader());
+            CHECK(m.ssd_bytes[static_cast<std::size_t>(sw::ByteClass::promotion)] == 2 * 4096);
+            const auto [t1, r1] = at(seen, 1);
+            const auto [t2, r2] = at(seen, 2);
+            CHECK(t1 == 3);
+            CHECK(r1.read_ms == doctest::Approx(2.0));
+            CHECK(t2 == 4);
+            CHECK(r2.queue_ms == doctest::Approx(2.0));
+            CHECK(r2.read_ms == doctest::Approx(2.0));
+        }
+        {
+            // io.free_swaps 1: no read, no upload, no bytes: both done at 14, committed at step 2 (14), tick 2.
+            sw::ReaderModel r = hand_reader();
+            r.free_swaps = true;
+            const auto [m, seen] = run(false, r);
+            CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2 * 4096, 0, 0, 0});
+            CHECK(at(seen, 1).first == 2);
+            CHECK(at(seen, 2).first == 2);
+            CHECK(at(seen, 2).second.bytes == 0);
+            CHECK(m.felt_ms[static_cast<std::size_t>(Phase::decode)] == doctest::Approx(4.0));
+        }
+    }
+
+    TEST_CASE(
+        "time: a chunk step's wait, max(0, its reads' last landing - its begin - its cpu_ms), apart from decode") {
+        // The chunk case above: a 33-row chunk reads 0-9 at 0, back to back: the last lands at 20; its cpu_ms 5:
+        // wait 15. Then decode: step 2 (10 + 15) all host, step 3 (20 + 15) reads 0: 35-37, felt 2.
+        const UsageProfile profile = small_profile("chunk-wait", 1, 16);
+        std::vector<Expert> chunk;
+        for (std::size_t i = 0; i < 66; ++i) {
+            chunk.push_back(static_cast<Expert>(i < 64 ? i % 11 : 10));
+        }
+        std::vector<HandStep> steps = {
+            {Phase::prefill, 33, {chunk}}, {Phase::decode, 1, {{10, 12}}}, {Phase::decode, 1, {{0, 13}}}};
+        steps[0].times = {{5.0f, 0.0f, 9.0f}};
+        const sw::Trace trace = hand_trace("chunk-wait", 1, 16, steps);
+        ScriptedPolicy policy;
+        constexpr std::uint32_t f = kFirstPrefetchId;
+        policy.fill = {{f, 0, 10}, {f + 1, 0, 11}, {f + 2, 0, 12}, {f + 3, 0, 13}};
+        const sw::Metrics m = sw::replay(trace, profile, small_budgets(1, 16, 6, 2), policy, timed(hand_reader()));
+        CHECK(m.chunks == 1);
+        CHECK(m.chunk_wait_ms == doctest::Approx(15.0));
+        REQUIRE(m.layer_felt.size() == 3);
+        CHECK(m.layer_felt[0] == 0.0);
+        CHECK(m.layer_felt[2] == doctest::Approx(2.0));
+        CHECK(m.felt_ms == std::array<double, 3>{0.0, 2.0, 0.0});
+        CHECK(m.felt_tokens == std::array<std::uint64_t, 3>{0, 2, 0});
+        CHECK(m.read_log.size() == 11);
+        CHECK(m.ssd_bytes[0] == 11 * 4096);
+    }
+
+    TEST_CASE("time: SSD bytes by class and wasted prefetch bytes on one trace") {
+        // One layer of 8 experts, 6 slots, floor 1, io.fill 1 with 2 (0-2). Step 1 reads 0, 1 (2-4, 4-6; W 6). Tick 1
+        // at 16 promotes 3 (16-18) and prefetches 5 and 6 (after it). Step 2 at 16 joins 6 (raised: 18-20), 5 runs
+        // 20-22. Tick 3 Host-evicts 5, never picked: its 4,096 B wasted; 6 was picked by the join.
+        const UsageProfile profile = small_profile("bytes", 1, 8);
+        constexpr std::uint32_t f = kFirstPrefetchId;
+        const sw::Trace trace = hand_trace(
+            "bytes",
+            1,
+            8,
+            {{Phase::decode, 1, {{0, 1}}},
+             {Phase::decode, 1, {{6, 0}}},
+             {Phase::decode, 1, {{0, 1}}},
+             {Phase::decode, 1, {{0, 1}}}});
+        ScriptedPolicy policy;
+        policy.fill = {{f, 0, 2}};
+        policy.script.resize(3);
+        policy.script[0].promote = {{1, 0, 3, -1}};
+        policy.script[0].prefetch = {{f + 1, 0, 5}, {f + 2, 0, 6}};
+        policy.script[2].host_evict = {{0, 5}};
+        sw::ReaderModel r = hand_reader();
+        r.fill = true;
+        const sw::Metrics m = sw::replay(trace, profile, small_budgets(1, 8, 6, 1), policy, timed(r));
+        CHECK(m.layer_tiers[1] == tiers_of({'h', 'h'}));
+        CHECK(read_of(m, f + 2).end_ms == doctest::Approx(20.0));
+        CHECK(read_of(m, f + 1).end_ms == doctest::Approx(22.0));
+        CHECK(m.ssd_bytes == std::array<std::uint64_t, 4>{2 * 4096, 4096, 2 * 4096, 4096});
+        CHECK(m.wasted_prefetch_bytes == 4096);
+        CHECK(m.host_evictions == 1);
+    }
+
+    TEST_CASE("categories: --trace CATEGORY:PATH, the all row first, pooled values ratios of pooled sums") {
+        CHECK(sw::parse_trace_arg("a:/x/y.trace").category == "a");
+        CHECK(sw::parse_trace_arg("a:/x/y.trace").path == fs::path("/x/y.trace"));
+        CHECK(sw::parse_trace_arg("/x/y:z.trace").path == fs::path("/x/y:z.trace"));
+        CHECK(sw::parse_trace_arg("/x/y:z.trace").category == "y:z");
+        CHECK(sw::parse_trace_arg("dir/t.trace").category == "t");
+        const auto names = [](const std::vector<sw::Category>& c) {
+            std::vector<std::pair<std::string, std::vector<std::size_t>>> out;
+            for (const sw::Category& x : c) {
+                out.emplace_back(x.name, x.traces);
+            }
+            return out;
+        };
+        using N = std::vector<std::pair<std::string, std::vector<std::size_t>>>;
+        CHECK(names(sw::categories(std::vector<std::string>{"x"})) == N{{"all", {0}}});
+        CHECK(
+            names(sw::categories(std::vector<std::string>{"b", "a", "b"})) ==
+            N{{"all", {0, 1, 2}}, {"b", {0, 2}}, {"a", {1}}});
+
+        // Trace A: one decode step reading 0 and 1 (felt 4). Trace B: the same, then 2 and lingering 0 (felt 2).
+        // Pooled: 10 ms over 3 tokens, not the mean of 4 and 3.
+        const UsageProfile profile = small_profile("pool", 1, 8);
+        const sw::Trace a = hand_trace("pool-a", 1, 8, {{Phase::decode, 1, {{0, 1}}}});
+        const sw::Trace b = hand_trace("pool-b", 1, 8, {{Phase::decode, 1, {{0, 1}}}, {Phase::decode, 1, {{2, 0}}}});
+        ScriptedPolicy pa, pb;
+        const std::vector<sw::Metrics> m = {
+            sw::replay(a, profile, small_budgets(1, 8, 6, 1), pa, timed(hand_reader())),
+            sw::replay(b, profile, small_budgets(1, 8, 6, 1), pb, timed(hand_reader()))};
+        CHECK(m[0].felt_per_token(Phase::decode) == doctest::Approx(4.0));
+        CHECK(m[1].felt_per_token(Phase::decode) == doctest::Approx(3.0));
+        const std::vector<sw::Category> cats = sw::categories(std::vector<std::string>{"A", "B"});
+        REQUIRE(cats.size() == 3);
+        CHECK(names(cats) == N{{"all", {0, 1}}, {"A", {0}}, {"B", {1}}});
+        const sw::Metrics all = sw::pool(m);
+        CHECK(all.tokens == 3);
+        CHECK(all.picks == 6);
+        CHECK(all.ticks == 3);
+        CHECK(all.tier_picks == std::array<std::uint64_t, 4>{0, 1, 5, 0});
+        CHECK(all.felt_per_token(Phase::decode) == doctest::Approx(10.0 / 3));
+        CHECK(all.ssd_bytes[0] == 5 * 4096);
+        CHECK(all.ssd_per_token(sw::ByteClass::demand) == doctest::Approx(5.0 * 4096 / 3));
+        CHECK(all.layer_decode_picks == std::vector<std::uint64_t>{6});
+        CHECK(all.timed);
+        CHECK(all.read_log.empty());
+        const sw::Metrics only_b = sw::pool(std::span<const sw::Metrics>(m).subspan(1));
+        CHECK(only_b.felt_per_token(Phase::decode) == doctest::Approx(3.0));
+        CHECK(only_b.read_log.size() == m[1].read_log.size());  // one replay: itself
+        CHECK_THROWS_AS(sw::pool({}), std::invalid_argument);
     }
 
     TEST_CASE("recorded: each capped scenario's tiers, transients and Decisions are the trace's") {

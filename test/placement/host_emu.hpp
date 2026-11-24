@@ -3,11 +3,13 @@
 // The sweep's emulated Host Cache and MOE route (docs/PERF.md § Placement sweep): src/hostcache/host_cache.cpp's
 // slot states, reuse order and Decisions, and src/moe/moe_step.cpp's split, leases, waves, chain heads and stream
 // slots, transcribed with strata_oracle.py's HostCacheEmu and MoeRoute as the map (same structure, so a recorded-mode
-// mismatch points at one rule). No pins, no reader: a load lands when the replay commits it.
+// mismatch points at one rule). No pins. A load commits once landed: by the emulated reader (reader_emu.hpp), or all
+// at the next commit without it.
 
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <unordered_set>
@@ -31,6 +33,10 @@ public:
     SlotState state(std::uint32_t s) const { return state_[s]; }
     bool lingering(std::uint32_t s) const { return state_[s] == SlotState::free && expert_of_[s] >= 0; }
     std::span<const float> heat() const { return heat_; }
+    std::uint64_t slot_bytes(std::uint16_t layer, Expert e) const { return classes_[class_of(layer, e)].slot_bytes; }
+    // Whether (layer, e)'s Host slot holds its bytes: resident, a read transient, or lingering; not loading.
+    bool holds_bytes(std::uint16_t layer, Expert e) const;
+    std::optional<std::uint32_t> loading_id(std::uint32_t s) const;  // the load filling slot s
 
     // The slot holding (layer, e): resident, transient, lingering or loading; -1: none.
     std::int32_t find(std::uint16_t layer, Expert e) const;
@@ -54,8 +60,22 @@ public:
     // Each load to the first never-used slot of its class at or above max(floor, never_used); one without a slot, or
     // of an expert already mapped, gets a cancelled Result at the next commit.
     void start_fill(std::span<const Prefetch> loads);
-    // Emulated: every pending load lands (done, or cancelled when cancelled), then the take-backs, then the rejected.
+    struct Started {  // a load that reads (not a take-back)
+        std::uint32_t id;
+        ExpertRef ref;
+        std::uint64_t bytes;
+    };
+    std::vector<Started> take_started();  // the loads started since the last call, in start order
+    // A load's read ended: status done or cancelled, with the bytes it read and its times.
+    void land(std::uint32_t id, Result::Status status, std::uint64_t read_bytes, float queue_ms, float read_ms);
+    void land_all();  // every pending load that reads lands done (no reader)
+    // Emulated: the landed loads in start order (done, or cancelled when cancelled), then the take-backs, then the
+    // rejected.
     std::vector<Result> commit();
+    // A pick of slot s (host tier, a join included): its prefetched bytes are not wasted.
+    void picked(std::uint32_t s) { waste_[s] = 0; }
+    // Prefetched bytes Host-evicted, or read by a cancelled load, before any pick (fill loads not counted).
+    std::uint64_t wasted() const { return wasted_; }
     // Recorded: the load of r.id ends with r's status; false when no pending or rejected load has that id.
     bool commit_recorded(const Result& r);
 
@@ -69,7 +89,10 @@ private:
     };
     struct Load {
         std::uint32_t id, slot;
-        bool live = true, joined = false;
+        bool live = true, joined = false, landed = false;
+        Result::Status status = Result::Status::done;
+        std::uint64_t read_bytes = 0;
+        float queue_ms = 0, read_ms = 0;
     };
     enum List : std::uint8_t { none, freed, lingering_list };
 
@@ -89,7 +112,7 @@ private:
     std::int32_t take_reusable(std::size_t c);
     void prefetch(const Prefetch&);
     void cancel(std::uint32_t id);
-    void start_load(std::uint32_t s, std::uint32_t id);
+    void start_load(std::uint32_t s, std::uint32_t id, bool reads);
     void finish(Load& l, Result::Status status, std::uint64_t bytes, std::vector<Result>* out);
     void compact();
     Result rejected_result(std::uint32_t id) const { return {id, Result::Status::cancelled, 0, 0.0f, 0.0f, 0.0f}; }
@@ -112,6 +135,9 @@ private:
     std::vector<Result> rejected_;
     std::unordered_set<std::uint32_t> rejected_ids_;
     std::vector<float> heat_;
+    std::vector<Started> started_;
+    std::vector<std::uint8_t> waste_;  // per slot: a prefetch's bytes, not yet picked
+    std::uint64_t wasted_ = 0;
     bool leased_any_ = false, fill_started_ = false;
 };
 
@@ -132,6 +158,15 @@ public:
         std::uint32_t rows,
         std::vector<Tier>& tiers);
     std::uint32_t offline_distinct() const { return offline_distinct_; }  // of the last layer step
+    struct Read {  // a demand read of the last layer step: a lease or wave read, or a join of a loading slot
+        std::uint16_t layer;
+        Expert expert;
+        std::uint64_t bytes;
+        std::optional<std::uint32_t> join;  // the joined load's id
+    };
+    std::span<const Read> reads() const { return reads_; }    // leases, then waves, then joins
+    std::uint32_t joins() const { return joins_; }            // distinct experts joined
+    std::uint32_t host_picks() const { return host_picks_; }  // picks of tier host, joins not counted
 
 private:
     struct Split {
@@ -158,7 +193,9 @@ private:
     std::vector<std::uint32_t> seen_;
     std::uint32_t stamp_ = 0;
     std::vector<Expert> distinct_;
-    std::uint32_t offline_distinct_ = 0;
+    std::uint32_t offline_distinct_ = 0, joins_ = 0, host_picks_ = 0;
+    std::vector<Read> reads_;
+    void read(std::uint16_t layer, Expert e);
 };
 
 // MOE's fill order (src/moe/host_fill.cpp): bands of 256 loads, each sorted by the record's place in the Host Pack

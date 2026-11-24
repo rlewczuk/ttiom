@@ -12,11 +12,13 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <variant>
 #include <vector>
 
 #include "host_emu.hpp"
+#include "reader_emu.hpp"
 #include "ttiom/placement/policy.hpp"
 #include "ttiom/placement/strata_policy.hpp"
 #include "ttiom/placement/usage_profile.hpp"
@@ -112,6 +114,18 @@ struct Queued {
     double finish_ms;
 };
 
+struct Upload {  // a Promotion through the link (the time model): committed at the first step at or after finish
+    double finish_ms;
+    Result result;
+};
+
+struct Ready {  // a Promotion's SSD part read, or none needed: its upload may start
+    std::uint32_t id;
+    double ready_ms, submit_ms, start_ms;
+};
+
+constexpr std::uint32_t kDecodeRows = 32;  // a step of more rows is a chunk step (MoeRoute's)
+
 bool same_decisions(const Decisions& a, const Decisions& b) {
     return a.promote == b.promote && a.evict == b.evict && a.prefetch == b.prefetch && a.cancel == b.cancel &&
            a.admit == b.admit && a.host_evict == b.host_evict && a.release == b.release && a.tail_set == b.tail_set &&
@@ -162,6 +176,9 @@ public:
                 budgets.host, budgets.layers, budgets.experts, profile_heat(profile, options_.heat_scale));
             route_ = std::make_unique<MoeRoute>(*host_, budgets.host.classes[0].reserve_floor, budgets.experts);
             host_->start_fill(fill_order(placement.host_loads, budgets.experts));
+            if (options_.model == CacheModel::emulated && options_.reader) {
+                start_reader(*options_.reader);
+            }
         }
     }
 
@@ -174,7 +191,11 @@ public:
             }
             for (const TraceStep& s : seg.steps) {
                 if (options_.model == CacheModel::emulated) {
-                    commit_emulated(s.begin_ms, s.phase);
+                    const double begin = s.begin_ms + w_;
+                    if (reader_) {
+                        collect(begin);
+                    }
+                    commit_emulated(begin, s.phase);
                     land_host_loads(s);
                 }
                 step(s);
@@ -183,10 +204,114 @@ public:
                 break;
             }
         }
+        if (reader_) {
+            collect(end_ms_);  // the reads that ended by the replay's end
+            m_.ssd_bytes = reader_->bytes();
+            m_.wasted_prefetch_bytes = host_->wasted();
+        }
         return std::move(m_);
     }
 
 private:
+    // The fill from t = 0, as many reads in flight as drives (fill_run's lanes); io.fill 0: all landed at once.
+    void start_reader(const ReaderModel& rm) {
+        reader_ = std::make_unique<ReaderEmu>(rm.drives);
+        m_.timed = true;
+        for (const DriveModel& d : rm.drives) {
+            rates_.push_back(d.rate_bps);
+        }
+        const std::vector<HostEmu::Started> fill = host_->take_started();
+        if (!rm.fill) {
+            host_->land_all();
+            return;
+        }
+        std::vector<std::pair<std::uint32_t, std::uint64_t>> reads;
+        reads.reserve(fill.size());
+        for (const HostEmu::Started& f : fill) {
+            reads.emplace_back(f.id, f.bytes);
+        }
+        reader_->start_fill(0, reads, rm.drives.size(), rm.part_bytes);
+    }
+
+    // The reads that ended by t: Host loads land, Promotions' SSD parts go to the link.
+    void collect(double t) {
+        for (const ReadEnd& e : reader_->advance(t)) {
+            if (options_.keep_detail) {
+                m_.read_log.push_back(e);
+            }
+            if (e.tag == ReaderEmu::kNoTag) {
+                continue;
+            }
+            if (e.tag >= kFirstPrefetchId) {
+                host_->land(
+                    e.tag,
+                    e.cancelled ? Result::Status::cancelled : Result::Status::done,
+                    e.bytes,
+                    static_cast<float>(e.start_ms - e.submit_ms),
+                    static_cast<float>(e.end_ms - e.start_ms));
+            } else {
+                ready_.push_back({e.tag, e.end_ms, e.submit_ms, e.start_ms});
+            }
+        }
+        // One link FIFO, in the order the uploads may start; all of them are ready by t.
+        std::stable_sort(
+            ready_.begin(), ready_.end(), [](const Ready& a, const Ready& b) { return a.ready_ms < b.ready_ms; });
+        for (const Ready& x : ready_) {
+            const std::uint64_t bytes = budgets_.cards[0].slot_bytes.at(known_.at(x.id).layer);
+            const double up = static_cast<double>(bytes) / options_.reader->link_bps * 1e3;
+            const double start = std::max(x.ready_ms, link_free_);
+            link_free_ = start + up;
+            uploads_.push_back(
+                {link_free_,
+                 {x.id,
+                  Result::Status::done,
+                  bytes,
+                  static_cast<float>(x.start_ms - x.submit_ms),
+                  static_cast<float>(x.ready_ms - x.start_ms),
+                  static_cast<float>(up)}});
+        }
+        ready_.clear();
+    }
+
+    // A Promotion decided at t: its SSD part through the reader unless a Host copy feeds it (MXFP4 with the bytes
+    // in RAM), then the upload; io.free_swaps: done at t.
+    void promote_timed(const Promotion& p, double t) {
+        const ReaderModel& rm = *options_.reader;
+        if (rm.free_swaps) {
+            uploads_.push_back({t, {p.id, Result::Status::done, 0, 0.0f, 0.0f, 0.0f}});
+            return;
+        }
+        if (budgets_.host.copies_feed_promotions && host_->holds_bytes(p.layer, p.expert)) {
+            ready_.push_back({p.id, t, t, t});
+            return;
+        }
+        reader_->submit(
+            t, budgets_.cards[0].slot_bytes.at(p.layer), ByteClass::promotion, rm.promotion_part_bytes, p.id);
+    }
+
+    // When a demand read submitted at t lands: a join claims the load's read (raised, or a fill read not yet
+    // submitted read whole); a load not in flight (a take-back, or already read) adds nothing.
+    double land_of(const MoeRoute::Read& rd, double t) {
+        if (rd.join) {
+            const std::optional<std::uint32_t> ticket = reader_->claim(*rd.join, t);
+            return ticket ? reader_->demand_end(*ticket) : t;
+        }
+        return reader_->demand_end(reader_->submit(t, rd.bytes, ByteClass::demand));
+    }
+
+    // A layer's felt wait at t_start (replay clock): max(0, t_land - t_start + b n_off - h).
+    double felt(const StepRecord& rec, double t_start) {
+        double t_land = t_start;
+        for (const MoeRoute::Read& rd : route_->reads()) {
+            t_land = std::max(t_land, land_of(rd, t_start));
+        }
+        const ColdFit& c = options_.cold;
+        const double n_off = route_->offline_distinct() + route_->joins();
+        const double device = (rec.flags & 2) != 0 && std::isfinite(rec.timing.device_ms) ? rec.timing.device_ms : 0.0;
+        const double h = std::max(device, c.a + c.b * route_->host_picks());
+        end_ms_ = std::max(end_ms_, t_land);
+        return std::max(0.0, t_land - t_start + c.b * n_off - h);
+    }
     void submit(std::uint32_t id, double at_ms) {
         const IoModel& io = options_.io;
         const double mib = static_cast<double>(budgets_.cards[0].slot_bytes.at(known_.at(id).layer)) / 1048576.0;
@@ -233,12 +358,22 @@ private:
             const std::uint64_t bytes = budgets_.cards[0].slot_bytes.at(known_.at(id).layer);
             results_.push_back({id, Result::Status::done, bytes, 0.0f, 0.0f, 0.0f});
         }
+        while (!uploads_.empty() && uploads_.front().finish_ms <= begin_ms) {  // the time model's Promotions
+            make_resident(uploads_.front().result.id, phase != Phase::prefill);
+            results_.push_back(uploads_.front().result);
+            uploads_.pop_front();
+        }
     }
 
-    // The one rule of when a Host load (fill, prefetch) lands: here every load submitted before step s lands at its
-    // begin, after the Expert Cache's commit, its Result to the next tick. REPLAY-TIMING replaces it with the reader.
+    // When a Host load (fill, prefetch) lands: with the reader, when its read ends (collect); without, every load
+    // submitted before step s lands at its begin. Either commits at the begin, after the Expert Cache's commit, its
+    // Result to the next tick.
     void land_host_loads(const TraceStep& /*s*/) {
         if (host_) {
+            if (!reader_) {
+                host_->land_all();
+                (void)host_->take_started();
+            }
             const std::vector<Result> h = host_->commit();
             results_.insert(results_.end(), h.begin(), h.end());
         }
@@ -275,6 +410,10 @@ private:
             ++m_.decode_steps;
         }
         const bool ticking = ticks(s);
+        const bool timed = reader_ != nullptr;
+        const bool chunk = s.tokens > kDecodeRows;
+        double elapsed = 0, cpu = 0;  // the step's timed layer_ms so far; a chunk's cpu_ms
+        chunk_reads_.clear();
         for (const StepRecord& rec : s.layers) {
             const std::size_t row = std::size_t{rec.layer} * budgets_.experts;
             on_device_.assign(rec.experts.size(), 0);
@@ -308,8 +447,45 @@ private:
             if (host_) {
                 view.tiers = route(rec, row, ticking);
             }
+            if (timed) {
+                const bool has_times = (rec.flags & 2) != 0;
+                if (chunk) {
+                    const std::span<const MoeRoute::Read> r = route_->reads();
+                    chunk_reads_.insert(chunk_reads_.end(), r.begin(), r.end());
+                    cpu += has_times && std::isfinite(rec.timing.cpu_ms) ? rec.timing.cpu_ms : 0.0;
+                } else {
+                    const double f = felt(rec, s.begin_ms + elapsed + w_);
+                    w_ += f;
+                    m_.felt_ms[static_cast<std::size_t>(s.phase)] += f;
+                    if (options_.keep_detail) {
+                        m_.layer_felt.push_back(f);
+                    }
+                }
+                if (chunk && options_.keep_detail) {
+                    m_.layer_felt.push_back(0.0);
+                }
+                elapsed += has_times && std::isfinite(rec.timing.layer_ms) ? rec.timing.layer_ms : 0.0;
+            }
             policy_.observe(view);
         }
+        if (timed && chunk) {  // its distinct Offline reads at its begin, in file order (layer-major)
+            std::stable_sort(chunk_reads_.begin(), chunk_reads_.end(), [](const auto& a, const auto& b) {
+                return std::tie(a.layer, a.expert) < std::tie(b.layer, b.expert);
+            });
+            const double begin = s.begin_ms + w_;
+            double last = begin;
+            for (const MoeRoute::Read& rd : chunk_reads_) {
+                last = std::max(last, land_of(rd, begin));
+            }
+            const double wait = std::max(0.0, last - begin - cpu);
+            end_ms_ = std::max(end_ms_, last);
+            w_ += wait;
+            m_.chunk_wait_ms += wait;
+            ++m_.chunks;
+        } else if (timed) {
+            m_.felt_tokens[static_cast<std::size_t>(s.phase)] += s.tokens;
+        }
+        end_ms_ = std::max(end_ms_, s.begin_ms + elapsed + w_);
         if (host_ && !ticking) {  // a step that does not tick releases its transients without the Policy
             Decisions d;
             d.release = host_->transients();
@@ -369,10 +545,16 @@ private:
         ++m_.ticks;
         Tick t = rec.view();
         const bool recorded = options_.model == CacheModel::recorded;
+        const double t_tick = ms_of(rec.t_ns) + w_;  // the replay clock
         if (!recorded) {
             t.results = results_;
-            if (host_) {
-                t.io = {};  // the replay's own I/O state: no time model yet (REPLAY-TIMING fills it)
+            if (reader_) {
+                end_ms_ = std::max(end_ms_, t_tick);
+                reader_->run(t_tick);
+                t.io.queued = reader_->queued();
+                t.io.drive_rate_bps = rates_;
+            } else if (host_) {
+                t.io = {};  // the replay's own I/O state: none without the reader
             }
         } else if (host_ && !seg.all_results.empty()) {
             t.results = seg.all_results;
@@ -406,7 +588,9 @@ private:
             if (options_.keep_promotions) {
                 m_.decided.emplace_back(r, p);
             }
-            if (options_.model == CacheModel::emulated) {
+            if (reader_) {
+                promote_timed(p, t_tick);
+            } else if (options_.model == CacheModel::emulated) {
                 submit(p.id, ms_of(rec.t_ns));
             }
         }
@@ -421,6 +605,16 @@ private:
                 host_->apply(d);
             }
             host_->set_heat(policy_.heat());
+        }
+        if (reader_) {  // the Prefetches' reads, then the cancels of Host loads
+            for (const HostEmu::Started& st : host_->take_started()) {
+                reader_->submit(t_tick, st.bytes, ByteClass::prefetch, options_.reader->part_bytes, st.id);
+            }
+            for (const std::uint32_t id : d.cancel) {
+                if (id >= kFirstPrefetchId) {
+                    reader_->cancel_tag(id, t_tick);
+                }
+            }
         }
         if (options_.keep_detail) {
             m_.tick_log.push_back({{t.transients.begin(), t.transients.end()}, d});
@@ -447,6 +641,15 @@ private:
     std::unique_ptr<MoeRoute> route_;
     std::vector<std::uint8_t> skip_;
     std::vector<Tier> tiers_;
+    // The time model (Options::reader, emulated with Host classes).
+    std::unique_ptr<ReaderEmu> reader_;
+    std::vector<double> rates_;
+    double w_ = 0;       // felt wait so far: replay clock - trace clock
+    double end_ms_ = 0;  // the replay clock's latest time: step ends, landings, ticks
+    std::vector<Ready> ready_;
+    std::deque<Upload> uploads_;
+    double link_free_ = 0;
+    std::vector<MoeRoute::Read> chunk_reads_;
 };
 
 }  // namespace
@@ -500,7 +703,15 @@ namespace {
 
 const std::vector<std::string> kStrataKeys = {"heat_scale", "decay", "decay_tokens", "margin", "bonus", "max_inflight"};
 const std::vector<std::string> kSweepKeys = {
-    "prefill.chunk_tokens", "cache.reserve_mib", "host.bytes", "host.form", "host.reserve_floor"};
+    "prefill.chunk_tokens",
+    "cache.reserve_mib",
+    "host.bytes",
+    "host.form",
+    "host.reserve_floor",
+    "io.drives",
+    "io.link_gbps",
+    "io.free_swaps",
+    "io.fill"};
 
 bool is_strata(const std::string& k) {
     return std::find(kStrataKeys.begin(), kStrataKeys.end(), k) != kStrataKeys.end();
@@ -544,8 +755,27 @@ void check(const std::string& k, const nlohmann::json& v) {
         }
         return;
     }
+    if (k == "io.drives") {
+        if (!v.is_string()) {
+            throw std::invalid_argument("sweep: io.drives takes RATE_GBPS:LATENCY_MS joined by +, not " + v.dump());
+        }
+        (void)parse_drives(v.get<std::string>());
+        return;
+    }
     const bool number = v.is_number();
     const double x = number ? v.get<double>() : 0;
+    if (k == "io.link_gbps") {
+        if (!number || !(x > 0) || !std::isfinite(x)) {
+            throw std::invalid_argument("sweep: io.link_gbps takes a number above 0, not " + v.dump());
+        }
+        return;
+    }
+    if (k == "io.free_swaps" || k == "io.fill") {
+        if (!number || (x != 0 && x != 1)) {
+            throw std::invalid_argument("sweep: " + k + " takes 0 or 1, not " + v.dump());
+        }
+        return;
+    }
     // The whole numbers are read as integers: at most 2^53 (exact in a double), host.reserve_floor a uint32.
     const double most = k == "host.reserve_floor" ? 4294967295.0 : 9007199254740992.0;
     const bool ok = k == "cache.reserve_mib" ? number && x >= 0 : number && x >= 1 && x <= most && x == std::floor(x);
@@ -559,6 +789,59 @@ void check(const std::string& k, const nlohmann::json& v) {
 }
 
 }  // namespace
+
+std::vector<DriveModel> parse_drives(const std::string& text) {
+    const auto refuse = [&] {
+        throw std::invalid_argument(
+            "sweep: io.drives takes RATE_GBPS:LATENCY_MS joined by +, each above 0, not \"" + text + "\"");
+    };
+    std::vector<DriveModel> out;
+    std::size_t at = 0;
+    while (true) {
+        const std::size_t plus = text.find('+', at);
+        const std::string one = text.substr(at, plus == std::string::npos ? std::string::npos : plus - at);
+        const std::size_t colon = one.find(':');
+        if (colon == std::string::npos) {
+            refuse();
+        }
+        double rate = 0, latency = 0;
+        try {
+            std::size_t used_rate = 0, used_latency = 0;
+            rate = std::stod(one.substr(0, colon), &used_rate);
+            latency = std::stod(one.substr(colon + 1), &used_latency);
+            if (used_rate != colon || used_latency != one.size() - colon - 1) {
+                refuse();
+            }
+        } catch (const std::logic_error&) {
+            refuse();
+        }
+        if (!(rate > 0) || !(latency > 0) || !std::isfinite(rate) || !std::isfinite(latency)) {
+            refuse();
+        }
+        out.push_back({rate * 1e9, latency});
+        if (plus == std::string::npos) {
+            break;
+        }
+        at = plus + 1;
+    }
+    return out;
+}
+
+ReaderModel reader_of(const Settings& row) {
+    ReaderModel r;
+    const auto it = row.find("io.drives");
+    r.drives = parse_drives(it == row.end() ? std::string(kDefaultDrives) : it->second.get<std::string>());
+    if (const auto l = row.find("io.link_gbps"); l != row.end()) {
+        r.link_bps = l->second.get<double>() * 1e9;
+    }
+    if (const auto f = row.find("io.free_swaps"); f != row.end()) {
+        r.free_swaps = f->second.get<double>() == 1;
+    }
+    if (const auto f = row.find("io.fill"); f != row.end()) {
+        r.fill = f->second.get<double>() == 1;
+    }
+    return r;
+}
 
 std::pair<std::string, nlohmann::json> parse_setting(const std::string& kv) {
     const std::size_t eq = kv.find('=');
@@ -708,6 +991,96 @@ ColdFit fit_cold(const Trace& trace) {
         fit.a = (sy - fit.b * sx) / n;
     }
     return fit;
+}
+
+TraceArg parse_trace_arg(const std::string& arg) {
+    const std::size_t colon = arg.find(':');
+    if (colon != std::string::npos && colon > 0 && arg.substr(0, colon).find('/') == std::string::npos) {
+        return {arg.substr(0, colon), arg.substr(colon + 1)};
+    }
+    const std::filesystem::path p(arg);
+    return {p.stem().string(), p};
+}
+
+Metrics pool(std::span<const Metrics> all) {
+    if (all.empty()) {
+        throw std::invalid_argument("sweep: pool of no replays");
+    }
+    if (all.size() == 1) {
+        return all[0];
+    }
+    Metrics m;
+    m.slots = all[0].slots;
+    m.layer_decode_picks.assign(all[0].layer_decode_picks.size(), 0);
+    m.layer_decode_hot.assign(all[0].layer_decode_hot.size(), 0);
+    const auto add = [](auto& to, const auto& from) {
+        for (std::size_t i = 0; i < to.size() && i < from.size(); ++i) {
+            to[i] += from[i];
+        }
+    };
+    for (const Metrics& x : all) {
+        m.picks += x.picks;
+        m.hot += x.hot;
+        m.decode_picks += x.decode_picks;
+        m.decode_hot += x.decode_hot;
+        m.tokens += x.tokens;
+        m.decode_tokens += x.decode_tokens;
+        m.decode_steps += x.decode_steps;
+        m.promotions += x.promotions;
+        m.decode_promotions += x.decode_promotions;
+        m.evictions += x.evictions;
+        m.decode_evictions += x.decode_evictions;
+        add(m.layer_decode_picks, x.layer_decode_picks);
+        add(m.layer_decode_hot, x.layer_decode_hot);
+        m.compared += x.compared;
+        m.mismatches += x.mismatches;
+        m.decode_compared += x.decode_compared;
+        m.decode_mismatches += x.decode_mismatches;
+        m.ticks += x.ticks;
+        m.diverged_tick = std::max(m.diverged_tick, x.diverged_tick);
+        m.host = m.host || x.host;
+        m.coded_form = m.coded_form || x.coded_form;
+        add(m.tier_picks, x.tier_picks);
+        add(m.decode_tier_picks, x.decode_tier_picks);
+        m.decode_layer_steps += x.decode_layer_steps;
+        m.decode_offline_distinct += x.decode_offline_distinct;
+        m.admissions += x.admissions;
+        m.host_evictions += x.host_evictions;
+        m.decode_weight += x.decode_weight;
+        m.decode_device_weight += x.decode_device_weight;
+        m.decode_skipped_weight += x.decode_skipped_weight;
+        m.tier_compared += x.tier_compared;
+        m.tier_mismatches += x.tier_mismatches;
+        m.transients_compared += x.transients_compared;
+        m.transients_mismatches += x.transients_mismatches;
+        m.timed = m.timed || x.timed;
+        add(m.felt_ms, x.felt_ms);
+        add(m.felt_tokens, x.felt_tokens);
+        m.chunk_wait_ms += x.chunk_wait_ms;
+        m.chunks += x.chunks;
+        add(m.ssd_bytes, x.ssd_bytes);
+        m.wasted_prefetch_bytes += x.wasted_prefetch_bytes;
+    }
+    return m;
+}
+
+std::vector<Category> categories(std::span<const std::string> names) {
+    std::vector<Category> out{{"all", {}}};
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        out[0].traces.push_back(i);
+    }
+    if (names.size() < 2) {
+        return out;
+    }
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        const auto it = std::find_if(out.begin() + 1, out.end(), [&](const Category& c) { return c.name == names[i]; });
+        if (it == out.end()) {
+            out.push_back({names[i], {i}});
+        } else {
+            it->traces.push_back(i);
+        }
+    }
+    return out;
 }
 
 }  // namespace ttiom::placement::sweep

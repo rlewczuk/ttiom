@@ -12,6 +12,7 @@
 #include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -63,6 +64,43 @@ struct IoModel {
     double ms_per_mib = 0;
 };
 
+// The emulated reader's drives and link (io.* keys; docs/PERF.md § Placement sweep): each drive one server, a read
+// or part taking latency_ms + bytes / rate_bps.
+struct DriveModel {
+    double rate_bps;
+    double latency_ms;
+};
+// The fit to the /v/data1 660p's queue-depth-1 rows (docs/PERF.md § Placement sweep, Drive fit).
+inline constexpr const char* kDefaultDrives = "1.47:1.73";
+struct ReaderModel {
+    std::vector<DriveModel> drives;
+    double link_bps = 6.5e9;                         // io.link_gbps: the Promotions' upload FIFO
+    bool free_swaps = false;                         // io.free_swaps: Promotions read and upload nothing
+    bool fill = false;                               // io.fill: the startup fill through the reader from t = 0
+    std::uint64_t part_bytes = 4'194'304;            // prefetch and fill parts
+    std::uint64_t promotion_part_bytes = 4'177'920;  // 60 staging units (docs/architecture.md § 10.4)
+};
+enum class ByteClass : std::uint8_t { demand, promotion, prefetch, fill };
+
+struct ReadEnd {  // one read of the emulated reader (reader_emu.hpp)
+    std::uint32_t ticket, tag;
+    ByteClass cls;
+    double submit_ms, start_ms, end_ms;  // start: its first part's; the end when none started
+    std::uint64_t bytes;                 // of its completed parts
+    std::uint32_t drives;                // bit d: a part ran on drive d
+    bool cancelled;
+};
+
+// "RATE_GBPS:LATENCY_MS" per drive, joined by '+', each > 0; std::invalid_argument naming io.drives otherwise.
+std::vector<DriveModel> parse_drives(const std::string&);
+
+// Decode cpu_ms per (step, layer) as a + b x the layer's Cold picks, least squares over the
+// trace's decode and score records with timings.
+struct ColdFit {
+    double a = 0, b = 0;
+    std::uint64_t n = 0;
+};
+
 // recorded: residency and Results from the trace: the Results of tick R are committed
 // before the first step after tick R - 1 (the oracle's rule). Valid only while the replay
 // decides the trace's Promotions; it stops at the first tick that decides otherwise.
@@ -80,7 +118,12 @@ struct Options {
     IoModel io{};
     double heat_scale = 512.0;  // the Host Cache's first heat copy: profile_heat at it (the Config overload: its own)
     bool keep_promotions = false;  // fill Metrics::decided
-    bool keep_detail = false;      // fill Metrics::layer_tiers and tick_log
+    bool keep_detail = false;      // fill Metrics::layer_tiers, tick_log, layer_felt and read_log
+    // The time model (emulated mode with Host classes only; ignored otherwise): the emulated reader, Promotions
+    // through it and the link, the startup fill (io.fill), felt wait on the replay clock and the chunk-step wait.
+    // Absent: Host loads land at the next step's begin and Promotions follow `io`, as without it.
+    std::optional<ReaderModel> reader{};
+    ColdFit cold{};  // the felt wait's a and b
 };
 
 struct TickLog {  // what one tick gave the Policy and what it decided
@@ -113,6 +156,30 @@ struct Metrics {
     std::uint64_t transients_compared = 0, transients_mismatches = 0;  // ticks with a Host tick record, recorded
     std::vector<std::vector<Tier>> layer_tiers;                        // keep_detail: per layer record, trace order
     std::vector<TickLog> tick_log;                                     // keep_detail: per tick
+
+    // The time model, with Options::reader (timed = true). Felt wait per step class (TraceStep.phase: prompt steps of
+    // <= 32 rows, decode, score), its tokens; chunk steps (> 32 rows) apart. Replay clock = trace clock + felt wait.
+    bool timed = false;
+    std::array<double, 3> felt_ms{};             // by Phase
+    std::array<std::uint64_t, 3> felt_tokens{};  // by Phase, steps of <= 32 rows
+    double chunk_wait_ms = 0;
+    std::uint64_t chunks = 0;
+    std::array<std::uint64_t, 4> ssd_bytes{};  // by ByteClass, the reads' completed parts
+    std::uint64_t wasted_prefetch_bytes = 0;   // Host-evicted or cancelled before any pick
+    std::vector<double> layer_felt;            // keep_detail: per layer record, trace order (chunk steps: 0)
+    std::vector<ReadEnd> read_log;             // keep_detail: every ended read, in the order the replay saw them
+    double felt_per_token(Phase p) const {
+        const auto i = static_cast<std::size_t>(p);
+        return felt_tokens[i] > 0 ? felt_ms[i] / static_cast<double>(felt_tokens[i]) : 0.0;
+    }
+    double chunk_wait_per_chunk() const { return chunks > 0 ? chunk_wait_ms / static_cast<double>(chunks) : 0.0; }
+    double ssd_per_token(ByteClass c) const {
+        return tokens > 0 ? static_cast<double>(ssd_bytes[static_cast<std::size_t>(c)]) / static_cast<double>(tokens)
+                          : 0.0;
+    }
+    double wasted_per_token() const {
+        return tokens > 0 ? static_cast<double>(wasted_prefetch_bytes) / static_cast<double>(tokens) : 0.0;
+    }
     // Lossless gate-mass share over decode and score rows: IQ2_XS the device picks' share of the gate weight, MXFP4
     // 1 - the skipped picks' share.
     double gate_mass_share() const {
@@ -141,9 +208,12 @@ std::vector<std::uint64_t> table_5_1();
 
 // A sweep row's settings by key, each a JSON scalar (number, string or boolean): every key parse_config takes, by
 // its dotted name (placement.policy, placement.profile.read_only, ...), placement.strata's without the prefix, and
-// prefill.chunk_tokens, cache.reserve_mib, host.bytes, host.form and host.reserve_floor. A key it lacks has the
-// engine's default (host.bytes: none, every Host Variant resident).
+// prefill.chunk_tokens, cache.reserve_mib, host.bytes, host.form, host.reserve_floor, io.drives, io.link_gbps,
+// io.free_swaps and io.fill. A key it lacks has the engine's default (host.bytes: none, every Host Variant resident).
 using Settings = std::map<std::string, nlohmann::json>;
+
+// A row's reader from its io.* keys, the defaults for those it lacks.
+ReaderModel reader_of(const Settings&);
 
 // "K=V" as ttiom-eval's --set takes it, a strata key with or without "placement.strata.". V: a number when it
 // parses as one in full, true or false, else a string. Throws std::invalid_argument naming the key on an unknown key
@@ -178,12 +248,28 @@ std::uint64_t settle(
     const std::vector<std::uint64_t>& slot_bytes,
     const UsageProfile&);
 
-// Decode cpu_ms per (step, layer) as a + b x the layer's Cold picks, least squares over the
-// trace's decode and score records with timings.
-struct ColdFit {
-    double a = 0, b = 0;
-    std::uint64_t n = 0;
-};
 ColdFit fit_cold(const Trace&);
+
+// A --trace argument: "CATEGORY:PATH" when the text before the first ':' is not empty and has no '/'; else PATH, its
+// category the file's stem.
+struct TraceArg {
+    std::string category;
+    std::filesystem::path path;
+};
+TraceArg parse_trace_arg(const std::string&);
+
+// Several replays as one: every count, sum and per-layer vector added field-wise (so a pooled per-token value is a
+// ratio of pooled sums); slots and the flags from the first, diverged_tick the largest; the per-tick and per-record
+// details (decided, results, layer_tiers, tick_log, layer_felt, read_log) left empty. One replay: itself.
+// std::invalid_argument when empty.
+Metrics pool(std::span<const Metrics>);
+
+// A sweep's output rows per configuration from the traces' categories (in --trace order): "all" over every trace
+// first, then, with two traces or more, each category in first-given order over its traces.
+struct Category {
+    std::string name;
+    std::vector<std::size_t> traces;
+};
+std::vector<Category> categories(std::span<const std::string> names);
 
 }  // namespace ttiom::placement::sweep

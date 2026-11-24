@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <utility>
 
 namespace ttiom::placement::sweep {
 
@@ -48,6 +49,7 @@ HostEmu::HostEmu(const HostBudget& budget, std::uint16_t layers, std::uint16_t e
     in_list_.assign(n, none);
     transient_at_.assign(n, -1);
     load_of_slot_.assign(n, -1);
+    waste_.assign(n, 0);
     heat_.assign(heat.begin(), heat.end());
 }
 
@@ -59,6 +61,21 @@ std::size_t HostEmu::index(std::uint16_t layer, Expert e) const {
 }
 
 std::int32_t HostEmu::find(std::uint16_t layer, Expert e) const { return slot_of_[index(layer, e)]; }
+
+bool HostEmu::holds_bytes(std::uint16_t layer, Expert e) const {
+    const std::int32_t s = find(layer, e);
+    if (s < 0) {
+        return false;
+    }
+    const auto u = static_cast<std::size_t>(s);
+    return state_[u] == SlotState::resident || (state_[u] == SlotState::transient && landed_[u] != 0) ||
+           lingering(static_cast<std::uint32_t>(s));
+}
+
+std::optional<std::uint32_t> HostEmu::loading_id(std::uint32_t s) const {
+    const std::int32_t at = load_of_slot_[s];
+    return at < 0 ? std::nullopt : std::optional<std::uint32_t>(loads_[static_cast<std::size_t>(at)].id);
+}
 
 void HostEmu::set_state(std::uint32_t s, SlotState to) {
     Class& k = classes_[class_of_slot_[s]];
@@ -150,6 +167,7 @@ void HostEmu::take_free(std::uint32_t s) {
 }
 
 void HostEmu::free_to_freed(std::uint32_t s) {
+    waste_[s] = 0;
     if (state_[s] == SlotState::transient) {
         drop_transient(s);
     } else if (lingering(s)) {
@@ -377,7 +395,9 @@ void HostEmu::apply(const Decisions& d) {
         set_state(s, SlotState::resident);
     }
     for (const ExpertRef& r : d.host_evict) {
-        free_to_freed(static_cast<std::uint32_t>(slot_of_[index(r.layer, r.expert)]));
+        const auto s = static_cast<std::uint32_t>(slot_of_[index(r.layer, r.expert)]);
+        wasted_ += waste_[s] != 0 ? classes_[class_of_slot_[s]].slot_bytes : 0;
+        free_to_freed(s);
     }
     for (const ExpertRef& r : d.release) {
         const auto s = static_cast<std::uint32_t>(slot_of_[index(r.layer, r.expert)]);
@@ -397,10 +417,42 @@ void HostEmu::apply(const Decisions& d) {
     }
 }
 
-void HostEmu::start_load(std::uint32_t s, std::uint32_t id) {
+void HostEmu::start_load(std::uint32_t s, std::uint32_t id, bool reads) {
     load_of_slot_[s] = static_cast<std::int32_t>(loads_.size());
     load_at_[id] = loads_.size();
     loads_.push_back({id, s});
+    if (reads) {
+        const auto ei = static_cast<std::size_t>(expert_of_[s]);
+        started_.push_back(
+            {id,
+             {static_cast<std::uint16_t>(ei / experts_), static_cast<Expert>(ei % experts_)},
+             classes_[class_of_slot_[s]].slot_bytes});
+    }
+}
+
+std::vector<HostEmu::Started> HostEmu::take_started() { return std::exchange(started_, {}); }
+
+void HostEmu::land(std::uint32_t id, Result::Status status, std::uint64_t read_bytes, float queue_ms, float read_ms) {
+    const auto it = load_at_.find(id);
+    if (it == load_at_.end()) {
+        throw std::logic_error("host_emu: land of no pending load " + std::to_string(id));
+    }
+    Load& l = loads_[it->second];
+    l.landed = true;
+    l.status = status;
+    l.read_bytes = read_bytes;
+    l.queue_ms = queue_ms;
+    l.read_ms = read_ms;
+}
+
+void HostEmu::land_all() {
+    for (Load& l : loads_) {
+        if (l.live && noread_[l.slot] == 0 && !l.landed) {
+            l.landed = true;
+            l.status = Result::Status::done;
+            l.read_bytes = classes_[class_of_slot_[l.slot]].slot_bytes;
+        }
+    }
 }
 
 void HostEmu::prefetch(const Prefetch& p) {
@@ -423,7 +475,7 @@ void HostEmu::prefetch(const Prefetch& p) {
         set_state(s, SlotState::loading);
         clear_bits(s);
         noread_[s] = 1;
-        start_load(s, p.id);
+        start_load(s, p.id, false);
         return;
     }
     const std::int32_t free = room ? reuse_free(c) : -1;
@@ -437,7 +489,8 @@ void HostEmu::prefetch(const Prefetch& p) {
     set_state(s, SlotState::loading);
     clear_bits(s);
     landed_[s] = 0;
-    start_load(s, p.id);
+    waste_[s] = 1;
+    start_load(s, p.id, true);
 }
 
 void HostEmu::cancel(std::uint32_t id) {
@@ -476,7 +529,7 @@ void HostEmu::start_fill(std::span<const Prefetch> loads) {
         set_state(s, SlotState::loading);
         clear_bits(s);
         landed_[s] = 0;
-        start_load(s, p.id);
+        start_load(s, p.id, true);
     }
     for (std::size_t c = 0; c < classes_.size(); ++c) {
         Class& k = classes_[c];
@@ -494,7 +547,10 @@ void HostEmu::finish(Load& l, Result::Status status, std::uint64_t bytes, std::v
     load_at_.erase(l.id);
     load_of_slot_[s] = -1;
     if (out != nullptr) {
-        out->push_back({l.id, status, bytes, 0.0f, 0.0f, 0.0f});
+        out->push_back({l.id, status, bytes, l.queue_ms, l.read_ms, 0.0f});
+    }
+    if (status != Result::Status::done && waste_[s] != 0) {
+        wasted_ += l.read_bytes;  // a cancelled prefetch: the parts it read
     }
     if (status == Result::Status::done) {
         set_state(s, SlotState::resident);
@@ -522,8 +578,8 @@ void HostEmu::compact() {
 std::vector<Result> HostEmu::commit() {
     std::vector<Result> out;
     for (Load& l : loads_) {
-        if (l.live && noread_[l.slot] == 0) {
-            const bool cancelled = cancelled_[l.slot] != 0;
+        if (l.live && noread_[l.slot] == 0 && l.landed) {
+            const bool cancelled = cancelled_[l.slot] != 0 || l.status != Result::Status::done;
             finish(
                 l,
                 cancelled ? Result::Status::cancelled : Result::Status::done,
@@ -532,7 +588,7 @@ std::vector<Result> HostEmu::commit() {
         }
     }
     for (auto it = loads_.rbegin(); it != loads_.rend(); ++it) {
-        if (it->live) {  // the take-backs; a cancelled one ends cancelled, its slot freed
+        if (it->live && noread_[it->slot] != 0) {  // the take-backs; a cancelled one ends cancelled, its slot freed
             finish(*it, cancelled_[it->slot] != 0 ? Result::Status::cancelled : Result::Status::done, 0, &out);
         }
     }
@@ -578,6 +634,8 @@ void MoeRoute::layer(
     std::vector<Tier>& tiers) {
     ++stamp_;
     distinct_.clear();
+    reads_.clear();
+    joins_ = host_picks_ = 0;
     tiers.assign(picks.size(), Tier::skipped);
     for (std::size_t i = 0; i < picks.size(); ++i) {  // split_layer
         const Expert e = picks[i];
@@ -596,6 +654,8 @@ void MoeRoute::layer(
                 x.tier = Tier::host;
                 x.slot = s;
                 x.join = emu_.state(slot) == SlotState::loading;
+                joins_ += x.join ? 1 : 0;
+                emu_.picked(slot);
                 if (emu_.state(slot) == SlotState::free) {
                     emu_.touch(slot);  // lingering: a transient of this step again
                     x.touched = true;
@@ -603,6 +663,7 @@ void MoeRoute::layer(
             }
         }
         tiers[i] = split_[u].tier;
+        host_picks_ += tiers[i] == Tier::host && !split_[u].join ? 1 : 0;
     }
     std::sort(distinct_.begin(), distinct_.end());
     offline_distinct_ = static_cast<std::uint32_t>(std::count_if(distinct_.begin(), distinct_.end(), [&](Expert e) {
@@ -650,6 +711,7 @@ void MoeRoute::lease_and_read(std::uint16_t layer, bool chunk) {
         x.slot = s;
         ++n_leased[c];
         leased.emplace_back(static_cast<std::uint32_t>(s), e);
+        read(layer, e);
     }
     std::vector<std::uint32_t> stream;
     std::vector<std::pair<std::uint32_t, ExpertRef>> wave_last;
@@ -681,6 +743,7 @@ void MoeRoute::lease_and_read(std::uint16_t layer, bool chunk) {
                 const auto u = static_cast<std::uint32_t>(s);
                 first.emplace_back(u, crest[k]);
                 emu_.wave_read(u, layer, crest[k]);
+                read(layer, crest[k]);
                 stream.push_back(u);
                 ++k;
             }
@@ -704,6 +767,7 @@ void MoeRoute::lease_and_read(std::uint16_t layer, bool chunk) {
             for (std::size_t j = 0; j < first.size() && at + j < crest.size(); ++j) {
                 const Expert e = crest[at + j];
                 emu_.wave_read(first[j].first, layer, e);
+                read(layer, e);
                 first[j].second = e;
                 if (std::find(stream.begin(), stream.end(), first[j].first) != stream.end()) {
                     continue;
@@ -725,7 +789,9 @@ void MoeRoute::lease_and_read(std::uint16_t layer, bool chunk) {
     for (const Expert e : distinct_) {
         const Split& x = split_[static_cast<std::size_t>(e)];
         if (x.join) {
-            emu_.demand(static_cast<std::uint32_t>(x.slot));
+            const auto slot = static_cast<std::uint32_t>(x.slot);
+            reads_.push_back({layer, e, emu_.slot_bytes(layer, e), emu_.loading_id(slot)});
+            emu_.demand(slot);
         }
     }
     emu_.end_stream(stream);  // after the layer's wait; then the step's transients become computed
@@ -774,10 +840,13 @@ void MoeRoute::head_chains(
         return;
     }
     emu_.wave_read(head_slot, layer, e0);
+    read(layer, e0);
     first.emplace_back(head_slot, e0);
     crest.erase(crest.begin());
     crest.insert(std::upper_bound(crest.begin(), crest.end(), h), h);
 }
+
+void MoeRoute::read(std::uint16_t layer, Expert e) { reads_.push_back({layer, e, emu_.slot_bytes(layer, e), {}}); }
 
 std::vector<Prefetch> fill_order(std::span<const Prefetch> host_loads, std::uint16_t experts) {
     constexpr std::size_t kBand = 256;

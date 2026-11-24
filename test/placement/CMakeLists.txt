@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # The Placement sweep's replay (docs/PERF.md § Placement sweep), shared by its test and placement_sweep.
-add_library(ttiom_placement_sweep STATIC sweep.cpp sweep.hpp host_emu.cpp host_emu.hpp)
+add_library(ttiom_placement_sweep STATIC sweep.cpp sweep.hpp host_emu.cpp host_emu.hpp reader_emu.cpp reader_emu.hpp)
 target_include_directories(ttiom_placement_sweep PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(ttiom_placement_sweep PUBLIC ttiom_placement)
 

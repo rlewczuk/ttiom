@@ -96,9 +96,11 @@ public:
         os_(&buf_),
         log_(os_, Level::info),
         sup_(supervisor_options(sets), log_, [this](EngineState s, const EngineInfo* i) {
+            const auto at = Clock::now();  // before the Scheduler learns of s
             scheduler_->on_engine_state(s, i);
             const std::lock_guard lock(mutex_);
             states_.push_back(s);
+            state_times_.push_back(at);
             cv_.notify_all();
         }) {
         scheduler_ = std::make_unique<Scheduler>(so, sup_, log_);
@@ -116,6 +118,17 @@ public:
             return static_cast<std::size_t>(std::count(states_.begin(), states_.end(), s)) >= n;
         });
         REQUIRE_MESSAGE(ok, "state " << static_cast<int>(s) << " x" << n << " not seen");
+    }
+    // When the n-th s was seen, taken before the Scheduler got it; REQUIREs that it was seen.
+    Clock::time_point state_at(EngineState s, std::size_t n = 1) {
+        const std::lock_guard lock(mutex_);
+        for (std::size_t i = 0; i < states_.size(); ++i) {
+            if (states_[i] == s && --n == 0) {
+                return state_times_[i];
+            }
+        }
+        REQUIRE_MESSAGE(false, "state " << static_cast<int>(s) << " not seen");
+        return {};
     }
     void ready() {
         start();
@@ -205,6 +218,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::vector<EngineState> states_;
+    std::vector<Clock::time_point> state_times_;  // parallel to states_
     std::unique_ptr<Scheduler> scheduler_;
     Supervisor sup_;  // after the Scheduler: stopped by ~Bench, destroyed first
 };
@@ -220,6 +234,7 @@ p::Generate gen(const std::string& text) {
 struct Got {
     RequestEvent event;
     double ms = 0;  // since submit
+    Clock::time_point at;
     const char* name() const { return event_name(event); }
 };
 
@@ -235,7 +250,7 @@ public:
                 const bool end = std::holds_alternative<p::FinalEvent>(e) || std::holds_alternative<Failure>(e) ||
                                  std::holds_alternative<Disconnected>(e);
                 const std::lock_guard lock(mutex_);
-                got_.push_back({std::move(e), ms_since(start_)});
+                got_.push_back({std::move(e), ms_since(start_), Clock::now()});
                 done_ = end;
                 cv_.notify_all();
                 if (end) {
@@ -525,7 +540,9 @@ TEST_SUITE("scheduler") {
                 CHECK(g[i].ms >= 300);
             }
             REQUIRE(i < g.size());
-            CHECK(g[i].ms >= 400);
+            // Ordered against the ready the Scheduler got, not ready_ms: that counts from the fake's start,
+            // before the submits, so a loaded test thread shrinks the submit-relative gap below it.
+            CHECK(g[i].at >= b.state_at(EngineState::ready));
         }
         for (const json& j : b.sent("count")) {
             counts.push_back(j["req"]["text"]);
@@ -850,8 +867,7 @@ TEST_SUITE("scheduler") {
             {"actions", {{{"at", 1}, {"signal", "SIGKILL"}}}}};
         Bench b({script(
             {{"rules",
-              {kill100,
-               kill1000,
+              {kill1000,
                {{"when", {{"contains", "quick"}}}, {"prefill_ms", 100}},
                {{"when", {{"contains", "slow"}}}, {"prefill_ms", 1000}}}}})});
         auto fixture = serve(b.sched());
@@ -891,8 +907,15 @@ TEST_SUITE("scheduler") {
             CHECK(r.closed);
         }
         b.wait_state(EngineState::ready, 2);
+        // Die early: the death must beat the header deadline at any load, so the deadline is the production
+        // 60 s; the case ends at the death, so it costs no time.
+        SchedulerOptions o = fast();
+        o.nonstream_keepalive = 60'000ms;
+        Bench d({script({{"rules", {kill100}}})}, o);
+        auto fixture_d = serve(d.sched());
+        d.ready();
         {
-            TestClient c(fixture->port());
+            TestClient c(fixture_d->port());
             c.send(post({{"prompt", "die early"}}));
             const auto r = c.read_response();
             CHECK(r.status == 503);

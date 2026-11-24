@@ -195,6 +195,45 @@ TEST_SUITE("hostform") {
         }
     }
 
+    TEST_CASE("a row's bits in a Prefill Sweep's 8,192-row job equal its own 2,048-row chunk's") {
+        // docs/architecture.md § 10.7 Accuracy, item 2: the sweep's one Cold job has n = 4 × 2,048 rows, ≈ 768 rows
+        // an expert here (1 or 2 picks a row over 16 experts), against ≈ 192 in a chunk's job.
+        constexpr int kChunk = 2048, kRows = 4 * kChunk;
+        th::Batch big;
+        big.n_rows = kRows;
+        big.x.resize(static_cast<std::size_t>(kRows) * th::hidden);
+        th::Rng rng(720);
+        for (float& v : big.x) {
+            v = static_cast<float>(x_scale * rng.normal());
+        }
+        for (int r = 0; r < kRows; ++r) {
+            const int e = (r * 7) % kExperts;
+            big.picks.push_back({r, e, static_cast<float>(rng.uniform(0.05, 0.5))});
+            if (r % 2 == 1) {
+                big.picks.push_back({r, (e + 5) % kExperts, static_cast<float>(rng.uniform(0.05, 0.5))});
+            }
+        }
+        auto k = hd::make_iq2xs_kernel(th::RecordModel::get().layout(), pool_of(14), kRows);
+        const int layer = 2;
+        const std::vector<float> y = run_kernel(*k, layer, big, th::with_records(big.picks, layer));
+        for (const int c : {0, 3}) {
+            CAPTURE(c);
+            th::Batch chunk;
+            chunk.n_rows = kChunk;
+            const auto from = static_cast<std::ptrdiff_t>(c) * kChunk * th::hidden;
+            chunk.x.assign(big.x.begin() + from, big.x.begin() + from + std::ptrdiff_t{kChunk} * th::hidden);
+            for (ColdPick p : big.picks) {
+                if (p.row >= c * kChunk && p.row < (c + 1) * kChunk) {
+                    p.row -= c * kChunk;
+                    chunk.picks.push_back(p);
+                }
+            }
+            const std::vector<float> alone = run_kernel(*k, layer, chunk, th::with_records(chunk.picks, layer));
+            CHECK(
+                th::same_bits(std::span<const float>(y).subspan(static_cast<std::size_t>(from), alone.size()), alone));
+        }
+    }
+
     TEST_CASE("start refuses bad picks before writing y, refuses while in flight, and zeroes y without picks") {
         auto k = kernel_on(pool_of(14));
         const th::Batch b = th::decode_batch(705, x_scale, kExperts);

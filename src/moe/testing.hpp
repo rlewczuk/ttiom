@@ -29,7 +29,7 @@ struct Access {
         MoeOptions,
         const placement::HostBudget&,
         double heat_scale);
-    static void prepare(MoeStep&, int decode_rows, int chunk_tokens);
+    static void prepare(MoeStep&, int decode_rows, int chunk_tokens, int sweep_tokens = 0);  // 0: chunk_tokens
     // A test's observer, called inside route's skip hook (after the split, before any lease or read) with the layer's
     // input, its picks' tiers (it may set a pick to skipped) and per pick 1 where the record is not in RAM yet.
     using SkipHook =
@@ -56,9 +56,10 @@ inline std::unique_ptr<MoeStep> make(
         host_budget,
         placement::StrataConfig{}.heat_scale);
 }
-// prepare() without a dense::Context: the same steps, with no device bound into the Backend.
-inline void prepare(MoeStep& step, int decode_rows, int chunk_tokens) {
-    detail::Access::prepare(step, decode_rows, chunk_tokens);
+// prepare() without a dense::Context: the same steps, with no device bound into the Backend. sweep_tokens 0:
+// chunk_tokens (no Prefill Sweeps).
+inline void prepare(MoeStep& step, int decode_rows, int chunk_tokens, int sweep_tokens = 0) {
+    detail::Access::prepare(step, decode_rows, chunk_tokens, sweep_tokens);
 }
 }  // namespace testing
 

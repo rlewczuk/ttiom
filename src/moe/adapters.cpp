@@ -35,12 +35,13 @@ class RealHot final : public HotSeam {
 public:
     RealHot(ttnn::MeshDevice& device, int max_rows) : ffn_(device, max_rows) {}
     std::uint64_t scan_bytes(int slots) const override { return HotExpertFfn::scan_bytes(slots); }
-    void allocate_scan(std::span<const std::uint16_t> slots) override { ffn_.allocate_scan(slots); }
-    int write_picks(int layer, int R, std::span<const HotPick> picks) override {
-        return ffn_.write_picks(layer, R, picks);
+    std::uint64_t table_bytes(int slots) const override { return ffn_.prefill_table_bytes(slots); }
+    void allocate_scan(std::span<const std::uint16_t> slots, int sets) override { ffn_.allocate_scan(slots, sets); }
+    int write_picks(int layer, int R, std::span<const HotPick> picks, int set) override {
+        return ffn_.write_picks(layer, R, picks, set);
     }
-    void enqueue(int layer, const SlotTensors& slots, const ttnn::Tensor& x_fp8, ttnn::Tensor& out) override {
-        ffn_.enqueue(layer, slots, x_fp8, out);
+    void enqueue(int layer, const SlotTensors& slots, const ttnn::Tensor& x_fp8, ttnn::Tensor& out, int set) override {
+        ffn_.enqueue(layer, slots, x_fp8, out, set);
     }
 
 private:
@@ -196,22 +197,23 @@ ttnn::Tensor zeros(ttnn::MeshDevice& device, int R, ttnn::Layout layout) {
 
 class RealDeviceWork final : public DeviceWork {
 public:
-    RealDeviceWork(ttnn::MeshDevice& device, int decode_rows, int chunk_tokens) :
+    RealDeviceWork(ttnn::MeshDevice& device, int decode_rows, int chunk_tokens, int chunk_sets) :
         device_(device), zero_host_(static_cast<std::size_t>(chunk_tokens) * kDim * sizeof(float), std::byte{0}) {
         for (const int R : {decode_rows, chunk_tokens}) {
             if (!shapes_.contains(R)) {
-                shapes_.emplace(
-                    R,
-                    Shape{
-                        .hot = zeros(device, R, ttnn::Layout::TILE),
-                        .cold = zeros(device, R, ttnn::Layout::ROW_MAJOR)});
+                Shape& s = shapes_[R];
+                const int sums = R == chunk_tokens ? chunk_sets : 1;
+                for (int c = 0; c < sums; ++c) {
+                    s.hot.push_back(zeros(device, R, ttnn::Layout::TILE));
+                }
+                s.cold = zeros(device, R, ttnn::Layout::ROW_MAJOR);
             }
         }
     }
-    ttnn::Tensor& hot_sum(int R) override { return shape(R).hot; }
-    void zero_hot(int R) override {
-        ttnn::Tensor& hot = shape(R).hot;
-        ttnn::zeros_like(hot, std::nullopt, std::nullopt, std::nullopt, std::nullopt, hot);
+    ttnn::Tensor& hot_sum(int R, int chunk) override { return hot(R, chunk); }
+    void zero_hot(int R, int chunk) override {
+        ttnn::Tensor& h = hot(R, chunk);
+        ttnn::zeros_like(h, std::nullopt, std::nullopt, std::nullopt, std::nullopt, h);
     }
     // A non-blocking write copies its payload into the issue ring at the call (docs/architecture.md § 2), so src may
     // be reused right after.
@@ -224,16 +226,16 @@ public:
             shape(R).cold,
             tt::tt_metal::BufferRegion(first_row * row_bytes, rows * row_bytes));
     }
-    void combine(int R, ttnn::Tensor& out) override {
-        Shape& s = shape(R);
+    void combine(int R, int chunk, ttnn::Tensor& out) override {
         // One add at every shape, so budget 0 and an all-Cold placement go through the same op (0 + c, not a copy).
-        ttnn::add(s.hot, ttnn::tilize_with_zero_padding(s.cold), std::nullopt, std::nullopt, out);
+        ttnn::add(hot(R, chunk), ttnn::tilize_with_zero_padding(shape(R).cold), std::nullopt, std::nullopt, out);
     }
     void wait_device() override { tt::tt_metal::distributed::Finish(device_.mesh_command_queue(0)); }
 
 private:
     struct Shape {
-        ttnn::Tensor hot, cold;
+        std::vector<ttnn::Tensor> hot;  // per chunk
+        ttnn::Tensor cold;
     };
     Shape& shape(int R) {
         const auto it = shapes_.find(R);
@@ -241,6 +243,14 @@ private:
             throw std::out_of_range("MoeStep: no shape of " + std::to_string(R) + " rows");
         }
         return it->second;
+    }
+    ttnn::Tensor& hot(int R, int chunk) {
+        Shape& s = shape(R);
+        if (chunk < 0 || static_cast<std::size_t>(chunk) >= s.hot.size()) {
+            throw std::out_of_range(
+                "MoeStep: no Hot sum of chunk " + std::to_string(chunk) + " at " + std::to_string(R) + " rows");
+        }
+        return s.hot[static_cast<std::size_t>(chunk)];
     }
 
     ttnn::MeshDevice& device_;
@@ -282,8 +292,8 @@ public:
     std::unique_ptr<CacheSeam> make_cache(const placement::CardPlacement& placement) override {
         return std::make_unique<RealCache>(device(), pack_, placement, config_, reader_);
     }
-    std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens) override {
-        return std::make_unique<RealDeviceWork>(device(), decode_rows, chunk_tokens);
+    std::unique_ptr<DeviceWork> make_device_work(int decode_rows, int chunk_tokens, int chunk_sets) override {
+        return std::make_unique<RealDeviceWork>(device(), decode_rows, chunk_tokens, chunk_sets);
     }
     std::unique_ptr<HostSeam> make_host(const placement::HostBudget& budget) override {
         const int layers = static_cast<int>(pack_.layers()), experts = static_cast<int>(pack_.experts());

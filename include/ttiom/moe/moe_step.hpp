@@ -116,6 +116,9 @@ public:
     void route(const dense::MoeInput&) override;
     void hot(const dense::MoeDeviceInput&) override;
     void cold(const dense::MoeInput&) override;
+    // A Prefill Sweep's chunk of the layer's Cold sum into the L3 staging (docs/architecture.md § 10.7);
+    // std::logic_error before that layer's cold().
+    void cold_sum(const dense::MoeInput&) override;
     void combine(const dense::MoeDeviceInput&, ttnn::Tensor& out) override;
     void end(const dense::Step&) override;
     // Sessions are 0..31 (docs/architecture.md § 8.2); one outside throws std::out_of_range, as in begin().

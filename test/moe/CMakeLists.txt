@@ -12,6 +12,7 @@ add_executable(test_moe_step_host
         test_moe_skip_step.cpp
         test_moe_step_host.cpp
         test_moe_stream.cpp
+        test_moe_sweep.cpp
         test_moe_waves.cpp
 )
 

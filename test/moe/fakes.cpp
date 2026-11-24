@@ -31,38 +31,57 @@ void sleep_ms(int ms) {
     }
 }
 
-// DEVEXP's contract: at R = max_rows, enqueue() reads the prefill tables, which hold the picks of the layer of the
-// last write_picks() at that R (none at first).
+// " set c" after a log entry of a sweep chunk's set or Hot sum c > 0; nothing for 0, so chunk steps log as before.
+std::string set_suffix(int set) { return set == 0 ? std::string() : " set " + std::to_string(set); }
+
+// DEVEXP's contract: at R = max_rows, enqueue() reads table set `set`'s prefill tables, which hold the picks of the
+// layer of its last write_picks() at that R (none at first); a set outside allocate_scan's is std::out_of_range, and
+// at R = 32 only set 0 exists.
 class FakeHot final : public ttiom::moe::HotSeam {
 public:
     FakeHot(World& w, int max_rows) : w_(w), max_rows_(max_rows) {}
     std::uint64_t scan_bytes(int slots) const override { return kScanPerSlot * static_cast<std::uint64_t>(slots); }
-    void allocate_scan(std::span<const std::uint16_t> slots) override {
+    std::uint64_t table_bytes(int slots) const override { return kTablePerSlot * static_cast<std::uint64_t>(slots); }
+    void allocate_scan(std::span<const std::uint16_t> slots, int sets) override {
         w_.add("allocate_scan");
         w_.scan_slots.assign(slots.begin(), slots.end());
+        w_.scan_sets = sets;
+        prefill_layer_.assign(static_cast<std::size_t>(sets), -1);
     }
-    int write_picks(int layer, int R, std::span<const HotPick> hot) override {
+    int write_picks(int layer, int R, std::span<const HotPick> hot, int set) override {
+        check_set(R, set);
         if (layer == w_.throw_write_picks_at) {
             throw std::runtime_error("FakeHot: write_picks throws at layer " + std::to_string(layer));
         }
-        w_.add("write_picks " + std::to_string(layer));
-        w_.write_picks.push_back({.layer = layer, .R = R, .picks = {hot.begin(), hot.end()}});
+        w_.add("write_picks " + std::to_string(layer) + set_suffix(set));
+        w_.write_picks.push_back({.layer = layer, .R = R, .picks = {hot.begin(), hot.end()}, .set = set});
         if (R == max_rows_) {
-            prefill_layer_ = layer;
+            prefill_layer_[static_cast<std::size_t>(set)] = layer;
         }
         return kPickWrites;
     }
-    void enqueue(int layer, const SlotTensors&, const ttnn::Tensor& x_fp8, ttnn::Tensor&) override {
-        if (static_cast<int>(x_fp8.logical_shape()[-2]) == max_rows_ && prefill_layer_ != layer) {
+    void enqueue(int layer, const SlotTensors&, const ttnn::Tensor& x_fp8, ttnn::Tensor& out, int set) override {
+        const int R = static_cast<int>(x_fp8.logical_shape()[-2]);
+        check_set(R, set);
+        if (R == max_rows_ && prefill_layer_[static_cast<std::size_t>(set)] != layer) {
             throw std::logic_error("FakeHot: the prefill tables hold another layer's picks: write_picks() first");
         }
-        w_.add("enqueue " + std::to_string(layer));
+        w_.add("enqueue " + std::to_string(layer) + set_suffix(set));
+        const auto sum = w_.hot_sum_of.find(&out);
+        const auto [sum_R, sum_chunk] = sum == w_.hot_sum_of.end() ? std::pair{-1, -1} : sum->second;
+        w_.enqueues.push_back({.layer = layer, .set = set, .sum_R = sum_R, .sum_chunk = sum_chunk});
     }
 
 private:
+    void check_set(int R, int set) const {
+        if (set < 0 || static_cast<std::size_t>(set) >= (R == max_rows_ ? prefill_layer_.size() : 1)) {
+            throw std::out_of_range("FakeHot: table set " + std::to_string(set) + " outside the allocated ones");
+        }
+    }
+
     World& w_;
     int max_rows_;
-    int prefill_layer_ = -1;
+    std::vector<int> prefill_layer_;  // per set
 };
 
 // HOSTEXP's contract: y = 0 for rows without picks, else cold_value of the row's picks in every column. start
@@ -398,14 +417,23 @@ private:
 
 class FakeDeviceWork final : public ttiom::moe::DeviceWork {
 public:
-    FakeDeviceWork(World& w, int decode_rows, int chunk_tokens) : w_(w) {
+    FakeDeviceWork(World& w, int decode_rows, int chunk_tokens, int chunk_sets) : w_(w) {
         for (const int R : {decode_rows, chunk_tokens}) {
             w_.staging[R].assign(static_cast<std::size_t>(R) * kDim, 0.0f);
-            hot_[R];
+            hot_[R].resize(R == chunk_tokens ? static_cast<std::size_t>(chunk_sets) : 1);
+        }
+        w_.hot_sum_of.clear();
+        for (auto& [R, sums] : hot_) {
+            for (std::size_t c = 0; c < sums.size(); ++c) {
+                w_.hot_sum_of[&sums[c]] = {R, static_cast<int>(c)};
+            }
         }
     }
-    ttnn::Tensor& hot_sum(int R) override { return hot_.at(R); }
-    void zero_hot(int R) override { w_.add("zero_hot " + std::to_string(R)); }
+    ttnn::Tensor& hot_sum(int R, int chunk) override { return hot(R, chunk); }
+    void zero_hot(int R, int chunk) override {
+        hot(R, chunk);
+        w_.add("zero_hot " + std::to_string(R) + set_suffix(chunk));
+    }
     void write_cold(int R, int first_row, int rows, std::span<const float> src) override {
         w_.add("write_cold " + std::to_string(R));
         w_.cold_writes.push_back({.R = R, .first_row = first_row, .rows = rows, .zero = src.empty()});
@@ -418,15 +446,26 @@ public:
             std::copy_n(src.begin(), n, m.begin() + static_cast<std::ptrdiff_t>(first_row * kDim));
         }
     }
-    void combine(int R, ttnn::Tensor&) override { w_.add("combine " + std::to_string(R)); }
+    void combine(int R, int chunk, ttnn::Tensor&) override {
+        hot(R, chunk);
+        w_.add("combine " + std::to_string(R) + set_suffix(chunk));
+    }
     void wait_device() override {
         w_.add("wait_device");
         sleep_ms(w_.wait_device_ms);
     }
 
 private:
+    ttnn::Tensor& hot(int R, int chunk) {
+        std::vector<ttnn::Tensor>& sums = hot_.at(R);
+        if (chunk < 0 || static_cast<std::size_t>(chunk) >= sums.size()) {
+            throw std::out_of_range("FakeDeviceWork: no Hot sum of chunk " + std::to_string(chunk));
+        }
+        return sums[static_cast<std::size_t>(chunk)];
+    }
+
     World& w_;
-    std::map<int, ttnn::Tensor> hot_;
+    std::map<int, std::vector<ttnn::Tensor>> hot_;  // per R, per chunk
 };
 
 // Logs "reader_submit".
@@ -620,14 +659,17 @@ public:
     }
     std::unique_ptr<ttiom::moe::ColdSeam> make_cold(int max_rows) override {
         w_.add("make_cold");
+        w_.cold_max_rows = max_rows;
         if (rig_ != nullptr && rig_->cold) {
             return rig_->cold(max_rows);
         }
         return std::make_unique<FakeCold>(w_);
     }
-    std::unique_ptr<ttiom::moe::DeviceWork> make_device_work(int decode_rows, int chunk_tokens) override {
+    std::unique_ptr<ttiom::moe::DeviceWork> make_device_work(
+        int decode_rows, int chunk_tokens, int chunk_sets) override {
         w_.add("make_device_work");
-        return std::make_unique<FakeDeviceWork>(w_, decode_rows, chunk_tokens);
+        w_.hot_sums = chunk_sets;
+        return std::make_unique<FakeDeviceWork>(w_, decode_rows, chunk_tokens, chunk_sets);
     }
     placement::TraceDims dims() const override { return {.layers = kLayers, .experts = 384, .picks = kK}; }
     std::vector<placement::Drive> drives() const override { return w_.drives; }
@@ -758,7 +800,7 @@ HostRig::~HostRig() {
     settler.join();
 }
 
-void HostRig::prepare() { ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk); }
+void HostRig::prepare(int sweep_tokens) { ttiom::moe::testing::prepare(*step, kDecodeRows, kChunk, sweep_tokens); }
 
 Driver HostRig::driver() { return Driver{.step = *step, .world = &world}; }
 
@@ -1021,6 +1063,83 @@ void Driver::run_rows(const std::vector<Row>& rows) {
         .positions = positions,
         .modes = modes};
     drive(*this, s, positions);
+}
+
+void Driver::sweep(std::int64_t start_pos, int rows) {
+    const std::vector<std::int32_t> tokens(static_cast<std::size_t>(rows), 1);
+    const dense::Step s{
+        .mode = dense::Mode::Prefill, .tokens = tokens, .start_pos = start_pos, .logits = dense::Logits::None};
+    const int W = (rows + kChunk - 1) / kChunk;
+    const auto first_row = [](int c) { return c * kChunk; };
+    const auto rows_of = [&](int c) { return std::min(kChunk, rows - first_row(c)); };
+    std::vector<std::int32_t> p(static_cast<std::size_t>(kChunk) * kK);
+    std::vector<float> w(p.size());
+    std::vector<bfloat16> x(static_cast<std::size_t>(kChunk) * kDim, bfloat16(1.0f));
+    ttnn::Tensor out = host_tensor(kChunk);
+    const auto input = [&](int layer, int c, bool picked) {
+        const auto n = picked ? static_cast<std::size_t>(rows_of(c)) * kK : 0;
+        return dense::MoeInput{
+            .step = s,
+            .layer = layer,
+            .rows = rows_of(c),
+            .k = kK,
+            .picks = std::span<const std::int32_t>(p).first(n),
+            .weights = std::span<const float>(w).first(n),
+            .x_host = picked ? std::function<std::span<const bfloat16>()>(
+                                   [&x, n] { return std::span<const bfloat16>(x).first(n / kK * kDim); })
+                             : std::function<std::span<const bfloat16>()>{},
+            .chunk = c,
+            .chunks = W,
+            .first_row = first_row(c)};
+    };
+    const auto device = [&](int layer, int c) {
+        return dense::MoeDeviceInput{.layer = layer, .x_fp8 = host_tensor(kChunk), .chunk = c};
+    };
+    if (world != nullptr) {
+        world->add("begin>");
+    }
+    step.begin(s);
+    if (world != nullptr) {
+        world->add("<begin");
+    }
+    for (int layer = 0; layer < kLayers; ++layer) {
+        for (int c = 0; c < W; ++c) {
+            if (layer > 0) {
+                step.cold_sum(input(layer - 1, c, false));
+                if (after_cold_sum) {
+                    after_cold_sum(layer - 1, c);
+                }
+                step.combine(device(layer - 1, c), out);
+            }
+            for (int r = 0; r < rows_of(c); ++r) {
+                const std::int64_t pos = start_pos + first_row(c) + r;
+                for (int j = 0; j < kK; ++j) {
+                    p[(static_cast<std::size_t>(r) * kK) + j] = picks(layer, pos, j);
+                    w[(static_cast<std::size_t>(r) * kK) + j] = weights ? weights(layer, pos, j) : pick_weight(j);
+                }
+                for (std::size_t col = 0; this->x && col < kDim; ++col) {
+                    x[(static_cast<std::size_t>(r) * kDim) + col] = bfloat16(this->x(first_row(c) + r, col));
+                }
+            }
+            step.route(input(layer, c, true));
+            if (after_route) {
+                after_route(layer);
+            }
+        }
+        for (int c = 0; c < W; ++c) {
+            step.hot(device(layer, c));
+        }
+        step.cold(input(layer, W - 1, true));
+        if (after_cold) {
+            after_cold(layer);
+        }
+    }
+    step.cold_sum(input(kLayers - 1, W - 1, false));
+    if (after_cold_sum) {
+        after_cold_sum(kLayers - 1, W - 1);
+    }
+    step.combine(device(kLayers - 1, W - 1), out);
+    step.end(s);
 }
 
 void Driver::open_segments(int R) {

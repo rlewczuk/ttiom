@@ -41,12 +41,17 @@ inline constexpr int kLayers = 40;
 inline constexpr int kK = 6;
 inline constexpr std::size_t kDim = 5120;
 inline constexpr std::uint64_t kScanPerSlot = 1000;  // the fake scan_bytes per slot
+inline constexpr std::uint64_t kTablePerSlot = 300;  // the fake table_bytes per slot (one prefill table set)
 inline constexpr int kPickWrites = 2;                // the writes the fake write_picks reports
 inline constexpr std::uint64_t kSlotBytes = 100;     // the fake budgets' slot bytes, every layer
 
 struct WritePicks {
     int layer, R;
     std::vector<HotPick> picks;
+    int set = 0;
+};
+struct Enqueue {
+    int layer, set, sum_R, sum_chunk;
 };
 struct ColdRun {
     int layer, n_rows;
@@ -168,8 +173,15 @@ struct World {
 
     // Records.
     std::vector<std::uint16_t> scan_slots;
+    int scan_sets = 0;      // allocate_scan's prefill table sets
+    int hot_sums = 0;       // make_device_work's chunk_sets
+    int cold_max_rows = 0;  // make_cold's
     std::optional<placement::CardPlacement> cache_placement;
     std::vector<WritePicks> write_picks;
+    // FakeDeviceWork's Hot sums by address, as (R, chunk); FakeHot's enqueues with the Hot sum each wrote ((-1, -1):
+    // another tensor).
+    std::map<const ttnn::Tensor*, std::pair<int, int>> hot_sum_of;
+    std::vector<Enqueue> enqueues;
     std::vector<ColdRun> cold_runs;
     std::vector<ColdWrite> cold_writes;
     std::map<int, std::vector<float>> staging;  // per R: the Cold staging's host mirror
@@ -259,6 +271,7 @@ struct Driver {
     Picks picks = default_pick;
     std::function<void(int layer)> after_route{};
     std::function<void(int layer)> after_cold{};
+    std::function<void(int layer, int chunk)> after_cold_sum{};          // sweep() only
     std::function<float(int row, std::size_t col)> x{};                  // x of every layer; unset: 1.0
     std::function<float(int layer, std::int64_t pos, int j)> weights{};  // unset: pick_weight(j)
     // MoeInput's alternates: alternates_n per row, alternate a's (expert, weight); none while alternates_n is 0.
@@ -267,6 +280,12 @@ struct Driver {
     void run(dense::Mode mode, std::int64_t start_pos, int rows);
     // A step with Step's per-row fields set from `rows`; row r's picks are picks(layer, rows[r].pos, j).
     void run_rows(const std::vector<Row>& rows);
+    // A Prefill Sweep of `rows` prompt rows of Session 0 from start_pos in chunks of R = kChunk (the last one
+    // shorter), as LayerStack::run's sweep calls the phases (docs/architecture.md § 1.5): per layer, for each chunk
+    // cold_sum of the layer before, combine (segment A's head), its picks and route; then each chunk's hot; then one
+    // cold with the last chunk's input. After layer 39 the last chunk's cold_sum and combine, then end. Each chunk's
+    // picks, weights and x go through one buffer each, overwritten by the next chunk's, as DENSE's readback does.
+    void sweep(std::int64_t start_pos, int rows);
     // The device phases of every segment at R rows, as LayerStack's open runs them before and during its captures
     // (docs/architecture.md § 6.3): per layer combine of the one before, then hot; combine of 39 last. No host phase.
     void open_segments(int R);
@@ -306,7 +325,7 @@ struct HostRig {
     HostRig& operator=(const HostRig&) = delete;
     ~HostRig();
 
-    void prepare();
+    void prepare(int sweep_tokens = 0);  // 0: kChunk, no Prefill Sweeps
     Driver driver();
     // Completes every open read but the fill's, in submit order; returns how many.
     std::size_t complete_demands(

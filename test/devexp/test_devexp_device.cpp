@@ -554,6 +554,67 @@ TEST_SUITE("device") {
         MESSAGE("allocate_scan ", scan_alloc, ", tables ", tables, ", unit x", unit);
         CHECK((scan_alloc - tables) * unit == HotExpertFfn::scan_bytes(kSlots));
     }
+
+    TEST_CASE("each extra prefill table set takes prefill_table_bytes") {
+        // Three sets against one at max_rows 128, the same largest layer: the difference is two sets' tables. The
+        // budget's unit is free bytes per bank × banks; total_allocated_bytes counts one bank's share here.
+        constexpr std::uint16_t kSlots = 7;
+        auto& d = device();
+        const std::size_t banks = d.allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+        const auto taken = [&](int sets) {
+            HotExpertFfn ffn(d, kMaxRows);
+            const auto [b, a] = test::dense::allocation_around(
+                d, [&] { ffn.allocate_scan(std::vector<std::uint16_t>{kSlots, 3}, sets); }, "allocate_scan");
+            return a.dram - b.dram;
+        };
+        (void)taken(1);  // a first zeros_like in the process compiles its program, whose binary stays in DRAM
+        const std::size_t one = taken(1), three = taken(3);
+        HotExpertFfn ffn(d, kMaxRows);
+        MESSAGE("one set ", one, ", three sets ", three, ", a set ", ffn.prefill_table_bytes(kSlots));
+        CHECK((three - one) * banks == 2 * ffn.prefill_table_bytes(kSlots));
+        CHECK(ffn.prefill_table_bytes(0) == 0);
+        CHECK(HotExpertFfn(d, 32).prefill_table_bytes(kSlots) == 0);
+    }
+}
+
+TEST_SUITE("device") {
+    TEST_CASE("table sets: three chunks' tables written back to back, each chunk's sum as its own call") {
+        // A Prefill Sweep's layer (docs/architecture.md § 10.7): every chunk's write_picks before the first enqueue,
+        // each chunk in its own set, against the one-set FFN's run of that chunk alone, bit for bit.
+        constexpr int kSets = 3;
+        Model& m = model();
+        const Layer& layer = m.layers[0];
+        HotExpertFfn ffn(device(), kMaxRows);
+        std::vector<std::uint16_t> slots;
+        for (const Layer& l : m.layers) {
+            slots.push_back(l.slots.count);
+        }
+        ffn.allocate_scan(slots, kSets);
+        const std::vector<float> x = golden_x(0, kMaxRows);
+        const ttnn::Tensor x_device = device_x(x, kMaxRows);
+        std::vector<std::vector<HotPick>> picks;
+        for (int c = 0; c < kSets; ++c) {
+            picks.push_back(picks_for(layer, kMaxRows - (16 * c), 6 - c, 3 * c));  // other rows, ranks and slots
+        }
+        for (int c = 0; c < kSets; ++c) {
+            CHECK(ffn.write_picks(0, kMaxRows, picks[c], c) == 4);
+        }
+        std::vector<ttnn::Tensor> outs;
+        for (int c = 0; c < kSets; ++c) {
+            outs.push_back(device_out(kMaxRows));
+            ffn.enqueue(0, layer.slots, x_device, outs.back(), c);
+        }
+        for (int c = 0; c < kSets; ++c) {
+            CAPTURE(c);
+            ttnn::Tensor alone = device_out(kMaxRows);
+            m.ffn->run(0, layer.slots, x_device, picks[c], alone);
+            CHECK(to_host(outs[c]) == to_host(alone));
+        }
+        CHECK_THROWS_AS(ffn.write_picks(0, kMaxRows, picks[0], kSets), std::out_of_range);
+        CHECK_THROWS_AS(ffn.write_picks(0, 32, {}, 1), std::out_of_range);
+        ttnn::Tensor out = device_out(kMaxRows);
+        CHECK_THROWS_AS(ffn.enqueue(0, layer.slots, x_device, out, -1), std::out_of_range);
+    }
 }
 
 TEST_SUITE("device") {

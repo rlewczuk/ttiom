@@ -84,7 +84,8 @@ struct MoeStep::Impl {
     std::atomic<bool> closing{false};             // set first in ~Impl: the fill's done reports nothing after it
     bool any_slots = false;
     int decode_rows = 0, chunk_tokens = 0;
-    placement::TraceDims dims{};  // the backend's, from prepare()
+    int sweep_tokens = 0, w_max = 1;  // a Prefill Sweep's most rows and chunks (docs/architecture.md § 10.7)
+    placement::TraceDims dims{};      // the backend's, from prepare()
 
     // Host buffers, sized in prepare(): the layer's MoE input and Cold sum, its split, and MOE's copies of its picks
     // (DENSE's spans are overwritten by the next layer's router before layer L's trace record is written).
@@ -197,7 +198,34 @@ struct MoeStep::Impl {
     std::vector<std::uint64_t> row_pos;
     std::vector<placement::Phase> row_phase;
     std::size_t step_rows = 0;
-    bool uniform = true;  // one request number and phase, positions pos + i: LayerStep's per-row spans stay empty
+
+    // The LayerStep spans route() writes: the working arrays above, or in a Prefill Sweep the layer's slice of the
+    // deferred store.
+    std::span<placement::Expert> l_experts;
+    std::span<float> l_weights;
+    std::span<std::uint8_t> l_on_device;
+    std::span<placement::Tier> l_tiers;
+    // A Prefill Sweep (docs/architecture.md § 10.7, decision 24): per layer and sweep row its picks' LayerStep spans,
+    // replayed at end() chunk by chunk as W chunk steps' records (allocated only when W_max > 1).
+    struct Deferred {
+        std::vector<placement::Expert> experts;
+        std::vector<float> weights;
+        std::vector<std::uint8_t> on_device;
+        std::vector<placement::Tier> tiers;
+    } deferred;
+    std::vector<std::int32_t> sweep_picks;  // the sweep layer's union of the chunks' picks and weights, by Step row
+    std::vector<float> sweep_weights;
+    struct Sweep {
+        int chunks = 0;                    // W of the call; 0 before its first sweep route
+        int layer = -1;                    // the layer being routed
+        int next = 0;                      // its next chunk to route
+        bool geometry = false;             // first_row and rows hold the first layer's chunks
+        std::vector<int> first_row, rows;  // per chunk
+        int cold_layer = -1;               // the layer whose cold() ran: y holds its Cold sum
+        bool cold_any = false;             // that layer had a Cold job
+        std::vector<std::uint8_t> routed;  // per layer: its records wait for end()
+    } sw;
+    std::optional<dense::MoeInput> union_in;  // the sweep layer's union input: all its rows, from row 0
 
     // The step in progress.
     std::optional<placement::LayerStep> pending;  // the layer whose layer_ms runs; its record is written when it ends
@@ -242,30 +270,48 @@ struct MoeStep::Impl {
         return *cache;
     }
 
-    void prepare(int decode_rows_, int chunk_tokens_) {
+    void prepare(int decode_rows_, int chunk_tokens_, int sweep_tokens_) {
         if (cache) {
             throw std::logic_error("MoeStep: prepare() called twice");
         }
+        if (sweep_tokens_ < chunk_tokens_ || sweep_tokens_ % chunk_tokens_ != 0) {
+            throw std::invalid_argument(
+                "MoeStep: sweep_tokens " + std::to_string(sweep_tokens_) + " is not a multiple of chunk_tokens " +
+                std::to_string(chunk_tokens_));
+        }
         decode_rows = decode_rows_;
         chunk_tokens = chunk_tokens_;
+        sweep_tokens = sweep_tokens_;
+        w_max = sweep_tokens / chunk_tokens;
         dims = backend->dims();
         timings.assign(dims.layers, placement::LayerTiming{});
         hot = backend->make_hot(chunk_tokens);
-        cold = backend->make_cold(chunk_tokens);
-        work = backend->make_device_work(decode_rows, chunk_tokens);
+        cold = backend->make_cold(sweep_tokens);
+        // Before the budget: the extra Hot sums come out of the free DRAM it measures (§ 4.4).
+        work = backend->make_device_work(decode_rows, chunk_tokens, w_max);
         const placement::CardBudget budgets = backend->budgets();
         placement = options.forced ? check_forced(*options.forced, budgets) : settle(budgets);
         any_slots = largest(placement) > 0;
-        hot->allocate_scan(placement.slots);
-        const auto n = static_cast<std::size_t>(chunk_tokens);
+        hot->allocate_scan(placement.slots, w_max);
+        const auto c = static_cast<std::size_t>(chunk_tokens);
+        const auto n = static_cast<std::size_t>(sweep_tokens);
         x.resize(n * kDim);
         y.resize(n * kDim);
         hot_picks.reserve(n * dims.picks);
         cold_picks.reserve(n * dims.picks);
-        experts.resize(n * dims.picks);
-        weights.resize(n * dims.picks);
-        on_device.resize(n * dims.picks);
-        tiers.resize(n * dims.picks);
+        experts.resize(c * dims.picks);
+        weights.resize(c * dims.picks);
+        on_device.resize(c * dims.picks);
+        tiers.resize(c * dims.picks);
+        if (w_max > 1) {  // a sweep's LayerStep spans, per layer, replayed at end (§ 10.8: 1,920 B a row)
+            const std::size_t all = std::size_t{dims.layers} * n * dims.picks;
+            deferred.experts.resize(all);
+            deferred.weights.resize(all);
+            deferred.on_device.resize(all);
+            deferred.tiers.resize(all);
+            sweep_picks.resize(n * dims.picks);
+            sweep_weights.resize(n * dims.picks);
+        }
         pick_wait.resize(n * dims.picks);
         run_tiers.resize(n * dims.picks);
         run_weights.resize(n * dims.picks);
@@ -341,6 +387,11 @@ struct MoeStep::Impl {
         issue_ready = std::make_unique<std::atomic<bool>[]>(dims.experts);
     }
 
+    // The scan outputs and the W_max − 1 extra prefill table sets of a largest layer of `slots` (§ 4.3 item 4, § 4.4).
+    std::uint64_t scan_outputs(int slots) const {
+        return hot->scan_bytes(slots) + (static_cast<std::uint64_t>(w_max - 1) * hot->table_bytes(slots));
+    }
+
     // initial() until the largest layer's slot count no longer grows, each pass on the original budget minus the
     // scan outputs of the previous pass's largest layer (docs/architecture.md § 4.3, sizing the scan outputs). The
     // last pass fits since its scan outputs are no larger than those subtracted.
@@ -354,7 +405,7 @@ struct MoeStep::Impl {
             .drives = backend->drives()};
         placement::Placement p = policy->initial(budgets, profile);
         for (int pass = 2; pass <= kMaxPasses; ++pass) {
-            const std::uint64_t scan = hot->scan_bytes(largest(p.cards.at(0)));
+            const std::uint64_t scan = scan_outputs(largest(p.cards.at(0)));
             budgets.cards[0].cache_bytes = scan >= card.cache_bytes ? 0 : card.cache_bytes - scan;
             placement::Placement next = policy->initial(budgets, profile);
             const bool settled = largest(next.cards.at(0)) <= largest(p.cards.at(0));
@@ -375,7 +426,7 @@ struct MoeStep::Impl {
                 "MoeStep: the forced placement has " + std::to_string(forced.slots.size()) + " layers, not " +
                 std::to_string(dims.layers));
         }
-        std::uint64_t sum = hot->scan_bytes(largest(forced));
+        std::uint64_t sum = scan_outputs(largest(forced));
         for (std::size_t l = 0; l < forced.slots.size(); ++l) {
             sum += std::uint64_t{forced.slots[l]} * budgets.slot_bytes[l];
             if (sum > budgets.cache_bytes) {
@@ -387,17 +438,66 @@ struct MoeStep::Impl {
         return forced;
     }
 
-    // Ends the pending layer's layer_ms and writes its trace record.
+    bool sweeping() const { return sw.chunks > 1; }
+
+    // Ends the pending layer's layer_ms and writes its trace record; a sweep's records wait for end().
     void close_layer() {
         if (!pending) {
             return;
         }
         placement::LayerTiming& t = timings[pending->layer];
         t.layer_ms = ms_since(layer_start);
-        if (trace != nullptr) {
+        if (trace != nullptr && !sweeping()) {
             trace->step(*pending, t);
         }
         pending.reset();
+    }
+
+    // The LayerStep of rows first .. first + rows at `layer`, over the bound spans (bind_layer): a chunk step's record
+    // and a sweep's replayed ones alike, so their contents stay equal (decision 24). The per-row spans only when the
+    // rows are not one request's consecutive positions in one phase.
+    placement::LayerStep layer_step(int layer, std::size_t first, std::size_t rows, const dense::Step& step) const {
+        const auto k = static_cast<std::size_t>(dims.picks);
+        const std::size_t at = first * k;
+        const std::size_t n = rows * k;
+        placement::LayerStep s{
+            .session = rows > 0 ? row_number[first] : 0,
+            .phase = rows > 0 ? row_phase[first] : phase_of(step.mode),
+            .pos = rows > 0 ? row_pos[first] : static_cast<std::uint64_t>(step.start_pos),
+            .tokens = static_cast<std::uint32_t>(rows),
+            .layer = static_cast<std::uint16_t>(layer),
+            .experts = std::span<const placement::Expert>(l_experts).subspan(at, n),
+            .weights = std::span<const float>(l_weights).subspan(at, n),
+            .on_device = std::span<const std::uint8_t>(l_on_device).subspan(at, n),
+            .tiers = std::span<const placement::Tier>(l_tiers).subspan(at, n)};
+        bool uniform = true;
+        for (std::size_t i = first + 1; i < first + rows && uniform; ++i) {
+            uniform = row_number[i] == row_number[first] && row_phase[i] == row_phase[first] &&
+                      row_pos[i] == row_pos[first] + (i - first);
+        }
+        if (!uniform) {
+            s.sessions = std::span<const std::uint32_t>(row_number).subspan(first, rows);
+            s.positions = std::span<const std::uint64_t>(row_pos).subspan(first, rows);
+            s.phases = std::span<const placement::Phase>(row_phase).subspan(first, rows);
+        }
+        return s;
+    }
+
+    // The LayerStep spans of the next route body: the working arrays, or the sweep layer's slice of the store.
+    void bind_layer(int layer, bool sweep) {
+        if (!sweep) {
+            l_experts = experts;
+            l_weights = weights;
+            l_on_device = on_device;
+            l_tiers = tiers;
+            return;
+        }
+        const std::size_t n = static_cast<std::size_t>(sweep_tokens) * dims.picks;
+        const std::size_t at = static_cast<std::size_t>(layer) * n;
+        l_experts = std::span(deferred.experts).subspan(at, n);
+        l_weights = std::span(deferred.weights).subspan(at, n);
+        l_on_device = std::span(deferred.on_device).subspan(at, n);
+        l_tiers = std::span(deferred.tiers).subspan(at, n);
     }
 
     void reset_session(int s) {
@@ -452,10 +552,6 @@ struct MoeStep::Impl {
             }
             row_number[i] = sessions[static_cast<std::size_t>(row_session[i])].number;
         }
-        uniform = true;
-        for (std::size_t i = 1; i < rows && uniform; ++i) {
-            uniform = row_number[i] == row_number[0] && row_phase[i] == row_phase[0] && row_pos[i] == row_pos[0] + i;
-        }
     }
 
     void begin(const dense::Step& s) {
@@ -478,6 +574,9 @@ struct MoeStep::Impl {
         }
         pending.reset();
         std::fill(timings.begin(), timings.end(), placement::LayerTiming{});
+        sw = Sweep{};
+        sw.routed.assign(dims.layers, 0);
+        union_in.reset();
     }
 
     // A Result ends its copy's upload: the slot is unpinned before the Host Cache's commit (§ 10.2, Tick order).
@@ -603,7 +702,7 @@ struct MoeStep::Impl {
                 }
             }
             x.waits = x.tier == placement::Tier::offline || x.join;
-            tiers[i] = x.tier;
+            l_tiers[i] = x.tier;
             pick_wait[i] = x.waits ? 1 : 0;
         }
     }
@@ -611,7 +710,7 @@ struct MoeStep::Impl {
     // Step 5.2: the opt-in skip rule over the decode and score rows (OFFLINE-SKIP), then the test's observer, which
     // may set more picks to skipped. Only run_tiers, run_weights and the stand-ins change.
     void skip_hook(const dense::MoeInput& in, std::size_t n) {
-        std::copy_n(tiers.begin(), n, run_tiers.begin());
+        std::copy_n(l_tiers.begin(), n, run_tiers.begin());
         std::copy_n(in.weights.begin(), n, run_weights.begin());
         std::fill_n(stand_expert.begin(), n, -1);
         if (options.skip.candidates != SkipCandidates::off) {
@@ -1012,8 +1111,98 @@ struct MoeStep::Impl {
                 " layers");
         }
         const perf::Scope routing(bd(), perf::Part::routing);
+        if (in.chunks > 1) {
+            route_chunk(in);
+            return;
+        }
         close_layer();
         layer_start = Clock::now();
+        bind_layer(in.layer, false);
+        route_body(in, false);
+    }
+
+    // A Prefill Sweep's route(c) (§ 10.7): chunk c's picks and x into the union; at the last chunk the route body
+    // over the union of the n rows, then each chunk's L2 tables into its own set. A progress mark after each.
+    void route_chunk(const dense::MoeInput& in) {
+        check_chunk(in);
+        if (in.chunk == 0) {
+            close_layer();
+            layer_start = Clock::now();
+        }
+        const auto k = static_cast<std::size_t>(in.k);
+        const auto at = static_cast<std::ptrdiff_t>(static_cast<std::size_t>(in.first_row) * k);
+        const std::size_t n = static_cast<std::size_t>(in.rows) * k;
+        std::copy_n(in.picks.begin(), n, sweep_picks.begin() + at);
+        std::copy_n(in.weights.begin(), n, sweep_weights.begin() + at);
+        // The next readback overwrites x_host: rows with a pick off the device go into the job's input now. The
+        // device slots are fixed for the call (only begin commits).
+        const moe::CacheSeam& c = the_cache();
+        const auto picks = in.picks.first(n);
+        if (std::any_of(picks.begin(), picks.end(), [&](std::int32_t e) { return c.slot(in.layer, e) < 0; })) {
+            convert_x(in);
+        }
+        ++sw.next;
+        if (in.chunk == in.chunks - 1) {
+            const int rows = in.first_row + in.rows;
+            const std::size_t all = static_cast<std::size_t>(rows) * k;
+            union_in.emplace(dense::MoeInput{
+                .step = in.step,
+                .layer = in.layer,
+                .rows = rows,
+                .k = in.k,
+                .picks = std::span<const std::int32_t>(sweep_picks).first(all),
+                .weights = std::span<const float>(sweep_weights).first(all),
+                .x_host = {},
+                .chunk = in.chunk,
+                .chunks = in.chunks,
+                .first_row = 0});
+            bind_layer(in.layer, true);
+            route_body(*union_in, true);
+            sw.routed[static_cast<std::size_t>(in.layer)] = 1;
+            sw.geometry = true;
+        }
+        if (options.step_progress) {
+            options.step_progress();  // the readback proved the device ran A(L, c) (§ 10.7 Liveness)
+        }
+    }
+
+    // A sweep's chunks come in order, with contiguous rows, the same W and, at every layer, the first layer's rows.
+    void check_chunk(const dense::MoeInput& in) {
+        const auto where = [&] {
+            return "MoeStep: sweep chunk " + std::to_string(in.chunk) + " of " + std::to_string(in.chunks) +
+                   " at layer " + std::to_string(in.layer);
+        };
+        if (in.chunks > w_max || in.chunk < 0 || in.chunk >= in.chunks || in.first_row < 0 || in.rows < 0 ||
+            in.first_row + in.rows > sweep_tokens || in.rows > chunk_tokens) {
+            throw std::invalid_argument(
+                where() + ": rows " + std::to_string(in.first_row) + " + " + std::to_string(in.rows) +
+                " over sweep_tokens " + std::to_string(sweep_tokens) + " in chunks of " + std::to_string(chunk_tokens));
+        }
+        if (in.chunk == 0) {
+            if (sw.layer >= 0 && sw.cold_layer != sw.layer) {
+                throw std::logic_error(where() + ": layer " + std::to_string(sw.layer) + " has had no cold()");
+            }
+            if (sw.chunks == 0) {
+                sw.chunks = in.chunks;
+                sw.first_row.assign(static_cast<std::size_t>(in.chunks), 0);
+                sw.rows.assign(static_cast<std::size_t>(in.chunks), 0);
+            }
+            sw.layer = in.layer;
+            sw.next = 0;
+        }
+        const auto c = static_cast<std::size_t>(in.chunk);
+        if (in.chunks != sw.chunks || in.layer != sw.layer || in.chunk != sw.next ||
+            in.first_row != (c == 0 ? 0 : sw.first_row[c - 1] + sw.rows[c - 1]) ||
+            (sw.geometry && in.rows != sw.rows[c]) || static_cast<std::size_t>(in.first_row + in.rows) > step_rows) {
+            throw std::logic_error(where() + ": out of order, or not the sweep's rows");
+        }
+        sw.first_row[c] = in.first_row;
+        sw.rows[c] = in.rows;
+    }
+
+    // The route body over `in` (a step's input, or a sweep layer's union input): the split, the skip rule, the leases
+    // or the stream, the Hot and Cold picks, the counters, the LayerStep, the Cold job's start and the L2 tables.
+    void route_body(const dense::MoeInput& in, bool sweep) {
         const std::size_t n = static_cast<std::size_t>(in.rows) * in.k;
         hot_picks.clear();
         cold_picks.clear();
@@ -1035,7 +1224,7 @@ struct MoeStep::Impl {
             }
             x.needed = true;
         }
-        lease_and_read(in.layer, in.rows > decode_rows);
+        lease_and_read(in.layer, sweep || in.rows > decode_rows);
         MoeCounters layer_n;
         // A computed pick (a router pick that is not skipped, or a stand-in) into the Hot table or the Cold job.
         const auto add = [&](int r, std::int32_t e, float w) {
@@ -1060,9 +1249,9 @@ struct MoeStep::Impl {
             for (int j = 0; j < in.k; ++j) {
                 const std::size_t i = (static_cast<std::size_t>(r) * in.k) + j;
                 const std::int32_t e = in.picks[i];
-                experts[i] = static_cast<placement::Expert>(e);
-                weights[i] = in.weights[i];
-                on_device[i] = tiers[i] == placement::Tier::device ? 1 : 0;
+                l_experts[i] = static_cast<placement::Expert>(e);
+                l_weights[i] = in.weights[i];
+                l_on_device[i] = l_tiers[i] == placement::Tier::device ? 1 : 0;
                 switch (t[i]) {
                     case placement::Tier::device: ++row_n.hot_picks; break;
                     case placement::Tier::host: ++row_n.host_picks; break;
@@ -1081,35 +1270,40 @@ struct MoeStep::Impl {
         }
         add_counters(counters, layer_n);
         perf::mark(bd(), in.layer, perf::Event::split);
-        const auto rows = static_cast<std::size_t>(in.rows);
-        pending = placement::LayerStep{
-            .session = rows > 0 ? row_number[0] : 0,
-            .phase = rows > 0 ? row_phase[0] : phase_of(in.step.mode),
-            .pos = rows > 0 ? row_pos[0] : static_cast<std::uint64_t>(in.step.start_pos),
-            .tokens = static_cast<std::uint32_t>(in.rows),
-            .layer = static_cast<std::uint16_t>(in.layer),
-            .experts = std::span<const placement::Expert>(experts).first(n),
-            .weights = std::span<const float>(weights).first(n),
-            .on_device = std::span<const std::uint8_t>(on_device).first(n),
-            .tiers = std::span<const placement::Tier>(tiers).first(n)};
-        if (!uniform) {
-            pending->sessions = std::span<const std::uint32_t>(row_number).first(rows);
-            pending->positions = std::span<const std::uint64_t>(row_pos).first(rows);
-            pending->phases = std::span<const placement::Phase>(row_phase).first(rows);
-        }
+        pending = layer_step(in.layer, 0, static_cast<std::size_t>(in.rows), in.step);
         if (options.overlap) {
-            start_cold(in);
+            start_cold(in, !sweep);
         }
         try {
             if (placement.slots[in.layer] > 0) {
                 const perf::Scope write(bd(), perf::Part::sync);
-                perf::count_writes(bd(), perf::Write::l2, hot->write_picks(in.layer, shape_rows(in.rows), hot_picks));
+                perf::count_writes(
+                    bd(),
+                    perf::Write::l2,
+                    sweep ? write_sets(in.layer) : hot->write_picks(in.layer, shape_rows(in.rows), hot_picks, 0));
             }
         } catch (...) {
             cold->wait();  // the job reads x and writes y: never left running past an exception
             throw;
         }
         perf::mark(bd(), in.layer, perf::Event::l2_written);
+    }
+
+    // The sweep layer's Hot picks, in row order, chunk by chunk into chunk c's table set at the chunk shape, with
+    // chunk-relative rows: every set is written before the layer's first segment B (§ 4.4).
+    int write_sets(int layer) {
+        int writes = 0;
+        std::size_t at = 0;
+        for (std::size_t c = 0; c < sw.first_row.size(); ++c) {
+            const std::size_t from = at;
+            const int end = sw.first_row[c] + sw.rows[c];
+            for (; at < hot_picks.size() && hot_picks[at].row < end; ++at) {
+                hot_picks[at].row -= sw.first_row[c];
+            }
+            writes += hot->write_picks(
+                layer, chunk_tokens, std::span<const HotPick>(hot_picks).subspan(from, at - from), static_cast<int>(c));
+        }
+        return writes;
     }
 
     static void add_counters(MoeCounters& to, const MoeCounters& n) {
@@ -1121,17 +1315,27 @@ struct MoeStep::Impl {
         to.substituted_picks += n.substituted_picks;
     }
 
-    // x to fp32 and the Cold job's start, if the layer has Cold picks.
-    void start_cold(const dense::MoeInput& in) {
+    // in's rows of x_host to fp32, into the job's input from row in.first_row.
+    void convert_x(const dense::MoeInput& in) {
+        const std::size_t valid = static_cast<std::size_t>(in.rows) * kDim;
+        const std::span<const bfloat16> xh = in.x_host();
+        float* to = x.data() + (static_cast<std::size_t>(in.first_row) * kDim);
+        for (std::size_t i = 0; i < valid; ++i) {
+            to[i] = static_cast<float>(xh[i]);
+        }
+    }
+
+    // The Cold job's start over in.rows rows, if the layer has Cold picks; `convert`: x from in.x_host first (a
+    // sweep's union input has none: route converted each chunk's).
+    void start_cold(const dense::MoeInput& in, bool convert) {
         cold_started = !cold_picks.empty();
         if (!cold_started) {
             return;
         }
         const perf::Scope cold_scope(bd(), perf::Part::cold);
         const std::size_t valid = static_cast<std::size_t>(in.rows) * kDim;
-        const std::span<const bfloat16> xh = in.x_host();
-        for (std::size_t i = 0; i < valid; ++i) {
-            x[i] = static_cast<float>(xh[i]);
+        if (convert) {
+            convert_x(in);
         }
         perf::mark(bd(), in.layer, perf::Event::pool_start);
         // Case B's early reads: wave_read clears the slot's mark before the job can see it (their picks wait on it).
@@ -1181,16 +1385,21 @@ struct MoeStep::Impl {
                 // Open's warm-up (docs/architecture.md § 6.3) runs the chunk shape with no route: one pick of weight
                 // 0 runs the prefill ops once, before the captures, and adds exactly 0. The next route rewrites it.
                 const HotPick none{.row = 0, .expert = 0, .slot = 0, .weight = 0.0f};
-                hot->write_picks(in.layer, R, std::span(&none, 1));
+                hot->write_picks(in.layer, R, std::span(&none, 1), in.chunk);
             }
-            hot->enqueue(in.layer, the_cache().slots(in.layer), in.x_fp8, work->hot_sum(R));
+            hot->enqueue(in.layer, the_cache().slots(in.layer), in.x_fp8, work->hot_sum(R, in.chunk), in.chunk);
         } else if (any_slots) {
             // The Hot sum is shared by all layers: it still holds an earlier layer's sum.
-            work->zero_hot(R);
+            work->zero_hot(R, in.chunk);
         }
     }
 
     void cold_phase(const dense::MoeInput& in) {
+        const bool sweep = in.chunks > 1;
+        if (sweep && (!sweeping() || sw.layer != in.layer || sw.next != sw.chunks)) {
+            throw std::logic_error(
+                "MoeStep: cold() of sweep layer " + std::to_string(in.layer) + " before its chunks' route()");
+        }
         if (!pending || pending->layer != in.layer) {
             throw std::logic_error("MoeStep: cold() without route() of layer " + std::to_string(in.layer));
         }
@@ -1205,15 +1414,22 @@ struct MoeStep::Impl {
                 work->wait_device();
                 t.device_ms = ms_since(t0);
             }
-            start_cold(in);
+            if (sweep) {
+                start_cold(*union_in, false);
+            } else {
+                start_cold(in, true);
+            }
         }
+        // A sweep's observe and Usage Profile count wait for end(), chunk by chunk (decision 24).
         if (cold_started) {
             {
                 const perf::Scope gate(bd(), perf::Part::promotion);
                 c.resume_writes();
             }
             try {
-                observe(step);
+                if (!sweep) {
+                    observe(step);
+                }
             } catch (...) {
                 cold->wait();  // no device call while the gate is open: close it before the error goes up
                 c.pause_writes();
@@ -1243,39 +1459,79 @@ struct MoeStep::Impl {
             if (streaming) {
                 count_stream(job);
             }
-        } else {
+        } else if (!sweep) {
             observe(step);
         }
         host->end_waves(wave_last);  // after every layer's wait: the step's transients become computed (§ 10.3)
         wave_last.clear();
         end_stream();
-        // The staging's rows from `dirty` on are 0. A layer without Cold picks only zeroes what is not 0 yet: zeros
-        // after zeros write nothing.
-        int& dirty = cold_rows[R];
-        const perf::Scope write(bd(), perf::Part::sync);
-        std::vector<dense::E0Region> regions;
-        if (cold_started) {
-            regions = dense::e0_regions(dirty, in.rows);
-            dirty = in.rows;
-        } else if (dirty > 0) {
-            regions.push_back({.first_row = 0, .rows = dirty, .zero = true});
-            dirty = 0;
+        if (sweep) {
+            // No L3 write: cold_sum writes each chunk's rows of y before that chunk's segment A of the next layer.
+            sw.cold_layer = in.layer;
+            sw.cold_any = cold_started;
+            cold_started = false;
+            if (options.step_progress) {
+                options.step_progress();
+            }
+            return;
         }
+        write_cold_rows(R, in.rows, 0, cold_started);
         cold_started = false;
-        perf::count_writes(bd(), perf::Write::l3, regions.size());
-        for (const dense::E0Region& region : regions) {
-            const std::span<const float> src = region.zero ? std::span<const float>{}
-                                                           : std::span<const float>(y).subspan(
-                                                                 static_cast<std::size_t>(region.first_row) * kDim,
-                                                                 static_cast<std::size_t>(region.rows) * kDim);
-            work->write_cold(R, region.first_row, region.rows, src);
-        }
         perf::mark(bd(), in.layer, perf::Event::l3_written);
         // The step watchdog's layer mark (STEP-WATCHDOG-GROWN-CHUNK): an all-resident 8,192-row chunk has no reads
         // to mark and lasts minutes. route()'s readback proved the device ran this layer, so a hung device stops
         // the marks.
         if (in.rows > decode_rows && options.step_progress) {
             options.step_progress();
+        }
+    }
+
+    // The Cold sum's rows y[first .. first + rows) into staging rows 0 .. rows of shape R; `any`: the layer had a Cold
+    // job (else y is not written: zeros). The staging's rows from `dirty` on are 0. A layer without Cold picks only
+    // zeroes what is not 0 yet: zeros after zeros write nothing.
+    void write_cold_rows(int R, int rows, int first, bool any) {
+        int& dirty = cold_rows[R];
+        const perf::Scope write(bd(), perf::Part::sync);
+        std::vector<dense::E0Region> regions;
+        if (any) {
+            regions = dense::e0_regions(dirty, rows);
+            dirty = rows;
+        } else if (dirty > 0) {
+            regions.push_back({.first_row = 0, .rows = dirty, .zero = true});
+            dirty = 0;
+        }
+        perf::count_writes(bd(), perf::Write::l3, regions.size());
+        for (const dense::E0Region& region : regions) {
+            const std::span<const float> src = region.zero
+                                                   ? std::span<const float>{}
+                                                   : std::span<const float>(y).subspan(
+                                                         static_cast<std::size_t>(first + region.first_row) * kDim,
+                                                         static_cast<std::size_t>(region.rows) * kDim);
+            work->write_cold(R, region.first_row, region.rows, src);
+        }
+    }
+
+    // A sweep's cold_sum(c): chunk c's valid rows of the layer's Cold sum into the one L3 staging at R (§ 10.7).
+    // Refused once chunk c of the next layer was routed: that layer's job may be writing y.
+    void cold_sum(const dense::MoeInput& in) {
+        if (!sweeping() || in.layer != sw.cold_layer || in.chunks != sw.chunks || in.chunk < 0 ||
+            in.chunk >= sw.chunks) {
+            throw std::logic_error(
+                "MoeStep: cold_sum() of layer " + std::to_string(in.layer) + " chunk " + std::to_string(in.chunk) +
+                " before that layer's cold()");
+        }
+        if (sw.layer != sw.cold_layer && !(sw.layer == sw.cold_layer + 1 && in.chunk >= sw.next)) {
+            throw std::logic_error(
+                "MoeStep: cold_sum() of layer " + std::to_string(in.layer) + " chunk " + std::to_string(in.chunk) +
+                " after the next layer's route() of that chunk");
+        }
+        const auto c = static_cast<std::size_t>(in.chunk);
+        if (in.first_row != sw.first_row[c] || in.rows != sw.rows[c]) {
+            throw std::logic_error("MoeStep: cold_sum() of chunk " + std::to_string(in.chunk) + ": not its rows");
+        }
+        write_cold_rows(chunk_tokens, in.rows, in.first_row, sw.cold_any);
+        if (in.chunk == sw.chunks - 1) {
+            perf::mark(bd(), in.layer, perf::Event::l3_written);
         }
     }
 
@@ -1482,9 +1738,12 @@ struct MoeStep::Impl {
 
     // docs/architecture.md § 8.2.6: prompt rows wait for their Session's end_prompt(); a step with decode or score
     // rows ticks once over them, as decode if any is a decode row, for the first of them's request.
-    void end(const dense::Step&) {
+    void end(const dense::Step& s) {
         close_layer();
         last.assign(timings.begin(), timings.end());
+        if (sweeping()) {
+            replay(s);
+        }
         std::uint32_t ticked = 0, first = 0;
         bool decode = false;
         for (std::size_t i = 0; i < step_rows; ++i) {
@@ -1508,6 +1767,30 @@ struct MoeStep::Impl {
         }
         const perf::Scope gate(bd(), perf::Part::promotion);
         the_cache().resume_writes();
+    }
+
+    // A sweep's records as W chunk steps' (§ 10.7, decision 24): chunk by chunk, each over its layers, observe and the
+    // Usage Profile's count, then the trace's step record; the layer times on the last chunk's record, 0 elsewhere.
+    void replay(const dense::Step& step) {
+        for (std::size_t c = 0; c < sw.first_row.size(); ++c) {
+            const auto first = static_cast<std::size_t>(sw.first_row[c]);
+            const auto rows = static_cast<std::size_t>(sw.rows[c]);
+            if (rows == 0) {
+                continue;
+            }
+            for (int layer = 0; layer < dims.layers; ++layer) {
+                if (sw.routed[static_cast<std::size_t>(layer)] == 0) {
+                    continue;
+                }
+                bind_layer(layer, true);
+                const placement::LayerStep s = layer_step(layer, first, rows, step);
+                observe(s);
+                if (trace != nullptr) {
+                    const bool last_chunk = c + 1 == sw.first_row.size();
+                    trace->step(s, last_chunk ? timings[layer] : placement::LayerTiming{});
+                }
+            }
+        }
     }
 
     void end_prompt(int s) {
@@ -1559,16 +1842,17 @@ MoeStep::~MoeStep() = default;
 
 void MoeStep::prepare(const dense::Context& ctx) {
     impl_->backend->bind(ctx.device);
-    impl_->prepare(ctx.decode_rows, ctx.chunk_tokens);
+    impl_->prepare(ctx.decode_rows, ctx.chunk_tokens, ctx.sweep_tokens);
 }
 
 void MoeStep::begin(const dense::Step& step) { impl_->begin(step); }
 void MoeStep::route(const dense::MoeInput& in) { impl_->route(in); }
 void MoeStep::hot(const dense::MoeDeviceInput& in) { impl_->hot_phase(in); }
 void MoeStep::cold(const dense::MoeInput& in) { impl_->cold_phase(in); }
+void MoeStep::cold_sum(const dense::MoeInput& in) { impl_->cold_sum(in); }
 
 void MoeStep::combine(const dense::MoeDeviceInput& in, ttnn::Tensor& out) {
-    impl_->work->combine(static_cast<int>(in.x_fp8.logical_shape()[-2]), out);
+    impl_->work->combine(static_cast<int>(in.x_fp8.logical_shape()[-2]), in.chunk, out);
 }
 
 void MoeStep::end(const dense::Step& step) { impl_->end(step); }
@@ -1614,8 +1898,8 @@ std::unique_ptr<MoeStep> Access::make(
         std::move(backend), std::move(policy), profile, trace, std::move(options), host_budget, heat_scale)));
 }
 
-void Access::prepare(MoeStep& step, int decode_rows, int chunk_tokens) {
-    step.impl_->prepare(decode_rows, chunk_tokens);
+void Access::prepare(MoeStep& step, int decode_rows, int chunk_tokens, int sweep_tokens) {
+    step.impl_->prepare(decode_rows, chunk_tokens, sweep_tokens > 0 ? sweep_tokens : chunk_tokens);
 }
 
 void Access::set_skip_hook(MoeStep& step, SkipHook hook) { step.impl_->skip_observer = std::move(hook); }

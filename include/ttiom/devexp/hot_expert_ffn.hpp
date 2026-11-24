@@ -37,16 +37,23 @@ public:
     // Bytes allocate_scan() takes for a largest layer of `slots` slots (1,097,728 B per slot at 32 rows); MOE sizes
     // the Expert Cache budget with it before Policy::initial() settles (ARCH § 4.3).
     static std::uint64_t scan_bytes(int slots);
-    // After Policy::initial(), before the ExpertCache constructor, once: the scan outputs for the largest slots[l]
-    // and the per-layer pick tables, zero-filled.
-    void allocate_scan(std::span<const std::uint16_t> slots);
+    // The DRAM one set of the prefill shape's flat pick tables takes for a largest layer of `slots` slots, in the
+    // Expert Cache budget's unit (free bytes per bank × banks); 0 at max_rows 32 or 0 slots. A Prefill Sweep's
+    // W_max − 1 extra sets come out of the budget with the scan outputs (ARCH §§ 4.3, 4.4).
+    std::uint64_t prefill_table_bytes(int slots) const;
+    // After Policy::initial(), before the ExpertCache constructor, once: the scan outputs for the largest slots[l],
+    // the per-layer pick tables and `prefill_sets` sets of the prefill shape's flat tables (one per Prefill Sweep
+    // chunk), zero-filled.
+    void allocate_scan(std::span<const std::uint16_t> slots, int prefill_sets = 1);
 
     // Host part (MoE route): writes layer's pick tables on CQ0; R = 32 or max_rows. Each pick's slot is below the
     // layer's slots, each (row, slot) at most once, rows below R, and at R = max_rows at most 6 picks per row;
-    // otherwise std::invalid_argument, before any table changes. Prefill groups are also kept on the host for the
-    // next enqueue() of the layer. Returns the number of host → device writes it made (at R = 32 one per table, mask
-    // and weights, whose bytes differ from its last write, 0 to 2; 4 or 0 at max_rows; 0 for a layer without slots).
-    int write_picks(int layer, int R, std::span<const HotPick> picks);
+    // otherwise std::invalid_argument, before any table changes. At max_rows the picks go into table set `set`, and
+    // its prefill groups are also kept on the host for the next enqueue() of the layer from that set; at R = 32 only
+    // set 0 exists. A set outside the allocated ones is std::out_of_range. Returns the number of host → device writes
+    // it made (at R = 32 one per table, mask and weights, whose bytes differ from its last write, 0 to 2; 4 or 0 at
+    // max_rows; 0 for a layer without slots).
+    int write_picks(int layer, int R, std::span<const HotPick> picks, int set = 0);
     // Device part (MoE hot): only enqueues device work, on the calling (step) thread; at R = 32 the same ops on the
     // same buffers whatever the picks, so DENSE captures it in segment B_L.
     // slots: Coded Form, [1, count, 5760, 272] UINT32 ROW_MAJOR per matrix.
@@ -54,7 +61,8 @@ public:
     // out: fp32 [1, 1, R, 5120] TILE, preallocated by the caller and overwritten:
     //      row r = sum over r's picks of weight * FFN_slot(x_fp8[r]), in ascending slot order; rows without picks
     //      are 0.
-    void enqueue(int layer, const SlotTensors& slots, const ttnn::Tensor& x_fp8, ttnn::Tensor& out);
+    // set: the table set write_picks wrote (max_rows only; std::out_of_range as there).
+    void enqueue(int layer, const SlotTensors& slots, const ttnn::Tensor& x_fp8, ttnn::Tensor& out, int set = 0);
     // write_picks + enqueue, for tests and eager callers.
     void run(
         int layer,

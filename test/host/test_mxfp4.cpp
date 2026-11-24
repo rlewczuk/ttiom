@@ -256,6 +256,20 @@ TEST_SUITE("mxfp4") {
         }
     }
 
+    TEST_CASE("a row's bits in a Prefill Sweep's 8,192-row job equal its own 2,048-row chunk's") {
+        // docs/architecture.md § 10.7 Accuracy, item 2: the sweep's one Cold job has n = 4 × 2,048 rows, ≈ 768 rows
+        // an expert here (1 or 2 picks a row over 16 experts), against ≈ 192 in a chunk's job.
+        const Batch big = batch(1, 4 * kMaxRows, {1, 2}, first_experts(16), 940);
+        auto k = hd::make_mxfp4_kernel(layout(), pool_of(14), 4 * kMaxRows);
+        const auto y = run(*k, 1, big);
+        for (const int c : {0, 3}) {
+            CAPTURE(c);
+            const auto alone = run(*k, 1, rows_of(big, c * kMaxRows, kMaxRows));
+            CHECK(th::same_bits(
+                std::span<const float>(y).subspan(static_cast<std::size_t>(c) * kMaxRows * kDim, alone.size()), alone));
+        }
+    }
+
     TEST_CASE("start refuses a pick without a record and an expert with two records, before writing y") {
         auto k = hd::make_mxfp4_kernel(layout(), pool_of(14), kMaxRows);
         const Batch b = batch(0, 2, {6}, first_experts(16), 940);

@@ -3,7 +3,8 @@
 // MOE's streaming prefill (005-SSD-STREAMING/PREFILL-STREAM) on the real kernels of both Host Forms: a 64-row chunk
 // step over layer 0's 16 synthetic experts with none, half and all of them Offline, the stream reads served in a
 // seeded random order with random delays, gives the all-resident Cold sum bit for bit, each Offline Expert read once
-// and sent in ascending id; and on a serial fake drive of 25 ms per read, the stream counts. Nothing is written to
+// and sent in ascending id; on a serial fake drive of 25 ms per read, the stream counts; and a Prefill Sweep's one
+// Cold job (005-SSD-STREAMING/SWEEP-MOE) gives each chunk's Cold sum of its own chunk step. Nothing is written to
 // disk. Shares test_moe_waves_kernel's main (CPU checks).
 
 #include <doctest/doctest.h>
@@ -152,7 +153,8 @@ struct StreamRig {
         const std::vector<int>& resident,
         std::uint64_t seed,
         ttiom::perf::Breakdown* bd = nullptr,
-        std::chrono::microseconds serial = {}) :
+        std::chrono::microseconds serial = {},
+        int sweep_tokens = 0) :
         reads(f, seed, serial), rig(setup(f, bd)) {
         rig.world.slot = [](int layer, int) { return layer == 0 ? -1 : 0; };
         std::vector<ttiom::placement::Prefetch> fill;
@@ -164,7 +166,7 @@ struct StreamRig {
                  .expert = static_cast<ttiom::placement::Expert>(e)});
         }
         rig.world.host_fill_loads = fill;
-        rig.prepare();
+        rig.prepare(sweep_tokens);
         rig.cache->wait_fill();
     }
     HostRig::Setup setup(const Form& f, ttiom::perf::Breakdown* bd) {
@@ -293,4 +295,70 @@ TEST_CASE("stream on the kernels: counts on a serial drive of 25 ms per read (lo
     CHECK(t.stream_span_ms <= 1.5 * injected);
     CHECK(t.stream_stall_ms >= 0.5 * injected);
     CHECK(t.stream_stall_ms <= 1.5 * injected);
+}
+
+TEST_CASE("stream on the kernels: a sweep's one Cold job gives each chunk's Cold sum of its own chunk step") {
+    // W = 3 over 148 rows, the last chunk 20 rows (its chunk step at R = 32, the sweep's at R = 64). Layer 0's experts
+    // 0-7 are Hot, 8-15 Cold, half of them Offline; chunk 0 picks only Cold ones, chunk 1 only Hot ones (its x never
+    // enters the job), chunk 2 both.
+    // Each chunk's x is its own (x_of of the prompt row), through the Driver's one x buffer, overwritten by the next
+    // chunk's as DENSE's readback does: a chunk's x converted at another row, or not at all, changes its Cold sum.
+    constexpr int kRows = (2 * kChunk) + 20;
+    const auto slot = [](int layer, int e) { return layer != 0 ? 0 : (e < 8 ? e % 4 : -1); };
+    const auto picks = [](int layer, std::int64_t pos, int j) {
+        if (layer != 0 || pos >= 2 * kChunk) {
+            return pick_of(layer, pos, j);
+        }
+        return static_cast<int>((pos + j) % 8) + (pos < kChunk ? 8 : 0);
+    };
+    const std::vector<int> resident = range(8, kExperts, 2);
+    std::vector<std::vector<float>> want;
+    {
+        StreamRig ref(iq2xs(), resident, 11);
+        ref.rig.world.slot = slot;
+        for (int first = 0; first < kRows; first += kChunk) {
+            const int rows = std::min(kChunk, kRows - first);
+            const int R = rows <= kDecodeRows ? kDecodeRows : kChunk;
+            Driver d = ref.rig.driver();
+            d.picks = picks;
+            d.x = [first](int row, std::size_t col) { return x_of(first + row, col); };
+            d.after_cold = [&](int layer) {
+                if (layer == 0) {
+                    const auto& st = ref.rig.world.staging.at(R);
+                    want.emplace_back(
+                        st.begin(), st.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(rows) * kDim));
+                }
+            };
+            d.run(Mode::Prefill, first, rows);
+        }
+    }
+    REQUIRE(want.size() == 3);
+    const auto nonzero = [](const std::vector<float>& v) {
+        return std::any_of(v.begin(), v.end(), [](float x) { return x != 0.0f; });
+    };
+    CHECK(nonzero(want[0]));
+    CHECK(!nonzero(want[1]));  // Hot only
+    CHECK(nonzero(want[2]));
+    StreamRig s(iq2xs(), resident, 12, nullptr, {}, 3 * kChunk);
+    s.rig.world.slot = slot;
+    Driver d = s.rig.driver();
+    d.picks = picks;
+    d.x = x_of;
+    std::vector<std::vector<float>> got;
+    d.after_cold_sum = [&](int layer, int c) {
+        if (layer == 0) {
+            const int rows = std::min(kChunk, kRows - (c * kChunk));
+            const auto& st = s.rig.world.staging.at(kChunk);
+            got.emplace_back(
+                st.begin(), st.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(rows) * kDim));
+        }
+    };
+    d.sweep(0, kRows);
+    REQUIRE(got.size() == 3);
+    for (std::size_t c = 0; c < 3; ++c) {
+        CAPTURE(c);
+        CHECK(th::same_bits(got[c], want[c]));
+    }
+    CHECK(s.rig.world.cold_runs.empty());  // the real kernel, not FakeCold
+    CHECK(layer0(s.rig.world, "wave_read") == std::vector<std::string>{"9", "11", "13", "15"});
 }

@@ -709,6 +709,22 @@ def home_listing(home: Path, depth: int = 4) -> dict[str, list[int]]:
     return dict(sorted(out.items()))
 
 
+def harness_pids(exe: str) -> set[int]:
+    """The user's processes whose command line starts with the harness executable."""
+    return {p for p in serverrun._ppids() if serverrun._cmdline(p).startswith(exe)}
+
+
+def harness_left_check(report: Report, exe: str, before: set[int]) -> bool:
+    """no-harness-left: no harness process but those in `before` (running before the run, named in the detail)."""
+    now = harness_pids(exe)
+    left, pre = sorted(now - before), sorted(now & before)
+    detail = json.dumps([serverrun._cmdline(p) for p in left]) if left else "none"
+    if pre:
+        shown_pre = [{"pid": p, "cmdline": serverrun._cmdline(p)} for p in pre]
+        detail += f"; pre-existing, not counted: {json.dumps(shown_pre)}"
+    return report.check("no-harness-left", not left, detail)
+
+
 def run_main(args: argparse.Namespace) -> int:
     harness_name, case = args.harness, args.case
     if case != "local" and harness_name != "omp":
@@ -754,6 +770,7 @@ def run_main(args: argparse.Namespace) -> int:
     }
 
     def body(run: Run, report: Report) -> None:
+        before = harness_pids(str(harness.exe))  # a harness the user already runs is not the run's leftover
         deadline = time.monotonic() + run.budget_s - STOP_MARGIN_S
         argv = ["env", "-i", *env, str(harness.exe), "--version"]
         status, seconds, _, _ = run_harness(
@@ -805,9 +822,7 @@ def run_main(args: argparse.Namespace) -> int:
                 check_long_prefill(part_log, status, out, sub)
             rec["results"] = sub.results
             (run.dir / f"{part}.harness.json").write_text(json.dumps(rec, indent=2) + "\n")
-        exe = str(harness.exe)
-        left = [p for p in serverrun._ppids() if serverrun._cmdline(p).startswith(exe)]
-        report.check("no-harness-left", not left, json.dumps([serverrun._cmdline(p) for p in left]) or "none")
+        harness_left_check(report, str(harness.exe), before)
 
     try:
         return serverrun.run_script(run, body)

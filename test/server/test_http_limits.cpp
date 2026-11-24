@@ -51,6 +51,24 @@ Schedule schedule_held(const std::vector<Sent>& s, std::size_t piece, double p) 
     return {worst_ms < (p - p / 4) * 1000, worst_ms};
 }
 
+// Best of 5 for a deadline's upper bound. Under CPU oversubscription the accept thread's wake, the connection
+// thread's wake after its poll times out and the test thread's wake all add to `took`, and no client-side anchor
+// excludes them; a late deadline is late on every attempt (the pattern of test_tls.cpp). `attempt` runs one fresh
+// connection, CHECKs everything else itself and returns its `took`.
+template <typename Attempt>
+void check_upper_bound(const std::string& what, double bound, Attempt attempt) {
+    std::string tooks;
+    bool in_bound = false;
+    for (int i = 0; i < 5 && !in_bound; ++i) {
+        const double took = attempt();
+        tooks += std::to_string(took) + " ";
+        in_bound = took <= bound;
+    }
+    CAPTURE(what);
+    CAPTURE(tooks);
+    CHECK(in_bound);
+}
+
 }  // namespace
 
 TEST_SUITE("http") {
@@ -99,38 +117,43 @@ TEST_SUITE("http") {
 
     TEST_CASE("http: deadlines: partial headers then silence get 408 within the header deadline, then close") {
         Fixture f;
-        const auto t0 = Clock::now();
-        TestClient c(f.port());
-        REQUIRE(c.send("GET /echo HTTP/1.1\r\nX-Partial: "));
-        const auto r = c.read_response(std::chrono::seconds(2));
-        const double took = seconds_since(t0);
-        CHECK(r.status == 408);
-        CHECK(error_code(r) == "request_timeout");
-        CHECK(took >= p_s - 0.01);
-        CHECK(took <= p_s + slack_s(0.1));
-        CHECK(c.wait_closed(slack(std::chrono::seconds(2))) == Closed::eof);
+        check_upper_bound("partial headers", p_s + slack_s(0.1), [&] {
+            const auto t0 = Clock::now();
+            TestClient c(f.port());
+            REQUIRE(c.send("GET /echo HTTP/1.1\r\nX-Partial: "));
+            const auto r = c.read_response(std::chrono::seconds(2));
+            const double took = seconds_since(t0);
+            CHECK(r.status == 408);
+            CHECK(error_code(r) == "request_timeout");
+            CHECK(took >= p_s - 0.01);
+            CHECK(c.wait_closed(slack(std::chrono::seconds(2))) == Closed::eof);
+            return took;
+        });
     }
 
     TEST_CASE("http: deadlines: a silent new connection and an idle keep-alive one close silently") {
         Fixture f;
-        {
+        check_upper_bound("silent new connection", p_s + slack_s(0.1), [&] {
             const auto t0 = Clock::now();
             TestClient c(f.port());
             CHECK(c.read_raw(std::chrono::seconds(2)).empty());  // EOF, no bytes
             const double took = seconds_since(t0);
             CHECK(took >= p_s - 0.01);
-            CHECK(took <= p_s + slack_s(0.1));
-        }
-        {
+            return took;
+        });
+        // The idle deadline starts after the server wrote the 200, so before the client read it: the lower bound runs
+        // from before the request's send, the upper bound from after the response's read.
+        check_upper_bound("idle keep-alive", p_s + slack_s(0.1), [&] {
             TestClient c(f.port());
+            const auto t_sent = Clock::now();
             REQUIRE(c.send("GET /echo HTTP/1.1\r\n\r\n"));
             REQUIRE(c.read_response().status == 200);
             const auto t0 = Clock::now();
             CHECK(c.read_raw(std::chrono::seconds(2)).empty());
-            const double took = seconds_since(t0);
-            CHECK(took >= p_s - 0.02);
-            CHECK(took <= p_s + slack_s(0.1));
-        }
+            const auto closed = Clock::now();
+            CHECK(duration<double>(closed - t_sent).count() >= p_s - 0.01);
+            return duration<double>(closed - t0).count();
+        });
     }
 
     TEST_CASE("http: deadlines: a body trickled below 16 KiB/s x P gets 408; 4x that rate over 3 P completes") {

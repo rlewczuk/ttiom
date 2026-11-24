@@ -40,7 +40,7 @@ find_program(UV_EXECUTABLE uv)
 
 # Exits 77 before any case while $TTIOM_MODEL_DIR holds no manifest.json. One LayerStack::open of layers {1, 14},
 # shared by every case: 14.1 s quiet (open 4.8 s, every case <= 2.4 s, the read-issue case 0.09 s), counted in the
-# device label's recorded exception (docs/TESTING_MANUAL.md § Recorded exceptions). The read-issue case opens the
+# device label's budget (docs/TESTING_MANUAL.md § Test duration). The read-issue case opens the
 # loader's synthetic Engram File, so it is compiled only where loader_fixtures is registered (cached: 0.02 s).
 ttiom_add_test(NAME engram_device COMMAND test_engram_add LABEL device NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
 if(UV_EXECUTABLE)

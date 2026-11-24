@@ -261,6 +261,10 @@ std::optional<bool> ended_of(const Received& r) {
     const auto* e = r.events.empty() ? nullptr : std::get_if<EngineEnded>(&r.events.back());
     return e != nullptr ? std::optional<bool>(e->admitted) : std::nullopt;
 }
+bool progressed(const Received& r) {
+    return std::ranges::any_of(
+        r.events, [](const EngineEvent& e) { return std::holds_alternative<p::ProgressEvent>(e); });
+}
 
 // The id's harness sink, which on EngineEnded first re-sends the Request as "<id>-requeued" (SCHEDULER's requeue once)
 // and records whether send accepted it: 1, 0, or -1 when no EngineEnded came.
@@ -880,7 +884,9 @@ TEST_SUITE("supervisor") {
             }
         }
         CHECK(t_of(kill) - last_out >= 1.2 - 0.001);
-        CHECK(t_of(kill) - last_out <= 1.2 + slack_s(0.15));
+        // The traffic line is logged after last_out is set, so only the control thread's wake-up delays the kill; under
+        // load that delay has no fixed bound (164 ms seen at load 30).
+        CHECK(t_of(kill) - last_out <= 1.2 + slack_s(0.5));
         CHECK(hung->wait_logs("engine_exit")[0]["cause"] == "liveness");
         CHECK(ended_of(hung->wait("a")) == std::optional<bool>(true));
         std::this_thread::sleep_until(t0 + 3s);
@@ -920,13 +926,17 @@ TEST_SUITE("supervisor") {
     TEST_CASE("Desync") {
         const json error_line = {{"type", "error"}, {"t", 1.5}, {"code", "bad_json"}, {"message", "lost sync"}};
         const json rule = {
-            {"actions", json::array({{{"at", 1}, {"emit", {{"stream", "stderr"}, {"line", error_line}}}}})}};
+            {"actions", json::array({{{"at", 3}, {"emit", {{"stream", "stderr"}, {"line", error_line}}}}})}};
         Harness h(options({"fake.step_ms=20", script({{"rules", json::array({rule})}})}), Level::debug);
         h.sup().start();
         h.wait_state(EngineState::ready);
         REQUIRE(h.send("a", generate("a", "hi", 1000)));
         const Received a = h.wait("a");
-        CHECK(ended_of(a) == std::optional<bool>(true));
+        // stdout and stderr have no common order: under load the admission progress can be read after the desync and
+        // dropped, so admitted follows whether a progress reached the sink.
+        REQUIRE(ended_of(a).has_value());
+        CHECK(*ended_of(a) == progressed(a));
+        CHECK(a.after_done == 0);
         const auto exit = h.wait_logs("engine_exit");
         CHECK(exit[0]["cause"] == "desync");
         CHECK(h.wait_logs("engine_kill")[0]["cause"] == "desync");

@@ -13,6 +13,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <numeric>
 #include <span>
@@ -51,19 +52,61 @@ std::vector<Scenario> scenarios() {
         }
     }
     std::sort(out.begin(), out.end(), [](const Scenario& a, const Scenario& b) { return a.name < b.name; });
-    REQUIRE(out.size() >= 17);
+    REQUIRE(out.size() >= 24);
     return out;
 }
 
-Budgets budgets_of(const json& j) {
-    return ttiom::test::placement::one_card(
-        j["budgets"]["cache_bytes"].get<std::uint64_t>(), j["budgets"]["slot_bytes"].get<std::vector<std::uint64_t>>());
-}
+// A scenario with a Host budget: the three-tier path, trace 2.1 (ORACLE-HOST).
+bool capped(const Scenario& s) { return s.expected["budgets"].contains("host"); }
 
 UsageProfile profile_of(const Scenario& s) {
     const fs::path path = s.input(".profile");
     REQUIRE_MESSAGE(fs::exists(path), path.string() << " is missing: run the placement_oracle test");
     return UsageProfile::load({.shipped = path, .learned = path.string() + ".unused", .shipped_only = true});
+}
+
+// The scenario's budgets; a capped one's Host classes from host_classes() over its records' 4 KiB-rounded bytes,
+// checked against the oracle's (its Python host_classes).
+Budgets budgets_of(const Scenario& s) {
+    const json& b = s.expected["budgets"];
+    Budgets out = ttiom::test::placement::one_card(
+        b["cache_bytes"].get<std::uint64_t>(), b["slot_bytes"].get<std::vector<std::uint64_t>>());
+    if (!capped(s)) {
+        return out;
+    }
+    const json& h = b["host"];
+    std::vector<std::uint64_t> slots;
+    for (const std::uint64_t r : h["record_bytes"].get<std::vector<std::uint64_t>>()) {
+        slots.insert(slots.end(), out.experts, (r + 4095) / 4096 * 4096);
+    }
+    out.host =
+        host_classes(h["bytes"].get<std::uint64_t>(), slots, h["reserve_floor"].get<std::uint32_t>(), profile_of(s));
+    out.host.copies_feed_promotions = h["copies_feed_promotions"].get<bool>();
+    const json& want = h["classes"];
+    REQUIRE(out.host.classes.size() == want.size());
+    for (std::size_t c = 0; c < want.size(); ++c) {
+        CAPTURE(c);
+        CHECK(out.host.classes[c].slot_bytes == want[c][0].get<std::uint64_t>());
+        CHECK(out.host.classes[c].slots == want[c][1].get<std::uint32_t>());
+        CHECK(out.host.classes[c].reserve_floor == want[c][2].get<std::uint32_t>());
+    }
+    return out;
+}
+
+// <name>.hostloads: the oracle's Placement.host_loads, 8 B each (u32 id, u16 layer, i16 expert).
+std::vector<Prefetch> read_host_loads(const fs::path& path) {
+    std::ifstream f(path, std::ios::binary);
+    REQUIRE_MESSAGE(f, path.string());
+    std::vector<Prefetch> out;
+    std::uint8_t r[8];
+    while (f.read(reinterpret_cast<char*>(r), 8)) {
+        Prefetch p{};
+        std::memcpy(&p.id, r, 4);
+        std::memcpy(&p.layer, r + 4, 2);
+        std::memcpy(&p.expert, r + 6, 2);
+        out.push_back(p);
+    }
+    return out;
 }
 
 std::string hex(std::uint64_t v) {
@@ -115,12 +158,17 @@ StrataConfig strata_constants() {
 
 struct Replay {
     std::size_t ticks = 0, steps = 0, promotions = 0;
-    std::map<std::string, std::uint64_t> results;  // by status
-    std::map<std::string, std::uint64_t> delays;   // Result tick - Promotion tick - 1
+    std::map<std::string, std::uint64_t> results;       // the Expert Cache's, by status
+    std::map<std::string, std::uint64_t> host_results;  // the Host Cache's (ids from kFirstPrefetchId), by status
+    std::map<std::string, std::uint64_t> delays;        // Result tick - Promotion tick - 1
+    std::size_t host_ticks = 0, tier_steps = 0, releases = 0;  // ticks with a Host tick record, steps with tiers
+    std::size_t host_decisions = 0;  // admit, host_evict, prefetch, cancel, tail_set, tail_clear entries
+    std::vector<std::uint64_t> tiers = std::vector<std::uint64_t>(4, 0);  // picks per Tier
 };
 
 // Feeds the scenario's trace to the policy, checking every tick against the oracle's
-// Promotions and heat digests.
+// Promotions and heat digests, and a tick with a Host tick record (2.1) against the
+// Decisions the oracle recorded there.
 Replay replay(const Scenario& s, Policy& policy) {
     const auto* strata = dynamic_cast<const StrataPolicy*>(&policy);
     const json& promotions = s.expected["promotions"];
@@ -133,16 +181,20 @@ Replay replay(const Scenario& s, Policy& policy) {
         if (const auto* step = std::get_if<StepRecord>(&*record)) {
             policy.observe(step->view());
             ++out.steps;
+            out.tier_steps += (step->flags & 8) != 0 ? 1 : 0;
+            for (const Tier t : step->tiers) {
+                ++out.tiers.at(static_cast<std::size_t>(t));
+            }
             continue;
         }
         const auto& tick = std::get<TickRecord>(*record);
         const std::size_t t = ++out.ticks;
         CAPTURE(t);
         for (const Result& r : tick.results) {
-            ++out.results
-                  [r.status == Result::Status::done     ? "done"
-                   : r.status == Result::Status::failed ? "failed"
-                                                        : "cancelled"];
+            ++(r.id >= kFirstPrefetchId ? out.host_results : out.results)
+                [r.status == Result::Status::done     ? "done"
+                 : r.status == Result::Status::failed ? "failed"
+                                                      : "cancelled"];
             if (const auto it = decided.find(r.id); it != decided.end()) {
                 ++out.delays[std::to_string(t - it->second - 1)];
             }
@@ -161,14 +213,34 @@ Replay replay(const Scenario& s, Policy& policy) {
         REQUIRE_MESSAGE(
             (next_promotion == promotions.size() || promotions[next_promotion][0].get<std::size_t>() > t),
             "a missing Promotion at tick " << t);
-        CHECK(d.evict.empty());
-        CHECK(d.prefetch.empty());
-        CHECK(d.cancel.empty());
-        CHECK(d.admit.empty());
-        CHECK(d.host_evict.empty());
-        CHECK(d.release.empty());
-        CHECK(d.tail_set.empty());
-        CHECK(d.tail_clear.empty());
+        if (tick.host) {  // the oracle's Decisions, recorded in the trace
+            ++out.host_ticks;
+            const Decisions& w = tick.decisions;
+            REQUIRE(d.promote.size() == w.promote.size());
+            for (std::size_t i = 0; i < w.promote.size(); ++i) {
+                CHECK(d.promote[i] == w.promote[i]);
+            }
+            CHECK(d.evict == w.evict);
+            CHECK(d.prefetch == w.prefetch);
+            CHECK(d.cancel == w.cancel);
+            CHECK(d.admit == w.admit);
+            CHECK(d.host_evict == w.host_evict);
+            CHECK(d.release == w.release);
+            CHECK(d.tail_set == w.tail_set);
+            CHECK(d.tail_clear == w.tail_clear);
+            out.releases += d.release.empty() ? 0 : 1;
+            out.host_decisions += d.admit.size() + d.host_evict.size() + d.prefetch.size() + d.cancel.size() +
+                                  d.tail_set.size() + d.tail_clear.size();
+        } else {
+            CHECK(d.evict.empty());
+            CHECK(d.prefetch.empty());
+            CHECK(d.cancel.empty());
+            CHECK(d.admit.empty());
+            CHECK(d.host_evict.empty());
+            CHECK(d.release.empty());
+            CHECK(d.tail_set.empty());
+            CHECK(d.tail_clear.empty());
+        }
         out.promotions += d.promote.size();
         if (strata != nullptr && t % 100 == 0) {
             REQUIRE(next_digest < digests.size());
@@ -189,7 +261,16 @@ TEST_SUITE("golden") {
         for (const Scenario& s : scenarios()) {
             CAPTURE(s.name);
             const std::unique_ptr<Policy> policy = make_policy(parse_config(s.expected["config"]));
-            const CardPlacement p = policy->initial(budgets_of(s.expected), profile_of(s)).cards.at(0);
+            const Placement all = policy->initial(budgets_of(s), profile_of(s));
+            const CardPlacement& p = all.cards.at(0);
+            if (capped(s)) {  // the Host Cache fill, against <name>.hostloads and its digest
+                REQUIRE(file_digest(s.input(".hostloads")) == s.expected["host_loads"]["digest"].get<std::string>());
+                const std::vector<Prefetch> want = read_host_loads(s.input(".hostloads"));
+                CHECK(want.size() == s.expected["host_loads"]["count"].get<std::size_t>());
+                CHECK(all.host_loads == want);
+            } else {
+                CHECK(all.host_loads.empty());
+            }
             const json& want = s.expected["placement"];
             CHECK(p.slots == want["slots"].get<std::vector<std::uint16_t>>());
             CHECK(p.spare == want["spare"].get<std::vector<std::uint8_t>>());
@@ -210,9 +291,25 @@ TEST_SUITE("golden") {
             REQUIRE(file_digest(s.input(".trace")) == s.expected["inputs_digest"].get<std::string>());
             REQUIRE(file_digest(s.input(".profile")) == s.expected["profile_digest"].get<std::string>());
             const std::unique_ptr<Policy> policy = make_policy(parse_config(s.expected["config"]));
-            (void)policy->initial(budgets_of(s.expected), profile_of(s));
+            (void)policy->initial(budgets_of(s), profile_of(s));
             const Replay r = replay(s, *policy);
             const json& totals = s.expected["totals"];
+            if (capped(s)) {  // 2.1: tiers in every step record, a Host tick record after every tick
+                CHECK(r.tier_steps == r.steps);
+                CHECK(r.host_ticks == r.ticks);
+                CHECK(json(r.tiers) == s.expected["coverage"]["tiers"]);
+                for (const char* status : {"done", "failed", "cancelled"}) {
+                    const auto it = r.host_results.find(status);
+                    CHECK(
+                        (it == r.host_results.end() ? 0 : it->second) ==
+                        s.expected["host_results"][status].get<std::uint64_t>());
+                }
+                CHECK(r.releases > 0);         // static and strata release every transient,
+                CHECK(r.host_decisions == 0);  // and decide nothing else on the Host side
+            } else {
+                CHECK(r.host_ticks == 0);
+                CHECK(r.host_results.empty());
+            }
             CHECK(r.ticks == totals["ticks"].get<std::size_t>());
             CHECK(r.steps == totals["steps"].get<std::size_t>() * 40);
             CHECK(r.promotions == totals["promotions"].get<std::size_t>());
@@ -247,13 +344,13 @@ TEST_SUITE("golden") {
         std::size_t n = 0;
         for (const Scenario& s : scenarios()) {
             const std::unique_ptr<Policy> policy = make_policy(parse_config(s.expected["config"]));
-            if (policy->name() != "strata") {
+            if (policy->name() != "strata" || capped(s)) {
                 continue;
             }
             CAPTURE(s.name);
             ++n;
             const UsageProfile profile = profile_of(s);
-            Budgets budgets = budgets_of(s.expected);
+            Budgets budgets = budgets_of(s);
             budgets.host = host_classes(half, slots, 17, profile);
             REQUIRE(budgets.host.classes.size() == 7);
             const Placement p = policy->initial(budgets, profile);
@@ -301,11 +398,11 @@ TEST_SUITE("golden") {
 
     TEST_CASE("StaticPolicy promotes nothing over 10,000 ticks of its scenario") {
         for (const Scenario& s : scenarios()) {
-            if (s.expected["config"].value("policy", "") == "static") {
+            if (s.expected["config"].value("policy", "") == "static" && !capped(s)) {
                 CHECK(s.expected["totals"]["ticks"].get<std::size_t>() >= 10'000);
                 const std::unique_ptr<Policy> policy = make_policy(parse_config(s.expected["config"]));
                 REQUIRE(policy->name() == "static");
-                (void)policy->initial(budgets_of(s.expected), profile_of(s));
+                (void)policy->initial(budgets_of(s), profile_of(s));
                 const Replay r = replay(s, *policy);
                 CHECK(r.ticks >= 10'000);
                 CHECK(r.promotions == 0);

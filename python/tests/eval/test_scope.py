@@ -14,11 +14,11 @@ from pathlib import Path
 
 import pytest
 
-from ttiom.client import Engine, EngineError, build_command
-from ttiom.eval import cli, host, report, scope
+from ttiom.client import Engine, EngineError, build_command, scope_argv
+from ttiom.eval import cli, default_cap, host, report, scope
 from ttiom.eval.runs import Record, RunError, Session
 
-from .conftest import ENGINE, ROOT, SPEED, write_stub
+from .conftest import ENGINE, ROOT, SPEED, marker_head, write_stub
 
 GIB = 1 << 30
 REAL_DEFAULT_CAP = scope.default_cap_bytes
@@ -370,15 +370,80 @@ def test_a_scope_needs_a_memory_max():
     assert "MemoryMax=1" in build_command(fake=True, engine="e", scope_unit="u", memory_max=1)
 
 
+def test_scope_argv_alone():
+    assert scope_argv("u", 5) == ["systemd-run", "--user", "--scope", "--quiet", "--unit=u", "-p", "MemoryMax=5", "--"]
+    for bad in (None, 0, "default", 1.5):
+        with pytest.raises(ValueError, match="memory_max"):
+            scope_argv("u", bad)
+
+
+def _helper(unit: str) -> list[str]:
+    return [sys.executable, "-P", "-m", "ttiom.eval.default_cap", f"--unit={unit}", "--"]
+
+
 def test_cap_default_argv(tmp_path, monkeypatch):
-    monkeypatch.setattr(scope, "default_cap_bytes", lambda memlock, available: (memlock, available) and 92 * GIB)
+    """Under default the client computes no MemoryMax: the helper takes systemd-run's place and passes no cap key."""
+    monkeypatch.setattr(host, "meminfo", lambda proc=None: pytest.fail("the client must not read meminfo"))
     argv = _argv(tmp_path, "--fake", "--cap-gib", "default")
-    assert f"MemoryMax={92 * GIB}" in argv
-    assert not any(a.startswith("memory.cap_mib") for a in argv)
-    monkeypatch.setattr(host, "meminfo", lambda proc=None: {"MemAvailable": 100 * GIB})
-    monkeypatch.setattr(scope, "default_cap_bytes", REAL_DEFAULT_CAP)
-    monkeypatch.setattr(resource, "getrlimit", lambda which: (160 * GIB, 160 * GIB))
-    assert f"MemoryMax={92 * GIB}" in _argv(tmp_path, "--fake", "--cap-gib", "default")
+    sets = ["--set", "placement.profile.shipped_only=true"]
+    assert argv == [*_helper(f"ttiom-eval-{os.getpid()}-1"), str(ENGINE), *sets, "--fake-backend"]
+    default = build_command(fake=True, engine="e", scope_unit="u", memory_max="default")
+    assert default == [*_helper("u"), "e", "--fake-backend"]
+
+
+def _meminfo(proc: Path, available: int) -> Path:
+    _write(proc / "meminfo", f"MemTotal: {200 * GIB // 1024} kB\nMemAvailable: {available // 1024} kB\n")
+    return proc
+
+
+def _run_helper(argv, proc: Path, memlock: int):
+    execs = []
+    code = default_cap.main(
+        argv, proc=proc, getrlimit=lambda which: (memlock, memlock), execvp=lambda f, a: execs.append((f, a))
+    )
+    return code, execs
+
+
+def test_default_cap_helper(tmp_path, capsys):
+    proc = _meminfo(tmp_path / "proc", 100 * GIB)
+    code, [(file, argv)] = _run_helper(["--unit=u", "--", "e", "-x"], proc, resource.RLIM_INFINITY)
+    assert (code, file, argv) == (0, "systemd-run", [*scope_argv("u", 92 * GIB), "e", "-x"])
+    line = capsys.readouterr().err
+    assert line == (
+        f"ttiom-eval: --cap-gib default: MemoryMax={92 * GIB} at the start "
+        f"(RLIMIT_MEMLOCK infinity, MemAvailable {100 * GIB})\n"
+    )
+    assert scope.started_cap([{"type": "ready"}, {"type": "client_unparsed", "text": line.rstrip()}]) == 92 * GIB
+    assert scope.started_cap([{"type": "client_unparsed", "text": "other"}]) is None
+    for bad in (["--", "e"], ["--unit=u", "e"], ["--unit=u", "--"], []):
+        assert _run_helper(bad, proc, GIB * 4) == (3, []), bad
+        assert capsys.readouterr().err.startswith("ttiom-eval: --cap-gib default: usage"), bad
+    assert _run_helper(["--unit=u", "--", "e"], tmp_path / "none", GIB * 4) == (3, [])
+    assert "MemAvailable is unreadable" in capsys.readouterr().err
+
+
+def test_cap_default_follows_the_lock_grant(tmp_path, monkeypatch, capsys):
+    """MemAvailable rises between the command's construction (34.5 GiB) and the lock grant (174 GiB): MemoryMax
+    follows the value at the grant, read inside device-run's job (Spec of EVAL-DEFAULT-CAP-AT-START)."""
+    monkeypatch.setattr(host, "meminfo", lambda proc=None: {"MemAvailable": int(34.5 * GIB)})
+    argv = _argv(tmp_path, "--model-dir", "/m/d", "--cap-gib", "default")
+    assert not any("MemoryMax=" in a for a in argv)
+    after = argv.index("--") + 1
+    assert argv[0] == str(ROOT / "scripts" / "device-run")
+    unit = f"ttiom-eval-{os.getpid()}-1"
+    assert argv[after : after + 6] == _helper(unit)
+    engine_part = argv[after + 6 :]
+    assert engine_part == [str(ENGINE), "--model-dir", "/m/d", "--set", "placement.profile.shipped_only=true"]
+    # the locks granted: device-run runs the argv after its --
+    monkeypatch.undo()
+    granted = _meminfo(tmp_path / "granted", 174 * GIB)
+    code, [(_, execd)] = _run_helper(argv[after + 4 :], granted, 160 * GIB)
+    assert code == 0 and execd == [*scope_argv(unit, 160 * GIB), *engine_part]
+    assert f"MemoryMax={int(26.5 * GIB)}" not in execd
+    # under 9 GiB free at the grant the cap would be under 1 GiB: an error, and the engine never starts
+    code, execs = _run_helper(argv[after + 4 :], _meminfo(tmp_path / "low", int(8.5 * GIB)), 160 * GIB)
+    assert (code, execs) == (3, [])
+    assert "under 1 GiB" in capsys.readouterr().err
 
 
 def test_short_l3_fails_before_any_engine(tmp_path, monkeypatch):
@@ -428,6 +493,37 @@ def test_speed_with_a_cap_records_memory(tmp_path, monkeypatch, fake_systemd):
     calls = _calls(fake_systemd)
     assert any(c.startswith(f"systemd-run --user --scope --quiet --unit={unit} -p MemoryMax={GIB} --") for c in calls)
     assert calls[-1] == f"systemctl --user reset-failed {unit}.scope"
+
+
+def test_speed_with_default_cap_records_memory(tmp_path, monkeypatch, fake_systemd):
+    """The helper really runs, as a subprocess, on a fixture meminfo: the scope's MemoryMax and the record's cap_bytes
+    are the value it computed."""
+    memlock = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
+    if memlock != resource.RLIM_INFINITY and memlock < 2 * GIB:
+        pytest.skip("soft RLIMIT_MEMLOCK under 2 GiB: --cap-gib default would be an error")
+    monkeypatch.setenv("TTIOM_EVAL_PROC_DIR", str(_meminfo(tmp_path / "proc", 20 * GIB)))
+    cap = REAL_DEFAULT_CAP(memlock, 20 * GIB)
+    assert _speed(tmp_path, monkeypatch, write_stub(tmp_path / "speed", SPEED), "--cap-gib", "default") == 0
+    unit = f"ttiom-eval-{os.getpid()}-1"
+    calls = _calls(fake_systemd)
+    assert any(c.startswith(f"systemd-run --user --scope --quiet --unit={unit} -p MemoryMax={cap} --") for c in calls)
+    [c] = json.loads((tmp_path / "out" / "summary.json").read_text())["configs"]
+    assert c["memory"]["cap_bytes"] == cap and c["memory"]["per_run"][0]["cap_bytes"] == cap
+
+
+def test_speed_with_default_cap_refused_names_the_reason(tmp_path, monkeypatch, capsys, fake_systemd):
+    """The helper refuses (MemAvailable 8.5 GiB at the start): the run fails with the helper's reason, not only its
+    exit code, and the engine never starts (review R1-1)."""
+    marker = tmp_path / "started"
+    stub = write_stub(tmp_path / "speed", SPEED, marker_head(marker))
+    monkeypatch.setenv("TTIOM_EVAL_PROC_DIR", str(_meminfo(tmp_path / "proc", int(8.5 * GIB))))
+    assert _speed(tmp_path, monkeypatch, stub, "--cap-gib", "default") == 1
+    err = capsys.readouterr().err
+    assert "ttiom-eval: error: --cap-gib default: the cap would be 0.50 GiB, under 1 GiB" in err, err
+    assert not marker.exists()
+    assert (
+        scope.refused_cap([{"type": "client_unparsed", "text": "ttiom-eval: --cap-gib default: MemoryMax=5 x"}]) is None
+    )
 
 
 def test_speed_without_a_cap_records_no_memory(tmp_path, monkeypatch, fake_systemd):

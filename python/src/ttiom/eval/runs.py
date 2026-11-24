@@ -9,15 +9,14 @@ import datetime
 import itertools
 import os
 import re
-import resource
 import time
 from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from ttiom import paths
 from ttiom.client import Engine, EngineError, build_command
-from ttiom.eval import host, hygiene, scope
-from ttiom.eval.errors import RunError  # noqa: F401 (re-exported: its importers take it from runs)
+from ttiom.eval import hygiene, scope
+from ttiom.eval.errors import RunError  # also re-exported: its importers take it from runs
 
 FAKE_VOCAB = 256  # the fake backend's byte ids, after its 3 special tokens
 # Last on every command line, so that neither --set nor --config turns it off (later --set wins).
@@ -105,7 +104,7 @@ class Session:
         self._runs_of: collections.Counter = collections.Counter()  # by name: memory.tsv's run
         self.records: list[Record] = []
 
-    def _options(self, keys: Iterable, unit: str | None = None, cap_bytes: int | None = None) -> dict:
+    def _options(self, keys: Iterable, unit: str | None = None, cap_bytes: int | str | None = None) -> dict:
         # The cap key after the configuration's, so it wins over a --set of the same key.
         cap_key = [("memory.cap_mib", self.cap_gib * 1024)] if isinstance(self.cap_gib, int) else []
         return {
@@ -123,13 +122,11 @@ class Session:
     def _unit(self, n: int) -> str | None:
         return None if self.cap_gib is None else f"ttiom-eval-{os.getpid()}-{n}"
 
-    def _cap_bytes(self) -> int | None:
-        """The scope's MemoryMax: --cap-gib N GiB, or under default the engine's rule read now."""
-        if self.cap_gib is None:
-            return None
-        if self.cap_gib == "default":
-            memlock = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
-            return scope.default_cap_bytes(memlock, (host.meminfo() or {}).get("MemAvailable"))
+    def _cap_bytes(self) -> int | str | None:
+        """The scope's MemoryMax: --cap-gib N GiB, or "default", which ttiom.eval.default_cap reads inside
+        device-run's job, after its locks are held (build_command)."""
+        if self.cap_gib is None or self.cap_gib == "default":
+            return self.cap_gib
         return self.cap_gib * scope.GIB
 
     def hygiene_dirs(self) -> list[Path]:
@@ -154,7 +151,7 @@ class Session:
         self._runs += 1
         self._runs_of[name] += 1
         unit = self._unit(self._runs)
-        cap_bytes = self._cap_bytes()  # under default, read after the gate, right before the start
+        cap_bytes = self._cap_bytes()
         deadline = time.monotonic() + self.budget_s()
         started = time.time()  # the journal fallback reads from here on
         engine = Engine(**self._options(keys, unit, cap_bytes), log_dir=self.out / name)
@@ -184,9 +181,14 @@ class Session:
             raise
         finally:  # every path, a Ctrl-C in either close included (plan Decision 6)
             if sampler is not None:
-                memory = self._scope_end(unit, sampler, cap_bytes, engine, started)
+                # under default, the cap the helper started the scope with (its stderr line), or None
+                cap = scope.started_cap(engine.events) if cap_bytes == "default" else cap_bytes
+                memory = self._scope_end(unit, sampler, cap, engine, started)
                 if memory["oom_killed"]:  # the cause of whatever failed
                     raise scope.OomKilled(name, unit, memory, engine.close(timeout=0), engine.events[-20:]) from error
+                refused = scope.refused_cap(engine.events) if cap is None and error is not None else None
+                if refused is not None:  # the helper's reason, not only its exit code
+                    raise RunError(refused) from error
         if code != 0:
             raise EngineError(code, engine.events[-20:])
         end = hygiene.machine_state()
@@ -195,7 +197,7 @@ class Session:
         )
 
     @staticmethod
-    def _scope_end(unit: str, sampler: scope.Sampler, cap_bytes: int, engine: Engine, started: float) -> dict:
+    def _scope_end(unit: str, sampler: scope.Sampler, cap_bytes: int | None, engine: Engine, started: float) -> dict:
         """After the engine's exit: the sampler stopped, the OOM check (and reset-failed), the run's memory object."""
         sampler.stop()
         oom = scope.check_oom(unit, since=started)

@@ -6,6 +6,7 @@ import json
 import queue
 import signal
 import subprocess
+import sys
 import threading
 import time
 from collections.abc import Iterable
@@ -25,6 +26,7 @@ __all__ = [
     "Score",
     "Token",
     "build_command",
+    "scope_argv",
 ]
 
 PROTOCOL = 3  # the engine protocol this client speaks: config.protocol must match it exactly
@@ -103,6 +105,13 @@ def _set_args(sets: Iterable) -> list[str]:
     return args
 
 
+def scope_argv(unit: str, memory_max: int) -> list[str]:
+    """`systemd-run --user --scope --quiet --unit=<unit> -p MemoryMax=<memory_max> --`, memory_max in bytes."""
+    if type(memory_max) is not int or memory_max < 1:
+        raise ValueError(f"memory_max {memory_max!r}: a scope takes a positive integer of bytes")
+    return ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}", "-p", f"MemoryMax={memory_max}", "--"]
+
+
 def build_command(
     model_dir=None,
     *,
@@ -119,9 +128,11 @@ def build_command(
 ) -> list[str]:
     """The argv Engine runs: [device-run --device --ram [--timeout S] --] [SCOPE] [taskset -c CPUS] ENGINE
     [--model-dir D] [--config F] [--set K=V]... [--fake-backend]. With fake, neither device-run nor a Model Directory.
-    With scope_unit, SCOPE is `systemd-run --user --scope --quiet --unit=<scope_unit> -p MemoryMax=<memory_max> --`:
-    the engine alone in a memory-capped user scope (systemd-run and taskset exec in place, so the engine keeps the
-    PID device-run started). log_dir is Engine's and does not change the argv."""
+    With scope_unit, SCOPE is scope_argv(scope_unit, memory_max): the engine alone in a memory-capped user scope
+    (systemd-run and taskset exec in place, so the engine keeps the PID device-run started). memory_max "default"
+    (ttiom-eval --cap-gib default) makes SCOPE `<python> -P -m ttiom.eval.default_cap --unit=<scope_unit> --`, which
+    reads the cap inside device-run's job, after its locks are held, and execs scope_argv with it. log_dir is
+    Engine's and does not change the argv."""
     root = _repo_root()
     argv = []
     if not fake and device_run:
@@ -131,11 +142,10 @@ def build_command(
                 raise ValueError(f"timeout_s {timeout_s!r}: device-run takes a positive integer of seconds")
             argv += ["--timeout", str(timeout_s)]
         argv.append("--")
-    if scope_unit is not None:
-        if type(memory_max) is not int or memory_max < 1:
-            raise ValueError(f"memory_max {memory_max!r}: a scope takes a positive integer of bytes")
-        argv += ["systemd-run", "--user", "--scope", "--quiet", f"--unit={scope_unit}", "-p", f"MemoryMax={memory_max}"]
-        argv.append("--")
+    if scope_unit is not None and memory_max == "default":
+        argv += [sys.executable, "-P", "-m", "ttiom.eval.default_cap", f"--unit={scope_unit}", "--"]
+    elif scope_unit is not None:
+        argv += scope_argv(scope_unit, memory_max)
     if cpus is not None:
         argv += ["taskset", "-c", str(cpus)]
     argv.append(str(engine if engine is not None else root / "build" / "ttiom"))

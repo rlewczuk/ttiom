@@ -88,7 +88,7 @@ def add_common(parser: argparse.ArgumentParser, kind: str, timeout_s: int | None
         metavar="N|default",
         type=_cap_gib,
         help="each engine alone in a systemd user scope with MemoryMax N GiB and --set memory.cap_mib=N*1024; "
-        "default: min(RLIMIT_MEMLOCK, MemAvailable - 8 GiB) and no cap key",
+        "default: min(RLIMIT_MEMLOCK, MemAvailable - 8 GiB), read after device-run's locks, and no cap key",
     )
     parser.add_argument(
         "--cores", type=int, choices=(8, 16), default=16, help="8: taskset to CPU 0's L3's first 8 cores (default 16)"

@@ -16,6 +16,13 @@ from ttiom.eval.errors import RunError
 
 GIB = 1 << 30
 SPARE = 8 * GIB  # --cap-gib default: MemAvailable less this, the engine's "auto" rule (docs/engine.md memory.cap_mib)
+# The stderr line of ttiom.eval.default_cap: plain text, which the client keeps as a client_unparsed event and the
+# server's supervisor as a wrapper message (an unknown JSON event would be a bad line there).
+STARTED_LINE = (
+    "ttiom-eval: --cap-gib default: MemoryMax={cap} at the start (RLIMIT_MEMLOCK {memlock}, MemAvailable {available})"
+)
+STARTED_PREFIX = STARTED_LINE.partition("{cap}")[0]
+HELPER_PREFIX = "ttiom-eval: --cap-gib default: "  # every line of the helper, its errors included
 CALL_TIMEOUT_S = 10  # every systemctl / journalctl call
 OOM_WAIT_S = 5  # how long check_oom waits for a scope still active or deactivating
 OOM_LINE = "killed by the OOM killer"  # journalctl --user -u <unit>.scope, when show fails
@@ -101,6 +108,26 @@ def default_cap_bytes(memlock: int, mem_available: int | None) -> int:
     if cap < GIB:
         raise RunError(f"--cap-gib default: the cap would be {cap / GIB:.2f} GiB, under 1 GiB")
     return cap
+
+
+def started_cap(events: list[dict]) -> int | None:
+    """The MemoryMax ttiom.eval.default_cap started the scope with, from its STARTED_LINE among the events; or None."""
+    for e in events:
+        text = e.get("text", "") if e.get("type") == "client_unparsed" else ""
+        if text.startswith(STARTED_PREFIX):
+            value = text.removeprefix(STARTED_PREFIX).partition(" ")[0]
+            if value.isdigit():
+                return int(value)
+    return None
+
+
+def refused_cap(events: list[dict]) -> str | None:
+    """Why ttiom.eval.default_cap refused to start the scope (its error line without "ttiom-eval: "); or None."""
+    for e in events:
+        text = e.get("text", "") if e.get("type") == "client_unparsed" else ""
+        if text.startswith(HELPER_PREFIX) and not text.startswith(STARTED_PREFIX):
+            return text.removeprefix("ttiom-eval: ")
+    return None
 
 
 def cores8_cpus(sys: Path = Path("/sys")) -> str:

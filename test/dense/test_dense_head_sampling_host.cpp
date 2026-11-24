@@ -438,17 +438,42 @@ TEST_SUITE("head sampling") {
         CHECK(gamma_q(50.0, 124.342 / 2) == doctest::Approx(0.05).epsilon(2e-3));  // df 100
     }
 
-    // 10,000 full-vocabulary draws each, on threads (one core: ~5-8 s a setting).
-    TEST_CASE("chi-square: temperature 0.7") {
-        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1});
+    // One s2 row a case, 10,000 full-vocabulary draws on 16 threads, exp-bound: 0.47-0.70 s at load 10 (io full avg60
+    // 10-11), 2.3-3.6 s at load 57-70 (io 1-2); both rows in one case took up to 10.1 s at load 76
+    // (005-SSD-STREAMING/HEAD-SAMPLING-CHI-SQUARE-TOP-P-10S-AT-LOAD-76).
+    constexpr std::array<std::int64_t, 1> at199{199};
+    constexpr std::array<std::int64_t, 1> at100{100};
+
+    TEST_CASE("chi-square: temperature 0.7, s2 at 199") {
+        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1}, at199);
     }
 
-    TEST_CASE("chi-square: top_k 40") { check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}); }
+    TEST_CASE("chi-square: temperature 0.7, s2 at 100") {
+        check_chi_square("temperature 0.7", Sampling{.temperature = 0.7f, .seed = 1}, at100);
+    }
 
-    TEST_CASE("chi-square: top_p 0.9") { check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}); }
+    TEST_CASE("chi-square: top_k 40, s2 at 199") {
+        check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}, at199);
+    }
 
-    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9") {
-        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1});
+    TEST_CASE("chi-square: top_k 40, s2 at 100") {
+        check_chi_square("top_k 40", Sampling{.top_k = 40, .seed = 1}, at100);
+    }
+
+    TEST_CASE("chi-square: top_p 0.9, s2 at 199") {
+        check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}, at199);
+    }
+
+    TEST_CASE("chi-square: top_p 0.9, s2 at 100") {
+        check_chi_square("top_p 0.9", Sampling{.top_p = 0.9f, .seed = 1}, at100);
+    }
+
+    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9, s2 at 199") {
+        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}, at199);
+    }
+
+    TEST_CASE("chi-square: temperature 0.7, top_k 40, top_p 0.9, s2 at 100") {
+        check_chi_square("all three", Sampling{.temperature = 0.7f, .top_p = 0.9f, .top_k = 40, .seed = 1}, at100);
     }
 
     TEST_CASE("sample_logits mask: empty and all-ones masks give today's ids") {
@@ -570,7 +595,6 @@ TEST_SUITE("head sampling") {
             thirds.push_back(i);
         }
         const std::vector<std::uint64_t> m = mask_of(kVocab, thirds);
-        const std::array<std::int64_t, 1> at100{100};
         check_chi_square("masked, temperature 1", Sampling{.seed = 1}, at100, m);
         // With top_p 0.9 the masked row keeps one id (df 0), so the cut is tested with top_k alone.
         check_chi_square(

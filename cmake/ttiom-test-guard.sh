@@ -5,7 +5,7 @@
 # private to cmake/TtiomTest.cmake:
 #
 #   ttiom-test-guard.sh --name TEST --timeout S [--wrap] [--take-locks] [--needs VAR]... [--lock LOCK]...
-#                       [--output DIR --input PATH...] -- CMD [ARGS...]
+#                       [--probe PATH] [--output DIR --input PATH...] -- CMD [ARGS...]
 #
 # It skips the test (exit 77, its SKIP_RETURN_CODE) while a --needs variable is
 # empty, or a --lock is missing from TTIOM_LOCKS_HELD, the comma list of locks that
@@ -50,11 +50,28 @@
 # counterpart, device-run's default wait (for direct device-run calls, quickcheck and
 # fullcheck's jobs), is $TTIOM_DEVICE_WAIT (default 600 s, .cswd/machine.env or the
 # environment).
+#
+# With --probe PATH (ttiom_device_probe), a test with --lock device whose lock an outer
+# device-run holds (one job of many device tests, as the Quickcheck runs them) marks the device
+# suspect while it runs: it writes $TTIOM_LOCK_DIR/device.suspect ("TEST\t<working dir>") and
+# removes it when CMD exits 0 or 77, so a failed, crashed or killed (ctest's TIMEOUT) test leaves
+# it. A test that finds the marker first runs PATH (limit 30 s) and, when that fails, resets the
+# device ($TTIOM_DEVICE_RESET, limit 300 s), printing "ttiom-test-guard: TEST: device hung after
+# <prev> (<probe line>); reset in N s" to stderr and appending it to $TTIOM_DEVICE_EVENTS when
+# set; a reset that fails fails the test (exit 70) without running it. So one hang costs only the
+# test that met it, not the rest of the job. The --take-locks path drops --probe: there each
+# failing test gets device-run's own reset.
 
 set -u
 
-name= timeout= wrap= take_locks= needs=() locks=() output= inputs=()
-args=("$@")
+name= timeout= wrap= take_locks= needs=() locks=() output= inputs=() probe=
+# The arguments for the --take-locks rerun: all but --probe, which stops at the first --.
+args=()
+for ((i = 1; i <= $#; i++)); do
+    if [ "${!i}" = -- ]; then args+=("${@:i}"); break; fi
+    if [ "${!i}" = --probe ]; then i=$((i + 1)); continue; fi
+    args+=("${!i}")
+done
 while [ $# -gt 0 ]; do
     case $1 in
         --name) name=$2; shift 2 ;;
@@ -63,6 +80,7 @@ while [ $# -gt 0 ]; do
         --take-locks) take_locks=1; shift ;;
         --needs) needs+=("$2"); shift 2 ;;
         --lock) locks+=("$2"); shift 2 ;;
+        --probe) probe=$2; shift 2 ;;
         --output) output=$2; shift 2 ;;
         --input) inputs+=("$2"); shift 2 ;;
         --) shift; break ;;
@@ -145,15 +163,42 @@ if [ -n "$output" ]; then
     set -- "${@//"$output"/$work}"
 fi
 
+# The suspect marker (see the header): probe and reset after a failed device test, then mark this one.
+suspect=
+if [ -n "$probe" ] && [ -n "${TTIOM_LOCK_DIR:-}" ] && [[ " ${locks[*]} " == *" device "* ]]; then
+    suspect=$TTIOM_LOCK_DIR/device.suspect
+    if [ -e "$suspect" ]; then
+        IFS=$'\t' read -r prev prev_dir < "$suspect"
+        [ "${prev_dir:-$PWD}" = "$PWD" ] || prev="$prev in $prev_dir"
+        found=$(timeout 30 "$probe" 2>/dev/null); st=$?
+        found=${found##*$'\n'}
+        [ $st -ne 124 ] || found="probe timed out after 30 s"
+        if [ $st -ne 0 ]; then
+            t0=$SECONDS
+            event() {
+                local line="ttiom-test-guard: $name: device hung after ${prev:-?} (${found:-probe exit $st}); $1"
+                echo "$line" >&2
+                [ -z "${TTIOM_DEVICE_EVENTS:-}" ] || echo "$line" >> "$TTIOM_DEVICE_EVENTS"
+            }
+            if [ -z "${TTIOM_DEVICE_RESET:-}" ] || ! timeout 300 "$TTIOM_DEVICE_RESET" >&2; then
+                event "reset failed (${TTIOM_DEVICE_RESET:-TTIOM_DEVICE_RESET is not set}); not run"
+                exit 70
+            fi
+            event "reset in $((SECONDS - t0)) s"
+        fi
+    fi
+    printf '%s\t%s\n' "$name" "$PWD" > "$suspect"
+fi
+
 export TTIOM_TEST_NAME=$name
 cmd=("$@")
 if [ -n "$wrap" ] && [ -n "${TTIOM_TEST_WRAPPER:-}" ]; then
     read -ra wrapper <<< "$TTIOM_TEST_WRAPPER"
     cmd=("${wrapper[@]}" "$@")
 fi
-[ -n "${TTIOM_TEST_WRITES:-}" ] || [ -n "$output" ] || exec "${cmd[@]}"
+[ -n "${TTIOM_TEST_WRITES:-}" ] || [ -n "$output" ] || [ -n "$suspect" ] || exec "${cmd[@]}"
 
-# Measuring the writes (docs/TESTING_MANUAL.md § Test disk writes), or --output: CMD runs as a child, so that
+# Measuring the writes (docs/TESTING_MANUAL.md § Test disk writes), --output or the suspect marker: CMD runs as a child, so that
 # its write_bytes (with those of everything it reaped) reach this shell's /proc/$$/io once it is
 # reaped. TERM and INT are passed on to it; the async child gets SIGINT and SIGQUIT back (bash
 # ignores them in background jobs) and keeps the guard's stdin.
@@ -214,6 +259,9 @@ if [ -n "${TTIOM_TEST_WRITES:-}" ]; then
         printf '%s\t%s\t(tt-metal logs)\n' "$logged" "$name" >> "$TTIOM_TEST_WRITES"
         rm -f "$tt_metal_since"
     fi
+fi
+if [ -n "$suspect" ] && { [ "$status" -eq 0 ] || [ "$status" -eq 77 ]; }; then
+    rm -f "$suspect"
 fi
 if [ -n "$output" ]; then
     if [ "$status" -eq 0 ]; then

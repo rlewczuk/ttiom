@@ -10,6 +10,9 @@
 #   NEEDS option is empty or a lock is missing from TTIOM_LOCKS_HELD (in a build
 #   configured with TTIOM_TEST_TAKE_LOCKS=ON it takes the missing locks through
 #   scripts/device-run instead; see its header). The label device implies LOCKS device.
+# - A test with LOCKS device gets the target ttiom_device_probe (test/support), when it is
+#   defined, as the guard's --probe: after a failed device test in the same device-run job,
+#   the next one probes the device and resets it when it is hung.
 # - host and device are the default set, which the Quickcheck runs; model and long are
 #   opt-in. A test case over 10 s needs a one-line reason here; one over 22.5 min is
 #   model or long, with its run command in a comment (docs/TESTING_MANUAL.md
@@ -82,6 +85,10 @@ function(ttiom_add_test)
             list(APPEND guard_args --lock ${lock})
         endif()
     endforeach()
+
+    if("device" IN_LIST arg_LOCKS AND TARGET ttiom_device_probe)
+        list(APPEND guard_args --probe $<TARGET_FILE:ttiom_device_probe>)
+    endif()
 
     if(("${arg_OUTPUT}" STREQUAL "") AND NOT ("${arg_INPUTS}" STREQUAL ""))
         message(FATAL_ERROR "${where}: INPUTS needs OUTPUT")

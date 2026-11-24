@@ -34,8 +34,11 @@
 # the largest entries, the generated inputs against 2 GiB, tt-metal's cache against 512 MiB and
 # its logs against 64 MiB, the disk + tmpfs total,
 # flagged OVER BUDGET above 768 MiB) comes next.
-# Neither changes the exit code or the summary line. See AGENTS.md and
-# docs/TESTING_MANUAL.md § Test duration, § Test disk writes.
+# Neither changes the exit code or the summary line. A device test that follows a failed one
+# probes the device and resets it when it is hung (cmake/ttiom-test-guard.sh, --probe); each such
+# reset is listed ("quickcheck: device hung after <test>; reset before <next> ...", from
+# <build>/quickcheck-device-events.log) before the FAIL or PASS line, without changing the exit
+# code. See AGENTS.md and docs/TESTING_MANUAL.md § Test duration, § Test disk writes.
 
 set -uo pipefail
 here=$(dirname "$(realpath "$0")")
@@ -57,18 +60,25 @@ jobs=${TTIOM_QUICKCHECK_JOBS:-4}
 export TT_METAL_LOGS_PATH=${TT_METAL_LOGS_PATH:-$build}
 
 log=$build/quickcheck.log times=$build/quickcheck-times.tsv writes=$build/quickcheck-writes.tsv
+events=$build/quickcheck-device-events.log
 : > "$log"
 # Before the style check and the build: the machine's load and I/O pressure before the run
 # adds its own. A plain echo: log_step's %q would write "?" as "\?".
 load0=$(load1) io0=$(io_full60)
 echo "== $(date +%T) start: load $load0, io full avg60 $io0" >> "$log"
 loads() { echo "load $load0 at start, $(load1) now; io full avg60 $io0 at start, $(io_full60) now"; }
-rm -f "$build"/quickcheck-{host,device}.log "$times" "$writes"
+rm -f "$build"/quickcheck-{host,device}.log "$times" "$writes" "$events"
 # The tests append their per-case times and writes here (test/support/test_times.hpp,
 # python/tests/conftest.py; the entry lines of writes: cmake/ttiom-test-guard.sh).
-export TTIOM_TEST_TIMES=$times TTIOM_TEST_WRITES=$writes
+export TTIOM_TEST_TIMES=$times TTIOM_TEST_WRITES=$writes TTIOM_DEVICE_EVENTS=$events
 start=$SECONDS
 show_tail() { echo "--- last $1 lines of $log ---"; tail -n "$1" "$log"; }
+# The device resets between device tests, from the guard's lines.
+show_events() {
+    [ -s "$events" ] || return 0
+    sed -E 's/^ttiom-test-guard: ([^:]+): device hung after (.*) \((.*)\); (.*)$/quickcheck: device hung after \2; reset before \1 (\3; \4)/' \
+        "$events" | tee -a "$log"
+}
 
 log_step "$log" style "$here/check-style"
 if ! "$here/check-style" >> "$log" 2>&1; then
@@ -126,6 +136,7 @@ run_tests() {
 fail() {
     local label=$1 st=$2 failed w
     show_tail 60
+    show_events
     case $st in
         124 | 137) echo "quickcheck: FAIL timeout after ${limit}s in the $label tests ($(times))"; exit 124 ;;
         75) # The wait device-run used, from its own message.
@@ -168,4 +179,5 @@ slow=$(awk -F'\t' '$1 > 10' "$times" 2>/dev/null | sort -rn)
 [ -z "$slow" ] || { echo "quickcheck: test cases over 10 s ($times; $(loads)):"; echo "$slow"; } | tee -a "$log"
 # The bytes the tests wrote (docs/TESTING_MANUAL.md § Test disk writes).
 "$here/test-writes" "$writes" | tee -a "$log"
+show_events
 echo "quickcheck: PASS ($((n_host + n_device)) tests; $(times))"

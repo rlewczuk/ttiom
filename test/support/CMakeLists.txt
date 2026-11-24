@@ -24,5 +24,13 @@ target_link_libraries(ttiom_test_main
         nlohmann_json::nlohmann_json
 )
 
+# The device health probe the test guard runs before a device entry that follows a failed one
+# (cmake/ttiom-test-guard.sh, --probe). UMD only, so it needs no tt-metal open.
+find_package(fmt CONFIG REQUIRED)  # umd's own dependency, which its package config does not find
+find_package(umd CONFIG REQUIRED)
+add_executable(ttiom_device_probe device_probe.cpp)
+target_link_libraries(ttiom_device_probe PRIVATE umd::tt-umd)
+ttiom_add_test(NAME device_probe COMMAND ttiom_device_probe LABEL device)
+
 add_subdirectory(dense)
 add_subdirectory(devexp)

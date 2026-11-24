@@ -677,6 +677,198 @@ def test_without_take_locks_a_test_whose_lock_is_not_held_is_still_skipped(scrat
     assert "device-run:" not in output
 
 
+# A device entry that fails leaves $TTIOM_LOCK_DIR/device.suspect; the next device entry of the job probes the
+# device (--probe, ttiom_device_probe) and resets it when the probe fails, so one hang costs only its own entry.
+
+
+class Suspect:
+    """A lock directory, a fake probe (exit $PROBE_EXIT, default 0) and a fake reset (exit $RESET_EXIT), both logging
+    to tmp/calls."""
+
+    def __init__(self, tmp):
+        tmp.mkdir()
+        self.dir = tmp / "locks"
+        self.dir.mkdir()
+        self.marker = self.dir / "device.suspect"
+        self.calls = tmp / "calls"
+        self.probe = tmp / "probe"
+        self.probe.write_text(
+            f'#!/bin/sh\necho probe >> {self.calls}\necho "UMD noise" >&2\n'
+            'if [ "${PROBE_EXIT:-0}" = 0 ]; then echo healthy; else echo "hung: NOC0"; fi\nexit ${PROBE_EXIT:-0}\n'
+        )
+        self.reset = tmp / "reset"
+        self.reset.write_text(f"#!/bin/sh\necho reset >> {self.calls}\nexit ${{RESET_EXIT:-0}}\n")
+        for script in (self.probe, self.reset):
+            script.chmod(0o755)
+
+    def env(self, **variables):
+        return {
+            "TTIOM_LOCKS_HELD": "device",
+            "TTIOM_LOCK_DIR": str(self.dir),
+            "TTIOM_DEVICE_RESET": str(self.reset),
+            **variables,
+        }
+
+    def run(self, *command, name="t", lock="device", probe=True, **variables):
+        args = [GUARD, "--name", name, "--timeout", "10"]
+        args += ["--lock", lock] if lock else []
+        args += ["--probe", str(self.probe)] if probe else []
+        return subprocess.run(
+            [*args, "--", *command],
+            env=clean_env(**self.env(**variables)),
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+
+    def log(self):
+        return self.calls.read_text().split() if self.calls.exists() else []
+
+
+@pytest.fixture
+def suspect(tmp_path):
+    return Suspect(tmp_path / "suspect")
+
+
+@pytest.mark.parametrize("measured", [False, True], ids=["exec", "writes"])
+@pytest.mark.parametrize(("code", "left"), [(0, False), (77, False), (3, True), (-9, True)])
+def test_a_device_entry_that_fails_leaves_the_suspect_marker_naming_it_and_one_that_passes_or_skips_does_not(
+    suspect, tmp_path, measured, code, left
+):
+    variables = {"TTIOM_TEST_WRITES": str(tmp_path / "writes.tsv")} if measured else {}
+    command = "ulimit -c 0; kill -KILL $$" if code < 0 else f"exit {code}"
+    result = suspect.run("sh", "-c", command, name="entry", **variables)
+    assert result.returncode == code
+    assert suspect.marker.exists() == left
+    if left:
+        assert suspect.marker.read_text().split("\t")[0] == "entry"
+    assert suspect.log() == []
+
+
+@pytest.mark.parametrize("measured", [False, True], ids=["exec", "writes"])
+def test_a_device_entry_after_a_marker_probes_and_runs_without_a_reset_when_the_probe_passes(
+    suspect, tmp_path, measured
+):
+    variables = {"TTIOM_TEST_WRITES": str(tmp_path / "writes.tsv")} if measured else {}
+    events = tmp_path / "events"
+    suspect.marker.write_text("before\t/checkout\n")
+    result = suspect.run("sh", "-c", f"echo ran >> {suspect.calls}", TTIOM_DEVICE_EVENTS=str(events), **variables)
+    assert result.returncode == 0, result.stderr
+    assert suspect.log() == ["probe", "ran"]
+    assert not suspect.marker.exists()
+    assert not events.exists()
+
+
+@pytest.mark.parametrize(
+    ("probe_exit", "found"), [(1, "hung: NOC0"), (2, "hung: NOC0"), (124, "probe timed out after 30 s")]
+)
+def test_a_device_entry_after_a_marker_resets_when_the_probe_fails_then_runs_and_records_the_event(
+    suspect, tmp_path, probe_exit, found
+):
+    # The marker names the entry and its working directory, given only when it is not this entry's.
+    events = tmp_path / "events"
+    suspect.marker.write_text(f"before\t{os.getcwd()}\n")
+    result = suspect.run(
+        "sh",
+        "-c",
+        f"test -e {suspect.marker} && echo ran >> {suspect.calls}",
+        name="after",
+        PROBE_EXIT=str(probe_exit),
+        TTIOM_DEVICE_EVENTS=str(events),
+    )
+    assert result.returncode == 0, result.stderr
+    # The entry runs under its own marker, which it removes when it passes.
+    assert suspect.log() == ["probe", "reset", "ran"]
+    assert not suspect.marker.exists()
+    line = re.compile(rf"^ttiom-test-guard: after: device hung after before \({re.escape(found)}\); reset in \d+ s$")
+    assert line.match(events.read_text()), events.read_text()
+    assert any(line.match(x) for x in result.stderr.splitlines()), result.stderr
+
+
+def test_a_reset_that_fails_fails_the_entry_with_70_without_running_it_and_keeps_the_marker(suspect, tmp_path):
+    events = tmp_path / "events"
+    suspect.marker.write_text("before\t/checkout\n")
+    result = suspect.run(
+        "sh", "-c", f"echo ran >> {suspect.calls}", PROBE_EXIT="1", RESET_EXIT="3", TTIOM_DEVICE_EVENTS=str(events)
+    )
+    assert result.returncode == 70
+    assert suspect.log() == ["probe", "reset"]
+    assert suspect.marker.exists()
+    assert "device hung after before in /checkout (hung: NOC0); reset failed" in events.read_text()
+
+
+@pytest.mark.parametrize(
+    "case", ["host entry", "no --probe", "no TTIOM_LOCK_DIR", "lock not held"], ids=lambda case: case
+)
+def test_without_a_device_lock_a_probe_or_a_lock_directory_the_guard_ignores_and_writes_no_marker(suspect, case):
+    suspect.marker.write_text("before\t/checkout\n")
+    variables = {}
+    if case == "no TTIOM_LOCK_DIR":
+        variables["TTIOM_LOCK_DIR"] = ""
+    if case == "lock not held":
+        variables["TTIOM_LOCKS_HELD"] = ""
+    result = suspect.run(
+        "sh",
+        "-c",
+        "exit 3",
+        lock=None if case == "host entry" else "device",
+        probe=case != "no --probe",
+        PROBE_EXIT="1",
+        **variables,
+    )
+    assert result.returncode == (77 if case == "lock not held" else 3)
+    assert suspect.log() == []
+    assert suspect.marker.read_text() == "before\t/checkout\n"
+
+
+def test_no_marker_means_no_probe(suspect):
+    result = suspect.run("true", PROBE_EXIT="1")
+    assert result.returncode == 0
+    assert suspect.log() == []
+    assert not suspect.marker.exists()
+
+
+def test_a_device_entrys_write_line_leaves_out_the_probe_and_the_reset(suspect, tmp_path, disk_tmp_path):
+    writes, junk = disk_tmp_path / "writes.tsv", disk_tmp_path / "junk"
+    suspect.reset.write_text(f"#!/bin/sh\nhead -c {4 * MiB} /dev/zero > {junk}; rm {junk}\n")
+    suspect.marker.write_text("before\t/checkout\n")
+    result = suspect.run("true", PROBE_EXIT="1", TTIOM_TEST_WRITES=str(writes))
+    assert result.returncode == 0, result.stderr
+    [written] = [int(bytes_) for bytes_, name, case in rows(writes) if case == "-"]
+    assert written < MiB
+
+
+def test_a_device_test_gets_the_probe_target_as_its_probe_and_the_next_entry_resets_after_a_failure(scratch, suspect):
+    # In a real build the target is test/support's ttiom_device_probe; here an imported one names the fake probe.
+    scratch.configure(
+        "add_executable(ttiom_device_probe IMPORTED)\n"
+        f'set_target_properties(ttiom_device_probe PROPERTIES IMPORTED_LOCATION "{suspect.probe}")\n'
+        'ttiom_add_test(NAME device_fails COMMAND sh -c "exit 3" LABEL device)\n'
+        "ttiom_add_test(NAME host_passes COMMAND true LABEL host)\n"
+        "ttiom_add_test(NAME device_passes COMMAND true LABEL device)\n"
+    )
+    statuses, output = scratch.run(**suspect.env(PROBE_EXIT="1"))
+    assert statuses == {"device_fails": "Failed", "host_passes": "Passed", "device_passes": "Passed"}, output
+    assert suspect.log() == ["probe", "reset"]
+    assert "device_passes: device hung after device_fails (hung: NOC0); reset in" in output
+    assert not suspect.marker.exists()
+
+
+def test_take_locks_passes_no_probe_on_since_device_run_resets_after_each_failing_test(scratch, locks, suspect):
+    scratch.configure(
+        "add_executable(ttiom_device_probe IMPORTED)\n"
+        f'set_target_properties(ttiom_device_probe PROPERTIES IMPORTED_LOCATION "{suspect.probe}")\n'
+        'ttiom_add_test(NAME device_fails COMMAND sh -c "exit 3" LABEL device)\n'
+        "ttiom_add_test(NAME device_passes COMMAND true LABEL device)\n",
+        Locks.TAKE,
+    )
+    statuses, output = scratch.run(**locks.env(PROBE_EXIT="1"))
+    assert statuses == {"device_fails": "Failed", "device_passes": "Passed"}, output
+    assert locks.reset_count() == 1
+    assert suspect.log() == []
+    assert not (locks.dir / "device.suspect").exists()
+
+
 PATHS_TEST = r"""
 #include <doctest/doctest.h>
 
@@ -855,6 +1047,7 @@ TEST_CASE("[own] writes over 8 MiB in process and runs a compiler child") {
 @pytest.fixture(scope="module")
 def cxx(tmp_path_factory):
     """A project configured and built once, with TTIOM_DATA_DIR set in its cache. Its tests: paths and writes,
+    test/support's device_probe (not built here),
     doctest executables on ttiom_test_main; then tests of its own executable target, an imported one, a script
     and a program."""
     scratch = Scratch(tmp_path_factory.mktemp("cxx"))
@@ -914,13 +1107,13 @@ def test_only_a_test_whose_command_is_an_own_executable_target_runs_through_the_
 ):
     wrapper, log = recorder
     variables = {"TTIOM_TEST_WRITES": str(tmp_path / "writes.tsv")} if measured else {}
-    statuses, _ = cxx.run("-E", "^(paths|writes)$", TTIOM_TEST_WRAPPER=wrapper, **variables)
+    statuses, _ = cxx.run("-E", "^(paths|writes|device_probe)$", TTIOM_TEST_WRAPPER=wrapper, **variables)
     assert statuses == {"target": "Passed", "imported": "Passed", "script": "Passed", "program": "Passed"}
     assert log.read_text().splitlines() == [f"extra-word {cxx.build / 'prog'}"]
 
 
 def test_without_a_wrapper_an_executable_target_runs_directly(cxx):
-    statuses, _ = cxx.run("-E", "^(paths|writes)$")
+    statuses, _ = cxx.run("-E", "^(paths|writes|device_probe)$")
     assert statuses == {"target": "Passed", "imported": "Passed", "script": "Passed", "program": "Passed"}
 
 

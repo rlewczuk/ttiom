@@ -22,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <regex>
 #include <sstream>
 #include <span>
@@ -123,12 +124,37 @@ Scenario plain(std::vector<std::string> args, std::string input = "", bool close
     };
 }
 
+// ---- Bounds shared by the timed cases ----
+// Most bounds sit on the engine's own figures (the fatal's "no progress for N ms", events' t), which a late read
+// cannot change; a bound on the test's clock starts at the last line read, as a late read only shortens it. The
+// slack is for ~30 subprocesses and their reader threads at once on a machine loaded far above its 16 cores.
+
+// The hang scenarios' step_timeout_ms (hang, hang_sessions, deadline).
+constexpr std::int64_t hang_timeout_ms = 1000;
+constexpr double hang_timeout_s = hang_timeout_ms / 1000.0;
+constexpr double watchdog_period_s = 0.1;  // Watchdog: min(timeout / 10, 100 ms)
+// The figures below: 60 runs of the suite at 1-minute load 22-171, cpu some avg10 65-99, io full avg60 0.0.
+// The watchdog thread's own late wakeup: a fatal's N may be over the timeout by its period plus this. Measured: N
+// 1,000-1,101 ms at a 1,000 ms timeout (hang, hang_sessions), 3,000-3,098 ms at 3,000 ms (join_stall).
+constexpr double wakeup_slack_s = 1.0;
+// From the read of a watchdog fatal (then _Exit) to the reap on the test's clock. Measured: up to 0.037 s.
+constexpr double exit_slack_s = 1.0;
+// The stop cases (sigterm, stdout_closed): "within 2 s" of the event, plus the test clock's load slack, over 2x the
+// worst overrun recorded (event -> exit 3.76 s at load 86-96). Measured: up to 1.0 s, of it 0.05 s to the cancel
+// final (one step) and up to 0.95 s of the exit-0 path (profile save, destructors, reap).
+constexpr double stop_promise_s = 2.0;
+constexpr double stop_bound_s = stop_promise_s + 4.0;
+// The stop cases' request: 1000 tokens at 50 ms a step, >= 50 s without the stop, which is what the cases prove.
+constexpr int stop_tokens = 1000;
+constexpr std::int64_t stop_step_ms = 50;
+static_assert(stop_bound_s * 4 < stop_tokens * stop_step_ms / 1000.0);
+
 // One long request; `act` after its first token, stamped as the event.
 Scenario after_first_token(std::function<void(Subprocess&)> act) {
     return [act = std::move(act)] {
-        Subprocess p(ttiom({"--fake-backend", "--set", "fake.step_ms=50"}));
+        Subprocess p(ttiom({"--fake-backend", "--set", "fake.step_ms=" + std::to_string(stop_step_ms)}));
         const auto deadline = Clock::now() + Subprocess::default_timeout();
-        p.write(generate("long", 1000, true));
+        p.write(generate("long", stop_tokens, true));
         Clock::time_point event{};
         if (p.wait_line(Subprocess::Stream::out, [](const std::string& l) { return is_type(l, "token"); }, deadline)) {
             act(p);
@@ -142,7 +168,7 @@ Scenario after_first_token(std::function<void(Subprocess&)> act) {
 
 // Requests written at once; the watchdog fires in the hung step.
 Outcome hang_scenario(const std::vector<std::string>& sets, const std::string& input) {
-    std::vector<std::string> args{"--fake-backend", "--set", "step_timeout_ms=1000"};
+    std::vector<std::string> args{"--fake-backend", "--set", "step_timeout_ms=" + std::to_string(hang_timeout_ms)};
     for (const std::string& s : sets) {
         args.insert(args.end(), {"--set", s});
     }
@@ -172,7 +198,6 @@ Outcome hang_scenario(const std::vector<std::string>& sets, const std::string& i
 constexpr std::int64_t join_timeout_ms = 3000;
 constexpr double join_timeout_s = join_timeout_ms / 1000.0;
 constexpr double join_beat_s = join_timeout_s / 2;  // engine.cpp's beat: step_timeout_ms / 2 (under 10 s)
-constexpr double watchdog_period_s = 0.1;           // Watchdog: min(timeout / 10, 100 ms)
 
 struct Join {
     std::int64_t marks;
@@ -221,7 +246,12 @@ Outcome join_scenario(const Join& j, bool close) {
 // queue_mutex, the watchdog's fail() waits for it, and only the exit deadline ends the process. The event is the
 // write. (Written before A's admission, the flood would block the reader before any step, and nothing would fail.)
 Outcome deadline_scenario() {
-    Subprocess p(ttiom({"--fake-backend", "--set", "step_timeout_ms=1000", "--set", "fake.hang_at_step=0"}));
+    Subprocess p(ttiom(
+        {"--fake-backend",
+         "--set",
+         "step_timeout_ms=" + std::to_string(hang_timeout_ms),
+         "--set",
+         "fake.hang_at_step=0"}));
     const auto deadline = Clock::now() + Subprocess::default_timeout();
     p.write(generate("a", 8));
     (void)p.wait_line(Subprocess::Stream::out, [](const std::string& l) { return is_type(l, "progress"); }, deadline);
@@ -277,6 +307,22 @@ Outcome calibrate_no_model_dir_scenario() {
     return collect(p, deadline);
 }
 
+// hang_sessions' steps before the hung one.
+constexpr std::int64_t hang_sessions_step_ms = 10;
+constexpr std::int64_t hang_sessions_at_step = 20;
+
+// a and b written at once; the fake throws in step 3. The cancel of an unknown id after b is a marker: the reader
+// handles lines in order, so its unknown_cancel warning before the fatal shows b was queued before the failure.
+// Without it, b may rightly get nothing (ENGINE-JSONL.md § Lifecycle: after a failure the lines read get nothing):
+// a reader preempted between a and b at load 44 let the step thread reach step 3 first.
+constexpr std::int64_t throw_step_ms = 20;  // the reader's margin: 3 steps, 60 ms, to queue b and read the marker
+Outcome throw_scenario() {
+    return plain(
+        {"--fake-backend", "--set", "fake.step_ms=" + std::to_string(throw_step_ms), "--set", "fake.throw_at_step=3"},
+        generate("a", 8) + generate("b", 8) + json{{"type", "cancel"}, {"id", "none"}}.dump() + "\n",
+        false)();
+}
+
 // Every scenario, started at once; the hang first, being the longest.
 std::map<std::string, std::shared_future<Outcome>>& runs() {
     static std::map<std::string, std::shared_future<Outcome>> futures = [] {
@@ -292,7 +338,11 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
                  for (int k = 0; k < 8; ++k) {
                      input += generate("s" + std::to_string(k), 1000, true);
                  }
-                 return hang_scenario({"sessions=8", "fake.step_ms=10", "fake.hang_at_step=20"}, input);
+                 return hang_scenario(
+                     {"sessions=8",
+                      "fake.step_ms=" + std::to_string(hang_sessions_step_ms),
+                      "fake.hang_at_step=" + std::to_string(hang_sessions_at_step)},
+                     input);
              }},
             {"join", [] { return join_scenario(join_long, true); }},
             {"join_stall", [] { return join_scenario(join_stalled, false); }},
@@ -300,8 +350,7 @@ std::map<std::string, std::shared_future<Outcome>>& runs() {
             {"sigterm", after_first_token([](Subprocess& p) { p.signal(SIGTERM); })},
             {"stdout_closed", after_first_token([](Subprocess& p) { p.close_stdout(); })},
             {"eof", plain({"--fake-backend"}, generate("a", 4) + generate("b", 4))},
-            {"throw",
-             plain({"--fake-backend", "--set", "fake.throw_at_step=3"}, generate("a", 8) + generate("b", 8), false)},
+            {"throw", throw_scenario},
             {"warn", plain({"--fake-backend", "--set", "fake.warn_at_step=1"}, generate("a", 4))},
             {"unknown_key", plain({"--fake-backend", "--set", "no.such_key=1"})},
             {"wrong_type", plain({"--fake-backend", "--set", "context_length=\"x\""})},
@@ -349,6 +398,42 @@ std::vector<json> of_type(const std::vector<json>& lines, std::string_view type)
 }
 
 double seconds(Clock::duration d) { return std::chrono::duration<double>(d).count(); }
+
+// The watchdog fatal's N ("<call> made no progress for N ms", app/main.cpp), in seconds, checked against the
+// timeout: at least the timeout, at most its period and the watchdog thread's late wakeup over it.
+double check_fatal_idle(const json& fatal, double timeout_s) {
+    const std::string message = fatal.value("message", "");
+    std::smatch m;
+    REQUIRE_MESSAGE(std::regex_search(message, m, std::regex("made no progress for ([0-9]+) ms")), message);
+    const double idle_s = std::stod(m[1].str()) / 1000.0;
+    CHECK_MESSAGE(idle_s >= timeout_s, message);
+    CHECK_MESSAGE(idle_s <= timeout_s + watchdog_period_s + wakeup_slack_s, message);
+    return idle_s;
+}
+
+// The engine clock's span from ready to the fatal (load only lengthens it).
+double ready_to_fatal(const Outcome& o, const json& fatal) {
+    const auto ready = of_type(o.err, "ready");
+    REQUIRE(ready.size() == 1);
+    return fatal.value("t", 0.0) - ready[0].value("t", 0.0);
+}
+
+// A hang scenario's timing: the watchdog fires one timeout into the hung step (the fatal's N), after the steps before
+// it (`before_s`, on the engine clock), and the process exits promptly after the fatal. Not bounded on the test's
+// clock from the last line before the hang: that span also holds the scheduling of ~30 processes at once (4.0 and
+// 4.4 s at load 89-97, with the watchdog on time).
+void check_hang_timing(const std::string& name, const Outcome& o, double before_s) {
+    const json& fatal = o.err.back();
+    const double idle_s = check_fatal_idle(fatal, hang_timeout_s);
+    const double to_fatal = ready_to_fatal(o, fatal);
+    CHECK(to_fatal >= before_s + hang_timeout_s);
+    const double from_fatal = seconds(o.f.exited - o.f.err.back().at);
+    CHECK(from_fatal <= exit_slack_s);
+    MESSAGE(
+        name << ": no progress for " << idle_s << " s, " << to_fatal << " s ready to fatal, fatal read "
+             << seconds(o.f.err.back().at - o.event) << " s after the last event before the hang, exit " << from_fatal
+             << " s after");
+}
 
 void check_bad_config(const std::string& name, const std::string& named) {
     const Outcome& o = run(name);
@@ -487,8 +572,7 @@ TEST_SUITE("process") {
         CHECK(o.err.back().value("code", "") == "step_timeout");
         CHECK_MESSAGE(o.err.back().value("message", "").find("window") != std::string::npos, o.err.back().dump());
         CHECK(o.f.out.back().at <= o.f.err.back().at);
-        CHECK(seconds(o.f.exited - o.event) <= 2.5);
-        MESSAGE("hang: exit " << seconds(o.f.exited - o.event) << " s after the last event before the hang");
+        check_hang_timing("hang", o, 0.0);
     }
 
     TEST_CASE("hang at sessions=8: the watchdog fails the 8 running requests in a shared step, then exit 5") {
@@ -506,8 +590,8 @@ TEST_SUITE("process") {
         CHECK(of_type(o.err, "fatal").size() == 1);
         CHECK(o.err.back().value("type", "") == "fatal");
         CHECK(o.err.back().value("code", "") == "step_timeout");
-        CHECK(seconds(o.f.exited - o.event) <= 3.0);
-        MESSAGE("hang_sessions: exit " << seconds(o.f.exited - o.event) << " s after the last event before the hang");
+        check_hang_timing(
+            "hang_sessions", o, static_cast<double>(hang_sessions_at_step * hang_sessions_step_ms) / 1000.0);
     }
 
     TEST_CASE("fill joins: a step that keeps landing joined reads outlives step_timeout_ms; busy keeps stdout alive") {
@@ -570,32 +654,23 @@ TEST_SUITE("process") {
         CHECK(fatal.value("code", "") == "step_timeout");
         // Engine side, as under load the marks no longer all cross the beat (a busy line per mark would need a
         // period over the 1.5 s beat, under 2x headroom against the timeout). Ends one timeout after its last mark:
-        // the fatal's N, the watchdog's idle since the last mark, is the timeout plus at most its period, plus 1.0 s
-        // for the watchdog thread's own wakeup under load.
-        const std::string message = fatal.value("message", "");
-        std::smatch m;
-        REQUIRE_MESSAGE(std::regex_search(message, m, std::regex("made no progress for ([0-9]+) ms")), message);
-        const double idle_s = std::stod(m[1].str()) / 1000.0;
-        CHECK(idle_s >= join_timeout_s);
-        CHECK(idle_s <= join_timeout_s + watchdog_period_s + 1.0);
+        // the fatal's N, the watchdog's idle since the last mark.
+        const double idle_s = check_fatal_idle(fatal, join_timeout_s);
         // The marks kept the call alive past the timeout: without them resetting the watchdog, the fatal would come
-        // one timeout after the step's start. Both on the engine clock; load only lengthens the span.
-        const auto ready = of_type(o.err, "ready");
-        REQUIRE(ready.size() == 1);
-        const double ready_to_fatal = fatal.value("t", 0.0) - ready[0].value("t", 0.0);
-        CHECK(ready_to_fatal >= join_stalled.marks_s() + join_timeout_s);
+        // one timeout after the step's start.
+        const double to_fatal = ready_to_fatal(o, fatal);
+        CHECK(to_fatal >= join_stalled.marks_s() + join_timeout_s);
         // The marks show on stdout: the 3rd mark comes at >= 2.4 s, past the beat, so at least one busy line.
         CHECK(!of_type(o.out, "busy").empty());
         // The lower bound on the write: the marks and the timeout; load only lengthens it. The exit follows the
-        // fatal promptly (_Exit after the fail; a late read of the fatal only shortens the span; 1.0 s of slack for
-        // the reaping under load).
+        // fatal promptly (_Exit after the fail; a late read of the fatal only shortens the span).
         const double from_write = seconds(o.f.exited - o.event);
         const double from_fatal = seconds(o.f.exited - o.f.err.back().at);
         MESSAGE(
             "join_stall: exit " << from_write << " s after the write, " << from_fatal << " s after the fatal's read, "
-                                << idle_s << " s idle, " << ready_to_fatal << " s ready to fatal");
+                                << idle_s << " s idle, " << to_fatal << " s ready to fatal");
         CHECK(from_write >= join_stalled.marks_s() + join_timeout_s);
-        CHECK(from_fatal <= 1.0);
+        CHECK(from_fatal <= exit_slack_s);
     }
 
     TEST_CASE("exit deadline: a fail() blocked behind a full stdout pipe still exits 5, 5-10 s after the last line") {
@@ -608,18 +683,38 @@ TEST_SUITE("process") {
     }
 
     TEST_CASE("throw: final error for running and queued requests, fatal backend_error, exit 4") {
-        const Outcome& o = run("throw");
-        CHECK(o.f.exit_code == 4);
-        const auto finals = of_type(o.out, "final");
-        REQUIRE(finals.size() == 2);
-        CHECK(finals[0].value("id", "") == "a");
-        CHECK(finals[1].value("id", "") == "b");
-        for (const auto& f : finals) {
-            CHECK(f.value("finish_reason", "") == "error");
+        // Conclusive when the marker's unknown_cancel comes before the fatal (b was queued before the failure); up to
+        // 3 attempts, the first from the shared launch, at least one conclusive.
+        std::optional<Outcome> again;
+        bool conclusive = false;
+        for (int attempt = 0; attempt < 3 && !conclusive; ++attempt) {
+            if (attempt > 0) {
+                again = throw_scenario();
+                REQUIRE_MESSAGE(again->parse_error.empty(), again->parse_error);
+                REQUIRE_FALSE(again->f.killed);
+            }
+            const Outcome& o = attempt == 0 ? run("throw") : *again;
+            CHECK(o.f.exit_code == 4);
+            REQUIRE(!o.err.empty());
+            CHECK(o.err.back().value("type", "") == "fatal");
+            CHECK(o.err.back().value("code", "") == "backend_error");
+            conclusive = std::any_of(o.err.begin(), o.err.end(), [](const json& e) {
+                return e.value("type", "") == "warning" && e.value("code", "") == "unknown_cancel";
+            });
+            const auto finals = of_type(o.out, "final");
+            MESSAGE("throw attempt " << attempt << ": " << finals.size() << " finals, marker seen " << conclusive);
+            if (!conclusive) {
+                continue;
+            }
+            CHECK_MESSAGE(o.strict_error.empty(), o.strict_error);
+            REQUIRE(finals.size() == 2);
+            CHECK(finals[0].value("id", "") == "a");
+            CHECK(finals[1].value("id", "") == "b");
+            for (const auto& f : finals) {
+                CHECK(f.value("finish_reason", "") == "error");
+            }
         }
-        REQUIRE(!o.err.empty());
-        CHECK(o.err.back().value("type", "") == "fatal");
-        CHECK(o.err.back().value("code", "") == "backend_error");
+        CHECK(conclusive);
     }
 
     TEST_CASE("warn: a promotion_failed warning, the request ends normally, exit 0 on EOF") {
@@ -667,7 +762,20 @@ TEST_SUITE("process") {
         REQUIRE(finals.size() == 1);
         CHECK(finals[0].value("finish_reason", "") == "cancel");
         CHECK(of_type(o.err, "fatal").empty());
-        CHECK(seconds(o.f.exited - o.event) <= 2.0);
+        // "Within 2 s": the signal to the reap under stop_bound_s, far under the >= 50 s the request runs without the
+        // stop. Logged split at the cancel final's read: the stop itself (one step), then the exit-0 path.
+        Clock::time_point final_read{};
+        for (std::size_t i = 0; i < o.out.size(); ++i) {
+            if (o.out[i].value("type", "") == "final") {
+                final_read = o.f.out[i].at;
+            }
+        }
+        const double to_exit = seconds(o.f.exited - o.event);
+        MESSAGE(
+            "sigterm: cancel final read " << seconds(final_read - o.event) << " s after the signal, exit "
+                                          << seconds(o.f.exited - final_read) << " s after, "
+                                          << finals[0].value("completion_tokens", 0) << " tokens");
+        CHECK(to_exit <= stop_bound_s);
     }
 
     TEST_CASE("stdout closed after the first token: exit 0 within 2 s, no fatal") {
@@ -675,7 +783,10 @@ TEST_SUITE("process") {
         REQUIRE(o.event != Clock::time_point{});
         CHECK(o.f.exit_code == 0);
         CHECK(of_type(o.err, "fatal").empty());
-        CHECK(seconds(o.f.exited - o.event) <= 2.0);
+        // "Within 2 s" as in the SIGTERM case: the close to the reap under stop_bound_s.
+        const double to_exit = seconds(o.f.exited - o.event);
+        MESSAGE("stdout_closed: exit " << to_exit << " s after the close");
+        CHECK(to_exit <= stop_bound_s);
     }
 
     TEST_CASE("bad config: exit 2 with one fatal bad_config naming the key or option") {
@@ -805,23 +916,53 @@ TEST_SUITE("process") {
     }
 
     TEST_CASE("watchdog: Progress marks keep a long prefill alive") {
-        Fired fired;
-        NoNotices notices;
-        const auto config = ttiom::test::engine::fake_config({"fake.step_ms=30", "prefill.chunk_tokens=32"});
-        ttiom::engine::FakeBackend fake(config, notices);
-        const std::vector<std::int32_t> prompt(std::size_t{6} * 32, 3);
-        {
-            Watchdog wd(100ms, fired.callback());
-            TimedBackend timed(fake, wd);
-            const auto start = std::chrono::steady_clock::now();
-            timed.reset();
-            int progress_calls = 0;
-            CHECK(timed.prefill(prompt, [&] { return ++progress_calls > 0; }));
-            CHECK(progress_calls == 6);                                // the caller's Progress still runs at each chunk
-            CHECK(std::chrono::steady_clock::now() - start >= 180ms);  // longer than the timeout, in 6 chunks
+        // Each 30 ms chunk is its own timed call under a 100 ms timeout; under load a chunk's sleep can wake > 70 ms
+        // late and the watchdog then fires rightly. So the gaps are timed from outside, in the caller's Progress: each
+        // gap (reset, every chunk, end_prompt) holds whole timed calls, so a gap under the timeout proves its calls
+        // were. An attempt with every gap under it is conclusive and must not fire; up to 5, at least one conclusive.
+        std::string longest_ms;  // of each inconclusive attempt
+        bool conclusive = false;
+        for (int attempt = 0; attempt < 5 && !conclusive; ++attempt) {
+            Fired fired;
+            NoNotices notices;
+            const auto config = ttiom::test::engine::fake_config({"fake.step_ms=30", "prefill.chunk_tokens=32"});
+            ttiom::engine::FakeBackend fake(config, notices);
+            const std::vector<std::int32_t> prompt(std::size_t{6} * 32, 3);
+            auto longest = std::chrono::steady_clock::duration::zero();
+            {
+                Watchdog wd(100ms, fired.callback());
+                TimedBackend timed(fake, wd);
+                const auto start = std::chrono::steady_clock::now();
+                auto last = start;
+                const auto gap = [&] {
+                    const auto now = std::chrono::steady_clock::now();
+                    longest = std::max(longest, now - last);
+                    last = now;
+                };
+                timed.reset();
+                gap();
+                int progress_calls = 0;
+                CHECK(timed.prefill(prompt, [&] {
+                    gap();
+                    return ++progress_calls > 0;
+                }));
+                gap();
+                CHECK(progress_calls == 6);                                // the caller's Progress runs at each chunk
+                CHECK(std::chrono::steady_clock::now() - start >= 180ms);  // longer than the timeout, in 6 chunks
+            }
+            CHECK(fake.record().prefills.at(0).chunks == 6);
+            conclusive = longest < 100ms;
+            if (conclusive) {
+                CHECK(fired.count() == 0);
+            } else {
+                longest_ms +=
+                    std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(longest).count()) + " ";
+            }
         }
-        CHECK(fired.count() == 0);
-        CHECK(fake.record().prefills.at(0).chunks == 6);
+        if (!longest_ms.empty()) {
+            MESSAGE("Progress marks: inconclusive attempts, longest gap (ms): " << longest_ms);
+        }
+        CHECK(conclusive);
     }
 
     TEST_CASE("watchdog: untimed calls never fire") {

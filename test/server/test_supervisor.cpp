@@ -546,77 +546,97 @@ TEST_SUITE("supervisor") {
         Harness h(options({"sessions=2", "fake.step_ms=5"}));
         h.sup().start();
         h.wait_state(EngineState::ready);
-        const std::map<std::string, std::int64_t> streams = {{"a", 150}, {"b", 100}};
-        for (const auto& [id, n] : streams) {
-            REQUIRE(h.send(id, generate(id, "hi", n)));
-        }
-        h.wait("a", 8);
-        h.wait("b", 8);
-        const std::size_t big = 4u << 20;
-        const std::string line = generate("c", std::string(big, 'x'));
-        const auto t0 = Clock::now();
-        REQUIRE(h.send("c", line));
-        CHECK(Clock::now() - t0 < slack(50ms));  // send only enqueues
-        std::map<std::string, std::size_t> before;
-        for (const auto& [id, n] : streams) {
-            before[id] = h.received(id).events.size();
-        }
-        const Received c = h.wait("c");
-        // c: one final, whole: ByteCodec counts one token per byte.
-        REQUIRE(c.events.size() == 1);
-        const auto* cf = final_of(c);
-        REQUIRE(cf);
-        CHECK(cf->id == "c");
-        REQUIRE(cf->error);
-        const auto& cf_error = *cf->error;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
-        CHECK(cf_error.code == p::ErrorCode::context_length_exceeded);
-        CHECK(cf->prompt_tokens == static_cast<std::int64_t>(big));
-        CHECK(c.after_done == 0);
-        // The fake's order: progress, then the tokens whose texts run through its reply text, then one final.
-        const std::string reply = "The quick brown fox jumps over the lazy dog. ";
-        for (const auto& [id, n] : streams) {
-            CAPTURE(id);
-            const Received r = h.wait(id);
-            CHECK(r.after_done == 0);
-            REQUIRE(r.events.size() >= static_cast<std::size_t>(n) + 2);
-            CHECK(std::holds_alternative<p::ProgressEvent>(r.events.front()));
-            std::string text;
-            for (std::size_t i = 0; i + 1 < r.events.size(); ++i) {
-                if (const auto* t = std::get_if<p::TokenEvent>(&r.events[i])) {
-                    CHECK(t->id == id);
-                    text += t->text;
-                } else {
-                    const auto* pr = std::get_if<p::ProgressEvent>(&r.events[i]);
-                    REQUIRE(pr);
-                    CHECK(pr->id == id);
-                    CHECK(text.empty());
+        // One attempt with fresh ids; returns the worst checked gap between a's (or b's) consecutive tokens.
+        const auto attempt = [&](int k) {
+            const std::string ka = "a" + std::to_string(k);
+            const std::string kb = "b" + std::to_string(k);
+            const std::string kc = "c" + std::to_string(k);
+            const std::map<std::string, std::int64_t> streams = {{ka, 150}, {kb, 100}};
+            for (const auto& [id, n] : streams) {
+                REQUIRE(h.send(id, generate(id, "hi", n)));
+            }
+            h.wait(ka, 8);
+            h.wait(kb, 8);
+            const std::size_t big = 4u << 20;
+            const std::string line = generate(kc, std::string(big, 'x'));
+            const auto t0 = Clock::now();
+            REQUIRE(h.send(kc, line));
+            CHECK(Clock::now() - t0 < slack(50ms));  // send only enqueues
+            std::map<std::string, std::size_t> before;
+            for (const auto& [id, n] : streams) {
+                before[id] = h.received(id).events.size();
+            }
+            const Received c = h.wait(kc);
+            // c: one final, whole: ByteCodec counts one token per byte.
+            REQUIRE(c.events.size() == 1);
+            const auto* cf = final_of(c);
+            REQUIRE(cf);
+            CHECK(cf->id == kc);
+            REQUIRE(cf->error);
+            const auto& cf_error = *cf->error;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+            CHECK(cf_error.code == p::ErrorCode::context_length_exceeded);
+            CHECK(cf->prompt_tokens == static_cast<std::int64_t>(big));
+            CHECK(c.after_done == 0);
+            // The fake's order: progress, then the tokens whose texts run through its reply text, then one final.
+            const std::string reply = "The quick brown fox jumps over the lazy dog. ";
+            Clock::duration worst{};
+            for (const auto& [id, n] : streams) {
+                CAPTURE(id);
+                const Received r = h.wait(id);
+                CHECK(r.after_done == 0);
+                REQUIRE(r.events.size() >= static_cast<std::size_t>(n) + 2);
+                CHECK(std::holds_alternative<p::ProgressEvent>(r.events.front()));
+                std::string text;
+                for (std::size_t i = 0; i + 1 < r.events.size(); ++i) {
+                    if (const auto* t = std::get_if<p::TokenEvent>(&r.events[i])) {
+                        CHECK(t->id == id);
+                        text += t->text;
+                    } else {
+                        const auto* pr = std::get_if<p::ProgressEvent>(&r.events[i]);
+                        REQUIRE(pr);
+                        CHECK(pr->id == id);
+                        CHECK(text.empty());
+                    }
+                }
+                REQUIRE(text.size() == static_cast<std::size_t>(n));
+                for (std::size_t i = 0; i < text.size(); ++i) {
+                    REQUIRE(text[i] == reply[i % reply.size()]);
+                }
+                const auto* f = final_of(r);
+                REQUIRE(f);
+                CHECK(f->id == id);
+                CHECK(f->completion_tokens == n);
+                CHECK(before[id] < r.events.size() - 10);  // tokens kept arriving after c was sent
+                // The gaps the 4 MiB transfer could cause: from the one that spans the send (a pause that starts at
+                // once falls in it) to the last that ends before c's final. The fake reads c's whole line before it
+                // writes that final, so the transfer is over by then. The gap that spans c's final is the fake's own
+                // pause (it handles c's line under its lock, ~0.5 s in a sanitizer build).
+                for (std::size_t i = before[id]; i < r.at.size() && r.at[i] < c.at[0]; ++i) {
+                    worst = std::max(worst, r.at[i] - r.at[i - 1]);
                 }
             }
-            REQUIRE(text.size() == static_cast<std::size_t>(n));
-            for (std::size_t i = 0; i < text.size(); ++i) {
-                REQUIRE(text[i] == reply[i % reply.size()]);
-            }
-            const auto* f = final_of(r);
-            REQUIRE(f);
-            CHECK(f->id == id);
-            CHECK(f->completion_tokens == n);
-            CHECK(before[id] < r.events.size() - 10);  // tokens kept arriving after c was sent
-            // The 4 MiB transfer must not pause the tokens. The fake handles c's whole line under its own lock, a
-            // pause that ends with c's final (~0.5 s in a sanitizer build): that one gap is the fake's.
-            for (std::size_t i = before[id] + 1; i < r.at.size(); ++i) {
-                if (r.at[i - 1] <= c.at[0] && c.at[0] <= r.at[i]) {
-                    continue;
-                }
-                CHECK(r.at[i] - r.at[i - 1] < slack(250ms));
-            }
+            // Both streamed at once: b's tokens came between a's first and last.
+            const Received a = h.received(ka);
+            const Received b = h.received(kb);
+            CHECK(std::count_if(b.at.begin(), b.at.end(), [&](Clock::time_point t) {
+                      return a.at.front() < t && t < a.at.back();
+                  }) >= 50);
+            CHECK(h.sup().in_flight() == 0);
+            return worst;
+        };
+        // The 4 MiB transfer must not pause the tokens: best of 3 attempts. a and b go through the supervisor's one
+        // reader and the one fake, so a CPU stall of either shows as one gap in a and b at once (318 ms seen at load
+        // 83). A pause the transfer causes comes back on every send; a stall does not.
+        std::string worsts;
+        bool in_bound = false;
+        for (int k = 0; k < 3 && !in_bound; ++k) {
+            const Clock::duration worst = attempt(k);
+            worsts +=
+                std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(worst).count() / 1000.0) + " ms ";
+            in_bound = worst < slack(250ms);
         }
-        // Both streamed at once: b's tokens came between a's first and last.
-        const Received a = h.received("a");
-        const Received b = h.received("b");
-        CHECK(std::count_if(b.at.begin(), b.at.end(), [&](Clock::time_point t) {
-                  return a.at.front() < t && t < a.at.back();
-              }) >= 50);
-        CHECK(h.sup().in_flight() == 0);
+        CAPTURE(worsts);
+        CHECK(in_bound);
     }
 
     TEST_CASE("Hygiene") {

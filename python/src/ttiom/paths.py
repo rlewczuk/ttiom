@@ -65,7 +65,7 @@ def apply_tmp_dir() -> None:
     (TMPDIR, tempfile), creating it: TTIOM_TMP_DIR/<checkout dir name>, as the scripts do, so that scripts/clean-tmp
     can remove it. The checkout is this file's own (the package is installed editable).
 
-    With TTIOM_TMP_FAST=1 (the ctest pytest_host entry) and TTIOM_TEST_TMP_DIR set, the base is
+    With TTIOM_TMP_FAST=1 (the ctest pytest_host* entries) and TTIOM_TEST_TMP_DIR set, the base is
     TTIOM_TEST_TMP_DIR instead: tmpfs, so that a big job on TTIOM_TMP_DIR's disk does not stall the tests' I/O. There
     the checkout's dead pytest sessions are removed first, since tmpfs is RAM (_sweep_dead_sessions).
 

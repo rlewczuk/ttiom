@@ -91,8 +91,8 @@ if ! configure_build "$build" "$log"; then
 fi
 t_build=$((SECONDS - t0))
 
-# A new or changed python/.venv's bytecode, written once here and not by both pytest_host
-# entries (docs/TESTING_MANUAL.md § Test disk writes). A failure is the tests' to report.
+# A new or changed python/.venv's bytecode, written once here and not by each pytest_host*
+# entry (docs/TESTING_MANUAL.md § Test disk writes). A failure is the tests' to report.
 venv=$top/python/.venv stamp=$top/python/.venv/.ttiom-bytecode
 if [[ -d $venv && ! ( $stamp -nt $venv/pyvenv.cfg && $stamp -nt $top/python/uv.lock ) ]]; then
     warm=(uv run --project python --frozen pytest --collect-only -qq -p no:cacheprovider python/tests)

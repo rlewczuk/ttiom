@@ -56,21 +56,27 @@ if(UV_EXECUTABLE)
   # killed) ones when the next starts. RAM: ~1.3 GB while it runs; at rest at most the last failed or killed session.
   # pytest_long stays on the disk: its fixtures would take ~4.5 GB of RAM there (the user's choice).
   set(pytest_fast ${pytest_nosync} -o tmp_path_retention_policy=failed -o tmp_path_retention_count=1)
-  # Two entries, so that the Quickcheck's parallel host phase (ctest -j) overlaps them: pytest_host_convert runs
-  # python/tests/convert, pytest_host the rest; together the old single entry's items. Both in one checkout share
-  # pytest's numbered base dirs safely (each session locks its own; _sweep_dead_sessions keeps live ones).
-  # TIMEOUT 450: each the sum of its items, under the Quickcheck's ctest -j 4 (2026-11-20): pytest_host 738 items,
-  # 57.4 s (items 52.2 s) at load 9.9, io full avg60 3.8, 123.5 s (107.8 s) at load 22.9, io 2.7, and 140.3 s
-  # (119.3 s) at load 22.2-31.5, io 0.0; pytest_host_convert 444 items, 28.1 s (25.6 s), 76.7 s (68.5 s) and 88.0 s
-  # (81.5 s) in the same runs. The single entry before the split, 1182 items: 131-228 s at load 18-22
-  # (003-SERVER/QUICKCHECK-SLOW-UNDER-CPU-LOAD-19).
+  # Four entries, so that the Quickcheck's parallel host phase (ctest -j 4) overlaps them: pytest_host_convert runs
+  # python/tests/convert, pytest_host_eval python/tests/eval, pytest_host_ref python/tests/ref, pytest_host the rest
+  # (--ignore, so a new directory falls into it); together exactly the old single entry's items. All in one checkout
+  # share pytest's numbered base dirs safely (each session locks its own; _sweep_dead_sessions keeps live ones).
+  # The host phase is its longest parallel chain plus the sum of the RUN_SERIAL entries (~37 s quiet), since ctest
+  # starts a RUN_SERIAL entry only once nothing else runs; a single pytest_host (1006 items, 77.7 s at load 12.1,
+  # io full avg60 0.0, 2026-11-24: host phase 114 s) held them all back (005-SSD-STREAMING/QUICKCHECK-468S-AT-LOAD-26).
+  # TIMEOUT 450: each the sum of its items, under the Quickcheck's ctest -j 4 (2026-11-24, two runs at load 3.1 and
+  # 2.8, io full avg60 3.8 and 4.2): pytest_host 556 items, 31.2 s and 31.1 s (items 28.4 s, 28.6 s); pytest_host_eval
+  # 236, 29.3 s and 28.2 s (26.8 s, 26.6 s); pytest_host_convert 449, 24.4 s and 18.8 s (21.9 s, 16.8 s);
+  # pytest_host_ref 214, 16.4 s and 15.3 s (13.1 s, 13.1 s). Host phase 103 s and 96 s, against 114 s before.
   # COST: ctest starts them first, before it has times of its own.
   set(pytest_host_args ${pytest_fast} -m "not device and not model and not long")
   ttiom_add_test(NAME pytest_host COMMAND ${pytest_host_args} --ignore=python/tests/convert
+                 --ignore=python/tests/eval --ignore=python/tests/ref
                  LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  ttiom_add_test(NAME pytest_host_convert COMMAND ${pytest_host_args} python/tests/convert
-                 LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
-  foreach(entry pytest_host pytest_host_convert)
+  foreach(dir convert eval ref)
+    ttiom_add_test(NAME pytest_host_${dir} COMMAND ${pytest_host_args} python/tests/${dir}
+                   LABEL host TIMEOUT 450 WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+  endforeach()
+  foreach(entry pytest_host pytest_host_convert pytest_host_eval pytest_host_ref)
     # Small tensors: torch's all-core threads triple the CPU time and starve under parallel agents.
     set_property(TEST ${entry} APPEND PROPERTY ENVIRONMENT_MODIFICATION OMP_NUM_THREADS=set:4 TTIOM_TMP_FAST=set:1)
     set_property(TEST ${entry} PROPERTY COST 1000)

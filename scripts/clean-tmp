@@ -4,7 +4,7 @@
 # clean-tmp: remove a checkout's test temp files, $TTIOM_TMP_DIR/<checkout dir name>,
 # which scripts/lib/machine.sh, scripts/device-run and the pytest conftests make
 # TMPDIR for its runs, and $TTIOM_TEST_TMP_DIR/<checkout dir name> (tmpfs), the ctest
-# pytest_host entry's one (docs/TESTING_MANUAL.md § Test temp files). A Worker runs it
+# pytest_host* entries' one (docs/TESTING_MANUAL.md § Test temp files). A Worker runs it
 # in its Worktree once its Issue is merged, canceled or failed for good, and in any
 # scratch worktree it made, before the worktree is removed. Works from any directory.
 #

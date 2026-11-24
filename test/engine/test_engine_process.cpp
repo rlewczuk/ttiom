@@ -751,20 +751,41 @@ TEST_SUITE("process") {
     }
 
     TEST_CASE("watchdog: steps under the timeout never fire") {
-        Fired fired;
-        SleepyBackend inner;
-        inner.sleep = 10ms;
-        {
-            Watchdog wd(50ms, fired.callback());
-            TimedBackend timed(inner, wd);
-            for (int i = 0; i < 6; ++i) {
-                timed.reset();
-                timed.window(one_token, {});
-                (void)timed.sample({}, 0);
+        // Under load a 10 ms sleep can wake 200 ms late; the watchdog then fires rightly (the call outlasted the
+        // timeout). So every call is timed from outside: an attempt whose longest call stayed under the timeout is
+        // conclusive and must not fire; up to 5 attempts, at least one conclusive.
+        std::string longest_ms;  // of each inconclusive attempt
+        bool conclusive = false;
+        for (int attempt = 0; attempt < 5 && !conclusive; ++attempt) {
+            Fired fired;
+            SleepyBackend inner;
+            inner.sleep = 10ms;
+            auto longest = std::chrono::steady_clock::duration::zero();
+            {
+                Watchdog wd(50ms, fired.callback());
+                TimedBackend timed(inner, wd);
+                const auto measured = [&](auto&& call) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    call();
+                    longest = std::max(longest, std::chrono::steady_clock::now() - t0);
+                };
+                for (int i = 0; i < 6; ++i) {  // 18 calls, 180 ms timed in all: the clock restarts per call
+                    measured([&] { timed.reset(); });
+                    measured([&] { timed.window(one_token, {}); });
+                    measured([&] { (void)timed.sample({}, 0); });
+                }
+                std::this_thread::sleep_for(60ms);  // idle after the last step: nothing is timed
             }
-            std::this_thread::sleep_for(60ms);  // idle after the last step: nothing is timed
+            conclusive = longest < 50ms;
+            if (conclusive) {
+                CHECK(fired.count() == 0);
+            } else {
+                longest_ms +=
+                    std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(longest).count()) + " ";
+            }
         }
-        CHECK(fired.count() == 0);
+        CAPTURE(longest_ms);
+        CHECK(conclusive);
     }
 
     TEST_CASE("watchdog: a step past the timeout fires once with its call and time") {

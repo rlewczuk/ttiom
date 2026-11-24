@@ -76,7 +76,10 @@ void Watchdog::loop(std::vector<int> cpus) {
             continue;
         }
         const std::int64_t idle = now_ns() - since;
-        if (idle >= timeout_ns) {
+        // Re-loaded after now_ns(): if this thread stalled between the first load and now_ns(), the step may have
+        // ended (and the next begun) meanwhile; only the timed thread stores since_ns_, so an unchanged value
+        // means the same step or mark was still open at now.
+        if (idle >= timeout_ns && since_ns_.load() == since) {
             const char* call = call_.load();
             lock.unlock();
             on_timeout_(call != nullptr ? call : "?", idle / 1'000'000);

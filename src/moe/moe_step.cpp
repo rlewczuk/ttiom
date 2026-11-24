@@ -846,7 +846,7 @@ struct MoeStep::Impl {
                 }
             }
             if (streaming) {
-                take_stream(layer, c);
+                take_stream(c);
             }
             if (class_first.empty()) {
                 if (streaming && !has_head(c)) {
@@ -909,7 +909,7 @@ struct MoeStep::Impl {
 
     // A chunk step's stream slots of class c for its Offline Experts class_rest (ascending): up to stream_slots of
     // them, each the first wave of its chain, read as the job starts (§ 10.7).
-    void take_stream(int layer, std::size_t c) {
+    void take_stream(std::size_t c) {
         const std::size_t want = std::min(class_rest.size(), static_cast<std::size_t>(options.stream_slots));
         std::size_t k = 0;
         for (; k < want; ++k) {

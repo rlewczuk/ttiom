@@ -94,13 +94,17 @@ struct Expect {
 using Expected = std::map<std::string, Expect>;
 
 // The errors of a run's stdout lines against `expected`: every id known, token events only before its one final,
-// as many as its completion_tokens and within the range, its prompt_tokens and finish_reason.
+// as many as its completion_tokens and within the range, its prompt_tokens and finish_reason. The engine's id-less
+// `busy` liveness lines, which may come between any two lines, are skipped, as a driver does (docs/ENGINE-JSONL.md).
 inline std::vector<std::string> check_streams(const std::vector<nlohmann::json>& out, const Expected& expected) {
     std::vector<std::string> errors;
     std::map<std::string, int> tokens;
     std::map<std::string, nlohmann::json> finals;
     for (const nlohmann::json& j : out) {
         const std::string id = j.value("id", ""), type = j.value("type", "");
+        if (type == "busy" && !j.contains("id")) {
+            continue;
+        }
         if (!expected.contains(id)) {
             errors.push_back("unknown id: " + j.dump());
         } else if (finals.contains(id)) {

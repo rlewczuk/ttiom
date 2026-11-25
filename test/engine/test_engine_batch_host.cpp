@@ -55,6 +55,12 @@ Rig host_rig() {
 
 json token(const std::string& id) { return {{"type", "token"}, {"id", id}, {"token", 5}, {"text", "a"}, {"ms", 1.0}}; }
 
+json busy() { return {{"type", "busy"}, {"ms", 10309.0}}; }
+
+json progress(const std::string& id) {
+    return {{"type", "progress"}, {"id", id}, {"prompt_tokens", 4}, {"prefilled", 0}};
+}
+
 json final_of(const std::string& id, int completion, const std::string& reason = "length") {
     return {
         {"type", "final"},
@@ -77,6 +83,24 @@ bool has(const std::vector<std::string>& errors, const std::string& part) {
 TEST_SUITE("batch") {
     TEST_CASE("check_streams: a good interleaved stream gives no error") {
         const std::vector<json> out{token("a"), token("b"), token("a"), token("b"), final_of("b", 2), final_of("a", 2)};
+        CHECK(check_streams(out, two).empty());
+    }
+
+    TEST_CASE("check_streams skips the engine's id-less busy lines") {
+        // The engine writes {"type":"busy","ms":…} without an id when a backend call is silent for
+        // min(step_timeout_ms / 2, 10 s), anywhere between two lines (docs/ENGINE-JSONL.md § Interleaving).
+        const std::vector<json> out{
+            progress("a"),
+            busy(),
+            token("a"),
+            busy(),
+            token("b"),
+            token("a"),
+            final_of("a", 2),
+            busy(),
+            token("b"),
+            final_of("b", 2),
+            busy()};
         CHECK(check_streams(out, two).empty());
     }
 

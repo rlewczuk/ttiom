@@ -39,6 +39,9 @@ using namespace ttiom::placement;
 
 namespace {
 
+// The capped tiered scenarios (GOLDENS): golden ones at placement.tiered's defaults, and one per key moved off it.
+constexpr std::size_t kTieredScenarios = 17;
+
 struct Scenario {
     std::string name;
     json expected;
@@ -54,7 +57,7 @@ std::vector<Scenario> scenarios() {
         }
     }
     std::sort(out.begin(), out.end(), [](const Scenario& a, const Scenario& b) { return a.name < b.name; });
-    REQUIRE(out.size() >= 24);
+    REQUIRE(out.size() >= 24 + kTieredScenarios);
     return out;
 }
 
@@ -156,6 +159,20 @@ StrataConfig strata_constants() {
                               {"bonus", 1.0},
                               {"max_inflight", 8}}}})
         .strata;
+}
+
+// placement.tiered's defaults today (docs/engine.md), as literals: a later default change cannot move a golden.
+TieredConfig tiered_constants() {
+    return parse_config(nlohmann::json{
+                            {"tiered",
+                             {{"host_margin", 1.0},
+                              {"host_bonus", 1.0},
+                              {"tail_keep", 1},
+                              {"reserve_gain", 1.5},
+                              {"reserve_max", 0.02},
+                              {"swap_io_budget", 4'194'304},
+                              {"swap_backlog_records", 2}}}})
+        .tiered;
 }
 
 struct Replay {
@@ -264,6 +281,34 @@ Replay replay(const Scenario& s, Policy& policy, const std::function<std::vector
     return out;
 }
 
+// The Expert Cache's Placement against the oracle's: slots, spare and the initial loads.
+void check_card_placement(const Scenario& s, const CardPlacement& p) {
+    const json& want = s.expected["placement"];
+    CHECK(p.slots == want["slots"].get<std::vector<std::uint16_t>>());
+    CHECK(p.spare == want["spare"].get<std::vector<std::uint8_t>>());
+    const json& loads = want["loads"];
+    REQUIRE(p.loads.size() == loads.size());
+    for (std::size_t i = 0; i < loads.size(); ++i) {
+        CAPTURE(i);
+        REQUIRE(
+            p.loads[i] ==
+            Promotion{
+                loads[i][0].get<std::uint32_t>(), loads[i][1].get<std::uint16_t>(), loads[i][2].get<Expert>(), -1});
+    }
+}
+
+// The replay's ticks, Promotions, Expert Cache Results by status and their delays against the oracle's totals.
+void check_totals(const Scenario& s, const Replay& r) {
+    const json& totals = s.expected["totals"];
+    CHECK(r.ticks == totals["ticks"].get<std::size_t>());
+    CHECK(r.promotions == totals["promotions"].get<std::size_t>());
+    for (const char* status : {"done", "failed", "cancelled"}) {
+        const auto it = r.results.find(status);
+        CHECK((it == r.results.end() ? 0 : it->second) == totals[status].get<std::uint64_t>());
+    }
+    CHECK(json(r.delays) == s.expected["coverage"]["result_delays"]);
+}
+
 // The policy's final heat against the oracle's <name>.heat, bit for bit, and its digest.
 void check_final_heat(const Scenario& s, const Policy& policy) {
     const std::vector<float> want = read_heat(s.input(".heat"));
@@ -301,28 +346,8 @@ void check_equal_to_strata(
     const Placement all = policy.initial(budgets, profile_of(s));
     REQUIRE_FALSE(policy.gates());
     placed(all);
-    const CardPlacement& p = all.cards.at(0);
-    const json& want = s.expected["placement"];
-    CHECK(p.slots == want["slots"].get<std::vector<std::uint16_t>>());
-    CHECK(p.spare == want["spare"].get<std::vector<std::uint8_t>>());
-    const json& loads = want["loads"];
-    REQUIRE(p.loads.size() == loads.size());
-    for (std::size_t i = 0; i < loads.size(); ++i) {
-        CAPTURE(i);
-        REQUIRE(
-            p.loads[i] ==
-            Promotion{
-                loads[i][0].get<std::uint32_t>(), loads[i][1].get<std::uint16_t>(), loads[i][2].get<Expert>(), -1});
-    }
-    const Replay r = replay(s, policy, inject);
-    const json& totals = s.expected["totals"];
-    CHECK(r.ticks == totals["ticks"].get<std::size_t>());
-    CHECK(r.promotions == totals["promotions"].get<std::size_t>());
-    for (const char* status : {"done", "failed", "cancelled"}) {
-        const auto it = r.results.find(status);
-        CHECK((it == r.results.end() ? 0 : it->second) == totals[status].get<std::uint64_t>());
-    }
-    CHECK(json(r.delays) == s.expected["coverage"]["result_delays"]);
+    check_card_placement(s, all.cards.at(0));
+    check_totals(s, replay(s, policy, inject));
     check_final_heat(s, policy);
 }
 
@@ -346,7 +371,6 @@ TEST_SUITE("golden") {
             CAPTURE(s.name);
             const std::unique_ptr<Policy> policy = make_policy(parse_config(s.expected["config"]));
             const Placement all = policy->initial(budgets_of(s), profile_of(s));
-            const CardPlacement& p = all.cards.at(0);
             if (capped(s)) {  // the Host Cache fill, against <name>.hostloads and its digest
                 REQUIRE(file_digest(s.input(".hostloads")) == s.expected["host_loads"]["digest"].get<std::string>());
                 const std::vector<Prefetch> want = read_host_loads(s.input(".hostloads"));
@@ -355,17 +379,7 @@ TEST_SUITE("golden") {
             } else {
                 CHECK(all.host_loads.empty());
             }
-            const json& want = s.expected["placement"];
-            CHECK(p.slots == want["slots"].get<std::vector<std::uint16_t>>());
-            CHECK(p.spare == want["spare"].get<std::vector<std::uint8_t>>());
-            const json& loads = want["loads"];
-            REQUIRE(p.loads.size() == loads.size());
-            for (std::size_t i = 0; i < loads.size(); ++i) {
-                CAPTURE(i);
-                const Promotion w{
-                    loads[i][0].get<std::uint32_t>(), loads[i][1].get<std::uint16_t>(), loads[i][2].get<Expert>(), -1};
-                REQUIRE(p.loads[i] == w);
-            }
+            check_card_placement(s, all.cards.at(0));
         }
     }
 
@@ -377,7 +391,6 @@ TEST_SUITE("golden") {
             const std::unique_ptr<Policy> policy = make_policy(parse_config(s.expected["config"]));
             (void)policy->initial(budgets_of(s), profile_of(s));
             const Replay r = replay(s, *policy);
-            const json& totals = s.expected["totals"];
             if (capped(s)) {  // 2.1: tiers in every step record, a Host tick record after every tick
                 CHECK(r.tier_steps == r.steps);
                 CHECK(r.host_ticks == r.ticks);
@@ -388,20 +401,18 @@ TEST_SUITE("golden") {
                         (it == r.host_results.end() ? 0 : it->second) ==
                         s.expected["host_results"][status].get<std::uint64_t>());
                 }
-                CHECK(r.releases > 0);         // static and strata release every transient,
-                CHECK(r.host_decisions == 0);  // and decide nothing else on the Host side
+                CHECK(r.releases > 0);  // every policy releases the transients it does not admit
+                if (policy->name() == "tiered") {
+                    CHECK(r.host_decisions > 0);  // admissions, Host evictions, tails, prefetches
+                } else {
+                    CHECK(r.host_decisions == 0);  // static and strata decide nothing else on the Host side
+                }
             } else {
                 CHECK(r.host_ticks == 0);
                 CHECK(r.host_results.empty());
             }
-            CHECK(r.ticks == totals["ticks"].get<std::size_t>());
-            CHECK(r.steps == totals["steps"].get<std::size_t>() * 40);
-            CHECK(r.promotions == totals["promotions"].get<std::size_t>());
-            for (const char* status : {"done", "failed", "cancelled"}) {
-                const auto it = r.results.find(status);
-                CHECK((it == r.results.end() ? 0 : it->second) == totals[status].get<std::uint64_t>());
-            }
-            CHECK(json(r.delays) == s.expected["coverage"]["result_delays"]);
+            CHECK(r.steps == s.expected["totals"]["steps"].get<std::size_t>() * 40);
+            check_totals(s, r);
 
             if (policy->name() == "static") {
                 CHECK(s.expected["final_heat_digest"] == "");
@@ -446,27 +457,53 @@ TEST_SUITE("golden") {
     TEST_CASE("the golden scenarios pin Strata's constants, the six config scenarios each move one") {
         const StrataConfig strata = strata_constants();
         const json pinned = to_json(Config{.strata = strata})["strata"];
-        std::vector<std::string> keys;
-        for (const Scenario& s : scenarios()) {
-            const json& c = s.expected["config"];
-            REQUIRE(c["strata"].size() == 6);
-            if (golden(s) || c.value("policy", "") == "static") {
-                CHECK(parse_config(c).strata == strata);
-                continue;
-            }
-            const json got = to_json(parse_config(c))["strata"];
+        const TieredConfig tiered = tiered_constants();
+        const json pinned_tiered = to_json(Config{.tiered = tiered})["tiered"];
+        // The keys a non-golden scenario moves off `want`: exactly one.
+        const auto moved_key = [](const json& got, const json& want) {
             std::vector<std::string> moved;
             for (const auto& [key, value] : got.items()) {
-                if (value != pinned[key]) {
+                if (value != want[key]) {
                     moved.push_back(key);
                 }
             }
             REQUIRE(moved.size() == 1);
-            keys.push_back(moved[0]);
+            return moved[0];
+        };
+        std::vector<std::string> keys, tiered_keys;
+        for (const Scenario& s : scenarios()) {
+            CAPTURE(s.name);
+            const json& c = s.expected["config"];
+            REQUIRE(c["strata"].size() == 6);
+            if (c.value("policy", "") == "tiered") {  // Strata's constants, and the seven tiered keys pinned
+                CHECK(parse_config(c).strata == strata);
+                REQUIRE(c["tiered"].size() == 7);
+                if (golden(s)) {
+                    CHECK(parse_config(c).tiered == tiered);
+                } else {
+                    tiered_keys.push_back(moved_key(to_json(parse_config(c))["tiered"], pinned_tiered));
+                }
+                continue;
+            }
+            if (golden(s) || c.value("policy", "") == "static") {
+                CHECK(parse_config(c).strata == strata);
+                continue;
+            }
+            keys.push_back(moved_key(to_json(parse_config(c))["strata"], pinned));
         }
         std::sort(keys.begin(), keys.end());
         CHECK(
             keys == std::vector<std::string>{"bonus", "decay", "decay_tokens", "heat_scale", "margin", "max_inflight"});
+        std::sort(tiered_keys.begin(), tiered_keys.end());
+        CHECK(
+            tiered_keys == std::vector<std::string>{
+                               "host_bonus",
+                               "host_margin",
+                               "reserve_gain",
+                               "reserve_max",
+                               "swap_backlog_records",
+                               "swap_io_budget",
+                               "tail_keep"});
     }
 
     TEST_CASE("StaticPolicy promotes nothing over 10,000 ticks of its scenario") {

@@ -59,7 +59,7 @@ if(NOT UV_EXECUTABLE)
 endif()
 
 set(placement_inputs ${CMAKE_CURRENT_BINARY_DIR}/inputs)  # = TTIOM_PLACEMENT_INPUTS
-# OUTPUT: ~230 MiB (the six capped 2.1 scenarios ~30 of them), a generated input in the machine-wide cache, written
+# OUTPUT: ~270 MiB (the 23 capped 2.1 scenarios ~70 of them), a generated input in the machine-wide cache, written
 # again only when the oracle, its data or its locked dependencies change (it imports numpy and xxhash, not ttiom). That
 # large because the golden replay needs every scenario's full routing trace (40 layers x 384 experts), as the engine's
 # TraceRecorder writes it.
@@ -73,6 +73,8 @@ ttiom_add_test(NAME placement_oracle
 set_tests_properties(placement_oracle PROPERTIES FIXTURES_SETUP placement_inputs)
 # The oracle uses no BLAS: numpy's import would start one spinning OpenBLAS thread per core, ~2 s of CPU.
 set_property(TEST placement_oracle APPEND PROPERTY ENVIRONMENT_MODIFICATION OPENBLAS_NUM_THREADS=set:1)
+# It runs its scenarios in up to 8 processes (strata_oracle.py main), which ctest counts here.
+set_tests_properties(placement_oracle PROPERTIES PROCESSORS 8)
 
 ttiom_add_test(NAME host_placement_golden COMMAND test_placement --test-suite=golden LABEL host TIMEOUT 450)
 set_tests_properties(host_placement_golden PROPERTIES FIXTURES_REQUIRED placement_inputs)

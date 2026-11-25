@@ -543,6 +543,16 @@ TEST_SUITE("tiered") {
         CHECK(capped.tick({}, six).host_evict == Refs{{0, 4}});
     }
 
+    TEST_CASE("reserve: duplicates first, hottest first, then uniques coldest first, until free reaches the target") {
+        // 17 slots hold all 16 records (gates off, no tails): the Hot (l, 0) and (l, 1) are duplicates.
+        Rig rig{Setup{.slots = 17u, .tiered = {.reserve_gain = 8.0, .reserve_max = 1.0}}};
+        REQUIRE_FALSE(rig.policy.gates());
+        (void)rig.tick(rig.fill({{0, 7}, {1, 7}}));
+        rig.picks(0, 0, 1, true);  // a decode step on the device: no candidate
+        // ema 1, target 8, free 17 - 14 = 3: five evictions
+        CHECK(rig.tick({}, Refs{{0, 7}, {1, 7}}).host_evict == Refs{{0, 0}, {1, 0}, {0, 1}, {1, 1}, {0, 6}});
+    }
+
     TEST_CASE("eviction never takes a tail, a loading slot or (MXFP4) an in-flight Promotion's source") {
         const Refs four{{0, 5}, {1, 5}, {0, 6}, {1, 6}};  // target ⌈4 · 2⌉ = 8, free 1
         {                                                 // the tails (l, 1) stay: every unique goes
@@ -685,6 +695,38 @@ TEST_SUITE("tiered") {
             CHECK_THROWS_AS((void)rig.policy.tick({Phase::decode, 1, {}, {}, bad, {}}), std::invalid_argument);
         }
         CHECK(rig.tick({}, {{0, 5}}).release == Refs{{0, 5}});  // the marks were cleared
+    }
+
+    TEST_CASE("a bad transient is std::invalid_argument without Host classes too (rule 2, unconditional)") {
+        Setup s;
+        TieredPolicy policy(s.strata, s.tiered);
+        Budgets b = budgets(s);
+        b.host = {};
+        (void)policy.initial(b, profile(s.layers, s.counts));
+        for (const Refs& bad : {Refs{{2, 0}}, Refs{{0, 8}}, Refs{{0, 5}, {0, 5}}}) {
+            CHECK_THROWS_AS((void)policy.tick({Phase::decode, 1, {}, {}, bad, {}}), std::invalid_argument);
+        }
+    }
+
+    TEST_CASE("a bad transient leaves the tick unapplied: a retry consumes its pending Results") {
+        Rig rig;
+        const std::vector<Result> results = rig.fill();
+        const std::vector<float> before(rig.policy.heat().begin(), rig.policy.heat().end());
+        CHECK_THROWS_AS(
+            (void)rig.policy.tick({Phase::decode, 300, results, {}, Refs{{0, 5}, {0, 5}}, {}}), std::invalid_argument);
+        CHECK(std::equal(before.begin(), before.end(), rig.policy.heat().begin()));  // no decay at 300 tokens
+        CHECK_NOTHROW((void)rig.tick(results));                                      // neither id was consumed
+    }
+
+    TEST_CASE("an unknown Result id leaves no transient marks for the next tick") {
+        Rig rig;
+        (void)rig.tick(rig.fill());
+        for (const std::uint32_t id : {F + 1000, 1000u}) {  // a Prefetch id, a Promotion id
+            CAPTURE(id);
+            const std::vector<Result> unknown{{id, Result::Status::done, 0, 0, 0, 0}};
+            CHECK_THROWS((void)rig.policy.tick({Phase::decode, 1, unknown, {}, Refs{{0, 5}}, {}}));
+            CHECK(rig.tick({}, {{0, 5}}).release == Refs{{0, 5}});  // not "repeated", not admitted
+        }
     }
 
     TEST_CASE("an unknown or repeated Prefetch id is std::logic_error; tick() before initial() too") {

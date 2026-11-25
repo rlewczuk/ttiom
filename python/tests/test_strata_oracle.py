@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """test/placement/strata_oracle.py's three-tier path: the Host Cache and MOE route emulation against the expected
 values of the engine's own tests (test/placement/test_host_classes.cpp, test/hostcache/test_states.cpp,
-test_tick.cpp, test_fill.cpp, test/moe/test_moe_waves.cpp, test_moe_miss.cpp), the 2.1 trace it writes, and the
-capped scenarios' coverage check."""
+test_tick.cpp, test_fill.cpp, test/moe/test_moe_waves.cpp, test_moe_miss.cpp), the 2.1 trace it writes, the
+capped scenarios' coverage check, and TieredOracle's rules on hand-made cases."""
 
 import copy
 import importlib.util
@@ -288,6 +288,46 @@ def test_joined_fill_lands_done_or_raises_when_scheduled_to_fail():  # moe_step.
         c.commit(1)
 
 
+def resident_fixture():  # (0, 3) and (0, 4) resident through admissions
+    c = fixture()
+    leased(c, 0, 3)
+    leased(c, 0, 4)
+    release(c, [(0, 3), (0, 4)])
+    return c
+
+
+def test_host_evict_of_a_tail_already_set_is_refused():  # host_cache.cpp:979-1002
+    c = resident_fixture()
+    c.apply(o.Decisions(tail_set=[(0, 3), (1, 5)]))  # (1, 5) has no slot: its bit waits for one
+    assert c.tail[c.index(0, 3)] and c.tail[c.index(1, 5)]
+    with pytest.raises(ValueError, match="tail"):
+        c.check(o.Decisions(host_evict=[(0, 3)]))
+    c.check(o.Decisions(host_evict=[(0, 4)]))
+
+
+def test_host_evict_of_a_tail_set_in_the_same_decisions_is_refused():
+    c = resident_fixture()
+    with pytest.raises(ValueError, match="tail"):
+        c.check(o.Decisions(host_evict=[(0, 4)], tail_set=[(0, 4)]))
+    assert not c.tail[c.index(0, 4)]  # a refused Decisions changes nothing
+
+
+def test_host_evict_of_a_tail_cleared_in_the_same_decisions_is_allowed():
+    c = resident_fixture()
+    c.apply(o.Decisions(tail_set=[(0, 3)]))
+    c.apply(o.Decisions(host_evict=[(0, 3)], tail_clear=[(0, 3)]))
+    assert c.find(0, 3) is None and not c.tail[c.index(0, 3)]
+
+
+def test_tail_in_both_set_and_clear_still_refuses():
+    c = resident_fixture()
+    with pytest.raises(ValueError):
+        c.check(o.Decisions(tail_set=[(0, 3)], tail_clear=[(0, 3)]))
+    c.apply(o.Decisions(tail_set=[(0, 3)]))
+    with pytest.raises(ValueError):
+        c.check(o.Decisions(host_evict=[(0, 3)], tail_set=[(0, 3)], tail_clear=[(0, 3)]))
+
+
 # --- the waves planner (test/moe/test_moe_waves.cpp): slots are (class, index) pairs here
 
 
@@ -448,7 +488,8 @@ def test_trace_21_reads_back(tmp_path):
 
 
 def committed_capped():
-    return [json.loads(p.read_text()) for p in sorted(o.GOLDEN.glob("host-*.json"))]
+    paths = sorted(o.GOLDEN.glob("host-*.json")) + sorted(o.GOLDEN.glob("tiered-*.json"))
+    return [json.loads(p.read_text()) for p in paths]
 
 
 def test_check_capped_passes_on_the_committed_scenarios():
@@ -466,7 +507,11 @@ ZEROED = {
     "prompt_release": [("coverage", "prompt_steps_released")],
     "prompt_ticks": [("coverage", "prompt_ticks")],
     "mixed_step": [("coverage", "mixed_steps")],
-}
+    "promotions": [("totals", "promotions")],
+    "chunk_steps": [("coverage", "chunk_steps")],
+    "victim_ties": [("coverage", "victim_ties")],
+    "chunk_only_ticks": [("coverage", "chunk_only_ticks")],
+} | {k: [("coverage", k)] for k in set(o.TIERED_COVERAGE) - {"chunk_only_ticks", "chunk_only_host_decisions"}}
 
 
 @pytest.mark.parametrize("target", sorted(ZEROED))
@@ -480,9 +525,329 @@ def test_check_capped_fails_without_each_target(target):
         o.check_capped(capped)
 
 
+def test_check_capped_refuses_host_decisions_at_chunk_only_ticks():
+    capped = committed_capped()
+    next(r for r in capped if "chunk_only_ticks" in r["targets"])["coverage"]["chunk_only_host_decisions"] = 1
+    with pytest.raises(AssertionError):
+        o.check_capped(capped)
+
+
 def test_check_capped_needs_offline_and_host_picks():
     for tier in (o.HOST, o.OFFLINE):
         capped = committed_capped()
         capped[0]["coverage"]["tiers"][tier] = 0
         with pytest.raises(AssertionError):
             o.check_capped(capped)
+
+
+# --- TieredOracle (docs/architecture.md § 10.2, "`tiered`, as built", rules 1-14), on hand-made cases: full
+# dimensions, 4 Expert Cache slots a layer (3 Hot Experts and a spare), layers 0 and 1 with the profile P (Hot: 5, 6
+# and 7; 7 the coldest, so the tail), the other layers all 0 (Hot: 0, 1 and 2). Host class 0 holds layers 0 and 1,
+# class 1 the rest with no room (slots = floor = 1), so the gates are on.
+
+P = {5: 100, 6: 90, 7: 80, 20: 50, 21: 40, 22: 30, 23: 20, 24: 10}  # heat = count * 512 / 420
+F = o.FIRST_PREFETCH_ID
+R = 20_000_000  # uniform()'s slot bytes: the Coded record, and the credit's R
+B = o.TIERED["swap_io_budget"]
+
+
+def tiered_rig(slots0=772, floor0=4, rest=(1, 1), tiered=None, strata=None, cfp=False, tail_keep=None):
+    counts = np.zeros((o.L, o.E), np.uint64)
+    for layer in (0, 1):
+        for e, n in P.items():
+            counts[layer, e] = n
+    t = o.TieredOracle(dict(o.STRATA, **(strata or {})), dict(o.TIERED, **(tiered or {})))
+    b = o.uniform(4)
+    t.initial(b["cache_bytes"], b["slot_bytes"], counts)
+    rc = np.array([0 if i < 2 * o.E else 1 for i in range(o.L * o.E)], np.uint8)
+    fill = t.host_initial(o.HostBudget(0, [[4096, slots0, floor0], [8192, *rest]], rc, cfp))
+    return t, fill
+
+
+def settle(t, fill, failed=(), tokens=1):
+    """Tick 1: the initial loads land done, the fill done except the (layer, expert)s in failed."""
+    results = [(pid, o.DONE, 0, 0, 0, 0) for pid, _, _ in t.placed]
+    results += [(pid, o.FAILED if (layer, e) in failed else o.DONE, 0, 0, 0, 0) for pid, layer, e in fill]
+    return t.decide(tokens, results, [])
+
+
+def step(t, picks0=(), picks1=(), rows=1, phase=o.DECODE):
+    """One step of `rows` rows: layers 0 and 1 pick picks0 and picks1 (padded to k), the others 0-5; all on CPU."""
+    experts = np.tile(np.arange(o.K, dtype=np.int16), (o.L, rows))
+    for layer, picks in ((0, picks0), (1, picks1)):
+        row = list(picks) + [e for e in range(30, 40) if e not in picks][: o.K - len(picks)]
+        experts[layer] = np.tile(np.array(row, np.int16), rows)
+    t.observe_step([(1, i, phase) for i in range(rows)], experts, np.zeros_like(experts, np.uint8))
+
+
+def refs(layer, es):
+    return [(layer, e) for e in es]
+
+
+def test_tiered_rule1_gates_on_iff_some_class_cannot_hold_its_records():
+    assert tiered_rig()[0].gates
+    assert not tiered_rig(rest=(38 * o.E + 1, 1))[0].gates  # every class holds its records: strata's swaps
+    t, _ = tiered_rig(rest=(38 * o.E + 1, 1))
+    t.host_initial(o.HostBudget(0, [], np.zeros(o.L * o.E, np.uint8)))
+    assert not t.gates
+
+
+def test_tiered_rule2_mirror_from_results_and_bad_ids():
+    t, fill = tiered_rig()
+    settle(t, fill, failed=[(0, 20)])
+    assert t.mirror[20] == o.M_NONE and t.mirror[21] == o.M_RESIDENT
+    with pytest.raises(ValueError, match="unknown or repeated"):
+        t.decide(1, [(fill[0][0], o.DONE, 0, 0, 0, 0)], [])  # repeated
+    with pytest.raises(ValueError, match="unknown or repeated"):
+        t.decide(1, [(F + 10_000, o.DONE, 0, 0, 0, 0)], [])
+
+
+def test_tiered_rule2_bad_transients_change_nothing():
+    t, fill = tiered_rig()
+    for bad in ([(0, 20), (0, 20)], [(40, 0)], [(0, 384)]):
+        with pytest.raises(ValueError, match="Tick.transients"):
+            t.decide(1, [(fill[0][0], o.DONE, 0, 0, 0, 0)], bad)
+    assert t.counter == 0 and fill[0][0] in t.open  # its Result is still pending: nothing was applied
+    settle(t, fill)
+    assert not t.open and t.counter == 1
+
+
+def test_tiered_rule3_fill_tails_first_then_the_other_initial_loads_coldest_first():
+    _, fill = tiered_rig()  # class 0: 768 records, 768 slots above the floor
+    assert [p[0] for p in fill] == list(range(F, F + 768))
+    # rank over the records that are not initial loads plus each layer's tail (7), hottest first, lower index on ties
+    assert fill[:12] == [
+        (F + i, layer, e)
+        for i, (layer, e) in enumerate(
+            [(0, 7), (1, 7), (0, 20), (1, 20), (0, 21), (1, 21), (0, 22), (1, 22), (0, 23), (1, 23), (0, 24), (1, 24)]
+        )
+    ]
+    assert fill[12][1:] == (0, 0)
+    assert [p[1:] for p in fill[-4:]] == [(0, 6), (1, 6), (0, 5), (1, 5)]  # then the rest, coldest first
+    _, fill = tiered_rig(slots0=768)  # 764 above the floor: the first pass's 764 records, no room for 5 and 6
+    assert len(fill) == 764 and not {(0, 5), (0, 6), (1, 5), (1, 6)} & {p[1:] for p in fill}
+
+
+def test_tiered_rule4_only_transients_of_short_steps_are_candidates():
+    t, fill = tiered_rig()
+    settle(t, fill, failed=[(0, 20), (0, 21)])
+    step(t, [20])  # 1 row: its picks are marked
+    step(t, [21], rows=33)  # a chunk step: not marked
+    d = t.decide(1, [], [(0, 21), (0, 20)])
+    assert d.admit == [(0, 20)] and d.release == [(0, 21)]
+    step(t, [21], rows=33)
+    d = t.decide(1, [], [(0, 21)])  # chunk-only
+    assert d.admit == [] and d.release == [(0, 21)] and t.cov["chunk_only_ticks"] == 2  # tick 1 had no step
+
+
+def test_tiered_rule5_6_free_count_ema_and_target():
+    t, fill = tiered_rig(tiered={"reserve_max": 0.05})  # hi = floor(0.05 * 772) = 38
+    settle(t, fill, failed=refs(0, range(20, 25)))
+    assert t.free(0) == 772 - 763 and t.target == [4, 1]  # the fill's 768 less 5 failed; the floors
+    seq = []
+    for trans in ([], refs(0, range(20, 25)), refs(0, range(20, 25)), refs(0, range(20, 25)), []):
+        t.decide(1, [], trans)  # unmarked transients: released, counted in the EMA
+        seq.append((t.ema[0], t.target[0]))
+    # ema <- 0.5 ema + 0.5 n: 0, 2.5, 3.75, 4.375, 2.1875; target ceil(1.5 * ema) within [4, 38]: 4, 4, 6, 7, 4
+    assert seq == [(0.0, 4), (2.5, 4), (3.75, 6), (4.375, 7), (2.1875, 4)]
+    t, fill = tiered_rig()  # hi = max(4, floor(0.02 * 772)) = 15
+    settle(t, fill)
+    t.decide(1, [], refs(0, range(300, 340)))
+    assert t.target[0] == 15
+
+
+def test_tiered_rule7_tails_follow_the_coldest_hot_expert():
+    t, fill = tiered_rig()
+    d = settle(t, fill)
+    assert d.tail_set == [(0, 7), (1, 7)] + [(layer, 0) for layer in range(2, o.L)] and d.tail_clear == []
+    step(t, [7], rows=13)  # 7: 97.5 + 13 > 6's 109.7
+    d = t.decide(1, [], [])
+    assert d.tail_set == [(0, 6)] and d.tail_clear == [(0, 7)]
+    t, fill = tiered_rig(tiered={"tail_keep": 2})
+    assert settle(t, fill).tail_set[:4] == [(0, 6), (0, 7), (1, 6), (1, 7)]
+    t, fill = tiered_rig(rest=(38 * o.E + 1, 1))  # gates off: no tails
+    d = settle(t, fill)
+    assert d.tail_set == [] and d.tail_clear == []
+
+
+def admission_rig(**tiered):
+    """Class 0 without room: target ceil(4.0 * 2.5) = 10 above 9 free; transients 20-24 picked in one row."""
+    t, fill = tiered_rig(tiered={"reserve_gain": 4.0, "reserve_max": 0.05, **tiered})
+    settle(t, fill, failed=refs(0, range(20, 25)))
+    step(t, [20, 21, 22, 23, 24])
+    return t
+
+
+def test_tiered_rules8_9_10_admission_cases_and_the_eviction_order():
+    t = admission_rig()
+    d = t.decide(1, [], refs(0, [24, 23, 22, 21, 20]))
+    assert d.admit == refs(0, [20, 21, 22, 23, 24])  # hottest first
+    # case 2: the non-tail duplicates of class 0 (both layers), hottest first, the lower (layer, expert) on ties (7
+    # is the tail); case 3: the coldest unique (heat 0, the lowest index), colder than heat_t - 1; then the
+    # reserve's: free 9 < 10, the next unique.
+    assert d.host_evict == [(0, 5), (1, 5), (0, 6), (1, 6), (0, 0), (0, 1)]
+    assert d.release == []
+    assert [t.cov[k] for k in ("admit_room", "admit_duplicate", "admit_unique", "reserve_evictions")] == [0, 4, 1, 1]
+
+
+def test_tiered_rule9_case3_refuses_below_the_margin_and_case1_needs_room():
+    t = admission_rig(host_bonus=60.0)  # 20-23 take the 4 duplicates' places; 24: 12.19 + 1 is not above 0 + 60
+    d = t.decide(1, [], refs(0, [24, 23, 22, 21, 20]))
+    assert d.admit == refs(0, [20, 21, 22, 23]) and d.host_evict == [(0, 5), (1, 5), (0, 6), (1, 6), (0, 0)]
+    assert d.release == [(0, 24)] and t.cov["admit_refused"] == 1
+    t, fill = tiered_rig()  # target 4, free 9 - 5 transients: room for each
+    settle(t, fill, failed=refs(0, range(20, 25)))
+    step(t, [20, 21, 22, 23, 24])
+    d = t.decide(1, [], refs(0, [24, 23, 22, 21, 20]))
+    assert d.admit == refs(0, [20, 21, 22, 23, 24]) and d.host_evict == [] and t.cov["admit_room"] == 5
+
+
+def test_tiered_rule10_no_reserve_evictions_at_a_chunk_only_tick():
+    t, fill = tiered_rig(tiered={"reserve_gain": 4.0, "reserve_max": 0.05})
+    settle(t, fill, failed=refs(0, range(20, 25)))
+    step(t, [20], rows=40)
+    d = t.decide(1, [], refs(0, range(20, 25)))  # target 10 > free 9, but only a chunk step since the last tick
+    assert d.host_evict == [] and d.admit == [] and t.cov["chunk_only_host_decisions"] == 0
+
+
+def test_tiered_rule11_credit():
+    t, fill = tiered_rig()
+    settle(t, fill)
+    assert t.credit == B
+    t.decide(3, [], [])
+    assert t.credit == 4 * B
+    t.decide(100, [], [])
+    assert t.credit == 4 * R  # capped at 4 records
+    t, fill = tiered_rig(rest=(38 * o.E + 1, 1))
+    settle(t, fill)
+    assert t.credit == 0  # gates off: no credit
+
+
+def test_tiered_rule12_tail_prefetch_takes_a_duplicates_place_and_pays_its_record():
+    t, fill = tiered_rig(slots0=768)  # 764 loaded, without 5 and 6: free 4 = the target, no room
+    settle(t, fill)
+    step(t, [7], rows=13)  # the tail moves to 6, which has no copy
+    d = t.decide(1, [], [])
+    assert d.tail_set == [(0, 6)] and d.host_evict == [(0, 7)]  # 7, a duplicate now
+    assert d.prefetch == [(F + 764, 0, 6)] and t.credit == 2 * B - 4096
+
+
+def test_tiered_rule12_no_prefetch_without_credit_or_at_a_chunk_only_tick():
+    t, fill = tiered_rig(slots0=768, tiered={"swap_io_budget": 4000})  # below class 0's 4,096 slot bytes
+    settle(t, fill)
+    step(t, [7], rows=13)
+    d = t.decide(0, [], [])
+    assert d.prefetch == [] and d.host_evict == []
+    t, fill = tiered_rig(slots0=768)
+    settle(t, fill)
+    step(t, [7], rows=40)  # chunk-only: no place without an eviction
+    d = t.decide(1, [], [])
+    assert d.tail_set == [(0, 6)] and d.prefetch == [] and d.host_evict == []
+
+
+def swap_rig(failed=(), **kw):
+    """Candidates: layer 0's 20 at 60.95 + 64, layer 1's 20 at 60.95 + 96, against the victim 7 (97.5 * 1.25 + 1)."""
+    t, fill = tiered_rig(**kw)
+    settle(t, fill, failed=failed)
+    for _ in range(2):
+        step(t, [20], [20], rows=32)
+    step(t, [], [20], rows=32)
+    return t
+
+
+def test_tiered_rule13_swaps_by_gain_until_the_credit_stops_them():
+    t = swap_rig()
+    d = t.decide(4, [], [])  # credit 5 B: one record and a bit
+    assert d.promote == [(121, 1, 20, 7)]  # layer 1 first: the larger gain
+    assert t.credit == 5 * B - R and t.cov["credit_stops"] == 1 and t.cov["gain_order"] == 0
+    t = swap_rig()
+    d = t.decide(9, [], [])  # 10 B: both
+    assert d.promote == [(121, 1, 20, 7), (122, 0, 20, 7)] and t.cov["gain_order"] == 1
+
+
+def test_tiered_rule13_backlog_holds_every_swap():
+    for queued, n in [(2 * R, 1), (2 * R + 1, 0)]:
+        t = swap_rig()
+        assert len(t.decide(4, [], [], (0, queued, 0)).promote) == n
+
+
+def test_tiered_rule13_g3_waits_for_the_victims_copy_and_its_prefetch_goes_first():
+    t, fill = tiered_rig()
+    assert settle(t, fill, failed=[(1, 7)]).prefetch == [(F + 768, 1, 7)]  # the tail's copy, at once (room)
+    for _ in range(2):
+        step(t, [20], [20], rows=32)
+    step(t, [], [20], rows=32)
+    d = t.decide(4, [], [])
+    assert d.promote == [(121, 0, 20, 7)] and t.cov["g3_waits"] == 1  # layer 1's victim 7 is still loading
+    assert t.credit == 5 * B - 4096 - R
+
+
+def test_tiered_rule13_cost_counts_the_new_tails_missing_record():
+    budget = 10_001_000  # credit 2 * budget = 20,002,000: a record, not a record and a 4,096 B Host record
+    for failed, want in [((), [(121, 1, 20, 7)]), ([(1, 6)], [])]:  # after the swap 6 is layer 1's tail
+        t = swap_rig(failed=failed, tiered={"swap_io_budget": budget})
+        assert t.decide(1, [], []).promote == want  # and layer 0 waits behind layer 1: strict gain order
+
+
+def test_tiered_rule13_g1_refuses_a_hit_without_a_copy():
+    t = swap_rig(failed=[(0, 20), (1, 20)], cfp=True)
+    d = t.decide(0, [], [(0, 20)])  # (0, 20): admitted (room), then resident; layer 1's 20: no copy, no transient
+    assert d.admit == [(0, 20)] and d.promote == [(121, 0, 20, 7)]  # cost 0 with the copies feeding
+    assert t.cov["g1_refused"] == 1 + 38  # and layers 2-39's hit 3
+
+
+def chunk_heated(failed=(), **kw):
+    """copies_feed_promotions; layer 0's 20 at 60.95 + 80 from two chunk steps (no marks): a swap past 7's 122.9."""
+    t, fill = tiered_rig(cfp=True, **kw)
+    settle(t, fill, failed=failed)
+    step(t, [20], rows=40)
+    step(t, [20], rows=40)
+    return t
+
+
+def test_tiered_rule13_g1_takes_an_unadmitted_transient_and_rule5_pins_it():
+    t = chunk_heated(failed=[(0, 20)])  # class 0: 767 resident, free 5
+    d = t.decide(0, [], [(0, 20)])  # chunk-only: (0, 20) is no candidate and is released, but G1 takes it
+    assert d.admit == [] and d.release == [(0, 20)] and d.promote == [(121, 0, 20, 7)]
+    t.decide(0, [], [])
+    assert t.free(0) == 772 - 767 - 1  # the swap in flight pins (0, 20)'s slot
+    step(t, [20])
+    d = t.decide(0, [], [(0, 20)])  # no room (free 4 - 1 < target 4): it takes the duplicate (0, 5)'s place
+    assert d.admit == [(0, 20)] and d.host_evict == [(0, 5)]
+    assert t.free(0) == 5  # pinned -> resident: the eviction's slot is the only change
+
+
+def test_tiered_rule8_never_evicts_the_candidate_of_a_swap_in_flight():
+    t = chunk_heated(failed=[(0, 300), (0, 301)], tiered={"reserve_gain": 1000.0, "reserve_max": 1.0})
+    assert t.decide(0, [], []).promote == [(121, 0, 20, 7)]  # from the resident (0, 20)
+    step(t, [])
+    d = t.decide(0, [], [(0, 300), (0, 301)])  # not picked: released; ema 1, target 772: evict all evictable
+    assert d.host_evict[:5] == [(0, 5), (1, 5), (0, 6), (1, 6), (0, 0)]  # duplicates first (rule 10)
+    assert (0, 20) not in d.host_evict and len(d.host_evict) == 766 - 2 - 1  # less the tails (l, 7), (0, 20)
+
+
+def test_tiered_rule13_g1_judges_the_copies_after_the_ticks_host_evictions():
+    t = chunk_heated(failed=[(0, 300), (0, 301)], tiered={"reserve_gain": 1000.0, "reserve_max": 1.0})
+    step(t, [])  # not chunk-only: the reserve evicts everything evictable, (0, 20) included
+    d = t.decide(0, [], [(0, 300), (0, 301)])
+    assert (0, 20) in d.host_evict and d.promote == []
+
+
+def test_tiered_rule10_reserve_evicts_duplicates_then_uniques_up_to_the_target():
+    t, fill = tiered_rig(tiered={"reserve_gain": 5.0, "reserve_max": 0.05})
+    settle(t, fill, failed=refs(0, range(300, 306)))  # free 4 + 6
+    step(t, [])
+    d = t.decide(1, [], refs(0, range(300, 306)))  # not picked: ema 3, target 15: five evictions
+    assert d.host_evict == [(0, 5), (1, 5), (0, 6), (1, 6), (0, 0)] and d.admit == []
+    assert t.free(0) == t.target[0] == 15
+
+
+def test_tiered_rule13_inflight_limit():
+    t = swap_rig(strata={"max_inflight": 1})
+    assert t.decide(9, [], []).promote == [(121, 1, 20, 7)]
+
+
+def test_tiered_rule14_release_in_transient_order_and_gates_off_swaps_ascending():
+    t = swap_rig(rest=(38 * o.E + 1, 1))  # gates off: strata's swaps, ascending layers, no credit
+    d = t.decide(1, [], [(0, 300), (0, 299)])
+    assert d.promote == [(121, 0, 20, 7), (122, 1, 20, 7)] and d.release == [(0, 300), (0, 299)]

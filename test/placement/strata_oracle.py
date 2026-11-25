@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The oracle of ttiom's StrataPolicy and StaticPolicy, and their golden scenarios.
+"""The oracle of ttiom's StrataPolicy, StaticPolicy and TieredPolicy, and their golden scenarios.
 
 A numpy float32 transcription of Strata's DeepSeek-V4.1 Expert Cache policy at
 commit 46c152a1310f77cd2f0ce2c7cd213962df14fe83 (MIT, THIRD_PARTY_NOTICES.md
@@ -20,7 +20,8 @@ generates seeded scenarios. A scenario whose budgets have a `host` object takes
 the three-tier path (005-SSD-STREAMING/TRACE-REPLAY/ORACLE-HOST): the Host Cache
 (src/hostcache/host_cache.cpp) and MOE's route through it (src/moe/moe_step.cpp,
 waves.cpp) transcribed as HostCacheEmu and MoeRoute, the oracles' Host side
-(the fill, every transient released), and trace 2.1. For each it writes:
+(the fill, every transient released), and trace 2.1. TieredOracle is the third policy, TieredPolicy's
+independent transcription (005-SSD-STREAMING/POLICY-TIERED/GOLDENS), on the same path. For each it writes:
 
 - test/data/placement/<name>.json (committed): the scenario script and the
   expected Placement, Promotions per tick, heat digests and coverage counters;
@@ -41,9 +42,13 @@ import argparse
 import bisect
 import json
 import math
+import multiprocessing
+import os
 import struct
 import sys
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -163,14 +168,18 @@ class StrataOracle:
         self.host_open = {pid for pid, _, _ in loads}
         return loads
 
+    def observe_step(self, rows, experts: np.ndarray, on_device: np.ndarray) -> None:
+        """One step of rows [(session, pos, phase)]: experts and on_device are (L, rows * k)."""
+        self.observe_runs(row_runs(rows), experts, on_device)
+
     def observe_runs(self, runs, experts: np.ndarray, on_device: np.ndarray) -> None:
         """strata_policy.cpp:186-205: a step's row runs (docs/architecture.md § 8.2.6), one observe each."""
         for phase, a, b in runs:
             self.observe(phase, experts[:, a * K : b * K], on_device[:, a * K : b * K])
 
-    def decide(self, tokens: int, results, transients) -> Decisions:
-        """Policy::tick with the Host Cache's Results and transients: Host Results are only checked off, every
-        transient is released."""
+    def decide(self, tokens: int, results, transients, queued=(0, 0, 0)) -> Decisions:
+        """Policy::tick with the Host Cache's Results, transients and Tick.io.queued: Host Results are only checked
+        off, every transient is released."""
         own = []
         for r in results:
             if r[0] >= FIRST_PREFETCH_ID:
@@ -223,39 +232,49 @@ class StrataOracle:
 
     def tick(self, tokens: int, results) -> list[tuple[int, int, int, int]]:
         self.apply(results)
+        self.decay_step(tokens)
+        return self.swaps()
+
+    def decay_step(self, tokens: int) -> None:
         self.counter += tokens  # L7079-7084: x decay every decay_tokens, a reset, not a subtraction
         if self.counter >= self.decay_tokens:
             self.counter = 0
             self.heat *= self.decay
-        best = self.candidates()
+
+    def eligible(self, accept=None):
+        """L7086-7097, all layers at once: each layer's candidate (-1: none), its victim (-1: an empty slot), the
+        victim's heat, and whether the swap passes the margin. accept: candidates() filter."""
+        best = self.candidates(accept)
         masked = np.where(self.hot, self.heat, f32(np.inf))
         victim = np.argmin(masked, axis=1)  # L7094-7096: the coldest Hot Expert, lowest id on ties
         empty = self.empty > 0  # ttiom: an empty slot is a Hot Expert of heat 0, chosen first
-        # L7086-7107, all layers at once
         ok = (best >= 0) & (self.spare > 0) & ~self.pending & (self.loads_left == 0) & (empty | self.hot.any(axis=1))
         cold_heat = np.where(empty, f32(0.0), masked[LAYERS, victim])
         rep = np.where(empty, -1, victim)
         vic = ok & ~empty
         self.cov["victim_ties"] += int(np.count_nonzero((masked[vic] == cold_heat[vic, None]).sum(axis=1) > 1))
         passes = ok & (self.heat[LAYERS, np.maximum(best, 0)] > cold_heat * self.margin + self.bonus)  # L7097, float32
+        return best, rep, cold_heat, passes
+
+    def promote(self, layer: int, best: int, rep: int) -> tuple[int, int, int, int]:
+        pid = self.next_id
+        self.next_id += 1
+        self.pending[layer] = True
+        self.inflight += 1
+        self.promos[pid] = (layer, best, rep, False)
+        return pid, layer, best, rep
+
+    def swaps(self) -> list[tuple[int, int, int, int]]:
+        best, rep, _, passes = self.eligible()
         # ascending layer: the first passing layers take the free in-flight places, the rest are blocked
         idx = np.flatnonzero(passes)
         room = max(0, self.max_inflight - self.inflight)
         self.cov["inflight_blocked"] += max(0, idx.size - room)
-        out = []
-        for layer in idx[:room].tolist():
-            b, r = int(best[layer]), int(rep[layer])
-            pid = self.next_id
-            self.next_id += 1
-            self.pending[layer] = True
-            self.inflight += 1
-            self.promos[pid] = (layer, b, r, False)
-            out.append((pid, layer, b, r))
-        return out
+        return [self.promote(layer, int(best[layer]), int(rep[layer])) for layer in idx[:room].tolist()]
 
-    def candidates(self) -> np.ndarray:
+    def candidates(self, accept=None) -> np.ndarray:
         """L7088-7093: per layer, the hottest hit still Cold, the first on ties (-1: none). Every list is
-        cleared."""
+        cleared. accept: an (L, E) bool mask the hits must pass before the choice (tiered's G1)."""
         best = np.full(L, -1, np.int64)
         if not self.cand:
             return best
@@ -264,11 +283,16 @@ class StrataOracle:
         self.cand = []
         cold = ~self.hot[lay, exp]
         lay, exp = lay[cold], exp[cold]
+        if accept is not None:  # tiered's G1; g1_refused: the layers whose hottest Cold hit it refuses
+            if lay.size:
+                f = self.hottest(lay, exp)
+                self.cov["g1_refused"] += int(np.count_nonzero(~accept[lay[f], exp[f]]))
+            ok = accept[lay, exp]
+            lay, exp = lay[ok], exp[ok]
         if lay.size == 0:
             return best
         h = self.heat[lay, exp]
-        order = np.lexsort((np.arange(lay.size), -h, lay))  # by layer, heat descending, then first seen
-        firsts = order[np.r_[True, lay[order][1:] != lay[order][:-1]]]
+        firsts = self.hottest(lay, exp)
         top = np.full(L, np.nan, f32)
         best[lay[firsts]] = exp[firsts]
         top[lay[firsts]] = h[firsts]
@@ -276,6 +300,11 @@ class StrataOracle:
         pairs = np.unique(lay[at_top] * E + exp[at_top])
         self.cov["candidate_ties"] += int(np.count_nonzero(np.bincount(pairs // E, minlength=L) > 1))
         return best
+
+    def hottest(self, lay: np.ndarray, exp: np.ndarray) -> np.ndarray:
+        """The positions of each layer's hottest hit: by layer, heat descending, then first seen."""
+        order = np.lexsort((np.arange(lay.size), -self.heat[lay, exp], lay))
+        return order[np.r_[True, lay[order][1:] != lay[order][:-1]]]
 
 
 class StaticOracle(StrataOracle):
@@ -303,7 +332,372 @@ class StaticOracle(StrataOracle):
         return []
 
 
-def make_oracle(policy: str, c: dict) -> StrataOracle:
+# placement.tiered's defaults (docs/engine.md), which the golden tiered scenarios pin as literals.
+TIERED = {
+    "host_margin": 1.0,
+    "host_bonus": 1.0,
+    "tail_keep": 1,
+    "reserve_gain": 1.5,
+    "reserve_max": 0.02,
+    "swap_io_budget": 4_194_304,
+    "swap_backlog_records": 2,
+}
+M_NONE, M_LOADING, M_RESIDENT = 0, 1, 2  # TieredOracle's mirror of a record
+# TieredOracle's coverage counters: decisions its rules made (GOLDENS plan.md Decision 7).
+TIERED_COVERAGE = [
+    "g1_refused",  # a layer's hottest Cold hit had no Host copy and was not a transient (G1)
+    "g3_waits",  # a passing swap whose victim had no Host copy (G3)
+    "g3_then_prefetch",  # a tail prefetch of a victim a G3 wait named
+    "tail_prefetches",
+    "two_tails",  # ticks where some layer holds 2 tails
+    "credit_stops",  # a swap the credit could not pay stopped the tick's swaps (G2)
+    "backlog_held",  # ticks with a passing swap and no swaps for the backlog (G2)
+    "gain_order",  # ticks whose swaps were served out of ascending layer order
+    "admit_room",
+    "admit_duplicate",
+    "admit_unique",
+    "admit_refused",
+    "admit_from_prompt_rows",  # an admission of an expert picked in a step with prompt rows
+    "evict_duplicate",
+    "evict_unique",
+    "reserve_evictions",
+    "duplicate_then_unique",  # a tick's Host evictions of one class took a duplicate, then a unique (rule 8)
+    "host_ties",  # equal heats decided by index in the candidate or an eviction order
+    "chunk_only_ticks",
+    "chunk_only_host_decisions",  # admit and host_evict entries at chunk-only ticks (0)
+]
+
+
+class TieredOracle(StrataOracle):
+    """TieredPolicy (005-SSD-STREAMING/POLICY-TIERED), transcribed from docs/architecture.md § 10.2, "`tiered`, as
+    built", rules 1-14 and its tick order, and § 10.3 (Flags: tail; Reserve). The Hot tier is StrataOracle's (shared,
+    not copied, as tiered shares strata's); the Host mirror, the reserve, the tails and the gates are this class's.
+    Heats and gains are float32, the EMA and the target float64, the credit and the bytes Python ints."""
+
+    name = "tiered"
+
+    def __init__(self, c: dict, t: dict):
+        super().__init__(c)
+        self.host_margin = f32(t["host_margin"])
+        self.host_bonus = f32(t["host_bonus"])
+        self.tail_keep = int(t["tail_keep"])
+        self.reserve_gain = float(t["reserve_gain"])
+        self.reserve_max = float(t["reserve_max"])
+        self.swap_io_budget = int(t["swap_io_budget"])
+        self.backlog_records = int(t["swap_backlog_records"])
+        self.cov |= {k: 0 for k in TIERED_COVERAGE}
+        self.marks = np.zeros((L, E), bool)  # rule 4: picks of a step of <= 32 rows since the last tick
+        self.prompt_marks = np.zeros((L, E), bool)  # the same, of a step with prompt rows (coverage only)
+        self.short_step = False
+
+    def initial(self, cache_bytes: int, slot_bytes: list[int], counts: np.ndarray):
+        out = super().initial(cache_bytes, slot_bytes, counts)
+        self.card_slot_bytes = [int(b) for b in slot_bytes]
+        self.R = max(self.card_slot_bytes, default=0)
+        return out
+
+    # --- rules 1-3: gates, mirror, fill
+
+    def host_initial(self, host: HostBudget) -> list[tuple[int, int, int]]:
+        self.host = host
+        self.cfp = bool(host.copies_feed_promotions)
+        self.rc = np.asarray(host.record_class, np.int64)
+        nc = len(host.classes)
+        records = np.bincount(self.rc, minlength=nc) if nc else []
+        cap = [max(0, slots - floor) for _, slots, floor in host.classes]
+        self.gates = nc > 0 and any(cap[c] < records[c] for c in range(nc))  # rule 1
+        heat = self.heat.reshape(-1)
+        initial = [layer * E + e for _, layer, e in self.placed]
+        tails = []
+        for layer in range(L):  # each layer's tail_keep coldest initial loads, the lower expert on ties
+            mine = sorted((i for i in initial if i // E == layer), key=lambda i: (heat[i], i))
+            tails += mine[: self.tail_keep]
+        skip = np.zeros(L * E, np.uint8)
+        skip[initial] = 1
+        skip[tails] = 0
+        loads = host_loads(host, heat, skip) if nc else []
+        left = list(cap)
+        for _, layer, e in loads:
+            left[self.rc[layer * E + e]] -= 1
+        tail_set = set(tails)
+        for i in sorted((i for i in initial if i not in tail_set and nc), key=lambda i: (heat[i], i)):  # coldest first
+            c = self.rc[i]
+            if left[c] > 0:
+                left[c] -= 1
+                loads.append((FIRST_PREFETCH_ID + len(loads), i // E, i % E))
+        self.mirror = np.zeros(L * E, np.int8)
+        self.count = np.zeros((nc, 3), np.int64)  # per class: records per mirror state (NONE unused)
+        self.open: dict[int, int] = {}  # loading Prefetch ids -> record
+        for pid, layer, e in loads:
+            self.set_mirror(layer * E + e, M_LOADING)
+            self.open[pid] = layer * E + e
+        self.next_prefetch = FIRST_PREFETCH_ID + len(loads)
+        self.ema = [0.0] * nc
+        self.target = [floor for _, _, floor in host.classes]
+        self.credit = 0
+        self.tails = np.zeros(L * E, bool)
+        self.tail_order: list[list[int]] = [[] for _ in range(L)]
+        self.g3_waited: set[int] = set()
+        return loads
+
+    def set_mirror(self, i: int, state: int) -> None:
+        c = self.rc[i]
+        self.count[c, self.mirror[i]] -= 1
+        self.count[c, state] += 1
+        self.mirror[i] = state
+
+    # --- rule 4: pick marks
+
+    def observe_step(self, rows, experts: np.ndarray, on_device: np.ndarray) -> None:
+        super().observe_step(rows, experts, on_device)
+        if len(rows) <= 32:
+            self.short_step = True
+            self.marks[LAYERS[:, None], experts] = True
+            if any(r[2] == PREFILL for r in rows):
+                self.prompt_marks[LAYERS[:, None], experts] = True
+
+    # --- rules 5 and 8: free count, eviction order
+
+    def free(self, c: int) -> int:
+        """Rule 5: slots - resident - loading - pinned."""
+        pinned = sum(1 for i in self.flying if self.rc[i] == c and self.mirror[i] != M_RESIDENT) if self.cfp else 0
+        return self.host.classes[c][1] - self.count[c, M_RESIDENT] - self.count[c, M_LOADING] - pinned
+
+    def room(self, c: int) -> bool:
+        return self.free(c) - 1 >= self.target[c]
+
+    def order(self, c: int, dup: bool) -> list:
+        """Rule 8, the tick's eviction order of class c: [records, next position], the non-tail duplicates hottest
+        first or the uniques coldest first, ties to the lower (layer, expert). Taken once per tick, at its first use:
+        heats and tails do not change after step 5; the experts admitted at this tick are left out."""
+        key = (c, dup)
+        if key not in self.orders:
+            ok = (self.mirror == M_RESIDENT) & (self.rc == c) & ~self.tails & (self.hot.reshape(-1) == dup)
+            ok[list(self.admitted)] = False
+            if self.cfp:
+                ok[list(self.flying)] = False  # the candidates of swaps in flight
+            idx = np.flatnonzero(ok)
+            h = self.heat.reshape(-1)[idx]
+            self.orders[key] = [idx[np.lexsort((idx, -h if dup else h))], 0]
+        return self.orders[key]
+
+    def first(self, c: int, dup: bool) -> int | None:
+        lst, at = self.order(c, dup)
+        return int(lst[at]) if at < len(lst) else None
+
+    def evict(self, d: Decisions, c: int, dup: bool) -> int:
+        o = self.order(c, dup)
+        lst, at = o
+        i = int(lst[at])
+        o[1] += 1
+        h = self.heat.reshape(-1)
+        self.cov["host_ties"] += int(at + 1 < len(lst) and h[lst[at + 1]] == h[i])
+        self.cov["evict_duplicate" if dup else "evict_unique"] += 1
+        self.evicted.setdefault(c, []).append(dup)
+        self.set_mirror(i, M_NONE)
+        d.host_evict.append((i // E, i % E))
+        return i
+
+    # --- the tick
+
+    def decide(self, tokens: int, results, transients, queued=(0, 0, 0)) -> Decisions:
+        tix, seen = [], set()
+        for layer, e in transients:  # rule 2, before any state changes
+            if not (0 <= layer < L and 0 <= e < E):
+                raise ValueError(f"Tick.transients: {layer} {e} out of range")
+            i = layer * E + e
+            if i in seen:
+                raise ValueError(f"Tick.transients: {layer} {e} repeated")
+            seen.add(i)
+            tix.append(i)
+        own = []
+        for r in results:  # tick order 1: Results
+            if r[0] >= FIRST_PREFETCH_ID:
+                i = self.open.pop(r[0], None)
+                if i is None:
+                    raise ValueError(f"unknown or repeated Result id {r[0]}")
+                self.set_mirror(i, M_RESIDENT if r[1] == DONE else M_NONE)
+            else:
+                own.append(r)
+        self.apply(own)
+        self.decay_step(tokens)  # 2
+        if self.gates:  # 3, rule 11
+            self.credit = min(4 * self.R, self.credit + self.swap_io_budget * tokens)
+        nc = len(self.host.classes)
+        per_class = np.bincount(self.rc[tix], minlength=nc) if tix else np.zeros(nc, np.int64)
+        for c, (_, slots, floor) in enumerate(self.host.classes):  # 4, rule 6
+            self.ema[c] = 0.5 * self.ema[c] + 0.5 * float(per_class[c])
+            hi = max(floor, math.floor(self.reserve_max * slots))
+            self.target[c] = min(max(math.ceil(self.reserve_gain * self.ema[c]), floor), hi)
+        chunk_only = not self.short_step
+        self.flying = {p[0] * E + p[1] for p in self.promos.values() if not p[3]}  # swaps in flight
+        self.orders = {}
+        self.admitted: set[int] = set()
+        self.evicted: dict[int, list[bool]] = {}  # per class, the kinds of this tick's Host evictions (dup: True)
+        d = Decisions()
+        if self.gates:  # 5, rule 7
+            self.update_tails(d)
+        admitted = self.admissions(d, tix)  # 6, rule 9
+        if not chunk_only:  # 7, rule 10
+            self.reserve(d)
+        if self.gates:  # 8, rule 12
+            self.tail_prefetch(d, chunk_only)
+        if self.gates:  # 9, rule 13
+            d.promote = self.gated_swaps(tix, queued)
+        else:
+            d.promote = self.swaps()
+        d.release = [(i // E, i % E) for i in tix if i not in admitted]  # 10, rule 14
+        for kinds in self.evicted.values():
+            self.cov["duplicate_then_unique"] += int(True in kinds and False in kinds[kinds.index(True) :])
+        if chunk_only:
+            self.cov["chunk_only_ticks"] += 1
+            self.cov["chunk_only_host_decisions"] += len(d.admit) + len(d.host_evict)
+        self.marks[:] = False
+        self.prompt_marks[:] = False
+        self.short_step = False
+        return d
+
+    def update_tails(self, d: Decisions) -> None:
+        """Rule 7: each layer's tail_keep coldest Hot Experts by current heat, the lowest id on ties."""
+        new = np.zeros((L, E), bool)
+        masked = np.where(self.hot, self.heat, f32(np.inf))
+        picks = []
+        for _ in range(self.tail_keep):  # the coldest Hot Expert left, the lowest id on ties
+            e = np.argmin(masked, axis=1)
+            ok = np.isfinite(masked[LAYERS, e])
+            new[LAYERS[ok], e[ok]] = True
+            masked[LAYERS, e] = f32(np.inf)
+            picks.append(np.where(ok, e, -1))
+        self.tail_order = [[int(p[layer]) for p in picks if p[layer] >= 0] for layer in range(L)]
+        new = new.reshape(-1)
+        d.tail_set = [(i // E, i % E) for i in np.flatnonzero(new & ~self.tails).tolist()]
+        d.tail_clear = [(i // E, i % E) for i in np.flatnonzero(self.tails & ~new).tolist()]
+        self.tails = new
+        self.cov["two_tails"] += int(any(len(t) == 2 for t in self.tail_order))
+
+    def admissions(self, d: Decisions, tix: list[int]) -> set[int]:
+        """Rule 9: the marked transients hottest first, ties to the lower (layer, expert); room, a non-tail
+        duplicate's place, or a colder unique's."""
+        h = self.heat.reshape(-1)
+        marks = self.marks.reshape(-1)
+        cand = sorted((i for i in tix if marks[i]), key=lambda i: (-float(h[i]), i))
+        self.cov["host_ties"] += sum(int(h[a] == h[b]) for a, b in zip(cand, cand[1:], strict=False))
+        admitted = self.admitted
+        for i in cand:
+            c = self.rc[i]
+            if self.room(c):
+                self.cov["admit_room"] += 1
+            elif self.first(c, True) is not None:
+                self.evict(d, c, True)
+                self.cov["admit_duplicate"] += 1
+            elif (u := self.first(c, False)) is not None and h[i] > self.host_margin * h[u] + self.host_bonus:
+                self.evict(d, c, False)
+                self.cov["admit_unique"] += 1
+            else:
+                self.cov["admit_refused"] += 1
+                continue
+            self.set_mirror(i, M_RESIDENT)
+            admitted.add(i)
+            d.admit.append((i // E, i % E))
+            self.cov["admit_from_prompt_rows"] += int(self.prompt_marks.reshape(-1)[i])
+        return admitted
+
+    def reserve(self, d: Decisions) -> None:
+        """Rule 10: per class in class order, evict by rule 8 while free < target."""
+        for c in range(len(self.host.classes)):
+            while self.free(c) < self.target[c]:
+                dup = self.first(c, True) is not None
+                if not dup and self.first(c, False) is None:
+                    break
+                self.evict(d, c, dup)
+                self.cov["reserve_evictions"] += 1
+
+    def tail_prefetch(self, d: Decisions, chunk_only: bool) -> None:
+        """Rule 12: at most one; the first tail without a copy (ascending layer, coldest first) that finds a place,
+        issued only if the credit holds its class's slot bytes."""
+        h = self.heat.reshape(-1)
+        for layer in range(L):
+            for e in self.tail_order[layer]:
+                i = layer * E + e
+                if self.mirror[i] != M_NONE:
+                    continue
+                c = self.rc[i]
+                victim = None  # (dup,) or None for room
+                if self.room(c):
+                    victim = ()
+                elif not chunk_only:
+                    if self.first(c, True) is not None:
+                        victim = (True,)
+                    elif (u := self.first(c, False)) is not None and h[i] > self.margin * h[u] + self.bonus:
+                        victim = (False,)
+                if victim is None:
+                    continue
+                if self.credit >= self.host.classes[c][0]:
+                    self.credit -= self.host.classes[c][0]
+                    if victim:
+                        self.evict(d, c, victim[0])
+                    d.prefetch.append((self.next_prefetch, layer, e))
+                    self.open[self.next_prefetch] = i
+                    self.next_prefetch += 1
+                    self.set_mirror(i, M_LOADING)
+                    self.cov["tail_prefetches"] += 1
+                    self.cov["g3_then_prefetch"] += int(i in self.g3_waited)
+                    self.g3_waited.discard(i)
+                return
+
+    def gated_swaps(self, tix: list[int], queued) -> list[tuple[int, int, int, int]]:
+        """Rule 13: G1, G3, the backlog, then descending gain under max_inflight and the credit."""
+        resident = (self.mirror == M_RESIDENT).reshape(L, E)
+        accept = None
+        if self.cfp:  # G1: resident after the tick's Host evictions, or a transient of this tick
+            accept = resident.copy()
+            accept.reshape(-1)[tix] = True
+        best, rep, cold_heat, passes = self.eligible(accept)
+        if queued[1] > self.backlog_records * self.R:
+            self.cov["backlog_held"] += int(passes.any())
+            return []
+        ready = []
+        for layer in np.flatnonzero(passes).tolist():
+            r = int(rep[layer])
+            if r >= 0 and not resident[layer, r]:  # G3; an empty slot passes
+                self.cov["g3_waits"] += 1
+                self.g3_waited.add(layer * E + r)
+                continue
+            gain = self.heat[layer, best[layer]] - (cold_heat[layer] * self.margin + self.bonus)
+            ready.append((-float(gain), layer))
+        ready.sort()
+        out = []
+        for n, (_, layer) in enumerate(ready):
+            if self.inflight >= self.max_inflight:
+                self.cov["inflight_blocked"] += len(ready) - n
+                break
+            b, r = int(best[layer]), int(rep[layer])
+            first = 0 if self.cfp else self.card_slot_bytes[layer]
+            if first + self.tail_cost(layer, b, r) > self.credit:
+                self.cov["credit_stops"] += 1
+                break
+            self.credit -= first
+            out.append(self.promote(layer, b, r))
+        layers = [p[1] for p in out]
+        self.cov["gain_order"] += int(layers != sorted(layers))
+        return out
+
+    def tail_cost(self, layer: int, b: int, r: int) -> int:
+        """The Host records of the layer's tails after the swap (Hot - victim + candidate) that are not tails now
+        and have no copy."""
+        hs = set(np.flatnonzero(self.hot[layer]).tolist()) - {r} | {b}
+        after = sorted(hs, key=lambda e: (self.heat[layer, e], e))[: self.tail_keep]
+        out = 0
+        for e in after:
+            i = layer * E + e
+            if not self.tails[i] and self.mirror[i] == M_NONE:
+                out += self.host.classes[self.rc[i]][0]
+        return out
+
+
+def make_oracle(policy: str, c: dict, tiered: dict | None = None) -> StrataOracle:
+    if policy == "tiered":
+        return TieredOracle(c, tiered or TIERED)
     return StaticOracle(c) if policy == "static" else StrataOracle(c)
 
 
@@ -458,6 +852,7 @@ class HostCacheEmu:
         self.outcome = [DONE] * n  # of the slot's last read
         self.noread = [False] * n  # a prefetch's take-back of its own lingering slot
         self.cancelled = [False] * n
+        self.tail = [False] * (layers * experts)  # one tail bit per (layer, expert), § 10.3 Flags
         self.load: dict[int, _Load] = {}  # loading slot -> its read, in the order the loads started
         self.transient_list: dict[int, None] = {}
         self.rejected: list[tuple] = []
@@ -693,11 +1088,16 @@ class HostCacheEmu:
                 )
         if set(d.tail_set) & set(d.tail_clear):
             raise ValueError("Decisions: an expert in both tail_set and tail_clear")
+        tails = {self.index(*x) for x in d.tail_set}
+        cleared = {self.index(*x) for x in d.tail_clear}
         evicted = set()
         for layer, e in d.host_evict:
-            s = self.slot_of.get(self.index(layer, e))
+            ei = self.index(layer, e)
+            s = self.slot_of.get(ei)
             if s is None or self.state[s] != RESIDENT or s in evicted:
                 raise ValueError(f"Decisions: host_evict of {layer} {e}, which is not resident")
+            if ei in tails or (self.tail[ei] and ei not in cleared):  # the tail set after tail_set and tail_clear
+                raise ValueError(f"Decisions: host_evict of {layer} {e}, a tail")
             evicted.add(s)
         ids = [p[0] for p in d.prefetch]
         pending = {ld.id for ld in self.load.values()}
@@ -705,8 +1105,13 @@ class HostCacheEmu:
             raise ValueError("Decisions: a Prefetch id repeats or is a pending load's")
 
     def apply(self, d: Decisions) -> None:
-        """check, then admit, host_evict, release, the prefetches, the cancels (host_cache.cpp :1019)."""
+        """check, then tail_set, tail_clear, admit, host_evict, release, the prefetches, the cancels (host_cache.cpp
+        :1019)."""
         self.check(d)
+        for x in d.tail_set:
+            self.tail[self.index(*x)] = True
+        for x in d.tail_clear:
+            self.tail[self.index(*x)] = False
         for layer, e in d.admit:
             s = self.slot_of[self.index(layer, e)]
             del self.transient_list[s]
@@ -1341,7 +1746,7 @@ def run_capped(sc: dict, inputs: Path | None) -> dict:
     if inputs:
         (inputs / f"{sc['name']}.profile").write_bytes(shipped)
 
-    o = make_oracle(policy, conf)
+    o = make_oracle(policy, conf, sc["config"].get("tiered"))
     slots, spare, loads = o.initial(sc["budgets"]["cache_bytes"], sc["budgets"]["slot_bytes"], counts)
     hb = host_budget_of(hcfg, counts)
     fill = o.host_initial(hb)
@@ -1384,6 +1789,15 @@ def run_capped(sc: dict, inputs: Path | None) -> dict:
     tier_counts = [0, 0, 0, 0]
     load_ids = {pid for pid, _, _ in loads}
 
+    def unstarted_promotion_bytes(t: int) -> int:
+        """GOLDENS plan.md Decision 3: the Coded records of the queued Promotions that commit after tick t, initial
+        loads included; with copies_feed_promotions only the initial loads (a swap uploads a Host copy)."""
+        if not script.get("promotion_queue"):
+            return 0
+        slot_bytes = sc["budgets"]["slot_bytes"]
+        own = hcfg["copies_feed_promotions"]
+        return sum(slot_bytes[q[2]] for q in cache.queue if q[0] > t and (not own or q[1] in load_ids))
+
     def do_tick(phase: int, tokens: int, session: int) -> None:
         st["tick"] += 1
         t = st["tick"]
@@ -1399,8 +1813,8 @@ def run_capped(sc: dict, inputs: Path | None) -> dict:
             totals[["done", "failed", "cancelled"][s]] += 1
             totals["failed_loads"] += int(s != DONE and pid in load_ids)
         transients = emu.transients()
-        queued = (0, 0, emu.pending_bytes())  # ORACLE-HOST plan.md Decision 7
-        d = o.decide(tokens, results, transients)
+        queued = (0, unstarted_promotion_bytes(t), emu.pending_bytes())  # ORACLE-HOST plan.md Decision 7
+        d = o.decide(tokens, results, transients, queued)
         w.tick_21(phase, tokens, session, results, d)
         w.host_tick(transients, queued, d)
         promotions.extend([t, *p] for p in d.promote)
@@ -1409,7 +1823,7 @@ def run_capped(sc: dict, inputs: Path | None) -> dict:
         emu.apply(d)
         emu.set_heat(o.heat)
         moe.set_heat(o.heat)
-        if t % 100 == 0 and policy == "strata":
+        if t % 100 == 0 and policy != "static":
             digests.append([t, heat_digest(o.heat)])
         cov[{DECODE: "decode_ticks", SCORE: "score_ticks", PREFILL: "prompt_ticks"}[phase]] += 1
         cov["prompt_ticks_over_2x_decay"] += int(phase == PREFILL and tokens >= 2 * conf["decay_tokens"])
@@ -1422,7 +1836,7 @@ def run_capped(sc: dict, inputs: Path | None) -> dict:
         tiers = np.array(
             [moe.layer(layer, experts[layer].tolist(), resident[layer], len(rows)) for layer in range(L)], np.uint8
         )
-        o.observe_runs(row_runs(rows), experts, on_device)
+        o.observe_step(rows, experts, on_device)
         uniform = uniform_rows(rows)
         w.steps_21(rows, experts, weights, on_device, timing_, tiers, not uniform)
         st["steps"] += 1
@@ -1442,7 +1856,7 @@ def run_capped(sc: dict, inputs: Path | None) -> dict:
             do_tick(PREFILL, tokens, session)
 
     totals["ticks"], totals["steps"], totals["promotions"] = st["tick"], st["steps"], len(promotions)
-    if inputs and policy == "strata":
+    if inputs and policy != "static":
         (inputs / f"{sc['name']}.heat").write_bytes(np.ascontiguousarray(o.heat, "<f4").tobytes())
     cov.update(o.cov)
     cov["result_delays"] = dict(sorted(cache.delays.items(), key=lambda kv: int(kv[0])))
@@ -1465,11 +1879,20 @@ def run_capped(sc: dict, inputs: Path | None) -> dict:
         "host_loads": {"count": len(fill), "digest": f"{xxhash.xxh3_64_intdigest(fill_bytes):016x}"},
         "promotions": [[int(x) for x in p] for p in promotions],
         "heat_digests": digests,
-        "final_heat_digest": heat_digest(o.heat) if policy == "strata" else "",
+        "final_heat_digest": heat_digest(o.heat) if policy != "static" else "",
         "totals": totals,
         "host_results": host_totals,
         "coverage": cov,
     }
+
+
+def run_named(sc: dict, inputs: Path | None) -> dict:
+    """run(), its exception naming the scenario (the pool re-raises it before any progress line)."""
+    try:
+        return run(sc, inputs)
+    except Exception as e:
+        e.add_note(f"strata_oracle: in scenario {sc['name']}")
+        raise
 
 
 def run(sc: dict, inputs: Path | None) -> dict:
@@ -1713,13 +2136,20 @@ def capped_scenarios(s) -> list[dict]:
     Strata's constants; targets: the rules check_coverage must see each one exercise."""
     gib = 1 << 30
 
-    def host(name, about, seed, segments, targets, *, form="IQ2_XS", gb=64, floor=17, policy="strata", **script):
+    def host(name, about, seed, segments, targets, *, form="IQ2_XS", gb=64, floor=17, policy="strata", cfp=False,
+             tiered=None, **script):  # fmt: skip
         record = IQ2XS_LAYER if form == "IQ2_XS" else [MXFP4_RECORD] * L
-        h = {"form": form, "bytes": gb * gib, "reserve_floor": floor, "copies_feed_promotions": False}
+        h = {"form": form, "bytes": gb * gib, "reserve_floor": floor, "copies_feed_promotions": cfp}
         budgets = {"cache_bytes": CACHE_5_1, "slot_bytes": table_5_1(), "host": dict(h, record_bytes=record)}
         script = {"host_load_rate": 2000, "p_host_fail": 0.0, **script}
-        c = s(name, about, seed, budgets, segments, config={"policy": policy} if policy == "static" else None, **script)
-        c["golden"] = policy == "strata"  # ORACLE-HOST plan.md Decision 9
+        config = None
+        if policy == "static":
+            config = {"policy": policy}
+        elif policy == "tiered":  # GOLDENS plan.md Decisions 3 and 4: every key pinned, the Promotion queue modelled
+            config = {"policy": policy, "tiered": dict(TIERED, **(tiered or {}))}
+            script["promotion_queue"] = True
+        c = s(name, about, seed, budgets, segments, config=config, **script)
+        c["golden"] = policy == "strata" or (policy == "tiered" and not tiered)  # ORACLE-HOST plan.md Decision 9
         c["targets"] = targets
         return c
 
@@ -1773,7 +2203,121 @@ def capped_scenarios(s) -> list[dict]:
             gb=96,
             policy="static",
         ),
+    ] + tiered_scenarios(host)
+
+
+def tiered_scenarios(host) -> list[dict]:
+    """GOLDENS plan.md § Scenarios: the capped tiered goldens, one per rule of POLICY-TIERED's spec.md § Tests, then
+    one per placement.tiered key off its default (golden: false)."""
+
+    def t(*a, **k):
+        return host(*a, policy="tiered", **k)
+
+    out = [
+        t(
+            "tiered-g1-mxfp4",
+            "G1: a 96 GiB MXFP4 Host Cache whose copies feed the Promotions, floor 3; decode and a prompt",
+            501,
+            [["decode", 250], ["prompt", [128], 100]],
+            ["g1_refused", "promotions", "one_class"],
+            form="MXFP4",
+            gb=96,
+            floor=3,
+            cfp=True,
+        ),
+        t(
+            "tiered-g2-credit",
+            "G2: decode under the 64 GiB IQ2_XS cap, and a prompt whose tick refills the credit: "
+            "swaps stop at the credit, several in one tick by gain",
+            502,
+            [["decode", 200], ["prompt", [512], 150]],
+            ["credit_stops", "gain_order"],
+        ),
+        t(
+            "tiered-g2-backlog",
+            "G2: slow Results keep Promotions queued: the backlog holds the swaps",
+            503,
+            [["decode", 400]],
+            ["backlog_held"],
+            delays=[[1, 5, 8], [0.2, 0.5, 0.3]],
+        ),
+        t(
+            "tiered-g3-tail",
+            "G3: a 48 GiB cap: victims without a Host copy wait for their tail prefetch",
+            504,
+            [["decode", 300]],
+            ["g3_waits", "g3_then_prefetch", "tail_prefetches"],
+            gb=48,
+        ),
+        t(
+            "tiered-admission",
+            "admission cases 1-3 and refusals under a drifting routing",
+            505,
+            [["decode", 300]],
+            ["admit_room", "admit_duplicate", "admit_unique", "admit_refused"],
+            drift=0.9,
+        ),
+        t(
+            "tiered-eviction",
+            "decode, then score windows raise the reserve target: a tick's Host evictions take duplicates, then "
+            "uniques (admission cases 2 and 3)",
+            506,
+            [["decode", 200], ["score", 60]],
+            ["evict_duplicate", "evict_unique", "duplicate_then_unique"],
+        ),
+        t(
+            "tiered-waves",
+            "score windows over a reserve of 3 slots a class: later waves",
+            507,
+            [["score", 40], ["decode", 120], ["score", 40]],
+            ["waves", "lingering_hit"],
+            floor=3,
+        ),
+        t(
+            "tiered-prompt-decode",
+            "prompts of 256 and 512 rows in chunks, each followed by decode: chunk-only ticks admit and evict nothing",
+            508,
+            [["prompt", [128, 128], 120], ["prompt", [256, 256], 120]],
+            ["chunk_only_ticks", "prompt_ticks", "stream"],
+        ),
+        t(
+            "tiered-sessions",
+            "steps of up to 32 rows over staggered requests, then a 64-row chunked prompt: admissions from prompt rows",
+            509,
+            [["sessions", [[0, 64, 50], [10, 48, 50], [30, 80, 50], [60, 40, 50]]], ["prompt", [64], 60]],
+            ["admit_from_prompt_rows", "chunk_steps", "mixed_step"],
+        ),
+        t(
+            "tiered-ties",
+            "exact heat ties: quantized profile counts",
+            510,
+            [["decode", 300]],
+            ["host_ties", "victim_ties"],
+            profile="quantized",
+        ),
     ]
+    for i, (key, value, targets) in enumerate(
+        [
+            ("host_margin", 2.0, ["admit_unique", "admit_refused"]),
+            ("host_bonus", 8.0, ["admit_unique", "admit_refused"]),
+            ("tail_keep", 2, ["two_tails", "tail_prefetches"]),
+            ("reserve_gain", 4.0, ["reserve_evictions"]),
+            ("reserve_max", 0.05, ["reserve_evictions"]),
+            ("swap_io_budget", 16_777_216, ["gain_order"]),
+            ("swap_backlog_records", 0, ["backlog_held"]),
+        ]
+    ):
+        out.append(
+            t(
+                f"tiered-config-{key.replace('_', '-')}",
+                f"placement.tiered.{key} = {value}",
+                521 + i,
+                [["decode", 150], ["prompt", [256], 100]],
+                targets,
+                tiered={key: value},
+            )
+        )
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -1830,6 +2374,12 @@ def check_coverage(results: list[dict], scripts: list[dict]) -> None:
     assert static and static[0]["totals"]["ticks"] >= 10_000 and static[0]["totals"]["promotions"] == 0
     keys = {k for r in results for k, v in r["config"]["strata"].items() if v != STRATA[k]}
     assert keys == set(STRATA), keys
+    tiered = [r for r in results if r["config"].get("policy") == "tiered"]
+    for r in tiered:
+        moved = [k for k, v in r["config"]["tiered"].items() if v != TIERED[k]]
+        assert len(moved) == (0 if r["golden"] else 1) and set(r["config"]["tiered"]) == set(TIERED), r["name"]
+    moved = sorted(k for r in tiered if not r["golden"] for k, v in r["config"]["tiered"].items() if v != TIERED[k])
+    assert moved == sorted(TIERED), moved  # each key off its default exactly once
     check_capped([r for r in results if "host" in r["budgets"]])
 
 
@@ -1845,7 +2395,16 @@ TARGETS = {
     "prompt_release": lambda r: r["coverage"]["prompt_steps_released"] > 0,
     "prompt_ticks": lambda r: r["coverage"]["prompt_ticks"] > 0,
     "mixed_step": lambda r: r["coverage"]["mixed_steps"] > 0,
+    "promotions": lambda r: r["totals"]["promotions"] > 0,
+    "chunk_steps": lambda r: r["coverage"]["chunk_steps"] > 0,
+    "victim_ties": lambda r: r["coverage"]["victim_ties"] > 0,
+    "chunk_only_ticks": lambda r: (
+        r["coverage"]["chunk_only_ticks"] > 0 and r["coverage"]["chunk_only_host_decisions"] == 0
+    ),
 }
+# TieredOracle's: its counter above 0 (GOLDENS plan.md § Scenarios).
+for _key in set(TIERED_COVERAGE) - {"chunk_only_ticks", "chunk_only_host_decisions"}:
+    TARGETS[_key] = lambda r, k=_key: r["coverage"][k] > 0
 
 
 def check_capped(capped: list[dict]) -> None:
@@ -1889,8 +2448,13 @@ def main() -> int:
     scs = [s for s in scenarios() if not args.only or s["name"] == args.only]
     results = []
     failed = False
-    for sc in scs:
-        r = run(sc, args.inputs)
+    # The scenarios are independent (each seeds its own generators): one process each, up to 8, keeps the cold
+    # --check of placement_oracle within the 10 s a test case may take (docs/TESTING_MANUAL.md § Test duration).
+    # placement_oracle's PROCESSORS (test/placement/CMakeLists.txt) is the same 8.
+    workers = max(1, min(len(scs), len(os.sched_getaffinity(0)), 8))
+    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork")) as pool:
+        runs = list(pool.map(partial(run_named, inputs=args.inputs), scs))
+    for sc, r in zip(scs, runs, strict=True):
         results.append(r)
         text = fmt(r) + "\n"
         path = GOLDEN / f"{sc['name']}.json"

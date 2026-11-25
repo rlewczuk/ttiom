@@ -264,27 +264,47 @@ Decisions TieredPolicy::tick(const Tick& tick) {
     }
     Impl& m = *m_;
     const std::span<const float> heat = tier_->heat();
-    // 1. Results: Promotion ids to the Hot tier, Prefetch ids to the mirror.
-    for (const Result& r : tick.results) {
-        if (r.id < kFirstPrefetchId) {
-            m.tails_dirty[tier_->apply("TieredPolicy", r)] = 1;
-            continue;
+    // Rule 2: each transient names a record, once (std::invalid_argument, like a bad step), checked before any state
+    // changes, with or without Host classes. A throw leaves only the scratch marks, which it clears.
+    for (const ExpertRef& t : tick.transients) {
+        if (t.layer >= m.layers || t.expert < 0 || t.expert >= static_cast<Expert>(m.experts)) {
+            m.clear_marks();
+            bad_transient(t, "out of range");
         }
-        const std::uint64_t i = r.id - kFirstPrefetchId;
-        if (i >= m.id_record.size() || m.id_record[i] == kNoRecord) {
-            throw std::logic_error("TieredPolicy: unknown or repeated Result id " + std::to_string(r.id));
+        const std::size_t r = m.index(t.layer, t.expert);
+        if ((m.marks[r] & Impl::transient) != 0) {
+            m.clear_marks();
+            bad_transient(t, "repeated");
         }
-        const std::uint32_t rec = m.id_record[i];
-        m.id_record[i] = kNoRecord;
-        Impl::Class& c = m.class_of(rec);
-        --c.loading;
-        if (r.status == Result::Status::done) {
-            m.state[rec] = Impl::resident;
-            ++c.resident;
-            m.add(rec);
-        } else {
-            m.state[rec] = Impl::none;
+        m.mark(r, Impl::transient);
+    }
+    // 1. Results: Promotion ids to the Hot tier, Prefetch ids to the mirror. An unknown or repeated id is
+    // std::logic_error; the transient marks above go with it, so the next tick starts clean.
+    try {
+        for (const Result& r : tick.results) {
+            if (r.id < kFirstPrefetchId) {
+                m.tails_dirty[tier_->apply("TieredPolicy", r)] = 1;
+                continue;
+            }
+            const std::uint64_t i = r.id - kFirstPrefetchId;
+            if (i >= m.id_record.size() || m.id_record[i] == kNoRecord) {
+                throw std::logic_error("TieredPolicy: unknown or repeated Result id " + std::to_string(r.id));
+            }
+            const std::uint32_t rec = m.id_record[i];
+            m.id_record[i] = kNoRecord;
+            Impl::Class& c = m.class_of(rec);
+            --c.loading;
+            if (r.status == Result::Status::done) {
+                m.state[rec] = Impl::resident;
+                ++c.resident;
+                m.add(rec);
+            } else {
+                m.state[rec] = Impl::none;
+            }
         }
+    } catch (...) {
+        m.clear_marks();
+        throw;
     }
     // 2. Decay.
     if (tier_->decay(tick.tokens)) {
@@ -300,20 +320,9 @@ Decisions TieredPolicy::tick(const Tick& tick) {
     const bool host = !m.classes.empty();
     if (host) {
         // 4. Per class, the EMA of the tick's transients, then the reserve target.
-        // Each transient names a record, once (std::invalid_argument, like a bad step).
         std::vector<std::uint32_t> used(m.classes.size(), 0);
         for (const ExpertRef& t : tick.transients) {
-            if (t.layer >= m.layers || t.expert < 0 || t.expert >= static_cast<Expert>(m.experts)) {
-                m.clear_marks();
-                bad_transient(t, "out of range");
-            }
-            const std::size_t r = m.index(t.layer, t.expert);
-            if ((m.marks[r] & Impl::transient) != 0) {
-                m.clear_marks();
-                bad_transient(t, "repeated");
-            }
-            ++used[m.record_class[r]];
-            m.mark(r, Impl::transient);
+            ++used[m.record_class[m.index(t.layer, t.expert)]];
         }
         for (std::size_t c = 0; c < m.classes.size(); ++c) {
             Impl::Class& k = m.classes[c];

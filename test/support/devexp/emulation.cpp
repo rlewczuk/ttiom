@@ -48,11 +48,23 @@ void parallel_for(int n, Fn&& fn) {
     return sum;
 }
 
+// No clones under ThreadSanitizer: target_clones makes an ifunc, whose resolver runs during ld.so relocation, before
+// the TSan runtime is initialised, and the instrumented resolver segfaults. The TSan build runs the SSE2 loop.
+#if defined(__SANITIZE_THREAD__)
+#define TTIOM_GEMM_CLONES
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define TTIOM_GEMM_CLONES
+#endif
+#endif
+#ifndef TTIOM_GEMM_CLONES
+#define TTIOM_GEMM_CLONES __attribute__((target_clones("avx512f", "avx2", "default")))
+#endif
+
 // gemm's columns [begin, end), with dot inlined. Cloned for AVX-512 and AVX2 (~4x the SSE2 build's speed): dot's 16
 // partial sums are 16 independent lanes and nothing is contracted (-ffp-contract=off), so each clone gives the bits
 // of the "default" one, which runs on CPUs without them and under valgrind.
-__attribute__((target_clones("avx512f", "avx2", "default"))) void gemm_columns(
-    const float* in, int m, const Matrix& w, float* out, int begin, int end) {
+TTIOM_GEMM_CLONES void gemm_columns(const float* in, int m, const Matrix& w, float* out, int begin, int end) {
     for (int n = begin; n < end; ++n) {
         const float* wn = w.row(n);
         for (int r = 0; r < m; ++r) {

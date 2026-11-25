@@ -6,15 +6,18 @@
 
 #pragma once
 
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <stdexcept>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -126,6 +129,24 @@ inline std::vector<std::uint8_t> read_file(const std::filesystem::path& path) {
     std::ifstream f(path, std::ios::binary);
     return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
 }
+
+// An anonymous in-memory file (memfd_create), opened by path as /proc/self/fd/N: a trace written and read back with
+// nothing on disk or tmpfs.
+class MemFile {
+public:
+    explicit MemFile(const char* name) : fd_(::memfd_create(name, MFD_CLOEXEC)) {
+        if (fd_ < 0) {
+            throw std::runtime_error(std::string("memfd_create: ") + std::strerror(errno));
+        }
+    }
+    MemFile(const MemFile&) = delete;
+    MemFile& operator=(const MemFile&) = delete;
+    ~MemFile() { ::close(fd_); }
+    std::filesystem::path path() const { return "/proc/self/fd/" + std::to_string(fd_); }
+
+private:
+    int fd_;
+};
 
 // Captures std::cerr while it lives.
 class CerrCapture {

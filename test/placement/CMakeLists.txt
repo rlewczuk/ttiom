@@ -21,6 +21,7 @@ add_executable(test_placement
         test_sweep.cpp
         test_three_tier.cpp
         test_tiered_policy.cpp
+        test_tiered_properties.cpp
         test_trace.cpp
         test_usage_profile.cpp
 )
@@ -45,7 +46,13 @@ target_compile_definitions(test_placement
 # xxhash.h for the heat digests; SYSTEM hides its warnings.
 target_include_directories(test_placement SYSTEM PRIVATE ${PROJECT_SOURCE_DIR}/third_party/xxhash)
 
-ttiom_add_test(NAME host_placement COMMAND test_placement --test-suite-exclude=golden,perf,sweep LABEL host)
+# The property checks compare heats as tiered does: float, no fused multiply-add.
+set_source_files_properties(test_tiered_properties.cpp PROPERTIES COMPILE_OPTIONS -ffp-contract=off)
+
+ttiom_add_test(NAME host_placement COMMAND test_placement --test-suite-exclude=golden,perf,sweep,properties LABEL host)
+# tiered's four properties on synthetic traces (POLICY-TIERED/PROPERTIES), traces and profiles in memfd files: 1.72 s
+# and 0 B written per case, 4 KiB for the entry (2026-11-25, load 17.0, I/O full avg60 0.0, not quiet).
+ttiom_add_test(NAME host_placement_properties COMMAND test_placement --test-suite=properties LABEL host)
 # The 50 µs bound is checked only in a release build without sanitizers, with factor 1.
 ttiom_add_test(NAME host_placement_perf COMMAND test_placement --test-suite=perf LABEL host)
 set_tests_properties(host_placement_perf PROPERTIES RUN_SERIAL TRUE)  # alone under ctest -j: its bound

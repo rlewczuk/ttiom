@@ -124,11 +124,18 @@ struct Options {
     // Absent: Host loads land at the next step's begin and Promotions follow `io`, as without it.
     std::optional<ReaderModel> reader{};
     ColdFit cold{};  // the felt wait's a and b
+    // Not empty: the run is written there as a 2.1 trace (TraceRecorder): each layer step as the Policy observed it,
+    // with the source record's timing, and each tick as the Policy got it, with its Decisions, at the source tick's
+    // t_ns and session. Recorded mode replays it with the same Decisions only while every commit falls at a
+    // segment's first step, as its rule assumes: emulated with `io` all zero and no `reader`.
+    std::filesystem::path record{};
 };
 
 struct TickLog {  // what one tick gave the Policy and what it decided
     std::vector<ExpertRef> transients;
     Decisions decisions;
+    // With Host classes, per class after the tick's apply: HostEmu::free_slots and lingering_slots.
+    std::vector<std::uint32_t> free{}, lingering{};
 };
 
 struct Metrics {

@@ -23,6 +23,7 @@
 #include <variant>
 #include <vector>
 
+#include "host_emu.hpp"
 #include "placement_test.hpp"
 #include "reader_emu.hpp"
 #include "sweep.hpp"
@@ -1380,6 +1381,14 @@ TEST_SUITE("sweep") {
         CHECK(m.tick_log[0].decisions.release == std::vector<ExpertRef>{{0, 0}});
         CHECK(m.admissions == 1);
         CHECK(m.host_evictions == 1);
+        // Free and lingering slots after each tick's apply. 1: slot 3 never used, 0's slot 0 lingers. 2: 0 and 2
+        // linger in slots 0 and 3. 3: 7's slot 2 freed; 3 and 4 linger in slots 0 and 3.
+        const std::vector<std::uint32_t> free = {1, 0, 1}, lingering = {1, 2, 2};
+        for (std::size_t t = 0; t < 3; ++t) {
+            CAPTURE(t);
+            CHECK(m.tick_log[t].free == std::vector<std::uint32_t>{free[t]});
+            CHECK(m.tick_log[t].lingering == std::vector<std::uint32_t>{lingering[t]});
+        }
         CHECK(m.tier_picks == std::array<std::uint64_t, 4>{0, 3, 9, 0});
         CHECK(m.decode_offline_distinct == 9);
         CHECK(m.decode_layer_steps == 6);
@@ -1515,6 +1524,119 @@ TEST_SUITE("sweep") {
         CHECK(m.tick_log[1].transients.empty());
         CHECK(m.tick_log[2].transients == std::vector<ExpertRef>{{0, 6}});
         CHECK(m.tick_log[3].transients == std::vector<ExpertRef>{{0, 1}});
+    }
+
+    TEST_CASE("HostEmu: free and lingering counts per class; a tail is never Host-evicted, tail lists disjoint") {
+        // One layer of 8 experts, one class of 6 slots, floor 1.
+        HostBudget b;
+        b.classes = {{4096, 6, 1}};
+        b.record_class.assign(8, 0);
+        sw::HostEmu emu(b, 1, 8, std::vector<float>(8, 0.0f));
+        CHECK(emu.free_slots(0) == 6);
+        CHECK(emu.lingering_slots(0) == 0);
+        for (Expert e = 0; e < 4; ++e) {  // slots 0-3, read
+            emu.demand(static_cast<std::uint32_t>(emu.lease(0, e)));
+        }
+        CHECK(emu.free_slots(0) == 2);
+        Decisions d1;
+        d1.admit = {{0, 0}, {0, 1}};
+        d1.release = {{0, 2}, {0, 3}};
+        d1.tail_set = {{0, 1}};
+        emu.apply(d1);
+        CHECK(emu.free_slots(0) == 2);  // 4 and 5 never used
+        CHECK(emu.lingering_slots(0) == 2);
+        CHECK(emu.tail(0, 1));
+        Decisions evict1;
+        evict1.host_evict = {{0, 1}};
+        CHECK_THROWS_AS(emu.check(evict1), std::invalid_argument);  // a tail
+        evict1.tail_clear = {{0, 1}};
+        CHECK_NOTHROW(emu.check(evict1));  // cleared first: no longer a tail
+        Decisions evict0;
+        evict0.host_evict = {{0, 0}};
+        evict0.tail_set = {{0, 0}};
+        CHECK_THROWS_AS(emu.check(evict0), std::invalid_argument);  // a tail from this Decisions on
+        evict0.tail_set.clear();
+        emu.apply(evict0);
+        CHECK(emu.free_slots(0) == 3);  // slot 0 freed
+        CHECK(emu.lingering_slots(0) == 2);
+        constexpr std::uint32_t f = kFirstPrefetchId;
+        Decisions pre;
+        pre.prefetch = {{f, 0, 5}, {f + 1, 0, 2}};  // 5 into a free slot; 2 takes its lingering slot back
+        emu.apply(pre);
+        CHECK(emu.free_slots(0) == 2);
+        CHECK(emu.lingering_slots(0) == 1);
+        emu.land_all();
+        CHECK(emu.commit().size() == 2);
+        Decisions both;
+        both.tail_set = {{0, 5}};
+        both.tail_clear = {{0, 5}};
+        CHECK_THROWS_AS(emu.check(both), std::invalid_argument);
+        Decisions tail_then_evict;  // set at one tick, evicted at a later one
+        tail_then_evict.tail_set = {{0, 5}};
+        emu.apply(tail_then_evict);
+        Decisions later;
+        later.host_evict = {{0, 5}};
+        CHECK_THROWS_AS(emu.check(later), std::invalid_argument);
+        CHECK(emu.free_slots(0) + emu.lingering_slots(0) == 3);
+    }
+
+    TEST_CASE("record: an emulated run's 2.1 trace replays in recorded mode with its Decisions, tiers, transients") {
+        // strata on one layer of 8 experts, 3 Expert Cache slots, a Host class of 4 slots (floor 2); decode steps whose
+        // picks walk the experts, two 33-row prompt chunks (no tick) and a lingering hit or two, so Promotions,
+        // leases, waves, stream slots and Host Results all reach the recording.
+        const UsageProfile profile = small_profile("record", 1, 8);
+        Budgets budgets = small_budgets(1, 8, 4, 2);
+        budgets.cards[0].cache_bytes = 3 * 4096;
+        std::vector<Expert> chunk;
+        for (std::size_t i = 0; i < 66; ++i) {
+            chunk.push_back(static_cast<Expert>((i * 3) % 8));
+        }
+        std::vector<HandStep> steps;
+        for (std::size_t i = 0; i < 40; ++i) {
+            if (i % 13 == 5) {
+                steps.push_back({.phase = Phase::prefill, .rows = 33, .picks = {chunk}, .tick = false});
+            }
+            const auto a = static_cast<Expert>((i * 5) % 8), b = static_cast<Expert>((i * 5 + 3) % 8);
+            steps.push_back({.phase = Phase::decode, .rows = 1, .picks = {{a, b}}});
+        }
+        const sw::Trace trace = hand_trace("record", 1, 8, steps);
+        Config c;
+        c.policy = "strata";
+        c.strata.heat_scale = 1.0;
+        c.strata.margin = 1.0f;
+        c.strata.bonus = 0.0f;
+        for (const bool host : {true, false}) {
+            CAPTURE(host);
+            Budgets b = budgets;
+            if (!host) {  // a 2.1 trace whose Host records come from a run with no Host side
+                b.host = {};
+            }
+            const MemFile file("record");
+            sw::Options o;
+            o.record = file.path();
+            const sw::Metrics emulated = sw::replay(trace, profile, b, c, o);
+            REQUIRE(emulated.promotions > 0);
+            const sw::Trace recorded_trace = sw::load_trace(file.path());
+            CHECK(recorded_trace.header.minor == 1);
+            const sw::Metrics m = sw::replay(recorded_trace, profile, b, c, {.model = sw::CacheModel::recorded});
+            CHECK(m.diverged_tick == 0);
+            CHECK(m.ticks == emulated.ticks);
+            CHECK(m.ticks == 40);
+            CHECK(m.promotions == emulated.promotions);
+            CHECK(m.compared == m.picks);  // on_device recorded at every pick
+            CHECK(m.mismatches == 0);
+            CHECK(m.host == host);
+            if (host) {
+                CHECK(m.tier_compared == m.picks);
+                CHECK(m.tier_mismatches == 0);
+                CHECK(m.transients_compared == m.ticks);
+                CHECK(m.transients_mismatches == 0);
+                CHECK(m.tier_picks == emulated.tier_picks);
+                CHECK(m.tier_picks[static_cast<std::size_t>(Tier::host)] > 0);
+            } else {
+                CHECK(m.transients_compared == 0);  // no Host side: the Expert Cache's Decisions only
+            }
+        }
     }
 
     TEST_CASE("three tiers: the first heat copy is MOE's, the scaled profile, whatever the Policy's heat()") {

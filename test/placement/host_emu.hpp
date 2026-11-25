@@ -37,6 +37,11 @@ public:
     // Whether (layer, e)'s Host slot holds its bytes: resident, a read transient, or lingering; not loading.
     bool holds_bytes(std::uint16_t layer, Expert e) const;
     std::optional<std::uint32_t> loading_id(std::uint32_t s) const;  // the load filling slot s
+    // Class c's free slots: those holding no expert (never used, or freed), and those still mapped (lingering).
+    // Their sum is the class's free count, what a lease or Prefetch can take.
+    std::uint32_t free_slots(std::size_t c) const;
+    std::uint32_t lingering_slots(std::size_t c) const;
+    bool tail(std::uint16_t layer, Expert e) const { return tail_[index(layer, e)] != 0; }  // its tail bit
 
     // The slot holding (layer, e): resident, transient, lingering or loading; -1: none.
     std::int32_t find(std::uint16_t layer, Expert e) const;
@@ -54,8 +59,10 @@ public:
     std::vector<ExpertRef> transients() const;
     void set_heat(std::span<const float> heat);  // empty: the copy stays
 
-    void check(const Decisions&) const;  // § 10.2's contract; std::invalid_argument
-    void apply(const Decisions&);        // admit, host_evict, release, prefetch, cancel
+    // § 10.2's contract; std::invalid_argument. A Host eviction of a tail (after this Decisions' tail_set and
+    // tail_clear) or an expert in both lists is refused, as a loading one.
+    void check(const Decisions&) const;
+    void apply(const Decisions&);  // tail_set, tail_clear, admit, host_evict, release, prefetch, cancel
 
     // Each load to the first never-used slot of its class at or above max(floor, never_used); one without a slot, or
     // of an expert already mapped, gets a cancelled Result at the next commit.
@@ -123,6 +130,7 @@ private:
     std::vector<std::uint8_t> class_of_slot_;
     std::vector<SlotState> state_;
     std::vector<std::int32_t> expert_of_, slot_of_;  // slot -> layer-major expert index, and back; -1: none
+    std::vector<std::uint8_t> tail_;                 // per (layer, expert): the tail bit, with or without a slot
     std::vector<std::uint8_t> computed_, needs_read_, landed_, done_outcome_, noread_, cancelled_;
     std::vector<std::int32_t> prev_, next_;  // the freed and lingering FIFOs, intrusive
     std::vector<List> in_list_;

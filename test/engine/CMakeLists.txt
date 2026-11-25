@@ -120,8 +120,9 @@ target_compile_definitions(test_engine_model
     PRIVATE
         TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
         TTIOM_BIN="$<TARGET_FILE:ttiom>"
+        TTIOM_PLACEMENT_SWEEP="$<TARGET_FILE:placement_sweep>"
 )
-add_dependencies(test_engine_model ttiom)
+add_dependencies(test_engine_model ttiom placement_sweep)
 
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 1500 -- ctest --preset model -R '^engine_startup$'
@@ -223,6 +224,25 @@ ttiom_add_test(NAME engine_skip COMMAND test_engine_model --test-case=skip
 # by the case (its three traces 1.4-2.1 MiB each, plus 2.5 MiB of tt-metal's logs per process).
 ttiom_add_test(NAME engine_tier_caps COMMAND test_engine_model --test-case=tier_caps
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# POLICY-TIERED/PROPERTIES: tiered live in the engine (reproducible=false, placement.policy=tiered) at a 64 GB cap,
+# IQ2_XS, the shipped profile only; tier_caps' score and generate pair twice: once during the Host Cache fill, and
+# again after host_cache_loaded (the first pair alone ends with the fill about half done). Checks: all four requests
+# complete; every fill load (host_cache_loaded's experts + failed) has its Result in the trace, at a tick before its
+# last; the ticks after that one have admit and host_evict; placement_sweep --mode recorded replays the trace with
+# diverged_tick 0. Its fast default checks: host_placement_properties (the four properties, P4 the same replay) and
+# host_placement.
+# Run: export TTIOM_TEST_LOCK_WAIT=1800 TTIOM_DEVICE_WAIT=1800; set -a; . .cswd/machine.env; set +a;
+#   TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv [TTIOM_TIER_TRACE_DIR=<dir>]
+#   scripts/device-run --device --ram --wait 1800 --timeout 1500 -- ctest --preset model -R '^engine_tiered_cap$'
+# Budget: <= 7.5 min of device time, <= 16 MiB written by the case. 237.3 s (2026-11-25; load 0.16 at the start, 13.6
+# at the end from other Workers; I/O full avg60 0.02 -> 15.4; warm kernel cache): the fill's 6,112 loads (59.3 GB) took
+# 173.0 s, host_cache_loaded at 188.6 s; 130 ticks, all 6,112 fill Results in by tick 66, after it 63 ticks with admit
+# and 59 with host_evict; Offline 21.5 % of picks; host.bytes 60,554,227,712 B, floor 17, 589 slots; placement_sweep
+# recorded diverged_tick 0. 6.6 MiB written by the entry (4.0 MiB of it by the case, 2.5 MiB of that tt-metal's logs;
+# 0 B in tt-metal's cache) with the trace kept outside; without TTIOM_TIER_TRACE_DIR the 2.1 MB trace goes to the run
+# dir too.
+ttiom_add_test(NAME engine_tiered_cap COMMAND test_engine_model --test-case=tiered_cap
+               LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # PREFILL-STREAM: the MXFP4 Host Form at a 64 GB cap in Reproducible Mode, a 2,048-token prompt (one chunk step) and
 # 64 greedy tokens, on one drive and on the three Replicas of TTIOM_REPLICA_DIRS (machine.env; the case fails when it
 # is unset): the same ids, the chunk's demand bytes <= 1.02 x its streamed Offline bytes, the resident set unchanged

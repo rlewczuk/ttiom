@@ -154,6 +154,19 @@ public:
         const Options& options) :
         trace_(trace), budgets_(budgets), options_(options), policy_(policy) {
         check_dims();
+        if (!options_.record.empty()) {
+            Config c;
+            c.trace = options_.record;
+            c.policy = std::string(policy_.name());
+            const std::uint64_t unix_ns = trace.header.start_unix_ns;
+            rec_ = open_trace(
+                c,
+                {budgets.layers, budgets.experts, budgets.picks},
+                TraceClock{[unix_ns] { return unix_ns; }, [t = t_ns_] { return *t; }});
+            if (!rec_) {
+                throw std::runtime_error("sweep: cannot record to " + options_.record.string());
+            }
+        }
         const Placement placement = policy_.initial(budgets, profile);
         const CardPlacement& p = placement.cards.at(0);
         m_.slots = p.slots;
@@ -209,6 +222,7 @@ public:
             m_.ssd_bytes = reader_->bytes();
             m_.wasted_prefetch_bytes = host_->wasted();
         }
+        rec_.reset();  // flushed
         return std::move(m_);
     }
 
@@ -466,6 +480,9 @@ private:
                 }
                 elapsed += has_times && std::isfinite(rec.timing.layer_ms) ? rec.timing.layer_ms : 0.0;
             }
+            if (rec_) {
+                rec_->step(view, rec.timing);
+            }
             policy_.observe(view);
         }
         if (timed && chunk) {  // its distinct Offline reads at its begin, in file order (layer-major)
@@ -579,6 +596,10 @@ private:
             }
         }
         const Decisions d = policy_.tick(t);
+        if (rec_) {
+            *t_ns_ = rec.t_ns;
+            rec_->tick(t, d, rec.session);
+        }
         results_.clear();
         const bool decode = rec.phase != Phase::prefill;
         for (const Promotion& p : d.promote) {
@@ -617,7 +638,12 @@ private:
             }
         }
         if (options_.keep_detail) {
-            m_.tick_log.push_back({{t.transients.begin(), t.transients.end()}, d});
+            TickLog log{{t.transients.begin(), t.transients.end()}, d};
+            for (std::size_t c = 0; host_ && c < host_->classes(); ++c) {
+                log.free.push_back(host_->free_slots(c));
+                log.lingering.push_back(host_->lingering_slots(c));
+            }
+            m_.tick_log.push_back(std::move(log));
         }
         if (recorded && (rec.host ? !same_decisions(d, rec.decisions) : d.promote != rec.decisions.promote)) {
             m_.diverged_tick = r;
@@ -650,6 +676,9 @@ private:
     std::deque<Upload> uploads_;
     double link_free_ = 0;
     std::vector<MoeRoute::Read> chunk_reads_;
+    // Options::record: the recorder, and its steady clock, the current source tick's t_ns (0 at the open).
+    std::shared_ptr<std::uint64_t> t_ns_ = std::make_shared<std::uint64_t>(0);
+    std::unique_ptr<TraceRecorder> rec_;
 };
 
 }  // namespace

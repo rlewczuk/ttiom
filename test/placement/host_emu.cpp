@@ -38,6 +38,7 @@ HostEmu::HostEmu(const HostBudget& budget, std::uint16_t layers, std::uint16_t e
     state_.assign(n, SlotState::free);
     expert_of_.assign(n, -1);
     slot_of_.assign(n_experts, -1);
+    tail_.assign(n_experts, 0);
     computed_.assign(n, 0);
     needs_read_.assign(n, 0);
     landed_.assign(n, 0);
@@ -75,6 +76,24 @@ bool HostEmu::holds_bytes(std::uint16_t layer, Expert e) const {
 std::optional<std::uint32_t> HostEmu::loading_id(std::uint32_t s) const {
     const std::int32_t at = load_of_slot_[s];
     return at < 0 ? std::nullopt : std::optional<std::uint32_t>(loads_[static_cast<std::size_t>(at)].id);
+}
+
+std::uint32_t HostEmu::free_slots(std::size_t c) const {
+    const Class& k = classes_.at(c);
+    std::uint32_t n = 0;
+    for (std::uint32_t s = k.first; s < k.first + k.slots; ++s) {
+        n += state_[s] == SlotState::free && expert_of_[s] < 0 ? 1 : 0;
+    }
+    return n;
+}
+
+std::uint32_t HostEmu::lingering_slots(std::size_t c) const {
+    const Class& k = classes_.at(c);
+    std::uint32_t n = 0;
+    for (std::uint32_t s = k.first; s < k.first + k.slots; ++s) {
+        n += lingering(s) ? 1 : 0;
+    }
+    return n;
 }
 
 void HostEmu::set_state(std::uint32_t s, SlotState to) {
@@ -371,12 +390,29 @@ void HostEmu::check(const Decisions& d) const {
             throw std::invalid_argument("Decisions: a transient is neither admitted nor released");
         }
     }
+    // The tail set after tail_set and tail_clear, which are disjoint.
+    std::unordered_set<std::size_t> set, cleared;
+    for (const ExpertRef& r : d.tail_set) {
+        set.insert(index(r.layer, r.expert));
+    }
+    for (const ExpertRef& r : d.tail_clear) {
+        const std::size_t ei = index(r.layer, r.expert);
+        if (set.contains(ei)) {
+            throw std::invalid_argument(
+                "Decisions: " + ref_text(r.layer, r.expert) + " in both tail_set and tail_clear");
+        }
+        cleared.insert(ei);
+    }
     std::unordered_set<std::size_t> evicted;
     for (const ExpertRef& r : d.host_evict) {
-        const std::int32_t s = slot_of_[index(r.layer, r.expert)];
+        const std::size_t ei = index(r.layer, r.expert);
+        const std::int32_t s = slot_of_[ei];
         if (s < 0 || state_[static_cast<std::size_t>(s)] != SlotState::resident ||
             !evicted.insert(static_cast<std::size_t>(s)).second) {
             throw std::invalid_argument("Decisions: host_evict of " + ref_text(r.layer, r.expert) + ", not resident");
+        }
+        if (set.contains(ei) || (tail_[ei] != 0 && !cleared.contains(ei))) {
+            throw std::invalid_argument("Decisions: host_evict of the tail duplicate " + ref_text(r.layer, r.expert));
         }
     }
     std::unordered_set<std::uint32_t> ids;
@@ -389,6 +425,12 @@ void HostEmu::check(const Decisions& d) const {
 
 void HostEmu::apply(const Decisions& d) {
     check(d);
+    for (const ExpertRef& r : d.tail_set) {
+        tail_[index(r.layer, r.expert)] = 1;
+    }
+    for (const ExpertRef& r : d.tail_clear) {
+        tail_[index(r.layer, r.expert)] = 0;
+    }
     for (const ExpertRef& r : d.admit) {
         const auto s = static_cast<std::uint32_t>(slot_of_[index(r.layer, r.expert)]);
         drop_transient(s);

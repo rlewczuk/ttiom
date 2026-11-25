@@ -994,13 +994,22 @@ namespace {
 
 struct TraceFacts {
     std::uint64_t picks = 0, offline = 0;
-    std::size_t ticks = 0, last_fill_tick = 0;  // 1-based; 0: no fill Result
-    std::size_t moved_after_fill = 0;           // ticks from the fill's last Result on with admit, host_evict,
-                                                // prefetch or promote
+    // The last tick with any Prefetch Result (id >= kFirstPrefetchId; 1-based; 0: none), and the ticks from it on
+    // with admit, host_evict, prefetch or promote. The fill's end only for a Policy whose every Prefetch is a fill
+    // load (static, engine_tier_caps); for one with its own Prefetches (tiered) use fill_done_tick below.
+    std::size_t ticks = 0, last_prefetch_result_tick = 0;
+    std::size_t moved_from_last_prefetch_result = 0;
+    // With trace_facts' fill_loads > 0: the tick at which every fill load (ids kFirstPrefetchId ..
+    // kFirstPrefetchId + fill_loads - 1) has its Result (1-based; 0: the fill never completes in the trace), and the
+    // ticks after it with admit, with host_evict.
+    std::size_t fill_done_tick = 0, fill_results = 0;
+    std::uint32_t first_own_prefetch = 0;  // the Policy's least Prefetch id in Decisions; 0: none
+    std::size_t admit_after_fill = 0, evict_after_fill = 0;
 };
 
-TraceFacts trace_facts(const std::filesystem::path& path) {
+TraceFacts trace_facts(const std::filesystem::path& path, std::uint64_t fill_loads = 0) {
     TraceFacts f;
+    std::vector<std::uint8_t> fill_seen(fill_loads, 0);
     std::vector<ttiom::placement::TickRecord> ticks;
     ttiom::placement::TraceReader reader(path);
     CHECK(reader.header().minor == 1);
@@ -1015,19 +1024,32 @@ TraceFacts trace_facts(const std::filesystem::path& path) {
         }
         ticks.push_back(std::get<ttiom::placement::TickRecord>(*rec));
         CHECK(ticks.back().host);
+        for (const ttiom::placement::Prefetch& q : ticks.back().decisions.prefetch) {
+            f.first_own_prefetch = f.first_own_prefetch == 0 ? q.id : std::min(f.first_own_prefetch, q.id);
+        }
         for (const ttiom::placement::Result& r : ticks.back().results) {
             if (r.id >= ttiom::placement::kFirstPrefetchId) {
-                f.last_fill_tick = ticks.size();
+                f.last_prefetch_result_tick = ticks.size();
+                const std::uint64_t i = r.id - ttiom::placement::kFirstPrefetchId;
+                if (i < fill_loads && fill_seen[i] == 0) {
+                    fill_seen[i] = 1;
+                    f.fill_done_tick = ++f.fill_results == fill_loads ? ticks.size() : f.fill_done_tick;
+                }
             }
         }
     }
     CHECK_FALSE(reader.truncated());
     f.ticks = ticks.size();
-    for (std::size_t t = f.last_fill_tick == 0 ? 0 : f.last_fill_tick - 1; t < ticks.size(); ++t) {
+    for (std::size_t t = f.last_prefetch_result_tick == 0 ? 0 : f.last_prefetch_result_tick - 1; t < ticks.size();
+         ++t) {
         const ttiom::placement::Decisions& d = ticks[t].decisions;
         if (!d.admit.empty() || !d.host_evict.empty() || !d.prefetch.empty() || !d.promote.empty()) {
-            ++f.moved_after_fill;
+            ++f.moved_from_last_prefetch_result;
         }
+    }
+    for (std::size_t t = f.fill_done_tick; f.fill_done_tick > 0 && t < ticks.size(); ++t) {  // the ticks after it
+        f.admit_after_fill += ticks[t].decisions.admit.empty() ? 0 : 1;
+        f.evict_after_fill += ticks[t].decisions.host_evict.empty() ? 0 : 1;
     }
     return f;
 }
@@ -1129,13 +1151,13 @@ TEST_CASE("tier_caps") {
             100.0 * share,
             " %), ",
             f.ticks,
-            " ticks, the fill's last Result at tick ",
-            f.last_fill_tick,
+            " ticks, the last Prefetch Result (the fill's) at tick ",
+            f.last_prefetch_result_tick,
             ", trace ",
             std::filesystem::file_size(trace),
             " B");
-        CHECK(f.last_fill_tick > 0);
-        CHECK(f.moved_after_fill == 0);
+        CHECK(f.last_prefetch_result_tick > 0);
+        CHECK(f.moved_from_last_prefetch_result == 0);
         if (cap.min_offline > 0) {
             CHECK_MESSAGE(share >= cap.min_offline, "cap ", ledger.at("cap").dump());
         } else {
@@ -1157,6 +1179,157 @@ TEST_CASE("tier_caps") {
         CHECK(score_rows(runs[i], "s1") == score_rows(runs[0], "s1"));
         CHECK(token_ids(runs[i], "g1") == token_ids(runs[0], "g1"));
     }
+    check_unchanged_since(model, t0);
+}
+
+// POLICY-TIERED/PROPERTIES: tiered in the engine under a 64 GB cap, IQ2_XS, live (reproducible=false), on the shipped
+// profile alone so the replay's profile is the same. tier_caps' score and generate pair is served twice: once during
+// the Host Cache fill, then again after host_cache_loaded, so the trace has ticks after the tick at which every fill
+// load has its Result (the first pair alone ends with the fill about half done). Its trace has admissions and Host
+// evictions after that tick, and placement_sweep replays it in recorded mode with tiered's Decisions at every tick
+// (property 4 on a real trace). With TTIOM_TIER_TRACE_DIR set the trace is kept there. Run: see engine_tiered_cap's
+// registration (test/engine/CMakeLists.txt).
+TEST_CASE("tiered_cap") {
+    const std::filesystem::path model = model_dir_or_skip();
+    const auto t0 = std::filesystem::file_time_type::clock::now();
+    const std::vector<ttiom::TokenId> passage = passage_ids(model_tokenizer(model), passage_text(TTIOM_SOURCE_DIR));
+    REQUIRE(passage.size() >= 256);
+    const std::vector<ttiom::TokenId> scored(passage.begin(), passage.begin() + 256);
+    const std::vector<ttiom::TokenId> prompt(passage.begin(), passage.begin() + 24);
+    const auto pair = [&](const std::string& n) {
+        return json{{"type", "score"}, {"id", "s" + n}, {"tokens", scored}}.dump() + "\n" +
+               json{
+                   {"type", "generate"},
+                   {"id", "g" + n},
+                   {"tokens", prompt},
+                   {"max_tokens", 64},
+                   {"temperature", 0},
+                   {"ignore_eos", true}}
+                   .dump() +
+               "\n";
+    };
+    const char* kept = std::getenv("TTIOM_TIER_TRACE_DIR");  // NOLINT(concurrency-mt-unsafe): before any thread
+    const KeptRunDir dir("tiered-cap");
+    const std::filesystem::path trace =
+        (kept != nullptr && *kept != '\0' ? std::filesystem::path(kept) : dir.dir.path) / "tiered-cap-64g.trace";
+    std::filesystem::create_directories(trace.parent_path());
+    const std::vector<std::string> args{"--model-dir", model.string(),
+                                        "--set",       "reproducible=false",
+                                        "--set",       "placement.policy=tiered",
+                                        "--set",       "sessions=2",
+                                        "--set",       "context_length=65536",
+                                        "--set",       "moe.host_fill=true",
+                                        "--set",       "host.form=iq2_xs",
+                                        "--set",       "memory.cap_mib=65536",
+                                        "--set",       "placement.trace=" + trace.string(),
+                                        "--set",       "placement.profile.shipped_only=true",
+                                        "--set",       "placement.profile.read_only=true"};
+    bool served = false;
+    const auto serve_twice = [&](Subprocess& p) {
+        const auto deadline = Subprocess::Clock::now() + std::chrono::seconds(780);
+        CHECK(p.write(pair("1")));
+        served = wait_final(p, "s1", deadline) && wait_final(p, "g1", deadline);
+        // The second pair's ticks come after the fill's end: its first delivers the fill's last Results.
+        served = served && wait_err_event(p, "host_cache_loaded", deadline);
+        served = served && p.write(pair("2"));
+        served = served && wait_final(p, "s2", deadline) && wait_final(p, "g2", deadline);
+    };
+    const EngineRun r = run_engine(args, {}, dir.dir, std::chrono::seconds(780), {.before_requests = serve_twice});
+    CHECK(served);
+    CHECK(r.exit_code == 0);
+    check_no_failure(r);
+    CHECK(r.strict_problems.empty());
+    for (const char* id : {"s1", "g1", "s2", "g2"}) {
+        CHECK(r.final_of(id).is_object());
+    }
+    CHECK(token_ids(r, "g1").size() == 64);
+    CHECK(token_ids(r, "g2").size() == 64);
+    REQUIRE(r.of("host_cache_loaded").size() == 1);
+    const json loaded = r.of("host_cache_loaded")[0];
+    const std::uint64_t fill_loads =
+        loaded.at("experts").get<std::uint64_t>() + loaded.at("failed").get<std::uint64_t>();
+    CHECK(fill_loads > 0);
+    REQUIRE(r.of("memory_ledger").size() == 1);
+    REQUIRE(r.of("ready").size() == 1);
+    const json ledger = r.of("memory_ledger")[0];
+    const json& host = ledger.at("host_cache");
+    REQUIRE(!host.at("classes").empty());
+    const TraceFacts f = trace_facts(trace, fill_loads);
+    MESSAGE(
+        "engine_tiered_cap: ",
+        r.seconds,
+        " s, fill ",
+        loaded.dump(),
+        ", Offline ",
+        f.offline,
+        " of ",
+        f.picks,
+        " picks, ",
+        f.ticks,
+        " ticks, ",
+        f.fill_results,
+        " of ",
+        fill_loads,
+        " fill Results, all in by tick ",
+        f.fill_done_tick,
+        ", after it ",
+        f.admit_after_fill,
+        " ticks with admit and ",
+        f.evict_after_fill,
+        " with host_evict; trace ",
+        std::filesystem::file_size(trace),
+        " B");
+    // The fill's ids end where tiered's own Prefetches begin (tiered_policy.cpp numbers them after host_loads).
+    CHECK((f.first_own_prefetch == 0 || f.first_own_prefetch == ttiom::placement::kFirstPrefetchId + fill_loads));
+    REQUIRE(f.fill_done_tick > 0);  // every fill load has its Result in the trace
+    CHECK(f.fill_done_tick < f.ticks);
+    CHECK(f.admit_after_fill >= 1);
+    CHECK(f.evict_after_fill >= 1);
+    // Property 4 on the engine's trace: the documented validation path (docs/PERF.md § Placement sweep).
+    ttiom::test::Subprocess sweep(
+        {TTIOM_PLACEMENT_SWEEP,
+         "--trace",
+         trace.string(),
+         "--slots",
+         std::to_string(r.of("ready")[0].at("cache_slots").get<std::uint64_t>()),
+         "--mode",
+         "recorded",
+         "--set",
+         "placement.policy=tiered",
+         "--set",
+         "host.bytes=" + std::to_string(host.at("bytes").get<std::uint64_t>()),
+         "--set",
+         "host.reserve_floor=" + std::to_string(host.at("classes")[0].at("reserve_floor").get<std::uint32_t>()),
+         "--model-dir",
+         model.string()});
+    sweep.close_stdin();
+    const ttiom::test::Subprocess::Finished done =
+        sweep.finish(ttiom::test::Subprocess::Clock::now() + std::chrono::seconds(300));
+    std::string err;
+    for (const auto& line : done.err) {
+        err += line.text + "\n";
+    }
+    REQUIRE_MESSAGE(done.exit_code == 0, err);
+    REQUIRE(done.out.size() == 2);  // the header, the "all" row
+    const auto split = [](const std::string& line) {
+        std::vector<std::string> v;
+        std::size_t a = 0;
+        for (std::size_t b = line.find('\t'); b != std::string::npos; a = b + 1, b = line.find('\t', a)) {
+            v.push_back(line.substr(a, b - a));
+        }
+        v.push_back(line.substr(a));
+        return v;
+    };
+    const std::vector<std::string> head = split(done.out[0].text), row = split(done.out[1].text);
+    REQUIRE(head.size() == row.size());
+    const auto column = [&](const std::string& name) {
+        const auto it = std::find(head.begin(), head.end(), name);
+        REQUIRE_MESSAGE(it != head.end(), name);
+        return row[static_cast<std::size_t>(it - head.begin())];
+    };
+    MESSAGE("placement_sweep recorded: ", done.out[1].text);
+    CHECK(column("diverged_tick") == "0");
+    CHECK(std::stod(column("admissions_per_token")) > 0);
     check_unchanged_since(model, t0);
 }
 

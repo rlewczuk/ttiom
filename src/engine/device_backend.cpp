@@ -445,7 +445,8 @@ public:
             .host_picks = m.host_picks,
             .offline_picks = m.offline_picks,
             .skipped_picks = m.skipped_picks,
-            .substituted_picks = m.substituted_picks};
+            .substituted_picks = m.substituted_picks,
+            .stall_ms = m.stall_ms};
     }
 
     Counters counters() const override {

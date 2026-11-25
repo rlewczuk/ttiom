@@ -89,6 +89,9 @@ struct MoeCounters {  // counters(): since construction, ENGINE takes deltas; co
     // The skip rule's (OFFLINE-SKIP): router picks not computed, and stand-ins computed in their place. The tier
     // counters count only router picks that ran: hot + host + offline + skipped = routed.
     std::uint64_t skipped_picks = 0, substituted_picks = 0;
+    // With a breakdown only: Σ per layer the Cold wait's stall (perf::Totals::stall_ms). A Session's share of a
+    // layer's is in proportion to its rows' waiting Cold picks (Offline or joined), by rows when the layer has none.
+    double stall_ms = 0;
 };
 
 // All members on the Step Thread.

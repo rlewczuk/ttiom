@@ -596,6 +596,47 @@ TEST_SUITE("tiered") {
     }
 
     TEST_CASE(
+        "a 32-row step of decode, score and short-prompt rows: its transients, the prompt rows' too, are candidates") {
+        // BATCH-STREAM: one Session's decode row, another's score window of 16 and a third's short-prompt part of
+        // 15 in one step of T = 32 (a 32-row step: decode_rows, rule 4); only the prompt rows pick (0, 5). The same
+        // rows as a chunk step (T = 47 > 32) admit nothing. Free 2, target 1: case 1 admits with room, and neither
+        // half needs an eviction, so "no chunk step evicts" is the case "chunk steps: … evicts nothing" above.
+        const auto step = [](Rig& rig, std::uint32_t prompt_rows) {
+            const std::uint32_t tokens = 17 + prompt_rows;
+            std::vector<Expert> experts(std::size_t{tokens} * 2, -1);
+            std::vector<std::uint32_t> sessions(tokens, 3);
+            std::vector<std::uint64_t> positions(tokens);
+            std::vector<Phase> phases(tokens, Phase::prefill);
+            sessions[0] = 1;
+            positions[0] = 50;
+            phases[0] = Phase::decode;
+            for (std::uint32_t r = 1; r < tokens; ++r) {
+                sessions[r] = r <= 16 ? 2 : 3;
+                positions[r] = r <= 16 ? 99 + r : r - 17;
+                phases[r] = r <= 16 ? Phase::score : Phase::prefill;
+                experts[std::size_t{r} * 2] = r <= 16 ? -1 : 5;
+            }
+            const std::vector<float> weights(experts.size(), 0.5f);
+            const std::vector<std::uint8_t> device(experts.size(), 0);
+            rig.policy.observe(
+                {1, Phase::decode, 50, tokens, 0, experts, weights, device, sessions, positions, phases});
+        };
+        Rig rig;
+        (void)rig.tick(rig.fill({{0, 3}}));
+        step(rig, 15);
+        const Decisions d = rig.tick({}, {{0, 5}}, 32);
+        CHECK(d.admit == Refs{{0, 5}});
+        CHECK(d.release.empty());
+
+        Rig chunk;
+        (void)chunk.tick(chunk.fill({{0, 3}}));
+        step(chunk, 30);
+        const Decisions c = chunk.tick({}, {{0, 5}}, 47);
+        CHECK(c.admit.empty());
+        CHECK(c.release == Refs{{0, 5}});
+    }
+
+    TEST_CASE(
         "MXFP4: a swap from a transient released at the same tick, after the tail prefetch counted its slot free") {
         // § 10.2, tiered, "A known interaction": the chunk's transient (0, 5) (heat 82) is no admission candidate, so
         // it is released; G1 takes it as the swap's source, and MOE pins its slot after the prefetch of the tail

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <numeric>
 #include <optional>
 #include <vector>
@@ -397,6 +398,41 @@ TEST_SUITE("sessions") {
                 CHECK(run.steps[k] <= 512);  // a decode row waits at most one shared-size chunk
                 CHECK(run.steps[k - 1] < 0);
             }
+        }
+    }
+
+    TEST_CASE("step choice, streaming rule at 32 lanes: one prefill call at most between 32-row steps, no sweep") {
+        // BATCH-STREAM: the streaming rule (chunk 2,048, shared 512, sweep 32,768) over 32 lanes arriving 3 steps
+        // apart, prompts of 20-40,000 ids, each decoding 8 tokens: while a part is ready, every prefill call follows
+        // a 32-row step and takes at most the shared size.
+        const ChunkRule rule{.chunk = 2048, .shared = 512, .always_shared = false, .sweep = 32768};
+        std::vector<Sim> sims;
+        for (std::uint64_t k = 0; k < 32; ++k) {
+            const std::int64_t prompt =
+                k % 4 == 0 ? 40000 : (k % 4 == 1 ? 20 : static_cast<std::int64_t>(100 + 300 * k));
+            sims.push_back(Sim{.prompt = prompt, .parts = 8, .from = 3 * k});
+        }
+        const Run run = simulate(sims, rule, 32);
+        std::size_t shared = 0, sweeps_alone = 0;
+        for (std::size_t k = 0; k < run.steps.size(); ++k) {
+            CAPTURE(k);
+            if (run.ready[k] && run.steps[k] > 0) {
+                CHECK(k > 0);
+                CHECK(run.steps[k - 1] < 0);  // a 32-row step since the last prefill call
+                CHECK(run.steps[k] <= 512);   // never a sweep nor a full chunk
+                ++shared;
+            }
+            sweeps_alone += !run.ready[k] && run.steps[k] > 2048 ? 1 : 0;
+        }
+        CHECK(shared > 0);
+        CHECK(sweeps_alone > 0);  // the rule still sweeps once nothing is ready
+        for (std::size_t r = 0; r < sims.size(); ++r) {
+            CAPTURE(r);
+            CHECK(
+                std::accumulate(
+                    run.sizes[r].begin(), run.sizes[r].end(), std::int64_t{0}, [](std::int64_t a, std::int64_t n) {
+                        return a + std::abs(n);
+                    }) == sims[r].prompt + 8);
         }
     }
 

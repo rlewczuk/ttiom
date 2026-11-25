@@ -98,6 +98,7 @@ struct Picks {  // one session's, since its reset
     std::uint64_t routed_picks, hot_picks;
     std::uint64_t host_picks = 0, offline_picks = 0;
     std::uint64_t skipped_picks = 0, substituted_picks = 0;
+    double stall_ms = 0;  // its share of its steps' stall (MoeCounters::stall_ms); 0 without a breakdown
 };
 
 struct Notices {  // the engine implements it; thread-safe; backends call it from any thread

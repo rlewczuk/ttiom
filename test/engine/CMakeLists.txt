@@ -108,6 +108,7 @@ add_executable(test_engine_model
         support/batch_run.hpp
         support/model_run.hpp
         support/passage.hpp
+        support/trace_facts.hpp
 )
 target_link_libraries(test_engine_model
     PRIVATE
@@ -346,6 +347,19 @@ ttiom_add_test(NAME batch_cancel COMMAND test_engine_model --test-case=batch_can
 # written by the case, 5.8 MiB of tt-metal's logs, 0 MiB of its kernel cache (warm; a cold run on 2026-11-17 wrote
 # 19.1 MiB to it and 40.6 MiB of kernel-compile temporaries). Over 22.5 min as a whole (docs/TESTING_MANUAL.md § Recorded exceptions).
 ttiom_add_test(NAME batch_repro COMMAND test_engine_model --test-case=batch_repro
+               LABEL model TIMEOUT 5400 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# 005-SSD-STREAMING/BATCH-STREAM: batch_repro at a 64 GB cap (IQ2_XS, Reproducible Mode, 32 Sessions, the Model
+# Directory's drive alone), the prompts cut to 16 ids but two of 100, 16 tokens each; run A concurrent with a routing
+# trace, B (two engines) and C (the default cap) one at a time. Its fast default check: host_engine_batch's
+# "batch_repro_capped's body on the fake".
+# Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^batch_repro_capped$'
+# 1354.9 s of device time (2026-11-25; load 20.9 at start, 11.1 at end, I/O full avg60 up to 10.5; engines A 462 s,
+# B0 347 s, B1 330 s, C 217 s in the first run of the day, 1357 s, each under 22.5 min; cache_slots 817; run A's
+# trace 3.0 MB, Offline 45 % of its picks, the fill's Results at tick 1, nothing moved after), 16.3 MiB written by
+# the case (the kept lines and the trace), 4.0 MiB of tt-metal's logs, 0 MiB of its kernel cache (warm). Over
+# 22.5 min as a whole (docs/TESTING_MANUAL.md § Recorded exceptions).
+ttiom_add_test(NAME batch_repro_capped COMMAND test_engine_model --test-case=batch_repro_capped
                LABEL model TIMEOUT 5400 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # BATCH/TESTS' reports (ttiom-eval batch-speed and batch-quality, python/src/ttiom/eval/batch.py; default check
 # python/tests/eval/test_batch.py): each engine a nested scripts/device-run job, which inherits TTIOM_LOCKS_HELD.

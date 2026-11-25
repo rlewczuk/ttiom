@@ -16,6 +16,7 @@
 #include "support/batch_run.hpp"
 
 using nlohmann::json;
+using namespace ttiom::test::engine;
 using namespace ttiom::test::engine::batch;
 
 namespace {
@@ -157,4 +158,22 @@ TEST_SUITE("batch") {
     TEST_CASE("batch_queue's body on the fake") { queue(host_rig()); }
     TEST_CASE("batch_cancel's body on the fake") { cancel(host_rig()); }
     TEST_CASE("batch_repro's body on the fake") { repro(host_rig()); }
+    TEST_CASE("batch_repro_capped's body on the fake") {
+        // Run C at other args (a faster step: no id depends on it), beside A and B; every run seen once, by its
+        // name. Run A's own key (the model case's routing trace; the fake writes none) is no config difference
+        // between A and B.
+        Rig rig = host_rig();
+        const RunDir dir;
+        rig.a_args = {"--set", "placement.trace=" + (dir.path / "a.trace").string()};
+        rig.c_args = {"--set", "fake.step_ms=20"};
+        std::string runs;
+        rig.each_run = [&](const EngineRun& r, char run) {
+            CHECK(r.exit_code == 0);
+            runs += run;
+        };
+        const json slots = repro(rig);
+        CHECK_FALSE(slots.is_null());
+        CHECK(runs == "A" + std::string(rig.b_engines, 'B') + "C");
+        dir.remove();
+    }
 }

@@ -87,6 +87,25 @@ def test_speed_figures_by_hand():
     assert f["per_session"]["ttft_ms"] == pytest.approx([1000, 2000])
     assert (f["ttft_ms_p50"], f["ttft_ms_max"]) == pytest.approx((1500, 2000))
     assert f["window_s"] == 3.0
+    assert f["decode_ms_p99"] == pytest.approx(30 + 0.96 * 10)  # rank 0.99 · 4 = 3.96 of 5, 15, 20, 30, 40
+    # before W's start (2.5): A's second token at 2.0 s (B's first is its prefill): its 10 ms alone
+    assert f["chunk_stall_ms_p99"] == pytest.approx(10)
+
+
+def test_chunk_stall_by_hand():
+    # C's tokens after its first at 1.0 and 1.5 s precede W's start (2.5 s), with A's at 2.0 s: ms 100, 300 and 10;
+    # p99 = 100 + 0.98 · 200. One session: no token after its first precedes its own first; none.
+    c = Timeline(0.0, [0.5, 1.0, 1.5, 3.0, 4.0], [500, 100, 300, 7, 8], 6.0, {})
+    assert batch.chunk_stall_ms([A, B, c], batch.window([A, B, c])) == [10, 100, 300]
+    assert batch.speed_figures([A, B, c], min_tokens=2)["chunk_stall_ms_p99"] == pytest.approx(296)
+    assert batch.speed_figures([A], min_tokens=2)["chunk_stall_ms_p99"] is None
+
+
+def test_min_window_tokens_scale_with_tokens():
+    assert batch.min_window_tokens(batch.SPEED_TOKENS) == batch.MIN_WINDOW_TOKENS == 128
+    assert batch.min_window_tokens(256) == 32
+    assert batch.min_window_tokens(16) == 2
+    assert batch.min_window_tokens(1) == 1
 
 
 def test_a_short_window_names_the_session():
@@ -101,6 +120,53 @@ def test_hot_share():
     s = [{"stats": {"hot_picks": 3, "routed_picks": 4}}, {"stats": {"hot_picks": 1, "routed_picks": 12}}]
     assert batch.hot_share(s) == 4 / 16
     assert batch.hot_share([{"stats": {"hot_picks": 0, "routed_picks": 0}}]) is None
+
+
+def _final(prompt_tokens, ssd, steps, demand, stream, offline, total_ms, other_ms):
+    """A final with the fields stream_figures reads: `ssd` the stats' bytes per class, the rest decode's."""
+    decode = {
+        "steps": steps,
+        "demand_bytes": demand,
+        "stream_bytes": stream,
+        "demand_offline_bytes": offline,
+        "total_ms": total_ms,
+        "other_ms": other_ms,
+    }
+    stats = {f"ssd_{c}_bytes": ssd.get(c, 0) for c in batch.SSD_CLASSES}
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": steps,
+        "stats": stats,
+        "timings": {"breakdown": {"decode": decode}},
+    }
+
+
+def test_stream_figures_by_hand():
+    # Two Sessions in shared 32-row steps: each final counts the steps' bytes whole and its ssd_* engine-wide.
+    a = _final(10, {"demand": 900, "prefetch": 100}, 4, 4000, 400, 3000, 1200.0, 400.0)
+    b = _final(30, {"demand": 600}, 2, 2000, 0, 2000, 900.0, 100.0)
+    f = batch.stream_figures([a, b], rate_bps=1000.0)
+    assert f["ssd_bytes_per_token"] == 1000 / (10 + 4 + 30 + 2)  # the longest-lived request's bytes, every token
+    assert f["decode_demand_bytes_per_step"] == (3600 + 2000) / 6
+    assert f["demand_ratio"] == pytest.approx(5600 / 5000)
+    # (1200 − 400) / 4 = 200 and (900 − 100) / 2 = 400 ms a step; 900 and 1000 B a step at 1000 B/s: 950 ms
+    assert f["step_time_ratio"] == pytest.approx(300 / 950)
+    none = batch.stream_figures([_final(5, {}, 3, 0, 0, 0, 3.0, 3.0)], rate_bps=None)  # the fake's finals
+    assert none == {
+        "ssd_bytes_per_token": 0.0,
+        "decode_demand_bytes_per_step": 0.0,
+        "demand_ratio": None,
+        "step_time_ratio": None,
+    }
+
+
+def test_reader_rate():
+    def diag(*rates):
+        return {"reader": {"drives": [{"rate_bps": r} for r in rates]}}
+
+    assert batch.reader_rate([{"type": "config"}, diag(1.0), diag(2.0, 3.0)]) == 5.0  # the last diag
+    assert batch.reader_rate([diag(2.0, None)]) is None  # a drive without calibration
+    assert batch.reader_rate([{"type": "ready"}]) is None
 
 
 # --- the reports --fake
@@ -164,6 +230,30 @@ def test_batch_speed_sessions_selects_configurations(engine_bin, tmp_path):
     assert [c["name"] for c in summary["configs"]] == ["sessions-1"]
     assert sorted(p.name for p in out.iterdir() if p.is_dir()) == ["sessions-1"]
     assert "| field | sessions-1 |" in (out / "summary.md").read_text()
+
+
+def test_batch_speed_tokens(engine_bin, tmp_path):
+    out = tmp_path / "out"
+    argv = ["batch-speed", "--fake", "--engine", str(engine_bin), "--out", str(out), "--set", "fake.step_ms=1"]
+    assert _cli(tmp_path, [*argv, "--sessions", "1,8", "--tokens", "16"]) == 0
+    summary = json.loads((out / "summary.json").read_text())
+    for c in summary["configs"]:
+        r = c["results"]
+        assert list(r) == SPEED_RESULTS
+        assert min(r["per_session"]["window_tokens"]) >= batch.min_window_tokens(16)
+        assert r["decode_ms_p50"] <= r["decode_ms_p99"]
+    one, eight = (c["results"] for c in summary["configs"])
+    assert one["chunk_stall_ms_p99"] is None
+    for r in (one, eight):  # the fake has no reader and no Offline pick
+        assert (r["ssd_bytes_per_token"], r["decode_demand_bytes_per_step"]) == (0.0, 0.0)
+        assert (r["demand_ratio"], r["step_time_ratio"]) == (None, None)
+    for t in summary["configs"][0]["results"]["per_session"]["window_tokens"]:
+        assert t <= 15  # 16 tokens, the first outside W
+    from ttiom.eval import cli
+
+    for bad in ("0", "x"):
+        assert cli.main(["batch-speed", "--fake", "--tokens", bad]) == 2
+    assert eight["sessions"] == 8
 
 
 def test_batch_speed_sessions_argument():

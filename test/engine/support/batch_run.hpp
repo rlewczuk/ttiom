@@ -178,6 +178,12 @@ struct Rig {
     std::size_t b_engines = 2;        // batch_repro's run B
     bool parallel_runs = false;       // batch_repro: run A's and B's engines at once, in threads (host only)
     std::chrono::seconds timeout{0};  // per engine
+    // batch_repro: run A's own args after the others (its routing trace); with c_args, a run C of every request one
+    // at a time in one engine at args, repro_args then c_args, whose ids and cache_slots must equal A's (its config
+    // may differ); each_run, if set, sees every run's EngineRun with its name ('A', 'B' for each of B's engines, 'C').
+    std::vector<std::string> a_args{};
+    std::vector<std::string> c_args{};
+    std::function<void(const EngineRun&, char)> each_run{};
 };
 
 inline std::string rid(std::size_t k) { return "r" + std::to_string(k); }
@@ -430,7 +436,8 @@ inline void cancel(const Rig& rig) {
 }
 
 // The config event's fields that must agree between two engines of one configuration: config without the learned
-// profile's path (each run has its own; unused in Reproducible Mode, plan decision 4), source and build.
+// profile's path (each run has its own; unused in Reproducible Mode, plan decision 4), config and source without the
+// routing trace's (run A's own), and build.
 inline nlohmann::json comparable_config(const EngineRun& r) {
     const std::vector<nlohmann::json> c = r.of("config");
     if (c.size() != 1) {
@@ -438,6 +445,8 @@ inline nlohmann::json comparable_config(const EngineRun& r) {
     }
     nlohmann::json j = {{"config", c[0].at("config")}, {"source", c[0].at("source")}, {"build", c[0].at("build")}};
     j["config"].erase("placement.profile.learned");
+    j["config"].erase("placement.trace");
+    j["source"].erase("placement.trace");
     return j;
 }
 
@@ -448,7 +457,8 @@ inline nlohmann::json cache_slots(const EngineRun& r) {
 
 // batch_repro: run A serves every request concurrently (at start_s), run B the same requests one at a time, each
 // written after the previous final, in b_engines fresh engines of the same configuration; each id's tokens in A
-// equal those in B, and the engines' config events and cache_slots are equal. Returns run A's cache_slots.
+// equal those in B, and the engines' config events and cache_slots are equal. With c_args, run C (Rig). Returns run
+// A's cache_slots.
 inline nlohmann::json repro(const Rig& rig) {
     const std::size_t n = rig.prompts.size();
     std::vector<std::string> args = rig.args;
@@ -458,34 +468,50 @@ inline nlohmann::json repro(const Rig& rig) {
     const KeptRunDir kept_a(rig.name + "-repro-a");
     std::optional<EngineRun> run_a;
     const auto start_a = [&] {
+        std::vector<std::string> a = args;
+        a.insert(a.end(), rig.a_args.begin(), rig.a_args.end());
         std::vector<Clock::time_point> written;
-        run_a = run_timed(rig, args, requests, kept_a.dir, written);
+        run_a = run_timed(rig, a, requests, kept_a.dir, written);
     };
 
+    // Requests [from, to) one at a time, each written after the previous final, in one fresh engine.
+    const auto alone =
+        [&](const std::vector<std::string>& at, const std::string& name, std::size_t from, std::size_t to) {
+            const KeptRunDir kept(rig.name + "-repro-" + name);
+            return run_engine(at, {}, kept.dir, rig.timeout, {.before_requests = [&](Subprocess& p) {
+                                  const auto until = Clock::now() + rig.timeout;
+                                  Watch w;
+                                  if (!wait_cache_loaded(p, until)) {
+                                      return;
+                                  }
+                                  for (std::size_t k = from; k < to; ++k) {
+                                      p.write(requests[k].dump() + "\n");
+                                      if (!pump_until(p, w, [&] { return w.finished.contains(rid(k)); }, until)) {
+                                          return;
+                                      }
+                                  }
+                              }});
+        };
     const std::size_t per = (n + rig.b_engines - 1) / rig.b_engines;
     std::vector<std::optional<EngineRun>> b(rig.b_engines);
     const auto run_b = [&](std::size_t e) {
-        const KeptRunDir kept(rig.name + "-repro-b" + std::to_string(e));
-        b[e] = run_engine(args, {}, kept.dir, rig.timeout, {.before_requests = [&](Subprocess& p) {
-                              const auto until = Clock::now() + rig.timeout;
-                              Watch w;
-                              if (!wait_cache_loaded(p, until)) {
-                                  return;
-                              }
-                              for (std::size_t k = e * per; k < std::min(n, (e + 1) * per); ++k) {
-                                  p.write(requests[k].dump() + "\n");
-                                  if (!pump_until(p, w, [&] { return w.finished.contains(rid(k)); }, until)) {
-                                      return;
-                                  }
-                              }
-                          }});
+        b[e] = alone(args, "b" + std::to_string(e), e * per, std::min(n, (e + 1) * per));
+    };
+    std::optional<EngineRun> c;
+    const auto run_c = [&] {
+        std::vector<std::string> at = args;
+        at.insert(at.end(), rig.c_args.begin(), rig.c_args.end());
+        c = alone(at, "c", 0, n);
     };
     if (rig.parallel_runs) {
         std::vector<std::thread> threads;
-        threads.reserve(1 + rig.b_engines);
+        threads.reserve(2 + rig.b_engines);
         threads.emplace_back(start_a);
         for (std::size_t e = 0; e < rig.b_engines; ++e) {
             threads.emplace_back(run_b, e);
+        }
+        if (!rig.c_args.empty()) {
+            threads.emplace_back(run_c);
         }
         for (auto& t : threads) {
             t.join();
@@ -495,34 +521,55 @@ inline nlohmann::json repro(const Rig& rig) {
         for (std::size_t e = 0; e < rig.b_engines; ++e) {
             run_b(e);
         }
+        if (!rig.c_args.empty()) {
+            run_c();
+        }
     }
     REQUIRE(run_a.has_value());
     const EngineRun& a = *run_a;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
     check_run(a, expect_all(rig, rig.tokens));
+    if (rig.each_run) {
+        rig.each_run(a, 'A');
+    }
 
-    const nlohmann::json config_a = comparable_config(a);
-    CHECK_FALSE(config_a.is_null());
+    // A run alone of requests [from, to) against A: its streams, ids and cache_slots, and with `config` its config.
+    const auto against_a = [&](const EngineRun& r, char name, std::size_t from, std::size_t to, bool config) {
+        Expected exp;
+        for (std::size_t k = from; k < to; ++k) {
+            exp[rid(k)] = expect_all(rig, rig.tokens).at(rid(k));
+        }
+        check_run(r, exp);
+        if (config) {
+            CHECK(comparable_config(r) == comparable_config(a));
+        }
+        CHECK(cache_slots(r) == cache_slots(a));
+        for (const auto& [id, _] : exp) {
+            const auto d = first_difference(token_ids(a, id), token_ids(r, id));
+            CHECK_MESSAGE(!d.has_value(), id, ": the tokens of A and this run first differ at index ", d.value_or(0));
+        }
+        if (rig.each_run) {
+            rig.each_run(r, name);
+        }
+    };
+    CHECK_FALSE(comparable_config(a).is_null());
     for (std::size_t e = 0; e < rig.b_engines; ++e) {
         CAPTURE(e);
         REQUIRE(b[e].has_value());
-        const EngineRun& be = *b[e];  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
-        Expected exp;
-        for (std::size_t k = e * per; k < std::min(n, (e + 1) * per); ++k) {
-            exp[rid(k)] = expect_all(rig, rig.tokens).at(rid(k));
-        }
-        check_run(be, exp);
-        CHECK(comparable_config(be) == config_a);
-        CHECK(cache_slots(be) == cache_slots(a));
-        for (const auto& [id, _] : exp) {
-            const auto d = first_difference(token_ids(a, id), token_ids(be, id));
-            CHECK_MESSAGE(!d.has_value(), id, ": the tokens of A and B first differ at index ", d.value_or(0));
-        }
+        against_a(*b[e], 'B', e * per, std::min(n, (e + 1) * per), true);  // NOLINT(bugprone-unchecked-optional-access)
+    }
+    if (!rig.c_args.empty()) {
+        INFO("run C");
+        REQUIRE(c.has_value());
+        against_a(*c, 'C', 0, n, false);  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
     }
     MESSAGE(rig.name, " repro: A ", a.seconds, " s, cache_slots ", cache_slots(a).dump());
     for (std::size_t e = 0; e < rig.b_engines; ++e) {
         if (const auto& run = b[e]) {
             MESSAGE(rig.name, " repro: B", e, " ", run->seconds, " s");
         }
+    }
+    if (c) {
+        MESSAGE(rig.name, " repro: C ", c->seconds, " s");
     }
     return cache_slots(a);
 }

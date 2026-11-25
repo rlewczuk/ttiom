@@ -43,12 +43,15 @@ constexpr int kCold = th::record_experts;  // layer 0's experts 0..15 have recor
 
 std::uint64_t pad() { return th::RecordModel::get().pad_rec(0); }
 
-// Layer 0's 16 records at their RecordModel offsets; every other (layer, expert) at one dummy 4 KiB range past them.
+constexpr int kAliased = 20;  // layer 0's experts 16..19 read the records of 0..3 (BATCH-STREAM's 20 Offline Experts)
+
+// Layer 0's 16 records at their RecordModel offsets, and experts 16..19 aliased to the records of e mod 16; every
+// other (layer, expert) at one dummy 4 KiB range past them.
 std::vector<ttiom::FileRange> model_records() {
     const auto host = static_cast<std::uint32_t>(ttiom::reader::Pack::host);
     std::vector<ttiom::FileRange> r(std::size_t{kLayers} * 384, {host, kCold * pad(), 4096});
-    for (int e = 0; e < kCold; ++e) {
-        r[static_cast<std::size_t>(e)] = {host, e * pad(), th::RecordModel::get().rec(0)};
+    for (int e = 0; e < kAliased; ++e) {
+        r[static_cast<std::size_t>(e)] = {host, (e % kCold) * pad(), th::RecordModel::get().rec(0)};
     }
     return r;
 }
@@ -130,6 +133,16 @@ ttiom::host::ThreadPool& pool() {
     return p;
 }
 
+// RecordModel's layout with kAliased experts a layer: the kernel's pick range (its picks carry their records).
+const hd::RecordLayout& wide_layout() {
+    static const hd::RecordLayout l = [] {
+        hd::RecordLayout w = th::RecordModel::get().layout();
+        w.experts = kAliased;
+        return w;
+    }();
+    return l;
+}
+
 // A HostRig over the records, the reads and the real kernel; only layer 0 has Cold picks.
 struct KernelRig {
     RecordReads reads;  // outlives the rig
@@ -142,8 +155,7 @@ struct KernelRig {
             .reads = &reads,
             .cold =
                 [](int max_rows) {
-                    return ttiom::moe::make_cold_seam(
-                        hd::make_iq2xs_kernel(th::RecordModel::get().layout(), pool(), max_rows));
+                    return ttiom::moe::make_cold_seam(hd::make_iq2xs_kernel(wide_layout(), pool(), max_rows));
                 },
             .options = {}}) {
         rig.world.slot = [](int layer, int) { return layer == 0 ? -1 : 0; };
@@ -201,6 +213,26 @@ std::vector<float> resident_y(std::array<int, kK> set, const Picks& picks, std::
     const auto& tiers = k.rig.policy->observed.at(0).tiers;
     CHECK(tiers == std::vector<Tier>(static_cast<std::size_t>(kRows) * kK, Tier::host));
     CHECK(k.rig.world.count("lease 0 " + std::to_string(set[0])) == 0);
+    return y;
+}
+
+// A 32-row step of 32 Sessions' decode rows (Session r at 100 + r) and its layer 0's Cold rows from the staging.
+std::vector<float> step_32_y(HostRig& rig, const Picks& picks) {
+    Driver d = rig.driver();
+    d.picks = picks;
+    d.x = x_of;
+    std::vector<float> y;
+    d.after_cold = [&](int layer) {
+        if (layer == 0) {
+            const auto& s = rig.world.staging.at(kDecodeRows);
+            y.assign(s.begin(), s.begin() + static_cast<std::ptrdiff_t>(kDecodeRows * kDim));
+        }
+    };
+    std::vector<Row> rows;
+    for (int r = 0; r < kDecodeRows; ++r) {
+        rows.push_back({r, 100 + r, Mode::Decode});
+    }
+    d.run_rows(rows);
     return y;
 }
 
@@ -296,5 +328,47 @@ TEST_CASE("waves on the IQ2_XS kernel: lingering hits that take every slot of th
                 CHECK(std::pair<int, int>{head->first, last[i].second.expert} == c.chains[i]);
             }
         }
+    }
+}
+
+TEST_CASE("waves on the IQ2_XS kernel: 32 Sessions' rows over 20 Offline Experts in a 4-slot reserve") {
+    // Row r picks (r + 3j) mod 20, j < 6: all 20 experts over the 32 rows, each in 9 or 10 rows.
+    const Picks picks = [](int layer, std::int64_t pos, int j) {
+        return layer != 0 ? default_pick(layer, pos, j) : static_cast<int>((pos + (3 * j)) % kAliased);
+    };
+    std::vector<float> want;
+    {
+        KernelRig all(kAliased + 2, 2, 1);
+        std::vector<ttiom::placement::Prefetch> fill;
+        for (int e = 0; e < kAliased; ++e) {
+            fill.push_back(
+                {.id = static_cast<std::uint32_t>(1 + e),
+                 .layer = 0,
+                 .expert = static_cast<ttiom::placement::Expert>(e)});
+        }
+        all.rig.world.host_fill_loads = fill;
+        all.rig.prepare();
+        all.rig.cache->wait_fill();
+        want = step_32_y(all.rig, picks);
+        CHECK(all.rig.policy->observed.at(0).tiers == std::vector<Tier>(std::size_t{kDecodeRows} * kK, Tier::host));
+    }
+    REQUIRE(want.size() == std::size_t{kDecodeRows} * kDim);
+    CHECK(std::any_of(want.begin(), want.end(), [](float v) { return v != 0.0f; }));
+    for (const std::uint64_t seed : {41, 42, 43}) {
+        CAPTURE(seed);
+        KernelRig k(4, 4, seed);  // 4 free reserve slots: 4 leased, 16 in waves
+        k.rig.prepare();
+        CHECK(th::same_bits(step_32_y(k.rig, picks), want));
+        CHECK(k.rig.policy->observed.at(0).tiers == std::vector<Tier>(std::size_t{kDecodeRows} * kK, Tier::offline));
+        // Read once each: 0..3 by their leases' demand reads, 4..19 in waves (reader_submit names a read by its
+        // record's offset, which 16..19 share with 0..3: counted in all).
+        for (int e = 0; e < kAliased; ++e) {
+            CAPTURE(e);
+            const std::string E = "0 " + std::to_string(e);
+            CHECK(k.rig.world.count("demand " + E) == (e < 4 ? 1 : 0));
+            CHECK(k.rig.world.count("wave_read " + E) == (e < 4 ? 0 : 1));
+        }
+        CHECK(with_prefix(k.rig.world.log, "reader_submit 0 ").size() == kAliased - 4);
+        CHECK(with_prefix(k.rig.world.log, "lease 0 ").size() == 5);  // 0..3, then 4's gives none
     }
 }

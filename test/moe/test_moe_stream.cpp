@@ -374,6 +374,52 @@ TEST_SUITE("stream") {
         CHECK(rig.policy->ticks.back().tokens == 2 * kChunk);
     }
 
+    TEST_CASE("MOE stream: after a chunk step or a sweep no read is open; the next 32-row step reads its own only") {
+        // § 8.2.5 under streaming: a chunk's stream reads all land within its call and its stream slots are free at
+        // its end, so a 32-row step of 32 Sessions after it waits behind no prefill read.
+        for (const bool sweep : {false, true}) {
+            CAPTURE(sweep);
+            HostRig rig(setup(100));
+            rig.world.host_fill_loads = fill_of(residents());
+            rig.prepare(sweep ? 4 * kChunk : 0);
+            rig.land_fill(std::size_t{2} * kLayers);
+            Driver d = rig.driver();
+            // The prompt's rows pick chunk_pick's; the decode rows (at 1000 + s) 130 .. 139, which no chunk picks.
+            d.picks = [](int l, std::int64_t pos, int j) {
+                return pos >= 1000 ? 130 + static_cast<int>((pos + j) % 10) : chunk_pick(l, pos, j);
+            };
+            if (sweep) {
+                d.sweep(0, (2 * kChunk) + 40);
+            } else {
+                d.run(Mode::Prefill, 0, kChunk);
+            }
+            REQUIRE_FALSE(rig.world.end_stream_slots.empty());
+            for (const auto& slots : rig.world.end_stream_slots) {
+                for (const ttiom::HostSlot& slot : slots) {
+                    CHECK(rig.cache->state(slot) == State::free);  // back in the reserve
+                }
+            }
+            const auto before = rig.reads.submitted();
+            for (const auto& q : before) {
+                CHECK_FALSE(rig.reads.try_complete(q.ticket));  // none still open
+            }
+            std::vector<Row> rows;
+            for (int s = 0; s < 32; ++s) {
+                rows.push_back({s, 1000 + s, Mode::Decode});
+            }
+            d.run_rows(rows);
+            const auto after = rig.reads.submitted();
+            REQUIRE(after.size() == before.size() + (10 * kLayers));
+            for (std::size_t i = before.size(); i < after.size(); ++i) {
+                const std::string name = rig.named(after[i].range.offset);
+                CAPTURE(name);
+                const int e = std::stoi(name.substr(name.find(' ') + 1));
+                CHECK(after[i].cls == ttiom::reader::ByteClass::demand);
+                CHECK((e >= 130 && e < 140));
+            }
+        }
+    }
+
     TEST_CASE("MOE stream: a prompt tail of at most 32 rows takes the demand path and no stream slot") {
         HostRig rig(setup(100));
         rig.prepare();

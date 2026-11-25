@@ -364,6 +364,50 @@ TEST_CASE("MOE miss: a 32-row step with waves reads each distinct Offline Expert
     CHECK(rig.step->counters().offline_picks == 32 * kK * kLayers);
 }
 
+TEST_CASE("MOE miss: 32 Sessions over 20 Offline Experts in a 4-slot reserve: each read once, no slot reused early") {
+    HostRig::Setup setup{
+        .budget = hand_budget({{4, 4}}, [](std::uint32_t) { return std::uint8_t{0}; }),
+        .records = {},
+    };
+    setup.records = ttiom::test::hostcache::records(setup.budget);
+    HostRig rig(std::move(setup));
+    rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
+    rig.prepare();
+    Driver d = rig.driver();
+    // Session r's row (at 100 + r) picks 200 + (r + 3j) mod 20: all 20 over the 32 rows.
+    d.picks = [](int, std::int64_t pos, int j) { return 200 + static_cast<int>((pos + (3 * j)) % 20); };
+    std::vector<Row> rows;
+    for (int r = 0; r < 32; ++r) {
+        rows.push_back({r, 100 + r, Mode::Decode});
+    }
+    d.run_rows(rows);
+    const auto& log = rig.world.log;
+    REQUIRE(rig.world.cold_runs.size() == kLayers);
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        const std::string L = std::to_string(l) + " ";
+        const ColdRun& run = rig.world.cold_runs[static_cast<std::size_t>(l)];
+        CHECK(run.waves.size() == 16);  // 4 leased, 16 in waves
+        for (int e = 200; e < 220; ++e) {
+            CHECK(
+                rig.world.count("demand " + L + std::to_string(e)) +
+                    rig.world.count("reader_submit " + L + std::to_string(e)) ==
+                1);
+        }
+        for (const auto& [after, expert] : run.waves) {
+            CAPTURE(expert);
+            CHECK(record_of(run, expert) == record_of(run, after));  // its after's slot
+            const std::size_t down = index_in(log, "down_done " + L + std::to_string(after));
+            const std::size_t read = index_in(log, "wave_read " + L + std::to_string(expert));
+            const std::size_t submit = index_in(log, "reader_submit " + L + std::to_string(expert));
+            CHECK(down < read);  // the slot is reused only after its expert's last down block
+            CHECK(read < submit);
+            CHECK(submit < log.size());
+        }
+    }
+    CHECK(rig.submits(ByteClass::demand) == 20 * kLayers);
+}
+
 TEST_CASE("MOE miss: a failed wave read ends the step after the layer's wait, before any L3 write") {
     for (const auto status : {ReadResult::Status::failed, ReadResult::Status::cancelled}) {
         CAPTURE(static_cast<int>(status));
@@ -801,6 +845,205 @@ TEST_CASE("MOE miss: stall and demand counts from the job and read times; joins 
         CHECK(rig.step->counters(0).host_picks == 2);
         CHECK(rig.step->counters(0).offline_picks == 4);
     }
+}
+
+TEST_CASE("MOE miss: a layer's stall is split among its Sessions by waiting picks, else by rows") {
+    // Layer 39 alone has a Cold job: its 6 ms of stall a step (as above). 21 stays loading (joined), 22 is resident.
+    ttiom::perf::Breakdown bd({.timed = false, .now = &fake_now});
+    HostRig rig({12, 2}, {12, 2}, ttiom::MoeOptions{.breakdown = &bd});
+    rig.world.now = [] { return g_now; };
+    rig.world.slot = [](int layer, int) { return layer == 39 ? -1 : 0; };
+    rig.world.host_fill_loads = loads({{39, 22}, {39, 21}});
+    rig.world.on_cold_wait = [&rig](int) {
+        rig.complete_demands();
+        g_now += std::chrono::milliseconds(10);
+    };
+    rig.world.resident_done = [](const ttiom::host::JobTimes& t) { return t.start + std::chrono::milliseconds(4); };
+    rig.prepare();
+    rig.land_fill(2, [](const ttiom::FileRange& r) { return r.offset == offset_of(39, 21); });
+    Driver d = rig.driver();
+    // By position: Session 0's row (10) has 6 waiting picks (40, 41 Offline, 21 joined), Session 1's (20) 2 (40);
+    // the second step's rows (11, 21, 22, 23) pick only the resident 22.
+    d.picks = [](int, std::int64_t pos, int j) {
+        if (pos == 10) {
+            return std::array{40, 41, 21, 40, 41, 21}.at(j);
+        }
+        return pos == 20 ? std::array{22, 22, 22, 22, 40, 40}.at(j) : 22;
+    };
+    d.run_rows({{0, 10, Mode::Decode}, {1, 20, Mode::Decode}});
+    CHECK(bd.totals().stall_ms == doctest::Approx(6.0));
+    CHECK(rig.step->counters(0).stall_ms == doctest::Approx(4.5));
+    CHECK(rig.step->counters(1).stall_ms == doctest::Approx(1.5));
+    // No waiting pick: by rows, Session 0's one and Session 1's three.
+    d.run_rows({{0, 11, Mode::Decode}, {1, 21, Mode::Decode}, {1, 22, Mode::Decode}, {1, 23, Mode::Decode}});
+    CHECK(bd.totals().stall_ms == doctest::Approx(12.0));
+    CHECK(rig.step->counters(0).stall_ms == doctest::Approx(4.5 + 1.5));
+    CHECK(rig.step->counters(1).stall_ms == doctest::Approx(1.5 + 4.5));
+    CHECK(rig.step->counters().stall_ms == doctest::Approx(bd.totals().stall_ms));
+}
+
+TEST_CASE("MOE miss: demand_offline_bytes counts a decode step's distinct Offline Experts in whole pages") {
+    ttiom::perf::Breakdown bd({.timed = false});
+    HostRig rig({12, 2}, {12, 2}, ttiom::MoeOptions{.breakdown = &bd});
+    rig.world.slot = [](int layer, int) { return layer == 39 ? -1 : 0; };
+    rig.world.host_fill_loads = loads({{39, 21}});
+    rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
+    rig.prepare();
+    rig.land_fill(1, [](const ttiom::FileRange&) { return true; });  // 21 stays loading: joined, not counted
+    Driver d = rig.driver();
+    d.picks = [](int, std::int64_t pos, int j) {
+        return pos % 2 == 0 ? std::array{40, 41, 21, 40, 41, 21}.at(j) : std::array{41, 21, 40, 41, 21, 40}.at(j);
+    };
+    d.run(Mode::Decode, 0, 32);  // 32 rows, one read each of 40 and 41
+    CHECK(bd.totals().demand_offline_bytes == 4096 + 8192);
+    CHECK(bd.totals().demand_bytes == bd.totals().demand_offline_bytes);
+    // A chunk step's Offline Experts are the stream's, not counted here.
+    const ttiom::perf::Totals before = bd.totals();
+    d.picks = [](int, std::int64_t, int j) { return 50 + j; };
+    d.run(Mode::Prefill, 0, kChunk);
+    CHECK((bd.totals() - before).demand_offline_bytes == 0);
+    CHECK((bd.totals() - before).stream_offline_bytes > 0);
+}
+
+TEST_CASE("MOE miss: 32 Sessions' decode rows read each distinct Offline Expert once and join a loading one once") {
+    ttiom::perf::Breakdown bd({.timed = false, .now = &fake_now});
+    HostRig rig({12, 2}, {12, 2}, ttiom::MoeOptions{.breakdown = &bd});
+    rig.world.now = [] { return g_now; };
+    rig.world.host_fill_loads = loads({{0, 21}, {39, 21}});  // loading at layers 0 and 39, Offline elsewhere
+    rig.world.on_cold_wait = [&rig](int) {
+        rig.complete_demands();
+        g_now += std::chrono::milliseconds(10);
+    };
+    rig.world.resident_done = [](const ttiom::host::JobTimes& t) { return t.start + std::chrono::milliseconds(4); };
+    rig.prepare();
+    rig.land_fill(2, [](const ttiom::FileRange&) { return true; });  // both stay loading
+    Driver d = rig.driver();
+    // Session s's row (at 100 + s) picks 21, then 5 of the 10 Offline Experts 200 .. 209 by its position: each of
+    // them is picked by 16 Sessions, 21 by all 32 (joined at layers 0 and 39, read once at the others).
+    d.picks = [](int, std::int64_t pos, int j) { return j == 0 ? 21 : 200 + static_cast<int>((pos + j) % 10); };
+    std::vector<Row> rows;
+    for (int s = 0; s < 32; ++s) {
+        rows.push_back({s, 100 + s, Mode::Decode});
+    }
+    const std::size_t raised = rig.reads.raised().size();
+    d.run_rows(rows);
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        const std::string L = std::to_string(l) + " ";
+        for (int e = 200; e < 210; ++e) {
+            CHECK(rig.world.count("lease " + L + std::to_string(e)) == 1);
+            CHECK(rig.world.count("demand " + L + std::to_string(e)) == 1);
+        }
+        CHECK(rig.world.count("demand " + L + "21") == 1);  // one join, or one read, for its 32 picks
+        CHECK(rig.world.count("lease " + L + "21") == (l == 0 || l == 39 ? 0 : 1));
+    }
+    CHECK(rig.submits(ByteClass::demand) == (10 * kLayers) + (kLayers - 2));  // the joins submit nothing
+    CHECK(rig.reads.raised().size() > raised);                                // they raise the fill's reads
+    // Per-Session counters sum to the step's; the stall (6 ms a layer) is split evenly: 6 waiting picks each.
+    const ttiom::MoeCounters all = rig.step->counters();
+    ttiom::MoeCounters sum;
+    for (int s = 0; s < 32; ++s) {
+        CAPTURE(s);
+        const ttiom::MoeCounters c = rig.step->counters(s);
+        CHECK(c.offline_picks == (5 * kLayers) + (kLayers - 2));
+        CHECK(c.host_picks == 2);
+        CHECK(c.stall_ms == doctest::Approx(6.0 * kLayers / 32));
+        sum.routed_picks += c.routed_picks;
+        sum.hot_picks += c.hot_picks;
+        sum.host_picks += c.host_picks;
+        sum.offline_picks += c.offline_picks;
+        sum.skipped_picks += c.skipped_picks;
+        sum.substituted_picks += c.substituted_picks;
+        sum.stall_ms += c.stall_ms;
+    }
+    CHECK(sum.routed_picks == all.routed_picks);
+    CHECK(sum.hot_picks == all.hot_picks);
+    CHECK(sum.host_picks == all.host_picks);
+    CHECK(sum.offline_picks == all.offline_picks);
+    CHECK(sum.skipped_picks == all.skipped_picks);
+    CHECK(sum.substituted_picks == all.substituted_picks);
+    CHECK(sum.stall_ms == doctest::Approx(all.stall_ms));
+    CHECK(all.stall_ms == doctest::Approx(bd.totals().stall_ms));
+    CHECK(bd.totals().stall_ms == doctest::Approx(6.0 * kLayers));
+    CHECK(bd.totals().demand_offline_bytes == bd.totals().demand_bytes);  // no wave, no re-read
+}
+
+TEST_CASE("MOE miss: a step of three Sessions' decode row, score window and short-prompt part: tags and transients") {
+    HostRig rig({64, 2}, {64, 2});  // no layer's slot reused by a later one
+    rig.world.slot = [](int, int e) { return e == 10 ? 0 : -1; };
+    rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
+    rig.prepare();
+    Driver d = rig.driver();
+    // The prompt rows (positions 0 .. 14) alone pick the Offline 300; every other pick is the Hot 10.
+    d.picks = [](int, std::int64_t pos, int j) { return pos < 15 && j == 0 ? 300 : 10; };
+    std::vector<Row> rows{{0, 50, Mode::Decode}};
+    for (int i = 0; i < 16; ++i) {
+        rows.push_back({1, 100 + i, Mode::Score});
+    }
+    for (int i = 0; i < 15; ++i) {
+        rows.push_back({2, i, Mode::Prefill});
+    }
+    rig.step->reset(2);
+    d.run_rows(rows);
+    std::vector<std::uint32_t> sessions(1, 1);  // request numbers by first appearance: Sessions 0, 1, 2 take 1, 2, 3
+    sessions.resize(17, 2);
+    sessions.resize(32, 3);
+    std::vector<ttiom::placement::Phase> phases(1, ttiom::placement::Phase::decode);
+    phases.resize(17, ttiom::placement::Phase::score);
+    phases.resize(32, ttiom::placement::Phase::prefill);
+    std::vector<std::uint64_t> positions;
+    for (const Row& r : rows) {
+        positions.push_back(static_cast<std::uint64_t>(r.pos));
+    }
+    REQUIRE(rig.policy->observed.size() == kLayers);
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        const ObservedStep& o = observed(rig, 0, l);
+        CHECK(o.tokens == 32);  // a 32-row step: tiered's decode_rows rule (no chunk-step marker)
+        CHECK(o.sessions == sessions);
+        CHECK(o.phases == phases);
+        CHECK(o.positions == positions);
+    }
+    // One tick, whose transients hold the prompt row's Offline pick at every layer.
+    REQUIRE(rig.policy->ticks.size() == 1);
+    const auto& transients = rig.policy->ticks[0].transients;
+    CHECK(transients.size() == kLayers);
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        CHECK(std::any_of(transients.begin(), transients.end(), [l](const ttiom::placement::ExpertRef& t) {
+            return t.layer == l && t.expert == 300;
+        }));
+    }
+}
+
+TEST_CASE("MOE miss: a step of two Sessions' short-prompt parts makes no tick; its transients linger, then are hits") {
+    HostRig rig({64, 2}, {64, 2});  // no layer's slot reused by a later one
+    rig.world.slot = [](int, int e) { return e == 10 ? 0 : -1; };
+    rig.world.on_cold_wait = [&rig](int) { rig.complete_demands(); };
+    rig.prepare();
+    Driver d = rig.driver();
+    d.picks = [](int, std::int64_t pos, int j) { return pos <= 16 && j == 0 ? 300 : 10; };  // the prompts, and row 16
+    std::vector<Row> rows;
+    for (int s = 0; s < 2; ++s) {
+        for (int i = 0; i < 16; ++i) {
+            rows.push_back({s, i, Mode::Prefill});
+        }
+    }
+    d.run_rows(rows);
+    CHECK(rig.world.count("tick") == 0);
+    CHECK(rig.cache->transients().empty());  // released at the end
+    for (int l = 0; l < kLayers; ++l) {
+        CAPTURE(l);
+        const ttiom::HostSlot s = ttiom::test::hostcache::must(rig.cache->find(l, 300));
+        CHECK(rig.cache->state(s) == State::free);  // lingering
+    }
+    const std::size_t reads = rig.submits(ByteClass::demand);
+    CHECK(reads == kLayers);  // one read per layer for both Sessions' picks
+    rig.world.log.clear();
+    d.run_rows({{0, 16, Mode::Decode}, {1, 16, Mode::Decode}});
+    CHECK(rig.submits(ByteClass::demand) == reads);  // taken back, no read
+    CHECK(with(rig.world.log, "touch").size() == kLayers);
+    CHECK(rig.world.count("tick") == 1);
 }
 
 TEST_CASE(

@@ -755,6 +755,7 @@ void Running::final(
         return;
     }
     Counters stats{};
+    double own_stall_ms = 0;
     if (reached_) {
         const Counters now = backend.counters();  // one read: the remainder and stats agree exactly
         stats = now - before_;
@@ -769,6 +770,7 @@ void Running::final(
         stats.offline_picks = own.offline_picks;
         stats.skipped_picks = own.skipped_picks;
         stats.substituted_picks = own.substituted_picks;
+        own_stall_ms = own.stall_ms;
     }
     protocol::FinalEvent f = final_event(
         request.id,
@@ -778,7 +780,8 @@ void Running::final(
         state_.reported_seed(request.sampling.seed),
         state_.reproducible,
         timings,
-        stats);
+        stats,
+        own_stall_ms);
     f.positions = positions;
     f.stop_text = std::move(stop_text);
     f.error = std::move(error);

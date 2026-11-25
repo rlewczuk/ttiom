@@ -138,6 +138,8 @@ struct Totals {
     double demand_read_ms = 0;             // Σ their read_ms
     LatencyHistogram demand_ms;            // their latencies, queue_ms + read_ms each
     LatencyHistogram demand_ms_uploading;  // the same, of the reads submitted during an upload (SHARED-LINK)
+    // Steps of at most decode_rows rows: Σ per layer the distinct Offline Experts' records, in whole 4 KiB pages.
+    std::uint64_t demand_offline_bytes = 0;
     // Chunk steps' stream (PREFILL-STREAM, docs/architecture.md § 10.7); its reads are in demand_* too.
     std::uint64_t stream_reads = 0;  // stream reads
     std::uint64_t stream_bytes = 0;  // their bytes
@@ -177,6 +179,7 @@ inline Totals operator-(const Totals& a, const Totals& b) {
     d.demand_read_ms = a.demand_read_ms - b.demand_read_ms;
     d.demand_ms = a.demand_ms - b.demand_ms;
     d.demand_ms_uploading = a.demand_ms_uploading - b.demand_ms_uploading;
+    d.demand_offline_bytes = a.demand_offline_bytes - b.demand_offline_bytes;
     d.stream_reads = a.stream_reads - b.stream_reads;
     d.stream_bytes = a.stream_bytes - b.stream_bytes;
     d.stream_offline_bytes = a.stream_offline_bytes - b.stream_offline_bytes;
@@ -205,6 +208,7 @@ inline Totals operator+(const Totals& a, const Totals& b) {
     s.demand_read_ms = a.demand_read_ms + b.demand_read_ms;
     s.demand_ms = a.demand_ms + b.demand_ms;
     s.demand_ms_uploading = a.demand_ms_uploading + b.demand_ms_uploading;
+    s.demand_offline_bytes = a.demand_offline_bytes + b.demand_offline_bytes;
     s.stream_reads = a.stream_reads + b.stream_reads;
     s.stream_bytes = a.stream_bytes + b.stream_bytes;
     s.stream_offline_bytes = a.stream_offline_bytes + b.stream_offline_bytes;
@@ -335,6 +339,8 @@ public:
             totals_.demand_ms_uploading.add(queue_ms + read_ms);
         }
     }
+    // One layer's distinct Offline Experts of a step of at most decode_rows rows, in whole pages.
+    void demand_offline(std::uint64_t bytes) { totals_.demand_offline_bytes += bytes; }
     // One chunk-step layer's stream.
     struct StreamLayer {
         std::uint64_t reads = 0, bytes = 0, offline_bytes = 0, joins = 0;
@@ -445,6 +451,11 @@ inline void count_demand_read(
     Breakdown* b, std::uint64_t bytes, double queue_ms, double read_ms, bool during_upload = false) {
     if (b != nullptr) {
         b->demand_read(bytes, queue_ms, read_ms, during_upload);
+    }
+}
+inline void count_demand_offline(Breakdown* b, std::uint64_t bytes) {
+    if (b != nullptr) {
+        b->demand_offline(bytes);
     }
 }
 inline void count_stream(Breakdown* b, const Breakdown::StreamLayer& s) {

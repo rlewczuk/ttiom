@@ -283,6 +283,31 @@ A Prefill Sweep (`prefill.sweep_tokens`, `docs/architecture.md` § 3.2) runs one
 - The default `step_timeout_ms` (120 s) held through (f)'s 295 s sweep.
 - Reports: `$TTIOM_DATA_DIR/eval/layer-major-sweep-run{e,f,dp,g,h}-20261125-*`.
 
+## 32 Sessions (`ttiom-eval batch-speed`)
+
+`python/src/ttiom/eval/batch.py`: 1, 8 and 32 Sessions on one engine each (`docs/architecture.md` § 8.2), the committed prompts cut to 512 ids, all written at once, greedy with `ignore_eos`. Options beside the common ones (`--cap-gib`, `--cores`, `--set`, `--cold`, `--timeout`, `--fake`):
+
+- `--sessions N[,N…]`: a subset of 1, 8, 32 (default all), run in that order.
+- `--tokens T`: each request's `max_tokens` (default 1,024); every request must end `length` with T tokens, and each Session needs max(1, 128 · T ÷ 1,024) tokens in W.
+
+W runs from the last Session's first token to the first `final`. Columns per configuration: aggregate tok/s (W's tokens ÷ its length), the per-Session median tok/s, decode ms p10/p50/p90/p99 (the tokens' `ms` in W, pooled), `chunk_stall_ms_p99`, TTFT p50 and max, `kv_mib`, `cache_slots`, the Hot share and the SSD columns below. `chunk_stall_ms_p99` is the decode stall across streamed chunks: the p99 of every Session's token intervals after its first that end at or before W's start, while later Sessions still prefill (each holds another Session's prefill call, § 8.2.5 rule 1); null at one Session. The telemetry table (§ Telemetry, pooled) gives the per-tier pick shares. Its `*_ssd_*_bytes_per_token` fields divide each request's engine-wide bytes since its previous call by its own tokens, so above one Session they also carry the other Sessions' reads (about N times too high at N Sessions) and are not comparable across Session counts.
+
+The SSD columns, from the finals (`stream_figures`) and the `reader` diag:
+
+- `ssd_bytes_per_token` (SSD MB/token): the reader's bytes of every class over the longest-lived request's lifetime (`stats.ssd_*_bytes`; every request is admitted at once, so it spans the run) ÷ all requests' prompt and generated tokens. This is the SSD bytes per token to compare across Session counts.
+- `decode_demand_bytes_per_step`: Σ decode (`demand_bytes` − `stream_bytes`) ÷ Σ decode `steps`, the 32-row steps' demand reads per step (per call, so a shared step counts whole for each of its Sessions).
+- `demand_ratio`, the 32-row steps' read efficiency: Σ decode (`demand_bytes` − `stream_bytes`) ÷ Σ decode `demand_offline_bytes`, 1.00 when each distinct Offline Expert is read once a step; null without Offline bytes. Both counts are per call, unlike the `ssd_*` bytes, which are engine-wide since the request's previous call and so also carry other Sessions' chunk reads.
+- `step_time_ratio`: the mean 32-row step time against the time its demand bytes take at the drives' calibrated aggregate rate (Σ `rate_bps` of the `reader` diag): the mean over the finals of decode (`total_ms` − `other_ms`) ÷ `steps`, divided by the mean of their decode (`demand_bytes` − `stream_bytes`) ÷ `steps` ÷ the rate; null without a calibrated rate (`--fake`). The step time leaves out `other_ms`: a decoding Session's `decode_ms` spans the other Sessions' prefill calls run between its steps, and they land there (in the 64 GB run below, 615.8 s of s0's 616.2 s of decode `other_ms`), so `decode_ms ÷ steps` (1.40× there) is no 32-row step time while Sessions still prefill; without them it is 1.17×.
+
+The capped run (MXFP4 at 64 GB, three Replicas, 16 cores; `tiered`, whose G1 keeps MXFP4 Promotions off the SSD):
+
+```sh
+set -a; . .cswd/machine.env; set +a
+scripts/device-run --device --ram --timeout 7800 -- uv run --project python ttiom-eval batch-speed --sessions 1,32 \
+  --tokens 256 --cap-gib 64 --cores 16 --cold --set host.form=mxfp4 --set placement.policy=tiered \
+  --set reader.replica_dirs="$TTIOM_REPLICA_DIRS" --timeout 7200
+```
+
 ## Server overhead (`ttiom-eval server-speed`)
 
 `python/src/ttiom/eval/server_speed.py` measures what `build/ttiom-server` adds over the engine driven directly over JSONL (`docs/SERVER.md`, `docs/ENGINE-JSONL.md`):

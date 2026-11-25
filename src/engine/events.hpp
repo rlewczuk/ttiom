@@ -28,7 +28,8 @@ protocol::FinalEvent final_event(
     std::uint64_t seed,
     bool reproducible,
     const Timings&,
-    const Counters& stats);
+    const Counters& stats,
+    double own_stall_ms = 0);  // the request's Session's share of its steps' stall (Picks::stall_ms)
 
 Counters operator-(const Counters& a, const Counters& b);  // drives: as drive_delta
 // Per drive index: a's bytes less b's (an entry b lacks counts 0); disk and rate_bps are a's.

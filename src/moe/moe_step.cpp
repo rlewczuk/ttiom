@@ -188,6 +188,8 @@ struct MoeStep::Impl {
         MoeCounters counters;  // since its last reset
     };
     std::array<Session, kSessions> sessions{};
+    // The routed layer's computed waiting Cold picks (Offline or joined) and rows per Session: its stall's shares.
+    std::array<std::uint32_t, kSessions> layer_waits{}, layer_rows{};
     std::uint32_t requests = 0;              // the last request number taken
     std::vector<placement::Result> results;  // since the last tick
     MoeCounters counters;
@@ -822,10 +824,14 @@ struct MoeStep::Impl {
         std::fill(class_leases.begin(), class_leases.end(), 0);
         std::fill(class_out.begin(), class_out.end(), 0);
         std::sort(distinct.begin(), distinct.end());
+        std::uint64_t demand_offline = 0;
         for (const int e : distinct) {
             Split& x = split[static_cast<std::size_t>(e)];
             if (!x.needed || x.tier != placement::Tier::offline) {
                 continue;
+            }
+            if (!chunk && bd() != nullptr) {
+                demand_offline += (host->size(layer, e) + 4095) / 4096 * 4096;  // its read: whole pages
             }
             const std::size_t record = (static_cast<std::size_t>(layer) * dims.experts) + e;
             const std::size_t c = host_budget.record_class.empty() ? 0 : host_budget.record_class.at(record);
@@ -848,6 +854,7 @@ struct MoeStep::Impl {
             ++class_leases[c];
             leased.push_back({.slot = *s, .expert = e});
         }
+        perf::count_demand_offline(bd(), demand_offline);
         plan_layer_waves(layer);
         for (const Read& r : leased) {
             host->demand(r.slot);
@@ -1243,9 +1250,13 @@ struct MoeStep::Impl {
             }
             cold_picks.push_back(p);
         };
+        layer_waits.fill(0);
+        layer_rows.fill(0);
         for (int r = 0; r < in.rows; ++r) {
-            MoeCounters& mine = sessions[static_cast<std::size_t>(row_session[r])].counters;
+            const auto session = static_cast<std::size_t>(row_session[r]);
+            MoeCounters& mine = sessions[session].counters;
             MoeCounters row_n{.routed_picks = static_cast<std::uint64_t>(in.k)};
+            ++layer_rows[session];
             for (int j = 0; j < in.k; ++j) {
                 const std::size_t i = (static_cast<std::size_t>(r) * in.k) + j;
                 const std::int32_t e = in.picks[i];
@@ -1260,6 +1271,7 @@ struct MoeStep::Impl {
                 }
                 if (t[i] != placement::Tier::skipped) {
                     add(r, e, run_weights[i]);
+                    layer_waits[session] += pick_wait[i];
                 } else if (stand_expert[i] >= 0) {
                     add(r, stand_expert[i], stand_weight[i]);
                     ++row_n.substituted_picks;
@@ -1313,6 +1325,23 @@ struct MoeStep::Impl {
         to.offline_picks += n.offline_picks;
         to.skipped_picks += n.skipped_picks;
         to.substituted_picks += n.substituted_picks;
+        to.stall_ms += n.stall_ms;
+    }
+
+    // A layer's stall into counters() and, by layer_waits (by layer_rows without any), each Session's.
+    void count_stall(double ms) {
+        perf::count_stall(bd(), ms);
+        counters.stall_ms += ms;
+        std::uint64_t waits = 0, rows = 0;
+        for (std::size_t s = 0; s < layer_waits.size(); ++s) {
+            waits += layer_waits[s];
+            rows += layer_rows[s];
+        }
+        const auto& by = waits > 0 ? layer_waits : layer_rows;
+        const std::uint64_t n = waits > 0 ? waits : rows;
+        for (std::size_t s = 0; s < layer_waits.size() && n > 0; ++s) {
+            sessions[s].counters.stall_ms += ms * static_cast<double>(by[s]) / static_cast<double>(n);
+        }
     }
 
     // in's rows of x_host to fp32, into the job's input from row in.first_row.
@@ -1444,7 +1473,7 @@ struct MoeStep::Impl {
                 const Clock::time_point returned = bd()->now();
                 const double stall =
                     std::chrono::duration<double, std::milli>(returned - std::max(entered, job.resident_done)).count();
-                perf::count_stall(bd(), std::max(0.0, stall));
+                count_stall(std::max(0.0, stall));
             }
             perf::mark(bd(), in.layer, perf::Event::wait_returned);
             perf::mark(bd(), in.layer, perf::Event::pool_first_task, job.first_task);

@@ -27,8 +27,8 @@ PROMPTS = prompt.DATA / "batch-prompts.json"
 VERSION = "v1"
 COUNT = 32
 CUT = 512  # the prompts' first ids in both reports
-SPEED_TOKENS = 1024
-MIN_WINDOW_TOKENS = 128
+SPEED_TOKENS = 1024  # --tokens' default
+MIN_WINDOW_TOKENS = 128  # at SPEED_TOKENS; min_window_tokens scales it
 # (sessions, per-session context_length): docs/architecture.md § 8.2's TESTS row, 591, 591 and 584 slots.
 SPEED_CONFIGS = ((1, 131072), (8, 16384), (32, 4096))
 QUALITY_CONFIGS = {
@@ -99,6 +99,17 @@ def in_window(t: Timeline, w: tuple[float, float]) -> list[float]:
     return [m for a, m in zip(t.arrivals, t.ms, strict=True) if w[0] < a <= w[1]]
 
 
+def min_window_tokens(tokens: int) -> int:
+    """The least tokens a session must have in W at --tokens tokens: MIN_WINDOW_TOKENS at SPEED_TOKENS, in scale."""
+    return max(1, MIN_WINDOW_TOKENS * tokens // SPEED_TOKENS)
+
+
+def chunk_stall_ms(timelines: list[Timeline], w: tuple[float, float]) -> list[float]:
+    """The `ms` of every session's tokens after its first that arrive at or before W's start: while later sessions
+    still prefill, each such interval holds another session's prefill call (docs/architecture.md § 8.2.5 rule 1)."""
+    return [m for t in timelines for a, m in zip(t.arrivals[1:], t.ms[1:], strict=True) if a <= w[0]]
+
+
 def speed_figures(timelines: list[Timeline], min_tokens: int = MIN_WINDOW_TOKENS) -> dict:
     """batch-speed's figures of one N; a session with fewer than min_tokens tokens in W is a RunError."""
     if any(not t.arrivals for t in timelines):
@@ -109,7 +120,8 @@ def speed_figures(timelines: list[Timeline], min_tokens: int = MIN_WINDOW_TOKENS
         if len(ms) < min_tokens:
             raise RunError(f"session {k}: {len(ms)} tokens in the window, fewer than {min_tokens}")
     all_ms = np.concatenate([np.asarray(ms, np.float64) for ms in per])
-    p10, p50, p90 = (float(x) for x in np.percentile(all_ms, [10, 50, 90]))
+    p10, p50, p90, p99 = (float(x) for x in np.percentile(all_ms, [10, 50, 90, 99]))
+    stall = chunk_stall_ms(timelines, w)
     session_tok_s = [1000 / float(np.median(ms)) for ms in per]
     ttft_ms = [1000 * (t.arrivals[0] - t.written) for t in timelines]
     return {
@@ -118,6 +130,8 @@ def speed_figures(timelines: list[Timeline], min_tokens: int = MIN_WINDOW_TOKENS
         "decode_ms_p10": p10,
         "decode_ms_p50": p50,
         "decode_ms_p90": p90,
+        "decode_ms_p99": p99,
+        "chunk_stall_ms_p99": float(np.percentile(stall, 99)) if stall else None,
         "ttft_ms_p50": float(np.median(ttft_ms)),
         "ttft_ms_max": max(ttft_ms),
         "window_s": w[1] - w[0],
@@ -133,6 +147,45 @@ def hot_share(finals: list[dict]) -> float | None:
     """Σ hot_picks / Σ routed_picks over the finals' stats; None without a routed pick."""
     routed = sum(f["stats"]["routed_picks"] for f in finals)
     return sum(f["stats"]["hot_picks"] for f in finals) / routed if routed else None
+
+
+SSD_CLASSES = ("demand", "promotion", "prefetch", "fill")
+
+
+def reader_rate(events: list[dict]) -> float | None:
+    """The summed calibrated rate_bps of the last `reader` diag's drives; None without one or with a drive uncalibrated
+    (the fake backend has no reader)."""
+    diags = [e["reader"] for e in events if isinstance(e.get("reader"), dict)]
+    rates = [d.get("rate_bps") for d in diags[-1].get("drives", [])] if diags else []
+    return float(sum(rates)) if rates and None not in rates else None
+
+
+def stream_figures(finals: list[dict], rate_bps: float | None) -> dict:
+    """The SSD figures of one N that per-final deltas cannot give (docs/PERF.md § 32 Sessions):
+    - ssd_bytes_per_token: the reader's bytes of every class over the longest-lived request's lifetime (all are
+      admitted at once, so it spans the run) ÷ every request's prompt and generated tokens;
+    - decode_demand_bytes_per_step: Σ (decode demand_bytes − stream_bytes) ÷ Σ decode steps, the 32-row steps' demand
+      reads (a shared step counts whole in each of its Sessions, and once per row in the steps);
+    - demand_ratio: Σ (decode demand_bytes − stream_bytes) ÷ Σ decode demand_offline_bytes (1.00: each distinct
+      Offline Expert read once a step); None without Offline bytes;
+    - step_time_ratio: the mean over the finals of (decode total_ms − other_ms) ÷ steps, against the mean of their
+      (demand_bytes − stream_bytes) ÷ steps ÷ rate_bps. other_ms is left out: it holds the other Sessions' prefill
+      calls run between this Session's steps. None without a rate or demand bytes."""
+    dec = [f["timings"]["breakdown"]["decode"] for f in finals]
+    dec = [x for x in dec if x["steps"]]
+    tokens = sum(f["prompt_tokens"] + f["completion_tokens"] for f in finals)
+    engine_bytes = max(sum(f["stats"][f"ssd_{c}_bytes"] for c in SSD_CLASSES) for f in finals)
+    demand = [x["demand_bytes"] - x["stream_bytes"] for x in dec]
+    offline = sum(x["demand_offline_bytes"] for x in dec)
+    steps = sum(x["steps"] for x in dec)
+    bytes_per_step = float(np.mean([b / x["steps"] for b, x in zip(demand, dec, strict=True)])) if dec else 0.0
+    step_ms = float(np.mean([(x["total_ms"] - x["other_ms"]) / x["steps"] for x in dec])) if dec else 0.0
+    return {
+        "ssd_bytes_per_token": engine_bytes / tokens if tokens else None,
+        "decode_demand_bytes_per_step": sum(demand) / steps if steps else None,
+        "demand_ratio": sum(demand) / offline if offline else None,
+        "step_time_ratio": step_ms / (1000 * bytes_per_step / rate_bps) if rate_bps and bytes_per_step else None,
+    }
 
 
 # --- concurrent requests
@@ -188,27 +241,41 @@ SPEED_KEYS = (
     "decode_ms_p10",
     "decode_ms_p50",
     "decode_ms_p90",
+    "decode_ms_p99",
+    "chunk_stall_ms_p99",
     "ttft_ms_p50",
     "ttft_ms_max",
     "hot_share",
+    "ssd_bytes_per_token",
+    "decode_demand_bytes_per_step",
+    "demand_ratio",
+    "step_time_ratio",
     "window_s",
 )
 
 
 def _speed_table(configs: list[dict]) -> list[str]:
     lines = [
-        "| sessions | context | aggregate tok/s | per-session tok/s (median) | decode ms p10 | p50 | p90 | "
-        "TTFT p50 s | TTFT max s | kv_mib | cache_slots | Hot share |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| sessions | context | aggregate tok/s | per-session tok/s (median) | decode ms p10 | p50 | p90 | p99 | "
+        "chunk stall ms p99 | TTFT p50 s | TTFT max s | kv_mib | cache_slots | Hot share | SSD MB/token | "
+        "decode demand GB/step | demand ratio | step time ratio |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
+
+    def num(v, scale: float = 1.0, digits: int = 1) -> str:
+        return "n/a" if v is None else f"{v / scale:.{digits}f}"
+
     for c in configs:
         r = c["results"]
         hot = "n/a" if r["hot_share"] is None else f"{100 * r['hot_share']:.1f}%"
         lines.append(
             f"| {r['sessions']} | {r['context_length']} | {r['aggregate_tok_s']:.2f} | "
             f"{r['session_tok_s_median']:.2f} | {r['decode_ms_p10']:.1f} | {r['decode_ms_p50']:.1f} | "
-            f"{r['decode_ms_p90']:.1f} | {r['ttft_ms_p50'] / 1000:.1f} | {r['ttft_ms_max'] / 1000:.1f} | "
-            f"{r['kv_mib']:.2f} | {r['cache_slots']} | {hot} |"
+            f"{r['decode_ms_p90']:.1f} | {r['decode_ms_p99']:.1f} | {num(r['chunk_stall_ms_p99'])} | "
+            f"{r['ttft_ms_p50'] / 1000:.1f} | {r['ttft_ms_max'] / 1000:.1f} | "
+            f"{r['kv_mib']:.2f} | {r['cache_slots']} | {hot} | {num(r['ssd_bytes_per_token'], 1e6)} | "
+            f"{num(r['decode_demand_bytes_per_step'], 1e9, 2)} | {num(r['demand_ratio'], digits=3)} | "
+            f"{num(r['step_time_ratio'], digits=3)} |"
         )
     return lines
 
@@ -221,15 +288,16 @@ def run_speed(args: argparse.Namespace) -> int:
         name = f"sessions-{n}"
         with session.engine(name, (("sessions", n), ("context_length", context))) as r:
             requests = [
-                {"tokens": p, "max_tokens": SPEED_TOKENS, "temperature": 0, "ignore_eos": True, "id": f"s{k}"}
+                {"tokens": p, "max_tokens": args.tokens, "temperature": 0, "ignore_eos": True, "id": f"s{k}"}
                 for k, p in enumerate(prompts[:n])
             ]
             timelines = timed_generations(r, requests)
             ready, config = r.engine.ready_event, r.engine.config["config"]
+            rate = reader_rate(r.engine.events)
         for k, t in enumerate(timelines):
-            if t.final["finish_reason"] != "length" or len(t.arrivals) != SPEED_TOKENS:
+            if t.final["finish_reason"] != "length" or len(t.arrivals) != args.tokens:
                 raise RunError(f"{name}: s{k} ended {t.final['finish_reason']} after {len(t.arrivals)} tokens")
-        figures = speed_figures(timelines)
+        figures = speed_figures(timelines, min_window_tokens(args.tokens))
         results = {
             "sessions": n,
             "context_length": context,
@@ -237,6 +305,7 @@ def run_speed(args: argparse.Namespace) -> int:
             "cache_slots": ready["cache_slots"],
             **{k: v for k, v in figures.items() if k != "per_session"},
             "hot_share": hot_share([t.final for t in timelines]),
+            **stream_figures([t.final for t in timelines], rate),
         }
         results = {k: results[k] for k in SPEED_KEYS}
         results["per_session"] = figures["per_session"]
@@ -433,6 +502,17 @@ def sessions_arg(text: str) -> tuple[int, ...]:
     return tuple(n for n in known if n in values)
 
 
+def tokens_arg(text: str) -> int:
+    """--tokens T: an integer ≥ 1."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an integer") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{value} is not at least 1")
+    return value
+
+
 def add_speed_arguments(parser: argparse.ArgumentParser) -> None:
     known = [n for n, _ in SPEED_CONFIGS]
     parser.add_argument(
@@ -441,6 +521,14 @@ def add_speed_arguments(parser: argparse.ArgumentParser) -> None:
         type=sessions_arg,
         default=tuple(known),
         help=f"the configurations to run, in this order: {','.join(map(str, known))} (default all)",
+    )
+    parser.add_argument(
+        "--tokens",
+        metavar="T",
+        type=tokens_arg,
+        default=SPEED_TOKENS,
+        help=f"each request's max_tokens (default {SPEED_TOKENS}); W must hold max(1, {MIN_WINDOW_TOKENS}·T÷"
+        f"{SPEED_TOKENS}) tokens of each session",
     )
 
 

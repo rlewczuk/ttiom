@@ -210,7 +210,8 @@ json check_phase(const json& final_line, const std::string& phase) {
         REQUIRE(p.contains(k));
         CHECK(p.at(k).is_number_unsigned());
     }
-    for (const char* k : {"stream_reads", "stream_bytes", "stream_offline_bytes", "stream_joins"}) {
+    for (const char* k :
+         {"stream_reads", "stream_bytes", "stream_offline_bytes", "stream_joins", "demand_offline_bytes"}) {
         CAPTURE(k);
         CHECK(p.at(k).is_number_unsigned());
     }
@@ -1406,16 +1407,21 @@ TEST_SUITE("requests") {
             void reset(std::int32_t session) override {
                 Forwarding::reset(session);
                 own_calls_.at(static_cast<std::size_t>(session)) = 0;
+                own_stall_.at(static_cast<std::size_t>(session)) = 0;
             }
             void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
                 Forwarding::prefill(session, ids, full_from);
                 ++own_calls_.at(static_cast<std::size_t>(session));
+                own_stall_.at(static_cast<std::size_t>(session)) += prefill_step().stall_ms;
                 bump(prefill_step());
             }
             void window(std::span<const ttiom::engine::Part> parts) override {
                 Forwarding::window(parts);
                 for (const ttiom::engine::Part& p : parts) {  // one part per Session
                     ++own_calls_.at(static_cast<std::size_t>(p.session));
+                    // The step's stall split: alone the whole; shared, Session 0 a quarter and Session 1 the rest.
+                    own_stall_.at(static_cast<std::size_t>(p.session)) +=
+                        window_step().stall_ms * (parts.size() == 1 ? 1.0 : (p.session == 0 ? 0.25 : 0.75));
                 }
                 bump(window_step());
             }
@@ -1441,6 +1447,7 @@ TEST_SUITE("requests") {
                 p.offline_picks = 3 * own;
                 p.skipped_picks = 2 * own;
                 p.substituted_picks = own;
+                p.stall_ms = own_stall_.at(static_cast<std::size_t>(session));
                 p.hot_picks = p.routed_picks - p.host_picks - p.offline_picks;  // ≥ 240 routed per own call
                 return p;
             }
@@ -1469,6 +1476,7 @@ TEST_SUITE("requests") {
                 t.stall_ms = 1.0;
                 t.demand_reads = 1;
                 t.demand_bytes = 4096;
+                t.demand_offline_bytes = 4096;
                 t.demand_queue_ms = 0.25;
                 t.demand_read_ms = 0.75;
                 t.demand_ms.add(1.0);
@@ -1483,6 +1491,7 @@ TEST_SUITE("requests") {
             }
             std::uint64_t calls_ = 1;  // from 1: the totals start non-zero
             std::array<std::uint64_t, 2> own_calls_{};
+            std::array<double, 2> own_stall_{};
             ttiom::perf::Totals extra_ = prefill_step();
         };
 
@@ -1510,7 +1519,7 @@ TEST_SUITE("requests") {
                 32768 * calls};
         };
 
-        const auto check_final = [](const json& f, std::uint64_t calls, double stall) {
+        const auto check_final = [](const json& f, std::uint64_t calls, double stall, double own_stall) {
             const json& st = f.at("stats");
             CHECK(st.at("host_picks") == 7 * calls);
             CHECK(st.at("offline_picks") == 3 * calls);
@@ -1524,6 +1533,7 @@ TEST_SUITE("requests") {
             CHECK(st.at("promotion_bytes") == 65536 * calls);  // lifetime deltas, as promotions
             CHECK(st.at("promotion_upload_ms").get<double>() == doctest::Approx(0.5 * static_cast<double>(calls)));
             CHECK(st.at("stall_ms").get<double>() == doctest::Approx(stall));
+            CHECK(st.at("own_stall_ms").get<double>() == doctest::Approx(own_stall));
         };
         // demand_ms_p50: within 2^(1/64) of the phase's median (sample ceil(n/2)), null without demand reads.
         const auto check_p50 = [](const json& p, std::optional<double> median, const char* key = "demand_ms_p50") {
@@ -1551,6 +1561,7 @@ TEST_SUITE("requests") {
             CHECK(p.at("stall_ms").get<double>() == doctest::Approx(one.stall_ms * static_cast<double>(steps)));
             CHECK(p.at("demand_reads") == one.demand_reads * steps);
             CHECK(p.at("demand_bytes") == one.demand_bytes * steps);
+            CHECK(p.at("demand_offline_bytes") == one.demand_offline_bytes * steps);
             CHECK(
                 p.at("demand_queue_ms").get<double>() ==
                 doctest::Approx(one.demand_queue_ms * static_cast<double>(steps)));
@@ -1560,7 +1571,7 @@ TEST_SUITE("requests") {
         };
 
         const json g = of(out, "final", "g").at(0);
-        check_final(g, 5, (2 * 2.5) + (3 * 1.0));
+        check_final(g, 5, (2 * 2.5) + (3 * 1.0), (2 * 2.5) + (3 * 1.0));       // alone: its own is the steps' whole
         check_counts(check_phase(g, "prefill"), 2, Scripted::prefill_step());  // other_ms = total - Σ parts
         check_counts(check_phase(g, "decode"), 3, Scripted::window_step());
         check_counts(check_phase(g, "score"), 0, Scripted::window_step());
@@ -1575,7 +1586,7 @@ TEST_SUITE("requests") {
         CHECK(phase_counts(g, "score") == kNoCounts);
 
         const json sc = of(out, "final", "s").at(0);
-        check_final(sc, 2, 2 * 1.0);
+        check_final(sc, 2, 2 * 1.0, 2 * 1.0);
         check_counts(check_phase(sc, "prefill"), 0, Scripted::prefill_step());
         check_counts(check_phase(sc, "score"), 2, Scripted::window_step());
         check_p50(check_phase(sc, "prefill"), std::nullopt);
@@ -1596,10 +1607,12 @@ TEST_SUITE("requests") {
         h2.start(&shared);
         CHECK(h2.join() == 0);
         const Lines out2 = h2.out().lines();
-        for (const auto& [id, prompt] : {std::pair{"a", 3}, std::pair{"b", 2}}) {
+        for (const auto& [id, prompt, share] : {std::tuple{"a", 3, 0.25}, std::tuple{"b", 2, 0.75}}) {
             CAPTURE(id);
             const json f = of(out2, "final", id).at(0);
-            check_final(f, 4, 4 * 1.0);  // the prompt part and 3 decode rows, in 4 windows shared by both
+            // The prompt part and 3 decode rows, in 4 windows shared by both: the whole steps' stall in each, its
+            // own share in own_stall_ms, the two summing to the steps' 4.0.
+            check_final(f, 4, 4 * 1.0, 4 * share);
             check_phase_sums(f, true);
             CHECK(phase_counts(f, "prefill") == expected(prompt, 1, 1));
             CHECK(phase_counts(f, "decode") == expected(3, 3, 3));

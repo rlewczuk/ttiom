@@ -117,6 +117,7 @@ json phase_breakdown(const perf::Totals& t, const PhaseCounts& c, double total_m
     j["demand_ms_p50"] = p50 ? json(*p50) : json(nullptr);
     const std::optional<double> up50 = t.demand_ms_uploading.p50();  // the reads submitted during an upload
     j["demand_ms_p50_uploading"] = up50 ? json(*up50) : json(nullptr);
+    j["demand_offline_bytes"] = t.demand_offline_bytes;  // steps of ≤ 32 rows: their distinct Offline Experts
     j["stream_reads"] = t.stream_reads;  // chunk steps (PREFILL-STREAM); their reads are in demand_* too
     j["stream_bytes"] = t.stream_bytes;
     j["stream_offline_bytes"] = t.stream_offline_bytes;
@@ -143,7 +144,8 @@ protocol::FinalEvent final_event(
     std::uint64_t seed,
     bool reproducible,
     const Timings& t,
-    const Counters& stats) {
+    const Counters& stats,
+    double own_stall_ms) {
     return {
         .id = id,
         .finish_reason = reason,
@@ -184,7 +186,8 @@ protocol::FinalEvent final_event(
             {"ssd_fill_bytes", stats.ssd_fill_bytes},
             {"drives", drives_json(stats.drives, true)},
             // The steps that carried the request's rows (Timings: each step's delta charged to every request in it).
-            {"stall_ms", t.prefill.stall_ms + t.decode.stall_ms + t.score.stall_ms}}};
+            {"stall_ms", t.prefill.stall_ms + t.decode.stall_ms + t.score.stall_ms},
+            {"own_stall_ms", own_stall_ms}}};
 }
 
 }  // namespace ttiom::engine::detail

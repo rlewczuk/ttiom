@@ -378,8 +378,10 @@ void check_forced(
     const Golden& g,
     const std::string& ref_set,
     std::span<const Schedule> schedules,
-    std::span<const int> out_layers) {
+    std::span<const int> out_layers,
+    int step_rows) {
     const std::optional<RefReport> ref = RefReport::open(ref_set, "forced");
+    const std::string rows = step_rows > 0 ? std::format(" (steps of up to {} rows)", step_rows) : "";
     std::vector<ProbeKey> keys{{kTop, "final.x"}};
     for (const int L : out_layers) {
         keys.push_back({L, "out"});
@@ -390,13 +392,16 @@ void check_forced(
         std::array<LogitsAcc, 2> logits{};
         std::array<Acc, 2> final_x{};
         std::map<std::pair<int, bool>, Acc> out;
-        Forced driver(b.stack, b.ref_moe, b.ref_engram, g);
+        Forced driver(b.stack, b.ref_moe, b.ref_engram, g, step_rows);
         driver.run(
             schedule,
             keys,
             [&](const ProbeKey& k, const Probe& p) {
-                // final.x holds the step's rows up to 32, else its last row only (the head's row 0).
-                const std::size_t width = k.point == "final.x" ? kDim : static_cast<std::size_t>(p.values.row_size());
+                // final.x holds the step's rows up to 32, else its last row only (the head's row 0); in a Prefill
+                // Sweep layer 39's `out` holds only the last chunk's rows (the others' reach no output, § 3.2).
+                const std::size_t width = k.point == "final.x" ? kDim
+                                          : k.point == "out"   ? static_cast<std::size_t>(kHc) * kDim
+                                                               : static_cast<std::size_t>(p.values.row_size());
                 const std::size_t n = p.values.data.size() / width;
                 REQUIRE(n <= p.positions.size());
                 const std::size_t skip = p.positions.size() - n;
@@ -429,7 +434,7 @@ void check_forced(
             if (logits[ph].rows == 0) {
                 continue;
             }
-            const std::string what = std::format("{} forced schedule {} {}", g.set(), si, phase_name(decode));
+            const std::string what = std::format("{} forced{} schedule {} {}", g.set(), rows, si, phase_name(decode));
             std::clog << std::format(
                 "{} logits: rows {}, mean KL {:.4e}, top-1 {:.4f}\n",
                 what,
@@ -459,7 +464,7 @@ void check_forced(
         const std::optional<RefLogits> r = ref ? ref->logits(decode) : std::nullopt;
         const double kl_bound = std::max(kKlFloor, 2 * (r ? r->mean_kl : 0.0));
         const double top1_bound = std::min(kTop1Ceiling, 1 - (2 * (1 - (r ? r->top1 : 1.0))));
-        const std::string what = std::format("{} forced {}", g.set(), phase_name(decode));
+        const std::string what = std::format("{} forced{} {}", g.set(), rows, phase_name(decode));
         CAPTURE(what);
         std::clog << std::format(
             "{}: rows {}, mean KL {:.4e} (bound {:.4e}), top-1 {:.4f} (bound {:.4f})",

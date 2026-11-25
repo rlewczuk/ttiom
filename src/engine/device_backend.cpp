@@ -44,6 +44,9 @@ namespace ttiom::engine {
 
 namespace {
 constexpr int kRouterPicks = 6;  // k: moe.skip.substitute_top counts the picks among its alternates
+// The IQ2_XS kernel's scratch a row (src/host/iq2xs_form.cpp, its x quants and windows), which the prefill-window
+// slope holds at R and its scratch_bytes does not count: the prefill-sweep entry's per-row part past R (§ 10.8).
+constexpr std::uint64_t kIq2xsSweepRowScratch = 21'912;
 }  // namespace
 
 DeviceParams device_params(const Config& c) {
@@ -66,6 +69,9 @@ DeviceParams device_params(const Config& c) {
     p.cap_mib = c.memory_cap_mib();
     if (const auto& s = c.value("prefill.stream_slots"); !s.is_string()) {
         p.stream_slots = s.get<int>();
+    }
+    if (const auto& s = c.value("prefill.sweep_tokens"); !s.is_string()) {
+        p.sweep_tokens = s.get<int>();
     }
     p.cache.budget_mib = c.cache_budget_mib();
     p.cache.reserve_mib = static_cast<std::uint64_t>(c.get_int("cache.reserve_mib"));
@@ -156,6 +162,7 @@ LedgerInputs ledger_inputs(
         .experts = static_cast<std::uint16_t>(experts),
         .slot_bytes = std::move(slot_bytes),
         .host_form_scratch = form.scratch_bytes(p.dense.chunk_tokens),
+        .sweep_row_scratch = p.host_form == host::FormKind::iq2_xs ? kIq2xsSweepRowScratch : 0,
         .reserve_floor = static_cast<std::uint32_t>(floor),
         .copies_feed_promotions = form.slots_hold_coded_form()};
 }
@@ -312,9 +319,10 @@ public:
     void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
         check_session(session);
         check_feed(session, ids, "prefill");
-        if (ids.size() > static_cast<std::size_t>(p_.dense.chunk_tokens)) {
+        if (ids.size() > static_cast<std::size_t>(dense::sweep_rows(p_.dense))) {
             throw std::invalid_argument(
-                "prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than prefill.chunk_tokens");
+                "prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than prefill.sweep_tokens " +
+                std::to_string(dense::sweep_rows(p_.dense)));
         }
         if (!rows_) {
             stack_->run(dense::Step{
@@ -549,7 +557,8 @@ private:
                 slot_floor_failure(p_.cache.budget_mib, p_.dense.sessions, p_.dense.context_length, kv_mib, slots)) {
             throw DeviceError(*failure);
         }
-        const std::size_t step_rows = std::max<std::size_t>(static_cast<std::size_t>(p_.dense.chunk_tokens), kStepRows);
+        const std::size_t step_rows =
+            std::max<std::size_t>(static_cast<std::size_t>(dense::sweep_rows(p_.dense)), kStepRows);
         if (rows_) {
             row_tokens_.resize(kStepRows);
             row_sessions_.resize(step_rows);
@@ -578,7 +587,8 @@ private:
                 .kv_mib = kv_mib,
                 .cache_slots = total,
                 .sessions = p_.dense.sessions,
-                .chunk_tokens = p_.dense.chunk_tokens};
+                .chunk_tokens = p_.dense.chunk_tokens,
+                .sweep_tokens = dense::sweep_rows(p_.dense)};
         });
     }
 
@@ -603,7 +613,13 @@ private:
     void open_memory() {
         const auto [cap, source] = at_step("memory", [&] { return resolve_cap(p_.cap_mib, read_memory_limits()); });
         try {
-            ledger_ = split_memory(ledger_inputs(p_, cap, source, model_dir(), *form_, *reader_), *profile_);
+            ledger_ = resolve_sweep(
+                p_.sweep_tokens,
+                ledger_inputs(p_, cap, source, model_dir(), *form_, *reader_),
+                [&](int rows) { return form_->scratch_bytes(rows); },
+                *profile_,
+                !(p_.moe.reproducible && p_.dense.sessions > 1));
+            p_.dense.sweep_tokens = ledger_.sweep_tokens;
             p_.moe.stream_slots = resolve_stream_slots(
                 p_.stream_slots,
                 reader_->lanes(static_cast<reader::Pack>(form_->locate(0, 0).file)),

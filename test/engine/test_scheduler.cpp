@@ -82,7 +82,7 @@ Run simulate(std::vector<Sim> sims, ChunkRule rule, std::int32_t sessions) {
             }
             Lane l{.admission = r};
             if (s.fed < s.prompt) {
-                const PromptFeed f = prompt_feed(s.prompt - s.fed, rule.chunk, sessions);
+                const PromptFeed f = prompt_feed(s.prompt - s.fed, std::max(rule.chunk, rule.sweep), sessions);
                 if (f.chunk) {
                     l.chunk = f.rows;
                 } else {
@@ -153,6 +153,7 @@ Sizes alone(std::int64_t p, std::int64_t chunk, std::int32_t sessions) {
 }
 
 constexpr ChunkRule grown{.chunk = 8192, .shared = 2048, .always_shared = false};
+constexpr ChunkRule sweeps{.chunk = 2048, .shared = 2048, .always_shared = false, .sweep = 32768};
 
 }  // namespace
 
@@ -367,5 +368,99 @@ TEST_SUITE("sessions") {
             CHECK(n <= 2048);
         }
         CHECK(mixed.sizes[0] == lone.sizes[0]);
+    }
+
+    TEST_CASE("step choice, sweep rule: a lone prefilling lane takes up to sweep rows a turn, its tail by rule 5") {
+        CHECK(simulate({Sim{.prompt = 32768, .parts = 0}}, sweeps, 1).sizes[0] == Sizes{32768});
+        CHECK(simulate({Sim{.prompt = 40000, .parts = 0}}, sweeps, 1).sizes[0] == Sizes{32768, 7232});
+        CHECK(simulate({Sim{.prompt = 40000, .parts = 0}}, sweeps, 4).sizes[0] == Sizes{32768, 7232});
+        CHECK(simulate({Sim{.prompt = 5000, .parts = 0}}, sweeps, 4).sizes[0] == Sizes{5000});
+        // The tail after a sweep at sessions > 1: <= 32 rows left is a short-prompt part.
+        CHECK(simulate({Sim{.prompt = 32768 + 20, .parts = 0}}, sweeps, 4).sizes[0] == Sizes{32768, -20});
+        CHECK(simulate({Sim{.prompt = 32768 + 20, .parts = 0}}, sweeps, 1).sizes[0] == Sizes{32768, 20});
+    }
+
+    TEST_CASE(
+        "step choice, sweep rule: while another lane has a part ready, turns take the shared size and alternate") {
+        const ChunkRule rule{.chunk = 2048, .shared = 512, .always_shared = false, .sweep = 32768};
+        const Run run = simulate({Sim{.prompt = 40000, .parts = 0}, Sim{.prompt = 1, .parts = 3}}, rule, 4);
+        // The decoding request's prompt part, three 512-row turns each after a 32-row step, then sweeps alone:
+        // 40,000 - 3 × 512 = 32,768 + 5,696.
+        CHECK(run.sizes[0] == Sizes{512, 512, 512, 32768, 5696});
+        CHECK(run.steps == Sizes{-1, 512, -1, 512, -1, 512, -1, 32768, 5696});
+        for (std::size_t k = 0; k < run.steps.size(); ++k) {
+            CAPTURE(k);
+            if (run.ready[k] && run.steps[k] > 0) {
+                CHECK(run.steps[k] <= 512);  // a decode row waits at most one shared-size chunk
+                CHECK(run.steps[k - 1] < 0);
+            }
+        }
+    }
+
+    TEST_CASE("step choice, sweep rule: a part ready during a sweep shrinks the next turn, never that one") {
+        const Run run =
+            simulate({Sim{.prompt = 80000, .parts = 0}, Sim{.prompt = 20, .parts = 2, .from = 2}}, sweeps, 4);
+        REQUIRE(run.steps.size() > 4);
+        CHECK(run.steps[0] == 32768);
+        CHECK(run.steps[1] == 32768);  // chosen at step 1, before the other arrived
+        CHECK(run.steps[2] == -20);
+        CHECK(run.steps[3] == 2048);
+    }
+
+    TEST_CASE("step choice, sweep rule: always_shared never sweeps; sweep = chunk gives the chunk rule's choices") {
+        const ChunkRule reproducible{.chunk = 2048, .shared = 2048, .always_shared = true, .sweep = 32768};
+        const Run lone = simulate({Sim{.prompt = 5000, .parts = 0}}, reproducible, 4);
+        CHECK(lone.sizes[0] == Sizes{2048, 2048, 904});
+        // With sweep = chunk (or unset) every scenario of the chunk rule chooses the same steps.
+        const std::vector<std::vector<Sim>> scenarios = {
+            {Sim{.prompt = 20000, .parts = 0}},
+            {Sim{.prompt = 20000, .parts = 0}, Sim{.prompt = 1, .parts = 3}},
+            {Sim{.prompt = 30000, .parts = 0}, Sim{.prompt = 20, .parts = 2, .from = 2}},
+            {Sim{.prompt = 20000, .parts = 0}, Sim{.prompt = 17000, .parts = 0}},
+            {Sim{.prompt = 8192 + 20, .parts = 0},
+             Sim{.prompt = 0, .parts = 9, .kind = PartKind::score, .part_rows = 16}},
+        };
+        for (std::size_t k = 0; k < scenarios.size(); ++k) {
+            CAPTURE(k);
+            for (const std::int32_t sessions : {1, 4}) {
+                if (sessions == 1 && scenarios[k].size() > 1) {
+                    continue;
+                }
+                ChunkRule same = grown;
+                same.sweep = grown.chunk;
+                CHECK(simulate(scenarios[k], same, sessions).steps == simulate(scenarios[k], grown, sessions).steps);
+            }
+        }
+    }
+
+    TEST_CASE("step choice, sweep rule: two prefilling lanes with nothing ready take sweep turns round-robin") {
+        const Run run = simulate({Sim{.prompt = 40000, .parts = 0}, Sim{.prompt = 34000, .parts = 0}}, sweeps, 4);
+        CHECK(run.steps == Sizes{32768, 32768, 7232, 1232});
+    }
+
+    TEST_CASE("sweep_rows(ModelInfo): a backend that sets only chunk_tokens has no sweep, never a smaller cap") {
+        using ttiom::engine::ModelInfo;
+        using ttiom::engine::sweep_rows;
+        CHECK(
+            sweep_rows(ModelInfo{
+                .vocab = 1,
+                .bos = 0,
+                .eos = 0,
+                .max_context = 1,
+                .kv_mib = 0,
+                .cache_slots = 0,
+                .sessions = 1,
+                .chunk_tokens = 8192}) == 8192);
+        CHECK(
+            sweep_rows(ModelInfo{
+                .vocab = 1,
+                .bos = 0,
+                .eos = 0,
+                .max_context = 1,
+                .kv_mib = 0,
+                .cache_slots = 0,
+                .sessions = 1,
+                .chunk_tokens = 2048,
+                .sweep_tokens = 32768}) == 32768);
     }
 }

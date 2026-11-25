@@ -92,6 +92,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"prefill.chunk_tokens", Kind::integer, 2048, 32, 131072, {}, false, chunk_rule},
         {"prefill.shared_chunk_tokens", Kind::integer, 2048, 32, 131072, {}, false, chunk_rule},
         {"prefill.stream_slots", Kind::budget, "auto", 2},
+        {"prefill.sweep_tokens", Kind::budget, "auto", 32},
         {"threads.step_cpu", Kind::integer, nullptr, 0, 1023},
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
@@ -683,6 +684,28 @@ void Config::finish() {
     shared.value = std::min(shared.value.get<std::int64_t>(), chunk);
     if (Entry& reserve = entries_.at("cache.reserve_mib"); reserve.source == Source::default_value) {
         reserve.value = std::max<std::int64_t>(600, chunk / 8 + 88);
+    }
+    // A set sweep is W whole chunks (docs/architecture.md decision 25); "auto" is resolved at step memory.
+    if (const json& sweep = entries_.at("prefill.sweep_tokens").value; !sweep.is_string()) {
+        const std::int64_t n = sweep.get<std::int64_t>();
+        const std::int64_t context = entries_.at("context_length").value.get<std::int64_t>();
+        if (n < chunk || n % chunk != 0) {
+            throw ConfigError(
+                "prefill.sweep_tokens", std::format("{} is not a multiple of prefill.chunk_tokens {}", n, chunk));
+        }
+        if (n > chunk && chunk <= 32) {
+            throw ConfigError("prefill.sweep_tokens", std::format("{} needs prefill.chunk_tokens over 32", n));
+        }
+        if (n > context) {
+            throw ConfigError("prefill.sweep_tokens", std::format("{} is above context_length {}", n, context));
+        }
+        // Every chunk there has the shared size (docs/architecture.md § 8.2.5), so a sweep's store would serve no call.
+        if (n > chunk && entries_.at("reproducible").value.get<bool>() &&
+            entries_.at("sessions").value.get<std::int64_t>() > 1) {
+            throw ConfigError(
+                "prefill.sweep_tokens",
+                std::format("{}: no Prefill Sweep runs in Reproducible Mode at sessions > 1", n));
+        }
     }
     if (!fake_ && entries_.at("model_dir").value.get<std::string>().empty()) {
         throw ConfigError("model_dir", "empty: give --model-dir, --set model_dir=DIR or TTIOM_MODEL_DIR");

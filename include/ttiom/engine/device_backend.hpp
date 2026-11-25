@@ -45,6 +45,7 @@ struct DeviceParams {
     HostCacheConfig host_cache;    // lock: memory.lock_host_variants; fill_cpus: reader.cpus; the rest set at open
     std::optional<std::uint64_t> cap_mib;  // memory.cap_mib; nullopt: "auto"
     std::optional<int> stream_slots;       // prefill.stream_slots; nullopt: "auto" (moe.stream_slots set at open)
+    std::optional<int> sweep_tokens;       // prefill.sweep_tokens; nullopt: "auto" (dense.sweep_tokens set at open)
     ExpertCacheConfig cache;               // cache.*; warn left empty
     reader::ReaderConfig reader;           // reader.*; warn left empty
     placement::Config placement;           // profile paths resolved
@@ -67,8 +68,8 @@ DeviceParams device_params(const Config&);
 int resolve_stream_slots(std::optional<int> explicit_slots, int lanes, int workers);
 
 // The host memory ledger's inputs (docs/architecture.md § 10.8) from the params, the Coded Pack, the Host Form (slot
-// bytes, scratch at prefill.chunk_tokens) and the reader: reserve floor = max(the lanes of the form's pack +
-// host.cpus, the resolved prefill.stream_slots).
+// bytes, scratch at prefill.chunk_tokens, the per-row sweep scratch of its kind) and the reader: reserve floor =
+// max(the lanes of the form's pack + host.cpus, the resolved prefill.stream_slots). No sweep: resolve_sweep sets it.
 LedgerInputs ledger_inputs(
     const DeviceParams&, std::uint64_t cap, CapSource, const ModelDir&, const host::HostForm&, const reader::Reader&);
 

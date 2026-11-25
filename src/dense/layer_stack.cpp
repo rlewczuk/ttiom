@@ -650,13 +650,7 @@ void Runtime::run_segment(Shape& s, SegmentId id, bool replay) {
         const perf::Scope wait(bd, kind);
         tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
     }
-    const double ms = std::chrono::duration<double, std::milli>(bd->now() - t0).count();
-    perf::SegmentTimes& times = bd->segments();
-    switch (id.kind) {
-        case SegmentId::Kind::A: times.a_ms.at(static_cast<std::size_t>(id.layer)) = ms; break;
-        case SegmentId::Kind::B: times.b_ms.at(static_cast<std::size_t>(id.layer)) = ms; break;
-        case SegmentId::Kind::H: times.h_ms = ms; break;
-    }
+    bd->add_segment(kind, id.layer, std::chrono::duration<double, std::milli>(bd->now() - t0).count());
 }
 
 void Runtime::route_rows(Shape& s, int layer, int rows) {
@@ -751,6 +745,9 @@ void Runtime::sweep(const Step& step, Shape& s, bool ring, int chunk_session) {
         s.buffers.bind_chunk(c);
         chunk = c;
         s.env.rows = cut[static_cast<std::size_t>(c)].rows;
+        if (sink != nullptr) {
+            sink->chunk_begin(cut[static_cast<std::size_t>(c)].first_row);
+        }
     };
     // Chunk c's MoeInput: with picks only after its routing, which the next chunk's overwrites.
     const auto chunk_input = [&](int layer, int c, bool picked) {

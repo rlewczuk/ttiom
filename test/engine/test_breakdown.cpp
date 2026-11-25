@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <vector>
 
 #include "ttiom/perf/breakdown.hpp"
@@ -316,6 +317,26 @@ TEST_SUITE("breakdown") {
         CHECK(records[0].a_ms[3] == 1.25);
         CHECK(records[1].h_ms == 2.0);
         CHECK(b.take_segments().empty());
+    }
+
+    TEST_CASE("sync_segments: two A segments of one layer in one step add up (a Prefill Sweep's chunks)") {
+        Breakdown b(fake(true, true));
+        b.step();
+        b.add_segment(Part::device_a, 5, 1.5);
+        b.add_segment(Part::device_a, 5, 2.25);
+        b.add_segment(Part::device_b, 5, 4.0);
+        b.add_segment(Part::device_h, 40, 0.5);
+        b.step();
+        b.add_segment(Part::device_a, 5, 1.0);
+        const auto records = b.take_segments();
+        REQUIRE(records.size() == 2);
+        CHECK(records[0].a_ms[5] == 3.75);
+        CHECK(records[0].b_ms[5] == 4.0);
+        CHECK(records[0].a_ms[4] == 0.0);
+        CHECK(records[0].h_ms == 0.5);
+        CHECK(records[1].a_ms[5] == 1.0);  // a new step's record starts at 0
+        b.step();
+        CHECK_THROWS_AS(b.add_segment(Part::dispatch, 5, 1.0), std::invalid_argument);
     }
 
     TEST_CASE("layer_events: offsets from the layer's landing, NaN where not reached; no-ops when off") {

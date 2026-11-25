@@ -10,9 +10,9 @@
 
 namespace ttiom::engine::detail {
 
-PromptFeed prompt_feed(std::int64_t left, std::int64_t chunk_tokens, std::int32_t sessions) {
+PromptFeed prompt_feed(std::int64_t left, std::int64_t cap, std::int32_t sessions) {
     if (left > static_cast<std::int64_t>(step_rows) || sessions == 1) {
-        return {.chunk = true, .rows = std::min(left, chunk_tokens)};
+        return {.chunk = true, .rows = std::min(left, cap)};
     }
     return {.chunk = false, .rows = left};
 }
@@ -61,7 +61,8 @@ StepChoice StepChooser::next(std::span<const Lane> lanes) {
             }
         }
         c.chunk = *it;
-        const std::int64_t size = ready.empty() && !rule_.always_shared ? rule_.chunk : rule_.shared;
+        const std::int64_t alone = std::max(rule_.chunk, rule_.sweep);
+        const std::int64_t size = ready.empty() && !rule_.always_shared ? alone : rule_.shared;
         c.rows = std::min(lanes[*it].chunk, size);
         last_chunk_ = lanes[*it].admission;
         last_ = Ran::chunk;

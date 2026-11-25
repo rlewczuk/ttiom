@@ -88,11 +88,12 @@ void write_compressed(LayerStack& stack, const Golden& golden, int source, std::
 // after each step, the cache keys read after the last.
 class Runner {
 public:
-    Runner(LayerStack& stack, RefMoeHook& moe, RefEngramHook& engram, const Golden& golden) :
+    // Prefill steps of up to step_rows (0: the stack's sweep_tokens, the chunk without sweeps; sweeps past R).
+    Runner(LayerStack& stack, RefMoeHook& moe, RefEngramHook& engram, const Golden& golden, int step_rows = 0) :
         stack_(stack), golden_(golden) {
         moe.use(golden);
         engram.use(golden);
-        chunk_tokens_ = moe.chunk_tokens();
+        step_rows_ = step_rows > 0 ? step_rows : moe.sweep_tokens();
     }
 
     EagerMode& mode() { return mode_; }
@@ -111,7 +112,7 @@ public:
                 mode_.probe(k.point, k.layer);
             }
         }
-        const std::vector<Step> steps = to_steps(golden_, schedule, chunk_tokens_);
+        const std::vector<Step> steps = to_steps(golden_, schedule, step_rows_);
         Eager eager(stack_, mode_);
         for (const Step& step : steps) {
             before(step);
@@ -181,7 +182,7 @@ private:
 
     LayerStack& stack_;
     const Golden& golden_;
-    int chunk_tokens_ = 0;
+    int step_rows_ = 0;
     EagerMode mode_;
 };
 
@@ -319,12 +320,12 @@ void PerLayer::run(const Schedule& schedule, std::span<const ProbeKey> keys, con
     runner.run(schedule, keys, sink, before, after);
 }
 
-Forced::Forced(LayerStack& stack, RefMoeHook& moe, RefEngramHook& engram, const Golden& golden) :
-    stack_(stack), moe_(moe), engram_(engram), golden_(golden) {}
+Forced::Forced(LayerStack& stack, RefMoeHook& moe, RefEngramHook& engram, const Golden& golden, int step_rows) :
+    stack_(stack), moe_(moe), engram_(engram), golden_(golden), step_rows_(step_rows) {}
 
 void Forced::run(
     const Schedule& schedule, std::span<const ProbeKey> keys, const ProbeSink& sink, const LogitsSink& on_logits) {
-    Runner runner(stack_, moe_, engram_, golden_);
+    Runner runner(stack_, moe_, engram_, golden_, step_rows_);
     EagerMode& m = runner.mode();
     const auto before = [&](const Step& step) {
         for (int layer = 2; layer < kLayers; ++layer) {

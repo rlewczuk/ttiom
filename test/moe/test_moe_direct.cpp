@@ -537,6 +537,92 @@ std::vector<std::vector<float>> emulate(int layer, const std::vector<Call>& cs) 
     return sums;
 }
 
+// ---- The Prefill Sweep (LAYER-MAJOR-SWEEP): s2's prompt as W = 4 chunks of the R = 64 shape, the last of 8 rows
+
+constexpr int kSweepR = 64;
+constexpr int kSweepTokens = 256;
+
+struct SweepShape {
+    std::vector<ttnn::Tensor> x_fp8;  // one per chunk, as DENSE's store binds them
+    ttnn::Tensor out;
+};
+
+SweepShape& sweep_shape() {
+    static std::unique_ptr<SweepShape> s;
+    if (!s) {
+        s = std::make_unique<SweepShape>();
+        for (int c = 0; c < kSweepTokens / kSweepR; ++c) {
+            s->x_fp8.push_back(device_tensor(ttnn::DataType::BFLOAT16, kSweepR));
+        }
+        s->out = device_tensor(ttnn::DataType::FLOAT32, kSweepR);
+        before_device_close([] { s.reset(); });
+    }
+    return *s;
+}
+
+ttiom::dense::Context sweep_context() {
+    ttiom::dense::Context c = context();
+    c.chunk_tokens = kSweepR;
+    c.sweep_tokens = kSweepTokens;
+    return c;
+}
+
+// The prefill call as one Prefill Sweep at one layer, in LayerStack::run's sweep order (docs/architecture.md § 3.2):
+// each chunk's route, each chunk's hot, one cold, then per chunk cold_sum and combine; out's valid rows in row order.
+std::vector<float> sweep_direct(MoeStep& m, int layer, const Call& c) {
+    SweepShape& sh = sweep_shape();
+    const int W = (c.rows + kSweepR - 1) / kSweepR;
+    REQUIRE(W >= 3);
+    REQUIRE(c.rows % kSweepR != 0);  // a short last chunk
+    const ttiom::dense::Step step = c.step();
+    const auto chunk_in = [&](int ch, bool picked) {
+        const int first = ch * kSweepR, rows = std::min(kSweepR, c.rows - first);
+        const auto at = static_cast<std::size_t>(first);
+        const std::size_t p = picked ? static_cast<std::size_t>(rows) * kK : 0;
+        return ttiom::dense::MoeInput{
+            .step = step,
+            .layer = layer,
+            .rows = rows,
+            .k = kK,
+            .picks = std::span<const std::int32_t>(c.picks).subspan(at * kK, p),
+            .weights = std::span<const float>(c.weights).subspan(at * kK, p),
+            .x_host = [&c, at, rows] { return std::span<const bfloat16>(c.x_bf16).subspan(at * kDim, rows * kDim); },
+            .chunk = ch,
+            .chunks = W,
+            .first_row = first};
+    };
+    for (int ch = 0; ch < W; ++ch) {
+        ttnn::Tensor& t = sh.x_fp8[static_cast<std::size_t>(ch)];
+        std::vector<bfloat16> v(static_cast<std::size_t>(kSweepR) * kDim, bfloat16(0.0F));
+        const std::size_t from = static_cast<std::size_t>(ch) * kSweepR * kDim;
+        const std::size_t n = std::min(v.size(), c.x_fp8.size() - from);
+        for (std::size_t i = 0; i < n; ++i) {
+            v[i] = std::bit_cast<bfloat16>(devexp::float_to_bf16(c.x_fp8[from + i]));
+        }
+        ttnn::copy_to_device(ttnn::Tensor::from_vector(std::move(v), t.tensor_spec()), t);
+    }
+    tt::tt_metal::distributed::Finish(device().mesh_command_queue(0));
+    m.begin(step);
+    for (int ch = 0; ch < W; ++ch) {
+        m.route(chunk_in(ch, true));
+    }
+    for (int ch = 0; ch < W; ++ch) {
+        m.hot({.layer = layer, .x_fp8 = sh.x_fp8[static_cast<std::size_t>(ch)], .chunk = ch});
+    }
+    m.cold(chunk_in(W - 1, true));
+    std::vector<float> out;
+    for (int ch = 0; ch < W; ++ch) {
+        const ttiom::dense::MoeInput in = chunk_in(ch, false);
+        m.cold_sum(in);
+        m.combine({.layer = layer, .x_fp8 = sh.x_fp8[static_cast<std::size_t>(ch)], .chunk = ch}, sh.out);
+        const std::vector<float> rows = valid_rows(sh.out, in.rows);
+        out.insert(out.end(), rows.begin(), rows.end());
+    }
+    m.end(step);
+    m.end_prompt(0);
+    return out;
+}
+
 void report_case(const char* name, const Worst& w, const Times& t, double seconds, const std::string& extra = {}) {
     std::clog << "moe_direct " << name << ": worst rel L2 to the host sum " << w.host << ", Hot share "
               << w.hot_share_min << " - " << w.hot_share_max << extra << "; " << t.text() << "; " << seconds << " s\n";
@@ -735,5 +821,95 @@ TEST_SUITE("model") {
         extra << ", to the golden: device worst " << worst.device << ", emulation worst " << worst.emulation
               << ", largest device - emulation " << worst.margin;
         report_case("all Hot", worst, times, seconds_since(t0), extra.str());
+    }
+
+    // LAYER-MAJOR-SWEEP (docs/architecture.md § 10.7 Accuracy): the prefill call's 200 rows as one Prefill Sweep of
+    // W = 4 chunks at R = 64 (sweep_tokens 256, the last chunk 8 rows), under all Cold and all Hot, each MoeStep with
+    // slots only at its layer. All Cold: against the IQ2_XS host kernel's sum (kHostBound) and REF-ISTA's routed
+    // (the all-Cold case's bounds). All Hot: against the HotExpertFfn sum at the chunk shape 256 (kHostBound), and to
+    // the golden within kGoldenMargin of that sum's own error.
+    TEST_CASE("sweep: s2's prompt as a Prefill Sweep, all Cold and all Hot") {
+        const auto t0 = Clock::now();
+        (void)shapes();
+        (void)sweep_shape();
+        auto hot_ffn = host_hot_ffn(all_hot);
+        double worst_host = 0, worst_ref = 0, least_pcc = 1, worst_margin = -1e9;
+        for (const int layer : layers()) {
+            CAPTURE(layer);
+            const Call& c = calls(layer).back();
+            REQUIRE(c.mode == Mode::Prefill);
+            const std::size_t n = static_cast<std::size_t>(c.rows) * kDim;
+            {  // all Cold
+                auto k = forced_kit(layer, all_cold(layer));
+                MoeStep& m = k->step();
+                m.prepare(sweep_context());
+                m.load_initial_experts(true);
+                const std::vector<float> got = sweep_direct(m, layer, c);
+                std::vector<ColdPick> picks;
+                for (int r = 0; r < c.rows; ++r) {
+                    for (int j = 0; j < kK; ++j) {
+                        const std::size_t i = (static_cast<std::size_t>(r) * kK) + j;
+                        REQUIRE(m.cache().slot(layer, c.picks[i]) < 0);
+                        picks.push_back(
+                            {.row = r,
+                             .expert = c.picks[i],
+                             .weight = c.weights[i],
+                             .record = k->record(layer, c.picks[i])});
+                    }
+                }
+                const std::unique_ptr<ttiom::host::HostKernel> cold = k->form().make_kernel(k->pool(), kChunk);
+                std::vector<float> y(n);
+                cold->start(layer, c.x, c.rows, picks, y, -1, ttiom::host::WaveReads{});
+                cold->wait();
+                const double host = rel_l2(got, y);
+                const auto dump = ttiom::test::RefDump::open(dump_path(layer));
+                const auto routed = dump.data<float>("routed");
+                const std::vector<float> want(routed.begin(), routed.begin() + static_cast<std::ptrdiff_t>(n));
+                const double l2 = rel_l2(got, want), corr = pcc(got, want);
+                std::clog << "moe_direct sweep all Cold, layer " << layer << ": rel L2 to the host sum " << host
+                          << ", to REF-ISTA's routed rel L2 " << l2 << ", PCC " << corr << "\n";
+                CHECK(host <= kHostBound);
+                CHECK(l2 <= 0.10);
+                CHECK(corr >= 0.995);
+                worst_host = std::max(worst_host, host);
+                worst_ref = std::max(worst_ref, l2);
+                least_pcc = std::min(least_pcc, corr);
+            }
+            {  // all Hot
+                auto k = forced_kit(layer, all_hot(layer));
+                MoeStep& m = k->step();
+                m.prepare(sweep_context());
+                m.load_initial_experts(true);
+                const std::vector<float> got = sweep_direct(m, layer, c);
+                std::vector<HotPick> hot;
+                for (int r = 0; r < c.rows; ++r) {
+                    for (int j = 0; j < kK; ++j) {
+                        const std::size_t i = (static_cast<std::size_t>(r) * kK) + j;
+                        const int slot = m.cache().slot(layer, c.picks[i]);
+                        REQUIRE(slot >= 0);
+                        hot.push_back(
+                            {.row = r,
+                             .expert = static_cast<std::int16_t>(c.picks[i]),
+                             .slot = static_cast<std::int16_t>(slot),
+                             .weight = c.weights[i]});
+                    }
+                }
+                write_x(c);
+                Shape& s = shapes().at(c.R);
+                hot_ffn->run(layer, m.cache().slots(layer), s.x_fp8, hot, s.host_hot);
+                const std::vector<float> sum = valid_rows(s.host_hot, c.rows);
+                const std::vector<float> golden = s2().routed_out(layer, c.first, c.rows).data;
+                const double host = rel_l2(got, sum), e_dev = rel_l2(got, golden), e_chunk = rel_l2(sum, golden);
+                std::clog << "moe_direct sweep all Hot, layer " << layer << ": rel L2 to the host sum " << host
+                          << ", to the golden " << e_dev << " (the chunk shape's sum " << e_chunk << ")\n";
+                CHECK(host <= kHostBound);
+                CHECK(e_dev <= e_chunk + kGoldenMargin);
+                worst_host = std::max(worst_host, host);
+                worst_margin = std::max(worst_margin, e_dev - e_chunk);
+            }
+        }
+        std::clog << "moe_direct sweep: worst rel L2 to the host sums " << worst_host << ", all Cold to REF-ISTA worst "
+                  << worst_ref << ", least PCC " << least_pcc << ", all Hot to the golden worst margin " << worst_margin
+                  << "; " << seconds_since(t0) << " s\n";
     }
 }

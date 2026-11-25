@@ -180,6 +180,7 @@ const std::set<std::string> engine_keys = {
     "prefill.chunk_tokens",
     "prefill.shared_chunk_tokens",
     "prefill.stream_slots",
+    "prefill.sweep_tokens",
     "threads.step_cpu",
     "threads.aux_cpus",
     "host.cpus",
@@ -567,6 +568,36 @@ TEST_SUITE("config") {
         CHECK(grown.get_int("cache.reserve_mib") == 1112);
         CHECK(event_of(grown)["source"]["cache.reserve_mib"] == "default");
         CHECK(with_sets({"prefill.chunk_tokens=8192", "cache.reserve_mib=700"}).get_int("cache.reserve_mib") == 700);
+    }
+
+    TEST_CASE("prefill.sweep_tokens: \"auto\" by default; a set int is whole chunks, at most context_length") {
+        CHECK(with_sets({}).value("prefill.sweep_tokens") == "auto");
+        CHECK(with_sets({"prefill.sweep_tokens=8192"}).value("prefill.sweep_tokens") == 8192);
+        CHECK(with_sets({"prefill.sweep_tokens=2048"}).value("prefill.sweep_tokens") == 2048);  // the chunk: no sweep
+        CHECK(
+            with_sets({"prefill.chunk_tokens=8192", "prefill.sweep_tokens=32768"}).value("prefill.sweep_tokens") ==
+            32768);
+        check_names(set_error("prefill.sweep_tokens=3000"), "prefill.sweep_tokens");
+        check_names(set_error("prefill.sweep_tokens=1024"), "prefill.sweep_tokens");  // below the chunk
+        check_names(
+            error_of([] { (void)with_sets({"context_length=8192", "prefill.sweep_tokens=16384"}); }),
+            "prefill.sweep_tokens");
+        CHECK(with_sets({"context_length=8192", "prefill.sweep_tokens=8192"}).value("prefill.sweep_tokens") == 8192);
+        check_names(set_error("prefill.sweep_tokens=\"big\""), "prefill.sweep_tokens");
+        // A sweep runs at the chunk shape, which a 32-row chunk does not have.
+        check_names(
+            error_of([] { (void)with_sets({"prefill.chunk_tokens=32", "prefill.sweep_tokens=64"}); }),
+            "prefill.sweep_tokens");
+        CHECK(with_sets({"prefill.chunk_tokens=32", "prefill.sweep_tokens=32"}).value("prefill.sweep_tokens") == 32);
+        // Reproducible Mode at sessions > 1 runs no sweep, so a store for one is refused; at sessions 1, or the chunk,
+        // it is allowed.
+        check_names(
+            error_of([] { (void)with_sets({"reproducible=true", "sessions=2", "prefill.sweep_tokens=8192"}); }),
+            "prefill.sweep_tokens");
+        CHECK(
+            with_sets({"reproducible=true", "sessions=2", "prefill.sweep_tokens=2048"}).value("prefill.sweep_tokens") ==
+            2048);
+        CHECK(with_sets({"reproducible=true", "prefill.sweep_tokens=8192"}).value("prefill.sweep_tokens") == 8192);
     }
 
     TEST_CASE("moe.skip.*: defaults (off) in the config event; values; out-of-range values name the key") {

@@ -250,6 +250,24 @@ Bound and ratio as in § Streaming prefill. IQ2_XS's compute-bound rate is run (
 - **All resident at 8,192 (8 cores):** IQ2_XS at the default cap opens at `cache.reserve_mib` 1,112 (533 slots) and completes at 62.5 tok/s with the default `step_timeout_ms` (120 s), though its one chunk takes 131.0 s: each layer of a chunk step marks progress (`docs/ENGINE-JSONL.md` § Lifecycle). Before that mark the chunk was `step_timeout` (62.6 tok/s only with `--set step_timeout_ms=300000`). Rerun 2026-11-24, build `341179b`, `/v/data2/tmp/step-watchdog-grown-chunk-runs.sh <worktree>`, load 2.0 → 6.0, I/O `full avg60` 4.4 → 5.9.
 - Reports: `$TTIOM_DATA_DIR/eval/prefill-window-run{a,b,c,d,r}-2026112*`, the all-resident 8,192 runs `prefill-window-runs1-20261123-231209` (300 s timeout) and `step-watchdog-grown-chunk-run-20261124-021229` (default).
 
+## Prefill Sweep (`005-SSD-STREAMING/LAYER-MAJOR-SWEEP`)
+
+A Prefill Sweep (`prefill.sweep_tokens`, `docs/architecture.md` § 3.2) runs one call's W chunks of the R shape layer by layer, so each Offline Expert is read once per sweep instead of once per chunk. Five `ttiom-eval speed` runs as in § Prefill chunk growth (MXFP4, 64 GiB, 8 cores, one 660p `nvme0n1` calibrated at 1.29 GB/s, 257 tokens, the fill waited for, `sessions` 1), 2026-11-25, build stamp `d91072b` (dirty with test-only changes; its `src/`, `include/` and `app/` are those of the Issue's last commit), one device job each, 10.8–18.9 min, in the order f, e, g, h, d′. Load (1-min) 2.5–11.6 and I/O `full avg60` 7.1–13.2 across them, the machine otherwise idle but for another Worker's queued device jobs. `/v/data2/tmp/layer-major-sweep/runs.sh <worktree> [e f dp g h]` runs them, `/v/data2/tmp/layer-major-sweep/read-eff.py <run dir>` computes the figures (the disk bound over the whole prompt: prompt tokens × drive rate ÷ Offline bytes read). Compute-bound = prompt tokens ÷ (prefill wall − `stream_stall_ms`).
+
+| Run | Prompt, chunk, `sweep_tokens` | `cache_slots` | Host Cache GB | Prefill tok/s | TTFT s | Compute-bound tok/s | Disk bound tok/s | demand ÷ Offline bytes | `stream_stall_ms` | Decode tok/s | Peak RSS (cap honoured) |
+|:--|:--|--:|--:|--:|--:|--:|--:|--:|--:|--:|:--|
+| (e) | 32,768, 8,192, 8,192 (no sweep) | 533 | 62.22 | 57.02 | 574.6 | 122.9 | 48.5 | 1.00 (868.9 GB) | 307,999 | 0.55 | 61.4 GiB (yes) |
+| (f) | 32,768, 2,048, "auto" = **32,768** | 588 | 59.98 | **110.89** | 295.5 | 114.1 | 186.9 | 1.00 (225.5 GB) | 8,409 | 0.53 | 61.3 GiB (yes) |
+| (d′) | 8,192, 8,192, 8,192 (no sweep) | 533 | 62.22 | 57.59 | 142.3 | 123.9 | 48.5 | 1.00 (217.4 GB) | 76,133 | 0.57 | 61.4 GiB (yes) |
+| (g) | 8,192, 2,048, "auto" = 32,768 | 588 | 59.98 | 56.97 | 143.8 | 124.4 | 48.0 | 1.00 (219.6 GB) | 77,928 | 0.56 | 61.1 GiB (yes) |
+| (h) | 8,192, 2,048, 8,192 | 777 | 62.79 | 57.54 | 142.4 | 126.1 | 48.6 | 1.00 (216.6 GB) | 77,378 | 0.63 | 61.3 GiB (yes) |
+
+- **32,768 tokens:** the sweep is 0.97 × its compute-bound rate (≥ 0.9), 1.94× the 8,192 chunk, which reads the Offline set 4 times (868.9 GB against 225.5 GB) and stalls 54 % of its wall. The sweep's stall is 2.8 % of its wall; its span gap (wall − Σ stream spans) is 12.4 %, where the drive idles, which includes each layer's segments A before its job starts (`docs/architecture.md` § 10.7, late start). Decode drops to 0.53 tok/s on 588 slots.
+- **8,192 tokens:** the prompt is one chunk at 8,192, so a sweep saves nothing but slots: all three are SSD-bound at 57.0–57.6 tok/s. The 8,192 sweep store keeps 777 slots and decodes at 0.63 tok/s (run (c)'s rate at 824); "auto"'s 32,768-row store keeps 588 (0.56 tok/s).
+- **Against § 10.7's Expected cells:** (f) 110.9 against ≈ 90–105 predicted, 588 and 777 slots against ≈ 589 and ≈ 777; the store costs 236 slots at 32,768 rows. `memory_ledger` shows "auto" at 32,768 in (f) and (g), the sweep's host entries 2.35 GB (`prefill_sweep`) and a Host Form scratch of 1.24 GB (at 32,768 rows), so against chunk 8,192's ledger ((e), (d′)) a Host Cache 2.23 GB smaller (3,190 against 3,309 MXFP4 records resident).
+- The default `step_timeout_ms` (120 s) held through (f)'s 295 s sweep.
+- Reports: `$TTIOM_DATA_DIR/eval/layer-major-sweep-run{e,f,dp,g,h}-20261125-*`.
+
 ## Server overhead (`ttiom-eval server-speed`)
 
 `python/src/ttiom/eval/server_speed.py` measures what `build/ttiom-server` adds over the engine driven directly over JSONL (`docs/SERVER.md`, `docs/ENGINE-JSONL.md`):

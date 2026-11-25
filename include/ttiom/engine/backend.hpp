@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -31,8 +32,14 @@ struct ModelInfo {
     double kv_mib;
     std::uint32_t cache_slots;
     std::int32_t sessions = 1;         // slots served: the `sessions` key
-    std::int64_t chunk_tokens = 2048;  // a prefill chunk's limit: prefill.chunk_tokens
+    std::int64_t chunk_tokens = 2048;  // the chunk shape R: prefill.chunk_tokens
+    // prefill.sweep_tokens resolved, a multiple of chunk_tokens: a call above chunk_tokens is a Prefill Sweep
+    // (docs/architecture.md § 3.2). 0 or chunk_tokens: no sweep. Read through sweep_rows.
+    std::int64_t sweep_tokens = 0;
 };
+
+// A one-session prefill call's limit: max(chunk_tokens, sweep_tokens).
+inline std::int64_t sweep_rows(const ModelInfo& i) { return std::max(i.chunk_tokens, i.sweep_tokens); }
 
 struct Sampling {
     float temperature = 1.0f, top_p = 1.0f;
@@ -121,7 +128,7 @@ public:
     // That session's KV, position, samples and per-session state to 0; no other session changes.
     virtual void reset(std::int32_t session) = 0;
     virtual std::int64_t position(std::int32_t session) const = 0;  // the session's next position
-    // One prefill chunk (1 .. chunk_tokens ids) of one session at its position: one step, no tick.
+    // One prefill chunk (1 .. sweep_tokens ids) of one session at its position: one step, no tick.
     virtual void prefill(std::int32_t session, std::span<const std::int32_t> ids) = 0;
     // The session's prompt of `prompt_tokens` ended, done or cancelled: one prompt tick. FakeBackend makes none on a
     // cancel; DeviceBackend ends the prompt either way, so the cancelled rows never count towards the next

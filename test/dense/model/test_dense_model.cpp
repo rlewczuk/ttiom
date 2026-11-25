@@ -60,9 +60,9 @@ std::deque<Golden> opened(const std::string& set) {
 
 // The golden runs' stack, opened once per process on its first set.
 struct Rig {
-    explicit Rig(const std::string& first_set) :
+    Rig(const std::string& first_set, const ttiom::dense::Config& config) :
         golden(opened(first_set)),
-        stack(testing::open(device(), model_dir(), ttiom::dense::Config{}, moe, &engram, testing::OpenOptions{})),
+        stack(testing::open(device(), model_dir(), config, moe, &engram, testing::OpenOptions{})),
         blocks{
             .stack = *stack,
             .log = log,
@@ -94,11 +94,12 @@ struct Rig {
     Blocks blocks;
 };
 
-Rig& rig(const std::string& first_set) {
+// `config` applies to the first call only: one suite per process.
+Rig& rig(const std::string& first_set, const ttiom::dense::Config& config = {}) {
     static std::unique_ptr<Rig> r;
     if (!r) {
         const Timed t("model open");
-        r = std::make_unique<Rig>(first_set);
+        r = std::make_unique<Rig>(first_set, config);
         before_device_close([] { r.reset(); });
     }
     r->log.calls.clear();
@@ -195,6 +196,29 @@ TEST_SUITE("dense_full_cs1") {
     TEST_CASE("dense_full: cs1") {
         const Timed t("dense_full: cs1");
         golden_set(dense_full(), "cs1", true);
+    }
+}
+
+// LAYER-MAJOR-SWEEP (docs/architecture.md § 10.7 Accuracy): cs1's forced prefill + Decode run on a stack opened at
+// sweep_tokens 4,096 (R 2,048), its 3,800-row prefill once as one W = 2 Prefill Sweep and once as its two chunk steps,
+// each within dense_full's bounds, both printed.
+TEST_SUITE("dense_sweep_cs1") {
+    TEST_CASE("dense_sweep: cs1 forced, a W = 2 Prefill Sweep and its chunk steps") {
+        const Timed t("dense_sweep: cs1");
+        Rig& r = rig("cs1", ttiom::dense::Config{.sweep_tokens = 4'096});
+        REQUIRE(r.ref_moe.sweep_tokens() == 4'096);
+        const Golden& g = r.set("cs1");
+        for (const Run& run : runs_of(dense_full(), "cs1")) {
+            if (run.mode != RefMode::Forced) {
+                continue;
+            }
+            const std::vector<Schedule> prefill_decode{run.schedules.front()};
+            for (const int rows : {4'096, r.ref_moe.chunk_tokens()}) {
+                CAPTURE(rows);
+                check_forced(r.blocks, g, run.ref_set, prefill_decode, stack_layers(), rows);
+                r.log.calls.clear();
+            }
+        }
     }
 }
 

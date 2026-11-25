@@ -129,7 +129,7 @@ public:
     bool reproducible() const;
     void warning(std::string_view code, std::string_view message);
     bool breakdown_timed() const;       // perf.breakdown
-    std::int64_t chunk_tokens() const;  // prefill.chunk_tokens
+    std::int64_t sweep_tokens() const;  // a prompt call's limit: info.sweep_tokens
     std::int32_t sessions() const;      // the sessions key
 
 private:

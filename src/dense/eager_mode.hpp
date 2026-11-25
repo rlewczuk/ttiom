@@ -21,7 +21,9 @@
 
 // The test-only eager mode: probes and overrides at the points RUNTIME and the stages publish, and direct
 // access to the cache.* state. Values are a step's valid rows, row-major; a width flattens the point's
-// trailing dims. All device traffic is on CQ0 and finishes before the call returns.
+// trailing dims. All device traffic is on CQ0 and finishes before the call returns. In a Prefill Sweep a point
+// fires once per chunk: a probe holds each chunk's first read in chunk order, so the step's rows, and an override of
+// the step's rows gives each chunk its own (one of a point's own rows, e.g. the head's last row, as it is).
 namespace ttiom::dense {
 
 // A point whose device form differs from the golden form: an int32 index list through the two functions, or a
@@ -50,6 +52,7 @@ public:
     bool runs_layer(int layer) const override;
     // std::invalid_argument for an override of the wrong size or value kind, or a dtype it cannot convert.
     void at_point(std::string_view name, int layer, ttnn::Tensor&, int rows, const PointMap*) override;
+    void chunk_begin(int first_row) override;
     // Drops the overrides; then std::logic_error naming the required ones no point reached.
     void step_end() override;
 
@@ -67,6 +70,11 @@ private:
     std::map<Key, Override> active_;   // the current run's
     std::map<Key, Values> results_;    // the step's first reads
     std::optional<int> only_layer_;
+    // The step's rows, and in a Prefill Sweep the bound chunk's first row and the (point, chunk) pairs read.
+    std::size_t step_rows_ = 0;
+    bool sweep_ = false;
+    int first_row_ = 0;
+    std::set<std::pair<Key, int>> chunk_reads_;
 };
 
 namespace testing {

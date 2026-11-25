@@ -92,8 +92,14 @@ void check_per_layer(
 // Forced at 40 layers over `schedules`: from each schedule's compare_from, the logits of every step that reads them,
 // pooled per phase over the schedules: mean KL <= max(0.05, 2 × REF's) and top-1 >= min(85 %, 1 − 2 × (1 − REF's)),
 // REF's numbers from `ref_set`'s forced report (CHECKed); final.x and, for `out_layers`, block `out` rel. L2 printed.
+// Prefill steps of up to `step_rows` (Forced's; 0: the stack's sweep_tokens).
 void check_forced(
-    Blocks&, const Golden&, const std::string& ref_set, std::span<const Schedule>, std::span<const int> out_layers);
+    Blocks&,
+    const Golden&,
+    const std::string& ref_set,
+    std::span<const Schedule>,
+    std::span<const int> out_layers,
+    int step_rows = 0);
 
 // A step sequence on `tokens` (positions from 0; the vector outlives the steps): a prefill chunk [0, chunk) (none if
 // 0), then `prefill` rows (none if 0), a Score Window of 16 rows and `decode` Decode steps.

@@ -356,6 +356,18 @@ public:
         return segments_.back();
     }
     std::vector<SegmentTimes> take_segments() { return std::exchange(segments_, {}); }
+    // sync_segments: one segment's device ms (kind device_a, device_b or device_h) added to the current step's
+    // record, so a Prefill Sweep's W segments of a layer sum (docs/architecture.md § 10.7 Counters).
+    void add_segment(Part kind, int layer, double ms) {
+        SegmentTimes& t = segments();
+        const auto l = static_cast<std::size_t>(layer);
+        switch (kind) {
+            case Part::device_a: t.a_ms.at(l) += ms; break;
+            case Part::device_b: t.b_ms.at(l) += ms; break;
+            case Part::device_h: t.h_ms += ms; break;
+            default: throw std::invalid_argument("Breakdown::add_segment: not a device segment part");
+        }
+    }
 
     // Charges its interval to `part`, pausing the enclosing scope's part: no interval counts twice. Time outside
     // every scope is charged to nothing (the engine's other_ms).

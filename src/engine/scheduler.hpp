@@ -18,13 +18,13 @@ namespace ttiom::engine::detail {
 inline constexpr std::size_t step_rows = 32;  // a 32-row step's rows, and a short prompt's at most
 
 // A prompt's next call (rule 5), at each of its turns: with `left` rows still to feed, a chunk of at most `rows`
-// (min(left, chunk_tokens); the chooser may cut it, rule 1) if over 32 rows are left or at sessions = 1 (v1), else
-// its tail as a short-prompt part of `rows` = left.
+// (min(left, cap), cap = the sweep's limit, prefill.sweep_tokens; the chooser may cut it, rule 1) if over 32 rows are
+// left or at sessions = 1 (v1), else its tail as a short-prompt part of `rows` = left.
 struct PromptFeed {
     bool chunk;
     std::int64_t rows;
 };
-PromptFeed prompt_feed(std::int64_t left, std::int64_t chunk_tokens, std::int32_t sessions);
+PromptFeed prompt_feed(std::int64_t left, std::int64_t cap, std::int32_t sessions);
 
 // The lowest free session (rule 3); -1 when every one is used.
 std::int32_t lowest_free(const std::vector<bool>& used);
@@ -53,9 +53,12 @@ struct StepChoice {
 // The chunk sizes (rule 1): a chunk takes at most `chunk` rows (prefill.chunk_tokens) while no other lane has a part
 // ready, else at most `shared` (prefill.shared_chunk_tokens, <= chunk); always at most `shared` when
 // `always_shared` (Reproducible Mode at sessions > 1, so a request's calls stay a function of the configuration).
+// Where it may take `chunk`, a turn may take up to `sweep` rows (prefill.sweep_tokens, a multiple of chunk), a Prefill
+// Sweep when over `chunk`; 0 or `chunk`: no sweep.
 struct ChunkRule {
     std::int64_t chunk, shared;
     bool always_shared;
+    std::int64_t sweep = 0;
 };
 
 // Chooses each next step (rules 1 and 2). Rule 1: while a lane has a part ready and another is prefilling, chunks

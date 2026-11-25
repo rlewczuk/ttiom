@@ -103,6 +103,8 @@ const char* phase_name(HookPhase p) {
         case HookPhase::Cold: return "Cold";
         case HookPhase::Combine: return "Combine";
         case HookPhase::End: return "End";
+        case HookPhase::ColdSum: return "ColdSum";
+        case HookPhase::UploadRows: return "UploadRows";
     }
     return "?";
 }
@@ -193,6 +195,7 @@ void RefMoeHook::use(const Golden& golden) { golden_ = &golden; }
 
 void RefMoeHook::prepare(const Context& ctx) {
     chunk_tokens_ = ctx.chunk_tokens;
+    sweep_tokens_ = ctx.sweep_tokens;
     routed_ = per_shape(ctx, kDim);
 }
 
@@ -200,11 +203,23 @@ void RefMoeHook::only_layers(std::optional<std::set<int>> layers) { only_ = std:
 
 void RefMoeHook::cold(const MoeInput& in) {
     const Golden& g = bound(golden_, "RefMoeHook");
-    if (only_ && !only_->contains(in.layer)) {
+    if (in.chunks > 1 || (only_ && !only_->contains(in.layer))) {
         return;
     }
     write_rows(
         routed_.at(shape_rows(in.rows, chunk_tokens_)), host_, g.routed_out(in.layer, in.step.start_pos, in.rows).data);
+}
+
+void RefMoeHook::cold_sum(const MoeInput& in) {
+    const Golden& g = bound(golden_, "RefMoeHook");
+    if (only_ && !only_->contains(in.layer)) {
+        return;
+    }
+    // A sweep's chunk runs at the chunk shape, however few its rows.
+    write_rows(
+        routed_.at(static_cast<std::uint32_t>(chunk_tokens_)),
+        host_,
+        g.routed_out(in.layer, in.step.start_pos + in.first_row, in.rows).data);
 }
 
 void RefMoeHook::combine(const MoeDeviceInput&, ttnn::Tensor& out) {
@@ -223,6 +238,14 @@ void RefEngramHook::upload(const Step& step, int layer) {
     const int rows = static_cast<int>(step.tokens.size());
     write_rows(
         delta_.at(shape_rows(rows, chunk_tokens_)), host_, engram_contribution(g, layer, step.start_pos, rows).data);
+}
+
+void RefEngramHook::upload_rows(const Step& step, int layer, int first_row, int rows) {
+    const Golden& g = bound(golden_, "RefEngramHook");
+    write_rows(
+        delta_.at(static_cast<std::uint32_t>(chunk_tokens_)),
+        host_,
+        engram_contribution(g, layer, step.start_pos + first_row, rows).data);
 }
 
 void RefEngramHook::add(int, ttnn::Tensor& streams) {
@@ -273,6 +296,13 @@ void RecordingMoeHook::cold(const MoeInput& in) {
     }
 }
 
+void RecordingMoeHook::cold_sum(const MoeInput& in) {
+    log_.calls.push_back(host_call('M', HookPhase::ColdSum, in.layer, in.rows));  // x_host is empty here
+    if (inner_ != nullptr) {
+        inner_->cold_sum(in);
+    }
+}
+
 void RecordingMoeHook::combine(const MoeDeviceInput& in, ttnn::Tensor& out) {
     log_.calls.push_back(device_call('M', HookPhase::Combine, in.layer, rows_of(out), {info(in.x_fp8), info(out)}));
     if (inner_ != nullptr) {
@@ -307,6 +337,13 @@ void RecordingEngramHook::upload(const Step& step, int layer) {
     log_.calls.push_back(host_call('E', HookPhase::Upload, layer, static_cast<int>(step.tokens.size())));
     if (inner_ != nullptr) {
         inner_->upload(step, layer);
+    }
+}
+
+void RecordingEngramHook::upload_rows(const Step& step, int layer, int first_row, int rows) {
+    log_.calls.push_back(host_call('E', HookPhase::UploadRows, layer, rows));
+    if (inner_ != nullptr) {
+        inner_->upload(step, layer, first_row, rows);
     }
 }
 

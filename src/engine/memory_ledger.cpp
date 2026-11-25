@@ -28,6 +28,12 @@ constexpr std::uint64_t kEngramAllowance = 1'000'000'000;
 constexpr std::uint64_t kFixedBuffers = 1'764'500'000 - 4'194'304;
 // "Prefill window buffers": the least-squares slope per chunk row of the locked runs D512L, D1024L, A.
 constexpr std::uint64_t kPrefillPerRow = 170'514;
+// "Prefill sweep buffers": the host bytes a row of a sweep past R that span its chunks, from the code
+// (docs/architecture.md § 10.8): MOE's x and y 2 × 20,480, its per-pick and per-row vectors 413, the LayerStep copies
+// 1,920, ENGRAM's Lookup buffers 24,960, DENSE's step tables 8,232.
+constexpr std::uint64_t kSweepPerRow = 76'485;
+// "auto"'s sweep (decision 25): the Acceptance cell's prompt.
+constexpr int kAutoSweep = 32'768;
 // "Per-Session host state": ≈ 470 kB per Session, 239 B per Session and context token.
 constexpr std::uint64_t kSessionBytes = 470'000;
 constexpr std::uint64_t kSessionTokenBytes = 239;
@@ -114,7 +120,8 @@ nlohmann::json MemoryLedger::event() const {
         {"cap_source", cap_source_name(cap_source)},
         {"entries", std::move(entries_json)},
         {"host_cache", {{"bytes", host.bytes}, {"region", region}, {"classes", std::move(classes)}}},
-        {"anonymous", anonymous()}};
+        {"anonymous", anonymous()},
+        {"sweep_tokens", sweep_tokens}};
 }
 
 MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile& profile) {
@@ -124,10 +131,13 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
     const auto S = static_cast<std::uint64_t>(in.sessions);
     const auto C = static_cast<std::uint64_t>(in.context_length);
     const auto R = static_cast<std::uint64_t>(in.chunk_tokens);
+    const auto sweep = static_cast<std::uint64_t>(std::max(in.sweep_tokens, 0));
+    l.sweep_tokens = std::max(in.sweep_tokens, in.chunk_tokens);
     l.entries = {
         {"engram_allowance", kEngramAllowance, "page_cache"},
         {"fixed_buffers", kFixedBuffers, "anonymous"},
         {"prefill_window", kPrefillPerRow * R, "anonymous"},
+        {"prefill_sweep", sweep > R ? (sweep - R) * (kSweepPerRow + in.sweep_row_scratch) : 0, "anonymous"},
         {"promotion_staging", in.promotion_staging_bytes, "anonymous"},
         {"startup_transient", 0, "anonymous"},  // freed before the Host Cache region is mapped (§ 10.3 decision 7)
         {"session_state", kSessionBytes * S + kSessionTokenBytes * S * C, "anonymous"},
@@ -181,6 +191,47 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
         l.region += std::uint64_t{c.slots} * c.slot_bytes;
     }
     return l;
+}
+
+namespace {
+
+bool every_record_resident(const MemoryLedger& l, const LedgerInputs& in) {
+    std::uint64_t resident = 0;
+    for (const placement::HostClass& c : l.host.classes) {
+        resident += c.slots - c.reserve_floor;
+    }
+    return l.host.classes.empty() || resident >= std::uint64_t{in.layers} * in.experts;
+}
+
+}  // namespace
+
+MemoryLedger resolve_sweep(
+    std::optional<int> set,
+    LedgerInputs in,
+    const std::function<std::uint64_t(int)>& scratch_bytes,
+    const placement::UsageProfile& profile,
+    bool sweeps_run) {
+    const int R = in.chunk_tokens;
+    const auto split_at = [&](int sweep) {
+        in.sweep_tokens = sweep;
+        in.host_form_scratch = scratch_bytes(std::max(R, sweep));
+        return split_memory(in, profile);
+    };
+    if (set) {
+        return split_at(*set);
+    }
+    MemoryLedger without = split_at(R);
+    const auto context = static_cast<int>(std::min<std::int64_t>(in.context_length, kAutoSweep));
+    const int sweep = context / R * R;
+    // A sweep runs at the chunk shape, which a 32-row chunk does not have (LayerStack::open).
+    if (!sweeps_run || R <= 32 || sweep <= R || every_record_resident(without, in)) {
+        return without;
+    }
+    try {
+        return split_at(sweep);
+    } catch (const LedgerFailure&) {
+        return without;  // a cap that starts without sweeps still starts
+    }
 }
 
 }  // namespace ttiom::engine

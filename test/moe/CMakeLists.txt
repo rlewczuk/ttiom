@@ -95,7 +95,9 @@ set_property(TEST moe_device APPEND PROPERTY ENVIRONMENT_MODIFICATION TT_METAL_T
 # emulation 75 s). Kept on the small Host Cache although over 1.2x: most of the growth is the load on the all-Hot
 # emulation, which reads no Host Cache, and KitHost::full would fill ≈ 149 GB per MoeStep (≈ 2 min each, one per layer
 # and placement), slower. Peak RSS 21.8 GB (2026-11-18). Writes nothing but tt-metal's kernel cache and logs; reads
-# the Coded Pack's picked experts and the Host Pack (its Cold picks on demand; record() maps it). Run as its own job:
+# the Coded Pack's picked experts and the Host Pack (its Cold picks on demand; record() maps it). The case "sweep: …"
+# (LAYER-MAJOR-SWEEP) runs the 200-row prompt as a W = 4 Prefill Sweep at R = 64 under all Cold and all Hot: 70 s
+# (load 3.2 -> 4.4, 2026-11-25), its outputs bitwise the host sums. Run as its own job:
 #   scripts/device-run --device --ram --timeout 1350 -- ctest --test-dir build -R '^moe_direct$'
 add_executable(test_moe_direct
         test_moe_direct.cpp

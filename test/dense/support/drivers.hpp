@@ -39,9 +39,9 @@ private:
     ttiom::dense::LayerStack& stack_;
 };
 
-// Schedule::steps(chunk_tokens) as Steps, with tokens from golden.tokens(). Chunk and Rows32 → Prefill, Score16 →
-// Score, Decode → Decode. Logits: All for Score; Last for any other step whose last position ≥ n_tokens − 1; else
-// None. The tokens point into the Golden.
+// Schedule::steps(chunk_tokens) as Steps (chunk_tokens: a Chunk segment's most rows a step), with tokens from
+// golden.tokens(). Chunk and Rows32 → Prefill, Score16 → Score, Decode → Decode. Logits: All for Score; Last for any
+// other step whose last position ≥ n_tokens − 1; else None. The tokens point into the Golden.
 std::vector<ttiom::dense::Step> to_steps(const Golden&, const Schedule&, int chunk_tokens);
 // The attn.topk override: [count, 640] int32, AttnTopk's window (absolute positions) padded with −1 to 128, then its
 // compressed rows (golden order) padded with −1 to 512.
@@ -96,10 +96,10 @@ private:
 
 // All 40 layers chained, the golden attn.topk forced at layers 2–39 where the set holds it (optional overrides).
 // on_logits gets each step's logits whose Step::logits is not None: All with the step's positions, Last with its
-// last.
+// last. Prefill steps of up to `step_rows` rows (0: the stack's sweep_tokens; over R a Prefill Sweep).
 class Forced {
 public:
-    Forced(ttiom::dense::LayerStack&, RefMoeHook&, RefEngramHook&, const Golden&);
+    Forced(ttiom::dense::LayerStack&, RefMoeHook&, RefEngramHook&, const Golden&, int step_rows = 0);
     void run(const Schedule&, std::span<const ProbeKey>, const ProbeSink&, const LogitsSink& on_logits);
 
 private:
@@ -107,6 +107,7 @@ private:
     RefMoeHook& moe_;
     RefEngramHook& engram_;
     const Golden& golden_;
+    int step_rows_;
 };
 
 using ProbeMap = std::map<std::pair<int, std::string>, Probe>;  // rows concatenated in position order

@@ -90,7 +90,7 @@ public:
             case State::prompt: {
                 // The largest chunk it may take now; the loop feeds the rows the chooser gives it.
                 const PromptFeed f =
-                    prompt_feed(static_cast<std::int64_t>(prompt_.size() - fed_), r_.chunk_tokens(), r_.sessions());
+                    prompt_feed(static_cast<std::int64_t>(prompt_.size() - fed_), r_.sweep_tokens(), r_.sessions());
                 return Feed{
                     .chunk = f.chunk,
                     .kind = PartKind::prompt,

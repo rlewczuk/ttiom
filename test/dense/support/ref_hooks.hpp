@@ -50,6 +50,7 @@ class RefMoeHook : public ttiom::dense::MoeHook {
 public:
     void use(const Golden&);                            // the set it injects from; before the first run() on that set
     int chunk_tokens() const { return chunk_tokens_; }  // Context::chunk_tokens, saved by prepare
+    int sweep_tokens() const { return sweep_tokens_; }  // Context::sweep_tokens, saved by prepare
     // fp32 TILE [1,1,R,5120] `routed` for R = decode_rows and chunk_tokens, zero-filled, of moe_out's spec, so that
     // combine's ttnn::copy is a page copy.
     void prepare(const ttiom::dense::Context&) override;
@@ -60,13 +61,16 @@ public:
     // layer. RefEngramHook has none: its add runs at layers 1 and 14 whichever layers run.
     void only_layers(std::optional<std::set<int>>);
     const std::optional<std::set<int>>& only_layers() const { return only_; }
-    // Writes `routed`: valid row r = routed_out(layer, start_pos + r), padding 0.
+    // Writes `routed`: valid row r = routed_out(layer, start_pos + r), padding 0. In a Prefill Sweep (chunks > 1)
+    // nothing: cold_sum writes each chunk's rows.
     void cold(const ttiom::dense::MoeInput&) override;
+    // A sweep's chunk: `routed` of R, valid row r = routed_out(layer, start_pos + first_row + r), padding 0.
+    void cold_sum(const ttiom::dense::MoeInput&) override;
     void combine(const ttiom::dense::MoeDeviceInput&, ttnn::Tensor& out) override;  // ttnn::copy(routed of R, out)
 
 private:
     const Golden* golden_ = nullptr;
-    int chunk_tokens_ = 0;
+    int chunk_tokens_ = 0, sweep_tokens_ = 0;
     std::optional<std::set<int>> only_;
     std::map<std::uint32_t, HostRows> routed_;  // by R
     std::vector<float> host_;                   // the last write's source, alive until the next write
@@ -93,6 +97,10 @@ public:
     void upload(const ttiom::dense::Step&, int layer) override;
     void add(int layer, ttnn::Tensor& streams) override;  // ttnn::add(streams, delta, output = streams)
 
+protected:
+    // A sweep's chunk: `delta` of R, engram_contribution of the Step's rows first_row .. first_row + rows − 1.
+    void upload_rows(const ttiom::dense::Step&, int layer, int first_row, int rows) override;
+
 private:
     const Golden* golden_ = nullptr;
     int chunk_tokens_ = 0;
@@ -104,7 +112,7 @@ private:
 HostTensor<float> engram_contribution(const Golden&, int layer, std::int64_t first, std::int64_t count);
 
 // NOLINTNEXTLINE(performance-enum-size): the Spec's declaration
-enum class HookPhase { Prepare, Begin, Upload, Add, Route, Hot, Cold, Combine, End };
+enum class HookPhase { Prepare, Begin, Upload, Add, Route, Hot, Cold, Combine, End, ColdSum, UploadRows };
 struct TensorInfo {
     ttnn::Shape shape;
     ttnn::DataType dtype;
@@ -136,6 +144,7 @@ public:
     void route(const ttiom::dense::MoeInput&) override;
     void hot(const ttiom::dense::MoeDeviceInput&) override;
     void cold(const ttiom::dense::MoeInput&) override;
+    void cold_sum(const ttiom::dense::MoeInput&) override;  // recorded (layer, rows), forwarded
     void combine(const ttiom::dense::MoeDeviceInput&, ttnn::Tensor& out) override;
 
 private:
@@ -151,6 +160,9 @@ public:
     void end(const ttiom::dense::Step&) override;
     void upload(const ttiom::dense::Step&, int layer) override;
     void add(int layer, ttnn::Tensor& streams) override;
+
+protected:
+    void upload_rows(const ttiom::dense::Step&, int layer, int first_row, int rows) override;  // recorded, forwarded
 
 private:
     CallLog& log_;

@@ -126,8 +126,12 @@ void EagerMode::clear() {
 
 void EagerMode::step_begin(const Step& step) {
     results_.clear();
+    chunk_reads_.clear();
+    sweep_ = false;
+    first_row_ = 0;
     active_ = std::exchange(pending_, {});
     const std::size_t rows = step.tokens.size();
+    step_rows_ = rows;
     for (const auto& [key, o] : active_) {
         const std::size_t n = std::visit([](const auto& v) { return v.size(); }, o.values);
         if (n == 0 || rows == 0 || n % rows != 0) {
@@ -140,9 +144,16 @@ void EagerMode::step_begin(const Step& step) {
 
 bool EagerMode::runs_layer(int layer) const { return !only_layer_ || layer == *only_layer_; }
 
+void EagerMode::chunk_begin(int first_row) {
+    sweep_ = true;
+    first_row_ = first_row;
+}
+
 void EagerMode::at_point(std::string_view name, int layer, ttnn::Tensor& t, int rows, const PointMap* map) {
     const Key key{std::string(name), layer};
-    const bool probing = probes_.contains(key) && !results_.contains(key);  // a probe keeps the first read
+    // A probe keeps the first read, in a sweep the first of each chunk.
+    const bool probing =
+        probes_.contains(key) && (sweep_ ? !chunk_reads_.contains({key, first_row_}) : !results_.contains(key));
     const auto o = active_.find(key);
     if (!probing && o == active_.end()) {
         return;
@@ -168,12 +179,13 @@ void EagerMode::at_point(std::string_view name, int layer, ttnn::Tensor& t, int 
     HostCopy c = HostCopy::read(t);  // one readback serves the probe and the override
 
     if (probing) {
+        Values got;
         if (pitched) {
-            results_.emplace(key, hc::from_columns(std::span(c.floats).first(n), map->golden_width));
+            got = hc::from_columns(std::span(c.floats).first(n), map->golden_width);
         } else if (!c.floats.empty()) {
-            results_.emplace(key, std::vector<float>(c.floats.begin(), c.floats.begin() + valid));
+            got = std::vector<float>(c.floats.begin(), c.floats.begin() + valid);
         } else if (map == nullptr) {
-            results_.emplace(key, std::vector<std::int32_t>(c.ints.begin(), c.ints.begin() + valid));
+            got = std::vector<std::int32_t>(c.ints.begin(), c.ints.begin() + valid);
         } else {
             const auto gw = static_cast<std::size_t>(map->golden_width);
             std::vector<std::int32_t> golden(rows * gw);
@@ -182,31 +194,53 @@ void EagerMode::at_point(std::string_view name, int layer, ttnn::Tensor& t, int 
                     std::span<const std::int32_t>(c.ints).subspan(r * width, width),
                     std::span(golden).subspan(r * gw, gw));
             }
-            results_.emplace(key, std::move(golden));
+            got = std::move(golden);
+        }
+        const auto it = results_.find(key);
+        if (it == results_.end()) {
+            results_.emplace(key, std::move(got));
+        } else {  // a later chunk of a sweep: its rows after the earlier chunks'
+            std::visit(
+                [&](auto& into) {
+                    auto& more = std::get<std::decay_t<decltype(into)>>(got);
+                    into.insert(into.end(), more.begin(), more.end());
+                },
+                it->second);
+        }
+        if (sweep_) {
+            chunk_reads_.insert({key, first_row_});
         }
     }
     if (o == active_.end()) {
         return;
     }
     Override& ov = o->second;
-    const std::size_t expected = static_cast<std::size_t>(rows) * (map != nullptr ? map->golden_width : width);
-    if (const auto* f = std::get_if<std::vector<float>>(&ov.values)) {
+    const std::size_t per_row = map != nullptr ? static_cast<std::size_t>(map->golden_width) : width;
+    const std::size_t expected = static_cast<std::size_t>(rows) * per_row;
+    // In a sweep, an override of the step's rows gives this chunk its rows of it.
+    const std::size_t given = std::visit([](const auto& v) { return v.size(); }, ov.values);
+    const bool slice = sweep_ && given == step_rows_ * per_row && given != expected;
+    const std::size_t from = slice ? static_cast<std::size_t>(first_row_) * per_row : 0;
+    const std::size_t count = slice ? expected : given;
+    if (const auto* all = std::get_if<std::vector<float>>(&ov.values)) {
+        const std::span<const float> f = std::span<const float>(*all).subspan(from, count);
         if (!is_floating(t.dtype())) {
             throw std::invalid_argument("EagerMode: float override of the integer point " + label(name, layer));
         }
-        if (f->size() != expected) {
+        if (f.size() != expected) {
             throw std::invalid_argument(
-                "EagerMode: the override of " + label(name, layer) + " has " + std::to_string(f->size()) +
+                "EagerMode: the override of " + label(name, layer) + " has " + std::to_string(f.size()) +
                 " values, not " + std::to_string(expected));
         }
         if (pitched) {
-            const std::vector<float> wide = hc::to_columns(*f, map->golden_width);
+            const std::vector<float> wide = hc::to_columns(f, map->golden_width);
             std::copy(wide.begin(), wide.end(), c.floats.begin());
         } else {
-            std::copy(f->begin(), f->end(), c.floats.begin());
+            std::copy(f.begin(), f.end(), c.floats.begin());
         }
     } else {
-        const auto& v = std::get<std::vector<std::int32_t>>(ov.values);
+        const std::span<const std::int32_t> v =
+            std::span<const std::int32_t>(std::get<std::vector<std::int32_t>>(ov.values)).subspan(from, count);
         if (!is_integer(t.dtype())) {
             throw std::invalid_argument("EagerMode: int32 override of the floating point " + label(name, layer));
         }
@@ -220,7 +254,7 @@ void EagerMode::at_point(std::string_view name, int layer, ttnn::Tensor& t, int 
         } else {
             const auto gw = static_cast<std::size_t>(map->golden_width);
             for (std::size_t r = 0; r < static_cast<std::size_t>(rows); ++r) {
-                map->from_golden(std::span(v).subspan(r * gw, gw), std::span(c.ints).subspan(r * width, width));
+                map->from_golden(v.subspan(r * gw, gw), std::span(c.ints).subspan(r * width, width));
             }
         }
     }

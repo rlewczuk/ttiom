@@ -52,6 +52,11 @@ std::optional<float> read_markup_logit(const Config& config) {
     return static_cast<float>(v.get<double>());
 }
 
+std::size_t read_sweep_tokens(const Config& config, std::size_t chunk) {
+    const auto& v = config.value("prefill.sweep_tokens");
+    return v.is_string() ? chunk : v.get<std::size_t>();
+}
+
 }  // namespace
 
 FakeBackend::FakeBackend(const Config& config, Notices& notices) :
@@ -70,6 +75,7 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     join_every_ms_(config.get_int("fake.join_every_ms")),
     join_stall_(config.get_bool("fake.join_stall")),
     chunk_(static_cast<std::size_t>(config.get_int("prefill.chunk_tokens"))),
+    sweep_(read_sweep_tokens(config, chunk_)),
     max_context_(config.get_int("context_length")),
     sessions_(static_cast<std::int32_t>(config.get_int("sessions"))),
     profile_writes_(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
@@ -135,7 +141,8 @@ ModelInfo FakeBackend::info() const {
         .kv_mib = 0,
         .cache_slots = 0,
         .sessions = sessions_,
-        .chunk_tokens = static_cast<std::int64_t>(chunk_)};
+        .chunk_tokens = static_cast<std::int64_t>(chunk_),
+        .sweep_tokens = static_cast<std::int64_t>(sweep_)};
 }
 
 void FakeBackend::load_initial_experts(bool wait) {
@@ -285,10 +292,10 @@ void FakeBackend::feed_prompt(Sequence& s, std::uint64_t step) {
 void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> ids) {
     Sequence& s = seq(session);
     check_feed(s, ids);
-    if (ids.size() > chunk_) {
+    if (ids.size() > sweep_) {
         throw std::invalid_argument(
             "FakeBackend::prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than " +
-            std::to_string(chunk_));
+            std::to_string(sweep_));
     }
     const std::uint64_t step = begin_step();
     feed_prompt(s, step);

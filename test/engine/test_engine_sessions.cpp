@@ -502,6 +502,41 @@ TEST_SUITE("sessions") {
         CHECK(rec.prefills[1].chunks == 5);
     }
 
+    TEST_CASE("Prefill Sweep at sessions=2: shared-size chunks while another request decodes, sweeps after") {
+        // A decodes 4 tokens after its 10-token prompt part; B's 40,000-token prompt prefills beside it, with sweeps of
+        // up to 16,384 rows at the 2,048 chunk.
+        const std::vector<std::string> sets{
+            "sessions=2", "prefill.chunk_tokens=2048", "prefill.sweep_tokens=16384", "fake.eos_after=-1"};
+        json a = gen("a", {{"max_tokens", 4}});
+        a["tokens"] = sequence(10);
+        json b = gen("b", {{"max_tokens", 1}});
+        b["tokens"] = sequence(40000, 1);
+        EngineHarness h(sets);
+        const Lines out = serve(h, {a, b});
+        CHECK(of(out, "final", "a").at(0).at("completion_tokens") == 4);
+        CHECK(of(out, "final", "b").at(0).at("prompt_tokens") == 40000);
+        const auto rec = h.fake().record();
+        std::vector<std::uint64_t> a_steps;
+        for (const auto& w : rec.windows) {
+            if (w.session == 0) {
+                a_steps.push_back(w.step);
+            }
+        }
+        // A's decode rows never wait behind more than one call: windows and shared-size chunks alternate.
+        CHECK(a_steps == std::vector<std::uint64_t>{0, 2, 4, 6});
+        std::vector<std::size_t> lengths;
+        for (const auto& c : rec.chunks) {
+            REQUIRE(c.session == 1);
+            CAPTURE(c.step);
+            CHECK((c.step > a_steps.back() || c.length <= 2048));
+            lengths.push_back(c.length);
+        }
+        // 3 × 2,048 while A decodes, then 33,856 alone: two sweeps of 16,384 and the 1,088-row tail.
+        CHECK(lengths == std::vector<std::size_t>{2048, 2048, 2048, 16384, 16384, 1088});
+        REQUIRE(rec.prefills.size() == 2);
+        CHECK(rec.prefills[1].chunks == 6);
+    }
+
     TEST_CASE("score with generates at sessions=4: pos 0-198 in order, values and ids equal alone") {
         const std::vector<std::string> sets{"sessions=4", "fake.eos_after=-1", "prefill.chunk_tokens=32"};
         const json score{{"type", "score"}, {"id", "s"}, {"tokens", sequence(200, 9)}};

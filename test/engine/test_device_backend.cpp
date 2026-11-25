@@ -376,6 +376,22 @@ TEST_SUITE("device") {
         }
     }
 
+    TEST_CASE("ledger_inputs: the per-row sweep scratch by host.form, IQ2_XS 21,912 B, MXFP4 0 (in scratch_bytes)") {
+        const ModelDir dir = open_fixture("model");
+        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs);  // the fixture's form
+        const ttiom::reader::Reader reader(dir, {});
+        for (const auto& [form_key, row] :
+             {std::pair{"host.form=iq2_xs", std::uint64_t{21'912}}, std::pair{"host.form=mxfp4", std::uint64_t{0}}}) {
+            CAPTURE(form_key);
+            const DeviceParams p = device_params(with_sets({"model_dir=/m", form_key}));
+            CHECK(
+                ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir, *form, reader)
+                    .sweep_row_scratch == row);
+        }
+        CHECK_FALSE(device_params(with_sets({"model_dir=/m"})).sweep_tokens.has_value());
+        CHECK(device_params(with_sets({"model_dir=/m", "prefill.sweep_tokens=8192"})).sweep_tokens == 8192);
+    }
+
     TEST_CASE("resolve_stream_slots: \"auto\" is reader lanes + Cold Expert workers; an explicit value as it is") {
         using ttiom::engine::resolve_stream_slots;
         CHECK(resolve_stream_slots(std::nullopt, 1, 6) == 7);  // one drive of depth 1 (the 660p), 6 workers

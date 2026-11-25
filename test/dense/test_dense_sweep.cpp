@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -35,6 +36,7 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "dense/buffers.hpp"
+#include "dense/eager_mode.hpp"
 #include "dense/embedding.hpp"
 #include "dense/kv_state.hpp"
 #include "dense/layer_table.hpp"
@@ -433,6 +435,64 @@ TEST_CASE("SWEEP: under a point sink that skips layers 1, 3 and 21") {
     const Result chunks = run(o, parts, false, 1);
     testing::set_point_sink(*o.stack, nullptr);
     compare(sweep, chunks, {.streams = false, .x_hashes = false});
+}
+
+// LAYER-MAJOR-SWEEP: the eager mode in a sweep, as the golden drivers use it. A probe holds the step's rows, each
+// chunk's first read in chunk order, bit for bit the chunk steps' probes; an override of the step's rows gives each
+// chunk its own rows, so one at chunk 1's rows reaches only them through a row-local stage.
+TEST_CASE("SWEEP: eager probes and overrides per chunk") {
+    Open& o = blocks();
+    const Part part{0, 0, 2 * kR + 45};
+    const std::vector<std::pair<std::string, int>> points{
+        {"embed", -1}, {"attn.x", 0}, {"routed.out", 2}, {"ffn.out", 2}, {"out", 2}, {"out", 21}};
+    ttiom::dense::EagerMode mode;
+    testing::set_eager(*o.stack, &mode);
+    // Each point's rows over the steps of `steps`, after `before` sets the overrides of each.
+    const auto probe = [&](const std::vector<Part>& steps, const std::function<void(int rows)>& before) {
+        clear(*o.stack, 1);
+        mode.clear();
+        for (const auto& [name, layer] : points) {
+            mode.probe(name, layer);
+        }
+        std::map<std::pair<std::string, int>, std::vector<float>> got;
+        for (std::size_t j = 0; j < steps.size(); ++j) {
+            const OwnedStep step(steps[j], false, j + 1 == steps.size() ? Logits::Last : Logits::None);
+            before(steps[j].rows);
+            o.stack->run(step.step());
+            for (const auto& key : points) {
+                const std::span<const float> v = mode.probed(key.first, key.second);
+                got[key].insert(got[key].end(), v.begin(), v.end());
+            }
+        }
+        return got;
+    };
+    const auto none = [](int) {};
+    const auto chunks = probe(as_chunks(part), none);
+    const auto sweep = probe({part}, none);
+    for (const auto& key : points) {
+        CAPTURE(key.first);
+        CAPTURE(key.second);
+        CHECK(sweep.at(key).size() == chunks.at(key).size());
+        CHECK(sweep.at(key) == chunks.at(key));
+    }
+    // ffn.out at layer 2 overridden with its own values but 0 in chunk 1's rows; `out` is ffn_hc_post's, row by row.
+    const std::pair<std::string, int> ffn_out{"ffn.out", 2}, out{"out", 2};
+    const std::size_t width = chunks.at(ffn_out).size() / static_cast<std::size_t>(part.rows);
+    std::vector<float> values = chunks.at(ffn_out);
+    std::fill_n(values.begin() + static_cast<std::ptrdiff_t>(kR * width), kR * width, 0.0f);
+    const auto overridden = probe({part}, [&](int) { mode.override("ffn.out", 2, values); });
+    testing::set_eager(*o.stack, nullptr);
+    CHECK(overridden.at(ffn_out) == chunks.at(ffn_out));  // the probe reads before the override writes
+    const std::size_t out_width = chunks.at(out).size() / static_cast<std::size_t>(part.rows);
+    const auto rows_of = [&](const std::vector<float>& v, int c) {
+        const std::size_t first = static_cast<std::size_t>(c) * kR * out_width;
+        const std::size_t count = static_cast<std::size_t>(std::min(kR, part.rows - (c * kR))) * out_width;
+        return std::vector<float>(
+            v.begin() + static_cast<std::ptrdiff_t>(first), v.begin() + static_cast<std::ptrdiff_t>(first + count));
+    };
+    CHECK(rows_of(overridden.at(out), 0) == rows_of(chunks.at(out), 0));
+    CHECK(rows_of(overridden.at(out), 1) != rows_of(chunks.at(out), 1));
+    CHECK(rows_of(overridden.at(out), 2) == rows_of(chunks.at(out), 2));
 }
 
 // The last case: it replaces the stack. No weights: every layer is a carry layer, and x (stream 0) carries the

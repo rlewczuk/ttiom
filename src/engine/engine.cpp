@@ -861,7 +861,7 @@ bool Running::reproducible() const { return state_.reproducible; }
 
 bool Running::breakdown_timed() const { return state_.breakdown; }
 
-std::int64_t Running::chunk_tokens() const { return state_.chunk_tokens; }
+std::int64_t Running::sweep_tokens() const { return sweep_rows(info); }
 
 std::int32_t Running::sessions() const { return state_.sessions; }
 
@@ -902,6 +902,7 @@ int serve(
         .chunk = s.chunk_tokens,
         .shared = s.shared_chunk_tokens,
         .always_shared = s.reproducible && s.sessions > 1,
+        .sweep = info.sweep_tokens,
     });
     std::uint64_t steps = 0, admissions = 0;
     bool ended_on_backend = false;  // a request that reached the backend ended since the last save

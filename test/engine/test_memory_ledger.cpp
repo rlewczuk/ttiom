@@ -83,6 +83,22 @@ std::uint64_t total(const MemoryLedger& l) {
     return sum;
 }
 
+constexpr std::uint64_t kMxfp4Slot = 18'800'640;    // docs/formats.md § Expert regions: 3 × 6,266,880 B
+constexpr std::uint64_t kMxfp4RowScratch = 37'968;  // docs/architecture.md § 10.8 (src/host/mxfp4_form.cpp)
+
+// Column A under MXFP4 at `cap`: one class, every record Offline below ≈ 289 GB.
+LedgerInputs mxfp4_at(std::uint64_t cap) {
+    LedgerInputs in = column_a();
+    in.cap = cap;
+    in.cap_source = CapSource::set;
+    in.slot_bytes.assign(std::size_t{40} * 384, kMxfp4Slot);
+    in.reserve_floor = 17;
+    in.copies_feed_promotions = true;
+    return in;
+}
+
+std::uint64_t mxfp4_scratch(int rows) { return static_cast<std::uint64_t>(rows) * kMxfp4RowScratch; }
+
 std::uint64_t others_but_page_tables(const LedgerInputs& in) {
     const MemoryLedger l = split_memory(in, shipped());
     return total(l) - l.host.bytes - by_name(l).at("page_tables");
@@ -97,6 +113,7 @@ TEST_SUITE("memory") {
             {"engram_allowance", 1'000'000'000},
             {"fixed_buffers", 1'760'305'696},
             {"prefill_window", 349'212'672},
+            {"prefill_sweep", 0},
             {"promotion_staging", 16'711'680},
             {"startup_transient", 0},
             {"session_state", 31'796'208},
@@ -139,6 +156,7 @@ TEST_SUITE("memory") {
              {"engram_allowance",
               "fixed_buffers",
               "prefill_window",
+              "prefill_sweep",
               "promotion_staging",
               "ttmetal_sysmem",
               "ttmetal_libraries",
@@ -214,12 +232,13 @@ TEST_SUITE("memory") {
             const nlohmann::json j = l.event();
             CHECK(j.at("cap") == kCap);
             CHECK(j.at("cap_source") == "rlimit_memlock");
-            REQUIRE(j.at("entries").size() == 14);
+            REQUIRE(j.at("entries").size() == 15);
             CHECK(
                 j.at("entries")[0] ==
                 nlohmann::json{{"name", "engram_allowance"}, {"bytes", 1'000'000'000}, {"kind", "page_cache"}});
             const std::vector<std::string> kinds = {
                 "page_cache",
+                "anonymous",
                 "anonymous",
                 "anonymous",
                 "anonymous",
@@ -243,7 +262,8 @@ TEST_SUITE("memory") {
                 j.at("host_cache") ==
                 nlohmann::json{{"bytes", 166'449'840'128}, {"region", 0}, {"classes", nlohmann::json::array()}});
             CHECK(j.at("anonymous") == 2'709'009'296);
-            CHECK(j.size() == 5);
+            CHECK(j.at("sweep_tokens") == 2'048);
+            CHECK(j.size() == 6);
         }
         SUBCASE("with the IQ2_XS classes") {
             LedgerInputs in = column_a();
@@ -278,7 +298,7 @@ TEST_SUITE("memory") {
                 CHECK(m.find("memory.cap_mib") != std::string::npos);
                 CHECK(m.find("RLIMIT_MEMLOCK") != std::string::npos);
                 CHECK(f.ledger.host.bytes == 0);
-                CHECK(f.ledger.entries.size() == 14);
+                CHECK(f.ledger.entries.size() == 15);
             }
         }
         // Decision 6: the Host Cache and the floors are multiples of 4096, so the smallest passing cap gives a Host
@@ -339,5 +359,80 @@ TEST_SUITE("memory") {
             m.rlimit_memlock_soft ==
             (rl.rlim_cur == RLIM_INFINITY ? std::numeric_limits<std::uint64_t>::max() : rl.rlim_cur));
         CHECK(m.mem_available > 0);
+    }
+
+    TEST_CASE("prefill_sweep: (sweep_tokens - R) × (76,485 B + the per-row scratch) at A's inputs, both forms") {
+        LedgerInputs in = column_a();
+        in.sweep_tokens = 32'768;
+        in.sweep_row_scratch = 21'912;  // IQ2_XS
+        MemoryLedger l = split_memory(in, shipped());
+        CHECK(by_name(l).at("prefill_sweep") == 3'022'755'840);  // 30,720 × 98,397: § 10.8's 3.02 GB
+        CHECK(l.sweep_tokens == 32'768);
+        CHECK(total(l) == kCap);
+        in.sweep_row_scratch = 0;  // MXFP4: its scratch is the Host Form scratch entry's, at sweep_tokens rows
+        in.host_form_scratch = mxfp4_scratch(32'768);
+        l = split_memory(in, shipped());
+        CHECK(by_name(l).at("prefill_sweep") == 2'349'619'200);  // § 10.8's 2.35 GB
+        CHECK(by_name(l).at("host_form_scratch") == 1'244'135'424);
+        CHECK(total(l) == kCap);
+        in.sweep_tokens = 2'048;  // the chunk: no sweep
+        CHECK(by_name(split_memory(in, shipped())).at("prefill_sweep") == 0);
+    }
+
+    TEST_CASE("resolve_sweep: \"auto\" is the chunk while every record fits, 32,768 while some is Offline") {
+        const auto iq2xs_scratch = [](int) { return std::uint64_t{0}; };
+        SUBCASE("IQ2_XS at this machine's cap: every record fits") {
+            LedgerInputs in = column_a();
+            in.slot_bytes = iq2xs_slots();
+            in.reserve_floor = 17;
+            in.sweep_row_scratch = 21'912;
+            const MemoryLedger l = resolve_sweep(std::nullopt, in, iq2xs_scratch, shipped(), true);
+            CHECK(l.sweep_tokens == 2'048);
+            CHECK(by_name(l).at("prefill_sweep") == 0);
+            CHECK(l.host.bytes == split_memory(in, shipped()).host.bytes);
+            // A set value is split as it is, wanted or not.
+            CHECK(resolve_sweep(8'192, in, iq2xs_scratch, shipped(), true).sweep_tokens == 8'192);
+        }
+        SUBCASE("MXFP4 at 64 GiB: 32,768, the Host Cache smaller by exactly the two entries' growth") {
+            const LedgerInputs in = mxfp4_at(64 * kGiB);
+            const MemoryLedger with = resolve_sweep(std::nullopt, in, mxfp4_scratch, shipped(), true);
+            CHECK(with.sweep_tokens == 32'768);
+            CHECK(with.event().at("sweep_tokens") == 32'768);
+            const MemoryLedger without = resolve_sweep(2'048, in, mxfp4_scratch, shipped(), true);
+            CHECK(without.sweep_tokens == 2'048);
+            const auto w = by_name(with), wo = by_name(without);
+            const std::uint64_t growth = w.at("prefill_sweep") + w.at("host_form_scratch") - wo.at("host_form_scratch");
+            CHECK(growth == 2'349'619'200 + mxfp4_scratch(32'768) - mxfp4_scratch(2'048));
+            CHECK((without.host.bytes + wo.at("page_tables")) - (with.host.bytes + w.at("page_tables")) == growth);
+            CHECK(with.host.classes.at(0).slots < without.host.classes.at(0).slots);
+            CHECK(total(with) == 64 * kGiB);
+        }
+        SUBCASE("Reproducible Mode at sessions > 1: the chunk") {
+            CHECK(
+                resolve_sweep(std::nullopt, mxfp4_at(64 * kGiB), mxfp4_scratch, shipped(), false).sweep_tokens ==
+                2'048);
+        }
+        SUBCASE("context_length below 32,768 caps it, rounded down to R") {
+            LedgerInputs in = mxfp4_at(64 * kGiB);
+            in.context_length = 8'192;
+            CHECK(resolve_sweep(std::nullopt, in, mxfp4_scratch, shipped(), true).sweep_tokens == 8'192);
+            in.context_length = 20'000;
+            CHECK(resolve_sweep(std::nullopt, in, mxfp4_scratch, shipped(), true).sweep_tokens == 18'432);
+            in.context_length = 2'048;
+            CHECK(resolve_sweep(std::nullopt, in, mxfp4_scratch, shipped(), true).sweep_tokens == 2'048);
+            in.context_length = 131'072;  // a 32-row chunk has no chunk shape to sweep at
+            in.chunk_tokens = 32;
+            CHECK(resolve_sweep(std::nullopt, in, mxfp4_scratch, shipped(), true).sweep_tokens == 32);
+        }
+        SUBCASE("a cap that fits without the sweep but not with it: the chunk; a set value fails") {
+            LedgerInputs in = mxfp4_at(64 * kGiB);
+            in.host_form_scratch = mxfp4_scratch(2'048);
+            const std::uint64_t floors = 17 * kMxfp4Slot;
+            in.cap = others_but_page_tables(in) + (floors * 513 + 511) / 512;
+            const MemoryLedger l = resolve_sweep(std::nullopt, in, mxfp4_scratch, shipped(), true);
+            CHECK(l.sweep_tokens == 2'048);
+            CHECK(l.host.bytes == floors);
+            CHECK_THROWS_AS(resolve_sweep(32'768, in, mxfp4_scratch, shipped(), true), LedgerFailure);
+        }
     }
 }

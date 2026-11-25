@@ -7,14 +7,18 @@ add_library(ttiom_placement STATIC
         host_classes.cpp
         usage_profile.cpp
         trace.cpp
+        hot_tier.cpp
+        hot_tier.hpp
         strata_policy.cpp
         static_policy.cpp
+        tiered_policy.cpp
         initial_placement.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/placement/config.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/placement/policy.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/placement/usage_profile.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/placement/trace.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/placement/strata_policy.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/placement/tiered_policy.hpp
 )
 
 target_include_directories(ttiom_placement

@@ -4,6 +4,7 @@
 
 #include <charconv>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <initializer_list>
 #include <limits>
@@ -60,6 +61,28 @@ std::uint32_t whole(const json& j, const std::string& key, double min) {
     return static_cast<std::uint32_t>(v);
 }
 
+// An integer up to 2^53, so the JSON double holds it exactly.
+std::uint64_t whole64(const json& j, const std::string& key) {
+    const double v = number(j, key);
+    if (v != std::floor(v)) {
+        fail(key, "must be an integer");
+    }
+    if (v < 0 || v > 9'007'199'254'740'992.0) {
+        fail(key, "out of range");
+    }
+    return static_cast<std::uint64_t>(v);
+}
+
+// The number obj[name], key prefix + name, checked by `ok` on the JSON double, before any cast.
+double in_range(const json& obj, const std::string& prefix, const char* name, bool (*ok)(double)) {
+    const std::string key = prefix + name;
+    const double v = number(obj[name], key);
+    if (!ok(v)) {
+        fail(key, "out of range");
+    }
+    return v;
+}
+
 std::string text(const json& j, const std::string& key) {
     if (!j.is_string()) {
         fail(key, "must be a string");
@@ -88,43 +111,79 @@ double shortest(float f) {
 }  // namespace
 
 Config parse_config(const json& placement) {
-    check_object(placement, "placement", {"policy", "strata", "profile", "trace"});
+    check_object(placement, "placement", {"policy", "strata", "tiered", "profile", "trace"});
     Config c;
     if (placement.contains("policy")) {
         c.policy = text(placement["policy"], "placement.policy");
-        if (c.policy != "strata" && c.policy != "static") {
-            fail("placement.policy", "must be strata or static, not " + c.policy);
+        if (c.policy != "strata" && c.policy != "static" && c.policy != "tiered") {
+            fail("placement.policy", "must be strata, static or tiered, not " + c.policy);
         }
     }
     if (placement.contains("strata")) {
         const json& s = placement["strata"];
         check_object(s, "placement.strata", {"heat_scale", "decay", "decay_tokens", "margin", "bonus", "max_inflight"});
-        // Range checks on the JSON double, before the cast.
-        const auto in_range = [&](const char* name, bool (*ok)(double)) {
-            const std::string key = std::string("placement.strata.") + name;
-            const double v = number(s[name], key);
-            if (!ok(v)) {
-                fail(key, "out of range");
-            }
-            return v;
-        };
         if (s.contains("heat_scale")) {
-            c.strata.heat_scale = in_range("heat_scale", [](double v) { return v > 0; });
+            c.strata.heat_scale = in_range(s, "placement.strata.", "heat_scale", [](double v) { return v > 0; });
         }
         if (s.contains("decay")) {
-            c.strata.decay = static_cast<float>(in_range("decay", [](double v) { return v > 0 && v <= 1; }));
+            c.strata.decay =
+                static_cast<float>(in_range(s, "placement.strata.", "decay", [](double v) { return v > 0 && v <= 1; }));
         }
         if (s.contains("decay_tokens")) {
             c.strata.decay_tokens = whole(s["decay_tokens"], "placement.strata.decay_tokens", 1);
         }
         if (s.contains("margin")) {
-            c.strata.margin = static_cast<float>(in_range("margin", [](double v) { return v > 0 && v < 1e30; }));
+            c.strata.margin = static_cast<float>(
+                in_range(s, "placement.strata.", "margin", [](double v) { return v > 0 && v < 1e30; }));
         }
         if (s.contains("bonus")) {
-            c.strata.bonus = static_cast<float>(in_range("bonus", [](double v) { return v >= 0 && v < 1e30; }));
+            c.strata.bonus = static_cast<float>(
+                in_range(s, "placement.strata.", "bonus", [](double v) { return v >= 0 && v < 1e30; }));
         }
         if (s.contains("max_inflight")) {
             c.strata.max_inflight = whole(s["max_inflight"], "placement.strata.max_inflight", 1);
+        }
+    }
+    if (placement.contains("tiered")) {
+        const json& t = placement["tiered"];
+        check_object(
+            t,
+            "placement.tiered",
+            {"host_margin",
+             "host_bonus",
+             "tail_keep",
+             "reserve_gain",
+             "reserve_max",
+             "swap_io_budget",
+             "swap_backlog_records"});
+        if (t.contains("host_margin")) {
+            c.tiered.host_margin = static_cast<float>(
+                in_range(t, "placement.tiered.", "host_margin", [](double v) { return v >= 1 && v < 1e30; }));
+        }
+        if (t.contains("host_bonus")) {
+            c.tiered.host_bonus = static_cast<float>(
+                in_range(t, "placement.tiered.", "host_bonus", [](double v) { return v >= 0 && v < 1e30; }));
+        }
+        if (t.contains("tail_keep")) {
+            c.tiered.tail_keep = whole(t["tail_keep"], "placement.tiered.tail_keep", 0);
+            if (c.tiered.tail_keep > 2) {
+                fail("placement.tiered.tail_keep", "out of range");
+            }
+        }
+        if (t.contains("reserve_gain")) {
+            c.tiered.reserve_gain =
+                in_range(t, "placement.tiered.", "reserve_gain", [](double v) { return v > 0 && v < 1e30; });
+        }
+        if (t.contains("reserve_max")) {
+            c.tiered.reserve_max =
+                in_range(t, "placement.tiered.", "reserve_max", [](double v) { return v >= 0 && v <= 1; });
+        }
+        if (t.contains("swap_io_budget")) {
+            c.tiered.swap_io_budget = whole64(t["swap_io_budget"], "placement.tiered.swap_io_budget");
+        }
+        if (t.contains("swap_backlog_records")) {
+            c.tiered.swap_backlog_records =
+                whole(t["swap_backlog_records"], "placement.tiered.swap_backlog_records", 0);
         }
     }
     if (placement.contains("profile")) {
@@ -159,6 +218,14 @@ json to_json(const Config& c) {
           {"margin", shortest(c.strata.margin)},
           {"bonus", shortest(c.strata.bonus)},
           {"max_inflight", c.strata.max_inflight}}},
+        {"tiered",
+         {{"host_margin", shortest(c.tiered.host_margin)},
+          {"host_bonus", shortest(c.tiered.host_bonus)},
+          {"tail_keep", c.tiered.tail_keep},
+          {"reserve_gain", c.tiered.reserve_gain},
+          {"reserve_max", c.tiered.reserve_max},
+          {"swap_io_budget", c.tiered.swap_io_budget},
+          {"swap_backlog_records", c.tiered.swap_backlog_records}}},
         {"profile",
          {{"shipped", c.profile.shipped.string()},
           {"learned", c.profile.learned.string()},

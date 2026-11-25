@@ -101,6 +101,10 @@ TEST_CASE("MOE: policy choice") {
     CHECK(ttiom::moe::make_policy(config, {})->name() == "strata");
     CHECK(ttiom::moe::make_policy(config, {.reproducible = true})->name() == "static");
     CHECK(ttiom::moe::make_policy(config, {.forced = uniform(1)})->name() == "static");
+    config.policy = "tiered";
+    CHECK(ttiom::moe::make_policy(config, {})->name() == "tiered");
+    CHECK(ttiom::moe::make_policy(config, {.reproducible = true})->name() == "static");
+    CHECK(ttiom::moe::make_policy(config, {.forced = uniform(1)})->name() == "static");
     config.policy = "static";
     CHECK(ttiom::moe::make_policy(config, {})->name() == "static");
 }

@@ -300,6 +300,8 @@ TEST_SUITE("policy") {
         Config c;
         c.policy = "static";
         CHECK(make_policy(c)->name() == "static");
+        c.policy = "tiered";
+        CHECK(make_policy(c)->name() == "tiered");
     }
 
     TEST_CASE("a candidate exactly at heat_victim x 1.25 + 1 is not promoted; one above is") {

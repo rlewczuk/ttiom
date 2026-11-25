@@ -20,6 +20,7 @@
 #include <variant>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -28,6 +29,7 @@
 #include "placement_test.hpp"
 #include "ttiom/placement/config.hpp"
 #include "ttiom/placement/strata_policy.hpp"
+#include "ttiom/placement/tiered_policy.hpp"
 #include "ttiom/placement/trace.hpp"
 #include "ttiom/placement/usage_profile.hpp"
 
@@ -168,9 +170,9 @@ struct Replay {
 
 // Feeds the scenario's trace to the policy, checking every tick against the oracle's
 // Promotions and heat digests, and a tick with a Host tick record (2.1) against the
-// Decisions the oracle recorded there.
-Replay replay(const Scenario& s, Policy& policy) {
-    const auto* strata = dynamic_cast<const StrataPolicy*>(&policy);
+// Decisions the oracle recorded there. `inject`, if given, adds Results to tick t's (from 1).
+Replay replay(const Scenario& s, Policy& policy, const std::function<std::vector<Result>(std::size_t t)>& inject = {}) {
+    const bool own_heat = policy.name() != "static";  // static's heat() is the profile: no digests
     const json& promotions = s.expected["promotions"];
     const json& digests = s.expected["heat_digests"];
     std::size_t next_promotion = 0, next_digest = 0;
@@ -199,7 +201,15 @@ Replay replay(const Scenario& s, Policy& policy) {
                 ++out.delays[std::to_string(t - it->second - 1)];
             }
         }
-        const Decisions d = policy.tick(tick.view());
+        Tick view = tick.view();
+        std::vector<Result> results;
+        if (inject) {
+            results.assign(view.results.begin(), view.results.end());
+            const std::vector<Result> more = inject(t);
+            results.insert(results.end(), more.begin(), more.end());
+            view.results = results;
+        }
+        const Decisions d = policy.tick(view);
         for (const Promotion& p : d.promote) {
             REQUIRE_MESSAGE(next_promotion < promotions.size(), "an extra Promotion at tick " << t);
             const json& w = promotions[next_promotion++];
@@ -242,15 +252,89 @@ Replay replay(const Scenario& s, Policy& policy) {
             CHECK(d.tail_clear.empty());
         }
         out.promotions += d.promote.size();
-        if (strata != nullptr && t % 100 == 0) {
+        if (own_heat && t % 100 == 0) {
             REQUIRE(next_digest < digests.size());
             REQUIRE(digests[next_digest][0].get<std::size_t>() == t);
-            REQUIRE(heat_digest(strata->heat()) == digests[next_digest++][1].get<std::string>());
+            REQUIRE(heat_digest(policy.heat()) == digests[next_digest++][1].get<std::string>());
         }
     }
     CHECK_FALSE(reader.truncated());
     CHECK(next_promotion == promotions.size());
     CHECK(next_digest == digests.size());
+    return out;
+}
+
+// The policy's final heat against the oracle's <name>.heat, bit for bit, and its digest.
+void check_final_heat(const Scenario& s, const Policy& policy) {
+    const std::vector<float> want = read_heat(s.input(".heat"));
+    const std::span<const float> got = policy.heat();
+    REQUIRE(got.size() == want.size());
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        CAPTURE(i / 384);  // layer
+        CAPTURE(i % 384);  // expert
+        REQUIRE(std::bit_cast<std::uint32_t>(got[i]) == std::bit_cast<std::uint32_t>(want[i]));
+    }
+    CHECK(heat_digest(got) == s.expected["final_heat_digest"].get<std::string>());
+}
+
+// The scenario's config with placement.policy tiered; its placement.strata keys kept.
+Config as_tiered(const Scenario& s) {
+    Config c = parse_config(s.expected["config"]);
+    c.policy = "tiered";
+    return c;
+}
+
+// tiered on an uncapped strata scenario: the oracle's Placement.cards, Promotions, heat digests and final heat.
+// `host`: Host classes for the budgets; `inject`: the fill's Results by tick.
+void check_equal_to_strata(
+    const Scenario& s,
+    const HostBudget& host,
+    const std::function<void(const Placement&)>& placed,
+    const std::function<std::vector<Result>(std::size_t)>& inject) {
+    // Through make_policy, as the engine and the sweep build it: the config scenarios' placement.strata reach it.
+    const std::unique_ptr<Policy> made = make_policy(as_tiered(s));
+    auto* const tiered = dynamic_cast<TieredPolicy*>(made.get());
+    REQUIRE(tiered != nullptr);
+    TieredPolicy& policy = *tiered;
+    Budgets budgets = budgets_of(s);
+    budgets.host = host;
+    const Placement all = policy.initial(budgets, profile_of(s));
+    REQUIRE_FALSE(policy.gates());
+    placed(all);
+    const CardPlacement& p = all.cards.at(0);
+    const json& want = s.expected["placement"];
+    CHECK(p.slots == want["slots"].get<std::vector<std::uint16_t>>());
+    CHECK(p.spare == want["spare"].get<std::vector<std::uint8_t>>());
+    const json& loads = want["loads"];
+    REQUIRE(p.loads.size() == loads.size());
+    for (std::size_t i = 0; i < loads.size(); ++i) {
+        CAPTURE(i);
+        REQUIRE(
+            p.loads[i] ==
+            Promotion{
+                loads[i][0].get<std::uint32_t>(), loads[i][1].get<std::uint16_t>(), loads[i][2].get<Expert>(), -1});
+    }
+    const Replay r = replay(s, policy, inject);
+    const json& totals = s.expected["totals"];
+    CHECK(r.ticks == totals["ticks"].get<std::size_t>());
+    CHECK(r.promotions == totals["promotions"].get<std::size_t>());
+    for (const char* status : {"done", "failed", "cancelled"}) {
+        const auto it = r.results.find(status);
+        CHECK((it == r.results.end() ? 0 : it->second) == totals[status].get<std::uint64_t>());
+    }
+    CHECK(json(r.delays) == s.expected["coverage"]["result_delays"]);
+    check_final_heat(s, policy);
+}
+
+// The uncapped strata scenarios: 11 golden and 6 config ones.
+std::vector<Scenario> uncapped_strata() {
+    std::vector<Scenario> out;
+    for (Scenario& s : scenarios()) {
+        if (!capped(s) && parse_config(s.expected["config"]).policy == "strata") {
+            out.push_back(std::move(s));
+        }
+    }
+    REQUIRE(out.size() == 17);
     return out;
 }
 
@@ -319,20 +403,11 @@ TEST_SUITE("golden") {
             }
             CHECK(json(r.delays) == s.expected["coverage"]["result_delays"]);
 
-            const auto* strata = dynamic_cast<const StrataPolicy*>(policy.get());
-            if (strata == nullptr) {
+            if (policy->name() == "static") {
                 CHECK(s.expected["final_heat_digest"] == "");
                 continue;
             }
-            const std::vector<float> want = read_heat(s.input(".heat"));
-            const std::span<const float> got = strata->heat();
-            REQUIRE(got.size() == want.size());
-            for (std::size_t i = 0; i < want.size(); ++i) {
-                CAPTURE(i / 384);  // layer
-                CAPTURE(i % 384);  // expert
-                REQUIRE(std::bit_cast<std::uint32_t>(got[i]) == std::bit_cast<std::uint32_t>(want[i]));
-            }
-            CHECK(heat_digest(got) == s.expected["final_heat_digest"].get<std::string>());
+            check_final_heat(s, *policy);
         }
     }
 
@@ -363,9 +438,7 @@ TEST_SUITE("golden") {
                 const auto it = r.results.find(status);
                 CHECK((it == r.results.end() ? 0 : it->second) == totals[status].get<std::uint64_t>());
             }
-            CHECK(
-                heat_digest(dynamic_cast<const StrataPolicy&>(*policy).heat()) ==
-                s.expected["final_heat_digest"].get<std::string>());
+            CHECK(heat_digest(policy->heat()) == s.expected["final_heat_digest"].get<std::string>());
         }
         CHECK(n >= 10);
     }
@@ -469,5 +542,52 @@ TEST_SUITE("golden") {
         CHECK(two);
         CHECK(t51);
         CHECK(full);
+    }
+
+    TEST_CASE("tiered equals strata on every uncapped strata scenario (POLICY-TIERED, gates off)") {
+        for (const Scenario& s : uncapped_strata()) {
+            CAPTURE(s.name);
+            check_equal_to_strata(s, {}, [](const Placement& p) { CHECK(p.host_loads.empty()); }, {});
+        }
+    }
+
+    TEST_CASE("tiered equals strata under all-holding Host classes, with the fill's Results over 10 ticks") {
+        const std::vector<std::uint64_t> slots = ttiom::test::placement::iq2xs_slots();
+        std::uint64_t bytes = std::accumulate(slots.begin(), slots.end(), std::uint64_t{0});
+        std::vector<std::uint64_t> distinct = slots;
+        std::sort(distinct.begin(), distinct.end());
+        distinct.erase(std::unique(distinct.begin(), distinct.end()), distinct.end());
+        for (const std::uint64_t b : distinct) {
+            bytes += 17 * b;  // every class's floor
+        }
+        constexpr std::size_t kRecords = std::size_t{40} * 384;
+        for (const Scenario& s : uncapped_strata()) {
+            CAPTURE(s.name);
+            const HostBudget host = host_classes(bytes, slots, 17, profile_of(s));
+            REQUIRE(host.classes.size() == 7);
+            std::vector<Prefetch> fill;
+            const auto placed = [&](const Placement& p) {
+                fill = p.host_loads;
+                REQUIRE(fill.size() == kRecords);
+                std::vector<std::uint8_t> seen(kRecords, 0);
+                for (std::size_t i = 0; i < fill.size(); ++i) {
+                    CHECK(fill[i].id == kFirstPrefetchId + i);
+                    std::uint8_t& x =
+                        seen.at(std::size_t{fill[i].layer} * 384 + static_cast<std::size_t>(fill[i].expert));
+                    CHECK(x == 0);
+                    x = 1;
+                }
+            };
+            // The fill lands in 10 parts of 1,536 at ticks 1-10.
+            const auto inject = [&](std::size_t t) {
+                std::vector<Result> out;
+                for (std::size_t i = (t - 1) * kRecords / 10; t <= 10 && i < t * kRecords / 10; ++i) {
+                    const std::size_t r = std::size_t{fill[i].layer} * 384 + static_cast<std::size_t>(fill[i].expert);
+                    out.push_back({fill[i].id, Result::Status::done, slots[r], 0, 1, 0});
+                }
+                return out;
+            };
+            check_equal_to_strata(s, host, placed, inject);
+        }
     }
 }

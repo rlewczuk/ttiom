@@ -20,6 +20,7 @@ add_executable(test_placement
         test_strata_policy.cpp
         test_sweep.cpp
         test_three_tier.cpp
+        test_tiered_policy.cpp
         test_trace.cpp
         test_usage_profile.cpp
 )

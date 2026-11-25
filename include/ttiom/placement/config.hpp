@@ -21,6 +21,19 @@ struct StrataConfig {
     bool operator==(const StrataConfig&) const = default;
 };
 
+// placement.tiered.*: the tiered policy's Host tier and gates (docs/architecture.md § 10.2, tiered); the Hot tier keeps
+// placement.strata.*.
+struct TieredConfig {
+    float host_margin = 1.0f;  // admission case 3: heat_t > host_margin · heat_u + host_bonus
+    float host_bonus = 1.0f;
+    std::uint32_t tail_keep = 1;  // tail duplicates per layer: its coldest Hot Experts
+    double reserve_gain = 1.5;    // reserve target = clamp(⌈gain · ema⌉, floor, max(floor, ⌊reserve_max · slots⌋))
+    double reserve_max = 0.02;
+    std::uint64_t swap_io_budget = 4'194'304;  // G2: SSD bytes per token added to the swap credit
+    std::uint32_t swap_backlog_records = 2;    // G2: no swap while Tick.io.queued[1] > this × max slot_bytes
+    bool operator==(const TieredConfig&) const = default;
+};
+
 struct ProfileConfig {              // placement.profile.*
     std::filesystem::path shipped;  // empty: the Model Directory manifest's (ENGINE resolves it)
     std::filesystem::path learned;  // empty: <model-dir>/usage-profile.learned (learned_profile_path)
@@ -30,8 +43,9 @@ struct ProfileConfig {              // placement.profile.*
 };
 
 struct Config {                     // ENGINE's `placement` object
-    std::string policy = "strata";  // strata or static
+    std::string policy = "strata";  // strata, static or tiered
     StrataConfig strata{};
+    TieredConfig tiered{};
     ProfileConfig profile{};
     std::filesystem::path trace{};  // empty: off
     bool operator==(const Config&) const = default;

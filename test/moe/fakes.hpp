@@ -269,6 +269,7 @@ struct Driver {
     ttiom::MoeStep& step;
     World* world = nullptr;  // logs "begin>" and "<begin" around begin()
     Picks picks = default_pick;
+    int layers = kLayers;  // run and run_rows route layers 0 .. layers − 1 only (a layer-skip chunk's)
     std::function<void(int layer)> after_route{};
     std::function<void(int layer)> after_cold{};
     std::function<void(int layer, int chunk)> after_cold_sum{};          // sweep() only

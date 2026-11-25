@@ -113,9 +113,9 @@ class StepThreads final : public Forwarding {
 public:
     using Forwarding::Forwarding;
     using Forwarding::prefill;
-    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
         record();
-        fake_.prefill(session, ids);
+        fake_.prefill(session, ids, full_from);
     }
     void window(std::span<const ttiom::engine::Part> parts) override {
         record();

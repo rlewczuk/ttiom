@@ -289,9 +289,12 @@ void FakeBackend::feed_prompt(Sequence& s, std::uint64_t step) {
     s.prompt_step = step;
 }
 
-void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> ids) {
+void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) {
     Sequence& s = seq(session);
     check_feed(s, ids);
+    if (full_from != 0) {  // it reports layer_skip_tail 0
+        throw std::invalid_argument("FakeBackend::prefill: full_from " + std::to_string(full_from) + ", not 0");
+    }
     if (ids.size() > sweep_) {
         throw std::invalid_argument(
             "FakeBackend::prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than " +

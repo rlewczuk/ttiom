@@ -16,9 +16,12 @@
 
 using ttiom::engine::PartKind;
 using ttiom::engine::detail::ChunkRule;
+using ttiom::engine::detail::full_from;
 using ttiom::engine::detail::Lane;
 using ttiom::engine::detail::lowest_free;
+using ttiom::engine::detail::PlannedChunk;
 using ttiom::engine::detail::prompt_feed;
+using ttiom::engine::detail::prompt_plan;
 using ttiom::engine::detail::PromptFeed;
 using ttiom::engine::detail::ReadyPart;
 using ttiom::engine::detail::StepChoice;
@@ -462,5 +465,171 @@ TEST_SUITE("sessions") {
                 .sessions = 1,
                 .chunk_tokens = 2048,
                 .sweep_tokens = 32768}) == 32768);
+    }
+}
+
+TEST_SUITE("sessions") {
+    constexpr std::int64_t T = 2414;  // the model's tail (LAYER-SKIP-CHECK findings § 2)
+
+    TEST_CASE("layer skip, full_from: a chunk skips iff it ends at or before P − T") {
+        CHECK(full_from(4462, 2048, 2048, T) == 2048);  // ends at 2,048 = P − T
+        CHECK(full_from(4461, 2048, 2048, T) == 0);     // ends one row after P − T
+        CHECK(full_from(2414, 2048, 2048, T) == 0);
+        CHECK(full_from(100000, 2048, 2048, 0) == 0);  // no tail: the key off
+        CHECK(full_from(100000, 32, 32, T) == 0);      // a 32-row shape: prefill.chunk_tokens 32
+        CHECK(full_from(100000, 33, 2048, T) == 33);
+        CHECK(full_from(100000, 1000, 2048, T) == 1000);  // a cut chunk
+    }
+
+    TEST_CASE("layer skip, full_from: a Prefill Sweep never skips, wherever it ends") {
+        CHECK(full_from(100000, 4096, 2048, T) == 0);     // two chunks, both before P − T
+        CHECK(full_from(100000, 2049, 2048, T) == 0);     // one row over the chunk
+        CHECK(full_from(40000, 32768, 2048, T) == 0);     // a prompt longer than sweep_tokens + T
+        CHECK(full_from(8192, 8192, 2048, T) == 0);       // the speed prompt as one sweep
+        CHECK(full_from(100000, 2048, 2048, T) == 2048);  // the same prompt's chunk call still skips
+    }
+
+    TEST_CASE("layer skip, prompt_plan: under Prefill Sweeps the sweep calls run every layer") {
+        // prefill.sweep_tokens 32,768 at chunk 2,048, as "auto" in MXFP4 / 64 GB.
+        for (const std::int64_t p : {std::int64_t{8192}, 32768 + T, std::int64_t{40000}, std::int64_t{70000}}) {
+            CAPTURE(p);
+            const std::vector<PlannedChunk> plan = prompt_plan(p, 2048, 32768, 1, T, true);
+            std::int64_t at = 0;
+            for (const PlannedChunk& c : plan) {
+                CHECK(c.first == at);
+                CHECK(c.rows == prompt_feed(p - at, 32768, 1).rows);
+                CHECK(c.full_from == (c.rows <= 2048 ? full_from(p - at, c.rows, 2048, T) : 0));
+                at += c.rows;
+            }
+            CHECK(at == p);
+        }
+        CHECK(prompt_plan(8192, 2048, 32768, 1, T, true) == std::vector<PlannedChunk>{{0, 8192, true, 0}});
+        CHECK(
+            prompt_plan(40000, 2048, 32768, 1, T, true) ==
+            std::vector<PlannedChunk>{{0, 32768, true, 0}, {32768, 7232, true, 0}});
+        // sweep_tokens = the chunk: no sweep, the chunk plan.
+        CHECK(prompt_plan(8192, 2048, 2048, 1, T, true) == prompt_plan(8192, 2048, 0, 1, T, true));
+        CHECK(prompt_plan(8192, 2048, 2048, 1, T, true)[1].full_from == 2048);
+    }
+
+    TEST_CASE(
+        "layer skip, prompt_plan: over 1 .. 3 chunks plus the tail, rows from P − T run every layer, earlier chunks "
+        "skip") {
+        for (const std::int64_t chunk : {2048, 4096, 8192}) {
+            for (const std::int32_t sessions : {1, 32}) {
+                for (const std::int64_t k : {1, 2, 3}) {
+                    for (const std::int64_t extra : {-1, 0, 1, 31, 777}) {
+                        const std::int64_t p = (k * chunk) + T + extra;
+                        CAPTURE(chunk);
+                        CAPTURE(sessions);
+                        CAPTURE(p);
+                        const std::vector<PlannedChunk> plan = prompt_plan(p, chunk, chunk, sessions, T, true);
+                        REQUIRE(plan == prompt_plan(p, chunk, chunk, sessions, T, true));
+                        // The calls are prompt_feed's, uncut.
+                        std::int64_t at = 0, skipped_chunks = 0, skipped_rows = 0;
+                        for (const PlannedChunk& c : plan) {
+                            const PromptFeed f = prompt_feed(p - at, chunk, sessions);
+                            CHECK(c.first == at);
+                            CHECK(c.chunk == f.chunk);
+                            CHECK(c.rows == f.rows);
+                            CHECK((c.full_from == 0 || c.full_from == c.rows));  // whole chunks only
+                            if (c.full_from == c.rows) {
+                                CHECK(c.chunk);
+                                CHECK(c.first + c.rows <= p - T);  // no row of [P − T, P) skips
+                                ++skipped_chunks;
+                                skipped_rows += c.rows;
+                            } else {
+                                // A chunk that ran every layer reaches past P − T, or is not a chunk.
+                                CHECK((!c.chunk || c.first + c.rows > p - T));
+                            }
+                            at += c.rows;
+                        }
+                        CHECK(at == p);
+                        // Every whole chunk before P − T: ⌊(P − T) / C⌋ of them.
+                        CHECK(skipped_chunks == (p - T) / chunk);
+                        CHECK(skipped_rows == (p - T) / chunk * chunk);
+                    }
+                }
+            }
+        }
+    }
+
+    TEST_CASE("layer skip, prompt_plan: prompts of at most T tokens, the key off, or no tail skip nothing") {
+        for (const std::int64_t p : {1, 20, 32, 33, 2048, 2414}) {
+            for (const std::int32_t sessions : {1, 32}) {
+                for (const PlannedChunk& c : prompt_plan(p, 2048, 2048, sessions, T, true)) {
+                    CHECK(c.full_from == 0);
+                }
+            }
+        }
+        for (const PlannedChunk& c : prompt_plan(20000, 2048, 2048, 1, T, false)) {
+            CHECK(c.full_from == 0);
+        }
+        for (const PlannedChunk& c : prompt_plan(20000, 2048, 2048, 1, 0, true)) {
+            CHECK(c.full_from == 0);
+        }
+    }
+
+    TEST_CASE("layer skip, prompt_plan: a short-prompt part is never a chunk and never skips") {
+        // 3 × 2,048 + 20 at sessions 32: the 20-row end is a part; at sessions 1 a chunk, which runs every layer.
+        const std::vector<PlannedChunk> plan = prompt_plan(6144 + 20, 2048, 2048, 32, T, true);
+        REQUIRE(plan.size() == 4);
+        CHECK(plan.back() == PlannedChunk{.first = 6144, .rows = 20, .chunk = false, .full_from = 0});
+        CHECK(plan[0].full_from == 2048);
+        CHECK(plan[1].full_from == 0);
+        CHECK(plan[2].full_from == 0);
+        CHECK(
+            prompt_plan(6144 + 20, 2048, 2048, 1, T, true).back() ==
+            PlannedChunk{.first = 6144, .rows = 20, .chunk = true, .full_from = 0});
+    }
+
+    TEST_CASE("layer skip, full_from under cut chunks: the rule at each turn never skips a row of [P − T, P)") {
+        // A 20,000-row prompt beside a decoding request (chunks cut to 2,048) and alone, under the grown rule.
+        const std::int64_t p = 20000;
+        for (const bool beside : {false, true}) {
+            CAPTURE(beside);
+            std::vector<Sim> sims = {Sim{.prompt = p, .parts = 0}};
+            if (beside) {
+                sims.push_back(Sim{.prompt = 1, .parts = 3});
+            }
+            const Run run = simulate(sims, grown, 32);
+            std::int64_t at = 0, skipped = 0;
+            for (const std::int64_t n : run.sizes[0]) {
+                REQUIRE(n > 0);  // every call of this prompt is a chunk
+                const std::int64_t from = full_from(p - at, n, grown.chunk, T);
+                CHECK((from == 0 || from == n));
+                if (from == n) {
+                    CHECK(at + n <= p - T);
+                    skipped += n;
+                } else {
+                    CHECK(at + n > p - T);
+                }
+                at += n;
+            }
+            CHECK(skipped > 0);
+            CHECK(skipped <= p - T);
+        }
+    }
+
+    TEST_CASE("layer skip, full_from under the sweep rule: only the calls cut to the shared size skip") {
+        // 40,000 rows beside a decoding request (512-row turns while it has parts), then sweeps alone.
+        const ChunkRule rule{.chunk = 2048, .shared = 512, .always_shared = false, .sweep = 32768};
+        const std::int64_t p = 40000;
+        const Run run = simulate({Sim{.prompt = p, .parts = 0}, Sim{.prompt = 1, .parts = 3}}, rule, 4);
+        std::int64_t at = 0, skipped = 0, sweeps = 0;
+        for (const std::int64_t n : run.sizes[0]) {
+            REQUIRE(n > 0);
+            const std::int64_t from = full_from(p - at, n, rule.chunk, T);
+            if (n > rule.chunk) {
+                CHECK(from == 0);
+                ++sweeps;
+            } else {
+                CHECK(from == (at + n <= p - T ? n : 0));
+            }
+            skipped += from;
+            at += n;
+        }
+        CHECK(sweeps > 0);
+        CHECK(skipped > 0);
     }
 }

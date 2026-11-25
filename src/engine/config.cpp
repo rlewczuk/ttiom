@@ -93,6 +93,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"prefill.shared_chunk_tokens", Kind::integer, 2048, 32, 131072, {}, false, chunk_rule},
         {"prefill.stream_slots", Kind::budget, "auto", 2},
         {"prefill.sweep_tokens", Kind::budget, "auto", 32},
+        {"prefill.layer_skip", Kind::boolean, false},  // 005-SSD-STREAMING/LAYER-SKIP; docs/engine.md
         {"threads.step_cpu", Kind::integer, nullptr, 0, 1023},
         {"threads.aux_cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},

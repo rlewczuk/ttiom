@@ -995,7 +995,7 @@ void drive(Driver& d, const dense::Step& s, std::span<const std::int64_t> pos) {
     const auto m = static_cast<std::size_t>(d.alternates_n);
     std::vector<std::int32_t> alts(static_cast<std::size_t>(rows) * m);
     std::vector<float> alt_w(alts.size());
-    for (int layer = 0; layer < kLayers; ++layer) {
+    for (int layer = 0; layer < d.layers; ++layer) {
         for (int r = 0; r < rows; ++r) {
             for (int j = 0; j < kK; ++j) {
                 p[(r * kK) + j] = d.picks(layer, pos[r], j);

@@ -43,6 +43,7 @@
 
 #include "dense/dram_sharded.hpp"
 #include "dense/kv_write.hpp"
+#include "dense/layer_table.hpp"
 #include "dense/memory_report.hpp"
 #include "dense/stages/compute_config.hpp"
 #include "dense/step_tables.hpp"
@@ -403,8 +404,9 @@ private:
     Recorder& r_;
 };
 
-// The calls spec § Run makes for one step.
-std::vector<std::string> expected_calls(bool engram) {
+// The calls spec § Run makes for one step; with `skip_source` >= 0, a step whose full_from skips the layers past it:
+// segment A of the source runs (the combine of the layer before it at its head), nothing after.
+std::vector<std::string> expected_calls(bool engram, int skip_source = -1) {
     std::vector<std::string> c;
     const auto add = [&](const std::string& name, int layer = -1) {
         c.push_back(layer < 0 ? name : name + " " + std::to_string(layer));
@@ -424,11 +426,16 @@ std::vector<std::string> expected_calls(bool engram) {
         if (at_engram) {
             add("engram.add", L);
         }
+        if (L == skip_source) {
+            break;
+        }
         add("moe.route", L);
         add("moe.hot", L);
         add("moe.cold", L);
     }
-    add("moe.combine", kLayers - 1);
+    if (skip_source < 0) {
+        add("moe.combine", kLayers - 1);
+    }
     if (engram) {
         add("engram.end");
     }
@@ -459,7 +466,7 @@ Shared& shared() {
             s->stack = testing::open(
                 device(),
                 model_dir(),
-                Config{.context_length = 4'096, .chunk_tokens = 2'048},
+                Config{.context_length = 4'096, .chunk_tokens = 2'048, .layer_skip = true},
                 s->moe,
                 &s->engram,
                 testing::OpenOptions{.weight_layers = kWeightLayers, .top_weights = true, .identity_stages = true});
@@ -741,6 +748,35 @@ TEST_CASE("The hook contract with identity stages: call order and data over six 
         if (i == 4) {  // the 1,000-row chunk leaves rows 1,000-2,047 of the chunk shape zero
             check_embed_rows(s, 2'048, tokens(1'000, 100 + i), 1'000);
         }
+    }
+    testing::set_replay(*s.stack, true);
+}
+
+TEST_CASE("A layer-skip chunk calls the hooks of the layers up to the source only; the next steps run every layer") {
+    Shared& s = shared();
+    const int source = ttiom::dense::skip_layout(testing::layer_table(*s.stack).args()).source;
+    REQUIRE(source > 0);
+    REQUIRE(source < kLayers - 1);
+    for (const bool replay : {false, true}) {  // the decode step after it eager, then replayed
+        CAPTURE(replay);
+        testing::set_replay(*s.stack, replay);
+        const auto t = tokens(2'048, 400);
+        s.recorder.R = 2'048;
+        s.recorder.rows = 2'048;
+        s.recorder.x = embedding_rows(t);
+        s.recorder.calls.clear();
+        s.stack->run(
+            Step{.mode = Mode::Prefill, .tokens = t, .start_pos = 0, .logits = Logits::None, .full_from = 2'048});
+        CHECK(s.stack->position() == 2'048);
+        CHECK(s.recorder.calls == expected_calls(true, source));  // a chunk runs eagerly: its calls are host calls
+        CHECK_THROWS_AS((void)s.stack->logits(), std::logic_error);
+        CHECK_THROWS_AS((void)s.stack->sample(ttiom::dense::Sampling{}), std::logic_error);
+        s.recorder.calls.clear();
+        run_step(s, Mode::Prefill, 1'000, s.stack->position(), Logits::Last, 401);
+        CHECK(s.recorder.calls == expected_calls(true));
+        CHECK(s.stack->logits().size() == std::size_t{kVocab});
+        run_step(s, Mode::Decode, 1, s.stack->position(), Logits::Last, 402);
+        CHECK(s.stack->sample(ttiom::dense::Sampling{}) == 0);
     }
     testing::set_replay(*s.stack, true);
 }

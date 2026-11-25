@@ -142,4 +142,42 @@ std::int64_t LayerTable::index_key_rows(int source) const {
     throw std::invalid_argument("layer table: layer " + std::to_string(source) + " is not a KV source");
 }
 
+SkipLayout skip_layout(const ModelArgs& args) {
+    const auto refuse = [](const std::string& what) {
+        return std::invalid_argument("prefill.layer_skip needs " + what);
+    };
+    const auto& ratios = args.compress_ratios;
+    const auto first = std::find(ratios.begin(), ratios.begin() + args.n_layers, 1);
+    if (first == ratios.begin() + args.n_layers) {
+        throw refuse("a layer with compress ratio 1; the model has no layer with compress ratio 1");
+    }
+    const auto source = static_cast<int>(first - ratios.begin());
+    const std::string s = "its source layer " + std::to_string(source) + " (the first with compress ratio 1)";
+    if (source >= args.n_layers - 1) {
+        throw refuse("layers after " + s + "; there is no layer after it");
+    }
+    const auto& kv = args.kv_source_layers;
+    if (std::find(kv.begin(), kv.end(), source) == kv.end()) {
+        throw refuse(s + " to be a KV source; kv_source_layers does not list layer " + std::to_string(source));
+    }
+    if (args.candidate_source_layer != source) {
+        throw refuse(
+            s + " to be the candidate source; candidate_source_layer " + std::to_string(args.candidate_source_layer) +
+            " differs");
+    }
+    for (int layer : kv) {
+        if (layer > source) {
+            throw refuse(
+                "no KV source after " + s + "; layer " + std::to_string(layer) +
+                " writes compressed KV and index keys");
+        }
+    }
+    for (int layer : args.engram_layer_ids) {
+        if (layer > source) {
+            throw refuse("no Engram layer after " + s + "; engram layer " + std::to_string(layer) + " lies after it");
+        }
+    }
+    return {.source = source, .tail = (std::int64_t{args.n_layers} - 1 - source) * (args.window_size - 1) + 1};
+}
+
 }  // namespace ttiom::dense

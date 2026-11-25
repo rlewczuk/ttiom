@@ -181,6 +181,7 @@ const std::set<std::string> engine_keys = {
     "prefill.shared_chunk_tokens",
     "prefill.stream_slots",
     "prefill.sweep_tokens",
+    "prefill.layer_skip",
     "threads.step_cpu",
     "threads.aux_cpus",
     "host.cpus",
@@ -341,6 +342,8 @@ TEST_SUITE("config") {
         CHECK(c.get_int("device.trace_region_mib") == 160);
         CHECK(c.get_int("prefill.chunk_tokens") == 2048);
         CHECK(c.get_int("prefill.shared_chunk_tokens") == 2048);
+        CHECK_FALSE(c.get_bool("prefill.layer_skip"));
+        CHECK(with_sets({"prefill.layer_skip=true"}).get_bool("prefill.layer_skip"));
         CHECK(c.get_int("cache.reserve_mib") == 600);
         CHECK(c.get_int("cache.write_kib") == 256);
         CHECK(c.get_int("engram.batch_readers") == 16);
@@ -681,6 +684,11 @@ TEST_SUITE("config") {
             std::vector<std::string>{"moe.skip.mass_budget", "moe.skip.substitute"});
         // A value equal to the default is not listed, whatever its source.
         CHECK(ttiom::engine::inactive_skip_keys(with_sets({"moe.skip.threshold=0", "moe.skip.min_keep=2"})).empty());
+    }
+
+    TEST_CASE("prefill.layer_skip reaches the dense config") {
+        CHECK_FALSE(ttiom::engine::device_params(with_sets({"model_dir=/m"})).dense.layer_skip);
+        CHECK(ttiom::engine::device_params(with_sets({"model_dir=/m", "prefill.layer_skip=true"})).dense.layer_skip);
     }
 
     TEST_CASE("prefill.stream_slots: \"auto\" or an integer >= 2") {

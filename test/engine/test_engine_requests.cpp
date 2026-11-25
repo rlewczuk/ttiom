@@ -1201,6 +1201,114 @@ TEST_SUITE("requests") {
         CHECK(h.fake().record().windows.size() < 100);
     }
 
+    TEST_CASE("layer skip: each chunk's full_from follows the plan; score never skips; the diag sums it") {
+        // Tail 100 at chunk 64: a 300-token prompt is fed 64, 64, 64, 64, 44 with 300, 236, 172, 108, 44 rows left;
+        // a chunk skips while 100 rows are left after it.
+        const std::vector<std::size_t> skipping{64, 64, 64, 0, 0};
+        Ids prompt(300);
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<std::int32_t>(3 + i % 200);
+        }
+        for (const bool on : {true, false}) {
+            CAPTURE(on);
+            EngineHarness h({"prefill.chunk_tokens=64", std::string("prefill.layer_skip=") + (on ? "true" : "false")});
+            Forwarding backend(h);
+            backend.info_layer_skip_tail = on ? 100 : 0;  // ModelInfo::layer_skip_tail: 0 with the key off
+            json a = gen("a", {{"temperature", 0}, {"max_tokens", 2}});
+            a["tokens"] = prompt;
+            json b = gen("b", {{"temperature", 0}, {"max_tokens", 2}});
+            b["tokens"] = Ids(prompt.begin(), prompt.begin() + 100);  // P <= T: nothing skips
+            h.send(a);
+            h.send(b);
+            h.send(json{{"type", "score"}, {"id", "s"}, {"tokens", prompt}});
+            h.close();
+            h.start(&backend);
+            CHECK(h.join() == 0);
+            // a's five chunks, then b's two (64 + 36); the score request makes no prefill call.
+            std::vector<std::size_t> expected = on ? skipping : std::vector<std::size_t>(5, 0);
+            expected.insert(expected.end(), {0, 0});
+            CHECK(backend.full_froms == expected);
+            Lines diags;
+            const Lines err = h.err().lines();
+            std::copy_if(err.begin(), err.end(), std::back_inserter(diags), [](const json& l) {
+                return l.at("type") == "diag" && l.contains("prompt_tokens");
+            });
+            REQUIRE(diags.size() == 2);
+            CHECK(diags[0].at("id") == "a");
+            CHECK(diags[0].at("prefill_skipped_rows") == (on ? 192 : 0));
+            CHECK(diags[1].at("prefill_skipped_rows") == 0);
+            CHECK(of(h.out().lines(), "final", "s").size() == 1);
+        }
+    }
+
+    TEST_CASE("layer skip under Prefill Sweeps: a sweep call never skips, a chunk call still does") {
+        // Tail 100 at chunk 64, sweep_tokens 256. Alone, a 700-token prompt is fed as sweeps of 256, 256 and 188 rows,
+        // which run every layer though the first two end before P − T (the reach of a prompt over sweep_tokens + T).
+        // Beside a decoding request (sessions 2), the turns while it has parts ready are 64-row chunks, and those
+        // that end at or before P − T skip. Which turns those are depends on when the reader admits it (load): every
+        // call keeps the rule; host_engine_sessions' sweep-rule simulation pins the mix.
+        Ids prompt(700);
+        for (std::size_t i = 0; i < prompt.size(); ++i) {
+            prompt[i] = static_cast<std::int32_t>(3 + i % 200);
+        }
+        {
+            EngineHarness h({"prefill.chunk_tokens=64", "prefill.sweep_tokens=256", "prefill.layer_skip=true"});
+            Forwarding backend(h);
+            backend.info_layer_skip_tail = 100;
+            json a = gen("a", {{"temperature", 0}, {"max_tokens", 2}});
+            a["tokens"] = prompt;
+            h.send(a);
+            h.close();
+            h.start(&backend);
+            CHECK(h.join() == 0);
+            CHECK(backend.prefill_rows == std::vector<std::size_t>{256, 256, 188});
+            CHECK(backend.full_froms == std::vector<std::size_t>{0, 0, 0});
+            CHECK(of(h.out().lines(), "final", "a").at(0).at("finish_reason") == "length");
+        }
+        {
+            EngineHarness h(
+                {"prefill.chunk_tokens=64",
+                 "prefill.sweep_tokens=256",
+                 "prefill.layer_skip=true",
+                 "sessions=2",
+                 "fake.eos_after=-1"});
+            Forwarding backend(h);
+            backend.info_layer_skip_tail = 100;
+            json d = gen("d", {{"temperature", 0}, {"max_tokens", 4}});
+            d["tokens"] = Ids{5, 6};
+            json a = gen("a", {{"temperature", 0}, {"max_tokens", 2}});
+            a["tokens"] = prompt;
+            h.send(a);  // session 0, the one Forwarding prefills; d at 1 feeds by parts
+            h.send(d);
+            h.close();
+            h.start(&backend);
+            CHECK(h.join() == 0);
+            REQUIRE(backend.prefill_rows.size() == backend.full_froms.size());
+            std::size_t at = 0, skipped = 0, sweeps = 0;
+            for (std::size_t i = 0; i < backend.prefill_rows.size(); ++i) {
+                const std::size_t n = backend.prefill_rows[i], from = backend.full_froms[i];
+                CAPTURE(i);
+                if (n > 64) {
+                    CHECK(from == 0);
+                    ++sweeps;
+                } else {
+                    CHECK(from == (at + n + 100 <= prompt.size() ? n : 0));
+                }
+                skipped += from;
+                at += n;
+            }
+            CHECK(at == prompt.size());
+            MESSAGE("beside a decoding request: ", sweeps, " sweeps, ", skipped, " rows skipped");
+            Lines diags;
+            const Lines err = h.err().lines();
+            std::copy_if(err.begin(), err.end(), std::back_inserter(diags), [](const json& l) {
+                return l.at("type") == "diag" && l.contains("prompt_tokens") && l.at("id") == "a";
+            });
+            REQUIRE(diags.size() == 1);
+            CHECK(diags[0].at("prefill_skipped_rows") == skipped);
+        }
+    }
+
     TEST_CASE("stderr: t on every line, code and message on warnings and errors; promotion_failed; diag per level") {
         for (const char* level : {"info", "warning"}) {
             CAPTURE(level);
@@ -1299,8 +1407,8 @@ TEST_SUITE("requests") {
                 Forwarding::reset(session);
                 own_calls_.at(static_cast<std::size_t>(session)) = 0;
             }
-            void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
-                Forwarding::prefill(session, ids);
+            void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
+                Forwarding::prefill(session, ids, full_from);
                 ++own_calls_.at(static_cast<std::size_t>(session));
                 bump(prefill_step());
             }

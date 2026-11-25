@@ -26,6 +26,29 @@ struct PromptFeed {
 };
 PromptFeed prompt_feed(std::int64_t left, std::int64_t cap, std::int32_t sessions);
 
+// prefill.layer_skip (docs/architecture.md § 3.1): a prompt chunk of `rows` with `left` rows still to feed (its own
+// included) ends at or before P − T when left − rows >= T; it then skips the source's FFN and the layers after, and
+// its Backend::prefill full_from is `rows`. Else 0: every row runs every layer. `tail` 0 (the key off) never skips,
+// nor does a chunk of at most 32 rows (a 32-row step's shape, never a chunk step's), nor a Prefill Sweep (more rows
+// than `chunk`, prefill.chunk_tokens), wherever it ends.
+std::int64_t full_from(std::int64_t left, std::int64_t rows, std::int64_t chunk, std::int64_t tail);
+
+// A prompt's calls alone (prompt_feed's sequence, uncut, at most max(chunk_tokens, sweep_tokens) rows), each with its
+// full_from; flag false skips nothing. A pure function of its arguments (rules 5 and 6).
+struct PlannedChunk {
+    std::int64_t first, rows;
+    bool chunk;  // false: a short-prompt part, which never skips
+    std::int64_t full_from;
+    bool operator==(const PlannedChunk&) const = default;
+};
+std::vector<PlannedChunk> prompt_plan(
+    std::int64_t prompt,
+    std::int64_t chunk_tokens,
+    std::int64_t sweep_tokens,
+    std::int32_t sessions,
+    std::int64_t tail,
+    bool flag);
+
 // The lowest free session (rule 3); -1 when every one is used.
 std::int32_t lowest_free(const std::vector<bool>& used);
 

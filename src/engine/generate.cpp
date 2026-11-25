@@ -95,7 +95,8 @@ public:
                     .chunk = f.chunk,
                     .kind = PartKind::prompt,
                     .ids = prompt.subspan(fed_, static_cast<std::size_t>(f.rows)),
-                    .logits = {}};
+                    .logits = {},
+                    .left = static_cast<std::int64_t>(prompt_.size() - fed_)};
             }
             case State::decode:
                 return Feed{.chunk = false, .kind = PartKind::decode, .ids = std::span(&previous_, 1), .logits = {}};

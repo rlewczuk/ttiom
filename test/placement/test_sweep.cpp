@@ -534,6 +534,39 @@ TEST_SUITE("sweep") {
         CHECK(trace.segments[0].steps[0].tokens == 2);
     }
 
+    TEST_CASE("a layer-skip chunk's step of records 0 .. S − 1 groups as one step and replays") {
+        // prefill.layer_skip: the first chunk's records stop at the skip source; the trace format is unchanged.
+        constexpr std::uint16_t S = 20;
+        const fs::path path = scratch_dir() / "sweep-layer-skip.trace";
+        Config c;
+        c.trace = path;
+        {
+            auto rec = open_trace(c, kDims, tick_clock({100, 150}));
+            REQUIRE(rec);
+            for (std::uint64_t chunk = 0; chunk < 2; ++chunk) {
+                for (std::uint16_t l = 0; l < (chunk == 0 ? S : kDims.layers); ++l) {
+                    record_step(*rec, Phase::prefill, chunk * 2, 2, l, std::vector<Expert>(12, 1), 10.0f);
+                }
+            }
+            record_tick(*rec, Phase::prefill, 4);
+            for (std::uint16_t l = 0; l < kDims.layers; ++l) {
+                record_step(*rec, Phase::decode, 4, 1, l, {1, 2, 3, 4, 5, 6}, 1.0f);
+            }
+            record_tick(*rec, Phase::decode, 1);
+        }
+        const sw::Trace trace = sw::load_trace(path);
+        REQUIRE(trace.segments.size() == 2);
+        REQUIRE(trace.segments[0].steps.size() == 2);
+        CHECK(trace.segments[0].steps[0].layers.size() == S);
+        CHECK(trace.segments[0].steps[1].layers.size() == kDims.layers);
+        CHECK(trace.segments[1].steps[0].layers.size() == kDims.layers);
+        c.trace.clear();
+        const Budgets budgets = one_card(std::uint64_t{80} * 20'000'000, std::vector<std::uint64_t>(40, 20'000'000));
+        const sw::Metrics m = sw::replay(trace, expert0_profile(), budgets, c);
+        CHECK(m.picks == std::uint64_t{12} * (S + kDims.layers) + std::uint64_t{6} * kDims.layers);
+        CHECK(m.decode_picks == std::uint64_t{6} * kDims.layers);
+    }
+
     TEST_CASE("the budget solver on docs/architecture.md § 5.1's table") {
         const UsageProfile profile = expert0_profile();
         const std::vector<std::uint64_t> sb = sw::table_5_1();

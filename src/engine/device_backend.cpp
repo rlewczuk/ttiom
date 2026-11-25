@@ -27,6 +27,8 @@
 #include <tt-metalium/mesh_device.hpp>
 
 #include "dense/cpu_mask.hpp"
+#include "dense/layer_table.hpp"
+#include "dense/model_args.hpp"
 #include "engine/events.hpp"
 #include "memory_ledger.hpp"
 #include "moe/adapters.hpp"
@@ -55,6 +57,7 @@ DeviceParams device_params(const Config& c) {
     p.dense.sessions = static_cast<int>(c.get_int("sessions"));
     p.dense.context_length = c.get_int("context_length");
     p.dense.chunk_tokens = static_cast<int>(c.get_int("prefill.chunk_tokens"));
+    p.dense.layer_skip = c.get_bool("prefill.layer_skip");
     p.device.device_id = static_cast<int>(c.get_int("device.id"));
     p.device.trace_region_bytes = static_cast<std::size_t>(c.get_int("device.trace_region_mib")) << 20;
     p.device.command_queues = 2;
@@ -316,7 +319,7 @@ public:
         return stack_->position(session);
     }
 
-    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override {
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
         check_session(session);
         check_feed(session, ids, "prefill");
         if (ids.size() > static_cast<std::size_t>(dense::sweep_rows(p_.dense))) {
@@ -324,12 +327,18 @@ public:
                 "prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than prefill.sweep_tokens " +
                 std::to_string(dense::sweep_rows(p_.dense)));
         }
+        if (full_from != 0 && (layer_skip_tail_ == 0 || full_from != ids.size())) {
+            throw std::invalid_argument(
+                "prefill: full_from " + std::to_string(full_from) + " of " + std::to_string(ids.size()) +
+                " ids, with layer_skip_tail " + std::to_string(layer_skip_tail_));
+        }
         if (!rows_) {
             stack_->run(dense::Step{
                 .mode = dense::Mode::Prefill,
                 .tokens = ids,
                 .start_pos = stack_->position(),
-                .logits = dense::Logits::None});
+                .logits = dense::Logits::None,
+                .full_from = full_from});
             return;
         }
         const std::int64_t start = stack_->position(session);
@@ -346,7 +355,8 @@ public:
             .logits = dense::Logits::None,
             .sessions = std::span<const std::int32_t>(row_sessions_).first(n),
             .positions = std::span<const std::int64_t>(row_positions_).first(n),
-            .modes = std::span<const dense::Mode>(row_modes_).first(n)});
+            .modes = std::span<const dense::Mode>(row_modes_).first(n),
+            .full_from = full_from});
         last_row_.fill(-1);
         last_row_[static_cast<std::size_t>(session)] = static_cast<int>(n) - 1;
     }
@@ -488,6 +498,13 @@ private:
     // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1); docs/engine.md § Startup gives the order.
     void open() {
         dir_ = at_step("model_dir", [&] { return ModelDir::open(p_.model_dir); });
+        if (p_.dense.layer_skip) {  // before the device opens: a layout that does not qualify refuses the key
+            layer_skip_tail_ = at_step("layer_skip", [&] {
+                return dense::skip_layout(dense::ModelArgs::parse(dir_->device_pack().metadata().get<std::string>(
+                                              "ttiom-pack.config.inference")))
+                    .tail;
+            });
+        }
         form_ = open_host_form(*dir_, p_.host_form);
         at_step("reader", [&] { open_reader(); });
         at_step("usage profile", [&] {
@@ -588,7 +605,8 @@ private:
                 .cache_slots = total,
                 .sessions = p_.dense.sessions,
                 .chunk_tokens = p_.dense.chunk_tokens,
-                .sweep_tokens = dense::sweep_rows(p_.dense)};
+                .sweep_tokens = dense::sweep_rows(p_.dense),
+                .layer_skip_tail = layer_skip_tail_};
         });
     }
 
@@ -818,6 +836,7 @@ private:
     bool loads_started_ = false;
     std::atomic<bool> loads_reported_{false};  // set on CACHE's thread
     ModelInfo info_{};
+    std::int64_t layer_skip_tail_ = 0;
     // sessions > 1 (picked once at open): the per-row fields of a step, allocated at open (no allocation in a step).
     bool rows_ = false;
     std::vector<std::int32_t> row_tokens_, row_sessions_;

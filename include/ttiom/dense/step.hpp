@@ -23,6 +23,10 @@ struct Step {
     std::span<const int64_t> positions{};        // per row: the row's position in its Session
     std::span<const Mode> modes{};               // per row: Decode, Score or Prefill
     std::span<const std::uint8_t> logit_rows{};  // per row, with Logits::All: 1 = logits() returns the row
+    // Config::layer_skip: the first row that runs the layers past the skip source; 0 = every row, or rows = none
+    // (the step ends before its prompt's tail, docs/architecture.md § 3.1): a chunk step of Prefill rows only, with
+    // Logits::None. Rows before it run the layers up to the source and the source's attention part.
+    std::size_t full_from = 0;
 };
 
 inline constexpr int kMaxSessions = 32;  // Config::sessions' upper bound (docs/architecture.md § 8.2)
@@ -37,6 +41,8 @@ struct Config {
     // A prefill Step of one Session may have up to this many rows, run as a Prefill Sweep of chunks of chunk_tokens
     // (docs/architecture.md § 3.2): a multiple of chunk_tokens, at least chunk_tokens. 0 or chunk_tokens: no sweep.
     int sweep_tokens = 0;
+    // prefill.layer_skip: open resolves the skip layout (skip_layout) and a chunk step may set Step::full_from.
+    bool layer_skip = false;
 };
 
 // Config::sweep_tokens resolved: chunk_tokens when 0.

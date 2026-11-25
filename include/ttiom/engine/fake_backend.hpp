@@ -81,7 +81,7 @@ public:
     using Backend::window;
     void reset(std::int32_t session) override;
     std::int64_t position(std::int32_t session) const override;
-    void prefill(std::int32_t session, std::span<const std::int32_t> ids) override;
+    void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override;
     void end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) override;
     void window(std::span<const Part> parts) override;
     void sample(std::span<const SampleRow> rows, std::span<std::int32_t> out) override;

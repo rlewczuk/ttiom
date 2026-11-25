@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "dense/testing.hpp"
+#include "engine/scheduler.hpp"
 #include "host_pack_map.hpp"
 #include "moe/adapters.hpp"
 #include "moe/testing.hpp"
@@ -328,7 +329,7 @@ MoeStack::MoeStack(
 
 MoeStack::~MoeStack() { stack_.reset(); }
 
-int32_t MoeStack::prefill(std::span<const int32_t> tokens, std::vector<float>* last_logits) {
+int32_t MoeStack::prefill(std::span<const int32_t> tokens, std::vector<float>* last_logits, std::int64_t tail) {
     if (tokens.empty()) {
         throw std::invalid_argument("MoeStack::prefill: no tokens");
     }
@@ -336,11 +337,17 @@ int32_t MoeStack::prefill(std::span<const int32_t> tokens, std::vector<float>* l
         const std::span<const int32_t> chunk =
             tokens.subspan(at, std::min(tokens.size() - at, static_cast<std::size_t>(chunk_tokens_)));
         const bool last = at + chunk.size() == tokens.size();
+        const std::int64_t from = ::ttiom::engine::detail::full_from(
+            static_cast<std::int64_t>(tokens.size() - at),
+            static_cast<std::int64_t>(chunk.size()),
+            chunk_tokens_,
+            tail);
         stack_->run(Step{
             .mode = Mode::Prefill,
             .tokens = chunk,
             .start_pos = stack_->position(),
-            .logits = last && last_logits != nullptr ? Logits::Last : Logits::None});
+            .logits = last && last_logits != nullptr ? Logits::Last : Logits::None,
+            .full_from = static_cast<std::size_t>(from)});
         if (last && last_logits != nullptr) {
             const std::span<const float> l = stack_->logits();
             last_logits->assign(l.begin(), l.end());
@@ -371,7 +378,7 @@ std::span<const float> MoeStack::score(std::span<const int32_t> tokens) {
     return stack_->logits();
 }
 
-Generated MoeStack::generate_greedy(std::span<const int32_t> prompt, int n, bool logits) {
+Generated MoeStack::generate_greedy(std::span<const int32_t> prompt, int n, bool logits, std::int64_t tail) {
     Generated g;
     if (n <= 0) {
         return g;
@@ -379,7 +386,7 @@ Generated MoeStack::generate_greedy(std::span<const int32_t> prompt, int n, bool
     std::vector<float> row;
     std::vector<float>* want = logits ? &row : nullptr;
     reset();
-    int32_t t = prefill(prompt, want);
+    int32_t t = prefill(prompt, want, tail);
     for (int i = 0;; ++i) {
         g.tokens.push_back(t);
         g.logits.insert(g.logits.end(), row.begin(), row.end());

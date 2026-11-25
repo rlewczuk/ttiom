@@ -486,7 +486,7 @@ public:
     void load_initial_experts(bool) override { act(); }
     void reset(std::int32_t) override { act(); }
     std::int64_t position(std::int32_t) const override { return 0; }
-    void prefill(std::int32_t, std::span<const std::int32_t>) override { act(); }
+    void prefill(std::int32_t, std::span<const std::int32_t>, std::size_t) override { act(); }
     void end_prompt(std::int32_t, bool, std::int64_t) override { act(); }
     void window(std::span<const ttiom::engine::Part>) override { act(); }
     void sample(std::span<const ttiom::engine::SampleRow>, std::span<std::int32_t> out) override {
@@ -1083,37 +1083,45 @@ TEST_SUITE("startup") {
 
     // 005-SSD-STREAMING/HOST-TIER/REPLICAS/COPIES: the mini Model Directory stops at step model_dir (its shape is not
     // the model's), so the case reads the real directory, read-only, and stops at step reader before the device.
+    // With prefill.layer_skip on too: its open step (the layout check) runs after model_dir and passes on the model's
+    // layout, before the reader and the device (005-SSD-STREAMING/LAYER-SKIP).
     TEST_CASE("build/ttiom: a missing reader.replica_dirs directory is startup_failed at step reader, exit 3") {
         const char* model = std::getenv("TTIOM_MODEL_DIR");  // NOLINT(concurrency-mt-unsafe): read only
         REQUIRE(model != nullptr);
         const std::string missing =
             (std::filesystem::temp_directory_path() / ("ttiom-no-replica-" + std::to_string(::getpid()))).string();
-        Subprocess p(
-            {TTIOM_BIN,
-             "--model-dir",
-             model,
-             "--set",
-             "reader.replica_dirs=[\"" + missing + "\"]",
-             "--set",
-             "memory.lock_host_variants=false",
-             "--set",
-             "placement.profile.read_only=true"});
-        p.close_stdin();
-        const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
-        CHECK_FALSE(f.killed);
-        CHECK(f.exit_code == 3);
-        CHECK(f.out.empty());
-        REQUIRE(f.err.size() == 2);  // no reader diag: the check runs before the Reader
-        for (const auto& l : f.err) {
-            ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
+        for (const bool layer_skip : {false, true}) {
+            CAPTURE(layer_skip);
+            Subprocess p(
+                {TTIOM_BIN,
+                 "--model-dir",
+                 model,
+                 "--set",
+                 "reader.replica_dirs=[\"" + missing + "\"]",
+                 "--set",
+                 "memory.lock_host_variants=false",
+                 "--set",
+                 "placement.profile.read_only=true",
+                 "--set",
+                 std::string("prefill.layer_skip=") + (layer_skip ? "true" : "false")});
+            p.close_stdin();
+            const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
+            CHECK_FALSE(f.killed);
+            CHECK(f.exit_code == 3);
+            CHECK(f.out.empty());
+            REQUIRE(f.err.size() == 2);  // no reader diag: the check runs before the Reader
+            for (const auto& l : f.err) {
+                ttiom::test::engine::check_strict(l.text, ttiom::protocol::Stream::err);
+            }
+            CHECK(json::parse(f.err[0].text)["type"] == "config");
+            CHECK(json::parse(f.err[0].text)["config"]["prefill.layer_skip"] == layer_skip);
+            const json fatal = json::parse(f.err[1].text);
+            CHECK(fatal["type"] == "fatal");
+            CHECK(fatal["code"] == "startup_failed");
+            const std::string message = fatal.value("message", "");
+            CAPTURE(message);
+            CHECK(message.starts_with("reader: replica " + missing + ": cannot open the directory: "));
         }
-        CHECK(json::parse(f.err[0].text)["type"] == "config");
-        const json fatal = json::parse(f.err[1].text);
-        CHECK(fatal["type"] == "fatal");
-        CHECK(fatal["code"] == "startup_failed");
-        const std::string message = fatal.value("message", "");
-        CAPTURE(message);
-        CHECK(message.starts_with("reader: replica " + missing + ": cannot open the directory: "));
     }
 
     TEST_CASE(

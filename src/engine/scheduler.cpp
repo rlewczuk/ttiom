@@ -17,6 +17,31 @@ PromptFeed prompt_feed(std::int64_t left, std::int64_t cap, std::int32_t session
     return {.chunk = false, .rows = left};
 }
 
+std::int64_t full_from(std::int64_t left, std::int64_t rows, std::int64_t chunk, std::int64_t tail) {
+    return tail > 0 && rows > static_cast<std::int64_t>(step_rows) && rows <= chunk && left - rows >= tail ? rows : 0;
+}
+
+std::vector<PlannedChunk> prompt_plan(
+    std::int64_t prompt,
+    std::int64_t chunk_tokens,
+    std::int64_t sweep_tokens,
+    std::int32_t sessions,
+    std::int64_t tail,
+    bool flag) {
+    std::vector<PlannedChunk> plan;
+    const std::int64_t cap = std::max(chunk_tokens, sweep_tokens);
+    for (std::int64_t at = 0; at < prompt;) {
+        const PromptFeed f = prompt_feed(prompt - at, cap, sessions);
+        plan.push_back(
+            {.first = at,
+             .rows = f.rows,
+             .chunk = f.chunk,
+             .full_from = f.chunk && flag ? full_from(prompt - at, f.rows, chunk_tokens, tail) : 0});
+        at += f.rows;
+    }
+    return plan;
+}
+
 std::int32_t lowest_free(const std::vector<bool>& used) {
     const auto it = std::find(used.begin(), used.end(), false);
     return it == used.end() ? -1 : static_cast<std::int32_t>(it - used.begin());

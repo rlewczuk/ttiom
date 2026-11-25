@@ -9,6 +9,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <numeric>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -44,6 +45,8 @@ using ttiom::dense::LayerTable;
 using ttiom::dense::Logits;
 using ttiom::dense::Mode;
 using ttiom::dense::ModelArgs;
+using ttiom::dense::skip_layout;
+using ttiom::dense::SkipLayout;
 using ttiom::dense::Step;
 using ttiom::test::dense::kModelConfigJson;
 
@@ -813,6 +816,59 @@ TEST_CASE("check_step returns R and rejects bad steps") {
         check_step(Step{Mode::Decode, one, 4'096, Logits::Last}, 4'096, config, vocab), std::invalid_argument);
     CHECK_THROWS_AS(r_of(Mode::Prefill, 2'048, 2'049), std::invalid_argument);
     CHECK_THROWS_AS(r_of(Mode::Prefill, 2'048, 0, Logits::All), std::invalid_argument);
+}
+
+TEST_CASE("check_step: full_from is 0 or rows, and rows only on a layer-skip chunk of Prefill rows without logits") {
+    const Config on{.context_length = 8'192, .chunk_tokens = 2'048, .layer_skip = true};
+    const int vocab = 129'280;
+    const std::vector<std::int32_t> chunk(2'048, 7), part(32, 7), tail(40, 7);
+    const auto step = [](std::span<const std::int32_t> tokens, std::size_t from, Logits logits = Logits::None) {
+        return Step{.mode = Mode::Prefill, .tokens = tokens, .start_pos = 0, .logits = logits, .full_from = from};
+    };
+    CHECK(check_step(step(chunk, 2'048), 0, on, vocab) == 2'048);
+    CHECK(check_step(step(tail, 40), 0, on, vocab) == 2'048);  // a short chunk at the chunk shape
+    CHECK(check_step(step(chunk, 0, Logits::Last), 0, on, vocab) == 2'048);
+    const auto refused = [&](const Step& s, const Config& c, const std::string& part_of_message) {
+        CAPTURE(part_of_message);
+        try {
+            (void)check_step(s, 0, c, vocab);
+            FAIL("accepted");
+        } catch (const std::invalid_argument& e) {
+            const std::string what = e.what();
+            CAPTURE(what);
+            CHECK(what.find(part_of_message) != std::string::npos);
+        }
+    };
+    refused(step(chunk, 1'000), on, "full_from");                   // a partial chunk: variant (a) only
+    refused(step(chunk, 2'049), on, "full_from");                   // past the rows
+    refused(step(chunk, 2'048, Logits::Last), on, "Logits::None");  // the last row has no logits
+    refused(step(part, 32), on, "chunk step");                      // the 32-row shape
+    refused(step(chunk, 2'048), Config{.context_length = 8'192, .chunk_tokens = 2'048}, "layer_skip");
+    const Step decode{
+        .mode = Mode::Decode,
+        .tokens = std::span(chunk).first(1),
+        .start_pos = 0,
+        .logits = Logits::None,
+        .full_from = 1};
+    refused(decode, on, "Prefill");
+    // A sweep (rows over chunk_tokens) never skips.
+    const std::vector<std::int32_t> swept(4'096, 7);
+    refused(
+        step(swept, 4'096),
+        Config{.context_length = 8'192, .chunk_tokens = 2'048, .sweep_tokens = 4'096, .layer_skip = true},
+        "Prefill Sweep");
+    // Per-row steps: every row Prefill.
+    const std::vector<std::int32_t> sessions(2'048, 0);
+    std::vector<std::int64_t> positions(2'048);
+    std::iota(positions.begin(), positions.end(), 0);
+    std::vector<Mode> modes(2'048, Mode::Prefill);
+    const Config rows_on{.context_length = 8'192, .chunk_tokens = 2'048, .sessions = 2, .layer_skip = true};
+    const std::array<std::int64_t, 2> at{0, 0};
+    Step rows = step(chunk, 2'048);
+    rows.sessions = sessions;
+    rows.positions = positions;
+    rows.modes = modes;
+    CHECK(check_step(rows, at, rows_on, vocab) == 2'048);
 }
 
 TEST_CASE("check_step rule 4: a prefill Step of one Session has up to sweep_tokens rows, at the chunk shape") {
@@ -1823,4 +1879,67 @@ TEST_CASE("Chunk scalars: v1's bases without a chunk Session, the Session's offs
     CHECK(session_key_rows(four, 20, 3) == 3 * 4'096);
     CHECK(session_key_rows(four, 2, 3) == 3 * 2'048);
     CHECK(state_slot(3) == 6);
+}
+
+TEST_CASE("skip_layout: the model's source layer and tail come from its config") {
+    // The first ratio-1 layer, and D (W − 1) + 1 over the layers after it (LAYER-SKIP-CHECK findings § 2).
+    const ModelArgs args = model_args();
+    int first_ratio1 = 0;
+    while (args.compress_ratios.at(first_ratio1) != 1) {
+        ++first_ratio1;
+    }
+    const SkipLayout layout = skip_layout(args);
+    CHECK(layout.source == first_ratio1);
+    CHECK(layout.source == args.candidate_source_layer);
+    CHECK(layout.tail == (args.n_layers - 1 - first_ratio1) * (args.window_size - 1) + 1);
+    CHECK(layout.tail == 2'414);  // the findings' value for this model
+}
+
+TEST_CASE("skip_layout refuses layouts whose later layers own KV or index keys, or read other candidates") {
+    const auto refused = [](const ModelArgs& args, const std::string& part) {
+        CAPTURE(part);
+        try {
+            (void)skip_layout(args);
+            FAIL("accepted");
+        } catch (const std::invalid_argument& e) {
+            const std::string what = e.what();
+            CAPTURE(what);
+            CHECK(what.starts_with("prefill.layer_skip needs "));
+            CHECK(what.find(part) != std::string::npos);
+        }
+    };
+    const ModelArgs base = model_args();
+    {
+        ModelArgs args = base;
+        std::ranges::replace(args.compress_ratios, 1, 2);
+        refused(args, "no layer with compress ratio 1");
+    }
+    {
+        ModelArgs args = base;
+        args.kv_source_layers = {2, 8, 14};
+        refused(args, "layer 20");
+    }
+    {
+        ModelArgs args = base;
+        args.candidate_source_layer = 24;
+        refused(args, "candidate_source_layer 24");
+    }
+    {
+        ModelArgs args = base;
+        args.kv_source_layers.push_back(30);
+        refused(args, "layer 30");
+    }
+    {
+        ModelArgs args = base;
+        args.engram_layer_ids.push_back(25);
+        refused(args, "engram layer 25");
+    }
+    {
+        ModelArgs args = base;
+        std::fill(args.compress_ratios.begin(), args.compress_ratios.end() - 1, 2);
+        args.compress_ratios.back() = 1;
+        args.kv_source_layers = {2, args.n_layers - 1};
+        args.candidate_source_layer = args.n_layers - 1;
+        refused(args, "no layer after it");
+    }
 }

@@ -757,6 +757,36 @@ TEST_CASE("MOE: trace and timings") {
     }
 }
 
+TEST_CASE("MOE: trace of a layer-skip chunk: records of the routed layers only, then a full step's 40") {
+    const std::filesystem::path path = scratch_dir() / "trace-skip.bin";
+    placement::Config config;
+    config.trace = path;
+    auto trace = placement::open_trace(config, {40, 384, 6});
+    REQUIRE(trace);
+    Rig rig({uniform(4)}, {}, trace.get());
+    Driver d = rig.driver();
+    d.layers = 20;
+    d.run(Mode::Prefill, 0, kChunk);
+    d.layers = kLayers;
+    d.run(Mode::Prefill, kChunk, kChunk);
+    trace->flush();
+    std::vector<placement::StepRecord> records;
+    placement::TraceReader reader(path);
+    while (auto r = reader.next()) {
+        if (auto* s = std::get_if<placement::StepRecord>(&*r)) {
+            records.push_back(std::move(*s));
+        }
+    }
+    REQUIRE(records.size() == 20 + 40);
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        CAPTURE(i);
+        const bool first = i < 20;
+        CHECK(records[i].layer == (first ? i : i - 20));
+        CHECK(records[i].pos == (first ? 0 : kChunk));
+        CHECK(records[i].tokens == kChunk);
+    }
+}
+
 namespace {
 // A clock that moves 1 µs at every read: each scope charges a positive time.
 ttiom::perf::Breakdown::Clock::time_point ticking_time{};

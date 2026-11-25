@@ -93,9 +93,9 @@ void TimedBackend::reset(std::int32_t session) {
     inner_.reset(session);
 }
 
-void TimedBackend::prefill(std::int32_t session, std::span<const std::int32_t> ids) {
+void TimedBackend::prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) {
     const Step step(watchdog_, "prefill");
-    inner_.prefill(session, ids);
+    inner_.prefill(session, ids, full_from);
 }
 
 void TimedBackend::end_prompt(std::int32_t session, bool completed, std::int64_t prompt_tokens) {

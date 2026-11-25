@@ -223,6 +223,21 @@ The bound is min(compute-bound rate, chunk tokens × drive rate ÷ the chunk's O
 - Memory: every capped run `cap_honoured` true, peak RSS 61.3-62.0 GiB at 64 GiB.
 - Reports: `$TTIOM_DATA_DIR/eval/prefill-stream-run{1,2,3,4}-20261123-*`.
 
+## Prefill layer-skip (`005-SSD-STREAMING/LAYER-SKIP`)
+
+`prefill.layer_skip` (off by default; `docs/architecture.md` § 3.1) skips the source's FFN and the layers after it for the chunks that end at or before P − 2,414: 2 of the speed prompt's 4 chunks at chunk 2,048. Gate (2026-11-25): `ttiom-eval abba --kind speed --cores 16 --b prefill.layer_skip=true` with `--cap-gib default` and `--cap-gib 64` (IQ2_XS, the Model Directory's one drive), 2 rounds each, build `37e9414` (the engine code of `5bd223b`), tt-metal `670c211f1e`; reports under `/v/data2/tmp/layer-skip-gate/` (script `/v/data2/tmp/layer-skip-gate.sh`). Every run started past the quiet gate; other Workers' jobs arrived during several (end load1 up to 103).
+
+| cell | chunk | round | off (A) prefill tok/s | on (B) prefill tok/s | ratio | run ids (start) | end load1 of the runs |
+|---|---|---|---|---|---|---|---|
+| 16 cores, default cap ("186 GB"), IQ2_XS | 2,048 | 1 | 109.0, 93.6 | 167.5, 170.4 | 1.668 | `abba-default/r1-*` (00:42-01:08) | 20.7, 14.1, 12.7, 102.9 |
+| | | 2 | 129.4, 128.9 | 171.7, 171.5 | **1.329** | `abba-default/r2-*` (01:08-02:08) | 11.4, 12.1, 13.3, 12.6 |
+| 16 cores, 64 GB, IQ2_XS, one drive | 2,048 | 1 | 39.7, 39.1 | 50.9, 51.6 | **1.301** | `abba-64/r1-*` (02:08-02:50) | 17.8, 29.3, 18.9, 16.8 |
+
+- The default cell's round 1 has both A runs under later load (they lost up to a third of prefill), so its 1.668 overstates; round 2, whose runs all ended below load1 16, gives 1.329 against the prediction's 1.327 (`../LAYER-SKIP-CHECK` findings § 8, `research/predict_skip.py`: 130.0 → 172.5). Decode is unchanged: 9.78-9.90 tok/s in every run.
+- The 64 GB cell is SSD bound: 1.301 against the predicted 1.343 (37.8 → 50.8). Its round 2 stopped at a `gate_timeout` (another Worker's speed run) after `r2-1-A` (39.5).
+- Streamed MXFP4 at 64 GB over the three Replicas (`engine_layer_skip_stream`, Reproducible, one run each): prefill 118.8 s → 84.4 s (×1.41), streamed Offline bytes 699.2 → 525.6 GB, demand bytes equal to them.
+- **Under Prefill Sweeps** (`005-SSD-STREAMING/LAYER-MAJOR-SWEEP`, after these runs): a sweep call never skips (`docs/architecture.md` § 3.1). The default cell keeps every record resident, so "auto" runs no sweep there and its ratio stands. The 64 GB cells keep Host Form records Offline, so "auto" makes the speed prompt one sweep that skips nothing; the ratios above hold there with `prefill.sweep_tokens` set to the chunk, while the sweep alone reads each Offline Expert once per prompt (§ Prefill Sweep, run (g): 219.6 GB against the chunks' 754.7 GB in run (c) of § Prefill chunk growth). In `engine_layer_skip_stream`'s cell (three Replicas, head `3a18912`), the key on with "auto" (one 8,192-row sweep, nothing skipped) took prefill 41.9 s and 204.1 GB of demand, against 85.9 s skipping at sweep_tokens 2,048 and 113.3 s off.
+
 ## Prefill chunk growth (`005-SSD-STREAMING/PREFILL-WINDOW`)
 
 A grown chunk (`prefill.chunk_tokens` > 2,048, the R shape at open) reads each Offline Expert once per more rows, at the cost of Expert Cache slots; at `sessions` > 1 a chunk takes at most `prefill.shared_chunk_tokens` rows while another request has a part ready (`docs/engine.md` § Generation). Five `ttiom-eval speed` runs as in § Streaming prefill (8,192-token prompt, 257 tokens, the fill waited for, no `--cold`, one 660p `nvme0n1`, 8 cores, `prefill.stream_slots` "auto", `sessions` 1), 2026-11-23/24, build stamp `b0a06c0` (`ttiom_dirty` false), one device job each, 5.1–16.4 min of engine time; each wrote under 0.3 MiB (its report; `placement.profile.shipped_only`, so no Usage Profile save). Command (`/v/data2/tmp/prefill-window-runs.sh <worktree> [a b c d r]` runs them, `/v/data2/tmp/prefill-stream-read-eff.py <run dir> [--compute-bound T]` computes the figures):

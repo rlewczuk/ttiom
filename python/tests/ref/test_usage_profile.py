@@ -27,6 +27,23 @@ def test_write_refuses_a_layer_off_k_times_tokens_and_writes_no_file(tmp_path, d
     assert not path.exists()
 
 
+def test_write_accepts_a_later_layer_short_by_whole_tokens_and_refuses_layer_0(tmp_path):
+    # A prompt under prefill.layer_skip counts no picks past the skip source for its skipped rows: a later layer sums
+    # to k times fewer tokens; layer 0 counts every token (docs/formats.md § Usage Profile).
+    counts = np.array(EXAMPLE["counts"])
+    counts[1, 3] -= 2  # one token fewer, k = 2
+    usage_profile.write(tmp_path / "short.bin", UsageProfile(**{**EXAMPLE, "counts": counts}))
+    assert usage_profile.read(tmp_path / "short.bin").counts[1].sum() == 6
+    counts = np.array(EXAMPLE["counts"])
+    counts[0, 2] -= 2
+    with pytest.raises(ValueError, match="layer 0"):
+        usage_profile.write(tmp_path / "layer0.bin", UsageProfile(**{**EXAMPLE, "counts": counts}))
+    counts = np.array(EXAMPLE["counts"])
+    counts[1, 3] += 2
+    with pytest.raises(ValueError, match="layer 1"):
+        usage_profile.write(tmp_path / "over.bin", UsageProfile(**{**EXAMPLE, "counts": counts}))
+
+
 @pytest.mark.parametrize(("field", "width"), [("source", 56), ("model", 32)])
 def test_write_refuses_a_string_over_its_field_and_accepts_a_full_one(tmp_path, field, width):
     usage_profile.write(tmp_path / "full.bin", UsageProfile(**{**EXAMPLE, field: "é" * (width // 2)}))

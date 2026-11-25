@@ -344,6 +344,34 @@ TEST_SUITE("device") {
         CHECK(std::all_of(b.begin() + std::ptrdiff_t{16} * kDim, b.end(), [](float v) { return v == 0.0F; }));
     }
 
+    TEST_CASE("prefill groups: a row's output is the same bits alone and among other rows' picks in its groups") {
+        // 005-SSD-STREAMING/LAYER-SKIP (findings § 10 rule 12): rows a layer-skip prompt changes (the cone rows at
+        // stale inputs) must not change a needed row's Hot sums through the grouped passes. Alone, each slot holds one
+        // row (one group of 32); among the others ~96 rows a slot, several passes of 128-row groups.
+        const std::vector<float> x = golden_x(0, kMaxRows);
+        for (const int layer : {0, 3}) {
+            CAPTURE(layer);
+            const Layer& l = model().layers[layer];
+            const std::vector<HotPick> all = picks_for(l, kMaxRows, 6, layer);
+            for (const int t : {0, 77, kMaxRows - 1}) {
+                CAPTURE(t);
+                std::vector<HotPick> mine;
+                for (const HotPick& p : all) {
+                    if (p.row == t) {
+                        mine.push_back(p);
+                    }
+                }
+                REQUIRE(mine.size() == 6);
+                const std::vector<float> alone = run_call(layer, kMaxRows, x, mine);
+                const std::vector<float> among = run_call(layer, kMaxRows, x, all);
+                const std::size_t at = static_cast<std::size_t>(t) * kDim;
+                CHECK(
+                    // NOLINTNEXTLINE(bugprone-suspicious-memory-comparison): bit-exact rows wanted
+                    std::memcmp(among.data() + at, alone.data() + at, kDim * sizeof(float)) == 0);
+            }
+        }
+    }
+
     TEST_CASE("decode scan: a row's output is the same bits alone and among 31 other rows") {
         // 002-ENGINE/BATCH/MOE-ROWS: a row's Hot output must not depend on the other sessions' rows in the step.
         const std::vector<float> golden = golden_x(100, 32);

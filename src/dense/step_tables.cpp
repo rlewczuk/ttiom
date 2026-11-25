@@ -672,6 +672,33 @@ int check_step(const Step& step, std::span<const std::int64_t> positions, const 
     if (step.logits == Logits::All && R != 32) {
         step_fail("Logits::All needs the 32-row shape");
     }
+    if (step.full_from != 0) {  // prefill.layer_skip's variant (a): a whole chunk before the prompt's tail
+        const auto fail = [&](const std::string& why) {
+            step_fail("full_from " + std::to_string(step.full_from) + " of " + std::to_string(rows) + " rows: " + why);
+        };
+        if (step.full_from != static_cast<std::size_t>(rows)) {
+            fail("0 or the step's rows");
+        }
+        if (!config.layer_skip) {
+            fail("needs Config::layer_skip");
+        }
+        const bool prefill =
+            step.modes.empty()
+                ? step.mode == Mode::Prefill
+                : std::all_of(step.modes.begin(), step.modes.end(), [](Mode m) { return m == Mode::Prefill; });
+        if (!prefill) {
+            fail("needs Prefill rows only");
+        }
+        if (step.logits != Logits::None) {
+            fail("needs Logits::None");
+        }
+        if (R == 32) {
+            fail("needs a chunk step (over 32 rows)");
+        }
+        if (rows > R) {
+            fail("not in a Prefill Sweep");
+        }
+    }
     return R;
 }
 

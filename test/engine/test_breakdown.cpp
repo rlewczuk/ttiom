@@ -14,13 +14,16 @@
 #include <stdexcept>
 #include <vector>
 
+#include "engine/request.hpp"
 #include "ttiom/perf/breakdown.hpp"
 
 using ttiom::perf::Breakdown;
 using ttiom::perf::Event;
+using ttiom::perf::kLayers;
 using ttiom::perf::LatencyHistogram;
 using ttiom::perf::Part;
 using ttiom::perf::Scope;
+using ttiom::perf::SegmentTimes;
 using ttiom::perf::Totals;
 using ttiom::perf::Write;
 
@@ -332,9 +335,10 @@ TEST_SUITE("breakdown") {
         REQUIRE(records.size() == 2);
         CHECK(records[0].a_ms[5] == 3.75);
         CHECK(records[0].b_ms[5] == 4.0);
-        CHECK(records[0].a_ms[4] == 0.0);
+        CHECK(std::isnan(records[0].a_ms[4]));  // NaN: the segment did not run
         CHECK(records[0].h_ms == 0.5);
-        CHECK(records[1].a_ms[5] == 1.0);  // a new step's record starts at 0
+        CHECK(records[1].a_ms[5] == 1.0);  // a new step's record starts with no segment run
+        CHECK(std::isnan(records[1].h_ms));
         b.step();
         CHECK_THROWS_AS(b.add_segment(Part::dispatch, 5, 1.0), std::invalid_argument);
     }
@@ -365,6 +369,39 @@ TEST_SUITE("breakdown") {
         CHECK(e[3][static_cast<std::size_t>(Event::split)] == 2.0F);
         CHECK(std::isnan(e[2][static_cast<std::size_t>(Event::split)]));
         CHECK(std::isnan(e[0][static_cast<std::size_t>(Event::picks)]));
-        CHECK(records[0].a_ms[0] == 0.0);
+        CHECK(std::isnan(records[0].a_ms[0]));
+    }
+
+    TEST_CASE("perf_layers: each median over the steps that ran the segment, null where none did") {
+        // A layer-skip prompt (docs/architecture.md § 3.1): two steps run every segment, two stop after A of layer
+        // 20 (the source), so B_20 .. B_39, A_21 .. A_39 and H did not run in them.
+        std::vector<SegmentTimes> records(4);
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            const bool skipped = i < 2;
+            for (std::size_t l = 0; l < static_cast<std::size_t>(kLayers); ++l) {
+                if (!skipped || l <= 20) {
+                    records[i].a_ms[l] = 1.0 + static_cast<double>(i);
+                }
+                if (!skipped || l < 20) {
+                    records[i].b_ms[l] = 10.0 + static_cast<double>(i);
+                }
+            }
+            if (!skipped) {
+                records[i].h_ms = 100.0 + static_cast<double>(i);
+            }
+        }
+        const nlohmann::json p = ttiom::engine::detail::perf_layers("prefill", records);
+        CHECK(p.at("steps") == 4);
+        CHECK(p.at("a_ms")[20].get<double>() == 2.5);  // all four ran A_20
+        CHECK(p.at("a_ms")[21].get<double>() == 3.5);  // steps 2 and 3 only
+        CHECK(p.at("b_ms")[19].get<double>() == 11.5);
+        CHECK(p.at("b_ms")[20].get<double>() == 12.5);
+        CHECK(p.at("h_ms").get<double>() == 102.5);
+
+        const nlohmann::json none = ttiom::engine::detail::perf_layers("prefill", {records[0]});
+        CHECK(none.at("a_ms")[20].get<double>() == 1.0);
+        CHECK(none.at("a_ms")[21].is_null());
+        CHECK(none.at("b_ms")[20].is_null());
+        CHECK(none.at("h_ms").is_null());
     }
 }

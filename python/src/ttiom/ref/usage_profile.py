@@ -42,10 +42,16 @@ def _encode(text: str, width: int, name: str) -> bytes:
 
 
 def _check_sums(profile: UsageProfile, layers: int) -> None:
+    """Layer 0 sums to k * tokens, every later layer to a multiple of k of at most that: prefill.layer_skip's
+    skipped rows count no picks past the skip source (docs/formats.md § Usage Profile)."""
     want = profile.k * profile.tokens
     sums = profile.counts[:layers].sum(axis=1, dtype=np.uint64)
-    for layer in np.flatnonzero(sums != np.uint64(want)):
-        raise ValueError(f"layer {layer} sums to {int(sums[layer])}, not k * tokens = {want}")
+    if layers > 0 and int(sums[0]) != want:
+        raise ValueError(f"layer 0 sums to {int(sums[0])}, not k * tokens = {want}")
+    for layer in range(1, layers):
+        got = int(sums[layer])
+        if got > want or got % max(profile.k, 1) != 0:
+            raise ValueError(f"layer {layer} sums to {got}, not a multiple of k = {profile.k} of at most {want}")
 
 
 def write(path, profile: UsageProfile) -> None:
@@ -101,8 +107,8 @@ def read(path) -> UsageProfile:
 
 
 def check(path, layers: int = 40, experts: int = 384) -> UsageProfile:
-    """`read`, plus this model's check: at least `layers` rows of `experts` experts, rows 0..layers-1 each
-    summing to k * tokens. Extra rows (the Drafter's) pass and are returned."""
+    """`read`, plus this model's check: at least `layers` rows of `experts` experts, row 0 summing to k * tokens
+    and rows 1..layers-1 to multiples of k of at most that. Extra rows (the Drafter's) pass and are returned."""
     profile = read(path)
     got_layers, got_experts = profile.counts.shape
     if got_layers < layers:

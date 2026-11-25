@@ -77,4 +77,17 @@ private:
     std::vector<KvGroup> groups_;
 };
 
+// The prefill layer-skip's layout (LAYER-SKIP-CHECK findings § 10 rule 1): S, the first layer with compress
+// ratio 1, and T, the prompt rows before a prompt's end that must run every layer. A row before P − T needs from
+// the layers after S nothing, and from S only its attention part (docs/architecture.md § 3.1).
+struct SkipLayout {
+    int source;         // S
+    std::int64_t tail;  // T = (n_layers − 1 − S)(window_size − 1) + 1
+};
+
+// Throws std::invalid_argument, its message starting "prefill.layer_skip needs ", unless S exists, lies
+// before the last layer, is a KV source and the candidate source, no later layer is a KV source (only KV sources
+// write compressed KV and index keys), and no Engram layer lies after S.
+SkipLayout skip_layout(const ModelArgs&);
+
 }  // namespace ttiom::dense

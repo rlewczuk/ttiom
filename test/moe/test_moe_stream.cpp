@@ -313,6 +313,67 @@ TEST_SUITE("stream") {
         }
     }
 
+    TEST_CASE("MOE stream: a layer-skip chunk routed through layers 0 .. S − 1 reads, counts and times only those") {
+        constexpr int S = 20;  // the model's skip source; MOE knows no source, only the layers routed
+        HostRig rig(setup(100));
+        rig.world.host_fill_loads = fill_of(residents());
+        rig.prepare();
+        rig.land_fill(std::size_t{2} * kLayers);
+        rig.world.log.clear();
+        std::vector<std::vector<std::uint64_t>> before;
+        for (int l = 0; l < kLayers; ++l) {
+            const auto c = rig.profile.counts(static_cast<std::uint16_t>(l));
+            before.emplace_back(c.begin(), c.end());
+        }
+        const auto gained = [&](int l) {
+            const auto c = rig.profile.counts(static_cast<std::uint16_t>(l));
+            std::uint64_t n = 0;
+            for (std::size_t e = 0; e < c.size(); ++e) {
+                n += c[e] - before[static_cast<std::size_t>(l)][e];
+            }
+            return n;
+        };
+        Driver d = rig.driver();
+        d.picks = chunk_pick;
+        d.layers = S;
+        d.run(Mode::Prefill, 0, kChunk);
+        const std::vector<std::string> offline{"100", "102", "106", "108", "112", "114", "116", "118"};
+        for (int l = 0; l < kLayers; ++l) {
+            CAPTURE(l);
+            const bool ran = l < S;
+            CHECK(layer_log(rig.world, "wave_read", l) == (ran ? offline : std::vector<std::string>{}));
+            CHECK(layer_log(rig.world, "reader_submit", l) == (ran ? offline : std::vector<std::string>{}));
+            CHECK(layer_log(rig.world, "demand", l).empty());
+            CHECK(gained(l) == (ran ? std::uint64_t{kChunk} * kK : 0));
+        }
+        CHECK(rig.world.count("end_stream 3") == S);
+        CHECK(rig.policy->observed.size() == static_cast<std::size_t>(S));  // the Policy's inputs: routed layers only
+        CHECK(rig.step->counters().offline_picks + rig.step->counters().host_picks == kChunk * kK * S);
+        const auto last = rig.step->last_step();
+        REQUIRE(last.size() == static_cast<std::size_t>(kLayers));
+        for (int l = S; l < kLayers; ++l) {
+            CAPTURE(l);
+            CHECK(last[static_cast<std::size_t>(l)].layer_ms == 0.0f);
+            CHECK(last[static_cast<std::size_t>(l)].cpu_ms == 0.0f);
+            CHECK(last[static_cast<std::size_t>(l)].device_ms == 0.0f);
+        }
+        // The next chunk runs every layer as without the skip; the prompt's tick counts both chunks' rows.
+        rig.world.log.clear();
+        d.layers = kLayers;
+        d.run(Mode::Prefill, kChunk, kChunk);
+        for (int l = 0; l < kLayers; ++l) {
+            CAPTURE(l);
+            CHECK(layer_log(rig.world, "wave_read", l) == offline);
+            CHECK(gained(l) == std::uint64_t{kChunk} * kK * (l < S ? 2 : 1));
+        }
+        CHECK(rig.policy->observed.size() == static_cast<std::size_t>(S + kLayers));
+        const std::size_t ticks = rig.policy->ticks.size();
+        rig.step->end_prompt(0);
+        REQUIRE(rig.policy->ticks.size() == ticks + 1);
+        CHECK(rig.policy->ticks.back().phase == ttiom::placement::Phase::prefill);
+        CHECK(rig.policy->ticks.back().tokens == 2 * kChunk);
+    }
+
     TEST_CASE("MOE stream: a prompt tail of at most 32 rows takes the demand path and no stream slot") {
         HostRig rig(setup(100));
         rig.prepare();

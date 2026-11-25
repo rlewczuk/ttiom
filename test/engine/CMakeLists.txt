@@ -236,6 +236,50 @@ ttiom_add_test(NAME engine_tier_caps COMMAND test_engine_model --test-case=tier_
 # written (4.0 MiB of it tt-metal's logs).
 ttiom_add_test(NAME engine_prefill_stream COMMAND test_engine_model --test-case=prefill_stream
                LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# LAYER-SKIP: prefill.layer_skip's exactness. engine_layer_skip and engine_layer_skip_cuts run in process on MOE's kit
+# (every Host Variant resident, Reproducible Mode, pool 16, chunk 2,048, one open with Config::layer_skip), feeding each
+# chunk the engine's full_from with the model's tail T, a test-only T - 1, or 0 (the flag off); 64 greedy tokens per
+# prompt. engine_layer_skip: the 8,192-token speed prompt at T, fresh, against off (ids, the last-row logits and every
+# decode step's bitwise); the cut 2C + T - 1 off, at T (bitwise equal) and at T - 1 (differs); the speed prompt at T
+# again on the rings the cuts left (bitwise as fresh). engine_layer_skip_cuts: C + T and the reversed prompt's 2C + T,
+# off against on, equal ids. engine_layer_skip_stream: build/ttiom, MXFP4 at a 64 GB cap over the three Replicas, the
+# fill waited for, Reproducible, the speed prompt: at prefill.sweep_tokens 2,048 off against prefill.layer_skip=true,
+# equal ids, the prompt's demand bytes <= 1.02 x its streamed Offline bytes, fewer streamed Offline bytes with the key,
+# prefill_skipped_rows 4,096 and 0; then on with sweep_tokens "auto" (16,384 here): one Prefill Sweep, 0 rows skipped,
+# equal ids. Their fast default checks: host_engine_sessions' plan cases, host_engine_requests' full_from case,
+# host_dense_tables' skip_layout and check_step cases, device_dense_runtime's hook calls of a skipped chunk,
+# moe_step_host's layer-skip cases and devexp_device's grouped-row independence.
+# Run each as its own job: export TTIOM_TEST_LOCK_WAIT=1800 TTIOM_DEVICE_WAIT=1800; set -a; . .cswd/machine.env;
+#   set +a; TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv scripts/device-run --device --ram --wait 1800
+#   --timeout 1500 -- ctest --preset model -R '^engine_layer_skip(_cuts|_stream)?$'
+# Budget: each <= 15 min of device time, <= 16 MiB written. engine_layer_skip: 483.1 s (2026-11-25; load 15.7 -> 13.3,
+# I/O full avg60 1.7 -> 1.6; open, fill and initial load 144 s; speed prompt at T 53.5 s, off 69.4 s; the cut off
+# 58.6 s, at T 50.7 s, at T - 1 42.9 s; at T on stale rings 53.6 s), 5.1 MiB written (4.9 MiB of it tt-metal's logs).
+# engine_layer_skip_cuts: 330.0 s (2026-11-25, head 3a18912; load 17.3 -> 15.6; open 141 s; C + T off 48.3 s, on
+# 37.8 s; reversed 2C + T off 57.0 s, on 41.6 s; before: 320.3 s), 7.1 MiB written (4.9 MiB tt-metal's logs, 1.1 MiB a cold
+# kernel compile). engine_layer_skip_stream: 487.4 s (2026-11-25, head 3a18912; load 15.6 -> 15.1, I/O full avg60
+# 2.0 -> 7.8; off 195.8 s with prefill 113.3 s, on 169.1 s with prefill 85.9 s, streamed Offline bytes 699.2 GB ->
+# 525.6 GB, demand bytes equal to them; on with the sweep 122.1 s with prefill 41.9 s, demand 204.1 GB; 64 equal ids),
+# 0 B written by the case, besides tt-metal's logs (5.3 MiB), kernel cache (18.4 MiB) and a cold compile's temporaries
+# (35.6 MiB), each on its own line.
+add_executable(test_engine_layer_skip
+        test_engine_layer_skip.cpp
+)
+target_include_directories(test_engine_layer_skip
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_engine_layer_skip
+    PRIVATE
+        ttiom_moe_testkit
+)
+target_compile_definitions(test_engine_layer_skip PRIVATE TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ttiom_add_test(NAME engine_layer_skip COMMAND test_engine_layer_skip --test-case=layer_skip
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+ttiom_add_test(NAME engine_layer_skip_cuts COMMAND test_engine_layer_skip --test-case=layer_skip_cuts
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+ttiom_add_test(NAME engine_layer_skip_stream COMMAND test_engine_model --test-case=layer_skip_stream
+               LABEL model TIMEOUT 1350 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 # Run: TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
 #   scripts/device-run --device --ram --timeout 21600 -- ctest --preset model -R '^engine_128k$'
 # Keeps the default cap and fill, not run at 16 GiB: its 64 prefill chunks at ≈ 65 s each there (engine_cancel's

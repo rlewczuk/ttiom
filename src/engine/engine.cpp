@@ -64,29 +64,6 @@ double median(std::vector<double> v) {
     return n % 2 == 1 ? v[n / 2] : (v[(n / 2) - 1] + v[n / 2]) / 2;
 }
 
-// The perf_layers diag's object: per-layer medians over the phase's steps.
-json perf_layers(std::string_view phase, const std::vector<perf::SegmentTimes>& records) {
-    const auto over = [&](auto get) {
-        std::vector<double> v;
-        v.reserve(records.size());
-        for (const perf::SegmentTimes& r : records) {
-            v.push_back(get(r));
-        }
-        return median(std::move(v));
-    };
-    json a = json::array(), b = json::array();
-    for (std::size_t l = 0; l < static_cast<std::size_t>(perf::kLayers); ++l) {
-        a.push_back(over([l](const perf::SegmentTimes& r) { return r.a_ms[l]; }));
-        b.push_back(over([l](const perf::SegmentTimes& r) { return r.b_ms[l]; }));
-    }
-    return {
-        {"phase", phase},
-        {"steps", records.size()},
-        {"a_ms", std::move(a)},
-        {"b_ms", std::move(b)},
-        {"h_ms", over([](const perf::SegmentTimes& r) { return r.h_ms; })}};
-}
-
 // The perf_events diag's object: per event the per-layer medians over the phase's steps (null where a layer never
 // reached it) and the median over all its layer steps.
 json perf_events(std::string_view phase, const std::vector<perf::SegmentTimes>& records) {
@@ -148,6 +125,30 @@ Request from_generate(protocol::Generate g, Clock::time_point now) {
 }
 
 }  // namespace
+
+json perf_layers(std::string_view phase, const std::vector<perf::SegmentTimes>& records) {
+    const auto over = [&](auto get) {
+        std::vector<double> v;
+        v.reserve(records.size());
+        for (const perf::SegmentTimes& r : records) {
+            if (const double ms = get(r); !std::isnan(ms)) {
+                v.push_back(ms);
+            }
+        }
+        return v.empty() ? json(nullptr) : json(median(std::move(v)));
+    };
+    json a = json::array(), b = json::array();
+    for (std::size_t l = 0; l < static_cast<std::size_t>(perf::kLayers); ++l) {
+        a.push_back(over([l](const perf::SegmentTimes& r) { return r.a_ms[l]; }));
+        b.push_back(over([l](const perf::SegmentTimes& r) { return r.b_ms[l]; }));
+    }
+    return {
+        {"phase", phase},
+        {"steps", records.size()},
+        {"a_ms", std::move(a)},
+        {"b_ms", std::move(b)},
+        {"h_ms", over([](const perf::SegmentTimes& r) { return r.h_ms; })}};
+}
 
 // Everything the reader, the Step Thread and the fail()/request_stop() callers share. Lock order: queue_mutex
 // before out_mutex; neither is held across a Backend or Codec call.
@@ -807,6 +808,7 @@ void Running::final(
             diag(
                 {{"prompt_tokens", prompt_tokens},
                  {"completion_tokens", completion_tokens},
+                 {"prefill_skipped_rows", prefill_skipped_rows},
                  {"prefill_tok_s", per_second(prompt_tokens, timings.prefill_ms)},
                  {"decode_tok_s", per_second(completion_tokens, timings.decode_ms)},
                  {"hot_share", hot_share}});
@@ -904,6 +906,9 @@ int serve(
         .always_shared = s.reproducible && s.sessions > 1,
         .sweep = info.sweep_tokens,
     });
+    // prefill.layer_skip's tail, 0 with the key off: a chunk before it skips the source's FFN and the layers after
+    // (docs/architecture.md § 3.1).
+    const std::int64_t tail = info.layer_skip_tail;
     std::uint64_t steps = 0, admissions = 0;
     bool ended_on_backend = false;  // a request that reached the backend ended since the last save
 
@@ -1066,10 +1071,17 @@ int serve(
             const auto& f = feed.second;
             who.push_back(a);
             phases.push_back(Phase::prefill);
+            const std::int64_t from = full_from(f.left, choice.rows, info.chunk_tokens, tail);
             call(
-                [&] { backend.prefill(a->r->session, f.ids.first(static_cast<std::size_t>(choice.rows))); },
+                [&] {
+                    backend.prefill(
+                        a->r->session,
+                        f.ids.first(static_cast<std::size_t>(choice.rows)),
+                        static_cast<std::size_t>(from));
+                },
                 who,
                 phases);
+            a->r->prefill_skipped_rows += from;
         } else {
             std::vector<Part> parts;
             for (const std::size_t i : choice.parts) {

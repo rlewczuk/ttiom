@@ -248,12 +248,18 @@ inline constexpr std::array<std::string_view, kEvents> kEventNames{
 // One step's record, made by step() under perf.sync_segments or perf.layer_events.
 struct SegmentTimes {
     // perf.sync_segments: device ms per segment (enqueue start to the end of its Finish). A_L holds layer L−1's
-    // combine at its head; H the last combine and the head.
-    std::array<double, kLayers> a_ms{}, b_ms{};
-    double h_ms = 0;
+    // combine at its head; H the last combine and the head. NaN: the segment did not run in the step (a layer-skip
+    // chunk's segments past its source's A).
+    std::array<double, kLayers> a_ms = not_run(), b_ms = not_run();
+    double h_ms = std::numeric_limits<double>::quiet_NaN();
     // perf.layer_events: per layer and Event, ms after the layer's L1 readback returned; NaN: not reached.
     std::array<std::array<float, kEvents>, kLayers> events = no_events();
 
+    static std::array<double, kLayers> not_run() {
+        std::array<double, kLayers> a{};
+        a.fill(std::numeric_limits<double>::quiet_NaN());
+        return a;
+    }
     static std::array<std::array<float, kEvents>, kLayers> no_events() {
         std::array<std::array<float, kEvents>, kLayers> e{};
         for (auto& layer : e) {
@@ -361,10 +367,11 @@ public:
     void add_segment(Part kind, int layer, double ms) {
         SegmentTimes& t = segments();
         const auto l = static_cast<std::size_t>(layer);
+        const auto add = [ms](double& to) { to = std::isnan(to) ? ms : to + ms; };
         switch (kind) {
-            case Part::device_a: t.a_ms.at(l) += ms; break;
-            case Part::device_b: t.b_ms.at(l) += ms; break;
-            case Part::device_h: t.h_ms += ms; break;
+            case Part::device_a: add(t.a_ms.at(l)); break;
+            case Part::device_b: add(t.b_ms.at(l)); break;
+            case Part::device_h: add(t.h_ms); break;
             default: throw std::invalid_argument("Breakdown::add_segment: not a device segment part");
         }
     }

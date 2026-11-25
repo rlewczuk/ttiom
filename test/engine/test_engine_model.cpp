@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -1238,5 +1239,97 @@ TEST_CASE("prefill_stream") {
     for (std::size_t i = 1; i < ids.size(); ++i) {
         CHECK(ids[i] == ids[0]);
     }
+    check_unchanged_since(model, t0);
+}
+
+// LAYER-SKIP: the key → engine → DeviceBackend path. The speed prompt (8,192 ids, 4 chunks of 2,048) and 64 greedy
+// tokens in Reproducible Mode with the MXFP4 Host Form at a 64 GB cap over the three Replicas, the fill waited for,
+// without Prefill Sweeps (prefill.sweep_tokens 2,048) once with prefill.layer_skip off and once on: the same ids; with
+// the key, the prompt's demand bytes within 1.02 × the distinct Offline bytes it streamed, which are fewer than without
+// it; prefill_skipped_rows 4,096 on, 0 off. Then on with sweep_tokens "auto", which this cell resolves to a sweep
+// (16,384 at this context_length): the prompt is one Prefill Sweep, which never skips (0 rows), and the same ids.
+// Run: see engine_layer_skip_stream's registration (test/engine/CMakeLists.txt).
+TEST_CASE("layer_skip_stream") {
+    const std::filesystem::path model = model_dir_or_skip();
+    const auto t0 = std::filesystem::file_time_type::clock::now();
+    const nlohmann::json speed = nlohmann::json::parse(
+        std::ifstream(std::filesystem::path(TTIOM_SOURCE_DIR) / "python/src/ttiom/eval/data/speed-prompt.ids.json"));
+    const std::vector<std::int32_t> prompt = speed.at("ids").get<std::vector<std::int32_t>>();
+    REQUIRE(prompt.size() == 8192);
+    const char* replicas = std::getenv("TTIOM_REPLICA_DIRS");  // NOLINT(concurrency-mt-unsafe): before any thread
+    REQUIRE_MESSAGE(
+        (replicas != nullptr && *replicas != '\0'),
+        "engine_layer_skip_stream: TTIOM_REPLICA_DIRS is unset (source .cswd/machine.env)");
+    constexpr auto kRun = std::chrono::seconds(600);
+    std::vector<std::vector<std::int32_t>> ids;
+    std::vector<double> offline_bytes;
+    struct Arm {
+        bool on;
+        const char* sweep_tokens;
+    };
+    for (const Arm arm : {Arm{false, "2048"}, Arm{true, "2048"}, Arm{true, "auto"}}) {
+        const bool on = arm.on, sweep = std::string_view(arm.sweep_tokens) == "auto";
+        CAPTURE(on);
+        CAPTURE(sweep);
+        const KeptRunDir dir("layer-skip-stream");
+        const std::vector<std::string> args{"--model-dir", model.string(),
+                                            "--set",       "reproducible=true",
+                                            "--set",       "sessions=1",
+                                            "--set",       "context_length=16384",
+                                            "--set",       "host.form=mxfp4",
+                                            "--set",       "moe.host_fill=true",
+                                            "--set",       "memory.cap_mib=65536",
+                                            "--set",       "log.level=debug",
+                                            "--set",       std::string("reader.replica_dirs=") + replicas,
+                                            "--set",       std::string("prefill.layer_skip=") + (on ? "true" : "false"),
+                                            "--set",       std::string("prefill.sweep_tokens=") + arm.sweep_tokens,
+                                            "--set",       "placement.profile.read_only=true"};
+        const json request{
+            {"type", "generate"},
+            {"id", "p"},
+            {"tokens", prompt},
+            {"max_tokens", 64},
+            {"temperature", 0},
+            {"ignore_eos", true}};
+        const EngineRun r = run_engine(args, {request}, dir.dir, kRun);
+        CHECK(r.exit_code == 0);
+        check_no_failure(r);
+        const json f = r.final_of("p");
+        REQUIRE(f.is_object());
+        const json& pre = f.at("timings").at("breakdown").at("prefill");
+        const auto demand = pre.at("ssd_demand_bytes").get<double>();
+        const auto offline = pre.at("stream_offline_bytes").get<double>();
+        std::optional<std::int64_t> skipped;
+        for (const auto& j : r.of("diag")) {
+            if (j.value("id", "") == "p" && j.contains("prefill_skipped_rows")) {
+                skipped = j.at("prefill_skipped_rows").get<std::int64_t>();
+            }
+        }
+        const std::vector<json> ledger = r.of("memory_ledger");
+        REQUIRE(ledger.size() == 1);
+        CHECK(ledger[0].at("sweep_tokens") == (sweep ? 16384 : 2048));
+        MESSAGE(
+            "engine_layer_skip_stream ",
+            std::string(on ? "on" : "off") + (sweep ? " (sweep)" : ""),
+            ": ",
+            r.seconds,
+            " s; prefill_ms ",
+            f.at("timings").at("prefill_ms").dump(),
+            "; prefill ",
+            pre.dump());
+        REQUIRE(skipped.has_value());
+        CHECK(*skipped == (on && !sweep ? 4096 : 0));
+        CHECK(offline > 0);
+        if (on) {
+            CHECK(demand <= 1.02 * offline);
+        }
+        offline_bytes.push_back(offline);
+        ids.push_back(token_ids(r, "p"));
+        CHECK(ids.back().size() == 64);
+    }
+    REQUIRE(ids.size() == 3);
+    CHECK(ids[1] == ids[0]);
+    CHECK(ids[2] == ids[0]);
+    CHECK(offline_bytes[1] < offline_bytes[0]);
     check_unchanged_since(model, t0);
 }

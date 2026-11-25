@@ -36,6 +36,8 @@ struct ModelInfo {
     // prefill.sweep_tokens resolved, a multiple of chunk_tokens: a call above chunk_tokens is a Prefill Sweep
     // (docs/architecture.md § 3.2). 0 or chunk_tokens: no sweep. Read through sweep_rows.
     std::int64_t sweep_tokens = 0;
+    // prefill.layer_skip's tail T (dense::skip_layout) when the key is on and the backend skips; 0: it never skips.
+    std::int64_t layer_skip_tail = 0;
 };
 
 // A one-session prefill call's limit: max(chunk_tokens, sweep_tokens).
@@ -128,8 +130,11 @@ public:
     // That session's KV, position, samples and per-session state to 0; no other session changes.
     virtual void reset(std::int32_t session) = 0;
     virtual std::int64_t position(std::int32_t session) const = 0;  // the session's next position
-    // One prefill chunk (1 .. sweep_tokens ids) of one session at its position: one step, no tick.
-    virtual void prefill(std::int32_t session, std::span<const std::int32_t> ids) = 0;
+    // One prefill chunk (1 .. sweep_tokens ids) of one session at its position: one step, no tick. `full_from`: the
+    // first row that runs prefill.layer_skip's source FFN and the later layers; 0 (every row) or ids.size() (the
+    // chunk ends before the prompt's tail, docs/architecture.md § 3.1), the latter only with info().layer_skip_tail
+    // > 0 and at most chunk_tokens ids (a Prefill Sweep never skips).
+    virtual void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) = 0;
     // The session's prompt of `prompt_tokens` ended, done or cancelled: one prompt tick. FakeBackend makes none on a
     // cancel; DeviceBackend ends the prompt either way, so the cancelled rows never count towards the next
     // request's tick (DEVICE plan decision 2).
@@ -153,7 +158,8 @@ public:
     // v1's calls, on session 0 (implementations re-expose them with `using Backend::…`).
     void reset() { reset(0); }
     // The prompt in chunks of chunk_tokens, Progress after each; false at once when it returns false, else true;
-    // end_prompt either way. The whole prompt is checked before its first chunk.
+    // end_prompt either way. The whole prompt is checked before its first chunk. Each chunk's full_from follows the
+    // engine's rule with info().layer_skip_tail.
     bool prefill(std::span<const std::int32_t> ids, const Progress&);
     // 1-16 ids: a score part when `logits` holds ids.size() × vocab fp32, else a decode part.
     void window(std::span<const std::int32_t> ids, std::span<float> logits);

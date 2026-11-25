@@ -4,6 +4,8 @@
 
 #include "ttiom/engine/backend.hpp"
 
+#include "engine/scheduler.hpp"
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -26,7 +28,10 @@ bool Backend::prefill(std::span<const std::int32_t> ids, const Progress& progres
     }
     const auto chunk = static_cast<std::size_t>(i.chunk_tokens);
     for (std::size_t at = 0; at < ids.size(); at += chunk) {
-        prefill(0, ids.subspan(at, std::min(chunk, ids.size() - at)));
+        const std::size_t rows = std::min(chunk, ids.size() - at);
+        const std::int64_t from = detail::full_from(
+            n - static_cast<std::int64_t>(at), static_cast<std::int64_t>(rows), i.chunk_tokens, i.layer_skip_tail);
+        prefill(0, ids.subspan(at, rows), static_cast<std::size_t>(from));
         if (progress && !progress()) {
             end_prompt(0, false, n);
             return false;

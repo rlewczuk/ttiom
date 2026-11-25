@@ -820,7 +820,7 @@ The shipped profile (`usage-profile.shipped`) and the engine's `usage-profile.le
 - The count of expert e in layer l is the u64 at `header_bytes + 8 · (l · experts + e)`.
 - The file size is exactly `header_bytes + 8 · layers · experts`: 123,008 B in v1.
 - Rows 0–39 are the Backbone layers. The layer count leaves room for the Drafter: rows 40 and up would be its layers. v1 files have 40 rows. A reader for this model uses rows 0–39 and rejects files with fewer rows or other than 384 experts.
-- Each layer sums to k · tokens: every counted token adds k picks in every layer. PROFILE and CONVERT's `strata-profile` check this when they write; readers do not rely on it.
+- Layer 0 sums to k · tokens: every counted token adds k picks there. Every later layer sums to a multiple of k of at most k · tokens: a prompt under `prefill.layer_skip` counts no picks from the skip source's FFN on (layers S .. n_layers − 1) for the rows that skipped them (`docs/engine.md`), else each layer sums to k · tokens. PROFILE and CONVERT's `strata-profile` check this when they write; readers do not rely on it.
 - A newer minor version may enlarge the header; readers find the counts through `header_bytes`.
 - The engine replaces `usage-profile.learned` atomically: it writes `usage-profile.learned.tmp`, syncs it and renames it (POLICY § UsageProfile).
 

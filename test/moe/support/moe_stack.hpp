@@ -170,10 +170,12 @@ public:
     MoeStack& operator=(const MoeStack&) = delete;
     ~MoeStack();  // the LayerStack first, then the kit
 
-    int32_t prefill(std::span<const int32_t> tokens, std::vector<float>* last_logits = nullptr);
+    // `tail` > 0 (prefill.layer_skip's T, or a test's other value): each chunk's Step::full_from by the engine's rule
+    // (engine::detail::full_from); needs the stack opened with Config::layer_skip.
+    int32_t prefill(std::span<const int32_t> tokens, std::vector<float>* last_logits = nullptr, std::int64_t tail = 0);
     int32_t decode(int32_t token, std::vector<float>* logits = nullptr);
     std::span<const float> score(std::span<const int32_t> tokens);  // one Score Window, ≤ 16 rows, Logits::All
-    Generated generate_greedy(std::span<const int32_t> prompt, int n, bool logits = false);
+    Generated generate_greedy(std::span<const int32_t> prompt, int n, bool logits = false, std::int64_t tail = 0);
     void reset();  // LayerStack::reset: the next prefill starts at 0, a new session
     ttiom::dense::LayerStack& stack();
     MoeStep& moe();

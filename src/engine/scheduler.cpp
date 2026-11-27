@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -21,23 +22,138 @@ std::int64_t full_from(std::int64_t left, std::int64_t rows, std::int64_t chunk,
     return tail > 0 && rows > static_cast<std::int64_t>(step_rows) && rows <= chunk && left - rows >= tail ? rows : 0;
 }
 
+namespace {
+
+// The next mark or H after `at`, else P.
+std::int64_t next_target(const CacheTargets& t, std::int64_t at, std::int64_t prompt) {
+    std::int64_t next = prompt;
+    if (t.prompt_end && *t.prompt_end > at) {
+        next = std::min(next, *t.prompt_end);
+    }
+    const auto mark = std::upper_bound(t.marks.begin(), t.marks.end(), at);
+    if (mark != t.marks.end()) {
+        next = std::min(next, *mark);
+    }
+    return next;
+}
+
+int point_rank(PointKind k) {  // on a tie the lower wins (rule 6)
+    switch (k) {
+        case PointKind::mark: return 0;
+        case PointKind::prompt_end: return 1;
+        case PointKind::segment: return 2;
+        case PointKind::generation_end: return 3;
+    }
+    return 4;
+}
+
+}  // namespace
+
+std::int64_t target_left(const CacheTargets& t, std::int64_t at, std::int64_t prompt) {
+    return (t.on ? next_target(t, at, prompt) : prompt) - at;
+}
+
+PromptFeed cache_feed(
+    const CacheTargets& t, std::int64_t at, std::int64_t prompt, std::int64_t cap, std::int32_t sessions) {
+    const PromptFeed f = prompt_feed(prompt - at, cap, sessions);
+    if (!t.on) {
+        return f;
+    }
+    std::int64_t cut = at + f.rows;
+    const auto mark = std::upper_bound(t.marks.begin(), t.marks.end(), at);
+    if (mark != t.marks.end()) {
+        cut = std::min(cut, *mark);
+    }
+    if (t.prompt_end && *t.prompt_end % 2 == 1 && *t.prompt_end > at) {
+        cut = std::min(cut, *t.prompt_end);
+    }
+    return cut == at + f.rows ? f : prompt_feed(cut - at, cap, sessions);
+}
+
+std::vector<PlannedPoint> call_points(
+    const CacheTargets& t,
+    std::int64_t first,
+    std::int64_t end,
+    std::int64_t prompt,
+    std::int64_t lowest,
+    std::int64_t last_point) {
+    std::vector<PlannedPoint> candidates;
+    if (!t.on) {
+        return candidates;
+    }
+    const auto readable = [&](std::int64_t r) { return r > first && r <= end && r >= lowest && r > t.start; };
+    const auto add_exact = [&](std::int64_t r, PointKind kind) {  // a mark or H: read where it lies, or not at all
+        if (readable(r) && (r % 2 == 0 || r == end)) {
+            candidates.push_back({r, kind});
+        }
+    };
+    for (const std::int64_t r : t.marks) {
+        add_exact(r, PointKind::mark);
+    }
+    if (t.prompt_end) {
+        add_exact(*t.prompt_end, PointKind::prompt_end);
+    }
+    for (std::int64_t r : t.segments) {
+        if (r % 2 == 1 && r < end) {
+            --r;  // one token recomputed
+        }
+        if (readable(r) && (!t.prompt_end || r <= *t.prompt_end)) {
+            candidates.push_back({r, PointKind::segment});
+        }
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const PlannedPoint& a, const PlannedPoint& b) {
+        return a.position != b.position ? a.position < b.position : point_rank(a.kind) < point_rank(b.kind);
+    });
+    std::vector<PlannedPoint> points;
+    std::int64_t previous = last_point;
+    for (const PlannedPoint& c : candidates) {
+        if (!points.empty() && points.back().position == c.position) {
+            continue;
+        }
+        if (c.kind == PointKind::segment &&
+            (c.position - previous < segment_gap || next_target(t, c.position, prompt) - c.position < segment_gap)) {
+            continue;
+        }
+        points.push_back(c);
+        previous = c.position;
+    }
+    return points;
+}
+
+std::optional<PlannedPoint> final_point(const CacheTargets& t, std::int64_t position, std::int64_t lowest) {
+    if (!t.on || position <= t.start || position < lowest) {
+        return std::nullopt;
+    }
+    return PlannedPoint{position, PointKind::generation_end};
+}
+
 std::vector<PlannedChunk> prompt_plan(
     std::int64_t prompt,
     std::int64_t chunk_tokens,
     std::int64_t sweep_tokens,
     std::int32_t sessions,
     std::int64_t tail,
-    bool flag) {
+    bool flag,
+    const CacheTargets& targets) {
     std::vector<PlannedChunk> plan;
     const std::int64_t cap = std::max(chunk_tokens, sweep_tokens);
-    for (std::int64_t at = 0; at < prompt;) {
-        const PromptFeed f = prompt_feed(prompt - at, cap, sessions);
-        plan.push_back(
-            {.first = at,
-             .rows = f.rows,
-             .chunk = f.chunk,
-             .full_from = f.chunk && flag ? full_from(prompt - at, f.rows, chunk_tokens, tail) : 0});
-        at += f.rows;
+    std::optional<std::int64_t> skipped_end;  // the end of the last skipped call
+    std::int64_t last_point = targets.start;
+    for (std::int64_t at = targets.start; at < prompt;) {
+        const PromptFeed f = cache_feed(targets, at, prompt, cap, sessions);
+        const std::int64_t end = at + f.rows;
+        const std::int64_t from =
+            f.chunk && flag ? full_from(target_left(targets, at, prompt), f.rows, chunk_tokens, tail) : 0;
+        if (from > 0) {
+            skipped_end = end;
+        }
+        const std::int64_t lowest = skipped_end ? std::max(at, *skipped_end + tail - 1) : at;
+        std::vector<PlannedPoint> points = call_points(targets, at, end, prompt, lowest, last_point);
+        if (!points.empty()) {
+            last_point = points.back().position;
+        }
+        plan.push_back({.first = at, .rows = f.rows, .chunk = f.chunk, .full_from = from, .points = std::move(points)});
+        at = end;
     }
     return plan;
 }

@@ -11,22 +11,32 @@
 #include <cstdlib>
 #include <numeric>
 #include <optional>
+#include <random>
+#include <utility>
 #include <vector>
 
 #include "engine/scheduler.hpp"
 
 using ttiom::engine::PartKind;
+using ttiom::engine::detail::cache_feed;
+using ttiom::engine::detail::CacheTargets;
+using ttiom::engine::detail::call_points;
 using ttiom::engine::detail::ChunkRule;
+using ttiom::engine::detail::final_point;
 using ttiom::engine::detail::full_from;
 using ttiom::engine::detail::Lane;
 using ttiom::engine::detail::lowest_free;
 using ttiom::engine::detail::PlannedChunk;
+using ttiom::engine::detail::PlannedPoint;
+using ttiom::engine::detail::PointKind;
 using ttiom::engine::detail::prompt_feed;
 using ttiom::engine::detail::prompt_plan;
 using ttiom::engine::detail::PromptFeed;
 using ttiom::engine::detail::ReadyPart;
+using ttiom::engine::detail::segment_gap;
 using ttiom::engine::detail::StepChoice;
 using ttiom::engine::detail::StepChooser;
+using ttiom::engine::detail::target_left;
 using Sizes = std::vector<std::int64_t>;
 
 namespace {
@@ -667,5 +677,336 @@ TEST_SUITE("sessions") {
         }
         CHECK(sweeps > 0);
         CHECK(skipped > 0);
+    }
+}
+
+// Restore Points and the cuts (006-CACHE/POINTS, docs/architecture.md § 8.2.5 rule 7).
+TEST_SUITE("sessions") {
+    constexpr std::int64_t T = 2414;
+    using Calls = std::vector<std::pair<std::int64_t, std::int64_t>>;  // [first, end)
+
+    Calls calls_of(const std::vector<PlannedChunk>& plan) {
+        Calls out;
+        for (const PlannedChunk& c : plan) {
+            out.emplace_back(c.first, c.first + c.rows);
+        }
+        return out;
+    }
+
+    std::vector<PlannedPoint> points_of(const std::vector<PlannedChunk>& plan) {
+        std::vector<PlannedPoint> out;
+        for (const PlannedChunk& c : plan) {
+            out.insert(out.end(), c.points.begin(), c.points.end());
+        }
+        return out;
+    }
+
+    CacheTargets marks_at(std::vector<std::int64_t> marks) { return {.on = true, .marks = std::move(marks)}; }
+
+    // prompt_plan before this Issue, verbatim: the cache-off reference.
+    std::vector<PlannedChunk> old_plan(
+        std::int64_t prompt,
+        std::int64_t chunk_tokens,
+        std::int64_t sweep_tokens,
+        std::int32_t sessions,
+        std::int64_t tail,
+        bool flag) {
+        std::vector<PlannedChunk> plan;
+        const std::int64_t cap = std::max(chunk_tokens, sweep_tokens);
+        for (std::int64_t at = 0; at < prompt;) {
+            const PromptFeed f = prompt_feed(prompt - at, cap, sessions);
+            plan.push_back(
+                {.first = at,
+                 .rows = f.rows,
+                 .chunk = f.chunk,
+                 .full_from = f.chunk && flag ? full_from(prompt - at, f.rows, chunk_tokens, tail) : 0});
+            at += f.rows;
+        }
+        return plan;
+    }
+
+    TEST_CASE("points, cache off: the calls and full_from are unchanged, with no points") {
+        for (const std::int64_t p : {1, 31, 32, 33, 2047, 2048, 2049, 10000, 40000}) {
+            for (const std::int64_t sweep : {2048, 8192, 32768}) {
+                for (const std::int32_t sessions : {1, 4}) {
+                    for (const std::int64_t tail : {std::int64_t{0}, T}) {
+                        for (const bool flag : {false, true}) {
+                            CAPTURE(p);
+                            CAPTURE(sweep);
+                            CAPTURE(sessions);
+                            CAPTURE(tail);
+                            CAPTURE(flag);
+                            const std::vector<PlannedChunk> plan =
+                                prompt_plan(p, 2048, sweep, sessions, tail, flag, CacheTargets{});
+                            CHECK(plan == old_plan(p, 2048, sweep, sessions, tail, flag));
+                            CHECK(points_of(plan).empty());
+                        }
+                    }
+                }
+            }
+        }
+        // The functions alone, off: prompt_feed, P − at, no point, even with targets set.
+        const CacheTargets off{.on = false, .prompt_end = 2995, .segments = {1500}, .marks = {1000}};
+        CHECK(target_left(off, 100, 3000) == 2900);
+        const PromptFeed f = cache_feed(off, 0, 3000, 2048, 1);
+        CHECK(f.chunk);
+        CHECK(f.rows == 2048);
+        CHECK(call_points(off, 0, 2048, 3000, 0, 0).empty());
+        CHECK(prompt_plan(3000, 2048, 2048, 1, T, true, off) == old_plan(3000, 2048, 2048, 1, T, true));
+    }
+
+    TEST_CASE("points, mark cut: a mark ends its call, wherever it lies") {
+        const std::vector<PlannedChunk> plan = prompt_plan(10000, 2048, 2048, 1, 0, false, marks_at({5000}));
+        CHECK(
+            calls_of(plan) == Calls{{0, 2048}, {2048, 4096}, {4096, 5000}, {5000, 7048}, {7048, 9096}, {9096, 10000}});
+        REQUIRE(plan.size() == 6);
+        CHECK(plan[2].points == std::vector<PlannedPoint>{{5000, PointKind::mark}});
+        CHECK(points_of(plan) == std::vector<PlannedPoint>{{5000, PointKind::mark}});
+        // An odd mark cuts the same way.
+        const std::vector<PlannedChunk> odd = prompt_plan(10000, 2048, 2048, 1, 0, false, marks_at({5001}));
+        CHECK(calls_of(odd) == Calls{{0, 2048}, {2048, 4096}, {4096, 5001}, {5001, 7049}, {7049, 9097}, {9097, 10000}});
+        CHECK(points_of(odd) == std::vector<PlannedPoint>{{5001, PointKind::mark}});
+        // A mark at an offer's end cuts nothing.
+        const std::vector<PlannedChunk> at_end = prompt_plan(10000, 2048, 2048, 1, 0, false, marks_at({6144}));
+        CHECK(calls_of(at_end) == calls_of(prompt_plan(10000, 2048, 2048, 1, 0, false)));
+        CHECK(points_of(at_end) == std::vector<PlannedPoint>{{6144, PointKind::mark}});
+        // Under Prefill Sweeps.
+        CHECK(
+            calls_of(prompt_plan(10000, 2048, 8192, 1, 0, false, marks_at({5000}))) == Calls{{0, 5000}, {5000, 10000}});
+        // cache_feed alone.
+        const PromptFeed f = cache_feed(marks_at({5000}), 4096, 10000, 2048, 1);
+        CHECK(f.chunk);
+        CHECK(f.rows == 904);
+    }
+
+    TEST_CASE("points, cut at sessions > 1: a cut of at most 32 rows is a short-prompt part") {
+        const auto feed = [](std::int64_t p, std::int64_t mark, std::int64_t at) {
+            return cache_feed(marks_at({mark}), at, p, 2048, 4);
+        };
+        PromptFeed f = feed(100, 50, 0);
+        CHECK((f.chunk && f.rows == 50));
+        f = feed(100, 50, 50);
+        CHECK((f.chunk && f.rows == 50));
+        f = feed(100, 20, 0);
+        CHECK((!f.chunk && f.rows == 20));
+        f = feed(100, 20, 20);
+        CHECK((f.chunk && f.rows == 80));
+        f = feed(40, 15, 0);
+        CHECK((!f.chunk && f.rows == 15));
+        f = feed(40, 15, 15);
+        CHECK((!f.chunk && f.rows == 25));
+        CHECK(
+            prompt_plan(100, 2048, 2048, 4, 0, false, marks_at({20})) ==
+            std::vector<PlannedChunk>{
+                {.first = 0, .rows = 20, .chunk = false, .full_from = 0, .points = {{20, PointKind::mark}}},
+                {.first = 20, .rows = 80, .chunk = true, .full_from = 0}});
+    }
+
+    TEST_CASE("points, end of prompt: an odd H ends its call, an even one is read inside it") {
+        const auto with_h = [](std::int64_t h) { return CacheTargets{.on = true, .prompt_end = h}; };
+        std::vector<PlannedChunk> plan = prompt_plan(3000, 2048, 2048, 1, 0, false, with_h(2995));
+        CHECK(calls_of(plan) == Calls{{0, 2048}, {2048, 2995}, {2995, 3000}});
+        CHECK(plan[1].points == std::vector<PlannedPoint>{{2995, PointKind::prompt_end}});
+        CHECK(points_of(plan) == std::vector<PlannedPoint>{{2995, PointKind::prompt_end}});
+        plan = prompt_plan(3000, 2048, 2048, 1, 0, false, with_h(2996));
+        CHECK(calls_of(plan) == Calls{{0, 2048}, {2048, 3000}});
+        CHECK(plan[1].points == std::vector<PlannedPoint>{{2996, PointKind::prompt_end}});
+        plan = prompt_plan(3000, 2048, 2048, 1, 0, false, with_h(3000));
+        CHECK(calls_of(plan) == Calls{{0, 2048}, {2048, 3000}});
+        CHECK(points_of(plan) == std::vector<PlannedPoint>{{3000, PointKind::prompt_end}});
+        // Out of the ring's reach.
+        CHECK(call_points(with_h(2996), 2048, 3000, 3000, 2997, 0).empty());
+        CHECK(
+            call_points(with_h(2996), 2048, 3000, 3000, 2996, 0) ==
+            std::vector<PlannedPoint>{{2996, PointKind::prompt_end}});
+    }
+
+    TEST_CASE("points, lowest and parity: segment ends out of reach drop, odd ones move one back") {
+        CacheTargets t{.on = true, .prompt_end = 19990, .segments = {8500, 9601}};
+        CHECK(
+            call_points(t, 8192, 12288, 20000, 8192, 7000) ==
+            std::vector<PlannedPoint>{{8500, PointKind::segment}, {9600, PointKind::segment}});
+        CHECK(call_points(t, 8192, 12288, 20000, 9000, 7000) == std::vector<PlannedPoint>{{9600, PointKind::segment}});
+        t.segments = {8500, 9000};
+        CHECK(call_points(t, 8192, 12288, 20000, 8192, 7000) == std::vector<PlannedPoint>{{8500, PointKind::segment}});
+        // An odd segment end at the call's end stays; an odd mark or H inside a call (never planned) is no point.
+        t.segments = {12287};
+        CHECK(call_points(t, 8192, 12287, 20000, 8192, 7000) == std::vector<PlannedPoint>{{12287, PointKind::segment}});
+        CHECK(call_points(CacheTargets{.on = true, .prompt_end = 9001, .marks = {9003}}, 8192, 12288, 20000, 8192, 0)
+                  .empty());
+        // One point per position: a mark outranks H, H a segment.
+        CHECK(
+            call_points(
+                CacheTargets{.on = true, .prompt_end = 10000, .segments = {10000}, .marks = {10000}},
+                8192,
+                10000,
+                20000,
+                8192,
+                0) == std::vector<PlannedPoint>{{10000, PointKind::mark}});
+        CHECK(
+            call_points(
+                CacheTargets{.on = true, .prompt_end = 10000, .segments = {10000}}, 8192, 10000, 20000, 8192, 0) ==
+            std::vector<PlannedPoint>{{10000, PointKind::prompt_end}});
+    }
+
+    TEST_CASE("points, layer skip: the T rows before a mark run every layer") {
+        std::vector<PlannedChunk> plan = prompt_plan(20000, 2048, 2048, 1, T, true, marks_at({10000}));
+        CHECK(
+            calls_of(plan) == Calls{
+                                  {0, 2048},
+                                  {2048, 4096},
+                                  {4096, 6144},
+                                  {6144, 8192},
+                                  {8192, 10000},
+                                  {10000, 12048},
+                                  {12048, 14096},
+                                  {14096, 16144},
+                                  {16144, 18192},
+                                  {18192, 20000}});
+        std::vector<bool> skips;
+        for (const PlannedChunk& c : plan) {
+            CHECK((c.full_from == 0 || c.full_from == c.rows));
+            skips.push_back(c.full_from > 0);
+        }
+        CHECK(skips == std::vector<bool>{true, true, true, false, false, true, true, true, false, false});
+        CHECK(points_of(plan) == std::vector<PlannedPoint>{{10000, PointKind::mark}});
+        CHECK(target_left(marks_at({10000}), 6144, 20000) == 3856);
+        CHECK(target_left(marks_at({10000}), 10000, 20000) == 10000);
+        // Without the mark: the chunks ending at or before 16,384 skip, the last two run in full.
+        plan = prompt_plan(20000, 2048, 2048, 1, T, true, CacheTargets{.on = true});
+        REQUIRE(plan.size() == 10);
+        for (const PlannedChunk& c : plan) {
+            CHECK(c.full_from == (c.first + c.rows <= 16384 ? c.rows : 0));
+        }
+    }
+
+    TEST_CASE("points, H as a skip target: the chunk ending in (H − T, P − T] runs in full") {
+        std::vector<PlannedChunk> plan =
+            prompt_plan(14710, 2048, 2048, 1, T, true, CacheTargets{.on = true, .prompt_end = 14700});
+        REQUIRE(plan.size() == 8);
+        CHECK(plan[5].first == 10240);
+        CHECK(plan[5].full_from == 0);
+        CHECK(plan[4].full_from == 2048);
+        CHECK(points_of(plan) == std::vector<PlannedPoint>{{14700, PointKind::prompt_end}});
+        plan = prompt_plan(14710, 2048, 2048, 1, T, true, CacheTargets{.on = true});
+        CHECK(plan[5].full_from == 2048);
+    }
+
+    TEST_CASE("points, segment thinning: segment_gap from the previous point and before H, none after H") {
+        CacheTargets t{.on = true, .prompt_end = 9990};
+        for (std::int64_t s = 100; s <= 9900; s += 100) {
+            t.segments.push_back(s);
+        }
+        const std::vector<PlannedChunk> plan = prompt_plan(10000, 2048, 2048, 1, 0, false, t);
+        const std::vector<PlannedPoint> points = points_of(plan);
+        std::int64_t previous = 0;
+        for (const PlannedPoint& p : points) {
+            if (p.kind == PointKind::segment) {
+                CHECK(p.position - previous >= segment_gap);
+                CHECK(9990 - p.position >= segment_gap);
+            }
+            CHECK(p.position <= 9990);
+            previous = p.position;
+        }
+        std::vector<PlannedPoint> expected;
+        for (const std::int64_t s : {1100, 2200, 3300, 4400, 5500, 6600, 7700, 8800}) {
+            expected.push_back({s, PointKind::segment});
+        }
+        expected.push_back({9990, PointKind::prompt_end});
+        CHECK(points == expected);
+        // None after H; with no H, none within segment_gap of P.
+        t.prompt_end = 5000;
+        for (const PlannedPoint& p : points_of(prompt_plan(10000, 2048, 2048, 1, 0, false, t))) {
+            CHECK(p.position <= 5000);
+        }
+        t.prompt_end.reset();
+        CHECK(
+            points_of(prompt_plan(10000, 2048, 2048, 1, 0, false, t)).back() == PlannedPoint{8800, PointKind::segment});
+    }
+
+    TEST_CASE("points, property: cuts only at targets, every mark and H a point, every point exact") {
+        std::mt19937_64 rng(20261127);
+        const auto uniform = [&](std::int64_t lo, std::int64_t hi) {  // [lo, hi]
+            return std::uniform_int_distribution<std::int64_t>(lo, hi)(rng);
+        };
+        for (int n = 0; n < 2000; ++n) {
+            const std::int64_t p = uniform(1, 40000);
+            const std::int64_t sweep = uniform(0, 1) == 0 ? 2048 : 8192;
+            const std::int32_t sessions = uniform(0, 1) == 0 ? 1 : 4;
+            const std::int64_t tail = uniform(0, 1) == 0 ? 0 : T;
+            CacheTargets t{.on = true, .start = uniform(0, 1) == 0 ? 0 : uniform(0, p - 1)};
+            const auto positions = [&](std::int64_t count) {  // ascending, unique, in (start, P]
+                std::vector<std::int64_t> out;
+                for (std::int64_t i = 0; i < count; ++i) {
+                    out.push_back(uniform(t.start + 1, p));
+                }
+                std::sort(out.begin(), out.end());
+                out.erase(std::unique(out.begin(), out.end()), out.end());
+                return out;
+            };
+            t.marks = positions(uniform(0, 5));
+            t.segments = positions(uniform(0, 40));
+            if (uniform(0, 3) > 0) {
+                t.prompt_end = uniform(t.start + 1, p);
+            }
+            CAPTURE(n);
+            CAPTURE(p);
+            CAPTURE(sweep);
+            CAPTURE(sessions);
+            CAPTURE(tail);
+            CAPTURE(t.start);
+            const std::vector<PlannedChunk> plan = prompt_plan(p, 2048, sweep, sessions, tail, true, t);
+            const std::int64_t cap = std::max<std::int64_t>(2048, sweep);
+            std::int64_t at = t.start, skipped_to = -1;  // the end of the last skipped call
+            std::vector<std::int64_t> point_positions;
+            for (const PlannedChunk& c : plan) {
+                REQUIRE(c.first == at);
+                REQUIRE(c.rows > 0);
+                const std::int64_t end = c.first + c.rows;
+                const bool at_mark = std::binary_search(t.marks.begin(), t.marks.end(), end);
+                const bool at_odd_h = t.prompt_end == end && end % 2 == 1;
+                CHECK((end == p || end == at + prompt_feed(p - at, cap, sessions).rows || at_mark || at_odd_h));
+                if (c.full_from > 0) {
+                    skipped_to = end;
+                }
+                for (const PlannedPoint& q : c.points) {
+                    CHECK(q.position > c.first);
+                    CHECK(q.position <= end);
+                    CHECK((q.position % 2 == 0 || q.position == end));
+                    CHECK((skipped_to < 0 || skipped_to <= q.position - (T - 1)));
+                    point_positions.push_back(q.position);
+                }
+                at = end;
+            }
+            CHECK(at == p);
+            CHECK(std::is_sorted(point_positions.begin(), point_positions.end()));
+            CHECK(std::adjacent_find(point_positions.begin(), point_positions.end()) == point_positions.end());
+            std::vector<std::int64_t> must = t.marks;
+            if (t.prompt_end) {
+                must.push_back(*t.prompt_end);
+            }
+            for (const std::int64_t r : must) {
+                CAPTURE(r);
+                CHECK(std::binary_search(point_positions.begin(), point_positions.end(), r));
+            }
+            if (t.marks.empty() && !t.prompt_end) {
+                std::vector<PlannedChunk> bare = plan;
+                const std::vector<PlannedChunk> off =
+                    prompt_plan(p, 2048, sweep, sessions, tail, true, CacheTargets{.start = t.start});
+                for (PlannedChunk& c : bare) {
+                    c.points.clear();
+                }
+                CHECK(bare == off);
+            }
+        }
+    }
+
+    TEST_CASE("points, final_point: the end of generation, if after start and in reach") {
+        const CacheTargets on{.on = true, .start = 4000};
+        CHECK(final_point(on, 9000, 8557) == PlannedPoint{9000, PointKind::generation_end});
+        CHECK(final_point(on, 9001, 8557) == PlannedPoint{9001, PointKind::generation_end});  // any parity
+        CHECK_FALSE(final_point(on, 9000, 9001));
+        CHECK_FALSE(final_point(on, 4000, 0));
+        CHECK_FALSE(final_point(CacheTargets{}, 9000, 8557));
     }
 }

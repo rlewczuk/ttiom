@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/scheduler.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/grammar/grammar.hpp"
@@ -136,6 +137,9 @@ public:
     bool breakdown_timed() const;       // perf.breakdown
     std::int64_t sweep_tokens() const;  // a prompt call's limit: info.sweep_tokens
     std::int32_t sessions() const;      // the sessions key
+    // A generate's Restore Point targets for its prompt `ids` (docs/architecture.md § 8.2.5 rule 7); {} (the
+    // Prompt Cache off) until ENGINE-SAVE fills them.
+    CacheTargets cache_targets(std::span<const std::int32_t> ids) const;
 
 private:
     void diag(nlohmann::json body);  // a stderr diag with its id
@@ -153,7 +157,7 @@ struct Feed {
     PartKind kind;  // prompt for a chunk
     std::span<const std::int32_t> ids;
     std::span<float> logits;  // a score part's
-    std::int64_t left = 0;    // a prompt chunk's: the prompt rows still to feed, its own included
+    std::int64_t left = 0;    // a prompt chunk's: the rows to the next exactness target, its own included
 };
 
 inline Phase phase_of(const Feed& f) {
@@ -182,6 +186,9 @@ public:
     virtual bool prompt_open() const { return false; }
     // end_prompt ran, completed or cut short: the prefill's wall time ends here either way.
     virtual void prompt_ended(bool /*completed*/) {}
+    // The Restore Points of the prompt call just fed (call_points, `lowest` what the ring reaches after it), at most
+    // once per call: empty after a decode step, a second time, or with the Prompt Cache off.
+    virtual std::vector<PlannedPoint> due_points(std::int64_t /*lowest*/) { return {}; }
     // The sample its rows of this step need: the settings, the completion index and its mask (empty: none), valid
     // until after_step.
     struct SampleWant {

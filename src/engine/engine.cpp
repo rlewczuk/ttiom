@@ -870,6 +870,8 @@ std::int64_t Running::sweep_tokens() const { return sweep_rows(info); }
 
 std::int32_t Running::sessions() const { return state_.sessions; }
 
+CacheTargets Running::cache_targets(std::span<const std::int32_t> /*ids*/) const { return {}; }
+
 void Running::warning(std::string_view code, std::string_view message) { state_.warning(code, message); }
 
 namespace {

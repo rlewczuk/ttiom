@@ -26,19 +26,60 @@ struct PromptFeed {
 };
 PromptFeed prompt_feed(std::int64_t left, std::int64_t cap, std::int32_t sessions);
 
-// prefill.layer_skip (docs/architecture.md § 3.1): a prompt chunk of `rows` with `left` rows still to feed (its own
-// included) ends at or before P − T when left − rows >= T; it then skips the source's FFN and the layers after, and
+// prefill.layer_skip (docs/architecture.md § 3.1): a prompt chunk of `rows` with `left` rows to the next exactness
+// target (its own included: to P, or with the Prompt Cache on to the next mark or end of prompt, target_left) ends
+// at or before X − T when left − rows >= T, X that target; it then skips the source's FFN and the layers after, and
 // its Backend::prefill full_from is `rows`. Else 0: every row runs every layer. `tail` 0 (the key off) never skips,
 // nor does a chunk of at most 32 rows (a 32-row step's shape, never a chunk step's), nor a Prefill Sweep (more rows
 // than `chunk`, prefill.chunk_tokens), wherever it ends.
 std::int64_t full_from(std::int64_t left, std::int64_t rows, std::int64_t chunk, std::int64_t tail);
 
-// A prompt's calls alone (prompt_feed's sequence, uncut, at most max(chunk_tokens, sweep_tokens) rows), each with its
-// full_from; flag false skips nothing. A pure function of its arguments (rules 5 and 6).
+// Restore Points (docs/architecture.md § 8.2.5 rule 7): where a generate's points fall and the calls a mark, or an
+// odd end of prompt, cuts. Positions are Session positions: a point at R holds the KV of tokens [0, R).
+inline constexpr std::int64_t segment_gap = 1024;  // a segment point's least distance to the points beside it
+enum class PointKind : std::uint8_t { segment, prompt_end, mark, generation_end };  // PROTOCOL's point kind names
+struct PlannedPoint {
+    std::int64_t position;
+    PointKind kind;
+    bool operator==(const PlannedPoint&) const = default;
+};
+struct CacheTargets {  // one generate's, Session positions; on false: the Prompt Cache is off for it
+    bool on = false;
+    std::int64_t start = 0;                     // the Session's position before its first prompt call (a restore's R)
+    std::optional<std::int64_t> prompt_end;     // H, from generate.cache.history_end
+    std::vector<std::int64_t> segments, marks;  // ascending, unique, each in (start, P]
+};
+
+// The rows from `at` to the next exactness target, the next mark or H after `at`, else to P (the `left` of
+// full_from); P − at with the cache off.
+std::int64_t target_left(const CacheTargets&, std::int64_t at, std::int64_t prompt);
+// prompt_feed's offer [at, at + rows), ending at the first mark or odd H in (at, at + rows): the cut call is a
+// short-prompt part when of at most 32 rows at sessions > 1, else a chunk. prompt_feed with the cache off.
+PromptFeed cache_feed(
+    const CacheTargets&, std::int64_t at, std::int64_t prompt, std::int64_t cap, std::int32_t sessions);
+// The points after the call [first, end): the marks, H and the segment ends R with first < R <= end, R >= `lowest`
+// (what the ring reaches) and R even unless R = end (an odd segment end moves to R − 1); segment ends thinned to
+// segment_gap from `last_point` (the request's previous point, else start) and before the next H, mark or P, none
+// after H. Ascending, one per position (mark, then prompt_end, then segment). Empty with the cache off.
+std::vector<PlannedPoint> call_points(
+    const CacheTargets&,
+    std::int64_t first,
+    std::int64_t end,
+    std::int64_t prompt,
+    std::int64_t lowest,
+    std::int64_t last_point);
+// The end of generation's point at the Session's `position` at the Request's end, if > start and >= `lowest`.
+std::optional<PlannedPoint> final_point(const CacheTargets&, std::int64_t position, std::int64_t lowest);
+
+// A prompt's calls alone (cache_feed's sequence from targets.start, uncut by the chooser, at most max(chunk_tokens,
+// sweep_tokens) rows), each with its full_from and its points (call_points with `lowest` = max(first, the end of the
+// last skipped call + tail − 1), the plan's model of the ring's reach); flag false skips nothing. A pure function of
+// its arguments (rules 5 and 6).
 struct PlannedChunk {
     std::int64_t first, rows;
     bool chunk;  // false: a short-prompt part, which never skips
     std::int64_t full_from;
+    std::vector<PlannedPoint> points{};
     bool operator==(const PlannedChunk&) const = default;
 };
 std::vector<PlannedChunk> prompt_plan(
@@ -47,7 +88,8 @@ std::vector<PlannedChunk> prompt_plan(
     std::int64_t sweep_tokens,
     std::int32_t sessions,
     std::int64_t tail,
-    bool flag);
+    bool flag,
+    const CacheTargets& targets = {});
 
 // The lowest free session (rule 3); -1 when every one is used.
 std::int32_t lowest_free(const std::vector<bool>& used);

@@ -57,6 +57,8 @@ public:
         }
         const auto n = static_cast<std::int64_t>(prompt_.size());
         r_.prompt_tokens = n;
+        targets_ = r_.cache_targets(prompt_);
+        last_point_ = targets_.start;
         if (q.grammar && !q.compiled) {  // read before `ready`: compiled at admission, before any step (§ Grammars)
             GrammarCheck g = check_grammar(*q.grammar, r_.vocabulary);
             r_.timings.grammar_ms = g.ms;
@@ -88,15 +90,15 @@ public:
         const std::span<const std::int32_t> prompt(prompt_);
         switch (state_) {
             case State::prompt: {
-                // The largest chunk it may take now; the loop feeds the rows the chooser gives it.
-                const PromptFeed f =
-                    prompt_feed(static_cast<std::int64_t>(prompt_.size() - fed_), r_.sweep_tokens(), r_.sessions());
+                // The largest chunk it may take now, ending at a cut; the loop feeds the rows the chooser gives it.
+                const auto at = static_cast<std::int64_t>(fed_), p = static_cast<std::int64_t>(prompt_.size());
+                const PromptFeed f = cache_feed(targets_, at, p, r_.sweep_tokens(), r_.sessions());
                 return Feed{
                     .chunk = f.chunk,
                     .kind = PartKind::prompt,
                     .ids = prompt.subspan(fed_, static_cast<std::size_t>(f.rows)),
                     .logits = {},
-                    .left = static_cast<std::int64_t>(prompt_.size() - fed_)};
+                    .left = target_left(targets_, at, p)};
             }
             case State::decode:
                 return Feed{.chunk = false, .kind = PartKind::decode, .ids = std::span(&previous_, 1), .logits = {}};
@@ -107,13 +109,30 @@ public:
     void fed(std::size_t rows) override {
         if (state_ == State::decode) {
             state_ = State::sample;
+            due_ = false;
             return;
         }
+        call_first_ = static_cast<std::int64_t>(fed_);
+        call_end_ = static_cast<std::int64_t>(fed_ + rows);
+        due_ = true;
         fed_ += rows;
         if (fed_ == prompt_.size()) {
             state_ = State::prompt_due;
         }
         progress();
+    }
+
+    std::vector<PlannedPoint> due_points(std::int64_t lowest) override {
+        if (!due_) {
+            return {};
+        }
+        due_ = false;
+        std::vector<PlannedPoint> points = call_points(
+            targets_, call_first_, call_end_, static_cast<std::int64_t>(prompt_.size()), lowest, last_point_);
+        if (!points.empty()) {
+            last_point_ = points.back().position;
+        }
+        return points;
     }
 
     bool prompt_due() const override { return state_ == State::prompt_due; }
@@ -238,6 +257,10 @@ private:
     std::int64_t limit_ = 0, max_tokens_ = 0;
     std::vector<std::int32_t> prompt_;
     std::size_t fed_ = 0;
+    CacheTargets targets_{};                      // r_.cache_targets(prompt_), from start()
+    std::int64_t call_first_ = 0, call_end_ = 0;  // the prompt call just fed, [first, end)
+    bool due_ = false;                            // its points not yet asked for
+    std::int64_t last_point_ = 0;                 // the position of the previous point, else targets_.start
     Sampling sampling_;
     std::unique_ptr<PieceDecoder> decoder_;
     std::optional<protocol::StopMatcher> stop_;  // built in start()

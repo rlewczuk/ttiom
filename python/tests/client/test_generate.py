@@ -21,6 +21,7 @@ STOP = "^"  # its first occurrence is mid-text in the fake's greedy answer to PR
 @pytest.fixture(scope="module")
 def engine(engine_bin):
     with Engine(engine=engine_bin, fake=True) as engine:
+        engine.wait_ready(timeout=T)  # a count or a command before ready is a bad_request (ENGINE-JSONL § Requests)
         yield engine
         assert engine.close(timeout=T) == 0
 
@@ -172,6 +173,7 @@ def test_eos_token_is_special(engine):
 
 def test_count_over_context_raises_request_error(engine_bin):
     with Engine(engine=engine_bin, fake=True, sets=("context_length=8",)) as small:
+        small.wait_ready(timeout=T)  # else the count can come before ready: a bad_request, not the length check
         with pytest.raises(RequestError) as caught:
             small.count(text="a longer prompt than eight bytes", timeout=T)
         final = caught.value.final

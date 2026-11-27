@@ -177,7 +177,7 @@ scripts/device-run --device --ram -- build/ttiom --model-dir "$TTIOM_MODEL_DIR" 
   ```
 - Reproducible Mode, `--set reproducible=true`: greedy sampling with seed 0, the shipped Usage Profile only, a blocking initial load and a frozen placement, so the same request gives the same tokens.
 - All Routed Experts on the CPU, `--set cache.budget_mib=0`: no Expert Cache slots on the card.
-- Locked Host Cache: `memory.lock_host_variants` (on by default) mlocks the Host Cache region (≈ 150 GB, every Host Variant at the default cap), which `RLIMIT_MEMLOCK` must cover (`ulimit -l`; to raise it to 160 GiB see `docs/SETUP.md` § Locked-memory limit). The engine reads the Host Variants into it in the background after startup and writes `host_cache_loaded` when done (≈ 2.5 min here); it serves meanwhile, slower. A failed lock is `startup_failed`.
+- Locked Host Cache: `memory.lock_host_variants` (on by default) mlocks the Host Cache region, which `RLIMIT_MEMLOCK` must cover (`ulimit -l`; to raise it see `docs/SETUP.md` § Locked-memory limit); the default cap stays within it. At a 160 GiB cap the region holds every IQ2_XS Host Variant (≈ 150 GB) but only the ≈ 8,800 hottest of the 15,360 MXFP4 ones (≈ 166 GB of 289 GB); the rest are Offline, read from the SSD on demand (`docs/EXPERT-PLACEMENT.md`). A cap above the limit starts with `memory.lock_host_variants=false` (the MXFP4 186 GB cell, `memory.cap_mib` 177,152, needs a limit at or above it, or that setting). The engine reads the Host Variants into it in the background after startup and writes `host_cache_loaded` when done (≈ 2.5 min here); it serves meanwhile, slower. A failed lock is `startup_failed`.
 
 ## Quality and speed runs
 
@@ -274,7 +274,7 @@ Reports go to `$TTIOM_DATA_DIR/eval/<YYYYMMDD-HHMMSS>-<kind>/`, with `-2`, `-3`,
 - `repro`: `runs` (3), `tokens` (256), `identical`, `first_difference` (`[run, index]` of the first token that differs from run 1, or null);
 - `speed`: `prompt_tokens` (8,192), `prefill_tok_s`, `decode_tok_s_median`, `decode_ms_p10`/`p50`/`p90`/`mean`, `decode_steps` (256), `hot_share` (Hot Experts' share of the routed picks), `breakdown` (the per-component time, `{"prefill": {component: ms over the prompt}, "decode": {component: ms per step}}`, with the counts `writes`, `readbacks`, `replays`; the median over runs; `docs/PERF.md` § Breakdown says how to read it; `summary.md` has it as a table), and `per_run` (each run's results, its `breakdown` too).
 
-**Raising the memlock limit (160 GiB).** `host.memlock_ok` is false when a run had `memory.lock_host_variants` off, so its Host Cache could be paged out, which changes its speed; with it on a run whose lock fails does not start. Every run waits for `host_cache_loaded` before its first request. To raise the limit, follow `docs/SETUP.md` § [Locked-memory limit](docs/SETUP.md#locked-memory-limit-memlock).
+**Raising the memlock limit.** `host.memlock_ok` is false when a run had `memory.lock_host_variants` off, so where the machine has swap its Host Cache could be paged out, which changes its speed (without swap, as here, it stays in RAM); with it on a run whose lock fails does not start. Every run waits for `host_cache_loaded` before its first request. To raise the limit, follow `docs/SETUP.md` § [Locked-memory limit](docs/SETUP.md#locked-memory-limit-memlock).
 
 **systemd-oomd.** With systemd-oomd active, a long test run can be killed with its whole terminal or tmux session; turn it off as `docs/SETUP.md` § [systemd-oomd](docs/SETUP.md#systemd-oomd) says.
 

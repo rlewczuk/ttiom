@@ -47,6 +47,44 @@ _Avoid_: heat profile
 **Calibration Set**:
 The texts whose routing builds the shipped Usage Profile; it never overlaps the Teacher's texts.
 
+### Host Cache and reads
+
+**Host Memory Cap**:
+The one configured limit on all host RAM the engine uses, Engram's page cache included.
+
+**Memory Ledger**:
+The static split of the Host Memory Cap printed at startup, whose remainder is the Host Cache.
+
+**Size Class**:
+The Host Cache slots of one slot size, one per distinct record size of the run's Host Form: one for MXFP4, seven for IQ2_XS.
+
+**Reserve**:
+The free Host Cache slots of a Size Class that Demand Reads and Stream Slots take, kept between its floor (reader lanes + CPU workers) and 2 % of the class.
+
+**Demand Read**:
+A read of an Offline Expert that a step waits for, at the reader's highest priority.
+
+**Transient**:
+A Host Cache slot holding an Offline Expert that a Demand Read brought in and that the Placement Policy has not yet admitted or released.
+
+**Lingering Transient**:
+A released Transient whose bytes and map entry stay valid until its slot is reused, so a second pick of the expert is a RAM hit that makes it a Transient again.
+
+**Wave**:
+One round of a layer step's Offline Experts when they outnumber the free Reserve, reusing the slots of the round before as each finishes.
+
+**Stream Slot**:
+One of the Reserve slots through which a Chunk Step reads its Offline Experts, each once per chunk, without making them residents.
+
+**Duplicate**:
+The Host Cache copy of a Hot Expert, reclaimed first when room is needed.
+
+**Tail Duplicate**:
+The Duplicate of a layer's next Eviction victim, kept so that the Eviction leaves the expert in host RAM.
+
+**Fill**:
+The background load of the Host Cache in the Placement Policy's rank order from startup on.
+
 ### Weights and files
 
 **Backbone**:
@@ -107,6 +145,15 @@ One part of a hook's per-layer work: a host phase runs between Traced Segments, 
 
 **KV Group**:
 A KV source layer together with the later layers that read its compressed KV; layers 0 and 1, which read none, form their own.
+
+**Swap Tick**:
+The point after a step with a decode or score row, or after a Session's whole prompt, where the Placement Policy decides for both caches.
+
+**Commit**:
+The point between steps where finished Promotions become Hot Experts and their Evictions take effect.
+
+**Chunk Step**:
+A step of more than 32 rows, which streams its Offline Experts through Stream Slots and never admits or evicts.
 
 **Score Window**:
 Up to 16 teacher-forced rows run in the decode shape, with logits for every row.

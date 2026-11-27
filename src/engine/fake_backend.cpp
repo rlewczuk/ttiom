@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -19,6 +20,7 @@
 #include <vector>
 
 #include "dense/sampling.hpp"
+#include "engine/kv_reach.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 
@@ -52,6 +54,40 @@ std::optional<float> read_markup_logit(const Config& config) {
     return static_cast<float>(v.get<double>());
 }
 
+// The KV layout (006-CACHE/KV-IO spec § FakeBackend): the device's sources, every row and state 16 B.
+struct KvSrc {
+    std::int32_t layer, ratio;
+};
+constexpr std::array<KvSrc, 4> kSources{{{2, 2}, {8, 2}, {14, 2}, {20, 1}}};
+constexpr std::size_t kRatio1 = 3;  // the source whose rows give every digest
+constexpr std::int32_t kRingLayers = 40;
+constexpr std::int64_t kRingPositions = 127;
+constexpr std::size_t kRow = 16;
+enum class RowKind : std::uint64_t { kv = 1, key = 2, ring = 3, state = 4 };
+
+std::uint64_t tag(RowKind kind, std::int32_t layer) {
+    return (static_cast<std::uint64_t>(kind) << 32) | static_cast<std::uint64_t>(layer);
+}
+
+// A row [d, splitmix64(d ⊕ tag)].
+void put_row(std::span<std::byte> out, std::uint64_t d, std::uint64_t t) {
+    const std::uint64_t mac = splitmix64(d ^ t);
+    std::memcpy(out.data(), &d, 8);
+    std::memcpy(out.data() + 8, &mac, 8);
+}
+
+// The row's d when it has the form of a row of tag t.
+std::optional<std::uint64_t> get_row(std::span<const std::byte> in, std::uint64_t t) {
+    std::uint64_t d = 0;
+    std::uint64_t mac = 0;
+    std::memcpy(&d, in.data(), 8);
+    std::memcpy(&mac, in.data() + 8, 8);
+    if (mac != splitmix64(d ^ t)) {
+        return std::nullopt;
+    }
+    return d;
+}
+
 std::size_t read_sweep_tokens(const Config& config, std::size_t chunk) {
     const auto& v = config.value("prefill.sweep_tokens");
     return v.is_string() ? chunk : v.get<std::size_t>();
@@ -64,6 +100,7 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     salt_(static_cast<std::uint64_t>(config.get_int("fake.salt"))),
     eos_after_(config.get_int("fake.eos_after")),
     tie_(config.get_bool("fake.tie_logits")),
+    kv_logits_(config.get_bool("fake.kv_logits")),
     special_logit_(static_cast<float>(config.get_number("fake.special_logit"))),
     markup_logit_(read_markup_logit(config)),
     step_ms_(config.get_int("fake.step_ms")),
@@ -84,7 +121,10 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
         .timed = config.get_bool("perf.breakdown"),
         .sync_segments = config.get_bool("perf.sync_segments"),
         .layer_events = config.get_bool("perf.layer_events")}),
-    picks_(static_cast<std::size_t>(sessions_)) {}
+    picks_(static_cast<std::size_t>(sessions_)) {
+    reach_ =
+        std::make_unique<KvReach>(sessions_, 128 + std::max<std::int64_t>(32, static_cast<std::int64_t>(chunk_)), 0);
+}
 
 FakeBackend::~FakeBackend() {
     std::vector<std::thread> loaders;
@@ -180,6 +220,10 @@ void FakeBackend::reset(std::int32_t session) {
     s.has_row = false;
     s.prompt_open = false;
     s.prompt_chunks = 0;
+    s.digests.clear();
+    s.write_pending = false;
+    s.written.clear();
+    reach_->reset(session);
     const std::lock_guard lock(mutex_);
     ++record_.resets;
     record_.reset_log.push_back({.session = session, .after_step = next_step_});
@@ -260,7 +304,17 @@ std::uint64_t FakeBackend::begin_step() {
 }
 
 void FakeBackend::row(const Sequence& s, std::int64_t p, std::int32_t x, std::span<float> out) const {
-    logits(salt_, eos_after_, tie_, p, x, s.generated, out, special_logit_, markup_logit_);
+    const std::uint64_t salt = kv_logits_ ? salt_ ^ s.digests[static_cast<std::size_t>(p)] : salt_;
+    logits(salt, eos_after_, tie_, p, x, s.generated, out, special_logit_, markup_logit_);
+}
+
+void FakeBackend::extend(Sequence& s, std::span<const std::int32_t> ids) const {
+    std::uint64_t d = s.digests.empty() ? splitmix64(salt_) : s.digests.back();
+    auto q = static_cast<std::uint64_t>(s.digests.size());
+    for (const std::int32_t x : ids) {
+        d = splitmix64(d + static_cast<std::uint64_t>(x) * 0x9E3779B97F4A7C15ULL + q++);
+        s.digests.push_back(d);
+    }
 }
 
 void FakeBackend::count_rows(std::int32_t session, std::size_t rows) {
@@ -300,9 +354,12 @@ void FakeBackend::prefill(std::int32_t session, std::span<const std::int32_t> id
             "FakeBackend::prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than " +
             std::to_string(sweep_));
     }
+    check_not_written(s, "prefill");
     const std::uint64_t step = begin_step();
     feed_prompt(s, step);
     ++s.prompt_chunks;
+    extend(s, ids);
+    reach_->fed(session, static_cast<std::int64_t>(ids.size()), false);
     s.position += static_cast<std::int64_t>(ids.size());
     count_rows(session, ids.size());
     // Only the last fed row is ever read (by sample): the inner rows are not computed.
@@ -348,6 +405,7 @@ void FakeBackend::window(std::span<const Part> parts) {
         }
         seen[static_cast<std::size_t>(p.session)] = true;
         check_feed(s, p.ids);
+        check_not_written(s, "window");
         const std::size_t limit = p.kind == PartKind::prompt ? max_prompt : max_part;
         if (p.ids.size() > limit) {
             throw std::invalid_argument(
@@ -373,6 +431,7 @@ void FakeBackend::window(std::span<const Part> parts) {
         for (const Part& p : parts) {
             Sequence& s = seq(p.session);
             const std::int64_t start = s.position;
+            extend(s, p.ids);
             if (p.kind == PartKind::score) {
                 for (std::size_t i = 0; i < p.ids.size(); ++i) {
                     row(s, start + static_cast<std::int64_t>(i), p.ids[i], p.logits.subspan(i * v, v));
@@ -386,6 +445,7 @@ void FakeBackend::window(std::span<const Part> parts) {
                 feed_prompt(s, step);
             }
             s.has_row = true;
+            reach_->fed(p.session, static_cast<std::int64_t>(p.ids.size()), false);
             s.position += static_cast<std::int64_t>(p.ids.size());
             count_rows(p.session, p.ids.size());
             records.push_back(
@@ -416,8 +476,9 @@ void FakeBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_t
             throw std::invalid_argument("FakeBackend::sample: two rows of session " + std::to_string(r.session));
         }
         seen[static_cast<std::size_t>(r.session)] = true;
+        check_not_written(s, "sample");
         if (!s.has_row) {
-            throw std::logic_error("FakeBackend::sample: no row fed since the last reset");
+            throw std::logic_error("FakeBackend::sample: no row fed since the last reset or restore");
         }
     }
     const perf::Scope sampling(&breakdown_, perf::Part::sampling);
@@ -438,6 +499,253 @@ void FakeBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_t
     for (const SampleRow& r : rows) {
         record_.samples.push_back({.session = r.session, .step = last_step});
     }
+}
+
+void FakeBackend::check_not_written(const Sequence& s, const char* call) const {
+    if (s.write_pending) {
+        throw std::logic_error(
+            std::string("FakeBackend::") + call + ": session " + std::to_string(&s - seqs_.data()) +
+            " has rows written since its last restore or reset");
+    }
+}
+
+KvLayout FakeBackend::kv_layout() const {
+    KvLayout l{.format = 1};
+    for (const KvSrc& k : kSources) {
+        l.sources.push_back({.layer = k.layer, .ratio = k.ratio, .kv_row_bytes = kRow, .key_row_bytes = kRow});
+    }
+    l.ring_layers = kRingLayers;
+    l.ring_positions = static_cast<std::int32_t>(kRingPositions);
+    l.ring_row_bytes = kRow;
+    l.state_bytes = kRow;
+    return l;
+}
+
+std::int64_t FakeBackend::point_reach(std::int32_t session) const {
+    (void)seq(session);
+    return reach_->point_reach(session);
+}
+
+namespace {
+
+void check_rows(
+    const char* call, std::int64_t first, std::int64_t end, std::int64_t limit, std::size_t bytes, std::size_t want) {
+    if (first < 0 || first % 2 != 0 || first >= end || end > limit) {
+        throw std::invalid_argument(
+            std::string("FakeBackend::") + call + ": rows [" + std::to_string(first) + ", " + std::to_string(end) +
+            ") need an even first and first < end <= " + std::to_string(limit));
+    }
+    if (bytes != want) {
+        throw std::invalid_argument(
+            std::string("FakeBackend::") + call + ": " + std::to_string(bytes) + " bytes, not " + std::to_string(want));
+    }
+}
+
+}  // namespace
+
+void FakeBackend::read_rows(std::int32_t session, std::int64_t first, std::int64_t end, std::span<std::byte> out) {
+    const Sequence& s = seq(session);
+    check_rows("read_rows", first, end, s.position, out.size(), first < end ? rows_bytes(kv_layout(), first, end) : 0);
+    check_not_written(s, "read_rows");
+    std::size_t at = 0;
+    for (const KvSrc& k : kSources) {
+        for (const RowKind kind : {RowKind::kv, RowKind::key}) {
+            for (std::int64_t j = first / k.ratio; j < end / k.ratio; ++j) {
+                put_row(
+                    out.subspan(at, kRow),
+                    s.digests[static_cast<std::size_t>((j + 1) * k.ratio - 1)],
+                    tag(kind, k.layer));
+                at += kRow;
+            }
+        }
+    }
+}
+
+void FakeBackend::write_rows(
+    std::int32_t session, std::int64_t first, std::int64_t end, std::span<const std::byte> in) {
+    Sequence& s = seq(session);
+    check_rows(
+        "write_rows",
+        first,
+        end,
+        max_context_,
+        in.size(),
+        first < end && first >= 0 ? rows_bytes(kv_layout(), first, end) : 0);
+    // Every row's form before any change.
+    std::vector<std::uint64_t> ds;
+    ds.reserve(in.size() / kRow);
+    std::size_t at = 0;
+    for (std::size_t k = 0; k < kSources.size(); ++k) {
+        for (const RowKind kind : {RowKind::kv, RowKind::key}) {
+            for (std::int64_t j = first / kSources[k].ratio; j < end / kSources[k].ratio; ++j) {
+                const auto d = get_row(in.subspan(at, kRow), tag(kind, kSources[k].layer));
+                if (!d) {
+                    throw std::logic_error(
+                        "FakeBackend::write_rows: layer " + std::to_string(kSources[k].layer) +
+                        (kind == RowKind::kv ? " kv" : " key") + " row " + std::to_string(j) + " is not a row");
+                }
+                ds.push_back(*d);
+                at += kRow;
+            }
+        }
+    }
+    s.written.resize(kSources.size() * 2);
+    std::size_t i = 0;
+    for (std::size_t k = 0; k < kSources.size(); ++k) {
+        const std::int64_t r = kSources[k].ratio;
+        for (std::size_t kind = 0; kind < 2; ++kind) {
+            auto& rows = s.written[k * 2 + kind];
+            rows.resize(static_cast<std::size_t>(max_context_ / r));
+            for (std::int64_t j = first / r; j < end / r; ++j) {
+                rows[static_cast<std::size_t>(j)] = ds[i++];
+            }
+        }
+    }
+    s.write_pending = true;
+}
+
+void FakeBackend::read_point(std::int32_t session, std::int64_t R, std::span<std::byte> out) {
+    const Sequence& s = seq(session);
+    reach_->check(session, R);
+    const std::size_t want = point_bytes(kv_layout(), R);
+    if (out.size() != want) {
+        throw std::invalid_argument(
+            "FakeBackend::read_point: " + std::to_string(out.size()) + " bytes, not " + std::to_string(want));
+    }
+    check_not_written(s, "read_point");
+    std::size_t at = 0;
+    for (std::int32_t layer = 0; layer < kRingLayers; ++layer) {
+        for (std::int64_t q = R - kRingPositions; q < R; ++q) {
+            if (q < 0) {
+                std::fill_n(out.begin() + static_cast<std::ptrdiff_t>(at), kRow, std::byte{0});
+            } else {
+                put_row(out.subspan(at, kRow), s.digests[static_cast<std::size_t>(q)], tag(RowKind::ring, layer));
+            }
+            at += kRow;
+        }
+    }
+    if (R % 2 != 0) {
+        for (const KvSrc& k : kSources) {
+            if (k.ratio == 2) {
+                put_row(
+                    out.subspan(at, kRow), s.digests[static_cast<std::size_t>(R - 1)], tag(RowKind::state, k.layer));
+                at += kRow;
+            }
+        }
+    }
+}
+
+void FakeBackend::restore(
+    std::int32_t session, std::int64_t R, std::span<const std::int32_t> tail, std::span<const std::byte> point) {
+    Sequence& s = seq(session);
+    if (R < 0 || R >= max_context_) {
+        throw std::invalid_argument(
+            "FakeBackend::restore: R " + std::to_string(R) + " outside [0, " + std::to_string(max_context_) + ")");
+    }
+    if (static_cast<std::int64_t>(tail.size()) != std::min<std::int64_t>(3, R)) {
+        throw std::invalid_argument(
+            "FakeBackend::restore: " + std::to_string(tail.size()) + " tail ids at R " + std::to_string(R));
+    }
+    if (!point.empty() && point.size() != point_bytes(kv_layout(), R)) {
+        throw std::invalid_argument(
+            "FakeBackend::restore: a point of " + std::to_string(point.size()) + " bytes, not " +
+            std::to_string(point_bytes(kv_layout(), R)));
+    }
+    if (point.empty() && R != 0) {
+        reach_->check(session, R);
+    }
+    const auto fail = [](const std::string& what) { throw std::logic_error("FakeBackend::restore: " + what); };
+    // The rows [0, R): the written ones over the Session's own.
+    const auto row = [&](std::size_t k, std::size_t kind, std::int64_t j) -> std::optional<std::uint64_t> {
+        if (!s.written.empty() && s.written[k * 2 + kind][static_cast<std::size_t>(j)]) {
+            return s.written[k * 2 + kind][static_cast<std::size_t>(j)];
+        }
+        const std::int64_t q = (j + 1) * kSources[k].ratio - 1;
+        if (q < s.position) {
+            return s.digests[static_cast<std::size_t>(q)];
+        }
+        return std::nullopt;
+    };
+    std::vector<std::uint64_t> digests(static_cast<std::size_t>(R));
+    for (std::int64_t q = 0; q < R; ++q) {
+        const auto d = row(kRatio1, 0, q);
+        if (!d) {
+            fail("position " + std::to_string(q) + "'s rows are missing");
+        }
+        digests[static_cast<std::size_t>(q)] = *d;
+    }
+    for (std::size_t k = 0; k < kSources.size(); ++k) {
+        const std::int64_t r = kSources[k].ratio;
+        for (std::size_t kind = 0; kind < 2; ++kind) {
+            for (std::int64_t j = 0; j < R / r; ++j) {
+                const auto d = row(k, kind, j);
+                if (!d || *d != digests[static_cast<std::size_t>((j + 1) * r - 1)]) {
+                    fail(
+                        "layer " + std::to_string(kSources[k].layer) + (kind == 0 ? " kv" : " key") + " row " +
+                        std::to_string(j) + (d ? " disagrees with layer 20's rows" : " is missing"));
+                }
+            }
+        }
+    }
+    // The ring and state: the point's, or (in place) the Session's own.
+    const auto own = [&](std::int64_t q) { return s.digests[static_cast<std::size_t>(q)]; };
+    std::size_t at = 0;
+    for (std::int32_t layer = 0; layer < kRingLayers; ++layer) {
+        for (std::int64_t q = R - kRingPositions; q < R; ++q, at += kRow) {
+            if (point.empty()) {
+                if (q >= 0 && own(q) != digests[static_cast<std::size_t>(q)]) {
+                    fail("the ring at position " + std::to_string(q) + " disagrees with the rows");
+                }
+                continue;
+            }
+            const auto bytes = point.subspan(at, kRow);
+            if (q < 0) {
+                if (std::any_of(bytes.begin(), bytes.end(), [](std::byte b) { return b != std::byte{0}; })) {
+                    fail("ring layer " + std::to_string(layer) + " position " + std::to_string(q) + " is not zero");
+                }
+                continue;
+            }
+            const auto d = get_row(bytes, tag(RowKind::ring, layer));
+            if (!d || *d != digests[static_cast<std::size_t>(q)]) {
+                fail(
+                    "ring layer " + std::to_string(layer) + " position " + std::to_string(q) +
+                    (d ? " disagrees with the rows" : " is not a row"));
+            }
+        }
+        if (point.empty()) {
+            break;  // one layer's positions check the own ring
+        }
+    }
+    if (R % 2 != 0 && !point.empty()) {
+        for (const KvSrc& k : kSources) {
+            if (k.ratio != 2) {
+                continue;
+            }
+            const auto d = get_row(point.subspan(at, kRow), tag(RowKind::state, k.layer));
+            if (!d || *d != digests[static_cast<std::size_t>(R - 1)]) {
+                fail(
+                    "layer " + std::to_string(k.layer) + "'s state " +
+                    (d ? "disagrees with the rows" : "is not a state"));
+            }
+            at += kRow;
+        }
+    }
+    const std::uint64_t after = next_step_;
+    if (R == 0) {
+        reset(session);
+    } else {
+        s.digests = std::move(digests);
+        s.position = R;
+        s.generated = 0;
+        s.has_row = false;
+        s.prompt_open = false;
+        s.prompt_chunks = 0;
+        s.write_pending = false;
+        s.written.clear();
+        reach_->restored(session, R, !point.empty());
+    }
+    const std::lock_guard lock(mutex_);
+    record_.restore_log.push_back({.session = session, .R = R, .in_place = point.empty(), .after_step = after});
 }
 
 Counters FakeBackend::counters() const {

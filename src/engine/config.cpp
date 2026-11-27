@@ -151,6 +151,7 @@ const std::vector<KeyDef>& fake_keys() {
         {"fake.throw_at_step", Kind::integer, -1, -1},
         {"fake.warn_at_step", Kind::integer, -1, -1},
         {"fake.tie_logits", Kind::boolean, false},
+        {"fake.kv_logits", Kind::boolean, false},
         {"fake.special_logit", Kind::number, -30.0, 0, int32_max, {}, false, nullptr, -30.0, 30.0},
         {"fake.markup_logit", Kind::number, nullptr, 0, int32_max, {}, false, nullptr, -30.0, 30.0},
     };

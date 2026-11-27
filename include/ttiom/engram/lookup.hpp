@@ -75,6 +75,10 @@ public:
 
     // A fresh sequence: the next row must be at position 0.
     void reset();
+    // A sequence resumed at R (a Prompt Cache restore): the next row must be at R (or 0), with `tail` the ids at
+    // max(0, R − 3) .. R − 1 as its lookbacks. R < 0 or a tail of another length than min(3, R) throws
+    // std::invalid_argument, an id outside the token map std::out_of_range; both before any change.
+    void seed(std::int64_t R, std::span<const std::int32_t> tail);
     std::int64_t next_position() const { return next_pos_; }
 
 private:
@@ -111,6 +115,8 @@ public:
     // That Session starts over: its next row must be at position 0. A session outside 0 .. kSessions-1 throws
     // std::out_of_range.
     void reset(int session);
+    // Hasher::seed of that Session (its errors), a session outside 0 .. kSessions-1 std::out_of_range.
+    void seed(int session, std::int64_t R, std::span<const std::int32_t> tail);
 
 private:
     std::vector<Hasher> hashers_;  // kSessions
@@ -187,6 +193,8 @@ public:
     const Timings& timings() const;
     // SessionHashers::reset; between steps only.
     void reset(int session);
+    // SessionHashers::seed; between steps only.
+    void seed(int session, std::int64_t R, std::span<const std::int32_t> tail);
     // Buffers for steps of up to `rows` rows (at first kChunkRows), so begin allocates nothing below them; they only
     // grow. Between steps only.
     void reserve(std::size_t rows);

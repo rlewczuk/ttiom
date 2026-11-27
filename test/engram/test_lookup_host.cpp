@@ -465,6 +465,59 @@ TEST_CASE("LOOKUP: reset(session) starts only that session over") {
     CHECK(row_ids(ids, 2) == row_ids(alone(tokens[2]), 4));
 }
 
+TEST_CASE("LOOKUP: seed(R, tail) continues as one pass") {
+    const auto tokens = ista_tokens(2000, 81);
+    const std::span<const std::int32_t> all(tokens);
+    const auto whole = alone(tokens);
+    const auto other = ista_tokens(40, 82);
+    for (const std::int64_t R : {0, 1, 2, 3, 1000}) {
+        INFO("R " << R);
+        Hasher hasher(ista_tables());
+        (void)hasher.hash(Step{Mode::Prefill, other, 0, ttiom::dense::Logits::None});  // another history first
+        const auto from = static_cast<std::size_t>(std::max<std::int64_t>(0, R - 3));
+        hasher.seed(R, all.subspan(from, static_cast<std::size_t>(R) - from));
+        CHECK(hasher.next_position() == R);
+        const auto rest =
+            hasher.hash(Step{Mode::Prefill, all.subspan(static_cast<std::size_t>(R)), R, ttiom::dense::Logits::None});
+        CHECK(rest == std::vector(whole.begin() + R * kTables * kColumns, whole.end()));
+    }
+}
+
+TEST_CASE("LOOKUP: seed refuses before any change") {
+    const auto tokens = ista_tokens(8, 83);
+    const std::span<const std::int32_t> all(tokens);
+    Hasher hasher(ista_tables());
+    (void)hasher.hash(Step{Mode::Prefill, all.first(5), 0, ttiom::dense::Logits::None});
+    const std::vector<std::int32_t> bad{
+        tokens[0], tokens[1], static_cast<std::int32_t>(ista_tables().token_map.size())};
+    CHECK_THROWS_AS(hasher.seed(100, bad), std::out_of_range);
+    CHECK_THROWS_AS(hasher.seed(100, all.first(2)), std::invalid_argument);  // min(3, R) ids
+    CHECK_THROWS_AS(hasher.seed(1, all.first(0)), std::invalid_argument);
+    CHECK_THROWS_AS(hasher.seed(-1, all.first(0)), std::invalid_argument);
+    CHECK(hasher.next_position() == 5);
+    const auto last = hasher.hash(Step{Mode::Prefill, all.subspan(5), 5, ttiom::dense::Logits::None});
+    const auto whole = alone(tokens);
+    CHECK(last == std::vector(whole.begin() + 5 * kTables * kColumns, whole.end()));
+}
+
+TEST_CASE("LOOKUP: SessionHashers::seed seeds only that session") {
+    std::array<std::vector<std::int32_t>, 2> tokens{ista_tokens(12, 84), ista_tokens(12, 85)};
+    const auto t = [&](int s, std::size_t first, std::size_t n) { return std::span(tokens[s]).subspan(first, n); };
+    SessionHashers hashers(ista_tables());
+    (void)hashers.hash(Rows{}.run(0, t(0, 0, 6), 0).run(1, ista_tokens(3, 86), 0).step());
+    hashers.seed(1, 8, t(1, 5, 3));
+    CHECK_THROWS_AS(hashers.seed(kSessions, 0, {}), std::out_of_range);
+    const auto ids = hashers.hash(Rows{}.run(0, t(0, 6, 6), 6).run(1, t(1, 8, 4), 8).step());
+    const auto whole0 = alone(tokens[0]);
+    const auto whole1 = alone(tokens[1]);
+    for (std::size_t r = 0; r < 6; ++r) {
+        CHECK(row_ids(ids, r) == row_ids(whole0, 6 + r));
+    }
+    for (std::size_t r = 0; r < 4; ++r) {
+        CHECK(row_ids(ids, 6 + r) == row_ids(whole1, 8 + r));
+    }
+}
+
 // The Spec's "a step allocates nothing": every row of a step of several Sessions, through the span overload.
 TEST_CASE("LOOKUP: a step of several sessions allocates nothing") {
     const auto tokens = ista_tokens(2, 71);
@@ -714,6 +767,20 @@ TEST_CASE("LOOKUP: EngramStage::reset reaches its own Lookup") {
     CHECK_THROWS_AS(stage.reset(kSessions), std::out_of_range);
 }
 
+TEST_CASE("LOOKUP: EngramStage::seed reaches its own Lookup") {
+    EngramStage stage(synthetic(), Config{});
+    const auto tokens = random_tokens(8, 92);
+    const std::span<const std::int32_t> all(tokens);
+    stage.begin(Rows{}.run(1, all.first(4), 0).step());
+    stage.seed(1, 20, all.first(3));
+    CHECK_THROWS_AS(stage.begin(Rows{}.run(1, all.subspan(4, 1), 4).step()), std::invalid_argument);
+    CHECK_THROWS_AS(stage.begin(Rows{}.run(1, all.subspan(4, 1), 21).step()), std::invalid_argument);
+    stage.begin(Rows{}.run(1, all.subspan(4, 1), 20).step());
+    stage.seed(1, 20, all.first(3));
+    stage.begin(Rows{}.run(1, all.subspan(4, 1), 0).step());
+    CHECK_THROWS_AS(stage.seed(kSessions, 0, {}), std::out_of_range);
+}
+
 TEST_CASE("LOOKUP: EngramStage::reset over a plain RowSource does nothing") {
     struct Recorder final : RowSource {
         int begins = 0, waits = 0;
@@ -728,6 +795,7 @@ TEST_CASE("LOOKUP: EngramStage::reset over a plain RowSource does nothing") {
     const std::vector<std::int32_t> tokens{1};
     stage.begin(Step{Mode::Decode, tokens, 0, ttiom::dense::Logits::None});
     stage.reset(1);
+    stage.seed(1, 1, tokens);  // no hashing state: nothing
     CHECK(source.begins == 1);
     CHECK(source.waits == 0);
 }

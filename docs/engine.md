@@ -165,7 +165,7 @@ The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_b
 
 | Key | Type, default | Effect |
 |---|---|---|
-| `fake.salt` | int, 0 | seeds the byte logits, a hash of (salt, position, previous token) |
+| `fake.salt` | int, 0 | seeds the byte logits, a hash of (salt, position, previous token) and, with `fake.kv_logits`, the prefix |
 | `fake.eos_after` | int ≥ −1, 16 | the EOS logit is +30 once this many tokens were generated (−1 = never) |
 | `fake.step_ms` | int ≥ 0, 0 | each step sleeps this long |
 | `fake.hang_at_step` | int ≥ −1, −1 (off) | that step blocks forever (the watchdog's test) |
@@ -176,6 +176,7 @@ The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_b
 | `fake.throw_at_step` | int ≥ −1, −1 (off) | that step throws `DeviceError` |
 | `fake.warn_at_step` | int ≥ −1, −1 (off) | that step reports `promotion_failed` |
 | `fake.tie_logits` | bool, false | rounds the logits to integers, to make ties |
+| `fake.kv_logits` | bool, false | the byte logits' salt also mixes the row's prefix digest (`FakeBackend`'s KV I/O, `docs/architecture.md` § 8.2.10), so tokens depend on the whole prefix and a wrong restore changes them |
 | `fake.special_logit` | number in −30..30, −30 | the logit of ids 259–265 (`</think>`, `｜DSML｜`, …); BOS and pad stay at −30, and EOS follows `fake.eos_after` alone, so a grammar decides where EOS is allowed and `fake.eos_after` how much the fake model wants it there |
 | `fake.markup_logit` | number in −30..30, off (null) | when set, the logit of the bytes `<`, `/` and `"` and of `｜DSML｜` (id 265), which leaves `fake.special_logit` with ids 259–264, so DSML and JSON markup can open and close at a chosen rate; `fake.tie_logits` rounds it |
 

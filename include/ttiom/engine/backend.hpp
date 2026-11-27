@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -68,6 +69,25 @@ struct Counters {  // totals since construction
     std::uint64_t skipped_picks = 0, substituted_picks = 0;
     std::vector<DriveCounters> drives{};  // per drive, summing to the ssd_* bytes; none without a reader
 };
+
+// A Session's KV as host bytes (006-CACHE/KV-IO spec §§ Interfaces, Byte layout; docs/architecture.md § 8.2.10):
+// the compressed rows of each KV source, the window ring and the ratio-2 compressor state.
+struct KvSource {  // one row per `ratio` positions
+    std::int32_t layer, ratio;
+    std::uint32_t kv_row_bytes, key_row_bytes;
+};
+struct KvLayout {
+    std::uint32_t format = 0;       // kv_format version, part of the namespace; 0: the backend has no KV I/O
+    std::vector<KvSource> sources;  // in layer order
+    std::int32_t ring_layers = 0, ring_positions = 0;   // every layer; kWindow − 1 positions
+    std::uint32_t ring_row_bytes = 0, state_bytes = 0;  // state_bytes: per ratio-2 source
+};
+// Rows [first, end): per source in order its kv rows [first/r, ⌊end/r⌋), then its key rows over the same range, so
+// Σ n_k (kv + key), n_k = ⌊end/r⌋ − first/r. std::invalid_argument for first < 0 or first > end.
+std::size_t rows_bytes(const KvLayout&, std::int64_t first, std::int64_t end);
+// The point at R: per ring layer positions R − 127 .. R − 1, oldest first (zeros below 0); then, iff R is odd, per
+// ratio-2 source in order its state. std::invalid_argument for R < 0.
+std::size_t point_bytes(const KvLayout&, std::int64_t R);
 
 // Called at every chunk boundary of the v1 prefill; false cancels.
 using Progress = std::function<bool()>;
@@ -155,6 +175,23 @@ public:
     virtual perf::Totals breakdown() const { return {}; }
     // The per-step segment records since the last call; perf.sync_segments only, else none.
     virtual std::vector<perf::SegmentTimes> take_segments() { return {}; }
+
+    // KV I/O (006-CACHE/KV-IO spec § Interfaces, docs/architecture.md § 8.2.10): Step Thread, between steps, on a
+    // Session not inside a call; a broken precondition is std::invalid_argument before any change. The defaults are
+    // a backend without KV I/O: format 0, reach position(s), and the four copies throw std::logic_error.
+    virtual KvLayout kv_layout() const { return {}; }
+    virtual std::int64_t point_reach(std::int32_t s) const { return position(s); }  // the lowest R read_point takes
+    // Rows [first, end) of s (first even, first < end <= position(s)), rows_bytes(first, end) bytes.
+    virtual void read_rows(std::int32_t s, std::int64_t first, std::int64_t end, std::span<std::byte> out);
+    // Rows [first, end) into s (first even, end <= context_length), for a restore: until the next restore or reset of
+    // s, only write_rows, restore and reset may follow on s (std::logic_error otherwise).
+    virtual void write_rows(std::int32_t s, std::int64_t first, std::int64_t end, std::span<const std::byte> in);
+    // The point at R (readable: R <= position(s), even or = position(s), not below point_reach), point_bytes(R).
+    virtual void read_point(std::int32_t s, std::int64_t R, std::span<std::byte> out);
+    // Resumes s at R: `tail` the ids at max(0, R − 3) .. R − 1, `point` point_bytes(R) bytes or empty (in place: R
+    // readable from s). Rows [0, R) are s's own or written since its last reset or restore. R = 0 is reset(s).
+    virtual void restore(
+        std::int32_t s, std::int64_t R, std::span<const std::int32_t> tail, std::span<const std::byte> point);
 
     // v1's calls, on session 0 (implementations re-expose them with `using Backend::…`).
     void reset() { reset(0); }

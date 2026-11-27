@@ -13,6 +13,8 @@ target_sources(libttiom
         fake_backend.cpp
         hardware_defaults.cpp
         hardware_defaults.hpp
+        kv_reach.cpp
+        kv_reach.hpp
         foreign_output.cpp
         foreign_output.hpp
         generate.cpp

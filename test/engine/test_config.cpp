@@ -285,6 +285,7 @@ const std::set<std::string> fake_keys = {
     "fake.throw_at_step",
     "fake.warn_at_step",
     "fake.tie_logits",
+    "fake.kv_logits",
     "fake.special_logit",
     "fake.markup_logit",
 };
@@ -402,6 +403,7 @@ TEST_SUITE("config") {
         CHECK(f.get_int("fake.eos_after") == 16);
         CHECK(f.get_int("fake.hang_at_step") == -1);
         CHECK_FALSE(f.get_bool("fake.tie_logits"));
+        CHECK_FALSE(f.get_bool("fake.kv_logits"));
         CHECK(f.get_number("fake.special_logit") == -30.0);
         CHECK(event_of(f)["config"]["fake.special_logit"] == -30.0);
         CHECK(f.value("fake.markup_logit").is_null());

@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -49,6 +50,13 @@ struct FakeReset {
     std::uint64_t after_step;  // the steps begun before it
 };
 
+struct FakeRestore {
+    std::int32_t session;
+    std::int64_t R;
+    bool in_place;             // no point: the Session's own ring
+    std::uint64_t after_step;  // the steps begun before it
+};
+
 struct FakeRecord {
     std::vector<FakeWindow> windows;
     std::vector<FakePrefill> prefills;
@@ -57,14 +65,22 @@ struct FakeRecord {
     std::vector<FakeChunk> chunks;
     std::vector<FakeSample> samples;
     std::vector<FakeReset> reset_log;
+    std::vector<FakeRestore> restore_log;  // a restore at 0 is also a reset
 };
+
+class KvReach;  // src/engine/kv_reach.hpp
 
 // The device-free model of the engine's host tests (002-ENGINE/ENGINE/SEAM spec § FakeBackend), configured by
 // the fake.* keys, with one sequence per session. Each prefill chunk and each window is one step, numbered over the
-// backend's lifetime whatever its row count. A session's rows depend only on its own p, x and g.
+// backend's lifetime whatever its row count. A session's rows depend only on its own p, x and g, and with
+// fake.kv_logits also on its whole prefix (the row's digest).
 // Its breakdown (perf.*): the fake.step_ms sleep is device_a_ms, the row computation dispatch_ms, sample()
 // sampling_ms; per step 1 write, per sample 1 readback, no replays. Under perf.sync_segments each step's record
 // splits the sleep evenly over its 81 segments.
+// Its KV I/O (006-CACHE/KV-IO spec § FakeBackend) has the device's sources and ring, every row and state 16 B
+// [d, splitmix64(d ⊕ tag)] generated from the Session's digests; write_rows checks each row's form and restore their
+// agreement (std::logic_error "FakeBackend::write_rows: …" / "FakeBackend::restore: …"); a KvReach with S =
+// 128 + max(32, chunk_tokens) and no lag limits read_point and an in-place restore as the device's ring would.
 class FakeBackend final : public Backend {
 public:
     FakeBackend(const Config&, Notices&);
@@ -90,6 +106,16 @@ public:
     bool save_profile() override;
     perf::Totals breakdown() const override { return breakdown_.totals(); }
     std::vector<perf::SegmentTimes> take_segments() override { return breakdown_.take_segments(); }
+    KvLayout kv_layout() const override;
+    std::int64_t point_reach(std::int32_t session) const override;
+    void read_rows(std::int32_t session, std::int64_t first, std::int64_t end, std::span<std::byte> out) override;
+    void write_rows(std::int32_t session, std::int64_t first, std::int64_t end, std::span<const std::byte> in) override;
+    void read_point(std::int32_t session, std::int64_t R, std::span<std::byte> out) override;
+    void restore(
+        std::int32_t session,
+        std::int64_t R,
+        std::span<const std::int32_t> tail,
+        std::span<const std::byte> point) override;
 
     FakeRecord record() const;  // a copy, from any thread
     void release_hang();        // ends a fake.hang_at_step block, and every later one; from any thread
@@ -121,6 +147,12 @@ private:
         std::int64_t prompt_start = 0;
         std::size_t prompt_chunks = 0;
         std::uint64_t prompt_step = 0;
+        // d_q of positions [0, position): d_q = splitmix64(d_{q−1} + x_q · 0x9E3779B97F4A7C15 + q), d_{−1} =
+        // splitmix64(salt); the KV rows, ring and state are generated from them (006-CACHE/KV-IO spec § FakeBackend).
+        std::vector<std::uint64_t> digests;
+        // Rows written since the last restore or reset, per source and kind (kv, key): a row's digest by row index.
+        bool write_pending = false;
+        std::vector<std::vector<std::optional<std::uint64_t>>> written;
     };
 
     std::uint64_t begin_step();
@@ -128,6 +160,8 @@ private:
     const Sequence& seq(std::int32_t session) const;
     void check_feed(const Sequence&, std::span<const std::int32_t> ids) const;
     void feed_prompt(Sequence&, std::uint64_t step);
+    void extend(Sequence&, std::span<const std::int32_t> ids) const;  // the digests of ids fed at its position
+    void check_not_written(const Sequence&, const char* call) const;  // the write-then-restore rule
     void row(const Sequence&, std::int64_t p, std::int32_t x, std::span<float> out) const;
     void count_rows(std::int32_t session, std::size_t rows);
     void tick();
@@ -137,6 +171,7 @@ private:
     std::uint64_t salt_;
     std::int64_t eos_after_;
     bool tie_;
+    bool kv_logits_;  // fake.kv_logits: a row's salt also mixes its position's digest
     float special_logit_;
     std::optional<float> markup_logit_;
     std::int64_t step_ms_, hang_at_, throw_at_, warn_at_;
@@ -150,6 +185,7 @@ private:
 
     // Step Thread state.
     std::vector<Sequence> seqs_;
+    std::unique_ptr<KvReach> reach_;
     std::uint64_t next_step_ = 0;
     perf::Breakdown breakdown_;
 

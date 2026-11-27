@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <span>
 
@@ -50,6 +51,8 @@ public:
     // Lookup::reset(session) over its own Lookup (between steps only); nothing over a plain RowSource, which keeps
     // no hashing state.
     void reset(int session);
+    // Lookup::seed(session, R, tail) over its own Lookup (between steps only); nothing over a plain RowSource.
+    void seed(int session, std::int64_t R, std::span<const std::int32_t> tail);
 
 private:
     friend struct detail::Access;

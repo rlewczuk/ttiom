@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -52,6 +53,21 @@ void Hasher::check(std::int64_t start_pos, std::span<const std::int32_t> tokens)
 void Hasher::reset() {
     tail_ = {kDead, kDead, kDead};
     next_pos_ = 0;
+}
+
+void Hasher::seed(std::int64_t R, std::span<const std::int32_t> tail) {
+    if (R < 0 || static_cast<std::int64_t>(tail.size()) != std::min<std::int64_t>(3, R)) {
+        throw std::invalid_argument(
+            "Hasher::seed: R " + std::to_string(R) + " with " + std::to_string(tail.size()) +
+            " tail ids, not min(3, R)");
+    }
+    check(0, tail);  // the ids only
+    std::array<std::int64_t, 3> seeded{kDead, kDead, kDead};
+    for (std::size_t i = 0; i < tail.size(); ++i) {  // newest first
+        seeded[i] = tables_.token_map[static_cast<std::size_t>(tail[tail.size() - 1 - i])];
+    }
+    tail_ = seeded;
+    next_pos_ = R;
 }
 
 void Hasher::run(std::int64_t start_pos, std::span<const std::int32_t> tokens, std::span<std::uint32_t> ids) {
@@ -173,6 +189,15 @@ void SessionHashers::reset(int session) {
             std::to_string(kSessions - 1));
     }
     hashers_[static_cast<std::size_t>(session)].reset();
+}
+
+void SessionHashers::seed(int session, std::int64_t R, std::span<const std::int32_t> tail) {
+    if (session < 0 || session >= kSessions) {
+        throw std::out_of_range(
+            "SessionHashers::seed: session " + std::to_string(session) + " outside 0 .. " +
+            std::to_string(kSessions - 1));
+    }
+    hashers_[static_cast<std::size_t>(session)].seed(R, tail);
 }
 
 }  // namespace ttiom::engram

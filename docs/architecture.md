@@ -1050,6 +1050,31 @@ The KL against the Teacher moves with the share of picks on the Host Variants, i
 
 Candidate names confirmed: `TTMETAL-TOPK-ROW-RANGE` (replaces `TTMETAL-TOPK-ROW-VALID-LEN`: it needs a start too). New: `OP-INDEX-CANDIDATES-ROW-RANGE`. Dropped: `OP-INDEX-LIST-ROW-BASE` (no per-row base needed), `TTMETAL-INDEXER-ROW-START` (no saving), `OP-COMPRESSOR-PARTNER` (`write_rows` does it).
 
+#### 8.2.10 KV I/O and restore
+
+The `Backend` copies a Session's KV to and from plain host bytes, so the Prompt Cache can save it and later resume the Session at any position R (`include/ttiom/engine/backend.hpp`: `KvLayout`, `rows_bytes`, `point_bytes`, `read_rows`, `write_rows`, `read_point`, `restore`). The bytes are the device's raw bytes, little-endian, unconverted: KV rows bf16 [512], index keys bf16 [128] (FP4-rounded values), compressor state fp32 [1024] = kv ‖ score.
+
+| Object | Layout | Device size |
+|---|---|---|
+| `KvLayout` | `format` 1; sources (layer, ratio) {2, 2}, {8, 2}, {14, 2}, {20, 1}, rows 1,024 + 256 B; ring 40 layers × 127 positions × 1,024 B; state 4,096 B | — |
+| rows [first, end) | per source in order: its kv rows [first/r, ⌊end/r⌋), then its key rows over the same range | 1,638,400 B per 512 positions at a multiple of 512 |
+| point at R | per layer 0..39: positions R − 127 .. R − 1, oldest first (zeros for positions < 0); then, iff R is odd, per ratio-2 source in order its state slot 2s | 5,201,920 B; + 12,288 B at odd R |
+
+- 127 ring positions, not 128: a row at R reads only R − 127 .. R (`window_slots`, `src/dense/step_tables.hpp`), and the chunk ring's copy-in carries 127 (`src/dense/ring_copy.hpp`); a 128th row would be unread and may be stale.
+- One state slot per source: only slot 2s is ever written (`state_rows2`); slot 2s + 1 stays at its reset value.
+- At odd R the ratio-2 rows stop at ⌊R/2⌋: the partial row (R − 1)/2 is not saved; it is hidden by the valid length and rewritten when position R completes its group (§ 3.3).
+- Positions are logical, so the bytes are portable across ring sizes and Session slots: `restore` places position q at slot q mod S of the target ring.
+
+**Ring reach** (`src/engine/kv_reach.hpp`, `KvReach`, driven by each backend from its own calls). A point at R needs the exact rows of positions max(0, R − 127) .. R − 1 at all 40 layers, in the Session's own ring or in the chunk ring. Per Session the rule keeps its position p, `lo` (every position in [lo, p) is exact in the own ring) and, at several Sessions, whether it owns the chunk ring, with that ring's `lo_c` and end `e_c`. R is readable iff R ≤ p, R is even or R = p, and max(0, R − 127) ≥ lo, or ≥ `lo_c` with R ≤ `e_c`; `point_reach` is the bound from which every such R up to p is (`lo` + 127, or 0 for `lo` = 0, the chunk ring's when its range joins the own ring's). S is `LayerTable::ring_slots()` = 128 + max(32, `chunk_tokens`) (2,176 at the default); lag is T − 128 (2,286) with `prefill.layer_skip`'s tail T, else none.
+
+1. `reset`: p = lo = 0, no chunk ring. A restore with a point: lo = max(0, R − 127), no chunk ring; in place: lo unchanged (or max(0, R − 127) when only the chunk ring held R, whose positions are copied into the own ring), no chunk ring.
+2. One Session: a call ending at e: lo = max(lo, e − S); readable from e − S + 127 = e − 2,049.
+3. Several Sessions, a call of over 32 rows (a chunk or a Prefill Sweep) of s from p to e: `lo_c` = max(lo, p − 127, e − S), then lo = max(`lo_c`, e − 128) (the copy-out); s owns the chunk ring, every other Session loses it. Conservative by 2 positions when s owned the chunk ring and p = `e_c`.
+4. Several Sessions, a window part (≤ 32 rows) of s ending at e: lo = max(lo, e − 160); readable from max(`e_c` − 1, e − 33) after a chunk ending at `e_c`.
+5. A skipped chunk (`full_from` = its rows) ending at e: lo and `lo_c` ≥ e + lag, since layer 20 + k is exact only from the first full row F + (k − 1) · 127: a point is readable from F + 2,413. A Prefill Sweep never skips.
+
+`FakeBackend` keeps the same rule with its own S and no lag, so the engine meets the device's limits in host tests. The restore order and the copy rates follow (006-CACHE/KV-IO/KV-BACKEND).
+
 ### 8.3 Two to four cards
 
 - **Carries it in v1:**

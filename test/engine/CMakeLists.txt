@@ -14,6 +14,7 @@ add_executable(test_engine
         test_engine_process.cpp
         test_engine_protocol.cpp
         test_engine_grammar.cpp
+        test_engine_kv.cpp
         test_engine_requests.cpp
         test_engine_score.cpp
         test_engine_sessions.cpp
@@ -69,6 +70,8 @@ ttiom_add_test(NAME host_engine_requests COMMAND test_engine --test-suite=reques
 ttiom_add_test(NAME host_engine_protocol COMMAND test_engine --test-suite=protocol LABEL host)
 ttiom_add_test(NAME host_engine_grammar COMMAND test_engine --test-suite=grammar LABEL host)
 ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LABEL host)
+# The Backend's KV I/O seam (006-CACHE/KV-IO/KV-SEAM): sizes, KvReach, FakeBackend's KV I/O, TimedBackend.
+ttiom_add_test(NAME host_engine_kv COMMAND test_engine --test-suite=kv LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
 # Its make_backend cases open the loader fixtures' Model Directories.
 set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)

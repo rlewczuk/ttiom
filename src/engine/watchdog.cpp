@@ -113,4 +113,26 @@ void TimedBackend::sample(std::span<const SampleRow> rows, std::span<std::int32_
     inner_.sample(rows, out);
 }
 
+void TimedBackend::read_rows(std::int32_t session, std::int64_t first, std::int64_t end, std::span<std::byte> out) {
+    const Step step(watchdog_, "read_rows");
+    inner_.read_rows(session, first, end, out);
+}
+
+void TimedBackend::write_rows(
+    std::int32_t session, std::int64_t first, std::int64_t end, std::span<const std::byte> in) {
+    const Step step(watchdog_, "write_rows");
+    inner_.write_rows(session, first, end, in);
+}
+
+void TimedBackend::read_point(std::int32_t session, std::int64_t R, std::span<std::byte> out) {
+    const Step step(watchdog_, "read_point");
+    inner_.read_point(session, R, out);
+}
+
+void TimedBackend::restore(
+    std::int32_t session, std::int64_t R, std::span<const std::int32_t> tail, std::span<const std::byte> point) {
+    const Step step(watchdog_, "restore");
+    inner_.restore(session, R, tail, point);
+}
+
 }  // namespace ttiom::engine

@@ -108,6 +108,12 @@ void EngramStage::reset(int session) {
     }
 }
 
+void EngramStage::seed(int session, std::int64_t R, std::span<const std::int32_t> tail) {
+    if (lookup_ != nullptr) {
+        lookup_->seed(session, R, tail);
+    }
+}
+
 EngramStage::~EngramStage() = default;
 
 void EngramStage::prepare(const ttiom::dense::Context& ctx) {

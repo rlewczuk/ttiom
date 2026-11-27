@@ -15,6 +15,49 @@
 
 namespace ttiom::engine {
 
+std::size_t rows_bytes(const KvLayout& layout, std::int64_t first, std::int64_t end) {
+    if (first < 0 || first > end) {
+        throw std::invalid_argument(
+            "rows_bytes: rows [" + std::to_string(first) + ", " + std::to_string(end) + ") are not a range");
+    }
+    std::size_t bytes = 0;
+    for (const KvSource& k : layout.sources) {
+        const auto rows = static_cast<std::size_t>(end / k.ratio - first / k.ratio);
+        bytes += rows * (std::size_t{k.kv_row_bytes} + k.key_row_bytes);
+    }
+    return bytes;
+}
+
+std::size_t point_bytes(const KvLayout& layout, std::int64_t R) {
+    if (R < 0) {
+        throw std::invalid_argument("point_bytes: R " + std::to_string(R) + " below 0");
+    }
+    std::size_t bytes = static_cast<std::size_t>(layout.ring_layers) * static_cast<std::size_t>(layout.ring_positions) *
+                        layout.ring_row_bytes;
+    if (R % 2 != 0) {
+        for (const KvSource& k : layout.sources) {
+            bytes += k.ratio == 2 ? layout.state_bytes : 0;
+        }
+    }
+    return bytes;
+}
+
+void Backend::read_rows(std::int32_t, std::int64_t, std::int64_t, std::span<std::byte>) {
+    throw std::logic_error("read_rows: no KV I/O");
+}
+
+void Backend::write_rows(std::int32_t, std::int64_t, std::int64_t, std::span<const std::byte>) {
+    throw std::logic_error("write_rows: no KV I/O");
+}
+
+void Backend::read_point(std::int32_t, std::int64_t, std::span<std::byte>) {
+    throw std::logic_error("read_point: no KV I/O");
+}
+
+void Backend::restore(std::int32_t, std::int64_t, std::span<const std::int32_t>, std::span<const std::byte>) {
+    throw std::logic_error("restore: no KV I/O");
+}
+
 bool Backend::prefill(std::span<const std::int32_t> ids, const Progress& progress) {
     if (ids.empty()) {
         throw std::invalid_argument("prefill: no ids");

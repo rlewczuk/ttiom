@@ -71,23 +71,22 @@ def test_argvs(tmp_path):
     d = tmp_path / "8c-64-iq2_xs"
     assert by["8c-64-iq2_xs", "speed"] == [
         "speed", "--out", str(d / "speed"), "--cold", "--runs", "2", "--cap-gib", "64", "--cores", "8", *rest, *sets,
+        "--set", "host.form=iq2_xs",
     ]  # fmt: skip
     assert by["8c-64-iq2_xs", "batch-speed"][:8] == ["batch-speed", "--out", str(d / "batch-speed"), "--cold",
                                                      "--cap-gib", "64", "--cores", "8"]  # fmt: skip
     assert by["8c-64-iq2_xs", "quality"][4:6] == ["--configs", "default"]
     for (cell, _), argv in by.items():
         assert "--cold" in argv
-        if cell.endswith("mxfp4"):
-            assert argv[-2:] == ["--set", "host.form=mxfp4"]
-        else:
-            assert argv[-4:] == sets and not any(a.startswith("host.form") for a in argv)
+        form = cell.rsplit("-", 1)[1]  # every cell names its form last, so the hardware table's row does not pick it
+        assert argv[-6:] == [*sets, "--set", f"host.form={form}"]
+        assert sum(a.startswith("host.form") for a in argv) == 1
         args = cli.parser().parse_args(argv)  # a valid argv of its kind
         assert args.cold and args.cap_gib == (64 if cell.startswith("8c") else "default")
         assert args.cores == (8 if cell.startswith("8c") else 16) and args.timeout == 99
-    assert by["16c-default-mxfp4", "speed"][-6:] == [*sets, "--set", "host.form=mxfp4"]
     # without the options, none is passed; each kind keeps its own --timeout
     [x] = _plan(tmp_path, "--cells", "16:128:iq2_xs", "--kinds", "quality")
-    assert x.argv[4:] == ["--configs", "default", "--cap-gib", "128", "--cores", "16"]
+    assert x.argv[4:] == ["--configs", "default", "--cap-gib", "128", "--cores", "16", "--set", "host.form=iq2_xs"]
     assert cli.parser().parse_args(x.argv).timeout == cli.COMMANDS["quality"].timeout_s
 
 
@@ -328,6 +327,7 @@ def test_matrix_end_to_end(engine_bin, tmp_path, data_dir, quiet_machine, fake_s
     for name in names:
         s = json.loads((out / name / "speed" / "summary.json").read_text())
         assert s["kind"] == "speed" and s["configs"][0]["machine"]["start"]["cold"] is True
+        assert s["configs"][0]["config"]["host.form"] == "iq2_xs"  # not the hardware row's mxfp4 at 16 / default
     summary = json.loads((out / "summary.json").read_text())
     assert summary["kind"] == "matrix" and summary["ttiom_commit"] is not None and summary["host"] is not None
     assert summary["plan"] == {"cells": names, "kinds": ["speed"], "speed_runs": 1, "engines": 2}

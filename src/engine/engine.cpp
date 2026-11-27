@@ -121,7 +121,34 @@ Request from_generate(protocol::Generate g, Clock::time_point now) {
     r.stop = std::move(g.stop);
     r.ignore_eos = g.ignore_eos.value_or(false);
     r.grammar = std::move(g.grammar);
-    return r;
+    return r;  // generate.cache is dropped: the Prompt Cache is off
+}
+
+// A Prompt Cache command's wire type.
+std::string_view command_type(const protocol::Request& r) {
+    if (std::holds_alternative<protocol::CacheStats>(r)) {
+        return "cache.stats";
+    }
+    if (std::holds_alternative<protocol::CacheGet>(r)) {
+        return "cache.get";
+    }
+    if (std::holds_alternative<protocol::CachePut>(r)) {
+        return "cache.put";
+    }
+    if (std::holds_alternative<protocol::CacheDelete>(r)) {
+        return "cache.delete";
+    }
+    return "cache.check_render";
+}
+
+// cache.stats's result while the Prompt Cache is off (§ Prompt Cache).
+json off_stats_result() {
+    return json::parse(R"({"enabled":false,"ns":null,
+        "tiers":{"device":{"sessions":0},"host":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0},
+                 "ssd":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0,"dirs":[]}},
+        "counters":{"lookups":0,"hits":0,"matched_tokens":0,"cached_tokens":0,"stored_tokens":0,"evictions":0,
+                    "evicted_bytes":0},
+        "entries":[]})");
 }
 
 }  // namespace
@@ -495,8 +522,36 @@ struct EngineState {
                 .codec = codec,
                 .info = info,
                 .limit = limits.context_length};
+        } else {
+            answer_command(*request);
         }
         return std::nullopt;
+    }
+
+    // A Prompt Cache command (§ Prompt Cache), answered here on the reader, never queued. The Prompt Cache is off:
+    // stats reports it off and no Entry exists. queue_mutex held.
+    void answer_command(const protocol::Request& request) {
+        const std::string& id = std::visit([](const auto& x) -> const std::string& { return x.id; }, request);
+        if (codec == nullptr) {
+            reject_line(protocol::Rejection{
+                .code = protocol::ErrorCode::bad_request,
+                .message = std::string(command_type(request)) + ": the engine is not ready",
+                .id = id,
+                .final = true,
+                .seed = 0});
+            return;
+        }
+        protocol::FinalEvent f = final_event(id, protocol::FinishReason::done, 0, 0, 0, reproducible, {}, {});
+        if (std::holds_alternative<protocol::CacheStats>(request)) {
+            f.result = off_stats_result();
+        } else {
+            const auto* put = std::get_if<protocol::CachePut>(&request);
+            f.finish_reason = protocol::FinishReason::error;
+            f.error = protocol::FinalError{
+                .code = protocol::ErrorCode::unknown_entry,
+                .message = put && put->from ? "from: no Cache Entry" : "entry: no Cache Entry"};
+        }
+        emit(out, std::move(f));
     }
 
     // The job's prompt check, and a generate's compile when it has grammar, without queue_mutex (§ Prompts,

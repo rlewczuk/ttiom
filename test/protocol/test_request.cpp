@@ -3,6 +3,8 @@
 // serialize(Request), joined(), parse()'s cases outside the golden file, its round trips, and check() against
 // parse(serialize()). Expected lines come from docs/ENGINE-JSONL.md § Requests and § Prompts.
 
+#include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -363,4 +365,212 @@ TEST_CASE("grammar: a non-empty string of generate only, not with ignore_eos") {
         "ignore_eos");
     CHECK(std::holds_alternative<Request>(
         parse(R"({"type":"generate","id":"x","text":"a","grammar":"root ::= \"a\"","ignore_eos":false})", limits)));
+}
+
+namespace {
+
+// A cache object with every field, over a prompt of `items` items.
+GenerateCache full_cache(std::int64_t items) {
+    std::vector<std::int64_t> marks;
+    for (std::int64_t b = 1; b <= std::min<std::int64_t>(items, 64); ++b) {
+        marks.push_back(b);
+    }
+    return GenerateCache{
+        .entry = "chat-\xc3\xa9\xe2\x80\x94",
+        .group = "\xe7\xbb\x84",
+        .parent = "~0123456789abcdef0123456789abcdef",
+        .ttl_s = Ttl{3600},
+        .history_end = items,
+        .marks = marks,
+        .segments = {
+            Segment{.end = 1, .kind = "system"},
+            Segment{.end = items, .message = 0, .kind = "tool", .tool = "read_\xc3\xa9"}}};
+}
+
+}  // namespace
+
+TEST_CASE("serialize writes the commands and every cache field, null for a ttl_s of no expiry") {
+    CHECK(wire(CacheStats{"k"}) == json::parse(R"({"type":"cache.stats","id":"k"})"));
+    CHECK(wire(CacheGet{"k", "e"}) == json::parse(R"({"type":"cache.get","id":"k","entry":"e"})"));
+    CHECK(wire(CacheDelete{"k", "e"}) == json::parse(R"({"type":"cache.delete","id":"k","entry":"e"})"));
+    CHECK(
+        wire(CachePut{.id = "k", .entry = "e", .from = "f", .ttl_s = Ttl{}}) ==
+        json::parse(R"({"type":"cache.put","id":"k","entry":"e","from":"f","ttl_s":null})"));
+    CHECK(
+        wire(CachePut{.id = "k", .entry = "e", .ttl_s = Ttl{5}}) ==
+        json::parse(R"({"type":"cache.put","id":"k","entry":"e","ttl_s":5})"));
+    CHECK(
+        wire(CheckRender{.id = "k", .entry = "e", .prompt = Tokens{{1, 2}}}) ==
+        json::parse(R"({"type":"cache.check_render","id":"k","entry":"e","tokens":[1,2]})"));
+    CHECK(
+        wire(Generate{
+            .id = "g",
+            .prompt = Tokens{{1, 2, 3}},
+            .cache =
+                GenerateCache{
+                    .entry = "e",
+                    .group = "g",
+                    .parent = "p",
+                    .ttl_s = Ttl{},
+                    .history_end = 2,
+                    .marks = {1, 2},
+                    .segments =
+                        {Segment{.end = 2, .kind = "user"},
+                         Segment{.end = 3, .message = 4, .kind = "tool", .tool = "t"}}}}) ==
+        json::parse(R"({"type":"generate","id":"g","tokens":[1,2,3],"cache":{"entry":"e","group":"g","parent":"p",
+            "ttl_s":null,"history_end":2,"marks":[1,2],"segments":[{"end":2,"kind":"user"},
+            {"end":3,"message":4,"kind":"tool","tool":"t"}]}})"));
+    // Empty marks and segments write nothing, so {} stays {}.
+    CHECK(
+        wire(Generate{.id = "g", .prompt = Text{"x"}, .cache = GenerateCache{}}) ==
+        json::parse(R"({"type":"generate","id":"g","text":"x","cache":{}})"));
+}
+
+TEST_CASE("the new request types and fields round-trip: parse(serialize(x)) == x") {
+    const std::vector<Request> requests{
+        CacheStats{"\xc3\xa9"},
+        CacheGet{"k", "~0123456789abcdef0123456789abcdef"},
+        CacheDelete{"k", "\xe2\x80\x94"},
+        CachePut{.id = "k", .entry = "\xc3\xa9", .from = "~f", .ttl_s = Ttl{}},
+        CachePut{.id = "k", .entry = "e", .ttl_s = Ttl{9223372036854775807}},
+        CachePut{.id = "k", .entry = "e", .from = "f"},
+        CheckRender{.id = "k", .entry = "e", .prompt = Text{"x"}},
+        CheckRender{.id = "k", .entry = "e", .prompt = Tokens{std::vector<std::int32_t>(40, 1)}},  // over L parses
+        CheckRender{.id = "k", .entry = "e", .prompt = Parts{{Special{bos}, "a"}}},
+        Generate{.id = "g", .prompt = Text{"x"}, .cache = GenerateCache{}},
+        Generate{.id = "g", .prompt = Text{"x"}, .cache = GenerateCache{.entry = "e", .ttl_s = Ttl{}}},
+        Generate{.id = "g", .prompt = Tokens{std::vector<std::int32_t>(15, 3)}, .cache = full_cache(15)},
+        Generate{.id = "g", .prompt = Parts{std::vector<Part>(70, Part{"a"})}, .cache = full_cache(70)},  // 64 marks
+    };
+    for (const Request& r : requests) {
+        const Parsed p = parse(serialize(r), limits);
+        CHECK_MESSAGE(p == Parsed{r}, serialize(r));
+        CHECK_MESSAGE(check(r, limits) == std::nullopt, serialize(r));
+    }
+    CHECK(std::get<Generate>(requests.back()).cache->marks.size() == 64);  // NOLINT(bugprone-unchecked-optional-access)
+}
+
+TEST_CASE("check() agrees with parse() on the cache fields and the commands") {
+    const auto g = [](auto change) {
+        Generate r{.id = "g", .prompt = Tokens{{1, 2, 3}}, .seed = 4, .cache = GenerateCache{}};
+        change(r);
+        return Request{r};
+    };
+    const auto c = [](auto change) {
+        GenerateCache x;
+        change(x);
+        return x;
+    };
+    const std::vector<Request> broken{
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.entry = ""; }); }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.entry = std::string(257, 'e'); }); }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.entry = "~a"; }); }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.group = ""; }); }),
+        g([&](Generate& r) {
+            r.cache = c([](GenerateCache& x) { x.parent = std::string(129, '\xff') + std::string(128, 'p'); });
+        }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.ttl_s = Ttl{0}; }); }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.history_end = 0; }); }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.history_end = 4; }); }),
+        g([&](Generate& r) {
+            r.prompt = Text{"abc"};
+            r.cache = c([](GenerateCache& x) { x.history_end = 1; });
+        }),
+        g([&](Generate& r) {
+            r.prompt = Text{"abc"};
+            r.cache = c([](GenerateCache& x) { x.marks = {1}; });
+        }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.marks = std::vector<std::int64_t>(65, 1); }); }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.marks = {2, 1}; }); }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.marks = {1, 2, 4}; }); }),
+        g([&](Generate& r) {
+            r.cache = c([](GenerateCache& x) {
+                x.segments = {Segment{.end = 2, .kind = "a"}, Segment{.end = 2, .kind = "b"}};
+            });
+        }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.segments = {Segment{.end = 2, .kind = "a"}}; }); }),
+        g([&](Generate& r) { r.cache = c([](GenerateCache& x) { x.segments = {Segment{.end = 3, .kind = ""}}; }); }),
+        g([&](Generate& r) {
+            r.cache = c([](GenerateCache& x) { x.segments = {Segment{.end = 3, .kind = std::string(65, 'k')}}; });
+        }),
+        g([&](Generate& r) {
+            r.cache = c([](GenerateCache& x) { x.segments = {Segment{.end = 3, .message = -1, .kind = "a"}}; });
+        }),
+        g([&](Generate& r) {
+            r.cache = c([](GenerateCache& x) { x.segments = {Segment{.end = 3, .kind = "a", .tool = ""}}; });
+        }),
+        g([&](Generate& r) {
+            r.prompt = Text{"abc"};
+            r.cache = c([](GenerateCache& x) { x.segments = {Segment{.end = 1, .kind = "a"}}; });
+        }),
+        g([&](Generate& r) {  // the cache checks come before the length check
+            r.prompt = Tokens{std::vector<std::int32_t>(20, 1)};
+            r.cache = c([](GenerateCache& x) { x.entry = ""; });
+        }),
+        g([&](Generate& r) {  // ... and after grammar's
+            r.grammar = "";
+            r.cache = c([](GenerateCache& x) { x.entry = ""; });
+        }),
+        g([&](Generate& r) {  // entry first within cache
+            r.cache = c([](GenerateCache& x) {
+                x.entry = "";
+                x.history_end = 0;
+            });
+        }),
+        Request{CacheGet{"k", ""}},
+        Request{CacheDelete{"k", std::string(257, 'e')}},
+        Request{CachePut{.id = "k", .entry = "~e", .ttl_s = Ttl{5}}},
+        Request{CachePut{.id = "k", .entry = "e"}},
+        Request{CachePut{.id = "k", .entry = "e", .from = ""}},
+        Request{CachePut{.id = "k", .entry = "e", .ttl_s = Ttl{-1}}},
+        Request{CheckRender{.id = "k", .entry = "", .prompt = Text{"a"}}},
+        Request{CheckRender{.id = "k", .entry = "e", .prompt = Tokens{}}},
+        Request{CacheStats{""}},
+    };
+    for (const Request& r : broken) {
+        const std::string line = serialize(r);
+        const Parsed p = parse(line, limits);
+        const auto* expected = std::get_if<Rejection>(&p);
+        REQUIRE_MESSAGE(expected, line);
+        const auto got_opt = check(r, limits);
+        REQUIRE_MESSAGE(got_opt, line);
+        const auto& got = *got_opt;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK_MESSAGE(got.code == expected->code, line);
+        CHECK_MESSAGE(got.field == expected->field, line);
+        CHECK_MESSAGE(got.message == expected->message, line);
+        CHECK_MESSAGE(got.id == expected->id, line);
+        CHECK_MESSAGE(got.final == expected->final, line);
+        CHECK_MESSAGE(got.seed == expected->seed, line);
+    }
+}
+
+TEST_CASE("the cache messages name the deepest field and the commands report seed 0") {
+    const auto msg = [](std::string_view line) { return rejected(line).message; };
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","cache":[]})") == "cache: not an object");
+    CHECK(msg(R"({"type":"generate","id":"x","text":"a","cache":{"k":1}})") == "cache.k: unknown field");
+    CHECK(
+        msg(R"({"type":"generate","id":"x","text":"abc","cache":{"history_end":1}})") ==
+        "cache.history_end: needs a parts or tokens prompt");
+    CHECK(
+        msg(R"({"type":"generate","id":"x","tokens":[1,2],"cache":{"marks":[1,3]}})") ==
+        "cache.marks[1]: out of range 1..2");
+    CHECK(
+        msg(R"({"type":"generate","id":"x","tokens":[1,2],"cache":{"segments":[{"end":2,"kind":7}]}})") ==
+        "cache.segments[0].kind: not a string");
+    CHECK(
+        msg(R"({"type":"generate","id":"x","tokens":[1,2],"cache":{"segments":[{"kind":"a"}]}})") ==
+        "cache.segments[0].end: missing");
+    CHECK(msg(R"({"type":"cache.put","id":"x","entry":"e"})") == "from: missing, and no ttl_s");
+    CHECK(msg(R"({"type":"cache.get","id":"x"})") == "entry: missing");
+    for (std::string_view line :
+         {R"({"type":"cache.stats","id":"x","seed":5})",
+          R"({"type":"cache.get","id":"x","seed":5})",
+          R"({"type":"cache.put","id":"x","entry":"e"})",
+          R"({"type":"cache.delete","id":"x"})",
+          R"({"type":"cache.check_render","id":"x","entry":"e"})"}) {
+        const Rejection r = rejected(line);
+        CHECK_MESSAGE(r.seed == 0u, line);
+        CHECK_MESSAGE(r.final, line);
+        CHECK_MESSAGE(r.id == "x", line);
+    }
 }

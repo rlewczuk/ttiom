@@ -36,7 +36,7 @@
 // bad_config, exit 2, naming the field ("rules[2].actions[0].at: ...").
 //
 //   startup.before_config  lines written raw before config: strings (stderr) or {"stream": "stdout"|"stderr", "text"}
-//   startup.protocol       the protocol of config and ready (default protocol::version, 3)
+//   startup.protocol       the protocol of config and ready (default protocol::version, 4)
 //   startup.ready_ms       the delay from config to ready (default 0); null never sends ready (SIGTERM still ends
 //                          the process with exit 0, cancelling what is queued)
 //   startup.ready          fields overriding the computed ready (sessions, context_length, vocab, kv_mib,
@@ -45,11 +45,22 @@
 //                          fails the queued requests first (after ready_ms)
 //   startup.ignore_sigterm SIGTERM and SIGINT are taken and dropped for the whole run, before ready too (false)
 //   startup.ignore_eof     stdin EOF does not end the process, which stays up idle (false)
-//   rules                  tried in order for each generate or count at arrival; the first that matches and is not
-//                          spent applies; no match is the default behaviour
+//   rules                  tried in order for each generate, count or command at arrival; the first that matches and
+//                          is not spent applies; no match is the default behaviour
+//
+// Commands (cache.*) are answered as ttiom answers them with the Prompt Cache off, on the reader, never live: before
+// ready a final bad_request "<type>: the engine is not ready" with its stderr error; then cache.stats is done with
+// the off result ({"enabled": false, "ns": null, zero sizes and counters, "dirs" and "entries" []}) and the other
+// four end in the final error unknown_entry "entry: no Cache Entry" ("from: no Cache Entry" for a cache.put with
+// from), with no stderr error. A rule's error replaces that answer and its final patch applies to it, so a script
+// gives a result as {"final": {"finish_reason": "done", "error": null, "result": {...}}}; the result is written as
+// given, its nulls kept (a merge patch would drop them). generate.cache is ignored.
+// Every progress carries `session`, the lowest slot no running request holds; every final has cached_tokens 0.
 //
 // Rule fields:
-//   type            "generate" (default) or "count"
+//   type            "generate" (default), "count" or a command: "cache.stats", "cache.get", "cache.put",
+//                   "cache.delete", "cache.check_render". A command rule takes only when.index, times, error, final
+//                   and delay_ms, and a cache.check_render rule also when.contains; any other field is bad_config
 //   when.contains   a substring of the prompt as text (parts joined, specials as their text; tokens never match)
 //   when.index      the n-th line of this type in this boot, from 0
 //   when.grammar    true: only a generate with grammar; false: only one without (generate rules only)
@@ -60,7 +71,7 @@
 //   refuse_grammar  {"message"}: a generate with grammar (implied when.grammar true) is refused as the default
 //                   refusal above, with this message (the whole message), in its place and after the same prompt
 //                   checks; a rule's final patch still applies. Not on a count rule or with when.grammar false
-//   delay_ms        count only: the answer's delay
+//   delay_ms        count and command rules only: the answer's delay
 //   prefill_ms      the prefill time (default chunks x fake.step_ms), split evenly over the chunks
 //   progress        the progress events after the admission one (default ceil(P / prefill.chunk_tokens)), evenly
 //                   spaced, the last at prefilled P
@@ -172,8 +183,12 @@ struct ScriptError {
     std::string message{};
 };
 
+// The commands a rule's type may name.
+inline const std::vector<std::string> command_types{
+    "cache.stats", "cache.get", "cache.put", "cache.delete", "cache.check_render"};
+
 struct Rule {
-    bool count = false;
+    std::string type = "generate";  // generate, count or a command type
     std::optional<std::string> contains{};
     std::optional<std::int64_t> index{};
     std::optional<bool> grammar{};  // when.grammar

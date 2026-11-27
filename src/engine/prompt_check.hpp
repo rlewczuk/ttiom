@@ -32,7 +32,8 @@ struct PromptCheck {
 // Whether a request's rejection with `code` writes a stderr `error` beside its final: every code but
 // context_length_exceeded and unsupported_grammar, which are a final only (docs/ENGINE-JSONL.md § Error codes).
 inline bool has_stderr_error(protocol::ErrorCode code) {
-    return code != protocol::ErrorCode::context_length_exceeded && code != protocol::ErrorCode::unsupported_grammar;
+    return code != protocol::ErrorCode::context_length_exceeded && code != protocol::ErrorCode::unsupported_grammar &&
+           code != protocol::ErrorCode::unknown_entry;
 }
 
 // Encodes a text or parts prompt, checks the ids against info.vocab and N against `limit` (L); never throws for a bad

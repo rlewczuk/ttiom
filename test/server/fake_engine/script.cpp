@@ -244,22 +244,47 @@ ScriptToken parse_token(const json& j, const std::string& path) {
     return t;
 }
 
+// A command rule takes when.index, times, error, final and delay_ms; a cache.check_render rule also when.contains.
+void check_command_rule(const json& j, const Fields& f, const std::string& type) {
+    for (const auto& item : j.items()) {
+        const std::string& key = item.key();
+        if (key != "type" && key != "when" && key != "times" && key != "error" && key != "final" && key != "delay_ms") {
+            bad(f.at(key), "not on a " + type + " rule");
+        }
+    }
+    const auto when = j.find("when");
+    if (when == j.end() || !when->is_object()) {
+        return;
+    }
+    for (const auto& item : when->items()) {
+        const std::string& key = item.key();
+        if (key != "index" && !(key == "contains" && type == "cache.check_render")) {
+            bad(f.at("when") + "." + key, "not on a " + type + " rule");
+        }
+    }
+}
+
 Rule parse_rule(const json& j, const std::string& path) {
     Fields f(j, path);
     Rule r;
     if (const auto type = f.string("type")) {
-        if (*type != "generate" && *type != "count") {
-            bad(f.at("type"), "not generate or count");
+        const bool command = std::find(command_types.begin(), command_types.end(), *type) != command_types.end();
+        if (*type != "generate" && *type != "count" && !command) {
+            bad(f.at("type"), "not generate, count or a cache command");
         }
-        r.count = *type == "count";
+        r.type = *type;
+        if (command) {
+            check_command_rule(j, f, r.type);
+        }
     }
+    const bool count = r.type == "count";
     if (const json* when = f.get("when")) {
         Fields w(*when, f.at("when"));
         r.contains = w.string("contains");
         r.index = w.integer("index", 0);
         r.grammar = w.boolean("grammar");
-        if (r.grammar && r.count) {
-            bad(w.at("grammar"), "not on a count rule");
+        if (r.grammar && r.type != "generate") {
+            bad(w.at("grammar"), "not on a " + r.type + " rule");
         }
         w.done();
     }
@@ -282,7 +307,7 @@ Rule parse_rule(const json& j, const std::string& path) {
             bad(x.at("message"), "missing");
         }
         x.done();
-        if (r.count) {
+        if (count) {
             bad(f.at("refuse_grammar"), "not on a count rule");
         }
         if (r.grammar == false) {

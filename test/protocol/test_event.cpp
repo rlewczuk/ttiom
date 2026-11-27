@@ -3,6 +3,7 @@
 // The events of docs/ENGINE-JSONL.md § stdout and § stderr: round trips, the tolerances of the tolerant mode against
 // the strict mode, wrong JSON types, and serialize()'s rules.
 
+#include <cstdint>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <stdexcept>
@@ -211,23 +212,23 @@ TEST_CASE("tolerant accepts what strict rejects") {
     SUBCASE("unknown fields are ignored, nested ones too") {
         CHECK(
             tolerated<ProgressEvent>(
-                R"({"type":"progress","id":"r","prompt_tokens":5,"prefilled":0,"session":1})", "session") ==
-            ProgressEvent{.id = "r", .prompt_tokens = 5});
+                R"({"type":"progress","id":"r","prompt_tokens":5,"prefilled":0,"session":1,"slot":1})", "slot") ==
+            ProgressEvent{.id = "r", .prompt_tokens = 5, .session = 1});
         const auto f = tolerated<FinalEvent>(
-            R"({"type":"final","id":"r","finish_reason":"cancel","prompt_tokens":0,"completion_tokens":0,"seed":0,
+            R"({"type":"final","id":"r","finish_reason":"cancel","prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"seed":0,
                 "reproducible":false,"timings":{"queue_ms":1,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,
                 "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{},"new_ms":3},"stats":{}})",
             "timings.new_ms");
         CHECK(f.timings.queue_ms == 1);
         tolerated<FinalEvent>(
-            R"({"type":"final","id":"r","finish_reason":"cancel","prompt_tokens":0,"completion_tokens":0,"seed":0,
+            R"({"type":"final","id":"r","finish_reason":"cancel","prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"seed":0,
                 "reproducible":false,"timings":{"queue_ms":1,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,
-                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{}},"stats":{},"cached_tokens":4})",
-            "cached_tokens");
+                "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{}},"stats":{},"reused_tokens":4})",
+            "reused_tokens");
     }
     SUBCASE("a final without mask_ms: strict names it, tolerant reads 0") {
         const auto f = tolerated<FinalEvent>(
-            R"({"type":"final","id":"r","finish_reason":"stop","prompt_tokens":1,"completion_tokens":1,"seed":0,
+            R"({"type":"final","id":"r","finish_reason":"stop","prompt_tokens":1,"completion_tokens":1,"cached_tokens":0,"seed":0,
                 "reproducible":false,"timings":{"queue_ms":0,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,
                 "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":2,"breakdown":{}},"stats":{}})",
             "timings.mask_ms");
@@ -247,14 +248,14 @@ TEST_CASE("tolerant accepts what strict rejects") {
         const auto f = tolerated<FinalEvent>(R"({"type":"final","id":"r","finish_reason":"length"})", "prompt_tokens");
         CHECK(f == FinalEvent{.id = "r", .finish_reason = FinishReason::length});
         tolerated<FinalEvent>(
-            R"({"type":"final","id":"r","finish_reason":"cancel","prompt_tokens":0,"completion_tokens":0,"seed":0,
+            R"({"type":"final","id":"r","finish_reason":"cancel","prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"seed":0,
                 "reproducible":false,"timings":{"queue_ms":1},"stats":{}})",
             "timings.tokenize_ms");
         CHECK(
             tolerated<ConfigEvent>(R"({"type":"config","t":0,"protocol":2,"version":"x"})", "build").build ==
             json::object());
         tolerated<FinalEvent>(
-            R"({"type":"final","id":"r","finish_reason":"error","prompt_tokens":0,"completion_tokens":0,"seed":0,
+            R"({"type":"final","id":"r","finish_reason":"error","prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"seed":0,
                 "reproducible":false,"timings":{"queue_ms":0,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,
                 "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{}},"stats":{},"error":{"code":"backend_error"}})",
             "error.message");
@@ -273,7 +274,7 @@ TEST_CASE("tolerant accepts what strict rejects") {
             tolerated<WarningEvent>(R"({"type":"warning","t":1,"code":"new_warning","message":"m"})", "code").code ==
             "new_warning");
         const auto f = tolerated<FinalEvent>(
-            R"({"type":"final","id":"r","finish_reason":"error","prompt_tokens":0,"completion_tokens":0,"seed":0,
+            R"({"type":"final","id":"r","finish_reason":"error","prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"seed":0,
                 "reproducible":false,"timings":{"queue_ms":0,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,
                 "score_ms":0,"prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{}},"stats":{},
                 "error":{"code":"oops","message":"m"}})",
@@ -287,7 +288,7 @@ TEST_CASE("tolerant accepts what strict rejects") {
     }
     SUBCASE("stop_text without stop, error without error, error missing on error") {
         const std::string head =
-            R"({"type":"final","id":"r","prompt_tokens":0,"completion_tokens":0,"seed":0,"reproducible":false,)"
+            R"({"type":"final","id":"r","prompt_tokens":0,"completion_tokens":0,"cached_tokens":0,"seed":0,"reproducible":false,)"
             R"("timings":{"queue_ms":0,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,"score_ms":0,)"
             R"("prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{}},"stats":{},)";
         CHECK(as<FinalEvent>(head + R"("finish_reason":"stop","stop_text":"x"})", Mode::strict).stop_text == "x");
@@ -377,4 +378,166 @@ TEST_CASE("config_int and the four accessors") {
     CHECK(config_int(c, "x.huge") == std::nullopt);
     CHECK(config_int(c, "missing") == std::nullopt);
     CHECK(sessions(ConfigEvent{}) == std::nullopt);
+}
+
+namespace {
+
+SegmentAt segment_at(std::int64_t index) {
+    return SegmentAt{.index = index, .start = 10 * index, .end = 10 * index + 10, .kind = "user"};
+}
+
+}  // namespace
+
+TEST_CASE("the Prompt Cache fields and cache_break round-trip strictly") {
+    const std::vector<std::pair<Event, Stream>> events{
+        {ProgressEvent{
+             .id = "r",
+             .prompt_tokens = 900,
+             .prefilled = 512,
+             .session = 1,
+             .cache = ProgressCache{.matched_tokens = 520, .cached_tokens = 512, .tier = Tier::ssd, .restore_ms = 8.5}},
+         Stream::out},
+        {ProgressEvent{.id = "r", .prompt_tokens = 9, .cache = ProgressCache{.matched_tokens = 0}}, Stream::out},
+        {FinalEvent{
+             .id = "r",
+             .finish_reason = FinishReason::stop,
+             .prompt_tokens = 900,
+             .completion_tokens = 3,
+             .cached_tokens = 512,
+             .timings = timings(),
+             .stats = stats,
+             .cache =
+                 FinalCache{.entry = "chat-1", .dropped_tokens = 4, .stored_tokens = 391, .expires_at = 1795000000}},
+         Stream::out},
+        {FinalEvent{
+             .id = "k",
+             .finish_reason = FinishReason::done,
+             .timings = timings(),
+             .stats = stats,
+             .cache = FinalCache{},
+             .result = json{{"entry", "e"}, {"freed_bytes", 0}}},
+         Stream::out},
+        {ReadyEvent{
+             .t = 1,
+             .protocol = 4,
+             .sessions = 2,
+             .context_length = 4096,
+             .prompt_cache = json{{"ns", "0123456789abcdef0123456789abcdef"}, {"device", {{"sessions", 1}}}}},
+         Stream::err},
+        {CacheBreakEvent{
+             .t = 3.5,
+             .id = "r",
+             .kind = "break",
+             .entry = "chat-1",
+             .reference = "chat-1",
+             .offset = 40,
+             .matched_tokens = 40,
+             .cached_tokens = 32,
+             .dropped_tokens = 60,
+             .point = BreakPoint{.position = 32, .kind = "segment"},
+             .generated_span = Span{.start = 30, .end = 100},
+             .before = "Hello \xc3\xa9",
+             .old_side =
+                 BreakSide{
+                     .tokens = 100,
+                     .segment = SegmentAt{.index = 2, .start = 30, .end = 100, .message = 3, .kind = "assistant"},
+                     .segments = {segment_at(0), segment_at(1)},
+                     .token_offset = 10,
+                     .char_offset = 31,
+                     .after = "old"},
+             .new_side = BreakSide{.tokens = 120, .after = "new"},
+             .dumps = Dumps{.old_dump = "/tmp/o.txt", .new_dump = "/tmp/n.txt", .diff = "/tmp/d.txt"}},
+         Stream::err},
+        {CacheBreakEvent{.t = 1, .id = "r", .kind = "miss", .reference = "~00"}, Stream::err},
+    };
+    for (const auto& [e, stream] : events) {
+        const std::string line = serialize(e);
+        const auto p = parse_event(line, Mode::strict, stream);
+        REQUIRE_MESSAGE(std::holds_alternative<Event>(p), line, " ", bad(p) ? bad(p)->message : "");
+        CHECK_MESSAGE(std::get<Event>(p) == e, line);
+    }
+    const json b = json::parse(serialize(std::get<CacheBreakEvent>(events[5].first)));
+    CHECK(b["old"]["segment"]["kind"] == "assistant");
+    CHECK(b["dumps"] == json{{"old", "/tmp/o.txt"}, {"new", "/tmp/n.txt"}, {"diff", "/tmp/d.txt"}});
+    CHECK(!json::parse(serialize(ReadyEvent{})).contains("prompt_cache"));
+    CHECK(json::parse(serialize(FinalEvent{.id = "a", .finish_reason = FinishReason::cancel}))["cached_tokens"] == 0);
+    CHECK(json::parse(serialize(ProgressEvent{.id = "a"}))["session"] == 0);
+}
+
+TEST_CASE("Tier names the three Tiers, anything else is unknown") {
+    for (Tier t : {Tier::device, Tier::host, Tier::ssd}) {
+        CHECK(parse_tier(name(t)) == t);
+    }
+    CHECK(name(Tier::ssd) == "ssd");
+    CHECK(parse_tier("missing") == Tier::unknown);
+    CHECK_THROWS_AS(
+        serialize(ProgressEvent{.id = "r", .cache = ProgressCache{.tier = Tier::unknown}}), std::invalid_argument);
+}
+
+TEST_CASE("strict against tolerant for the Prompt Cache fields") {
+    const std::string final_head =
+        R"({"type":"final","id":"r","prompt_tokens":0,"completion_tokens":0,"seed":0,"reproducible":false,)"
+        R"("timings":{"queue_ms":0,"tokenize_ms":0,"prefill_ms":0,"decode_ms":0,"score_ms":0,)"
+        R"("prefill_tok_s":0,"decode_tok_s":0,"grammar_ms":0,"mask_ms":0,"breakdown":{}},"stats":{},)";
+    SUBCASE("a progress without session, a final without cached_tokens: tolerant reads 0") {
+        CHECK(
+            tolerated<ProgressEvent>(R"({"type":"progress","id":"r","prompt_tokens":5,"prefilled":0})", "session")
+                .session == 0);
+        CHECK(tolerated<FinalEvent>(final_head + R"("finish_reason":"cancel"})", "cached_tokens").cached_tokens == 0);
+        CHECK(
+            as<FinalEvent>(final_head + R"("finish_reason":"cancel","cached_tokens":3})", Mode::strict).cached_tokens ==
+            3);
+    }
+    SUBCASE("a result that is not an object, or without done") {
+        const std::string head = final_head + R"("cached_tokens":0,)";
+        CHECK(
+            as<FinalEvent>(head + R"("finish_reason":"done","result":{"a":1}})", Mode::strict).result ==
+            json{{"a", 1}});
+        rejected(head + R"("finish_reason":"done","result":[1]})", "result");
+        rejected(head + R"("finish_reason":"done","result":null})", "result");
+        CHECK(
+            tolerated<FinalEvent>(head + R"("finish_reason":"stop","result":{}})", "result").result == json::object());
+    }
+    SUBCASE("an unknown tier") {
+        const auto p = tolerated<ProgressEvent>(
+            R"({"type":"progress","id":"r","prompt_tokens":5,"prefilled":5,"session":0,
+                "cache":{"matched_tokens":5,"cached_tokens":5,"tier":"tape","restore_ms":1}})",
+            "cache.tier");
+        CHECK(p.cache->tier == Tier::unknown);  // NOLINT(bugprone-unchecked-optional-access)
+    }
+    SUBCASE("a nested cache field missing: tolerant reads 0 or absent") {
+        const auto p = tolerated<ProgressEvent>(
+            R"({"type":"progress","id":"r","prompt_tokens":5,"prefilled":5,"session":0,"cache":{"matched_tokens":5}})",
+            "cache.cached_tokens");
+        CHECK(p.cache == ProgressCache{.matched_tokens = 5});
+        const auto f = tolerated<FinalEvent>(
+            final_head + R"("cached_tokens":0,"finish_reason":"stop","cache":{"stored_tokens":2}})",
+            "cache.dropped_tokens");
+        CHECK(f.cache == FinalCache{.stored_tokens = 2});
+    }
+    SUBCASE("a cache_break kind") {
+        const std::string tail =
+            R"("t":1,"id":"r","reference":"e","offset":0,"matched_tokens":0,"cached_tokens":0,"dropped_tokens":0,)"
+            R"("before":"","old":{"tokens":0,"segments":[],"token_offset":0,"char_offset":0,"after":""},)"
+            R"("new":{"tokens":0,"segments":[],"token_offset":0,"char_offset":0,"after":""}})";
+        for (std::string_view kind : {"break", "branch", "miss"}) {
+            CHECK(
+                as<CacheBreakEvent>(
+                    R"({"type":"cache_break","kind":")" + std::string(kind) + "\"," + tail, Mode::strict)
+                    .kind == kind);
+        }
+        CHECK(tolerated<CacheBreakEvent>(R"({"type":"cache_break","kind":"fork",)" + tail, "kind").kind == "fork");
+        rejected(
+            R"({"type":"cache_break","kind":"miss","t":1,"id":"r","new":{"segments":[{"index":"0"}]}})",
+            "new.segments[0].index");
+        CHECK(bad(parse_event(R"({"type":"cache_break","kind":"miss",)" + tail, Mode::strict, Stream::out)) != nullptr);
+    }
+    SUBCASE("ready without prompt_cache is the cache off") {
+        CHECK(
+            as<ReadyEvent>(
+                R"({"type":"ready","t":1,"protocol":4,"startup_ms":1,"kv_mib":0,"cache_slots":0,"vocab":259,"sessions":1,"context_length":4096})",
+                Mode::strict)
+                .prompt_cache == std::nullopt);
+        rejected(R"({"type":"ready","prompt_cache":true})", "prompt_cache");
+    }
 }

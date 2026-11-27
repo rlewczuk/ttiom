@@ -53,6 +53,40 @@ void write_optional(json& o, const char* key, const std::optional<T>& v) {
     }
 }
 
+// An engaged Ttl writes its seconds, an engaged nullopt writes null.
+void write_ttl(json& o, const std::optional<Ttl>& ttl) {
+    if (ttl) {
+        o["ttl_s"] = *ttl ? json(**ttl) : json(nullptr);
+    }
+}
+
+json to_json(const Segment& s) {
+    json o{{"end", s.end}, {"kind", s.kind}};
+    write_optional(o, "message", s.message);
+    write_optional(o, "tool", s.tool);
+    return o;
+}
+
+json to_json(const GenerateCache& c) {
+    json o = json::object();
+    write_optional(o, "entry", c.entry);
+    write_optional(o, "group", c.group);
+    write_optional(o, "parent", c.parent);
+    write_ttl(o, c.ttl_s);
+    write_optional(o, "history_end", c.history_end);
+    if (!c.marks.empty()) {
+        o["marks"] = c.marks;
+    }
+    if (!c.segments.empty()) {
+        json a = json::array();
+        for (const Segment& seg : c.segments) {
+            a.push_back(to_json(seg));
+        }
+        o["segments"] = std::move(a);
+    }
+    return o;
+}
+
 json to_json(const Generate& g) {
     json o{{"type", "generate"}, {"id", g.id}};
     write_prompt(o, g.prompt);
@@ -66,6 +100,9 @@ json to_json(const Generate& g) {
     }
     write_optional(o, "ignore_eos", g.ignore_eos);
     write_optional(o, "grammar", g.grammar);
+    if (g.cache) {
+        o["cache"] = to_json(*g.cache);
+    }
     return o;
 }
 
@@ -78,6 +115,25 @@ json to_json(const Count& c) {
 }
 
 json to_json(const Cancel& c) { return {{"type", "cancel"}, {"id", c.id}}; }
+
+json to_json(const CacheStats& c) { return {{"type", "cache.stats"}, {"id", c.id}}; }
+
+json to_json(const CacheGet& c) { return {{"type", "cache.get"}, {"id", c.id}, {"entry", c.entry}}; }
+
+json to_json(const CacheDelete& c) { return {{"type", "cache.delete"}, {"id", c.id}, {"entry", c.entry}}; }
+
+json to_json(const CachePut& c) {
+    json o{{"type", "cache.put"}, {"id", c.id}, {"entry", c.entry}};
+    write_optional(o, "from", c.from);
+    write_ttl(o, c.ttl_s);
+    return o;
+}
+
+json to_json(const CheckRender& c) {
+    json o{{"type", "cache.check_render"}, {"id", c.id}, {"entry", c.entry}};
+    write_prompt(o, c.prompt);
+    return o;
+}
 
 // The first failing field of a request, thrown by the field checks and caught by parse() and check().
 struct Fault {
@@ -207,6 +263,146 @@ void check_score_count(std::size_t size, const Limits& limits) {
     }
 }
 
+// Prompt Cache names (Entries, Groups, tools): 1-256 code points of the string as serialize() writes it.
+constexpr std::size_t max_name_code_points = 256, max_kind_code_points = 64, max_marks = 64;
+
+void check_name(const std::string& field, const std::string& name, std::size_t max = max_name_code_points) {
+    const std::size_t n = detail::code_points(detail::replaced(name));
+    if (n < 1 || n > max) {
+        bad(field, std::to_string(n) + " characters, not 1-" + std::to_string(max));
+    }
+}
+
+// An Entry a driver may create: not an anonymous Entry's name.
+void check_creatable(const std::string& field, const std::string& name) {
+    check_name(field, name);
+    if (name.front() == '~') {
+        bad(field, "starts with ~, the mark of an anonymous Entry");
+    }
+}
+
+void check_ttl(const std::string& field, const Ttl& ttl) {
+    if (ttl && *ttl < 1) {
+        bad(field, range(1, int64_max));
+    }
+}
+
+// The items a boundary counts: parts items or token ids; nullopt for a text prompt, which takes none.
+std::optional<std::int64_t> boundary_items(const Prompt& p) {
+    if (const auto* t = std::get_if<Tokens>(&p)) {
+        return static_cast<std::int64_t>(t->ids.size());
+    }
+    if (const auto* ps = std::get_if<Parts>(&p)) {
+        return static_cast<std::int64_t>(ps->parts.size());
+    }
+    return std::nullopt;
+}
+
+std::int64_t needs_items(const std::string& field, const Prompt& p) {
+    const auto n = boundary_items(p);
+    if (!n) {
+        bad(field, "needs a parts or tokens prompt");
+    }
+    return *n;
+}
+
+void check_boundary(const std::string& field, std::int64_t b, std::int64_t items) {
+    if (b < 1 || b > items) {
+        bad(field, range(1, items));
+    }
+}
+
+void check_mark_count(std::size_t n) {
+    if (n > max_marks) {
+        bad("cache.marks", std::to_string(n) + " marks, more than 64");
+    }
+}
+
+// Mark i after mark i - 1 (prev, absent for the first).
+void check_mark(std::size_t i, std::int64_t b, std::optional<std::int64_t> prev, std::int64_t items) {
+    const std::string field = "cache.marks[" + std::to_string(i) + "]";
+    check_boundary(field, b, items);
+    if (prev && b <= *prev) {
+        bad(field, "not after the mark before it");
+    }
+}
+
+std::string segment_field(std::size_t i, const char* key) { return "cache.segments[" + std::to_string(i) + "]." + key; }
+
+void check_segment_end(std::size_t i, std::int64_t end, std::optional<std::int64_t> prev, std::int64_t items) {
+    const std::string field = segment_field(i, "end");
+    check_boundary(field, end, items);
+    if (prev && end <= *prev) {
+        bad(field, "not after the end before it");
+    }
+}
+
+void check_segment_message(std::size_t i, std::int64_t message) {
+    if (message < 0) {
+        bad(segment_field(i, "message"), range(0, int64_max));
+    }
+}
+
+void check_segment_kind(std::size_t i, const std::string& kind) {
+    check_name(segment_field(i, "kind"), kind, max_kind_code_points);
+}
+
+void check_segment_tool(std::size_t i, const std::string& tool) { check_name(segment_field(i, "tool"), tool); }
+
+void check_last_segment(std::size_t n, std::int64_t end, std::int64_t items) {
+    if (end != items) {
+        bad(segment_field(n - 1, "end"),
+            std::to_string(end) + ", not the prompt's " + std::to_string(items) + " items");
+    }
+}
+
+// A built cache object, in the order parse() reads it (§ Prompt Cache).
+void check_cache(const GenerateCache& c, const Prompt& p) {
+    if (c.entry) {
+        check_creatable("cache.entry", *c.entry);
+    }
+    if (c.group) {
+        check_name("cache.group", *c.group);
+    }
+    if (c.parent) {
+        check_name("cache.parent", *c.parent);
+    }
+    if (c.ttl_s) {
+        check_ttl("cache.ttl_s", *c.ttl_s);
+    }
+    if (c.history_end) {
+        check_boundary("cache.history_end", *c.history_end, needs_items("cache.history_end", p));
+    }
+    if (!c.marks.empty()) {
+        const std::int64_t items = needs_items("cache.marks", p);
+        check_mark_count(c.marks.size());
+        for (std::size_t i = 0; i < c.marks.size(); ++i) {
+            check_mark(i, c.marks[i], i ? std::optional(c.marks[i - 1]) : std::nullopt, items);
+        }
+    }
+    if (!c.segments.empty()) {
+        const std::int64_t items = needs_items("cache.segments", p);
+        for (std::size_t i = 0; i < c.segments.size(); ++i) {
+            const Segment& seg = c.segments[i];
+            check_segment_end(i, seg.end, i ? std::optional(c.segments[i - 1].end) : std::nullopt, items);
+            if (seg.message) {
+                check_segment_message(i, *seg.message);
+            }
+            check_segment_kind(i, seg.kind);
+            if (seg.tool) {
+                check_segment_tool(i, *seg.tool);
+            }
+        }
+        check_last_segment(c.segments.size(), c.segments.back().end, items);
+    }
+}
+
+void check_put_source(const CachePut& c) {
+    if (!c.from && !c.ttl_s) {
+        bad("from", "missing, and no ttl_s");
+    }
+}
+
 // Readers: a field's JSON type (and the range of its C++ type), then its range check.
 
 std::vector<std::int32_t> read_ids(const json& a) {
@@ -272,14 +468,14 @@ int read_prompt(const json& o, Prompt& prompt) {
     return forms;
 }
 
-double read_number(const json& v, const char* field) {
+double read_number(const json& v, const std::string& field) {
     if (!v.is_number()) {
         bad(field, "not a number");
     }
     return v.get<double>();
 }
 
-std::int64_t read_integer(const json& v, const char* field) {
+std::int64_t read_integer(const json& v, const std::string& field) {
     if (!v.is_number_integer()) {
         bad(field, "not an integer");
     }
@@ -288,6 +484,124 @@ std::int64_t read_integer(const json& v, const char* field) {
         bad(field, "out of range, beyond 2^63-1");
     }
     return *i;
+}
+
+std::string read_string(const json& v, const std::string& field) {
+    if (!v.is_string()) {
+        bad(field, "not a string");
+    }
+    return v.get<std::string>();
+}
+
+Ttl read_ttl(const json& v, const std::string& field) {
+    if (v.is_null()) {
+        return std::nullopt;
+    }
+    if (!v.is_number_integer()) {
+        bad(field, "not an integer or null");
+    }
+    const Ttl ttl = read_integer(v, field);
+    check_ttl(field, ttl);
+    return ttl;
+}
+
+std::vector<Segment> read_segments(const json& a, std::int64_t items) {
+    std::vector<Segment> out;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const json& item = a[i];
+        if (!item.is_object()) {
+            bad("cache.segments[" + std::to_string(i) + "]", "not an object");
+        }
+        for (const auto& kv : item.items()) {
+            if (kv.key() != "end" && kv.key() != "message" && kv.key() != "kind" && kv.key() != "tool") {
+                bad(segment_field(i, kv.key().c_str()), "unknown field");
+            }
+        }
+        Segment seg;
+        const auto end = item.find("end");
+        if (end == item.end()) {
+            bad(segment_field(i, "end"), "missing");
+        }
+        seg.end = read_integer(*end, segment_field(i, "end"));
+        check_segment_end(i, seg.end, out.empty() ? std::nullopt : std::optional(out.back().end), items);
+        if (const auto it = item.find("message"); it != item.end()) {
+            seg.message = read_integer(*it, segment_field(i, "message"));
+            check_segment_message(i, *seg.message);
+        }
+        const auto kind = item.find("kind");
+        if (kind == item.end()) {
+            bad(segment_field(i, "kind"), "missing");
+        }
+        seg.kind = read_string(*kind, segment_field(i, "kind"));
+        check_segment_kind(i, seg.kind);
+        if (const auto it = item.find("tool"); it != item.end()) {
+            seg.tool = read_string(*it, segment_field(i, "tool"));
+            check_segment_tool(i, *seg.tool);
+        }
+        out.push_back(std::move(seg));
+    }
+    if (!out.empty()) {
+        check_last_segment(out.size(), out.back().end, items);
+    }
+    return out;
+}
+
+// generate.cache, once the prompt has exactly one form.
+GenerateCache read_cache(const json& v, const Prompt& prompt) {
+    if (!v.is_object()) {
+        bad("cache", "not an object");
+    }
+    constexpr std::array<std::string_view, 7> keys{
+        "entry", "group", "parent", "ttl_s", "history_end", "marks", "segments"};
+    for (const auto& item : v.items()) {
+        if (std::find(keys.begin(), keys.end(), item.key()) == keys.end()) {
+            bad("cache." + item.key(), "unknown field");
+        }
+    }
+    GenerateCache c;
+    if (const auto it = v.find("entry"); it != v.end()) {
+        c.entry = read_string(*it, "cache.entry");
+        check_creatable("cache.entry", *c.entry);
+    }
+    if (const auto it = v.find("group"); it != v.end()) {
+        c.group = read_string(*it, "cache.group");
+        check_name("cache.group", *c.group);
+    }
+    if (const auto it = v.find("parent"); it != v.end()) {
+        c.parent = read_string(*it, "cache.parent");
+        check_name("cache.parent", *c.parent);
+    }
+    if (const auto it = v.find("ttl_s"); it != v.end()) {
+        c.ttl_s = read_ttl(*it, "cache.ttl_s");
+    }
+    if (const auto it = v.find("history_end"); it != v.end()) {
+        const std::int64_t items = needs_items("cache.history_end", prompt);
+        c.history_end = read_integer(*it, "cache.history_end");
+        check_boundary("cache.history_end", *c.history_end, items);
+    }
+    if (const auto it = v.find("marks"); it != v.end()) {
+        if (!it->is_array()) {
+            bad("cache.marks", "not an array");
+        }
+        if (!it->empty()) {
+            const std::int64_t items = needs_items("cache.marks", prompt);
+            check_mark_count(it->size());
+            for (std::size_t i = 0; i < it->size(); ++i) {
+                const std::int64_t b = read_integer((*it)[i], "cache.marks[" + std::to_string(i) + "]");
+                check_mark(i, b, c.marks.empty() ? std::nullopt : std::optional(c.marks.back()), items);
+                c.marks.push_back(b);
+            }
+        }
+    }
+    if (const auto it = v.find("segments"); it != v.end()) {
+        if (!it->is_array()) {
+            bad("cache.segments", "not an array");
+        }
+        if (!it->empty()) {
+            c.segments = read_segments(*it, needs_items("cache.segments", prompt));
+        }
+    }
+    return c;
 }
 
 Generate read_generate(const json& o, std::string id, const Limits& limits) {
@@ -345,6 +659,9 @@ Generate read_generate(const json& o, std::string id, const Limits& limits) {
     }
     check_grammar_with(g);
     check_forms(forms);
+    if (const auto it = o.find("cache"); it != o.end()) {
+        g.cache = read_cache(*it, g.prompt);
+    }
     check_length(g.prompt, limits);
     return g;
 }
@@ -370,12 +687,42 @@ Count read_count(const json& o, std::string id, const Limits& limits) {
     return c;
 }
 
+std::string read_entry(const json& o) {
+    const auto it = o.find("entry");
+    if (it == o.end()) {
+        bad("entry", "missing");
+    }
+    std::string entry = read_string(*it, "entry");
+    check_name("entry", entry);
+    return entry;
+}
+
+CachePut read_put(const json& o, std::string id) {
+    CachePut c{.id = std::move(id), .entry = read_entry(o)};
+    check_creatable("entry", c.entry);
+    if (const auto it = o.find("from"); it != o.end()) {
+        c.from = read_string(*it, "from");
+        check_name("from", *c.from);
+    }
+    if (const auto it = o.find("ttl_s"); it != o.end()) {
+        c.ttl_s = read_ttl(*it, "ttl_s");
+    }
+    check_put_source(c);
+    return c;
+}
+
+CheckRender read_check_render(const json& o, std::string id) {
+    CheckRender c{.id = std::move(id), .entry = read_entry(o)};
+    check_forms(read_prompt(o, c.prompt));  // no length check: the engine checks the Entry first
+    return c;
+}
+
 struct Kind {
     std::string_view type;
     std::vector<std::string_view> fields;  // besides type and id
 };
 
-const std::array<Kind, 3> kinds{
+const std::array<Kind, 8> kinds{
     Kind{
         "generate",
         {"text",
@@ -388,9 +735,15 @@ const std::array<Kind, 3> kinds{
          "max_tokens",
          "stop",
          "ignore_eos",
-         "grammar"}},
+         "grammar",
+         "cache"}},
     Kind{"score", {"tokens"}},
-    Kind{"count", {"text", "tokens", "parts"}}};
+    Kind{"count", {"text", "tokens", "parts"}},
+    Kind{"cache.stats", {}},
+    Kind{"cache.get", {"entry"}},
+    Kind{"cache.put", {"entry", "from", "ttl_s"}},
+    Kind{"cache.delete", {"entry"}},
+    Kind{"cache.check_render", {"entry", "text", "tokens", "parts"}}};
 
 bool blank(std::string_view line) {
     return std::all_of(line.begin(), line.end(), [](char c) { return c == ' ' || c == '\t' || c == '\r'; });
@@ -443,15 +796,15 @@ Parsed parse_object(const json& o, const Limits& limits) {
         return Request{Cancel{std::move(id)}};
     }
     Rejection r{.code = ErrorCode::bad_request, .id = id, .final = true};
-    if (type && (*type == "score" || *type == "count")) {
-        r.seed = 0;
-    } else if (const auto seed = o.find("seed"); seed != o.end()) {
-        r.seed = seed->is_number_unsigned() ? seed->get<std::uint64_t>() : 0;
-    }
     const Kind* kind = nullptr;
     if (type) {
         const auto it = std::find_if(kinds.begin(), kinds.end(), [&](const Kind& k) { return k.type == *type; });
         kind = it != kinds.end() ? &*it : nullptr;
+    }
+    if (kind && kind->type != "generate") {
+        r.seed = 0;
+    } else if (const auto seed = o.find("seed"); seed != o.end()) {
+        r.seed = seed->is_number_unsigned() ? seed->get<std::uint64_t>() : 0;
     }
     if (!kind) {
         r.field = "type";
@@ -473,7 +826,22 @@ Parsed parse_object(const json& o, const Limits& limits) {
         if (kind->type == "score") {
             return Request{read_score(o, std::move(id), limits)};
         }
-        return Request{read_count(o, std::move(id), limits)};
+        if (kind->type == "count") {
+            return Request{read_count(o, std::move(id), limits)};
+        }
+        if (kind->type == "cache.stats") {
+            return Request{CacheStats{std::move(id)}};
+        }
+        if (kind->type == "cache.get") {
+            return Request{CacheGet{.id = std::move(id), .entry = read_entry(o)}};
+        }
+        if (kind->type == "cache.delete") {
+            return Request{CacheDelete{.id = std::move(id), .entry = read_entry(o)}};
+        }
+        if (kind->type == "cache.put") {
+            return Request{read_put(o, std::move(id))};
+        }
+        return Request{read_check_render(o, std::move(id))};
     } catch (Fault& f) {
         return with_fault(std::move(r), std::move(f));
     }
@@ -542,6 +910,9 @@ std::optional<Rejection> check(const Request& request, const Limits& limits) {
                         check_grammar(*x.grammar);
                     }
                     check_grammar_with(x);
+                    if (x.cache) {
+                        check_cache(*x.cache, x.prompt);
+                    }
                     check_length(x.prompt, limits);
                 },
                 [&](const Score& x) {
@@ -552,7 +923,24 @@ std::optional<Rejection> check(const Request& request, const Limits& limits) {
                     check_prompt(x.prompt);
                     check_length(x.prompt, limits);
                 },
-                [](const Cancel&) {}},
+                [](const Cancel&) {},
+                [](const CacheStats&) {},
+                [](const CacheGet& x) { check_name("entry", x.entry); },
+                [](const CacheDelete& x) { check_name("entry", x.entry); },
+                [](const CachePut& x) {
+                    check_creatable("entry", x.entry);
+                    if (x.from) {
+                        check_name("from", *x.from);
+                    }
+                    if (x.ttl_s) {
+                        check_ttl("ttl_s", *x.ttl_s);
+                    }
+                    check_put_source(x);
+                },
+                [](const CheckRender& x) {
+                    check_name("entry", x.entry);
+                    check_prompt(x.prompt);
+                }},
             request);
     } catch (Fault& f) {
         return with_fault(std::move(r), std::move(f));

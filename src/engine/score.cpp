@@ -53,7 +53,7 @@ public:
             return false;
         }
         r_.prompt_tokens = n_;
-        r_.publish({protocol::ProgressEvent{.id = q.id, .prompt_tokens = n_, .prefilled = 0}});
+        r_.publish({protocol::ProgressEvent{.id = q.id, .prompt_tokens = n_, .prefilled = 0, .session = r_.session}});
         logits_.resize(window_rows * static_cast<std::size_t>(r_.info.vocab));
         return true;
     }

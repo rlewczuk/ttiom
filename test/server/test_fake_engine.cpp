@@ -1080,3 +1080,188 @@ TEST_SUITE("fake_engine") {
                   .starts_with("fake.script: rules[0].refuse_grammar.message: "));
     }
 }
+
+namespace {
+
+json command(const std::string& type, const std::string& id, const json& fields = json::object()) {
+    json c{{"type", type}, {"id", id}};
+    c.update(fields);
+    return c;
+}
+
+// A final error unknown_entry with `message`, and no stderr error for its id.
+void check_unknown_entry(const Run& r, const std::string& id, const std::string& message = "entry: no Cache Entry") {
+    const json f = r.final_of(id);
+    CHECK(f["finish_reason"] == "error");
+    CHECK(f["error"]["code"] == "unknown_entry");
+    CHECK(f["error"]["message"] == message);
+    CHECK(f["cached_tokens"] == 0);
+    CHECK(r.of(Stream::err, "error", id).empty());
+}
+
+Run serve_script(const json& rules, const std::vector<json>& lines) {
+    return serve({set_script({{"rules", rules}})}, lines);
+}
+
+}  // namespace
+
+TEST_SUITE("fake_engine") {
+    TEST_CASE("cache.stats: done with the off result") {
+        const Run r = serve({}, {command("cache.stats", "k")});
+        const json f = r.final_of("k");
+        CHECK(f["finish_reason"] == "done");
+        CHECK(f["result"]["enabled"] == false);
+        CHECK(f["result"]["ns"] == nullptr);
+        CHECK(f["result"]["tiers"]["ssd"]["dirs"] == json::array());
+        CHECK(f["result"]["counters"]["hits"] == 0);
+        CHECK(f["result"]["entries"] == json::array());
+        CHECK(f["seed"] == 0);
+        CHECK(r.of(Stream::err, "diag").empty());
+    }
+
+    TEST_CASE("cache.get: unknown_entry") {
+        check_unknown_entry(serve({}, {command("cache.get", "k", {{"entry", "e"}})}), "k");
+    }
+
+    TEST_CASE("cache.delete: unknown_entry") {
+        check_unknown_entry(serve({}, {command("cache.delete", "k", {{"entry", "e"}})}), "k");
+    }
+
+    TEST_CASE("cache.put: unknown_entry, naming from when it has one") {
+        const Run r = serve(
+            {},
+            {command("cache.put", "k1", {{"entry", "e"}, {"ttl_s", 60}}),
+             command("cache.put", "k2", {{"entry", "e"}, {"from", "f"}})});
+        check_unknown_entry(r, "k1");
+        check_unknown_entry(r, "k2", "from: no Cache Entry");
+    }
+
+    TEST_CASE("cache.check_render: unknown_entry, also over L") {
+        const Run r = serve(
+            {"context_length=8"},
+            {command("cache.check_render", "k", {{"entry", "e"}, {"text", "a text of more than eight tokens"}})});
+        check_unknown_entry(r, "k");
+    }
+
+    TEST_CASE("cache commands before ready: bad_request, the engine is not ready") {
+        Fake f({set_script({{"startup", {{"ready_ms", 500}}}})});
+        f.wait(Stream::err, "config");
+        f.send(command("cache.stats", "k"));
+        f.wait(Stream::out, "final", "k");
+        f.close();
+        const Run r = f.finish();
+        CHECK(r.final_of("k")["error"]["code"] == "bad_request");
+        CHECK(r.final_of("k")["error"]["message"] == "cache.stats: the engine is not ready");
+        CHECK(index_of(r.err, "error", "k") < index_of(r.err, "ready"));
+    }
+
+    TEST_CASE("a command during a running generate: answered first, never live; generate.cache ignored") {
+        Fake f({"fake.step_ms=50"});
+        f.wait(Stream::err, "ready");
+        f.send(generate("g", "hi", {{"max_tokens", 3}, {"cache", {{"entry", "e"}, {"group", "x"}}}}));
+        f.wait(Stream::out, "progress", "g");
+        f.send(command("cache.get", "k", {{"entry", "e"}}));
+        f.send(command("cache.get", "k", {{"entry", "e"}}));
+        f.close();
+        const Run r = f.finish();
+        CHECK(r.of(Stream::out, "final", "k").size() == 2);
+        CHECK(index_of(r.out, "final", "k") < index_of(r.out, "final", "g"));
+        CHECK(r.final_of("g")["completion_tokens"] == 3);
+        CHECK(r.of(Stream::err, "error").empty());
+    }
+
+    TEST_CASE("progress.session: the lowest free slot; cached_tokens 0 in every final") {
+        const Run r = serve(
+            {"sessions=2", "fake.step_ms=10"},
+            {generate("a", "hi", {{"max_tokens", 4}}),
+             generate("b", "hi", {{"max_tokens", 1}}),
+             generate("c", "hi", {{"max_tokens", 1}})});
+        CHECK(r.of(Stream::out, "progress", "a").at(0)["session"] == 0);
+        CHECK(r.of(Stream::out, "progress", "b").at(0)["session"] == 1);
+        CHECK(r.of(Stream::out, "progress", "c").at(0)["session"] == 1);  // b's slot, freed before a's
+        for (const json& fin : r.of(Stream::out, "final")) {
+            CHECK(fin["cached_tokens"] == 0);
+        }
+    }
+
+    TEST_CASE("command rules: when.index counts per type, times spends the rule") {
+        const json rules = json::array(
+            {{{"type", "cache.get"},
+              {"when", {{"index", 1}}},
+              {"error", {{"code", "backend_error"}, {"message", "second get"}}}},
+             {{"type", "cache.delete"}, {"times", 1}, {"error", {{"code", "bad_request"}, {"message", "once"}}}}});
+        const Run r = serve_script(
+            rules,
+            {command("cache.get", "g0", {{"entry", "e"}}),
+             command("cache.delete", "d0", {{"entry", "e"}}),
+             command("cache.get", "g1", {{"entry", "e"}}),
+             command("cache.delete", "d1", {{"entry", "e"}})});
+        check_unknown_entry(r, "g0");
+        CHECK(r.final_of("g1")["error"]["message"] == "second get");
+        CHECK(r.final_of("d0")["error"]["message"] == "once");
+        check_unknown_entry(r, "d1");
+    }
+
+    TEST_CASE("command rules: error replaces the answer") {
+        const Run r = serve_script(
+            json::array({{{"type", "cache.stats"}, {"error", {{"code", "backend_error"}, {"message", "scripted"}}}}}),
+            {command("cache.stats", "k")});
+        CHECK(r.final_of("k")["finish_reason"] == "error");
+        CHECK(r.final_of("k")["error"]["code"] == "backend_error");
+        CHECK(!r.final_of("k").contains("result"));
+    }
+
+    TEST_CASE("command rules: final scripts a result") {
+        const json result = {{"entry", "e"}, {"freed_bytes", 4096}};
+        const Run r = serve_script(
+            json::array(
+                {{{"type", "cache.delete"},
+                  {"final", {{"finish_reason", "done"}, {"error", nullptr}, {"result", result}}}}}),
+            {command("cache.delete", "k", {{"entry", "e"}})});
+        CHECK(r.final_of("k")["finish_reason"] == "done");
+        CHECK(r.final_of("k")["result"] == result);
+        CHECK(!r.final_of("k").contains("error"));
+    }
+
+    TEST_CASE("command rules: delay_ms delays the answer, and EOF waits for it") {
+        Fake f({set_script({{"rules", json::array({{{"type", "cache.put"}, {"delay_ms", 200}}})}})});
+        f.wait(Stream::err, "ready");
+        const auto t0 = Clock::now();
+        f.send(command("cache.put", "k", {{"entry", "e"}, {"ttl_s", 5}}));
+        f.close();
+        const Run r = f.finish();
+        CHECK(r.f.exit_code == 0);
+        check_unknown_entry(r, "k");
+        CHECK(seconds(t0, r.f.out.at(0).at) >= 0.2);
+    }
+
+    TEST_CASE("command rules: when.contains on cache.check_render matches its prompt") {
+        const json rules = json::array(
+            {{{"type", "cache.check_render"},
+              {"when", {{"contains", "match"}}},
+              {"final", {{"finish_reason", "done"}, {"error", nullptr}, {"result", {{"offset", nullptr}}}}}}});
+        const Run r = serve_script(
+            rules,
+            {command("cache.check_render", "k1", {{"entry", "e"}, {"text", "no"}}),
+             command("cache.check_render", "k2", {{"entry", "e"}, {"parts", json::array({"a match"})}})});
+        check_unknown_entry(r, "k1");
+        CHECK(r.final_of("k2")["result"] == json{{"offset", nullptr}});
+    }
+
+    TEST_CASE("a bad command rule is fatal bad_config naming the field") {
+        const auto message = [](const json& rule) {
+            Fake f({set_script({{"rules", json::array({rule})}})});
+            const Run r = f.finish();
+            CHECK(r.f.exit_code == 2);
+            REQUIRE(r.err.size() == 1);
+            return r.err[0]["message"].get<std::string>();
+        };
+        CHECK(message({{"type", "cache.get"}, {"tokens", json::array({"x"})}})
+                  .starts_with("fake.script: rules[0].tokens: not on a cache.get rule"));
+        CHECK(message({{"type", "cache.get"}, {"when", {{"contains", "x"}}}})
+                  .starts_with("fake.script: rules[0].when.contains: not on a cache.get rule"));
+        CHECK(message({{"type", "cache.stats"}, {"prompt_tokens", 3}})
+                  .starts_with("fake.script: rules[0].prompt_tokens: "));
+        CHECK(message({{"type", "cache.flush"}}).starts_with("fake.script: rules[0].type: "));
+    }
+}

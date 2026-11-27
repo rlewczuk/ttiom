@@ -7,10 +7,10 @@
 #include <optional>
 #include <string_view>
 
-// Engine JSONL protocol 3 (docs/ENGINE-JSONL.md): its version, limits and codes.
+// Engine JSONL protocol 4 (docs/ENGINE-JSONL.md): its version, limits and codes.
 namespace ttiom::protocol {
 
-inline constexpr int version = 3;  // `protocol` of the config and ready events
+inline constexpr int version = 4;  // `protocol` of the config and ready events
 inline constexpr std::size_t max_id_code_points = 128, max_stop_strings = 16;
 inline constexpr std::size_t default_max_line_bytes = 8u << 20;  // input.max_line_bytes's default
 
@@ -33,6 +33,7 @@ enum class ErrorCode : std::uint8_t {
     backend_error,
     step_timeout,
     unsupported_grammar,
+    unknown_entry,
     unknown
 };
 enum class WarningCode : std::uint8_t {

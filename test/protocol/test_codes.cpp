@@ -78,7 +78,7 @@ TEST_CASE("fatal_code maps exits 2-5 to the fatal codes of § Exit codes") {
 }
 
 TEST_CASE("the constants of § Requests and § Lines and versions") {
-    CHECK(version == 3);
+    CHECK(version == 4);
     CHECK(max_id_code_points == 128);
     CHECK(max_stop_strings == 16);
     CHECK(default_max_line_bytes == 8388608);

@@ -52,10 +52,20 @@ void fields(V& v, ScoreEvent& e) {
 }
 
 template <class V>
+void fields(V& v, ProgressCache& e) {
+    v("matched_tokens", e.matched_tokens);
+    v("cached_tokens", e.cached_tokens);
+    v("tier", e.tier);
+    v("restore_ms", e.restore_ms);
+}
+
+template <class V>
 void fields(V& v, ProgressEvent& e) {
     v.id(e.id);
     v("prompt_tokens", e.prompt_tokens);
     v("prefilled", e.prefilled);
+    v("session", e.session);
+    v("cache", e.cache);
 }
 
 template <class V>
@@ -84,11 +94,20 @@ void fields(V& v, FinalError& e) {
 }
 
 template <class V>
+void fields(V& v, FinalCache& e) {
+    v("entry", e.entry);
+    v("dropped_tokens", e.dropped_tokens);
+    v("stored_tokens", e.stored_tokens);
+    v("expires_at", e.expires_at);
+}
+
+template <class V>
 void fields(V& v, FinalEvent& e) {
     v.id(e.id);
     v("finish_reason", e.finish_reason);
     v("prompt_tokens", e.prompt_tokens);
     v("completion_tokens", e.completion_tokens);
+    v("cached_tokens", e.cached_tokens);
     v("positions", e.positions);
     v("seed", e.seed);
     v("reproducible", e.reproducible);
@@ -96,6 +115,8 @@ void fields(V& v, FinalEvent& e) {
     v("stats", e.stats);
     v("stop_text", e.stop_text);
     v("error", e.error);
+    v("cache", e.cache);
+    v("result", e.result);
 }
 
 template <class V>
@@ -125,6 +146,7 @@ void fields(V& v, ReadyEvent& e) {
     v("vocab", e.vocab);
     v("sessions", e.sessions);
     v("context_length", e.context_length);
+    v("prompt_cache", e.prompt_cache);
 }
 
 template <class V>
@@ -173,6 +195,64 @@ void fields(V& v, DiagEvent& e) {
     v.rest(e.body, {"t", "id"});
 }
 
+template <class V>
+void fields(V& v, BreakPoint& e) {
+    v("position", e.position);
+    v("kind", e.kind);
+}
+
+template <class V>
+void fields(V& v, Span& e) {
+    v("start", e.start);
+    v("end", e.end);
+}
+
+template <class V>
+void fields(V& v, SegmentAt& e) {
+    v("index", e.index);
+    v("start", e.start);
+    v("end", e.end);
+    v("message", e.message);
+    v("kind", e.kind);
+    v("tool", e.tool);
+}
+
+template <class V>
+void fields(V& v, BreakSide& e) {
+    v("tokens", e.tokens);
+    v("segment", e.segment);
+    v("segments", e.segments);
+    v("token_offset", e.token_offset);
+    v("char_offset", e.char_offset);
+    v("after", e.after);
+}
+
+template <class V>
+void fields(V& v, Dumps& e) {
+    v("old", e.old_dump);
+    v("new", e.new_dump);
+    v("diff", e.diff);
+}
+
+template <class V>
+void fields(V& v, CacheBreakEvent& e) {
+    v("t", e.t);
+    v.id(e.id);
+    v("kind", e.kind);
+    v("entry", e.entry);
+    v("reference", e.reference);
+    v("offset", e.offset);
+    v("matched_tokens", e.matched_tokens);
+    v("cached_tokens", e.cached_tokens);
+    v("dropped_tokens", e.dropped_tokens);
+    v("point", e.point);
+    v("generated_span", e.generated_span);
+    v("before", e.before);
+    v("old", e.old_side);
+    v("new", e.new_side);
+    v("dumps", e.dumps);
+}
+
 // Each type's name and stream.
 template <class E>
 struct Traits;
@@ -196,6 +276,7 @@ TTIOM_EVENT(WarningEvent, "warning", err);
 TTIOM_EVENT(ErrorEvent, "error", err);
 TTIOM_EVENT(FatalEvent, "fatal", err);
 TTIOM_EVENT(DiagEvent, "diag", err);
+TTIOM_EVENT(CacheBreakEvent, "cache_break", err);
 #undef TTIOM_EVENT
 
 // Reads one object. A wrong JSON type (or a missing per-request id) is an error in both modes; a missing field, an
@@ -376,6 +457,7 @@ private:
 
     void read(const json& v, const std::string& field, FinishReason& x) { read_enum(v, field, x, parse_finish_reason); }
     void read(const json& v, const std::string& field, ErrorCode& x) { read_enum(v, field, x, parse_error_code); }
+    void read(const json& v, const std::string& field, Tier& x) { read_enum(v, field, x, parse_tier); }
 
     // A nested object (timings, error): its own Reader, whose findings come back as this one's.
     template <class T>
@@ -400,6 +482,23 @@ private:
 
     void read(const json& v, const std::string& field, Timings& x) { read_nested(v, field, x); }
     void read(const json& v, const std::string& field, FinalError& x) { read_nested(v, field, x); }
+    void read(const json& v, const std::string& field, ProgressCache& x) { read_nested(v, field, x); }
+    void read(const json& v, const std::string& field, FinalCache& x) { read_nested(v, field, x); }
+    void read(const json& v, const std::string& field, BreakPoint& x) { read_nested(v, field, x); }
+    void read(const json& v, const std::string& field, Span& x) { read_nested(v, field, x); }
+    void read(const json& v, const std::string& field, SegmentAt& x) { read_nested(v, field, x); }
+    void read(const json& v, const std::string& field, BreakSide& x) { read_nested(v, field, x); }
+    void read(const json& v, const std::string& field, Dumps& x) { read_nested(v, field, x); }
+
+    void read(const json& v, const std::string& field, std::vector<SegmentAt>& x) {
+        if (!v.is_array()) {
+            return fault(field, "not an array");
+        }
+        x.assign(v.size(), SegmentAt{});
+        for (std::size_t i = 0; i < v.size(); ++i) {
+            read_nested(v[i], field + "[" + std::to_string(i) + "]", x[i]);
+        }
+    }
 
     const json& o_;
     Mode mode_;
@@ -456,6 +555,7 @@ private:
 
     static json write(std::string_view key, FinishReason e) { return write_enum(key, e); }
     static json write(std::string_view key, ErrorCode e) { return write_enum(key, e); }
+    static json write(std::string_view key, Tier e) { return write_enum(key, e); }
 
     static json write(std::string_view key, const std::vector<std::pair<std::int32_t, double>>& top) {
         json a = json::array();
@@ -475,6 +575,21 @@ private:
 
     static json write(std::string_view, const Timings& x) { return write_nested(x); }
     static json write(std::string_view, const FinalError& x) { return write_nested(x); }
+    static json write(std::string_view, const ProgressCache& x) { return write_nested(x); }
+    static json write(std::string_view, const FinalCache& x) { return write_nested(x); }
+    static json write(std::string_view, const BreakPoint& x) { return write_nested(x); }
+    static json write(std::string_view, const Span& x) { return write_nested(x); }
+    static json write(std::string_view, const SegmentAt& x) { return write_nested(x); }
+    static json write(std::string_view, const BreakSide& x) { return write_nested(x); }
+    static json write(std::string_view, const Dumps& x) { return write_nested(x); }
+
+    static json write(std::string_view, const std::vector<SegmentAt>& xs) {
+        json a = json::array();
+        for (const SegmentAt& x : xs) {
+            a.push_back(write_nested(x));
+        }
+        return a;
+    }
 };
 
 // The checks of strict mode that span fields.
@@ -484,6 +599,16 @@ std::optional<BadLine> strict_check(const FinalEvent& e) {
     }
     if (e.error.has_value() != (e.finish_reason == FinishReason::error)) {
         return BadLine{"error", e.error ? "error: present without finish_reason error" : "error: missing"};
+    }
+    if (e.result && e.finish_reason != FinishReason::done) {
+        return BadLine{"result", "result: present without finish_reason done"};
+    }
+    return std::nullopt;
+}
+
+std::optional<BadLine> strict_check(const CacheBreakEvent& e) {
+    if (e.kind != "break" && e.kind != "branch" && e.kind != "miss") {
+        return BadLine{"kind", "kind: unknown value " + e.kind};
     }
     return std::nullopt;
 }
@@ -541,9 +666,25 @@ constexpr auto kinds = kinds_of<
     WarningEvent,
     ErrorEvent,
     FatalEvent,
-    DiagEvent>();
+    DiagEvent,
+    CacheBreakEvent>();
 
 }  // namespace
+
+std::string_view name(Tier t) {
+    constexpr std::array<std::string_view, 4> names{"device", "host", "ssd", "unknown"};
+    const auto i = static_cast<std::size_t>(t);
+    return i < names.size() ? names[i] : names.back();
+}
+
+Tier parse_tier(std::string_view s) {
+    for (Tier t : {Tier::device, Tier::host, Tier::ssd}) {
+        if (name(t) == s) {
+            return t;
+        }
+    }
+    return Tier::unknown;
+}
 
 // Opaque bodies are copied, and copying a json value recurses once per level, so a line nested deeper than this is
 // rejected while it is parsed (the parser itself does not recurse).

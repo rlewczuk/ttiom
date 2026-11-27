@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// The engine's protocol 3 against 003-SERVER/ENGINE-PROTOCOL's Spec and docs/ENGINE-JSONL.md, through Engine with
+// The engine's protocol 4 against 003-SERVER/ENGINE-PROTOCOL's Spec and docs/ENGINE-JSONL.md, through Engine with
 // FakeBackend and ByteCodec (support/engine_harness.hpp), every line read checked strictly. Expected values come
 // from the doc's tables and from ByteCodec's one token per byte.
 
@@ -152,7 +152,7 @@ TEST_SUITE("protocol") {
         serve(h, {}, &backend);
         const Lines ready = of(h.err().lines(), "ready");
         REQUIRE(ready.size() == 1);
-        CHECK(ready[0].at("protocol") == 3);
+        CHECK(ready[0].at("protocol") == 4);
         CHECK(ready[0].at("sessions") == 2);
         CHECK(ready[0].at("context_length") == 1024);
     }
@@ -778,5 +778,168 @@ TEST_SUITE("protocol") {
         h.close();
         CHECK(h.join() == 0);
         check_refusal(h.out().lines(), h.err().lines(), "r", 5, grammar_refusal(bad_grammar));
+    }
+}
+
+namespace {
+
+json command(const std::string& type, const std::string& id, const json& fields = json::object()) {
+    json j{{"type", type}, {"id", id}};
+    j.update(fields);
+    return j;
+}
+
+// One of each command, ids "k-<type>"; check_render's prompt over the 64-token context.
+Lines commands() {
+    return {
+        command("cache.stats", "k-stats"),
+        command("cache.get", "k-get", {{"entry", "nope"}}),
+        command("cache.put", "k-put", {{"entry", "nope"}, {"ttl_s", 60}}),
+        command("cache.delete", "k-delete", {{"entry", "nope"}}),
+        command("cache.check_render", "k-check_render", {{"entry", "nope"}, {"tokens", tokens(100)}})};
+}
+
+// The off state's stats result (docs/ENGINE-JSONL.md § Prompt Cache).
+const json off_stats = json::parse(R"({"enabled":false,"ns":null,
+    "tiers":{"device":{"sessions":0},"host":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0},
+             "ssd":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0,"dirs":[]}},
+    "counters":{"lookups":0,"hits":0,"matched_tokens":0,"cached_tokens":0,"stored_tokens":0,"evictions":0,
+                "evicted_bytes":0},
+    "entries":[]})");
+
+}  // namespace
+
+TEST_SUITE("protocol") {
+    TEST_CASE("cache commands before ready: a final bad_request each, with its stderr error") {
+        EngineHarness h;
+        h.engine().start_input();  // the reader alone: run() not called
+        for (const json& c : commands()) {
+            h.send(c);
+        }
+        REQUIRE(h.out().wait_for([](const Lines& l) { return of(l, "final").size() == 5; }));
+        for (const json& c : commands()) {
+            const std::string id = c.at("id");
+            CAPTURE(id);
+            const json f = of(h.out().lines(), "final", id).at(0);
+            CHECK(f.at("finish_reason") == "error");
+            CHECK(f.at("error").at("code") == "bad_request");
+            CHECK(f.at("error").at("message") == c.at("type").get<std::string>() + ": the engine is not ready");
+            CHECK(f.at("seed") == 0);
+            CHECK(of(h.err().lines(), "error", id).size() == 1);
+        }
+    }
+
+    TEST_CASE("cache commands after ready: stats off, unknown_entry for the other four, no stderr error") {
+        EngineHarness h({"context_length=64"});
+        Lines lines = commands();
+        lines.push_back(command("cache.put", "k-from", {{"entry", "x"}, {"from", "nope"}}));
+        h.start();
+        REQUIRE(h.err().wait_for([](const Lines& l) { return !of(l, "ready").empty(); }));
+        for (const json& c : lines) {
+            h.send(c);
+        }
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines();
+        const json stats = of(out, "final", "k-stats").at(0);
+        CHECK(stats.at("finish_reason") == "done");
+        CHECK(stats.at("result") == off_stats);
+        for (const std::string id : {"k-get", "k-put", "k-delete", "k-check_render", "k-from"}) {
+            CAPTURE(id);
+            const Lines f = of(out, "final", id);
+            REQUIRE(f.size() == 1);
+            CHECK(f[0].at("finish_reason") == "error");
+            CHECK(f[0].at("error").at("code") == "unknown_entry");
+            CHECK(
+                f[0].at("error").at("message") == (id == "k-from" ? "from: no Cache Entry" : "entry: no Cache Entry"));
+            CHECK(!f[0].contains("result"));
+        }
+        for (const json& f : of(out, "final")) {
+            CHECK(f.at("prompt_tokens") == 0);
+            CHECK(f.at("completion_tokens") == 0);
+            CHECK(f.at("cached_tokens") == 0);
+            CHECK(f.at("seed") == 0);
+        }
+        CHECK(of(h.err().lines(), "error").empty());
+        CHECK(of(h.err().lines(), "diag", "k-stats").empty());
+    }
+
+    TEST_CASE("a cache command during a step: its final first, its id free again at once; a live id is stderr only") {
+        EngineHarness h({"fake.step_ms=300"});
+        h.start();
+        h.send(gen("g", {{"text", "hi"}, {"max_tokens", 1}}));
+        REQUIRE(poll([&] { return h.fake().record().steps >= 1; }));  // inside g's first step
+        h.send(command("cache.get", "k", {{"entry", "e"}}));
+        h.send(command("cache.stats", "k"));
+        h.send(command("cache.stats", "g"));  // g is live
+        REQUIRE(h.out().wait_for([](const Lines& l) { return of(l, "final", "k").size() == 2; }));
+        CHECK(of(h.out().lines(), "final", "g").empty());  // the step was still running
+        h.close();
+        CHECK(h.join() == 0);
+        const Lines out = h.out().lines();
+        const Lines k = of(out, "final", "k");
+        CHECK(k.at(0).at("error").at("code") == "unknown_entry");
+        CHECK(k.at(1).at("finish_reason") == "done");
+        const Lines g = of(out, "final", "g");
+        REQUIRE(g.size() == 1);
+        CHECK(g[0].at("finish_reason") == "length");
+        const Lines errors = of(h.err().lines(), "error");
+        REQUIRE(errors.size() == 1);
+        CHECK(errors[0].at("id") == "g");
+        CHECK(errors[0].at("code") == "bad_request");
+    }
+
+    TEST_CASE("a generate with cache is served as one without") {
+        EngineHarness h;
+        const json fields{{"tokens", tokens(6)}, {"max_tokens", 4}, {"temperature", 0}};
+        json with = gen("with", fields);
+        with["cache"] = {
+            {"entry", "chat-1"},
+            {"group", "g"},
+            {"parent", "chat-0"},
+            {"ttl_s", nullptr},
+            {"history_end", 4},
+            {"marks", {2, 4}},
+            {"segments", {{{"end", 4}, {"kind", "user"}}, {{"end", 6}, {"message", 1}, {"kind", "tool"}}}}};
+        serve(h, {gen("without", fields), with});
+        const Lines out = h.out().lines();
+        const auto texts = [&](const std::string& id) {
+            std::vector<json> t;
+            for (const json& l : of(out, "token", id)) {
+                t.push_back(l.at("token"));
+            }
+            return t;
+        };
+        CHECK(texts("with") == texts("without"));
+        const json a = of(out, "final", "with").at(0), b = of(out, "final", "without").at(0);
+        CHECK(a.at("finish_reason") == b.at("finish_reason"));
+        CHECK(a.at("prompt_tokens") == 6);
+        CHECK(a.at("completion_tokens") == b.at("completion_tokens"));
+        CHECK(!a.contains("cache"));
+        CHECK(of(h.err().lines(), "error").empty());
+    }
+
+    TEST_CASE("progress carries the Session's index, every final cached_tokens 0, ready no prompt_cache") {
+        EngineHarness h({"sessions=2", "fake.step_ms=20"});
+        serve(
+            h,
+            {gen("a", {{"text", "hello"}, {"max_tokens", 3}}),
+             gen("b", {{"text", "world"}, {"max_tokens", 3}}),
+             json{{"type", "score"}, {"id", "s"}, {"tokens", tokens(4)}}});
+        const Lines out = h.out().lines();
+        std::set<std::int64_t> sessions;
+        for (const json& p : of(out, "progress")) {
+            sessions.insert(p.at("session").get<std::int64_t>());
+        }
+        CHECK(sessions == std::set<std::int64_t>{0, 1});
+        CHECK(of(out, "progress", "a").at(0).at("session") == 0);
+        CHECK(of(out, "progress", "b").at(0).at("session") == 1);
+        REQUIRE(of(out, "final").size() == 3);
+        for (const json& f : of(out, "final")) {
+            CHECK(f.at("cached_tokens") == 0);
+        }
+        const Lines ready = of(h.err().lines(), "ready");
+        REQUIRE(ready.size() == 1);
+        CHECK(!ready[0].contains("prompt_cache"));
     }
 }

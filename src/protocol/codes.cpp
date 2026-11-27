@@ -14,7 +14,7 @@ namespace {
 
 // The names in enumerator order, `unknown` last.
 constexpr std::array<std::string_view, 6> finish_names{"stop", "length", "done", "cancel", "error", "unknown"};
-constexpr std::array<std::string_view, 10> error_names{
+constexpr std::array<std::string_view, 11> error_names{
     "bad_json",
     "bad_request",
     "line_too_long",
@@ -24,6 +24,7 @@ constexpr std::array<std::string_view, 10> error_names{
     "backend_error",
     "step_timeout",
     "unsupported_grammar",
+    "unknown_entry",
     "unknown"};
 constexpr std::array<std::string_view, 12> warning_names{
     "promotion_failed",

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-// ttiom-fake-engine: a scripted stand-in for `ttiom --fake-backend` that speaks engine JSONL protocol 3, so the
+// ttiom-fake-engine: a scripted stand-in for `ttiom --fake-backend` that speaks engine JSONL protocol 4, so the
 // server's tests run on the host (003-SERVER/FAKE-ENGINE). script.hpp is the reference of its keys and script.
 
 #include <fcntl.h>

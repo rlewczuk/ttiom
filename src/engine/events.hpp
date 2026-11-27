@@ -15,7 +15,7 @@ namespace ttiom {
 struct PromotionReport;  // ttiom/moe/moe_step.hpp
 }
 
-// The engine's side of the protocol 3 events (docs/ENGINE-JSONL.md § stdout): the values ttiom_protocol's FinalEvent
+// The engine's side of the protocol 4 events (docs/ENGINE-JSONL.md § stdout): the values ttiom_protocol's FinalEvent
 // carries, computed from the engine's timings and counters.
 namespace ttiom::engine::detail {
 

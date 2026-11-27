@@ -30,7 +30,7 @@ SHORT = """
 import json, sys
 build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
 config = {"memory.lock_host_variants": True, "moe.host_fill": True}
-for event in ({"type": "config", "protocol": 3, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
+for event in ({"type": "config", "protocol": 4, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
               {"type": "ready", "startup_ms": 0.0}, {"type": "host_cache_loaded", "ms": 0.0}):
     print(json.dumps(event), file=sys.stderr, flush=True)
 top = [[i, -5.0] for i in range(64)]
@@ -59,7 +59,7 @@ STUB_HEAD = """
 import json, sys
 build = {"ttiom_commit": "stub", "ttiom_dirty": False, "tt_metal_commit": "stub"}
 config = {"memory.lock_host_variants": True, "moe.host_fill": True}
-for event in ({"type": "config", "protocol": 3, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
+for event in ({"type": "config", "protocol": 4, "build": build, "config": config}, {"type": "cache_loaded", "ms": 0.0},
               {"type": "ready", "startup_ms": 0.0}, {"type": "host_cache_loaded", "ms": 0.0}):
     print(json.dumps(event), file=sys.stderr, flush=True)
 """
@@ -68,7 +68,7 @@ assert NO_FILL_HEAD != STUB_HEAD
 OLD_HEAD = NO_FILL_HEAD.replace(', "moe.host_fill": True', "")
 assert OLD_HEAD != NO_FILL_HEAD
 # OLD_HEAD speaking protocol 1, as the pre-Epic build 98dea9f does, with protocol 1's ready fields batch-speed reads.
-OLD_V1_HEAD = OLD_HEAD.replace('"protocol": 3', '"protocol": 1').replace(
+OLD_V1_HEAD = OLD_HEAD.replace('"protocol": 4', '"protocol": 1').replace(
     '"startup_ms": 0.0}', '"startup_ms": 0.0, "kv_mib": 0.0, "cache_slots": 0}'
 )
 assert OLD_V1_HEAD.count('"protocol": 1') == 1 and '"cache_slots"' in OLD_V1_HEAD

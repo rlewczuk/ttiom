@@ -44,7 +44,7 @@ def write_stub(path: Path, protocol: int) -> Path:
 
 @pytest.fixture
 def stub_engine(tmp_path) -> Path:
-    return write_stub(tmp_path / "stub-engine", 3)
+    return write_stub(tmp_path / "stub-engine", 4)
 
 
 @pytest.fixture

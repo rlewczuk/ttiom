@@ -101,7 +101,7 @@ def test_the_protocol_1_kinds_serve_a_protocol_1_build(tmp_path, kind):
 @pytest.mark.parametrize("kind", ["repro", "batch-quality"])
 def test_other_kinds_refuse_a_protocol_1_build(tmp_path, kind):
     session = _v1_session(tmp_path, kind)
-    with pytest.raises(ProtocolError, match="protocol 1, expected 3"):
+    with pytest.raises(ProtocolError, match="protocol 1, expected 4"):
         with session.engine("x"):
             pass
 

@@ -20,7 +20,16 @@ using nlohmann::json;
 using namespace ttiom::protocol;
 
 bool is_request_type(const json& j) {
-    constexpr std::array<std::string_view, 4> types{"generate", "score", "count", "cancel"};
+    constexpr std::array<std::string_view, 9> types{
+        "generate",
+        "score",
+        "count",
+        "cancel",
+        "cache.stats",
+        "cache.get",
+        "cache.put",
+        "cache.delete",
+        "cache.check_render"};
     const auto it = j.find("type");
     return it != j.end() && it->is_string() &&
            std::find(types.begin(), types.end(), it->get_ref<const std::string&>()) != types.end();
@@ -30,7 +39,7 @@ bool is_request_type(const json& j) {
 
 TEST_CASE("every fenced line of the doc parses strictly and re-serializes JSON-equal") {
     const auto lines = test::fenced_lines();
-    CHECK(lines.size() >= 31);  // 34 when written
+    CHECK(lines.size() >= 45);  // 50 when written
     for (const std::string& line : lines) {
         const json original = json::parse(line);
         std::string again;

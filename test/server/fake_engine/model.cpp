@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <deque>
 #include <list>
+#include <map>
 #include <optional>
 #include <random>
 #include <set>
@@ -282,6 +283,7 @@ struct Queued {
 
 struct Running {
     Queued q{};
+    std::int64_t session = 0;  // the lowest slot free at admission
     std::int64_t prompt_tokens = 0;
     Clock::time_point admitted{}, prefill_start{}, prefill_end{}, last_token{}, due{};
     std::int64_t chunks = 0, chunk_done = 0;
@@ -472,6 +474,9 @@ private:
         }
         json j = json::parse(p::serialize(f));
         j.merge_patch(rule->final);
+        if (const auto result = rule->final.find("result"); result != rule->final.end() && !result->is_null()) {
+            j["result"] = *result;  // as given: a merge patch would drop its nulls
+        }
         auto parsed = p::parse_event(dump(j), p::Mode::tolerant);
         if (const auto* e = std::get_if<p::Event>(&parsed)) {
             try {
@@ -575,12 +580,13 @@ private:
 
     bool live(const std::string& id) const { return live_.contains(id); }
 
-    const Rule* match(bool count, const p::Prompt& prompt, bool grammar = false) {
-        const std::int64_t index = count ? count_index_++ : generate_index_++;
-        const auto text = prompt_text(prompt);
+    // The first rule of `type` that matches; `prompt` null for a command without one.
+    const Rule* match(const std::string& type, const p::Prompt* prompt, bool grammar = false) {
+        const std::int64_t index = indexes_[type]++;
+        const auto text = prompt != nullptr ? prompt_text(*prompt) : std::nullopt;
         for (std::size_t i = 0; i < opt_.script.rules.size(); ++i) {
             const Rule& r = opt_.script.rules[i];
-            if (r.count != count || (r.index && *r.index != index) || (r.times && uses_[i] >= *r.times)) {
+            if (r.type != type || (r.index && *r.index != index) || (r.times && uses_[i] >= *r.times)) {
                 continue;
             }
             if ((r.grammar && *r.grammar != grammar) || (r.refuse_grammar && !grammar)) {
@@ -641,11 +647,13 @@ private:
             bad_request_final(id, "type: score is not modelled by ttiom-fake-engine", 0, 0);
         } else if (auto* count = std::get_if<p::Count>(&request)) {
             answer_count(*count);
+        } else if (!std::holds_alternative<p::Generate>(request)) {
+            answer_command(request, id);
         } else {
             auto& g = std::get<p::Generate>(request);
             Queued q;
             q.id = g.id;
-            q.rule = match(false, g.prompt, g.grammar.has_value());
+            q.rule = match("generate", &g.prompt, g.grammar.has_value());
             q.arrived = Clock::now();
             q.seed = g.seed ? *g.seed : rng_();
             q.g = std::move(g);
@@ -688,7 +696,7 @@ private:
     }
 
     void answer_count(const p::Count& c) {
-        const Rule* rule = match(true, c.prompt);
+        const Rule* rule = match("count", &c.prompt);
         if (!serving_) {
             bad_request_final(c.id, "count: before ready", 0, 0);
             return;
@@ -710,6 +718,53 @@ private:
             f.finish_reason = p::FinishReason::error;
             f.error = p::FinalError{.code = rule->error->code, .message = rule->error->message};
         }
+        answer(f, rule);
+    }
+
+    // A command (cache.*) as ttiom answers it with the Prompt Cache off (script.hpp).
+    void answer_command(const p::Request& request, const std::string& id) {
+        const std::string type = json::parse(p::serialize(request)).at("type").get<std::string>();
+        const auto* render = std::get_if<p::CheckRender>(&request);
+        const Rule* rule = match(type, render != nullptr ? &render->prompt : nullptr);
+        if (!serving_) {
+            bad_request_final(id, type + ": the engine is not ready", 0, 0);
+            return;
+        }
+        p::FinalEvent f = final_event(id, p::FinishReason::done, 0);
+        if (rule != nullptr && rule->error) {
+            f.finish_reason = p::FinishReason::error;
+            f.error = p::FinalError{.code = rule->error->code, .message = rule->error->message};
+        } else if (std::holds_alternative<p::CacheStats>(request)) {
+            f.result = off_stats();
+        } else {
+            const auto* put = std::get_if<p::CachePut>(&request);
+            f.finish_reason = p::FinishReason::error;
+            f.error = p::FinalError{
+                .code = p::ErrorCode::unknown_entry,
+                .message = put != nullptr && put->from ? "from: no Cache Entry" : "entry: no Cache Entry"};
+        }
+        answer(f, rule);
+    }
+
+    static json off_stats() {
+        const json tier{{"capacity_bytes", 0}, {"used_bytes", 0}, {"blocks", 0}, {"points", 0}};
+        json ssd = tier;
+        ssd["dirs"] = json::array();
+        json counters = json::object();
+        for (const char* c :
+             {"lookups", "hits", "matched_tokens", "cached_tokens", "stored_tokens", "evictions", "evicted_bytes"}) {
+            counters[c] = 0;
+        }
+        return {
+            {"enabled", false},
+            {"ns", nullptr},
+            {"tiers", {{"device", {{"sessions", 0}}}, {"host", tier}, {"ssd", ssd}}},
+            {"counters", counters},
+            {"entries", json::array()}};
+    }
+
+    // A reader's answer (count, command): now, or after the rule's delay_ms.
+    void answer(const p::FinalEvent& f, const Rule* rule) {
         if (rule == nullptr || rule->delay_ms == 0) {
             write_final(f, rule);
             return;
@@ -792,7 +847,13 @@ private:
                 write_final(f, rule);
                 continue;
             }
+            std::int64_t session = 0;
+            while (
+                std::any_of(running_.begin(), running_.end(), [&](const Running& x) { return x.session == session; })) {
+                ++session;
+            }
             Running& r = running_.emplace_back();
+            r.session = session;
             r.q = std::move(q);
             r.prompt_tokens = n;
             r.admitted = r.prefill_start = r.last_token = r.due = Clock::now();
@@ -802,7 +863,7 @@ private:
             const std::int64_t prefill_ms =
                 rule != nullptr && rule->prefill_ms ? *rule->prefill_ms : r.chunks * step_ms_;
             r.chunk_ms = static_cast<double>(prefill_ms) / static_cast<double>(r.chunks);
-            out_.event(p::ProgressEvent{.id = r.q.id, .prompt_tokens = n, .prefilled = 0});
+            out_.event(p::ProgressEvent{.id = r.q.id, .prompt_tokens = n, .prefilled = 0, .session = r.session});
             queue_actions(r, Action::At::admission, 0);
             // At admission is right after the admission progress, so before the next admission: a hang there stops
             // the requests read with this one. A sleep leaves the rest to advance().
@@ -968,7 +1029,8 @@ private:
                 const std::int64_t prefilled = r.chunk_done == r.chunks ? r.prompt_tokens
                                                : even                   ? r.prompt_tokens * r.chunk_done / r.chunks
                                                       : std::min(r.prompt_tokens, r.chunk_done * chunk_tokens_);
-                out_.event(p::ProgressEvent{.id = r.q.id, .prompt_tokens = r.prompt_tokens, .prefilled = prefilled});
+                out_.event(p::ProgressEvent{
+                    .id = r.q.id, .prompt_tokens = r.prompt_tokens, .prefilled = prefilled, .session = r.session});
                 if (r.chunk_done == r.chunks) {
                     r.prefill_end = Clock::now();
                     r.phase = Running::Phase::decode;
@@ -1122,7 +1184,8 @@ private:
     std::list<Running> running_{};  // admission order
     std::set<std::string> live_{};
     std::vector<std::int64_t> uses_{};
-    std::int64_t generate_index_ = 0, count_index_ = 0, steps_ = 0, delayed_counts_ = 0;
+    std::map<std::string, std::int64_t> indexes_{};  // per rule type, the lines read in this boot
+    std::int64_t steps_ = 0, delayed_counts_ = 0;
 };
 
 }  // namespace

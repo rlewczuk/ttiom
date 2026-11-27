@@ -36,6 +36,24 @@ struct Parts {
 using Prompt = std::variant<Text, Tokens, Parts>;
 std::string joined(const Parts&);  // strings and special names concatenated (CHAT-TEMPLATE's golden check)
 
+// The Prompt Cache fields of a generate (§ Prompt Cache). A boundary counts prompt items: parts items or token ids.
+using Ttl = std::optional<std::int64_t>;  // seconds >= 1; nullopt: no expiry (null on the wire)
+struct Segment {
+    std::int64_t end = 0;                   // the boundary the segment ends at
+    std::optional<std::int64_t> message{};  // the driver's message index, opaque to the engine
+    std::string kind{};
+    std::optional<std::string> tool{};
+    bool operator==(const Segment&) const = default;
+};
+struct GenerateCache {
+    std::optional<std::string> entry{}, group{}, parent{};
+    std::optional<Ttl> ttl_s{};  // absent: prompt_cache.ttl
+    std::optional<std::int64_t> history_end{};
+    std::vector<std::int64_t> marks{};  // empty: no field
+    std::vector<Segment> segments{};    // empty: no field
+    bool operator==(const GenerateCache&) const = default;
+};
+
 // Requests: absent optionals are absent fields; an empty stop is no field.
 struct Generate {
     std::string id{};
@@ -47,6 +65,7 @@ struct Generate {
     std::vector<std::string> stop{};
     std::optional<bool> ignore_eos{};
     std::optional<std::string> grammar{};  // the grammar text (§ Grammars)
+    std::optional<GenerateCache> cache{};
     bool operator==(const Generate&) const = default;
 };
 struct Score {
@@ -63,20 +82,45 @@ struct Cancel {
     std::string id{};
     bool operator==(const Cancel&) const = default;
 };
-using Request = std::variant<Generate, Score, Count, Cancel>;
+// The Prompt Cache commands, answered by a final with a result.
+struct CacheStats {
+    std::string id{};
+    bool operator==(const CacheStats&) const = default;
+};
+struct CacheGet {
+    std::string id{}, entry{};
+    bool operator==(const CacheGet&) const = default;
+};
+struct CacheDelete {
+    std::string id{}, entry{};
+    bool operator==(const CacheDelete&) const = default;
+};
+struct CachePut {
+    std::string id{}, entry{};
+    std::optional<std::string> from{};
+    std::optional<Ttl> ttl_s{};
+    bool operator==(const CachePut&) const = default;
+};
+struct CheckRender {
+    std::string id{}, entry{};
+    Prompt prompt{};
+    bool operator==(const CheckRender&) const = default;
+};
+using Request = std::variant<Generate, Score, Count, Cancel, CacheStats, CacheGet, CachePut, CacheDelete, CheckRender>;
 
 struct Blank {
     bool operator==(const Blank&) const = default;
 };
 struct Rejection {
     ErrorCode code{};  // bad_json, bad_request or context_length_exceeded
-    // "" (bad_json), "id", "type", "prompt" (not exactly one form), a key, "stop[2]", "parts[3].special"
+    // "" (bad_json), "id", "type", "prompt" (not exactly one form), a key, "stop[2]", "parts[3].special",
+    // "cache.marks[2]", "cache.segments[1].kind"
     std::string field{};
     std::string message{};            // "<field>: <reason>", the engine's wording
     std::optional<std::string> id{};  // a usable id
     // A usable id and not a cancel: the doc gives the line a final (the engine adds its live-id check).
     bool final = false;
-    // The line's seed when valid, 0 when present but invalid, absent when missing; 0 for score and count.
+    // The line's seed when valid, 0 when present but invalid, absent when missing; 0 for score, count and commands.
     std::optional<std::uint64_t> seed{};
     std::optional<std::int64_t> prompt_tokens{};  // context_length_exceeded: N
     bool operator==(const Rejection&) const = default;

@@ -431,6 +431,49 @@ Outcome grammar(const Engine& e) {
     return r.finish(run_deadline);
 }
 
+// The Prompt Cache commands and generate.cache, using only what holds once the cache is on: no Entry named nope-*
+// exists, and a hit never changes what a generate's lines are.
+Outcome cache_off(const Engine& e) {
+    Run r(e, {"sessions=1", "fake.step_ms=50"});
+    if (r.wait(Stream::err, ready, 10, "ready")) {
+        r.send(p::CacheStats{"k-stats"});
+        r.send(p::CacheGet{.id = "k-get", .entry = "nope-1"});
+        r.send(p::CacheDelete{.id = "k-delete", .entry = "nope-1"});
+        r.send(p::CachePut{.id = "k-put", .entry = "nope-1", .ttl_s = p::Ttl{60}});
+        r.send(p::CheckRender{.id = "k-render", .entry = "nope-1", .prompt = p::Text{"hello"}});
+        r.send(p::CachePut{.id = "k-from", .entry = "x-1", .from = "nope-1"});
+        (void)r.wait(Stream::out, final_of_id("k-from"), 10, "k-from's final");
+        p::Generate a = gen("a");
+        a.ignore_eos = true;
+        a.max_tokens = 20;
+        r.send(a);
+        if (r.wait(Stream::out, token_of("a"), 10, "a's first token")) {
+            r.send(p::CacheGet{.id = "k-live", .entry = "nope-2"});
+        }
+        (void)r.wait(Stream::out, final_of_id("a"), 10, "a's final");
+        p::Generate c = gen("c", p::Tokens{{104, 105, 106, 107}});
+        c.max_tokens = 2;
+        c.cache = p::GenerateCache{
+            .entry = "conf-1",
+            .group = "g",
+            .parent = "conf-0",
+            .ttl_s = p::Ttl{},
+            .history_end = 3,
+            .marks = {1, 3},
+            .segments = {
+                p::Segment{.end = 3, .message = 0, .kind = "user"}, p::Segment{.end = 4, .kind = "tool", .tool = "t"}}};
+        r.send(c);
+        (void)r.wait(Stream::out, final_of_id("c"), 10, "c's final");
+        r.send(p::CachePut{.id = "b-anon", .entry = "~" + std::string(32, '0'), .ttl_s = p::Ttl{5}});
+        r.send(p::CachePut{.id = "b-alone", .entry = "x-2"});
+        r.send_raw(R"({"type":"count","id":"b-count","text":"hello","cache":{}})"
+                   "\n");
+        (void)r.wait(Stream::out, final_of_id("b-count"), 10, "b-count's final");
+    }
+    r.close_stdin();
+    return r.finish(run_deadline);
+}
+
 using Scenario = std::function<Outcome(const Engine&)>;
 
 const std::vector<std::pair<std::string, Scenario>>& scenarios() {
@@ -454,6 +497,7 @@ const std::vector<std::pair<std::string, Scenario>>& scenarios() {
         {"exit 5", exit5},
         {"exit 5, stdout unread", exit5_unread},
         {"grammar", grammar},
+        {"cache_off", cache_off},
     };
     return s;
 }
@@ -797,6 +841,40 @@ void check_grammar(const Outcome& o) {
     }
 }
 
+void check_cache_off(const Outcome& o) {
+    const Line* stats = final_of(o.out, "k-stats");
+    REQUIRE(stats != nullptr);
+    CHECK(reason(stats) == "done");
+    REQUIRE(stats->j.contains("result"));
+    CHECK(stats->j["result"].is_object());
+    CHECK(stats->j["result"]["enabled"].is_boolean());
+    for (const char* id : {"k-get", "k-delete", "k-put", "k-render", "k-from", "k-live"}) {
+        CAPTURE(id);
+        CHECK(reason(final_of(o.out, id)) == "error");
+        CHECK(error_code(final_of(o.out, id)) == "unknown_entry");
+        CHECK(count(o.err, has({{"type", "error"}, {"id", id}})) == 0);
+    }
+    CHECK(index_in(o.out, final_of(o.out, "k-live")) < index_in(o.out, final_of(o.out, "a")));
+    CHECK(reason(final_of(o.out, "a")) == "length");
+    CHECK(served(o, "c"));
+    const auto progress = select(o.out, has({{"type", "progress"}, {"id", "c"}}));
+    REQUIRE(!progress.empty());
+    for (const Line* l : progress) {
+        CHECK(l->j.value("session", std::int64_t{-1}) == 0);
+    }
+    for (const Line* f : select(o.out, has({{"type", "final"}}))) {
+        CHECK_MESSAGE(f->j.contains("cached_tokens"), f->text);
+    }
+    for (const auto& [id, named] : std::vector<std::pair<std::string, std::string>>{
+             {"b-anon", "entry: "}, {"b-alone", "from: "}, {"b-count", "cache: "}}) {
+        CAPTURE(id);
+        const Line* f = final_of(o.out, id);
+        REQUIRE(f != nullptr);
+        CHECK(error_code(f) == "bad_request");
+        CHECK(f->j["error"].value("message", "").starts_with(named));
+    }
+}
+
 }  // namespace
 
 // One case per scenario in each suite; the case name names the engine.
@@ -824,3 +902,4 @@ CONFORMANCE_CASE("exit 4", check_exit4)
 CONFORMANCE_CASE("exit 5", check_exit5)
 CONFORMANCE_CASE("exit 5, stdout unread", check_exit5_unread)
 CONFORMANCE_CASE("grammar", check_grammar)
+CONFORMANCE_CASE("cache_off", check_cache_off)

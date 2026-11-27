@@ -246,7 +246,10 @@ private:
 
     void progress() {
         r_.publish({protocol::ProgressEvent{
-            .id = r_.request.id, .prompt_tokens = r_.prompt_tokens, .prefilled = static_cast<std::int64_t>(fed_)}});
+            .id = r_.request.id,
+            .prompt_tokens = r_.prompt_tokens,
+            .prefilled = static_cast<std::int64_t>(fed_),
+            .session = r_.session}});
     }
 
     // prompt: chunks or the short part to feed; prompt_due: all fed, end_prompt next; sample: a row to sample;

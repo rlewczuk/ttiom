@@ -174,12 +174,38 @@ One API call to the server, served as one engine request.
 _Avoid_: job, session
 
 **Conversation**:
-A harness's multi-turn thread, spread over many Requests; the server does not track it.
+A harness's multi-turn thread, spread over many Requests; the server tracks it only through the Cache Entries bound to it.
 _Avoid_: session, chat
 
 **Output Constraint**:
 The grammar a Request's output must follow after its reasoning: a tool-call block, a JSON value, or both as alternatives.
 _Avoid_: guided decoding, structured output
+
+### Prompt Cache
+
+**Prompt Cache**:
+The saved KV of earlier Requests' token prefixes, kept so a later Request with the same prefix skips their prefill.
+_Avoid_: KV cache (the live KV of a Session), prefix cache, RAM cache, VRAM cache
+
+**Cache Entry**:
+One saved KV of a token prefix in the Prompt Cache.
+_Avoid_: slot, snapshot, session cache
+
+**Tier**:
+Where a Cache Entry's bytes are held: `device` (device DRAM), `host` (host RAM) or `ssd` (files in configured directories).
+_Avoid_: VRAM, RAM layer, level
+
+**Cache Block**:
+The immutable saved KV rows of 512 consecutive token positions, named by the token prefix that ends it.
+_Avoid_: page, chunk (a prefill chunk is another thing), block (alone; the model's blocks are another thing)
+
+**Restore Point**:
+A position at which a Session can resume from the Prompt Cache: a saved window ring and the rows since the last Cache Block.
+_Avoid_: checkpoint, snapshot
+
+**Cache Group**:
+The Cache Entries that share one client cache key and are kept and placed together.
+_Avoid_: cache key (the client field), affinity group
 
 ### Quality
 

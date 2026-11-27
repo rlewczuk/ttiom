@@ -1751,8 +1751,28 @@ The pre-Epic prefill reads its Cold Experts from the mmapped ISTA shards, which 
 | prefill read efficiency | demand ÷ streamed Offline bytes 1.00 in every cell. Prefill ÷ bound (min(compute, drive rate × tokens ÷ Offline bytes); IQ2_XS's compute-bound rate is the top-cap IQ2_XS rate at chunk 2,048 at the same core count, 62.50 and 129.34; MXFP4's is tokens ÷ (prefill − stall) of the cell's own run): 8 cores 1.03 (IQ2_XS/64), 1.13 (MXFP4/64), 1.04 (IQ2_XS/128), 1.03 (MXFP4/128), 0.96 (MXFP4/top); 16 cores 0.95 (IQ2_XS/64), 1.14 (MXFP4/64), 1.05 (IQ2_XS/128), 1.06 (MXFP4/128), 1.00 (MXFP4/top), all ≥ 0.8 |
 | layer-major trigger (64 GiB) | MXFP4 / 64 is SSD-bound at its chosen sweep (58.6 and 59.0 tok/s against 0.9 × 125.3 and 0.9 × 223.0), so the trigger is met; its follow-up is `005-SSD-STREAMING/LAYER-MAJOR-SWEEP` (done). IQ2_XS / 64 is not (64.2 ≥ 56.3; 122.7 ≥ 116.4) |
 | phase isolation (16 cores, ≥ 128 GiB) | decode Host Cache share after the 8,192-token prefill ÷ after a 64-token prompt: MXFP4/128 0.863 ÷ 0.811 = 1.06, IQ2_XS/128 0.911 ÷ 0.897 = 1.02, MXFP4/top 0.874 ÷ 0.833 = 1.05 (≥ 0.95). 64 GiB: skipped (<128 GB RAM, not a target configuration, user directive) |
-| decode floors (8 cores, matrix) | IQ2_XS/128 8.60 ≥ 7.9, IQ2_XS/64 4.59 ≥ 2.6, MXFP4/128 2.91 ≥ 1.8, MXFP4/64 1.43 ≥ 0.80. **MXFP4/top 3.73 < 3.8**, and 3.715 (3.689–3.717) on the rerun: captured as `005-SSD-STREAMING/FLOOR-MXFP4-TOP-BELOW-3-8` (the top cap here is 160 GiB, standing for 186 GB; 4.5 % of picks still Offline) |
+| decode floors (8 cores, matrix) | IQ2_XS/128 8.60 ≥ 7.9, IQ2_XS/64 4.59 ≥ 2.6, MXFP4/128 2.91 ≥ 1.8, MXFP4/64 1.43 ≥ 0.80. **MXFP4/186 GB 4.17 (4.13–4.28) ≥ 3.8** at the explicit 173 GiB cap (`--cap-gib 173`, `memory.cap_mib` 177,152, unlocked; § MXFP4 / 186 GB decode floor below). At the 160 GiB "top" cap it is 3.731 in the matrix and 3.715 (3.689–3.717) on the rerun: a cap gap, not an engine fault (`005-SSD-STREAMING/FLOOR-MXFP4-TOP-BELOW-3-8`). All five floors pass under the Epic's condition (acceptance § Decode floors: the 186 GB cell runs at the explicit cap, changed by user decision) |
 | Replicas, row (16, 128), three Replicas | MXFP4 decode 4.875, prefill 201.1 tok/s (one drive: 2.919, 80.2); IQ2_XS 9.167, 135.0 (8.847, 135.6). NVMe temperatures (`memory.tsv`): SN3000 (`nvme1`) up to 70.9 °C, the 660ps up to 52 °C; the SN3000's measured rate at each final (`stats.drives[]` `rate_bps`, `nvme1n1`) against its calibrated 4.34 GB/s: MXFP4 3.77 GB/s (0.87×), IQ2_XS 3.27 GB/s (0.75×, 11.4 GB read from it). Marked throttled at ≤ 2.8 GB/s, the top of the SN3000's throttled range (1.6–2.8 GB/s, `.cswd/issues/005-SSD-STREAMING/research/ssd-throughput.md`): neither run is throttled. The rate is a mean over the run, so a short throttled stretch is not excluded. Row (16, 64): skipped (user directive) |
 | C4, 8 cores, 128 GiB (MXFP4, `tiered`'s G1, `moe.skip.candidates=offline`, `mass_budget`) | 0.30: KL 0.05754, top-1 91.65 %, NLL 1.1741, decode 5.671; 0.31: 0.05692, 91.49 %, 1.1746, 5.622; 0.32: 0.06139, 90.93 %, 1.1763, 5.609 (11–12 % of picks skipped). After the two allowed steps it stays below 0.0788 − m: at 128 GiB, few picks are Offline. Beside IQ2_XS/8/128 (KL 0.09256, 8.60) and MXFP4 (0.02662, 2.91). 64 GiB: skipped (user directive) |
 | defaults in place | `--print-config` at (8, 128) (`taskset -c 0-7,16-23`, `memory.cap_mib=131072`) and at (16, top): row `8c-128` / `16c-top`, `host.form` mxfp4, chunk 2,048, `sweep_tokens` 8,192, `layer_skip` false, each with source `hardware`. `speed --runs 1`: 2.916 (matrix 2.841–2.921) and 3.742 (3.690–3.785) |
 | conditional features | LAYER-SKIP landed (gate: prefill ×1.33 at 16 cores, `docs/PERF.md` § Prefill layer-skip; on in the IQ2_XS top rows). LOOKAHEAD canceled (LOOKAHEAD-CHECK +4.9 % < 5 % pooled). DEVICE-WINDOW canceled (PREFILL-MEASURE −0.0 % / −1.0 %) |
+
+**MXFP4 / 186 GB decode floor** (005-SSD-STREAMING/FLOOR-MXFP4-TOP-BELOW-3-8, 2026-11-27): build `866c3c8`, RelWithDebInfo, tt-metal 670c211f1e, built in a scratch worktree; 8 cores, one 660p (`/v/data1`). `ttiom-eval speed --runs 3 --cold --cap-gib 173` (cgroup MemoryMax 173 GiB, `memory.cap_mib` 177,152 = 185.76 GB, the largest whole-GiB cap ≤ 186 GB) with `--set memory.lock_host_variants=false`, plus the FINAL-BENCH floor settings (`placement.policy=tiered`, `placement.profile.read_only=true`, `prefill.chunk_tokens=2048`, `prefill.sweep_tokens=8192`, `host.form=mxfp4`). Run dir `/v/data2/tmp/floor-mxfp4-top-scratch/runs/f-mx8-173-unlocked-b`; driver `run_floor.sh`, with `extract.py` beside it. The machine was quiet: the gate passed at load1 2.70 and io full avg60 3.84, and load1 stayed ≤ 7.45 in every timed phase.
+
+- **Why unlocked:** RLIMIT_MEMLOCK here is 160 GiB, and raising it needs root. With no swap the unlocked region stays in RAM, so the run is equivalent to a locked one.
+
+Decode per step (means over the 256 decode steps of the median run):
+
+| | 160 GiB (`s8-floor-8-mxdefault`, `aae06b6`) | 173 GiB, unlocked (`f-mx8-173-unlocked-b`, `866c3c8`) |
+|:--|--:|--:|
+| decode tok/s, median of 3 (range) | 3.715 (3.689–3.717) | **4.169 (4.130–4.283)** |
+| stall ms/step | 148.2 | 118.9 |
+| Cold FFN compute ms/step (cold_ms − stall) | 84.4 | 83.9 |
+| device_a + device_h ms/step | 56.3 | 56.3 |
+| Offline share | 4.46 % | 3.58 % |
+| SSD demand MB/token | 201.1 | 161.4 |
+| Host Cache slots | 8,811 | 9,552 |
+| peak RSS | 157.1 GiB | 170.1 GiB |
+
+- **Cause:** the 741 extra Host records remove about 2.1 Demand Reads per token, and the stall falls by 29.3 of the step's 29.8 ms; Cold FFN compute and device time do not move.
+- **Caveat:** a 173 GiB cap fits only on an otherwise idle machine (MemAvailable ≈ 7.5 GiB left). The first attempt (`f-mx8-173-unlocked`) died with `step_timeout` in its 2nd run when a parallel build took the RAM (its run 1: 4.01).

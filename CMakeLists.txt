@@ -48,6 +48,8 @@ add_library(libttiom STATIC
         include/ttiom/dense/step.hpp
         src/dense/kv_state.cpp
         src/dense/kv_state.hpp
+        src/dense/kv_io.cpp
+        src/dense/kv_io.hpp
         src/dense/kv_write.cpp
         src/dense/kv_write.hpp
         src/dense/layer_table.cpp

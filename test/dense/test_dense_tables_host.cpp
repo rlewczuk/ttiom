@@ -21,6 +21,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include "dense/kv_io.hpp"
 #include "dense/kv_state.hpp"
 #include "dense/kv_write.hpp"
 #include "dense/layer_table.hpp"
@@ -1941,5 +1942,29 @@ TEST_CASE("skip_layout refuses layouts whose later layers own KV or index keys, 
         args.kv_source_layers = {2, args.n_layers - 1};
         args.candidate_source_layer = args.n_layers - 1;
         refused(args, "no layer after it");
+    }
+}
+
+// KV-IO § Byte layout's arithmetic: kv rows bf16 [512] (1,024 B), index keys bf16 [128] (256 B), one row per `ratio`
+// positions; the ring 40 layers × 127 positions × 1,024 B; one fp32 [1024] state slot per ratio-2 source.
+TEST_CASE("kv_io sizes follow KV-IO § Byte layout") {
+    namespace kv_io = ttiom::dense::kv_io;
+    for (const int sessions : {1, 4}) {
+        CAPTURE(sessions);
+        const LayerTable table = LayerTable::build(model_args(), 131'072, 2'048, sessions);
+        const std::vector<kv_io::Source> sources = kv_io::sources(table);
+        REQUIRE(sources.size() == 4);
+        const std::vector<std::pair<int, int>> want{{2, 2}, {8, 2}, {14, 2}, {20, 1}};
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CHECK(sources[i].layer == want[i].first);
+            CHECK(sources[i].ratio == want[i].second);
+        }
+        CHECK(kv_io::rows_bytes(table, 0, 512) == 1'638'400);  // 3 × 256 × 1,280 + 512 × 1,280
+        CHECK(kv_io::rows_bytes(table, 512, 1'024) == 1'638'400);
+        CHECK(kv_io::rows_bytes(table, 0, 7) == 20'480);  // 3 × 3 × 1,280 + 7 × 1,280
+        CHECK(kv_io::ring_bytes(table) == 5'201'920);
+        CHECK(kv_io::state_bytes(table) == 12'288);
+        CHECK(kv_io::point_bytes(table, 4'096) == 5'201'920);
+        CHECK(kv_io::point_bytes(table, 4'095) == 5'214'208);
     }
 }

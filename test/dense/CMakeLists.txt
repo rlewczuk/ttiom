@@ -482,3 +482,40 @@ target_link_libraries(test_dense_sessions
 )
 
 ttiom_add_test(NAME dense_sessions COMMAND test_dense_sessions LABEL device TIMEOUT 300 NEEDS TTIOM_DATA_DIR TTIOM_MODEL_DIR)
+
+# KV-DENSE (006-CACHE/KV-IO): LayerStack's read_rows, write_rows, read_point and restore over src/dense/kv_io.
+# dense_kv_io: on identity stages (context 8,192, chunk 2,048, 1 and 4 Sessions) the byte round trip, the TILE copy
+# rebuilt at restore, the bounds checks and the stale TILE mark; on dense_blocks' layers with zero MoE the restore
+# exactness. The two Restore cases can pass 10 s: each opens dense_blocks' layers (5.4-7.5 s), then runs 8 chunks of
+# up to 2,048 rows and 40 decodes (3.9-5.1 s); ≈ 30 s in all (2026-11-27, load 3.4). Exit 77 while $TTIOM_MODEL_DIR
+# holds no manifest.json. Writes nothing but tt-metal's logs and kernel cache.
+add_executable(test_kv_io
+        test_kv_io.cpp
+)
+
+target_include_directories(test_kv_io
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/blocks
+)
+
+target_link_libraries(test_kv_io
+    PRIVATE
+        ttiom_dense_test_support
+)
+
+ttiom_add_test(NAME dense_kv_io COMMAND test_kv_io --test-case-exclude=Reach*,Rates LABEL device NEEDS TTIOM_MODEL_DIR)
+# dense_kv_io_reach (opt-in, every layer's dense weights): KV-ROUNDTRIP's ring reach per layer after every call
+# (chunks, short and decode steps, a Prefill Sweep at 1 Session; own and chunk ring at 4) against the bytes the
+# writing call left, and a dense round trip through write_rows + restore at each. Two opens of every layer (≈ 13.5 s
+# each) and 4-6 chunks and a sweep of 8,191 rows: 78 s of device time (2026-11-27, load 3.4).
+# Run: scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^dense_kv_io_reach$'
+# dense_kv_io_rates (opt-in, a measurement): at 131,072 positions on identity stages, Session 0 of 1 and 2 of 4, the
+# first and later restores, the Copy cost sums (each ≤ 0.40 s), the rates per object and the retile's DRAM peak, with
+# the load and I/O pressure: 8 s of device time (2026-11-27: copy cost 50.5 ms in, 49.9 ms out at both Session counts).
+# Run: scripts/device-run --device --timeout 900 -- ctest --test-dir build -R '^dense_kv_io_rates$'
+# Both write nothing but tt-metal's logs and kernel cache.
+ttiom_add_test(NAME dense_kv_io_reach COMMAND test_kv_io --test-case=Reach* LABEL long TIMEOUT 900 LOCKS device
+               NEEDS TTIOM_MODEL_DIR)
+ttiom_add_test(NAME dense_kv_io_rates COMMAND test_kv_io --test-case=Rates LABEL long TIMEOUT 900 LOCKS device
+               NEEDS TTIOM_MODEL_DIR)

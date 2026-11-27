@@ -27,6 +27,7 @@
 
 #include "dense/buffers.hpp"
 #include "dense/embedding.hpp"
+#include "dense/kv_io.hpp"
 #include "dense/kv_state.hpp"
 #include "dense/layer_table.hpp"
 #include "dense/memory_report.hpp"
@@ -182,7 +183,10 @@ struct Runtime {
     MemoryReport report;
     PointSink* sink = nullptr;
     std::vector<std::int64_t> positions;  // per Session
-    RingCopyTables ring_tables;           // the last chunk's at sessions > 1; rewritten only at the next chunk
+    // Per Session: write_rows since its last restore or reset, so its TILE copy of the index keys is stale.
+    std::vector<bool> tile_stale;
+    // The last chunk's or in-place restore's tables at sessions > 1, kept alive for their non-blocking writes.
+    RingCopyTables ring_tables;
     // last_step's owned spans
     std::vector<std::int32_t> last_tokens, last_sessions;
     std::vector<std::int64_t> last_positions;
@@ -220,6 +224,7 @@ struct Runtime {
     MoeInput moe_input(
         const Step&, Shape&, int layer, int rows, bool picked = true, int chunk = 0, int chunks = 1, int first_row = 0);
     void reset(int s);
+    void restore(int s, std::int64_t R, std::span<const std::byte> point, KvRingSel from);
     void write_e0(Shape&, std::span<const std::int32_t> tokens);
     void read_staging(Shape&, int rows);
     // Device work only, hook device phases included, so TRACE can wrap them in capture and replay.
@@ -228,6 +233,7 @@ struct Runtime {
     void segment_h(Shape&);
     void segment(Shape&, SegmentId);
     void write_ring_tables(std::int64_t p, int rows);
+    void warm_kv_io();
     void capture();
     void ffn_post(Shape&, int layer);
 };
@@ -275,6 +281,7 @@ Runtime::Runtime(
     choice = choose_stages(
         args.n_layers, [&w = *weights](int L) { return w.has_layer(L); }, weights->has_top(), options.identity_stages);
     positions.assign(static_cast<std::size_t>(config.sessions), 0);
+    tile_stale.assign(static_cast<std::size_t>(config.sessions), false);
     std::size_t tile = 0;
     const std::size_t kv_all =
         measure(device, [&] { kv = allocate_kv_state(device, layers, ttnn::DataType::BFLOAT16, &tile); });
@@ -295,6 +302,8 @@ Runtime::Runtime(
     report.sweep_store = measure(device, [&] {
         shape(config.chunk_tokens).buffers.add_chunk_sets((sweep_rows(config) / config.chunk_tokens) - 1);
     });
+
+    warm_kv_io();  // its transients are freed before the hooks' prepare sizes the Expert Cache
 
     context.emplace(Context{
         .device = device,
@@ -383,6 +392,21 @@ void Runtime::capture() {
     traces.stats().print_summary(std::clog);
 }
 
+// kv_io's programs compiled at open, so that the first restore pays none (006-CACHE/KV-ROUNDTRIP findings item 7):
+// one 1-Block row read and its write-back, and a retile of Session 0's regions, at the Session's reset state. Direct
+// kv_io calls, so no Session is marked stale.
+void Runtime::warm_kv_io() {
+    const auto start = std::chrono::steady_clock::now();
+    const std::int64_t end = std::min<std::int64_t>(512, config.context_length / 2 * 2);
+    std::vector<std::byte> rows(kv_io::rows_bytes(layers, 0, end));
+    kv_io::read_rows(layers, kv, 0, 0, end, rows);
+    kv_io::write_rows(layers, kv, 0, 0, end, rows);
+    kv_io::retile_region(layers, kv, 0);
+    tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
+    const std::chrono::duration<double, std::milli> ms = std::chrono::steady_clock::now() - start;
+    std::clog << "dense warm-up: kv_io " << std::lround(ms.count()) << " ms\n";
+}
+
 Shape& Runtime::shape(int R) {
     for (auto& s : shapes) {
         if (s->R == R) {
@@ -400,6 +424,37 @@ void Runtime::write_ring_tables(std::int64_t p, int rows) {
 void Runtime::reset(int s) {
     reset_session_state(kv, s);
     positions[static_cast<std::size_t>(s)] = 0;
+    tile_stale[static_cast<std::size_t>(s)] = false;
+}
+
+// 006-CACHE/KV-IO/KV-DENSE § Restore; the caller has checked s, R and the point's size.
+void Runtime::restore(int s, std::int64_t R, std::span<const std::byte> point, KvRingSel from) {
+    const auto at = static_cast<std::size_t>(s);
+    last_shape = nullptr;
+    if (R == 0) {
+        reset(s);
+        return;
+    }
+    const bool in_place = point.empty();
+    if (in_place && from == KvRingSel::chunk && config.sessions > 1) {
+        // The chunk ring's positions [R - 128, R) into the own ring of 160: the copy-out of a chunk ending at R, its
+        // programs compiled by capture(). The extra position R - 128 goes to slot (R + 32) mod 160, which no row
+        // reads before position R + 32 rewrites it.
+        write_ring_tables(R, 0);
+        copy_out_of_chunk_ring(layers, kv, s);
+    }
+    if (!(in_place && R % 2 == 1 && R == positions[at])) {
+        reset_session_state(kv, s);
+    }
+    if (!in_place) {
+        kv_io::write_point(layers, kv, s, R, point);
+    }
+    if (tile_stale[at]) {
+        kv_io::retile_region(layers, kv, s);
+        tile_stale[at] = false;
+    }
+    tt::tt_metal::distributed::Finish(device.mesh_command_queue(0));
+    positions[at] = R;
 }
 
 void Runtime::write_e0(Shape& s, std::span<const std::int32_t> tokens) {
@@ -536,7 +591,17 @@ void Runtime::segment(Shape& s, SegmentId id) {
 
 void Runtime::run(const Step& step) {
     const int R = check_step(step, positions, config, args.vocab_size);
-    for (const int session : restarted_sessions(step)) {
+    const std::vector<int> restarted = restarted_sessions(step);
+    for (std::size_t i = 0; i < step.tokens.size(); ++i) {
+        const int session = step.sessions.empty() ? 0 : step.sessions[i];
+        if (tile_stale[static_cast<std::size_t>(session)] &&
+            std::find(restarted.begin(), restarted.end(), session) == restarted.end()) {
+            throw std::logic_error(
+                "LayerStack::run: Session " + std::to_string(session) +
+                "'s index keys were written (write_rows) without a restore or reset since");
+        }
+    }
+    for (const int session : restarted) {
         reset(session);
     }
     Shape& s = shape(R);
@@ -930,6 +995,55 @@ int64_t LayerStack::position(int session) const {
 
 int64_t LayerStack::position() const { return position(0); }
 
+namespace {
+
+void check_stale(const detail::Runtime& r, int session, const char* what) {
+    if (r.tile_stale[static_cast<std::size_t>(session)]) {
+        throw std::logic_error(
+            std::string("LayerStack::") + what + ": Session " + std::to_string(session) +
+            " was written by write_rows; only write_rows, restore or reset may follow");
+    }
+}
+
+}  // namespace
+
+void LayerStack::read_rows(int session, int64_t first, int64_t end, std::span<std::byte> out) {
+    detail::Runtime& r = *runtime_;
+    check_session(session, r.config.sessions, "read_rows");
+    check_stale(r, session, "read_rows");
+    kv_io::read_rows(r.layers, r.kv, session, first, end, out);
+}
+
+void LayerStack::write_rows(int session, int64_t first, int64_t end, std::span<const std::byte> in) {
+    detail::Runtime& r = *runtime_;
+    check_session(session, r.config.sessions, "write_rows");
+    kv_io::write_rows(r.layers, r.kv, session, first, end, in);
+    r.tile_stale[static_cast<std::size_t>(session)] = true;
+}
+
+void LayerStack::read_point(int session, int64_t R, std::span<std::byte> out, KvRingSel from) {
+    detail::Runtime& r = *runtime_;
+    check_session(session, r.config.sessions, "read_point");
+    check_stale(r, session, "read_point");
+    kv_io::read_point(r.layers, r.kv, session, R, out, from);
+}
+
+void LayerStack::restore(int session, int64_t R, std::span<const std::byte> point, KvRingSel from) {
+    detail::Runtime& r = *runtime_;
+    check_session(session, r.config.sessions, "restore");
+    if (R < 0 || R >= r.config.context_length) {
+        throw std::invalid_argument(
+            "LayerStack::restore: R " + std::to_string(R) + " is outside [0, " +
+            std::to_string(r.config.context_length) + ")");
+    }
+    if (!point.empty() && point.size() != kv_io::point_bytes(r.layers, R)) {
+        throw std::invalid_argument(
+            "LayerStack::restore: a point of " + std::to_string(point.size()) + " B, not 0 or " +
+            std::to_string(kv_io::point_bytes(r.layers, R)) + " B");
+    }
+    r.restore(session, R, point, from);
+}
+
 const MemoryReport& LayerStack::memory() const { return runtime_->report; }
 
 ttnn::MeshDevice& LayerStack::device() { return runtime_->device; }
@@ -1023,6 +1137,8 @@ void set_breakdown(LayerStack& stack, perf::Breakdown* bd) {
 }
 
 void set_replay(LayerStack& stack, bool on) { Access::runtime(stack).replay_on = on; }
+
+void warm_kv_io(LayerStack& stack) { Access::runtime(stack).warm_kv_io(); }
 
 const TraceStats& trace_stats(const LayerStack& stack) { return Access::runtime(stack).traces.stats(); }
 const std::vector<ttnn::MeshTraceId>& trace_ids(const LayerStack& stack) { return Access::runtime(stack).traces.ids(); }

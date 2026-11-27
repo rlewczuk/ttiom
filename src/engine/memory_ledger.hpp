@@ -34,7 +34,6 @@ struct LedgerInputs {  // all plain numbers; the last three keep their defaults 
     std::int64_t context_length;  // C
     int chunk_tokens;             // R
     std::uint64_t promotion_staging_bytes;
-    bool router_copies = false;               // placement.lookahead.enabled (LOOKAHEAD)
     std::uint16_t layers, experts;            // the Coded Pack's expert.layers, .count
     std::vector<std::uint64_t> slot_bytes{};  // per (layer, expert), layer-major; empty: no classes
     std::uint64_t host_form_scratch = 0;      // HostForm::scratch_bytes(max(R, sweep_tokens))

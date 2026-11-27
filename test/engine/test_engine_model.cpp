@@ -128,6 +128,7 @@ const std::vector<std::string> kLedgerEntries{
     "engram_allowance",
     "fixed_buffers",
     "prefill_window",
+    "prefill_sweep",
     "promotion_staging",
     "startup_transient",
     "session_state",
@@ -137,7 +138,6 @@ const std::vector<std::string> kLedgerEntries{
     "page_cache_slab",
     "malloc_slack",
     "host_cache_metadata",
-    "router_copies",
     "host_form_scratch"};
 
 std::vector<std::string> close_order(const EngineRun& r) {

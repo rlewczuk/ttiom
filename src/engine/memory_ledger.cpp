@@ -46,9 +46,6 @@ constexpr std::uint64_t kPageCacheSlab = 160'000'000;
 constexpr std::uint64_t kMallocSlack = 550'000'000;
 // "Host Cache metadata": ≤ 64 B per (layer, expert) (design estimate).
 constexpr std::uint64_t kMetadataPerExpert = 64;
-// "Host router copies": 39 layers × 3,932,160 B (LOOKAHEAD/spec.md § Router copies; RSS-BASELINE's 157,286,400 B
-// counted layer 0).
-constexpr std::uint64_t kRouterCopies = 39 * 3'932'160ULL;
 constexpr std::uint64_t kGiB = 1ULL << 30;
 
 std::string bytes_text(std::uint64_t b) { return std::to_string(b) + " B"; }
@@ -147,7 +144,6 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
         {"page_cache_slab", kPageCacheSlab, "kernel"},
         {"malloc_slack", kMallocSlack, "anonymous"},
         {"host_cache_metadata", std::uint64_t{in.layers} * in.experts * kMetadataPerExpert, "anonymous"},
-        {"router_copies", in.router_copies ? kRouterCopies : 0, "anonymous"},
         {"host_form_scratch", in.host_form_scratch, "anonymous"},
     };
     std::uint64_t others = 0;

@@ -160,7 +160,6 @@ LedgerInputs ledger_inputs(
         .context_length = p.dense.context_length,
         .chunk_tokens = p.dense.chunk_tokens,
         .promotion_staging_bytes = ExpertCache::staging_bytes(p.cache),
-        .router_copies = false,  // placement.lookahead.enabled is LOOKAHEAD's
         .layers = static_cast<std::uint16_t>(layers),
         .experts = static_cast<std::uint16_t>(experts),
         .slot_bytes = std::move(slot_bytes),

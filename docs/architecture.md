@@ -1741,7 +1741,6 @@ MEM-LEDGER (`engine::MemoryLedger`, `src/engine/memory_ledger.{hpp,cpp}`) splits
 | Kernel: slab for page cache | kernel | RSS-BASELINE's 0.16 GB at a 1 GB Engram allowance | 160,000,000 | 160,000,000 |
 | glibc malloc arena slack | anonymous | a margin, estimate | 550,000,000 | 550,000,000 |
 | Host Cache metadata (map, slot states, heat copy) | anonymous | layers × experts × 64 B | 983,040 | 983,040 |
-| Host router copies (`router_copies`, LOOKAHEAD's; not built, § 10.1) | anonymous | always 0: `LedgerInputs::router_copies` is never set | 0 | 0 |
 | Host Form scratch (RSS-BASELINE's "MXFP4 CPU kernel scratch") | anonymous | `HostForm::scratch_bytes(max(R, prefill.sweep_tokens))` (IQ2_XS: 0) | 0 | 0 |
 | **Host Cache** | anonymous, locked | ⌊(cap − the entries above but the page tables) · 512 / 513⌋, rounded down to 4 KiB | 166,449,840,128 | 166,435,299,328 |
 | **Sum = the cap** | | | 171,798,691,840 | 171,798,691,840 |

@@ -123,7 +123,6 @@ TEST_SUITE("memory") {
             {"page_cache_slab", 160'000'000},
             {"malloc_slack", 550'000'000},
             {"host_cache_metadata", 983'040},
-            {"router_copies", 0},
             {"host_form_scratch", 0},
         };
         REQUIRE(l.entries.size() == want.size());
@@ -163,24 +162,15 @@ TEST_SUITE("memory") {
               "page_cache_slab",
               "malloc_slack",
               "host_cache_metadata",
-              "router_copies",
               "host_form_scratch"}) {
             CHECK(m.at(same) == ma.at(same));
         }
     }
 
-    TEST_CASE("router copies and Host Form scratch") {
+    TEST_CASE("Host Form scratch") {
         LedgerInputs in = column_a();
-        in.router_copies = true;
-        MemoryLedger l = split_memory(in, shipped());
-        CHECK(by_name(l).at("router_copies") == 153'354'240);
-        CHECK(by_name(l).at("page_tables") == 324'801'584);
-        CHECK(l.host.bytes == 166'296'784'896);
-        CHECK(total(l) == kCap);
-
-        in = column_a();
         in.host_form_scratch = 123'456'789;
-        l = split_memory(in, shipped());
+        const MemoryLedger l = split_memory(in, shipped());
         CHECK(by_name(l).at("host_form_scratch") == 123'456'789);
         CHECK(l.host.bytes % 4096 == 0);
         CHECK(l.host.bytes == 166'326'624'256);
@@ -232,7 +222,7 @@ TEST_SUITE("memory") {
             const nlohmann::json j = l.event();
             CHECK(j.at("cap") == kCap);
             CHECK(j.at("cap_source") == "rlimit_memlock");
-            REQUIRE(j.at("entries").size() == 15);
+            REQUIRE(j.at("entries").size() == 14);
             CHECK(
                 j.at("entries")[0] ==
                 nlohmann::json{{"name", "engram_allowance"}, {"bytes", 1'000'000'000}, {"kind", "page_cache"}});
@@ -248,7 +238,6 @@ TEST_SUITE("memory") {
                 "page_cache",
                 "kernel",
                 "kernel",
-                "anonymous",
                 "anonymous",
                 "anonymous",
                 "anonymous"};
@@ -298,7 +287,7 @@ TEST_SUITE("memory") {
                 CHECK(m.find("memory.cap_mib") != std::string::npos);
                 CHECK(m.find("RLIMIT_MEMLOCK") != std::string::npos);
                 CHECK(f.ledger.host.bytes == 0);
-                CHECK(f.ledger.entries.size() == 15);
+                CHECK(f.ledger.entries.size() == 14);
             }
         }
         // Decision 6: the Host Cache and the floors are multiples of 4096, so the smallest passing cap gives a Host

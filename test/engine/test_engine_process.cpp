@@ -1069,7 +1069,7 @@ TEST_SUITE("startup") {
             entries[e.at("name")] = e.at("bytes");
         }
         // ledger_inputs on the real Coded Pack and the default config.
-        CHECK(entries.size() == 15);
+        CHECK(entries.size() == 14);
         CHECK(entries["prefill_sweep"] == 0);  // "auto" fails at its first split, without the sweep
         CHECK(ledger["sweep_tokens"] == 2048);
         CHECK(entries["promotion_staging"] == 16'711'680);

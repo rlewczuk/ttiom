@@ -1663,9 +1663,39 @@ Round 2, the decided one (decode; hold is `started` → `finished`, which includ
 - **Load:** indicative. Every run ended with load1 ≥ 16 (round 1b up to 42.45, round 2 up to 33.41; io full avg60 ≤ 3.2 at every end), so the round was re-run once and decided on the quieter round 2. Every start passed `ttiom-eval`'s quiet gate (load1 < 16, io full avg60 < 5), after waits of up to 841 s for another session's queue of device quality runs, which also made a first attempt (11:39) end `gate_timeout` before any engine. Each leg held the device ≤ 22.5 min and wrote ≤ 0.11 MB.
 - **Per-drive share** (the Epic's Replicas criterion, recorded only: SHARED-LINK may not tune the choice): not met in any of the eight runs. nvme0n1 served 0.0–8.4 % of the decode demand bytes and nvme2n1 5.0–15.3 % (≥ 10 % in round 1b's r1-1-A and r1-2-B and round 2's r1-3-B only); nvme1n1 81.6–88.2 %. The "expected" choice follows the rates (1.29, 4.34 and 1.32 GB/s calibrated), and at depth 1 the slower drives win only when nvme1n1's queue is long.
 
+## Placement Policy study (`005-SSD-STREAMING/POLICY-STUDY`)
+
+2026-11-25. The finalists of POLICY-STUDY's replay screen (§ Placement sweep), run live. Branch binary `320c0f6` (`ttiom_dirty` false; branch `placement/policy-study-005`, one commit of prototype options over main `6e577e7`, unmerged), `default` preset, tt-metal `670c211f1e`, Model Directory `ds-41-flash-1017-pack2` on one 660p. Command per round: `ttiom-eval abba --kind speed --rounds 1 --cap-gib C --cores 8 --cold --timeout 2700 --engine <branch> --set placement.policy=tiered --set placement.profile.shipped_only=true [--set host.form=mxfp4] --b …` (A is the `--set` keys, B adds the arm's), run twice per finalist so that a failure costs one round; the rounds are combined by abba's statistic (§ A-B-B-A runner) in `abba_rows.py`. **Gate:** decode gain ≥ 3 % beyond noise. Scripts: `.cswd/issues/005-SSD-STREAMING/POLICY-STUDY/experiments/` (`live.sh`, `live2.sh`, `live3.sh`, `abba_rows.py`, `victim.tsv`); run dirs `/v/data2/tmp/policy-study/live/`.
+
+| finalist (cores 8) | cap, form | run dirs | rounds | decode gain | noise | beyond_noise | prefill gain (noise) | KL A / B | live gate |
+|:--|:--|:--|:--|--:|--:|:--|:--|:--|:--|
+| F2 grid `reserve_max` 0.1, `host_bonus` 0, 4 MiB budget | 64 GiB, MXFP4 | `f2-mx64-grid-r2` | 1 complete of 2 | +1.80 % | 0.69 % | true | −0.17 % (0.23 %) | n/a (MXFP4) | **fail** (< 3 %) |
+| F1 LRU control (the branch's `placement.policy` `lru`) | 128 GiB, MXFP4 | `f1-mx128-lru-r1`, `-r2` | 2 | −7.76 % | 2.51 % | true | +0.05 % (0.11 %) | n/a | **fail** |
+| F3 grid `reserve_max` 0.05, `host_bonus` 0, 4 MiB budget | 64 GiB, IQ2_XS | `f3-iq64-grid-r1`; quality `f3-iq64-quality-A`, `-B` | 1 complete of 2 | +0.36 % | 0.73 % | false | −0.83 % (0.71 %) | 0.09375 / 0.09275 | **fail** (< 3 %, not beyond noise) |
+
+- **Decode tok/s per run:** F2 A 1.272, 1.281, B 1.300, 1.300; F1 A 2.795–2.823, B 2.557–2.622; F3 A 4.343, 4.375, B 4.369, 4.380. F3's KL is `ttiom-eval quality --configs default` per arm (no `--cold`); top-1 88.45 % in both.
+- **Rounds lost to the shared machine:** F2's first round ended with exit 75 (a device lock busy for 1,800 s behind another session's job), its re-runs `gate_timeout`; F3's second round `gate_timeout`. They were not chased: F2 would need ≥ +4.2 % and F3 ≥ +5.6 % in a second round for a 3 % median, against a spread of 0.7 %. Every complete round started past the quiet gate and ended at load1 ≤ 7.9.
+- **LRU diagnosis** (`diag-mx128-lru`, `diag-mx128-tiered`: one `speed` run each at the same cell with a trace, no `--cold`): LRU 2.858 against `tiered` 2.816 tok/s (+1.5 %), Offline 7.80 against 7.84 %, which the replay of these traces predicts (LRU −1.1 to −1.3 % felt wait). The −7.8 % of the A-B-B-A rounds is not reproduced; its cause is open. Either way LRU stays under the gate.
+- **The gate saw only the speed prompt** (`abba --kind speed`, 8,192 ids). The replay gains were predicted on the multi-turn held-out workload (short prompts), which `abba` cannot run; on the speed prompt the replay predicted −3.9 to +0.1 % felt wait.
+
+**Victim-writeback trigger** (replay only): `placement_sweep` with `io.free_swaps` 1 (§ Placement sweep, § Time model: a Promotion reads and uploads nothing) and an unlimited swap budget, against the swap-budget curve's best budget, at every MXFP4 config. Felt wait is ms per decode token, pooled over the held-out traces.
+
+| config | best budget | felt (best) | felt (free swaps) | change |
+|:--|:--|--:|--:|--:|
+| MXFP4 / 64 GiB / 8 cores | 16 MiB | 1,021.8 | 1,022.1 | +0.04 % |
+| MXFP4 / 64 GiB / 16 cores | 16 MiB | 1,018.7 | 1,019.3 | +0.05 % |
+| MXFP4 / 128 GiB / 8 cores | 1 MiB | 340.9 | 342.7 | +0.53 % |
+| MXFP4 / 128 GiB / 16 cores | 1 MiB | 337.5 | 339.1 | +0.48 % |
+| MXFP4 / default / 8 cores | 0 MiB | 186.6 | 188.5 | +0.98 % |
+| MXFP4 / default / 16 cores | 0 MiB | 182.5 | 184.2 | +0.90 % |
+
+- **Not met:** free swaps raise felt wait by 0.04–0.98 % and never lower it; the trigger needs ≥ 5 % less, so `VICTIM-WRITEBACK-CHECK` was not captured. In MXFP4 mode a Promotion already reads no SSD bytes; free swaps remove only the link time and the tail copies' reads, and the extra swaps they allow do not pay back.
+
+**Outcome:** no arm passed, so POLICY-ADOPT was canceled and `tiered` keeps its defaults (`docs/engine.md` `placement.tiered.*`).
+
 ## SSD-Streaming matrix (005-SSD-STREAMING/FINAL-BENCH)
 
-2026-11-25 to 11-27. Sweeps and matrix: ttiom `aae06b6` (the lookup with an empty table, every setting by `--set`). Final checks: `15b950a` (the table). Both `ttiom_dirty` false, tt-metal 670c211f1e, RelWithDebInfo, built in scratch worktrees. Model Directory `ds-41-flash-1017-pack2` on `/v/data1` (one 660p, 1.29 GB/s calibrated). Every run used `placement.policy=tiered` (POLICY-STUDY's pick; now the default) and `placement.profile.read_only=true`, with `--cold` under § Cap, cores and the scope runner. "top" is `--cap-gib default`, which resolved to 163,840 MiB (RLIMIT_MEMLOCK) in every run. Each run started under this file's quiet rule. End load1 up to 19 is the engine's own (16 busy cores); the 30-s sampler saw no other test or build process. Every run, one row each, is in [`docs/BENCHMARKS.md`](BENCHMARKS.md). Scripts and plans: `.cswd/issues/005-SSD-STREAMING/FINAL-BENCH/experiments/` (`run_final.sh`, `*.plan`, `extract.py`); run dirs: `/v/data2/tmp/ssd-final-bench/runs/`. Runs below 128 GB RAM still to come were skipped (user, 2026-11-27: not a target configuration); the 64 GiB results already recorded are kept below.
+2026-11-25 to 11-27. Sweeps and matrix: ttiom `aae06b6` (the lookup with an empty table, every setting by `--set`). Final checks: `15b950a` (the table). Both `ttiom_dirty` false, tt-metal 670c211f1e, RelWithDebInfo, built in scratch worktrees. Model Directory `ds-41-flash-1017-pack2` on `/v/data1` (one 660p, 1.29 GB/s calibrated). Every run used `placement.policy=tiered` (POLICY-STUDY's pick, § Placement Policy study; now the default) and `placement.profile.read_only=true`, with `--cold` under § Cap, cores and the scope runner. "top" is `--cap-gib default`, which resolved to 163,840 MiB (RLIMIT_MEMLOCK) in every run. Each run started under this file's quiet rule. End load1 up to 19 is the engine's own (16 busy cores); the 30-s sampler saw no other test or build process. Every run, one row each, is in [`docs/BENCHMARKS.md`](BENCHMARKS.md). Scripts and plans: `.cswd/issues/005-SSD-STREAMING/FINAL-BENCH/experiments/` (`run_final.sh`, `*.plan`, `extract.py`); run dirs: `/v/data2/tmp/ssd-final-bench/runs/`. Runs below 128 GB RAM still to come were skipped (user, 2026-11-27: not a target configuration); the 64 GiB results already recorded are kept below.
 
 **Noise margin** m = max(0.002, |0.08232 − 0.08099|) = 0.002 (two `quality` runs at IQ2_XS / 16 / top), so the gate is KL ≤ 0.0808.
 

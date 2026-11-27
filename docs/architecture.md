@@ -1123,8 +1123,8 @@ Fixed by the Epic, restated here and not reopened (each with the section that us
 
 - **Lookahead** (LOOKAHEAD, with DOCS-2's ADR): the next layer's router applied to the current MoE input, prefetching into the Host Cache from a per-layer Policy entry point. Gate: ≥ 5 % less felt wait in replay; best +4.9 % pooled (MXFP4 / 64 GB / three Replicas; every one-drive cell lost), LOOKAHEAD-CHECK. `Tick.hints` stays in the types and the trace, always empty.
 - **Device streaming window** (DEVICE-WINDOW): spare and borrowed Expert Cache slots streaming a prompt's experts on the device. Gate: ≥ 15 % more prefill at MXFP4 / 64 GB / 8 cores; predicted −0.0 % and −1.0 %, PREFILL-MEASURE.
-- **Adopted `tiered` options** (POLICY-ADOPT): gate a live gain ≥ 3 % beyond noise; the best arm gave +1.8 % (MXFP4 / 64 GB grid point), the LRU control −7.8 %, IQ2_XS / 64 GB +0.4 %, POLICY-STUDY. `tiered` keeps its defaults.
-- **Victim writeback** (a demoted Hot Expert copied back from the device): trigger ≥ 5 % less felt wait in replay with free swaps at an MXFP4 cell; free swaps raised it by 0.04–0.98 % and never lowered it, POLICY-STUDY.
+- **Adopted `tiered` options** (POLICY-ADOPT): gate a live gain ≥ 3 % beyond noise; the best arm gave +1.8 % (MXFP4 / 64 GB grid point), the LRU control −7.8 %, IQ2_XS / 64 GB +0.4 %, POLICY-STUDY (`docs/PERF.md` § Placement Policy study). `tiered` keeps its defaults.
+- **Victim writeback** (a demoted Hot Expert copied back from the device): trigger ≥ 5 % less felt wait in replay with free swaps at an MXFP4 cell; free swaps raised it by 0.04–0.98 % and never lowered it, POLICY-STUDY (`docs/PERF.md` § Placement Policy study).
 - **Token-scaled swap caps** (TIERED-SWAPS-PER-TICK, a prototype): live KL 0.08159 against the 0.0808 bound at IQ2_XS / 128 GB, not landed.
 - **Split demand reads and shared-link avoidance** (REPLICAS): measured, not adopted (§ 10.4).
 

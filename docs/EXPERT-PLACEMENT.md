@@ -120,9 +120,9 @@ More: `docs/architecture.md` § 10.3 (Host Cache, Size Classes, Fill), § 10.8 (
 - **The tick's order:** `Policy::tick`; `HostCache::check`, which refuses an illegal decision before anything changes; in MXFP4 mode, pins on the RAM copies the tick's Promotions will upload; `ExpertCache::apply` (Promotions and Evictions to CACHE's thread); the Duplicate flags; `HostCache::apply` (Tail Duplicate flags, admissions, Host evictions, releases: state flips only); the prefetches and cancels to the reader; the Policy's heat copied for the next step's Waves. Nothing in it waits for the SSD or the card.
 - **`tiered`'s own order within a tick:** Results, decay, swap credit, Reserve targets, tails, admissions, Reserve evictions, one tail prefetch, swaps, releases. The swaps come last so that G1 and G3 judge the RAM copies that remain after the tick's Host decisions.
 - **Reproducible Mode** (`reproducible=true`): `static` in all three tiers, the Fill waited for, every Transient released, no prefetch, so tokens and logits repeat bit for bit and do not depend on the cap or the drives.
-- **Tried and not adopted:** tuned `tiered` options (POLICY-ADOPT: best live gain +1.8 %, gate 3 %); router lookahead into the Host Cache (LOOKAHEAD: +4.9 % predicted, gate 5 %); victim writeback (in replay, free swaps raised felt wait by 0.04-0.98 % and never lowered it, against a trigger of 5 % less); token-scaled swap caps (TIERED-SWAPS-PER-TICK: live KL 0.08159 against 0.0808).
+- **Tried and not adopted:** tuned `tiered` options (POLICY-ADOPT: best live gain +1.8 %, gate 3 %, `docs/PERF.md` § Placement Policy study); router lookahead into the Host Cache (LOOKAHEAD: +4.9 % predicted, gate 5 %); victim writeback (in replay, free swaps raised felt wait by 0.04-0.98 % and never lowered it, against a trigger of 5 % less, `docs/PERF.md` § Placement Policy study); token-scaled swap caps (TIERED-SWAPS-PER-TICK: live KL 0.08159 against 0.0808).
 
-More: `docs/architecture.md` § 10.2 (types and `tiered`'s 14 rules), § 10.1 (Not built), § 9; `docs/engine.md` `placement.*`; `docs/adr/005-ssd-streaming.md`.
+More: `docs/architecture.md` § 10.2 (types and `tiered`'s 14 rules), § 10.1 (Not built), § 9; `docs/engine.md` `placement.*`; `docs/PERF.md` § Placement Policy study; `docs/adr/005-ssd-streaming.md`.
 
 ## 6. Prefill streaming
 
@@ -175,10 +175,10 @@ POLICY-STUDY is the worked example: it screened candidates C1-C4, a grid of `tie
 - **Commands:** record a trace with `--set placement.trace=<file>` on a `ttiom-eval` run; replay it with `build/test/placement/placement_sweep --trace T --slots N --set host.bytes=<the run's memory_ledger host_cache.bytes> --grid G.json --out F.tsv`, one row per configuration of the grid (`placement.*` keys and `host.form` among them), the base row first.
 - **Replay gate,** on held-out traces: at least 5 % less predicted felt wait, no category (decode, score, 32 Sessions, a language) more than 3 % worse, and a gate-mass share at most 0.01 lower (unless a live EVAL shows the KL inside the rule).
 - **Know the model's limits:** the replay over-predicts the felt wait by about 30 % at 64 GB (the engine hides part of its reads behind a layer's work), and it does not model pins, the skip rule, failed reads, queue depths above one or split reads. Compare candidates against a baseline replayed the same way, never against live numbers.
-- **Live gate:** a paired A-B-B-A run (`ttiom-eval abba`) of the 2-3 best candidates against the baseline; a candidate lands only with a live gain of at least 3 % beyond noise. POLICY-STUDY's best arm gained +1.8 %.
+- **Live gate:** a paired A-B-B-A run (`ttiom-eval abba`) of the 2-3 best candidates against the baseline; a candidate lands only with a live gain of at least 3 % beyond noise. POLICY-STUDY's best arm gained +1.8 % (`docs/PERF.md` § Placement Policy study).
 - **Landing:** an `impl` Issue moves it into `src/placement/`, extends the independent transcription in `test/placement/strata_oracle.py` (its `TieredOracle` is the model), writes its golden scenarios into `test/data/placement/` and adds property tests: unique copies protected, chunk steps never admit or evict, free slots ≥ the Reserve floor after each tick, decisions a function of the recorded inputs only. With nothing Offline at its default parameters, a policy that keeps `strata`'s Hot tier must make `strata`'s decisions, so the existing goldens hold.
 
-More: `docs/PERF.md` § Placement sweep (commands, keys, the felt-wait model and its validation); `docs/architecture.md` § 10.2 (`tiered`); `docs/formats.md` § Routing trace; `AGENTS.md` § Layout (`ttiom_placement`).
+More: `docs/PERF.md` § Placement sweep (commands, keys, the felt-wait model and its validation), § Placement Policy study (POLICY-STUDY's live gate); `docs/architecture.md` § 10.2 (`tiered`); `docs/formats.md` § Routing trace; `AGENTS.md` § Layout (`ttiom_placement`).
 
 ## 10. How defaults are chosen
 

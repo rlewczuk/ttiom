@@ -982,15 +982,17 @@ TEST_CASE("skip") {
     check_unchanged_since(model, t0);
 }
 
-// POLICY-IFACE: tier independence and Reproducible Mode. One build/ttiom per cap (64 GB, 128 GB and the cap key's
-// default, auto, which resolves from RLIMIT_MEMLOCK on this machine), each in Reproducible Mode with the IQ2_XS Host
-// Form and the fill waited for; the 64 GB one serves the requests twice. At sessions 2 the generate prompt is a
-// short-prompt part of a 32-row step and decode runs in 32-row steps, not prefill chunks (those, with Offline
-// Experts, are PREFILL-STREAM's); context_length 65536 keeps the KV, and so the auto Expert Cache budget, of one
-// default session. The score rows' top and argmax and the generated ids must be
-// bit-identical across caps and repeats; the routing traces show the Offline share and that nothing moves after the
-// fill. With TTIOM_TIER_TRACE_DIR set the traces are kept there (TRACE-REPLAY validates against them).
-// Run: see engine_tier_caps' registration (test/engine/CMakeLists.txt).
+// POLICY-IFACE: tier independence and Reproducible Mode, for each Host Form: tier_caps (engine_tier_caps) with IQ2_XS
+// on the Model Directory alone, tier_caps_mxfp4 (engine_tier_caps_mxfp4) with MXFP4 over the Replicas of
+// $TTIOM_REPLICA_DIRS (a failure without them; on one 660p MXFP4 at 64 GB would pass the device hold). One build/ttiom
+// per cap (64 GB, 128 GB and the cap key's default, auto, which resolves from RLIMIT_MEMLOCK on this machine), each in
+// Reproducible Mode with the fill waited for; the 64 GB one serves the requests twice. At sessions 2 the generate
+// prompt is a short-prompt part of a 32-row step and decode runs in 32-row steps, not prefill chunks (those, with
+// Offline Experts, are PREFILL-STREAM's); context_length 65536 keeps the KV, and so the auto Expert Cache budget, of
+// one default session. The score rows' top and argmax and the generated ids must be bit-identical across caps and
+// repeats; the routing traces show the Offline share (per form: IQ2_XS at auto keeps none Offline, MXFP4 at auto
+// some) and that nothing moves after the fill. With TTIOM_TIER_TRACE_DIR set the traces are kept there (TRACE-REPLAY
+// validates against IQ2_XS's tier-caps-<cap>.trace). Run: see the entries' registrations (test/engine/CMakeLists.txt).
 namespace {
 
 // Each score row's argmax and top, in order.
@@ -1004,9 +1006,23 @@ std::vector<json> score_rows(const EngineRun& r, const std::string& id) {
     return v;
 }
 
-}  // namespace
+constexpr double kNoneOffline = -1.0;
 
-TEST_CASE("tier_caps") {
+struct TierCap {
+    std::string name, mib;
+    bool repeat;
+    double min_offline;  // the least share of the picks Offline, besides some Offline; kNoneOffline: none Offline
+};
+
+// tier_caps' cells for one Host Form: `entry` names the ctest entry in the MESSAGEs, `prefix` the run dirs and
+// traces (<prefix>-<cap>), `extra` follows the common --sets.
+void tier_caps_cells(
+    const std::string& form,
+    const std::string& entry,
+    const std::string& prefix,
+    const std::vector<std::string>& extra,
+    const std::vector<TierCap>& caps,
+    std::chrono::seconds run_limit) {
     const std::filesystem::path model = model_dir_or_skip();
     const auto t0 = std::filesystem::file_time_type::clock::now();
     const std::vector<ttiom::TokenId> passage = passage_ids(model_tokenizer(model), passage_text(TTIOM_SOURCE_DIR));
@@ -1024,24 +1040,15 @@ TEST_CASE("tier_caps") {
              {"ignore_eos", true}}};
     };
     const char* kept = std::getenv("TTIOM_TIER_TRACE_DIR");  // NOLINT(concurrency-mt-unsafe): before any thread
-    constexpr auto kRun = std::chrono::seconds(420);         // three runs within the entry's 1350 s
-
-    struct Cap {
-        std::string name, mib;
-        bool repeat;
-        double min_offline;  // the least share of the picks Offline; 0: none Offline
-    };
-    const std::vector<Cap> caps{
-        {"64g", "65536", true, 0.01}, {"128g", "131072", false, 0.005}, {"auto", "auto", false, 0.0}};
     std::vector<EngineRun> runs;
-    for (const Cap& cap : caps) {
+    for (const TierCap& cap : caps) {
         CAPTURE(cap.name);
-        const KeptRunDir dir("tier-caps-" + cap.name);
+        const KeptRunDir dir(prefix + "-" + cap.name);
         const std::filesystem::path trace =
             (kept != nullptr && *kept != '\0' ? std::filesystem::path(kept) : dir.dir.path) /
-            ("tier-caps-" + cap.name + ".trace");
+            (prefix + "-" + cap.name + ".trace");
         std::filesystem::create_directories(trace.parent_path());
-        const std::vector<std::string> args{
+        std::vector<std::string> args{
             "--model-dir",
             model.string(),
             "--set",
@@ -1053,19 +1060,20 @@ TEST_CASE("tier_caps") {
             "--set",
             "moe.host_fill=true",
             "--set",
-            "host.form=iq2_xs",
+            "host.form=" + form,
             "--set",
             "memory.cap_mib=" + cap.mib,
             "--set",
             "placement.trace=" + trace.string(),
             "--set",
             "placement.profile.read_only=true"};
+        args.insert(args.end(), extra.begin(), extra.end());
         std::vector<json> reqs = requests("1");
         if (cap.repeat) {
             const std::vector<json> again = requests("2");
             reqs.insert(reqs.end(), again.begin(), again.end());
         }
-        EngineRun r = run_engine(args, reqs, dir.dir, kRun);
+        EngineRun r = run_engine(args, reqs, dir.dir, run_limit);
         CHECK(r.exit_code == 0);
         check_no_failure(r);
         CHECK(r.strict_problems.empty());
@@ -1074,7 +1082,8 @@ TEST_CASE("tier_caps") {
         const TraceFacts f = trace_facts(trace);
         const double share = f.picks > 0 ? static_cast<double>(f.offline) / static_cast<double>(f.picks) : 0.0;
         MESSAGE(
-            "engine_tier_caps ",
+            entry,
+            " ",
             cap.name,
             ": cap ",
             ledger.at("cap").dump(),
@@ -1097,10 +1106,11 @@ TEST_CASE("tier_caps") {
             " B");
         CHECK(f.last_prefetch_result_tick > 0);
         CHECK(f.moved_from_last_prefetch_result == 0);
-        if (cap.min_offline > 0) {
-            CHECK_MESSAGE(share >= cap.min_offline, "cap ", ledger.at("cap").dump());
+        if (cap.min_offline == kNoneOffline) {
+            CHECK_MESSAGE(f.offline == 0, "the cap ", ledger.at("cap").dump(), " B");
         } else {
-            CHECK_MESSAGE(f.offline == 0, "the auto cell's cap ", ledger.at("cap").dump(), " B");
+            CHECK_MESSAGE(f.offline > 0, "the cap ", ledger.at("cap").dump(), " B");
+            CHECK_MESSAGE(share >= cap.min_offline, "the cap ", ledger.at("cap").dump(), " B");
         }
         for (const char* id : {"s1", "g1"}) {
             CHECK(r.final_of(id).is_object());
@@ -1119,6 +1129,33 @@ TEST_CASE("tier_caps") {
         CHECK(token_ids(runs[i], "g1") == token_ids(runs[0], "g1"));
     }
     check_unchanged_since(model, t0);
+}
+
+}  // namespace
+
+TEST_CASE("tier_caps") {
+    tier_caps_cells(
+        "iq2_xs",
+        "engine_tier_caps",
+        "tier-caps",
+        {},
+        {{"64g", "65536", true, 0.01}, {"128g", "131072", false, 0.005}, {"auto", "auto", false, kNoneOffline}},
+        std::chrono::seconds(420));  // three runs within the entry's 1350 s
+}
+
+TEST_CASE("tier_caps_mxfp4") {
+    const char* replicas = std::getenv("TTIOM_REPLICA_DIRS");  // NOLINT(concurrency-mt-unsafe): before any thread
+    REQUIRE_MESSAGE(
+        (replicas != nullptr && *replicas != '\0'),
+        "engine_tier_caps_mxfp4: TTIOM_REPLICA_DIRS is unset (source .cswd/machine.env)");
+    tier_caps_cells(
+        "mxfp4",
+        "engine_tier_caps_mxfp4",
+        "tier-caps-mxfp4",
+        {"--set", std::string("reader.replica_dirs=") + replicas},
+        // Floors at about half the shares measured (2026-11-27: 66.8 %, 43.3 %, 30.7 %); auto keeps some Offline.
+        {{"64g", "65536", true, 0.3}, {"128g", "131072", false, 0.2}, {"auto", "auto", false, 0.0}},
+        std::chrono::seconds(420));  // three runs within the entry's 1350 s
 }
 
 // POLICY-TIERED/PROPERTIES: tiered in the engine under a 64 GB cap, IQ2_XS, live (reproducible=false), on the shipped
@@ -1272,13 +1309,17 @@ TEST_CASE("tiered_cap") {
     check_unchanged_since(model, t0);
 }
 
-// PREFILL-STREAM: one 2,048-token prompt (one chunk step at the default prefill.chunk_tokens) and 64 greedy tokens in
-// Reproducible Mode with the MXFP4 Host Form at a 64 GB cap, the fill waited for, once on the Model Directory alone
-// and once with the Replicas of $TTIOM_REPLICA_DIRS (a failure without them): the same ids; the chunk step's demand
-// bytes within 1.02 × the distinct Offline bytes it streamed; the Host Cache's resident set (the debug
+// PREFILL-STREAM, for each Host Form: prefill_stream (engine_prefill_stream) with MXFP4, prefill_stream_iq2_xs
+// (engine_prefill_stream_iq2_xs) with IQ2_XS. One 2,048-token prompt (one chunk step at the default
+// prefill.chunk_tokens) and 64 greedy tokens in Reproducible Mode at a 64 GB cap, the fill waited for, once on the
+// Model Directory alone and once with the Replicas of $TTIOM_REPLICA_DIRS (a failure without them; for IQ2_XS two Host
+// Pack copies, the Model Directory's and the SN3000's, besides the Coded Pack's three): the same ids; the chunk step's
+// demand bytes within 1.02 × the distinct Offline bytes it streamed; the Host Cache's resident set (the debug
 // host_residents diag at each step's begin) the same at the first decode step as at the chunk step.
-// Run: see engine_prefill_stream's registration (test/engine/CMakeLists.txt).
-TEST_CASE("prefill_stream") {
+// Run: see the entries' registrations (test/engine/CMakeLists.txt).
+namespace {
+
+void prefill_stream_cells(const std::string& form, const std::string& entry) {
     const std::filesystem::path model = model_dir_or_skip();
     const auto t0 = std::filesystem::file_time_type::clock::now();
     std::vector<ttiom::TokenId> prompt =
@@ -1291,19 +1332,18 @@ TEST_CASE("prefill_stream") {
         cells.emplace_back("replicas", replicas);
     } else {
         // The criterion compares the two runs' ids: without the Replicas the case runs the one-drive cell and fails.
-        FAIL_CHECK(
-            "engine_prefill_stream: TTIOM_REPLICA_DIRS is unset (source .cswd/machine.env): no three-Replica run");
+        FAIL_CHECK((entry + ": TTIOM_REPLICA_DIRS is unset (source .cswd/machine.env): no three-Replica run"));
     }
     constexpr auto kRun = std::chrono::seconds(600);  // two runs within the entry's 1350 s
     std::vector<std::vector<std::int32_t>> ids;
     for (const auto& [name, dirs] : cells) {
         CAPTURE(name);
-        const KeptRunDir dir("prefill-stream");
+        const KeptRunDir dir("prefill-stream-" + form);
         const std::vector<std::string> args{"--model-dir", model.string(),
                                             "--set",       "reproducible=true",
                                             "--set",       "sessions=1",
                                             "--set",       "context_length=4096",
-                                            "--set",       "host.form=mxfp4",
+                                            "--set",       "host.form=" + form,
                                             "--set",       "moe.host_fill=true",
                                             "--set",       "memory.cap_mib=65536",
                                             "--set",       "log.level=debug",
@@ -1331,7 +1371,8 @@ TEST_CASE("prefill_stream") {
             }
         }
         MESSAGE(
-            "engine_prefill_stream ",
+            entry,
+            " ",
             name,
             ": ",
             r.seconds,
@@ -1353,6 +1394,12 @@ TEST_CASE("prefill_stream") {
     }
     check_unchanged_since(model, t0);
 }
+
+}  // namespace
+
+TEST_CASE("prefill_stream") { prefill_stream_cells("mxfp4", "engine_prefill_stream"); }
+
+TEST_CASE("prefill_stream_iq2_xs") { prefill_stream_cells("iq2_xs", "engine_prefill_stream_iq2_xs"); }
 
 // LAYER-SKIP: the key → engine → DeviceBackend path. The speed prompt (8,192 ids, 4 chunks of 2,048) and 64 greedy
 // tokens in Reproducible Mode with the MXFP4 Host Form at a 64 GB cap over the three Replicas, the fill waited for,

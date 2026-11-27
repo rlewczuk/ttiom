@@ -1714,7 +1714,7 @@ The pre-Epic prefill reads its Cold Experts from the mmapped ISTA shards, which 
 
 | check | result |
 |:--|:--|
-| tier independence | `engine_tier_caps` (IQ2_XS; 64 GB, 128 GB, auto): passed, 653.4 s, load 2.6 → 3.8. `engine_prefill_stream` (MXFP4 at 64 GB; one drive against three Replicas, the same ids): passed, 437.4 s, load 0.3 → 16.4. Each entry covers the one Host Form it sets (the other form of each is captured as `005-SSD-STREAMING/TIER-INDEPENDENCE-EACH-FORM`); the model runs keep the pre-table defaults before their own `--set`s |
+| tier independence | `engine_tier_caps` (IQ2_XS; 64 GB, 128 GB, auto): passed, 653.4 s, load 2.6 → 3.8. `engine_prefill_stream` (MXFP4 at 64 GB; one drive against three Replicas, the same ids): passed, 437.4 s, load 0.3 → 16.4. Each entry covers the one Host Form it sets; the other form of each has its own entry since (2026-11-27): `engine_tier_caps_mxfp4` (MXFP4 over the three Replicas; the same caps, equal ids; Offline 66.8 %, 43.3 %, 30.7 %) passed, 461.8 s, load 4.5 → 12.7, and `engine_prefill_stream_iq2_xs` (IQ2_XS; one drive against the Replicas, the same ids) passed, 240.8 s, load 6.2 → 12.2; the model runs keep the pre-table defaults before their own `--set`s |
 | cap honoured | every capped run: no OOM kill, peak RSS ≤ cap (≤ 0.982), ledger ratio 1.003–1.009 |
 | bigger than VRAM + RAM | MXFP4 / 64: `quality` KL 0.02492 (8 cores) and 0.02508 (16) ≤ 0.0788; `speed` 1 Session 1.43–1.46 tok/s. 32 Sessions: skipped (too slow under 128 GB RAM, user directive) |
 | decode read efficiency | demand read ms ÷ calibrated single-record p50 (`nvme0n1`, depth 1): IQ2_XS 7.14–7.26 ÷ 8.17 = 0.87–0.89; MXFP4 14.38–14.69 ÷ 14.65 = 0.98–1.00 (≤ 1.25). Wasted prefetch: n/a (LOOKAHEAD canceled) |

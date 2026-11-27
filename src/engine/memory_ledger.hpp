@@ -14,17 +14,14 @@
 #include <utility>
 #include <vector>
 
+#include "ttiom/engine/config.hpp"
 #include "ttiom/placement/policy.hpp"
 
 namespace ttiom::engine {
 
 enum class CapSource : std::uint8_t { rlimit_memlock, mem_available, set };
 
-struct MemoryLimits {
-    std::uint64_t rlimit_memlock_soft;  // RLIM_INFINITY as UINT64_MAX
-    std::uint64_t mem_available;        // /proc/meminfo, in B
-};
-MemoryLimits read_memory_limits();  // getrlimit, /proc/meminfo; std::runtime_error on failure
+// MemoryLimits and read_memory_limits: ttiom/engine/config.hpp (the config's hardware row reads them too).
 
 // memory.cap_mib: set (nullopt = "auto") gives cap_mib · 2^20; "auto" min(RLIMIT_MEMLOCK soft, MemAvailable − 8 GiB,
 // floored at 0), rlimit_memlock when that limit is the smaller or equal.

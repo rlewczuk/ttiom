@@ -106,6 +106,7 @@ void fields(V& v, ConfigEvent& e) {
     v("build", e.build);
     v("config", e.config);
     v("source", e.source);
+    v("hardware", e.hardware);
 }
 
 template <class V>

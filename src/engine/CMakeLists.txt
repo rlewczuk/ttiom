@@ -11,6 +11,8 @@ target_sources(libttiom
         device_backend.cpp
         engine.cpp
         fake_backend.cpp
+        hardware_defaults.cpp
+        hardware_defaults.hpp
         foreign_output.cpp
         foreign_output.hpp
         generate.cpp

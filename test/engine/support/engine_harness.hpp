@@ -24,6 +24,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/hardware_defaults.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/engine.hpp"
 #include "strict.hpp"
@@ -192,9 +193,12 @@ private:
     bool slow_started_ = false;
 };
 
-// A finished fake-mode Config on 8 plain cores, after the given --set values.
+// A finished fake-mode Config on 8 plain cores at the built-in defaults (no hardware row, whose row would follow this
+// machine's memory), after the given --set values.
 inline ttiom::engine::Config fake_config(const std::vector<std::string>& sets = {}) {
+    static const std::vector<ttiom::engine::HardwareRow> no_rows;
     ttiom::engine::ConfigOptions o;
+    o.hardware_rows = &no_rows;
     o.fake = true;
     o.topology.emplace();
     for (int c = 0; c < 8; ++c) {

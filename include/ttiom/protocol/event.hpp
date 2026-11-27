@@ -85,6 +85,7 @@ struct ConfigEvent {
     json build = json::object();
     json config = json::object();  // flat, dotted keys
     json source = json::object();
+    std::optional<json> hardware{};  // {cores, cap (MiB), row (null: no row)}: the hardware-defaults key
     bool operator==(const ConfigEvent&) const = default;
 };
 struct MemoryLedgerEvent {

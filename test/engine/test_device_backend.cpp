@@ -19,6 +19,7 @@
 #include <thread>
 #include <vector>
 
+#include "engine/hardware_defaults.hpp"
 #include "engine/memory_ledger.hpp"
 #include "loader_test.hpp"
 #include "moe/adapters.hpp"
@@ -56,10 +57,13 @@ CpuTopology smt16() {  // this machine: CPU n and n + 16 siblings
     return t;
 }
 
+// The built-in defaults, without the hardware table's row (test_config.cpp covers the table).
 Config with_sets(std::initializer_list<const char*> sets) {
+    static const std::vector<ttiom::engine::HardwareRow> no_rows;
     ConfigOptions o;
     o.topology = smt16();
     o.model_dir_env = "/env/model";
+    o.hardware_rows = &no_rows;
     Config c(o);
     for (const char* s : sets) {
         c.apply_set(s);
@@ -138,7 +142,7 @@ TEST_SUITE("device") {
         CHECK_FALSE(p.reader.round_robin);
         CHECK(p.reader.cards == std::vector<int>{0});
         CHECK_FALSE(p.reader.warn);
-        CHECK(p.placement.policy == "strata");
+        CHECK(p.placement.policy == "tiered");
         CHECK(p.placement.profile.shipped == std::filesystem::path("/nonexistent/m/usage-profile.shipped"));
         CHECK(p.placement.profile.learned == std::filesystem::path("/nonexistent/m/usage-profile.learned"));
         CHECK(p.placement.trace.empty());

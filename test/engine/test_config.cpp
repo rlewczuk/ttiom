@@ -18,9 +18,11 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
+#include "engine/hardware_defaults.hpp"
 #include "support/strict.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/device_backend.hpp"
@@ -32,6 +34,8 @@ using ttiom::engine::Config;
 using ttiom::engine::ConfigError;
 using ttiom::engine::ConfigOptions;
 using ttiom::engine::CpuTopology;
+using ttiom::engine::HardwareRow;
+using ttiom::engine::MemoryLimits;
 using ttiom::engine::Source;
 
 namespace {
@@ -62,12 +66,44 @@ CpuTopology plain8() {
     return t;
 }
 
+constexpr std::uint64_t kGiB = std::uint64_t{1} << 30;
+
+// This machine's limits: RLIMIT_MEMLOCK 160 GiB binds "auto" (MemAvailable 180 GiB − 8 GiB is larger).
+MemoryLimits limits160() { return {.rlimit_memlock_soft = 160 * kGiB, .mem_available = 180 * kGiB}; }
+
+// The built-in defaults: no hardware row (the table's cases pass their rows or the measured ones).
 ConfigOptions options(bool fake = false) {
+    static const std::vector<HardwareRow> no_rows;
     ConfigOptions o;
     o.fake = fake;
     o.topology = smt16();
     o.model_dir_env = "/env/model";
+    o.memory_limits = limits160();
+    o.hardware_rows = &no_rows;
     return o;
+}
+
+// A test table in the shape of the measured one: rows at 8 and 16 cores × 64 GiB, 128 GiB and 160 GiB, each
+// form's values marked by the row (placement.tiered.swap_io_budget = cores × 1000 + cap in GiB).
+std::vector<HardwareRow> test_rows() {
+    std::vector<HardwareRow> rows;
+    for (const int cores : {8, 16}) {
+        for (const std::uint64_t gib : {64, 128, 160}) {
+            const std::string name = std::to_string(cores) + "c-" + std::to_string(gib);
+            const auto mark = static_cast<std::int64_t>(cores * 1000 + gib);
+            rows.push_back(
+                {.cores = cores,
+                 .cap_mib = gib * 1024,
+                 .name = name,
+                 .form = gib == 160 ? "iq2_xs" : "mxfp4",
+                 .forms = {
+                     {.form = "iq2_xs",
+                      .values = {{"placement.tiered.swap_io_budget", mark}, {"prefill.chunk_tokens", 4096}}},
+                     {.form = "mxfp4",
+                      .values = {{"placement.tiered.swap_io_budget", mark + 1}, {"prefill.sweep_tokens", 8192}}}}});
+        }
+    }
+    return rows;
 }
 
 // A finished Config after the given --set values.
@@ -358,7 +394,10 @@ TEST_SUITE("config") {
         CHECK(c.value("memory.cap_mib") == "auto");
         CHECK(c.memory_cap_mib() == std::nullopt);
         CHECK(c.get_bool("moe.host_fill"));
-        CHECK(c.placement() == ttiom::placement::Config{});
+        ttiom::placement::Config tiered;  // the engine's policy default; the library's stays strata
+        tiered.policy = "tiered";
+        CHECK(c.placement() == tiered);
+        CHECK(c.value("placement.policy") == "tiered");
         const Config f = with_sets({}, true);
         CHECK(f.get_int("fake.eos_after") == 16);
         CHECK(f.get_int("fake.hang_at_step") == -1);
@@ -803,6 +842,7 @@ TEST_SUITE("config") {
         CHECK(c.placement().strata.margin == 2.0f);
         json nested = ttiom::placement::to_json(ttiom::placement::Config{});
         nested["strata"]["margin"] = 2;
+        nested["policy"] = "tiered";
         nested["trace"] = "/t/run.trace";
         CHECK(c.placement() == ttiom::placement::parse_config(nested));
     }
@@ -835,6 +875,249 @@ TEST_SUITE("config") {
         CHECK(ok.status == 0);
         CHECK(ok.out == "hello");
         CHECK(ok.err.empty());
+    }
+
+    TEST_CASE("hardware_row: the largest measured cores, then cap, at most the key; below the table its smallest") {
+        const std::vector<HardwareRow> rows = test_rows();
+        const auto name = [&](int cores, std::uint64_t cap_mib) {
+            const HardwareRow* r = ttiom::engine::hardware_row(rows, cores, cap_mib);
+            REQUIRE(r != nullptr);
+            return r->name;
+        };
+        CHECK(name(4, 65536) == "8c-64");
+        CHECK(name(8, 65536) == "8c-64");
+        CHECK(name(12, 65536) == "8c-64");
+        CHECK(name(16, 65536) == "16c-64");
+        CHECK(name(32, 65536) == "16c-64");
+        CHECK(name(16, 1024) == "16c-64");  // below 64 GiB
+        CHECK(name(16, 65535) == "16c-64");
+        CHECK(name(16, 100000) == "16c-64");  // between 64 and 128
+        CHECK(name(16, 131072) == "16c-128");
+        CHECK(name(16, 163839) == "16c-128");
+        CHECK(name(16, 163840) == "16c-160");  // the top
+        CHECK(name(8, 1u << 30) == "8c-160");  // above it
+        CHECK(name(1, 1) == "8c-64");
+        CHECK(ttiom::engine::hardware_row({}, 16, 65536) == nullptr);
+    }
+
+    TEST_CASE("hardware defaults: the row replaces built-in defaults only; file, --set and Reproducible Mode win") {
+        const std::vector<HardwareRow> rows = test_rows();
+        const auto config =
+            [&](CpuTopology topology, std::initializer_list<const char*> sets, const char* file = nullptr) {
+                ConfigOptions o = options();
+                o.topology = std::move(topology);
+                o.hardware_rows = &rows;
+                Config c(o);
+                TempDir dir;
+                if (file != nullptr) {
+                    c.load_file(dir.write("c.json", file));
+                }
+                for (const char* s : sets) {
+                    c.apply_set(s);
+                }
+                c.finish();
+                return c;
+            };
+        // 16 cores, "auto" at RLIMIT_MEMLOCK 160 GiB: the top row, iq2_xs.
+        const Config top = config(smt16(), {});
+        CHECK(top.get_string("host.form") == "iq2_xs");
+        CHECK(top.source("host.form") == Source::hardware);
+        CHECK(top.get_int("placement.tiered.swap_io_budget") == 16160);
+        CHECK(top.placement().tiered.swap_io_budget == 16160);
+        CHECK(top.source("placement.tiered.swap_io_budget") == Source::hardware);
+        CHECK(top.get_int("prefill.chunk_tokens") == 4096);
+        CHECK(top.get_int("cache.reserve_mib") == 600);                      // the reserve still follows the chunk
+        CHECK(top.source("prefill.sweep_tokens") == Source::default_value);  // not iq2_xs's key
+        const json e = event_of(top);
+        CHECK(e["source"]["host.form"] == "hardware");
+        CHECK(e["hardware"] == json{{"cores", 16}, {"cap", 163840}, {"row", "16c-160"}});
+
+        // 8 cores at a set 64 GiB cap: that row's form, mxfp4, and its values.
+        const Config small = config(smt8(), {"memory.cap_mib=65536"});
+        CHECK(small.get_string("host.form") == "mxfp4");
+        CHECK(small.get_int("placement.tiered.swap_io_budget") == 8065);
+        CHECK(small.value("prefill.sweep_tokens") == 8192);
+        CHECK(small.source("prefill.sweep_tokens") == Source::hardware);
+        CHECK(small.get_int("prefill.chunk_tokens") == 2048);
+        CHECK(event_of(small)["hardware"] == json{{"cores", 8}, {"cap", 65536}, {"row", "8c-64"}});
+
+        // A Host Form set by the user picks that form's values in the row.
+        const Config user_form = config(smt8(), {"memory.cap_mib=65536", "host.form=iq2_xs"});
+        CHECK(user_form.source("host.form") == Source::set);
+        CHECK(user_form.get_int("placement.tiered.swap_io_budget") == 8064);
+        CHECK(user_form.get_int("prefill.chunk_tokens") == 4096);
+        CHECK(user_form.source("prefill.sweep_tokens") == Source::default_value);
+        const Config file_form = config(smt16(), {}, R"({"host": {"form": "mxfp4"}})");
+        CHECK(file_form.source("host.form") == Source::file);
+        CHECK(file_form.get_int("placement.tiered.swap_io_budget") == 16161);
+
+        // --set and the file win over a table value.
+        const Config set = config(smt16(), {"placement.tiered.swap_io_budget=7"});
+        CHECK(set.get_int("placement.tiered.swap_io_budget") == 7);
+        CHECK(set.source("placement.tiered.swap_io_budget") == Source::set);
+        CHECK(set.get_int("prefill.chunk_tokens") == 4096);
+        const Config file = config(smt16(), {}, R"({"prefill": {"chunk_tokens": 8192}})");
+        CHECK(file.get_int("prefill.chunk_tokens") == 8192);
+        CHECK(file.source("prefill.chunk_tokens") == Source::file);
+
+        // Reproducible Mode's forced value wins over a table value of its key.
+        std::vector<HardwareRow> shipped = rows;
+        for (HardwareRow& r : shipped) {
+            r.forms[0].values.emplace_back("placement.profile.shipped_only", false);
+        }
+        ConfigOptions o = options();
+        o.hardware_rows = &shipped;
+        Config repro(o);
+        repro.apply_set("reproducible=true");
+        repro.finish();
+        CHECK(repro.get_bool("placement.profile.shipped_only"));
+        CHECK(repro.source("placement.profile.shipped_only") == Source::reproducible);
+        Config plain(o);
+        plain.finish();
+        CHECK_FALSE(plain.get_bool("placement.profile.shipped_only"));
+        CHECK(plain.source("placement.profile.shipped_only") == Source::hardware);
+    }
+
+    TEST_CASE("hardware defaults: a table sweep that a set one would fail with is the chunk, or \"auto\"") {
+        const std::vector<HardwareRow> rows = test_rows();
+        ConfigOptions o = options();
+        o.topology = smt8();
+        o.hardware_rows = &rows;
+        const auto config = [&](const std::vector<std::string>& sets) {
+            Config c(o);
+            for (const std::string& s : sets) {
+                c.apply_set(s);
+            }
+            c.finish();
+            return c;
+        };
+        CHECK(config({"memory.cap_mib=65536", "prefill.chunk_tokens=4096"}).value("prefill.sweep_tokens") == 8192);
+        // One case per rule of the check: the row's 8,192 falls back where the same value, set, is an error.
+        struct Case {
+            std::vector<std::string> sets;
+            json fallback;
+        };
+        for (const Case& c :
+             {Case{{"prefill.chunk_tokens=3072"}, 3072},         // not whole chunks
+              Case{{"prefill.chunk_tokens=16384"}, 16384},       // below the chunk
+              Case{{"prefill.chunk_tokens=32"}, 32},             // a sweep needs a chunk over 32
+              Case{{"context_length=4096"}, 2048},               // above context_length
+              Case{{"reproducible=true", "sessions=32"}, 2048},  // no sweep in Reproducible Mode
+              Case{{"context_length=64"}, "auto"}}) {            // even the chunk: the built-in
+            std::vector<std::string> sets = c.sets;
+            sets.insert(sets.begin(), "memory.cap_mib=65536");
+            CAPTURE(sets.back());
+            const Config table = config(sets);
+            CHECK(table.value("prefill.sweep_tokens") == c.fallback);
+            CHECK(
+                table.source("prefill.sweep_tokens") ==
+                (c.fallback.is_string() ? Source::default_value : Source::hardware));
+            sets.emplace_back("prefill.sweep_tokens=8192");
+            check_names(error_of([&] { (void)config(sets); }), "prefill.sweep_tokens");
+        }
+    }
+
+    TEST_CASE("hardware defaults: a set cap is the key as given, however large; only \"auto\" reads the limits") {
+        const std::vector<HardwareRow> rows = test_rows();
+        ConfigOptions o = options();
+        o.topology = smt8();
+        o.hardware_rows = &rows;
+        o.memory_limits = MemoryLimits{};  // "auto" would resolve to 0 MiB here
+        Config c(o);
+        c.apply_set("memory.cap_mib=17592186044416");  // 2^44 MiB: its bytes would not fit 64 bits
+        c.finish();
+        CHECK(event_of(c)["hardware"] == json{{"cores", 8}, {"cap", 17592186044416ULL}, {"row", "8c-160"}});
+    }
+
+    TEST_CASE("the measured table: rows of 8 and 16 cores at 128 GiB and the top cap; each form's values") {
+        const auto config = [](CpuTopology topology, std::initializer_list<const char*> sets) {
+            ConfigOptions o = options();
+            o.topology = std::move(topology);
+            o.hardware_rows = nullptr;  // the measured table
+            Config c(o);
+            for (const char* s : sets) {
+                c.apply_set(s);
+            }
+            c.finish();
+            return c;
+        };
+        const auto row_of = [](const Config& c) { return event_of(c)["hardware"]["row"].get<std::string>(); };
+        // The lookup over the measured rows.
+        for (const auto& [cores, cap, row] : std::vector<std::tuple<int, int, std::string>>{
+                 {4, 65536, "8c-128"},
+                 {8, 32768, "8c-128"},
+                 {8, 65536, "8c-128"},
+                 {12, 100000, "8c-128"},
+                 {12, 131072, "8c-128"},
+                 {16, 163839, "16c-128"},
+                 {16, 163840, "16c-top"},
+                 {32, 400000, "16c-top"}}) {
+            CAPTURE(cores);
+            CAPTURE(cap);
+            CpuTopology t;
+            for (int k = 0; k < cores; ++k) {
+                t.cores.push_back({k, k + cores});
+            }
+            CHECK(row_of(config(t, {("memory.cap_mib=" + std::to_string(cap)).c_str()})) == row);
+        }
+        // "auto" at RLIMIT_MEMLOCK 160 GiB: the top rows.
+        const Config top16 = config(smt16(), {});
+        CHECK(row_of(top16) == "16c-top");
+        CHECK(event_of(top16)["hardware"]["cap"] == 163840);
+        CHECK(top16.get_string("host.form") == "mxfp4");
+        CHECK(top16.source("host.form") == Source::hardware);
+        CHECK(top16.get_int("prefill.chunk_tokens") == 2048);
+        CHECK(top16.value("prefill.sweep_tokens") == 8192);
+        CHECK_FALSE(top16.get_bool("prefill.layer_skip"));
+        CHECK(top16.source("prefill.layer_skip") == Source::hardware);
+        CHECK(top16.placement().policy == "tiered");
+        CHECK(top16.source("placement.policy") == Source::default_value);
+        CHECK(top16.get_int("placement.tiered.swap_io_budget") == 4194304);
+        // IQ2_XS at the top cap: no sweep, layer-skip on; chunk 4,096 at 16 cores, 2,048 at 8.
+        const Config iq16 = config(smt16(), {"host.form=iq2_xs"});
+        CHECK(iq16.get_int("prefill.chunk_tokens") == 4096);
+        CHECK(iq16.value("prefill.sweep_tokens") == 4096);
+        CHECK(iq16.get_bool("prefill.layer_skip"));
+        const Config top8 = config(smt8(), {});
+        CHECK(row_of(top8) == "8c-top");
+        CHECK(top8.get_string("host.form") == "iq2_xs");
+        CHECK(top8.source("host.form") == Source::hardware);
+        CHECK(top8.get_int("prefill.chunk_tokens") == 2048);
+        CHECK(top8.value("prefill.sweep_tokens") == 2048);
+        CHECK(top8.get_bool("prefill.layer_skip"));
+        // Below the top: MXFP4 with the 8,192-row sweep in every row, IQ2_XS the same when set.
+        for (const char* cap : {"memory.cap_mib=65536", "memory.cap_mib=131072"}) {
+            for (const CpuTopology& t : {smt8(), smt16()}) {
+                const Config m = config(t, {cap});
+                CHECK(m.get_string("host.form") == "mxfp4");
+                CHECK(m.value("prefill.sweep_tokens") == 8192);
+                const Config i = config(t, {cap, "host.form=iq2_xs"});
+                CHECK(i.get_int("prefill.chunk_tokens") == 2048);
+                CHECK(i.value("prefill.sweep_tokens") == 8192);
+                CHECK_FALSE(i.get_bool("prefill.layer_skip"));
+            }
+        }
+        // The file, --set and Reproducible Mode win; a user chunk the table's sweep does not divide gets the chunk.
+        CHECK(config(smt16(), {"prefill.sweep_tokens=auto"}).value("prefill.sweep_tokens") == "auto");
+        const Config chunk = config(smt16(), {"prefill.chunk_tokens=3072"});
+        CHECK(chunk.value("prefill.sweep_tokens") == 3072);
+        const Config repro = config(smt16(), {"reproducible=true", "sessions=32"});
+        CHECK(repro.value("prefill.sweep_tokens") == 2048);
+    }
+
+    TEST_CASE("hardware defaults: no row without a table; the key still in the config event") {
+        const std::vector<HardwareRow> none;
+        ConfigOptions o = options();
+        o.hardware_rows = &none;
+        Config c(o);
+        c.apply_set("memory.cap_mib=131072");
+        c.finish();
+        CHECK(event_of(c)["hardware"] == json{{"cores", 16}, {"cap", 131072}, {"row", nullptr}});
+        CHECK(c.source("host.form") == Source::default_value);
+        o.memory_limits = MemoryLimits{.rlimit_memlock_soft = 200 * kGiB, .mem_available = 72 * kGiB};
+        Config low(o);
+        low.finish();
+        CHECK(event_of(low)["hardware"]["cap"] == 64 * 1024);  // MemAvailable − 8 GiB binds
     }
 
     TEST_CASE("the config event") {

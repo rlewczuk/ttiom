@@ -115,13 +115,27 @@ inline nlohmann::json parse_line(const std::string& text, const char* stream) {
 // The model runs' miss-path setting (HOST-TIER § Tests and runs), which run_engine puts before the test's args: a
 // 16 GiB cap and no Host Cache fill, so every non-Hot expert starts Offline.
 inline const std::vector<std::string> kSmallCapNoFill{"--set", "memory.cap_mib=16384", "--set", "moe.host_fill=false"};
+// The built-in defaults the model runs were written against, before the hardware table and the tiered default
+// (005-SSD-STREAMING/FINAL-BENCH; docs/engine.md § Hardware defaults): run_engine puts them first, so a test's own
+// --set of any of them wins.
+inline const std::vector<std::string> kPreTableDefaults{
+    "--set",
+    "host.form=iq2_xs",
+    "--set",
+    "prefill.chunk_tokens=2048",
+    "--set",
+    "prefill.sweep_tokens=auto",
+    "--set",
+    "prefill.layer_skip=false",
+    "--set",
+    "placement.policy=strata"};
 // Appended to a run's args by a test that keeps the default cap and fill (later --sets win), with the reason at its
 // registration.
 inline const std::vector<std::string> kDefaultCapAndFill{"--set", "memory.cap_mib=auto", "--set", "moe.host_fill=true"};
 
-// Spawns TTIOM_BIN with placement.profile.learned in `dir`, kSmallCapNoFill, then args; runs hooks.before_requests,
-// writes every request at once, waits for each request's final, then closes stdin and waits for the exit; kills the
-// child at `timeout`. Checks every line is a JSON object with a type and every warning is allowed.
+// Spawns TTIOM_BIN with placement.profile.learned in `dir`, kPreTableDefaults, kSmallCapNoFill, then args; runs
+// hooks.before_requests, writes every request at once, waits for each request's final, then closes stdin and waits for
+// the exit; kills the child at `timeout`. Checks every line is a JSON object with a type and every warning is allowed.
 inline EngineRun run_engine(
     const std::vector<std::string>& args,
     const std::vector<nlohmann::json>& requests,
@@ -129,6 +143,7 @@ inline EngineRun run_engine(
     std::chrono::seconds timeout,
     const RunHooks& hooks = {}) {
     std::vector<std::string> argv{TTIOM_BIN, "--set", "placement.profile.learned=" + (dir.path / "learned").string()};
+    argv.insert(argv.end(), kPreTableDefaults.begin(), kPreTableDefaults.end());
     argv.insert(argv.end(), kSmallCapNoFill.begin(), kSmallCapNoFill.end());
     argv.insert(argv.end(), args.begin(), args.end());
     const auto deadline = Subprocess::Clock::now() + timeout;

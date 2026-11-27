@@ -1043,7 +1043,10 @@ TEST_SUITE("startup") {
              "--set",
              "memory.lock_host_variants=false",
              "--set",
-             "placement.profile.read_only=true"});
+             "placement.profile.read_only=true",
+             // The built-in "auto": the hardware table's row (8,192 rows) would keep a sweep store at any cap.
+             "--set",
+             "prefill.sweep_tokens=auto"});
         p.close_stdin();
         const Subprocess::Finished f = p.finish(Clock::now() + startup_deadline());
         CHECK_FALSE(f.killed);

@@ -11,11 +11,14 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <utility>
 
 #include "engine/build_info.hpp"
+#include "engine/hardware_defaults.hpp"
+#include "engine/memory_ledger.hpp"
 #include "ttiom/protocol/event.hpp"
 #include "ttiom/protocol/version.hpp"
 #include "ttiom/host/thread_pool.hpp"
@@ -99,7 +102,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"host.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"host.spin_us", Kind::integer, 2000},
         {"host.decode_spin_us", Kind::integer, 10000},
-        {"host.form", Kind::enumeration, "iq2_xs", 0, 0, {"iq2_xs", "mxfp4"}},
+        {"host.form", Kind::enumeration, "iq2_xs", 0, 0, {"iq2_xs", "mxfp4"}},  // rule: the hardware table
         {"engram.decode_readers", Kind::integer, 4, 1},
         {"engram.batch_readers", Kind::integer, 16, 1},
         {"engram.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
@@ -160,6 +163,7 @@ const KeyDef placement_key{"placement.*", Kind::placement, nullptr};
 const char* source_name(Source s) {
     switch (s) {
         case Source::default_value: return "default";
+        case Source::hardware: return "hardware";
         case Source::file: return "file";
         case Source::set: return "set";
         case Source::reproducible: return "reproducible";
@@ -520,7 +524,10 @@ CpuTopology mask_cpu_topology(const CpuTopology& topology, const std::vector<int
     return masked;
 }
 
-Config::Config(const ConfigOptions& options) : fake_(options.fake) {
+Config::Config(const ConfigOptions& options) :
+    fake_(options.fake),
+    memory_limits_(options.memory_limits),
+    hardware_rows_(options.hardware_rows ? options.hardware_rows : &hardware_rows()) {
     const auto add = [&](const KeyDef& def) {
         entries_[std::string(def.key)] = {&def, def.def, Source::default_value};
     };
@@ -533,12 +540,18 @@ Config::Config(const ConfigOptions& options) : fake_(options.fake) {
         }
     }
     std::vector<std::pair<std::string, json>> placement_keys;
-    flatten(placement::to_json(placement::Config{}), "placement", placement_keys);
+    // The engine's policy is tiered (005-SSD-STREAMING/FINAL-BENCH: POLICY-STUDY's choice in every row); the
+    // placement library's own default stays strata, whose goldens replay it.
+    placement_.policy = "tiered";
+    flatten(placement::to_json(placement_), "placement", placement_keys);
     for (auto& [key, value] : placement_keys) {
         entries_[key] = {&placement_key, std::move(value), Source::default_value};
     }
 
-    const CpuDefaults cpus = cpu_defaults(options.topology ? *options.topology : read_cpu_topology());
+    const CpuTopology topology = options.topology ? *options.topology : read_cpu_topology();
+    cores_ = static_cast<int>(
+        std::count_if(topology.cores.begin(), topology.cores.end(), [](const auto& c) { return !c.empty(); }));
+    const CpuDefaults cpus = cpu_defaults(topology);
     entries_.at("threads.step_cpu").value = cpus.step_cpu;
     entries_.at("host.cpus").value = cpus.host_cpus;
     entries_.at("threads.aux_cpus").value = cpus.aux_cpus;
@@ -668,9 +681,66 @@ void Config::apply_model_dir(const std::filesystem::path& dir) {
     state_ = State::setting;
 }
 
+namespace {
+
+// Why an int prefill.sweep_tokens n is a config error at these values, or nothing (docs/engine.md
+// prefill.sweep_tokens). Both the check of Config::finish and the hardware row's fallback use it.
+std::optional<std::string> sweep_error(
+    std::int64_t n, std::int64_t chunk, std::int64_t context, bool reproducible, std::int64_t sessions) {
+    if (n < chunk || n % chunk != 0) {
+        return std::format("{} is not a multiple of prefill.chunk_tokens {}", n, chunk);
+    }
+    if (n > chunk && chunk <= 32) {
+        return std::format("{} needs prefill.chunk_tokens over 32", n);
+    }
+    if (n > context) {
+        return std::format("{} is above context_length {}", n, context);
+    }
+    // Every chunk there has the shared size (docs/architecture.md § 8.2.5), so a sweep's store would serve no call.
+    if (n > chunk && reproducible && sessions > 1) {
+        return std::format("{}: no Prefill Sweep runs in Reproducible Mode at sessions > 1", n);
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+// The row of (cores, the resolved cap) gives host.form and the effective form's values to keys still at their
+// built-in default (docs/engine.md § Hardware defaults).
+void Config::apply_hardware_row() {
+    const json& cap_key = entries_.at("memory.cap_mib").value;
+    const std::optional<std::uint64_t> set_cap =
+        cap_key.is_string() ? std::nullopt : std::optional<std::uint64_t>(cap_key.get<std::uint64_t>());
+    // A set cap is the MiB value itself; only "auto" reads the limits.
+    std::uint64_t cap_mib = set_cap.value_or(0);
+    if (!set_cap) {
+        try {
+            cap_mib = resolve_cap(std::nullopt, memory_limits_ ? *memory_limits_ : read_memory_limits()).first >> 20;
+        } catch (const std::runtime_error& e) {
+            throw ConfigError("memory.cap_mib", std::string("\"auto\": ") + e.what());
+        }
+    }
+    const HardwareRow* row = hardware_row(*hardware_rows_, cores_, cap_mib);
+    hardware_ = {{"cores", cores_}, {"cap", cap_mib}, {"row", row ? json(row->name) : json(nullptr)}};
+    if (row == nullptr) {
+        return;
+    }
+    if (entries_.at("host.form").source == Source::default_value) {
+        assign("host.form", row->form, Source::hardware);
+    }
+    if (const HardwareForm* form = hardware_form(*row, entries_.at("host.form").value.get<std::string>())) {
+        for (const auto& [key, value] : form->values) {
+            if (entries_.at(key).source == Source::default_value) {
+                assign(key, value, Source::hardware);
+            }
+        }
+    }
+}
+
 void Config::finish() {
     check_mutable("finish");
     state_ = State::broken;
+    apply_hardware_row();
     if (entries_.at("reproducible").value.get<bool>()) {
         Entry& e = entries_.at("placement.profile.shipped_only");
         e.value = true;
@@ -686,26 +756,25 @@ void Config::finish() {
     if (Entry& reserve = entries_.at("cache.reserve_mib"); reserve.source == Source::default_value) {
         reserve.value = std::max<std::int64_t>(600, chunk / 8 + 88);
     }
-    // A set sweep is W whole chunks (docs/architecture.md decision 25); "auto" is resolved at step memory.
-    if (const json& sweep = entries_.at("prefill.sweep_tokens").value; !sweep.is_string()) {
-        const std::int64_t n = sweep.get<std::int64_t>();
-        const std::int64_t context = entries_.at("context_length").value.get<std::int64_t>();
-        if (n < chunk || n % chunk != 0) {
-            throw ConfigError(
-                "prefill.sweep_tokens", std::format("{} is not a multiple of prefill.chunk_tokens {}", n, chunk));
+    // A set sweep is W whole chunks (docs/architecture.md decision 25); "auto" is resolved at step memory. The
+    // hardware row's sweep is the chunk where sweep_error refuses it, and the built-in "auto" where it refuses even
+    // the chunk, so a default never becomes a config error.
+    Entry& sweep_entry = entries_.at("prefill.sweep_tokens");
+    const std::int64_t context = entries_.at("context_length").value.get<std::int64_t>();
+    const bool reproducible = entries_.at("reproducible").value.get<bool>();
+    const std::int64_t sessions = entries_.at("sessions").value.get<std::int64_t>();
+    const auto error_of = [&](std::int64_t n) { return sweep_error(n, chunk, context, reproducible, sessions); };
+    if (sweep_entry.source == Source::hardware && !sweep_entry.value.is_string() &&
+        error_of(sweep_entry.value.get<std::int64_t>())) {
+        sweep_entry.value = chunk;
+        if (error_of(chunk)) {
+            sweep_entry.value = sweep_entry.def->def;
+            sweep_entry.source = Source::default_value;
         }
-        if (n > chunk && chunk <= 32) {
-            throw ConfigError("prefill.sweep_tokens", std::format("{} needs prefill.chunk_tokens over 32", n));
-        }
-        if (n > context) {
-            throw ConfigError("prefill.sweep_tokens", std::format("{} is above context_length {}", n, context));
-        }
-        // Every chunk there has the shared size (docs/architecture.md § 8.2.5), so a sweep's store would serve no call.
-        if (n > chunk && entries_.at("reproducible").value.get<bool>() &&
-            entries_.at("sessions").value.get<std::int64_t>() > 1) {
-            throw ConfigError(
-                "prefill.sweep_tokens",
-                std::format("{}: no Prefill Sweep runs in Reproducible Mode at sessions > 1", n));
+    }
+    if (const json& sweep = sweep_entry.value; !sweep.is_string()) {
+        if (const std::optional<std::string> error = error_of(sweep.get<std::int64_t>())) {
+            throw ConfigError("prefill.sweep_tokens", *error);
         }
     }
     if (!fake_ && entries_.at("model_dir").value.get<std::string>().empty()) {
@@ -829,7 +898,8 @@ void Config::write_config_event(std::ostream& os, double t) const {
                    {"ttiom_dirty", build.ttiom_dirty},
                    {"tt_metal_commit", build.tt_metal_commit}},
               .config = std::move(config),
-              .source = std::move(source)})
+              .source = std::move(source),
+              .hardware = hardware_})
        << std::flush;
 }
 

@@ -13,6 +13,8 @@ from ttiom.eval import batch, prompt, telemetry
 from ttiom.eval.batch import Timeline
 from ttiom.eval.runs import RunError
 
+from .conftest import BATCH_V1, BATCH_V1_TOKENS, OLD_V1_HEAD, write_stub
+
 # --- the prompt set
 
 
@@ -160,6 +162,23 @@ def test_stream_figures_by_hand():
     }
 
 
+def test_stream_figures_of_a_protocol_1_build():
+    # Protocol 1's finals: stats with its 5 counters only, decode's breakdown without the SSD bytes.
+    stats = {"routed_picks": 2, "hot_picks": 1, "promotions": 0, "promotion_failures": 0, "evictions": 0}
+    final = {
+        "prompt_tokens": 5,
+        "completion_tokens": 3,
+        "stats": stats,
+        "timings": {"breakdown": {"decode": {"steps": 3, "total_ms": 3.0, "other_ms": 1.0}}},
+    }
+    assert batch.stream_figures([final, final], rate_bps=1000.0) == {
+        "ssd_bytes_per_token": None,
+        "decode_demand_bytes_per_step": None,
+        "demand_ratio": None,
+        "step_time_ratio": None,
+    }
+
+
 def test_reader_rate():
     def diag(*rates):
         return {"reader": {"drives": [{"rate_bps": r} for r in rates]}}
@@ -254,6 +273,21 @@ def test_batch_speed_tokens(engine_bin, tmp_path):
     for bad in ("0", "x"):
         assert cli.main(["batch-speed", "--fake", "--tokens", bad]) == 2
     assert eight["sessions"] == 8
+
+
+def test_batch_speed_on_a_protocol_1_build(tmp_path):
+    """The pre-Epic build speaks protocol 1, without the SSD counters: served, its SSD figures n/a."""
+    out = tmp_path / "out"
+    stub = write_stub(tmp_path / "v1-engine", BATCH_V1, head=OLD_V1_HEAD)
+    argv = ["batch-speed", "--fake", "--engine", str(stub), "--out", str(out), "--sessions", "32"]
+    assert _cli(tmp_path, [*argv, "--tokens", str(BATCH_V1_TOKENS), "--timeout", "30"]) == 0
+    [c] = json.loads((out / "summary.json").read_text())["configs"]
+    r = c["results"]
+    assert r["sessions"] == 32 and r["aggregate_tok_s"] > 0 and r["hot_share"] == 0.5
+    assert min(r["per_session"]["window_tokens"]) >= batch.min_window_tokens(BATCH_V1_TOKENS)
+    for k in ("ssd_bytes_per_token", "decode_demand_bytes_per_step", "demand_ratio", "step_time_ratio"):
+        assert r[k] is None, k
+    assert "| n/a | n/a | n/a | n/a |" in (out / "summary.md").read_text()
 
 
 def test_batch_speed_sessions_argument():

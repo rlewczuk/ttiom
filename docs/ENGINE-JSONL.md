@@ -9,7 +9,7 @@ Here a request is one `generate`, `score`, `count` or `cancel` line (a server Re
 - Every line the engine writes, on either stream, is one JSON object with a string `type`, in UTF-8, ended by `\n`. Field order carries no meaning (the engine writes keys sorted).
 - stdin lines end with `\n` (CRLF is accepted). Blank lines (only spaces, tabs or `\r`) are ignored; a last line without `\n` is processed.
 - stdout and stderr are written one whole line at a time under one lock, and flushed after each line.
-- **Version.** `protocol` is 3; the request field `generate.grammar` is the change that made it 3. Only the `config` and `ready` events carry it; no other event and no request does. A driver requires an exact match.
+- **Version.** `protocol` is 3; the request field `generate.grammar` is the change that made it 3. Only the `config` and `ready` events carry it; no other event and no request does. A driver requires an exact match. The one exception: EVAL's `speed`, `quality` and `batch-speed`, which send only protocol 1's requests, also accept 1 and 2 (`docs/PERF.md` § A-B-B-A runner).
   - Adding or changing anything on the request side bumps the version. New events and new fields of events do not.
   - Readers of engine output ignore unknown events and unknown fields. The engine still rejects an unknown request field (`bad_request`, § Requests), because a request-side change bumps the version.
 - Before `config`, a wrapper may print lines that are not JSON (§ Driving the engine).

@@ -7,10 +7,11 @@ import types
 
 import pytest
 
+from ttiom.client import ProtocolError
 from ttiom.eval import cli, runs
 from ttiom.eval.runs import Session, claim_dir, lock_wait_s
 
-from .conftest import EXIT_1, NO_FILL_HEAD, OLD_HEAD, SILENT, SPEED, write_stub
+from .conftest import EXIT_1, NO_FILL_HEAD, OLD_HEAD, OLD_V1_HEAD, SILENT, SPEED, write_stub
 
 
 def test_budget_adds_the_lock_waits_outside_fake(monkeypatch):
@@ -80,6 +81,29 @@ def test_an_older_build_is_served_without_host_cache_loaded(tmp_path, monkeypatc
     stub = write_stub(tmp_path / "old", SPEED, head=OLD_HEAD)
     assert _speed(tmp_path, monkeypatch, stub, "--timeout", "5") == 0
     assert (tmp_path / "out" / "summary.json").is_file()
+
+
+def _v1_session(tmp_path, kind: str) -> Session:
+    """A Session of `kind` on a stub engine speaking protocol 1, which answers nothing."""
+    stub = write_stub(tmp_path / "v1", SILENT, head=OLD_V1_HEAD)
+    argv = [kind, "--fake", "--engine", str(stub), "--out", str(tmp_path / "out"), "--timeout", "5"]
+    return Session(kind, cli.parser().parse_args(argv))
+
+
+@pytest.mark.parametrize("kind", sorted(runs.PROTOCOL_1_KINDS))
+def test_the_protocol_1_kinds_serve_a_protocol_1_build(tmp_path, kind):
+    session = _v1_session(tmp_path, kind)
+    with session.engine("x") as run:
+        assert run.engine.config["protocol"] == 1
+    assert [r.name for r in session.records] == ["x"]
+
+
+@pytest.mark.parametrize("kind", ["repro", "batch-quality"])
+def test_other_kinds_refuse_a_protocol_1_build(tmp_path, kind):
+    session = _v1_session(tmp_path, kind)
+    with pytest.raises(ProtocolError, match="protocol 1, expected 3"):
+        with session.engine("x"):
+            pass
 
 
 def test_same_second_sessions_get_distinct_dirs(tmp_path, monkeypatch):

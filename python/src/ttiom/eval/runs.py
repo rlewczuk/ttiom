@@ -14,13 +14,16 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 from ttiom import paths
-from ttiom.client import Engine, EngineError, build_command
+from ttiom.client import PROTOCOL, Engine, EngineError, build_command
 from ttiom.eval import hygiene, scope
 from ttiom.eval.errors import RunError  # also re-exported: its importers take it from runs
 
 FAKE_VOCAB = 256  # the fake backend's byte ids, after its 3 special tokens
 # Last on every command line, so that neither --set nor --config turns it off (later --set wins).
 FIXED = ("placement.profile.shipped_only", True)
+# The kinds that send only protocol 1's requests and read its finals, so they also serve builds of protocol 1 and 2
+# (the pre-Epic 98dea9f speaks 1; docs/PERF.md § A-B-B-A runner). Every other kind requires PROTOCOL.
+PROTOCOL_1_KINDS = frozenset({"speed", "quality", "batch-speed"})
 # The start state's hygiene keys of a run without --cold.
 NOT_COLD = {"cold": False, "gate_wait_s": None, "fadvised_files": None, "fadvised_bytes": None}
 
@@ -164,7 +167,7 @@ class Session:
         memory = None
         try:
             try:
-                engine.wait_ready(run.left())
+                engine.wait_ready(run.left(), oldest=1 if self.kind in PROTOCOL_1_KINDS else PROTOCOL)
                 engine.wait_cache_loaded(run.left())
                 # A build before the Host Cache fill (no moe.host_fill key) never writes host_cache_loaded.
                 if "moe.host_fill" in engine.config.get("config", {}):

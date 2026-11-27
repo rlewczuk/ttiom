@@ -10,6 +10,8 @@ import pytest
 from ttiom.client import EngineError
 from ttiom.eval import cli, hygiene, scope
 
+from .conftest import OLD_V1_HEAD, SPEED, write_stub
+
 # --- the kind helper (cli.run_kind)
 
 
@@ -262,6 +264,27 @@ def test_abba_speed_end_to_end(engine_bin, tmp_path, monkeypatch, quiet_machine,
     assert all(isinstance(h["wall_s"], int) and h["wall_s"] >= 0 for h in history)
     assert set(history[-1]["headline"]) == {"decode_tok_s_median", "prefill_tok_s"}
     assert set(history[-1]["headline"]["prefill_tok_s"]) == {"gain", "noise", "beyond_noise"}
+
+
+def test_abba_speed_with_a_protocol_1_build_as_a(engine_bin, tmp_path, monkeypatch, quiet_machine, fake_systemd):
+    """The pre-Epic build (98dea9f) speaks protocol 1 and reports none of the telemetry counters: A on a stub like it,
+    B on build/ttiom --fake-backend, completes a round."""
+    from ttiom.eval import abba
+
+    old = write_stub(tmp_path / "v1-engine", SPEED, head=OLD_V1_HEAD)
+    code, out = _abba(engine_bin, tmp_path, monkeypatch, "--a-engine", str(old))
+    assert code == 0
+    summary = json.loads((out / "summary.json").read_text())
+    assert summary["abba"]["arms"]["A"]["engine"] == str(old)
+    assert summary["abba"]["arms"]["B"]["engine"] == str(engine_bin)
+    runs = summary["runs"]
+    assert [(r["arm"], r["status"]) for r in runs] == [("A", "ok"), ("B", "ok"), ("B", "ok"), ("A", "ok")]
+    for r in runs:
+        assert all(v > 0 for v in r["metrics"].values())
+        assert (r["telemetry"]["decode_host_rate"] is None) == (r["arm"] == "A")
+    assert all(len(s["ratios"]) == 1 for s in summary["statistics"].values())
+    first = abba._runs_table("speed", runs)[2]  # r1-1-A: its Host Cache and Offline columns n/a
+    assert first.startswith("| 1 | 1 | A |") and "n/a" in first and first in (out / "summary.md").read_text()
 
 
 def test_abba_stops_at_a_failed_run(engine_bin, tmp_path, monkeypatch, capsys, quiet_machine, fake_systemd):

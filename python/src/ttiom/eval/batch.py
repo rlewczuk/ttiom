@@ -170,8 +170,11 @@ def stream_figures(finals: list[dict], rate_bps: float | None) -> dict:
       Offline Expert read once a step); None without Offline bytes;
     - step_time_ratio: the mean over the finals of (decode total_ms − other_ms) ÷ steps, against the mean of their
       (demand_bytes − stream_bytes) ÷ steps ÷ rate_bps. other_ms is left out: it holds the other Sessions' prefill
-      calls run between this Session's steps. None without a rate or demand bytes."""
+      calls run between this Session's steps. None without a rate or demand bytes.
+    All four are None for a build without the SSD counters (protocol 1's finals): it read, but did not report it."""
     dec = [f["timings"]["breakdown"]["decode"] for f in finals]
+    if any("ssd_demand_bytes" not in f["stats"] for f in finals) or any("demand_bytes" not in x for x in dec):
+        return dict.fromkeys(("ssd_bytes_per_token", "decode_demand_bytes_per_step", "demand_ratio", "step_time_ratio"))
     dec = [x for x in dec if x["steps"]]
     tokens = sum(f["prompt_tokens"] + f["completion_tokens"] for f in finals)
     engine_bytes = max(sum(f["stats"][f"ssd_{c}_bytes"] for c in SSD_CLASSES) for f in finals)

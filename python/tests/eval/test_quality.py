@@ -19,7 +19,7 @@ from ttiom.quality.ids import SEGMENTS
 from ttiom.quality.metrics import compare
 from ttiom.quality.rows import read_rows, write_rows
 
-from .conftest import T
+from .conftest import OLD_V1_HEAD, V1_SCORE, T, write_stub
 
 CONFIGS = ("default", "cpu-repro")
 SETS = ["fake.salt=7", "placement.profile.shipped_only=false"]
@@ -166,6 +166,21 @@ def test_short_answer_fails(run, short_engine, tmp_path, monkeypatch, capsys):
     assert not (out / "summary.json").exists()
 
 
+def test_a_protocol_1_build(run, tmp_path, monkeypatch):
+    """The pre-Epic build speaks protocol 1, whose finals have no skip counters: served, with 0 skip shares."""
+    _, _, ids, teacher, _ = run
+    monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
+    out = tmp_path / "out"
+    stub = write_stub(tmp_path / "v1-engine", V1_SCORE, head=OLD_V1_HEAD)
+    argv = ["quality", "--fake", "--engine", str(stub), "--ids", str(ids), "--teacher", str(teacher)]
+    assert cli.main(argv + ["--out", str(out), "--timeout", "30"]) == 0
+    configs = json.loads((out / "summary.json").read_text())["configs"]
+    assert [c["name"] for c in configs] == list(CONFIGS)
+    for c in configs:
+        r = c["results"]
+        assert r["positions"] == 5 * 59 and r["skipped_share"] == 0.0 and r["substituted_share"] == 0.0
+
+
 def test_configs_default_alone(run, engine_bin, tmp_path, monkeypatch):
     _, _, ids, teacher, _ = run
     monkeypatch.setenv("TTIOM_DATA_DIR", str(tmp_path / "data"))
@@ -221,3 +236,7 @@ def test_shares_over_the_finals_routed_picks():
     assert r["nll"] == math.log(2.0)
     zero = [{"stats": {"routed_picks": 0, "skipped_picks": 0, "substituted_picks": 0}}]
     assert quality._results(c, zero)["skipped_share"] == 0.0 and quality._results(c, [])["substituted_share"] == 0.0
+    # Protocol 1's stats have no skip counters: a build without the skip rule skips nothing.
+    v1 = [{"stats": {"routed_picks": 600, "hot_picks": 1, "promotions": 0, "promotion_failures": 0, "evictions": 0}}]
+    r = quality._results(c, v1)
+    assert r["skipped_share"] == 0.0 and r["substituted_share"] == 0.0

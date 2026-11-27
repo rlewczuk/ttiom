@@ -29,7 +29,7 @@ __all__ = [
     "scope_argv",
 ]
 
-PROTOCOL = 3  # the engine protocol this client speaks: config.protocol must match it exactly
+PROTOCOL = 3  # the engine protocol this client speaks: config.protocol must match it (or lie in wait_ready's range)
 # A final with one of these error codes means the engine is going down (docs/ENGINE-JSONL.md § Exit codes).
 FATAL_CODES = frozenset({"backend_error", "step_timeout", "startup_failed"})
 _EXIT = object()  # put in every outstanding request's queue when the process has ended
@@ -75,10 +75,11 @@ class EngineError(Exception):
 
 
 class ProtocolError(EngineError):
-    """The engine's config event names another protocol than PROTOCOL (or none)."""
+    """The engine's config event names a protocol outside oldest..PROTOCOL (or none)."""
 
-    def __init__(self, protocol, events: list[dict]):
-        Exception.__init__(self, f"engine speaks protocol {protocol}, expected {PROTOCOL}")
+    def __init__(self, protocol, events: list[dict], oldest: int = PROTOCOL):
+        expected = PROTOCOL if oldest == PROTOCOL else f"{oldest}–{PROTOCOL}"
+        Exception.__init__(self, f"engine speaks protocol {protocol}, expected {expected}")
         self.exit_code = None
         self.events = events
         self.protocol = protocol
@@ -326,12 +327,12 @@ class Engine:
                 raise EngineError(self._returncode, self._stderr[-_EVENTS_KEPT:])
             return event
 
-    def wait_ready(self, timeout: float | None = None) -> dict:
-        """The ready event; ProtocolError when config.protocol is not PROTOCOL."""
+    def wait_ready(self, timeout: float | None = None, *, oldest: int = PROTOCOL) -> dict:
+        """The ready event; ProtocolError when config.protocol is not in oldest..PROTOCOL."""
         ready = self._wait_for("ready_event", timeout)
         protocol = (self.config or {}).get("protocol")
-        if protocol != PROTOCOL:
-            raise ProtocolError(protocol, self._stderr[-_EVENTS_KEPT:])
+        if type(protocol) is not int or not oldest <= protocol <= PROTOCOL:
+            raise ProtocolError(protocol, self._stderr[-_EVENTS_KEPT:], oldest)
         return ready
 
     def wait_cache_loaded(self, timeout: float | None = None) -> dict:

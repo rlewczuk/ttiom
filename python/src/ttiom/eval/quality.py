@@ -50,7 +50,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 def _results(c: dict, finals: list[dict] | None = None) -> dict:
     """metrics.compare's result in summary.json's names, with the teacher-forced NLL (mean nats per position: ln of
     the PPL, which compare takes as exp of that mean; Strata's compare has no NLL field), and with finals the shares
-    of the routed picks the skip rule skipped and substituted over them (0.0 when nothing was routed)."""
+    of the routed picks the skip rule skipped and substituted over them (0.0 when nothing was routed, or for a build
+    without the skip rule)."""
 
     def keys(v: dict) -> dict:
         v = {**v, "ppl_teacher": v["ppl_ref"], "nll": math.log(v["ppl"]), "nll_teacher": math.log(v["ppl_ref"])}
@@ -60,7 +61,7 @@ def _results(c: dict, finals: list[dict] | None = None) -> dict:
     if finals is not None:
         routed = sum(f["stats"]["routed_picks"] for f in finals)
         for field in ("skipped", "substituted"):
-            n = sum(f["stats"][f"{field}_picks"] for f in finals)
+            n = sum(f["stats"].get(f"{field}_picks", 0) for f in finals)  # none before the skip rule (protocol 1)
             out[f"{field}_share"] = n / routed if routed else 0.0
     out["segments"] = {name: keys(v) for name, v in c.items() if name != "all"}
     return out

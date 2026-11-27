@@ -8,7 +8,7 @@ import pytest
 
 from ttiom.client import PROTOCOL, Engine, EngineError
 
-from .conftest import T
+from .conftest import T, write_stub
 
 
 def test_cache_loaded_before_ready_stub(stub_engine):
@@ -32,6 +32,19 @@ def test_wait_ready_raises_on_another_protocol_stub(stub_engine_v1):
     with Engine(engine=stub_engine_v1, fake=True) as engine:
         with pytest.raises(EngineError, match="protocol 1, expected 3"):
             engine.wait_ready(timeout=T)
+        assert engine.close(timeout=T) == 0
+
+
+def test_wait_ready_accepts_an_older_protocol_from_oldest_stub(stub_engine_v1):
+    with Engine(engine=stub_engine_v1, fake=True) as engine:
+        assert engine.wait_ready(timeout=T, oldest=1)["protocol"] == 1
+        assert engine.close(timeout=T) == 0
+
+
+def test_wait_ready_refuses_a_newer_protocol_with_oldest_stub(tmp_path):
+    with Engine(engine=write_stub(tmp_path / "stub-engine-v4", 4), fake=True) as engine:
+        with pytest.raises(EngineError, match="protocol 4, expected 1–3"):
+            engine.wait_ready(timeout=T, oldest=1)
         assert engine.close(timeout=T) == 0
 
 

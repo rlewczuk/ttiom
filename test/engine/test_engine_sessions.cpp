@@ -898,37 +898,46 @@ TEST_SUITE("sessions") {
         // Recorded at 1ab65b8 (main before SCHEDULER) with TTIOM_RECORD_SESSIONS1=<path>. A: 1,000 tokens in 4
         // chunks of 256, 8 tokens (steps 0-10); S: a 200-token score in 13 windows (11-23); C: 600 tokens, cancelled
         // while its 2nd chunk (step 25) hangs. The unknown cancel's warning shows the reader has handled C's cancel.
-        EngineHarness h({"prefill.chunk_tokens=256", "fake.eos_after=-1", "fake.hang_at_step=25"});
-        json a = gen("a", {{"temperature", 0}, {"max_tokens", 8}});
-        a["tokens"] = sequence(1000);
-        const json s{{"type", "score"}, {"id", "s"}, {"tokens", sequence(200, 1)}};
-        json c = gen("c", {{"temperature", 0}, {"max_tokens", 8}});
-        c["tokens"] = sequence(600, 2);
-        h.start();
-        h.send(a.dump() + "\n" + s.dump() + "\n" + c.dump() + "\n");
-        REQUIRE(poll([&] { return h.fake().record().steps >= 25; }));  // C's first chunk has run: C is running
-        h.send(cancel("c"));
-        h.send(cancel("sentinel"));
-        REQUIRE(h.err().wait_for([](const Lines& l) {
-            for (const json& e : l) {
-                if (e.at("type") == "warning" && e.at("code") == "unknown_cancel") {
-                    return true;
+        // The same with the Prompt Cache on (its reads change no call) and off.
+        for (const bool off : {false, true}) {
+            CAPTURE(off);
+            std::vector<std::string> sets{"prefill.chunk_tokens=256", "fake.eos_after=-1", "fake.hang_at_step=25"};
+            sets.emplace_back(
+                off ? "prompt_cache.host.mib=0" : "prompt_cache.min_tokens=0");  // on: every request saves
+            EngineHarness h(sets);
+            json a = gen("a", {{"temperature", 0}, {"max_tokens", 8}});
+            a["tokens"] = sequence(1000);
+            const json s{{"type", "score"}, {"id", "s"}, {"tokens", sequence(200, 1)}};
+            json c = gen("c", {{"temperature", 0}, {"max_tokens", 8}});
+            c["tokens"] = sequence(600, 2);
+            h.start();
+            h.send(a.dump() + "\n" + s.dump() + "\n" + c.dump() + "\n");
+            REQUIRE(poll([&] { return h.fake().record().steps >= 25; }));  // C's first chunk has run: C is running
+            h.send(cancel("c"));
+            h.send(cancel("sentinel"));
+            REQUIRE(h.err().wait_for([](const Lines& l) {
+                for (const json& e : l) {
+                    if (e.at("type") == "warning" && e.at("code") == "unknown_cancel") {
+                        return true;
+                    }
                 }
+                return false;
+            }));
+            h.fake().release_hang();
+            h.close();
+            CHECK(h.join() == 0);
+            const json got = v1_record(h.fake().record());
+            if (const char* path = std::getenv("TTIOM_RECORD_SESSIONS1")) {
+                std::ofstream(path) << got.dump(1) << "\n";
             }
-            return false;
-        }));
-        h.fake().release_hang();
-        h.close();
-        CHECK(h.join() == 0);
-        const json got = v1_record(h.fake().record());
-        if (const char* path = std::getenv("TTIOM_RECORD_SESSIONS1")) {
-            std::ofstream(path) << got.dump(1) << "\n";
+            std::ifstream f(TTIOM_SOURCE_DIR "/test/data/engine/sessions1_record.json");
+            REQUIRE(f.good());
+            std::stringstream text;
+            text << f.rdbuf();
+            CHECK(got == json::parse(text.str()));
+            CHECK((h.fake().record().kv_reads == 0) == off);
+            CHECK(of(h.err().lines(), "ready").at(0).contains("prompt_cache") != off);
         }
-        std::ifstream f(TTIOM_SOURCE_DIR "/test/data/engine/sessions1_record.json");
-        REQUIRE(f.good());
-        std::stringstream text;
-        text << f.rdbuf();
-        CHECK(got == json::parse(text.str()));
     }
 
     TEST_CASE("a prompt cancelled in its prefill reports its prefill_ms, and breakdown other_ms stays >= 0") {

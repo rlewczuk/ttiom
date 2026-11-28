@@ -190,6 +190,7 @@ public:
         const bool special = r_.codec.is_special(id);
         std::string piece = decoder_->push(id);
         ++r_.completion_tokens;
+        r_.completion_ids.push_back(id);
 
         // The trim at stop strings (docs/ENGINE-JSONL.md § Stop strings and held text): EOS wins, after the held
         // text; at a match the decoder's held bytes are dropped; at length the held text and bytes come out.

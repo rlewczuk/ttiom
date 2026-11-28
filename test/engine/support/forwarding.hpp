@@ -96,6 +96,7 @@ public:
     std::optional<std::int32_t> info_sessions;
     std::optional<std::int64_t> info_max_context;
     std::optional<std::int64_t> info_layer_skip_tail;
+    std::optional<std::uint64_t> info_prompt_cache_host_bytes;
     std::vector<std::size_t> full_froms;    // every prefill call's full_from, in call order
     std::vector<std::size_t> prefill_rows;  // and its ids
 
@@ -104,6 +105,7 @@ public:
         i.sessions = info_sessions.value_or(i.sessions);
         i.max_context = info_max_context.value_or(i.max_context);
         i.layer_skip_tail = info_layer_skip_tail.value_or(i.layer_skip_tail);
+        i.prompt_cache_host_bytes = info_prompt_cache_host_bytes.value_or(i.prompt_cache_host_bytes);
         return i;
     }
     const ttiom::engine::Codec& codec() const override {
@@ -137,6 +139,19 @@ public:
     ttiom::engine::Counters counters() const override { return fake_.counters(); }
     ttiom::engine::Picks session_picks(std::int32_t session) const override { return fake_.session_picks(session); }
     bool save_profile() override { return fake_.save_profile(); }
+    ttiom::engine::KvLayout kv_layout() const override { return fake_.kv_layout(); }
+    std::int64_t point_reach(std::int32_t s) const override { return fake_.point_reach(s); }
+    void read_rows(std::int32_t s, std::int64_t first, std::int64_t end, std::span<std::byte> out) override {
+        fake_.read_rows(s, first, end, out);
+    }
+    void write_rows(std::int32_t s, std::int64_t first, std::int64_t end, std::span<const std::byte> in) override {
+        fake_.write_rows(s, first, end, in);
+    }
+    void read_point(std::int32_t s, std::int64_t R, std::span<std::byte> out) override { fake_.read_point(s, R, out); }
+    void restore(
+        std::int32_t s, std::int64_t R, std::span<const std::int32_t> tail, std::span<const std::byte> point) override {
+        fake_.restore(s, R, tail, point);
+    }
 
 protected:
     EngineHarness& h_;

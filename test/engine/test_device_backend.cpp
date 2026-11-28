@@ -26,6 +26,7 @@
 #include "dense/model_args.hpp"
 #include "dense_model_config.hpp"
 #include "engine/memory_ledger.hpp"
+#include "engine/prompt_cache.hpp"
 #include "loader_test.hpp"
 #include "moe/adapters.hpp"
 #include "ttiom/cache/expert_cache.hpp"
@@ -493,6 +494,40 @@ TEST_SUITE("device") {
             CHECK(ttiom::engine::reader_diag(r, reps, true)["reader"]["choice"] == "round_robin");
         }
         fs::remove_all(tmp);
+    }
+
+    TEST_CASE("kv_identity: the KV's files' checksums in manifest order, then host.form; ns from it and the salt") {
+        const ModelDir dir = open_fixture("model");
+        const auto line_of = [&](const char* role) {
+            for (const auto& f : dir.manifest()["files"]) {
+                if (f["role"] == role) {
+                    return f["name"].get<std::string>() + ":" + f["checksum"].get<std::string>();
+                }
+            }
+            FAIL("no ", role, " in the fixture's manifest");
+            return std::string();
+        };
+        const std::string iq2 = ttiom::engine::kv_identity(dir.manifest(), ttiom::host::FormKind::iq2_xs);
+        const std::string mx = ttiom::engine::kv_identity(dir.manifest(), ttiom::host::FormKind::mxfp4);
+        CHECK(
+            iq2 == line_of("device-pack") + "\n" + line_of("engram") + "\n" + line_of("coded-pack") + "\n" +
+                       line_of("host-pack") + "\nhost.form=iq2_xs");
+        CHECK(
+            mx ==
+            line_of("device-pack") + "\n" + line_of("engram") + "\n" + line_of("coded-pack") + "\nhost.form=mxfp4");
+        const auto ns = [&](const char* set, const char* salt) {
+            const DeviceParams p = device_params(with_sets({"model_dir=/m", set}));
+            return ttiom::engine::detail::prompt_cache_ns(
+                ttiom::engine::kv_identity(dir.manifest(), p.host_form), salt, 1);
+        };
+        const auto base = ns("sessions=1", "");
+        CHECK(base.hex().size() == 32);
+        CHECK(ns("sessions=4", "") == base);
+        CHECK(ns("context_length=4096", "") == base);
+        CHECK(ns("prefill.chunk_tokens=1024", "") == base);
+        CHECK(ns("sessions=1", "x") != base);
+        CHECK(ns("host.form=mxfp4", "") != base);
+        CHECK(ttiom::engine::detail::prompt_cache_ns(iq2, "", 2) != base);  // kv_format
     }
 
     TEST_CASE("make_backend: constructs") {

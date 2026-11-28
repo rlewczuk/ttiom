@@ -36,6 +36,7 @@
 
 #include "dense/cpu_mask.hpp"
 #include "engine/events.hpp"
+#include "engine/prompt_cache.hpp"
 #include "engine/prompt_check.hpp"
 #include "engine/request.hpp"
 #include "engine/scheduler.hpp"
@@ -121,7 +122,8 @@ Request from_generate(protocol::Generate g, Clock::time_point now) {
     r.stop = std::move(g.stop);
     r.ignore_eos = g.ignore_eos.value_or(false);
     r.grammar = std::move(g.grammar);
-    return r;  // generate.cache is dropped: the Prompt Cache is off
+    r.cache = std::move(g.cache);
+    return r;
 }
 
 // A Prompt Cache command's wire type.
@@ -196,6 +198,11 @@ struct EngineState {
         sync_segments(config.get_bool("perf.sync_segments")),
         layer_events(config.get_bool("perf.layer_events")),
         aux_cpus(config.get_cpus("threads.aux_cpus")),
+        retention{
+            .ttl_s = static_cast<double>(config.get_int("prompt_cache.ttl")),
+            .orphan_ttl_s = static_cast<double>(config.get_int("prompt_cache.orphan_ttl")),
+            .min_tokens = static_cast<std::int32_t>(config.get_int("prompt_cache.min_tokens"))},
+        salt(config.get_string("prompt_cache.salt")),
         in(in_),
         out(out_),
         err(err_),
@@ -220,6 +227,11 @@ struct EngineState {
     const std::int64_t chunk_tokens, shared_chunk_tokens;  // the shared size clamped to the chunk (Config::finish)
     const bool reproducible, writable, request_diag, breakdown, sync_segments, layer_events;
     const std::vector<int> aux_cpus;
+    const prompt_cache::RetentionConfig retention;  // prompt_cache.ttl, orphan_ttl, min_tokens
+    const std::string salt;                         // prompt_cache.salt
+    // The Prompt Cache, made by run() before `ready` while it is on, else null (fully off): the Step Thread's part,
+    // and the store it owns (thread-safe), which outlives run() for Engine::prompt_cache().
+    std::unique_ptr<PromptCache> prompt_cache;
     std::istream& in;
     std::ostream& out;
     std::ostream& err;
@@ -738,6 +750,9 @@ void Running::begin() {
     (void)backend.take_segments();  // an earlier request's, left by a failure
     reached_ = true;
     backend.reset(session);
+    if (state_.prompt_cache) {
+        state_.prompt_cache->begin(session);
+    }
 }
 
 namespace {
@@ -809,6 +824,12 @@ void Running::final(
     if (state_.failed) {
         return;
     }
+    // The Prompt Cache's save, before the event, whatever the finish reason (Backend calls: a DeviceError takes the
+    // failure path).
+    std::optional<PromptCache::End> saved;
+    if (reached_ && state_.prompt_cache && request.kind == Kind::generate) {
+        saved = state_.prompt_cache->end(*this);
+    }
     Counters stats{};
     double own_stall_ms = 0;
     if (reached_) {
@@ -840,6 +861,9 @@ void Running::final(
     f.positions = positions;
     f.stop_text = std::move(stop_text);
     f.error = std::move(error);
+    if (saved) {
+        f.cache = saved->cache;
+    }
     {
         const std::lock_guard lock(state_.queue_mutex);
         if (state_.failed) {  // fail() wrote this request's final
@@ -863,13 +887,17 @@ void Running::final(
                  {"score_rows_s", per_second(*positions, timings.score_ms)},
                  {"hot_share", hot_share}});
         } else {
-            diag(
-                {{"prompt_tokens", prompt_tokens},
-                 {"completion_tokens", completion_tokens},
-                 {"prefill_skipped_rows", prefill_skipped_rows},
-                 {"prefill_tok_s", per_second(prompt_tokens, timings.prefill_ms)},
-                 {"decode_tok_s", per_second(completion_tokens, timings.decode_ms)},
-                 {"hot_share", hot_share}});
+            json body{
+                {"prompt_tokens", prompt_tokens},
+                {"completion_tokens", completion_tokens},
+                {"prefill_skipped_rows", prefill_skipped_rows},
+                {"prefill_tok_s", per_second(prompt_tokens, timings.prefill_ms)},
+                {"decode_tok_s", per_second(completion_tokens, timings.decode_ms)},
+                {"hot_share", hot_share}};
+            if (saved) {
+                body["cache"] = std::move(saved->diag);
+            }
+            diag(std::move(body));
         }
     }
     for (const auto& [phase, records] : segments_) {
@@ -925,7 +953,9 @@ std::int64_t Running::sweep_tokens() const { return sweep_rows(info); }
 
 std::int32_t Running::sessions() const { return state_.sessions; }
 
-CacheTargets Running::cache_targets(std::span<const std::int32_t> /*ids*/) const { return {}; }
+CacheTargets Running::cache_targets(std::span<const std::int32_t> ids) const {
+    return state_.prompt_cache ? state_.prompt_cache->targets(*this, ids) : CacheTargets{};
+}
 
 void Running::warning(std::string_view code, std::string_view message) { state_.warning(code, message); }
 
@@ -1162,6 +1192,14 @@ int serve(
             const auto f = std::find_if(feeds.begin(), feeds.end(), [&](const auto& e) { return e.first == a; });
             a->runner->fed(choice.chunk ? static_cast<std::size_t>(choice.rows) : f->second.ids.size());
         }
+        // The Restore Points of the prompt calls just fed, read before any other call: at several KV sets only the
+        // call's end has the full reach.
+        if (s.prompt_cache) {
+            for (Active* a : who) {
+                const std::vector<PlannedPoint> points = a->runner->due_points(backend.point_reach(a->r->session));
+                s.prompt_cache->after_call(*a->r, points);
+            }
+        }
         // A prompt all fed: the cancel check, then end_prompt; a cancelled one's final comes in admission order below.
         std::vector<Active*> cut;
         for (Active* a : who) {
@@ -1285,6 +1323,25 @@ int Engine::run(Backend& backend, const Codec& codec) {
         const ModelInfo info = backend.info();
         const std::int64_t context_length = std::min(s.context_length, info.max_context);
         const grammar::Vocabulary vocabulary = detail::make_vocabulary(codec, info);  // in startup_ms
+        std::optional<json> prompt_cache_ready;
+        if (const KvLayout layout = backend.kv_layout(); info.prompt_cache_host_bytes > 0 && layout.format != 0) {
+            const prompt_cache::Key ns = detail::prompt_cache_ns(info.kv_identity, s.salt, layout.format);
+            s.prompt_cache = std::make_unique<detail::PromptCache>(
+                detail::PromptCache::Options{
+                    .host_bytes = info.prompt_cache_host_bytes,
+                    .ns = ns,
+                    .retention = s.retention,
+                    .sessions = std::max<std::int32_t>(1, std::min(info.sessions, s.sessions)),
+                    .warn = [&s](std::string_view code, std::string_view message) { s.warning(code, message); }},
+                layout);
+            prompt_cache_ready = json{
+                {"ns", ns.hex()},
+                {"device", {{"sessions", 0}, {"bytes", 0}}},
+                {"host", {{"bytes", info.prompt_cache_host_bytes}, {"source", info.prompt_cache_host_source}}}};
+            if (s.reproducible) {
+                s.warning("prompt_cache_reproducible", "outputs are reproducible for a given Prompt Cache state");
+            }
+        }
         // The hand-off to the reader's count, as `ready` is written: a count before it is a bad_request, also during
         // Reproducible Mode's blocking load.
         const auto ready = [&] {
@@ -1304,7 +1361,8 @@ int Engine::run(Backend& backend, const Codec& codec) {
                     .cache_slots = info.cache_slots,
                     .vocab = info.vocab,
                     .sessions = std::min<std::int64_t>(s.sessions, info.sessions),
-                    .context_length = context_length});
+                    .context_length = context_length,
+                    .prompt_cache = prompt_cache_ready});
         };
         if (s.reproducible) {
             backend.load_initial_experts(true);
@@ -1323,6 +1381,14 @@ int Engine::run(Backend& backend, const Codec& codec) {
 }
 
 void Engine::request_stop() noexcept { state_->request_stop(); }
+
+const prompt_cache::Store* Engine::prompt_cache() const {
+    return state_->prompt_cache ? state_->prompt_cache->store().get() : nullptr;
+}
+
+const detail::SessionChain* Engine::prompt_cache_chain(std::int32_t session) const {
+    return state_->prompt_cache ? &state_->prompt_cache->chain(session) : nullptr;
+}
 
 void Engine::fail(int exit_code, std::string_view code, std::string_view message) noexcept {
     protocol::ErrorCode c = protocol::parse_error_code(code);

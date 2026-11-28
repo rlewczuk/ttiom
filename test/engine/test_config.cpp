@@ -252,6 +252,12 @@ const std::set<std::string> engine_keys = {
     "perf.breakdown",
     "perf.sync_segments",
     "perf.layer_events",
+    "prompt_cache.host.mib",
+    "prompt_cache.ttl",
+    "prompt_cache.orphan_ttl",
+    "prompt_cache.min_tokens",
+    "prompt_cache.salt",
+    "prompt_cache.reproducible",
     "placement.policy",
     "placement.strata.heat_scale",
     "placement.strata.decay",
@@ -760,6 +766,48 @@ TEST_SUITE("config") {
             CHECK(std::string(e.what()).find("must be \"auto\" or an integer >= 1") != std::string::npos);
         }
         CHECK(std::string(set_error("cache.budget_mib=-1").what()).find(">= 0") != std::string::npos);
+    }
+
+    TEST_CASE("prompt_cache.*: defaults and sources; bad values name the key; prompt_cache_wanted") {
+        const Config c = with_sets({});
+        CHECK(c.value("prompt_cache.host.mib") == "auto");
+        CHECK(c.prompt_cache_host_mib() == std::nullopt);
+        CHECK(c.get_int("prompt_cache.ttl") == 259200);
+        CHECK(c.get_int("prompt_cache.orphan_ttl") == 600);
+        CHECK(c.get_int("prompt_cache.min_tokens") == 1024);
+        CHECK(c.get_string("prompt_cache.salt").empty());
+        CHECK_FALSE(c.get_bool("prompt_cache.reproducible"));
+        const json e = event_of(with_sets({"prompt_cache.ttl=60", "prompt_cache.salt=abc"}));
+        CHECK(e["config"]["prompt_cache.host.mib"] == "auto");
+        CHECK(e["source"]["prompt_cache.host.mib"] == "default");
+        CHECK(e["config"]["prompt_cache.ttl"] == 60);
+        CHECK(e["source"]["prompt_cache.ttl"] == "set");
+        CHECK(e["config"]["prompt_cache.salt"] == "abc");
+        CHECK(e["config"]["prompt_cache.orphan_ttl"] == 600);
+        CHECK(e["config"]["prompt_cache.min_tokens"] == 1024);
+        CHECK(e["config"]["prompt_cache.reproducible"] == false);
+        CHECK(with_sets({"prompt_cache.host.mib=0"}).prompt_cache_host_mib() == 0u);
+        CHECK(with_sets({"prompt_cache.host.mib=1024"}).prompt_cache_host_mib() == 1024u);
+        CHECK(with_sets({"prompt_cache.host.mib=17592186044415"}).prompt_cache_host_mib() == (1ULL << 44) - 1);
+        CHECK(
+            with_sets({"prompt_cache.orphan_ttl=0", "prompt_cache.min_tokens=0"}).get_int("prompt_cache.min_tokens") ==
+            0);
+        for (const auto& [bad, key] : std::vector<std::pair<const char*, const char*>>{
+                 {"prompt_cache.host.mib=-1", "prompt_cache.host.mib"},
+                 {"prompt_cache.host.mib=big", "prompt_cache.host.mib"},
+                 {"prompt_cache.host.mib=17592186044416", "prompt_cache.host.mib"},  // 2^44: its bytes wrap
+                 {"prompt_cache.host.mib=18446744073709551615", "prompt_cache.host.mib"},
+                 {"prompt_cache.ttl=0", "prompt_cache.ttl"},
+                 {"prompt_cache.min_tokens=-1", "prompt_cache.min_tokens"},
+                 {"prompt_cache.orphan_ttl=-1", "prompt_cache.orphan_ttl"},
+                 {"prompt_cache.reproducible=1", "prompt_cache.reproducible"}}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), key);
+        }
+        CHECK(prompt_cache_wanted(c));
+        CHECK_FALSE(prompt_cache_wanted(with_sets({"prompt_cache.host.mib=0"})));
+        CHECK_FALSE(prompt_cache_wanted(with_sets({"reproducible=true"})));
+        CHECK(prompt_cache_wanted(with_sets({"reproducible=true", "prompt_cache.reproducible=true"})));
     }
 
     TEST_CASE("sessions: default 1; 1 and 32 accepted; 0, 33 and 2.0 are bad_config; the config event's sources") {

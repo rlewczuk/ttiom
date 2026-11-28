@@ -53,6 +53,7 @@ struct Request {
     std::vector<std::string> stop{};
     bool ignore_eos = false;
     std::optional<std::string> grammar{};
+    std::optional<protocol::GenerateCache> cache{};  // a generate's generate.cache
     // Set by the reader from the Codec's hand-off on; admission checks and compiles only without it (a line read
     // before the hand-off).
     std::optional<Compiled> compiled{};
@@ -98,7 +99,8 @@ public:
     const grammar::Vocabulary& vocabulary;  // run()'s, for a compile at admission
     const std::int32_t session;             // its slot
     std::int64_t prompt_tokens = 0, completion_tokens = 0;
-    std::optional<std::int64_t> positions;  // a score request's rows so far; every final of it carries them
+    std::vector<std::int32_t> completion_ids;  // a generate's sampled ids, in order
+    std::optional<std::int64_t> positions;     // a score request's rows so far; every final of it carries them
     std::int64_t prefill_skipped_rows = 0;  // Σ Backend::prefill full_from: rows that skipped S's FFN and later layers
     Timings timings;
 
@@ -137,8 +139,8 @@ public:
     bool breakdown_timed() const;       // perf.breakdown
     std::int64_t sweep_tokens() const;  // a prompt call's limit: info.sweep_tokens
     std::int32_t sessions() const;      // the sessions key
-    // A generate's Restore Point targets for its prompt `ids` (docs/architecture.md § 8.2.5 rule 7); {} (the
-    // Prompt Cache off) until ENGINE-SAVE fills them.
+    // A generate's Restore Point targets for its prompt `ids` (docs/architecture.md § 8.2.5 rule 7); {} while the
+    // Prompt Cache is off.
     CacheTargets cache_targets(std::span<const std::int32_t> ids) const;
 
 private:

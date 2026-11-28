@@ -177,6 +177,34 @@ TEST_SUITE("seam") {
         CHECK(dynamic_cast<const ttiom::engine::ByteCodec*>(&f->codec()) != nullptr);
     }
 
+    TEST_CASE("fake info: the Prompt Cache's host Tier and kv_identity") {
+        const auto info = Fake({})->info();
+        CHECK(info.prompt_cache_host_bytes == 4'294'967'296);
+        CHECK(info.prompt_cache_host_source == "host_cache");
+        CHECK(info.kv_identity == "fake\nfake.salt=0");
+        CHECK(Fake({"fake.salt=7"})->info().kv_identity == "fake\nfake.salt=7");
+        const auto set = Fake({"prompt_cache.host.mib=64"})->info();
+        CHECK(set.prompt_cache_host_bytes == 64ULL << 20);
+        CHECK(set.prompt_cache_host_source == "set");
+        CHECK(Fake({"prompt_cache.host.mib=0"})->info().prompt_cache_host_bytes == 0);
+        CHECK(Fake({"reproducible=true"})->info().prompt_cache_host_bytes == 0);
+        CHECK(
+            Fake({"reproducible=true", "prompt_cache.reproducible=true"})->info().prompt_cache_host_bytes ==
+            4'294'967'296);
+    }
+
+    TEST_CASE("FakeRecord::kv_reads counts read_rows and read_point calls") {
+        const Fake f({});
+        const std::vector<std::int32_t> ids(600, 5);
+        f->prefill(0, ids, 0);
+        const ttiom::engine::KvLayout layout = f->kv_layout();
+        std::vector<std::byte> rows(ttiom::engine::rows_bytes(layout, 0, 512));
+        f->read_rows(0, 0, 512, rows);
+        std::vector<std::byte> point(ttiom::engine::point_bytes(layout, 600));
+        f->read_point(0, 600, point);
+        CHECK(f.fake().record().kv_reads == 2);
+    }
+
     TEST_CASE("FakeBackend::logits follows its formula") {
         // splitmix64(splitmix64(splitmix64(splitmix64(7) ^ 5) ^ 100) ^ 42) = 0xd07b57487dec043a, computed by hand.
         Row row = expected_row(7, -1, false, 5, 100, 0);

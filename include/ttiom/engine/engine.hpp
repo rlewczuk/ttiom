@@ -15,6 +15,10 @@
 
 // The request loop (002-ENGINE/ENGINE/REQUESTS spec § Interfaces): the stdin reader, the queue, the Step Thread's
 // serve loop, the stdout and stderr events and the failure path.
+namespace ttiom::prompt_cache {
+class Store;  // ttiom/prompt_cache/store.hpp
+}
+
 namespace ttiom::engine {
 
 class Config;
@@ -23,7 +27,8 @@ class Watchdog;
 
 namespace detail {
 struct EngineState;
-}
+struct SessionChain;  // engine/prompt_cache.hpp
+}  // namespace detail
 
 class Engine final : public Notices {
 public:
@@ -42,6 +47,10 @@ public:
     // returning, so the Codec may be destroyed after it.
     int run(Backend&, const Codec&);
     void request_stop() noexcept;  // any thread
+    // The Prompt Cache's store (tests): null while it is off; set before `ready`, valid until the Engine is gone.
+    const prompt_cache::Store* prompt_cache() const;
+    // A Session's resident chain as the Prompt Cache records it (tests, after run() returned): null while it is off.
+    const detail::SessionChain* prompt_cache_chain(std::int32_t session) const;
     // Any thread; the first call wins. Finals `error` for the running and queued requests, then `fatal`; the
     // engine writes nothing afterwards and run() makes no Backend call and returns exit_code.
     void fail(int exit_code, std::string_view code, std::string_view message) noexcept;

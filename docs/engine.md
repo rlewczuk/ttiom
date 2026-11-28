@@ -52,6 +52,15 @@ Score requests are teacher-forced; the rows follow Strata's `--score`.
   - Per token, on the Step Thread: the Request's `grammar::Matcher` gives the mask, the engine sets EOS's bit iff the Matcher is accepting or nothing else is allowed, `Backend::sample` draws within the mask (`SampleRow::allowed`), and the Matcher accepts the id. A masked id from the backend is the failure path (`fatal` `backend_error`, exit 4).
 - Reproducible Mode (`reproducible=true`) forces greedy sampling with seed 0 (`sampling_overridden` when a request asked otherwise) and `placement.profile.shipped_only=true` (source `reproducible`). MOE and CACHE apply the rest: the `static` policy, a blocking initial load and Host Cache fill, all three tiers frozen after them, fixed-order reductions.
 
+## Prompt Cache
+
+The engine's store of earlier Requests' KV (`GLOSSARY.md`: Prompt Cache, Cache Entry, Cache Block, Restore Point; `docs/ENGINE-JSONL.md` § Prompt Cache for the wire fields). `src/engine/prompt_cache.{hpp,cpp}` drives `ttiom_prompt_cache`'s `Store` from the Step Thread.
+
+- **On and off.** On by default: on iff the host Tier's capacity is above 0 and not Reproducible Mode without `prompt_cache.reproducible` (which then gives the warning `prompt_cache_reproducible` before `ready`). `prompt_cache.host.mib=0` turns it fully off: no ledger entry, no point targets (every call and `full_from` as without it), no KV reads, no `ready.prompt_cache` and no `final.cache`. A backend without KV I/O is off too.
+- **Host Tier.** A RAM pool, allocated as objects are stored, up to its capacity: a set `prompt_cache.host.mib`, or under `"auto"` the device backend's ledger slack less 1 GiB, else 4 GiB taken from the Host Cache (step `memory`, `docs/architecture.md` § 10.8), and off for the run when even that does not fit (a set N that does not fit fails startup); `--fake-backend` takes 4 GiB. `ready.prompt_cache.host` gives the bytes and their source. Eviction follows RETENTION's ranks (`prompt_cache.ttl`, `orphan_ttl`).
+- **Namespace.** `ns` hashes the KV's files (the manifest's `name:checksum` of the Device Pack, the Coded Pack, the Engram File and, under `host.form` iq2_xs, the Host Pack), `host.form`, the backend's `kv_format`, the Block size 512 and `prompt_cache.salt`; not `sessions`, `context_length` or the chunk sizes.
+- **What is saved, and when.** For each generate with at least `prompt_cache.min_tokens` prompt tokens: right after each prompt call, the Restore Points that call reaches (marks, the end of prompt `history_end`, thinned segment ends; `docs/architecture.md` § 8.2.5 rule 7); at the Request's end, whatever its finish reason (also cancelled), the point at the Session's position F (end of generation) and every Cache Block of [0, F) the store lacks, decoded positions included; then its Cache Entry (`cache.entry`, else an anonymous one) is updated with the head (prompt + completion ids), the turn and the points. So every Request end leaves its context on the host Tier and any idle Session may be overwritten. A point's payload is `read_point(R)`'s bytes followed by `read_rows(⌊R/512⌋·512, R)`'s. An object the Tier cannot take is dropped with one `prompt_cache_save_failed` warning per Request; the Request ends as it would have. Score requests store nothing.
+
 ## Request statistics
 
 Each `final` carries `stats` and `timings.breakdown` (`docs/ENGINE-JSONL.md` § stdout lists every field and which are this request's own; `docs/PERF.md` § Breakdown reads the components). The miss path's (`docs/architecture.md` § 10.6) are:
@@ -160,6 +169,12 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | `perf.breakdown` | bool, true | the backends' `perf::Breakdown` timers (`final.timings.breakdown`); false: no timers, components 0 but `other_ms` |
 | `perf.sync_segments` | bool, false | a `Finish` on CQ0 after every segment: exact per-kind device times and pure readback transfers, the `perf_layers` diag; slows decode, diagnosis only (warning `perf_sync_segments`) |
 | `perf.layer_events` | bool, false | the Step Thread's events per layer and step (`perf::Event`: L1 landed → picks, split, Cold job start, L2, B_L enqueued, wait, the pool's first task and end, L3, A_{L+1} enqueued), the `perf_events` diag; costs ≈ 12 clock reads a layer (`docs/PERF.md` § Overlap gap) |
+| `prompt_cache.host.mib` | `"auto"` or int in [0, 2^44) (MiB), `"auto"` | the Prompt Cache's host Tier capacity (§ Prompt Cache): the device backend's step `memory` sizes `"auto"` from the ledger's slack, `--fake-backend` takes 4 GiB; 0 turns the Prompt Cache off |
+| `prompt_cache.ttl` | int ≥ 1 (s), 259200 | `RetentionConfig::ttl_s`: the sliding TTL of an Entry whose request gave no `cache.ttl_s` |
+| `prompt_cache.orphan_ttl` | int ≥ 0 (s), 600 | `RetentionConfig::orphan_ttl_s`: how long an object no Entry names stays |
+| `prompt_cache.min_tokens` | int ≥ 0, 1024 | `RetentionConfig::min_tokens`: a generate with fewer prompt tokens stores nothing |
+| `prompt_cache.salt` | string, `""` | part of the namespace `ns`: a different salt shares no object |
+| `prompt_cache.reproducible` | bool, false | in Reproducible Mode the Prompt Cache is off unless this is true (warning `prompt_cache_reproducible`) |
 
 The `fake.*` keys, only with `--fake-backend` (`FakeBackend`, `src/engine/fake_backend.cpp`). Each prefill chunk and each `window` call (one 32-row step, whatever its rows and sessions) is one step, numbered from 0 over the process's lifetime.
 

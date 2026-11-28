@@ -82,6 +82,7 @@ public:
     std::vector<std::filesystem::path> get_paths(std::string_view key) const;  // a path_list key, as given
     std::optional<std::uint64_t> cache_budget_mib() const;                     // nullopt: "auto"
     std::optional<std::uint64_t> memory_cap_mib() const;                       // nullopt: "auto"
+    std::optional<std::uint64_t> prompt_cache_host_mib() const;                // nullopt: "auto"
     const nlohmann::json& value(std::string_view key) const;
     Source source(std::string_view key) const;
     const placement::Config& placement() const;              // parse_config of the placement.* keys, nested
@@ -116,6 +117,10 @@ private:
     std::map<std::string, Entry, std::less<>> entries_;
     placement::Config placement_;
 };
+
+// The Prompt Cache's host Tier is asked for (prompt_cache.host.mib not 0) and Reproducible Mode allows it (off there
+// unless prompt_cache.reproducible). Without an SSD directory this is the Prompt Cache's on state.
+bool prompt_cache_wanted(const Config&);
 
 inline constexpr int kSkipLayers = 40;  // moe.skip.layer_thresholds' layers: the model's Backbone layers
 

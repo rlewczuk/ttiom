@@ -52,6 +52,15 @@ std::string bytes_text(std::uint64_t b) { return std::to_string(b) + " B"; }
 
 }  // namespace
 
+const char* prompt_cache_source_name(PromptCacheSource s) {
+    switch (s) {
+        case PromptCacheSource::set: return "set";
+        case PromptCacheSource::slack: return "slack";
+        case PromptCacheSource::host_cache: return "host_cache";
+    }
+    return "?";
+}
+
 const char* cap_source_name(CapSource s) {
     switch (s) {
         case CapSource::rlimit_memlock: return "rlimit_memlock";
@@ -138,6 +147,7 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
         {"promotion_staging", in.promotion_staging_bytes, "anonymous"},
         {"startup_transient", 0, "anonymous"},  // freed before the Host Cache region is mapped (§ 10.3 decision 7)
         {"session_state", kSessionBytes * S + kSessionTokenBytes * S * C, "anonymous"},
+        {"prompt_cache_host", in.prompt_cache_bytes, "anonymous"},
         {"ttmetal_sysmem", kTtmetalSysmem, "hugetlb"},
         {"ttmetal_libraries", kTtmetalLibraries, "page_cache"},
         {"page_tables", 0, "kernel"},
@@ -146,6 +156,9 @@ MemoryLedger split_memory(const LedgerInputs& in, const placement::UsageProfile&
         {"host_cache_metadata", std::uint64_t{in.layers} * in.experts * kMetadataPerExpert, "anonymous"},
         {"host_form_scratch", in.host_form_scratch, "anonymous"},
     };
+    if (in.prompt_cache_bytes == 0) {
+        std::erase_if(l.entries, [](const LedgerEntry& e) { return e.name == "prompt_cache_host"; });
+    }
     std::uint64_t others = 0;
     for (const LedgerEntry& e : l.entries) {
         others += e.bytes;
@@ -227,6 +240,35 @@ MemoryLedger resolve_sweep(
         return split_at(sweep);
     } catch (const LedgerFailure&) {
         return without;  // a cap that starts without sweeps still starts
+    }
+}
+
+PromptCacheLedger resolve_prompt_cache(
+    std::optional<std::uint64_t> mib,
+    bool ssd,
+    LedgerInputs in,
+    const placement::UsageProfile& profile,
+    const MemoryLedger& without) {
+    constexpr std::uint64_t kMiB = 1ULL << 20;
+    PromptCacheHost host;
+    if (mib) {
+        host = {.bytes = *mib * kMiB, .source = PromptCacheSource::set};
+    } else {
+        const std::uint64_t fallback = (ssd ? 2 : 4) * kGiB;
+        const std::uint64_t slack = without.host.bytes - std::min(without.region, without.host.bytes);
+        host = slack >= fallback + kGiB
+                   ? PromptCacheHost{.bytes = (slack - kGiB) / kMiB * kMiB, .source = PromptCacheSource::slack}
+                   : PromptCacheHost{.bytes = fallback, .source = PromptCacheSource::host_cache};
+    }
+    in.prompt_cache_bytes = host.bytes;
+    if (mib) {
+        return {.ledger = split_memory(in, profile), .host = host};
+    }
+    try {
+        return {.ledger = split_memory(in, profile), .host = host};
+    } catch (const LedgerFailure&) {
+        // As resolve_sweep's: a cap that starts without the entry still starts, with the Prompt Cache off.
+        return {.ledger = without, .host = {.bytes = 0, .source = host.source}};
     }
 }
 

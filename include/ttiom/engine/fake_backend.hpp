@@ -66,6 +66,7 @@ struct FakeRecord {
     std::vector<FakeSample> samples;
     std::vector<FakeReset> reset_log;
     std::vector<FakeRestore> restore_log;  // a restore at 0 is also a reset
+    std::uint64_t kv_reads = 0;            // read_rows and read_point calls
 };
 
 class KvReach;  // src/engine/kv_reach.hpp
@@ -80,7 +81,9 @@ class KvReach;  // src/engine/kv_reach.hpp
 // Its KV I/O (006-CACHE/KV-IO spec § FakeBackend) has the device's sources and ring, every row and state 16 B
 // [d, splitmix64(d ⊕ tag)] generated from the Session's digests; write_rows checks each row's form and restore their
 // agreement (std::logic_error "FakeBackend::write_rows: …" / "FakeBackend::restore: …"); a KvReach with S =
-// 128 + max(32, chunk_tokens) and no lag limits read_point and an in-place restore as the device's ring would.
+// 128 + max(32, chunk_tokens) and no lag limits read_point and an in-place restore as the device's ring would. Its
+// Prompt Cache host Tier is prompt_cache.host.mib, "auto" the fallback of 4 GiB (source host_cache), 0 when
+// prompt_cache_wanted is false; kv_identity "fake\nfake.salt=<n>".
 class FakeBackend final : public Backend {
 public:
     FakeBackend(const Config&, Notices&);
@@ -182,6 +185,9 @@ private:
     std::int64_t max_context_;
     std::int32_t sessions_;
     bool profile_writes_;
+    // The Prompt Cache's host Tier (no ledger): prompt_cache.host.mib, "auto" 4 GiB from the "Host Cache"; 0 when off.
+    std::uint64_t prompt_cache_bytes_;
+    const char* prompt_cache_source_;
 
     // Step Thread state.
     std::vector<Sequence> seqs_;

@@ -133,6 +133,22 @@ const std::vector<KeyDef>& engine_keys() {
         {"perf.breakdown", Kind::boolean, true},
         {"perf.sync_segments", Kind::boolean, false},
         {"perf.layer_events", Kind::boolean, false},
+        // The Prompt Cache (006-CACHE/ENGINE-SAVE; docs/engine.md § Prompt Cache): durations in whole seconds.
+        {"prompt_cache.host.mib",
+         Kind::budget,
+         "auto",
+         0,
+         int32_max,
+         {},
+         false,
+         [](std::int64_t mib) -> const char* {
+             return mib >= (std::int64_t{1} << 44) ? "must be below 2^44 (its bytes fit 64 bits)" : nullptr;
+         }},
+        {"prompt_cache.ttl", Kind::integer, 259200, 1},
+        {"prompt_cache.orphan_ttl", Kind::integer, 600, 0},
+        {"prompt_cache.min_tokens", Kind::integer, 1024, 0},
+        {"prompt_cache.salt", Kind::string, ""},
+        {"prompt_cache.reproducible", Kind::boolean, false},
     };
     return keys;
 }
@@ -374,6 +390,13 @@ std::string check_value(const KeyDef& def, json& raw) {
             }
             if (raw.is_number_unsigned() ? raw.get<std::uint64_t>() >= static_cast<std::uint64_t>(def.min)
                                          : raw.is_number_integer() && raw.get<std::int64_t>() >= def.min) {
+                if (def.check != nullptr) {
+                    constexpr std::int64_t top = std::numeric_limits<std::int64_t>::max();
+                    const bool huge = raw.get<std::uint64_t>() > static_cast<std::uint64_t>(top);
+                    if (const char* why = def.check(huge ? top : raw.get<std::int64_t>())) {
+                        return why;
+                    }
+                }
                 return "";
             }
             return "must be \"auto\" or an integer >= " + std::to_string(def.min);
@@ -866,6 +889,14 @@ std::optional<std::uint64_t> Config::budget(std::string_view key, const char* ge
 std::optional<std::uint64_t> Config::cache_budget_mib() const { return budget("cache.budget_mib", "cache_budget_mib"); }
 
 std::optional<std::uint64_t> Config::memory_cap_mib() const { return budget("memory.cap_mib", "memory_cap_mib"); }
+
+std::optional<std::uint64_t> Config::prompt_cache_host_mib() const {
+    return budget("prompt_cache.host.mib", "prompt_cache_host_mib");
+}
+
+bool prompt_cache_wanted(const Config& c) {
+    return c.prompt_cache_host_mib() != 0u && (!c.get_bool("reproducible") || c.get_bool("prompt_cache.reproducible"));
+}
 
 const json& Config::value(std::string_view key) const { return entry(key, "value").value; }
 

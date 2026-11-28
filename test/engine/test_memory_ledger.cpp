@@ -7,6 +7,7 @@
 
 #include <sys/resource.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
@@ -423,5 +424,77 @@ TEST_SUITE("memory") {
             CHECK(l.host.bytes == floors);
             CHECK_THROWS_AS(resolve_sweep(32'768, in, mxfp4_scratch, shipped(), true), LedgerFailure);
         }
+    }
+
+    TEST_CASE("resolve_prompt_cache: \"auto\" takes the slack less 1 GiB, else the fallback from the Host Cache") {
+        constexpr std::uint64_t kMiB = 1ULL << 20;
+        const auto entry_of = [](const MemoryLedger& l) { return by_name(l).at("prompt_cache_host"); };
+        SUBCASE("case A, IQ2_XS: 14,368 MiB of slack, the region unchanged") {
+            LedgerInputs in = column_a();
+            in.slot_bytes = iq2xs_slots();
+            in.reserve_floor = 17;
+            const MemoryLedger without = split_memory(in, shipped());
+            CHECK(without.host.bytes - without.region == 16'140'476'416);
+            const auto [l, host] = resolve_prompt_cache(std::nullopt, false, in, shipped(), without);
+            CHECK(host.bytes == 14'368 * kMiB);
+            CHECK(host.source == PromptCacheSource::slack);
+            CHECK(entry_of(l) == 14'368 * kMiB);
+            CHECK(l.region == without.region);
+            CHECK(total(l) == kCap);
+            // Right after the per-Session host state (§ 10.8's table).
+            const auto at = std::find_if(
+                l.entries.begin(), l.entries.end(), [](const LedgerEntry& e) { return e.name == "session_state"; });
+            REQUIRE(at + 1 != l.entries.end());
+            CHECK((at + 1)->name == "prompt_cache_host");
+            CHECK((at + 1)->kind == "anonymous");
+            const nlohmann::json event = l.event();
+            CHECK(std::any_of(event["entries"].begin(), event["entries"].end(), [](const nlohmann::json& e) {
+                return e["name"] == "prompt_cache_host" && e["bytes"] == 14'368 * kMiB;
+            }));
+        }
+        SUBCASE("a region that fills the Host Cache: 4,096 MiB from it, 2,048 MiB with SSD directories") {
+            const LedgerInputs in = mxfp4_at(64 * kGiB);
+            const MemoryLedger without = split_memory(in, shipped());
+            for (const auto& [ssd, mib] : {std::pair{false, 4'096ULL}, std::pair{true, 2'048ULL}}) {
+                CAPTURE(ssd);
+                const auto [l, host] = resolve_prompt_cache(std::nullopt, ssd, in, shipped(), without);
+                CHECK(host.bytes == mib * kMiB);
+                CHECK(host.source == PromptCacheSource::host_cache);
+                CHECK(entry_of(l) == mib * kMiB);
+                CHECK(without.host.bytes - l.host.bytes >= mib * kMiB * 512 / 513);
+                CHECK(l.region < without.region);
+                CHECK(total(l) == 64 * kGiB);
+            }
+        }
+        SUBCASE("a set value: that many MiB, source set; one the cap cannot hold fails") {
+            const LedgerInputs in = mxfp4_at(64 * kGiB);
+            const MemoryLedger without = split_memory(in, shipped());
+            const auto [l, host] = resolve_prompt_cache(1'024, false, in, shipped(), without);
+            CHECK(host.bytes == 1'024 * kMiB);
+            CHECK(host.source == PromptCacheSource::set);
+            CHECK(entry_of(l) == 1'024 * kMiB);
+            CHECK_THROWS_AS(resolve_prompt_cache(64 * 1'024, false, in, shipped(), without), LedgerFailure);
+        }
+        SUBCASE("a Host Cache 1 GiB above its floors: \"auto\" keeps the split without the entry, off; a set N fails") {
+            LedgerInputs in = mxfp4_at(64 * kGiB);
+            const std::uint64_t floors = 17 * kMxfp4Slot;
+            in.cap = others_but_page_tables(in) + ((floors + kGiB) * 513 + 511) / 512;
+            const MemoryLedger without = split_memory(in, shipped());
+            REQUIRE(without.host.bytes >= floors);
+            REQUIRE(without.host.bytes < floors + 4 * kGiB);
+            const auto [l, host] = resolve_prompt_cache(std::nullopt, false, in, shipped(), without);
+            CHECK(host.bytes == 0);
+            CHECK(host.source == PromptCacheSource::host_cache);
+            CHECK_FALSE(by_name(l).contains("prompt_cache_host"));
+            CHECK(l.event() == without.event());
+            CHECK_THROWS_AS(resolve_prompt_cache(4'096, false, in, shipped(), without), LedgerFailure);
+        }
+        SUBCASE("no entry without prompt_cache_bytes") {
+            const MemoryLedger l = split_memory(column_a(), shipped());
+            CHECK_FALSE(by_name(l).contains("prompt_cache_host"));
+        }
+        CHECK(std::string(prompt_cache_source_name(PromptCacheSource::host_cache)) == "host_cache");
+        CHECK(std::string(prompt_cache_source_name(PromptCacheSource::slack)) == "slack");
+        CHECK(std::string(prompt_cache_source_name(PromptCacheSource::set)) == "set");
     }
 }

@@ -15,6 +15,7 @@ add_executable(test_engine
         test_engine_protocol.cpp
         test_engine_grammar.cpp
         test_engine_kv.cpp
+        test_engine_prompt_cache.cpp
         test_engine_requests.cpp
         test_engine_score.cpp
         test_engine_sessions.cpp
@@ -29,6 +30,7 @@ add_executable(test_engine
         support/batch_run.hpp
         support/engine_harness.hpp
         support/forwarding.hpp
+        support/poll.hpp
         support/grammar.hpp
         support/strict.hpp
         support/passage.hpp
@@ -50,6 +52,7 @@ target_link_libraries(test_engine
         libttiom
         ttiom_engine_passkey
         ttiom_grammar
+        ttiom_prompt_cache
 )
 
 # The build-info case runs git in the source tree and checks the version against the project's; the process cases
@@ -74,6 +77,7 @@ ttiom_add_test(NAME host_engine_grammar COMMAND test_engine --test-suite=grammar
 ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LABEL host)
 # The Backend's KV I/O seam (006-CACHE/KV-IO/KV-SEAM): sizes, KvReach, FakeBackend's KV I/O, TimedBackend.
 ttiom_add_test(NAME host_engine_kv COMMAND test_engine --test-suite=kv LABEL host)
+ttiom_add_test(NAME host_engine_prompt_cache COMMAND test_engine --test-suite=prompt_cache LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
 # Its make_backend cases open the loader fixtures' Model Directories.
 set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)

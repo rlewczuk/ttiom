@@ -71,7 +71,11 @@ struct EntryState : Entry {
     }
 };
 
-bool named_id(std::string_view id) { return !id.empty() && id.size() <= 256 && id.front() != '~'; }
+// At most 256 code points (protocol's str(1–256)): UTF-8 lead bytes counted, continuation bytes skipped.
+bool named_id(std::string_view id) {
+    const auto points = std::count_if(id.begin(), id.end(), [](char c) { return (c & 0xC0) != 0x80; });
+    return !id.empty() && points <= 256 && id.front() != '~';
+}
 
 double system_now() {
     return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();

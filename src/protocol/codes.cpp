@@ -26,7 +26,7 @@ constexpr std::array<std::string_view, 11> error_names{
     "unsupported_grammar",
     "unknown_entry",
     "unknown"};
-constexpr std::array<std::string_view, 12> warning_names{
+constexpr std::array<std::string_view, 15> warning_names{
     "promotion_failed",
     "host_load_failed",
     "reader_cpus_ignored",
@@ -38,6 +38,9 @@ constexpr std::array<std::string_view, 12> warning_names{
     "unknown_cancel",
     "skip_inactive",
     "grammar_pruned",
+    "prompt_cache_reproducible",
+    "prompt_cache_save_failed",
+    "prompt_cache_evict_explicit",
     "unknown"};
 
 template <class E, std::size_t N>

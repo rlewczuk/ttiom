@@ -124,6 +124,25 @@ TEST_CASE("commit: malformed Turns throw, a Policy that stores nothing makes com
     CHECK(none.stats().used_bytes[0] == 0);
 }
 
+TEST_CASE("commit: an Entry name is up to 256 code points, whatever its bytes") {
+    Clock clock;
+    Store s(test_ns(), config(clock));
+    const Chain c(test_ns(), ids(16));
+    std::string cjk;
+    for (int i = 0; i < 100; ++i) {
+        cjk += "\u6f22";  // 3 bytes in UTF-8: 300 bytes in all
+    }
+    CHECK(save(s, c, cjk, {16}).id == cjk);
+    CHECK(s.fork(cjk + "-fork", cjk, {}) == Status::ok);
+    CHECK(s.set_ttl(cjk, {.mode = Ttl::fixed, .seconds = 60}) == Status::ok);
+    std::string long_name;
+    for (int i = 0; i < 257; ++i) {
+        long_name += "\u00e9";  // 2 bytes each
+    }
+    CHECK_THROWS_AS(s.commit(Turn{.id = long_name, .chain = &c}), std::invalid_argument);
+    CHECK(s.fork(long_name, cjk, {}) == Status::invalid);
+}
+
 TEST_CASE("commit: an anonymous Turn continues the Entry whose last prompt prefixes it") {
     Clock clock;
     Store s(test_ns(), config(clock));

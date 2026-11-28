@@ -116,6 +116,8 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     max_context_(config.get_int("context_length")),
     sessions_(static_cast<std::int32_t>(config.get_int("sessions"))),
     profile_writes_(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
+    prompt_cache_bytes_(!prompt_cache_wanted(config) ? 0 : config.prompt_cache_host_mib().value_or(4096) << 20),
+    prompt_cache_source_(config.prompt_cache_host_mib() ? "set" : "host_cache"),
     seqs_(static_cast<std::size_t>(sessions_)),
     breakdown_(perf::Breakdown::Options{
         .timed = config.get_bool("perf.breakdown"),
@@ -182,7 +184,10 @@ ModelInfo FakeBackend::info() const {
         .cache_slots = 0,
         .sessions = sessions_,
         .chunk_tokens = static_cast<std::int64_t>(chunk_),
-        .sweep_tokens = static_cast<std::int64_t>(sweep_)};
+        .sweep_tokens = static_cast<std::int64_t>(sweep_),
+        .kv_identity = "fake\nfake.salt=" + std::to_string(salt_),
+        .prompt_cache_host_bytes = prompt_cache_bytes_,
+        .prompt_cache_host_source = prompt_cache_bytes_ == 0 ? "" : prompt_cache_source_};
 }
 
 void FakeBackend::load_initial_experts(bool wait) {
@@ -547,6 +552,10 @@ void FakeBackend::read_rows(std::int32_t session, std::int64_t first, std::int64
     const Sequence& s = seq(session);
     check_rows("read_rows", first, end, s.position, out.size(), first < end ? rows_bytes(kv_layout(), first, end) : 0);
     check_not_written(s, "read_rows");
+    {
+        const std::lock_guard lock(mutex_);
+        ++record_.kv_reads;
+    }
     std::size_t at = 0;
     for (const KvSrc& k : kSources) {
         for (const RowKind kind : {RowKind::kv, RowKind::key}) {
@@ -613,6 +622,10 @@ void FakeBackend::read_point(std::int32_t session, std::int64_t R, std::span<std
             "FakeBackend::read_point: " + std::to_string(out.size()) + " bytes, not " + std::to_string(want));
     }
     check_not_written(s, "read_point");
+    {
+        const std::lock_guard lock(mutex_);
+        ++record_.kv_reads;
+    }
     std::size_t at = 0;
     for (std::int32_t layer = 0; layer < kRingLayers; ++layer) {
         for (std::int64_t q = R - kRingPositions; q < R; ++q) {

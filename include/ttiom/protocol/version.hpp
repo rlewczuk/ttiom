@@ -48,6 +48,9 @@ enum class WarningCode : std::uint8_t {
     unknown_cancel,
     skip_inactive,
     grammar_pruned,
+    prompt_cache_reproducible,
+    prompt_cache_save_failed,
+    prompt_cache_evict_explicit,
     unknown
 };
 // Never a string on the wire: fatal_code() is its conversion, and name() gives "ok" or the fatal code's name.

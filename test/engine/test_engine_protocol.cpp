@@ -810,8 +810,9 @@ const json off_stats = json::parse(R"({"enabled":false,"ns":null,
 }  // namespace
 
 TEST_SUITE("protocol") {
+    // PROTOCOL's off state (006-CACHE/PROTOCOL spec § Engine): run with the Prompt Cache off, prompt_cache.host.mib=0.
     TEST_CASE("cache commands before ready: a final bad_request each, with its stderr error") {
-        EngineHarness h;
+        EngineHarness h({"prompt_cache.host.mib=0"});
         h.engine().start_input();  // the reader alone: run() not called
         for (const json& c : commands()) {
             h.send(c);
@@ -830,7 +831,7 @@ TEST_SUITE("protocol") {
     }
 
     TEST_CASE("cache commands after ready: stats off, unknown_entry for the other four, no stderr error") {
-        EngineHarness h({"context_length=64"});
+        EngineHarness h({"context_length=64", "prompt_cache.host.mib=0"});
         Lines lines = commands();
         lines.push_back(command("cache.put", "k-from", {{"entry", "x"}, {"from", "nope"}}));
         h.start();
@@ -865,7 +866,7 @@ TEST_SUITE("protocol") {
     }
 
     TEST_CASE("a cache command during a step: its final first, its id free again at once; a live id is stderr only") {
-        EngineHarness h({"fake.step_ms=300"});
+        EngineHarness h({"fake.step_ms=300", "prompt_cache.host.mib=0"});
         h.start();
         h.send(gen("g", {{"text", "hi"}, {"max_tokens", 1}}));
         REQUIRE(poll([&] { return h.fake().record().steps >= 1; }));  // inside g's first step
@@ -890,7 +891,7 @@ TEST_SUITE("protocol") {
     }
 
     TEST_CASE("a generate with cache is served as one without") {
-        EngineHarness h;
+        EngineHarness h({"prompt_cache.host.mib=0"});
         const json fields{{"tokens", tokens(6)}, {"max_tokens", 4}, {"temperature", 0}};
         json with = gen("with", fields);
         with["cache"] = {
@@ -920,7 +921,7 @@ TEST_SUITE("protocol") {
     }
 
     TEST_CASE("progress carries the Session's index, every final cached_tokens 0, ready no prompt_cache") {
-        EngineHarness h({"sessions=2", "fake.step_ms=20"});
+        EngineHarness h({"sessions=2", "fake.step_ms=20", "prompt_cache.host.mib=0"});
         serve(
             h,
             {gen("a", {{"text", "hello"}, {"max_tokens", 3}}),

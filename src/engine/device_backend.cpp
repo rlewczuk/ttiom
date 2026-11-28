@@ -130,7 +130,21 @@ DeviceParams device_params(const Config& c) {
     p.breakdown = c.get_bool("perf.breakdown");
     p.sync_segments = c.get_bool("perf.sync_segments");
     p.layer_events = c.get_bool("perf.layer_events");
+    p.prompt_cache = prompt_cache_wanted(c);
+    p.prompt_cache_mib = c.prompt_cache_host_mib();
     return p;
+}
+
+std::string kv_identity(const nlohmann::json& manifest, host::FormKind form) {
+    std::string out;
+    for (const auto& f : manifest.at("files")) {
+        const std::string role = f.at("role").get<std::string>();
+        if (role == "device-pack" || role == "coded-pack" || role == "engram" ||
+            (role == "host-pack" && form == host::FormKind::iq2_xs)) {
+            out += f.at("name").get<std::string>() + ":" + f.at("checksum").get<std::string>() + "\n";
+        }
+    }
+    return out + "host.form=" + (form == host::FormKind::mxfp4 ? "mxfp4" : "iq2_xs");
 }
 
 int resolve_stream_slots(std::optional<int> explicit_slots, int lanes, int workers) {
@@ -710,7 +724,11 @@ private:
                 .sessions = p_.dense.sessions,
                 .chunk_tokens = p_.dense.chunk_tokens,
                 .sweep_tokens = dense::sweep_rows(p_.dense),
-                .layer_skip_tail = layer_skip_tail_};
+                .layer_skip_tail = layer_skip_tail_,
+                .kv_identity = kv_identity(dir_->manifest(), p_.host_form),
+                .prompt_cache_host_bytes = prompt_cache_host_.bytes,
+                .prompt_cache_host_source =
+                    prompt_cache_host_.bytes == 0 ? "" : prompt_cache_source_name(prompt_cache_host_.source)};
         });
     }
 
@@ -746,6 +764,14 @@ private:
                 p_.stream_slots,
                 reader_->lanes(static_cast<reader::Pack>(form_->locate(0, 0).file)),
                 static_cast<int>(p_.pool.cpus.size()));
+            if (p_.prompt_cache) {  // after the sweep, whose "auto" decision is made without the entry
+                LedgerInputs in = ledger_inputs(p_, cap, source, model_dir(), *form_, *reader_);
+                in.sweep_tokens = ledger_.sweep_tokens;
+                in.host_form_scratch = form_->scratch_bytes(std::max(in.chunk_tokens, ledger_.sweep_tokens));
+                auto [l, host] = resolve_prompt_cache(p_.prompt_cache_mib, false, in, *profile_, ledger_);
+                ledger_ = std::move(l);
+                prompt_cache_host_ = host;
+            }
         } catch (const LedgerFailure& f) {
             notices_.memory_ledger(f.ledger.event());
             throw DeviceError(f.what());  // already "memory: cap …"
@@ -962,6 +988,7 @@ private:
     std::optional<ModelDir> dir_;
     std::unique_ptr<host::HostForm> form_;  // refers into dir_
     MemoryLedger ledger_;                   // MoeStep's Host Cache takes its classes from ledger_.host
+    PromptCacheHost prompt_cache_host_;     // bytes 0: the Prompt Cache is off
     std::atomic<bool> closing_{false};      // set first in close(): a late host_cache_loaded is dropped
     std::unique_ptr<TokenizerCodec> codec_;
     std::unique_ptr<host::ThreadPool> pool_;

@@ -20,6 +20,8 @@ target_sources(libttiom
         generate.cpp
         memory_ledger.cpp
         memory_ledger.hpp
+        prompt_cache.cpp
+        prompt_cache.hpp
         prompt_check.cpp
         prompt_check.hpp
         events.cpp
@@ -51,3 +53,6 @@ add_custom_target(ttiom_build_info ALL
     VERBATIM
 )
 add_dependencies(libttiom ttiom_build_info)
+
+# The Prompt Cache's store (prompt_cache.cpp); Engine::prompt_cache() hands tests a forward-declared view of it.
+target_link_libraries(libttiom PRIVATE ttiom_prompt_cache)

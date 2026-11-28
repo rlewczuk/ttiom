@@ -41,8 +41,9 @@ struct LedgerInputs {  // all plain numbers; the last three keep their defaults 
     // The Host Form's kernel scratch a row that the prefill-window slope holds at R (IQ2_XS 21,912 B; MXFP4 0, whose
     // scratch is in host_form_scratch): the prefill-sweep entry counts it for the sweep's rows past R.
     std::uint64_t sweep_row_scratch = 0;
-    std::uint32_t reserve_floor = 0;      // reader lanes + CPU workers
-    bool copies_feed_promotions = false;  // HostForm::slots_hold_coded_form(); into MemoryLedger::host
+    std::uint32_t reserve_floor = 0;       // reader lanes + CPU workers
+    bool copies_feed_promotions = false;   // HostForm::slots_hold_coded_form(); into MemoryLedger::host
+    std::uint64_t prompt_cache_bytes = 0;  // the Prompt Cache's host Tier; 0: no entry
 };
 
 struct LedgerEntry {
@@ -84,6 +85,30 @@ MemoryLedger resolve_sweep(
     const std::function<std::uint64_t(int)>& scratch_bytes,
     const placement::UsageProfile&,
     bool sweeps_run);
+
+// The Prompt Cache's host Tier (docs/architecture.md § 10.8): its bytes and where they came from.
+enum class PromptCacheSource : std::uint8_t { set, slack, host_cache };
+const char* prompt_cache_source_name(PromptCacheSource);
+struct PromptCacheHost {
+    std::uint64_t bytes = 0;
+    PromptCacheSource source = PromptCacheSource::set;
+};
+struct PromptCacheLedger {
+    MemoryLedger ledger;
+    PromptCacheHost host;
+};
+
+// prompt_cache.host.mib at step memory, after resolve_sweep (`in` with its sweep and scratch, `without` its split): a
+// set N (`mib`) is N MiB, `set`, its failed split LedgerFailure; "auto" (nullopt) takes the slack, `without`'s Host
+// Cache less its region: ⌊(slack − 1 GiB) / MiB⌋ MiB, `slack`, when the slack is at least the fallback + 1 GiB; else
+// the fallback, `host_cache` (4 GiB, 2 GiB with SSD directories), taken from the Host Cache. Then split with it; under
+// "auto" a split that fails keeps `without` with bytes 0 (the Prompt Cache off for the run).
+PromptCacheLedger resolve_prompt_cache(
+    std::optional<std::uint64_t> mib,
+    bool ssd,
+    LedgerInputs in,
+    const placement::UsageProfile&,
+    const MemoryLedger& without);
 
 const char* cap_source_name(CapSource);
 

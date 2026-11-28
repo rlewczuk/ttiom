@@ -61,6 +61,8 @@ struct DeviceParams {
     bool layer_events = false;   // perf.layer_events
     // host.form: the form of step host_form (open_host_form)
     host::FormKind host_form = host::FormKind::iq2_xs;
+    bool prompt_cache = false;                      // prompt_cache_wanted: step memory adds the host Tier's entry
+    std::optional<std::uint64_t> prompt_cache_mib;  // prompt_cache.host.mib; nullopt: "auto"
     // dense.breakdown, engram.breakdown and moe.breakdown stay null here: the backend points them at its own.
 };
 
@@ -99,6 +101,11 @@ std::unique_ptr<host::ThreadPool> make_cold_pool(const host::ThreadPoolOptions&)
 // Step reader's diag (docs/engine.md § Startup): {"reader": {"choice", "drives": [{disk, model, depth, rate_bps,
 // card_links, packs, engram, copies}]}}; a drive's copies are the Replicas' copies on its disk.
 nlohmann::json reader_diag(const reader::Reader&, const reader::Replicas&, bool round_robin);
+
+// What the KV depends on (006-CACHE/ENGINE-SAVE spec § Namespace): `name:checksum` of each manifest file of role
+// device-pack, coded-pack, engram, and host-pack under iq2_xs, in manifest order, then `host.form=<form>`, joined by
+// '\n'. Pure.
+std::string kv_identity(const nlohmann::json& manifest, host::FormKind);
 
 // The device's KvLayout (006-CACHE/KV-IO spec § Byte layout): format 1, the table's KV sources (kv_io::sources) with
 // kv_io's row, ring and state sizes, so rows_bytes / point_bytes of it equal kv_io's. Pure.

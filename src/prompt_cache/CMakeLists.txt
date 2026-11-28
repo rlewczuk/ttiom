@@ -5,8 +5,10 @@
 add_library(ttiom_prompt_cache STATIC
         key.cpp
         key_detail.hpp
+        retention.cpp
         store.cpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/prompt_cache/key.hpp
+        ${PROJECT_SOURCE_DIR}/include/ttiom/prompt_cache/retention.hpp
         ${PROJECT_SOURCE_DIR}/include/ttiom/prompt_cache/store.hpp
 )
 

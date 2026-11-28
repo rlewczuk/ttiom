@@ -91,6 +91,7 @@ TEST_SUITE("cache_api_e2e") {
             }
         }
         CHECK(mark_at > 2000);
+        CHECK(e2["marks"] == json::array({mark_at}));  // marks and points agree
 
         json in3 = head;
         in3.push_back(assistant(std::string(200, 'y')));  // the subtask's summary

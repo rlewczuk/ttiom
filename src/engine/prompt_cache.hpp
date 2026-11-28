@@ -109,6 +109,7 @@ private:
         std::vector<std::int32_t> prompt;
         std::optional<prompt_cache::Chain> chain;  // the prompt's, while on
         std::vector<prompt_cache::Segment> segments;
+        std::vector<std::int64_t> marks;  // all of the request's marks, (0, P]; targets.marks only the ones to save
         std::vector<prompt_cache::NewObject> objects;
         std::vector<prompt_cache::PointRef> points;
         double snapshot_ms = 0;

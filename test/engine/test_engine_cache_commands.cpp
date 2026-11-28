@@ -218,17 +218,22 @@ struct Cache {
     }
     json get(const std::string& entry) { return result("cache.get", {{"entry", entry}}); }
 
-    // With history_end, the end-of-prompt Restore Point at that position (a tokens prompt: boundary b = position b).
+    // With history_end, the end-of-prompt Restore Point at that position (a tokens prompt: boundary b = position b);
+    // marks, the harness marks at those boundaries.
     static json generate_line(
         const std::string& id,
         const Ids& prompt,
         std::optional<std::string> entry,
         int max_tokens,
-        std::optional<std::int64_t> history_end = std::nullopt) {
+        std::optional<std::int64_t> history_end = std::nullopt,
+        const std::vector<std::int64_t>& marks = {}) {
         json g{{"type", "generate"}, {"id", id}, {"tokens", prompt}, {"max_tokens", max_tokens}, {"temperature", 0}};
         g["cache"] = entry ? json{{"entry", *entry}} : json::object();
         if (history_end) {
             g["cache"]["history_end"] = *history_end;
+        }
+        if (!marks.empty()) {
+            g["cache"]["marks"] = marks;
         }
         return g;
     }
@@ -237,9 +242,10 @@ struct Cache {
         const Ids& prompt,
         std::optional<std::string> entry,
         int max_tokens = 4,
-        std::optional<std::int64_t> history_end = std::nullopt) {
+        std::optional<std::int64_t> history_end = std::nullopt,
+        const std::vector<std::int64_t>& marks = {}) {
         const std::string i = id();
-        h.send(generate_line(i, prompt, std::move(entry), max_tokens, history_end));
+        h.send(generate_line(i, prompt, std::move(entry), max_tokens, history_end, marks));
         const json f = wait_final(i);
         Ids head = prompt;
         for (const json& t : of(h.out().lines(), "token", i)) {
@@ -395,6 +401,30 @@ TEST_SUITE("cache_commands") {
         const json stats = c.result("cache.stats");
         REQUIRE(stats.at("entries").size() == 3);
         check_shape(stats, stats_schema);
+    }
+
+    TEST_CASE("Marks: a turn restored past its mark keeps it in get's marks, at its mark point's position") {
+        Cache c;
+        const auto mark_points = [](const json& e) {
+            json out = json::array();
+            for (const json& q : e.at("points")) {
+                if (q.at("kind") == "mark") {
+                    out.push_back(q.at("position"));
+                }
+            }
+            return out;
+        };
+        const auto [head1, f1] = c.generate(prompt_ids(1600), "e", 4, std::nullopt, {700});
+        const json e1 = c.get("e");
+        CHECK(e1.at("marks") == json::array({700}));
+        CHECK(mark_points(e1) == json::array({700}));
+        // Turn 2 extends turn 1's context with the same mark, restoring past it.
+        const auto [head2, f2] = c.generate(concat(head1, prompt_ids(600, 1)), "e", 4, std::nullopt, {700});
+        CHECK(f2.at("cached_tokens").get<std::int64_t>() > 700);
+        const json e2 = c.get("e");
+        CAPTURE(e2.dump());
+        CHECK(e2.at("marks") == json::array({700}));
+        CHECK(mark_points(e2) == e2.at("marks"));
     }
 
     TEST_CASE("Sharing: get counts shared and own bytes, Blocks and points; stats lists both in name order") {

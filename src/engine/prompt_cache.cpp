@@ -188,6 +188,7 @@ CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t
     for (const pc::Segment& s : p.segments) {
         ends.push_back(s.end);
     }
+    p.marks = clean(marks, 0, P);
     t.marks = clean(std::move(marks), t.start, P);
     t.segments = clean(std::move(ends), t.start, P);
     return t;
@@ -442,8 +443,10 @@ PromptCache::End PromptCache::end(const Running& r) {
         .ttl = {},
         .points = p.points,
         .objects = std::move(p.objects)};
-    for (const std::int64_t m : p.targets.marks) {
-        turn.marks.push_back(static_cast<std::int32_t>(m));
+    for (const std::int64_t m : p.marks) {
+        if (m <= prompt) {  // a request cut short keeps only the marks inside its stored tokens
+            turn.marks.push_back(static_cast<std::int32_t>(m));
+        }
     }
     if (cache && cache->ttl_s) {
         turn.ttl = *cache->ttl_s ? pc::Ttl{.mode = pc::Ttl::fixed, .seconds = static_cast<double>(**cache->ttl_s)}

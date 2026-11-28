@@ -27,9 +27,11 @@
 #include <tt-metalium/mesh_device.hpp>
 
 #include "dense/cpu_mask.hpp"
+#include "dense/kv_io.hpp"
 #include "dense/layer_table.hpp"
 #include "dense/model_args.hpp"
 #include "engine/events.hpp"
+#include "engine/kv_reach.hpp"
 #include "memory_ledger.hpp"
 #include "moe/adapters.hpp"
 #include "ttiom/cache/expert_cache.hpp"
@@ -263,6 +265,23 @@ nlohmann::json reader_diag(const reader::Reader& r, const reader::Replicas& repl
     return {{"reader", {{"choice", round_robin ? "round_robin" : "expected"}, {"drives", std::move(drives)}}}};
 }
 
+KvLayout device_kv_layout(const dense::LayerTable& table) {
+    namespace kv_io = dense::kv_io;
+    KvLayout l{.format = 1};
+    for (const kv_io::Source& k : kv_io::sources(table)) {
+        l.sources.push_back(
+            {.layer = k.layer,
+             .ratio = k.ratio,
+             .kv_row_bytes = static_cast<std::uint32_t>(kv_io::kKvRowBytes),
+             .key_row_bytes = static_cast<std::uint32_t>(kv_io::kKeyRowBytes)});
+    }
+    l.ring_layers = table.num_layers();
+    l.ring_positions = kv_io::kRingPositions;
+    l.ring_row_bytes = static_cast<std::uint32_t>(kv_io::kKvRowBytes);
+    l.state_bytes = static_cast<std::uint32_t>(kv_io::kStateBytes);
+    return l;
+}
+
 namespace {
 
 class DeviceBackend final : public Backend {
@@ -304,13 +323,11 @@ public:
 
     void reset(std::int32_t session) override {
         check_session(session);
-        if (trace_ && (p_.profile.read_only || p_.profile.shipped_only)) {
-            trace_->flush();  // REQUESTS calls no save_profile() then, which flushes it otherwise
-        }
+        reset_host(session);
         stack_->reset(session);
         engram_->reset(session);  // at sessions = 1 what start_pos 0 does anyway
-        moe_->reset(session);
-        last_row_[static_cast<std::size_t>(session)] = -1;
+        reach_->reset(session);
+        written_[static_cast<std::size_t>(session)] = false;
     }
 
     std::int64_t position(std::int32_t session) const override {
@@ -321,6 +338,7 @@ public:
     void prefill(std::int32_t session, std::span<const std::int32_t> ids, std::size_t full_from) override {
         check_session(session);
         check_feed(session, ids, "prefill");
+        check_written(session, "prefill");
         if (ids.size() > static_cast<std::size_t>(dense::sweep_rows(p_.dense))) {
             throw std::invalid_argument(
                 "prefill: a chunk of " + std::to_string(ids.size()) + " ids, more than prefill.sweep_tokens " +
@@ -338,6 +356,7 @@ public:
                 .start_pos = stack_->position(),
                 .logits = dense::Logits::None,
                 .full_from = full_from});
+            reach_->fed(session, static_cast<std::int64_t>(ids.size()), full_from != 0);
             return;
         }
         const std::int64_t start = stack_->position(session);
@@ -356,6 +375,7 @@ public:
             .positions = std::span<const std::int64_t>(row_positions_).first(n),
             .modes = std::span<const dense::Mode>(row_modes_).first(n),
             .full_from = full_from});
+        reach_->fed(session, static_cast<std::int64_t>(n), full_from != 0);
         last_row_.fill(-1);
         last_row_[static_cast<std::size_t>(session)] = static_cast<int>(n) - 1;
     }
@@ -380,16 +400,19 @@ public:
         const std::span<const std::int32_t> ids = part.ids;
         const std::span<float> logits = part.logits;
         check_part(part);
+        check_written(part.session, "window");
         if (part.kind == PartKind::decode) {
             stack_->run(dense::Step{
                 .mode = dense::Mode::Decode,
                 .tokens = ids,
                 .start_pos = stack_->position(),
                 .logits = dense::Logits::None});
+            reach_->fed(part.session, static_cast<std::int64_t>(ids.size()), false);
             return;
         }
         stack_->run(dense::Step{
             .mode = dense::Mode::Score, .tokens = ids, .start_pos = stack_->position(), .logits = dense::Logits::All});
+        reach_->fed(part.session, static_cast<std::int64_t>(ids.size()), false);
         const std::span<const float> rows = stack_->logits();
         check_read_back(rows.size(), logits.size());
         std::copy(rows.begin(), rows.end(), logits.begin());
@@ -406,6 +429,7 @@ public:
                 throw std::invalid_argument("sample: one row at sessions = 1");
             }
             check_session(rows[0].session);
+            check_written(rows[0].session, "sample");
             out[0] = stack_->sample(dense_sampling(rows[0].sampling), rows[0].allowed);
             return;
         }
@@ -420,6 +444,7 @@ public:
                 throw std::invalid_argument("sample: two rows of session " + std::to_string(s));
             }
             seen |= 1U << s;
+            check_written(s, "sample");
             const int row = last_row_[static_cast<std::size_t>(s)];
             if (row < 0) {
                 throw std::logic_error("sample: session " + std::to_string(s) + " has no row in the last step");
@@ -482,6 +507,75 @@ public:
             .skipped_picks = m.skipped_picks,
             .substituted_picks = m.substituted_picks,
             .drives = std::move(drives)};
+    }
+
+    KvLayout kv_layout() const override { return kv_layout_; }
+
+    std::int64_t point_reach(std::int32_t s) const override {
+        check_session(s);
+        return reach_->point_reach(s);
+    }
+
+    void read_rows(std::int32_t s, std::int64_t first, std::int64_t end, std::span<std::byte> out) override {
+        check_session(s);
+        check_rows("read_rows", first, end, stack_->position(s), out.size());
+        check_written(s, "read_rows");
+        stack_->read_rows(s, first, end, out);
+    }
+
+    void write_rows(std::int32_t s, std::int64_t first, std::int64_t end, std::span<const std::byte> in) override {
+        check_session(s);
+        check_rows("write_rows", first, end, p_.dense.context_length, in.size());
+        stack_->write_rows(s, first, end, in);
+        written_[static_cast<std::size_t>(s)] = true;
+    }
+
+    void read_point(std::int32_t s, std::int64_t R, std::span<std::byte> out) override {
+        check_session(s);
+        reach_->check(s, R);
+        const std::size_t want = point_bytes(kv_layout_, R);
+        if (out.size() != want) {
+            throw std::invalid_argument(
+                "DeviceBackend::read_point: " + std::to_string(out.size()) + " bytes, not " + std::to_string(want));
+        }
+        check_written(s, "read_point");
+        stack_->read_point(
+            s, R, out, reach_->ring(s, R) == KvRing::chunk ? dense::KvRingSel::chunk : dense::KvRingSel::own);
+    }
+
+    // docs/architecture.md § 8.2.10 Restore: every check before any change; EngramStage::seed first among the effects,
+    // as the only one that can throw (std::out_of_range), then the Epic's steps 1, 2 and 4.
+    void restore(
+        std::int32_t s, std::int64_t R, std::span<const std::int32_t> tail, std::span<const std::byte> point) override {
+        check_session(s);
+        if (R < 0 || R >= p_.dense.context_length) {
+            throw std::invalid_argument(
+                "DeviceBackend::restore: R " + std::to_string(R) + " outside [0, " +
+                std::to_string(p_.dense.context_length) + ")");
+        }
+        if (static_cast<std::int64_t>(tail.size()) != std::min<std::int64_t>(3, R)) {
+            throw std::invalid_argument(
+                "DeviceBackend::restore: " + std::to_string(tail.size()) + " tail ids at R " + std::to_string(R));
+        }
+        if (!point.empty() && point.size() != point_bytes(kv_layout_, R)) {
+            throw std::invalid_argument(
+                "DeviceBackend::restore: a point of " + std::to_string(point.size()) + " bytes, not " +
+                std::to_string(point_bytes(kv_layout_, R)));
+        }
+        if (point.empty() && R != 0) {
+            reach_->check(s, R);
+        }
+        if (R == 0) {
+            reset(s);
+            return;
+        }
+        const dense::KvRingSel from =
+            point.empty() && reach_->ring(s, R) == KvRing::chunk ? dense::KvRingSel::chunk : dense::KvRingSel::own;
+        engram_->seed(s, R, tail);
+        reset_host(s);
+        stack_->restore(s, R, point, from);
+        reach_->restored(s, R, !point.empty());
+        written_[static_cast<std::size_t>(s)] = false;
     }
 
     bool save_profile() override {
@@ -565,6 +659,16 @@ private:
                                                    ", context_length=" + std::to_string(p_.dense.context_length) + ")"
                                              : std::string("layer_stack");
         at_step(stack_step, [&] { stack_ = dense::LayerStack::open(*device_, *dir_, p_.dense, *moe_, engram_.get()); });
+        at_step("kv_io", [&] {  // the stack's table, rebuilt for the KV sources, sizes and S (KV-BACKEND decision 1)
+            const dense::LayerTable table = dense::LayerTable::build(
+                dense::ModelArgs::parse(dir_->device_pack().metadata().get<std::string>("ttiom-pack.config.inference")),
+                p_.dense.context_length,
+                p_.dense.chunk_tokens,
+                p_.dense.sessions);
+            kv_layout_ = device_kv_layout(table);
+            reach_ = std::make_unique<KvReach>(
+                p_.dense.sessions, table.ring_slots(), layer_skip_tail_ != 0 ? layer_skip_tail_ - dense::kWindow : 0);
+        });
         const double kv_mib = static_cast<double>(stack_->memory().kv_all()) / static_cast<double>(1 << 20);
         std::array<std::uint32_t, kLayers> slots{};
         for (int l = 0; l < kLayers; ++l) {
@@ -717,6 +821,7 @@ private:
             }
             seen |= 1U << part.session;
             check_part(part);
+            check_written(part.session, "window");
             n += part.ids.size();
             score = score || part.kind == PartKind::score;
         }
@@ -749,6 +854,9 @@ private:
             .modes = std::span<const dense::Mode>(row_modes_).first(n),
             .logit_rows =
                 score ? std::span<const std::uint8_t>(logit_rows_).first(n) : std::span<const std::uint8_t>{}});
+        for (const Part& part : parts) {
+            reach_->fed(part.session, static_cast<std::int64_t>(part.ids.size()), false);
+        }
         if (!score) {
             return;
         }
@@ -762,6 +870,39 @@ private:
         for (const Part& part : parts) {
             std::copy_n(rows.begin() + static_cast<std::ptrdiff_t>(at), part.logits.size(), part.logits.begin());
             at += part.logits.size();
+        }
+    }
+
+    // reset's host side, also a restore's (006-CACHE/KV-IO spec § Restore step 1).
+    void reset_host(std::int32_t session) {
+        if (trace_ && (p_.profile.read_only || p_.profile.shipped_only)) {
+            trace_->flush();  // REQUESTS calls no save_profile() then, which flushes it otherwise
+        }
+        moe_->reset(session);
+        last_row_[static_cast<std::size_t>(session)] = -1;
+    }
+
+    // The write-then-restore rule (KV-BACKEND decision 3): after write_rows only write_rows, restore and reset.
+    void check_written(std::int32_t session, const char* call) const {
+        if (written_[static_cast<std::size_t>(session)]) {
+            throw std::logic_error(
+                std::string("DeviceBackend::") + call + ": session " + std::to_string(session) +
+                " has rows written since its last restore or reset");
+        }
+    }
+
+    void check_rows(
+        const char* call, std::int64_t first, std::int64_t end, std::int64_t limit, std::size_t bytes) const {
+        if (first < 0 || first % 2 != 0 || first >= end || end > limit) {
+            throw std::invalid_argument(
+                std::string("DeviceBackend::") + call + ": rows [" + std::to_string(first) + ", " +
+                std::to_string(end) + ") need an even first and first < end <= " + std::to_string(limit));
+        }
+        const std::size_t want = rows_bytes(kv_layout_, first, end);
+        if (bytes != want) {
+            throw std::invalid_argument(
+                std::string("DeviceBackend::") + call + ": " + std::to_string(bytes) + " bytes, not " +
+                std::to_string(want));
         }
     }
 
@@ -845,6 +986,9 @@ private:
     std::vector<std::uint8_t> logit_rows_;
     std::vector<dense::RowSample> samples_;
     std::array<int, dense::kMaxSessions> last_row_{};  // each Session's row in the last step, -1 if none
+    KvLayout kv_layout_;
+    std::unique_ptr<KvReach> reach_;                   // fed by every reset, prefill, window and restore
+    std::array<bool, dense::kMaxSessions> written_{};  // write_rows since the Session's last restore or reset
 };
 
 }  // namespace

@@ -887,7 +887,7 @@ With one Session the rings stay v1's (2,176 slots, no chunk ring), so 1 × 128K 
 - The 64-row stride puts every region of a TILE copy at a page in DRAM bank 0 (2 tile rows of 4 bfp8_b tiles = 8 pages), so a prefill chunk can read its Session's keys as a page view (8.2.3). It equals v1's ceil(C / r) for every `context_length` that is a multiple of 128.
 - With N = 1 the layout is v1's (2,176-slot rings, no chunk ring, compressed_base = L_g · 2,176, v1's row counts), so tables and tensors are v1's byte for byte.
 - **Largest tensor.** The {20..39} group at 32 × 64K (the largest context with 32 Sessions above the floor): `[1, 1, 2,243,072, 512]` bf16, 2,296,905,728 B, 287,113,216 B in each of the 8 banks of 4.27 GB; its largest list entry 2,243,071 fits u32 (and `write_rows`' u32 targets); the {20} TILE copy is `[1, 1, 2,097,184, 128]`. At 16 × 128K the group is 2,244,476,928 B. One interleaved buffer each, as in v1.
-- **`reset(session)`** writes that Session's compressor-state slots (kv 0, score −inf, as `reset_compressor_state`) and sets its position to 0. KV, index-key and TILE-copy rows stay: the visible counts and valid lengths hide them. Other Sessions are untouched. `reset()` is `reset(0)` (v1's meaning); a step whose Session row starts at position 0 resets that Session first, as v1's `start_pos` 0 does; this implicit reset counts as a `reset(session)` (it takes a MoE request number, 8.2.6).
+- **`reset(session)`** writes that Session's compressor-state slots (kv 0, score −inf, as `reset_compressor_state`) and sets its position to 0. KV, index-key and TILE-copy rows stay: the visible counts and valid lengths hide them. Other Sessions are untouched. `reset()` is `reset(0)` (v1's meaning); a step whose Session row starts at position 0 resets that Session first, as v1's `start_pos` 0 does; this implicit reset counts as a `reset(session)` (it takes a MoE request number, 8.2.6). A `restore(s, R)` does the same host side and slot reset, then sets position R and the point's ring (and state at odd R), § 8.2.10.
 - Rejected: **per-session tensors** (`[B, 1, T, D]` with `cache_batch_idx`). A scalar per call means one `sparse_sdpa` per Session and layer, and a trace holds a fixed count: 40 × 32 calls × 52.5 µs (E1) ≈ 67 ms per step at any load, the scorer and top-k likewise. Rejected for the TILE copy: keeping it in `Runtime::shared`, which has no Session.
 
 #### 8.2.3 Op decisions
@@ -933,7 +933,7 @@ struct Step {
 - **`check_step`'s new rules** (per-row fields set), each a `std::invalid_argument` before any device call:
   1. the four spans have `tokens.size()` entries (`logit_rows` may be empty);
   2. every session is in `[0, Config::sessions)`;
-  3. each Session's rows are contiguous, at consecutive positions, the first at that Session's `position(s)` or at 0 (a restart);
+  3. each Session's rows are contiguous, at consecutive positions, the first at that Session's `position(s)` or at 0 (a restart); a restore sets `position(s)` (§ 8.2.10);
   4. one mode per Session: Decode 1 row, Score ≤ 16, Prefill ≤ 32 in a step of several Sessions and ≤ `sweep_tokens` in a step of one (`chunk_tokens` without sweeps; over `chunk_tokens` it runs as a Prefill Sweep, § 3.2);
   5. more than 32 rows only with one Session (a prefill chunk, decision 3);
   6. every position + 1 ≤ `context_length`;
@@ -1073,7 +1073,18 @@ The `Backend` copies a Session's KV to and from plain host bytes, so the Prompt 
 4. Several Sessions, a window part (≤ 32 rows) of s ending at e: lo = max(lo, e − 160); readable from max(`e_c` − 1, e − 33) after a chunk ending at `e_c`.
 5. A skipped chunk (`full_from` = its rows) ending at e: lo and `lo_c` ≥ e + lag, since layer 20 + k is exact only from the first full row F + (k − 1) · 127: a point is readable from F + 2,413. A Prefill Sweep never skips.
 
-`FakeBackend` keeps the same rule with its own S and no lag, so the engine meets the device's limits in host tests. The restore order and the copy rates follow (006-CACHE/KV-IO/KV-BACKEND).
+`FakeBackend` keeps the same rule with its own S and no lag, so the engine meets the device's limits in host tests.
+
+**Restore** (`restore(s, R, tail, point)`, `DeviceBackend` and `FakeBackend` alike). Every check comes before any change: the Session, 0 ≤ R < `context_length`, `tail` of min(3, R) ids (the ids at R − 3 .. R − 1), `point` empty or `point_bytes(R)`, and, for an empty point (in place), R readable by the reach rule. R = 0 is `reset(s)`. Otherwise, in order:
+
+1. `EngramStage::seed(s, R, tail)`: the Engram Hasher's n-gram history at R. First, because it is the only effect that can throw (`std::out_of_range` for an id outside the token map, the Hasher unchanged).
+2. `reset`'s host side: the routing trace's flush rule, `MoeStep::reset(s)` (a new MoE request number, § 8.2.6), and no last row (`sample` throws until a row is fed).
+3. `LayerStack::restore(s, R, point, from)`: position R; the compressor slots reset (kept in place at odd R = p); a point goes into the own ring (and the state slots at odd R); in place from the chunk ring (only it reaches R) copies its 127 positions into the own ring; a TILE copy stale from `write_rows` is rebuilt.
+4. `KvReach::restored`: lo = max(0, R − 127) with a point, rule 1 in place.
+
+**Write-then-restore.** After `write_rows` on s, only `write_rows`, `restore` and `reset` may follow on s until a restore or reset: `prefill`, a `window` part, a `sample` row, `read_rows` and `read_point` of s throw `std::logic_error` before any device work (each backend keeps its own flag; `LayerStack`'s stale TILE check alone would pass a step that restarts at 0). Rows [0, R) restored are s's own or written since its last reset or restore.
+
+**Copy rates** (`dense_kv_io_rates`, `context_length` 131,072, `sessions` 1, 2026-11-27, load 2.0–2.3, I/O full avg60 ≈ 5): `write_rows` of [0, 100,352) + `restore` with a point 50.5 ms, `read_rows` of the same range + `read_point` 50.9 ms (326 MB each way, ≈ 6.4 GB/s); `sessions` 4 the same (50.6 / 50.0 ms); the first restore after open 2.1 ms, as later ones.
 
 ### 8.3 Two to four cards
 

@@ -35,10 +35,12 @@ add_executable(test_engine
 )
 
 # The codec tests use TOKENIZER's tiny vocabulary (test/tokenizer/tiny_gguf.hpp includes tokenizer/unicode.h);
-# test_device_backend.cpp's make_backend cases moe/adapters.hpp and the loader fixtures (loader_test.hpp).
+# test_device_backend.cpp's make_backend cases moe/adapters.hpp and the loader fixtures (loader_test.hpp), its
+# device_kv_layout case the model's config.json (test/dense/dense_model_config.hpp).
 target_include_directories(test_engine
     PRIVATE
         ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/dense
         ${PROJECT_SOURCE_DIR}/test/loader
 )
 
@@ -77,6 +79,46 @@ ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device L
 set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)
 # The step host_form in both forms and its ledger inputs, on the mini Model Directory without the Host Pack.
 target_compile_definitions(test_engine PRIVATE TTIOM_CONVERT_MINI_DIR="${PROJECT_BINARY_DIR}/test/convert/mini")
+# 006-CACHE/KV-IO/KV-BACKEND: a Session's KV saved and restored through TimedBackend(DeviceBackend), as app/main.cpp
+# builds it (Reproducible Mode, context 16,384, the machine's config otherwise). The 5,000-id speed prompt's calls
+# [0, 2,048), [2,048, R), [R, 5,000), 16 greedy ids and a 16-id score window; read_rows + read_point after the call
+# ending at R, write_rows + restore into the target after an unrelated 3,000-id prompt, bitwise against the
+# uninterrupted Session at R, with a few preconditions refused on the target first.
+# engine_kv_roundtrip_<R>: one Session (Session 0 -> 0); engine_kv_roundtrip_four_<R>: four (Session 0 -> 2); R = 4,096
+# and 4,095, an entry each so each process opens the model once for one R. Opt-in (the open alone is minutes); their
+# fast default checks are dense_kv_io (device round trips and restore exactness), host_engine_kv (KvReach,
+# FakeBackend) and host_engine_device's device_kv_layout case.
+# Run each as its own job: set -a; . .cswd/machine.env; set +a; TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram --wait 1800 --timeout 1200 -- ctest --preset model -R '^engine_kv_roundtrip_4096$'
+# (likewise _4095, _four_4096, _four_4095).
+# At memory.cap_mib 131,072 (the test's; ≈ 131 GB RSS, so never beside a build), 2026-11-28, warm kernel cache:
+# engine_kv_roundtrip_4096 665 s of device time (load 29.2 -> 26.0, I/O full avg60 1.7 -> 3.7), _4095 662 s (2.6 -> 17.9,
+# 5.1 -> 4.5), _four_4096 654 s (2.8 -> 20.6, 5.4 -> 3.8), _four_4095 661 s (19.1 -> 17.9, 3.5 -> 4.3); each the open and
+# initial load ≈ 140 s plus ≈ 515 s for its R, most of it the prefill of Offline Experts' reads; each 5.2 MiB written
+# (sessions 1) or 4.4 MiB (sessions 4), almost all of it tt-metal's logs. TIMEOUT 900 s: 35% over the slowest.
+# Budget: each <= 15 min of device time, <= 16 MiB written.
+add_executable(test_kv_roundtrip
+        test_kv_roundtrip.cpp
+)
+target_include_directories(test_kv_roundtrip
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+)
+target_link_libraries(test_kv_roundtrip
+    PRIVATE
+        ttiom_test_main
+        libttiom
+)
+target_compile_definitions(test_kv_roundtrip PRIVATE TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ttiom_add_test(NAME engine_kv_roundtrip_4096 COMMAND test_kv_roundtrip --test-case=kv_roundtrip_one_4096
+               LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+ttiom_add_test(NAME engine_kv_roundtrip_4095 COMMAND test_kv_roundtrip --test-case=kv_roundtrip_one_4095
+               LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+ttiom_add_test(NAME engine_kv_roundtrip_four_4096 COMMAND test_kv_roundtrip --test-case=kv_roundtrip_four_4096
+               LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+ttiom_add_test(NAME engine_kv_roundtrip_four_4095 COMMAND test_kv_roundtrip --test-case=kv_roundtrip_four_4095
+               LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+
 if(UV_EXECUTABLE)
   ttiom_add_test(NAME host_engine_form_mini COMMAND test_engine --test-suite=form_mini LABEL host)
   set_tests_properties(host_engine_form_mini PROPERTIES FIXTURES_REQUIRED convert_mini_dir)

@@ -15,11 +15,16 @@
 #include <filesystem>
 #include <initializer_list>
 #include <optional>
+#include <utility>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "engine/hardware_defaults.hpp"
+#include "dense/kv_io.hpp"
+#include "dense/layer_table.hpp"
+#include "dense/model_args.hpp"
+#include "dense_model_config.hpp"
 #include "engine/memory_ledger.hpp"
 #include "loader_test.hpp"
 #include "moe/adapters.hpp"
@@ -42,6 +47,7 @@ using ttiom::engine::ConfigOptions;
 using ttiom::engine::CpuTopology;
 using ttiom::engine::device_params;
 using ttiom::engine::DeviceParams;
+using ttiom::engine::KvLayout;
 using ttiom::engine::make_cold_pool;
 using ttiom::engine::slot_floor_failure;
 using ttiom::test::loader::fixture;
@@ -496,5 +502,34 @@ TEST_SUITE("device") {
         const ttiom::HostCacheConfig host_config;
         CHECK(
             ttiom::moe::make_backend(dir, *form, fixture_pool(), ExpertCacheConfig{}, reader, host_config) != nullptr);
+    }
+
+    // 006-CACHE/KV-IO/KV-BACKEND acceptance § Interface: the literals of the Epic's § Byte layout.
+    TEST_CASE("device_kv_layout: format 1 over the model's LayerTable, sizes as kv_io's") {
+        const auto args = ttiom::dense::ModelArgs::parse(ttiom::test::dense::kModelConfigJson);
+        for (const int sessions : {1, 4}) {
+            CAPTURE(sessions);
+            const auto table = ttiom::dense::LayerTable::build(args, 131'072, 2'048, sessions);
+            const KvLayout l = ttiom::engine::device_kv_layout(table);
+            CHECK(l.format == 1);
+            const std::vector<std::pair<int, int>> want{{2, 2}, {8, 2}, {14, 2}, {20, 1}};
+            REQUIRE(l.sources.size() == want.size());
+            for (std::size_t i = 0; i < want.size(); ++i) {
+                CHECK(l.sources[i].layer == want[i].first);
+                CHECK(l.sources[i].ratio == want[i].second);
+                CHECK(l.sources[i].kv_row_bytes == 1'024);
+                CHECK(l.sources[i].key_row_bytes == 256);
+            }
+            CHECK(l.ring_layers == 40);
+            CHECK(l.ring_positions == 127);
+            CHECK(l.ring_row_bytes == 1'024);
+            CHECK(l.state_bytes == 4'096);
+            namespace kv_io = ttiom::dense::kv_io;
+            CHECK(ttiom::engine::rows_bytes(l, 0, 512) == kv_io::rows_bytes(table, 0, 512));
+            for (const std::int64_t R : {4'096, 4'095}) {
+                CAPTURE(R);
+                CHECK(ttiom::engine::point_bytes(l, R) == kv_io::point_bytes(table, R));
+            }
+        }
     }
 }

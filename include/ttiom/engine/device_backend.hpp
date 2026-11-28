@@ -12,6 +12,7 @@
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/dense/step.hpp"
+#include "ttiom/engine/backend.hpp"
 #include "ttiom/engram/lookup.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/host/thread_pool.hpp"
@@ -24,6 +25,9 @@
 
 namespace ttiom {
 class ModelDir;
+}
+namespace ttiom::dense {
+class LayerTable;  // src/dense/layer_table.hpp
 }
 
 // The device backend's parameters (002-ENGINE/ENGINE/DEVICE spec § Key mapping): every component's, from the
@@ -95,5 +99,9 @@ std::unique_ptr<host::ThreadPool> make_cold_pool(const host::ThreadPoolOptions&)
 // Step reader's diag (docs/engine.md § Startup): {"reader": {"choice", "drives": [{disk, model, depth, rate_bps,
 // card_links, packs, engram, copies}]}}; a drive's copies are the Replicas' copies on its disk.
 nlohmann::json reader_diag(const reader::Reader&, const reader::Replicas&, bool round_robin);
+
+// The device's KvLayout (006-CACHE/KV-IO spec § Byte layout): format 1, the table's KV sources (kv_io::sources) with
+// kv_io's row, ring and state sizes, so rows_bytes / point_bytes of it equal kv_io's. Pure.
+KvLayout device_kv_layout(const dense::LayerTable&);
 
 }  // namespace ttiom::engine

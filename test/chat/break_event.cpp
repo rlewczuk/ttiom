@@ -16,24 +16,8 @@
 #include "cases.hpp"
 
 namespace ttiom::test::chat {
-namespace {
 
-using ttiom::chat::Rendered;
-using ttiom::chat::Segment;
-
-struct Tok {
-    std::string text;
-    bool special = false;
-    bool operator==(const Tok&) const = default;
-};
-
-// A side's token ids, and its map entries in token positions.
-struct Side {
-    std::vector<Tok> tokens;
-    std::vector<protocol::SegmentAt> map;
-};
-
-void append(std::vector<Tok>& out, const protocol::Parts& parts, std::vector<std::int64_t>* starts = nullptr) {
+void append(std::vector<Tok>& out, const protocol::Parts& parts, std::vector<std::int64_t>* starts) {
     for (const protocol::Part& p : parts.parts) {
         if (starts) {
             starts->push_back(static_cast<std::int64_t>(out.size()));
@@ -50,6 +34,29 @@ void append(std::vector<Tok>& out, const protocol::Parts& parts, std::vector<std
         starts->push_back(static_cast<std::int64_t>(out.size()));
     }
 }
+
+std::string decoded(const std::vector<Tok>& tokens, std::int64_t from, std::int64_t to) {
+    std::string text;
+    for (std::int64_t k = std::max<std::int64_t>(from, 0); k < std::min<std::int64_t>(to, std::ssize(tokens)); ++k) {
+        text += tokens[static_cast<std::size_t>(k)].text;
+    }
+    return text;
+}
+
+std::int64_t code_points(std::string_view s) {
+    return std::count_if(s.begin(), s.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; });
+}
+
+namespace {
+
+using ttiom::chat::Rendered;
+using ttiom::chat::Segment;
+
+// A side's token ids, and its map entries in token positions.
+struct Side {
+    std::vector<Tok> tokens;
+    std::vector<protocol::SegmentAt> map;
+};
 
 Side side_of(const Rendered& r) {
     Side s;
@@ -71,18 +78,6 @@ Side side_of(const Rendered& r) {
         start = end;
     }
     return s;
-}
-
-std::string decoded(const std::vector<Tok>& tokens, std::int64_t from, std::int64_t to) {
-    std::string text;
-    for (std::int64_t k = std::max<std::int64_t>(from, 0); k < std::min<std::int64_t>(to, std::ssize(tokens)); ++k) {
-        text += tokens[static_cast<std::size_t>(k)].text;
-    }
-    return text;
-}
-
-std::int64_t code_points(std::string_view s) {
-    return std::count_if(s.begin(), s.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; });
 }
 
 bool tools_kind(const protocol::SegmentAt& at) { return at.kind == "tools" || at.kind == "tool_schema"; }

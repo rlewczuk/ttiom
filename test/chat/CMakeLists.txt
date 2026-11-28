@@ -12,6 +12,8 @@ add_executable(test_chat
         grammar_check.hpp
         parser_stream.cpp
         parser_stream.hpp
+        render_check.cpp
+        render_check.hpp
         test_cache_cause.cpp
         test_client_json.cpp
         test_golden.cpp
@@ -23,6 +25,7 @@ add_executable(test_chat
         test_parser_oracle.cpp
         test_python_json.cpp
         test_render.cpp
+        test_render_cause.cpp
         test_render_segments.cpp
 )
 

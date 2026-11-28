@@ -2,11 +2,14 @@
 
 // classify_break: 006-CACHE/BREAK-LOG § Cause classifier's rules in order, as BREAK-CAUSE's plan reads them. Texts
 // are compared as UTF-8 bytes; char_offset (code points) is converted where a position in a text is needed.
+// read_render_check and classify_render (006-CACHE/RENDER-CHECK/CHECK-CAUSE) share its excerpt helpers.
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -351,6 +354,96 @@ std::optional<BreakCause> messages(const Facts& f, const NewText& text) {
     return std::nullopt;
 }
 
+// classify_render's segment (spec § Segment). The segment holding parts index x: the first whose end is past x.
+const Segment* holding(const Rendered& r, std::int64_t x) {
+    if (x < 0) {
+        return nullptr;
+    }
+    const auto it = std::find_if(r.segments.begin(), r.segments.end(), [&](const Segment& s) { return s.end > x; });
+    return it == r.segments.end() ? nullptr : &*it;
+}
+
+// The name of the DSML parameter whose element holds the end of before: the last opening not closed in before. ""
+// when there is none, or its name is cut at the end.
+std::string open_parameter(std::string_view before) {
+    const auto open = before.rfind(param_start);
+    if (open == std::string_view::npos || before.find(param_end, open) != std::string_view::npos) {
+        return "";
+    }
+    const std::size_t name = open + param_start.size();
+    const auto quote = before.find('"', name);
+    return quote == std::string_view::npos ? "" : std::string(before.substr(name, quote - name));
+}
+
+RenderSegment render_segment(const RenderCheck& c, const Rendered& next, std::int64_t sent_from, std::int64_t P) {
+    RenderSegment out;
+    const std::int64_t k = *c.offset, d = c.start + k;
+    const Segment* seg = holding(next, sent_from + c.part);
+    if (seg) {
+        out.message = seg->message;
+        out.tool = seg->tool;
+    }
+    if (k >= c.new_side.tokens - 1 || k >= c.old_side.tokens - 1) {
+        out.kind = "eos";
+    } else if (d < P) {
+        out.kind = "trailer";
+    } else if (seg) {
+        out.kind = std::string(name(seg->kind));
+        if (seg->kind == Segment::Kind::tool_call) {
+            out.argument = open_parameter(c.before);
+        }
+    }
+    return out;
+}
+
+// read_render_check: a null field reads as an absent one; a present one is always type-checked.
+using nlohmann::json;
+
+[[noreturn]] void bad(const std::string& path, std::string_view what) {
+    throw std::invalid_argument(path + ": " + std::string(what));
+}
+
+const json* field(const json& obj, const char* key) {
+    const auto it = obj.find(key);
+    return it == obj.end() || it->is_null() ? nullptr : &*it;
+}
+
+const json* object_field(const json& obj, const char* key) {
+    const json* f = field(obj, key);
+    if (f && !f->is_object()) {
+        bad(key, "not an object");
+    }
+    return f;
+}
+
+std::optional<std::string> string_field(const json* obj, const std::string& prefix, const char* key, bool required) {
+    const json* f = obj ? field(*obj, key) : nullptr;
+    if (!f) {
+        if (required) {
+            bad(prefix + key, "missing");
+        }
+        return std::nullopt;
+    }
+    if (!f->is_string()) {
+        bad(prefix + key, "not a string");
+    }
+    return f->get<std::string>();
+}
+
+std::optional<std::int64_t> int_field(const json* obj, const std::string& prefix, const char* key, bool required) {
+    const json* f = obj ? field(*obj, key) : nullptr;
+    if (!f) {
+        if (required) {
+            bad(prefix + key, "missing");
+        }
+        return std::nullopt;
+    }
+    if (!f->is_number_integer()) {
+        bad(prefix + key, "not an integer");
+    }
+    return f->get<std::int64_t>();
+}
+
 }  // namespace
 
 std::string_view name(CauseKind kind) {
@@ -410,6 +503,93 @@ BreakCause classify_break(const CacheBreakEvent& event, const Rendered& new_rend
         }
     }
     return {C::unknown, ""};
+}
+
+std::string_view name(RenderCauseKind kind) {
+    switch (kind) {
+        case RenderCauseKind::eos: return "eos";
+        case RenderCauseKind::reasoning_dropped: return "reasoning_dropped";
+        case RenderCauseKind::args_reserialized: return "args_reserialized";
+        case RenderCauseKind::whitespace: return "whitespace";
+        case RenderCauseKind::other: return "other";
+    }
+    return "";
+}
+
+RenderCause classify_render(
+    const RenderCheck& check, const Rendered& next, std::int64_t sent_from, std::int64_t P, const Message& turn) {
+    using K = RenderCauseKind;
+    if (!check.offset) {
+        return {{}, K::other};
+    }
+    const RenderSegment seg = render_segment(check, next, sent_from, P);
+    if (seg.kind == "eos") {
+        return {seg, K::eos};
+    }
+    // The turn is the message before the placeholder user message.
+    if (turn.reasoning && !turn.reasoning->empty() && next.message_ends.size() >= 2) {
+        const auto m = static_cast<int>(next.message_ends.size() - 2);
+        if (std::none_of(next.segments.begin(), next.segments.end(), [&](const Segment& s) {
+                return s.kind == Segment::Kind::reasoning && s.message == m;
+            })) {
+            return {seg, K::reasoning_dropped};
+        }
+    }
+    if (seg.kind == "tool_call") {
+        const auto ov = param_value(check.before, check.old_side.after);
+        const auto nv = param_value(check.before, check.new_side.after);
+        if (ov && nv) {
+            const auto a = nlohmann::json::parse(*ov, nullptr, false), b = nlohmann::json::parse(*nv, nullptr, false);
+            if (!a.is_discarded() && !b.is_discarded() && a == b) {
+                return {seg, K::args_reserialized};
+            }
+        }
+    }
+    const auto [a, b] = differing_runs(check.old_side.after, check.new_side.after);
+    if ((!a.empty() || !b.empty()) && all_of(a, " \t\n\r") && all_of(b, " \t\n\r")) {
+        return {seg, K::whitespace};
+    }
+    return {seg, K::other};
+}
+
+RenderCheck read_render_check(const json& result) {
+    if (!result.is_object()) {
+        bad("(result)", "not an object");
+    }
+    RenderCheck c;
+    const std::string value = string_field(&result, "", "result", true).value();
+    if (value == "match") {
+        c.result = RenderCheck::Result::match;
+    } else if (value == "mismatch") {
+        c.result = RenderCheck::Result::mismatch;
+    } else if (value == "stale") {
+        c.result = RenderCheck::Result::stale;
+    } else {
+        bad("result", "unknown value \"" + value + "\"");
+    }
+    const bool counted = c.result != RenderCheck::Result::stale;  // match and mismatch
+    const bool mismatch = c.result == RenderCheck::Result::mismatch;
+    c.entry = string_field(&result, "", "entry", true).value();
+    c.start = int_field(&result, "", "start", counted).value_or(0);
+    c.offset = int_field(&result, "", "offset", mismatch);
+    c.before = string_field(&result, "", "before", mismatch).value_or("");
+    const json* old_obj = object_field(result, "old");
+    const json* new_obj = object_field(result, "new");
+    c.old_side.tokens = int_field(old_obj, "old.", "tokens", counted).value_or(0);
+    c.old_side.after = string_field(old_obj, "old.", "after", mismatch).value_or("");
+    c.new_side.tokens = int_field(new_obj, "new.", "tokens", counted).value_or(0);
+    c.new_side.after = string_field(new_obj, "new.", "after", mismatch).value_or("");
+    c.part = int_field(new_obj, "new.", "part", mismatch).value_or(0);
+    c.char_offset = int_field(new_obj, "new.", "char_offset", mismatch).value_or(0);
+    c.point = int_field(&result, "", "point", false);
+    c.point_status = string_field(&result, "", "point_status", mismatch).value_or("");
+    if (const json* dumps = object_field(result, "dumps")) {
+        c.dumps = std::array<std::string, 3>{
+            string_field(dumps, "dumps.", "old", true).value(),
+            string_field(dumps, "dumps.", "new", true).value(),
+            string_field(dumps, "dumps.", "diff", true).value()};
+    }
+    return c;
 }
 
 }  // namespace ttiom::chat

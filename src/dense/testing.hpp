@@ -30,6 +30,10 @@ struct OpenOptions {
     bool top_weights = true;                                    // head.weight, norm.weight
     bool identity_stages = false;                               // true: every stage identity, weights or not
     std::shared_ptr<const EmbeddingTable> embedding = nullptr;  // null: open reads embed.weight itself
+    // Null: open uploads weight_layers and top_weights. Otherwise open uses these, uploaded on the same device and
+    // released before it closes; weight_layers and top_weights are then unused, and MemoryReport::weights counts what
+    // this open allocated (0).
+    std::shared_ptr<const Weights> weights = nullptr;
 };
 
 std::unique_ptr<LayerStack> open(

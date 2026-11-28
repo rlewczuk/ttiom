@@ -174,7 +174,7 @@ struct Runtime {
     ModelArgs args;
     LayerTable layers;
     std::shared_ptr<const EmbeddingTable> embedding;
-    std::unique_ptr<Weights> weights;
+    std::shared_ptr<const Weights> weights;                   // testing::OpenOptions::weights, or this open's own
     StageChoice choice;                                       // StageEnv::real of every shape
     KvState kv;                                               // every Session's
     std::map<std::string, ttnn::Tensor, std::less<>> shared;  // StageEnv::shared; before shapes, so it outlives them
@@ -276,8 +276,11 @@ Runtime::Runtime(
     embedding =
         options.embedding ? options.embedding : std::make_shared<const EmbeddingTable>(pack, model_dir.embedding());
 
-    report.weights = measure(
-        device, [&] { weights = std::make_unique<Weights>(device, pack, options.weight_layers, options.top_weights); });
+    report.weights = measure(device, [&] {
+        weights = options.weights
+                      ? options.weights
+                      : std::make_shared<const Weights>(device, pack, options.weight_layers, options.top_weights);
+    });
     choice = choose_stages(
         args.n_layers, [&w = *weights](int L) { return w.has_layer(L); }, weights->has_top(), options.identity_stages);
     positions.assign(static_cast<std::size_t>(config.sessions), 0);

@@ -37,11 +37,13 @@
 #include <ttnn/tensor/tensor_ops.hpp>
 
 #include "alloc_check.hpp"
+#include "dense/embedding.hpp"
 #include "dense/kv_io.hpp"
 #include "dense/kv_state.hpp"
 #include "dense/layer_table.hpp"
 #include "dense/stages/attention/indexer.hpp"
 #include "dense/testing.hpp"
+#include "dense/weights.hpp"
 #include "device_fixture.hpp"
 #include "fixture.hpp"
 #include "model_stack.hpp"
@@ -82,19 +84,27 @@ enum class Weights : std::uint8_t {
     all,     // every layer's dense weights
 };
 
-// One stack at a time, closed before the next opens.
+// One stack at a time, closed before the next opens. The Weights::blocks opens share one upload of dense_blocks'
+// layers (testing::OpenOptions::weights), dropped before an open of another kind; every open shares one embedding.
 struct Open {
     std::unique_ptr<ttiom::dense::MoeHook> moe;  // a new one per open: prepare keeps per-shape state
     CountingMoeHook* counting = nullptr;         // moe, except with every layer's weights
     Config config{};
     Weights weights = Weights::none;
+    std::shared_ptr<const ttiom::dense::Weights> blocks;  // Weights::blocks' layers and top, while its opens last
+    std::shared_ptr<const ttiom::dense::EmbeddingTable> embedding;
     std::unique_ptr<LayerStack> stack;
 };
 Open& opened() {
     static Open* o = [] {
         (void)model_dir();
         auto* p = new Open;
-        before_device_close([p] { p->stack.reset(); });
+        p->embedding =
+            std::make_shared<const ttiom::dense::EmbeddingTable>(model_dir().device_pack(), model_dir().embedding());
+        before_device_close([p] {
+            p->stack.reset();
+            p->blocks.reset();
+        });
         return p;
     }();
     return *o;
@@ -105,6 +115,9 @@ LayerStack& stack_for(const Config& config, Weights weights) {
     if (!o.stack || o.weights != weights || o.config.sessions != config.sessions ||
         o.config.context_length != config.context_length || o.config.sweep_tokens != config.sweep_tokens) {
         o.stack.reset();
+        if (weights != Weights::blocks) {
+            o.blocks.reset();  // so an every-layer open does not carry dense_blocks' 3.75 GB too
+        }
         if (weights == Weights::all) {  // its cold_sum runs Prefill Sweeps
             o.moe = std::make_unique<ttiom::test::dense::SweepMoeHook>();
             o.counting = nullptr;
@@ -115,17 +128,23 @@ LayerStack& stack_for(const Config& config, Weights weights) {
         }
         o.config = config;
         o.weights = weights;
+        const auto t0 = Clock::now();
         testing::OpenOptions options;
+        const char* what = "every layer's weights";
         if (weights == Weights::none) {
             options = {.weight_layers = std::vector<int>{}, .top_weights = false, .identity_stages = true};
+            what = "identity stages";
         } else if (weights == Weights::blocks) {
-            options = {.weight_layers = ttiom::test::dense::kBlocksLayers};
+            what = "dense_blocks' layers (shared, uploaded before)";
+            if (!o.blocks) {
+                o.blocks = std::make_shared<const ttiom::dense::Weights>(
+                    device(), model_dir().device_pack(), ttiom::test::dense::kBlocksLayers, true);
+                what = "dense_blocks' layers (shared, uploaded now)";
+            }
+            options.weights = o.blocks;
         }
-        const auto t0 = Clock::now();
+        options.embedding = o.embedding;
         o.stack = testing::open(device(), model_dir(), config, *o.moe, nullptr, options);
-        const char* what = weights == Weights::none     ? "identity stages"
-                           : weights == Weights::blocks ? "dense_blocks' layers"
-                                                        : "every layer's weights";
         std::cout << "kv_io open: sessions " << config.sessions << ", context " << config.context_length << ", " << what
                   << ": " << std::chrono::duration<double>(Clock::now() - t0).count() << " s\n";
     }

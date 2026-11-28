@@ -464,9 +464,11 @@ ttiom_add_test(NAME dense_sweep_sessions COMMAND test_dense_sweep --test-suite=s
 # SESSIONS-TEST (BATCH/ROWS): the 40-layer stack, every stage real, zero MoE and Engram under the Padding hooks, at 4
 # Sessions (each Session's logits and state rows bitwise those alone in another slot; traced = eager) and at 32 (the
 # trace region, no allocation in a step); a host case checks the plans first. Exits 77 while $TTIOM_MODEL_DIR holds no
-# manifest.json. 33.9 s (load 0.7-0.9, io full avg60 2.7-6.1, 2026-11-14; docs/TESTING_MANUAL.md § Recorded
-# exceptions): each case over 10 s is a 40-layer open (≈ 13 s; 4 and 32 Sessions are two configurations), case 1
-# 18.5 s with its eager pass and alone runs, case 2 14.8 s. TIMEOUT 300 holds it under load.
+# manifest.json. 24.4 s (a Quickcheck at load 1.5-4.5, io full avg60 4.4-8.0, 2026-11-28, 006-CACHE/DEVICE-TESTS-241S;
+# 24.6 s at load 10-13.5; docs/TESTING_MANUAL.md § Recorded exceptions): the two cases (4 and 32 Sessions are two
+# configurations) open their own stacks on one shared upload of the 40 layers' weights and one embedding table
+# (testing::OpenOptions::weights); case 1 is over 10 s, 20.1 s with that upload (13.9 s), its eager pass and alone runs;
+# case 2 4.3 s. 33.9-37.1 s before, with an upload per case. TIMEOUT 300 holds it under load.
 add_executable(test_dense_sessions
         test_sessions.cpp
 )
@@ -486,9 +488,11 @@ ttiom_add_test(NAME dense_sessions COMMAND test_dense_sessions LABEL device TIME
 # KV-DENSE (006-CACHE/KV-IO): LayerStack's read_rows, write_rows, read_point and restore over src/dense/kv_io.
 # dense_kv_io: on identity stages (context 8,192, chunk 2,048, 1 and 4 Sessions) the byte round trip, the TILE copy
 # rebuilt at restore, the bounds checks and the stale TILE mark; on dense_blocks' layers with zero MoE the restore
-# exactness. The two Restore cases can pass 10 s: each opens dense_blocks' layers (5.4-7.5 s), then runs 8 chunks of
-# up to 2,048 rows and 40 decodes (3.9-5.1 s); ≈ 30 s in all (2026-11-27, load 3.4). Exit 77 while $TTIOM_MODEL_DIR
-# holds no manifest.json. Writes nothing but tt-metal's logs and kernel cache.
+# exactness. The Restore cases share one upload of dense_blocks' layers and every open one embedding table
+# (testing::OpenOptions::weights): Restore at 4 Sessions 7.6 s with that upload (3.7 s), then 8 chunks of up to 2,048
+# rows and 40 decodes (3.9-5.1 s); Restore at 1 Session 5.5 s; 15.4 s in all (a Quickcheck at load 1.5-4.5, io full
+# avg60 4.4-8.0, 2026-11-28, 006-CACHE/DEVICE-TESTS-241S; 21.5-30 s before, an upload per case). Exit 77 while
+# $TTIOM_MODEL_DIR holds no manifest.json. Writes nothing but tt-metal's logs and kernel cache.
 add_executable(test_kv_io
         test_kv_io.cpp
 )

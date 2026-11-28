@@ -4,8 +4,9 @@
 // under the Padding hooks, serving several Sessions in mixed steps. Case 1 (4 Sessions): every step's logits and the
 // final KV traced = eager, and each Session's logits rows and state rows the same bits as that Session's run alone in
 // another slot (docs/architecture.md § 8.2.7 row 4). Case 2 (32 Sessions): the 81 captures in the trace region and
-// § 4.3's no allocation inside a step. Each case opens its own stack: they are two configurations. A host case checks
-// the plans first.
+// § 4.3's no allocation inside a step. Each case opens its own stack: they are two configurations. The cases share one
+// upload of the weights and one embedding table (testing::OpenOptions::weights, 006-CACHE/DEVICE-TESTS-241S), so only
+// the first open of the binary reads them from the Device Pack. A host case checks the plans first.
 
 #include <doctest/doctest.h>
 
@@ -17,15 +18,18 @@
 #include <format>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "alloc_check.hpp"
+#include "dense/embedding.hpp"
 #include "dense/layer_table.hpp"
 #include "dense/step_tables.hpp"
 #include "dense/testing.hpp"
 #include "dense/trace.hpp"
+#include "dense/weights.hpp"
 #include "device_fixture.hpp"
 #include "golden.hpp"
 #include "padding_hooks.hpp"
@@ -138,13 +142,46 @@ double seconds_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
-// The stack of a case, all 40 layers with every stage real, the Padding hooks over zero MoE and Engram (junk zero).
+// One upload of the 40 layers' weights for both cases (testing::OpenOptions::weights), made on first use so that
+// either case runs alone, and released before the device closes.
+std::shared_ptr<const ttiom::dense::Weights> shared_weights() {
+    static std::shared_ptr<const ttiom::dense::Weights> weights = [] {
+        const auto t0 = std::chrono::steady_clock::now();
+        auto w = std::make_shared<const ttiom::dense::Weights>(device(), model_dir().device_pack(), std::nullopt, true);
+        std::cout << std::format("dense_sessions weights (40 layers, both cases): {:.1f} s\n", seconds_since(t0));
+        before_device_close([] { weights.reset(); });
+        return w;
+    }();
+    return weights;
+}
+
+// One embedding table for both opens.
+std::shared_ptr<const ttiom::dense::EmbeddingTable> embedding() {
+    static const auto table =
+        std::make_shared<const ttiom::dense::EmbeddingTable>(model_dir().device_pack(), model_dir().embedding());
+    return table;
+}
+
+// The stack of a case, all 40 layers with every stage real, the Padding hooks over zero MoE and Engram (junk zero),
+// on the shared weights and embedding: checked to be those, with every layer and the top, so a short Weights cannot
+// turn stages into identity.
 struct Rig {
     explicit Rig(int sessions) {
         (void)model_dir();  // the Model Directory (or the skip) before the device
+        const testing::OpenOptions options{.embedding = embedding(), .weights = shared_weights()};
         const auto t0 = std::chrono::steady_clock::now();
-        stack = testing::open(device(), model_dir(), config(sessions), moe, &engram, {});
-        std::cout << std::format("dense_sessions open at {} Sessions: {:.1f} s\n", sessions, seconds_since(t0));
+        stack = testing::open(device(), model_dir(), config(sessions), moe, &engram, options);
+        std::cout << std::format(
+            "dense_sessions open at {} Sessions (weights shared): {:.1f} s\n", sessions, seconds_since(t0));
+        const ttiom::dense::Weights& w = testing::weights(*stack);
+        CHECK(&w == shared_weights().get());
+        const int layers = testing::layer_table(*stack).num_layers();
+        CHECK(layers == 40);
+        for (int L = 0; L < layers; ++L) {
+            CAPTURE(L);
+            CHECK(w.has_layer(L));
+        }
+        CHECK(w.has_top());
     }
     CallLog log;
     ZeroMoeHook zero_moe;
@@ -215,8 +252,10 @@ TEST_CASE("Plan: case 1's and case 2's plans and their alone plans pass check_st
     CHECK(m2.logit_rows[17] == 0);
 }
 
-// Spec § Case 1. 20.2 s at io full avg60 5-9 (2026-11-21): one 40-layer open (14.3 s), the plan's eager and traced
-// passes (3.5 s) and the four alone runs (2.3 s).
+// Spec § Case 1. 20.1 s in a Quickcheck at load 1.5-4.5, io full avg60 4.4-8.0 (2026-11-28,
+// 006-CACHE/DEVICE-TESTS-241S; 20.2 s at load 10-13.5): the shared weights' upload on first use (13.9 s), the open at 4
+// Sessions on them (1.4 s), the plan's eager and traced passes (3.5 s) and the four alone runs (2.3 s). 20.2 s with its
+// own 40-layer open (14.3 s), io 5-9, 2026-11-21.
 TEST_CASE("Case 1: 4 Sessions in mixed steps: traced = eager, and each Session the same bits as alone in slot 3 - s") {
     Rig rig(4);
     LayerStack& stack = *rig.stack;
@@ -277,7 +316,8 @@ TEST_CASE("Case 1: 4 Sessions in mixed steps: traced = eager, and each Session t
     std::cout << std::format("dense_sessions alone runs: {:.1f} s\n", seconds_since(t0));
 }
 
-// Spec § Case 2. 14.8 s quiet: one 40-layer open at 32 Sessions (13.5 s) and the plan twice.
+// Spec § Case 2. 4.3 s (the same Quickcheck): the open at 32 Sessions on the shared weights (1.5 s) and the plan
+// twice; alone, it uploads them first (+12.7 s). 14.8 s quiet with its own 40-layer open (13.5 s), 2026-11-14.
 TEST_CASE("Case 2: 32 Sessions: the 81 captures fit the trace region, and a step allocates nothing") {
     Rig rig(32);
     LayerStack& stack = *rig.stack;

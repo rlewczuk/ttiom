@@ -12,17 +12,27 @@
 #include <memory>
 #include <nlohmann/json.hpp>
 #include <optional>
+#include <regex>
 #include <string>
 #include <string_view>
 #include <variant>
 #include <vector>
 
+#include <sys/stat.h>
+
+#include <filesystem>
+
 #include "support/engine_harness.hpp"
+#include "support/patch.hpp"
+#include "temp_dir.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/protocol/event.hpp"
 
 using nlohmann::json;
+using ttiom::test::TempDir;
+using ttiom::test::engine::apply_diff;
 using ttiom::test::engine::EngineHarness;
+using ttiom::test::engine::read_file;
 using Ids = std::vector<std::int32_t>;
 using Lines = std::vector<json>;
 
@@ -219,6 +229,74 @@ std::vector<Item> tool_items(bool system, bool edit) {
     items.push_back({.text = letters(100, 9), .message = system ? 1 : 0, .kind = "user"});
     items.push_back({.text = "<｜Assistant｜>", .special = true, .kind = "generation_prompt"});
     return items;
+}
+
+// The dump tests' prompt: a header, system message 0, a user message 1 whose 101st byte is `at100`, the generation
+// prompt; the break between two such prompts is at 1 + 1,000 + 100.
+std::vector<Item> dump_items(char at100) {
+    return {
+        {.text = "<｜begin▁of▁sentence｜>", .special = true, .kind = "header"},
+        {.text = letters(1000, 1), .message = 0, .kind = "system"},
+        {.text = letters(100, 2) + std::string(1, at100) + letters(99, 5), .message = 1, .kind = "user"},
+        {.text = "<｜Assistant｜>", .special = true, .kind = "generation_prompt"}};
+}
+
+// The expected marked text of a dump file, from text pieces: a marker ends the current line when it is not empty.
+struct Marked {
+    std::string text;
+    Marked& put(std::string_view piece) {
+        text += piece;
+        return *this;
+    }
+    Marked& mark(const std::string& label, std::int64_t at) {
+        if (!text.empty() && text.back() != '\n') {
+            text += '\n';
+        }
+        text += "⟦" + label + " @" + std::to_string(at) + "⟧\n";
+        return *this;
+    }
+    std::string done() const { return text.empty() || text.back() == '\n' ? text : text + '\n'; }
+};
+
+// dump_items(at100)'s marked text with the break at 1,101, then `tail` after the generation prompt.
+std::string dump_text(char at100, std::string_view tail) {
+    const std::vector<Item> items = dump_items(at100);
+    return Marked{}
+        .mark("header", 0)
+        .put(items[0].text)
+        .mark("system m=0", 1)
+        .put(items[1].text)
+        .mark("user m=1", 1001)
+        .put(items[2].text.substr(0, 100))
+        .mark("break", 1101)
+        .put(items[2].text.substr(100))
+        .mark("generation_prompt", 1201)
+        .put(items[3].text)
+        .put(tail)
+        .done();
+}
+
+unsigned mode_of(const std::string& path) {
+    struct stat st{};
+    REQUIRE(::stat(path.c_str(), &st) == 0);
+    return st.st_mode & 0777U;
+}
+
+// The event's three paths, of the form <dir>/<YYYYMMDDTHHMMSS.mmmZ>-<name>{.old,.new,.diff}.txt.
+std::vector<std::string> dump_paths(const json& e, const std::string& dir, const std::string& name) {
+    REQUIRE(e.contains("dumps"));
+    const json& d = e.at("dumps");
+    std::vector<std::string> paths;
+    for (const auto& [key, suffix] : {std::pair("old", "old"), std::pair("new", "new"), std::pair("diff", "diff")}) {
+        const std::string path = d.at(key).get<std::string>();
+        CAPTURE(path);
+        CHECK(path.rfind(dir + "/", 0) == 0);
+        const std::string file = path.substr(dir.size() + 1);
+        CHECK(std::regex_match(
+            file, std::regex(R"(\d{8}T\d{6}\.\d{3}Z-)" + name + R"(\.)" + std::string(suffix) + R"(\.txt)")));
+        paths.push_back(path);
+    }
+    return paths;
 }
 
 }  // namespace
@@ -427,5 +505,126 @@ TEST_SUITE("cache_break") {
         CHECK_FALSE(e.at("new").contains("segment"));
         CHECK(e.at("new").at("token_offset") == 1205);
         CHECK(e.at("new").at("after") == std::string(100, 'Z'));
+    }
+
+    TEST_CASE("Dumps: both sides' marked texts, the diff applies, modes 0700/0600; names per break and Entry") {
+        const TempDir tmp;
+        const std::string dir = tmp.path("logs/dumps");
+        Live live(with({"prompt_cache.log.dir=" + dir}));
+        const Built a = build(dump_items('q'), "c"), b = build(dump_items('Z'), "c");
+        live.run(gen("a", a.fields));
+        live.run(gen("b", b.fields));
+        live.run(gen("a2", a.fields));  // against b's head: a second break of Entry c
+        live.close();
+        const json e = live.the_break("b");
+        CHECK(e.at("offset") == 1101);
+        const std::vector<std::string> paths = dump_paths(e, dir, "c");
+        const std::string old_text = read_file(paths[0]), new_text = read_file(paths[1]);
+        Ids a_prompt = ids_of(a.flat);
+        a_prompt.front() = 0;   // <｜begin▁of▁sentence｜>
+        a_prompt.back() = 260;  // <｜Assistant｜>
+        const Ids head = live.head(a_prompt, "a");
+        REQUIRE(head.size() == 1203);
+        CHECK(old_text == dump_text('q', decode(head, 1202, 1203)));
+        CHECK(new_text == dump_text('Z', ""));
+        const std::optional<std::string> applied = apply_diff(old_text, read_file(paths[2]));
+        REQUIRE(applied);
+        CHECK(*applied == new_text);
+        CHECK(mode_of(tmp.path("logs")) == 0700);
+        CHECK(mode_of(dir) == 0700);
+        for (const std::string& path : paths) {
+            CHECK(mode_of(path) == 0600);
+        }
+        const std::vector<std::string> again = dump_paths(live.the_break("a2"), dir, "c(-2)?");
+        CHECK(again[0] != paths[0]);
+        CHECK(std::filesystem::exists(again[2]));
+        CHECK(of(live.h->err().lines(), "warning").empty());
+    }
+
+    TEST_CASE("Dumps: a generated-span break marks generated at P; an entry with / and : and an anonymous one") {
+        const TempDir tmp;
+        const std::string dir = tmp.path("d");
+        Live live(with({"prompt_cache.log.break_tokens=0", "prompt_cache.log.dir=" + dir}));
+        const std::string A = letters(1200), G = "The generated reply.";
+        std::vector<Item> items;
+        for (std::int64_t m = 0; m < 3; ++m) {
+            items.push_back({A.substr(static_cast<std::size_t>(m) * 400, 400), false, m, "user"});
+        }
+        json fa = build(items, "a/b:c").fields;
+        fa["grammar"] = "root ::= \"" + G + "\"";
+        fa["max_tokens"] = 64;
+        live.run(gen("a", fa));
+        const std::string B = A + G.substr(0, 5) + std::string(100, 'Z');
+        live.run(gen("b", tokens(B, "a/b:c")));
+        live.run(gen("anon", tokens(A + "X")));  // a branch against b's head, no entry
+        live.close();
+        const std::vector<std::string> paths = dump_paths(live.the_break("b"), dir, "a_b_c");
+        const Ids head = live.head(ids_of(A), "a");
+        Marked old_text;
+        for (std::size_t m = 0; m < 3; ++m) {
+            old_text.mark("user m=" + std::to_string(m), static_cast<std::int64_t>(m) * 400).put(items[m].text);
+        }
+        old_text.mark("generated", 1200).put(G.substr(0, 5)).mark("break", 1205).put(decode(head, 1205, head.size()));
+        CHECK(read_file(paths[0]) == old_text.done());
+        CHECK(read_file(paths[1]) == Marked{}.put(B.substr(0, 1205)).mark("break", 1205).put(B.substr(1205)).done());
+        const std::optional<std::string> applied = apply_diff(read_file(paths[0]), read_file(paths[2]));
+        REQUIRE(applied);
+        CHECK(*applied == read_file(paths[1]));
+        dump_paths(live.the_break("anon"), dir, "anon");
+    }
+
+    TEST_CASE("Dumps: without prompt_cache.log.dir the event has no dumps") {
+        Live live(base);
+        const Built a = build(dump_items('q'), "c"), b = build(dump_items('Z'), "c");
+        live.run(gen("a", a.fields));
+        live.run(gen("b", b.fields));
+        live.close();
+        CHECK_FALSE(live.the_break("b").contains("dumps"));
+    }
+
+    TEST_CASE("Dumps: a dir under a regular file is one cache_dump_failed per break; the requests end with stop") {
+        const TempDir tmp;
+        tmp.write("plain-file", "");
+        const std::string dir = tmp.path("plain-file/dumps");
+        Live live({"fake.eos_after=0", "fake.step_ms=0", "prompt_cache.host.mib=64", "prompt_cache.log.dir=" + dir});
+        json fa = build(dump_items('q'), "c").fields, fb = build(dump_items('Z'), "c").fields;
+        fa["max_tokens"] = fb["max_tokens"] = 4;
+        live.run(gen("a", fa));
+        const json final_b = live.run(gen("b", fb));
+        const json final_a2 = live.run(gen("a2", fa));
+        live.close();
+        CHECK(final_b.at("finish_reason") == "stop");
+        CHECK(final_a2.at("finish_reason") == "stop");
+        Lines warnings = of(live.h->err().lines(), "warning");
+        std::erase_if(warnings, [](const json& w) { return w.at("code") != "cache_dump_failed"; });
+        REQUIRE(warnings.size() == 2);
+        for (const auto& [w, id] : {std::pair(warnings[0], "b"), std::pair(warnings[1], "a2")}) {
+            const std::vector<std::string> paths = dump_paths(live.the_break(id), dir, "c(-2)?");
+            CHECK(w.at("message") == paths[0] + ": mkdir " + dir + ": Not a directory");
+        }
+    }
+
+    TEST_CASE("Dumps: three breaks then EOF at once: all nine files are there after the engine returns") {
+        const TempDir tmp;
+        const std::string dir = tmp.path("d");
+        Live live(with({"prompt_cache.log.dir=" + dir}));
+        const std::string A = letters(1300);
+        live.run(gen("a", tokens(A, "c")));
+        for (int k = 0; k < 3; ++k) {
+            live.h->send(
+                gen("b" + std::to_string(k),
+                    tokens(A.substr(0, 1000) + std::string(300, static_cast<char>('P' + k)), "c")));
+        }
+        live.close();
+        REQUIRE(live.breaks().size() == 3);
+        std::size_t files = 0;
+        for (int k = 0; k < 3; ++k) {
+            for (const std::string& path : dump_paths(live.the_break("b" + std::to_string(k)), dir, "c(-[23])?")) {
+                CHECK(std::filesystem::exists(path));
+                ++files;
+            }
+        }
+        CHECK(files == 9);
+        CHECK(std::distance(std::filesystem::directory_iterator(dir), std::filesystem::directory_iterator{}) == 9);
     }
 }

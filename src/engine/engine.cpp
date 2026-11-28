@@ -38,6 +38,7 @@
 #include "engine/events.hpp"
 #include "engine/cache_commands.hpp"
 #include "engine/cache_break.hpp"
+#include "engine/cache_dump.hpp"
 #include "engine/prompt_cache.hpp"
 #include "engine/prompt_check.hpp"
 #include "engine/request.hpp"
@@ -196,6 +197,7 @@ struct EngineState {
             .min_tokens = static_cast<std::int32_t>(config.get_int("prompt_cache.min_tokens"))},
         salt(config.get_string("prompt_cache.salt")),
         break_tokens(config.get_int("prompt_cache.log.break_tokens")),
+        dump_dir(config.get_string("prompt_cache.log.dir")),
         in(in_),
         out(out_),
         err(err_),
@@ -227,6 +229,10 @@ struct EngineState {
     // The Prompt Cache, made by run() before `ready` while it is on, else null (fully off): the Step Thread's part,
     // and the store it owns (thread-safe), which outlives run() for Engine::prompt_cache().
     std::unique_ptr<PromptCache> prompt_cache;
+    const std::string dump_dir;  // prompt_cache.log.dir
+    // The cache_break dump writer, made by run() with prompt_cache (no thread without dump_dir) and reset before run()
+    // returns: it drains its queue there, and run()'s Codec must outlive it. Its warnings come from its own thread.
+    std::unique_ptr<CacheDump> dump;
     std::istream& in;
     std::ostream& out;
     std::ostream& err;
@@ -1032,7 +1038,7 @@ void report_break(EngineState& s, const Running& r, const CacheMatch& match, std
     if (!store.stores(static_cast<std::int32_t>(ids.size()))) {
         return;
     }
-    const std::optional<prompt_cache::EntryInfo> ref = store.entry(match.reference->entry);
+    std::optional<prompt_cache::EntryInfo> ref = store.entry(match.reference->entry);
     if (!ref) {
         return;
     }
@@ -1054,10 +1060,24 @@ void report_break(EngineState& s, const Running& r, const CacheMatch& match, std
          .entry = entry,
          .codec = r.codec,
          .break_tokens = s.break_tokens});
-    if (e) {
-        e->id = r.request.id;
-        s.emit(s.err, std::move(*e));
+    if (!e) {
+        return;
     }
+    e->id = r.request.id;
+    if (s.dump) {
+        DumpSide old_side{
+            .ids = std::move(ref->entry.tokens),
+            .marks = break_marks(ref->entry.segments, e->offset, ref->entry.prompt_tokens)};
+        DumpSide new_side{.ids = {ids.begin(), ids.end()}, .marks = break_marks(segments, e->offset, std::nullopt)};
+        if (std::optional<DumpNames> names =
+                s.dump->dump(std::move(old_side), std::move(new_side), entry.value_or(""), "")) {
+            e->dumps = protocol::Dumps{
+                .old_dump = std::move(names->old_dump),
+                .new_dump = std::move(names->new_dump),
+                .diff = std::move(names->diff)};
+        }
+    }
+    s.emit(s.err, std::move(*e));
 }
 
 }  // namespace
@@ -1415,6 +1435,13 @@ int Engine::run(Backend& backend, const Codec& codec) {
         Revoke& operator=(const Revoke&) = delete;
         ~Revoke() { s.revoke_codec(); }
     } const revoke{s};
+    struct DropDump {  // declared after revoke, so it runs first: the writer drains while run()'s Codec lives
+        detail::EngineState& s;
+        explicit DropDump(detail::EngineState& state) : s(state) {}
+        DropDump(const DropDump&) = delete;
+        DropDump& operator=(const DropDump&) = delete;
+        ~DropDump() { s.dump.reset(); }
+    } const drop_dump{s};
     const auto save = [&] {
         if (s.writable && !s.failed && !backend.save_profile()) {
             s.warning("profile_save_failed", "save_profile() failed; the engine goes on");
@@ -1443,6 +1470,12 @@ int Engine::run(Backend& backend, const Codec& codec) {
                     .sessions = std::max<std::int32_t>(1, std::min(info.sessions, s.sessions)),
                     .warn = [&s](std::string_view code, std::string_view message) { s.warning(code, message); }},
                 layout);
+            s.dump = std::make_unique<CacheDump>(
+                CacheDump::Options{
+                    .dir = s.dump_dir,
+                    .warn = [&s](std::string_view code, std::string_view message) { s.warning(code, message); },
+                    .cpus = s.aux_cpus},
+                codec);
             prompt_cache_ready = json{
                 {"ns", ns.hex()},
                 {"device", {{"sessions", 0}, {"bytes", 0}}},

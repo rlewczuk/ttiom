@@ -139,4 +139,25 @@ std::optional<protocol::CacheBreakEvent> detect_break(const BreakInput& in) {
     return e;
 }
 
+std::vector<DumpMark> break_marks(
+    std::span<const pc::Segment> segments, std::int64_t B, std::optional<std::int64_t> P) {
+    std::vector<DumpMark> marks;
+    marks.reserve(segments.size() + 2);
+    for (const pc::Segment& s : segments) {
+        std::string label = s.kind;
+        if (s.message >= 0) {
+            label += " m=" + std::to_string(s.message);
+        }
+        if (!s.tool.empty()) {
+            label += " tool=" + s.tool;
+        }
+        marks.push_back({s.begin, std::move(label)});
+    }
+    if (P && B >= *P) {
+        marks.push_back({*P, "generated"});
+    }
+    marks.push_back({B, "break"});
+    return marks;
+}
+
 }  // namespace ttiom::engine::detail

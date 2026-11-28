@@ -144,6 +144,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"prompt_cache.orphan_ttl", Kind::integer, 600, 0},
         {"prompt_cache.min_tokens", Kind::integer, 1024, 0},
         {"prompt_cache.log.break_tokens", Kind::integer, 100, 0},
+        {"prompt_cache.log.dir", Kind::path, ""},
         {"prompt_cache.salt", Kind::string, ""},
         {"prompt_cache.reproducible", Kind::boolean, false},
     };

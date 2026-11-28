@@ -257,6 +257,7 @@ const std::set<std::string> engine_keys = {
     "prompt_cache.orphan_ttl",
     "prompt_cache.min_tokens",
     "prompt_cache.log.break_tokens",
+    "prompt_cache.log.dir",
     "prompt_cache.salt",
     "prompt_cache.reproducible",
     "placement.policy",
@@ -786,6 +787,7 @@ TEST_SUITE("config") {
         CHECK(c.get_int("prompt_cache.min_tokens") == 1024);
         CHECK(c.get_int("prompt_cache.log.break_tokens") == 100);
         CHECK(with_sets({"prompt_cache.log.break_tokens=0"}).get_int("prompt_cache.log.break_tokens") == 0);
+        CHECK(c.get_string("prompt_cache.log.dir").empty());
         CHECK(c.get_string("prompt_cache.salt").empty());
         CHECK_FALSE(c.get_bool("prompt_cache.reproducible"));
         const json e = event_of(with_sets({"prompt_cache.ttl=60", "prompt_cache.salt=abc"}));

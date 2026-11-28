@@ -6,7 +6,9 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
+#include "engine/cache_dump.hpp"
 #include "engine/cache_lookup.hpp"
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/prompt_cache/store.hpp"
@@ -31,5 +33,11 @@ struct BreakInput {                                             // all in token 
 // The event when the prompt drops more than break_tokens of the reference's tokens at D < its length; t and id are
 // the caller's.
 std::optional<protocol::CacheBreakEvent> detect_break(const BreakInput&);
+
+// A break's dump marks (006-CACHE/BREAK-LOG/BREAK-DUMPS): `<kind>[ m=<message>][ tool=<tool>]` at each segment's
+// begin, then `generated` at P when given and B ≥ P, then `break` at B; in that order, so the writer's stable sort puts
+// the break marker last at a shared position.
+std::vector<DumpMark> break_marks(
+    std::span<const prompt_cache::Segment>, std::int64_t B, std::optional<std::int64_t> P);
 
 }  // namespace ttiom::engine::detail

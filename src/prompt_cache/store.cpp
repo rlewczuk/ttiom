@@ -1277,6 +1277,9 @@ Status Store::attach(Hold& hold, std::size_t i, Buffer buf) {
     }
     Record& r = it->second;
     if (r.host) {
+        o.host = r.host;
+        o.tiers = r.tiers;
+        o.bytes = r.bytes;
         return Status::exists;
     }
     const auto ids = hold.tokens(i);
@@ -1288,6 +1291,22 @@ Status Store::attach(Hold& hold, std::size_t i, Buffer buf) {
     o.host = r.host;
     o.tiers = r.tiers;
     o.bytes = r.bytes;
+    return Status::ok;
+}
+
+Status Store::attach(Hold& hold, std::size_t i) {
+    if (i >= hold.objects_.size() || hold.state_ != state_) {
+        return Status::invalid;
+    }
+    const std::lock_guard lock(state_->mu);
+    ObjectRef& o = hold.objects_[i];
+    const auto it = state_->records.find({o.kind, o.key});
+    if (it == state_->records.end() || it->second.serial != hold.serials_[i] || !it->second.host) {
+        return Status::not_found;
+    }
+    o.host = it->second.host;
+    o.tiers = it->second.tiers;
+    o.bytes = it->second.bytes;
     return Status::ok;
 }
 

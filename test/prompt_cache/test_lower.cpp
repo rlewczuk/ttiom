@@ -143,3 +143,40 @@ TEST_CASE("lower: a restored Entry's turns past its tokens are left out, and its
     const Chain next(test_ns(), concat(ids(16), ids(8, 300)));
     CHECK(save(s, next, "", {24}, -1, "g").id == out.id);
 }
+
+TEST_CASE("lower: a second Hold over a loaded object takes its payload by attach") {
+    Clock clock;
+    Store first(test_ns(), config(clock));
+    const Chain c(test_ns(), ids(17));
+    save(first, c, "a", {16}, 16);
+    Store s(test_ns(), config(clock));
+    s.restore_entry(first.entry("a")->entry);
+    s.insert_lower(Tier::ssd, ObjectKind::block, c.at(8), 8, payload, 900);
+    s.insert_lower(Tier::ssd, ObjectKind::block, c.at(16), 16, payload, 900);
+    s.insert_lower(Tier::ssd, ObjectKind::point, c.at(16), 16, payload, 900);
+
+    Match a = s.lookup(c), b = s.lookup(c);
+    REQUIRE(a.hold.objects().size() == 3);
+    CHECK(s.attach(b.hold, 0) == Status::not_found);  // no host payload yet
+    CHECK(s.attach(a.hold, 0, buffer(s)) == Status::ok);
+    CHECK(s.attach(b.hold, 0) == Status::ok);
+    CHECK(b.hold.objects()[0].host == a.hold.objects()[0].host);
+    CHECK((b.hold.objects()[0].tiers & tier_bit(Tier::host)) != 0);
+    // A raced load: the Buffer is refused, but the Hold gets the payload already there.
+    CHECK(s.attach(a.hold, 1, buffer(s)) == Status::ok);
+    CHECK_FALSE(b.hold.objects()[1].host);
+    CHECK(s.attach(b.hold, 1, buffer(s)) == Status::exists);
+    CHECK(b.hold.objects()[1].host == a.hold.objects()[1].host);
+    CHECK(s.attach(b.hold, 3) == Status::invalid);
+}
+
+TEST_CASE("lower: padded spans the charged bytes, its tail zero") {
+    Clock clock;
+    Store s(test_ns(), config(clock));
+    Buffer b = buffer(s, 5000);
+    CHECK(b.padded().size() == 8192);
+    CHECK(b.padded().data() == b.span().data());
+    const Buffer& cb = b;
+    CHECK(cb.padded().size() == 8192);
+    CHECK(std::all_of(cb.padded().begin() + 5000, cb.padded().end(), [](std::byte x) { return x == std::byte{0}; }));
+}

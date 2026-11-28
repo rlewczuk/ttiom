@@ -5,6 +5,7 @@
 #include <doctest/doctest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -25,9 +26,9 @@ constexpr std::uint64_t charge = 4096;  // what one of them is charged
 inline Key test_ns() { return namespace_key({.files = {{"m", "00"}}, .host_form = "test", .block_tokens = B}); }
 
 struct Clock {
-    double t = 1000;
+    std::atomic<double> t{1000};  // atomic: the SSD Tier's writer reads it
     std::function<double()> fn() {
-        return [this] { return t; };
+        return [this] { return t.load(); };
     }
 };
 

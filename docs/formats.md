@@ -1,6 +1,6 @@
 # Model Directory file formats
 
-The byte-level formats of everything in a Model Directory, and of the routing trace. A writer and a reader that both follow this document need no further agreement.
+The byte-level formats of everything in a Model Directory, of the routing trace and of the Prompt Cache's SSD files. A writer and a reader that both follow this document need no further agreement.
 
 - Terms are those of `GLOSSARY.md`. "Pack" below is short for Device Pack; the Coded Pack is always named in full.
 - Every size and offset here follows from the checkpoint's safetensors headers, the GGUF metadata of ISTA's IQ2_XS shards and ISTA's IQ2_XS allocation file (`tensor-allocation/…IQ2_XS.rco-allocation.txt`). None needs a payload read.
@@ -21,6 +21,7 @@ The byte-level formats of everything in a Model Directory, and of the routing tr
 | Usage Profile, `usage-profile.learned` | POLICY (`UsageProfile::save`, run by the engine) | POLICY |
 | Manifest | CONVERT | LOADER, CONVERT (`verify`) |
 | Routing trace | PROFILE (REF traces), POLICY (`TraceRecorder`, run by the engine) | POLICY (`TraceReader`), PROFILE (`ttiom.ref.traces`), PLACEMENT |
+| Prompt Cache files (outside the Model Directory) | `006-CACHE/SSD-STORE` (`SsdTier`'s writer) | `006-CACHE/SSD-STORE` (`SsdTier`'s startup scan and `fetch`) |
 
 Every Issue above is under `002-ENGINE/`, but the Host Pack's writer and reader (`005-SSD-STREAMING/HOST-TIER/HOST-PACK`). The readers are those of FORMAT's row in `plan.md` § Interfaces: CONVERT, LOADER, PROFILE, POLICY and PLACEMENT. CACHE, DENSE, ENGRAM, HOSTEXP, TOKENIZER, ENGINE and the three-tier components (READER, HOST-CACHE, `docs/architecture.md` § 10) never parse these files: they read them through LOADER's readers (`DevicePack`, `CodedPack`, `HostPack`, `EngramFile`, `IstaGguf`, `ModelDir`) or through POLICY's `UsageProfile` and `TraceRecorder`.
 
@@ -36,6 +37,7 @@ Every Issue above is under `002-ENGINE/`, but the Host Pack's writer and reader 
 | Engram File | GGUF, `general.architecture` = `ttiom-engram` | keys `ttiom-engram.version_major` = 1, `ttiom-engram.version_minor` = 0 (u32) |
 | Usage Profile | bytes 0–7 = ASCII `TTIOM-UP` | u16 major at byte 8 = 1, u16 minor at byte 10 = 0 |
 | Manifest | `"format": "ttiom-manifest"` | `"version": [1, 2]` (§ Manifest) |
+| Prompt Cache object, Entry file | bytes 0–7 = ASCII `ttiompc1`, `ttiompe1` | u32 at byte 8 = 1 |
 | Routing trace | bytes 0–7 = ASCII `TTIOM-RT` | u16 major at byte 8 = 2, u16 minor at byte 10 = 1 (REF traces: 1.0, § Step record; 2.0 before the Host tick record, § Host tick record) |
 
 - **Readers** reject a file whose magic or `general.architecture` differs, or whose major version they do not know. They accept any minor version of a major they know, and ignore what they do not understand: unknown GGUF keys, unknown JSON fields, unknown trace record types (skipped by their size), and header bytes beyond the fields they know (every binary header states its own length).
@@ -1013,6 +1015,66 @@ At engine startup (`ModelDir::open`). It reads about 56 MB of headers (16 MiB ea
 - It stops at the first mismatch and names the file, and for the ttiom GGUF files the tensor.
 - It never looks at `usage-profile.learned` or the `.ttiom-` files.
 - **Replicas.** `ttiom-convert verify --replica DIR` (repeatable) checks Replica directories (`reader.replica_dirs`, `docs/engine.md`) instead of the Model Directory's files: the quick check of the Model Directory once, then per DIR, in order: it must open and hold at least one pack the manifest lists (`coded-pack.gguf`, `host-pack.gguf`); each such pack must have the manifest's size; then step 2's items of those packs are hashed from `DIR/<name>`. A failure names `DIR/<name>` (or DIR) and the tensor, exit 1; a pass prints one `verify: ok: replica DIR: …` line per DIR. The engine checks only sizes and header checksums at startup, so run it after copying a pack.
+
+## Prompt Cache files
+
+The Prompt Cache's SSD Tier (`include/ttiom/prompt_cache/ssd.hpp`) keeps one file per Cache Block, Restore Point and Cache Entry in each directory of `prompt_cache.ssd.dirs`. They are a cache: a file that fails any check below is deleted and counts as a miss. Every directory and file is private (prompts are stored in clear text): directories mode 0700, files 0600.
+
+```
+<dir>/<ns>/blocks/<key>-<position>-<payload_bytes>.blk
+<dir>/<ns>/points/<key>-<position>-<payload_bytes>.pt
+<dir>/<ns>/entries/<XXH3-128(id)>.ent
+<dir>/<ns>/tmp/<name>.<seq>.tmp
+```
+
+- `<ns>` is the namespace key and `<key>` the object's position key (the Block's at(p), the point's at(R)), both as 32 lowercase hex digits (§ Checksum, hex form); `<position>` (p or R) and `<payload_bytes>` are decimal, with no sign or leading zeros. The startup scan builds the index from these names alone: no object file is opened before its first load. A name that does not parse is deleted.
+- The Entry file name is the hex form of XXH3-128 of the Entry id's UTF-8 bytes.
+- Every file is written as a temp file in `tmp/`, then renamed into place, so a crash leaves only whole files and temp files; `tmp/` is emptied at startup. With `prompt_cache.ssd.fsync` the file is fsynced before the rename and its directory after it.
+- Other namespaces' directories (any 32-hex-digit name beside `<ns>`) belong to other models or formats: they are never read, and their files are the first deleted when a directory is over its limit.
+
+**Decision:** the index lives in the file names. *Why:* a crash can never leave an index file and the object files disagreeing, and the scan of ~10^5 names needs no reads. *Rejected:* an index file beside the objects, which needs its own crash recovery.
+
+### Object file
+
+A header of H = round_up(96 + 4·B, 4096) bytes (B = the namespace's block tokens; 4,096 for B ≤ 1,000), then the payload zero-padded to a 4,096 multiple: the file is H + round_up(payload_bytes, 4096) bytes and every read is O_DIRECT-aligned. A file of any other size is corrupt.
+
+| Offset | Type | Field | Value |
+|---|---|---|---|
+| 0 | u8[8] | magic | ASCII `ttiompc1` |
+| 8 | u32 | format version | 1 |
+| 12 | u8 | kind | 0 Block, 1 Restore Point |
+| 13 | u8[3] | zero | |
+| 16 | u32 | H | the header bytes |
+| 20 | u8[16] | ns | the namespace key, canonical digest |
+| 36 | u8[16] | key | the object's position key, canonical digest |
+| 52 | i32 | position | a Block's end p, a point's R |
+| 56 | i32 | first token position | a Block's p − B, a point's ⌊R/B⌋·B |
+| 60 | i32 | token count | position − first: B for a Block |
+| 64 | u64 | payload bytes | |
+| 72 | u8[16] | checksum | canonical digest of XXH3-128 over the H header bytes with this field zeroed, then the padded payload |
+| 88 | u8[8] | zero | |
+| 96 | i32[count] | token ids | the ids [first, position) |
+| 96 + 4·count | | zero | to H |
+
+A load checks magic, version, kind, H, ns, key, position, first, payload bytes (against the name), the token ids (against the chain being restored) and the checksum. The checksum is plain XXH3-128 (one piece: payloads are far below 256 MiB).
+
+### Entry file
+
+Magic `ttiompe1`, u32 version 1, then every field of `Entry` (`include/ttiom/prompt_cache/store.hpp`) in declaration order, then the canonical XXH3-128 of all bytes before it. A string is u32 length + bytes; an array u32 count + items; i32 and f64 (times, TTL seconds) little-endian; enums u8.
+
+| Field | Encoding |
+|---|---|
+| id, group, parent | strings |
+| tokens | array of i32 |
+| prompt_tokens, kv_tokens | i32 |
+| segments | array of {begin, end, message: i32; kind, tool: strings} |
+| marks | array of i32 |
+| ttl | mode u8 (0 inherit, 1 fixed, 2 never), seconds f64 |
+| created, last_used | f64, Unix seconds |
+| turns | array of {prompt_end, prompt_tokens, generation_end, matched: i32} |
+| points | array of {position i32, kind u8 (0 segment, 1 mark, 2 prompt_end, 3 generation_end, 4 render), turn i32} |
+
+A bad magic, version or checksum, a length running past the end, or bytes left over make the file corrupt: it is deleted with warning `prompt_cache_entry_corrupt`. The writer rewrites the whole file at each change of the Entry and deletes it when the Entry goes.
 
 ## Routing trace
 

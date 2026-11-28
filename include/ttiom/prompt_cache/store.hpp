@@ -50,6 +50,9 @@ public:
     std::span<const std::byte> span() const { return {data_, size_}; }
     std::uint64_t size() const { return size_; }
     std::uint64_t charge() const { return charge_; }
+    // The charged bytes: span() and its zero tail, a 4 KiB multiple for O_DIRECT I/O.
+    std::span<std::byte> padded() { return {data_, charge_}; }
+    std::span<const std::byte> padded() const { return {data_, charge_}; }
 
 private:
     friend class Store;
@@ -267,7 +270,8 @@ public:
     void set_hooks(TierHooks*);
     void insert_lower(Tier, ObjectKind, Key, std::int32_t position, std::uint64_t bytes, double last_used);
     void restore_entry(Entry);
-    Status attach(Hold&, std::size_t i, Buffer);       // a held object's loaded payload
+    Status attach(Hold&, std::size_t i, Buffer);       // a held object's loaded payload; exists: the Hold gets it
+    Status attach(Hold&, std::size_t i);               // the payload another Hold loaded; not_found: none
     Status mark(Tier, ObjectKind, Key, bool present);  // not_found: no such record
     std::optional<ObjectSummary> object(ObjectKind, Key) const;
     std::vector<ObjectSummary> objects(Tier) const;  // in eviction order

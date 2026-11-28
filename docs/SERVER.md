@@ -119,6 +119,7 @@ Every key, from `--print-config`. Seconds are numbers (fractions allowed). A lis
 | `model.aliases` | list of non-empty strings, `[]` | more model names the server answers to; distinct, none equal to `model.id` |
 | `model.id` | non-empty string, `deepseek-v4.1-flash` | the model name; any name not this or an alias is 404 `model_not_found` |
 | `nonstream.keepalive_s` | seconds > 0, 60 | non-streaming: the headers after this long without a result, then one whitespace byte each such interval (§ Scheduling and timing) |
+| `prompt_cache.api` | bool, true | the `/v1/ttiom/cache` endpoints (§ Prompt cache API); false: unknown paths. The `ttiom:cache` field and the dry run work either way |
 | `queue.max` | int 0–100000, 64 | the Requests that may wait (not yet sent to the engine); one more gets 429. 0 refuses every Request |
 | `queue.timeout_s` | seconds ≥ 0, 0 (off) | a Request still waiting this long after its arrival gets 503 `server_is_overloaded` |
 | `responses.compress_reasoning` | bool, false | `encrypted_content` of reasoning items is written as tag 1 (zlib) instead of tag 0 (§ Generation) |
@@ -140,7 +141,9 @@ Every key, from `--print-config`. Seconds are numbers (fractions allowed). A lis
 | `POST /v1/chat/completions` | a `chat.completion`, or a stream of `chat.completion.chunk` |
 | `POST /v1/responses` | a `response`, or a stream of Responses events |
 | `POST /v1/responses/compact` | a `response.compaction` |
-| `POST /v1/responses/input_tokens` | `{"object": "response.input_tokens", "input_tokens": N}` |
+| `POST /v1/responses/input_tokens` | `{"object": "response.input_tokens", "input_tokens": N, "input_tokens_details": {"cached_tokens": C}}` |
+| `GET /v1/ttiom/cache` | `{"object": "ttiom.cache", …}`: the Prompt Cache's store (§ Prompt cache API) |
+| `GET`, `PUT`, `DELETE /v1/ttiom/cache/{entry}` | one Cache Entry: read, fork or set its TTL, delete (§ Prompt cache API) |
 | `GET /v1/models` | `{"object": "list", "data": [model…]}`: `model.id`, then the aliases |
 | `GET /v1/models/{id}` | the bare model `{"id", "object": "model", "created", "owned_by": "ttiom"}` (`created`: the server's start); 404 `model_not_found` for another id |
 | `GET`, `DELETE /v1/responses/{id}`; `POST /v1/responses/{id}/cancel`; `GET /v1/responses/{id}/input_items` | 404 `not_found`: the server keeps no Responses |
@@ -173,6 +176,7 @@ Request fields are marked **honoured** (used as the API defines it), **mapped** 
 | `audio` | rejected | 400 `unsupported_parameter` |
 | `modalities` | rejected | anything but `["text"]`: 400 `unsupported_value` |
 | `prompt_cache_key`, `promptCacheKey`, `prompt_cache_retention`, `ttiom:cache.entry` | mapped | the Prompt Cache's Cache Group, lifetime and Entry (§ Prompt cache identities) |
+| `ttiom:cache.ttl`, `ttiom:cache.marks` | mapped | the Entry's lifetime and the cut points, by `messages` index (§ Prompt cache API) |
 | `store`, `metadata`, `user`, `service_tier`, `safety_identifier`, `verbosity` | ignored | |
 
 **Output, non-streaming:** `{"id": "chatcmpl-…", "object": "chat.completion", "created", "model", "choices": [{"index": 0, "message": {"role": "assistant", "content", "reasoning_content", "tool_calls", "refusal": null}, "logprobs": null, "finish_reason"}], "usage"}`.
@@ -216,6 +220,7 @@ Request fields are marked **honoured** (used as the API defines it), **mapped** 
 | `background` | rejected | `true`: 400 `unsupported_value` |
 | `conversation` | rejected | 400 `unsupported_parameter` |
 | `prompt_cache_key`, `promptCacheKey`, `prompt_cache_retention`, `ttiom:cache.entry` | mapped | as in Chat Completions (§ Prompt cache identities); `prompt_cache_key` is echoed as given |
+| `ttiom:cache.ttl`, `ttiom:cache.marks` | mapped | as in Chat Completions, marks by `input` index (§ Prompt cache API) |
 | `store`, `truncation`, `metadata`, `service_tier`, `safety_identifier`, `user`, `prompt`, `context_management`, `client_metadata` | ignored | `truncation`, `metadata` and `safety_identifier` are echoed; `store` is echoed `false` |
 
 **Output, non-streaming:** the full response object, every key present: `id` (`resp_…`), `object: "response"`, `created_at`, `completed_at`, `status` (`completed`, `incomplete`), `incomplete_details` (`{"reason": "max_output_tokens"}` on the token limit, which is not an error), `model`, `previous_response_id: null`, `instructions`, `output`, `error`, the echoed `tools`, `tool_choice`, `truncation`, `parallel_tool_calls`, `text`, `top_p`, `presence_penalty`, `frequency_penalty`, `top_logprobs`, `temperature`, `reasoning`, `max_output_tokens`, `max_tool_calls`, `metadata`, `safety_identifier`, `prompt_cache_key`, then `store: false`, `background: false`, `service_tier: "default"`, and `usage` (`input_tokens`, `output_tokens`, `total_tokens`, `input_tokens_details.cached_tokens` (C, as in Chat Completions; also in `response.completed`, `response.incomplete` and the compact endpoint's `usage`), `output_tokens_details.reasoning_tokens`).
@@ -236,11 +241,11 @@ Output items, each with `id`, `type` and `status`: `reasoning` (`rs_…`, `summa
 ### Compact and input_tokens
 
 - **`POST /v1/responses/compact`** reads `model` (required: 400 `missing_required_parameter`), `input`, `instructions` and `previous_response_id` (400 as above); every other field is ignored. It runs one Request: the input plus a summarization instruction, with the default mode and effort, and returns `{"id", "object": "response.compaction", "created_at", "output": [{"id": "cmp_…", "type": "compaction", "encrypted_content"}], "usage"}`. `encrypted_content` is the base64 of the summary text, prefixed with a line saying it summarizes the earlier conversation; sent back as an input item, it becomes that text. Reasoning is not part of it; tool calls are dropped (`warning` `compact_tool_calls_dropped`); a summary cut by the token limit is kept (`warning` `compact_summary_truncated`); an empty one is 500 `empty_summary`. Never streamed.
-- **`POST /v1/responses/input_tokens`** takes the body of `/v1/responses` with the same rejections (`stream` ignored) and returns the engine's count of the rendered prompt. A count over the context is still returned (200); only a prompt line over the engine's `input.max_line_bytes` is 400 `context_length_exceeded`. It waits outside `queue.max` and needs no Session.
+- **`POST /v1/responses/input_tokens`** takes the body of `/v1/responses` with the same rejections (`stream` ignored, the Prompt Cache identity and `ttiom:cache` checked too) and returns the engine's count of the rendered prompt, with `input_tokens_details.cached_tokens` the engine's estimate of the tokens a `generate` would restore (§ Prompt cache API). A count over the context is still returned (200); only a prompt line over the engine's `input.max_line_bytes` is 400 `context_length_exceeded`. It waits outside `queue.max` and needs no Session.
 
 ### Prompt cache identities
 
-The engine's Prompt Cache (`docs/ENGINE-JSONL.md` § Prompt Cache) reuses the KV of an earlier prompt that shares a prefix with the new one; the server only names where a Request belongs. Every `generate` it sends carries `cache`: the identity below, the prompt's segment map (`segments`, each `{end, kind, message, tool}`: `kind` the chat template's name for the piece (`header`, `system`, `tools`, `tool_schema`, `user`, `tool_result`, `reasoning`, `content`, `tool_call`, …, `chat::name`), `tool` the tool's name where one applies (left out when over 256 code points), `message` the Chat Completions `messages` index, or for Responses `instructions` first, then the folded input items; left out where no message applies) and `history_end` (where the Conversation's history ends and the new turn begins). `/v1/chat/completions` and `/v1/responses` resolve the identity; `/v1/responses/compact` sends the segments with no identity (a summary must not move a Conversation's head); `/v1/responses/input_tokens` sends none. The identity comes from the body and the headers, checked after the rest of the body (header names are case-insensitive):
+The engine's Prompt Cache (`docs/ENGINE-JSONL.md` § Prompt Cache) reuses the KV of an earlier prompt that shares a prefix with the new one; the server only names where a Request belongs. Every `generate` it sends carries `cache`: the identity below, the prompt's segment map (`segments`, each `{end, kind, message, tool}`: `kind` the chat template's name for the piece (`header`, `system`, `tools`, `tool_schema`, `user`, `tool_result`, `reasoning`, `content`, `tool_call`, …, `chat::name`), `tool` the tool's name where one applies (left out when over 256 code points), `message` the Chat Completions `messages` index, or for Responses `instructions` first, then the folded input items; left out where no message applies) and `history_end` (where the Conversation's history ends and the new turn begins). `/v1/chat/completions` and `/v1/responses` resolve the identity; `/v1/responses/compact` sends the segments with no identity (a summary must not move a Conversation's head); `/v1/responses/input_tokens` checks the identity but sends none. The identity comes from the body and the headers, checked after the rest of the body (header names are case-insensitive):
 
 | Rank | Source | Result |
 |:--|:--|:--|
@@ -252,9 +257,34 @@ The engine's Prompt Cache (`docs/ENGINE-JSONL.md` § Prompt Cache) reuses the KV
 | — | `prompt_cache_retention` | `"24h"`: the Entry lives 86,400 s; `"in_memory"`, other values and absence: the engine's `prompt_cache.ttl` |
 
 - `x-opencode-session-id` comes first because opencode 2.3.2 sends `X-Session-Id` = its parent's id for a subagent and the source session's id for a fork; only `x-opencode-session-id` names the Conversation itself.
-- `"ttiom:cache"` absent or `null` is none, not an object is 400 `invalid_value` `ttiom:cache`; `entry` `null` is none, another non-string 400. Its other members are ignored.
+- `"ttiom:cache"` absent or `null` is none, not an object is 400 `invalid_value` `ttiom:cache`; `entry` `null` is none, another non-string 400. `ttl` and `marks` are § Prompt cache API's; other members are ignored.
 - `promptCacheKey` is a fallback spelling; opencode and omp send `prompt_cache_key`.
 - The server keeps no cache state. The Prompt Cache itself (on or off, its sizes, `prompt_cache.ttl`) is the engine's: its `prompt_cache.*` keys (`docs/engine.md`) are set with `engine.set`. With it off every `cached_tokens` is 0 and `cache` changes nothing.
+
+### Prompt cache API
+
+A harness (an agent that knows where its Conversations fork and end) can manage its Cache Entries directly (`docs/ENGINE-JSONL.md` § Prompt Cache for what the engine does with them).
+
+**The request field** `"ttiom:cache": {"entry", "ttl", "marks"}` on `/v1/chat/completions`, `/v1/responses` and `/v1/responses/input_tokens` (`/v1/responses/compact` ignores it); `entry` is § Prompt cache identities'. Each bad value is 400 `invalid_value` with `param` its path (`ttiom:cache.ttl`, `ttiom:cache.marks[2]`), before anything reaches the engine.
+
+- **`ttl`**: `"<n><unit>"`, n an integer ≥ 1 and unit `s`, `m`, `h` or `d`, at most 365 d: the Entry's lifetime (`generate.cache.ttl_s`), winning over `prompt_cache_retention`. `null` is no expiry (the one member where `null` is a value). Absent: the engine's `prompt_cache.ttl`. A number is invalid.
+- **`marks`**: up to 16 distinct item indexes, into `messages` (Chat Completions) or `input` (Responses; a string `input` is item 0): the only places where the engine may later cut this prompt and restore it (`docs/ENGINE-JSONL.md` § The `cache` object). Each mark lands at the end of the message its item is part of: Responses fold reasoning, assistant text and calls into one assistant turn, and an item that renders nothing (an ignored item, empty reasoning) takes the message before it, or the Anchor (the end of the system prompt and tools) when there is none. The prompt positions go out sorted and deduplicated. Each mark keeps a Restore Point (≥ 5.3 MB on the device) while the Entry lives, hence the limit.
+
+**The response object** `"ttiom:cache": {"entry", "tier", "dropped_tokens", "expires_at"}` comes only when the Request had `ttiom:cache` or `X-Ttiom-Cache-Entry`, never on an error: at the top level of `chat.completion` and of the stream chunk that carries `finish_reason` (with or without `include_usage`), and of the Responses response object (the body, `response.completed`, `response.incomplete`). `entry`: the Entry the engine stored to (an anonymous one's `~` name too), else the bound one, else `null`; `tier`: where the restore read from, `device`, `host`, `ssd`, or `null` for none; `dropped_tokens`: the Entry's tokens this prompt replaced; `expires_at`: Unix seconds, or `null` for no expiry.
+
+**The endpoints**, over the engine's `cache.*` commands (answered also while Requests run, outside `queue.max`; parked while the engine is not ready and sent once more after an engine end, like a count). They need an API key, and exist only with `prompt_cache.api` (else 404 `not_found`). `{entry}` is one percent-encoded path segment: a Cache Entry name (§ Prompt cache identities' rule), or for GET and DELETE also an anonymous Entry's `~` and 32 lowercase hex digits; else 400 `invalid_value` `entry`. Each 200 body is the fields below that the server adds, followed by the command's `result` fields as the engine sent them (their content is `docs/ENGINE-JSONL.md` § Commands'):
+
+| Endpoint | Command | 200 body |
+|:--|:--|:--|
+| `GET /v1/ttiom/cache` | `cache.stats` | `{"object": "ttiom.cache"}` plus the `cache.stats` result; with the cache off, its `enabled` is false |
+| `GET /v1/ttiom/cache/{entry}` | `cache.get` | `{"object": "ttiom.cache.entry", "id"}` plus the `cache.get` result |
+| `PUT /v1/ttiom/cache/{entry}` `{"from"?, "ttl"?}` | `cache.put` | `{"object": "ttiom.cache.entry", "id"}` plus the `cache.put` result: the Entry after the change |
+| `DELETE /v1/ttiom/cache/{entry}` | `cache.delete` | `{"object": "ttiom.cache.entry.deleted", "id", "deleted": true}` plus the `cache.delete` result |
+
+- **PUT**'s body is a JSON object: `from` an Entry name (an anonymous one allowed) to fork from, `ttl` as in the field (`null`: no expiry); `from: null` is absent, other keys are ignored, and with neither it is 400 `missing_required_parameter`. A `from` onto an existing Entry replaces it; commands on an Entry a running Request is bound to succeed. A `~` name as PUT's `{entry}` is 400 `invalid_value` (only the engine makes anonymous Entries).
+- **Errors:** an Entry the store does not hold (the path's, or PUT's `from`) is 404 `cache_entry_not_found` with `param` `entry` or `from`; a PUT while the engine's Prompt Cache is off (Reproducible Mode without `prompt_cache.reproducible`, or `prompt_cache.host.mib=0`) is 400 `cache_disabled`; other engine errors and the engine's failure map as § Errors says.
+
+**The dry run** `POST /v1/responses/input_tokens` checks `ttiom:cache` as above and returns `input_tokens_details.cached_tokens`, the engine's estimate of the restored tokens. It depends on the prompt's tokens only, so `entry` and `marks` are only checked.
 
 ## Generation
 
@@ -297,6 +327,8 @@ The error object is OpenAI's: `{"error": {"message", "type", "param", "code"}}`.
 | missing or wrong API key | 401 `authentication_error` `invalid_api_key` | — |
 | unknown model | 404 `invalid_request_error` `model_not_found` (`param` `model`) | — |
 | unknown path, `/v1/responses/{id}` | 404 `invalid_request_error` `not_found` | — |
+| unknown Cache Entry (§ Prompt cache API) | 404 `invalid_request_error` `cache_entry_not_found` (`param` `entry` or `from`) | — |
+| `PUT /v1/ttiom/cache/{entry}` with the engine's Prompt Cache off | 400 `invalid_request_error` `cache_disabled` | — |
 | body over `limits.body_bytes` | 413 `invalid_request_error` `request_too_large` | — |
 | WebSocket upgrade | 426 `invalid_request_error` `websocket_not_supported` | — |
 | queue full (`queue.max`) | 429 `requests` `rate_limit_exceeded`, `Retry-After: 10` | — |
@@ -306,7 +338,7 @@ The error object is OpenAI's: `{"error": {"message", "type", "param", "code"}}`.
 
 - The `context_length_exceeded` message is OpenAI's: "This model's maximum context length is L tokens. However, your messages resulted in N tokens. Please reduce the length of the messages." For the line pre-check it names the line's bytes and the engine's limit instead of N.
 - HTTP-level errors, all `invalid_request_error`: 400 `invalid_request` (malformed request or chunked body), 408 `request_timeout` (§ Configuration, `limits.header_timeout_s`), 431 `headers_too_large`. They close the connection; 401 and 404 keep it.
-- `POST /v1/responses/compact` adds 400 `missing_required_parameter` and 500 `server_error` `empty_summary`.
+- `POST /v1/responses/compact` adds 400 `missing_required_parameter` and 500 `server_error` `empty_summary`; `PUT /v1/ttiom/cache/{entry}` adds 400 `missing_required_parameter`.
 
 ## Scheduling and timing
 
@@ -609,7 +641,7 @@ curl -s http://127.0.0.1:8080/v1/responses/input_tokens -H "Authorization: Beare
 ```
 
 ```json
-{"object":"response.input_tokens","input_tokens":101}
+{"object":"response.input_tokens","input_tokens":101,"input_tokens_details":{"cached_tokens":0}}
 ```
 
 An unknown model:

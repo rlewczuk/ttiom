@@ -80,9 +80,10 @@ public:
         config_.finish();
         srv::RunHooks hooks;
         hooks.routes = [](srv::Router& r, srv::Scheduler& s) { add_scheduler_test_route(r, s); };
-        hooks.started = [this](srv::Server& server, srv::Supervisor&) {
+        hooks.started = [this](srv::Server& server, srv::Supervisor& supervisor) {
             const std::lock_guard lock(mutex_);
             port_ = server.bound().at(0).second;
+            supervisor_ = &supervisor;
             cv_.notify_all();
         };
         thread_ = std::thread([this, hooks] {
@@ -104,6 +105,7 @@ public:
     InProcess& operator=(const InProcess&) = delete;
 
     std::uint16_t port() const { return port_; }
+    pid_t engine_pid() const { return supervisor_->pid(); }  // the current engine child, or 0
     TestSignals& signals() { return signals_; }
     std::string log_text() { return buf_.text(); }
     std::vector<nlohmann::json> logs(const std::string& type) {
@@ -164,6 +166,7 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::uint16_t port_ = 0;
+    srv::Supervisor* supervisor_ = nullptr;
     std::optional<int> exit_;
     Clock::time_point exited_;
     std::thread thread_;

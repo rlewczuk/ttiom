@@ -5,8 +5,10 @@
 #include <algorithm>
 #include <ctime>
 #include <memory>
+#include <numeric>
 #include <utility>
 
+#include "server/cache_api.hpp"
 #include "server/cache_identity.hpp"
 #include "server/held_response.hpp"
 #include "server/http_error.hpp"
@@ -402,6 +404,10 @@ ordered_json ChunkStream::head() const {
 }
 
 std::string ChunkStream::chunk(ordered_json delta, std::optional<std::string_view> finish) {
+    return dump(chunk_json(std::move(delta), finish));
+}
+
+ordered_json ChunkStream::chunk_json(ordered_json delta, std::optional<std::string_view> finish) {
     ordered_json j = head();
     ordered_json choice{{"index", 0}};
     if (!finish && !role_sent_) {  // the first output chunk carries the role
@@ -419,7 +425,7 @@ std::string ChunkStream::chunk(ordered_json delta, std::optional<std::string_vie
     if (include_usage_) {
         j["usage"] = nullptr;
     }
-    return dump(j);
+    return j;
 }
 
 std::optional<std::string> ChunkStream::reasoning(std::string_view text) {
@@ -472,8 +478,13 @@ std::optional<std::string> ChunkStream::tool_call_done(int index, std::string_vi
     return std::nullopt;
 }
 
-std::vector<std::string> ChunkStream::finish(gen::Finish finish, const gen::Usage& usage) {
-    std::vector<std::string> out{chunk(ordered_json::object(), gen::name(finish))};
+std::vector<std::string> ChunkStream::finish(
+    gen::Finish finish, const gen::Usage& usage, const ordered_json& ttiom_cache) {
+    ordered_json last = chunk_json(ordered_json::object(), gen::name(finish));
+    if (!ttiom_cache.is_null()) {
+        last["ttiom:cache"] = ttiom_cache;
+    }
+    std::vector<std::string> out{dump(last)};
     if (include_usage_) {
         ordered_json j = head();
         j["choices"] = ordered_json::array();
@@ -534,7 +545,8 @@ std::string Completion::body(
     std::string_view model,
     gen::Finish finish,
     const gen::Usage& usage,
-    bool thinking) const {
+    bool thinking,
+    const ordered_json& ttiom_cache) const {
     ordered_json calls = ordered_json::array();
     for (const Call& c : calls_) {
         if (!c.done) {
@@ -561,13 +573,17 @@ std::string Completion::body(
     message["refusal"] = nullptr;
     ordered_json choice{
         {"index", 0}, {"message", std::move(message)}, {"logprobs", nullptr}, {"finish_reason", gen::name(finish)}};
-    return dump(
-        {{"id", id},
-         {"object", "chat.completion"},
-         {"created", created},
-         {"model", model},
-         {"choices", ordered_json::array({std::move(choice)})},
-         {"usage", usage_json(usage)}});
+    ordered_json j{
+        {"id", id},
+        {"object", "chat.completion"},
+        {"created", created},
+        {"model", model},
+        {"choices", ordered_json::array({std::move(choice)})},
+        {"usage", usage_json(usage)}};
+    if (!ttiom_cache.is_null()) {
+        j["ttiom:cache"] = ttiom_cache;
+    }
+    return dump(j);
 }
 
 // ---- the route ----
@@ -593,7 +609,7 @@ public:
         if (!headers()) {
             return;
         }
-        for (const std::string& c : chunks_.finish(f, u)) {
+        for (const std::string& c : chunks_.finish(f, u, cache::response_object(wire_.request.cache, u))) {
             if (!r_.sse_event(c)) {
                 return;
             }
@@ -703,6 +719,12 @@ void add_routes(Router& router, gen::Generation& generation, Log& log) {
             log.write(Level::debug, {{"type", "cache_identity_ignored"}, {"id", id}, {"source", source}});
         }
         w.request.cache = std::get<gen::CacheIdentity>(std::move(identity));
+        std::vector<std::int64_t> items(w.request.messages.size());  // marks name messages one to one
+        std::iota(items.begin(), items.end(), 0);
+        if (const auto e = cache::request_field(std::get<ordered_json>(body), q, items, w.request.cache)) {
+            request_error(*e);
+            return;
+        }
         for (const std::string& type : w.dropped_tools) {
             log.write(Level::debug, {{"type", "tool_dropped"}, {"tool_type", type}, {"id", id}});
         }
@@ -715,7 +737,14 @@ void add_routes(Router& router, gen::Generation& generation, Log& log) {
         HeldSink sink(r, w);
         const gen::Outcome o = generation.generate(w.request, sink, &r, &r.access());
         if (sink.finished) {
-            sink.held().finish(sink.completion.body(id, created, w.model, *sink.finished, sink.usage, o.thinking));
+            sink.held().finish(sink.completion.body(
+                id,
+                created,
+                w.model,
+                *sink.finished,
+                sink.usage,
+                o.thinking,
+                cache::response_object(w.request.cache, sink.usage)));
         }
     });
 }

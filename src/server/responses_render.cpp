@@ -4,6 +4,7 @@
 
 #include <utility>
 
+#include "server/cache_api.hpp"
 #include "server/responses_codec.hpp"
 
 namespace ttiom::server::responses {
@@ -71,7 +72,7 @@ ordered_json Responder::response_json() const {
     const auto string = [](const std::optional<std::string>& v) {
         return v ? ordered_json(*v) : ordered_json(nullptr);
     };
-    return {
+    ordered_json j{
         {"id", id_},
         {"object", "response"},
         {"created_at", created_at_},
@@ -103,6 +104,12 @@ ordered_json Responder::response_json() const {
         {"metadata", wire_.metadata},
         {"safety_identifier", string(wire_.safety_identifier)},
         {"prompt_cache_key", string(wire_.prompt_cache_key)}};
+    if (usage_) {  // finished: never on response.failed or before the end
+        if (ordered_json c = cache::response_object(wire_.request.cache, *usage_); !c.is_null()) {
+            j["ttiom:cache"] = std::move(c);
+        }
+    }
+    return j;
 }
 
 ordered_json Responder::lifecycle() const { return {{"response", response_json()}}; }

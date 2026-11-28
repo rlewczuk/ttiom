@@ -1576,7 +1576,11 @@ TEST_SUITE("responses_e2e") {
             REQUIRE(r.status == 200);
             return json::parse(r.body);
         };
-        CHECK(count(resp("x")) == json{{"object", "response.input_tokens"}, {"input_tokens", 123}});
+        CHECK(
+            count(resp("x")) == json{
+                                    {"object", "response.input_tokens"},
+                                    {"input_tokens", 123},
+                                    {"input_tokens_details", {{"cached_tokens", 0}}}});
         CHECK(count(resp("x", streaming))["input_tokens"] == 123);
         CHECK(count(resp("bigcount"))["input_tokens"] == 9000);
         check_error(

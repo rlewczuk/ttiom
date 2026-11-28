@@ -115,7 +115,7 @@ std::variant<gen::CacheIdentity, gen::ApiError> resolve_identity(
     }
 
     if (const ordered_json* r = present(body, "prompt_cache_retention"); r != nullptr && *r == "24h") {
-        id.ttl_s = retention_24h_s;
+        id.ttl_s = protocol::Ttl{retention_24h_s};
     }
     return id;
 }

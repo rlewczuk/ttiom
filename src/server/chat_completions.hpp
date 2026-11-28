@@ -44,12 +44,15 @@ public:
     std::optional<std::string> tool_call_start(const generation::ToolCallStart& start);
     std::optional<std::string> tool_call_arguments(int index, std::string_view delta);
     std::optional<std::string> tool_call_done(int index, std::string_view input);
-    std::vector<std::string> finish(generation::Finish finish, const generation::Usage& usage);  // then [DONE]
-    std::optional<std::string> keepalive(std::int64_t prompt_tokens) const;                      // none: an SSE comment
-    static std::string error(const generation::ApiError& error);                                 // the in-stream error
+    // Then [DONE]. ttiom_cache: the ttiom:cache object of the finish_reason chunk; null: none.
+    std::vector<std::string> finish(
+        generation::Finish finish, const generation::Usage& usage, const nlohmann::ordered_json& ttiom_cache = nullptr);
+    std::optional<std::string> keepalive(std::int64_t prompt_tokens) const;  // none: an SSE comment
+    static std::string error(const generation::ApiError& error);             // the in-stream error
 
 private:
     std::string chunk(nlohmann::ordered_json delta, std::optional<std::string_view> finish = std::nullopt);
+    nlohmann::ordered_json chunk_json(nlohmann::ordered_json delta, std::optional<std::string_view> finish);
     nlohmann::ordered_json head() const;
 
     std::string id_, model_;
@@ -77,7 +80,8 @@ public:
         std::string_view model,
         generation::Finish finish,
         const generation::Usage& usage,
-        bool thinking) const;
+        bool thinking,
+        const nlohmann::ordered_json& ttiom_cache = nullptr) const;  // null: no ttiom:cache
 
 private:
     struct Call {

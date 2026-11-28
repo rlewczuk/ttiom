@@ -34,6 +34,7 @@ struct KeepaliveDue {  // the n-th keep-alive is due (one per next(), the latest
 };
 struct Counted {
     std::int64_t prompt_tokens = 0;
+    std::int64_t cached_tokens = 0;  // the count's estimate
 };
 struct Failure {
     enum class Kind : std::uint8_t { queue_full, queue_timeout, engine_restarting, context_length_exceeded } kind{};

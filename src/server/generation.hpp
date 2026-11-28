@@ -65,7 +65,9 @@ struct ResponseFormat {
 // The Request's Prompt Cache identities (cache::resolve_identity), sent as generate.cache with the segment map.
 struct CacheIdentity {
     std::optional<std::string> entry, group, parent;
-    std::optional<std::int64_t> ttl_s;
+    std::optional<protocol::Ttl> ttl_s;  // absent: the engine's TTL; a nullopt Ttl: no expiry
+    std::vector<std::int64_t> marks;     // ttiom:cache.marks as message indexes; -1: the Anchor
+    bool echo = false;                   // the response carries the ttiom:cache object
 };
 struct Request {
     std::optional<std::string> model;
@@ -161,9 +163,9 @@ class Generation {
 public:
     Generation(const Config&, Scheduler&, Log&);
 
-    std::variant<Prepared, ApiError> prepare(const Request&) const;                 // pure: the test seam
-    Outcome generate(const Request&, Sink&, DisconnectSignal*, AccessRecord*);      // blocks until finish or error
-    std::variant<std::int64_t, ApiError> count(const Request&, DisconnectSignal*);  // prompt tokens
+    std::variant<Prepared, ApiError> prepare(const Request&) const;             // pure: the test seam
+    Outcome generate(const Request&, Sink&, DisconnectSignal*, AccessRecord*);  // blocks until finish or error
+    std::variant<Counted, ApiError> count(const Request&, DisconnectSignal*);   // prompt and cached tokens
 
 private:
     std::string new_call_id();

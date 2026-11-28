@@ -104,6 +104,12 @@ public:
 
     void finish() { end_turn(); }
 
+    // The message the last item() is part of: the open turn's index-to-be, else the last pushed one (-1: none).
+    std::int64_t message() const {
+        const auto n = static_cast<std::int64_t>(w_.request.messages.size());
+        return turn_ ? n : n - 1;
+    }
+
 private:
     void message(const ordered_json& it, const std::string& p) {
         const std::string role = required_string(it, "role", p);
@@ -335,9 +341,11 @@ WireRequest build(const ordered_json& b, const ordered_json& history) {
         if (input->is_string()) {
             items.finish();
             r.messages.push_back({gen::Role::user, input->get<std::string>(), "", {}, ""});
+            w.item_messages.push_back(static_cast<std::int64_t>(r.messages.size()) - 1);
         } else if (input->is_array()) {
             for (std::size_t i = 0; i < input->size(); ++i) {
                 items.item((*input)[i], at("input", i));
+                w.item_messages.push_back(items.message());
             }
         } else {
             invalid("input", "must be a string or an array of items");

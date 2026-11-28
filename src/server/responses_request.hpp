@@ -37,6 +37,9 @@ struct WireRequest {
     bool parallel_tool_calls = true;
     bool include_encrypted = false;  // include: reasoning.encrypted_content
     std::vector<Note> notes;
+    // One per `input` item (a string input is item 0): the index of the message it is part of. An item that renders
+    // nothing takes the message before it, -1 when there is none (ttiom:cache.marks).
+    std::vector<std::int64_t> item_messages;
 };
 
 // The bytes into a JSON object; bad JSON or another type → invalid_value.

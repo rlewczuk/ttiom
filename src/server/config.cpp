@@ -119,6 +119,7 @@ const std::vector<KeyDef>& server_keys() {
         number("server.shutdown_grace_s", 30, 0, false),
         boolean("responses.compress_reasoning", false),
         enumeration("responses.dialect", "openai", {"openai", "openresponses"}),
+        boolean("prompt_cache.api", true),
         enumeration("log.level", "info", {"warning", "info", "debug"}),
         boolean("log.access", true),
         enumeration("log.cache", "breaks", {"off", "breaks", "all"}),

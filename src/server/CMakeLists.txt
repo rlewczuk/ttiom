@@ -6,6 +6,8 @@
 add_library(ttiom_server STATIC
         chat_completions.cpp
         chat_completions.hpp
+        cache_api.cpp
+        cache_api.hpp
         cache_identity.cpp
         cache_identity.hpp
         cache_log.cpp

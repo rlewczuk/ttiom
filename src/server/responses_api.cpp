@@ -6,6 +6,7 @@
 #include <memory>
 #include <utility>
 
+#include "server/cache_api.hpp"
 #include "server/cache_identity.hpp"
 #include "server/held_response.hpp"
 #include "server/http_error.hpp"
@@ -137,6 +138,10 @@ std::optional<WireRequest> wire_request(const Request& q, Response& r, Log& log,
             log.write(Level::debug, {{"type", "cache_identity_ignored"}, {"id", id}, {"source", source}});
         }
         w.request.cache = std::get<gen::CacheIdentity>(std::move(resolved));
+        if (const auto e = cache::request_field(std::get<ordered_json>(body), q, w.item_messages, w.request.cache)) {
+            request_error(log, r, *e, id);
+            return std::nullopt;
+        }
     }
     w.request.log_id = id;
     // cppcheck-suppress returnStdMoveLocal // w is a reference into built, which only the move does not copy
@@ -188,7 +193,7 @@ void add_routes(Router& router, gen::Generation& generation, const Config& confi
 
     router.add("POST", "/v1/responses/input_tokens", [&generation, &log, ids](const Request& q, Response& r) {
         const std::string id = ids->next("resp_");
-        auto w = wire_request(q, r, log, id, false);
+        auto w = wire_request(q, r, log, id, true);  // ttiom:cache validated like /v1/responses'
         if (!w) {
             return;
         }
@@ -202,7 +207,10 @@ void add_routes(Router& router, gen::Generation& generation, const Config& confi
         r.send(
             200,
             "application/json",
-            dump({{"object", "response.input_tokens"}, {"input_tokens", std::get<std::int64_t>(n)}}));
+            dump(
+                {{"object", "response.input_tokens"},
+                 {"input_tokens", std::get<Counted>(n).prompt_tokens},
+                 {"input_tokens_details", {{"cached_tokens", std::get<Counted>(n).cached_tokens}}}}));
     });
 
     add_compact_route(router, generation, log, ids);

@@ -274,10 +274,27 @@ p::GenerateCache generate_cache(const CacheIdentity& id, const chat::Rendered& r
     c.entry = id.entry;
     c.group = id.group;
     c.parent = id.parent;
-    if (id.ttl_s) {
-        c.ttl_s = p::Ttl{*id.ttl_s};
-    }
+    c.ttl_s = id.ttl_s;
     c.history_end = rendered.history_end;
+    // The harness's marks at their messages' ends (-1: the Anchor). One left without a place (no Anchor, or a message
+    // with only the header before it) is left out.
+    const std::int64_t floor =
+        !rendered.segments.empty() && rendered.segments.front().kind == chat::Segment::Kind::header
+            ? rendered.segments.front().end
+            : 0;
+    for (const std::int64_t m : id.marks) {
+        std::int64_t end = -1;
+        if (m < 0) {
+            end = rendered.anchor.value_or(-1);
+        } else if (static_cast<std::size_t>(m) < rendered.message_ends.size()) {
+            end = rendered.message_ends[static_cast<std::size_t>(m)];
+        }
+        if (end > floor) {
+            c.marks.push_back(end);
+        }
+    }
+    std::sort(c.marks.begin(), c.marks.end());
+    c.marks.erase(std::unique(c.marks.begin(), c.marks.end()), c.marks.end());
     for (const chat::Segment& s : rendered.segments) {
         p::Segment w;
         w.end = s.end;
@@ -821,7 +838,7 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
     }
 }
 
-std::variant<std::int64_t, ApiError> Generation::count(const Request& r, DisconnectSignal* disconnect) {
+std::variant<Counted, ApiError> Generation::count(const Request& r, DisconnectSignal* disconnect) {
     auto prepared = prepare(r);
     if (auto* e = std::get_if<ApiError>(&prepared)) {
         log_error(*e, r.log_id);
@@ -829,7 +846,7 @@ std::variant<std::int64_t, ApiError> Generation::count(const Request& r, Disconn
     }
     auto result = scheduler_.count(std::get<Prepared>(prepared).generate.prompt, disconnect);
     if (const auto* c = std::get_if<Counted>(&result)) {
-        return c->prompt_tokens;
+        return *c;
     }
     if (std::holds_alternative<Disconnected>(result)) {
         return ApiError{499, "", "client_disconnected", std::nullopt, "The client disconnected.", std::nullopt};
@@ -837,13 +854,13 @@ std::variant<std::int64_t, ApiError> Generation::count(const Request& r, Disconn
     ApiError e;
     if (const auto* f = std::get_if<Failure>(&result)) {
         if (f->kind == Failure::Kind::context_length_exceeded && f->prompt_tokens) {
-            return *f->prompt_tokens;  // the input-token endpoint reports N above the context too
+            return Counted{*f->prompt_tokens};  // the input-token endpoint reports N above the context too
         }
         e = api_error(*f);
     } else {
         const auto& final = std::get<p::FinalEvent>(result);
         if (final.error && final.error->code == p::ErrorCode::context_length_exceeded) {
-            return final.prompt_tokens;
+            return Counted{final.prompt_tokens};
         }
         e = api_error(final);
     }

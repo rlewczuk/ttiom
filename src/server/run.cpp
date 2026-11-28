@@ -13,6 +13,7 @@
 #include <string>
 #include <utility>
 
+#include "server/cache_api.hpp"
 #include "server/chat_completions.hpp"
 #include "server/generation.hpp"
 #include "server/http_settings.hpp"
@@ -102,6 +103,9 @@ int run(const Config& config, Log& log, SignalSource& signals, const RunHooks& h
     chat_completions::add_routes(router, generation, log);
     responses::add_routes(router, generation, config, log);
     models_api::add_routes(router, config, created);
+    if (config.get_bool("prompt_cache.api")) {
+        cache::add_routes(router, *scheduler, log);
+    }
     if (hooks.routes) {
         hooks.routes(router, *scheduler);
     }

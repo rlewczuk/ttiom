@@ -1650,11 +1650,11 @@ TEST_SUITE("generation") {
              script(
                  {{"rules", {{{"type", "count"}, {"when", {{"contains", "bigcount"}}}, {"prompt_tokens", 9000}}}}})});
         const auto ok = b.g().count(chat_req("short"), nullptr);
-        REQUIRE(std::holds_alternative<std::int64_t>(ok));
-        CHECK(std::get<std::int64_t>(ok) > 0);
+        REQUIRE(std::holds_alternative<srv::Counted>(ok));
+        CHECK(std::get<srv::Counted>(ok).prompt_tokens > 0);
         const auto big = b.g().count(chat_req("bigcount"), nullptr);
-        REQUIRE(std::holds_alternative<std::int64_t>(big));
-        CHECK(std::get<std::int64_t>(big) == 9000);
+        REQUIRE(std::holds_alternative<srv::Counted>(big));
+        CHECK(std::get<srv::Counted>(big).prompt_tokens == 9000);
         gen::Request r = chat_req("x");
         r.messages.clear();
         const auto bad = b.g().count(r, nullptr);

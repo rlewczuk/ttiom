@@ -53,6 +53,7 @@ inline std::vector<std::pair<std::string, nlohmann::json>> spec_defaults(const s
         {"server.shutdown_grace_s", 30},
         {"responses.compress_reasoning", false},
         {"responses.dialect", "openai"},
+        {"prompt_cache.api", true},
         {"log.level", "info"},
         {"log.access", true},
         {"log.cache", "breaks"},

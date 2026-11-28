@@ -253,10 +253,10 @@ struct Scheduler::Impl {
                 } else if (f->finish_reason == p::FinishReason::done) {
                     e.prompt_tokens = f->prompt_tokens;
                     if (e.outside) {
-                        end_waiting(e, Counted{f->prompt_tokens});
+                        end_waiting(e, Counted{f->prompt_tokens, f->cached_tokens});
                     } else {
                         e.phase = Entry::Phase::counted;
-                        push(e, Counted{f->prompt_tokens});
+                        push(e, Counted{f->prompt_tokens, f->cached_tokens});
                     }
                 } else if (f->error && f->error->code == p::ErrorCode::context_length_exceeded) {
                     Failure x = failure(Failure::Kind::context_length_exceeded);

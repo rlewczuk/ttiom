@@ -4,12 +4,15 @@
 # DeepSeek's golden pairs in python/tests/client/encoding/ and test/data/chat/ from the source tree and write nothing.
 # ttiom_grammar is linked here only, to compile and match the output grammars.
 add_executable(test_chat
+        break_event.cpp
+        break_event.hpp
         cases.cpp
         cases.hpp
         grammar_check.cpp
         grammar_check.hpp
         parser_stream.cpp
         parser_stream.hpp
+        test_cache_cause.cpp
         test_client_json.cpp
         test_golden.cpp
         test_grammar_oracle.cpp

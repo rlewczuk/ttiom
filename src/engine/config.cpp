@@ -78,6 +78,11 @@ const char* chunk_rule(std::int64_t v) {
     return nullptr;
 }
 
+// A MiB key whose bytes (N << 20) must fit 64 bits.
+const char* mib_bytes_rule(std::int64_t mib) {
+    return mib >= (std::int64_t{1} << 44) ? "must be below 2^44 (its bytes fit 64 bits)" : nullptr;
+}
+
 // Every key but placement.* (POLICY's, from to_json) and fake.*; ../spec.md § Configuration keys, CONFIG spec § Keys.
 const std::vector<KeyDef>& engine_keys() {
     static const std::vector<KeyDef> keys = {
@@ -107,7 +112,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"engram.batch_readers", Kind::integer, 16, 1},
         {"engram.cpus", Kind::cpulist, nullptr, 0, 0, {}, true},
         {"memory.lock_host_variants", Kind::boolean, true},
-        {"memory.cap_mib", Kind::budget, "auto", 1},
+        {"memory.cap_mib", Kind::budget, "auto", 1, int32_max, {}, false, mib_bytes_rule},
         {"moe.host_fill", Kind::boolean, true},
         // The opt-in skip rule (005-SSD-STREAMING/OFFLINE-SKIP); min_keep's bound is k = 6, substitute_top's the
         // 384 experts.
@@ -134,16 +139,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"perf.sync_segments", Kind::boolean, false},
         {"perf.layer_events", Kind::boolean, false},
         // The Prompt Cache (006-CACHE/ENGINE-SAVE; docs/engine.md § Prompt Cache): durations in whole seconds.
-        {"prompt_cache.host.mib",
-         Kind::budget,
-         "auto",
-         0,
-         int32_max,
-         {},
-         false,
-         [](std::int64_t mib) -> const char* {
-             return mib >= (std::int64_t{1} << 44) ? "must be below 2^44 (its bytes fit 64 bits)" : nullptr;
-         }},
+        {"prompt_cache.host.mib", Kind::budget, "auto", 0, int32_max, {}, false, mib_bytes_rule},
         {"prompt_cache.ttl", Kind::integer, 259200, 1},
         {"prompt_cache.orphan_ttl", Kind::integer, 600, 0},
         {"prompt_cache.min_tokens", Kind::integer, 1024, 0},

@@ -335,6 +335,8 @@ TEST_SUITE("memory") {
         CHECK(resolve_cap(std::nullopt, {inf, 7 * kGiB}) == R{0, CapSource::mem_available});
         CHECK(resolve_cap(1'024, {8ULL << 20, 64 * kGiB}) == R{1ULL << 30, CapSource::set});
         CHECK(resolve_cap(200'000, {kCap, 64 * kGiB}) == R{200'000ULL << 20, CapSource::set});
+        // The config key bounds a set cap below 2^44 MiB, so the shift to bytes cannot wrap.
+        CHECK(resolve_cap((1ULL << 44) - 1, {kCap, 64 * kGiB}) == R{((1ULL << 44) - 1) << 20, CapSource::set});
         LedgerInputs in = column_a();
         in.cap = 0;
         in.cap_source = CapSource::mem_available;

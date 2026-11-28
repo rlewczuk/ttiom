@@ -759,11 +759,19 @@ TEST_SUITE("config") {
         CHECK(with_sets({"memory.cap_mib=auto"}).memory_cap_mib() == std::nullopt);
         CHECK(with_sets({"memory.cap_mib=1"}).memory_cap_mib() == 1u);
         CHECK(with_sets({"memory.cap_mib=163840"}).memory_cap_mib() == 163840u);
+        CHECK(with_sets({"memory.cap_mib=17592186044415"}).memory_cap_mib() == (1ULL << 44) - 1);
         for (const char* bad : {"memory.cap_mib=0", "memory.cap_mib=-1", "memory.cap_mib=x", "memory.cap_mib=1.5"}) {
             CAPTURE(bad);
             const ConfigError e = set_error(bad);
             check_names(e, "memory.cap_mib");
             CHECK(std::string(e.what()).find("must be \"auto\" or an integer >= 1") != std::string::npos);
+        }
+        // 2^44 and above: the MiB-to-bytes shift would wrap 64 bits.
+        for (const char* bad : {"memory.cap_mib=17592186044416", "memory.cap_mib=18446744073709551615"}) {
+            CAPTURE(bad);
+            const ConfigError e = set_error(bad);
+            check_names(e, "memory.cap_mib");
+            CHECK(std::string(e.what()).find("must be below 2^44") != std::string::npos);
         }
         CHECK(std::string(set_error("cache.budget_mib=-1").what()).find(">= 0") != std::string::npos);
     }
@@ -1074,9 +1082,9 @@ TEST_SUITE("config") {
         o.hardware_rows = &rows;
         o.memory_limits = MemoryLimits{};  // "auto" would resolve to 0 MiB here
         Config c(o);
-        c.apply_set("memory.cap_mib=17592186044416");  // 2^44 MiB: its bytes would not fit 64 bits
+        c.apply_set("memory.cap_mib=17592186044415");  // 2^44 - 1 MiB, the largest accepted
         c.finish();
-        CHECK(event_of(c)["hardware"] == json{{"cores", 8}, {"cap", 17592186044416ULL}, {"row", "8c-160"}});
+        CHECK(event_of(c)["hardware"] == json{{"cores", 8}, {"cap", 17592186044415ULL}, {"row", "8c-160"}});
     }
 
     TEST_CASE("the measured table: rows of 8 and 16 cores at 128 GiB and the top cap; each form's values") {

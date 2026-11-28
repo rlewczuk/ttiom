@@ -198,6 +198,26 @@ struct CancelAtRestore final : ttiom::test::engine::Forwarding {
     }
 };
 
+// Forwards to the FakeBackend for every Session; once armed, the next restore (on the Step Thread, inside an
+// admission) waits until the reader has queued a sentinel cancel's unknown_cancel, i.e. every line sent before it.
+struct HoldAtRestore final : ttiom::test::engine::Forwarding {
+    using Forwarding::Forwarding;
+    using Forwarding::prefill;
+    void prefill(std::int32_t s, std::span<const std::int32_t> ids, std::size_t full_from) override {
+        fake_.prefill(s, ids, full_from);
+    }
+    std::atomic<bool> armed{false};
+    bool held = false;  // the Step Thread's alone; read after join
+    void restore(
+        std::int32_t s, std::int64_t R, std::span<const std::int32_t> tail, std::span<const std::byte> point) override {
+        Forwarding::restore(s, R, tail, point);
+        if (armed.exchange(false)) {
+            held = h_.err().wait_for(
+                [](const Lines& err) { return warnings(err, "unknown_cancel") > 0; }, ttiom::test::engine::Seconds(30));
+        }
+    }
+};
+
 // Forwards to the FakeBackend for every Session, logging every write_rows call's Session and rows.
 struct RecordWrites final : ttiom::test::engine::Forwarding {
     using Forwarding::Forwarding;
@@ -512,9 +532,17 @@ TEST_SUITE("cache_restore") {
     }
 
     TEST_CASE("engine_cache_exact's steps on FakeBackend: in place and from host give equal ids, rows and logits") {
-        Live live(with({"sessions=2"}));
+        auto h = std::make_unique<EngineHarness>(with({"sessions=2"}));
+        HoldAtRestore backend(*h);
+        h->start(&backend);
+        Live live(std::move(h));
         const Ids B = run_a(live, 32, prompt_of(16, 7), {{"ignore_eos", true}});
-        live.h->send(gen("b_ref", B, 32).dump() + "\n" + gen("b_rest", B, 32).dump() + "\n");
+        // The reader queues b_rest only after its prompt check, so the Step Thread could admit and end b_ref alone:
+        // b_ref's in-place restore is held until b_rest is queued, and both are admitted in one pass.
+        backend.armed = true;
+        live.h->send(
+            gen("b_ref", B, 32).dump() + "\n" + gen("b_rest", B, 32).dump() + "\n" +
+            json{{"type", "cancel"}, {"id", "sentinel"}}.dump() + "\n");
         REQUIRE(live.h->out().wait_for([](const Lines& out) {
             return !of(out, "final", "b_ref").empty() && !of(out, "final", "b_rest").empty();
         }));
@@ -527,6 +555,7 @@ TEST_SUITE("cache_restore") {
         CHECK(final_of(out, "b_ref").at("cached_tokens") == final_of(out, "b_rest").at("cached_tokens"));
         CHECK(live.ids("b_ref") == live.ids("b_rest"));
         live.close();
+        CHECK(backend.held);
         FakeBackend& b = live.h->fake();
         const std::int64_t P = b.position(0);
         REQUIRE(b.position(1) == P);

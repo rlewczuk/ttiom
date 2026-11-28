@@ -172,6 +172,7 @@ struct TierBytes {
 
 struct EntryInfo {
     Entry entry;
+    std::int32_t head_tokens = 0;  // the head's length, also where entries() leaves Entry::tokens empty
     double expires_at = 0;
     std::array<TierBytes, 2> tiers{};
     std::vector<Tiers> block_tiers;                            // per Block i (0: missing)

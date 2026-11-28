@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstring>
+#include <string>
 
 #include "support.hpp"
 
@@ -179,6 +181,34 @@ TEST_CASE("entries: set_ttl takes an explicit TTL and is a use; entries() leaves
     const auto all = s.entries();
     REQUIRE(all.size() == 1);
     CHECK(all[0].entry.tokens.empty());
+    CHECK(all[0].head_tokens == 16);
+    CHECK(s.entry("a")->head_tokens == 16);
     CHECK(all[0].entry.kv_tokens == 16);
     CHECK(all[0].block_tiers.size() == 2);
+}
+
+TEST_CASE("entries: with 1,000 forks of one Entry, each lists the same shared/exclusive bytes as with 2") {
+    Forked f;
+    Store& s = f.s;
+    CHECK(s.fork("c1", "a", {}) == Status::ok);
+    const auto two = s.entries();
+    for (int k = 2; k <= 1000; ++k) {
+        REQUIRE(s.fork("c" + std::to_string(k), "a", {}) == Status::ok);
+    }
+    const auto many = s.entries();
+    REQUIRE(many.size() == 1002);
+    for (const EntryInfo& e : many) {
+        CAPTURE(e.entry.id);
+        const std::string& id = e.entry.id;
+        const EntryInfo& want = *std::find_if(two.begin(), two.end(), [&](const EntryInfo& x) {
+            return x.entry.id == (id.starts_with("c") ? "c1" : id);
+        });
+        CHECK(e.tiers[0].shared == want.tiers[0].shared);
+        CHECK(e.tiers[0].exclusive == want.tiers[0].exclusive);
+        CHECK(e.head_tokens == 40);
+    }
+    // a and its forks share everything; b keeps its own suffix.
+    CHECK(two[0].entry.id == "a");
+    CHECK(two[0].tiers[0].exclusive == 0);
+    CHECK(two[0].tiers[0].shared == 6 * payload);
 }

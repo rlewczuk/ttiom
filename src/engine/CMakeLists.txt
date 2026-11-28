@@ -6,6 +6,8 @@
 target_sources(libttiom
     PRIVATE
         backend.cpp
+        cache_commands.cpp
+        cache_commands.hpp
         codec.cpp
         config.cpp
         device_backend.cpp

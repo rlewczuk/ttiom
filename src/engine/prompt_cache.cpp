@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,17 +37,6 @@ pc::PointKind store_kind(PointKind k) {
         case PointKind::generation_end: return pc::PointKind::generation_end;
     }
     return pc::PointKind::segment;
-}
-
-const char* kind_name(pc::PointKind k) {
-    switch (k) {
-        case pc::PointKind::segment: return "segment";
-        case pc::PointKind::mark: return "mark";
-        case pc::PointKind::prompt_end: return "prompt_end";
-        case pc::PointKind::generation_end: return "generation_end";
-        case pc::PointKind::render: return "render";
-    }
-    return "?";
 }
 
 // Ascending, unique, each in (start, P].
@@ -119,6 +109,17 @@ std::vector<std::int64_t> boundary_positions(
     return out;
 }
 
+const char* point_kind_name(pc::PointKind k) {
+    switch (k) {
+        case pc::PointKind::segment: return "segment";
+        case pc::PointKind::mark: return "mark";
+        case pc::PointKind::prompt_end: return "prompt_end";
+        case pc::PointKind::generation_end: return "generation_end";
+        case pc::PointKind::render: return "render";
+    }
+    return "?";
+}
+
 std::uint64_t point_payload_bytes(const KvLayout& layout, std::int64_t R, std::int32_t block_tokens) {
     const std::int64_t tail = R / block_tokens * block_tokens;
     return point_bytes(layout, R) + (tail < R ? rows_bytes(layout, tail, R) : 0);
@@ -180,7 +181,10 @@ CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t
     return t;
 }
 
-void PromptCache::begin(std::int32_t session) { chains_.at(static_cast<std::size_t>(session)) = {}; }
+void PromptCache::begin(std::int32_t session) {
+    const std::lock_guard lock(chains_mutex_);
+    chains_.at(static_cast<std::size_t>(session)) = {};
+}
 
 bool PromptCache::read_point(const Running& r, Pending& p, const pc::Chain& c, PlannedPoint point) {
     const std::int64_t R = point.position;
@@ -233,8 +237,12 @@ PromptCache::End PromptCache::end(const Running& r) {
     std::vector<std::int32_t> head = p.prompt;
     head.insert(head.end(), r.completion_ids.begin(), r.completion_ids.end());
     SessionChain& chain = chains_.at(s);
-    chain.ids.assign(head.begin(), head.begin() + std::min<std::int64_t>(F, static_cast<std::int64_t>(head.size())));
-    chain.stored = 0;
+    {
+        const std::lock_guard lock(chains_mutex_);
+        chain.ids.assign(
+            head.begin(), head.begin() + std::min<std::int64_t>(F, static_cast<std::int64_t>(head.size())));
+        chain.stored = 0;
+    }
     End out;
     const auto kv = static_cast<std::int32_t>(F);
     const std::int32_t prompt = std::min(static_cast<std::int32_t>(p.prompt.size()), kv);
@@ -295,10 +303,13 @@ PromptCache::End PromptCache::end(const Running& r) {
     nlohmann::json points = nlohmann::json::array();
     if (!done.id.empty()) {
         out.cache.entry = done.id;
+        std::int64_t stored = 0;
         for (const pc::PointRef& q : p.points) {
-            points.push_back({q.position, kind_name(q.kind)});
-            chain.stored = std::max<std::int64_t>(chain.stored, q.position);
+            points.push_back({q.position, point_kind_name(q.kind)});
+            stored = std::max<std::int64_t>(stored, q.position);
         }
+        const std::lock_guard lock(chains_mutex_);
+        chain.stored = stored;
     }
     out.cache.dropped_tokens = done.dropped_tokens;
     out.cache.stored_tokens = done.stored_tokens;
@@ -323,6 +334,20 @@ PromptCache::End PromptCache::end(const Running& r) {
 
 const SessionChain& PromptCache::chain(std::int32_t session) const {
     return chains_.at(static_cast<std::size_t>(session));
+}
+
+std::optional<std::int32_t> PromptCache::resident(std::span<const std::int32_t> tokens, std::int32_t kv_tokens) const {
+    if (kv_tokens <= 0 || static_cast<std::size_t>(kv_tokens) > tokens.size()) {
+        return std::nullopt;
+    }
+    const auto kv = tokens.first(static_cast<std::size_t>(kv_tokens));
+    const std::lock_guard lock(chains_mutex_);
+    for (std::size_t s = 0; s < chains_.size(); ++s) {
+        if (std::ranges::equal(chains_[s].ids, kv)) {
+            return static_cast<std::int32_t>(s);
+        }
+    }
+    return std::nullopt;
 }
 
 }  // namespace ttiom::engine::detail

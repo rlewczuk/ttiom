@@ -7,6 +7,7 @@ target_link_libraries(ttiom_engine_passkey PUBLIC libttiom)
 # The engine's tests (002-ENGINE/ENGINE): one executable, one ctest entry host_engine_<part> per part's suite.
 add_executable(test_engine
         test_breakdown.cpp
+        test_engine_cache_commands.cpp
         test_codec.cpp
         test_config.cpp
         test_device_backend.cpp
@@ -78,6 +79,8 @@ ttiom_add_test(NAME host_engine_score COMMAND test_engine --test-suite=score LAB
 # The Backend's KV I/O seam (006-CACHE/KV-IO/KV-SEAM): sizes, KvReach, FakeBackend's KV I/O, TimedBackend.
 ttiom_add_test(NAME host_engine_kv COMMAND test_engine --test-suite=kv LABEL host)
 ttiom_add_test(NAME host_engine_prompt_cache COMMAND test_engine --test-suite=prompt_cache LABEL host)
+# The Prompt Cache commands cache.stats, get, put and delete (006-CACHE/CACHE-COMMANDS).
+ttiom_add_test(NAME host_engine_cache_commands COMMAND test_engine --test-suite=cache_commands LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
 # Its make_backend cases open the loader fixtures' Model Directories.
 set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)

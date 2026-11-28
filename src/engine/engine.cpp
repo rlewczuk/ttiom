@@ -36,6 +36,7 @@
 
 #include "dense/cpu_mask.hpp"
 #include "engine/events.hpp"
+#include "engine/cache_commands.hpp"
 #include "engine/prompt_cache.hpp"
 #include "engine/prompt_check.hpp"
 #include "engine/request.hpp"
@@ -143,16 +144,6 @@ std::string_view command_type(const protocol::Request& r) {
     return "cache.check_render";
 }
 
-// cache.stats's result while the Prompt Cache is off (§ Prompt Cache).
-json off_stats_result() {
-    return json::parse(R"({"enabled":false,"ns":null,
-        "tiers":{"device":{"sessions":0},"host":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0},
-                 "ssd":{"capacity_bytes":0,"used_bytes":0,"blocks":0,"points":0,"dirs":[]}},
-        "counters":{"lookups":0,"hits":0,"matched_tokens":0,"cached_tokens":0,"stored_tokens":0,"evictions":0,
-                    "evicted_bytes":0},
-        "entries":[]})");
-}
-
 }  // namespace
 
 json perf_layers(std::string_view phase, const std::vector<perf::SegmentTimes>& records) {
@@ -243,13 +234,14 @@ struct EngineState {
     std::set<std::string, std::less<>> live;  // queued and running ids
     std::vector<RunningState> running;        // in admission order
     bool reader_started = false, input_done = false;
-    bool counting = false;  // while the reader encodes or compiles with the hand-off below
+    bool counting = false;  // while the reader encodes, compiles or answers a cache command with the hand-off below
     // The hand-off to the reader's arrival checks (a count, every generate; docs/ENGINE-JSONL.md § Prompts):
     // run()'s Codec, ModelInfo and Vocabulary, set before `ready` and revoked before run() returns; L is
     // limits.context_length.
     const Codec* codec = nullptr;
     ModelInfo info{};
     std::optional<grammar::Vocabulary> vocabulary;
+    const PromptCache* commands = nullptr;  // prompt_cache, for the reader's cache commands; null while off
 
     std::mutex out_mutex;        // guards writes to out and err, and `silent`
     Clock::time_point last_out;  // the last stdout line's write (out_mutex)
@@ -472,11 +464,19 @@ struct EngineState {
         std::optional<Request> generate{};                // its prompt moved to `prompt`; nullopt for a count
         std::optional<grammar::Vocabulary> vocabulary{};  // a generate's
     };
+    // A cache command the reader answers from the store once it has released queue_mutex (§ Prompt Cache).
+    struct CommandJob {
+        std::string id;
+        protocol::Request command;
+        const PromptCache* cache;
+    };
+    using ReaderJob = std::variant<ArrivalJob, CommandJob>;
 
     // One stdin line; queue_mutex held. ttiom_protocol's parse() makes every check that needs no engine state; the
-    // live id is checked here, before the line's own faults (§ Requests). A count, or a generate once the Codec is
-    // known, past those checks is returned, with `counting` set.
-    std::optional<ArrivalJob> handle_locked(const std::string& line) {
+    // live id is checked here, before the line's own faults (§ Requests). A count, a generate once the Codec is
+    // known, or a cache command while the Prompt Cache is on, past those checks is returned, with `counting` set: the
+    // store is never called with queue_mutex held.
+    std::optional<ReaderJob> handle_locked(const std::string& line) {
         const auto now = Clock::now();
         auto parsed = protocol::parse(line, limits);
         if (auto* r = std::get_if<protocol::Rejection>(&parsed)) {
@@ -534,14 +534,20 @@ struct EngineState {
                 .codec = codec,
                 .info = info,
                 .limit = limits.context_length};
+        } else if (
+            codec != nullptr && commands != nullptr && !std::holds_alternative<protocol::CheckRender>(*request)) {
+            counting = true;
+            std::string command_id = id;
+            return CommandJob{.id = std::move(command_id), .command = std::move(*request), .cache = commands};
         } else {
             answer_command(*request);
         }
         return std::nullopt;
     }
 
-    // A Prompt Cache command (§ Prompt Cache), answered here on the reader, never queued. The Prompt Cache is off:
-    // stats reports it off and no Entry exists. queue_mutex held.
+    // A Prompt Cache command (§ Prompt Cache), answered here on the reader, never queued, while the Prompt Cache is
+    // off (stats reports it off and no Entry exists), and cache.check_render's interim answer (006-CACHE/RENDER-CHECK).
+    // queue_mutex held.
     void answer_command(const protocol::Request& request) {
         const std::string& id = std::visit([](const auto& x) -> const std::string& { return x.id; }, request);
         if (codec == nullptr) {
@@ -585,6 +591,7 @@ struct EngineState {
         }
         const bool count = !job.generate;
         if (!count && !c.rejection && (!job.generate->grammar || g.grammar)) {
+            job.generate->prompt = std::move(job.prompt);  // its boundaries place the Prompt Cache's targets
             queue_checked(
                 std::move(*job.generate),
                 Compiled{
@@ -620,6 +627,27 @@ struct EngineState {
         emit(out, std::move(f));
     }
 
+    // A cache command from the store's index (cache_commands.hpp), without queue_mutex: count's final with its result
+    // or its unknown_entry error.
+    void answer(const CommandJob& job) {
+        std::variant<json, protocol::FinalError> a;
+        try {
+            a = answer_cache(job.command, *job.cache);
+        } catch (...) {  // bad_alloc: the reader's failure path, once run() may return
+            end_count();
+            throw;
+        }
+        end_count();
+        protocol::FinalEvent f = final_event(job.id, protocol::FinishReason::done, 0, 0, 0, reproducible, {}, {});
+        if (auto* result = std::get_if<json>(&a)) {
+            f.result = std::move(*result);
+        } else {
+            f.finish_reason = protocol::FinishReason::error;
+            f.error = std::get<protocol::FinalError>(std::move(a));
+        }
+        emit(out, std::move(f));
+    }
+
     // Ends the reader's window in the same section that queues `r`, so request_stop() either finds it queued or the
     // reader finds `stop` set: one cancel final either way. After fail(), nothing.
     void queue_checked(Request r, Compiled c) {
@@ -650,12 +678,13 @@ struct EngineState {
         std::unique_lock lock(queue_mutex);
         codec = nullptr;
         vocabulary.reset();
+        commands = nullptr;
         queue_cv.wait(lock, [this] { return !counting; });
     }
 
     // One line from the splitter; false once the engine stops reading.
     bool handle(const protocol::Line& line) {
-        std::optional<ArrivalJob> job;
+        std::optional<ReaderJob> job;
         {
             const std::lock_guard lock(queue_mutex);
             if (stop) {
@@ -671,7 +700,7 @@ struct EngineState {
             }
         }
         if (job) {
-            answer(std::move(*job));
+            std::visit([this](auto&& j) { answer(std::forward<decltype(j)>(j)); }, std::move(*job));
         }
         check_out();
         return true;
@@ -749,10 +778,10 @@ void Running::begin() {
     last_ = before_;
     (void)backend.take_segments();  // an earlier request's, left by a failure
     reached_ = true;
-    backend.reset(session);
-    if (state_.prompt_cache) {
+    if (state_.prompt_cache) {  // first: the reader must never see the Session resident once its KV goes
         state_.prompt_cache->begin(session);
     }
+    backend.reset(session);
 }
 
 namespace {
@@ -1351,6 +1380,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
                 s.codec = &codec;
                 s.info = info;
                 s.vocabulary = vocabulary;
+                s.commands = s.prompt_cache.get();
             }
             s.emit(
                 s.err,

@@ -113,6 +113,20 @@ public:
         }
         return out;
     }
+    // Waits until at least n lines are complete, without parsing them; false after the timeout.
+    bool wait_count(std::size_t n, Seconds timeout = Seconds(5)) {
+        std::unique_lock lock(mutex_);
+        return cv_.wait_for(lock, timeout, [&] { return lines_.size() >= n; });
+    }
+    std::size_t count() const {
+        const std::lock_guard lock(mutex_);
+        return lines_.size();
+    }
+    // When line i's newline was written.
+    std::chrono::steady_clock::time_point arrival(std::size_t i) const {
+        const std::lock_guard lock(mutex_);
+        return arrivals_.at(i);
+    }
     // Waits until pred(lines()) holds; false after the timeout.
     bool wait_for(const std::function<bool(const std::vector<json>&)>& pred, Seconds timeout = Seconds(5)) {
         const auto deadline = std::chrono::steady_clock::now() + timeout;
@@ -159,6 +173,7 @@ protected:
             }
             if (traits_type::to_char_type(c) == '\n') {
                 lines_.push_back(std::move(current_));
+                arrivals_.push_back(std::chrono::steady_clock::now());
                 current_.clear();
             } else {
                 current_ += traits_type::to_char_type(c);
@@ -183,6 +198,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable cv_;
     std::vector<std::string> lines_;
+    std::vector<std::chrono::steady_clock::time_point> arrivals_;  // per line
     std::optional<ttiom::protocol::Stream> stream_;
     mutable std::size_t checked_ = 0;
     std::string current_;

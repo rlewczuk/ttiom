@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <span>
@@ -38,6 +39,9 @@ prompt_cache::Key prompt_cache_ns(std::string_view kv_identity, std::string_view
 // to the items' (a tokenizer that normalizes): such a prompt gets no boundary targets.
 std::vector<std::int64_t> boundary_positions(const protocol::Prompt&, std::span<const std::int32_t> ids, const Codec&);
 
+// A Restore Point kind's wire name (docs/ENGINE-JSONL.md § Prompt Cache).
+const char* point_kind_name(prompt_cache::PointKind);
+
 // A Restore Point's payload: read_point(R)'s bytes, then read_rows(⌊R/B⌋·B, R)'s (none when R is a multiple of B).
 std::uint64_t point_payload_bytes(const KvLayout&, std::int64_t R, std::int32_t block_tokens);
 
@@ -47,7 +51,7 @@ struct SessionChain {
     std::int64_t stored = 0;  // the deepest Restore Point committed for them; 0: none
 };
 
-// Step Thread only; the Store itself is thread-safe. Made only while the Prompt Cache is on.
+// Step Thread only, but for resident(); the Store itself is thread-safe. Made only while the Prompt Cache is on.
 class PromptCache {
 public:
     struct Options {
@@ -77,6 +81,9 @@ public:
     };
     End end(const Running&);
     const SessionChain& chain(std::int32_t session) const;
+    // Any thread: the lowest idle Session whose fed ids are the head's KV rows, tokens[0, kv_tokens). A running
+    // Session's chain is cleared at its begin(), so it is never resident.
+    std::optional<std::int32_t> resident(std::span<const std::int32_t> tokens, std::int32_t kv_tokens) const;
 
 private:
     struct Pending {
@@ -96,6 +103,8 @@ private:
     KvLayout layout_;
     std::function<void(std::string_view, std::string_view)> warn_;
     std::vector<Pending> pending_;
+    mutable std::mutex
+        chains_mutex_;  // guards chains_ against resident(); the Step Thread, its only writer, reads freely
     std::vector<SessionChain> chains_;
 };
 

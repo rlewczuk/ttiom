@@ -121,15 +121,6 @@ struct State {
         return it == refs.end() ? std::span<const Ref>{} : std::span<const Ref>(it->second);
     }
 
-    std::size_t referrer_count(const RecKey& rk) const {
-        const auto r = refs_of(rk);
-        std::unordered_set<const Entry*> seen;
-        for (const Ref& x : r) {
-            seen.insert(x.entry);
-        }
-        return seen.size();
-    }
-
     ObjectFacts facts(const Record& r) const {
         return {
             .object = ref_of(r),
@@ -489,20 +480,40 @@ struct State {
         return d;
     }
 
+    // info() copies Entry member by member (to leave out the tokens): a new member must be added there too.
+    static_assert(sizeof(Entry) == 256, "Entry changed: copy its new members in info(), then update this size");
     EntryInfo info(const EntryState& es, bool with_tokens) const {
         EntryInfo out;
-        out.entry = static_cast<const Entry&>(es);
-        if (!with_tokens) {
-            out.entry.tokens.clear();
-        }
+        const Entry& e = es;
+        out.entry = {
+            .id = e.id,
+            .group = e.group,
+            .parent = e.parent,
+            .tokens = with_tokens ? e.tokens : std::vector<std::int32_t>{},
+            .prompt_tokens = e.prompt_tokens,
+            .kv_tokens = e.kv_tokens,
+            .segments = e.segments,
+            .marks = e.marks,
+            .ttl = e.ttl,
+            .created = e.created,
+            .last_used = e.last_used,
+            .turns = e.turns,
+            .points = e.points};
+        out.head_tokens = static_cast<std::int32_t>(e.tokens.size());
         out.expires_at = es.expires_at;
+        // Shared: another Entry names it too. The first Ref of another Entry ends the scan, so a listing over many
+        // forks of one head stays linear in its objects.
+        const auto shared_with = [&](const RecKey& rk) {
+            const auto r = refs_of(rk);
+            return std::any_of(r.begin(), r.end(), [&](const Ref& x) { return x.entry != &e; });
+        };
         const auto count = [&](const RecKey& rk, bool is_block) -> std::pair<Tiers, std::uint64_t> {
             const auto it = records.find(rk);
             if (it == records.end()) {
                 return {0, 0};
             }
             const Record& r = it->second;
-            const bool shared = referrer_count(rk) > 1;
+            const bool shared = shared_with(rk);
             for (std::size_t t = 0; t < 2; ++t) {
                 if ((r.tiers & (1u << t)) == 0) {
                     continue;

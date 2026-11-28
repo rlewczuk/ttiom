@@ -60,6 +60,11 @@ struct ResponseFormat {
     nlohmann::ordered_json schema;
     bool strict = false;
 };
+// The Request's Prompt Cache identities (cache::resolve_identity), sent as generate.cache with the segment map.
+struct CacheIdentity {
+    std::optional<std::string> entry, group, parent;
+    std::optional<std::int64_t> ttl_s;
+};
 struct Request {
     std::optional<std::string> model;
     std::vector<Message> messages;
@@ -75,13 +80,21 @@ struct Request {
     std::optional<bool> parallel_tool_calls;
     ResponseFormat response_format;
     bool stream = false;
+    CacheIdentity cache;
     std::string log_id;  // the access line's id
 };
 
 enum class Finish : std::uint8_t { stop, length, tool_calls };
 std::string_view name(Finish);
-struct Usage {  // total = prompt + completion
+struct UsageCache {
+    std::optional<std::string> tier;   // the admission progress's cache.tier; absent on a miss
+    std::optional<double> restore_ms;  // set when the admission progress had a cache
+    nlohmann::ordered_json final;      // the final's cache by its wire names; null when absent
+};
+// total = prompt + completion; cached = the final's cached_tokens.
+struct Usage {
     std::int64_t prompt = 0, completion = 0, reasoning = 0, cached = 0;
+    UsageCache cache;
 };
 struct ToolCallStart {
     int index = 0;

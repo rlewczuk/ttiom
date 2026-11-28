@@ -56,12 +56,15 @@ private:
 };
 
 // run() on its own thread with the test route; the port and the engine's pid once started. transcript false: no
-// fake.transcript engine set (build/ttiom rejects that key), so sent() reads nothing.
+// fake.transcript engine set (build/ttiom rejects that key), so sent() reads nothing. level: the captured Log's.
 class InProcess {
 public:
     InProcess(
-        const std::vector<std::string>& sets, const std::vector<std::string>& engine_sets, bool transcript = true) :
-        os_(&buf_), log_(os_, srv::Level::info) {
+        const std::vector<std::string>& sets,
+        const std::vector<std::string>& engine_sets,
+        bool transcript = true,
+        srv::Level level = srv::Level::info) :
+        os_(&buf_), log_(os_, level) {
         using namespace std::chrono_literals;
         config_.apply_set("listen.http=127.0.0.1:0");
         config_.apply_set(fake_engine_command());

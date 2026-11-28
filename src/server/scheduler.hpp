@@ -79,14 +79,20 @@ public:
     // A count outside the FIFO and queue.max, parked like a Request; on the caller's thread.
     std::variant<Counted, Failure, protocol::FinalEvent, Disconnected> count(
         protocol::Prompt prompt, DisconnectSignal* disconnect);
+    // A Prompt Cache command (cache.*), outside the FIFO and queue.max like a count; its id is assigned here. Its
+    // final as the engine sent it (done with a result, or an error). Like a count, it is under queue.timeout_s while
+    // parked or sent: past it, Failure{queue_timeout}, and a final that comes later is dropped. Another request type
+    // is invalid_argument.
+    std::variant<protocol::FinalEvent, Failure, Disconnected> command(
+        protocol::Request command, DisconnectSignal* disconnect);
     void on_engine_state(EngineState state, const EngineInfo* info);  // the Supervisor's listener
     void add_routes(Router& router);                                  // GET /health
 
     // For run's shutdown sequence.
     struct Active {
-        std::size_t running = 0, queued = 0;  // sent generates; waiting Requests and counts
+        std::size_t running = 0, queued = 0;  // sent generates; waiting Requests, counts and commands
     };
-    void begin_shutdown();  // submit and count → Failure{engine_restarting}; dispatch goes on
+    void begin_shutdown();  // submit, count and command → Failure{engine_restarting}; dispatch goes on
     Active active() const;
     std::size_t fail_all();  // waiting → Failure; sent → one cancel and Failure; returns how many were cancelled
 

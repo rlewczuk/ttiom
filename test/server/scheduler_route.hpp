@@ -2,12 +2,13 @@
 
 #pragma once
 
-// The test-only route POST /test/generate over a Scheduler (never in the binary). Body: {"prompt": text, "stream":
-// bool}. Streaming: from HeadersDue on, one SSE data line per RequestEvent, {"event", "ms" (since the handler got the
-// Request), …}, Counted's held until the headers; the first token calls output_started(). An ending event before
-// the headers is a plain response: a final 200 {"final": finish_reason}, a Failure error_for's (400
+// The test-only routes POST /test/generate and /test/command over a Scheduler (never in the binary). Body: {"prompt":
+// text, "stream": bool}. Streaming: from HeadersDue on, one SSE data line per RequestEvent, {"event", "ms" (since the
+// handler got the Request), …}, Counted's held until the headers; the first token calls output_started(). An ending
+// event before the headers is a plain response: a final 200 {"final": finish_reason}, a Failure error_for's (400
 // context_length_exceeded for that kind). Non-streaming: through HeldResponse, the final as {"final": …}.
 
+#include <atomic>
 #include <chrono>
 #include <nlohmann/json.hpp>
 #include <string>
@@ -53,7 +54,24 @@ inline std::string final_json(const ttiom::protocol::FinalEvent& f) {
         .dump();
 }
 
-inline void add_scheduler_test_route(srv::Router& router, srv::Scheduler& scheduler) {
+// command_result, when given, receives the index of the alternative each /test/command's Scheduler::command returned
+// (0 FinalEvent, 1 Failure, 2 Disconnected); -1 before.
+inline void add_scheduler_test_route(
+    srv::Router& router, srv::Scheduler& scheduler, std::atomic<int>* command_result = nullptr) {
+    // POST /test/command: {"entry": e} → cache.get e through Scheduler::command; its final as final_json, a Failure
+    // as send_failure.
+    router.add("POST", "/test/command", [&scheduler, command_result](const srv::Request& q, srv::Response& r) {
+        const auto body = nlohmann::json::parse(q.body);
+        auto x = scheduler.command(ttiom::protocol::CacheGet{"", body.at("entry").get<std::string>()}, &r);
+        if (command_result != nullptr) {
+            *command_result = static_cast<int>(x.index());
+        }
+        if (const auto* f = std::get_if<ttiom::protocol::FinalEvent>(&x)) {
+            r.send(200, "application/json", final_json(*f));
+        } else if (const auto* f = std::get_if<srv::Failure>(&x)) {
+            send_failure(r, *f);
+        }
+    });
     router.add("POST", "/test/generate", [&scheduler](const srv::Request& q, srv::Response& r) {
         const auto start = std::chrono::steady_clock::now();
         const auto body = nlohmann::json::parse(q.body);

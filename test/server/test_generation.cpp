@@ -32,6 +32,7 @@
 #include "server/supervisor.hpp"
 #include "temp_dir.hpp"
 #include "ttiom/chat/template.hpp"
+#include "ttiom/protocol/event.hpp"
 #include "ttiom/protocol/request.hpp"
 
 using namespace std::chrono_literals;
@@ -887,6 +888,7 @@ TEST_SUITE("generation") {
             p::Generate g = u.ok(cases[i]).generate;
             g.id = "fx-" + std::to_string(i + 1);
             g.prompt = coalesced(g.prompt);
+            g.cache.reset();  // its segment ends count the uncoalesced parts (the cache_identity suite checks them)
             lines += p::serialize(p::Request{g});  // one line, with its newline
         }
         // TTIOM_WRITE_FIXTURE=<path> writes the lines there instead of comparing (regenerating the fixture).
@@ -1164,6 +1166,20 @@ TEST_SUITE("generation") {
         CHECK(access.reasoning_tokens == 2);
         CHECK(access.finish_reason == "stop");
         CHECK(!access.id.empty());
+    }
+
+    // Usage::cache.final is written by hand (plan Decision 8): it must equal the protocol writer's final.cache.
+    TEST_CASE("generate: usage.cache.final equals the protocol's final.cache") {
+        p::FinalEvent f;
+        f.finish_reason = p::FinishReason::stop;
+        f.cache = p::FinalCache{"sid:x", 3, 9, 1700000000};
+        const json want = json::parse(p::serialize(p::Event{f})).at("cache");
+        REQUIRE(want.size() == 4);  // every member set
+        Bench b({script({{"rules", {{{"when", {{"contains", "store"}}}, {"final", {{"cache", want}}}}}}})});
+        RecordingSink s;
+        b.g().generate(req("store this"), s, nullptr, nullptr);
+        REQUIRE(s.finished);
+        CHECK(json(s.usage.cache.final) == want);
     }
 
     TEST_CASE("generate: two calls, then parallel_tool_calls false") {

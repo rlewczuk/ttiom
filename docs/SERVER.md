@@ -4,7 +4,7 @@
 
 The code: `app/server_main.cpp` (command line, exit codes), `src/server/` (`ttiom_server`: HTTP and TLS, config and log, supervisor, scheduler, the API-neutral generation core, the Chat Completions, Responses and Models endpoints), `src/protocol/` (`ttiom_protocol`, the protocol's types, shared with the engine), `src/chat/` (`ttiom_chat`: the chat template and the output parser). Tests: `test/server/`.
 
-Terms: a **Request** is one API call, served as one engine request; it runs in one **Session** of the engine; a **Conversation** spreads over many Requests, and the server does not track it (`GLOSSARY.md`).
+Terms: a **Request** is one API call, served as one engine request; it runs in one **Session** of the engine; a **Conversation** spreads over many Requests; the server keeps no state of it and names it to the engine's Prompt Cache only through the Cache Entry its session headers bind (§ Prompt cache identities, `GLOSSARY.md`).
 
 ## Building and running
 
@@ -171,13 +171,14 @@ Request fields are marked **honoured** (used as the API defines it), **mapped** 
 | `logprobs`, `top_logprobs` | rejected | `true`, > 0: 400 `unsupported_value` |
 | `audio` | rejected | 400 `unsupported_parameter` |
 | `modalities` | rejected | anything but `["text"]`: 400 `unsupported_value` |
-| `store`, `metadata`, `user`, `service_tier`, `prompt_cache_key`, `safety_identifier`, `verbosity` | ignored | |
+| `prompt_cache_key`, `promptCacheKey`, `prompt_cache_retention`, `ttiom:cache.entry` | mapped | the Prompt Cache's Cache Group, lifetime and Entry (§ Prompt cache identities) |
+| `store`, `metadata`, `user`, `service_tier`, `safety_identifier`, `verbosity` | ignored | |
 
 **Output, non-streaming:** `{"id": "chatcmpl-…", "object": "chat.completion", "created", "model", "choices": [{"index": 0, "message": {"role": "assistant", "content", "reasoning_content", "tool_calls", "refusal": null}, "logprobs": null, "finish_reason"}], "usage"}`.
 
 - `content` is `null` when the answer is only tool calls; `reasoning_content` is present in thinking mode only; `tool_calls` lists the complete calls (`{id: "call_…", type: "function", function: {name, arguments}}`, or `{id, type: "custom", custom: {name, input}}`); a call cut off by `length` is left out.
 - `finish_reason`: `stop`, `length`, or `tool_calls` when a call completed.
-- `usage`: `prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_tokens_details.cached_tokens` (always 0), `completion_tokens_details.reasoning_tokens` (the tokens before `</think>`).
+- `usage`: `prompt_tokens`, `completion_tokens`, `total_tokens`, `prompt_cache_hit_tokens` (C, the prompt tokens the engine took from its Prompt Cache: its `final.cached_tokens`), `prompt_cache_miss_tokens` (`prompt_tokens` − C), `prompt_tokens_details.cached_tokens` (C), `completion_tokens_details.reasoning_tokens` (the tokens before `</think>`). `prompt_cache_hit_tokens` and `prompt_cache_miss_tokens` are DeepSeek's names, which omp reads.
 
 **Output, streaming** (`text/event-stream`, `data:` lines):
 
@@ -213,9 +214,10 @@ Request fields are marked **honoured** (used as the API defines it), **mapped** 
 | `previous_response_id` | rejected | 400 `previous_response_not_found` |
 | `background` | rejected | `true`: 400 `unsupported_value` |
 | `conversation` | rejected | 400 `unsupported_parameter` |
-| `store`, `truncation`, `metadata`, `service_tier`, `safety_identifier`, `prompt_cache_key`, `user`, `prompt`, `context_management`, `client_metadata` | ignored | `truncation`, `metadata`, `safety_identifier` and `prompt_cache_key` are echoed; `store` is echoed `false` |
+| `prompt_cache_key`, `promptCacheKey`, `prompt_cache_retention`, `ttiom:cache.entry` | mapped | as in Chat Completions (§ Prompt cache identities); `prompt_cache_key` is echoed as given |
+| `store`, `truncation`, `metadata`, `service_tier`, `safety_identifier`, `user`, `prompt`, `context_management`, `client_metadata` | ignored | `truncation`, `metadata` and `safety_identifier` are echoed; `store` is echoed `false` |
 
-**Output, non-streaming:** the full response object, every key present: `id` (`resp_…`), `object: "response"`, `created_at`, `completed_at`, `status` (`completed`, `incomplete`), `incomplete_details` (`{"reason": "max_output_tokens"}` on the token limit, which is not an error), `model`, `previous_response_id: null`, `instructions`, `output`, `error`, the echoed `tools`, `tool_choice`, `truncation`, `parallel_tool_calls`, `text`, `top_p`, `presence_penalty`, `frequency_penalty`, `top_logprobs`, `temperature`, `reasoning`, `max_output_tokens`, `max_tool_calls`, `metadata`, `safety_identifier`, `prompt_cache_key`, then `store: false`, `background: false`, `service_tier: "default"`, and `usage` (`input_tokens`, `output_tokens`, `total_tokens`, `input_tokens_details.cached_tokens` 0, `output_tokens_details.reasoning_tokens`).
+**Output, non-streaming:** the full response object, every key present: `id` (`resp_…`), `object: "response"`, `created_at`, `completed_at`, `status` (`completed`, `incomplete`), `incomplete_details` (`{"reason": "max_output_tokens"}` on the token limit, which is not an error), `model`, `previous_response_id: null`, `instructions`, `output`, `error`, the echoed `tools`, `tool_choice`, `truncation`, `parallel_tool_calls`, `text`, `top_p`, `presence_penalty`, `frequency_penalty`, `top_logprobs`, `temperature`, `reasoning`, `max_output_tokens`, `max_tool_calls`, `metadata`, `safety_identifier`, `prompt_cache_key`, then `store: false`, `background: false`, `service_tier: "default"`, and `usage` (`input_tokens`, `output_tokens`, `total_tokens`, `input_tokens_details.cached_tokens` (C, as in Chat Completions; also in `response.completed`, `response.incomplete` and the compact endpoint's `usage`), `output_tokens_details.reasoning_tokens`).
 
 Output items, each with `id`, `type` and `status`: `reasoning` (`rs_…`, `summary: []`, `content: [{type: "reasoning_text", text}]`, `encrypted_content` with the include), `message` (`msg_…`, `role: "assistant"`, `content: [{type: "output_text", text, annotations: [], logprobs: []}]`), `function_call` (`fc_…`, `call_id`, `name`, `arguments`), `custom_tool_call` (`ctc_…`, `call_id`, `name`, `input`). The item cut off by the token limit is last, with status `incomplete`. A call the parser ends incomplete (malformed DSML, or the token limit inside a calls block) keeps its `arguments` (or `input`) so far with status `incomplete`, in `response.output_item.done` too, and its raw text follows as a `message`; the response's `status` still follows the finish.
 
@@ -234,6 +236,24 @@ Output items, each with `id`, `type` and `status`: `reasoning` (`rs_…`, `summa
 
 - **`POST /v1/responses/compact`** reads `model` (required: 400 `missing_required_parameter`), `input`, `instructions` and `previous_response_id` (400 as above); every other field is ignored. It runs one Request: the input plus a summarization instruction, with the default mode and effort, and returns `{"id", "object": "response.compaction", "created_at", "output": [{"id": "cmp_…", "type": "compaction", "encrypted_content"}], "usage"}`. `encrypted_content` is the base64 of the summary text, prefixed with a line saying it summarizes the earlier conversation; sent back as an input item, it becomes that text. Reasoning is not part of it; tool calls are dropped (`warning` `compact_tool_calls_dropped`); a summary cut by the token limit is kept (`warning` `compact_summary_truncated`); an empty one is 500 `empty_summary`. Never streamed.
 - **`POST /v1/responses/input_tokens`** takes the body of `/v1/responses` with the same rejections (`stream` ignored) and returns the engine's count of the rendered prompt. A count over the context is still returned (200); only a prompt line over the engine's `input.max_line_bytes` is 400 `context_length_exceeded`. It waits outside `queue.max` and needs no Session.
+
+### Prompt cache identities
+
+The engine's Prompt Cache (`docs/ENGINE-JSONL.md` § Prompt Cache) reuses the KV of an earlier prompt that shares a prefix with the new one; the server only names where a Request belongs. Every `generate` it sends carries `cache`: the identity below, the prompt's segment map (`segments`, each `{end, kind, message, tool}`: `kind` the chat template's name for the piece (`header`, `system`, `tools`, `tool_schema`, `user`, `tool_result`, `reasoning`, `content`, `tool_call`, …, `chat::name`), `tool` the tool's name where one applies (left out when over 256 code points), `message` the Chat Completions `messages` index, or for Responses `instructions` first, then the folded input items; left out where no message applies) and `history_end` (where the Conversation's history ends and the new turn begins). `/v1/chat/completions` and `/v1/responses` resolve the identity; `/v1/responses/compact` sends the segments with no identity (a summary must not move a Conversation's head); `/v1/responses/input_tokens` sends none. The identity comes from the body and the headers, checked after the rest of the body (header names are case-insensitive):
+
+| Rank | Source | Result |
+|:--|:--|:--|
+| 1 | body `"ttiom:cache".entry`, else header `X-Ttiom-Cache-Entry` | the Cache Entry as given: 1–128 bytes of ASCII letters, digits, `_ . : -`; else 400 `invalid_value` with `param` `ttiom:cache.entry` or `X-Ttiom-Cache-Entry` |
+| 2 | else the first present of `x-opencode-session-id`, `X-Session-Id`, `session-id` | the Entry `sid:<value>`; an empty value or one that fails the rule is ignored (debug `cache_identity_ignored`), and no later header is tried |
+| 3 | `prompt_cache_key`, else `promptCacheKey`, whatever ranks 1–2 gave | the Cache Group (Entries that may share KV): a non-empty string of at most 256 bytes; empty or longer gives no group (the same debug line); not a string: 400 `invalid_value` |
+| 4 | none of ranks 1–2 | no Entry: the engine's anonymous Entry |
+| — | `x-opencode-parent-session-id`, else `x-parent-session-id` | the parent Entry `sid:<value>` (lineage only); an empty value or one that fails the rule is ignored |
+| — | `prompt_cache_retention` | `"24h"`: the Entry lives 86,400 s; `"in_memory"`, other values and absence: the engine's `prompt_cache.ttl` |
+
+- `x-opencode-session-id` comes first because opencode 2.3.2 sends `X-Session-Id` = its parent's id for a subagent and the source session's id for a fork; only `x-opencode-session-id` names the Conversation itself.
+- `"ttiom:cache"` absent or `null` is none, not an object is 400 `invalid_value` `ttiom:cache`; `entry` `null` is none, another non-string 400. Its other members are ignored.
+- `promptCacheKey` is a fallback spelling; opencode and omp send `prompt_cache_key`.
+- The server keeps no cache state. The Prompt Cache itself (on or off, its sizes, `prompt_cache.ttl`) is the engine's: its `prompt_cache.*` keys (`docs/engine.md`) are set with `engine.set`. With it off every `cached_tokens` is 0 and `cache` changes nothing.
 
 ## Generation
 
@@ -330,7 +350,7 @@ One JSON object per line on stdout, flushed, each `{"t": <Unix seconds, ms resol
 | `engine_exit` | info | `pid`, `exit_t` (the exit's time), `exit` or `signal`, `cause` (`crash`, `stop`, `startup_timeout`, `liveness`, `desync`, `protocol_mismatch`), `ended` (the Requests and counts it ended) |
 | `restart` | info | `delay_ms` (the backoff), `reset` (whether `engine.reset_command` ran) |
 | `shutdown` | info | `phase` `signal` with `signal`, `running`, `queued`; `phase` `cancel` with `cancelled` |
-| `access` | always, with `log.access` | `conn`, `id` (the engine request id, once sent), `method`, `path`, `status`, `client` (address:port), `scheme`, `ms` (from the end of the headers); when they apply: `aborted`, `queue_ms`, `prefill_ms`, `decode_ms`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `finish_reason`, `error_code`. A client that disconnects before any response gets status 499 with `aborted` (nothing is written). A connection over `limits.connections` gets a line with empty `method` and `path`, status 503 |
+| `access` | always, with `log.access` | `conn`, `id` (the engine request id, once sent), `method`, `path`, `status`, `client` (address:port), `scheme`, `ms` (from the end of the headers); when they apply: `aborted`, `queue_ms`, `prefill_ms`, `decode_ms`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `cached_tokens` (with `prompt_tokens`: C, § Prompt cache identities), `cache_tier` (where the reused KV came from, the engine's `progress.cache.tier`; absent on a miss), `restore_ms` (its restore time; both only when the engine reported a lookup), `finish_reason`, `error_code`. A client that disconnects before any response gets status 499 with `aborted` (nothing is written). A connection over `limits.connections` gets a line with empty `method` and `path`, status 503 |
 | `request_error` | info | `code`, `status`, `message`, `id` (the response id, `chatcmpl-…` or `resp_…`): a Request answered with a 4xx |
 | `warning` | warning | `code`, `message`, and per code: `id` (the response id) for a Request's warnings; 5xx answers (`engine_restarting`, `server_is_overloaded`, `internal_error`, `empty_summary`) with `status`; `requeued` (`id`, `new_id`: engine ids), `grammar_fallback` (`reason` `unsupported_grammar` with `id`, `new_id`: engine ids, and the engine's `message`; or `line_too_long` with `line_bytes`, `max_line_bytes`), `dsml_malformed`, `tool_not_allowed`, `extra_tool_call_dropped`, `bad_json_parameter`, `response_format_invalid` (`output`, with `log.traffic` `http` or `all`), `compact_tool_calls_dropped` (`count`), `compact_summary_truncated`; the engine's `engine_bad_line` (`stream`, `text`: its first 256 bytes), `engine_desync`, `engine_spawn_failed`, `engine_pipe_size`, `engine_poll`, `reset_failed`; HTTP's `transport_failed`, `accept_failed`, `tls_failed` (`conn` where known) |
 | `error` | always | `code`, `message`: `bad_config` (`key`), `bind_failed` (`address`), `startup_failed`, `engine_not_executable`, `engine_bad_config`, `engine_protocol_mismatch`, `handler_failed` (`conn`, `method`, `path`), `connection_failed` (`conn`), `accept_failed` (`scheme`) |
@@ -339,6 +359,7 @@ One JSON object per line on stdout, flushed, each `{"t": <Unix seconds, ms resol
 | `engine_traffic` | always, with `log.traffic` `all` | `dir` (`in` to stdin, `out` from stdout, `err` from stderr), `line` |
 | `tool_dropped`, `item_ignored`, `compaction_undecodable`, `reasoning_undecodable` | debug | `id`; Chat Completions `tool_type`, Responses `detail` |
 | `forced_chat_mode`, `penalties_ignored` | debug | `id` |
+| `cache_identity_ignored` | debug | `id` (the response id), `source` (the header or field whose value was ignored, § Prompt cache identities; the value is not logged) |
 | `tls_handshake_failed` | debug | `reason`, `client` |
 | `engine_unknown_id`, `engine_unrouted` | debug | `engine_unknown_id`: `id` (an engine event for no live Request); `engine_unrouted`: `cause` (`desync`: a stdout line after a desync; `unrouted`: a type with no route), the line itself only in `engine_traffic` |
 
@@ -396,6 +417,25 @@ Tested 2026-11-22 at ttiom 43a346c with opencode 1.19.6: the agent task, the lon
 - No timeout is needed: opencode's `headerTimeout` (300 s to headers) is met by the header rule, and its `chunkTimeout` (300 s between chunks) is reset by any byte, so the SSE comments and the usage keep-alive chunks reset it every `stream.keepalive_s`. opencode always sends `stream_options.include_usage`, and its keep-alive chunks carry the stream's own id and model, as opencode needs.
 - With an id containing "deepseek" opencode resends prior reasoning as `reasoning_content`, which the server renders by DeepSeek's rules.
 - A turn over the context less `limit.output` (131,072 − 32,768 = 98,304 tokens) makes opencode compact the session after its answer: one more Request that prefills the whole history again (≈ 10 min at 100k tokens).
+- **Prompt cache:** add `"setCacheKey": true` to the provider's `options`. opencode then sends `prompt_cache_key`, one key for a session and its subagents (the Cache Group). Its session headers need no setting: `x-opencode-session-id` binds each session's own Entry (§ Prompt cache identities). Checked on the wire with opencode 2.3.2 (below); opencode 1.19.6, as tested above, is unverified for this.
+
+  One captured request (opencode 2.3.2 with `setCacheKey: true`, the server's `log.traffic` `http` `traffic` lines; `research/opencode-request-capture.md` of the 006-CACHE/SERVER-CACHE Issue), headers without `authorization`, `b3`, `traceparent` and `Content-Length`, the body's keys with `messages` and `tools` trimmed:
+
+  ```
+  POST /v1/chat/completions
+  Content-Type: application/json
+  User-Agent: opencode/latest/2.3.2/cli
+  x-opencode-client: cli
+  x-opencode-project: a609d3dc5d4fd2352be96175790dba567eee0509
+  x-opencode-session: ses_dded7a0adffeC7cbIPdXzezXb9
+  x-opencode-session-id: ses_dded7a0adffeC7cbIPdXzezXb9
+  x-session-affinity: ses_dded7a0adffeC7cbIPdXzezXb9
+  x-session-id: ses_dded7a0adffeC7cbIPdXzezXb9
+
+  {"model": "deepseek-v4.1-flash", "messages": [2 messages], "tools": [13 tools], "stream": true, "stream_options": {"include_usage": true}, "max_completion_tokens": 32768, "prompt_cache_key": "ses_dded7a0adffeC7cbIPdXzezXb9"}
+  ```
+
+  In a top-level session all four session headers and the key carry the session id; it resolves to the Entry `sid:ses_dded7a0adffeC7cbIPdXzezXb9` in the Cache Group `ses_dded7a0adffeC7cbIPdXzezXb9`. Its title requests (to `small_model`) carry the same key and headers. Without `setCacheKey` the headers are the same and the body has no `prompt_cache_key`.
 
 ### omp
 
@@ -419,6 +459,7 @@ providers:
 
 - No timeout is needed on a local host (localhost, 127.0.0.1, 0.0.0.0, `::1`, 10.x, 192.168.x, 172.16–31.x, `*.local`), in Chat Completions or Responses mode: omp then has no timeout on headers or before its first progress event, and a 300 s idle timeout after it that only progress events reset. omp sends `stream_options.include_usage`, and it counts a chunk with a top-level `usage` as progress, so the usage keep-alive chunk resets its idle timer every `stream.keepalive_s` until the first token; SSE comments do not count.
 - omp resends prior reasoning as `reasoning_content` on every assistant turn, and parses DSML leaking into content back into tool calls.
+- **Prompt cache:** in the model entry, `compat: { supportsPromptCacheKey: true, promptCacheSessionHeader: x-session-id }` (merged into any other `compat` keys). `supportsPromptCacheKey` makes Chat Completions mode send `prompt_cache_key` (Responses mode always sends it); `promptCacheSessionHeader` names the header that carries the same value, omp's session id (a UUIDv7; with `--no-session` a fresh one per process), which then binds the Entry `sid:<id>` (§ Prompt cache identities). `compat.sessionHeader` is not sent at all: omp 19.0.1 copies only `compat` keys its resolved compat already has and drops it without a warning. Checked on the wire with omp 19.0.1 in both modes.
 - omp's built-in `llama.cpp` provider probes `127.0.0.1:8080` at startup with `GET /models` and `GET /props`, without a key; with `auth.keys` set these get 401 (`invalid_api_key` in the `access` lines), which is harmless. `disabledProviders: [llama.cpp]` in `~/.omp/agent/config.yml` stops the probes.
 
 **Two non-local cases need settings.** Both use values that cover the longest prefill at the full context: 131,072 tokens at ≈ 128 tokens/s ≈ 17 min, so 1,800,000 ms. Each is set in the model's `compat` (it wins), or with the environment variables `PI_STREAM_FIRST_EVENT_TIMEOUT_MS=1800000` and `PI_STREAM_IDLE_TIMEOUT_MS=1800000` in omp's environment.
@@ -502,7 +543,7 @@ curl -s http://127.0.0.1:8080/v1/chat/completions -H "Authorization: Bearer $TTI
 ```
 
 ```json
-{"id":"chatcmpl-…","object":"chat.completion","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! How can I help?","refusal":null},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":8,"total_tokens":17,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
+{"id":"chatcmpl-…","object":"chat.completion","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"message":{"role":"assistant","content":"Hello! How can I help?","refusal":null},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":9,"completion_tokens":8,"total_tokens":17,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":9,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}
 ```
 
 Streaming Chat Completions, in thinking mode, with usage:
@@ -519,7 +560,7 @@ data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634
 
 data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}],"usage":null}
 
-data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12,"total_tokens":72,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":5}}}
+data: {"id":"chatcmpl-…","object":"chat.completion.chunk","created":1795345634,"model":"deepseek-v4.1-flash","choices":[],"usage":{"prompt_tokens":60,"completion_tokens":12,"total_tokens":72,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":60,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":5}}}
 
 data: [DONE]
 ```
@@ -589,7 +630,7 @@ curl -s --cacert server.crt https://127.0.0.1:8443/health   # 200 when ready
 
 - **Client timeouts.** A local Chat Completions client needs none (§ Clients). A client that gives up before the output starts usually has a timeout on headers or between events shorter than the queue wait plus prefill; omp off the local host needs the settings of § omp, in either mode. A client timeout before headers makes the SDKs retry, and the retry prefills again.
 - **Long prefill.** The engine prefills ≈ 128 tokens/s at 1 Session (decode ≈ 10 tokens/s), so a 45k-token prompt takes ≈ 350 s before the first token, and a full 131,072-token context ≈ 17 min. The `access` line's `prefill_ms` and `prompt_tokens` show it.
-- **Every Request prefills its whole prompt again.** There is no KV reuse yet: each Request of a Conversation runs its full history through prefill, so turns get slower as the Conversation grows. Compact the Conversation (`/v1/responses/compact`, or the harness's own compaction) when the prefill gets too long.
+- **Requests prefill their whole prompt again** (`cached_tokens` 0). A Request reuses earlier KV only through the engine's Prompt Cache; `cached_tokens` (in `usage` and the `access` line) shows how much of its prompt was reused, and the rest is prefilled. 0 on every Request: the Prompt Cache is off (the engine's `prompt_cache.*` keys), or the client sends no identity (§ Prompt cache identities: the settings of § opencode and § omp; `log.level=debug` shows ignored values as `cache_identity_ignored`). The prefill still grows with the part not reused, so compact the Conversation (`/v1/responses/compact`, or the harness's own compaction) when it gets too long.
 - **429 `rate_limit_exceeded`** with `Retry-After: 10`: `queue.max` Requests already wait. Raise `queue.max`, or run more Sessions (`engine.set` `sessions=N`, within the device's memory).
 - **503 `engine_restarting`:** the engine is restarting after a failure (see `engine_exit` and its `cause`, and the `engine` lines before it), the server is shutting down, or the engine failed for good (`/health` `failed`, an `error` line). Clients retry after `Retry-After`.
 - **503 `server_is_overloaded`:** a Request waited longer than `queue.timeout_s`, or an HTTP connection came over `limits.connections` (`Retry-After: 1`). On the HTTPS listener a connection over `limits.connections` is closed before the TLS handshake, with no 503: clients see a connection error, which they retry. The `access` line still says 503.
@@ -603,4 +644,4 @@ curl -s --cacert server.crt https://127.0.0.1:8443/health   # 200 when ready
 - **HTTP:** a header block of at most 64 KiB and 100 fields (431); headers within `limits.header_timeout_s`, the body at 16 KiB/s or more (408); a body of at most `limits.body_bytes` (413), valid UTF-8 (400); client JSON (the body and tool-call `arguments`) nests at most 256 levels (400); keep-alive connections idle up to `limits.idle_timeout_s`; writes within `limits.send_timeout_s`. HTTP/1.1 with keep-alive, chunked bodies and `Expect: 100-continue`.
 - **Queue:** `queue.max` (64) waiting Requests (429 above it), optionally `queue.timeout_s`; `/v1/responses/input_tokens` counts are outside it.
 - **Engine:** `sessions` Requests at once and `context_length` tokens of prompt plus output (from the engine's `ready`; `docs/engine.md`); the `generate` line at most the engine's `input.max_line_bytes` (8 MiB by default); `stop` at most 16 strings; engine output lines at most 1 MiB (longer ones are skipped and logged).
-- **Unsupported** (the 003-SERVER Epic's exclusions): the Anthropic Messages API, legacy `/v1/completions`, embeddings and scoring over HTTP; HTTP/2, WebSocket (426), CORS; `/metrics`; image and audio input, `n` > 1, logprobs, reasoning summaries; stored Responses (`previous_response_id`, background Responses, `GET`/`DELETE`/`cancel`/`input_items`); KV reuse (`cached_tokens` is always 0); validating output against a `json_schema` (constrained decoding covers the JSON Schema subset of `ttiom::chat::output_grammar`, and loosens what it does not support); more than one model per server and rate limits per key.
+- **Unsupported** (the 003-SERVER Epic's exclusions): the Anthropic Messages API, legacy `/v1/completions`, embeddings and scoring over HTTP; HTTP/2, WebSocket (426), CORS; `/metrics`; image and audio input, `n` > 1, logprobs, reasoning summaries; stored Responses (`previous_response_id`, background Responses, `GET`/`DELETE`/`cancel`/`input_items`); validating output against a `json_schema` (constrained decoding covers the JSON Schema subset of `ttiom::chat::output_grammar`, and loosens what it does not support); more than one model per server and rate limits per key.

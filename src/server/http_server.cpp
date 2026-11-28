@@ -577,6 +577,15 @@ void Server::Impl::access_line(
     if (a.reasoning_tokens) {
         line["reasoning_tokens"] = *a.reasoning_tokens;
     }
+    if (a.cached_tokens) {
+        line["cached_tokens"] = *a.cached_tokens;
+    }
+    if (a.cache_tier) {
+        line["cache_tier"] = *a.cache_tier;
+    }
+    if (a.restore_ms) {
+        line["restore_ms"] = *a.restore_ms;
+    }
     if (!a.finish_reason.empty()) {
         line["finish_reason"] = a.finish_reason;
     }

@@ -6,6 +6,7 @@
 #include <memory>
 #include <utility>
 
+#include "server/cache_identity.hpp"
 #include "server/held_response.hpp"
 #include "server/http_error.hpp"
 #include "server/responses_compact.hpp"
@@ -108,8 +109,9 @@ void request_error(Log& log, Response& r, const gen::ApiError& e, const std::str
     send_error(r, reply_of(e));
 }
 
-// The body built, its notes logged; none after a 400 was sent.
-std::optional<WireRequest> wire_request(const Request& q, Response& r, Log& log, const std::string& id) {
+// The body built, its notes logged, and with `identity` its Prompt Cache identity resolved; none after a 400 was
+// sent.
+std::optional<WireRequest> wire_request(const Request& q, Response& r, Log& log, const std::string& id, bool identity) {
     auto body = parse_body(q.body);
     if (const auto* e = std::get_if<gen::ApiError>(&body)) {
         request_error(log, r, *e, id);
@@ -123,6 +125,18 @@ std::optional<WireRequest> wire_request(const Request& q, Response& r, Log& log,
     WireRequest& w = std::get<WireRequest>(built);
     for (const Note& n : w.notes) {
         log.write(Level::debug, {{"type", n.what}, {"detail", n.detail}, {"id", id}});
+    }
+    if (identity) {
+        std::vector<std::string> ignored;
+        auto resolved = cache::resolve_identity(std::get<ordered_json>(body), q, &ignored);
+        if (const auto* e = std::get_if<gen::ApiError>(&resolved)) {
+            request_error(log, r, *e, id);
+            return std::nullopt;
+        }
+        for (const std::string& source : ignored) {
+            log.write(Level::debug, {{"type", "cache_identity_ignored"}, {"id", id}, {"source", source}});
+        }
+        w.request.cache = std::get<gen::CacheIdentity>(std::move(resolved));
     }
     w.request.log_id = id;
     // cppcheck-suppress returnStdMoveLocal // w is a reference into built, which only the move does not copy
@@ -149,7 +163,7 @@ void add_routes(Router& router, gen::Generation& generation, const Config& confi
         [&generation, &log, ids, model_id, dialect, compress_reasoning](const Request& q, Response& r) {
             const std::int64_t created = std::time(nullptr);
             const std::string id = ids->next("resp_");
-            auto w = wire_request(q, r, log, id);
+            auto w = wire_request(q, r, log, id, true);
             if (!w) {
                 return;
             }
@@ -174,7 +188,7 @@ void add_routes(Router& router, gen::Generation& generation, const Config& confi
 
     router.add("POST", "/v1/responses/input_tokens", [&generation, &log, ids](const Request& q, Response& r) {
         const std::string id = ids->next("resp_");
-        auto w = wire_request(q, r, log, id);
+        auto w = wire_request(q, r, log, id, false);
         if (!w) {
             return;
         }

@@ -1184,6 +1184,43 @@ TEST_SUITE("fake_engine") {
         }
     }
 
+    TEST_CASE("rule cache: the admission progress's cache and prefilled, the final's default, a final patch wins") {
+        const json cache = {{"matched_tokens", 900}, {"cached_tokens", 800}, {"tier", "host"}, {"restore_ms", 12.5}};
+        const json rules = json::array(
+            {{{"when", {{"contains", "hit"}}}, {"prompt_tokens", 1000}, {"cache", cache}},
+             {{"when", {{"contains", "patch"}}},
+              {"cache", {{"matched_tokens", 0}, {"cached_tokens", 0}, {"restore_ms", 0.0}}},
+              {"final",
+               {{"cached_tokens", 5}, {"cache", {{"entry", "e"}, {"dropped_tokens", 0}, {"stored_tokens", 9}}}}}}});
+        const Run r = serve(
+            {set_script({{"rules", rules}})},
+            {generate("h", "hit", {{"max_tokens", 2}}), generate("p", "patch", {{"max_tokens", 2}})});
+        const json admission = r.of(Stream::out, "progress", "h").at(0);
+        CHECK(admission["cache"] == cache);
+        CHECK(admission["prefilled"] == 800);
+        CHECK(admission["prompt_tokens"] == 1000);
+        CHECK(r.of(Stream::out, "progress", "h").back()["prefilled"] == 1000);
+        CHECK(r.final_of("h")["cached_tokens"] == 800);
+        CHECK(!r.final_of("h").contains("cache"));
+        CHECK(!r.of(Stream::out, "progress", "p").at(0)["cache"].contains("tier"));  // a miss
+        CHECK(r.final_of("p")["cached_tokens"] == 5);
+        CHECK(r.final_of("p")["cache"] == json{{"entry", "e"}, {"dropped_tokens", 0}, {"stored_tokens", 9}});
+
+        for (const json& bad :
+             {json{{"cache", 5}},
+              json{{"cache", {{"cached_tokens", -1}}}},
+              json{{"cache", {{"cached_tokens", "x"}}}},
+              json{{"type", "count"}, {"cache", json::object()}},
+              json{{"type", "cache.get"}, {"cache", json::object()}}}) {
+            CAPTURE(bad);
+            Fake f({set_script({{"rules", json::array({bad})}})});
+            const Run x = f.finish();
+            CHECK(x.f.exit_code == 2);
+            REQUIRE(x.err.size() == 1);
+            CHECK(x.err[0]["message"].get<std::string>().starts_with("fake.script: rules[0].cache"));
+        }
+    }
+
     TEST_CASE("command rules: when.index counts per type, times spends the rule") {
         const json rules = json::array(
             {{{"type", "cache.get"},

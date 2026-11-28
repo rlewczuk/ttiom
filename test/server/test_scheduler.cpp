@@ -326,13 +326,15 @@ void check_error(const Failure& f, int status, const std::string& code) {
 }
 
 // A Fixture serving the scheduler's routes and the test route.
-std::unique_ptr<ttiom::test::server::Fixture> serve(Scheduler& s, std::vector<std::string> keys = {}) {
+// command_result: as add_scheduler_test_route's.
+std::unique_ptr<ttiom::test::server::Fixture> serve(
+    Scheduler& s, std::vector<std::string> keys = {}, std::atomic<int>* command_result = nullptr) {
     auto settings = ttiom::test::server::test_settings();
     settings.keys = std::move(keys);
     settings.send_timeout = std::chrono::duration<double>(2);
-    return std::make_unique<ttiom::test::server::Fixture>(settings, [&s](srv::Router& r) {
+    return std::make_unique<ttiom::test::server::Fixture>(settings, [&s, command_result](srv::Router& r) {
         s.add_routes(r);
-        ttiom::test::server::add_scheduler_test_route(r, s);
+        ttiom::test::server::add_scheduler_test_route(r, s, command_result);
     });
 }
 std::string post(const json& body) {
@@ -1069,6 +1071,162 @@ TEST_SUITE("scheduler") {
         killer.join();
         REQUIRE(std::holds_alternative<Counted>(across));
         CHECK(b.sent("count", "crash").size() == 2);
+    }
+
+    TEST_CASE("command()") {
+        const auto final_of_command = [](const std::variant<p::FinalEvent, Failure, Disconnected>& x) {
+            REQUIRE(std::holds_alternative<p::FinalEvent>(x));
+            return std::get<p::FinalEvent>(x);
+        };
+        SUBCASE("answered while a generate runs at sessions 1 and the queue is full; at queue.max 0; as sent") {
+            const json rules = {
+                {{"when", {{"contains", "long"}}}, {"prefill_ms", 1500}},
+                {{"type", "cache.get"},
+                 {"when", {{"index", 0}}},
+                 {"final",
+                  {{"finish_reason", "done"}, {"error", nullptr}, {"result", {{"entry", "e"}, {"parent", nullptr}}}}}},
+                {{"type", "cache.delete"}, {"error", {{"code", "bad_request"}, {"message", "scripted"}}}}};
+            Bench b({"sessions=1", "input.max_line_bytes=4096", script({{"rules", rules}})}, fast(1));
+            b.ready();
+            Consumer a(b.sched(), "long A");
+            Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
+            Consumer w(b.sched(), "wait W");
+            Consumer full(b.sched(), "full F");
+            REQUIRE(failure_of(full.wait().back()) != nullptr);
+            CHECK(failure_of(full.wait().back())->kind == Failure::Kind::queue_full);
+
+            const auto t0 = Clock::now();
+            const p::FinalEvent got = final_of_command(b.sched().command(p::CacheGet{"", "e"}, nullptr));
+            CHECK(ms_since(t0) < slack_ms(1000));
+            CHECK(!a.done());
+            CHECK(got.finish_reason == p::FinishReason::done);
+            CHECK(got.result == json{{"entry", "e"}, {"parent", nullptr}});
+            const auto sent = b.sent("cache.get");
+            REQUIRE(sent.size() == 1);
+            CHECK(sent[0]["req"]["entry"] == "e");
+            CHECK(sent[0]["req"]["id"] == got.id);  // the scheduler's id
+
+            // Error finals as the engine sent them: the fake's unknown_entry, a scripted one.
+            const p::FinalEvent unknown = final_of_command(b.sched().command(p::CacheGet{"", "e"}, nullptr));
+            CHECK(unknown.finish_reason == p::FinishReason::error);
+            REQUIRE(unknown.error);
+            CHECK(unknown.error->code == p::ErrorCode::unknown_entry);  // NOLINT(bugprone-unchecked-optional-access)
+            const p::FinalEvent scripted = final_of_command(b.sched().command(p::CacheDelete{"", "e"}, nullptr));
+            REQUIRE(scripted.error);
+            CHECK(scripted.error->code == p::ErrorCode::bad_request);  // NOLINT(bugprone-unchecked-optional-access)
+            CHECK(scripted.error->message == "scripted");              // NOLINT(bugprone-unchecked-optional-access)
+
+            // A line over input.max_line_bytes fails like a count's.
+            const auto big = b.sched().command(p::CheckRender{"", "e", p::Text{std::string(5000, 'y')}}, nullptr);
+            REQUIRE(std::holds_alternative<Failure>(big));
+            CHECK(std::get<Failure>(big).kind == Failure::Kind::context_length_exceeded);
+            CHECK(std::get<Failure>(big).line_bytes > 4096);
+            CHECK(b.sent("cache.check_render").empty());
+
+            for (const p::Request& r :
+                 {p::Request{p::Generate{}}, p::Request{p::Score{}}, p::Request{p::Count{}}, p::Request{p::Cancel{}}}) {
+                CHECK_THROWS_AS(b.sched().command(r, nullptr), std::invalid_argument);
+            }
+            a.wait();
+            w.wait();
+
+            Bench z({}, fast(0));
+            z.ready();
+            CHECK(final_of_command(z.sched().command(p::CacheStats{}, nullptr)).finish_reason == p::FinishReason::done);
+        }
+        SUBCASE("parked before ready") {
+            Bench b({script({{"startup", {{"ready_ms", 400}}}})});
+            b.start();
+            b.wait_state(EngineState::starting);
+            const p::FinalEvent got = final_of_command(b.sched().command(p::CacheStats{}, nullptr));
+            CHECK(got.finish_reason == p::FinishReason::done);
+            const auto sent = b.sent("cache.stats");
+            REQUIRE(sent.size() == 1);
+            CHECK(sent[0]["t"].get<double>() > 0.3);  // the fake's clock: only after its ready
+        }
+        SUBCASE("sent once more after an engine end, then Failure{engine_restarting}") {
+            Bench b({script({{"rules", {{{"type", "cache.stats"}, {"delay_ms", 3000}}}}})});
+            b.ready();
+            std::thread killer([&] {
+                b.wait_sent("cache.stats", "");
+                ::kill(b.sup().pid(), SIGKILL);
+                b.wait_sent("cache.stats", "", 2);
+                ::kill(b.sup().pid(), SIGKILL);
+            });
+            const auto t0 = Clock::now();
+            const auto x = b.sched().command(p::CacheStats{}, nullptr);
+            killer.join();
+            REQUIRE(std::holds_alternative<Failure>(x));
+            CHECK(std::get<Failure>(x).kind == Failure::Kind::engine_restarting);
+            CHECK(ms_since(t0) < slack_ms(3000));
+            const auto sent = b.sent("cache.stats");
+            REQUIRE(sent.size() == 2);
+            CHECK(sent[0]["req"]["id"] != sent[1]["req"]["id"]);
+        }
+        SUBCASE("Failure{queue_timeout} past queue.timeout_s while sent") {
+            SchedulerOptions o = fast();
+            o.queue_timeout = 300ms;
+            Bench b({script({{"rules", {{{"type", "cache.stats"}, {"delay_ms", 1000}}}}})}, o);
+            b.ready();
+            const auto t0 = Clock::now();
+            const auto x = b.sched().command(p::CacheStats{}, nullptr);
+            REQUIRE(std::holds_alternative<Failure>(x));
+            CHECK(std::get<Failure>(x).kind == Failure::Kind::queue_timeout);
+            CHECK(ms_since(t0) >= 300);
+            CHECK(ms_since(t0) < 300 + slack_ms(100));
+            CHECK(b.sent("cache.stats").size() == 1);
+            CHECK(b.sched().active().queued == 0);
+        }
+        SUBCASE("Disconnected on a disconnect, its late final dropped; Failure at shutdown") {
+            Bench b({script({{"rules", {{{"type", "cache.get"}, {"delay_ms", 3000}}}}})});
+            std::atomic<int> result{-1};
+            auto fixture = serve(b.sched(), {}, &result);
+            b.ready();
+            auto c = std::make_unique<TestClient>(fixture->port());
+            const std::string body = json{{"entry", "e"}}.dump();
+            c->send(
+                "POST /test/command HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: " +
+                std::to_string(body.size()) + "\r\n\r\n" + body);
+            b.wait_sent("cache.get", "");
+            CHECK(b.sched().active().queued == 1);
+            const auto closed = Clock::now();
+            c->close();
+            Bench::until([&] { return b.sched().active().queued == 0; }, 1s, "the command not removed");
+            CHECK(ms_since(closed) < slack_ms(300));
+            Bench::until([&] { return result != -1; }, 1s, "the route's command() did not return");
+            CHECK(result == 2);  // Disconnected
+            const std::string late_id = b.sent("cache.get").at(0)["req"]["id"];
+
+            std::thread late([&] {
+                Bench::until([&] { return b.sched().active().queued == 1; }, 5s, "the command not waiting");
+                CHECK(b.sched().fail_all() == 0);
+            });
+            const auto x = b.sched().command(p::CacheGet{"", "f"}, nullptr);
+            late.join();
+            REQUIRE(std::holds_alternative<Failure>(x));
+            CHECK(std::get<Failure>(x).kind == Failure::Kind::engine_restarting);
+            b.sched().begin_shutdown();
+            const auto after = b.sched().command(p::CacheStats{}, nullptr);
+            REQUIRE(std::holds_alternative<Failure>(after));
+            CHECK(std::get<Failure>(after).kind == Failure::Kind::engine_restarting);
+
+            // The disconnected command's final comes after its delay_ms and changes nothing.
+            Bench::until(
+                [&] {
+                    for (const json& j : b.logs("engine_traffic")) {
+                        const json l = json::parse(j["line"].get<std::string>(), nullptr, false);
+                        if (j["dir"] == "out" && l.is_object() && l["type"] == "final" && l["id"] == late_id) {
+                            return true;
+                        }
+                    }
+                    return false;
+                },
+                5s,
+                "the late final not seen");
+            CHECK(result == 2);
+            CHECK(b.sched().active().queued == 0);
+            CHECK(b.sched().active().running == 0);
+        }
     }
 
     TEST_CASE("Shutdown hooks") {

@@ -336,6 +336,14 @@ Rule parse_rule(const json& j, const std::string& path) {
         }
         r.final = *fin;
     }
+    if (const json* c = f.get("cache")) {
+        if (r.type != "generate") {
+            bad(f.at("cache"), "not on a " + r.type + " rule");
+        }
+        Fields x(*c, f.at("cache"));
+        r.cached_tokens = x.integer("cached_tokens", 0).value_or(0);
+        r.cache = *c;
+    }
     if (const json* actions = f.get("actions")) {
         const json& a = array(*actions, f.at("actions"));
         for (std::size_t i = 0; i < a.size(); ++i) {

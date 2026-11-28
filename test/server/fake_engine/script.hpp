@@ -54,8 +54,9 @@
 // four end in the final error unknown_entry "entry: no Cache Entry" ("from: no Cache Entry" for a cache.put with
 // from), with no stderr error. A rule's error replaces that answer and its final patch applies to it, so a script
 // gives a result as {"final": {"finish_reason": "done", "error": null, "result": {...}}}; the result is written as
-// given, its nulls kept (a merge patch would drop them). generate.cache is ignored.
-// Every progress carries `session`, the lowest slot no running request holds; every final has cached_tokens 0.
+// given, its nulls kept (a merge patch would drop them). generate.cache changes nothing (it is in the transcript).
+// Every progress carries `session`, the lowest slot no running request holds. A final has cached_tokens 0 unless
+// its rule has a cache.
 //
 // Rule fields:
 //   type            "generate" (default), "count" or a command: "cache.stats", "cache.get", "cache.put",
@@ -84,6 +85,11 @@
 //                   merge the protocol cannot serialize (an error code or finish_reason it does not know, e.g.
 //                   {"finish_reason": "error", "error": {"code": "gpu_melted", "message": "..."}}) is written as
 //                   the merged JSON
+//   cache           generate rules only: an object written as given as the admission progress's `cache` (the
+//                   Prompt Cache's lookup, e.g. {"matched_tokens": 900, "cached_tokens": 900, "tier": "host",
+//                   "restore_ms": 12.5}), whose `prefilled` is then its cached_tokens (an integer >= 0 when present,
+//                   else 0); the final's cached_tokens defaults to it. A final patch still wins and can set
+//                   final.cache
 //   actions         [{"at": "admission" | n | "final", <one action>}]: at admission is right after the admission
 //                   progress; n after n tokens were written (0: after the prefill); "final" in place of the final
 //                   (the request then gets none unless an action ends the process)
@@ -202,6 +208,8 @@ struct Rule {
     std::optional<std::int64_t> token_ms{};
     json final = json::object();
     std::vector<Action> actions{};
+    std::optional<json> cache{};     // the admission progress's cache, as given
+    std::int64_t cached_tokens = 0;  // cache.cached_tokens, or 0
 };
 
 struct Script {

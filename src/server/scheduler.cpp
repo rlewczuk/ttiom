@@ -55,9 +55,12 @@ SchedulerOptions SchedulerOptions::from(const Config& c) {
 struct Handle::Entry {
     // parked: waiting for ready and its count; counting: its count sent; counted: waiting for a Session; sent: its
     // generate holds a Session; done: nothing more from the engine is used.
+    // counting: a count line, or command()'s command, sent and waiting for its final (count_id, count_sink and
+    // Impl::counts hold commands too).
     enum class Phase : std::uint8_t { parked, counting, counted, sent, done };
 
-    bool is_count = false;  // Scheduler::count(): outside the FIFO
+    bool outside = false;                 // count() and command(): outside the FIFO
+    std::optional<p::Request> command{};  // command(): the line, its id set at each send
     bool stream = false;
     p::Generate request;  // count(): only the prompt
     DisconnectSignal* disconnect = nullptr;
@@ -92,7 +95,7 @@ struct Scheduler::Impl {
 
     mutable std::mutex mutex;
     std::deque<EntryPtr> fifo;     // waiting Requests, in arrival order (a requeued one by its arrival)
-    std::vector<EntryPtr> counts;  // waiting count() calls, in arrival order
+    std::vector<EntryPtr> counts;  // waiting count() and command() calls, in arrival order
     std::set<EntryPtr> running;    // sent generates without a final or EngineEnded
     EngineState state = EngineState::starting;
     std::optional<EngineInfo> info;  // from the last ready
@@ -121,7 +124,7 @@ struct Scheduler::Impl {
     }
     void remove_waiting(Entry& e) {
         const auto same = [&](const EntryPtr& x) { return x.get() == &e; };
-        if (e.is_count) {
+        if (e.outside) {
             std::erase_if(counts, same);
         } else {
             std::erase_if(fifo, same);
@@ -156,8 +159,8 @@ struct Scheduler::Impl {
     bool line_fits(Entry& e, const EngineInfo& engine) {
         std::string line;
         std::optional<p::Generate> g;
-        if (e.is_count) {
-            line = p::serialize(p::Request{p::Count{sup.new_id(), e.request.prompt}});
+        if (e.outside) {
+            line = outside_line(e, sup.new_id());
         } else {
             g = e.request;
             g->id = sup.new_id();
@@ -210,7 +213,7 @@ struct Scheduler::Impl {
                 continue;
             }
             std::string id = sup.new_id();
-            std::string line = p::serialize(p::Request{p::Count{id, e->request.prompt}});
+            std::string line = outside_line(*e, id);
             e->count_id = id;
             if (!sup.send(std::move(id), std::move(line), count_sink(e))) {
                 break;
@@ -244,9 +247,11 @@ struct Scheduler::Impl {
                 return;  // removed meanwhile
             }
             if (const auto* f = std::get_if<p::FinalEvent>(&event)) {
-                if (f->finish_reason == p::FinishReason::done) {
+                if (e.command) {
+                    end_waiting(e, *f);  // as the engine sent it
+                } else if (f->finish_reason == p::FinishReason::done) {
                     e.prompt_tokens = f->prompt_tokens;
-                    if (e.is_count) {
+                    if (e.outside) {
                         end_waiting(e, Counted{f->prompt_tokens});
                     } else {
                         e.phase = Entry::Phase::counted;
@@ -269,6 +274,16 @@ struct Scheduler::Impl {
             }
             dispatch();
         };
+    }
+
+    // The line of a count (a generate's or count()'s) or a command, with `id`.
+    static std::string outside_line(const Entry& e, std::string id) {
+        if (!e.command) {
+            return p::serialize(p::Request{p::Count{std::move(id), e.request.prompt}});
+        }
+        p::Request r = *e.command;
+        std::visit([&](auto& x) { x.id = std::move(id); }, r);
+        return p::serialize(r);
     }
 
     // A sent generate back into the FIFO by its arrival.
@@ -338,7 +353,7 @@ struct Scheduler::Impl {
         };
     }
 
-    // Disconnect and queue timeout, for next() and count(); the lock is released around gone().
+    // Disconnect and queue timeout, for next(), count() and command(); the lock is released around gone().
     void check(std::unique_lock<std::mutex>& lock, Entry& e, Clock::time_point now) {
         if (!e.cancelled && e.disconnect != nullptr) {
             lock.unlock();
@@ -407,7 +422,8 @@ struct Scheduler::Impl {
         }
     }
 
-    std::variant<Counted, Failure, p::FinalEvent, Disconnected> count(const EntryPtr& entry) {
+    // count() and command(): sent when ready, waited for on the caller's thread.
+    std::variant<Counted, Failure, p::FinalEvent, Disconnected> outside(const EntryPtr& entry) {
         Entry& e = *entry;
         std::unique_lock lock(mutex);
         if (unavailable()) {
@@ -509,15 +525,44 @@ Handle Scheduler::submit(protocol::Generate request, const SubmitOptions& option
 std::variant<Counted, Failure, protocol::FinalEvent, Disconnected> Scheduler::count(
     protocol::Prompt prompt, DisconnectSignal* disconnect) {
     auto e = std::make_shared<Handle::Entry>();
-    e->is_count = true;
+    e->outside = true;
     e->request.prompt = std::move(prompt);
     e->disconnect = disconnect;
     e->arrival = Clock::now();
-    auto result = impl_->count(e);
+    auto result = impl_->outside(e);
     const std::lock_guard lock(impl_->mutex);
     impl_->remove_waiting(*e);
     e->phase = Handle::Entry::Phase::done;  // a late final is ignored
     return result;
+}
+
+std::variant<protocol::FinalEvent, Failure, Disconnected> Scheduler::command(
+    protocol::Request command, DisconnectSignal* disconnect) {
+    if (std::holds_alternative<p::Generate>(command) || std::holds_alternative<p::Score>(command) ||
+        std::holds_alternative<p::Count>(command) || std::holds_alternative<p::Cancel>(command)) {
+        throw std::invalid_argument("Scheduler::command: not a Prompt Cache command");
+    }
+    auto e = std::make_shared<Handle::Entry>();
+    e->outside = true;
+    e->command = std::move(command);
+    e->disconnect = disconnect;
+    e->arrival = Clock::now();
+    auto result = impl_->outside(e);
+    {
+        const std::lock_guard lock(impl_->mutex);
+        impl_->remove_waiting(*e);
+        e->phase = Handle::Entry::Phase::done;  // a late final is ignored
+    }
+    if (auto* f = std::get_if<p::FinalEvent>(&result)) {
+        return std::move(*f);
+    }
+    if (auto* f = std::get_if<Failure>(&result)) {
+        return *f;
+    }
+    if (std::holds_alternative<Disconnected>(result)) {
+        return Disconnected{};
+    }
+    throw std::logic_error("Scheduler::command: a command was counted");
 }
 
 void Scheduler::on_engine_state(EngineState state, const EngineInfo* info) {

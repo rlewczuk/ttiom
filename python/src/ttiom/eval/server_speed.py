@@ -29,7 +29,8 @@ MAX_TOKENS = 257  # a run counts only when both sides finish length with this ma
 PHASES = ("S1", "D1", "D2", "S2")
 DECODE_RATIO_MIN = 0.98  # (f): server decode tok/s >= 0.98 x direct
 TTFT_SLACK_MS = 100.0  # (f): server TTFT - direct TTFT <= count ms + 100
-GENERATE_FIELDS = ("temperature", "top_p", "top_k", "seed", "max_tokens", "stop", "ignore_eos")
+# The direct runs send what the server sent, generate.cache (its identities and segment map) included.
+GENERATE_FIELDS = ("temperature", "top_p", "top_k", "seed", "max_tokens", "stop", "ignore_eos", "cache")
 STOP_TIMEOUT_S = 360  # docs/SERVER.md § On this machine: device-run's kill grace plus its reset
 SERVER_EXIT_WAIT_S = 2 * STOP_TIMEOUT_S + 60  # the server's own worst shutdown, plus its grace
 

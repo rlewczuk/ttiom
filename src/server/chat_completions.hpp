@@ -29,6 +29,8 @@ struct WireRequest {
 // The wire checks (types, shapes, enums) with JSON-path params, and the mapping onto the neutral Request; ranges
 // and the neutral rules are GENERATION's.
 std::variant<WireRequest, generation::ApiError> parse_request(std::string_view body);
+std::variant<WireRequest, generation::ApiError> parse_request_body(
+    const nlohmann::ordered_json& body);  // the body parsed
 // GENERATION's error with its neutral param renamed to the wire's.
 generation::ApiError wire_error(generation::ApiError error, const WireRequest& wire);
 

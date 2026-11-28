@@ -719,7 +719,7 @@ TEST_SUITE("chat_completions") {
             s.content("Hi") ==
             head +
                 R"("choices":[{"index":0,"delta":{"role":"assistant","content":"Hi"},"logprobs":null,"finish_reason":null}],"usage":null})");
-        const auto out = s.finish(gen::Finish::stop, {10, 7, 3, 0});
+        const auto out = s.finish(gen::Finish::stop, {10, 7, 3, 4});
         REQUIRE(out.size() == 2);
         CHECK(
             out[0] ==
@@ -727,7 +727,7 @@ TEST_SUITE("chat_completions") {
         CHECK(
             out[1] ==
             head +
-                R"("choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7,"total_tokens":17,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":3}}})");
+                R"("choices":[],"usage":{"prompt_tokens":10,"completion_tokens":7,"total_tokens":17,"prompt_cache_hit_tokens":4,"prompt_cache_miss_tokens":6,"prompt_tokens_details":{"cached_tokens":4},"completion_tokens_details":{"reasoning_tokens":3}}})");
 
         gen::ApiError e{
             503, "server_error", "engine_restarting", std::nullopt, "The engine is restarting; retry later.", 10};
@@ -749,7 +749,7 @@ TEST_SUITE("chat_completions") {
 
     TEST_CASE("completion: reasoning, content and two calls; the mode; content null; no arguments; custom") {
         const std::string usage =
-            R"("usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":4}}})";
+            R"("usage":{"prompt_tokens":10,"completion_tokens":20,"total_tokens":30,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":10,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":4}}})";
         const std::string head = R"({"id":"chatcmpl-X","object":"chat.completion","created":5,"model":"m",)";
         const gen::Usage u{10, 20, 4, 0};
         {

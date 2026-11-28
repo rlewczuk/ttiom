@@ -200,3 +200,13 @@ def test_grammar_is_sent_and_unsupported_grammar_is_a_request_error(engine):
         engine.complete("Hello", grammar="not a grammar", timeout=T)
     assert caught.value.final["error"]["code"] == "unsupported_grammar"
     assert engine.complete(**PROMPT, timeout=T).final["finish_reason"] in ("stop", "length")  # still usable
+
+
+def test_cache_is_sent(engine):
+    # An unknown cache field: the engine's arrival check names it.
+    with pytest.raises(RequestError) as caught:
+        list(engine.generate(parts=["Hello"], cache={"bogus": 1}, timeout=T))
+    assert caught.value.final["error"]["code"] == "bad_request"
+    assert "cache.bogus" in caught.value.final["error"]["message"]
+    done = engine.complete(parts=["Hello"], max_tokens=4, cache={"entry": "e", "history_end": 1}, timeout=T)
+    assert done.final["finish_reason"] in ("stop", "length")

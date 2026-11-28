@@ -436,6 +436,9 @@ private:
     p::FinalEvent running_final(const Running& r, p::FinishReason reason) const {
         p::FinalEvent f = final_event(r.q.id, reason, r.q.seed);
         f.prompt_tokens = r.prompt_tokens;
+        if (r.q.rule != nullptr) {
+            f.cached_tokens = r.q.rule->cached_tokens;
+        }
         f.completion_tokens = r.written;
         const auto now = Clock::now();
         f.timings.queue_ms = ms_between(r.q.arrived, r.admitted);
@@ -863,7 +866,15 @@ private:
             const std::int64_t prefill_ms =
                 rule != nullptr && rule->prefill_ms ? *rule->prefill_ms : r.chunks * step_ms_;
             r.chunk_ms = static_cast<double>(prefill_ms) / static_cast<double>(r.chunks);
-            out_.event(p::ProgressEvent{.id = r.q.id, .prompt_tokens = n, .prefilled = 0, .session = r.session});
+            if (rule != nullptr && rule->cache) {
+                // The cache as the script gives it, not through serialize.
+                json j = json::parse(p::serialize(p::Event{p::ProgressEvent{
+                    .id = r.q.id, .prompt_tokens = n, .prefilled = rule->cached_tokens, .session = r.session}}));
+                j["cache"] = *rule->cache;
+                out_.line(true, dump(j));
+            } else {
+                out_.event(p::ProgressEvent{.id = r.q.id, .prompt_tokens = n, .prefilled = 0, .session = r.session});
+            }
             queue_actions(r, Action::At::admission, 0);
             // At admission is right after the admission progress, so before the next admission: a hang there stops
             // the requests read with this one. A sleep leaves the rest to advance().

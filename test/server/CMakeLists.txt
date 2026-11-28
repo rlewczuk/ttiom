@@ -28,6 +28,7 @@ add_executable(test_server
         scheduler_route.hpp
         spec_keys.hpp
         sse.hpp
+        test_cache.cpp
         test_chat_completions.cpp
         e2e_helpers.hpp
         responses_keys.hpp
@@ -98,12 +99,13 @@ ttiom_add_test(NAME host_server_chat_completions_e2e COMMAND test_server --test-
 ttiom_add_test(NAME host_server_responses COMMAND test_server --test-suite=responses LABEL host)
 ttiom_add_test(NAME host_server_responses_e2e COMMAND test_server --test-suite=responses_e2e LABEL host)
 ttiom_add_test(NAME host_server_responses_compact COMMAND test_server --test-suite=responses_compact LABEL host)
+ttiom_add_test(NAME host_server_cache COMMAND test_server --test-suite=cache_identity,cache_e2e LABEL host)
 ttiom_add_test(NAME host_server_constrained_e2e COMMAND test_server --test-suite=constrained_e2e,json_schema_check
         LABEL host)
 # Their timing bounds go through slack(), which sanitizer builds (TTIOM_TEST_TIMEOUT_FACTOR 3) must widen too.
 set_property(TEST host_server_supervisor host_server_scheduler host_server_run host_server_generation
         host_server_chat_completions host_server_chat_completions_e2e host_server_responses host_server_responses_e2e
-        host_server_responses_compact host_server_constrained_e2e
+        host_server_responses_compact host_server_constrained_e2e host_server_cache
         APPEND PROPERTY ENVIRONMENT
         "TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}")
 

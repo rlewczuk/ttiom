@@ -249,6 +249,50 @@ ApiError context_error(int context_length, std::int64_t prompt_tokens) {
         std::nullopt};
 }
 
+ordered_json final_cache_json(const p::FinalCache& c) {
+    ordered_json j = ordered_json::object();  // docs/ENGINE-JSONL.md's final.cache: entry and expires_at optional
+    if (c.entry) {
+        j["entry"] = *c.entry;
+    }
+    j["dropped_tokens"] = c.dropped_tokens;
+    j["stored_tokens"] = c.stored_tokens;
+    if (c.expires_at) {
+        j["expires_at"] = *c.expires_at;
+    }
+    return j;
+}
+
+std::size_t code_points(std::string_view s) {
+    return static_cast<std::size_t>(std::count_if(s.begin(), s.end(), [](char c) { return (c & 0xC0) != 0x80; }));
+}
+
+// generate.cache: the identities, the end of history and the segment map, kinds by name; a tool name over the
+// protocol's 256 code points is left out, as is a segment's message index of -1.
+p::GenerateCache generate_cache(const CacheIdentity& id, const chat::Rendered& rendered) {
+    constexpr std::size_t max_tool = 256;
+    p::GenerateCache c;
+    c.entry = id.entry;
+    c.group = id.group;
+    c.parent = id.parent;
+    if (id.ttl_s) {
+        c.ttl_s = p::Ttl{*id.ttl_s};
+    }
+    c.history_end = rendered.history_end;
+    for (const chat::Segment& s : rendered.segments) {
+        p::Segment w;
+        w.end = s.end;
+        w.kind = std::string(chat::name(s.kind));
+        if (s.message >= 0) {
+            w.message = s.message;
+        }
+        if (!s.tool.empty() && code_points(s.tool) <= max_tool) {
+            w.tool = s.tool;
+        }
+        c.segments.push_back(std::move(w));
+    }
+    return c;
+}
+
 }  // namespace
 
 std::optional<Effort> parse_effort(std::string_view s) {
@@ -511,6 +555,7 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
     } catch (const chat::RenderError& e) {
         return invalid_value(e.param, e.what());
     }
+    g.cache = generate_cache(r.cache, rendered);
     g.prompt = std::move(rendered.prompt);
     out.start = std::move(rendered.start);
     if (!calls_on && !json_on) {
@@ -672,12 +717,18 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
         return true;
     };
     const auto record = [&](const p::FinalEvent& f) {
-        out.usage = {f.prompt_tokens, f.completion_tokens, parser.summary().reasoning_tokens, 0};
+        // Field by field: usage.cache's tier and restore_ms came with the admission progress.
+        out.usage.prompt = f.prompt_tokens;
+        out.usage.completion = f.completion_tokens;
+        out.usage.reasoning = parser.summary().reasoning_tokens;
+        out.usage.cached = f.cached_tokens;
+        out.usage.cache.final = f.cache ? final_cache_json(*f.cache) : ordered_json(nullptr);
         out.queue_ms = f.timings.queue_ms;
         out.prefill_ms = f.timings.prefill_ms;
         out.decode_ms = f.timings.decode_ms;
         if (access != nullptr) {
             access->prompt_tokens = out.usage.prompt;
+            access->cached_tokens = out.usage.cached;
             access->completion_tokens = out.usage.completion;
             access->reasoning_tokens = out.usage.reasoning;
             access->prefill_ms = out.prefill_ms;
@@ -741,8 +792,18 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
         } else if (std::holds_alternative<Disconnected>(event)) {
             out.client_gone = true;
             return out;
+        } else if (const auto* progress = std::get_if<p::ProgressEvent>(&event); progress && progress->cache) {
+            // The admission's lookup (a requeued generate's later admission wins).
+            const p::ProgressCache& c = *progress->cache;
+            out.usage.cache.tier =
+                c.tier ? std::optional<std::string>(std::string(p::name(*c.tier))) : std::optional<std::string>();
+            out.usage.cache.restore_ms = c.restore_ms;
+            if (access != nullptr) {
+                access->cache_tier = out.usage.cache.tier;
+                access->restore_ms = c.restore_ms;
+            }
         }
-        // Counted and progress: nothing for the sink.
+        // Counted and other progress: nothing for the sink.
     }
 }
 

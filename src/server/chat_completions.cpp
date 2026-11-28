@@ -7,6 +7,7 @@
 #include <memory>
 #include <utility>
 
+#include "server/cache_identity.hpp"
 #include "server/held_response.hpp"
 #include "server/http_error.hpp"
 #include "server/scheduler.hpp"
@@ -362,8 +363,12 @@ std::variant<WireRequest, gen::ApiError> parse_request(std::string_view body) {
     if (auto* e = std::get_if<gen::ApiError>(&b)) {
         return std::move(*e);
     }
+    return parse_request_body(std::get<ordered_json>(b));
+}
+
+std::variant<WireRequest, gen::ApiError> parse_request_body(const ordered_json& body) {
     try {
-        return parse(std::get<ordered_json>(b));
+        return parse(body);
     } catch (const Fail& f) {
         return f.error;
     }
@@ -381,6 +386,8 @@ ordered_json usage_json(const gen::Usage& u) {
         {"prompt_tokens", u.prompt},
         {"completion_tokens", u.completion},
         {"total_tokens", u.prompt + u.completion},
+        {"prompt_cache_hit_tokens", u.cached},  // DeepSeek's names (omp reads them)
+        {"prompt_cache_miss_tokens", u.prompt - u.cached},
         {"prompt_tokens_details", {{"cached_tokens", u.cached}}},
         {"completion_tokens_details", {{"reasoning_tokens", u.reasoning}}}};
 }
@@ -665,19 +672,37 @@ void add_routes(Router& router, gen::Generation& generation, Log& log) {
     router.add("POST", "/v1/chat/completions", [&generation, &log, ids](const Request& q, Response& r) {
         const std::int64_t created = std::time(nullptr);
         const std::string id = ids->next("chatcmpl-");
-        auto parsed = parse_request(q.body);
-        if (const auto* e = std::get_if<gen::ApiError>(&parsed)) {
+        const auto request_error = [&](const gen::ApiError& e) {
             log.write(
                 Level::info,
                 {{"type", "request_error"},
-                 {"code", e->code},
-                 {"status", e->status},
-                 {"message", e->message},
+                 {"code", e.code},
+                 {"status", e.status},
+                 {"message", e.message},
                  {"id", id}});
-            send_error(r, reply_of(*e));
+            send_error(r, reply_of(e));
+        };
+        auto body = parse_body_object(q.body);
+        if (const auto* e = std::get_if<gen::ApiError>(&body)) {
+            request_error(*e);
+            return;
+        }
+        auto parsed = parse_request_body(std::get<ordered_json>(body));
+        if (const auto* e = std::get_if<gen::ApiError>(&parsed)) {
+            request_error(*e);
             return;
         }
         WireRequest& w = std::get<WireRequest>(parsed);
+        std::vector<std::string> ignored;
+        auto identity = cache::resolve_identity(std::get<ordered_json>(body), q, &ignored);
+        if (const auto* e = std::get_if<gen::ApiError>(&identity)) {
+            request_error(*e);
+            return;
+        }
+        for (const std::string& source : ignored) {
+            log.write(Level::debug, {{"type", "cache_identity_ignored"}, {"id", id}, {"source", source}});
+        }
+        w.request.cache = std::get<gen::CacheIdentity>(std::move(identity));
         for (const std::string& type : w.dropped_tools) {
             log.write(Level::debug, {{"type", "tool_dropped"}, {"tool_type", type}, {"id", id}});
         }

@@ -85,7 +85,11 @@ std::int64_t code_points(std::string_view s) {
     return std::count_if(s.begin(), s.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; });
 }
 
-// The side's segment holding b, the entries of its message plus the first entry after them, offsets and excerpt.
+bool tools_kind(const protocol::SegmentAt& at) { return at.kind == "tools" || at.kind == "tool_schema"; }
+
+// The side's segment holding b, the entries of its message plus the first entry after them, offsets and excerpt. A
+// holding tools or tool_schema entry on no message (request tools with no system message) takes the whole run of
+// such entries around it in place of a message.
 void fill(protocol::BreakSide& out, const Side& s, std::int64_t b) {
     out.tokens = std::ssize(s.tokens);
     out.after = decoded(s.tokens, b, b + 200);
@@ -107,6 +111,19 @@ void fill(protocol::BreakSide& out, const Side& s, std::int64_t b) {
                 last = i;
             }
         }
+    } else if (tools_kind(*holding)) {
+        const auto run = [](const protocol::SegmentAt& at) { return !at.message && tools_kind(at); };
+        std::size_t first = last;
+        while (first > 0 && run(s.map[first - 1])) {
+            --first;
+        }
+        while (last + 1 < s.map.size() && run(s.map[last + 1])) {
+            ++last;
+        }
+        out.segments.insert(
+            out.segments.end(),
+            s.map.begin() + static_cast<std::ptrdiff_t>(first),
+            s.map.begin() + static_cast<std::ptrdiff_t>(last) + 1);
     } else {
         out.segments.push_back(*holding);
     }

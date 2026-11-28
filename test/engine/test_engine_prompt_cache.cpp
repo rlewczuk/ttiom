@@ -379,6 +379,24 @@ TEST_SUITE("prompt_cache") {
         CHECK(boundary_positions(split, Ids{3 + 'x', 3 + 'y'}, pair).empty());
     }
 
+    TEST_CASE("segment_map: generate.cache.segments in token positions; no message −1, no tool \"\"") {
+        using ttiom::engine::detail::segment_map;
+        using ttiom::protocol::Segment;
+        // Boundaries 0..4 at positions 0, 2, 3, 4, 6 (the case above's parts).
+        const std::vector<std::int64_t> pos{0, 2, 3, 4, 6};
+        const std::vector<Segment> segs{
+            {.end = 1, .message = 0, .kind = "system"},
+            {.end = 3, .kind = "tool_schema", .tool = "read"},
+            {.end = 4, .message = 1, .kind = "user"}};
+        const std::vector<pc::Segment> got = segment_map(segs, pos);
+        REQUIRE(got.size() == 3);
+        const auto row = [](const pc::Segment& s) { return std::tuple(s.begin, s.end, s.message, s.kind, s.tool); };
+        CHECK(row(got[0]) == std::tuple(0, 2, 0, std::string("system"), std::string()));
+        CHECK(row(got[1]) == std::tuple(2, 4, -1, std::string("tool_schema"), std::string("read")));
+        CHECK(row(got[2]) == std::tuple(4, 6, 1, std::string("user"), std::string()));
+        CHECK(segment_map(segs, {}).empty());
+    }
+
     TEST_CASE("Defaults: ready carries ns and the fake's 4 GiB host Tier") {
         const Run r = serve({}, {});
         const Lines ready = of(r.err, "ready");

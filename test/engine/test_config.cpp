@@ -256,6 +256,7 @@ const std::set<std::string> engine_keys = {
     "prompt_cache.ttl",
     "prompt_cache.orphan_ttl",
     "prompt_cache.min_tokens",
+    "prompt_cache.log.break_tokens",
     "prompt_cache.salt",
     "prompt_cache.reproducible",
     "placement.policy",
@@ -783,6 +784,8 @@ TEST_SUITE("config") {
         CHECK(c.get_int("prompt_cache.ttl") == 259200);
         CHECK(c.get_int("prompt_cache.orphan_ttl") == 600);
         CHECK(c.get_int("prompt_cache.min_tokens") == 1024);
+        CHECK(c.get_int("prompt_cache.log.break_tokens") == 100);
+        CHECK(with_sets({"prompt_cache.log.break_tokens=0"}).get_int("prompt_cache.log.break_tokens") == 0);
         CHECK(c.get_string("prompt_cache.salt").empty());
         CHECK_FALSE(c.get_bool("prompt_cache.reproducible"));
         const json e = event_of(with_sets({"prompt_cache.ttl=60", "prompt_cache.salt=abc"}));
@@ -807,6 +810,7 @@ TEST_SUITE("config") {
                  {"prompt_cache.host.mib=18446744073709551615", "prompt_cache.host.mib"},
                  {"prompt_cache.ttl=0", "prompt_cache.ttl"},
                  {"prompt_cache.min_tokens=-1", "prompt_cache.min_tokens"},
+                 {"prompt_cache.log.break_tokens=-1", "prompt_cache.log.break_tokens"},
                  {"prompt_cache.orphan_ttl=-1", "prompt_cache.orphan_ttl"},
                  {"prompt_cache.reproducible=1", "prompt_cache.reproducible"}}) {
             CAPTURE(bad);

@@ -176,6 +176,7 @@ Owners add keys under their prefix and list them here. CPU lists are strings suc
 | `prompt_cache.ttl` | int ≥ 1 (s), 259200 | `RetentionConfig::ttl_s`: the sliding TTL of an Entry whose request gave no `cache.ttl_s` |
 | `prompt_cache.orphan_ttl` | int ≥ 0 (s), 600 | `RetentionConfig::orphan_ttl_s`: how long an object no Entry names stays |
 | `prompt_cache.min_tokens` | int ≥ 0, 1024 | `RetentionConfig::min_tokens`: a generate with fewer prompt tokens stores nothing |
+| `prompt_cache.log.break_tokens` | int ≥ 0, 100 | the `cache_break` threshold (`docs/ENGINE-JSONL.md` § stderr): an event when a generate drops more than this many of its reference Entry's tokens |
 | `prompt_cache.salt` | string, `""` | part of the namespace `ns`: a different salt shares no object |
 | `prompt_cache.reproducible` | bool, false | in Reproducible Mode the Prompt Cache is off unless this is true (warning `prompt_cache_reproducible`) |
 

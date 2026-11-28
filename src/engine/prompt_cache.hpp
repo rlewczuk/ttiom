@@ -43,6 +43,10 @@ prompt_cache::Key prompt_cache_ns(std::string_view kv_identity, std::string_view
 // to the items' (a tokenizer that normalizes): such a prompt gets no boundary targets.
 std::vector<std::int64_t> boundary_positions(const protocol::Prompt&, std::span<const std::int32_t> ids, const Codec&);
 
+// generate.cache.segments in token positions (pos: boundary_positions'): [previous end, p(end)) each, message −1 and
+// tool "" when absent. Empty when pos is.
+std::vector<prompt_cache::Segment> segment_map(std::span<const protocol::Segment>, std::span<const std::int64_t> pos);
+
 // A Restore Point kind's wire name (docs/ENGINE-JSONL.md § Prompt Cache).
 const char* point_kind_name(prompt_cache::PointKind);
 

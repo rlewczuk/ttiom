@@ -109,6 +109,25 @@ std::vector<std::int64_t> boundary_positions(
     return out;
 }
 
+std::vector<pc::Segment> segment_map(std::span<const protocol::Segment> segments, std::span<const std::int64_t> pos) {
+    std::vector<pc::Segment> out;
+    if (pos.empty()) {
+        return out;
+    }
+    std::int64_t begin = 0;
+    for (const protocol::Segment& s : segments) {
+        const std::int64_t end = pos[static_cast<std::size_t>(s.end)];
+        out.push_back(
+            {.begin = static_cast<std::int32_t>(begin),
+             .end = static_cast<std::int32_t>(end),
+             .message = s.message ? static_cast<std::int32_t>(*s.message) : -1,
+             .kind = s.kind,
+             .tool = s.tool.value_or("")});
+        begin = end;
+    }
+    return out;
+}
+
 const char* point_kind_name(pc::PointKind k) {
     switch (k) {
         case pc::PointKind::segment: return "segment";
@@ -164,17 +183,9 @@ CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t
     for (const std::int64_t b : cache->marks) {
         marks.push_back(at(b));
     }
-    std::int64_t begin = 0;
-    for (const protocol::Segment& s : cache->segments) {
-        const std::int64_t end = at(s.end);
-        ends.push_back(end);
-        p.segments.push_back(
-            {.begin = static_cast<std::int32_t>(begin),
-             .end = static_cast<std::int32_t>(end),
-             .message = s.message ? static_cast<std::int32_t>(*s.message) : -1,
-             .kind = s.kind,
-             .tool = s.tool.value_or("")});
-        begin = end;
+    p.segments = segment_map(cache->segments, pos);
+    for (const pc::Segment& s : p.segments) {
+        ends.push_back(s.end);
     }
     t.marks = clean(std::move(marks), t.start, P);
     t.segments = clean(std::move(ends), t.start, P);

@@ -6,6 +6,8 @@
 target_sources(libttiom
     PRIVATE
         backend.cpp
+        cache_break.cpp
+        cache_break.hpp
         cache_commands.cpp
         cache_commands.hpp
         cache_lookup.cpp

@@ -188,6 +188,26 @@ TEST_CASE("classify_break: tools added, removed, reordered and edited") {
     CHECK(cause(break_event(two, edited), edited) == "tools_edited");
 }
 
+// Regression (BREAK-CAUSE r-001 R1-1): with no system message the request tools sit on no message, so `segments`
+// once held only the holding tool and the next entry, and a name further on looked added.
+TEST_CASE("classify_break: tools reordered and removed with no system message") {
+    const auto only_user = [](std::vector<ordered_json> tools) {
+        Chat c = chat_of({msg(Role::user, "Hi")});
+        c.tools = ordered_json(std::move(tools));
+        return render(c);
+    };
+    const ordered_json list = function_tool("list_dir", "List a directory");
+    const Rendered abc = only_user({weather(), time_tool(), read_tool()});
+    const Rendered cab = only_user({read_tool(), weather(), time_tool()});
+    const CacheBreakEvent reordered = break_event(abc, cab);
+    REQUIRE(reordered.old_side.segment);
+    CHECK(reordered.old_side.segment->kind == "tool_schema");
+    CHECK_FALSE(reordered.old_side.segment->message);
+    CHECK(cause(reordered, cab) == "tools_reordered");
+    const Rendered acd = only_user({weather(), read_tool(), list});
+    CHECK(cause(break_event(only_user({weather(), time_tool(), read_tool(), list}), acd), acd) == "tools_removed");
+}
+
 TEST_CASE("classify_break: system edited, its timestamp and the effort") {
     const auto sys = [](const std::string& text) {
         return render(chat_of({msg(Role::system, text), msg(Role::user, "Hi")}));

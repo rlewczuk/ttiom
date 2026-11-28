@@ -37,6 +37,7 @@
 #include "dense/cpu_mask.hpp"
 #include "engine/events.hpp"
 #include "engine/cache_commands.hpp"
+#include "engine/cache_break.hpp"
 #include "engine/prompt_cache.hpp"
 #include "engine/prompt_check.hpp"
 #include "engine/request.hpp"
@@ -194,6 +195,7 @@ struct EngineState {
             .orphan_ttl_s = static_cast<double>(config.get_int("prompt_cache.orphan_ttl")),
             .min_tokens = static_cast<std::int32_t>(config.get_int("prompt_cache.min_tokens"))},
         salt(config.get_string("prompt_cache.salt")),
+        break_tokens(config.get_int("prompt_cache.log.break_tokens")),
         in(in_),
         out(out_),
         err(err_),
@@ -221,6 +223,7 @@ struct EngineState {
     const std::vector<int> aux_cpus;
     const prompt_cache::RetentionConfig retention;  // prompt_cache.ttl, orphan_ttl, min_tokens
     const std::string salt;                         // prompt_cache.salt
+    const std::int64_t break_tokens;                // prompt_cache.log.break_tokens
     // The Prompt Cache, made by run() before `ready` while it is on, else null (fully off): the Step Thread's part,
     // and the store it owns (thread-safe), which outlives run() for Engine::prompt_cache().
     std::unique_ptr<PromptCache> prompt_cache;
@@ -1019,6 +1022,44 @@ struct Active {
     std::uint64_t since = 0;  // the step count at which its current feed became ready
 };
 
+// A generate's cache_break, after its restore and before its admission progress: against its reference Entry, only
+// for a prompt the store keeps (min_tokens).
+void report_break(EngineState& s, const Running& r, const CacheMatch& match, std::span<const std::int32_t> ids) {
+    if (!s.prompt_cache || !match.reference) {
+        return;
+    }
+    const prompt_cache::Store& store = *s.prompt_cache->store();
+    if (!store.stores(static_cast<std::int32_t>(ids.size()))) {
+        return;
+    }
+    const std::optional<prompt_cache::EntryInfo> ref = store.entry(match.reference->entry);
+    if (!ref) {
+        return;
+    }
+    std::vector<prompt_cache::Segment> segments;
+    std::optional<std::string_view> entry;
+    if (const auto& cache = r.request.cache) {
+        segments = segment_map(cache->segments, boundary_positions(r.request.prompt, ids, r.codec));
+        if (cache->entry) {
+            entry = *cache->entry;
+        }
+    }
+    std::optional<protocol::CacheBreakEvent> e = detect_break(
+        {.reference = ref->entry.tokens,
+         .reference_segments = ref->entry.segments,
+         .reference_prompt = ref->entry.prompt_tokens,
+         .prompt = ids,
+         .prompt_segments = segments,
+         .match = match,
+         .entry = entry,
+         .codec = r.codec,
+         .break_tokens = s.break_tokens});
+    if (e) {
+        e->id = r.request.id;
+        s.emit(s.err, std::move(*e));
+    }
+}
+
 }  // namespace
 
 // The request loop (002-ENGINE/BATCH/SCHEDULER spec § Request loop): at each step boundary, cancels, the save,
@@ -1183,6 +1224,9 @@ int serve(
             a.r->begin(match ? &*match : nullptr, a.admission, a.runner->prompt_ids(), t0);
             if (s.failed) {
                 return s.fail_exit();
+            }
+            if (match) {
+                report_break(s, *a.r, *match, a.runner->prompt_ids());
             }
             a.runner->admitted(match ? &*match : nullptr);
             used[static_cast<std::size_t>(slot)] = true;

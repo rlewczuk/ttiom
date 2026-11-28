@@ -191,7 +191,7 @@ struct SegmentAt {  // a segment entry as token positions
 struct BreakSide {
     std::int64_t tokens = 0;
     std::optional<SegmentAt> segment{};  // the one holding the break
-    std::vector<SegmentAt> segments{};   // it and up to 4 before and after it
+    std::vector<SegmentAt> segments{};   // its message's entries (or tools run), then the next one; at most 256
     std::int64_t token_offset = 0, char_offset = 0;
     std::string after{};
     bool operator==(const BreakSide&) const = default;

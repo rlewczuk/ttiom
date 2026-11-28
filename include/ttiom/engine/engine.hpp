@@ -27,7 +27,7 @@ class Watchdog;
 
 namespace detail {
 struct EngineState;
-struct SessionChain;  // engine/prompt_cache.hpp
+struct Resident;  // engine/cache_lookup.hpp
 }  // namespace detail
 
 class Engine final : public Notices {
@@ -49,8 +49,9 @@ public:
     void request_stop() noexcept;  // any thread
     // The Prompt Cache's store (tests): null while it is off; set before `ready`, valid until the Engine is gone.
     const prompt_cache::Store* prompt_cache() const;
+    prompt_cache::Store* prompt_cache();
     // A Session's resident chain as the Prompt Cache records it (tests, after run() returned): null while it is off.
-    const detail::SessionChain* prompt_cache_chain(std::int32_t session) const;
+    const detail::Resident* prompt_cache_chain(std::int32_t session) const;
     // Any thread; the first call wins. Finals `error` for the running and queued requests, then `fatal`; the
     // engine writes nothing afterwards and run() makes no Backend call and returns exit_code.
     void fail(int exit_code, std::string_view code, std::string_view message) noexcept;

@@ -564,6 +564,21 @@ TEST_SUITE("kv") {
         }
     }
 
+    TEST_CASE("KV: a restore ends the last step for every Session, and clears the restored one's picks") {
+        const Ids prompt = ids_of(600, 9);
+        const auto b = make_fake(kv_sets(4));
+        feed(*b, 0, prompt, 0, 300);
+        feed(*b, 1, prompt, 0, 600);
+        CHECK(b->session_picks(1).routed_picks > 0);
+        b->restore(1, 300, tail_at(prompt, 300), {});
+        CHECK(b->session_picks(1).routed_picks == 0);
+        std::int32_t out = 0;
+        const SampleRow other{.session = 0, .sampling = {.temperature = 0}, .step = 0};
+        CHECK_THROWS_AS(b->sample(std::span(&other, 1), std::span(&out, 1)), std::logic_error);
+        const SampleRow own{.session = 1, .sampling = {.temperature = 0}, .step = 0};
+        CHECK_THROWS_AS(b->sample(std::span(&own, 1), std::span(&out, 1)), std::logic_error);
+    }
+
     TEST_CASE("KV: FakeBackend refuses a corrupt restore") {
         const Ids prompt = ids_of(4097, 7);
         const std::int64_t R = 4096;

@@ -29,7 +29,8 @@ protocol::FinalEvent final_event(
     bool reproducible,
     const Timings&,
     const Counters& stats,
-    double own_stall_ms = 0);  // the request's Session's share of its steps' stall (Picks::stall_ms)
+    double own_stall_ms = 0,          // the request's Session's share of its steps' stall (Picks::stall_ms)
+    std::int64_t cached_tokens = 0);  // R: prefill_tok_s is over the prompt_tokens − R rows computed
 
 Counters operator-(const Counters& a, const Counters& b);  // drives: as drive_delta
 // Per drive index: a's bytes less b's (an entry b lacks counts 0); disk and rate_bps are a's.

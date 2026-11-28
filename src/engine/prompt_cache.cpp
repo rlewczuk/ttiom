@@ -129,14 +129,14 @@ PromptCache::PromptCache(Options o, const KvLayout& layout) :
     layout_(layout),
     warn_(o.warn),
     pending_(static_cast<std::size_t>(o.sessions)),
-    chains_(static_cast<std::size_t>(o.sessions)) {
+    residents_(static_cast<std::size_t>(o.sessions)) {
     store_ = std::make_shared<pc::Store>(
         o.ns,
         pc::Config{.host_bytes = o.host_bytes, .block_tokens = kBlock, .warn = o.warn},
         std::make_unique<pc::RetentionPolicy>(o.retention, o.warn));
 }
 
-CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t> ids) {
+CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t> ids, std::int64_t R) {
     Pending& p = pending_.at(static_cast<std::size_t>(r.session));
     p = Pending{};
     p.prompt.assign(ids.begin(), ids.end());
@@ -147,7 +147,7 @@ CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t
     p.chain.emplace(store_->ns(), ids);
     CacheTargets& t = p.targets;
     t.on = true;
-    t.start = 0;
+    t.start = R;
     const auto& cache = r.request.cache;
     if (!cache) {
         return t;
@@ -181,9 +181,145 @@ CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t
     return t;
 }
 
-void PromptCache::begin(std::int32_t session) {
-    const std::lock_guard lock(chains_mutex_);
-    chains_.at(static_cast<std::size_t>(session)) = {};
+std::vector<Resident> PromptCache::residents() const {
+    const std::lock_guard lock(resident_mutex_);
+    return residents_;
+}
+
+const Resident& PromptCache::resident(std::int32_t session) const {
+    return residents_.at(static_cast<std::size_t>(session));
+}
+
+void PromptCache::publish(std::int32_t session, const Resident& r) {
+    const std::lock_guard lock(resident_mutex_);
+    residents_.at(static_cast<std::size_t>(session)) = r;
+}
+
+// The records as the Step Thread sees them now: the idle ones' reach from the backend (another Session's chunk may
+// have taken the shared chunk ring since a request ended). busy is begin()'s, cleared by end() or idle().
+std::vector<Resident> PromptCache::residents_for(const Backend& backend) {
+    const std::lock_guard lock(resident_mutex_);
+    for (std::size_t s = 0; s < residents_.size(); ++s) {
+        Resident& r = residents_[s];
+        if (!r.busy) {
+            r.reach = backend.point_reach(static_cast<std::int32_t>(s));
+        }
+    }
+    return residents_;
+}
+
+CacheMatch PromptCache::lookup_for(
+    std::span<const std::int32_t> prompt, const Request& q, std::span<const Resident> residents) {
+    std::optional<std::string_view> entry;
+    if (q.cache && q.cache->entry) {
+        entry = *q.cache->entry;
+    }
+    return lookup(prompt, *store_, residents, LookupMode::admission, entry);
+}
+
+CacheMatch PromptCache::admit(std::span<const std::int32_t> prompt, const Request& q, Backend& backend) {
+    return lookup_for(prompt, q, residents_for(backend));
+}
+
+std::int32_t PromptCache::free_session() const { return choose_session(CacheMatch{}, residents()); }
+
+bool PromptCache::restore(const Running& r, const CacheMatch& m, std::span<const std::int32_t> prompt) {
+    const std::int64_t R = m.cached_tokens;
+    const std::int64_t from = std::max<std::int64_t>(0, R - 3);
+    const auto tail = prompt.subspan(static_cast<std::size_t>(from), static_cast<std::size_t>(R - from));
+    if (m.source == MatchSource::in_place) {
+        r.backend.restore(r.session, R, tail, {});
+        return true;
+    }
+    // The check, until SSD-READS adds headers: each payload's size (the store compared the token ids at lookup).
+    const auto objects = m.upload.hold.objects();
+    for (const pc::ObjectRef& o : objects) {
+        const std::uint64_t want = o.kind == pc::ObjectKind::block
+                                       ? rows_bytes(layout_, o.position - kBlock, o.position)
+                                       : point_payload_bytes(layout_, o.position, kBlock);
+        if (!o.host || o.host->size() != want) {
+            store_->discard(o.kind, o.key);
+            if (warn_) {
+                warn_(
+                    "prompt_cache_restore_failed",
+                    r.request.id + ": the " + (o.kind == pc::ObjectKind::block ? "Block" : "point") + " at " +
+                        std::to_string(o.position) + " failed its check (" +
+                        std::to_string(o.host ? o.host->size() : 0) + " bytes, not " + std::to_string(want) +
+                        "); dropped");
+            }
+            return false;
+        }
+    }
+    const std::int64_t e = m.upload.from;
+    const auto write = [&](std::int64_t begin, std::int64_t end, std::span<const std::byte> rows) {
+        const std::int64_t first = std::max(begin, e);
+        if (first >= end) {
+            return;
+        }
+        if (first == begin) {
+            r.backend.write_rows(r.session, first, end, rows);
+        } else {
+            r.backend.write_rows(r.session, first, end, slice_rows(layout_, begin, end, first, rows));
+        }
+    };
+    std::span<const std::byte> ring;
+    for (const pc::ObjectRef& o : objects) {
+        const std::span<const std::byte> bytes = o.host->span();
+        if (o.kind == pc::ObjectKind::block) {
+            write(o.position - kBlock, o.position, bytes);
+            continue;
+        }
+        const std::size_t ring_bytes = point_bytes(layout_, R);
+        ring = bytes.first(ring_bytes);
+        write(R / kBlock * kBlock, R, bytes.subspan(ring_bytes));
+    }
+    r.backend.restore(r.session, R, tail, ring);
+    return true;
+}
+
+std::chrono::steady_clock::time_point PromptCache::begin(
+    const Running& r, CacheMatch* m, std::uint64_t admission, std::span<const std::int32_t> prompt) {
+    const std::int32_t s = r.session;
+    {  // first: the reader must never see the Session resident once its KV changes
+        const std::lock_guard lock(resident_mutex_);
+        residents_.at(static_cast<std::size_t>(s)).busy = true;
+    }
+    if (m && m->cached_tokens > 0 && !restore(r, *m, prompt)) {
+        // One more lookup without the dropped object, for this Session alone.
+        std::vector<Resident> rs = residents();
+        for (std::size_t k = 0; k < rs.size(); ++k) {
+            rs[k].busy = k != static_cast<std::size_t>(s);
+        }
+        const std::int64_t matched = m->matched_tokens;
+        *m = lookup_for(prompt, r.request, rs);
+        m->matched_tokens = std::max(matched, m->matched_tokens);
+        if (m->cached_tokens > 0 && !restore(r, *m, prompt)) {
+            CacheMatch none{.prompt_tokens = m->prompt_tokens, .blocks = m->blocks, .session = s};
+            none.matched_tokens = m->matched_tokens;
+            none.reference = std::move(m->reference);
+            *m = std::move(none);
+        }
+    }
+    const std::int64_t R = m ? m->cached_tokens : 0;
+    if (R == 0) {
+        r.backend.reset(s);
+    }
+    const auto restored = std::chrono::steady_clock::now();
+    const auto tokens = prompt.first(static_cast<std::size_t>(R));
+    publish(
+        s,
+        {.tokens = std::make_shared<const std::vector<std::int32_t>>(tokens.begin(), tokens.end()),
+         .position = R,
+         .reach = r.backend.point_reach(s),
+         .busy = true,
+         .last_used = static_cast<std::int64_t>(admission),
+         .stored = 0});
+    return restored;
+}
+
+void PromptCache::idle(std::int32_t session) {
+    const std::lock_guard lock(resident_mutex_);
+    residents_.at(static_cast<std::size_t>(session)).busy = false;
 }
 
 bool PromptCache::read_point(const Running& r, Pending& p, const pc::Chain& c, PlannedPoint point) {
@@ -236,13 +372,14 @@ PromptCache::End PromptCache::end(const Running& r) {
     const std::int64_t F = r.backend.position(r.session);
     std::vector<std::int32_t> head = p.prompt;
     head.insert(head.end(), r.completion_ids.begin(), r.completion_ids.end());
-    SessionChain& chain = chains_.at(s);
-    {
-        const std::lock_guard lock(chains_mutex_);
-        chain.ids.assign(
-            head.begin(), head.begin() + std::min<std::int64_t>(F, static_cast<std::int64_t>(head.size())));
-        chain.stored = 0;
-    }
+    const std::int64_t fed = std::min<std::int64_t>(F, static_cast<std::int64_t>(head.size()));
+    // Its KV is final here: idle (resident for cache commands) from now on; last_used is its admission.
+    Resident chain = resident(r.session);
+    chain.busy = false;
+    chain.tokens = std::make_shared<const std::vector<std::int32_t>>(head.begin(), head.begin() + fed);
+    chain.position = fed;
+    chain.reach = r.backend.point_reach(r.session);
+    chain.stored = 0;
     End out;
     const auto kv = static_cast<std::int32_t>(F);
     const std::int32_t prompt = std::min(static_cast<std::int32_t>(p.prompt.size()), kv);
@@ -254,6 +391,7 @@ PromptCache::End PromptCache::end(const Running& r) {
             {"save_ms", ms_since(t0)},
             {"stored_bytes", 0},
             {"dropped", 0}};
+        publish(r.session, chain);
         return out;
     }
     const pc::Chain c(store_->ns(), head);
@@ -308,7 +446,6 @@ PromptCache::End PromptCache::end(const Running& r) {
             points.push_back({q.position, point_kind_name(q.kind)});
             stored = std::max<std::int64_t>(stored, q.position);
         }
-        const std::lock_guard lock(chains_mutex_);
         chain.stored = stored;
     }
     out.cache.dropped_tokens = done.dropped_tokens;
@@ -329,11 +466,8 @@ PromptCache::End PromptCache::end(const Running& r) {
         {"save_ms", ms_since(t0)},
         {"stored_bytes", done.id.empty() ? 0 : p.stored_bytes},
         {"dropped", p.dropped.size()}};
+    publish(r.session, chain);
     return out;
-}
-
-const SessionChain& PromptCache::chain(std::int32_t session) const {
-    return chains_.at(static_cast<std::size_t>(session));
 }
 
 std::optional<std::int32_t> PromptCache::resident(std::span<const std::int32_t> tokens, std::int32_t kv_tokens) const {
@@ -341,9 +475,9 @@ std::optional<std::int32_t> PromptCache::resident(std::span<const std::int32_t> 
         return std::nullopt;
     }
     const auto kv = tokens.first(static_cast<std::size_t>(kv_tokens));
-    const std::lock_guard lock(chains_mutex_);
-    for (std::size_t s = 0; s < chains_.size(); ++s) {
-        if (std::ranges::equal(chains_[s].ids, kv)) {
+    const std::lock_guard lock(resident_mutex_);
+    for (std::size_t s = 0; s < residents_.size(); ++s) {
+        if (!residents_[s].busy && std::ranges::equal(residents_[s].ids(), kv)) {
             return static_cast<std::int32_t>(s);
         }
     }

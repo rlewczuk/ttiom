@@ -53,9 +53,13 @@ public:
             return false;
         }
         r_.prompt_tokens = n_;
-        r_.publish({protocol::ProgressEvent{.id = q.id, .prompt_tokens = n_, .prefilled = 0, .session = r_.session}});
         logits_.resize(window_rows * static_cast<std::size_t>(r_.info.vocab));
         return true;
+    }
+
+    void admitted(const CacheMatch* /*match*/) override {
+        r_.publish(
+            {protocol::ProgressEvent{.id = r_.request.id, .prompt_tokens = n_, .prefilled = 0, .session = r_.session}});
     }
 
     std::optional<Feed> feed() override {

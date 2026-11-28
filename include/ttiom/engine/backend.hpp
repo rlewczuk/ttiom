@@ -195,7 +195,8 @@ public:
     // The point at R (readable: R <= position(s), even or = position(s), not below point_reach), point_bytes(R).
     virtual void read_point(std::int32_t s, std::int64_t R, std::span<std::byte> out);
     // Resumes s at R: `tail` the ids at max(0, R − 3) .. R − 1, `point` point_bytes(R) bytes or empty (in place: R
-    // readable from s). Rows [0, R) are s's own or written since its last reset or restore. R = 0 is reset(s).
+    // readable from s). Rows [0, R) are s's own or written since its last reset or restore. R = 0 is reset(s). A
+    // restore ends the last step for every Session: no sample may follow it before the next step that feeds a row.
     virtual void restore(
         std::int32_t s, std::int64_t R, std::span<const std::int32_t> tail, std::span<const std::byte> point);
 

@@ -554,8 +554,8 @@ TEST_SUITE("cache_commands") {
             CHECK(of(c.h.out().lines(), "final", "g").empty());
         }
         CHECK(c.h.fake().record().steps == s0 + 1);  // all answered within the prefill step
-        // From g's last step to its final, the reader keeps answering while the Step Thread runs end(): its
-        // chains_ write and commit() (a TSan run covers resident() against them).
+        // From g's last step to its final, the reader keeps answering while the Step Thread runs end(): commit() and
+        // then its publish() of g's Resident (a TSan run covers resident() against them).
         REQUIRE(poll([&] { return c.h.fake().record().steps >= s0 + 2; }));
         int answered = 0;
         std::vector<std::string> sent;

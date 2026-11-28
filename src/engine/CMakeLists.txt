@@ -8,6 +8,8 @@ target_sources(libttiom
         backend.cpp
         cache_commands.cpp
         cache_commands.hpp
+        cache_lookup.cpp
+        cache_lookup.hpp
         codec.cpp
         config.cpp
         device_backend.cpp

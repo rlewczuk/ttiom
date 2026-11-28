@@ -206,6 +206,7 @@ struct EngineState {
         bool cancel = false;  // a cancel line named it
         std::int64_t prompt_tokens = 0, completion_tokens = 0;
         std::optional<std::int64_t> positions;  // a score request's
+        std::int64_t cached_tokens = 0;         // a generate's R
         Timings timings;
     };
 
@@ -385,7 +386,9 @@ struct EngineState {
                 running.seed,
                 reproducible,
                 running.timings,
-                {});
+                {},
+                0,
+                running.cached_tokens);
             f.positions = running.positions;
             f.error = error;
             protocol::Event e = std::move(f);
@@ -601,6 +604,17 @@ struct EngineState {
                     .grammar_ms = g.ms});
             return;
         }
+        // A count's estimate (§ Prompt Cache): the store and copies of the Sessions' records, read-only.
+        std::int64_t estimate = 0;
+        if (count && !c.rejection && prompt_cache) {
+            try {
+                const std::vector<Resident> residents = prompt_cache->residents();
+                estimate = lookup(c.ids, *prompt_cache->store(), residents, LookupMode::count).cached_tokens;
+            } catch (...) {
+                end_count();
+                throw;
+            }
+        }
         end_count();
         Timings timings;
         timings.tokenize_ms = c.tokenize_ms;
@@ -614,7 +628,9 @@ struct EngineState {
             count ? 0 : reported_seed(job.generate->sampling.seed),
             reproducible,
             timings,
-            {});
+            {},
+            0,
+            estimate);
         if (!count && !c.rejection) {
             f.error = protocol::FinalError{.code = protocol::ErrorCode::unsupported_grammar, .message = g.refusal};
         }
@@ -753,14 +769,8 @@ struct EngineState {
 };
 
 Running::Running(
-    EngineState& state,
-    Request r,
-    Backend& b,
-    const Codec& c,
-    const ModelInfo& i,
-    const grammar::Vocabulary& v,
-    std::int32_t slot) :
-    request(std::move(r)), backend(b), codec(c), info(i), vocabulary(v), session(slot), state_(state) {}
+    EngineState& state, Request r, Backend& b, const Codec& c, const ModelInfo& i, const grammar::Vocabulary& v) :
+    request(std::move(r)), backend(b), codec(c), info(i), vocabulary(v), state_(state) {}
 
 bool Running::cancelled() const { return state_.stop || cancel_asked(); }
 
@@ -773,15 +783,24 @@ bool Running::cancel_asked() const {
     return r != nullptr && r->cancel;
 }
 
-void Running::begin() {
+void Running::begin(
+    CacheMatch* match, std::uint64_t admission, std::span<const std::int32_t> prompt, Clock::time_point lookup) {
     before_ = backend.counters();
     last_ = before_;
     (void)backend.take_segments();  // an earlier request's, left by a failure
     reached_ = true;
-    if (state_.prompt_cache) {  // first: the reader must never see the Session resident once its KV goes
-        state_.prompt_cache->begin(session);
+    if (state_.prompt_cache) {
+        const Clock::time_point restored = state_.prompt_cache->begin(*this, match, admission, prompt);
+        if (match) {
+            restore_ms = std::chrono::duration<double, std::milli>(restored - lookup).count();
+        }
+    } else {
+        backend.reset(session);
     }
-    backend.reset(session);
+    if (match) {
+        cached_tokens = match->cached_tokens;
+        publish();
+    }
 }
 
 namespace {
@@ -836,6 +855,7 @@ void Running::publish(std::vector<protocol::Event> events) {
             r->prompt_tokens = prompt_tokens;
             r->completion_tokens = completion_tokens;
             r->positions = positions;
+            r->cached_tokens = cached_tokens.value_or(0);
             r->timings = timings;
         }
         for (protocol::Event& e : events) {
@@ -886,7 +906,8 @@ void Running::final(
         state_.reproducible,
         timings,
         stats,
-        own_stall_ms);
+        own_stall_ms,
+        cached_tokens.value_or(0));
     f.positions = positions;
     f.stop_text = std::move(stop_text);
     f.error = std::move(error);
@@ -920,7 +941,7 @@ void Running::final(
                 {"prompt_tokens", prompt_tokens},
                 {"completion_tokens", completion_tokens},
                 {"prefill_skipped_rows", prefill_skipped_rows},
-                {"prefill_tok_s", per_second(prompt_tokens, timings.prefill_ms)},
+                {"prefill_tok_s", per_second(prompt_tokens - cached_tokens.value_or(0), timings.prefill_ms)},
                 {"decode_tok_s", per_second(completion_tokens, timings.decode_ms)},
                 {"hot_share", hot_share}};
             if (saved) {
@@ -982,8 +1003,8 @@ std::int64_t Running::sweep_tokens() const { return sweep_rows(info); }
 
 std::int32_t Running::sessions() const { return state_.sessions; }
 
-CacheTargets Running::cache_targets(std::span<const std::int32_t> ids) const {
-    return state_.prompt_cache ? state_.prompt_cache->targets(*this, ids) : CacheTargets{};
+CacheTargets Running::cache_targets(std::span<const std::int32_t> ids, std::int64_t R) const {
+    return state_.prompt_cache ? state_.prompt_cache->targets(*this, ids, R) : CacheTargets{};
 }
 
 void Running::warning(std::string_view code, std::string_view message) { state_.warning(code, message); }
@@ -1091,6 +1112,9 @@ int serve(
         std::erase_if(active, [&](const Active& a) {
             if (a.r->ended()) {
                 used[static_cast<std::size_t>(a.r->session)] = false;
+                if (s.prompt_cache) {
+                    s.prompt_cache->idle(a.r->session);
+                }
             }
             return a.r->ended();
         });
@@ -1104,7 +1128,6 @@ int serve(
         s.check_out();
         for (;;) {
             std::optional<Request> next;
-            std::int32_t slot = -1;
             Timings timings;  // its queue_ms, which fail() and the final both report
             {
                 std::unique_lock lock(s.queue_mutex);
@@ -1117,7 +1140,6 @@ int serve(
                 if (s.stop || s.queue.empty() || active.size() >= used.size()) {
                     break;
                 }
-                slot = lowest_free(used);
                 next = std::move(s.queue.front());
                 s.queue.pop_front();
                 timings.queue_ms = ms_since(next->arrived);
@@ -1128,7 +1150,7 @@ int serve(
                     .timings = timings});
             }
             Active a{
-                .r = std::make_unique<Running>(s, std::move(*next), backend, codec, info, vocabulary, slot),
+                .r = std::make_unique<Running>(s, std::move(*next), backend, codec, info, vocabulary),
                 .admission = admissions++,
                 .since = steps};
             a.r->timings.queue_ms = timings.queue_ms;
@@ -1145,10 +1167,24 @@ int serve(
                 }
                 continue;
             }
-            a.r->begin();
+            // The Session (rule 3: the FIFO's head takes a free one; the Prompt Cache picks which), then its restore.
+            const auto t0 = Clock::now();
+            std::optional<CacheMatch> match;
+            std::int32_t slot = -1;
+            if (!s.prompt_cache) {
+                slot = lowest_free(used);
+            } else if (a.r->request.kind == Kind::generate) {
+                match = s.prompt_cache->admit(a.runner->prompt_ids(), a.r->request, backend);
+                slot = match->session;
+            } else {
+                slot = s.prompt_cache->free_session();
+            }
+            a.r->session = slot;
+            a.r->begin(match ? &*match : nullptr, a.admission, a.runner->prompt_ids(), t0);
             if (s.failed) {
                 return s.fail_exit();
             }
+            a.runner->admitted(match ? &*match : nullptr);
             used[static_cast<std::size_t>(slot)] = true;
             active.push_back(std::move(a));
         }
@@ -1416,8 +1452,12 @@ const prompt_cache::Store* Engine::prompt_cache() const {
     return state_->prompt_cache ? state_->prompt_cache->store().get() : nullptr;
 }
 
-const detail::SessionChain* Engine::prompt_cache_chain(std::int32_t session) const {
-    return state_->prompt_cache ? &state_->prompt_cache->chain(session) : nullptr;
+prompt_cache::Store* Engine::prompt_cache() {
+    return state_->prompt_cache ? state_->prompt_cache->store().get() : nullptr;
+}
+
+const detail::Resident* Engine::prompt_cache_chain(std::int32_t session) const {
+    return state_->prompt_cache ? &state_->prompt_cache->resident(session) : nullptr;
 }
 
 void Engine::fail(int exit_code, std::string_view code, std::string_view message) noexcept {

@@ -691,7 +691,8 @@ TEST_SUITE("prompt_cache") {
             CAPTURE(session);
             const auto* chain = h.engine().prompt_cache_chain(session);
             REQUIRE(chain != nullptr);
-            const auto k = std::find(contexts.begin(), contexts.end(), chain->ids) - contexts.begin();
+            const auto k = std::find(contexts.begin(), contexts.end(), Ids(chain->ids().begin(), chain->ids().end())) -
+                           contexts.begin();
             REQUIRE(k < 8);
             CHECK(chain->stored == ends[static_cast<std::size_t>(k)]);
         }
@@ -707,7 +708,7 @@ TEST_SUITE("prompt_cache") {
         Ids head = b;
         const Ids completion = token_ids(r.out, "b");
         head.insert(head.end(), completion.begin(), completion.end() - 1);  // the last sampled id is not fed
-        CHECK(chain->ids == head);
+        CHECK(Ids(chain->ids().begin(), chain->ids().end()) == head);
         CHECK(chain->stored == 2104);
 
         const Run scored = serve(
@@ -715,7 +716,7 @@ TEST_SUITE("prompt_cache") {
             {gen("a", {{"tokens", a}, {"max_tokens", 3}}),
              json{{"type", "score"}, {"id", "s"}, {"tokens", token_prompt(200, 1)}}});
         REQUIRE(scored.h->engine().prompt_cache_chain(0) != nullptr);
-        CHECK(scored.h->engine().prompt_cache_chain(0)->ids.empty());
+        CHECK(scored.h->engine().prompt_cache_chain(0)->ids().empty());
         CHECK(scored.h->engine().prompt_cache_chain(0)->stored == 0);
 
         const Run off = serve({"prompt_cache.host.mib=0"}, {});
@@ -740,7 +741,16 @@ TEST_SUITE("prompt_cache") {
         const Points want = entry_points(first.store(), final_of(first.out, "a").at("cache").at("entry"));
         CHECK_FALSE(want.empty());
         CHECK(entry_points(both.store(), eb) == want);
-        CHECK(diag_of(both.err, "b").at("cache").at("points") == diag_of(both.err, "a").at("cache").at("points"));
+        // b restores a's Session in place at R (ENGINE-RESTORE): its diag names a's points after R.
+        const std::int64_t R = final_of(both.out, "b").at("cached_tokens");
+        CHECK(R == 2998);
+        Points after;
+        for (const auto& p : diag_points(diag_of(both.err, "a"))) {
+            if (p.first > R) {
+                after.push_back(p);
+            }
+        }
+        CHECK(diag_points(diag_of(both.err, "b")) == after);
         REQUIRE(both.h->engine().prompt_cache_chain(0) != nullptr);
         CHECK(both.h->engine().prompt_cache_chain(0)->stored == 3003);
         CHECK(diag_of(both.err, "b").at("cache").at("stored_bytes") == 0);

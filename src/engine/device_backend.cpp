@@ -579,6 +579,7 @@ public:
         if (point.empty() && R != 0) {
             reach_->check(s, R);
         }
+        last_row_.fill(-1);  // a restore ends the last step for every Session (backend.hpp)
         if (R == 0) {
             reset(s);
             return;

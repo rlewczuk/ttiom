@@ -57,8 +57,6 @@ public:
         }
         const auto n = static_cast<std::int64_t>(prompt_.size());
         r_.prompt_tokens = n;
-        targets_ = r_.cache_targets(prompt_);
-        last_point_ = targets_.start;
         if (q.grammar && !q.compiled) {  // read before `ready`: compiled at admission, before any step (§ Grammars)
             GrammarCheck g = check_grammar(*q.grammar, r_.vocabulary);
             r_.timings.grammar_ms = g.ms;
@@ -82,8 +80,27 @@ public:
         max_tokens_ = q.max_tokens.value_or(limit_ - n);
         decoder_ = r_.codec.decoder();
         stop_.emplace(q.stop);
-        progress();  // admitted; fail() during the prefill reports the prompt length
         return true;
+    }
+
+    std::span<const std::int32_t> prompt_ids() const override { return prompt_; }
+
+    // The prompt from R: rows [0, R) are restored, the rest goes through prompt_feed as from 0.
+    void admitted(const CacheMatch* match) override {
+        const std::int64_t R = match ? match->cached_tokens : 0;
+        fed_ = static_cast<std::size_t>(R);
+        start_ = fed_;
+        targets_ = r_.cache_targets(prompt_, R);
+        last_point_ = targets_.start;
+        std::optional<protocol::ProgressCache> cache;
+        if (match) {
+            cache = protocol::ProgressCache{
+                .matched_tokens = match->matched_tokens,
+                .cached_tokens = R,
+                .tier = match->tier,
+                .restore_ms = r_.restore_ms};
+        }
+        progress(std::move(cache));  // fail() during the prefill reports the prompt length
     }
 
     std::optional<Feed> feed() override {
@@ -136,7 +153,9 @@ public:
     }
 
     bool prompt_due() const override { return state_ == State::prompt_due; }
-    bool prompt_open() const override { return fed_ > 0 && (state_ == State::prompt || state_ == State::prompt_due); }
+    bool prompt_open() const override {
+        return fed_ > start_ && (state_ == State::prompt || state_ == State::prompt_due);
+    }
 
     void prompt_ended(bool completed) override {
         if (!r_.first_call) {
@@ -245,12 +264,13 @@ private:
         }
     }
 
-    void progress() {
+    void progress(std::optional<protocol::ProgressCache> cache = std::nullopt) {
         r_.publish({protocol::ProgressEvent{
             .id = r_.request.id,
             .prompt_tokens = r_.prompt_tokens,
             .prefilled = static_cast<std::int64_t>(fed_),
-            .session = r_.session}});
+            .session = r_.session,
+            .cache = std::move(cache)}});
     }
 
     // prompt: chunks or the short part to feed; prompt_due: all fed, end_prompt next; sample: a row to sample;
@@ -260,8 +280,8 @@ private:
     State state_ = State::prompt;
     std::int64_t limit_ = 0, max_tokens_ = 0;
     std::vector<std::int32_t> prompt_;
-    std::size_t fed_ = 0;
-    CacheTargets targets_{};                      // r_.cache_targets(prompt_), from start()
+    std::size_t fed_ = 0, start_ = 0;             // start_: R, the rows restored at admission
+    CacheTargets targets_{};                      // r_.cache_targets(prompt_, R), from admitted()
     std::int64_t call_first_ = 0, call_end_ = 0;  // the prompt call just fed, [first, end)
     bool due_ = false;                            // its points not yet asked for
     std::int64_t last_point_ = 0;                 // the position of the previous point, else targets_.start

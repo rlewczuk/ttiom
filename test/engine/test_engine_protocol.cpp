@@ -181,7 +181,13 @@ TEST_SUITE("protocol") {
             CHECK(served[0].at("prompt_tokens") == 63);
         }
         CHECK(of(h.err().lines(), "error").empty());  // context_length_exceeded is a final only
-        CHECK(h.fake().record().resets == 2);         // the rejected two never reach the backend
+        // The rejected two never reach the backend: two admissions, each a reset or a restore at R > 0.
+        const auto record = h.fake().record();
+        CHECK(
+            record.resets +
+                std::count_if(
+                    record.restore_log.begin(), record.restore_log.end(), [](const auto& r) { return r.R > 0; }) ==
+            2);
     }
 
     TEST_CASE("encode errors: an encoder exception is a final bad_request; the next request is served; exit 0 at EOF") {

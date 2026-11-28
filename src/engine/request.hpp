@@ -14,6 +14,7 @@
 #include <utility>
 #include <vector>
 
+#include "engine/cache_lookup.hpp"
 #include "engine/scheduler.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
@@ -83,30 +84,34 @@ enum class Phase : std::uint8_t { prefill, decode, score };
 // final.
 class Running {
 public:
-    Running(
-        EngineState&,
-        Request,
-        Backend&,
-        const Codec&,
-        const ModelInfo&,
-        const grammar::Vocabulary&,
-        std::int32_t session);
+    Running(EngineState&, Request, Backend&, const Codec&, const ModelInfo&, const grammar::Vocabulary&);
 
     const Request request;
     Backend& backend;
     const Codec& codec;
     const ModelInfo info;
     const grammar::Vocabulary& vocabulary;  // run()'s, for a compile at admission
-    const std::int32_t session;             // its slot
+    std::int32_t session = -1;              // its slot, chosen after Runner::start()
     std::int64_t prompt_tokens = 0, completion_tokens = 0;
     std::vector<std::int32_t> completion_ids;  // a generate's sampled ids, in order
     std::optional<std::int64_t> positions;     // a score request's rows so far; every final of it carries them
     std::int64_t prefill_skipped_rows = 0;  // Σ Backend::prefill full_from: rows that skipped S's FFN and later layers
+    // A generate admitted while the Prompt Cache is on: R, the prompt tokens restored; and the lookup's start to the
+    // restore's (or reset's) return.
+    std::optional<std::int64_t> cached_tokens;
+    double restore_ms = 0;
     Timings timings;
 
     bool cancelled() const;     // its cancel, request_stop() or fail()
     bool cancel_asked() const;  // its cancel or fail(), not request_stop()
-    void begin();               // counters() before, then reset(session): the request reached the backend
+    // The request reached the backend: counters() before, then reset(session), or with the Prompt Cache on its
+    // restore of `match` (a generate's lookup of `prompt`, started at `lookup`; null for a score), the `admission`-th,
+    // and restore_ms.
+    void begin(
+        CacheMatch* match = nullptr,
+        std::uint64_t admission = 0,
+        std::span<const std::int32_t> prompt = {},
+        Clock::time_point lookup = {});
     bool ended() const { return ended_; }
     // The start of the first backend call that carried its rows.
     std::optional<Clock::time_point> first_call;
@@ -139,9 +144,9 @@ public:
     bool breakdown_timed() const;       // perf.breakdown
     std::int64_t sweep_tokens() const;  // a prompt call's limit: info.sweep_tokens
     std::int32_t sessions() const;      // the sessions key
-    // A generate's Restore Point targets for its prompt `ids` (docs/architecture.md § 8.2.5 rule 7); {} while the
-    // Prompt Cache is off.
-    CacheTargets cache_targets(std::span<const std::int32_t> ids) const;
+    // A generate's Restore Point targets for its prompt `ids` from its restored R (docs/architecture.md § 8.2.5
+    // rule 7); {} while the Prompt Cache is off.
+    CacheTargets cache_targets(std::span<const std::int32_t> ids, std::int64_t R) const;
 
 private:
     void diag(nlohmann::json body);  // a stderr diag with its id
@@ -180,6 +185,11 @@ public:
 
     // At admission, before the backend: tokenization and start checks; false after reject().
     virtual bool start() = 0;
+    // A generate's prompt ids once start() passed (the Prompt Cache's lookup); empty for other kinds.
+    virtual std::span<const std::int32_t> prompt_ids() const { return {}; }
+    // Its Session is chosen and begin() ran (`match`: a generate's lookup while the Prompt Cache is on, else null):
+    // the admission progress.
+    virtual void admitted(const CacheMatch* match) = 0;
     virtual std::optional<Feed> feed() = 0;  // nullopt: nothing to feed now
     virtual void fed(std::size_t rows) = 0;  // its feed() ran, with its first `rows` ids (a chunk the chooser cut)
     // Its prompt is all fed and end_prompt is due (after the cancel check).

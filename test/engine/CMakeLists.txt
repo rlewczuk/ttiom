@@ -8,6 +8,7 @@ target_link_libraries(ttiom_engine_passkey PUBLIC libttiom)
 add_executable(test_engine
         test_breakdown.cpp
         test_engine_cache_commands.cpp
+        test_cache_lookup.cpp
         test_codec.cpp
         test_config.cpp
         test_device_backend.cpp
@@ -15,6 +16,7 @@ add_executable(test_engine
         test_engine_process.cpp
         test_engine_protocol.cpp
         test_engine_grammar.cpp
+        test_engine_cache_restore.cpp
         test_engine_kv.cpp
         test_engine_prompt_cache.cpp
         test_engine_requests.cpp
@@ -81,6 +83,9 @@ ttiom_add_test(NAME host_engine_kv COMMAND test_engine --test-suite=kv LABEL hos
 ttiom_add_test(NAME host_engine_prompt_cache COMMAND test_engine --test-suite=prompt_cache LABEL host)
 # The Prompt Cache commands cache.stats, get, put and delete (006-CACHE/CACHE-COMMANDS).
 ttiom_add_test(NAME host_engine_cache_commands COMMAND test_engine --test-suite=cache_commands LABEL host)
+# 006-CACHE/ENGINE-RESTORE: the lookup and Session choice (pure, on a real Store), then the restore at admission on
+# FakeBackend.
+ttiom_add_test(NAME host_engine_cache_restore COMMAND test_engine --test-suite=cache_restore LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)
 # Its make_backend cases open the loader fixtures' Model Directories.
 set_tests_properties(host_engine_device PROPERTIES FIXTURES_REQUIRED loader_fixtures)
@@ -124,6 +129,35 @@ ttiom_add_test(NAME engine_kv_roundtrip_4095 COMMAND test_kv_roundtrip --test-ca
 ttiom_add_test(NAME engine_kv_roundtrip_four_4096 COMMAND test_kv_roundtrip --test-case=kv_roundtrip_four_4096
                LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 ttiom_add_test(NAME engine_kv_roundtrip_four_4095 COMMAND test_kv_roundtrip --test-case=kv_roundtrip_four_4095
+               LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+
+# 006-CACHE/ENGINE-RESTORE: the Prompt Cache's exactness. Engine over make_device_backend in process (build/ttiom emits
+# no logits), Reproducible Mode with prompt_cache.reproducible, sessions 2, context 4,096, memory.cap_mib 16,384,
+# moe.host_fill false, prompt_cache.host.mib 256: A (BOS + passage.txt, 32 greedy ids), then in one write B_ref
+# (Session 0 in place, tier device) and B_rest (Session 1 from the host Tier), both A's prompt + 31 restored; their 32
+# ids, both Sessions' rows and rings, and the 16 x vocab fp32 score logits of 16 ids per Session bitwise equal. Its fast
+# default check: host_engine_cache_restore's case of the same steps on FakeBackend.
+# Run alone: set -a; . .cswd/machine.env; set +a; TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram --wait 1800 --timeout 1200 -- ctest --preset model -R '^engine_cache_exact$'
+# Budget: <= 10 min of device time, <= 16 MiB written. 348.8 s (2026-11-28; load 12.7 -> 4.5, not quiet; open 20.8 s,
+# A's 1,064-token prefill and 32 ids 182.9 s, B_ref and B_rest 103.9 s; R 1,095 for both; B_rest's restore_ms 1.91,
+# B_ref's 0.06), 0.5 MiB written by the case, besides tt-metal's logs (3.6 MiB), kernel cache (22.2 MiB) and a cold
+# compile's temporaries (29.8 MiB), each on its own line; peak RSS 13.8 GiB. TIMEOUT 900 s: 2.6x the measured time.
+add_executable(test_engine_cache_exact
+        test_engine_cache_exact.cpp
+)
+target_include_directories(test_engine_cache_exact
+    PRIVATE
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/test/engine
+)
+target_link_libraries(test_engine_cache_exact
+    PRIVATE
+        ttiom_test_main
+        libttiom
+)
+target_compile_definitions(test_engine_cache_exact PRIVATE TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
+ttiom_add_test(NAME engine_cache_exact COMMAND test_engine_cache_exact --test-case=cache_exact
                LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 
 if(UV_EXECUTABLE)

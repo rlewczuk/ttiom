@@ -744,6 +744,9 @@ void FakeBackend::restore(
         }
     }
     const std::uint64_t after = next_step_;
+    for (Sequence& other : seqs_) {  // a restore ends the last step for every Session (backend.hpp)
+        other.has_row = false;
+    }
     if (R == 0) {
         reset(session);
     } else {
@@ -758,6 +761,7 @@ void FakeBackend::restore(
         reach_->restored(session, R, !point.empty());
     }
     const std::lock_guard lock(mutex_);
+    picks_[static_cast<std::size_t>(session)] = {};
     record_.restore_log.push_back({.session = session, .R = R, .in_place = point.empty(), .after_step = after});
 }
 

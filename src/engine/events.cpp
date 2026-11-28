@@ -145,12 +145,14 @@ protocol::FinalEvent final_event(
     bool reproducible,
     const Timings& t,
     const Counters& stats,
-    double own_stall_ms) {
+    double own_stall_ms,
+    std::int64_t cached_tokens) {
     return {
         .id = id,
         .finish_reason = reason,
         .prompt_tokens = prompt_tokens,
         .completion_tokens = completion_tokens,
+        .cached_tokens = cached_tokens,
         .seed = seed,
         .reproducible = reproducible,
         .timings =
@@ -159,7 +161,7 @@ protocol::FinalEvent final_event(
              .prefill_ms = t.prefill_ms,
              .decode_ms = t.decode_ms,
              .score_ms = t.score_ms,
-             .prefill_tok_s = per_second(prompt_tokens, t.prefill_ms),
+             .prefill_tok_s = per_second(prompt_tokens - cached_tokens, t.prefill_ms),
              .decode_tok_s = per_second(completion_tokens, t.decode_ms),
              .grammar_ms = t.grammar_ms,
              .mask_ms = t.mask_ms,

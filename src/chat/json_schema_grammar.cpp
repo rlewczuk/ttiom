@@ -274,10 +274,13 @@ std::string jws(GrammarWriter& w) {
     return w.named("jws", "\"\\n\"? " + spaces);
 }
 
+// A \u escape is a code point outside D800-DFFF, or a high surrogate and then a \u low one: nlohmann's parse (the
+// server's check of constrained output) refuses a lone surrogate. The alternatives' first bytes are disjoint.
 std::string jstr(GrammarWriter& w) {
-    return w.named(
-        "jstr",
-        R"("\"" ( [^"\\\x00-\x1F] | "\\" ( ["\\/bfnrt] | "u" [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] [0-9a-fA-F] ) )* "\"")");
+    const std::string u = std::format(
+        R"("u" ( [0-9a-cA-Ce-fE-F] {0} {0} {0} | [dD] ( [0-7] {0} {0} | [89abAB] {0} {0} "\\" "u" [dD] [c-fC-F] {0} {0} ) ))",
+        "[0-9a-fA-F]");
+    return w.named("jstr", std::format(R"("\"" ( [^"\\\x00-\x1F] | "\\" ( ["\\/bfnrt] | {} ) )* "\"")", u));
 }
 
 std::string jany(GrammarWriter& w) {

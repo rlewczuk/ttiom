@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <format>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "grammar/vocab.hpp"
@@ -138,6 +139,47 @@ TEST_SUITE("output_grammar_json") {
                         CHECK_FALSE(in_bounds);
                     }
                 }
+            }
+        }
+        CHECK(accepted > 0);
+        CHECK(refused > 0);
+    }
+
+    TEST_CASE("every \\u escape the grammar accepts parses with nlohmann: no lone surrogate") {
+        // A \u escape is a code point outside D800-DFFF, or a high surrogate (D800-DBFF) and then a low (DC00-DFFF).
+        const std::vector<std::pair<std::string, bool>> escapes = {
+            {R"(\u0041)", true},
+            {R"(\u00e9)", true},
+            {R"(\ud7ff)", true},
+            {R"(\ue000)", true},
+            {R"(\uFFFF)", true},
+            {R"(\ud83d\ude00)", true},
+            {R"(\uD83D\uDE00)", true},
+            {R"(\udbff\udfff)", true},
+            {R"(\ud800)", false},
+            {R"(\udbff)", false},
+            {R"(\udc00)", false},
+            {R"(\uddd2)", false},
+            {R"(\uDFFF)", false},
+            {R"(\ude00\ud83d)", false},
+            {R"(\ud83d\ud83d)", false},
+            {R"(\ud83dx)", false},
+            {R"(\ud83d\n)", false},
+            {R"(\ud83d\u0041)", false},
+        };
+        int accepted = 0, refused = 0;
+        for (const auto& [e, valid] : escapes) {
+            const std::string s = "\"a" + e + "b\"";
+            // type string, a jany value and a jany object's key.
+            for (const auto& [schema, doc] :
+                 {std::pair{R"({"type":"string"})", s},
+                  std::pair{"{}", "[" + s + "]"},
+                  std::pair{"{}", "{" + s + ": 1}"}}) {
+                CAPTURE(doc);
+                const bool grammar = ok(schema, doc);
+                CHECK(grammar == valid);
+                CHECK(ordered_json::accept(doc) == valid);
+                ++(grammar ? accepted : refused);
             }
         }
         CHECK(accepted > 0);

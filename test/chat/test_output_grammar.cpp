@@ -245,6 +245,42 @@ TEST_SUITE("output_grammar") {
         CHECK_FALSE(accepts(json, R"("x"y\\z中")"));
     }
 
+    // host_server_constrained_e2e T8's failing output: a repeated object parameter whose last value held a lone
+    // surrogate escape, which nlohmann refuses (the server then warned bad_json_parameter and kept it as a string).
+    // T8's tool C, its properties in the order T8's (unordered) json gives them.
+    TEST_CASE("a string=\"false\" object parameter has no lone surrogate; repeated parameters stay allowed") {
+        const ConstraintTool plan{"make_plan", schema(R"({"type": "object",
+            "$defs": {"step": {"type": "object", "properties": {"n": {"type": "integer"}, "name": {"type": "string"}},
+                               "additionalProperties": false}},
+            "properties": {"step": {"$ref": "#/$defs/step"}}})")};
+        const OutputConstraint c = with_calls(Calls::optional, {plan});
+        const auto last = [](const std::string& escape) {
+            return "{\"n\"\n :4266821540\n,\"name\" :\"" + escape + "/\"\t\t\t\t}";
+        };
+        // The failing output's five step values, the last one given.
+        const auto steps = [](const std::string& last_value) {
+            const std::vector<std::string> values = {
+                "{\"n\":7\n\t\t}",
+                "{\"n\"\t\t  \t\t:22,\"name\"\t\t:\"r</4\xF1\x9A\x9D\x85</,<\"}",
+                "{\"n\"\t:0}",
+                "{\"n\"  :7\n}",
+                last_value};
+            std::vector<std::string> params;
+            for (const std::string& v : values) {
+                params.push_back(param("step", false, v));
+            }
+            return "\n\n" + block({invoke("make_plan", params)});
+        };
+        const auto one = [](const std::string& value) {
+            return block({invoke("make_plan", {param("step", false, value)})});
+        };
+        const std::string lone = last(R"(\uddd2)"), pair = last(R"(\ud83d\ude00)");
+        CHECK_FALSE(accepts(c, one(lone)));
+        CHECK(refusal(matcher_for(c), one(pair)) == "");
+        CHECK_FALSE(accepts(c, steps(lone)));
+        CHECK(refusal(matcher_for(c), steps(pair)) == "");
+    }
+
     TEST_CASE("a grammar over a limit is loosened: every schema any JSON value, names and forms kept") {
         ordered_json values = ordered_json::array();
         for (int i = 0; i < 100'000; ++i) {

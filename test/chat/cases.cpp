@@ -200,6 +200,25 @@ protocol::Parts split(const std::string& text) {
     return out;
 }
 
+protocol::Parts coalesced(protocol::Parts parts) {
+    protocol::Parts out;
+    for (protocol::Part& p : parts.parts) {
+        if (auto* s = std::get_if<std::string>(&p)) {
+            if (s->empty()) {
+                continue;
+            }
+            if (!out.parts.empty()) {
+                if (auto* last = std::get_if<std::string>(&out.parts.back())) {
+                    *last += *s;
+                    continue;
+                }
+            }
+        }
+        out.parts.push_back(std::move(p));
+    }
+    return out;
+}
+
 void check_case(const protocol::Parts& parts, const std::string& expected) {
     CHECK(protocol::joined(parts) == expected);
     CHECK(parts == split(expected));

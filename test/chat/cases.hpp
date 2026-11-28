@@ -25,6 +25,8 @@ std::string read_file(const std::string& path);
 
 // The expected text split on encoding.py's special-token strings (this file's own list), coalesced.
 ttiom::protocol::Parts split(const std::string& text);
+// Adjacent strings merged, empty ones dropped: render()'s parts as one text per run of strings.
+ttiom::protocol::Parts coalesced(ttiom::protocol::Parts parts);
 // Both checks of a golden or oracle case: joined parts equal the text, and the parts equal split(text).
 void check_case(const ttiom::protocol::Parts& parts, const std::string& expected);
 

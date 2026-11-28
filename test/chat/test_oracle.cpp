@@ -56,7 +56,7 @@ TEST_SUITE("oracle") {
             chat.effort = c.effort;
             chat.drop_thinking = c.drop_thinking;
             check_case(
-                std::get<ttiom::protocol::Parts>(ttiom::chat::render(chat).prompt),
+                coalesced(std::get<ttiom::protocol::Parts>(ttiom::chat::render(chat).prompt)),
                 j.at("expected").get<std::string>());
         }
         CHECK(n == 2);

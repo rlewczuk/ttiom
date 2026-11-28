@@ -20,6 +20,7 @@ add_executable(test_chat
         test_parser_oracle.cpp
         test_python_json.cpp
         test_render.cpp
+        test_render_segments.cpp
 )
 
 # The internal headers (src/chat/encode.hpp, python_json.hpp) and ttiom_grammar's test vocabulary

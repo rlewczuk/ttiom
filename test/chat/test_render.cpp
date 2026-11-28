@@ -21,6 +21,7 @@ using namespace ttiom::chat;
 using ttiom::protocol::Part;
 using ttiom::protocol::Parts;
 using ttiom::protocol::Special;
+using ttiom::test::chat::coalesced;
 using ttiom::test::chat::split;
 
 const Special BOS{"<｜begin▁of▁sentence｜>"};
@@ -85,7 +86,7 @@ std::vector<Special> specials(const Parts& p) {
     return out;
 }
 
-Parts prompt(const Rendered& r) { return std::get<Parts>(r.prompt); }
+Parts prompt(const Rendered& r) { return coalesced(std::get<Parts>(r.prompt)); }
 
 void check_start(const Rendered& r, Start::Kind kind, const std::string& tool = "") {
     CHECK(r.start.kind == kind);

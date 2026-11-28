@@ -96,18 +96,20 @@ struct Seg {
     std::string text;            // text
     std::vector<Block> content;  // tool_result
     std::string tool_use_id;     // tool_result
+    int index = -1;              // its source message's Item::index
 };
 
 // A message after merge_tool_messages: user and tool messages carry content_blocks, the others their content.
 struct Turn {
     Role role;
-    std::vector<Seg> blocks{};     // user
-    std::vector<Block> content{};  // system, assistant, latest_reminder
+    std::vector<Seg> blocks{};                             // user
+    std::vector<std::pair<std::size_t, int>> blockless{};  // user: (place in blocks, index) of messages with no blocks
+    std::vector<Block> content{};                          // system, assistant, latest_reminder
     std::optional<std::string> reasoning{};
     std::vector<ToolCall> tool_calls{};
     ordered_json tools{}, response_format{};
     std::optional<Task> task{};
-    bool open = false;
+    bool open = false, instruction = false;
     int index = -1, request_tools_from = -1;
 };
 
@@ -197,7 +199,7 @@ std::vector<Turn> merge_tool_messages(std::vector<Item> items) {
     for (Item& item : items) {
         Message& m = item.msg;
         if (m.role == Role::tool) {
-            Seg block{Seg::Kind::tool_result, {}, std::move(m.content), m.tool_call_id};
+            Seg block{Seg::Kind::tool_result, {}, std::move(m.content), m.tool_call_id, item.index};
             if (!merged.empty() && merged.back().role == Role::user) {
                 merged.back().blocks.push_back(std::move(block));
             } else {
@@ -214,6 +216,7 @@ std::vector<Turn> merge_tool_messages(std::vector<Item> items) {
         t.response_format = std::move(m.response_format);
         t.task = m.task;
         t.open = item.open;
+        t.instruction = item.instruction;
         t.index = item.index;
         t.request_tools_from = item.request_tools_from;
         if (m.role == Role::user) {
@@ -221,13 +224,23 @@ std::vector<Turn> merge_tool_messages(std::vector<Item> items) {
             blocks.reserve(m.content.size());
             for (Block& b : m.content) {
                 blocks.push_back(
-                    Seg{b.kind == Block::Kind::image ? Seg::Kind::image : Seg::Kind::text, std::move(b.text), {}, {}});
+                    Seg{b.kind == Block::Kind::image ? Seg::Kind::image : Seg::Kind::text,
+                        std::move(b.text),
+                        {},
+                        {},
+                        item.index});
             }
             if (!merged.empty() && merged.back().role == Role::user && !merged.back().task) {
+                if (blocks.empty()) {
+                    merged.back().blockless.emplace_back(merged.back().blocks.size(), item.index);
+                }
                 for (Seg& s : blocks) {
                     merged.back().blocks.push_back(std::move(s));
                 }
             } else {
+                if (blocks.empty()) {
+                    t.blockless.emplace_back(0, item.index);
+                }
                 t.blocks = std::move(blocks);
                 merged.push_back(std::move(t));
             }
@@ -316,15 +329,39 @@ void put_blocks(PartsBuilder& out, const std::vector<Block>& blocks) {
     }
 }
 
-void render_tools(PartsBuilder& out, const std::vector<ordered_json>& functions) {
+// With the "\n\n" before it. message: the holding system message's index, for the segments.
+void render_tools(PartsBuilder& out, const std::vector<ordered_json>& functions, Recorder* rec, int message) {
+    if (rec) {
+        rec->begin(Segment::Kind::tools, message);
+    }
+    out.tmpl("\n\n");
     out.tmpl(tools_head);
     for (std::size_t i = 0; i < functions.size(); ++i) {
+        if (rec) {
+            rec->begin(Segment::Kind::tool_schema, message, functions[i]["name"].get<std::string>());
+        }
         if (i > 0) {
             out.tmpl("\n");
         }
         out.plain(to_json(functions[i]));
     }
+    if (rec) {
+        rec->begin(Segment::Kind::tools, message);
+    }
     out.tmpl(tools_tail);
+}
+
+// The name of the latest assistant turn's call this tool result answers, "" when none does.
+std::string answered_call(const Recorder& rec, const std::string& id) {
+    std::string name;
+    if (!id.empty()) {
+        for (const auto& [call_id, call_name] : rec.calls) {
+            if (call_id == id) {
+                name = call_name;  // the last call with this id, as sort_tool_results_by_call_order
+            }
+        }
+    }
+    return name;
 }
 
 // param: the call's, messages[i].tool_calls[j].
@@ -363,8 +400,20 @@ void encode_arguments_to_dsml(PartsBuilder& out, const std::string& raw, const s
 }
 
 void render_message(
-    PartsBuilder& out, std::size_t index, const std::vector<Turn>& turns, Mode mode, bool drop_thinking, int effort) {
+    PartsBuilder& out,
+    std::size_t index,
+    const std::vector<Turn>& turns,
+    Mode mode,
+    bool drop_thinking,
+    int effort,
+    Recorder* rec) {
     const Turn& msg = turns[index];
+    auto begin = [&](Segment::Kind kind, int message, std::string tool = {}) {
+        if (rec) {
+            rec->begin(kind, message, std::move(tool));
+        }
+    };
+    using K = Segment::Kind;
     const int last_user_idx = find_last_user_index(turns);
     const bool thinking = mode == Mode::thinking;
 
@@ -380,11 +429,10 @@ void render_message(
             qualified(split_tool_name(c.name, c.ns.empty() ? std::nullopt : std::optional(c.ns), param)));
     }
 
+    // The effort prompt (and its <｜System｜>, which a system message at index 0 then shares) is the header's.
     const bool effort_prompt = index == 0 && thinking;
-    if (index == 0 && (effort_prompt || msg.role == Role::system)) {
-        out.tmpl(system_token);
-    }
     if (effort_prompt) {
+        out.tmpl(system_token);
         out.tmpl(
             "Reasoning Effort: " + std::to_string(effort) +
             " (range 1-100, the higher the value, the more thorough the reasoning)\n\n");
@@ -393,27 +441,60 @@ void render_message(
     switch (msg.role) {
         case Role::system:
         case Role::developer:
-            if (index > 0) {
+            begin(msg.instruction ? K::turn_instruction : K::system, msg.index);
+            if (!effort_prompt) {
                 out.tmpl(system_token);
             }
             put_blocks(out, msg.content);
             if (!tools.empty()) {
-                out.tmpl("\n\n");
-                render_tools(out, tools);
+                render_tools(out, tools, msg.instruction ? nullptr : rec, msg.index);
             }
             if (truthy(msg.response_format)) {
+                if (!msg.instruction) {
+                    begin(K::system, msg.index);
+                }
                 out.tmpl("\n\n");
                 out.tmpl(response_format_head);
                 out.plain(to_json(msg.response_format));
             }
             break;
-        case Role::user:
-            out.tmpl(user_token);
+        case Role::user: {
+            // A segment per source message, and one per tool result. A message with no blocks gets an empty one
+            // where it stands in prompt order, so it ends where the segment before it does; a turn with no blocks
+            // at all is its first message's <｜User｜>.
+            std::size_t next_blockless = 0;
+            auto mark_blockless = [&](std::size_t place) {
+                bool marked = false;
+                for (; next_blockless < msg.blockless.size() && msg.blockless[next_blockless].first == place;
+                     ++next_blockless) {
+                    begin(K::user, msg.blockless[next_blockless].second);
+                    marked = true;
+                }
+                return marked;
+            };
+            if (msg.blocks.empty()) {
+                begin(K::user, msg.index);
+                out.tmpl(user_token);
+                for (const auto& [place, index] : msg.blockless) {
+                    if (index != msg.index) {
+                        begin(K::user, index);
+                    }
+                }
+            }
             for (std::size_t i = 0; i < msg.blocks.size(); ++i) {
-                if (i > 0) {
+                const Seg& s = msg.blocks[i];
+                const bool result = s.kind == Seg::Kind::tool_result;
+                const bool marked = mark_blockless(i);
+                if (rec && (i == 0 || marked || result || msg.blocks[i - 1].kind == Seg::Kind::tool_result ||
+                            msg.blocks[i - 1].index != s.index)) {
+                    rec->begin(
+                        result ? K::tool_result : K::user, s.index, result ? answered_call(*rec, s.tool_use_id) : "");
+                }
+                if (i == 0) {
+                    out.tmpl(user_token);
+                } else {
                     out.tmpl("\n\n");
                 }
-                const Seg& s = msg.blocks[i];
                 switch (s.kind) {
                     case Seg::Kind::text: out.plain(s.text); break;
                     case Seg::Kind::image: out.special(image_placeholder); break;
@@ -424,25 +505,35 @@ void render_message(
                         break;
                 }
             }
+            if (!msg.blocks.empty()) {
+                mark_blockless(msg.blocks.size());
+            }
             break;
+        }
         case Role::latest_reminder:
+            begin(K::latest_reminder, msg.index);
             out.tmpl(latest_reminder_token);
             put_blocks(out, msg.content);
             break;
         case Role::tool: break;  // merged into user turns
         case Role::assistant: {
             const bool prev_has_task = index >= 1 && turns[index - 1].task.has_value();
+            // The transition before may have opened this message's first segment.
             if (thinking && !prev_has_task && (!drop_thinking || static_cast<int>(index) > last_user_idx)) {
+                if (rec && !rec->in(K::reasoning, msg.index)) {
+                    rec->begin(K::reasoning, msg.index);
+                }
                 out.plain(msg.reasoning.value_or(""));
                 out.tmpl(think_end);
             }
+            if (rec && !rec->in(K::content, msg.index)) {
+                rec->begin(K::content, msg.index);
+            }
             put_blocks(out, msg.content);
             if (!msg.tool_calls.empty()) {
-                out.tmpl("\n\n<｜DSML｜ calls>\n");
                 for (std::size_t j = 0; j < msg.tool_calls.size(); ++j) {
-                    if (j > 0) {
-                        out.tmpl("\n");
-                    }
+                    begin(K::tool_call, msg.index, call_names[j]);
+                    out.tmpl(j == 0 ? "\n\n<｜DSML｜ calls>\n" : "\n");
                     out.tmpl("<｜DSML｜ invoke name=\"");
                     out.plain(call_names[j]);
                     out.tmpl("\">\n");
@@ -453,8 +544,15 @@ void render_message(
                     out.tmpl("\n</｜DSML｜ invoke>");
                 }
                 out.tmpl("\n</｜DSML｜ calls>");
+                if (rec) {
+                    rec->calls.clear();
+                    for (std::size_t j = 0; j < msg.tool_calls.size(); ++j) {
+                        rec->calls.emplace_back(msg.tool_calls[j].id, call_names[j]);
+                    }
+                }
             }
             if (!msg.open) {
+                begin(K::eos, msg.index);
                 out.tmpl(eos_token);
             }
             break;
@@ -475,12 +573,16 @@ void render_message(
             out.tmpl(task_token(*msg.task));
         }
     } else if (msg.role == Role::user || (msg.role == Role::system && index > 0)) {
-        out.tmpl(assistant_token);
-        if (thinking && (!drop_thinking || static_cast<int>(index) >= last_user_idx)) {
-            out.tmpl(think_start);
-        } else {
-            out.tmpl(think_end);
+        // The opening is the next assistant message's first segment (reasoning exactly when it renders its reasoning),
+        // or the generation prompt; before a latest_reminder it stays in this message's.
+        const bool think = thinking && (!drop_thinking || static_cast<int>(index) >= last_user_idx);
+        if (index + 1 == turns.size()) {
+            begin(K::generation_prompt, -1);
+        } else if (turns[index + 1].role == Role::assistant) {
+            begin(think ? K::reasoning : K::content, turns[index + 1].index);
         }
+        out.tmpl(assistant_token);
+        out.tmpl(think ? think_start : think_end);
     }
 }
 
@@ -512,7 +614,7 @@ void PartsBuilder::plain(std::string_view text) {
     if (text.empty()) {
         return;
     }
-    if (!parts_.parts.empty()) {
+    if (!std::exchange(cut_, false) && !parts_.parts.empty()) {
         if (auto* s = std::get_if<std::string>(&parts_.parts.back())) {
             *s += text;
             return;
@@ -521,7 +623,15 @@ void PartsBuilder::plain(std::string_view text) {
     parts_.parts.emplace_back(std::string(text));
 }
 
-void PartsBuilder::special(std::string_view token) { parts_.parts.emplace_back(protocol::Special{std::string(token)}); }
+void Recorder::begin(Segment::Kind kind, int message, std::string tool) {
+    out.cut();
+    starts.push_back(Start{kind, static_cast<std::int64_t>(out.parts().parts.size()), message, std::move(tool)});
+}
+
+void PartsBuilder::special(std::string_view token) {
+    cut_ = false;
+    parts_.parts.emplace_back(protocol::Special{std::string(token)});
+}
 
 void PartsBuilder::tmpl(std::string_view text) {
     while (!text.empty()) {
@@ -559,7 +669,7 @@ std::vector<ConstraintTool> constraint_tools(const Item& item) {
     return tools;
 }
 
-void encode(PartsBuilder& out, std::vector<Item> items, Mode mode, int effort, bool drop_thinking) {
+void encode(PartsBuilder& out, std::vector<Item> items, Mode mode, int effort, bool drop_thinking, Recorder* rec) {
     if (!items.empty() && (effort < 1 || effort > 100)) {
         throw RenderError("reasoning_effort", "reasoning effort must be within [1, 100]: " + std::to_string(effort));
     }
@@ -579,9 +689,12 @@ void encode(PartsBuilder& out, std::vector<Item> items, Mode mode, int effort, b
         }
     }
 
+    if (rec) {
+        rec->begin(Segment::Kind::header, -1);
+    }
     out.tmpl(bos_token);
     for (std::size_t idx = 0; idx < turns.size(); ++idx) {
-        render_message(out, idx, turns, mode, drop, effort);
+        render_message(out, idx, turns, mode, drop, effort, rec);
     }
 }
 
@@ -597,6 +710,75 @@ protocol::Parts encode_messages(const std::vector<Message>& messages, Mode mode,
 }
 
 }  // namespace detail
+
+std::string_view name(Segment::Kind kind) {
+    using K = Segment::Kind;
+    switch (kind) {
+        case K::header: return "header";
+        case K::system: return "system";
+        case K::tools: return "tools";
+        case K::tool_schema: return "tool_schema";
+        case K::user: return "user";
+        case K::tool_result: return "tool_result";
+        case K::latest_reminder: return "latest_reminder";
+        case K::reasoning: return "reasoning";
+        case K::content: return "content";
+        case K::tool_call: return "tool_call";
+        case K::eos: return "eos";
+        case K::turn_instruction: return "turn_instruction";
+        case K::generation_prompt: return "generation_prompt";
+    }
+    return "";
+}
+
+namespace {
+
+// The segments, Anchor, end of history and message ends of r's parts, from the recorded starts.
+void marks(Rendered& r, const std::vector<detail::Recorder::Start>& starts, std::size_t n_messages) {
+    using K = Segment::Kind;
+    const auto& parts = std::get<protocol::Parts>(r.prompt).parts;
+    const auto n = static_cast<std::int64_t>(parts.size());
+    // Every message records a start, an empty one where it renders nothing; -1 would mean one did not.
+    r.message_ends.assign(n_messages, -1);
+    std::optional<std::int64_t> trailer;  // the start of the first turn_instruction or generation_prompt
+    for (std::size_t k = 0; k < starts.size(); ++k) {
+        const detail::Recorder::Start& s = starts[k];
+        const std::int64_t end = k + 1 < starts.size() ? starts[k + 1].start : n;
+        if (s.message >= 0) {
+            r.message_ends.at(static_cast<std::size_t>(s.message)) = end;
+        }
+        if (!trailer && (s.kind == K::turn_instruction || s.kind == K::generation_prompt)) {
+            trailer = s.start;
+        }
+        if (end > s.start) {
+            r.segments.push_back(Segment{s.kind, end, s.message, s.tool});
+        }
+    }
+
+    bool lead_other = false;  // the leading run holds a segment other than the header
+    for (const Segment& s : r.segments) {
+        if (s.kind != K::header && s.kind != K::system && s.kind != K::tools && s.kind != K::tool_schema) {
+            break;
+        }
+        lead_other = lead_other || s.kind != K::header;
+        if (lead_other) {
+            r.anchor = s.end;
+        }
+    }
+
+    // From the first special item of the trailer, so a slice from history_end tokenizes as in the whole prompt.
+    r.history_end = n;
+    if (trailer) {
+        for (std::int64_t k = *trailer; k < n; ++k) {
+            if (std::holds_alternative<protocol::Special>(parts[static_cast<std::size_t>(k)])) {
+                r.history_end = k;
+                break;
+            }
+        }
+    }
+}
+
+}  // namespace
 
 // encoding.py's rendering plus the server additions, in the order of the Spec's list.
 Rendered render(const Chat& chat) {
@@ -648,6 +830,7 @@ Rendered render(const Chat& chat) {
         }
         Item instructions{Message{Role::system, {Block{Block::Kind::text, std::move(text)}}}};
         instructions.msg.response_format = std::move(format_block);
+        instructions.instruction = true;
         items.insert(open_prefix ? items.end() - 1 : items.end(), std::move(instructions));
     }
 
@@ -703,14 +886,19 @@ Rendered render(const Chat& chat) {
     const bool closed_assistant = !open_prefix && !items.empty() && items.back().msg.role == Role::assistant;
 
     detail::PartsBuilder out;
-    detail::encode(out, std::move(items), mode, chat.effort, chat.drop_thinking);
+    detail::Recorder rec(out);
+    detail::encode(out, std::move(items), mode, chat.effort, chat.drop_thinking, &rec);
     if (closed_assistant) {
+        rec.begin(Segment::Kind::generation_prompt, -1);
         out.tmpl("<｜Assistant｜>");
         out.tmpl(mode == Mode::thinking ? "<think>" : "</think>");
     }
 
     Start start{Start::Kind::content, {}};
     if (opener) {
+        if (!rec.in(Segment::Kind::generation_prompt, -1)) {  // after an open prefix
+            rec.begin(Segment::Kind::generation_prompt, -1);
+        }
         out.tmpl("\n\n<｜DSML｜ calls>\n");
         start.kind = Start::Kind::calls;
         if (choice.kind == ToolChoice::Kind::named) {
@@ -723,7 +911,12 @@ Rendered render(const Chat& chat) {
                !p.empty() && p.back() == protocol::Part{protocol::Special{"<think>"}}) {
         start.kind = Start::Kind::reasoning;
     }
-    return Rendered{out.take(), std::move(start), std::move(tools)};
+    Rendered r;
+    r.prompt = out.take();
+    r.start = std::move(start);
+    r.tools = std::move(tools);
+    marks(r, rec.starts, chat.messages.size());
+    return r;
 }
 
 }  // namespace ttiom::chat

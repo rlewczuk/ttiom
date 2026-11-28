@@ -7,6 +7,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -61,10 +62,40 @@ struct Chat {
     // sentence, and json_object gets its Response Format block.
     bool constrain_calls = false, constrain_json = false;
 };
+// One rendered piece of the prompt. Every segment starts a new parts item, so its end is an item boundary.
+struct Segment {
+    enum class Kind : std::uint8_t {
+        header,
+        system,
+        tools,
+        tool_schema,
+        user,
+        tool_result,
+        latest_reminder,
+        reasoning,
+        content,
+        tool_call,
+        eos,
+        turn_instruction,
+        generation_prompt
+    };
+    Kind kind;
+    std::int64_t end;  // the boundary at its end
+    int message = -1;  // its Chat::messages index; -1: header, an inserted message, generation_prompt
+    std::string tool;  // tool_schema, tool_call: the qualified name; tool_result: the answered call's name, or ""
+    bool operator==(const Segment&) const = default;
+};
+std::string_view name(Segment::Kind);  // the wire names: "header", "system", …, "generation_prompt"
+
+// Boundaries count prompt.parts items before the point.
 struct Rendered {
     protocol::Prompt prompt;  // in its parts form
     Start start;
-    std::vector<ConstraintTool> tools;  // every declared tool, in render order, as `invoke name` names it
+    std::vector<ConstraintTool> tools;       // every declared tool, in render order, as `invoke name` names it
+    std::vector<Segment> segments;           // in prompt order; ends strictly increasing, the last = parts.size()
+    std::optional<std::int64_t> anchor;      // end of system + tools
+    std::int64_t history_end = 0;            // just before the per-Request trailer
+    std::vector<std::int64_t> message_ends;  // one per Chat::messages entry
 };
 struct RenderError : std::invalid_argument {
     RenderError(std::string param, const std::string& message) :

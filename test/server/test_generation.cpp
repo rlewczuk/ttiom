@@ -370,6 +370,25 @@ gen::Request chat_req(const std::string& text) {
     return r;
 }
 
+// Adjacent strings merged and empty ones dropped, as test/chat's coalesced(): render() starts a string item at each
+// segment, the fixture holds one per run.
+p::Prompt coalesced(const p::Prompt& prompt) {
+    p::Parts out;
+    for (const p::Part& part : std::get<p::Parts>(prompt).parts) {
+        const auto* s = std::get_if<std::string>(&part);
+        if (s && s->empty()) {
+            continue;
+        }
+        auto* last = out.parts.empty() ? nullptr : std::get_if<std::string>(&out.parts.back());
+        if (s && last) {
+            *last += *s;
+        } else {
+            out.parts.push_back(part);
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 TEST_SUITE("generation") {
@@ -867,6 +886,7 @@ TEST_SUITE("generation") {
         for (std::size_t i = 0; i < cases.size(); ++i) {
             p::Generate g = u.ok(cases[i]).generate;
             g.id = "fx-" + std::to_string(i + 1);
+            g.prompt = coalesced(g.prompt);
             lines += p::serialize(p::Request{g});  // one line, with its newline
         }
         // TTIOM_WRITE_FIXTURE=<path> writes the lines there instead of comparing (regenerating the fixture).

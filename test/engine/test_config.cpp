@@ -252,6 +252,7 @@ const std::set<std::string> engine_keys = {
     "perf.breakdown",
     "perf.sync_segments",
     "perf.layer_events",
+    "prompt_cache.device.sessions",
     "prompt_cache.host.mib",
     "prompt_cache.ttl",
     "prompt_cache.orphan_ttl",
@@ -822,6 +823,62 @@ TEST_SUITE("config") {
         CHECK_FALSE(prompt_cache_wanted(with_sets({"prompt_cache.host.mib=0"})));
         CHECK_FALSE(prompt_cache_wanted(with_sets({"reproducible=true"})));
         CHECK(prompt_cache_wanted(with_sets({"reproducible=true", "prompt_cache.reproducible=true"})));
+    }
+
+    TEST_CASE("prompt_cache.device.sessions: default 0; 0-31; sessions + it <= 32 names both keys; kv_sets") {
+        const Config d = with_sets({});
+        CHECK(d.get_int("prompt_cache.device.sessions") == 0);
+        CHECK(event_of(d)["config"]["prompt_cache.device.sessions"] == 0);
+        CHECK(event_of(d)["source"]["prompt_cache.device.sessions"] == "default");
+        CHECK(kv_sets(d) == 1);
+        CHECK(with_sets({"prompt_cache.device.sessions=31"}).get_int("prompt_cache.device.sessions") == 31);
+        const Config two = with_sets({"prompt_cache.device.sessions=2"});
+        CHECK(event_of(two)["config"]["prompt_cache.device.sessions"] == 2);
+        CHECK(event_of(two)["source"]["prompt_cache.device.sessions"] == "set");
+        CHECK(kv_sets(two) == 3);
+        CHECK(kv_sets(with_sets({"sessions=4", "prompt_cache.device.sessions=2"})) == 6);
+        CHECK(kv_sets(with_sets({"sessions=29", "prompt_cache.device.sessions=3"})) == 32);
+        for (const char* bad :
+             {"prompt_cache.device.sessions=-1",
+              "prompt_cache.device.sessions=32",
+              "prompt_cache.device.sessions=1.5",
+              "prompt_cache.device.sessions=x"}) {
+            CAPTURE(bad);
+            check_names(set_error(bad), "prompt_cache.device.sessions");
+        }
+        // The sum is a static config error, cache on or off (Reproducible Mode without prompt_cache.reproducible).
+        for (const char* also : {"sessions=30", "reproducible=true", "prompt_cache.host.mib=0"}) {
+            CAPTURE(also);
+            const ConfigError e =
+                error_of([&] { (void)with_sets({"sessions=30", "prompt_cache.device.sessions=3", also}); });
+            check_names(e, "prompt_cache.device.sessions");
+            CHECK(std::string(e.what()).find("sessions 30") != std::string::npos);
+            CHECK(std::string(e.what()).find("sessions + prompt_cache.device.sessions") != std::string::npos);
+        }
+        // The Prompt Cache off: no extra sets.
+        CHECK(kv_sets(with_sets({"sessions=2", "prompt_cache.device.sessions=2", "reproducible=true"})) == 2);
+        CHECK(kv_sets(with_sets({"prompt_cache.device.sessions=2", "prompt_cache.host.mib=0"})) == 1);
+        CHECK(
+            kv_sets(with_sets(
+                {"prompt_cache.device.sessions=2", "reproducible=true", "prompt_cache.reproducible=true"})) == 3);
+        // sweep_error follows the running sessions: at sessions 1 Reproducible Mode keeps a sweep with an extra set
+        // as without; at sessions 2 it refuses it with and without.
+        for (const char* extra : {"prompt_cache.device.sessions=0", "prompt_cache.device.sessions=1"}) {
+            CAPTURE(extra);
+            CHECK(
+                with_sets({"reproducible=true", "prompt_cache.reproducible=true", extra, "prefill.sweep_tokens=4096"})
+                    .value("prefill.sweep_tokens") == 4096);
+            check_names(
+                error_of([&] {
+                    (void)with_sets(
+                        {"reproducible=true",
+                         "prompt_cache.reproducible=true",
+                         "sessions=2",
+                         extra,
+                         "prefill.sweep_tokens=4096"});
+                }),
+                "prefill.sweep_tokens");
+        }
     }
 
     TEST_CASE("sessions: default 1; 1 and 32 accepted; 0, 33 and 2.0 are bad_config; the config event's sources") {

@@ -139,6 +139,7 @@ const std::vector<KeyDef>& engine_keys() {
         {"perf.sync_segments", Kind::boolean, false},
         {"perf.layer_events", Kind::boolean, false},
         // The Prompt Cache (006-CACHE/ENGINE-SAVE; docs/engine.md § Prompt Cache): durations in whole seconds.
+        {"prompt_cache.device.sessions", Kind::integer, 0, 0, 31},  // KV sets beyond sessions (DEVICE-SETS)
         {"prompt_cache.host.mib", Kind::budget, "auto", 0, int32_max, {}, false, mib_bytes_rule},
         {"prompt_cache.ttl", Kind::integer, 259200, 1},
         {"prompt_cache.orphan_ttl", Kind::integer, 600, 0},
@@ -785,6 +786,14 @@ void Config::finish() {
     const std::int64_t context = entries_.at("context_length").value.get<std::int64_t>();
     const bool reproducible = entries_.at("reproducible").value.get<bool>();
     const std::int64_t sessions = entries_.at("sessions").value.get<std::int64_t>();
+    // The KV sets fit dense::kMaxSessions whether or not the Prompt Cache is on, so the check is the config's alone.
+    if (const std::int64_t extra = entries_.at("prompt_cache.device.sessions").value.get<std::int64_t>();
+        sessions + extra > 32) {
+        throw ConfigError(
+            "prompt_cache.device.sessions",
+            std::to_string(extra) + " with sessions " + std::to_string(sessions) +
+                ": sessions + prompt_cache.device.sessions must be at most 32");
+    }
     const auto error_of = [&](std::int64_t n) { return sweep_error(n, chunk, context, reproducible, sessions); };
     if (sweep_entry.source == Source::hardware && !sweep_entry.value.is_string() &&
         error_of(sweep_entry.value.get<std::int64_t>())) {
@@ -894,6 +903,12 @@ std::optional<std::uint64_t> Config::prompt_cache_host_mib() const {
 
 bool prompt_cache_wanted(const Config& c) {
     return c.prompt_cache_host_mib() != 0u && (!c.get_bool("reproducible") || c.get_bool("prompt_cache.reproducible"));
+}
+
+std::int32_t kv_sets(const Config& c) {
+    const auto sessions = static_cast<std::int32_t>(c.get_int("sessions"));
+    return prompt_cache_wanted(c) ? sessions + static_cast<std::int32_t>(c.get_int("prompt_cache.device.sessions"))
+                                  : sessions;
 }
 
 const json& Config::value(std::string_view key) const { return entry(key, "value").value; }

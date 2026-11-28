@@ -150,6 +150,7 @@ ttiom_add_test(NAME engine_kv_roundtrip_four_4095 COMMAND test_kv_roundtrip --te
 # compile's temporaries (29.8 MiB), each on its own line; peak RSS 13.8 GiB. TIMEOUT 900 s: 2.6x the measured time.
 add_executable(test_engine_cache_exact
         test_engine_cache_exact.cpp
+        test_engine_device_sets.cpp
 )
 target_include_directories(test_engine_cache_exact
     PRIVATE
@@ -163,6 +164,20 @@ target_link_libraries(test_engine_cache_exact
 )
 target_compile_definitions(test_engine_cache_exact PRIVATE TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}")
 ttiom_add_test(NAME engine_cache_exact COMMAND test_engine_cache_exact --test-case=cache_exact
+               LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# 006-CACHE/DEVICE-SETS: the device Tier's extra KV set, in test_engine_cache_exact's executable (in process, for the
+# parsed lines and staged writes). sessions 1, context 16,384, memory.cap_mib 16,384, moe.host_fill false,
+# prompt_cache.host.mib 256: one open with prompt_cache.device.sessions 0 to `ready`, one with 1 running A (BOS + 511
+# passage ids, 32 ids), B (64 unrelated ids, 8 ids) and A' (A + its ids + 200, 16 ids): ready's kv_mib is § 8.2.1's for
+# 2 sets at 16K, cache_slots drop by at most ceil(dKV / 18,800,640) + 2, B takes set 1 and A' resumes in set 0 in place
+# (tier device, cached_tokens 543). Its fast default checks: host_engine_sessions' running-cap and parking cases.
+# Run alone: set -a; . .cswd/machine.env; set +a; TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram --wait 1800 --timeout 1200 -- ctest --preset model -R '^engine_device_sets$'
+# Budget: <= 10 min of device time, <= 16 MiB written. 356.9 s (2026-11-28; load 0.6 -> 18.0, I/O full avg60 4.1 -> 5.0;
+# opens 17.2 and 17.9 s, A 165.3 s, B 55.3 s, A' 99.1 s; kv_mib 140.44 -> 208.61, cache_slots 803 -> 800; A' restore_ms
+# 0.04), 3.4 MiB written by the case, besides tt-metal's logs (3.8 MiB), kernel cache (6.5 MiB) and a cold compile's
+# temporaries (8.6 MiB), each on its own line; peak RSS 13.7 GiB. TIMEOUT 900 s: 2.5x the measured time.
+ttiom_add_test(NAME engine_device_sets COMMAND test_engine_cache_exact --test-case=device_sets
                LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 
 if(UV_EXECUTABLE)

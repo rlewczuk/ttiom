@@ -180,6 +180,7 @@ TEST_CASE("startup") {
     REQUIRE(loaded < r.err.size());
     CHECK(ready < loaded);
     const json& rd = r.err[ready];
+    MESSAGE("ready: ", rd.dump());  // kv_mib and cache_slots, compared across changes (DEVICE-SETS' Defaults)
     CHECK(rd.at("startup_ms").get<double>() > 0);
     CHECK(r.err[loaded].at("ms").get<double>() > 0);
     CHECK(rd.at("cache_slots").get<std::uint64_t>() > 0);

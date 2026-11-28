@@ -72,18 +72,17 @@ struct FakeRecord {
 class KvReach;  // src/engine/kv_reach.hpp
 
 // The device-free model of the engine's host tests (002-ENGINE/ENGINE/SEAM spec § FakeBackend), configured by
-// the fake.* keys, with one sequence per session. Each prefill chunk and each window is one step, numbered over the
-// backend's lifetime whatever its row count. A session's rows depend only on its own p, x and g, and with
-// fake.kv_logits also on its whole prefix (the row's digest).
-// Its breakdown (perf.*): the fake.step_ms sleep is device_a_ms, the row computation dispatch_ms, sample()
-// sampling_ms; per step 1 write, per sample 1 readback, no replays. Under perf.sync_segments each step's record
-// splits the sleep evenly over its 81 segments.
-// Its KV I/O (006-CACHE/KV-IO spec § FakeBackend) has the device's sources and ring, every row and state 16 B
-// [d, splitmix64(d ⊕ tag)] generated from the Session's digests; write_rows checks each row's form and restore their
-// agreement (std::logic_error "FakeBackend::write_rows: …" / "FakeBackend::restore: …"); a KvReach with S =
-// 128 + max(32, chunk_tokens) and no lag limits read_point and an in-place restore as the device's ring would. Its
-// Prompt Cache host Tier is prompt_cache.host.mib, "auto" the fallback of 4 GiB (source host_cache), 0 when
-// prompt_cache_wanted is false; kv_identity "fake\nfake.salt=<n>".
+// the fake.* keys, with one sequence per KV set (kv_sets(Config)). Each prefill chunk and each window is one step,
+// numbered over the backend's lifetime whatever its row count. A session's rows depend only on its own p, x and g, and
+// with fake.kv_logits also on its whole prefix (the row's digest). Its breakdown (perf.*): the fake.step_ms sleep is
+// device_a_ms, the row computation dispatch_ms, sample() sampling_ms; per step 1 write, per sample 1 readback, no
+// replays. Under perf.sync_segments each step's record splits the sleep evenly over its 81 segments. Its KV I/O
+// (006-CACHE/KV-IO spec § FakeBackend) has the device's sources and ring, every row and state 16 B [d, splitmix64(d ⊕
+// tag)] generated from the Session's digests; write_rows checks each row's form and restore their agreement
+// (std::logic_error "FakeBackend::write_rows: …" / "FakeBackend::restore: …"); a KvReach with S = 128 + max(32,
+// chunk_tokens) and no lag limits read_point and an in-place restore as the device's ring would. Its Prompt Cache host
+// Tier is prompt_cache.host.mib, "auto" the fallback of 4 GiB (source host_cache), 0 when prompt_cache_wanted is false;
+// kv_identity "fake\nfake.salt=<n>".
 class FakeBackend final : public Backend {
 public:
     FakeBackend(const Config&, Notices&);
@@ -183,7 +182,8 @@ private:
     std::size_t chunk_;
     std::size_t sweep_;  // prefill.sweep_tokens; "auto" is the chunk (no ledger, no Offline records)
     std::int64_t max_context_;
-    std::int32_t sessions_;
+    std::int32_t sessions_;  // the KV sets (kv_sets(Config)); running_ is the sessions key
+    std::int32_t running_;
     bool profile_writes_;
     // The Prompt Cache's host Tier (no ledger): prompt_cache.host.mib, "auto" 4 GiB from the "Host Cache"; 0 when off.
     std::uint64_t prompt_cache_bytes_;

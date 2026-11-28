@@ -114,7 +114,8 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     chunk_(static_cast<std::size_t>(config.get_int("prefill.chunk_tokens"))),
     sweep_(read_sweep_tokens(config, chunk_)),
     max_context_(config.get_int("context_length")),
-    sessions_(static_cast<std::int32_t>(config.get_int("sessions"))),
+    sessions_(kv_sets(config)),
+    running_(static_cast<std::int32_t>(config.get_int("sessions"))),
     profile_writes_(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
     prompt_cache_bytes_(!prompt_cache_wanted(config) ? 0 : config.prompt_cache_host_mib().value_or(4096) << 20),
     prompt_cache_source_(config.prompt_cache_host_mib() ? "set" : "host_cache"),
@@ -182,12 +183,13 @@ ModelInfo FakeBackend::info() const {
         .max_context = max_context_,
         .kv_mib = 0,
         .cache_slots = 0,
-        .sessions = sessions_,
+        .sessions = running_,
         .chunk_tokens = static_cast<std::int64_t>(chunk_),
         .sweep_tokens = static_cast<std::int64_t>(sweep_),
         .kv_identity = "fake\nfake.salt=" + std::to_string(salt_),
         .prompt_cache_host_bytes = prompt_cache_bytes_,
-        .prompt_cache_host_source = prompt_cache_bytes_ == 0 ? "" : prompt_cache_source_};
+        .prompt_cache_host_source = prompt_cache_bytes_ == 0 ? "" : prompt_cache_source_,
+        .kv_sets = sessions_};
 }
 
 void FakeBackend::load_initial_experts(bool wait) {

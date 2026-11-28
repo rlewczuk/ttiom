@@ -1094,11 +1094,17 @@ int serve(
     const grammar::Vocabulary& vocabulary,
     const Save& save) {
     std::vector<Active> active;  // in admission order
-    // Slots: the sessions key, bounded by those the backend serves.
+    // Running: the sessions key, bounded by those the backend runs. The KV sets: also the device Tier's while the
+    // Prompt Cache is on; an idle one keeps its chain until the choice reuses it.
     if (info.sessions < 1) {
         throw std::logic_error("the request loop: the backend serves no session");
     }
-    std::vector<bool> used(static_cast<std::size_t>(std::min(info.sessions, s.sessions)));
+    const std::int32_t running = std::min(info.sessions, s.sessions);
+    if (kv_sets(info) < info.sessions) {
+        throw std::logic_error("the request loop: fewer KV sets than sessions");
+    }
+    const std::int32_t sets = s.prompt_cache ? running + s.prompt_cache->device_sessions() : running;
+    std::vector<bool> used(static_cast<std::size_t>(sets));
     // Reproducible Mode at sessions > 1: every chunk at the shared size, so a request's calls stay a function of the
     // configuration (rule 6).
     StepChooser chooser({
@@ -1198,7 +1204,7 @@ int serve(
                 if (s.failed) {
                     return s.fail_code;  // queue_mutex held: fail() has finished
                 }
-                if (s.stop || s.queue.empty() || active.size() >= used.size()) {
+                if (s.stop || s.queue.empty() || active.size() >= static_cast<std::size_t>(running)) {
                     break;
                 }
                 next = std::move(s.queue.front());
@@ -1462,12 +1468,15 @@ int Engine::run(Backend& backend, const Codec& codec) {
         std::optional<json> prompt_cache_ready;
         if (const KvLayout layout = backend.kv_layout(); info.prompt_cache_host_bytes > 0 && layout.format != 0) {
             const prompt_cache::Key ns = detail::prompt_cache_ns(info.kv_identity, s.salt, layout.format);
+            const std::int32_t running = std::max<std::int32_t>(1, std::min(info.sessions, s.sessions));
+            const std::int32_t extra = std::max<std::int32_t>(0, kv_sets(info) - info.sessions);
             s.prompt_cache = std::make_unique<detail::PromptCache>(
                 detail::PromptCache::Options{
                     .host_bytes = info.prompt_cache_host_bytes,
                     .ns = ns,
                     .retention = s.retention,
-                    .sessions = std::max<std::int32_t>(1, std::min(info.sessions, s.sessions)),
+                    .sessions = running + extra,
+                    .device_sessions = extra,
                     .warn = [&s](std::string_view code, std::string_view message) { s.warning(code, message); }},
                 layout);
             s.dump = std::make_unique<CacheDump>(
@@ -1478,7 +1487,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
                 codec);
             prompt_cache_ready = json{
                 {"ns", ns.hex()},
-                {"device", {{"sessions", 0}, {"bytes", 0}}},
+                {"device", {{"sessions", extra}, {"bytes", info.prompt_cache_device_bytes}}},
                 {"host", {{"bytes", info.prompt_cache_host_bytes}, {"source", info.prompt_cache_host_source}}}};
             if (s.reproducible) {
                 s.warning("prompt_cache_reproducible", "outputs are reproducible for a given Prompt Cache state");

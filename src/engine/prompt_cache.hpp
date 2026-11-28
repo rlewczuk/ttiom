@@ -61,12 +61,14 @@ public:
         std::uint64_t host_bytes = 0;
         prompt_cache::Key ns;
         prompt_cache::RetentionConfig retention;
-        std::int32_t sessions = 1;
+        std::int32_t sessions = 1;         // the KV sets: every one has a Resident, the choice ranges over them
+        std::int32_t device_sessions = 0;  // of them, those beyond the running sessions: cache.stats' device Tier
         std::function<void(std::string_view code, std::string_view message)> warn;
     };
     PromptCache(Options, const KvLayout&);
 
     prompt_cache::Key ns() const { return store_->ns(); }
+    std::int32_t device_sessions() const { return device_sessions_; }
     const std::shared_ptr<prompt_cache::Store>& store() const { return store_; }
 
     // A generate's lookup at admission against the Sessions (busy: begun and not yet ended or idle), with its Session
@@ -124,6 +126,7 @@ private:
     std::shared_ptr<prompt_cache::Store> store_;
     KvLayout layout_;
     std::function<void(std::string_view, std::string_view)> warn_;
+    std::int32_t device_sessions_;
     std::vector<Pending> pending_;
     // Guards residents_: written by the Step Thread, read by the stdin reader (`count`'s copy, cache.get's resident()).
     mutable std::mutex resident_mutex_;

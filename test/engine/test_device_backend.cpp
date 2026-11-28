@@ -51,6 +51,7 @@ using ttiom::engine::DeviceParams;
 using ttiom::engine::KvLayout;
 using ttiom::engine::make_cold_pool;
 using ttiom::engine::slot_floor_failure;
+using ttiom::engine::sweeps_run;
 using ttiom::test::loader::fixture;
 using ttiom::test::loader::record;
 
@@ -273,18 +274,63 @@ TEST_SUITE("device") {
         CHECK(p.dense.sessions == 4);
         CHECK(p.dense.context_length == 16384);
         CHECK(device_params(with_sets({"model_dir=/m"})).dense.sessions == 1);
+        CHECK(p.sessions == 4);
+        CHECK(device_params(with_sets({"model_dir=/m"})).sessions == 1);
+    }
+
+    TEST_CASE("device_params: the KV sets are sessions + prompt_cache.device.sessions while the cache is on") {
+        const auto check = [](const DeviceParams& p, int running, int kv) {
+            CHECK(p.sessions == running);
+            CHECK(p.dense.sessions == kv);
+        };
+        check(device_params(with_sets({"model_dir=/m"})), 1, 1);
+        check(device_params(with_sets({"model_dir=/m", "prompt_cache.device.sessions=2"})), 1, 3);
+        check(device_params(with_sets({"model_dir=/m", "sessions=4", "prompt_cache.device.sessions=2"})), 4, 6);
+        // The cache off: Reproducible Mode without prompt_cache.reproducible, or no host Tier.
+        check(device_params(with_sets({"model_dir=/m", "prompt_cache.device.sessions=2", "reproducible=true"})), 1, 1);
+        check(
+            device_params(
+                with_sets({"model_dir=/m", "sessions=2", "prompt_cache.device.sessions=2", "prompt_cache.host.mib=0"})),
+            2,
+            2);
+        check(
+            device_params(with_sets(
+                {"model_dir=/m",
+                 "prompt_cache.device.sessions=2",
+                 "reproducible=true",
+                 "prompt_cache.reproducible=true"})),
+            1,
+            3);
+    }
+
+    TEST_CASE("sweeps_run: off only in Reproducible Mode at more than one running session; extra sets do not count") {
+        const auto run = [](std::initializer_list<const char*> sets) {
+            return sweeps_run(device_params(with_sets(sets)));
+        };
+        CHECK(run({"model_dir=/m"}));
+        CHECK(run({"model_dir=/m", "sessions=2"}));
+        CHECK(run({"model_dir=/m", "reproducible=true"}));
+        CHECK(run(
+            {"model_dir=/m", "reproducible=true", "prompt_cache.reproducible=true", "prompt_cache.device.sessions=1"}));
+        CHECK_FALSE(run({"model_dir=/m", "reproducible=true", "sessions=2"}));
+        CHECK_FALSE(run(
+            {"model_dir=/m",
+             "reproducible=true",
+             "prompt_cache.reproducible=true",
+             "sessions=2",
+             "prompt_cache.device.sessions=1"}));
     }
 
     // docs/architecture.md § 8.2.1: under "auto", a smallest layer below 2 slots fails startup.
     TEST_CASE("slot_floor_failure: the floor of 2 slots in every layer, under the \"auto\" budget only") {
         const std::optional<std::uint64_t> automatic;
         std::vector<std::uint32_t> layers(40, 2);
-        CHECK_FALSE(slot_floor_failure(automatic, 4, 16384, 331.75, layers).has_value());
+        CHECK_FALSE(slot_floor_failure(automatic, 4, 0, 16384, 331.75, layers).has_value());
         std::vector<std::uint32_t> high(40, 15);
-        CHECK_FALSE(slot_floor_failure(automatic, 1, 131072, 527.6, high).has_value());
+        CHECK_FALSE(slot_floor_failure(automatic, 1, 0, 131072, 527.6, high).has_value());
 
         layers[7] = 1;
-        const std::optional<std::string> one = slot_floor_failure(automatic, 30, 131072, 13500.4, layers);
+        const std::optional<std::string> one = slot_floor_failure(automatic, 30, 0, 131072, 13500.4, layers);
         REQUIRE(one.has_value());
         const std::string& m = *one;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
         CHECK(m.rfind("cache: ", 0) == 0);
@@ -298,14 +344,25 @@ TEST_SUITE("device") {
 
         std::vector<std::uint32_t> zero(40, 1);
         zero[0] = 0;
-        const std::optional<std::string> z = slot_floor_failure(automatic, 32, 131072, 14446.0, zero);
+        const std::optional<std::string> z = slot_floor_failure(automatic, 32, 0, 131072, 14446.0, zero);
         REQUIRE(z.has_value());
         const std::string& zm = *z;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
         CHECK(zm.find("39 Expert Cache slots (0 in layer 0)") != std::string::npos);
 
         const std::vector<std::uint32_t> none(40, 0);
-        CHECK_FALSE(slot_floor_failure(std::optional<std::uint64_t>(0), 32, 131072, 14446.0, none).has_value());
-        CHECK_FALSE(slot_floor_failure(std::optional<std::uint64_t>(5000), 4, 16384, 331.75, none).has_value());
+        CHECK_FALSE(slot_floor_failure(std::optional<std::uint64_t>(0), 32, 0, 131072, 14446.0, none).has_value());
+        CHECK_FALSE(slot_floor_failure(std::optional<std::uint64_t>(5000), 4, 0, 16384, 331.75, none).has_value());
+
+        // Extra KV sets name both keys; their KV is in kv_mib (2 sets at 16K, § 8.2.1: 208.56 MiB).
+        const std::optional<std::string> e = slot_floor_failure(automatic, 1, 1, 16384, 208.56, layers);
+        REQUIRE(e.has_value());
+        const std::string& em = *e;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+        CHECK(
+            em.rfind(
+                "cache: sessions=1 + prompt_cache.device.sessions=1 KV sets × context_length=16384 take 209 MiB", 0) ==
+            0);
+        CHECK(em.find("lower sessions, prompt_cache.device.sessions or context_length") != std::string::npos);
+        CHECK_FALSE(slot_floor_failure(automatic, 1, 1, 16384, 208.56, high).has_value());
     }
 
     // engine_startup's first run: "thread pool: ThreadPool: CPU 2 is outside the process's CPU affinity", the Step
@@ -385,6 +442,20 @@ TEST_SUITE("device") {
                 ttiom::engine::ledger_inputs(p, 0, ttiom::engine::CapSource::set, dir, *form, reader);
             CHECK(in.reserve_floor == (raised ? 40u : reader.lanes(ttiom::reader::Pack::host) + 3u));
         }
+    }
+
+    TEST_CASE("ledger_inputs: S is the KV sets, sessions + prompt_cache.device.sessions") {
+        const ModelDir dir = open_fixture("model");
+        const auto form = ttiom::engine::open_host_form(dir, ttiom::host::FormKind::iq2_xs);
+        const ttiom::reader::Reader reader(dir, {});
+        const auto S = [&](std::initializer_list<const char*> sets) {
+            return ttiom::engine::ledger_inputs(
+                       device_params(with_sets(sets)), 0, ttiom::engine::CapSource::set, dir, *form, reader)
+                .sessions;
+        };
+        CHECK(S({"model_dir=/m"}) == 1);
+        CHECK(S({"model_dir=/m", "prompt_cache.device.sessions=2"}) == 3);
+        CHECK(S({"model_dir=/m", "prompt_cache.device.sessions=2", "reproducible=true"}) == 1);
     }
 
     TEST_CASE("ledger_inputs: the per-row sweep scratch by host.form, IQ2_XS 21,912 B, MXFP4 0 (in scratch_bytes)") {

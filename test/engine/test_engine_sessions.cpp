@@ -243,9 +243,204 @@ void check_cancelled_prefill(const json& f) {
     CHECK(std::abs(p.at("other_ms").get<double>() - (p.at("total_ms").get<double>() - sum)) <= 1e-6);
 }
 
+// Forwards to the FakeBackend for every KV set, logging every write_rows call's set and rows.
+struct RecordWrites final : Forwarding {
+    using Forwarding::Forwarding;
+    using Forwarding::prefill;
+    void prefill(std::int32_t s, std::span<const std::int32_t> ids, std::size_t full_from) override {
+        fake_.prefill(s, ids, full_from);
+    }
+    struct Write {
+        std::int32_t session;
+        std::int64_t first, end;
+    };
+    std::vector<Write> writes;  // the Step Thread's alone; read after join
+    void write_rows(std::int32_t s, std::int64_t first, std::int64_t end, std::span<const std::byte> in) override {
+        writes.push_back({s, first, end});
+        Forwarding::write_rows(s, first, end, in);
+    }
+};
+
+// Greedy generates served one at a time, each sent after the previous final, on `backend` (the FakeBackend unless
+// given). Returns stdout's lines.
+Lines one_by_one(EngineHarness& h, const std::vector<json>& requests, ttiom::engine::Backend* backend = nullptr) {
+    h.start(backend);
+    for (const json& r : requests) {
+        const std::string id = r.at("id");
+        h.send(r);
+        REQUIRE(h.out().wait_for([&](const Lines& out) { return !of(out, "final", id).empty(); }));
+    }
+    h.close();
+    CHECK(h.join() == 0);
+    return h.out().lines();
+}
+
+// The admission progress line of `id`: its session and cache.
+json admission(const Lines& out, const std::string& id) {
+    const Lines p = of(out, "progress", id);
+    REQUIRE_FALSE(p.empty());
+    return p[0];
+}
+
+json greedy(const std::string& id, const Ids& tokens, int max_tokens) {
+    json g = gen(id, {{"max_tokens", max_tokens}, {"temperature", 0}, {"ignore_eos", true}});
+    g["tokens"] = tokens;
+    return g;
+}
+
 }  // namespace
 
 TEST_SUITE("sessions") {
+    TEST_CASE("fake seam: kv_sets(info()) is sessions + prompt_cache.device.sessions, sessions with the cache off") {
+        Fake on({"sessions=2", "prompt_cache.device.sessions=2"});
+        const ttiom::engine::ModelInfo i = on.b.info();
+        CHECK(i.sessions == 2);
+        CHECK(i.kv_sets == 4);
+        CHECK(ttiom::engine::kv_sets(i) == 4);
+        CHECK(i.prompt_cache_device_bytes == 0);
+        on.b.reset(3);
+        CHECK(on.b.position(3) == 0);
+        CHECK_THROWS_AS(on.b.reset(4), std::invalid_argument);
+        // Reproducible Mode without prompt_cache.reproducible: the Prompt Cache off, no extra sets.
+        Fake off({"sessions=2", "prompt_cache.device.sessions=2", "reproducible=true"});
+        CHECK(off.b.info().sessions == 2);
+        CHECK(ttiom::engine::kv_sets(off.b.info()) == 2);
+        CHECK_THROWS_AS(off.b.reset(2), std::invalid_argument);
+        // A ModelInfo that leaves kv_sets at 0 has `sessions` sets.
+        CHECK(ttiom::engine::kv_sets(ttiom::engine::ModelInfo{.sessions = 3}) == 3);
+    }
+
+    TEST_CASE("running cap: sessions 2 + 2 extra sets, 6 requests at once; at most 2 sets a step, sets 0-3 used") {
+        const std::vector<std::string> sets{"sessions=2", "prompt_cache.device.sessions=2", "fake.eos_after=8"};
+        std::vector<json> requests;
+        for (std::size_t k = 0; k < 6; ++k) {
+            requests.push_back(numbered(k, 40 + k * 52, 64));
+        }
+        EngineHarness h(sets);
+        const Lines out = serve(h, requests);
+        std::set<std::int32_t> used;
+        for (std::size_t k = 0; k < 6; ++k) {
+            CAPTURE(k);
+            const Lines f = of(out, "final", id_of(k));
+            REQUIRE(f.size() == 1);
+            CHECK(f[0].at("finish_reason") == "stop");
+            used.insert(admission(out, id_of(k)).at("session").get<std::int32_t>());
+        }
+        CHECK(used == std::set<std::int32_t>{0, 1, 2, 3});
+        const auto rec = h.fake().record();
+        std::map<std::uint64_t, std::set<std::int32_t>> step_sets;
+        for (const auto& w : rec.windows) {
+            step_sets[w.step].insert(w.session);
+        }
+        for (const auto& c : rec.chunks) {
+            step_sets[c.step].insert(c.session);
+        }
+        for (const auto& [step, in] : step_sets) {
+            CAPTURE(step);
+            CHECK(in.size() <= 2);
+        }
+        // At most 2 requests between an admission and its final: the progress lines and finals in stdout order.
+        std::set<std::string> open;
+        std::size_t most = 0;
+        for (const json& l : out) {
+            if (l.at("type") == "progress" && l.contains("session")) {
+                open.insert(l.at("id").get<std::string>());
+            } else if (l.at("type") == "final") {
+                open.erase(l.at("id").get<std::string>());
+            }
+            most = std::max(most, open.size());
+        }
+        CHECK(most == 2);
+    }
+
+    TEST_CASE("parking: sessions 1 + 2 extra sets; A, B, C, then A' resumes in place in A's set as with one set") {
+        const std::vector<std::string> base{
+            "sessions=1", "fake.kv_logits=true", "fake.eos_after=-1", "prompt_cache.min_tokens=0"};
+        const Ids A = sequence(300, 1);
+        const auto run = [&](const std::string& extra, bool between) {
+            std::vector<std::string> sets = base;
+            sets.push_back(extra);
+            auto h = std::make_unique<EngineHarness>(sets);
+            RecordWrites backend(*h);
+            std::vector<json> first{greedy("a", A, 32)};
+            if (between) {
+                first.push_back(greedy("b", sequence(120, 2), 32));
+                first.push_back(greedy("c", sequence(150, 3), 32));
+            }
+            h->start(&backend);
+            for (const json& r : first) {
+                const std::string id = r.at("id");
+                h->send(r);
+                REQUIRE(h->out().wait_for([&](const Lines& out) { return !of(out, "final", id).empty(); }));
+            }
+            Ids a2 = A;
+            const Ids a_ids = token_ids(h->out().lines(), "a");
+            REQUIRE(a_ids.size() == 32);
+            a2.insert(a2.end(), a_ids.begin(), a_ids.end());
+            const Ids more = sequence(200, 4);
+            a2.insert(a2.end(), more.begin(), more.end());
+            const std::size_t writes_before = backend.writes.size();
+            h->send(greedy("a2", a2, 16));
+            REQUIRE(h->out().wait_for([&](const Lines& out) { return !of(out, "final", "a2").empty(); }));
+            h->close();
+            CHECK(h->join() == 0);
+            struct Result {
+                Lines out;
+                ttiom::engine::FakeRecord record;
+                std::size_t new_writes;
+            };
+            return Result{h->out().lines(), h->fake().record(), backend.writes.size() - writes_before};
+        };
+        const auto parked = run("prompt_cache.device.sessions=2", true);
+        const Lines& out = parked.out;
+        const std::int32_t a_set = admission(out, "a").at("session");
+        CHECK(admission(out, "b").at("session") != a_set);
+        CHECK(admission(out, "c").at("session") != a_set);
+        CHECK(admission(out, "b").at("session") != admission(out, "c").at("session"));
+        const json p = admission(out, "a2");
+        CHECK(p.at("session") == a_set);
+        const std::int64_t R = 300 + 31;  // A's prompt and its 31 fed ids: the set's position
+        REQUIRE(p.contains("cache"));
+        CHECK(p.at("cache").at("cached_tokens") == R);
+        CHECK(p.at("cache").at("tier") == "device");
+        CHECK(of(out, "final", "a2").at(0).at("cached_tokens") == R);
+        REQUIRE_FALSE(parked.record.restore_log.empty());
+        const auto& last = parked.record.restore_log.back();
+        CHECK(last.session == a_set);
+        CHECK(last.R == R);
+        CHECK(last.in_place);
+        CHECK(parked.new_writes == 0);  // no rows uploaded
+        // The reference: A then A' in one set.
+        const auto ref = run("prompt_cache.device.sessions=0", false);
+        CHECK(admission(ref.out, "a2").at("cache").at("cached_tokens") == R);
+        CHECK(token_ids(out, "a2") == token_ids(ref.out, "a2"));
+        CHECK(token_ids(out, "a2").size() == 16);
+    }
+
+    TEST_CASE("Reproducible Mode at sessions 1 with an extra set: whole chunks, as without it") {
+        const auto chunks = [](const char* extra) {
+            EngineHarness h(
+                {"sessions=1",
+                 extra,
+                 "reproducible=true",
+                 "prompt_cache.reproducible=true",
+                 "prefill.chunk_tokens=2048",
+                 "prefill.shared_chunk_tokens=512",
+                 "fake.eos_after=-1"});
+            json g = gen("a", {{"max_tokens", 2}, {"temperature", 0}});
+            g["tokens"] = sequence(5000, 1);
+            serve(h, {g});
+            std::vector<std::size_t> lengths;
+            for (const auto& c : h.fake().record().chunks) {
+                lengths.push_back(c.length);
+            }
+            return lengths;
+        };
+        const std::vector<std::size_t> with = chunks("prompt_cache.device.sessions=1");
+        CHECK(with == chunks("prompt_cache.device.sessions=0"));
+        CHECK(with == std::vector<std::size_t>{2048, 2048, 904});
+    }
+
     TEST_CASE("fake seam: a session's rows equal FakeBackend::logits with its own p and g, whatever the others do") {
         Fake f({"sessions=4", "fake.eos_after=-1", "prefill.chunk_tokens=32"});
         const Ids a = sequence(40), b = sequence(10, 1), c = sequence(3, 2);

@@ -168,6 +168,15 @@ TEST_SUITE("memory") {
         }
     }
 
+    // DEVICE-SETS: sessions 1 + prompt_cache.device.sessions 2 at 16K is S = 3 KV sets, each with § 10.8's 470,000 B
+    // and 239 B a position.
+    TEST_CASE("session_state at 3 KV sets × 16,384: 3 × 470,000 + 3 × 239 × 16,384") {
+        LedgerInputs in = column_a();
+        in.sessions = 3;
+        in.context_length = 16'384;
+        CHECK(by_name(split_memory(in, shipped())).at("session_state") == 13'157'328);
+    }
+
     TEST_CASE("Host Form scratch") {
         LedgerInputs in = column_a();
         in.host_form_scratch = 123'456'789;

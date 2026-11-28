@@ -147,6 +147,7 @@ std::uint64_t point_payload_bytes(const KvLayout& layout, std::int64_t R, std::i
 PromptCache::PromptCache(Options o, const KvLayout& layout) :
     layout_(layout),
     warn_(o.warn),
+    device_sessions_(o.device_sessions),
     pending_(static_cast<std::size_t>(o.sessions)),
     residents_(static_cast<std::size_t>(o.sessions)) {
     store_ = std::make_shared<pc::Store>(

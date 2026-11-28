@@ -18,8 +18,10 @@ namespace ttiom::engine::detail {
 
 // cache.stats's result while the Prompt Cache is off.
 nlohmann::json off_stats_result();
-// cache.stats's result: the store's Stats and its Entries, listed in byte order of their names.
-nlohmann::json stats_result(const prompt_cache::Stats&, std::vector<prompt_cache::EntryInfo>);
+// cache.stats's result: the store's Stats and its Entries, listed in byte order of their names; the device Tier's
+// `device_sessions` KV sets beyond the running sessions.
+nlohmann::json stats_result(
+    const prompt_cache::Stats&, std::vector<prompt_cache::EntryInfo>, std::int32_t device_sessions);
 // cache.get's (and put's) result for one Entry, its Blocks of `block_tokens` merged into runs by fastest Tier.
 nlohmann::json entry_result(
     const prompt_cache::EntryInfo&, std::optional<std::int32_t> resident, std::int32_t block_tokens);

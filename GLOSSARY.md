@@ -166,7 +166,7 @@ _Avoid_: window (alone), prefill window (the host memory entry), layer-major chu
 ### Serving
 
 **Session**:
-One of the engine's `sessions` KV sets, with its own positions, KV and look-back; a Request runs in one Session from its admission to its end.
+One of the engine's KV sets, with its own positions, KV and look-back: `sessions`, plus `prompt_cache.device.sessions` while the Prompt Cache is on; at most `sessions` run at once, and an idle one keeps its chain. A Request runs in one Session from its admission to its end.
 _Avoid_: slot, agent session
 
 **Request**:

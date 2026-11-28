@@ -41,7 +41,8 @@ enum class CapSource : std::uint8_t;  // src/engine/memory_ledger.hpp
 
 struct DeviceParams {
     std::filesystem::path model_dir;
-    dense::Config dense;           // sessions, context_length (per session), prefill.chunk_tokens
+    int sessions = 1;              // the sessions key: Requests run at once
+    dense::Config dense;           // sessions: the KV sets (kv_sets); context_length (per set), prefill.chunk_tokens
     dense::DeviceConfig device;    // device.*, threads.aux_cpus; command_queues 2
     int step_cpu = 0;              // threads.step_cpu (PROCESS pins the Step Thread)
     host::ThreadPoolOptions pool;  // host.*
@@ -69,6 +70,10 @@ struct DeviceParams {
 // Pure: touches no file. A finished, non-fake Config.
 DeviceParams device_params(const Config&);
 
+// Whether a Prefill Sweep may run: not in Reproducible Mode at more than one running session (the KV sets beyond
+// sessions do not count). Pure.
+bool sweeps_run(const DeviceParams&);
+
 // prefill.stream_slots (docs/architecture.md § 10.7): the explicit value, or "auto" (nullopt) = reader lanes (of the
 // Host Form's pack) + Cold Expert workers (host.cpus), at least 2. Pure.
 int resolve_stream_slots(std::optional<int> explicit_slots, int lanes, int workers);
@@ -86,10 +91,12 @@ std::unique_ptr<host::HostForm> open_host_form(const ModelDir&, host::FormKind);
 inline constexpr std::uint32_t kSlotFloorPerLayer = 2;  // docs/architecture.md § 8.2.1
 
 // The slot floor's verdict on a Placement's slots per layer: std::nullopt when it may start, else the startup_failed
-// message. Only the "auto" budget (nullopt) is checked: an explicit one, 0 included, is the user's choice.
+// message. Only the "auto" budget (nullopt) is checked: an explicit one, 0 included, is the user's choice. The KV is
+// that of `sessions` + `extra_sets` sets (prompt_cache.device.sessions).
 std::optional<std::string> slot_floor_failure(
     const std::optional<std::uint64_t>& budget_mib,
     int sessions,
+    int extra_sets,
     std::int64_t context_length,
     double kv_mib,
     std::span<const std::uint32_t> slots_per_layer);

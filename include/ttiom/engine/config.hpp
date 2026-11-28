@@ -122,6 +122,10 @@ private:
 // unless prompt_cache.reproducible). Without an SSD directory this is the Prompt Cache's on state.
 bool prompt_cache_wanted(const Config&);
 
+// The engine's KV sets: sessions, plus prompt_cache.device.sessions while prompt_cache_wanted. At most sessions of them
+// run at once; the rest keep idle chains (the Prompt Cache's device Tier).
+std::int32_t kv_sets(const Config&);
+
 inline constexpr int kSkipLayers = 40;  // moe.skip.layer_thresholds' layers: the model's Backbone layers
 
 // moe.skip.layer_thresholds: "" or "L:v,L:v" (L 0..39, each once; v in [0, 1]), in the written order. ConfigError

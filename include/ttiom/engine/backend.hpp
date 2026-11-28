@@ -32,7 +32,7 @@ struct ModelInfo {
     std::int64_t max_context;  // per session
     double kv_mib;
     std::uint32_t cache_slots;
-    std::int32_t sessions = 1;         // slots served: the `sessions` key
+    std::int32_t sessions = 1;         // Requests run at once: the `sessions` key
     std::int64_t chunk_tokens = 2048;  // the chunk shape R: prefill.chunk_tokens
     // prefill.sweep_tokens resolved, a multiple of chunk_tokens: a call above chunk_tokens is a Prefill Sweep
     // (docs/architecture.md § 3.2). 0 or chunk_tokens: no sweep. Read through sweep_rows.
@@ -45,10 +45,16 @@ struct ModelInfo {
     std::string kv_identity{};
     std::uint64_t prompt_cache_host_bytes = 0;
     std::string prompt_cache_host_source{};
+    // The KV sets, sessions plus the device Tier's (prompt_cache.device.sessions while the Prompt Cache is on); 0 means
+    // `sessions`. Read through kv_sets.
+    std::int32_t kv_sets = 0;
+    std::uint64_t prompt_cache_device_bytes = 0;  // the KV of the sets beyond sessions; 0 without them
 };
 
 // A one-session prefill call's limit: max(chunk_tokens, sweep_tokens).
 inline std::int64_t sweep_rows(const ModelInfo& i) { return std::max(i.chunk_tokens, i.sweep_tokens); }
+
+inline std::int32_t kv_sets(const ModelInfo& i) { return i.kv_sets == 0 ? i.sessions : i.kv_sets; }
 
 struct Sampling {
     float temperature = 1.0f, top_p = 1.0f;
@@ -144,8 +150,8 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-// Called from the Step Thread only. Any method may throw (DeviceError or other). A session is a slot
-// 0 .. info().sessions − 1 with its own KV, position and sample count; a precondition broken (a session out of
+// Called from the Step Thread only. Any method may throw (DeviceError or other). A session is a KV set
+// 0 .. kv_sets(info()) − 1 with its own KV, position and sample count; a precondition broken (a session out of
 // range, no ids, position + ids > max_context, the part limits) is std::invalid_argument before any step.
 class Backend {
 public:

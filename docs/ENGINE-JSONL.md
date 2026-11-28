@@ -2,7 +2,7 @@
 
 The contract between `build/ttiom` and the process that drives it (EVAL's Python client, `build/ttiom-server`): requests as JSON lines on the engine's stdin, tokens and results on its stdout, events on its stderr, and the exit codes. This is protocol 4. `docs/engine.md` has the command line, the config keys and the rules of score requests and generation; the decisions are `docs/adr/002-engine.md`, "The engine is a JSONL process", and `docs/adr/003-server.md`, "HTTP serving lives in a separate C++ server process".
 
-Here a request is one `generate`, `score`, `count`, `cancel` or Prompt Cache command (`cache.*`, § Prompt Cache) line (a server Request is served as one engine request), and a Session is one of the engine's `sessions` KV sets (`GLOSSARY.md`).
+Here a request is one `generate`, `score`, `count`, `cancel` or Prompt Cache command (`cache.*`, § Prompt Cache) line (a server Request is served as one engine request), and a Session is one of the engine's KV sets (`GLOSSARY.md`): `sessions`, plus `prompt_cache.device.sessions` while the Prompt Cache is on; a session index (`progress.session`, `cache.get`'s `resident`) ranges over all of them, and at most `sessions` run at once.
 
 ## Lines and versions
 
@@ -391,7 +391,7 @@ Absent means none in these typed fields.
 | `final.cached_tokens` | int, always written | the prompt tokens taken from reused KV; on a `count`, the estimate for this prompt if admitted now |
 | `final.cache` | `{entry?, dropped_tokens, stored_tokens, expires_at?}` | on the final of a started generate while the cache is on. `entry`: the Entry bound or made, absent when nothing was stored. `dropped_tokens`: its old chain beyond this prompt's match. `stored_tokens`: this request's tokens newly stored. `expires_at`: absent = no expiry |
 | `final.result` | object | a command's answer, only with `finish_reason` `done` |
-| `ready.prompt_cache` | `{"ns": 32 hex, "device": {"sessions": extra KV sets, "bytes"}, "host": {"bytes", "source": "slack"\|"host_cache"\|"set"}, "ssd": {"bytes", "dirs": [{"path", "bytes"}]}}` | absent = the Prompt Cache is off |
+| `ready.prompt_cache` | `{"ns": 32 hex, "device": {"sessions": extra KV sets, "bytes"}, "host": {"bytes", "source": "slack"\|"host_cache"\|"set"}, "ssd": {"bytes", "dirs": [{"path", "bytes"}]}}` | absent = the Prompt Cache is off; `device.sessions` is `prompt_cache.device.sessions`, the KV sets beyond `sessions`, and `device.bytes` their KV (one set's own KV each) |
 
 ```
 {"type":"progress","id":"r8","prompt_tokens":30210,"prefilled":28800,"session":0,"cache":{"matched_tokens":28807,"cached_tokens":28800,"tier":"ssd","restore_ms":412.5}}

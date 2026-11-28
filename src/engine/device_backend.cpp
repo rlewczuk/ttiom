@@ -56,7 +56,8 @@ constexpr std::uint64_t kIq2xsSweepRowScratch = 21'912;
 DeviceParams device_params(const Config& c) {
     DeviceParams p;
     p.model_dir = c.get_string("model_dir");
-    p.dense.sessions = static_cast<int>(c.get_int("sessions"));
+    p.sessions = static_cast<int>(c.get_int("sessions"));
+    p.dense.sessions = kv_sets(c);
     p.dense.context_length = c.get_int("context_length");
     p.dense.chunk_tokens = static_cast<int>(c.get_int("prefill.chunk_tokens"));
     p.dense.layer_skip = c.get_bool("prefill.layer_skip");
@@ -193,9 +194,12 @@ std::unique_ptr<host::HostForm> open_host_form(const ModelDir& dir, host::FormKi
     }
 }
 
+bool sweeps_run(const DeviceParams& p) { return !(p.moe.reproducible && p.sessions > 1); }
+
 std::optional<std::string> slot_floor_failure(
     const std::optional<std::uint64_t>& budget_mib,
     int sessions,
+    int extra_sets,
     std::int64_t context_length,
     double kv_mib,
     std::span<const std::uint32_t> slots_per_layer) {
@@ -210,12 +214,17 @@ std::optional<std::string> slot_floor_failure(
     for (const std::uint32_t n : slots_per_layer) {
         total += n;
     }
-    return "cache: sessions=" + std::to_string(sessions) + " × context_length=" + std::to_string(context_length) +
-           " take " + std::to_string(std::llround(kv_mib)) + " MiB of KV and leave " + std::to_string(total) +
+    const std::string sets = extra_sets == 0
+                                 ? "sessions=" + std::to_string(sessions)
+                                 : "sessions=" + std::to_string(sessions) +
+                                       " + prompt_cache.device.sessions=" + std::to_string(extra_sets) + " KV sets";
+    return "cache: " + sets + " × context_length=" + std::to_string(context_length) + " take " +
+           std::to_string(std::llround(kv_mib)) + " MiB of KV and leave " + std::to_string(total) +
            " Expert Cache slots (" + std::to_string(*smallest) + " in layer " +
            std::to_string(smallest - slots_per_layer.begin()) + "), below the floor of " +
            std::to_string(kSlotFloorPerLayer) + " in every layer (" +
-           std::to_string(kSlotFloorPerLayer * slots_per_layer.size()) + "); lower sessions or context_length";
+           std::to_string(kSlotFloorPerLayer * slots_per_layer.size()) + "); lower sessions" +
+           (extra_sets == 0 ? "" : ", prompt_cache.device.sessions") + " or context_length";
 }
 
 std::unique_ptr<host::ThreadPool> make_cold_pool(const host::ThreadPoolOptions& options) {
@@ -689,8 +698,13 @@ private:
         for (int l = 0; l < kLayers; ++l) {
             slots[static_cast<std::size_t>(l)] = moe_->cache().slots(l).count;
         }
-        if (const auto failure =
-                slot_floor_failure(p_.cache.budget_mib, p_.dense.sessions, p_.dense.context_length, kv_mib, slots)) {
+        if (const auto failure = slot_floor_failure(
+                p_.cache.budget_mib,
+                p_.sessions,
+                p_.dense.sessions - p_.sessions,
+                p_.dense.context_length,
+                kv_mib,
+                slots)) {
             throw DeviceError(*failure);
         }
         const std::size_t step_rows =
@@ -722,14 +736,20 @@ private:
                 .max_context = p_.dense.context_length,
                 .kv_mib = kv_mib,
                 .cache_slots = total,
-                .sessions = p_.dense.sessions,
+                .sessions = p_.sessions,
                 .chunk_tokens = p_.dense.chunk_tokens,
                 .sweep_tokens = dense::sweep_rows(p_.dense),
                 .layer_skip_tail = layer_skip_tail_,
                 .kv_identity = kv_identity(dir_->manifest(), p_.host_form),
                 .prompt_cache_host_bytes = prompt_cache_host_.bytes,
                 .prompt_cache_host_source =
-                    prompt_cache_host_.bytes == 0 ? "" : prompt_cache_source_name(prompt_cache_host_.source)};
+                    prompt_cache_host_.bytes == 0 ? "" : prompt_cache_source_name(prompt_cache_host_.source),
+                .kv_sets = p_.dense.sessions,
+                // One set's own KV per extra set (§ 8.2.1); the shared chunk ring is the running Sessions' anyway.
+                .prompt_cache_device_bytes =
+                    prompt_cache_host_.bytes == 0
+                        ? 0
+                        : static_cast<std::uint64_t>(p_.dense.sessions - p_.sessions) * stack_->memory().kv_session};
         });
     }
 
@@ -759,7 +779,7 @@ private:
                 ledger_inputs(p_, cap, source, model_dir(), *form_, *reader_),
                 [&](int rows) { return form_->scratch_bytes(rows); },
                 *profile_,
-                !(p_.moe.reproducible && p_.dense.sessions > 1));
+                sweeps_run(p_));
             p_.dense.sweep_tokens = ledger_.sweep_tokens;
             p_.moe.stream_slots = resolve_stream_slots(
                 p_.stream_slots,
@@ -772,6 +792,9 @@ private:
                 auto [l, host] = resolve_prompt_cache(p_.prompt_cache_mib, false, in, *profile_, ledger_);
                 ledger_ = std::move(l);
                 prompt_cache_host_ = host;
+                if (host.bytes == 0) {  // "auto" did not fit: the cache is off, so no extra sets; the ledger keeps them
+                    p_.dense.sessions = p_.sessions;
+                }
             }
         } catch (const LedgerFailure& f) {
             notices_.memory_ledger(f.ledger.event());

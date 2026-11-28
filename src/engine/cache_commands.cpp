@@ -60,7 +60,7 @@ json off_stats_result() {
         "entries":[]})");
 }
 
-json stats_result(const pc::Stats& s, std::vector<pc::EntryInfo> entries) {
+json stats_result(const pc::Stats& s, std::vector<pc::EntryInfo> entries, std::int32_t device_sessions) {
     std::sort(entries.begin(), entries.end(), [](const pc::EntryInfo& a, const pc::EntryInfo& b) {
         return a.entry.id < b.entry.id;
     });
@@ -76,12 +76,12 @@ json stats_result(const pc::Stats& s, std::vector<pc::EntryInfo> entries) {
         });
     }
     const auto host = static_cast<std::size_t>(pc::Tier::host), ssd = static_cast<std::size_t>(pc::Tier::ssd);
-    // The device's extra KV sets come with 006-CACHE/DEVICE-SETS, the SSD Tier's capacity and dirs with SSD-READS.
+    // The SSD Tier's capacity and dirs come with 006-CACHE/SSD-READS.
     return {
         {"enabled", true},
         {"ns", s.ns.hex()},
         {"tiers",
-         {{"device", {{"sessions", 0}}},
+         {{"device", {{"sessions", device_sessions}}},
           {"host",
            {{"capacity_bytes", s.host_capacity},
             {"used_bytes", s.used_bytes[host]},
@@ -169,7 +169,7 @@ std::variant<json, protocol::FinalError> answer_cache(const protocol::Request& r
         return entry_result(*info, cache.resident(info->entry.tokens, info->entry.kv_tokens), store.block_tokens());
     };
     if (std::holds_alternative<protocol::CacheStats>(request)) {
-        return stats_result(store.stats(), store.entries());
+        return stats_result(store.stats(), store.entries(), cache.device_sessions());
     }
     if (const auto* g = std::get_if<protocol::CacheGet>(&request)) {
         return get(g->entry, "entry");

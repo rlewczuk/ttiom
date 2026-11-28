@@ -343,7 +343,7 @@ TEST_SUITE("cache_commands") {
             entries[i].entry.last_used = 2.0;
             entries[i].expires_at = i == 2 ? 300.5 : inf;
         }
-        const json r = detail::stats_result(s, entries);
+        const json r = detail::stats_result(s, entries, 0);
         check_shape(r, stats_schema);
         CHECK(r.at("enabled") == true);
         CHECK(r.at("ns") == s.ns.hex());
@@ -362,6 +362,18 @@ TEST_SUITE("cache_commands") {
     }
 
     // ---- through the engine ----
+
+    TEST_CASE("Device Tier: 2 KV sets beyond sessions in ready.prompt_cache.device and cache.stats; 0 by default") {
+        for (const int extra : {0, 2}) {
+            CAPTURE(extra);
+            Cache c({"prompt_cache.device.sessions=" + std::to_string(extra)});
+            const json ready = of(c.h.err().lines(), "ready").at(0);
+            CHECK(ready.at("sessions") == 1);
+            // FakeBackend has no device bytes.
+            CHECK(ready.at("prompt_cache").at("device") == json{{"sessions", extra}, {"bytes", 0}});
+            CHECK(c.result("cache.stats").at("tiers").at("device") == json{{"sessions", extra}});
+        }
+    }
 
     TEST_CASE("Shapes: every result has PROTOCOL's keys and types, an anonymous Entry's too") {
         Shared c;

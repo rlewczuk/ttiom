@@ -383,6 +383,7 @@ Generation::Generation(const Config& config, Scheduler& scheduler, Log& log) :
     scheduler_(scheduler),
     log_(log),
     log_text_(config.get_string("log.traffic") != "off"),
+    log_cache_(log_cache(config)),
     rng_(std::random_device{}()) {}
 
 std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
@@ -556,6 +557,12 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
         return invalid_value(e.param, e.what());
     }
     g.cache = generate_cache(r.cache, rendered);
+    if (log_cache_ != LogCache::off) {  // what classify_break reads of the render
+        auto kept = std::make_shared<chat::Rendered>();
+        kept->prompt = rendered.prompt;
+        kept->segments = rendered.segments;
+        out.render = std::move(kept);
+    }
     g.prompt = std::move(rendered.prompt);
     out.start = std::move(rendered.start);
     if (!calls_on && !json_on) {
@@ -643,7 +650,14 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
     }
     const Prepared& pr = std::get<Prepared>(prepared);
     out.thinking = pr.thinking;
-    Handle handle = scheduler_.submit(pr.generate, {r.stream, disconnect, access});
+    EngineObserver observer;
+    if (log_cache_ != LogCache::off) {
+        observer =
+            [record = std::make_shared<CacheRecord>(
+                 log_, log_cache_, log_text_, pr.render, pr.generate.cache ? pr.generate.cache->entry : std::nullopt)](
+                const EngineEvent& event) { record->observe(event); };
+    }
+    Handle handle = scheduler_.submit(pr.generate, {r.stream, disconnect, access, std::move(observer)});
 
     chat::OutputParser parser({pr.start, pr.allowed, pr.single_call});
     std::optional<JsonFence> fence;

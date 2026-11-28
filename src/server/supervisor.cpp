@@ -4,6 +4,7 @@
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -36,7 +37,8 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr std::size_t max_line_bytes = 1u << 20;  // both output pipes (spec § Pipes and input hygiene)
+constexpr std::size_t max_line_bytes = 1u << 20;        // both output pipes (spec § Pipes and input hygiene)
+constexpr std::chrono::milliseconds stderr_settle{50};  // the stdout reader's wait for stderr before a final
 constexpr std::size_t bad_text_bytes = 256;
 constexpr std::int64_t default_step_timeout_ms = 120'000;
 
@@ -130,12 +132,23 @@ SupervisorOptions SupervisorOptions::from(const Config& c) {
     return o;
 }
 
+// A pipe's bytes read and handled, so the stdout reader can wait for the stderr lines already written (a Request's
+// cache_break before its final). Guarded by its own mutex: the read and its count are one step under it, so
+// read + FIONREAD is every byte written so far.
+struct ReadCount {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::uint64_t read = 0, handled = 0;
+    bool done = false;  // the reader has ended
+};
+
 // One engine process: its fds and pipe threads. The fields after the threads are guarded by Impl::mutex.
 struct Child {
     pid_t pid = 0;
     int pidfd = -1, in = -1, out = -1, err = -1;
     int abandon = make_eventfd();  // stops the three threads after the drain
     std::thread out_thread, err_thread, in_thread;
+    ReadCount err_count;
 
     std::deque<std::string> queue;
     std::condition_variable writer_cv;
@@ -256,7 +269,17 @@ struct Supervisor::Impl {
     // ---- pipe threads ----
 
     template <typename Handle>
-    void read_loop(Child& c, int fd, bool& eof, Handle handle) {
+    void read_loop(Child& c, int fd, bool& eof, Handle handle, ReadCount* count = nullptr) {
+        struct Done {
+            ReadCount* count;
+            ~Done() {
+                if (count != nullptr) {
+                    const std::lock_guard lock(count->mutex);
+                    count->done = true;
+                    count->cv.notify_all();
+                }
+            }
+        } done{count};
         p::LineSplitter splitter(max_line_bytes);
         std::vector<p::Line> lines;
         std::vector<char> buf(65536);
@@ -271,7 +294,14 @@ struct Supervisor::Impl {
             if ((pf[1].revents & POLLIN) != 0) {
                 return;
             }
-            const ssize_t n = ::read(fd, buf.data(), buf.size());
+            ssize_t n = 0;
+            if (count != nullptr) {
+                const std::lock_guard lock(count->mutex);
+                n = ::read(fd, buf.data(), buf.size());
+                count->read += n > 0 ? static_cast<std::uint64_t>(n) : 0;
+            } else {
+                n = ::read(fd, buf.data(), buf.size());
+            }
             if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
                 continue;
             }
@@ -285,6 +315,11 @@ struct Supervisor::Impl {
             }
             for (const p::Line& line : lines) {
                 handle(line);
+            }
+            if (count != nullptr) {  // a partial trailing line counts as handled once pushed into the splitter
+                const std::lock_guard lock(count->mutex);
+                count->handled = count->read;
+                count->cv.notify_all();
             }
             if (n <= 0) {
                 break;
@@ -320,6 +355,7 @@ struct Supervisor::Impl {
         }
         auto& event = std::get<p::Event>(parsed);
         if (auto* f = std::get_if<p::FinalEvent>(&event)) {
+            settle_stderr(c);
             route_final(std::move(*f));
         } else if (auto* pr = std::get_if<p::ProgressEvent>(&event)) {
             const std::string id = pr->id;
@@ -330,6 +366,19 @@ struct Supervisor::Impl {
         } else {
             log.write(Level::debug, {{"type", "engine_unrouted"}, {"cause", "unrouted"}});
         }
+    }
+
+    // Lets the stderr reader handle every stderr byte already written, so an id's cache_break is routed before its
+    // final: at most stderr_settle, and no wait when nothing is pending. One that comes later is engine_unknown_id.
+    static void settle_stderr(Child& c) {
+        ReadCount& k = c.err_count;
+        std::unique_lock lock(k.mutex);
+        int pending = 0;
+        if (::ioctl(c.err, FIONREAD, &pending) < 0) {
+            pending = 0;
+        }
+        const std::uint64_t target = k.read + static_cast<std::uint64_t>(std::max(pending, 0));
+        k.cv.wait_for(lock, stderr_settle, [&] { return k.done || k.handled >= target; });
     }
 
     void route(const std::string& id, EngineEvent&& event, bool admit) {
@@ -388,7 +437,13 @@ struct Supervisor::Impl {
             bad_line("stderr", line.text, bad->message);
             return;
         }
-        const auto& event = std::get<p::Event>(parsed);
+        auto& event = std::get<p::Event>(parsed);
+        if (auto* b = std::get_if<p::CacheBreakEvent>(&event)) {
+            // Routed as progress is, and never an engine line: its before and after are prompt text.
+            const std::string id = b->id;
+            route(id, std::move(*b), false);
+            return;
+        }
         {
             const std::lock_guard lock(mutex);
             if (const auto* config = std::get_if<p::ConfigEvent>(&event)) {
@@ -566,8 +621,9 @@ struct Supervisor::Impl {
         try {
             ch.out_thread = std::thread(
                 [this, &ch] { read_loop(ch, ch.out, ch.out_eof, [&](const p::Line& l) { on_stdout(ch, l); }); });
-            ch.err_thread = std::thread(
-                [this, &ch] { read_loop(ch, ch.err, ch.err_eof, [&](const p::Line& l) { on_stderr(ch, l); }); });
+            ch.err_thread = std::thread([this, &ch] {
+                read_loop(ch, ch.err, ch.err_eof, [&](const p::Line& l) { on_stderr(ch, l); }, &ch.err_count);
+            });
             ch.in_thread = std::thread([this, &ch] { write_loop(ch); });
         } catch (const std::system_error& e) {
             stop_threads(ch);

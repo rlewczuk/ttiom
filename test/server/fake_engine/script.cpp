@@ -7,6 +7,9 @@
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <variant>
+
+#include "ttiom/protocol/event.hpp"
 
 namespace ttiom::fake {
 
@@ -128,6 +131,21 @@ std::size_t special_index(const std::string& name, const std::string& path) {
     return static_cast<std::size_t>(it - list.begin());
 }
 
+// A cache_break's fields (rule field or action): an object that, with type, t and id added, is a strict cache_break.
+void check_cache_break(const json& b, const std::string& path) {
+    if (!b.is_object()) {
+        bad(path, "not an object");
+    }
+    json line = b;
+    line["type"] = "cache_break";
+    line["t"] = 0.0;
+    line["id"] = "x";
+    const auto parsed = protocol::parse_event(line.dump(), protocol::Mode::strict, protocol::Stream::err);
+    if (const auto* e = std::get_if<protocol::BadLine>(&parsed)) {
+        bad(path, (e->field.empty() ? "" : e->field + ": ") + e->message);
+    }
+}
+
 Action parse_action(const json& j, const std::string& path) {
     Fields f(j, path);
     Action a;
@@ -209,8 +227,14 @@ Action parse_action(const json& j, const std::string& path) {
         a.kind = Action::Kind::sleep;
         a.sleep_ms = *ms;
     }
+    if (const json* b = f.get("cache_break")) {
+        ++kinds;
+        a.kind = Action::Kind::cache_break;
+        check_cache_break(*b, f.at("cache_break"));
+        a.line = *b;
+    }
     if (kinds != 1) {
-        bad(path, "not exactly one of exit, signal, hang, emit, raw, sleep_ms");
+        bad(path, "not exactly one of exit, signal, hang, emit, raw, sleep_ms, cache_break");
     }
     f.done();
     return a;
@@ -343,6 +367,13 @@ Rule parse_rule(const json& j, const std::string& path) {
         Fields x(*c, f.at("cache"));
         r.cached_tokens = x.integer("cached_tokens", 0).value_or(0);
         r.cache = *c;
+    }
+    if (const json* b = f.get("cache_break")) {
+        if (r.type != "generate") {
+            bad(f.at("cache_break"), "not on a " + r.type + " rule");
+        }
+        check_cache_break(*b, f.at("cache_break"));
+        r.cache_break = *b;
     }
     if (const json* actions = f.get("actions")) {
         const json& a = array(*actions, f.at("actions"));

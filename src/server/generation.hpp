@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -13,6 +14,7 @@
 #include <variant>
 #include <vector>
 
+#include "server/cache_log.hpp"
 #include "server/config.hpp"
 #include "server/log.hpp"
 #include "server/request.hpp"
@@ -135,6 +137,9 @@ struct Prepared {
     int effort = 0;                                    // 50, 75 or 100; 0 in chat mode
     std::set<std::string> custom_tools;                // names whose calls get no argument deltas
     std::optional<chat::OutputConstraint> constraint;  // nullopt: no grammar; else generate.grammar is its grammar
+    // For the cache_break cause, under log.cache breaks or all: the render's prompt and segments only (nullptr when
+    // off).
+    std::shared_ptr<const chat::Rendered> render;
 };
 struct Outcome {
     std::optional<Finish> finish;
@@ -168,6 +173,7 @@ private:
     Scheduler& scheduler_;
     Log& log_;
     const bool log_text_;  // log.traffic != off: log lines may carry prompt and output text
+    const LogCache log_cache_;
     std::mutex rng_mutex_;
     std::mt19937_64 rng_;
 };

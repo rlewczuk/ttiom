@@ -33,6 +33,9 @@ constexpr std::string_view think_end = "</think>";
 constexpr std::string_view effort_text = "Reasoning Effort: ";
 constexpr std::string_view false_value = "string=\"false\">";
 constexpr std::string_view param_end = "</｜DSML｜ parameter>";
+constexpr std::string_view invoke_start = "<｜DSML｜ invoke name=\"";
+constexpr std::string_view invoke_end = "</｜DSML｜ invoke>";
+constexpr std::string_view param_start = "<｜DSML｜ parameter name=\"";
 
 bool continuation(char c) { return (static_cast<unsigned char>(c) & 0xC0) == 0x80; }
 
@@ -238,6 +241,50 @@ std::optional<std::string> param_value(std::string_view before, std::string_view
     return text.substr(start, end - start);
 }
 
+// The DSML invoke holding B on one side: its tool name, then its parameters sorted, a string="false" value as its
+// parsed JSON's dump; from the last invoke start before B to its end. nullopt when the invoke is not whole in before +
+// after, or ends before B (an earlier, shared invoke says nothing about the edit at B).
+std::optional<std::vector<std::pair<std::string, std::string>>> invoke_params(
+    std::string_view before, std::string_view after) {
+    const auto open = before.rfind(invoke_start);
+    if (open == std::string_view::npos) {
+        return std::nullopt;
+    }
+    const std::string text = std::string(before.substr(open)) + std::string(after);
+    const auto end = text.find(invoke_end);
+    const std::size_t at_b = before.size() - open;
+    if (end == std::string::npos || end + invoke_end.size() <= at_b) {
+        return std::nullopt;
+    }
+    const auto name_end = text.find('"', invoke_start.size());
+    if (name_end == std::string::npos || name_end > end) {
+        return std::nullopt;
+    }
+    std::vector<std::pair<std::string, std::string>> params;
+    for (std::size_t at = text.find(param_start); at < end; at = text.find(param_start, at)) {
+        const std::size_t name = at + param_start.size();
+        const auto value = text.find("\">", name);
+        const auto close = text.find(param_end, name);
+        if (value == std::string::npos || close == std::string::npos || close > end || value > close) {
+            return std::nullopt;
+        }
+        std::string head = text.substr(name, value + 2 - name);  // name" string="…">
+        std::string v = text.substr(value + 2, close - value - 2);
+        if (std::string_view(head).ends_with(false_value)) {
+            const auto j = nlohmann::json::parse(v, nullptr, false);
+            if (j.is_discarded()) {
+                return std::nullopt;
+            }
+            v = j.dump();
+        }
+        params.emplace_back(std::move(head), std::move(v));
+        at = close + param_end.size();
+    }
+    std::sort(params.begin(), params.end());
+    params.insert(params.begin(), {text.substr(invoke_start.size(), name_end - invoke_start.size()), ""});
+    return params;
+}
+
 std::optional<BreakCause> tool_args(const Facts& f) {
     if (f.ns.kind != "tool_call") {
         return std::nullopt;
@@ -251,6 +298,11 @@ std::optional<BreakCause> tool_args(const Facts& f) {
     }
     const auto [a, b] = f.runs;
     if ((!a.empty() || !b.empty()) && all_of(a, " \t\n\r") && all_of(b, " \t\n\r")) {
+        return BreakCause{C::tool_args_reserialized, ""};
+    }
+    // The same parameters and values in another order: the client re-sent the arguments with its keys reordered.
+    const auto op = invoke_params(f.e.before, f.o.after), np = invoke_params(f.e.before, f.n.after);
+    if (op && np && op->size() > 1 && *op == *np) {
         return BreakCause{C::tool_args_reserialized, ""};
     }
     return std::nullopt;

@@ -55,6 +55,7 @@ inline std::vector<std::pair<std::string, nlohmann::json>> spec_defaults(const s
         {"responses.dialect", "openai"},
         {"log.level", "info"},
         {"log.access", true},
+        {"log.cache", "breaks"},
         {"log.traffic", "off"},
         {"log.engine", "warnings"},
     };

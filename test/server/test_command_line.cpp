@@ -226,6 +226,9 @@ TEST_SUITE("config") {
         const json not_bool = bad_config({"--set", "responses.compress_reasoning=1"});
         CHECK(not_bool.at("key") == "responses.compress_reasoning");
 
+        const json not_listed = bad_config({"--set", "log.cache=bogus"});
+        CHECK(not_listed.at("key") == "log.cache");
+
         const json no_listener = bad_config({"--set", "listen.http=\"\""});  // a finish() check
         CHECK(no_listener.at("key") == "listen.http");
 

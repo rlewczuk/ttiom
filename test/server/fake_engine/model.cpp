@@ -875,6 +875,9 @@ private:
             } else {
                 out_.event(p::ProgressEvent{.id = r.q.id, .prompt_tokens = n, .prefilled = 0, .session = r.session});
             }
+            if (rule != nullptr && rule->cache_break) {
+                write_cache_break(r, *rule->cache_break);
+            }
             queue_actions(r, Action::At::admission, 0);
             // At admission is right after the admission progress, so before the next admission: a hang there stops
             // the requests read with this one. A sleep leaves the rest to advance().
@@ -935,6 +938,13 @@ private:
         f.error = p::FinalError{.code = p::ErrorCode::unsupported_grammar, .message = std::move(*refusal)};
         write_final(f, rule);
         return false;
+    }
+
+    void write_cache_break(const Running& r, json b) {
+        b["type"] = "cache_break";
+        b["t"] = out_.t();
+        b["id"] = r.q.id;
+        out_.line(false, dump(b));
     }
 
     void queue_actions(Running& r, Action::At at, std::int64_t after) {
@@ -1176,6 +1186,7 @@ private:
                 break;
             }
             case Action::Kind::sleep: r.due += std::chrono::milliseconds(a.sleep_ms); break;
+            case Action::Kind::cache_break: write_cache_break(r, a.line); break;
         }
         boundary(r);
     }

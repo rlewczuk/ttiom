@@ -121,6 +121,7 @@ const std::vector<KeyDef>& server_keys() {
         enumeration("responses.dialect", "openai", {"openai", "openresponses"}),
         enumeration("log.level", "info", {"warning", "info", "debug"}),
         boolean("log.access", true),
+        enumeration("log.cache", "breaks", {"off", "breaks", "all"}),
         enumeration("log.traffic", "off", {"off", "http", "all"}),
         enumeration("log.engine", "warnings", {"all", "warnings", "off"}),
     };

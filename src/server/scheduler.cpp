@@ -65,6 +65,7 @@ struct Handle::Entry {
     p::Generate request;  // count(): only the prompt
     DisconnectSignal* disconnect = nullptr;
     AccessRecord* access = nullptr;
+    EngineObserver observer{};
     Clock::time_point arrival;
     std::uint64_t seq = 0;  // arrival order
 
@@ -294,63 +295,77 @@ struct Scheduler::Impl {
 
     EventSink generate_sink(const EntryPtr& entry, std::string id) {
         return [this, entry, id = std::move(id)](EngineEvent&& event) {
-            const std::lock_guard lock(mutex);
-            Entry& e = *entry;
-            if (e.phase != Entry::Phase::sent || e.engine_id != id) {
+            EngineObserver observer;
+            if (!std::holds_alternative<p::TokenEvent>(event)) {
+                const std::lock_guard lock(mutex);
+                if (entry->phase == Entry::Phase::sent && entry->engine_id == id) {
+                    observer = entry->observer;
+                }
+            }
+            if (observer) {  // dropped or not: the cache record does not depend on the client
+                observer(event);
+            }
+            on_generate_event(entry, id, std::move(event));
+        };
+    }
+
+    void on_generate_event(const EntryPtr& entry, const std::string& id, EngineEvent&& event) {
+        const std::lock_guard lock(mutex);
+        Entry& e = *entry;
+        if (e.phase != Entry::Phase::sent || e.engine_id != id) {
+            return;
+        }
+        const bool dropped = e.cancel_sent || e.closed;
+        if (const auto* f = std::get_if<p::FinalEvent>(&event)) {
+            running.erase(entry);
+            if (!dropped && f->error && f->error->code == p::ErrorCode::unsupported_grammar && e.request.grammar) {
+                // Refused at arrival, before admission: the same prompt again without grammar, at its place by
+                // arrival, with no new count and the engine-end retry budget untouched.
+                e.request.grammar.reset();
+                e.phase = Entry::Phase::counted;
+                e.next_id = sup.new_id();
+                log.warning(
+                    "grammar_fallback",
+                    f->error->message,
+                    {{"id", e.engine_id}, {"new_id", e.next_id}, {"reason", "unsupported_grammar"}});
+                requeue(entry);
+                dispatch();
                 return;
             }
-            const bool dropped = e.cancel_sent || e.closed;
-            if (const auto* f = std::get_if<p::FinalEvent>(&event)) {
-                running.erase(entry);
-                if (!dropped && f->error && f->error->code == p::ErrorCode::unsupported_grammar && e.request.grammar) {
-                    // Refused at arrival, before admission: the same prompt again without grammar, at its place by
-                    // arrival, with no new count and the engine-end retry budget untouched.
-                    e.request.grammar.reset();
-                    e.phase = Entry::Phase::counted;
-                    e.next_id = sup.new_id();
-                    log.warning(
-                        "grammar_fallback",
-                        f->error->message,
-                        {{"id", e.engine_id}, {"new_id", e.next_id}, {"reason", "unsupported_grammar"}});
-                    requeue(entry);
-                    dispatch();
-                    return;
-                }
-                e.phase = Entry::Phase::done;
-                if (!dropped) {
-                    if (f->finish_reason == p::FinishReason::cancel) {  // a cancel the server did not ask for
-                        push(e, failure(Failure::Kind::engine_restarting));
-                    } else {
-                        push(e, *f);
-                    }
-                }
-                dispatch();
-            } else if (const auto* end = std::get_if<EngineEnded>(&event)) {
-                running.erase(entry);
-                if (dropped) {
-                    e.phase = Entry::Phase::done;
-                } else if (!end->admitted && !e.retried) {
-                    e.retried = true;
-                    e.phase = Entry::Phase::counted;
-                    e.next_id = sup.new_id();
-                    log.warning(
-                        "requeued",
-                        "the engine ended before admitting the request; it is sent again",
-                        {{"id", e.engine_id}, {"new_id", e.next_id}});
-                    requeue(entry);
-                } else {
-                    e.phase = Entry::Phase::done;
+            e.phase = Entry::Phase::done;
+            if (!dropped) {
+                if (f->finish_reason == p::FinishReason::cancel) {  // a cancel the server did not ask for
                     push(e, failure(Failure::Kind::engine_restarting));
-                }
-                dispatch();
-            } else if (!dropped) {
-                if (const auto* progress = std::get_if<p::ProgressEvent>(&event)) {
-                    push(e, *progress);
-                } else if (const auto* token = std::get_if<p::TokenEvent>(&event)) {
-                    push(e, *token);
+                } else {
+                    push(e, *f);
                 }
             }
-        };
+            dispatch();
+        } else if (const auto* end = std::get_if<EngineEnded>(&event)) {
+            running.erase(entry);
+            if (dropped) {
+                e.phase = Entry::Phase::done;
+            } else if (!end->admitted && !e.retried) {
+                e.retried = true;
+                e.phase = Entry::Phase::counted;
+                e.next_id = sup.new_id();
+                log.warning(
+                    "requeued",
+                    "the engine ended before admitting the request; it is sent again",
+                    {{"id", e.engine_id}, {"new_id", e.next_id}});
+                requeue(entry);
+            } else {
+                e.phase = Entry::Phase::done;
+                push(e, failure(Failure::Kind::engine_restarting));
+            }
+            dispatch();
+        } else if (!dropped) {
+            if (const auto* progress = std::get_if<p::ProgressEvent>(&event)) {
+                push(e, *progress);
+            } else if (const auto* token = std::get_if<p::TokenEvent>(&event)) {
+                push(e, *token);
+            }
+        }
     }
 
     // Disconnect and queue timeout, for next(), count() and command(); the lock is released around gone().
@@ -506,6 +521,7 @@ Handle Scheduler::submit(protocol::Generate request, const SubmitOptions& option
     e->request.id.clear();
     e->disconnect = options.disconnect;
     e->access = options.access;
+    e->observer = options.observer;
     e->arrival = Clock::now();
     const std::lock_guard lock(impl_->mutex);
     e->seq = ++impl_->seq;

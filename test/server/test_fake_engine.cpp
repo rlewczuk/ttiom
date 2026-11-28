@@ -1221,6 +1221,59 @@ TEST_SUITE("fake_engine") {
         }
     }
 
+    TEST_CASE("rule cache_break: written to stderr as given, with the id and t") {
+        const json brk = {
+            {"kind", "break"},
+            {"entry", "e"},
+            {"reference", "e"},
+            {"offset", 3},
+            {"matched_tokens", 3},
+            {"cached_tokens", 0},
+            {"dropped_tokens", 4},
+            {"before", "abc"},
+            {"old",
+             {{"tokens", 7}, {"segments", json::array()}, {"token_offset", 3}, {"char_offset", 3}, {"after", "d"}}},
+            {"new",
+             {{"tokens", 5}, {"segments", json::array()}, {"token_offset", 3}, {"char_offset", 3}, {"after", "x"}}}};
+        const Run r = serve_script(
+            json::array({{{"when", {{"contains", "brk"}}}, {"cache_break", brk}}}),
+            {generate("g", "brk", {{"max_tokens", 2}}), generate("h", "plain", {{"max_tokens", 2}})});
+        const auto breaks = r.of(Stream::err, "cache_break");
+        REQUIRE(breaks.size() == 1);
+        json line = breaks[0];
+        CHECK(line["id"] == "g");
+        CHECK(line["t"].is_number());
+        line.erase("id");
+        line.erase("t");
+        line.erase("type");
+        CHECK(line == brk);
+
+        // As an action: at its place on the request's timeline, with the id and t too.
+        const Run a = serve_script(
+            json::array({{{"actions", json::array({{{"at", 1}, {"cache_break", brk}}})}}}),
+            {generate("k", "late", {{"max_tokens", 3}})});
+        const auto late = a.of(Stream::err, "cache_break", "k");
+        REQUIRE(late.size() == 1);
+        CHECK(late[0]["t"].is_number());
+        CHECK(late[0]["reference"] == "e");
+
+        for (const json& bad :
+             {json{{"cache_break", 5}},
+              json{{"cache_break", json{{"kind", "sideways"}}}},
+              json{{"type", "count"}, {"cache_break", brk}},
+              json{{"actions", json::array({{{"at", 0}, {"cache_break", json{{"kind", "sideways"}}}}})}}}) {
+            CAPTURE(bad);
+            Fake f({set_script({{"rules", json::array({bad})}})});
+            const Run x = f.finish();
+            CHECK(x.f.exit_code == 2);
+            REQUIRE(x.err.size() == 1);
+            const std::string message = x.err[0]["message"];
+            CHECK(
+                (message.starts_with("fake.script: rules[0].cache_break") ||
+                 message.starts_with("fake.script: rules[0].actions[0].cache_break")));
+        }
+    }
+
     TEST_CASE("command rules: when.index counts per type, times spends the rule") {
         const json rules = json::array(
             {{{"type", "cache.get"},

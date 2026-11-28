@@ -272,6 +272,58 @@ TEST_CASE("classify_break: tool arguments re-serialized, in history and in a gen
     CHECK(cause(e, next) == "tool_args_reserialized");
 }
 
+TEST_CASE("classify_break: tool arguments re-sent with their keys in another order are re-serialized") {
+    const auto history = [](const std::string& args) {
+        return render(tool_chat({msg(Role::system, "S"), msg(Role::user, "Q1"), calling(args, "R"), tool("c1", "ok")}));
+    };
+    const Rendered reordered = history(R"({"days": [1, 2], "city": "Oslo"})");
+    CHECK(
+        cause(break_event(history(R"({"city": "Oslo", "days": [1,2]})"), reordered), reordered) ==
+        "tool_args_reserialized");
+    // Another value is not a re-serialization.
+    const Rendered other = history(R"({"days": [1, 2], "city": "Rome"})");
+    CHECK(cause(break_event(history(R"({"city": "Oslo", "days": [1,2]})"), other), other) != "tool_args_reserialized");
+}
+
+TEST_CASE("classify_break: a parallel call dropped or added after a whole earlier one is not re-serialized") {
+    // B lies after the first invoke, which both sides share whole in before: its parameters are no evidence.
+    const auto history = [](bool both) {
+        Message m{Role::assistant};
+        m.reasoning = "R";
+        m.tool_calls.push_back(ToolCall{"c1", "get_time", "", R"({"city": "Rome"})"});
+        if (both) {
+            m.tool_calls.push_back(ToolCall{"c2", "get_weather", "", R"({"city": "Rome"})"});
+        }
+        Chat c = chat_of({msg(Role::system, "S"), msg(Role::user, "Q1"), m, tool("c1", "noon")});
+        if (both) {
+            c.messages.push_back(tool("c2", "sunny"));
+        }
+        c.tools = ordered_json::array({weather(), time_tool()});
+        return render(c);
+    };
+    const Rendered two = history(true), one = history(false);
+    const CacheBreakEvent dropped = break_event(two, one), added = break_event(one, two);
+    REQUIRE(dropped.new_side.segment);
+    CHECK(dropped.new_side.segment->kind == "tool_call");
+    CHECK(cause(dropped, one) != "tool_args_reserialized");
+    REQUIRE(added.new_side.segment);
+    CHECK(added.new_side.segment->kind == "tool_call");
+    CHECK(cause(added, two) != "tool_args_reserialized");
+}
+
+TEST_CASE("classify_break: the same arguments to another tool are not re-serialized") {
+    const auto history = [](const std::string& name) {
+        Message m{Role::assistant};
+        m.reasoning = "R";
+        m.tool_calls.push_back(ToolCall{"c1", name, "", R"({"city": "Rome"})"});
+        Chat c = chat_of({msg(Role::system, "S"), msg(Role::user, "Q1"), m, tool("c1", "ok")});
+        c.tools = ordered_json::array({weather(), time_tool()});
+        return render(c);
+    };
+    const Rendered time = history("get_time");
+    CHECK(cause(break_event(history("get_weather"), time), time) != "tool_args_reserialized");
+}
+
 TEST_CASE("classify_break: tool result edited, and pruned") {
     const auto result = [](const std::string& text) {
         return render(tool_chat({msg(Role::system, "S"), msg(Role::user, "Q1"), calling("{}"), tool("c1", text)}));

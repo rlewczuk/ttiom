@@ -34,7 +34,12 @@ struct EngineInfo {
 struct EngineEnded {
     bool admitted = false;  // the process ended with no usable final for this id; admitted: it had a progress
 };
-using EngineEvent = std::variant<protocol::ProgressEvent, protocol::TokenEvent, protocol::FinalEvent, EngineEnded>;
+using EngineEvent = std::variant<
+    protocol::ProgressEvent,
+    protocol::TokenEvent,
+    protocol::FinalEvent,
+    EngineEnded,
+    protocol::CacheBreakEvent>;
 using EventSink = std::function<void(EngineEvent&&)>;  // must not block
 using StateListener = std::function<void(EngineState, const EngineInfo*)>;
 

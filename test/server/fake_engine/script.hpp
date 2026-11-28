@@ -90,6 +90,9 @@
 //                   "restore_ms": 12.5}), whose `prefilled` is then its cached_tokens (an integer >= 0 when present,
 //                   else 0); the final's cached_tokens defaults to it. A final patch still wins and can set
 //                   final.cache
+//   cache_break     generate rules only: an object written to stderr as a cache_break event (its fields as
+//                   docs/ENGINE-JSONL.md lists them, without type, t and id, which are added), right after the
+//                   admission progress and before the admission actions; it must parse as a strict cache_break
 //   actions         [{"at": "admission" | n | "final", <one action>}]: at admission is right after the admission
 //                   progress; n after n tokens were written (0: after the prefill); "final" in place of the final
 //                   (the request then gets none unless an action ends the process)
@@ -104,6 +107,8 @@
 //   "emit": {"stream", "line": {...}}                  the JSON object written as given, not through serialize
 //   "raw": {"stream", "text", "repeat": 1}             a text line that is not JSON: text written repeat times
 //   "sleep_ms": n                                      a pause on this request's timeline
+//   "cache_break": {...}                               as the rule field cache_break, written to stderr at the
+//                                                      action's place (after the admission progress at the earliest)
 // "stream" is "stdout" (default) or "stderr".
 //
 // Example (test_fake_engine.cpp runs it):
@@ -172,13 +177,13 @@ struct ScriptToken {
 struct Action {
     enum class At : std::uint8_t { admission, tokens, final } at = At::admission;
     std::int64_t after = 0;  // At::tokens
-    enum class Kind : std::uint8_t { exit, signal, hang, emit, raw, sleep } kind = Kind::sleep;
+    enum class Kind : std::uint8_t { exit, signal, hang, emit, raw, sleep, cache_break } kind = Kind::sleep;
     int code = 0;  // exit
     bool finals = true, fatal = true;
     int signo = 0;
     bool hang_all = false, watchdog = false;
     bool to_stdout = true;    // emit, raw
-    json line{};              // emit
+    json line{};              // emit; cache_break: its fields
     std::string text{};       // raw
     std::int64_t repeat = 1;  // raw
     std::int64_t sleep_ms = 0;
@@ -208,8 +213,9 @@ struct Rule {
     std::optional<std::int64_t> token_ms{};
     json final = json::object();
     std::vector<Action> actions{};
-    std::optional<json> cache{};     // the admission progress's cache, as given
-    std::int64_t cached_tokens = 0;  // cache.cached_tokens, or 0
+    std::optional<json> cache{};        // the admission progress's cache, as given
+    std::optional<json> cache_break{};  // the cache_break event's fields, as given
+    std::int64_t cached_tokens = 0;     // cache.cached_tokens, or 0
 };
 
 struct Script {

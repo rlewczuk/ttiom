@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -53,10 +54,16 @@ using RequestEvent = std::variant<
     Failure,
     Disconnected>;
 
+// Sees every progress, cache_break and final (or EngineEnded) of the generate's current engine id, also once the
+// Request is dropped (cancelled, client gone); never tokens. On a pipe or the control thread, outside the Scheduler's
+// lock. Must not block.
+using EngineObserver = std::function<void(const EngineEvent&)>;
+
 struct SubmitOptions {
     bool stream = false;
     DisconnectSignal* disconnect = nullptr;  // nullptr: never disconnects
     AccessRecord* access = nullptr;          // queue_ms and id, written by next()
+    EngineObserver observer{};               // empty: none
 };
 
 struct SchedulerOptions {

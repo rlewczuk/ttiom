@@ -135,6 +135,44 @@ TEST_SUITE("retention") {
         CHECK(s.entry("never")->expires_at == 1000 * day + 60);
     }
 
+    TEST_CASE("ttl: add_points slides the TTL like a commit; fixed slides, never stays") {
+        Clock clock;
+        clock.t = 0;
+        Store s(test_ns(), config(clock), policy(small()));
+        const Chain c(test_ns(), ids(16));
+        CHECK(commit(s, c, {.id = "slide"}).expires_at == 3 * day);
+        clock.t = 2 * day;
+        REQUIRE(s.add_points("slide", c, {{.position = 8, .kind = PointKind::render}}, {}) == Status::ok);
+        CHECK(s.entry("slide")->expires_at == 5 * day);
+        CHECK(s.entry("slide")->entry.last_used == 2 * day);
+
+        // Without the slide, the Entry would be gone after 3 d.
+        clock.t = 3.1 * day;
+        s.sweep();
+        CHECK(s.entry("slide"));
+        clock.t = 4.9 * day;
+        s.sweep();
+        CHECK(s.entry("slide"));
+        clock.t = 5.1 * day;
+        s.sweep();
+        CHECK_FALSE(s.entry("slide"));
+
+        const Chain f(test_ns(), ids(16, 100));
+        const double used = clock.t;
+        CHECK(commit(s, f, {.id = "fixed", .ttl = {.mode = Ttl::fixed, .seconds = 3600}}).expires_at == used + 3600);
+        const Chain n(test_ns(), ids(16, 200));
+        CHECK(commit(s, n, {.id = "never", .ttl = {.mode = Ttl::never}}).expires_at == inf);
+        clock.t = used + 1800;
+        REQUIRE(s.add_points("fixed", f, {{.position = 8, .kind = PointKind::render}}, {}) == Status::ok);
+        REQUIRE(s.add_points("never", n, {{.position = 8, .kind = PointKind::render}}, {}) == Status::ok);
+        CHECK(s.entry("fixed")->expires_at == used + 5400);
+        CHECK(s.entry("never")->expires_at == inf);
+        clock.t = used + 3601;
+        s.sweep();
+        CHECK(s.entry("fixed"));
+        CHECK(s.entry("never"));
+    }
+
     TEST_CASE("orphans: a moved head's old suffix is found at 599 s and dropped at 601 s, far from full") {
         Clock clock;
         Store s(test_ns(), config(clock), policy(small()));

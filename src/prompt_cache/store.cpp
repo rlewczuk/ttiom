@@ -1020,10 +1020,13 @@ Status Store::add_points(
     if (d > es.tokens.size() || !std::equal(es.tokens.begin(), es.tokens.begin() + d, c.tokens().begin())) {
         return Status::invalid;
     }
-    st.unref_entry(es, st.now());
+    const double t = st.now();
+    st.unref_entry(es, t);
+    es.last_used = t;
     add_entry_points(
         es, points, keys.points, keys.point_bounds, std::max(0, static_cast<std::int32_t>(es.turns.size()) - 1));
     st.ref_entry(es);
+    es.expires_at = st.policy->expires_at(es);
     insert_objects(st, c, objects, keys, es);
     lock.unlock();
     st.cv.notify_all();

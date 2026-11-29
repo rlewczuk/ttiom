@@ -234,9 +234,10 @@ public:
 struct Config {
     std::uint64_t host_bytes = 0;
     std::int32_t block_tokens = 512;
-    int group_heads = 8;            // anonymous Entries kept per Cache Group
-    std::function<double()> now{};  // unix seconds; empty: system_clock
-    bool sweeper = true;            // own thread runs sweep() at each deadline
+    int group_heads = 8;              // anonymous Entries kept per Cache Group
+    std::function<double()> now{};    // unix seconds; empty: system_clock
+    bool sweeper = true;              // own thread runs sweep() at each deadline
+    std::vector<int> sweeper_cpus{};  // the sweeper's affinity, best effort; empty: the creating thread's
     std::function<void(std::string_view code, std::string_view message)> warn{};
 };
 

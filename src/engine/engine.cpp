@@ -1700,7 +1700,8 @@ int Engine::run(Backend& backend, const Codec& codec) {
                     .retention = s.retention,
                     .sessions = running + extra,
                     .device_sessions = extra,
-                    .warn = [&s](std::string_view code, std::string_view message) { s.warning(code, message); }},
+                    .warn = [&s](std::string_view code, std::string_view message) { s.warning(code, message); },
+                    .cpus = s.aux_cpus},
                 layout);
             s.dump = std::make_unique<CacheDump>(
                 CacheDump::Options{

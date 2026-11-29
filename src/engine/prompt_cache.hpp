@@ -105,6 +105,7 @@ public:
         std::int32_t sessions = 1;         // the KV sets: every one has a Resident, the choice ranges over them
         std::int32_t device_sessions = 0;  // of them, those beyond the running sessions: cache.stats' device Tier
         std::function<void(std::string_view code, std::string_view message)> warn;
+        std::vector<int> cpus;  // the Store's sweeper; empty: the creating thread's
     };
     PromptCache(Options, const KvLayout&);
 

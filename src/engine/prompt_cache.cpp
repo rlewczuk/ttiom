@@ -156,7 +156,7 @@ PromptCache::PromptCache(Options o, const KvLayout& layout) :
     residents_(static_cast<std::size_t>(o.sessions)) {
     store_ = std::make_shared<pc::Store>(
         o.ns,
-        pc::Config{.host_bytes = o.host_bytes, .block_tokens = kBlock, .warn = o.warn},
+        pc::Config{.host_bytes = o.host_bytes, .block_tokens = kBlock, .sweeper_cpus = o.cpus, .warn = o.warn},
         std::make_unique<pc::RetentionPolicy>(o.retention, o.warn));
 }
 

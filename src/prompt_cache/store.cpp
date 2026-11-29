@@ -4,6 +4,9 @@
 
 #include "prompt_cache/key_detail.hpp"
 
+#include <pthread.h>
+#include <sched.h>
+
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -783,6 +786,18 @@ Store::Store(Key ns, Config cfg, std::unique_ptr<Policy> policy) : state_(std::m
                 st->cv.wait_for(lock, std::chrono::duration<double>(std::min(next - t, 60.0)));
             }
         });
+        // Set from here, not inside the thread, so they hold once the Store exists; best effort, silent.
+        pthread_setname_np(sweeper_.native_handle(), "pc_sweeper");
+        if (!state_->cfg.sweeper_cpus.empty()) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            for (const int c : state_->cfg.sweeper_cpus) {
+                if (c >= 0 && c < CPU_SETSIZE) {
+                    CPU_SET(c, &set);
+                }
+            }
+            pthread_setaffinity_np(sweeper_.native_handle(), sizeof set, &set);
+        }
     }
 }
 

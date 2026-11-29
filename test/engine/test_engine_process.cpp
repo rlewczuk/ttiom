@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "support/engine_harness.hpp"
+#include "support/thread_masks.hpp"
 #include "subprocess.hpp"
 #include "ttiom/engine/backend.hpp"
 #include "ttiom/engine/codec.hpp"
@@ -752,6 +753,38 @@ TEST_SUITE("process") {
         REQUIRE(!o.err.empty());
         CHECK(o.err[0].value("type", "") == "config");
         CHECK(of_type(o.err, "fatal").empty());
+    }
+
+    TEST_CASE("thread masks: after a request, only the main thread has threads.step_cpu; pc_sweeper is on aux_cpus") {
+        // The fake's Prompt Cache is on (4 GiB "auto"), so its Store's sweeper runs: started on the Step Thread, it
+        // would inherit threads.step_cpu (006-CACHE/ENGINE-STARTUP-MASKS-LEDGER). engine_startup checks the rest.
+        Subprocess p({TTIOM_BIN, "--fake-backend"});
+        const auto deadline = Clock::now() + Subprocess::default_timeout();
+        const auto config_line =
+            p.wait_line(Subprocess::Stream::err, [](const std::string& l) { return is_type(l, "config"); }, deadline);
+        REQUIRE(config_line.has_value());
+        const json config = json::parse(config_line->text).at("config");  // NOLINT(bugprone-unchecked-optional-access)
+        p.write(generate("a", 4));
+        REQUIRE(p.wait_line(
+                     Subprocess::Stream::out, [](const std::string& l) { return is_type(l, "final"); }, deadline)
+                    .has_value());
+        const int step_cpu = config.at("threads.step_cpu").get<int>();
+        std::vector<int> aux = ::ttiom::host::parse_cpu_list(config.at("threads.aux_cpus").get<std::string>());
+        std::sort(aux.begin(), aux.end());
+        int sweepers = 0;
+        for (const auto& m : ::ttiom::test::engine::thread_masks(p.pid())) {
+            INFO("thread ", m.tid, " (", m.name, ")");
+            if (m.tid != p.pid()) {
+                CHECK(std::find(m.cpus.begin(), m.cpus.end(), step_cpu) == m.cpus.end());
+            }
+            if (m.name == "pc_sweeper") {
+                ++sweepers;
+                CHECK(std::includes(aux.begin(), aux.end(), m.cpus.begin(), m.cpus.end()));
+            }
+        }
+        CHECK(sweepers == 1);
+        p.close_stdin();
+        CHECK(p.finish(deadline).exit_code == 0);
     }
 
     TEST_CASE("SIGTERM after the first token: final cancel, exit 0 within 2 s, no fatal") {

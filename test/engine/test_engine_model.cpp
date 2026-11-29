@@ -132,6 +132,7 @@ const std::vector<std::string> kLedgerEntries{
     "promotion_staging",
     "startup_transient",
     "session_state",
+    "prompt_cache_host",  // the Prompt Cache is on in the default run
     "ttmetal_sysmem",
     "ttmetal_libraries",
     "page_tables",

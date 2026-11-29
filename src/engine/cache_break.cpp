@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,11 +17,6 @@
 namespace ttiom::engine::detail {
 
 namespace pc = ttiom::prompt_cache;
-
-namespace {
-
-constexpr std::int64_t kBefore = 100, kAfter = 200;
-constexpr std::size_t kMaxSegments = 256;
 
 std::string decode(const Codec& codec, std::span<const std::int32_t> ids, std::int64_t begin, std::int64_t end) {
     const auto d = codec.decoder();
@@ -34,6 +30,10 @@ std::string decode(const Codec& codec, std::span<const std::int32_t> ids, std::i
 std::int64_t code_points(std::string_view s) {
     return std::count_if(s.begin(), s.end(), [](char c) { return (static_cast<unsigned char>(c) & 0xC0) != 0x80; });
 }
+
+namespace {
+
+constexpr std::size_t kMaxSegments = 256;
 
 protocol::SegmentAt at(std::span<const pc::Segment> map, std::size_t index) {
     const pc::Segment& s = map[index];
@@ -99,7 +99,7 @@ protocol::BreakSide side(
     }
     out.token_offset = D - start;
     out.char_offset = code_points(decode(codec, ids, start, D));
-    out.after = decode(codec, ids, D, std::min(D + kAfter, out.tokens));
+    out.after = decode(codec, ids, D, std::min(D + kExcerptAfter, out.tokens));
     return out;
 }
 
@@ -133,17 +133,22 @@ std::optional<protocol::CacheBreakEvent> detect_break(const BreakInput& in) {
     if (D >= in.reference_prompt) {
         e.generated_span = protocol::Span{.start = in.reference_prompt, .end = old_tokens};
     }
-    e.before = decode(in.codec, in.prompt, std::max<std::int64_t>(0, D - kBefore), D);
+    e.before = decode(in.codec, in.prompt, std::max<std::int64_t>(0, D - kExcerptBefore), D);
     e.old_side = side(in.codec, in.reference, in.reference_segments, D, in.reference_prompt);
     e.new_side = side(in.codec, in.prompt, in.prompt_segments, D, std::nullopt);
     return e;
 }
 
-std::vector<DumpMark> break_marks(
-    std::span<const pc::Segment> segments, std::int64_t B, std::optional<std::int64_t> P) {
+namespace {
+
+// `<kind>[ m=<message>][ tool=<tool>]` at the begin of each segment beginning before `before`.
+std::vector<DumpMark> segment_marks(std::span<const pc::Segment> segments, std::int64_t before) {
     std::vector<DumpMark> marks;
     marks.reserve(segments.size() + 2);
     for (const pc::Segment& s : segments) {
+        if (s.begin >= before) {
+            continue;
+        }
         std::string label = s.kind;
         if (s.message >= 0) {
             label += " m=" + std::to_string(s.message);
@@ -153,10 +158,30 @@ std::vector<DumpMark> break_marks(
         }
         marks.push_back({s.begin, std::move(label)});
     }
+    return marks;
+}
+
+}  // namespace
+
+std::vector<DumpMark> break_marks(
+    std::span<const pc::Segment> segments, std::int64_t B, std::optional<std::int64_t> P) {
+    std::vector<DumpMark> marks = segment_marks(segments, std::numeric_limits<std::int64_t>::max());
     if (P && B >= *P) {
         marks.push_back({*P, "generated"});
     }
     marks.push_back({B, "break"});
+    return marks;
+}
+
+std::vector<DumpMark> render_marks(
+    std::span<const pc::Segment> segments, std::int64_t H, std::int64_t P, RenderSide side) {
+    if (side == RenderSide::old_side) {
+        std::vector<DumpMark> marks = segment_marks(segments, std::numeric_limits<std::int64_t>::max());
+        marks.push_back({P, "generated"});
+        return marks;
+    }
+    std::vector<DumpMark> marks = segment_marks(segments, H);
+    marks.push_back({H, "render"});
     return marks;
 }
 

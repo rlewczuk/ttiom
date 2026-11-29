@@ -3,8 +3,10 @@
 #pragma once
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
@@ -103,6 +105,27 @@ public:
     // Session holds only its restored rows and is never resident.
     std::optional<std::int32_t> resident(std::span<const std::int32_t> tokens, std::int32_t kv_tokens) const;
 
+    // cache.check_render (006-CACHE/RENDER-CHECK/CHECK-ENGINE): the last turn end() committed to a named Entry.
+    struct LastTurn {
+        std::string request;  // the engine id of the Request
+        std::int32_t session = 0;
+        std::int64_t admission = 0;  // its Resident's last_used
+        std::int32_t turn = 0;       // the index of `record` in Entry::turns
+        prompt_cache::TurnRecord record;
+    };
+    // The Entry's last turn when `request` committed it and it is still the Entry's last; null: stale.
+    const LastTurn* last_turn(const prompt_cache::EntryInfo&, std::string_view request) const;
+    enum class PointStatus : std::uint8_t { saved, exists, out_of_reach, session_reused, dropped, stale };
+    struct RenderPoint {
+        PointStatus status = PointStatus::exists;
+        std::optional<std::int64_t> point;  // the position serving D: saved or already there
+    };
+    // The Restore Point serving the render's first difference D (the mismatch's) at u, D clamped to [H, F] and made
+    // even below F: exists when the Entry holds a point at u, else saved as kind render from the idle Session's ring
+    // when it still holds the turn and reaches u. stale: the Entry changed or went away since `entry` was read;
+    // dropped: the host Tier had no room.
+    RenderPoint render_point(const LastTurn&, const prompt_cache::EntryInfo& entry, std::int64_t D, Backend&);
+
 private:
     struct Pending {
         CacheTargets targets;  // on false: no reads, no commit
@@ -116,19 +139,29 @@ private:
         std::uint64_t stored_bytes = 0;
         std::vector<std::string> dropped;  // what a failed allocation left out
     };
-    bool read_point(const Running&, Pending&, const prompt_cache::Chain&, PlannedPoint);
+    struct PointRead {
+        prompt_cache::PointRef ref;
+        std::optional<prompt_cache::NewObject> object;  // none: the store holds the point already
+    };
+    // The point at `point` from `session`'s ring and tail rows; nullopt when the host Tier has no room.
+    std::optional<PointRead> read_point(Backend&, std::int32_t session, const prompt_cache::Chain&, PlannedPoint);
+    // read_point into `p`, one point per position.
+    void save_point(const Running&, Pending& p, const prompt_cache::Chain&, PlannedPoint);
     // match's upload and restore into r's Session; false (nothing written) when a held object fails its check.
     bool restore(const Running&, const CacheMatch&, std::span<const std::int32_t> prompt);
     std::vector<Resident> residents_for(const Backend&);
     // The admission lookup of `prompt` for `request` (its generate.cache.entry the reference) against `residents`.
     CacheMatch lookup_for(std::span<const std::int32_t> prompt, const Request&, std::span<const Resident> residents);
     void publish(std::int32_t session, const Resident&);
+    void remember(const std::string& entry, LastTurn);
 
     std::shared_ptr<prompt_cache::Store> store_;
     KvLayout layout_;
     std::function<void(std::string_view, std::string_view)> warn_;
     std::int32_t device_sessions_;
     std::vector<Pending> pending_;
+    std::map<std::string, LastTurn, std::less<>> last_turns_;  // by Entry; pruned of gone Entries past prune_at_
+    std::size_t prune_at_ = 64;
     // Guards residents_: written by the Step Thread, read by the stdin reader (`count`'s copy, cache.get's resident()).
     mutable std::mutex resident_mutex_;
     std::vector<Resident> residents_;

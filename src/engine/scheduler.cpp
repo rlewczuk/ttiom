@@ -43,6 +43,7 @@ int point_rank(PointKind k) {  // on a tie the lower wins (rule 6)
         case PointKind::prompt_end: return 1;
         case PointKind::segment: return 2;
         case PointKind::generation_end: return 3;
+        case PointKind::render: return 4;  // never planned: cache.check_render's, read on its own
     }
     return 4;
 }

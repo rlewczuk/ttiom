@@ -9,6 +9,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
@@ -199,7 +200,7 @@ std::variant<json, protocol::FinalError> answer_cache(const protocol::Request& r
         }
         return get(p->entry, "entry");  // a delete in between: gone again
     }
-    return unknown("entry");  // cache.check_render: 006-CACHE/RENDER-CHECK
+    throw std::logic_error("answer_cache: cache.check_render runs on the Step Thread");
 }
 
 }  // namespace ttiom::engine::detail

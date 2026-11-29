@@ -37,7 +37,7 @@ std::int64_t full_from(std::int64_t left, std::int64_t rows, std::int64_t chunk,
 // Restore Points (docs/architecture.md § 8.2.5 rule 7): where a generate's points fall and the calls a mark, or an
 // odd end of prompt, cuts. Positions are Session positions: a point at R holds the KV of tokens [0, R).
 inline constexpr std::int64_t segment_gap = 1024;  // a segment point's least distance to the points beside it
-enum class PointKind : std::uint8_t { segment, prompt_end, mark, generation_end };  // PROTOCOL's point kind names
+enum class PointKind : std::uint8_t { segment, prompt_end, mark, generation_end, render };  // PROTOCOL's names
 struct PlannedPoint {
     std::int64_t position;
     PointKind kind;

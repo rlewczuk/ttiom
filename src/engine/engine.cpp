@@ -41,6 +41,7 @@
 #include "engine/cache_dump.hpp"
 #include "engine/prompt_cache.hpp"
 #include "engine/prompt_check.hpp"
+#include "engine/render_check.hpp"
 #include "engine/request.hpp"
 #include "engine/scheduler.hpp"
 #include "ttiom/engine/codec.hpp"
@@ -172,6 +173,13 @@ json perf_layers(std::string_view phase, const std::vector<perf::SegmentTimes>& 
         {"h_ms", over([](const perf::SegmentTimes& r) { return r.h_ms; })}};
 }
 
+// A cache.check_render past the reader's checks, for the Step Thread (006-CACHE/RENDER-CHECK/CHECK-ENGINE).
+struct RenderCheck {
+    std::string id, entry;
+    std::vector<std::int32_t> ids;     // the render's tokens
+    std::vector<std::int64_t> starts;  // its part starts (compare_render's)
+};
+
 // Everything the reader, the Step Thread and the fail()/request_stop() callers share. Lock order: queue_mutex
 // before out_mutex; neither is held across a Backend or Codec call.
 struct EngineState {
@@ -243,6 +251,8 @@ struct EngineState {
     std::deque<Request> queue;
     std::set<std::string, std::less<>> live;  // queued and running ids
     std::vector<RunningState> running;        // in admission order
+    std::deque<RenderCheck> checks;           // run by the Step Thread before its next admission
+    std::optional<std::string> checking;      // the check the Step Thread runs; its id, never live
     bool reader_started = false, input_done = false;
     bool counting = false;  // while the reader encodes, compiles or answers a cache command with the hand-off below
     // The hand-off to the reader's arrival checks (a count, every generate; docs/ENGINE-JSONL.md § Prompts):
@@ -322,6 +332,11 @@ struct EngineState {
         return f;
     }
 
+    // A command's final (§ Commands): every count and timing 0.
+    protocol::FinalEvent command_final(const std::string& id, protocol::FinishReason reason) const {
+        return final_event(id, reason, 0, 0, 0, reproducible, {}, {});
+    }
+
     // Writes stay best effort (a throwing allocation or stream loses the remaining lines); the state change does not.
     void request_stop() noexcept {
         {
@@ -333,12 +348,16 @@ struct EngineState {
                 for (const Request& r : queue) {
                     emit(out, unstarted_final(r, protocol::FinishReason::cancel));
                 }
+                for (const RenderCheck& c : checks) {
+                    emit(out, command_final(c.id, protocol::FinishReason::cancel));
+                }
             } catch (...) {  // NOLINT(bugprone-empty-catch): the finals are lost, the queue still goes
             }
             for (const Request& r : queue) {
                 live.erase(r.id);
             }
             queue.clear();
+            checks.clear();
         }
         queue_cv.notify_all();
     }
@@ -371,6 +390,8 @@ struct EngineState {
             }
             silent = true;
             queue.clear();
+            checks.clear();
+            checking.reset();
             live.clear();
             running.clear();
         }
@@ -403,11 +424,23 @@ struct EngineState {
             protocol::Event e = std::move(f);
             write_locked(out, e);
         }
+        const auto command = [&](const std::string& id) {
+            protocol::FinalEvent f = command_final(id, protocol::FinishReason::error);
+            f.error = error;
+            protocol::Event e = std::move(f);
+            write_locked(out, e);
+        };
+        if (checking) {
+            command(*checking);
+        }
         for (const Request& r : queue) {
             protocol::FinalEvent f = unstarted_final(r, protocol::FinishReason::error);
             f.error = error;
             protocol::Event e = std::move(f);
             write_locked(out, e);
+        }
+        for (const RenderCheck& c : checks) {
+            command(c.id);
         }
         protocol::Event fatal = protocol::FatalEvent{.code = code, .message = std::string(message)};
         write_locked(err, fatal);
@@ -482,7 +515,17 @@ struct EngineState {
         protocol::Request command;
         const PromptCache* cache;
     };
-    using ReaderJob = std::variant<ArrivalJob, CommandJob>;
+    // A cache.check_render the reader checks and tokenizes once it has released queue_mutex, then queues for the
+    // Step Thread (§ Prompt Cache, Commands).
+    struct RenderJob {
+        std::string id, entry;
+        protocol::Prompt prompt;
+        const Codec* codec;
+        ModelInfo info;
+        std::int64_t limit;
+        const PromptCache* cache;
+    };
+    using ReaderJob = std::variant<ArrivalJob, CommandJob, RenderJob>;
 
     // One stdin line; queue_mutex held. ttiom_protocol's parse() makes every check that needs no engine state; the
     // live id is checked here, before the line's own faults (§ Requests). A count, a generate once the Codec is
@@ -546,8 +589,17 @@ struct EngineState {
                 .codec = codec,
                 .info = info,
                 .limit = limits.context_length};
-        } else if (
-            codec != nullptr && commands != nullptr && !std::holds_alternative<protocol::CheckRender>(*request)) {
+        } else if (auto* check = std::get_if<protocol::CheckRender>(request); check && codec && commands) {
+            counting = true;
+            return RenderJob{
+                .id = std::move(check->id),
+                .entry = std::move(check->entry),
+                .prompt = std::move(check->prompt),
+                .codec = codec,
+                .info = info,
+                .limit = limits.context_length,
+                .cache = commands};
+        } else if (codec != nullptr && commands != nullptr && !check) {
             counting = true;
             std::string command_id = id;
             return CommandJob{.id = std::move(command_id), .command = std::move(*request), .cache = commands};
@@ -558,8 +610,7 @@ struct EngineState {
     }
 
     // A Prompt Cache command (§ Prompt Cache), answered here on the reader, never queued, while the Prompt Cache is
-    // off (stats reports it off and no Entry exists), and cache.check_render's interim answer (006-CACHE/RENDER-CHECK).
-    // queue_mutex held.
+    // off (stats reports it off and no Entry exists). queue_mutex held.
     void answer_command(const protocol::Request& request) {
         const std::string& id = std::visit([](const auto& x) -> const std::string& { return x.id; }, request);
         if (codec == nullptr) {
@@ -571,7 +622,7 @@ struct EngineState {
                 .seed = 0});
             return;
         }
-        protocol::FinalEvent f = final_event(id, protocol::FinishReason::done, 0, 0, 0, reproducible, {}, {});
+        protocol::FinalEvent f = command_final(id, protocol::FinishReason::done);
         if (std::holds_alternative<protocol::CacheStats>(request)) {
             f.result = off_stats_result();
         } else {
@@ -663,7 +714,7 @@ struct EngineState {
             throw;
         }
         end_count();
-        protocol::FinalEvent f = final_event(job.id, protocol::FinishReason::done, 0, 0, 0, reproducible, {}, {});
+        protocol::FinalEvent f = command_final(job.id, protocol::FinishReason::done);
         if (auto* result = std::get_if<json>(&a)) {
             f.result = std::move(*result);
         } else {
@@ -671,6 +722,57 @@ struct EngineState {
             f.error = std::get<protocol::FinalError>(std::move(a));
         }
         emit(out, std::move(f));
+    }
+
+    // cache.check_render's reader part, without queue_mutex: the Entry (unknown_entry), the prompt checks
+    // (bad_request, with its stderr error), the tokens; then queued for the Step Thread as queue_checked queues.
+    void answer(RenderJob job) {
+        PromptCheck c;
+        bool known = false;
+        std::vector<std::int64_t> starts;
+        try {
+            known = job.cache->store()->entry(job.entry).has_value();
+            if (known) {
+                c = check_prompt(job.prompt, *job.codec, job.info, job.limit);
+                if (!c.rejection) {
+                    starts = std::holds_alternative<protocol::Text>(job.prompt)
+                                 ? std::vector<std::int64_t>{0, static_cast<std::int64_t>(c.ids.size())}
+                                 : boundary_positions(job.prompt, c.ids, *job.codec);
+                }
+            }
+        } catch (...) {  // bad_alloc: the reader's failure path, once run() may return
+            end_count();
+            throw;
+        }
+        if (!known || c.rejection) {
+            end_count();
+            protocol::FinalEvent f = command_final(job.id, protocol::FinishReason::error);
+            if (!known) {
+                f.error = protocol::FinalError{
+                    .code = protocol::ErrorCode::unknown_entry, .message = "entry: no Cache Entry"};
+            } else {
+                if (has_stderr_error(c.rejection->code)) {
+                    error_event(c.rejection->code, c.rejection->message, job.id);
+                }
+                f.error = protocol::FinalError{.code = c.rejection->code, .message = c.rejection->message};
+            }
+            emit(out, std::move(f));
+            return;
+        }
+        {
+            const std::lock_guard lock(queue_mutex);
+            counting = false;
+            if (stop && !failed) {
+                emit(out, command_final(job.id, protocol::FinishReason::cancel));
+            } else if (!stop) {
+                checks.push_back(RenderCheck{
+                    .id = std::move(job.id),
+                    .entry = std::move(job.entry),
+                    .ids = std::move(c.ids),
+                    .starts = std::move(starts)});
+            }
+        }
+        queue_cv.notify_all();
     }
 
     // Ends the reader's window in the same section that queues `r`, so request_stop() either finds it queued or the
@@ -1080,6 +1182,66 @@ void report_break(EngineState& s, const Running& r, const CacheMatch& match, std
     s.emit(s.err, std::move(*e));
 }
 
+const char* point_status_name(PromptCache::PointStatus st) {
+    switch (st) {
+        case PromptCache::PointStatus::saved: return "saved";
+        case PromptCache::PointStatus::exists: return "exists";
+        case PromptCache::PointStatus::out_of_reach: return "out_of_reach";
+        case PromptCache::PointStatus::session_reused: return "session_reused";
+        case PromptCache::PointStatus::dropped: return "dropped";
+        case PromptCache::PointStatus::stale: return "stale";
+    }
+    return "?";
+}
+
+// One queued cache.check_render on the Step Thread at a boundary (006-CACHE/RENDER-CHECK/CHECK-ENGINE): the stale
+// rule, the compare from H, on a mismatch the point at D and the -render dumps; its result.
+json check_render(EngineState& s, Backend& backend, const Codec& codec, const RenderCheck& c) {
+    PromptCache& cache = *s.prompt_cache;
+    const std::optional<prompt_cache::EntryInfo> info = cache.store()->entry(c.entry);
+    const PromptCache::LastTurn* last = info ? cache.last_turn(*info, c.id) : nullptr;
+    if (!last) {
+        return stale_answer(c.entry);
+    }
+    const prompt_cache::Entry& e = info->entry;
+    const std::int64_t H = last->record.prompt_end;
+    const RenderFacts f = compare_render(e.tokens, H, c.ids, c.starts);
+    if (f.match) {
+        return render_answer(c.entry, e.tokens, H, c.ids, f, "", std::nullopt, std::nullopt, codec);
+    }
+    const PromptCache::RenderPoint point = cache.render_point(*last, *info, f.D, backend);
+    if (point.status == PromptCache::PointStatus::stale) {
+        return stale_answer(c.entry);
+    }
+    std::optional<protocol::Dumps> dumps;
+    if (s.dump) {
+        DumpSide old_side{.ids = e.tokens, .marks = render_marks(e.segments, H, e.prompt_tokens, RenderSide::old_side)};
+        DumpSide new_side{
+            .ids = {e.tokens.begin(), e.tokens.begin() + H},
+            .marks = render_marks(e.segments, H, e.prompt_tokens, RenderSide::new_side)};
+        new_side.ids.insert(new_side.ids.end(), c.ids.begin(), c.ids.end());
+        if (std::optional<DumpNames> names =
+                s.dump->dump(std::move(old_side), std::move(new_side), c.entry, "-render")) {
+            dumps = protocol::Dumps{
+                .old_dump = std::move(names->old_dump),
+                .new_dump = std::move(names->new_dump),
+                .diff = std::move(names->diff)};
+        }
+    }
+    return render_answer(c.entry, e.tokens, H, c.ids, f, point_status_name(point.status), point.point, dumps, codec);
+}
+
+// The check's final, unless fail() has written it (it holds queue_mutex throughout).
+void answer_check(EngineState& s, const std::string& id, json result) {
+    protocol::FinalEvent f = s.command_final(id, protocol::FinishReason::done);
+    f.result = std::move(result);
+    const std::lock_guard lock(s.queue_mutex);
+    s.checking.reset();
+    if (!s.failed) {
+        s.emit(s.out, std::move(f));
+    }
+}
+
 }  // namespace
 
 // The request loop (002-ENGINE/BATCH/SCHEDULER spec § Request loop): at each step boundary, cancels, the save,
@@ -1195,26 +1357,42 @@ int serve(
         s.check_out();
         for (;;) {
             std::optional<Request> next;
+            std::optional<RenderCheck> check;
             Timings timings;  // its queue_ms, which fail() and the final both report
             {
                 std::unique_lock lock(s.queue_mutex);
                 if (active.empty()) {
-                    s.queue_cv.wait(lock, [&] { return !s.queue.empty() || s.input_done || s.stop || s.failed; });
+                    s.queue_cv.wait(lock, [&] {
+                        return !s.queue.empty() || !s.checks.empty() || s.input_done || s.stop || s.failed;
+                    });
                 }
                 if (s.failed) {
                     return s.fail_code;  // queue_mutex held: fail() has finished
                 }
-                if (s.stop || s.queue.empty() || active.size() >= static_cast<std::size_t>(running)) {
+                // A check runs before any Request read after it is admitted (request_stop() answered it at stop).
+                if (!s.stop && !s.checks.empty()) {
+                    check = std::move(s.checks.front());
+                    s.checks.pop_front();
+                    s.checking = check->id;
+                } else if (s.stop || s.queue.empty() || active.size() >= static_cast<std::size_t>(running)) {
                     break;
+                } else {
+                    next = std::move(s.queue.front());
+                    s.queue.pop_front();
+                    timings.queue_ms = ms_since(next->arrived);
+                    s.running.push_back(EngineState::RunningState{
+                        .id = next->id,
+                        .seed = s.reported_seed(next->sampling.seed),
+                        .positions = next->kind == Kind::score ? std::optional<std::int64_t>(0) : std::nullopt,
+                        .timings = timings});
                 }
-                next = std::move(s.queue.front());
-                s.queue.pop_front();
-                timings.queue_ms = ms_since(next->arrived);
-                s.running.push_back(EngineState::RunningState{
-                    .id = next->id,
-                    .seed = s.reported_seed(next->sampling.seed),
-                    .positions = next->kind == Kind::score ? std::optional<std::int64_t>(0) : std::nullopt,
-                    .timings = timings});
+            }
+            if (check) {
+                answer_check(s, check->id, check_render(s, backend, codec, *check));
+                if (s.failed) {
+                    return s.fail_exit();
+                }
+                continue;
             }
             Active a{
                 .r = std::make_unique<Running>(s, std::move(*next), backend, codec, info, vocabulary),
@@ -1260,7 +1438,7 @@ int serve(
         }
         if (active.empty()) {
             const std::lock_guard lock(s.queue_mutex);
-            if (s.stop || (s.queue.empty() && s.input_done)) {
+            if (s.stop || (s.queue.empty() && s.checks.empty() && s.input_done)) {
                 break;
             }
             continue;

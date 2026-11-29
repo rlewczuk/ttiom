@@ -18,6 +18,7 @@ add_executable(test_engine
         test_engine_grammar.cpp
         test_engine_cache_restore.cpp
         test_engine_cache_break.cpp
+        test_engine_render_check.cpp
         test_cache_dump.cpp
         test_engine_kv.cpp
         test_engine_prompt_cache.cpp
@@ -89,6 +90,8 @@ ttiom_add_test(NAME host_engine_cache_commands COMMAND test_engine --test-suite=
 # FakeBackend.
 ttiom_add_test(NAME host_engine_cache_restore COMMAND test_engine --test-suite=cache_restore LABEL host)
 ttiom_add_test(NAME host_engine_cache_break COMMAND test_engine --test-suite=cache_break LABEL host)
+# 006-CACHE/RENDER-CHECK/CHECK-ENGINE: cache.check_render on the Step Thread: compare, stale, point at D, dumps.
+ttiom_add_test(NAME host_engine_render_check COMMAND test_engine --test-suite=render_check LABEL host)
 # 006-CACHE/BREAK-LOG/BREAK-DUMPS: CacheDump's names, marked texts, files, queue and bounded diff.
 ttiom_add_test(NAME host_engine_cache_dump COMMAND test_engine --test-suite=cache_dump LABEL host)
 ttiom_add_test(NAME host_engine_device COMMAND test_engine --test-suite=device LABEL host)

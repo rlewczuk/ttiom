@@ -977,7 +977,12 @@ Committed Store::commit(Turn turn) {
     es->expires_at = st.policy->expires_at(*es);
 
     insert_objects(st, c, turn.objects, keys, *es);
-    Committed out{.id = es->id, .dropped_tokens = dropped, .stored_tokens = 0, .expires_at = es->expires_at};
+    Committed out{
+        .id = es->id,
+        .dropped_tokens = dropped,
+        .stored_tokens = 0,
+        .turn = static_cast<std::int32_t>(es->turns.size()) - 1,
+        .expires_at = es->expires_at};
     if (created && es->anonymous()) {
         st.limit_group(es->group, es);
     }

@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -39,5 +40,19 @@ std::optional<protocol::CacheBreakEvent> detect_break(const BreakInput&);
 // the break marker last at a shared position.
 std::vector<DumpMark> break_marks(
     std::span<const prompt_cache::Segment>, std::int64_t B, std::optional<std::int64_t> P);
+
+// A render check's dump marks (006-CACHE/RENDER-CHECK/CHECK-ENGINE), labelled as break_marks': the old side (the
+// Entry's head) every segment, then `generated` at P; the new side (the head before H, then the render) the segments
+// beginning before H, then `render` at H.
+enum class RenderSide : std::uint8_t { old_side, new_side };
+std::vector<DumpMark> render_marks(std::span<const prompt_cache::Segment>, std::int64_t H, std::int64_t P, RenderSide);
+
+// The excerpts of cache_break and cache.check_render (docs/ENGINE-JSONL.md): up to kExcerptBefore ids before D and
+// kExcerptAfter from it.
+inline constexpr std::int64_t kExcerptBefore = 100, kExcerptAfter = 200;
+
+// The text of ids [begin, end) through one decoder of `codec`, and a UTF-8 text's code points: the excerpts'.
+std::string decode(const Codec&, std::span<const std::int32_t> ids, std::int64_t begin, std::int64_t end);
+std::int64_t code_points(std::string_view);
 
 }  // namespace ttiom::engine::detail

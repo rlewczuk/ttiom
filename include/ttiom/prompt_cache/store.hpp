@@ -162,6 +162,7 @@ struct Turn {
 struct Committed {
     std::string id;
     std::int32_t dropped_tokens = 0, stored_tokens = 0;
+    std::int32_t turn = 0;  // the index of its TurnRecord in Entry::turns
     double expires_at = 0;
 };
 

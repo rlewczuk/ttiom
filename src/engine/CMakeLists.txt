@@ -32,6 +32,8 @@ target_sources(libttiom
         prompt_cache.hpp
         prompt_check.cpp
         prompt_check.hpp
+        render_check.cpp
+        render_check.hpp
         events.cpp
         events.hpp
         request.hpp

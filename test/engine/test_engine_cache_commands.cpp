@@ -559,7 +559,7 @@ TEST_SUITE("cache_commands") {
         check("cache.put", {{"entry", "x"}, {"ttl_s", 10}}, "entry: no Cache Entry");
         check("cache.put", {{"entry", "x"}, {"from", "y"}}, "from: no Cache Entry");
         check("cache.put", {{"entry", "a"}, {"from", "y"}, {"ttl_s", 10}}, "from: no Cache Entry");
-        check("cache.check_render", {{"entry", "a"}, {"tokens", Ids{5, 6}}}, "entry: no Cache Entry");  // RENDER-CHECK
+        check("cache.check_render", {{"entry", "x"}, {"tokens", Ids{5, 6}}}, "entry: no Cache Entry");
         CHECK(of(c.h.err().lines(), "error").empty());
         CHECK(c.get("a").at("tokens") == 1604);  // untouched
     }

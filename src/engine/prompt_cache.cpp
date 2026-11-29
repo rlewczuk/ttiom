@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -35,6 +36,7 @@ pc::PointKind store_kind(PointKind k) {
         case PointKind::prompt_end: return pc::PointKind::prompt_end;
         case PointKind::mark: return pc::PointKind::mark;
         case PointKind::generation_end: return pc::PointKind::generation_end;
+        case PointKind::render: return pc::PointKind::render;
     }
     return pc::PointKind::segment;
 }
@@ -335,34 +337,46 @@ void PromptCache::idle(std::int32_t session) {
     residents_.at(static_cast<std::size_t>(session)).busy = false;
 }
 
-bool PromptCache::read_point(const Running& r, Pending& p, const pc::Chain& c, PlannedPoint point) {
+std::optional<PromptCache::PointRead> PromptCache::read_point(
+    Backend& backend, std::int32_t session, const pc::Chain& c, PlannedPoint point) {
     const std::int64_t R = point.position;
-    if (std::any_of(p.points.begin(), p.points.end(), [&](const pc::PointRef& q) { return q.position == R; })) {
-        return true;  // one point per position
-    }
+    PointRead out{.ref = {.position = static_cast<std::int32_t>(R), .kind = store_kind(point.kind)}};
     // A point the store holds already (a repeated prompt) is named by the Turn, not read again.
     if (const auto o = store_->object(pc::ObjectKind::point, c.at(static_cast<std::int32_t>(R)));
         o && o->object.tiers != 0) {
-        p.points.push_back({.position = static_cast<std::int32_t>(R), .kind = store_kind(point.kind)});
-        return true;
+        return out;
     }
     const std::uint64_t ring = point_bytes(layout_, R);
     std::optional<pc::Buffer> buf = store_->allocate(point_payload_bytes(layout_, R, kBlock));
     if (!buf) {
-        p.dropped.push_back(std::string("the point at ") + std::to_string(R));
-        return false;
+        return std::nullopt;
     }
     const std::span<std::byte> bytes = buf->span();
-    r.backend.read_point(r.session, R, bytes.first(ring));
+    backend.read_point(session, R, bytes.first(ring));
     const std::int64_t tail = R / kBlock * kBlock;
     if (tail < R) {
-        r.backend.read_rows(r.session, tail, R, bytes.subspan(ring));
+        backend.read_rows(session, tail, R, bytes.subspan(ring));
     }
-    p.stored_bytes += buf->size();
-    p.points.push_back({.position = static_cast<std::int32_t>(R), .kind = store_kind(point.kind)});
-    p.objects.push_back(
-        {.kind = pc::ObjectKind::point, .position = static_cast<std::int32_t>(R), .payload = std::move(*buf)});
-    return true;
+    out.object.emplace(pc::NewObject{
+        .kind = pc::ObjectKind::point, .position = static_cast<std::int32_t>(R), .payload = std::move(*buf)});
+    return out;
+}
+
+void PromptCache::save_point(const Running& r, Pending& p, const pc::Chain& c, PlannedPoint point) {
+    const std::int64_t R = point.position;
+    if (std::any_of(p.points.begin(), p.points.end(), [&](const pc::PointRef& q) { return q.position == R; })) {
+        return;  // one point per position
+    }
+    std::optional<PointRead> read = read_point(r.backend, r.session, c, point);
+    if (!read) {
+        p.dropped.push_back(std::string("the point at ") + std::to_string(R));
+        return;
+    }
+    p.points.push_back(read->ref);
+    if (read->object) {
+        p.stored_bytes += read->object->payload.size();
+        p.objects.push_back(std::move(*read->object));
+    }
 }
 
 void PromptCache::after_call(const Running& r, std::span<const PlannedPoint> points) {
@@ -372,7 +386,7 @@ void PromptCache::after_call(const Running& r, std::span<const PlannedPoint> poi
     }
     const auto t0 = std::chrono::steady_clock::now();
     for (const PlannedPoint& point : points) {
-        read_point(r, p, *p.chain, point);
+        save_point(r, p, *p.chain, point);
     }
     p.snapshot_ms += ms_since(t0);
 }
@@ -409,7 +423,7 @@ PromptCache::End PromptCache::end(const Running& r) {
     }
     const pc::Chain c(store_->ns(), head);
     if (const auto point = final_point(p.targets, F, r.backend.point_reach(r.session))) {
-        read_point(r, p, c, *point);
+        save_point(r, p, c, *point);
     }
     for (std::int64_t end = kBlock; end <= F; end += kBlock) {
         const auto key = c.at(static_cast<std::int32_t>(end));
@@ -452,7 +466,17 @@ PromptCache::End PromptCache::end(const Running& r) {
         turn.ttl = *cache->ttl_s ? pc::Ttl{.mode = pc::Ttl::fixed, .seconds = static_cast<double>(**cache->ttl_s)}
                                  : pc::Ttl{.mode = pc::Ttl::never};
     }
+    const pc::TurnRecord record{.prompt_end = turn.history_end, .prompt_tokens = prompt, .generation_end = kv};
     const pc::Committed done = store_->commit(std::move(turn));
+    if (!done.id.empty() && cache && cache->entry) {
+        remember(
+            done.id,
+            {.request = r.request.id,
+             .session = r.session,
+             .admission = chain.last_used,
+             .turn = done.turn,
+             .record = record});
+    }
     nlohmann::json points = nlohmann::json::array();
     if (!done.id.empty()) {
         out.cache.entry = done.id;
@@ -483,6 +507,82 @@ PromptCache::End PromptCache::end(const Running& r) {
         {"dropped", p.dropped.size()}};
     publish(r.session, chain);
     return out;
+}
+
+void PromptCache::remember(const std::string& entry, LastTurn last) {
+    last_turns_.insert_or_assign(entry, std::move(last));
+    if (last_turns_.size() <= prune_at_) {
+        return;
+    }
+    std::set<std::string, std::less<>> live;
+    for (const pc::EntryInfo& e : store_->entries()) {
+        live.insert(e.entry.id);
+    }
+    std::erase_if(last_turns_, [&](const auto& kv) { return !live.contains(kv.first); });
+    prune_at_ = std::max<std::size_t>(64, 2 * last_turns_.size());
+}
+
+const PromptCache::LastTurn* PromptCache::last_turn(const pc::EntryInfo& info, std::string_view request) const {
+    const auto it = last_turns_.find(info.entry.id);
+    if (it == last_turns_.end()) {
+        return nullptr;
+    }
+    const LastTurn& last = it->second;
+    const std::vector<pc::TurnRecord>& turns = info.entry.turns;
+    if (last.request != request || turns.size() != static_cast<std::size_t>(last.turn) + 1) {
+        return nullptr;
+    }
+    const pc::TurnRecord& t = turns.back();
+    const bool same = t.prompt_end == last.record.prompt_end && t.prompt_tokens == last.record.prompt_tokens &&
+                      t.generation_end == last.record.generation_end;
+    return same ? &last : nullptr;
+}
+
+PromptCache::RenderPoint PromptCache::render_point(
+    const LastTurn& last, const pc::EntryInfo& info, std::int64_t D, Backend& backend) {
+    const pc::Entry& e = info.entry;
+    const std::int64_t H = last.record.prompt_end, F = e.kv_tokens;
+    // The position used: H for a D at or before it, F (the Session's position) for one at or past it, else D. A point
+    // the Entry holds there is the answer, at any parity (prompt_end sits at an odd H when the history ends there).
+    // Backend::read_point takes an odd R only at the Session's position (POINTS' parity rule), so a point still to be
+    // read at an odd position below F is read at the even one before it.
+    const auto held = [&](std::int64_t at) {
+        return std::any_of(e.points.begin(), e.points.end(), [&](const pc::PointRef& p) { return p.position == at; });
+    };
+    std::int64_t u = std::clamp(D, H, F);
+    if (u % 2 != 0 && u != F && !held(u)) {
+        --u;
+    }
+    if (held(u)) {
+        return {.status = PointStatus::exists, .point = u};
+    }
+    const Resident chain = resident(last.session);
+    const auto kv = std::span<const std::int32_t>(e.tokens).first(static_cast<std::size_t>(F));
+    if (chain.busy || chain.last_used != last.admission || !std::ranges::equal(chain.ids(), kv)) {
+        return {.status = PointStatus::session_reused};
+    }
+    if (u < backend.point_reach(last.session)) {
+        return {.status = PointStatus::out_of_reach};
+    }
+    const pc::Chain c(store_->ns(), e.tokens);
+    std::optional<PointRead> read = read_point(backend, last.session, c, {.position = u, .kind = PointKind::render});
+    if (!read) {
+        if (warn_) {
+            warn_(
+                "prompt_cache_save_failed",
+                last.request + ": the host Tier is full; not stored: the render point at " + std::to_string(u));
+        }
+        return {.status = PointStatus::dropped};
+    }
+    std::vector<pc::NewObject> objects;
+    if (read->object) {
+        objects.push_back(std::move(*read->object));
+    }
+    const pc::Status st = store_->add_points(e.id, c, {read->ref}, std::move(objects));
+    if (st != pc::Status::ok) {
+        return {.status = PointStatus::stale};
+    }
+    return {.status = PointStatus::saved, .point = u};
 }
 
 std::optional<std::int32_t> PromptCache::resident(std::span<const std::int32_t> tokens, std::int32_t kv_tokens) const {

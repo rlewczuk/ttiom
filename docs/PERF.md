@@ -173,14 +173,14 @@ The TTFT, aggregate, KL, top-1 and NLL columns are `n/a` because only `speed` ra
 
 ### A-B-B-A runner (`abba`)
 
-`ttiom-eval abba --kind speed|batch-speed|quality [--rounds N] [--a K=V]… [--b K=V]… [--a-engine F] [--b-engine F] [--a-model-dir D] [--b-model-dir D]` plus the common options (`python/src/ttiom/eval/abba.py`) measures arm B against arm A on one kind:
+`ttiom-eval abba --kind speed|batch-speed|quality [--rounds N] [--a K=V]… [--b K=V]… [--a-arg ARG]… [--b-arg ARG]… [--a-engine F] [--b-engine F] [--a-model-dir D] [--b-model-dir D]` plus the common options (`python/src/ttiom/eval/abba.py`) measures arm B against arm A on one kind:
 
-- **Runs.** Round k runs slots 1–4 as A, B, B, A (default 2 rounds), each the kind's own code in process (`cli.run_kind`, shared with `matrix`) on one fresh engine: `<kind> --out <out>/r<k>-<slot>-<arm> --cold` with `speed --runs 1`, `batch-speed --sessions 32` or `quality --configs default`, the cell and common options passed through, the arm's `--engine` and `--model-dir` (default: the common ones), every common `--set`, then the arm's keys as `--set` (last, so they win). With neither `--a` nor `--b` the arms are equal: an A-A check. `--timeout` given applies to every engine job; omitted, each kind's own. Each run directory is an ordinary kind report, and the kinds' own `history.jsonl` lines stay.
+- **Runs.** Round k runs slots 1–4 as A, B, B, A (default 2 rounds), each the kind's own code in process (`cli.run_kind`, shared with `matrix`) on one fresh engine: `<kind> --out <out>/r<k>-<slot>-<arm> --cold` with `speed --runs 1`, `batch-speed --sessions 32` or `quality --configs default`, the cell and common options passed through, the arm's `--engine` and `--model-dir` (default: the common ones), every common `--set`, the arm's keys as `--set` (so they win), then the arm's `--a-arg`/`--b-arg` arguments at the end (a kind option of one arm: `--b-arg=--cache-mark=4000`). With neither `--a` nor `--b` the arms are equal: an A-A check. `--timeout` given applies to every engine job; omitted, each kind's own. Each run directory is an ordinary kind report, and the kinds' own `history.jsonl` lines stay.
 - **Metrics** (direction d: +1 higher is better, −1 lower): `speed` `decode_tok_s_median` and `prefill_tok_s` (+1); `batch-speed` `sessions-32` `aggregate_tok_s` (+1); `quality` `default` `kl` (−1) and `top1` (+1).
 - **Statistic.** Per round r = ((B₁ + B₂) ÷ (A₁ + A₂))^d (A₁ slot 1, B₁ slot 2, B₂ slot 3, A₂ slot 4); `gain` = median of the rounds' r − 1, positive when B is better; `noise` = the largest |X₁ − X₂| ÷ ((X₁ + X₂) ÷ 2) over both arms of every round; `beyond_noise` = |`gain`| > `noise`. Example: A 10.0, 10.2 and B 10.6, 10.5 give r = 21.1 ÷ 20.2 = 1.04455, `gain` +0.0446, `noise` 0.2 ÷ 10.1 = 0.0198, `beyond_noise` true. A metric missing or `null` in any run of a complete round has null statistics.
 - **A failed run** (`oom_killed`, `gate_timeout`, `error`, with its `failed.json`) ends the invocation: no later run starts, the report has the runs so far and statistics over complete rounds only, no `abba` history line, exit 1.
 - **Older builds.** A build whose `config` event lacks `moe.host_fill` (before the Host Cache fill) is served after `cache_loaded`, without waiting for `host_cache_loaded`. It has no cap key and no affinity-mask topology, so it runs only at `--cap-gib default --cores 16`; its telemetry fields are `n/a`. `speed`, `quality` and `batch-speed` (so `abba` over them) serve protocols 1 to 4, since they send only protocol 1's requests; the pre-Epic build `98dea9f` speaks 1. Every other kind requires protocol 4. A build without the SSD counters gets batch-speed's four SSD figures `n/a`, and one without the skip counters quality's skip shares 0.
-- **Report.** `summary.json`: the common header (from the first run's), `abba` {`kind`, `rounds`, `arms` {`A`, `B`: {`engine`, `model_dir`, `keys`}}, `cell`}, `runs` [{`round`, `slot`, `arm`, `out`, `status`, `reason`, `started`, `finished`, `metrics`, `telemetry` (the 21 fields; not for `quality`), `memory`, `machine`}] and `statistics` {metric: {`direction`, `ratios`, `gain`, `noise`, `beyond_noise`}}. `summary.md`: the runs in order with start time, load1 start→end, status, the metrics and (not for `quality`) the decode Hot / Host Cache / Offline rates, stall ms per step, prefill stall, demand read and queue means and SSD bytes per decode token by class; then one row per metric. One `history.jsonl` line, `kind` `abba`, headline per metric `gain`, `noise`, `beyond_noise`.
+- **Report.** `summary.json`: the common header (from the first run's), `abba` {`kind`, `rounds`, `arms` {`A`, `B`: {`engine`, `model_dir`, `keys`, `args`}}, `cell`}, `runs` [{`round`, `slot`, `arm`, `out`, `status`, `reason`, `started`, `finished`, `metrics`, `telemetry` (the 21 fields; not for `quality`), `memory`, `machine`}] and `statistics` {metric: {`direction`, `ratios`, `gain`, `noise`, `beyond_noise`}}. `summary.md`: the runs in order with start time, load1 start→end, status, the metrics and (not for `quality`) the decode Hot / Host Cache / Offline rates, stall ms per step, prefill stall, demand read and queue means and SSD bytes per decode token by class; then one row per metric. One `history.jsonl` line, `kind` `abba`, headline per metric `gain`, `noise`, `beyond_noise`.
 
 **Device run 2** (2026-11-22, an A-A check: `export TTIOM_TEST_LOCK_WAIT=1800 TTIOM_DEVICE_WAIT=1800; uv run --project python ttiom-eval abba --kind speed --rounds 1 --cap-gib 128 --cores 8`, ttiom `cb8d0d62fb74` clean, tt-metal `670c211f1e`, Model Directory `ds-41-flash-1017-pack2`). Each run started quiet (load1 < 16, io full avg60 < 5), but other Workers' Quickchecks arrived after the gate in both invocations (load1 at the end ≥ 16), so the spec's re-run was taken and both are recorded. A first attempt (`20261122-024527-abba`) ended `gate_timeout` before any engine, with four Quickchecks running.
 
@@ -247,7 +247,7 @@ uv run --project python ttiom-eval speed --timeout 1350 --cap-gib <64|default> -
     --set prefill.chunk_tokens=<R>
 ```
 
-For a longer prompt add `--prompt-tokens 32768`: the 32,768-id pair (`python/src/ttiom/eval/data/speed-prompt-32k.ids.json`), `005-SSD-STREAMING/LAYER-MAJOR-SWEEP`'s cell.
+For a longer prompt add `--prompt-tokens 32768`: the 32,768-id pair (`python/src/ttiom/eval/data/speed-prompt-32k.ids.json`), `005-SSD-STREAMING/LAYER-MAJOR-SWEEP`'s cell. `--cache-mark P` sends the prompt with one Prompt Cache mark at token position P (`cache.marks` [P]; `results.cache_mark`), a cut of its prefill there (§ Prompt Cache).
 
 Bound and ratio as in § Streaming prefill. IQ2_XS's compute-bound rate is run (r)'s at 4,096 and PREFILL-STREAM's run (1), 59.85, at 2,048; MXFP4's is prompt tokens ÷ (prefill wall − `stream_stall_ms`). TTFT is `prefill_ms` (the first sample adds < 0.1 s).
 
@@ -282,6 +282,118 @@ A Prefill Sweep (`prefill.sweep_tokens`, `docs/architecture.md` § 3.2) runs one
 - **Against § 10.7's Expected cells:** (f) 110.9 against ≈ 90–105 predicted, 588 and 777 slots against ≈ 589 and ≈ 777; the store costs 236 slots at 32,768 rows. `memory_ledger` shows "auto" at 32,768 in (f) and (g), the sweep's host entries 2.35 GB (`prefill_sweep`) and a Host Form scratch of 1.24 GB (at 32,768 rows), so against chunk 8,192's ledger ((e), (d′)) a Host Cache 2.23 GB smaller (3,190 against 3,309 MXFP4 records resident).
 - The default `step_timeout_ms` (120 s) held through (f)'s 295 s sweep.
 - Reports: `$TTIOM_DATA_DIR/eval/layer-major-sweep-run{e,f,dp,g,h}-20261125-*`.
+
+## Prompt Cache (`006-CACHE/PERF`)
+
+What the Prompt Cache (`docs/engine.md` § Prompt Cache) costs and saves on the device. Runs of 2026-11-29, one at a time, each with `--cap-gib 150 --cores 16 --cold` (`MemoryMax` 150 GiB: hardware row `16c-128`, whose MXFP4 values, chunk 2,048, sweep 8,192, no skip, are the default row's), `sessions` 1, `TTIOM_DEVICE_WAIT=1800`; build stamps per run below (all clean: `2f70965` and `5a48e68` are `main` with the Python tools of `006-CACHE/PERF` on top, before and after `006-CACHE/HOST-TIER-SPEED-COST`'s 1 GiB "auto" host Tier; `c86f9a4` is that Issue's branch, the same engine code as `5a48e68`), tt-metal `670c211f1e`, Model Directory `ds-41-flash-1017-pack2` (MXFP4 Host Form, on `nvme0n1`, `/v/data1`). Cache dirs on `nvme2n1` (`/v/data2`, `$TTIOM_TMP_DIR`'s drive, the same 660p model as the pack's drive; `packs` [] in the `reader` diag, as § Prompt Cache of `docs/engine.md` advises). Reports under `$TTIOM_DATA_DIR/eval/`. Load1 and I/O `full avg60` are start → end of each engine; an engine's own 16 cores take load1 to ≈ 15–17 by its end.
+
+### Restore cost (`ttiom-eval cache-restore`)
+
+`ttiom-eval cache-restore [--prompt-tokens N] [--repeats K] [--cache-dir D] [--keep-cache]` (`python/src/ttiom/eval/cache_restore.py`) prefills P0 (N = 100,000 token ids: BOS + the 32K speed pair's ids, repeated) cold in engine 1, then K times a 1,024-token side prompt Q (which takes P0's chain out of the one Session) and P0 + a distinct 64-id suffix: a host restore. The engine's clean exit flushes the store to D (`prompt_cache.ssd.dirs` [D, 16 GiB], `persist` true); before each of K fresh engines D's files are fsynced and dropped (`POSIX_FADV_DONTNEED`), and each restores P0 + a new suffix from the SSD Tier. `max_tokens` 1, temperature 0. Restore cost: `restore_ms` from the host Tier; from the SSD Tier the client's wall time from writing the request to its admission `progress` − `tokenize_ms` (the arrival lookup and prefetch come before `queue_ms`). `summary.json` `results` {`cold`, `host`, `ssd`, the medians, `host_ok` (≤ 500 ms), `ssd_ok` (≤ 1.5 s)}, `cache_dir` {`path`, `drive`, `mount`, `bytes`}.
+
+Command: `uv run --project python ttiom-eval cache-restore --timeout 5400 --cap-gib 150 --cores 16 --cold`; build stamp `5a48e68` (`937aa24` with this Issue's tools: the 1 GiB "auto" host Tier), report `20261129-122848-cache-restore` (39.9 min). Cold prefill of P0: 1,095.7 s (91.3 tok/s); its Entry stored 100,000 tokens. The host Tier ("auto") was 1 GiB (1,073,741,824 B) taken from the Host Cache, `source` `host_cache`; D held 372.4 MB after the run.
+
+| restore | Tier | matched / cached | `restore_ms` | wall ms | cost ms | drive bytes | suffix prefill s | load1, io avg60 start → end |
+|---|---|---|---|---|---|---|---|---|
+| host 1 | host | 100,000 / 100,000 | 64.9 | 74.1 | 64.9 | 0 | 24.3 | engine 1: 0.29 → 16.29, 0.08 → 3.95 |
+| host 2 | host | 100,000 / 100,000 | 64.9 | 73.9 | 64.9 | 0 | 23.2 | |
+| host 3 | host | 100,000 / 100,000 | 64.8 | 74.1 | 64.8 | 0 | 21.7 | |
+| SSD 1 | ssd | 100,000 / 100,000 | 316.0 | 364.2 | 364.2 | 284,938,240 | 23.1 | 9.95 → 6.72, 2.39 → 50.63 |
+| SSD 2 | ssd | 100,000 / 100,000 | 296.5 | 343.3 | 343.3 | 284,938,240 | 23.3 | 0.57 → 5.43, 4.17 → 49.98 |
+| SSD 3 | ssd | 100,000 / 100,000 | 296.5 | 342.6 | 342.6 | 284,938,240 | 20.4 | 0.57 → 4.47, 4.11 → 52.21 |
+| **median** | | | | | **host 64.9** (≤ 500), **SSD 343.3** (≤ 1,500) | | | |
+
+- A host restore of 100K tokens copies ≈ 325 MB in 65 ms: 5.0 GB/s, near the 6.5 GB/s measured for tiled PCIe writes on this link; `queue_ms` 0, `tokenize_ms` 0 (token ids). The host Tier's size (1 GiB here, 2 GiB at `2f70965`: 65.0 ms, `20261129-034922-cache-restore`) does not change it.
+- An SSD restore is the drive's: 285 MB at ≈ 0.8 GB/s wall (≈ 1.0 GB/s after the ≈ 65 ms upload), under the 660p's 1.29 GB/s calibrated pack rate. The client sees 46–48 ms more than `restore_ms` (the arrival lookup and prefetch). At `2f70965`: 287–303 MB, median 364.9 ms.
+- A restore turns 1,096 s of prefill into 0.07–0.36 s plus the suffix's 20–24 s (64 tokens at 100K context, MXFP4).
+- The SSD engines' end I/O pressure (≈ 50) is their own startup fill of the Host Cache, before the restore. Engine 1 ends at load1 16.29: its own 18-minute prefill on 16 cores, no other job.
+
+### No slowdown (`abba`, cache off as A)
+
+`ttiom-eval abba --kind speed --cap-gib 150 --cores 16 --cold --a prompt_cache.host.mib=0` (B: the defaults, no `prompt_cache` key: host Tier "auto"), and the same with `--b 'prompt_cache.ssd.dirs=[{"path":"/v/data2/tmp/ttiom-eval-cache/abba-ssd","max_gib":16}]' --b prompt_cache.ssd.persist=false` (host + SSD; `persist` false so every B prompt is cold; one 8,448-token Entry, ≤ 33 MB, written per B run). 2 rounds, 8,192-token speed prompt. Build stamp `c86f9a4` (`006-CACHE/HOST-TIER-SPEED-COST`'s branch, whose engine code is the merged `937aa24`'s: the "auto" host Tier takes 1 GiB from the Host Cache, B's `ready.prompt_cache.host` 1,073,741,824 B, source `host_cache`, Host Cache slots 8,241 → 8,184); these are that Issue's runs, with the same commands, taken here.
+
+| cell, report | run | decode tok/s | prefill tok/s | Offline rate (decode) | load1 start → end | io avg60 start → end |
+|---|---|---|---|---|---|---|
+| host, `20261129-095131-abba` | r1-1-A | 3.251 | 95.60 | 0.0555 | 9.32 → 15.14 | 3.71 → 5.83 |
+| | r1-2-B | 3.334 | 96.58 | 0.0538 | 9.18 → 15.38 | 3.54 → 5.98 |
+| | r1-3-B | 3.457 | 96.61 | 0.0503 | 9.32 → 14.98 | 3.62 → 6.35 |
+| | r1-4-A | 3.446 | 96.19 | 0.0505 | 9.27 → 15.09 | 3.85 → 6.24 |
+| | r2-1-A | 3.515 | 95.53 | 0.0488 | 9.14 → 15.64 | 3.78 → 6.29 |
+| | r2-2-B | 3.250 | 95.43 | 0.0545 | 9.63 → 15.67 | 3.81 → 5.92 |
+| | r2-3-B | 3.347 | 95.78 | 0.0525 | 9.50 → 15.61 | 3.59 → 6.11 |
+| | r2-4-A | 3.438 | 96.88 | 0.0504 | 9.46 → 15.11 | 3.70 → 6.37 |
+| host + SSD, `20261129-112745-abba` | r1-1-A | 3.432 | 96.61 | 0.0498 | 8.06 → 15.31 | 2.96 → 6.26 |
+| | r1-2-B | 3.437 | 95.84 | 0.0507 | 9.28 → 15.64 | 3.80 → 6.22 |
+| | r1-3-B | 3.416 | 96.51 | 0.0508 | 9.48 → 15.08 | 3.77 → 6.25 |
+| | r1-4-A | 3.426 | 96.64 | 0.0515 | 9.14 → 15.24 | 3.79 → 6.27 |
+| | r2-1-A | 3.428 | 96.32 | 0.0503 | 9.24 → 14.88 | 3.68 → 6.13 |
+| | r2-2-B | 3.317 | 96.37 | 0.0546 | 9.02 → 15.77 | 3.72 → 5.97 |
+| | r2-3-B | 3.264 | 95.78 | 0.0535 | 9.55 → 15.35 | 3.62 → 6.05 |
+| | r2-4-A | 3.366 | 96.16 | 0.0537 | 9.30 → 15.39 | 3.67 → 5.99 |
+| host + SSD, the first invocation, `20261129-103918-abba` | r1-1-A | 3.436 | 97.51 | 0.0500 | 9.15 → 15.10 | 3.74 → 6.22 |
+| | r1-2-B | 3.262 | 94.44 | 0.0525 | 9.15 → 15.19 | 3.77 → 6.05 |
+| | r1-3-B | 3.344 | 96.33 | 0.0516 | 9.20 → 15.16 | 3.67 → 6.20 |
+| | r1-4-A | 3.459 | 96.24 | 0.0500 | 9.18 → 15.61 | 3.76 → 6.30 |
+| | r2-1-A | 3.267 | 95.54 | 0.0532 | 9.46 → 15.62 | 3.82 → 6.14 |
+| | r2-2-B | 3.313 | 95.72 | 0.0521 | 9.46 → 15.51 | 3.72 → 6.11 |
+| | r2-3-B | 3.336 | 95.24 | 0.0523 | 9.40 → 15.52 | 3.71 → 6.22 |
+| | r2-4-A | 3.462 | 95.22 | 0.0494 | 9.41 → 15.32 | 3.77 → 6.17 |
+
+| cell | decode `gain` (noise) | prefill `gain` (noise) | bound ≥ −0.02 |
+|---|---|---|---|
+| host | −0.0185 (0.0582) | +0.0005 (0.0140) | met, both |
+| host + SSD | −0.0160 (0.0182) | −0.0032 (0.0069) | met, both |
+| host + SSD, first invocation | −0.0269 (0.0578) | −0.0072 (0.0197) | decode missed, within its noise |
+
+- The cost left is the Host Cache's: at this cap "auto" has no ledger slack, so it takes 1 GiB from the Host Cache, 57 of 8,224 Host Variants Offline (≈ 1 % decode, ≈ 0.7 % cold prefill per GiB, `docs/engine.md` `prompt_cache.host.mib`). The cache's own work per request: `save_ms` ≈ 8 ms, `snapshot_ms` 0.
+- At `2f70965` (4 GiB taken, 2 GiB with SSD dirs) the host cell missed: decode −0.0390 (0.0114), prefill −0.0286 (0.0148), `20261129-042906-abba`; host + SSD +0.0115 (0.0440) / −0.0161 (0.0306), `20261129-071856-abba`. Captured and fixed as `006-CACHE/HOST-TIER-SPEED-COST`.
+- The host + SSD cell's first invocation at 1 GiB ended every run at load1 < 16 and missed on decode by 0.007, inside its 0.058 noise (one B run at 3.262, round 1); the second, with 3× less noise, meets the bound. Both prefill gains meet it.
+
+### Mark cut (`speed --cache-mark`, cache on in both arms)
+
+`ttiom-eval abba --kind speed --rounds 1 --cap-gib 150 --cores 16 --b-arg=--cache-mark=4000`, and the same with `--set host.form=iq2_xs --set prefill.chunk_tokens=4096 --set prefill.sweep_tokens=4096 --set prefill.layer_skip=true` (the default row's IQ2_XS values). A mark at 4,000 of the 8,192-token prompt is out of the ring's reach of its call's end, so it cuts the prefill there. Cost per cut = B's prefill s − A's (means of the round; prefill s = `prompt_tokens` ÷ `prefill_tok_s`).
+
+| cell, build, report | run | prefill calls | prefill s | prefill tok/s | stream GB | decode tok/s | load1 start → end | io avg60 start → end |
+|---|---|---|---|---|---|---|---|---|
+| MXFP4 (defaults), `5a48e68`, `20261129-130843-abba` | r1-1-A | 1 | 87.51 | 93.62 | 114.2 | 3.285 | 0.36 → 15.04 | 4.30 → 5.98 |
+| | r1-2-B | 2 | 158.89 | 51.56 | 218.9 | 3.385 | 9.18 → 16.16 | 3.63 → 3.10 |
+| | r1-3-B | 2 | 159.01 | 51.52 | 218.9 | 3.360 | 9.79 → 15.66 | 1.88 → 3.01 |
+| | r1-4-A | 1 | 87.51 | 93.61 | 114.2 | 3.389 | 15.66 → 14.74 | 3.01 → 6.06 |
+| MXFP4, `2f70965` (4 GiB host Tier), `20261129-080706-abba` | r1-1-A | 1 | 87.39 | 93.74 | 117.4 | 3.329 | 7.93 → 15.55 | 3.13 → 5.86 |
+| | r1-2-B | 2 | 161.76 | 50.64 | 225.1 | 3.270 | 9.42 → 16.39 | 3.55 → 2.96 |
+| | r1-3-B | 2 | 159.31 | 51.42 | 225.1 | 3.278 | 9.93 → 16.50 | 1.79 → 3.08 |
+| | r1-4-A | 1 | 88.13 | 92.95 | 117.4 | 3.374 | 10.00 → 15.07 | 1.80 → 5.85 |
+| MXFP4, `2f70965`, the first invocation, `20261129-060808-abba` | r1-1-A | 1 | 87.34 | 93.80 | 117.4 | 3.344 | 11.18 → 15.73 | 4.36 → 5.77 |
+| | r1-2-B | 2 | 161.79 | 50.63 | 225.1 | 3.315 | 9.53 → 15.97 | 3.50 → 2.92 |
+| | r1-3-B | 2 | 160.03 | 51.19 | 225.1 | 3.269 | 15.97 → 16.40 | 2.92 → 3.00 |
+| | r1-4-A | 1 | 88.38 | 92.69 | 117.4 | 3.305 | 9.94 → 15.62 | 1.75 → 5.68 |
+| IQ2_XS + layer skip, `2f70965`, `20261129-063358-abba` | r1-1-A | 2 | 47.20 | 173.58 | 0 | 9.859 | 13.22 → 12.79 | 4.97 → 20.68 |
+| | r1-2-B | 3 | 67.25 | 121.81 | 0 | 9.804 | 2.84 → 12.45 | 4.62 → 15.03 |
+| | r1-3-B | 3 | 67.28 | 121.76 | 0 | 9.841 | 2.77 → 11.35 | 3.36 → 15.01 |
+| | r1-4-A | 2 | 47.26 | 173.34 | 0 | 9.923 | 2.52 → 11.82 | 3.35 → 20.87 |
+
+| cell | prefill `gain` (noise) | cost per cut | decode `gain` (noise) |
+|---|---|---|---|
+| MXFP4 (defaults), `5a48e68` | −0.4494 (0.0007) | **71.4 s** | +0.0108 (0.0312) |
+| MXFP4, `2f70965`: two invocations | −0.4533 (0.0152); −0.4540 (0.0119) | 72.8 s; 73.0 s | −0.0231 (0.0132); −0.0097 (0.0142) |
+| IQ2_XS + layer skip, `2f70965` | −0.2979 (0.0014) | **20.0 s** | −0.0070 (0.0064) |
+
+- The MXFP4 cell's B runs end at load1 15.7–16.5 in all three invocations (one run at 16.16 in `5a48e68`'s, both at 16.4–16.5 in `2f70965`'s second): their own 159–162 s prefill on 16 cores, as the cell's A runs reach 14.7–15.7 with half of it; the invocations agree within 2.5 % on the cost per cut, so the last one is taken and not re-run.
+- MXFP4 (defaults): the cut splits the prompt's one 8,192-row Prefill Sweep into two calls, and each reads the Offline set: 114.2 → 218.9 GB streamed at 1 GiB of host Tier (117.4 → 225.1 GB at 4 GiB), so a cut costs one more sweep's reads.
+- IQ2_XS with the layer skip: everything is resident (0 GB streamed), so the host Tier's size does not enter; the cut makes the first chunk end at 4,000, before 8,192 − 2,414, where it ran all layers: `prefill_skipped_rows` 4,096 → 0.
+
+### Cache off is the old path (Reproducible Mode)
+
+`ttiom-eval speed --cap-gib 150 --cores 16 --cold --set reproducible=true` with the base build (`--engine`, `main` at `7513d2c`, before 006-CACHE's first merge, built in a scratch worktree), with this build, and with this build `--set prompt_cache.reproducible=true` (the cache on: a cold miss, `ready.prompt_cache.host` 4 GiB from the Host Cache, warning `prompt_cache_reproducible`).
+
+| build | report | prefill tok/s | decode tok/s | load1 start → end | io avg60 start → end |
+|---|---|---|---|---|---|
+| `7513d2c` | `20261129-065431-speed` | 97.2 | 1.46 | 2.14 → 16.31 | 3.45 → 3.69 |
+| `2f70965` | `20261129-070312-speed` | 96.0 | 1.46 | 9.22 → 16.42 | 2.24 → 3.67 |
+| `2f70965`, `prompt_cache.reproducible=true` | `20261129-071054-speed` | 94.5 | 1.37 | 9.95 → 16.53 | 2.22 → 3.57 |
+
+- The 257 generated token ids of the three runs are equal.
+- Run at `2f70965`, not repeated at `5a48e68`: `006-CACHE/HOST-TIER-SPEED-COST` changes only how much of the Host Cache the "auto" host Tier takes (4 → 1 GiB); the third run already took 4 GiB that the first two keep, with equal ids, and its cold miss reads nothing from the Tier.
 
 ## 32 Sessions (`ttiom-eval batch-speed`)
 

@@ -55,6 +55,12 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--ids", metavar="FILE", type=Path, help="the prompt's ids file (default: the --prompt-tokens pair's)"
     )
+    parser.add_argument(
+        "--cache-mark",
+        metavar="P",
+        type=int,
+        help="send the prompt with one Prompt Cache mark at token position P, 1 <= P < its length",
+    )
 
 
 def prompt_files(args: argparse.Namespace) -> tuple[Path, Path]:
@@ -158,12 +164,21 @@ def run(args: argparse.Namespace) -> int:
     tokens = prompt.read_prompt(prompt_files(args)[1])
     if args.fake:
         tokens = fake_ids(tokens)
+    mark = args.cache_mark
+    if mark is not None and not 1 <= mark < len(tokens):
+        raise ValueError(f"--cache-mark {mark}: not in 1..{len(tokens) - 1}")
+    cache = None if mark is None else {"marks": [mark]}  # a tokens prompt: boundary b is position b
     out = session.out / "default"
     per_run, config = [], None
     for n in range(1, args.runs + 1):
         with session.engine("default") as r:
             gen = r.engine.generate(
-                tokens=tokens, temperature=0, max_tokens=MAX_TOKENS, ignore_eos=True, timeout=r.left()
+                tokens=tokens,
+                temperature=0,
+                max_tokens=MAX_TOKENS,
+                ignore_eos=True,
+                cache=cache,
+                timeout=r.left(),
             )
             for _ in gen:
                 if r.left() <= 0:
@@ -191,6 +206,7 @@ def run(args: argparse.Namespace) -> int:
     results["breakdown"] = _breakdown_median([p["breakdown"] for p in per_run])
     results["telemetry"] = telemetry.median([p["telemetry"] for p in per_run])
     results["per_run"] = per_run
+    results["cache_mark"] = mark
     configs = [{"name": "default", "config": config, "results": results}]
     headline = {k: results[k] for k in ("prefill_tok_s", "decode_tok_s_median")}
     columns = [(f"run {n}", p["telemetry"]) for n, p in enumerate(per_run, 1)] + [("median", results["telemetry"])]

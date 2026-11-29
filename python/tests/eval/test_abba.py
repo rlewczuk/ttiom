@@ -112,6 +112,16 @@ def test_plan_argvs_of_each_arm(tmp_path):
     assert cli.parser().parse_args(a.argv).timeout == cli.COMMANDS["speed"].timeout_s
 
 
+def test_plan_arm_args_go_last_and_only_on_their_arm(tmp_path):
+    p = _plan(tmp_path, "--kind", "speed", "--set", "x=1", "--b", "b.k=2", "--b-arg=--cache-mark=2000", "--a-arg=-v")
+    for r in p:
+        if r.arm == "B":
+            assert r.argv[-3:] == ["--set", "b.k=2", "--cache-mark=2000"]
+            assert cli.parser().parse_args(r.argv).cache_mark == 2000
+        else:
+            assert r.argv[-1] == "-v" and "--cache-mark=2000" not in r.argv
+
+
 @pytest.mark.parametrize(
     ("kind", "option"),
     [("speed", ["--runs", "1"]), ("batch-speed", ["--sessions", "32"]), ("quality", ["--configs", "default"])],

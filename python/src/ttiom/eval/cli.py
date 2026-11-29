@@ -11,7 +11,19 @@ from pathlib import Path
 
 from ttiom import paths
 from ttiom.client import EngineError, RequestError
-from ttiom.eval import abba, batch, constrained_speed, hygiene, matrix, quality, repro, scope, server_speed, speed
+from ttiom.eval import (
+    abba,
+    batch,
+    cache_restore,
+    constrained_speed,
+    hygiene,
+    matrix,
+    quality,
+    repro,
+    scope,
+    server_speed,
+    speed,
+)
 from ttiom.eval.runs import RunError
 
 
@@ -146,6 +158,12 @@ COMMANDS: dict[str, Command] = {
         constrained_speed.add_arguments,
         constrained_speed.run,
         2400,
+    ),
+    "cache-restore": Command(
+        "the Prompt Cache's restore cost of a 100K-token prefix from the host Tier and, in fresh engines, the SSD Tier",
+        cache_restore.add_arguments,
+        cache_restore.run,
+        5400,
     ),
     "batch-quality": Command(
         "the Teacher's segments scored at sessions=1, and at sessions=32 idle and while 31 requests generate",

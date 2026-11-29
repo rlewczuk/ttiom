@@ -570,7 +570,8 @@ class Engine:
 class Generation:
     """Iterating yields Token as they arrive and stops after the final; .final is the final event, .tokens the
     tokens seen so far. Raises RequestError or EngineError as Engine.complete does. .arrivals (one per token) and
-    .final_at are the time.monotonic() at which the client's stdout reader read each line, whenever it is iterated."""
+    .final_at are the time.monotonic() at which the client's stdout reader read each line, whenever it is iterated;
+    .progress holds the request's progress events as (that stamp, the event)."""
 
     def __init__(self, engine: Engine, request: _Request, timeout: float | None):
         self._engine = engine
@@ -581,6 +582,7 @@ class Generation:
         self.final: dict | None = None
         self.arrivals: list[float] = []
         self.final_at: float | None = None
+        self.progress: list[tuple[float, dict]] = []
 
     def _next(self, deadline: float | None) -> Token | None:
         if self.final is not None:
@@ -593,7 +595,9 @@ class Generation:
                 self.tokens.append(token)
                 self.arrivals.append(at)
                 return token
-            if kind == "final":
+            if kind == "progress":
+                self.progress.append((at, event))
+            elif kind == "final":
                 self.final = event
                 self.final_at = at
                 self._engine._check_final(event, deadline)

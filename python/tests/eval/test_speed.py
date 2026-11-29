@@ -76,7 +76,7 @@ def test_report_tree_and_history(one):
     assert set(COMMON) <= set(summary) and summary["kind"] == "speed"
     [c] = summary["configs"]
     assert c["name"] == "default" and c["config"]["placement.profile.shipped_only"] is True
-    assert list(c["results"]) == [*RESULTS, "breakdown", "telemetry", "per_run"]
+    assert list(c["results"]) == [*RESULTS, "breakdown", "telemetry", "per_run", "cache_mark"]
     [line] = (tmp / "data" / "eval" / "history.jsonl").read_text().splitlines()
     h = json.loads(line)
     assert h["kind"] == "speed"
@@ -208,3 +208,22 @@ def test_run_breakdown_leaves_out_demand_ms_p50_and_uploading():
         "prefill": {"total_ms": 8.0, "demand_read_ms": 2.0},
         "decode": {"total_ms": 2.0, "demand_read_ms": 0.5},
     }
+
+
+def test_cache_mark_is_sent_and_cuts_the_prefill(engine_bin, tmp_path, one):
+    code, out = _speed(engine_bin, tmp_path, "--cache-mark", "2000")
+    assert code == 0
+    assert json.loads((out / "summary.json").read_text())["configs"][0]["results"]["cache_mark"] == 2000
+    stderr = [json.loads(line) for line in (out / "default" / "engine.stderr.jsonl").read_text().splitlines()]
+    [diag] = [e for e in stderr if e.get("type") == "diag" and "cache" in e]
+    assert [2000, "mark"] in diag["cache"]["points"]
+    [final] = [e for e in _events(out) if e["type"] == "final"]
+    [unmarked] = [e for e in _events(one[1]) if e["type"] == "final"]
+    assert one[2]["configs"][0]["results"]["cache_mark"] is None
+    assert final["timings"]["breakdown"]["prefill"]["steps"] > unmarked["timings"]["breakdown"]["prefill"]["steps"]
+
+
+@pytest.mark.parametrize("mark", ["0", "8192"])
+def test_cache_mark_outside_the_prompt_is_exit_1(engine_bin, tmp_path, mark):
+    code, _ = _speed(engine_bin, tmp_path, "--cache-mark", mark)
+    assert code == 1

@@ -222,3 +222,16 @@ def test_cache_is_sent(engine):
     assert "cache.bogus" in caught.value.final["error"]["message"]
     done = engine.complete(parts=["Hello"], max_tokens=4, cache={"entry": "e", "history_end": 1}, timeout=T)
     assert done.final["finish_reason"] in ("stop", "length")
+
+
+def test_generation_keeps_stamped_progress_events(engine):
+    # A 1,024-token prompt (over prompt_cache.min_tokens): its admission progress carries the lookup.
+    ids = [3 + (i * 7919) % 256 for i in range(1024)]
+    generation = engine.generate(tokens=ids, max_tokens=2, temperature=0, timeout=T)
+    list(generation)
+    assert generation.progress, "no progress kept"
+    at, first = generation.progress[0]
+    assert first["type"] == "progress" and first["id"] == generation.id
+    assert {"matched_tokens", "cached_tokens", "restore_ms"} <= first["cache"].keys()
+    assert at <= generation.arrivals[0]
+    assert generation.progress[-1][1]["prefilled"] == 1024

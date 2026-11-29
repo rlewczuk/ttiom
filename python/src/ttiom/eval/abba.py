@@ -69,6 +69,13 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
             default=[],
             help=f"an engine key of arm {up}, after the common --set ones (repeatable)",
         )
+        parser.add_argument(
+            f"--{arm}-arg",
+            metavar="ARG",
+            action="append",
+            default=[],
+            help=f"an argument of arm {up}'s kind, at the end of its argv (repeatable; --{arm}-arg=--opt=V)",
+        )
         parser.add_argument(f"--{arm}-engine", metavar="FILE", type=Path, help=f"arm {up}'s engine (default: --engine)")
         parser.add_argument(
             f"--{arm}-model-dir", metavar="DIR", type=Path, help=f"arm {up}'s Model Directory (default: --model-dir)"
@@ -85,7 +92,8 @@ class Planned:
 
 
 def arms(args: argparse.Namespace) -> dict:
-    """{A, B: {engine, model_dir, keys}}: each arm's engine and Model Directory (else the common ones) and keys."""
+    """{A, B: {engine, model_dir, keys, args}}: each arm's engine and Model Directory (else the common ones), keys and
+    kind arguments."""
 
     def arm(a: str) -> dict:
         engine = getattr(args, f"{a}_engine") or args.engine
@@ -94,6 +102,7 @@ def arms(args: argparse.Namespace) -> dict:
             "engine": None if engine is None else str(engine),
             "model_dir": None if model_dir is None else str(model_dir),
             "keys": list(getattr(args, a)),
+            "args": list(getattr(args, f"{a}_arg")),
         }
 
     return {"A": arm("a"), "B": arm("b")}
@@ -101,7 +110,7 @@ def arms(args: argparse.Namespace) -> dict:
 
 def plan(args: argparse.Namespace, out: Path) -> list[Planned]:
     """The runs in order, each with its kind's argv: --cold and the kind option, the cell and common options, the arm's
-    engine and Model Directory, every common --set, then the arm's keys (last, so they win)."""
+    engine and Model Directory, every common --set, the arm's keys (so they win), then the arm's kind arguments."""
     common = []
     if args.cap_gib is not None:
         common += ["--cap-gib", str(args.cap_gib)]
@@ -125,6 +134,7 @@ def plan(args: argparse.Namespace, out: Path) -> list[Planned]:
                 argv += ["--model-dir", a["model_dir"]]
             for kv in [*args.set, *a["keys"]]:
                 argv += ["--set", kv]
+            argv += a["args"]
             runs.append(Planned(k, slot, arm, name, argv))
     return runs
 
@@ -287,7 +297,7 @@ def run(args: argparse.Namespace) -> int:
     for name, a in summary["abba"]["arms"].items():
         md.append(
             f"- arm {name}: engine {a['engine'] or 'build/ttiom'}, model {a['model_dir'] or 'default'}, "
-            f"keys {' '.join(a['keys']) or 'none'}"
+            f"keys {' '.join(a['keys']) or 'none'}, args {' '.join(a['args']) or 'none'}"
         )
     md += [f"- cell: cap {cap}, cores {args.cores}", "", "Runs:", "", *_runs_table(args.kind, entries)]
     md += ["", "Statistics (positive gain: B is better):", "", *_statistics_table(statistics_)]

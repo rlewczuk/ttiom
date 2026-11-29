@@ -5,6 +5,8 @@ the speed arithmetic on hand-made timestamps, and both reports --fake against bu
 import argparse
 import hashlib
 import json
+import threading
+import time
 from collections import Counter
 
 import pytest
@@ -281,6 +283,36 @@ def test_batch_speed_tokens(engine_bin, tmp_path):
     for bad in ("0", "x"):
         assert cli.main(["batch-speed", "--fake", "--tokens", bad]) == 2
     assert eight["sessions"] == 8
+
+
+def test_batch_speed_window_ignores_client_thread_lag(engine_bin, tmp_path, monkeypatch):
+    """Under CPU contention a client thread wakes late. Session 0's first token is read 50 ms late here: W is still
+    the engine's. And every request is written from the caller's thread before any token is read: a thread per
+    request let one write land tens of ms after the others, starting its session after the others' last tokens."""
+    from ttiom.client import Engine, Generation
+
+    caller, seen = threading.get_ident(), []
+    write, next_ = Engine._write, Generation.__next__
+
+    def logged_write(self, message):
+        seen.append(("write", threading.get_ident()))
+        write(self, message)
+
+    def lagging(self):
+        if self.id == "s0" and ("next", "s0") not in seen:
+            time.sleep(0.05)
+        seen.append(("next", self.id))
+        return next_(self)
+
+    monkeypatch.setattr(Engine, "_write", logged_write)
+    monkeypatch.setattr(Generation, "__next__", lagging)
+    out = tmp_path / "out"
+    argv = ["batch-speed", "--fake", "--engine", str(engine_bin), "--out", str(out), "--set", "fake.step_ms=1"]
+    assert _cli(tmp_path, [*argv, "--sessions", "8", "--tokens", "16"]) == 0
+    first_next = seen.index(next(e for e in seen if e[0] == "next"))
+    assert seen[:first_next] == [("write", caller)] * 8
+    [c] = json.loads((out / "summary.json").read_text())["configs"]
+    assert min(c["results"]["per_session"]["window_tokens"]) >= batch.min_window_tokens(16)
 
 
 def test_batch_speed_on_a_protocol_1_build(tmp_path):

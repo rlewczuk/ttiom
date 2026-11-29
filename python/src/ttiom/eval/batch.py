@@ -80,7 +80,7 @@ def read_prompts(path: Path = PROMPTS, ids_path: Path = prompt.IDS) -> list[list
 @dataclasses.dataclass
 class Timeline:
     """One request as the client saw it, in time.monotonic() seconds: its write, each token's arrival and `ms`, and
-    its final's arrival."""
+    its final's arrival; the arrivals are the client's stdout reader's stamps (Generation.arrivals, final_at)."""
 
     written: float
     arrivals: list[float]
@@ -194,36 +194,19 @@ def stream_figures(finals: list[dict], rate_bps: float | None) -> dict:
 # --- concurrent requests
 
 
-def _threads(target, count: int) -> None:
-    """target(k) for k in 0..count-1, one thread each, all joined; the first exception is raised."""
-    errors = []
-
-    def body(k: int) -> None:
-        try:
-            target(k)
-        except BaseException as e:  # noqa: BLE001 -- re-raised below, in the caller's thread
-            errors.append(e)
-
-    threads = [threading.Thread(target=body, args=(k,), name=f"batch-{k}") for k in range(count)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    if errors:
-        raise errors[0]
-
-
 def timed_generations(run, requests: list[dict]) -> list[Timeline]:
-    """Every request written at once, one thread each, which stamps each token as the client yields it."""
-    out: list[Timeline | None] = [None] * len(requests)
-
-    def one(k: int) -> None:
+    """Every request written back to back from this thread, then each drained in turn. Tokens are stamped as the
+    client's stdout reader reads their lines, so neither side depends on when a client thread wakes: with a thread per
+    request, one write could land tens of ms after the others under load, and its session started late."""
+    started = []
+    for request in requests:
         written = time.monotonic()
-        gen = run.engine.generate(**requests[k], timeout=run.left())
-        arrivals = [time.monotonic() for _ in gen]
-        out[k] = Timeline(written, arrivals, [t.ms for t in gen.tokens], time.monotonic(), gen.final)
-
-    _threads(one, len(requests))
+        started.append((written, run.engine.generate(**request, timeout=run.left())))
+    out = []
+    for written, gen in started:
+        for _ in gen:
+            pass
+        out.append(Timeline(written, gen.arrivals, [t.ms for t in gen.tokens], gen.final_at, gen.final))
     return out
 
 

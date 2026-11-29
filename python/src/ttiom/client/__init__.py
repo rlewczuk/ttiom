@@ -290,6 +290,7 @@ class Engine:
 
     def _read_stdout(self) -> None:
         for line in self._proc.stdout:
+            at = time.monotonic()  # one thread, so the stamps follow stdout's line order
             event = self._parse(line)
             with self._cond:
                 request = self._requests.get(event.get("id")) if isinstance(event.get("id"), str) else None
@@ -298,7 +299,7 @@ class Engine:
                 if request is None or request.abandoned:
                     self.events.append(event)
                     continue
-            request.queue.put(event)
+            request.queue.put((at, event))
         # stdout's EOF: the process (and whatever holds its stdout) has ended. The stderr reader ends first, so
         # that EngineError.events end with the fatal line.
         self._err_reader.join()
@@ -307,7 +308,7 @@ class Engine:
             self._returncode = code
             self._exited = True
             for request in self._requests.values():
-                request.queue.put(_EXIT)
+                request.queue.put((None, _EXIT))
             self._requests.clear()
             self._cond.notify_all()
 
@@ -395,14 +396,18 @@ class Engine:
 
     def _next_event(self, request: _Request, deadline: float | None):
         """The request's next stdout event; raises TimeoutError, or EngineError once the process has ended."""
+        return self._next_stamped(request, deadline)[1]
+
+    def _next_stamped(self, request: _Request, deadline: float | None) -> tuple[float, dict]:
+        """_next_event with the time.monotonic() at which the stdout reader read its line."""
         try:
-            event = request.queue.get(timeout=_left(deadline))
+            at, event = request.queue.get(timeout=_left(deadline))
         except queue.Empty:
             raise TimeoutError(f"request {request.id}: no event in time") from None
         if event is _EXIT:
-            request.queue.put(_EXIT)  # for a later call on the same request
+            request.queue.put((None, _EXIT))  # for a later call on the same request
             raise self._engine_error(deadline)
-        return event
+        return at, event
 
     def _check_final(self, final: dict, deadline: float | None) -> None:
         if final.get("finish_reason") != "error":
@@ -510,7 +515,7 @@ class Engine:
             request.abandoned = True
             while True:  # events already routed to it
                 try:
-                    event = request.queue.get_nowait()
+                    _, event = request.queue.get_nowait()
                 except queue.Empty:
                     break
                 if event is not _EXIT:
@@ -564,7 +569,8 @@ class Engine:
 
 class Generation:
     """Iterating yields Token as they arrive and stops after the final; .final is the final event, .tokens the
-    tokens seen so far. Raises RequestError or EngineError as Engine.complete does."""
+    tokens seen so far. Raises RequestError or EngineError as Engine.complete does. .arrivals (one per token) and
+    .final_at are the time.monotonic() at which the client's stdout reader read each line, whenever it is iterated."""
 
     def __init__(self, engine: Engine, request: _Request, timeout: float | None):
         self._engine = engine
@@ -573,19 +579,23 @@ class Generation:
         self.id = request.id
         self.tokens: list[Token] = []
         self.final: dict | None = None
+        self.arrivals: list[float] = []
+        self.final_at: float | None = None
 
     def _next(self, deadline: float | None) -> Token | None:
         if self.final is not None:
             return None
         while True:
-            event = self._engine._next_event(self._request, deadline)
+            at, event = self._engine._next_stamped(self._request, deadline)
             kind = event.get("type")
             if kind == "token":
                 token = Token(event["token"], event["text"], event["ms"], event.get("special") is True)
                 self.tokens.append(token)
+                self.arrivals.append(at)
                 return token
             if kind == "final":
                 self.final = event
+                self.final_at = at
                 self._engine._check_final(event, deadline)
                 return None
 

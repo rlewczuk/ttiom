@@ -7,6 +7,7 @@ import json
 import os
 import signal
 import subprocess
+import time
 
 import pytest
 
@@ -88,6 +89,17 @@ def test_generate_iterates_tokens_then_final(engine, raw):
     assert all(t.ms >= 0 for t in tokens)
     assert generation.tokens == tokens and generation.final["id"] == generation.id
     assert list(generation) == []
+
+
+def test_generation_stamps_are_the_readers_not_the_iterations(engine):
+    a = engine.generate(**PROMPT, timeout=T)
+    engine.complete(**PROMPT, timeout=T)  # one session: every line of a's precedes b's
+    t = time.monotonic()
+    list(a)
+    assert len(a.arrivals) == len(a.tokens) > 0
+    assert a.arrivals == sorted(a.arrivals)
+    assert a.arrivals[-1] <= a.final_at <= t
+    assert "at" not in a.final and all(isinstance(v, (int, float)) for v in a.arrivals)
 
 
 def test_three_requests_get_only_their_own_events(engine):

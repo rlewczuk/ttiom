@@ -101,14 +101,10 @@ struct PromptCacheLedger {
 // prompt_cache.host.mib at step memory, after resolve_sweep (`in` with its sweep and scratch, `without` its split): a
 // set N (`mib`) is N MiB, `set`, its failed split LedgerFailure; "auto" (nullopt) takes the slack, `without`'s Host
 // Cache less its region: ⌊(slack − 1 GiB) / MiB⌋ MiB, `slack`, when the slack is at least the fallback + 1 GiB; else
-// the fallback, `host_cache` (4 GiB, 2 GiB with SSD directories), taken from the Host Cache. Then split with it; under
-// "auto" a split that fails keeps `without` with bytes 0 (the Prompt Cache off for the run).
+// the fallback, `host_cache` (1 GiB, with or without SSD directories), taken from the Host Cache. Then split with it;
+// under "auto" a split that fails keeps `without` with bytes 0 (the Prompt Cache off for the run).
 PromptCacheLedger resolve_prompt_cache(
-    std::optional<std::uint64_t> mib,
-    bool ssd,
-    LedgerInputs in,
-    const placement::UsageProfile&,
-    const MemoryLedger& without);
+    std::optional<std::uint64_t> mib, LedgerInputs in, const placement::UsageProfile&, const MemoryLedger& without);
 
 const char* cap_source_name(CapSource);
 

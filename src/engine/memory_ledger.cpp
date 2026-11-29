@@ -245,7 +245,6 @@ MemoryLedger resolve_sweep(
 
 PromptCacheLedger resolve_prompt_cache(
     std::optional<std::uint64_t> mib,
-    bool ssd,
     LedgerInputs in,
     const placement::UsageProfile& profile,
     const MemoryLedger& without) {
@@ -254,11 +253,12 @@ PromptCacheLedger resolve_prompt_cache(
     if (mib) {
         host = {.bytes = *mib * kMiB, .source = PromptCacheSource::set};
     } else {
-        const std::uint64_t fallback = (ssd ? 2 : 4) * kGiB;
+        // At a cap without slack each GiB costs ≈ 57 MXFP4 Host Cache records (docs/adr/006-cache.md).
+        constexpr std::uint64_t kPromptCacheFallback = kGiB;
         const std::uint64_t slack = without.host.bytes - std::min(without.region, without.host.bytes);
-        host = slack >= fallback + kGiB
+        host = slack >= kPromptCacheFallback + kGiB
                    ? PromptCacheHost{.bytes = (slack - kGiB) / kMiB * kMiB, .source = PromptCacheSource::slack}
-                   : PromptCacheHost{.bytes = fallback, .source = PromptCacheSource::host_cache};
+                   : PromptCacheHost{.bytes = kPromptCacheFallback, .source = PromptCacheSource::host_cache};
     }
     in.prompt_cache_bytes = host.bytes;
     if (mib) {

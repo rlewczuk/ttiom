@@ -815,8 +815,7 @@ private:
                 LedgerInputs in = ledger_inputs(p_, cap, source, model_dir(), *form_, *reader_);
                 in.sweep_tokens = ledger_.sweep_tokens;
                 in.host_form_scratch = form_->scratch_bytes(std::max(in.chunk_tokens, ledger_.sweep_tokens));
-                auto [l, host] = resolve_prompt_cache(
-                    p_.prompt_cache_mib, !p_.prompt_cache_ssd_dirs.empty(), in, *profile_, ledger_);
+                auto [l, host] = resolve_prompt_cache(p_.prompt_cache_mib, in, *profile_, ledger_);
                 ledger_ = std::move(l);
                 prompt_cache_host_ = host;
                 if (host.bytes == 0) {  // "auto" did not fit: the cache is off, so no extra sets; the ledger keeps them

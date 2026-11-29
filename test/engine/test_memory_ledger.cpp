@@ -446,7 +446,7 @@ TEST_SUITE("memory") {
             in.reserve_floor = 17;
             const MemoryLedger without = split_memory(in, shipped());
             CHECK(without.host.bytes - without.region == 16'140'476'416);
-            const auto [l, host] = resolve_prompt_cache(std::nullopt, false, in, shipped(), without);
+            const auto [l, host] = resolve_prompt_cache(std::nullopt, in, shipped(), without);
             CHECK(host.bytes == 14'368 * kMiB);
             CHECK(host.source == PromptCacheSource::slack);
             CHECK(entry_of(l) == 14'368 * kMiB);
@@ -463,42 +463,54 @@ TEST_SUITE("memory") {
                 return e["name"] == "prompt_cache_host" && e["bytes"] == 14'368 * kMiB;
             }));
         }
-        SUBCASE("a region that fills the Host Cache: 4,096 MiB from it, 2,048 MiB with SSD directories") {
+        SUBCASE("a region that fills the Host Cache: the 1,024 MiB fallback from it") {
             const LedgerInputs in = mxfp4_at(64 * kGiB);
             const MemoryLedger without = split_memory(in, shipped());
-            for (const auto& [ssd, mib] : {std::pair{false, 4'096ULL}, std::pair{true, 2'048ULL}}) {
-                CAPTURE(ssd);
-                const auto [l, host] = resolve_prompt_cache(std::nullopt, ssd, in, shipped(), without);
-                CHECK(host.bytes == mib * kMiB);
-                CHECK(host.source == PromptCacheSource::host_cache);
-                CHECK(entry_of(l) == mib * kMiB);
-                CHECK(without.host.bytes - l.host.bytes >= mib * kMiB * 512 / 513);
-                CHECK(l.region < without.region);
-                CHECK(total(l) == 64 * kGiB);
-            }
+            const auto [l, host] = resolve_prompt_cache(std::nullopt, in, shipped(), without);
+            CHECK(host.bytes == 1'024 * kMiB);
+            CHECK(host.source == PromptCacheSource::host_cache);
+            CHECK(entry_of(l) == 1'024 * kMiB);
+            CHECK(without.host.bytes - l.host.bytes >= kGiB * 512 / 513);
+            CHECK(l.region < without.region);
+            CHECK(total(l) == 64 * kGiB);
+        }
+        SUBCASE("a Host Cache with 1.5 GiB of slack: still the 1 GiB fallback, not the slack less 1 GiB") {
+            LedgerInputs in = column_a();
+            in.slot_bytes = iq2xs_slots();
+            in.reserve_floor = 17;
+            const MemoryLedger at_cap = split_memory(in, shipped());
+            in.cap = others_but_page_tables(in) + ((at_cap.region + 3 * kGiB / 2) * 513 + 511) / 512;
+            const MemoryLedger without = split_memory(in, shipped());
+            REQUIRE(without.region == at_cap.region);
+            REQUIRE(without.host.bytes - without.region > kGiB + kGiB / 4);
+            REQUIRE(without.host.bytes - without.region < 2 * kGiB);
+            const auto [l, host] = resolve_prompt_cache(std::nullopt, in, shipped(), without);
+            CHECK(host.bytes == 1'024 * kMiB);
+            CHECK(host.source == PromptCacheSource::host_cache);
+            CHECK(entry_of(l) == 1'024 * kMiB);
         }
         SUBCASE("a set value: that many MiB, source set; one the cap cannot hold fails") {
             const LedgerInputs in = mxfp4_at(64 * kGiB);
             const MemoryLedger without = split_memory(in, shipped());
-            const auto [l, host] = resolve_prompt_cache(1'024, false, in, shipped(), without);
+            const auto [l, host] = resolve_prompt_cache(1'024, in, shipped(), without);
             CHECK(host.bytes == 1'024 * kMiB);
             CHECK(host.source == PromptCacheSource::set);
             CHECK(entry_of(l) == 1'024 * kMiB);
-            CHECK_THROWS_AS(resolve_prompt_cache(64 * 1'024, false, in, shipped(), without), LedgerFailure);
+            CHECK_THROWS_AS(resolve_prompt_cache(64 * 1'024, in, shipped(), without), LedgerFailure);
         }
-        SUBCASE("a Host Cache 1 GiB above its floors: \"auto\" keeps the split without the entry, off; a set N fails") {
+        SUBCASE("a Host Cache 512 MiB above its floors: \"auto\" keeps the split without the entry; a set N fails") {
             LedgerInputs in = mxfp4_at(64 * kGiB);
             const std::uint64_t floors = 17 * kMxfp4Slot;
-            in.cap = others_but_page_tables(in) + ((floors + kGiB) * 513 + 511) / 512;
+            in.cap = others_but_page_tables(in) + ((floors + kGiB / 2) * 513 + 511) / 512;
             const MemoryLedger without = split_memory(in, shipped());
             REQUIRE(without.host.bytes >= floors);
-            REQUIRE(without.host.bytes < floors + 4 * kGiB);
-            const auto [l, host] = resolve_prompt_cache(std::nullopt, false, in, shipped(), without);
+            REQUIRE(without.host.bytes < floors + kGiB);
+            const auto [l, host] = resolve_prompt_cache(std::nullopt, in, shipped(), without);
             CHECK(host.bytes == 0);
             CHECK(host.source == PromptCacheSource::host_cache);
             CHECK_FALSE(by_name(l).contains("prompt_cache_host"));
             CHECK(l.event() == without.event());
-            CHECK_THROWS_AS(resolve_prompt_cache(4'096, false, in, shipped(), without), LedgerFailure);
+            CHECK_THROWS_AS(resolve_prompt_cache(1'024, in, shipped(), without), LedgerFailure);
         }
         SUBCASE("no entry without prompt_cache_bytes") {
             const MemoryLedger l = split_memory(column_a(), shipped());

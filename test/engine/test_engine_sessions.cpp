@@ -261,6 +261,23 @@ struct RecordWrites final : Forwarding {
     }
 };
 
+// Forwards to the FakeBackend; `at_hang` once a prefill call that begins step `hang_step` has started: past the
+// engine's cancel checks (between calls) and held by fake.hang_at_step until release_hang().
+struct AtHang final : Forwarding {
+    AtHang(EngineHarness& h, std::uint64_t hang_step) : Forwarding(h), hang_step_(hang_step) {}
+    using Forwarding::prefill;
+    std::atomic<bool> at_hang{false};
+    void prefill(std::int32_t s, std::span<const std::int32_t> ids, std::size_t full_from) override {
+        if (fake_.record().steps >= hang_step_) {
+            at_hang = true;
+        }
+        fake_.prefill(s, ids, full_from);
+    }
+
+private:
+    std::uint64_t hang_step_;
+};
+
 // Greedy generates served one at a time, each sent after the previous final, on `backend` (the FakeBackend unless
 // given). Returns stdout's lines.
 Lines one_by_one(EngineHarness& h, const std::vector<json>& requests, ttiom::engine::Backend* backend = nullptr) {
@@ -1092,11 +1109,14 @@ TEST_SUITE("sessions") {
     TEST_CASE("sessions=1 is v1: a mixed run's FakeRecord equals the recording made before the loop changed") {
         // Recorded at 1ab65b8 (main before SCHEDULER) with TTIOM_RECORD_SESSIONS1=<path>. A: 1,000 tokens in 4
         // chunks of 256, 8 tokens (steps 0-10); S: a 200-token score in 13 windows (11-23); C: 600 tokens, cancelled
-        // while its 2nd chunk (step 25) hangs. The unknown cancel's warning shows the reader has handled C's cancel.
-        // The same with the Prompt Cache on (its reads change no call) and off.
+        // while its 2nd chunk (step 25) hangs: the cancel is sent once that chunk's prefill call has entered the hang,
+        // past the engine's cancel checks, so the chunk always finishes first. The unknown cancel's warning shows the
+        // reader has handled C's cancel. The same with the Prompt Cache on (its reads change no call) and off.
+        constexpr std::uint64_t hung_step = 25;
         for (const bool off : {false, true}) {
             CAPTURE(off);
-            std::vector<std::string> sets{"prefill.chunk_tokens=256", "fake.eos_after=-1", "fake.hang_at_step=25"};
+            std::vector<std::string> sets{
+                "prefill.chunk_tokens=256", "fake.eos_after=-1", "fake.hang_at_step=" + std::to_string(hung_step)};
             sets.emplace_back(
                 off ? "prompt_cache.host.mib=0" : "prompt_cache.min_tokens=0");  // on: every request saves
             EngineHarness h(sets);
@@ -1105,9 +1125,10 @@ TEST_SUITE("sessions") {
             const json s{{"type", "score"}, {"id", "s"}, {"tokens", sequence(200, 1)}};
             json c = gen("c", {{"temperature", 0}, {"max_tokens", 8}});
             c["tokens"] = sequence(600, 2);
-            h.start();
+            AtHang backend(h, hung_step);
+            h.start(&backend);
             h.send(a.dump() + "\n" + s.dump() + "\n" + c.dump() + "\n");
-            REQUIRE(poll([&] { return h.fake().record().steps >= 25; }));  // C's first chunk has run: C is running
+            REQUIRE(poll([&] { return backend.at_hang.load(); }));  // C's 2nd chunk is in the hang
             h.send(cancel("c"));
             h.send(cancel("sentinel"));
             REQUIRE(h.err().wait_for([](const Lines& l) {

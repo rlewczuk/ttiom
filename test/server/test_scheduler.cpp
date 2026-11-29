@@ -402,6 +402,50 @@ void best_of(const std::string& what, Attempt attempt) {
 }
 std::string str(double x) { return std::to_string(x); }
 
+// The render check's Bench (006-CACHE/RENDER-CHECK/CHECK-RECORD): sessions 1, A ("alpha") prefills for 300 ms, a
+// cache.check_render answers match; prompt_cache: ready.prompt_cache is sent. extra: rules tried first.
+std::vector<std::string> check_sets(bool prompt_cache = true, const json& extra = json::array()) {
+    json rules = extra;
+    rules.push_back({{"when", {{"contains", "alpha"}}}, {"prefill_ms", 300}});
+    rules.push_back(
+        {{"type", "cache.check_render"},
+         {"final",
+          {{"finish_reason", "done"}, {"error", nullptr}, {"result", {{"entry", "e"}, {"result", "match"}}}}}});
+    json startup = json::object();
+    if (prompt_cache) {
+        startup["ready"] = {{"prompt_cache", json::object()}};
+    }
+    return {"sessions=1", script({{"startup", startup}, {"rules", rules}})};
+}
+srv::SubmitOptions bound() {
+    srv::SubmitOptions o;
+    o.render_check = true;
+    return o;
+}
+// The Request's events on this thread up to its ending one, which is returned.
+RequestEvent drive(Handle& h) {
+    for (;;) {
+        RequestEvent e = h.next();
+        if (std::holds_alternative<p::FinalEvent>(e) || std::holds_alternative<Failure>(e) ||
+            std::holds_alternative<Disconnected>(e)) {
+            return e;
+        }
+    }
+}
+// The transcript index of the first line of `type` whose text holds `text` (any line with text ""); -1: none.
+long line_index(Bench& b, const std::string& type, const std::string& text = "") {
+    const auto t = b.transcript();
+    for (std::size_t i = 0; i < t.size(); ++i) {
+        const json& q = t[i]["req"];
+        if (q.is_object() && q.value("type", "") == type &&
+            (text.empty() || q.value("text", "").find(text) != std::string::npos)) {
+            return static_cast<long>(i);
+        }
+    }
+    return -1;
+}
+p::CheckRender check_line() { return {"", "e", p::Text{"next turn"}}; }
+
 }  // namespace
 
 TEST_SUITE("scheduler") {
@@ -1226,6 +1270,134 @@ TEST_SUITE("scheduler") {
             CHECK(result == 2);
             CHECK(b.sched().active().queued == 0);
             CHECK(b.sched().active().running == 0);
+        }
+    }
+
+    TEST_CASE("render check: the hold, its release and the check") {
+        SUBCASE("the check line comes before the queued B's generate, with A's engine id") {
+            Bench b(check_sets());
+            b.ready();
+            Handle a = b.sched().submit(gen("alpha"), bound());
+            Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
+            Consumer c(b.sched(), "bravo");
+            const RequestEvent end = drive(a);
+            REQUIRE(std::holds_alternative<p::FinalEvent>(end));
+            const std::string a_id = std::get<p::FinalEvent>(end).id;
+            CHECK(a.check_due());
+            std::this_thread::sleep_for(50ms);
+            CHECK(b.sent("generate", "bravo").empty());  // held
+            const auto x = a.check_render(check_line());
+            REQUIRE(std::holds_alternative<p::FinalEvent>(x));
+            const auto& f = std::get<p::FinalEvent>(x);
+            CHECK(f.id == a_id);
+            CHECK(f.finish_reason == p::FinishReason::done);
+            CHECK(f.result == json{{"entry", "e"}, {"result", "match"}});
+            REQUIRE(final_of(c.wait().back()) != nullptr);
+            const auto checks = b.sent("cache.check_render");
+            REQUIRE(checks.size() == 1);
+            CHECK(checks[0]["req"]["id"] == a_id);
+            CHECK(checks[0]["req"]["entry"] == "e");
+            const long check_at = line_index(b, "cache.check_render");
+            const long b_at = line_index(b, "generate", "bravo");
+            REQUIRE(check_at >= 0);
+            CHECK(check_at < b_at);
+        }
+        SUBCASE("no check and no decline: B goes after 1 s") {
+            Bench b(check_sets());
+            b.ready();
+            Handle a = b.sched().submit(gen("alpha"), bound());
+            Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
+            Consumer c(b.sched(), "bravo");
+            REQUIRE(std::holds_alternative<p::FinalEvent>(drive(a)));
+            const auto t0 = Clock::now();  // just after the hold was set, on the pipe thread
+            b.wait_sent("generate", "bravo");
+            const double waited = ms_since(t0);
+            CHECK(waited >= 950);  // t0 is taken a little after the hold's start
+            CHECK(waited <= slack_ms(1200));
+            REQUIRE(final_of(c.wait().back()) != nullptr);
+            // A late check is still sent.
+            CHECK(std::holds_alternative<p::FinalEvent>(a.check_render(check_line())));
+            CHECK(b.sent("cache.check_render").size() == 1);
+        }
+        SUBCASE("decline_check and ~Handle release B at once") {
+            for (const bool destroy : {false, true}) {
+                CAPTURE(destroy);
+                Bench b(check_sets());
+                b.ready();
+                auto a = std::make_unique<Handle>(b.sched().submit(gen("alpha"), bound()));
+                Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
+                Consumer c(b.sched(), "bravo");
+                REQUIRE(std::holds_alternative<p::FinalEvent>(drive(*a)));
+                std::this_thread::sleep_for(50ms);
+                CHECK(b.sent("generate", "bravo").empty());
+                const auto t0 = Clock::now();
+                if (destroy) {
+                    a.reset();
+                } else {
+                    a->decline_check();
+                }
+                b.wait_sent("generate", "bravo");
+                CHECK(ms_since(t0) < slack_ms(200));
+                REQUIRE(final_of(c.wait().back()) != nullptr);
+                CHECK(b.sent("cache.check_render").empty());
+            }
+        }
+        SUBCASE("no hold without the flag, without ready.prompt_cache, or on an error or cancelled final") {
+            for (const char* how : {"unflagged", "engine off", "error", "cancel"}) {
+                CAPTURE(how);
+                const std::string h = how;
+                const json extra = h == "error" ? json::array(
+                                                      {{{"when", {{"contains", "alpha"}}},
+                                                        {"prefill_ms", 300},
+                                                        {"final",
+                                                         {{"finish_reason", "error"},
+                                                          {"error", {{"code", "bad_request"}, {"message", "x"}}}}}}})
+                                                : json::array();
+                Bench b(check_sets(h != "engine off", extra));
+                b.ready();
+                Handle a = b.sched().submit(gen("alpha"), h == "unflagged" ? srv::SubmitOptions{} : bound());
+                Bench::until([&] { return b.sched().active().running == 1; }, 5s, "A not sent");
+                Consumer c(b.sched(), "bravo");
+                if (h == "cancel") {
+                    a.cancel();
+                    CHECK(std::holds_alternative<Disconnected>(a.next()));
+                } else {
+                    drive(a);
+                }
+                const auto t0 = Clock::now();
+                b.wait_sent("generate", "bravo");
+                CHECK(ms_since(t0) < slack_ms(500));
+                CHECK(!a.check_due());
+                REQUIRE(final_of(c.wait().back()) != nullptr);
+            }
+        }
+        SUBCASE("a count is not held") {
+            Bench b(check_sets());
+            b.ready();
+            Handle a = b.sched().submit(gen("alpha"), bound());
+            REQUIRE(std::holds_alternative<p::FinalEvent>(drive(a)));
+            const auto t0 = Clock::now();
+            CHECK(std::holds_alternative<Counted>(b.sched().count(p::Text{"count me"}, nullptr)));
+            CHECK(ms_since(t0) < slack_ms(300));
+            a.decline_check();
+        }
+        SUBCASE("a check is not resent after an engine end") {
+            const json extra = json::array({{{"type", "cache.check_render"}, {"delay_ms", 3000}}});
+            Bench b(check_sets(true, extra));
+            b.ready();
+            Handle a = b.sched().submit(gen("alpha"), bound());
+            REQUIRE(std::holds_alternative<p::FinalEvent>(drive(a)));
+            std::thread killer([&] {
+                b.wait_sent("cache.check_render", "");
+                ::kill(b.sup().pid(), SIGKILL);
+            });
+            const auto x = a.check_render(check_line());
+            killer.join();
+            REQUIRE(std::holds_alternative<Failure>(x));
+            CHECK(std::get<Failure>(x).kind == Failure::Kind::engine_restarting);
+            b.wait_state(EngineState::ready, 2);
+            std::this_thread::sleep_for(100ms);
+            CHECK(b.sent("cache.check_render").size() == 1);
         }
     }
 

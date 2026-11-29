@@ -34,6 +34,7 @@ add_executable(test_server
         server_render.hpp
         test_cache_break.cpp
         test_cache_break_e2e.cpp
+        test_render_check.cpp
         test_chat_completions.cpp
         e2e_helpers.hpp
         responses_keys.hpp
@@ -106,6 +107,7 @@ ttiom_add_test(NAME host_server_responses_e2e COMMAND test_server --test-suite=r
 ttiom_add_test(NAME host_server_responses_compact COMMAND test_server --test-suite=responses_compact LABEL host)
 ttiom_add_test(NAME host_server_cache_break COMMAND test_server --test-suite=cache_break LABEL host)
 ttiom_add_test(NAME host_server_cache_break_e2e COMMAND test_server --test-suite=cache_break_e2e LABEL host)
+ttiom_add_test(NAME host_server_render_check COMMAND test_server --test-suite=render_check,render_check_e2e LABEL host)
 ttiom_add_test(NAME host_server_cache COMMAND test_server --test-suite=cache_identity,cache_e2e LABEL host)
 ttiom_add_test(NAME host_server_cache_api COMMAND test_server --test-suite=cache_api LABEL host)
 ttiom_add_test(NAME host_server_cache_api_e2e COMMAND test_server --test-suite=cache_api_e2e LABEL host)
@@ -115,7 +117,7 @@ ttiom_add_test(NAME host_server_constrained_e2e COMMAND test_server --test-suite
 set_property(TEST host_server_supervisor host_server_scheduler host_server_run host_server_generation
         host_server_chat_completions host_server_chat_completions_e2e host_server_responses host_server_responses_e2e
         host_server_responses_compact host_server_constrained_e2e host_server_cache host_server_cache_break
-        host_server_cache_break_e2e host_server_cache_api host_server_cache_api_e2e
+        host_server_cache_break_e2e host_server_cache_api host_server_cache_api_e2e host_server_render_check
         APPEND PROPERTY ENVIRONMENT
         "TTIOM_TEST_TIMEOUT_FACTOR=${TTIOM_TEST_TIMEOUT_FACTOR}")
 

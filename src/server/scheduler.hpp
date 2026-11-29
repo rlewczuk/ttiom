@@ -65,6 +65,10 @@ struct SubmitOptions {
     DisconnectSignal* disconnect = nullptr;  // nullptr: never disconnects
     AccessRecord* access = nullptr;          // queue_ms and id, written by next()
     EngineObserver observer{};               // empty: none
+    // A bound Request whose cache.check_render follows (006-CACHE/RENDER-CHECK): at its stop or length final, while
+    // the engine's Prompt Cache is on, every generate dispatch is held until its Handle sends the check or declines
+    // it, 1 s at most.
+    bool render_check = false;
 };
 
 struct SchedulerOptions {
@@ -117,13 +121,21 @@ public:
     Handle& operator=(Handle&&) noexcept;
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
-    ~Handle();  // cancel() unless ended
+    ~Handle();  // decline_check(), and cancel() unless ended
 
     // Blocks until the next event; Final, Failure and Disconnected end the Request (a later call is a logic_error).
     RequestEvent next();
     void output_started();  // ends the streaming keep-alives
     void cancel();          // idempotent: waiting → removed; sent → one engine cancel; next() → Disconnected
     std::optional<std::int64_t> prompt_tokens() const;
+
+    // The render check (SubmitOptions::render_check), after the Request's final. check_due: a hold was set for it and
+    // neither the check nor a decline has followed. check_render: the cache.check_render command with this Request's
+    // engine id, like Scheduler::command without a disconnect signal; sending it releases the hold, and an engine end
+    // gives Failure{engine_restarting} (it is not resent). decline_check releases the hold (~Handle declines too).
+    bool check_due() const;
+    std::variant<protocol::FinalEvent, Failure, Disconnected> check_render(protocol::CheckRender check);
+    void decline_check();
 
     struct Entry;
 

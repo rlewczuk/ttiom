@@ -99,6 +99,7 @@ struct UsageCache {
 struct Usage {
     std::int64_t prompt = 0, completion = 0, reasoning = 0, cached = 0;
     UsageCache cache;
+    bool thinking = false;  // the resolved mode
 };
 struct ToolCallStart {
     int index = 0;
@@ -142,12 +143,14 @@ struct Prepared {
     // For the cache_break cause, under log.cache breaks or all: the render's prompt and segments only (nullptr when
     // off).
     std::shared_ptr<const chat::Rendered> render;
+    // A bound Request's chat as rendered, for the render check's next-shaped render (nullptr: unbound, or an open
+    // assistant prefix, which no check follows).
+    std::shared_ptr<const chat::Chat> chat;
 };
 struct Outcome {
     std::optional<Finish> finish;
     std::string error_code;  // "" unless an error ended it
-    Usage usage;
-    bool thinking = false;  // the resolved mode, once prepare succeeded
+    Usage usage;             // usage.thinking: the resolved mode, once prepare succeeded
     double queue_ms = 0, prefill_ms = 0, decode_ms = 0;
     bool client_gone = false;  // a sink call returned false, or the client disconnected
 };
@@ -169,6 +172,8 @@ public:
 
 private:
     std::string new_call_id();
+    // The render check after a bound turn's response ended (006-CACHE/RENDER-CHECK/CHECK-RECORD).
+    void render_check(Handle&, const Prepared&, const Message& turn, const protocol::FinalEvent&);
     void log_error(const ApiError&, const std::string& log_id);
 
     const Config& config_;

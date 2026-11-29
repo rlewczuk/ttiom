@@ -3,10 +3,12 @@
 #include "server/cache_log.hpp"
 
 #include <nlohmann/json.hpp>
+#include <stdexcept>
 #include <utility>
 #include <variant>
 
 #include "ttiom/chat/cache_cause.hpp"
+#include "ttiom/protocol/version.hpp"
 
 namespace ttiom::server {
 
@@ -49,7 +51,96 @@ std::string event_id(const EngineEvent& event) {
     return {};
 }
 
+std::string_view failure_name(Failure::Kind k) {
+    switch (k) {
+        case Failure::Kind::queue_full: return "queue_full";
+        case Failure::Kind::queue_timeout: return "queue_timeout";
+        case Failure::Kind::engine_restarting: return "engine_restarting";
+        case Failure::Kind::context_length_exceeded: return "context_length_exceeded";
+    }
+    return "failure";
+}
+
+void log_mismatch(Log& log, LogCache mode, bool log_text, const RenderCheckFacts& f, const chat::RenderCheck& check) {
+    if (mode == LogCache::off) {
+        return;
+    }
+    const chat::RenderCause cause = chat::classify_render(check, f.next, f.sent_from, f.P, f.turn);
+    const std::int64_t d = check.start + check.offset.value_or(0);
+    ordered_json j{{"type", "render_mismatch"}, {"id", f.id}, {"entry", f.entry}, {"position", d}, {"offset", d - f.P}};
+    ordered_json segment{{"kind", cause.segment.kind}};
+    if (cause.segment.message >= 0) {
+        segment["message"] = cause.segment.message;
+    }
+    if (!cause.segment.tool.empty()) {
+        segment["tool"] = cause.segment.tool;
+    }
+    if (!cause.segment.argument.empty()) {
+        segment["argument"] = cause.segment.argument;
+    }
+    j["segment"] = std::move(segment);
+    j["cause"] = chat::name(cause.cause);
+    j["render_tokens"] = check.new_side.tokens;
+    j["generated_tokens"] = f.C;
+    j["point"] = check.point_status;
+    if (check.dumps) {
+        j["files"] = {{"old", (*check.dumps)[0]}, {"new", (*check.dumps)[1]}, {"diff", (*check.dumps)[2]}};
+    }
+    if (log_text) {  // prompt and output text: only with log.traffic http or all
+        j["context"] = check.before;
+        j["old_text"] = check.old_side.after;
+        j["new_text"] = check.new_side.after;
+    }
+    log.always(std::move(j));
+}
+
+void log_stale(Log& log, const std::string& id) {
+    log.write(Level::debug, {{"type", "render_check_stale"}, {"id", id}});
+}
+
 }  // namespace
+
+void log_render_check_failed(Log& log, const std::string& id, std::string_view reason, std::string_view message) {
+    log.warning("render_check_failed", message, {{"id", id}, {"reason", reason}});
+}
+
+void log_render_check(Log& log, LogCache mode, bool log_text, const RenderCheckFacts& f, const CheckAnswer& answer) {
+    if (const auto* x = std::get_if<Failure>(&answer)) {
+        log_render_check_failed(log, f.id, failure_name(x->kind), "the render check was not answered");
+        return;
+    }
+    if (std::holds_alternative<Disconnected>(answer)) {
+        log_render_check_failed(log, f.id, "disconnected", "the render check was not answered");
+        return;
+    }
+    const auto& final = std::get<p::FinalEvent>(answer);
+    if (final.finish_reason == p::FinishReason::done && final.result) {
+        chat::RenderCheck check;
+        try {
+            check = chat::read_render_check(*final.result);
+        } catch (const std::invalid_argument& e) {
+            log_render_check_failed(log, f.id, "malformed", std::string("the render check's answer: ") + e.what());
+            return;
+        }
+        switch (check.result) {
+            case chat::RenderCheck::Result::match: return;
+            case chat::RenderCheck::Result::stale: log_stale(log, f.id); return;
+            case chat::RenderCheck::Result::mismatch: log_mismatch(log, mode, log_text, f, check); return;
+        }
+        return;
+    }
+    if (final.error && final.error->code == p::ErrorCode::unknown_entry) {
+        log_stale(log, f.id);  // the Entry is gone: as stale
+        return;
+    }
+    if (final.error) {
+        log_render_check_failed(log, f.id, p::name(final.error->code), final.error->message);
+    } else if (final.finish_reason == p::FinishReason::done) {
+        log_render_check_failed(log, f.id, "malformed", "the render check's answer has no result");
+    } else {
+        log_render_check_failed(log, f.id, p::name(final.finish_reason), "the render check ended without an answer");
+    }
+}
 
 LogCache log_cache(const Config& c) {
     const std::string v = c.get_string("log.cache");

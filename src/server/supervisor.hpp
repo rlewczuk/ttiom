@@ -30,6 +30,7 @@ struct EngineInfo {
     int context_length = 0;
     std::int64_t max_line_bytes = 0;
     std::int64_t step_timeout_ms = 0;
+    bool prompt_cache = false;  // ready.prompt_cache is present
 };
 struct EngineEnded {
     bool admitted = false;  // the process ended with no usable final for this id; admitted: it had a progress

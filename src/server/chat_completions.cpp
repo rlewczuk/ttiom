@@ -641,44 +641,44 @@ private:
 
 class HeldSink : public gen::Sink {
 public:
-    HeldSink(Response& r, const WireRequest& wire) : held_(r), wire_(wire) {}
+    // The body is written in finish: the render check after a bound turn never delays the response.
+    HeldSink(Response& r, const WireRequest& wire, std::string id, std::int64_t created) :
+        held_(r), wire_(wire), id_(std::move(id)), created_(created) {}
 
     bool headers() override { return held_.on_headers_due(); }
     bool keepalive(std::int64_t) override { return held_.on_keepalive_due(); }
     bool reasoning(std::string_view t) override {
-        completion.reasoning(t);
+        completion_.reasoning(t);
         return true;
     }
     bool content(std::string_view t) override {
-        completion.content(t);
+        completion_.content(t);
         return true;
     }
     bool tool_call_start(const gen::ToolCallStart& s) override {
-        completion.tool_call_start(s);
+        completion_.tool_call_start(s);
         return true;
     }
     bool tool_call_arguments(int i, std::string_view d) override {
-        completion.tool_call_arguments(i, d);
+        completion_.tool_call_arguments(i, d);
         return true;
     }
     bool tool_call_done(int i, std::string_view input) override {
-        completion.tool_call_done(i, input);
+        completion_.tool_call_done(i, input);
         return true;
     }
     void finish(gen::Finish f, const gen::Usage& u) override {
-        finished = f;
-        usage = u;
+        held_.finish(completion_.body(
+            id_, created_, wire_.model, f, u, u.thinking, cache::response_object(wire_.request.cache, u)));
     }
     void error(const gen::ApiError& e, bool) override { held_.fail(reply_of(wire_error(e, wire_))); }
 
-    Completion completion;
-    std::optional<gen::Finish> finished;
-    gen::Usage usage;
-    HeldResponse& held() { return held_; }
-
 private:
+    Completion completion_;
     HeldResponse held_;
     const WireRequest& wire_;
+    const std::string id_;
+    const std::int64_t created_;
 };
 
 }  // namespace
@@ -734,18 +734,8 @@ void add_routes(Router& router, gen::Generation& generation, Log& log) {
             generation.generate(w.request, sink, &r, &r.access());
             return;
         }
-        HeldSink sink(r, w);
-        const gen::Outcome o = generation.generate(w.request, sink, &r, &r.access());
-        if (sink.finished) {
-            sink.held().finish(sink.completion.body(
-                id,
-                created,
-                w.model,
-                *sink.finished,
-                sink.usage,
-                o.thinking,
-                cache::response_object(w.request.cache, sink.usage)));
-        }
+        HeldSink sink(r, w, id, created);
+        generation.generate(w.request, sink, &r, &r.access());
     });
 }
 

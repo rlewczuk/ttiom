@@ -7,8 +7,11 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <variant>
 
 #include "server/log.hpp"
+#include "server/scheduler.hpp"
 #include "server/supervisor.hpp"
 #include "ttiom/chat/template.hpp"
 #include "ttiom/protocol/event.hpp"
@@ -51,5 +54,20 @@ private:
     std::optional<protocol::ProgressCache> cache_;
     std::optional<std::string> break_;  // the kind of the cache_break line written
 };
+
+// The record of a bound turn's render check (006-CACHE/RENDER-CHECK/CHECK-RECORD spec § Record): a mismatch is a
+// render_mismatch line (always, unless log.cache is off), a stale answer or the error unknown_entry a debug
+// render_check_stale line, anything else a render_check_failed warning. classify_render places and names the mismatch.
+struct RenderCheckFacts {
+    std::string id, entry;       // the generate's engine id and cache.entry
+    std::int64_t P = 0, C = 0;   // the generate's prompt_tokens and completion_tokens
+    const chat::Rendered& next;  // the next-shaped render
+    std::int64_t sent_from = 0;  // the parts index the sent slice starts at (the Request's history_end)
+    const chat::Message& turn;   // the produced assistant message
+};
+using CheckAnswer = std::variant<protocol::FinalEvent, Failure, Disconnected>;
+void log_render_check(Log& log, LogCache mode, bool log_text, const RenderCheckFacts& facts, const CheckAnswer& answer);
+// The render_check_failed warning; reason: an error code, a finish reason, a Failure kind, render_error or malformed.
+void log_render_check_failed(Log& log, const std::string& id, std::string_view reason, std::string_view message);
 
 }  // namespace ttiom::server

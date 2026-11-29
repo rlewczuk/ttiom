@@ -325,6 +325,9 @@ public:
         ready_.cache_slots = r.value("cache_slots", ready_.cache_slots);
         ready_.protocol = r.value("protocol", ready_.protocol);
         ready_.kv_mib = r.value("kv_mib", ready_.kv_mib);
+        if (r.contains("prompt_cache")) {
+            ready_.prompt_cache = r["prompt_cache"];
+        }
         uses_.resize(opt_.script.rules.size());
     }
 

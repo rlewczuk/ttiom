@@ -403,6 +403,23 @@ TEST_SUITE("supervisor") {
         CHECK(h.received("early").events.empty());
     }
 
+    TEST_CASE("Handshake: ready.prompt_cache") {
+        for (const bool on : {false, true}) {
+            CAPTURE(on);
+            json startup = json::object();
+            if (on) {
+                startup["ready"] = {{"prompt_cache", {{"host_mib", 64}}}};
+            }
+            Harness h(options({script({{"startup", startup}})}));
+            h.sup().start();
+            h.wait_state(EngineState::ready);
+            const auto info = h.sup().info();
+            REQUIRE(info);
+            CHECK(info->prompt_cache == on);  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
+            h.sup().stop();
+        }
+    }
+
     TEST_CASE("Wrapper lines") {
         Harness h(options({}, sh_wrapper({"lines"})));
         h.sup().start();

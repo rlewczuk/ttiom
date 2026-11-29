@@ -724,6 +724,7 @@ struct Supervisor::Impl {
                 EngineInfo i;
                 i.sessions = static_cast<int>(ready->sessions);
                 i.context_length = static_cast<int>(ready->context_length);
+                i.prompt_cache = ready->prompt_cache.has_value();
                 i.step_timeout_ms =
                     config ? p::step_timeout_ms(*config).value_or(default_step_timeout_ms) : default_step_timeout_ms;
                 i.max_line_bytes = config ? p::max_line_bytes(*config).value_or(p::default_max_line_bytes)

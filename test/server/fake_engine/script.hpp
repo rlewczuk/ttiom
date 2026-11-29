@@ -40,7 +40,8 @@
 //   startup.ready_ms       the delay from config to ready (default 0); null never sends ready (SIGTERM still ends
 //                          the process with exit 0, cancelling what is queued)
 //   startup.ready          fields overriding the computed ready (sessions, context_length, vocab, kv_mib,
-//                          cache_slots, startup_ms, protocol); admission, L and vocab follow them
+//                          cache_slots, startup_ms, protocol, prompt_cache); admission, L and vocab follow them;
+//                          prompt_cache (an object, written as given) tells the server the Prompt Cache is on
 //   startup.exit           {"code": 2|3, "after_config": true, "message"}: exit instead of ready, with a fatal; 3
 //                          fails the queued requests first (after ready_ms)
 //   startup.ignore_sigterm SIGTERM and SIGINT are taken and dropped for the whole run, before ready too (false)

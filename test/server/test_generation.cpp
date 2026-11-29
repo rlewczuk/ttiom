@@ -1159,7 +1159,7 @@ TEST_SUITE("generation") {
         CHECK(s.usage.reasoning == 2);
         CHECK(s.usage.cached == 0);
         CHECK(o.finish == gen::Finish::stop);
-        CHECK(o.thinking);
+        CHECK(o.usage.thinking);
         CHECK(o.usage.prompt == s.usage.prompt);
         CHECK(access.prompt_tokens == s.usage.prompt);
         CHECK(access.completion_tokens == 5);

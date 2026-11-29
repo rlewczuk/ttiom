@@ -7,6 +7,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <nlohmann/json.hpp>
@@ -27,6 +28,8 @@ namespace {
 
 // The disconnect poll of next() and count() (the Spec's bound is 250 ms).
 constexpr ms disconnect_poll{100};
+// The longest a render check's hold keeps the next generate waiting.
+constexpr ms check_hold{1000};
 
 ms seconds_to_ms(double s) { return ms(std::llround(s * 1000.0)); }
 
@@ -61,6 +64,7 @@ struct Handle::Entry {
 
     bool outside = false;                 // count() and command(): outside the FIFO
     std::optional<p::Request> command{};  // command(): the line, its id set at each send
+    std::string fixed_id;                 // a render check's: its generate's engine id, sent once
     bool stream = false;
     p::Generate request;  // count(): only the prompt
     DisconnectSignal* disconnect = nullptr;
@@ -72,6 +76,8 @@ struct Handle::Entry {
     Phase phase = Phase::parked;
     std::string count_id, engine_id, next_id;  // next_id: the requeued generate's
     bool retried = false;                      // the one retry after an engine end is used
+    bool render_check = false;                 // SubmitOptions::render_check
+    bool check_due = false;                    // a hold was set; no check or decline yet
     bool cancel_sent = false;                  // the Scheduler sent the engine a cancel for engine_id
     bool closed = false;                       // an ending event is queued, or cancelled: nothing more is queued
     bool cancelled = false;                    // cancel() or a disconnect: next() returns Disconnected
@@ -98,6 +104,9 @@ struct Scheduler::Impl {
     std::deque<EntryPtr> fifo;     // waiting Requests, in arrival order (a requeued one by its arrival)
     std::vector<EntryPtr> counts;  // waiting count() and command() calls, in arrival order
     std::set<EntryPtr> running;    // sent generates without a final or EngineEnded
+    // Render check holds: a finished bound generate's engine id → the hold's end. While any lives, no generate is
+    // dispatched; counts and commands still are.
+    std::map<std::string, Clock::time_point> holds;
     EngineState state = EngineState::starting;
     std::optional<EngineInfo> info;  // from the last ready
     bool shutting_down = false;
@@ -161,7 +170,7 @@ struct Scheduler::Impl {
         std::string line;
         std::optional<p::Generate> g;
         if (e.outside) {
-            line = outside_line(e, sup.new_id());
+            line = outside_line(e, e.fixed_id.empty() ? sup.new_id() : e.fixed_id);
         } else {
             g = e.request;
             g->id = sup.new_id();
@@ -197,6 +206,7 @@ struct Scheduler::Impl {
             return;
         }
         const EngineInfo engine = *info;
+        std::erase_if(holds, [now = Clock::now()](const auto& h) { return h.second <= now; });
         std::vector<EntryPtr> parked;
         for (const auto& e : fifo) {
             if (e->phase == Entry::Phase::parked) {
@@ -213,7 +223,7 @@ struct Scheduler::Impl {
             if (!line_fits(*e, engine)) {
                 continue;
             }
-            std::string id = sup.new_id();
+            std::string id = e->fixed_id.empty() ? sup.new_id() : e->fixed_id;
             std::string line = outside_line(*e, id);
             e->count_id = id;
             if (!sup.send(std::move(id), std::move(line), count_sink(e))) {
@@ -221,7 +231,7 @@ struct Scheduler::Impl {
             }
             e->phase = Entry::Phase::counting;
         }
-        while (!fifo.empty() && fifo.front()->phase == Entry::Phase::counted &&
+        while (holds.empty() && !fifo.empty() && fifo.front()->phase == Entry::Phase::counted &&
                std::cmp_less(running.size(), engine.sessions)) {
             const EntryPtr e = fifo.front();
             std::string id = e->next_id.empty() ? sup.new_id() : e->next_id;
@@ -266,7 +276,7 @@ struct Scheduler::Impl {
                     end_waiting(e, *f);
                 }
             } else if (std::holds_alternative<EngineEnded>(event)) {
-                if (e.retried) {
+                if (e.retried || !e.fixed_id.empty()) {  // a render check's Entry died with the engine
                     end_waiting(e, failure(Failure::Kind::engine_restarting));
                 } else {
                     e.retried = true;
@@ -333,6 +343,11 @@ struct Scheduler::Impl {
                 return;
             }
             e.phase = Entry::Phase::done;
+            if (!dropped && e.render_check && info && info->prompt_cache &&
+                (f->finish_reason == p::FinishReason::stop || f->finish_reason == p::FinishReason::length)) {
+                holds[id] = Clock::now() + check_hold;  // before dispatch(): the next generate waits for the check
+                e.check_due = true;
+            }
             if (!dropped) {
                 if (f->finish_reason == p::FinishReason::cancel) {  // a cancel the server did not ask for
                     push(e, failure(Failure::Kind::engine_restarting));
@@ -382,11 +397,31 @@ struct Scheduler::Impl {
             end_waiting(e, failure(Failure::Kind::queue_timeout));
             dispatch();
         }
+        if (const auto h = earliest_hold(); h && *h <= now) {
+            dispatch();  // a hold ran out: no timer thread, the waiting Requests' own loops release it
+        }
+    }
+    std::optional<Clock::time_point> earliest_hold() const {
+        if (holds.empty()) {
+            return std::nullopt;
+        }
+        return std::min_element(
+                   holds.begin(), holds.end(), [](const auto& a, const auto& b) { return a.second < b.second; })
+            ->second;
+    }
+    void release_hold(Entry& e) {
+        e.check_due = false;
+        if (holds.erase(e.engine_id) > 0) {
+            dispatch();
+        }
     }
     Clock::time_point wake_at(const Entry& e, Clock::time_point now, Clock::time_point due) const {
         Clock::time_point at = std::min(now + disconnect_poll, due);
         if (e.waiting() && o.queue_timeout.count() > 0) {
             at = std::min(at, e.arrival + o.queue_timeout);
+        }
+        if (const auto h = earliest_hold(); h && e.waiting()) {
+            at = std::min(at, *h);
         }
         return at;
     }
@@ -437,11 +472,18 @@ struct Scheduler::Impl {
         }
     }
 
-    // count() and command(): sent when ready, waited for on the caller's thread.
-    std::variant<Counted, Failure, p::FinalEvent, Disconnected> outside(const EntryPtr& entry) {
+    // count() and command(): sent when ready, waited for on the caller's thread. release: a render check's Request,
+    // whose hold ends once the check is queued, so its line is sent before the generate the hold kept back.
+    std::variant<Counted, Failure, p::FinalEvent, Disconnected> outside(
+        const EntryPtr& entry, Entry* release = nullptr) {
         Entry& e = *entry;
         std::unique_lock lock(mutex);
+        if (release != nullptr) {
+            release->check_due = false;
+            holds.erase(release->engine_id);
+        }
         if (unavailable()) {
+            dispatch();
             return failure(Failure::Kind::engine_restarting);
         }
         e.seq = ++seq;
@@ -480,13 +522,17 @@ Handle::Handle(Handle&& other) noexcept :
     entry_(std::move(other.entry_)), scheduler_(std::exchange(other.scheduler_, nullptr)) {}
 Handle& Handle::operator=(Handle&& other) noexcept {
     if (this != &other) {
+        decline_check();
         cancel();
         entry_ = std::move(other.entry_);
         scheduler_ = std::exchange(other.scheduler_, nullptr);
     }
     return *this;
 }
-Handle::~Handle() { cancel(); }
+Handle::~Handle() {
+    decline_check();
+    cancel();
+}
 
 RequestEvent Handle::next() { return scheduler_->next(*entry_); }
 
@@ -508,6 +554,44 @@ std::optional<std::int64_t> Handle::prompt_tokens() const {
     return entry_->prompt_tokens;
 }
 
+bool Handle::check_due() const {
+    const std::lock_guard lock(scheduler_->mutex);
+    return entry_->check_due;
+}
+
+std::variant<protocol::FinalEvent, Failure, Disconnected> Handle::check_render(protocol::CheckRender check) {
+    auto e = std::make_shared<Entry>();
+    e->outside = true;
+    {
+        const std::lock_guard lock(scheduler_->mutex);
+        e->fixed_id = entry_->engine_id;
+    }
+    check.id = e->fixed_id;
+    e->command = p::Request{std::move(check)};
+    e->arrival = Clock::now();
+    auto result = scheduler_->outside(e, entry_.get());
+    {
+        const std::lock_guard lock(scheduler_->mutex);
+        scheduler_->remove_waiting(*e);
+        e->phase = Entry::Phase::done;  // a late final is ignored
+    }
+    if (auto* f = std::get_if<p::FinalEvent>(&result)) {
+        return std::move(*f);
+    }
+    if (auto* f = std::get_if<Failure>(&result)) {
+        return *f;
+    }
+    return Disconnected{};
+}
+
+void Handle::decline_check() {
+    if (!entry_ || scheduler_ == nullptr) {
+        return;
+    }
+    const std::lock_guard lock(scheduler_->mutex);
+    scheduler_->release_hold(*entry_);
+}
+
 // ---- Scheduler ----
 
 Scheduler::Scheduler(SchedulerOptions options, Supervisor& supervisor, Log& log) :
@@ -522,6 +606,7 @@ Handle Scheduler::submit(protocol::Generate request, const SubmitOptions& option
     e->disconnect = options.disconnect;
     e->access = options.access;
     e->observer = options.observer;
+    e->render_check = options.render_check;
     e->arrival = Clock::now();
     const std::lock_guard lock(impl_->mutex);
     e->seq = ++impl_->seq;
@@ -584,6 +669,9 @@ std::variant<protocol::FinalEvent, Failure, Disconnected> Scheduler::command(
 void Scheduler::on_engine_state(EngineState state, const EngineInfo* info) {
     const std::lock_guard lock(impl_->mutex);
     impl_->state = state;
+    if (state != EngineState::ready) {
+        impl_->holds.clear();  // an old engine's holds mean nothing
+    }
     if (state == EngineState::ready && info != nullptr) {
         impl_->info = *info;
     }
@@ -629,6 +717,7 @@ Scheduler::Active Scheduler::active() const {
 std::size_t Scheduler::fail_all() {
     const std::lock_guard lock(impl_->mutex);
     const Failure f = impl_->failure(Failure::Kind::engine_restarting);
+    impl_->holds.clear();
     for (const auto& e : impl_->fifo) {
         e->phase = Handle::Entry::Phase::done;
         impl_->push(*e, f);

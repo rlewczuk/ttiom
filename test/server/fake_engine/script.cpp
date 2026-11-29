@@ -424,6 +424,12 @@ Startup parse_startup(const json& j, const std::string& path) {
                 s.ready[key] = *v;
             }
         }
+        if (const json* v = x.get("prompt_cache")) {
+            if (!v->is_object()) {
+                bad(x.at("prompt_cache"), "not an object");
+            }
+            s.ready["prompt_cache"] = *v;
+        }
         for (const char* key : {"kv_mib", "startup_ms"}) {
             if (const json* v = x.get(key)) {
                 if (!v->is_number()) {

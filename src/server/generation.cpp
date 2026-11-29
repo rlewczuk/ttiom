@@ -573,6 +573,10 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
     } catch (const chat::RenderError& e) {
         return invalid_value(e.param, e.what());
     }
+    if (r.cache.entry && !open_prefix) {
+        out.chat = std::make_shared<const chat::Chat>(std::move(c));
+    }
+    const chat::Chat& rendered_chat = out.chat ? *out.chat : c;
     g.cache = generate_cache(r.cache, rendered);
     if (log_cache_ != LogCache::off) {  // what classify_break reads of the render
         auto kept = std::make_shared<chat::Rendered>();
@@ -590,7 +594,7 @@ std::variant<Prepared, ApiError> Generation::prepare(const Request& r) const {
     k.reasoning = out.start.kind == chat::Start::Kind::reasoning;
     if (json_on) {
         k.json = r.response_format.kind == ResponseFormat::Kind::json_object ? ordered_json{{"type", "object"}}
-                                                                             : std::move(c.response_format.schema);
+                                                                             : rendered_chat.response_format.schema;
     }
     if (calls_on) {
         switch (choice.kind) {
@@ -666,7 +670,7 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
         return out;
     }
     const Prepared& pr = std::get<Prepared>(prepared);
-    out.thinking = pr.thinking;
+    out.usage.thinking = pr.thinking;
     EngineObserver observer;
     if (log_cache_ != LogCache::off) {
         observer =
@@ -674,7 +678,8 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
                  log_, log_cache_, log_text_, pr.render, pr.generate.cache ? pr.generate.cache->entry : std::nullopt)](
                 const EngineEvent& event) { record->observe(event); };
     }
-    Handle handle = scheduler_.submit(pr.generate, {r.stream, disconnect, access, std::move(observer)});
+    Handle handle =
+        scheduler_.submit(pr.generate, {r.stream, disconnect, access, std::move(observer), pr.chat != nullptr});
 
     chat::OutputParser parser({pr.start, pr.allowed, pr.single_call});
     std::optional<JsonFence> fence;
@@ -687,6 +692,9 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
     };
     std::map<int, Call> calls;  // the parser's index → the sink's
     int next_index = 0;
+    // The produced turn as the sink got it, for the render check: reasoning, content and the complete calls.
+    Message turn{Role::assistant};
+    std::map<int, ToolCall> turn_calls;  // the sink's index → the call so far
     bool headers_sent = false, output_started = false, any_done = false;
     std::vector<chat::OutputEvent> events;
 
@@ -709,6 +717,7 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
             return true;
         }
         start_output();
+        turn.content += text;
         return alive(sink.content(text));
     };
     const auto deliver = [&]() -> bool {
@@ -716,6 +725,7 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
             bool ok = true;
             if (auto* d = std::get_if<chat::ReasoningDelta>(&ev)) {
                 start_output();
+                turn.reasoning += d->text;
                 ok = alive(sink.reasoning(d->text));
             } else if (auto* d = std::get_if<chat::ContentDelta>(&ev)) {
                 ok = content(fence ? fence->push(d->text) : d->text);
@@ -724,15 +734,27 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
                 const Call call{next_index++, pr.custom_tools.contains(qualified)};
                 calls[s->index] = call;
                 start_output();
-                ok = alive(sink.tool_call_start({call.index, new_call_id(), std::move(qualified), call.custom}));
+                ToolCall& t = turn_calls[call.index];
+                t = {new_call_id(), qualified, "", call.custom};
+                ok = alive(sink.tool_call_start({call.index, t.id, std::move(qualified), call.custom}));
             } else if (auto* a = std::get_if<chat::ArgsDelta>(&ev)) {
                 const Call& call = calls.at(a->index);
+                if (!call.custom) {
+                    turn_calls[call.index].arguments += a->text;
+                }
                 ok = call.custom || alive(sink.tool_call_arguments(call.index, a->text));
             } else if (auto* d = std::get_if<chat::CallDone>(&ev)) {
                 const Call& call = calls.at(d->index);
                 if (d->complete) {
                     any_done = true;
-                    ok = alive(sink.tool_call_done(call.index, call.custom ? custom_input(d->arguments) : ""));
+                    ToolCall& t = turn_calls[call.index];
+                    if (call.custom) {
+                        t.arguments = custom_input(d->arguments);
+                    } else if (t.arguments.empty()) {
+                        t.arguments = "{}";  // as Chat Completions sends it
+                    }
+                    turn.tool_calls.push_back(t);
+                    ok = alive(sink.tool_call_done(call.index, call.custom ? t.arguments : ""));
                 } else {
                     ok = alive(
                         sink.tool_call_incomplete(call.index, call.custom ? partial_custom_input(d->arguments) : ""));
@@ -815,7 +837,17 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
             if (access != nullptr) {
                 access->finish_reason = name(*out.finish);
             }
+            // Gone before the response's end: its next prompt will not hold this turn. A client that leaves once it
+            // has the whole response (a held one's usual close) still gets its turn checked.
+            const bool gone = disconnect != nullptr && disconnect->gone();
             sink.finish(*out.finish, out.usage);
+            if (handle.check_due()) {
+                if (gone) {
+                    handle.decline_check();
+                } else {
+                    render_check(handle, pr, turn, *f);
+                }
+            }
             return out;
         } else if (const auto* failure = std::get_if<Failure>(&event)) {
             end_error(api_error(*failure), headers_sent);
@@ -836,6 +868,45 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
         }
         // Counted and other progress: nothing for the sink.
     }
+}
+
+void Generation::render_check(Handle& handle, const Prepared& pr, const Message& turn, const p::FinalEvent& f) {
+    // The next prompt's defaults: no turn instruction. Mode, effort, tools and drop_thinking stay the Request's.
+    chat::Chat next = *pr.chat;
+    const auto at = static_cast<std::size_t>(next.messages.size());
+    chat::Message produced = chat_message(turn);
+    next.messages.push_back(produced);
+    next.messages.push_back(chat::Message{chat::Role::user, {chat::Block{chat::Block::Kind::text, ""}}});
+    next.tool_choice = {};
+    next.response_format = {};
+    next.constrain_calls = false;
+    next.constrain_json = false;
+    chat::Rendered rendered;
+    try {
+        rendered = chat::render(next);
+    } catch (const chat::RenderError& e) {
+        handle.decline_check();
+        log_render_check_failed(log_, f.id, "render_error", e.what());
+        return;
+    }
+    const std::int64_t from = pr.generate.cache->history_end.value_or(0);  // generate_cache always sets it
+    const std::int64_t to = rendered.message_ends.at(at);
+    const auto& parts = std::get<p::Parts>(rendered.prompt).parts;
+    if (from > to || std::cmp_greater(to, parts.size())) {
+        handle.decline_check();
+        log_render_check_failed(log_, f.id, "render_error", "the next render does not hold the sent history");
+        return;
+    }
+    p::Parts slice;
+    slice.parts.assign(parts.begin() + from, parts.begin() + to);
+    const std::string entry = pr.generate.cache->entry.value_or("");
+    const CheckAnswer answer = handle.check_render({"", entry, std::move(slice)});
+    log_render_check(
+        log_,
+        log_cache_,
+        log_text_,
+        {f.id, entry, f.prompt_tokens, f.completion_tokens, rendered, from, produced},
+        answer);
 }
 
 std::variant<Counted, ApiError> Generation::count(const Request& r, DisconnectSignal* disconnect) {

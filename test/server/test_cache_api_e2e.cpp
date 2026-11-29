@@ -34,7 +34,7 @@ const std::string cache_path = "/v1/ttiom/cache";
 struct Engine : InProcess {
     Engine() :
         InProcess(
-            {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump()},
+            {"engine.command=" + json::array({TTIOM_BIN, "--fake-backend"}).dump(), "log.traffic=all"},
             {"prompt_cache.min_tokens=256", "prompt_cache.orphan_ttl=1", "prompt_cache.host.mib=256"},
             false) {
         wait_healthy(port());
@@ -48,7 +48,40 @@ struct Engine : InProcess {
         REQUIRE(r.status == 200);
         return json::parse(r.body);
     }
-    json respond(const json& body) { return ok("POST", "/v1/responses", body); }
+    // A bound turn returns once its render check is answered too: the check may save a Restore Point, which would
+    // change the Entry under a GET that follows.
+    json respond(const json& body) {
+        json r = ok("POST", "/v1/responses", body);
+        if (body.contains("ttiom:cache")) {
+            wait_check();
+        }
+        return r;
+    }
+    // Until the last generate's id has two finals on the engine's stdout: its own and its check's.
+    void wait_check() {
+        const auto deadline = Clock::now() + slack(5s);
+        for (;;) {
+            std::string id;
+            int finals = 0;
+            for (const json& line : logs("engine_traffic")) {
+                const json q = json::parse(line["line"].get<std::string>(), nullptr, false);
+                if (!q.is_object()) {
+                    continue;
+                }
+                if (line["dir"] == "in" && q.value("type", "") == "generate") {
+                    id = q["id"];
+                    finals = 0;
+                } else if (line["dir"] == "out" && q.value("type", "") == "final" && q.value("id", "") == id) {
+                    ++finals;
+                }
+            }
+            if (finals >= 2) {
+                return;
+            }
+            REQUIRE_MESSAGE(Clock::now() < deadline, "the render check of " << id << " was not answered");
+            std::this_thread::sleep_for(2ms);
+        }
+    }
 };
 
 json user(const std::string& text) { return {{"role", "user"}, {"content", text}}; }

@@ -597,30 +597,40 @@ TEST_SUITE("cache_commands") {
         }
         CHECK(c.h.fake().record().steps == s0 + 1);  // all answered within the prefill step
         // From g's last step to its final, the reader keeps answering while the Step Thread runs end(): commit() and
-        // then its publish() of g's Resident (a TSan run covers resident() against them).
+        // then its publish() of g's Resident (a TSan run covers resident() against them). The loop scans every line
+        // from before the poll exactly once (one position across passes), so g's final cannot fall between two scans.
+        std::size_t scanned = c.h.out().count();
         REQUIRE(poll([&] { return c.h.fake().record().steps >= s0 + 2; }));
         int answered = 0;
         std::vector<std::string> sent;
+        std::optional<std::size_t> g_final;  // its line index
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        for (bool done = false; !done && std::chrono::steady_clock::now() < deadline; ++answered) {
+        for (; !g_final && std::chrono::steady_clock::now() < deadline; ++answered) {
             const std::size_t n = c.h.out().count();
             const std::string id = c.id();
             sent.push_back(id);
             c.h.send(answered % 2 == 0 ? command("cache.get", id, {{"entry", "a"}}) : command("cache.stats", id));
             REQUIRE(c.h.out().wait_count(n + 1));
             const std::vector<std::string> raw = c.h.out().raw();
-            for (std::size_t i = n; i < raw.size(); ++i) {
+            for (std::size_t i = scanned; i < raw.size(); ++i) {
                 const json l = json::parse(raw[i]);
                 if (l.at("type") == "final" && l.at("id") == "g") {
-                    done = true;
+                    g_final = i;
                 }
             }
+            scanned = raw.size();
         }
+        REQUIRE_MESSAGE(g_final, "g's final not seen within 5 s");
         REQUIRE(c.h.out().wait_for([&](const Lines& l) {
             return std::all_of(
                 sent.begin(), sent.end(), [&](const std::string& id) { return !of(l, "final", id).empty(); });
         }));
         const Lines all = c.h.out().lines();
+        // The reader answered the loop's first command while g still ran its last step or end().
+        const auto first_final = std::find_if(all.begin(), all.end(), [&](const json& l) {
+            return l.at("type") == "final" && l.at("id") == sent.front();
+        });
+        CHECK(static_cast<std::size_t>(first_final - all.begin()) < *g_final);
         for (const std::string& id : sent) {  // a get before the commit finds a deleted: unknown_entry
             const json f = of(all, "final", id).at(0);
             CAPTURE(f.dump());

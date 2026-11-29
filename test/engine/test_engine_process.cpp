@@ -1154,4 +1154,79 @@ TEST_SUITE("startup") {
         CAPTURE(message);
         CHECK(message.starts_with("reader: replica " + missing + ": cannot open the directory: "));
     }
+
+    // SSD-READS: SIGTERM after a Request's end flushes the SSD Tier's write-behind; a restarted engine restores to its
+    // end-of-generation Restore Point.
+    TEST_CASE("SIGTERM within 1 s of a final: the prompt_cache_flush diag, the point on disk, a restart restores it") {
+        namespace fs = std::filesystem;
+        std::string tmpl = (fs::temp_directory_path() / "ttiom-process-ssd-XXXXXX").string();
+        REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+        struct Remove {
+            fs::path path;
+            explicit Remove(fs::path p) : path(std::move(p)) {}
+            Remove(const Remove&) = delete;
+            Remove& operator=(const Remove&) = delete;
+            ~Remove() {
+                std::error_code ec;
+                fs::remove_all(path, ec);
+            }
+        } const tmp(tmpl);
+        const fs::path dir = tmp.path / "pc";
+        std::vector<std::int32_t> prompt(3000);
+        for (std::size_t k = 0; k < prompt.size(); ++k) {
+            prompt[k] = 3 + 'a' + static_cast<std::int32_t>((k * 7) % 26);
+        }
+        const std::vector<std::string> args{
+            "--fake-backend",
+            "--set",
+            "fake.eos_after=-1",
+            "--set",
+            "prompt_cache.ssd.dirs=" + json::array({{{"path", dir.string()}, {"max_gib", 1}}}).dump()};
+        const auto gen = [](const std::string& id, const std::vector<std::int32_t>& tokens) {
+            return json{{"type", "generate"}, {"id", id}, {"tokens", tokens}, {"max_tokens", 8}, {"temperature", 0}}
+                       .dump() +
+                   "\n";
+        };
+        std::vector<std::int32_t> follow = prompt;
+        {
+            Subprocess p({TTIOM_BIN, args[0], args[1], args[2], args[3], args[4]});
+            const auto deadline = Clock::now() + Subprocess::default_timeout();
+            p.write(gen("a", prompt));
+            REQUIRE(p.wait_line(
+                Subprocess::Stream::out, [](const std::string& l) { return is_type(l, "final"); }, deadline));
+            p.signal(SIGTERM);
+            const Outcome o = collect(p, deadline);
+            CHECK(o.f.exit_code == 0);
+            CHECK(o.strict_error.empty());
+            for (const json& t : of_type(o.out, "token")) {
+                follow.push_back(t.at("token").get<std::int32_t>());
+            }
+            std::int64_t flushed = -1;
+            for (const json& e : of_type(o.err, "diag")) {
+                if (e.contains("prompt_cache_flush")) {
+                    flushed = e.at("prompt_cache_flush").at("objects").get<std::int64_t>();
+                }
+            }
+            CHECK(flushed > 0);
+        }
+        std::int64_t end_point = 0;
+        for (const auto& e : fs::recursive_directory_iterator(dir)) {
+            if (e.path().extension() == ".pt") {
+                const std::string name = e.path().stem().string();  // <key>-<position>-<bytes>
+                const std::size_t a = name.find('-'), b = name.find('-', a + 1);
+                end_point = std::max<std::int64_t>(end_point, std::stoll(name.substr(a + 1, b - a - 1)));
+            }
+        }
+        CHECK(end_point > 3000);  // the end-of-generation point
+        follow.insert(follow.end(), {100, 101, 102});
+        Subprocess p({TTIOM_BIN, args[0], args[1], args[2], args[3], args[4]});
+        const auto deadline = Clock::now() + Subprocess::default_timeout();
+        p.write(gen("f", follow));
+        p.close_stdin();
+        const Outcome o = collect(p, deadline);
+        CHECK(o.f.exit_code == 0);
+        const auto finals = of_type(o.out, "final");
+        REQUIRE(finals.size() == 1);
+        CHECK(finals[0].at("cached_tokens") == end_point);
+    }
 }

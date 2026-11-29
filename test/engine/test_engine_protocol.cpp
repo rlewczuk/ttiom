@@ -265,7 +265,7 @@ TEST_SUITE("protocol") {
             CHECK(f.at("timings").at("queue_ms") == 0.0);
             CHECK(f.at("timings").at("prefill_ms") == 0.0);
             CHECK(f.at("stats").at("routed_picks") == 0);
-            for (const auto& [phase, p] : f.at("timings").at("breakdown").items()) {  // the eight counts too
+            for (const auto& [phase, p] : f.at("timings").at("breakdown").items()) {  // the nine counts too
                 CAPTURE(phase);
                 for (const char* k :
                      {"routed_picks",
@@ -275,7 +275,8 @@ TEST_SUITE("protocol") {
                       "ssd_demand_bytes",
                       "ssd_promotion_bytes",
                       "ssd_prefetch_bytes",
-                      "ssd_fill_bytes"}) {
+                      "ssd_fill_bytes",
+                      "ssd_cache_bytes"}) {
                     CAPTURE(k);
                     CHECK(p.at(k) == 0);
                 }

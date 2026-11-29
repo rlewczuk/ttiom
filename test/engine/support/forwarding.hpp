@@ -139,6 +139,7 @@ public:
     ttiom::engine::Counters counters() const override { return fake_.counters(); }
     ttiom::engine::Picks session_picks(std::int32_t session) const override { return fake_.session_picks(session); }
     bool save_profile() override { return fake_.save_profile(); }
+    ttiom::reader::Reader* reader() override { return fake_.reader(); }
     ttiom::engine::KvLayout kv_layout() const override { return fake_.kv_layout(); }
     std::int64_t point_reach(std::int32_t s) const override { return fake_.point_reach(s); }
     void read_rows(std::int32_t s, std::int64_t first, std::int64_t end, std::span<std::byte> out) override {

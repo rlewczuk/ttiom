@@ -22,6 +22,7 @@
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/prompt_cache/key.hpp"
 #include "ttiom/prompt_cache/retention.hpp"
+#include "ttiom/prompt_cache/ssd.hpp"
 #include "ttiom/prompt_cache/store.hpp"
 #include "ttiom/protocol/event.hpp"
 #include "ttiom/protocol/request.hpp"
@@ -29,6 +30,10 @@
 // The engine's side of the Prompt Cache (006-CACHE/ENGINE-SAVE, ENGINE-RESTORE; docs/engine.md § Prompt Cache): the
 // lookup and restore at admission, a generate's Restore Point targets, the reads after its prompt calls and at its
 // end, the commit of its Cache Entry, and the Sessions' resident chains.
+namespace ttiom::engine {
+class DelayedPreadReader;  // engine/cache_reads.hpp
+}
+
 namespace ttiom::engine::detail {
 
 class Running;   // engine/request.hpp
@@ -55,8 +60,42 @@ const char* point_kind_name(prompt_cache::PointKind);
 // A Restore Point's payload: read_point(R)'s bytes, then read_rows(⌊R/B⌋·B, R)'s (none when R is a multiple of B).
 std::uint64_t point_payload_bytes(const KvLayout&, std::int64_t R, std::int32_t block_tokens);
 
-// Step Thread only, but residents(), resident(tokens, kv_tokens) and the Store, which are thread-safe. Made only while
-// the Prompt Cache is on.
+// A generate's arrival prefetch (SSD-READS): its chain up to the Restore Point held against eviction, the objects only
+// on SSD being read into the host Tier. Its Hold is freed only after the fetch's done ran or its cancel returned
+// (SSD-STORE R2-1). Destroyed with at most queue_mutex held, never out_mutex: it may cancel through the Tier, which
+// takes the Store's lock. A closed Tier (Link::tier null) has cancelled and waited for every read already.
+class Prefetch {
+public:
+    struct Link {
+        std::mutex mutex;
+        prompt_cache::SsdTier* tier = nullptr;
+    };
+    Prefetch(std::shared_ptr<Link>, prompt_cache::Hold);
+    ~Prefetch();
+    Prefetch(const Prefetch&) = delete;
+    Prefetch& operator=(const Prefetch&) = delete;
+    // Ends the fetch: its unfinished reads cancelled; then its result (indexes into hold().objects()).
+    const prompt_cache::FetchResult& finish();
+    const prompt_cache::Hold& hold() const { return hold_; }
+
+private:
+    friend class PromptCache;
+    struct State {
+        std::mutex mutex;
+        bool done = false;
+        prompt_cache::FetchResult result;
+    };
+    void cancel();
+
+    std::shared_ptr<Link> link_;
+    prompt_cache::Hold hold_;
+    std::shared_ptr<State> state_ = std::make_shared<State>();
+    std::uint64_t fetch_ = 0;
+    bool started_ = false, finished_ = false;
+};
+
+// Step Thread only, but residents(), resident(tokens, kv_tokens), prefetch() and the Store, which are thread-safe.
+// Made only while the Prompt Cache is on.
 class PromptCache {
 public:
     struct Options {
@@ -78,6 +117,37 @@ public:
     CacheMatch admit(std::span<const std::int32_t> prompt, const Request&, Backend&);
     // A score's Session: choose_session's no-match rule.
     std::int32_t free_session() const;
+
+    // The SSD Tier (SSD-READS), opened by run() before `ready` over the usable dirs: a failure is one
+    // prompt_cache_dir_unusable per dir and no Tier. `reads` is the read interface, kept until close_ssd.
+    struct SsdSettings {
+        std::vector<PromptCacheDir> dirs;
+        bool persist = true, fsync = false;
+        double write_bytes_per_s = 256.0 * 1048576;
+    };
+    void open_ssd(const SsdSettings&, std::unique_ptr<prompt_cache::ObjectReader> reads);
+    bool ssd_open() const { return ssd_ != nullptr; }
+    // Any thread while open: ready.prompt_cache.ssd, and the Tier's figures for cache.stats.
+    nlohmann::json ssd_ready() const;
+    std::optional<prompt_cache::SsdStats> ssd_stats() const;
+    // The clean exit: every due and pending write, unthrottled, then the prompt_cache_flush diag's fields.
+    prompt_cache::FlushResult flush_ssd();
+    // Destroys the Tier (its reads cancelled and waited for), then the read interface; a fake one's log is kept.
+    void close_ssd();
+    const DelayedPreadReader* fake_reads() const { return fake_reads_; }
+    // The stdin reader, while the Tier is open: a passed generate's store-only lookup (no touch, held) and the read of
+    // its objects only on SSD, at priority cache. Null with no Tier, or nothing held.
+    std::shared_ptr<Prefetch> prefetch(std::span<const std::int32_t> ids);
+    // Between admit and begin, the Step Thread: the held objects still only on SSD are read, waited for until
+    // `deadline`, the unfinished ones cancelled. With any missing, the lookup is redone below the first of them, with
+    // no new reads, until every held object has its payload; tier `ssd` when a restored object was read; one
+    // prompt_cache_read_failed for the missing ones that failed or timed out.
+    void load(
+        const Running&,
+        CacheMatch&,
+        std::span<const std::int32_t> prompt,
+        std::chrono::steady_clock::time_point deadline,
+        Prefetch* arrival = nullptr);
     // Running::begin, the `admission`-th request: with `match` (a generate's) its restore, else reset; the Session
     // busy, its resident chain the restored prompt rows. A stored object failing its check is discarded and looked
     // up once more, else R = 0, with warning prompt_cache_restore_failed; `match` is left as restored. Returns the time
@@ -156,6 +226,11 @@ private:
     void remember(const std::string& entry, LastTurn);
 
     std::shared_ptr<prompt_cache::Store> store_;
+    // Destroyed in reverse: the Tier before its read interface, both before the Store.
+    std::unique_ptr<prompt_cache::ObjectReader> ssd_reads_;
+    const DelayedPreadReader* fake_reads_ = nullptr;
+    std::unique_ptr<prompt_cache::SsdTier> ssd_;
+    std::shared_ptr<Prefetch::Link> link_ = std::make_shared<Prefetch::Link>();
     KvLayout layout_;
     std::function<void(std::string_view, std::string_view)> warn_;
     std::int32_t device_sessions_;

@@ -261,6 +261,10 @@ const std::set<std::string> engine_keys = {
     "prompt_cache.log.dir",
     "prompt_cache.salt",
     "prompt_cache.reproducible",
+    "prompt_cache.ssd.dirs",
+    "prompt_cache.ssd.fsync",
+    "prompt_cache.ssd.write_mib_s",
+    "prompt_cache.ssd.persist",
     "placement.policy",
     "placement.strata.heat_scale",
     "placement.strata.decay",
@@ -297,6 +301,7 @@ const std::set<std::string> fake_keys = {
     "fake.kv_logits",
     "fake.special_logit",
     "fake.markup_logit",
+    "fake.cache_read_ms",
 };
 
 std::set<std::string> keys_of(const json& object) {
@@ -823,6 +828,49 @@ TEST_SUITE("config") {
         CHECK_FALSE(prompt_cache_wanted(with_sets({"prompt_cache.host.mib=0"})));
         CHECK_FALSE(prompt_cache_wanted(with_sets({"reproducible=true"})));
         CHECK(prompt_cache_wanted(with_sets({"reproducible=true", "prompt_cache.reproducible=true"})));
+    }
+
+    TEST_CASE("prompt_cache.ssd.*: defaults; dirs [{path, max_gib}], a path twice and dirs with host 0 are errors") {
+        const Config c = with_sets({});
+        const json e = event_of(c);
+        CHECK(e["config"]["prompt_cache.ssd.dirs"] == json::array());
+        CHECK(e["config"]["prompt_cache.ssd.fsync"] == false);
+        CHECK(e["config"]["prompt_cache.ssd.write_mib_s"] == 256);
+        CHECK(e["config"]["prompt_cache.ssd.persist"] == true);
+        CHECK(c.prompt_cache_ssd_dirs().empty());
+        const auto dirs =
+            with_sets({R"(prompt_cache.ssd.dirs=[{"path":"/a","max_gib":1.5},{"path":"/b","max_gib":2}])"})
+                .prompt_cache_ssd_dirs();
+        REQUIRE(dirs.size() == 2);
+        CHECK(dirs[0].path == "/a");
+        CHECK(dirs[0].max_gib == 1.5);
+        CHECK(dirs[1].path == "/b");
+        CHECK(dirs[1].max_gib == 2.0);
+        CHECK(with_sets({"prompt_cache.ssd.write_mib_s=1"}).get_int("prompt_cache.ssd.write_mib_s") == 1);
+        CHECK(with_sets({"fake.cache_read_ms=5"}, true).get_int("fake.cache_read_ms") == 5);
+        for (const char* bad :
+             {"prompt_cache.ssd.dirs=/a",
+              R"(prompt_cache.ssd.dirs=["/a"])",
+              R"(prompt_cache.ssd.dirs=[{"path":"/a"}])",
+              R"(prompt_cache.ssd.dirs=[{"path":"","max_gib":1}])",
+              R"(prompt_cache.ssd.dirs=[{"path":"/a","max_gib":0}])",
+              R"(prompt_cache.ssd.dirs=[{"path":"/a","max_gib":1048577}])",  // over 1 PiB
+              R"(prompt_cache.ssd.dirs=[{"path":"/a","max_gib":"1"}])",
+              R"(prompt_cache.ssd.dirs=[{"path":"/a","max_gib":1,"x":1}])",
+              R"(prompt_cache.ssd.dirs=[{"path":"/a","max_gib":1},{"path":"/a","max_gib":2}])",
+              "prompt_cache.ssd.write_mib_s=0",
+              "prompt_cache.ssd.fsync=1",
+              "prompt_cache.ssd.persist=1"}) {
+            CAPTURE(bad);
+            const std::string key(std::string_view(bad).substr(0, std::string_view(bad).find('=')));
+            check_names(set_error(bad), key);
+        }
+        check_names(
+            error_of([] {
+                (void)with_sets({R"(prompt_cache.ssd.dirs=[{"path":"/a","max_gib":1}])", "prompt_cache.host.mib=0"});
+            }),
+            "prompt_cache.ssd.dirs");
+        CHECK(set_error("fake.cache_read_ms=-1", true).key() == "fake.cache_read_ms");
     }
 
     TEST_CASE("prompt_cache.device.sessions: default 0; 0-31; sessions + it <= 32 names both keys; kv_sets") {

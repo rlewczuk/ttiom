@@ -14,6 +14,8 @@ target_sources(libttiom
         cache_commands.hpp
         cache_lookup.cpp
         cache_lookup.hpp
+        cache_reads.cpp
+        cache_reads.hpp
         codec.cpp
         config.cpp
         device_backend.cpp

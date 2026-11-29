@@ -54,7 +54,8 @@ CacheMatch lookup(
     pc::Store& store,
     std::span<const Resident> residents,
     LookupMode mode,
-    std::optional<std::string_view> entry) {
+    std::optional<std::string_view> entry,
+    std::int64_t max_R) {
     CacheMatch m;
     const auto n = static_cast<std::int64_t>(prompt.size());
     const std::size_t sessions = residents.size();
@@ -66,9 +67,10 @@ CacheMatch lookup(
         return m;
     }
     const std::int64_t last = n - 1;  // R is never n: at least one row is prefilled
+    const std::int64_t stored_max = max_R < 0 ? last : std::min(last, max_R);  // the stored objects' limit
     const std::int64_t B = store.block_tokens();
     const pc::Chain c(store.ns(), prompt);
-    const pc::Match alone = store.lookup(c, peek(last, 0));
+    const pc::Match alone = store.lookup(c, peek(stored_max, 0));
     m.blocks = alone.blocks;
     std::vector<std::int64_t> live(sessions, 0);  // the in-place part of I_s: rules (a) and (b)
     std::int64_t idle_shared = 0, deepest = alone.cached_tokens;
@@ -90,8 +92,8 @@ CacheMatch lookup(
             I = {.R = cut, .source = MatchSource::in_place};
         }
         live[s] = I.R;
-        if (cap >= 1) {  // (c) a stored point within the resident rows
-            const pc::Match snap = store.lookup(c, peek(cap, e));
+        if (std::min(cap, stored_max) >= 1) {  // (c) a stored point within the resident rows
+            const pc::Match snap = store.lookup(c, peek(std::min(cap, stored_max), e));
             if (snap.cached_tokens > I.R) {
                 I = {.R = snap.cached_tokens, .source = MatchSource::snapshot};
             }
@@ -99,7 +101,7 @@ CacheMatch lookup(
         m.in_place[s] = I;
         SessionPlan U = I;  // ties: the plan with less upload
         // At e = 0 it is `alone`'s lookup.
-        const std::int64_t u = e > 0 ? store.lookup(c, peek(last, e)).cached_tokens : alone.cached_tokens;
+        const std::int64_t u = e > 0 ? store.lookup(c, peek(stored_max, e)).cached_tokens : alone.cached_tokens;
         if (u > I.R) {
             U = {.R = u, .source = MatchSource::rows};
         }
@@ -126,15 +128,16 @@ CacheMatch lookup(
     std::int64_t R = live[s];
     MatchSource source = R > 0 ? MatchSource::in_place : MatchSource::none;
     if (plan.source == MatchSource::snapshot || plan.source == MatchSource::rows) {
-        // Held and touched; eviction since the peeks may have lowered it. Until 006-CACHE/SSD-READS no SSD Tier is
-        // hooked, so a held object without a host payload is a miss.
+        // Held and touched; eviction since the peeks may have lowered it. A held object only on SSD is loaded
+        // before the restore (PromptCache::load).
         pc::Match held = store.lookup(
             c,
-            {.max_position = static_cast<std::int32_t>(plan.source == MatchSource::snapshot ? cap : last),
+            {.max_position =
+                 static_cast<std::int32_t>(std::min(plan.source == MatchSource::snapshot ? cap : last, stored_max)),
              .covered = static_cast<std::int32_t>(e),
              .touch = true,
              .hold = true});
-        if (held.cached_tokens > R && held.tier == pc::Tier::host) {
+        if (held.cached_tokens > R) {
             R = held.cached_tokens;
             source = R <= ms ? MatchSource::snapshot : MatchSource::rows;
             m.upload = {.from = source == MatchSource::rows ? e : R, .hold = std::move(held.hold)};

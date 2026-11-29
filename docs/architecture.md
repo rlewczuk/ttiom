@@ -1508,8 +1508,8 @@ With IQ2_XS at this cap the region is 150,309,363,712 B of the Host Cache entry'
 
 ```cpp
 namespace ttiom::reader {
-enum class Priority : std::uint8_t { demand, promotion, prefetch };      // served in this order
-enum class ByteClass : std::uint8_t { demand, promotion, prefetch, fill };  // counted apart; fill reads at prefetch
+enum class Priority : std::uint8_t { demand, cache, promotion, prefetch };      // served in this order
+enum class ByteClass : std::uint8_t { demand, promotion, prefetch, fill, cache };  // fill at prefetch, cache at cache
 enum class Pack : std::uint32_t { coded, host };  // FileRange::file: resolved to the pack's copies
 using Ticket = std::uint64_t;
 
@@ -1548,7 +1548,7 @@ struct ReaderFiles {                  // Replicas::files() gives it; host tests 
                                                      // directory <sysfs>/block/<name>; empty: by st_dev
 };
 struct ReaderStats {                  // for OFFLINE-MISS's and REPLICAS's reports
-    std::array<std::uint64_t, 4> bytes{};                   // completed parts' bytes per ByteClass
+    std::array<std::uint64_t, 5> bytes{};                   // completed parts' bytes per ByteClass
     std::vector<std::array<std::uint64_t, 4>> drive_bytes;  // the same per drive
     std::vector<double> drive_rate_bps;                     // each drive's rate (calibrated seed, then measured)
     std::uint64_t demand_reads = 0;                         // demand reads ended done
@@ -1565,11 +1565,12 @@ public:
 
     // Any thread.
     Ticket submit(ReadRequest);
+    Ticket submit(CacheRead);  // a Prompt Cache object file in cache_dirs[dir]: parts on that dir's drive
     void raise(Ticket, Priority);     // a join: the read's unstarted parts move up to the priority
     bool cancel(Ticket);              // drops its unstarted parts; true if a part had started (done still runs)
     void uploading(int card, bool on);  // non-blocking: card's upload count ±1 (CACHE's I/O thread, via ENGINE)
     placement::IoSnapshot snapshot() const;               // for Tick.io
-    std::span<const placement::Drive> drives() const;     // for Budgets.drives
+    std::span<const placement::Drive> drives() const;     // for Budgets.drives: the drives holding a pack
     int lanes(Pack) const;            // "reader lanes": Σ pool depth (after the Engram-drive cap) over the
                                       // drives holding a copy of the pack
     const std::string& disk(int drive) const;  // the whole-disk name (nvme0n1)
@@ -1599,7 +1600,7 @@ int choose(std::span<const Candidate>, bool round_robin, Priority, std::uint64_t
 ```
 
 - **Pools.** One pread pool per drive, with as many threads as its queue depth: the calibrated depth (1 for `/v/data1`'s 660p, `docs/PERF.md` § Reader calibration; 8 for the SN3000 by `research/ssd-throughput.md`), a `reader.depth` override, or 2 without a calibration. Every pool thread runs on `reader.cpus`, the service CPUs (§ 2).
-- **Priorities.** Each drive keeps one FIFO per priority; a free thread takes the head of the highest non-empty one. Demand reads go whole (one read per record, or split, below). Promotion, prefetch and fill reads go in parts of at most `reader.part_kib` (4,096 KiB, whole 4 KiB pages; a Promotion's parts are cut at whole 69,632 B staging units, 60 of them = 4,177,920 B, § 5.3), and a part starts on a drive only while no demand read is queued for that drive. A demand read thus waits at most for the parts already started there.
+- **Priorities.** Each drive keeps one FIFO per priority; a free thread takes the head of the highest non-empty one. Demand reads go whole (one read per record, or split, below). Promotion, prefetch and fill reads go in parts of at most `reader.part_kib` (4,096 KiB, whole 4 KiB pages; a Promotion's parts are cut at whole 69,632 B staging units, 60 of them = 4,177,920 B, § 5.3), and a part starts on a drive only while no demand read is queued for that drive. A demand read thus waits at most for the parts already started there. Priority `cache` (SSD-READS), between demand and Promotion, reads the Prompt Cache's SSD Tier files (`CacheRead`: a file the caller opened in `ReaderConfig::cache_dirs[dir]`, a 4 KiB-aligned offset and destination of any size, parts of `reader.part_kib` on that dir's drive with no choice of copy, the last part possibly short). A cache dir on a disk with no pack copy gets a pool of its own after the pack drives (its calibration entry's depth, else `reader.depth`'s, else 2, no `reader_uncalibrated`); `drives()`, `snapshot().drive_rate_bps` and `snapshot().queued` leave cache-only drives and cache bytes out, since the Policy plans expert reads only (`all_drives()` lists every drive). Queued cache bytes count ahead of Promotion and prefetch parts in the choice of copy.
 - **Join.** `raise` moves a read in flight to a higher priority: a demand read for an expert whose prefetch or fill is in flight raises that read instead of reading again (`HostCache::demand`), so no expert is read twice for one miss.
 - **Cancel.** `cancel` drops a read's unstarted parts; its started parts finish into their destination, and `done` reports `cancelled`.
 - **Engram's drive.** On the drive that holds `engram.gguf` the pool's depth is `reader.engram_drive_depth`, by default the calibrated depth − 1 (at least 1), so Engram's buffered reads keep a lane (`spec.md` § Reader and Replicas).

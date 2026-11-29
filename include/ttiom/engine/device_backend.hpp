@@ -8,11 +8,13 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 #include "ttiom/cache/expert_cache.hpp"
 #include "ttiom/dense/device.hpp"
 #include "ttiom/dense/step.hpp"
 #include "ttiom/engine/backend.hpp"
+#include "ttiom/engine/config.hpp"
 #include "ttiom/engram/lookup.hpp"
 #include "ttiom/host/host_form.hpp"
 #include "ttiom/host/thread_pool.hpp"
@@ -64,6 +66,7 @@ struct DeviceParams {
     host::FormKind host_form = host::FormKind::iq2_xs;
     bool prompt_cache = false;                      // prompt_cache_wanted: step memory adds the host Tier's entry
     std::optional<std::uint64_t> prompt_cache_mib;  // prompt_cache.host.mib; nullopt: "auto"
+    std::vector<SsdDirKey> prompt_cache_ssd_dirs;   // prompt_cache.ssd.dirs while prompt_cache; prepared at step reader
     // dense.breakdown, engram.breakdown and moe.breakdown stay null here: the backend points them at its own.
 };
 
@@ -106,8 +109,13 @@ std::optional<std::string> slot_floor_failure(
 std::unique_ptr<host::ThreadPool> make_cold_pool(const host::ThreadPoolOptions&);
 
 // Step reader's diag (docs/engine.md § Startup): {"reader": {"choice", "drives": [{disk, model, depth, rate_bps,
-// card_links, packs, engram, copies}]}}; a drive's copies are the Replicas' copies on its disk.
-nlohmann::json reader_diag(const reader::Reader&, const reader::Replicas&, bool round_robin);
+// card_links, packs, engram, copies, cache}]}} over every drive, the cache-only ones last; a drive's copies are the
+// Replicas' copies on its disk, its cache the cache_dirs (the reader's) read on it.
+nlohmann::json reader_diag(
+    const reader::Reader&,
+    const reader::Replicas&,
+    bool round_robin,
+    std::span<const std::filesystem::path> cache_dirs = {});
 
 // What the KV depends on (006-CACHE/ENGINE-SAVE spec § Namespace): `name:checksum` of each manifest file of role
 // device-pack, coded-pack, engram, and host-pack under iq2_xs, in manifest order, then `host.form=<form>`, joined by

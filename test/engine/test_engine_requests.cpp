@@ -183,7 +183,8 @@ constexpr const char* kPhaseCounts[] = {
     "ssd_demand_bytes",
     "ssd_promotion_bytes",
     "ssd_prefetch_bytes",
-    "ssd_fill_bytes"};
+    "ssd_fill_bytes",
+    "ssd_cache_bytes"};
 
 // final.timings.breakdown's `phase`: every field, total_ms the phase's timings value, other_ms the remainder;
 // returns the phase object.
@@ -248,7 +249,7 @@ void check_phase_sums(const json& final_line, bool tiers) {
     }
 }
 
-// A phase's eight counts, in kPhaseCounts' order.
+// A phase's nine counts, in kPhaseCounts' order.
 std::vector<std::uint64_t> phase_counts(const json& final_line, const std::string& phase) {
     const json& p = final_line.at("timings").at("breakdown").at(phase);
     std::vector<std::uint64_t> v;
@@ -394,6 +395,7 @@ TEST_SUITE("requests") {
                   "ssd_promotion_bytes",
                   "ssd_prefetch_bytes",
                   "ssd_fill_bytes",
+                  "ssd_cache_bytes",
                   "stall_ms"}) {
                 CAPTURE(k);
                 CHECK(st.at(k) == 0);  // FakeBackend has no Host Cache and no reader
@@ -1433,6 +1435,7 @@ TEST_SUITE("requests") {
                 c.ssd_promotion_bytes = 2'000'000 + (8192 * calls_);
                 c.ssd_prefetch_bytes = 3'000'000 + (16384 * calls_);
                 c.ssd_fill_bytes = 4'000'000 + (32768 * calls_);
+                c.ssd_cache_bytes = 6'000'000 + (131072 * calls_);
                 c.promotions_from_host = 9000 + (3 * calls_);
                 c.promotion_bytes = 5'000'000 + (65536 * calls_);
                 c.promotion_upload_ms = 100.0 + (0.5 * static_cast<double>(calls_));
@@ -1504,7 +1507,7 @@ TEST_SUITE("requests") {
         CHECK(h.join() == 0);
         const Lines out = h.out().lines();
 
-        // A phase's eight counts from the script: `rows` of the request's own rows and `own` of its bumping calls,
+        // A phase's nine counts from the script: `rows` of the request's own rows and `own` of its bumping calls,
         // `calls` bumping calls in all (every Session's) since its previous charged call, each `one` step.
         const auto expected = [](std::uint64_t rows, std::uint64_t own, std::uint64_t calls) {
             const std::uint64_t routed = 240 * rows, host = 7 * own, offline = 3 * own;
@@ -1516,7 +1519,8 @@ TEST_SUITE("requests") {
                 4096 * calls,
                 8192 * calls,
                 16384 * calls,
-                32768 * calls};
+                32768 * calls,
+                131072 * calls};
         };
 
         const auto check_final = [](const json& f, std::uint64_t calls, double stall, double own_stall) {
@@ -1529,6 +1533,7 @@ TEST_SUITE("requests") {
             CHECK(st.at("ssd_promotion_bytes") == 8192 * calls);
             CHECK(st.at("ssd_prefetch_bytes") == 16384 * calls);
             CHECK(st.at("ssd_fill_bytes") == 32768 * calls);
+            CHECK(st.at("ssd_cache_bytes") == 131072 * calls);
             CHECK(st.at("promotions_from_host") == 3 * calls);
             CHECK(st.at("promotion_bytes") == 65536 * calls);  // lifetime deltas, as promotions
             CHECK(st.at("promotion_upload_ms").get<double>() == doctest::Approx(0.5 * static_cast<double>(calls)));
@@ -1673,17 +1678,20 @@ TEST_SUITE("requests") {
                      .promotion = 200 * n,
                      .prefetch = 300 * n,
                      .fill = 400 * n,
+                     .cache = 500 * n,
                      .rate_bps = 1e9 + static_cast<double>(n)},
                     {.disk = "fake1n1",
                      .demand = 1 * n,
                      .promotion = 2 * n,
                      .prefetch = 3 * n,
                      .fill = 4 * n,
+                     .cache = 5 * n,
                      .rate_bps = 2e9}};
                 c.ssd_demand_bytes = 101 * n;
                 c.ssd_promotion_bytes = 202 * n;
                 c.ssd_prefetch_bytes = 303 * n;
                 c.ssd_fill_bytes = 404 * n;
+                c.ssd_cache_bytes = 505 * n;
                 return c;
             }
             std::uint64_t reads() const { return reads_; }
@@ -1691,11 +1699,12 @@ TEST_SUITE("requests") {
         private:
             mutable std::uint64_t reads_ = 0;
         };
-        constexpr std::array<std::pair<const char*, const char*>, 4> kClasses = {
+        constexpr std::array<std::pair<const char*, const char*>, 5> kClasses = {
             {{"demand", "ssd_demand_bytes"},
              {"promotion", "ssd_promotion_bytes"},
              {"prefetch", "ssd_prefetch_bytes"},
-             {"fill", "ssd_fill_bytes"}}};
+             {"fill", "ssd_fill_bytes"},
+             {"cache", "ssd_cache_bytes"}}};
         // Per class, the drives' bytes sum to the ssd_<class>_bytes beside them; each entry has exactly `keys`.
         const auto check_drives = [&](const json& at, const std::set<std::string>& keys) {
             const json& drives = at.at("drives");
@@ -1716,8 +1725,8 @@ TEST_SUITE("requests") {
                 CHECK(sum == at.at(field).get<std::uint64_t>());
             }
         };
-        const std::set<std::string> stats_keys{"disk", "demand", "promotion", "prefetch", "fill", "rate_bps"};
-        const std::set<std::string> phase_keys{"disk", "demand", "promotion", "prefetch", "fill"};
+        const std::set<std::string> stats_keys{"disk", "demand", "promotion", "prefetch", "fill", "cache", "rate_bps"};
+        const std::set<std::string> phase_keys{"disk", "demand", "promotion", "prefetch", "fill", "cache"};
 
         EngineHarness h({"fake.eos_after=-1", "prefill.chunk_tokens=32"});
         TwoDrives two(h);

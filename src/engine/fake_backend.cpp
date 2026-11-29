@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "dense/sampling.hpp"
+#include "engine/cache_reads.hpp"
 #include "engine/kv_reach.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
@@ -119,6 +120,12 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
     profile_writes_(!config.placement().profile.read_only && !config.placement().profile.shipped_only),
     prompt_cache_bytes_(!prompt_cache_wanted(config) ? 0 : config.prompt_cache_host_mib().value_or(4096) << 20),
     prompt_cache_source_(config.prompt_cache_host_mib() ? "set" : "host_cache"),
+    prompt_cache_dirs_(
+        prompt_cache_wanted(config)
+            ? prepare_cache_dirs(
+                  config.prompt_cache_ssd_dirs(),
+                  [&notices](std::string_view code, std::string_view message) { notices.warning(code, message); })
+            : std::vector<PromptCacheDir>{}),
     seqs_(static_cast<std::size_t>(sessions_)),
     breakdown_(perf::Breakdown::Options{
         .timed = config.get_bool("perf.breakdown"),
@@ -189,7 +196,8 @@ ModelInfo FakeBackend::info() const {
         .kv_identity = "fake\nfake.salt=" + std::to_string(salt_),
         .prompt_cache_host_bytes = prompt_cache_bytes_,
         .prompt_cache_host_source = prompt_cache_bytes_ == 0 ? "" : prompt_cache_source_,
-        .kv_sets = sessions_};
+        .kv_sets = sessions_,
+        .prompt_cache_ssd_dirs = prompt_cache_dirs_};
 }
 
 void FakeBackend::load_initial_experts(bool wait) {

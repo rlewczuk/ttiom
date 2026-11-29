@@ -28,6 +28,7 @@ Counters operator-(const Counters& a, const Counters& b) {
         .ssd_promotion_bytes = a.ssd_promotion_bytes - b.ssd_promotion_bytes,
         .ssd_prefetch_bytes = a.ssd_prefetch_bytes - b.ssd_prefetch_bytes,
         .ssd_fill_bytes = a.ssd_fill_bytes - b.ssd_fill_bytes,
+        .ssd_cache_bytes = a.ssd_cache_bytes - b.ssd_cache_bytes,
         .promotions_from_host = a.promotions_from_host - b.promotions_from_host,
         .promotion_bytes = a.promotion_bytes - b.promotion_bytes,
         .promotion_upload_ms = a.promotion_upload_ms - b.promotion_upload_ms,
@@ -43,6 +44,7 @@ std::vector<DriveCounters> drive_delta(const std::vector<DriveCounters>& a, cons
         out[i].promotion -= b[i].promotion;
         out[i].prefetch -= b[i].prefetch;
         out[i].fill -= b[i].fill;
+        out[i].cache -= b[i].cache;
     }
     return out;
 }
@@ -57,6 +59,7 @@ void add_drive_bytes(std::vector<DriveCounters>& sum, const std::vector<DriveCou
         sum[i].promotion += delta[i].promotion;
         sum[i].prefetch += delta[i].prefetch;
         sum[i].fill += delta[i].fill;
+        sum[i].cache += delta[i].cache;
     }
 }
 
@@ -71,7 +74,8 @@ json drives_json(const std::vector<DriveCounters>& drives, bool rate) {
             {"demand", d.demand},
             {"promotion", d.promotion},
             {"prefetch", d.prefetch},
-            {"fill", d.fill}};
+            {"fill", d.fill},
+            {"cache", d.cache}};
         if (rate) {
             j["rate_bps"] = d.rate_bps;
         }
@@ -132,6 +136,7 @@ json phase_breakdown(const perf::Totals& t, const PhaseCounts& c, double total_m
     j["ssd_promotion_bytes"] = c.ssd_promotion_bytes;
     j["ssd_prefetch_bytes"] = c.ssd_prefetch_bytes;
     j["ssd_fill_bytes"] = c.ssd_fill_bytes;
+    j["ssd_cache_bytes"] = c.ssd_cache_bytes;
     j["drives"] = drives_json(c.drives, false);
     return j;
 }
@@ -186,6 +191,7 @@ protocol::FinalEvent final_event(
             {"ssd_promotion_bytes", stats.ssd_promotion_bytes},
             {"ssd_prefetch_bytes", stats.ssd_prefetch_bytes},
             {"ssd_fill_bytes", stats.ssd_fill_bytes},
+            {"ssd_cache_bytes", stats.ssd_cache_bytes},
             {"drives", drives_json(stats.drives, true)},
             // The steps that carried the request's rows (Timings: each step's delta charged to every request in it).
             {"stall_ms", t.prefill.stall_ms + t.decode.stall_ms + t.score.stall_ms},

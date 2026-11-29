@@ -54,6 +54,11 @@ enum class WarningCode : std::uint8_t {
     prompt_cache_restore_failed,
     cache_dump_dropped,
     cache_dump_failed,
+    prompt_cache_dir_unusable,
+    prompt_cache_read_failed,
+    prompt_cache_ssd_full,
+    prompt_cache_write_failed,
+    prompt_cache_entry_corrupt,
     unknown
 };
 // Never a string on the wire: fatal_code() is its conversion, and name() gives "ok" or the fatal code's name.

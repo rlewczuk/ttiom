@@ -82,7 +82,8 @@ class KvReach;  // src/engine/kv_reach.hpp
 // (std::logic_error "FakeBackend::write_rows: …" / "FakeBackend::restore: …"); a KvReach with S = 128 + max(32,
 // chunk_tokens) and no lag limits read_point and an in-place restore as the device's ring would. Its Prompt Cache host
 // Tier is prompt_cache.host.mib, "auto" the fallback of 4 GiB (source host_cache), 0 when prompt_cache_wanted is false;
-// kv_identity "fake\nfake.salt=<n>".
+// kv_identity "fake\nfake.salt=<n>". While prompt_cache_wanted, it prepares prompt_cache.ssd.dirs at construction
+// (prepare_cache_dirs) for info().prompt_cache_ssd_dirs; it has no reader.
 class FakeBackend final : public Backend {
 public:
     FakeBackend(const Config&, Notices&);
@@ -188,6 +189,7 @@ private:
     // The Prompt Cache's host Tier (no ledger): prompt_cache.host.mib, "auto" 4 GiB from the "Host Cache"; 0 when off.
     std::uint64_t prompt_cache_bytes_;
     const char* prompt_cache_source_;
+    std::vector<PromptCacheDir> prompt_cache_dirs_;
 
     // Step Thread state.
     std::vector<Sequence> seqs_;

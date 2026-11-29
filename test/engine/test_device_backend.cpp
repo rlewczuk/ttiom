@@ -550,7 +550,8 @@ TEST_SUITE("device") {
                   {"packs", {"coded", "host"}},
                   {"engram", true},
                   {"copies",
-                   {{{"pack", "coded"}, {"path", coded.string()}}, {{"pack", "host"}, {"path", host.string()}}}}},
+                   {{{"pack", "coded"}, {"path", coded.string()}}, {{"pack", "host"}, {"path", host.string()}}}},
+                  {"cache", json::array()}},
                  {{"disk", "fake1n1"},
                   {"model", "FAKE SSD"},
                   {"depth", 3},
@@ -560,9 +561,35 @@ TEST_SUITE("device") {
                   {"engram", false},
                   {"copies",
                    {{{"pack", "coded"}, {"path", (rep / "coded-pack.gguf").string()}},
-                    {{"pack", "host"}, {"path", (rep / "host-pack.gguf").string()}}}}}});
+                    {{"pack", "host"}, {"path", (rep / "host-pack.gguf").string()}}}},
+                  {"cache", json::array()}}});
             CHECK(d["reader"]["drives"] == want);
             CHECK(ttiom::engine::reader_diag(r, reps, true)["reader"]["choice"] == "round_robin");
+
+            // SSD-READS: a cache dir on a pack drive is listed there; one on a disk with no pack gets its own drive.
+            const fs::path own = tmp / "pc-own", shared = tmp / "pc-shared";
+            fs::create_directories(own);
+            fs::create_directories(shared);
+            ttiom::reader::ReaderFiles files = reps.files();
+            files.disk_of = [&](const fs::path& p) {
+                return p == own ? "fake2n1" : p.parent_path() == rep ? "fake1n1" : "fake0n1";
+            };
+            ttiom::reader::ReaderConfig cfg;
+            cfg.cache_dirs = {own, shared};
+            const ttiom::reader::Reader rc(files, cfg);
+            json with = want;
+            with[0]["cache"] = {shared.string()};
+            with.push_back(
+                {{"disk", "fake2n1"},
+                 {"model", nullptr},
+                 {"depth", 2},
+                 {"rate_bps", nullptr},
+                 {"card_links", 0},
+                 {"packs", json::array()},
+                 {"engram", false},
+                 {"copies", json::array()},
+                 {"cache", {own.string()}}});
+            CHECK(ttiom::engine::reader_diag(rc, reps, false, cfg.cache_dirs)["reader"]["drives"] == with);
         }
         fs::remove_all(tmp);
     }

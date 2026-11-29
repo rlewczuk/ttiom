@@ -7,9 +7,12 @@
 #include <istream>
 #include <memory>
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <ostream>
 #include <string_view>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "ttiom/engine/backend.hpp"
 
@@ -52,6 +55,8 @@ public:
     prompt_cache::Store* prompt_cache();
     // A Session's resident chain as the Prompt Cache records it (tests, after run() returned): null while it is off.
     const detail::Resident* prompt_cache_chain(std::int32_t session) const;
+    // Tests: the reads FakeBackend's SSD read interface made, in order (file, offset); nullopt when none was built.
+    std::optional<std::vector<std::pair<std::filesystem::path, std::uint64_t>>> prompt_cache_reads() const;
     // Any thread; the first call wins. Finals `error` for the running and queued requests, then `fatal`; the
     // engine writes nothing afterwards and run() makes no Backend call and returns exit_code.
     void fail(int exit_code, std::string_view code, std::string_view message) noexcept;

@@ -30,6 +30,7 @@
 #include "dense/kv_io.hpp"
 #include "dense/layer_table.hpp"
 #include "dense/model_args.hpp"
+#include "engine/cache_reads.hpp"
 #include "engine/events.hpp"
 #include "engine/kv_reach.hpp"
 #include "memory_ledger.hpp"
@@ -133,6 +134,9 @@ DeviceParams device_params(const Config& c) {
     p.layer_events = c.get_bool("perf.layer_events");
     p.prompt_cache = prompt_cache_wanted(c);
     p.prompt_cache_mib = c.prompt_cache_host_mib();
+    if (p.prompt_cache) {
+        p.prompt_cache_ssd_dirs = c.prompt_cache_ssd_dirs();
+    }
     return p;
 }
 
@@ -258,9 +262,14 @@ auto at_step(std::string_view step, F&& f) {
 
 }  // namespace
 
-nlohmann::json reader_diag(const reader::Reader& r, const reader::Replicas& replicas, bool round_robin) {
+nlohmann::json reader_diag(
+    const reader::Reader& r,
+    const reader::Replicas& replicas,
+    bool round_robin,
+    std::span<const std::filesystem::path> cache_dirs) {
     nlohmann::json drives = nlohmann::json::array();
-    for (int d = 0; d < static_cast<int>(r.drives().size()); ++d) {
+    const std::span<const placement::Drive> all = r.all_drives();
+    for (int d = 0; d < static_cast<int>(all.size()); ++d) {
         nlohmann::json packs = nlohmann::json::array();
         nlohmann::json copies = nlohmann::json::array();
         for (const reader::Pack p : {reader::Pack::coded, reader::Pack::host}) {
@@ -274,16 +283,23 @@ nlohmann::json reader_diag(const reader::Reader& r, const reader::Replicas& repl
                 }
             }
         }
+        nlohmann::json cache = nlohmann::json::array();
+        for (std::size_t k = 0; k < cache_dirs.size(); ++k) {
+            if (r.cache_drive(k) == d) {
+                cache.push_back(cache_dirs[k].string());
+            }
+        }
         const double rate = r.calibrated_rate_bps(d);
         drives.push_back(
             {{"disk", r.disk(d)},
              {"model", r.model(d).empty() ? nlohmann::json(nullptr) : nlohmann::json(r.model(d))},
-             {"depth", r.drives()[static_cast<std::size_t>(d)].depth},
+             {"depth", all[static_cast<std::size_t>(d)].depth},
              {"rate_bps", rate > 0 ? nlohmann::json(rate) : nlohmann::json(nullptr)},
-             {"card_links", r.drives()[static_cast<std::size_t>(d)].card_links},
+             {"card_links", all[static_cast<std::size_t>(d)].card_links},
              {"packs", std::move(packs)},
              {"engram", r.engram_drive() == d},
-             {"copies", std::move(copies)}});
+             {"copies", std::move(copies)},
+             {"cache", std::move(cache)}});
     }
     return {{"reader", {{"choice", round_robin ? "round_robin" : "expected"}, {"drives", std::move(drives)}}}};
 }
@@ -510,6 +526,7 @@ public:
                  .promotion = b[static_cast<std::size_t>(reader::ByteClass::promotion)],
                  .prefetch = b[static_cast<std::size_t>(reader::ByteClass::prefetch)],
                  .fill = b[static_cast<std::size_t>(reader::ByteClass::fill)],
+                 .cache = b[static_cast<std::size_t>(reader::ByteClass::cache)],
                  .rate_bps = r.drive_rate_bps.at(d)});
         }
         return {
@@ -524,6 +541,7 @@ public:
             .ssd_promotion_bytes = bytes(reader::ByteClass::promotion),
             .ssd_prefetch_bytes = bytes(reader::ByteClass::prefetch),
             .ssd_fill_bytes = bytes(reader::ByteClass::fill),
+            .ssd_cache_bytes = bytes(reader::ByteClass::cache),
             .promotions_from_host = c.from_host,
             .promotion_bytes = c.bytes,
             .promotion_upload_ms = c.upload_ms,
@@ -611,6 +629,7 @@ public:
 
     perf::Totals breakdown() const override { return breakdown_.totals(); }
     std::vector<perf::SegmentTimes> take_segments() override { return breakdown_.take_segments(); }
+    reader::Reader* reader() override { return reader_.get(); }
 
 private:
     // Spec § Startup, steps 2-9 (PROCESS pinned this thread, step 1); docs/engine.md § Startup gives the order.
@@ -749,7 +768,9 @@ private:
                 .prompt_cache_device_bytes =
                     prompt_cache_host_.bytes == 0
                         ? 0
-                        : static_cast<std::uint64_t>(p_.dense.sessions - p_.sessions) * stack_->memory().kv_session};
+                        : static_cast<std::uint64_t>(p_.dense.sessions - p_.sessions) * stack_->memory().kv_session,
+                .prompt_cache_ssd_dirs =
+                    prompt_cache_host_.bytes == 0 ? std::vector<PromptCacheDir>{} : prompt_cache_dirs_};
         });
     }
 
@@ -764,9 +785,14 @@ private:
     // The Replica check (reader.replica_dirs) runs first.
     void open_reader() {
         p_.reader.warn = [this](std::string_view code, std::string_view message) { notices_.warning(code, message); };
+        prompt_cache_dirs_ = prepare_cache_dirs(p_.prompt_cache_ssd_dirs, p_.reader.warn);
+        p_.reader.cache_dirs.clear();
+        for (const PromptCacheDir& d : prompt_cache_dirs_) {
+            p_.reader.cache_dirs.push_back(d.path);
+        }
         replicas_.emplace(reader::Replicas::open(model_dir(), p_.reader.replica_dirs));
         reader_ = std::make_unique<reader::Reader>(replicas_->files(), p_.reader);
-        notices_.diag(reader_diag(*reader_, *replicas_, p_.reader.round_robin));
+        notices_.diag(reader_diag(*reader_, *replicas_, p_.reader.round_robin, p_.reader.cache_dirs));
     }
 
     // Step memory (docs/architecture.md § 10.8): the cap split once, before the device. The event comes first also on
@@ -789,7 +815,8 @@ private:
                 LedgerInputs in = ledger_inputs(p_, cap, source, model_dir(), *form_, *reader_);
                 in.sweep_tokens = ledger_.sweep_tokens;
                 in.host_form_scratch = form_->scratch_bytes(std::max(in.chunk_tokens, ledger_.sweep_tokens));
-                auto [l, host] = resolve_prompt_cache(p_.prompt_cache_mib, false, in, *profile_, ledger_);
+                auto [l, host] = resolve_prompt_cache(
+                    p_.prompt_cache_mib, !p_.prompt_cache_ssd_dirs.empty(), in, *profile_, ledger_);
                 ledger_ = std::move(l);
                 prompt_cache_host_ = host;
                 if (host.bytes == 0) {  // "auto" did not fit: the cache is off, so no extra sets; the ledger keeps them
@@ -1010,10 +1037,11 @@ private:
     Notices& notices_;
     perf::Breakdown breakdown_;  // the stages' timers; before them, so it outlives them
     std::optional<ModelDir> dir_;
-    std::unique_ptr<host::HostForm> form_;  // refers into dir_
-    MemoryLedger ledger_;                   // MoeStep's Host Cache takes its classes from ledger_.host
-    PromptCacheHost prompt_cache_host_;     // bytes 0: the Prompt Cache is off
-    std::atomic<bool> closing_{false};      // set first in close(): a late host_cache_loaded is dropped
+    std::unique_ptr<host::HostForm> form_;           // refers into dir_
+    MemoryLedger ledger_;                            // MoeStep's Host Cache takes its classes from ledger_.host
+    PromptCacheHost prompt_cache_host_;              // bytes 0: the Prompt Cache is off
+    std::vector<PromptCacheDir> prompt_cache_dirs_;  // the usable prompt_cache.ssd.dirs, the reader's cache_dirs
+    std::atomic<bool> closing_{false};               // set first in close(): a late host_cache_loaded is dropped
     std::unique_ptr<TokenizerCodec> codec_;
     std::unique_ptr<host::ThreadPool> pool_;
     std::unique_ptr<placement::UsageProfile> profile_;

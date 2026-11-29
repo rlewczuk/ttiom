@@ -61,7 +61,11 @@ json off_stats_result() {
         "entries":[]})");
 }
 
-json stats_result(const pc::Stats& s, std::vector<pc::EntryInfo> entries, std::int32_t device_sessions) {
+json stats_result(
+    const pc::Stats& s,
+    std::vector<pc::EntryInfo> entries,
+    std::int32_t device_sessions,
+    const std::optional<pc::SsdStats>& ssd) {
     std::sort(entries.begin(), entries.end(), [](const pc::EntryInfo& a, const pc::EntryInfo& b) {
         return a.entry.id < b.entry.id;
     });
@@ -76,8 +80,15 @@ json stats_result(const pc::Stats& s, std::vector<pc::EntryInfo> entries, std::i
             {"expires_at", time_or_null(e.expires_at)},
         });
     }
-    const auto host = static_cast<std::size_t>(pc::Tier::host), ssd = static_cast<std::size_t>(pc::Tier::ssd);
-    // The SSD Tier's capacity and dirs come with 006-CACHE/SSD-READS.
+    const auto host = static_cast<std::size_t>(pc::Tier::host), ssd_tier = static_cast<std::size_t>(pc::Tier::ssd);
+    std::uint64_t ssd_capacity = 0;
+    json dirs = json::array();
+    if (ssd) {
+        for (const pc::SsdDirStats& d : ssd->dirs) {
+            ssd_capacity += d.limit;
+            dirs.push_back({{"path", d.path.string()}, {"capacity_bytes", d.limit}, {"used_bytes", d.used}});
+        }
+    }
     return {
         {"enabled", true},
         {"ns", s.ns.hex()},
@@ -89,11 +100,11 @@ json stats_result(const pc::Stats& s, std::vector<pc::EntryInfo> entries, std::i
             {"blocks", s.blocks[host]},
             {"points", s.points[host]}}},
           {"ssd",
-           {{"capacity_bytes", 0},
-            {"used_bytes", s.used_bytes[ssd]},
-            {"blocks", s.blocks[ssd]},
-            {"points", s.points[ssd]},
-            {"dirs", json::array()}}}}},
+           {{"capacity_bytes", ssd_capacity},
+            {"used_bytes", s.used_bytes[ssd_tier]},
+            {"blocks", s.blocks[ssd_tier]},
+            {"points", s.points[ssd_tier]},
+            {"dirs", std::move(dirs)}}}}},
         {"counters",
          {{"lookups", s.lookups},
           {"hits", s.hits},
@@ -170,7 +181,7 @@ std::variant<json, protocol::FinalError> answer_cache(const protocol::Request& r
         return entry_result(*info, cache.resident(info->entry.tokens, info->entry.kv_tokens), store.block_tokens());
     };
     if (std::holds_alternative<protocol::CacheStats>(request)) {
-        return stats_result(store.stats(), store.entries(), cache.device_sessions());
+        return stats_result(store.stats(), store.entries(), cache.device_sessions(), cache.ssd_stats());
     }
     if (const auto* g = std::get_if<protocol::CacheGet>(&request)) {
         return get(g->entry, "entry");

@@ -26,7 +26,7 @@ MISS_PATH = ("stall_ms", "demand_reads", "demand_bytes", "demand_queue_ms", "dem
 STREAM = "stream_reads stream_bytes stream_offline_bytes stream_joins stream_stall_ms stream_span_ms".split()
 PHASE_COUNTS = (
     "routed_picks hot_picks host_picks offline_picks ssd_demand_bytes ssd_promotion_bytes ssd_prefetch_bytes "
-    "ssd_fill_bytes"
+    "ssd_fill_bytes ssd_cache_bytes"
 ).split()
 BREAKDOWN_KEYS = {
     "total_ms",

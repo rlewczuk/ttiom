@@ -17,6 +17,7 @@ add_executable(test_engine
         test_engine_protocol.cpp
         test_engine_grammar.cpp
         test_engine_cache_restore.cpp
+        test_engine_cache_ssd.cpp
         test_engine_cache_break.cpp
         test_engine_render_check.cpp
         test_cache_dump.cpp
@@ -89,6 +90,8 @@ ttiom_add_test(NAME host_engine_cache_commands COMMAND test_engine --test-suite=
 # 006-CACHE/ENGINE-RESTORE: the lookup and Session choice (pure, on a real Store), then the restore at admission on
 # FakeBackend.
 ttiom_add_test(NAME host_engine_cache_restore COMMAND test_engine --test-suite=cache_restore LABEL host)
+# 006-CACHE/SSD-READS: the SSD Tier in the engine, FakeBackend over real files in a per-case temp dir.
+ttiom_add_test(NAME host_engine_cache_ssd COMMAND test_engine --test-suite=cache_ssd LABEL host)
 ttiom_add_test(NAME host_engine_cache_break COMMAND test_engine --test-suite=cache_break LABEL host)
 # 006-CACHE/RENDER-CHECK/CHECK-ENGINE: cache.check_render on the Step Thread: compare, stale, point at D, dumps.
 ttiom_add_test(NAME host_engine_render_check COMMAND test_engine --test-suite=render_check LABEL host)
@@ -153,6 +156,7 @@ ttiom_add_test(NAME engine_kv_roundtrip_four_4095 COMMAND test_kv_roundtrip --te
 # compile's temporaries (29.8 MiB), each on its own line; peak RSS 13.8 GiB. TIMEOUT 900 s: 2.6x the measured time.
 add_executable(test_engine_cache_exact
         test_engine_cache_exact.cpp
+        test_engine_cache_ssd_model.cpp
         test_engine_device_sets.cpp
 )
 target_include_directories(test_engine_cache_exact
@@ -182,6 +186,20 @@ ttiom_add_test(NAME engine_cache_exact COMMAND test_engine_cache_exact --test-ca
 # temporaries (8.6 MiB), each on its own line; peak RSS 13.7 GiB. TIMEOUT 900 s: 2.5x the measured time.
 ttiom_add_test(NAME engine_device_sets COMMAND test_engine_cache_exact --test-case=device_sets
                LABEL model TIMEOUT 900 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
+# 006-CACHE/SSD-READS: the SSD Tier on the device, in test_engine_cache_exact's executable. Reproducible Mode with
+# prompt_cache.reproducible, sessions 1, context 8,192, prompt_cache.host.mib 256, a temp SSD dir under TMPDIR. Engine 1:
+# A (BOS + 4,095 passage ids, 32 ids), a side Request, B (A + its ids + 16 ids) restored from the host Tier; engine 2: B
+# queued before ready, restored from SSD at R 4,127: the same 32 ids, the 16 probe ids' score logits bitwise equal, and
+# ssd_cache_bytes the restored files' sizes. Its fast default checks: host_engine_cache_ssd's restart and robustness
+# cases on FakeBackend.
+# Run alone: set -a; . .cswd/machine.env; set +a; TTIOM_TEST_WRITES=$PWD/build/engine-model-writes.tsv
+#   scripts/device-run --device --ram --wait 1800 --timeout 1500 -- ctest --preset model -R '^engine_cache_ssd_restore$'
+# Budget: <= 15 min of device time, <= 64 MiB written. 484.4 s (2026-11-29; load up to 16, not quiet; opens 17.8 and
+# 17.7 s, A 212.2 s, engine 1's B 76.1 s, engine 2's B 90.1 s; R 4,127, restore_ms 3.9 host and 22.1 ssd;
+# ssd_cache_bytes 18,456,576 = the files), ~47 MiB written by the case (both engines' SSD files and flushes), besides
+# tt-metal's kernel cache (14.6 MiB) and logs (2.5 MiB), each on its own line. TIMEOUT 1200 s: 2.5x the measured time.
+ttiom_add_test(NAME engine_cache_ssd_restore COMMAND test_engine_cache_exact --test-case=cache_ssd_restore
+               LABEL model TIMEOUT 1200 LOCKS device ram NEEDS TTIOM_MODEL_DIR)
 
 if(UV_EXECUTABLE)
   ttiom_add_test(NAME host_engine_form_mini COMMAND test_engine --test-suite=form_mini LABEL host)

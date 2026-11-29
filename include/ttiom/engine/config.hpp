@@ -52,6 +52,11 @@ CpuTopology read_cpu_topology();
 // The CPUs of `topology` that are in `allowed`; cores left without a CPU are dropped, the order is kept.
 CpuTopology mask_cpu_topology(const CpuTopology& topology, const std::vector<int>& allowed);
 
+struct SsdDirKey {  // one prompt_cache.ssd.dirs entry, as given
+    std::filesystem::path path;
+    double max_gib = 0;
+};
+
 struct ConfigOptions {
     bool fake = false;                          // --fake-backend: the fake.* keys exist, model_dir may be empty
     std::optional<CpuTopology> topology;        // unset: read_cpu_topology()
@@ -83,6 +88,7 @@ public:
     std::optional<std::uint64_t> cache_budget_mib() const;                     // nullopt: "auto"
     std::optional<std::uint64_t> memory_cap_mib() const;                       // nullopt: "auto"
     std::optional<std::uint64_t> prompt_cache_host_mib() const;                // nullopt: "auto"
+    std::vector<SsdDirKey> prompt_cache_ssd_dirs() const;
     const nlohmann::json& value(std::string_view key) const;
     Source source(std::string_view key) const;
     const placement::Config& placement() const;              // parse_config of the placement.* keys, nested

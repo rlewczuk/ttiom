@@ -149,7 +149,7 @@ def hot_share(finals: list[dict]) -> float | None:
     return sum(f["stats"]["hot_picks"] for f in finals) / routed if routed else None
 
 
-SSD_CLASSES = ("demand", "promotion", "prefetch", "fill")
+SSD_CLASSES = ("demand", "promotion", "prefetch", "fill", "cache")  # cache: read as 0 where a final lacks it
 
 
 def reader_rate(events: list[dict]) -> float | None:
@@ -177,7 +177,7 @@ def stream_figures(finals: list[dict], rate_bps: float | None) -> dict:
         return dict.fromkeys(("ssd_bytes_per_token", "decode_demand_bytes_per_step", "demand_ratio", "step_time_ratio"))
     dec = [x for x in dec if x["steps"]]
     tokens = sum(f["prompt_tokens"] + f["completion_tokens"] for f in finals)
-    engine_bytes = max(sum(f["stats"][f"ssd_{c}_bytes"] for c in SSD_CLASSES) for f in finals)
+    engine_bytes = max(sum(f["stats"].get(f"ssd_{c}_bytes", 0) for c in SSD_CLASSES) for f in finals)
     demand = [x["demand_bytes"] - x["stream_bytes"] for x in dec]
     offline = sum(x["demand_offline_bytes"] for x in dec)
     steps = sum(x["steps"] for x in dec)

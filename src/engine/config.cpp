@@ -33,6 +33,7 @@ namespace {
 
 // depth_list: reader.depth, checked by reader::parse_depth. path_list: a JSON array of non-empty strings.
 // number: a JSON number in [num_min, num_max]. layer_values: moe.skip.layer_thresholds, parse_layer_thresholds.
+// ssd_dirs: prompt_cache.ssd.dirs, a JSON array of {"path": non-empty string, "max_gib": number in (0, 1048576]}.
 enum class Kind : std::uint8_t {
     boolean,
     integer,
@@ -45,6 +46,7 @@ enum class Kind : std::uint8_t {
     budget,
     depth_list,
     layer_values,
+    ssd_dirs,
     placement
 };
 
@@ -148,6 +150,10 @@ const std::vector<KeyDef>& engine_keys() {
         {"prompt_cache.log.dir", Kind::path, ""},
         {"prompt_cache.salt", Kind::string, ""},
         {"prompt_cache.reproducible", Kind::boolean, false},
+        {"prompt_cache.ssd.dirs", Kind::ssd_dirs, json::array()},  // SSD-READS; docs/engine.md
+        {"prompt_cache.ssd.fsync", Kind::boolean, false},
+        {"prompt_cache.ssd.write_mib_s", Kind::integer, 256, 1},
+        {"prompt_cache.ssd.persist", Kind::boolean, true},
     };
     return keys;
 }
@@ -169,6 +175,7 @@ const std::vector<KeyDef>& fake_keys() {
         {"fake.kv_logits", Kind::boolean, false},
         {"fake.special_logit", Kind::number, -30.0, 0, int32_max, {}, false, nullptr, -30.0, 30.0},
         {"fake.markup_logit", Kind::number, nullptr, 0, int32_max, {}, false, nullptr, -30.0, 30.0},
+        {"fake.cache_read_ms", Kind::integer, 0},
     };
     return keys;
 }
@@ -409,6 +416,30 @@ std::string check_value(const KeyDef& def, json& raw) {
                 return e.what();
             }
             return "";
+        case Kind::ssd_dirs: {
+            const char* why =
+                R"(must be a JSON array of {"path": non-empty string, "max_gib": number in (0, 1048576]})";
+            if (!raw.is_array()) {
+                return why;
+            }
+            for (const auto& item : raw) {
+                const bool ok = item.is_object() && item.size() == 2 && item.contains("path") &&
+                                item["path"].is_string() && !item["path"].get<std::string>().empty() &&
+                                item.contains("max_gib") && item["max_gib"].is_number() &&
+                                item["max_gib"].get<double>() > 0 && item["max_gib"].get<double>() <= 1048576;
+                if (!ok) {
+                    return why;
+                }
+            }
+            for (std::size_t i = 0; i < raw.size(); ++i) {
+                for (std::size_t j = 0; j < i; ++j) {
+                    if (raw[i]["path"] == raw[j]["path"]) {
+                        return "path " + raw[i]["path"].get<std::string>() + " twice";
+                    }
+                }
+            }
+            return "";
+        }
         case Kind::placement: return "";  // parse_config checks it
     }
     return "unknown kind";
@@ -808,6 +839,11 @@ void Config::finish() {
             throw ConfigError("prefill.sweep_tokens", *error);
         }
     }
+    if (const json& host = entries_.at("prompt_cache.host.mib").value;
+        !entries_.at("prompt_cache.ssd.dirs").value.empty() && host.is_number() && host.get<std::uint64_t>() == 0) {
+        throw ConfigError(
+            "prompt_cache.ssd.dirs", "set with prompt_cache.host.mib 0: the SSD Tier loads through the host Tier");
+    }
     if (!fake_ && entries_.at("model_dir").value.get<std::string>().empty()) {
         throw ConfigError("model_dir", "empty: give --model-dir, --set model_dir=DIR or TTIOM_MODEL_DIR");
     }
@@ -899,6 +935,14 @@ std::optional<std::uint64_t> Config::memory_cap_mib() const { return budget("mem
 
 std::optional<std::uint64_t> Config::prompt_cache_host_mib() const {
     return budget("prompt_cache.host.mib", "prompt_cache_host_mib");
+}
+
+std::vector<SsdDirKey> Config::prompt_cache_ssd_dirs() const {
+    std::vector<SsdDirKey> out;
+    for (const auto& item : entry("prompt_cache.ssd.dirs", "prompt_cache_ssd_dirs").value) {
+        out.push_back({.path = item["path"].get<std::string>(), .max_gib = item["max_gib"].get<double>()});
+    }
+    return out;
 }
 
 bool prompt_cache_wanted(const Config& c) {

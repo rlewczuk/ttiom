@@ -16,6 +16,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <functional>
 #include <mutex>
@@ -28,6 +29,7 @@
 
 #include "reader/calibration.hpp"
 #include "reader/disks.hpp"
+#include "engine/cache_reads.hpp"
 #include "reader_test.hpp"
 #include "ttiom/loader/io.hpp"
 #include "ttiom/reader/reader.hpp"
@@ -174,6 +176,8 @@ struct Rig {
         ReaderConfig c;
         c.depth = {{disk_of(file), depth}};
         c.part_bytes = part_bytes;
+        fs::create_directories(tmp.path / "cache");
+        c.cache_dirs = {tmp.path / "cache"};  // on the pack's drive
         reader.emplace(f, c);
     }
     Rig(const Rig&) = delete;
@@ -194,6 +198,15 @@ struct Rig {
     Ticket read(std::uint64_t offset, std::uint64_t size, Priority p, ByteClass c) {
         return r().submit(
             {.range = {0, offset, size}, .dst = buffer(size), .priority = p, .cls = c, .done = results.fn()});
+    }
+    // A cache read of cache/<name> (a sparse file of file_size bytes, made on first use).
+    std::deque<ttiom::io::DirectReader> cache_files;
+    Ticket cache_read(std::uint64_t offset, std::uint64_t size, std::uint64_t file_size = 16 * MiB) {
+        if (cache_files.empty()) {
+            cache_files.emplace_back(sparse_file(tmp.path / "cache", "object.bin", file_size));
+        }
+        return r().submit(CacheRead{
+            .file = cache_files.front(), .dir = 0, .offset = offset, .dst = buffer(size), .done = results.fn()});
     }
 };
 
@@ -571,7 +584,7 @@ TEST_SUITE("reader") {
         rig.results.wait(5);
         CHECK(rig.r().snapshot().queued == std::array<std::uint64_t, 3>{});
         const ReaderStats s = rig.r().stats();
-        const std::array<std::uint64_t, 4> want = {8192, 3 * (4 * KiB), 6 * (4 * KiB), 7 * (4 * KiB)};
+        const std::array<std::uint64_t, kByteClasses> want = {8192, 3 * (4 * KiB), 6 * (4 * KiB), 7 * (4 * KiB), 0};
         CHECK(s.bytes == want);
         REQUIRE(s.drive_bytes.size() == 1);
         CHECK(s.drive_bytes[0] == want);
@@ -1260,5 +1273,245 @@ TEST_SUITE("reader") {
             CHECK(c.results.of(x).size() == 1);
         }
         CHECK(c.results.got.size() == 4);
+    }
+}
+
+TEST_SUITE("reader") {
+    TEST_CASE("reader cache: demand, cache, Promotion, prefetch on one held lane, FIFO inside a priority") {
+        Rig rig(1 * MiB);
+        rig.read(0, 4096, Priority::prefetch, ByteClass::prefetch);
+        rig.hook.wait_started(1);
+        const Ticket pf = rig.read(4096, 4096, Priority::prefetch, ByteClass::prefetch);
+        const Ticket pr = rig.read(8192, 4096, Priority::promotion, ByteClass::promotion);
+        const Ticket c1 = rig.cache_read(0, 4096);
+        const Ticket d = rig.read(12288, 4096, Priority::demand, ByteClass::demand);
+        const Ticket c2 = rig.cache_read(4096, 4096);
+        CHECK(rig.r().snapshot().queued == std::array<std::uint64_t, 3>{4096, 4096, 4096});  // cache bytes left out
+        rig.hook.release_all();
+        rig.results.wait(6);
+        const auto s = rig.hook.starts();
+        REQUIRE(s.size() == 6);
+        const std::vector<Ticket> want = {d, c1, c2, pr, pf};
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            CHECK(s[i + 1].ticket == want[i]);
+        }
+    }
+
+    TEST_CASE("reader cache: parts of part_bytes on the dir's drive, a short last part, the file's bytes") {
+        TempDir tmp;
+        fs::create_directories(tmp.path / "cache");
+        const std::uint64_t part = 64 * KiB, size = 3 * part + 1000;
+        const fs::path file = pattern_file(tmp.path / "cache", 4 * part);
+        std::vector<std::byte> want(size);
+        std::ifstream(file, std::ios::binary)
+            .read(reinterpret_cast<char*>(want.data()), static_cast<std::streamsize>(size));
+        Hook hook;
+        hook.release_all();
+        hook.after = [](const PartRead& p, std::size_t) {
+            CHECK(p.cache);
+            p.file.read(p.offset, p.dst);
+        };
+        ReaderFiles f;
+        f.coded = {sparse_file(tmp.path, "coded.bin", 1 * MiB)};
+        f.part_io = hook.fn();
+        ReaderConfig c;
+        c.part_bytes = part;
+        c.cache_dirs = {tmp.path / "cache"};
+        Results results;
+        AlignedBuffer buf(size);
+        {
+            Reader reader(f, c);
+            const ttiom::io::DirectReader object(file);
+            const Ticket t = reader.submit(
+                CacheRead{.file = object, .dir = 0, .offset = 0, .dst = buf.span().first(size), .done = results.fn()});
+            const auto r = results.wait(1);
+            CHECK(r[0].ticket == t);
+            CHECK(r[0].status == Status::done);
+            CHECK(r[0].bytes == size);
+            CHECK(reader.cache_drive(0) == 0);
+            CHECK(reader.stats().bytes[static_cast<std::size_t>(ByteClass::cache)] == size);
+        }
+        const auto s = hook.starts();
+        REQUIRE(s.size() == 4);
+        for (std::size_t i = 0; i < 4; ++i) {
+            CHECK(s[i].offset == i * part);
+            CHECK(s[i].size == (i < 3 ? part : 1000));
+            CHECK(s[i].drive == 0);
+            CHECK(s[i].file == file);
+        }
+        CHECK(std::memcmp(buf.data(), want.data(), size) == 0);
+    }
+
+    TEST_CASE("reader cache: a demand read waits at most for the cache part in service") {
+        Rig rig(16 * MiB, 1, 1 * MiB);
+        const Ticket c = rig.cache_read(0, 4 * MiB);
+        rig.hook.wait_started(1);
+        const Ticket d = rig.read(0, 4096, Priority::demand, ByteClass::demand);
+        rig.hook.release(1);
+        rig.hook.wait_started(2);
+        const auto s = rig.hook.starts();
+        CHECK(s[0].ticket == c);
+        CHECK(s[1].ticket == d);
+        rig.hook.release_all();
+        rig.results.wait(2);
+        CHECK(rig.results.of(c)[0].bytes == 4 * MiB);
+    }
+
+    TEST_CASE("reader cache: submit refuses an unknown dir, unaligned offset or dst, empty dst, a range past the end") {
+        Rig rig(1 * MiB);
+        AlignedBuffer buf(2 * MiB);
+        const ttiom::io::DirectReader object(sparse_file(rig.tmp.path / "cache", "o.bin", 1 * MiB));
+        const auto submit = [&](std::uint32_t dir, std::uint64_t offset, std::span<std::byte> dst) {
+            return rig.r().submit(CacheRead{.file = object, .dir = dir, .offset = offset, .dst = dst, .done = {}});
+        };
+        CHECK_THROWS_AS(submit(1, 0, buf.span().first(4096)), std::invalid_argument);
+        CHECK_THROWS_AS(submit(0, 100, buf.span().first(4096)), std::invalid_argument);
+        CHECK_THROWS_AS(submit(0, 0, buf.span().subspan(8, 4096)), std::invalid_argument);
+        CHECK_THROWS_AS(submit(0, 0, buf.span().first(0)), std::invalid_argument);
+        CHECK_THROWS_AS(submit(0, 1 * MiB - 4096, buf.span().first(4097)), std::invalid_argument);
+        CHECK_THROWS_AS(submit(0, 2 * MiB, buf.span().first(4096)), std::invalid_argument);
+        CHECK(rig.hook.starts().empty());
+        rig.hook.release_all();
+        submit(0, 1 * MiB - 4096, buf.span().first(4096));  // the last page: valid
+        rig.r().submit(
+            CacheRead{.file = object, .dir = 0, .offset = 0, .dst = buf.span().first(100), .done = rig.results.fn()});
+        rig.results.wait(1);
+    }
+
+    TEST_CASE("reader cache: stats count completed cache parts of failed and cancelled reads; raise, cancel, fail") {
+        Rig rig(16 * MiB, 1, 1 * MiB);
+        rig.hook.after = [](const PartRead& p, std::size_t i) {
+            if (i == 5) {  // the second part of the failing read
+                CHECK(p.cache);
+                throw std::runtime_error("injected");
+            }
+        };
+        const Ticket blocker = rig.read(0, 4096, Priority::demand, ByteClass::demand);
+        rig.hook.wait_started(1);
+        const Ticket raised = rig.cache_read(0, 2 * MiB);  // raised to demand: before the queued Promotion
+        const Ticket pr = rig.read(1 * MiB, 4096, Priority::promotion, ByteClass::promotion);
+        rig.r().raise(raised, Priority::promotion);  // lower: nothing
+        rig.r().raise(raised, Priority::demand);
+        CHECK(rig.r().snapshot().queued[0] == 2 * MiB);
+        rig.hook.release(3);  // the blocker and the raised read's two parts
+        rig.hook.wait_started(4);
+        CHECK(rig.hook.starts()[3].ticket == pr);
+        rig.hook.release(1);
+        rig.results.wait(3);
+        const Ticket failing = rig.cache_read(0, 3 * MiB);
+        rig.hook.wait_started(5);
+        rig.hook.release(1);
+        rig.hook.wait_started(6);
+        rig.hook.release(1);  // index 5 throws
+        rig.results.wait(4);
+        const Ticket cancelled = rig.cache_read(4 * MiB, 3 * MiB);
+        rig.hook.wait_started(7);
+        CHECK(rig.r().cancel(cancelled));
+        rig.hook.release_all();
+        rig.results.wait(5);
+        const ReaderStats st = rig.r().stats();
+        CHECK(st.bytes[static_cast<std::size_t>(ByteClass::cache)] == 4 * MiB);
+        CHECK(st.drive_bytes[0][static_cast<std::size_t>(ByteClass::cache)] == 4 * MiB);
+        rig.reader.reset();
+        const auto one = [&](Ticket t, Status st, std::uint64_t bytes) {
+            const auto r = rig.results.of(t);
+            REQUIRE(r.size() == 1);
+            CHECK(r[0].status == st);
+            CHECK(r[0].bytes == bytes);
+        };
+        one(blocker, Status::done, 4096);
+        one(raised, Status::done, 2 * MiB);
+        one(failing, Status::failed, 1 * MiB);
+        one(cancelled, Status::cancelled, 1 * MiB);
+        CHECK(rig.hook.starts().size() == 7);
+    }
+}
+
+TEST_SUITE("reader") {
+    TEST_CASE("reader cache: a dir on a disk with no pack gets a drive after the pack drives, hidden from the Policy") {
+        Warnings w;
+        Copies c(false, 8 * MiB, [&](ReaderFiles& f, ReaderConfig& cfg) {
+            fs::create_directories(f.sysfs.parent_path() / "c");
+            cfg.cache_dirs = {f.sysfs.parent_path() / "c", f.sysfs.parent_path() / "a"};
+            f.disk_of = [root = f.sysfs.parent_path()](const fs::path& p) {
+                return p == root / "c"                                    ? "fake2n1"
+                       : p.parent_path() == root / "a" || p == root / "a" ? "fake0n1"
+                                                                          : "fake1n1";
+            };
+            cfg.depth.emplace_back("fake2n1", 3);  // a depth for a cache-only disk is valid
+            cfg.warn = w.fn();
+        });
+        REQUIRE(c.r().drives().size() == 2);
+        REQUIRE(c.r().all_drives().size() == 3);
+        CHECK(c.r().all_drives()[2].depth == 3);
+        CHECK(c.r().disk(2) == "fake2n1");
+        CHECK(c.r().cache_drive(0) == 2);
+        CHECK(c.r().cache_drive(1) == 0);
+        CHECK_THROWS_AS(c.r().cache_drive(2), std::out_of_range);
+        CHECK(c.r().snapshot().drive_rate_bps.size() == 2);
+        CHECK(c.r().lanes(Pack::coded) == 2);
+        REQUIRE(w.got.size() == 1);
+        CHECK(w.got[0].first == "reader_uncalibrated");
+        CHECK(w.got[0].second.find("fake2n1") == std::string::npos);  // that warning is about pack drives
+        const ttiom::io::DirectReader object(sparse_file(c.tmp.path / "c", "o.bin", 2 * MiB));
+        c.buffers.emplace_back(2 * MiB);
+        c.r().submit(
+            CacheRead{.file = object, .dir = 0, .offset = 0, .dst = c.buffers.back().span(), .done = c.results.fn()});
+        c.hook.wait_started(1);
+        CHECK(c.r().snapshot().queued == std::array<std::uint64_t, 3>{});  // one part queued, left out
+        c.hook.release_all();
+        c.results.wait(1);
+        const auto s = c.r().stats();
+        REQUIRE(s.drive_bytes.size() == 3);
+        CHECK(s.drive_bytes[2][static_cast<std::size_t>(ByteClass::cache)] == 2 * MiB);
+        CHECK(c.on(2).size() == 2);
+    }
+}
+
+TEST_SUITE("reader") {
+    // SSD-READS: the engine's read interface (src/engine/cache_reads.hpp) over a real Reader and real files.
+    TEST_CASE("reader cache: ReaderObjectReader reads files of two dirs byte-exact; done(false) for a bad file") {
+        TempDir tmp;
+        // b nested in a, on a disk of its own: the longest prefix wins, seen by the drive that reads it
+        const fs::path a = tmp.path / "a", b = tmp.path / "a" / "b";
+        fs::create_directories(b);
+        const std::uint64_t size = 3 * 64 * KiB;
+        const fs::path fa = pattern_file(a, size);
+        fs::copy_file(fa, b / "object.bin");
+        ReaderFiles f;
+        f.coded = {sparse_file(tmp.path, "coded.bin", 1 * MiB)};
+        f.disk_of = [b](const fs::path& p) { return p == b ? "fake1n1" : "fake0n1"; };
+        ReaderConfig c;
+        c.part_bytes = 64 * KiB;
+        c.cache_dirs = {a, b};
+        std::vector<std::byte> want(size);
+        std::ifstream(fa, std::ios::binary)
+            .read(reinterpret_cast<char*>(want.data()), static_cast<std::streamsize>(size));
+        Reader reader(f, c);
+        ttiom::engine::ReaderObjectReader objects(reader, {a, b});
+        Results results;  // only the latch: ticket 0 stands for "ok", 1 for "failed"
+        const auto done = [&](bool ok) {
+            results.fn()({.ticket = ok ? 0u : 1u, .status = {}, .bytes = 0, .queue_ms = 0, .read_ms = 0});
+        };
+        AlignedBuffer ba(size), bb(size - 4096);
+        CHECK(objects.read(fa, 0, ba.span(), done) != 0);
+        CHECK(objects.read(b / "object.bin", 4096, bb.span(), done) != 0);
+        AlignedBuffer bad(4096);
+        CHECK(objects.read(a / "missing.bin", 0, bad.span(), done) == 0);
+        CHECK(objects.read(tmp.path / "coded.bin", 0, bad.span(), done) == 0);  // outside the dirs
+        CHECK(objects.read(fa, size, bad.span(), done) == 0);                   // past the end
+        objects.cancel(0);
+        const auto r = results.wait(5);
+        CHECK(std::count_if(r.begin(), r.end(), [](const ReadResult& x) { return x.ticket == 0; }) == 2);
+        CHECK(std::memcmp(ba.data(), want.data(), size) == 0);
+        CHECK(std::memcmp(bb.data(), want.data() + 4096, size - 4096) == 0);
+        const ReaderStats s = reader.stats();
+        CHECK(s.bytes[static_cast<std::size_t>(ByteClass::cache)] == 2 * size - 4096);
+        REQUIRE(reader.cache_drive(0) != reader.cache_drive(1));
+        const auto cache_bytes = [&](std::uint32_t dir) {
+            return s.drive_bytes.at(reader.cache_drive(dir))[static_cast<std::size_t>(ByteClass::cache)];
+        };
+        CHECK(cache_bytes(0) == size);
+        CHECK(cache_bytes(1) == size - 4096);
     }
 }

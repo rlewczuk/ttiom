@@ -33,6 +33,8 @@ nlohmann::json perf_layers(std::string_view phase, const std::vector<perf::Segme
 
 using Clock = std::chrono::steady_clock;
 
+class Prefetch;  // engine/prompt_cache.hpp
+
 enum class Kind : std::uint8_t { generate, score };
 
 // A generate's passed prompt checks (§ Prompts) and, with grammar, its compile (§ Grammars), made on the reader:
@@ -59,12 +61,16 @@ struct Request {
     // before the hand-off).
     std::optional<Compiled> compiled{};
     Clock::time_point arrived;  // queue_ms's start: the end of the reader's checks when it made them
+    // A generate's arrival prefetch (SSD-READS), while queued; moved out at admission. Destroyed with at most
+    // queue_mutex held.
+    std::shared_ptr<Prefetch> prefetch{};
 };
 
 // One phase's tier picks (the request's own rows) and reader bytes by class (engine-wide), named as the JSON fields.
 struct PhaseCounts {
     std::uint64_t routed_picks = 0, hot_picks = 0, host_picks = 0, offline_picks = 0;
     std::uint64_t ssd_demand_bytes = 0, ssd_promotion_bytes = 0, ssd_prefetch_bytes = 0, ssd_fill_bytes = 0;
+    std::uint64_t ssd_cache_bytes = 0;
     std::vector<DriveCounters> drives;  // the ssd_* bytes per drive (rate_bps unused)
 };
 
@@ -111,7 +117,8 @@ public:
         CacheMatch* match = nullptr,
         std::uint64_t admission = 0,
         std::span<const std::int32_t> prompt = {},
-        Clock::time_point lookup = {});
+        Clock::time_point lookup = {},
+        Prefetch* arrival = nullptr);
     bool ended() const { return ended_; }
     // The start of the first backend call that carried its rows.
     std::optional<Clock::time_point> first_call;

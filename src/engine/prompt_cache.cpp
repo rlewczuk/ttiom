@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,7 @@
 #include <variant>
 #include <vector>
 
+#include "engine/cache_reads.hpp"
 #include "engine/request.hpp"
 
 namespace ttiom::engine::detail {
@@ -238,6 +240,248 @@ CacheMatch PromptCache::admit(std::span<const std::int32_t> prompt, const Reques
 
 std::int32_t PromptCache::free_session() const { return choose_session(CacheMatch{}, residents()); }
 
+void PromptCache::open_ssd(const SsdSettings& o, std::unique_ptr<pc::ObjectReader> reads) {
+    pc::SsdConfig cfg{.persist = o.persist, .fsync = o.fsync, .write_bytes_per_s = o.write_bytes_per_s, .warn = warn_};
+    for (const PromptCacheDir& d : o.dirs) {
+        cfg.dirs.push_back({.path = d.path, .max_bytes = d.max_bytes});
+    }
+    ssd_reads_ = std::move(reads);
+    fake_reads_ = dynamic_cast<const DelayedPreadReader*>(ssd_reads_.get());
+    try {
+        ssd_ = std::make_unique<pc::SsdTier>(*store_, std::move(cfg), *ssd_reads_);
+        const std::lock_guard lock(link_->mutex);
+        link_->tier = ssd_.get();
+    } catch (const std::exception& e) {
+        if (warn_) {
+            for (const PromptCacheDir& d : o.dirs) {
+                warn_(
+                    "prompt_cache_dir_unusable",
+                    "prompt_cache.ssd.dirs " + d.path.string() + ": " + e.what() + "; no SSD Tier");
+            }
+        }
+        ssd_.reset();
+    }
+}
+
+nlohmann::json PromptCache::ssd_ready() const {
+    const pc::SsdStats st = ssd_->stats();
+    std::uint64_t total = 0;
+    nlohmann::json dirs = nlohmann::json::array();
+    for (const pc::SsdDirStats& d : st.dirs) {
+        total += d.limit;
+        dirs.push_back({{"path", d.path.string()}, {"bytes", d.limit}});
+    }
+    return {{"bytes", total}, {"dirs", std::move(dirs)}};
+}
+
+std::optional<pc::SsdStats> PromptCache::ssd_stats() const {
+    return ssd_ ? std::optional<pc::SsdStats>(ssd_->stats()) : std::nullopt;
+}
+
+pc::FlushResult PromptCache::flush_ssd() { return ssd_ ? ssd_->flush() : pc::FlushResult{}; }
+
+void PromptCache::close_ssd() {
+    {
+        // Held across the destruction, which joins the writer before it cancels the fetches: a handle destroyed
+        // meanwhile waits, and one that sees tier null only releases its Hold (SSD-STORE R2-1). No deadlock: the
+        // dones take only their own mutex, and no holder of this one waits for queue_mutex or out_mutex.
+        const std::lock_guard lock(link_->mutex);
+        link_->tier = nullptr;
+        ssd_.reset();
+    }
+    if (fake_reads_ == nullptr) {
+        ssd_reads_.reset();
+    }
+}
+
+Prefetch::Prefetch(std::shared_ptr<Link> link, pc::Hold hold) : link_(std::move(link)), hold_(std::move(hold)) {}
+
+Prefetch::~Prefetch() { cancel(); }
+
+void Prefetch::cancel() {
+    if (!started_) {
+        return;
+    }
+    {
+        const std::lock_guard lock(state_->mutex);
+        if (state_->done) {
+            return;
+        }
+    }
+    const std::lock_guard lock(link_->mutex);  // never the state's: the done takes it
+    if (link_->tier != nullptr) {
+        link_->tier->cancel(fetch_);  // on return its done has run
+    }
+}
+
+const pc::FetchResult& Prefetch::finish() {
+    if (!finished_) {
+        cancel();
+        finished_ = true;
+    }
+    const std::lock_guard lock(state_->mutex);
+    return state_->result;
+}
+
+std::shared_ptr<Prefetch> PromptCache::prefetch(std::span<const std::int32_t> ids) {
+    if (!ssd_ || ids.empty()) {
+        return nullptr;
+    }
+    const pc::Chain c(store_->ns(), ids);
+    pc::Match m = store_->lookup(c, {.max_position = -1, .covered = 0, .touch = false, .hold = true});
+    if (m.hold.empty()) {
+        return nullptr;
+    }
+    auto p = std::make_shared<Prefetch>(link_, std::move(m.hold));
+    const auto objects = p->hold_.objects();
+    if (std::all_of(objects.begin(), objects.end(), [](const pc::ObjectRef& o) { return o.host != nullptr; })) {
+        return p;  // held only: all in the host Tier
+    }
+    // The done only records: it never takes queue_mutex or out_mutex, nor calls fetch or cancel (SSD-STORE R3-2,
+    // R3-4).
+    p->started_ = true;
+    p->fetch_ = ssd_->fetch(p->hold_, [state = p->state_](const pc::FetchResult& r) {
+        const std::lock_guard lock(state->mutex);
+        state->result = r;
+        state->done = true;
+    });
+    return p;
+}
+
+namespace {
+
+const char* failure_name(pc::FetchFailure f) {
+    switch (f) {
+        case pc::FetchFailure::failed: return "failed";
+        case pc::FetchFailure::corrupt: return "corrupt";
+        case pc::FetchFailure::missing: return "missing";
+    }
+    return "failed";
+}
+
+std::string object_name(const pc::ObjectRef& o) {
+    return std::string(o.kind == pc::ObjectKind::block ? "block" : "point") + " at " + std::to_string(o.position);
+}
+
+}  // namespace
+
+void PromptCache::load(
+    const Running& r,
+    CacheMatch& m,
+    std::span<const std::int32_t> prompt,
+    std::chrono::steady_clock::time_point deadline,
+    Prefetch* arrival) {
+    const auto missing = [](const pc::Hold& h) {
+        const auto o = h.objects();
+        return static_cast<std::size_t>(
+            std::find_if(o.begin(), o.end(), [](const pc::ObjectRef& x) { return !x.host; }) - o.begin());
+    };
+    const bool stored = m.cached_tokens > 0 && m.source != MatchSource::in_place;
+    std::vector<pc::Key> loaded;  // the keys read from SSD for this Request, at arrival or now
+    std::vector<pc::Key> bad;     // the objects not read: failed, corrupt, missing, timed out
+    std::string first;            // the first one's file (or object) and cause
+    const auto add_bad = [&](const pc::Key& key, const std::string& what) {
+        if (std::find(bad.begin(), bad.end(), key) == bad.end()) {
+            if (bad.empty()) {
+                first = what;
+            }
+            bad.push_back(key);
+        }
+    };
+    const auto add_result = [&](const pc::Hold& hold, const pc::FetchResult& res, bool timed_out) {
+        const auto objects = hold.objects();
+        for (const std::size_t i : res.loaded) {
+            loaded.push_back(objects[i].key);
+        }
+        for (const auto& [i, f] : res.failed) {
+            add_bad(
+                objects[i].key,
+                (res.first_failed_file.empty() ? object_name(objects[i]) : res.first_failed_file.string()) + " (" +
+                    failure_name(f) + ")");
+        }
+        if (timed_out) {
+            // FetchResult::skipped holds the late objects and those the host pool had no room for: one cause.
+            for (const std::size_t i : res.skipped) {
+                add_bad(objects[i].key, object_name(objects[i]) + " (timeout or no room)");
+            }
+        }
+    };
+    if (ssd_ && stored && missing(m.upload.hold) < m.upload.hold.objects().size()) {
+        // The chain's objects still only on SSD; a read started at arrival is joined.
+        struct Wait {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool done = false;
+            pc::FetchResult result;
+        };
+        const auto w = std::make_shared<Wait>();
+        const std::uint64_t id = ssd_->fetch(m.upload.hold, [w](const pc::FetchResult& res) {
+            const std::lock_guard lock(w->mu);
+            w->result = res;
+            w->done = true;
+            w->cv.notify_all();
+        });
+        bool timed_out = false;
+        {
+            std::unique_lock lock(w->mu);
+            timed_out = !w->cv.wait_until(lock, deadline, [&] { return w->done; });
+        }
+        if (timed_out) {
+            ssd_->cancel(id);  // on return its done has run
+        }
+        const std::lock_guard lock(w->mu);
+        add_result(m.upload.hold, w->result, timed_out);
+    }
+    if (arrival != nullptr) {  // its reads this admission did not join end here
+        add_result(arrival->hold(), arrival->finish(), false);
+    }
+    // The redo: the deepest match below the first held object without its payload, from what is present.
+    const std::int64_t matched = m.matched_tokens;
+    std::optional<Reference> reference = m.reference;
+    const std::int32_t s = m.session;
+    bool redone = false;
+    while (m.cached_tokens > 0 && m.source != MatchSource::in_place) {
+        const auto objects = m.upload.hold.objects();
+        const std::size_t at = missing(m.upload.hold);
+        if (at == objects.size()) {
+            break;
+        }
+        const std::int64_t max_R = objects[at].position - 1;
+        std::vector<Resident> rs = residents();
+        for (std::size_t k = 0; k < rs.size(); ++k) {
+            rs[k].busy = static_cast<std::int32_t>(k) != s;
+        }
+        std::optional<std::string_view> entry;
+        if (r.request.cache && r.request.cache->entry) {
+            entry = *r.request.cache->entry;
+        }
+        CacheMatch next = lookup(prompt, *store_, rs, LookupMode::admission, entry, max_R);
+        m = std::move(next);  // the old Hold is released after the new one is taken
+        redone = true;
+    }
+    if (redone) {
+        m.matched_tokens = std::max(matched, m.matched_tokens);
+        if (reference) {
+            m.reference = std::move(reference);
+        }
+    }
+    if (m.cached_tokens > 0 && m.source != MatchSource::in_place) {
+        for (const pc::ObjectRef& o : m.upload.hold.objects()) {
+            if (std::find(loaded.begin(), loaded.end(), o.key) != loaded.end()) {
+                m.tier = protocol::Tier::ssd;
+                break;
+            }
+        }
+    }
+    if (!bad.empty() && warn_) {
+        warn_(
+            "prompt_cache_read_failed",
+            r.request.id + ": " + std::to_string(bad.size()) + " Prompt Cache object" + (bad.size() == 1 ? "" : "s") +
+                " not read from SSD, the first " + first + "; restored from position " +
+                std::to_string(m.cached_tokens));
+    }
+}
+
 bool PromptCache::restore(const Running& r, const CacheMatch& m, std::span<const std::int32_t> prompt) {
     const std::int64_t R = m.cached_tokens;
     const std::int64_t from = std::max<std::int64_t>(0, R - 3);
@@ -246,7 +490,7 @@ bool PromptCache::restore(const Running& r, const CacheMatch& m, std::span<const
         r.backend.restore(r.session, R, tail, {});
         return true;
     }
-    // The check, until SSD-READS adds headers: each payload's size (the store compared the token ids at lookup).
+    // A second guard (the Tier checked the headers): each payload's size (the store compared the token ids at lookup).
     const auto objects = m.upload.hold.objects();
     for (const pc::ObjectRef& o : objects) {
         const std::uint64_t want = o.kind == pc::ObjectKind::block

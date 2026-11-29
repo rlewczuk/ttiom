@@ -14,10 +14,10 @@
 
 namespace ttiom::reader::detail {
 
-struct Candidate {                          // one per Reader drive, in drive order
-    bool holds = false, avoid = false;      // holds a used copy; avoid: never set (SHARED-LINK not adopted)
-    std::array<std::uint64_t, 3> queued{};  // this drive's unstarted bytes per Priority
-    double rate_bps = 0;                    // measured; 0: unrated
+struct Candidate {                                    // one per Reader drive, in drive order
+    bool holds = false, avoid = false;                // holds a used copy; avoid: never set (SHARED-LINK not adopted)
+    std::array<std::uint64_t, kPriorities> queued{};  // this drive's unstarted bytes per Priority
+    double rate_bps = 0;                              // measured; 0: unrated
 };
 
 // (Σ queued[q] over q <= p, plus bytes) ÷ rate, in seconds; an unrated drive's rate is fallback_bps.

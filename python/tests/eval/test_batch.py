@@ -162,6 +162,14 @@ def test_stream_figures_by_hand():
     }
 
 
+def test_stream_figures_count_cache_bytes_and_finals_without_them():
+    # SSD-READS' Prompt Cache reads count with the expert reads; a final from before them has no ssd_cache_bytes.
+    a = _final(10, {"demand": 900, "cache": 500}, 4, 4000, 400, 3000, 1200.0, 400.0)
+    assert batch.stream_figures([a], rate_bps=1000.0)["ssd_bytes_per_token"] == 1400 / 14
+    del a["stats"]["ssd_cache_bytes"]
+    assert batch.stream_figures([a], rate_bps=1000.0)["ssd_bytes_per_token"] == 900 / 14
+
+
 def test_stream_figures_of_a_protocol_1_build():
     # Protocol 1's finals: stats with its 5 counters only, decode's breakdown without the SSD bytes.
     stats = {"routed_picks": 2, "hot_picks": 1, "promotions": 0, "promotion_failures": 0, "evictions": 0}

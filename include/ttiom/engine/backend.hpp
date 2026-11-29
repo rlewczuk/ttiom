@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -19,6 +20,9 @@
 namespace ttiom {
 struct HostCacheLoadReport;  // ttiom/hostcache/host_cache.hpp
 }
+namespace ttiom::reader {
+class Reader;
+}
 
 // The seam between the request loop and the model (002-ENGINE/ENGINE spec § Seam). REQUESTS drives a Backend,
 // DEVICE implements it on the accelerator, FakeBackend (fake_backend.hpp) without one.
@@ -26,6 +30,11 @@ namespace ttiom::engine {
 
 class Config;
 class Codec;
+
+struct PromptCacheDir {          // a usable prompt_cache.ssd.dirs entry (SSD-READS)
+    std::filesystem::path path;  // canonical
+    std::uint64_t max_bytes = 0;
+};
 
 struct ModelInfo {
     std::int32_t vocab, bos, eos;
@@ -49,6 +58,8 @@ struct ModelInfo {
     // `sessions`. Read through kv_sets.
     std::int32_t kv_sets = 0;
     std::uint64_t prompt_cache_device_bytes = 0;  // the KV of the sets beyond sessions; 0 without them
+    // The SSD Tier's usable dirs, in the reader's cache_dirs order; empty: no SSD Tier.
+    std::vector<PromptCacheDir> prompt_cache_ssd_dirs{};
 };
 
 // A one-session prefill call's limit: max(chunk_tokens, sweep_tokens).
@@ -64,7 +75,7 @@ struct Sampling {
 
 struct DriveCounters {  // one reader drive's completed bytes per reader::ByteClass, in reader drive order
     std::string disk;
-    std::uint64_t demand = 0, promotion = 0, prefetch = 0, fill = 0;
+    std::uint64_t demand = 0, promotion = 0, prefetch = 0, fill = 0, cache = 0;
     double rate_bps = 0;  // its rate now (the calibrated seed, then measured); not a total
 };
 
@@ -73,6 +84,7 @@ struct Counters {  // totals since construction
     std::uint64_t host_picks = 0, offline_picks = 0;  // Cold picks found in the Host Cache, or read for their step
     // The reader's completed bytes per reader::ByteClass, every request's together.
     std::uint64_t ssd_demand_bytes = 0, ssd_promotion_bytes = 0, ssd_prefetch_bytes = 0, ssd_fill_bytes = 0;
+    std::uint64_t ssd_cache_bytes = 0;       // the Prompt Cache's SSD Tier reads (SSD-READS)
     std::uint64_t promotions_from_host = 0;  // done Promotions uploaded from a Host copy, not read
     // The done Promotions' bytes (from a Host copy too) and their upload time: the upload rate is bytes ÷ ms.
     std::uint64_t promotion_bytes = 0;
@@ -187,6 +199,8 @@ public:
     virtual perf::Totals breakdown() const { return {}; }
     // The per-step segment records since the last call; perf.sync_segments only, else none.
     virtual std::vector<perf::SegmentTimes> take_segments() { return {}; }
+    // The expert reader, which also reads the Prompt Cache's SSD files (any thread); nullptr without one (FakeBackend).
+    virtual reader::Reader* reader() { return nullptr; }
 
     // KV I/O (006-CACHE/KV-IO spec § Interfaces, docs/architecture.md § 8.2.10): Step Thread, between steps, on a
     // Session not inside a call; a broken precondition is std::invalid_argument before any change. The defaults are

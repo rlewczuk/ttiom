@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "dense/cpu_mask.hpp"
+#include "engine/cache_reads.hpp"
 #include "engine/events.hpp"
 #include "engine/cache_commands.hpp"
 #include "engine/cache_break.hpp"
@@ -206,6 +207,10 @@ struct EngineState {
         salt(config.get_string("prompt_cache.salt")),
         break_tokens(config.get_int("prompt_cache.log.break_tokens")),
         dump_dir(config.get_string("prompt_cache.log.dir")),
+        ssd_persist(config.get_bool("prompt_cache.ssd.persist")),
+        ssd_fsync(config.get_bool("prompt_cache.ssd.fsync")),
+        ssd_write_mib_s(config.get_int("prompt_cache.ssd.write_mib_s")),
+        cache_read_ms(config.fake() ? static_cast<int>(config.get_int("fake.cache_read_ms")) : 0),
         in(in_),
         out(out_),
         err(err_),
@@ -237,7 +242,10 @@ struct EngineState {
     // The Prompt Cache, made by run() before `ready` while it is on, else null (fully off): the Step Thread's part,
     // and the store it owns (thread-safe), which outlives run() for Engine::prompt_cache().
     std::unique_ptr<PromptCache> prompt_cache;
-    const std::string dump_dir;  // prompt_cache.log.dir
+    const std::string dump_dir;          // prompt_cache.log.dir
+    const bool ssd_persist, ssd_fsync;   // prompt_cache.ssd.persist, .fsync
+    const std::int64_t ssd_write_mib_s;  // prompt_cache.ssd.write_mib_s
+    const int cache_read_ms;             // fake.cache_read_ms: FakeBackend's SSD reads' delay
     // The cache_break dump writer, made by run() with prompt_cache (no thread without dump_dir) and reset before run()
     // returns: it drains its queue there, and run()'s Codec must outlive it. Its warnings come from its own thread.
     std::unique_ptr<CacheDump> dump;
@@ -262,6 +270,7 @@ struct EngineState {
     ModelInfo info{};
     std::optional<grammar::Vocabulary> vocabulary;
     const PromptCache* commands = nullptr;  // prompt_cache, for the reader's cache commands; null while off
+    PromptCache* arrival = nullptr;         // prompt_cache with its SSD Tier open, for the arrival prefetch
 
     std::mutex out_mutex;        // guards writes to out and err, and `silent`
     Clock::time_point last_out;  // the last stdout line's write (out_mutex)
@@ -363,6 +372,7 @@ struct EngineState {
     }
 
     void fail(int exit_code, protocol::ErrorCode code, std::string_view message) noexcept {
+        std::deque<Request> dropped;
         // Before any lock: the reader may hold queue_mutex, blocked on a full stdout pipe.
         if (const std::int64_t ms = exit_deadline_ms; ms > 0 && !deadline_started.exchange(true)) {
             try {
@@ -389,7 +399,7 @@ struct EngineState {
                 }
             }
             silent = true;
-            queue.clear();
+            dropped.swap(queue);  // destroyed below, unlocked: an arrival prefetch may take the Store's lock
             checks.clear();
             checking.reset();
             live.clear();
@@ -508,6 +518,7 @@ struct EngineState {
         std::int64_t limit;
         std::optional<Request> generate{};                // its prompt moved to `prompt`; nullopt for a count
         std::optional<grammar::Vocabulary> vocabulary{};  // a generate's
+        PromptCache* cache = nullptr;                     // a generate's arrival prefetch; null while off
     };
     // A cache command the reader answers from the store once it has released queue_mutex (§ Prompt Cache).
     struct CommandJob {
@@ -568,6 +579,7 @@ struct EngineState {
                 .limit = limits.context_length};
             job.generate = std::move(r);
             job.vocabulary = vocabulary;
+            job.cache = arrival;
             return job;
         } else if (auto* sc = std::get_if<protocol::Score>(request)) {
             queue_request(
@@ -655,6 +667,14 @@ struct EngineState {
         const bool count = !job.generate;
         if (!count && !c.rejection && (!job.generate->grammar || g.grammar)) {
             job.generate->prompt = std::move(job.prompt);  // its boundaries place the Prompt Cache's targets
+            if (job.cache != nullptr) {  // without queue_mutex: the store's lock is never taken under it here
+                try {
+                    job.generate->prefetch = job.cache->prefetch(c.ids);
+                } catch (...) {
+                    end_count();
+                    throw;
+                }
+            }
             queue_checked(
                 std::move(*job.generate),
                 Compiled{
@@ -806,6 +826,7 @@ struct EngineState {
         codec = nullptr;
         vocabulary.reset();
         commands = nullptr;
+        arrival = nullptr;
         queue_cv.wait(lock, [this] { return !counting; });
     }
 
@@ -895,12 +916,19 @@ bool Running::cancel_asked() const {
 }
 
 void Running::begin(
-    CacheMatch* match, std::uint64_t admission, std::span<const std::int32_t> prompt, Clock::time_point lookup) {
+    CacheMatch* match,
+    std::uint64_t admission,
+    std::span<const std::int32_t> prompt,
+    Clock::time_point lookup,
+    Prefetch* arrival) {
     before_ = backend.counters();
     last_ = before_;
     (void)backend.take_segments();  // an earlier request's, left by a failure
     reached_ = true;
     if (state_.prompt_cache) {
+        if (match) {  // after before_: the SSD reads' bytes are the request's
+            state_.prompt_cache->load(*this, *match, prompt, Clock::now() + state_.beat, arrival);
+        }
         const Clock::time_point restored = state_.prompt_cache->begin(*this, match, admission, prompt);
         if (match) {
             restore_ms = std::chrono::duration<double, std::milli>(restored - lookup).count();
@@ -925,6 +953,7 @@ void add_bytes(PhaseCounts& c, const Counters& since, const Counters& now) {
     c.ssd_promotion_bytes += now.ssd_promotion_bytes - since.ssd_promotion_bytes;
     c.ssd_prefetch_bytes += now.ssd_prefetch_bytes - since.ssd_prefetch_bytes;
     c.ssd_fill_bytes += now.ssd_fill_bytes - since.ssd_fill_bytes;
+    c.ssd_cache_bytes += now.ssd_cache_bytes - since.ssd_cache_bytes;
     add_drive_bytes(c.drives, drive_delta(now.drives, since.drives));
 }
 
@@ -1358,7 +1387,8 @@ int serve(
         for (;;) {
             std::optional<Request> next;
             std::optional<RenderCheck> check;
-            Timings timings;  // its queue_ms, which fail() and the final both report
+            std::shared_ptr<Prefetch> prefetch;  // its arrival reads, ended at its admission
+            Timings timings;                     // its queue_ms, which fail() and the final both report
             {
                 std::unique_lock lock(s.queue_mutex);
                 if (active.empty()) {
@@ -1379,6 +1409,7 @@ int serve(
                 } else {
                     next = std::move(s.queue.front());
                     s.queue.pop_front();
+                    prefetch = std::move(next->prefetch);
                     timings.queue_ms = ms_since(next->arrived);
                     s.running.push_back(EngineState::RunningState{
                         .id = next->id,
@@ -1425,7 +1456,8 @@ int serve(
                 slot = s.prompt_cache->free_session();
             }
             a.r->session = slot;
-            a.r->begin(match ? &*match : nullptr, a.admission, a.runner->prompt_ids(), t0);
+            a.r->begin(match ? &*match : nullptr, a.admission, a.runner->prompt_ids(), t0, prefetch.get());
+            prefetch.reset();
             if (s.failed) {
                 return s.fail_exit();
             }
@@ -1612,6 +1644,19 @@ void Engine::start_input() {
 int Engine::run(Backend& backend, const Codec& codec) {
     start_input();
     auto& s = *state_;
+    // Declared before revoke, so it runs after it (no arrival fetch or cache.stats in progress), on every path: the
+    // SSD Tier closed (its reads cancelled and waited for) while the backend and its reader live.
+    struct CloseSsd {
+        detail::EngineState& s;
+        explicit CloseSsd(detail::EngineState& state) : s(state) {}
+        CloseSsd(const CloseSsd&) = delete;
+        CloseSsd& operator=(const CloseSsd&) = delete;
+        ~CloseSsd() {
+            if (s.prompt_cache) {
+                s.prompt_cache->close_ssd();
+            }
+        }
+    } const close_ssd{s};
     struct Revoke {
         detail::EngineState& s;
         explicit Revoke(detail::EngineState& state) : s(state) {}
@@ -1667,6 +1712,27 @@ int Engine::run(Backend& backend, const Codec& codec) {
                 {"ns", ns.hex()},
                 {"device", {{"sessions", extra}, {"bytes", info.prompt_cache_device_bytes}}},
                 {"host", {{"bytes", info.prompt_cache_host_bytes}, {"source", info.prompt_cache_host_source}}}};
+            if (!info.prompt_cache_ssd_dirs.empty()) {  // step prompt_cache: its failures are warnings
+                std::unique_ptr<prompt_cache::ObjectReader> reads;
+                if (reader::Reader* r = backend.reader()) {
+                    std::vector<std::filesystem::path> paths;
+                    for (const PromptCacheDir& d : info.prompt_cache_ssd_dirs) {
+                        paths.push_back(d.path);
+                    }
+                    reads = std::make_unique<ReaderObjectReader>(*r, std::move(paths));
+                } else {
+                    reads = std::make_unique<DelayedPreadReader>(s.cache_read_ms);
+                }
+                s.prompt_cache->open_ssd(
+                    {.dirs = info.prompt_cache_ssd_dirs,
+                     .persist = s.ssd_persist,
+                     .fsync = s.ssd_fsync,
+                     .write_bytes_per_s = static_cast<double>(s.ssd_write_mib_s) * 1048576.0},
+                    std::move(reads));
+                if (s.prompt_cache->ssd_open()) {
+                    prompt_cache_ready->emplace("ssd", s.prompt_cache->ssd_ready());
+                }
+            }
             if (s.reproducible) {
                 s.warning("prompt_cache_reproducible", "outputs are reproducible for a given Prompt Cache state");
             }
@@ -1681,6 +1747,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
                 s.info = info;
                 s.vocabulary = vocabulary;
                 s.commands = s.prompt_cache.get();
+                s.arrival = s.prompt_cache && s.prompt_cache->ssd_open() ? s.prompt_cache.get() : nullptr;
             }
             s.emit(
                 s.err,
@@ -1701,7 +1768,16 @@ int Engine::run(Backend& backend, const Codec& codec) {
             ready();
             backend.load_initial_experts(false);
         }
-        return serve(s, backend, codec, info, vocabulary, save);
+        const int code = serve(s, backend, codec, info, vocabulary, save);
+        if (code == 0 && !s.failed && s.prompt_cache && s.prompt_cache->ssd_open()) {
+            // The clean exit, after the running Requests' saves: the write-behind and queued writes, unthrottled.
+            const prompt_cache::FlushResult f = s.prompt_cache->flush_ssd();
+            s.emit(
+                s.err,
+                protocol::DiagEvent{
+                    .body = {{"prompt_cache_flush", {{"objects", f.objects}, {"bytes", f.bytes}, {"ms", f.ms}}}}});
+        }
+        return code;
     } catch (const std::exception& e) {
         s.fail(4, protocol::ErrorCode::backend_error, e.what());
     } catch (...) {
@@ -1722,6 +1798,18 @@ prompt_cache::Store* Engine::prompt_cache() {
 
 const detail::Resident* Engine::prompt_cache_chain(std::int32_t session) const {
     return state_->prompt_cache ? &state_->prompt_cache->resident(session) : nullptr;
+}
+
+std::optional<std::vector<std::pair<std::filesystem::path, std::uint64_t>>> Engine::prompt_cache_reads() const {
+    const DelayedPreadReader* f = state_->prompt_cache ? state_->prompt_cache->fake_reads() : nullptr;
+    if (f == nullptr) {
+        return std::nullopt;
+    }
+    std::vector<std::pair<std::filesystem::path, std::uint64_t>> out;
+    for (const auto& l : f->log()) {
+        out.emplace_back(l.file, l.offset);
+    }
+    return out;
 }
 
 void Engine::fail(int exit_code, std::string_view code, std::string_view message) noexcept {

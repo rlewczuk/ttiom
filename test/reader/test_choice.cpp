@@ -20,7 +20,7 @@ namespace {
 constexpr std::uint64_t MiB = std::uint64_t{1024} * 1024;
 
 Candidate holder(std::uint64_t demand, std::uint64_t promotion, std::uint64_t prefetch, double rate) {
-    return {.holds = true, .avoid = false, .queued = {demand, promotion, prefetch}, .rate_bps = rate};
+    return {.holds = true, .avoid = false, .queued = {demand, 0, promotion, prefetch}, .rate_bps = rate};
 }
 
 int expected(const std::vector<Candidate>& c, Priority p, std::uint64_t bytes) {

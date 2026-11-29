@@ -78,12 +78,14 @@ struct CacheMatch {
 // Read-only for `count` (no touch, no hold, no choice): R is the maximum over the idle Sessions and the store alone.
 // At admission it chooses the Session, holds and touches what it restores, and names the reference (`entry`:
 // generate.cache.entry). Any thread: the Store locks itself.
+// max_R (SSD-READS' redo after a missing object): no stored object restored past it; in-place cuts are not limited.
 CacheMatch lookup(
     std::span<const std::int32_t> prompt,
     prompt_cache::Store&,
     std::span<const Resident>,
     LookupMode,
-    std::optional<std::string_view> entry = std::nullopt);
+    std::optional<std::string_view> entry = std::nullopt,
+    std::int64_t max_R = -1);
 
 // The idle Session with the largest in_place R > 0 (ties: lowest index); else the least recently used one (never
 // used first, ties lowest index); −1 when none is idle. A match without per-Session plans (a score) is no match.

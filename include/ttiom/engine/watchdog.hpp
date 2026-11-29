@@ -54,8 +54,8 @@ private:
 
 // A Backend that forwards to another and times reset, prefill (one chunk), end_prompt, window, sample and the KV
 // copies read_rows, write_rows, read_point and restore with the Watchdog, each under its own name; info, codec,
-// load_initial_experts, position, counters, session_picks, save_profile, breakdown, take_segments, kv_layout and
-// point_reach are not timed. v1's prefill wrapper times each chunk on its own.
+// load_initial_experts, position, counters, session_picks, save_profile, breakdown, take_segments, reader, kv_layout
+// and point_reach are not timed. v1's prefill wrapper times each chunk on its own.
 class TimedBackend final : public Backend {
 public:
     TimedBackend(Backend& inner, Watchdog& watchdog) : inner_(inner), watchdog_(watchdog) {}
@@ -78,6 +78,7 @@ public:
     bool save_profile() override { return inner_.save_profile(); }
     perf::Totals breakdown() const override { return inner_.breakdown(); }
     std::vector<perf::SegmentTimes> take_segments() override { return inner_.take_segments(); }
+    reader::Reader* reader() override { return inner_.reader(); }
     KvLayout kv_layout() const override { return inner_.kv_layout(); }
     std::int64_t point_reach(std::int32_t session) const override { return inner_.point_reach(session); }
     void read_rows(std::int32_t session, std::int64_t first, std::int64_t end, std::span<std::byte> out) override;

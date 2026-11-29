@@ -105,7 +105,7 @@ public:
         std::int32_t sessions = 1;         // the KV sets: every one has a Resident, the choice ranges over them
         std::int32_t device_sessions = 0;  // of them, those beyond the running sessions: cache.stats' device Tier
         std::function<void(std::string_view code, std::string_view message)> warn;
-        std::vector<int> cpus;  // the Store's sweeper; empty: the creating thread's
+        std::vector<int> cpus;  // the Store's sweeper and the SSD Tier's writer; empty: the creating thread's
     };
     PromptCache(Options, const KvLayout&);
 
@@ -234,6 +234,7 @@ private:
     std::shared_ptr<Prefetch::Link> link_ = std::make_shared<Prefetch::Link>();
     KvLayout layout_;
     std::function<void(std::string_view, std::string_view)> warn_;
+    std::vector<int> cpus_;  // Options::cpus
     std::int32_t device_sessions_;
     std::vector<Pending> pending_;
     std::map<std::string, LastTurn, std::less<>> last_turns_;  // by Entry; pruned of gone Entries past prune_at_

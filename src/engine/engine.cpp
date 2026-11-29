@@ -1722,7 +1722,7 @@ int Engine::run(Backend& backend, const Codec& codec) {
                     }
                     reads = std::make_unique<ReaderObjectReader>(*r, std::move(paths));
                 } else {
-                    reads = std::make_unique<DelayedPreadReader>(s.cache_read_ms);
+                    reads = std::make_unique<DelayedPreadReader>(s.cache_read_ms, s.aux_cpus);
                 }
                 s.prompt_cache->open_ssd(
                     {.dirs = info.prompt_cache_ssd_dirs,

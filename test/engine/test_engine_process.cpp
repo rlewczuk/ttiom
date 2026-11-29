@@ -553,6 +553,18 @@ struct NoCodedPackCopy {
 // its pack headers, which wait behind other jobs' disk I/O (20 s killed one at io full avg10 59; < 1 s quiet).
 Clock::duration startup_deadline() { return 3 * Subprocess::default_timeout(); }
 
+// Removes a test's temp directory tree on scope exit.
+struct Remove {
+    std::filesystem::path path;
+    explicit Remove(std::filesystem::path p) : path(std::move(p)) {}
+    Remove(const Remove&) = delete;
+    Remove& operator=(const Remove&) = delete;
+    ~Remove() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
 }  // namespace
 
 TEST_SUITE("process") {
@@ -783,6 +795,50 @@ TEST_SUITE("process") {
             }
         }
         CHECK(sweepers == 1);
+        p.close_stdin();
+        CHECK(p.finish(deadline).exit_code == 0);
+    }
+
+    TEST_CASE("thread masks with the SSD Tier: only the main thread has threads.step_cpu; its threads on aux_cpus") {
+        // Engine::run opens the SSD Tier on the Step Thread: its writer and the fake's read thread would inherit
+        // threads.step_cpu (006-CACHE/SSD-THREADS-STEP-CPU).
+        std::string tmpl = (std::filesystem::temp_directory_path() / "ttiom-process-ssd-XXXXXX").string();
+        REQUIRE(mkdtemp(tmpl.data()) != nullptr);
+        const Remove tmp(tmpl);
+        Subprocess p(
+            {TTIOM_BIN,
+             "--fake-backend",
+             "--set",
+             "prompt_cache.ssd.dirs=" + json::array({{{"path", (tmp.path / "pc").string()}, {"max_gib", 1}}}).dump()});
+        const auto deadline = Clock::now() + Subprocess::default_timeout();
+        const auto config_line =
+            p.wait_line(Subprocess::Stream::err, [](const std::string& l) { return is_type(l, "config"); }, deadline);
+        REQUIRE(config_line.has_value());
+        const json config = json::parse(config_line->text).at("config");  // NOLINT(bugprone-unchecked-optional-access)
+        const auto ready_line =
+            p.wait_line(Subprocess::Stream::err, [](const std::string& l) { return is_type(l, "ready"); }, deadline);
+        REQUIRE(ready_line.has_value());
+        // NOLINTNEXTLINE(bugprone-unchecked-optional-access)
+        REQUIRE(json::parse(ready_line->text).at("prompt_cache").contains("ssd"));  // else the dir was unusable
+        p.write(generate("a", 4));
+        REQUIRE(p.wait_line(
+                     Subprocess::Stream::out, [](const std::string& l) { return is_type(l, "final"); }, deadline)
+                    .has_value());
+        const int step_cpu = config.at("threads.step_cpu").get<int>();
+        std::vector<int> aux = ::ttiom::host::parse_cpu_list(config.at("threads.aux_cpus").get<std::string>());
+        std::sort(aux.begin(), aux.end());
+        std::map<std::string, int> named;
+        for (const auto& m : ::ttiom::test::engine::thread_masks(p.pid())) {
+            INFO("thread ", m.tid, " (", m.name, ")");
+            if (m.tid != p.pid()) {
+                CHECK(std::find(m.cpus.begin(), m.cpus.end(), step_cpu) == m.cpus.end());
+            }
+            if (m.name == "pc_ssd_writer" || m.name == "pc_fake_reads" || m.name == "pc_sweeper") {
+                ++named[m.name];
+                CHECK(std::includes(aux.begin(), aux.end(), m.cpus.begin(), m.cpus.end()));
+            }
+        }
+        CHECK(named == std::map<std::string, int>{{"pc_fake_reads", 1}, {"pc_ssd_writer", 1}, {"pc_sweeper", 1}});
         p.close_stdin();
         CHECK(p.finish(deadline).exit_code == 0);
     }
@@ -1194,16 +1250,7 @@ TEST_SUITE("startup") {
         namespace fs = std::filesystem;
         std::string tmpl = (fs::temp_directory_path() / "ttiom-process-ssd-XXXXXX").string();
         REQUIRE(mkdtemp(tmpl.data()) != nullptr);
-        struct Remove {
-            fs::path path;
-            explicit Remove(fs::path p) : path(std::move(p)) {}
-            Remove(const Remove&) = delete;
-            Remove& operator=(const Remove&) = delete;
-            ~Remove() {
-                std::error_code ec;
-                fs::remove_all(path, ec);
-            }
-        } const tmp(tmpl);
+        const Remove tmp(tmpl);
         const fs::path dir = tmp.path / "pc";
         std::vector<std::int32_t> prompt(3000);
         for (std::size_t k = 0; k < prompt.size(); ++k) {

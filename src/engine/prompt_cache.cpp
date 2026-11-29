@@ -151,6 +151,7 @@ std::uint64_t point_payload_bytes(const KvLayout& layout, std::int64_t R, std::i
 PromptCache::PromptCache(Options o, const KvLayout& layout) :
     layout_(layout),
     warn_(o.warn),
+    cpus_(o.cpus),
     device_sessions_(o.device_sessions),
     pending_(static_cast<std::size_t>(o.sessions)),
     residents_(static_cast<std::size_t>(o.sessions)) {
@@ -241,7 +242,12 @@ CacheMatch PromptCache::admit(std::span<const std::int32_t> prompt, const Reques
 std::int32_t PromptCache::free_session() const { return choose_session(CacheMatch{}, residents()); }
 
 void PromptCache::open_ssd(const SsdSettings& o, std::unique_ptr<pc::ObjectReader> reads) {
-    pc::SsdConfig cfg{.persist = o.persist, .fsync = o.fsync, .write_bytes_per_s = o.write_bytes_per_s, .warn = warn_};
+    pc::SsdConfig cfg{
+        .persist = o.persist,
+        .fsync = o.fsync,
+        .write_bytes_per_s = o.write_bytes_per_s,
+        .writer_cpus = cpus_,
+        .warn = warn_};
     for (const PromptCacheDir& d : o.dirs) {
         cfg.dirs.push_back({.path = d.path, .max_bytes = d.max_bytes});
     }

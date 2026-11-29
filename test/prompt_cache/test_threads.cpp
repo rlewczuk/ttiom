@@ -1,15 +1,40 @@
 // SPDX-License-Identifier: Apache-2.0
 
+#include <sched.h>
+
 #include <atomic>
 #include <chrono>
 #include <map>
 #include <random>
+#include <string>
 #include <thread>
 
 #include "support.hpp"
+#include "ttiom/prompt_cache/ssd.hpp"
 
 using namespace ttiom::prompt_cache;
 using namespace ttiom::prompt_cache::test;
+
+TEST_CASE("ssd tier: its writer runs as pc_ssd_writer on writer_cpus") {
+    // No dirs: the Tier writes no files, so the case stays out of suite ssd.
+    cpu_set_t own;
+    REQUIRE(sched_getaffinity(0, sizeof own, &own) == 0);
+    int last = -1;
+    for (int c = 0; c < CPU_SETSIZE; ++c) {
+        if (CPU_ISSET(c, &own)) {
+            last = c;
+        }
+    }
+    REQUIRE(last >= 0);
+    REQUIRE(no_thread("pc_ssd_writer"));  // an earlier run's writer may still be listed
+    {
+        Store store(test_ns(), {.host_bytes = 1u << 20, .block_tokens = B, .sweeper = false});
+        PreadReader reader;
+        const SsdTier tier(store, {.dirs = {}, .writer_cpus = {last}}, reader);
+        CHECK(thread_cpus("pc_ssd_writer") == std::to_string(last));
+    }
+    CHECK(no_thread("pc_ssd_writer"));
+}
 
 TEST_CASE("threads: commit, lookup, reads, forks and allocations from 4 threads keep the invariants") {
     struct Quick : Policy {

@@ -3,10 +3,7 @@
 #include <sched.h>
 
 #include <chrono>
-#include <filesystem>
-#include <fstream>
 #include <mutex>
-#include <optional>
 #include <string>
 #include <thread>
 
@@ -22,38 +19,6 @@ struct Short : Policy {
     double expires_at(const Entry& e) const override { return e.last_used + 10; }
     double drop_at(const ObjectFacts& f) const override { return f.unreferenced_since + 5; }
 };
-
-// Cpus_allowed_list of this process's thread named `name`; none: no such thread.
-std::optional<std::string> thread_cpus(const std::string& name) {
-    for (const auto& task : std::filesystem::directory_iterator("/proc/self/task")) {
-        std::ifstream in(task.path() / "status");
-        std::string line, found, cpus;
-        while (std::getline(in, line)) {
-            if (line.starts_with("Name:\t")) {
-                found = line.substr(6);
-            } else if (line.starts_with("Cpus_allowed_list:\t")) {
-                cpus = line.substr(19);
-            }
-        }
-        if (found == name) {
-            return cpus;
-        }
-    }
-    return std::nullopt;
-}
-
-// A joined thread stays in /proc/self/task for a moment after pthread_join returns
-// (until the kernel's release_task), so absence is awaited, up to 1 s.
-bool no_thread(const std::string& name) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
-    while (thread_cpus(name)) {
-        if (std::chrono::steady_clock::now() > deadline) {
-            return false;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return true;
-}
 
 }  // namespace
 

@@ -49,14 +49,15 @@ private:
 
 // FakeBackend's read interface: one thread, FIFO, each read after a wait of `delay_ms` (fake.cache_read_ms), then a
 // pread (prompt_cache::PreadReader). A cancel of a queued or waiting read calls its done(false) before it returns.
-// The destructor cancels what is queued and joins.
+// The destructor cancels what is queued and joins. The thread is named pc_fake_reads and pinned to `cpus` (empty:
+// the creating thread's mask), best effort.
 class DelayedPreadReader final : public prompt_cache::ObjectReader {
 public:
     struct Logged {
         std::filesystem::path file;
         std::uint64_t offset;
     };
-    explicit DelayedPreadReader(int delay_ms);
+    DelayedPreadReader(int delay_ms, const std::vector<int>& cpus);
     ~DelayedPreadReader() override;
     DelayedPreadReader(const DelayedPreadReader&) = delete;
     DelayedPreadReader& operator=(const DelayedPreadReader&) = delete;

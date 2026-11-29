@@ -2,6 +2,8 @@
 
 #include "engine/cache_reads.hpp"
 
+#include <pthread.h>
+#include <sched.h>
 #include <sys/stat.h>
 
 #include <algorithm>
@@ -12,6 +14,7 @@
 #include <string>
 #include <system_error>
 
+#include "dense/cpu_mask.hpp"
 #include "ttiom/loader/io.hpp"
 
 namespace ttiom::engine {
@@ -90,7 +93,15 @@ void ReaderObjectReader::cancel(std::uint64_t ticket) {
     }
 }
 
-DelayedPreadReader::DelayedPreadReader(int delay_ms) : delay_ms_(delay_ms), thread_([this] { run(); }) {}
+DelayedPreadReader::DelayedPreadReader(int delay_ms, const std::vector<int>& cpus) :
+    delay_ms_(delay_ms), thread_([this] { run(); }) {
+    // Set from here, not inside the thread, so they hold once the reader exists; best effort, silent.
+    (void)pthread_setname_np(thread_.native_handle(), "pc_fake_reads");
+    if (!cpus.empty() && std::all_of(cpus.begin(), cpus.end(), [](int c) { return c >= 0 && c < CPU_SETSIZE; })) {
+        const cpu_set_t set = dense::detail::cpu_set_from(cpus, true);
+        (void)pthread_setaffinity_np(thread_.native_handle(), sizeof set, &set);
+    }
+}
 
 DelayedPreadReader::~DelayedPreadReader() {
     std::deque<Job> left;

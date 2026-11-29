@@ -23,6 +23,7 @@
 #include <unordered_map>
 
 #include "prompt_cache/ssd_format.hpp"
+#include "prompt_cache/thread_detail.hpp"
 #include "ttiom/prompt_cache/retention.hpp"
 
 namespace ttiom::prompt_cache {
@@ -1448,6 +1449,7 @@ SsdTier::SsdTier(Store& store, SsdConfig cfg, ObjectReader& reader) :
     impl_->prepare();
     store.set_hooks(impl_.get());
     impl_->writer = std::thread([impl = impl_.get()] { impl->run(); });
+    detail::name_and_pin(impl_->writer, "pc_ssd_writer", impl_->cfg.writer_cpus);
 }
 
 SsdTier::~SsdTier() { impl_->shutdown(); }

@@ -6,13 +6,18 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ttiom/prompt_cache/store.hpp"
@@ -129,6 +134,38 @@ inline Turn turn_of(Store& s, const Chain& c, TurnSpec spec, std::uint64_t bytes
         }
     }
     return t;
+}
+
+// Cpus_allowed_list of this process's thread named `name`; none: no such thread.
+inline std::optional<std::string> thread_cpus(const std::string& name) {
+    for (const auto& task : std::filesystem::directory_iterator("/proc/self/task")) {
+        std::ifstream in(task.path() / "status");
+        std::string line, found, cpus;
+        while (std::getline(in, line)) {
+            if (line.starts_with("Name:\t")) {
+                found = line.substr(6);
+            } else if (line.starts_with("Cpus_allowed_list:\t")) {
+                cpus = line.substr(19);
+            }
+        }
+        if (found == name) {
+            return cpus;
+        }
+    }
+    return std::nullopt;
+}
+
+// A joined thread stays in /proc/self/task for a moment after pthread_join returns
+// (until the kernel's release_task), so absence is awaited, up to 1 s.
+inline bool no_thread(const std::string& name) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (thread_cpus(name)) {
+        if (std::chrono::steady_clock::now() > deadline) {
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
 }
 
 }  // namespace ttiom::prompt_cache::test

@@ -649,7 +649,10 @@ TEST_SUITE("cache_commands") {
         const std::size_t n0 = c.h.out().count();
         c.h.send(lines);
         REQUIRE(c.h.out().wait_count(n0 + 1000, ttiom::test::engine::Seconds(20)));
+        // The bounds are the normal build's; sanitizer builds (factor 3 TSan, 20 memcheck) scale them, as their
+        // slowdown is uniform.
         const auto timed = [&](const std::string& type, const auto& fields_of, double bound_ms) {
+            const double bound = bound_ms * TTIOM_TEST_TIMEOUT_FACTOR;
             std::vector<double> ms;
             for (int k = 0; k < 5; ++k) {
                 const std::size_t n = c.h.out().count();
@@ -669,8 +672,10 @@ TEST_SUITE("cache_commands") {
                 all << m << " ";
             }
             CAPTURE(type);
-            MESSAGE(type << " ms: " << all.str() << "(median " << sorted[2] << "), load " << load1());
-            CHECK(sorted[2] <= bound_ms);
+            MESSAGE(
+                type << " ms: " << all.str() << "(median " << sorted[2] << ", bound " << bound << "), load "
+                     << load1());
+            CHECK(sorted[2] <= bound);
         };
         timed("cache.stats", [](int) { return json::object(); }, 50);
         timed("cache.get", [](int k) { return json{{"entry", "c" + std::to_string(k)}}; }, 5);

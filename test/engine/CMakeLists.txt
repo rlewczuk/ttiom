@@ -63,7 +63,8 @@ target_link_libraries(test_engine
 )
 
 # The build-info case runs git in the source tree and checks the version against the project's; the process cases
-# run build/ttiom and read docs/engine.md; the timeout factor scales requests' cancel-latency bound.
+# run build/ttiom and read docs/engine.md; the timeout factor scales requests' cancel-latency bound and
+# cache_commands' Scale bounds.
 target_compile_definitions(test_engine
     PRIVATE
         TTIOM_SOURCE_DIR="${PROJECT_SOURCE_DIR}"

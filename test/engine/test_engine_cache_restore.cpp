@@ -268,6 +268,35 @@ const std::vector<Seg> kFirstSegs{
     {1800, "user", 1},
     {1810, "generation_prompt"}};
 
+// opencode's checkpoint on Entry e: T1 = H (Request 1's end of generation, 1,826) + a 600-token tool result (m=3);
+// with `side`, S = H + a 300-token summarize user message (m=3); then T2 = T1's head + a 200-token user message (m=5).
+struct SideRun {
+    Ids t1_head;  // T1's prompt + its 16 ids
+    json t2;      // T2's request
+};
+SideRun side_request_run(Live& live, bool side) {
+    const Ids first = cat(cat(kSystem, prompt_of(200, 1)), kTrailer);
+    live.run(gen("r1", first, 16, cache_of(1800, kFirstSegs)));
+    const Ids history = cat(first, live.ids("r1"));
+    REQUIRE(history.size() == 1826);
+    std::vector<Seg> segs = kFirstSegs;
+    segs.push_back({1826, "assistant", 2});
+    std::vector<Seg> t1 = segs;
+    t1.insert(t1.end(), {{2426, "tool_result", 3}, {2436, "generation_prompt"}});
+    const Ids P1 = cat(cat(history, prompt_of(600, 4)), kTrailer);
+    live.run(gen("t1", P1, 16, cache_of(2426, t1)));
+    const Ids head = cat(P1, live.ids("t1"));
+    REQUIRE(head.size() == 2452);
+    if (side) {
+        std::vector<Seg> s = segs;
+        s.insert(s.end(), {{2126, "user", 3}, {2136, "generation_prompt"}});
+        live.run(gen("s", cat(cat(history, prompt_of(300, 6)), kTrailer), 16, cache_of(2126, s)));
+    }
+    std::vector<Seg> t2 = t1;
+    t2.insert(t2.end(), {{2452, "assistant", 4}, {2652, "user", 5}, {2662, "generation_prompt"}});
+    return {head, gen("t2", cat(cat(head, prompt_of(200, 7)), kTrailer), 4, cache_of(2652, t2))};
+}
+
 }  // namespace
 
 TEST_SUITE("cache_restore") {
@@ -643,5 +672,37 @@ TEST_SUITE("cache_restore") {
         CHECK(f.at("cached_tokens") == 2426);
         live.close();
         CHECK(live.ids("r3") == cold(base, gen("r3", P3, 4)));
+    }
+
+    TEST_CASE("Side Request: T2 after S restores T1's end of generation from host, past S's branch point") {
+        Live live(base);
+        const SideRun run = side_request_run(live, true);
+        const json f = live.run(run.t2);
+        const std::int64_t end = static_cast<std::int64_t>(run.t1_head.size()) - 1;  // T1's end of generation
+        check_cache(admission_of(live.h->out().lines(), "t2"), end, end, "host");
+        CHECK(f.at("cached_tokens") == end);
+        // The reference stays e's head, S's: D is S's branch point, and T1's point, which no Entry names, has no kind.
+        const Lines breaks = of(live.h->err().lines(), "cache_break", "t2");
+        REQUIRE(breaks.size() == 1);
+        const json& b = breaks[0];
+        CHECK(b.at("reference") == "e");
+        CHECK(b.at("offset") == 1826);
+        CHECK(b.at("cached_tokens") == end);
+        CHECK(b.at("cached_tokens").get<std::int64_t>() > b.at("offset").get<std::int64_t>());
+        CHECK_FALSE(b.contains("point"));
+        live.close();
+        CHECK(live.ids("t2") == cold(base, run.t2));
+    }
+
+    TEST_CASE("Side Request baseline: without S, T2 continues T1 in place in Session 0") {
+        Live live(base);
+        const SideRun run = side_request_run(live, false);
+        const json f = live.run(run.t2);
+        const std::int64_t end = static_cast<std::int64_t>(run.t1_head.size()) - 1;
+        check_cache(admission_of(live.h->out().lines(), "t2"), end, end, "device");
+        CHECK(f.at("cached_tokens") == end);
+        CHECK(of(live.h->err().lines(), "cache_break", "t2").empty());
+        live.close();
+        CHECK(live.ids("t2") == cold(base, run.t2));
     }
 }

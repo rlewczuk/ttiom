@@ -6,7 +6,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 
 - Never run `claude` or any other agent CLI from the shell. Use your harness's sub-agents.
 - Never open the device except through `scripts/device-run --device` (below): it takes the device lock, applies a timeout and resets the device after a failure. Never leave the device hung.
-- Never build or install the tt-metal packages; ask the user (README § tt-metal changes).
+- Never build or install the tt-metal packages; ask the user (README § Installing tt-metal, `docs/DEVEL.md` § tt-metal changes).
 
 ## Layout
 
@@ -23,7 +23,7 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - Machine values are in `.cswd/machine.env` (git-ignored, also reachable from every Worktree through its `.cswd` link). The scripts read it. Load it into your own shell with `set -a; . .cswd/machine.env; set +a`. Variables already set in the environment win.
 - Temp files: `TTIOM_TMP_DIR` (machine.env) is the large-disk temp directory; the scripts and the pytest conftests make `$TTIOM_TMP_DIR/<checkout dir name>` the `TMPDIR`, so test temp files stay off `/` and each checkout's are in one directory. The ctest `pytest_host*` entries (`pytest_host`, `pytest_host_convert`, `pytest_host_eval`, `pytest_host_ref`) use `$TTIOM_TEST_TMP_DIR/<checkout dir name>` instead (machine.env; tmpfs, so it takes RAM), and `scripts/clean-tmp` removes that one too.
 - Machine facts (locks, reset, hardware, tool locations) are in `.cswd/machine.md`.
-- tt-metal (TT-Metalium, TTNN): the installed RelWithDebInfo `.deb` packages (Tracy on), built from the branch `ttiom/main` (670c211f1e), are what ttiom builds against; CMake finds them without a prefix path. `TT_METAL_HOME` is the installed root (`/usr/libexec/tt-metalium`). The source checkout `$TT_METAL_SRC` is the reference for how tt-metal behaves; never build ttiom against it. Each tt-metal fix is on its own branch `ttiom/<slug>`, cut from upstream and kept after its merge, so it can be submitted upstream alone; `ttiom/main` groups them (README § tt-metal changes).
+- tt-metal (TT-Metalium, TTNN): the installed RelWithDebInfo `.deb` packages (Tracy on), built from the branch `ttiom/main` (670c211f1e), are what ttiom builds against; CMake finds them without a prefix path. `TT_METAL_HOME` is the installed root (`/usr/libexec/tt-metalium`). The source checkout `$TT_METAL_SRC` is the reference for how tt-metal behaves; never build ttiom against it. Each tt-metal fix is on its own branch `ttiom/<slug>`, cut from upstream and kept after its merge, so it can be submitted upstream alone; `ttiom/main` groups them (`docs/DEVEL.md` § tt-metal changes).
 
 ## Build and test
 
@@ -77,7 +77,8 @@ ttiom is a C++20 inference engine for DeepSeek-V4.1-Flash on one Tenstorrent Bla
 - `docs/TESTING_MANUAL.md`: the test-duration rules (thresholds, budgets, opt-in tests, which language), the test disk-write rules (budgets, measuring), the test temp files and their cleanup, and the manual slow checks behind `scripts/fullcheck`.
 - `docs/REVIEW.md`: the project's review checklist.
 - `docs/PERF.md`: measuring the engine's speed: the per-component breakdown (running it, its attribution rules, reading the table, the baseline) and the committed speed-measuring tools (e.g. `hostexp_bench`, the Cold Experts' CPU kernels; `segment_profile`, the decode segments under the device profiler; `opbench`, one op's configurations as trace replays): how to run them, how to read their output, and the recorded results.
-- `docs/BENCHMARKS.md`: every benchmark run of 005-SSD-STREAMING/FINAL-BENCH, one row each (generated from its run dirs), behind `docs/PERF.md` § SSD-Streaming matrix.
+- `docs/BENCHMARKS.md`: the current speed and quality results by configuration, what limits them, and how to run the benchmarks (`ttiom-eval`).
+- `docs/DEVEL.md`: building for development, the path options, `scripts/device-run`, the tt-metal branch rules.
 - `docs/engine.md`: the engine process: command line, every config key with its default and reader, score requests and generation, startup and shutdown.
 - `docs/EXPERT-PLACEMENT.md`: where Routed Experts live (Expert Cache, Host Cache, disk), how they move between the tiers, and how the defaults per hardware config are chosen.
 - `docs/SERVER.md`: `build/ttiom-server`, the OpenAI-compatible server: building and running, the config for this machine (under device-run) and for production, every config key, the endpoints and their fields, generation rules, errors, scheduling and keep-alives, TLS and API keys, logs, health and supervision, client configs (opencode, omp, the openai SDK, curl), troubleshooting and limits.

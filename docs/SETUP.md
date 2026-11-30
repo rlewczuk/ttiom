@@ -46,7 +46,7 @@ Existing shells keep the old limit. Log out and back in (or reboot). A running t
 ulimit -l        # prints the limit in KiB: 197132288 here
 ```
 
-Then start the engine (`scripts/device-run --device --ram -- build/ttiom …`, see `README.md` § Running the engine): its `memory_ledger` event shows the "auto" cap, min(the limit, MemAvailable − 8 GiB), with `cap_source` `rlimit_memlock` or `mem_available`, whichever binds (here MemAvailable: about 169.8 GiB on an idle machine, `mem_available`), and it serves; `ttiom-eval`'s `summary.json` reports `host.memlock_ok: true`.
+Then start the engine (`scripts/device-run --device --ram -- build/ttiom …`, see `README.md` § Quick start): its `memory_ledger` event shows the "auto" cap, min(the limit, MemAvailable − 8 GiB), with `cap_source` `rlimit_memlock` or `mem_available`, whichever binds (here MemAvailable: about 169.8 GiB on an idle machine, `mem_available`), and it serves; `ttiom-eval`'s `summary.json` reports `host.memlock_ok: true`.
 
 To undo, remove the files above, run `sudo systemctl daemon-reexec` and log in again.
 

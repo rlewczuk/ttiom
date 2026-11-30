@@ -4,7 +4,7 @@ The committed tools for measuring and profiling ttiom's speed: how to prepare an
 
 ## Breakdown
 
-The engine splits each request's prefill, decode and score time into components measured by host-side timers on the Step Thread (`perf::Breakdown`, `include/ttiom/perf/breakdown.hpp`). They come in every `final` as `timings.breakdown` (fields: `docs/ENGINE-JSONL.md` § stdout) and in `ttiom-eval speed`'s report as `results.breakdown` and `per_run[i].breakdown` (README § Quality and speed runs).
+The engine splits each request's prefill, decode and score time into components measured by host-side timers on the Step Thread (`perf::Breakdown`, `include/ttiom/perf/breakdown.hpp`). They come in every `final` as `timings.breakdown` (fields: `docs/ENGINE-JSONL.md` § stdout) and in `ttiom-eval speed`'s report as `results.breakdown` and `per_run[i].breakdown` (`docs/BENCHMARKS.md` § Running benchmarks).
 
 ### Running
 
@@ -1807,7 +1807,7 @@ Round 2, the decided one (decode; hold is `started` → `finished`, which includ
 
 ## SSD-Streaming matrix (005-SSD-STREAMING/FINAL-BENCH)
 
-2026-11-25 to 11-27. Sweeps and matrix: ttiom `aae06b6` (the lookup with an empty table, every setting by `--set`). Final checks: `15b950a` (the table). Both `ttiom_dirty` false, tt-metal 670c211f1e, RelWithDebInfo, built in scratch worktrees. Model Directory `ds-41-flash-1017-pack2` on `/v/data1` (one 660p, 1.29 GB/s calibrated). Every run used `placement.policy=tiered` (POLICY-STUDY's pick, § Placement Policy study; now the default) and `placement.profile.read_only=true`, with `--cold` under § Cap, cores and the scope runner. "top" is `--cap-gib default`, which resolved to 163,840 MiB (RLIMIT_MEMLOCK) in every run. Each run started under this file's quiet rule. End load1 up to 19 is the engine's own (16 busy cores); the 30-s sampler saw no other test or build process. Every run, one row each, is in [`docs/BENCHMARKS.md`](BENCHMARKS.md). Scripts and plans: `.cswd/issues/005-SSD-STREAMING/FINAL-BENCH/experiments/` (`run_final.sh`, `*.plan`, `extract.py`); run dirs: `/v/data2/tmp/ssd-final-bench/runs/`. Runs below 128 GB RAM still to come were skipped (user, 2026-11-27: not a target configuration); the 64 GiB results already recorded are kept below.
+2026-11-25 to 11-27. Sweeps and matrix: ttiom `aae06b6` (the lookup with an empty table, every setting by `--set`). Final checks: `15b950a` (the table). Both `ttiom_dirty` false, tt-metal 670c211f1e, RelWithDebInfo, built in scratch worktrees. Model Directory `ds-41-flash-1017-pack2` on `/v/data1` (one 660p, 1.29 GB/s calibrated). Every run used `placement.policy=tiered` (POLICY-STUDY's pick, § Placement Policy study; now the default) and `placement.profile.read_only=true`, with `--cold` under § Cap, cores and the scope runner. "top" is `--cap-gib default`, which resolved to 163,840 MiB (RLIMIT_MEMLOCK) in every run. Each run started under this file's quiet rule. End load1 up to 19 is the engine's own (16 busy cores); the 30-s sampler saw no other test or build process. The summary of the results is in [`docs/BENCHMARKS.md`](BENCHMARKS.md). Scripts and plans: `.cswd/issues/005-SSD-STREAMING/FINAL-BENCH/experiments/` (`run_final.sh`, `*.plan`, `extract.py`); run dirs: `/v/data2/tmp/ssd-final-bench/runs/`. Runs below 128 GB RAM still to come were skipped (user, 2026-11-27: not a target configuration); the 64 GiB results already recorded are kept below.
 
 **Noise margin** m = max(0.002, |0.08232 − 0.08099|) = 0.002 (two `quality` runs at IQ2_XS / 16 / top), so the gate is KL ≤ 0.0808.
 
@@ -1822,7 +1822,7 @@ Round 2, the decided one (decode; hold is `started` → `finished`, which includ
 
 The table (`docs/engine.md` § Hardware defaults) holds these rows at 128 GiB and the top cap. The 64 GiB selection matched the 128 GiB values, and caps below 128 GiB take the 128 GiB row. MXFP4 with nothing skipped is the lossless-only setting of every row (KL 0.023–0.027).
 
-**Matrix** (`ttiom-eval matrix`, 3 speed runs, one drive; runs `m6-*`; drops in the Spec's order: 32-Session runs but IQ2_XS/16/top and MXFP4/64/16; 16-core quality but MXFP4/16/64, which agrees with 8 cores, 0.02508 against 0.02492; the 16-core 128 GiB cells, whose candidates are in `docs/BENCHMARKS.md`):
+**Matrix** (`ttiom-eval matrix`, 3 speed runs, one drive; runs `m6-*`; drops in the Spec's order: 32-Session runs but IQ2_XS/16/top and MXFP4/64/16; 16-core quality but MXFP4/16/64, which agrees with 8 cores, 0.02508 against 0.02492; the 16-core 128 GiB cells, whose candidate runs are in the run dirs):
 
 | cores | cap | form | settings | decode tok/s (runs) | prefill tok/s | KL | top-1 | Hot / Host / Offline (decode) | SSD MB/tok demand, Promotion, prefetch | stall ms/step | demand read ms | peak RSS ÷ cap | cap honoured |
 |--:|:--|:--|:--|:--|--:|--:|--:|:--|:--|--:|--:|--:|:--|

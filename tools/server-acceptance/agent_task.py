@@ -463,6 +463,9 @@ modelRoles:
   default: ttiom/{MODEL}
 # omp's built-in local providers: llama.cpp's discovery probes 127.0.0.1:8080 (GET /models, /props, no key).
 disabledProviders: [llama.cpp, lm-studio, ollama]
+# One synchronous summary at the compaction threshold, no speculative ones before it (docs/SERVER.md § omp).
+compaction:
+  asyncEnabled: false
 """
 OMP_FLAGS = [
     "--print",
@@ -538,6 +541,8 @@ def opencode_config(base_url: str) -> dict[str, Any]:
             "autoupdate": False,
             "share": "disabled",
             "permission": OPENCODE_PERMISSION,
+            # a summary only at the compaction itself, no background ones before it (docs/SERVER.md § opencode)
+            "compaction": {"background": False},
         }
     )
     return config
@@ -582,6 +587,7 @@ def make_harness(name: str, case: str, base_url: str) -> Harness:
             f"opencode.json permission: {json.dumps(OPENCODE_PERMISSION)} (tools run without prompts)",
             f"opencode.json model and small_model: ttiom/{MODEL}",
             "--title on every run (no title Request)",
+            "opencode.json compaction.background: false (no background summaries before automatic compaction)",
             "telemetry: no config setting found in opencode 1.19.6 (absent)",
         ]
         return Harness(name, OPENCODE, files, settings)
@@ -594,6 +600,7 @@ def make_harness(name: str, case: str, base_url: str) -> Harness:
         f"config.yml modelRoles.default: ttiom/{MODEL}; flags --provider ttiom --model {MODEL}",
         "flags --no-session --no-title --no-spotlight --no-judge --tools read,bash,edit,write,glob,grep",
         "config.yml disabledProviders: llama.cpp, lm-studio, ollama (no discovery probes of the local ports)",
+        "config.yml compaction.asyncEnabled: false (no speculative summaries before the compaction threshold)",
     ]
     if case != "local":
         settings.append("models.yml compat: the doc's streamFirstEventTimeoutMs/streamIdleTimeoutMs (non-local case)")

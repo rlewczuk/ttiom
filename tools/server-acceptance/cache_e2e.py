@@ -157,10 +157,10 @@ OMP_BUILTIN_PROVIDERS = (
 OMP_CODEX_VERSION_FILE = ".omp/agent/codex-client-version.json"
 # opencode 2.3.2 --standalone fetches models.opencode.ai's catalog; only this variable switches it off
 OPENCODE_NO_FETCH = "OPENCODE_DISABLE_MODELS_FETCH=1"
-# --no-pruning (untested: the device runs kept omp's default pruning, docs/PROMPT-CACHE.md § Harness settings)
-OMP_CONFIG_NO_PRUNING = """\
-# cache_e2e: no per-turn tool-result pruning (it edits the history the cache holds)
-compaction:
+# --no-pruning (untested: the device runs kept omp's default pruning, docs/PROMPT-CACHE.md § Harness settings): lines
+# merged into OMP_CONFIG's one `compaction:` mapping (a second mapping would be refused or override the first)
+OMP_COMPACTION_NO_PRUNING = """\
+  # cache_e2e: no per-turn tool-result pruning (it edits the history the cache holds)
   supersedeReads: false
   dropUseless: false
 """
@@ -528,9 +528,12 @@ def harness_setup(name: str, base_url: str, home: Path, no_pruning: bool) -> tup
             "--title cache-e2e on the first prompt (no title Request)",
             "telemetry: no config setting in opencode 2.3.2 (absent)",
             f"env -i also {OPENCODE_NO_FETCH} (no catalog fetch from models.opencode.ai)",
+            "opencode.json compaction.background: false (automatic compaction on, no background summaries before it)",
         ]
         return agent_task.OPENCODE, files, settings
-    config = agent_task.OMP_CONFIG + OMP_CONFIG_CACHE + (OMP_CONFIG_NO_PRUNING if no_pruning else "")
+    config = agent_task.OMP_CONFIG + OMP_CONFIG_CACHE
+    if no_pruning:
+        config = config.replace("\ncompaction:\n", "\ncompaction:\n" + OMP_COMPACTION_NO_PRUNING, 1)
     config = re.sub(r"^disabledProviders: .*$", f"disabledProviders: [{OMP_BUILTIN_PROVIDERS}]", config, flags=re.M)
     files = {
         ".omp/agent/models.yml": omp_models_yml(base_url, name == "omp-responses"),
@@ -551,7 +554,8 @@ def harness_setup(name: str, base_url: str, home: Path, no_pruning: bool) -> tup
         'config.yml providers.cacheWarming: "off" and RPC set_cache_warming {mode: off} (no idle replays)',
         "compaction.supersedeReads, compaction.dropUseless: "
         + ("false (pruning off)" if no_pruning else "defaults (true: per-turn tool-result pruning on)"),
-        "automatic compaction: default (on); reported when it happens",
+        "automatic compaction: default (on), with config.yml compaction.asyncEnabled: false (one synchronous summary "
+        "at the threshold, no speculative ones); reported when it happens",
         f"--session-dir {home}/sessions (session persistence, for fork)",
     ]
     return agent_task.OMP, files, settings

@@ -3,6 +3,7 @@
 named as pre-existing and not counted; one started during the run and left running fails the check. The
 "harness" is a symlinked `sleep`; no harness CLI runs."""
 
+import json
 import shutil
 import subprocess
 import sys
@@ -78,3 +79,18 @@ def test_only_processes_in_the_clone_count(harness, tmp_path):
     clone.mkdir()
     assert agent_task.harness_left_check(report, exe, before, clone)
     assert not agent_task.harness_left_check(report, exe, before, Path.cwd())
+
+
+def test_omp_config_compacts_without_speculative_summaries():
+    harness = agent_task.make_harness("omp", "local", "http://127.0.0.1:1/v1")
+    config = harness.home_files[".omp/agent/config.yml"]
+    assert config.count("\ncompaction:\n") == 1
+    assert "\ncompaction:\n  asyncEnabled: false\n" in config
+    assert any("compaction.asyncEnabled: false" in s for s in harness.settings)
+
+
+def test_opencode_config_compacts_without_background_summaries():
+    harness = agent_task.make_harness("opencode", "local", "http://127.0.0.1:1/v1")
+    config = json.loads(harness.home_files[".config/opencode/opencode.json"])
+    assert config["compaction"] == {"background": False}
+    assert any("compaction.background: false" in s for s in harness.settings)

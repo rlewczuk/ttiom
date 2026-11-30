@@ -500,6 +500,39 @@ def test_omp_keeps_its_default_pruning_unless_asked(tmp_path):
     assert "supersedeReads: false" in files[".omp/agent/config.yml"]
 
 
+def top_level_block(yaml_text: str, key: str) -> list[list[str]]:
+    """The indented lines under each top-level `key:` of a YAML text, one list per occurrence."""
+    blocks: list[list[str]] = []
+    lines = yaml_text.splitlines()
+    for i, line in enumerate(lines):
+        if line == f"{key}:":
+            block = []
+            for nxt in lines[i + 1 :]:
+                if not nxt.startswith("  "):
+                    break
+                block.append(nxt.strip())
+            blocks.append(block)
+    return blocks
+
+
+@pytest.mark.parametrize("no_pruning", [False, True])
+def test_omp_compacts_without_speculative_summaries(tmp_path, no_pruning):
+    """One `compaction:` mapping (a second would be refused or override the first) holds asyncEnabled: false, and
+    --no-pruning's keys go under it too."""
+    _, files, settings = cache_e2e.harness_setup("omp-chat", "http://127.0.0.1:1/v1", tmp_path, no_pruning=no_pruning)
+    blocks = top_level_block(files[".omp/agent/config.yml"], "compaction")
+    assert len(blocks) == 1
+    assert "asyncEnabled: false" in blocks[0]
+    assert ("supersedeReads: false" in blocks[0] and "dropUseless: false" in blocks[0]) == no_pruning
+    assert any("compaction.asyncEnabled: false" in s for s in settings)
+
+
+def test_opencode_compacts_without_background_summaries(tmp_path):
+    _, files, settings = cache_e2e.harness_setup("opencode", "http://127.0.0.1:1/v1", tmp_path, no_pruning=False)
+    assert json.loads(files[".config/opencode/opencode.json"])["compaction"] == {"background": False}
+    assert any("compaction.background: false" in s for s in settings)
+
+
 @pytest.mark.parametrize("failed", [None, {"http_status": 503}])
 def test_a_failed_get_is_no_evidence(failed):
     """A Watcher GET that failed (None, or an HTTP error) lists no points because it saw none, not because the Entry

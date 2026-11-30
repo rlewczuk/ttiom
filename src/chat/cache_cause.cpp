@@ -2,6 +2,7 @@
 
 // classify_break: 006-CACHE/BREAK-LOG § Cause classifier's rules in order, as BREAK-CAUSE's plan reads them. Texts
 // are compared as UTF-8 bytes; char_offset (code points) is converted where a position in a text is needed.
+// token_merge (006-CACHE/FORK-USER-JOIN-TOKEN-MERGE) is the last rule before unknown.
 // read_render_check and classify_render (006-CACHE/RENDER-CHECK/CHECK-CAUSE) share its excerpt helpers.
 
 #include <algorithm>
@@ -354,6 +355,40 @@ std::optional<BreakCause> messages(const Facts& f, const NewText& text) {
     return std::nullopt;
 }
 
+// The render keeps DeepSeek's text and its canonical tokens, so a join's merged token puts B inside the earlier
+// message: the texts agree from B (c bytes) past a message join of the new render, whose earlier message holds the old
+// side's B.
+std::optional<BreakCause> token_merge(const Facts& f, const NewText& text) {
+    std::size_t c = 0;
+    while (c < f.o.after.size() && c < f.n.after.size() && f.o.after[c] == f.n.after[c]) {
+        ++c;
+    }
+    while (c > 0 && c < f.n.after.size() && continuation(f.n.after[c])) {
+        --c;
+    }
+    if (c == 0 || !f.os.message) {
+        return std::nullopt;
+    }
+    // B's position in the joined text: the token at B can start in the segment before ns, a token being far shorter
+    // than 256 bytes.
+    const std::string_view tail = suffix(f.e.before, head_points).value_or(f.e.before);
+    const std::string key = std::string(tail) + std::string(head(f.n.after));
+    const std::size_t start = text.segment_starts[static_cast<std::size_t>(f.ns.index)];
+    const auto match = text.joined.find(key, start > 256 ? start - 256 : 0);
+    if (match == std::string::npos) {
+        return std::nullopt;
+    }
+    const std::size_t p = match + tail.size();
+    const auto& segments = f.render.segments;
+    for (std::size_t j = 1; j < segments.size() && text.segment_starts[j] <= p + c; ++j) {
+        if (text.segment_starts[j] > p && segments[j].message >= 0 && segments[j].message != segments[j - 1].message &&
+            segments[j - 1].message == *f.os.message) {
+            return BreakCause{C::token_merge, ""};
+        }
+    }
+    return std::nullopt;
+}
+
 // classify_render's segment (spec § Segment). The segment holding parts index x: the first whose end is past x.
 const Segment* holding(const Rendered& r, std::int64_t x) {
     if (x < 0) {
@@ -461,6 +496,7 @@ std::string_view name(CauseKind kind) {
         case C::history_compacted: return "history_compacted";
         case C::message_inserted: return "message_inserted";
         case C::message_removed: return "message_removed";
+        case C::token_merge: return "token_merge";
         case C::unknown: return "unknown";
     }
     return "";
@@ -501,6 +537,9 @@ BreakCause classify_break(const CacheBreakEvent& event, const Rendered& new_rend
         if (auto c = messages(f, text)) {
             return *c;
         }
+    }
+    if (auto c = token_merge(f, text)) {
+        return *c;
     }
     return {C::unknown, ""};
 }

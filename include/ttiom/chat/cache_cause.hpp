@@ -32,6 +32,7 @@ enum class CauseKind : std::uint8_t {
     history_compacted,
     message_inserted,
     message_removed,
+    token_merge,
     unknown
 };
 struct BreakCause {

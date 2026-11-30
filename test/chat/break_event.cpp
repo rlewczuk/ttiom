@@ -17,17 +17,48 @@
 
 namespace ttiom::test::chat {
 
-void append(std::vector<Tok>& out, const protocol::Parts& parts, std::vector<std::int64_t>* starts) {
-    for (const protocol::Part& p : parts.parts) {
-        if (starts) {
-            starts->push_back(static_cast<std::int64_t>(out.size()));
-        }
-        if (const auto* s = std::get_if<std::string>(&p)) {
-            for (const char c : *s) {
-                out.push_back(Tok{std::string(1, c)});
+void append(
+    std::vector<Tok>& out,
+    const protocol::Parts& parts,
+    std::vector<std::int64_t>* starts,
+    const std::vector<std::string>& merges) {
+    const auto& ps = parts.parts;
+    for (std::size_t i = 0; i < ps.size();) {
+        if (const auto* special = std::get_if<protocol::Special>(&ps[i])) {
+            if (starts) {
+                starts->push_back(std::ssize(out));
             }
-        } else {
-            out.push_back(Tok{std::get<protocol::Special>(p).name, true});
+            out.push_back(Tok{special->name, true});
+            ++i;
+            continue;
+        }
+        // A run of adjacent strings is one text; each part starts after the tokens that end at or before it.
+        std::string text;
+        std::vector<std::size_t> part_bytes;
+        for (; i < ps.size() && std::holds_alternative<std::string>(ps[i]); ++i) {
+            part_bytes.push_back(text.size());
+            text += std::get<std::string>(ps[i]);
+        }
+        std::size_t next_part = 0;
+        for (std::size_t at = 0; at < text.size();) {
+            std::size_t len = 1;
+            for (const std::string& m : merges) {
+                if (m.size() > len && std::string_view(text).substr(at).starts_with(m)) {
+                    len = m.size();
+                }
+            }
+            for (; next_part < part_bytes.size() && part_bytes[next_part] < at + len; ++next_part) {
+                if (starts) {
+                    starts->push_back(std::ssize(out));
+                }
+            }
+            out.push_back(Tok{text.substr(at, len)});
+            at += len;
+        }
+        for (; next_part < part_bytes.size(); ++next_part) {
+            if (starts) {
+                starts->push_back(std::ssize(out));
+            }
         }
     }
     if (starts) {
@@ -58,10 +89,10 @@ struct Side {
     std::vector<protocol::SegmentAt> map;
 };
 
-Side side_of(const Rendered& r) {
+Side side_of(const Rendered& r, const std::vector<std::string>& merges = {}) {
     Side s;
     std::vector<std::int64_t> starts;  // token position of each part, and of the end
-    append(s.tokens, std::get<protocol::Parts>(r.prompt), &starts);
+    append(s.tokens, std::get<protocol::Parts>(r.prompt), &starts, merges);
     std::int64_t start = 0;
     for (std::size_t i = 0; i < r.segments.size(); ++i) {
         const Segment& seg = r.segments[i];
@@ -166,8 +197,9 @@ protocol::CacheBreakEvent event_of(const Side& old_s, const Side& new_s, std::op
 
 }  // namespace
 
-protocol::CacheBreakEvent break_event(const Rendered& old_r, const Rendered& new_r) {
-    return event_of(side_of(old_r), side_of(new_r), std::nullopt);
+protocol::CacheBreakEvent break_event(
+    const Rendered& old_r, const Rendered& new_r, const std::vector<std::string>& merges) {
+    return event_of(side_of(old_r, merges), side_of(new_r, merges), std::nullopt);
 }
 
 protocol::CacheBreakEvent break_event_generated(

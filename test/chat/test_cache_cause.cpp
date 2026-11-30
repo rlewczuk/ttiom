@@ -108,6 +108,7 @@ TEST_CASE("classify_break: name gives every enumerator's name") {
         {CauseKind::history_compacted, "history_compacted"},
         {CauseKind::message_inserted, "message_inserted"},
         {CauseKind::message_removed, "message_removed"},
+        {CauseKind::token_merge, "token_merge"},
         {CauseKind::unknown, "unknown"},
     };
     for (const auto& [kind, text] : all) {
@@ -171,6 +172,26 @@ TEST_CASE("break_event: a user text edit gives B, offsets and the message's entr
     CHECK(e.new_side.segments[1].kind == "generation_prompt");
     CHECK(!e.new_side.segments[1].message);
     CHECK(!e.generated_span);
+}
+
+TEST_CASE("break_event: a merge across a message join puts B at the merged token, in the next message's segment") {
+    const Rendered old_r = render(chat_of({msg(Role::user, "x.")}));
+    const Rendered new_r = render(chat_of({msg(Role::user, "x."), msg(Role::user, "Hi")}));
+    const CacheBreakEvent e = break_event(old_r, new_r, {".\n\n"});
+    CHECK(e.before.ends_with("<｜User｜>x"));
+    CHECK(e.old_side.after.starts_with(".<｜Assistant｜>"));
+    CHECK(e.new_side.after.starts_with(".\n\nHi<｜Assistant｜>"));
+    REQUIRE(e.old_side.segment);
+    CHECK(e.old_side.segment->kind == "user");
+    CHECK(e.old_side.segment->message == 0);
+    CHECK(e.old_side.token_offset == 2);  // <｜User｜>, x
+    REQUIRE(e.new_side.segment);
+    CHECK(e.new_side.segment->kind == "user");
+    CHECK(e.new_side.segment->message == 1);
+    CHECK(e.new_side.token_offset == 0);
+    CHECK(e.new_side.char_offset == 0);
+    // Without merges the join adds bytes after the shared ".": B is past it, at the old side's <｜Assistant｜>.
+    CHECK(break_event(old_r, new_r).old_side.after.starts_with("<｜Assistant｜>"));
 }
 
 TEST_CASE("classify_break: tools added, removed, reordered and edited") {
@@ -385,6 +406,56 @@ TEST_CASE("classify_break: a user text edited mid-message is unknown") {
     const Rendered old_r = render(chat_of({msg(Role::user, "Hello world")}));
     const Rendered new_r = render(chat_of({msg(Role::user, "Hello there")}));
     CHECK(cause(break_event(old_r, new_r), new_r) == "unknown");
+}
+
+// 006-CACHE/FORK-USER-JOIN-TOKEN-MERGE: a fork at a user entry appends a user message after it; the render joins them
+// with "\n\n", and the tokenizer merges the earlier message's last "." with it (the E2E record's shape).
+const std::string READ = "Read the file and explain what the SSD Tier stores.";
+const std::string SCRIPTED = "This is a scripted test of the fork.";
+
+TEST_CASE("classify_break: a token merged across a message join is token_merge") {
+    const Rendered old_r =
+        render(chat_of({msg(Role::user, "Q"), assistant("A"), msg(Role::user, READ), assistant("It stores blocks.")}));
+    const Rendered new_r =
+        render(chat_of({msg(Role::user, "Q"), assistant("A"), msg(Role::user, READ), msg(Role::user, SCRIPTED)}));
+    const CacheBreakEvent e = break_event(old_r, new_r, {".\n\n"});
+    REQUIRE(e.old_side.segment);
+    CHECK(e.old_side.segment->kind == "user");
+    CHECK(e.old_side.segment->message == 2);
+    CHECK(e.old_side.token_offset > 0);
+    REQUIRE(e.new_side.segment);
+    CHECK(e.new_side.segment->kind == "user");
+    CHECK(e.new_side.segment->message == 3);
+    CHECK(e.new_side.token_offset == 0);
+    CHECK(e.new_side.char_offset == 0);
+    CHECK(e.new_side.after.starts_with(".\n\n" + SCRIPTED));
+    CHECK(cause(e, new_r) == "token_merge");
+    // Without the merge, B is past the shared ".", where the old side's assistant turn starts: the cause it got before.
+    CHECK(cause(break_event(old_r, new_r), new_r) == "reasoning_dropped");
+}
+
+TEST_CASE("classify_break: a tool result's end merged with the user message after it is token_merge") {
+    const auto chat = [](Message last) {
+        return render(
+            tool_chat({msg(Role::system, "S"), msg(Role::user, "Q1"), calling("{}"), tool("c1", "ok"), last}));
+    };
+    const Rendered old_r = chat(assistant("Done."));
+    const Rendered new_r = chat(msg(Role::user, "Next."));
+    const CacheBreakEvent e = break_event(old_r, new_r, {"</tool_result>\n\n"});
+    REQUIRE(e.old_side.segment);
+    CHECK(e.old_side.segment->kind == "tool_result");
+    REQUIRE(e.new_side.segment);
+    CHECK(e.new_side.segment->kind == "user");
+    CHECK(e.new_side.token_offset == 0);
+    CHECK(cause(e, new_r) == "token_merge");
+}
+
+TEST_CASE("classify_break: a merge with no message join after B is not token_merge") {
+    const Rendered old_r = render(chat_of({msg(Role::user, "Q"), assistant("A"), msg(Role::user, READ)}));
+    const Rendered new_r = render(chat_of({msg(Role::user, "Q"), assistant("A"), msg(Role::user, READ + "\n\nPS")}));
+    const CacheBreakEvent e = break_event(old_r, new_r, {".\n\n"});
+    CHECK(e.new_side.after.starts_with(".\n\nPS"));
+    CHECK(cause(e, new_r) == "unknown");
 }
 
 }  // namespace

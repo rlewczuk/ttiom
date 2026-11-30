@@ -347,7 +347,7 @@ Command: `uv run --project python ttiom-eval cache-restore --timeout 5400 --cap-
 
 - The cost left is the Host Cache's: at this cap "auto" has no ledger slack, so it takes 1 GiB from the Host Cache, 57 of 8,224 Host Variants Offline (≈ 1 % decode, ≈ 0.7 % cold prefill per GiB, `docs/engine.md` `prompt_cache.host.mib`). The cache's own work per request: `save_ms` ≈ 8 ms, `snapshot_ms` 0.
 - At `2f70965` (4 GiB taken, 2 GiB with SSD dirs) the host cell missed: decode −0.0390 (0.0114), prefill −0.0286 (0.0148), `20261129-042906-abba`; host + SSD +0.0115 (0.0440) / −0.0161 (0.0306), `20261129-071856-abba`. Captured and fixed as `006-CACHE/HOST-TIER-SPEED-COST`.
-- The host + SSD cell's first invocation at 1 GiB ended every run at load1 < 16 and missed on decode by 0.007, inside its 0.058 noise (one B run at 3.262, round 1); the second, with 3× less noise, meets the bound. Both prefill gains meet it.
+- The host + SSD cell's first invocation at 1 GiB ended every run at load1 < 16 and missed on decode by 0.007, inside its 0.058 noise (one B run at 3.262, round 1); the second, S′, run once more under `006-CACHE/HOST-TIER-SPEED-COST`'s one-re-run rule, meets the bound with 3× less noise. Both invocations pooled (4 rounds) give decode ≈ −0.0216, just past −0.02 but within either's noise, so "met" means not shown to miss. Both prefill gains meet it.
 
 ### Mark cut (`speed --cache-mark`, cache on in both arms)
 

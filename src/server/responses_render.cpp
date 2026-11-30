@@ -216,6 +216,7 @@ std::vector<Event> Responder::reasoning(std::string_view text) {
     }
     if (!open_ || open_->kind != Kind::reasoning) {
         close(out, "completed");
+        reasoned_ = true;
         open(
             out,
             Kind::reasoning,
@@ -230,6 +231,29 @@ std::vector<Event> Responder::reasoning(std::string_view text) {
         out,
         dialect_ == Dialect::openai ? "response.reasoning_text.delta" : "response.reasoning.delta",
         {{"item_id", item_id()}, {"output_index", output_index()}, {"content_index", 0}, {"delta", text}});
+    return out;
+}
+
+std::vector<Event> Responder::reasoning_end() {
+    std::vector<Event> out;
+    if (reasoned_) {
+        return out;
+    }
+    reasoned_ = true;
+    start(out);
+    output_.push_back(
+        {{"id", new_id_("rs_")},
+         {"type", "reasoning"},
+         {"status", "in_progress"},
+         {"summary", ordered_json::array()},
+         {"content", ordered_json::array()}});
+    emit(out, "response.output_item.added", {{"output_index", output_index()}, {"item", output_.back()}});
+    ordered_json& item = output_.back();
+    item["status"] = "completed";
+    if (wire_.include_encrypted) {
+        item["encrypted_content"] = encode_reasoning("", compress_reasoning_);
+    }
+    emit(out, "response.output_item.done", {{"output_index", output_index()}, {"item", item}});
     return out;
 }
 

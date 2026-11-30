@@ -127,6 +127,9 @@ struct Sink {
     // A started call the parser ended incomplete (malformed DSML, or the token limit inside the block); its raw text
     // follows as content. input: a custom call's input so far. Only Responses marks it; the default ignores it.
     virtual bool tool_call_incomplete(int /*index*/, std::string_view /*input*/) { return true; }
+    // Once, for a Request whose output starts in reasoning, where the reasoning ended (empty or not): before the first
+    // content, call or finish, never on an error. Only Responses marks it; the default ignores it.
+    virtual bool reasoning_end() { return true; }
     virtual void finish(Finish, const Usage&) = 0;
     virtual void error(const ApiError&, bool headers_sent) = 0;  // terminal
 };

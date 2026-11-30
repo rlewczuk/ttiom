@@ -8,12 +8,14 @@
 #include <doctest/doctest.h>
 #include <zlib.h>
 
+#include <algorithm>
 #include <fstream>
 #include <map>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <variant>
 #include <vector>
 
@@ -854,6 +856,113 @@ TEST_SUITE("responses") {
         CHECK(rs::decode_reasoning(enc) == "Hm so");
     }
 
+    TEST_CASE("render: an empty reasoning is an item with empty content before the first output") {
+        const rs::WireRequest w = ok(
+            body({{"tools", {{{"type", "function"}, {"name", "f"}}}}, {"include", {"reasoning.encrypted_content"}}}));
+        const json added_item{
+            {"id", "rs_1"},
+            {"type", "reasoning"},
+            {"status", "in_progress"},
+            {"summary", json::array()},
+            {"content", json::array()}};
+        json done_item = added_item;
+        done_item["status"] = "completed";
+        done_item["encrypted_content"] = rs::encode_reasoning("");
+        const std::vector<std::string> head{
+            "response.created", "response.in_progress", "response.output_item.added", "response.output_item.done"};
+        const auto check_head = [&](const std::vector<rs::Event>& all, const rs::Responder& r) {
+            const std::vector<std::string> t = types(all);
+            REQUIRE(t.size() >= 4);
+            CHECK(std::vector<std::string>(t.begin(), t.begin() + 4) == head);
+            CHECK(json::parse(all[2].data.dump())["item"] == added_item);
+            CHECK(json::parse(all[3].data.dump())["item"] == done_item);
+            CHECK(json::parse(r.response_json().dump())["output"][0] == done_item);
+        };
+
+        SUBCASE("then content") {
+            rs::Responder r(w, "m", 1, rs::Dialect::openai, counter());
+            std::vector<rs::Event> all = r.reasoning_end();
+            append(all, r.content("Yes"));
+            append(all, r.finish(gen::Finish::stop, {}, 2));
+            check_head(all, r);
+            const std::vector<std::string> t = types(all);
+            CHECK(
+                std::vector<std::string>(t.begin() + 4, t.end()) == std::vector<std::string>{
+                                                                        "response.output_item.added",
+                                                                        "response.content_part.added",
+                                                                        "response.output_text.delta",
+                                                                        "response.output_text.done",
+                                                                        "response.content_part.done",
+                                                                        "response.output_item.done",
+                                                                        "response.completed"});
+            const json out = json::parse(r.response_json().dump())["output"];
+            REQUIRE(out.size() == 2);
+            CHECK(out[1] == json::parse(rs::message_item("msg_2", "Yes", "completed").dump()));
+        }
+        SUBCASE("then a call") {
+            rs::Responder r(w, "m", 1, rs::Dialect::openai, counter());
+            std::vector<rs::Event> all = r.reasoning_end();
+            append(all, r.tool_call_start({0, "call_a", "f", false}));
+            append(all, r.tool_call_done(0, ""));
+            append(all, r.finish(gen::Finish::tool_calls, {}, 2));
+            check_head(all, r);
+            CHECK(all[4].type == "response.output_item.added");
+            CHECK(all[4].data["item"]["type"] == "function_call");
+            CHECK(all[4].data["output_index"] == 1);
+        }
+        SUBCASE("then finish") {
+            rs::Responder r(w, "m", 1, rs::Dialect::openai, counter());
+            std::vector<rs::Event> all = r.reasoning_end();
+            append(all, r.finish(gen::Finish::stop, {}, 2));
+            check_head(all, r);
+            CHECK(types(all).size() == 5);
+            CHECK(all.back().type == "response.completed");
+        }
+        SUBCASE("compress_reasoning: tag 1 of the empty text") {
+            rs::Responder r(w, "m", 1, rs::Dialect::openai, counter(), true);
+            std::vector<rs::Event> all = r.reasoning_end();
+            append(all, r.finish(gen::Finish::stop, {}, 2));
+            const std::string enc = json::parse(r.response_json().dump())["output"][0]["encrypted_content"];
+            const auto raw = rs::base64_decode(enc);
+            REQUIRE(raw);
+            CHECK(raw->front() == '\x01');  // NOLINT(bugprone-unchecked-optional-access)
+            CHECK(rs::decode_reasoning(enc) == "");
+        }
+        SUBCASE("without the include: no encrypted_content") {
+            const rs::WireRequest plain = ok(body());
+            rs::Responder r(plain, "m", 1, rs::Dialect::openai, counter());
+            std::vector<rs::Event> all = r.reasoning_end();
+            append(all, r.finish(gen::Finish::stop, {}, 2));
+            REQUIRE(all.size() == 5);
+            CHECK(!all[3].data["item"].contains("encrypted_content"));
+            CHECK(!json::parse(r.response_json().dump())["output"][0].contains("encrypted_content"));
+            CHECK(all[3].data["item"]["content"] == ordered_json::array());
+        }
+        SUBCASE("after non-empty reasoning: nothing, and the item stays open") {
+            const auto run = [&](bool end, gen::Finish f) {
+                rs::Responder r(w, "m", 1, rs::Dialect::openai, counter());
+                std::vector<rs::Event> all = r.reasoning("Hm");
+                if (end) {
+                    const std::vector<rs::Event> none = r.reasoning_end();
+                    CHECK(none.empty());
+                }
+                if (f != gen::Finish::length) {
+                    append(all, r.content("Yes"));
+                }
+                append(all, r.finish(f, {}, 2));
+                json j = json::array();
+                for (const rs::Event& e : all) {
+                    j.push_back(json::parse(e.data.dump()));
+                }
+                return std::pair{j, json::parse(r.response_json().dump())};
+            };
+            CHECK(run(true, gen::Finish::stop) == run(false, gen::Finish::stop));
+            const auto [events, response] = run(true, gen::Finish::length);
+            CHECK(events == run(false, gen::Finish::length).first);
+            CHECK(response["output"][0]["status"] == "incomplete");
+        }
+    }
+
     TEST_CASE("render: length → the open item incomplete, then response.incomplete") {
         const rs::WireRequest w = ok(body());
         rs::Responder r(w, "m", 1, rs::Dialect::openai, counter());
@@ -1510,6 +1619,138 @@ TEST_SUITE("responses_e2e") {
              {{"type", "message"}, {"role", "assistant"}, {"content", "a"}},
              {{"role", "user"}, {"content", "q2"}}});
         body_of(post(p, garbage));
+    }
+
+    TEST_CASE("an empty reasoning: its item first, with empty content; sent back, the turn renders as generated") {
+        const json think = {{"special", "</think>"}};
+        const json text_tokens = {think, "Hi", EOS};
+        const json call_tokens =
+            cat({json::array({think}), open_calls(), call("f", "k", "v1"), close_calls(), json{EOS}});
+        json rules = scripted_rules()["rules"];
+        rules.push_back({{"when", {{"contains", "blank call"}}}, {"tokens", call_tokens}});
+        rules.push_back({{"when", {{"contains", "blank"}}}, {"tokens", text_tokens}});
+        // The render check's startup: ready.prompt_cache, and a match answer for every check.
+        rules.push_back(
+            {{"type", "cache.check_render"},
+             {"final",
+              {{"finish_reason", "done"},
+               {"error", nullptr},
+               {"result",
+                {{"entry", "e"},
+                 {"result", "match"},
+                 {"start", 0},
+                 {"old", {{"tokens", 1}}},
+                 {"new", {{"tokens", 1}}}}}}}});
+        InProcess s({}, {script({{"startup", {{"ready", {{"prompt_cache", json::object()}}}}}, {"rules", rules}})});
+        wait_healthy(s.port());
+        const auto p = s.port();
+        const json include = {{"include", {"reasoning.encrypted_content"}}};
+        // Parts or script tokens as one token per byte of text and one per special, by name.
+        const auto flat = [](const json& parts) {
+            std::vector<std::string> out;
+            for (const json& x : parts) {
+                if (x.is_string()) {
+                    for (const char c : x.get<std::string>()) {
+                        out.emplace_back(1, c);
+                    }
+                } else {
+                    out.push_back(x.at("special"));
+                }
+            }
+            return out;
+        };
+        const auto starts_with = [](const std::vector<std::string>& a, const std::vector<std::string>& b) {
+            return a.size() >= b.size() && std::equal(b.begin(), b.end(), a.begin());
+        };
+
+        for (const bool with_call : {false, true}) {
+            CAPTURE(with_call);
+            const std::string question = with_call ? "blank call please" : "blank question";
+            const std::string second_type = with_call ? "function_call" : "message";
+
+            // AC 1: the reasoning item first, streamed and held.
+            json b = resp(question, include);
+            b["tools"] = tools_fg;
+            json sb = b;
+            sb["stream"] = true;
+            const RStream st = check_rstream(post(p, sb));
+            const std::vector<std::string> o = outline(st);
+            REQUIRE(o.size() >= 5);
+            CHECK(
+                std::vector<std::string>(o.begin(), o.begin() + 5) == std::vector<std::string>{
+                                                                          "response.created",
+                                                                          "response.in_progress",
+                                                                          "added reasoning",
+                                                                          "done reasoning",
+                                                                          "added " + second_type});
+            const json& item = st.final["output"][0];
+            CHECK(item["type"] == "reasoning");
+            CHECK(item["status"] == "completed");
+            CHECK(item["content"] == json::array());
+            CHECK(item["summary"] == json::array());
+            REQUIRE(item["encrypted_content"].is_string());
+            CHECK(rs::decode_reasoning(item["encrypted_content"].get<std::string>()) == "");
+            CHECK(st.final["output"][1]["type"] == second_type);
+            CHECK(st.final["usage"]["output_tokens_details"]["reasoning_tokens"] == 0);
+            CHECK(normalized(body_of(post(p, b))) == normalized(st.final));
+
+            // AC 2: Request 1 bound, then its output sent back with a user item.
+            const json input = {{{"role", "user"}, {"content", question}}};
+            json r1 = resp(input, include);
+            r1["tools"] = tools_fg;
+            r1["ttiom:cache"] = {{"entry", "e"}};
+            const std::size_t checks_before = s.sent("cache.check_render").size();
+            const ClientResponse bound = post(p, r1);
+            REQUIRE(bound.status == 200);
+            const json out1 = json::parse(bound.body)["output"];  // with ttiom:cache: not OR's key set
+            CHECK(normalized(out1) == normalized(st.final["output"]));
+            const json gen1 = s.sent("generate").back();
+            const auto deadline = ttiom::test::server::Clock::now() + slack(5s);
+            while (s.sent("cache.check_render").size() == checks_before) {
+                REQUIRE(ttiom::test::server::Clock::now() < deadline);
+                std::this_thread::sleep_for(2ms);
+            }
+            const json check = s.sent("cache.check_render").back();
+            CHECK(check["id"] == gen1["id"]);
+
+            const auto second = [&](const json& reasoning_item) {
+                json in = input;
+                in.push_back(reasoning_item);
+                for (std::size_t i = 1; i < out1.size(); ++i) {
+                    in.push_back(out1[i]);
+                }
+                in.push_back({{"role", "user"}, {"content", "next"}});
+                if (with_call) {
+                    in.insert(
+                        in.end() - 1,
+                        json{{"type", "function_call_output"}, {"call_id", out1[1]["call_id"]}, {"output", "ok"}});
+                }
+                json r2 = resp(in, include);
+                r2["tools"] = tools_fg;
+                body_of(post(p, r2));
+                return flat(s.sent("generate").back()["parts"]);
+            };
+            const std::vector<std::string> p1 = flat(gen1["parts"]);
+            std::vector<std::string> want = p1;
+            for (const std::string& t : flat(with_call ? call_tokens : text_tokens)) {
+                want.push_back(t);
+            }
+            const std::vector<std::string> p2 = second(out1[0]);
+            CHECK(starts_with(p2, want));  // no break in the generated span
+            // The render check's parts are Request 2's prompt over the same span.
+            const auto history_end = gen1["cache"]["history_end"].get<std::ptrdiff_t>();
+            const std::size_t from =
+                flat(json::array_t(gen1["parts"].begin(), gen1["parts"].begin() + history_end)).size();
+            const std::vector<std::string> checked = flat(check["parts"]);
+            REQUIRE(p2.size() >= from + checked.size());
+            CHECK(std::vector<std::string>(p2.begin() + from, p2.begin() + from + checked.size()) == checked);
+            // Control: omp's placeholder in place of the returned item breaks the generated span.
+            const json placeholder = {
+                {"type", "reasoning"},
+                {"summary", json::array()},
+                {"content", {{{"type", "reasoning_text"}, {"text", "reasoning unavailable"}}}}};
+            CHECK(!starts_with(second(placeholder), want));
+        }
     }
 
     TEST_CASE("a trailing assistant message item is always a closed turn, prefix or not") {

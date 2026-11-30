@@ -38,6 +38,7 @@ public:
     bool tool_call_incomplete(int i, std::string_view input) override {
         return send(responder_.tool_call_incomplete(i, input));
     }
+    bool reasoning_end() override { return send(responder_.reasoning_end()); }
     void finish(gen::Finish f, const gen::Usage& u) override {
         if (send(responder_.finish(f, u, std::time(nullptr)))) {
             r_.finish();
@@ -90,6 +91,7 @@ public:
     bool tool_call_incomplete(int i, std::string_view input) override {
         return keep(responder_.tool_call_incomplete(i, input));
     }
+    bool reasoning_end() override { return keep(responder_.reasoning_end()); }
     void finish(gen::Finish f, const gen::Usage& u) override {
         responder_.finish(f, u, std::time(nullptr));
         held_.finish(dump(responder_.response_json()));

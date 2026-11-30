@@ -712,9 +712,21 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
             handle.output_started();
         }
     };
+    bool reasoning_open = pr.start.kind == chat::Start::Kind::reasoning;
+    const auto end_reasoning = [&] {
+        if (!reasoning_open) {
+            return true;
+        }
+        reasoning_open = false;
+        start_output();
+        return alive(sink.reasoning_end());
+    };
     const auto content = [&](std::string_view text) {
         if (text.empty()) {
             return true;
+        }
+        if (!end_reasoning()) {
+            return false;
         }
         start_output();
         turn.content += text;
@@ -736,7 +748,8 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
                 start_output();
                 ToolCall& t = turn_calls[call.index];
                 t = {new_call_id(), qualified, "", call.custom};
-                ok = alive(sink.tool_call_start({call.index, t.id, std::move(qualified), call.custom}));
+                ok = end_reasoning() &&
+                     alive(sink.tool_call_start({call.index, t.id, std::move(qualified), call.custom}));
             } else if (auto* a = std::get_if<chat::ArgsDelta>(&ev)) {
                 const Call& call = calls.at(a->index);
                 if (!call.custom) {
@@ -840,6 +853,9 @@ Outcome Generation::generate(const Request& r, Sink& sink, DisconnectSignal* dis
             // Gone before the response's end: its next prompt will not hold this turn. A client that leaves once it
             // has the whole response (a held one's usual close) still gets its turn checked.
             const bool gone = disconnect != nullptr && disconnect->gone();
+            if (!end_reasoning()) {
+                return out;
+            }
             sink.finish(*out.finish, out.usage);
             if (handle.check_due()) {
                 if (gone) {

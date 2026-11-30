@@ -364,6 +364,16 @@ private:
     }
 };
 
+// A RecordingSink that also records reasoning_end(): calls.size() at each, so outputs() stays as it was.
+class ReasoningEndSink : public RecordingSink {
+public:
+    std::vector<std::size_t> reasoning_ends;
+    bool reasoning_end() override {
+        reasoning_ends.push_back(calls.size());
+        return true;
+    }
+};
+
 gen::Request chat_req(const std::string& text) {
     gen::Request r = req(text);
     r.thinking = false;
@@ -1166,6 +1176,46 @@ TEST_SUITE("generation") {
         CHECK(access.reasoning_tokens == 2);
         CHECK(access.finish_reason == "stop");
         CHECK(!access.id.empty());
+    }
+
+    TEST_CASE("generate: reasoning_end once where the reasoning ends, thinking mode only") {
+        const json think = {{"special", "</think>"}};
+        const json error{{"finish_reason", "error"}, {"error", {{"code", "bad_request"}, {"message", "scripted"}}}};
+        Bench b({script(
+            {{"rules",
+              {{{"when", {{"contains", "blank"}}}, {"tokens", {think, "Yes", EOS}}},
+               {{"when", {{"contains", "ponder"}}}, {"tokens", {"Hm", think, "Yes", EOS}}},
+               {{"when", {{"contains", "callme"}}},
+                {"tokens", cat({json::array({think}), open_calls(), call("f", "k", "v1"), close_calls(), json{EOS}})}},
+               {{"when", {{"contains", "nothing"}}}, {"tokens", {think, EOS}}},
+               {{"when", {{"contains", "broken"}}}, {"tokens", {think}}, {"final", error}},
+               {{"tokens", {"Yes", EOS}}}}}})});
+        // The outputs, with "END" where reasoning_end() came.
+        const auto run = [&](gen::Request r) {
+            r.tools = {tool("f")};
+            ReasoningEndSink s;
+            b.g().generate(r, s, nullptr, nullptr);
+            std::vector<std::string> out = s.outputs();
+            for (auto it = s.reasoning_ends.rbegin(); it != s.reasoning_ends.rend(); ++it) {
+                std::size_t at = 0;  // the outputs before it: calls before it, less headers and keep-alives
+                for (std::size_t i = 0; i < *it; ++i) {
+                    at += (s.calls[i] != "H" && s.calls[i][0] != 'K') ? 1 : 0;
+                }
+                out.insert(out.begin() + static_cast<std::ptrdiff_t>(at), "END");
+            }
+            return out;
+        };
+        using V = std::vector<std::string>;
+        CHECK(run(req("blank")) == V{"END", "C:Yes", "F:stop"});
+        CHECK(run(req("ponder")) == V{"R:Hm", "END", "C:Yes", "F:stop"});
+        const V called = run(req("callme"));
+        REQUIRE(called.size() > 2);
+        CHECK(called[0] == "END");
+        CHECK(called[1] == "S0:f");
+        CHECK(std::count(called.begin(), called.end(), "END") == 1);
+        CHECK(run(req("nothing")) == V{"END", "F:stop"});
+        CHECK(run(req("broken")) == V{"E:internal_error"});
+        CHECK(run(chat_req("plain")) == V{"C:Yes", "F:stop"});  // chat mode: no reasoning to end
     }
 
     // Usage::cache.final is written by hand (plan Decision 8): it must equal the protocol writer's final.cache.

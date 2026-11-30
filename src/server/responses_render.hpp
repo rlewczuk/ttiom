@@ -45,6 +45,10 @@ public:
         bool compress_reasoning = false);
 
     std::vector<Event> reasoning(std::string_view text);
+    // The end of a thinking-mode Request's reasoning, before its first content, call or finish: with no reasoning
+    // so far, an empty reasoning item (content [], with encrypted_content under the include), so a client that sends
+    // the turn back renders <think></think> as generated; otherwise nothing, and the open item stays open.
+    std::vector<Event> reasoning_end();
     std::vector<Event> content(std::string_view text);
     std::vector<Event> tool_call_start(const generation::ToolCallStart& start);
     std::vector<Event> tool_call_arguments(int index, std::string_view delta);
@@ -84,7 +88,7 @@ private:
     NewId new_id_;
     bool compress_reasoning_;
     int sequence_ = 0;
-    bool started_ = false;
+    bool started_ = false, reasoned_ = false;  // reasoned_: a reasoning item was opened
     std::string status_ = "in_progress";
     std::optional<std::int64_t> completed_at_;
     nlohmann::ordered_json incomplete_details_, error_;

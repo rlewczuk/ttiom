@@ -2,7 +2,8 @@
 
 // classify_break: 006-CACHE/BREAK-LOG § Cause classifier's rules in order, as BREAK-CAUSE's plan reads them. Texts
 // are compared as UTF-8 bytes; char_offset (code points) is converted where a position in a text is needed.
-// token_merge (006-CACHE/FORK-USER-JOIN-TOKEN-MERGE) is the last rule before unknown.
+// side_request (006-CACHE/BREAK-CAUSE-SIDE-REQUEST) follows system_edited; token_merge
+// (006-CACHE/FORK-USER-JOIN-TOKEN-MERGE) is the last rule before unknown.
 // read_render_check and classify_render (006-CACHE/RENDER-CHECK/CHECK-CAUSE) share its excerpt helpers.
 
 #include <algorithm>
@@ -171,6 +172,12 @@ std::optional<BreakCause> tools(const Facts& f) {
     return BreakCause{C::tools_reordered, ""};
 }
 
+// The differing runs at B are only date or time characters, the same length on both sides.
+bool timestamp_runs(std::pair<std::string_view, std::string_view> runs) {
+    const auto [a, b] = runs;
+    return !a.empty() && a.size() == b.size() && all_of(a, "0123456789-:./TZ ") && all_of(b, "0123456789-:./TZ ");
+}
+
 // The effort prompt is the header's, so a header break is a system edit too.
 std::optional<BreakCause> system(const Facts& f) {
     const bool both_system = f.os.kind == "system" && f.ns.kind == "system" && f.os.message == f.ns.message;
@@ -182,11 +189,75 @@ std::optional<BreakCause> system(const Facts& f) {
         all_of(std::string_view(f.e.before).substr(pos + effort_text.size()), "0123456789")) {
         return BreakCause{C::system_edited, "effort"};
     }
-    const auto [a, b] = f.runs;
-    if (!a.empty() && a.size() == b.size() && all_of(a, "0123456789-:./TZ ") && all_of(b, "0123456789-:./TZ ")) {
+    if (timestamp_runs(f.runs)) {
         return BreakCause{C::system_edited, "timestamp"};
     }
     return BreakCause{C::system_edited, ""};
+}
+
+// The entry of side.segments after seg's message (the event holds that message's entries, then the next one).
+const SegmentAt* after_message(const BreakSide& side, const SegmentAt& seg) {
+    if (!seg.message) {
+        return nullptr;
+    }
+    const auto last = std::find_if(
+        side.segments.rbegin(), side.segments.rend(), [&](const SegmentAt& s) { return s.message == seg.message; });
+    return last == side.segments.rend() || last.base() == side.segments.end() ? nullptr : &*last.base();
+}
+
+bool assistant_kind(std::string_view kind) { return kind == "reasoning" || kind == "content" || kind == "tool_call"; }
+
+// B is at a message start on this side: its segment is its message's first entry, with only template special
+// tokens before B.
+bool at_message_start(const BreakSide& side, const SegmentAt& seg, std::string_view before) {
+    if (seg.message) {
+        const auto first = std::find_if(
+            side.segments.begin(), side.segments.end(), [&](const SegmentAt& s) { return s.message == seg.message; });
+        if (first == side.segments.end() || first->index != seg.index) {
+            return false;
+        }
+    }
+    const auto text = suffix(before, side.char_offset);
+    return text && only_specials(*text);
+}
+
+// The new text from B holds a copy of the old excerpt's head, past B: the old text moved later.
+bool copied_later(const Facts& f, const NewText& text) {
+    const auto at = static_cast<std::size_t>(f.ns.index);
+    const auto into = prefix_bytes(std::string_view(text.joined).substr(text.segment_starts[at]), f.n.char_offset);
+    return into && text.joined.find(head(f.o.after), text.segment_starts[at] + *into + 1) != std::string::npos;
+}
+
+// A side Request (a summary or handoff) carries the Entry's own key, so it and the turn after it break the Entry's
+// head; a fork's first Request is a branch event.
+std::optional<BreakCause> side_request(const Facts& f, const NewText& text) {
+    if (f.e.kind != "break") {
+        return std::nullopt;
+    }
+    // The turn after it: B in the reference's last prompt message, after which the reference generated, and the new
+    // prompt does not carry that message on.
+    if (f.os.kind == "user") {
+        const SegmentAt* next = after_message(f.o, f.os);
+        if (next && next->kind == "generation_prompt" && f.o.tokens > next->end && !copied_later(f, text)) {
+            return BreakCause{C::side_request, "branch"};
+        }
+    }
+    // The side Request itself: the new tail is one user message where the reference's assistant turn was, or, a
+    // join's merged token earlier, at the last token of the message before that turn.
+    const SegmentAt* tail = after_message(f.n, f.ns);
+    if (f.ns.kind != "user" || !at_message_start(f.n, f.ns, f.e.before) || !tail || tail->kind != "generation_prompt") {
+        return std::nullopt;
+    }
+    if (assistant_kind(f.os.kind) && at_message_start(f.o, f.os, f.e.before)) {
+        return BreakCause{C::side_request, ""};
+    }
+    const auto next = std::find_if(
+        f.o.segments.begin(), f.o.segments.end(), [&](const SegmentAt& s) { return s.index == f.os.index + 1; });
+    if (f.os.start + f.o.token_offset + 1 == f.os.end && next != f.o.segments.end() && next->start == f.os.end &&
+        next->message && next->message != f.os.message && assistant_kind(next->kind)) {
+        return BreakCause{C::side_request, ""};
+    }
+    return std::nullopt;
 }
 
 bool old_in_reasoning(const Facts& f) {
@@ -321,32 +392,31 @@ std::optional<BreakCause> tool_result(const Facts& f) {
     return BreakCause{C::tool_result_edited, pruned ? "pruned" : ""};
 }
 
-// B is at a message start on this side: its segment is its message's first entry, with only template special
-// tokens before B.
-bool at_message_start(const BreakSide& side, const SegmentAt& seg, std::string_view before) {
-    if (seg.message) {
-        const auto first = std::find_if(
-            side.segments.begin(), side.segments.end(), [&](const SegmentAt& s) { return s.message == seg.message; });
-        if (first == side.segments.end() || first->index != seg.index) {
-            return false;
-        }
-    }
-    const auto text = suffix(before, side.char_offset);
-    return text && only_specials(*text);
-}
-
 std::optional<BreakCause> history(const Facts& f) {
     if (2 * (f.n.tokens - f.e.offset) >= f.o.tokens - f.e.offset) {
         return std::nullopt;
+    }
+    if (timestamp_runs(f.runs)) {
+        return BreakCause{C::history_compacted, "timestamp"};
     }
     const bool truncated = f.o.after.find(head(f.n.after), 1) != std::string::npos;
     return BreakCause{C::history_compacted, truncated ? "truncated" : ""};
 }
 
+// B lies in the new render's first message after the system part, on both sides: a summary there can move B a few
+// tokens in (a date line before it).
+bool in_first_message(const Facts& f) {
+    const auto& segments = f.render.segments;
+    const auto first = std::find_if(segments.begin(), segments.end(), [](const Segment& s) {
+        using K = Segment::Kind;
+        return s.message >= 0 && s.kind != K::header && s.kind != K::system && s.kind != K::tools &&
+               s.kind != K::tool_schema;
+    });
+    return first != segments.end() && f.os.message == first->message && f.ns.message == first->message;
+}
+
 std::optional<BreakCause> messages(const Facts& f, const NewText& text) {
-    const auto at = static_cast<std::size_t>(f.ns.index);
-    const auto into = prefix_bytes(std::string_view(text.joined).substr(text.segment_starts[at]), f.n.char_offset);
-    if (into && text.joined.find(head(f.o.after), text.segment_starts[at] + *into + 1) != std::string::npos) {
+    if (copied_later(f, text)) {
         return BreakCause{C::message_inserted, ""};
     }
     if (f.o.after.find(head(f.n.after), 1) != std::string::npos) {
@@ -496,6 +566,7 @@ std::string_view name(CauseKind kind) {
         case C::history_compacted: return "history_compacted";
         case C::message_inserted: return "message_inserted";
         case C::message_removed: return "message_removed";
+        case C::side_request: return "side_request";
         case C::token_merge: return "token_merge";
         case C::unknown: return "unknown";
     }
@@ -518,6 +589,9 @@ BreakCause classify_break(const CacheBreakEvent& event, const Rendered& new_rend
     if (auto c = system(f)) {
         return *c;
     }
+    if (auto c = side_request(f, text)) {
+        return *c;
+    }
     if (auto c = reasoning(f, text)) {
         return *c;
     }
@@ -535,6 +609,10 @@ BreakCause classify_break(const CacheBreakEvent& event, const Rendered& new_rend
             return *c;
         }
         if (auto c = messages(f, text)) {
+            return *c;
+        }
+    } else if (in_first_message(f)) {
+        if (auto c = history(f)) {
             return *c;
         }
     }

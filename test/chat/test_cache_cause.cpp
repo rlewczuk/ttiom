@@ -108,6 +108,7 @@ TEST_CASE("classify_break: name gives every enumerator's name") {
         {CauseKind::history_compacted, "history_compacted"},
         {CauseKind::message_inserted, "message_inserted"},
         {CauseKind::message_removed, "message_removed"},
+        {CauseKind::side_request, "side_request"},
         {CauseKind::token_merge, "token_merge"},
         {CauseKind::unknown, "unknown"},
     };
@@ -388,6 +389,35 @@ TEST_CASE("classify_break: history compacted, and truncated") {
     CHECK(cause(break_event(old_r, dropped), dropped) == "history_compacted/truncated");
 }
 
+// 006-CACHE/BREAK-CAUSE-SIDE-REQUEST shape 3 (omp's compaction): the first user message now holds the summary, and
+// its date moved on, so B lies a few tokens into it.
+TEST_CASE("classify_break: history compacted inside the first message, at its date") {
+    const Message sys = msg(Role::system, "S");
+    const auto first = [](const std::string& date, const std::string& dir) {
+        return "Today: " + date + "; current working directory: '" + dir + "'.\n\n";
+    };
+    const Rendered old_r = render(chat_of(
+        {sys,
+         msg(Role::user, first("2026-11-29", "/repo") + "Task 1 " + LONG_1),
+         assistant(LONG_2),
+         msg(Role::user, "Q2"),
+         assistant("A2"),
+         msg(Role::user, "Q3")}));
+    const auto compacted = [&](const std::string& date, const std::string& dir) {
+        return render(
+            chat_of({sys, msg(Role::user, first(date, dir) + "Context replaced: a summary."), msg(Role::user, "Q3")}));
+    };
+    const Rendered next_day = compacted("2026-11-30", "/repo");
+    const CacheBreakEvent e = break_event(old_r, next_day);
+    REQUIRE(e.old_side.segment);
+    CHECK(e.old_side.segment->message == 1);
+    CHECK(e.old_side.char_offset > 8);  // inside the message, past <｜User｜>
+    CHECK(e.new_side.after.starts_with("30;"));
+    CHECK(cause(e, next_day) == "history_compacted/timestamp");
+    const Rendered other_dir = compacted("2026-11-29", "/src");
+    CHECK(cause(break_event(old_r, other_dir), other_dir) == "history_compacted");
+}
+
 TEST_CASE("classify_break: a message inserted, and removed") {
     const Message sys = msg(Role::system, "S");
     const Rendered short_r = render(chat_of({sys, msg(Role::user, "Q1"), assistant("A1"), msg(Role::user, LONG_3)}));
@@ -418,7 +448,9 @@ TEST_CASE("classify_break: a token merged across a message join is token_merge")
         render(chat_of({msg(Role::user, "Q"), assistant("A"), msg(Role::user, READ), assistant("It stores blocks.")}));
     const Rendered new_r =
         render(chat_of({msg(Role::user, "Q"), assistant("A"), msg(Role::user, READ), msg(Role::user, SCRIPTED)}));
-    const CacheBreakEvent e = break_event(old_r, new_r, {".\n\n"});
+    // The E2E record was a fork, a branch event; on a break event this shape is a side Request's (side_request).
+    CacheBreakEvent e = break_event(old_r, new_r, {".\n\n"});
+    e.kind = "branch";
     REQUIRE(e.old_side.segment);
     CHECK(e.old_side.segment->kind == "user");
     CHECK(e.old_side.segment->message == 2);
@@ -431,7 +463,9 @@ TEST_CASE("classify_break: a token merged across a message join is token_merge")
     CHECK(e.new_side.after.starts_with(".\n\n" + SCRIPTED));
     CHECK(cause(e, new_r) == "token_merge");
     // Without the merge, B is past the shared ".", where the old side's assistant turn starts: the cause it got before.
-    CHECK(cause(break_event(old_r, new_r), new_r) == "reasoning_dropped");
+    CacheBreakEvent unmerged = break_event(old_r, new_r);
+    unmerged.kind = "branch";
+    CHECK(cause(unmerged, new_r) == "reasoning_dropped");
 }
 
 TEST_CASE("classify_break: a tool result's end merged with the user message after it is token_merge") {
@@ -441,7 +475,8 @@ TEST_CASE("classify_break: a tool result's end merged with the user message afte
     };
     const Rendered old_r = chat(assistant("Done."));
     const Rendered new_r = chat(msg(Role::user, "Next."));
-    const CacheBreakEvent e = break_event(old_r, new_r, {"</tool_result>\n\n"});
+    CacheBreakEvent e = break_event(old_r, new_r, {"</tool_result>\n\n"});
+    e.kind = "branch";  // the E2E record was a fork
     REQUIRE(e.old_side.segment);
     CHECK(e.old_side.segment->kind == "tool_result");
     REQUIRE(e.new_side.segment);
@@ -456,6 +491,87 @@ TEST_CASE("classify_break: a merge with no message join after B is not token_mer
     const CacheBreakEvent e = break_event(old_r, new_r, {".\n\n"});
     CHECK(e.new_side.after.starts_with(".\n\nPS"));
     CHECK(cause(e, new_r) == "unknown");
+}
+
+// 006-CACHE/BREAK-CAUSE-SIDE-REQUEST: a side Request (opencode's checkpoint, omp's handoff) on the Entry's own key.
+// Shape 1, its own record: the history less the newest turn pair, plus one user message.
+const std::string SUMMARIZE = "Update the existing checkpoint in the conversation above.";
+
+CacheBreakEvent as_branch(CacheBreakEvent e) {
+    e.kind = "branch";
+    return e;
+}
+
+TEST_CASE("classify_break: a side Request dropping the newest turn pair for a user message is side_request") {
+    const Message sys = msg(Role::system, "S");
+    const Rendered old_r = render(tool_chat({sys, msg(Role::user, "Q1."), calling("{}"), tool("c1", "ok")}));
+    const Rendered side = render(tool_chat({sys, msg(Role::user, "Q1."), msg(Role::user, SUMMARIZE)}));
+    const CacheBreakEvent e = break_event(old_r, side);
+    REQUIRE(e.old_side.segment);
+    CHECK(e.old_side.segment->message == 2);
+    CHECK(cause(e, side) == "side_request");
+    // The merge shift: B a token earlier, at the "." that ends the previous message on the old side.
+    const CacheBreakEvent merged = break_event(old_r, side, {".\n\n"});
+    REQUIRE(merged.old_side.segment);
+    CHECK(merged.old_side.segment->message == 1);
+    CHECK(merged.old_side.segment->kind == "user");
+    CHECK(cause(merged, side) == "side_request");
+    // A tool result's end merged with the summarize message's join.
+    const Rendered longer = render(tool_chat(
+        {sys, msg(Role::user, "Q1."), calling("{}"), tool("c1", "ok"), calling(R"({"n": 2})"), tool("c1", "ok2")}));
+    const Rendered after_result =
+        render(tool_chat({sys, msg(Role::user, "Q1."), calling("{}"), tool("c1", "ok"), msg(Role::user, SUMMARIZE)}));
+    const CacheBreakEvent joined = break_event(longer, after_result, {"</tool_result>", "</tool_result>\n\n"});
+    REQUIRE(joined.old_side.segment);
+    CHECK(joined.old_side.segment->kind == "tool_result");
+    CHECK(cause(joined, after_result) == "side_request");
+    // A fork (a branch event) of the same shape is not.
+    CHECK(cause(as_branch(e), side) != "side_request");
+    CHECK(cause(as_branch(merged), side) != "side_request");
+}
+
+// Shape 2, the next main turn: the reference is the side Request's head, its last user message of instructions and the
+// summary generated after it; the new prompt replaces or cuts that message.
+TEST_CASE("classify_break: the turn after a side Request is side_request/branch") {
+    const Message sys = msg(Role::system, "S");
+    const std::string HANDOFF = "Write a handoff document for another instance of yourself.";
+    const std::string summary = "R</think>## Goal\n" + LONG_2 + "<｜end▁of▁sentence｜>";
+    const auto chat = [&](std::vector<Message> tail) {
+        std::vector<Message> m{sys, msg(Role::user, "Q1."), calling("{}"), tool("c1", "ok")};
+        m.insert(m.end(), tail.begin(), tail.end());
+        return render(tool_chat(std::move(m)));
+    };
+    SUBCASE("B at the message start") {
+        const Rendered side = chat({assistant("Done."), msg(Role::user, HANDOFF)});
+        const Rendered next = chat({assistant("Done."), msg(Role::user, "Task 2: fix the parser.")});
+        const CacheBreakEvent e = break_event_generated(side, summary, next);
+        REQUIRE(e.old_side.segment);
+        CHECK(e.old_side.segment->kind == "user");
+        CHECK(e.old_side.char_offset == 8);  // <｜User｜>
+        CHECK(cause(e, next) == "side_request/branch");
+        CHECK(cause(as_branch(e), next) == "history_compacted");  // what it read before
+        // With no generation after the reference's last message, an edited last message is not a side Request's.
+        CHECK(cause(break_event(side, next), next) != "side_request/branch");
+    }
+    SUBCASE("B inside the message") {
+        const Rendered side = chat({msg(Role::user, "Today: x.\n\n" + HANDOFF)});
+        const Rendered next = chat({msg(Role::user, "Today: x.")});
+        const CacheBreakEvent e = break_event_generated(side, summary, next);
+        REQUIRE(e.old_side.segment);
+        CHECK(e.old_side.segment->kind == "user");
+        CHECK(e.old_side.char_offset > 8);
+        CHECK(cause(e, next) == "side_request/branch");
+        CHECK(cause(as_branch(e), next) != "side_request/branch");
+    }
+    SUBCASE("the full history continued past the reference's last turn (opencode)") {
+        const Rendered side = chat({msg(Role::user, HANDOFF)});
+        const Rendered next = chat({calling(R"({"n": 2})"), tool("c1", "ok2"), msg(Role::user, "Q2.")});
+        const CacheBreakEvent e = break_event_generated(side, summary, next);
+        REQUIRE(e.old_side.segment);
+        CHECK(e.old_side.segment->kind == "user");
+        CHECK(e.old_side.token_offset == 0);
+        CHECK(cause(e, next) == "side_request/branch");
+    }
 }
 
 }  // namespace

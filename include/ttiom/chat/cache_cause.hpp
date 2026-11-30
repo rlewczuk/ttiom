@@ -32,12 +32,13 @@ enum class CauseKind : std::uint8_t {
     history_compacted,
     message_inserted,
     message_removed,
+    side_request,
     token_merge,
     unknown
 };
 struct BreakCause {
     CauseKind kind;
-    std::string detail;  // "" when none: timestamp, effort (system_edited), pruned, truncated
+    std::string detail;  // "" when none: timestamp, effort (system_edited), pruned, truncated, branch
 };
 std::string_view name(CauseKind);  // the enumerator's name
 

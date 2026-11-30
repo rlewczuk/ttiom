@@ -3,6 +3,7 @@
 #include "dense/cpu_mask.hpp"
 
 #include <dirent.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -32,6 +33,21 @@ cpu_set_t cpu_set_from(std::span<const int> cpus, bool allow_empty) {
         CPU_SET(cpu, &set);
     }
     return set;
+}
+
+void name_and_pin(std::thread& t, const char* name, std::span<const int> cpus) noexcept {
+    (void)pthread_setname_np(t.native_handle(), name);
+    if (cpus.empty()) {
+        return;
+    }
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (const int cpu : cpus) {
+        if (cpu >= 0 && cpu < CPU_SETSIZE) {
+            CPU_SET(cpu, &set);
+        }
+    }
+    (void)pthread_setaffinity_np(t.native_handle(), sizeof set, &set);
 }
 
 std::vector<pid_t> task_ids() {

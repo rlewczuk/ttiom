@@ -320,25 +320,12 @@ private:
     std::array<char, 65536> buffer_{};
 };
 
-// Best effort, as REQUESTS' stdin reader (its decision 9).
-void set_own_mask(const std::vector<int>& cpus) {
-    if (cpus.empty()) {
-        return;
-    }
-    try {
-        const cpu_set_t set = ttiom::dense::detail::cpu_set_from(cpus, true);
-        (void)pthread_setaffinity_np(pthread_self(), sizeof set, &set);
-    } catch (const std::exception&) {  // NOLINT(bugprone-empty-catch): best effort; the mask stays inherited
-    }
-}
-
 // The signal thread (sigwait on SIGTERM and SIGINT). It lives until the process exits: it is never joined, so a
 // signal forwarded late never targets a dead thread.
 class SignalThread {
 public:
     void start(const std::vector<int>& cpus) {
-        thread_ = std::thread([this, cpus] {
-            set_own_mask(cpus);
+        thread_ = std::thread([this] {
             sigset_t set;
             sigemptyset(&set);
             sigaddset(&set, SIGTERM);
@@ -350,6 +337,9 @@ public:
                 }
             }
         });
+        // Named and pinned from here, so it never runs on the starting thread's CPU (threads.step_cpu); best
+        // effort, as REQUESTS' stdin reader (its decision 9).
+        ttiom::dense::detail::name_and_pin(thread_, "signal_thread", cpus);
         handle_ = thread_.native_handle();
         thread_.detach();
     }

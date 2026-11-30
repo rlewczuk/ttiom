@@ -26,8 +26,9 @@ public:
     // call: the backend method timed; ms: the time since its start or its last progress mark.
     using OnTimeout = std::function<void(std::string_view call, std::int64_t ms)>;
 
-    // Starts the thread, which first sets its mask to `cpus` (best effort; empty: unchanged). It checks every
-    // min(100 ms, timeout / 10) and calls on_timeout at most once, from its thread, then stops checking.
+    // Starts the thread, named watchdog, and sets its mask to `cpus` before returning (best effort; empty: the
+    // creator's). It checks every min(100 ms, timeout / 10) and calls on_timeout at most once, from its thread, then
+    // stops checking.
     Watchdog(std::chrono::milliseconds timeout, OnTimeout on_timeout, std::vector<int> cpus = {});
     ~Watchdog();  // joins the thread; waits for an on_timeout in progress
     Watchdog(const Watchdog&) = delete;
@@ -40,7 +41,7 @@ public:
     void progress() noexcept;
 
 private:
-    void loop(std::vector<int> cpus);
+    void loop();
 
     std::chrono::milliseconds timeout_, period_;
     OnTimeout on_timeout_;

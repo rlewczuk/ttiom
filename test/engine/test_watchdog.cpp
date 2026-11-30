@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Watchdog's progress mark (STEP-WATCHDOG-FILL-JOINS): a mark restarts the clock of the call under way, so only time
-// without progress counts; outside a call a mark does nothing.
+// without progress counts; outside a call a mark does nothing. Its thread is named and on its cpus once constructed.
 
 #include <doctest/doctest.h>
+#include <sched.h>
+#include <unistd.h>
 
 #include <chrono>
 #include <cstdint>
@@ -12,7 +14,9 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
+#include "support/thread_masks.hpp"
 #include "ttiom/engine/watchdog.hpp"
 
 using namespace std::chrono_literals;
@@ -101,5 +105,32 @@ TEST_SUITE("watchdog") {
         const Fire& fire = *fired.fire;  // NOLINT(bugprone-unchecked-optional-access): REQUIREd
         CHECK(fire.call == "window");
         CHECK(fire.at - began >= 300ms);
+    }
+
+    TEST_CASE("watchdog: its thread is named watchdog and on the given cpus once constructed") {
+        // The engine constructs it on the Step Thread: pinned from the constructor, not inside the thread, it never
+        // waits on threads.step_cpu for its first run (006-CACHE/FLAKY-ENGINE-PROCESS-THREAD-MASKS).
+        cpu_set_t own;
+        REQUIRE(sched_getaffinity(0, sizeof own, &own) == 0);
+        if (CPU_COUNT(&own) < 2) {
+            MESSAGE("one allowed CPU: the thread's mask cannot differ from the creator's");
+            return;
+        }
+        int last = 0;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &own)) {
+                last = c;
+            }
+        }
+        Fired fired;
+        const Watchdog wd(10s, fired.callback(), {last});
+        int named = 0;
+        for (const auto& m : ttiom::test::engine::thread_masks(getpid())) {
+            if (m.name == "watchdog") {
+                ++named;
+                CHECK(m.cpus == std::vector<int>{last});
+            }
+        }
+        CHECK(named == 1);
     }
 }

@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "dense/cpu_mask.hpp"
 #include "dense/sampling.hpp"
 #include "engine/cache_reads.hpp"
 #include "engine/kv_reach.hpp"
@@ -126,6 +127,7 @@ FakeBackend::FakeBackend(const Config& config, Notices& notices) :
                   config.prompt_cache_ssd_dirs(),
                   [&notices](std::string_view code, std::string_view message) { notices.warning(code, message); })
             : std::vector<PromptCacheDir>{}),
+    aux_cpus_(config.get_cpus("threads.aux_cpus")),
     seqs_(static_cast<std::size_t>(sessions_)),
     breakdown_(perf::Breakdown::Options{
         .timed = config.get_bool("perf.breakdown"),
@@ -209,6 +211,8 @@ void FakeBackend::load_initial_experts(bool wait) {
                 notices_.cache_loaded(0, 0, 0);
                 notices_.host_cache_loaded({.ms = 0, .experts = 0, .failed = 0, .bytes = 0});
             });
+            // Started on the Step Thread (Engine::run): pinned from here, so it never runs on threads.step_cpu.
+            dense::detail::name_and_pin(loaders_.back(), "fake_loads", aux_cpus_);
             return;
         }
     }

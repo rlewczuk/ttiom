@@ -5,12 +5,15 @@
 // by a value computed by hand from its formula.
 
 #include <doctest/doctest.h>
+#include <sched.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstring>
 #include <initializer_list>
@@ -31,6 +34,7 @@
 #include "ttiom/engine/codec.hpp"
 #include "ttiom/engine/config.hpp"
 #include "ttiom/engine/fake_backend.hpp"
+#include "support/thread_masks.hpp"
 #include "ttiom/hostcache/host_cache.hpp"
 
 using ttiom::engine::Config;
@@ -96,6 +100,32 @@ struct RecordingNotices final : ttiom::engine::Notices {
         const std::lock_guard lock(mutex);
         ledgers.push_back(fields);
     }
+};
+
+// Notices whose cache_loaded records its thread's tid and blocks until release().
+struct BlockingNotices final : ttiom::engine::Notices {
+    std::mutex mutex;
+    std::condition_variable cv;
+    pid_t tid = 0;  // guarded by mutex; set on entry to cache_loaded
+    bool released = false;
+
+    void cache_loaded(double, std::uint32_t, std::uint32_t) override {
+        std::unique_lock lock(mutex);
+        tid = gettid();
+        cv.notify_all();
+        cv.wait(lock, [this] { return released; });
+    }
+    void release() {
+        {
+            const std::lock_guard lock(mutex);
+            released = true;
+        }
+        cv.notify_all();
+    }
+    void warning(std::string_view, std::string_view) override {}
+    void host_cache_loaded(const ttiom::HostCacheLoadReport&) override {}
+    void diag(const nlohmann::json&) override {}
+    void memory_ledger(const nlohmann::json&) override {}
 };
 
 constexpr std::size_t vocab = ttiom::engine::ByteCodec::vocab;
@@ -558,6 +588,44 @@ TEST_SUITE("seam") {
             CHECK(r.failed == 0);
             CHECK(r.bytes == 0);
         }
+    }
+
+    TEST_CASE(
+        "load_initial_experts(false): its thread is named fake_loads and on threads.aux_cpus once the call returns") {
+        // Engine::run calls it on the Step Thread: a thread left with the creator's mask would sit on threads.step_cpu
+        // (006-CACHE/FLAKY-ENGINE-PROCESS-THREAD-MASKS). The thread blocks in cache_loaded, so it is read while alive.
+        cpu_set_t own;
+        REQUIRE(sched_getaffinity(0, sizeof own, &own) == 0);
+        if (CPU_COUNT(&own) < 2) {
+            MESSAGE("one allowed CPU: the thread's mask cannot differ from the creator's");
+            return;
+        }
+        int last = 0;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (CPU_ISSET(c, &own)) {
+                last = c;
+            }
+        }
+        const std::string aux = "threads.aux_cpus=" + std::to_string(last);
+        BlockingNotices notices;
+        const auto b = ttiom::engine::make_fake_backend(fake_config({aux.c_str()}), notices);
+        b->load_initial_experts(false);
+        pid_t tid = 0;
+        {
+            std::unique_lock lock(notices.mutex);
+            notices.cv.wait(lock, [&] { return notices.tid != 0; });
+            tid = notices.tid;
+        }
+        bool found = false;
+        for (const auto& m : ttiom::test::engine::thread_masks(getpid())) {
+            if (m.tid == tid) {
+                found = true;
+                CHECK(m.name == "fake_loads");
+                CHECK(m.cpus == std::vector<int>{last});
+            }
+        }
+        CHECK(found);
+        notices.release();
     }
 
     TEST_CASE("precondition errors throw std::invalid_argument without taking a step") {

@@ -2,9 +2,6 @@
 
 #include "ttiom/engine/engine.hpp"
 
-#include <pthread.h>
-#include <sched.h>
-
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -855,12 +852,6 @@ struct EngineState {
     }
 
     void read_input() {
-        // Best effort (decision 9): the result is ignored, since a narrower cpuset may reject the list.
-        if (!aux_cpus.empty() &&
-            std::all_of(aux_cpus.begin(), aux_cpus.end(), [](int c) { return c >= 0 && c < CPU_SETSIZE; })) {
-            const cpu_set_t set = dense::detail::cpu_set_from(aux_cpus, true);
-            (void)pthread_setaffinity_np(pthread_self(), sizeof set, &set);
-        }
         try {
             // Whatever is buffered, never waiting for a full chunk (sgetc waits for data or EOF), into LineSplitter:
             // a line over the cap is skipped to its newline without being kept.
@@ -1639,6 +1630,9 @@ void Engine::start_input() {
     }
     state_->reader_started = true;
     reader_ = std::thread([s = state_] { s->read_input(); });
+    // Named and pinned from here, so it never runs on the caller's CPU (the Step Thread's). Best effort (decision 9):
+    // the result is ignored, since a narrower cpuset may reject the list.
+    dense::detail::name_and_pin(reader_, "stdin_reader", state_->aux_cpus);
 }
 
 int Engine::run(Backend& backend, const Codec& codec) {

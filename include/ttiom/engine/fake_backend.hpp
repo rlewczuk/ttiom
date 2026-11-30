@@ -190,6 +190,7 @@ private:
     std::uint64_t prompt_cache_bytes_;
     const char* prompt_cache_source_;
     std::vector<PromptCacheDir> prompt_cache_dirs_;
+    std::vector<int> aux_cpus_;  // threads.aux_cpus: the background initial load's thread
 
     // Step Thread state.
     std::vector<Sequence> seqs_;

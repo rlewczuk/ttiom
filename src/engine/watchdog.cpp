@@ -2,9 +2,6 @@
 
 #include "ttiom/engine/watchdog.hpp"
 
-#include <pthread.h>
-#include <sched.h>
-
 #include <algorithm>
 #include <utility>
 
@@ -38,7 +35,11 @@ Watchdog::Watchdog(std::chrono::milliseconds timeout, OnTimeout on_timeout, std:
     timeout_(timeout),
     period_(std::clamp(timeout / 10, std::chrono::milliseconds(1), std::chrono::milliseconds(100))),
     on_timeout_(std::move(on_timeout)),
-    thread_([this, c = std::move(cpus)]() mutable { loop(std::move(c)); }) {}
+    thread_([this] { loop(); }) {
+    // From here, not inside the thread, so the mask holds once the Watchdog exists; best effort, as the stdin
+    // reader's (REQUESTS decision 9): a narrower cpuset may reject the list.
+    dense::detail::name_and_pin(thread_, "watchdog", cpus);
+}
 
 Watchdog::~Watchdog() {
     {
@@ -62,12 +63,7 @@ void Watchdog::progress() noexcept {
     }
 }
 
-void Watchdog::loop(std::vector<int> cpus) {
-    // Best effort, as the stdin reader's (REQUESTS decision 9): a narrower cpuset may reject the list.
-    if (!cpus.empty() && std::all_of(cpus.begin(), cpus.end(), [](int c) { return c >= 0 && c < CPU_SETSIZE; })) {
-        const cpu_set_t set = dense::detail::cpu_set_from(cpus, true);
-        (void)pthread_setaffinity_np(pthread_self(), sizeof set, &set);
-    }
+void Watchdog::loop() {
     const std::int64_t timeout_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(timeout_).count();
     std::unique_lock lock(mutex_);
     while (!cv_.wait_for(lock, period_, [this] { return stopping_; })) {

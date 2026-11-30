@@ -67,3 +67,14 @@ def test_no_harness_running(harness):
     exe, _ = harness
     ok, r = check(exe, agent_task.harness_pids(exe))
     assert ok and r["detail"] == "none"
+
+
+def test_only_processes_in_the_clone_count(harness, tmp_path):
+    exe, start = harness
+    before = agent_task.harness_pids(exe)
+    start()  # works in the test's cwd, not in the clone
+    report = Report(say=lambda _: None)
+    clone = tmp_path / "clone"
+    clone.mkdir()
+    assert agent_task.harness_left_check(report, exe, before, clone)
+    assert not agent_task.harness_left_check(report, exe, before, Path.cwd())

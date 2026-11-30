@@ -657,21 +657,30 @@ def run_harness(
             proc.wait(timeout=max(timeout, 1))
         except subprocess.TimeoutExpired:
             timed_out = True
-            os.killpg(proc.pid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                os.killpg(proc.pid, signal.SIGKILL)
-                proc.wait()
+            stop_group(proc)
     seconds = round(time.monotonic() - t0, 1)
-    left = session_processes(proc.pid)
-    if left:
-        for p in left:
-            try:
-                os.kill(p["pid"], signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-    return proc.returncode, seconds, timed_out, left
+    return proc.returncode, seconds, timed_out, sweep_session(proc.pid)
+
+
+def stop_group(proc: subprocess.Popen) -> None:
+    """SIGTERM to the process group of `proc` (started with start_new_session), SIGKILL after 15 s."""
+    os.killpg(proc.pid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+
+
+def sweep_session(sid: int) -> list[dict[str, Any]]:
+    """SIGTERM to every process left in session `sid`; → those processes."""
+    left = session_processes(sid)
+    for p in left:
+        try:
+            os.kill(p["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+    return left
 
 
 def log_slice(src: Path, dest: Path, t0: float, t1: float) -> None:
@@ -709,14 +718,24 @@ def home_listing(home: Path, depth: int = 4) -> dict[str, list[int]]:
     return dict(sorted(out.items()))
 
 
+def _cwd(pid: int) -> str:
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return ""
+
+
 def harness_pids(exe: str) -> set[int]:
     """The user's processes whose command line starts with the harness executable."""
     return {p for p in serverrun._ppids() if serverrun._cmdline(p).startswith(exe)}
 
 
-def harness_left_check(report: Report, exe: str, before: set[int]) -> bool:
-    """no-harness-left: no harness process but those in `before` (running before the run, named in the detail)."""
+def harness_left_check(report: Report, exe: str, before: set[int], clone: Path | None = None) -> bool:
+    """no-harness-left: no harness process but those in `before` (running before the run, named in the detail).
+    With `clone`, only processes working in it count (other Workers run the same harnesses in their own dirs)."""
     now = harness_pids(exe)
+    if clone is not None:
+        now = {p for p in now if _cwd(p).startswith(str(clone))}
     left, pre = sorted(now - before), sorted(now & before)
     detail = json.dumps([serverrun._cmdline(p) for p in left]) if left else "none"
     if pre:

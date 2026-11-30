@@ -10,14 +10,22 @@ printed) and `summary.json`.
 
 API (for the scripts here and HARNESSES):
 
-- `Run(name, extra={...}, budget_s=1800, fake=False, fake_keys={...})`: makes the directory (`run.dir`); files the
-  config names (a TLS pair) may be put there and `run.extra` changed before `run.start()`.
+- `Run(name, extra={...}, budget_s=1800, fake=False, fake_keys={...}, root="server-acceptance", scope_gib=None)`:
+  makes the directory (`run.dir`, under `$TTIOM_DATA_DIR/<root>/`); files the config names (a TLS pair) may be put
+  there and `run.extra` changed before `run.start()`. `scope_gib` N (device runs): the engine runs in a systemd user
+  scope of `MemoryMax=N G` inside device-run's job, with `memory.cap_mib` N × 1024 (`engine_command`). `engine_set`:
+  more `engine.set` entries, after the fake keys.
 - `run.start()`, `run.wait_ready()` (polls `/health`; waits out a busy device lock; prints progress lines at least
   every 60 s), `run.health()`.
 - Accessors: `run.http_base` (`http://127.0.0.1:8080`), `run.base_url` (`…/v1`), `run.api_key` (give it to clients
   as `TTIOM_API_KEY`), `run.log_path`, `run.server_pid`, `run.engine_child_pid()` (the latest `engine_start` pid:
   device-run on the device), `run.engine_pids()` (processes under it whose exe is this checkout's `build/ttiom`).
-- `run.stop()` → `Stop(status, seconds, killed)`: SIGTERM, SIGKILL only after the shutdown bound.
+- `run.stop()` → `Stop(status, seconds, killed)`: SIGTERM, SIGKILL only after the shutdown bound. `run.restart()`:
+  stop, then start once more with the same config file, appending to the same `server.log`, and wait until ready;
+  each stop is in `run.state["stops"]`.
+- `run.io_samples`: the engine pids' `/proc/<pid>/io` `write_bytes`, every 30 s and right before each SIGTERM;
+  `run.engine_write_bytes()` sums each pid's largest sample. What the engine writes after SIGTERM (the SSD Tier's
+  flush on clean exit, its `prompt_cache_flush` diag) is not in it.
 - `after_run_checks(session)` → dict: no `build/ttiom` of this checkout left (raw `pgrep -af build/ttiom` beside it),
   the device lock free (`ok` also when every process with the lock file open is clearly another checkout's job).
 - `machine_state()`: the 1-minute load and `/proc/pressure/io` `full avg60`; `run.state["start"|"end"]`.
@@ -43,6 +51,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -114,6 +123,28 @@ def get_key(config: dict[str, Any], dotted: str, default: Any = None) -> Any:
             return default
         node = node[p]
     return node
+
+
+def engine_command(command: list[str], budget_s: int, scope_gib: int | None) -> list[str]:
+    """The sample `engine.command` with device-run's `--timeout` set to the budget and, with `scope_gib`, the engine
+    put in a systemd user scope of that MemoryMax right after device-run's `--` (systemd-run execs in place, so
+    device-run's signals reach the engine; docs/PERF.md § the scope)."""
+    out = list(command)
+    out[out.index("--timeout") + 1] = str(budget_s)
+    if scope_gib is not None:
+        i = out.index("--") + 1
+        out[i:i] = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={scope_gib}G", "--"]
+    return out
+
+
+def proc_write_bytes(pid: int) -> int | None:
+    try:
+        for line in Path(f"/proc/{pid}/io").read_text().splitlines():
+            if line.startswith("write_bytes:"):
+                return int(line.split()[1])
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def machine_state() -> dict[str, Any]:
@@ -296,16 +327,21 @@ class Run:
         budget_s: int = 1800,
         fake: bool = False,
         fake_keys: dict[str, Any] | None = None,
+        root: str = "server-acceptance",
+        scope_gib: int | None = None,
+        engine_set: list[str] | None = None,
     ):
         self.name = name
         self.extra = dict(extra or {})
         self.budget_s = budget_s
         self.fake = fake
         self.fake_keys = dict(fake_keys or {})
+        self.scope_gib = scope_gib
+        self.engine_set = list(engine_set or [])
         self.env = machine_env()
         data = Path(self.env.get("TTIOM_DATA_DIR", REPO / "build"))
         stamp = dt.datetime.now(dt.UTC).strftime("%Y%m%dT%H%M%SZ")
-        self.dir = data / "server-acceptance" / f"{stamp}-{name}"
+        self.dir = data / root / f"{stamp}-{name}"
         self.dir.mkdir(parents=True)
         self.api_key = "ttiom-acc-" + secrets.token_hex(16)
         self.config_path = self.dir / "ttiom-server.json"
@@ -317,6 +353,9 @@ class Run:
         self.stop_result: Stop | None = None
         self.exit_t: float | None = None
         self.config: dict[str, Any] = {}
+        self.io_samples: list[dict[str, Any]] = []
+        self._io_stop: threading.Event | None = None
+        self._ready_from = 0  # the log lines before this start (a restart appends)
 
     # -- output ------------------------------------------------------------------------------------------------
     def say(self, line: str) -> None:
@@ -332,8 +371,10 @@ class Run:
             config["engine"]["command"] = [str(ENGINE), "--fake-backend"]
             config["engine"]["set"] = [f"fake.{k}={v}" for k, v in self.fake_keys.items()]
         else:
-            command[command.index("--timeout") + 1] = str(self.budget_s)
-            config["engine"]["command"] = command
+            config["engine"]["command"] = engine_command(command, self.budget_s, self.scope_gib)
+        config["engine"]["set"] = config["engine"].get("set", []) + self.engine_set
+        if not self.fake and self.scope_gib is not None:
+            config["engine"]["set"].append(f"memory.cap_mib={self.scope_gib * 1024}")
         set_key(config, "auth.keys", [self.api_key])
         for key, value in self.extra.items():
             set_key(config, key, value)
@@ -354,22 +395,27 @@ class Run:
     def command(self) -> list[str]:
         return [str(SERVER.relative_to(REPO)), "--config", str(self.config_path)]
 
-    def start(self) -> None:
+    def start(self, append: bool = False) -> None:
+        """Start the server; `append` (a restart) keeps the config file and appends to the logs."""
         if not self.fake and os.environ.get("TTIOM_LOCKS_HELD"):
             raise RunError("TTIOM_LOCKS_HELD is set: a device run must not run inside another device-run")
         for exe in (SERVER, ENGINE):
             if not os.access(exe, os.X_OK):
                 raise RunError(f"{exe} missing: cmake --build build --target ttiom ttiom-server")
-        self.config = self.build_config()
-        self.config_path.write_text(json.dumps(self.config, indent=2) + "\n")
-        self.state["start"] = machine_state()
-        self.state["git"] = git_state()
-        self.say(f"serverrun: {self.name}: {'fake' if self.fake else 'device'} run in {self.dir}")
-        start = self.state["start"]
-        self.say(f"serverrun: load {start['load1']:.2f}, io full avg60 {start['io_full_avg60']} at start")
+        if not append:
+            self.config = self.build_config()
+            self.config_path.write_text(json.dumps(self.config, indent=2) + "\n")
+            self.state["start"] = machine_state()
+            self.state["git"] = git_state()
+            self.say(f"serverrun: {self.name}: {'fake' if self.fake else 'device'} run in {self.dir}")
+            start = self.state["start"]
+            self.say(f"serverrun: load {start['load1']:.2f}, io full avg60 {start['io_full_avg60']} at start")
+        self._ready_from = len(self.log_lines())
+        self.stop_result = None
         env = dict(os.environ)
         env.pop("TTIOM_LOCKS_HELD", None)
-        with self.log_path.open("wb") as out, self.stderr_path.open("wb") as err:
+        mode = "ab" if append else "wb"
+        with self.log_path.open(mode) as out, self.stderr_path.open(mode) as err:
             self.proc = subprocess.Popen(
                 self.command(),
                 cwd=REPO,
@@ -379,6 +425,7 @@ class Run:
                 env=env,
                 start_new_session=True,
             )
+        self._start_io_sampler()
 
     # -- health ------------------------------------------------------------------------------------------------
     def health(self, timeout: float = 5) -> dict[str, Any] | None:
@@ -393,7 +440,8 @@ class Run:
         device_wait = float(self.env.get("TTIOM_DEVICE_WAIT", 600))
         t0 = last_progress = time.monotonic()
         attempt_t: float | None = None  # monotonic time the current attempt got the lock (fake: started)
-        seen = 0
+        seen = self._ready_from
+        listening = False  # a ready /health counts only once this server listens (another may hold the port)
         attempt = 0
         status = None
         while True:
@@ -410,12 +458,14 @@ class Run:
                 elif kind == "engine_exit":
                     attempt_t = None
                     self.say(f"serverrun: engine attempt {attempt} ended: {json.dumps(line)}")
+                elif kind == "listening":
+                    listening = True
                 elif kind == "error":
                     self.say(f"serverrun: server error: {json.dumps(line)}")
             seen = len(lines)
             h = self.health()
             status = h and h.get("status")
-            if status == "ready":
+            if status == "ready" and listening:
                 self.say(f"serverrun: ready after {time.monotonic() - t0:.0f} s (attempt {attempt}): {h}")
                 return
             if status == "failed":
@@ -441,11 +491,37 @@ class Run:
         exe = str(ENGINE.resolve())
         return [p for p in descendants(child) if _exe(p) == exe]
 
+    # -- engine writes -----------------------------------------------------------------------------------------
+    def sample_io(self) -> None:
+        for pid in self.engine_pids():
+            n = proc_write_bytes(pid)
+            if n is not None:
+                self.io_samples.append({"t": time.time(), "pid": pid, "write_bytes": n})
+
+    def _start_io_sampler(self, every_s: float = 30) -> None:
+        stop = self._io_stop = threading.Event()
+
+        def loop() -> None:
+            while not stop.wait(every_s):
+                self.sample_io()
+
+        threading.Thread(target=loop, name="io-sampler", daemon=True).start()
+
+    def engine_write_bytes(self) -> int:
+        """Σ over the engine pids of each one's largest sampled `write_bytes` (an engine restart is a new pid)."""
+        top: dict[int, int] = {}
+        for s in self.io_samples:
+            top[s["pid"]] = max(top.get(s["pid"], 0), s["write_bytes"])
+        return sum(top.values())
+
     # -- stop --------------------------------------------------------------------------------------------------
     def stop(self) -> Stop:
         if self.stop_result is not None:
             return self.stop_result
         assert self.proc is not None
+        if self._io_stop is not None:
+            self._io_stop.set()
+        self.sample_io()
         grace = float(get_key(self.config, "server.shutdown_grace_s", 30))
         engine_stop = float(get_key(self.config, "engine.stop_timeout_s", 60))
         bound = grace + 2 * engine_stop + 360
@@ -462,7 +538,16 @@ class Run:
         self.exit_t = time.time()
         self.stop_result = Stop(self.proc.returncode, round(time.monotonic() - t0, 1), killed)
         self.state["end"] = machine_state()
+        self.state.setdefault("stops", []).append({"t": self.exit_t, **asdict(self.stop_result)})
         return self.stop_result
+
+    def restart(self) -> Stop:
+        """A clean stop, then the same config once more (the log appended), until ready; → the stop."""
+        stop = self.stop()
+        self.say(f"serverrun: restart: stopped, exit {stop.status} after {stop.seconds} s")
+        self.start(append=True)
+        self.wait_ready()
+        return stop
 
     def budget_used_s(self) -> float | None:
         """From device-run's first `acquired device.lock` to the server's exit."""
@@ -526,6 +611,8 @@ class Run:
             "stop": asdict(self.stop_result) if self.stop_result else None,
             "budget_s": self.budget_s,
             "budget_used_s": self.budget_used_s(),
+            "engine_write_bytes": self.engine_write_bytes(),
+            "io_samples": self.io_samples,
             "after_run": after,
             "results": results,
         }

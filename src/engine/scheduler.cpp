@@ -78,14 +78,19 @@ std::vector<PlannedPoint> call_points(
     std::int64_t prompt,
     std::int64_t lowest,
     std::int64_t last_point) {
-    std::vector<PlannedPoint> candidates;
+    struct Candidate {
+        PlannedPoint point;
+        bool kept;  // CacheTargets::keep's: no segment_gap test
+    };
+    std::vector<Candidate> candidates;
+    std::vector<PlannedPoint> points;
     if (!t.on) {
-        return candidates;
+        return points;
     }
     const auto readable = [&](std::int64_t r) { return r > first && r <= end && r >= lowest && r > t.start; };
     const auto add_exact = [&](std::int64_t r, PointKind kind) {  // a mark or H: read where it lies, or not at all
         if (readable(r) && (r % 2 == 0 || r == end)) {
-            candidates.push_back({r, kind});
+            candidates.push_back({{r, kind}, false});
         }
     };
     for (const std::int64_t r : t.marks) {
@@ -94,29 +99,36 @@ std::vector<PlannedPoint> call_points(
     if (t.prompt_end) {
         add_exact(*t.prompt_end, PointKind::prompt_end);
     }
-    for (std::int64_t r : t.segments) {
+    const auto add_segment = [&](std::int64_t r, bool kept) {
         if (r % 2 == 1 && r < end) {
             --r;  // one token recomputed
         }
         if (readable(r) && (!t.prompt_end || r <= *t.prompt_end)) {
-            candidates.push_back({r, PointKind::segment});
+            candidates.push_back({{r, PointKind::segment}, kept});
         }
+    };
+    for (const std::int64_t r : t.segments) {
+        add_segment(r, false);
     }
-    std::sort(candidates.begin(), candidates.end(), [](const PlannedPoint& a, const PlannedPoint& b) {
-        return a.position != b.position ? a.position < b.position : point_rank(a.kind) < point_rank(b.kind);
+    for (const std::int64_t r : t.keep) {
+        add_segment(r, true);
+    }
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        return a.point.position != b.point.position ? a.point.position < b.point.position
+                                                    : point_rank(a.point.kind) < point_rank(b.point.kind);
     });
-    std::vector<PlannedPoint> points;
     std::int64_t previous = last_point;
-    for (const PlannedPoint& c : candidates) {
-        if (!points.empty() && points.back().position == c.position) {
+    for (const Candidate& c : candidates) {
+        const std::int64_t r = c.point.position;
+        if (!points.empty() && points.back().position == r) {
             continue;
         }
-        if (c.kind == PointKind::segment &&
-            (c.position - previous < segment_gap || next_target(t, c.position, prompt) - c.position < segment_gap)) {
+        if (c.point.kind == PointKind::segment && !c.kept &&
+            (r - previous < segment_gap || next_target(t, r, prompt) - r < segment_gap)) {
             continue;
         }
-        points.push_back(c);
-        previous = c.position;
+        points.push_back(c.point);
+        previous = r;
     }
     return points;
 }

@@ -755,6 +755,7 @@ void marks(Rendered& r, const std::vector<detail::Recorder::Start>& starts, std:
         }
     }
 
+    // The engine's kept_points (src/engine/prompt_cache.cpp) reads the same kinds for the Anchor's Restore Point.
     bool lead_other = false;  // the leading run holds a segment other than the header
     for (const Segment& s : r.segments) {
         if (s.kind != K::header && s.kind != K::system && s.kind != K::tools && s.kind != K::tool_schema) {

@@ -924,6 +924,67 @@ TEST_SUITE("sessions") {
             points_of(prompt_plan(10000, 2048, 2048, 1, 0, false, t)).back() == PlannedPoint{8800, PointKind::segment});
     }
 
+    TEST_CASE("points, kept: the Anchor 200 before H is a point, the gap rule still drops other segment ends") {
+        // Cold: segment ends every 300 up to the Anchor A = 3000, H = A + 200; 1700 lies 500 after the point at 1200.
+        CacheTargets t{.on = true, .prompt_end = 3200, .keep = {3000}};
+        for (std::int64_t s = 300; s <= 3000; s += 300) {
+            t.segments.push_back(s);
+        }
+        t.segments.insert(std::upper_bound(t.segments.begin(), t.segments.end(), 1700), 1700);
+        CHECK(
+            points_of(prompt_plan(3210, 2048, 2048, 1, 0, false, t)) ==
+            std::vector<PlannedPoint>{
+                {1200, PointKind::segment}, {3000, PointKind::segment}, {3200, PointKind::prompt_end}});
+        t.keep.clear();
+        CHECK(
+            points_of(prompt_plan(3210, 2048, 2048, 1, 0, false, t)) ==
+            std::vector<PlannedPoint>{{1200, PointKind::segment}, {3200, PointKind::prompt_end}});
+    }
+
+    TEST_CASE("points, kept: the last message's start 400 before H is a point") {
+        CacheTargets t{
+            .on = true,
+            .start = 8000,
+            .prompt_end = 12000,
+            .segments = {9000, 10000, 11000, 11600, 11900},
+            .keep = {11600}};
+        const std::vector<PlannedPoint> expected{
+            {10000, PointKind::segment}, {11600, PointKind::segment}, {12000, PointKind::prompt_end}};
+        CHECK(points_of(prompt_plan(12010, 2048, 2048, 1, 0, false, t)) == expected);
+        // Kept less than segment_gap after the previous point as well.
+        t.keep = {10400};
+        CHECK(
+            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
+            std::vector<PlannedPoint>{{10400, PointKind::segment}, {12000, PointKind::prompt_end}});
+    }
+
+    TEST_CASE("points, kept: parity, start, reach and H as for a segment end") {
+        CacheTargets t{.on = true, .start = 8000, .prompt_end = 12000, .keep = {11601}};
+        CHECK(
+            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
+            std::vector<PlannedPoint>{{11600, PointKind::segment}, {12000, PointKind::prompt_end}});
+        t.keep = {11601};  // odd at the call's end: read there
+        CHECK(
+            call_points(t, 10240, 11601, 12010, 10240, 10000) ==
+            std::vector<PlannedPoint>{{11601, PointKind::segment}});
+        t.keep = {11600};  // out of reach
+        CHECK(
+            call_points(t, 10240, 12010, 12010, 11700, 10000) ==
+            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        t.keep = {8000};  // not after start
+        CHECK(call_points(t, 7000, 9000, 12010, 7000, 7000).empty());
+        t.keep = {12004};  // after H
+        CHECK(
+            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
+            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        // On a segment end of its own: one point.
+        t.keep = {11600};
+        t.segments = {11600};
+        CHECK(
+            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
+            std::vector<PlannedPoint>{{11600, PointKind::segment}, {12000, PointKind::prompt_end}});
+    }
+
     TEST_CASE("points, property: cuts only at targets, every mark and H a point, every point exact") {
         std::mt19937_64 rng(20261127);
         const auto uniform = [&](std::int64_t lo, std::int64_t hi) {  // [lo, hi]
@@ -946,6 +1007,11 @@ TEST_SUITE("sessions") {
             };
             t.marks = positions(uniform(0, 5));
             t.segments = positions(uniform(0, 40));
+            for (const std::int64_t s : t.segments) {
+                if (uniform(0, 7) == 0) {
+                    t.keep.push_back(s);
+                }
+            }
             if (uniform(0, 3) > 0) {
                 t.prompt_end = uniform(t.start + 1, p);
             }
@@ -968,6 +1034,18 @@ TEST_SUITE("sessions") {
                 CHECK((end == p || end == at + prompt_feed(p - at, cap, sessions).rows || at_mark || at_odd_h));
                 if (c.full_from > 0) {
                     skipped_to = end;
+                }
+                const std::int64_t lowest = skipped_to < 0 ? c.first : std::max(c.first, skipped_to + tail - 1);
+                for (std::int64_t k : t.keep) {  // every kept end the call reaches, at or before H, is a point
+                    if (k % 2 == 1 && k < end) {
+                        --k;
+                    }
+                    if (k > c.first && k <= end && k >= lowest && k > t.start &&
+                        (!t.prompt_end || k <= *t.prompt_end)) {
+                        CAPTURE(k);
+                        CHECK(std::any_of(
+                            c.points.begin(), c.points.end(), [&](const PlannedPoint& q) { return q.position == k; }));
+                    }
                 }
                 for (const PlannedPoint& q : c.points) {
                     CHECK(q.position > c.first);

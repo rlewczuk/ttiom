@@ -348,7 +348,7 @@ The engine may serve a request from KV it kept from earlier ones (the Prompt Cac
 | `ttl_s` | int ≥ 1, or `null` | the Entry's lifetime in seconds; `null` = no expiry; absent = `prompt_cache.ttl` |
 | `history_end` | a boundary, 1..items | where the per-Request trailer starts: the end-of-prompt Restore Point |
 | `marks` | ≤ 64 boundaries, strictly increasing, each 1..items | the harness's marks, the only cuts; `[]` is no field |
-| `segments` | objects `{end, message?, kind, tool?}` | segment k covers items [end₍k−1₎, end₍k₎) (end₋₁ = 0); `end` strictly increasing in 1..items, the last = items; `message` int ≥ 0 (the driver's message index, opaque to the engine; absent: none); `kind` 1–64 code points, opaque to the engine; `tool` str(1–256); `[]` is no field |
+| `segments` | objects `{end, message?, kind, tool?}` | segment k covers items [end₍k−1₎, end₍k₎) (end₋₁ = 0); `end` strictly increasing in 1..items, the last = items; `message` int ≥ 0 (the driver's message index, opaque to the engine; absent: none); `kind` 1–64 code points, opaque to the engine but for `header`, `system`, `tools` and `tool_schema`, which it reads only to place a Restore Point at the Anchor (the end of the leading run of those kinds); `message` is compared only for equality; `tool` str(1–256); `[]` is no field |
 
 ```
 {"type":"generate","id":"r8","tokens":[0,128803,1023,128804,4740,128803,377,128804],"max_tokens":256,"cache":{"entry":"chat-1","group":"agent","parent":"chat-0","ttl_s":3600,"history_end":7,"marks":[3],"segments":[{"end":1,"kind":"bos"},{"end":3,"message":0,"kind":"user"},{"end":5,"message":1,"kind":"assistant"},{"end":7,"message":2,"kind":"tool","tool":"read"},{"end":8,"kind":"trailer"}]}}

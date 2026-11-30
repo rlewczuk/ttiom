@@ -237,6 +237,37 @@ struct RecordWrites final : ttiom::test::engine::Forwarding {
     }
 };
 
+// generate.cache for a tokens prompt (boundary b = position b): Entry "e", history_end H, the segments as
+// {end, kind, message (−1: none)}.
+struct Seg {
+    std::int64_t end;
+    const char* kind;
+    std::int64_t message = -1;
+};
+json cache_of(std::int64_t H, const std::vector<Seg>& segs) {
+    json segments = json::array();
+    for (const Seg& s : segs) {
+        json j{{"end", s.end}, {"kind", s.kind}};
+        if (s.message >= 0) {
+            j["message"] = s.message;
+        }
+        segments.push_back(j);
+    }
+    return {{"cache", {{"entry", "e"}, {"history_end", H}, {"segments", segments}}}};
+}
+
+// A first prompt: header, system m=0, tools and tool schemas up to the Anchor 1,600, `user` (m=1) to H = 1,800 and
+// a 10-token generation prompt.
+constexpr std::int64_t kAnchor = 1600;
+const Ids kSystem = prompt_of(kAnchor, 0), kTrailer = prompt_of(10, 2);
+const std::vector<Seg> kFirstSegs{
+    {1, "header"},
+    {400, "system", 0},
+    {500, "tools"},
+    {kAnchor, "tool_schema"},
+    {1800, "user", 1},
+    {1810, "generation_prompt"}};
+
 }  // namespace
 
 TEST_SUITE("cache_restore") {
@@ -573,5 +604,44 @@ TEST_SUITE("cache_restore") {
             b.window(std::span(&part, 1));
         }
         CHECK(logits[0] == logits[1]);
+    }
+
+    TEST_CASE("Anchor point: a new first user message restores from the Anchor, 200 tokens before H") {
+        Live live(base);
+        const Ids user = prompt_of(200, 1);
+        live.run(gen("r1", cat(cat(kSystem, user), kTrailer), 4, cache_of(1800, kFirstSegs)));
+        live.run(gen("f", prompt_of(1200, 3), 4));  // Session 0 no longer holds e's tokens
+        // The same system and tools; the first user message differs at B = Anchor + 15.
+        const Ids user2 = cat(Ids(user.begin(), user.begin() + 15), prompt_of(185, 9));
+        const Ids P2 = cat(cat(kSystem, user2), kTrailer);
+        const json f = live.run(gen("r2", P2, 4, cache_of(1800, kFirstSegs)));
+        const json p = admission_of(live.h->out().lines(), "r2");
+        check_cache(p, kAnchor, kAnchor, "host");  // the point found is the Anchor's: B − 1,600 = 15 recomputed
+        CHECK(f.at("cached_tokens") == kAnchor);
+        live.close();
+        CHECK(live.ids("r2") == cold(base, gen("r2", P2, 4)));
+    }
+
+    TEST_CASE("Last message's point: a side Request's last user message start serves the next turn branching in it") {
+        Live live(base);
+        const Ids first = cat(cat(kSystem, prompt_of(200, 1)), kTrailer);
+        live.run(gen("r1", first, 16, cache_of(1800, kFirstSegs)));
+        const Ids history = cat(first, live.ids("r1"));  // 1,826: Request 1's end of generation
+        REQUIRE(history.size() == 1826);
+        // + 600 tokens of tool result (m=3, < segment_gap after 1,826) + a 300-token user message (m=4) at 2,426.
+        const Ids tool = prompt_of(600, 4), instructions = prompt_of(300, 5);
+        std::vector<Seg> segs = kFirstSegs;
+        segs.insert(segs.end(), {{1826, "assistant", 2}, {2426, "tool_result", 3}, {2726, "user", 4}, {2736, "x"}});
+        live.run(gen("r2", cat(cat(cat(history, tool), instructions), kTrailer), 4, cache_of(2726, segs)));
+        live.run(gen("f", prompt_of(1200, 3), 4));
+        // Request 3: the same history, a different last user message sharing its first 10 tokens.
+        const Ids other = cat(Ids(instructions.begin(), instructions.begin() + 10), prompt_of(290, 11));
+        const Ids P3 = cat(cat(cat(history, tool), other), kTrailer);
+        const json f = live.run(gen("r3", P3, 4, cache_of(2726, segs)));
+        // Without the point: Request 1's end of generation, 1,826.
+        check_cache(admission_of(live.h->out().lines(), "r3"), 2426, 2426, "host");
+        CHECK(f.at("cached_tokens") == 2426);
+        live.close();
+        CHECK(live.ids("r3") == cold(base, gen("r3", P3, 4)));
     }
 }

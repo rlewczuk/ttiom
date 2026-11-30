@@ -292,7 +292,10 @@ void check_save(std::int32_t sessions, int n, const std::vector<std::string>& ex
     std::vector<std::string> sets{"fake.eos_after=-1", "sessions=" + std::to_string(sessions)};
     sets.insert(sets.end(), extra.begin(), extra.end());
     const Run r = serve(sets, requests);
-    const CacheTargets t{.on = true, .start = 0, .prompt_end = 5990, .segments = segment_ends, .marks = {3000}};
+    // keep: no Anchor (kind "message"); the last message ending at or before H = 5,990 ends at boundary 54 (5,400)
+    // and starts at boundary 48 (4,800).
+    const CacheTargets t{
+        .on = true, .start = 0, .prompt_end = 5990, .segments = segment_ends, .marks = {3000}, .keep = {4800}};
     const Points want = expected_points(6000, t, 6019, sessions);
     CHECK(std::any_of(want.begin(), want.end(), [](const auto& p) { return p.second == "segment"; }));
     for (int k = 0; k < n; ++k) {
@@ -395,6 +398,41 @@ TEST_SUITE("prompt_cache") {
         CHECK(row(got[1]) == std::tuple(2, 4, -1, std::string("tool_schema"), std::string("read")));
         CHECK(row(got[2]) == std::tuple(4, 6, 1, std::string("user"), std::string()));
         CHECK(segment_map(segs, {}).empty());
+    }
+
+    TEST_CASE("kept_points: the Anchor after the leading system and tools, the last message's start before H") {
+        using ttiom::engine::detail::kept_points;
+        const auto seg = [](std::int32_t begin, std::int32_t end, std::int32_t message, std::string kind) {
+            return pc::Segment{.begin = begin, .end = end, .message = message, .kind = std::move(kind)};
+        };
+        // Run f's shape: two system messages around the tools; the Anchor is the user message's start.
+        std::vector<pc::Segment> map{
+            seg(0, 1, -1, "header"),
+            seg(1, 3000, 0, "system"),
+            seg(3000, 3100, -1, "tools"),
+            seg(3100, 8000, -1, "tool_schema"),
+            seg(8000, 8736, 1, "system"),
+            seg(8736, 8940, 2, "user"),
+            seg(8940, 8947, -1, "generation_prompt")};
+        CHECK(kept_points(map, 8940) == std::vector<std::int64_t>{8736, 8736});
+        // No system and no tools: no Anchor. A header alone: none either.
+        CHECK(kept_points(std::vector{seg(0, 500, 0, "user")}, 500) == std::vector<std::int64_t>{0});
+        CHECK(
+            kept_points(std::vector{seg(0, 1, -1, "header"), seg(1, 500, 0, "user")}, 500) ==
+            std::vector<std::int64_t>{1});
+        // Tool results m=13 and 14, then the user message m=15 in two segments: m=15's first begin. A message-less
+        // trailer after H, and a message with no segment ending at or before H, are ignored.
+        map = {
+            seg(0, 2000, 0, "system"),
+            seg(2000, 15000, 12, "assistant"),
+            seg(15000, 16000, 13, "tool_result"),
+            seg(16000, 17704, 14, "tool_result"),
+            seg(17704, 17800, 15, "user"),
+            seg(17800, 18091, 15, "user"),
+            seg(18091, 18100, -1, "generation_prompt")};
+        CHECK(kept_points(map, 18091) == std::vector<std::int64_t>{2000, 17704});
+        CHECK(kept_points(map, 17750) == std::vector<std::int64_t>{2000, 16000});
+        CHECK(kept_points({}, 100).empty());
     }
 
     TEST_CASE("Defaults: ready carries ns and the fake's 4 GiB host Tier") {

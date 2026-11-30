@@ -132,6 +132,32 @@ std::vector<pc::Segment> segment_map(std::span<const protocol::Segment> segments
     return out;
 }
 
+std::vector<std::int64_t> kept_points(std::span<const pc::Segment> map, std::int64_t H) {
+    std::vector<std::int64_t> out;
+    bool lead_other = false;  // the kinds of chat::marks' Anchor rule; keep the two lists the same
+    std::optional<std::int64_t> anchor;
+    for (const pc::Segment& s : map) {
+        if (s.kind != "header" && s.kind != "system" && s.kind != "tools" && s.kind != "tool_schema") {
+            break;
+        }
+        lead_other = lead_other || s.kind != "header";
+        if (lead_other) {
+            anchor = s.end;
+        }
+    }
+    if (anchor) {
+        out.push_back(*anchor);
+    }
+    const auto last =
+        std::find_if(map.rbegin(), map.rend(), [&](const pc::Segment& s) { return s.message >= 0 && s.end <= H; });
+    if (last != map.rend()) {
+        const auto first =
+            std::find_if(map.begin(), map.end(), [&](const pc::Segment& s) { return s.message == last->message; });
+        out.push_back(first->begin);
+    }
+    return out;
+}
+
 const char* point_kind_name(pc::PointKind k) {
     switch (k) {
         case pc::PointKind::segment: return "segment";
@@ -196,6 +222,7 @@ CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t
     p.marks = clean(marks, 0, P);
     t.marks = clean(std::move(marks), t.start, P);
     t.segments = clean(std::move(ends), t.start, P);
+    t.keep = clean(kept_points(p.segments, cache->history_end ? at(*cache->history_end) : P), t.start, P);
     return t;
 }
 

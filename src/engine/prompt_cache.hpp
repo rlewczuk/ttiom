@@ -54,6 +54,12 @@ std::vector<std::int64_t> boundary_positions(const protocol::Prompt&, std::span<
 // tool "" when absent. Empty when pos is.
 std::vector<prompt_cache::Segment> segment_map(std::span<const protocol::Segment>, std::span<const std::int64_t> pos);
 
+// The positions planned whatever segment_gap says (CacheTargets::keep), unfiltered, over a segment_map: the Anchor,
+// the end of the leading run of header, system, tools and tool_schema segments when it holds one that is not the
+// header (chat::marks' rule, src/chat/template.cpp), and the start of the last message ending at or before H (the
+// begin of its first segment).
+std::vector<std::int64_t> kept_points(std::span<const prompt_cache::Segment> map, std::int64_t H);
+
 // A Restore Point kind's wire name (docs/ENGINE-JSONL.md § Prompt Cache).
 const char* point_kind_name(prompt_cache::PointKind);
 

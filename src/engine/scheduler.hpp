@@ -48,6 +48,7 @@ struct CacheTargets {  // one generate's, Session positions; on false: the Promp
     std::int64_t start = 0;                     // the Session's position before its first prompt call (a restore's R)
     std::optional<std::int64_t> prompt_end;     // H, from generate.cache.history_end
     std::vector<std::int64_t> segments, marks;  // ascending, unique, each in (start, P]
+    std::vector<std::int64_t> keep;             // segment ends planned whatever segment_gap says; as segments
 };
 
 // The rows from `at` to the next exactness target, the next mark or H after `at`, else to P (the `left` of
@@ -60,7 +61,8 @@ PromptFeed cache_feed(
 // The points after the call [first, end): the marks, H and the segment ends R with first < R <= end, R >= `lowest`
 // (what the ring reaches) and R even unless R = end (an odd segment end moves to R − 1); segment ends thinned to
 // segment_gap from `last_point` (the request's previous point, else start) and before the next H, mark or P, none
-// after H. Ascending, one per position (mark, then prompt_end, then segment). Empty with the cache off.
+// after H. A `keep` position is a segment end that skips both gap tests (the Anchor and the last message's start,
+// PromptCache::targets). Ascending, one per position (mark, then prompt_end, then segment). Empty with the cache off.
 std::vector<PlannedPoint> call_points(
     const CacheTargets&,
     std::int64_t first,

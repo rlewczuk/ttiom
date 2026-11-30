@@ -234,4 +234,6 @@ std::optional<TokenId> Tokenizer::find(std::string_view text) const {
 TokenId Tokenizer::bos() const { return impl_->bos; }
 TokenId Tokenizer::eos() const { return impl_->eos; }
 
+std::size_t join_start(std::string_view text) { return tokenizer_detail::joyai_join_start(text); }
+
 }  // namespace ttiom

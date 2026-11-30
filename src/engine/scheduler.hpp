@@ -35,7 +35,7 @@ PromptFeed prompt_feed(std::int64_t left, std::int64_t cap, std::int32_t session
 std::int64_t full_from(std::int64_t left, std::int64_t rows, std::int64_t chunk, std::int64_t tail);
 
 // Restore Points (docs/architecture.md § 8.2.5 rule 7): where a generate's points fall and the calls a mark, or an
-// odd end of prompt, cuts. Positions are Session positions: a point at R holds the KV of tokens [0, R).
+// odd end of prompt or odd Q, cuts. Positions are Session positions: a point at R holds the KV of tokens [0, R).
 inline constexpr std::int64_t segment_gap = 1024;  // a segment point's least distance to the points beside it
 enum class PointKind : std::uint8_t { segment, prompt_end, mark, generation_end, render };  // PROTOCOL's names
 struct PlannedPoint {
@@ -49,12 +49,13 @@ struct CacheTargets {  // one generate's, Session positions; on false: the Promp
     std::optional<std::int64_t> prompt_end;     // H, from generate.cache.history_end
     std::vector<std::int64_t> segments, marks;  // ascending, unique, each in (start, P]
     std::vector<std::int64_t> keep;             // segment ends planned whatever segment_gap says; as segments
+    std::optional<std::int64_t> pre_token;      // Q: kept as `keep`, but read exactly (PromptCache::targets)
 };
 
 // The rows from `at` to the next exactness target, the next mark or H after `at`, else to P (the `left` of
 // full_from); P − at with the cache off.
 std::int64_t target_left(const CacheTargets&, std::int64_t at, std::int64_t prompt);
-// prompt_feed's offer [at, at + rows), ending at the first mark or odd H in (at, at + rows): the cut call is a
+// prompt_feed's offer [at, at + rows), ending at the first mark, odd H or odd Q in (at, at + rows): the cut call is a
 // short-prompt part when of at most 32 rows at sessions > 1, else a chunk. prompt_feed with the cache off.
 PromptFeed cache_feed(
     const CacheTargets&, std::int64_t at, std::int64_t prompt, std::int64_t cap, std::int32_t sessions);
@@ -62,7 +63,9 @@ PromptFeed cache_feed(
 // (what the ring reaches) and R even unless R = end (an odd segment end moves to R − 1); segment ends thinned to
 // segment_gap from `last_point` (the request's previous point, else start) and before the next H, mark or P, none
 // after H. A `keep` position is a segment end that skips both gap tests (the Anchor and the last message's start,
-// PromptCache::targets). Ascending, one per position (mark, then prompt_end, then segment). Empty with the cache off.
+// PromptCache::targets). Q (`pre_token`, at most H) skips them too and is read where it lies, as a mark: an odd Q
+// moved to Q − 1 would leave its join's merged token to recompute, and the user wants none (cache_feed cuts there).
+// Ascending, one per position (mark, then prompt_end, then segment). Empty with the cache off.
 std::vector<PlannedPoint> call_points(
     const CacheTargets&,
     std::int64_t first,

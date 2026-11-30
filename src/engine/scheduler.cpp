@@ -65,8 +65,10 @@ PromptFeed cache_feed(
     if (mark != t.marks.end()) {
         cut = std::min(cut, *mark);
     }
-    if (t.prompt_end && *t.prompt_end % 2 == 1 && *t.prompt_end > at) {
-        cut = std::min(cut, *t.prompt_end);
+    for (const auto& r : {t.prompt_end, t.pre_token}) {
+        if (r && *r % 2 == 1 && *r > at) {
+            cut = std::min(cut, *r);
+        }
     }
     return cut == at + f.rows ? f : prompt_feed(cut - at, cap, sessions);
 }
@@ -88,9 +90,9 @@ std::vector<PlannedPoint> call_points(
         return points;
     }
     const auto readable = [&](std::int64_t r) { return r > first && r <= end && r >= lowest && r > t.start; };
-    const auto add_exact = [&](std::int64_t r, PointKind kind) {  // a mark or H: read where it lies, or not at all
+    const auto add_exact = [&](std::int64_t r, PointKind kind) {  // a mark, H or Q: read where it lies, or not at all
         if (readable(r) && (r % 2 == 0 || r == end)) {
-            candidates.push_back({{r, kind}, false});
+            candidates.push_back({{r, kind}, kind == PointKind::segment});
         }
     };
     for (const std::int64_t r : t.marks) {
@@ -98,6 +100,9 @@ std::vector<PlannedPoint> call_points(
     }
     if (t.prompt_end) {
         add_exact(*t.prompt_end, PointKind::prompt_end);
+    }
+    if (t.pre_token && (!t.prompt_end || *t.pre_token <= *t.prompt_end)) {
+        add_exact(*t.pre_token, PointKind::segment);
     }
     const auto add_segment = [&](std::int64_t r, bool kept) {
         if (r % 2 == 1 && r < end) {

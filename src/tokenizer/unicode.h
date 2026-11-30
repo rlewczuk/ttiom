@@ -124,4 +124,8 @@ std::vector<size_t> unicode_regex_split(std::string_view text, const std::vector
 // as Oniguruma means them. Returns the UTF-8 byte lengths of the pieces.
 std::vector<size_t> split_joyai(std::string_view text);
 
+// ttiom::join_start's: the byte offset of split_joyai's last piece, or of the
+// first of the whitespace-only pieces that end the text.
+size_t joyai_join_start(std::string_view text);
+
 }  // namespace ttiom::tokenizer_detail

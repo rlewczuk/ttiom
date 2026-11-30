@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "../tokenizer/tiny_gguf.hpp"
 #include "engine/prompt_cache.hpp"
 #include "engine/scheduler.hpp"
 #include "support/engine_harness.hpp"
@@ -39,6 +40,7 @@
 #include "ttiom/hostcache/host_cache.hpp"
 #include "ttiom/prompt_cache/key.hpp"
 #include "ttiom/prompt_cache/store.hpp"
+#include "ttiom/tokenizer.hpp"
 
 using nlohmann::json;
 using ttiom::engine::FakeBackend;
@@ -433,6 +435,57 @@ TEST_SUITE("prompt_cache") {
         CHECK(kept_points(map, 18091) == std::vector<std::int64_t>{2000, 17704});
         CHECK(kept_points(map, 17750) == std::vector<std::int64_t>{2000, 16000});
         CHECK(kept_points({}, 100).empty());
+    }
+
+    TEST_CASE("pre_token_point: Q at the last pre-token's first token in the run of strings before H") {
+        using ttiom::engine::detail::boundary_positions;
+        using ttiom::engine::detail::pre_token_point;
+        using ttiom::protocol::Parts;
+        using ttiom::protocol::Special;
+        namespace tiny = ttiom::test::tokenizer::tiny;
+        const ttiom::engine::TokenizerCodec codec(ttiom::test::tokenizer::tiny_vocab().tokenizer());
+        // The ids as the engine encodes a parts prompt: each run of strings as one plain text (prompt_check.cpp).
+        const auto encode = [&](const Parts& parts) {
+            Ids ids;
+            std::string run;
+            const auto flush = [&] {
+                const Ids r = codec.encode_plain(run);
+                ids.insert(ids.end(), r.begin(), r.end());
+                run.clear();
+            };
+            for (const auto& p : parts.parts) {
+                if (const auto* str = std::get_if<std::string>(&p)) {
+                    run += *str;
+                } else {
+                    flush();
+                    ids.push_back(*codec.special(std::get<Special>(p).name));
+                }
+            }
+            flush();
+            return ids;
+        };
+        const auto q_of = [&](const Parts& parts, std::int64_t b) {
+            const Ids ids = encode(parts);
+            const std::vector<std::int64_t> pos = boundary_positions(parts, ids, codec);
+            return pre_token_point(parts, ids, pos, codec, b);
+        };
+        // The run spans two strings; "." is the last pre-token, one byte token after <think> and 19 bytes.
+        const Parts stores{
+            {Special{"<think>"}, std::string("Read what it"), std::string(" stores."), Special{"<think>"}}};
+        REQUIRE(encode(stores).size() == 22);
+        CHECK(encode(stores)[20] == tiny::byte('.'));
+        CHECK(q_of(stores, 3) == 20);
+        // " abc" is two tokens, Ġ and abc: Q at Ġ, after <think> and "x". Text after H in the same run plays no part.
+        const Parts abc{{Special{"<think>"}, std::string("x abc"), std::string("d")}};
+        REQUIRE(encode(abc) == Ids{tiny::think, tiny::byte('x'), tiny::byte(' '), tiny::abc, tiny::byte('d')});
+        CHECK(q_of(abc, 2) == 2);
+        // A special before H, a tokens prompt, a text prompt: no Q.
+        CHECK_FALSE(q_of(stores, 4));
+        CHECK_FALSE(q_of(Parts{{std::string("ab"), Special{"<think>"}}}, 2));
+        const Ids some{1, 2, 3};
+        CHECK_FALSE(
+            pre_token_point(ttiom::protocol::Tokens{some}, some, std::vector<std::int64_t>{0, 1, 2, 3}, codec, 3));
+        CHECK_FALSE(pre_token_point(ttiom::protocol::Text{"ab"}, some, {}, codec, 0));
     }
 
     TEST_CASE("Defaults: ready carries ns and the fake's 4 GiB host Tier") {

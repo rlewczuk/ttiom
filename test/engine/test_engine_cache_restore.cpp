@@ -674,6 +674,71 @@ TEST_SUITE("cache_restore") {
         CHECK(live.ids("r3") == cold(base, gen("r3", P3, 4)));
     }
 
+    TEST_CASE("Pre-token point: a prompt that merges the last pre-token before H restores exactly at its start") {
+        // Request 1, parts: BOS, 1,500 bytes of system text, <｜User｜>, a user text ending " stores." (H after it),
+        // <｜Assistant｜> and a trailer. ByteCodec: one id per byte (3 + b) and per special, so Q, the '.' token's
+        // start, is H − 1. Request 2 shares [0, Q) and differs from Q on, as a join's merged ".\n\n" does. An even
+        // and an odd Q: both are read exactly.
+        for (const std::size_t length : {200, 201}) {
+            CAPTURE(length);
+            const auto text = [](const Ids& ids) {
+                std::string out;
+                for (const std::int32_t id : ids) {
+                    out += static_cast<char>(id - 3);
+                }
+                return out;
+            };
+            const std::string system = text(prompt_of(1500)), trailer = text(prompt_of(10, 2));
+            const std::string user = text(prompt_of(length - 8, 1)) + " stores.";
+            const json parts{
+                {{"special", "<｜begin▁of▁sentence｜>"}},
+                system,
+                {{"special", "<｜User｜>"}},
+                user,
+                {{"special", "<｜Assistant｜>"}},
+                trailer};
+            const json segments{
+                {{"end", 1}, {"kind", "header"}},
+                {{"end", 2}, {"kind", "system"}, {"message", 0}},
+                {{"end", 4}, {"kind", "user"}, {"message", 1}},
+                {{"end", 6}, {"kind", "generation_prompt"}}};
+            Ids first{0};
+            for (const char c : system) {
+                first.push_back(3 + c);
+            }
+            first.push_back(259);
+            for (const char c : user) {
+                first.push_back(3 + c);
+            }
+            const auto H = static_cast<std::int64_t>(first.size()), Q = H - 1;
+            REQUIRE(Q == 1501 + static_cast<std::int64_t>(length));
+            Live live(base);
+            live.run(json{
+                {"type", "generate"},
+                {"id", "r1"},
+                {"parts", parts},
+                {"max_tokens", 4},
+                {"temperature", 0},
+                {"cache", {{"entry", "e"}, {"history_end", 4}, {"segments", segments}}}});
+            const Lines err = live.h->err().lines();
+            const auto diag = std::find_if(err.begin(), err.end(), [](const json& d) {
+                return d.at("type") == "diag" && d.value("id", "") == "r1" && d.contains("prompt_tokens");
+            });
+            REQUIRE(diag != err.end());
+            const json& points = diag->at("cache").at("points");
+            CAPTURE(points);
+            CHECK(std::find(points.begin(), points.end(), json{Q, "segment"}) != points.end());
+            live.run(gen("f", prompt_of(1200, 3), 4));  // Session 0 no longer holds e's tokens
+            const Ids P2 = cat(cat(Ids(first.begin(), first.begin() + Q), Ids{3 + '!', 3 + '\n'}), prompt_of(40, 6));
+            const json f = live.run(gen("r2", P2, 4));
+            // Without the point: the last message's start (the Anchor too), 1,501, read at 1,500 (odd).
+            check_cache(admission_of(live.h->out().lines(), "r2"), Q, Q, "host");
+            CHECK(f.at("cached_tokens") == Q);
+            live.close();
+            CHECK(live.ids("r2") == cold(base, gen("r2", P2, 4)));
+        }
+    }
+
     TEST_CASE("Side Request: T2 after S restores T1's end of generation from host, past S's branch point") {
         Live live(base);
         const SideRun run = side_request_run(live, true);

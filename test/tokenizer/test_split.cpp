@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The JoyAI splitter against HF's pre_tokenize_str (cases.jsonl): every case's
-// pieces and the codepoint sweep.
+// pieces and the codepoint sweep; join_start, the safe bound of a join.
 
 #include <doctest/doctest.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -14,6 +15,7 @@
 
 #include "cases.hpp"
 #include "tokenizer/unicode.h"
+#include "ttiom/tokenizer.hpp"
 
 namespace {
 
@@ -42,6 +44,19 @@ std::vector<std::size_t> codepoint_lengths(const std::string& text, const std::v
         }
         out.push_back(count);
         start += n;
+    }
+    return out;
+}
+
+// The piece boundaries of `text` (byte offsets, 0 and the end included) up to `limit`.
+std::set<std::size_t> boundaries(const std::string& text, std::size_t limit) {
+    std::set<std::size_t> out{0};
+    std::size_t at = 0;
+    for (const std::size_t n : split_joyai(text)) {
+        at += n;
+        if (at <= limit) {
+            out.insert(at);
+        }
     }
     return out;
 }
@@ -115,5 +130,55 @@ TEST_SUITE("host") {
         CHECK(
             ttiom::tokenizer_detail::unicode_regex_split("ab 12", ttiom::tokenizer_detail::joyai_regex_exprs()) ==
             std::vector<std::size_t>{2, 1, 2});
+    }
+
+    TEST_CASE("join_start: the start of the last pre-token, or of the trailing whitespace pieces") {
+        using ttiom::join_start;
+        CHECK(join_start("") == 0);
+        CHECK(join_start("Read what it stores.") == 19);  // the '.'
+        CHECK(join_start(" stores.") == 7);
+        CHECK(join_start("x abc") == 1);      // " abc"
+        CHECK(join_start("word.\n\n") == 4);  // ".\n\n"
+        CHECK(join_start("a\n ") == 1);       // "\n", " ": the "\n", not the space
+        CHECK(join_start("12345") == 3);      // "123", "45"
+        CHECK_THROWS_AS(join_start("a\xc3"), std::invalid_argument);
+    }
+
+    TEST_CASE("join_start: the last piece's start is not a safe bound after whitespace") {
+        // "a\n " is "a", "\n", " "; with "\n" appended, "\n \n" is one piece.
+        CHECK(boundaries("a\n ", 3).contains(2));
+        CHECK_FALSE(boundaries("a\n \n", 4).contains(2));
+    }
+
+    TEST_CASE("join_start: appending any text keeps every piece before it and a boundary at it") {
+        // A letter, a combining mark, a digit, a CJK char, punctuation, a symbol, a space, a tab, \n, \r and a
+        // Cf char (U+200D): every class of the three Splits. Texts up to 4 codepoints, suffixes up to 2.
+        const std::vector<std::string> alphabet = {
+            "a", "\xcc\x81", "7", "\xe4\xb8\x80", ".", "+", " ", "\t", "\n", "\r", "\xe2\x80\x8d"};
+        std::vector<std::string> texts{""}, suffixes;
+        for (std::size_t from = 0, length = 1; length <= 4; ++length) {
+            const std::size_t to = texts.size();
+            for (std::size_t i = from; i < to; ++i) {
+                for (const std::string& c : alphabet) {
+                    texts.push_back(texts[i] + c);
+                    if (length <= 2) {
+                        suffixes.push_back(texts.back());
+                    }
+                }
+            }
+            from = to;
+        }
+        int failed = 0;
+        for (const std::string& t : texts) {
+            const std::size_t s = ttiom::join_start(t);
+            const std::set<std::size_t> before = boundaries(t, s);
+            REQUIRE(before.contains(s));
+            for (const std::string& x : suffixes) {
+                if (boundaries(t + x, s) != before && failed++ < 20) {
+                    FAIL_CHECK('"' << escape(t) << "\" + \"" << escape(x) << "\": join_start " << s);
+                }
+            }
+        }
+        CHECK(failed == 0);
     }
 }

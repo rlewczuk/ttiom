@@ -19,6 +19,7 @@
 
 #include "engine/cache_reads.hpp"
 #include "engine/request.hpp"
+#include "ttiom/tokenizer.hpp"
 
 namespace ttiom::engine::detail {
 
@@ -158,6 +159,42 @@ std::vector<std::int64_t> kept_points(std::span<const pc::Segment> map, std::int
     return out;
 }
 
+std::optional<std::int64_t> pre_token_point(
+    const protocol::Prompt& prompt,
+    std::span<const std::int32_t> ids,
+    std::span<const std::int64_t> pos,
+    const Codec& codec,
+    std::int64_t b) {
+    const auto* parts = std::get_if<protocol::Parts>(&prompt);
+    if (parts == nullptr || pos.empty() || b < 1 || b > static_cast<std::int64_t>(parts->parts.size())) {
+        return std::nullopt;
+    }
+    const auto end = static_cast<std::size_t>(b);
+    std::size_t a = end;
+    while (a > 0 && std::holds_alternative<std::string>(parts->parts[a - 1])) {
+        --a;
+    }
+    if (a == end) {
+        return std::nullopt;  // a special before H
+    }
+    std::string run;
+    for (std::size_t i = a; i < end; ++i) {
+        run += std::get<std::string>(parts->parts[i]);
+    }
+    // pos[a] is exact: a special or the prompt start comes before item a. s is a pre-token boundary, so with a
+    // canonical encoding a token ends there.
+    const std::size_t s = ttiom::join_start(run);
+    auto q = static_cast<std::size_t>(pos[a]);
+    for (std::size_t bytes = 0; q < ids.size();) {
+        bytes += codec.token_bytes(ids[q]).size();
+        if (bytes > s) {
+            break;
+        }
+        ++q;
+    }
+    return static_cast<std::int64_t>(q);
+}
+
 const char* point_kind_name(pc::PointKind k) {
     switch (k) {
         case pc::PointKind::segment: return "segment";
@@ -223,6 +260,11 @@ CacheTargets PromptCache::targets(const Running& r, std::span<const std::int32_t
     t.marks = clean(std::move(marks), t.start, P);
     t.segments = clean(std::move(ends), t.start, P);
     t.keep = clean(kept_points(p.segments, cache->history_end ? at(*cache->history_end) : P), t.start, P);
+    const auto b = cache->history_end.value_or(static_cast<std::int64_t>(pos.size()) - 1);
+    if (const auto q = pre_token_point(r.request.prompt, ids, pos, r.codec, b); q && *q > t.start && *q <= P) {
+        t.pre_token = q;
+        std::erase(t.keep, *q);  // read exactly, one point per position
+    }
     return t;
 }
 

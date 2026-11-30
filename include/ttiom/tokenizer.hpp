@@ -74,4 +74,11 @@ private:
     std::unique_ptr<const Impl> impl_;
 };
 
+// The byte offset in `text` from which appending text can change its JoyAI pre-tokens (the pre-tokenizer of
+// Tokenizer, the only one it accepts): the start of the last pre-token, or, when the text ends in whitespace-only
+// pre-tokens, the first of those (`\s*[\r\n]+` re-splits a whitespace run when a line break follows). Every
+// pre-token before it, hence every token, is the same in text + any suffix. 0 for "". Throws
+// std::invalid_argument on invalid UTF-8.
+std::size_t join_start(std::string_view text);
+
 }  // namespace ttiom

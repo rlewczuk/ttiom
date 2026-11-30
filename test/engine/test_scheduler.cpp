@@ -985,6 +985,68 @@ TEST_SUITE("sessions") {
             std::vector<PlannedPoint>{{11600, PointKind::segment}, {12000, PointKind::prompt_end}});
     }
 
+    TEST_CASE("points, pre-token: Q a few tokens before H is read exactly, whatever segment_gap says") {
+        // The previous point lies 100 before Q, H 4 after it; an even and an odd Q are each read at Q, never Q − 1.
+        CacheTargets t{
+            .on = true, .start = 8000, .prompt_end = 12000, .segments = {9000, 10000, 11000}, .pre_token = 11996};
+        CHECK(
+            call_points(t, 10240, 12010, 12010, 10240, 11896) ==
+            std::vector<PlannedPoint>{{11996, PointKind::segment}, {12000, PointKind::prompt_end}});
+        t.pre_token = 11997;  // odd: the call cut there reads it
+        CHECK(
+            call_points(t, 10240, 11997, 12010, 10240, 11896) ==
+            std::vector<PlannedPoint>{{11997, PointKind::segment}});
+        CHECK(
+            call_points(t, 10240, 12010, 12010, 10240, 11896) ==
+            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        t.keep = {11997};  // a kept point at the same position: Q's exact reading wins, one point
+        CHECK(
+            call_points(t, 10240, 11997, 12010, 10240, 11896) ==
+            std::vector<PlannedPoint>{{11997, PointKind::segment}});
+    }
+
+    TEST_CASE("points, pre-token: an odd Q ends a call, a part at sessions > 1, a chunk at 1") {
+        CacheTargets t{.on = true, .start = 8000, .prompt_end = 12000, .pre_token = 11997};
+        for (const std::int32_t sessions : {1, 2}) {
+            CAPTURE(sessions);
+            const std::vector<PlannedChunk> plan = prompt_plan(12010, 2048, 2048, sessions, 0, false, t);
+            CHECK(
+                plan == std::vector<PlannedChunk>{
+                            {8000, 2048, true, 0, {}},
+                            {10048, 1949, true, 0, {{11997, PointKind::segment}}},
+                            {11997, 13, sessions == 1, 0, {{12000, PointKind::prompt_end}}}});
+        }
+        t.pre_token = 11996;  // even: read inside the call
+        CHECK(
+            prompt_plan(12010, 2048, 2048, 2, 0, false, t) ==
+            std::vector<PlannedChunk>{
+                {8000, 2048, true, 0, {}},
+                {10048, 1962, true, 0, {{11996, PointKind::segment}, {12000, PointKind::prompt_end}}}});
+    }
+
+    TEST_CASE("points, pre-token: start, reach and H bound Q") {
+        CacheTargets t{.on = true, .start = 8000, .prompt_end = 12000, .pre_token = 8000};  // not after start
+        CHECK(call_points(t, 7000, 9000, 12010, 7000, 7000).empty());
+        t.pre_token = 11996;  // out of reach
+        CHECK(
+            call_points(t, 10240, 12010, 12010, 11998, 10000) ==
+            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        t.pre_token = 12004;  // after H
+        CHECK(
+            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
+            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        t.pre_token = 12000;  // at H: one point
+        CHECK(
+            call_points(t, 10240, 12010, 12010, 10240, 10000) ==
+            std::vector<PlannedPoint>{{12000, PointKind::prompt_end}});
+        t.prompt_end.reset();  // no H: Q up to P
+        t.pre_token = 12009;
+        CHECK(cache_feed(t, 10240, 12010, 2048, 1).rows == 12009 - 10240);
+        CHECK(
+            call_points(t, 10240, 12009, 12010, 10240, 10000) ==
+            std::vector<PlannedPoint>{{12009, PointKind::segment}});
+    }
+
     TEST_CASE("points, property: cuts only at targets, every mark and H a point, every point exact") {
         std::mt19937_64 rng(20261127);
         const auto uniform = [&](std::int64_t lo, std::int64_t hi) {  // [lo, hi]
@@ -1015,6 +1077,9 @@ TEST_SUITE("sessions") {
             if (uniform(0, 3) > 0) {
                 t.prompt_end = uniform(t.start + 1, p);
             }
+            if (uniform(0, 1) == 0) {
+                t.pre_token = uniform(t.start + 1, t.prompt_end.value_or(p));
+            }
             CAPTURE(n);
             CAPTURE(p);
             CAPTURE(sweep);
@@ -1031,7 +1096,10 @@ TEST_SUITE("sessions") {
                 const std::int64_t end = c.first + c.rows;
                 const bool at_mark = std::binary_search(t.marks.begin(), t.marks.end(), end);
                 const bool at_odd_h = t.prompt_end == end && end % 2 == 1;
-                CHECK((end == p || end == at + prompt_feed(p - at, cap, sessions).rows || at_mark || at_odd_h));
+                const bool at_odd_q = t.pre_token == end && end % 2 == 1;
+                CHECK(
+                    (end == p || end == at + prompt_feed(p - at, cap, sessions).rows || at_mark || at_odd_h ||
+                     at_odd_q));
                 if (c.full_from > 0) {
                     skipped_to = end;
                 }
@@ -1063,11 +1131,14 @@ TEST_SUITE("sessions") {
             if (t.prompt_end) {
                 must.push_back(*t.prompt_end);
             }
+            if (t.pre_token && tail == 0) {  // read exactly; a skipped call may leave it out of reach (H is its target)
+                must.push_back(*t.pre_token);
+            }
             for (const std::int64_t r : must) {
                 CAPTURE(r);
                 CHECK(std::binary_search(point_positions.begin(), point_positions.end(), r));
             }
-            if (t.marks.empty() && !t.prompt_end) {
+            if (t.marks.empty() && !t.prompt_end && !t.pre_token) {
                 std::vector<PlannedChunk> bare = plan;
                 const std::vector<PlannedChunk> off =
                     prompt_plan(p, 2048, sweep, sessions, tail, true, CacheTargets{.start = t.start});

@@ -408,6 +408,27 @@ std::vector<size_t> split_joyai(std::string_view text) {
     return bytes;
 }
 
+size_t joyai_join_start(std::string_view text) {
+    static const std::vector<uint8_t> classes = joyai_class_table();
+    const std::vector<size_t> pieces = split_joyai(text);
+    size_t start = text.size();
+    for (auto piece = pieces.rbegin(); piece != pieces.rend(); ++piece) {
+        const size_t begin = start - *piece;
+        bool space = true;
+        for (size_t offset = begin; space && offset < start;) {
+            space = (classes[unicode_cpt_from_utf8(text, offset)] & SPACE) != 0;
+        }
+        if (!space && piece != pieces.rbegin()) {
+            break;  // the piece before the trailing whitespace pieces
+        }
+        start = begin;
+        if (!space) {
+            break;  // the last piece, not whitespace-only
+        }
+    }
+    return start;
+}
+
 const std::vector<std::string>& joyai_regex_exprs() {
     // llama.cpp's list for LLAMA_VOCAB_PRE_TYPE_JOYAI_LLM (src/llama-vocab.cpp).
     static const std::vector<std::string> exprs = {
